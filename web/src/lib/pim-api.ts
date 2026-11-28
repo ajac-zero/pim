@@ -347,6 +347,12 @@ export type SessionContext = {
     /** What a compaction keeps as it is: a chat with no more context than this has nothing to compact. */
     keepRecent: number;
     model: string;
+    /** The model's provider, as the runtime knows it. */
+    provider: string;
+    /** What a million tokens of the model's input cost in dollars; null when its price is not known. */
+    inputPricePerM: number | null;
+    /** When the chat's model last answered, which is when its prompt cache was last used; null when it has not. */
+    lastCallAt: string | null;
   } | null;
 };
 
@@ -1616,6 +1622,12 @@ export type ModelSettings = {
     default: ModelInfo | null;
     choices: ModelInfo[];
   };
+  /** The model that summarizes long chats (compaction) in place of each chat's own. Null summarizes on the chat's own model. */
+  compaction: {
+    model: ModelInfo | null;
+    default: ModelInfo | null;
+    choices: ModelInfo[];
+  };
   chatgpt: ChatGPTStatus & { error: string | null };
   /** Whether the plan is connected for images, which is a sign-in of its own. */
   chatgptImages: ChatGPTStatus;
@@ -2545,6 +2557,12 @@ export const pim = {
     call<{ model: ModelInfo | null }>("/model/utility", {
       method: "PUT",
       body: JSON.stringify(model),
+    }),
+  /** Chooses the model that summarizes long chats; null goes back to each chat's own. */
+  chooseCompactionModel: (model: Pick<ModelInfo, "provider" | "id"> | null) =>
+    call<{ model: ModelInfo | null }>("/model/compaction", {
+      method: "PUT",
+      body: JSON.stringify(model ?? { provider: null }),
     }),
   builtinProviders: () =>
     call<{ providers: BuiltinProvider[] }>("/providers/built-in"),

@@ -592,6 +592,19 @@ describe("the utility model", () => {
 		expect(asked).toHaveLength(0);
 	});
 
+	it("keeps the model chosen for compaction apart from the utility model, and clears it with a null provider", async () => {
+		const compaction = async () => (await call(ada, "GET", "/api/model")).body.compaction;
+		expect(await compaction()).toMatchObject({ model: null, default: null });
+		expect((await call(ada, "PUT", "/api/model/compaction", { provider: "gateway", id: "nope" })).status).toBe(400);
+		expect((await call(ada, "PUT", "/api/model/compaction", { provider: "gateway", id: "u1" })).body).toMatchObject({ model: { id: "u1" } });
+		expect((await compaction()).model).toMatchObject({ provider: "gateway", id: "u1" });
+		// The utility model is its own setting, and a null provider is only for clearing: it is not a choice for the others.
+		expect((await call(ada, "GET", "/api/model")).body.utility.model?.id).not.toBe("u1");
+		expect((await call(ada, "PUT", "/api/model/utility", { provider: null })).status).toBe(400);
+		expect((await call(ada, "PUT", "/api/model/compaction", { provider: null })).body).toEqual({ model: null });
+		expect((await compaction()).model).toBeNull();
+	});
+
 	it("names, summarizes, improves and suggests through the model chosen in Settings", async () => {
 		const owner = (await stack.admin.query("SELECT owner_id FROM pim_app.accounts WHERE username = 'ada'")).rows[0].owner_id as string;
 		expect((await call(ada, "PUT", "/api/model/utility", { provider: "gateway", id: "u2" })).status).toBe(200);

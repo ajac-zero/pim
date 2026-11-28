@@ -1,6 +1,6 @@
 /**
  * The web app's model settings over the Gate: `GET /api/model` (the model agents run on when they have none of their own, the choices, the ChatGPT plan and the person's providers),
- * `PUT /api/model`, `PUT /api/model/utility`, the built-in services. The ChatGPT images sign-in is `chatgpt-images.ts`; this only reports whether it is connected.
+ * `PUT /api/model`, `PUT /api/model/utility`, `PUT /api/model/compaction`, the built-in services. The ChatGPT images sign-in is `chatgpt-images.ts`; this only reports whether it is connected.
  * The choices are what the Gate can know: the plan's catalog when ChatGPT is signed in, the services whose key a person added, their own OpenAI-compatible endpoints,
  * the deployment's gateway and its default model. The Runner is what runs them, from its own catalog (`agent-host.ts`); a person's providers are `own:<id>` here and `<id>` there.
  */
@@ -12,6 +12,7 @@ import { ok, type Route, route } from "@pim/v2-app/http";
 import { providerCatalog, toWebProvider } from "@pim/v2-app/web-providers";
 import { CodexImagesSignIn } from "../codex-images.ts";
 import { offeredModels } from "../deployment.ts";
+import { priceOf } from "../model-prices.ts";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 
 type Env = Record<string, string | undefined>;
@@ -36,14 +37,16 @@ let knownById: Map<string, Model<Api>> | undefined;
 const knownModel = (id: string) => (knownById ??= new Map([anthropicProvider(), openaiProvider(), googleProvider()].flatMap((p) => (p.getModels() as unknown as Model<Api>[]).map((m) => [m.id, m] as const)).reverse())).get(id);
 
 /**
- * How many tokens a model's context holds: what the person set for it, or its server listed (the card of its provider, `toWebProvider`), else what pi-ai's catalog knows of its id, else
- * 128,000 as the Runner's catalog does (`described` in `agent-host.ts`). `provider` is the Runner's id for it, as an answer records it, not `own:<id>`.
+ * How many tokens a model's context holds (what the person set for it, or its server listed, else what pi-ai's catalog knows of its id, else 128,000 as the Runner's catalog does,
+ * `described` in `agent-host.ts`) and what a million tokens of its input cost, from the same sources then Pim's own table of gateway prices; null when none knows. `provider` is
+ * the Runner's id for it, as an answer records it, not `own:<id>`.
  */
-export async function contextWindowOf(app: any, p: any, ref: ModelRef): Promise<number> {
+export async function modelFacts(app: any, p: any, ref: ModelRef): Promise<{ contextWindow: number; inputPricePerM: number | null }> {
 	const rows = [...(await app.providers.list(p)), ...(await app.providers.shared(p))];
 	const row = rows.find((r: any) => r.id === ref.provider);
 	const listed = row && toWebProvider(row).models.find((m) => m.id === ref.id);
-	return listed?.contextWindow ?? knownModel(ref.id)?.contextWindow ?? 128_000;
+	const price = listed?.cost?.input ?? knownModel(ref.id)?.cost?.input ?? priceOf(ref.id)?.input;
+	return { contextWindow: listed?.contextWindow ?? knownModel(ref.id)?.contextWindow ?? 128_000, inputPricePerM: typeof price === "number" && price > 0 ? price : null };
 }
 
 /**
@@ -97,6 +100,8 @@ export async function modelSettings(env: Env, app: any, p: any) {
 	const chosen = await setting(app, p.ownerId, "model");
 	const utilitySaved = await setting(app, p.ownerId, "model_utility");
 	const utility = utilitySaved && { provider: providers.some((r: any) => r.id === utilitySaved.provider) ? `${OWN}${utilitySaved.provider}` : utilitySaved.provider, id: utilitySaved.id };
+	const compactionSaved = await setting(app, p.ownerId, "model_compaction");
+	const compaction = compactionSaved && { provider: providers.some((r: any) => r.id === compactionSaved.provider) ? `${OWN}${compactionSaved.provider}` : compactionSaved.provider, id: compactionSaved.id };
 	const defaults = info(fallback) ?? choices[0] ?? { provider: "", id: "", name: "No model", images: false };
 	return {
 		model: info(chosen && { provider: providers.some((r: any) => r.id === chosen.provider) ? `${OWN}${chosen.provider}` : chosen.provider, id: chosen.id }) ?? defaults,
@@ -104,6 +109,7 @@ export async function modelSettings(env: Env, app: any, p: any) {
 		choices,
 		workersAi: false,
 		utility: { model: info(utility), default: null, choices },
+		compaction: { model: info(compaction), default: null, choices },
 		chatgpt: { ...chatgpt, error: null },
 		chatgptImages: await new CodexImagesSignIn(app, env).status(p),
 		providers: [...providers.map((row: any) => ({ ...toWebProvider(row), provider: `${OWN}${row.id}` })), ...shared.map((row: any) => ({ ...toWebProvider(row), shared: true, provider: `${SHARED}${row.id}` }))],
@@ -128,9 +134,13 @@ export function modelRoutes(env: Env): Route[] {
 	};
 	const settings = (app: any, p: any) => modelSettings(env, app, p);
 
-	/** Stores a choice after checking it is one of the choices; `own:<id>` is kept as the Runner's provider id. */
-	async function choose(app: any, p: any, key: string, body: Record<string, any>): Promise<{ model: unknown }> {
+	/** Stores a choice after checking it is one of the choices; `own:<id>` is kept as the Runner's provider id. A null provider clears an optional choice (`clearable`). */
+	async function choose(app: any, p: any, key: string, body: Record<string, any>, clearable = false): Promise<{ model: unknown }> {
 		await app.identity.authz.enforce(p, "api:write");
+		if (clearable && body.provider === null) {
+			await app.db.owner(p.ownerId, (tx: any) => tx.query("DELETE FROM pim_app.owner_settings WHERE key = $1", [key]));
+			return { model: null };
+		}
 		if (typeof body.provider !== "string" || typeof body.id !== "string") throw new BadRequestError("provider and id must be strings");
 		const now = await settings(app, p);
 		const found = now.choices.find((c) => c.provider === body.provider && c.id === body.id);
@@ -149,6 +159,8 @@ export function modelRoutes(env: Env): Route[] {
 		}),
 		route("PUT", "/api/model", async ({ app, principal, json }) => ok(await choose(app, await principal(), "model", await json()))),
 		route("PUT", "/api/model/utility", async ({ app, principal, json }) => ok(await choose(app, await principal(), "model_utility", await json()))),
+		// The model that summarizes long chats (compaction), instead of each chat's own; `{ provider: null }` goes back to the chat's own.
+		route("PUT", "/api/model/compaction", async ({ app, principal, json }) => ok(await choose(app, await principal(), "model_compaction", await json(), true))),
 		// One chat's own model, over its agent's; null follows the agent's again. The Runner reads it before the chat's next turn (migration 0670).
 		route("PUT", "/api/sessions/:id/model", async ({ app, principal, params, json }) => {
 			const p = await principal();

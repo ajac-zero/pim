@@ -1,11 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { useCacheStatus } from "~/components/chat/cache-warmth";
 import { useI18n } from "~/components/i18n";
 import { FoldVertical, Loader2 } from "~/components/icons";
 import { Button } from "~/components/ui/button";
 import { ApiError, pim } from "~/lib/pim-api";
 import { sessionContextQuery, sessionsQuery } from "~/lib/queries";
+import { cn } from "~/lib/utils";
 
 /** How long to wait for the runtime to start summarizing before concluding it found nothing to summarize. */
 const START_WAIT_MS = 10_000;
@@ -72,12 +74,20 @@ export function CompactChat({ sessionId }: { sessionId: string }) {
   )
     reason = t("compactNothing");
   const working = request !== null || compacting;
-  const label = working ? t("compactingChat") : (reason ?? t("compactChat"));
+  // A cold prompt cache makes the next message re-read the whole context at full price, so compacting first is worth pointing out.
+  const saves =
+    useCacheStatus(sessionId)?.compactSaves === true &&
+    reason === null &&
+    !working;
+  const label = working
+    ? t("compactingChat")
+    : (reason ?? t(saves ? "compactSavesCold" : "compactChat"));
   return (
     <Button
       variant="ghost"
       size="icon"
-      className="shrink-0 self-center"
+      className={cn("shrink-0 self-center", saves && "text-primary")}
+      data-cache-cold={saves || undefined}
       aria-label={label}
       title={label}
       aria-busy={working}

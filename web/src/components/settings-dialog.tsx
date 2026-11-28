@@ -229,7 +229,8 @@ function SettingsTabs({ initial }: { initial: SettingsTab }) {
                 {t("model")}
               </h2>
               <ModelChoices settings={model} />
-              <UtilityModelSelect settings={model} />
+              <SideModelSelect kind="utility" settings={model} />
+              <SideModelSelect kind="compaction" settings={model} />
               <WorkspaceFallbacks settings={model} />
             </section>
             <ProvidersSection
@@ -368,16 +369,37 @@ function ModelChoices({ settings }: { settings: ModelSettings }) {
   );
 }
 
-/** The utility model for side jobs: the deployment's small one by default, or any model Pim may use. */
-function UtilityModelSelect({ settings }: { settings: ModelSettings }) {
+/**
+ * A model chosen apart from the chat's: the utility model for side jobs, or the one that summarizes long chats. The compaction model can be cleared, which summarizes on
+ * each chat's own model again.
+ */
+function SideModelSelect({
+  kind,
+  settings,
+}: {
+  kind: "utility" | "compaction";
+  settings: ModelSettings;
+}) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
-  const { model, choices } = settings.utility;
+  const { model, choices } = settings[kind];
+  const label = t(kind === "utility" ? "utilityModel" : "compactionModel");
   const choose = useMutation({
-    mutationFn: (choice: ModelInfo) => pim.chooseUtilityModel(choice),
+    mutationFn: (choice: ModelInfo | null) =>
+      kind === "utility" && choice
+        ? pim.chooseUtilityModel(choice)
+        : pim.chooseCompactionModel(choice),
     onSuccess: ({ model }) => {
       queryClient.invalidateQueries({ queryKey: ["model"] });
-      if (model) toast.success(t("utilityModelChanged", { model: model.name }));
+      if (model)
+        toast.success(
+          t(
+            kind === "utility"
+              ? "utilityModelChanged"
+              : "compactionModelChanged",
+            { model: model.name },
+          ),
+        );
     },
     onError: (error) => toast.error(error.message),
   });
@@ -386,19 +408,27 @@ function UtilityModelSelect({ settings }: { settings: ModelSettings }) {
   );
   return (
     <label className="block space-y-1 pt-3">
-      <span className="font-medium text-sm">{t("utilityModel")}</span>
+      <span className="font-medium text-sm">{label}</span>
       <Select
         value={selected === -1 ? undefined : String(selected)}
         onValueChange={(index) => {
+          if (index === OWN_MODEL) return choose.mutate(null);
           const choice = choices[Number(index)];
           if (choice) choose.mutate(choice);
         }}
         disabled={choose.isPending}
       >
-        <SelectTrigger className="w-full" aria-label={t("utilityModel")}>
-          <SelectValue placeholder={t("noUtilityModel")} />
+        <SelectTrigger className="w-full" aria-label={label}>
+          <SelectValue
+            placeholder={t(
+              kind === "utility" ? "noUtilityModel" : "compactionModelOwn",
+            )}
+          />
         </SelectTrigger>
         <SelectContent>
+          {kind === "compaction" && model && (
+            <SelectItem value={OWN_MODEL}>{t("compactionModelOwn")}</SelectItem>
+          )}
           {choices.map((choice, index) => (
             <SelectItem
               key={`${choice.provider}/${choice.id}`}
@@ -410,11 +440,14 @@ function UtilityModelSelect({ settings }: { settings: ModelSettings }) {
         </SelectContent>
       </Select>
       <span className="block text-muted-foreground text-xs">
-        {t("utilityModelHint")}
+        {t(kind === "utility" ? "utilityModelHint" : "compactionModelHint")}
       </span>
     </label>
   );
 }
+
+/** The compaction select's choice of no model of its own: it can't be an empty value. */
+const OWN_MODEL = "own";
 
 /** The models every agent moves on to, in order, when its own and its fallbacks fail for good. */
 export function WorkspaceFallbacks({ settings }: { settings: ModelSettings }) {

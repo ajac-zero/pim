@@ -22,6 +22,8 @@ vi.mock("sonner", () => ({ toast }));
 const KEEP = 20_000;
 let client: QueryClient;
 
+let lastCallMinutesAgo: number | null = null;
+
 function show(session: Partial<Session>) {
   const row = { id: "chat", busy: false, contextTokens: 60_000, ...session };
   client.setQueryData(sessionsQuery().queryKey, [row] as never);
@@ -30,7 +32,13 @@ function show(session: Partial<Session>) {
     window: 200_000,
     compactAt: 180_000,
     keepRecent: KEEP,
-    model: "m",
+    model: "claude-sonnet-5-5",
+    provider: "anthropic",
+    inputPricePerM: 3,
+    lastCallAt:
+      lastCallMinutesAgo === null
+        ? null
+        : new Date(Date.now() - lastCallMinutesAgo * 60_000).toISOString(),
   } as never);
 }
 
@@ -44,6 +52,7 @@ const live = (session: Partial<Session>) =>
 const button = () => screen.getByRole("button");
 
 beforeEach(() => {
+  lastCallMinutesAgo = null;
   vi.stubGlobal("localStorage", { getItem: () => "en", setItem: () => {} });
   client = new QueryClient({
     defaultOptions: {
@@ -196,4 +205,27 @@ it("does not take a failure that was already shown for the outcome of this compa
     ),
   );
   expect(toast.error).not.toHaveBeenCalled();
+});
+
+it("points to compacting when the prompt cache is cold and the context is large, and only then", async () => {
+  const cue = () => button().getAttribute("data-cache-cold") === "true";
+  expect(cue()).toBe(false);
+  // Cold, with 450,000 tokens at $3 a million to read again: worth pointing out.
+  lastCallMinutesAgo = 9;
+  await live({ contextTokens: 450_000 });
+  await waitFor(() => expect(cue()).toBe(true));
+  expect(button().getAttribute("aria-label")).toMatch(/cache is cold/);
+  expect(button().hasAttribute("disabled")).toBe(false);
+  // Warm again, or a small chat whose re-read is cheap, or one the agent is at work in, is not.
+  lastCallMinutesAgo = 1;
+  await live({ contextTokens: 450_001 });
+  await waitFor(() => expect(cue()).toBe(false));
+  lastCallMinutesAgo = 9;
+  await live({ contextTokens: 30_000 });
+  await waitFor(() => expect(cue()).toBe(false));
+  await live({ contextTokens: 450_002, busy: true });
+  await waitFor(() => expect(cue()).toBe(false));
+  expect(button().getAttribute("aria-label")).toMatch(
+    /not while the agent is working/,
+  );
 });

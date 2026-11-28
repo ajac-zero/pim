@@ -27,7 +27,7 @@ real("a chat over its life", () => {
 	// A modest context window, so that the second of two long messages (each about 40,000 tokens) is over pi's compaction threshold (the window less 16,384 reserved tokens), with something
 	// old enough to summarise (pi keeps about the last 20,000 tokens verbatim), and the first is not over the background threshold (32,768 tokens lower), which would have it summarised sooner.
 	// The agent's own prompt, about 24,000 tokens, counts in each: a bigger prompt moves these limits.
-	const faux = fauxProvider({ provider: "faux", models: [{ id: "m", contextWindow: 116_000 }] });
+	const faux = fauxProvider({ provider: "faux", models: [{ id: "m", contextWindow: 116_000 }, { id: "cheap", contextWindow: 116_000 }] });
 	const prompts: string[] = [];
 	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
 	// A reply that does not end the turn: the turn ends with the send `say` adds.
@@ -209,6 +209,33 @@ real("a chat over its life", () => {
 		expect(await compact({ commandId: "compact-1" })).toMatchObject({ status: 202, json: { duplicate: true } });
 		expect(await background()).toBe(calls + 1);
 	}, 180_000);
+
+	it("compacts on the model the person chose for it, records the call under that model, and falls back to the chat's own model when it is gone", async () => {
+		const filler = Array.from({ length: 15_000 }, (_, i) => `delta${i}`).join(" ");
+		const summarizedBy = async (chosen: string | null) => {
+			await d.stack.admin.query("DELETE FROM pim_app.owner_settings WHERE owner_id = $1 AND key = 'model_compaction'", [ownerId]);
+			if (chosen) await d.stack.admin.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1, 'model_compaction', $2)", [ownerId, JSON.stringify({ provider: "faux", id: chosen })]);
+			const chat = (await web.call("POST", "/api/sessions", { title: `Compact on ${chosen}` })).json.id;
+			await say(chat, `big: ${filler}`, reply("Noted."));
+			const before = (await contextOf(chat, (tokens) => tokens > 60_000)).tokens;
+			// The chat's last call is what the web app reads the prompt cache's warmth from.
+			const { context } = (await web.call("GET", `/api/sessions/${chat}/context`)).json;
+			expect(Date.now() - Date.parse(context.lastCallAt)).toBeLessThan(120_000);
+			expect(context).toHaveProperty("inputPricePerM");
+			const calls = async () => (await d.stack.admin.query("SELECT model FROM pim_app.model_calls WHERE run_kind = 'background' ORDER BY at")).rows.map((r) => r.model as string);
+			const earlier = (await calls()).length;
+			faux.setResponses(Array(5).fill((ctx: { messages?: unknown[] }) => (JSON.stringify(ctx.messages?.[0] ?? "").includes("context summarization assistant") ? fauxAssistantMessage(`SUMMARY: delta words on ${chosen}.`) : fauxAssistantMessage("unexpected"))) as never);
+			expect((await web.call("POST", `/api/sessions/${chat}/compact`, {})).status).toBe(202);
+			await waitFor("the compaction", async () => ((await transcript(chat)).some((e) => e.kind.includes("compaction")) ? true : undefined), 60_000);
+			expect((await contextOf(chat, (tokens) => tokens < before)).tokens).toBeLessThan(before);
+			expect(JSON.stringify(await transcript(chat))).toContain(`SUMMARY: delta words on ${chosen}.`);
+			return (await calls()).slice(earlier);
+		};
+		expect(await summarizedBy("cheap")).toEqual(["cheap"]);
+		// A model that is not in the catalog is not a failure: pi-durable summarizes on the chat's own model, and so it does with none chosen.
+		expect(await summarizedBy("gone")).toEqual(["m"]);
+		expect(await summarizedBy(null)).toEqual(["m"]);
+	}, 240_000);
 
 	it("carries a chat on through a handoff: the summary starts a new chat, the old one is archived, and writing in the old one detaches them", async () => {
 		const old = (await web.call("POST", "/api/sessions", { title: "Trip planning" })).json.id;

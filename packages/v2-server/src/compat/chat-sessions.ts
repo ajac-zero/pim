@@ -19,7 +19,7 @@ import type { Principal } from "@pim/v2-contracts/identity";
 import { transcriptPage } from "@pim/v2-live/projections/snapshots";
 import { chatActivity } from "./activity.ts";
 import { cacheHitRatio, MAX_TURN_HISTORY, turnHistory } from "./cache-usage.ts";
-import { contextWindowOf } from "./model.ts";
+import { modelFacts } from "./model.ts";
 import { chatConversation, IMPROVE_PROMPT, runUtility, SUGGEST_PROMPTS, suggestionsIn, nameOneUntitled, SUMMARIZE_CHAT, titleChat } from "./utility.ts";
 
 const ms = (value: Date | string | null | undefined): number | null => (value ? new Date(value).getTime() : null);
@@ -218,10 +218,12 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			await sessionView(app, p, id);
 			const summary = await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT summary FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [id])).rows[0]?.summary as { contextTokens?: number; contextModel?: { provider: string; id: string } } | undefined);
 			if (summary?.contextTokens === undefined || !summary.contextModel) return ok({ context: null });
-			const window = await contextWindowOf(app, p, summary.contextModel);
+			const { contextWindow: window, inputPricePerM } = await modelFacts(app, p, summary.contextModel);
+			// When the chat's model last answered it, which is when its prompt cache was last used: the web app estimates from it whether the cache is still warm.
+			const lastCallAt = await app.db.owner(p.ownerId, async (tx) => ((await tx.query(`${FAMILY} SELECT max(at) AS at FROM pim_app.model_calls WHERE public_chat_id IN (SELECT chat FROM family) AND run_kind IS DISTINCT FROM 'coding_thread' AND input_tokens + cache_read_tokens + cache_write_tokens > 0`, [id])).rows[0]?.at as Date | null | undefined) ?? null);
 			// pi-durable compacts a conversation once its context passes the window less the room it keeps for the answer; Pim leaves that policy as it is.
 			const compactAt = window - DEFAULT_COMPACTION_POLICY.reserveTokens;
-			return ok({ context: { tokens: summary.contextTokens, window, compactAt: compactAt > 0 ? compactAt : null, keepRecent: DEFAULT_COMPACTION_POLICY.keepRecentTokens, model: summary.contextModel.id } });
+			return ok({ context: { tokens: summary.contextTokens, window, compactAt: compactAt > 0 ? compactAt : null, keepRecent: DEFAULT_COMPACTION_POLICY.keepRecentTokens, model: summary.contextModel.id, provider: summary.contextModel.provider, inputPricePerM, lastCallAt: lastCallAt && new Date(lastCallAt).toISOString() } });
 		}),
 		// The summary is written by the utility model once the chat has something in it, and again only when more has been said since.
 		route("GET", "/api/sessions/:id/summary", async ({ app, principal, params }) => {

@@ -41,6 +41,7 @@ import type { ForgeParts } from "./forge-assembly.ts";
 import { mentionedAgents } from "./rooms.ts";
 import { withStablePrefix } from "./stable-prefix.ts";
 import { agentsSection, ASSISTANT_INSTRUCTIONS, delegatesSection, identity, majordomoRole, MAX_TASK_DEPTH, pimbotRole, NO_CODING_SANDBOX_LINE, startedBySection, type Roster } from "./agent-prompts.ts";
+import { compactionModelHook } from "./compaction-model.ts";
 import { createFingerprinter } from "./request-fingerprint.ts";
 import { createFailover, failureKind, failureMessage } from "./provider-failover.ts";
 import { DESCRIBE_WORK, runUtility } from "./compat/utility.ts";
@@ -726,7 +727,7 @@ export function createAgentHost(options: AgentHostOptions) {
 			}),
 		]));
 		// Only what send_to_user sends reaches the person, so a turn that ends in plain text is sent back for delivery, and after two reminders it fails (v1's messaging extension).
-		registry.install(defineExtension({ name: "delivery", hooks: [deliveryHook(ownerId), ledgerHook(ownerId), progressHook(ownerId)] }));
+		registry.install(defineExtension({ name: "delivery", hooks: [deliveryHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
 		// The admin's majordomo may ask the host daemon for operations, each after a person approves it (`./hostops/`).
 		const hostops = await hostopsExtension({ ownerId, partitionId: partition.partitionId, app: options.app, chatOf: deps.chatOf });
 		if (hostops) registry.install(hostops);
@@ -753,6 +754,9 @@ export function createAgentHost(options: AgentHostOptions) {
 
 	/** The model the owner chose in Settings for agents with none of their own (migration 0611). */
 	const chosenModel = async (ownerId: string) => asModelRef((await db.read<{ m: unknown }>(ownerId, "SELECT pim_app.runner_model($1) AS m", [ownerId]).catch(() => ({ rows: [] as { m: unknown }[] }))).rows[0]?.m);
+
+	/** The model the owner chose in Settings to summarize long chats, or null: compaction then runs on the chat's own model (migration 0606). */
+	const compactionModel = async (ownerId: string) => asModelRef((await db.read<{ m: unknown }>(ownerId, "SELECT pim_app.runner_compaction_model($1) AS m", [ownerId])).rows[0]?.m);
 
 	const homeRoot: NonNullable<RunnerOptions["homeRoot"]> = async (ownerId) => {
 		const c = await readContext(ownerId, null).catch(() => undefined);

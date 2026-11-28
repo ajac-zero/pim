@@ -1,5 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import {
+  CacheWarmthLine,
+  useCacheStatus,
+} from "~/components/chat/cache-warmth";
 import { useI18n } from "~/components/i18n";
 import { ChevronDown, ChevronRight, DollarSign } from "~/components/icons";
 import { Button } from "~/components/ui/button";
@@ -37,6 +41,7 @@ export function SessionCostMenu({ sessionId }: { sessionId: string }) {
     ...sessionTurnsQuery(sessionId),
     enabled: !!session && !session.visit && historyOpen,
   });
+  const cache = useCacheStatus(sessionId);
   if (!session || session.visit) return null;
   const percent = (ratio: number) =>
     formatNumber(ratio, { style: "percent", maximumFractionDigits: 0 });
@@ -84,6 +89,14 @@ export function SessionCostMenu({ sessionId }: { sessionId: string }) {
               : t("sessionCostHitRate", {
                   percent: percent(cost.cacheHitRatio),
                 })}
+          </DropdownMenuLabel>
+        )}
+        {cache && (
+          <DropdownMenuLabel
+            className="font-normal text-muted-foreground text-xs"
+            data-cache-state={cache.state}
+          >
+            <CacheWarmthLine status={cache} />
           </DropdownMenuLabel>
         )}
         {cost?.models.map((row) => (

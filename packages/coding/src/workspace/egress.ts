@@ -1,6 +1,6 @@
 // Egress policy helpers shared by the thread and the backends: normalizing a policy, the rules that keep Pim's tokens out of a workspace, and what is left to hand a workspace when its backend can't inject them.
 
-import type { EgressInjection, EgressPolicy, WorkspaceProvider, WorkspaceRef, WorkspaceSpec } from "./types";
+import type { EgressInjection, EgressPolicy, LegacyWorkspaceProvider, WorkspaceProvider, WorkspaceRef, WorkspaceSpec } from "./types";
 import { WorkspaceUnsupportedError } from "./types";
 
 const lower = (host: string) => host.trim().toLowerCase();
@@ -90,12 +90,12 @@ export const INJECTED_PLACEHOLDER = "pim-injected-by-egress-proxy";
  * Decides where a secret goes. A backend that injects (`capabilities.egressInjection`) gets the rule and the
  * workspace gets the placeholder; any other backend gets the secret in the workspace's environment, as before.
  */
-export function placeSecret(provider: Pick<WorkspaceProvider, "capabilities">, rule: EgressInjection, secret: string): { env: string; rule?: EgressInjection } {
+export function placeSecret(provider: Pick<LegacyWorkspaceProvider, "capabilities">, rule: EgressInjection, secret: string): { env: string; rule?: EgressInjection } {
 	return provider.capabilities.egressInjection ? { env: INJECTED_PLACEHOLDER, rule } : { env: secret };
 }
 
 /** The default `resumeOrCreate` for a backend that doesn't suspend: the workspace as it is, started if stopped, or a new one. */
-export async function resumeOrCreate(provider: Pick<WorkspaceProvider, "get" | "create">, ref: WorkspaceRef, spec: WorkspaceSpec): Promise<{ ref: WorkspaceRef; resumed: boolean }> {
+export async function resumeOrCreate(provider: Pick<LegacyWorkspaceProvider, "get" | "create">, ref: WorkspaceRef, spec: WorkspaceSpec): Promise<{ ref: WorkspaceRef; resumed: boolean }> {
 	const found = await provider.get(ref);
 	const state = found ? (await found.status()).state : "gone";
 	if (found && state !== "gone") {

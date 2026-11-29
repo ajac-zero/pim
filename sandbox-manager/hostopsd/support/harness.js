@@ -1,5 +1,5 @@
 // Test setup: a fake checkout (a real git repository cloned from a local "origin"), wrappers for
-// git, docker and journalctl on PATH, a fake manager and a fake Pim.
+// git, docker and journalctl on PATH, the stack's directory with a fake pim.sh, and a fake Pim.
 import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -8,7 +8,6 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const FAKES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fakes.js')
-export const MANAGER_TOKEN = 'mgr-token-0123456789abcdef'
 export const HOSTOPS_TOKEN = 'hostops-token-fedcba9876543210'
 const REAL_GIT = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
 
@@ -24,7 +23,7 @@ function git(cwd, ...args) {
 }
 
 // Commits: c1 <- c2 <- c3 (origin/main) <- c4 (origin/selfupdate, changes hostopsd/), and s1
-// (origin/side) on c1. The checkout starts detached at c2, which the fake manager runs.
+// (origin/side) on c1. The checkout starts detached at c2, which the fake stack runs.
 function makeRepo(tmp, fakeDir) {
 	const author = path.join(tmp, 'author')
 	const origin = path.join(tmp, 'origin.git')
@@ -42,7 +41,6 @@ function makeRepo(tmp, fakeDir) {
 		git(author, 'commit', '--quiet', '-m', msg)
 		return git(author, 'rev-parse', 'HEAD')
 	}
-	write('sandbox-manager/up.sh', `#!/bin/sh\nexec "${process.execPath}" "${FAKES}" up "${fakeDir}" "$@"\n`, 0o755)
 	write('sandbox-manager/hostopsd/hostopsd.js', '// v1\n')
 	write('README.md', 'one\n')
 	const c1 = commit('c1')
@@ -62,7 +60,7 @@ function makeRepo(tmp, fakeDir) {
 	return { checkout, c1, c2, c3, c4, s1 }
 }
 
-export async function setup({ fake = {}, pim = {}, manager = {} } = {}) {
+export async function setup({ fake = {}, pim = {}, composeEnv = 'PIM_IMAGE=pim:test\nPIM_WEB_IMAGE=pim-web:test\n' } = {}) {
 	const tmp = mkdtempSync(path.join(os.tmpdir(), 'hostopsd-'))
 	const fakeDir = path.join(tmp, 'fake')
 	const bin = path.join(tmp, 'bin')
@@ -78,24 +76,11 @@ export async function setup({ fake = {}, pim = {}, manager = {} } = {}) {
 	const short = (sha) => git(repo.checkout, 'rev-parse', '--short', sha)
 	writeFileSync(path.join(fakeDir, 'deployed'), short(repo.c2))
 
-	// The fake manager: /health reports the commit up.sh last "started", and not ok for commits in
-	// `unhealthy`; PUT /config sets maxConcurrent.
-	const mgr = { unhealthy: [], maxConcurrent: 4, running: 0, noConfig: false, ignoreConfig: false, ...manager }
-	const mgrServer = createServer(async (req, res) => {
-		const send = (code, b) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(b))
-		const deployed = readFileSync(path.join(fakeDir, 'deployed'), 'utf8').trim()
-		if (req.method === 'GET' && req.url === '/health') return send(200, { ok: !mgr.unhealthy.some((p) => deployed.startsWith(p) || p.startsWith(deployed)), runsc: true, commit: deployed, maxConcurrent: mgr.maxConcurrent, running: mgr.running, free: mgr.maxConcurrent - mgr.running, sessions: mgr.running })
-		if (req.headers.authorization !== `Bearer ${MANAGER_TOKEN}`) return send(401, { error: 'unauthorized' })
-		if (req.method === 'PUT' && req.url === '/config' && !mgr.noConfig) {
-			const b = await body(req)
-			if (!mgr.ignoreConfig) mgr.maxConcurrent = b.maxConcurrent
-			return send(200, { maxConcurrent: b.maxConcurrent, source: 'override' })
-		}
-		// The listing: `sessionList` is what GET /sessions answers; a function is called on each request.
-		if (req.method === 'GET' && req.url === '/sessions' && !mgr.noSessions) return send(200, typeof mgr.sessionList === 'function' ? mgr.sessionList() : (mgr.sessionList ?? []))
-		send(404, { error: 'not found' })
-	})
-	const managerUrl = await listen(mgrServer)
+	// The stack's directory: deploy/compose/pim.sh runs `docker compose` there, with its .env.
+	const composeDir = path.join(tmp, 'compose')
+	mkdirSync(composeDir)
+	writeFileSync(path.join(composeDir, '.env'), `${composeEnv}POSTGRES_PASSWORD="db-password-value-123"\n`)
+	writeFileSync(path.join(composeDir, 'pim.sh'), `#!/bin/sh\nexec "${process.execPath}" "${FAKES}" pimsh "${fakeDir}" "$@"\n`, { mode: 0o755 })
 
 	// The fake Pim: hands out queued ops, records polls and results. `pollStatus` and
 	// `resultFailures` make it answer with errors.
@@ -130,22 +115,17 @@ export async function setup({ fake = {}, pim = {}, manager = {} } = {}) {
 		HOSTOPS_URL: pimUrl,
 		HOSTOPS_TOKEN,
 		PIM_CHECKOUT: repo.checkout,
-		MANAGER_URL: managerUrl,
-		MANAGER_ENV_FILE: path.join(tmp, 'manager.env'),
+		HOSTOPSD_STACK: 'compose',
+		PIM_COMPOSE_DIR: composeDir,
 		HOSTOPSD_STATE_FILE: path.join(tmp, 'state', 'state.json'),
 		PATH: `${bin}:${process.env.PATH}`,
 		HOME: tmp,
 		HOSTOPSD_HEALTH_TIMEOUT_MS: '800',
 		HOSTOPSD_HEALTH_INTERVAL_MS: '50',
-		HOSTOPSD_SESSIONS_TIMEOUT_MS: '600',
-		HOSTOPSD_SESSIONS_INTERVAL_MS: '40',
-		HOSTOPSD_IDLE_TIMEOUT_MS: '600',
-		HOSTOPSD_IDLE_INTERVAL_MS: '40',
 		HOSTOPSD_BACKOFF_MIN_MS: '10',
 		HOSTOPSD_BACKOFF_MAX_MS: '40',
 		HOSTOPSD_UNAUTHORIZED_RETRY_MS: '60000',
 	}
-	writeFileSync(env.MANAGER_ENV_FILE, `MANAGER_TOKEN=${MANAGER_TOKEN}\nPROXY_ADMIN_TOKEN="proxy-admin-secret-value"\n# comment\nexport MAX_CONCURRENT=\n`)
 
 	const calls = () => {
 		const f = path.join(fakeDir, 'calls.jsonl')
@@ -160,12 +140,9 @@ export async function setup({ fake = {}, pim = {}, manager = {} } = {}) {
 		deployed: () => readFileSync(path.join(fakeDir, 'deployed'), 'utf8').trim(),
 		calls,
 		setFake,
-		mgr,
 		pim: p,
 		close: () => {
-			mgrServer.close()
 			pimServer.close()
-			mgrServer.closeAllConnections()
 			pimServer.closeAllConnections()
 			spawnSync('rm', ['-rf', tmp])
 		},

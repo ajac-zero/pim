@@ -1,7 +1,7 @@
 /**
  * Forge assembled from the process configuration, as far as the deployment configures it:
  *
- * - a sandbox manager (`PIM_CODING_MANAGER_URL` and `PIM_CODING_MANAGER_TOKEN`) gives it a `ComputeProvider`, which runs the `pi` and vendor-CLI turns; without one a sandbox harness answers 503 and `amp` orbs still run;
+ * - an OpenShell gateway (`PIM_OPENSHELL_GATEWAY`, see `./openshell.ts`) gives it a `ComputeProvider`, which runs the `pi` and vendor-CLI turns; without one a sandbox harness answers 503 and `amp` orbs still run;
  * - the person's harness logins and Amp key live in the vault, sealed under the deployment's keys (`PIM_KEK_*`), so Amp and the vendor CLIs need them;
  * - a git host: the GitHub App (`PIM_GITHUB_APP_ID`, `PIM_GITHUB_APP_PRIVATE_KEY` or `PIM_GITHUB_PRIVATE_KEY`) and/or Gitea (`PIM_GITEA_BASE_URL`, `PIM_GITEA_CLIENT_ID`, `PIM_GITEA_CLIENT_SECRET`), reached through `ProviderGitHost`; without one a thread can't be pushed or merged;
  * - Amp's origin is `PIM_AMP_BASE_URL` (https://ampcode.com).
@@ -22,7 +22,6 @@ import { ProviderRegistry, type GitProvider } from "@pim/coding/git-broker/provi
 import { claudeCode } from "@pim/coding/harness/claude-code";
 import { codex } from "@pim/coding/harness/codex";
 import { mistralVibe } from "@pim/coding/harness/vibe";
-import { ComposeWorkspaceProvider } from "@pim/coding/workspace/compose";
 import type { WorkspaceProvider } from "@pim/coding/workspace/types";
 import type { EnvelopeCrypto, ObjectStore } from "@pim/v2-contracts/platform";
 import { type ApprovalFiled, Authz } from "@pim/v2-forge/authz";
@@ -52,6 +51,7 @@ import { ForgeVault } from "@pim/v2-forge/vault";
 import { WorkspaceAgentComputeProvider } from "@pim/v2-forge/workspace-agent";
 import { ForgeWorker } from "@pim/v2-forge/worker";
 import type { Harness } from "@pim/v2-forge/harnesses";
+import { brokerEndpoint, openShellProvider } from "./openshell.ts";
 import pg from "pg";
 
 type Env = Record<string, string | undefined>;
@@ -61,7 +61,7 @@ const unavailable = (what: string) => new Proxy({}, { get: (_t, name) => () => P
 /** What a test replaces: the parts that reach outside Pim and have no local stand-in over the network. Set before the roles start. */
 export type ForgeOverrides = Partial<{
 	compute: ComputeProvider | null;
-	/** The sandbox manager's workspaces, where a harness sign-in runs; null without a manager. */
+	/** The OpenShell gateway's workspaces, where a harness sign-in runs; null without a gateway. */
 	workspaces: WorkspaceProvider | null;
 	git: GitHost;
 	gitUpstream: GitUpstream;
@@ -90,7 +90,7 @@ export type ForgeParts = {
 	compute: ComputeProvider | null;
 	/** The pi models a person's coding threads may run on: their own catalog. */
 	models: PiPortDeps["models"];
-	/** The sandbox manager's workspaces, where a harness sign-in runs; null without a manager. */
+	/** The OpenShell gateway's workspaces, where a harness sign-in runs; null without a gateway. */
 	workspaces: WorkspaceProvider | null;
 	git: GitHost;
 	gitUpstream: GitUpstream;
@@ -119,15 +119,15 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 	// Without a configured signing key a process signs with its own, so the broker tokens it issues die with it: fine for a trial, set one in a deployment.
 	const credentials = new Credentials(db, env.PIM_CODING_SIGNING_KEY ?? randomBytes(32).toString("base64url"), clock, opts.scoped ?? false);
 	const publicUrl = env.PIM_PUBLIC_URL ?? "";
-	// Where a workspace reaches the git broker: Pim's public address, or `PIM_CODING_BROKER_URL` where that isn't reachable from a workspace (a Compose stack with no public HTTPS address: the egress proxy's `EGRESS_INTERNAL_HOSTS` then lists it).
+	// Where a workspace reaches the git broker: Pim's public address, or `PIM_CODING_BROKER_URL` where that isn't reachable from a workspace (a Compose stack with no public HTTPS address: `host.openshell.internal:<port>` of the published front door).
 	const brokerUrl = env.PIM_CODING_BROKER_URL || publicUrl;
 
-	const workspaces: WorkspaceProvider | null = env.PIM_CODING_MANAGER_URL && env.PIM_CODING_MANAGER_TOKEN ? new ComposeWorkspaceProvider({ managerUrl: env.PIM_CODING_MANAGER_URL, token: env.PIM_CODING_MANAGER_TOKEN, ...(overrides.fetch ? { fetch: overrides.fetch } : {}) }) : null;
+	const workspaces: WorkspaceProvider | null = overrides.workspaces !== undefined ? overrides.workspaces : openShellProvider(env);
 	const compute: ComputeProvider | null =
 		overrides.compute !== undefined
 			? overrides.compute
 			: workspaces
-				? new WorkspaceAgentComputeProvider(workspaces, { ...(env.PIM_CODING_IMAGE ? { image: env.PIM_CODING_IMAGE } : {}), egressAllow: [...(brokerUrl ? [new URL(brokerUrl).hostname] : []), ...(env.PIM_CODING_EGRESS ?? "").split(",").map((h) => h.trim()).filter(Boolean)] })
+				? new WorkspaceAgentComputeProvider(workspaces, { ...(env.PIM_CODING_IMAGE ? { image: env.PIM_CODING_IMAGE } : {}), egressAllow: [...brokerEndpoint(brokerUrl), ...(env.PIM_CODING_EGRESS ?? "").split(",").map((h) => h.trim()).filter(Boolean)] })
 				: null;
 
 	const vault = crypto ? new ForgeVault(db, crypto) : null;
@@ -147,7 +147,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 	const git: GitHost = overrides.git ?? (hostConfigured ? new ProviderGitHost(providerDeps) : unavailable("configure the GitHub App or Gitea"));
 	const gitUpstream: GitUpstream = overrides.gitUpstream ?? providerUpstream(providerDeps);
 
-	// Turns: pi on pi-durable and PostgreSQL, and the three vendor CLIs, in the sandbox the manager makes. Amp needs no sandbox, only the person's key.
+	// Turns: pi on pi-durable and PostgreSQL, and the three vendor CLIs, in the sandbox OpenShell makes. Amp needs no sandbox, only the person's key.
 	const turns: Partial<Record<Harness, TurnPort>> = {};
 	const models = overrides.models ?? ownerModels(db, crypto, env);
 	if (compute) {
@@ -175,10 +175,10 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 		refreshCredentials: compute ? async (thread, handle) => void (await refreshGitCredentials({ compute, credentials, publicUrl: brokerUrl }, thread, handle)) : undefined,
 		autopush: env.PIM_CODING_AUTOPUSH !== "0",
 		prepareWorkspace: compute
-			? async (thread, handle, o) => {
+			? async (thread, handle) => {
 					const save = (await db.query("select head_sha, object_key from pim_forge.forge_autosaves where thread_id = $1", [thread.threadId])).rows[0];
 					const got = save ? await objects.get(save.object_key as string) : null;
-					await prepareCheckout({ compute, credentials, publicUrl: brokerUrl }, thread, handle, got && save ? { bundle: got.body, head: save.head_sha as string } : null, { restored: o?.restored === true });
+					await prepareCheckout({ compute, credentials, publicUrl: brokerUrl }, thread, handle, got && save ? { bundle: got.body, head: save.head_sha as string } : null);
 				}
 			: undefined,
 	});
@@ -195,7 +195,7 @@ export function forgeHttp(parts: ForgeParts, o: { authenticate: Authenticate; cr
 	const vault = (owner: string) => new ForgeVault(scopedDb(db, owner), o.crypto);
 	// A sign-in or a key makes the person's threads that waited for it go on, under their own scope.
 	const resume = async (owner: string, harness: string) => void (await parts.forge.scopedTo(owner).resumeAfterLogin(owner, harness));
-	// Harness sign-ins run in a short-lived sandbox of the manager, so they are offered where there is one.
+	// Harness sign-ins run in a short-lived sandbox, so they are offered where there is a gateway.
 	const login = new HarnessLogins({
 		provider: parts.workspaces,
 		image: parts.env.PIM_CODING_IMAGE ?? "pim-workspace:local",
@@ -223,7 +223,7 @@ export type ForgeLoopOptions = { databaseUrl: string; pollMs?: number; stallMs?:
  */
 export async function startForgeLoops(parts: ForgeParts, o: ForgeLoopOptions): Promise<() => Promise<void>> {
 	const fail = o.onError ?? ((what, error) => console.error(JSON.stringify({ event: "pim.forge.loop_failed", what, error: String((error as Error)?.message ?? error).slice(0, 300) })));
-	// A deployment with a sandbox manager and no pool yet gets one, so a first thread can start.
+	// A deployment with a gateway and no pool yet gets one, so a first thread can start.
 	if (parts.compute && !(await parts.db.query("select 1 from pim_forge.forge_pools limit 1")).rows.length) await parts.scheduler.upsertPool({ poolId: parts.env.PIM_CODING_DEFAULT_POOL ?? "default", provider: parts.compute.id, size: Number(parts.env.PIM_CODING_POOL_SIZE ?? 10) });
 	let stopped = false;
 	let pending = false;

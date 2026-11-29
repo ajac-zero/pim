@@ -115,22 +115,6 @@ export const SETUP_TIMEOUT_MS = 15 * 60_000;
 /** How fast a snapshot restores, in MB (10^6 bytes) of the stored snapshot a second, for a provider that doesn't say (`capabilities.restoreMBps`): about what the first live restores did. */
 export const DEFAULT_RESTORE_MB_PER_S = 8;
 
-/** How long restoring a snapshot of `bytes` is expected to take, in ms, on a provider that restores `restoreMBps` MB a second. */
-export function estimatedRestoreMs(bytes: number, restoreMBps: number = DEFAULT_RESTORE_MB_PER_S): number {
-	return bytes / (restoreMBps * 1_000);
-}
-
-/**
- * Whether a snapshot is worth keeping for the threads after it: only when
- * restoring it is expected to take less time than the setup did, so a
- * restore is never slower than running the setup again (from the warm
- * dependency cache), at the provider's own restore rate. A snapshot whose
- * backend doesn't report its size is kept, as before sizes were known.
- */
-export function snapshotWorthKeeping(setupMs: number, snapshotBytes: number | null, restoreMBps: number = DEFAULT_RESTORE_MB_PER_S): boolean {
-	return snapshotBytes === null || estimatedRestoreMs(snapshotBytes, restoreMBps) < setupMs;
-}
-
 /** The most of a failure kept on the thread. */
 export const MAX_ENVIRONMENT_ERROR_CHARS = 500;
 

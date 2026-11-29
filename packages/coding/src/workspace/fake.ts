@@ -19,10 +19,10 @@ import {
 	WorkspaceNotFoundError,
 	WorkspaceUnsupportedError,
 	WorkspacePathError,
-	type WorkspaceProvider,
+	type LegacyWorkspace,
+	type LegacyWorkspaceProvider,
 	type WorkspaceRef,
 	type WorkspaceSpec,
-	type Workspace,
 	type WorkspaceState,
 	type WorkspaceStatus,
 } from "./types";
@@ -32,7 +32,7 @@ type Node = { type: "dir"; mode: number; mtimeMs: number } | { type: "file"; dat
 type Nodes = Map<string, Node>;
 
 /** What a registered command receives. `killed` resolves when the command is killed by a timeout or an abort, and a handler that waits should stop then. */
-export type FakeCommandContext = { argv: string[]; cwd: string; env: Record<string, string>; stdin: string; killed: Promise<void>; workspace: Workspace };
+export type FakeCommandContext = { argv: string[]; cwd: string; env: Record<string, string>; stdin: string; killed: Promise<void>; workspace: LegacyWorkspace };
 
 /** What a registered command produces: its output and exit code (0 when absent). */
 export type FakeCommandResult = { stdout?: string; stderr?: string; code?: number };
@@ -150,7 +150,7 @@ class Kill {
 	}
 }
 
-class FakeWorkspace implements Workspace {
+class FakeWorkspace implements LegacyWorkspace {
 	state: WorkspaceState = "running";
 	nodes: Nodes = new Map();
 	/** Background processes started with `spawn`; they end with the session. */
@@ -441,9 +441,9 @@ function cloneNodes(nodes: Nodes): Nodes {
 }
 
 /** A provider whose workspaces live in memory. Its shell understands `echo`, `cat`, `sleep`, `ln -s`, `spawn` and `ps` (background processes, which a suspend ends), `curl` (which only reaches hosts the egress policy allows), and `sh -c` over `;`-separated `echo`, `exit` and those commands, with `>&2` after a command. `register` adds or replaces a command by name. Environment snapshots are copies of a workspace's files, kept per person and key as the sandbox manager keeps them. */
-export class FakeWorkspaceProvider implements WorkspaceProvider {
+export class FakeWorkspaceProvider implements LegacyWorkspaceProvider {
 	readonly id: string;
-	readonly capabilities: WorkspaceProvider["capabilities"];
+	readonly capabilities: LegacyWorkspaceProvider["capabilities"];
 	private handlers = new Map<string, FakeCommandHandler>();
 	private workspaces = new Map<string, { workspace: FakeWorkspace; createdAt: number }>();
 	private keptVolumes = new Map<string, Nodes>();
@@ -507,7 +507,7 @@ export class FakeWorkspaceProvider implements WorkspaceProvider {
 		return ref;
 	}
 
-	async get(ref: WorkspaceRef): Promise<Workspace | null> {
+	async get(ref: WorkspaceRef): Promise<LegacyWorkspace | null> {
 		const found = this.workspaces.get(ref.sessionId);
 		return found?.workspace.ref.id === ref.id ? found.workspace : null;
 	}

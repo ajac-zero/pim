@@ -1,7 +1,7 @@
-# Minimal workspace image: the tools a coding agent needs, the coding harness CLIs, plus agentd as the entrypoint.
-# Build from the repository root:  docker build -t pim-workspace workspace-agentd
-# The last stage picks the flavor: `compose` (default) for the sandbox manager, `cloudflare` (build arg FLAVOR, set by
-# wrangler.jsonc) for Cloudflare Containers.
+# The workspace image: the tools a coding agent needs and the coding harness CLIs. OpenShell runs it as a sandbox (its own runtime is the entrypoint, so the image has none)
+# and Pim's commands and files go through the gateway.  Build:  docker build -t pim-workspace:local workspace-agentd
+# The last stage picks the flavor: `compose` (default), the image above, or `cloudflare` (build arg FLAVOR, set by wrangler.jsonc), which adds agentd for the Cloudflare
+# Containers binding the fence Worker still declares.
 
 # Mistral Vibe's CLI, unmodified, for coding threads whose harness is `mistral-vibe` (docs/coding-vibe.md).
 # Pinned: bump it on purpose, after checking `vibe --help`, its streaming output and export.json against
@@ -59,40 +59,35 @@ COPY --from=vibe /opt/vibe /opt/vibe
 RUN ln -s /opt/vibe/bin/vibe /usr/local/bin/vibe \
 	&& vibe --version
 
-# Node's image already has a uid 1000 user; agentd runs as uid 10001.
+# Node's image already has a uid 1000 user; the workspace runs as uid 10001 (the policy Pim creates sandboxes with names it).
 RUN groupadd --gid 10001 workspace \
 	&& useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash workspace \
-	&& mkdir -p /workspace /opt/agentd /caches/pnpm /caches/npm /caches/cargo /caches/cargo-target /caches/pip /caches/uv \
-	&& chown workspace:workspace /workspace \
-	&& chown -R workspace:workspace /caches
+	&& mkdir -p /workspace \
+	&& chown workspace:workspace /workspace
 
 # A global prefix the runtime user can write, so `npm install -g` works at run time; the pinned CLIs above stay in /usr/local/bin.
 RUN mkdir -p /home/workspace/.npm-global && chown 10001:10001 /home/workspace/.npm-global
 ENV NPM_CONFIG_PREFIX=/home/workspace/.npm-global PATH=/home/workspace/.npm-global/bin:$PATH
 
-# mise keeps what it installs, its shims and its global configuration under the home directory at run time, /workspace,
-# so an environment snapshot keeps the toolchains a thread provisioned. Its shims come first on the PATH, so every
+# mise keeps what it installs, its shims and its global configuration under the home directory at run time, /workspace.
+# Its shims come first on the PATH, so every
 # command, the agent's included, runs the versions the repository pins rather than the image's own Node and pnpm. It
 # answers yes and trusts the checkout's mise.toml: the checkout's code runs in the workspace anyway.
 COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
 RUN mise --version
 ENV MISE_YES=1 MISE_TRUSTED_CONFIG_PATHS=/workspace PATH=/workspace/.local/share/mise/shims:$PATH
 
-COPY --chown=root:root *.mjs package.json /opt/agentd/
-
+# A numeric user and the workspace as the working directory, as OpenShell's Docker driver wants them.
 USER 10001:10001
 WORKDIR /workspace
-# Managers mount their own volume here; keep the image root snapshot-compatible for Cloudflare.
-EXPOSE 8787
-ENV AGENTD_ROOT=/workspace AGENTD_PORT=8787
 
-# tini reaps the orphans that exec leaves behind. AGENTD_TOKEN must be provided at run time.
-ENTRYPOINT ["tini", "--", "node", "/opt/agentd/server.mjs"]
-
-# Cloudflare Containers: the same image, with the container CA trusted and agentd started as the workspace user
-# by workspace-agentd/cloudflare-entrypoint.sh.
+# Cloudflare Containers: the same image plus agentd, with the container CA trusted and agentd started as the workspace user
+# by workspace-agentd/cloudflare-entrypoint.sh. agentd runs as uid 10001, and its token must be provided at run time.
 FROM compose AS cloudflare
 USER root
+COPY --chown=root:root *.mjs package.json /opt/agentd/
+EXPOSE 8787
+ENV AGENTD_ROOT=/workspace AGENTD_PORT=8787
 COPY cloudflare-entrypoint.sh /usr/local/bin/cloudflare-entrypoint
 RUN apt-get update && apt-get install -y --no-install-recommends util-linux \
     && rm -rf /var/lib/apt/lists/* \

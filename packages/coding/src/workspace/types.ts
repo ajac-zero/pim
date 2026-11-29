@@ -97,7 +97,7 @@ export type FileStat = { name: string; type: "file" | "dir" | "symlink"; size: n
 /** A workspace's own state, as far as the backend can tell. */
 export type WorkspaceStatus = { state: WorkspaceState; diskBytes?: number; cpu?: number; mem?: number };
 
-/** One running (or stopped) workspace. Every path is under `/workspace`, written absolute or relative to it; a path that leaves it, by `..` or through a symlink, throws `WorkspacePathError`. */
+/** One running workspace: what the harness runner, the pi tools, the vault and the git checkout use of it. A path is absolute or relative to `/workspace`; what a command or a path may reach is the backend's own confinement (OpenShell's Landlock policy), not a check here. */
 export interface Workspace {
 	/** Runs a command, streaming its output and ending with one exit event. It never throws for a failing command; a non-zero exit is an event. Iterating starts the command and the timeout. */
 	exec(cmd: string[], o: ExecOptions): AsyncIterable<ExecEvent>;
@@ -105,12 +105,16 @@ export interface Workspace {
 	readFile(p: string): Promise<Uint8Array>;
 	/** Writes a whole file, making parent directories, replacing what was there. `mode` is the permission bits, 0o644 when absent. */
 	writeFile(p: string, data: Uint8Array, mode?: number): Promise<void>;
-	/** Lists the entries of a directory, sorted by name. */
+	/** Lists the entries of a directory, sorted by name; a symlink is described itself. */
 	list(p: string): Promise<FileStat[]>;
-	/** Describes one path, following symlinks. Throws `WorkspaceFileError` when it does not exist. */
+	/** Describes one path (a symlink itself, as `list` does). Throws `WorkspaceFileError` when it does not exist. */
 	stat(p: string): Promise<FileStat>;
 	/** Removes a file, a symlink (not what it points to) or a directory with everything in it. Throws `WorkspaceFileError` when it does not exist. */
 	remove(p: string): Promise<void>;
+}
+
+/** What only the older backends (the in-memory fake, Cloudflare Sandbox) offer of a workspace besides `Workspace`; no caller outside their tests uses it. */
+export interface LegacyWorkspace extends Workspace {
 	/** Captures the files so `restore` can return to them. Throws when the provider's `capabilities.snapshot` is false. */
 	snapshot(): Promise<SnapshotRef>;
 	/** Replaces the files with those of a snapshot taken from this workspace. */
@@ -123,10 +127,22 @@ export interface Workspace {
 	start(): Promise<void>;
 }
 
-/** A way of making workspaces. */
+/** A way of making workspaces: what Forge and the harness sign-ins use of one. */
 export interface WorkspaceProvider {
-	/** A stable name for the backend, such as "compose" or "fake". */
+	/** A stable name for the backend, such as "openshell" or "fake". */
 	id: string;
+	/** Makes a workspace, or returns the one that already exists for `spec.sessionId`. Throws `WorkspaceCapacityError` when the backend is full. */
+	create(spec: WorkspaceSpec): Promise<WorkspaceRef>;
+	/** Opens a workspace, or returns null when it does not exist. */
+	get(ref: WorkspaceRef): Promise<Workspace | null>;
+	/** Deletes a workspace and its files; destroying one that is already gone does nothing. */
+	destroy(ref: WorkspaceRef): Promise<void>;
+	/** Lists the workspaces that exist, optionally narrowed. */
+	list(filter?: WorkspaceFilter): Promise<WorkspaceInfo[]>;
+}
+
+/** What only the older backends offer of a provider besides `WorkspaceProvider`: session suspension, keep-alive, egress injection and environment snapshots. */
+export interface LegacyWorkspaceProvider extends WorkspaceProvider {
 	/** What the backend can do; callers and the conformance suite check it before relying on optional features. */
 	capabilities: {
 		/** Whether `snapshot` and `restore` work. */
@@ -148,14 +164,10 @@ export interface WorkspaceProvider {
 		/** Whether `spec.egress.inject` is applied by the backend, outside the workspace. */
 		egressInjection: boolean;
 	};
-	/** Makes a workspace, or returns the one that already exists for `spec.sessionId`. Throws `WorkspaceCapacityError` when the backend is full. */
-	create(spec: WorkspaceSpec): Promise<WorkspaceRef>;
 	/** Opens a workspace, or returns null when it does not exist. */
-	get(ref: WorkspaceRef): Promise<Workspace | null>;
+	get(ref: WorkspaceRef): Promise<LegacyWorkspace | null>;
 	/** Deletes a workspace; destroying one that is already gone does nothing. With `keepVolume` its files are kept, and creating again for the same session brings them back. */
 	destroy(ref: WorkspaceRef, o?: { keepVolume?: boolean }): Promise<void>;
-	/** Lists the workspaces that exist, optionally narrowed. */
-	list(filter?: WorkspaceFilter): Promise<WorkspaceInfo[]>;
 	/** Stops the workspace and frees what it runs on, keeping its files: every process in it is gone, and the session ends. Suspending a suspended workspace does nothing. Throws `WorkspaceUnsupportedError` when `capabilities.suspendResume` is false. */
 	suspend(ref: WorkspaceRef): Promise<void>;
 	/**

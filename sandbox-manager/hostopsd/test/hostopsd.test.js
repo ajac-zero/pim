@@ -6,7 +6,7 @@ import { afterEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createDaemon, loadConfig } from '../hostopsd.js'
 import { redact } from '../ops.js'
-import { HOSTOPS_TOKEN, MANAGER_TOKEN, setup } from '../support/harness.js'
+import { HOSTOPS_TOKEN, setup } from '../support/harness.js'
 
 const ENTRY = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'hostopsd.js')
 let h
@@ -36,10 +36,11 @@ async function op(d, name, args) {
 	return r
 }
 const ran = (tool, pred = () => true) => h.calls().filter((c) => c.tool === tool && pred(c.args))
-const upCalls = () => ran('up').map((c) => c.buildSha)
+// How many times the stack was brought up (`pim.sh up`).
+const ups = () => ran('pimsh', (a) => a[0] === 'up').length
 
 describe('deploy', () => {
-	test('fast-forwards to origin/main, rebuilds and checks health', async () => {
+	test('fast-forwards to origin/main, rebuilds and brings the stack up healthy', async () => {
 		const d = await start()
 		const r = await op(d, 'deploy', {})
 		assert.equal(r.state, 'succeeded', r.summary)
@@ -47,13 +48,11 @@ describe('deploy', () => {
 		assert.equal(h.head(), h.repo.c3)
 		assert.deepEqual({ previous: r.data.previous, target: r.data.target }, { previous: h.repo.c2, target: h.repo.c3 })
 		assert.match(r.summary, new RegExp(`Deployed ${h.repo.c3.slice(0, 12)} \\(was ${h.repo.c2.slice(0, 12)}\\)`))
-		assert.deepEqual(upCalls(), [h.short(h.repo.c3)])
+		assert.equal(ups(), 1)
 		assert.ok(ran('git', (a) => a.includes('fetch')).length === 1)
-		// up.sh runs in sandbox-manager/ with the manager's environment, not hostopsd's credential.
-		const up = ran('up')[0]
-		assert.equal(up.cwd, path.join(h.repo.checkout, 'sandbox-manager'))
-		assert.equal(up.managerToken, MANAGER_TOKEN)
-		assert.ok(up.env.includes('PROXY_ADMIN_TOKEN'))
+		// pim.sh runs in the stack's directory, and what it is given is not hostopsd's credential.
+		const up = ran('pimsh', (a) => a[0] === 'up')[0]
+		assert.equal(up.cwd, h.env.PIM_COMPOSE_DIR)
 		assert.ok(!up.env.includes('HOSTOPS_TOKEN'))
 		assert.equal(d.state.deploy, null)
 		assert.deepEqual(d.state.deploys.map((x) => x.commit), [h.repo.c3])
@@ -71,38 +70,23 @@ describe('deploy', () => {
 		assert.deepEqual(await d.step(), { exit: true })
 	})
 
-	test('rolls back when the manager does not become healthy', async () => {
+	test('rolls back when the stack does not come up, and reports failed when the rollback does not either', async () => {
 		const d = await start()
-		h.mgr.unhealthy = [h.repo.c3]
+		h.setFake({ upFail: [h.short(h.repo.c3)] })
 		const r = await op(d, 'deploy', {})
 		assert.equal(r.state, 'rolled_back', r.summary)
 		assert.equal(r.ok, false)
-		assert.match(r.summary, /failed at health: the manager was not healthy at \w+ within 1 s: \/health is not ok/)
+		assert.match(r.summary, /failed at up: .*unhealthy/)
 		assert.match(r.summary, /Rolled back to \w+, which is healthy/)
 		assert.equal(h.head(), h.repo.c2)
 		assert.equal(h.deployed(), h.short(h.repo.c2))
-		assert.deepEqual(upCalls(), [h.short(h.repo.c3), h.short(h.repo.c2)])
+		assert.equal(ups(), 2)
 		assert.equal(d.state.deploy, null)
 		assert.deepEqual(d.state.deploys, [])
-	})
-
-	test('rolls back when up.sh fails', async () => {
-		const d = await start({ fake: { upFail: [] } })
-		h.setFake({ upFail: [h.repo.c3] })
-		const r = await op(d, 'deploy', {})
-		assert.equal(r.state, 'rolled_back', r.summary)
-		assert.match(r.summary, /failed at up\.sh: up\.sh exited with 1: compose build failed/)
-		assert.equal(h.head(), h.repo.c2)
-	})
-
-	test('reports failed when the rollback fails too', async () => {
-		const d = await start()
-		h.setFake({ upFail: [h.repo.c3] })
-		h.mgr.unhealthy = [h.repo.c2]
-		const r = await op(d, 'deploy', {})
-		assert.equal(r.state, 'failed')
-		assert.match(r.summary, /The rollback to \w+ also failed at health: .* needs attention/)
-		assert.deepEqual(upCalls(), [h.short(h.repo.c3), h.short(h.repo.c2)])
+		h.setFake({ upFail: [h.short(h.repo.c3), h.short(h.repo.c2)] })
+		const both = await op(d, 'deploy', {})
+		assert.equal(both.state, 'failed')
+		assert.match(both.summary, /The rollback to \w+ also failed at up: .* needs attention/)
 		assert.equal(d.state.deploy, null)
 	})
 
@@ -112,7 +96,7 @@ describe('deploy', () => {
 		assert.equal(r.state, 'failed')
 		assert.match(r.summary, /not a fast-forward of the current commit/)
 		assert.equal(h.head(), h.repo.c2)
-		assert.deepEqual(upCalls(), [])
+		assert.equal(ups(), 0)
 		const byHash = await op(d, 'deploy', { ref: h.repo.s1.slice(0, 10) })
 		assert.equal(byHash.state, 'succeeded', byHash.summary)
 		assert.equal(h.head(), h.repo.s1)
@@ -134,9 +118,10 @@ describe('deploy', () => {
 		const r = await op(d, 'deploy', { ref: 'origin/nope' })
 		assert.equal(r.state, 'failed')
 		assert.match(r.summary, /origin\/nope does not name a commit/)
-		assert.deepEqual(upCalls(), [])
+		assert.equal(ups(), 0)
 	})
 })
+
 
 describe('rollback', () => {
 	test('goes to an ancestor of HEAD', async () => {
@@ -154,7 +139,7 @@ describe('rollback', () => {
 		assert.match(r.summary, /neither an ancestor/)
 		const missing = await op(d, 'rollback', { commit: '0123456789abcdef' })
 		assert.match(missing.summary, /is not a commit in the checkout/)
-		assert.deepEqual(upCalls(), [])
+		assert.equal(ups(), 0)
 		assert.equal(h.head(), h.repo.c2)
 	})
 
@@ -169,14 +154,15 @@ describe('rollback', () => {
 
 	test('does not roll back again when it fails', async () => {
 		const d = await start()
-		h.mgr.unhealthy = [h.repo.c1]
+		h.setFake({ upFail: [h.short(h.repo.c1)] })
 		const r = await op(d, 'rollback', { commit: h.repo.c1 })
 		assert.equal(r.state, 'failed')
 		assert.match(r.summary, /nothing more was tried/)
-		assert.deepEqual(upCalls(), [h.short(h.repo.c1)])
+		assert.equal(ups(), 1)
 		assert.equal(h.head(), h.repo.c1)
 	})
 })
+
 
 describe('crash recovery', () => {
 	const interrupted = (status, extra = {}) => {
@@ -184,16 +170,17 @@ describe('crash recovery', () => {
 		writeFileSync(h.env.HOSTOPSD_STATE_FILE, JSON.stringify({ deploy: { kind: 'deploy', opId: 'op-crash', previous: h.repo.c2, target: h.repo.c3, status, pid: 999999, bootId: 'old', startedAt: new Date().toISOString(), ...extra }, deploys: [], pendingResults: [] }))
 	}
 
-	test('rolls back a deploy that was running and is unhealthy, then reports it', async () => {
-		h = await setup()
-		// It died after checking out c3, before up.sh finished: the manager still runs c2.
+	test('rolls back a deploy that was running and whose stack does not come up, then reports it', async () => {
+		h = await setup({ fake: { upFail: [] } })
+		h.setFake({ upFail: [h.short(h.repo.c3)] })
+		// It died after checking out c3, before the stack was up: the stack still runs c2.
 		const { execFileSync } = await import('node:child_process')
 		execFileSync('git', ['checkout', '--quiet', '--detach', h.repo.c3], { cwd: h.repo.checkout })
 		interrupted('running')
 		const d = await daemon()
 		assert.equal(d.state.deploy, null)
 		assert.equal(h.head(), h.repo.c2)
-		assert.deepEqual(upCalls(), [h.short(h.repo.c2)])
+		assert.equal(ups(), 2)
 		await d.step()
 		const r = h.pim.results.at(-1)
 		assert.equal(r.id, 'op-crash')
@@ -201,17 +188,16 @@ describe('crash recovery', () => {
 		assert.match(r.summary, /hostopsd restarted during the deploy/)
 	})
 
-	test('reports success for a deploy that had finished', async () => {
+	test('brings the stack up again for a deploy that had checked out its target, and reports success', async () => {
 		h = await setup()
 		const { execFileSync } = await import('node:child_process')
 		execFileSync('git', ['checkout', '--quiet', '--detach', h.repo.c3], { cwd: h.repo.checkout })
-		writeFileSync(path.join(h.tmp, 'fake', 'deployed'), h.short(h.repo.c3))
-		interrupted('running')
+				interrupted('running')
 		const d = await daemon()
 		await d.step()
 		const r = h.pim.results.at(-1)
 		assert.equal(r.state, 'succeeded', r.summary)
-		assert.deepEqual(upCalls(), [])
+		assert.equal(ups(), 1)
 		assert.equal(d.state.deploys[0].commit, h.repo.c3)
 	})
 
@@ -223,7 +209,7 @@ describe('crash recovery', () => {
 		const r = h.pim.results.at(-1)
 		assert.equal(r.state, 'rolled_back')
 		assert.match(r.summary, /still at \w+, which is healthy/)
-		assert.deepEqual(upCalls(), [])
+		assert.equal(ups(), 0)
 	})
 
 	test('does not touch a deploy another live process holds', async () => {
@@ -246,6 +232,7 @@ describe('crash recovery', () => {
 	})
 })
 
+
 describe('one op at a time', () => {
 	test('a second op while one runs is refused', async () => {
 		h = await setup()
@@ -260,21 +247,8 @@ describe('one op at a time', () => {
 	})
 })
 
-describe('restart, logs, slots, stats', () => {
-	test('restart runs docker compose restart for the service', async () => {
-		const d = await start()
-		const r = await op(d, 'restart', { service: 'egress-proxy' })
-		assert.equal(r.state, 'succeeded')
-		const c = ran('docker')
-		assert.deepEqual(c.map((x) => x.args), [['compose', 'restart', 'egress-proxy']])
-		assert.equal(c[0].cwd, path.join(h.repo.checkout, 'sandbox-manager'))
-		assert.equal(c[0].buildSha, h.short(h.repo.c2))
-		h.setFake({ restartFail: true })
-		const f = await op(d, 'restart', { service: 'sandbox-manager' })
-		assert.equal(f.state, 'failed')
-		assert.match(f.summary, /docker compose restart sandbox-manager exited with 1: no such service/)
-	})
 
+describe('restart and logs', () => {
 	test('restart hostopsd exits after the result is delivered', async () => {
 		const d = await start()
 		h.pim.resultFailures = 1
@@ -287,138 +261,12 @@ describe('restart, logs, slots, stats', () => {
 		assert.deepEqual(ran('docker'), [])
 	})
 
-	test('logs are redacted and capped', async () => {
-		const secretB64 = 'eyJhbGciOiJIUzI1NiJ9AbCdEfGh1234567890xyzQ'
-		const logsText = [
-			'sandbox-manager-docker-socket-proxy-1  | started /home/azureuser/pim/sandbox-manager/src/main.js',
-			'sandbox-manager  | authorization: Bearer abc.def-123',
-			`sandbox-manager  | token ${'0123456789abcdef'.repeat(3)} and ${secretB64}==`,
-			`sandbox-manager  | MANAGER_TOKEN=${MANAGER_TOKEN} proxy proxy-admin-secret-value`,
-			'x'.repeat(70 * 1024),
-			'last line',
-		].join('\n')
-		const d = await start({ fake: { logsText } })
-		const r = await op(d, 'logs', { service: 'sandbox-manager', lines: 50 })
-		assert.equal(r.state, 'succeeded', r.summary)
-		assert.deepEqual(ran('docker').map((c) => c.args), [['compose', 'logs', '--no-color', '--tail', '50', 'sandbox-manager']])
-		assert.equal(r.data.truncated, true)
-		assert.ok(Buffer.byteLength(JSON.stringify(r)) < 64 * 1024 + 4096)
-		assert.match(r.data.text, /last line/)
-		// Without the cap, check every redaction on the same text.
-		const short = redact(logsText.split('\n').slice(0, 4).join('\n'), [MANAGER_TOKEN, 'proxy-admin-secret-value'])
-		assert.match(short, /sandbox-manager-docker-socket-proxy-1 {2}\| started \/home\/azureuser\/pim\/sandbox-manager\/src\/main\.js/)
-		assert.match(short, /Bearer \[redacted\]/)
-		for (const secret of ['abc.def-123', '0123456789abcdef0123', secretB64, MANAGER_TOKEN, 'proxy-admin-secret-value']) assert.ok(!short.includes(secret), secret)
+	test("reads hostopsd's own log from the journal, redacting what looks like a credential", async () => {
+		const d = await start({ fake: { journalText: 'hostopsd | authorization: Bearer abc.def-123' } })
 		const j = await op(d, 'logs', { service: 'hostopsd', lines: 3 })
 		assert.equal(j.state, 'succeeded')
 		assert.deepEqual(ran('journalctl').map((c) => c.args), [['--unit', 'hostopsd', '--lines', '3', '--no-pager', '--output', 'short-iso']])
-	})
-
-	test('set_slot_limit sets maxConcurrent and confirms it', async () => {
-		const d = await start()
-		const r = await op(d, 'set_slot_limit', { maxConcurrent: 3 })
-		assert.equal(r.state, 'succeeded', r.summary)
-		assert.equal(h.mgr.maxConcurrent, 3)
-		assert.deepEqual(r.data.config, { maxConcurrent: 3, source: 'override' })
-		h.mgr.ignoreConfig = true
-		assert.match((await op(d, 'set_slot_limit', { maxConcurrent: 5 })).summary, /accepted maxConcurrent 5 but \/health reports 3/)
-		h.mgr.noConfig = true
-		assert.match((await op(d, 'set_slot_limit', { maxConcurrent: 5 })).summary, /no PUT \/config yet/)
-	})
-
-	test('stats reports the host, docker and the manager', async () => {
-		const d = await start()
-		h.mgr.running = 1
-		const r = await op(d, 'stats', {})
-		assert.equal(r.state, 'succeeded', r.summary)
-		assert.equal(r.data.errors, undefined)
-		assert.equal(r.data.commit, h.repo.c2)
-		assert.equal(r.data.manager.commit, h.short(h.repo.c2))
-		assert.equal(r.data.disk.root.path, '/')
-		assert.equal(r.data.disk.dockerRoot.path, '/')
-		assert.ok(r.data.memory.totalBytes > 0)
-		assert.equal(r.data.containers.length, 3)
-		assert.equal(r.data.dockerDf[0].type, 'Images')
-		assert.match(r.summary, /2 containers running; manager \w+ with 1 of 4 slots in use/)
-	})
-})
-
-describe('deploying while sessions run', () => {
-	test('waits for the manager to be idle, then deploys, logging both', async () => {
-		const d = await start({ manager: { running: 2 } })
-		const t = setInterval(() => d.logs.some((l) => /deferring/.test(l)) && ((h.mgr.running = 0), clearInterval(t)), 20)
-		const r = await op(d, 'deploy', {})
-		assert.equal(r.state, 'succeeded', r.summary)
-		assert.match(r.summary, /^Waited for the manager to be idle\. Deployed/)
-		assert.ok(d.logs.some((l) => /deploy: deferring, the manager runs 2 sessions/.test(l)))
-		assert.ok(d.logs.some((l) => /deploy: the manager is idle, proceeding/.test(l)))
-		assert.deepEqual(upCalls(), [h.short(h.repo.c3)])
-	})
-
-	test('goes ahead after the timeout when sessions are still running, and says so', async () => {
-		const d = await start({ manager: { running: 1 } })
-		const started = Date.now()
-		const r = await op(d, 'deploy', {})
-		assert.ok(Date.now() - started >= 500)
-		assert.equal(r.state, 'succeeded', r.summary)
-		assert.match(r.summary, /Went ahead with 1 sessions still running after waiting 1 s/)
-		assert.ok(d.logs.some((l) => /proceeding anyway/.test(l)))
-	})
-
-	test('does not wait when it is idle, for a rollback, or for a restart of another service', async () => {
-		const d = await start({ manager: { running: 1 } })
-		await op(d, 'restart', { service: 'egress-proxy' })
-		assert.equal((await op(d, 'rollback', { commit: h.repo.c1 })).state, 'succeeded')
-		assert.equal(d.logs.filter((l) => /deferring/.test(l)).length, 0)
-	})
-
-	test('waits before restarting the manager itself', async () => {
-		const d = await start({ manager: { running: 1 } })
-		const t = setInterval(() => d.logs.some((l) => /deferring/.test(l)) && ((h.mgr.running = 0), clearInterval(t)), 20)
-		const r = await op(d, 'restart', { service: 'sandbox-manager' })
-		assert.match(r.summary, /^Waited for the manager to be idle\. Restarted sandbox-manager/)
-	})
-})
-
-describe('sessions across a deploy', () => {
-	const sess = (...ids) => ids.map((sessionId) => ({ sessionId, state: 'running' }))
-
-	test('reports that every session survived', async () => {
-		const d = await start({ manager: { sessionList: sess('aaaaaaaa-1', 'bbbbbbbb-2', 'cccccccc-3') } })
-		const r = await op(d, 'deploy', {})
-		assert.equal(r.state, 'succeeded', r.summary)
-		assert.deepEqual(r.data.sessions, { runningBefore: 3, runningAfter: 3, survived: true, lost: [] })
-		assert.match(r.summary, /3 sessions running before, 3 after, all survived/)
-	})
-
-	test('names a session that did not come back, ignoring stopped ones', async () => {
-		const d = await start()
-		h.mgr.sessionList = () => [...sess('aaaaaaaa-1', ...(h.deployed() === h.short(h.repo.c3) ? [] : ['bbbbbbbb-2'])), { sessionId: 'dddddddd-4', state: 'stopped' }]
-		const r = await op(d, 'deploy', {})
-		assert.equal(r.state, 'succeeded', r.summary)
-		assert.deepEqual(r.data.sessions, { runningBefore: 2, runningAfter: 1, survived: false, lost: ['bbbbbbbb-2'] })
-		assert.match(r.summary, /2 sessions running before, 1 after; lost 1: bbbbbbbb/)
-	})
-
-	test('says so when the manager did not list its sessions before', async () => {
-		const d = await start({ manager: { noSessions: true } })
-		const r = await op(d, 'deploy', {})
-		assert.equal(r.state, 'succeeded', r.summary)
-		assert.equal(r.data.sessions.survived, null)
-		assert.equal(r.data.sessions.runningBefore, null)
-		assert.match(r.summary, /did not list its sessions before or after/)
-	})
-
-	test('waits for sessions to reconnect after the manager is healthy', async () => {
-		const d = await start()
-		let polls = 0
-		h.mgr.sessionList = () => {
-			if (h.deployed() !== h.short(h.repo.c3)) return sess('aaaaaaaa-1', 'bbbbbbbb-2')
-			return ++polls < 4 ? sess('aaaaaaaa-1') : sess('aaaaaaaa-1', 'bbbbbbbb-2')
-		}
-		const r = await op(d, 'deploy', {})
-		assert.ok(polls >= 4)
-		assert.deepEqual(r.data.sessions, { runningBefore: 2, runningAfter: 2, survived: true, lost: [] })
+		assert.match(j.data.text, /Bearer \[redacted\]/)
 	})
 })
 
@@ -483,10 +331,10 @@ describe('talking to Pim', () => {
 			['deploy', { ref: '--upload-pack=touch' }],
 			['rollback', { commit: `abc1234; touch ${m}` }],
 			['rollback', { commit: `abc1234$(touch ${m})` }],
-			['restart', { service: `sandbox-manager && touch ${m}` }],
+			['restart', { service: `gate && touch ${m}` }],
 			['logs', { service: 'hostopsd', lines: `5; touch ${m}` }],
 			['logs', { service: `hostopsd;touch ${m}`, lines: 5 }],
-			['set_slot_limit', { maxConcurrent: `2; touch ${m}` }],
+			['update', { tag: `x; touch ${m}` }],
 			['stats', { cmd: `touch ${m}` }],
 		]
 		for (const [name, args] of attempts) {
@@ -508,6 +356,7 @@ describe('talking to Pim', () => {
 		assert.deepEqual(ran('git', (a) => a.includes('fetch')), [])
 	})
 })
+
 
 describe('exec', () => {
 	const exec = (d, command, extra = {}) => op(d, 'exec', { command, ...extra })
@@ -546,11 +395,11 @@ describe('exec', () => {
 		assert.equal(nf.data.exitCode, 127)
 	})
 
-	test('runs with a minimal environment: no credential of hostopsd or the manager', async () => {
+	test('runs with a minimal environment: no credential of hostopsd or the stack', async () => {
 		const d = await start()
 		const r = await exec(d, 'env | sort')
 		const names = r.data.output.split('\n').map((l) => l.split('=')[0])
-		for (const name of ['HOSTOPS_TOKEN', 'MANAGER_TOKEN', 'PROXY_ADMIN_TOKEN', 'HOSTOPS_URL', 'PIM_CHECKOUT']) assert.ok(!names.includes(name), name)
+		for (const name of ['HOSTOPS_TOKEN', 'POSTGRES_PASSWORD', 'PIM_COMPOSE_DIR', 'HOSTOPS_URL', 'PIM_CHECKOUT']) assert.ok(!names.includes(name), name)
 		assert.ok(names.includes('PATH'))
 	})
 
@@ -610,9 +459,8 @@ describe('exec', () => {
 		const d = await start()
 		const bearer = 'abc.def-ghi_jkl'
 		const command = [
-			`echo ${MANAGER_TOKEN}`,
+			'echo db-password-value-123',
 			`echo "token ${HOSTOPS_TOKEN}"`,
-			'echo proxy-admin-secret-value',
 			`echo "Authorization: Bearer ${bearer}"`,
 			'echo sk-test1234567890abcdefgh',
 			'echo AKIAIOSFODNN7EXAMPLE',
@@ -624,7 +472,7 @@ describe('exec', () => {
 		].join('; ')
 		const r = await exec(d, command)
 		const reported = JSON.stringify(r)
-		for (const secret of [MANAGER_TOKEN, HOSTOPS_TOKEN, 'proxy-admin-secret-value', bearer, 'sk-test1234567890abcdefgh', 'AKIAIOSFODNN7EXAMPLE', 'ghp_abcdefghijklmnopqrstuvwxyz0123456789', 'hunter2hunter2', 'p4ss w0rd', 'c2lnbmF0dXJl']) {
+		for (const secret of ['db-password-value-123', HOSTOPS_TOKEN, bearer, 'sk-test1234567890abcdefgh', 'AKIAIOSFODNN7EXAMPLE', 'ghp_abcdefghijklmnopqrstuvwxyz0123456789', 'hunter2hunter2', 'p4ss w0rd', 'c2lnbmF0dXJl']) {
 			assert.ok(!reported.includes(secret), `${secret} reached Pim`)
 			assert.ok(!d.logs.join('\n').includes(secret), `${secret} reached the log`)
 		}
@@ -686,6 +534,22 @@ describe('exec', () => {
 		h = await setup()
 		const { HOSTOPS_TOKEN: _, ...rest } = h.env
 		assert.throws(() => loadConfig(rest), /HOSTOPS_TOKEN is not set/)
+	})
+})
+
+
+describe('which stack an install looks after', () => {
+	test('takes an install without HOSTOPSD_STACK for the Compose stack when its directory is one, and refuses the removed source stack', async () => {
+		h = await setup()
+		const { HOSTOPSD_STACK, ...installedBefore } = h.env
+		assert.equal(loadConfig(installedBefore).composeDir, h.env.PIM_COMPOSE_DIR)
+		// Neither a stack that is not Compose, nor the source stack's settings, nor another stack's name.
+		assert.throws(() => loadConfig({ ...installedBefore, PIM_COMPOSE_DIR: h.tmp }), /is not a Compose stack/)
+		assert.throws(() => loadConfig({ ...installedBefore, MANAGER_ENV_FILE: '/srv/pim/sandbox-manager/.env' }), /removed source-built sandbox manager stack/)
+		assert.throws(() => loadConfig({ ...installedBefore, MANAGER_URL: 'http://127.0.0.1:8080' }), /removed source-built/)
+		assert.throws(() => loadConfig({ ...h.env, HOSTOPSD_STACK: 'sandbox-manager' }), /HOSTOPSD_STACK=sandbox-manager is not supported/)
+		// Said outright, Compose does not depend on what else is in the environment.
+		assert.equal(loadConfig({ ...h.env, MANAGER_ENV_FILE: '/x' }).composeDir, h.env.PIM_COMPOSE_DIR)
 	})
 })
 

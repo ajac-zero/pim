@@ -108,6 +108,68 @@ function networkPolicies(allow: readonly string[]) {
 
 const state = (phase: SandboxRef["phase"]): WorkspaceState => (phase === "ready" || phase === "completed" ? "running" : phase === "provisioning" || phase === "starting" ? "creating" : phase === "stopped" || phase === "stopping" || phase === "suspended" || phase === "suspending" ? "stopped" : "gone");
 
+/**
+ * What serializes a sandbox's restarts. Restarting is how a command's descendants are ended (the gateway's own timeout and cancellation leave them running), so it ends every process in the sandbox: while one
+ * is under way no operation starts, each operation in flight is cancelled and fails with `WorkspaceLostError`, and every caller that wants a restart gets the one in progress. A restart that failed leaves
+ * the sandbox refused until one succeeds, since what the old commands left running may be alive.
+ */
+class Lease {
+	#restarting: Promise<void> | undefined;
+	#failed = false;
+	readonly #inflight = new Set<AbortController>();
+
+	constructor(
+		private readonly verify: () => Promise<void>,
+		private readonly stopAndStart: () => Promise<void>,
+	) {}
+
+	/** Resolves when the sandbox may be used: no restart under way (or the last one failed and a new one succeeds) and its disk verified. */
+	async ready(): Promise<void> {
+		for (;;) {
+			if (this.#restarting) {
+				await this.#restarting.catch(() => {});
+				continue;
+			}
+			if (this.#failed) await this.restart();
+			return this.verify();
+		}
+	}
+
+	/** Registers an operation about to start, or null when a restart began since `ready` resolved (ask again). `done` takes it out. */
+	track(): { signal: AbortSignal; restarted: () => boolean; done: () => void } | null {
+		if (this.#restarting) return null;
+		const controller = new AbortController();
+		this.#inflight.add(controller);
+		return { signal: controller.signal, restarted: () => controller.signal.aborted, done: () => void this.#inflight.delete(controller) };
+	}
+
+	/** Cancels what is in flight, stops the sandbox and starts it again. No abort signal reaches the calls that do it, so a caller's cancellation cannot leave it half done. */
+	restart(): Promise<void> {
+		if (this.#restarting) return this.#restarting;
+		const run = (async () => {
+			for (const controller of this.#inflight) controller.abort();
+			this.#inflight.clear();
+			try {
+				await this.stopAndStart();
+			} catch (error) {
+				throw error instanceof WorkspaceLostError || error instanceof WorkspaceUnboundedError ? error : new WorkspaceLostError(`The sandbox could not be restarted to end what a command left running (${error instanceof Error ? error.message : String(error)})`);
+			}
+		})();
+		this.#restarting = run;
+		run.then(
+			() => {
+				this.#failed = false;
+				if (this.#restarting === run) this.#restarting = undefined;
+			},
+			() => {
+				this.#failed = true;
+				if (this.#restarting === run) this.#restarting = undefined;
+			},
+		);
+		return run;
+	}
+}
+
 export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 	readonly id = "openshell";
 	readonly #connect: () => Promise<OpenShellSandboxes>;
@@ -116,6 +178,8 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 	readonly #readySeconds: number;
 	/** The sandboxes (by the gateway's id) whose disk was verified, so no command of Pim's runs in one before it is. */
 	readonly #verified = new Map<string, Promise<void>>();
+	/** One per sandbox (by the gateway's id), shared by every workspace opened on it. */
+	readonly #leases = new Map<string, Lease>();
 
 	/** `sandboxes` is the SDK's `SandboxClient`, or a stand-in, or what makes it on the first call (tried again after a failure). */
 	constructor(sandboxes: OpenShellSandboxes | (() => Promise<OpenShellSandboxes>), o: Pick<OpenShellOptions, "diskQuotaMiB" | "readySeconds">) {
@@ -186,7 +250,7 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 		let done = this.#verified.get(id);
 		if (!done) {
 			done = (async () => {
-				const r = await new OpenShellWorkspace(await this.#sandboxes(), name, async () => {}, async () => {}).run(["sh", "-c", VERIFY_SCRIPT, "pim-verify", WORKSPACE_ROOT, ...WRITABLE], {});
+				const r = await new OpenShellWorkspace(await this.#sandboxes(), name, new Lease(async () => {}, async () => {})).run(["sh", "-c", VERIFY_SCRIPT, "pim-verify", WORKSPACE_ROOT, ...WRITABLE], {});
 				const [size, blocks] = r.stdout.toString("utf8").trim().split(" ").map(Number);
 				const total = (size ?? 0) * (blocks ?? 0);
 				if (r.code === DIFFERENT_DEVICE) throw new WorkspaceUnboundedError(`A path the workload may write is on another mount than the root filesystem, which the Docker daemon's disk cap does not cover (${r.stderr.trim()})`);
@@ -218,7 +282,9 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 
 	#open(sandboxes: OpenShellSandboxes, found: SandboxRef): Workspace {
 		// Nothing runs before the disk is verified, and a sandbox restarted after a timeout or abort is verified again.
-		return new OpenShellWorkspace(sandboxes, found.name, () => this.#verify(found.id, found.name), () => this.#restart(found.id, found.name));
+		let lease = this.#leases.get(found.id);
+		if (!lease) this.#leases.set(found.id, (lease = new Lease(() => this.#verify(found.id, found.name), () => this.#restart(found.id, found.name))));
+		return new OpenShellWorkspace(sandboxes, found.name, lease);
 	}
 
 	async get(ref: WorkspaceRef): Promise<Workspace | null> {
@@ -257,32 +323,44 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 
 /** One sandbox's commands and files. Files are plain commands (`cat`, `find`, `rm`, `mv`) run with sh, so the image needs a POSIX shell and GNU coreutils and findutils, as the workspace image has. */
 export class OpenShellWorkspace implements Workspace {
-	/** `ready` resolves once the sandbox's disk is verified (and rejects when it is not): every operation waits for it. `restart` ends every process in the sandbox. */
+	/** The lease waits for the sandbox's disk to be verified (and refuses when it is not) before every operation, and restarts it when a command must be ended. */
 	constructor(
 		private readonly sandboxes: OpenShellSandboxes,
 		private readonly name: string,
-		private readonly ready: () => Promise<void>,
-		private readonly restart: () => Promise<void>,
+		private readonly lease: Lease,
 	) {}
+
+	async #acquire() {
+		for (;;) {
+			await this.lease.ready();
+			const tracked = this.lease.track();
+			if (tracked) return tracked;
+		}
+	}
 
 	async *exec(cmd: string[], o: ExecOptions): AsyncIterable<ExecEvent> {
 		if (cmd.length === 0 || cmd.some((arg) => typeof arg !== "string" || arg.includes("\0"))) throw new TypeError("A command is a list of strings without NUL bytes");
 		const env = Object.entries(o.env ?? {});
 		for (const [key, value] of env) if (!ENV_NAME.test(key) || typeof value !== "string" || value.includes("\0")) throw new TypeError(`Not an environment variable: ${key}`);
-		await this.ready();
+		if (o.signal?.aborted) return yield { type: "exit", code: null, signal: "SIGKILL" };
+		await this.lease.ready();
 		let argv = cmd;
+		let envFile: string | undefined;
 		if (env.length > 0) {
 			// The gateway logs the start of every command line, environment included, so a value (a key, a login code) goes in through a file and never through the request.
-			const file = `/tmp/.pim-env-${randomBytes(8).toString("hex")}`;
+			envFile = `/tmp/.pim-env-${randomBytes(8).toString("hex")}`;
 			const text = env.map(([key, value]) => `export ${key}='${value.replaceAll("'", "'\\''")}'\n`).join("");
-			const written = await this.run(["sh", "-c", 'umask 077; cat > "$1"', "pim-env", file], { stdin: Buffer.from(text) });
+			const written = await this.run(["sh", "-c", 'umask 077; cat > "$1"', "pim-env", envFile], { stdin: Buffer.from(text) });
 			if (written.code !== 0) throw new WorkspaceFileError(`The command's environment could not be written: ${written.stderr.trim()}`);
-			argv = ["sh", "-c", '. "$1"; rm -f "$1"; shift; exec "$@"', "pim-env", file, ...cmd];
+			argv = ["sh", "-c", '. "$1"; rm -f "$1"; shift; exec "$@"', "pim-env", envFile, ...cmd];
 		}
+		// What a command that did not run to its end leaves behind: its environment file (the shell removes it only once it has started).
+		const forget = () => (envFile ? this.run(["rm", "-f", "--", envFile], {}).then(() => {}, () => {}) : Promise.resolve());
 		const seconds = Math.max(1, Math.ceil(o.timeoutMs / 1000));
 		const started = Date.now();
 		const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
 		let exit: number | undefined;
+		const tracked = await this.#acquire();
 		try {
 			for await (const event of this.sandboxes.execStream(this.name, argv, {
 				workdir: posix.resolve(WORKSPACE_ROOT, o.cwd ?? "."),
@@ -290,7 +368,7 @@ export class OpenShellWorkspace implements Workspace {
 				timeoutSecs: seconds,
 				...(o.stdin === undefined ? {} : { stdin: Buffer.from(o.stdin) }),
 				noLoginShell: true,
-				...(o.signal ? { signal: o.signal } : {}),
+				signal: o.signal ? AbortSignal.any([o.signal, tracked.signal]) : tracked.signal,
 			})) {
 				if ("type" in event) exit = event.exitCode;
 				else {
@@ -299,13 +377,23 @@ export class OpenShellWorkspace implements Workspace {
 				}
 			}
 		} catch (error) {
+			tracked.done();
 			if (o.signal?.aborted) {
-				// The gateway ends the stream but leaves the command, and what it started, running: the sandbox is restarted, which ends them all and keeps the files.
+				// The gateway ends the stream but leaves the command, and what it started, running: the sandbox is restarted, which ends them all and keeps the files. Nothing is reported before it is done.
 				await this.#endEverything();
+				await forget();
 				return yield { type: "exit", code: null, signal: "SIGKILL" };
+			}
+			if (tracked.restarted()) {
+				// Another command's timeout or abort restarted the sandbox under this one.
+				await this.#endEverything();
+				await forget();
+				throw new WorkspaceLostError("The sandbox was restarted, to end another command that had to be stopped, while this one ran, so it was ended. The workspace's files are kept.");
 			}
 			if (error instanceof SdkError && error.code === "not_found") throw new WorkspaceNotFoundError(`Sandbox ${this.name} no longer exists`);
 			throw new WorkspaceLostError(`The gateway stopped answering while the command ran, so it was ended (${error instanceof Error ? error.message : String(error)}). The workspace's files are kept.`);
+		} finally {
+			tracked.done();
 		}
 		for (const stream of ["stdout", "stderr"] as const) {
 			const data = decoders[stream].decode();
@@ -315,19 +403,13 @@ export class OpenShellWorkspace implements Workspace {
 		// The gateway reports a command it timed out as 124; one that exits 124 on its own, well before its time, is not that.
 		if (exit === 124 && Date.now() - started >= seconds * 1000 - 1500) {
 			await this.#endEverything();
+			await forget();
 			yield { type: "exit", code: null, signal: "SIGKILL", timedOut: true };
-		} else if (exit === 143) {
-			// Killed by SIGTERM, which Pim never sends: what ends a command when the gateway restarts under it.
-			yield { type: "exit", code: null, signal: "SIGTERM" };
 		} else yield { type: "exit", code: exit };
 	}
 
-	async #endEverything(): Promise<void> {
-		try {
-			await this.restart();
-		} catch (error) {
-			throw error instanceof WorkspaceLostError || error instanceof WorkspaceUnboundedError ? error : new WorkspaceLostError(`The sandbox could not be restarted to end what the command left running (${error instanceof Error ? error.message : String(error)})`);
-		}
+	#endEverything(): Promise<void> {
+		return this.lease.restart();
 	}
 
 	/** Runs a command to its end, keeping its output as bytes. */
@@ -336,22 +418,26 @@ export class OpenShellWorkspace implements Workspace {
 		let stderr = "";
 		let code: number | null = null;
 		const seconds = Math.max(1, Math.ceil((o.timeoutMs ?? 120_000) / 1000));
+		const tracked = await this.#acquire();
 		try {
-			for await (const event of this.sandboxes.execStream(this.name, cmd, { workdir: WORKSPACE_ROOT, environment: {}, timeoutSecs: seconds, ...(o.stdin ? { stdin: Buffer.from(o.stdin) } : {}), noLoginShell: true })) {
+			for await (const event of this.sandboxes.execStream(this.name, cmd, { workdir: WORKSPACE_ROOT, environment: {}, timeoutSecs: seconds, noLoginShell: true, signal: tracked.signal, ...(o.stdin ? { stdin: Buffer.from(o.stdin) } : {}) })) {
 				if ("type" in event) code = event.exitCode;
 				else if (event.stream === "stdout") out.push(event.data);
 				else stderr += event.data.toString("utf8");
 			}
 		} catch (error) {
+			if (tracked.restarted()) throw new WorkspaceLostError("The sandbox was restarted, to end a command that had to be stopped, while this operation ran. The workspace's files are kept.");
 			if (error instanceof SdkError && error.code === "not_found") throw new WorkspaceNotFoundError(`Sandbox ${this.name} no longer exists`);
 			throw new WorkspaceLostError(`The gateway stopped answering (${error instanceof Error ? error.message : String(error)})`);
+		} finally {
+			tracked.done();
 		}
 		return { code, stdout: Buffer.concat(out), stderr: stderr.slice(-2000) };
 	}
 
 	/** Runs a script with the paths as its arguments, never interpolated into it. Exit 44 and 45 are the file errors. */
 	async #script(script: string, args: string[], o: { stdin?: Uint8Array } = {}) {
-		await this.ready();
+		await this.lease.ready();
 		const r = await this.run(["sh", "-c", script, "pim-file", ...args], o);
 		if (r.code === NOT_FOUND) throw new WorkspaceFileError(`No such file or directory: ${args[0]}`);
 		if (r.code === IS_DIRECTORY) throw new WorkspaceFileError(`Is a directory: ${args[0]}`);
@@ -368,7 +454,7 @@ export class OpenShellWorkspace implements Workspace {
 	}
 
 	async writeFile(p: string, data: Uint8Array, mode = 0o644): Promise<void> {
-		await this.ready();
+		await this.lease.ready();
 		const path = this.#abs(p);
 		const octal = (mode & 0o7777).toString(8);
 		// Written beside the file and moved into place, so a reader never sees half of it and a symlink at `path` is replaced, not followed.

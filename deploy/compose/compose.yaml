@@ -357,6 +357,8 @@ services:
     environment:
       OPENSHELL_GATEWAY_CONFIG: /etc/openshell/gateway.toml
       OPENSHELL_DB_URL: "sqlite:/var/lib/pim-openshell/gateway.db?mode=rwc"
+      # The gateway logs the first 120 characters of every command line it runs (crates/openshell-server/src/grpc/sandbox.rs, at info). RUST_LOG, which it reads before OPENSHELL_LOG_LEVEL, keeps everything else at info and silences that module's info events (warnings and errors still show).
+      RUST_LOG: "info,openshell_server::grpc::sandbox=warn"
       # Where the gateway keeps the supervisor binary it takes from its image: the host's Docker resolves the bind mount, so the path is the same on the host and in here.
       XDG_DATA_HOME: /var/lib/pim-openshell
       HOME: /var/lib/pim-openshell

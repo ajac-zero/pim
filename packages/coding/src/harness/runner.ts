@@ -377,8 +377,8 @@ export class HarnessRunner {
 		// A command the workspace itself cut off, short of any limit of the turn's: say how long it really ran, not what the turn's limit was.
 		if (exit?.timedOut) return ended("timeout", `The workspace stopped the turn's command after ${Math.max(1, Math.round((Date.now() - startedAt) / 60_000))} minutes, short of any limit of the turn's`);
 		if (this.#stalled) return ended("stalled", `The turn made no progress for ${Math.round((this.#deps.stallMs ?? STALL_MS) / 60_000)} minutes, so it was stopped`);
-		// A SIGTERM Pim never sent: the sandbox's gateway went down under the command, so the turn is cut off, not failed. Its files and the vendor session are kept, and the next turn resumes them.
-		if (!result && exit?.signal === "SIGTERM") return ended("workspace_lost", `The sandbox's gateway restarted while ${harness.name} ran, so its turn was ended; the next turn resumes the session`);
+		// A SIGTERM Pim never sent, and no result: most likely the sandbox's gateway went down under the command (OpenShell reports that as exit 143, the same status a CLI that handles SIGTERM itself would return, so the two cannot be told apart), and the turn is cut off, not failed. Its files and the vendor session are kept, and the next turn resumes them.
+		if (!result && (exit?.signal === "SIGTERM" || exit?.code === 143)) return ended("workspace_lost", `The sandbox's gateway most likely restarted while ${harness.name} ran (it was ended by SIGTERM), so its turn was ended; the next turn resumes the session`);
 		if (authFailed !== null || (!result && harness.loginFailure?.test(stderr))) return ended("login_required", `${harness.name} isn't signed in: connect it again`);
 		if (result) {
 			if (result.ok) return { status: "done", sessionId, sessionCostUsd: result.sessionCostUsd, usage: sum(usage), sessionUsage, model, lines: count };

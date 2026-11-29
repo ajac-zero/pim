@@ -901,7 +901,16 @@ describe("a CLI harness run", () => {
 		const runner = await prepared(options);
 		const result = await runner.run(TURN, null);
 		expect(result).toMatchObject({ status: "unanswered", reason: "workspace_lost" });
-		expect(result.detail).toContain("gateway restarted");
+		expect(result.detail).toContain("SIGTERM");
+	});
+
+	it("treats a CLI that exits 143 without a result as cut off too, since OpenShell reports a command ended by SIGTERM that way", async () => {
+		const { workspace, log } = scripted(async function* () {
+			yield { type: "stdout", data: `${lines("turn")[0]}\n` };
+			yield { type: "exit", code: 143 };
+		});
+		const { options } = deps(workspace, log);
+		expect(await (await prepared(options)).run(TURN, null)).toMatchObject({ status: "unanswered", reason: "workspace_lost" });
 	});
 
 	it("stops a turn that prints nothing for the stall window as stalled, with SIGINT", async () => {

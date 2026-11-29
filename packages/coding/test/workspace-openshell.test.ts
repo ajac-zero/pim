@@ -291,14 +291,56 @@ describe("OpenShellWorkspaceProvider", () => {
 			expect(await collect(ws.exec(["echo", "again"], { timeoutMs: 5000 }))).toContainEqual({ type: "stdout", data: "again\n" });
 		});
 
-		it("reports a command ended by SIGTERM, which is what a gateway restart does to it, as such", async () => {
-			const original = gateway.execStream.bind(gateway);
-			gateway.execStream = async function* (name, command, options) {
-				if (command[0] !== "term") return yield* original(name, command, options);
-				yield { type: "exit", exitCode: 143 };
-			};
-			expect((await collect(ws.exec(["term"], { timeoutMs: 1000 }))).at(-1)).toEqual({ type: "exit", code: null, signal: "SIGTERM" });
+		it("reports a command that exits 143 as exiting 143: that status alone does not say the gateway restarted", async () => {
+			expect((await collect(ws.exec(["sh", "-c", "exit 143"], { timeoutMs: 5000 }))).at(-1)).toEqual({ type: "exit", code: 143 });
 			expect(gateway.restarts).toEqual([]);
+		});
+
+		it("returns from an abort only after the sandbox is stopped and started again, and cancels what else ran in it", async () => {
+			const order: string[] = [];
+			const stop = gateway.stop.bind(gateway);
+			const start = gateway.start.bind(gateway);
+			gateway.stop = async (name) => (order.push("stop"), await new Promise((r) => setTimeout(r, 100)), stop(name));
+			gateway.start = async (name) => (order.push("start"), start(name));
+			const abort = new AbortController();
+			const other = collect(ws.exec(["sleep", "30"], { timeoutMs: 60_000 })).then(() => "returned", (e) => e);
+			const aborted = collect(ws.exec(["sleep", "30"], { timeoutMs: 60_000, signal: abort.signal })).then((events) => (order.push("returned"), events));
+			await new Promise((r) => setTimeout(r, 300));
+			abort.abort();
+			expect(await aborted).toEqual([{ type: "exit", code: null, signal: "SIGKILL" }]);
+			expect(order).toEqual(["stop", "start", "returned"]);
+			expect(await other).toBeInstanceOf(WorkspaceLostError);
+			expect(gateway.restarts).toEqual(["run"]);
+		});
+
+		it("waits an operation that starts during a restart until the restart is done, and makes one restart for two timeouts at once", async () => {
+			const stop = gateway.stop.bind(gateway);
+			gateway.stop = async (name) => (await new Promise((r) => setTimeout(r, 300)), stop(name));
+			const a = new AbortController();
+			const b = new AbortController();
+			const first = collect(ws.exec(["sleep", "30"], { timeoutMs: 60_000, signal: a.signal }));
+			const second = collect(ws.exec(["sleep", "30"], { timeoutMs: 60_000, signal: b.signal }));
+			await new Promise((r) => setTimeout(r, 200));
+			a.abort();
+			b.abort();
+			await new Promise((r) => setTimeout(r, 50));
+			const during = collect(ws.exec(["echo", "x"], { timeoutMs: 5000 }));
+			expect(gateway.sandboxes.get("run")!.phase).toBe("ready");
+			await Promise.all([first, second, during]);
+			expect(gateway.restarts).toEqual(["run"]);
+		});
+
+		it("refuses every operation after a restart that failed, until one succeeds", async () => {
+			const stop = gateway.stop.bind(gateway);
+			gateway.stop = async () => {
+				throw new Error("stop refused");
+			};
+			const abort = new AbortController();
+			setTimeout(() => abort.abort(), 100);
+			await expect(collect(ws.exec(["sleep", "30"], { timeoutMs: 60_000, signal: abort.signal }))).rejects.toBeInstanceOf(WorkspaceLostError);
+			await expect(collect(ws.exec(["echo", "x"], { timeoutMs: 5000 }))).rejects.toBeInstanceOf(WorkspaceLostError);
+			gateway.stop = stop;
+			expect(await collect(ws.exec(["echo", "x"], { timeoutMs: 5000 }))).toContainEqual({ type: "stdout", data: "x\n" });
 		});
 
 		it("gives a command its environment through a file, so no secret is in a request the gateway logs", async () => {

@@ -220,8 +220,9 @@ describe.skipIf(!live)("OpenShell, live", () => {
 				}
 			}).map((c) => docker("inspect", "-f", "{{.Name}}", c));
 		const leaks = { grantFile: holding("pimgit_LIVE_TOKEN"), envSecret: holding("pimenv_LIVE_ENV_SECRET"), argvSecret: holding("pimargv_LIVE_ARGV_SECRET") };
-		// A secret in a command's arguments IS logged by the gateway (its first 120 characters, at info level): measured here to keep the rule honest, and why Pim passes secrets by file and environment only.
+		// The gateway logs the start of every command line at info; compose.yaml's RUST_LOG silences that module, so even a secret a command carries in its arguments is not in a log. The test fails when it is, and so when the filter stops working.
 		report.containersWhoseLogsHold = leaks;
+		expect(leaks.argvSecret, "a secret in the command's arguments").toEqual([]);
 		expect(leaks.grantFile, "the grant, which goes by file").toEqual([]);
 		expect(leaks.envSecret, "a secret in the command's environment").toEqual([]);
 	});

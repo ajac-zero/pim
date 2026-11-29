@@ -104,12 +104,18 @@ const FILESYSTEM = {
 };
 
 /** `*.example.com` in an allowlist means any subdomain (OpenShell's `**.example.com`); a plain host, with a port after a colon when it isn't 443, is that host. A workspace reaches hosts by name only: an address (an IP literal) or localhost is refused, as the egress proxy this replaces refused it. */
+/**
+ * Hosts whose requests carry an encoded slash, which OpenShell's L7 path canonicalizer rejects unless the endpoint opts in (`allow_encoded_slash`): the npm registry's address for a scoped package is `/@scope%2fname`, so without this
+ * npm and pnpm cannot fetch any `@scope/package` (the connection is reset), a native binary package of pnpm 12 and most real dependency trees among them. Only the registry's own host, for which the form is the protocol.
+ */
+const ENCODED_SLASH_HOSTS: ReadonlySet<string> = new Set(["registry.npmjs.org"]);
+
 function networkPolicies(allow: readonly string[]) {
 	const entries = allow.map((entry, index) => {
 		const [host, port] = entry.split(":") as [string, string | undefined];
 		if (!host || isIP(host) || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".") || (port !== undefined && !(/^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535))) throw new TypeError(`Not a host a workspace may reach: ${entry}`);
 		const pattern = host.startsWith("*.") ? `**.${host.slice(2)}` : host;
-		return [`egress_${index}`, { name: entry, endpoints: [{ host: pattern, port: port === undefined ? 443 : Number(port) }], binaries: [{ path: "/**" }] }] as const;
+		return [`egress_${index}`, { name: entry, endpoints: [{ host: pattern, port: port === undefined ? 443 : Number(port), ...(ENCODED_SLASH_HOSTS.has(host) ? { allowEncodedSlash: true } : {}) }], binaries: [{ path: "/**" }] }] as const;
 	});
 	return Object.fromEntries(entries);
 }

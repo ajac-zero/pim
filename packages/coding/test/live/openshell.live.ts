@@ -277,6 +277,8 @@ describe.skipIf(!live)("OpenShell, live", () => {
 			expect(result, `${step.script}: ${why}`).toMatchObject({ outcome: "ok" });
 		}
 		report.bootstrap = steps;
+		// A scoped package's address on the npm registry carries an encoded slash, which the gateway's path canonicalizer rejects unless the endpoint allows it: the connection was reset, and with it every `@scope/package` install.
+		expect((await sh(ws, "curl -sS -o /dev/null -m 60 -w '%{http_code}' 'https://registry.npmjs.org/@pnpm%2fexe.linux-x64'")).out.trim()).toBe("200");
 		// The harness's vendor host answers (any HTTP status: the policy let the connection through), and a host the policy does not name is refused.
 		expect((await sh(ws, "curl -sS -o /dev/null -m 30 -w '%{http_code}' https://api.anthropic.com/")).out.trim()).toMatch(/^[1-5]\d\d$/);
 		expect((await sh(ws, "curl -sS -o /dev/null -m 30 -w '%{http_code}' https://example.org/ 2>&1; true")).out).not.toMatch(/^[1-5]\d\d$/);

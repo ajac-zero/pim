@@ -146,8 +146,10 @@ describe("OpenShellWorkspaceProvider", () => {
 
 	it("makes one network rule for each host of the build and harness allowlist, which is what a deployment gives every workspace", async () => {
 		await provider.create(spec("build", { egress: { allow: ["pim.example.com:8443", ...BUILD_EGRESS, ...claudeCode.egress] } }));
-		const rules = Object.values((gateway.created[0] as any).policy.networkPolicies as Record<string, any>).map((rule) => `${rule.endpoints[0].host}:${rule.endpoints[0].port}`);
-		expect(rules).toEqual(["pim.example.com:8443", ...BUILD_EGRESS.map((h) => `${h}:443`), ...claudeCode.egress.map((h) => `${h}:443`)]);
+		const endpoints = Object.values((gateway.created[0] as any).policy.networkPolicies as Record<string, any>).map((rule) => rule.endpoints[0]);
+		expect(endpoints.map((e) => `${e.host}:${e.port}`)).toEqual(["pim.example.com:8443", ...BUILD_EGRESS.map((h) => `${h}:443`), ...claudeCode.egress.map((h) => `${h}:443`)]);
+		// Only the npm registry may carry an encoded slash (a scoped package's address is `/@scope%2fname`); no other host is told to accept one.
+		expect(endpoints.filter((e) => e.allowEncodedSlash).map((e) => e.host)).toEqual(["registry.npmjs.org"]);
 	});
 
 	it("refuses an egress entry that is an address, localhost or malformed, so a workspace reaches hosts by name only", async () => {

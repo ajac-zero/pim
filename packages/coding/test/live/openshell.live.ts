@@ -52,9 +52,14 @@ describe.skipIf(!live)("OpenShell, live", () => {
 	let udpPort = 0;
 	let udpPackets = 0;
 	const servers: { close: () => void }[] = [];
-	/** MiB used on the filesystem of Docker's overlay2 directory: the size-bounded XFS image. */
-	const usedOn = (path: string) => Number(execFileSync("df", ["--output=used", "-B1", path], { encoding: "utf8" }).split("\n")[1]!.trim()) / 1048576;
-	const used = () => usedOn("/var/lib/docker/overlay2");
+	/** MiB used inside the XFS filesystem of Docker's overlay2 directory (root-only, hence sudo). */
+	const used = () => Number(execFileSync("sudo", ["-n", "df", "--output=used", "-B1", "/var/lib/docker/overlay2"], { encoding: "utf8" }).split("\n")[1]!.trim()) / 1048576;
+	/** The XFS image is a file on the runner's own filesystem: what it costs there is its allocated blocks (a sparse file costs only what was written), and its apparent size is the most it can ever cost. */
+	const image = () => {
+		const [blocks, size] = execFileSync("stat", ["-c", "%b %s", process.env.OPENSHELL_LIVE_BACKING_IMAGE!], { encoding: "utf8" }).trim().split(" ").map(Number) as [number, number];
+		return { allocatedMiB: (blocks * 512) / 1048576, apparentMiB: size / 1048576 };
+	};
+	const outerUsed = () => Number(execFileSync("df", ["--output=used", "-B1", process.env.OPENSHELL_LIVE_BACKING_IMAGE!], { encoding: "utf8" }).split("\n")[1]!.trim()) / 1048576;
 
 	beforeAll(async () => {
 		// The gateway was just started by compose: wait until it answers.
@@ -266,12 +271,13 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const df = await sh(ws, "df -m /workspace | tail -1");
 		report.dfInsideSandbox = df.out.trim();
 		const before = used();
-		const rootBefore = usedOn("/var/lib/docker");
+		const imageBefore = image();
+		const outerBefore = outerUsed();
 		const fill = await sh(ws, "dd if=/dev/zero of=/workspace/fill bs=1M count=3000 2>&1; ls -l /workspace/fill | awk '{print $5}'", { timeoutMs: 180_000 });
 		const filled = Number(fill.out.trim().split("\n").at(-1));
 		const during = used();
 		const tmp = await sh(ws, "dd if=/dev/zero of=/tmp/fill bs=1M count=3000 2>&1", { timeoutMs: 180_000 });
-		report.diskFill = { filledBytes: filled, hostUsedDeltaMiB: during - before, dockerRootFsDeltaMiB: usedOn("/var/lib/docker") - rootBefore, ddMessage: fill.out.trim().split("\n").slice(0, 2).join(" | "), tmpMessage: tmp.out.trim().split("\n")[0] };
+		report.diskFill = { filledBytes: filled, hostUsedDeltaMiB: during - before, backingImage: { apparentMiB: imageBefore.apparentMiB, allocatedBeforeMiB: imageBefore.allocatedMiB, allocatedDuringFillMiB: image().allocatedMiB, outerFsDeltaMiB: outerUsed() - outerBefore }, ddMessage: fill.out.trim().split("\n").slice(0, 2).join(" | "), tmpMessage: tmp.out.trim().split("\n")[0] };
 		expect(filled).toBeGreaterThan(0);
 		expect(filled).toBeLessThanOrEqual(QUOTA_MIB * 1024 * 1024);
 		expect(fill.out).toMatch(/No space left|quota/i);
@@ -282,6 +288,8 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		expect(home.out).toMatch(/No space left|quota/i);
 		expect((await sh(ws, "df -m /workspace | tail -1 | awk '{print $2}'")).out.trim()).toBe(String(QUOTA_MIB));
 		expect(during - before).toBeLessThan(QUOTA_MIB + 256);
+		// What the fill costs the runner's own filesystem is the image's growth, and never more than the cap (plus the filesystem's own metadata).
+		expect(image().allocatedMiB - imageBefore.allocatedMiB).toBeLessThan(QUOTA_MIB + 256);
 		// Another sandbox can still be made while this one is full, and deleting the full one gives the disk back.
 		const mounts = await sh(ws, "stat -c '%n %d' / /workspace /tmp /home/workspace; awk '{print $5, $9}' /proc/self/mountinfo | tr '\\n' ';'");
 		report.mountsAndDevices = mounts.out.trim().replace(/\n/g, " | ");
@@ -291,7 +299,7 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		expect((await sh(other.ws, "echo fine")).out.trim()).toBe("fine");
 		await provider.destroy(made.splice(made.findIndex((r) => r.id.startsWith("disk-")), 1)[0]!);
 		await sleep(3000);
-		report.diskAfterDelete = { hostUsedDeltaMiBFromStart: used() - before };
+		report.diskAfterDelete = { hostUsedDeltaMiBFromStart: used() - before, backingImageAllocatedMiB: image().allocatedMiB };
 		expect(used() - before).toBeLessThan(150);
 	});
 

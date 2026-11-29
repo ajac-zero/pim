@@ -57,6 +57,7 @@ jobs:
           docker run --rm -v canary-data:/d busybox:1.37.0 sh -c 'echo volume-canary > /d/f'
           docker run -d --name canary-ctr busybox:1.37.0 sleep infinity
           docker exec canary-ctr sh -c 'mkdir -p /srv/canary && echo layer-canary > /srv/canary/f'
+          docker run -d --name vol-user -v canary-data:/d busybox:1.37.0 sleep infinity
 
       # deploy/compose/overlay2-cutover.sh is what the host runs: here with a 10 GiB image and a 512 MiB cap, and no stack (no .env) to stop. First a run that fails right after the images are restored, which must
       # put everything back by itself; then the real one.
@@ -80,7 +81,19 @@ jobs:
           # rollback) and that root does not run it are checked here; the real stack is the host's.
           mkdir -p "$PIM_COMPOSE_DIR"
           echo X=1 > "$PIM_COMPOSE_DIR/.env"
-          printf '#!/bin/sh\necho "$(id -un) $*" >> "$(dirname "$0")/calls.log"\ncase "$*" in "config --images") echo busybox:1.37.0 ;; esac\n' > "$PIM_COMPOSE_DIR/pim.sh"
+          cat > "$PIM_COMPOSE_DIR/pim.sh" <<'STUB'
+          #!/bin/sh
+          d=$(dirname "$0")
+          echo "$(id -un) $*" >> "$d/calls.log"
+          case "$*" in
+            "config --images") echo busybox:1.37.0 ;;
+            "up -d --wait --wait-timeout 300")
+              # What `up` does to a recreated stack: a container on the named volume again (unless told not to), and an anonymous volume that an image's VOLUME makes.
+              docker rm -f vol-user > /dev/null 2>&1
+              [ -e "$d/skip-vol" ] || docker run -d --name vol-user -v canary-data:/d busybox:1.37.0 sleep infinity > /dev/null
+              docker volume create "$(openssl rand -hex 32)" > /dev/null ;;
+          esac
+          STUB
           chmod +x "$PIM_COMPOSE_DIR/pim.sh"
           S=deploy/compose/overlay2-cutover.sh
           sudo -E $S plan
@@ -96,8 +109,20 @@ jobs:
           test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
           docker start canary-ctr
           test "$(docker exec canary-ctr cat /srv/canary/f)" = layer-canary
-          sudo -E $S run
+          # A stack that does not come back on its named volume must be rolled back, not accepted because a list of names looks the same.
+          touch "$PIM_COMPOSE_DIR/skip-vol"
+          if sudo -E $S run; then echo "a stack off its volume was accepted"; exit 1; fi
+          rm "$PIM_COMPOSE_DIR/skip-vol"
+          docker run -d --name vol-user -v canary-data:/d busybox:1.37.0 sleep infinity
+          test "$(sudo cat /mnt/cutover/latest/state)" = rolled-back
+          sudo grep -q 'was in use before and is not now' /mnt/cutover-log/*.log
+          FIRST="$(sudo readlink -f /mnt/cutover/latest)"
+          # The retry reuses that attempt's image file and its verified backup: nothing is backed up again, and the anonymous volumes the stack's `up` made do not count as a difference.
+          sudo -E $S run --reuse-backup "$FIRST"
           test "$(sudo cat /mnt/cutover/latest/state)" = done
+          sudo test -L /mnt/cutover/latest/backup-reused
+          ! sudo test -e /mnt/cutover/latest/volumes.tgz
+          test -n "$(docker volume ls -q | grep -E '^[0-9a-f]{64}$' || true)"
           tail -n 4 "$PIM_COMPOSE_DIR/calls.log"
           test "$(grep -c "^$(id -un) up -d --wait" "$PIM_COMPOSE_DIR/calls.log")" -ge 2
           sudo cat /mnt/cutover/latest/container-changes.txt

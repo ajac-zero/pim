@@ -4,9 +4,11 @@
 #
 #   systemd-run --unit=pim-cutover --collect --no-block <checkout>/deploy/compose/overlay2-cutover.sh run
 #
-#   check            read-only: every prerequisite, printed as PASS/FAIL (a scratch 512 MiB XFS is made, mounted with pquota and removed)
+#   check [--reuse-backup DIR]  every prerequisite, printed as PASS/FAIL (a scratch 512 MiB XFS is made, mounted with pquota and removed)
 #   plan             what `run` would do, with the sizes; changes nothing
-#   run [--rev SHA]  allocate, stop the stack, back up, switch, restore the images, start the stack; any failure after the stack is stopped puts everything back
+#   run [--rev SHA] [--reuse-backup DIR]
+#                    allocate, stop the stack, back up, switch, restore the images, start the stack; any failure after the stack is stopped puts everything back. A retry reuses the image file, and with
+#                    --reuse-backup the verified volumes.tgz and images.tgz of an earlier attempt instead of taking them again (they are then as old as that attempt: the volumes themselves are not touched)
 #   rollback [DIR]   put the old storage back (the newest run's backup by default); the old containerd store and the volumes are never touched
 #   status           the state and the tail of the log of the newest run
 #   enable-coding    after the compose file with the coding profile is deployed: one slot, the gateway, the cap in .env; any failure puts .env back
@@ -26,10 +28,13 @@ IMG_MIB="${PIM_CUTOVER_IMAGE_MIB:-12288}"
 CAP_MIB="${PIM_CUTOVER_CAP_MIB:-4096}"
 MIN_FREE_MIB="${PIM_CUTOVER_MIN_FREE_MIB:-8704}" # what must stay free after the image is allocated: the backups' upper bound (6.3 GiB) and a margin
 MIN_START_MIB="${PIM_CUTOVER_MIN_START_MIB:-21504}"
+MIN_RETRY_MIB="${PIM_CUTOVER_MIN_RETRY_MIB:-2048}" # a retry that reuses the image file and a verified backup writes only logs and the new Docker state
 BASE="${PIM_CUTOVER_BACKUPS:-/var/backups/pim-cutover}"
 LOGDIR="${PIM_CUTOVER_LOGDIR:-/var/log/pim-cutover}"
 B="" # this run's backup directory
 FAILED=0
+REUSE_DIR=""
+REV=""
 IMG_MADE=0 # the image file is removed on an early failure only when this run made it
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
@@ -38,6 +43,38 @@ fail() { say "FAIL $*"; FAILED=1; }
 # The stack is looked after as the owner of pim.sh (the user hostopsd runs as), not as root: root does not run code a user can rewrite.
 stack() { local owner; owner="$(stat -c %U "$STACK/pim.sh")"; (cd "$STACK" && runuser -u "$owner" -- ./pim.sh "$@"); }
 has_stack() { [ -f "$STACK/.env" ]; }
+parse_args() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--rev) REV="${2:?--rev needs a commit}"; shift 2 ;;
+			--reuse-backup) REUSE_DIR="$(cd "${2:?--reuse-backup needs a backup directory}" && pwd)"; shift 2 ;;
+			*) echo "unknown argument: $1" >&2; exit 2 ;;
+		esac
+	done
+}
+# The named volumes (anonymous ones, which Docker names with 64 hex digits, come and go with containers) as: name driver mountpoint in-use-by-a-running-container.
+volume_state() {
+	local n used
+	for n in $(docker volume ls -q | sort); do
+		if [[ "$n" =~ ^[0-9a-f]{64}$ ]]; then continue; fi
+		used=0; if [ -n "$(docker ps -q --filter "volume=$n")" ]; then used=1; fi
+		echo "$(docker volume inspect -f '{{.Name}} {{.Driver}} {{.Mountpoint}}' "$n") $used"
+	done
+}
+# Every named volume of before is still there, the same, and in use if it was; and no other named volume is in use by a running container now. Names only are printed.
+volumes_same() {
+	local bad=0 name drv mp used a
+	while read -r name drv mp used; do
+		a="$(awk -v n="$name" '$1 == n' "$2")"
+		if [ -z "$a" ]; then say "volume $name is gone"; bad=1
+		elif [ "${a% *}" != "$name $drv $mp" ]; then say "volume $name changed its driver or mountpoint"; bad=1
+		elif [ "$used" = 1 ] && [ "${a##* }" != 1 ]; then say "volume $name was in use before and is not now"; bad=1; fi
+	done < "$1"
+	while read -r name drv mp used; do
+		if [ "$used" = 1 ] && ! awk -v n="$name" '$1 == n { f = 1 } END { exit !f }' "$1"; then say "volume $name is in use now and was not a volume of the stack before"; bad=1; fi
+	done < "$2"
+	return "$bad"
+}
 mounted_under() { awk -v p="$1" '$5 == p || index($5, p "/") == 1 { f = 1 } END { exit !f }' /proc/self/mountinfo; }
 # The nightly update (pim-update.timer) would stop and pull the stack under us: it is paused for the run and started again after it, or after a rollback, if it was active.
 timer_pause() {
@@ -79,8 +116,13 @@ check() {
 	if [ -e "$DJ" ]; then
 		if python3 -c "import json,sys; print('daemon.json keys:', sorted(json.load(open(sys.argv[1]))))" "$DJ"; then pass "daemon.json parses"; else fail "daemon.json does not parse"; fi
 	else pass "no daemon.json"; fi
-	local avail; avail="$(free_mib)"
-	if [ "$avail" -ge "$MIN_START_MIB" ]; then pass "free ${avail} MiB >= ${MIN_START_MIB}"; else fail "free ${avail} MiB < ${MIN_START_MIB}"; fi
+	# What must be free depends on what a run still has to write: the image (when it does not exist yet), and the backups (unless a verified earlier one is reused).
+	local avail need="$MIN_START_MIB"; avail="$(free_mib)"
+	if [ -e "$IMG" ]; then need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then need="$MIN_RETRY_MIB"; fi; fi
+	if [ "$avail" -ge "$need" ]; then pass "free ${avail} MiB >= ${need}"; else fail "free ${avail} MiB < ${need}"; fi
+	if [ -n "$REUSE_DIR" ]; then
+		if [ -f "$REUSE_DIR/SHA256SUMS" ] && grep -q ' volumes.tgz$' "$REUSE_DIR/SHA256SUMS" && grep -q ' images.tgz$' "$REUSE_DIR/SHA256SUMS" && (cd "$REUSE_DIR" && sha256sum -c --quiet SHA256SUMS); then pass "the backup in $REUSE_DIR verifies"; else fail "the backup in $REUSE_DIR does not verify"; fi
+	fi
 	if (ss -ltn 2>/dev/null || true) | grep -q ':8080 '; then fail "port 8080 is in use"; else pass "port 8080 is free"; fi
 	say "Landlock ABI: $(python3 -c 'import ctypes;l=ctypes.CDLL(None,use_errno=True);print(l.syscall(444,None,0,1))' 2>/dev/null || echo unknown) (OpenShell probes Landlock, seccomp notification and task memory itself in every sandbox)"
 	if systemctl is-active --quiet hostopsd 2>/dev/null; then pass "hostopsd is active"; else say "WARN hostopsd is not active (not required)"; fi
@@ -170,9 +212,10 @@ on_error() {
 }
 
 run() {
-	if [ "${1:-}" = --rev ]; then
+	parse_args "$@"
+	if [ -n "$REV" ]; then
 		local have; have="$(git -C "$here" rev-parse HEAD 2> /dev/null || true)"
-		case "$have" in "${2:?--rev needs a commit}"*) ;; *) echo "this checkout is at ${have:-unknown}, not $2: refusing" >&2; exit 1 ;; esac
+		case "$have" in "$REV"*) ;; *) echo "this checkout is at ${have:-unknown}, not $REV: refusing" >&2; exit 1 ;; esac
 	fi
 	mkdir -p "$BASE" "$LOGDIR"; chmod 700 "$BASE"
 	B="$BASE/$(date -u +%Y%m%dT%H%M%SZ)"
@@ -186,9 +229,11 @@ run() {
 	timer_pause
 	if [ ! -e "$IMG" ]; then fallocate -l "${IMG_MIB}M" "$IMG"; IMG_MADE=1; fi
 	phase allocated
-	if [ "$(free_mib)" -lt "$MIN_FREE_MIB" ]; then say "only $(free_mib) MiB free after the image: not enough room for the backups"; false; fi
+	local need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then need="$MIN_RETRY_MIB"; fi
+	if [ "$(free_mib)" -lt "$need" ]; then say "only $(free_mib) MiB free after the image: not enough room (needs $need)"; false; fi
 	if [ "$IMG_MADE" = 1 ]; then mkfs.xfs -q "$IMG"; fi
 	docker volume ls -q | sort > "$B/volumes.txt"
+	volume_state > "$B/volumes.tsv"
 	if [ -f "$DJ" ]; then cp -p "$DJ" "$B/daemon.json"; else : > "$B/daemon.json.absent"; fi
 
 	phase stopped
@@ -199,15 +244,21 @@ run() {
 	fi
 	for c in $(docker ps -a --format '{{.Names}}'); do docker diff "$c" 2> /dev/null | sed "s#^#$c #"; done > "$B/container-changes.txt" || true
 	phase backing-up
-	tar --numeric-owner -C /var/lib/docker/volumes -czf "$B/volumes.tgz" .
-	tar -tzf "$B/volumes.tgz" > /dev/null
-	local images="${PIM_CUTOVER_IMAGES:-}"
+	local images="${PIM_CUTOVER_IMAGES:-}" saved="$B"
 	if [ -z "$images" ] && has_stack; then images="$(stack config --images)"; fi
 	if [ -z "$images" ]; then say "no images to carry over"; false; fi
-	# shellcheck disable=SC2086
-	docker save $images | gzip > "$B/images.tgz"
-	gzip -t "$B/images.tgz"
-	(cd "$B" && sha256sum volumes.tgz images.tgz > SHA256SUMS)
+	if [ -n "$REUSE_DIR" ]; then
+		say "reusing the backup in $REUSE_DIR (taken $(stat -c %y "$REUSE_DIR/volumes.tgz" | cut -c1-19); the volumes are not touched by the switch, and anything written since is in them, not in it)"
+		(cd "$REUSE_DIR" && sha256sum -c --quiet SHA256SUMS)
+		saved="$REUSE_DIR"; ln -sfn "$REUSE_DIR" "$B/backup-reused"
+	else
+		tar --numeric-owner -C /var/lib/docker/volumes -czf "$B/volumes.tgz" .
+		tar -tzf "$B/volumes.tgz" > /dev/null
+		# shellcheck disable=SC2086
+		docker save $images | gzip > "$B/images.tgz"
+		gzip -t "$B/images.tgz"
+		(cd "$B" && sha256sum volumes.tgz images.tgz > SHA256SUMS)
+	fi
 	phase backed-up
 
 	merge_daemon_json
@@ -217,7 +268,7 @@ run() {
 	phase switched
 	docker info --format '{{.Driver}} {{(index .DriverStatus 0)}}' | grep -q 'overlay2 \[Backing Filesystem xfs\]'
 	findmnt -no OPTIONS "$MNT" | grep -q prjquota
-	gunzip -c "$B/images.tgz" | docker load
+	gunzip -c "$saved/images.tgz" | docker load
 	phase loaded
 	local img size out ok=0
 	for img in $images; do
@@ -230,7 +281,8 @@ run() {
 	if [ "$ok" != 1 ]; then say "the container disk cap is not ${CAP_MIB} MiB"; false; fi
 	if has_stack; then
 		stack up -d --wait --wait-timeout 300
-		if ! docker volume ls -q | sort | diff -q "$B/volumes.txt" - > /dev/null; then say "the volumes differ from before"; false; fi
+		volume_state > "$B/volumes.after.tsv"
+		volumes_same "$B/volumes.tsv" "$B/volumes.after.tsv" || { say "the stack's volumes are not what they were (lists: $B/volumes.tsv, $B/volumes.after.tsv)"; false; }
 	fi
 	phase done
 	timer_resume
@@ -259,7 +311,7 @@ enable_coding() {
 }
 
 case "${1:-}" in
-	check) check ;;
+	check) shift; parse_args "$@"; check ;;
 	plan) plan ;;
 	run) shift; run "$@" ;;
 	rollback)

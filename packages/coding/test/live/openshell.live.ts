@@ -326,7 +326,8 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const stillThere = Number((await sh(back!, 'ps -eo args | grep -c "[s]leep 7780"')).out.trim());
 		report.gatewayRestart = { runningCommand: outcome, lostAfterMs, gatewayAnswersAgainAfterMs: recoveredAfterMs, commandProcessSurvived: stillThere > 0 };
 		// The turn's command ends, as a lost workspace or as a killed process; it does not go on running.
-		expect(outcome === "lost" || outcome === 'exit {"type":"exit","code":null,"signal":"SIGTERM"}').toBe(true);
+		// OpenShell reports a command ended by the gateway's SIGTERM as exit 143, which the runner reads as a cut-off turn.
+		expect(outcome === "lost" || outcome === 'exit {"type":"exit","code":143}').toBe(true);
 		expect(stillThere).toBe(0);
 	});
 

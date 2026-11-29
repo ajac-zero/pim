@@ -62,12 +62,16 @@ const until = async (fn, ms = 8000) => {
 describe('auth and status', () => {
 	test('requires a valid bearer token on every route', async () => {
 		for (const [m, p] of [['GET', '/health'], ['GET', '/status'], ['POST', '/exec'], ['GET', '/file?path=a'], ['PUT', '/file?path=a'], ['DELETE', '/file?path=a'], ['GET', '/list?path=.'], ['GET', '/stat?path=.']]) {
-			for (const headers of [{}, { authorization: 'Bearer wrong' }, { authorization: TOKEN }]) {
+			for (const headers of [{}, { authorization: 'Bearer wrong' }, { authorization: TOKEN }, { 'x-agentd-token': 'wrong' }, { 'x-agentd-token': `${TOKEN}x` }]) {
 				const res = await fetch(base + p, { method: m, headers })
 				assert.equal(res.status, 401, `${m} ${p}`)
 				assert.equal((await res.json()).error, 'unauthorized')
 			}
 		}
+	})
+	test('accepts the token in X-Agentd-Token where a proxy drops Authorization', async () => {
+		const res = await fetch(`${base}/health`, { headers: { 'x-agentd-token': TOKEN } })
+		assert.equal(res.status, 200)
 	})
 	test('refuses to be built without a token', async () => {
 		await assert.rejects(createAgentd({ token: '', root }))
@@ -100,13 +104,15 @@ describe('exec', () => {
 	})
 	test('commands do not inherit the token from the environment', async () => {
 		process.env.AGENTD_TOKEN = TOKEN
+		process.env.EXECD_ACCESS_TOKEN = 'execd-secret'
 		process.env.AGENTD_OTHER = 'kept'
 		const { s, url } = await start()
 		try {
-			const res = await fetch(`${url}/exec`, { method: 'POST', headers: auth, body: JSON.stringify({ cmd: ['sh', '-c', 'echo ${AGENTD_TOKEN-unset} $AGENTD_OTHER'], timeoutMs: 10000 }) })
-			assert.equal((await events(res))[0].data, 'unset kept\n')
+			const res = await fetch(`${url}/exec`, { method: 'POST', headers: auth, body: JSON.stringify({ cmd: ['sh', '-c', 'echo ${AGENTD_TOKEN-unset} ${EXECD_ACCESS_TOKEN-unset} $AGENTD_OTHER'], timeoutMs: 10000 }) })
+			assert.equal((await events(res))[0].data, 'unset unset kept\n')
 		} finally {
 			delete process.env.AGENTD_TOKEN
+			delete process.env.EXECD_ACCESS_TOKEN
 			delete process.env.AGENTD_OTHER
 			s.close()
 		}

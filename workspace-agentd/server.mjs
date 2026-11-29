@@ -48,15 +48,17 @@ export async function createAgentd(config) {
 	const maxBodyBytes = config.maxBodyBytes ?? 64 * MiB
 	const tokenHash = sha(config.token)
 	const startedAt = Date.now()
-	// Commands never inherit the token, so it cannot end up in their output or logs.
-	const { AGENTD_TOKEN: _, ...baseEnv } = process.env
+	// Commands never inherit the token, so it cannot end up in their output or logs. Nor do they get the one OpenSandbox's execd,
+	// which runs beside agentd in a sandbox it made, is protected by: it is not theirs to use.
+	const { AGENTD_TOKEN: _, EXECD_ACCESS_TOKEN: __, ...baseEnv } = process.env
 	let activeExecs = 0
 	// Execs started with an id, by id: running ones, and finished ones for a while (see exec.mjs).
 	const execs = new Map()
 	const detachMs = config.detachGraceMs ?? 10 * 60_000
 
 	async function handle(req, res) {
-		const given = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? ''
+		// The token is `Authorization: Bearer <token>`, or `X-Agentd-Token: <token>` where a proxy on the way drops Authorization (OpenSandbox's lifecycle server does).
+		const given = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? req.headers['x-agentd-token'] ?? ''
 		if (!timingSafeEqual(sha(given), tokenHash)) throw new HttpError(401, 'unauthorized', 'missing or invalid bearer token')
 
 		const url = new URL(req.url, 'http://agentd')

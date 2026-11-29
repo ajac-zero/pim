@@ -8,7 +8,7 @@
 import dns from 'node:dns/promises'
 import http from 'node:http'
 import net from 'node:net'
-import { timingSafeEqual, createHash } from 'node:crypto'
+import { timingSafeEqual, createHash, createHmac } from 'node:crypto'
 
 export function isBlockedIp(ip) {
 	if (net.isIPv6(ip)) {
@@ -32,14 +32,43 @@ export function hostAllowed(host, patterns) {
 const sha = (s) => createHash('sha256').update(s).digest()
 export const tokenOk = (given, expected) => timingSafeEqual(sha(given ?? ''), sha(expected))
 
+// A sandbox that cannot be told apart by its address (OpenSandbox's, which all share one network) carries its allowlist in its proxy
+// credentials instead: `Proxy-Authorization: Basic base64("pim:<token>")` with token `<base64url(JSON {sid, hosts})>.<base64url(HMAC-SHA256)>`,
+// signed with the key the stack's coding service and this proxy share (`EGRESS_SIGNING_KEY`). A sandbox can read its own token but cannot make
+// one with more hosts. The allowlist of a signed token wins over the one registered for the source address.
+export const signAllowlist = (key, sid, hosts) => {
+	const payload = Buffer.from(JSON.stringify({ sid, hosts })).toString('base64url')
+	return `${payload}.${createHmac('sha256', key).update(payload).digest('base64url')}`
+}
+export function verifyAllowlist(key, token) {
+	const [payload, mac, ...rest] = String(token ?? '').split('.')
+	if (!key || !payload || !mac || rest.length) return null
+	if (!timingSafeEqual(sha(mac), sha(createHmac('sha256', key).update(payload).digest('base64url')))) return null
+	try {
+		const { hosts } = JSON.parse(Buffer.from(payload, 'base64url').toString())
+		return Array.isArray(hosts) && hosts.every((h) => typeof h === 'string') ? hosts : null
+	} catch {
+		return null
+	}
+}
+
 // lookup and dial are injectable for tests.
-export function createProxy({ adminToken, internal = [], lookup = (h) => dns.lookup(h, { all: true }), dial = (addr, port) => net.connect(port, addr), forward = (options) => http.request(options) }) {
+export function createProxy({ adminToken, signingKey = '', internal = [], lookup = (h) => dns.lookup(h, { all: true }), dial = (addr, port) => net.connect(port, addr), forward = (options) => http.request(options) }) {
 	const allow = new Map() // source ip -> string[]
 	const clean = (a) => (a ?? '').replace(/^::ffff:/, '')
+	// The hosts a client may reach: those its signed credentials carry, else those registered for its address. A credential that is present but wrong allows nothing.
+	const allowedFor = (req, socket) => {
+		const auth = /^Basic (.+)$/i.exec(req.headers['proxy-authorization'] ?? '')?.[1]
+		if (auth === undefined) return allow.get(clean(socket.remoteAddress)) ?? []
+		const [user, ...password] = Buffer.from(auth, 'base64').toString().split(':')
+		return (user === 'pim' && verifyAllowlist(signingKey, password.join(':'))) || []
+	}
+	// Where signed credentials are expected, a request with none is challenged, not refused: libcurl as git uses it (`anyauth`) sends credentials only after a 407, and would never send them to a 403.
+	const challenge = (req, socket) => signingKey !== '' && req.headers['proxy-authorization'] === undefined && !allow.has(clean(socket.remoteAddress))
 
 	const internalHosts = new Set(internal.map((h) => h.toLowerCase()))
 	const proxy = http.createServer(async (req, res) => {
-		const refuse = (code, text) => res.writeHead(code, { 'content-type': 'text/plain', 'x-pim-egress': 'denied' }).end(text)
+		const refuse = (code, text) => res.writeHead(code, { 'content-type': 'text/plain', 'x-pim-egress': 'denied', ...(code === 407 && { 'proxy-authenticate': 'Basic realm="pim-egress"' }) }).end(text)
 		let target
 		try {
 			target = new URL(req.url ?? '')
@@ -48,7 +77,8 @@ export function createProxy({ adminToken, internal = [], lookup = (h) => dns.loo
 		}
 		const hostPort = `${target.hostname}:${target.port || 80}`.toLowerCase()
 		if (target.protocol !== 'http:' || !internalHosts.has(hostPort)) return refuse(405, 'only CONNECT to :443 is supported\n')
-		if (!hostAllowed(target.hostname.toLowerCase(), allow.get(clean(req.socket.remoteAddress)) ?? [])) return refuse(403, 'Forbidden')
+		if (challenge(req, req.socket)) return refuse(407, 'Proxy Authentication Required')
+		if (!hostAllowed(target.hostname.toLowerCase(), allowedFor(req, req.socket))) return refuse(403, 'Forbidden')
 		const headers = { ...req.headers }
 		for (const h of ['proxy-connection', 'proxy-authorization', 'connection']) delete headers[h]
 		const up = forward({ host: target.hostname, port: Number(target.port || 80), method: req.method, path: target.pathname + target.search, headers })
@@ -58,14 +88,15 @@ export function createProxy({ adminToken, internal = [], lookup = (h) => dns.loo
 	})
 	proxy.on('connect', async (req, client, head) => {
 		// Every refusal is marked as the proxy's, so a 403 from Pim is told apart from one the destination sent.
-		const deny = (code, why) => client.end(`HTTP/1.1 ${code} ${why}\r\nx-pim-egress: denied\r\nconnection: close\r\n\r\n`)
+		const deny = (code, why) => client.end(`HTTP/1.1 ${code} ${why}\r\nx-pim-egress: denied\r\n${code === 407 ? 'proxy-authenticate: Basic realm="pim-egress"\r\n' : ''}connection: close\r\n\r\n`)
 		client.on('error', () => {})
 		try {
 			const m = /^([^:\[\]]+):(\d+)$/.exec(req.url ?? '')
 			if (!m) return deny(403, 'Forbidden') // also rejects bracketed IPv6 literals
 			const host = m[1].toLowerCase()
 			if (m[2] !== '443' || net.isIP(host) || host === 'localhost') return deny(403, 'Forbidden')
-			if (!hostAllowed(host, allow.get(clean(client.remoteAddress)) ?? [])) return deny(403, 'Forbidden')
+			if (challenge(req, client)) return deny(407, 'Proxy Authentication Required')
+			if (!hostAllowed(host, allowedFor(req, client))) return deny(403, 'Forbidden')
 			const addrs = (await lookup(host)).map((a) => a.address)
 			// Dial the address we checked, so DNS cannot change its answer between check and connect.
 			if (!addrs.length || addrs.some(isBlockedIp)) return deny(403, 'Forbidden')

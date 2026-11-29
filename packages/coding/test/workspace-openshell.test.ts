@@ -9,7 +9,7 @@ import { type ExecEvent, type Workspace, WorkspaceFileError, WorkspaceLostError,
 
 // The provider against a stand-in for the gateway: sandboxes are records, and a command runs as a real local process (sh, cat, find, rm, mv), so the file operations' scripts are really executed. What the real gateway does with them is tested live (test/live/openshell.live.ts).
 
-type Fake = { sandboxes: Map<string, SandboxRef>; created: SandboxSpec[]; deleted: string[]; workspaceBytes: number; dropStream: boolean } & OpenShellSandboxes;
+type Fake = { sandboxes: Map<string, SandboxRef>; created: SandboxSpec[]; deleted: string[]; workspaceBytes: number; verifyExit: number; dropStream: boolean; restarts: string[]; commands: { argv: string[]; environment: Record<string, string> | undefined }[] } & OpenShellSandboxes;
 
 function fakeGateway(): Fake {
 	const sandboxes = new Map<string, SandboxRef>();
@@ -19,7 +19,17 @@ function fakeGateway(): Fake {
 		created: [],
 		deleted: [],
 		workspaceBytes: 512 * 1024 * 1024,
+		verifyExit: 0,
 		dropStream: false,
+		restarts: [],
+		commands: [],
+		async stop(name) {
+			fake.restarts.push(name);
+			fake.sandboxes.get(name)!.phase = "stopped";
+		},
+		async start(name) {
+			fake.sandboxes.get(name)!.phase = "ready";
+		},
 		async create(spec) {
 			fake.created.push(spec);
 			const r = ref(spec.name!, spec, "ready");
@@ -46,9 +56,11 @@ function fakeGateway(): Fake {
 		async *execStream(name, command, options) {
 			await fake.get(name);
 			if (fake.dropStream) throw new Error("fetch failed");
-			if (command[0] === "stat" && command.includes("-f")) {
-				yield { stream: "stdout", data: Buffer.from(`4096 ${fake.workspaceBytes / 4096}\n`) } as ExecStreamEvent;
-				yield { type: "exit", exitCode: 0 };
+			fake.commands.push({ argv: command, environment: options?.environment });
+			if (command[3] === "pim-verify") {
+				if (fake.verifyExit !== 0) yield { stream: "stderr", data: Buffer.from("/tmp\n") } as ExecStreamEvent;
+				else yield { stream: "stdout", data: Buffer.from(`4096 ${fake.workspaceBytes / 4096}\n`) } as ExecStreamEvent;
+				yield { type: "exit", exitCode: fake.verifyExit };
 				return;
 			}
 			const child = spawn(command[0]!, command.slice(1), { cwd: options?.workdir && existsDir(options.workdir) ? options.workdir : tmpdir(), env: { PATH: process.env.PATH, ...(options?.environment ?? {}) } });
@@ -175,7 +187,7 @@ describe("OpenShellWorkspaceProvider", () => {
 		expect((await provider.list({ state: "running" })).map((w) => w.ref.sessionId)).toEqual(["broken"]);
 	});
 
-	it("deletes a sandbox whose /workspace is not bounded to the stated disk cap, and fails closed", async () => {
+	it("deletes a sandbox whose disk is not bounded to the stated cap, and fails closed", async () => {
 		for (const workspaceBytes of [512 * 1024 * 1024 + 4096 * 300, 40 * 1024 * 1024 * 1024, 0]) {
 			gateway.workspaceBytes = workspaceBytes;
 			await expect(provider.create(spec("unbounded"))).rejects.toBeInstanceOf(WorkspaceUnboundedError);
@@ -185,6 +197,34 @@ describe("OpenShellWorkspaceProvider", () => {
 		await expect(provider.create(spec("bounded"))).resolves.toMatchObject({ id: "bounded" });
 		gateway.workspaceBytes = 100 * 1024 * 1024;
 		await expect(provider.create(spec("smaller"))).resolves.toMatchObject({ id: "smaller" });
+	});
+
+	it("refuses a sandbox with a writable path on another mount or a mount beneath one, whatever size the root reports", async () => {
+		for (const verifyExit of [46, 47]) {
+			gateway.verifyExit = verifyExit;
+			await expect(provider.create(spec("mounted"))).rejects.toThrow(/mount|device|cap/);
+			expect(gateway.sandboxes.has("mounted")).toBe(false);
+		}
+	});
+
+	it("runs no command of Pim's in a sandbox before its disk is verified, also when it only opens one that exists", async () => {
+		await provider.create(spec("existing"));
+		const ref = { id: "existing", providerId: "openshell", sessionId: "existing" };
+		// A new provider (another process, a restart) has verified nothing: the first command is the check, and a failed check refuses every operation.
+		const fresh = new OpenShellWorkspaceProvider(gateway, { diskQuotaMiB: 512 });
+		gateway.commands.length = 0;
+		gateway.workspaceBytes = 40 * 1024 * 1024 * 1024;
+		const ws = (await fresh.get(ref))!;
+		expect(gateway.commands).toEqual([]);
+		await expect(ws.readFile("/etc/hostname")).rejects.toBeInstanceOf(WorkspaceUnboundedError);
+		await expect(collect(ws.exec(["echo", "hi"], { timeoutMs: 1000 }))).rejects.toBeInstanceOf(WorkspaceUnboundedError);
+		await expect(ws.writeFile("/workspace/x", new Uint8Array(1))).rejects.toBeInstanceOf(WorkspaceUnboundedError);
+		expect(gateway.commands.map((c) => c.argv[3])).toEqual(["pim-verify", "pim-verify", "pim-verify"]);
+		gateway.workspaceBytes = 512 * 1024 * 1024;
+		gateway.commands.length = 0;
+		expect(text(await collect((await fresh.get(ref))!.exec(["echo", "ok"], { timeoutMs: 5000 })), "stdout")).toBe("ok\n");
+		expect(gateway.commands.map((c) => c.argv[0])).toEqual(["sh", "echo"]);
+		expect(gateway.commands[0]!.argv[3]).toBe("pim-verify");
 	});
 
 	describe("commands", () => {
@@ -235,6 +275,8 @@ describe("OpenShellWorkspaceProvider", () => {
 		it("reports a command that ran out of time as timed out, and one that exits 124 by itself as an ordinary exit", async () => {
 			const slow = await collect(ws.exec(["sleep", "30"], { timeoutMs: 1000 }));
 			expect(slow.at(-1)).toEqual({ type: "exit", code: null, signal: "SIGKILL", timedOut: true });
+			// The gateway leaves what the command started running: the sandbox is restarted, before the exit is reported.
+			expect(gateway.restarts).toEqual(["run"]);
 			const quick = await collect(ws.exec(["sh", "-c", "exit 124"], { timeoutMs: 60_000 }));
 			expect(quick.at(-1)).toEqual({ type: "exit", code: 124 });
 		}, 20_000);
@@ -244,6 +286,28 @@ describe("OpenShellWorkspaceProvider", () => {
 			setTimeout(() => abort.abort(), 200);
 			const events = await collect(ws.exec(["sleep", "30"], { timeoutMs: 60_000, signal: abort.signal }));
 			expect(events).toEqual([{ type: "exit", code: null, signal: "SIGKILL" }]);
+			expect(gateway.restarts).toEqual(["run"]);
+			gateway.sandboxes.get("run")!.phase = "ready";
+			expect(await collect(ws.exec(["echo", "again"], { timeoutMs: 5000 }))).toContainEqual({ type: "stdout", data: "again\n" });
+		});
+
+		it("reports a command ended by SIGTERM, which is what a gateway restart does to it, as such", async () => {
+			const original = gateway.execStream.bind(gateway);
+			gateway.execStream = async function* (name, command, options) {
+				if (command[0] !== "term") return yield* original(name, command, options);
+				yield { type: "exit", exitCode: 143 };
+			};
+			expect((await collect(ws.exec(["term"], { timeoutMs: 1000 }))).at(-1)).toEqual({ type: "exit", code: null, signal: "SIGTERM" });
+			expect(gateway.restarts).toEqual([]);
+		});
+
+		it("gives a command its environment through a file, so no secret is in a request the gateway logs", async () => {
+			gateway.commands.length = 0;
+			const events = await collect(ws.exec(["sh", "-c", 'printf "%s|%s" "$KEY" "$QUOTED"'], { timeoutMs: 10_000, env: { KEY: "pimgit_SECRET_VALUE", QUOTED: "it's \"q\" $(x)\nline2" } }));
+			expect(text(events, "stdout")).toBe("pimgit_SECRET_VALUE|it's \"q\" $(x)\nline2");
+			expect(JSON.stringify(gateway.commands)).not.toContain("pimgit_SECRET_VALUE");
+			expect(gateway.commands.every((c) => Object.keys(c.environment ?? {}).length === 0)).toBe(true);
+			expect(text(await collect(ws.exec(["sh", "-c", "ls -A /tmp | grep -c pim-env; true"], { timeoutMs: 10_000 })), "stdout").trim()).toBe("0");
 		});
 
 		it("says the workspace was lost when the gateway stops answering mid-command, and that a deleted sandbox is gone", async () => {

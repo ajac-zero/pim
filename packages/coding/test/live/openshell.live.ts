@@ -162,9 +162,10 @@ describe.skipIf(!live)("OpenShell, live", () => {
 			for (let i = 0; i < 20 && n > 0; i++) (await sleep(500), (n = await alive(pattern)));
 			return n === 0;
 		};
+		await ws.writeFile("/workspace/survives-restart.txt", new TextEncoder().encode("kept"));
 		const t0 = Date.now();
 		const timed = await sh(ws, "sleep 7771 & setsid sleep 7772 & setsid sh -c 'sleep 7773' & exec sleep 7774", { timeoutMs: 3000 });
-		report.timeoutMs = { asked: 3000, took: Date.now() - t0 };
+		report.timeoutMs = { asked: 3000, tookIncludingSandboxRestart: Date.now() - t0 };
 		expect(timed.events.at(-1)).toEqual({ type: "exit", code: null, signal: "SIGKILL", timedOut: true });
 		const afterTimeout = { background: await gone("sleep 7771"), setsidChild: await gone("sleep 7772"), setsidShell: await gone("sleep 7773"), command: await gone("sleep 7774") };
 		const abort = new AbortController();
@@ -174,7 +175,9 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const afterAbort = { background: await gone("sleep 7775"), setsidChild: await gone("sleep 7776"), setsidShell: await gone("sleep 7777"), command: await gone("sleep 7778") };
 		// What a command that setsid()s a descendant leaves behind is measured, not promised: the command and its ordinary descendants must be gone.
 		report.processTreeKilled = { afterTimeout, afterAbort };
-		expect([afterTimeout.background, afterTimeout.command, afterAbort.background, afterAbort.command]).toEqual([true, true, true, true]);
+		expect(Object.values(afterTimeout)).toEqual([true, true, true, true]);
+		expect(Object.values(afterAbort)).toEqual([true, true, true, true]);
+		expect(new TextDecoder().decode(await ws.readFile("/workspace/survives-restart.txt"))).toBe("kept");
 		expect((await sh(ws, "exit 124")).events.at(-1)).toEqual({ type: "exit", code: 124 });
 	});
 
@@ -182,7 +185,12 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const { ws } = await open("egress", [`host.openshell.internal:${brokerPort}`]);
 		const get = (url: string, headers = "{}") => sh(ws, `node -e 'const u=process.argv[1];fetch(u,{headers:${headers},signal:AbortSignal.timeout(15000)}).then(async r=>console.log("ok",r.status,await r.text()),e=>console.log("err",String(e.cause?.code??e.cause?.message??e.message)))' ${JSON.stringify(url)}`, { timeoutMs: 60_000 });
 		const gw = docker("network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}");
-		const allowed = await get(`http://host.openshell.internal:${brokerPort}/clone`, '{"authorization":"Bearer pimgit_LIVE_TOKEN"}');
+		// As Pim hands a sandbox its git grant: a file written through stdin, read by the process that sends it; and a second secret in the command's environment.
+		await ws.writeFile("/workspace/.config/pim/git/credential.json", new TextEncoder().encode(JSON.stringify({ token: "pimgit_LIVE_TOKEN" })), 0o600);
+		const viaFile: ExecEvent[] = [];
+		for await (const e of ws.exec(["node", "-e", `const t=JSON.parse(require("fs").readFileSync("/workspace/.config/pim/git/credential.json","utf8")).token;fetch("http://host.openshell.internal:${brokerPort}/clone",{headers:{authorization:"Bearer "+t,"x-env":process.env.PIM_LIVE_ENV_SECRET}}).then(async r=>console.log("ok",r.status,await r.text()),e=>console.log("err",String(e.cause?.code)))`], { timeoutMs: 60_000, env: { PIM_LIVE_ENV_SECRET: "pimenv_LIVE_ENV_SECRET" } })) viaFile.push(e);
+		const allowed = { out: viaFile.flatMap((e) => (e.type === "stdout" ? [e.data] : [])).join("") };
+		const argvProbe = await sh(ws, "true pimargv_LIVE_ARGV_SECRET");
 		const results = {
 			allowed: allowed.out.trim(),
 			otherPort: (await get(`http://host.openshell.internal:${otherPort}/`)).out.trim(),
@@ -199,19 +207,23 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		report.egress = { ...results, udpSend: udp.out.trim(), udpPacketsReceivedByHost: udpPackets };
 		expect(results.allowed).toBe("ok 200 broker-ok");
 		expect(brokerSeen.at(-1)?.auth).toBe("Bearer pimgit_LIVE_TOKEN");
+		expect(argvProbe.code).toBe(0);
 		for (const k of ["otherPort", "otherHostSameBrokerPort", "ipLiteralOfHost", "metadata", "loopback", "publicHttps"] as const) expect(results[k], k).toMatch(/^err /);
 		expect(udpPackets).toBe(0);
 		// The grant went through the supervisor to the broker: no container's log, the gateway's included, has it.
-		const holders = docker("ps", "-aq").split("\n").filter(Boolean).filter((c) => {
-			try {
-				return execFileSync("docker", ["logs", c], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 }).includes("pimgit_LIVE_TOKEN");
-			} catch {
-				return false;
-			}
-		});
-		report.containersWhoseLogsHoldTheGrant = holders.map((c) => docker("inspect", "-f", "{{.Name}} {{index .Config.Labels \"openshell.ai/isolation-role\"}}", c));
-		// The gateway never sees it; which other container's log does is recorded above.
-		expect(holders.some((c) => (env.OPENSHELL_LIVE_GATEWAY_CONTAINER ?? "").startsWith(c))).toBe(false);
+		const holding = (needle: string) =>
+			docker("ps", "-aq").split("\n").filter(Boolean).filter((c) => {
+				try {
+					return execFileSync("docker", ["logs", c], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 }).includes(needle);
+				} catch {
+					return false;
+				}
+			}).map((c) => docker("inspect", "-f", "{{.Name}}", c));
+		const leaks = { grantFile: holding("pimgit_LIVE_TOKEN"), envSecret: holding("pimenv_LIVE_ENV_SECRET"), argvSecret: holding("pimargv_LIVE_ARGV_SECRET") };
+		// A secret in a command's arguments IS logged by the gateway (its first 120 characters, at info level): measured here to keep the rule honest, and why Pim passes secrets by file and environment only.
+		report.containersWhoseLogsHold = leaks;
+		expect(leaks.grantFile, "the grant, which goes by file").toEqual([]);
+		expect(leaks.envSecret, "a secret in the command's environment").toEqual([]);
 	});
 
 	it("keeps sandboxes apart: another workspace's files are not there, and a sandbox is only a session's own", async () => {
@@ -249,14 +261,33 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		expect(filled).toBeLessThanOrEqual(QUOTA_MIB * 1024 * 1024);
 		expect(fill.out).toMatch(/No space left|quota/i);
 		expect(tmp.out).toMatch(/No space left|quota/i);
+		// Every path the workload may write is on the capped layer: home (npm's prefix, caches) fails at the same cap.
+		const home = await sh(ws, "dd if=/dev/zero of=/home/workspace/fill bs=1M count=3000 2>&1; true", { timeoutMs: 180_000 });
+		report.diskFillHome = home.out.trim().split("\n")[0];
+		expect(home.out).toMatch(/No space left|quota/i);
+		expect((await sh(ws, "df -m /workspace | tail -1 | awk '{print $2}'")).out.trim()).toBe(String(QUOTA_MIB));
 		expect(during - before).toBeLessThan(QUOTA_MIB + 256);
 		// Another sandbox can still be made while this one is full, and deleting the full one gives the disk back.
+		const mounts = await sh(ws, "stat -c '%n %d' / /workspace /tmp /home/workspace; awk '{print $5, $9}' /proc/self/mountinfo | tr '\\n' ';'");
+		report.mountsAndDevices = mounts.out.trim().replace(/\n/g, " | ");
+		const devices = mounts.out.trim().split("\n").slice(0, 4).map((l) => l.split(" ").at(-1));
+		expect(new Set(devices).size).toBe(1);
 		const other = await open("disk2");
 		expect((await sh(other.ws, "echo fine")).out.trim()).toBe("fine");
 		await provider.destroy(made.splice(made.findIndex((r) => r.id.startsWith("disk-")), 1)[0]!);
 		await sleep(3000);
 		report.diskAfterDelete = { hostUsedDeltaMiBFromStart: used() - before };
 		expect(used() - before).toBeLessThan(150);
+	});
+
+	it("opens an existing sandbox only after verifying its disk, with the cap that provider was given", async () => {
+		const { ref } = await open("reopen");
+		const strict = connect(Math.floor(QUOTA_MIB / 4));
+		const ws = (await strict.get(ref))!;
+		await expect(ws.readFile("/etc/hostname")).rejects.toBeInstanceOf(WorkspaceUnboundedError);
+		await expect(sh(ws, "echo should-not-run")).rejects.toBeInstanceOf(WorkspaceUnboundedError);
+		const again = (await connect().get(ref))!;
+		expect((await sh(again, "echo ok")).out.trim()).toBe("ok");
 	});
 
 	it("deletes a sandbox whose disk is not capped to what was stated, and leaves nothing behind", async () => {
@@ -294,7 +325,7 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const stillThere = Number((await sh(back!, 'ps -eo args | grep -c "[s]leep 7780"')).out.trim());
 		report.gatewayRestart = { runningCommand: outcome, lostAfterMs, gatewayAnswersAgainAfterMs: recoveredAfterMs, commandProcessSurvived: stillThere > 0 };
 		// The turn's command ends, as a lost workspace or as a killed process; it does not go on running.
-		expect(outcome).toMatch(/^(lost|exit )/);
+		expect(outcome === "lost" || outcome === 'exit {"type":"exit","code":null,"signal":"SIGTERM"}').toBe(true);
 		expect(stillThere).toBe(0);
 	});
 

@@ -541,6 +541,7 @@ export function createOps(cfg, { state, save, log = () => {} }) {
 
 		async set_slot_limit(op) {
 			const { maxConcurrent } = op.args
+			if (!cfg.managerToken) return fail(op, 'This stack has no sandbox manager: its sandboxes run on the OpenShell gateway, and the limit on how many run at once is the size of the coding pool (Settings, Coding pools).')
 			let r
 			try {
 				r = await manager('PUT', '/config', { maxConcurrent })

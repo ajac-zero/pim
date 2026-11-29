@@ -30,7 +30,7 @@ function summarize(op: HostOpName, a: Record<string, string | number>): string {
 		case "stats": return "Read this machine's stats (load, memory, disk, containers)";
 		case "logs": return `Read the last ${a.lines} lines of ${a.service}'s logs on this machine`;
 		case "restart": return `Restart ${a.service} on this machine`;
-		case "set_slot_limit": return `Let the sandbox manager run at most ${a.maxConcurrent} sandboxes at once`;
+		case "set_slot_limit": return `Let the coding sandbox manager (a host install, not the Compose stack) run at most ${a.maxConcurrent} sandboxes at once`;
 		case "deploy": return `Deploy ${a.ref} on this machine: build its image and recreate the stack's containers, running its migrations`;
 		case "rollback": return `Roll this machine back to commit ${a.commit}: rebuild its image and recreate the stack's containers (migrations are not undone)`;
 		case "update": return `Update this Pim to the newest image on ${a.tag ? `the ${a.tag} tag` : "its channel"}: pull it, back up the database, recreate the stack's containers (running its migrations), and go back to the current image if it does not come up healthy`;

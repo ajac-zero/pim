@@ -162,3 +162,12 @@ describe('the stack on Docker Compose', () => {
 		assert.ok(!/POSTGRES|HOSTOPS|PIM_/.test(r.data.output), r.data.output)
 	})
 })
+
+describe('the concurrency limit on Compose', () => {
+	test('set_slot_limit points to the coding pool when the stack has no sandbox manager', async () => {
+		const d = await start()
+		const r = await op(d, 'set_slot_limit', { maxConcurrent: 3 })
+		assert.equal(r.state, 'failed')
+		assert.match(r.summary, /size of the coding pool/)
+	})
+})

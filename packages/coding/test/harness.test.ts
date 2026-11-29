@@ -892,6 +892,18 @@ describe("a CLI harness run", () => {
 		expect(result.detail).toContain("workspace stopped");
 	});
 
+	it("reports a turn whose CLI was ended by a SIGTERM nobody here sent (the gateway restarting) as cut off, not as the CLI's failure", async () => {
+		const { workspace, log } = scripted(async function* () {
+			yield { type: "stdout", data: `${lines("turn")[0]}\n` };
+			yield { type: "exit", code: null, signal: "SIGTERM" };
+		});
+		const { options } = deps(workspace, log);
+		const runner = await prepared(options);
+		const result = await runner.run(TURN, null);
+		expect(result).toMatchObject({ status: "unanswered", reason: "workspace_lost" });
+		expect(result.detail).toContain("gateway restarted");
+	});
+
 	it("stops a turn that prints nothing for the stall window as stalled, with SIGINT", async () => {
 		const { workspace, log, signals } = scripted(async function* (options, signals) {
 			yield { type: "stdout", data: `${lines("turn")[0]}\n` };

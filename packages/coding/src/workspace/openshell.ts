@@ -37,6 +37,9 @@ export type OpenShellSandboxes = {
 	delete(name: string, options?: { allowMissing?: boolean }): Promise<{ outcome: string; sandboxId?: string }>;
 	waitReady(name: string, timeoutSecs: number): Promise<SandboxRef>;
 	waitDeleted(name: string, timeoutSecs: number, options?: { expectedSandboxId?: string }): Promise<void>;
+	/** Stops the sandbox's container, which ends every process in it and keeps its files, and starts it again. */
+	stop(name: string): Promise<unknown>;
+	start(name: string): Promise<unknown>;
 	execStream(name: string, command: string[], options?: { workdir?: string; environment?: Record<string, string>; timeoutSecs?: number; stdin?: Buffer; noLoginShell?: boolean; signal?: AbortSignal }): AsyncIterable<ExecStreamEvent>;
 };
 
@@ -67,6 +70,12 @@ const WRITE_CHUNK = 512 * 1024;
 /** Exit codes the file scripts use for "no such path" and "a directory where a file was expected". */
 const NOT_FOUND = 44;
 const IS_DIRECTORY = 45;
+const DIFFERENT_DEVICE = 46;
+const NESTED_MOUNT = 47;
+/** The paths the filesystem policy lets the workload write (besides /dev/null). */
+const WRITABLE = [WORKSPACE_ROOT, "/tmp", "/home/workspace"];
+/** Prints the root filesystem's block size and count when the writable paths share its device and have no mount beneath them; the marker names it in tests. */
+const VERIFY_SCRIPT = `root=$(stat -c %d /); shift; for p in "$@"; do [ "$(stat -c %d "$p")" = "$root" ] || { echo "$p" >&2; exit ${DIFFERENT_DEVICE}; }; done; nested=$(awk '{print $5}' /proc/self/mountinfo | grep -E "^($(printf '%s|' "$@" | sed 's/|$//'))/" | head -1); [ -z "$nested" ] || { echo "$nested" >&2; exit ${NESTED_MOUNT}; }; stat -f -c '%S %b' /`;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SESSION_ID = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -105,6 +114,8 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 	#connected: Promise<OpenShellSandboxes> | undefined;
 	readonly #quotaMiB: number;
 	readonly #readySeconds: number;
+	/** The sandboxes (by the gateway's id) whose disk was verified, so no command of Pim's runs in one before it is. */
+	readonly #verified = new Map<string, Promise<void>>();
 
 	/** `sandboxes` is the SDK's `SandboxClient`, or a stand-in, or what makes it on the first call (tried again after a failure). */
 	constructor(sandboxes: OpenShellSandboxes | (() => Promise<OpenShellSandboxes>), o: Pick<OpenShellOptions, "diskQuotaMiB" | "readySeconds">) {
@@ -116,7 +127,15 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 
 	/** A provider for the gateway in `o`. Nothing is read or sent until the first call, which is when an unreachable gateway or a missing certificate shows. */
 	static connect(o: OpenShellOptions): OpenShellWorkspaceProvider {
-		return new OpenShellWorkspaceProvider(async () => (await SandboxClient.connect({ gateway: o.gateway, ...o.credentials() })) as unknown as OpenShellSandboxes, o);
+		return new OpenShellWorkspaceProvider(async () => {
+			const client = await SandboxClient.connect({ gateway: o.gateway, ...o.credentials() });
+			// Stopping and starting are not in the SDK's curated client: they are the gateway's own calls.
+			const scope = { selection: { case: "workspace" as const, value: "default" } };
+			return Object.assign(Object.create(client), {
+				stop: (name: string) => client.raw.stopSandbox({ name, workspaceScope: scope }),
+				start: (name: string) => client.raw.startSandbox({ name, workspaceScope: scope }),
+			}) as OpenShellSandboxes;
+		}, o);
 	}
 
 	#sandboxes(): Promise<OpenShellSandboxes> {
@@ -147,8 +166,8 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 			rawSpec: { template: { image: spec.image, resources: { limits: { cpu: String(spec.limits.cpu), memory: `${spec.limits.memMiB}Mi` } } } },
 		});
 		try {
-			await (await this.#sandboxes()).waitReady(name, this.#readySeconds);
-			await this.#assertBounded(name);
+			const ready = await (await this.#sandboxes()).waitReady(name, this.#readySeconds);
+			await this.#verify(ready.id, name);
 		} catch (error) {
 			await this.destroy(ref).catch(() => {});
 			// A sandbox the gateway could not start (the host's kernel failing OpenShell's checks is one way) says no more than that here; the gateway's log says why.
@@ -158,22 +177,55 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 		return ref;
 	}
 
-	/** Reads /workspace's size from inside the sandbox: a filesystem that is not capped to the stated quota is how an unconfigured Docker daemon shows. */
-	async #assertBounded(name: string): Promise<void> {
-		const out = new OpenShellWorkspace(await this.#sandboxes(), name);
-		const r = await out.run(["stat", "-f", "-c", "%S %b", WORKSPACE_ROOT], {});
-		const [size, blocks] = r.stdout.toString("utf8").trim().split(" ").map(Number);
-		const total = (size ?? 0) * (blocks ?? 0);
-		if (r.code !== 0 || !Number.isFinite(total) || total <= 0 || total > (this.#quotaMiB + 1) * 1024 * 1024) {
-			throw new WorkspaceUnboundedError(`The workspace filesystem is ${Number.isFinite(total) ? `${Math.round(total / 1024 / 1024)} MiB` : "of unknown size"}, not bounded to ${this.#quotaMiB} MiB: the Docker daemon behind the OpenShell gateway must run overlay2 on XFS with pquota and a default overlay2.size (deploy/compose/README coding profile)`);
+	/**
+	 * Checks, from inside, that everything the workload may write is on one filesystem that is capped to the stated quota: /workspace, /tmp and the home directory share the root's device (so none is a volume or
+	 * another mount, which the cap would not cover), no mount is made beneath them (an image's declared volume would be), and that filesystem is no larger than the quota. The size alone is not the proof: a separate
+	 * volume reports a size of its own. Once per sandbox and start; a sandbox that fails is refused for every command, and the one `create` made is deleted.
+	 */
+	#verify(id: string, name: string): Promise<void> {
+		let done = this.#verified.get(id);
+		if (!done) {
+			done = (async () => {
+				const r = await new OpenShellWorkspace(await this.#sandboxes(), name, async () => {}, async () => {}).run(["sh", "-c", VERIFY_SCRIPT, "pim-verify", WORKSPACE_ROOT, ...WRITABLE], {});
+				const [size, blocks] = r.stdout.toString("utf8").trim().split(" ").map(Number);
+				const total = (size ?? 0) * (blocks ?? 0);
+				if (r.code === DIFFERENT_DEVICE) throw new WorkspaceUnboundedError(`A path the workload may write is on another mount than the root filesystem, which the Docker daemon's disk cap does not cover (${r.stderr.trim()})`);
+				if (r.code === NESTED_MOUNT) throw new WorkspaceUnboundedError(`A mount lies beneath a path the workload may write, so its disk is not covered by the Docker daemon's cap (${r.stderr.trim()})`);
+				if (r.code !== 0 || !Number.isFinite(total) || total <= 0 || total > (this.#quotaMiB + 1) * 1024 * 1024) {
+					throw new WorkspaceUnboundedError(`The workspace filesystem is ${Number.isFinite(total) && total > 0 ? `${Math.round(total / 1024 / 1024)} MiB` : "of unknown size"}, not bounded to ${this.#quotaMiB} MiB: the Docker daemon behind the OpenShell gateway must run overlay2 on XFS with pquota and a default overlay2.size (docs/v2-operations.md, "Coding sandboxes")`);
+				}
+			})();
+			this.#verified.set(id, done);
+			done.catch(() => this.#verified.delete(id));
 		}
+		return done;
+	}
+
+	/** Ends every process in a sandbox, a detached one included, which the gateway's own timeout and cancellation do not: its container is stopped and started again, so its files stay and its disk is checked again. */
+	async #restart(id: string, name: string): Promise<void> {
+		const sandboxes = await this.#sandboxes();
+		this.#verified.delete(id);
+		await sandboxes.stop(name);
+		for (let i = 0; ; i++) {
+			if ((await sandboxes.get(name)).phase === "stopped") break;
+			if (i >= 120) throw new WorkspaceLostError(`Sandbox ${name} did not stop`);
+			await new Promise((r) => setTimeout(r, 500));
+		}
+		await sandboxes.start(name);
+		const ready = await sandboxes.waitReady(name, this.#readySeconds);
+		await this.#verify(ready.id, name);
+	}
+
+	#open(sandboxes: OpenShellSandboxes, found: SandboxRef): Workspace {
+		// Nothing runs before the disk is verified, and a sandbox restarted after a timeout or abort is verified again.
+		return new OpenShellWorkspace(sandboxes, found.name, () => this.#verify(found.id, found.name), () => this.#restart(found.id, found.name));
 	}
 
 	async get(ref: WorkspaceRef): Promise<Workspace | null> {
 		const found = await this.#find(ref.sessionId);
 		// The id is only a name: the sandbox must be the one made for this session.
 		if (!found || ref.id !== ref.sessionId || state(found.phase) !== "running") return null;
-		return new OpenShellWorkspace(await this.#sandboxes(), ref.id);
+		return this.#open(await this.#sandboxes(), found);
 	}
 
 	async #find(sessionId: string): Promise<SandboxRef | null> {
@@ -205,22 +257,36 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 
 /** One sandbox's commands and files. Files are plain commands (`cat`, `find`, `rm`, `mv`) run with sh, so the image needs a POSIX shell and GNU coreutils and findutils, as the workspace image has. */
 export class OpenShellWorkspace implements Workspace {
+	/** `ready` resolves once the sandbox's disk is verified (and rejects when it is not): every operation waits for it. `restart` ends every process in the sandbox. */
 	constructor(
 		private readonly sandboxes: OpenShellSandboxes,
 		private readonly name: string,
+		private readonly ready: () => Promise<void>,
+		private readonly restart: () => Promise<void>,
 	) {}
 
 	async *exec(cmd: string[], o: ExecOptions): AsyncIterable<ExecEvent> {
 		if (cmd.length === 0 || cmd.some((arg) => typeof arg !== "string" || arg.includes("\0"))) throw new TypeError("A command is a list of strings without NUL bytes");
-		for (const [key, value] of Object.entries(o.env ?? {})) if (!ENV_NAME.test(key) || typeof value !== "string" || value.includes("\0")) throw new TypeError(`Not an environment variable: ${key}`);
+		const env = Object.entries(o.env ?? {});
+		for (const [key, value] of env) if (!ENV_NAME.test(key) || typeof value !== "string" || value.includes("\0")) throw new TypeError(`Not an environment variable: ${key}`);
+		await this.ready();
+		let argv = cmd;
+		if (env.length > 0) {
+			// The gateway logs the start of every command line, environment included, so a value (a key, a login code) goes in through a file and never through the request.
+			const file = `/tmp/.pim-env-${randomBytes(8).toString("hex")}`;
+			const text = env.map(([key, value]) => `export ${key}='${value.replaceAll("'", "'\\''")}'\n`).join("");
+			const written = await this.run(["sh", "-c", 'umask 077; cat > "$1"', "pim-env", file], { stdin: Buffer.from(text) });
+			if (written.code !== 0) throw new WorkspaceFileError(`The command's environment could not be written: ${written.stderr.trim()}`);
+			argv = ["sh", "-c", '. "$1"; rm -f "$1"; shift; exec "$@"', "pim-env", file, ...cmd];
+		}
 		const seconds = Math.max(1, Math.ceil(o.timeoutMs / 1000));
 		const started = Date.now();
 		const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
 		let exit: number | undefined;
 		try {
-			for await (const event of this.sandboxes.execStream(this.name, cmd, {
+			for await (const event of this.sandboxes.execStream(this.name, argv, {
 				workdir: posix.resolve(WORKSPACE_ROOT, o.cwd ?? "."),
-				environment: o.env ?? {},
+				environment: {},
 				timeoutSecs: seconds,
 				...(o.stdin === undefined ? {} : { stdin: Buffer.from(o.stdin) }),
 				noLoginShell: true,
@@ -233,7 +299,11 @@ export class OpenShellWorkspace implements Workspace {
 				}
 			}
 		} catch (error) {
-			if (o.signal?.aborted) return yield { type: "exit", code: null, signal: "SIGKILL" };
+			if (o.signal?.aborted) {
+				// The gateway ends the stream but leaves the command, and what it started, running: the sandbox is restarted, which ends them all and keeps the files.
+				await this.#endEverything();
+				return yield { type: "exit", code: null, signal: "SIGKILL" };
+			}
 			if (error instanceof SdkError && error.code === "not_found") throw new WorkspaceNotFoundError(`Sandbox ${this.name} no longer exists`);
 			throw new WorkspaceLostError(`The gateway stopped answering while the command ran, so it was ended (${error instanceof Error ? error.message : String(error)}). The workspace's files are kept.`);
 		}
@@ -243,8 +313,21 @@ export class OpenShellWorkspace implements Workspace {
 		}
 		if (exit === undefined) throw new WorkspaceLostError("The command's stream ended without an exit status");
 		// The gateway reports a command it timed out as 124; one that exits 124 on its own, well before its time, is not that.
-		if (exit === 124 && Date.now() - started >= seconds * 1000 - 1500) yield { type: "exit", code: null, signal: "SIGKILL", timedOut: true };
-		else yield { type: "exit", code: exit };
+		if (exit === 124 && Date.now() - started >= seconds * 1000 - 1500) {
+			await this.#endEverything();
+			yield { type: "exit", code: null, signal: "SIGKILL", timedOut: true };
+		} else if (exit === 143) {
+			// Killed by SIGTERM, which Pim never sends: what ends a command when the gateway restarts under it.
+			yield { type: "exit", code: null, signal: "SIGTERM" };
+		} else yield { type: "exit", code: exit };
+	}
+
+	async #endEverything(): Promise<void> {
+		try {
+			await this.restart();
+		} catch (error) {
+			throw error instanceof WorkspaceLostError || error instanceof WorkspaceUnboundedError ? error : new WorkspaceLostError(`The sandbox could not be restarted to end what the command left running (${error instanceof Error ? error.message : String(error)})`);
+		}
 	}
 
 	/** Runs a command to its end, keeping its output as bytes. */
@@ -268,6 +351,7 @@ export class OpenShellWorkspace implements Workspace {
 
 	/** Runs a script with the paths as its arguments, never interpolated into it. Exit 44 and 45 are the file errors. */
 	async #script(script: string, args: string[], o: { stdin?: Uint8Array } = {}) {
+		await this.ready();
 		const r = await this.run(["sh", "-c", script, "pim-file", ...args], o);
 		if (r.code === NOT_FOUND) throw new WorkspaceFileError(`No such file or directory: ${args[0]}`);
 		if (r.code === IS_DIRECTORY) throw new WorkspaceFileError(`Is a directory: ${args[0]}`);
@@ -284,6 +368,7 @@ export class OpenShellWorkspace implements Workspace {
 	}
 
 	async writeFile(p: string, data: Uint8Array, mode = 0o644): Promise<void> {
+		await this.ready();
 		const path = this.#abs(p);
 		const octal = (mode & 0o7777).toString(8);
 		// Written beside the file and moved into place, so a reader never sees half of it and a symlink at `path` is replaced, not followed.

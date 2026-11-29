@@ -8,6 +8,14 @@ COPY src/proxy.js src/proxy-main.js ./src/
 USER node
 CMD ["node", "src/proxy-main.js"]
 
+# The OpenSandbox gate: the one door to the OpenSandbox server (src/opensandbox-gate.js).
+FROM node:22-alpine AS opensandbox-gate
+WORKDIR /app
+COPY package.json ./
+COPY src/opensandbox-gate.js src/opensandbox-gate-main.js ./src/
+USER node
+CMD ["node", "src/opensandbox-gate-main.js"]
+
 # The manager, the default target.
 FROM node:22-alpine AS manager
 ARG BUILD_SHA=unknown

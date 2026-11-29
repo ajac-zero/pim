@@ -225,7 +225,8 @@ real("a chat over its life", () => {
 			const calls = async () => (await d.stack.admin.query("SELECT model FROM pim_app.model_calls WHERE run_kind = 'background' ORDER BY at")).rows.map((r) => r.model as string);
 			const earlier = (await calls()).length;
 			faux.setResponses(Array(5).fill((ctx: { messages?: unknown[] }) => (JSON.stringify(ctx.messages?.[0] ?? "").includes("context summarization assistant") ? fauxAssistantMessage(`SUMMARY: delta words on ${chosen}.`) : fauxAssistantMessage("unexpected"))) as never);
-			expect((await web.call("POST", `/api/sessions/${chat}/compact`, {})).status).toBe(202);
+			// The context's size is projected before the turn's busy flag clears, so a request that comes first is told the agent is at work: it asks again until it is let in.
+			await waitFor("the chat to accept the compaction", async () => ((await web.call("POST", `/api/sessions/${chat}/compact`, {})).status === 202 ? true : undefined), 30_000);
 			await waitFor("the compaction", async () => ((await transcript(chat)).some((e) => e.kind.includes("compaction")) ? true : undefined), 60_000);
 			expect((await contextOf(chat, (tokens) => tokens < before)).tokens).toBeLessThan(before);
 			expect(JSON.stringify(await transcript(chat))).toContain(`SUMMARY: delta words on ${chosen}.`);

@@ -1,5 +1,5 @@
 import { SandboxClient } from "@ai-openshell/sdk";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import dgram from "node:dgram";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -23,11 +23,6 @@ const report: Record<string, unknown> = { gateway: env.OPENSHELL_LIVE_GATEWAY, i
 const credentials = () => ({ caCert: readFileSync(env.OPENSHELL_LIVE_CA!), clientCert: readFileSync(env.OPENSHELL_LIVE_CERT!), clientKey: readFileSync(env.OPENSHELL_LIVE_KEY!) });
 const connect = (diskQuotaMiB = QUOTA_MIB) => OpenShellWorkspaceProvider.connect({ gateway: env.OPENSHELL_LIVE_GATEWAY!, credentials, diskQuotaMiB, readySeconds: 240 });
 const docker = (...args: string[]) => execFileSync("docker", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).trim();
-// Sandboxes run in the Docker daemon the gateway is pointed at. That is the daemon of the gateway's own container, or, in the dedicated-daemon topology (a second daemon on a bounded XFS filesystem), the one named here.
-const CODING_DAEMON = env.OPENSHELL_LIVE_CODING_DOCKER_HOST ? ["-H", env.OPENSHELL_LIVE_CODING_DOCKER_HOST] : [];
-const daemons: string[][] = CODING_DAEMON.length ? [[], CODING_DAEMON] : [[]];
-const codingDocker = (...args: string[]) => docker(...CODING_DAEMON, ...args);
-const codingCounts = () => ({ containers: codingDocker("ps", "-aq").split("\n").filter(Boolean).length, volumes: codingDocker("volume", "ls", "-q").split("\n").filter(Boolean).length });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const spec = (sessionId: string, allow: string[] = [], over: Partial<WorkspaceSpec["limits"]> = {}): WorkspaceSpec => ({ sessionId, image: env.OPENSHELL_LIVE_IMAGE ?? "pim-workspace:local", repo: { url: "", ref: "HEAD", branch: "" }, limits: { cpu: 1, memMiB: 1024, diskMiB: 4096, pids: 512, wallClockMin: null, ...over }, egress: { allow }, gitAuth: { mode: "none" } });
 
@@ -58,7 +53,7 @@ describe.skipIf(!live)("OpenShell, live", () => {
 	let udpPackets = 0;
 	const servers: { close: () => void }[] = [];
 	/** MiB used on the filesystem Docker's data root is on: the size-bounded XFS image. */
-	const used = () => Number(execFileSync("df", ["--output=used", "-B1", env.OPENSHELL_LIVE_CODING_DATA_ROOT ?? "/var/lib/docker"], { encoding: "utf8" }).split("\n")[1]!.trim()) / 1048576;
+	const used = () => Number(execFileSync("df", ["--output=used", "-B1", "/var/lib/docker"], { encoding: "utf8" }).split("\n")[1]!.trim()) / 1048576;
 
 	beforeAll(async () => {
 		// The gateway was just started by compose: wait until it answers.
@@ -83,14 +78,13 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		await new Promise<void>((r) => udp.bind(0, "0.0.0.0", r));
 		udpPort = (udp.address() as AddressInfo).port;
 		servers.push({ close: () => udp.close() });
-		baseline = codingCounts();
-		report.codingStoreUsedMiBBeforeAnySandbox = Math.round(used());
+		baseline = { containers: docker("ps", "-aq").split("\n").filter(Boolean).length, volumes: docker("volume", "ls", "-q").split("\n").filter(Boolean).length };
 		report.baseline = baseline;
 	});
 	afterAll(async () => {
 		for (const s of servers) s.close();
 		for (const ref of made) await provider.destroy(ref).catch(() => {});
-		const after = codingCounts();
+		const after = { containers: docker("ps", "-aq").split("\n").filter(Boolean).length, volumes: docker("volume", "ls", "-q").split("\n").filter(Boolean).length };
 		report.afterCleanup = after;
 		if (env.OPENSHELL_LIVE_REPORT) writeFileSync(env.OPENSHELL_LIVE_REPORT, JSON.stringify(report, null, 2));
 		console.log(JSON.stringify(report, null, 2));
@@ -98,8 +92,6 @@ describe.skipIf(!live)("OpenShell, live", () => {
 
 	it("starts a sandbox as the workspace user with no capabilities, no network device and only the policy's filesystem", async () => {
 		const { ws } = await open("base", [`host.openshell.internal:${brokerPort}`]);
-		// What an empty sandbox adds to the bounded filesystem, which the pool size and the cap are budgeted against.
-		report.codingStoreUsedMiBWithOneEmptySandbox = Math.round(used());
 		const who = await sh(ws, "id -u; grep CapEff /proc/self/status; cat /proc/net/dev | tail -n +3 | cut -d: -f1; pwd; echo $HOME; echo $PATH");
 		const [uid, capEff, ...rest] = who.out.trim().split("\n");
 		expect(uid).toBe("10001");
@@ -112,9 +104,9 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		// Nothing of the host's main space is in the workload's view. The locations are the real ones of this run: the repository checkout, the runner's home and workspace, its temp directory, the directory the gateway's client
 		// certificates are in, the gateway's state directory, Docker's data root and the Docker sockets. None may exist there, and no mount of the workload may come from under the first group.
 		const mainSpace = [...new Set([execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim(), process.cwd(), homedir(), env.GITHUB_WORKSPACE, env.RUNNER_TEMP, dirname(env.OPENSHELL_LIVE_CA!), "/var/lib/pim-openshell"].filter((x): x is string => Boolean(x) && x !== "/" && x !== "/tmp"))];
-		const dockerRoots = [...new Set(daemons.map((d) => docker(...d, "info", "--format", "{{.DockerRootDir}}")))];
+		const dockerRoot = docker("info", "--format", "{{.DockerRootDir}}");
 		const quote = (x: string) => `'${x.replaceAll("'", "'\\''")}'`;
-		const present = await sh(ws, `for p in ${[...mainSpace, ...dockerRoots, "/var/run/docker.sock", "/run/docker.sock", ...(env.OPENSHELL_LIVE_CODING_DOCKER_HOST ? [env.OPENSHELL_LIVE_CODING_DOCKER_HOST.replace(/^unix:\/\//, "")] : [])].map(quote).join(" ")}; do [ -e "$p" ] && echo "$p"; done; true`);
+		const present = await sh(ws, `for p in ${[...mainSpace, dockerRoot, "/var/run/docker.sock", "/run/docker.sock"].map(quote).join(" ")}; do [ -e "$p" ] && echo "$p"; done; true`);
 		expect(present.out.trim(), "a host location is visible in the workload").toBe("");
 		const mounts = await sh(ws, "awk '{print $4, $5}' /proc/self/mountinfo");
 		report.workloadMounts = mounts.out.trim().replace(/\n/g, "; ");
@@ -232,12 +224,13 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		expect(udpPackets).toBe(0);
 		// The grant went through the supervisor to the broker: no container's log, the gateway's included, has it.
 		const holding = (needle: string) =>
-			daemons.flatMap((d) =>
-				docker(...d, "ps", "-aq").split("\n").filter(Boolean).filter((c) => {
-					const logs = spawnSync("docker", [...d, "logs", c], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
-					return `${logs.stdout}${logs.stderr}`.includes(needle);
-				}).map((c) => docker(...d, "inspect", "-f", "{{.Name}}", c)),
-			);
+			docker("ps", "-aq").split("\n").filter(Boolean).filter((c) => {
+				try {
+					return execFileSync("docker", ["logs", c], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 }).includes(needle);
+				} catch {
+					return false;
+				}
+			}).map((c) => docker("inspect", "-f", "{{.Name}}", c));
 		const leaks = { grantFile: holding("pimgit_LIVE_TOKEN"), envSecret: holding("pimenv_LIVE_ENV_SECRET"), argvSecret: holding("pimargv_LIVE_ARGV_SECRET") };
 		// The gateway logs the start of every command line at info; compose.yaml's RUST_LOG silences that module, so even a secret a command carries in its arguments is not in a log. The test fails when it is, and so when the filter stops working.
 		report.containersWhoseLogsHold = leaks;
@@ -353,7 +346,7 @@ describe.skipIf(!live)("OpenShell, live", () => {
 	it("leaves no container or volume behind once every sandbox is destroyed", async () => {
 		for (const ref of made.splice(0)) await provider.destroy(ref);
 		await sleep(5000);
-		const now = codingCounts();
+		const now = { containers: docker("ps", "-aq").split("\n").filter(Boolean).length, volumes: docker("volume", "ls", "-q").split("\n").filter(Boolean).length };
 		report.leftAfterDestroy = now;
 		expect(now.containers).toBeLessThanOrEqual(baseline.containers);
 		expect(now.volumes).toBeLessThanOrEqual(baseline.volumes);

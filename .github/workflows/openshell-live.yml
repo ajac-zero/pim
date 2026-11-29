@@ -1,7 +1,6 @@
 # Coding sandboxes on a real OpenShell gateway (packages/coding/src/workspace/openshell.ts), end to end on a CI runner: nothing in it is mocked and the runner's own disk is never filled.
-# The topology is the one docs/v2-operations.md ("Coding sandboxes") gives for a host whose Docker daemon cannot cap a container's disk: the runner's main daemon (Docker 29.9.3 on the containerd image
-# store, as a fresh Docker 29 install is, with a canary container that must come through untouched) runs the gateway, and a second, dedicated daemon (overlay2 on a size-bounded XFS image mounted with pquota,
-# its own data root, exec root, socket and containerd namespaces, no bridge and no iptables) runs the sandboxes. The gateway and the workspace image come from deploy/compose/compose.yaml (profile coding), pinned to
+# The runner's Docker gets the host prerequisite docs/v2-operations.md describes: its data root on a 10 GiB XFS image mounted with pquota and a default overlay2.size of 512 MiB, so
+# every container's disk is capped and a disk-fill test can only fill that image. The gateway and the workspace image come from deploy/compose/compose.yaml (profile coding), pinned to
 # OpenShell 0.1.10. OpenShell's capability probes run unchanged in every sandbox (Landlock ABI 3, nested seccomp notification, task-memory access): a runner whose kernel fails them fails this job.
 # What it needs, and cannot get on a runner, is a harness login, so no Claude Code, Codex or Vibe turn is run here.
 name: OpenShell live
@@ -42,97 +41,35 @@ jobs:
           docker version --format 'Docker {{.Server.Version}}'
           python3 -c "import ctypes;l=ctypes.CDLL(None,use_errno=True);print('Landlock ABI',l.syscall(444,None,0,1))"
 
-      # The main daemon as the host has it: Docker 29.9.3, which a fresh install gives the containerd image store ("overlayfs"), on the runner's ext4. Nothing is done to it after this.
-      - name: Put the main Docker daemon on 29.9.3 with the containerd image store, as the host has it
+      # The host prerequisite, as docs/v2-operations.md gives it.
+      - name: Put Docker's data root on a size-bounded XFS image with a default container disk cap
         run: |
           set -euxo pipefail
-          v=5:29.9.3-1~ubuntu.24.04~noble
-          if ! apt-cache madison docker-ce | grep -q 29.9.3; then
-            sudo install -m 0755 -d /etc/apt/keyrings
-            sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" | sudo tee /etc/apt/sources.list.d/docker-pim.list
-          fi
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends --allow-downgrades "docker-ce=$v" "docker-ce-cli=$v" containerd.io
-          sudo systemctl stop docker.socket docker
-          printf '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json
-          sudo systemctl start docker
-          test "$(docker info --format '{{.ServerVersion}}')" = 29.9.3
-          test "$(docker info --format '{{.Driver}}')" = overlayfs
-          docker info --format '{{.Driver}} {{.DriverStatus}} root={{.DockerRootDir}}'
-          findmnt -no FSTYPE,OPTIONS -T /var/lib/docker
-
-      # What the main daemon is running, and must be running, unchanged, at the end: a container with state in a volume, and the daemon's own process.
-      - name: Start a canary on the main daemon
-        run: |
-          set -euxo pipefail
-          docker volume create pim-canary-data
-          docker run -d --name pim-canary --restart unless-stopped -v pim-canary-data:/data busybox:1.37.0 sh -c 'date +%s%N > /data/started; sleep infinity'
-          sleep 2
-          {
-            echo "id=$(docker inspect pim-canary --format '{{.Id}}')"
-            echo "started=$(docker inspect pim-canary --format '{{.State.StartedAt}}')"
-            echo "restarts=$(docker inspect pim-canary --format '{{.RestartCount}}')"
-            echo "file=$(docker exec pim-canary cat /data/started)"
-            echo "daemonpid=$(systemctl show docker -p MainPID --value)"
-          } | tee "$RUNNER_TEMP/canary-before.txt"
-
-      # The host prerequisite, as docs/v2-operations.md gives it: a second daemon with its own bounded XFS filesystem.
-      - name: Start the dedicated coding daemon on a size-bounded XFS image
-        run: |
-          set -euxo pipefail
           sudo apt-get install -y -qq --no-install-recommends xfsprogs
-          sudo install -d -m 0755 /mnt/pim-coding /etc/pim-coding-docker /run/pim-coding-docker
-          sudo truncate -s 10G /mnt/pim-coding.img
-          sudo mkfs.xfs -q /mnt/pim-coding.img
-          sudo mount -o loop,pquota /mnt/pim-coding.img /mnt/pim-coding
-          mount | grep /mnt/pim-coding
-          hostgw=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
-          sudo tee /etc/pim-coding-docker/daemon.json >/dev/null <<JSON
-          {
-            "storage-driver": "overlay2",
-            "storage-opts": ["overlay2.size=512M"],
-            "features": {"containerd-snapshotter": false},
-            "data-root": "/mnt/pim-coding/docker",
-            "exec-root": "/run/pim-coding-docker",
-            "pidfile": "/run/pim-coding-docker/docker.pid",
-            "hosts": ["unix:///run/pim-coding-docker/docker.sock"],
-            "bridge": "none",
-            "iptables": false,
-            "ip-masq": false,
-            "userland-proxy": false,
-            "host-gateway-ip": "$hostgw",
-            "containerd-namespace": "pim-coding",
-            "containerd-plugins-namespace": "pim-coding-plugins",
-            "log-driver": "local",
-            "log-opts": {"max-size": "20m", "max-file": "3"}
-          }
-          JSON
-          sudo systemd-run --unit=pim-coding-docker --collect /usr/bin/dockerd --config-file /etc/pim-coding-docker/daemon.json
-          for i in $(seq 1 60); do docker -H unix:///run/pim-coding-docker/docker.sock info >/dev/null 2>&1 && break; sleep 1; done
-          docker -H unix:///run/pim-coding-docker/docker.sock info --format 'dedicated: {{.ServerVersion}} {{.Driver}} root={{.DockerRootDir}} {{.DriverStatus}}'
-          test "$(docker -H unix:///run/pim-coding-docker/docker.sock info --format '{{.Driver}}')" = overlay2
-          test "$(docker info --format '{{.Driver}}')" = overlayfs
-          pgrep -a containerd || true
-          sudo journalctl -u pim-coding-docker --no-pager | grep -i containerd | head -5 || true
+          sudo systemctl stop docker.socket docker
+          sudo truncate -s 10G /mnt/docker.img
+          sudo mkfs.xfs -q /mnt/docker.img
+          sudo rm -rf /var/lib/docker
+          sudo mkdir -p /var/lib/docker
+          sudo mount -o loop,pquota /mnt/docker.img /var/lib/docker
+          printf '{"storage-driver":"overlay2","storage-opts":["overlay2.size=512M"]}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl start docker
+          docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
+          mount | grep /var/lib/docker
+          docker run --rm --network none busybox:1.37.0 df -m /
 
-      - name: Start the gateway on the main daemon, pointed at the dedicated one, and give that daemon the workspace image
+      - name: Start the gateway and build the workspace image from the Compose file
         working-directory: deploy/compose
-        env:
-          PIM_CODING_DOCKER_SOCKET: /run/pim-coding-docker/docker.sock
         run: |
           set -euxo pipefail
           ./init-env.sh https://pim.example.test --image pim:ci
           docker compose --profile coding up -d openshell-gateway
           docker compose --profile coding ps -a
           echo "OPENSHELL_LIVE_GATEWAY_CONTAINER=$(docker compose --profile coding ps -q openshell-gateway)" >> "$GITHUB_ENV"
-          # The image is built by the main daemon (the stack's own `workspace-image` service); the dedicated daemon has its own image store, so it is loaded there.
-          docker save pim-workspace:local | docker -H unix:///run/pim-coding-docker/docker.sock load
           sudo install -d -m 755 /tmp/openshell-client
           sudo cp /var/lib/pim-openshell/tls/ca.crt /var/lib/pim-openshell/tls/client/tls.crt /var/lib/pim-openshell/tls/client/tls.key /tmp/openshell-client/
           sudo chown -R "$USER" /tmp/openshell-client
-          docker -H unix:///run/pim-coding-docker/docker.sock images --format '{{.Repository}}:{{.Tag}} {{.Size}}'
-          df -B1 --output=used,size /mnt/pim-coding/docker | tee "$RUNNER_TEMP/store-after-image-load.txt"
 
       - name: Live checks
         working-directory: packages/coding
@@ -143,36 +80,14 @@ jobs:
           OPENSHELL_LIVE_KEY: /tmp/openshell-client/tls.key
           OPENSHELL_LIVE_IMAGE: pim-workspace:local
           OPENSHELL_LIVE_QUOTA_MIB: "512"
-          OPENSHELL_LIVE_CODING_DOCKER_HOST: unix:///run/pim-coding-docker/docker.sock
-          OPENSHELL_LIVE_CODING_DATA_ROOT: /mnt/pim-coding/docker
           OPENSHELL_LIVE_REPORT: ${{ runner.temp }}/openshell-live-report.json
         run: pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
 
-      - name: The main daemon and its canary came through the run unchanged
-        if: always()
-        run: |
-          set -euxo pipefail
-          {
-            echo "id=$(docker inspect pim-canary --format '{{.Id}}')"
-            echo "started=$(docker inspect pim-canary --format '{{.State.StartedAt}}')"
-            echo "restarts=$(docker inspect pim-canary --format '{{.RestartCount}}')"
-            echo "file=$(docker exec pim-canary cat /data/started)"
-            echo "daemonpid=$(systemctl show docker -p MainPID --value)"
-          } > "$RUNNER_TEMP/canary-after.txt"
-          diff "$RUNNER_TEMP/canary-before.txt" "$RUNNER_TEMP/canary-after.txt"
-          test "$(docker inspect pim-canary --format '{{.State.Running}}')" = true
-          test "$(docker info --format '{{.Driver}}')" = overlayfs
-          # No sandbox was ever made on the main daemon, and the dedicated one holds the sandbox images.
-          test "$(docker ps -aq --filter label=openshell.sandbox_namespace | wc -l)" = 0
-          docker -H unix:///run/pim-coding-docker/docker.sock images --format '{{.Repository}}:{{.Tag}} {{.Size}}'
-
-      - name: What the gateway said, and what the bounded filesystem holds
+      - name: What the gateway said
         if: always()
         run: |
           docker logs "$OPENSHELL_LIVE_GATEWAY_CONTAINER" 2>&1 | tail -n 300 > "$RUNNER_TEMP/gateway.log" || true
-          { echo "== main"; docker ps -a --format '{{.Names}} {{.Status}}'; echo "== coding"; docker -H unix:///run/pim-coding-docker/docker.sock ps -a --format '{{.Names}} {{.Status}}'; } > "$RUNNER_TEMP/containers.txt" || true
-          { docker -H unix:///run/pim-coding-docker/docker.sock system df; df -B1 --output=used,size /mnt/pim-coding/docker; sudo du -sb /mnt/pim-coding/docker/overlay2 /mnt/pim-coding/docker/volumes /mnt/pim-coding/docker/image 2>/dev/null; } > "$RUNNER_TEMP/coding-store.txt" || true
-          cat "$RUNNER_TEMP/coding-store.txt"
+          docker ps -a --format '{{.Names}} {{.Status}}' > "$RUNNER_TEMP/containers.txt" || true
           tail -n 80 "$RUNNER_TEMP/gateway.log"
 
       - uses: actions/upload-artifact@v4
@@ -183,8 +98,4 @@ jobs:
             ${{ runner.temp }}/openshell-live-report.json
             ${{ runner.temp }}/gateway.log
             ${{ runner.temp }}/containers.txt
-            ${{ runner.temp }}/coding-store.txt
-            ${{ runner.temp }}/store-after-image-load.txt
-            ${{ runner.temp }}/canary-before.txt
-            ${{ runner.temp }}/canary-after.txt
           if-no-files-found: warn

@@ -365,8 +365,7 @@ services:
     # Sandboxes' supervisors run in the host's network namespace and reach the gateway on the host's loopback; Pim's roles reach it as openshell-gateway:8080 on `internal`.
     ports: ["127.0.0.1:8080:8080"]
     volumes:
-      # The Docker daemon the sandboxes run in: the host's own, or a dedicated one with a bounded disk (docs/v2-operations.md, "Coding sandboxes"), whose socket PIM_CODING_DOCKER_SOCKET names.
-      - ${PIM_CODING_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+      - /var/run/docker.sock:/var/run/docker.sock
       - /var/lib/pim-openshell:/var/lib/pim-openshell
       - ./openshell/gateway.toml:/etc/openshell/gateway.toml:ro
     networks: [internal]

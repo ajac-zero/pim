@@ -52,8 +52,9 @@ describe.skipIf(!live)("OpenShell, live", () => {
 	let udpPort = 0;
 	let udpPackets = 0;
 	const servers: { close: () => void }[] = [];
-	/** MiB used on the filesystem Docker's data root is on: the size-bounded XFS image. */
-	const used = () => Number(execFileSync("df", ["--output=used", "-B1", "/var/lib/docker"], { encoding: "utf8" }).split("\n")[1]!.trim()) / 1048576;
+	/** MiB used on the filesystem of Docker's overlay2 directory: the size-bounded XFS image. */
+	const usedOn = (path: string) => Number(execFileSync("df", ["--output=used", "-B1", path], { encoding: "utf8" }).split("\n")[1]!.trim()) / 1048576;
+	const used = () => usedOn("/var/lib/docker/overlay2");
 
 	beforeAll(async () => {
 		// The gateway was just started by compose: wait until it answers.
@@ -265,11 +266,12 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const df = await sh(ws, "df -m /workspace | tail -1");
 		report.dfInsideSandbox = df.out.trim();
 		const before = used();
+		const rootBefore = usedOn("/var/lib/docker");
 		const fill = await sh(ws, "dd if=/dev/zero of=/workspace/fill bs=1M count=3000 2>&1; ls -l /workspace/fill | awk '{print $5}'", { timeoutMs: 180_000 });
 		const filled = Number(fill.out.trim().split("\n").at(-1));
 		const during = used();
 		const tmp = await sh(ws, "dd if=/dev/zero of=/tmp/fill bs=1M count=3000 2>&1", { timeoutMs: 180_000 });
-		report.diskFill = { filledBytes: filled, hostUsedDeltaMiB: during - before, ddMessage: fill.out.trim().split("\n").slice(0, 2).join(" | "), tmpMessage: tmp.out.trim().split("\n")[0] };
+		report.diskFill = { filledBytes: filled, hostUsedDeltaMiB: during - before, dockerRootFsDeltaMiB: usedOn("/var/lib/docker") - rootBefore, ddMessage: fill.out.trim().split("\n").slice(0, 2).join(" | "), tmpMessage: tmp.out.trim().split("\n")[0] };
 		expect(filled).toBeGreaterThan(0);
 		expect(filled).toBeLessThanOrEqual(QUOTA_MIB * 1024 * 1024);
 		expect(fill.out).toMatch(/No space left|quota/i);

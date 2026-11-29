@@ -207,6 +207,8 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 				// The self-hosted Langfuse recipe against real Docker: what it renders, pins and starts, and the exporter that feeds it. Not on every full run: the images are heavy.
 				langfuse: changed.some((f) => inside(f, "deploy/langfuse") || inside(f, "deploy/compose") || inside(f, "packages/v2-ops/src/observability") || f === "packages/v2-server/src/telemetry.ts" || f === "scripts/langfuse-smoke.mjs" || f === "scripts/langfuse-qualify.sh"),
 				registry: full || changed.some((f) => /^scripts\/(registry|edge-|release-|ci-status|fake-docker)/.test(f)),
+				// The OpenSandbox workspaces against real gVisor containers (scripts/v2-compose/opensandbox-live.sh): when the backend, what it runs on (the egress proxy, agentd, the Compose services) or its tests change. Not on every full run: it builds the workspace image.
+				opensandbox: changed.some((f) => inside(f, "deploy/compose") || inside(f, "packages/coding/src/workspace") || inside(f, "packages/coding/src/tools") || inside(f, "packages/coding/test/live") || inside(f, "sandbox-manager/src") || inside(f, "workspace-agentd") || f === "scripts/v2-compose/opensandbox-live.sh"),
 			},
 			// What each job runs. Biome covers the web app only; the root's TypeScript project is the computer's and the scripts'.
 			typecheck: checks.typecheck,

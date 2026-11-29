@@ -14,7 +14,7 @@ What was run, what was only read, and what is not yet proven is in [Verification
 | `deploy/compose/`, `deploy/k8s/`, `deploy/observability/` | Compose stack, Kustomize manifests, Grafana dashboard, Prometheus rules, runbooks. |
 | `scripts/backup/` | Entry points for backup and restore. |
 
-The package imports `@pim/contracts` and nothing else from Pim. The Cloudflare version was removed from this repository; the git tag `v1-final` is its last commit, with the tools that moved a deployment from it.
+The package imports `@pim/contracts` and nothing else from Pim. The Cloudflare version was removed from this repository; the git tag `v1-final` is its last commit. The tools that moved a deployment from it were removed later, and commit `254a17f0` has them in their final form.
 
 - **Migrations:** `src/pg/migrate.ts` runs the foundation migration `0001_foundation.sql` first, then each package's band (this package's is 0500-0599), into the ledger `public.pim_schema_migrations (number, name, checksum)`. Every directory is checked against its band with `validateMigrationFiles`; the CLI `sql-migrate --dir runtime=...` adds other packages' directories. A file edited after it was applied is refused.
 - **Roles:** 0502 grants `pim_ops` to `pim_gate`, `pim_runtime`, `pim_live`, `pim_forge` and `pim_maintenance` as 0001 defines them.

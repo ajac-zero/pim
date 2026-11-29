@@ -112,6 +112,6 @@ The admin can't suspend or delete their own account from here; deleting it from 
 ## Known limits
 
 - **Usernames can't change** yet. Nothing about them is tied to an address anymore, so renaming only needs building.
-- **Import** of an export into a running Pim is not built. The tools that moved a deployment from the Cloudflare version are in the git tag `v1-final`.
+- **Import** of an export into a running Pim is not built. The tools that moved a deployment from the Cloudflare version were removed in the cleanup after commit `254a17f0`, which has them in their final form.
 - **Email** is not built (see [Email](reference.md#email)). Accounts have no email: recovery is codes, or the admin's setup link.
 - **One admin.** More admins, or handing the role over, aren't built.

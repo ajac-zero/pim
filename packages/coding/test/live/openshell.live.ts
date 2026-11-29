@@ -1,6 +1,6 @@
 import { SandboxClient } from "@ai-openshell/sdk";
 import { execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import dgram from "node:dgram";
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -8,7 +8,7 @@ import { dirname } from "node:path";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { OpenShellWorkspaceProvider, WorkspaceUnboundedError } from "../../src/workspace/openshell";
+import { OpenShellWorkspaceProvider, sandboxName, WorkspaceUnboundedError } from "../../src/workspace/openshell";
 import { type ExecEvent, type Workspace, WorkspaceLostError, type WorkspaceRef, type WorkspaceSpec } from "../../src/workspace/types";
 
 // The provider against a real OpenShell 0.1.10 gateway on a real Docker daemon (see .github/workflows/openshell-live.yml): nothing here is mocked. The daemon's data root is on a size-bounded XFS image with a default overlay2.size, so a disk-fill test
@@ -250,6 +250,20 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		await expect(anonymous.listAll()).rejects.toThrow();
 	});
 
+	it("makes a sandbox for the ids Pim really uses, a 36-character thread id and a 55-character login id, which the gateway's 19-character names would refuse as they are", async () => {
+		for (const id of [randomUUID(), `login-claude-code-${randomUUID()}`]) {
+			const ref = await provider.create(spec(id));
+			made.push(ref);
+			expect(ref.sessionId).toBe(id);
+			expect((await sh((await provider.get(ref))!, "echo ok")).out.trim()).toBe("ok");
+			expect((await provider.list({ sessionId: id })).map((w) => w.ref.sessionId)).toEqual([id]);
+			expect(sandboxName(id)).toHaveLength(19);
+			await provider.destroy(ref);
+			made.splice(made.indexOf(ref), 1);
+			expect(await provider.get(ref)).toBeNull();
+		}
+	});
+
 	it("keeps sandboxes apart: another workspace's files are not there, and a sandbox is only a session's own", async () => {
 		const a = await open("own-a");
 		const b = await open("own-b");
@@ -259,15 +273,15 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		expect(await provider.get({ id: a.ref.id, providerId: "openshell", sessionId: b.ref.sessionId })).toBeNull();
 		const raw = await SandboxClient.connect({ gateway: env.OPENSHELL_LIVE_GATEWAY!, ...credentials() });
 		const foreign = `foreign-${RUN}`;
-		await raw.create({ name: foreign, image: env.OPENSHELL_LIVE_IMAGE!, policy: { version: 1 } as never, rawSpec: { template: { image: env.OPENSHELL_LIVE_IMAGE! } } as never }).catch((e) => (report.foreignCreate = String(e).slice(0, 200)));
+		await raw.create({ name: sandboxName(foreign), image: env.OPENSHELL_LIVE_IMAGE!, policy: { version: 1 } as never, rawSpec: { template: { image: env.OPENSHELL_LIVE_IMAGE! } } as never }).catch((e) => (report.foreignCreate = String(e).slice(0, 200)));
 		try {
 			expect(await provider.get({ id: foreign, providerId: "openshell", sessionId: foreign })).toBeNull();
 			await expect(provider.create(spec(foreign))).rejects.toThrow(/did not make|exists/);
 			expect((await provider.list()).map((w) => w.ref.sessionId)).not.toContain(foreign);
 			await provider.destroy({ id: foreign, providerId: "openshell", sessionId: foreign });
-			expect((await raw.listAll()).map((s) => s.name)).toContain(foreign);
+			expect((await raw.listAll()).map((s) => s.name)).toContain(sandboxName(foreign));
 		} finally {
-			await raw.delete(foreign, { allowMissing: true }).catch(() => {});
+			await raw.delete(sandboxName(foreign), { allowMissing: true }).catch(() => {});
 		}
 	});
 

@@ -85,8 +85,9 @@ jobs:
           test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
           docker ps -a --format '{{.Names}} {{.Status}}'
           docker create --name canary-restored busybox:1.37.0 sleep infinity
-          docker cp "$RUNNER_TEMP/backup/canary" canary-restored:/srv/canary
           docker start canary-restored
+          docker exec canary-restored mkdir -p /srv
+          docker cp "$RUNNER_TEMP/backup/canary" canary-restored:/srv/canary
           test "$(docker exec canary-restored cat /srv/canary/f)" = layer-canary
           docker run --rm --network none busybox:1.37.0 df -m /
           docker rm -f canary-restored

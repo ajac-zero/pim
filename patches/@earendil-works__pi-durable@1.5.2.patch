@@ -177,9 +177,9 @@ index 0000000000000000000000000000000000000000..2a0dd4a2d2ae7c2d77f9a2ffdf2b770a
 +export declare function watchEvents(harness: Harness, conversationId: ConversationId, context: Context): Promise<AgentEventStream>;
 +export {};
 +//# sourceMappingURL=events.d.ts.map
-diff --git a/dist/harness/events.js b/dist/harness/events.js
+diff --git adist/harness/events.js b/dist/harness/events.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..c66fc8e3564a0fb3e90dbec3e888ba2c9cd36cb6
+index 0000000000000000000000000000000000000000..b125f32136f9d21d965a031a52b0c7417dec08f4
 --- /dev/null
 +++ b/dist/harness/events.js
 @@ -0,0 +1,35 @@
@@ -219,7 +219,7 @@ index 0000000000000000000000000000000000000000..c66fc8e3564a0fb3e90dbec3e888ba2c
 +    };
 +}
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
-index 27e60bb9b479b5600a7314f13bba25177a5e47d9..79a0a41e13569f222b40a93a7b05aa69db6d442e 100644
+index 27e60bb9b479b5600a7314f13bba25177a5e47d9..93c9dd3393ccc9a86714974eb2c5c56e99c24888 100644
 --- a/dist/harness/generation.js
 +++ b/dist/harness/generation.js
 @@ -630,11 +630,17 @@ async function classify(runtime, request, message, context) {
@@ -241,8 +241,19 @@ index 27e60bb9b479b5600a7314f13bba25177a5e47d9..79a0a41e13569f222b40a93a7b05aa69
          if (failure === undefined) {
              live.generation = { attempt, retry: { at: until, error: message.errorMessage ?? "" } };
              const checkpoint = {
+@@ -861,8 +867,8 @@ async function finishToolRound(runtime, assistant, tools, context) {
+     await runtime.hooks.each("afterTools", (hook) => hook(assistant, results, runtime, context));
+     // In call order, the slots' order; a slot without a task (faulted or orphaned before it got one) has no control.
+     const ordered = slots.map((slot) => (slot.taskId === undefined ? undefined : controls.get(slot.taskId)));
+-    // Every call of the round must ask to terminate.
+-    const terminate = slots.length > 0 && ordered.every((control) => control?.terminate === true);
++    // One call that asks to terminate ends the run once the whole round has settled; the other calls need not ask.
++    const terminate = ordered.some((control) => control?.terminate === true);
+     const added = ordered.flatMap((control) => control?.addTools ?? []);
+     // The last handoff in call order wins.
+     const handoff = ordered.findLast((control) => control?.handoff !== undefined)?.handoff;
 diff --git a/dist/harness/harness.js b/dist/harness/harness.js
-index e286f00f872ebec79367a594938040c6a37a879f..9c8e6073cbdaa4d249a3b0e59d9f29018da4ce4f 100644
+index e286f00f872ebec79367a594938040c6a37a879f..d7d0884e848062361e471beb018962db4ac6f036 100644
 --- a/dist/harness/harness.js
 +++ b/dist/harness/harness.js
 @@ -211,6 +211,10 @@ class HarnessImpl extends SessionImpl {
@@ -257,7 +268,7 @@ index e286f00f872ebec79367a594938040c6a37a879f..9c8e6073cbdaa4d249a3b0e59d9f2901
          this.#tasks.resume();
          return this.#tasks.waitForTask(id, context);
 diff --git a/dist/harness/scheduler.js b/dist/harness/scheduler.js
-index df651a4f8f0769d10daee02292ea91380b158d5e..20a7abe3d09b69c1bd19d346bcc1e362ae4d7a35 100644
+index df651a4f8f0769d10daee02292ea91380b158d5e..594dd2c3032d9f9155b04c17276c444ab56c5618 100644
 --- a/dist/harness/scheduler.js
 +++ b/dist/harness/scheduler.js
 @@ -156,6 +156,8 @@ export class TaskScheduler {
@@ -327,7 +338,7 @@ index df651a4f8f0769d10daee02292ea91380b158d5e..20a7abe3d09b69c1bd19d346bcc1e362
          if (on.length > 0)
              return { kind: "waiting", on };
 diff --git a/dist/harness/tool.js b/dist/harness/tool.js
-index 2da76582241fad1f38970312a9135c290333560e..c9c852df265aab796a32b36635671508c0e6000a 100644
+index 2da76582241fad1f38970312a9135c290333560e..0590c973cd39045bc3528362e2fe505a8fab4856 100644
 --- a/dist/harness/tool.js
 +++ b/dist/harness/tool.js
 @@ -409,12 +409,26 @@ async function run(runtime, input, call, tool, args, context) {
@@ -361,10 +372,18 @@ index 2da76582241fad1f38970312a9135c290333560e..c9c852df265aab796a32b36635671508
      catch (error) {
          for (const waiter of pending)
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
-index 7f4a0ba59df6d5870248c60c055dd188fdab51c4..27b802ba30f124b57278268c9e7fbfadfea52419 100644
+index 7f4a0ba59df6d5870248c60c055dd188fdab51c4..24b3cce047a82b4307f3b802cac2c9fe3b98be71 100644
 --- a/dist/harness/types.d.ts
 +++ b/dist/harness/types.d.ts
-@@ -129,6 +129,8 @@ export type ToolControl = {
+@@ -122,13 +122,15 @@ export interface ConversationHandle {
+ /** Post-tools controls requested by a tool result. */
+ export type ToolControl = {
+     readonly addTools?: readonly string[];
+-    /** End the run without another model request when every result of the round sets it to `true`; `false` is a no-op. */
++    /** End the run without another model request when any result of the round sets it to `true`; `false` is a no-op. */
+     readonly terminate?: boolean;
+     /**
+      * Start a new context with this text as its user message, as `reset(handoff)` writes, and continue the run there.
       * The last handoff in call order wins.
       */
      readonly handoff?: string;
@@ -402,8 +421,17 @@ index 7f4a0ba59df6d5870248c60c055dd188fdab51c4..27b802ba30f124b57278268c9e7fbfad
      /** Resolve with the terminal receipt; cancelling `context` cancels only this wait. */
      waitForTask<R>(id: TaskId<R>, context: Context): Promise<SettledTask<R>>;
      /** Resolve when the ordinary ownership scope of every ownerless conversation has no live non-background task. */
+@@ -943,7 +953,7 @@ export interface GenerationHooks {
+ }
+ /** How a run ended, for `afterRun` hooks. Read the run's history with `api.entries({ minEntryId: first, maxEntryId: last })`. */
+ export type RunSummary = {
+-    /** A final answer, or a tool round whose every call asked to `terminate`. */
++    /** A final answer, or a tool round in which a call asked to `terminate`. */
+     readonly reason: "answer" | "terminate";
+     /**
+      * The run's first entry (`LiveRun.first`): the first one the boundary that started it placed, for a continue the failed
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 051d498c54f04ec527cacde335d5ab5d1bf93dd1..ff0c9fe0fe8b660b33dbe205a17bc262611e60c2 100644
+index 051d498c54f04ec527cacde335d5ab5d1bf93dd1..2471ab7fd83cd4a975e9b7fd0f04ecf66e5ae6cb 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
 @@ -6,6 +6,7 @@ export { AgentDoc, configure, DEFAULT_COMPACTION_POLICY, DEFAULT_PROGRESS_POLICY
@@ -415,7 +443,7 @@ index 051d498c54f04ec527cacde335d5ab5d1bf93dd1..ff0c9fe0fe8b660b33dbe205a17bc262
  export { InboxDoc, type InboxItem, type InboxState } from "./harness/inbox.ts";
  export { type CompactionFailure, type CompactionStatus, LiveDoc, type LiveRun, type LiveState, type NestedToolSlot, type NestedToolSummary, type RunFailure, type RunFailureReason, type ToolSlot, } from "./harness/live.ts";
 diff --git a/dist/index.js b/dist/index.js
-index 0f748f53ffb1be5bd1fe46c0f8f01d1335e7a41c..a4f6dbb0693b57f74c4496db075380c9ef3f4d5a 100644
+index 0f748f53ffb1be5bd1fe46c0f8f01d1335e7a41c..a7cf32068ff30ee2a18c423e73da5391f7dc9178 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -5,6 +5,7 @@ export { AgentDoc, configure, DEFAULT_COMPACTION_POLICY, DEFAULT_PROGRESS_POLICY

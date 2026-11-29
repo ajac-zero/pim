@@ -157,6 +157,33 @@ describe("the Compose homelab profile", () => {
 		expect(preview).toContain('import { isBackendPath } from "../../web-host/src/routes.js"');
 	});
 
+	it("keeps celld apart: a hard memory limit, no route out, and S3 access to its own bucket only", () => {
+		const celld = compose.services.celld;
+		// The kernel's limit is the backstop for a tenant that allocates without end, so it has no swap to spill into, and the supervisor never gives up.
+		expect(celld.mem_limit).toBe("1g");
+		expect(celld.memswap_limit).toBe(celld.mem_limit);
+		expect(celld.restart).toBe("always");
+		expect(celld.cap_drop).toEqual(["ALL"]);
+		expect(celld.read_only).toBe(true);
+		// It gets none of Pim's secrets, and sits on the one network with no gateway, with nothing but the S3 relay and the proxy.
+		expect(celld.env_file).toBeUndefined();
+		expect(celld.networks).toEqual(["deploy"]);
+		expect(compose.networks.deploy.internal).toBe(true);
+		expect(celld.environment.CELLD_INTERNAL_ADDR).toMatch(/^127\.0\.0\.1:/);
+		const onDeploy = Object.entries<any>(compose.services).filter(([, s]) => (Array.isArray(s.networks) ? s.networks : Object.keys(s.networks ?? {})).includes("deploy")).map(([name]) => name);
+		expect(onDeploy.sort()).toEqual(["caddy", "celld", "deploy-s3"]);
+		// Its identity can use its own bucket and no other, and the compose file gives it a key of its own.
+		const identity = JSON.parse(read("deploy/compose/seaweedfs/s3.json.template")).identities.find((i: any) => i.name === "celld");
+		expect(identity.actions.length).toBeGreaterThan(0);
+		for (const action of identity.actions) expect(action).toMatch(/^[A-Za-z]+:__CELLD_BUCKET__$/);
+		expect(celld.environment.AWS_ACCESS_KEY_ID).toMatch(/CELLD_S3_ACCESS_KEY/);
+		expect(env).toMatch(/^CELLD_S3_SECRET_KEY=CHANGE_ME$/m);
+		// With no hostname set, the route is for a name nothing resolves.
+		expect(compose.services.caddy.environment.PIM_DEPLOY_DOMAIN).toMatch(/:-deploy\.invalid\}/);
+		// The Dockerfile checks the release's digest.
+		expect(read("deploy/compose/celld/Dockerfile")).toMatch(/sha256sum -c/);
+	});
+
 	it("releases the web app by its own tag: a pim.sh command that replaces only the web container, and rolls its image back on failure", () => {
 		const directory = mkdtempSync(join(tmpdir(), "pim-sh-"));
 		const compose_ = join(directory, "deploy", "compose");

@@ -1,6 +1,7 @@
 # Coding sandboxes on a real OpenShell gateway (packages/coding/src/workspace/openshell.ts), end to end on a CI runner: nothing in it is mocked and the runner's own disk is never filled.
-# The runner's Docker gets the host prerequisite docs/v2-operations.md describes: its data root on a 10 GiB XFS image mounted with pquota and a default overlay2.size of 512 MiB, so
-# every container's disk is capped and a disk-fill test can only fill that image. The gateway and the workspace image come from deploy/compose/compose.yaml (profile coding), pinned to
+# The runner's Docker is moved, as docs/v2-operations.md describes, from the containerd image store (the Docker 29 default, which ignores a container disk cap) to overlay2 with only
+# /var/lib/docker/overlay2 on a 10 GiB XFS image mounted with pquota and a default overlay2.size of 512 MiB, so every container's disk is capped and a disk-fill test can only fill that image.
+# The move is checked on the way: a named volume keeps its data, the images and a writable layer's files are restored from a backup, and a rollback brings the original container back. The gateway and the workspace image come from deploy/compose/compose.yaml (profile coding), pinned to
 # OpenShell 0.1.10. OpenShell's capability probes run unchanged in every sandbox (Landlock ABI 3, nested seccomp notification, task-memory access): a runner whose kernel fails them fails this job.
 # What it needs, and cannot get on a runner, is a harness login, so no Claude Code, Codex or Vibe turn is run here.
 name: OpenShell live
@@ -41,23 +42,54 @@ jobs:
           docker version --format 'Docker {{.Server.Version}}'
           python3 -c "import ctypes;l=ctypes.CDLL(None,use_errno=True);print('Landlock ABI',l.syscall(444,None,0,1))"
 
-      # The host prerequisite, as docs/v2-operations.md gives it.
-      - name: Put Docker's data root on a size-bounded XFS image with a default container disk cap
+      # The host as docs/v2-operations.md finds it on a Docker 29 install: the containerd image store, which ignores a container disk cap, with a named volume and a container holding data. The next step
+      # moves that same daemon to overlay2 with only /var/lib/docker/overlay2 on XFS, and nothing may be lost.
+      - name: A daemon on the containerd image store holding a volume, a writable layer and an image
+        run: |
+          set -euxo pipefail
+          sudo systemctl stop docker.socket docker
+          printf '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl start docker
+          test "$(docker info --format '{{.Driver}}')" = overlayfs
+          findmnt -no FSTYPE,OPTIONS -T /var/lib/docker
+          docker pull -q busybox:1.37.0
+          docker volume create canary-data
+          docker run --rm -v canary-data:/d busybox:1.37.0 sh -c 'echo volume-canary > /d/f'
+          docker run -d --name canary-ctr busybox:1.37.0 sleep infinity
+          docker exec canary-ctr sh -c 'mkdir /srv/canary && echo layer-canary > /srv/canary/f'
+
+      - name: Move that daemon to overlay2 with XFS pquota mounted at /var/lib/docker/overlay2 and a default overlay2.size
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends xfsprogs
+          # Capture what the switch hides: the writable layer's files, and the images.
+          docker diff canary-ctr
+          mkdir -p "$RUNNER_TEMP/backup"
+          docker cp canary-ctr:/srv/canary "$RUNNER_TEMP/backup/canary"
+          docker save -o "$RUNNER_TEMP/backup/images.tar" busybox:1.37.0
+          docker stop canary-ctr
           sudo systemctl stop docker.socket docker
-          sudo truncate -s 10G /mnt/docker.img
-          sudo mkfs.xfs -q /mnt/docker.img
-          sudo rm -rf /var/lib/docker
-          sudo mkdir -p /var/lib/docker
-          sudo mount -o loop,pquota /mnt/docker.img /var/lib/docker
+          sudo truncate -s 10G /mnt/docker-overlay2.img
+          sudo mkfs.xfs -q /mnt/docker-overlay2.img
+          sudo mkdir -p /var/lib/docker/overlay2
+          sudo mount -o loop,pquota /mnt/docker-overlay2.img /var/lib/docker/overlay2
           printf '{"storage-driver":"overlay2","storage-opts":["overlay2.size=512M"]}' | sudo tee /etc/docker/daemon.json
           sudo systemctl start docker
           docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
-          mount | grep /var/lib/docker
+          test "$(docker info --format '{{.Driver}}')" = overlay2
+          mount | grep /var/lib/docker/overlay2
+          # The volume survived; the image and the container did not, and come back from the backup.
+          ! docker image inspect busybox:1.37.0 >/dev/null 2>&1  # the image is hidden with the old backend
+          docker load -i "$RUNNER_TEMP/backup/images.tar"
+          test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          docker create --name canary-restored busybox:1.37.0 sleep infinity
+          docker cp "$RUNNER_TEMP/backup/canary" canary-restored:/srv/canary
+          docker start canary-restored
+          test "$(docker exec canary-restored cat /srv/canary/f)" = layer-canary
           docker run --rm --network none busybox:1.37.0 df -m /
+          docker rm -f canary-restored
 
       - name: Start the gateway and build the workspace image from the Compose file
         working-directory: deploy/compose
@@ -82,6 +114,23 @@ jobs:
           OPENSHELL_LIVE_QUOTA_MIB: "512"
           OPENSHELL_LIVE_REPORT: ${{ runner.temp }}/openshell-live-report.json
         run: pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
+
+      # The way back: the old backend's data was never touched, so unmounting the XFS and restoring the old daemon.json brings back the original container, image and volume.
+      - name: Roll back to the containerd image store
+        run: |
+          set -euxo pipefail
+          cd deploy/compose
+          docker compose --profile coding down -v --remove-orphans || true
+          cd -
+          sudo systemctl stop docker.socket docker
+          sudo umount /var/lib/docker/overlay2
+          printf '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl start docker
+          test "$(docker info --format '{{.Driver}}')" = overlayfs
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
+          docker start canary-ctr
+          test "$(docker exec canary-ctr cat /srv/canary/f)" = layer-canary
 
       - name: What the gateway said
         if: always()

@@ -13,7 +13,7 @@ type Result = { output: { type: string; [key: string]: unknown }[]; isError?: bo
 const pimDeploy = (args: string) => `d="\${XDG_CACHE_HOME:-$HOME/.cache}/pim" && mkdir -p "$d" && { curl -fsSL --max-time 30 "$PIM_URL/api/deploy/pim-deploy.ts" -o "$d/new.ts" && mv "$d/new.ts" "$d/pim-deploy.ts"; }; node "$d/pim-deploy.ts" ${args}`;
 
 const ABOUT =
-	"The app is a Worker: a folder with a wrangler.jsonc whose \"main\" is its entry file. Workers, Durable Objects, KV, D1, R2, Queues, static assets and cron triggers work; nothing that needs a GPU or heavy compute does. Dependencies are not installed on deploy: bundle them into the main file first (for example with esbuild --bundle --format=esm), and leave node_modules, .git and .env files out (they are never sent). This Pim has one deploy address and one deployed app on it: a deploy replaces what is there, and only the space that deployed first may change it.";
+	"The app is a Worker: a folder with a wrangler.jsonc whose \"main\" is its entry file. Workers, Durable Objects, KV, D1, R2, Queues, static assets and cron triggers work; nothing that needs a GPU or heavy compute does. Dependencies are not installed on deploy: bundle them into the main file first (for example with esbuild --bundle --format=esm), and leave node_modules, .git and .env files out (pim-deploy skips them). This Pim has one deploy address and one deployed app on it: a deploy replaces what is there, and only the space that deployed first may change it.";
 
 export function deployTools(kit: HostedKit): unknown[] {
 	const { root, tool, use, gated, caller, confined } = kit;

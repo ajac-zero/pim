@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Restores a compose-backup.sh backup into the running Compose stack's PostgreSQL and object store, then runs the post-restore safety pass before any
+# Restores a compose-backup.sh backup into the running Compose stack's PostgreSQL and object store (Pim's bucket and celld's), then runs the post-restore safety pass before any
 # Runner starts: in-flight and pending external operations go to needs_reconciliation (never re-sent), unfinished tool tasks are held, and overdue
 # schedules are recomputed without a catch-up. Everything written after the backup is replaced: take a fresh backup first if it matters.
 # Usage: scripts/v2-backup/compose-restore.sh <backup-dir> [restore-id]
@@ -8,13 +8,27 @@ SRC="$(cd "${1:?usage: compose-restore.sh <backup-dir> [restore-id]}" && pwd)"
 RESTORE_ID="${2:-restore-$(date -u +%Y%m%dT%H%M%SZ)}"
 COMPOSE="$(cd "$(dirname "$0")/../../deploy/compose" && pwd)/pim.sh"
 set -a; . "$(dirname "$COMPOSE")/.env"; set +a
+PROJECT="${COMPOSE_PROJECT_NAME:-pim}"
+CELLD_BUCKET="${CELLD_S3_BUCKET:-celld-fleet}"
 (cd "$SRC" && sha256sum --quiet -c SHA256SUMS)
 # Nothing may run against the database while it is replaced; Runners stay stopped until the safety pass has run.
-"$COMPOSE" stop caddy gate live runner forge maintenance
+# celld and the deploy broker write the same bucket the restore replaces, so they stop too.
+"$COMPOSE" stop caddy deploy-broker celld gate live runner forge maintenance
 "$COMPOSE" exec -T postgres psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'pim' AND pid <> pg_backend_pid()" >/dev/null
 "$COMPOSE" exec -T postgres pg_restore -U postgres -d pim --clean --if-exists --exit-on-error < "$SRC/pim.pgdump"
-docker run --rm --network pim_internal -v "$SRC/objects:/objects:ro" -e AWS_ACCESS_KEY_ID="$SEAWEED_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$SEAWEED_SECRET_KEY" -e AWS_DEFAULT_REGION=us-east-1 \
-	amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 s3 sync "/objects/${PIM_S3_BUCKET:-pim-objects}" "s3://${PIM_S3_BUCKET:-pim-objects}" --delete --only-show-errors
+sync_bucket() {
+	docker run --rm --network "${PROJECT}_internal" -v "$SRC/objects:/objects:ro" -e AWS_ACCESS_KEY_ID="$SEAWEED_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$SEAWEED_SECRET_KEY" -e AWS_DEFAULT_REGION=us-east-1 \
+		amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 s3 sync "/objects/$1" "s3://$1" --delete --only-show-errors
+}
+sync_bucket "${PIM_S3_BUCKET:-pim-objects}"
+# A backup from before celld was backed up has no copy of its bucket: that one is left as it is, not emptied.
+if [ -d "$SRC/objects/$CELLD_BUCKET" ]; then
+	sync_bucket "$CELLD_BUCKET"
+	# celld's local working state (SQLite and replication logs) may be newer than the restored bucket; the bucket is the long-term store, so it is dropped and celld rebuilds from it.
+	docker run --rm -v "${PROJECT}_celld-state:/state" busybox:1.36 sh -c 'rm -rf /state/* /state/.[!.]*'
+else
+	echo "No copy of celld's bucket ($CELLD_BUCKET) in this backup: left as it is." >&2
+fi
 # Migrations the restored dump predates, then the safety pass, as the schema owner.
 "$COMPOSE" run --rm migrator migrate
 "$COMPOSE" run --rm -e PIM_RESTORE_ID="$RESTORE_ID" migrator post-restore

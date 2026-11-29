@@ -5,6 +5,7 @@
 #   b. an unauthenticated caller, a wrong token, a person's API token, another space and an unpaired machine are all refused, and the other space changes nothing;
 #   c. an oversized bundle and a rapid repeat are refused;
 #   d. a rollback serves the earlier version again, and a deploy that fails to build leaves the current one serving;
+#   f. a backup (scripts/v2-backup/compose-backup.sh) covers celld's bucket: with the bucket and celld's local state wiped, a restore brings back the same app and its KV and D1 data;
 #   e. the machine never holds or sees the bucket credentials, celld cannot reach the broker, and the broker's audit log records all of it.
 # Usage: scripts/v2-compose/deploy-verify.sh [--keep]    (needs Docker with compose, curl and jq, and about 3 GiB of free memory)
 # It runs as its own Compose project (pim-deploy-verify) on 127.0.0.1:8088, and refuses to start when deploy/compose/.env exists, because that file may be a deployment's: it makes a throwaway .env
@@ -213,6 +214,34 @@ docker exec "$BID" sh -c 'echo $AWS_SECRET_ACCESS_KEY' | grep -qx "$CELLD_SECRET
 CID="$("$C" ps -q celld)"
 if docker exec "$CID" bash -c 'echo > /dev/tcp/deploy-broker/8080' 2>/dev/null; then die "celld reached the broker"; else pass "celld, which runs the app's code, cannot reach the broker"; fi
 case " $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$BID")" in *"${P}_deploy"*) die "the broker is on the deploy network" ;; *) pass "the broker is not on the deploy network" ;; esac
+
+step "(f) backup, wipe celld's bucket, restore: celld serves the same app with the same data"
+BEFORE="$(ask /hit | jq -c '[.version, .kv, .d1]')"
+echo "     before the backup: $BEFORE"
+"$ROOT/scripts/v2-backup/compose-backup.sh" "$WORK/backups" | tail -1
+BK="$(echo "$WORK"/backups/*)"
+[ -d "$BK/objects/celld-fleet/deploy" ] && pass "the backup has celld's bucket (its deploy pointer and modules)"
+CID="$("$C" ps -q celld)"
+[ "$(docker inspect -f '{{.State.Running}}' "$CID")" = true ] && pass "celld is running again after the backup copied its bucket"
+ask /hit | jq -e '.kv' >/dev/null && pass "and it serves"
+# Wipe: stop celld, empty its bucket (with Pim's identity) and its local state, then start it. It has nothing to serve.
+"$C" stop celld >/dev/null
+ADMIN_KEY="$(env_get SEAWEED_ACCESS_KEY)"; ADMIN_SECRET="$(env_get SEAWEED_SECRET_KEY)"
+docker run --rm --network "${P}_internal" -e AWS_ACCESS_KEY_ID="$ADMIN_KEY" -e AWS_SECRET_ACCESS_KEY="$ADMIN_SECRET" -e AWS_DEFAULT_REGION=us-east-1 amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 s3 rm s3://celld-fleet --recursive --only-show-errors
+docker run --rm -v "${P}_celld-state:/state" busybox:1.36 sh -c 'rm -rf /state/* /state/.[!.]*'
+LEFT="$(docker run --rm --network "${P}_internal" -e AWS_ACCESS_KEY_ID="$ADMIN_KEY" -e AWS_SECRET_ACCESS_KEY="$ADMIN_SECRET" -e AWS_DEFAULT_REGION=us-east-1 amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 s3 ls s3://celld-fleet --recursive | wc -l)"
+[ "$LEFT" = 0 ] && pass "wiped: celld's bucket is empty"
+"$C" start celld >/dev/null
+sleep 8
+if [ "$(ask /hit 5 2>/dev/null | jq -r '.version' 2>/dev/null || true)" = storage-v1 ]; then die "celld still serves the app after its bucket was wiped"; else pass "wiped: celld no longer serves the app"; fi
+"$ROOT/scripts/v2-backup/compose-restore.sh" "$BK" verify-restore | tail -1
+[ "$(docker inspect -f '{{.State.Running}}' "$("$C" ps -q celld)")" = true ] && pass "celld is running again after the restore"
+wait_for / 'storage-v1' && pass "after the restore celld serves the same app"
+AFTER="$(ask /hit | jq -c '[.version, .kv, .d1]')"
+echo "     after the restore: $AFTER"
+[ "$AFTER" = "$(echo "$BEFORE" | jq -c '[.[0], .[1]+1, .[2]+1]')" ] && pass "with the same KV and D1 data (the count carries on from where the backup was taken)"
+ok_try alice list
+echo "$OUT" | grep -q "^current  $STORAGE1_ID  notes" && pass "and the broker's own state still names the deploy"
 
 step "(e) the audit record"
 audit | cut -c1-240 | sed 's/^/     /'

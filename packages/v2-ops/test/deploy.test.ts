@@ -184,6 +184,60 @@ describe("the Compose homelab profile", () => {
 		expect(read("deploy/compose/celld/Dockerfile")).toMatch(/sha256sum -c/);
 	});
 
+	it("backs up and restores celld's bucket with Pim's identity, stopping celld for the copy and for the restore", () => {
+		const directory = mkdtempSync(join(tmpdir(), "pim-backup-"));
+		const scripts = join(directory, "scripts", "v2-backup");
+		const compose_ = join(directory, "deploy", "compose");
+		execFileSync("mkdir", ["-p", scripts, compose_, join(directory, "bin")]);
+		for (const f of ["compose-backup.sh", "compose-restore.sh"]) cpSync(join(ROOT, "scripts/v2-backup", f), join(scripts, f));
+		writeFileSync(join(compose_, ".env"), "PIM_PUBLIC_URL=https://pim.example.test\nSEAWEED_ACCESS_KEY=admin-key\nSEAWEED_SECRET_KEY=admin-secret\nCELLD_S3_ACCESS_KEY=celld-key\nCELLD_S3_SECRET_KEY=celld-secret\n");
+		// pim.sh and docker record what they are asked, in one log; a `docker run` that syncs celld's bucket fails while FAIL_CELLD_SYNC is set.
+		const log = join(directory, "log");
+		writeFileSync(join(compose_, "pim.sh"), `#!/bin/sh\necho "pim.sh $*" >> "${log}"\n`);
+		writeFileSync(join(directory, "bin", "docker"), `#!/bin/sh\necho "docker $*" >> "${log}"\ncase "$*" in *"s3://celld-fleet"*) [ -z "\${FAIL_CELLD_SYNC:-}" ] || exit 1 ;; esac\n`);
+		chmodSync(join(compose_, "pim.sh"), 0o755);
+		chmodSync(join(directory, "bin", "docker"), 0o755);
+		const run = (script: string, args: string[], extra: Record<string, string> = {}) => {
+			writeFileSync(log, "");
+			let code = 0;
+			try {
+				execFileSync("bash", [join(scripts, script), ...args], { env: { PATH: `${join(directory, "bin")}:${process.env.PATH}`, ...extra }, stdio: ["ignore", "ignore", "pipe"] });
+			} catch (error: any) {
+				code = error.status;
+			}
+			return { code, calls: readFileSync(log, "utf8").trim().split("\n").filter(Boolean) };
+		};
+		const out = join(directory, "out");
+		const backup = run("compose-backup.sh", [out]);
+		expect(backup.code).toBe(0);
+		const at = (calls: string[], what: RegExp) => calls.findIndex((c) => what.test(c));
+		// celld is stopped only around the copy of its own bucket, and is started again.
+		expect(at(backup.calls, /pim\.sh stop celld/)).toBeGreaterThan(at(backup.calls, /s3:\/\/pim-objects/));
+		expect(at(backup.calls, /s3:\/\/celld-fleet/)).toBeGreaterThan(at(backup.calls, /pim\.sh stop celld/));
+		expect(at(backup.calls, /pim\.sh start celld/)).toBeGreaterThan(at(backup.calls, /s3:\/\/celld-fleet/));
+		// Pim's own identity does both copies: celld's credentials go to nothing.
+		expect(backup.calls.filter((c) => c.startsWith("docker run")).every((c) => c.includes("AWS_ACCESS_KEY_ID=admin-key") && !c.includes("celld-key") && !c.includes("celld-secret"))).toBe(true);
+		const stamp = readdirSync(out)[0]!;
+		expect(readdirSync(join(out, stamp, "objects")).sort()).toEqual(["celld-fleet", "pim-objects"]);
+		// A copy that fails still starts celld again.
+		const failed = run("compose-backup.sh", [join(directory, "out2")], { FAIL_CELLD_SYNC: "1" });
+		expect(failed.code).not.toBe(0);
+		expect(failed.calls.at(-1)).toBe("pim.sh start celld");
+		// Restore: celld is stopped with the rest before the database is touched, its bucket is replaced and its local state dropped, and `up` starts it.
+		const dir = join(out, stamp);
+		const restored = run("compose-restore.sh", [dir, "r1"]);
+		expect(restored.code).toBe(0);
+		expect(restored.calls[0]).toBe("pim.sh stop caddy deploy-broker celld gate live runner forge maintenance");
+		expect(at(restored.calls, /s3 sync \/objects\/celld-fleet s3:\/\/celld-fleet --delete/)).toBeGreaterThan(at(restored.calls, /pg_restore/));
+		expect(at(restored.calls, /celld-state:\/state/)).toBeGreaterThan(at(restored.calls, /s3:\/\/celld-fleet/));
+		expect(restored.calls.at(-1)).toBe("pim.sh up -d");
+		// A backup from before celld was backed up has no copy of its bucket: the bucket is left alone, not emptied.
+		execFileSync("rm", ["-rf", join(dir, "objects", "celld-fleet")]);
+		const older = run("compose-restore.sh", [dir, "r2"]);
+		expect(older.code).toBe(0);
+		expect(older.calls.some((c) => /celld-fleet|celld-state/.test(c))).toBe(false);
+	});
+
 	it("puts the deploy broker between a space's machine and celld: it alone holds the bucket key, it is reached through Caddy under /api/deploy, and celld cannot reach it", () => {
 		const broker = compose.services["deploy-broker"];
 		// The key to celld's bucket is in celld, the storage that renders its identity, and the broker: no Pim role, and nothing a machine or a Worker reaches.

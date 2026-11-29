@@ -32,8 +32,6 @@ export const OWN_TOOLS: readonly OwnTool[] = [
 	{ tool: "write_skill", action: "skill:write", default: "ask", description: "Save a skill for an agent" },
 	{ tool: "install_skill", action: "skill:install", default: "ask", explicit: true, description: "Install a skill from a folder on the internet" },
 	{ tool: "app_deploy", action: "app:deploy", default: "ask", description: "Run an app's backend on your computer" },
-	{ tool: "worker_deploy", action: "app:publish", default: "ask", description: "Publish a Worker from your computer at this Pim's deploy address, where anyone with the address can open it" },
-	{ tool: "worker_rollback", action: "app:publish", default: "ask", description: "Put the deploy address back to the Worker published before" },
 	{ tool: "share_memory_scope", action: "memory:share", default: "ask", description: "Let another agent read one of your named memory scopes" },
 	{ tool: "manage_connectors", action: "connector:manage", default: "ask", explicit: true, description: "Change which connectors an agent works with" },
 	{ tool: "add_custom_connector", action: "connector:add", default: "ask", explicit: true, description: "Add a connector for everyone on this Pim" },

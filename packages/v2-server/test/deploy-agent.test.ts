@@ -1,5 +1,5 @@
 // The deploy path from an agent's tool to the broker, on the real `computer/pim-computer.ts` daemon, the real Gate and the real broker process (`deploy-broker/`), with only celld stood in for by a script:
-// the Gate says which space a computer's token is; `worker_deploy` runs `pim-deploy` on the computer after the person approves it, `pim-deploy` is fetched from the broker, signs in as the computer,
+// the Gate says which space a computer's token is; the agent runs `pim-deploy` on the computer with its ordinary `shell` tool, `pim-deploy` is fetched from the broker, signs in as the computer,
 // and sends the folder; the broker publishes it with its bucket key, which the computer never sees. A deploy that fails leaves the earlier one, and a rollback puts it back.
 import { type ChildProcess, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -73,6 +73,9 @@ real("an agent publishing a Worker through the deploy broker", () => {
 		await end();
 		return { summary, answer: (await results(call.name)).at(-1) ?? "" };
 	};
+	/** What an agent types to publish: fetch the Pim's `pim-deploy` (the broker serves it) and run it in the app's folder. */
+	const pimDeploy = (args: string) =>
+		fauxToolCall("shell", { command: `curl -fsSL "$PIM_URL/api/deploy/pim-deploy.ts" -o "$HOME/pim-deploy.ts" && node "$HOME/pim-deploy.ts" ${args}`, cwd: "/workspace/hello" });
 	const celldCalls = () => (existsSync(celldLog) ? readFileSync(celldLog, "utf8").trim().split("\n").filter(Boolean) : []);
 	const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 	const brokerGet = async (path: string, headers: Record<string, string> = {}) => {
@@ -148,10 +151,9 @@ real("an agent publishing a Worker through the deploy broker", () => {
 		expect((await as(apiToken)).status).toBe(404);
 	}, 60_000);
 
-	it("publishes the folder only after the person approves, from the computer, without the bucket key reaching it", async () => {
-		const { summary, answer } = await turn("publish it", fauxToolCall("worker_deploy", { path: "/workspace/hello" }), true);
-		expect(summary).toBe("Publish /workspace/hello as the Worker at this Pim's deploy address, replacing what is there. Anyone with the address can open it");
-		expect(answer).toMatch(/Deployed hello: deploy d_[0-9a-f]{10}, version v\d+\nURL: http:\/\/deploy\.test\/\n/);
+	it("lets the agent publish from the computer with its own shell, without the bucket key reaching it", async () => {
+		const { answer } = await turn("publish it", pimDeploy("deploy ."));
+		expect(answer).toMatch(/Exit code 0\nstdout:\nSending 2 files .*\nDeployed hello: deploy d_[0-9a-f]{10}, version v\d+\nURL: http:\/\/deploy\.test\//);
 		// celld ran once, with the bucket key the broker holds, on the files without the secrets and the packages.
 		expect(celldCalls()).toEqual([`deploy key=${BUCKET_KEY} bucket=s3://celld-fleet`]);
 		expect(readdirSync(celldCopy).sort()).toEqual(["__pim_bundle.js", "index.js", "wrangler.jsonc"]);
@@ -163,9 +165,9 @@ real("an agent publishing a Worker through the deploy broker", () => {
 		expect(asked.json).toMatchObject({ holder: "you", url: "http://deploy.test/", deploys: [{ worker: "hello", files: 2 }] });
 	}, 240_000);
 
-	it("lists what is deployed without asking, and refuses a caller that is not this space's machine", async () => {
-		const listed = await turn("what is deployed", fauxToolCall("worker_deploys", {}));
-		expect(listed.answer).toMatch(/^URL: http:\/\/deploy\.test\/\ncurrent  d_[0-9a-f]{10}  hello  version v\d+/);
+	it("lists what is deployed, and refuses a caller that is not this space's machine", async () => {
+		const listed = await turn("what is deployed", pimDeploy("list"));
+		expect(listed.answer).toMatch(/URL: http:\/\/deploy\.test\/\ncurrent  d_[0-9a-f]{10}  hello  version v\d+/);
 		expect((await brokerGet("/api/deploy/deploys")).status).toBe(401);
 		expect((await brokerGet("/api/deploy/deploys", { authorization: "Bearer pimc_nobody_nothing" })).status).toBe(401);
 		expect((await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${(await web.call("POST", "/auth/tokens", { name: "cli2" })).json.token}` })).status).toBe(401);
@@ -174,22 +176,50 @@ real("an agent publishing a Worker through the deploy broker", () => {
 	it("keeps the earlier deploy serving when a new one fails, and a rollback puts the first back", async () => {
 		await pause(1200);
 		writeFileSync(join(root, "hello/index.js"), "export default { fetch() { return new Response('two') } }");
-		const second = await turn("publish again", fauxToolCall("worker_deploy", { path: "/workspace/hello" }), true);
+		const second = await turn("publish again", pimDeploy("deploy ."));
 		expect(second.answer).toMatch(/Deployed hello/);
 		await pause(1200);
 		writeFileSync(join(root, "hello/index.js"), "BROKEN");
-		const failed = await turn("publish a broken one", fauxToolCall("worker_deploy", { path: "/workspace/hello" }), true);
+		const failed = await turn("publish a broken one", pimDeploy("deploy ."));
+		expect(failed.answer).toMatch(/Exit code 1/);
 		expect(failed.answer).toMatch(/esbuild failed: BROKEN, with \[redacted\]/);
 		expect(failed.answer).not.toContain(BUCKET_SECRET);
 		const ids = async () => ((await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${token}` })).json.deploys as { id: string }[]).map((x) => x.id);
 		const before = await ids();
 		expect(before).toHaveLength(2);
 		await pause(1200);
-		const back = await turn("go back", fauxToolCall("worker_rollback", {}), true);
+		const back = await turn("go back", pimDeploy("rollback"));
 		expect(back.answer).toContain(`Rolled back to deploy ${before[1]}`);
 		expect(await ids()).toEqual([before[1]]);
 		expect(readFileSync(join(celldCopy, "index.js"), "utf8")).toContain("one");
 	}, 360_000);
+
+	// What the person can do today to be asked before a publish: the generic `shell` permission. It asks for every command, shows the command, and has no resource to scope a standing approval to.
+	it("is held for the person's approval, like any command, when shell is set to Ask, and nothing is published without it", async () => {
+		await pause(1200);
+		expect((await web.call("PUT", "/api/permissions", { tool: "shell", permission: "ask" })).status).toBe(200);
+		try {
+			const calls = celldCalls().length;
+			const end = await ask("publish with approval", toolUse(pimDeploy("deploy .")));
+			const approval = await waitFor("the command to wait for the person", async () => (await d.stack.admin.query("SELECT id, tool, args FROM pim_app.approvals WHERE state = 'waiting'")).rows[0], 60_000);
+			expect(approval.tool).toBe("computer:shell");
+			expect(approval.args.summary).toBe("Run a command");
+			expect(approval.args.command).toContain("pim-deploy.ts");
+			expect(approval.args.resource).toEqual({});
+			expect(celldCalls().length).toBe(calls);
+			expect((await web.call("POST", `/api/approvals/${approval.id}/decision`, { approve: false })).status).toBe(200);
+			await end();
+			expect((await results("shell")).at(-1)).toMatch(/did not approve/);
+			expect(celldCalls().length).toBe(calls);
+			// A command that has nothing to do with publishing is held the same way: Ask is for the whole tool.
+			const other = await ask("list the folder", toolUse(fauxToolCall("shell", { command: "ls" })));
+			const second = await waitFor("another command to wait", async () => (await d.stack.admin.query("SELECT id FROM pim_app.approvals WHERE state = 'waiting'")).rows[0], 60_000);
+			expect((await web.call("POST", `/api/approvals/${second.id}/decision`, { approve: true })).status).toBe(200);
+			await other();
+		} finally {
+			await web.call("PUT", "/api/permissions", { tool: "shell", permission: null });
+		}
+	}, 240_000);
 
 	it("refuses a computer that was unpaired", async () => {
 		expect((await web.call("DELETE", "/api/computer")).status).toBe(200);

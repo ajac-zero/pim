@@ -51,8 +51,8 @@ check() {
 	if [ "$(docker info --format '{{.Driver}}' 2>/dev/null)" = overlayfs ]; then pass "Docker is on the containerd image store (overlayfs)"; else fail "Docker is not on overlayfs: nothing to move"; fi
 	if [ "$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)" = /var/lib/docker ]; then pass "data root /var/lib/docker"; else fail "data root is not /var/lib/docker"; fi
 	say "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null), kernel $(uname -r), data root filesystem $(findmnt -no FSTYPE -T /var/lib/docker)"
-	if grep -qw xfs /proc/filesystems; then pass "kernel has xfs"; else fail "kernel has no xfs"; fi
-	if grep -qw overlay /proc/filesystems; then pass "kernel has overlay"; else fail "kernel has no overlay"; fi
+	# A filesystem module is listed in /proc/filesystems only once loaded: xfs is proved by the scratch mount below, overlay by being loaded or loadable.
+	if grep -qw overlay /proc/filesystems || modprobe -n overlay 2> /dev/null; then pass "kernel has overlay"; else fail "kernel has no overlay"; fi
 	if [ -e /dev/loop-control ]; then pass "loop devices"; else fail "no /dev/loop-control"; fi
 	if mountpoint -q "$MNT"; then fail "$MNT is already a mount"; else pass "$MNT is not a mount yet"; fi
 	if [ -e "$DROPIN" ]; then fail "$DROPIN exists"; else pass "no $DROPIN yet"; fi

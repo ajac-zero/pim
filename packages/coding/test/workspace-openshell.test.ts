@@ -150,6 +150,8 @@ describe("OpenShellWorkspaceProvider", () => {
 		expect(endpoints.map((e) => `${e.host}:${e.port}`)).toEqual(["pim.example.com:8443", ...BUILD_EGRESS.map((h) => `${h}:443`), ...claudeCode.egress.map((h) => `${h}:443`)]);
 		// Only the npm registry may carry an encoded slash (a scoped package's address is `/@scope%2fname`); no other host is told to accept one.
 		expect(endpoints.filter((e) => e.allowEncodedSlash).map((e) => e.host)).toEqual(["registry.npmjs.org"]);
+		// As a REST endpoint with every operation allowed (the proxy ignores the option on one without a protocol), and no other endpoint gets a protocol.
+		expect(endpoints.filter((e) => e.protocol).map((e) => ({ host: e.host, protocol: e.protocol, access: e.access }))).toEqual([{ host: "registry.npmjs.org", protocol: "rest", access: 3 }]);
 	});
 
 	it("refuses an egress entry that is an address, localhost or malformed, so a workspace reaches hosts by name only", async () => {

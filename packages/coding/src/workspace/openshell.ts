@@ -105,17 +105,21 @@ const FILESYSTEM = {
 
 /** `*.example.com` in an allowlist means any subdomain (OpenShell's `**.example.com`); a plain host, with a port after a colon when it isn't 443, is that host. A workspace reaches hosts by name only: an address (an IP literal) or localhost is refused, as the egress proxy this replaces refused it. */
 /**
- * Hosts whose requests carry an encoded slash, which OpenShell's L7 path canonicalizer rejects unless the endpoint opts in (`allow_encoded_slash`): the npm registry's address for a scoped package is `/@scope%2fname`, so without this
- * npm and pnpm cannot fetch any `@scope/package` (the connection is reset), a native binary package of pnpm 12 and most real dependency trees among them. Only the registry's own host, for which the form is the protocol.
+ * Hosts whose requests carry an encoded slash. OpenShell's proxy parses the HTTP of every connection it allows and rejects `%2F` in a path, and an endpoint without a `protocol` has no way to allow it: its parsing is strict
+ * ("passthrough"; the proxy's own message says to use `protocol: rest` with `allow_encoded_slash`). The npm registry's address for a scoped package is `/@scope%2fname`, so without this npm and pnpm cannot fetch any `@scope/package`
+ * (the connection is reset): pnpm 12's native binary package and most real dependency trees among them. For these hosts, and only these, the endpoint is a REST one with the preset that allows every method and path (what
+ * it allowed before) and the encoded slash accepted.
  */
 const ENCODED_SLASH_HOSTS: ReadonlySet<string> = new Set(["registry.npmjs.org"]);
+/** `NetworkAccessPreset.FULL` of OpenShell's policy: every operation of the endpoint's protocol. */
+const ACCESS_FULL = 3;
 
 function networkPolicies(allow: readonly string[]) {
 	const entries = allow.map((entry, index) => {
 		const [host, port] = entry.split(":") as [string, string | undefined];
 		if (!host || isIP(host) || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".") || (port !== undefined && !(/^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535))) throw new TypeError(`Not a host a workspace may reach: ${entry}`);
 		const pattern = host.startsWith("*.") ? `**.${host.slice(2)}` : host;
-		return [`egress_${index}`, { name: entry, endpoints: [{ host: pattern, port: port === undefined ? 443 : Number(port), ...(ENCODED_SLASH_HOSTS.has(host) ? { allowEncodedSlash: true } : {}) }], binaries: [{ path: "/**" }] }] as const;
+		return [`egress_${index}`, { name: entry, endpoints: [{ host: pattern, port: port === undefined ? 443 : Number(port), ...(ENCODED_SLASH_HOSTS.has(host) ? { protocol: "rest", access: ACCESS_FULL, allowEncodedSlash: true } : {}) }], binaries: [{ path: "/**" }] }] as const;
 	});
 	return Object.fromEntries(entries);
 }

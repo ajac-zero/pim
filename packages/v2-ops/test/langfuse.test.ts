@@ -47,7 +47,8 @@ describe("the Langfuse stack", () => {
 		expect(compose.networks["pim-traces"]).toEqual({ external: true, name: "${LANGFUSE_TRACES_NETWORK:-pim-traces}" });
 		const pim = parse(read("deploy/compose/compose.yaml"), { merge: true }) as any;
 		expect(pim.networks.traces).toEqual({ name: "pim-traces" });
-		expect(pim.services.runner.networks).toEqual(["internal", "traces"]);
+		// (`opensandbox-api` is where the OpenSandbox profile's server is reached; Langfuse shares neither it nor anything else of Pim's.)
+		expect(pim.services.runner.networks).toEqual(["internal", "traces", "opensandbox-api"]);
 		for (const [name, service] of Object.entries<any>(pim.services)) if (name !== "runner") expect(JSON.stringify(service.networks ?? []), name).not.toContain("traces");
 	});
 

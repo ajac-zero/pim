@@ -105,7 +105,7 @@ step "(c) the network around celld"
 networks_of() { docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$1"; }
 [ "$(networks_of "$CID")" = "${P}_deploy " ] && pass "celld is on the deploy network and no other"
 for service in postgres nats pgbouncer gate runner seaweedfs; do
-	networks_of "$("$C" ps -q $service)" | grep -q "${P}_deploy" && die "$service is on the deploy network"
+	networks_of "$("$C" ps -q $service)" | grep -q "${P}_deploy " && die "$service is on the deploy network"
 done
 pass "postgres, nats, pgbouncer, gate, runner and seaweedfs are not on it"
 ip_of() { docker inspect -f "{{(index .NetworkSettings.Networks \"${P}_internal\").IPAddress}}" "$("$C" ps -q "$1")"; }

@@ -47,7 +47,9 @@ cleanup() {
 		"$C" down -v --remove-orphans >/dev/null 2>&1 || true
 		rm -f "$COMPOSE_DIR/.env"
 	fi
-	rm -rf "$WORK"
+	# The backups the scripts wrote through a container belong to root.
+	docker run --rm -v "$WORK:/w" busybox:1.36 sh -c 'rm -rf /w/* /w/.[!.]*' >/dev/null 2>&1 || true
+	rm -rf "$WORK" 2>/dev/null || true
 	exit "$status"
 }
 trap cleanup EXIT

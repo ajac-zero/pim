@@ -198,10 +198,10 @@ run() {
 	findmnt -no OPTIONS "$MNT" | grep -q prjquota
 	gunzip -c "$B/images.tgz" | docker load
 	phase loaded
-	local img size ok=0
+	local img size out ok=0
 	for img in $images; do
-		size="$(docker run --rm --network none --entrypoint df "$img" -m / 2> /dev/null | tail -1 | awk '{print $2}')" || continue
-		[ -n "$size" ] || continue
+		out="$(docker run --rm --network none --entrypoint df "$img" -m / 2>&1)" || { say "df in a container of $img failed: $(echo "$out" | tail -2 | tr '\n' ' ')"; continue; }
+		size="$(echo "$out" | tail -1 | awk '{print $2}')"
 		say "a container of $img sees / of $size MiB (cap $CAP_MIB)"
 		if [ "$size" -le "$CAP_MIB" ] && [ "$size" -ge $((CAP_MIB - 1)) ]; then ok=1; fi
 		break

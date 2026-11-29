@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Finding, and when the host has none at all installing, the Node.js hostopsd runs. Both up.sh
-# (as the invoking user, whose PATH holds nvm's node but sudo's PATH does not) and install.sh (as
-# root, where there may be no node: the manager runs in Docker) source this file, and so do the
-# tests in test/install.test.js. It only defines functions and variables; the caller's options
+# Finding, and when the host has none at all installing, the Node.js hostopsd runs. install.sh (as
+# root, where there may be no node: the stack runs in Docker, and the invoking user's PATH holds
+# nvm's node but sudo's PATH does not) sources this file, and so do the tests in test/install.test.js. It only defines functions and variables; the caller's options
 # apply. hostopsd needs Node.js 22 or later.
 
 NODE_MIN_MAJOR=22

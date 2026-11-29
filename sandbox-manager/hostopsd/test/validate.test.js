@@ -54,26 +54,18 @@ test('rollback needs a 7 to 40 character hex commit', () => {
 })
 
 test('restart and logs take a listed service', () => {
-	for (const service of ['sandbox-manager', 'egress-proxy', 'docker-socket-proxy', 'hostopsd']) {
+	for (const service of ['gate', 'openshell-gateway', 'postgres', 'hostopsd']) {
 		ok('restart', { service }, { service })
 		ok('logs', { service, lines: 5 }, { service, lines: 5 })
 	}
 	ok('logs', { service: 'hostopsd' }, { service: 'hostopsd', lines: 200 })
-	for (const service of [undefined, 'workspace-image', 'sandbox-manager ', 'SANDBOX-MANAGER', 'sandbox-manager && touch /tmp/x', ['hostopsd']]) {
+	for (const service of [undefined, 'workspace-image', 'sandbox-manager', 'egress-proxy', 'gate ', 'GATE', 'gate && touch /tmp/x', ['hostopsd']]) {
 		bad('restart', service === undefined ? {} : { service })
 		bad('logs', service === undefined ? {} : { service, lines: 5 })
 	}
 	for (const lines of [0, 501, 1.5, '5', '5; id', -1, null]) bad('logs', { service: 'hostopsd', lines })
 	ok('logs', { service: 'hostopsd', lines: 500 }, { service: 'hostopsd', lines: 500 })
 	bad('restart', { service: 'hostopsd', all: true })
-})
-
-test('set_slot_limit needs maxConcurrent 1 to 16', () => {
-	ok('set_slot_limit', { maxConcurrent: 1 }, { maxConcurrent: 1 })
-	ok('set_slot_limit', { maxConcurrent: 16 }, { maxConcurrent: 16 })
-	bad('set_slot_limit', {}, /needs maxConcurrent/)
-	for (const maxConcurrent of [0, 17, 2.5, '4', null, true]) bad('set_slot_limit', { maxConcurrent })
-	bad('set_slot_limit', { maxConcurrent: 2, persist: true })
 })
 
 test('deadlineMs is passed through when it is a number', () => {

@@ -15,7 +15,7 @@ import type { Db, Tx } from "@pim/v2-app/db";
 import { BadRequestError, ConflictError, ForbiddenError, PimError, UnauthorizedError } from "@pim/v2-app/errors";
 import { newId, secret } from "@pim/v2-app/ids";
 
-export const HOST_OPS = ["stats", "deploy", "rollback", "restart", "logs", "set_slot_limit", "exec", "update"] as const;
+export const HOST_OPS = ["stats", "deploy", "rollback", "restart", "logs", "exec", "update"] as const;
 export type HostOpName = (typeof HOST_OPS)[number];
 /** The services the daemon may restart or read the logs of: the stack's Compose services, and the daemon itself. Its own copy in `sandbox-manager/hostopsd/validate.js` must say the same (a test checks). */
 export const HOST_SERVICES = ["caddy", "postgres", "pgbouncer", "nats", "seaweedfs", "gate", "live", "runner", "forge", "maintenance", "web", "canvas", "relay", "pim-computer", "openshell-gateway", "hostopsd"] as const;
@@ -69,7 +69,6 @@ const ARG_KEYS: Record<HostOpName, readonly string[]> = {
 	rollback: ["commit", "approval"],
 	restart: ["service", "approval"],
 	logs: ["service", "lines", "approval"],
-	set_slot_limit: ["maxConcurrent", "approval"],
 	exec: ["command", "timeoutSeconds", "maxOutputBytes", "approval"],
 	update: ["tag", "approval"],
 };
@@ -128,10 +127,6 @@ export function checkHostOp(op: unknown, args: unknown, { approval = true }: { a
 			checked = { service: service(given.service), lines };
 			break;
 		}
-		case "set_slot_limit":
-			if (!isInt(given.maxConcurrent, 1, 16)) throw new BadRequestError("maxConcurrent must be a whole number from 1 to 16");
-			checked = { maxConcurrent: given.maxConcurrent };
-			break;
 		case "exec":
 			checked = checkExecArgs(given);
 			break;

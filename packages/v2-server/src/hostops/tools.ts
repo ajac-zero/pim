@@ -1,5 +1,5 @@
 /**
- * The admin's majordomo's tools for the machine the stack runs on, ported from v1 (`src/extensions/hostops.ts`): `hostops_stats`, `_logs`, `_restart`, `_set_slot_limit`, `_deploy`,
+ * The admin's majordomo's tools for the machine the stack runs on, ported from v1 (`src/extensions/hostops.ts`): `hostops_stats`, `_logs`, `_restart`, `_deploy`,
  * `_rollback` and `_exec` ask the host daemon through the queue in `./service.ts`; `hostops_status`, `_audit` and `_op` only read it. The tools are offered to the admin's partitions
  * only, and every call is checked again by the service: a chat whose agent is not the majordomo is refused and the refusal is kept in the audit log.
  *
@@ -30,7 +30,6 @@ function summarize(op: HostOpName, a: Record<string, string | number>): string {
 		case "stats": return "Read this machine's stats (load, memory, disk, containers)";
 		case "logs": return `Read the last ${a.lines} lines of ${a.service}'s logs on this machine`;
 		case "restart": return `Restart ${a.service} on this machine`;
-		case "set_slot_limit": return `Let the coding sandbox manager (a host install, not the Compose stack) run at most ${a.maxConcurrent} sandboxes at once`;
 		case "deploy": return `Deploy ${a.ref} on this machine: build its image and recreate the stack's containers, running its migrations`;
 		case "rollback": return `Roll this machine back to commit ${a.commit}: rebuild its image and recreate the stack's containers (migrations are not undone)`;
 		case "update": return `Update this Pim to the newest image on ${a.tag ? `the ${a.tag} tag` : "its channel"}: pull it, back up the database, recreate the stack's containers (running its migrations), and go back to the current image if it does not come up healthy`;
@@ -97,7 +96,6 @@ export function hostopsTools(deps: HostOpsToolDeps): ToolRegistration[] {
 		op("stats", "The machine's stats as the daemon reports them: load, memory, disk, the stack's containers. Nobody is asked first.", Type.Object({})),
 		op("logs", "A service's latest log lines (1 to 500, 100 by default). Nobody is asked first. Secrets are taken out.", Type.Object({ service, lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })) }), (a) => ({ service: a.service, ...(a.lines !== undefined ? { lines: a.lines } : {}) })),
 		op("restart", "Restart one of the stack's services. A person approves it first.", Type.Object({ service }), (a) => ({ service: a.service })),
-		op("set_slot_limit", "How many sandboxes the sandbox manager runs at once (1 to 16). A person approves it first.", Type.Object({ maxConcurrent: Type.Integer({ minimum: 1, maximum: 16 }) }), (a) => ({ maxConcurrent: a.maxConcurrent })),
 		op("deploy", "Deploy a git ref (origin/main by default): the daemon checks the new version and goes back on its own when it fails to come up healthy, which reports rolled_back. A person approves it first. It can take longer than this call waits: then it answers with the operation's id, which hostops_op follows.", Type.Object({ ref: Type.Optional(Type.String({ maxLength: 100 })) }), (a) => ({ ...(a.ref !== undefined ? { ref: a.ref } : {}) })),
 		op("update", "Update this Pim to the newest published image on its channel (or on the image tag given): the host pulls it, backs up, restarts the stack and goes back to the previous image on its own when it fails to come up healthy, which reports rolled_back. Settings → Deployment says whether one is available. A person approves it first. It can take longer than this call waits: then it answers with the operation's id, which hostops_op follows.", Type.Object({ tag: Type.Optional(Type.String({ pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" })) }), (a) => ({ ...(a.tag !== undefined ? { tag: a.tag } : {}) })),
 		op("rollback", "Go back to a commit (7 to 40 hex digits). Database migrations are not undone. A person approves it first.", Type.Object({ commit: Type.String({ pattern: "^[0-9a-fA-F]{7,40}$" }) }), (a) => ({ commit: a.commit })),

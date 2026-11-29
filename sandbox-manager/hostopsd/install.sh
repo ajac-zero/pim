@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Installs or updates hostopsd on the Pim host. sandbox-manager/up.sh runs it (through sudo) when
-# hostopsd is missing or out of date, so there is normally nothing to run by hand. It must run as
-# root; running it again is safe and keeps what it set up before, the credential included.
+# Installs or updates hostopsd on the host of a Pim stack on Docker Compose (deploy/compose). It must
+# run as root; running it again is safe and keeps what it set up before, the credential included.
 #
 #   sudo sandbox-manager/hostopsd/install.sh --url https://pim.example.com
 #
-# Without a credential it enrolls with Pim, using the sandbox manager's MANAGER_TOKEN, and stores
+# Without a credential it enrolls with Pim, using the stack's PIM_HOSTOPS_ENROLL_TOKEN (else its
+# PIM_CODING_MANAGER_TOKEN) from deploy/compose/.env, and stores
 # the credential it gets only in /etc/hostopsd/env. It enrolls again when Pim rejects the
 # installed one (401). When Pim answers 403 the admin revoked hostopsd in Settings: the unit is
 # installed but not started, and nothing is retried. A credential can still be given with
@@ -17,10 +17,8 @@
 #   --token-file PATH    [HOSTOPS_TOKEN_FILE] file holding a credential, or - for stdin
 #                        (optional: without one the installer enrolls)
 #   --checkout PATH      [PIM_CHECKOUT] the Pim checkout (default: the one holding this script)
-#   --manager-env PATH   [MANAGER_ENV_FILE] the sandbox manager's environment: MANAGER_TOKEN,
-#                        PROXY_ADMIN_TOKEN, ... (default: sandbox-manager/.env if it exists,
-#                        otherwise captured from the running sandbox-manager container)
-#   --manager-url URL    [MANAGER_URL] default http://127.0.0.1:$MANAGER_PORT (8080)
+#   --compose-dir PATH   [PIM_COMPOSE_DIR] the stack's directory (default: deploy/compose in the
+#                        checkout), where pim.sh and .env are
 #   --node PATH          [NODE_BIN] Node.js 22 or later (default: found on the host, else the
 #                        official Node.js 22 is installed in /opt/hostopsd)
 set -euo pipefail
@@ -37,7 +35,7 @@ source "$SCRIPT_DIR/node.sh"
 # The locations can be moved only so the tests can run this script without touching the system.
 ETC=${HOSTOPSD_ETC:-/etc/hostopsd}
 ENV_FILE=$ETC/env
-# Which install.sh and unit are installed, readable by everyone, so up.sh can tell when to run
+# Which install.sh and unit are installed, readable by everyone, so an update can tell when to run
 # this again without being root. It holds no secret.
 STAMP=$ETC/installed
 STATE_DIR=${HOSTOPSD_STATE_DIR:-/var/lib/hostopsd}
@@ -45,16 +43,14 @@ UNIT_DIR=${HOSTOPSD_UNIT_DIR:-/etc/systemd/system}
 URL=${HOSTOPS_URL:-}
 TOKEN_FILE=${HOSTOPS_TOKEN_FILE:-}
 CHECKOUT=${PIM_CHECKOUT:-$(cd "$SCRIPT_DIR/../.." && pwd)}
-MANAGER_ENV=${MANAGER_ENV_FILE:-}
-MANAGER_URL=${MANAGER_URL:-}
+COMPOSE_DIR=${PIM_COMPOSE_DIR:-}
 NODE_BIN=${NODE_BIN:-}
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--url) URL=${2:?--url needs a value}; shift 2 ;;
 	--token-file) TOKEN_FILE=${2:?--token-file needs a value}; shift 2 ;;
 	--checkout) CHECKOUT=${2:?--checkout needs a value}; shift 2 ;;
-	--manager-env) MANAGER_ENV=${2:?--manager-env needs a value}; shift 2 ;;
-	--manager-url) MANAGER_URL=${2:?--manager-url needs a value}; shift 2 ;;
+	--compose-dir) COMPOSE_DIR=${2:?--compose-dir needs a value}; shift 2 ;;
 	--node) NODE_BIN=${2:?--node needs a value}; shift 2 ;;
 	--token | --token=*) die "give the token on stdin, at the prompt or with --token-file, not on the command line" ;;
 	*) die "unknown option $1" ;;
@@ -67,14 +63,16 @@ as_hostopsd() { runuser -u hostopsd -- env HOME="$STATE_DIR" "$@"; }
 
 # --- What is needed --------------------------------------------------------------------------
 CHECKOUT=$(cd "$CHECKOUT" && pwd)
-[ -x "$CHECKOUT/sandbox-manager/up.sh" ] || die "$CHECKOUT is not a Pim checkout (no sandbox-manager/up.sh)"
+COMPOSE_DIR=${COMPOSE_DIR:-$(installed PIM_COMPOSE_DIR)}
+COMPOSE_DIR=$(cd "${COMPOSE_DIR:-$CHECKOUT/deploy/compose}" 2>/dev/null && pwd) || die "the stack's directory does not exist; pass --compose-dir"
+[ -x "$COMPOSE_DIR/pim.sh" ] || die "$COMPOSE_DIR is not a Pim Compose stack (no pim.sh)"
 [ -f "$CHECKOUT/sandbox-manager/hostopsd/hostopsd.js" ] || die "$CHECKOUT has no sandbox-manager/hostopsd yet; check out a commit that has it"
 for cmd in git docker systemctl runuser; do command -v "$cmd" >/dev/null || die "$cmd is missing"; done
 command -v setfacl >/dev/null || die "setfacl is missing (apt-get install acl)"
 docker compose version >/dev/null 2>&1 || die "the docker compose plugin is missing"
 getent group docker >/dev/null || die "there is no docker group"
 NODE_BIN=${NODE_BIN:-$(installed NODE_BIN)}
-# The host may have no Node.js at all: the manager runs in Docker, and the invoking user's node is
+# The host may have no Node.js at all: the stack runs in Docker, and the invoking user's node is
 # usually nvm's, under a home directory root's PATH does not see. So an explicit --node must work;
 # otherwise look in the usual places (the invoking user's nvm, the system-wide ones and the copy in
 # $NODE_DIR an earlier run left); otherwise install the official Node.js 22, checking its SHA256
@@ -107,7 +105,7 @@ fi
 usermod -aG docker hostopsd
 getent group systemd-journal >/dev/null && usermod -aG systemd-journal hostopsd
 install -d -o hostopsd -g hostopsd -m 0750 "$STATE_DIR"
-# The directory is open for traversal so up.sh can read the stamp; the files in it stay 0640.
+# The directory is open for traversal so the stamp can be read without being root; the files in it stay 0640.
 install -d -o root -g hostopsd -m 0755 "$ETC"
 # hostopsd must be able to execute the node binary, which one under the invoking user's home
 # directory (nvm's usual place) may well not be: test -x as hostopsd also proves it can traverse
@@ -142,34 +140,9 @@ as_hostopsd git -C "$CHECKOUT" rev-parse --verify --quiet HEAD >/dev/null || die
 as_hostopsd env GIT_TERMINAL_PROMPT=0 git -C "$CHECKOUT" ls-remote --quiet origin HEAD >/dev/null ||
 	echo "warning: hostopsd cannot reach the checkout's origin remote, so deploy will fail; give it a remote it can fetch without credentials" >&2
 
-# --- The manager's environment ---------------------------------------------------------------
-# up.sh and docker compose need the variables the stack was started with.
-MANAGER_ENV=${MANAGER_ENV:-$(installed MANAGER_ENV_FILE)}
-if [ -z "$MANAGER_ENV" ] && [ -f "$CHECKOUT/sandbox-manager/.env" ]; then MANAGER_ENV=$CHECKOUT/sandbox-manager/.env; fi
-if [ -z "$MANAGER_ENV" ]; then
-	MANAGER_ENV=$ETC/manager.env
-	docker inspect sandbox-manager >/dev/null 2>&1 || die "no manager environment: start the stack with ./up.sh first, or pass --manager-env with MANAGER_TOKEN, PROXY_ADMIN_TOKEN and AGENTD_TOKEN_SECRET"
-	KEYS='MANAGER_TOKEN|PROXY_ADMIN_TOKEN|AGENTD_TOKEN_SECRET|ALLOWED_IMAGES|PROBE_IMAGE|MIN_FREE_DISK_PCT|MAX_CONCURRENT|IDLE_MIN|DEFAULT_DISK_MIB|MAX_TOTAL_WORKSPACE_GB|DISK_QUOTA_MODE|DISK_CHECK_SEC|KEPT_VOLUME_DAYS|WORKSPACE_TMPFS|SNAPSHOT_MAX_GB|SNAPSHOT_CACHE_PCT'
-	tmp=$(mktemp "$ETC/.manager.env.XXXXXX")
-	{
-		echo "# Captured from the running sandbox-manager container by install.sh."
-		docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' sandbox-manager | grep -E "^($KEYS)=" || true
-		root_host=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/docker-root"}}{{.Source}}{{end}}{{end}}' sandbox-manager)
-		[ -n "$root_host" ] && [ "$root_host" != /var/lib/pim-sandbox ] && echo "DOCKER_ROOT_HOST=$root_host"
-		port=$(docker inspect --format '{{range $p, $b := .HostConfig.PortBindings}}{{if eq $p "8080/tcp"}}{{(index $b 0).HostPort}}{{end}}{{end}}' sandbox-manager)
-		[ -n "$port" ] && [ "$port" != 8080 ] && echo "MANAGER_PORT=$port"
-		true
-	} >"$tmp"
-	chown root:hostopsd "$tmp"
-	chmod 0640 "$tmp"
-	mv -f "$tmp" "$MANAGER_ENV"
-	echo "wrote $MANAGER_ENV from the running manager: $(grep -v '^#' "$MANAGER_ENV" | cut -d= -f1 | tr '\n' ' ')"
-fi
-grep -q '^MANAGER_TOKEN=.' "$MANAGER_ENV" || die "$MANAGER_ENV has no MANAGER_TOKEN"
-as_hostopsd test -r "$MANAGER_ENV" || die "hostopsd cannot read $MANAGER_ENV"
-port=$(sed -n 's/^MANAGER_PORT=//p' "$MANAGER_ENV" | tail -n 1)
-MANAGER_URL=${MANAGER_URL:-$(installed MANAGER_URL)}
-MANAGER_URL=${MANAGER_URL:-http://127.0.0.1:${port:-8080}}
+# --- The stack's environment -----------------------------------------------------------------
+# pim.sh runs docker compose with the stack's .env, which hostopsd reads too (the images to build, the secrets to redact from what it reports).
+as_hostopsd test -r "$COMPOSE_DIR/.env" || die "hostopsd cannot read $COMPOSE_DIR/.env"
 
 # --- The credential ---------------------------------------------------------------------------
 # Requests to Pim take their Authorization header from a curl config on stdin, so no secret is
@@ -201,10 +174,11 @@ else
 		TOKEN=
 	fi
 	if [ -z "$TOKEN" ]; then
-		MANAGER_TOKEN=$(sed -n 's/^MANAGER_TOKEN=//p' "$MANAGER_ENV" | tail -n 1)
-		[[ "$MANAGER_TOKEN" =~ ^[A-Za-z0-9._~+/=-]{8,1024}$ ]] || die "MANAGER_TOKEN in $MANAGER_ENV has unexpected characters or length"
-		status=$(pim_post /api/hostops/agent/enroll "$MANAGER_TOKEN" '{}')
-		unset MANAGER_TOKEN
+		ENROLL_TOKEN=$(sed -n 's/^PIM_HOSTOPS_ENROLL_TOKEN=//p' "$COMPOSE_DIR/.env" | tail -n 1 | tr -d "\"'")
+		[ -n "$ENROLL_TOKEN" ] || ENROLL_TOKEN=$(sed -n 's/^PIM_CODING_MANAGER_TOKEN=//p' "$COMPOSE_DIR/.env" | tail -n 1 | tr -d "\"'")
+		[[ "$ENROLL_TOKEN" =~ ^[A-Za-z0-9._~+/=-]{8,1024}$ ]] || die "$COMPOSE_DIR/.env has no PIM_HOSTOPS_ENROLL_TOKEN (or it has unexpected characters or length); set one, or give a credential with --token-file"
+		status=$(pim_post /api/hostops/agent/enroll "$ENROLL_TOKEN" '{}')
+		unset ENROLL_TOKEN
 		case "$status" in
 		201)
 			TOKEN=$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$RESPONSE" | head -n 1)
@@ -215,7 +189,7 @@ else
 			REVOKED=1
 			HOW="credential revoked in Pim's Settings"
 			;;
-		401) die "Pim rejected MANAGER_TOKEN (401) when enrolling hostopsd; is $MANAGER_ENV the manager's current environment?" ;;
+		401) die "Pim rejected the enroll token (401) when enrolling hostopsd; is $COMPOSE_DIR/.env the stack's current environment?" ;;
 		404) die "$URL does not support enrolling hostopsd (404); update Pim, or give a credential with --token-file" ;;
 		000) die "could not reach $URL to enroll hostopsd" ;;
 		*) die "Pim answered $status when enrolling hostopsd" ;;
@@ -234,8 +208,8 @@ tmp=$(mktemp "$ETC/.env.XXXXXX")
 	printf 'HOSTOPS_URL=%s\n' "$URL"
 	[ "$REVOKED" = 1 ] || printf 'HOSTOPS_TOKEN=%s\n' "$TOKEN"
 	printf 'PIM_CHECKOUT=%s\n' "$CHECKOUT"
-	printf 'MANAGER_URL=%s\n' "$MANAGER_URL"
-	printf 'MANAGER_ENV_FILE=%s\n' "$MANAGER_ENV"
+	printf 'HOSTOPSD_STACK=compose\n'
+	printf 'PIM_COMPOSE_DIR=%s\n' "$COMPOSE_DIR"
 	printf 'NODE_BIN=%s\n' "$NODE_BIN"
 } >"$tmp"
 chown root:hostopsd "$tmp"
@@ -250,6 +224,7 @@ tmp=$(mktemp "$ETC/.installed.XXXXXX")
 	echo "UNIT_SHA=$(sha256sum <"$SCRIPT_DIR/hostopsd.service" | cut -d' ' -f1)"
 	echo "HOSTOPS_URL=$URL"
 	echo "PIM_CHECKOUT=$CHECKOUT"
+	echo "PIM_COMPOSE_DIR=$COMPOSE_DIR"
 	[ "$REVOKED" = 1 ] && echo "REVOKED=1"
 	true
 } >"$tmp"

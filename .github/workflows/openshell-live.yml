@@ -80,7 +80,7 @@ jobs:
           sudo -E $S plan
           sudo -E $S check
           if sudo -E env PIM_CUTOVER_FAIL_AT=loaded $S run; then echo "the injected failure did not fail the run"; exit 1; fi
-          test "$(cat /mnt/cutover/latest/state)" = rolled-back
+          test "$(sudo cat /mnt/cutover/latest/state)" = rolled-back
           test "$(docker info --format '{{.Driver}}')" = overlayfs
           ! mountpoint -q /var/lib/docker/overlay2
           test ! -e /etc/systemd/system/docker.service.d/overlay2-mount.conf
@@ -89,7 +89,7 @@ jobs:
           test "$(docker exec canary-ctr cat /srv/canary/f)" = layer-canary
           sudo rm -f /mnt/docker-overlay2.img
           sudo -E $S run
-          test "$(cat /mnt/cutover/latest/state)" = done
+          test "$(sudo cat /mnt/cutover/latest/state)" = done
           sudo cat /mnt/cutover/latest/container-changes.txt
           docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
           findmnt -no FSTYPE,OPTIONS /var/lib/docker/overlay2 | grep -q 'xfs.*prjquota'

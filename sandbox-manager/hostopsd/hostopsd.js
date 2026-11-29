@@ -2,7 +2,7 @@
 // hostopsd: runs the allowlisted host operations Pim queues for this host. It dials out to Pim,
 // long-polls for one operation at a time, runs it, and reports the result, retrying the report
 // until Pim accepts it. See README.md.
-import { readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -54,9 +54,15 @@ export function loadConfig(env = process.env) {
 	const local = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
 	if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) throw new Error('HOSTOPS_URL must be an https:// origin')
 	const checkout = path.resolve(need('PIM_CHECKOUT'))
-	// hostopsd looks after the Pim stack on Docker Compose (deploy/compose). The source-built sandbox manager stack it once also looked after is gone, so an install still set up for that one stops here.
-	if (e.HOSTOPSD_STACK !== 'compose') throw new Error('HOSTOPSD_STACK=compose is required: the source-built sandbox manager stack is no longer supported; run sandbox-manager/hostopsd/install.sh --compose again')
+	// hostopsd looks after the Pim stack on Docker Compose (deploy/compose). The source-built sandbox manager stack it once also looked after is gone. An install from before that has no HOSTOPSD_STACK:
+	// it is taken for the Compose stack when the stack's directory has pim.sh and .env and none of the source stack's settings (MANAGER_ENV_FILE, MANAGER_URL) are there, and refused otherwise, as is any other stack named.
 	const composeDir = path.resolve(e.PIM_COMPOSE_DIR || path.join(checkout, 'deploy/compose'))
+	if (e.HOSTOPSD_STACK && e.HOSTOPSD_STACK !== 'compose') throw new Error(`HOSTOPSD_STACK=${e.HOSTOPSD_STACK.slice(0, 40)} is not supported: the source-built sandbox manager stack was removed, and hostopsd looks after the Compose stack only (HOSTOPSD_STACK=compose)`)
+	if (!e.HOSTOPSD_STACK) {
+		const compose = existsSync(path.join(composeDir, 'pim.sh')) && existsSync(path.join(composeDir, '.env'))
+		const source = Boolean(e.MANAGER_ENV_FILE || e.MANAGER_URL)
+		if (!compose || source) throw new Error(`HOSTOPSD_STACK is not set and ${source ? 'the settings are those of the removed source-built sandbox manager stack' : `${composeDir} is not a Compose stack (no pim.sh and .env)`}: run sandbox-manager/hostopsd/install.sh again on the host of a Compose stack`)
+	}
 	const composeEnv = readEnvFile(path.join(composeDir, '.env')) ?? {}
 	const token = need('HOSTOPS_TOKEN')
 	const num = (k, d) => (e[k] ? Number(e[k]) : d)

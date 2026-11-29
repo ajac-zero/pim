@@ -538,6 +538,21 @@ describe('exec', () => {
 })
 
 
+describe('which stack an install looks after', () => {
+	test('takes an install without HOSTOPSD_STACK for the Compose stack when its directory is one, and refuses the removed source stack', async () => {
+		h = await setup()
+		const { HOSTOPSD_STACK, ...installedBefore } = h.env
+		assert.equal(loadConfig(installedBefore).composeDir, h.env.PIM_COMPOSE_DIR)
+		// Neither a stack that is not Compose, nor the source stack's settings, nor another stack's name.
+		assert.throws(() => loadConfig({ ...installedBefore, PIM_COMPOSE_DIR: h.tmp }), /is not a Compose stack/)
+		assert.throws(() => loadConfig({ ...installedBefore, MANAGER_ENV_FILE: '/srv/pim/sandbox-manager/.env' }), /removed source-built sandbox manager stack/)
+		assert.throws(() => loadConfig({ ...installedBefore, MANAGER_URL: 'http://127.0.0.1:8080' }), /removed source-built/)
+		assert.throws(() => loadConfig({ ...h.env, HOSTOPSD_STACK: 'sandbox-manager' }), /HOSTOPSD_STACK=sandbox-manager is not supported/)
+		// Said outright, Compose does not depend on what else is in the environment.
+		assert.equal(loadConfig({ ...h.env, MANAGER_ENV_FILE: '/x' }).composeDir, h.env.PIM_COMPOSE_DIR)
+	})
+})
+
 describe('the hostopsd process', () => {
 	test('runs from its env file, takes an op and exits 0 to restart itself', async () => {
 		h = await setup()

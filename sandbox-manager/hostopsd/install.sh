@@ -64,8 +64,12 @@ as_hostopsd() { runuser -u hostopsd -- env HOME="$STATE_DIR" "$@"; }
 # --- What is needed --------------------------------------------------------------------------
 CHECKOUT=$(cd "$CHECKOUT" && pwd)
 COMPOSE_DIR=${COMPOSE_DIR:-$(installed PIM_COMPOSE_DIR)}
-COMPOSE_DIR=$(cd "${COMPOSE_DIR:-$CHECKOUT/deploy/compose}" 2>/dev/null && pwd) || die "the stack's directory does not exist; pass --compose-dir"
-[ -x "$COMPOSE_DIR/pim.sh" ] || die "$COMPOSE_DIR is not a Pim Compose stack (no pim.sh)"
+COMPOSE_DIR=${COMPOSE_DIR:-$CHECKOUT/deploy/compose}
+if [ ! -x "$COMPOSE_DIR/pim.sh" ]; then
+	[ -n "$(installed MANAGER_ENV_FILE)" ] && die "this host was set up for the removed source-built sandbox manager stack, and $COMPOSE_DIR is not a Pim Compose stack (no pim.sh): move to the Compose stack first"
+	die "$COMPOSE_DIR is not a Pim Compose stack (no pim.sh); pass --compose-dir"
+fi
+COMPOSE_DIR=$(cd "$COMPOSE_DIR" && pwd)
 [ -f "$CHECKOUT/sandbox-manager/hostopsd/hostopsd.js" ] || die "$CHECKOUT has no sandbox-manager/hostopsd yet; check out a commit that has it"
 for cmd in git docker systemctl runuser; do command -v "$cmd" >/dev/null || die "$cmd is missing"; done
 command -v setfacl >/dev/null || die "setfacl is missing (apt-get install acl)"

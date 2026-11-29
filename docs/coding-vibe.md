@@ -114,17 +114,16 @@ Nothing is written to the checkout.
 
 It was built on an orb with Docker: `docker build -t pim-workspace:local workspace-agentd` succeeded and printed `vibe 3.1.0`.
 
-To roll it out on the sandbox host, from the repository's checkout there (here `~/pim-src`) with this change in it, in the same environment the stack was first started with (`MANAGER_TOKEN`, `PROXY_ADMIN_TOKEN` and `AGENTD_TOKEN_SECRET` exported or in `sandbox-manager/.env`):
+To roll it out on the Docker host, from the repository's checkout there with this change in it, rebuild the workspace image and confirm it. A workspace made earlier keeps the image it was made with; a thread gets the new one with its next workspace:
 
 ```sh
-cd ~/pim-src && git pull && sandbox-manager/up.sh
+git pull
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from workspace-agentd/
 docker run --rm --entrypoint vibe pim-workspace:local --version     # vibe 3.1.0
 docker run --rm --entrypoint codex pim-workspace:local --version    # codex-cli 0.167.0
 ```
 
-`up.sh` rebuilds `pim-workspace:local` from `../workspace-agentd` (the `workspace-image` service) and recreates the containers whose image changed, leaving the egress proxy alone unless it changed. `git pull` brings the change once it is on the branch the checkout follows; before that, `git fetch origin && git checkout review/coding-h2-vibe`. Workspaces that already exist keep the image they were made with; a thread gets the new one with its next workspace. If `ALLOWED_IMAGES` pins the image by digest, put the new digest there.
-
-To move to a newer Vibe, change `VIBE_VERSION`, rebuild, and check `vibe --help` for the flags above, the untrusted checkout (a repository's hooks must not run), the `VIBE_*` settings (`vibe config schema`), and a run's output and export against `packages/coding/src/harness/vibe.ts` and `packages/coding/test/support/vibe/`.
+The stack's gateway starts new sandboxes from `pim-workspace:local`, so nothing else is restarted.
 
 ## How it was checked
 
@@ -134,6 +133,5 @@ The fixtures in `packages/coding/test/support/vibe/` are real: the real `vibe` i
 
 - A real turn with a real key: what Mistral's own model streams (its thinking, its tool call ids, a refusal), the real cost of a turn, and how close `--max-price` stops with real prices.
 - Whether `cost_usd` counts compaction, which Vibe does on long sessions; the export says that `steps` doesn't.
-- Vibe under gVisor with the workspace's limits (`/tmp` is a 64 MiB `noexec` tmpfs there), and the egress proxy refusing `chat.mistral.ai` (checked only with a local proxy that refuses).
+- Vibe under OpenShell (runc, Landlock and seccomp) with the workspace's limits (`/tmp` is a 64 MiB `noexec` tmpfs there), and the egress policy refusing `chat.mistral.ai` (checked only against a live gateway with other hosts).
 - Tools reached through `run_typescript`, and their entries.
-- `sandbox-manager/up.sh` on the sandbox host.

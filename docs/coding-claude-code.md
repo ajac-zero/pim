@@ -57,16 +57,14 @@ A `claude-code` thread's workspace may reach what every coding thread may (Pim's
 
 It was built on an orb with Docker: `docker build -t pim-workspace:local workspace-agentd` succeeded and printed `2.1.311 (Claude Code)`. The CLI's npm package installs a native binary (about 290 MB) for the platform from an optional dependency.
 
-To roll it out on the sandbox host:
+To roll it out on the Docker host:
 
 ```sh
-cd sandbox-manager
-docker compose build workspace-image      # rebuilds pim-workspace:local from ../workspace-agentd
-docker compose up -d                      # the manager uses the new image for new workspaces
-docker run --rm --entrypoint claude pim-workspace:local --version   # 2.1.311 (Claude Code)
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from workspace-agentd/
+docker run --rm --entrypoint claude pim-workspace:local --version     # 2.1.311 (Claude Code)
 ```
 
-Without compose: `docker build -t pim-workspace:local workspace-agentd` from the repository root. Workspaces that already exist keep the image they were created with; a thread gets the new one with its next workspace. If `ALLOWED_IMAGES` pins the image by digest, put the new digest there and restart the manager.
+The OpenShell gateway starts new workspaces from the rebuilt image; workspaces that already exist keep the image they were made with, and a thread gets the new one with its next workspace.
 
 To move to a newer CLI, change `CLAUDE_CODE_VERSION`, rebuild, and check `claude --help` for the flags above and a run's stream-json against `packages/coding/src/harness/claude-code.ts` and its fixtures (`packages/coding/test/support/claude-code/`) before deploying.
 
@@ -74,4 +72,4 @@ To move to a newer CLI, change `CLAUDE_CODE_VERSION`, rebuild, and check `claude
 
 - A real turn with a real login: the parser's `turn` and `budget` fixtures are written from Anthropic's documented stream-json schema; the `login` fixture is real output of 2.1.311 without a login.
 - A real sign-in end to end, and whether the vault's file list (`.credentials.json`, `.claude.json`, `settings.json`) is everything a later `-p` run needs to be signed in.
-- The CLI under gVisor with the workspace's limits; `/tmp` is a 64 MiB `noexec` tmpfs there, and the CLI puts a messaging socket under `/tmp`.
+- The CLI under OpenShell (runc, Landlock and seccomp) with the workspace's limits; `/tmp` is writable there and on the workspace's disk cap.

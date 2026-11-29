@@ -3,6 +3,8 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import dgram from "node:dgram";
 import { readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname } from "node:path";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -99,12 +101,16 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const denied = await sh(ws, "touch /usr/pim-denied >/dev/null 2>&1; echo usr=$?; touch /etc/pim-denied >/dev/null 2>&1; echo etc=$?; ls /.openshell >/dev/null 2>&1; echo openshell=$?; touch /workspace/ok; echo workspace=$?; touch /tmp/ok; echo tmp=$?");
 		report.filesystem = denied.out.trim().replace(/\n/g, " ");
 		expect(denied.out).toMatch(/usr=[1-9]\d*\netc=[1-9]\d*\nopenshell=[1-9]\d*\nworkspace=0\ntmp=0\n/);
-		// Nothing of the host's is in the workload's view: no Docker socket (the gateway's, not the workload's), none of the gateway's or Pim's paths, and the mounts it does have are recorded.
-		const host = await sh(ws, "ls -d /var/run/docker.sock /run/docker.sock /var/lib/pim-openshell /var/lib/docker /home/user 2>&1 | grep -v 'No such file' | wc -l; awk '{print $5}' /proc/self/mountinfo | tr '\\n' ' '");
-		const [reachable, ...mountPoints] = host.out.trim().split("\n");
-		report.workloadMounts = mountPoints.join(" ").trim();
-		expect(reachable, "a host socket or directory is visible in the workload").toBe("0");
-		expect(report.workloadMounts as string).not.toMatch(/docker|pim-openshell|\/home\/user/);
+		// Nothing of the host's main space is in the workload's view. The locations are the real ones of this run: the repository checkout, the runner's home and workspace, its temp directory, the directory the gateway's client
+		// certificates are in, the gateway's state directory, Docker's data root and the Docker sockets. None may exist there, and no mount of the workload may come from under the first group.
+		const mainSpace = [...new Set([execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim(), process.cwd(), homedir(), env.GITHUB_WORKSPACE, env.RUNNER_TEMP, dirname(env.OPENSHELL_LIVE_CA!), "/var/lib/pim-openshell"].filter((x): x is string => Boolean(x) && x !== "/" && x !== "/tmp"))];
+		const dockerRoot = docker("info", "--format", "{{.DockerRootDir}}");
+		const quote = (x: string) => `'${x.replaceAll("'", "'\\''")}'`;
+		const present = await sh(ws, `for p in ${[...mainSpace, dockerRoot, "/var/run/docker.sock", "/run/docker.sock"].map(quote).join(" ")}; do [ -e "$p" ] && echo "$p"; done; true`);
+		expect(present.out.trim(), "a host location is visible in the workload").toBe("");
+		const mounts = await sh(ws, "awk '{print $4, $5}' /proc/self/mountinfo");
+		report.workloadMounts = mounts.out.trim().replace(/\n/g, "; ");
+		for (const line of mounts.out.trim().split("\n")) for (const location of mainSpace) expect(line, `a mount comes from ${location}`).not.toContain(location);
 		const secrets = await sh(ws, "env | cut -d= -f1 | sort | tr '\\n' ' '");
 		report.sandboxEnvNames = secrets.out.trim();
 		expect(secrets.out).not.toMatch(/TOKEN|SECRET|KEY|PASSWORD/i);

@@ -199,6 +199,31 @@ describe('installing for the stack on Compose', () => {
 		assert.deepEqual(pimCalls(), ['enroll'])
 	})
 
+	test('an install from before, with the source stack\'s settings in its env file, is upgraded in place: the credential kept, the path and the stack named, nothing of the manager left', () => {
+		writeFileSync(`${tmp}/pim/good_tokens`, `${OLD}\n`)
+		writeFileSync(`${tmp}/etc/env`, `HOSTOPS_URL=${URL}\nHOSTOPS_TOKEN=${OLD}\nPIM_CHECKOUT=${tmp}/checkout\nMANAGER_URL=http://127.0.0.1:8080\nMANAGER_ENV_FILE=${tmp}/checkout/sandbox-manager/.env\n`)
+		const r = install()
+		assert.equal(r.status, 0, r.stderr)
+		assert.match(r.stdout, /kept the installed credential/)
+		assert.deepEqual(pimCalls(), ['poll'])
+		const env = etcFile('env')
+		assert.match(env, new RegExp(`^HOSTOPS_TOKEN=${OLD}$`, 'm'))
+		assert.match(env, /^HOSTOPSD_STACK=compose$/m)
+		assert.doesNotMatch(env, /MANAGER/)
+		// The unit still starts the daemon from the same path in the checkout, which an update fast-forwards and then restarts.
+		assert.match(readFileSync(`${tmp}/units/hostopsd.service`, 'utf8'), /ExecStart=.*\$\{PIM_CHECKOUT\}\/sandbox-manager\/hostopsd\/hostopsd\.js/)
+		assert.ok(!(r.stdout + r.stderr + log()).includes(OLD), 'credential printed or on a command line')
+	})
+
+	test('refuses a host that was set up for the removed source stack and is not a Compose stack, saying so', () => {
+		writeFileSync(`${tmp}/etc/env`, `HOSTOPS_URL=${URL}\nHOSTOPS_TOKEN=${OLD}\nMANAGER_ENV_FILE=${tmp}/checkout/sandbox-manager/.env\n`)
+		rmSync(`${tmp}/checkout/deploy`, { recursive: true })
+		const r = install(['--url', URL])
+		assert.notEqual(r.status, 0)
+		assert.match(r.stderr, /set up for the removed source-built sandbox manager stack/)
+		assert.ok(!r.stderr.includes(OLD))
+	})
+
 	test('refuses a directory that is not a Compose stack', () => {
 		const r = install(['--url', URL, '--compose-dir', tmp])
 		assert.notEqual(r.status, 0)

@@ -1,0 +1,300 @@
+import { SandboxClient } from "@ai-openshell/sdk";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import dgram from "node:dgram";
+import { readFileSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { OpenShellWorkspaceProvider, WorkspaceUnboundedError } from "../../src/workspace/openshell";
+import { type ExecEvent, type Workspace, WorkspaceLostError, type WorkspaceRef, type WorkspaceSpec } from "../../src/workspace/types";
+
+// The provider against a real OpenShell 0.1.10 gateway on a real Docker daemon (see .github/workflows/openshell-live.yml): nothing here is mocked. The daemon's data root is on a size-bounded XFS image with a default overlay2.size, so a disk-fill test
+// can only ever fill that image. It needs OPENSHELL_LIVE_GATEWAY, _CA, _CERT, _KEY, _IMAGE, _QUOTA_MIB and _GATEWAY_CONTAINER, and writes its measurements to OPENSHELL_LIVE_REPORT.
+
+const env = process.env;
+const live = Boolean(env.OPENSHELL_LIVE_GATEWAY);
+const RUN = Date.now().toString(36);
+const QUOTA_MIB = Number(env.OPENSHELL_LIVE_QUOTA_MIB ?? 512);
+const report: Record<string, unknown> = { gateway: env.OPENSHELL_LIVE_GATEWAY, image: env.OPENSHELL_LIVE_IMAGE, quotaMiB: QUOTA_MIB };
+
+const credentials = () => ({ caCert: readFileSync(env.OPENSHELL_LIVE_CA!), clientCert: readFileSync(env.OPENSHELL_LIVE_CERT!), clientKey: readFileSync(env.OPENSHELL_LIVE_KEY!) });
+const connect = (diskQuotaMiB = QUOTA_MIB) => OpenShellWorkspaceProvider.connect({ gateway: env.OPENSHELL_LIVE_GATEWAY!, credentials, diskQuotaMiB, readySeconds: 240 });
+const docker = (...args: string[]) => execFileSync("docker", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).trim();
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const spec = (sessionId: string, allow: string[] = [], over: Partial<WorkspaceSpec["limits"]> = {}): WorkspaceSpec => ({ sessionId, image: env.OPENSHELL_LIVE_IMAGE ?? "pim-workspace:local", repo: { url: "", ref: "HEAD", branch: "" }, limits: { cpu: 1, memMiB: 1024, diskMiB: 4096, pids: 512, wallClockMin: null, ...over }, egress: { allow }, gitAuth: { mode: "none" } });
+
+type Run = { code: number | null; out: string; err: string; events: ExecEvent[]; ms: number };
+async function sh(ws: Workspace, script: string, o: { timeoutMs?: number; stdin?: string; env?: Record<string, string>; cwd?: string; signal?: AbortSignal } = {}): Promise<Run> {
+	const events: ExecEvent[] = [];
+	const t0 = Date.now();
+	for await (const e of ws.exec(["sh", "-c", script], { timeoutMs: o.timeoutMs ?? 60_000, ...(o.stdin === undefined ? {} : { stdin: o.stdin }), ...(o.env ? { env: o.env } : {}), ...(o.cwd ? { cwd: o.cwd } : {}), ...(o.signal ? { signal: o.signal } : {}) })) events.push(e);
+	const exit = events.find((e) => e.type === "exit") as Extract<ExecEvent, { type: "exit" }> | undefined;
+	return { code: exit?.code ?? null, out: events.flatMap((e) => (e.type === "stdout" ? [e.data] : [])).join(""), err: events.flatMap((e) => (e.type === "stderr" ? [e.data] : [])).join(""), events, ms: Date.now() - t0 };
+}
+const pct = (xs: number[], p: number) => [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.ceil((p / 100) * xs.length) - 1)]!;
+
+describe.skipIf(!live)("OpenShell, live", () => {
+	const provider = connect();
+	const made: WorkspaceRef[] = [];
+	const open = async (name: string, allow: string[] = [], over: Partial<WorkspaceSpec["limits"]> = {}) => {
+		const id = `${name}-${RUN}`;
+		const ref = await provider.create(spec(id, allow, over));
+		made.push(ref);
+		return { ref, ws: (await provider.get(ref))! };
+	};
+	let baseline: { containers: number; volumes: number };
+	const brokerSeen: { auth?: string }[] = [];
+	let brokerPort = 0;
+	let otherPort = 0;
+	let udpPort = 0;
+	let udpPackets = 0;
+	const servers: { close: () => void }[] = [];
+	/** MiB used on the filesystem Docker's data root is on: the size-bounded XFS image. */
+	const used = () => Number(execFileSync("df", ["--output=used", "-B1", "/var/lib/docker"], { encoding: "utf8" }).split("\n")[1]!.trim()) / 1048576;
+
+	beforeAll(async () => {
+		// The gateway was just started by compose: wait until it answers.
+		for (let i = 0; ; i++) {
+			try {
+				await provider.list();
+				break;
+			} catch (error) {
+				if (i >= 60) throw error;
+				await sleep(2000);
+			}
+		}
+		const listen = (handler: http.RequestListener) =>
+			new Promise<{ port: number }>((resolve) => {
+				const server = http.createServer(handler).listen(0, "0.0.0.0", () => resolve({ port: (server.address() as AddressInfo).port }));
+				servers.push({ close: () => server.close() });
+			});
+		brokerPort = (await listen((req, res) => (brokerSeen.push({ auth: String(req.headers.authorization ?? "") }), res.end("broker-ok")))).port;
+		otherPort = (await listen((_req, res) => res.end("other"))).port;
+		const udp = dgram.createSocket("udp4");
+		udp.on("message", () => udpPackets++);
+		await new Promise<void>((r) => udp.bind(0, "0.0.0.0", r));
+		udpPort = (udp.address() as AddressInfo).port;
+		servers.push({ close: () => udp.close() });
+		baseline = { containers: docker("ps", "-aq").split("\n").filter(Boolean).length, volumes: docker("volume", "ls", "-q").split("\n").filter(Boolean).length };
+		report.baseline = baseline;
+	});
+	afterAll(async () => {
+		for (const s of servers) s.close();
+		for (const ref of made) await provider.destroy(ref).catch(() => {});
+		const after = { containers: docker("ps", "-aq").split("\n").filter(Boolean).length, volumes: docker("volume", "ls", "-q").split("\n").filter(Boolean).length };
+		report.afterCleanup = after;
+		if (env.OPENSHELL_LIVE_REPORT) writeFileSync(env.OPENSHELL_LIVE_REPORT, JSON.stringify(report, null, 2));
+		console.log(JSON.stringify(report, null, 2));
+	});
+
+	it("starts a sandbox as the workspace user with no capabilities, no network device and only the policy's filesystem", async () => {
+		const { ws } = await open("base", [`host.openshell.internal:${brokerPort}`]);
+		const who = await sh(ws, "id -u; grep CapEff /proc/self/status; cat /proc/net/dev | tail -n +3 | cut -d: -f1; pwd; echo $HOME; echo $PATH");
+		const [uid, capEff, ...rest] = who.out.trim().split("\n");
+		expect(uid).toBe("10001");
+		expect(capEff).toMatch(/CapEff:\s+0000000000000000/);
+		expect(rest.slice(0, -3).map((s) => s.trim())).toEqual(["lo"]);
+		expect(rest.slice(-3)).toEqual(["/workspace", "/workspace", expect.stringContaining("/usr/bin")]);
+		const denied = await sh(ws, "touch /usr/pim-denied >/dev/null 2>&1; echo usr=$?; touch /etc/pim-denied >/dev/null 2>&1; echo etc=$?; ls /.openshell >/dev/null 2>&1; echo openshell=$?; touch /workspace/ok; echo workspace=$?; touch /tmp/ok; echo tmp=$?");
+		report.filesystem = denied.out.trim().replace(/\n/g, " ");
+		expect(denied.out).toMatch(/usr=[1-9]\d*\netc=[1-9]\d*\nopenshell=[1-9]\d*\nworkspace=0\ntmp=0\n/);
+		const secrets = await sh(ws, "env | cut -d= -f1 | sort | tr '\\n' ' '");
+		report.sandboxEnvNames = secrets.out.trim();
+		expect(secrets.out).not.toMatch(/TOKEN|SECRET|KEY|PASSWORD/i);
+	});
+
+	it("runs commands: streaming, exit codes, stdin, environment, cwd and argv taken literally", async () => {
+		const { ws } = await open("exec");
+		const r = await sh(ws, 'echo out; echo err >&2; printf "%s|%s|%s" "$A" "$(pwd)" "$(cat)"; exit 7', { env: { A: "héllo wörld" }, stdin: "días ✓", cwd: "/tmp" });
+		expect(r.out).toBe("out\nhéllo wörld|/tmp|días ✓");
+		expect(r.err).toBe("err\n");
+		expect(r.events.at(-1)).toEqual({ type: "exit", code: 7 });
+		const lit: ExecEvent[] = [];
+		for await (const e of ws.exec(["printf", "%s", "$(touch /workspace/pwned) `id`; 'x' \"y\" \\z"], { timeoutMs: 30_000 })) lit.push(e);
+		expect(lit.flatMap((e) => (e.type === "stdout" ? [e.data] : [])).join("")).toBe("$(touch /workspace/pwned) `id`; 'x' \"y\" \\z");
+		expect((await sh(ws, "test -e /workspace/pwned; echo $?")).out.trim()).toBe("1");
+		const missing: ExecEvent[] = [];
+		for await (const e of ws.exec(["definitely-not-a-command"], { timeoutMs: 30_000 })) missing.push(e);
+		expect(missing.at(-1)).toMatchObject({ type: "exit", code: 127 });
+	});
+
+	it("writes, lists, stats and reads files: binary, large and awkwardly named, and keeps a symlink a symlink", async () => {
+		const { ws } = await open("files");
+		const bytes = randomBytes(7 * 1024 * 1024 + 321);
+		await ws.writeFile("/workspace/dir/big.bin", bytes, 0o640);
+		expect(createHash("sha256").update(await ws.readFile("/workspace/dir/big.bin")).digest("hex")).toBe(createHash("sha256").update(bytes).digest("hex"));
+		expect(await ws.stat("/workspace/dir/big.bin")).toMatchObject({ type: "file", size: bytes.length, mode: 0o640 });
+		const weird = "/workspace/we\"ird 'name' $(touch x)\n.txt";
+		await ws.writeFile(weird, new TextEncoder().encode("hi"));
+		await sh(ws, "ln -s /etc/passwd /workspace/dir/link");
+		const listed = await ws.list("/workspace/dir");
+		expect(listed.map((e) => [e.name, e.type])).toEqual([["big.bin", "file"], ["link", "symlink"]]);
+		expect((await ws.list("/workspace")).map((e) => e.name)).toContain("we\"ird 'name' $(touch x)\n.txt");
+		await ws.remove("/workspace/dir/link");
+		expect((await sh(ws, "test -e /etc/passwd && echo kept")).out.trim()).toBe("kept");
+		await ws.remove("/workspace/dir");
+		await expect(ws.stat("/workspace/dir")).rejects.toThrow(/No such file/);
+	});
+
+	it("measures 50 sequential execs", async () => {
+		const { ws } = await open("latency");
+		await sh(ws, "true");
+		const ms: number[] = [];
+		for (let i = 0; i < 50; i++) ms.push((await sh(ws, "echo x")).ms);
+		const files: number[] = [];
+		for (let i = 0; i < 20; i++) {
+			const t0 = Date.now();
+			await ws.writeFile(`/workspace/lat-${i}`, new TextEncoder().encode("x"));
+			await ws.readFile(`/workspace/lat-${i}`);
+			files.push(Date.now() - t0);
+		}
+		report.execLatencyMs = { n: ms.length, p50: pct(ms, 50), p95: pct(ms, 95), max: Math.max(...ms), min: Math.min(...ms) };
+		report.writeReadLatencyMs = { n: files.length, p50: pct(files, 50), p95: pct(files, 95) };
+		expect(pct(ms, 95)).toBeLessThan(5000);
+	});
+
+	it("kills a command's whole process tree, a setsid'd descendant included, on timeout and on abort", async () => {
+		const { ws } = await open("kill");
+		const alive = async (pattern: string) => Number((await sh(ws, `ps -eo args | grep -c "[${pattern[0]}]${pattern.slice(1)}"`)).out.trim());
+		const t0 = Date.now();
+		const timed = await sh(ws, "setsid sleep 7771 & setsid sh -c 'sleep 7772' & exec sleep 7773", { timeoutMs: 3000 });
+		report.timeoutMs = { asked: 3000, took: Date.now() - t0 };
+		expect(timed.events.at(-1)).toEqual({ type: "exit", code: null, signal: "SIGKILL", timedOut: true });
+		for (const p of ["sleep 7771", "sleep 7772", "sleep 7773"]) {
+			let n = await alive(p);
+			for (let i = 0; i < 20 && n > 0; i++) (await sleep(500), (n = await alive(p)));
+			expect(n, `${p} after timeout`).toBe(0);
+		}
+		const abort = new AbortController();
+		setTimeout(() => abort.abort(), 2000);
+		const aborted = await sh(ws, "setsid sleep 7774 & setsid sh -c 'sleep 7775' & exec sleep 7776", { timeoutMs: 120_000, signal: abort.signal });
+		expect(aborted.events.at(-1)).toEqual({ type: "exit", code: null, signal: "SIGKILL" });
+		for (const p of ["sleep 7774", "sleep 7775", "sleep 7776"]) {
+			let n = await alive(p);
+			for (let i = 0; i < 20 && n > 0; i++) (await sleep(500), (n = await alive(p)));
+			expect(n, `${p} after abort`).toBe(0);
+		}
+		const quick = await sh(ws, "exit 124");
+		expect(quick.events.at(-1)).toEqual({ type: "exit", code: 124 });
+	});
+
+	it("lets a workspace reach only its allowed host and port, and sends nothing over UDP", async () => {
+		const { ws } = await open("egress", [`host.openshell.internal:${brokerPort}`]);
+		const get = (url: string, headers = "{}") => sh(ws, `node -e 'const u=process.argv[1];fetch(u,{headers:${headers},signal:AbortSignal.timeout(15000)}).then(async r=>console.log("ok",r.status,await r.text()),e=>console.log("err",String(e.cause?.code??e.cause?.message??e.message)))' ${JSON.stringify(url)}`, { timeoutMs: 60_000 });
+		const gw = docker("network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}");
+		const allowed = await get(`http://host.openshell.internal:${brokerPort}/clone`, '{"authorization":"Bearer pimgit_LIVE_TOKEN"}');
+		const results = {
+			allowed: allowed.out.trim(),
+			otherPort: (await get(`http://host.openshell.internal:${otherPort}/`)).out.trim(),
+			otherHostSameBrokerPort: (await get(`http://example.com:${brokerPort}/`)).out.trim(),
+			ipLiteralOfHost: (await get(`http://${gw}:${brokerPort}/`)).out.trim(),
+			metadata: (await get("http://169.254.169.254/latest/meta-data/")).out.trim(),
+			loopback: (await get(`http://127.0.0.1:${brokerPort}/`)).out.trim(),
+			publicHttps: (await get("https://example.com/")).out.trim(),
+			dnsDenied: (await sh(ws, "getent hosts example.com; echo exit=$?")).out.trim(),
+			dnsAllowedHost: (await sh(ws, "getent hosts host.openshell.internal; echo exit=$?")).out.trim(),
+		};
+		const udp = await sh(ws, `node -e 'const d=require("dgram").createSocket("udp4");let n=0;const t=[["host.openshell.internal",${udpPort}],["${gw}",${udpPort}],["1.1.1.1",53]];for(const [h,p] of t)d.send("x",p,h,e=>{console.log(h,e?String(e.code):"sent");if(++n==t.length)setTimeout(()=>process.exit(0),500)});setTimeout(()=>process.exit(0),8000)'`, { timeoutMs: 30_000 });
+		await sleep(2000);
+		report.egress = { ...results, udpSend: udp.out.trim(), udpPacketsReceivedByHost: udpPackets };
+		expect(results.allowed).toBe("ok 200 broker-ok");
+		expect(brokerSeen.at(-1)?.auth).toBe("Bearer pimgit_LIVE_TOKEN");
+		for (const k of ["otherPort", "otherHostSameBrokerPort", "ipLiteralOfHost", "metadata", "loopback", "publicHttps"] as const) expect(results[k], k).toMatch(/^err /);
+		expect(udpPackets).toBe(0);
+		// The grant went through the supervisor to the broker: no container's log, the gateway's included, has it.
+		const logs = docker("ps", "-aq").split("\n").filter(Boolean).map((c) => { try { return execFileSync("docker", ["logs", c], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 }); } catch { return ""; } });
+		expect(logs.filter((l) => l.includes("pimgit_LIVE_TOKEN")).length).toBe(0);
+	});
+
+	it("keeps sandboxes apart: another workspace's files are not there, and a sandbox is only a session's own", async () => {
+		const a = await open("own-a");
+		const b = await open("own-b");
+		await a.ws.writeFile("/workspace/secret.txt", new TextEncoder().encode("a's"));
+		expect((await sh(b.ws, "ls /workspace")).out.trim()).toBe("");
+		expect(await provider.get({ id: b.ref.id, providerId: "openshell", sessionId: a.ref.sessionId })).toBeNull();
+		expect(await provider.get({ id: a.ref.id, providerId: "openshell", sessionId: b.ref.sessionId })).toBeNull();
+		const raw = await SandboxClient.connect({ gateway: env.OPENSHELL_LIVE_GATEWAY!, ...credentials() });
+		const foreign = `foreign-${RUN}`;
+		await raw.create({ name: foreign, image: env.OPENSHELL_LIVE_IMAGE!, policy: { version: 1 } as never, rawSpec: { template: { image: env.OPENSHELL_LIVE_IMAGE! } } as never }).catch((e) => (report.foreignCreate = String(e).slice(0, 200)));
+		try {
+			expect(await provider.get({ id: foreign, providerId: "openshell", sessionId: foreign })).toBeNull();
+			await expect(provider.create(spec(foreign))).rejects.toThrow(/did not make|exists/);
+			expect((await provider.list()).map((w) => w.ref.sessionId)).not.toContain(foreign);
+			await provider.destroy({ id: foreign, providerId: "openshell", sessionId: foreign });
+			expect((await raw.listAll()).map((s) => s.name)).toContain(foreign);
+		} finally {
+			await raw.delete(foreign, { allowMissing: true }).catch(() => {});
+		}
+	});
+
+	it("bounds a workspace's disk to the daemon's cap: filling it fails at the cap and the host disk is not used past it", async () => {
+		const { ws } = await open("disk", [], { diskMiB: 65_536 });
+		const df = await sh(ws, "df -m /workspace | tail -1");
+		report.dfInsideSandbox = df.out.trim();
+		const before = used();
+		const fill = await sh(ws, "dd if=/dev/zero of=/workspace/fill bs=1M count=3000 2>&1 | tail -1; ls -l /workspace/fill | awk '{print $5}'", { timeoutMs: 180_000 });
+		const filled = Number(fill.out.trim().split("\n").at(-1));
+		const during = used();
+		const tmp = await sh(ws, "dd if=/dev/zero of=/tmp/fill bs=1M count=3000 2>&1 | tail -1", { timeoutMs: 180_000 });
+		report.diskFill = { filledBytes: filled, hostUsedDeltaMiB: during - before, ddMessage: fill.out.trim().split("\n")[0], tmpMessage: tmp.out.trim() };
+		expect(filled).toBeGreaterThan(0);
+		expect(filled).toBeLessThanOrEqual(QUOTA_MIB * 1024 * 1024);
+		expect(fill.out).toMatch(/No space left|quota/i);
+		expect(tmp.out).toMatch(/No space left|quota/i);
+		expect(during - before).toBeLessThan(QUOTA_MIB + 256);
+		// Another sandbox can still be made while this one is full, and deleting the full one gives the disk back.
+		const other = await open("disk2");
+		expect((await sh(other.ws, "echo fine")).out.trim()).toBe("fine");
+		await provider.destroy(made.splice(made.findIndex((r) => r.id.startsWith("disk-")), 1)[0]!);
+		await sleep(3000);
+		report.diskAfterDelete = { hostUsedDeltaMiBFromStart: used() - before };
+		expect(used() - before).toBeLessThan(150);
+	});
+
+	it("deletes a sandbox whose disk is not capped to what was stated, and leaves nothing behind", async () => {
+		const tight = connect(Math.floor(QUOTA_MIB / 4));
+		const id = `unbounded-${RUN}`;
+		await expect(tight.create(spec(id))).rejects.toBeInstanceOf(WorkspaceUnboundedError);
+		expect(await provider.list({ sessionId: id })).toEqual([]);
+		expect(() => connect(Number.NaN)).toThrow(WorkspaceUnboundedError);
+	});
+
+	it("loses a running command when the gateway restarts, and keeps the sandbox, its files and its sessions", async () => {
+		const { ref, ws } = await open("restart");
+		await ws.writeFile("/workspace/keep.txt", new TextEncoder().encode("still here"));
+		const running = (async () => {
+			try {
+				await sh(ws, "sleep 7780", { timeoutMs: 600_000 });
+				return "ended";
+			} catch (error) {
+				return error instanceof WorkspaceLostError ? "lost" : `other: ${String(error).slice(0, 120)}`;
+			}
+		})();
+		await sleep(2000);
+		const t0 = Date.now();
+		docker("restart", env.OPENSHELL_LIVE_GATEWAY_CONTAINER!);
+		const outcome = await Promise.race([running, sleep(120_000).then(() => "still running after 120 s")]);
+		const lostAfterMs = Date.now() - t0;
+		let back: Workspace | null = null;
+		for (let i = 0; i < 90 && !back; i++) {
+			back = await provider.get(ref).catch(() => null);
+			if (!back) await sleep(2000);
+		}
+		const recoveredAfterMs = Date.now() - t0;
+		expect(back).not.toBeNull();
+		expect((await sh(back!, "cat /workspace/keep.txt")).out).toBe("still here");
+		const stillThere = Number((await sh(back!, 'ps -eo args | grep -c "[s]leep 7780"')).out.trim());
+		report.gatewayRestart = { runningCommand: outcome, lostAfterMs, gatewayAnswersAgainAfterMs: recoveredAfterMs, commandProcessSurvived: stillThere > 0 };
+		expect(outcome).toBe("lost");
+	});
+
+	it("leaves no container or volume behind once every sandbox is destroyed", async () => {
+		for (const ref of made.splice(0)) await provider.destroy(ref);
+		await sleep(5000);
+		const now = { containers: docker("ps", "-aq").split("\n").filter(Boolean).length, volumes: docker("volume", "ls", "-q").split("\n").filter(Boolean).length };
+		report.leftAfterDestroy = now;
+		expect(now.containers).toBeLessThanOrEqual(baseline.containers);
+		expect(now.volumes).toBeLessThanOrEqual(baseline.volumes);
+	});
+});

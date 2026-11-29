@@ -1,19 +1,18 @@
-// A real vendor CLI turn end to end: HarnessRunner and the claude-code command builder/parser, through ComposeWorkspaceProvider speaking the sandbox-manager's route contract (the fake manager), behind WorkspaceAgentComputeProvider.
+// A real vendor CLI turn end to end: HarnessRunner and the claude-code command builder/parser, through a fake workspace behind WorkspaceAgentComputeProvider.
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { claudeCode } from "@pim/coding/harness/claude-code";
 import { claudeFixture, CLAUDE_SESSION } from "@pim/coding/support/claude-code";
-import { fakeManager, TOKEN, URL_BASE } from "@pim/coding/support/fake-manager";
-import { ComposeWorkspaceProvider } from "@pim/coding/workspace/compose";
+import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
 import { CliTurnPort } from "../src/cli-port";
 import { ForgeVault, LocalEnvelopeCrypto } from "../src/vault";
 import { WorkspaceAgentComputeProvider } from "../src/workspace-agent";
 import { ada, startReq, stack } from "./stack";
 import { Seeded } from "./seeded";
 
-describe("vendor CLI turns through workspace-agentd's manager", () => {
+describe("vendor CLI turns through a workspace", () => {
 	let s: Awaited<ReturnType<typeof stack>>;
-	let manager: ReturnType<typeof fakeManager>;
+	let backing: FakeWorkspaceProvider;
 	let agent: WorkspaceAgentComputeProvider;
 	let vault: ForgeVault;
 	let port: CliTurnPort;
@@ -22,12 +21,12 @@ describe("vendor CLI turns through workspace-agentd's manager", () => {
 	beforeAll(async () => {
 		s = await stack();
 		await s.grantAll("ada");
-		manager = fakeManager(5);
-		manager.backing.register("claude", async (ctx) => {
+		backing = new FakeWorkspaceProvider({ maxConcurrent: 5 });
+		backing.register("claude", async (ctx) => {
 			argv.push(ctx.argv);
 			return { stdout: claudeFixture("turn"), code: 0 };
 		});
-		agent = new Seeded(new ComposeWorkspaceProvider({ managerUrl: URL_BASE, token: TOKEN, fetch: manager.fetch, sleep: async () => {} }));
+		agent = new Seeded(backing);
 		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k1", key: randomBytes(32) }));
 		port = new CliTurnPort({ cli: claudeCode, compute: agent, store: s.store, scheduler: s.scheduler, vault });
 	});

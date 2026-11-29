@@ -9,7 +9,7 @@ The admin's majordomo and Pimbot can look after the machine a self-hosted Pim ru
 | `hostops_stats` | The host's stats, as the daemon reports them; asks no approval |
 | `hostops_logs` | A service's latest log lines (`lines`, 1 to 500, 100 by default); asks no approval |
 | `hostops_restart` | Restart a service |
-| `hostops_set_slot_limit` | How many sandboxes the sandbox manager runs at once (`maxConcurrent`, 1 to 16) |
+| `hostops_set_slot_limit` | How many sandboxes the sandbox manager runs at once (`maxConcurrent`, 1 to 16); the Compose stack has no sandbox manager now (its limit is the sandbox pool's `size`), so on it this answers that it needs one |
 | `hostops_deploy` | Deploy a git ref (`ref`, `origin/main` by default). The daemon checks the new version and rolls back on its own when it fails, which reports `rolled_back` |
 | `hostops_update` | (Compose stacks on published images) Update to the newest image on the Pim's channel, or on an image tag (`tag`): the daemon runs `pim.sh update`, which goes back to the previous image on its own when the new one fails. Settings → Deployment has an **Update now** button for the same thing: see [v2-operations.md](v2-operations.md#versions-and-updates) |
 | `hostops_rollback` | Go back to a commit (`commit`, 7 to 40 hex digits) |
@@ -18,7 +18,7 @@ The admin's majordomo and Pimbot can look after the machine a self-hosted Pim ru
 | `hostops_op` | An operation by its id, once it ends |
 | `hostops_exec` | One shell command, with your approval for that call: see [Running a command](#running-a-command) |
 
-The services are `sandbox-manager`, `egress-proxy`, `docker-socket-proxy` and `hostopsd`. Each call waits up to 100 seconds for its operation to end. A deploy or rollback can take longer: the call then answers with the operation's id, and the majordomo follows it with `hostops_op`. One deploy or rollback runs at a time. A deploy, or a restart of the sandbox-manager, waits up to 10 minutes for the manager to have no running sessions before it recreates it, so a scheduled deploy doesn't kill coding threads that are working; after that it goes ahead and the result says so.
+The services are `sandbox-manager`, `egress-proxy`, `docker-socket-proxy` and `hostopsd` on a host stack built from source, and the Compose stack's own (`HOSTOPSD_STACK=compose`, with `openshell-gateway` for the coding profile). Each call waits up to 100 seconds for its operation to end. A deploy or rollback can take longer: the call then answers with the operation's id, and the majordomo follows it with `hostops_op`. One deploy or rollback runs at a time. A deploy, or a restart of the sandbox-manager, waits up to 10 minutes for the manager to have no running sessions before it recreates it, so a scheduled deploy doesn't kill coding threads that are working; after that it goes ahead and the result says so.
 
 Reading stats and logs (`hostops_stats`, `hostops_logs`) asks nothing: only the admin's majordomo and Pimbot can ask, the daemon takes secrets out of what it returns, and the request is in the audit log. Every other operation asks you first (`hostops_exec` shows you the command to read), so none of them runs from a schedule at night unless you are at the app. What keeps them safe is that only these operations and arguments exist, that a failed deploy rolls back, and that every request, refused or not, is in the audit log.
 

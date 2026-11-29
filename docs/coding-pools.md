@@ -12,9 +12,7 @@ When the registry has no pool a thread can use — none enabled, or none naming 
 
 ## Environment snapshots
 
-A prepared environment's snapshot is made by one pool's provider and may not restore on another's, so snapshots are kept per pool ([coding-environment.md](coding-environment.md)). The environment's key covers the pool's id, except for the first pool of each provider (by priority, then id, among all stored pools, enabled or not), which keeps the keys made before pools: those snapshots stay where they were made, and nothing is migrated. A pool with no registry row, as in the fallback of one pool per provider, is its provider's first.
-
-A thread placed in a pool restores only that pool's snapshot. When the pool has none, such as after a thread overflowed to it, the thread cold-provisions through the normal setup, never failing for the missing snapshot, and then keeps that pool's snapshot, if restoring it is expected to take less time than the setup did. The thread's `environment` says in `pool` whose snapshot it is and in `readyFrom` whether it was restored (`snapshot`) or cold-provisioned (`setup`). The guess of starting a new thread from the repository's newest snapshot is made only in a provider's first pool, and a pool sharing its provider with others deletes only its own snapshot when one isn't worth keeping.
+There are none: every thread sets up its environment in its own sandbox ([coding-environment.md](coding-environment.md)), so a pool holds nothing between threads and a thread that overflows to another pool sets up there as it would anywhere.
 
 ## Unhealthy pools
 

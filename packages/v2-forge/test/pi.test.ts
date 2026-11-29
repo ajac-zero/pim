@@ -3,8 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fakeManager, TOKEN, URL_BASE } from "@pim/coding/support/fake-manager";
-import { ComposeWorkspaceProvider } from "@pim/coding/workspace/compose";
+import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
 import { PiTurnPort } from "../src/pi-port";
 import { PgPiStorage, piCommitCount } from "../src/pi-storage";
 import { Seeded } from "./seeded";
@@ -21,13 +20,13 @@ describe("pi on pi-durable and PostgreSQL", () => {
 	beforeAll(async () => {
 		s = await stack();
 		await s.grantAll("ada");
-		const manager = fakeManager(10);
-		manager.backing.register("sh", async (ctx) => {
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 10 });
+		backing.register("sh", async (ctx) => {
 			ran.push(ctx.argv);
 			if (ctx.argv.join(" ").includes("sleepy")) await new Promise((r) => setTimeout(r, 800));
 			return { stdout: "built ok\n", code: 0 };
 		});
-		agent = new Seeded(new ComposeWorkspaceProvider({ managerUrl: URL_BASE, token: TOKEN, fetch: manager.fetch, sleep: async () => {} }));
+		agent = new Seeded(backing);
 		const models = createModels();
 		models.setProvider(faux.provider);
 		port = new PiTurnPort({ store: s.store, compute: agent, models: async () => models, defaultModel: { provider: "faux", modelId: "faux-model" }, lookMs: 50 });

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { CloudflareSandboxProvider, type SandboxLike } from "../src/workspace/cloudflare";
+import { CloudflareSandboxProvider, type SandboxLike } from "../src/workspace/cloudflare-sandbox";
 import { runConformanceSuite } from "../src/workspace/conformance";
 import { FakeWorkspaceProvider } from "../src/workspace/fake";
-import { type ExecEvent, WORKSPACE_ROOT, type Workspace, type WorkspaceSpec } from "../src/workspace/types";
+import { type ExecEvent, WORKSPACE_ROOT, type LegacyWorkspace, type WorkspaceSpec } from "../src/workspace/types";
 
 // The SDK is not imported anywhere. These tests run the provider against an in-memory SandboxLike built on the fake workspace: the fake runs the user's commands and holds the files, and a few POSIX utilities the provider uses for file operations (realpath, find, rm, chmod, test) are answered from the fake's file API. Nothing here proves how the real SDK behaves.
 
@@ -36,7 +36,7 @@ const statLine = (type: string, size: number, mode: number, mtimeMs: number, nam
 
 class MemorySandbox implements SandboxLike {
 	calls: string[] = [];
-	private workspace!: Workspace;
+	private workspace!: LegacyWorkspace;
 	private ready: Promise<void>;
 
 	constructor(
@@ -53,7 +53,7 @@ class MemorySandbox implements SandboxLike {
 
 	private async open() {
 		const spec: WorkspaceSpec = { sessionId: this.sessionId, image: "x", repo: { url: "", ref: "", branch: "" }, limits: { cpu: 1, memMiB: 1, diskMiB: 64, pids: 1, wallClockMin: 1 }, egress: { allow: [] }, gitAuth: { mode: "none" } };
-		this.workspace = (await this.fake.get(await this.fake.create(spec))) as Workspace;
+		this.workspace = (await this.fake.get(await this.fake.create(spec))) as LegacyWorkspace;
 	}
 
 	async exec(command: string, o: Parameters<SandboxLike["exec"]>[1] = {}) {
@@ -158,7 +158,7 @@ function scripted(exec: SandboxLike["exec"]): SandboxLike {
 	return { exec, readFile: async () => ({ content: "" }), writeFile: async () => {}, mkdir: async () => {} };
 }
 
-async function collect(workspace: Workspace, o: Parameters<Workspace["exec"]>[1]) {
+async function collect(workspace: LegacyWorkspace, o: Parameters<LegacyWorkspace["exec"]>[1]) {
 	const events: ExecEvent[] = [];
 	for await (const event of workspace.exec(["run"], o)) events.push(event);
 	return events;
@@ -182,14 +182,14 @@ describe("cloudflare sandbox provider", () => {
 	it("shell-quotes each argument, so spaces and quotes stay one word", async () => {
 		const lines: string[] = [];
 		const provider = new CloudflareSandboxProvider({ sandboxFor: () => scripted(async (line) => (lines.push(line), { exitCode: 0 })) });
-		const workspace = (await provider.get(await provider.create(spec("s2")))) as Workspace;
+		const workspace = (await provider.get(await provider.create(spec("s2")))) as LegacyWorkspace;
 		for await (const _ of workspace.exec(["echo", "it's a $HOME"], { timeoutMs: 1000 }));
 		expect(lines.at(-1)).toBe(`'echo' 'it'\\''s a $HOME'`);
 	});
 
 	it("kills on timeout even when the sandbox ignores the abort, and the exit is flagged", async () => {
 		const provider = new CloudflareSandboxProvider({ sandboxFor: () => scripted(() => new Promise(() => {})) });
-		const workspace = (await provider.get(await provider.create(spec("s3")))) as Workspace;
+		const workspace = (await provider.get(await provider.create(spec("s3")))) as LegacyWorkspace;
 		const events = await collect(workspace, { timeoutMs: 50 });
 		expect(events).toEqual([{ type: "exit", code: null, signal: "SIGKILL", timedOut: true }]);
 	});
@@ -203,7 +203,7 @@ describe("cloudflare sandbox provider", () => {
 					return new Promise((_, reject) => o?.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
 				}),
 		});
-		const workspace = (await provider.get(await provider.create(spec("s4")))) as Workspace;
+		const workspace = (await provider.get(await provider.create(spec("s4")))) as LegacyWorkspace;
 		const controller = new AbortController();
 		setTimeout(() => controller.abort(), 20);
 		const events = await collect(workspace, { timeoutMs: 10_000, signal: controller.signal });
@@ -222,7 +222,7 @@ describe("cloudflare sandbox provider", () => {
 					throw new Error("container unavailable");
 				}),
 		});
-		const workspace = (await provider.get(await provider.create(spec("s5")))) as Workspace;
+		const workspace = (await provider.get(await provider.create(spec("s5")))) as LegacyWorkspace;
 		const events = await collect(workspace, { timeoutMs: 1000 });
 		expect(events).toEqual([
 			{ type: "stderr", data: "sandbox error: container unavailable\n" },
@@ -232,7 +232,7 @@ describe("cloudflare sandbox provider", () => {
 
 	it("uses returned output when the SDK did not stream it", async () => {
 		const provider = new CloudflareSandboxProvider({ sandboxFor: () => scripted(async () => ({ exitCode: 2, stdout: "o", stderr: "e" })) });
-		const workspace = (await provider.get(await provider.create(spec("s6")))) as Workspace;
+		const workspace = (await provider.get(await provider.create(spec("s6")))) as LegacyWorkspace;
 		expect(await collect(workspace, { timeoutMs: 1000 })).toEqual([
 			{ type: "stdout", data: "o" },
 			{ type: "stderr", data: "e" },
@@ -242,7 +242,7 @@ describe("cloudflare sandbox provider", () => {
 
 	it("refuses a snapshot without backups", async () => {
 		const { provider } = makeProvider({ backup: false });
-		const workspace = (await provider.get(await provider.create(spec("s7")))) as Workspace;
+		const workspace = (await provider.get(await provider.create(spec("s7")))) as LegacyWorkspace;
 		await expect(workspace.snapshot()).rejects.toThrow(/no backup/);
 	});
 });

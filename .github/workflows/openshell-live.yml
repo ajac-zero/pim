@@ -1,0 +1,101 @@
+# Coding sandboxes on a real OpenShell gateway (packages/coding/src/workspace/openshell.ts), end to end on a CI runner: nothing in it is mocked and the runner's own disk is never filled.
+# The runner's Docker gets the host prerequisite docs/v2-operations.md describes: its data root on a 10 GiB XFS image mounted with pquota and a default overlay2.size of 512 MiB, so
+# every container's disk is capped and a disk-fill test can only fill that image. The gateway and the workspace image come from deploy/compose/compose.yaml (profile coding), pinned to
+# OpenShell 0.1.10. OpenShell's capability probes run unchanged in every sandbox (Landlock ABI 3, nested seccomp notification, task-memory access): a runner whose kernel fails them fails this job.
+# What it needs, and cannot get on a runner, is a harness login, so no Claude Code, Codex or Vibe turn is run here.
+name: OpenShell live
+
+on:
+  pull_request:
+    paths:
+      - packages/coding/src/workspace/openshell.ts
+      - packages/coding/test/live/**
+      - packages/coding/vitest.live.config.ts
+      - deploy/compose/openshell/**
+      - deploy/compose/compose.yaml
+      - workspace-agentd/Dockerfile
+      - .github/workflows/openshell-live.yml
+  workflow_dispatch:
+
+concurrency:
+  group: openshell-live-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          filter: "@pim/coding..."
+
+      - name: What this runner is
+        run: |
+          uname -r
+          cat /sys/kernel/security/lsm; echo
+          docker version --format 'Docker {{.Server.Version}}'
+          python3 -c "import ctypes;l=ctypes.CDLL(None,use_errno=True);print('Landlock ABI',l.syscall(444,None,0,1))"
+
+      # The host prerequisite, as docs/v2-operations.md gives it.
+      - name: Put Docker's data root on a size-bounded XFS image with a default container disk cap
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xfsprogs
+          sudo systemctl stop docker.socket docker
+          sudo truncate -s 10G /mnt/docker.img
+          sudo mkfs.xfs -q /mnt/docker.img
+          sudo rm -rf /var/lib/docker
+          sudo mkdir -p /var/lib/docker
+          sudo mount -o loop,pquota /mnt/docker.img /var/lib/docker
+          printf '{"storage-driver":"overlay2","storage-opts":["overlay2.size=512M"]}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl start docker
+          docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
+          mount | grep /var/lib/docker
+          docker run --rm --network none busybox:1.37.0 df -m /
+
+      - name: Start the gateway and build the workspace image from the Compose file
+        working-directory: deploy/compose
+        run: |
+          set -euxo pipefail
+          ./init-env.sh https://pim.example.test --image pim:ci
+          docker compose --profile coding up -d openshell-gateway
+          docker compose --profile coding ps -a
+          echo "OPENSHELL_LIVE_GATEWAY_CONTAINER=$(docker compose --profile coding ps -q openshell-gateway)" >> "$GITHUB_ENV"
+          sudo install -d -m 755 /tmp/openshell-client
+          sudo cp /var/lib/pim-openshell/tls/ca.crt /var/lib/pim-openshell/tls/client/tls.crt /var/lib/pim-openshell/tls/client/tls.key /tmp/openshell-client/
+          sudo chown -R "$USER" /tmp/openshell-client
+
+      - name: Live checks
+        working-directory: packages/coding
+        env:
+          OPENSHELL_LIVE_GATEWAY: https://127.0.0.1:8080
+          OPENSHELL_LIVE_CA: /tmp/openshell-client/ca.crt
+          OPENSHELL_LIVE_CERT: /tmp/openshell-client/tls.crt
+          OPENSHELL_LIVE_KEY: /tmp/openshell-client/tls.key
+          OPENSHELL_LIVE_IMAGE: pim-workspace:local
+          OPENSHELL_LIVE_QUOTA_MIB: "512"
+          OPENSHELL_LIVE_REPORT: ${{ runner.temp }}/openshell-live-report.json
+        run: pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
+
+      - name: What the gateway said
+        if: always()
+        run: |
+          docker logs "$OPENSHELL_LIVE_GATEWAY_CONTAINER" 2>&1 | tail -n 300 > "$RUNNER_TEMP/gateway.log" || true
+          docker ps -a --format '{{.Names}} {{.Status}}' > "$RUNNER_TEMP/containers.txt" || true
+          tail -n 80 "$RUNNER_TEMP/gateway.log"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: openshell-live
+          path: |
+            ${{ runner.temp }}/openshell-live-report.json
+            ${{ runner.temp }}/gateway.log
+            ${{ runner.temp }}/containers.txt
+          if-no-files-found: warn

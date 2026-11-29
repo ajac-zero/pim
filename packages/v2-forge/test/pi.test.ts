@@ -143,4 +143,18 @@ describe("pi on pi-durable and PostgreSQL", () => {
 		expect(own.getPendingResponseCount()).toBe(0);
 		expect(await s.store.get(plain.threadId)).toMatchObject({ state: "idle", resolvedProfile: { provider: "pv_own", model: "local", source: "default" } });
 	});
+
+	it("tells the person why the model request failed, with the provider's own words and no credential, and always names the model", async () => {
+		faux.setResponses([fauxAssistantMessage([], { stopReason: "error", errorMessage: '400 {"error":{"type":"invalid_request_error","message":"model: not-a-model; key sk-ant-api03-abcdefghijklmnopqrstuvwx"}}' })]);
+		const refused = await s.forge.start(ada, startReq("pi-model-refused", { harness: "pi" }));
+		await worker().step(refused.threadId);
+		const row = await s.store.get(refused.threadId);
+		expect(row).toMatchObject({ state: "failed", stateReason: "error" });
+		expect(row!.stateDetail).toMatch(/^The model request failed on faux\/faux-model: HTTP 400 \(invalid_request_error\): model: not-a-model/);
+		expect(row!.stateDetail).not.toContain("sk-ant-api03");
+		faux.setResponses([fauxAssistantMessage([], { stopReason: "error" })]);
+		const silent = await s.forge.start(ada, startReq("pi-model-silent", { harness: "pi" }));
+		await worker().step(silent.threadId);
+		expect((await s.store.get(silent.threadId))!.stateDetail).toMatch(/^The model request failed on faux\/faux-model: /);
+	});
 });

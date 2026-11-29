@@ -3,6 +3,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { AssistantEntry, createRegistry, defineExtension, Harness, section, ToolResultEntry } from "@earendil-works/pi-durable";
+import { describeModelFailure } from "@pim/coding/model-error";
 import { createCodingTools, type JournalEntry, type ToolJournal } from "@pim/coding/tools/index";
 import { type Db } from "./db";
 import { type ComputeProvider } from "./compute";
@@ -51,6 +52,16 @@ const environmentOf = (t: ThreadRow): CodingEnvironment => {
 	const e = (t.provisioning as { environment?: CodingEnvironment } | null)?.environment;
 	return e && Array.isArray(e.toolchains) ? e : NO_ENVIRONMENT;
 };
+
+/**
+ * What to tell of a run that ended unanswered. For a failed model request pi-durable's `reason` is only `model_error`; the provider's own words (or the transport's, such as `fetch failed`) are in `detail`, so they are
+ * kept, with credentials taken out and cut short, and the model that was asked is named, since pi-durable's own text for a failure that said nothing (`Model response ended with stop reason error`) does not. The thread's retry rules read this text to tell a provider's trouble from a refusal.
+ */
+export function unansweredDetail(settled: { reason?: string; detail?: unknown }, model: { provider: string; modelId: string }): string {
+	const said = typeof settled.detail === "string" ? settled.detail : settled.detail === undefined || settled.detail === null ? "" : JSON.stringify(settled.detail);
+	if (settled.reason === "model_error") return `The model request failed on ${model.provider}/${model.modelId}: ${describeModelFailure(said, "the provider gave no error message")}`;
+	return `The run ended unanswered${settled.reason ? `: ${settled.reason}` : ""}${said ? ` (${describeModelFailure(said)})` : ""}`;
+}
 
 export class PiTurnPort implements TurnPort {
 	constructor(private readonly d: PiPortDeps) {}
@@ -141,7 +152,7 @@ export class PiTurnPort implements TurnPort {
 			const costUsd = Math.max(0, costOf(await harness.usage(BACKGROUND_CONTEXT)) - before);
 			if (overBudget) return { outcome: "budget", costUsd, detail: `Spent $${costUsd.toFixed(4)} of the turn's $${turn.maxBudgetUsd?.toFixed(4)}` };
 			if (settled.status === "done") return { outcome: "completed", costUsd, text: null, detail: null, progress: true };
-			return { outcome: "failed", costUsd, detail: `The run ended unanswered${(settled as any).reason ? `: ${JSON.stringify((settled as any).reason).slice(0, 300)}` : ""}` };
+			return { outcome: "failed", costUsd, detail: unansweredDetail(settled, model) };
 		} finally {
 			await harness.close(BACKGROUND_CONTEXT).catch(() => {});
 		}

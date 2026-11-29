@@ -4,7 +4,7 @@
 #
 #   systemd-run --unit=pim-cutover --collect --no-block <checkout>/deploy/compose/overlay2-cutover.sh run
 #
-#   check            read-only: every prerequisite, printed as PASS/FAIL (a scratch 256 MiB XFS is made, mounted with pquota and removed)
+#   check            read-only: every prerequisite, printed as PASS/FAIL (a scratch 512 MiB XFS is made, mounted with pquota and removed)
 #   plan             what `run` would do, with the sizes; changes nothing
 #   run [--rev SHA]  allocate, stop the stack, back up, switch, restore the images, start the stack; any failure after the stack is stopped puts everything back
 #   rollback [DIR]   put the old storage back (the newest run's backup by default); the old containerd store and the volumes are never touched
@@ -68,7 +68,7 @@ check() {
 	say "timers: $(systemctl list-timers pim-update.timer --no-legend 2>/dev/null | head -1 | cut -c1-80)"
 	# The feature everything rests on, on this kernel, in a scratch file.
 	local s; s="$(mktemp -d /var/tmp/pim-quota.XXXXXX)"
-	if fallocate -l 256M "$s/q.img" && mkfs.xfs -q "$s/q.img" && mkdir "$s/m" && mount -o loop,pquota "$s/q.img" "$s/m" && findmnt -no OPTIONS "$s/m" | grep -q prjquota; then pass "XFS mounts with pquota here"; else fail "XFS pquota mount failed here"; fi
+	if fallocate -l 512M "$s/q.img" && mkfs.xfs -q "$s/q.img" && mkdir "$s/m" && mount -o loop,pquota "$s/q.img" "$s/m" && findmnt -no OPTIONS "$s/m" | grep -q prjquota; then pass "XFS mounts with pquota here"; else fail "XFS pquota mount failed here"; fi
 	umount "$s/m" 2> /dev/null || true
 	rm -rf "$s"
 	return "$FAILED"

@@ -2,7 +2,7 @@
 
 Pim is the platform; a space is one person's own part of it; an agent is what they create and chat with; a template is an agent shared through the gallery; an app is what an agent builds that people use; a connector is a service an agent works with, such as Gmail.
 
-The Cloudflare version of Pim let a deployment add *extensions* in code (a `pim.config.ts`); the v2 server has no such framework. What an extension brought is built in, as the modules below, and people add tools through connectors (remote MCP servers) instead. To add a capability for everyone, change the server: [AGENTS.md](../AGENTS.md) says where, and [reference.md](reference.md#develop) how a tool is added.
+The Cloudflare version of Pim let a deployment add *extensions* in code (a `pim.config.ts`); the server has no such framework. What an extension brought is built in, as the modules below, and people add tools through connectors (remote MCP servers) instead. To add a capability for everyone, change the server: [AGENTS.md](../AGENTS.md) says where, and [reference.md](reference.md#develop) how a tool is added.
 
 ## Three layers
 

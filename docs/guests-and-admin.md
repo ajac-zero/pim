@@ -1,4 +1,4 @@
-# Guests, circles, the admin's majordomo and the Gate's limits 
+# Guests, circles, the admin's majordomo and the Gate's limits
 
 How guests of a shared bot, circles, the admin's majordomo and the Gate's limits work, where each lives and what it does not do.
 

@@ -843,7 +843,7 @@ The admin can share an agent as a bot with anyone, like a chat app with one assi
 
 ```sh
 pnpm test             # every test but the packages that need a database, side by side: the root's Node tests, the packages', the web app's and the daemons', and the internal-identifier check (pnpm test:serial runs them one at a time)
-pnpm test:packages    # every package's tests; the v2 packages' run against a real PostgreSQL and NATS
+pnpm test:packages    # every package's tests; the server packages' run against a real PostgreSQL and NATS
 pnpm typecheck        # the root, each package and the web app; it also generates the web app's route tree, so it works on a fresh checkout
 pnpm lint             # Biome, for the web app
 pnpm check            # typecheck, lint and test, as CI does

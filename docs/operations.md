@@ -1,4 +1,4 @@
-# Pim v2 operations
+# Operating Pim
 
 How Pim is deployed, observed, backed up and load-qualified. The code is in `packages/ops/`, the manifests in `deploy/`, the command-line tools in `scripts/`.
 What was run, what was only read, and what is not yet proven is in [Verification status](#verification-status); read that before relying on a claim here.
@@ -167,7 +167,7 @@ Connectors (Gmail, Google Drive, Spotify, OAuth-protected MCP servers, watches) 
 
 No Kubernetes, Temporal, Cloudflare or AWS service is involved. The core stack runs with every optional profile off. PostgreSQL runs with `fsync`, `full_page_writes` and `synchronous_commit` on, and nothing in the stack turns them off (a test fails if anything does). `postgres/init/00-roles.sh` creates the five NOLOGIN roles of `0001_foundation.sql` and one login per process kind (`pim_gate_login`, `pim_runtime_login`, `pim_live_login`, `pim_forge_login`, `pim_maintenance_login`), each a member of exactly its role, with the connection limit and the statement timeout that kind has in `DEFAULT_POOL_BUDGETS` (set on the role, since PgBouncer does not pass `statement_timeout` through), plus `pim_migrator`, the only role that creates objects (no login is superuser or `BYPASSRLS`); applications connect through PgBouncer in transaction mode, while the migrator and maintenance connect directly (advisory locks and long statements do not belong in transaction pooling). The proxy sets `X-Pim-Client-IP` and `X-Pim-Ingress-Secret` on every request.
 
-The web host serves the web app ("The web app is its own component"), and the Gate answers the web app's routes, in the shapes the Cloudflare version had, through `packages/server/src/compat/`, which are tried before the Gate's own routes. What the web app asks for and v2 does not have yet answers as empty or 501, never with invented data: see [Not built yet](reference.md#not-built-yet).
+The web host serves the web app ("The web app is its own component"), and the Gate answers the web app's routes, in the shapes the Cloudflare version had, through `packages/server/src/compat/`, which are tried before the Gate's own routes. What the web app asks for and the server does not have yet answers as empty or 501, never with invented data: see [Not built yet](reference.md#not-built-yet).
 
 ### Deployment settings
 

@@ -263,7 +263,7 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		};
 		const plan = provisionPlan(await detectRepository(files)).filter((step) => step.kind === "toolchain");
 		expect(plan.map((step) => step.tool)).toEqual(expect.arrayContaining(["node", "pnpm"]));
-		const { ws } = await open("bootstrap", [...BUILD_EGRESS, ...claudeCode.egress]);
+		const { ws } = await open("bootstrap", [`host.openshell.internal:${brokerPort}`, ...BUILD_EGRESS, ...claudeCode.egress]);
 		const steps: Record<string, unknown> = {};
 		for (const step of plan) {
 			const result = await runProvisionStep(ws, step, { cwd: "/workspace", env: SETUP_ENV, timeoutMs: 8 * 60_000 });
@@ -277,6 +277,7 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const [node, pnpm, sum] = (await sh(ws, "node --version && pnpm --version && node -e 'console.log(1+1)'")).out.trim().split("\n");
 		expect(node).toMatch(new RegExp(`^v${readFileSync(join(root, ".nvmrc"), "utf8").trim().replace(/^v/, "")}\\.`));
 		expect([pnpm, sum]).toEqual(["12.0.0", "2"]);
+		expect(await sh(ws, `curl -fsS http://host.openshell.internal:${brokerPort}/`)).toMatchObject({ code: 0, out: "broker-ok" });
 		// A listening private service and unnamed public hosts must be denied by the policy, not merely fail a DNS lookup, TLS handshake or connection to an absent service.
 		for (const url of [`http://host.openshell.internal:${otherPort}/`, "http://169.254.169.254/", "https://1.1.1.1/", "https://example.org/"]) {
 			const denied = await sh(ws, `node -e 'fetch(process.argv[1],{signal:AbortSignal.timeout(15000)}).then(r=>console.log("allowed",r.status),e=>console.log(e.cause?.code??e.message))' ${JSON.stringify(url)}`);

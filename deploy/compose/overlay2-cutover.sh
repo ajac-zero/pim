@@ -11,6 +11,8 @@
 #   status           the state and the tail of the log of the newest run
 #   enable-coding    after the compose file with the coding profile is deployed: one slot, the gateway, the cap in .env; any failure puts .env back
 #
+# What is carried over: the volumes (not touched; also tarred) and the stack's images. A container's writable layer is NOT carried over: `check` lists, and `run` records in container-changes.txt, every changed path. The stack's
+# own are generated again on each start (pgbouncer's /tmp/userlist.txt and SeaweedFS's /etc/seaweedfs/s3.json come from .env in the entrypoints of compose.yaml; the rest is sockets, logs and mount points).
 # The old store, the volumes, the image file and the backups are never deleted by this script. Nothing secret is printed: the daemon.json keys, sizes and image names are.
 set -Eeuo pipefail
 
@@ -33,8 +35,16 @@ IMG_MADE=0 # the image file is removed on an early failure only when this run ma
 say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 pass() { say "PASS $*"; }
 fail() { say "FAIL $*"; FAILED=1; }
-stack() { (cd "$STACK" && ./pim.sh "$@"); }
+# The stack is looked after as the owner of pim.sh (the user hostopsd runs as), not as root: root does not run code a user can rewrite.
+stack() { local owner; owner="$(stat -c %U "$STACK/pim.sh")"; (cd "$STACK" && runuser -u "$owner" -- ./pim.sh "$@"); }
 has_stack() { [ -f "$STACK/.env" ]; }
+mounted_under() { awk -v p="$1" '$5 == p || index($5, p "/") == 1 { f = 1 } END { exit !f }' /proc/self/mountinfo; }
+# The nightly update (pim-update.timer) would stop and pull the stack under us: it is paused for the run and started again after it, or after a rollback, if it was active.
+timer_pause() {
+	if systemctl is-active --quiet pim-update.service; then say "pim-update is running now: try again after it"; return 1; fi
+	if systemctl is-active --quiet pim-update.timer; then systemctl stop pim-update.timer; : > "$B/timer-was-active"; say "paused pim-update.timer"; fi
+}
+timer_resume() { if [ -f "$B/timer-was-active" ]; then systemctl start pim-update.timer && say "pim-update.timer is running again"; fi; }
 free_mib() { df -BM --output=avail / | tail -1 | tr -dc 0-9; }
 phase() {
 	echo "$1" > "$B/state"; ln -sfn "$B" "$BASE/latest"; say "phase: $1"
@@ -60,6 +70,12 @@ check() {
 	if [ -e "$IMG" ]; then
 		if [ "$(blkid -p -o value -s TYPE "$IMG" 2> /dev/null)" = xfs ]; then pass "$IMG exists and is XFS: a retry, it is reused as it is"; else fail "$IMG exists and is not an XFS image"; fi
 	else pass "no image file at $IMG yet"; fi
+	if has_stack; then pass "stack at $STACK"; elif [ "${PIM_CUTOVER_NO_STACK:-}" = 1 ]; then say "WARN no stack at $STACK (PIM_CUTOVER_NO_STACK=1)"; else fail "no stack at $STACK: set PIM_COMPOSE_DIR to the checkout's deploy/compose"; fi
+	local c2 line
+	for c2 in $(docker ps -a --format '{{.Names}}' 2> /dev/null); do
+		# Changed paths that are not the stack's generated ones are not carried over by a cutover: listed here (names only) to be looked at first.
+		docker diff "$c2" 2> /dev/null | grep -vE '^[ACD] /(tmp|run|var/run|var/log|etc/seaweedfs)(/|$)|^[ACD] /(etc|etc/pgbouncer|etc/nats|etc/postgresql|docker-entrypoint-initdb.d|data|var|var/lib|var/lib/postgresql|var/lib/postgresql/data)$' | while read -r line; do say "WARN $c2 has a changed path a cutover does not carry over: $line"; done || true
+	done
 	if [ -e "$DJ" ]; then
 		if python3 -c "import json,sys; print('daemon.json keys:', sorted(json.load(open(sys.argv[1]))))" "$DJ"; then pass "daemon.json parses"; else fail "daemon.json does not parse"; fi
 	else pass "no daemon.json"; fi
@@ -72,8 +88,9 @@ check() {
 	# The feature everything rests on, on this kernel, in a scratch file.
 	local s; s="$(mktemp -d /var/tmp/pim-quota.XXXXXX)"
 	if fallocate -l 512M "$s/q.img" && mkfs.xfs -q "$s/q.img" && mkdir "$s/m" && mount -o loop,pquota "$s/q.img" "$s/m" && findmnt -no OPTIONS "$s/m" | grep -q prjquota; then pass "XFS mounts with pquota here"; else fail "XFS pquota mount failed here"; fi
-	umount "$s/m" 2> /dev/null || true
-	rm -rf "$s"
+	# The scratch directory is deleted only once nothing is mounted in it: a failed unmount leaves it, and the check fails.
+	if mounted_under "$s"; then umount "$s/m" || true; fi
+	if mounted_under "$s"; then fail "the scratch XFS at $s is still mounted: left in place; unmount it, then remove $s"; else rm -rf --one-file-system "$s"; fi
 	return "$FAILED"
 }
 
@@ -85,7 +102,7 @@ Container cap    overlay2.size=${CAP_MIB}M on every container; container logs ca
 Gate             after the image is allocated at least ${MIN_FREE_MIB} MiB must be free, else the image file is removed and nothing else has changed
 Backups          $BASE/<stamp>: volumes.tgz (cold, the stack stopped), images.tgz, daemon.json, env (mode 600), each container's changed paths
 Free now         $(free_mib) MiB
-Stack            $(if has_stack; then echo "$STACK (stopped, and started again on the new storage)"; else echo "none ($STACK/.env does not exist)"; fi)
+Stack            $(if has_stack; then echo "$STACK (stopped, and started again on the new storage)"; else echo "none ($STACK/.env does not exist: run refuses unless PIM_CUTOVER_NO_STACK=1)"; fi)
 Rollback         automatic on any failure once the stack is stopped; by hand: $0 rollback
 EOF
 }
@@ -137,6 +154,7 @@ rollback() {
 		echo rollback-failed > "$B/state"; say "ROLLBACK: Docker is back on the old store but the stack did not become healthy"; return 2
 	fi
 	echo rolled-back > "$B/state"
+	timer_resume
 	say "ROLLED BACK: Docker is on the old store; the image file $IMG and the backups in $B are kept"
 }
 
@@ -145,7 +163,7 @@ on_error() {
 	p="$(cat "$B/state" 2> /dev/null || echo none)"
 	say "FAILED (exit $code) after phase $p"
 	case "$p" in
-		none | preflight | allocated) if [ "$IMG_MADE" = 1 ]; then rm -f "$IMG"; fi; echo failed-before-changes > "$B/state"; say "nothing was changed"; exit 1 ;;
+		none | preflight | allocated) if [ "$IMG_MADE" = 1 ]; then rm -f "$IMG"; fi; timer_resume; echo failed-before-changes > "$B/state"; say "nothing was changed"; exit 1 ;;
 		rolled-back | rollback-failed) exit 1 ;;
 		*) rollback; exit 1 ;;
 	esac
@@ -165,6 +183,7 @@ run() {
 	phase preflight
 	check
 	plan
+	timer_pause
 	if [ ! -e "$IMG" ]; then fallocate -l "${IMG_MIB}M" "$IMG"; IMG_MADE=1; fi
 	phase allocated
 	if [ "$(free_mib)" -lt "$MIN_FREE_MIB" ]; then say "only $(free_mib) MiB free after the image: not enough room for the backups"; false; fi
@@ -214,6 +233,7 @@ run() {
 		if ! docker volume ls -q | sort | diff -q "$B/volumes.txt" - > /dev/null; then say "the volumes differ from before"; false; fi
 	fi
 	phase done
+	timer_resume
 	say "DONE: Docker runs overlay2 on XFS (cap ${CAP_MIB} MiB). Rollback: $0 rollback $B   Kept: $IMG, $B, and the old store."
 }
 

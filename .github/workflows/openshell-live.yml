@@ -68,7 +68,7 @@ jobs:
           PIM_CUTOVER_MIN_START_MIB: "20000"
           PIM_CUTOVER_BACKUPS: /mnt/cutover
           PIM_CUTOVER_LOGDIR: /mnt/cutover-log
-          PIM_CUTOVER_IMAGES: busybox:1.37.0
+          PIM_COMPOSE_DIR: ${{ runner.temp }}/stack
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
@@ -76,11 +76,20 @@ jobs:
           # The writable layer's files are not part of a cutover (the script lists their paths): a real container's are restored from here.
           mkdir -p "$RUNNER_TEMP/backup"
           docker cp canary-ctr:/srv/canary "$RUNNER_TEMP/backup/canary"
+          # A stand-in for the stack, owned by this user: it answers what the script asks of pim.sh and records who ran it and with what, so the order (stop before the backup, up after the switch, stop and up again in a
+          # rollback) and that root does not run it are checked here; the real stack is the host's.
+          mkdir -p "$PIM_COMPOSE_DIR"
+          echo X=1 > "$PIM_COMPOSE_DIR/.env"
+          printf '#!/bin/sh\necho "$(id -un) $*" >> "$(dirname "$0")/calls.log"\ncase "$*" in "config --images") echo busybox:1.37.0 ;; esac\n' > "$PIM_COMPOSE_DIR/pim.sh"
+          chmod +x "$PIM_COMPOSE_DIR/pim.sh"
           S=deploy/compose/overlay2-cutover.sh
           sudo -E $S plan
           sudo -E $S check
           if sudo -E env PIM_CUTOVER_FAIL_AT=loaded $S run; then echo "the injected failure did not fail the run"; exit 1; fi
           test "$(sudo cat /mnt/cutover/latest/state)" = rolled-back
+          grep -qx "$(id -un) stop" "$PIM_COMPOSE_DIR/calls.log"
+          grep -q "^$(id -un) up -d --wait" "$PIM_COMPOSE_DIR/calls.log"
+          ! grep -q '^root ' "$PIM_COMPOSE_DIR/calls.log"
           test "$(docker info --format '{{.Driver}}')" = overlayfs
           ! mountpoint -q /var/lib/docker/overlay2
           test ! -e /etc/systemd/system/docker.service.d/overlay2-mount.conf
@@ -89,6 +98,8 @@ jobs:
           test "$(docker exec canary-ctr cat /srv/canary/f)" = layer-canary
           sudo -E $S run
           test "$(sudo cat /mnt/cutover/latest/state)" = done
+          tail -n 4 "$PIM_COMPOSE_DIR/calls.log"
+          test "$(grep -c "^$(id -un) up -d --wait" "$PIM_COMPOSE_DIR/calls.log")" -ge 2
           sudo cat /mnt/cutover/latest/container-changes.txt
           docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
           findmnt -no FSTYPE,OPTIONS /var/lib/docker/overlay2 | grep -q 'xfs.*prjquota'

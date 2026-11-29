@@ -45,7 +45,7 @@ check() {
 	FAILED=0
 	if [ "$(id -u)" = 0 ]; then pass "root"; else fail "not root"; fi
 	local c
-	for c in docker python3 mkfs.xfs fallocate losetup findmnt tar gzip sha256sum systemctl; do
+	for c in docker python3 mkfs.xfs fallocate losetup findmnt blkid tar gzip sha256sum systemctl; do
 		if command -v "$c" > /dev/null; then pass "$c present"; else fail "$c missing (xfsprogs provides mkfs.xfs)"; fi
 	done
 	if [ "$(docker info --format '{{.Driver}}' 2>/dev/null)" = overlayfs ]; then pass "Docker is on the containerd image store (overlayfs)"; else fail "Docker is not on overlayfs: nothing to move"; fi
@@ -56,7 +56,10 @@ check() {
 	if [ -e /dev/loop-control ]; then pass "loop devices"; else fail "no /dev/loop-control"; fi
 	if mountpoint -q "$MNT"; then fail "$MNT is already a mount"; else pass "$MNT is not a mount yet"; fi
 	if [ -e "$DROPIN" ]; then fail "$DROPIN exists"; else pass "no $DROPIN yet"; fi
-	if [ -e "$IMG" ]; then fail "$IMG exists"; else pass "no image file at $IMG yet"; fi
+	# Docker keeps the layer metadata of overlay2 on the data root's own filesystem, so a second attempt must use the first attempt's image file: a new one would not have the layers that metadata names.
+	if [ -e "$IMG" ]; then
+		if [ "$(blkid -p -o value -s TYPE "$IMG" 2> /dev/null)" = xfs ]; then pass "$IMG exists and is XFS: a retry, it is reused as it is"; else fail "$IMG exists and is not an XFS image"; fi
+	else pass "no image file at $IMG yet"; fi
 	if [ -e "$DJ" ]; then
 		if python3 -c "import json,sys; print('daemon.json keys:', sorted(json.load(open(sys.argv[1]))))" "$DJ"; then pass "daemon.json parses"; else fail "daemon.json does not parse"; fi
 	else pass "no daemon.json"; fi
@@ -76,7 +79,7 @@ check() {
 
 plan() {
 	cat <<EOF
-Image file       $IMG, ${IMG_MIB} MiB preallocated (all of it is taken from the host now)
+Image file       $IMG, ${IMG_MIB} MiB preallocated (all of it is taken from the host now; a file left by an earlier attempt is reused as it is)
 Mount            $MNT, xfs, loop,pquota, made by the docker service's ExecStartPre ($DROPIN) before each start
 Container cap    overlay2.size=${CAP_MIB}M on every container; container logs capped at 10m x 3
 Gate             after the image is allocated at least ${MIN_FREE_MIB} MiB must be free, else the image file is removed and nothing else has changed
@@ -162,11 +165,10 @@ run() {
 	phase preflight
 	check
 	plan
-	fallocate -l "${IMG_MIB}M" "$IMG"
-	IMG_MADE=1
+	if [ ! -e "$IMG" ]; then fallocate -l "${IMG_MIB}M" "$IMG"; IMG_MADE=1; fi
 	phase allocated
 	if [ "$(free_mib)" -lt "$MIN_FREE_MIB" ]; then say "only $(free_mib) MiB free after the image: not enough room for the backups"; false; fi
-	mkfs.xfs -q "$IMG"
+	if [ "$IMG_MADE" = 1 ]; then mkfs.xfs -q "$IMG"; fi
 	docker volume ls -q | sort > "$B/volumes.txt"
 	if [ -f "$DJ" ]; then cp -p "$DJ" "$B/daemon.json"; else : > "$B/daemon.json.absent"; fi
 

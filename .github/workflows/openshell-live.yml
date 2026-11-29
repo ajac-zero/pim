@@ -87,7 +87,6 @@ jobs:
           test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
           docker start canary-ctr
           test "$(docker exec canary-ctr cat /srv/canary/f)" = layer-canary
-          sudo rm -f /mnt/docker-overlay2.img
           sudo -E $S run
           test "$(sudo cat /mnt/cutover/latest/state)" = done
           sudo cat /mnt/cutover/latest/container-changes.txt

@@ -3,6 +3,9 @@
 // - `PIM_OPENSHELL_GATEWAY`: the gateway's address (`https://openshell-gateway:8080` in the Compose stack); without it there are no coding sandboxes;
 // - `PIM_OPENSHELL_CA`, `PIM_OPENSHELL_CERT` and `PIM_OPENSHELL_KEY`: files holding the CA that signed the gateway's certificate and the client certificate and key Pim authenticates with (mutual TLS), read when the first sandbox call needs them;
 // - `PIM_CODING_DISK_QUOTA_MIB`: the disk cap, in MiB, of the Docker daemon behind the gateway. Required: a sandbox whose /workspace is not bounded to it is deleted (`WorkspaceUnboundedError`).
+import { cliHarness } from "@pim/coding/harness/index";
+import type { CodingHarness } from "@pim/coding/thread-store";
+import { BUILD_EGRESS } from "@pim/coding/workspace/egress";
 import { OpenShellWorkspaceProvider } from "@pim/coding/workspace/openshell";
 import { readFileSync } from "node:fs";
 
@@ -25,4 +28,14 @@ export function brokerEndpoint(brokerUrl: string): string[] {
 	const url = new URL(brokerUrl);
 	const port = url.port || (url.protocol === "https:" ? "443" : "80");
 	return [port === "443" ? url.hostname : `${url.hostname}:${port}`];
+}
+
+/** What every workspace may reach: the git broker, the package registries and toolchain hosts a repository's environment is built from (`BUILD_EGRESS`), and the hosts the deployment adds in `PIM_CODING_EGRESS` (a comma-separated list). */
+export function workspaceEgress(brokerUrl: string, extra: string | undefined): string[] {
+	return [...brokerEndpoint(brokerUrl), ...BUILD_EGRESS, ...(extra ?? "").split(",").map((h) => h.trim()).filter(Boolean)];
+}
+
+/** The hosts a thread's harness needs besides those: the vendor's own for a CLI harness, none for Pi (it runs in Forge) and Amp (it runs in its cloud). */
+export function harnessEgress(harness: string): string[] {
+	return [...(cliHarness(harness as CodingHarness)?.egress ?? [])];
 }

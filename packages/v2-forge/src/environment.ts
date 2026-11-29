@@ -1,14 +1,17 @@
 // A thread's environment, as v1's coding thread readied it (docs/coding-environment.md): the repository's files say which toolchains and dependencies it needs and what it checks itself with,
 // the steps run in the sandbox and the setup script runs last. Each thread builds its own: nothing is kept between threads. A step that fails is recorded and the thread goes on.
-import { environmentError, environmentKey, lockfileHashes, cacheKeyHashes, NO_ENVIRONMENT, repositorySetupScript, runSetup, SETUP_ENV, type CodingEnvironment } from "@pim/coding/environment-cache";
+import { environmentError, environmentKey, lockfileHashes, cacheKeyHashes, NO_ENVIRONMENT, repositorySetupScript, runSetup, SETUP_ENV, SETUP_TIMEOUT_MS, type CodingEnvironment } from "@pim/coding/environment-cache";
 import { type ChosenSetup, chooseSetup, readEnvConfig } from "@pim/coding/env-config";
-import { detectConfiguredSetup, detectRepository, type ProvisionStep, pendingItems, provisionPlan, runProvisionStep, stepOf, unpinnedKeyParts, workspaceFiles } from "@pim/coding/repo-environment";
+import { detectConfiguredSetup, detectRepository, PROVISION_STEP_TIMEOUT_MS, type ProvisionStep, pendingItems, provisionPlan, runProvisionStep, stepOf, unpinnedKeyParts, workspaceFiles } from "@pim/coding/repo-environment";
 import { redact } from "@pim/shared/redact";
 import { type ComputeHandle, type ComputeProvider } from "./compute";
 import { repoName } from "./authz";
 import { type ThreadRow } from "./store";
 
 export const STEP_OUTPUT_CHARS = 2048;
+
+/** The most readying a thread's environment takes in all. Its steps and its setup script share it, each limited to what is left, so toolchains that cannot be fetched do not keep a thread in `building` for ten minutes a step and fifteen more for the script. */
+export const ENVIRONMENT_BUDGET_MS = 20 * 60_000;
 
 /** What the log keeps of one step: flat, so it is an event's data. The output is cleaned of control characters, redacted and cut to its last 2 KiB. */
 export function stepRecord(input: { step: "restore" | "provision" | "setup"; command: string; outcome: "ok" | "failed" | "skipped"; exitCode: number | null; ms: number; output: string; outputChars?: number }) {
@@ -85,8 +88,11 @@ export async function prepareEnvironment(io: EnvironmentIo, thread: ThreadRow, o
 	await io.event("environment.started", { pool: io.pool, provider: io.compute.id, key, source });
 	await keep({ state: "building", key, source, error: undefined as never });
 	const started = now();
-	const provisionFailures = await provision(io, workspace, plan, env, keep, stop);
-	const result = setup ? await runSetup(workspace, setup.script, { cwd: io.repoDir, ...(io.signal ? { signal: io.signal } : {}) }) : null;
+	const deadline = started + ENVIRONMENT_BUDGET_MS;
+	const provisionFailures = await provision(io, workspace, plan, env, keep, stop, deadline);
+	const left = deadline - now();
+	if (setup && left <= 0) return failed(key, environmentError("The setup script wasn't run", `the environment's ${ENVIRONMENT_BUDGET_MS / 60_000} minutes were used by the steps before it`));
+	const result = setup ? await runSetup(workspace, setup.script, { cwd: io.repoDir, timeoutMs: Math.min(SETUP_TIMEOUT_MS, left), ...(io.signal ? { signal: io.signal } : {}) }) : null;
 	if (setup && result && result.outcome !== "stopped") await io.event("environment.step", stepRecord({ step: "setup", command: setup.script.trim(), outcome: result.outcome, exitCode: result.exitCode, ms: result.ms, output: result.output, outputChars: result.outputChars }));
 	const setupMs = now() - started;
 	if (result?.outcome === "stopped") throw new EnvironmentStopped("Readying the environment was stopped: the thread was aborted");
@@ -100,7 +106,7 @@ export async function prepareEnvironment(io: EnvironmentIo, thread: ThreadRow, o
 }
 
 /** Runs the provisioning steps one after another, recording how each went on the items it installs. A step that fails doesn't stop the others, but the dependencies that need a toolchain it was to install are skipped. Returns how many failed or were skipped. */
-async function provision(io: EnvironmentIo, workspace: Awaited<ReturnType<NonNullable<ComputeProvider["workspace"]>>>, plan: readonly ProvisionStep[], start: CodingEnvironment, keep: (change: Partial<CodingEnvironment>) => Promise<void>, stop: () => void): Promise<number> {
+async function provision(io: EnvironmentIo, workspace: Awaited<ReturnType<NonNullable<ComputeProvider["workspace"]>>>, plan: readonly ProvisionStep[], start: CodingEnvironment, keep: (change: Partial<CodingEnvironment>) => Promise<void>, stop: () => void, deadline: number): Promise<number> {
 	let env = start;
 	const set = async (id: string, change: { status: "installed" | "failed" | "skipped"; error?: string }) => {
 		const apply = <T extends { tool: string; status: string }>(item: T): T => (stepOf(item as never) === id ? { ...item, ...change } : item);
@@ -116,7 +122,17 @@ async function provision(io: EnvironmentIo, workspace: Awaited<ReturnType<NonNul
 			await io.event("environment.step", stepRecord({ step: "provision", command: step.script, outcome: "skipped", exitCode: null, ms: 0, output: "" }));
 			continue;
 		}
-		const result = await runProvisionStep(workspace, step, { cwd: io.repoDir, env: SETUP_ENV, ...(io.signal ? { signal: io.signal } : {}) });
+		const left = deadline - io.clock();
+		if (left <= 0) {
+			// Out of the environment's time: the step is not tried, and what needs its toolchain is skipped as after any failed step.
+			failures++;
+			const error = environmentError(`\`${step.script}\` wasn't run`, `the environment's ${ENVIRONMENT_BUDGET_MS / 60_000} minutes were used by the steps before it`);
+			for (const each of env.toolchains) if (stepOf(each as never) === step.id) missing.add(each.tool);
+			await set(step.id, { status: "failed", error });
+			await io.event("environment.provision_failed", { step: step.id, error });
+			continue;
+		}
+		const result = await runProvisionStep(workspace, step, { cwd: io.repoDir, env: SETUP_ENV, timeoutMs: Math.min(PROVISION_STEP_TIMEOUT_MS, left), ...(io.signal ? { signal: io.signal } : {}) });
 		if (result.outcome === "stopped") throw new EnvironmentStopped("Readying the environment was stopped: the thread was aborted");
 		stop();
 		await io.event("environment.step", stepRecord({ step: "provision", command: step.script, outcome: result.outcome, exitCode: result.exitCode, ms: result.ms, output: result.output, outputChars: result.outputChars }));

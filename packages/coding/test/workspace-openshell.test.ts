@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, lstatSync, readdirS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
+import { claudeCode } from "../src/harness/claude-code";
+import { BUILD_EGRESS } from "../src/workspace/egress";
 import { OpenShellWorkspaceProvider, type OpenShellSandboxes, sandboxName, WorkspaceUnboundedError } from "../src/workspace/openshell";
 import { type ExecEvent, type Workspace, WorkspaceFileError, WorkspaceLostError, type WorkspaceSpec } from "../src/workspace/types";
 
@@ -140,6 +142,12 @@ describe("OpenShellWorkspaceProvider", () => {
 			{ host: "**.npmjs.org", port: 443, binaries: [{ path: "/**" }] },
 			{ host: "front.pim.internal", port: 8088, binaries: [{ path: "/**" }] },
 		]);
+	});
+
+	it("makes one network rule for each host of the build and harness allowlist, which is what a deployment gives every workspace", async () => {
+		await provider.create(spec("build", { egress: { allow: ["pim.example.com:8443", ...BUILD_EGRESS, ...claudeCode.egress] } }));
+		const rules = Object.values((gateway.created[0] as any).policy.networkPolicies as Record<string, any>).map((rule) => `${rule.endpoints[0].host}:${rule.endpoints[0].port}`);
+		expect(rules).toEqual(["pim.example.com:8443", ...BUILD_EGRESS.map((h) => `${h}:443`), ...claudeCode.egress.map((h) => `${h}:443`)]);
 	});
 
 	it("refuses an egress entry that is an address, localhost or malformed, so a workspace reaches hosts by name only", async () => {

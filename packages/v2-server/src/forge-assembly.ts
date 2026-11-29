@@ -51,7 +51,7 @@ import { ForgeVault } from "@pim/v2-forge/vault";
 import { WorkspaceAgentComputeProvider } from "@pim/v2-forge/workspace-agent";
 import { ForgeWorker } from "@pim/v2-forge/worker";
 import type { Harness } from "@pim/v2-forge/harnesses";
-import { brokerEndpoint, openShellProvider } from "./openshell.ts";
+import { harnessEgress, openShellProvider, workspaceEgress } from "./openshell.ts";
 import pg from "pg";
 
 type Env = Record<string, string | undefined>;
@@ -127,7 +127,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 		overrides.compute !== undefined
 			? overrides.compute
 			: workspaces
-				? new WorkspaceAgentComputeProvider(workspaces, { ...(env.PIM_CODING_IMAGE ? { image: env.PIM_CODING_IMAGE } : {}), egressAllow: [...brokerEndpoint(brokerUrl), ...(env.PIM_CODING_EGRESS ?? "").split(",").map((h) => h.trim()).filter(Boolean)] })
+				? new WorkspaceAgentComputeProvider(workspaces, { ...(env.PIM_CODING_IMAGE ? { image: env.PIM_CODING_IMAGE } : {}), egressAllow: workspaceEgress(brokerUrl, env.PIM_CODING_EGRESS) })
 				: null;
 
 	const vault = crypto ? new ForgeVault(db, crypto) : null;
@@ -170,7 +170,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 		clock,
 		...(env.PIM_FORGE_ORB_POLL_MS ? { orbPollMs: Number(env.PIM_FORGE_ORB_POLL_MS) } : {}),
 		...(env.PIM_FORGE_LEASE_MS ? { leaseMs: Number(env.PIM_FORGE_LEASE_MS) } : {}),
-		computeSpec: (t) => ({ repo: { url: `${brokerUrl.replace(/\/$/, "")}/api/coding/git/${t.repo}.git`, ref: t.ref ?? "HEAD", branch: t.branch ?? "" } }),
+		computeSpec: (t) => ({ repo: { url: `${brokerUrl.replace(/\/$/, "")}/api/coding/git/${t.repo}.git`, ref: t.ref ?? "HEAD", branch: t.branch ?? "" }, egressAllow: harnessEgress(t.harness) }),
 		// A sandbox that exists gets a fresh git grant before a turn of a thread that was aborted; a pushed branch outlives the sandbox unless `PIM_CODING_AUTOPUSH=0`.
 		refreshCredentials: compute ? async (thread, handle) => void (await refreshGitCredentials({ compute, credentials, publicUrl: brokerUrl }, thread, handle)) : undefined,
 		autopush: env.PIM_CODING_AUTOPUSH !== "0",

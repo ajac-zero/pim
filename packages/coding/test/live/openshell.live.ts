@@ -2,12 +2,16 @@ import { SandboxClient } from "@ai-openshell/sdk";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import dgram from "node:dgram";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { SETUP_ENV } from "../../src/environment-cache";
+import { claudeCode } from "../../src/harness/claude-code";
+import { detectRepository, provisionPlan, type RepoFiles, runProvisionStep } from "../../src/repo-environment";
+import { BUILD_EGRESS } from "../../src/workspace/egress";
 import { OpenShellWorkspaceProvider, sandboxName, WorkspaceUnboundedError } from "../../src/workspace/openshell";
 import { type ExecEvent, type Workspace, WorkspaceLostError, type WorkspaceRef, type WorkspaceSpec } from "../../src/workspace/types";
 
@@ -249,6 +253,28 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const anonymous = await SandboxClient.connect({ gateway: env.OPENSHELL_LIVE_GATEWAY!, caCert: readFileSync(env.OPENSHELL_LIVE_CA!) });
 		await expect(anonymous.listAll()).rejects.toThrow();
 	});
+
+	it("readies this repository's own toolchains, Node and pnpm as it pins them, under the egress every workspace gets, and reaches the vendor host of Claude Code", async () => {
+		// The real steps of this repository's environment (`.nvmrc` and `packageManager`), run by mise in the workspace image behind the gateway's real policy: the one a deployment builds, `BUILD_EGRESS` and the harness's hosts.
+		const root = join(process.cwd(), "..", "..");
+		const files: RepoFiles = {
+			list: async (dir) => (existsSync(join(root, dir)) ? readdirSync(join(root, dir), { withFileTypes: true }).map((e) => ({ name: e.name, dir: e.isDirectory(), size: e.isFile() ? statSync(join(root, dir, e.name)).size : 0 })) : []),
+			read: async (path) => (existsSync(join(root, path)) ? readFileSync(join(root, path), "utf8") : null),
+		};
+		const plan = provisionPlan(await detectRepository(files)).filter((step) => step.kind === "toolchain");
+		expect(plan.map((step) => step.tool)).toEqual(expect.arrayContaining(["node", "pnpm"]));
+		const { ws } = await open("bootstrap", [...BUILD_EGRESS, ...claudeCode.egress]);
+		const steps: Record<string, unknown> = {};
+		for (const step of plan) {
+			const result = await runProvisionStep(ws, step, { cwd: "/workspace", env: SETUP_ENV, timeoutMs: 8 * 60_000 });
+			steps[step.tool] = { outcome: result.outcome, ms: "ms" in result ? result.ms : null };
+			expect(result, `${step.script}: ${result.outcome === "failed" ? result.output : ""}`).toMatchObject({ outcome: "ok" });
+		}
+		report.bootstrap = steps;
+		// The harness's vendor host answers (any HTTP status: the policy let the connection through), and a host the policy does not name is refused.
+		expect((await sh(ws, "curl -sS -o /dev/null -m 30 -w '%{http_code}' https://api.anthropic.com/")).out.trim()).toMatch(/^[1-5]\d\d$/);
+		expect((await sh(ws, "curl -sS -o /dev/null -m 30 -w '%{http_code}' https://example.org/ 2>&1; true")).out).not.toMatch(/^[1-5]\d\d$/);
+	}, 600_000);
 
 	it("makes a sandbox for the ids Pim really uses, a 36-character thread id and a 55-character login id, which the gateway's 19-character names would refuse as they are", async () => {
 		for (const id of [randomUUID(), `login-claude-code-${randomUUID()}`]) {

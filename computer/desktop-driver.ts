@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Pim's own desktop driver: the tools the agents' desktop tools call (`desktop_look`, `desktop_read` and `desktop_act` in @pim/v2-server's computer-tools.ts), served for one X
+ * Pim's own desktop driver: the tools the agents' desktop tools call (`desktop_look`, `desktop_read` and `desktop_act` in @pim/server's computer-tools.ts), served for one X
  * display the way Cua's per-display driver (`cua-env-driver`) serves them, so a computer without Cua's binaries, such as the computer image (deploy/Dockerfile.computer), has desktop
  * tools too. displayd starts it for each display it runs (`DISPLAYD_DRIVER_BIN`), in that display's environment:
  *

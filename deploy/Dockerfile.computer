@@ -1,8 +1,8 @@
 # The `local-computer` Compose profile's pim-computer: Node, the computer's own sources, Chromium for the agents' browser (one headless Chromium, a context for each agent), and displayd
-# with a virtual display (Xvnc, openbox, an accessibility bus) for each chat that uses the desktop (docs/v2-operations.md "A computer on the same machine"). Cua's own binaries (cua-spacesd, cua-env-driver) are not shipped:
+# with a virtual display (Xvnc, openbox, an accessibility bus) for each chat that uses the desktop (docs/operations.md "A computer on the same machine"). Cua's own binaries (cua-spacesd, cua-env-driver) are not shipped:
 # each display's desktop tools (`desktop_look`, `desktop_read`, `desktop_act`) are served by Pim's own driver (computer/desktop-driver.ts, with wmctrl, xdotool and the accessibility bus
 # read through python3-gi), which displayd starts on each display in its place (`DISPLAYD_DRIVER_BIN`). It carries no Pim server code,
-# no dependencies from the workspace and no credentials; it dials out to the stack with the `pimc_` token a person paired (docs/v2-operations.md "A computer on the same machine").
+# no dependencies from the workspace and no credentials; it dials out to the stack with the `pimc_` token a person paired (docs/operations.md "A computer on the same machine").
 #
 #   docker build -f deploy/Dockerfile.computer -t pim-computer:local .
 FROM node:26-bookworm-slim

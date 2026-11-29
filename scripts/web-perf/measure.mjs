@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Cold, warm and chat-revisit loads of a running Pim, in a fresh Chrome profile with synthetic network throttling (default 60 ms round trip, 20 Mbps down).
 // It measures one Pim from one machine: a synthetic setup, not production. Seed the account first (a few dozen chats named "Seed chat N" with messages "hello N.m"); see
-// docs/v2-operations.md, "Measuring how the web app loads".
+// docs/operations.md, "Measuring how the web app loads".
 //
 //   BASE=http://localhost:8787 USER_NAME=perf LABEL=after node scripts/web-perf/measure.mjs > after.json
 //   THROTTLE=0 turns the throttle off; SW=0 bypasses the service worker, so the browser's HTTP cache alone answers the warm load; VERBOSE=1 lists every request that moved bytes.

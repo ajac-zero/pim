@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs once, on an empty data directory, before anything connects. It creates what 0001_foundation.sql (@pim/v2-contracts) expects to find or may create itself:
+# Runs once, on an empty data directory, before anything connects. It creates what 0001_foundation.sql (@pim/contracts) expects to find or may create itself:
 #   - the five NOLOGIN process roles pim_gate, pim_runtime, pim_live, pim_forge, pim_maintenance (0001 creates any that are missing, so these are the same roles);
 #   - one login per process kind, a member of its role and nothing else, with a connection limit and the statement timeout that process kind has in DEFAULT_POOL_BUDGETS;
 #   - pim_migrator, the only role that owns schema objects and runs migrations; and pgbouncer_auth, which may only look up password hashes.

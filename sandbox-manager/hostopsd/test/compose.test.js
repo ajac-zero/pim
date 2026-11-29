@@ -50,9 +50,9 @@ describe('the stack on Docker Compose', () => {
 		assert.equal(h.head(), h.repo.c3)
 		const builds = ran('docker', (a) => a[0] === 'build')
 		const build = builds[0]
-		assert.deepEqual(build.args, ['build', '-f', 'deploy/Dockerfile.v2', '--build-arg', `PIM_REVISION=${h.repo.c3}`, '-t', 'pim:test', '.'])
+		assert.deepEqual(build.args, ['build', '-f', 'deploy/Dockerfile.server', '--build-arg', `PIM_REVISION=${h.repo.c3}`, '-t', 'pim:test', '.'])
 		// The interface is built from the same commit, so a deploy never leaves the backend running without its web app or with another commit's.
-		assert.deepEqual(builds.map((b) => b.args.slice(0, 3)), [['build', '-f', 'deploy/Dockerfile.v2'], ['build', '-f', 'deploy/Dockerfile.web']])
+		assert.deepEqual(builds.map((b) => b.args.slice(0, 3)), [['build', '-f', 'deploy/Dockerfile.server'], ['build', '-f', 'deploy/Dockerfile.web']])
 		assert.deepEqual(builds[1].args, ['build', '-f', 'deploy/Dockerfile.web', '--build-arg', `PIM_REVISION=${h.repo.c3}`, '-t', 'pim-web:test', '.'])
 		assert.equal(build.cwd, await import('node:fs').then((fs) => fs.realpathSync(h.repo.checkout)))
 		const up = ran('pimsh', (a) => a[0] === 'up')[0]

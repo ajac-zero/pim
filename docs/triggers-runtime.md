@@ -233,7 +233,7 @@ Pim does this ([In Pim](#in-pim)). For anything to run, the space's side of the 
 
 ## Meeting the store
 
-> **In the v2 server** the space's side of this protocol is [`packages/v2-server/src/computer-triggers.ts`](../packages/v2-server/src/computer-triggers.ts), on PostgreSQL (`pim_app.triggers` and `pim_app.trigger_computer_grants`), with the same digests, epochs, leases and grants; the text below describes the Cloudflare version's `ComputerTriggers` and `ComputerGrants` (`packages/triggers/src/computer.ts` at the git tag `v1-final`) on `TriggerStore`, which has the same behavior. That the two compute the same digests as the computer is checked in `packages/v2-server/test/computer-triggers-digests.test.ts`, and the grant, the run and the hand-off to the chat end to end in `packages/v2-server/test/computer-agent.test.ts`.
+> **In the v2 server** the space's side of this protocol is [`packages/server/src/computer-triggers.ts`](../packages/server/src/computer-triggers.ts), on PostgreSQL (`pim_app.triggers` and `pim_app.trigger_computer_grants`), with the same digests, epochs, leases and grants; the text below describes the Cloudflare version's `ComputerTriggers` and `ComputerGrants` (`packages/triggers/src/computer.ts` at the git tag `v1-final`) on `TriggerStore`, which has the same behavior. That the two compute the same digests as the computer is checked in `packages/server/test/computer-triggers-digests.test.ts`, and the grant, the run and the hand-off to the chat end to end in `packages/server/test/computer-agent.test.ts`.
 
 When this is turned on, the space's side maps the protocol onto `TriggerStore` (`packages/triggers/src/store.ts` at the git tag `v1-final`) as it is, without changing it:
 

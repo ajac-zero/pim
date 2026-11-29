@@ -146,7 +146,7 @@ jobs:
         env:
           PIM_REQUIRE_DESKTOP: "1"
 
-  # The reached packages' own tests but @pim/v2-server's, all at once rather than in dependency order (their tests don't depend on each other's).
+  # The reached packages' own tests but @pim/server's, all at once rather than in dependency order (their tests don't depend on each other's).
   packages:
     needs: changes
     if: fromJSON(needs.changes.outputs.scope).jobs.packages
@@ -154,9 +154,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      # The v2 packages' tests run against a real PostgreSQL and NATS; a missing binary fails them rather than skipping them.
-      - run: packages/v2-runtime/scripts/ensure-postgres.sh
-      - run: packages/v2-server/scripts/ensure-nats.sh
+      # The packages' tests run against a real PostgreSQL and NATS; a missing binary fails them rather than skipping them.
+      - run: packages/runtime/scripts/ensure-postgres.sh
+      - run: packages/server/scripts/ensure-nats.sh
       - run: |
           filters="$(printf '%s' "$SCOPE" | jq -r '.packages.rest | map("--filter @pim/" + .) | join(" ")')"
           pnpm $filters --no-sort --workspace-concurrency=16 test
@@ -165,18 +165,18 @@ jobs:
           PIM_V2_REQUIRE_INFRA: "1"
           PIM_NATS_BIN: /usr/local/bin/nats-server
 
-  # The integration tests of @pim/v2-server, the longest package, four files at a time, each in a database copied from a template. They run when anything the server imports,
+  # The integration tests of @pim/server, the longest package, four files at a time, each in a database copied from a template. They run when anything the server imports,
   # spawns or serves is reached; a change to the web app alone does not reach them.
-  v2-server:
+  server:
     needs: changes
-    if: fromJSON(needs.changes.outputs.scope).jobs.v2-server
+    if: fromJSON(needs.changes.outputs.scope).jobs.server
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      - run: packages/v2-runtime/scripts/ensure-postgres.sh
-      - run: packages/v2-server/scripts/ensure-nats.sh
-      - run: pnpm test:packages:v2-server
+      - run: packages/runtime/scripts/ensure-postgres.sh
+      - run: packages/server/scripts/ensure-nats.sh
+      - run: pnpm test:packages:server
         env:
           PIM_V2_REQUIRE_INFRA: "1"
           PIM_NATS_BIN: /usr/local/bin/nats-server
@@ -194,7 +194,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          file: deploy/Dockerfile.v2
+          file: deploy/Dockerfile.server
           push: false
           cache-from: type=gha,scope=pim
           cache-to: type=gha,mode=max,scope=pim
@@ -246,7 +246,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
         with:
-          filter: "@pim/v2-ops..."
+          filter: "@pim/ops..."
       - run: scripts/langfuse-qualify.sh
 
   image-computer:
@@ -268,7 +268,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, v2-server, image-backend, image-web, registry, langfuse, image-computer]
+    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, image-backend, image-web, registry, langfuse, image-computer]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

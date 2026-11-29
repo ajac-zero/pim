@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// What an image is made of, so an image that was already built from the same inputs is reused rather than built again (docs/v2-operations.md, "What CI runs").
+// What an image is made of, so an image that was already built from the same inputs is reused rather than built again (docs/operations.md, "What CI runs").
 //
 // An image's identity is a hash of everything its Dockerfile can read: the Dockerfile, `.dockerignore`, `deploy/IMAGE_EPOCH` and every file the Dockerfile copies
 // from the build context (its `COPY` sources, minus what `.dockerignore` leaves out), each by its committed content. It names nothing else: not the commit, not the build

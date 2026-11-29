@@ -10,7 +10,7 @@ React, TanStack Router and Query, Tailwind, shadcn/ui.
 
 ## Develop
 
-Run Pim's preview (`node scripts/v2-dev/preview.mjs` at the repository's root, or `amp orb services ensure`), then, in another terminal:
+Run Pim's preview (`node scripts/dev/preview.mjs` at the repository's root, or `amp orb services ensure`), then, in another terminal:
 
 ```sh
 PIM_API_TOKEN=... pnpm dev:web

@@ -47,10 +47,10 @@ Pim is [pi](https://github.com/earendil-works/pi), the agent harness it runs on,
 
 Pim is one server application, from one container image, on PostgreSQL, NATS and any S3-compatible object store. Each person's space is their own rows in the database, kept apart by row-level security, so one stack serves everyone you invite.
 
-- **Docker Compose**, for a machine at home or a small server: `deploy/compose/init-env.sh https://pim.example.com` writes a `.env` with random secrets and keys, and `deploy/compose/pim.sh up -d --wait` starts the whole stack (Caddy with its own certificate, PostgreSQL, PgBouncer, NATS, SeaweedFS object storage, the migrator and Pim's roles). Updating, backing up and restoring are one command each. See [Running Pim](docs/v2-operations.md#compose-homelab).
-- **Kubernetes**, for more: Kustomize manifests with CloudNativePG, a Runner that scales and drains, and Prometheus alerts and a Grafana dashboard. See [Kubernetes](docs/v2-operations.md#kubernetes).
+- **Docker Compose**, for a machine at home or a small server: `deploy/compose/init-env.sh https://pim.example.com` writes a `.env` with random secrets and keys, and `deploy/compose/pim.sh up -d --wait` starts the whole stack (Caddy with its own certificate, PostgreSQL, PgBouncer, NATS, SeaweedFS object storage, the migrator and Pim's roles). Updating, backing up and restoring are one command each. See [Running Pim](docs/operations.md#compose-homelab).
+- **Kubernetes**, for more: Kustomize manifests with CloudNativePG, a Runner that scales and drains, and Prometheus alerts and a Grafana dashboard. See [Kubernetes](docs/operations.md#kubernetes).
 
-To try it on your machine first, `node scripts/v2-dev/preview.mjs` (after `pnpm install`) starts a Pim at `http://localhost:8787` with a stand-in model and a passkey-free sign-in, on a private PostgreSQL, NATS and S3 server, with no Docker and no account anywhere.
+To try it on your machine first, `node scripts/dev/preview.mjs` (after `pnpm install`) starts a Pim at `http://localhost:8787` with a stand-in model and a passkey-free sign-in, on a private PostgreSQL, NATS and S3 server, with no Docker and no account anywhere.
 
 ## Models
 
@@ -64,7 +64,7 @@ Each person picks the model for their chats, from those the Pim offers:
 ## Learn more
 
 - [How Pim works](docs/reference.md): the setup, the API, memory, models, connectors, agents and sharing
-- [Running Pim](docs/v2-operations.md): install, update, back up, observe
+- [Running Pim](docs/operations.md): install, update, back up, observe
 - [Running a Pim for several people](docs/instance.md)
 - [Apps](docs/apps.md) and [what Pim is built from](docs/extensions.md)
 

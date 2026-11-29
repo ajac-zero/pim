@@ -1,5 +1,5 @@
 /**
- * The client of Pim's Live service, speaking the canonical frames and cursors of `@pim/v2-contracts`
+ * The client of Pim's Live service, speaking the canonical frames and cursors of `@pim/contracts`
  * (`live-seam`): a cursor per followed topic over one WebSocket, with HTTP snapshots underneath, so what is on
  * screen never waits on the socket.
  *

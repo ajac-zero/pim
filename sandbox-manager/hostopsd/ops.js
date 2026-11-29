@@ -235,7 +235,7 @@ export function createOps(cfg, { state, save, log = () => {} }) {
 		const co = await git(['checkout', '--detach', '--quiet', sha], t.git)
 		if (co.code !== 0) return { ok: false, step: 'checkout', error: failText(`git checkout ${short(sha)}`, co) }
 		// The image says which commit it is (shown in Settings → Deployment); a source build has no release version.
-		const build = await run('docker', ['build', '-f', 'deploy/Dockerfile.v2', '--build-arg', `PIM_REVISION=${sha}`, '-t', image, '.'], { cwd: checkout, env: baseEnv, timeoutMs: t.up })
+		const build = await run('docker', ['build', '-f', 'deploy/Dockerfile.server', '--build-arg', `PIM_REVISION=${sha}`, '-t', image, '.'], { cwd: checkout, env: baseEnv, timeoutMs: t.up })
 		if (build.code !== 0) return { ok: false, step: 'build', error: failText('docker build', build) }
 		const web = await run('docker', ['build', '-f', 'deploy/Dockerfile.web', '--build-arg', `PIM_REVISION=${sha}`, '-t', webImage, '.'], { cwd: checkout, env: baseEnv, timeoutMs: t.up })
 		if (web.code !== 0) return { ok: false, step: 'build', error: failText('docker build (web app)', web) }

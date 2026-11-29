@@ -66,6 +66,6 @@ The deployment factory registers Amp HTTP; tests can inject another client. A th
 
 ## Verification
 
-`packages/coding/test/orb-amp-http.test.ts` is a contract test against recorded fixtures (`packages/coding/test/support/amp-internal/*.json`, written from the verified shapes, tokens redacted): exact URLs, headers and bodies, state mapping, defensive transcript mapping, error cases and token redaction. It also runs the conformance suite (`stopHalts: false`, since archiving may not halt a run). `packages/v2-forge/test/amp.test.ts` covers slot-free placement, polling, eviction, the shared Connect credential and auth rejection.
+`packages/coding/test/orb-amp-http.test.ts` is a contract test against recorded fixtures (`packages/coding/test/support/amp-internal/*.json`, written from the verified shapes, tokens redacted): exact URLs, headers and bodies, state mapping, defensive transcript mapping, error cases and token redaction. It also runs the conformance suite (`stopHalts: false`, since archiving may not halt a run). `packages/forge/test/amp.test.ts` covers slot-free placement, polling, eviction, the shared Connect credential and auth rejection.
 
 The fixtures are not recordings of live traffic; whether archiving halts a running agent, and the full set of `lastKnownAgentState` values, are unverified.

@@ -2,7 +2,7 @@
 
 A coding thread's workspace starts from one image (Node, pnpm, Yarn, git, build tools and the coding CLIs). Most repositories need more: a Go repository needs Go to run `go vet` and its tests. Before a thread's first turn, Pim reads the repository's checkout, installs the toolchains and dependencies it pins, and tells the coding agent which commands check its work. This is always on: there is no flag, setting or variable. It happens inside the thread's own workspace, so nothing is built on the host, and it is part of the thread's environment ([reference.md](reference.md#workspaces-for-coding-threads)), so its result is kept in the person's snapshot and the next thread starts from it.
 
-The code is [`packages/coding/src/repo-environment.ts`](../packages/coding/src/repo-environment.ts) (detection, the steps, and what the agent is told) and `prepareEnvironment` in [`packages/v2-forge/src/environment.ts`](../packages/v2-forge/src/environment.ts) (running the steps, the snapshot and the status).
+The code is [`packages/coding/src/repo-environment.ts`](../packages/coding/src/repo-environment.ts) (detection, the steps, and what the agent is told) and `prepareEnvironment` in [`packages/forge/src/environment.ts`](../packages/forge/src/environment.ts) (running the steps, the snapshot and the status).
 
 ## What is read
 

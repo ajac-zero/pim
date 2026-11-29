@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Which parts of Pim a change reaches, so CI, the image builds and the smoke test run only what it can affect (docs/v2-operations.md, "What CI runs").
+// Which parts of Pim a change reaches, so CI, the image builds and the smoke test run only what it can affect (docs/operations.md, "What CI runs").
 //
 // The unit is a component: each workspace package under packages/, and each top-level directory that holds code (web, web-host, computer, displayd, sandbox-manager,
 // workspace-agentd, deploy, scripts, docs, config). The graph between them is read from the code, not written down: `workspace:` dependencies in package.json, and every
@@ -35,7 +35,7 @@ const PROSE = [/^README\.md$/, /^LICENSE$/, /^AGENTS\.md$/, /^docs\/.+/, /\.md$/
  */
 export const DECLARED_INPUTS = {
 	// The deployment checks read the Compose and Kubernetes files, the Caddyfile and the Dockerfiles (all of deploy/), and the development preview; the Langfuse checks run the smoke script.
-	"packages/v2-ops": ["deploy", "scripts/v2-dev/preview.mjs", "scripts/langfuse-smoke.mjs", "scripts/langfuse-qualify.sh"],
+	"packages/ops": ["deploy", "scripts/dev/preview.mjs", "scripts/langfuse-smoke.mjs", "scripts/langfuse-qualify.sh"],
 };
 
 const SOURCE = /\.(?:[cm]?[jt]sx?)$/;
@@ -148,7 +148,7 @@ export function reach(graph, files) {
 }
 
 /** The Dockerfiles, and the images each builds. */
-export const IMAGES = { backend: "deploy/Dockerfile.v2", web: "deploy/Dockerfile.web", computer: "deploy/Dockerfile.computer" };
+export const IMAGES = { backend: "deploy/Dockerfile.server", web: "deploy/Dockerfile.web", computer: "deploy/Dockerfile.computer" };
 
 /** The paths a Dockerfile copies into its image (not from another stage), relative to the repository: what its build can read. */
 export function copySources(dockerfile, root = ROOT) {
@@ -181,7 +181,7 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 		const proseOnly = !full && changed.every((f) => PROSE.some((p) => p.test(f)) || IGNORED_TOP_LEVEL.includes(f.split("/")[0]));
 		const checks = {
 			typecheck: { root: full || has("computer") || direct("scripts"), packages: full ? graph.components.filter((c) => c.startsWith("packages/")).map((c) => c.slice(9)) : packages, web: has("web") },
-			packages: { rest: packages.filter((p) => p !== "v2-server"), v2Server: packages.includes("v2-server") },
+			packages: { rest: packages.filter((p) => p !== "server"), v2Server: packages.includes("server") },
 			daemons: ["displayd", "sandbox-manager", "workspace-agentd", "web-host"].filter((d) => has(d)),
 		};
 		return {
@@ -199,13 +199,13 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 				node: has("computer") || !proseOnly || reached.has("scripts"),
 				desktop: has("computer") || has("displayd"),
 				packages: checks.packages.rest.length > 0,
-				"v2-server": checks.packages.v2Server,
+				"server": checks.packages.v2Server,
 				"image-backend": images.backend,
 				"image-web": images.web,
 				"image-computer": images.computer,
 				// The registry adapter and the promotions against a real buildx and registry.
 				// The self-hosted Langfuse recipe against real Docker: what it renders, pins and starts, and the exporter that feeds it. Not on every full run: the images are heavy.
-				langfuse: changed.some((f) => inside(f, "deploy/langfuse") || inside(f, "deploy/compose") || inside(f, "packages/v2-ops/src/observability") || f === "packages/v2-server/src/telemetry.ts" || f === "scripts/langfuse-smoke.mjs" || f === "scripts/langfuse-qualify.sh"),
+				langfuse: changed.some((f) => inside(f, "deploy/langfuse") || inside(f, "deploy/compose") || inside(f, "packages/ops/src/observability") || f === "packages/server/src/telemetry.ts" || f === "scripts/langfuse-smoke.mjs" || f === "scripts/langfuse-qualify.sh"),
 				registry: full || changed.some((f) => /^scripts\/(registry|edge-|release-|ci-status|fake-docker)/.test(f)),
 			},
 			// What each job runs. Biome covers the web app only; the root's TypeScript project is the computer's and the scripts'.
@@ -217,7 +217,7 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 			desktop: has("computer") || has("displayd"),
 			images,
 			// The smoke test boots the whole stack from the two images and the Compose files.
-			smoke: full || images.backend || images.web || changed.some((f) => inside(f, "deploy/compose") || inside(f, "scripts/v2-compose") || inside(f, "scripts/v2-backup")),
+			smoke: full || images.backend || images.web || changed.some((f) => inside(f, "deploy/compose") || inside(f, "scripts/compose") || inside(f, "scripts/backup")),
 		};
 	};
 	const everything = (reason) => {

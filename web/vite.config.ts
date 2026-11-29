@@ -6,7 +6,7 @@ import viteReact from "@vitejs/plugin-react";
 import { defineConfig, loadEnv } from "vite";
 
 /**
- * In development, `/api` goes to a running Pim (the preview, `node scripts/v2-dev/preview.mjs`)
+ * In development, `/api` goes to a running Pim (the preview, `node scripts/dev/preview.mjs`)
  * with an API token you made in Settings, so you're
  * signed in as yourself without a passkey:
  *

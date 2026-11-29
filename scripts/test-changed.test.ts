@@ -32,7 +32,7 @@ describe("selecting which tests a change reaches", () => {
 		for (const file of ["packages/ui-lang/src/parse.ts", "packages/shared/src/transcript.ts", "packages/shared/src/themes.ts", "packages/shared/src/locales.ts"]) {
 			expect(selectRuns([file])).toMatchObject({ full: false, root: true, web: true, daemons: false });
 		}
-		for (const file of ["computer/pim-computer.ts", "packages/coding/src/tools/index.ts", "packages/triggers/src/spec.ts", "packages/v2-server/src/main.ts"]) {
+		for (const file of ["computer/pim-computer.ts", "packages/coding/src/tools/index.ts", "packages/triggers/src/spec.ts", "packages/server/src/main.ts"]) {
 			expect(selectRuns([file])).toMatchObject({ full: false, root: true, web: false, daemons: false });
 		}
 	});
@@ -40,7 +40,7 @@ describe("selecting which tests a change reaches", () => {
 	it("runs each package's own tests for a change in it, and every package's for one in @pim/shared, which they depend on", () => {
 		expect(selectRuns(["packages/ui-lang/src/parse.ts"])).toEqual({ full: false, root: true, web: true, daemons: false, packages: ["ui-lang"] });
 		expect(selectRuns(["packages/coding/src/pools.ts", "packages/triggers/src/time.ts"])).toMatchObject({ packages: ["coding", "triggers"] });
-		expect(selectRuns(["packages/shared/src/http.ts"])).toMatchObject({ packages: ["coding", "shared", "triggers", "ui-lang", "v2-app", "v2-contracts", "v2-forge", "v2-live", "v2-ops", "v2-runtime", "v2-server"] });
+		expect(selectRuns(["packages/shared/src/http.ts"])).toMatchObject({ packages: ["app", "coding", "contracts", "forge", "live", "ops", "runtime", "server", "shared", "triggers", "ui-lang"] });
 	});
 
 	it("keeps a package's own tests out of the root project, but not the support modules other tests import", () => {

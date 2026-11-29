@@ -102,7 +102,7 @@ fi
 # Migrations cannot be undone, so the data is saved before anything changes. The stack must be running for the backup to read it.
 backups="$(env_get PIM_BACKUP_DIR)"; backups="${backups:-$PWD/backups}"
 echo "Backing up to $backups" >&2
-if ! ../../scripts/v2-backup/compose-backup.sh "$backups" >&2; then echo "backup failed; nothing was changed" >&2; say failed; exit 1; fi
+if ! ../../scripts/backup/compose-backup.sh "$backups" >&2; then echo "backup failed; nothing was changed" >&2; say failed; exit 1; fi
 # Update backups older than PIM_BACKUP_KEEP_DAYS (14 by default; 0 keeps them all) go once a new one has been taken. Only directories named
 # like a backup's stamp are touched, and the newest one is always kept.
 keep="$(env_get PIM_BACKUP_KEEP_DAYS)"; keep="${keep:-14}"

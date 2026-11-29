@@ -5,13 +5,13 @@
 #   docker compose up -d --scale runner=3       # more Runners; partitions are leased between them
 #   docker compose --profile canvas up -d       # shared-notes canvas server (/api/notes/live)
 #   docker compose --profile computer up -d     # personal-computer relay and TURN (relay, coturn)
-#   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/v2-operations.md "A computer on the same machine")
+#   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/operations.md "A computer on the same machine")
 #   docker compose --profile coding up -d       # sandbox manager, egress proxy and workspace image for coding
 #   docker compose --profile observability up -d  # Prometheus (with the alert rules) and Grafana (with the Pim dashboard) on 127.0.0.1:3000
 #
 # The core stack runs with every optional profile off: chat, agents, memory, apps and sharing work without a computer or a coding backend.
 # The Pim image is one image that runs one role per container, chosen by PIM_ROLE (migrator, gate, live, runner, forge, maintenance, canvas, relay).
-# Every role serves GET /healthz on PIM_HTTP_PORT and exits non-zero when it cannot start; see docs/v2-operations.md for the role contract.
+# Every role serves GET /healthz on PIM_HTTP_PORT and exits non-zero when it cannot start; see docs/operations.md for the role contract.
 
 name: pim
 
@@ -28,10 +28,10 @@ x-pim: &pim
     PIM_PUBLIC_URL: ${PIM_PUBLIC_URL:?set PIM_PUBLIC_URL in .env}
     PIM_CONTENT_ORIGIN: ${PIM_CONTENT_ORIGIN:-}
     PIM_APPS_ORIGIN: ${PIM_APPS_ORIGIN:-}
-    # Each role connects as its own login (a member of @pim/v2-contracts' pim_gate, pim_runtime, pim_live, pim_forge or pim_maintenance role), set per service below.
+    # Each role connects as its own login (a member of @pim/contracts' pim_gate, pim_runtime, pim_live, pim_forge or pim_maintenance role), set per service below.
     # Application traffic goes through PgBouncer in transaction mode; only the migrator and maintenance connect to PostgreSQL directly.
     PIM_NATS_URL: nats://nats:4222
-    # loadProcessConfig (@pim/v2-contracts) reads the first three; the credentials are read by the object store adapter.
+    # loadProcessConfig (@pim/contracts) reads the first three; the credentials are read by the object store adapter.
     PIM_S3_ENDPOINT: http://seaweedfs:8333
     PIM_S3_BUCKET: ${PIM_S3_BUCKET:-pim-objects}
     PIM_S3_REGION: us-east-1
@@ -40,7 +40,7 @@ x-pim: &pim
     # Envelope-encryption key ring: PIM_KEK_<id> is a base64 32-byte key, PIM_KEK_CURRENT names the one that wraps new keys.
     PIM_KEK_CURRENT: ${PIM_KEK_CURRENT:-k1}
     PIM_KEK_k1: ${PIM_KEK_K1:?}
-    # Optional traces of what agents do (docs/v2-operations.md, "Traces and Langfuse"): the Runner sends pi's spans to this OTLP/HTTP endpoint, with these headers (a secret). Empty sends nothing and starts nothing.
+    # Optional traces of what agents do (docs/operations.md, "Traces and Langfuse"): the Runner sends pi's spans to this OTLP/HTTP endpoint, with these headers (a secret). Empty sends nothing and starts nothing.
     OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
     OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
@@ -173,7 +173,7 @@ services:
     command: ["migrate"]
     environment:
       <<: *pim-env
-      # No PIM_ROLE: the migrator is the one-shot SQL runner (foundation 0001, then each workstream's band), not a process role of @pim/v2-contracts.
+      # No PIM_ROLE: the migrator is the one-shot SQL runner (foundation 0001, then each workstream's band), not a process role of @pim/contracts.
       # The migrator owns the schema, so it connects to PostgreSQL directly (advisory locks and DDL do not belong in transaction pooling).
       PIM_DATABASE_URL: postgres://pim_migrator:${PIM_MIGRATOR_DB_PASSWORD:?}@postgres:5432/pim
     depends_on:
@@ -194,7 +194,7 @@ services:
 
   # The web app, on its own (deploy/Dockerfile.web, web-host/): it serves the interface and nothing else, and has no database, secret or backend dependency, so it starts, restarts and is
   # replaced without any role noticing, and the other way round. Caddy sends it every path the backend does not own. On starting it publishes the build its image carries into the
-  # pim-web volume and keeps the files of earlier releases there for pages still open on them (docs/v2-operations.md, "The web app is its own component").
+  # pim-web volume and keeps the files of earlier releases there for pages still open on them (docs/operations.md, "The web app is its own component").
   web:
     image: ${PIM_WEB_IMAGE:-ghcr.io/ajac-zero/pim-web:stable}
     restart: unless-stopped

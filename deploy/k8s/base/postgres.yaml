@@ -39,7 +39,7 @@ spec:
       owner: pim_migrator
       secret: { name: pim-pg-roles }
   managed:
-    # The five process roles of @pim/v2-contracts (0001_foundation.sql would create any that are missing; creating them here first keeps the logins' membership declarative),
+    # The five process roles of @pim/contracts (0001_foundation.sql would create any that are missing; creating them here first keeps the logins' membership declarative),
     # then one login per process kind that is a member of its role. No role is superuser or BYPASSRLS.
     roles:
       - { name: pim_gate, ensure: present, login: false, superuser: false, bypassrls: false, createdb: false, createrole: false }

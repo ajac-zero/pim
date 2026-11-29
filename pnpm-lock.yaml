@@ -127,6 +127,64 @@ importers:
         specifier: ^4.1.11
         version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
 
+  packages/app:
+    dependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3.1169.0
+        version: 3.1169.0
+      '@aws-sdk/s3-request-presigner':
+        specifier: ^3.1169.0
+        version: 3.1169.0
+      '@pim/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@pim/triggers':
+        specifier: workspace:*
+        version: link:../triggers
+      lib0:
+        specifier: ^0.2.119
+        version: 0.2.119
+      pg:
+        specifier: ^8.13.0
+        version: 8.23.1
+      sucrase:
+        specifier: ^3.35.1
+        version: 3.35.1
+      ws:
+        specifier: ^8.18.0
+        version: 8.22.0
+      y-protocols:
+        specifier: ^1.0.7
+        version: 1.0.7(yjs@13.6.33)
+      yjs:
+        specifier: ^13.6.33
+        version: 13.6.33
+      zod:
+        specifier: ^4.4.3
+        version: 4.6.5
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.1
+        version: 24.19.1
+      '@types/pg':
+        specifier: ^8.11.10
+        version: 8.23.1
+      '@types/ws':
+        specifier: ^8.5.13
+        version: 8.18.2
+      embedded-postgres:
+        specifier: ^18.0.0-beta.1
+        version: 18.0.0-beta.15
+      s3rver:
+        specifier: ^3.7.1
+        version: 3.7.1(supports-color@10.2.2)
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
   packages/coding:
     dependencies:
       '@earendil-works/chord':
@@ -154,6 +212,270 @@ importers:
       vitest:
         specifier: ^4.1.11
         version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/contracts:
+    dependencies:
+      zod:
+        specifier: ^4.4.3
+        version: 4.6.5
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.1
+        version: 24.19.1
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/forge:
+    dependencies:
+      '@earendil-works/chord':
+        specifier: 1.5.2
+        version: 1.5.2(esbuild@0.28.2)(react@19.3.0)(ws@8.22.0)
+      '@earendil-works/pi-ai':
+        specifier: 1.5.2
+        version: 1.5.2(patch_hash=dde78eb4a2bd36118613de114e4c8358aa2aabd9028a93685b9d0cebe84d940b)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
+      '@earendil-works/pi-durable':
+        specifier: 1.5.2
+        version: 1.5.2(patch_hash=92a785e31ed9aa523d59803218ea6087b8a871cc9f90e74887b5b02bbf44cb70)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(esbuild@0.28.2)(react@19.3.0)(supports-color@10.2.2)(undici@7.29.1)(zod@4.6.5)
+      '@pim/coding':
+        specifier: workspace:*
+        version: link:../coding
+      '@pim/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@pim/shared':
+        specifier: workspace:*
+        version: link:../shared
+      pg:
+        specifier: ^8.13.0
+        version: 8.23.1
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.1
+        version: 24.19.1
+      '@types/pg':
+        specifier: ^8.11.10
+        version: 8.23.1
+      embedded-postgres:
+        specifier: 18.6.0-beta.19
+        version: 18.6.0-beta.19
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/live:
+    dependencies:
+      '@earendil-works/pi-ai':
+        specifier: 1.5.2
+        version: 1.5.2(patch_hash=dde78eb4a2bd36118613de114e4c8358aa2aabd9028a93685b9d0cebe84d940b)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
+      '@earendil-works/pi-durable':
+        specifier: 1.5.2
+        version: 1.5.2(patch_hash=92a785e31ed9aa523d59803218ea6087b8a871cc9f90e74887b5b02bbf44cb70)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(esbuild@0.28.2)(react@19.3.0)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
+      '@nats-io/transport-node':
+        specifier: ^3.0.0
+        version: 3.4.0
+      '@pim/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@pim/shared':
+        specifier: workspace:*
+        version: link:../shared
+      pg:
+        specifier: ^8.13.1
+        version: 8.23.1
+      ws:
+        specifier: ^8.22.0
+        version: 8.22.0
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.1
+        version: 24.19.1
+      '@types/pg':
+        specifier: ^8.11.10
+        version: 8.23.1
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.2
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/ops:
+    dependencies:
+      '@earendil-works/pi-telemetry':
+        specifier: 1.5.2
+        version: 1.5.2
+      '@opentelemetry/api':
+        specifier: 1.9.1
+        version: 1.9.1
+      '@opentelemetry/core':
+        specifier: 2.12.0
+        version: 2.12.0(@opentelemetry/api@1.9.1)
+      '@opentelemetry/otlp-transformer':
+        specifier: 0.223.0
+        version: 0.223.0(@opentelemetry/api@1.9.1)
+      '@opentelemetry/resources':
+        specifier: 2.12.0
+        version: 2.12.0(@opentelemetry/api@1.9.1)
+      '@opentelemetry/sdk-trace':
+        specifier: 2.12.0
+        version: 2.12.0(@opentelemetry/api@1.9.1)
+      '@pim/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      nats:
+        specifier: 2.29.3
+        version: 2.29.3
+      pg:
+        specifier: ^8.13.0
+        version: 8.23.1
+      ws:
+        specifier: ^8.18.0
+        version: 8.22.0
+      yaml:
+        specifier: ^2.6.0
+        version: 2.9.1
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.1
+        version: 24.19.1
+      '@types/pg':
+        specifier: ^8.11.0
+        version: 8.23.1
+      '@types/ws':
+        specifier: ^8.5.0
+        version: 8.18.2
+      embedded-postgres:
+        specifier: 17.11.0-beta.19
+        version: 17.11.0-beta.19
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/runtime:
+    dependencies:
+      '@earendil-works/chord':
+        specifier: 1.5.2
+        version: 1.5.2(esbuild@0.28.2)(react@19.3.0)(ws@8.22.0)
+      '@earendil-works/pi-ai':
+        specifier: 1.5.2
+        version: 1.5.2(patch_hash=dde78eb4a2bd36118613de114e4c8358aa2aabd9028a93685b9d0cebe84d940b)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
+      '@earendil-works/pi-durable':
+        specifier: 1.5.2
+        version: 1.5.2(patch_hash=92a785e31ed9aa523d59803218ea6087b8a871cc9f90e74887b5b02bbf44cb70)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(esbuild@0.28.2)(react@19.3.0)(supports-color@10.2.2)(undici@7.29.1)(zod@4.6.5)
+      '@pim/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      pg:
+        specifier: ^8.16.3
+        version: 8.23.1
+      typebox:
+        specifier: 1.3.27
+        version: 1.3.27
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.1
+        version: 24.19.1
+      '@types/pg':
+        specifier: ^8.15.5
+        version: 8.23.1
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/server:
+    dependencies:
+      '@cloudflare/puppeteer':
+        specifier: 1.4.0
+        version: 1.4.0(supports-color@10.2.2)
+      '@earendil-works/chord':
+        specifier: 1.5.2
+        version: 1.5.2(esbuild@0.28.2)(react@19.3.0)(ws@8.22.0)
+      '@earendil-works/pi-ai':
+        specifier: 1.5.2
+        version: 1.5.2(patch_hash=dde78eb4a2bd36118613de114e4c8358aa2aabd9028a93685b9d0cebe84d940b)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
+      '@earendil-works/pi-durable':
+        specifier: 1.5.2
+        version: 1.5.2(patch_hash=92a785e31ed9aa523d59803218ea6087b8a871cc9f90e74887b5b02bbf44cb70)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(esbuild@0.28.2)(react@19.3.0)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
+      '@earendil-works/pi-telemetry':
+        specifier: 1.5.2
+        version: 1.5.2
+      '@pim/app':
+        specifier: workspace:*
+        version: link:../app
+      '@pim/coding':
+        specifier: workspace:*
+        version: link:../coding
+      '@pim/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@pim/forge':
+        specifier: workspace:*
+        version: link:../forge
+      '@pim/live':
+        specifier: workspace:*
+        version: link:../live
+      '@pim/ops':
+        specifier: workspace:*
+        version: link:../ops
+      '@pim/runtime':
+        specifier: workspace:*
+        version: link:../runtime
+      '@pim/shared':
+        specifier: workspace:*
+        version: link:../shared
+      '@pim/ui-lang':
+        specifier: workspace:*
+        version: link:../ui-lang
+      pg:
+        specifier: ^8.16.3
+        version: 8.23.1
+      sharp:
+        specifier: 0.35.4
+        version: 0.35.4(@types/node@24.19.1)
+      tsx:
+        specifier: ^4.23.15
+        version: 4.23.15
+      typebox:
+        specifier: 1.3.27
+        version: 1.3.27
+    devDependencies:
+      '@types/node':
+        specifier: ^24.19.1
+        version: 24.19.1
+      '@types/pg':
+        specifier: ^8.15.5
+        version: 8.23.1
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.2
+      s3rver:
+        specifier: ^3.7.1
+        version: 3.7.1(supports-color@10.2.2)
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+      ws:
+        specifier: ^8.22.0
+        version: 8.22.0
 
   packages/shared:
     dependencies:
@@ -201,328 +523,6 @@ importers:
       vitest:
         specifier: ^4.1.11
         version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-
-  packages/v2-app:
-    dependencies:
-      '@aws-sdk/client-s3':
-        specifier: ^3.1169.0
-        version: 3.1169.0
-      '@aws-sdk/s3-request-presigner':
-        specifier: ^3.1169.0
-        version: 3.1169.0
-      '@pim/triggers':
-        specifier: workspace:*
-        version: link:../triggers
-      '@pim/v2-contracts':
-        specifier: workspace:*
-        version: link:../v2-contracts
-      lib0:
-        specifier: ^0.2.119
-        version: 0.2.119
-      pg:
-        specifier: ^8.13.0
-        version: 8.23.1
-      sucrase:
-        specifier: ^3.35.1
-        version: 3.35.1
-      ws:
-        specifier: ^8.18.0
-        version: 8.22.0
-      y-protocols:
-        specifier: ^1.0.7
-        version: 1.0.7(yjs@13.6.33)
-      yjs:
-        specifier: ^13.6.33
-        version: 13.6.33
-      zod:
-        specifier: ^4.4.3
-        version: 4.6.5
-    devDependencies:
-      '@types/node':
-        specifier: ^24.19.1
-        version: 24.19.1
-      '@types/pg':
-        specifier: ^8.11.10
-        version: 8.23.1
-      '@types/ws':
-        specifier: ^8.5.13
-        version: 8.18.2
-      embedded-postgres:
-        specifier: ^18.0.0-beta.1
-        version: 18.0.0-beta.15
-      s3rver:
-        specifier: ^3.7.1
-        version: 3.7.1(supports-color@10.2.2)
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: ^4.1.11
-        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-
-  packages/v2-contracts:
-    dependencies:
-      zod:
-        specifier: ^4.4.3
-        version: 4.6.5
-    devDependencies:
-      '@types/node':
-        specifier: ^24.19.1
-        version: 24.19.1
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: ^4.1.11
-        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-
-  packages/v2-forge:
-    dependencies:
-      '@earendil-works/chord':
-        specifier: 1.5.2
-        version: 1.5.2(esbuild@0.28.2)(react@19.3.0)(ws@8.22.0)
-      '@earendil-works/pi-ai':
-        specifier: 1.5.2
-        version: 1.5.2(patch_hash=dde78eb4a2bd36118613de114e4c8358aa2aabd9028a93685b9d0cebe84d940b)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
-      '@earendil-works/pi-durable':
-        specifier: 1.5.2
-        version: 1.5.2(patch_hash=92a785e31ed9aa523d59803218ea6087b8a871cc9f90e74887b5b02bbf44cb70)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(esbuild@0.28.2)(react@19.3.0)(supports-color@10.2.2)(undici@7.29.1)(zod@4.6.5)
-      '@pim/coding':
-        specifier: workspace:*
-        version: link:../coding
-      '@pim/shared':
-        specifier: workspace:*
-        version: link:../shared
-      '@pim/v2-contracts':
-        specifier: workspace:*
-        version: link:../v2-contracts
-      pg:
-        specifier: ^8.13.0
-        version: 8.23.1
-    devDependencies:
-      '@types/node':
-        specifier: ^24.19.1
-        version: 24.19.1
-      '@types/pg':
-        specifier: ^8.11.10
-        version: 8.23.1
-      embedded-postgres:
-        specifier: 18.6.0-beta.19
-        version: 18.6.0-beta.19
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: ^4.1.11
-        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-
-  packages/v2-live:
-    dependencies:
-      '@earendil-works/pi-ai':
-        specifier: 1.5.2
-        version: 1.5.2(patch_hash=dde78eb4a2bd36118613de114e4c8358aa2aabd9028a93685b9d0cebe84d940b)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
-      '@earendil-works/pi-durable':
-        specifier: 1.5.2
-        version: 1.5.2(patch_hash=92a785e31ed9aa523d59803218ea6087b8a871cc9f90e74887b5b02bbf44cb70)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(esbuild@0.28.2)(react@19.3.0)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
-      '@nats-io/transport-node':
-        specifier: ^3.0.0
-        version: 3.4.0
-      '@pim/shared':
-        specifier: workspace:*
-        version: link:../shared
-      '@pim/v2-contracts':
-        specifier: workspace:*
-        version: link:../v2-contracts
-      pg:
-        specifier: ^8.13.1
-        version: 8.23.1
-      ws:
-        specifier: ^8.22.0
-        version: 8.22.0
-    devDependencies:
-      '@types/node':
-        specifier: ^24.19.1
-        version: 24.19.1
-      '@types/pg':
-        specifier: ^8.11.10
-        version: 8.23.1
-      '@types/ws':
-        specifier: ^8.18.1
-        version: 8.18.2
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: ^4.1.11
-        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-
-  packages/v2-ops:
-    dependencies:
-      '@earendil-works/pi-telemetry':
-        specifier: 1.5.2
-        version: 1.5.2
-      '@opentelemetry/api':
-        specifier: 1.9.1
-        version: 1.9.1
-      '@opentelemetry/core':
-        specifier: 2.12.0
-        version: 2.12.0(@opentelemetry/api@1.9.1)
-      '@opentelemetry/otlp-transformer':
-        specifier: 0.223.0
-        version: 0.223.0(@opentelemetry/api@1.9.1)
-      '@opentelemetry/resources':
-        specifier: 2.12.0
-        version: 2.12.0(@opentelemetry/api@1.9.1)
-      '@opentelemetry/sdk-trace':
-        specifier: 2.12.0
-        version: 2.12.0(@opentelemetry/api@1.9.1)
-      '@pim/v2-contracts':
-        specifier: workspace:*
-        version: link:../v2-contracts
-      nats:
-        specifier: 2.29.3
-        version: 2.29.3
-      pg:
-        specifier: ^8.13.0
-        version: 8.23.1
-      ws:
-        specifier: ^8.18.0
-        version: 8.22.0
-      yaml:
-        specifier: ^2.6.0
-        version: 2.9.1
-    devDependencies:
-      '@types/node':
-        specifier: ^24.19.1
-        version: 24.19.1
-      '@types/pg':
-        specifier: ^8.11.0
-        version: 8.23.1
-      '@types/ws':
-        specifier: ^8.5.0
-        version: 8.18.2
-      embedded-postgres:
-        specifier: 17.11.0-beta.19
-        version: 17.11.0-beta.19
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: ^4.1.11
-        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-
-  packages/v2-runtime:
-    dependencies:
-      '@earendil-works/chord':
-        specifier: 1.5.2
-        version: 1.5.2(esbuild@0.28.2)(react@19.3.0)(ws@8.22.0)
-      '@earendil-works/pi-ai':
-        specifier: 1.5.2
-        version: 1.5.2(patch_hash=dde78eb4a2bd36118613de114e4c8358aa2aabd9028a93685b9d0cebe84d940b)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
-      '@earendil-works/pi-durable':
-        specifier: 1.5.2
-        version: 1.5.2(patch_hash=92a785e31ed9aa523d59803218ea6087b8a871cc9f90e74887b5b02bbf44cb70)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(esbuild@0.28.2)(react@19.3.0)(supports-color@10.2.2)(undici@7.29.1)(zod@4.6.5)
-      '@pim/v2-contracts':
-        specifier: workspace:*
-        version: link:../v2-contracts
-      pg:
-        specifier: ^8.16.3
-        version: 8.23.1
-      typebox:
-        specifier: 1.3.27
-        version: 1.3.27
-    devDependencies:
-      '@types/node':
-        specifier: ^24.19.1
-        version: 24.19.1
-      '@types/pg':
-        specifier: ^8.15.5
-        version: 8.23.1
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: ^4.1.11
-        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-
-  packages/v2-server:
-    dependencies:
-      '@cloudflare/puppeteer':
-        specifier: 1.4.0
-        version: 1.4.0(supports-color@10.2.2)
-      '@earendil-works/chord':
-        specifier: 1.5.2
-        version: 1.5.2(esbuild@0.28.2)(react@19.3.0)(ws@8.22.0)
-      '@earendil-works/pi-ai':
-        specifier: 1.5.2
-        version: 1.5.2(patch_hash=dde78eb4a2bd36118613de114e4c8358aa2aabd9028a93685b9d0cebe84d940b)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
-      '@earendil-works/pi-durable':
-        specifier: 1.5.2
-        version: 1.5.2(patch_hash=92a785e31ed9aa523d59803218ea6087b8a871cc9f90e74887b5b02bbf44cb70)(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(esbuild@0.28.2)(react@19.3.0)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
-      '@earendil-works/pi-telemetry':
-        specifier: 1.5.2
-        version: 1.5.2
-      '@pim/coding':
-        specifier: workspace:*
-        version: link:../coding
-      '@pim/shared':
-        specifier: workspace:*
-        version: link:../shared
-      '@pim/ui-lang':
-        specifier: workspace:*
-        version: link:../ui-lang
-      '@pim/v2-app':
-        specifier: workspace:*
-        version: link:../v2-app
-      '@pim/v2-contracts':
-        specifier: workspace:*
-        version: link:../v2-contracts
-      '@pim/v2-forge':
-        specifier: workspace:*
-        version: link:../v2-forge
-      '@pim/v2-live':
-        specifier: workspace:*
-        version: link:../v2-live
-      '@pim/v2-ops':
-        specifier: workspace:*
-        version: link:../v2-ops
-      '@pim/v2-runtime':
-        specifier: workspace:*
-        version: link:../v2-runtime
-      pg:
-        specifier: ^8.16.3
-        version: 8.23.1
-      sharp:
-        specifier: 0.35.4
-        version: 0.35.4(@types/node@24.19.1)
-      tsx:
-        specifier: ^4.23.15
-        version: 4.23.15
-      typebox:
-        specifier: 1.3.27
-        version: 1.3.27
-    devDependencies:
-      '@types/node':
-        specifier: ^24.19.1
-        version: 24.19.1
-      '@types/pg':
-        specifier: ^8.15.5
-        version: 8.23.1
-      '@types/ws':
-        specifier: ^8.18.1
-        version: 8.18.2
-      s3rver:
-        specifier: ^3.7.1
-        version: 3.7.1(supports-color@10.2.2)
-      typescript:
-        specifier: ^7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: ^4.1.11
-        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.1)(happy-dom@21.0.4)(vite@8.3.3(@types/node@24.19.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-      ws:
-        specifier: ^8.22.0
-        version: 8.22.0
 
   web:
     dependencies:
@@ -2774,10 +2774,6 @@ packages:
   '@silvia-odwyer/photon@0.3.3':
     resolution: {integrity: sha512-8BhUjEch4slwRe8uXnaA4vcA5uiiOTT90UMsxulOj2gN98X1p0q9Z4Ysk4DkD05uNgbR9XoSqtZ37w+33w4QKQ==}
 
-  '@smithy/core@3.35.1':
-    resolution: {integrity: sha512-i4YPS4B6ts7bjn7UwLnGjiZdprOvHvgGobFZsYK3GIY3E5hIqtj0rReU69BcTpGp+fvtraSNXeG1l+jtJvF55w==}
-    engines: {node: '>=18.0.0'}
-
   '@smithy/core@3.40.0':
     resolution: {integrity: sha512-DssGno52pzZ5m6RlDtyKuBIpZNPg9pqgs0CnNDKz9IatxCsmvNmJNn5Zn6rf77MthZo9wf89OvZFhTY/RwxhxQ==}
     engines: {node: '>=18.0.0'}
@@ -2804,10 +2800,6 @@ packages:
 
   '@smithy/signature-v4@5.7.5':
     resolution: {integrity: sha512-WPjdr5oWOk1LArpI4pavu+fSo+/evi0Re1olxGvqwuZopd4gYR1UGCi+Soyn/IjmafqbWs+ZC+3AKxJS3ZpwUg==}
-    engines: {node: '>=18.0.0'}
-
-  '@smithy/types@4.19.0':
-    resolution: {integrity: sha512-r7jh49VJxGerfAcTQA6gXcKc+98zOp/tqRwzYjgOE+iSQsP6cEU1hq2QzbuipmP68QtYdY9wKEhiCQZIzHgZ4Q==}
     engines: {node: '>=18.0.0'}
 
   '@smithy/types@4.20.0':
@@ -8371,11 +8363,6 @@ snapshots:
 
   '@silvia-odwyer/photon@0.3.3': {}
 
-  '@smithy/core@3.35.1':
-    dependencies:
-      '@smithy/types': 4.19.0
-      tslib: 2.8.1
-
   '@smithy/core@3.40.0':
     dependencies:
       '@smithy/types': 4.20.0
@@ -8383,8 +8370,8 @@ snapshots:
 
   '@smithy/credential-provider-imds@4.5.2':
     dependencies:
-      '@smithy/core': 3.35.1
-      '@smithy/types': 4.19.0
+      '@smithy/core': 3.40.0
+      '@smithy/types': 4.20.0
       tslib: 2.8.1
 
   '@smithy/fetch-http-handler@5.8.1':
@@ -8415,11 +8402,7 @@ snapshots:
   '@smithy/signature-v4@5.7.5':
     dependencies:
       '@smithy/core': 3.40.0
-      '@smithy/types': 4.19.0
-      tslib: 2.8.1
-
-  '@smithy/types@4.19.0':
-    dependencies:
+      '@smithy/types': 4.20.0
       tslib: 2.8.1
 
   '@smithy/types@4.20.0':

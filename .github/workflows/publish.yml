@@ -1,4 +1,4 @@
-# Publishes the Pim images to GHCR (docs/v2-operations.md "Installing and updating"), each only when its inputs are new:
+# Publishes the Pim images to GHCR (docs/operations.md "Installing and updating"), each only when its inputs are new:
 #   - an image is identified by a hash of everything its Dockerfile can read (scripts/image-identity.mjs) and tagged `input-<identity>` when built. A commit whose image has an identity
 #     already in the registry builds nothing for it: its `sha-<12>` tag (or release tags) points at the image that already exists. That image keeps the labels of the commit that built it,
 #     so it is never presented as built by the newer one; the run's summary says which images were built and which reused.

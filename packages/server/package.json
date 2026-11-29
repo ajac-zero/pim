@@ -1,0 +1,45 @@
+{
+  "name": "@pim/server",
+  "version": "0.1.0",
+  "description": "The Pim server: what joins the runtime, Live and the other packages into one deployment, with the migrations that span them and the tests that run them together against real PostgreSQL and NATS.",
+  "private": true,
+  "type": "module",
+  "license": "FSL-1.1-ALv2",
+  "exports": {
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "start": "node --import tsx src/main.ts"
+  },
+  "dependencies": {
+    "@cloudflare/puppeteer": "1.4.0",
+    "@earendil-works/chord": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@earendil-works/pi-durable": "1.5.2",
+    "@earendil-works/pi-telemetry": "1.5.2",
+    "typebox": "1.3.27",
+    "@pim/coding": "workspace:*",
+    "@pim/shared": "workspace:*",
+    "@pim/ui-lang": "workspace:*",
+    "@pim/app": "workspace:*",
+    "@pim/contracts": "workspace:*",
+    "@pim/forge": "workspace:*",
+    "@pim/live": "workspace:*",
+    "@pim/ops": "workspace:*",
+    "@pim/runtime": "workspace:*",
+    "pg": "^8.16.3",
+    "sharp": "0.35.4",
+    "tsx": "^4.23.15"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.1",
+    "@types/pg": "^8.15.5",
+    "@types/ws": "^8.18.1",
+    "s3rver": "^3.7.1",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.11",
+    "ws": "^8.22.0"
+  }
+}

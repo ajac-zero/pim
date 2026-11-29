@@ -1,7 +1,7 @@
 /**
  * What the backend answers, by path prefix, as the proxy in front of Pim must route it: everything else is the web app's, which the web host serves.
- * Caddy (`deploy/compose/caddy/Caddyfile`), the Kubernetes ingress (`deploy/k8s/base/ingress.yaml`) and the development preview (`scripts/v2-dev/preview.mjs`) each
- * carry this list, and a test (`packages/v2-ops/test/deploy.test.ts`) fails when one differs. A prefix names a path or what is under it.
+ * Caddy (`deploy/compose/caddy/Caddyfile`), the Kubernetes ingress (`deploy/k8s/base/ingress.yaml`) and the development preview (`scripts/dev/preview.mjs`) each
+ * carry this list, and a test (`packages/ops/test/deploy.test.ts`) fails when one differs. A prefix names a path or what is under it.
  * The live and relay sockets under `/api` go to their own roles by longer prefixes (`/api/ws`, ...); all of `/api` is the backend's.
  */
 export const BACKEND_PATHS = [

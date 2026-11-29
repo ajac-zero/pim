@@ -2,7 +2,7 @@
 
 How guests of a shared bot, circles, the admin's majordomo and the Gate's limits work, where each lives and what it does not do.
 
-## Guests of a shared bot (`@pim/v2-app/guests`, `packages/v2-server/src/guest-tools.ts`)
+## Guests of a shared bot (`@pim/app/guests`, `packages/server/src/guest-tools.ts`)
 
 Only an admin shares an agent as a bot (`PUT /api/agents/:id/bot`, `admin:bots`). The link `/b/<id>` is live while its author is an active admin. `POST /auth/register {username, bot}` makes a guest account (role `guest`, `bot = true`) whatever the registration mode, under the per-address limit, with its own copy of the bot's agent (`pim_app.guest_bots`). The guest chats in their own space, on their own runs; what they can reach of the host's space is the **boundary**, which `Guests.boundary` re-reads on every call:
 

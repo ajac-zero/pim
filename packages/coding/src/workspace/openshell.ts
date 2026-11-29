@@ -72,6 +72,8 @@ const NOT_FOUND = 44;
 const IS_DIRECTORY = 45;
 const DIFFERENT_DEVICE = 46;
 const NESTED_MOUNT = 47;
+/** The most a file read or an output kept as bytes may be: what the sandbox manager this replaced allowed a file. */
+const MAX_OUTPUT = 32 * 1024 * 1024;
 /** The paths the filesystem policy lets the workload write (besides /dev/null). */
 const WRITABLE = [WORKSPACE_ROOT, "/tmp", "/home/workspace"];
 /** Prints the root filesystem's block size and count when the writable paths share its device and have no mount beneath them; the marker names it in tests. */
@@ -215,7 +217,20 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 		const existing = await (await this.#sandboxes()).get(name).catch((error) => (error instanceof SdkError && error.code === "not_found" ? null : Promise.reject(error)));
 		if (existing) {
 			if (existing.labels[SESSION] !== name || existing.labels[MANAGED] !== "true") throw new Error(`A sandbox named ${name} exists that Pim did not make`);
-			if (state(existing.phase) !== "gone") return ref;
+			if (state(existing.phase) === "stopped") {
+				// One stopped (a restart that stopped it and could not start it again, or an operator's stop) is started again, its files kept; only one that will not start is replaced.
+				try {
+					const sandboxes = await this.#sandboxes();
+					await sandboxes.start(name);
+					const ready = await sandboxes.waitReady(name, this.#readySeconds);
+					this.#verified.delete(ready.id);
+					this.#leases.delete(ready.id);
+					await this.#verify(ready.id, name);
+					return ref;
+				} catch {
+					// Replaced below.
+				}
+			} else if (state(existing.phase) !== "gone") return ref;
 			// One that failed to start (or is going) is replaced.
 			await this.destroy(ref);
 		}
@@ -380,14 +395,20 @@ export class OpenShellWorkspace implements Workspace {
 			tracked.done();
 			if (o.signal?.aborted) {
 				// The gateway ends the stream but leaves the command, and what it started, running: the sandbox is restarted, which ends them all and keeps the files. Nothing is reported before it is done.
-				await this.#endEverything();
-				await forget();
+				try {
+					await this.#endEverything();
+				} finally {
+					await forget();
+				}
 				return yield { type: "exit", code: null, signal: "SIGKILL" };
 			}
 			if (tracked.restarted()) {
 				// Another command's timeout or abort restarted the sandbox under this one.
-				await this.#endEverything();
-				await forget();
+				try {
+					await this.#endEverything();
+				} finally {
+					await forget();
+				}
 				throw new WorkspaceLostError("The sandbox was restarted, to end another command that had to be stopped, while this one ran, so it was ended. The workspace's files are kept.");
 			}
 			if (error instanceof SdkError && error.code === "not_found") throw new WorkspaceNotFoundError(`Sandbox ${this.name} no longer exists`);
@@ -402,8 +423,11 @@ export class OpenShellWorkspace implements Workspace {
 		if (exit === undefined) throw new WorkspaceLostError("The command's stream ended without an exit status");
 		// The gateway reports a command it timed out as 124; one that exits 124 on its own, well before its time, is not that.
 		if (exit === 124 && Date.now() - started >= seconds * 1000 - 1500) {
-			await this.#endEverything();
-			await forget();
+			try {
+				await this.#endEverything();
+			} finally {
+				await forget();
+			}
 			yield { type: "exit", code: null, signal: "SIGKILL", timedOut: true };
 		} else yield { type: "exit", code: exit };
 	}
@@ -417,13 +441,22 @@ export class OpenShellWorkspace implements Workspace {
 		const out: Buffer[] = [];
 		let stderr = "";
 		let code: number | null = null;
+		let size = 0;
 		const seconds = Math.max(1, Math.ceil((o.timeoutMs ?? 120_000) / 1000));
+		const stop = new AbortController();
 		const tracked = await this.#acquire();
 		try {
-			for await (const event of this.sandboxes.execStream(this.name, cmd, { workdir: WORKSPACE_ROOT, environment: {}, timeoutSecs: seconds, noLoginShell: true, signal: tracked.signal, ...(o.stdin ? { stdin: Buffer.from(o.stdin) } : {}) })) {
+			for await (const event of this.sandboxes.execStream(this.name, cmd, { workdir: WORKSPACE_ROOT, environment: {}, timeoutSecs: seconds, noLoginShell: true, signal: AbortSignal.any([tracked.signal, stop.signal]), ...(o.stdin ? { stdin: Buffer.from(o.stdin) } : {}) })) {
 				if ("type" in event) code = event.exitCode;
-				else if (event.stream === "stdout") out.push(event.data);
-				else stderr += event.data.toString("utf8");
+				else if (event.stream === "stdout") {
+					out.push(event.data);
+					size += event.data.length;
+					// Kept in this process's memory, so a file or an output of any size is not.
+					if (size > MAX_OUTPUT) {
+						stop.abort();
+						break;
+					}
+				} else stderr = (stderr + event.data.toString("utf8")).slice(-2000);
 			}
 		} catch (error) {
 			if (tracked.restarted()) throw new WorkspaceLostError("The sandbox was restarted, to end a command that had to be stopped, while this operation ran. The workspace's files are kept.");
@@ -432,7 +465,8 @@ export class OpenShellWorkspace implements Workspace {
 		} finally {
 			tracked.done();
 		}
-		return { code, stdout: Buffer.concat(out), stderr: stderr.slice(-2000) };
+		if (size > MAX_OUTPUT) throw new WorkspaceFileError(`The output is larger than ${MAX_OUTPUT / 1024 / 1024} MiB, which is more than is read into memory at once`);
+		return { code, stdout: Buffer.concat(out), stderr };
 	}
 
 	/** Runs a script with the paths as its arguments, never interpolated into it. Exit 44 and 45 are the file errors. */

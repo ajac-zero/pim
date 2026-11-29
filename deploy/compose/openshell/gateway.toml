@@ -1,5 +1,5 @@
 # The OpenShell gateway of the coding profile (compose.yaml, service openshell-gateway): Docker compute driver, mutual TLS, no unauthenticated callers.
-# The files under /var/lib/pim-openshell are made by the openshell-pki service; the gateway answers only clients holding a certificate from that CA.
+# The files under /var/lib/pim-openshell are made by the openshell-pki service; the gateway authorizes only clients holding a certificate from that CA (or a sandbox's own token); the TLS handshake accepts a client with none and its calls are refused.
 # Reference: https://github.com/ai-openshell/openshell/blob/v0.1.10/docs/how-it-works/gateways/configuration.mdx
 
 [openshell]

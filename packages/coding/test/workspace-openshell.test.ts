@@ -187,6 +187,26 @@ describe("OpenShellWorkspaceProvider", () => {
 		expect((await provider.list({ state: "running" })).map((w) => w.ref.sessionId)).toEqual(["broken"]);
 	});
 
+	it("starts a stopped sandbox again when it is asked to make it, keeping it, and replaces one that will not start", async () => {
+		const ref = await provider.create(spec("halted"));
+		gateway.sandboxes.get("halted")!.phase = "stopped";
+		expect(await provider.get(ref)).toBeNull();
+		expect(await provider.create(spec("halted"))).toEqual(ref);
+		expect(gateway.created).toHaveLength(1);
+		expect(gateway.deleted).toEqual([]);
+		expect(await provider.get(ref)).not.toBeNull();
+		// One that will not start is replaced by a new one.
+		gateway.sandboxes.get("halted")!.phase = "stopped";
+		const start = gateway.start.bind(gateway);
+		gateway.start = async () => {
+			throw new Error("start refused");
+		};
+		await provider.create(spec("halted"));
+		gateway.start = start;
+		expect(gateway.created).toHaveLength(2);
+		expect(gateway.deleted).toEqual(["halted"]);
+	});
+
 	it("deletes a sandbox whose disk is not bounded to the stated cap, and fails closed", async () => {
 		for (const workspaceBytes of [512 * 1024 * 1024 + 4096 * 300, 40 * 1024 * 1024 * 1024, 0]) {
 			gateway.workspaceBytes = workspaceBytes;
@@ -379,6 +399,13 @@ describe("OpenShellWorkspaceProvider", () => {
 			expect(readFileSync(`${dir}/a/b/bin`, "utf8")).toBe("second");
 			expect(lstatSync(`${dir}/a/b/bin`).mode & 0o7777).toBe(0o644);
 			expect(readdirSync(`${dir}/a/b`)).toEqual(["bin"]);
+		});
+
+		it("refuses to read more than 32 MiB into memory, with a file error", async () => {
+			writeFileSync(`${dir}/big`, Buffer.alloc(33 * 1024 * 1024, 1));
+			writeFileSync(`${dir}/ok`, Buffer.alloc(1024 * 1024, 2));
+			await expect(ws.readFile(`${dir}/big`)).rejects.toBeInstanceOf(WorkspaceFileError);
+			expect((await ws.readFile(`${dir}/ok`)).length).toBe(1024 * 1024);
 		});
 
 		it("writes a file larger than one chunk in pieces without losing or reordering a byte", async () => {

@@ -245,6 +245,11 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		expect(leaks.envSecret, "a secret in the command's environment").toEqual([]);
 	});
 
+	it("refuses a caller that presents no client certificate, though the TLS handshake accepts it", async () => {
+		const anonymous = await SandboxClient.connect({ gateway: env.OPENSHELL_LIVE_GATEWAY!, caCert: readFileSync(env.OPENSHELL_LIVE_CA!) });
+		await expect(anonymous.listAll()).rejects.toThrow();
+	});
+
 	it("keeps sandboxes apart: another workspace's files are not there, and a sandbox is only a session's own", async () => {
 		const a = await open("own-a");
 		const b = await open("own-b");

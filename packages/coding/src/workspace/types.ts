@@ -147,12 +147,14 @@ export interface WorkspaceProvider {
 		suspendResume: boolean;
 		/** Whether `spec.egress.inject` is applied by the backend, outside the workspace. */
 		egressInjection: boolean;
+		/** Whether `destroy` with `keepVolume` keeps the files for the session's next `create`. False where a workspace's files live and die with its container (it then refuses `keepVolume` with `WorkspaceUnsupportedError`); absent means true. */
+		keepVolume?: boolean;
 	};
 	/** Makes a workspace, or returns the one that already exists for `spec.sessionId`. Throws `WorkspaceCapacityError` when the backend is full. */
 	create(spec: WorkspaceSpec): Promise<WorkspaceRef>;
 	/** Opens a workspace, or returns null when it does not exist. */
 	get(ref: WorkspaceRef): Promise<Workspace | null>;
-	/** Deletes a workspace; destroying one that is already gone does nothing. With `keepVolume` its files are kept, and creating again for the same session brings them back. */
+	/** Deletes a workspace; destroying one that is already gone does nothing. With `keepVolume` its files are kept, and creating again for the same session brings them back (`capabilities.keepVolume`). */
 	destroy(ref: WorkspaceRef, o?: { keepVolume?: boolean }): Promise<void>;
 	/** Lists the workspaces that exist, optionally narrowed. */
 	list(filter?: WorkspaceFilter): Promise<WorkspaceInfo[]>;

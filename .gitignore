@@ -7,4 +7,5 @@ node_modules/
 docs/deployments/
 deploy/compose/backups/
 deploy/compose/.env
+deploy/compose/.opensandbox.env
 deploy/compose/.env.tmp

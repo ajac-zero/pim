@@ -23,7 +23,7 @@ AGENTD_TOKEN=secret AGENTD_ROOT=/workspace node server.mjs
 
 ## Protocol
 
-Every route requires `Authorization: Bearer <token>` (compared in constant time); otherwise 401. Errors are `{"error": "code", "message": "…"}`.
+Every route requires `Authorization: Bearer <token>`, or the same token in an `X-Agentd-Token` header where a proxy on the way drops `Authorization` (compared in constant time); otherwise 401. Errors are `{"error": "code", "message": "…"}`.
 
 - `GET /health` → `{ok: true, version}`
 - `GET /status` → `{diskUsedBytes, diskFreeBytes, rootBytes, activeExecs, uptimeSec}`

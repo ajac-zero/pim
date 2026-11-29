@@ -274,7 +274,14 @@ starting session are never deleted.
   token). The proxy keys decisions on the source IP, allows only `CONNECT host:443` to listed
   hosts, denies IP literals and `localhost`, resolves the name itself, refuses it if any
   answer is loopback, RFC1918, link-local (169.254/16), CGNAT or an IPv6 equivalent, and dials
-  the address it checked.
+  the address it checked. A client that cannot be told apart by its address (the `opensandbox`
+  profile's workspaces share one network) carries its allowlist in `Proxy-Authorization: Basic
+  base64("pim:<token>")`, where the token is `<base64url JSON {sid, hosts}>.<base64url
+  HMAC-SHA256>` signed with `EGRESS_SIGNING_KEY`; it wins over an address's registered list, a
+  wrong one allows nothing, and a request with none is answered 407 (libcurl as git uses it sends
+  credentials only after a challenge) where a key is set. `signAllowlist` in `src/proxy.js` is the
+  format; `packages/coding/src/workspace/opensandbox.ts` makes the same tokens and a test of each
+  checks one fixed vector.
 - **No DNS in sessions.** Sessions reach the proxy by IP and have no name resolution; the proxy
   resolves hostnames.
 - **Docker API exposure.** The socket is mounted only into `docker-socket-proxy`. Allowing

@@ -1,7 +1,7 @@
 /**
  * Forge assembled from the process configuration, as far as the deployment configures it:
  *
- * - a sandbox manager (`PIM_CODING_MANAGER_URL` and `PIM_CODING_MANAGER_TOKEN`) gives it a `ComputeProvider`, which runs the `pi` and vendor-CLI turns; without one a sandbox harness answers 503 and `amp` orbs still run;
+ * - a sandbox host (an OpenSandbox server, `PIM_CODING_OPENSANDBOX_URL`, or the sandbox manager, `PIM_CODING_MANAGER_URL` and `PIM_CODING_MANAGER_TOKEN`: `workspaceBackend`) gives it a `ComputeProvider`, which runs the `pi` and vendor-CLI turns; without one a sandbox harness answers 503 and `amp` orbs still run;
  * - the person's harness logins and Amp key live in the vault, sealed under the deployment's keys (`PIM_KEK_*`), so Amp and the vendor CLIs need them;
  * - a git host: the GitHub App (`PIM_GITHUB_APP_ID`, `PIM_GITHUB_APP_PRIVATE_KEY` or `PIM_GITHUB_PRIVATE_KEY`) and/or Gitea (`PIM_GITEA_BASE_URL`, `PIM_GITEA_CLIENT_ID`, `PIM_GITEA_CLIENT_SECRET`), reached through `ProviderGitHost`; without one a thread can't be pushed or merged;
  * - Amp's origin is `PIM_AMP_BASE_URL` (https://ampcode.com).
@@ -9,6 +9,7 @@
  * `startForgeLoops` runs what keeps threads moving. `forgeHttp` is Forge's HTTP surface for the Gate.
  */
 import { type CatalogDb, ownerCatalog } from "./agent-host.ts";
+import { workspaceBackend } from "./workspace-backend.ts";
 import type { ChatGPTRunnerOptions } from "./chatgpt-auth.ts";
 import type { KeyringCrypto } from "@pim/v2-app/crypto";
 import { type PageApproval, webCodingShapes } from "./compat/coding.ts";
@@ -22,7 +23,6 @@ import { ProviderRegistry, type GitProvider } from "@pim/coding/git-broker/provi
 import { claudeCode } from "@pim/coding/harness/claude-code";
 import { codex } from "@pim/coding/harness/codex";
 import { mistralVibe } from "@pim/coding/harness/vibe";
-import { ComposeWorkspaceProvider } from "@pim/coding/workspace/compose";
 import type { WorkspaceProvider } from "@pim/coding/workspace/types";
 import type { EnvelopeCrypto, ObjectStore } from "@pim/v2-contracts/platform";
 import { type ApprovalFiled, Authz } from "@pim/v2-forge/authz";
@@ -122,7 +122,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 	// Where a workspace reaches the git broker: Pim's public address, or `PIM_CODING_BROKER_URL` where that isn't reachable from a workspace (a Compose stack with no public HTTPS address: the egress proxy's `EGRESS_INTERNAL_HOSTS` then lists it).
 	const brokerUrl = env.PIM_CODING_BROKER_URL || publicUrl;
 
-	const workspaces: WorkspaceProvider | null = env.PIM_CODING_MANAGER_URL && env.PIM_CODING_MANAGER_TOKEN ? new ComposeWorkspaceProvider({ managerUrl: env.PIM_CODING_MANAGER_URL, token: env.PIM_CODING_MANAGER_TOKEN, ...(overrides.fetch ? { fetch: overrides.fetch } : {}) }) : null;
+	const workspaces: WorkspaceProvider | null = workspaceBackend(env, overrides.fetch ? { fetch: overrides.fetch } : {})?.provider ?? null;
 	const compute: ComputeProvider | null =
 		overrides.compute !== undefined
 			? overrides.compute

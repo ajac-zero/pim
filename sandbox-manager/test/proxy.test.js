@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
 import { after, before, describe, test } from 'node:test'
-import { createProxy, isBlockedIp } from '../src/proxy.js'
+import { createProxy, isBlockedIp, signAllowlist, verifyAllowlist } from '../src/proxy.js'
 
 describe('isBlockedIp', () => {
 	test('blocks loopback, private, link-local, CGNAT and mapped addresses; allows public ones', () => {
@@ -84,5 +84,72 @@ describe('egress proxy', () => {
 		assert.deepEqual(await connect('github.com:443'), { status: 403, denied: 'denied' })
 		const r = await fetch(`http://127.0.0.1:${port}/`)
 		assert.equal(r.status, 405)
+	})
+})
+
+describe('egress proxy with a signed allowlist', () => {
+	const key = 'k'.repeat(32)
+	let p, echo
+	before(async () => {
+		echo = net.createServer((s) => s.on('data', (d) => s.write(`echo:${d}`)))
+		await new Promise((r) => echo.listen(0, '127.0.0.1', r))
+		p = createProxy({ adminToken: 'adm', signingKey: key, lookup: async () => [{ address: '93.184.216.34' }], dial: () => net.connect(echo.address().port, '127.0.0.1') })
+		await new Promise((r) => p.proxy.listen(0, '127.0.0.1', r))
+	})
+	after(() => (p.proxy.close(), echo.close()))
+	const connect = (target, auth) =>
+		new Promise((resolve) => {
+			const req = http.request({ host: '127.0.0.1', port: p.proxy.address().port, method: 'CONNECT', path: target, headers: auth === undefined ? {} : { 'proxy-authorization': `Basic ${Buffer.from(auth).toString('base64')}` } })
+			req.on('connect', (res, socket) => {
+				if (res.statusCode !== 200) return socket.destroy(), resolve(res.statusCode)
+				socket.write('ping')
+				socket.once('data', (d) => (socket.destroy(), resolve(d.toString())))
+			})
+			req.end()
+		})
+
+	test('signs and verifies an allowlist, and a known token verifies the same everywhere', () => {
+		const token = signAllowlist(key, 's1', ['github.com'])
+		assert.deepEqual(verifyAllowlist(key, token), ['github.com'])
+		// A fixed vector, also checked by packages/coding/test/workspace-opensandbox.test.ts so the two signers cannot drift apart.
+		assert.equal(signAllowlist('0123456789abcdef0123456789abcdef', 'sess-1', ['github.com', '*.npmjs.org']), 'eyJzaWQiOiJzZXNzLTEiLCJob3N0cyI6WyJnaXRodWIuY29tIiwiKi5ucG1qcy5vcmciXX0.yLw7RaXtiDoqO7DxoFTRwbcK2c5FEFkbybKu72x-uBs')
+	})
+	test('tunnels to a host the signed token lists, and to no other', async () => {
+		const auth = `pim:${signAllowlist(key, 's1', ['github.com'])}`
+		assert.equal(await connect('github.com:443', auth), 'echo:ping')
+		assert.equal(await connect('evil.com:443', auth), 403)
+	})
+	test('refuses a token with the wrong key, a tampered list, and another user name', async () => {
+		const good = signAllowlist(key, 's1', ['github.com'])
+		const other = signAllowlist('x'.repeat(32), 's1', ['github.com', 'evil.com'])
+		const [payload] = signAllowlist(key, 's1', ['github.com', 'evil.com']).split('.')
+		const forged = `${payload}.${good.split('.')[1]}`
+		for (const auth of [`pim:${other}`, `pim:${forged}`, `pim:${good}x`, `root:${good}`, 'pim:', 'pim:a.b.c']) assert.equal(await connect('evil.com:443', auth), 403, auth)
+		assert.equal(await connect('github.com:443', `pim:${other}`), 403)
+	})
+	test('challenges a request with no credentials, as git (libcurl anyauth) sends them only after a 407, and only where signed credentials are expected', async () => {
+		const status = (target) => new Promise((resolve) => http.request({ host: '127.0.0.1', port: p.proxy.address().port, method: 'CONNECT', path: target }).on('connect', (res, socket) => (socket.destroy(), resolve([res.statusCode, res.headers['proxy-authenticate'], res.headers['x-pim-egress']]))).end())
+		assert.deepEqual(await status('github.com:443'), [407, 'Basic realm="pim-egress"', 'denied'])
+		// A proxy without a signing key (the manager's) still refuses with 403.
+		const plain = createProxy({ adminToken: 'adm' })
+		await new Promise((r) => plain.proxy.listen(0, '127.0.0.1', r))
+		const refused = await new Promise((resolve) => http.request({ host: '127.0.0.1', port: plain.proxy.address().port, method: 'CONNECT', path: 'github.com:443' }).on('connect', (res, socket) => (socket.destroy(), resolve(res.statusCode))).end())
+		plain.proxy.close()
+		assert.equal(refused, 403)
+	})
+	test('forwards plain HTTP to the stack\u2019s own front door for a signed allowlist that names it, and challenges first', async () => {
+		const upstream = http.createServer((req, res) => res.end(`${req.method} ${req.url}`))
+		await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+		const gate = createProxy({ adminToken: 'adm', signingKey: key, internal: ['front.pim.internal:8088'], forward: (o) => http.request({ ...o, host: '127.0.0.1', port: upstream.address().port }) })
+		await new Promise((r) => gate.proxy.listen(0, '127.0.0.1', r))
+		const ask = (auth) => new Promise((resolve, reject) => http.request({ host: '127.0.0.1', port: gate.proxy.address().port, method: 'GET', path: 'http://front.pim.internal:8088/api/coding/git/x', headers: { host: 'front.pim.internal:8088', ...(auth && { 'proxy-authorization': `Basic ${Buffer.from(auth).toString('base64')}` }) } }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => resolve([res.statusCode, b])) }).on('error', reject).end())
+		assert.deepEqual((await ask()).at(0), 407)
+		assert.deepEqual(await ask(`pim:${signAllowlist(key, 's1', ['front.pim.internal'])}`), [200, 'GET /api/coding/git/x'])
+		assert.deepEqual((await ask(`pim:${signAllowlist(key, 's1', ['github.com'])}`)).at(0), 403)
+		gate.proxy.close()
+		upstream.close()
+	})
+	test('a proxy with no signing key accepts no signed token', async () => {
+		assert.equal(verifyAllowlist('', signAllowlist('', 's', ['github.com'])), null)
 	})
 })

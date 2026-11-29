@@ -12,8 +12,8 @@ import { configuredProviders, PROVIDER_IDS, providerName, providerSecrets } from
 import type { Principal } from "@pim/v2-contracts/identity";
 import type { IncomingMessage } from "node:http";
 import { CUSTOM_APPS_KEY, type CustomApp, customApps } from "./admin-gallery.ts";
-import { ComposeWorkspaceProvider } from "@pim/coding/workspace/compose";
 import { readDeployment } from "../deployment.ts";
+import { workspaceBackend } from "../workspace-backend.ts";
 import { deleted, ms, ok } from "./admin-util.ts";
 import { findSiteIcon } from "./site-icon.ts";
 
@@ -219,14 +219,14 @@ export function screenRoutes(env: Env): Route[] {
 		// One cheap read against the sandbox manager the deployment's environment names, as v1's Check did: whether it answers, and how many of its workspaces are running.
 		route("POST", "/api/admin/compute/providers/:id/validate", async ({ app, principal, params }) => {
 			await admin(app, await principal(), "admin:compute");
-			const manager = env.PIM_CODING_MANAGER_URL && env.PIM_CODING_MANAGER_TOKEN ? new ComposeWorkspaceProvider({ managerUrl: env.PIM_CODING_MANAGER_URL, token: env.PIM_CODING_MANAGER_TOKEN }) : null;
+			const manager = workspaceBackend(env);
 			const named = (await app.db.anonymous(async (tx) => (await tx.query("SELECT 1 FROM pim_forge.forge_pools WHERE provider = $1 LIMIT 1", [params[0]!])).rows)).length > 0;
-			if (!named && params[0] !== manager?.id) throw new NotFoundError("No such compute provider");
-			if (!manager || params[0] !== manager.id) return ok({ ok: false, message: "This provider is set in the deployment's environment; Pim has no address to check it at.", ms: 0 });
+			if (!named && params[0] !== manager?.provider.id) throw new NotFoundError("No such compute provider");
+			if (!manager || params[0] !== manager.provider.id) return ok({ ok: false, message: "This provider is set in the deployment's environment; Pim has no address to check it at.", ms: 0 });
 			const started = Date.now();
 			try {
-				const health = await manager.managerHealth();
-				return ok({ ok: true, message: `Reachable: ${health.running} of ${health.maxConcurrent} workspaces running.`, ms: Date.now() - started });
+				const health = await manager.check();
+				return ok({ ok: true, message: `Reachable: ${health.running}${health.maxConcurrent === undefined ? "" : ` of ${health.maxConcurrent}`} workspaces running.`, ms: Date.now() - started });
 			} catch (error) {
 				return ok({ ok: false, message: String(error instanceof Error ? error.message : error).slice(0, 300), ms: Date.now() - started });
 			}

@@ -249,6 +249,33 @@ jobs:
           filter: "@pim/v2-ops..."
       - run: scripts/langfuse-qualify.sh
 
+  # The OpenSandbox workspaces on real gVisor containers (scripts/v2-compose/opensandbox-live.sh): this runner's Docker gets gVisor, then the pinned OpenSandbox server, the socket proxy and the egress proxy
+  # are brought up from deploy/compose/compose.yaml and packages/coding/test/live/opensandbox.live.ts makes workspaces through them. Nothing is faked; a runner that cannot run gVisor fails the job (exit 3 of the script).
+  opensandbox:
+    needs: changes
+    if: fromJSON(needs.changes.outputs.scope).jobs.opensandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          filter: "@pim/coding..."
+      # gVisor's runsc and its containerd shim, pinned to one release and checked against its published digests, registered as Docker's `runsc` runtime.
+      - name: Install gVisor
+        env:
+          GVISOR_RELEASE: "20260817.0"
+        run: |
+          base="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/x86_64"
+          for file in runsc containerd-shim-runsc-v1; do curl -fsSLO "$base/$file" -O "$base/$file.sha512"; done
+          sha512sum -c runsc.sha512 containerd-shim-runsc-v1.sha512
+          chmod +x runsc containerd-shim-runsc-v1
+          sudo mv runsc containerd-shim-runsc-v1 /usr/local/bin/
+          sudo runsc install --runtime=runsc -- --platform=systrap
+          sudo systemctl restart docker
+          docker run --rm --runtime=runsc busybox:1.36 uname -a
+      - run: scripts/v2-compose/opensandbox-live.sh
+
   image-computer:
     needs: changes
     if: fromJSON(needs.changes.outputs.scope).jobs.image-computer
@@ -268,7 +295,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, v2-server, image-backend, image-web, registry, langfuse, image-computer]
+    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, v2-server, image-backend, image-web, registry, langfuse, opensandbox, image-computer]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

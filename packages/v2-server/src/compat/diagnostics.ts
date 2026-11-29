@@ -85,12 +85,17 @@ async function probeServices(app: App, env: Readonly<Record<string, string | und
 		env.PIM_S3_ENDPOINT && env.PIM_S3_BUCKET
 			? probe("object_store", "seaweedfs", async () => void (await new S3ObjectStore(env.PIM_S3_BUCKET!, { endpoint: env.PIM_S3_ENDPOINT!, region: env.PIM_S3_REGION ?? "us-east-1", ...(env.PIM_S3_ACCESS_KEY && env.PIM_S3_SECRET_KEY ? { credentials: { accessKeyId: env.PIM_S3_ACCESS_KEY, secretAccessKey: env.PIM_S3_SECRET_KEY } } : {}) }).check()))
 			: absent("object_store", "seaweedfs", "PIM_S3_ENDPOINT or PIM_S3_BUCKET is not set"),
-		env.PIM_CODING_MANAGER_URL
+		env.PIM_CODING_OPENSANDBOX_URL
+			? probe("opensandbox", "opensandbox-server", async () => {
+				const res = await fetch(new URL("/health", env.PIM_CODING_OPENSANDBOX_URL), { signal: AbortSignal.timeout(PROBE_MS) });
+				if (!res.ok) throw new Error(`/health answered ${res.status}`);
+			})
+			: env.PIM_CODING_MANAGER_URL
 			? probe("sandbox_manager", "sandbox-manager", async () => {
 				const res = await fetch(new URL("/health", env.PIM_CODING_MANAGER_URL), { signal: AbortSignal.timeout(PROBE_MS), ...(env.PIM_CODING_MANAGER_TOKEN ? { headers: { authorization: `Bearer ${env.PIM_CODING_MANAGER_TOKEN}` } } : {}) });
 				if (!res.ok) throw new Error(`/health answered ${res.status}`);
 			})
-			: absent("sandbox_manager", "sandbox-manager", "PIM_CODING_MANAGER_URL is not set, so coding threads have no sandbox"),
+			: absent("sandbox_manager", "sandbox-manager", "Neither PIM_CODING_OPENSANDBOX_URL nor PIM_CODING_MANAGER_URL is set, so coding threads have no sandbox"),
 	]);
 }
 

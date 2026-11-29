@@ -182,6 +182,7 @@ services:
   gate:
     <<: *pim
     command: ["gate"]
+    networks: [internal, opensandbox-api]
     environment: { <<: *pim-env, PIM_ROLE: gate, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
     depends_on: *pim-deps
     healthcheck: &http-health
@@ -225,7 +226,7 @@ services:
     # Scale with --scale runner=N. A stop gives a Runner time to hand its partition leases back before it is killed.
     stop_grace_period: 120s
     # `traces` is where a self-hosted Langfuse (deploy/langfuse) can be reached from; nothing waits for it.
-    networks: [internal, traces]
+    networks: [internal, traces, opensandbox-api]
     environment: { <<: *pim-env, PIM_ROLE: runner, PIM_HTTP_PORT: "8080", PIM_DRAIN_WINDOW_SECONDS: "90", PIM_DATABASE_URL: "postgres://pim_runtime_login:${PIM_RUNTIME_DB_PASSWORD:?}@pgbouncer:6432/pim", PIM_APP_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim", PIM_FORGE_DATABASE_URL: "postgres://pim_forge_login:${PIM_FORGE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
     depends_on: *pim-deps
     healthcheck: *http-health
@@ -235,6 +236,7 @@ services:
   forge:
     <<: *pim
     command: ["forge"]
+    networks: [internal, opensandbox-api]
     environment: { <<: *pim-env, PIM_ROLE: forge, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_forge_login:${PIM_FORGE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
     depends_on: *pim-deps
     healthcheck: *http-health
@@ -242,6 +244,7 @@ services:
   maintenance:
     <<: *pim
     command: ["maintenance"]
+    networks: [internal, opensandbox-api]
     # Retention, vacuum helpers, lease sweeps and export jobs; one instance, connecting to PostgreSQL directly for long statements.
     environment: { <<: *pim-env, PIM_ROLE: maintenance, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_maintenance_login:${PIM_MAINTENANCE_DB_PASSWORD:?}@postgres:5432/pim" }
     depends_on: *pim-deps
@@ -307,19 +310,22 @@ services:
   workspace-image:
     build: { context: ../../workspace-agentd }
     image: pim-workspace:local
-    profiles: [coding]
+    profiles: [coding, opensandbox]
     entrypoint: ["true"]
     network_mode: none
     restart: "no"
 
   docker-socket-proxy:
     image: tecnativa/docker-socket-proxy:0.3.0
-    profiles: [coding]
+    profiles: [coding, opensandbox]
     restart: unless-stopped
     # Only the API groups the manager needs; EXEC stays off, because commands run through workspace-agentd.
     environment: { CONTAINERS: "1", VOLUMES: "1", NETWORKS: "1", IMAGES: "1", INFO: "1", SYSTEM: "1", POST: "1" }
     volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
-    networks: [control]
+    # `opensandbox-docker` is how the opensandbox profile's server, which is not on a container network, reaches it.
+    networks:
+      control: {}
+      opensandbox-docker: { ipv4_address: "${PIM_OPENSANDBOX_DOCKER_IP:-172.29.248.2}" }
 
   egress-proxy:
     build: { context: ../../sandbox-manager, target: egress-proxy }
@@ -354,6 +360,83 @@ services:
     volumes: ["${DOCKER_ROOT_HOST:-/var/lib/pim-sandbox}:/docker-root:ro", "manager-data:/data"]
     networks: [control, internal]
 
+  # The opensandbox profile: the same coding workspaces made by an OpenSandbox lifecycle server (https://github.com/opensandbox-group/OpenSandbox, pinned by digest) instead of the sandbox manager. EVALUATION ONLY
+  # until docs/v2-operations.md's "Coding workspaces on OpenSandbox" says otherwise. Set PIM_CODING_OPENSANDBOX_URL=http://172.29.249.1:8090 (and PIM_CODING_OPENSANDBOX_KEY, PIM_CODING_EGRESS_KEY) in .env, and leave PIM_CODING_MANAGER_URL empty.
+  # Every workspace is a gVisor container on `workspaces`, a network with no route out on which workspaces cannot reach each other (enable_icc=false). Three things are on the host's network namespace so that they can
+  # reach the workspaces, which are only reachable from the host, and so that the workspaces can reach one of them: the OpenSandbox server (on loopback), the gate in front of it (on the roles' network's gateway,
+  # where a workspace cannot reach it) and the egress proxy (on the workspaces' gateway, the one address a workspace can reach). A workspace's allowlist is signed into its proxy credentials.
+  opensandbox-networks:
+    # Holds the profile's networks, and so their gateway addresses, in existence for the host-namespace services that bind to them. It runs nothing.
+    image: ${PIM_WORKSPACE_IMAGE:-pim-workspace:local}
+    profiles: [opensandbox]
+    restart: unless-stopped
+    entrypoint: ["sleep", "infinity"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: { workspace-image: { condition: service_completed_successfully } }
+    networks: [workspaces, opensandbox-api, opensandbox-docker]
+
+  opensandbox-egress-proxy:
+    build: { context: ../../sandbox-manager, target: egress-proxy }
+    image: pim-egress-proxy:local
+    profiles: [opensandbox]
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: { opensandbox-networks: { condition: service_started } }
+    # The proxy listens on the workspaces' gateway, which a workspace reaches; its admin port, unused here, on loopback. EGRESS_INTERNAL_HOSTS are looked up by the host, so they must be addresses it resolves.
+    environment: { PROXY_ADMIN_TOKEN: "${PROXY_ADMIN_TOKEN:?}", PROXY_HOST: "${PIM_WORKSPACE_GATEWAY:-172.29.250.1}", PROXY_ADMIN_HOST: "127.0.0.1", EGRESS_SIGNING_KEY: "${PIM_CODING_EGRESS_KEY:-}", EGRESS_INTERNAL_HOSTS: "${PIM_CODING_INTERNAL_HOSTS:-}" }
+
+  opensandbox-server:
+    image: opensandbox/server:release-1.2.1@sha256:07f9b39adb8cadf68357dd1b86367068210e960fc4cb50e11b75176387557ea7
+    container_name: opensandbox-server
+    restart: unless-stopped
+    profiles: [opensandbox]
+    network_mode: host
+    depends_on:
+      docker-socket-proxy: { condition: service_started }
+      opensandbox-networks: { condition: service_started }
+    # Its key is in a file of its own, which no role reads (every role reads .env): only the gate and the server hold it. Empty, the server refuses to start.
+    env_file: [{ path: .opensandbox.env, required: false }]
+    environment:
+      DOCKER_HOST: tcp://${PIM_OPENSANDBOX_DOCKER_IP:-172.29.248.2}:2375
+      SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
+    configs:
+      - source: opensandbox-config
+        target: /etc/opensandbox/config.toml
+    # The server's SQLite store (snapshot records, which this stack does not use) and its logs live here.
+    volumes: ["opensandbox-data:/root/.opensandbox"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  # What the roles hold the key of: the gate passes the requests the coding backend makes, with the one body it makes a workspace with, and counts the workspaces (PIM_CODING_MAX_WORKSPACES), and refuses the
+  # rest (sandbox-manager/src/opensandbox-gate.js). The server's own key, which would let a role make any sandbox, is in .opensandbox.env and goes no further.
+  opensandbox-gate:
+    build: { context: ../../sandbox-manager, target: opensandbox-gate }
+    image: pim-opensandbox-gate:local
+    profiles: [opensandbox]
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: { opensandbox-server: { condition: service_healthy } }
+    env_file: [{ path: .opensandbox.env, required: false }]
+    environment:
+      GATE_HOST: "${PIM_OPENSANDBOX_API_GATEWAY:-172.29.249.1}"
+      GATE_UPSTREAM: http://127.0.0.1:8090
+      GATE_KEY: "${PIM_CODING_OPENSANDBOX_KEY:?set PIM_CODING_OPENSANDBOX_KEY in .env}"
+      GATE_MAX_WORKSPACES: "${PIM_CODING_MAX_WORKSPACES:-4}"
+      GATE_ALLOWED_IMAGES: "${PIM_ALLOWED_SANDBOX_IMAGES:-pim-workspace:local}"
+      GATE_PROXY_URL: "http://${PIM_WORKSPACE_GATEWAY:-172.29.250.1}:3128"
+
   prometheus:
     image: prom/prometheus:v2.55.1
     profiles: [observability]
@@ -378,6 +461,36 @@ services:
     networks: [internal]
     ports: ["127.0.0.1:3000:3000"]
 
+configs:
+  # The OpenSandbox server's configuration. `network_mode` is the Docker network its workspaces join; `runtime` and `secure_runtime` make every workspace a gVisor container, and the server refuses to start
+  # when `runsc` is not a registered runtime (it never falls back to runc). `resolve_internal` makes it reach a workspace by its address on that network. No `[egress]`: its sidecar cannot run under gVisor.
+  # It listens on loopback only: the gate is the way in. `pids_limit` is every workspace's and PIM_CODING_OPENSANDBOX_PIDS_LIMIT (the backend's) must say the same.
+  opensandbox-config:
+    content: |
+      [server]
+      host = "127.0.0.1"
+      port = 8090
+
+      [proxy]
+      resolve_internal = true
+
+      [log]
+      level = "INFO"
+
+      [runtime]
+      type = "docker"
+      execd_image = "opensandbox/execd:release-1.2.1@sha256:6b12d17844ac7167271488302c71934e47f76abb9ddab19ec8529bd1c1c56b23"
+
+      [secure_runtime]
+      type = "gvisor"
+      docker_runtime = "runsc"
+
+      [docker]
+      network_mode = "pim-workspaces"
+      drop_capabilities = ["ALL"]
+      no_new_privileges = true
+      pids_limit = ${PIM_CODING_OPENSANDBOX_PIDS_LIMIT:-1024}
+
 networks:
   edge: {}
   # `internal` carries service-to-service traffic; only caddy is on `edge` and publishes ports. Coding workspaces live on networks the sandbox manager makes, apart from these: nothing there can reach PostgreSQL, NATS or object storage.
@@ -387,6 +500,21 @@ networks:
   outbound: {}
   # Only the Runner and a trace backend share it: deploy/langfuse's web container joins this network and Pim never needs it to exist elsewhere.
   traces: { name: pim-traces }
+  # The opensandbox profile's, each with its gateway fixed, because host-namespace services bind to it. `workspaces`: no route out, and no route between its workspaces (enable_icc=false); a workspace reaches
+  # only listeners on its gateway address, where the egress proxy is. `opensandbox-api`: where the roles reach the gate, which listens on its gateway, an address a workspace cannot reach.
+  # `opensandbox-docker`: the socket proxy, for the server. Their subnets are set apart from the stack's others and can be changed with PIM_WORKSPACE_SUBNET, PIM_OPENSANDBOX_API_SUBNET and
+  # PIM_OPENSANDBOX_DOCKER_SUBNET, then PIM_WORKSPACE_GATEWAY, PIM_OPENSANDBOX_API_GATEWAY and PIM_OPENSANDBOX_DOCKER_IP to addresses in them.
+  workspaces:
+    name: pim-workspaces
+    internal: true
+    driver_opts: { com.docker.network.bridge.enable_icc: "false" }
+    ipam: { config: [{ subnet: "${PIM_WORKSPACE_SUBNET:-172.29.250.0/24}", gateway: "${PIM_WORKSPACE_GATEWAY:-172.29.250.1}" }] }
+  opensandbox-api:
+    internal: true
+    ipam: { config: [{ subnet: "${PIM_OPENSANDBOX_API_SUBNET:-172.29.249.0/24}", gateway: "${PIM_OPENSANDBOX_API_GATEWAY:-172.29.249.1}" }] }
+  opensandbox-docker:
+    internal: true
+    ipam: { config: [{ subnet: "${PIM_OPENSANDBOX_DOCKER_SUBNET:-172.29.248.0/24}" }] }
   # pim-computer's own: it reaches the host (and so the stack's published ports) and the internet, and nothing inside the stack.
   computer: {}
 
@@ -402,3 +530,4 @@ volumes:
   prometheus-data: {}
   grafana-data: {}
   manager-data: {}
+  opensandbox-data: {}

@@ -8,8 +8,8 @@ export type ConformanceOptions = {
 	spec?: Partial<Omit<WorkspaceSpec, "sessionId">>;
 	/** Proves the backend enforces a resource limit: it should make a workspace with a small limit and fail unless going past it is refused. Without it the limit case is skipped. */
 	checkLimit?: (provider: WorkspaceProvider, spec: WorkspaceSpec) => Promise<void>;
-	/** A URL on a host in `allow` and one outside it, for the egress case. Defaults to made-up hosts, which suits only backends that do not really connect. */
-	egress?: { allow: string; allowedUrl: string; blockedUrl: string };
+	/** A URL on a host in `allow` and one outside it, for the egress case. Defaults to made-up hosts, which suits only backends that do not really connect. `null` skips the case, for a suite that has no network to enforce a policy on. */
+	egress?: { allow: string; allowedUrl: string; blockedUrl: string } | null;
 	/** Starts a background process in a workspace and tells whether it is still there, to prove a suspend ends processes and keeps files. Without it that part of the suspend case is skipped. */
 	process?: { start: (workspace: Workspace) => Promise<void>; alive: (workspace: Workspace) => Promise<boolean> };
 };
@@ -174,7 +174,7 @@ export function runConformanceSuite(name: string, makeProvider: () => WorkspaceP
 			await opts.checkLimit?.(provider, specFor());
 		});
 
-		gated(capabilities.egressAllowlist, "the provider does not enforce an egress allowlist", "refuses hosts outside the egress allowlist", async () => {
+		gated(capabilities.egressAllowlist && opts.egress !== null, opts.egress === null ? "this suite has no network to enforce a policy on" : "the provider does not enforce an egress allowlist", "refuses hosts outside the egress allowlist", async () => {
 			const egress = opts.egress ?? { allow: "allowed.test", allowedUrl: "http://allowed.test/", blockedUrl: "http://blocked.test/" };
 			const { workspace } = await open(makeProvider(), { egress: { allow: [egress.allow] } });
 			expect((await run(workspace, ["curl", "-sS", egress.allowedUrl])).exit.code).toBe(0);
@@ -230,7 +230,7 @@ export function runConformanceSuite(name: string, makeProvider: () => WorkspaceP
 			expect((await run(workspace, ["echo", "back"])).stdout).toBe("back\n");
 		});
 
-		it("reports a destroyed workspace as gone and keeps its volume on request", async () => {
+		gated(capabilities.keepVolume !== false, "the provider keeps no volume", "reports a destroyed workspace as gone and keeps its volume on request", async () => {
 			const { provider, spec, ref, workspace } = await open();
 			await workspace.writeFile("volume.txt", encode("kept"));
 			await provider.destroy(ref, { keepVolume: true });
@@ -239,6 +239,17 @@ export function runConformanceSuite(name: string, makeProvider: () => WorkspaceP
 			const again = await provider.create(spec);
 			created.push({ provider, ref: again });
 			expect(decode(await (await provider.get(again))!.readFile("volume.txt"))).toBe("kept");
+		});
+
+		gated(capabilities.keepVolume === false, "the provider keeps a volume", "refuses to keep a volume, and a destroyed workspace's files are gone", async () => {
+			const { provider, spec, ref, workspace } = await open();
+			await workspace.writeFile("gone.txt", encode("lost"));
+			await expect(provider.destroy(ref, { keepVolume: true })).rejects.toBeInstanceOf(WorkspaceUnsupportedError);
+			expect(await provider.get(ref)).not.toBeNull();
+			await provider.destroy(ref);
+			const again = await provider.create(spec);
+			created.push({ provider, ref: again });
+			await expect((await provider.get(again))!.readFile("gone.txt")).rejects.toThrow();
 		});
 
 		it("declares how long sessions last, whether it needs keepalives, and whether it suspends", () => {

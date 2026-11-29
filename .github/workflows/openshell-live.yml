@@ -75,13 +75,12 @@ jobs:
           stat -c 'image apparent %s bytes, allocated %b blocks of %B' /mnt/docker-overlay2.img
           sudo mkfs.xfs -q /mnt/docker-overlay2.img
           sudo mkdir -p /var/lib/docker/overlay2
-          # Docker's overlay2 driver unmounts its own directory every time the daemon stops, so the mount is a systemd dependency of the service, made again on each start (and a failed mount stops Docker starting).
-          echo '/mnt/docker-overlay2.img /var/lib/docker/overlay2 xfs loop,pquota 0 0' | sudo tee -a /etc/fstab
+          # Docker's overlay2 driver unmounts its own directory every time the daemon stops, so the service mounts it before each start (and a failed mount stops Docker starting).
           sudo mkdir -p /etc/systemd/system/docker.service.d
-          printf '[Unit]\nRequiresMountsFor=/var/lib/docker/overlay2\n' | sudo tee /etc/systemd/system/docker.service.d/overlay2-mount.conf
+          printf '[Service]\nExecStartPre=/bin/sh -c "mountpoint -q /var/lib/docker/overlay2 || mount -o loop,pquota /mnt/docker-overlay2.img /var/lib/docker/overlay2"\n' | sudo tee /etc/systemd/system/docker.service.d/overlay2-mount.conf
           sudo systemctl daemon-reload
           printf '{"storage-driver":"overlay2","storage-opts":["overlay2.size=512M"]}' | sudo tee /etc/docker/daemon.json
-          sudo systemctl start docker
+          sudo systemctl start docker || { sudo journalctl -u docker -n 30 --no-pager; exit 1; }
           docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
           test "$(docker info --format '{{.Driver}}')" = overlay2
           mount | grep /var/lib/docker/overlay2
@@ -139,7 +138,6 @@ jobs:
           sudo systemctl stop docker.socket docker
           if mountpoint -q /var/lib/docker/overlay2; then sudo umount /var/lib/docker/overlay2; fi
           sudo rm /etc/systemd/system/docker.service.d/overlay2-mount.conf
-          sudo sed -i '\#/mnt/docker-overlay2.img#d' /etc/fstab
           sudo systemctl daemon-reload
           printf '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json
           sudo systemctl start docker

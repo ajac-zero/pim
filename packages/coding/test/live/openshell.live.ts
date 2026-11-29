@@ -99,6 +99,12 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const denied = await sh(ws, "touch /usr/pim-denied >/dev/null 2>&1; echo usr=$?; touch /etc/pim-denied >/dev/null 2>&1; echo etc=$?; ls /.openshell >/dev/null 2>&1; echo openshell=$?; touch /workspace/ok; echo workspace=$?; touch /tmp/ok; echo tmp=$?");
 		report.filesystem = denied.out.trim().replace(/\n/g, " ");
 		expect(denied.out).toMatch(/usr=[1-9]\d*\netc=[1-9]\d*\nopenshell=[1-9]\d*\nworkspace=0\ntmp=0\n/);
+		// Nothing of the host's is in the workload's view: no Docker socket (the gateway's, not the workload's), none of the gateway's or Pim's paths, and the mounts it does have are recorded.
+		const host = await sh(ws, "ls -d /var/run/docker.sock /run/docker.sock /var/lib/pim-openshell /var/lib/docker /home/user 2>&1 | grep -v 'No such file' | wc -l; awk '{print $5}' /proc/self/mountinfo | tr '\\n' ' '");
+		const [reachable, ...mountPoints] = host.out.trim().split("\n");
+		report.workloadMounts = mountPoints.join(" ").trim();
+		expect(reachable, "a host socket or directory is visible in the workload").toBe("0");
+		expect(report.workloadMounts as string).not.toMatch(/docker|pim-openshell|\/home\/user/);
 		const secrets = await sh(ws, "env | cut -d= -f1 | sort | tr '\\n' ' '");
 		report.sandboxEnvNames = secrets.out.trim();
 		expect(secrets.out).not.toMatch(/TOKEN|SECRET|KEY|PASSWORD/i);

@@ -87,7 +87,9 @@ jobs:
           # A stop unmounts it and the next start mounts it again, still capped.
           sudo systemctl stop docker.socket docker
           ! mountpoint -q /var/lib/docker/overlay2
-          sudo systemctl start docker
+          # This job restarts Docker many times within a minute, which is more starts than its unit allows in that time.
+          sudo systemctl reset-failed docker docker.socket || true
+          sudo systemctl start docker || { sudo systemctl status docker --no-pager; sudo journalctl -u docker -n 30 --no-pager; exit 1; }
           findmnt -no FSTYPE,OPTIONS /var/lib/docker/overlay2 | grep -q 'xfs.*prjquota'
           test "$(docker info --format '{{.Driver}}')" = overlay2
           # The volume survived; the image and the container did not, and come back from the backup.

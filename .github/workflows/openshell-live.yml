@@ -10,8 +10,15 @@ on:
   pull_request:
     paths:
       - packages/coding/src/workspace/openshell.ts
+      - packages/coding/src/workspace/egress.ts
+      - packages/coding/src/git-broker/**
       - packages/coding/test/live/**
       - packages/coding/vitest.live.config.ts
+      - packages/v2-forge/src/**
+      - packages/v2-forge/test/git-broker.test.ts
+      - packages/v2-forge/test/serve.ts
+      - packages/v2-server/src/openshell.ts
+      - packages/v2-server/src/forge-assembly.ts
       - deploy/compose/openshell/**
       - deploy/compose/compose.yaml
       - workspace-agentd/Dockerfile
@@ -33,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
         with:
-          filter: "@pim/coding..."
+          filter: "@pim/v2-forge..."
 
       - name: What this runner is
         run: |
@@ -179,7 +186,9 @@ jobs:
           OPENSHELL_LIVE_QUOTA_MIB: "512"
           OPENSHELL_LIVE_BACKING_IMAGE: /mnt/docker-overlay2.img
           OPENSHELL_LIVE_REPORT: ${{ runner.temp }}/openshell-live-report.json
-        run: pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
+        run: |
+          pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
+          pnpm --filter @pim/v2-forge exec vitest run test/git-broker.test.ts --reporter=verbose
 
       # The way back, with the script: the old backend's data was never touched, so the original container, image and volume come back.
       - name: Roll back to the containerd image store

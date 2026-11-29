@@ -277,9 +277,12 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const [node, pnpm, sum] = (await sh(ws, "node --version && pnpm --version && node -e 'console.log(1+1)'")).out.trim().split("\n");
 		expect(node).toMatch(new RegExp(`^v${readFileSync(join(root, ".nvmrc"), "utf8").trim().replace(/^v/, "")}\\.`));
 		expect([pnpm, sum]).toEqual(["12.0.0", "2"]);
-		// The broader allowlist opens no way into the host's private network: its address, the cloud metadata address and a public host that is not named are all refused, as without it.
-		for (const url of ["http://169.254.169.254/", "https://1.1.1.1/", "http://172.17.0.1/", "https://example.org/"]) expect((await sh(ws, `curl -sS -o /dev/null -m 20 -w '%{http_code}' ${url} 2>&1; true`)).out, url).not.toMatch(/^[1-5]\d\d$/);
-		// The harness's vendor host answers (any HTTP status: the policy let the connection through), and a host the policy does not name is refused.
+		// A listening private service and unnamed public hosts must be denied by the policy, not merely fail a DNS lookup, TLS handshake or connection to an absent service.
+		for (const url of [`http://host.openshell.internal:${otherPort}/`, "http://169.254.169.254/", "https://1.1.1.1/", "https://example.org/"]) {
+			const denied = await sh(ws, `node -e 'fetch(process.argv[1],{signal:AbortSignal.timeout(15000)}).then(r=>console.log("allowed",r.status),e=>console.log(e.cause?.code??e.message))' ${JSON.stringify(url)}`);
+			expect(denied, url).toMatchObject({ code: 0, out: "EACCES\n" });
+		}
+		// The harness's vendor host answers; this is transport reachability only, not a Pi model endpoint or an authenticated CLI turn.
 		expect((await sh(ws, "curl -sS -o /dev/null -m 30 -w '%{http_code}' https://api.anthropic.com/")).out.trim()).toMatch(/^[1-5]\d\d$/);
 	}, 600_000);
 

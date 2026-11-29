@@ -56,7 +56,7 @@ jobs:
           docker volume create canary-data
           docker run --rm -v canary-data:/d busybox:1.37.0 sh -c 'echo volume-canary > /d/f'
           docker run -d --name canary-ctr busybox:1.37.0 sleep infinity
-          docker exec canary-ctr sh -c 'mkdir /srv/canary && echo layer-canary > /srv/canary/f'
+          docker exec canary-ctr sh -c 'mkdir -p /srv/canary && echo layer-canary > /srv/canary/f'
 
       - name: Move that daemon to overlay2 with XFS pquota mounted at /var/lib/docker/overlay2 and a default overlay2.size
         run: |

@@ -268,7 +268,13 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		for (const step of plan) {
 			const result = await runProvisionStep(ws, step, { cwd: "/workspace", env: SETUP_ENV, timeoutMs: 8 * 60_000 });
 			steps[step.tool] = { outcome: result.outcome, ms: "ms" in result ? result.ms : null };
-			expect(result, `${step.script}: ${result.outcome === "failed" ? result.output : ""}`).toMatchObject({ outcome: "ok" });
+			let why = result.outcome === "failed" ? result.output : "";
+			if (result.outcome === "failed") {
+				// What the sandbox shows of a step that failed: its mise layout, npm's own log of the install, and whether the platform package is reachable.
+				const look = await sh(ws, 'export PATH="$HOME/.local/share/mise/shims:$PATH"; dir=$(mise where npm:pnpm@12.0.0 2>&1); echo "dir=$dir"; ls "$dir/node_modules/.mise" 2>&1 | head; echo "--- npm view"; npm view @pnpm/exe.linux-x64@12.0.0 dist.tarball 2>&1 | tail -3; echo "--- curl tarball"; curl -sS -o /dev/null -m 60 -w "%{http_code} %{size_download} %{time_total}\\n" https://registry.npmjs.org/@pnpm/exe.linux-x64/-/exe.linux-x64-12.0.0.tgz 2>&1; echo "--- libc"; node -p "process.report.getReport().header.glibcVersionRuntime" 2>&1; echo "--- npm logs"; for f in $(ls -t "$HOME"/.npm/_logs/*.log 2>/dev/null | head -2); do echo "# $f"; grep -iE "error|ECONN|EACCES|ETIMEDOUT|retry|optional|skip|fetch .*pnpm" "$f" | tail -25; done; echo "--- env"; env | grep -iE "^(npm_|node_|mise_|http|https|no_proxy)" | sed "s/=.*/=…/" | head', { timeoutMs: 120_000 });
+				why += `\n--- diagnostics\n${look.out}${look.err}`;
+			}
+			expect(result, `${step.script}: ${why}`).toMatchObject({ outcome: "ok" });
 		}
 		report.bootstrap = steps;
 		// The harness's vendor host answers (any HTTP status: the policy let the connection through), and a host the policy does not name is refused.

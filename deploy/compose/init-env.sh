@@ -40,4 +40,6 @@ while IFS= read -r line; do
 	esac
 done < env.example > .env
 [ "$scheme" = http ] && echo "PIM_APPS_SITE=http://*.apps.$host" >> .env
+# The OpenSandbox server's own key, in a file no role reads (the gate and the server do): a role holds only the gate's.
+[ -e .opensandbox.env ] || { key="$(rand)"; printf 'OPENSANDBOX_SERVER_API_KEY=%s\nGATE_SERVER_KEY=%s\n' "$key" "$key" > .opensandbox.env; }
 echo "Wrote $(pwd)/.env for $url. Keep a copy of it with your backups: without PIM_KEK_K1 sealed keys cannot be opened."

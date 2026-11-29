@@ -12,8 +12,8 @@
 //   backend leaves execd open to every other sandbox on the network) and agentd's.
 // - The egress allowlist is not OpenSandbox's: its egress sidecar cannot run under gVisor (the server refuses `networkPolicy` there). Sandboxes are put on an internal Docker network, which has no route out,
 //   and reach the egress proxy of sandbox-manager/src/proxy.js at a fixed address, with their allowlist signed into their proxy credentials (`signAllowlist` in that file; the format is checked against its fixed vector).
-// - Not supported, and said so: environment snapshots and caches; `keepVolume` and suspend (a Docker `pause` keeps memory, so it is `stop`/`start` here, not hibernation); a per-sandbox process limit and disk
-//   quota (the server's `pids_limit` is global, and a disk quota needs an XFS-quota storage driver); changing a sandbox's egress after it was made.
+// - Not supported, and said so: environment snapshots and caches; `keepVolume` and suspend (a Docker `pause` keeps memory, so it is `stop`/`start` here, not hibernation); a per-sandbox process limit (the server's
+//   `pids_limit` is global: a create that asks for fewer is refused); a disk quota where Docker's storage has no project quotas (a create is refused, unless the operator chose `disk: "none"`); changing a sandbox's egress after it was made.
 
 import { createHmac } from "node:crypto";
 import { egressPolicy, resumeOrCreate, unsupportedEgress, unsupportedSuspend } from "./egress";
@@ -47,8 +47,12 @@ export type OpenSandboxOptions = {
 	images: string[];
 	/** The longest a sandbox lives, in minutes, when the spec sets none: the server deletes it then. Default 24 hours. */
 	maxLifetimeMin?: number;
-	/** The most workspaces the deployment runs at once, if it limits them; OpenSandbox's Docker backend does not. */
+	/** The most workspaces the deployment runs at once. The gate in front of the server enforces it (it answers 429); this only says so, for the scheduler. */
 	maxConcurrent?: number;
+	/** The process limit the server gives every workspace (`pids_limit`). A thread that asks for fewer is refused, not given more: the limit is not per workspace. Default 1024, which the Compose file sets. */
+	pidsLimit?: number;
+	/** `enforce` (the default) asks the server to bound each workspace's disk, which it can do only where Docker's storage has project quotas, and a create is refused where it cannot. `none` runs without a disk limit: the operator says so. */
+	disk?: "enforce" | "none";
 	/** How long a create waits for the sandbox's agentd to answer, in ms. Default 60 000. */
 	readyMs?: number;
 	/** The waits that decide a workspace is not answering; for tests. */
@@ -247,6 +251,8 @@ export class OpenSandboxWorkspaceProvider implements WorkspaceProvider {
 		const sid = spec.sessionId;
 		if (!SESSION_ID.test(sid)) throw new Error("A workspace's session id is 1 to 63 lowercase letters, digits and hyphens");
 		if (!this.opts.images.includes(spec.image)) throw new Error("That workspace image is not allowed");
+		const pidsLimit = this.opts.pidsLimit ?? 1024;
+		if (spec.limits.pids < pidsLimit) throw new WorkspaceUnsupportedError(`This backend gives every workspace ${pidsLimit} processes and cannot give one fewer (${spec.limits.pids} asked for)`);
 		const hosts = egressPolicy(spec.egress).allow;
 		if (hosts.length > 64 || !hosts.every((h) => HOST.test(h))) throw new Error("A workspace's egress is up to 64 hostnames (optionally *.suffix)");
 		const pending = this.#creating.get(sid);
@@ -277,7 +283,7 @@ export class OpenSandboxWorkspaceProvider implements WorkspaceProvider {
 				image: { uri: spec.image },
 				entrypoint: AGENTD_ENTRYPOINT,
 				// The server takes cpu as cores or millicores and memory with a unit; its minimum timeout is 60 s.
-				resourceLimits: { cpu: String(spec.limits.cpu), memory: `${spec.limits.memMiB}Mi` },
+				resourceLimits: { cpu: String(spec.limits.cpu), memory: `${spec.limits.memMiB}Mi`, ...(this.opts.disk === "none" ? {} : { disk: `${spec.limits.diskMiB}Mi` }) },
 				timeout: Math.max(60, Math.round(lifetimeMin * 60)),
 				metadata: { [SESSION_KEY]: sid, [MANAGED_KEY]: "1" },
 				env: {
@@ -297,6 +303,10 @@ export class OpenSandboxWorkspaceProvider implements WorkspaceProvider {
 				},
 			},
 		});
+		if (res.status === 400 && this.opts.disk !== "none") {
+			const refusal = (await res.clone().json().catch(() => ({}))) as { message?: string };
+			if (/disk|storage|quota/i.test(refusal.message ?? "")) throw new WorkspaceUnsupportedError(`The host cannot enforce a workspace's disk limit (${this.#scrub(refusal.message ?? "")}). Docker's storage needs XFS project quotas for that; to run without a disk limit, set PIM_CODING_OPENSANDBOX_DISK=none`);
+		}
 		const created = await this.#json<SandboxView>(res);
 		try {
 			await this.#awaitReady(sid, created.id);
@@ -430,16 +440,15 @@ const errors = new ComposeWorkspaceProvider({ managerUrl: "https://agentd.exampl
 
 /** The waits that decide a workspace is not answering, in ms; the defaults are what runs, tests make them short. */
 export type OpenSandboxTiming = {
-	/** How long the server's proxy may take to answer a request about a file, and to start a command, and a request to read a command on. A paused or dead sandbox does not refuse, it waits. */
+	/** How long the server's proxy may take to begin to answer a request about a file, and a request to read a command on. A paused or dead sandbox does not refuse, it waits. (A command's own request has none: it is answered with its first output.) */
 	fileMs?: number;
-	execStartMs?: number;
 	resumeMs?: number;
 	/** How often a command's workspace is asked whether it is alive while the command runs, how long each ask may take, and how many in a row may fail before the command's stream is given up as lost. */
 	heartbeatMs?: number;
 	beatTimeoutMs?: number;
 	beatMisses?: number;
 };
-const TIMING = { fileMs: 120_000, execStartMs: 30_000, resumeMs: 10_000, heartbeatMs: 15_000, beatTimeoutMs: 5_000, beatMisses: 3 } satisfies Required<OpenSandboxTiming>;
+const TIMING = { fileMs: 120_000, resumeMs: 10_000, heartbeatMs: 15_000, beatTimeoutMs: 5_000, beatMisses: 3 } satisfies Required<OpenSandboxTiming>;
 
 /**
  * The routes of the sandbox manager that `ComposeWorkspace` speaks, mapped onto agentd's, through the lifecycle server's proxy and execd's tunnel. What a sandbox's death looks like is mapped too: a container that is
@@ -479,25 +488,28 @@ function agentBridge(backend: OpenSandboxWorkspaceProvider, sid: string, sandbox
 				else init.signal.addEventListener("abort", kill, { once: true });
 			}
 			// One request, which the proxy must begin to answer in time; a stream that has begun may go on as long as its command does.
+			// A command's request is answered when its first output is, which may be a long time: it has no deadline, and is watched instead, from the moment it is asked for.
 			const lost = new AbortController();
-			const headersMs = resuming ? timing.resumeMs : starting ? timing.execStartMs : timing.fileMs;
+			const stopWatching = starting ? watch(lost) : () => {};
 			const slow = new AbortController();
-			const timer = setTimeout(() => slow.abort(), headersMs);
+			const timer = starting ? undefined : setTimeout(() => slow.abort(), resuming ? timing.resumeMs : timing.fileMs);
 			const signal = AbortSignal.any([...(init.signal ? [init.signal] : []), slow.signal, lost.signal]);
 			let res: Response;
 			try {
 				res = await backend.agentd(sid, sandboxId, method, `${route}${url.search}`, { ...(init.json !== undefined ? { json: init.json } : { body: init.body }), ...(init.headers ? { headers: init.headers } : {}), signal });
 			} catch (error) {
+				stopWatching();
 				if (!slow.signal.aborted || init.signal?.aborted) throw error;
 				res = refuse(504, "The workspace's agent did not answer", "agentd_unreachable");
 			} finally {
 				clearTimeout(timer);
 			}
+			if (!(res.ok && starting && res.body)) stopWatching();
 			if (resuming) {
 				unanswered = res.status >= 500 && state !== undefined ? unanswered + 1 : 0;
 				if (unanswered >= UNANSWERED_RESUMES) return refuse(404, "the sandbox's agent does not answer", "exec_not_found");
 			}
-			if (res.ok && starting && res.body) return watched(res, lost);
+			if (res.ok && starting && res.body) return new Response(res.body.pipeThrough(new TransformStream({ flush: stopWatching })), { status: res.status, headers: res.headers });
 			if (res.ok) return res;
 			// agentd names its refusal `error` and says it in `message`; the manager's routes, which ComposeWorkspace was written for, do the opposite.
 			const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
@@ -505,8 +517,8 @@ function agentBridge(backend: OpenSandboxWorkspaceProvider, sid: string, sandbox
 		},
 	};
 
-	/** The stream of a command, which is cut (`lost`) when its workspace stops answering for good: the server says it is gone, or says it runs and its agent misses several asks in a row. A paused sandbox or an unreachable server is no such thing. */
-	function watched(res: Response, lost: AbortController): Response {
+	/** Watches a command's workspace while it runs: `lost` is aborted when the server says the sandbox is gone, or says it runs and its agent misses several asks in a row. A paused sandbox or an unreachable server is no such thing. Returns what stops the watch. */
+	function watch(lost: AbortController): () => void {
 		let misses = 0;
 		let busy = false;
 		const stop = () => clearInterval(beat);
@@ -528,7 +540,7 @@ function agentBridge(backend: OpenSandboxWorkspaceProvider, sid: string, sandbox
 			}
 		}, timing.heartbeatMs);
 		lost.signal.addEventListener("abort", stop, { once: true });
-		return new Response(res.body!.pipeThrough(new TransformStream({ flush: stop })), { status: res.status, headers: res.headers });
+		return stop;
 	}
 }
 

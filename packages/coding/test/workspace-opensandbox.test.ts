@@ -20,13 +20,13 @@ afterAll(async () => {
 });
 
 const provider = (f = fake(), o: Partial<ConstructorParameters<typeof OpenSandboxWorkspaceProvider>[0]> = {}) =>
-	new OpenSandboxWorkspaceProvider({ serverUrl: SERVER_URL, apiKey: API_KEY, proxy: { url: PROXY_URL, signingKey: EGRESS_KEY }, images: [IMAGE], fetch: f.fetch, sleep: async () => {}, ...o });
+	new OpenSandboxWorkspaceProvider({ serverUrl: SERVER_URL, maxConcurrent: 3, apiKey: API_KEY, proxy: { url: PROXY_URL, signingKey: EGRESS_KEY }, images: [IMAGE], fetch: f.fetch, sleep: async () => {}, ...o });
 
 const spec = (sessionId: string, o: Partial<WorkspaceSpec> = {}): WorkspaceSpec => ({
 	sessionId,
 	image: IMAGE,
 	repo: { url: "https://example.test/repo.git", ref: "main", branch: "work" },
-	limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: 5 },
+	limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 1024, wallClockMin: 5 },
 	egress: { allow: ["github.com", "front.pim.internal"] },
 	gitAuth: { mode: "none" },
 	...o,
@@ -43,13 +43,13 @@ const run = async (ws: { exec(cmd: string[], o: { timeoutMs: number }): AsyncIte
 };
 
 // The conformance suite every backend passes. Its egress case needs a network to enforce a policy on, which only the live suite has.
-runConformanceSuite("opensandbox (stand-in server, real agentd)", () => provider(), { spec: { image: IMAGE }, egress: null });
+runConformanceSuite("opensandbox (stand-in server, real agentd)", () => { const f = fake(); f.policy.limit = 3; return provider(f); }, { spec: { image: IMAGE, limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 1024, wallClockMin: 5 } }, egress: null });
 
 describe("what the provider asks the server for", () => {
 	it("asks for a sandbox that runs agentd, is labelled for its session, has no network policy of the server's and holds no secret of the stack", async () => {
 		const f = fake();
 		const p = provider(f);
-		await p.create(spec("create-1", { limits: { cpu: 1.5, memMiB: 512, diskMiB: 64, pids: 64, wallClockMin: 10 } }));
+		await p.create(spec("create-1", { limits: { cpu: 1.5, memMiB: 512, diskMiB: 64, pids: 1024, wallClockMin: 10 } }));
 		const post = f.requests.find((r) => r.method === "POST" && r.path === "/v1/sandboxes")!;
 		const body = post.body as { image: { uri: string }; entrypoint: string[]; resourceLimits: Record<string, string>; timeout: number; metadata: Record<string, string>; env: Record<string, string>; networkPolicy?: unknown };
 		expect(body).toMatchObject({ image: { uri: IMAGE }, entrypoint: AGENTD_ENTRYPOINT, resourceLimits: { cpu: "1.5", memory: "512Mi" }, timeout: 600, metadata: { pimSession: "create-1", pimManaged: "1" } });
@@ -72,7 +72,7 @@ describe("what the provider asks the server for", () => {
 		await provider(f).create(spec("proxy-1", { egress: { allow: ["GitHub.com", "*.npmjs.org"] } }));
 		const env = (f.requests.find((r) => r.method === "POST" && r.path === "/v1/sandboxes")!.body as { env: Record<string, string> }).env;
 		const url = new URL(env.HTTPS_PROXY!);
-		expect([url.protocol, url.host, url.username]).toEqual(["http:", "172.29.250.254:3128", "pim"]);
+		expect([url.protocol, url.host, url.username]).toEqual(["http:", "172.29.250.1:3128", "pim"]);
 		expect(env.HTTP_PROXY).toBe(env.HTTPS_PROXY);
 		expect(env.https_proxy).toBe(env.HTTPS_PROXY);
 		// Hostnames are lowercased and listed once; the token is the proxy's own format, which it verifies (sandbox-manager/test/proxy.test.js).
@@ -100,13 +100,39 @@ describe("what the provider asks the server for", () => {
 
 	it("uses the session's lifetime as the sandbox's timeout, and a day when it has none", async () => {
 		const f = fake();
-		await provider(f).create(spec("life-1", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: null } }));
-		await provider(f, { maxLifetimeMin: 90 }).create(spec("life-2", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: null } }));
-		await provider(f).create(spec("life-3", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: 0.5 } }));
+		await provider(f).create(spec("life-1", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 1024, wallClockMin: null } }));
+		await provider(f, { maxLifetimeMin: 90 }).create(spec("life-2", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 1024, wallClockMin: null } }));
+		await provider(f).create(spec("life-3", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 1024, wallClockMin: 0.5 } }));
 		const timeouts = f.requests.filter((r) => r.method === "POST").map((r) => (r.body as { timeout: number }).timeout);
 		// The server's own minimum is 60 seconds.
 		expect(timeouts).toEqual([86_400, 5_400, 60]);
 		expect(provider(f).capabilities).toMatchObject({ sessionMaxMin: 1440, keepAlive: true, suspendResume: false, snapshot: false, environmentSnapshots: false, egressInjection: false, keepVolume: false });
+	});
+
+	it("states every limit it gives, and refuses, with the reason, one it cannot: fewer processes than the server gives all, and a disk limit the storage cannot hold", async () => {
+		const f = fake();
+		const p = provider(f);
+		await expect(p.create(spec("limits-1", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: 5 } }))).rejects.toMatchObject({ name: "WorkspaceUnsupportedError", message: expect.stringMatching(/1024 processes.*64 asked for/) });
+		expect(f.requests.filter((r) => r.method === "POST")).toEqual([]);
+		await p.create(spec("limits-2", { limits: { cpu: 1, memMiB: 256, diskMiB: 2048, pids: 4096, wallClockMin: 5 } }));
+		expect((f.requests.find((r) => r.method === "POST")!.body as { resourceLimits: object }).resourceLimits).toEqual({ cpu: "1", memory: "256Mi", disk: "2048Mi" });
+		// Where the storage cannot bound a disk the create is refused and says what to do, not made without the limit.
+		f.policy.diskQuota = false;
+		await expect(p.create(spec("limits-3"))).rejects.toMatchObject({ name: "WorkspaceUnsupportedError", message: expect.stringMatching(/cannot enforce a workspace's disk limit.*XFS.*PIM_CODING_OPENSANDBOX_DISK=none/) });
+		expect([...f.sandboxes.values()].map((s) => s.metadata.pimSession)).toEqual(["limits-2"]);
+		// An operator who chose to run without one gets a sandbox with none, and the request says none.
+		await provider(f, { disk: "none" }).create(spec("limits-4"));
+		expect((f.requests.filter((r) => r.method === "POST").at(-1)!.body as { resourceLimits: object }).resourceLimits).toEqual({ cpu: "1", memory: "256Mi" });
+		expect(provider(f, { pidsLimit: 256 }).capabilities.maxConcurrent).toBe(3);
+	});
+
+	it("is told by the gate that the host is full, and queues the thread rather than failing it", async () => {
+		const f = fake();
+		f.policy.limit = 1;
+		const p = provider(f);
+		await p.create(spec("full-1"));
+		await expect(p.create(spec("full-2"))).rejects.toBeInstanceOf(WorkspaceCapacityError);
+		expect(await p.create(spec("full-1"))).toMatchObject({ sessionId: "full-1" });
 	});
 
 	it("refuses what the deployment did not allow before asking the server", async () => {
@@ -300,7 +326,7 @@ describe("failures", () => {
 
 	it("cuts the stream of a command whose sandbox stopped answering without dying, as an out-of-memory kill leaves Docker, instead of waiting out the command's timeout", async () => {
 		const f = fake();
-		const p = provider(f, { timing: { heartbeatMs: 100, beatTimeoutMs: 150, beatMisses: 2, resumeMs: 300, execStartMs: 3_000, fileMs: 3_000 } });
+		const p = provider(f, { timing: { heartbeatMs: 100, beatTimeoutMs: 150, beatMisses: 2, resumeMs: 300, fileMs: 3_000 } });
 		const ref = await p.create(spec("frozen-1"));
 		const ws = (await p.get(ref))!;
 		const events: ExecEvent[] = [];
@@ -320,7 +346,7 @@ describe("failures", () => {
 			process.kill(pid, "SIGCONT");
 		}
 		// While the sandbox is only paused, the same silence is not a death: its commands are waited for.
-		const p2 = provider(f, { timing: { heartbeatMs: 100, beatTimeoutMs: 150, beatMisses: 2, execStartMs: 3_000 } });
+		const p2 = provider(f, { timing: { heartbeatMs: 100, beatTimeoutMs: 150, beatMisses: 2 } });
 		const ws2 = (await p2.get(ref))!;
 		const out: string[] = [];
 		const waiting = (async () => {
@@ -414,7 +440,7 @@ describe("lifecycle", () => {
 	it("renews a sandbox's expiry on a keepalive, to a full lifetime from now", async () => {
 		const f = fake();
 		const p = provider(f, { maxLifetimeMin: 30 });
-		const ref = await p.create(spec("alive-1", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: 1 } }));
+		const ref = await p.create(spec("alive-1", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 1024, wallClockMin: 1 } }));
 		const before = Date.parse(f.sandboxes.get(ref.id)!.expiresAt);
 		await p.keepAlive(ref);
 		const renewed = Date.parse(f.sandboxes.get(ref.id)!.expiresAt);
@@ -529,7 +555,7 @@ describe("configuration", () => {
 		expect(() => new OpenSandboxWorkspaceProvider({ ...o, apiKey: "short" })).toThrow(/at least 16/);
 		expect(() => new OpenSandboxWorkspaceProvider({ ...o, proxy: { url: PROXY_URL, signingKey: "" } })).toThrow(/signing key/);
 		expect(() => new OpenSandboxWorkspaceProvider({ ...o, proxy: { url: "http://egress-proxy:3128", signingKey: EGRESS_KEY } })).toThrow(/IP address/);
-		expect(() => new OpenSandboxWorkspaceProvider({ ...o, proxy: { url: "http://pim:token@172.29.250.254:3128", signingKey: EGRESS_KEY } })).toThrow(/username or password/);
+		expect(() => new OpenSandboxWorkspaceProvider({ ...o, proxy: { url: "http://pim:token@172.29.250.1:3128", signingKey: EGRESS_KEY } })).toThrow(/username or password/);
 		expect(() => new OpenSandboxWorkspaceProvider({ ...o, images: [] })).toThrow(/image/);
 	});
 });

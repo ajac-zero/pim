@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 /** The lifecycle server's API key and address in tests. */
 export const API_KEY = "test-opensandbox-api-key-0123456789";
 export const SERVER_URL = "http://10.0.0.2:8090";
-export const PROXY_URL = "http://172.29.250.254:3128";
+export const PROXY_URL = "http://172.29.250.1:3128";
 export const EGRESS_KEY = "test-egress-signing-key-0123456789";
 
 const AGENTD = resolve(import.meta.dirname, "../../../../workspace-agentd/server.mjs");
@@ -47,6 +47,8 @@ const freePort = () =>
 export function fakeOpenSandbox() {
 	const sandboxes = new Map<string, Sandbox>();
 	const requests: { method: string; path: string; headers: Headers; body?: unknown }[] = [];
+	/** What the gate in front of the real server does, here in the stand-in: the most sandboxes alive at once (429 `capacity`), and whether the storage can bound a sandbox's disk (400 when not). */
+	const policy: { limit: number; diskQuota: boolean } = { limit: Infinity, diskQuota: true };
 	const outage: { down: boolean; status?: number; agentd?: number; /** How many deletes answer 500 before one works, as when Docker cannot kill a container that just died. */ deleteFails?: number } = { down: false };
 	let pending = 0;
 
@@ -112,6 +114,8 @@ export function fakeOpenSandbox() {
 		if (!id) {
 			if (method === "POST") {
 				const body = JSON.parse(String(init.body)) as Parameters<typeof start>[0] & { image?: { uri: string }; entrypoint?: string[]; resourceLimits?: unknown; networkPolicy?: unknown };
+				if ([...sandboxes.values()].filter((s) => s.state !== "Terminated").length >= policy.limit) return json(429, { code: "capacity", message: `the host runs its limit of ${policy.limit} workspaces` });
+				if ((body.resourceLimits as { disk?: string } | undefined)?.disk && !policy.diskQuota) return json(400, { code: "SANDBOX::INVALID_PARAMETER", message: "resourceLimits.disk is not supported: the storage driver cannot enforce a disk quota" });
 				if (body.networkPolicy) return json(400, { code: "SANDBOX::INVALID_PARAMETER", message: "networkPolicy is not compatible with runtime 'gvisor'" });
 				pending++;
 				try {
@@ -150,6 +154,7 @@ export function fakeOpenSandbox() {
 		requests,
 		sandboxes,
 		outage,
+		policy,
 		get creating() {
 			return pending;
 		},

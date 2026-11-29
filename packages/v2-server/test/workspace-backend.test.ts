@@ -3,7 +3,7 @@ import { workspaceBackend } from "../src/workspace-backend.ts";
 
 const key = "k".repeat(32);
 const base = { PIM_CODING_OPENSANDBOX_URL: "http://172.29.249.2:8090", PIM_CODING_OPENSANDBOX_KEY: key, PIM_CODING_EGRESS_KEY: "e".repeat(32) };
-const spec = (image: string) => ({ sessionId: "s1", image, repo: { url: "", ref: "HEAD", branch: "" }, limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: 5 }, egress: { allow: [] }, gitAuth: { mode: "none" as const } });
+const spec = (image: string) => ({ sessionId: "s1", image, repo: { url: "", ref: "HEAD", branch: "" }, limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 1024, wallClockMin: 5 }, egress: { allow: [] }, gitAuth: { mode: "none" as const } });
 
 describe("which sandbox host a deployment's workspaces run on", () => {
 	it("is none until the environment names one", () => {
@@ -45,6 +45,6 @@ describe("which sandbox host a deployment's workspaces run on", () => {
 		}) as unknown as typeof globalThis.fetch;
 		await workspaceBackend(base, { fetch })!.provider.create(spec("pim-workspace:local")).catch(() => {});
 		await workspaceBackend({ ...base, PIM_CODING_OPENSANDBOX_PROXY_URL: "http://10.9.8.7:3128" }, { fetch })!.provider.create(spec("pim-workspace:local")).catch(() => {});
-		expect(bodies.map((b) => new URL(b.env.HTTPS_PROXY!).host)).toEqual(["172.29.250.254:3128", "10.9.8.7:3128"]);
+		expect(bodies.map((b) => new URL(b.env.HTTPS_PROXY!).host)).toEqual(["172.29.250.1:3128", "10.9.8.7:3128"]);
 	});
 });

@@ -1,6 +1,7 @@
 // The OpenSandbox backend against the REAL stack: the pinned OpenSandbox server, the socket proxy and the egress proxy from deploy/compose/compose.yaml, and gVisor containers made by Docker. Nothing here is faked.
 // It needs Docker with `runsc` registered and the stack up: scripts/opensandbox-live.sh does both and runs this (`pnpm --filter @pim/coding test:live`). The environment says where the stack is:
-//   PIM_LIVE_OPENSANDBOX_URL, PIM_LIVE_OPENSANDBOX_KEY, PIM_LIVE_EGRESS_KEY, PIM_LIVE_PROXY_URL, PIM_LIVE_IMAGE, PIM_LIVE_SERVER_IMAGE, PIM_LIVE_CONTROL_NETWORK, and PIM_LIVE_DOCKER (default `docker`; `sudo docker` where the user is not in the group).
+//   PIM_LIVE_OPENSANDBOX_URL and _KEY (the gate's), PIM_LIVE_SERVER_URL and _KEY (the server's own), PIM_LIVE_EGRESS_KEY, PIM_LIVE_PROXY_URL, PIM_LIVE_IMAGE, PIM_LIVE_SERVER_IMAGE, PIM_LIVE_CONTROL_NETWORK,
+//   PIM_LIVE_MAX_WORKSPACES, PIM_LIVE_DISK (`none` unless the host has project quotas) and PIM_LIVE_DOCKER (default `docker`; `sudo docker` where the user is not in the group).
 // Tests that need the internet (an allowed host, a clone) say so in their names and are skipped, visibly, when this machine has none; every other test runs or fails.
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -9,10 +10,15 @@ import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { claudeCode } from "../../src/harness/claude-code";
+import { codex } from "../../src/harness/codex";
+import { HarnessRunner } from "../../src/harness/runner";
+import type { HarnessEvent } from "../../src/harness/types";
+import { mistralVibe } from "../../src/harness/vibe";
 import { createCodingTools, MemoryToolJournal } from "../../src/tools/index";
 import { runConformanceSuite } from "../../src/workspace/conformance";
 import { OpenSandboxWorkspaceProvider } from "../../src/workspace/opensandbox";
-import { type ExecEvent, type Workspace, type WorkspaceRef, type WorkspaceSpec, WorkspaceUnsupportedError } from "../../src/workspace/types";
+import { type ExecEvent, type Workspace, WorkspaceCapacityError, type WorkspaceRef, type WorkspaceSpec, WorkspaceUnsupportedError } from "../../src/workspace/types";
 
 const need = (name: string) => {
 	const value = process.env[name];
@@ -26,6 +32,11 @@ const PROXY_URL = need("PIM_LIVE_PROXY_URL");
 const IMAGE = need("PIM_LIVE_IMAGE");
 const SERVER_IMAGE = need("PIM_LIVE_SERVER_IMAGE");
 const CONTROL_NETWORK = need("PIM_LIVE_CONTROL_NETWORK");
+// The server itself, reached from the host on loopback with the key only the gate holds: for what the tests do to the server directly. The roles' way in is URL_, the gate.
+const SERVER_URL = need("PIM_LIVE_SERVER_URL");
+const SERVER_KEY = need("PIM_LIVE_SERVER_KEY");
+const MAX_WORKSPACES = Number(need("PIM_LIVE_MAX_WORKSPACES"));
+const DISK = process.env.PIM_LIVE_DISK === "enforce" ? "enforce" : "none";
 const DOCKER = (process.env.PIM_LIVE_DOCKER ?? "docker").split(" ");
 
 const docker = (...args: string[]) => execFileSync(DOCKER[0]!, [...DOCKER.slice(1), ...args], { encoding: "utf8", timeout: 120_000 }).trim();
@@ -37,12 +48,12 @@ const sandboxContainers = (id?: string) => dockerLines("ps", "-a", "--filter", i
 const internet = await fetch("https://example.com", { signal: AbortSignal.timeout(8_000) }).then((r) => r.ok, () => false);
 const online = (title: string, body: () => Promise<void>) => (internet ? it(title, body) : it.skip(`${title} (skipped: this machine cannot reach example.com)`, body));
 
-const provider = (o: Partial<ConstructorParameters<typeof OpenSandboxWorkspaceProvider>[0]> = {}) => new OpenSandboxWorkspaceProvider({ serverUrl: URL_, apiKey: KEY, proxy: { url: PROXY_URL, signingKey: EGRESS_KEY }, images: [IMAGE], ...o });
+const provider = (o: Partial<ConstructorParameters<typeof OpenSandboxWorkspaceProvider>[0]> = {}) => new OpenSandboxWorkspaceProvider({ serverUrl: URL_, apiKey: KEY, proxy: { url: PROXY_URL, signingKey: EGRESS_KEY }, images: [IMAGE], maxConcurrent: MAX_WORKSPACES, disk: DISK, ...o });
 const spec = (sessionId: string, o: Partial<WorkspaceSpec> = {}): WorkspaceSpec => ({
 	sessionId,
 	image: IMAGE,
 	repo: { url: "https://example.test/repo.git", ref: "main", branch: "work" },
-	limits: { cpu: 1, memMiB: 384, diskMiB: 1024, pids: 256, wallClockMin: 20 },
+	limits: { cpu: 1, memMiB: 384, diskMiB: 1024, pids: 1024, wallClockMin: 20 },
 	egress: { allow: ["example.com"] },
 	gitAuth: { mode: "none" },
 	...o,
@@ -89,7 +100,7 @@ afterAll(async () => {
 
 // The same cases every backend passes, now on gVisor containers, including the egress case through the real proxy and a memory limit the kernel enforces.
 runConformanceSuite("opensandbox (real gVisor, real egress proxy)", () => provider(), {
-	spec: { image: IMAGE },
+	spec: { image: IMAGE, limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 1024, wallClockMin: 5 } },
 	egress: { allow: "example.com", allowedUrl: "https://example.com/", blockedUrl: "https://github.com/" },
 	// Past its memory limit a gVisor container is killed whole by the kernel (OOMKilled), not just the process that asked for it: the workspace is lost, the host is not, and what is left is removed on destroy.
 	checkLimit: async (p, s) => {
@@ -110,7 +121,7 @@ runConformanceSuite("opensandbox (real gVisor, real egress proxy)", () => provid
 
 describe("the runtime a workspace really runs in", () => {
 	it("is a gVisor (runsc) container, with no capability, no published port and the limits asked for, on a network with no route out", async () => {
-		const { ref, ws } = await open("live-runtime", { limits: { cpu: 1, memMiB: 384, diskMiB: 1024, pids: 256, wallClockMin: 20 } });
+		const { ref, ws } = await open("live-runtime", { limits: { cpu: 1, memMiB: 384, diskMiB: 1024, pids: 1024, wallClockMin: 20 } });
 		const [container] = sandboxContainers(ref.id);
 		expect(container).toBeTruthy();
 		const i = JSON.parse(docker("inspect", container!))[0];
@@ -126,7 +137,9 @@ describe("the runtime a workspace really runs in", () => {
 		expect(i.Config.User).toBe("10001:10001");
 		// Nothing is published on the host: execd and agentd answer only to the server that is on the network.
 		expect(Object.values(i.NetworkSettings.Ports).every((v) => v === null)).toBe(true);
-		expect(JSON.parse(docker("network", "inspect", "pim-workspaces"))[0].Internal).toBe(true);
+		const network = JSON.parse(docker("network", "inspect", "pim-workspaces"))[0];
+		expect(network.Internal).toBe(true);
+		expect(network.Options["com.docker.network.bridge.enable_icc"]).toBe("false");
 		// And what runs inside is gVisor's kernel, not the host's.
 		const k = await sh(ws, "cat /proc/version; id -u; dmesg 2>/dev/null | head -2");
 		expect(k.stdout).toContain("gvisor");
@@ -155,7 +168,7 @@ describe("the runtime a workspace really runs in", () => {
 	});
 
 	it("has no egress policy of OpenSandbox's to rely on: the server refuses a networkPolicy on this network, and would under gVisor in any case", async () => {
-		const res = await fetch(`${URL_}/v1/sandboxes`, { method: "POST", headers: { "open-sandbox-api-key": KEY, "content-type": "application/json" }, body: JSON.stringify({ image: { uri: IMAGE }, entrypoint: ["tail", "-f", "/dev/null"], resourceLimits: { cpu: "1", memory: "256Mi" }, timeout: 60, networkPolicy: { defaultAction: "deny", egress: [{ action: "allow", target: "example.com" }] } }) });
+		const res = await fetch(`${SERVER_URL}/v1/sandboxes`, { method: "POST", headers: { "open-sandbox-api-key": SERVER_KEY, "content-type": "application/json" }, body: JSON.stringify({ image: { uri: IMAGE }, entrypoint: ["tail", "-f", "/dev/null"], resourceLimits: { cpu: "1", memory: "256Mi" }, timeout: 60, networkPolicy: { defaultAction: "deny", egress: [{ action: "allow", target: "example.com" }] } }) });
 		expect(res.status).toBe(400);
 		expect(((await res.json()) as { message: string }).message).toMatch(/networkPolicy is not (supported when docker network_mode|compatible with runtime 'gvisor')/);
 		expect(sandboxContainers()).toEqual([]);
@@ -264,11 +277,10 @@ describe("what a workspace can reach", () => {
 		expect((await curl(ws, "https://example.com:8443/")).http).toBe("000");
 	});
 
-	it("cannot go around the proxy: with the proxy off, nothing is reached, not the internet, the host, the server's API, the socket proxy or another network", async () => {
+	it("cannot go around the proxy: with the proxy off, nothing is reached, not the internet, the host, the gate, the server, the socket proxy or another network", async () => {
 		const { ws } = await open("live-egress-bypass");
 		const gateway = JSON.parse(docker("network", "inspect", "pim-workspaces"))[0].IPAM.Config[0].Gateway as string;
 		const api = new URL(URL_);
-		const proxy = new URL(PROXY_URL);
 		const reach = async (label: string, target: string) => {
 			const r = await curl(ws, `--noproxy '*' ${target}`);
 			expect(r.http, `${label} (${target}) must not answer: ${r.stderr}`).toBe("000");
@@ -277,20 +289,19 @@ describe("what a workspace can reach", () => {
 		await reach("the internet by name", "https://example.com/");
 		await reach("the internet by address", "https://93.184.216.34/");
 		await reach("a public DNS resolver", "http://1.1.1.1/");
-		await reach("the workspace network's gateway, the host", `http://${gateway}/`);
 		await reach("the host's Docker bridge", "http://172.17.0.1/");
 		await reach("the cloud metadata address", "http://169.254.169.254/");
-		await reach("the OpenSandbox API on its own network", `http://${api.host}/health`);
-		await reach("the OpenSandbox API by name", "http://opensandbox-server:8090/health");
-		await reach("the Docker socket proxy by name", "http://docker-socket-proxy:2375/version");
-		// The server's address on the workspace network is on the same network but nothing listens on the API port there.
-		const serverOnWorkspaces = JSON.parse(docker("inspect", "opensandbox-server"))[0].NetworkSettings.Networks["pim-workspaces"].IPAddress as string;
-		await reach("the OpenSandbox server's address on the workspace network", `http://${serverOnWorkspaces}:8090/health`);
-		// DNS names do not resolve either: there is no resolver that answers for the outside.
+		await reach("the gate, on the roles' network", `http://${api.host}/health`);
+		await reach("the gate's port on the workspaces' own gateway, where only the egress proxy listens", `http://${gateway}:${api.port}/health`);
+		await reach("the OpenSandbox server, on the host's loopback", "http://127.0.0.1:8090/health");
+		await reach("the server's port on the gateway", `http://${gateway}:8090/health`);
+		await reach("the socket proxy by its address on its own network", "http://172.29.248.2:2375/version");
+		await reach("the socket proxy by name", "http://docker-socket-proxy:2375/version");
+		// The egress proxy's admin port is on the host's loopback, not on the gateway a workspace reaches.
+		await reach("the egress proxy's admin port", `http://${gateway}:3129/allow/172.29.250.9`);
 		expect((await sh(ws, "getent hosts example.com || echo unresolved")).stdout).toContain("unresolved");
-		// The egress proxy's admin port is on the network, and refuses a request that has no admin token.
-		expect(await curl(ws, `--noproxy '*' http://${proxy.hostname}:3129/allow/172.29.250.9`)).toMatchObject({ http: "401" });
-		expect(await curl(ws, `--noproxy '*' -X PUT -d '{"hosts":["github.com"]}' http://${proxy.hostname}:3129/allow/172.29.250.9`)).toMatchObject({ http: "401" });
+		// What it can reach on the gateway is the egress proxy, which refuses an unsigned or foreign request.
+		expect((await curl(ws, `--noproxy '*' -x http://${new URL(PROXY_URL).host} https://example.com/`)).http).toBe("000");
 	});
 
 	it("cannot widen its own allowlist: a token signed for other hosts, or with another key, is refused by the proxy", async () => {
@@ -320,29 +331,114 @@ describe("workspaces apart from each other and from the stack's secrets", () => 
 		expect(own).toMatch(/^HTTPS_PROXY=http:\/\/pim:/m);
 	});
 
-	it("can reach a neighbour's ports (one network is shared) but not use them: its execd and agentd refuse every request without that neighbour's own tokens", async () => {
+	it("cannot open a TCP connection to another workspace at all, whatever listens there: its execd, its agentd, or a dev server a person started", async () => {
 		const a = await open("live-iso-a");
 		const b = await open("live-iso-b");
-		const ipB = JSON.parse(docker("inspect", sandboxContainers(b.ref.id)[0]!))[0].NetworkSettings.Networks["pim-workspaces"].IPAddress as string;
+		const addressOf = (id: string) => JSON.parse(docker("inspect", sandboxContainers(id)[0]!))[0].NetworkSettings.Networks["pim-workspaces"].IPAddress as string;
+		const ipA = addressOf(a.ref.id);
+		const ipB = addressOf(b.ref.id);
 		await b.ws.writeFile("private.txt", encode("b's file"));
-		// This workspace's own tokens, read from its processes: the test is only worth anything if they are really there to be sent.
+		// A dev server in B, which B itself reaches.
+		const controller = new AbortController();
+		const devServer = (async () => {
+			for await (const _ of b.ws.exec(["node", "-e", "require('http').createServer((q,r)=>r.end('b-secret')).listen(5173)"], { timeoutMs: 120_000, signal: controller.signal }));
+		})();
+		try {
+			let up = "";
+			for (let i = 0; i < 20 && up !== "b-secret"; i++) {
+				up = (await sh(b.ws, "curl -s -m 2 --noproxy '*' http://127.0.0.1:5173/ || true")).stdout;
+				if (up !== "b-secret") await new Promise((r) => setTimeout(r, 500));
+			}
+			expect(up, "the dev server is up in B").toBe("b-secret");
+			for (const [what, args] of [
+				["a dev server", `http://${ipB}:5173/`],
+				["execd's liveness probe", `http://${ipB}:44772/ping`],
+				["execd", `-X POST -H 'content-type: application/json' -d '{"command":"cat /workspace/private.txt"}' http://${ipB}:44772/command`],
+				["agentd", `http://${ipB}:8787/file?path=private.txt`],
+			] as const) {
+				const r = await curl(a.ws, `--noproxy '*' ${args}`);
+				expect(r.http, `${what} of another workspace must not be reached (${r.stderr})`).toBe("000");
+				expect([7, 28], what).toContain(r.code);
+			}
+			// Nor the other way round, and neither can ping.
+			expect((await curl(b.ws, `--noproxy '*' http://${ipA}:44772/ping`)).http).toBe("000");
+			expect((await sh(a.ws, `ping -c 1 -W 2 ${ipB} >/dev/null 2>&1 && echo reached || echo unreachable`)).stdout.trim()).toBe("unreachable");
+		} finally {
+			controller.abort();
+			await devServer;
+		}
+		// The tokens still protect each workspace's execd and agentd, from the one place that can reach them: the host, through the server's proxy.
+		expect(decode(await b.ws.readFile("private.txt"))).toBe("b's file");
 		const own = (name: string) => `grep -h -a -o '${name}=[^[:cntrl:]]*' /proc/[0-9]*/environ | head -1 | cut -d= -f2`;
 		for (const name of ["EXECD_ACCESS_TOKEN", "AGENTD_TOKEN"]) expect((await sh(a.ws, own(name))).stdout.trim().length, name).toBeGreaterThan(20);
-		// Residual, said plainly: the neighbour's execd answers its liveness probe, which needs no token.
-		expect((await curl(a.ws, `--noproxy '*' http://${ipB}:44772/ping`)).http).toBe("200");
-		for (const [what, args] of [
-			["execd runs a command", `-X POST -H 'content-type: application/json' -d '{"command":"cat /workspace/private.txt"}' http://${ipB}:44772/command`],
-			["execd downloads a file", `'http://${ipB}:44772/files/download?path=/workspace/private.txt'`],
-			["execd lists a directory", `'http://${ipB}:44772/directories/list?path=/workspace'`],
-			["agentd reads a file", `'http://${ipB}:8787/file?path=private.txt'`],
-			["agentd runs a command", `-X POST -d '{"cmd":["cat","private.txt"],"timeoutMs":5000}' http://${ipB}:8787/exec`],
-			["execd with this workspace's own token", `-H "X-EXECD-ACCESS-TOKEN: $(${own("EXECD_ACCESS_TOKEN")})" -X POST -d '{"command":"id"}' http://${ipB}:44772/command`],
-			["agentd with this workspace's own token", `-H "X-Agentd-Token: $(${own("AGENTD_TOKEN")})" 'http://${ipB}:8787/file?path=private.txt'`],
+		const noToken = await fetch(`${SERVER_URL}/v1/sandboxes/${b.ref.id}/proxy/44772/proxy/8787/file?path=private.txt`, { headers: { "open-sandbox-api-key": SERVER_KEY } });
+		expect(noToken.status).toBe(401);
+	});
+
+	it("passes through the gate only what the backend makes: a sandbox of another shape, a route it does not use, execd's own routes and the server's key are all refused", async () => {
+		const post = (body: unknown, key = KEY) => fetch(`${URL_}/v1/sandboxes`, { method: "POST", headers: { "open-sandbox-api-key": key, "content-type": "application/json" }, body: JSON.stringify(body) });
+		const base = { image: { uri: IMAGE }, entrypoint: ["tini", "--", "node", "/opt/agentd/server.mjs"], resourceLimits: { cpu: "1", memory: "256Mi" }, timeout: 120, metadata: { pimSession: "live-gate", pimManaged: "1" }, env: { AGENTD_TOKEN: "x" } };
+		for (const [what, body] of [
+			["execd's isolation extension, which grants CAP_SYS_ADMIN and drops seccomp inside gVisor", { ...base, extensions: { "bootstrap.execd.isolation": "enable" } }],
+			["a host mount", { ...base, volumes: [{ name: "h", mountPath: "/host", host: { path: "/" } }] }],
+			["another image", { ...base, image: { uri: "alpine:3" } }],
+			["another entrypoint", { ...base, entrypoint: ["sh", "-c", "id"] }],
+			["a network policy", { ...base, networkPolicy: { defaultAction: "allow" } }],
+			["an environment variable that is not the backend's", { ...base, env: { LD_PRELOAD: "/x" } }],
+			["a proxy that is not the egress proxy", { ...base, env: { HTTPS_PROXY: "http://pim:x@203.0.113.9:3128" } }],
 		] as const) {
-			const r = await curl(a.ws, `--noproxy '*' ${args}`);
-			expect(r.http, `${what} must be refused`).toBe("401");
+			const res = await post(body);
+			expect(res.status, what).toBe(400);
+			expect(((await res.json()) as { code: string }).code, what).toBe("GATE::REFUSED");
 		}
-		expect(decode(await b.ws.readFile("private.txt"))).toBe("b's file");
+		expect(sandboxContainers(), "nothing was made").toEqual([]);
+		expect((await post(base, SERVER_KEY)).status, "the server's own key is not the gate's").toBe(401);
+		const { ref } = await open("live-gate-routes");
+		const via = (path: string, method: string) => fetch(`${URL_}${path}`, { method, headers: { "open-sandbox-api-key": KEY } });
+		for (const [path, method] of [["/v1/snapshots", "GET"], [`/v1/sandboxes/${ref.id}/snapshots`, "POST"], [`/v1/sandboxes/${ref.id}/endpoints/44772`, "GET"], [`/v1/sandboxes/${ref.id}/proxy/44772/command`, "POST"], [`/v1/sandboxes/${ref.id}/proxy/44772/files/download?path=/etc/passwd`, "GET"], [`/v1/sandboxes/${ref.id}/proxy/44772/proxy/8787/../../command`, "GET"], ["/v1/templates", "GET"]] as const) {
+			expect([403, 404], `${method} ${path}`).toContain((await via(path, method)).status);
+		}
+		expect((await via(`/v1/sandboxes/${ref.id}`, "GET")).status).toBe(200);
+	});
+
+	it("admits no more workspaces than the host is set to run, also when they are asked for together, and the thread queues instead of failing", async () => {
+		const p = provider();
+		const small = { cpu: 0.5, memMiB: 128, diskMiB: 64, pids: 1024, wallClockMin: 5 };
+		const results = await Promise.allSettled(Array.from({ length: MAX_WORKSPACES + 2 }, (_, i) => p.create(spec(`live-cap-${i}`, { limits: small }))));
+		const refs = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+		try {
+			expect(refs).toHaveLength(MAX_WORKSPACES);
+			const refused = results.flatMap((r) => (r.status === "rejected" ? [r.reason as unknown] : []));
+			expect(refused).toHaveLength(2);
+			for (const reason of refused) expect(reason).toBeInstanceOf(WorkspaceCapacityError);
+			expect(sandboxContainers()).toHaveLength(MAX_WORKSPACES);
+			// Room again once one is destroyed.
+			await p.destroy(refs[0]!);
+			refs.shift();
+			refs.push(await p.create(spec("live-cap-after", { limits: small })));
+		} finally {
+			for (const ref of refs) await p.destroy(ref).catch(() => {});
+		}
+	});
+
+	it("says what it cannot bound instead of going without: a process limit below the server's, and a disk limit the host's storage cannot hold", async () => {
+		const p = provider();
+		await expect(p.create(spec("live-pids", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: 5 } }))).rejects.toBeInstanceOf(WorkspaceUnsupportedError);
+		expect(sandboxContainers()).toEqual([]);
+		// Asked to enforce the disk, the server either does (a host with project quotas: the container then carries the limit) or the create is refused with the reason; never a workspace without the limit.
+		const enforcing = provider({ disk: "enforce" });
+		const outcome = await enforcing.create(spec("live-disk", { limits: { cpu: 1, memMiB: 256, diskMiB: 2048, pids: 1024, wallClockMin: 5 } })).then(
+			(ref) => ({ ref }),
+			(error: Error) => ({ error }),
+		);
+		if ("ref" in outcome) {
+			made.push({ provider: enforcing, ref: outcome.ref });
+			expect(JSON.parse(docker("inspect", sandboxContainers(outcome.ref.id)[0]!))[0].HostConfig.StorageOpt).toMatchObject({ size: expect.any(String) });
+		} else {
+			expect(outcome.error).toBeInstanceOf(WorkspaceUnsupportedError);
+			expect(outcome.error.message).toMatch(/cannot enforce a workspace's disk limit.*PIM_CODING_OPENSANDBOX_DISK=none/);
+			expect(sandboxContainers()).toEqual([]);
+		}
 	});
 
 	it("opens only the sandbox made for the session a ref names, on the real server", async () => {
@@ -354,7 +450,7 @@ describe("workspaces apart from each other and from the stack's secrets", () => 
 		expect(sandboxContainers(a.ref.id)).toHaveLength(1);
 		expect(await p.get(a.ref)).not.toBeNull();
 		// A sandbox the stack did not make is neither listed nor touched.
-		const res = await fetch(`${URL_}/v1/sandboxes`, { method: "POST", headers: { "open-sandbox-api-key": KEY, "content-type": "application/json" }, body: JSON.stringify({ image: { uri: IMAGE }, entrypoint: ["tail", "-f", "/dev/null"], resourceLimits: { cpu: "1", memory: "256Mi" }, timeout: 120, metadata: { pimSession: "live-own-b" } }) });
+		const res = await fetch(`${SERVER_URL}/v1/sandboxes`, { method: "POST", headers: { "open-sandbox-api-key": SERVER_KEY, "content-type": "application/json" }, body: JSON.stringify({ image: { uri: IMAGE }, entrypoint: ["tail", "-f", "/dev/null"], resourceLimits: { cpu: "1", memory: "256Mi" }, timeout: 120, metadata: { pimSession: "live-own-b" } }) });
 		const stranger = (await res.json()) as { id: string };
 		try {
 			expect((await p.list({ sessionId: "live-own-b" })).map((w) => w.ref.id)).toEqual([b.ref.id]);
@@ -362,7 +458,7 @@ describe("workspaces apart from each other and from the stack's secrets", () => 
 			await p.destroy({ id: stranger.id, providerId: "opensandbox", sessionId: "live-own-b" });
 			expect(sandboxContainers(stranger.id)).toHaveLength(1);
 		} finally {
-			await fetch(`${URL_}/v1/sandboxes/${stranger.id}`, { method: "DELETE", headers: { "open-sandbox-api-key": KEY } });
+			await fetch(`${SERVER_URL}/v1/sandboxes/${stranger.id}`, { method: "DELETE", headers: { "open-sandbox-api-key": SERVER_KEY } });
 		}
 		// The server refuses a request with no key or a wrong one, and says nothing of the right one.
 		for (const headers of [{} as Record<string, string>, { "open-sandbox-api-key": "wrong" }]) expect((await fetch(`${URL_}/v1/sandboxes`, { headers })).status).toBe(401);
@@ -396,6 +492,105 @@ describe("a repository edited and tested through Pim's coding tools", () => {
 		const commit = await call("git", { subcommand: "commit", args: ["-m", "Greet properly"] });
 		expect(commit.isError, commit.text).toBe(false);
 		expect((await sh(ws, "cd /workspace/repo && git log --oneline | head -1")).stdout).toContain("Greet properly");
+	});
+});
+
+describe("the tools a coding thread runs, through the signed-credential egress proxy", () => {
+	const HOSTS = [...claudeCode.egress, ...codex.egress, ...mistralVibe.egress, "registry.npmjs.org"];
+	const cliWorkspace = async (id: string, allow = HOSTS) => {
+		const { ws } = await open(id, { egress: { allow }, limits: { cpu: 1, memMiB: 768, diskMiB: 1024, pids: 1024, wallClockMin: 20 } });
+		await sh(ws, "mkdir -p /workspace/repo /workspace/.codex && cd /workspace/repo && git init -q");
+		return ws;
+	};
+
+	online("npm and pnpm reach their registry through it and no other host", async () => {
+		const ws = await cliWorkspace("live-pkg");
+		expect((await sh(ws, "cd /workspace && npm view left-pad version 2>&1", { timeoutMs: 90_000 })).stdout.trim()).toMatch(/^\d+\.\d+\.\d+$/);
+		expect((await sh(ws, "cd /workspace && pnpm view left-pad version 2>&1", { timeoutMs: 90_000 })).stdout.trim()).toMatch(/\d+\.\d+\.\d+$/);
+		// A registry that is not on the allowlist is refused, not reached.
+		const refused = await sh(ws, "cd /workspace && npm view left-pad version --registry=https://registry.yarnpkg.com 2>&1; echo exit=$?", { timeoutMs: 90_000 });
+		expect(refused.stdout).not.toMatch(/^\d+\.\d+\.\d+/m);
+		expect(refused.stdout).toMatch(/exit=[1-9]/);
+	});
+
+	// Each vendor CLI is given a made-up key and a request that needs none of Pim's secrets: what it answers is the vendor's own refusal of the key, which means the request left the workspace through the proxy,
+	// with its credentials, to the real API, and came back. A host off the allowlist would show as a connection failure.
+	for (const [cli, command, vendorSays] of [
+		["Claude Code", "ANTHROPIC_API_KEY=sk-ant-bogus timeout 90 claude -p hello 2>&1 | head -5", /Invalid API key/i],
+		["Codex", "CODEX_HOME=/workspace/.codex OPENAI_API_KEY=sk-bogus timeout 90 codex exec --skip-git-repo-check hello 2>&1 | tail -4", /401 Unauthorized.*api\.openai\.com|api\.openai\.com.*401/i],
+		["Mistral Vibe", "MISTRAL_API_KEY=bogus timeout 90 vibe -p hello 2>&1 | tail -4", /Invalid API key/i],
+	] as const) {
+		online(`${cli} reaches its vendor through it and is refused the made-up key by the vendor`, async () => {
+			const ws = await cliWorkspace(`live-cli-${cli.toLowerCase().replace(/\W+/g, "-")}`);
+			const r = await sh(ws, command, { timeoutMs: 150_000 });
+			expect(r.stdout, `${cli} said: ${r.stdout}`).toMatch(vendorSays);
+			expect(r.stdout).not.toMatch(/ECONNREFUSED|ENOTFOUND|\bproxy\b|\bCONNECT\b|tunnel|\b407\b|403 Forbidden/i);
+		});
+	}
+
+	online("Claude Code cannot reach its vendor from a workspace whose allowlist lacks it", async () => {
+		const ws = await cliWorkspace("live-cli-blocked", ["example.com"]);
+		const r = await sh(ws, "ANTHROPIC_API_KEY=sk-ant-bogus timeout 90 claude -p hello 2>&1 | head -5", { timeoutMs: 150_000 });
+		expect(r.stdout).not.toMatch(/Invalid API key/i);
+	});
+
+	// The coding harness runner of Pim, with the three real CLIs and the real workspace: its commands, its stream handling and its parsers on what the CLIs really print. Signed in with a made-up key, each turn
+	// must end the way Pim says a refused login ends, with the key taken out of everything, not hang or crash.
+	for (const [harness, env, sessionId] of [
+		[claudeCode, { ANTHROPIC_API_KEY: "sk-ant-bogus-secret" }, "6f1f6c1e-1111-4222-8333-444455556666"],
+		[codex, { OPENAI_API_KEY: "sk-bogus-secret", CODEX_HOME: "/workspace/.codex" }, "7f1f6c1e-1111-4222-8333-444455556666"],
+		[mistralVibe, { MISTRAL_API_KEY: "bogus-secret" }, "8f1f6c1e-1111-4222-8333-444455556666"],
+	] as const) {
+		online(`HarnessRunner runs ${harness.name} in a real workspace, and a refused key ends the turn as a login the person must redo, without the key in anything`, async () => {
+			const ws = await cliWorkspace(`live-harness-${harness.id}`);
+			const events: HarnessEvent[] = [];
+			const runner = new HarnessRunner({
+				harness,
+				workspace: ws,
+				auth: { mode: "env", env, secrets: Object.values(env).filter((v) => /bogus/.test(v)) },
+				credentials: { restore: async () => ({}) as never, writeBack: async () => {} },
+				lock: { acquire: async () => true, release: async () => {} },
+				journal: { save: () => {}, clear: () => {} },
+				onEvent: (e) => void events.push(e),
+			});
+			expect(await runner.prepare(`op-${harness.id}`, { sessionId, resume: false })).toEqual({ status: "ready" });
+			const result = await runner.run({ prompt: "say hi", sessionId, resume: false, maxBudgetUsd: null, model: null, instructions: "", sessionBefore: { costUsd: 0, usage: null } }, 180_000);
+			expect(result.status).toBe("unanswered");
+			expect(result.reason, JSON.stringify(result)).toBe("login_required");
+			expect(events.some((e) => e.type === "auth_failed")).toBe(true);
+			expect(JSON.stringify([result, events])).not.toContain("bogus-secret");
+		});
+	}
+
+	online("HarnessRunner's abort ends a real CLI turn and leaves no process of it behind", async () => {
+		const ws = await cliWorkspace("live-harness-abort");
+		// A turn that does not end by itself: the CLI is pointed at a listener in the workspace that accepts and never answers.
+		const hang = new AbortController();
+		const listener = (async () => {
+			for await (const _ of ws.exec(["node", "-e", "require('net').createServer(() => {}).listen(5999)"], { timeoutMs: 300_000, signal: hang.signal }));
+		})();
+		const runner = new HarnessRunner({
+			harness: claudeCode,
+			workspace: ws,
+			auth: { mode: "env", env: { ANTHROPIC_API_KEY: "sk-ant-bogus-secret", ANTHROPIC_BASE_URL: "http://127.0.0.1:5999", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } },
+			credentials: { restore: async () => ({}) as never, writeBack: async () => {} },
+			lock: { acquire: async () => true, release: async () => {} },
+			journal: { save: () => {}, clear: () => {} },
+		});
+		const sessionId = "9f1f6c1e-1111-4222-8333-444455556666";
+		await runner.prepare("op-abort", { sessionId, resume: false });
+		const running = runner.run({ prompt: "say hi", sessionId, resume: false, maxBudgetUsd: null, model: null, instructions: "", sessionBefore: { costUsd: 0, usage: null } }, 300_000);
+		await new Promise((r) => setTimeout(r, 6_000));
+		expect((await sh(ws, "pgrep -f '[c]laude -p' | wc -l")).stdout.trim()).not.toBe("0");
+		const started = Date.now();
+		await runner.abort();
+		const result = await running;
+		expect(result).toMatchObject({ status: "unanswered" });
+		expect(Date.now() - started).toBeLessThan(60_000);
+		for (let i = 0; i < 20 && (await sh(ws, "pgrep -f '[c]laude -p' | wc -l")).stdout.trim() !== "0"; i++) await new Promise((r) => setTimeout(r, 500));
+		expect((await sh(ws, "pgrep -f '[c]laude -p' | wc -l")).stdout.trim()).toBe("0");
+		hang.abort();
+		await listener;
 	});
 });
 
@@ -499,7 +694,7 @@ describe("what lasts, and what does not", () => {
 
 	it("is removed by the server when its lifetime runs out, which is the bound on a workspace nobody destroyed", async () => {
 		const p = provider();
-		const ref = await p.create(spec("live-expiry", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: 1 } }));
+		const ref = await p.create(spec("live-expiry", { limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 1024, wallClockMin: 1 } }));
 		made.push({ provider: p, ref });
 		expect(sandboxContainers(ref.id)).toHaveLength(1);
 		let gone = false;

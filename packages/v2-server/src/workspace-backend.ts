@@ -7,7 +7,7 @@ import type { WorkspaceProvider } from "@pim/coding/workspace/types";
 type Env = Readonly<Record<string, string | undefined>>;
 
 /** Where workspaces reach the egress proxy unless `PIM_CODING_OPENSANDBOX_PROXY_URL` says: its address in deploy/compose/compose.yaml. */
-export const DEFAULT_WORKSPACE_PROXY_URL = "http://172.29.250.254:3128";
+export const DEFAULT_WORKSPACE_PROXY_URL = "http://172.29.250.1:3128";
 
 export type WorkspaceBackend = {
 	provider: WorkspaceProvider;
@@ -26,6 +26,9 @@ export function workspaceBackend(env: Env, o: { fetch?: typeof fetch } = {}): Wo
 			apiKey: env.PIM_CODING_OPENSANDBOX_KEY!,
 			proxy: { url: env.PIM_CODING_OPENSANDBOX_PROXY_URL || DEFAULT_WORKSPACE_PROXY_URL, signingKey: env.PIM_CODING_EGRESS_KEY! },
 			images: images.length ? images : [env.PIM_CODING_IMAGE || "pim-workspace:local"],
+			...(env.PIM_CODING_MAX_WORKSPACES ? { maxConcurrent: Number(env.PIM_CODING_MAX_WORKSPACES) } : { maxConcurrent: 4 }),
+			...(env.PIM_CODING_OPENSANDBOX_PIDS_LIMIT ? { pidsLimit: Number(env.PIM_CODING_OPENSANDBOX_PIDS_LIMIT) } : {}),
+			...(env.PIM_CODING_OPENSANDBOX_DISK === "none" ? { disk: "none" as const } : {}),
 			...(o.fetch ? { fetch: o.fetch } : {}),
 		});
 		return { provider, check: () => provider.health() };

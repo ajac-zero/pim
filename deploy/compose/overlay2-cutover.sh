@@ -26,9 +26,11 @@ DJ="${PIM_CUTOVER_DAEMON_JSON:-/etc/docker/daemon.json}"
 IMG="${PIM_CUTOVER_IMAGE_FILE:-/var/lib/pim-docker-overlay2.img}"
 IMG_MIB="${PIM_CUTOVER_IMAGE_MIB:-12288}"
 CAP_MIB="${PIM_CUTOVER_CAP_MIB:-4096}"
-MIN_FREE_MIB="${PIM_CUTOVER_MIN_FREE_MIB:-8704}" # what must stay free after the image is allocated: the backups' upper bound (6.3 GiB) and a margin
-MIN_START_MIB="${PIM_CUTOVER_MIN_START_MIB:-21504}"
-MIN_RETRY_MIB="${PIM_CUTOVER_MIN_RETRY_MIB:-2048}" # a retry that reuses the image file and a verified backup writes only logs and the new Docker state
+# What must be free on the host's own filesystem. `docker load` unpacks the whole images archive into /var/lib/docker/tmp first (moby's tarexport), on the data root's filesystem and not in the XFS: its uncompressed size
+# is the third part below. A run needs the backups (volumes 3.5 GiB and images 2.8 GiB at most), that, and a margin; a retry that reuses a verified backup needs only that unpacked copy and the margin.
+MIN_FREE_MIB="${PIM_CUTOVER_MIN_FREE_MIB:-10240}"   # after the image is allocated: 3.5 + 2.8 + 2.8 GiB and 1 GiB of margin
+MIN_START_MIB="${PIM_CUTOVER_MIN_START_MIB:-22528}" # with no image file yet: that and the 12 GiB image
+MIN_RETRY_MIB="${PIM_CUTOVER_MIN_RETRY_MIB:-2048}"  # the least a reusing retry ever needs
 BASE="${PIM_CUTOVER_BACKUPS:-/var/backups/pim-cutover}"
 LOGDIR="${PIM_CUTOVER_LOGDIR:-/var/log/pim-cutover}"
 B="" # this run's backup directory
@@ -51,6 +53,15 @@ parse_args() {
 			*) echo "unknown argument: $1" >&2; exit 2 ;;
 		esac
 	done
+}
+# What a retry that reuses a backup needs free: the unpacked images (gzip's own record of the archive's size; if it cannot be trusted, as above 4 GiB, what a run without a reused backup needs) and 1 GiB.
+retry_need() {
+	local unc comp need
+	unc="$(gzip -l "$REUSE_DIR/images.tgz" 2> /dev/null | awk 'NR == 2 { print int($2 / 1048576) }')"
+	comp="$(( $(stat -c %s "$REUSE_DIR/images.tgz" 2> /dev/null || echo 0) / 1048576 ))"
+	if [ -z "$unc" ] || [ "$unc" -lt "$comp" ]; then echo "$MIN_FREE_MIB"; return; fi
+	need=$((unc + 1024)); if [ "$need" -lt "$MIN_RETRY_MIB" ]; then need="$MIN_RETRY_MIB"; fi
+	echo "$need"
 }
 # The named volumes (anonymous ones, which Docker names with 64 hex digits, come and go with containers) as: name driver mountpoint in-use-by-a-running-container.
 volume_state() {
@@ -118,7 +129,7 @@ check() {
 	else pass "no daemon.json"; fi
 	# What must be free depends on what a run still has to write: the image (when it does not exist yet), and the backups (unless a verified earlier one is reused).
 	local avail need="$MIN_START_MIB"; avail="$(free_mib)"
-	if [ -e "$IMG" ]; then need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then need="$MIN_RETRY_MIB"; fi; fi
+	if [ -e "$IMG" ]; then need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then need="$(retry_need)"; fi; fi
 	if [ "$avail" -ge "$need" ]; then pass "free ${avail} MiB >= ${need}"; else fail "free ${avail} MiB < ${need}"; fi
 	if [ -n "$REUSE_DIR" ]; then
 		if [ -f "$REUSE_DIR/SHA256SUMS" ] && grep -q ' volumes.tgz$' "$REUSE_DIR/SHA256SUMS" && grep -q ' images.tgz$' "$REUSE_DIR/SHA256SUMS" && (cd "$REUSE_DIR" && sha256sum -c --quiet SHA256SUMS); then pass "the backup in $REUSE_DIR verifies"; else fail "the backup in $REUSE_DIR does not verify"; fi
@@ -229,7 +240,7 @@ run() {
 	timer_pause
 	if [ ! -e "$IMG" ]; then fallocate -l "${IMG_MIB}M" "$IMG"; IMG_MADE=1; fi
 	phase allocated
-	local need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then need="$MIN_RETRY_MIB"; fi
+	local need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then need="$(retry_need)"; fi
 	if [ "$(free_mib)" -lt "$need" ]; then say "only $(free_mib) MiB free after the image: not enough room (needs $need)"; false; fi
 	if [ "$IMG_MADE" = 1 ]; then mkfs.xfs -q "$IMG"; fi
 	docker volume ls -q | sort > "$B/volumes.txt"

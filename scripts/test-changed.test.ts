@@ -14,25 +14,25 @@ describe("selecting which tests a change reaches", () => {
 			"tsconfig.json",
 			"web/tsconfig.app.json",
 		]) {
-			expect(selectRuns(["computer/pim-computer.ts", file])).toEqual({ full: true, reason: `${file} changed` });
+			expect(selectRuns(["services/computer/pim-computer.ts", file])).toEqual({ full: true, reason: `${file} changed` });
 		}
 	});
 
 	it("maps anything outside web/ to the root's Node tests, vitest's --changed to pick which of its tests", () => {
-		expect(selectRuns(["computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: [] });
-		expect(selectRuns(["computer/test/displays.test.ts", "scripts/test-all.mjs"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: [] });
+		expect(selectRuns(["services/computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: [] });
+		expect(selectRuns(["services/computer/test/displays.test.ts", "scripts/test-all.mjs"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: [] });
 	});
 
 	it("maps web/ to the web app's tests", () => {
 		expect(selectRuns(["web/src/main.tsx"])).toEqual({ full: false, root: false, web: true, daemons: false, packages: [] });
-		expect(selectRuns(["web/src/main.tsx", "computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: true, daemons: false, packages: [] });
+		expect(selectRuns(["web/src/main.tsx", "services/computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: true, daemons: false, packages: [] });
 	});
 
 	it("maps the packages web/ imports to the web app's tests too, and other files not", () => {
 		for (const file of ["packages/ui-lang/src/parse.ts", "packages/shared/src/transcript.ts", "packages/shared/src/themes.ts", "packages/shared/src/locales.ts"]) {
 			expect(selectRuns([file])).toMatchObject({ full: false, root: true, web: true, daemons: false });
 		}
-		for (const file of ["computer/pim-computer.ts", "packages/coding/src/tools/index.ts", "packages/triggers/src/spec.ts", "packages/server/src/main.ts"]) {
+		for (const file of ["services/computer/pim-computer.ts", "packages/coding/src/tools/index.ts", "packages/triggers/src/spec.ts", "packages/server/src/main.ts"]) {
 			expect(selectRuns([file])).toMatchObject({ full: false, root: true, web: false, daemons: false });
 		}
 	});
@@ -50,19 +50,19 @@ describe("selecting which tests a change reaches", () => {
 	});
 
 	it("maps each daemon to its own tests, and a daemon's bundle that web/ builds from to the web app's as well", () => {
-		expect(selectRuns(["sandbox-manager/src/main.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
-		expect(selectRuns(["sandbox-manager/hostopsd/test/install.test.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
-		expect(selectRuns(["workspace-agentd/test/agentd.test.mjs"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["services/sandbox-manager/src/main.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["services/sandbox-manager/hostopsd/test/install.test.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["services/workspace-agentd/test/agentd.test.mjs"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 		// What the root's tests read of displayd is its bundle; the rest is its own.
-		expect(selectRuns(["displayd/src/allocator.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
-		expect(selectRuns(["displayd/bundle.js"])).toEqual({ full: false, root: true, web: true, daemons: true, packages: [] });
-		expect(selectRuns(["displayd/bundle.d.ts", "computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: true, daemons: true, packages: [] });
-		expect(selectRuns(["sandbox-manager/src/main.js", "web/src/main.tsx"])).toEqual({ full: false, root: false, web: true, daemons: true, packages: [] });
-		expect(selectRuns(["sandbox-manager/README.md", "docs/reference.md"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["services/displayd/src/allocator.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["services/displayd/bundle.js"])).toEqual({ full: false, root: true, web: true, daemons: true, packages: [] });
+		expect(selectRuns(["services/displayd/bundle.d.ts", "services/computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: true, daemons: true, packages: [] });
+		expect(selectRuns(["services/sandbox-manager/src/main.js", "web/src/main.tsx"])).toEqual({ full: false, root: false, web: true, daemons: true, packages: [] });
+		expect(selectRuns(["services/sandbox-manager/README.md", "docs/reference.md"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 	});
 
-	it("keeps computer/ with the root project, whose node tests run it", () => {
-		expect(selectRuns(["computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: [] });
+	it("keeps services/computer/ with the root project, whose node tests run it", () => {
+		expect(selectRuns(["services/computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: [] });
 	});
 
 	it("runs the whole suite when nothing in the diff maps to a test", () => {
@@ -77,6 +77,6 @@ describe("selecting which tests a change reaches", () => {
 	});
 
 	it("skips empty names and duplicates", () => {
-		expect(selectRuns(["", "computer/pim-computer.ts", "computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: [] });
+		expect(selectRuns(["", "services/computer/pim-computer.ts", "services/computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: [] });
 	});
 });

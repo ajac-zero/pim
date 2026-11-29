@@ -1,4 +1,4 @@
-// An agent's turn on a real paired computer: the real `computer/pim-computer.ts` daemon is paired through the Gate's HTTP pairing route and connects to the Gate; a Runner (a separate
+// An agent's turn on a real paired computer: the real `services/computer/pim-computer.ts` daemon is paired through the Gate's HTTP pairing route and connects to the Gate; a Runner (a separate
 // process role, reaching it only over the Relay's NATS bus) runs `shell` after a person approves it, and reads, writes, edits and refuses files. Without a computer, the tools say so at once.
 import { type ChildProcess, spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -22,7 +22,7 @@ const real = describeWith(hasNats());
 /** A Chrome for the browser test: `PIM_TEST_CHROME`, or the one the orb's agent-browser keeps; the test is skipped without one. */
 const browsers = join(homedir(), ".agent-browser/browsers");
 const CHROME = process.env.PIM_TEST_CHROME ?? (existsSync(browsers) ? readdirSync(browsers, { withFileTypes: true }).map((e) => join(browsers, e.name, "chrome")).find(existsSync) : undefined);
-const COMPUTER = fileURLToPath(new URL("../../../computer/pim-computer.ts", import.meta.url));
+const COMPUTER = fileURLToPath(new URL("../../../services/computer/pim-computer.ts", import.meta.url));
 /** A real 1x1 PNG, which the image endpoint draws. */
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==", "base64");
 

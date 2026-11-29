@@ -1,4 +1,4 @@
-// The real `computer/pim-host.ts`, with the docker backend and a stand-in `docker`, against the Gate: it asks for work with its own token, makes a container for the person who asked for a
+// The real `services/computer/pim-host.ts`, with the docker backend and a stand-in `docker`, against the Gate: it asks for work with its own token, makes a container for the person who asked for a
 // computer (the container's token reaching `docker` only in its environment, with the hardening of the local-computer profile, on a network of its own and with no credential of the stack), reports
 // it done, keeps the containers it made, and removes a person's container and files when their account is gone.
 import { type ChildProcess, spawn } from "node:child_process";
@@ -17,7 +17,7 @@ import { hostRoutes, managedComputerRoutes } from "../src/hostops/routes.ts";
 import { waitFor } from "../../runtime/test/support/rig.ts";
 import { createStack, type Stack } from "./support/stack.ts";
 
-const HOST = fileURLToPath(new URL("../../../computer/pim-host.ts", import.meta.url));
+const HOST = fileURLToPath(new URL("../../../services/computer/pim-host.ts", import.meta.url));
 
 describe("pim-host with the docker backend", () => {
 	let stack: Stack;

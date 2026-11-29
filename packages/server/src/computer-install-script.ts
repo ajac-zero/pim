@@ -1,5 +1,5 @@
 /**
- * `/install.sh`: what installs pim-computer (`computer/pim-computer.ts`) on a person's own machine in one command, which Settings shows with its token:
+ * `/install.sh`: what installs pim-computer (`services/computer/pim-computer.ts`) on a person's own machine in one command, which Settings shows with its token:
  *
  *   curl -fsSL https://pim.example.com/install.sh | sh -s -- computer pimc_…
  *

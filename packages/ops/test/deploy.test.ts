@@ -9,7 +9,7 @@ import { parse, parseAllDocuments } from "yaml";
 import { DEFAULT_POOL_BUDGETS } from "@pim/contracts/db";
 import { loadProcessConfig } from "@pim/contracts/platform";
 import { createPimMetrics } from "../src/observability/signals.ts";
-import { BACKEND_PATHS } from "../../../web-host/src/routes.js";
+import { BACKEND_PATHS } from "../../../services/web-host/src/routes.js";
 
 const ROOT = new URL("../../../", import.meta.url).pathname;
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
@@ -141,7 +141,7 @@ describe("the Compose homelab profile", () => {
 		const frontend = read("deploy/Dockerfile.web");
 		expect(frontend).toMatch(/COPY --from=web \/app\/web\/dist \/app\/dist/);
 		expect(frontend).toMatch(/ENTRYPOINT \["node", "src\/main\.js"\]/);
-		expect(frontend).not.toMatch(/packages\/server\/src|COPY computer|COPY displayd/);
+		expect(frontend).not.toMatch(/packages\/server\/src|COPY services\/(computer|displayd)/);
 		expect(env).toMatch(/^PIM_WEB_IMAGE=ghcr\.io\/ajac-zero\/pim-web:stable$/m);
 	});
 
@@ -154,7 +154,7 @@ describe("the Compose homelab profile", () => {
 		expect(caddy).toMatch(/handle \/artifact-runtime\/\* \{\s*reverse_proxy web:8080/);
 		expect(caddy).toMatch(/handle \{\s*respond 404/);
 		const preview = read("scripts/dev/preview.mjs");
-		expect(preview).toContain('import { isBackendPath } from "../../web-host/src/routes.js"');
+		expect(preview).toContain('import { isBackendPath } from "../../services/web-host/src/routes.js"');
 	});
 
 	it("releases the web app by its own tag: a pim.sh command that replaces only the web container, and rolls its image back on failure", () => {

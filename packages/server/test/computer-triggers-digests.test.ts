@@ -1,7 +1,7 @@
 // The computer's triggers host and the server's side of the protocol compute the same digests, runtime id and envelope: a grant the person made is checked by both against these, so a difference would make every computer source refuse or run unsanctioned.
 import { describe, expect, it } from "vitest";
-import { grantScopeHash as hostGrantScope, TRIGGERS_ENVELOPE as HOST_ENVELOPE, triggersBinding } from "../../../computer/triggers-host.ts";
-import { PROTOCOL as HOST_PROTOCOL, sourceConfigHash as hostConfigHash, type ComputerSource } from "../../../computer/triggers-runtime.ts";
+import { grantScopeHash as hostGrantScope, TRIGGERS_ENVELOPE as HOST_ENVELOPE, triggersBinding } from "../../../services/computer/triggers-host.ts";
+import { PROTOCOL as HOST_PROTOCOL, sourceConfigHash as hostConfigHash, type ComputerSource } from "../../../services/computer/triggers-runtime.ts";
 import { TRIGGERS_ENVELOPE } from "@pim/app/relay";
 import { grantScopeHash, PROTOCOL, runtimeIdOfToken, sourceConfigHash } from "../src/computer-triggers.ts";
 

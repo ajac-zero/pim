@@ -46,7 +46,8 @@ check_toolchain() {
 }
 
 install_dependencies() {
-	pnpm install --frozen-lockfile --prefer-offline
+	# The same step a coding thread's workspace runs (.pim/setup.sh), so an orb and a workspace install alike.
+	npm_config_prefer_offline=true bash .pim/setup.sh
 }
 
 run_step 'Check required Node.js and pinned pnpm toolchain' check_toolchain

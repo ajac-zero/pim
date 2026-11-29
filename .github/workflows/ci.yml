@@ -107,10 +107,10 @@ jobs:
           globs=""
           for daemon in $(printf '%s' "$SCOPE" | jq -r '.daemons[]'); do
             case "$daemon" in
-              displayd) globs="$globs displayd/test/*.test.js" ;;
-              sandbox-manager) globs="$globs sandbox-manager/test/*.test.js sandbox-manager/hostopsd/test/*.test.js" ;;
-              workspace-agentd) globs="$globs workspace-agentd/test/*.test.mjs" ;;
-              web-host) globs="$globs web-host/test/*.test.js" ;;
+              displayd) globs="$globs services/displayd/test/*.test.js" ;;
+              sandbox-manager) globs="$globs services/sandbox-manager/test/*.test.js services/sandbox-manager/hostopsd/test/*.test.js" ;;
+              workspace-agentd) globs="$globs services/workspace-agentd/test/*.test.mjs" ;;
+              web-host) globs="$globs services/web-host/test/*.test.js" ;;
               *) echo "no tests known for $daemon" >&2; exit 1 ;;
             esac
           done
@@ -142,7 +142,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
       - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends tigervnc-standalone-server openbox dbus at-spi2-core xauth xdotool wmctrl python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0
-      - run: pnpm exec vitest run computer/test/desktop-driver.test.ts
+      - run: pnpm exec vitest run services/computer/test/desktop-driver.test.ts
         env:
           PIM_REQUIRE_DESKTOP: "1"
 

@@ -1,5 +1,5 @@
 /**
- * The HTTP surface of the computer host and of host operations, in the shapes the web app and the two daemons (`computer/pim-host.ts`, `sandbox-manager/hostopsd`) were built for:
+ * The HTTP surface of the computer host and of host operations, in the shapes the web app and the two daemons (`services/computer/pim-host.ts`, `services/sandbox-manager/hostopsd`) were built for:
  *
  *   POST /api/computer-host/sync            the host asking for work, with its `pimh_` token
  *   GET / POST / DELETE /api/admin/computer-host   the admin pairing the host and seeing it
@@ -40,7 +40,7 @@ const addressOf = (ctx: Ctx) => String(ctx.req.headers["x-pim-client-ip"] ?? ctx
 
 export function hostRoutes(options: { hostSource?: string; env?: Readonly<Record<string, string | undefined>> } = {}): Route[] {
 	const env = options.env ?? process.env;
-	const source = options.hostSource ?? process.env.PIM_HOST_SOURCE ?? fileURLToPath(new URL("../../../../computer/pim-host.ts", import.meta.url));
+	const source = options.hostSource ?? process.env.PIM_HOST_SOURCE ?? fileURLToPath(new URL("../../../../services/computer/pim-host.ts", import.meta.url));
 	const admin = async (ctx: Ctx) => {
 		const p = await ctx.principal();
 		await ctx.app.identity.authz.enforce(p, "admin:compute");

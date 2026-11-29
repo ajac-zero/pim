@@ -32,4 +32,4 @@ services:
   runner: { volumes: *sources }
   forge: { volumes: *sources }
   maintenance: { volumes: *sources }
-  web: { volumes: ["../../web/dist:/app/dist:ro", "../../web-host/src:/app/web-host/src:ro"] }
+  web: { volumes: ["../../web/dist:/app/dist:ro", "../../services/web-host/src:/app/web-host/src:ro"] }

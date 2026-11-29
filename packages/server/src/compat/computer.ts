@@ -21,7 +21,7 @@ import { BadRequestError, ConflictError, NotFoundError } from "@pim/app/errors";
 import { ok, type Reply, type Route, route } from "@pim/app/http";
 import { filesPath, FILES_ROOT } from "../computer-tools.ts";
 import { installScript } from "../computer-install-script.ts";
-import { displaydBundle } from "../../../../displayd/bundle.js";
+import { displaydBundle } from "../../../../services/displayd/bundle.js";
 
 const MAX_UPLOAD_BYTES = 25_000_000;
 const CHUNK_BYTES = 700_000;
@@ -103,11 +103,11 @@ const pageOf = async (send: (method: string, params?: object, sessionId?: string
 	return targetInfos.find((t) => t.type === "page") ?? null;
 };
 
-/** The triggers runtime's modules, which `pim-computer` fetches from its Pim as it starts (`TRIGGERS_MODULES` in computer/pim-computer.ts), because an installed computer has only that one file. */
+/** The triggers runtime's modules, which `pim-computer` fetches from its Pim as it starts (`TRIGGERS_MODULES` in services/computer/pim-computer.ts), because an installed computer has only that one file. */
 const TRIGGERS_MODULES = ["triggers-host.ts", "triggers-runtime.ts", "triggers-adapters/index.ts", "triggers-adapters/managed.ts", "triggers-adapters/poll.ts", "triggers-adapters/process.ts", "triggers-adapters/stream.ts"];
 
 export function computerRoutes(options: { source?: string } = {}): Route[] {
-	const source = options.source ?? process.env.PIM_COMPUTER_SOURCE ?? fileURLToPath(new URL("../../../../computer/pim-computer.ts", import.meta.url));
+	const source = options.source ?? process.env.PIM_COMPUTER_SOURCE ?? fileURLToPath(new URL("../../../../services/computer/pim-computer.ts", import.meta.url));
 	/** The signed-in person's computer, for a route that calls it: the owner is checked alive and allowed. */
 	const withComputer = async (ctx: Parameters<Route["run"]>[0], capability: string) => {
 		const p = await ctx.principal();
@@ -283,7 +283,7 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 		// Public, as the Worker's were: a machine that has no session fetches them before it has paired, and again to update itself.
 		route("GET", "/install.sh", async ({ origin }) => ({ status: 200, headers: { "content-type": "text/x-shellscript; charset=utf-8", "cache-control": "no-cache" }, raw: installScript(origin) })),
 		route("GET", "/pim-computer.ts", async () => ({ status: 200, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-cache" }, raw: await readFile(source).catch(() => { throw new NotFoundError("This deployment does not carry pim-computer.ts (set PIM_COMPUTER_SOURCE)"); }) })),
-		// displayd, which pim-computer gets from the same Pim to give each thread its own display (displayd/bundle.js): the same bytes for the same files, so a computer can tell by its checksum that it has the newest.
+		// displayd, which pim-computer gets from the same Pim to give each thread its own display (services/displayd/bundle.js): the same bytes for the same files, so a computer can tell by its checksum that it has the newest.
 		route("GET", "/displayd.tar.gz", async () => ({ status: 200, headers: { "content-type": "application/gzip", "cache-control": "no-cache" }, raw: displaydBundle() })),
 		...TRIGGERS_MODULES.map((file) => route("GET", `/${file}`, async () => ({ status: 200, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-cache" }, raw: await readFile(join(dirname(source), file)).catch(() => { throw new NotFoundError(`This deployment does not carry ${file}`); }) }))),
 	];

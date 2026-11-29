@@ -1,4 +1,4 @@
-// Apps with a backend, end to end on the real `computer/pim-computer.ts` daemon: an agent deploys a folder of the person's files with `app_deploy` once the person approves it, the backend
+// Apps with a backend, end to end on the real `services/computer/pim-computer.ts` daemon: an agent deploys a folder of the person's files with `app_deploy` once the person approves it, the backend
 // runs on the computer from a copy of the folder (a binary file byte for byte), the `/hosted/...` address reaches it through the relay, and the person's own routes and the agent's `app_logs`
 // and `app_stop` see it and stop it. Nothing is run before the approval.
 import { type ChildProcess, spawn } from "node:child_process";
@@ -19,7 +19,7 @@ import { type Deployment, base, start, startS3 } from "./support/processes.ts";
 import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
-const COMPUTER = fileURLToPath(new URL("../../../computer/pim-computer.ts", import.meta.url));
+const COMPUTER = fileURLToPath(new URL("../../../services/computer/pim-computer.ts", import.meta.url));
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 
 real("an app with a backend, deployed by an agent", () => {

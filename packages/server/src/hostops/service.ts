@@ -1,6 +1,6 @@
 /**
  * Host operations, ported from v1 (`src/hostops.ts`): a few fixed operations on the machine the stack runs on, such as reading a service's logs, restarting it or deploying a
- * new version, which the admin's majordomo asks for and a small daemon beside the stack (`sandbox-manager/hostopsd`) carries out. The daemon dials out with its own credential
+ * new version, which the admin's majordomo asks for and a small daemon beside the stack (`services/sandbox-manager/hostopsd`) carries out. The daemon dials out with its own credential
  * (`pimhostops_…`, only its digest is kept here) and the stack never holds the Docker socket, so the operations wait in a queue here until it polls, and it reports each
  * result back. Arbitrary shell never runs in any role of the stack: `exec` is a command the daemon runs, as an unprivileged user, on the host.
  *
@@ -17,7 +17,7 @@ import { newId, secret } from "@pim/app/ids";
 
 export const HOST_OPS = ["stats", "deploy", "rollback", "restart", "logs", "set_slot_limit", "exec", "update"] as const;
 export type HostOpName = (typeof HOST_OPS)[number];
-/** The services the daemon may restart or read the logs of: the stack's Compose services, and the daemon itself. Its own copy in `sandbox-manager/hostopsd/validate.js` must say the same (a test checks). */
+/** The services the daemon may restart or read the logs of: the stack's Compose services, and the daemon itself. Its own copy in `services/sandbox-manager/hostopsd/validate.js` must say the same (a test checks). */
 export const HOST_SERVICES = ["caddy", "postgres", "pgbouncer", "nats", "seaweedfs", "gate", "live", "runner", "forge", "maintenance", "web", "canvas", "relay", "pim-computer", "sandbox-manager", "hostopsd"] as const;
 
 export type HostOpState = "queued" | "running" | "succeeded" | "failed" | "rolled_back" | "expired";

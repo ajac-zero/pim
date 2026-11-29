@@ -26,7 +26,7 @@ describe("what a change reaches", () => {
 		expect(jobs(s)).toEqual(["image-web", "lint", "lint-web", "node", "typecheck", "web", "web-build"]);
 		expect(s.typecheck).toEqual({ root: false, packages: [], web: true });
 		// Nothing of the backend: not its packages, not its integration tests, not its image, and nothing of the computer or the daemons.
-		expect(s.packages).toEqual({ rest: [], v2Server: false });
+		expect(s.packages).toEqual({ rest: [], server: false });
 		expect(s.images).toEqual({ backend: false, web: true, computer: false });
 		expect(s.daemons).toEqual([]);
 		expect(s.components).toEqual(["web"]);
@@ -37,7 +37,7 @@ describe("what a change reaches", () => {
 	it("runs the affected backend packages and their dependents, and builds only the backend image, for a change to a package", () => {
 		const s = scope("packages/app/src/apps.ts");
 		expect(s.full).toBe(false);
-		expect(s.packages).toEqual({ rest: ["app"], v2Server: true });
+		expect(s.packages).toEqual({ rest: ["app"], server: true });
 		expect(s.typecheck.packages).toEqual(["app", "server"]);
 		expect(jobs(s)).toEqual(["image-backend", "lint", "node", "packages", "server", "typecheck"]);
 		// The web app, its jobs and its image are untouched.
@@ -45,16 +45,16 @@ describe("what a change reaches", () => {
 		expect(s.jobs["web-build"]).toBe(false);
 		expect(s.images).toEqual({ backend: true, web: false, computer: false });
 		// A leaf package of the backend has no dependents but the server.
-		expect(scope("packages/runtime/src/storage.ts").packages).toEqual({ rest: ["runtime"], v2Server: true });
+		expect(scope("packages/runtime/src/storage.ts").packages).toEqual({ rest: ["runtime"], server: true });
 		expect(scope("packages/runtime/src/storage.ts").components).not.toContain("packages/live");
 	});
 
 	it("fans a shared package out to everything that depends on it, the web app included", () => {
 		const s = scope("packages/shared/src/live-client.ts");
 		expect(s.full).toBe(false);
-		for (const component of ["web", "packages/coding", "packages/triggers", "packages/live", "packages/forge", "packages/app", "packages/server", "computer"]) expect(s.components).toContain(component);
+		for (const component of ["web", "packages/coding", "packages/triggers", "packages/live", "packages/forge", "packages/app", "packages/server", "services/computer"]) expect(s.components).toContain(component);
 		expect(s.components).not.toContain("packages/runtime");
-		expect(s.components).not.toContain("web-host");
+		expect(s.components).not.toContain("services/web-host");
 		expect(s.jobs.web).toBe(true);
 		expect(s.jobs["server"]).toBe(true);
 		expect(s.images).toEqual({ backend: true, web: true, computer: false });
@@ -62,22 +62,22 @@ describe("what a change reaches", () => {
 		expect(scope("packages/live/src/server/hub.ts").jobs.web).toBe(false);
 		const ui = scope("packages/ui-lang/src/index.ts");
 		expect(ui.jobs.web).toBe(true);
-		expect(ui.packages.v2Server).toBe(true);
+		expect(ui.packages.server).toBe(true);
 	});
 
 	it("selects the computer's jobs and the desktop test for the computer and displayd, and the daemons for their own", () => {
-		const s = scope("computer/pim-computer.ts");
+		const s = scope("services/computer/pim-computer.ts");
 		expect(s.node.computer).toBe(true);
 		expect(s.jobs.desktop).toBe(true);
 		expect(s.typecheck.root).toBe(true);
 		// The server serves the computer's files and bundles displayd, so its integration tests run; the web app does not.
-		expect(s.packages.v2Server).toBe(true);
+		expect(s.packages.server).toBe(true);
 		expect(s.jobs.web).toBe(false);
 		expect(s.images).toEqual({ backend: true, web: false, computer: true });
-		expect(scope("sandbox-manager/src/manager.js").daemons).toEqual(["sandbox-manager"]);
-		expect(scope("web-host/src/assets.js").daemons).toEqual(["web-host"]);
-		expect(scope("web-host/src/assets.js").images).toEqual({ backend: false, web: true, computer: false });
-		expect(scope("displayd/src/main.js").packages.v2Server).toBe(true);
+		expect(scope("services/sandbox-manager/src/manager.js").daemons).toEqual(["sandbox-manager"]);
+		expect(scope("services/web-host/src/assets.js").daemons).toEqual(["web-host"]);
+		expect(scope("services/web-host/src/assets.js").images).toEqual({ backend: false, web: true, computer: false });
+		expect(scope("services/displayd/src/main.js").packages.server).toBe(true);
 	});
 
 	it("reads data files by the path, not the directory: a document reaches what reads it, and no other", () => {
@@ -85,7 +85,7 @@ describe("what a change reaches", () => {
 		expect(scope("docs/reference.md").components).toContain("packages/ui-lang");
 		// Its tests re-run, but its code did not change, so what imports it is not reached.
 		expect(scope("docs/reference.md").jobs.web).toBe(false);
-		expect(scope("docs/reference.md").packages).toEqual({ rest: ["ui-lang"], v2Server: false });
+		expect(scope("docs/reference.md").packages).toEqual({ rest: ["ui-lang"], server: false });
 		// Prose nothing reads selects nothing but the aggregate.
 		const docs = scope("docs/apps.md", "README.md");
 		expect(jobs(docs)).toEqual(["lint"]);
@@ -93,7 +93,7 @@ describe("what a change reaches", () => {
 		expect(docs.smoke).toBe(false);
 		// The deployment files reach the deployment checks, and the smoke test, and no image.
 		const deploy = scope("deploy/compose/compose.yaml");
-		expect(deploy.packages).toEqual({ rest: ["ops"], v2Server: false });
+		expect(deploy.packages).toEqual({ rest: ["ops"], server: false });
 		expect(deploy.smoke).toBe(true);
 		expect(deploy.images).toEqual({ backend: false, web: false, computer: false });
 	});
@@ -131,18 +131,18 @@ describe("what a change reaches", () => {
 	it("keeps the web app and the backend apart in the graph and in what each image copies", () => {
 		// What the web app reads: its two packages, and nothing of the backend.
 		expect(readsOf(graph, "web")).toEqual(["packages/shared", "packages/ui-lang"]);
-		for (const backend of ["packages/app", "packages/server", "packages/live", "packages/forge", "packages/runtime", "packages/ops", "computer"]) expect(readsOf(graph, backend)).not.toContain("web");
+		for (const backend of ["packages/app", "packages/server", "packages/live", "packages/forge", "packages/runtime", "packages/ops", "services/computer"]) expect(readsOf(graph, backend)).not.toContain("web");
 		const web = copySources(IMAGES.web, root);
-		expect(web).toEqual(expect.arrayContaining(["web", "web-host/src", "packages/shared", "packages/ui-lang"]));
-		for (const other of ["packages", "packages/server", "packages/app", "computer", "displayd"]) expect(web).not.toContain(other);
+		expect(web).toEqual(expect.arrayContaining(["web", "services/web-host/src", "packages/shared", "packages/ui-lang"]));
+		for (const other of ["packages", "packages/server", "packages/app", "services/computer", "services/displayd"]) expect(web).not.toContain(other);
 		const backend = copySources(IMAGES.backend, root);
-		expect(backend).toEqual(expect.arrayContaining(["packages", "computer", "displayd/src"]));
-		for (const ui of ["web", "web-host", "web-host/src"]) expect(backend).not.toContain(ui);
+		expect(backend).toEqual(expect.arrayContaining(["packages", "services/computer", "services/displayd/src"]));
+		for (const ui of ["web", "services/web-host", "services/web-host/src"]) expect(backend).not.toContain(ui);
 		expect(copySources(IMAGES.computer, root)).not.toContain("web");
 	});
 
 	it("knows every path a package's tests read: a read the graph does not show is declared", () => {
-		const names = ["deploy", "scripts", "docs", "web-host", "computer", "displayd", "web", "sandbox-manager", "workspace-agentd", "config"];
+		const names = ["deploy", "scripts", "docs", "services/web-host", "services/computer", "services/displayd", "web", "services/sandbox-manager", "services/workspace-agentd", "config"];
 		const pattern = new RegExp(`["'\`]((?:${names.join("|")})/[A-Za-z0-9_./@-]*)`, "g");
 		const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.name === "node_modules" ? [] : e.isDirectory() ? files(path.join(dir, e.name)) : [path.join(dir, e.name)]));
 		const unreached: string[] = [];

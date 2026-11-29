@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Which parts of Pim a change reaches, so CI, the image builds and the smoke test run only what it can affect (docs/operations.md, "What CI runs").
 //
-// The unit is a component: each workspace package under packages/, and each top-level directory that holds code (web, web-host, computer, displayd, sandbox-manager,
-// workspace-agentd, deploy, scripts, docs, config). The graph between them is read from the code, not written down: `workspace:` dependencies in package.json, and every
+// The unit is a component: each workspace package under packages/, each daemon under services/ (computer, displayd, sandbox-manager, workspace-agentd, web-host), and each top-level
+// directory that holds code or data (web, deploy, scripts, docs, config). The graph between them is read from the code, not written down: `workspace:` dependencies in package.json, and every
 // import, `new URL(...)` and path literal in a source file that is written relative to it and leads into another component; `DECLARED_INPUTS` adds the few reads that are not
 // written that way (a test that reads a manifest). A change reaches its component and everything that depends on it, transitively, so a shared package fans out to its dependents
 // and a change to the web app reaches none of the backend. Anything not understood is the whole of Pim, never nothing: a file outside every known component, the toolchain
@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 /** Top-level directories that are components, by what they hold. Anything else at the top level is unknown. */
-const TOP_LEVEL = ["web", "web-host", "computer", "displayd", "sandbox-manager", "workspace-agentd", "deploy", "scripts", "docs", "config"];
+const TOP_LEVEL = ["web", "deploy", "scripts", "docs", "config"];
 
 /** Directories no job reads: tooling for the orb, not Pim. */
 const IGNORED_TOP_LEVEL = [".agents", ".amp", ".pim"];
@@ -52,11 +52,11 @@ function walk(dir) {
 	return found;
 }
 
-/** The component a repository-relative path belongs to: `packages/<name>`, a top-level directory, "root" for a file there, or null for what no component owns. */
+/** The component a repository-relative path belongs to: `packages/<name>`, `services/<name>`, a top-level directory, "root" for a file there, or null for what no component owns. */
 export function componentOf(path) {
 	const parts = path.split("/");
 	if (parts.length === 1) return TOP_LEVEL.includes(path) ? path : "root";
-	if (parts[0] === "packages") return parts.length > 2 ? `packages/${parts[1]}` : null;
+	if (parts[0] === "packages" || parts[0] === "services") return parts.length > 2 ? `${parts[0]}/${parts[1]}` : null;
 	if (TOP_LEVEL.includes(parts[0])) return parts[0];
 	return null;
 }
@@ -78,6 +78,7 @@ export function buildGraph(root = ROOT) {
 		components.add(`packages/${entry.name}`);
 		names.set(JSON.parse(readFileSync(join(root, "packages", entry.name, "package.json"), "utf8")).name, `packages/${entry.name}`);
 	}
+	for (const entry of existsSync(join(root, "services")) ? readdirSync(join(root, "services"), { withFileTypes: true }) : []) if (entry.isDirectory()) components.add(`services/${entry.name}`);
 	const reads = [];
 	const seen = new Set();
 	const read = (from, path) => {
@@ -120,7 +121,7 @@ export function buildGraph(root = ROOT) {
 export const readsOf = (graph, component) => graph.reads.filter((r) => r.from === component).map((r) => r.path).sort();
 
 /** The components that hold code. The rest (deploy, docs, config) hold data that code reads: a change to it re-tests its readers, and goes no further. */
-const CODE = (component) => component === "scripts" || component === "web" || component === "web-host" || component === "computer" || component === "displayd" || component === "sandbox-manager" || component === "workspace-agentd" || component.startsWith("packages/");
+const CODE = (component) => component === "scripts" || component === "web" || component.startsWith("services/") || component.startsWith("packages/");
 
 /**
  * The components a set of changed files reaches. A changed file reaches the component that holds it (unless it is prose no code is part of) and every component that reads a path
@@ -180,9 +181,9 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 		const images = Object.fromEntries(Object.keys(IMAGES).map((name) => [name, image(name)]));
 		const proseOnly = !full && changed.every((f) => PROSE.some((p) => p.test(f)) || IGNORED_TOP_LEVEL.includes(f.split("/")[0]));
 		const checks = {
-			typecheck: { root: full || has("computer") || direct("scripts"), packages: full ? graph.components.filter((c) => c.startsWith("packages/")).map((c) => c.slice(9)) : packages, web: has("web") },
-			packages: { rest: packages.filter((p) => p !== "server"), v2Server: packages.includes("server") },
-			daemons: ["displayd", "sandbox-manager", "workspace-agentd", "web-host"].filter((d) => has(d)),
+			typecheck: { root: full || has("services/computer") || direct("scripts"), packages: full ? graph.components.filter((c) => c.startsWith("packages/")).map((c) => c.slice(9)) : packages, web: has("web") },
+			packages: { rest: packages.filter((p) => p !== "server"), server: packages.includes("server") },
+			daemons: ["displayd", "sandbox-manager", "workspace-agentd", "web-host"].filter((d) => has(`services/${d}`)),
 		};
 		return {
 			full,
@@ -194,12 +195,12 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 				"lint-web": has("web"),
 				typecheck: checks.typecheck.root || checks.typecheck.packages.length > 0 || checks.typecheck.web,
 				web: has("web"),
-				"web-build": has("web") || has("web-host"),
+				"web-build": has("web") || has("services/web-host"),
 				daemons: checks.daemons.length > 0,
-				node: has("computer") || !proseOnly || reached.has("scripts"),
-				desktop: has("computer") || has("displayd"),
+				node: has("services/computer") || !proseOnly || reached.has("scripts"),
+				desktop: has("services/computer") || has("services/displayd"),
 				packages: checks.packages.rest.length > 0,
-				"server": checks.packages.v2Server,
+				"server": checks.packages.server,
 				"image-backend": images.backend,
 				"image-web": images.web,
 				"image-computer": images.computer,
@@ -213,8 +214,8 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 			daemons: checks.daemons,
 			packages: checks.packages,
 			// The root's Node project: the computer's tests when the computer is reached, and the repository's own scripts' tests (the import rules, the coverage matrix) for anything but prose.
-			node: { computer: has("computer"), scripts: !proseOnly || reached.has("scripts") },
-			desktop: has("computer") || has("displayd"),
+			node: { computer: has("services/computer"), scripts: !proseOnly || reached.has("scripts") },
+			desktop: has("services/computer") || has("services/displayd"),
 			images,
 			// The smoke test boots the whole stack from the two images and the Compose files.
 			smoke: full || images.backend || images.web || changed.some((f) => inside(f, "deploy/compose") || inside(f, "scripts/compose") || inside(f, "scripts/backup")),

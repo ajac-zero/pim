@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Releases a second web build on a running development preview while a page is open on the first, and again to go back, and reports what the browser saw. The web host is its own
-// process (web-host/): a release is replacing it, as a new web image is in a deployment, and the preview does that when the host is stopped (scripts/dev/preview.mjs: it starts it
+// process (services/web-host/): a release is replacing it, as a new web image is in a deployment, and the preview does that when the host is stopped (scripts/dev/preview.mjs: it starts it
 // again with the build named in <state>/web-source). Nothing else is restarted, so the Pim process, the page's Live socket and its session must be the same throughout.
 //
 //   BASE=http://localhost:8787 STATE=.wrangler/state-v2-dev NEXT=<a second build's dist> BACKEND_PID=<pid of the Pim process> node scripts/web-perf/release-check.mjs

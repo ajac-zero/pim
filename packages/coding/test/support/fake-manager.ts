@@ -17,7 +17,7 @@ const refusal = (error: unknown): Response | null => {
 type FakeNodes = Map<string, { type: string; target?: string }>;
 
 /**
- * A fetch stub that speaks the sandbox-manager's route contract (sandbox-manager/README.md), backed by a FakeWorkspaceProvider. Where the real manager differs from the fake's workspace it follows the manager: `stat` describes a symlink itself, a deleted-with-keepVolume session is listed as gone, exec and files on a stopped session are 409, and `/exec/stream` answers NDJSON as the command prints. `readlink -f` is a command of the fake's shell.
+ * A fetch stub that speaks the sandbox-manager's route contract (services/sandbox-manager/README.md), backed by a FakeWorkspaceProvider. Where the real manager differs from the fake's workspace it follows the manager: `stat` describes a symlink itself, a deleted-with-keepVolume session is listed as gone, exec and files on a stopped session are 409, and `/exec/stream` answers NDJSON as the command prints. `readlink -f` is a command of the fake's shell.
  *
  * A test can make things go wrong as they do for real. `crash` kills a session's container: its streams break and its daemon stops answering (502 `agentd_unreachable`) while the manager still lists it as running; with `restart`, the host came back and the manager reconciled, keeping the crashed session's volume as a kept one (gone) or, with `volume: "lost"`, having lost it with the host's disk. While `outage.down` is set the manager can't be reached at all, as while it restarts; streams already open go on.
  */
@@ -105,7 +105,7 @@ export function fakeManager(max = 3) {
 				throw error;
 			}
 		}
-		// Environment snapshots, as the V1 manager keeps them per user (sandbox-manager/src/snapshots.js).
+		// Environment snapshots, as the V1 manager keeps them per user (services/sandbox-manager/src/snapshots.js).
 		if (url.pathname === "/snapshots" && method === "POST") {
 			const ref = refs.get(body.sessionId);
 			if (!ref) return json(404, { error: "no such session" });

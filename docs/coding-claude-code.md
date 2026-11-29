@@ -53,9 +53,9 @@ A `claude-code` thread's workspace may reach what every coding thread may (Pim's
 
 ## The workspace image
 
-`workspace-agentd/Dockerfile` installs `@anthropic-ai/claude-code`, pinned by `ARG CLAUDE_CODE_VERSION=2.1.311` (npm's `stable` tag on 2026-11-09), globally with npm on the image's Node 22, and `procps` for `pkill`. The build runs `claude --version`, so an image whose CLI doesn't start fails to build.
+`services/workspace-agentd/Dockerfile` installs `@anthropic-ai/claude-code`, pinned by `ARG CLAUDE_CODE_VERSION=2.1.311` (npm's `stable` tag on 2026-11-09), globally with npm on the image's Node 22, and `procps` for `pkill`. The build runs `claude --version`, so an image whose CLI doesn't start fails to build.
 
-It was built on an orb with Docker: `docker build -t pim-workspace:local workspace-agentd` succeeded and printed `2.1.311 (Claude Code)`. The CLI's npm package installs a native binary (about 290 MB) for the platform from an optional dependency.
+It was built on an orb with Docker: `docker build -t pim-workspace:local services/workspace-agentd` succeeded and printed `2.1.311 (Claude Code)`. The CLI's npm package installs a native binary (about 290 MB) for the platform from an optional dependency.
 
 To roll it out on the sandbox host:
 
@@ -66,7 +66,7 @@ docker compose up -d                      # the manager uses the new image for n
 docker run --rm --entrypoint claude pim-workspace:local --version   # 2.1.311 (Claude Code)
 ```
 
-Without compose: `docker build -t pim-workspace:local workspace-agentd` from the repository root. Workspaces that already exist keep the image they were created with; a thread gets the new one with its next workspace. If `ALLOWED_IMAGES` pins the image by digest, put the new digest there and restart the manager.
+Without compose: `docker build -t pim-workspace:local services/workspace-agentd` from the repository root. Workspaces that already exist keep the image they were created with; a thread gets the new one with its next workspace. If `ALLOWED_IMAGES` pins the image by digest, put the new digest there and restart the manager.
 
 To move to a newer CLI, change `CLAUDE_CODE_VERSION`, rebuild, and check `claude --help` for the flags above and a run's stream-json against `packages/coding/src/harness/claude-code.ts` and its fixtures (`packages/coding/test/support/claude-code/`) before deploying.
 

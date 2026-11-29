@@ -108,16 +108,16 @@ Nothing is written to the checkout.
 
 ## The workspace image
 
-`workspace-agentd/Dockerfile` installs Vibe, pinned by `ARG VIBE_VERSION=3.1.0`, with uv, pinned by `ARG UV_VERSION=0.12.9` (from its image, `ghcr.io/astral-sh/uv`). Vibe needs Python 3.12 or later and the image's Debian bookworm has 3.11, so uv installs Vibe with a Python of its own (3.12) in a stage of its own, under `/opt/vibe`; the image copies `/opt/vibe` and links `/usr/local/bin/vibe` into it, and keeps no uv and no caches. The build runs `vibe --version`. The stage works with Docker's legacy builder as well as BuildKit.
+`services/workspace-agentd/Dockerfile` installs Vibe, pinned by `ARG VIBE_VERSION=3.1.0`, with uv, pinned by `ARG UV_VERSION=0.12.9` (from its image, `ghcr.io/astral-sh/uv`). Vibe needs Python 3.12 or later and the image's Debian bookworm has 3.11, so uv installs Vibe with a Python of its own (3.12) in a stage of its own, under `/opt/vibe`; the image copies `/opt/vibe` and links `/usr/local/bin/vibe` into it, and keeps no uv and no caches. The build runs `vibe --version`. The stage works with Docker's legacy builder as well as BuildKit.
 
 `/opt/vibe` is about 485 MB: Vibe's Rust front end (`vibe-rs`, 162 MB, which the `vibe` command `exec`s), its native harness (67 MB), the Python (104 MB), and the bytecode compiled at install (40 MB): `/opt` isn't writable by the workspace's user, so without it Python would compile Vibe's modules again on every turn.
 
-It was built on an orb with Docker: `docker build -t pim-workspace:local workspace-agentd` succeeded and printed `vibe 3.1.0`.
+It was built on an orb with Docker: `docker build -t pim-workspace:local services/workspace-agentd` succeeded and printed `vibe 3.1.0`.
 
-To roll it out on the sandbox host, from the repository's checkout there (here `~/pim-src`) with this change in it, in the same environment the stack was first started with (`MANAGER_TOKEN`, `PROXY_ADMIN_TOKEN` and `AGENTD_TOKEN_SECRET` exported or in `sandbox-manager/.env`):
+To roll it out on the sandbox host, from the repository's checkout there (here `~/pim-src`) with this change in it, in the same environment the stack was first started with (`MANAGER_TOKEN`, `PROXY_ADMIN_TOKEN` and `AGENTD_TOKEN_SECRET` exported or in `services/sandbox-manager/.env`):
 
 ```sh
-cd ~/pim-src && git pull && sandbox-manager/up.sh
+cd ~/pim-src && git pull && services/sandbox-manager/up.sh
 docker run --rm --entrypoint vibe pim-workspace:local --version     # vibe 3.1.0
 docker run --rm --entrypoint codex pim-workspace:local --version    # codex-cli 0.167.0
 ```
@@ -136,4 +136,4 @@ The fixtures in `packages/coding/test/support/vibe/` are real: the real `vibe` i
 - Whether `cost_usd` counts compaction, which Vibe does on long sessions; the export says that `steps` doesn't.
 - Vibe under gVisor with the workspace's limits (`/tmp` is a 64 MiB `noexec` tmpfs there), and the egress proxy refusing `chat.mistral.ai` (checked only with a local proxy that refuses).
 - Tools reached through `run_typescript`, and their entries.
-- `sandbox-manager/up.sh` on the sandbox host.
+- `services/sandbox-manager/up.sh` on the sandbox host.

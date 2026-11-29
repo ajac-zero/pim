@@ -1,10 +1,10 @@
 # Working on Pim
 
-Pim is one self-hosted server (`packages/server`, from one image, with one role per process) on PostgreSQL, NATS and S3, and the web app (`web/`, React), which is its own component: the web host (`web-host/`, its own image) serves it, the backend serves no UI, and a proxy sends each path to one or the other (`web-host/src/routes.js`). Each person's space is the rows of one owner under row-level security; the agents run on pi-durable stored in PostgreSQL (`packages/runtime`). The Cloudflare Worker version (v1) was removed from this branch; the git tag `v1-final` is its last commit. The README pitches the product; `docs/reference.md` explains how it works and its vocabulary, and `docs/operations.md` how it is run. Use the same words: Pim is the platform; a space is one person's own part of it; an agent is what people chat with; a template is an agent shared through the gallery; an app is what an agent builds that people use, with every version kept; a connector is a service an agent works with, such as Gmail. The canvas is the pane beside a chat where files and apps open as tabs; a file's tab is a code editor (`docs/code-editor.md`).
+Pim is one self-hosted server (`packages/server`, from one image, with one role per process) on PostgreSQL, NATS and S3, and the web app (`web/`, React), which is its own component: the web host (`services/web-host/`, its own image) serves it, the backend serves no UI, and a proxy sends each path to one or the other (`services/web-host/src/routes.js`). Each person's space is the rows of one owner under row-level security; the agents run on pi-durable stored in PostgreSQL (`packages/runtime`). The Cloudflare Worker version (v1) was removed from this branch; the git tag `v1-final` is its last commit. The README pitches the product; `docs/reference.md` explains how it works and its vocabulary, and `docs/operations.md` how it is run. Use the same words: Pim is the platform; a space is one person's own part of it; an agent is what people chat with; a template is an agent shared through the gallery; an app is what an agent builds that people use, with every version kept; a connector is a service an agent works with, such as Gmail. The canvas is the pane beside a chat where files and apps open as tabs; a file's tab is a code editor (`docs/code-editor.md`).
 
 ## Packages
 
-`packages/*` are internal pnpm workspace packages (`private`, source-first: their `exports` point at `.ts`, so Vite, tsx and Vitest read them with no build step). `@pim/server` runs them together; the others are how its parts are kept apart. Outside `packages/`: `web/` (the web app), `web-host/` (serves it and keeps its releases; `node --test`), `computer/` (`pim-computer`, `pim-host` and the triggers runtime that run on people's machines), `displayd/`, `sandbox-manager/` and `workspace-agentd/` (standalone daemons), `deploy/` (Compose, Kubernetes, observability) and `scripts/`.
+`packages/*` are internal pnpm workspace packages (`private`, source-first: their `exports` point at `.ts`, so Vite, tsx and Vitest read them with no build step). `@pim/server` runs them together; the others are how its parts are kept apart. Outside `packages/`: `web/` (the web app), `services/web-host/` (serves it and keeps its releases; `node --test`), `services/computer/` (`pim-computer`, `pim-host` and the triggers runtime that run on people's machines), `services/displayd/`, `services/sandbox-manager/` and `services/workspace-agentd/` (standalone daemons), `deploy/` (Compose, Kubernetes, observability) and `scripts/`.
 
 - `@pim/shared` (`packages/shared`): what the server, the web app and the other packages share and that needs no server runtime: locales, themes and Pim's own theme data, transcript projection, the Live client, base64url, HTTP routing, credential redaction, the coding harnesses' disclosures, Standard Webhooks signing.
 - `@pim/ui-lang`: the `ui` block language, with its own unit, limits and fuzz tests.
@@ -25,7 +25,7 @@ A package imports `@pim/shared` and, for the v2 packages, `@pim/contracts` (besi
 Run them one at a time. An orb has 2 CPUs and 3 GB of memory, and parallel runs next to the preview and a browser have run out of memory; `pnpm test` is the exception, running its stages side by side — use `pnpm test:serial` where even that doesn't fit.
 
 ```sh
-pnpm exec vitest run computer/test/displays.test.ts   # one file of the root's Node tests, while iterating
+pnpm exec vitest run services/computer/test/displays.test.ts   # one file of the root's Node tests, while iterating
 pnpm --filter pim-web test                # the web app's tests (seconds)
 pnpm --filter @pim/ui-lang test           # a package's own tests, in seconds: also @pim/shared, @pim/triggers, @pim/coding
 pnpm test:packages                        # every package's tests
@@ -36,14 +36,14 @@ pnpm test                                 # every test, its stages at once
 pnpm check                                # typecheck, lint and test, as CI does
 ```
 
-The root's Node tests (`vitest.config.ts`) are `computer/test/*.test.ts`, which start real processes to test what runs on a person's machine, and `scripts/*.test.ts`: the import rules (`architecture.test.ts`), `pnpm test:changed`'s choices, and the coverage matrix. A package's own tests are in `packages/*/test/`; the v2 packages' run against a real PostgreSQL (and, where they need it, NATS, an S3 server and real processes), each file in a database of its own copied from a template. server tests script the model with pi-ai's faux provider (`faux.setResponses(...)`, and every scripted response must be used); see `packages/server/test/support/`. Extend an existing test file before adding one. The standalone daemons (`displayd/`, `sandbox-manager/`, `workspace-agentd/`) use `node --test`: `pnpm test:daemons`.
+The root's Node tests (`vitest.config.ts`) are `services/computer/test/*.test.ts`, which start real processes to test what runs on a person's machine, and `scripts/*.test.ts`: the import rules (`architecture.test.ts`), `pnpm test:changed`'s choices, and the coverage matrix. A package's own tests are in `packages/*/test/`; the v2 packages' run against a real PostgreSQL (and, where they need it, NATS, an S3 server and real processes), each file in a database of its own copied from a template. server tests script the model with pi-ai's faux provider (`faux.setResponses(...)`, and every scripted response must be used); see `packages/server/test/support/`. Extend an existing test file before adding one. The standalone daemons (`services/displayd/`, `services/sandbox-manager/`, `services/workspace-agentd/`) use `node --test`: `pnpm test:daemons`.
 
 ## Testing
 
 Cut the wall-clock you spend waiting for tests. While iterating, run the one file that covers your change, or `pnpm test:changed`, plus any other file that covers it; never run tests in the background and poll for them with sleep. CI runs on the pull request (`.github/workflows/ci.yml`; a branch without one can be run from the Actions tab), only the jobs the change can reach (`scripts/ci-scope.mjs`, docs/operations.md "What CI runs"), and CI is the authority for whether they pass: don't run the full suite locally just to check a fix. After fixing one failing file, rerun only that file, and the files that cover a change to shared code.
 
 ```sh
-pnpm exec vitest run computer/test/displays.test.ts   # one file, while iterating
+pnpm exec vitest run services/computer/test/displays.test.ts   # one file, while iterating
 (cd packages/server && pnpm exec vitest run test/hostops.test.ts)   # one file of a package
 pnpm test:changed                         # what a diff since origin/main reaches
 # the jobs a change reaches: GitHub CI, on the pull request
@@ -66,7 +66,7 @@ For UI changes, follow `web/DESIGN.md`. Sign in with `agent-browser` through the
 
 ## Code and docs
 
-- Code in `packages/` and `computer/` uses tabs; `web/` uses 2 spaces and Biome. Follow each file's style.
+- Code in `packages/` and `services/computer/` uses tabs; `web/` uses 2 spaces and Biome. Follow each file's style.
 - In code the older names remain: an app is still an artifact (`packages/app/src/apps.ts`, `/api/artifacts`) and a connector is still an app (`DirectoryApp`, `/api/app-directory`). Renaming the code and the API is a later change.
 - Comments and docs are plain prose about what something is for, in full sentences, as in `packages/server/src/roles.ts` and `docs/`. Update the README or `docs/` when behavior they describe changes. Plans, proposals, design history and implementation handoffs belong in the [Pim Notion design page](https://www.notion.so/41beb0d9a8ce8155b3dcd428be73dd30), not in this repository. Do not open documentation-only PRs. Keep repository documentation focused on current usage, setup, operations and contributor instructions; update it alongside behavior changes.
 - A tool with effects outside the conversation asks first: list its action in `NEEDS_APPROVAL` (`packages/app/src/authz.ts`) and use `askFirst` (`packages/server/src/tool-approval.ts`), so it runs only after approval. Tools are defined as the other `*-tools.ts` files in `packages/server/src/` do and registered in `agent-host.ts` (`docs/extensions.md`).

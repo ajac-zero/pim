@@ -1,5 +1,5 @@
 /**
- * The computer host, ported from v1 (`src/computer-host.ts`, `src/directory.ts`): a machine of the operator's, running `computer/pim-host.ts`, that keeps one computer for each
+ * The computer host, ported from v1 (`src/computer-host.ts`, `src/directory.ts`): a machine of the operator's, running `services/computer/pim-host.ts`, that keeps one computer for each
  * person who asks for one. The admin pairs it in Settings → Deployment, which makes its `pimh_` token (a `token_consumers` row of the admin, kind host, scope `host:sync`; only the
  * token's digest is kept). The host needs no open port and is outside the control plane: it asks this process for work at `/api/computer-host/sync` every few seconds, with its own
  * machine credential, and reports what it did with the work it took before. Each request is to make a person's computer or to remove one.

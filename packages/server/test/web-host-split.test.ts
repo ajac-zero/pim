@@ -1,5 +1,5 @@
 // The backend and the web app are separate components. One real Pim process (every role, as the preview runs it) has no web app: it answers the paths that are its own and 404s the
-// rest, even where the old variables that once pointed it at a build are set. The web app is its own process (web-host/), and releasing a new interface is starting its new
+// rest, even where the old variables that once pointed it at a build are set. The web app is its own process (services/web-host/), and releasing a new interface is starting its new
 // image: the Pim process (its pid, its start, a signed-in browser's Live socket, its session) is the same one before, through and after, and a page opened on the release before
 // still gets its scripts.
 import { spawn } from "node:child_process";
@@ -15,7 +15,7 @@ import { type Deployment, envFor, startS3 } from "./support/processes.ts";
 import { createStack, describeWith, freePort, hasNats, startNats } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
-const WEB_HOST = fileURLToPath(new URL("../../../web-host/src/main.js", import.meta.url));
+const WEB_HOST = fileURLToPath(new URL("../../../services/web-host/src/main.js", import.meta.url));
 
 function build(dir: string, name: string, chunk?: string) {
 	mkdirSync(join(dir, "assets"), { recursive: true });

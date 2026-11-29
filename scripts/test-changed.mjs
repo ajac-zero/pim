@@ -3,7 +3,7 @@
 // suite every time: `pnpm test:changed`. It diffs against origin/main (HEAD~1 when there is no
 // origin/main, or the ref given as an argument) and picks what to run: the whole suite when
 // configuration changed or nothing maps to a test, otherwise vitest's own --changed over the
-// root's Node tests (computer/test and scripts/*.test.ts), plus the web app's tests when web/ or a package it imports changed, the
+// root's Node tests (services/computer/test and scripts/*.test.ts), plus the web app's tests when web/ or a package it imports changed, the
 // tests of each package under packages/ a change is in, and the daemons' tests when one of them changed. The whole
 // suite itself runs in GitHub CI on the pushed branch, never locally (AGENTS.md).
 import { spawnSync } from "node:child_process";
@@ -29,7 +29,7 @@ function prose(file) {
 }
 
 /** The files and directories outside web/ that it imports, so a change to one reaches the web app's tests and types. */
-const SHARED_WITH_WEB = ["packages/shared/", "packages/ui-lang/", "displayd/bundle."];
+const SHARED_WITH_WEB = ["packages/shared/", "packages/ui-lang/", "services/displayd/bundle."];
 
 /** The name of the package a file is in (`@pim/shared` for packages/shared/...), or null. */
 const packageOf = (file) => /^packages\/([^/]+)\//.exec(file)?.[1] ?? null;
@@ -38,10 +38,10 @@ const packageOf = (file) => /^packages\/([^/]+)\//.exec(file)?.[1] ?? null;
 const packageTest = (file) => /^packages\/[^/]+\/test\//.test(file) && !file.includes("/test/support/");
 
 /** The standalone daemons, each with its own `node --test` tests (`pnpm test:daemons`). */
-const DAEMONS = ["displayd/", "sandbox-manager/", "workspace-agentd/", "web-host/"];
+const DAEMONS = ["services/displayd/", "services/sandbox-manager/", "services/workspace-agentd/", "services/web-host/"];
 
 /** Whether a root test reads a file of a daemon: only displayd's bundle, which the computer's install test checks. */
-const readByRootTests = (file) => file.startsWith("displayd/bundle.");
+const readByRootTests = (file) => file.startsWith("services/displayd/bundle.");
 
 /** What `pnpm test:changed` runs for a diff's files: the whole suite and why, or the projects it maps the change to. */
 export function selectRuns(changed) {

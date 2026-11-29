@@ -192,7 +192,7 @@ services:
       retries: 6
       start_period: 20s
 
-  # The web app, on its own (deploy/Dockerfile.web, web-host/): it serves the interface and nothing else, and has no database, secret or backend dependency, so it starts, restarts and is
+  # The web app, on its own (deploy/Dockerfile.web, services/web-host/): it serves the interface and nothing else, and has no database, secret or backend dependency, so it starts, restarts and is
   # replaced without any role noticing, and the other way round. Caddy sends it every path the backend does not own. On starting it publishes the build its image carries into the
   # pim-web volume and keeps the files of earlier releases there for pages still open on them (docs/operations.md, "The web app is its own component").
   web:
@@ -275,7 +275,7 @@ services:
   # What agents run on it (after a person approves each command) runs inside this container as the unprivileged `node` user, with only the `pim-files` volume to write to.
   # A container is not a security sandbox for arbitrary code: do not mount the Docker socket or host paths here you would not give an agent.
   pim-computer:
-    # Its own image (deploy/Dockerfile.computer): Node, computer/ and a headless Chromium, with none of the server. It is pulled from the published image; `up --build` makes it from
+    # Its own image (deploy/Dockerfile.computer): Node, services/computer/ and a headless Chromium, with none of the server. It is pulled from the published image; `up --build` makes it from
     # this checkout instead (set PIM_COMPUTER_IMAGE=pim-computer:local to keep it). `pim.sh update` sets PIM_COMPUTER_IMAGE to the digest it pulled.
     build: { context: ../.., dockerfile: deploy/Dockerfile.computer }
     image: ${PIM_COMPUTER_IMAGE:-ghcr.io/ajac-zero/pim-computer:stable}
@@ -305,7 +305,7 @@ services:
   # Set PIM_CODING_MANAGER_URL=http://sandbox-manager:8080 in .env so the forge and gate roles use it. A workspace reaches Pim (its git broker) only through the egress proxy, which tunnels HTTPS to
   # public hostnames, so PIM_PUBLIC_URL must be an https URL the proxy can reach (not http://localhost).
   workspace-image:
-    build: { context: ../../workspace-agentd }
+    build: { context: ../../services/workspace-agentd }
     image: pim-workspace:local
     profiles: [coding]
     entrypoint: ["true"]
@@ -322,7 +322,7 @@ services:
     networks: [control]
 
   egress-proxy:
-    build: { context: ../../sandbox-manager, target: egress-proxy }
+    build: { context: ../../services/sandbox-manager, target: egress-proxy }
     image: pim-egress-proxy:local
     container_name: egress-proxy # the manager connects it to every workspace network by this name
     profiles: [coding]
@@ -332,7 +332,7 @@ services:
     networks: [control, outbound, internal]
 
   sandbox-manager:
-    build: { context: ../../sandbox-manager, target: manager }
+    build: { context: ../../services/sandbox-manager, target: manager }
     image: pim-sandbox-manager:local
     container_name: sandbox-manager # it attaches itself to each workspace network by this name
     restart: unless-stopped
@@ -391,7 +391,7 @@ networks:
   computer: {}
 
 volumes:
-  # Releases of the web app (web-host/src/release.js): the web container publishes into it as it starts and keeps the earlier ones for open pages.
+  # Releases of the web app (services/web-host/src/release.js): the web container publishes into it as it starts and keeps the earlier ones for open pages.
   pim-web: {}
   pim-files: {}
   pim-computer-home: {}

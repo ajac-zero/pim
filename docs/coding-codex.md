@@ -82,14 +82,14 @@ A `codex` thread's workspace may reach what every coding thread may, plus `chatg
 
 ## The workspace image
 
-`workspace-agentd/Dockerfile` installs `@openai/codex`, pinned by `ARG CODEX_VERSION=0.167.0`, globally with npm, next to Claude Code. Its package installs the native binary for the platform from an optional dependency. The build runs `codex --version`, so an image whose CLI doesn't start fails to build.
+`services/workspace-agentd/Dockerfile` installs `@openai/codex`, pinned by `ARG CODEX_VERSION=0.167.0`, globally with npm, next to Claude Code. Its package installs the native binary for the platform from an optional dependency. The build runs `codex --version`, so an image whose CLI doesn't start fails to build.
 
-It was built on an orb with Docker: `docker build -t pim-workspace:local workspace-agentd` succeeded and printed `codex-cli 0.167.0`; `codex exec --help` in it lists the flags above.
+It was built on an orb with Docker: `docker build -t pim-workspace:local services/workspace-agentd` succeeded and printed `codex-cli 0.167.0`; `codex exec --help` in it lists the flags above.
 
-To roll it out on the sandbox host, from the repository's checkout there (here `~/pim-src`) with this change in it, in the same environment the stack was first started with (`MANAGER_TOKEN`, `PROXY_ADMIN_TOKEN` and `AGENTD_TOKEN_SECRET` exported or in `sandbox-manager/.env`; compose refuses to start without the first two, and new values would cut Pim off from the manager):
+To roll it out on the sandbox host, from the repository's checkout there (here `~/pim-src`) with this change in it, in the same environment the stack was first started with (`MANAGER_TOKEN`, `PROXY_ADMIN_TOKEN` and `AGENTD_TOKEN_SECRET` exported or in `services/sandbox-manager/.env`; compose refuses to start without the first two, and new values would cut Pim off from the manager):
 
 ```sh
-cd ~/pim-src && git pull && sandbox-manager/up.sh
+cd ~/pim-src && git pull && services/sandbox-manager/up.sh
 docker run --rm --entrypoint codex pim-workspace:local --version    # codex-cli 0.167.0
 docker run --rm --entrypoint claude pim-workspace:local --version   # 2.1.311 (Claude Code)
 ```

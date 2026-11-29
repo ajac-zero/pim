@@ -19,7 +19,7 @@ export type Computer = {
 };
 
 /**
- * The person's web browser: the Chrome on their computer (see ../../../computer/pim-computer.ts),
+ * The person's web browser: the Chrome on their computer (see ../../../services/computer/pim-computer.ts),
  * which their agents share, as people share one browser across their tasks.
  * The space drives it over the DevTools protocol, through the computer's
  * connection; Chrome starts there when an agent first needs it, keeps its

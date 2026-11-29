@@ -3,7 +3,7 @@
 //
 // It starts, from what is installed on the machine: a private PostgreSQL cluster (the repository's `packages/runtime/scripts/ensure-postgres.sh` installs the binaries),
 // nats-server, an S3 server (s3rver, in this process), the stand-in model (scripts/compose/fake-model.mjs), one Pim process that runs every role (`all-in-one`: the API, no web app),
-// the web host (web-host/) serving the built web app, and a small front door on $PORT (8787) that sends each path to one or the other as Caddy does (web-host/src/routes.js). State is
+// the web host (services/web-host/) serving the built web app, and a small front door on $PORT (8787) that sends each path to one or the other as Caddy does (services/web-host/src/routes.js). State is
 // kept in .wrangler/state-v2-dev: delete that directory for a fresh Pim. The web app is built when it is missing or older than web/src; the web host publishes it as a release when it starts,
 // so after rebuilding web/dist, `amp orb service restart preview` (or just restarting the web host) is a frontend-only release that leaves the backend process running.
 //
@@ -17,7 +17,7 @@ import { connect, createServer } from "node:net";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isBackendPath } from "../../web-host/src/routes.js";
+import { isBackendPath } from "../../services/web-host/src/routes.js";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const state = join(root, ".wrangler", "state-v2-dev");
@@ -156,7 +156,7 @@ run("pim", process.execPath, ["--import", "tsx", "src/main.ts", "all-in-one"], e
 // that file exists, else web/dist, and nothing else is restarted. Stopping it (`kill <pid>`; the pid is in state/web.pid) is therefore a frontend-only release.
 const webSource = () => (existsSync(join(state, "web-source")) ? readFileSync(join(state, "web-source"), "utf8").trim() : dist);
 function startWeb() {
-	const child = spawn(process.execPath, [join(root, "web-host", "src", "main.js")], { cwd: root, env: { ...process.env, PIM_HTTP_PORT: String(ports.web), PIM_WEB_SOURCE: webSource(), PIM_WEB_RELEASES: join(state, "web-releases") }, stdio: ["ignore", "inherit", "inherit"] });
+	const child = spawn(process.execPath, [join(root, "services", "web-host", "src", "main.js")], { cwd: root, env: { ...process.env, PIM_HTTP_PORT: String(ports.web), PIM_WEB_SOURCE: webSource(), PIM_WEB_RELEASES: join(state, "web-releases") }, stdio: ["ignore", "inherit", "inherit"] });
 	writeFileSync(join(state, "web.pid"), String(child.pid));
 	children.push(child);
 	child.on("exit", () => {

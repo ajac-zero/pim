@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The whole suite's independent stages at once — the internal-identifier check, the root's
-// Node tests (computer/test and scripts/*.test.ts), the packages' tests (packages/*), the web app's tests and the daemons' tests — each with its output prefixed with its name, so one stage
+// Node tests (services/computer/test and scripts/*.test.ts), the packages' tests (packages/*), the web app's tests and the daemons' tests — each with its output prefixed with its name, so one stage
 // doesn't wait for the ones before it. The full suite is CI's to run, in shards
 // (`.github/workflows/ci.yml`). `pnpm test:serial` runs the same stages one at a time, for a
 // machine too small to hold them side by side (AGENTS.md).

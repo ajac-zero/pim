@@ -81,7 +81,7 @@ export default defineConfig(({ mode }) => {
       },
       {
         // What this build says of itself, for the page that asks (`/release.json`) and for the web host that publishes
-        // it as a release of its own (web-host/).
+        // it as a release of its own (services/web-host/).
         name: "pim-release",
         generateBundle() {
           this.emitFile({

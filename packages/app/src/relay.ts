@@ -21,7 +21,7 @@ export const OUTDATED = 4410;
 /** The protocol revision of the Relay's calls (pim-computer's `PROTOCOL_VERSION`); a computer that says less is older. */
 export const PROTOCOL_VERSION = 2;
 const FILE_CALL_MS = 30_000;
-/** How every message of the triggers runtime on a computer begins, both ways (computer/triggers-host.ts): the Relay hands them to the space's side of it, not to its own reading of the connection. */
+/** How every message of the triggers runtime on a computer begins, both ways (services/computer/triggers-host.ts): the Relay hands them to the space's side of it, not to its own reading of the connection. */
 export const TRIGGERS_ENVELOPE = '{"type":"triggers","frame":';
 /** The space's side of the triggers runtime a computer carries (the Gate gives the Relay one): started on each connection a computer makes. */
 export interface ComputerTriggersHost {

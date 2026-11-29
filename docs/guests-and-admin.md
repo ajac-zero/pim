@@ -1,6 +1,6 @@
-# Guests, circles, the admin's majordomo and the Gate's limits on V2
+# Guests, circles, the admin's majordomo and the Gate's limits 
 
-What the workstream "admin and guests" added to `pim/v2-canonical`, where it lives and what it does not do. The rows it answers are B1.12, B1.14, B1.18, B2.19, B2.22 and B3.21 of [v2-inventory-coverage.md](v2-inventory-coverage.md), and circle permissions (B1.16's deferred part).
+How guests of a shared bot, circles, the admin's majordomo and the Gate's limits work, where each lives and what it does not do.
 
 ## Guests of a shared bot (`@pim/v2-app/guests`, `packages/v2-server/src/guest-tools.ts`)
 

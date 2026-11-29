@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import pg from "pg";
 import { backupPhysical, restorePhysical } from "../backup/backup.ts";
 import { markRestored, postRestoreSafetyPass, runnerMayStart } from "../backup/reconcile.ts";
-import { FsObjectStore } from "../migration/objects.ts";
+import { FsObjectStore } from "../backup/objects.ts";
 import { need } from "./common.ts";
 
 const [command = "", ...rest] = process.argv.slice(2);

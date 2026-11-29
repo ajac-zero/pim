@@ -1,7 +1,7 @@
 {
   "name": "@pim/triggers",
   "version": "0.1.0",
-  "description": "Pim's triggers: the spec, conditions, the time scheduler, the store, the coordinator, the HTTP contract and connector ingress. Depends on @pim/shared and never on the Worker.",
+  "description": "Pim's triggers: the spec, conditions, validation and the time scheduler that pim-computer's triggers runtime and the application share. Depends on @pim/shared.",
   "private": true,
   "type": "module",
   "license": "FSL-1.1-ALv2",
@@ -13,9 +13,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@earendil-works/pi-durable": "1.5.2",
-    "@pim/shared": "workspace:*",
-    "agents": "0.27.0"
+    "@pim/shared": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24.19.1",

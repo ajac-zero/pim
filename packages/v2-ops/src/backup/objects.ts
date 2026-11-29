@@ -1,7 +1,7 @@
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-/** What the new system's `Objects` port needs from an S3-compatible store; the migration and backup tools use nothing else. */
+/** What the backup tool needs from an S3-compatible store. */
 export interface ObjectStore {
 	put(bucket: string, key: string, bytes: Uint8Array, contentType: string | null): Promise<void>;
 	get(bucket: string, key: string): Promise<Buffer | null>;

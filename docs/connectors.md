@@ -1,6 +1,6 @@
-# v2 connectors, watches and Pim's own MCP server
+# Connectors, watches and Pim's own MCP server
 
-How a person connects services to Pim on v2, what an agent can then do with them, and where each part lives. It covers the directory (`/api/app-directory`), native connectors (Gmail, Google Drive, Spotify), OAuth sign-in to remote MCP servers, per-tool permissions, watches, and Pim as an MCP server. Ported from v1's `src/extensions/{app-directory,native-apps,gmail,google,google-drive,spotify,popular-apps,app-events}.ts` and `src/mcp-server.ts`.
+How a person connects services to Pim to Pim, what an agent can then do with them, and where each part lives. It covers the directory (`/api/app-directory`), native connectors (Gmail, Google Drive, Spotify), OAuth sign-in to remote MCP servers, per-tool permissions, watches, and Pim as an MCP server.
 
 ## What a connection is
 
@@ -41,7 +41,7 @@ One row of `pim_app.connectors` per connection, owner-scoped by row-level securi
 
 `list_connector_events`, `watch_connector_event`, `list_watches`, `stop_watch` (`watch-tools.ts`). A watch is a trigger on a connector's event delivering to the chat that made it, plus a row in `pim_app.watch_subscriptions` (0641): the server is asked `events/subscribe` with the callback `<PIM_PUBLIC_URL>/mcp/events/<owner>/<event_key>`, a fresh Standard Webhooks secret (sealed), and a seven-day grant. Deliveries are verified against the watch's secret (and the subscription id the server named), deduplicated by event id, and fire the triggers on that connector's event with a message starting `[Connector event]` that carries the data, marked as data and not instructions. A verification challenge is answered; a gap or the server ending the subscription is recorded on the watch. The maintenance role subscribes again before a grant runs out (`renewDue`, once a minute); the request is idempotent at the server. Deliveries without Standard Webhooks headers are the older generic connector webhook (HMAC under the connector's own secret). If two watches of one chat share a connector and event name but differ in arguments, an event fires both (v1 fired the one it was bound to).
 
-## Pim as an MCP server (B1.09, B1.31)
+## Pim as an MCP server
 
 `/mcp` is JSON-RPC over HTTP with OAuth 2.1 (`McpOAuth`, `packages/v2-app/src/mcp.ts`): discovery metadata, dynamic client registration of public clients, PKCE (S256), one-hour access tokens and thirty-day rotating refresh tokens as `token_consumers`, a consent page, Settings listing and disconnecting clients, and API tokens accepted as bearers. **Clients re-register after a migration:** v1's registrations, grants and tokens are in `OAUTH_KV` in a library-internal format and are not carried; an MCP client (Claude, ChatGPT) that gets a 401 or `invalid_grant` repeats registration and consent by itself.
 

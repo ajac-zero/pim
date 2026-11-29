@@ -1,5 +1,5 @@
 /**
- * What the agent reads when a trigger fires, kept apart from the host so that what needs no Durable Object can use it (the Worker-free v2 application).
+ * What the agent reads when a trigger fires.
  */
 import type { OlderFirings } from "./time";
 

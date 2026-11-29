@@ -6,7 +6,7 @@ describe("the package's boundary", () => {
 	it("imports nothing of the Worker (src/), the web app or another package than @pim/shared, and no Cloudflare module", () => {
 		const src = resolve(import.meta.dirname, "../src");
 		const files = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".ts"));
-		expect(files.length).toBeGreaterThan(10);
+		expect(files.length).toBeGreaterThan(3);
 		for (const file of files) {
 			const specifiers = [...readFileSync(join(src, file), "utf8").matchAll(/(?:from|import\()\s*["']([^"']+)["']/g)].map((match) => match[1] ?? "");
 			for (const specifier of specifiers) {

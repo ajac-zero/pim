@@ -218,7 +218,7 @@ Each limit is checked against the stored versions before anything is written. Th
 
 ## Acceptance
 
-These requirements were checked by the Cloudflare version's tests, named in the right-hand column (`test/artifacts.test.ts`, `test/people.test.ts` and `test/mcp.test.ts` at the git tag `v1-final`). The v2 server checks them in `packages/v2-app/test/` (`surfaces`, `files`, `domain` and `security`), `packages/v2-server/test/compat-app-bridge.test.ts` and the web app's tests; which test covers which part of apps is in [architecture/v2-inventory-coverage.md](architecture/v2-inventory-coverage.md) (the B4 entries).
+These requirements were checked by the Cloudflare version's tests, named in the right-hand column (`test/artifacts.test.ts`, `test/people.test.ts` and `test/mcp.test.ts` at the git tag `v1-final`). The v2 server checks them in `packages/v2-app/test/` (`surfaces`, `files`, `domain` and `security`), `packages/v2-server/test/compat-app-bridge.test.ts` and the web app's tests.
 
 | Requirement | Checked by |
 | --- | --- |

@@ -1,9 +1,13 @@
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import pg from "pg";
-import { keyFingerprint } from "../crypto/envelope.ts";
-import type { ObjectStore } from "../migration/objects.ts";
-import { sha256 } from "../migration/snapshot.ts";
+import type { ObjectStore } from "./objects.ts";
+
+const sha256 = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
+
+/** A short public fingerprint of a key, for backups: it names the key without revealing it. */
+const keyFingerprint = (key: Uint8Array) => createHash("sha256").update("pim.key-fingerprint.v1").update(key).digest("hex").slice(0, 16);
 
 export type BackupManifest = {
 	readonly format: 1;

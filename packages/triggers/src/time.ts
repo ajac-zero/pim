@@ -6,8 +6,8 @@
  *
  * Everything here is pure: it takes the clock's reading (`now`) and the
  * trigger's durable watermark (`after`) as arguments, and reads nothing else
- * but the runtime's time zone data. Admitting a firing stays the store's
- * (`TriggerStore.admitTimeFiring` in ./store.ts).
+ * but the runtime's time zone data. Admitting a firing is the application's
+ * (`packages/v2-app/src/triggers.ts`).
  *
  * A cron expression is read in its time zone. A local time the expression
  * names that doesn't exist that day, because clocks skip it, is skipped. A

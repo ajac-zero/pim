@@ -5,17 +5,12 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { backupPhysical, restorePhysical } from "../src/backup/backup.ts";
 import { markRestored, postRestoreSafetyPass, runnerMayStart } from "../src/backup/reconcile.ts";
-import { EnvelopeCrypto } from "../src/crypto/envelope.ts";
-import { auditImport } from "../src/migration/audit.ts";
-import { buildLegacySnapshot } from "../src/migration/fixture.ts";
-import { importSnapshot } from "../src/migration/import.ts";
-import { FsObjectStore } from "../src/migration/objects.ts";
-import { SnapshotReader } from "../src/migration/snapshot.ts";
+import { FsObjectStore } from "../src/backup/objects.ts";
 import { loadAllMigrations, migrate } from "../src/pg/migrate.ts";
 import { type EmbeddedPostgres, startEmbeddedPostgres } from "../src/pg/embedded.ts";
 import { FakeProvider, runPendingOperations } from "./support/runner.ts";
 
-const crypto = new EnvelopeCrypto({ k1: Buffer.alloc(32, 1) }, "k1");
+const OBJECTS: [string, string][] = [["ARTIFACTS", "own_ada/app/index.html"], ["ARTIFACTS", "own_ada/app/app.js"], ["BLOBS", "own_ada/img_1.png"], ["BLOBS", "own_ada/img_2.png"], ["BLOBS", "own_bob/notes.txt"]];
 const keys = { APP_CREDENTIALS_KEY: Buffer.alloc(32, 7), "directory.cookie_key": Buffer.alloc(32, 9) };
 
 describe("backup, restore and the post-restore safety pass (real PostgreSQL, physical base backup + archived WAL)", () => {
@@ -23,7 +18,6 @@ describe("backup, restore and the post-restore safety pass (real PostgreSQL, phy
 	let live: EmbeddedPostgres;
 	let pool: pg.Pool;
 	let objects: FsObjectStore;
-	let reader: SnapshotReader;
 	const provider = new FakeProvider();
 	let backupDir: string;
 	let archiveDir: string;
@@ -41,9 +35,7 @@ describe("backup, restore and the post-restore safety pass (real PostgreSQL, phy
 		live = await startEmbeddedPostgres({ dataDir: join(root, "live"), archiveDir });
 		pool = new pg.Pool({ connectionString: live.url(), max: 4 }).on("error", () => undefined);
 		await migrate(pool, await loadAllMigrations());
-		await buildLegacySnapshot(join(root, "snapshot"));
-		reader = new SnapshotReader(join(root, "snapshot"));
-		await importSnapshot(pool, reader, { cutoverId: "cut-1", crypto, objects });
+		for (const [bucket, key] of OBJECTS) await objects.put(bucket, key, Buffer.from(`${bucket}/${key}`), "application/octet-stream");
 
 		// State at the backup point: one operation in flight and one pending.
 		await op("op_x", "purchase:order-1", "in_flight");
@@ -87,7 +79,7 @@ describe("backup, restore and the post-restore safety pass (real PostgreSQL, phy
 		const r = await restore("restore-base", { targetImmediate: true });
 		expect((await r.pool.query("SELECT status FROM pim_ops.external_operations WHERE id IN ('op_x','op_y') ORDER BY id")).rows.map((x) => x.status)).toEqual(["in_flight", "pending"]);
 		expect((await r.pool.query("SELECT count(*) n FROM pim_ops.external_operations WHERE id = 'op_z'")).rows[0].n).toBe("0");
-		expect((await auditImport(r.pool, reader, r.objects, { cutoverId: "cut-1" })).ok).toBe(true);
+		for (const [bucket, key] of OBJECTS) expect((await r.objects.get(bucket, key))?.toString()).toBe(`${bucket}/${key}`);
 		expect(r.manifest.keyMaterial.map((k) => k.name)).toEqual(["APP_CREDENTIALS_KEY", "directory.cookie_key"]);
 		expect(r.manifest.objects).toHaveLength(5);
 
@@ -106,7 +98,7 @@ describe("backup, restore and the post-restore safety pass (real PostgreSQL, phy
 		const summary = await postRestoreSafetyPass(r.pool, { restoreId: "restore-base", backupId: "b1", knownEffects: [{ tenantId: "o_own_ada", idempotencyKey: "http:order-7" }], now: Date.now() });
 		expect(summary.inFlightQuarantined).toBe(1);
 		expect(summary.knownEffectsRecorded).toBe(1);
-		expect(summary.toolTasksHeld).toBe(0); // the import already held them
+		expect(summary.toolTasksHeld).toBe(0);
 		expect(await runnerMayStart(r.pool)).toBe(true);
 		expect(await runPendingOperations(r.pool, provider)).toEqual([]);
 		expect(provider.executions.get("http:order-7")).toBe(1);
@@ -127,7 +119,6 @@ describe("backup, restore and the post-restore safety pass (real PostgreSQL, phy
 			{ id: "op_x", status: "in_flight" },
 			{ id: "op_y", status: "succeeded" },
 		]);
-		expect((await auditImport(r.pool, reader, r.objects, { cutoverId: "cut-1" })).ok).toBe(true);
 		await markRestored(r.pool, "restore-pitr", "b1", tY);
 		const summary = await postRestoreSafetyPass(r.pool, { restoreId: "restore-pitr", backupId: "b1", targetTime: tY });
 		expect(summary).toMatchObject({ inFlightQuarantined: 1, pendingQuarantined: 0 });

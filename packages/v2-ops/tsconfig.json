@@ -21,9 +21,5 @@
 		"src/**/*.ts",
 		"test/**/*.ts",
 		"vitest.config.ts"
-	],
-	"exclude": [
-		"src/fence-worker/**",
-		"test/fence.test.ts"
 	]
 }

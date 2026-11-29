@@ -91,8 +91,6 @@ describe("what a change reaches", () => {
 		expect(jobs(docs)).toEqual(["lint"]);
 		expect(docs.images).toEqual({ backend: false, web: false, computer: false });
 		expect(docs.smoke).toBe(false);
-		// The architecture notes are read by the coverage matrix's test, which is the scripts' own.
-		expect(scope("docs/architecture/inventory/B1-identity-sharing-public-surface.md").node.scripts).toBe(true);
 		// The deployment files reach the deployment checks, and the smoke test, and no image.
 		const deploy = scope("deploy/compose/compose.yaml");
 		expect(deploy.packages).toEqual({ rest: ["v2-ops"], v2Server: false });

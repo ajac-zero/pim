@@ -52,8 +52,6 @@ Pim is one server application, from one container image, on PostgreSQL, NATS and
 
 To try it on your machine first, `node scripts/v2-dev/preview.mjs` (after `pnpm install`) starts a Pim at `http://localhost:8787` with a stand-in model and a passkey-free sign-in, on a private PostgreSQL, NATS and S3 server, with no Docker and no account anywhere.
 
-Coming from the Cloudflare version of Pim (the git tag `v1-final`)? [Cutover from the Cloudflare deployment](docs/v2-operations.md#cutover-from-the-cloudflare-deployment) moves everyone's data to the new stack.
-
 ## Models
 
 Each person picks the model for their chats, from those the Pim offers:

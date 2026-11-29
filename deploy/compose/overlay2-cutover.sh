@@ -54,14 +54,19 @@ parse_args() {
 		esac
 	done
 }
-# What a retry that reuses a backup needs free: the unpacked images (gzip's own record of the archive's size; if it cannot be trusted, as above 4 GiB, what a run without a reused backup needs) and 1 GiB.
-retry_need() {
-	local unc comp need
-	unc="$(gzip -l "$REUSE_DIR/images.tgz" 2> /dev/null | awk 'NR == 2 { print int($2 / 1048576) }')"
-	comp="$(( $(stat -c %s "$REUSE_DIR/images.tgz" 2> /dev/null || echo 0) / 1048576 ))"
-	if [ -z "$unc" ] || [ "$unc" -lt "$comp" ]; then echo "$MIN_FREE_MIB"; return; fi
-	need=$((unc + 1024)); if [ "$need" -lt "$MIN_RETRY_MIB" ]; then need="$MIN_RETRY_MIB"; fi
-	echo "$need"
+# What a retry that reuses a backup needs free: the images archive's real size once unpacked (the bytes of its decompressed stream, counted without storing them; gzip's own footer is only 32 bits and of the last member)
+# and 1 GiB. If it cannot be read, what a run without a reused backup needs. Sets RETRY_NEED (MiB) and is computed once.
+RETRY_NEED=""
+compute_retry_need() {
+	local bytes need
+	if [ -n "$RETRY_NEED" ]; then return 0; fi
+	if bytes="$(gzip -dc "$REUSE_DIR/images.tgz" 2> /dev/null | wc -c)" && [ "$bytes" -gt 0 ]; then
+		need=$((bytes / 1048576 + 1024)); if [ "$need" -lt "$MIN_RETRY_MIB" ]; then need="$MIN_RETRY_MIB"; fi
+		say "the images archive unpacks to $((bytes / 1048576)) MiB: a retry needs $need MiB free"
+	else
+		need="$MIN_FREE_MIB"; say "the images archive could not be measured: a retry needs $need MiB free"
+	fi
+	RETRY_NEED="$need"
 }
 # The named volumes (anonymous ones, which Docker names with 64 hex digits, come and go with containers) as: name driver mountpoint in-use-by-a-running-container.
 volume_state() {
@@ -129,7 +134,7 @@ check() {
 	else pass "no daemon.json"; fi
 	# What must be free depends on what a run still has to write: the image (when it does not exist yet), and the backups (unless a verified earlier one is reused).
 	local avail need="$MIN_START_MIB"; avail="$(free_mib)"
-	if [ -e "$IMG" ]; then need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then need="$(retry_need)"; fi; fi
+	if [ -e "$IMG" ]; then need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then compute_retry_need; need="$RETRY_NEED"; fi; fi
 	if [ "$avail" -ge "$need" ]; then pass "free ${avail} MiB >= ${need}"; else fail "free ${avail} MiB < ${need}"; fi
 	if [ -n "$REUSE_DIR" ]; then
 		if [ -f "$REUSE_DIR/SHA256SUMS" ] && grep -q ' volumes.tgz$' "$REUSE_DIR/SHA256SUMS" && grep -q ' images.tgz$' "$REUSE_DIR/SHA256SUMS" && (cd "$REUSE_DIR" && sha256sum -c --quiet SHA256SUMS); then pass "the backup in $REUSE_DIR verifies"; else fail "the backup in $REUSE_DIR does not verify"; fi
@@ -240,7 +245,7 @@ run() {
 	timer_pause
 	if [ ! -e "$IMG" ]; then fallocate -l "${IMG_MIB}M" "$IMG"; IMG_MADE=1; fi
 	phase allocated
-	local need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then need="$(retry_need)"; fi
+	local need="$MIN_FREE_MIB"; if [ -n "$REUSE_DIR" ]; then compute_retry_need; need="$RETRY_NEED"; fi
 	if [ "$(free_mib)" -lt "$need" ]; then say "only $(free_mib) MiB free after the image: not enough room (needs $need)"; false; fi
 	if [ "$IMG_MADE" = 1 ]; then mkfs.xfs -q "$IMG"; fi
 	docker volume ls -q | sort > "$B/volumes.txt"

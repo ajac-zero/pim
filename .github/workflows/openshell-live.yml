@@ -42,6 +42,18 @@ jobs:
           docker version --format 'Docker {{.Server.Version}}'
           python3 -c "import ctypes;l=ctypes.CDLL(None,use_errno=True);print('Landlock ABI',l.syscall(444,None,0,1))"
 
+      # The cutover's free-space gate for a retry that reuses a backup is the images archive's real unpacked size. gzip's footer (32 bits, and of the last member only) says 5 bytes for this 4.5 GB stream.
+      - name: The retry gate measures the archive, not gzip's footer
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gate"
+          head -c 4500000000 /dev/zero | gzip -1 > "$RUNNER_TEMP/gate/images.tgz"
+          echo tail | gzip >> "$RUNNER_TEMP/gate/images.tgz"
+          test "$(gzip -l "$RUNNER_TEMP/gate/images.tgz" | awk 'NR==2{print $2}')" -lt 1000
+          need="$(REUSE="$RUNNER_TEMP/gate" bash -c 'source <(sed "/^case /,\$d" deploy/compose/overlay2-cutover.sh); REUSE_DIR=$REUSE; compute_retry_need > /dev/null; echo $RETRY_NEED')"
+          test "$need" = 5315   # 4500000005 / 1048576 + 1024
+          rm -rf "$RUNNER_TEMP/gate"
+
       # The host as docs/v2-operations.md finds it on a Docker 29 install: the containerd image store, which ignores a container disk cap, with a named volume and a container holding data. The next step
       # moves that same daemon to overlay2 with only /var/lib/docker/overlay2 on XFS, and nothing may be lost.
       - name: A daemon on the containerd image store holding a volume, a writable layer and an image

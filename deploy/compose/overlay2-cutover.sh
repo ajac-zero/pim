@@ -200,7 +200,7 @@ run() {
 	phase loaded
 	local img size out ok=0
 	for img in $images; do
-		out="$(docker run --rm --network none --entrypoint df "$img" -m / 2>&1)" || { say "df in a container of $img failed: $(echo "$out" | tail -2 | tr '\n' ' ')"; continue; }
+		out="$(docker run --rm --network none --entrypoint df "$img" -m / 2>&1)" || out="$(docker run --rm --network none "$img" df -m / 2>&1)" || { say "df in a container of $img failed: $(echo "$out" | head -c 400 | tr '\n' ' ')"; continue; }
 		size="$(echo "$out" | tail -1 | awk '{print $2}')"
 		say "a container of $img sees / of $size MiB (cap $CAP_MIB)"
 		if [ "$size" -le "$CAP_MIB" ] && [ "$size" -ge $((CAP_MIB - 1)) ]; then ok=1; fi

@@ -250,7 +250,8 @@ export function createDaemon(cfg, { log = (m) => console.log(m) } = {}) {
 	}
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+/** Runs the daemon from the environment until a signal or an op restarts it; exits the process with the daemon's status. */
+export function main() {
 	let cfg
 	try {
 		cfg = loadConfig()
@@ -268,3 +269,5 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.a
 			process.exit(1)
 		})
 }
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) main()

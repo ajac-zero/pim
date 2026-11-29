@@ -2,7 +2,7 @@
 // docker and the other system tools first on PATH. Nothing touches the real system.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, test } from 'node:test'
@@ -247,6 +247,53 @@ describe('up.sh ensures hostopsd', () => {
 		assert.equal(r.status, 0)
 		assert.match(r.stderr, /Pim rejected MANAGER_TOKEN \(401\)/)
 		assert.match(r.stderr, /hostopsd was not installed/)
+	})
+})
+
+// A host installed before services/ existed has a checkout whose sandbox-manager/ held the scripts and the manager's untracked .env, and a hostopsd unit that runs
+// <checkout>/sandbox-manager/hostopsd/hostopsd.js. The old daemon, deploying this layout, runs <checkout>/sandbox-manager/up.sh from <checkout>/sandbox-manager.
+// The checkout here is the new layout plus the transitional files (docs/operations.md, "Transitional paths"), with the .env left where the old install put it.
+describe('upgrading a host installed before services/ existed', () => {
+	const OLD_ROOT = path.join(REAL, '..', '..', 'sandbox-manager')
+	const oldUp = (over = {}) => spawnSync('bash', [`${tmp}/checkout/sandbox-manager/up.sh`], { cwd: `${tmp}/checkout/sandbox-manager`, env: { ...env, ...over }, encoding: 'utf8', stdin: 'ignore' })
+	beforeEach(() => {
+		const checkout = `${tmp}/checkout`
+		mkdirSync(`${checkout}/sandbox-manager/hostopsd`, { recursive: true })
+		cpSync(`${OLD_ROOT}/up.sh`, `${checkout}/sandbox-manager/up.sh`)
+		cpSync(`${OLD_ROOT}/hostopsd/install.sh`, `${checkout}/sandbox-manager/hostopsd/install.sh`)
+		renameSync(`${checkout}/services/sandbox-manager/.env`, `${checkout}/sandbox-manager/.env`)
+	})
+
+	test("up.sh at its old path runs the new one, and the manager's .env stays where the old install put it", () => {
+		const r = oldUp()
+		assert.equal(r.status, 0, r.stderr)
+		assert.ok(lstatSync(`${tmp}/checkout/services/sandbox-manager/.env`).isSymbolicLink(), 'the new directory reads the old file through a link')
+		assert.match(readFileSync(`${tmp}/checkout/services/sandbox-manager/.env`, 'utf8'), /MANAGER_TOKEN=/)
+		assert.ok(existsSync(`${tmp}/checkout/sandbox-manager/.env`), 'the old file is not moved')
+		assert.match(log(), /docker compose build/)
+		const again = oldUp()
+		assert.equal(again.status, 0, again.stderr)
+	})
+
+	test("a stale install from before the move is reinstalled by the old up.sh path, and its unit points into services/", () => {
+		assert.equal(oldUp().status, 0)
+		// What the old installer left: its unit ran the daemon from the old path, and its stamp is not the new scripts'.
+		const unit = `${tmp}/units/hostopsd.service`
+		writeFileSync(unit, readFileSync(unit, 'utf8').replaceAll('/services/sandbox-manager/', '/sandbox-manager/'))
+		writeFileSync(`${tmp}/etc/installed`, etcFile('installed').replace(/INSTALL_SHA=.*/, 'INSTALL_SHA=0'))
+		assert.match(readFileSync(unit, 'utf8'), /\$\{PIM_CHECKOUT\}\/sandbox-manager\/hostopsd\/hostopsd\.js/)
+		const r = oldUp()
+		assert.equal(r.status, 0, r.stderr)
+		assert.match(r.stdout, /installing hostopsd/)
+		assert.match(readFileSync(unit, 'utf8'), /\$\{PIM_CHECKOUT\}\/services\/sandbox-manager\/hostopsd\/hostopsd\.js/)
+		assert.ok(etcFile('env').includes('HOSTOPS_TOKEN='), 'the credential is kept')
+	})
+
+	test('the installer at its old path installs the same way', () => {
+		const r = spawnSync('bash', [`${tmp}/checkout/sandbox-manager/hostopsd/install.sh`, '--checkout', `${tmp}/checkout`], { env: { ...env, FAKE_UID: '0' }, encoding: 'utf8', input: '' })
+		assert.equal(r.status, 0, r.stderr)
+		assert.match(readFileSync(`${tmp}/units/hostopsd.service`, 'utf8'), /\/services\/sandbox-manager\/hostopsd\/hostopsd\.js/)
+		noToken(r)
 	})
 })
 

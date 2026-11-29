@@ -17,6 +17,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
+/** The old paths of two daemons, kept for hosts installed before services/ existed (docs/operations.md, "Transitional paths"): a change there is a change to the daemon. */
+const TRANSITIONAL = { "sandbox-manager": "services/sandbox-manager", displayd: "services/displayd" };
+
 /** Top-level directories that are components, by what they hold. Anything else at the top level is unknown. */
 const TOP_LEVEL = ["web", "deploy", "scripts", "docs", "config"];
 
@@ -55,6 +58,7 @@ function walk(dir) {
 /** The component a repository-relative path belongs to: `packages/<name>`, `services/<name>`, a top-level directory, "root" for a file there, or null for what no component owns. */
 export function componentOf(path) {
 	const parts = path.split("/");
+	if (parts.length > 1 && TRANSITIONAL[parts[0]]) return TRANSITIONAL[parts[0]];
 	if (parts.length === 1) return TOP_LEVEL.includes(path) ? path : "root";
 	if (parts[0] === "packages" || parts[0] === "services") return parts.length > 2 ? `${parts[0]}/${parts[1]}` : null;
 	if (TOP_LEVEL.includes(parts[0])) return parts[0];

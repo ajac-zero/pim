@@ -8,6 +8,9 @@ import { describe, expect, it } from "vitest";
 import { copySources } from "./ci-scope.mjs";
 
 const root = path.resolve(__dirname, "..");
+
+/** The old paths kept for hosts installed before services/ existed (docs/operations.md, "Transitional paths"): the only files at the old places. */
+const TRANSITIONAL = ["sandbox-manager/up.sh", "sandbox-manager/hostopsd/hostopsd.js", "sandbox-manager/hostopsd/install.sh", "displayd/install.sh", "displayd/src/main.js", "deploy/Dockerfile.v2"];
 const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 }).split("\0").filter(Boolean);
 const exists = (file: string) => fs.existsSync(path.join(root, file));
 const directories = (dir: string): string[] => fs.readdirSync(path.join(root, dir), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
@@ -29,8 +32,9 @@ describe("the repository's layout", () => {
 
 	it("keeps the daemons under services/, and none of them at the root", () => {
 		for (const dir of ["computer", "displayd", "sandbox-manager", "workspace-agentd", "web-host"]) {
-			expect(exists(dir), `${dir} at the root`).toBe(false);
 			expect(exists(`services/${dir}`), `services/${dir}`).toBe(true);
+			// Only the transitional launchers may remain at an old place.
+			expect(tracked.filter((file) => file.startsWith(`${dir}/`) && !TRANSITIONAL.includes(file)), `${dir} at the root`).toEqual([]);
 		}
 		expect(exists("workerd-runtime.d.ts")).toBe(false);
 	});
@@ -47,9 +51,12 @@ describe("the repository's layout", () => {
 		];
 		const found: string[] = [];
 		for (const { file, text } of texts) {
+			if (TRANSITIONAL.includes(file)) continue;
 			// The comments of the migrations are history: they name the files of the day, and a migration is never rewritten.
 			if (file === "scripts/layout.test.ts" || /^packages\/[^/]+\/migrations\//.test(file)) continue;
-			for (const [what, pattern] of stale) if (pattern.test(text)) found.push(`${file}: ${what}`);
+			// The docs' section on transitional paths, and a line that says it is about one, may name the old paths.
+			const body = text.replace(/^## Transitional paths\n[\s\S]*?(?=^## )/m, "").split("\n").filter((line) => !/transitional/i.test(line)).join("\n");
+			for (const [what, pattern] of stale) if (pattern.test(body)) found.push(`${file}: ${what}`);
 		}
 		expect(found).toEqual([]);
 	});
@@ -69,6 +76,17 @@ describe("the repository's layout", () => {
 			}
 		}
 		expect(missing).toEqual([]);
+	});
+
+	it("keeps the transitional launchers working: each names the new path it forwards to, and the Dockerfile at its old name is the new one", () => {
+		expect(fs.readlinkSync(path.join(root, "deploy/Dockerfile.v2"))).toBe("Dockerfile.server");
+		for (const file of TRANSITIONAL.filter((f) => !f.startsWith("deploy/"))) {
+			expect(exists(file), file).toBe(true);
+			const text = fs.readFileSync(path.join(root, file), "utf8");
+			expect(text, file).toMatch(/[Tt]ransitional/);
+			const forwarded = /services\/[\w./-]+/.exec(text)?.[0];
+			expect(forwarded && exists(forwarded.replace(/[`.]+$/, "")), `${file} forwards to ${forwarded}`).toBe(true);
+		}
 	});
 
 	it("builds each image and Compose service from paths that exist", () => {

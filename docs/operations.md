@@ -263,6 +263,22 @@ Kustomize: `kustomize build deploy/k8s | kubectl apply -f -` (needs CloudNativeP
 - Untrusted sandbox compute lives in the `pim-sandboxes` namespace, on a node pool with the taint `pim.dev/untrusted=true`, under `runtimeClassName: gvisor` (Kata or an agent-sandbox class works the same way). The control-plane namespace denies all ingress by default and admits only labelled peers: PostgreSQL, the Pooler and NATS accept control-tier pods and nothing else. The sandbox namespace denies all traffic by default and allows DNS, the Gate's port 8080 (where the git broker and the model gateway are) and the public internet except private, link-local and cluster ranges. Both ends enforce it; a test checks that no sandbox rule names PostgreSQL, NATS or a Runner.
 - Secrets: nothing in `base/` is a Secret. Envelope keys are mounted as files, never environment variables.
 
+## Transitional paths
+
+The daemons moved under `services/`, but a host installed before that has paths baked into its systemd units and into the running hostopsd, which a `git pull` or a hostopsd deploy cannot rewrite. These files at the old places keep such a host updating, and nothing else lives there:
+
+| Old path | What an old install does with it | What it does now |
+|---|---|---|
+| `sandbox-manager/hostopsd/hostopsd.js` | the hostopsd unit's `ExecStart`, and how the daemon restarts itself after a deploy | runs `services/sandbox-manager/hostopsd/hostopsd.js`'s `main()`, and logs that it was started through the transitional path |
+| `sandbox-manager/up.sh` | what an old hostopsd runs to deploy, from `sandbox-manager/` | links the manager's untracked `.env` (which stays beside it) into `services/sandbox-manager/`, and runs the new `up.sh`, which reinstalls the unit when it is stale |
+| `sandbox-manager/hostopsd/install.sh`, `displayd/install.sh` | the documented install and update commands | the same link for `.env`, then the installer at its new path |
+| `displayd/src/main.js` | the displayd unit's `ExecStart` | runs displayd from `services/displayd/src/main.js`, and logs that it was started through the transitional path |
+| `deploy/Dockerfile.v2` | `docker build -f` of an old hostopsd deploying the Compose stack | a link to `Dockerfile.server` |
+
+Image-internal paths are not transitional: `/app/computer` and `/app/displayd` stay, because a container host starts a computer from a Pim image as `node /app/computer/pim-computer.ts`.
+
+A host leaves the transition when someone runs `sudo services/sandbox-manager/hostopsd/install.sh` (it also runs from `up.sh` when sudo is available) and `sudo services/displayd/install.sh`, which point the units at `services/`. **Removal criteria:** delete these files (and their entries in `scripts/layout.test.ts`, `scripts/ci-scope.mjs` and the tests in `services/sandbox-manager/hostopsd/test/` and `services/displayd/test/`) once every host the operator runs shows neither "started through the transitional path" line in its journal (`journalctl -u hostopsd -u displayd | grep transitional`) after a restart, and in any case before a release that is supported as an upgrade source for installs older than this layout. Tests: `install.test.js` ("upgrading a host installed before services/ existed"), `hostopsd.test.js` (the old entry point) and `services/displayd/test/transitional.test.js`.
+
 ## Observability
 
 `packages/ops/src/observability/` exports Prometheus metrics for every signal in the plan, with no label that can identify a person, a chat or content (the registry refuses such labels):

@@ -9,6 +9,8 @@ import { redact } from '../ops.js'
 import { HOSTOPS_TOKEN, MANAGER_TOKEN, setup } from '../support/harness.js'
 
 const ENTRY = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'hostopsd.js')
+// What an installed host's systemd unit started before services/ existed: <checkout>/sandbox-manager/hostopsd/hostopsd.js (docs/operations.md, "Transitional paths").
+const OLD_ENTRY = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'sandbox-manager', 'hostopsd', 'hostopsd.js')
 let h
 let nextId = 0
 afterEach(() => h?.close())
@@ -689,14 +691,14 @@ describe('exec', () => {
 	})
 })
 
-describe('the hostopsd process', () => {
+for (const [name, entry] of [['the hostopsd process', ENTRY], ['the hostopsd process started by an old unit through the transitional path', OLD_ENTRY]]) describe(name, () => {
 	test('runs from its env file, takes an op and exits 0 to restart itself', async () => {
 		h = await setup()
 		const envFile = path.join(h.tmp, 'env')
 		const { HOSTOPS_TOKEN: token, ...rest } = h.env
 		writeFileSync(envFile, `HOSTOPS_TOKEN=${token}\n`)
 		h.pim.ops.push({ id: 'restart-1', name: 'restart', args: { service: 'hostopsd' } })
-		const child = spawn(process.execPath, [ENTRY], { env: { ...rest, HOSTOPSD_ENV_FILE: envFile }, stdio: ['ignore', 'pipe', 'pipe'] })
+		const child = spawn(process.execPath, [entry], { env: { ...rest, HOSTOPSD_ENV_FILE: envFile }, stdio: ['ignore', 'pipe', 'pipe'] })
 		let out = ''
 		child.stdout.on('data', (c) => (out += c))
 		child.stderr.on('data', (c) => (out += c))
@@ -711,7 +713,7 @@ describe('the hostopsd process', () => {
 
 	test('exits 2 with a clear message when misconfigured', async () => {
 		h = await setup()
-		const child = spawn(process.execPath, [ENTRY], { env: { ...h.env, HOSTOPS_URL: 'http://pim.example.com' }, stdio: ['ignore', 'pipe', 'pipe'] })
+		const child = spawn(process.execPath, [entry], { env: { ...h.env, HOSTOPS_URL: 'http://pim.example.com' }, stdio: ['ignore', 'pipe', 'pipe'] })
 		let out = ''
 		child.stderr.on('data', (c) => (out += c))
 		assert.equal(await new Promise((r) => child.on('exit', r)), 2)

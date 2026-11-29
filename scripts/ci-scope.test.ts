@@ -75,6 +75,9 @@ describe("what a change reaches", () => {
 		expect(s.jobs.web).toBe(false);
 		expect(s.images).toEqual({ backend: true, web: false, computer: true });
 		expect(scope("services/sandbox-manager/src/manager.js").daemons).toEqual(["sandbox-manager"]);
+		// The transitional old paths kept for installed hosts belong to their daemons.
+		expect(scope("sandbox-manager/up.sh").daemons).toEqual(["sandbox-manager"]); // transitional
+		expect(scope("displayd/src/main.js").daemons).toEqual(["displayd"]); // transitional
 		expect(scope("services/web-host/src/assets.js").daemons).toEqual(["web-host"]);
 		expect(scope("services/web-host/src/assets.js").images).toEqual({ backend: false, web: true, computer: false });
 		expect(scope("services/displayd/src/main.js").packages.server).toBe(true);

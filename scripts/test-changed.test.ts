@@ -52,6 +52,7 @@ describe("selecting which tests a change reaches", () => {
 	it("maps each daemon to its own tests, and a daemon's bundle that web/ builds from to the web app's as well", () => {
 		expect(selectRuns(["services/sandbox-manager/src/main.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 		expect(selectRuns(["services/sandbox-manager/hostopsd/test/install.test.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["sandbox-manager/up.sh", "displayd/install.sh"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] }); // transitional
 		expect(selectRuns(["services/workspace-agentd/test/agentd.test.mjs"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 		// What the root's tests read of displayd is its bundle; the rest is its own.
 		expect(selectRuns(["services/displayd/src/allocator.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });

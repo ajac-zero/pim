@@ -8,7 +8,7 @@
 // Disk is bounded by the Docker daemon, not here: the daemon of the stack must run overlay2 on an XFS filesystem mounted with `pquota` and a default `overlay2.size`, which caps every container's writable layer (and so /workspace). `create` reads the size of /workspace from inside
 // the new sandbox and refuses, deleting it, one that is not bounded to `diskQuotaMiB`.
 import { type ExecStreamEvent, SandboxClient, SdkError, type SandboxRef, type SandboxSpec } from "@ai-openshell/sdk";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isIP } from "node:net";
 import { posix } from "node:path";
 import { egressPolicy } from "./egress";
@@ -80,6 +80,12 @@ const WRITABLE = [WORKSPACE_ROOT, "/tmp", "/home/workspace"];
 const VERIFY_SCRIPT = `root=$(stat -c %d /); shift; for p in "$@"; do [ "$(stat -c %d "$p")" = "$root" ] || { echo "$p" >&2; exit ${DIFFERENT_DEVICE}; }; done; nested=$(awk '{print $5}' /proc/self/mountinfo | grep -E "^($(printf '%s|' "$@" | sed 's/|$//'))/" | head -1); [ -z "$nested" ] || { echo "$nested" >&2; exit ${NESTED_MOUNT}; }; stat -f -c '%S %b' /`;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SESSION_ID = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+/**
+ * The gateway's name for a session's sandbox. OpenShell 0.1.10 takes names of at most 19 characters (its MAX_ROUTABLE_NAME_LEN, because they appear in routable host names), and a session id is a UUID of 36 or a
+ * login id of more. So the name is one letter and 72 bits of the id's SHA-256 in hex (19 characters, a DNS label), and the id itself, which is what Pim knows the sandbox by, is the value of the session label. Two
+ * sessions that shared a name would be refused on the label, not mixed up.
+ */
+export const sandboxName = (sessionId: string): string => `p${createHash("sha256").update(sessionId).digest("hex").slice(0, 18)}`;
 
 /** The environment of every command: the sandbox's own, since the gateway hands commands none of the image's. */
 const WORKSPACE_ENV = {
@@ -211,12 +217,13 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 	}
 
 	async create(spec: WorkspaceSpec): Promise<WorkspaceRef> {
-		const name = spec.sessionId;
-		if (!SESSION_ID.test(name)) throw new Error(`A session id must be a DNS label (lowercase letters, digits and dashes): ${name}`);
-		const ref: WorkspaceRef = { id: name, providerId: this.id, sessionId: name };
+		const sessionId = spec.sessionId;
+		if (!SESSION_ID.test(sessionId)) throw new Error(`A session id must be a DNS label (lowercase letters, digits and dashes): ${sessionId}`);
+		const name = sandboxName(sessionId);
+		const ref: WorkspaceRef = { id: sessionId, providerId: this.id, sessionId };
 		const existing = await (await this.#sandboxes()).get(name).catch((error) => (error instanceof SdkError && error.code === "not_found" ? null : Promise.reject(error)));
 		if (existing) {
-			if (existing.labels[SESSION] !== name || existing.labels[MANAGED] !== "true") throw new Error(`A sandbox named ${name} exists that Pim did not make`);
+			if (existing.labels[SESSION] !== sessionId || existing.labels[MANAGED] !== "true") throw new Error(`A sandbox named ${name} exists that Pim did not make for session ${sessionId}`);
 			if (state(existing.phase) === "stopped") {
 				// One stopped (a restart that stopped it and could not start it again, or an operator's stop) is started again, its files kept; only one that will not start is replaced.
 				try {
@@ -238,7 +245,7 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 		await (await this.#sandboxes()).create({
 			name,
 			image: spec.image,
-			labels: { [MANAGED]: "true", [SESSION]: name },
+			labels: { [MANAGED]: "true", [SESSION]: sessionId },
 			environment,
 			// The SDK's generated message types want `$typeName` on nested messages that the init shape does not.
 			policy: { version: 1, filesystem: FILESYSTEM, landlock: { compatibility: "best_effort" }, process: { runAsUser: WORKLOAD_ID, runAsGroup: WORKLOAD_ID }, networkPolicies: networkPolicies(egressPolicy(spec.egress).allow) } as unknown as SandboxSpec["policy"],
@@ -312,7 +319,7 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 	async #find(sessionId: string): Promise<SandboxRef | null> {
 		if (!SESSION_ID.test(sessionId)) return null;
 		try {
-			const found = await (await this.#sandboxes()).get(sessionId);
+			const found = await (await this.#sandboxes()).get(sandboxName(sessionId));
 			return found.labels[MANAGED] === "true" && found.labels[SESSION] === sessionId ? found : null;
 		} catch (error) {
 			if (error instanceof SdkError && error.code === "not_found") return null;
@@ -330,8 +337,9 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 	async list(filter: WorkspaceFilter = {}): Promise<WorkspaceInfo[]> {
 		const all = await (await this.#sandboxes()).listAll();
 		return all
-			.filter((s) => s.labels[MANAGED] === "true" && s.labels[SESSION] === s.name)
-			.map((s): WorkspaceInfo => ({ ref: { id: s.name, providerId: this.id, sessionId: s.name }, state: state(s.phase), createdAt: s.createdAtMs ?? 0 }))
+			// A sandbox is Pim's only when its name is the one its session label derives: a forged label does not claim another session's sandbox.
+			.filter((s) => s.labels[MANAGED] === "true" && s.labels[SESSION] !== undefined && s.name === sandboxName(s.labels[SESSION]))
+			.map((s): WorkspaceInfo => ({ ref: { id: s.labels[SESSION]!, providerId: this.id, sessionId: s.labels[SESSION]! }, state: state(s.phase), createdAt: s.createdAtMs ?? 0 }))
 			.filter((info) => (!filter.sessionId || info.ref.sessionId === filter.sessionId) && (!filter.state || info.state === filter.state));
 	}
 }

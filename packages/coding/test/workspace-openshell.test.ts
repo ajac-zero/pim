@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, lstatSync, readdirS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { OpenShellWorkspaceProvider, type OpenShellSandboxes, WorkspaceUnboundedError } from "../src/workspace/openshell";
+import { OpenShellWorkspaceProvider, type OpenShellSandboxes, sandboxName, WorkspaceUnboundedError } from "../src/workspace/openshell";
 import { type ExecEvent, type Workspace, WorkspaceFileError, WorkspaceLostError, type WorkspaceSpec } from "../src/workspace/types";
 
 // The provider against a stand-in for the gateway: sandboxes are records, and a command runs as a real local process (sh, cat, find, rm, mv), so the file operations' scripts are really executed. What the real gateway does with them is tested live (test/live/openshell.live.ts).
@@ -127,7 +127,7 @@ describe("OpenShellWorkspaceProvider", () => {
 		expect(await provider.create(spec("thread-1"))).toEqual(ref);
 		expect(gateway.created).toHaveLength(1);
 		const made = gateway.created[0] as any;
-		expect(made).toMatchObject({ name: "thread-1", image: "pim-workspace:test", labels: { "pim.ai/managed": "true", "pim.ai/session": "thread-1" } });
+		expect(made).toMatchObject({ name: sandboxName("thread-1"), image: "pim-workspace:test", labels: { "pim.ai/managed": "true", "pim.ai/session": "thread-1" } });
 		expect(made.rawSpec.template).toEqual({ image: "pim-workspace:test", resources: { limits: { cpu: "2", memory: "3072Mi" } } });
 		expect(made.environment).toMatchObject({ HOME: "/workspace", PATH: expect.stringContaining("/usr/bin") });
 		expect(made.policy.process).toEqual({ runAsUser: "10001", runAsGroup: "10001" });
@@ -145,7 +145,7 @@ describe("OpenShellWorkspaceProvider", () => {
 	it("refuses an egress entry that is an address, localhost or malformed, so a workspace reaches hosts by name only", async () => {
 		for (const bad of ["10.0.0.5", "169.254.169.254", "127.0.0.1:8080", "[::1]", "::1", "localhost", "db.localhost", "example.com.", ":443", "example.com:0", "example.com:99999", "example.com:http"]) {
 			await expect(provider.create(spec("egress-bad", { egress: { allow: [bad] } })), bad).rejects.toThrow(/Not a host/);
-			expect(gateway.sandboxes.has("egress-bad")).toBe(false);
+			expect(gateway.sandboxes.has(sandboxName("egress-bad"))).toBe(false);
 		}
 	});
 
@@ -156,12 +156,38 @@ describe("OpenShellWorkspaceProvider", () => {
 
 	it("takes only DNS labels as session ids, and never a sandbox it did not make", async () => {
 		for (const bad of ["Upper", "has_underscore", "-lead", "trail-", "a".repeat(64), "", "x/../y"]) await expect(provider.create(spec(bad))).rejects.toThrow(/DNS label/);
-		gateway.sandboxes.set("theirs", { id: "t", name: "theirs", workspace: "default", phase: "ready", labels: {}, resourceVersion: "1", serviceUrls: {}, restartCount: 0 });
+		gateway.sandboxes.set(sandboxName("theirs"), { id: "t", name: sandboxName("theirs"), workspace: "default", phase: "ready", labels: {}, resourceVersion: "1", serviceUrls: {}, restartCount: 0 });
 		await expect(provider.create(spec("theirs"))).rejects.toThrow(/did not make/);
 		expect(await provider.get({ id: "theirs", providerId: "openshell", sessionId: "theirs" })).toBeNull();
 		await provider.destroy({ id: "theirs", providerId: "openshell", sessionId: "theirs" });
 		expect(gateway.deleted).toEqual([]);
 		expect(await provider.list()).toEqual([]);
+	});
+
+	it("names a sandbox with at most 19 characters, as the gateway requires, for any session id, and never gives two ids one name", () => {
+		const uuid = "e27ccb44-41a1-6a49-8d97-c650710c14ff";
+		const ids = [uuid, `login-claude-code-${uuid}`, `login-mistral-vibe-${uuid}`, "a", "a".repeat(63)];
+		for (const id of ids) expect(sandboxName(id)).toMatch(/^[a-z][a-z0-9]{18}$/);
+		expect(sandboxName(uuid)).toBe(sandboxName(uuid));
+		const seen = new Set<string>();
+		for (let i = 0; i < 20_000; i++) seen.add(sandboxName(`${i.toString(16).padStart(8, "0")}-41a1-6a49-8d97-c650710c14ff`));
+		expect(seen.size).toBe(20_000);
+	});
+
+	it("keeps the session id as a label, and lists and opens only a sandbox whose name its label derives, so a forged label claims nothing", async () => {
+		const uuid = "e27ccb44-41a1-6a49-8d97-c650710c14ff";
+		const ref = await provider.create(spec(uuid));
+		expect(ref).toEqual({ id: uuid, providerId: "openshell", sessionId: uuid });
+		expect((gateway.created[0] as any).labels["pim.ai/session"]).toBe(uuid);
+		expect(await provider.get(ref)).not.toBeNull();
+		expect((await provider.list()).map((w) => w.ref.sessionId)).toEqual([uuid]);
+		// Another session's sandbox carrying this session's label: not its name, so neither listed nor opened nor taken.
+		gateway.sandboxes.set("p0000000000000000z", { id: "f", name: "p0000000000000000z", workspace: "default", phase: "ready", labels: { "pim.ai/managed": "true", "pim.ai/session": "forged-session" }, resourceVersion: "1", serviceUrls: {}, restartCount: 0 });
+		expect((await provider.list()).map((w) => w.ref.sessionId)).toEqual([uuid]);
+		expect(await provider.get({ id: "forged-session", providerId: "openshell", sessionId: "forged-session" })).toBeNull();
+		// A sandbox of the right name that is another session's (a collision) is refused, not mixed up.
+		gateway.sandboxes.set(sandboxName("collide"), { id: "c", name: sandboxName("collide"), workspace: "default", phase: "ready", labels: { "pim.ai/managed": "true", "pim.ai/session": "someone-else" }, resourceVersion: "1", serviceUrls: {}, restartCount: 0 });
+		await expect(provider.create(spec("collide"))).rejects.toThrow(/did not make/);
 	});
 
 	it("does not open a sandbox through another session's name or a forged id", async () => {
@@ -172,31 +198,31 @@ describe("OpenShellWorkspaceProvider", () => {
 		expect(await provider.get({ id: "mine", providerId: "openshell", sessionId: "mine" })).not.toBeNull();
 		// Destroying through a mismatched ref touches only the session named, not the id.
 		await provider.destroy({ id: "yours", providerId: "openshell", sessionId: "mine" });
-		expect(gateway.deleted).toEqual(["mine"]);
-		expect([...gateway.sandboxes.keys()]).toEqual(["yours"]);
+		expect(gateway.deleted).toEqual([sandboxName("mine")]);
+		expect([...gateway.sandboxes.keys()]).toEqual([sandboxName("yours")]);
 	});
 
 	it("replaces a sandbox that failed to start, and lists the states of the ones it made", async () => {
 		await provider.create(spec("broken"));
-		gateway.sandboxes.get("broken")!.phase = "error";
+		gateway.sandboxes.get(sandboxName("broken"))!.phase = "error";
 		expect((await provider.list({ sessionId: "broken" }))[0]?.state).toBe("gone");
 		expect(await provider.get({ id: "broken", providerId: "openshell", sessionId: "broken" })).toBeNull();
 		await provider.create(spec("broken"));
 		expect(gateway.created).toHaveLength(2);
-		expect(gateway.deleted).toEqual(["broken"]);
+		expect(gateway.deleted).toEqual([sandboxName("broken")]);
 		expect((await provider.list({ state: "running" })).map((w) => w.ref.sessionId)).toEqual(["broken"]);
 	});
 
 	it("starts a stopped sandbox again when it is asked to make it, keeping it, and replaces one that will not start", async () => {
 		const ref = await provider.create(spec("halted"));
-		gateway.sandboxes.get("halted")!.phase = "stopped";
+		gateway.sandboxes.get(sandboxName("halted"))!.phase = "stopped";
 		expect(await provider.get(ref)).toBeNull();
 		expect(await provider.create(spec("halted"))).toEqual(ref);
 		expect(gateway.created).toHaveLength(1);
 		expect(gateway.deleted).toEqual([]);
 		expect(await provider.get(ref)).not.toBeNull();
 		// One that will not start is replaced by a new one.
-		gateway.sandboxes.get("halted")!.phase = "stopped";
+		gateway.sandboxes.get(sandboxName("halted"))!.phase = "stopped";
 		const start = gateway.start.bind(gateway);
 		gateway.start = async () => {
 			throw new Error("start refused");
@@ -204,14 +230,14 @@ describe("OpenShellWorkspaceProvider", () => {
 		await provider.create(spec("halted"));
 		gateway.start = start;
 		expect(gateway.created).toHaveLength(2);
-		expect(gateway.deleted).toEqual(["halted"]);
+		expect(gateway.deleted).toEqual([sandboxName("halted")]);
 	});
 
 	it("deletes a sandbox whose disk is not bounded to the stated cap, and fails closed", async () => {
 		for (const workspaceBytes of [512 * 1024 * 1024 + 4096 * 300, 40 * 1024 * 1024 * 1024, 0]) {
 			gateway.workspaceBytes = workspaceBytes;
 			await expect(provider.create(spec("unbounded"))).rejects.toBeInstanceOf(WorkspaceUnboundedError);
-			expect(gateway.sandboxes.has("unbounded")).toBe(false);
+			expect(gateway.sandboxes.has(sandboxName("unbounded"))).toBe(false);
 		}
 		gateway.workspaceBytes = 512 * 1024 * 1024;
 		await expect(provider.create(spec("bounded"))).resolves.toMatchObject({ id: "bounded" });
@@ -223,7 +249,7 @@ describe("OpenShellWorkspaceProvider", () => {
 		for (const verifyExit of [46, 47]) {
 			gateway.verifyExit = verifyExit;
 			await expect(provider.create(spec("mounted"))).rejects.toThrow(/mount|device|cap/);
-			expect(gateway.sandboxes.has("mounted")).toBe(false);
+			expect(gateway.sandboxes.has(sandboxName("mounted"))).toBe(false);
 		}
 	});
 
@@ -296,7 +322,7 @@ describe("OpenShellWorkspaceProvider", () => {
 			const slow = await collect(ws.exec(["sleep", "30"], { timeoutMs: 1000 }));
 			expect(slow.at(-1)).toEqual({ type: "exit", code: null, signal: "SIGKILL", timedOut: true });
 			// The gateway leaves what the command started running: the sandbox is restarted, before the exit is reported.
-			expect(gateway.restarts).toEqual(["run"]);
+			expect(gateway.restarts).toEqual([sandboxName("run")]);
 			const quick = await collect(ws.exec(["sh", "-c", "exit 124"], { timeoutMs: 60_000 }));
 			expect(quick.at(-1)).toEqual({ type: "exit", code: 124 });
 		}, 20_000);
@@ -306,8 +332,8 @@ describe("OpenShellWorkspaceProvider", () => {
 			setTimeout(() => abort.abort(), 200);
 			const events = await collect(ws.exec(["sleep", "30"], { timeoutMs: 60_000, signal: abort.signal }));
 			expect(events).toEqual([{ type: "exit", code: null, signal: "SIGKILL" }]);
-			expect(gateway.restarts).toEqual(["run"]);
-			gateway.sandboxes.get("run")!.phase = "ready";
+			expect(gateway.restarts).toEqual([sandboxName("run")]);
+			gateway.sandboxes.get(sandboxName("run"))!.phase = "ready";
 			expect(await collect(ws.exec(["echo", "again"], { timeoutMs: 5000 }))).toContainEqual({ type: "stdout", data: "again\n" });
 		});
 
@@ -330,7 +356,7 @@ describe("OpenShellWorkspaceProvider", () => {
 			expect(await aborted).toEqual([{ type: "exit", code: null, signal: "SIGKILL" }]);
 			expect(order).toEqual(["stop", "start", "returned"]);
 			expect(await other).toBeInstanceOf(WorkspaceLostError);
-			expect(gateway.restarts).toEqual(["run"]);
+			expect(gateway.restarts).toEqual([sandboxName("run")]);
 		});
 
 		it("waits an operation that starts during a restart until the restart is done, and makes one restart for two timeouts at once", async () => {
@@ -345,9 +371,9 @@ describe("OpenShellWorkspaceProvider", () => {
 			b.abort();
 			await new Promise((r) => setTimeout(r, 50));
 			const during = collect(ws.exec(["echo", "x"], { timeoutMs: 5000 }));
-			expect(gateway.sandboxes.get("run")!.phase).toBe("ready");
+			expect(gateway.sandboxes.get(sandboxName("run"))!.phase).toBe("ready");
 			await Promise.all([first, second, during]);
-			expect(gateway.restarts).toEqual(["run"]);
+			expect(gateway.restarts).toEqual([sandboxName("run")]);
 		});
 
 		it("refuses every operation after a restart that failed, until one succeeds", async () => {
@@ -376,7 +402,7 @@ describe("OpenShellWorkspaceProvider", () => {
 			gateway.dropStream = true;
 			await expect(collect(ws.exec(["true"], { timeoutMs: 1000 }))).rejects.toBeInstanceOf(WorkspaceLostError);
 			gateway.dropStream = false;
-			gateway.sandboxes.delete("run");
+			gateway.sandboxes.delete(sandboxName("run"));
 			await expect(collect(ws.exec(["true"], { timeoutMs: 1000 }))).rejects.toThrow(/no longer exists/);
 		});
 	});

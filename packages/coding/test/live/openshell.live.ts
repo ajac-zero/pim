@@ -271,8 +271,15 @@ describe.skipIf(!live)("OpenShell, live", () => {
 			let why = result.outcome === "failed" ? result.output : "";
 			if (result.outcome === "failed") {
 				// What the sandbox shows of a step that failed: its mise layout, npm's own log of the install, and whether the platform package is reachable.
-				const look = await sh(ws, 'export PATH="$HOME/.local/share/mise/shims:$PATH"; dir=$(mise where npm:pnpm@12.0.0 2>&1); echo "dir=$dir"; ls "$dir/node_modules/.mise" 2>&1 | head; echo "--- npm view"; npm view @pnpm/exe.linux-x64@12.0.0 dist.tarball 2>&1 | tail -3; echo "--- curl tarball"; curl -sS -o /dev/null -m 60 -w "%{http_code} %{size_download} %{time_total}\\n" https://registry.npmjs.org/@pnpm/exe.linux-x64/-/exe.linux-x64-12.0.0.tgz 2>&1; echo "--- libc"; node -p "process.report.getReport().header.glibcVersionRuntime" 2>&1; echo "--- npm logs"; for f in $(ls -t "$HOME"/.npm/_logs/*.log 2>/dev/null | head -2); do echo "# $f"; grep -iE "error|ECONN|EACCES|ETIMEDOUT|retry|optional|skip|fetch .*pnpm" "$f" | tail -25; done; echo "--- env"; env | grep -iE "^(npm_|node_|mise_|http|https|no_proxy)" | sed "s/=.*/=…/" | head', { timeoutMs: 120_000 });
-				why += `\n--- diagnostics\n${look.out}${look.err}`;
+				const look = await sh(ws, 'export PATH="$HOME/.local/share/mise/shims:$PATH"; dir=$(mise where npm:pnpm@12.0.0 2>&1); echo "dir=$dir"; ls "$dir/node_modules/.mise" 2>&1 | head; echo "--- npm view"; npm view @pnpm/exe.linux-x64@12.0.0 dist.tarball 2>&1 | tail -3; for u in "@pnpm%2fexe.linux-x64" "@pnpm%2Fexe.linux-x64" "@pnpm/exe.linux-x64" "pnpm"; do echo "--- curl $u"; curl -sS -o /dev/null -m 40 -w "%{http_code} %{size_download}\\n" "https://registry.npmjs.org/$u" 2>&1 | tail -1; done; echo "--- node fetch"; node -e "fetch('https://registry.npmjs.org/@pnpm%2fexe.linux-x64').then(r=>console.log(r.status),e=>console.log(String(e),e.cause&&String(e.cause)))" 2>&1 | tail -2; echo "--- curl tarball"; curl -sS -o /dev/null -m 60 -w "%{http_code} %{size_download} %{time_total}\\n" https://registry.npmjs.org/@pnpm/exe.linux-x64/-/exe.linux-x64-12.0.0.tgz 2>&1; echo "--- libc"; node -p "process.report.getReport().header.glibcVersionRuntime" 2>&1; echo "--- npm logs"; for f in $(ls -t "$HOME"/.npm/_logs/*.log 2>/dev/null | head -2); do echo "# $f"; grep -iE "error|ECONN|EACCES|ETIMEDOUT|retry|optional|skip|fetch .*pnpm" "$f" | tail -25; done; echo "--- env"; env | grep -iE "^(npm_|node_|mise_|http|https|no_proxy)" | sed "s/=.*/=…/" | head', { timeoutMs: 120_000 });
+				// The supervisor's own log says why it refused a connection.
+				let supervisor = "";
+				try {
+					for (const name of docker("ps", "-a", "--format", "{{.Names}}").split("\n").filter((n) => n.includes("supervisor"))) supervisor += `# ${name}\n${execFileSync("sh", ["-c", `docker logs --tail 400 ${name} 2>&1 | grep -iE "npmjs|pnpm|denied|deny|encoded|l7|canonical|policy|reset" | tail -25`], { encoding: "utf8" })}`;
+				} catch (e) {
+					supervisor += String(e).slice(0, 200);
+				}
+				why += `\n--- diagnostics\n${look.out}${look.err}\n--- supervisor\n${supervisor}`;
 			}
 			expect(result, `${step.script}: ${why}`).toMatchObject({ outcome: "ok" });
 		}

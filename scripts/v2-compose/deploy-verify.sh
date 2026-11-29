@@ -190,6 +190,7 @@ wait_who sales v1 && wait_who ops v1 && pass "both answer, each as itself"
 aget sales / | grep -q '<h1>sales v1</h1>' && aget ops / | grep -q '<h1>ops v1</h1>' && pass "each serves its own static page"
 aget sales /hit >/dev/null
 [ "$(hit sales)" = '["v1",2,2]' ] && pass "sales counts in KV and D1: two hits, [2,2]"
+aget sales /d1 | jq -e '.rolledBack == true and (.failed | test("NOT NULL")) and .contiguous == true and .exec.count == 2 and .internal == [] and (.errors.begin | test("batch")) and (.errors.several | test("exec")) and (.errors.undef | test("D1_TYPE_ERROR")) and (.errors.attach | test("D1_ERROR")) and (.errors.column | test("No such column"))' >/dev/null && pass "D1 on the real runtime: a failing batch undoes its first statement, concurrent batches are never interleaved, exec counts its statements, and what D1 refuses is refused by name"
 [ "$(hit ops)" = '["v1",1,1]' ] && pass "ops, with the same binding names and the same namespace and database names, starts from nothing: its storage is its own"
 aget sales /hit | jq -e '.keys == ["hits"]' >/dev/null && pass "and a KV list shows only an app's own keys"
 [ "$(code -H 'Host: nope.deploy.localhost:8088' "$INGRESS/who")" = 404 ] && pass "a name no one holds is a 404"

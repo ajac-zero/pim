@@ -3,33 +3,43 @@
 // declared; it gets the bindings it declared as capabilities of this Worker scoped to its own name (KV keys under `<app>/<namespace>/`, one SQLite database per app and D1 binding), and nothing else.
 // The isolates share this process: this is separation of names and bindings, not a boundary against hostile code.
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers'
+import { wrapEnv } from './d1.js'
+import { runBatch, runScript, runStatement } from './sqldb.js'
 
 const NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/
 const ASSET_TYPES = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', json: 'application/json', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', ico: 'image/x-icon', txt: 'text/plain; charset=utf-8', map: 'application/json', woff: 'font/woff', woff2: 'font/woff2', wasm: 'application/wasm' }
 const POINTER_MS = 2000
 
-/** An app's SQLite database: one Durable Object per app and D1 binding. */
+/** An app's SQLite database: one Durable Object per app and D1 binding. Its methods are synchronous (sqldb.js says why that matters). */
 export class SqlDb extends DurableObject {
 	query(sql, params) {
-		const cursor = this.ctx.storage.sql.exec(sql, ...params)
-		const rows = cursor.toArray()
-		return { columns: cursor.columnNames, rows: rows.map((r) => cursor.columnNames.map((c) => r[c])), changes: cursor.rowsWritten, lastRowId: this.ctx.storage.sql.exec('SELECT last_insert_rowid() AS id').one().id }
+		return runStatement(this.ctx.storage.sql, sql, params)
+	}
+	batch(statements) {
+		return runBatch(this.ctx.storage, statements)
+	}
+	exec(text) {
+		return runScript(this.ctx.storage.sql, text)
 	}
 }
 
 /** What an app's `env.<KV binding>` is: its namespace of this Worker's one KV namespace. */
 export class Kv extends WorkerEntrypoint {
 	#key(key) {
+		if (typeof key !== 'string') throw new TypeError('A KV key is a string; reading several keys at once is not supported')
 		return `${this.ctx.props.prefix}${key}`
 	}
 	get(key, options) {
-		return this.env.KV.get(this.#key(String(key)), options)
+		return this.env.KV.get(this.#key(key), options)
+	}
+	getWithMetadata(key, options) {
+		return this.env.KV.getWithMetadata(this.#key(key), options)
 	}
 	put(key, value, options) {
-		return this.env.KV.put(this.#key(String(key)), value, options)
+		return this.env.KV.put(this.#key(key), value, options)
 	}
 	delete(key) {
-		return this.env.KV.delete(this.#key(String(key)))
+		return this.env.KV.delete(this.#key(key))
 	}
 	async list(options = {}) {
 		const prefix = this.ctx.props.prefix
@@ -38,34 +48,27 @@ export class Kv extends WorkerEntrypoint {
 	}
 }
 
-/** What an app's D1 binding talks to: this app's database, by raw statement; the app's own wrapper (ENTRY) gives it the D1 API. */
+/** What an app's D1 binding talks to: this app's database, by statement; the app's own wrapper (ENTRY) gives it the D1 API. */
 export class Sql extends WorkerEntrypoint {
+	#db() {
+		return this.env.SQLDB.get(this.env.SQLDB.idFromName(this.ctx.props.db))
+	}
 	query(sql, params) {
-		return this.env.SQLDB.get(this.env.SQLDB.idFromName(this.ctx.props.db)).query(String(sql), params ?? [])
+		return this.#db().query(String(sql), params ?? [])
+	}
+	batch(statements) {
+		return this.#db().batch(statements)
+	}
+	exec(text) {
+		return this.#db().exec(text)
 	}
 }
 
-// The module an app runs as: its bundle's default export, with each D1 binding turned into the D1 API over `Sql`.
+// The module an app runs as: its bundle's default export, with each D1 binding turned into the D1 API over `Sql` (d1.js).
 const ENTRY = `
 import app from './app.js'
-const shape = (r, ms) => ({ success: true, meta: { changes: r.changes, last_row_id: r.lastRowId, rows_written: r.changes, duration: ms }, results: r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i]]))) })
-const d1 = (sql) => {
-	const statement = (text, params) => ({
-		bind: (...args) => statement(text, args),
-		run: async () => shape(await sql.query(text, params), 0),
-		all: async () => shape(await sql.query(text, params), 0),
-		raw: async () => (await sql.query(text, params)).rows,
-		first: async (column) => { const r = (await sql.query(text, params)); const row = r.rows[0]; if (!row) return null; return column === undefined ? Object.fromEntries(r.columns.map((c, i) => [c, row[i]])) : row[r.columns.indexOf(column)] },
-		__text: text, __params: params,
-	})
-	return {
-		prepare: (text) => statement(text, []),
-		exec: async (text) => { const r = await sql.query(text, []); return { count: 1, duration: 0, results: r.rows } },
-		batch: async (list) => { const out = []; for (const s of list) out.push(await s.all()); return out },
-	}
-}
-const wrap = (env) => { const e = { ...env }; for (const name of env.__pim?.d1 ?? []) e[name] = d1(env['__d1_' + name]); delete e.__pim; return e }
-export default { fetch: (request, env, ctx) => app.fetch(request, wrap(env), ctx) }
+const wrapEnv = ${wrapEnv}
+export default { fetch: (request, env, ctx) => app.fetch(request, wrapEnv(env), ctx) }
 `
 
 const pointers = new Map()
@@ -120,9 +123,13 @@ export default {
 		const worker = env.LOADER.get(`${app}:${id}`, async () => {
 			const bundle = await env.APPS.get(`${app}/${id}/bundle.js`)
 			if (!bundle) throw new Error('The deploy has no bundle')
-			const bindings = { __pim: { d1: manifest.d1.map((b) => b.binding) }, ...manifest.vars }
+			// An app's vars and bindings, then the internal entries on top: no name in a manifest can replace them (the broker refuses such names; this holds even if a manifest did not come from it).
+			const names = [...manifest.kv.map((b) => b.binding), ...manifest.d1.map((b) => b.binding), ...Object.keys(manifest.vars ?? {})]
+			if (names.some((n) => n.startsWith('__')) || new Set(names).size !== names.length) throw new Error('The deploy declares names the host reserves')
+			const bindings = { ...manifest.vars }
 			for (const b of manifest.kv) bindings[b.binding] = ctx.exports.Kv({ props: { prefix: `${app}/${b.namespace}/` } })
 			for (const b of manifest.d1) bindings[`__d1_${b.binding}`] = ctx.exports.Sql({ props: { db: `${app}/${b.database}` } })
+			bindings.__pim = { d1: manifest.d1.map((b) => b.binding) }
 			return { compatibilityDate: manifest.compatibilityDate, mainModule: 'entry.js', modules: { 'entry.js': ENTRY, 'app.js': await bundle.text() }, env: bindings, limits: { cpuMs: manifest.limits?.cpuMs ?? 10000, subRequests: manifest.limits?.subRequests ?? 100 } }
 		})
 		return worker.getEntrypoint().fetch(request)

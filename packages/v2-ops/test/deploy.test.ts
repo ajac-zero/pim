@@ -184,6 +184,30 @@ describe("the Compose homelab profile", () => {
 		expect(read("deploy/compose/celld/Dockerfile")).toMatch(/sha256sum -c/);
 	});
 
+	it("puts the deploy broker between a space's machine and celld: it alone holds the bucket key, it is reached through Caddy under /api/deploy, and celld cannot reach it", () => {
+		const broker = compose.services["deploy-broker"];
+		// The key to celld's bucket is in celld, the storage that renders its identity, and the broker: no Pim role, and nothing a machine or a Worker reaches.
+		const holders = Object.entries<any>(compose.services).filter(([, s]) => JSON.stringify(s.environment ?? {}).includes("CELLD_S3_SECRET_KEY")).map(([name]) => name);
+		expect(holders.sort()).toEqual(["celld", "deploy-broker", "seaweedfs"]);
+		// It gets none of Pim's secrets but the ingress secret it checks, and celld is not on its network: the app's code cannot call it.
+		expect(broker.env_file).toBeUndefined();
+		expect(broker.networks).toEqual(["internal"]);
+		expect(Object.keys(broker.environment).filter((k) => /DATABASE|KEK|PASSWORD|NATS/.test(k))).toEqual([]);
+		expect(broker.read_only).toBe(true);
+		expect(broker.mem_limit).toBeDefined();
+		// It is built with celld from the celld image, so the version is pinned once.
+		expect(broker.build.additional_contexts.celld).toBe("service:celld");
+		expect(broker.depends_on.gate.condition).toBe("service_healthy");
+		// Caddy sends /api/deploy to it, signed with the ingress secret, ahead of the backend's own paths.
+		const caddy = read("deploy/compose/caddy/Caddyfile");
+		const deploy = caddy.indexOf("@deploy path /api/deploy /api/deploy/*");
+		expect(deploy).toBeGreaterThan(-1);
+		expect(deploy).toBeLessThan(caddy.indexOf("@backend path"));
+		expect(caddy).toMatch(/handle @deploy \{\s*reverse_proxy deploy-broker:8080 \{\s*import headers/);
+		// The deployed app's address is the deploy domain.
+		expect(broker.environment.DEPLOY_DOMAIN).toMatch(/PIM_DEPLOY_DOMAIN/);
+	});
+
 	it("releases the web app by its own tag: a pim.sh command that replaces only the web container, and rolls its image back on failure", () => {
 		const directory = mkdtempSync(join(tmpdir(), "pim-sh-"));
 		const compose_ = join(directory, "deploy", "compose");

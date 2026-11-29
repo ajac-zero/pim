@@ -211,6 +211,8 @@ services:
       CELLD_MAX_RSS_MB: "768"
       # One node has no fleet to wait for.
       CELLD_READY_FLEET_GATE_MS: "0"
+      # How soon a new deploy (the pointer the deploy broker writes to the bucket) is adopted: the default is 30 seconds, which a person waiting for their app to change feels.
+      CELLD_DEPLOY_POLL_S: "5"
     volumes: [celld-state:/var/lib/celld]
     networks: [deploy]
     depends_on:
@@ -242,6 +244,52 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  # The deploy broker (deploy-broker/): the one way to celld. A space's machine (pim-computer's token, which `pim-deploy` sends) asks it to publish an app; it asks the Gate which space that is, applies
+  # the quotas and the one-app-per-fleet rule, audits, and runs `celld deploy` with the bucket key that only it and celld hold. It is on `internal` only: celld, which runs the app's code, cannot reach it,
+  # and S3 is reached through the same `deploy-s3` relay. Caddy sends it `/api/deploy/*` on the Pim's own domain.
+  # Operator notes: it needs PIM_DEPLOY_DOMAIN to give an app an address (without it every deploy is refused, saying so); its state (what is deployed, the source a rollback returns to, audit.jsonl) is the
+  # deploy-broker-state volume; the quotas are the PIM_DEPLOY_* variables below.
+  deploy-broker:
+    build: { context: ../.., dockerfile: deploy-broker/Dockerfile, additional_contexts: { celld: "service:celld" } }
+    image: pim-deploy-broker:local
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # esbuild bundles an app here, and a bundle is bounded by PIM_DEPLOY_MAX_UNPACKED_BYTES; a runaway one hits this, not the host.
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
+    pids_limit: 256
+    # No env_file: the broker gets the ingress secret, celld's bucket key and its own settings, and none of Pim's other secrets.
+    environment:
+      PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+      DEPLOY_GATE_URL: http://gate:8080
+      DEPLOY_BUCKET: ${CELLD_S3_BUCKET:-celld-fleet}
+      DEPLOY_S3_ENDPOINT: http://deploy-s3:8333
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${CELLD_S3_ACCESS_KEY:?}
+      AWS_SECRET_ACCESS_KEY: ${CELLD_S3_SECRET_KEY:?}
+      DEPLOY_DOMAIN: ${PIM_DEPLOY_DOMAIN:-}
+      DEPLOY_MAX_BUNDLE_BYTES: ${PIM_DEPLOY_MAX_BUNDLE_BYTES:-8388608}
+      DEPLOY_MAX_UNPACKED_BYTES: ${PIM_DEPLOY_MAX_UNPACKED_BYTES:-33554432}
+      DEPLOY_MAX_FILES: ${PIM_DEPLOY_MAX_FILES:-1000}
+      DEPLOY_MIN_INTERVAL_S: ${PIM_DEPLOY_MIN_INTERVAL_S:-30}
+      DEPLOY_MAX_PER_HOUR: ${PIM_DEPLOY_MAX_PER_HOUR:-20}
+    volumes: [deploy-broker-state:/data]
+    networks: [internal]
+    depends_on:
+      gate: { condition: service_healthy }
+      deploy-s3: { condition: service_healthy }
+      celld-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
 
   # Creates celld's bucket, as objects-init does Pim's. The `celld` identity in seaweedfs/s3.json.template can use this bucket and no other.
   celld-init:
@@ -487,6 +535,7 @@ volumes:
   postgres-data: {}
   seaweedfs-data: {}
   celld-state: {}
+  deploy-broker-state: {}
   caddy-data: {}
   caddy-config: {}
   prometheus-data: {}

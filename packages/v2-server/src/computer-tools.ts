@@ -20,6 +20,7 @@ import { CapabilityUnavailableError } from "@pim/v2-contracts/authz";
 import { OwnerId, PartitionId, type Principal } from "@pim/v2-contracts/identity";
 import type { ExternalOperations } from "@pim/v2-runtime/external";
 import type { Db as RuntimeDb } from "@pim/v2-runtime/db";
+import { deployTools } from "./deploy-tools.ts";
 import { hostedTools } from "./hosted-tools.ts";
 import { recordResult } from "./tool-approval.ts";
 import { sawFile } from "./file-changes.ts";
@@ -543,5 +544,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 	);
 	// Apps with a backend (`./hosted-tools.ts`).
 	tools.push(...(hostedTools({ root: FILES_ROOT, tool, use, gated, caller, confined } as never) as ToolRegistration[]));
+	// Publishing a Worker at the deploy address (`./deploy-tools.ts`): a command on the computer that sends its folder to the deploy broker as that computer.
+	tools.push(...(deployTools({ root: FILES_ROOT, tool, use, gated, caller, confined } as never) as ToolRegistration[]));
 	return tools;
 }

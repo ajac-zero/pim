@@ -1,0 +1,194 @@
+// The deploy path from an agent's tool to the broker, on the real `computer/pim-computer.ts` daemon, the real Gate and the real broker process (`deploy-broker/`), with only celld stood in for by a script:
+// the Gate says which space a computer's token is; `worker_deploy` runs `pim-deploy` on the computer after the person approves it, `pim-deploy` is fetched from the broker, signs in as the computer,
+// and sends the folder; the broker publishes it with its bucket key, which the computer never sees. A deploy that fails leaves the earlier one, and a rollback puts it back.
+import { type ChildProcess, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, expect, it } from "vitest";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { App } from "@pim/v2-app/app";
+import { connect as connectApp } from "@pim/v2-app/db";
+import { MemoryObjectStore } from "@pim/v2-app/objects";
+import type { Process } from "../src/main.ts";
+import { readTranscript, waitFor } from "../../v2-runtime/test/support/rig.ts";
+import { Client } from "./support/client.ts";
+import { type Deployment, base, start, startS3 } from "./support/processes.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
+
+const real = describeWith(hasNats());
+const REPO = fileURLToPath(new URL("../../..", import.meta.url));
+const COMPUTER = join(REPO, "computer/pim-computer.ts");
+const BUCKET_KEY = "AKIATESTBUCKETKEY";
+const BUCKET_SECRET = "test-bucket-secret-value";
+const CADDY = "what-caddy-adds";
+
+real("an agent publishing a Worker through the deploy broker", () => {
+	let d: Deployment;
+	let gate: Process;
+	let runner: Process;
+	let web: Client;
+	let app: App;
+	let ownerId: string;
+	let chatId: string;
+	let n = 0;
+	let daemon: ChildProcess | undefined;
+	let broker: ChildProcess | undefined;
+	let front: Server | undefined;
+	let home: string;
+	let root: string;
+	let token: string;
+	let brokerPort: number;
+	let frontUrl: string;
+	let celldLog: string;
+	let celldCopy: string;
+	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
+	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
+	const transcript = async () => {
+		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0];
+		return JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
+	};
+	const results = async (tool: string) =>
+		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const ask = async (words: string, ...script: unknown[]) => {
+		faux.setResponses([...script, toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
+		const mine = n;
+		return () => waitFor(`the turn "${words}" to end`, async () => (sentAndAnswered(await transcript(), `done ${mine}`) ? true : undefined), 90_000);
+	};
+	/** A turn that calls `tool` and, when `approve`, waits for the person's approval first, and returns what the approval said and what the tool answered. */
+	const turn = async (words: string, call: ReturnType<typeof fauxToolCall>, approve?: boolean) => {
+		const end = await ask(words, toolUse(call));
+		let summary: string | undefined;
+		if (approve !== undefined) {
+			const approval = await waitFor("the call to wait for the person", async () => (await d.stack.admin.query("SELECT id, args FROM pim_app.approvals WHERE state = 'waiting'")).rows[0], 60_000);
+			summary = approval.args.summary;
+			expect((await web.call("POST", `/api/approvals/${approval.id}/decision`, { approve })).status).toBe(200);
+		}
+		await end();
+		return { summary, answer: (await results(call.name)).at(-1) ?? "" };
+	};
+	const celldCalls = () => (existsSync(celldLog) ? readFileSync(celldLog, "utf8").trim().split("\n").filter(Boolean) : []);
+	const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	const brokerGet = async (path: string, headers: Record<string, string> = {}) => {
+		const res = await fetch(`${frontUrl}${path}`, { headers });
+		return { status: res.status, json: (await res.json().catch(() => null)) as any };
+	};
+
+	beforeAll(async () => {
+		home = mkdtempSync(join(tmpdir(), "pim-deploy-home-"));
+		root = join(home, "files");
+		celldLog = join(home, "celld-calls");
+		celldCopy = join(home, "celld-last");
+		// celld's stand-in: it records what it was asked and with which key, keeps the directory it was given, fails on a Worker whose source says BROKEN, and otherwise prints a version.
+		const celld = join(home, "celld");
+		writeFileSync(celld, `#!/bin/sh\necho "$1 key=$AWS_ACCESS_KEY_ID bucket=$4" >> ${celldLog}\nrm -rf ${celldCopy}; cp -r "$2" ${celldCopy}\ngrep -q BROKEN "$2"/index.js && { echo "esbuild failed: BROKEN, with $AWS_SECRET_ACCESS_KEY" >&2; exit 1; }\necho "{\\"worker\\":\\"hello\\",\\"version\\":\\"v$(cksum < "$2"/index.js | cut -d' ' -f1)\\",\\"location\\":\\"\\"}"\n`);
+		chmodSync(celld, 0o755);
+		const stack = await createStack();
+		d = { stack, nats: await startNats(), s3: await startS3(), gatePort: await freePort(), ingressSecret: "" };
+		app = new App(connectApp(stack.url("gate"), 4), new MemoryObjectStore());
+		gate = await start(d, "gate");
+		web = new Client(base(gate), d.ingressSecret);
+		const claim = await app.identity.issueClaim("bootstrap", null, 3_600_000);
+		const registered = await web.call("POST", "/auth/register", { username: "anibal", bootstrap: claim, session: true });
+		expect(registered.status).toBe(201);
+		ownerId = registered.json.account.ownerId;
+		chatId = (await web.call("POST", "/api/sessions", { title: "Work" })).json.id;
+		runner = await start(d, "runner", { pollMs: 40, providers: () => [faux.provider] }, { PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: stack.url("gate") });
+		token = (await web.call("POST", "/api/computer", {})).json.token as string;
+
+		// The broker, as the Compose stack runs it: its own process, with the bucket key, the Gate's address and the secret Caddy adds. Caddy is a few lines here.
+		brokerPort = await freePort();
+		broker = spawn(process.execPath, [join(REPO, "deploy-broker/src/main.js")], {
+			stdio: process.env.PIM_TEST_DAEMON_LOG ? "inherit" : "ignore",
+			env: { PATH: process.env.PATH!, PORT: String(brokerPort), PIM_INGRESS_SECRET: CADDY, DEPLOY_GATE_URL: `http://127.0.0.1:${d.gatePort}`, DEPLOY_BUCKET: "celld-fleet", DEPLOY_S3_ENDPOINT: "http://deploy-s3:8333", AWS_ACCESS_KEY_ID: BUCKET_KEY, AWS_SECRET_ACCESS_KEY: BUCKET_SECRET, DEPLOY_DOMAIN: "http://deploy.test", DATA_DIR: mkdtempSync(join(home, "broker-")), DEPLOY_CELLD_BIN: celld, DEPLOY_CLI: join(REPO, "computer/pim-deploy.ts"), DEPLOY_MIN_INTERVAL_S: "1" },
+		});
+		front = createServer((req, res) => {
+			const up = request({ host: "127.0.0.1", port: brokerPort, path: req.url, method: req.method, headers: { ...req.headers, "x-pim-ingress-secret": CADDY } }, (r) => (res.writeHead(r.statusCode!, r.headers), r.pipe(res)));
+			req.pipe(up);
+		});
+		await new Promise<void>((r) => front!.listen(0, "127.0.0.1", r));
+		frontUrl = `http://127.0.0.1:${(front.address() as { port: number }).port}`;
+		await waitFor("the broker", async () => ((await fetch(`http://127.0.0.1:${brokerPort}/healthz`).catch(() => null))?.ok ? true : undefined), 30_000);
+
+		// The computer connects to the Gate; its commands reach the Pim's address, which here is the front that adds Caddy's secret.
+		daemon = spawn(process.execPath, [COMPUTER, "--url", `http://127.0.0.1:${d.gatePort}`, "--token", token, "--root", root], { stdio: process.env.PIM_TEST_DAEMON_LOG ? "inherit" : "ignore", env: { ...process.env, HOME: home, PIM_URL: frontUrl, PIM_COMPUTER_TOKEN: token } });
+		await waitFor("the computer to be online", async () => ((await web.call("GET", "/api/computer")).json.state === "online" ? true : undefined), 30_000);
+		mkdirSync(join(root, "hello/node_modules/dep"), { recursive: true });
+		writeFileSync(join(root, "hello/wrangler.jsonc"), '{ // a Worker\n "name": "hello", "main": "index.js", "compatibility_date": "2026-01-01" }');
+		writeFileSync(join(root, "hello/index.js"), "export default { fetch() { return new Response('one') } }");
+		writeFileSync(join(root, "hello/.env"), "SECRET=must-not-leave-the-machine");
+		writeFileSync(join(root, "hello/node_modules/dep/index.js"), "x");
+	}, 180_000);
+	afterAll(async () => {
+		daemon?.kill("SIGKILL");
+		broker?.kill("SIGKILL");
+		front?.close();
+		await Promise.allSettled([runner?.close(), gate?.close()]);
+		await app?.db.end();
+		d?.nats.stop();
+		await d?.s3.stop();
+		await d?.stack.drop();
+		if (home) rmSync(home, { recursive: true, force: true });
+	}, 60_000);
+
+	it("tells the broker which space a computer is, and no one else", async () => {
+		const as = (bearer: string) => new Client(base(gate), d.ingressSecret).call("GET", "/api/deploy-identity", undefined, { authorization: `Bearer ${bearer}` });
+		expect((await as(token)).json).toEqual({ ownerId, username: "anibal" });
+		expect((await as("pimc_nobody_nothing")).status).toBe(401);
+		expect((await new Client(base(gate), d.ingressSecret).call("GET", "/api/deploy-identity")).status).toBe(401);
+		// A person's own sign-in is not a machine's identity.
+		expect((await web.call("GET", "/api/deploy-identity")).status).toBe(404);
+		const apiToken = (await web.call("POST", "/auth/tokens", { name: "cli" })).json.token as string;
+		expect((await as(apiToken)).status).toBe(404);
+	}, 60_000);
+
+	it("publishes the folder only after the person approves, from the computer, without the bucket key reaching it", async () => {
+		const { summary, answer } = await turn("publish it", fauxToolCall("worker_deploy", { path: "/workspace/hello" }), true);
+		expect(summary).toBe("Publish /workspace/hello as the Worker at this Pim's deploy address, replacing what is there. Anyone with the address can open it");
+		expect(answer).toMatch(/Deployed hello: deploy d_[0-9a-f]{10}, version v\d+\nURL: http:\/\/deploy\.test\/\n/);
+		// celld ran once, with the bucket key the broker holds, on the files without the secrets and the packages.
+		expect(celldCalls()).toEqual([`deploy key=${BUCKET_KEY} bucket=s3://celld-fleet`]);
+		expect(readdirSync(celldCopy).sort()).toEqual(["index.js", "wrangler.jsonc"]);
+		// Nothing of the bucket credentials is in what the computer was told, in its environment or in the answer.
+		expect(answer).not.toContain(BUCKET_SECRET);
+		expect(JSON.stringify(await transcript())).not.toContain(BUCKET_SECRET);
+		const asked = await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${token}` });
+		expect(asked.json).toMatchObject({ holder: "you", url: "http://deploy.test/", deploys: [{ worker: "hello", files: 2 }] });
+	}, 240_000);
+
+	it("lists what is deployed without asking, and refuses a caller that is not this space's machine", async () => {
+		const listed = await turn("what is deployed", fauxToolCall("worker_deploys", {}));
+		expect(listed.answer).toMatch(/^URL: http:\/\/deploy\.test\/\ncurrent  d_[0-9a-f]{10}  hello  version v\d+/);
+		expect((await brokerGet("/api/deploy/deploys")).status).toBe(401);
+		expect((await brokerGet("/api/deploy/deploys", { authorization: "Bearer pimc_nobody_nothing" })).status).toBe(401);
+		expect((await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${(await web.call("POST", "/auth/tokens", { name: "cli2" })).json.token}` })).status).toBe(401);
+	}, 120_000);
+
+	it("keeps the earlier deploy serving when a new one fails, and a rollback puts the first back", async () => {
+		await pause(1200);
+		writeFileSync(join(root, "hello/index.js"), "export default { fetch() { return new Response('two') } }");
+		const second = await turn("publish again", fauxToolCall("worker_deploy", { path: "/workspace/hello" }), true);
+		expect(second.answer).toMatch(/Deployed hello/);
+		await pause(1200);
+		writeFileSync(join(root, "hello/index.js"), "BROKEN");
+		const failed = await turn("publish a broken one", fauxToolCall("worker_deploy", { path: "/workspace/hello" }), true);
+		expect(failed.answer).toMatch(/esbuild failed: BROKEN, with \[redacted\]/);
+		expect(failed.answer).not.toContain(BUCKET_SECRET);
+		const ids = async () => ((await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${token}` })).json.deploys as { id: string }[]).map((x) => x.id);
+		const before = await ids();
+		expect(before).toHaveLength(2);
+		await pause(1200);
+		const back = await turn("go back", fauxToolCall("worker_rollback", {}), true);
+		expect(back.answer).toContain(`Rolled back to deploy ${before[1]}`);
+		expect(await ids()).toEqual([before[1]]);
+		expect(readFileSync(join(celldCopy, "index.js"), "utf8")).toContain("one");
+	}, 360_000);
+
+	it("refuses a computer that was unpaired", async () => {
+		expect((await web.call("DELETE", "/api/computer")).status).toBe(200);
+		expect((await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${token}` })).status).toBe(401);
+	}, 60_000);
+});

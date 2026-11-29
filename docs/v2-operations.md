@@ -211,6 +211,23 @@ The `coding` profile runs what coding threads and harness sign-ins need: `sandbo
 
 Settings → Coding signs a harness in: Claude Code (a URL and a pasted code) and Codex (a URL and a device code) run the CLI's own sign-in in a short-lived workspace and keep what it saves in the person's vault, sealed under the key ring; Amp and Mistral Vibe take an API key, write-only. A sign-in is held in the gate's memory, so a gate restart ends it and deletes its workspace. A person who connects a harness resumes their threads that stopped for want of it. Public repositories are read without a git host; pushing needs the GitHub App or Gitea (`PIM_GITEA_*`), and Gitea's status answers `configured: false` without them.
 
+## Deploying an app to celld
+
+An agent can publish a Worker (a folder with a `wrangler.jsonc`: Workers, Durable Objects, KV, D1, R2, Queues, static assets, cron) at `PIM_DEPLOY_DOMAIN`, served by `celld` (see its notes in `deploy/compose/compose.yaml`). There is one path, and a space's machine is its start:
+
+1. On a machine paired with a space (`pim-computer`), `pim-deploy deploy <dir>` packs the directory (no `.git`, `node_modules` or `.env` files, no links) and sends it to `<Pim>/api/deploy/deploys` with the machine's own `pimc_` token. The same command has `rollback` and `list`. The broker serves it at `/api/deploy/pim-deploy.ts`, and the agent tools `worker_deploy`, `worker_rollback` (each approved by the person) and `worker_deploys` run it on the person's computer.
+2. Caddy sends `/api/deploy/*` to `deploy-broker` with the ingress secret. The broker asks the Gate (`GET /api/deploy-identity`) which space the token is, which also refuses an unpaired machine, a suspended or deleted space and a guest. It checks the quotas and the holder, writes the audit record, and runs `celld deploy` itself.
+3. `celld` reads the new deploy from the bucket within `CELLD_DEPLOY_POLL_S` (5 seconds here), and Caddy serves it on `PIM_DEPLOY_DOMAIN`. If the build fails, nothing is written and the earlier deploy keeps serving.
+
+What an operator needs to know:
+
+- **One app.** A celld fleet is one application and trusts its code, so the first space to deploy holds the fleet, and no other space can deploy, roll back or see what is on it until an operator clears it (there is no release command yet: stop `deploy-broker` and delete `state.json` from its `deploy-broker-state` volume). The app's address is `PIM_DEPLOY_DOMAIN` itself; with it unset every deploy is refused and says so.
+- **Quotas**, all in `.env` (`env.example`): `PIM_DEPLOY_MAX_BUNDLE_BYTES` (8 MiB sent), `PIM_DEPLOY_MAX_UNPACKED_BYTES` (32 MiB), `PIM_DEPLOY_MAX_FILES` (1000), `PIM_DEPLOY_MIN_INTERVAL_S` (30 s between one space's deploys, failures and rollbacks included) and `PIM_DEPLOY_MAX_PER_HOUR` (20). The wrangler config's `main` and `assets.directory` must stay inside the directory. Dependencies are not installed: bundle them into the main file first.
+- **Rollback** publishes the source of the deploy before the current one again; the broker keeps the last five deploys' source on the `deploy-broker-state` volume. celld's data (KV, D1, Durable Objects) is not rolled back.
+- **Audit.** `/data/audit.jsonl` in the broker (a started, ok, failed or refused line for each request, with the space and its username) and the broker's log. A deploy that cannot be recorded does not start.
+- **Secrets.** The broker and celld alone hold the bucket key (`CELLD_S3_*`); a machine, the Gate and the other roles do not. The broker also holds the ingress secret to ask the Gate who a caller is. It is on `internal` only, so celld, which runs the app's code, cannot call it.
+- `scripts/v2-compose/deploy-verify.sh` proves all of this against the real stack.
+
 ## Stuck chats and the Runner's guards
 
 A chat whose turn cannot finish ends with an error instead of staying busy. Each guard has a setting on the `runner` role, in milliseconds:

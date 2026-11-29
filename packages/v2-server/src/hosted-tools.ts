@@ -19,9 +19,9 @@ export type HostedKit = {
 	root: string;
 	tool(name: string, description: string, parameters: any, execute: (args: any, api: any, context: any) => Promise<Result>, replay?: "safe" | "unsafe"): unknown;
 	/** The caller's application, chat and principal, and the owner's computer, checked usable. */
-	use(api: any, capability: string): Promise<{ computer: Computer }>;
+	use(api: any, capability: string): Promise<{ computer: Computer; thread: string }>;
 	gated(api: any, g: { action: string; tool: string; resource?: Record<string, string>; args: Record<string, unknown>; prepare?: () => Promise<Prepared>; run: (computer: Computer) => Promise<{ text: string; isError?: boolean }> }): Promise<Result>;
-	caller(api: any): Promise<{ app: App; p: Principal }>;
+	caller(api: any): Promise<{ app: App; p: Principal; thread: string }>;
 	confined(...paths: unknown[]): Result | null;
 };
 

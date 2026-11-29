@@ -144,7 +144,7 @@ describe("what a change reaches", () => {
 	});
 
 	it("knows every path a package's tests read: a read the graph does not show is declared", () => {
-		const names = ["deploy", "scripts", "docs", "web-host", "computer", "displayd", "web", "sandbox-manager", "workspace-agentd", "config"];
+		const names = ["deploy", "scripts", "docs", "web-host", "computer", "displayd", "web", "sandbox-manager", "workspace-agentd", "deploy-broker", "config"];
 		const pattern = new RegExp(`["'\`]((?:${names.join("|")})/[A-Za-z0-9_./@-]*)`, "g");
 		const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.name === "node_modules" ? [] : e.isDirectory() ? files(path.join(dir, e.name)) : [path.join(dir, e.name)]));
 		const unreached: string[] = [];

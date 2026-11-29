@@ -54,10 +54,10 @@ export function openStore(dataDir, log = (line) => process.stdout.write(`${line}
 			save()
 			return dropped
 		},
-		/** A deploy that went live and could not be made current is taken back out (and the app with it, if it was new). */
-		unlive(name, deploy, wasNew) {
+		/** A deploy that went live and could not be made current is taken back out (and the app with it, if it was new), and the deploys `live` let go are kept again: their objects are still in the bucket. */
+		unlive(name, deploy, wasNew, dropped = []) {
 			const app = state.apps[name]
-			app.deploys = app.deploys.filter((d) => d.id !== deploy.id)
+			app.deploys = [...dropped, ...app.deploys.filter((d) => d.id !== deploy.id)]
 			if (wasNew || !app.deploys.length) delete state.apps[name]
 			save()
 		},

@@ -113,7 +113,7 @@ export function createBroker({ config, identify, store, artifacts, cli, readines
 				try {
 					await artifacts.activate(name, id)
 				} catch (e) {
-					store.unlive(name, deployed, !existing)
+					store.unlive(name, deployed, !existing, dropped)
 					throw e
 				}
 				record(what, who, { deploy: id, files: files.length, bytes: built.bytes, version: built.version, result: 'ok' })

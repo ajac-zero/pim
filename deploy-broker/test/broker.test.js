@@ -224,6 +224,18 @@ describe('many apps in one space', () => {
 		assert.equal((await rollback('ada', 'other')).status, 502)
 		assert.equal(store.app('other').deploys.length, 2, 'a rollback that failed changed nothing')
 	})
+
+	test('a deploy that cannot be made current does not cost the app its oldest kept deploy', async () => {
+		const ids = []
+		for (const v of ['v1', 'v2', 'v3']) {
+			ids.push((await deploy('ada', 'full', v)).json.id)
+			later()
+		}
+		fake.failActivate = true
+		assert.equal((await deploy('ada', 'full', 'v4')).status, 502)
+		assert.deepEqual(store.app('full').deploys.map((d) => d.id), ids, 'all three are still its deploys, so a rollback has them')
+		assert.ok(ids.every((id) => fake.objects.has(`full/${id}`)), 'and their objects are still in the bucket')
+	})
 })
 
 describe('many spaces', () => {

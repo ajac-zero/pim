@@ -75,12 +75,22 @@ jobs:
           stat -c 'image apparent %s bytes, allocated %b blocks of %B' /mnt/docker-overlay2.img
           sudo mkfs.xfs -q /mnt/docker-overlay2.img
           sudo mkdir -p /var/lib/docker/overlay2
-          sudo mount -o loop,pquota /mnt/docker-overlay2.img /var/lib/docker/overlay2
+          # Docker's overlay2 driver unmounts its own directory every time the daemon stops, so the mount is a systemd dependency of the service, made again on each start (and a failed mount stops Docker starting).
+          echo '/mnt/docker-overlay2.img /var/lib/docker/overlay2 xfs loop,pquota 0 0' | sudo tee -a /etc/fstab
+          sudo mkdir -p /etc/systemd/system/docker.service.d
+          printf '[Unit]\nRequiresMountsFor=/var/lib/docker/overlay2\n' | sudo tee /etc/systemd/system/docker.service.d/overlay2-mount.conf
+          sudo systemctl daemon-reload
           printf '{"storage-driver":"overlay2","storage-opts":["overlay2.size=512M"]}' | sudo tee /etc/docker/daemon.json
           sudo systemctl start docker
           docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
           test "$(docker info --format '{{.Driver}}')" = overlay2
           mount | grep /var/lib/docker/overlay2
+          # A stop unmounts it and the next start mounts it again, still capped.
+          sudo systemctl stop docker.socket docker
+          ! mountpoint -q /var/lib/docker/overlay2
+          sudo systemctl start docker
+          findmnt -no FSTYPE,OPTIONS /var/lib/docker/overlay2 | grep -q 'xfs.*prjquota'
+          test "$(docker info --format '{{.Driver}}')" = overlay2
           # The volume survived; the image and the container did not, and come back from the backup.
           ! docker image inspect busybox:1.37.0 >/dev/null 2>&1  # the image is hidden with the old backend
           docker load -i "$RUNNER_TEMP/backup/images.tar"
@@ -119,7 +129,7 @@ jobs:
           OPENSHELL_LIVE_REPORT: ${{ runner.temp }}/openshell-live-report.json
         run: pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
 
-      # The way back: the old backend's data was never touched, so unmounting the XFS and restoring the old daemon.json brings back the original container, image and volume.
+      # The way back: the old backend's data was never touched, so removing the mount dependency and restoring the old daemon.json brings back the original container, image and volume.
       - name: Roll back to the containerd image store
         run: |
           set -euxo pipefail
@@ -127,7 +137,10 @@ jobs:
           docker compose --profile coding down -v --remove-orphans || true
           cd -
           sudo systemctl stop docker.socket docker
-          sudo umount /var/lib/docker/overlay2
+          if mountpoint -q /var/lib/docker/overlay2; then sudo umount /var/lib/docker/overlay2; fi
+          sudo rm /etc/systemd/system/docker.service.d/overlay2-mount.conf
+          sudo sed -i '\#/mnt/docker-overlay2.img#d' /etc/fstab
+          sudo systemctl daemon-reload
           printf '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json
           sudo systemctl start docker
           test "$(docker info --format '{{.Driver}}')" = overlayfs

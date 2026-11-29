@@ -1,9 +1,12 @@
 /**
  * pim-deploy: publishes the app in a directory (a Worker with a wrangler.jsonc at its root) from a machine paired with a space, to the address this Pim serves its deployed app on.
  *
- *   node pim-deploy.ts deploy [dir]   package the directory, send it, and print the address and the deploy id
- *   node pim-deploy.ts rollback       go back to the deploy before the current one
- *   node pim-deploy.ts list           what is deployed, newest first
+ *   node pim-deploy.ts deploy [dir] [--name app]   package the directory, send it, and print the app's address and the deploy id
+ *   node pim-deploy.ts rollback <app>              put the app back to the deploy before its current one
+ *   node pim-deploy.ts list [app]                  this space's apps, or one app's deploys, newest first
+ *
+ * An app is named by `name` in its wrangler config, or by --name: each name is an app of its own, with its own address (`<name>.<the Pim's deploy domain>`), owner, history and rollback. Deploying a name again is a
+ * new deploy of that app; a name that another space holds is refused, never replaced.
  *
  * It holds nothing of the deploy runtime: it sends the files to the Pim's deploy broker (`/api/deploy/`), signed in as this machine, with the token `pim-computer` was paired with
  * (`PIM_URL` and `PIM_COMPUTER_TOKEN`, or `PIM_COMPUTER_TOKEN_FILE`, which a command run by the space's agents has; else the files `pim-computer install` keeps in ~/.pim-computer). What is
@@ -60,7 +63,8 @@ export async function pack(dir: string, note: (line: string) => void = () => {})
 	return { body: gzipSync(Buffer.from(JSON.stringify({ files }))), files: files.length, bytes };
 }
 
-type Deploy = { id: string; version: string; worker: string; at: string; files: number; bytes: number };
+type Deploy = { id: string; version: string; at: string; files: number; bytes: number };
+type App = { name: string; url: string; current: Deploy; deploys: Deploy[] | number; bytes: number };
 
 async function call(who: Machine, method: "GET" | "POST", path: string, body?: Buffer): Promise<any> {
 	let res: Response;
@@ -74,40 +78,59 @@ async function call(who: Machine, method: "GET" | "POST", path: string, body?: B
 	return answer;
 }
 
-const show = (d: Deploy) => `${d.id}  ${d.worker}  version ${d.version}  ${d.at}  ${d.files} files, ${d.bytes} bytes`;
+const show = (d: Deploy) => `${d.id}  version ${d.version}  ${d.at}  ${d.files} files, ${d.bytes} bytes`;
+const USAGE = "Usage: pim-deploy deploy [dir] [--name <app>] | list [app] | rollback <app>\n  An app is named by \"name\" in its wrangler config, or by --name; each app has its own address, history and rollback.";
+
+/** The value of `--name` and the arguments that are not options. */
+function parse(rest: string[]): { name?: string; args: string[] } {
+	const args: string[] = [];
+	let name: string | undefined;
+	for (let i = 0; i < rest.length; i++) {
+		if (rest[i] === "--name") name = rest[++i];
+		else if (rest[i]!.startsWith("--name=")) name = rest[i]!.slice(7);
+		else if (!rest[i]!.startsWith("--")) args.push(rest[i]!);
+	}
+	return { ...(name ? { name } : {}), args };
+}
 
 export async function main(argv: string[], env: Record<string, string | undefined>, out: (line: string) => void = console.log): Promise<number> {
 	const [command, ...rest] = argv;
-	const args = rest.filter((a) => !a.startsWith("--"));
+	const { name, args } = parse(rest);
 	try {
 		if (command === "deploy") {
 			const who = await machine(env);
 			const dir = args[0] ?? ".";
 			const packed = await pack(dir, (line) => out(line));
 			out(`Sending ${packed.files} files (${packed.bytes} bytes) to ${who.url} …`);
-			const done = await call(who, "POST", "deploys", packed.body);
-			out(`Deployed ${done.worker}: deploy ${done.id}, version ${done.version}`);
+			const done = await call(who, "POST", name ? `apps/${encodeURIComponent(name)}/deploys` : "deploys", packed.body);
+			out(`Deployed ${done.app}: deploy ${done.id}, version ${done.version}`);
 			out(`URL: ${done.url}`);
 			out("celld adopts a new deploy within a few seconds; the address serves the earlier one until then.");
 			return 0;
 		}
 		if (command === "rollback") {
-			const done = await call(await machine(env), "POST", "rollback");
-			out(`Rolled back to deploy ${done.id}, version ${done.version} (was ${done.rolledBackFrom})`);
+			const app = name ?? args[0];
+			if (!app) throw new Error("Say which app to roll back: pim-deploy rollback <app>");
+			const done = await call(await machine(env), "POST", `apps/${encodeURIComponent(app)}/rollback`);
+			out(`Rolled back ${done.app} to deploy ${done.id}, version ${done.version} (was ${done.rolledBackFrom})`);
 			out(`URL: ${done.url}`);
 			return 0;
 		}
 		if (command === "list") {
-			const state = await call(await machine(env), "GET", "deploys");
-			if (state.holder === "another space") out("The deploy slot is held by another space.");
-			else if (!state.current) out("Nothing is deployed.");
-			else {
-				out(`URL: ${state.url}`);
-				for (const [i, d] of (state.deploys as Deploy[]).entries()) out(`${i === 0 ? "current" : "earlier"}  ${show(d)}`);
+			const who = await machine(env);
+			const app = name ?? args[0];
+			if (app) {
+				const one = (await call(who, "GET", `apps/${encodeURIComponent(app)}`)) as App & { deploys: Deploy[] };
+				out(`${one.name}  ${one.url}`);
+				for (const [i, d] of one.deploys.entries()) out(`${i === 0 ? "current" : "earlier"}  ${show(d)}`);
+				return 0;
 			}
+			const all = (await call(who, "GET", "apps")) as { apps: App[]; limits: { appsPerSpace: number } };
+			if (!all.apps.length) out("Nothing is deployed.");
+			for (const a of all.apps) out(`${a.name}  ${a.url}  ${a.current.id}  ${a.current.at}  ${a.deploys} deploy${a.deploys === 1 ? "" : "s"} kept`);
 			return 0;
 		}
-		out("Usage: pim-deploy deploy [dir] | rollback | list");
+		out(USAGE);
 		return command === undefined || command === "--help" || command === "-h" ? 0 : 1;
 	} catch (error) {
 		out(`pim-deploy: ${(error as Error).message}`);

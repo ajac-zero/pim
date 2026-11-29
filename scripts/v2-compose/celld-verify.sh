@@ -50,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 
 "$COMPOSE_DIR/init-env.sh" http://localhost:8088 --image pim:v2-celld-verify --web-image pim-web:v2-celld-verify >/dev/null
-echo 'PIM_DEPLOY_DOMAIN=http://deploy.localhost:8088' >> "$COMPOSE_DIR/.env"
+printf 'PIM_DEPLOY_DOMAIN=http://deploy.localhost:8088\nPIM_DEPLOY_SITE=http://*.deploy.localhost:8088\n' >> "$COMPOSE_DIR/.env"
 env_get() { sed -n "s/^$1=//p" "$COMPOSE_DIR/.env" | tail -1; }
 CELLD_KEY="$(env_get CELLD_S3_ACCESS_KEY)"; CELLD_SECRET="$(env_get CELLD_S3_SECRET_KEY)"
 ADMIN_KEY="$(env_get SEAWEED_ACCESS_KEY)"; ADMIN_SECRET="$(env_get SEAWEED_SECRET_KEY)"

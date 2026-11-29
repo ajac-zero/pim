@@ -276,8 +276,13 @@ describe("the Compose homelab profile", () => {
 		expect(deploy).toBeGreaterThan(-1);
 		expect(deploy).toBeLessThan(caddy.indexOf("@backend path"));
 		expect(caddy).toMatch(/handle @deploy \{\s*reverse_proxy deploy-broker:8080 \{\s*import headers/);
-		// The deployed app's address is the deploy domain.
+		// Each app is at its own name under the deploy domain: Caddy serves the wildcard, gets a certificate for a name only when the broker says an app has it, and sends it to celld with no Pim header.
 		expect(broker.environment.DEPLOY_DOMAIN).toMatch(/PIM_DEPLOY_DOMAIN/);
+		expect(compose.services.caddy.environment.PIM_DEPLOY_SITE).toMatch(/\*\.\$\{PIM_DEPLOY_DOMAIN/);
+		expect(caddy).toMatch(/on_demand_tls \{\s*ask http:\/\/deploy-broker:8080\/ask\s*\}/);
+		expect(caddy).toMatch(/\{\$PIM_DEPLOY_SITE\} \{\s*tls \{\s*on_demand\s*\}\s*import deploy_upstream/);
+		expect(caddy.match(/\(deploy_upstream\) \{[^}]*\}[^}]*\}/)![0]).not.toContain("header_up");
+		for (const name of ["PIM_DEPLOY_MAX_APPS_PER_SPACE", "PIM_DEPLOY_MAX_APPS", "PIM_DEPLOY_MAX_BYTES_PER_SPACE", "PIM_DEPLOY_MAX_BUILDS", "PIM_DEPLOY_KEEP"]) expect(JSON.stringify(broker.environment), name).toContain(name);
 	});
 
 	it("releases the web app by its own tag: a pim.sh command that replaces only the web container, and rolls its image back on failure", () => {

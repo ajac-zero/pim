@@ -46,7 +46,7 @@ real("an agent publishing a Worker through the deploy broker", () => {
 	let brokerPort: number;
 	let frontUrl: string;
 	let celldLog: string;
-	let celldCopy: string;
+	let objects: string;
 	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
 	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
 	const transcript = async () => {
@@ -77,6 +77,8 @@ real("an agent publishing a Worker through the deploy broker", () => {
 	const pimDeploy = (args: string) =>
 		fauxToolCall("shell", { command: `curl -fsSL "$PIM_URL/api/deploy/pim-deploy.ts" -o "$HOME/pim-deploy.ts" && node "$HOME/pim-deploy.ts" ${args}`, cwd: "/workspace/hello" });
 	const celldCalls = () => (existsSync(celldLog) ? readFileSync(celldLog, "utf8").trim().split("\n").filter(Boolean) : []);
+	const puts = () => celldCalls().filter((l) => l.startsWith("r2 put"));
+	const object = (key: string) => (existsSync(join(objects, key)) ? readFileSync(join(objects, key), "utf8") : null);
 	const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 	const brokerGet = async (path: string, headers: Record<string, string> = {}) => {
 		const res = await fetch(`${frontUrl}${path}`, { headers });
@@ -87,10 +89,25 @@ real("an agent publishing a Worker through the deploy broker", () => {
 		home = mkdtempSync(join(tmpdir(), "pim-deploy-home-"));
 		root = join(home, "files");
 		celldLog = join(home, "celld-calls");
-		celldCopy = join(home, "celld-last");
-		// celld's stand-in: it records what it was asked and with which key, keeps the directory it was given, fails on a Worker whose source says BROKEN, and otherwise prints a version.
+		objects = join(home, "objects");
+		// celld's stand-in: it records what it was asked and with which key, keeps the objects it is given in a folder, and answers a deploy of the host Worker.
 		const celld = join(home, "celld");
-		writeFileSync(celld, `#!/bin/sh\necho "$1 key=$AWS_ACCESS_KEY_ID bucket=$4" >> ${celldLog}\nrm -rf ${celldCopy}; cp -r "$2" ${celldCopy}\ngrep -q BROKEN "$2"/index.js && { echo "esbuild failed: BROKEN, with $AWS_SECRET_ACCESS_KEY" >&2; exit 1; }\necho "{\\"worker\\":\\"hello\\",\\"version\\":\\"v$(cksum < "$2"/index.js | cut -d' ' -f1)\\",\\"location\\":\\"\\"}"\n`);
+		writeFileSync(
+			celld,
+			`#!/bin/sh
+echo "$1 $2 key=$AWS_ACCESS_KEY_ID bucket=$(echo "$@" | sed -n 's/.*--bucket \\([^ ]*\\).*/\\1/p')" >> ${celldLog}
+O=${objects}
+case "$1" in
+  deploy) echo '{"worker":"pim-host","version":"h1","location":""}' ;;
+  r2) case "$2" in
+    put) mkdir -p "$O/$(dirname "$4")" && cp "$6" "$O/$4" ;;
+    get) [ -f "$O/$4" ] && cat "$O/$4" || { echo "Error: not found" >&2; exit 1; } ;;
+    list) (cd "$O" 2>/dev/null && find . -type f | sed 's|^\\./||' | grep "^$5" | sort) ;;
+    delete) shift 3; for k in "$@"; do rm -f "$O/$k"; done ;;
+  esac ;;
+esac
+`,
+		);
 		chmodSync(celld, 0o755);
 		const stack = await createStack();
 		d = { stack, nats: await startNats(), s3: await startS3(), gatePort: await freePort(), ingressSecret: "" };
@@ -117,7 +134,7 @@ real("an agent publishing a Worker through the deploy broker", () => {
 		});
 		await new Promise<void>((r) => front!.listen(0, "127.0.0.1", r));
 		frontUrl = `http://127.0.0.1:${(front.address() as { port: number }).port}`;
-		await waitFor("the broker", async () => ((await fetch(`http://127.0.0.1:${brokerPort}/healthz`).catch(() => null))?.ok ? true : undefined), 30_000);
+		await waitFor("the broker to be ready", async () => (((await (await fetch(`http://127.0.0.1:${brokerPort}/healthz`).catch(() => null))?.json().catch(() => null)) as { ready?: boolean } | null)?.ready ? true : undefined), 30_000);
 
 		// The computer connects to the Gate; its commands reach the Pim's address, which here is the front that adds Caddy's secret.
 		daemon = spawn(process.execPath, [COMPUTER, "--url", `http://127.0.0.1:${d.gatePort}`, "--token", token, "--root", root], { stdio: process.env.PIM_TEST_DAEMON_LOG ? "inherit" : "ignore", env: { ...process.env, HOME: home, PIM_URL: frontUrl, PIM_COMPUTER_TOKEN: token } });
@@ -152,46 +169,56 @@ real("an agent publishing a Worker through the deploy broker", () => {
 	}, 60_000);
 
 	it("lets the agent publish from the computer with its own shell, without the bucket key reaching it", async () => {
+		// The host Worker went out when the broker started, with the bucket key only the broker holds.
+		expect(celldCalls()[0]).toMatch(new RegExp(`^deploy \\S+ key=${BUCKET_KEY} bucket=s3://celld-fleet$`));
 		const { answer } = await turn("publish it", pimDeploy("deploy ."));
-		expect(answer).toMatch(/Exit code 0\nstdout:\nSending 2 files .*\nDeployed hello: deploy d_[0-9a-f]{10}, version v\d+\nURL: http:\/\/deploy\.test\//);
-		// celld ran once, with the bucket key the broker holds, on the files without the secrets and the packages.
-		expect(celldCalls()).toEqual([`deploy key=${BUCKET_KEY} bucket=s3://celld-fleet`]);
-		expect(readdirSync(celldCopy).sort()).toEqual(["__pim_bundle.js", "index.js", "wrangler.jsonc"]);
-		expect(readFileSync(join(celldCopy, "wrangler.jsonc"), "utf8")).toContain('"main":"__pim_bundle.js"');
+		expect(answer).toMatch(/Exit code 0\nstdout:\nSending 2 files .*\nDeployed hello: deploy d_[0-9a-f]{10}, version [0-9a-f]{16}\nURL: http:\/\/hello\.deploy\.test\//);
+		const id = /deploy (d_[0-9a-f]{10})/.exec(answer)![1]!;
+		// What the host Worker reads, under the app and the deploy, written with that key; the pointer last, and the files that must not leave the machine not at all.
+		expect(puts().map((l) => l.split(" ")[2])).toEqual([`key=${BUCKET_KEY}`, `key=${BUCKET_KEY}`, `key=${BUCKET_KEY}`]);
+		expect(object(`hello/${id}/bundle.js`)).toMatch(/Response\("one"\)/);
+		expect(JSON.parse(object(`hello/${id}/manifest.json`)!)).toMatchObject({ main: true, compatibilityDate: "2026-01-01", assets: {} });
+		expect(JSON.parse(object("hello/current.json")!)).toEqual({ id });
+		expect(readdirSync(join(objects, "hello", id)).sort()).toEqual(["bundle.js", "manifest.json"]);
 		// Nothing of the bucket credentials is in what the computer was told, in its environment or in the answer.
 		expect(answer).not.toContain(BUCKET_SECRET);
 		expect(JSON.stringify(await transcript())).not.toContain(BUCKET_SECRET);
-		const asked = await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${token}` });
-		expect(asked.json).toMatchObject({ holder: "you", url: "http://deploy.test/", deploys: [{ worker: "hello", files: 2 }] });
+		const asked = await brokerGet("/api/deploy/apps", { authorization: `Bearer ${token}` });
+		expect(asked.json).toMatchObject({ apps: [{ name: "hello", url: "http://hello.deploy.test/", deploys: 1 }] });
 	}, 240_000);
 
 	it("lists what is deployed, and refuses a caller that is not this space's machine", async () => {
 		const listed = await turn("what is deployed", pimDeploy("list"));
-		expect(listed.answer).toMatch(/URL: http:\/\/deploy\.test\/\ncurrent  d_[0-9a-f]{10}  hello  version v\d+/);
-		expect((await brokerGet("/api/deploy/deploys")).status).toBe(401);
-		expect((await brokerGet("/api/deploy/deploys", { authorization: "Bearer pimc_nobody_nothing" })).status).toBe(401);
-		expect((await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${(await web.call("POST", "/auth/tokens", { name: "cli2" })).json.token}` })).status).toBe(401);
+		expect(listed.answer).toMatch(/hello  http:\/\/hello\.deploy\.test\/  d_[0-9a-f]{10}  .*  1 deploy kept/);
+		expect((await brokerGet("/api/deploy/apps")).status).toBe(401);
+		expect((await brokerGet("/api/deploy/apps", { authorization: "Bearer pimc_nobody_nothing" })).status).toBe(401);
+		expect((await brokerGet("/api/deploy/apps", { authorization: `Bearer ${(await web.call("POST", "/auth/tokens", { name: "cli2" })).json.token}` })).status).toBe(401);
 	}, 120_000);
 
-	it("keeps the earlier deploy serving when a new one fails, and a rollback puts the first back", async () => {
+	it("keeps the earlier deploy current when a new one fails to build, and a rollback puts the first back", async () => {
 		await pause(1200);
 		writeFileSync(join(root, "hello/index.js"), "export default { fetch() { return new Response('two') } }");
 		const second = await turn("publish again", pimDeploy("deploy ."));
 		expect(second.answer).toMatch(/Deployed hello/);
 		await pause(1200);
-		writeFileSync(join(root, "hello/index.js"), "BROKEN");
+		writeFileSync(join(root, "hello/index.js"), "export default { fetch( }");
+		const written = puts().length;
 		const failed = await turn("publish a broken one", pimDeploy("deploy ."));
 		expect(failed.answer).toMatch(/Exit code 1/);
-		expect(failed.answer).toMatch(/esbuild failed: BROKEN, with \[redacted\]/);
+		expect(failed.answer).toMatch(/esbuild failed/);
 		expect(failed.answer).not.toContain(BUCKET_SECRET);
-		const ids = async () => ((await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${token}` })).json.deploys as { id: string }[]).map((x) => x.id);
+		expect(puts().length).toBe(written);
+		const ids = async () => ((await brokerGet("/api/deploy/apps/hello", { authorization: `Bearer ${token}` })).json.deploys as { id: string }[]).map((x) => x.id);
 		const before = await ids();
 		expect(before).toHaveLength(2);
+		expect(JSON.parse(object("hello/current.json")!)).toEqual({ id: before[0] });
 		await pause(1200);
-		const back = await turn("go back", pimDeploy("rollback"));
-		expect(back.answer).toContain(`Rolled back to deploy ${before[1]}`);
+		const back = await turn("go back", pimDeploy("rollback hello"));
+		expect(back.answer).toContain(`Rolled back hello to deploy ${before[1]}`);
 		expect(await ids()).toEqual([before[1]]);
-		expect(readFileSync(join(celldCopy, "index.js"), "utf8")).toContain("one");
+		expect(JSON.parse(object("hello/current.json")!)).toEqual({ id: before[1] });
+		expect(object(`hello/${before[1]}/bundle.js`)).toContain("one");
+		expect(object(`hello/${before[0]}/bundle.js`), "the deploy it left is let go").toBeNull();
 	}, 360_000);
 
 	// What the person can do today to be asked before a publish: the generic `shell` permission. It asks for every command, shows the command, and has no resource to scope a standing approval to.
@@ -199,18 +226,18 @@ real("an agent publishing a Worker through the deploy broker", () => {
 		await pause(1200);
 		expect((await web.call("PUT", "/api/permissions", { tool: "shell", permission: "ask" })).status).toBe(200);
 		try {
-			const calls = celldCalls().length;
+			const calls = puts().length;
 			const end = await ask("publish with approval", toolUse(pimDeploy("deploy .")));
 			const approval = await waitFor("the command to wait for the person", async () => (await d.stack.admin.query("SELECT id, tool, args FROM pim_app.approvals WHERE state = 'waiting'")).rows[0], 60_000);
 			expect(approval.tool).toBe("computer:shell");
 			expect(approval.args.summary).toBe("Run a command");
 			expect(approval.args.command).toContain("pim-deploy.ts");
 			expect(approval.args.resource).toEqual({});
-			expect(celldCalls().length).toBe(calls);
+			expect(puts().length).toBe(calls);
 			expect((await web.call("POST", `/api/approvals/${approval.id}/decision`, { approve: false })).status).toBe(200);
 			await end();
 			expect((await results("shell")).at(-1)).toMatch(/did not approve/);
-			expect(celldCalls().length).toBe(calls);
+			expect(puts().length).toBe(calls);
 			// A command that has nothing to do with publishing is held the same way: Ask is for the whole tool.
 			const other = await ask("list the folder", toolUse(fauxToolCall("shell", { command: "ls" })));
 			const second = await waitFor("another command to wait", async () => (await d.stack.admin.query("SELECT id FROM pim_app.approvals WHERE state = 'waiting'")).rows[0], 60_000);
@@ -223,6 +250,6 @@ real("an agent publishing a Worker through the deploy broker", () => {
 
 	it("refuses a computer that was unpaired", async () => {
 		expect((await web.call("DELETE", "/api/computer")).status).toBe(200);
-		expect((await brokerGet("/api/deploy/deploys", { authorization: `Bearer ${token}` })).status).toBe(401);
+		expect((await brokerGet("/api/deploy/apps", { authorization: `Bearer ${token}` })).status).toBe(401);
 	}, 60_000);
 });

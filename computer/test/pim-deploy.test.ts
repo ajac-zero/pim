@@ -31,7 +31,7 @@ describe("packing a directory", () => {
 		expect(files).toBe(2);
 		const unpacked = unpack(body, LIMITS) as { path: string }[];
 		expect(unpacked.map((f) => f.path).sort()).toEqual(["src/index.js", "wrangler.jsonc"]);
-		expect(checkConfig(unpacked)).toBe("hello");
+		expect(checkConfig(unpacked).name).toBe("hello");
 		expect(notes).toEqual(["left out the link link"]);
 	});
 
@@ -75,36 +75,48 @@ describe("talking to the broker", () => {
 		return { seen, env: { PIM_URL: url, PIM_COMPUTER_TOKEN: "pimc_me" } };
 	};
 
-	it("deploys: signed in as the machine, it sends the files and prints the address and id", async () => {
-		const { seen, env } = await broker(() => [201, { id: "d_1", version: "abc", worker: "hello", url: "http://127.0.0.1:1/" }]);
+	it("deploys: signed in as the machine, it sends the files and prints the app's address and id; the app is named by its config, or by --name", async () => {
+		const { seen, env } = await broker(() => [201, { app: "hello", id: "d_1", version: "abc", url: "http://hello.deploy.test/" }]);
 		const out: string[] = [];
 		expect(await main(["deploy", app()], env, (l) => out.push(l))).toBe(0);
 		expect(seen).toHaveLength(1);
 		expect([seen[0]!.method, seen[0]!.url, seen[0]!.auth]).toEqual(["POST", "/api/deploy/deploys", "Bearer pimc_me"]);
 		expect((unpack(seen[0]!.body, LIMITS) as { path: string }[]).length).toBe(2);
-		expect(out.join("\n")).toMatch(/Deployed hello: deploy d_1, version abc\nURL: http:\/\/127\.0\.0\.1:1\/\ncelld adopts a new deploy within a few seconds/);
+		expect(out.join("\n")).toMatch(/Deployed hello: deploy d_1, version abc\nURL: http:\/\/hello\.deploy\.test\/\ncelld adopts a new deploy within a few seconds/);
+		await main(["deploy", app(), "--name", "second one"], env, () => {});
+		await main(["deploy", "--name=third", app()], env, () => {});
+		expect(seen.slice(1).map((c) => c.url)).toEqual(["/api/deploy/apps/second%20one/deploys", "/api/deploy/apps/third/deploys"]);
 	});
 
 	it("shows the broker's refusal as it is, and fails", async () => {
-		const { env } = await broker(() => [429, { error: "Deploying again so soon is not allowed; try again in 12 seconds", code: "too_fast" }]);
+		const { env } = await broker(() => [403, { error: "The name sales belongs to another space", code: "app_taken" }]);
 		const out: string[] = [];
 		expect(await main(["deploy", app()], env, (l) => out.push(l))).toBe(1);
-		expect(out.at(-1)).toBe("pim-deploy: Deploying again so soon is not allowed; try again in 12 seconds (too_fast)");
+		expect(out.at(-1)).toBe("pim-deploy: The name sales belongs to another space (app_taken)");
 	});
 
-	it("rolls back and lists", async () => {
+	it("rolls back one named app, and lists all of a space's apps or one app's deploys", async () => {
+		const deploys = [{ id: "d_2", version: "v2", at: "t2", files: 2, bytes: 9 }, { id: "d_1", version: "v1", at: "t1", files: 2, bytes: 9 }];
 		const { seen, env } = await broker((c) =>
 			c.method === "POST"
-				? [200, { id: "d_1", version: "v1", worker: "hello", url: "https://x/", rolledBackFrom: "d_2" }]
-				: [200, { url: "https://x/", holder: "you", current: {}, deploys: [{ id: "d_2", worker: "hello", version: "v2", at: "t2", files: 2, bytes: 9 }, { id: "d_1", worker: "hello", version: "v1", at: "t1", files: 2, bytes: 9 }] }],
+				? [200, { app: "sales", id: "d_1", version: "v1", url: "https://sales.x/", rolledBackFrom: "d_2" }]
+				: c.url.endsWith("/apps")
+					? [200, { apps: [{ name: "sales", url: "https://sales.x/", current: deploys[0], deploys: 2, bytes: 18 }, { name: "ops", url: "https://ops.x/", current: { ...deploys[1], id: "d_7" }, deploys: 1, bytes: 9 }] }]
+					: [200, { name: "sales", url: "https://sales.x/", current: deploys[0], deploys }],
 		);
 		const out: string[] = [];
-		expect(await main(["rollback"], env, (l) => out.push(l))).toBe(0);
-		expect(out[0]).toBe("Rolled back to deploy d_1, version v1 (was d_2)");
+		expect(await main(["rollback"], env, (l) => out.push(l))).toBe(1);
+		expect(out[0]).toMatch(/Say which app to roll back/);
+		out.length = 0;
+		expect(await main(["rollback", "sales"], env, (l) => out.push(l))).toBe(0);
+		expect(out[0]).toBe("Rolled back sales to deploy d_1, version v1 (was d_2)");
 		out.length = 0;
 		expect(await main(["list"], env, (l) => out.push(l))).toBe(0);
-		expect(out).toEqual(["URL: https://x/", "current  d_2  hello  version v2  t2  2 files, 9 bytes", "earlier  d_1  hello  version v1  t1  2 files, 9 bytes"]);
-		expect(seen.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/deploy/rollback", "GET /api/deploy/deploys"]);
+		expect(out).toEqual(["sales  https://sales.x/  d_2  t2  2 deploys kept", "ops  https://ops.x/  d_7  t1  1 deploy kept"]);
+		out.length = 0;
+		expect(await main(["list", "sales"], env, (l) => out.push(l))).toBe(0);
+		expect(out).toEqual(["sales  https://sales.x/", "current  d_2  version v2  t2  2 files, 9 bytes", "earlier  d_1  version v1  t1  2 files, 9 bytes"]);
+		expect(seen.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/deploy/apps/sales/rollback", "GET /api/deploy/apps", "GET /api/deploy/apps/sales"]);
 	});
 
 	it("says so when the broker cannot be reached", async () => {

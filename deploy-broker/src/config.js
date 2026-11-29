@@ -13,11 +13,15 @@ const number = (env, name, fallback) => {
 	return n
 }
 
-/** The public address of the deployed app: the deploy domain as Caddy serves it (https unless the variable names a scheme). Null when the deployment has none, which is `deploy.invalid`. */
-export function publicUrlOf(domain) {
+/** The deploy domain as Caddy serves it (https unless the variable names a scheme, and a port if it does): `{ scheme, host, hostname }`. Null when the deployment has none, which is `deploy.invalid`. */
+export function baseOf(domain) {
 	if (!domain || /(^|\/\/)deploy\.invalid(:|\/|$)/.test(domain)) return null
-	return `${/^https?:\/\//.test(domain) ? domain : `https://${domain}`}`.replace(/\/+$/, '') + '/'
+	const url = new URL(/^https?:\/\//.test(domain) ? domain : `https://${domain}`)
+	return { scheme: url.protocol.slice(0, -1), host: url.host, hostname: url.hostname }
 }
+
+/** An app's address: its name as one more label in front of the deploy domain. */
+export const appUrl = (base, name) => `${base.scheme}://${name}.${base.host}/`
 
 export function loadConfig(env = process.env) {
 	return {
@@ -32,24 +36,38 @@ export function loadConfig(env = process.env) {
 			esbuildModule: env.ESBUILD_MODULE || '/opt/esbuild/node_modules/esbuild/lib/main.js',
 			bundleTimeoutMs: number(env, 'DEPLOY_BUNDLE_TIMEOUT_S', 60) * 1000,
 			bucket: need(env, 'DEPLOY_BUCKET'),
+			// The R2 bucket of the host Worker's `APPS` binding: where an app's bundle and files are kept, inside the fleet bucket.
+			appsBucket: 'apps',
 			endpoint: need(env, 'DEPLOY_S3_ENDPOINT'),
 			region: env.AWS_REGION || 'us-east-1',
 			accessKey: need(env, 'AWS_ACCESS_KEY_ID'),
 			secretKey: need(env, 'AWS_SECRET_ACCESS_KEY'),
 			timeoutMs: number(env, 'DEPLOY_TIMEOUT_S', 120) * 1000,
 		},
-		publicUrl: publicUrlOf(env.DEPLOY_DOMAIN),
+		base: baseOf(env.DEPLOY_DOMAIN),
 		dataDir: env.DATA_DIR || '/data',
 		limits: {
 			// What may arrive (compressed), what it may unpack to, and how many files.
 			maxBundleBytes: number(env, 'DEPLOY_MAX_BUNDLE_BYTES', 8 * MIB),
 			maxUnpackedBytes: number(env, 'DEPLOY_MAX_UNPACKED_BYTES', 32 * MIB),
 			maxFiles: number(env, 'DEPLOY_MAX_FILES', 1000),
-			// A space may deploy again this long after its last attempt, and at most this many times in an hour. A rollback counts.
+			// A space may deploy an app again this long after its last attempt at that app, and at most this many times in an hour over all its apps. A rollback counts.
 			minIntervalMs: number(env, 'DEPLOY_MIN_INTERVAL_S', 30) * 1000,
 			maxPerHour: number(env, 'DEPLOY_MAX_PER_HOUR', 20),
-			// Earlier deploys kept so a rollback has something to go back to.
+			// Earlier deploys kept for each app, so a rollback has something to go back to.
 			keep: number(env, 'DEPLOY_KEEP', 5),
+			// How many apps a space may have and the whole fleet may hold (the runtime keeps at most 256 loaded at once), and the bytes of what is stored for them, deploys kept for a rollback included.
+			maxAppsPerSpace: number(env, 'DEPLOY_MAX_APPS_PER_SPACE', 10),
+			maxApps: number(env, 'DEPLOY_MAX_APPS', 50),
+			maxBytesPerSpace: number(env, 'DEPLOY_MAX_BYTES_PER_SPACE', 128 * MIB),
+			maxBytes: number(env, 'DEPLOY_MAX_BYTES', 1024 * MIB),
+			// Attempts in an hour over every space, and builds at once: a build is the one costly thing the broker does.
+			maxPerHourTotal: number(env, 'DEPLOY_MAX_PER_HOUR_TOTAL', 200),
+			maxBuilds: number(env, 'DEPLOY_MAX_BUILDS', 2),
+			// How much of the app's code a request may run for (milliseconds of CPU) and how many subrequests it may make, as the host Worker passes them to the runtime.
+			cpuMs: number(env, 'DEPLOY_APP_CPU_MS', 10_000),
+			subRequests: number(env, 'DEPLOY_APP_SUBREQUESTS', 100),
+			maxAssets: number(env, 'DEPLOY_MAX_ASSETS', 500),
 		},
 	}
 }

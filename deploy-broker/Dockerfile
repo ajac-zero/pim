@@ -1,4 +1,4 @@
-# The deploy broker (deploy-broker/): the one process that runs `celld deploy`. Build context is the repository root, because the broker also serves computer/pim-deploy.ts.
+# The deploy broker (deploy-broker/): the one process that runs celld. Build context is the repository root, because the broker also serves computer/pim-deploy.ts.
 # celld comes from the `celld` image the same Compose file builds (additional_contexts), so its version and checksum are pinned in one place (deploy/compose/celld/Dockerfile).
 # esbuild, which celld needs to bundle a Worker, is pinned here to the version scripts/v2-compose/celld-verify.sh used against celld 0.6.3.
 FROM node:26-bookworm-slim AS esbuild
@@ -14,6 +14,7 @@ COPY --from=esbuild /esbuild/node_modules /opt/esbuild/node_modules
 WORKDIR /app
 COPY deploy-broker/package.json ./
 COPY deploy-broker/src ./src
+COPY deploy-broker/host ./host
 COPY computer/pim-deploy.ts ./pim-deploy.ts
 # Its state (what is deployed, the source a rollback goes back to, the audit log) is on a volume, which takes this owner; /tmp is a tmpfs, where celld bundles.
 RUN mkdir /data && chown node:node /data

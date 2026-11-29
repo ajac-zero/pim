@@ -82,12 +82,22 @@ export function parseJsonc(text) {
 	return JSON.parse(kept.join(''))
 }
 
-const NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+/** An app's name, which is also the label of its address, so it is a DNS label this broker would hand out: lowercase letters, digits and single inner hyphens (never `xn--`, nor a name for something else), at most 32. */
+export const APP_NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/
+const RESERVED = new Set(['www', 'api', 'admin', 'deploy', 'pim', 'mail', 'ns', 'ftp', 'localhost', 'internal', 'static', 'assets'])
+export function appNameProblem(name) {
+	if (typeof name !== 'string' || !APP_NAME.test(name) || name.includes('--')) return 'An app name is 1 to 32 lowercase letters, digits and single hyphens between them, as in "sales-dashboard"'
+	if (RESERVED.has(name)) return `${name} is a reserved name`
+	return null
+}
 
-/** What celld's wrangler config may not hold here: it would run a build step or read files by rules the broker does not confine, or start containers. */
-const REFUSED_KEYS = { no_bundle: 'it skips the confined build', rules: 'module rules are not supported', containers: 'containers are not supported' }
+/** The wrangler keys an app may use: what the host Worker can give a dynamically loaded Worker. The rest of what celld deploys needs a Worker of its own, which a fleet of one host cannot give each app. */
+const ALLOWED_KEYS = new Set(['$schema', 'name', 'main', 'compatibility_date', 'compatibility_flags', 'kv_namespaces', 'd1_databases', 'vars', 'assets', 'define'])
+const BINDING = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+const STORE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+const DATE = /^\d{4}-\d{2}-\d{2}$/
 
-/** A wrangler config, as far as the broker needs to trust it: a valid name, and files that stay inside the directory. Returns `{ name, main, assets, define, config }`. */
+/** A wrangler config, as far as the broker needs to trust it: a valid name, only what an app can be given, bindings with plain names, and files that stay inside the directory. */
 export function parseConfig(path, bytes) {
 	if (bytes.length > 64 * 1024) throw new Refusal(400, 'bad_config', `${path} is more than 64 KiB`)
 	let parsed
@@ -96,27 +106,62 @@ export function parseConfig(path, bytes) {
 	} catch {
 		throw new Refusal(400, 'bad_config', `${path} is not valid JSON`)
 	}
-	if (typeof parsed?.name !== 'string' || !NAME.test(parsed.name)) throw new Refusal(400, 'bad_config', `${path}: "name" must be lowercase letters, digits and inner hyphens, at most 63 characters`)
-	for (const [key, why] of Object.entries(REFUSED_KEYS)) if (parsed[key] !== undefined) throw new Refusal(400, 'bad_config', `${path}: "${key}" is not allowed (${why})`)
+	const bad = (message) => new Refusal(400, 'bad_config', `${path}: ${message}`)
+	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw bad('it must be an object')
+	if (typeof parsed.name !== 'string') throw bad('"name" is required')
+	const problem = appNameProblem(parsed.name)
+	if (problem) throw bad(`"name": ${problem}`)
+	for (const key of Object.keys(parsed)) {
+		if (!ALLOWED_KEYS.has(key)) throw bad(`"${key}" is not supported for a deployed app (supported: ${[...ALLOWED_KEYS].filter((k) => k !== '$schema').join(', ')}). Durable Objects, R2, queues, service bindings, triggers and the like need a Worker of their own`)
+	}
 	const inside = (key, value) => {
-		if (typeof value !== 'string' || !value) throw new Refusal(400, 'bad_config', `${path}: "${key}" must be a path`)
+		if (typeof value !== 'string' || !value) throw bad(`"${key}" must be a path`)
 		const clean = posix.normalize(value)
-		if (posix.isAbsolute(clean) || clean === '..' || clean.startsWith('../') || value.includes('\\') || value.includes('\0')) throw new Refusal(400, 'bad_config', `${path}: "${key}" must stay inside the app directory`)
+		if (posix.isAbsolute(clean) || clean === '..' || clean.startsWith('../') || value.includes('\\') || value.includes('\0')) throw bad(`"${key}" must stay inside the app directory`)
 	}
 	if (parsed.main !== undefined) inside('main', parsed.main)
-	if (parsed.assets?.directory !== undefined) inside('assets.directory', parsed.assets.directory)
-	if (parsed.main === undefined && parsed.assets?.directory === undefined) throw new Refusal(400, 'bad_config', `${path} names neither "main" nor "assets"`)
-	if (parsed.define !== undefined && (typeof parsed.define !== 'object' || Object.values(parsed.define).some((v) => typeof v !== 'string'))) throw new Refusal(400, 'bad_config', `${path}: "define" must map names to expressions`)
-	return { name: parsed.name, main: parsed.main, assets: parsed.assets?.directory, define: parsed.define, config: parsed }
+	if (parsed.assets !== undefined) {
+		if (typeof parsed.assets !== 'object' || Object.keys(parsed.assets).some((k) => k !== 'directory')) throw bad('"assets" takes only "directory"')
+		inside('assets.directory', parsed.assets.directory)
+	}
+	if (parsed.main === undefined && parsed.assets === undefined) throw bad('it names neither "main" nor "assets"')
+	if (parsed.compatibility_date !== undefined && (typeof parsed.compatibility_date !== 'string' || !DATE.test(parsed.compatibility_date))) throw bad('"compatibility_date" must be YYYY-MM-DD')
+	const list = (key, store, field, aliases) => {
+		const entries = parsed[key] ?? []
+		if (!Array.isArray(entries) || entries.length > 16) throw bad(`"${key}" must be a list of at most 16`)
+		const seen = new Set()
+		return entries.map((entry) => {
+			if (!entry || typeof entry !== 'object') throw bad(`"${key}" entries are objects`)
+			for (const k of Object.keys(entry)) if (k !== 'binding' && !aliases.includes(k)) throw bad(`"${key}": "${k}" is not supported`)
+			if (typeof entry.binding !== 'string' || !BINDING.test(entry.binding) || entry.binding.startsWith('__')) throw bad(`"${key}": a binding is a plain name, not starting with "__"`)
+			if (seen.has(entry.binding)) throw bad(`"${key}": ${entry.binding} is bound twice`)
+			seen.add(entry.binding)
+			const id = aliases.map((a) => entry[a]).find((v) => v !== undefined) ?? entry.binding
+			if (typeof id !== 'string' || !STORE_NAME.test(id)) throw bad(`"${key}": the ${field} of ${entry.binding} is a plain name of letters, digits, "_", "." and "-"`)
+			return { binding: entry.binding, [store]: id }
+		})
+	}
+	const kv = list('kv_namespaces', 'namespace', 'namespace id', ['id'])
+	const d1 = list('d1_databases', 'database', 'database name', ['database_name', 'database_id'])
+	const taken = new Set([...kv, ...d1].map((b) => b.binding))
+	if (taken.size !== kv.length + d1.length) throw bad('a binding name is used for more than one store')
+	const vars = {}
+	for (const [name, value] of Object.entries(parsed.vars ?? {})) {
+		if (!BINDING.test(name) || name.startsWith('__') || taken.has(name)) throw bad(`"vars": ${name} is not a name an app can have`)
+		if (!['string', 'number', 'boolean'].includes(typeof value)) throw bad(`"vars": ${name} must be text, a number or true or false`)
+		vars[name] = value
+	}
+	if (parsed.define !== undefined && (typeof parsed.define !== 'object' || Object.values(parsed.define).some((v) => typeof v !== 'string'))) throw bad('"define" must map names to expressions')
+	return { name: parsed.name, main: parsed.main, assetsDir: parsed.assets?.directory, kv, d1, vars, define: parsed.define, compatibilityDate: parsed.compatibility_date ?? '2026-01-01', config: parsed }
 }
 
 const CONFIG_FILES = ['wrangler.jsonc', 'wrangler.json']
 
-/** The wrangler config at the root of an unpacked bundle. Returns its name. */
+/** The wrangler config at the root of an unpacked bundle, checked. */
 export function checkConfig(files) {
 	const config = CONFIG_FILES.map((n) => files.find((f) => f.path === n)).find(Boolean)
 	if (!config) throw new Refusal(400, 'no_config', 'The app directory needs a wrangler.jsonc or wrangler.json at its root')
-	return parseConfig(config.path, config.bytes).name
+	return parseConfig(config.path, config.bytes)
 }
 
 /** The wrangler config of a directory on disk (a kept deploy being published again), with the file it came from. */

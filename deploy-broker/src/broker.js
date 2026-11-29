@@ -1,8 +1,10 @@
-// The deploy path's one server. A space's machine sends its app directory here; the broker asks Pim who the machine is, checks the request against the quotas and the fleet's holder,
-// writes an audit record, and runs `celld deploy` itself. Nothing a caller sends reaches celld except the files, after they have been checked; the caller never holds a bucket credential.
-import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { readFile, rm, stat } from 'node:fs/promises'
-import { Refusal, checkConfig, unpack, writeFiles } from './bundle.js'
+// The deploy path's one server. A space's machine sends an app's directory here; the broker asks Pim who the machine is, checks the request against the quotas and the app's owner, writes an audit record, builds
+// the app and puts it in the fleet's bucket, where the host Worker serves it at `<app>.<deploy domain>`. Many apps, each its own name, address, owner and history. Nothing a caller sends reaches celld except the
+// files of the app, after they have been checked and built; the caller never holds a bucket credential.
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { Refusal, appNameProblem, checkConfig, unpack } from './bundle.js'
+import { appUrl } from './config.js'
 
 const BASE = '/api/deploy'
 
@@ -12,7 +14,7 @@ const same = (a, b) => {
 	return x.length === y.length && timingSafeEqual(x, y)
 }
 
-/** The request body, at most `max` bytes, and in `ms` at most: a slow client does not hold the fleet's one deploy at a time. */
+/** The request body, at most `max` bytes, and in `ms` at most: a slow client does not hold an app's one deploy at a time. */
 async function readBody(req, max, ms) {
 	if (Number(req.headers['content-length'] ?? 0) > max) throw new Refusal(413, 'too_big', `The bundle is more than ${max} bytes`)
 	const chunks = []
@@ -33,90 +35,153 @@ async function readBody(req, max, ms) {
 	return Buffer.concat(chunks)
 }
 
-export function createBroker({ config, identify, deploy, store, cli, now = Date.now, newId = () => `d_${randomBytes(5).toString('hex')}` }) {
+export function createBroker({ config, identify, store, artifacts, cli, readiness = { ready: true, reason: null }, now = Date.now, newId = () => `d_${randomBytes(5).toString('hex')}` }) {
 	const { limits } = config
-	let busy = false
+	// An app is changed by one request at a time (a second is turned away, not queued), and only so many builds run at once.
+	const locked = new Set()
+	let building = 0
 
-	const view = (d) => ({ id: d.id, version: d.version, worker: d.worker, at: d.at, files: d.files, bytes: d.bytes })
-	const answer = (d) => ({ ...view(d), url: config.publicUrl })
+	const view = (d) => ({ id: d.id, version: d.version, at: d.at, files: d.files, bytes: d.bytes })
+	const urlOf = (name) => (config.base ? appUrl(config.base, name) : null)
+	const summary = (name, app) => ({ name, url: urlOf(name), current: view(app.deploys.at(-1)), deploys: app.deploys.length, bytes: app.deploys.reduce((n, d) => n + d.bytes, 0), createdAt: app.createdAt })
 
-	/** The holder rule: the fleet is one application's, so the first space to deploy holds it and nobody else may touch it. */
-	const requireHolder = (who) => {
-		const { holder } = store.state
-		if (holder && holder !== who.ownerId) throw new Refusal(403, 'fleet_held', 'The deploy slot is held by another space, so this one may not deploy to it')
+	const requireReady = () => {
+		if (!config.base) throw new Refusal(503, 'no_domain', 'This Pim has no deploy domain (PIM_DEPLOY_DOMAIN), so there is no address for an app')
+		if (!readiness.ready) throw new Refusal(503, readiness.code ?? 'starting', readiness.reason ?? 'The deploy broker is starting; try again in a moment')
 	}
-	/** The rate rule: one attempt per interval and so many an hour, for a space. */
-	const requireRate = (who) => {
+	/** What a space and the whole broker may do in an hour: counted over every app, before the request is read. */
+	const requireHourly = (who) => {
 		const t = now()
-		const recent = store.attempts(who.ownerId, t)
-		const last = recent.at(-1)
-		if (last !== undefined && t - last < limits.minIntervalMs) throw new Refusal(429, 'too_fast', `Deploying again so soon is not allowed; try again in ${Math.ceil((limits.minIntervalMs - (t - last)) / 1000)} seconds`)
-		if (recent.length >= limits.maxPerHour) throw new Refusal(429, 'too_many', `This space has deployed ${recent.length} times in the last hour; the most is ${limits.maxPerHour}`)
+		const own = store.attemptsOf(who.ownerId, t)
+		if (own.length >= limits.maxPerHour) throw new Refusal(429, 'too_many', `This space has deployed ${own.length} times in the last hour; the most is ${limits.maxPerHour}`)
+		if (store.attemptsTotal(t).length >= limits.maxPerHourTotal) throw new Refusal(429, 'too_many_total', 'This Pim has had as many deploys in the last hour as it allows; try again later')
 	}
-
-	/** Publishes `dir` with celld; the attempt counts against the space's rate, and a failure is recorded. */
-	async function publish(who, dir, what) {
-		store.attempt(who.ownerId, now())
-		try {
-			return await deploy(dir)
-		} catch (e) {
-			store.audit({ ...what, owner: who.ownerId, username: who.username, result: 'failed', code: e.code, reason: e.message })
-			throw e
-		}
+	/** One attempt at an app per interval, by one space. A rollback counts. */
+	const requireInterval = (who, name) => {
+		const t = now()
+		const last = store.attemptsOf(who.ownerId, t).findLast((a) => a.app === name)
+		if (last && t - last.t < limits.minIntervalMs) throw new Refusal(429, 'too_fast', `Deploying ${name} again so soon is not allowed; try again in ${Math.ceil((limits.minIntervalMs - (t - last.t)) / 1000)} seconds`)
 	}
+	/** The app a space may change: its own. A name another space holds is refused, and never replaced. */
+	const ownApp = (who, name) => {
+		const app = store.app(name)
+		if (app && app.owner !== who.ownerId) throw new Refusal(403, 'app_taken', `The name ${name} belongs to another space`)
+		return app
+	}
+	const lock = (name) => {
+		if (locked.has(name)) throw new Refusal(409, 'busy', `${name} is being changed; try again when that is done`)
+		locked.add(name)
+		return () => locked.delete(name)
+	}
+	const record = (what, who, extra) => store.audit({ ...what, owner: who.ownerId, username: who.username, ...extra })
 
-	async function deployRoute(req, who, ip) {
-		if (!config.publicUrl) throw new Refusal(503, 'no_domain', 'This Pim has no deploy domain (PIM_DEPLOY_DOMAIN), so there is no address for an app')
-		requireHolder(who)
-		requireRate(who)
+	async function deployRoute(req, who, ip, named) {
+		requireReady()
+		requireHourly(who)
 		const body = await readBody(req, limits.maxBundleBytes, 60_000)
 		const files = unpack(body, limits)
-		const worker = checkConfig(files)
-		const bytes = files.reduce((n, f) => n + f.bytes.length, 0)
+		const parsed = checkConfig(files)
+		const name = named ?? parsed.name
+		const problem = appNameProblem(name)
+		if (problem) throw new Refusal(400, 'bad_name', problem)
+		const release = lock(name)
+		const what = { action: 'deploy', app: name, ip }
+		let slot = false
 		const id = newId()
-		const dir = store.bundleDir(id)
-		const what = { action: 'deploy', deploy: id, worker, files: files.length, bytes, ip }
-		// The record that it was asked for comes first; if it cannot be written, nothing runs.
-		store.audit({ ...what, owner: who.ownerId, username: who.username, result: 'started' })
+		let built
 		try {
-			await writeFiles(dir, files)
-			const done = await publish(who, dir, what)
-			const deployed = { id, version: done.version, worker: done.worker, at: new Date(now()).toISOString(), files: files.length, bytes, by: who.ownerId }
-			await store.live(who.ownerId, deployed, limits.keep)
-			store.audit({ ...what, owner: who.ownerId, username: who.username, result: 'ok', version: done.version })
-			return { status: 201, body: answer(deployed) }
-		} catch (e) {
-			await rm(dir, { recursive: true, force: true })
-			throw e
+			const existing = ownApp(who, name)
+			if (!existing) {
+				if (store.appsOf(who.ownerId).length >= limits.maxAppsPerSpace) throw new Refusal(403, 'quota_apps', `This space has ${limits.maxAppsPerSpace} apps, the most it may have`)
+				if (store.count() >= limits.maxApps) throw new Refusal(403, 'quota_apps_total', `This Pim holds ${limits.maxApps} apps, the most it may`)
+			}
+			requireInterval(who, name)
+			if (building >= limits.maxBuilds) throw new Refusal(503, 'busy_builds', 'Builds are running for other deploys; try again in a few seconds')
+			building++
+			slot = true
+			// The record that it was asked for comes first; if it cannot be written, nothing runs.
+			record(what, who, { deploy: id, files: files.length, result: 'started' })
+			store.attempt(who.ownerId, name, now())
+			try {
+				built = await artifacts.build(files, parsed)
+				const own = store.bytesOf(who.ownerId) + built.bytes
+				if (own > limits.maxBytesPerSpace) throw new Refusal(413, 'quota_bytes', `This space's apps would hold more than ${limits.maxBytesPerSpace} bytes`)
+				if (store.bytesTotal() + built.bytes > limits.maxBytes) throw new Refusal(413, 'quota_bytes_total', `This Pim's apps would hold more than ${limits.maxBytes} bytes`)
+				await artifacts.publish(name, id, built)
+				const deployed = { id, version: built.version, at: new Date(now()).toISOString(), files: files.length, bytes: built.bytes, by: who.ownerId }
+				const dropped = store.live(name, who.ownerId, who.username, deployed, limits.keep, now())
+				try {
+					await artifacts.activate(name, id)
+				} catch (e) {
+					store.unlive(name, deployed, !existing)
+					throw e
+				}
+				record(what, who, { deploy: id, files: files.length, bytes: built.bytes, version: built.version, result: 'ok' })
+				for (const d of dropped) void artifacts.remove(name, d.id).catch(() => undefined)
+				return { status: 201, body: { app: name, url: urlOf(name), ...view(deployed) } }
+			} catch (e) {
+				await artifacts.remove(name, id).catch(() => undefined)
+				if (e.code === 'deploy_failed' || e.code === 'celld_failed' || e.code === 'bad_asset') record(what, who, { deploy: id, result: 'failed', code: e.code, reason: e.message })
+				throw e
+			}
+		} finally {
+			if (slot) building--
+			await built?.cleanup()
+			release()
 		}
 	}
 
-	async function rollbackRoute(who, ip) {
-		if (!config.publicUrl) throw new Refusal(503, 'no_domain', 'This Pim has no deploy domain (PIM_DEPLOY_DOMAIN), so there is no address for an app')
-		requireHolder(who)
-		const { deploys } = store.state
-		if (deploys.length < 2) throw new Refusal(409, 'nothing_to_roll_back', 'There is no earlier deploy to go back to')
-		requireRate(who)
-		const [target, current] = [deploys.at(-2), deploys.at(-1)]
-		const what = { action: 'rollback', deploy: target.id, from: current.id, worker: target.worker, ip }
-		store.audit({ ...what, owner: who.ownerId, username: who.username, result: 'started' })
-		// The earlier deploy's own files are published again; if they are gone, or celld refuses them, the current one keeps serving.
-		const dir = store.bundleDir(target.id)
-		if (!(await stat(dir).then(() => true, () => false))) {
-			store.audit({ ...what, owner: who.ownerId, username: who.username, result: 'failed', code: 'bundle_missing' })
-			throw new Refusal(409, 'bundle_missing', "The earlier deploy's files are no longer kept")
+	async function rollbackRoute(who, ip, name) {
+		requireReady()
+		requireHourly(who)
+		const release = lock(name)
+		try {
+			const app = ownApp(who, name)
+			if (!app) throw new Refusal(404, 'no_such_app', `There is no app ${name}`)
+			if (app.deploys.length < 2) throw new Refusal(409, 'nothing_to_roll_back', `${name} has no earlier deploy to go back to`)
+			requireInterval(who, name)
+			const [target, current] = [app.deploys.at(-2), app.deploys.at(-1)]
+			const what = { action: 'rollback', app: name, deploy: target.id, from: current.id, ip }
+			record(what, who, { result: 'started' })
+			store.attempt(who.ownerId, name, now())
+			// The earlier deploy's own objects are made current again; if they are gone, the current one keeps serving.
+			if (!(await artifacts.exists(name, target.id).catch(() => false))) {
+				record(what, who, { result: 'failed', code: 'bundle_missing' })
+				throw new Refusal(409, 'bundle_missing', `The earlier deploy of ${name} is no longer kept`)
+			}
+			const gone = store.back(name)
+			try {
+				await artifacts.activate(name, target.id)
+			} catch (e) {
+				store.restore(name, gone)
+				record(what, who, { result: 'failed', code: e.code ?? 'celld_failed', reason: e.message })
+				throw e
+			}
+			record(what, who, { result: 'ok', version: target.version })
+			void artifacts.remove(name, gone.id).catch(() => undefined)
+			return { status: 200, body: { app: name, url: urlOf(name), ...view(target), rolledBackFrom: gone.id } }
+		} finally {
+			release()
 		}
-		const done = await publish(who, dir, what)
-		await store.back()
-		const restored = { ...target, version: done.version }
-		store.audit({ ...what, owner: who.ownerId, username: who.username, result: 'ok', version: done.version })
-		return { status: 200, body: { ...answer(restored), rolledBackFrom: current.id } }
 	}
 
 	function listRoute(who) {
-		const { holder, deploys } = store.state
-		const mine = !holder || holder === who.ownerId
-		return { status: 200, body: { url: mine && deploys.length ? config.publicUrl : null, holder: !holder ? 'none' : mine ? 'you' : 'another space', current: mine && deploys.length ? view(deploys.at(-1)) : null, deploys: mine ? deploys.map(view).reverse() : [] } }
+		const apps = store.appsOf(who.ownerId).map((a) => summary(a.name, a))
+		return { status: 200, body: { apps, limits: { appsPerSpace: limits.maxAppsPerSpace, bytesPerSpace: limits.maxBytesPerSpace }, usedBytes: store.bytesOf(who.ownerId) } }
+	}
+
+	function showRoute(who, name) {
+		const app = store.app(name)
+		if (!app || app.owner !== who.ownerId) throw new Refusal(404, 'no_such_app', `You have no app ${name}`)
+		return { status: 200, body: { ...summary(name, app), deploys: app.deploys.map(view).reverse() } }
+	}
+
+	/** Caddy's question before it gets a certificate for a name: only an app that exists is worth one. No secret, so it is answered on its own path, which Caddy never serves to the public. */
+	function ask(domain) {
+		const base = config.base?.hostname
+		if (!base || typeof domain !== 'string' || !domain.endsWith(`.${base}`)) return false
+		const label = domain.slice(0, -(base.length + 1))
+		return !appNameProblem(label) && store.app(label) !== null
 	}
 
 	return async (req, res) => {
@@ -128,22 +193,23 @@ export function createBroker({ config, identify, deploy, store, cli, now = Date.
 		const url = new URL(req.url ?? '/', 'http://broker')
 		const ip = req.headers['x-pim-client-ip']
 		let who = null
-		let held = false
 		try {
-			if (url.pathname === '/healthz') return send(200, { ok: true })
+			if (url.pathname === '/healthz') return send(200, { ok: true, ready: readiness.ready })
+			if (url.pathname === '/ask') return send(ask(url.searchParams.get('domain')) ? 200 : 404, { ok: ask(url.searchParams.get('domain')) })
 			// Whatever did not come through the proxy is not answered, whoever it claims to be.
 			if (!same(req.headers['x-pim-ingress-secret'], config.ingressSecret)) throw new Refusal(401, 'unauthorized', 'Not through the proxy')
 			if (req.method === 'GET' && url.pathname === `${BASE}/pim-deploy.ts`) return send(200, await readFile(cli, 'utf8'), { 'content-type': 'text/plain; charset=utf-8' })
-			const known = (req.method === 'GET' && url.pathname === `${BASE}/deploys`) || (req.method === 'POST' && (url.pathname === `${BASE}/deploys` || url.pathname === `${BASE}/rollback`))
-			if (!known) throw new Refusal(404, 'not_found', 'No such route')
+			const route = url.pathname.startsWith(`${BASE}/`) ? url.pathname.slice(BASE.length + 1).split('/') : []
+			const [a, b, c] = route
+			let handler
+			if (req.method === 'GET' && a === 'apps' && !b) handler = () => listRoute(who)
+			else if (req.method === 'GET' && a === 'apps' && b && !c) handler = () => showRoute(who, b)
+			else if (req.method === 'POST' && a === 'deploys' && !b) handler = () => deployRoute(req, who, ip, url.searchParams.get('app'))
+			else if (req.method === 'POST' && a === 'apps' && b && c === 'deploys') handler = () => deployRoute(req, who, ip, b)
+			else if (req.method === 'POST' && a === 'apps' && b && c === 'rollback') handler = () => rollbackRoute(who, ip, b)
+			if (!handler) throw new Refusal(404, 'not_found', 'No such route')
 			who = await identify(req.headers.authorization, ip)
-			let out
-			if (req.method === 'GET') out = listRoute(who)
-			else {
-				if (busy) throw new Refusal(409, 'busy', 'A deploy is running; try again when it is done')
-				busy = held = true
-				out = url.pathname.endsWith('/rollback') ? await rollbackRoute(who, ip) : await deployRoute(req, who, ip)
-			}
+			const out = await handler()
 			return send(out.status, out.body)
 		} catch (e) {
 			if (!(e instanceof Refusal)) {
@@ -154,14 +220,12 @@ export function createBroker({ config, identify, deploy, store, cli, now = Date.
 				return send(500, { error: 'The broker failed', code: 'internal' })
 			}
 			// A refusal before the work began is recorded here; one from the work was recorded where it happened.
-			if (!['deploy_failed', 'celld_failed', 'celld_missing', 'bundle_missing'].includes(e.code)) {
+			if (!['deploy_failed', 'celld_failed', 'bundle_missing', 'bad_asset'].includes(e.code)) {
 				try {
 					store.audit({ owner: who?.ownerId ?? null, username: who?.username ?? null, action: `${req.method} ${url.pathname}`, result: 'refused', code: e.code, reason: e.message, ip })
 				} catch {}
 			}
-			return send(e.status, { error: e.message, code: e.code }, e.status === 429 ? { 'retry-after': String(Math.ceil(limits.minIntervalMs / 1000)) } : {})
-		} finally {
-			if (held) busy = false
+			return send(e.status, { error: e.message, code: e.code }, e.status === 429 || e.code === 'busy_builds' ? { 'retry-after': String(Math.ceil(e.code === 'busy_builds' ? 5 : limits.minIntervalMs / 1000)) } : {})
 		}
 	}
 }

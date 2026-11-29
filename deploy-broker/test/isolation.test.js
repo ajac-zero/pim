@@ -5,7 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkS
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { before, describe, test } from 'node:test'
-import { createDeployer, bundleApp } from '../src/celld.js'
+import { createArtifacts } from '../src/artifacts.js'
+import { checkConfig, unpack } from '../src/bundle.js'
+import { bundleApp } from '../src/celld.js'
+import { gzipSync } from 'node:zlib'
 
 const here = new URL('.', import.meta.url).pathname
 // The esbuild the repository already has (the image installs its own at ESBUILD_MODULE).
@@ -116,29 +119,59 @@ describe('the build resolves only inside the app directory', () => {
 	})
 })
 
-describe('the deployer hands celld one bundle', () => {
-	test('celld is run on a copy whose main is the bundle, the source is left as it was, and a refused build never reaches celld', async () => {
-		const outer = mkdtempSync(join(tmpdir(), 'dep-'))
-		const dir = join(outer, 'src')
-		mkdirSync(dir)
-		writeFileSync(join(dir, 'wrangler.jsonc'), '{ // c\n "name": "w", "main": "index.js", "define": { "X": "1" }, "vars": { "a": "b" } }')
-		writeFileSync(join(dir, 'index.js'), 'import s from "../secret.js"; export default s')
-		writeFileSync(join(outer, 'secret.js'), `export default "${MARKER}"`)
-		const seen = join(outer, 'seen')
-		const fake = join(outer, 'celld')
-		writeFileSync(fake, `#!/bin/sh\necho "$2" >> ${seen}\ncat "$2/wrangler.jsonc" >> ${seen}; echo >> ${seen}\nls "$2" >> ${seen}\necho '{"worker":"w","version":"v1"}'\n`)
-		;(await import('node:fs')).chmodSync(fake, 0o755)
-		const celld = { bin: fake, bucket: 'b', endpoint: 'http://s3', region: 'r', accessKey: 'k', secretKey: 's', timeoutMs: 5000, esbuildModule, bundleTimeoutMs: 20_000 }
-		await assert.rejects(createDeployer(celld)(dir), (e) => e.code === 'deploy_failed' && /outside the app directory/.test(e.message))
-		assert.equal(existsSync(seen), false, 'celld was not run')
-		writeFileSync(join(dir, 'index.js'), 'export default { fetch: () => new Response(X) }')
-		assert.deepEqual(await createDeployer(celld)(dir), { worker: 'w', version: 'v1' })
-		const said = readFileSync(seen, 'utf8')
-		assert.match(said, /src\.build/)
-		assert.match(said, /"main":"__pim_bundle\.js"/)
-		assert.doesNotMatch(said, /"define"/)
-		assert.match(said, /"vars":\{"a":"b"\}/)
-		assert.deepEqual(readdirSync(dir).sort(), ['index.js', 'wrangler.jsonc'], 'the kept source is untouched')
-		assert.equal(existsSync(`${dir}.build`), false, 'the copy is removed')
+describe('an app becomes the objects the host Worker reads', () => {
+	const bundleOf = (files) => gzipSync(JSON.stringify({ files: Object.entries(files).map(([path, text]) => ({ path, data: Buffer.from(text).toString('base64') })) }))
+	const limits = { maxBundleBytes: 1 << 20, maxUnpackedBytes: 1 << 20, maxFiles: 100, maxAssets: 3, cpuMs: 1000, subRequests: 10 }
+	const setup = () => {
+		const puts = new Map()
+		const celld = { esbuildModule, bundleTimeoutMs: 20_000, put: async (key, path) => puts.set(key, readFileSync(path, 'utf8')) }
+		return { puts, artifacts: createArtifacts({ celld, config: { limits, celld } }) }
+	}
+	const files = (map) => unpack(bundleOf(map), limits)
+
+	test('the bundle, the static files and the manifest of what it declared are written under the app and the deploy, and the version is of their content', async () => {
+		const { puts, artifacts } = setup()
+		const source = files({
+			'wrangler.jsonc': '{ "name": "dash", "main": "src/index.js", "compatibility_date": "2026-02-02", "kv_namespaces": [{ "binding": "KV", "id": "cache" }], "d1_databases": [{ "binding": "DB", "database_name": "main" }], "vars": { "TITLE": "Sales" }, "assets": { "directory": "public" } }',
+			'src/index.js': 'import { greet } from "./util.js"; export default { fetch: () => new Response(greet(TITLE)) }',
+			'src/util.js': 'export const greet = (n) => `hello ${n}`',
+			'public/index.html': '<h1>sales</h1>',
+			'public/app/main.css': 'body {}',
+		})
+		const built = await artifacts.build(source, checkConfig(source))
+		await artifacts.publish('dash', 'd_1', built)
+		assert.deepEqual([...puts.keys()].sort(), ['dash/d_1/assets/app/main.css', 'dash/d_1/assets/index.html', 'dash/d_1/bundle.js', 'dash/d_1/manifest.json'])
+		assert.match(puts.get('dash/d_1/bundle.js'), /hello /)
+		assert.deepEqual(JSON.parse(puts.get('dash/d_1/manifest.json')), { compatibilityDate: '2026-02-02', main: true, kv: [{ binding: 'KV', namespace: 'cache' }], d1: [{ binding: 'DB', database: 'main' }], vars: { TITLE: 'Sales' }, assets: { '/index.html': { size: 14 }, '/app/main.css': { size: 7 } }, limits: { cpuMs: 1000, subRequests: 10 } })
+		const again = await artifacts.build(source, checkConfig(source))
+		assert.equal(again.version, built.version, 'the same app is the same version')
+		await built.cleanup()
+		await again.cleanup()
+		const other = files({ 'wrangler.jsonc': '{ "name": "dash", "main": "index.js" }', 'index.js': 'export default {}' })
+		const different = await artifacts.build(other, checkConfig(other))
+		assert.notEqual(different.version, built.version)
+		await different.cleanup()
+	})
+
+	test('static files alone are an app, and an app whose code reaches outside its directory is never written', async () => {
+		const { puts, artifacts } = setup()
+		const site = files({ 'wrangler.jsonc': '{ "name": "site", "assets": { "directory": "." } }', 'index.html': 'x' })
+		const built = await artifacts.build(site, checkConfig(site))
+		assert.equal(built.manifest.main, false)
+		await artifacts.publish('site', 'd_1', built)
+		assert.ok(puts.has('site/d_1/assets/index.html') && !puts.has('site/d_1/bundle.js'))
+		await built.cleanup()
+		puts.clear()
+		const evil = files({ 'wrangler.jsonc': '{ "name": "evil", "main": "index.js" }', 'index.js': 'import s from "/proc/self/environ"; export default s' })
+		await assert.rejects(artifacts.build(evil, checkConfig(evil)), (e) => e.code === 'deploy_failed' && /outside the app directory|Could not resolve|No loader/.test(e.message))
+		assert.equal(puts.size, 0)
+	})
+
+	test('a static file whose name would not be its exact address, and too many of them, are refused', async () => {
+		const { artifacts } = setup()
+		const odd = files({ 'wrangler.jsonc': '{ "name": "odd", "assets": { "directory": "p" } }', 'p/a b.html': 'x' })
+		await assert.rejects(artifacts.build(odd, checkConfig(odd)), (e) => e.code === 'bad_asset')
+		const many = files({ 'wrangler.jsonc': '{ "name": "many", "assets": { "directory": "p" } }', 'p/1.txt': 'x', 'p/2.txt': 'x', 'p/3.txt': 'x', 'p/4.txt': 'x' })
+		await assert.rejects(artifacts.build(many, checkConfig(many)), (e) => e.status === 413)
 	})
 })

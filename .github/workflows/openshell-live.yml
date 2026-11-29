@@ -58,52 +58,56 @@ jobs:
           docker run -d --name canary-ctr busybox:1.37.0 sleep infinity
           docker exec canary-ctr sh -c 'mkdir -p /srv/canary && echo layer-canary > /srv/canary/f'
 
-      - name: Move that daemon to overlay2 with XFS pquota mounted at /var/lib/docker/overlay2 and a default overlay2.size
+      # deploy/compose/overlay2-cutover.sh is what the host runs: here with a 10 GiB image and a 512 MiB cap, and no stack (no .env) to stop. First a run that fails right after the images are restored, which must
+      # put everything back by itself; then the real one.
+      - name: Move that daemon to overlay2 with deploy/compose/overlay2-cutover.sh
+        env:
+          PIM_CUTOVER_IMAGE_FILE: /mnt/docker-overlay2.img
+          PIM_CUTOVER_IMAGE_MIB: "10240"
+          PIM_CUTOVER_CAP_MIB: "512"
+          PIM_CUTOVER_MIN_START_MIB: "20000"
+          PIM_CUTOVER_BACKUPS: /mnt/cutover
+          PIM_CUTOVER_LOGDIR: /mnt/cutover-log
+          PIM_CUTOVER_IMAGES: busybox:1.37.0
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends xfsprogs
-          # Capture what the switch hides: the writable layer's files, and the images.
-          docker diff canary-ctr
+          # The writable layer's files are not part of a cutover (the script lists their paths): a real container's are restored from here.
           mkdir -p "$RUNNER_TEMP/backup"
           docker cp canary-ctr:/srv/canary "$RUNNER_TEMP/backup/canary"
-          docker save -o "$RUNNER_TEMP/backup/images.tar" busybox:1.37.0
-          docker stop canary-ctr
-          sudo systemctl stop docker.socket docker
-          findmnt -no SOURCE,FSTYPE -T /mnt; findmnt -no SOURCE,FSTYPE -T /var/lib/docker; df -h /mnt
-          sudo truncate -s 10G /mnt/docker-overlay2.img
-          stat -c 'image apparent %s bytes, allocated %b blocks of %B' /mnt/docker-overlay2.img
-          sudo mkfs.xfs -q /mnt/docker-overlay2.img
-          sudo mkdir -p /var/lib/docker/overlay2
-          # Docker's overlay2 driver unmounts its own directory every time the daemon stops, so the service mounts it before each start (and a failed mount stops Docker starting).
-          sudo mkdir -p /etc/systemd/system/docker.service.d
-          printf '[Service]\nExecStartPre=/bin/sh -c "mountpoint -q /var/lib/docker/overlay2 || mount -o loop,pquota /mnt/docker-overlay2.img /var/lib/docker/overlay2"\n' | sudo tee /etc/systemd/system/docker.service.d/overlay2-mount.conf
-          sudo systemctl daemon-reload
-          printf '{"storage-driver":"overlay2","storage-opts":["overlay2.size=512M"]}' | sudo tee /etc/docker/daemon.json
-          sudo systemctl start docker || { sudo journalctl -u docker -n 30 --no-pager; exit 1; }
-          docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
-          test "$(docker info --format '{{.Driver}}')" = overlay2
-          mount | grep /var/lib/docker/overlay2
-          # A stop unmounts it and the next start mounts it again, still capped.
-          sudo systemctl stop docker.socket docker
+          S=deploy/compose/overlay2-cutover.sh
+          sudo -E $S plan
+          sudo -E $S check
+          if sudo -E env PIM_CUTOVER_FAIL_AT=loaded $S run; then echo "the injected failure did not fail the run"; exit 1; fi
+          test "$(cat /mnt/cutover/latest/state)" = rolled-back
+          test "$(docker info --format '{{.Driver}}')" = overlayfs
           ! mountpoint -q /var/lib/docker/overlay2
-          # This job restarts Docker many times within a minute, which is more starts than its unit allows in that time.
-          sudo systemctl reset-failed docker docker.socket || true
-          sudo systemctl start docker || { sudo systemctl status docker --no-pager; sudo journalctl -u docker -n 30 --no-pager; exit 1; }
-          findmnt -no FSTYPE,OPTIONS /var/lib/docker/overlay2 | grep -q 'xfs.*prjquota'
-          test "$(docker info --format '{{.Driver}}')" = overlay2
-          # The volume survived; the image and the container did not, and come back from the backup.
-          ! docker image inspect busybox:1.37.0 >/dev/null 2>&1  # the image is hidden with the old backend
-          docker load -i "$RUNNER_TEMP/backup/images.tar"
+          test ! -e /etc/systemd/system/docker.service.d/overlay2-mount.conf
           test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
-          docker ps -a --format '{{.Names}} {{.Status}}'
+          docker start canary-ctr
+          test "$(docker exec canary-ctr cat /srv/canary/f)" = layer-canary
+          sudo rm -f /mnt/docker-overlay2.img
+          sudo -E $S run
+          test "$(cat /mnt/cutover/latest/state)" = done
+          sudo cat /mnt/cutover/latest/container-changes.txt
+          docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
+          findmnt -no FSTYPE,OPTIONS /var/lib/docker/overlay2 | grep -q 'xfs.*prjquota'
+          # The volume survived, and a container is made again from the backup.
+          test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
           docker create --name canary-restored busybox:1.37.0 sleep infinity
           docker start canary-restored
           docker exec canary-restored mkdir -p /srv
           docker cp "$RUNNER_TEMP/backup/canary" canary-restored:/srv/canary
           test "$(docker exec canary-restored cat /srv/canary/f)" = layer-canary
-          docker run --rm --network none busybox:1.37.0 df -m /
           docker rm -f canary-restored
+          # A stop unmounts the XFS and the next start mounts it again, still capped.
+          sudo systemctl stop docker.socket docker
+          ! mountpoint -q /var/lib/docker/overlay2
+          sudo systemctl reset-failed docker docker.socket || true
+          sudo systemctl start docker || { sudo systemctl status docker --no-pager; sudo journalctl -u docker -n 30 --no-pager; exit 1; }
+          findmnt -no FSTYPE,OPTIONS /var/lib/docker/overlay2 | grep -q 'xfs.*prjquota'
+          test "$(docker info --format '{{.Driver}}')" = overlay2
 
       - name: Start the gateway and build the workspace image from the Compose file
         working-directory: deploy/compose
@@ -130,21 +134,18 @@ jobs:
           OPENSHELL_LIVE_REPORT: ${{ runner.temp }}/openshell-live-report.json
         run: pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
 
-      # The way back: the old backend's data was never touched, so removing the mount dependency and restoring the old daemon.json brings back the original container, image and volume.
+      # The way back, with the script: the old backend's data was never touched, so the original container, image and volume come back.
       - name: Roll back to the containerd image store
+        env:
+          PIM_CUTOVER_BACKUPS: /mnt/cutover
+          PIM_CUTOVER_LOGDIR: /mnt/cutover-log
+          PIM_CUTOVER_IMAGE_FILE: /mnt/docker-overlay2.img
+          PIM_COMPOSE_DIR: /nonexistent # the job's own stack is taken down above, and is not part of the daemon being rolled back
         run: |
           set -euxo pipefail
-          cd deploy/compose
-          docker compose --profile coding down -v --remove-orphans || true
-          cd -
-          sudo systemctl stop docker.socket docker
-          if mountpoint -q /var/lib/docker/overlay2; then sudo umount /var/lib/docker/overlay2; fi
-          sudo rm /etc/systemd/system/docker.service.d/overlay2-mount.conf
-          sudo systemctl daemon-reload
-          printf '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json
-          sudo systemctl start docker
+          docker compose --project-directory deploy/compose --profile coding down -v --remove-orphans || true
+          sudo -E deploy/compose/overlay2-cutover.sh rollback
           test "$(docker info --format '{{.Driver}}')" = overlayfs
-          docker ps -a --format '{{.Names}} {{.Status}}'
           test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
           docker start canary-ctr
           test "$(docker exec canary-ctr cat /srv/canary/f)" = layer-canary
@@ -164,4 +165,5 @@ jobs:
             ${{ runner.temp }}/openshell-live-report.json
             ${{ runner.temp }}/gateway.log
             ${{ runner.temp }}/containers.txt
+            /mnt/cutover-log/*.log
           if-no-files-found: warn

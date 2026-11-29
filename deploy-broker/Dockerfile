@@ -9,13 +9,15 @@ RUN npm install --prefix /esbuild --no-audit --no-fund --ignore-scripts esbuild@
 FROM node:26-bookworm-slim
 COPY --from=celld /usr/local/bin/celld /usr/local/bin/celld
 COPY --from=esbuild /usr/local/bin/esbuild /usr/local/bin/esbuild
+# The package, for the confined build step (src/bundle-child.js), which uses esbuild's API; the binary above is celld's.
+COPY --from=esbuild /esbuild/node_modules /opt/esbuild/node_modules
 WORKDIR /app
 COPY deploy-broker/package.json ./
 COPY deploy-broker/src ./src
 COPY computer/pim-deploy.ts ./pim-deploy.ts
 # Its state (what is deployed, the source a rollback goes back to, the audit log) is on a volume, which takes this owner; /tmp is a tmpfs, where celld bundles.
 RUN mkdir /data && chown node:node /data
-ENV CELLD_ESBUILD=/usr/local/bin/esbuild DATA_DIR=/data
+ENV CELLD_ESBUILD=/usr/local/bin/esbuild ESBUILD_MODULE=/opt/esbuild/node_modules/esbuild/lib/main.js DATA_DIR=/data
 USER node
 EXPOSE 8080
 CMD ["node", "src/main.js"]

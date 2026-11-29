@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Logical backup of a Compose deployment: pg_dump (custom format, with ownership, so definer functions keep their non-superuser owner), the object
-# store (Pim's bucket and celld's, through the S3 API on the stack's internal network, with Pim's own identity: celld's credentials are not used), and checksums.
+# store (Pim's bucket and celld's, through the S3 API on the stack's internal network, with Pim's own identity: celld's credentials are not used), the deploy broker's state, and checksums.
 # The keys are NOT in this backup: keep deploy/compose/.env in a separate, access-controlled place. A restored database without its key ring cannot
 # open any sealed secret.
 # Usage: scripts/v2-backup/compose-backup.sh <output-dir>        (restore: scripts/v2-backup/compose-restore.sh <output-dir>/<stamp>)
@@ -22,16 +22,21 @@ sync_bucket() {
 		amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 s3 sync "s3://$1" "/objects/$1" --only-show-errors
 }
 sync_bucket "${PIM_S3_BUCKET:-pim-objects}"
-# celld's bucket is all its durable state, and it writes to it continuously (logs, then pointers): a copy taken while it runs can be torn, so celld is stopped for the copy, and started again whatever happens.
-trap '"$COMPOSE" start celld >/dev/null 2>&1 || true' EXIT
+# What a deployed app is lives in two places that must match: celld's bucket (the app and its data) and the deploy broker's volume (who holds the fleet, the source a rollback returns to, the audit log).
+# celld writes its bucket continuously (logs, then pointers), so a copy taken while it runs can be torn, and a deploy changes both places: the broker is stopped first, so none starts, then celld, and both
+# are copied and started again, whatever happens. The app is down for the length of the copy.
+trap '"$COMPOSE" start celld deploy-broker >/dev/null 2>&1 || true' EXIT
+"$COMPOSE" stop deploy-broker >/dev/null
 "$COMPOSE" stop celld >/dev/null
 sync_bucket "$CELLD_BUCKET"
-"$COMPOSE" start celld >/dev/null
+docker run --rm -v "${PROJECT}_deploy-broker-state:/data:ro" -v "$DEST:/out" busybox:1.36 tar -C /data -cf /out/deploy-broker-state.tar .
+"$COMPOSE" start celld deploy-broker >/dev/null
 trap - EXIT
 cat > "$DEST/README.txt" <<EON
 Backup $STAMP of $PIM_PUBLIC_URL
   pim.pgdump   pg_dump custom format (with owners)
   objects/     the ${PIM_S3_BUCKET:-pim-objects} bucket and celld's ($CELLD_BUCKET: everything deployed apps keep)
+  deploy-broker-state.tar   the deploy broker's volume, taken with celld's bucket: who holds the deploy address, the source a rollback returns to, the audit log
   Restore:     scripts/v2-backup/compose-restore.sh $DEST   (stops the app and celld, restores, runs the post-restore safety pass, starts it again)
   Keys:        NOT here. Restore needs the same deploy/compose/.env (PIM_KEK_*) that wrote this data.
 EON

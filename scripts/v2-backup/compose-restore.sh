@@ -21,13 +21,19 @@ sync_bucket() {
 		amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 s3 sync "/objects/$1" "s3://$1" --delete --only-show-errors
 }
 sync_bucket "${PIM_S3_BUCKET:-pim-objects}"
-# A backup from before celld was backed up has no copy of its bucket: that one is left as it is, not emptied.
+# celld's bucket and the deploy broker's state are one thing (what is deployed, who holds it, what a rollback returns to), so they are restored together, both stopped. A backup from before celld was backed
+# up has neither; one from before the broker's state was has only the bucket. A part that is not in the backup is left as it is, never emptied.
 if [ -d "$SRC/objects/$CELLD_BUCKET" ]; then
 	sync_bucket "$CELLD_BUCKET"
 	# celld's local working state (SQLite and replication logs) may be newer than the restored bucket; the bucket is the long-term store, so it is dropped and celld rebuilds from it.
 	docker run --rm -v "${PROJECT}_celld-state:/state" busybox:1.36 sh -c 'rm -rf /state/* /state/.[!.]*'
+	if [ -f "$SRC/deploy-broker-state.tar" ]; then
+		docker run --rm -v "${PROJECT}_deploy-broker-state:/data" -v "$SRC:/in:ro" busybox:1.36 sh -c 'rm -rf /data/* /data/.[!.]* && tar -C /data -xf /in/deploy-broker-state.tar'
+	else
+		echo "No copy of the deploy broker's state in this backup: it is left as it is, so who holds the deploy address and what a rollback returns to may not match the restored bucket." >&2
+	fi
 else
-	echo "No copy of celld's bucket ($CELLD_BUCKET) in this backup: left as it is." >&2
+	echo "No copy of celld's bucket ($CELLD_BUCKET) or of the deploy broker's state in this backup: both are left as they are." >&2
 fi
 # Migrations the restored dump predates, then the safety pass, as the schema owner.
 "$COMPOSE" run --rm migrator migrate

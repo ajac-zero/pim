@@ -1,14 +1,56 @@
-// `celld deploy`, run by the broker and by nothing else: the bucket credentials are in this process's environment and in the child's, and nowhere a caller can read them.
+// Publishing an app, in two steps. The app is bundled first by `bundle-child.js`, which has no credential and resolves only files inside the app directory; then `celld deploy` runs on a copy of the
+// app whose `main` is that one bundle, so the process that holds the bucket credentials builds from a file that imports nothing. The credentials are in this process's environment and in that child's, and nowhere a caller can read them.
 import { spawn } from 'node:child_process'
-import { Refusal } from './bundle.js'
+import { cp, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Refusal, readConfig } from './bundle.js'
 
 const MAX_OUTPUT = 64 * 1024
 
 /** Text that is safe to show a caller or write to a log: the bucket credentials, should the tool echo them, are taken out. */
 export const redactor = (...secrets) => (text) => secrets.filter(Boolean).reduce((out, s) => out.split(s).join('[redacted]'), text)
 
-/** Bundles `dir` and publishes it to the fleet bucket. Resolves `{ worker, version }`; rejects with a Refusal that carries the tool's own words when it fails, and then the bucket is as it was. */
+/** Bundles the app in `dir` with nothing in its environment but the path of esbuild, and writes `__pim_bundle.js` there. Rejects with the build's own messages. */
+export function bundleApp(dir, main, define, { esbuildModule, timeoutMs = 60_000, run = spawn }) {
+	return new Promise((resolve, reject) => {
+		const child = run(process.execPath, [fileURLToPath(new URL('./bundle-child.js', import.meta.url)), dir, main, ...(define ? [JSON.stringify(define)] : [])], { env: { ESBUILD_MODULE: esbuildModule }, stdio: ['ignore', 'ignore', 'pipe'], detached: true })
+		let err = ''
+		child.stderr.on('data', (chunk) => (err = (err + chunk).slice(-MAX_OUTPUT)))
+		const timer = setTimeout(() => (child.pid ? process.kill(-child.pid, 'SIGKILL') : child.kill('SIGKILL')), timeoutMs)
+		child.on('error', (e) => (clearTimeout(timer), reject(new Refusal(500, 'bundler_missing', `The bundler could not be run: ${e.message}`))))
+		child.on('close', (code, signal) => {
+			clearTimeout(timer)
+			if (code === 0) return resolve()
+			reject(new Refusal(422, 'deploy_failed', signal ? `The build was stopped after ${timeoutMs / 1000} seconds` : err.trim().slice(-4000) || `The build exited with ${code}`))
+		})
+	})
+}
+
+/** Publishes the app in `dir`. Resolves `{ worker, version }`; rejects with a Refusal that carries the tool's own words when it fails, and then the bucket is as it was. `dir` itself is not changed: a deploy that is kept is published again from it. */
 export function createDeployer(celld, run = spawn) {
+	const publish = createCelldRunner(celld, run)
+	return async (dir) => {
+		const config = await readConfig(dir)
+		const work = `${dir}.build`
+		await rm(work, { recursive: true, force: true })
+		await cp(dir, work, { recursive: true })
+		try {
+			if (config.main) {
+				await bundleApp(work, config.main, config.define, { esbuildModule: celld.esbuildModule, timeoutMs: celld.bundleTimeoutMs })
+				// celld now sees one file with no imports of its own, and a config that says so.
+				const { define, ...rest } = config.config
+				await rm(join(work, config.file), { force: true })
+				await writeFile(join(work, 'wrangler.jsonc'), JSON.stringify({ ...rest, main: '__pim_bundle.js' }), { mode: 0o600 })
+			}
+			return await publish(work)
+		} finally {
+			await rm(work, { recursive: true, force: true })
+		}
+	}
+}
+
+function createCelldRunner(celld, run) {
 	const redact = redactor(celld.accessKey, celld.secretKey)
 	return (dir) =>
 		new Promise((resolve, reject) => {

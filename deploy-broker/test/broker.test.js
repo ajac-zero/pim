@@ -234,17 +234,23 @@ describe('celld, as the broker runs it', () => {
 	}
 	const celld = (bin) => ({ bin, bucket: 'fleet', endpoint: 'http://s3:8333', region: 'us-east-1', accessKey: 'AKIAEXAMPLE', secretKey: 'sEcReTsEcReT', timeoutMs: 5000 })
 
+	const appDir = () => {
+		const dir = mkdtempSync(join(tmpdir(), 'app-'))
+		writeFileSync(join(dir, 'wrangler.jsonc'), '{ "name": "w", "assets": { "directory": "public" } }')
+		return dir
+	}
+
 	test('it gets the bucket credentials and nothing else of the broker\'s environment, and prints back the version', async () => {
 		process.env.PIM_INGRESS_SECRET = 'must-not-reach-celld'
 		const bin = fake('[ -z "$PIM_INGRESS_SECRET" ] && [ "$AWS_ACCESS_KEY_ID" = AKIAEXAMPLE ] && echo "$@" >&2 && echo \'{"worker":"w","version":"abc","location":""}\'')
-		assert.deepEqual(await createDeployer(celld(bin))('/some/dir'), { worker: 'w', version: 'abc' })
+		assert.deepEqual(await createDeployer(celld(bin))(appDir()), { worker: 'w', version: 'abc' })
 	})
 
 	test('a failure shows the tool\'s own words with the credentials taken out, and a hang is stopped', async () => {
 		const bin = fake('echo "bad config, key $AWS_ACCESS_KEY_ID secret $AWS_SECRET_ACCESS_KEY" >&2; exit 1')
-		await assert.rejects(createDeployer(celld(bin))('/d'), (e) => e.code === 'deploy_failed' && /bad config, key \[redacted\] secret \[redacted\]/.test(e.message) && !/AKIA|sEcReT/.test(e.message))
+		await assert.rejects(createDeployer(celld(bin))(appDir()), (e) => e.code === 'deploy_failed' && /bad config, key \[redacted\] secret \[redacted\]/.test(e.message) && !/AKIA|sEcReT/.test(e.message))
 		const slow = fake('sleep 30')
-		await assert.rejects(createDeployer({ ...celld(slow), timeoutMs: 200 })('/d'), (e) => e.code === 'deploy_failed' && /stopped after/.test(e.message))
+		await assert.rejects(createDeployer({ ...celld(slow), timeoutMs: 200 })(appDir()), (e) => e.code === 'deploy_failed' && /stopped after/.test(e.message))
 	})
 })
 

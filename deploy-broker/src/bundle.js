@@ -1,6 +1,6 @@
 // What a space machine sends: a gzip of `{ "files": [{ "path": "index.js", "data": "<base64>" }] }`, the app directory with the wrangler config at its root.
 // Everything in it is untrusted until this has looked at it: it checks the sizes, the paths and the wrangler config, and only then writes the files out.
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, posix } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 
@@ -84,28 +84,48 @@ export function parseJsonc(text) {
 
 const NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
-/** The wrangler config at the root of the bundle, as far as the broker needs to trust it: a valid name, and files that stay inside the directory. Returns its name. */
-export function checkConfig(files) {
-	const config = files.find((f) => f.path === 'wrangler.jsonc') ?? files.find((f) => f.path === 'wrangler.json')
-	if (!config) throw new Refusal(400, 'no_config', 'The app directory needs a wrangler.jsonc or wrangler.json at its root')
-	if (config.bytes.length > 64 * 1024) throw new Refusal(400, 'bad_config', `${config.path} is more than 64 KiB`)
+/** What celld's wrangler config may not hold here: it would run a build step or read files by rules the broker does not confine, or start containers. */
+const REFUSED_KEYS = { no_bundle: 'it skips the confined build', rules: 'module rules are not supported', containers: 'containers are not supported' }
+
+/** A wrangler config, as far as the broker needs to trust it: a valid name, and files that stay inside the directory. Returns `{ name, main, assets, define, config }`. */
+export function parseConfig(path, bytes) {
+	if (bytes.length > 64 * 1024) throw new Refusal(400, 'bad_config', `${path} is more than 64 KiB`)
 	let parsed
 	try {
-		parsed = parseJsonc(config.bytes.toString('utf8'))
+		parsed = parseJsonc(bytes.toString('utf8'))
 	} catch {
-		throw new Refusal(400, 'bad_config', `${config.path} is not valid JSON`)
+		throw new Refusal(400, 'bad_config', `${path} is not valid JSON`)
 	}
-	if (typeof parsed?.name !== 'string' || !NAME.test(parsed.name)) throw new Refusal(400, 'bad_config', `${config.path}: "name" must be lowercase letters, digits and inner hyphens, at most 63 characters`)
+	if (typeof parsed?.name !== 'string' || !NAME.test(parsed.name)) throw new Refusal(400, 'bad_config', `${path}: "name" must be lowercase letters, digits and inner hyphens, at most 63 characters`)
+	for (const [key, why] of Object.entries(REFUSED_KEYS)) if (parsed[key] !== undefined) throw new Refusal(400, 'bad_config', `${path}: "${key}" is not allowed (${why})`)
 	const inside = (key, value) => {
-		if (typeof value !== 'string' || !value) throw new Refusal(400, 'bad_config', `${config.path}: "${key}" must be a path`)
+		if (typeof value !== 'string' || !value) throw new Refusal(400, 'bad_config', `${path}: "${key}" must be a path`)
 		const clean = posix.normalize(value)
-		// A path out of the directory would make the bundler read the broker's own files into a Worker anyone can fetch.
-		if (posix.isAbsolute(clean) || clean === '..' || clean.startsWith('../') || value.includes('\\') || value.includes('\0')) throw new Refusal(400, 'bad_config', `${config.path}: "${key}" must stay inside the app directory`)
+		if (posix.isAbsolute(clean) || clean === '..' || clean.startsWith('../') || value.includes('\\') || value.includes('\0')) throw new Refusal(400, 'bad_config', `${path}: "${key}" must stay inside the app directory`)
 	}
 	if (parsed.main !== undefined) inside('main', parsed.main)
 	if (parsed.assets?.directory !== undefined) inside('assets.directory', parsed.assets.directory)
-	if (parsed.main === undefined && parsed.assets?.directory === undefined) throw new Refusal(400, 'bad_config', `${config.path} names neither "main" nor "assets"`)
-	return parsed.name
+	if (parsed.main === undefined && parsed.assets?.directory === undefined) throw new Refusal(400, 'bad_config', `${path} names neither "main" nor "assets"`)
+	if (parsed.define !== undefined && (typeof parsed.define !== 'object' || Object.values(parsed.define).some((v) => typeof v !== 'string'))) throw new Refusal(400, 'bad_config', `${path}: "define" must map names to expressions`)
+	return { name: parsed.name, main: parsed.main, assets: parsed.assets?.directory, define: parsed.define, config: parsed }
+}
+
+const CONFIG_FILES = ['wrangler.jsonc', 'wrangler.json']
+
+/** The wrangler config at the root of an unpacked bundle. Returns its name. */
+export function checkConfig(files) {
+	const config = CONFIG_FILES.map((n) => files.find((f) => f.path === n)).find(Boolean)
+	if (!config) throw new Refusal(400, 'no_config', 'The app directory needs a wrangler.jsonc or wrangler.json at its root')
+	return parseConfig(config.path, config.bytes).name
+}
+
+/** The wrangler config of a directory on disk (a kept deploy being published again), with the file it came from. */
+export async function readConfig(dir) {
+	for (const name of CONFIG_FILES) {
+		const bytes = await readFile(join(dir, name)).catch(() => null)
+		if (bytes) return { ...parseConfig(name, bytes), file: name }
+	}
+	throw new Refusal(400, 'no_config', 'The app directory needs a wrangler.jsonc or wrangler.json at its root')
 }
 
 /** Writes checked files under `dir`. */

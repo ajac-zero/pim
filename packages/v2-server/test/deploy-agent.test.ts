@@ -21,6 +21,9 @@ import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswere
 const real = describeWith(hasNats());
 const REPO = fileURLToPath(new URL("../../..", import.meta.url));
 const COMPUTER = join(REPO, "computer/pim-computer.ts");
+// The esbuild the repository has, for the broker's confined build step (the image installs its own at ESBUILD_MODULE).
+const store = join(REPO, "node_modules/.pnpm");
+const ESBUILD_MODULE = join(store, readdirSync(store).filter((n) => /^esbuild@\d/.test(n)).sort().at(-1)!, "node_modules/esbuild/lib/main.js");
 const BUCKET_KEY = "AKIATESTBUCKETKEY";
 const BUCKET_SECRET = "test-bucket-secret-value";
 const CADDY = "what-caddy-adds";
@@ -103,7 +106,7 @@ real("an agent publishing a Worker through the deploy broker", () => {
 		brokerPort = await freePort();
 		broker = spawn(process.execPath, [join(REPO, "deploy-broker/src/main.js")], {
 			stdio: process.env.PIM_TEST_DAEMON_LOG ? "inherit" : "ignore",
-			env: { PATH: process.env.PATH!, PORT: String(brokerPort), PIM_INGRESS_SECRET: CADDY, DEPLOY_GATE_URL: `http://127.0.0.1:${d.gatePort}`, DEPLOY_BUCKET: "celld-fleet", DEPLOY_S3_ENDPOINT: "http://deploy-s3:8333", AWS_ACCESS_KEY_ID: BUCKET_KEY, AWS_SECRET_ACCESS_KEY: BUCKET_SECRET, DEPLOY_DOMAIN: "http://deploy.test", DATA_DIR: mkdtempSync(join(home, "broker-")), DEPLOY_CELLD_BIN: celld, DEPLOY_CLI: join(REPO, "computer/pim-deploy.ts"), DEPLOY_MIN_INTERVAL_S: "1" },
+			env: { PATH: process.env.PATH!, PORT: String(brokerPort), PIM_INGRESS_SECRET: CADDY, DEPLOY_GATE_URL: `http://127.0.0.1:${d.gatePort}`, DEPLOY_BUCKET: "celld-fleet", DEPLOY_S3_ENDPOINT: "http://deploy-s3:8333", AWS_ACCESS_KEY_ID: BUCKET_KEY, AWS_SECRET_ACCESS_KEY: BUCKET_SECRET, DEPLOY_DOMAIN: "http://deploy.test", DATA_DIR: mkdtempSync(join(home, "broker-")), DEPLOY_CELLD_BIN: celld, DEPLOY_CLI: join(REPO, "computer/pim-deploy.ts"), DEPLOY_MIN_INTERVAL_S: "1", ESBUILD_MODULE },
 		});
 		front = createServer((req, res) => {
 			const up = request({ host: "127.0.0.1", port: brokerPort, path: req.url, method: req.method, headers: { ...req.headers, "x-pim-ingress-secret": CADDY } }, (r) => (res.writeHead(r.statusCode!, r.headers), r.pipe(res)));
@@ -151,7 +154,8 @@ real("an agent publishing a Worker through the deploy broker", () => {
 		expect(answer).toMatch(/Deployed hello: deploy d_[0-9a-f]{10}, version v\d+\nURL: http:\/\/deploy\.test\/\n/);
 		// celld ran once, with the bucket key the broker holds, on the files without the secrets and the packages.
 		expect(celldCalls()).toEqual([`deploy key=${BUCKET_KEY} bucket=s3://celld-fleet`]);
-		expect(readdirSync(celldCopy).sort()).toEqual(["index.js", "wrangler.jsonc"]);
+		expect(readdirSync(celldCopy).sort()).toEqual(["__pim_bundle.js", "index.js", "wrangler.jsonc"]);
+		expect(readFileSync(join(celldCopy, "wrangler.jsonc"), "utf8")).toContain('"main":"__pim_bundle.js"');
 		// Nothing of the bucket credentials is in what the computer was told, in its environment or in the answer.
 		expect(answer).not.toContain(BUCKET_SECRET);
 		expect(JSON.stringify(await transcript())).not.toContain(BUCKET_SECRET);

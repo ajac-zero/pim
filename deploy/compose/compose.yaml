@@ -75,7 +75,7 @@ services:
       - caddy-data:/data
       - caddy-config:/config
     # `front.pim.internal` is the name a coding workspace's egress proxy reaches the front door by (PIM_CODING_BROKER_URL), dotted because the sandbox manager only takes dotted hostnames.
-    networks: { internal: { aliases: [front.pim.internal] }, edge: {}, deploy: {} }
+    networks: { internal: { aliases: [front.pim.internal] }, edge: {}, deploy: {}, deploy-control: {} }
     depends_on:
       gate: { condition: service_healthy }
       live: { condition: service_healthy }
@@ -236,7 +236,7 @@ services:
     user: "65534"
     mem_limit: 64m
     entrypoint: ["socat", "TCP-LISTEN:8333,fork,reuseaddr", "TCP:seaweedfs:8333"]
-    networks: [internal, deploy]
+    networks: [internal, deploy, deploy-control]
     depends_on:
       seaweedfs: { condition: service_healthy }
     healthcheck:
@@ -246,8 +246,9 @@ services:
       retries: 20
 
   # The deploy broker (deploy-broker/): the one way to celld. A space's machine (pim-computer's token, which `pim-deploy` sends) asks it to publish an app; it asks the Gate which space that is, applies
-  # the quotas and the one-app-per-fleet rule, audits, and runs `celld deploy` with the bucket key that only it and celld hold. It is on `internal` only: celld, which runs the app's code, cannot reach it,
-  # and S3 is reached through the same `deploy-s3` relay. Caddy sends it `/api/deploy/*` on the Pim's own domain.
+  # the quotas and the one-app-per-fleet rule, audits, and runs `celld deploy` with the bucket key that only it and celld hold. It is on `deploy-control` only (internal: true: no internet, and no
+  # route to PostgreSQL, NATS or SeaweedFS's own ports) with the three things it needs: Caddy, which sends it `/api/deploy/*` on the Pim's own domain, the Gate, which says who a machine is, and the `deploy-s3`
+  # relay to the bucket. celld, which runs the app's code, is not on it.
   # Operator notes: it needs PIM_DEPLOY_DOMAIN to give an app an address (without it every deploy is refused, saying so); its state (what is deployed, the source a rollback returns to, audit.jsonl) is the
   # deploy-broker-state volume; the quotas are the PIM_DEPLOY_* variables below.
   deploy-broker:
@@ -279,7 +280,7 @@ services:
       DEPLOY_MIN_INTERVAL_S: ${PIM_DEPLOY_MIN_INTERVAL_S:-30}
       DEPLOY_MAX_PER_HOUR: ${PIM_DEPLOY_MAX_PER_HOUR:-20}
     volumes: [deploy-broker-state:/data]
-    networks: [internal]
+    networks: [deploy-control]
     depends_on:
       gate: { condition: service_healthy }
       deploy-s3: { condition: service_healthy }
@@ -317,6 +318,8 @@ services:
   gate:
     <<: *pim
     command: ["gate"]
+    # `deploy-control` is how the deploy broker asks it who a machine is.
+    networks: [internal, deploy-control]
     environment: { <<: *pim-env, PIM_ROLE: gate, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
     depends_on: *pim-deps
     healthcheck: &http-health
@@ -524,6 +527,8 @@ networks:
   traces: { name: pim-traces }
   # celld and what only it needs (the S3 relay, Caddy's way to its Worker listener). `internal: true` gives it no gateway: no internet, no host, no cloud metadata address.
   deploy: { internal: true }
+  # The deploy broker's: Caddy, the Gate, the S3 relay and the broker, with no gateway, so a broker that is taken over has no internet, no database, no NATS and no object store but its own bucket.
+  deploy-control: { internal: true }
   # pim-computer's own: it reaches the host (and so the stack's published ports) and the internet, and nothing inside the stack.
   computer: {}
 

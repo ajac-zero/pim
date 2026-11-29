@@ -28,6 +28,9 @@ export function loadConfig(env = process.env) {
 		celld: {
 			bin: env.DEPLOY_CELLD_BIN || 'celld',
 			esbuild: env.CELLD_ESBUILD || undefined,
+			// The esbuild package the confined build step (bundle-child.js) loads, and how long it may take.
+			esbuildModule: env.ESBUILD_MODULE || '/opt/esbuild/node_modules/esbuild/lib/main.js',
+			bundleTimeoutMs: number(env, 'DEPLOY_BUNDLE_TIMEOUT_S', 60) * 1000,
 			bucket: need(env, 'DEPLOY_BUCKET'),
 			endpoint: need(env, 'DEPLOY_S3_ENDPOINT'),
 			region: env.AWS_REGION || 'us-east-1',

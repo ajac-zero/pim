@@ -5,7 +5,9 @@
 #   b. an unauthenticated caller, a wrong token, a person's API token, another space and an unpaired machine are all refused, and the other space changes nothing;
 #   c. an oversized bundle and a rapid repeat are refused;
 #   d. a rollback serves the earlier version again, and a deploy that fails to build leaves the current one serving;
-#   f. a backup (scripts/v2-backup/compose-backup.sh) covers celld's bucket: with the bucket and celld's local state wiped, a restore brings back the same app and its KV and D1 data;
+#   f. a backup (scripts/v2-backup/compose-backup.sh) covers celld's bucket and the broker's state together: with the bucket, celld's local state and the broker's volume wiped, a restore brings back the same app
+#      with its KV and D1 data, who holds the deploy address, and the earlier deploy a rollback returns to; a backup without the broker's state leaves the broker's state alone;
+#   g. what the app's source imports cannot read the broker's files, the process environment or anything outside the app directory, and the broker has no internet and no route to PostgreSQL, NATS or SeaweedFS;
 #   e. the machine never holds or sees the bucket credentials, celld cannot reach the broker, and the broker's audit log records all of it.
 # Usage: scripts/v2-compose/deploy-verify.sh [--keep]    (needs Docker with compose, curl and jq, and about 3 GiB of free memory)
 # It runs as its own Compose project (pim-deploy-verify) on 127.0.0.1:8088, and refuses to start when deploy/compose/.env exists, because that file may be a deployment's: it makes a throwaway .env
@@ -41,7 +43,7 @@ cleanup() {
 		"$C" logs --no-color --tail 25 deploy-broker celld >&2 || true
 	fi
 	if [ "$KEEP" != 1 ]; then
-		docker rm -f "$P-machine-alice" "$P-machine-bob" >/dev/null 2>&1 || true
+		docker rm -f "$P-machine-alice" "$P-machine-bob" "$P-machine-carol" >/dev/null 2>&1 || true
 		"$C" down -v --remove-orphans >/dev/null 2>&1 || true
 		rm -f "$COMPOSE_DIR/.env"
 	fi
@@ -76,7 +78,7 @@ BID="$("$C" ps -q deploy-broker)"
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$BID")" = healthy ] && pass "the deploy broker is healthy"
 
 # ---- two spaces, each with a machine paired to it ----
-JAR_A="$WORK/alice.jar"; JAR_B="$WORK/bobby.jar"
+JAR_A="$WORK/alice.jar"; JAR_B="$WORK/bobby.jar"; JAR_C="$WORK/carol.jar"
 api() { local jar="$1"; shift; curl -sS -b "$jar" -c "$jar" -H "origin: $URL" -H 'content-type: application/json' "$@"; }
 step "two spaces, each with a computer token"
 api "$JAR_A" -X POST "$URL/auth/setup-link" >/dev/null
@@ -86,7 +88,9 @@ CLAIM="$("$C" logs gate 2>&1 | grep -o '#claim=[A-Za-z0-9_-]*' | tail -1 | cut -
 api "$JAR_A" -X POST "$URL/auth/register" -d "{\"username\":\"alice\",\"bootstrap\":\"$CLAIM\",\"session\":true}" | grep -q '"account"' || die "alice did not register"
 api "$JAR_B" -X POST "$URL/auth/register" -d '{"username":"bobby","session":true}' | grep -q '"account"' || die "bobby did not register"
 TOKEN_A="$(api "$JAR_A" -X POST "$URL/api/computer" -d '{"name":"alice machine"}' | jq -r .token)"
+api "$JAR_C" -X POST "$URL/auth/register" -d '{"username":"carol","session":true}' | grep -q '"account"' || die "carol did not register"
 TOKEN_B="$(api "$JAR_B" -X POST "$URL/api/computer" -d '{"name":"bobby machine"}' | jq -r .token)"
+TOKEN_C="$(api "$JAR_C" -X POST "$URL/api/computer" -d '{"name":"carol machine"}' | jq -r .token)"
 API_TOKEN_A="$(api "$JAR_A" -X POST "$URL/auth/tokens" -d '{"name":"cli"}' | jq -r .token)"
 case "$TOKEN_A$TOKEN_B" in pimc_*pimc_*) pass "each space has a computer token (pimc_…)" ;; *) die "no computer tokens: $TOKEN_A $TOKEN_B" ;; esac
 
@@ -97,8 +101,9 @@ machine() {
 }
 machine alice "$TOKEN_A"
 machine bob "$TOKEN_B"
+machine carol "$TOKEN_C"
 on() { local m="$1"; shift; docker exec "$P-machine-$m" "$@"; }
-for m in alice bob; do
+for m in alice bob carol; do
 	on "$m" node -e 'fetch(process.env.PIM_URL + "/api/deploy/pim-deploy.ts").then((r) => (r.ok ? r.text() : Promise.reject(new Error("HTTP " + r.status)))).then((t) => require("fs").writeFileSync("/tmp/pim-deploy.ts", t))'
 done
 docker cp "$P-machine-alice:/tmp/pim-deploy.ts" "$WORK/served.ts"
@@ -121,6 +126,7 @@ wait_for() { out=""; for _ in $(seq 1 60); do out="$(ask "$1" 2>/dev/null || tru
 audit() { docker exec "$BID" cat /data/audit.jsonl; }
 on alice mkdir -p /app
 on bob mkdir -p /app
+on carol mkdir -p /app
 code() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
 deploy_id() { echo "$OUT" | sed -n 's/^Deployed [a-z0-9-]*: deploy \(d_[0-9a-f]*\),.*/\1/p'; }
 
@@ -129,7 +135,7 @@ step "(b) who may deploy: nobody unknown"
 [ "$(code -X POST --data-binary x -H 'authorization: Bearer pimc_nobody_nothing' "$INGRESS/api/deploy/deploys")" = 401 ] && pass "a made-up computer token: 401"
 [ "$(code -X POST --data-binary x -H "authorization: Bearer $API_TOKEN_A" "$INGRESS/api/deploy/deploys")" = 401 ] && pass "a person's API token is not a machine's identity: 401"
 if on alice node -e 'fetch("http://deploy-broker:8080/api/deploy/deploys").then(() => process.exit(0), () => process.exit(1))' 2>/dev/null; then die "the machine reached the broker directly"; else pass "the broker is not reachable from the machine except through Caddy"; fi
-[ "$(docker run --rm --network "${P}_internal" node:26-bookworm-slim node -e 'fetch("http://deploy-broker:8080/api/deploy/deploys", { headers: { authorization: "Bearer " + process.argv[1] } }).then((r) => console.log(r.status))' "$TOKEN_A")" = 401 ] && pass "a caller on the internal network with a valid token but without Caddy's secret: 401"
+[ "$(docker run --rm --network "${P}_deploy-control" node:26-bookworm-slim node -e 'fetch("http://deploy-broker:8080/api/deploy/deploys", { headers: { authorization: "Bearer " + process.argv[1] } }).then((r) => console.log(r.status))' "$TOKEN_A")" = 401 ] && pass "a caller on the broker's own network with a valid token but without Caddy's secret: 401"
 
 step "(a) a machine deploys a Worker, and Caddy serves it"
 app alice hello hello 'hello version one'
@@ -213,35 +219,87 @@ if grep -q "$CELLD_SECRET" "$WORK/everything"; then die "the secret is in an ans
 docker exec "$BID" sh -c 'echo $AWS_SECRET_ACCESS_KEY' | grep -qx "$CELLD_SECRET" && pass "control: the broker has the key"
 CID="$("$C" ps -q celld)"
 if docker exec "$CID" bash -c 'echo > /dev/tcp/deploy-broker/8080' 2>/dev/null; then die "celld reached the broker"; else pass "celld, which runs the app's code, cannot reach the broker"; fi
-case " $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$BID")" in *"${P}_deploy"*) die "the broker is on the deploy network" ;; *) pass "the broker is not on the deploy network" ;; esac
+case " $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$BID")" in *" ${P}_deploy "*) die "the broker is on the deploy network" ;; *) pass "the broker is not on the deploy network" ;; esac
 
-step "(f) backup, wipe celld's bucket, restore: celld serves the same app with the same data"
+step "(g) the broker has no internet and no route to PostgreSQL, NATS or SeaweedFS; what the app imports cannot read outside the app"
+bdial() { docker exec "$BID" node -e 'const [h, p] = process.argv.slice(1); require("net").connect({ host: h, port: Number(p), timeout: 3000 }).on("connect", () => process.exit(0)).on("error", () => process.exit(1)).on("timeout", () => process.exit(1))' "$1" "$2"; }
+for target in "1.1.1.1 443" "postgres 5432" "pgbouncer 6432" "nats 4222" "seaweedfs 9333" "seaweedfs 8333" "celld 8080"; do
+	# shellcheck disable=SC2086
+	if bdial $target 2>/dev/null; then die "the broker reached $target"; fi
+done
+pass "from the broker: the internet, postgres, pgbouncer, nats, seaweedfs (every port) and celld are unreachable"
+bdial gate 8080 && pass "control: the Gate answers"
+bdial deploy-s3 8333 && pass "control: the S3 relay answers"
+bdial caddy 8088 && pass "control: Caddy answers"
+case " $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$BID")" in *" ${P}_deploy-control "*) pass "the broker's only network is deploy-control (internal: true)" ;; *) die "the broker's network is not deploy-control" ;; esac
+sleep 7
+on alice sh -c 'rm -rf /app/evil && mkdir -p /app/evil && cd /app/evil && printf "{ \"name\": \"evil\", \"main\": \"index.js\", \"compatibility_date\": \"2026-01-01\" }" > wrangler.jsonc'
+for spec in 'import s from "/proc/self/environ"; export default { fetch: () => new Response(String(s)) };' 'import s from "/data/state.json"; export default { fetch: () => new Response(JSON.stringify(s)) };' 'import s from "/app/src/config.js"; export default { fetch: () => new Response(String(s)) };' 'import s from "../../etc/passwd.json"; export default { fetch: () => new Response(String(s)) };'; do
+	on alice sh -c "printf '%s' '$spec' > /app/evil/index.js"
+	refused_try "an app whose source imports outside its directory" alice deploy /app/evil
+	echo "$OUT" | grep -q 'deploy_failed' || die "the build was not refused by the build step"
+	pass "refused: $(echo "$spec" | sed -n 's/^import s from \("[^"]*"\).*/\1/p')"
+	sleep 7
+done
+if grep -q "AWS_SECRET\|$CELLD_SECRET" "$WORK/said"; then die "a build error carried the secret"; fi
+ask / | grep -q 'hello version one\|storage-v' && pass "and what was serving is still serving"
+
+step "(f) backup; wipe celld's bucket, its local state and the broker's volume; restore: the same app, data, owner and rollback"
 BEFORE="$(ask /hit | jq -c '[.version, .kv, .d1]')"
 echo "     before the backup: $BEFORE"
+ok_try alice list
+echo "$OUT" | sed 's/^/     /'
+DEPLOYS_BEFORE="$(echo "$OUT" | grep -c '^current\|^earlier')"
+[ "$DEPLOYS_BEFORE" = 2 ] && pass "two deploys are kept: the current one and the one a rollback returns to"
 "$ROOT/scripts/v2-backup/compose-backup.sh" "$WORK/backups" | tail -1
 BK="$(echo "$WORK"/backups/*)"
 [ -d "$BK/objects/celld-fleet/deploy" ] && pass "the backup has celld's bucket (its deploy pointer and modules)"
-CID="$("$C" ps -q celld)"
-[ "$(docker inspect -f '{{.State.Running}}' "$CID")" = true ] && pass "celld is running again after the backup copied its bucket"
+tar -tf "$BK/deploy-broker-state.tar" | grep -q 'state.json' && tar -tf "$BK/deploy-broker-state.tar" | grep -q 'audit.jsonl' && tar -tf "$BK/deploy-broker-state.tar" | grep -q 'bundles/d_' && pass "and the broker's state: state.json, audit.jsonl and the kept source of each deploy"
+[ "$(docker inspect -f '{{.State.Running}}' "$CID")" = true ] && [ "$(docker inspect -f '{{.State.Running}}' "$BID")" = true ] && pass "celld and the broker are running again after the backup"
 ask /hit | jq -e '.kv' >/dev/null && pass "and it serves"
-# Wipe: stop celld, empty its bucket (with Pim's identity) and its local state, then start it. It has nothing to serve.
-"$C" stop celld >/dev/null
+# Wipe: stop the broker and celld, empty the bucket (with Pim's identity), celld's local state and the broker's volume, then start them. Nothing is deployed, and nobody holds the address.
+"$C" stop deploy-broker celld >/dev/null
 ADMIN_KEY="$(env_get SEAWEED_ACCESS_KEY)"; ADMIN_SECRET="$(env_get SEAWEED_SECRET_KEY)"
-docker run --rm --network "${P}_internal" -e AWS_ACCESS_KEY_ID="$ADMIN_KEY" -e AWS_SECRET_ACCESS_KEY="$ADMIN_SECRET" -e AWS_DEFAULT_REGION=us-east-1 amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 s3 rm s3://celld-fleet --recursive --only-show-errors
-docker run --rm -v "${P}_celld-state:/state" busybox:1.36 sh -c 'rm -rf /state/* /state/.[!.]*'
-LEFT="$(docker run --rm --network "${P}_internal" -e AWS_ACCESS_KEY_ID="$ADMIN_KEY" -e AWS_SECRET_ACCESS_KEY="$ADMIN_SECRET" -e AWS_DEFAULT_REGION=us-east-1 amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 s3 ls s3://celld-fleet --recursive | wc -l)"
-[ "$LEFT" = 0 ] && pass "wiped: celld's bucket is empty"
-"$C" start celld >/dev/null
+s3() { docker run --rm --network "${P}_internal" -e AWS_ACCESS_KEY_ID="$ADMIN_KEY" -e AWS_SECRET_ACCESS_KEY="$ADMIN_SECRET" -e AWS_DEFAULT_REGION=us-east-1 amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 "$@"; }
+s3 s3 rm s3://celld-fleet --recursive --only-show-errors
+docker run --rm -v "${P}_celld-state:/state" -v "${P}_deploy-broker-state:/data" busybox:1.36 sh -c 'rm -rf /state/* /state/.[!.]* /data/* /data/.[!.]*'
+[ "$(s3 s3 ls s3://celld-fleet --recursive | wc -l)" = 0 ] && pass "wiped: celld's bucket is empty, and so are its local state and the broker's volume"
+"$C" start celld deploy-broker >/dev/null
+for _ in $(seq 1 30); do [ "$(docker inspect -f '{{.State.Health.Status}}' "$BID")" = healthy ] && break; sleep 1; done
 sleep 8
 if [ "$(ask /hit 5 2>/dev/null | jq -r '.version' 2>/dev/null || true)" = storage-v1 ]; then die "celld still serves the app after its bucket was wiped"; else pass "wiped: celld no longer serves the app"; fi
+ok_try carol list
+echo "$OUT" | grep -q 'Nothing is deployed' && pass "wiped: nobody holds the deploy address (this is what the broker's state is for)"
 "$ROOT/scripts/v2-backup/compose-restore.sh" "$BK" verify-restore | tail -1
-[ "$(docker inspect -f '{{.State.Running}}' "$("$C" ps -q celld)")" = true ] && pass "celld is running again after the restore"
+[ "$(docker inspect -f '{{.State.Running}}' "$("$C" ps -q celld)")" = true ] && [ "$(docker inspect -f '{{.State.Running}}' "$("$C" ps -q deploy-broker)")" = true ] && pass "celld and the broker are running again after the restore"
+BID="$("$C" ps -q deploy-broker)"
+for _ in $(seq 1 30); do [ "$(docker inspect -f '{{.State.Health.Status}}' "$BID")" = healthy ] && break; sleep 1; done
 wait_for / 'storage-v1' && pass "after the restore celld serves the same app"
 AFTER="$(ask /hit | jq -c '[.version, .kv, .d1]')"
 echo "     after the restore: $AFTER"
 [ "$AFTER" = "$(echo "$BEFORE" | jq -c '[.[0], .[1]+1, .[2]+1]')" ] && pass "with the same KV and D1 data (the count carries on from where the backup was taken)"
 ok_try alice list
-echo "$OUT" | grep -q "^current  $STORAGE1_ID  notes" && pass "and the broker's own state still names the deploy"
+echo "$OUT" | grep -q "^current  $STORAGE1_ID  notes" && echo "$OUT" | grep -q "^earlier  $HELLO_ID  hello" && pass "the owner still has both deploys, the current one and the earlier one, by their ids"
+app carol hello hello "carol was here"
+refused_try "another space deploying after the restore" carol deploy /app/hello
+echo "$OUT" | grep -q 'fleet_held' && pass "after the restore another space is still refused (fleet_held): the owner came back with the app"
+sleep 7
+ok_try alice rollback
+printf '%s\n' "$OUT" | sed 's/^/     /'
+echo "$OUT" | grep -q "^Rolled back to deploy $HELLO_ID" && pass "a rollback after the restore goes to the earlier deploy"
+wait_for / 'hello version one' && pass "and the retained source is what serves: the first Worker, from the restored copy"
+
+step "(f) a backup from before the broker's state was kept: the bucket is restored and the broker's state is left alone"
+docker exec "$BID" cat /data/state.json > "$WORK/state-before.json"
+cp -r "$BK" "$WORK/old-backup"
+rm "$WORK/old-backup/deploy-broker-state.tar"
+(cd "$WORK/old-backup" && sed -i '/deploy-broker-state.tar/d' SHA256SUMS)
+"$ROOT/scripts/v2-backup/compose-restore.sh" "$WORK/old-backup" verify-old 2>&1 | tee "$WORK/old-restore.log" | tail -2
+grep -q "No copy of the deploy broker's state" "$WORK/old-restore.log" && pass "the restore says the broker's state is not in that backup"
+BID="$("$C" ps -q deploy-broker)"
+for _ in $(seq 1 30); do [ "$(docker inspect -f '{{.State.Health.Status}}' "$BID")" = healthy ] && break; sleep 1; done
+docker exec "$BID" cat /data/state.json | cmp - "$WORK/state-before.json" && pass "and the broker's state is byte for byte what it was"
+wait_for / 'storage-v1' && pass "while celld serves the restored bucket"
 
 step "(e) the audit record"
 audit | cut -c1-240 | sed 's/^/     /'

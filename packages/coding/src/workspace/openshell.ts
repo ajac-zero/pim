@@ -62,8 +62,8 @@ const MANAGED = "pim.ai/managed";
 const SESSION = "pim.ai/session";
 /** The workspace user's numeric identity in the workspace image (deploy/workspace/Dockerfile). */
 const WORKLOAD_ID = "10001";
-/** Under OpenShell's 4 MiB cap on input waiting for a command. */
-const WRITE_CHUNK = 3 * 1024 * 1024;
+/** Under the gateway's 1 MiB limit on one request message (a command's stdin travels in it), measured live: a 3 MiB chunk was refused. */
+const WRITE_CHUNK = 512 * 1024;
 /** Exit codes the file scripts use for "no such path" and "a directory where a file was expected". */
 const NOT_FOUND = 44;
 const IS_DIRECTORY = 45;

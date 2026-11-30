@@ -174,8 +174,8 @@ export async function assertCapability(db: Db, harness: string, ampConfigured: b
 
 /**
  * Branch rules for every write Pim makes to a git host for a thread: the branch is an ordinary, valid branch name that is neither `main`, `master`, the default branch nor one of
- * Pim's staging refs (`checkBranch`), and it is exactly `own`, the branch recorded for this thread. A thread never writes any other branch, so there is no namespace to keep it away
- * from other threads' branches: its authority is its own branch, named by the thread's row. Merging requires user authorization, applicable approvals and repository branch protection.
+ * Pim's staging refs (`checkBranch`), and it is exactly `own`, the authorized branch supplied by the caller. Normally that is the thread's generated branch; the sandbox broker
+ * can also name its persisted, revalidated existing PR head. Merging requires user authorization, applicable approvals and repository branch protection.
  */
 export function assertPushBranch(branch: string, defaultBranch: string, own: string | null | undefined): void {
 	try {

@@ -41,6 +41,9 @@ export type GitAccess = "read" | "write";
 
 export type PullRequestInput = { readonly repo: RepoRef; readonly head: string; readonly base: string; readonly title: string; readonly body: string };
 
+/** An open pull request whose head is in this repository and is not protected. */
+export type PullRequestHead = { readonly branch: string; readonly base: string; readonly url: string; readonly number: number };
+
 export interface GitProvider {
 	readonly instance: ProviderInstance;
 	/** The repository a URL on this provider's host names, if the policy lets it be used; throws `GitBrokerError` otherwise. */
@@ -74,6 +77,10 @@ export interface GitProvider {
 	compareDiff(repo: RepoRef, base: string, head: string): Promise<{ readonly baseSha: string; readonly headSha: string; readonly diff: string } | null>;
 	/** Opens a pull request from `head` into `base`. */
 	createPullRequest(input: PullRequestInput): Promise<{ readonly url: string; readonly number: number }>;
+	/** Refuses closed, forked, missing or protected heads. Unsupported providers cannot authorize an existing PR. */
+	pullRequestHead?(repo: RepoRef, number: number): Promise<PullRequestHead>;
+	/** Changes only the title and description of this pull request, never its refs or state. */
+	updatePullRequest?(repo: RepoRef, number: number, changes: { title?: string; body?: string }): Promise<void>;
 }
 
 /** The most of a comparison's diff a provider reads. */

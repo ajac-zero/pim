@@ -20,6 +20,7 @@ import { eventMessages } from "./event-messages";
 import { MAX_DIFF_CHARS, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn, keepDiff, latestCheckpoint, makeDiff } from "./checkpoint";
 import { REPO_DIR } from "./git-checkout";
 import { type TestSummary, parseTestSummary } from "@pim/coding/tools/test-results";
+import { grantedPullRequest } from "./pull-request-grant";
 
 export type ForgeConfig = {
 	db: Db;
@@ -55,9 +56,18 @@ export type Gated<T> = ({ status: "done" } & T) | { status: "approval_required";
 
 /**
  * Opens the pull request for the thread's own pushed branch, into the branch the thread started from (or the default branch when it started from a commit or from main), and records it on the thread.
- * The one place this is decided, for the REST route and for the sandbox's own request through the git broker; it never merges, and the branch is the thread's, never a caller's.
+ * The one place this is decided, for the REST route and for the sandbox's own request through the git broker. It never merges; the target is the thread's generated branch or its authorized existing PR, never a caller's ref.
  */
 export async function openThreadPullRequest(c: { git: GitHost; store: ForgeStore; db?: Db }, t: ThreadRow, title?: string, body?: string): Promise<{ url: string; number: number; title: string; base: string; head: string }> {
+	if (t.pullRequestGrant) {
+		const pr = await grantedPullRequest(c.git, t);
+		if (title !== undefined || body !== undefined) {
+			if (!c.git.updatePullRequest) throw new ForgeError("unsupported", "This git host can't update a pull request");
+			await c.git.updatePullRequest(t.repo, pr.number, { ...(title === undefined ? {} : { title }), ...(body === undefined ? {} : { body }) });
+		}
+		await c.store.locked(t.threadId, (q) => c.store.patch(q, t.threadId, { pull_request: { url: pr.url, number: pr.number } }));
+		return { url: pr.url, number: pr.number, title: title ?? "", base: pr.base, head: pr.branch };
+	}
 	const branch = (t.branch ?? (t.orb?.branch as string | undefined)) ?? null;
 	if (!branch || !(await c.git.hasBranch(t.repo, branch))) throw new ForgeError("not_pushed", "The thread's branch isn't on the git host yet");
 	assertPushBranch(branch, await c.git.defaultBranch(t.repo), t.branch ? ownBranch(t) : branch);
@@ -287,6 +297,33 @@ export class Forge {
 		});
 		if (interrupt) await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
 		return out;
+	}
+
+	/** Grants or revokes one existing PR head without touching the sandbox, checkout, original branch or credential nonce. */
+	async authorizePullRequest(actor: Actor, ref: string, number: number | null): Promise<Gated<{ pullRequestGrant: ThreadRow["pullRequestGrant"] }>> {
+		const t = await this.own(actor, ref);
+		await this.allow(actor, "coding:steer", t);
+		if (t.state === "archived") throw new ForgeError("archived", "This thread is archived");
+		if (t.harness === "amp") throw new ForgeError("unsupported", "Amp pushes with its own credentials, not this broker");
+		if (number === null) {
+			await this.c.store.locked(t.threadId, (q) => this.c.store.patch(q, t.threadId, { pull_request_grant: null }));
+			return { status: "done", pullRequestGrant: null };
+		}
+		if (!Number.isSafeInteger(number) || number < 1) throw new ForgeError("invalid", "update_pull_request must be a positive PR number or null to revoke");
+		if (!this.c.git.pullRequestHead) throw new ForgeError("unsupported", "This git host can't authorize an existing pull request");
+		const pr = await this.c.git.pullRequestHead(t.repo, number);
+		assertPushBranch(pr.branch, await this.c.git.defaultBranch(t.repo), pr.branch);
+		const d = await this.c.authz.check(actor, "coding:push", { repo: t.repo, branch: pr.branch });
+		const action = `update-pr:${number}:${pr.branch}`;
+		if (d.requiresApproval && !(await this.c.authz.approved(t.threadId, action))) return { status: "approval_required", approvalId: await this.c.authz.requestApproval(t.threadId, action, { repository: t.repo, number, branch: pr.branch }) };
+		const grant = { repo: t.repo, number, branch: pr.branch, grantedBy: actor.agent ?? actor.ownerId };
+		await this.c.store.locked(t.threadId, async (q, cur) => {
+			if (cur.state === "archived" || cur.repo !== t.repo) throw new ForgeError("conflict", "The thread changed while authorizing its pull request");
+			await this.c.store.patch(q, t.threadId, { pull_request_grant: grant });
+			await this.c.store.appendEvent(q, t.threadId, { kind: "git.pull_request_authorized", data: grant });
+		});
+		await this.c.authz.consumeApproval(t.threadId, action);
+		return { status: "done", pullRequestGrant: grant };
 	}
 
 	/** Sends an uncertain steer again, on the person's word: the old row is closed as superseded and a new operation carries the same text. */

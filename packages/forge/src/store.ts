@@ -38,6 +38,8 @@ export type ThreadRow = {
 	baseSha: string | null;
 	lastPushedSha: string | null;
 	pullRequest: { url: string; number: number } | null;
+	/** Authority for one existing PR head in this exact repository, separate from the generated branch. */
+	pullRequestGrant: { repo: string; number: number; branch: string; grantedBy: string } | null;
 	chatId: string | null;
 	createdBy: string;
 	workspaceRef: any;
@@ -79,6 +81,7 @@ export const toThread = (r: Row): ThreadRow => ({
 	baseSha: r.base_sha,
 	lastPushedSha: r.last_pushed_sha,
 	pullRequest: r.pull_request,
+	pullRequestGrant: r.pull_request_grant ?? null,
 	chatId: r.chat_id,
 	createdBy: r.created_by,
 	workspaceRef: r.workspace_ref,
@@ -217,7 +220,7 @@ export class ForgeStore {
 	async patch(q: Queryable, threadId: string, fields: Record<string, unknown>): Promise<void> {
 		const keys = Object.keys(fields);
 		if (!keys.length) return;
-		const cols = new Set(["workspace_ref", "placement", "orb", "provisioning", "branch", "base_sha", "last_pushed_sha", "pull_request", "consecutive_interrupts", "last_seen_at", "resolved_profile", "cancel_state", "compute_torn_down_at", "gateway_nonce"]);
+		const cols = new Set(["workspace_ref", "placement", "orb", "provisioning", "branch", "base_sha", "last_pushed_sha", "pull_request", "pull_request_grant", "consecutive_interrupts", "last_seen_at", "resolved_profile", "cancel_state", "compute_torn_down_at", "gateway_nonce"]);
 		for (const k of keys) if (!cols.has(k)) throw new Error(`patch: unsupported column ${k}`);
 		await q.query(`update pim_forge.forge_threads set ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")}, updated_at = now() where thread_id = $1`, [threadId, ...keys.map((k) => (fields[k] !== null && typeof fields[k] === "object" ? JSON.stringify(fields[k]) : fields[k]))]);
 	}

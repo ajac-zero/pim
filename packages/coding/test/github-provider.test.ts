@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { GitHubApp, type Fetch } from "../src/git-broker/github-app";
+import { GitHubApp, GitHubAppError, TOKEN_MARGIN_MS, type Fetch } from "../src/git-broker/github-app";
 import { GitHubProvider } from "../src/git-broker/github-provider";
 
 const NOW = Date.parse("2026-01-01T00:00:00Z");
@@ -11,27 +11,66 @@ async function privateKey(): Promise<string> {
 }
 
 type Call = { method: string; path: string; authorization: string; body: unknown };
+type Options = {
+	installation?: (call: Call) => Response;
+	mint?: () => Response;
+	installationId?: string | null;
+	now?: () => number;
+};
 
 /** A GitHub that mints a distinct token for each request, and records every call. */
-function fakeGitHub(pulls: (call: Call) => Response = () => Response.json({ html_url: "https://github.com/acme/demo/pull/7", number: 7 }, { status: 201 })) {
+function fakeGitHub(pulls: (call: Call) => Response = () => Response.json({ html_url: "https://github.com/acme/demo/pull/7", number: 7 }, { status: 201 }), options: Options = {}) {
 	const calls: Call[] = [];
 	let minted = 0;
 	const fetch: Fetch = async (input, init) => {
 		const url = new URL(String(input));
 		const call: Call = { method: init?.method ?? "GET", path: url.pathname + url.search, authorization: new Headers(init?.headers).get("authorization") ?? "", body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined };
 		calls.push(call);
-		if (call.path.endsWith("/access_tokens")) return Response.json({ token: `ghs_${++minted}`, expires_at: new Date(NOW + 60 * 60_000).toISOString() }, { status: 201 });
+		if (call.path.endsWith("/access_tokens")) return options.mint?.() ?? Response.json({ token: `ghs_${++minted}`, expires_at: new Date(NOW + 60 * 60_000).toISOString() }, { status: 201 });
+		if (call.path.endsWith("/installation") || /^\/app\/installations\/[^/]+$/.test(call.path)) return options.installation?.(call) ?? Response.json({ id: 99, permissions: { contents: "write" } });
 		return pulls(call);
 	};
 	return { calls, fetch, tokenRequests: () => calls.filter((call) => call.path.endsWith("/access_tokens")).map((call) => call.body) };
 }
 
-async function setup(pulls?: (call: Call) => Response) {
-	const github = fakeGitHub(pulls);
-	const app = new GitHubApp({ appId: "1", privateKey: await privateKey(), installationId: "99", webhookSecret: null }, { fetch: github.fetch, now: () => NOW });
+async function setup(pulls?: (call: Call) => Response, options: Options = {}) {
+	const github = fakeGitHub(pulls, options);
+	const app = new GitHubApp({ appId: "1", privateKey: await privateKey(), installationId: options.installationId === undefined ? "99" : options.installationId, webhookSecret: null }, { fetch: github.fetch, now: options.now ?? (() => NOW) });
 	const provider = new GitHubProvider(app, { fetch: github.fetch });
 	return { github, app, provider, repo: provider.parseRepoUrl("https://github.com/acme/demo") };
 }
+
+it("validates an existing PR head and updates only its title and body with the separate PR credential", async () => {
+	const { github, provider, repo } = await setup((call) => {
+		if (call.path === "/repos/acme/demo") return Response.json({ default_branch: "trunk" });
+		if (call.path === "/repos/acme/demo/branches/feature%2Flayout") return Response.json({ name: "feature/layout", protected: false });
+		return Response.json({ number: 57, state: "open", merged: false, html_url: "https://github.com/acme/demo/pull/57", head: { ref: "feature/layout", repo: { full_name: "acme/demo" } }, base: { ref: "trunk", repo: { full_name: "acme/demo" } } });
+	});
+	expect(await provider.pullRequestHead(repo, 57)).toEqual({ branch: "feature/layout", base: "trunk", url: "https://github.com/acme/demo/pull/57", number: 57 });
+	await provider.updatePullRequest(repo, 57, { title: "Refreshed", body: "Tested", base: "evil", state: "closed" } as never);
+	const patch = github.calls.find((c) => c.method === "PATCH")!;
+	expect(patch).toMatchObject({ path: "/repos/acme/demo/pulls/57", body: { title: "Refreshed", body: "Tested" } });
+	expect(patch.authorization).toBe(github.calls.find((c) => c.path === "/repos/acme/demo/pulls/57")!.authorization);
+	expect(github.tokenRequests()).toContainEqual({ repositories: ["demo"], permissions: { pull_requests: "write" } });
+});
+
+it.each(["fork", "closed", "merged", "default", "main", "protected", "unknown-protection", "missing-branch", "injected-ref", "redirect"])("refuses unsafe existing PR heads: %s", async (kind) => {
+	const branch = kind === "default" ? "trunk" : kind === "main" ? "main" : kind === "injected-ref" ? "layout\nrefs/heads/other" : "layout";
+	const { provider, repo } = await setup((call) => {
+		if (call.path === "/repos/acme/demo") return Response.json({ default_branch: "trunk" });
+		if (call.path.includes("/branches/")) return kind === "missing-branch" ? new Response(null, { status: 404 }) : Response.json({ name: branch, protected: kind === "unknown-protection" ? undefined : kind === "protected" });
+		if (kind === "redirect") return new Response(null, { status: 302, headers: { location: "https://evil.invalid" } });
+		return Response.json({ number: 57, state: kind === "closed" ? "closed" : "open", merged: kind === "merged", html_url: "https://github.com/acme/demo/pull/57", head: { ref: branch, repo: { full_name: kind === "fork" ? "other/demo" : "acme/demo" } }, base: { ref: "trunk", repo: { full_name: "acme/demo" } } });
+	});
+	await expect(provider.pullRequestHead(repo, 57)).rejects.toThrow();
+});
+
+it.each(["ahead", "identical", "behind", "diverged"])("checks fast-forward ancestry in the correct direction (%s)", async (status) => {
+	const { github, provider, repo } = await setup(() => Response.json({ status }));
+	expect(await provider.isAncestor(repo, "a".repeat(40), "b".repeat(40))).toBe(status === "ahead" || status === "identical");
+	expect(github.calls.at(-1)!.path).toBe(`/repos/acme/demo/compare/${"a".repeat(40)}...${"b".repeat(40)}`);
+	expect(github.tokenRequests()).toEqual([{ repositories: ["demo"], permissions: { contents: "read" } }]);
+});
 
 it("asks for the least each kind of token needs, and keeps the three apart", async () => {
 	const { github, app, repo } = await setup();
@@ -49,6 +88,132 @@ it("asks for the least each kind of token needs, and keeps the three apart", asy
 	expect(await app.installationToken(repo, "write")).toBe(write);
 	expect(await app.installationToken(repo, "read")).toBe(read);
 	expect(github.tokenRequests()).toHaveLength(3);
+});
+
+it.each(["99", null])("requests workflow writes only for pushes, using installation grants (configured ID %s)", async (installationId) => {
+	const { github, app, repo } = await setup(undefined, {
+		installationId,
+		installation: () => Response.json({ id: 99, permissions: { contents: "write", workflows: "write", actions: "write", issues: "write" } }),
+	});
+	await app.installationToken(repo, "read");
+	await app.installationToken(repo, "pull_request");
+	const write = await app.installationToken(repo, "write");
+	expect(await app.installationToken(repo, "write")).toBe(write);
+	expect(github.tokenRequests()).toEqual([
+		{ repositories: ["demo"], permissions: { contents: "read" } },
+		{ repositories: ["demo"], permissions: { pull_requests: "write" } },
+		{ repositories: ["demo"], permissions: { contents: "write", workflows: "write" } },
+	]);
+	const lookups = github.calls.filter((call) => call.path === "/app/installations/99");
+	expect(lookups).toHaveLength(2);
+	expect(lookups.every((call) => call.method === "GET" && call.authorization.startsWith("Bearer ey"))).toBe(true);
+	if (installationId !== null) expect(github.calls.some((call) => call.path.endsWith("/installation"))).toBe(false);
+});
+
+it.each([undefined, "read"])("keeps ordinary pushes contents-only without a workflows write grant (%s)", async (workflows) => {
+	const { github, app, repo } = await setup(undefined, { installation: () => Response.json({ permissions: { contents: "write", actions: "write", workflows } }) });
+	await app.installationToken(repo, "write");
+	expect(github.tokenRequests()).toEqual([{ repositories: ["demo"], permissions: { contents: "write" } }]);
+});
+
+it("refreshes grants before cached writes and replaces tokens on grant, removal and installation changes", async () => {
+	let workflows = false;
+	let id = 99;
+	const { github, app, repo } = await setup(undefined, {
+		installationId: null,
+		installation: () => Response.json({ id, permissions: { contents: "write", ...(workflows ? { workflows: "write" } : {}) } }),
+	});
+	const ordinary = await app.installationToken(repo, "write");
+	workflows = true;
+	const elevated = await app.installationToken(repo, "write");
+	expect(elevated).not.toBe(ordinary);
+	expect(await app.installationToken(repo, "write")).toBe(elevated);
+	workflows = false;
+	const downgraded = await app.installationToken(repo, "write");
+	expect(downgraded).not.toBe(ordinary);
+	id = 100;
+	expect(await app.installationToken(repo, "write")).not.toBe(downgraded);
+	expect(github.tokenRequests()).toEqual([
+		{ repositories: ["demo"], permissions: { contents: "write" } },
+		{ repositories: ["demo"], permissions: { contents: "write", workflows: "write" } },
+		{ repositories: ["demo"], permissions: { contents: "write" } },
+		{ repositories: ["demo"], permissions: { contents: "write" } },
+	]);
+	expect(github.calls.at(-1)?.path).toBe("/app/installations/100/access_tokens");
+});
+
+it("refreshes configured installation grants even with a cached contents-only token", async () => {
+	let workflows = false;
+	const { github, app, repo } = await setup(undefined, { installation: () => Response.json({ permissions: workflows ? { workflows: "write" } : {} }) });
+	const ordinary = await app.installationToken(repo, "write");
+	workflows = true;
+	expect(await app.installationToken(repo, "write")).not.toBe(ordinary);
+	expect(github.tokenRequests().at(-1)).toEqual({ repositories: ["demo"], permissions: { contents: "write", workflows: "write" } });
+});
+
+it.each(["read", "write", "pull_request"] as const)("reuses %s tokens only until the expiry margin", async (access) => {
+	let now = NOW;
+	const { github, app, repo } = await setup(undefined, { now: () => now });
+	const first = await app.installationToken(repo, access);
+	now = first.expiresAt - TOKEN_MARGIN_MS - 1;
+	expect(await app.installationToken(repo, access)).toBe(first);
+	now++;
+	expect(await app.installationToken(repo, access)).not.toBe(first);
+	expect(github.tokenRequests()).toHaveLength(2);
+});
+
+it.each([401, 403, 404, 422, 500])("does not downgrade or reuse an old token after a denied elevated mint (HTTP %s)", async (status) => {
+	let workflows = false;
+	const { github, app, repo } = await setup(undefined, {
+		installation: () => Response.json({ permissions: workflows ? { workflows: "write" } : {} }),
+		mint: () => workflows ? new Response("ghs_secret_must_not_escape", { status }) : Response.json({ token: "ghs_old_secret", expires_at: new Date(NOW + 60 * 60_000).toISOString() }),
+	});
+	await app.installationToken(repo, "write");
+	workflows = true;
+	const error = await app.installationToken(repo, "write").catch((error: unknown) => error);
+	expect(error).toBeInstanceOf(GitHubAppError);
+	expect(error).toMatchObject({ status });
+	expect(String(error)).not.toContain("ghs_");
+	expect(github.tokenRequests()).toHaveLength(2);
+	expect(github.tokenRequests().at(-1)).toEqual({ repositories: ["demo"], permissions: { contents: "write", workflows: "write" } });
+});
+
+it.each(["http", "network", "json", "permissions"])("fails closed when grant lookup fails (%s), even with a cached token", async (failure) => {
+	let fail = false;
+	const { github, app, repo } = await setup(undefined, {
+		installation: () => {
+			if (!fail) return Response.json({ permissions: { workflows: "write" } });
+			if (failure === "http") return new Response("ghs_secret", { status: 403 });
+			if (failure === "network") throw new Error("ghs_secret");
+			if (failure === "json") return new Response("ghs_secret");
+			return Response.json({ permissions: null, token: "ghs_secret" });
+		},
+	});
+	await app.installationToken(repo, "write");
+	fail = true;
+	const error = await app.installationToken(repo, "write").catch((error: unknown) => error);
+	expect(error).toBeInstanceOf(GitHubAppError);
+	expect(String(error)).not.toContain("ghs_");
+	expect(github.tokenRequests()).toHaveLength(1);
+	fail = false;
+	await app.installationToken(repo, "write");
+});
+
+it.each(["json", "shape", "expiry", "network"])("sanitizes a failed token answer and does not cache it (%s)", async (failure) => {
+	const { github, app, repo } = await setup(undefined, {
+		mint: () => {
+			if (failure === "network") throw new Error("ghs_secret");
+			if (failure === "json") return new Response('{"token":"ghs_secret"');
+			if (failure === "shape") return Response.json(null);
+			return Response.json({ token: "ghs_secret", expires_at: "bad" });
+		},
+	});
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const error = await app.installationToken(repo, "write").catch((error: unknown) => error);
+		expect(error).toBeInstanceOf(GitHubAppError);
+		expect(String(error)).not.toContain("ghs_");
+	}
+	expect(github.tokenRequests()).toHaveLength(2);
 });
 
 it("opens a pull request with a pull-request token, not the push token", async () => {

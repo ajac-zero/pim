@@ -1,0 +1,45 @@
+# The OpenShell gateway of the coding profile (compose.yaml, service openshell-gateway): Docker compute driver, mutual TLS, no unauthenticated callers.
+# The files under /var/lib/pim-openshell are made by the openshell-pki service; the gateway authorizes only clients holding a certificate from that CA (or a sandbox's own token); the TLS handshake accepts a client with none and its calls are refused.
+# Reference: https://github.com/ai-openshell/openshell/blob/v0.1.10/docs/how-it-works/gateways/configuration.mdx
+
+[openshell]
+version = 2
+
+[openshell.gateway]
+# Pim's roles reach it as openshell-gateway:8080 on the stack's internal network; compose publishes 8080 on the host's loopback for the sandboxes' supervisors, which run in the host's network namespace.
+bind_address        = "0.0.0.0:8080"
+health_bind_address = "0.0.0.0:8081"
+log_level           = "info"
+compute_driver      = "docker"
+guest_tls_ca        = "/var/lib/pim-openshell/tls/ca.crt"
+
+[openshell.gateway.tls]
+cert_path      = "/var/lib/pim-openshell/tls/server/tls.crt"
+key_path       = "/var/lib/pim-openshell/tls/server/tls.key"
+client_ca_path = "/var/lib/pim-openshell/tls/ca.crt"
+
+[openshell.gateway.mtls_auth]
+enabled = true
+
+[openshell.gateway.gateway_jwt]
+signing_key_path = "/var/lib/pim-openshell/tls/jwt/signing.pem"
+public_key_path  = "/var/lib/pim-openshell/tls/jwt/public.pem"
+kid_path         = "/var/lib/pim-openshell/tls/jwt/kid"
+gateway_id       = "pim"
+
+[openshell.drivers.docker]
+socket_path           = "/var/run/docker.sock"
+# Built by the workspace-image service from workspace-agentd/Dockerfile (target compose).
+default_image         = "pim-workspace:local"
+image_pull_policy     = "if_not_present"
+# The runtime that confines the workload and the supervisor that mediates its network, pinned to the gateway's own release.
+sandbox_runtime_image = "quay.io/ai-openshell/sandbox:0.1.10@sha256:32464032861d3efa30259099a6a9c5541f6b3a5b6bef4eb273d70a7e5d7e994d"
+supervisor_image      = "quay.io/ai-openshell/supervisor:0.1.10@sha256:3bfb2f5a145a9e93495870682bf5fda242df76e0f3017a9279355e7606fbf3f2"
+sandbox_label         = "pim"
+# The most processes a sandbox may have; every sandbox gets it (the driver has no per-sandbox value).
+sandbox_pids_limit    = 1024
+# OpenShell's own default for the Docker driver (the supervisor's profile needs it): the container is still run without capabilities, with no-new-privileges, Docker's default seccomp profile and no network.
+app_armor_profile     = "Unconfined"
+# Caller-supplied driver config (mounts, bind mounts, volumes) stays off: Pim's roles cannot add a mount to a sandbox.
+allow_driver_config   = false
+enable_bind_mounts    = false

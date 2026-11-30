@@ -14,11 +14,12 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@ai-openshell/sdk": "0.1.10",
     "@earendil-works/chord": "1.5.2",
     "@earendil-works/pi-ai": "1.5.2",
     "@earendil-works/pi-durable": "1.5.2",
-    "typebox": "1.3.27",
-    "@pim/shared": "workspace:*"
+    "@pim/shared": "workspace:*",
+    "typebox": "1.3.27"
   },
   "devDependencies": {
     "@types/node": "^24.19.1",

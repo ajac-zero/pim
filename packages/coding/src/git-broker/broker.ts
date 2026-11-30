@@ -106,7 +106,7 @@ export function checkBranch(branch: string, defaultBranch: string | null = null)
 	checkBranchName(branch);
 	const lower = branch.toLowerCase();
 	if ((PROTECTED_BRANCHES as readonly string[]).includes(lower) || (defaultBranch !== null && lower === defaultBranch.toLowerCase())) {
-		throw new GitBrokerError(403, `${branch} is never pushed to: push your own branch and open a pull request; a person merges it`);
+		throw new GitBrokerError(403, `${branch} is never pushed to: push your own branch and open a pull request; merge on the git host only with user authorization, subject to applicable approvals and repository branch protection`);
 	}
 	if (lower.startsWith(STAGING_NAMESPACE)) throw new GitBrokerError(403, `Branches under ${STAGING_NAMESPACE} are Pim's own and are never pushed to`);
 	return branch;

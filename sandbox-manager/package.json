@@ -1,11 +1,7 @@
 {
-  "name": "pim-sandbox-manager",
+  "name": "pim-hostopsd",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22" },
-  "scripts": {
-    "start": "node src/main.js",
-    "start:proxy": "node src/proxy-main.js",
-    "test": "node --test"
-  }
+  "scripts": { "test": "node --test hostopsd/test" }
 }

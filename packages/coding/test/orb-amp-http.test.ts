@@ -25,7 +25,7 @@ const fixtureText = (name: string) => raw[`./support/amp-internal/${name}.json`]
 const fx = (name: string) => JSON.parse(fixtureText(name)) as Record<string, any>;
 const reply = (name: string, status = 200, headers = {}) => new Response(fixtureText(name), { status, headers: { "content-type": "application/json", ...headers } });
 const json = (body: unknown, status = 200, headers = {}) => Response.json(body, { status, headers });
-const start = { project: "https://github.com/acme/demo.git", prompt: "Fix it", mode: null, title: null, idempotencyKey: "one" };
+const start = { project: "https://github.com/acme/demo.git", prompt: "Fix it", mode: "openai/gpt-6.1-sol", title: null, idempotencyKey: "one" };
 const TOKEN = "sgamp_saved";
 const routes: Record<string, string> = { resolveProjectByRepositoryURLs: "resolve-project", createRemoteExecutorThread: "create-thread", getThreadTail: "tail-working", sendMessageToThread: "send-message", archiveThread: "archive" };
 const methodOf = (init?: RequestInit) => JSON.parse(init?.body as string).method as string;
@@ -34,6 +34,7 @@ function fixture(options: Partial<AmpHttpOptions> = {}) {
 	let created = 0;
 	const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
 		const method = methodOf(init);
+		if (method === "listAgentModes") return json({ ok: true, result: [{ key: "openai/gpt-6.1-sol", pickerModel: { startsNewThreads: true } }] });
 		if (method !== "createRemoteExecutorThread") return reply(routes[method]!);
 		// The first thread is the recorded one; later ones get their own id, as Amp would give.
 		const id = ++created === 1 ? "T-abc-1" : `T-abc-${created}`;
@@ -98,7 +99,7 @@ describe("AmpHttpOrbClient contract", () => {
 
 	it("resolves the project, then creates the thread with exactly the documented request", async () => {
 		const { client, fetcher, store } = fixture();
-		const thread = await client.start({ ...start, mode: "high", title: "ignored" });
+		const thread = await client.start({ ...start, mode: " openai/gpt-6.1-sol ", title: "ignored" });
 		expect(thread).toEqual({ threadId: "T-abc-1", url: "https://ampcode.com/threads/T-abc-1" });
 		expect(fetcher).toHaveBeenCalledTimes(2);
 		const [[url1, init1], [url2, init2]] = fetcher.mock.calls as [[string, RequestInit], [string, RequestInit]];
@@ -113,18 +114,61 @@ describe("AmpHttpOrbClient contract", () => {
 		expect(JSON.parse(init1.body as string)).toEqual({ method: "resolveProjectByRepositoryURLs", params: { repositoryURLs: ["https://github.com/acme/demo"] } });
 		expect(JSON.parse(init2.body as string)).toEqual({
 			method: "createRemoteExecutorThread",
-			params: { agentMode: "high", content: [{ type: "text", text: "Fix it" }], features: [], userState: { currentlyVisibleFiles: [], timeZone: "UTC" }, projectID: "P-1234", executeMode: true, threadMeta: { visibility: "private", sharedGroupIDs: [] } },
+			params: { agentMode: "openai/gpt-6.1-sol", content: [{ type: "text", text: "Fix it" }], features: [], userState: { currentlyVisibleFiles: [], timeZone: "UTC" }, projectID: "P-1234", executeMode: true, threadMeta: { visibility: "private", sharedGroupIDs: [] } },
 		});
 		expect(await store.get("amp:start:one")).toEqual({ thread });
 		expect(await store.get("amp:project:https://github.com/acme/demo")).toBe("P-1234");
 	});
 
-	it("defaults the agent mode to medium and caches the project in memory and the store", async () => {
+	it.each([undefined, null, "", "   ", " xhigh "])("sends reasoningEffort only for a non-empty effort (%j)", async (effort) => {
+		const { client, fetcher } = fixture();
+		await client.start({ ...start, effort });
+		const params = bodies(fetcher).find((b) => b.method === "createRemoteExecutorThread").params;
+		expect(params.agentMode).toBe("openai/gpt-6.1-sol");
+		if (effort?.trim()) expect(params.reasoningEffort).toBe("xhigh");
+		else expect(params).not.toHaveProperty("reasoningEffort");
+		expect(bodies(fetcher).some((b) => b.method === "listAgentModes")).toBe(false);
+	});
+
+	it.each([null, "", "  "])("resolves Amp's new-thread default for mode %j, ahead of the first entry", async (mode) => {
+		const { client, fetcher } = fixture();
+		fetcher.mockImplementation(async (_url, init) => methodOf(init) === "listAgentModes"
+			? json({ ok: true, result: [{ key: "first-model" }, { key: "openai/gpt-6.1-sol", pickerModel: { startsNewThreads: true } }] })
+			: reply(routes[methodOf(init)]!));
+		await client.start({ ...start, mode });
+		expect(bodies(fetcher)).toEqual([
+			{ method: "resolveProjectByRepositoryURLs", params: { repositoryURLs: ["https://github.com/acme/demo"] } },
+			{ method: "listAgentModes", params: { client: "model-picker" } },
+			{ method: "createRemoteExecutorThread", params: expect.objectContaining({ agentMode: "openai/gpt-6.1-sol" }) },
+		]);
+	});
+
+	it("falls back to the first non-empty model key when none starts new threads", async () => {
+		const { client, fetcher } = fixture();
+		fetcher.mockImplementation(async (_url, init) => methodOf(init) === "listAgentModes"
+			? json({ ok: true, result: [{ key: " " }, {}, { key: "custom-agent" }, { key: "other-model" }] })
+			: reply(routes[methodOf(init)]!));
+		await client.start({ ...start, mode: null });
+		expect(bodies(fetcher).at(-1).params.agentMode).toBe("custom-agent");
+	});
+
+	it.each([{ modes: [] }, { modes: [{ key: " " }, { pickerModel: { startsNewThreads: true } }] }])("rejects an empty model list before reserving a start ($modes)", async ({ modes }) => {
 		const { client, fetcher, store } = fixture();
-		await client.start({ ...start, mode: "smart" });
+		fetcher.mockImplementation(async (_url, init) => methodOf(init) === "listAgentModes"
+			? json({ ok: true, result: modes })
+			: reply(routes[methodOf(init)]!));
+		await expect(client.start({ ...start, mode: null })).rejects.toMatchObject({ code: "orb_request", message: expect.stringContaining("Amp returned no model") });
+		expect(store.values.has("amp:start:one")).toBe(false);
+		expect(bodies(fetcher).some((b) => b.method === "createRemoteExecutorThread")).toBe(false);
+		await expect(client.start(start)).resolves.toMatchObject({ threadId: "T-abc-1" });
+	});
+
+	it("accepts agent keys and caches the project in memory and the store", async () => {
+		const { client, fetcher, store } = fixture();
+		await client.start({ ...start, mode: "custom-agent" });
 		await client.start({ ...start, idempotencyKey: "two" });
 		expect(bodies(fetcher).map((b) => b.method)).toEqual(["resolveProjectByRepositoryURLs", "createRemoteExecutorThread", "createRemoteExecutorThread"]);
-		expect(bodies(fetcher)[1].params.agentMode).toBe("medium");
+		expect(bodies(fetcher)[1].params.agentMode).toBe("custom-agent");
 		// A new client (as after a DO restart) reads the stored project.
 		const restarted = new AmpHttpOrbClient({ ...client.options });
 		await restarted.start({ ...start, idempotencyKey: "three" });

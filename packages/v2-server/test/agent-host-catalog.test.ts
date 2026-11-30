@@ -67,6 +67,36 @@ describe("the agent host's model catalog", () => {
 		expect(JSON.stringify(result(bodies[1]).content)).not.toContain("Error:");
 	});
 
+	it("sends no `thinking` parameter to a non-Claude model behind an Anthropic-messages endpoint, which refuses it, and still does to Claude and to a model the person says reasons", async () => {
+		const bodies: any[] = [];
+		const real = globalThis.fetch;
+		globalThis.fetch = (async (_url: unknown, init?: RequestInit) => (bodies.push(JSON.parse(String(init?.body))), new Response("{}", { status: 500 }))) as typeof fetch;
+		try {
+			// gpt-6.1-sol is in pi-ai's OpenAI catalog as a reasoning model: that is what made the first request fail with "Unknown parameter: 'thinking'".
+			const gateway = compatibleProvider("ai-gateway", "AI Gateway", "http://127.0.0.1:1/anthropic", [{ id: "claude-sonnet-5-5" }, { id: "gpt-6.1-sol" }, { id: "gemini-4-carbon" }, { id: "told-to-think", reasoning: true }], () => "k", "anthropic-messages");
+			const context = { messages: [{ role: "user", content: "go", timestamp: 1 }] };
+			const ids = ["claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-carbon", "told-to-think"];
+			// Both what a chat asks for (a low effort) and what a turn that asks for none sends.
+			for (const options of [{ reasoning: "low" }, {}]) {
+				for (const id of ids) {
+					const model = gateway.getModels().find((m: any) => m.id === id) as any;
+					await (gateway as any).streamSimple(model, context, { apiKey: "k", maxRetries: 0, ...options }).result();
+				}
+			}
+		} finally {
+			globalThis.fetch = real;
+		}
+		expect(bodies.map((b) => b.model)).toEqual([...["claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-carbon", "told-to-think"], ...["claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-carbon", "told-to-think"]]);
+		const thinking = (at: number) => bodies[at].thinking;
+		expect(thinking(0)).toBeDefined();
+		expect(thinking(1)).toBeUndefined();
+		expect(thinking(2)).toBeUndefined();
+		expect(thinking(3)).toBeDefined();
+		// With no effort asked for, Claude is told so explicitly and a model that does not take the parameter is told nothing.
+		expect(thinking(5)).toBeUndefined();
+		expect(thinking(6)).toBeUndefined();
+	});
+
 	it("sends a gateway's non-Claude model tool schemas Vertex takes, and Claude's as the tool gave them", async () => {
 		const bodies: any[] = [];
 		const real = globalThis.fetch;

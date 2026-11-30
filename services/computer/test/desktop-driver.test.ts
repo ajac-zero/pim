@@ -100,9 +100,28 @@ describe.skipIf(!available && process.env.PIM_REQUIRE_DESKTOP !== "1")("Pim's de
 	let url: string;
 	const thread = "desktop-test";
 	const text = (result: { content: readonly unknown[] }) => (result.content as { type: string; text?: string }[]).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+	const readLogs = async () => {
+		const parts = [`displayd: ${displaydLogs.trim().slice(-1500) || "(empty)"}`];
+		const contexts = await fs.readdir(path.join(dir, "displays")).catch(() => [] as string[]);
+		for (const ctx of contexts) {
+			const ctxDir = path.join(dir, "displays", ctx);
+			const files = (await fs.readdir(ctxDir).catch(() => [] as string[])).filter((f) => f.endsWith(".log")).sort();
+			for (const file of files) {
+				const content = (await fs.readFile(path.join(ctxDir, file), "utf8").catch(() => "")).trim();
+				if (content) parts.push(`${ctx}/${file}: ${content.slice(-800)}`);
+			}
+		}
+		return parts.join("\n");
+	};
 	const call = async (tool: string, args: Record<string, unknown> = {}) => {
-		const result = await client.call(thread, tool, args);
-		return { ...result, text: text(result) };
+		try {
+			const result = await client.call(thread, tool, args);
+			return { ...result, text: text(result) };
+		} catch (error) {
+			const logs = await readLogs();
+			const message = error instanceof Error ? error.message : String(error);
+			throw new Error(`${message}\n--- display diagnostics ---\n${logs}`, { cause: error });
+		}
 	};
 	const until = async <T>(read: () => Promise<T>, ok: (value: T) => boolean): Promise<T> => {
 		const deadline = Date.now() + 30_000;
@@ -114,17 +133,7 @@ describe.skipIf(!available && process.env.PIM_REQUIRE_DESKTOP !== "1")("Pim's de
 	};
 
 	const dumpLogs = async () => {
-		const parts = [`--- displayd stdout/stderr ---\n${displaydLogs.trim() || "(empty)"}`];
-		const contexts = await fs.readdir(path.join(dir, "displays")).catch(() => [] as string[]);
-		for (const ctx of contexts) {
-			const ctxDir = path.join(dir, "displays", ctx);
-			const files = (await fs.readdir(ctxDir).catch(() => [] as string[])).filter((f) => f.endsWith(".log")).sort();
-			for (const file of files) {
-				const content = (await fs.readFile(path.join(ctxDir, file), "utf8").catch(() => "")).trim();
-				parts.push(`--- ${ctx}/${file} ---\n${content || "(empty)"}`);
-			}
-		}
-		console.error(parts.join("\n"));
+		console.error(await readLogs());
 	};
 
 	beforeAll(async () => {

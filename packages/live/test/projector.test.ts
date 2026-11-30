@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { type OutboxSource, tableOutboxSource } from "../src/projections/outbox-source.ts";
 import { Projector } from "../src/projections/projector.ts";
+import type { Pulse } from "../src/server/pulse.ts";
 import { sidebarPage, transcriptPage } from "../src/projections/snapshots.ts";
 import { withOwner } from "../src/owner-tx.ts";
 import { type Database, POSTGRES, startPostgres, describeWith } from "./support/infra.ts";
@@ -155,6 +156,116 @@ live("projections over PostgreSQL", () => {
 		expect(await views()).toEqual(before);
 		expect((await db.admin.query("SELECT * FROM pim_runtime.runtime_outbox ORDER BY partition_id, commit_seq")).rows).toEqual(outboxRows);
 		expect((await db.admin.query("SELECT what FROM pim_runtime.effects_ledger ORDER BY id")).rows.map((row) => row.what)).toEqual(["model call billed once", "tool ran once"]);
+	});
+
+	it("rebuilds without deadlocking when another projector drains the same owner concurrently", async () => {
+		await history();
+		const a = new Projector(db.pool);
+		const b = new Projector(db.pool);
+		await a.drainAll();
+		const expected = await views();
+		let draining = true;
+		const drainer = (async () => {
+			while (draining) await b.drainAll();
+		})();
+		try {
+			for (let round = 0; round < 10; round++) {
+				await a.rebuild(ADA);
+			}
+		} finally {
+			draining = false;
+			await drainer;
+		}
+		await a.drainAll();
+		expect(await views()).toEqual(expected);
+	});
+
+	it("stops a stale drain batch when a rebuild resets the watermark mid-batch from mark 0 or a non-zero mark", async () => {
+		const deferred = () => {
+			let resolve!: () => void;
+			const promise = new Promise<void>((r) => (resolve = r));
+			return { promise, resolve };
+		};
+		const pauseOn = (cursorSuffix: string, reached: ReturnType<typeof deferred>, gate: ReturnType<typeof deferred>): Pulse => ({
+			async publish(_topic, hint) {
+				if (hint.cursor.endsWith(cursorSuffix)) {
+					reached.resolve();
+					await gate.promise;
+				}
+			},
+			subscribe: () => () => {},
+			async publishRevocation() {},
+			onRevocation: () => () => {},
+			async publishNotice() {},
+			subscribeNotices: () => () => {},
+			async publishSay() {},
+			onSay: () => () => {},
+			async close() {},
+		});
+
+		// Case 1: batch starts at mark 0, applies commit 1, then rebuild clears projections before commit 2 runs.
+		await outbox.entry(P1, ADA, C1, user(1, "c1"));
+		await outbox.entry(P1, ADA, C1, user(2, "c2"));
+		await outbox.entry(P1, ADA, C1, user(3, "c3"));
+		const hit1 = deferred();
+		const resume2 = deferred();
+		const staleFromZero = new Projector(db.pool, { pulse: pauseOn(":1", hit1, resume2) });
+		const drainingZero = staleFromZero.drain(ADA, P1);
+		await hit1.promise;
+		// Interleave rebuild's delete phase (holding rebuild's own drain paused before applying commit 1).
+		const holdRebuildSource = tableOutboxSource(db.pool);
+		const rebuildReadyToDrain = deferred();
+		const allowRebuildDrain = deferred();
+		const rebuilderZero = new Projector(db.pool, {
+			source: {
+				...holdRebuildSource,
+				partitionsOf: async (owner, version) => {
+					rebuildReadyToDrain.resolve();
+					await allowRebuildDrain.promise;
+					return holdRebuildSource.partitionsOf(owner, version);
+				},
+			},
+		});
+		const rebuildingZero = rebuilderZero.rebuild(ADA);
+		await rebuildReadyToDrain.promise;
+		// Watermark is now cleared (0); resuming stale commit 2 must detect the reset and stop instead of applying commit 2 ahead of commit 1.
+		resume2.resolve();
+		expect(await drainingZero).toBe(1);
+		expect((await db.admin.query("SELECT commit_seq FROM pim_projection.projection_applied WHERE owner_id = $1 ORDER BY commit_seq", [ADA])).rows).toEqual([]);
+		expect((await db.admin.query("SELECT projected_seq FROM pim_projection.projection_watermarks WHERE owner_id = $1", [ADA])).rows).toEqual([]);
+		allowRebuildDrain.resolve();
+		expect(await rebuildingZero).toBe(3);
+		expect((await transcriptPage(db.pool, ADA, C1)).messages.map((m) => m.id)).toEqual(["1", "2", "3"]);
+
+		// Case 2: batch starts at non-zero mark (2), applies commits 3 and 4, then rebuild resets and drains only through 2 before stale commit 5 resumes.
+		await reset(db.admin);
+		outbox.reset();
+		for (let i = 1; i <= 5; i++) await outbox.entry(P1, ADA, C1, user(i, `m${i}`));
+		// Project only commits 1..2 initially.
+		const table = tableOutboxSource(db.pool);
+		const seedTwo = new Projector(db.pool, {
+			source: { ...table, commitsAfter: async (owner, partition, version, after, limit) => (await table.commitsAfter(owner, partition, version, after, limit)).filter((c) => Number(c.commitSeq) <= 2) },
+		});
+		expect(await seedTwo.drain(ADA, P1)).toBe(2);
+		const hit4 = deferred();
+		const resume5 = deferred();
+		const staleFromTwo = new Projector(db.pool, { pulse: pauseOn(":4", hit4, resume5) });
+		const drainingFromTwo = staleFromTwo.drain(ADA, P1);
+		await hit4.promise;
+		// Rebuild resets to 0 and pauses after re-applying commits 1..2 (watermark back at 2 == initial batch mark, but behind expected predecessor 4).
+		const rebuildAt2 = deferred();
+		const allowRebuildRest = deferred();
+		const rebuilderTwo = new Projector(db.pool, { pulse: pauseOn(":2", rebuildAt2, allowRebuildRest) });
+		const rebuildingTwo = rebuilderTwo.rebuild(ADA);
+		await rebuildAt2.promise;
+		// Resuming stale commit 5 must see current watermark 2 < expected predecessor 4 and stop without jumping the watermark to 5 or skipping 3..4.
+		resume5.resolve();
+		expect(await drainingFromTwo).toBe(2);
+		expect((await db.admin.query("SELECT commit_seq::int FROM pim_projection.projection_applied WHERE owner_id = $1 ORDER BY commit_seq", [ADA])).rows.map((r) => r.commit_seq)).toEqual([1, 2]);
+		expect((await db.admin.query("SELECT projected_seq::int FROM pim_projection.projection_watermarks WHERE owner_id = $1", [ADA])).rows[0]?.projected_seq).toBe(2);
+		allowRebuildRest.resolve();
+		expect(await rebuildingTwo).toBe(5);
+		expect((await transcriptPage(db.pool, ADA, C1)).messages.map((m) => m.id)).toEqual(["1", "2", "3", "4", "5"]);
 	});
 
 	it("waits at a gap in a partition's commits instead of skipping it", async () => {

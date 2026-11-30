@@ -1,8 +1,10 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import { describe, expect, it } from "vitest";
+import { startEmbeddedPostgres } from "../src/pg/embedded.ts";
 import { MigrationChecksumError, loadAllMigrations, loadMigrations, migrate } from "../src/pg/migrate.ts";
 import { usePostgres } from "./support/pg.ts";
 
@@ -64,5 +66,39 @@ describe("role grants", () => {
 		// The owner helper from the foundation is callable by every process role and null when unset.
 		expect((await as("pim_gate", "SELECT public.pim_current_owner_id() AS o")).rows[0].o).toBeNull();
 		await pool.end();
+	});
+});
+
+describe("embedded PostgreSQL loopback binding", () => {
+	it("binds 127.0.0.1 with no Unix socket and retries onto a free port if the first candidate is occupied", async () => {
+		const blocker = createServer();
+		await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+		const taken = (blocker.address() as { port: number }).port;
+		const free = await new Promise<number>((resolve, reject) => {
+			const probe = createServer();
+			probe.listen(0, "127.0.0.1", () => {
+				const { port } = probe.address() as { port: number };
+				probe.close(() => resolve(port));
+			});
+			probe.on("error", reject);
+		});
+		const picks = [taken, free];
+		let server: Awaited<ReturnType<typeof startEmbeddedPostgres>> | undefined;
+		try {
+			server = await startEmbeddedPostgres({ pickPort: async () => picks.shift() ?? free });
+			expect(server.port).toBe(free);
+			const client = new pg.Client({ connectionString: server.url() });
+			await client.connect();
+			try {
+				expect((await client.query("SHOW listen_addresses")).rows[0].listen_addresses).toBe("127.0.0.1");
+				expect((await client.query("SHOW unix_socket_directories")).rows[0].unix_socket_directories).toBe("");
+				expect((await client.query("SELECT 1 AS ok")).rows[0].ok).toBe(1);
+			} finally {
+				await client.end();
+			}
+		} finally {
+			await server?.stop();
+			await new Promise<void>((resolve) => blocker.close(() => resolve()));
+		}
 	});
 });

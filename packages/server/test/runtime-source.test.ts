@@ -16,16 +16,30 @@ describe("Live's projector over the runtime's own tables", () => {
 	let stack: Stack;
 	let rig: Rig;
 	let projector: Projector;
-	let loop: ReturnType<typeof setInterval>;
+	let stopLoop: (() => Promise<void>) | undefined;
 
 	beforeAll(async () => {
 		stack = await createStack();
 		rig = await createTurnRig(stack);
 		projector = new Projector(stack.live, { source: runtimeOutboxSource(stack.live) });
-		loop = setInterval(() => void projector.drainAll().catch(() => {}), 40);
+		let running = true;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let inflight: Promise<void> = Promise.resolve();
+		const tick = () => {
+			if (!running) return;
+			inflight = projector.drainAll().then(() => undefined, () => undefined).finally(() => {
+				if (running) timer = setTimeout(tick, 40);
+			});
+		};
+		tick();
+		stopLoop = async () => {
+			running = false;
+			if (timer) clearTimeout(timer);
+			await inflight;
+		};
 	});
 	afterAll(async () => {
-		clearInterval(loop);
+		await stopLoop?.();
 		await rig?.runner.stop();
 		await stack?.drop();
 	});

@@ -1,4 +1,5 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import S3rver from "s3rver";
@@ -14,21 +15,34 @@ import type { Server } from "node:http";
 const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Array.from({ length: 100 }, (_, i) => i)]);
 const mp4 = new Uint8Array(1000).map((_, i) => i % 251);
 
+function freePort(): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const probe = createServer();
+		probe.listen(0, "127.0.0.1", () => {
+			const { port } = probe.address() as { port: number };
+			probe.close(() => resolve(port));
+		});
+		probe.on("error", reject);
+	});
+}
+
 let f: Awaited<ReturnType<typeof fixture>>;
 let u: Awaited<ReturnType<typeof member>>;
 let s3: S3rver;
+let s3Dir: string;
 let s3Store: S3ObjectStore;
 beforeAll(async () => {
 	f = await fixture();
 	u = await member(f.app, f.admin.principal, "mia");
-	const dir = mkdtempSync(join(tmpdir(), "pim-s3-"));
-	const port = 41000 + Math.floor(Math.random() * 5000);
-	s3 = new S3rver({ port, address: "127.0.0.1", silent: true, directory: dir, configureBuckets: [{ name: "pim", configs: [] }] });
+	s3Dir = mkdtempSync(join(tmpdir(), "pim-s3-"));
+	const port = await freePort();
+	s3 = new S3rver({ port, address: "127.0.0.1", silent: true, directory: s3Dir, configureBuckets: [{ name: "pim", configs: [] }] });
 	await s3.run();
 	s3Store = new S3ObjectStore("pim", { endpoint: `http://127.0.0.1:${port}`, region: "us-east-1", credentials: { accessKeyId: "S3RVER", secretAccessKey: "S3RVER" } });
 });
 afterAll(async () => {
 	await s3.close();
+	rmSync(s3Dir, { recursive: true, force: true });
 	await f.close();
 });
 

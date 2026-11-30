@@ -100,6 +100,10 @@ export function codingRest(d: RestDeps): Handler {
 					case "POST steer": {
 						const b = await readJson(req);
 						if (b.interrupt !== undefined && typeof b.interrupt !== "boolean") throw new ForgeError("invalid", "interrupt must be true or false");
+						if (b.update_pull_request !== undefined) {
+							const grant = await forge.authorizePullRequest(actor, id, b.update_pull_request);
+							if (grant.status === "approval_required" || b.text === undefined) return json(grant.status === "approval_required" ? 202 : 200, grant);
+						}
 						return json(202, await forge.steer(actor, id, str(b.text, "text"), typeof b.operationId === "string" ? b.operationId : randomUUID(), { interrupt: b.interrupt }));
 					}
 					case "POST continue": {

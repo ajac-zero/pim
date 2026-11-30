@@ -34,7 +34,7 @@ import { GITHUB_INSTANCE, type GitCredential, type GitProvider, type ProviderIns
  * `master` in most, only for a merge (`toDefault`, the merge Pim itself makes),
  * which moves the branch only forward. Any other push is to a branch the caller names that is an ordinary,
  * valid branch name and not `main`, `master`, the default branch or one of Pim's own staging refs: whether it is
- * *that thread's* branch is the caller's to settle (a workspace's token names exactly one; Forge pushes only a thread's own).
+ * authorized for that thread is the caller's to settle (the v2 broker checks its generated branch or an explicit existing PR-head grant; Forge's Push control uses its own branch).
  */
 
 export type RepoRef = { readonly owner: string; readonly name: string; readonly fullName: string };
@@ -616,7 +616,7 @@ async function pushToGitProvider(deps: PushDeps, push: PreparedPush): Promise<Pu
 export async function repoDefaultBranch(deps: PushDeps, repoUrl: string): Promise<string> {
 	if (!deps.app) throw new GitBrokerNotConfiguredError();
 	const repo = parseRepoUrl(repoUrl);
-	const { token } = await deps.app.installationToken(repo, "write");
+	const { token } = await deps.app.installationToken(repo, "read");
 	const send = deps.fetch ?? ((input, init) => fetch(input, init));
 	let about: Response;
 	try {

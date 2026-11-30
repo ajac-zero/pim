@@ -1,5 +1,5 @@
 import { apiHeaders, GITHUB_API, type Fetch, type GitHubApp, RepoNotInstalledError } from "./github-app";
-import { GitBrokerError, listBranchesOverGit, readCapped, type RepoRef, parseRepoUrl, repoDefaultBranch } from "./broker";
+import { checkBranch, GitBrokerError, listBranchesOverGit, readCapped, type RepoRef, parseRepoUrl, repoDefaultBranch } from "./broker";
 import { GitBrokerNotConfiguredError } from "./config";
 import { type GitAccess, type GitCredential, type GitProvider, GITHUB_INSTANCE, MAX_COMPARE_CHARS, type ProviderInstance, type PullRequestInput } from "./provider";
 
@@ -87,6 +87,55 @@ export class GitHubProvider implements GitProvider {
 		}
 		if (!response.ok) throw new GitBrokerError(502, `GitHub answered HTTP ${response.status} when comparing commits of ${repo.fullName}`);
 		return { baseSha, headSha, diff: await readCapped(response, MAX_COMPARE_CHARS) };
+	}
+
+	async isAncestor(repo: RepoRef, ancestor: string, descendant: string): Promise<boolean> {
+		if (![ancestor, descendant].every((sha) => /^[0-9a-f]{40}$/.test(sha))) throw new GitBrokerError(400, "Expected full commit IDs");
+		const response = await this.#read(repo, `/compare/${ancestor}...${descendant}`);
+		if (!response.ok) throw new GitBrokerError(502, `GitHub answered HTTP ${response.status} when checking a fast-forward`);
+		const body = await response.json() as { status?: unknown };
+		return body.status === "ahead" || body.status === "identical";
+	}
+
+	/** PR reads use the separate PR credential; contents-read tokens never gain PR permissions. */
+	async #pull(repo: RepoRef, number: number, changes?: { title?: string; body?: string }): Promise<Response> {
+		if (!Number.isSafeInteger(number) || number < 1) throw new GitBrokerError(400, "Expected a pull request number");
+		if (!this.#app) throw new GitBrokerNotConfiguredError();
+		const credential = await this.#app.installationToken(repo, "pull_request");
+		try {
+			return await this.#fetch(`${GITHUB_API}/repos/${repo.owner}/${repo.name}/pulls/${number}`, {
+				method: changes === undefined ? "GET" : "PATCH",
+				headers: { ...apiHeaders(`Bearer ${credential.token}`), ...(changes === undefined ? {} : { "Content-Type": "application/json" }) },
+				...(changes === undefined ? {} : { body: JSON.stringify(changes) }),
+				redirect: "manual",
+				signal: AbortSignal.timeout(30_000),
+			});
+		} catch {
+			throw new GitBrokerError(502, "GitHub couldn't be reached");
+		}
+	}
+
+	async pullRequestHead(repo: RepoRef, number: number) {
+		const response = await this.#pull(repo, number);
+		if (!response.ok) throw new GitBrokerError(502, `GitHub answered HTTP ${response.status} when reading pull request ${number}`);
+		const pr = await response.json() as { number?: unknown; state?: unknown; merged?: unknown; html_url?: unknown; head?: { ref?: unknown; repo?: { full_name?: unknown } }; base?: { ref?: unknown; repo?: { full_name?: unknown } } };
+		const sameRepo = (name: unknown) => typeof name === "string" && name.toLowerCase() === repo.fullName.toLowerCase();
+		if (pr.number !== number || pr.state !== "open" || pr.merged !== false || !sameRepo(pr.head?.repo?.full_name) || !sameRepo(pr.base?.repo?.full_name) || typeof pr.head?.ref !== "string" || typeof pr.base?.ref !== "string" || pr.html_url !== `${this.repoUrl(repo)}/pull/${number}`) {
+			throw new GitBrokerError(403, "Only an open pull request with its head in this same repository can be authorized");
+		}
+		const branch = checkBranch(pr.head.ref, await this.defaultBranch(repo));
+		const answer = await this.#read(repo, `/branches/${encodeURIComponent(branch)}`);
+		if (!answer.ok) throw new GitBrokerError(502, `GitHub answered HTTP ${answer.status} when checking the PR head's protection`);
+		const head = await answer.json() as { name?: unknown; protected?: unknown };
+		if (head.name !== branch || head.protected !== false) throw new GitBrokerError(403, "A protected or missing PR head cannot be authorized");
+		return { branch, base: pr.base.ref, url: pr.html_url, number };
+	}
+
+	async updatePullRequest(repo: RepoRef, number: number, changes: { title?: string; body?: string }): Promise<void> {
+		// Whitelist fields even for callers that pass an object with extra properties.
+		const response = await this.#pull(repo, number, { ...(changes.title === undefined ? {} : { title: changes.title }), ...(changes.body === undefined ? {} : { body: changes.body }) });
+		await response.body?.cancel();
+		if (!response.ok) throw new GitBrokerError(502, `GitHub answered HTTP ${response.status} when updating pull request ${number}`);
 	}
 
 	async createPullRequest({ repo, head, base, title, body }: PullRequestInput): Promise<{ url: string; number: number }> {

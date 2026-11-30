@@ -572,6 +572,24 @@ real("the default agent host", () => {
 		expect(output).toBeDefined();
 		expect(tests).toBe("It hasn't run any tests.");
 		expect(nameless).toMatch(/Say which coding thread/);
+		// The supported steer surface can revoke an existing PR grant without starting a turn or replacing the workspace.
+		const grantedPr = { repo: REPO, number: 57, branch: "existing-layout", grantedBy: ownerId };
+		await d.stack.admin.query("UPDATE pim_forge.forge_threads SET pull_request_grant = $2 WHERE thread_id = $1", [threads[0].thread_id, grantedPr]);
+		expect(JSON.parse(await inspect({ thread: threads[0].thread_id }))).toMatchObject({ update_pull_request: grantedPr });
+		let offeredSteer: unknown;
+		await say("revoke the existing PR target", (ctx: { messages: { role: string; toolsAdded?: { name: string; parameters: unknown }[]; toolsRemoved?: { name: string }[] }[] }) => {
+			// Inspect the schema actually offered to the model in this existing conversation, not only the handler's registration.
+			const tools = new Map<string, unknown>();
+			for (const m of ctx.messages) if (m.role === "system") {
+				for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
+				for (const t of m.toolsAdded ?? []) tools.set(t.name, t.parameters);
+			}
+			offeredSteer = tools.get("coding_steer");
+			return toolUse(fauxToolCall("coding_steer", { thread: threads[0].thread_id, update_pull_request: null }));
+		});
+		expect(offeredSteer).toMatchObject({ properties: { update_pull_request: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] } } });
+		expect(JSON.parse((await results("coding_steer")).at(-1)!)).toEqual({ status: "done", pullRequestGrant: null });
+		expect((await d.stack.admin.query("SELECT pull_request_grant FROM pim_forge.forge_threads WHERE thread_id = $1", [threads[0].thread_id])).rows[0].pull_request_grant).toBeNull();
 		// Stopping keeps the thread and its work; archiving ends it for good. Both need the right to steer, which this grant holds.
 		const id = threads[0].thread_id;
 		await say("stop it", toolUse(fauxToolCall("coding_stop", { thread: id })));

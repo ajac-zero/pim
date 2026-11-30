@@ -1,6 +1,6 @@
 # Trigger observers on the computer
 
-> **On wherever a space's triggers are.** Only pim-computer's triggers host ([`computer/triggers-host.ts`](../computer/triggers-host.ts)) constructs these adapters, and pim-computer loads it as it starts; a source runs only once the space reconciles it under the person's grant of exactly it, on the computer paired now ([triggers-runtime.md](triggers-runtime.md#over-pim-computers-connection)). **Pim has no managed launcher yet**, so no process handle resolves and every process watch fails to start.
+> **On wherever a space's triggers are.** Only pim-computer's triggers host ([`services/computer/triggers-host.ts`](../services/computer/triggers-host.ts)) constructs these adapters, and pim-computer loads it as it starts; a source runs only once the space reconciles it under the person's grant of exactly it, on the computer paired now ([triggers-runtime.md](triggers-runtime.md#over-pim-computers-connection)). **Pim has no managed launcher yet**, so no process handle resolves and every process watch fails to start.
 
 The triggers runtime ([triggers-runtime.md](triggers-runtime.md)) runs the computer sources a space wants through `ObserverAdapter`s. This tranche adds two concrete ones, for the two sources that need no long-lived stream: `poll` and `process`. `stream` has its own ([triggers-stream.md](triggers-stream.md)), which `observerAdapters` offers when given stream options, the same as `poll` and `process`. `file` has none: `observerAdapters` refuses it, and so a `stream` source when no stream options are given, and the runtime reports `unsupported`.
 
@@ -98,7 +98,7 @@ The runtime drops an adapter's health until the observer is installed, by design
 
 ## Tests
 
-`computer/test/triggers-adapters.test.ts`, in Node, about 5 seconds:
+`services/computer/test/triggers-adapters.test.ts`, in Node, about 5 seconds:
 
 - A fake clock, launcher and provider for timing (anchored cadence, jitter, late wakes), one child at a time, deadlines and the SIGTERM, SIGKILL, unreaped sequence, output bounds, retained and refused emissions, pause and resume, stop and abort races, `stop`'s bound against the runtime's, start's refusals, receipts and changed intents against the pinned intent, unknown outcomes, slow reads and liveness checks across expiry, a provider that never answers, answers after stop or abort, and read failures.
 - Tiny real children through `NodeChildLauncher`, with its signals watched: exit statuses through the leader, leftovers killed by the leader's own `kill -9 0` with no signal from the launcher, nothing sent once a leader is reaped, a leader killed from outside reported as `cleaned: false` with its leftover not signalled, and an adapter that then polls, emits and reports nothing more through many intervals, pause and resume, and stop, the environment kept to its list, a group killed at the deadline and on stop while a bystander process lives on, stderr kept out of reports and the console.

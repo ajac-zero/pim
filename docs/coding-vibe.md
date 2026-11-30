@@ -108,17 +108,17 @@ Nothing is written to the checkout.
 
 ## The workspace image
 
-`workspace-agentd/Dockerfile` installs Vibe, pinned by `ARG VIBE_VERSION=3.1.0`, with uv, pinned by `ARG UV_VERSION=0.12.9` (from its image, `ghcr.io/astral-sh/uv`). Vibe needs Python 3.12 or later and the image's Debian bookworm has 3.11, so uv installs Vibe with a Python of its own (3.12) in a stage of its own, under `/opt/vibe`; the image copies `/opt/vibe` and links `/usr/local/bin/vibe` into it, and keeps no uv and no caches. The build runs `vibe --version`. The stage works with Docker's legacy builder as well as BuildKit.
+`services/workspace-agentd/Dockerfile` installs Vibe, pinned by `ARG VIBE_VERSION=3.1.0`, with uv, pinned by `ARG UV_VERSION=0.12.9` (from its image, `ghcr.io/astral-sh/uv`). Vibe needs Python 3.12 or later and the image's Debian bookworm has 3.11, so uv installs Vibe with a Python of its own (3.12) in a stage of its own, under `/opt/vibe`; the image copies `/opt/vibe` and links `/usr/local/bin/vibe` into it, and keeps no uv and no caches. The build runs `vibe --version`. The stage works with Docker's legacy builder as well as BuildKit.
 
 `/opt/vibe` is about 485 MB: Vibe's Rust front end (`vibe-rs`, 162 MB, which the `vibe` command `exec`s), its native harness (67 MB), the Python (104 MB), and the bytecode compiled at install (40 MB): `/opt` isn't writable by the workspace's user, so without it Python would compile Vibe's modules again on every turn.
 
-It was built on an orb with Docker: `docker build -t pim-workspace:local workspace-agentd` succeeded and printed `vibe 3.1.0`.
+It was built on an orb with Docker: `docker build -t pim-workspace:local services/workspace-agentd` succeeded and printed `vibe 3.1.0`.
 
 To roll it out on the Docker host, from the repository's checkout there with this change in it, rebuild the workspace image and confirm it. A workspace made earlier keeps the image it was made with; a thread gets the new one with its next workspace:
 
 ```sh
 git pull
-COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from workspace-agentd/
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from services/workspace-agentd/
 docker run --rm --entrypoint vibe pim-workspace:local --version     # vibe 3.1.0
 docker run --rm --entrypoint codex pim-workspace:local --version    # codex-cli 0.167.0
 ```
@@ -127,7 +127,7 @@ The stack's gateway starts new sandboxes from `pim-workspace:local`, so nothing 
 
 ## How it was checked
 
-The fixtures in `packages/coding/test/support/vibe/` are real: the real `vibe` in the image, run by Pim's `HarnessRunner` with this adapter's command and environment, through a workspace that was `docker exec` in a container of the image, against a small mock of Mistral's chat completions API (streamed and not) on the host, with only `VIBE_PROVIDERS` added to point the `mistral` provider at it. The mock answered with thinking, text and tool calls (bash, a grep, an edit), and with an API error, a price large enough to pass the budget, and a slow command to interrupt. The turn's tests really ran in the checkout: `npm test` failed, the edit fixed it, and it passed. `auth` is the real `api.mistral.ai` refusing a made-up key. Each fixture went through the runner to the result the thread would see: completed, `budget`, `harness_error`, `aborted` (by the runner's own SIGINT), `login_required`, and a session Vibe doesn't have. The Worker tests read those fixtures (`packages/coding/test/harness.test.ts`), and run a thread on them through two turns, the second resuming the first's session (`packages/v2-forge/test/cli-harnesses.test.ts`).
+The fixtures in `packages/coding/test/support/vibe/` are real: the real `vibe` in the image, run by Pim's `HarnessRunner` with this adapter's command and environment, through a workspace that was `docker exec` in a container of the image, against a small mock of Mistral's chat completions API (streamed and not) on the host, with only `VIBE_PROVIDERS` added to point the `mistral` provider at it. The mock answered with thinking, text and tool calls (bash, a grep, an edit), and with an API error, a price large enough to pass the budget, and a slow command to interrupt. The turn's tests really ran in the checkout: `npm test` failed, the edit fixed it, and it passed. `auth` is the real `api.mistral.ai` refusing a made-up key. Each fixture went through the runner to the result the thread would see: completed, `budget`, `harness_error`, `aborted` (by the runner's own SIGINT), `login_required`, and a session Vibe doesn't have. The Worker tests read those fixtures (`packages/coding/test/harness.test.ts`), and run a thread on them through two turns, the second resuming the first's session (`packages/forge/test/cli-harnesses.test.ts`).
 
 ## Not yet verified
 

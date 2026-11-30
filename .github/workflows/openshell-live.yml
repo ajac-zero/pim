@@ -1,5 +1,5 @@
 # Coding sandboxes on a real OpenShell gateway (packages/coding/src/workspace/openshell.ts), end to end on a CI runner: nothing in it is mocked and the runner's own disk is never filled.
-# The runner's Docker is moved, as docs/v2-operations.md describes, from the containerd image store (the Docker 29 default, which ignores a container disk cap) to overlay2 with only
+# The runner's Docker is moved, as docs/operations.md describes, from the containerd image store (the Docker 29 default, which ignores a container disk cap) to overlay2 with only
 # /var/lib/docker/overlay2 on a 10 GiB XFS image mounted with pquota and a default overlay2.size of 512 MiB, so every container's disk is capped and a disk-fill test can only fill that image.
 # The move is checked on the way: a named volume keeps its data, the images and a writable layer's files are restored from a backup, and a rollback brings the original container back. The gateway and the workspace image come from deploy/compose/compose.yaml (profile coding), pinned to
 # OpenShell 0.1.10. OpenShell's capability probes run unchanged in every sandbox (Landlock ABI 3, nested seccomp notification, task-memory access): a runner whose kernel fails them fails this job.
@@ -14,14 +14,14 @@ on:
       - packages/coding/src/git-broker/**
       - packages/coding/test/live/**
       - packages/coding/vitest.live.config.ts
-      - packages/v2-forge/src/**
-      - packages/v2-forge/test/git-broker.test.ts
-      - packages/v2-forge/test/serve.ts
-      - packages/v2-server/src/openshell.ts
-      - packages/v2-server/src/forge-assembly.ts
+      - packages/forge/src/**
+      - packages/forge/test/git-broker.test.ts
+      - packages/forge/test/serve.ts
+      - packages/server/src/openshell.ts
+      - packages/server/src/forge-assembly.ts
       - deploy/compose/openshell/**
       - deploy/compose/compose.yaml
-      - workspace-agentd/Dockerfile
+      - services/workspace-agentd/Dockerfile
       - .github/workflows/openshell-live.yml
   workflow_dispatch:
 
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
         with:
-          filter: "@pim/v2-forge..."
+          filter: "@pim/forge..."
 
       - name: What this runner is
         run: |
@@ -61,7 +61,7 @@ jobs:
           test "$need" = 5315   # 4500000005 / 1048576 + 1024
           rm -rf "$RUNNER_TEMP/gate"
 
-      # The host as docs/v2-operations.md finds it on a Docker 29 install: the containerd image store, which ignores a container disk cap, with a named volume and a container holding data. The next step
+      # The host as docs/operations.md finds it on a Docker 29 install: the containerd image store, which ignores a container disk cap, with a named volume and a container holding data. The next step
       # moves that same daemon to overlay2 with only /var/lib/docker/overlay2 on XFS, and nothing may be lost.
       - name: A daemon on the containerd image store holding a volume, a writable layer and an image
         run: |
@@ -188,7 +188,7 @@ jobs:
           OPENSHELL_LIVE_REPORT: ${{ runner.temp }}/openshell-live-report.json
         run: |
           pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
-          pnpm --filter @pim/v2-forge exec vitest run test/git-broker.test.ts --reporter=verbose
+          pnpm --filter @pim/forge exec vitest run test/git-broker.test.ts --reporter=verbose
 
       # The way back, with the script: the old backend's data was never touched, so the original container, image and volume come back.
       - name: Roll back to the containerd image store

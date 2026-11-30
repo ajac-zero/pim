@@ -61,7 +61,7 @@
 		}
 	}
 
-	# The deploy broker (deploy-broker/): what a space's machine sends with `pim-deploy`. Under /api, so the web app never sees it, and before the backend's own list, so the Gate does not.
+	# The deploy broker (services/deploy-broker/): what a space's machine sends with `pim-deploy`. Under /api, so the web app never sees it, and before the backend's own list, so the Gate does not.
 	@deploy path /api/deploy /api/deploy/*
 	handle @deploy {
 		reverse_proxy deploy-broker:8080 {
@@ -71,7 +71,7 @@
 		}
 	}
 
-	# What the backend owns, by path prefix (web-host/src/routes.js is the one list; a test fails when this differs from it). Everything else is the web app, served by the
+	# What the backend owns, by path prefix (services/web-host/src/routes.js is the one list; a test fails when this differs from it). Everything else is the web app, served by the
 	# web host from its own container: the interface is released on its own, and the Gate serves no static file.
 	@backend path /api /api/* /auth /auth/* /health /health/* /install.sh /install.sh/* /mcp /mcp/* /oauth /oauth/* /.well-known /.well-known/* /images /images/* /app-pages /app-pages/* /hosted /hosted/* /p /p/* /snapshot /snapshot/* /live /live/* /__dev /__dev/* /pim-computer.ts /pim-computer.ts/* /pim-host.ts /pim-host.ts/* /triggers-host.ts /triggers-host.ts/* /triggers-runtime.ts /triggers-runtime.ts/* /triggers-adapters /triggers-adapters/* /displayd.tar.gz /displayd.tar.gz/*
 	handle @backend {
@@ -116,7 +116,7 @@
 	}
 }
 
-# celld's host Worker, which serves every app an agent deployed (see deploy-broker/): each app at `<name>.<PIM_DEPLOY_DOMAIN>`, and the domain itself, which answers 404. They have their own origins, so nothing here shares
+# celld's host Worker, which serves every app an agent deployed (see services/deploy-broker/): each app at `<name>.<PIM_DEPLOY_DOMAIN>`, and the domain itself, which answers 404. They have their own origins, so nothing here shares
 # cookies or storage with Pim, and no Pim secret or header is sent to them: the code behind them is not trusted with them. PIM_DEPLOY_DOMAIN unset leaves only `deploy.invalid`, which nothing resolves.
 (deploy_upstream) {
 	encode zstd gzip

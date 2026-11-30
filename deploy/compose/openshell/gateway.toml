@@ -29,7 +29,7 @@ gateway_id       = "pim"
 
 [openshell.drivers.docker]
 socket_path           = "/var/run/docker.sock"
-# Built by the workspace-image service from workspace-agentd/Dockerfile (target compose).
+# Built by the workspace-image service from services/workspace-agentd/Dockerfile (target compose).
 default_image         = "pim-workspace:local"
 image_pull_policy     = "if_not_present"
 # The runtime that confines the workload and the supervisor that mediates its network, pinned to the gateway's own release.

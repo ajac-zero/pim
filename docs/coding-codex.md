@@ -56,6 +56,10 @@ Codex prints commands shell-quoted, `/bin/bash -lc 'npm test'`; the transcript a
 
 **Tokens and cost.** Codex reports tokens only at the turn's end, and for the whole session: on `resume` it starts from what the session used before. A turn's tokens are how much the session's grew since the last turn (`coding_harness_session.usage`); when the count went down, as after Codex compacted its context, the count is taken as it is. OpenAI's `input_tokens` include the cached ones, which Pim counts apart. Codex estimates no cost, so a Codex turn's `model_call` costs $0 and the thread's spend doesn't grow. Its spend is unmetered, not $0: no budget is enforced against it, as tokens are no price.
 
+## Why not the tokens of Pim's own ChatGPT sign-in
+
+Codex's ChatGPT mode uses tokens from another OAuth client with other scopes, for another backend (`chatgpt.com/backend-api/codex`, with a `chatgpt-account-id` header), and it refreshes them with that client; Pim's tokens (`packages/app/src/chatgpt.ts`) are minted for `https://api.openai.com/v1` and refresh only with the client issued to Pim, with the `resource` parameter. Written into `~/.codex/auth.json`, they would most likely stop working within the hour, and if Pim and the CLI both held the same rotating refresh token, the first refresh would invalidate the other's. The one documented way to run Codex on such a token, `codex app-server` with a custom provider, would put Pim's access token in the workspace, which coding threads promise never to do with model credentials, and OpenAI offers the sign-in for locally hosted apps, not remotely hosted ones. So Codex signs itself in, as below. This was settled from Codex's source and OpenAI's documentation as of 2026-11-09, with no live calls; whether the backend would accept a Pim token was not tested.
+
 ## Signing in
 
 `codex login --device-auth`, in a short-lived workspace of the person's (`POST /api/coding/vault/codex/login`), run as `sh -c 'mkdir -p "$CODEX_HOME" && exec codex login --device-auth'`. It prints, in 0.167.0:
@@ -82,15 +86,15 @@ A `codex` thread's workspace may reach what every coding thread may, plus `chatg
 
 ## The workspace image
 
-`workspace-agentd/Dockerfile` installs `@openai/codex`, pinned by `ARG CODEX_VERSION=0.167.0`, globally with npm, next to Claude Code. Its package installs the native binary for the platform from an optional dependency. The build runs `codex --version`, so an image whose CLI doesn't start fails to build.
+`services/workspace-agentd/Dockerfile` installs `@openai/codex`, pinned by `ARG CODEX_VERSION=0.167.0`, globally with npm, next to Claude Code. Its package installs the native binary for the platform from an optional dependency. The build runs `codex --version`, so an image whose CLI doesn't start fails to build.
 
-It was built on an orb with Docker: `docker build -t pim-workspace:local workspace-agentd` succeeded and printed `codex-cli 0.167.0`; `codex exec --help` in it lists the flags above.
+It was built on an orb with Docker: `docker build -t pim-workspace:local services/workspace-agentd` succeeded and printed `codex-cli 0.167.0`; `codex exec --help` in it lists the flags above.
 
 To roll it out on the Docker host, from the repository's checkout there with this change in it, rebuild the workspace image and confirm it. A workspace made earlier keeps the image it was made with; a thread gets the new one with its next workspace:
 
 ```sh
 git pull
-COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from workspace-agentd/
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from services/workspace-agentd/
 docker run --rm --entrypoint codex pim-workspace:local --version    # codex-cli 0.167.0
 docker run --rm --entrypoint claude pim-workspace:local --version   # 2.1.311 (Claude Code)
 ```

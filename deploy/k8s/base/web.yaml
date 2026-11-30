@@ -1,4 +1,4 @@
-# The web app, on its own: serves the interface and nothing else (web-host/, deploy/Dockerfile.web), with no database, secret or service account. Setting its image tag releases the
+# The web app, on its own: serves the interface and nothing else (services/web-host/, deploy/Dockerfile.web), with no database, secret or service account. Setting its image tag releases the
 # interface; no backend role rolls. Each pod publishes the build its image carries into the shared releases volume as it starts and keeps the earlier releases there, so pages still
 # open on the one before keep the scripts they ask for. The volume must be ReadWriteMany (every replica reads and publishes into it): set `storageClassName` below to a class that is.
 apiVersion: v1

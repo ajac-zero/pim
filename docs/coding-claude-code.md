@@ -6,7 +6,7 @@ A coding thread started with `harness: "claude-code"` is run by Anthropic's `cla
 
 Any CLI that works in a workspace is a `CliHarness` (`packages/coding/src/harness/types.ts`): how a turn is started (`buildCommand`), how a line of its output reads (`parser().parseLine`, into `HarnessEvent`s), optionally what it left in the workspace once it exited (`parser().finish`), the environment and egress it needs, how its process is signalled, and how it signs in (`login`, or an API key's variable, `apiKeyEnv`). `cliHarness(id)` in `packages/coding/src/harness/index.ts` lists the ones there are: `claude-code`, `codex` ([coding-codex.md](coding-codex.md)), and `mistral-vibe` ([coding-vibe.md](coding-vibe.md)). Amp now uses agent-hosted Orbs by default ([coding-orbs.md](coding-orbs.md)).
 
-`HarnessRunner` (`packages/coding/src/harness/runner.ts`) runs one turn for the Forge worker (`packages/v2-forge`) when `thread.harness !== "pi"`:
+`HarnessRunner` (`packages/coding/src/harness/runner.ts`) runs one turn for the Forge worker (`packages/forge`) when `thread.harness !== "pi"`:
 
 1. **Prepare.** The person's lock for the harness is taken from the space's scheduler (one run per person per harness at a time, since they share one login), then the login is restored from the vault into the workspace. No stored login: the lock is let go and the thread goes to `waiting_input` with `stateReason: "login_required"`. Lock held by another of their threads: the thread stays `running` with `stateReason: "harness_busy"` and tries again at its next heartbeat.
 2. **Run.** The CLI runs through `workspace.exec` in `/workspace/repo` with `HOME=/workspace`, `harnessEnv` (`CLAUDE_CONFIG_DIR=/workspace/.claude`) and the harness's own env. Each line is parsed as it arrives (lines split across chunks are joined). Messages go into the thread's transcript as pi-ai messages (`harness.message` entries), so the web app shows text, thinking, tool calls and their results as it does for Pi; text as it is written goes to live followers as `{ type: "partial" }`; `Bash` calls that ran tests become test runs; retries and refused tools go into the thread's log.
@@ -53,14 +53,14 @@ A `claude-code` thread's workspace may reach what every coding thread may (Pim's
 
 ## The workspace image
 
-`workspace-agentd/Dockerfile` installs `@anthropic-ai/claude-code`, pinned by `ARG CLAUDE_CODE_VERSION=2.1.311` (npm's `stable` tag on 2026-11-09), globally with npm on the image's Node 22, and `procps` for `pkill`. The build runs `claude --version`, so an image whose CLI doesn't start fails to build.
+`services/workspace-agentd/Dockerfile` installs `@anthropic-ai/claude-code`, pinned by `ARG CLAUDE_CODE_VERSION=2.1.311` (npm's `stable` tag on 2026-11-09), globally with npm on the image's Node 22, and `procps` for `pkill`. The build runs `claude --version`, so an image whose CLI doesn't start fails to build.
 
-It was built on an orb with Docker: `docker build -t pim-workspace:local workspace-agentd` succeeded and printed `2.1.311 (Claude Code)`. The CLI's npm package installs a native binary (about 290 MB) for the platform from an optional dependency.
+It was built on an orb with Docker: `docker build -t pim-workspace:local services/workspace-agentd` succeeded and printed `2.1.311 (Claude Code)`. The CLI's npm package installs a native binary (about 290 MB) for the platform from an optional dependency.
 
 To roll it out on the Docker host:
 
 ```sh
-COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from workspace-agentd/
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from services/workspace-agentd/
 docker run --rm --entrypoint claude pim-workspace:local --version     # 2.1.311 (Claude Code)
 ```
 

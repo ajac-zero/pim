@@ -10,20 +10,20 @@ x-sources: &sources
     - ../../packages/shared/src:/app/packages/shared/src:ro
     - ../../packages/triggers/src:/app/packages/triggers/src:ro
     - ../../packages/ui-lang/src:/app/packages/ui-lang/src:ro
-    - ../../packages/v2-app/migrations:/app/packages/v2-app/migrations:ro
-    - ../../packages/v2-app/src:/app/packages/v2-app/src:ro
-    - ../../packages/v2-contracts/migrations:/app/packages/v2-contracts/migrations:ro
-    - ../../packages/v2-contracts/src:/app/packages/v2-contracts/src:ro
-    - ../../packages/v2-forge/migrations:/app/packages/v2-forge/migrations:ro
-    - ../../packages/v2-forge/src:/app/packages/v2-forge/src:ro
-    - ../../packages/v2-live/migrations:/app/packages/v2-live/migrations:ro
-    - ../../packages/v2-live/src:/app/packages/v2-live/src:ro
-    - ../../packages/v2-ops/sql:/app/packages/v2-ops/sql:ro
-    - ../../packages/v2-ops/src:/app/packages/v2-ops/src:ro
-    - ../../packages/v2-runtime/migrations:/app/packages/v2-runtime/migrations:ro
-    - ../../packages/v2-runtime/src:/app/packages/v2-runtime/src:ro
-    - ../../packages/v2-server/migrations:/app/packages/v2-server/migrations:ro
-    - ../../packages/v2-server/src:/app/packages/v2-server/src:ro
+    - ../../packages/app/migrations:/app/packages/app/migrations:ro
+    - ../../packages/app/src:/app/packages/app/src:ro
+    - ../../packages/contracts/migrations:/app/packages/contracts/migrations:ro
+    - ../../packages/contracts/src:/app/packages/contracts/src:ro
+    - ../../packages/forge/migrations:/app/packages/forge/migrations:ro
+    - ../../packages/forge/src:/app/packages/forge/src:ro
+    - ../../packages/live/migrations:/app/packages/live/migrations:ro
+    - ../../packages/live/src:/app/packages/live/src:ro
+    - ../../packages/ops/sql:/app/packages/ops/sql:ro
+    - ../../packages/ops/src:/app/packages/ops/src:ro
+    - ../../packages/runtime/migrations:/app/packages/runtime/migrations:ro
+    - ../../packages/runtime/src:/app/packages/runtime/src:ro
+    - ../../packages/server/migrations:/app/packages/server/migrations:ro
+    - ../../packages/server/src:/app/packages/server/src:ro
 
 services:
   migrator: { volumes: *sources }
@@ -32,4 +32,4 @@ services:
   runner: { volumes: *sources }
   forge: { volumes: *sources }
   maintenance: { volumes: *sources }
-  web: { volumes: ["../../web/dist:/app/dist:ro", "../../web-host/src:/app/web-host/src:ro"] }
+  web: { volumes: ["../../web/dist:/app/dist:ro", "../../services/web-host/src:/app/web-host/src:ro"] }

@@ -8,8 +8,8 @@
 // For the stack in deploy/langfuse, `deploy/langfuse/init-env.sh` makes the project and its keys, and `docker compose up -d --wait` there starts it. Nothing here touches Pim. Exits 0 when
 // Langfuse showed everything, 1 otherwise, saying which part was missing. It sends one trace, and the keys are never printed. LANGFUSE_SMOKE_WAIT_SECONDS (default 90) is how long it waits for the trace to appear.
 import { randomUUID } from "node:crypto";
-import { PiTelemetry } from "../packages/v2-ops/src/observability/pi-telemetry.ts";
-import { createTracerProvider, otlpHttpExporter, telemetryConfigFromEnv } from "../packages/v2-ops/src/observability/tracing.ts";
+import { PiTelemetry } from "../packages/ops/src/observability/pi-telemetry.ts";
+import { createTracerProvider, otlpHttpExporter, telemetryConfigFromEnv } from "../packages/ops/src/observability/tracing.ts";
 
 const base = (process.env.LANGFUSE_URL ?? "").replace(/\/+$/, "");
 const publicKey = process.env.LANGFUSE_PUBLIC_KEY;

@@ -1,5 +1,5 @@
-# Pim v2 as it is deployed: boots deploy/compose (Caddy, PostgreSQL behind PgBouncer, NATS, SeaweedFS, every role and the web host), then signs up, chats, approves a tool, stores
-# an object, replaces the web container alone, and backs up and restores (scripts/v2-compose/smoke.sh). It takes about two minutes, so it runs after a push to main rather than in
+# Pim as it is deployed: boots deploy/compose (Caddy, PostgreSQL behind PgBouncer, NATS, SeaweedFS, every role and the web host), then signs up, chats, approves a tool, stores
+# an object, replaces the web container alone, and backs up and restores (scripts/compose/smoke.sh). It takes about two minutes, so it runs after a push to main rather than in
 # CI on every change, and only when the change can reach the stack: an image's inputs, the Compose files or the smoke and backup scripts (scripts/ci-scope.mjs). It always starts, so
 # publish.yml, which waits for it on each commit, never waits on a run that does not exist; a run that selects nothing succeeds without booting anything.
 # The images it boots are the ones the commit publishes: pulled by their identity when already built, built here (with the layer cache publish.yml keeps) when not.
@@ -71,7 +71,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: deploy/Dockerfile.v2
+          file: deploy/Dockerfile.server
           tags: pim:v2-smoke
           load: true
           cache-from: |
@@ -89,7 +89,7 @@ jobs:
             type=gha,scope=compose-web
             type=gha,scope=pim-web
           cache-to: type=gha,mode=max,scope=compose-web
-      - run: scripts/v2-compose/smoke.sh
+      - run: scripts/compose/smoke.sh
         env:
           PIM_SMOKE_PREBUILT: "1"
       - if: failure()

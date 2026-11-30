@@ -30,7 +30,7 @@ People on the same Pim can share with each other: circles let others message you
   - Signing in reads the owner from the passkey's user handle, which is the owner ID the passkey was made for, then checks the signature with that owner's passkey. A passkey that names someone else isn't one of theirs.
   - Signing in with Google, GitHub or a custom OpenID Connect provider finds the owner by the provider's issuer and user ID (never the email), then checks that owner has that identity. The provider's ID token comes straight from its token endpoint, in exchange for a code and a PKCE verifier only this sign-in knows; its issuer, audience, nonce and expiry are checked. The flow's state rides in a `SameSite=Lax` cookie, so a sign-in finishes only in the browser that started it.
   - An API token is `pim_<owner>_<secret>`, kept as a digest.
-  - An MCP client's OAuth grant names its owner, the person signed in to the app who allowed it on `/authorize`; its access tokens open only that owner's `/mcp` (see [mcp.ts](../packages/v2-app/src/mcp.ts)).
+  - An MCP client's OAuth grant names its owner, the person signed in to the app who allowed it on `/authorize`; its access tokens open only that owner's `/mcp` (see [mcp.ts](../packages/app/src/mcp.ts)).
   - Setup and device links carry their owner before the code (`#setup=<owner>.<code>`). A recovery code comes with the person's username.
   - Connectors' sign-ins return to `/mcp/callback/<owner>`, matched against the OAuth state; event webhooks go to `/mcp/events/<owner>/<key>`, checked against the signing secret of the trigger's subscription the key names.
 - **Usernames** are 3 to 32 lowercase letters, digits and single hyphens. A list of names is reserved. A username is never reused once its account is active, even after deletion, so nobody inherits what others knew by that name. A registration that never makes a passkey gives back its username, its place under `PIM_MAX_ACCOUNTS` and its invite after a day, and what it made is erased.
@@ -84,7 +84,7 @@ How the Pim runs for everyone is its variables, set in `deploy/compose/.env` (se
 
 The admin can't suspend or delete their own account from here; deleting it from Settings leaves the Pim to be claimed again.
 
-**Monitoring.** Every role writes JSON lines to its standard output (`deploy/compose/pim.sh logs <role>`; a few carry an `event` field, such as `pim.started`, `pim.migrate` and `pim.limit` when a person hits a limit), and serves Prometheus metrics on `PIM_METRICS_PORT`. The signals that matter for running a Pim for several people (request latency, queues, partition ownership, projection and Live lag, model errors and spend) and the 19 alert rules with their runbooks are in [v2-operations.md](v2-operations.md#observability) and `deploy/observability/`. The metrics carry no label that can identify a person, a chat or content.
+**Monitoring.** Every role writes JSON lines to its standard output (`deploy/compose/pim.sh logs <role>`; a few carry an `event` field, such as `pim.started`, `pim.migrate` and `pim.limit` when a person hits a limit), and serves Prometheus metrics on `PIM_METRICS_PORT`. The signals that matter for running a Pim for several people (request latency, queues, partition ownership, projection and Live lag, model errors and spend) and the 19 alert rules with their runbooks are in [operations.md](operations.md#observability) and `deploy/observability/`. The metrics carry no label that can identify a person, a chat or content.
 
 **Abuse and limits.** Per address: `PIM_RATE_AUTH` (30 sign-in, recovery and registration attempts a minute) and `PIM_REGISTRATIONS_PER_ADDRESS`. Per person: `PIM_RATE_API` (600 requests a minute), the `PIM_LIMIT_*` variables (tokens, model requests, runs, chats, schedules, storage, apps), and `PIM_MODELS`, so only models you pay for can be chosen.
 
@@ -97,13 +97,13 @@ The admin can't suspend or delete their own account from here; deleting it from 
    For apps with a backend at addresses of their own, add a wildcard hostname under another domain (`*.apps.example.net`), route it to the Gate, and set `PIM_APPS_ORIGIN` to its base (`https://apps.example.net`; see [apps](apps.md#apps-with-a-backend)); the Compose Caddy file does it for `PIM_APPS_DOMAIN`.
 2. **OpenAI:** for people outside your household, confirm with OpenAI that they may use ChatGPT-plan sign-in through your Pim.
 3. **Policy:** `PIM_REGISTRATION`, the `PIM_LIMIT_*` variables and `PIM_MODELS` for what you're willing to pay for.
-4. **Backups and keys:** take a backup and keep the key ring (`PIM_KEK_*`) with it ([v2-operations.md](v2-operations.md#backup-and-restore)); sealed credentials are unreadable without it.
+4. **Backups and keys:** take a backup and keep the key ring (`PIM_KEK_*`) with it ([operations.md](operations.md#backup-and-restore)); sealed credentials are unreadable without it.
 5. **Monitoring:** the alerts in `deploy/observability/`, and a watch on the logs for `pim.limit`.
 6. **Computers**, if Pim should keep one for everyone: a Linux machine with KVM or a Mac with Apple silicon, whose computers are VMs, or Linux without KVM, whose computers are containers (which can't run Docker inside), with room for 4 vCPUs and 8 GB of memory per person unless you give them less. Pair it in Settings → Deployment → Computers and run the one command shown there on it (see [Computers Pim keeps](reference.md#computers-pim-keeps)).
 
 ## Preview locally
 
-`node scripts/v2-dev/preview.mjs` (in an orb, `amp orb services ensure`) serves a Pim at <http://localhost:8787>: the v2 stack without Docker, a private PostgreSQL cluster, nats-server, an S3 server, a stand-in model and one process that runs every role, with open registration and a passkey-free sign-in. It rebuilds the web app when `web/src` changes. Its state is kept in `.wrangler/state-v2-dev`. [AGENTS.md](../AGENTS.md#running-pim) has the details of running it. Use `localhost`, not `127.0.0.1`: passkeys don't work on an IP address, and the preview serves `127.0.0.1` as its content origin, for public app links.
+`node scripts/dev/preview.mjs` (in an orb, `amp orb services ensure`) serves a Pim at <http://localhost:8787>: the stack without Docker, a private PostgreSQL cluster, nats-server, an S3 server, a stand-in model and one process that runs every role, with open registration and a passkey-free sign-in. It rebuilds the web app when `web/src` changes. Its state is kept in `.wrangler/state-v2-dev`. [AGENTS.md](../AGENTS.md#running-pim) has the details of running it. Use `localhost`, not `127.0.0.1`: passkeys don't work on an IP address, and the preview serves `127.0.0.1` as its content origin, for public app links.
 
 - **Signing in.** <http://localhost:8787/__dev/sign-in/ada> signs the browser in as `ada`, making the account if it's new (the first one is the admin), and `?returnTo=/settings` picks where it lands. It makes a passkey on the server, so it works in any browser and with `curl -c cookies`.
 - **Passkeys.** To try the passkey screens themselves: Chrome, Safari and Edge on a laptop or phone use their own. On a machine without one (a Linux desktop, a headless browser), start Chrome with `--remote-debugging-port=9222` and run `node scripts/virtual-authenticator.mjs 9222`: it gives every tab a virtual passkey that answers at once. Or use DevTools → More tools → WebAuthn.
@@ -112,6 +112,6 @@ The admin can't suspend or delete their own account from here; deleting it from 
 ## Known limits
 
 - **Usernames can't change** yet. Nothing about them is tied to an address anymore, so renaming only needs building.
-- **Import** of an export into a running Pim is not built; moving from the Cloudflare version is the cutover in [v2-operations.md](v2-operations.md#cutover-from-the-cloudflare-deployment).
+- **Import** of an export into a running Pim is not built. The tools that moved a deployment from the Cloudflare version were removed in the cleanup after commit `254a17f0`, which has them in their final form.
 - **Email** is not built (see [Email](reference.md#email)). Accounts have no email: recovery is codes, or the admin's setup link.
 - **One admin.** More admins, or handing the role over, aren't built.

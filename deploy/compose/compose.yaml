@@ -5,13 +5,13 @@
 #   docker compose up -d --scale runner=3       # more Runners; partitions are leased between them
 #   docker compose --profile canvas up -d       # shared-notes canvas server (/api/notes/live)
 #   docker compose --profile computer up -d     # personal-computer relay and TURN (relay, coturn)
-#   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/v2-operations.md "A computer on the same machine")
-#   docker compose --profile coding up -d       # the OpenShell gateway and the workspace image for coding (docs/v2-operations.md, "Coding sandboxes")
+#   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/operations.md "A computer on the same machine")
+#   docker compose --profile coding up -d       # the OpenShell gateway and the workspace image for coding (docs/operations.md, "Coding sandboxes")
 #   docker compose --profile observability up -d  # Prometheus (with the alert rules) and Grafana (with the Pim dashboard) on 127.0.0.1:3000
 #
 # The core stack runs with every optional profile off: chat, agents, memory, apps and sharing work without a computer or a coding backend.
 # The Pim image is one image that runs one role per container, chosen by PIM_ROLE (migrator, gate, live, runner, forge, maintenance, canvas, relay).
-# Every role serves GET /healthz on PIM_HTTP_PORT and exits non-zero when it cannot start; see docs/v2-operations.md for the role contract.
+# Every role serves GET /healthz on PIM_HTTP_PORT and exits non-zero when it cannot start; see docs/operations.md for the role contract.
 
 name: pim
 
@@ -28,10 +28,10 @@ x-pim: &pim
     PIM_PUBLIC_URL: ${PIM_PUBLIC_URL:?set PIM_PUBLIC_URL in .env}
     PIM_CONTENT_ORIGIN: ${PIM_CONTENT_ORIGIN:-}
     PIM_APPS_ORIGIN: ${PIM_APPS_ORIGIN:-}
-    # Each role connects as its own login (a member of @pim/v2-contracts' pim_gate, pim_runtime, pim_live, pim_forge or pim_maintenance role), set per service below.
+    # Each role connects as its own login (a member of @pim/contracts' pim_gate, pim_runtime, pim_live, pim_forge or pim_maintenance role), set per service below.
     # Application traffic goes through PgBouncer in transaction mode; only the migrator and maintenance connect to PostgreSQL directly.
     PIM_NATS_URL: nats://nats:4222
-    # loadProcessConfig (@pim/v2-contracts) reads the first three; the credentials are read by the object store adapter.
+    # loadProcessConfig (@pim/contracts) reads the first three; the credentials are read by the object store adapter.
     PIM_S3_ENDPOINT: http://seaweedfs:8333
     PIM_S3_BUCKET: ${PIM_S3_BUCKET:-pim-objects}
     PIM_S3_REGION: us-east-1
@@ -40,7 +40,7 @@ x-pim: &pim
     # Envelope-encryption key ring: PIM_KEK_<id> is a base64 32-byte key, PIM_KEK_CURRENT names the one that wraps new keys.
     PIM_KEK_CURRENT: ${PIM_KEK_CURRENT:-k1}
     PIM_KEK_k1: ${PIM_KEK_K1:?}
-    # Optional traces of what agents do (docs/v2-operations.md, "Traces and Langfuse"): the Runner sends pi's spans to this OTLP/HTTP endpoint, with these headers (a secret). Empty sends nothing and starts nothing.
+    # Optional traces of what agents do (docs/operations.md, "Traces and Langfuse"): the Runner sends pi's spans to this OTLP/HTTP endpoint, with these headers (a secret). Empty sends nothing and starts nothing.
     OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
     OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
@@ -187,7 +187,7 @@ services:
   #   - The Worker listener is served on PIM_DEPLOY_DOMAIN (Caddy); until it is set, the route exists only for the unresolvable deploy.invalid.
   #   - A loaded Worker that allocates without end is not stopped by CELLD_V8_HEAP_LIMIT_MB; the 1 GiB cgroup limit is the backstop. The kernel kills celld, `restart: always` (no attempt limit) starts it again,
   #     and cells are recovered from the bucket. Check `docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' <container>` after one.
-  #   - scripts/v2-compose/celld-verify.sh proves the isolation and the OOM behaviour against this file.
+  #   - scripts/compose/celld-verify.sh proves the isolation and the OOM behaviour against this file.
   celld:
     build: { context: ./celld }
     image: pim-celld:0.6.3
@@ -252,14 +252,14 @@ services:
       timeout: 3s
       retries: 20
 
-  # The deploy broker (deploy-broker/): the one way to celld. A space's machine (pim-computer's token, which `pim-deploy` sends) asks it to publish an app; it asks the Gate which space that is, applies
+  # The deploy broker (services/deploy-broker/): the one way to celld. A space's machine (pim-computer's token, which `pim-deploy` sends) asks it to publish an app; it asks the Gate which space that is, applies
   # the quotas and the one-app-per-fleet rule, audits, and runs `celld deploy` with the bucket key that only it and celld hold. It is on `deploy-control` only (internal: true: no internet, and no
   # route to PostgreSQL, NATS or SeaweedFS's own ports) with the three things it needs: Caddy, which sends it `/api/deploy/*` on the Pim's own domain, the Gate, which says who a machine is, and the `deploy-s3`
   # relay to the bucket. celld, which runs the app's code, is not on it.
   # Operator notes: it needs PIM_DEPLOY_DOMAIN to give an app an address (without it every deploy is refused, saying so); its state (what is deployed, the source a rollback returns to, audit.jsonl) is the
   # deploy-broker-state volume; the quotas are the PIM_DEPLOY_* variables below.
   deploy-broker:
-    build: { context: ../.., dockerfile: deploy-broker/Dockerfile, additional_contexts: { celld: "service:celld" } }
+    build: { context: ../.., dockerfile: services/deploy-broker/Dockerfile, additional_contexts: { celld: "service:celld" } }
     image: pim-deploy-broker:local
     restart: unless-stopped
     read_only: true
@@ -325,7 +325,7 @@ services:
     command: ["migrate"]
     environment:
       <<: *pim-env
-      # No PIM_ROLE: the migrator is the one-shot SQL runner (foundation 0001, then each workstream's band), not a process role of @pim/v2-contracts.
+      # No PIM_ROLE: the migrator is the one-shot SQL runner (foundation 0001, then each workstream's band), not a process role of @pim/contracts.
       # The migrator owns the schema, so it connects to PostgreSQL directly (advisory locks and DDL do not belong in transaction pooling).
       PIM_DATABASE_URL: postgres://pim_migrator:${PIM_MIGRATOR_DB_PASSWORD:?}@postgres:5432/pim
     depends_on:
@@ -347,9 +347,9 @@ services:
       retries: 6
       start_period: 20s
 
-  # The web app, on its own (deploy/Dockerfile.web, web-host/): it serves the interface and nothing else, and has no database, secret or backend dependency, so it starts, restarts and is
+  # The web app, on its own (deploy/Dockerfile.web, services/web-host/): it serves the interface and nothing else, and has no database, secret or backend dependency, so it starts, restarts and is
   # replaced without any role noticing, and the other way round. Caddy sends it every path the backend does not own. On starting it publishes the build its image carries into the
-  # pim-web volume and keeps the files of earlier releases there for pages still open on them (docs/v2-operations.md, "The web app is its own component").
+  # pim-web volume and keeps the files of earlier releases there for pages still open on them (docs/operations.md, "The web app is its own component").
   web:
     image: ${PIM_WEB_IMAGE:-ghcr.io/ajac-zero/pim-web:stable}
     restart: unless-stopped
@@ -431,7 +431,7 @@ services:
   # What agents run on it (after a person approves each command) runs inside this container as the unprivileged `node` user, with only the `pim-files` volume to write to.
   # A container is not a security sandbox for arbitrary code: do not mount the Docker socket or host paths here you would not give an agent.
   pim-computer:
-    # Its own image (deploy/Dockerfile.computer): Node, computer/ and a headless Chromium, with none of the server. It is pulled from the published image; `up --build` makes it from
+    # Its own image (deploy/Dockerfile.computer): Node, services/computer/ and a headless Chromium, with none of the server. It is pulled from the published image; `up --build` makes it from
     # this checkout instead (set PIM_COMPUTER_IMAGE=pim-computer:local to keep it). `pim.sh update` sets PIM_COMPUTER_IMAGE to the digest it pulled.
     build: { context: ../.., dockerfile: deploy/Dockerfile.computer }
     image: ${PIM_COMPUTER_IMAGE:-ghcr.io/ajac-zero/pim-computer:stable}
@@ -458,12 +458,12 @@ services:
 
   # The coding profile: an OpenShell gateway (https://github.com/ai-openshell/openshell, pinned to 0.1.10 by digest) that gives each coding workspace (and each harness sign-in) one sandbox: a runc container with no
   # capabilities and no network, confined by Landlock and seccomp and reaching only the hosts its egress policy allows, through OpenShell's own supervisor. There is no manager, agent daemon or egress proxy of Pim's.
-  # The host needs Docker 28 or newer, Linux 6.2 or newer with Landlock, and a Docker daemon set up to cap every container's disk (docs/v2-operations.md, "Coding sandboxes"): a sandbox whose /workspace is not
+  # The host needs Docker 28 or newer, Linux 6.2 or newer with Landlock, and a Docker daemon set up to cap every container's disk (docs/operations.md, "Coding sandboxes"): a sandbox whose /workspace is not
   # capped to PIM_CODING_DISK_QUOTA_MIB is deleted and no thread runs in it. Set PIM_OPENSHELL_GATEWAY=https://openshell-gateway:8080 and PIM_CODING_DISK_QUOTA_MIB in .env so the forge and gate roles use it.
   # The gateway holds the Docker socket (root on the host, as the old socket proxy's POST access was) and reaches nothing a workspace can: the workspace has no network at all, and the gateway authorizes only clients
   # with a certificate from its own CA (which only the gate and forge roles are given) or a sandbox's own token, though its TLS handshake accepts a client with none.
   workspace-image:
-    build: { context: ../../workspace-agentd, target: compose }
+    build: { context: ../../services/workspace-agentd, target: compose }
     image: pim-workspace:local
     profiles: [coding]
     entrypoint: ["true"]
@@ -556,7 +556,7 @@ networks:
   computer: {}
 
 volumes:
-  # Releases of the web app (web-host/src/release.js): the web container publishes into it as it starts and keeps the earlier ones for open pages.
+  # Releases of the web app (services/web-host/src/release.js): the web container publishes into it as it starts and keeps the earlier ones for open pages.
   pim-web: {}
   pim-files: {}
   pim-computer-home: {}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Moves this host's one Docker daemon to overlay2 with a quota-bounded XFS at /var/lib/docker/overlay2, which coding sandboxes need so that every container's disk is capped
-# (docs/v2-operations.md, "Coding sandboxes"), and turns on one coding slot. Run as root, from systemd so that nothing about it depends on Docker or on a chat staying up:
+# (docs/operations.md, "Coding sandboxes"), and turns on one coding slot. Run as root, from systemd so that nothing about it depends on Docker or on a chat staying up:
 #
 #   systemd-run --unit=pim-cutover --collect --no-block <checkout>/deploy/compose/overlay2-cutover.sh run
 #

@@ -288,7 +288,7 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 				if (r.code === DIFFERENT_DEVICE) throw new WorkspaceUnboundedError(`A path the workload may write is on another mount than the root filesystem, which the Docker daemon's disk cap does not cover (${r.stderr.trim()})`);
 				if (r.code === NESTED_MOUNT) throw new WorkspaceUnboundedError(`A mount lies beneath a path the workload may write, so its disk is not covered by the Docker daemon's cap (${r.stderr.trim()})`);
 				if (r.code !== 0 || !Number.isFinite(total) || total <= 0 || total > (this.#quotaMiB + 1) * 1024 * 1024) {
-					throw new WorkspaceUnboundedError(`The workspace filesystem is ${Number.isFinite(total) && total > 0 ? `${Math.round(total / 1024 / 1024)} MiB` : "of unknown size"}, not bounded to ${this.#quotaMiB} MiB: the Docker daemon behind the OpenShell gateway must run overlay2 on XFS with pquota and a default overlay2.size (docs/v2-operations.md, "Coding sandboxes")`);
+					throw new WorkspaceUnboundedError(`The workspace filesystem is ${Number.isFinite(total) && total > 0 ? `${Math.round(total / 1024 / 1024)} MiB` : "of unknown size"}, not bounded to ${this.#quotaMiB} MiB: the Docker daemon behind the OpenShell gateway must run overlay2 on XFS with pquota and a default overlay2.size (docs/operations.md, "Coding sandboxes")`);
 				}
 			})();
 			this.#verified.set(id, done);

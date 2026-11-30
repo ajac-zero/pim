@@ -1,7 +1,7 @@
 # Pim operational runbooks
 
 One section per alert in `prometheus/pim-alerts.rules.yml`; the alert's `runbook` annotation links to the heading. Every command below is read-only unless it says so. Metric names
-are the ones in `packages/v2-ops/src/observability/signals.ts`; none of them carries a person, a chat or any content, and neither do traces unless the operator turned content capture on.
+are the ones in `packages/ops/src/observability/signals.ts`; none of them carries a person, a chat or any content, and neither do traces unless the operator turned content capture on.
 
 How to look: the dashboard `Pim operations` (Grafana uid `pim-operations`); `kubectl -n pim logs deploy/pim-<role>` or `docker compose logs <role>`; PostgreSQL through the read-only role.
 
@@ -90,4 +90,4 @@ Do not switch to `preferred` durability during an incident without a decision fr
 ## PimPostgresBackupOld
 
 No successful backup for 36 hours. Check `kubectl -n pim get backup,scheduledbackup`, the operator's logs, and object-store credentials and reachability. Until a backup succeeds the restore point is old: run an on-demand backup (`kubectl cnpg backup pim-pg`) once the cause is fixed,
-and run a restore rehearsal (`scripts/v2-backup/`) afterwards to prove the new backup restores.
+and run a restore rehearsal (`scripts/backup/`) afterwards to prove the new backup restores.

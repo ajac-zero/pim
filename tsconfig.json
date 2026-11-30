@@ -4,7 +4,7 @@
     "lib": ["es2024"],
     "module": "es2022",
     "moduleResolution": "bundler",
-    "types": ["node", "./workerd-runtime.d.ts"],
+    "types": ["node"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": false,
@@ -15,5 +15,5 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["computer/**/*.ts", "scripts/*.ts", "vitest.config.ts"]
+  "include": ["services/computer/**/*.ts", "scripts/*.ts", "vitest.config.ts"]
 }

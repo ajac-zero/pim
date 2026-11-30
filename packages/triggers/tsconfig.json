@@ -4,7 +4,7 @@
 		"lib": ["es2024"],
 		"module": "es2022",
 		"moduleResolution": "bundler",
-		"types": ["../../workerd-runtime.d.ts"],
+		"types": ["node"],
 		"strict": true,
 		"noUncheckedIndexedAccess": true,
 		"isolatedModules": true,

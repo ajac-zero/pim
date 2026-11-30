@@ -2,7 +2,7 @@
 
 A coding thread's workspace starts from one image (Node, pnpm, Yarn, git, build tools and the coding CLIs). Most repositories need more: a Go repository needs Go to run `go vet` and its tests. Before a thread's first turn, Pim reads the repository's checkout, installs the toolchains and dependencies it pins, and tells the coding agent which commands check its work. This is always on: there is no flag, setting or variable. It happens inside the thread's own workspace, so nothing is built on the host, and it is part of the thread's environment ([reference.md](reference.md#workspaces-for-coding-threads)). Nothing is kept between threads: there are no environment snapshots or dependency caches, so every new thread's sandbox runs it again.
 
-The code is [`packages/coding/src/repo-environment.ts`](../packages/coding/src/repo-environment.ts) (detection, the steps, and what the agent is told) and `prepareEnvironment` in [`packages/v2-forge/src/environment.ts`](../packages/v2-forge/src/environment.ts) (running the steps and the status).
+The code is [`packages/coding/src/repo-environment.ts`](../packages/coding/src/repo-environment.ts) (detection, the steps, and what the agent is told) and `prepareEnvironment` in [`packages/forge/src/environment.ts`](../packages/forge/src/environment.ts) (running the steps and the status).
 
 ## What is read
 
@@ -24,7 +24,7 @@ A version that isn't a plain version word (letters, digits and `._+-`) is ignore
 
 ## What is installed
 
-The steps run one after another with bash in the checkout, as the setup script does: as the workspace's user, under its egress allowlist and limits, with no secret of Pim's, and for at most 10 minutes each and 20 minutes together with the setup script (what a step has not used is left to the next; once the 20 minutes are gone the remaining steps and the setup script are not run, and the environment is recorded as failed). mise is in the workspace image ([`workspace-agentd/Dockerfile`](../workspace-agentd/Dockerfile)); it keeps what it installs and its shims under the workspace's home, so a snapshot keeps them, and its shims are first on every command's PATH.
+The steps run one after another with bash in the checkout, as the setup script does: as the workspace's user, under its egress allowlist and limits, with no secret of Pim's, and for at most 10 minutes each and 20 minutes together with the setup script (what a step has not used is left to the next; once the 20 minutes are gone the remaining steps and the setup script are not run, and the environment is recorded as failed). mise is in the workspace image ([`services/workspace-agentd/Dockerfile`](../services/workspace-agentd/Dockerfile)); it keeps what it installs and its shims under the workspace's home, and its shims are first on every command's PATH.
 
 1. A repository with mise configuration that lists tools: `mise trust && mise install`, which installs what it lists as mise would on a developer's machine.
 2. Each other toolchain with a version: `mise use --global <tool>@<version>`, into mise's configuration in the workspace's home, never into the repository. mise installs npm packages without their install scripts, so for pnpm the step then runs pnpm's own install script when its executable is still the placeholder and points mise's entries at the real executables, which would otherwise crash Node. Every toolchain step ends by running the tool (`node --version`, `go version`), so an install that leaves a binary that crashes is recorded as failed, with the tool's error, not as installed.

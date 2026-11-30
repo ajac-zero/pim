@@ -17,6 +17,8 @@ const people: Record<string, any> = {
 	root: { actor: { ownerId: "root", role: "admin" }, via: "session" },
 	rootToken: { actor: { ownerId: "root", role: "admin" }, via: "token" },
 };
+/** The model every start names; a CLI harness's is its own. */
+const cli = { providerId: "claude-code", model: "default" };
 const authenticate: Authenticate = async (req) => people[req.headers.get("x-user") ?? ""] ?? null;
 
 describe("coding REST routes", () => {
@@ -42,7 +44,7 @@ describe("coding REST routes", () => {
 	});
 
 	it("serves a mirrored Amp attachment to its owner only, refuses a start v1 would have refused, and never sends what signs a thread's grants", async () => {
-		const first = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Look at this", harness: "claude-code", operationId: "rest-att" });
+		const first = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Look at this", harness: "claude-code", profile: cli, operationId: "rest-att" });
 		const id = first.body.threadId as string;
 		const hash = "a".repeat(32);
 		await s.objects.put(`forge/${id}/attachments/${hash}`, new TextEncoder().encode("png-bytes"), { contentType: "image/png" });
@@ -61,7 +63,7 @@ describe("coding REST routes", () => {
 		expect((await fetchAs("ada", `/api/coding/${id}/attachments/${"c".repeat(32)}`)).status).toBe(404);
 		expect((await fetchAs("ada", `/api/coding/${id}/attachments/..%2F..%2Fsecret`)).status).toBe(404);
 
-		const refused = (body: object) => call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "x", harness: "claude-code", ...body });
+		const refused = (body: object) => call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "x", harness: "claude-code", profile: cli, ...body });
 		for (const bad of [{ budgetUsd: 0 }, { budgetUsd: -1 }, { ref: "r".repeat(201) }, { pool: "p".repeat(101) }, { provider: "p".repeat(101) }]) expect(await refused({ operationId: `bad-${JSON.stringify(bad).length}`, ...bad }), JSON.stringify(bad)).toMatchObject({ status: 400, body: { code: "invalid" } });
 		expect((await call("ada", "POST", `/api/coding/threads/${id}/steer`, { text: "x", interrupt: "yes" })).status).toBe(400);
 		const read = (await call("ada", "GET", `/api/coding/threads/${id}`)).body;
@@ -69,18 +71,49 @@ describe("coding REST routes", () => {
 		expect(read).not.toHaveProperty("leaseHolder");
 	});
 
-	it("preserves an Amp model profile and its effort through REST and Forge", async () => {
+	it("preserves an Amp model profile and its effort through REST and Forge, as a provider and a model", async () => {
 		const profile = { provider: "openai", model: "gpt-6.1-sol", effort: "high" };
 		const started = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Use this Amp model", harness: "amp", operationId: "rest-amp-model", profile });
 		expect(started.status).toBe(201);
-		expect((await s.store.get(started.body.threadId))!.profile).toEqual(profile);
-		expect((await call("ada", "GET", `/api/coding/threads/${started.body.threadId}`)).body.profile).toEqual(profile);
+		const saved = { providerId: "openai", model: "gpt-6.1-sol", effort: "high" };
+		expect((await s.store.get(started.body.threadId))!.profile).toEqual(saved);
+		expect((await call("ada", "GET", `/api/coding/threads/${started.body.threadId}`)).body.profile).toEqual(saved);
+	});
+
+	it("never starts a thread without the model it runs on: 400 for a missing or half-named profile, for every harness, and nothing is made", async () => {
+		const before = (await call("ada", "GET", "/api/coding/threads")).body.threads.length;
+		const bare = (harness: string | undefined, over: object = {}) => call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", ...(harness ? { harness } : {}), operationId: `bare-${Math.random()}`, ...over });
+		for (const harness of [undefined, "pi", "claude-code", "codex", "mistral-vibe", "amp"]) {
+			const missing = await bare(harness);
+			expect(missing, String(harness)).toMatchObject({ status: 400, body: { code: "invalid" } });
+			expect(missing.body.error).toMatch(/needs a model: profile is required/);
+		}
+		for (const [profile, said] of [
+			[null, /profile is required/],
+			["gpt-5", /must be an object/],
+			[{}, /providerId is required/],
+			[{ model: "gpt-5" }, /providerId is required/],
+			[{ providerId: "openai" }, /model is required/],
+			[{ providerId: "openai", model: "  " }, /model is required/],
+			[{ providerId: 4, model: "gpt-5" }, /providerId is required/],
+			[{ providerId: "openai", model: "gpt-5", effort: 3 }, /effort must be a short word/],
+			[{ providerId: "x".repeat(201), model: "gpt-5" }, /at most 200/],
+		] as const) {
+			expect(await bare("pi", { profile }), JSON.stringify(profile)).toMatchObject({ status: 400, body: { code: "invalid", error: expect.stringMatching(said) } });
+		}
+		expect((await call("ada", "GET", "/api/coding/threads")).body.threads).toHaveLength(before);
+		// Someone with no grant is told that first, not what their request lacks.
+		expect(await call("eve", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "x" })).toMatchObject({ status: 403 });
+		// A complete one is accepted, with the thinking it asks for kept.
+		const ok = await bare("pi", { profile: { providerId: "own:pv_1", model: "local", thinking: "high" } });
+		expect(ok.status).toBe(201);
+		expect((await s.store.get(ok.body.threadId))!.profile).toEqual({ providerId: "own:pv_1", model: "local", thinking: "high" });
 	});
 
 	it("starts a thread (201), the same operation again is the same thread (200), and lists, reads, steers and archives it", async () => {
-		const first = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "claude-code", operationId: "rest-1" });
+		const first = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "claude-code", profile: cli, operationId: "rest-1" });
 		expect(first.status).toBe(201);
-		const again = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "claude-code", operationId: "rest-1" });
+		const again = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "claude-code", profile: cli, operationId: "rest-1" });
 		expect(again).toMatchObject({ status: 200, body: { threadId: first.body.threadId, created: false } });
 		const id = first.body.threadId;
 		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "Done. Branch ready." }, { outcome: "completed", text: "More." }]) } }).step(id);
@@ -108,13 +141,13 @@ describe("coding REST routes", () => {
 		await s.grantAll("bo", { requiresApproval: true });
 		const bo = { actor: { ownerId: "bo", role: "member" }, via: "session" };
 		people.bo = bo;
-		const start = await call("bo", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "t", harness: "claude-code", operationId: "bo-1" });
+		const start = await call("bo", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "t", harness: "claude-code", profile: cli, operationId: "bo-1" });
 		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) } }).step(start.body.threadId);
 		await s.commit(start.body.threadId, "x.txt", "x");
 		const push = await call("bo", "POST", `/api/coding/threads/${start.body.threadId}/push`);
 		expect(push).toMatchObject({ status: 202, body: { status: "approval_required" } });
 		await s.pool.query("update pim_forge.forge_pools set enabled = false");
-		const none = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "t", operationId: "nopool-1" });
+		const none = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "t", profile: { providerId: "faux", model: "faux-model" }, operationId: "nopool-1" });
 		expect(none).toMatchObject({ status: 503, body: { code: "unavailable" } });
 		expect((await call("ada", "GET", "/api/coding/threads")).status).toBe(200);
 		await s.pool.query("update pim_forge.forge_pools set enabled = true");

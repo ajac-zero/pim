@@ -17,6 +17,16 @@ describe("the tools of a Pim agent", () => {
 		expect(description).not.toMatch(/a person reviews and merges|you can't push or merge/);
 	});
 
+	it("always asks for the model a coding thread runs on: profile is required, with a provider and a model, and nothing in the tool says to leave it out", () => {
+		const start = tools.find((t) => t.name === "coding_start") as unknown as { description: string; parameters: { required: string[]; properties: { profile: { required: string[]; properties: Record<string, { minLength?: number }> } } } };
+		expect(start.parameters.required).toEqual(expect.arrayContaining(["repo", "task", "profile"]));
+		expect(start.parameters.properties.profile.required.sort()).toEqual(["model", "provider"]);
+		expect(start.parameters.properties.profile.properties.provider!.minLength).toBe(1);
+		expect(start.parameters.properties.profile.properties.model!.minLength).toBe(1);
+		expect(start.description).toContain("profile is required");
+		expect(JSON.stringify(start)).not.toMatch(/leave it out|deployment's default|Amp default/);
+	});
+
 	it("has one tool for triggers, scheduled tasks and connector watches, apart from the person's grant for a computer source", () => {
 		expect(registered.filter((n) => /trigger|schedul|watch|connector_event/.test(n)).sort()).toEqual(["trigger", "trigger_computer_grant"]);
 	});

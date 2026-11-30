@@ -150,7 +150,10 @@ function messageContent(content: unknown, names: Map<string, string>): { text: s
 	for (const block of Array.isArray(content) ? content : typeof content === "string" ? [{ type: "text", text: content }] : []) {
 		const b = object(block);
 		if (b.type === "text" && typeof b.text === "string") { words.push(b.text); parts.push({ type: "text", text: b.text }); }
-		else if (b.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
+		else if (b.type === "thinking") {
+			// Reasoning is shown apart from the message's words, which never carry it.
+			if (typeof b.thinking === "string" && b.thinking.trim()) parts.push({ type: "thinking", text: cap(b.thinking, AMP_MAX_MESSAGE_CHARS) });
+		} else if (b.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
 			const name = b.name.slice(0, 100);
 			names.set(b.id, name);
 			parts.push({ type: "toolCall", id: b.id, name, arguments: toolArguments(b.input) });
@@ -158,7 +161,7 @@ function messageContent(content: unknown, names: Map<string, string>): { text: s
 			const part = toolResultPart(b, names);
 			if (part === null) words.push("[tool_result]");
 			else if (part !== "pending") parts.push(part);
-		} else if (typeof b.type === "string" && b.type !== "thinking") words.push(`[${b.type.slice(0, 40)}]`);
+		} else if (typeof b.type === "string") words.push(`[${b.type.slice(0, 40)}]`);
 	}
 	return { text: cap(words.join("\n"), AMP_MAX_MESSAGE_CHARS), parts };
 }

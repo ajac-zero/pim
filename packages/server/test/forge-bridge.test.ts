@@ -23,6 +23,8 @@ import { ADA, createTurnRig, fauxAssistantMessage } from "./support/turn.ts";
 
 const REPO = "https://github.com/acme/app";
 const ada: Actor = { ownerId: ADA, role: "member" };
+/** Every start names the model it runs on. */
+const profile = { providerId: "faux", model: "faux-model" };
 
 describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 	let stack: Stack;
@@ -56,7 +58,7 @@ describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 	const wakes = () => deliverForgeWakes({ forge, forgeDb: forgeDb(), runtime: stack.runtime, inbox: rig.runner.inbox, onUnroutable: (id, why) => unroutable.push(`${id}: ${why}`) });
 
 	it("shows a coding thread in the sidebar and its transcript in a coding topic, in order, and survives an owner id Live can't project", async () => {
-		const { threadId } = await forge.start(ada, { operationId: "op-1", task: "Fix the flaky login test\nand add a regression test", repo: REPO, chatId: chat });
+		const { threadId } = await forge.start(ada, { operationId: "op-1", task: "Fix the flaky login test\nand add a regression test", repo: REPO, chatId: chat, profile });
 		await store.locked(threadId, async (q) => {
 			await store.setState(q, threadId, "running");
 			await store.appendEvent(q, threadId, { kind: "message", role: "assistant", data: { text: "Looking at it", toolCalls: [{ id: "t1", name: "read", arguments: { path: "a.ts" } }] } });
@@ -64,7 +66,7 @@ describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 			await store.appendEvent(q, threadId, { kind: "message", role: "assistant", data: { text: "Fixed." }, costUsd: 0.25 });
 		});
 		// An owner id that isn't Pim's (Forge doesn't check) must not stop anyone else's projection.
-		await forge.start({ ownerId: "ada", role: "member" }, { operationId: "op-x", task: "x", repo: REPO });
+		await forge.start({ ownerId: "ada", role: "member" }, { operationId: "op-x", task: "x", repo: REPO, profile });
 		await projector.drainAll();
 
 		const sidebar = await sidebarPage(stack.live, ADA);
@@ -85,7 +87,7 @@ describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 	});
 
 	it("wakes the chat that started a thread once, as a coding_wake the agent answers, and leaves other topics for their own consumers", async () => {
-		const { threadId } = await forge.start(ada, { operationId: "op-2", task: "Bump the dependency", repo: REPO, chatId: chat });
+		const { threadId } = await forge.start(ada, { operationId: "op-2", task: "Bump the dependency", repo: REPO, chatId: chat, profile });
 		await store.locked(threadId, async (q) => {
 			await store.appendEvent(q, threadId, { kind: "message", role: "assistant", data: { text: "done" }, costUsd: 0.1 });
 			await store.emitCompletionWake(q, { threadId, chatId: chat }, "op-2", "completed", "Opened a pull request.");
@@ -112,7 +114,7 @@ describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 	});
 
 	it("keeps a coding thread's cost under the chat that started it, once, and projects tool steps recorded as an Amp thread's are", async () => {
-		const { threadId } = await forge.start(ada, { operationId: "op-amp", task: "Fix it", repo: REPO, chatId: chat });
+		const { threadId } = await forge.start(ada, { operationId: "op-amp", task: "Fix it", repo: REPO, chatId: chat, profile });
 		await store.locked(threadId, async (q) => {
 			await store.appendEvent(q, threadId, { kind: "message", role: "assistant", sourceCursor: "orb:1", data: { text: "Reading.", parts: [{ type: "text", text: "Reading." }, { type: "toolCall", id: "toolu_1", name: "Read", arguments: { path: "a.ts" } }] } });
 			await store.appendEvent(q, threadId, { kind: "model_call", costUsd: 0.12, tokensIn: 7, tokensOut: 9, sourceCursor: "usage:msg:1", data: { via: "orb", model: "claude-opus-4-5", cacheReadTokens: 40 } });
@@ -135,7 +137,7 @@ describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 
 	it("reports and drops a wake whose chat does not exist instead of retrying it forever", async () => {
 		const gone = "99999999-9999-4999-8999-999999999999";
-		const { threadId } = await forge.start(ada, { operationId: "op-3", task: "Orphan", repo: REPO, chatId: gone });
+		const { threadId } = await forge.start(ada, { operationId: "op-3", task: "Orphan", repo: REPO, chatId: gone, profile });
 		await store.locked(threadId, (q) => store.emitCompletionWake(q, { threadId, chatId: gone }, "op-3", "failed"));
 		expect(await wakes()).toBe(1);
 		expect(unroutable).toHaveLength(1);

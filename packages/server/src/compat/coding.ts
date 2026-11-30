@@ -131,7 +131,7 @@ const entriesOf = (e: { seq: number | string; role: string | null; data: any; at
 							return r?.type === "tool-result" ? { role: "toolResult", toolCallId: r.id, toolName: r.name, content: r.content, isError: r.error, timestamp: m.timestamp } : null;
 						})()
 					: m.role === "assistant"
-						? { role: "assistant", content: m.parts.flatMap((p): Record<string, unknown>[] => (p.type === "text" ? [{ type: "text", text: p.text }] : p.type === "tool-call" ? [{ type: "toolCall", id: p.id, name: p.name, arguments: p.arguments ?? {} }] : [])), timestamp: m.timestamp, stopReason: "stop" }
+						? { role: "assistant", content: m.parts.flatMap((p): Record<string, unknown>[] => (p.type === "text" ? [{ type: "text", text: p.text }] : p.type === "thinking" ? [{ type: "thinking", thinking: p.text }] : p.type === "tool-call" ? [{ type: "toolCall", id: p.id, name: p.name, arguments: p.arguments ?? {} }] : [])), timestamp: m.timestamp, stopReason: "stop" }
 						: null;
 		return model ? [{ id: m.id === String(e.seq) ? Number(e.seq) : m.id, kind: "pi.message", model: [model] }] : [];
 	});

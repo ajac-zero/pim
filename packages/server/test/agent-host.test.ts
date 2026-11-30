@@ -530,7 +530,10 @@ real("the default agent host", () => {
 	}, 180_000);
 
 	it("starts a coding thread only under an admin's grant, through Forge", async () => {
-		await say("start a coding thread", toolUse(fauxToolCall("coding_start", { task: "Fix the flaky test", repo: REPO })));
+		// Every thread runs on a model that is named: a pi thread's is one of the person's own providers' (added below), and an Amp thread's is Amp's.
+		let pi = { provider: "own:pv_none", model: "tiny" };
+		const ampModel = { provider: "openai", model: "gpt-6.1-sol" };
+		await say("start a coding thread", toolUse(fauxToolCall("coding_start", { task: "Fix the flaky test", repo: REPO, profile: pi })));
 		expect((await results("coding_start"))[0]).toMatch(/no-coding-grant/);
 		// With no sandbox pool to run a thread in, and no Amp to run one in an orb, the prompt says coding is unavailable; the pool made below takes the line away.
 		expect(await transcript()).toContain("Coding threads are unavailable");
@@ -539,10 +542,21 @@ real("the default agent host", () => {
 		expect((await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["coding:start", "coding:steer"], repositories: ["github.com/acme/*"], pools: ["default"] })).status).toBe(201);
 		const forgeDb = d.stack.admin as unknown as ForgeDb;
 		await new ForgeScheduler(forgeDb, new (await import("@pim/forge/store")).ForgeStore(forgeDb), Date.now).upsertPool({ poolId: "default", provider: "local", size: 10 });
-		await say("try again", toolUse(fauxToolCall("coding_start", { task: "Fix the flaky test", repo: REPO })));
+		const added = await web.call("POST", "/api/providers", { name: "Local", url: "http://127.0.0.1:9/v1", models: ["tiny"], key: "sk-local" });
+		expect(added.status).toBe(201);
+		pi = { provider: `own:${added.json.provider.id}`, model: "tiny" };
+		// A start that names no model, or half of one, is refused where it starts, with nothing recorded and nothing defaulted.
+		const none = (await d.stack.admin.query("SELECT 1 FROM pim_forge.forge_threads WHERE owner_id = $1", [ownerId])).rowCount;
+		for (const profile of [undefined, {}, { provider: "faux" }, { model: "m" }, { provider: "faux", model: " " }]) {
+			await say("no model", toolUse(fauxToolCall("coding_start", { task: "Fix the flaky test", repo: REPO, ...(profile ? { profile } : {}) } as never)));
+			expect((await results("coding_start")).at(-1), JSON.stringify(profile)).toMatch(/profile/);
+		}
+		expect((await d.stack.admin.query("SELECT 1 FROM pim_forge.forge_threads WHERE owner_id = $1", [ownerId])).rowCount).toBe(none);
+		await say("try again", toolUse(fauxToolCall("coding_start", { task: "Fix the flaky test", repo: REPO, profile: pi })));
 		const threads = (await d.stack.admin.query("SELECT thread_id, repo, task FROM pim_forge.forge_threads WHERE owner_id = $1", [ownerId])).rows;
 		expect(threads).toHaveLength(1);
 		expect(threads[0]).toMatchObject({ task: "Fix the flaky test" });
+		expect((await d.stack.admin.query("SELECT profile FROM pim_forge.forge_threads WHERE thread_id = $1", [threads[0].thread_id])).rows[0].profile).toEqual({ providerId: pi.provider, model: "tiny" });
 		expect((await results("coding_start")).at(-1)).toContain(threads[0].thread_id);
 		// A pi thread asked to run on a model the person doesn't have is refused where it starts, with nothing recorded.
 		const threadsNow = (await d.stack.admin.query("SELECT 1 FROM pim_forge.forge_threads WHERE owner_id = $1", [ownerId])).rowCount;
@@ -594,7 +608,7 @@ real("the default agent host", () => {
 		const id = threads[0].thread_id;
 		await say("stop it", toolUse(fauxToolCall("coding_stop", { thread: id })));
 		expect(JSON.parse((await results("coding_stop")).at(-1)!)).toMatchObject({ thread_id: id });
-		await say("start another", toolUse(fauxToolCall("coding_start", { task: "A second one", repo: REPO })));
+		await say("start another", toolUse(fauxToolCall("coding_start", { task: "A second one", repo: REPO, profile: pi })));
 		const second = (await d.stack.admin.query("SELECT thread_id FROM pim_forge.forge_threads WHERE owner_id = $1 AND task = 'A second one'", [ownerId])).rows[0].thread_id as string;
 		await say("end it", toolUse(fauxToolCall("coding_stop", { thread: second, archive: true })));
 		expect(JSON.parse((await results("coding_stop")).at(-1)!)).toEqual({ thread_id: second, status: "archived" });
@@ -630,6 +644,9 @@ real("the default agent host", () => {
 		await web.call("DELETE", `/api/admin/coding-grants/${ownerId}/${granted.json.grantId}`);
 	}, 120_000);
 	it("lets an admin list, give and revoke coding access, and an amp thread needs no pool", async () => {
+		// The model each thread names: refused for the grant before it is looked at, or an Amp model, which is Amp's to know.
+		const pi = { provider: "faux", model: "m" };
+		const ampModel = { provider: "openai", model: "gpt-6.1-sol" };
 		const forgeDb = d.stack.admin as unknown as ForgeDb;
 		const access = (await web.call("GET", "/api/admin/coding-access")).json;
 		expect(access.harnesses.find((h: { id: string }) => h.id === "amp")).toMatchObject({ available: true, runsIn: "orb" });
@@ -644,7 +661,7 @@ real("the default agent host", () => {
 		expect((await web.call("DELETE", `/api/admin/coding-grants/${ownerId}/${listed[0].grantId}`)).status).toBe(200);
 		expect((await web.call("GET", "/api/admin/coding-grants")).json.grants).toEqual([]);
 		expect(await forgeRows()).toEqual([]);
-		await say("start one", toolUse(fauxToolCall("coding_start", { task: "Nope", repo: REPO, harness: "amp" })));
+		await say("start one", toolUse(fauxToolCall("coding_start", { task: "Nope", repo: REPO, harness: "amp", profile: ampModel })));
 		expect((await results("coding_start")).at(-1)).toMatch(/no-coding-grant/);
 
 		// With no sandbox pool and Amp set up, a grant for a host-less repository pattern is enough, and an agent that names no harness gets amp.
@@ -655,14 +672,14 @@ real("the default agent host", () => {
 		expect(rows.map((r) => r.permission)).toEqual(["coding:abort", "coding:pr", "coding:push", "coding:start", "coding:steer"]);
 		expect(rows.every((r) => r.source_grant_id === given.json.grantId)).toBe(true);
 		const before = (await d.stack.admin.query("SELECT 1 FROM pim_forge.forge_threads WHERE owner_id = $1", [ownerId])).rowCount!;
-		await say("start one", toolUse(fauxToolCall("coding_start", { task: "Update the docs", repo: REPO })));
+		await say("start one", toolUse(fauxToolCall("coding_start", { task: "Update the docs", repo: REPO, profile: ampModel })));
 		const started = (await d.stack.admin.query("SELECT harness, repo FROM pim_forge.forge_threads WHERE owner_id = $1 ORDER BY created_at DESC LIMIT 1", [ownerId])).rows[0];
 		expect((await d.stack.admin.query("SELECT 1 FROM pim_forge.forge_threads WHERE owner_id = $1", [ownerId])).rowCount).toBe(before + 1);
 		expect(started).toMatchObject({ harness: "amp", repo: REPO });
 		// A sandbox harness still needs a pool the grant covers, and a repository outside the grant is refused.
-		await say("start another", toolUse(fauxToolCall("coding_start", { task: "Nope", repo: REPO, harness: "pi" })));
+		await say("start another", toolUse(fauxToolCall("coding_start", { task: "Nope", repo: REPO, harness: "pi", profile: pi })));
 		expect((await results("coding_start")).at(-1)).toMatch(/no compute pool/);
-		await say("start a third", toolUse(fauxToolCall("coding_start", { task: "Nope", repo: "https://github.com/other/app", harness: "amp" })));
+		await say("start a third", toolUse(fauxToolCall("coding_start", { task: "Nope", repo: "https://github.com/other/app", harness: "amp", profile: ampModel })));
 		expect((await results("coding_start")).at(-1)).toMatch(/repository-not-granted/);
 
 		// Guests are never granted, nor are accounts that don't exist or permissions that aren't coding's.

@@ -174,7 +174,14 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 	it("a pi thread started over the Gate is provisioned, runs its turn through pi-durable, and wakes the chat", async () => {
 		codeModel.setResponses([fauxAssistantMessage(fauxToolCall("bash", { command: "make build" }), { stopReason: "toolUse" }), fauxAssistantMessage("Built it.")]);
 		chatModel.setResponses([fauxAssistantMessage("The build thread is done.")]);
-		const started = await web.call("POST", "/api/coding/threads", { operationId: "role-pi", task: "Build the project", repo: REPO, harness: "pi", chat: chatId });
+		// The Gate takes no thread without the model it runs on: a clear 400, for the page's form and every other client, and nothing is made.
+		for (const profile of [undefined, { providerId: "codefaux" }, { model: "m" }]) {
+			const refused = await web.call("POST", "/api/coding/threads", { operationId: "role-bare", task: "Build the project", repo: REPO, harness: "pi", ...(profile ? { profile } : {}), chat: chatId });
+			expect(refused.status, JSON.stringify(profile)).toBe(400);
+			expect(refused.json).toMatchObject({ code: "invalid", error: expect.stringMatching(/profile/) });
+		}
+		expect((await d.stack.admin.query("select 1 from pim_forge.forge_threads where start_operation = 'role-bare'")).rows).toEqual([]);
+		const started = await web.call("POST", "/api/coding/threads", { operationId: "role-pi", task: "Build the project", repo: REPO, harness: "pi", profile: { providerId: "codefaux", model: "m" }, chat: chatId });
 		expect(started.status).toBe(201);
 		const id = started.json.threadId as string;
 		await threadIs(id, "idle");
@@ -198,7 +205,7 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 		expect((await web.call("GET", "/api/coding/threads")).json.threads).toEqual([expect.objectContaining({ id, repo: REPO, state: "idle", lastSeenAt: null, lastTurnEndedAt: expect.any(Number) })]);
 		expect((await web.call("POST", `/api/coding/threads/${id}/seen`)).json).toEqual({ seen: true });
 		// The same start again is the same thread, over HTTP.
-		expect((await web.call("POST", "/api/coding/threads", { operationId: "role-pi", task: "Build the project", repo: REPO, harness: "pi", chat: chatId })).json).toMatchObject({ threadId: id, created: false });
+		expect((await web.call("POST", "/api/coding/threads", { operationId: "role-pi", task: "Build the project", repo: REPO, harness: "pi", profile: { providerId: "codefaux", model: "m" }, chat: chatId })).json).toMatchObject({ threadId: id, created: false });
 		await waitFor("the wake in the chat", async () => ((await chatHeard()).some((t) => t.includes(`[Coding thread ${id}] It finished its turn.`)) ? true : undefined), 60_000);
 		const wakes = (await d.stack.admin.query("select dedupe_key, delivered_at from pim_forge.forge_outbox where topic = 'wake' and thread_id = $1", [id])).rows;
 		expect(wakes.map((w) => w.dedupe_key)).toEqual([`coding:${id}:role-pi`]);
@@ -259,6 +266,11 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 		await d.stack.admin.query("insert into pim_forge.forge_events (thread_id, seq, kind, role, data) select $1, max(seq) + 1, 'message', 'assistant', $2 from pim_forge.forge_events where thread_id = $1", [id, { text: "Live now." }]);
 		const live = await next();
 		expect(live).toMatchObject({ type: "events", events: [{ type: "entry_appended", entry: { kind: "pi.message", model: [{ role: "assistant", content: [{ type: "text", text: "Live now." }] }] } }] });
+		// What an agent reasoned comes with its message: as a thinking block of the entry the page folds in, and as a part of the transcript's message.
+		await d.stack.admin.query("insert into pim_forge.forge_events (thread_id, seq, kind, role, data) select $1, max(seq) + 1, 'message', 'assistant', $2 from pim_forge.forge_events where thread_id = $1", [id, { text: "Reasoned.", thinking: "The greeting is built twice." }]);
+		const thought = await next();
+		expect(thought.events[0].entry.model[0].content).toEqual([{ type: "thinking", thinking: "The greeting is built twice." }, { type: "text", text: "Reasoned." }]);
+		expect((await web.call("GET", `/api/coding/threads/${id}/transcript`)).json.messages.at(-1).parts).toEqual([{ type: "thinking", text: "The greeting is built twice." }, { type: "text", text: "Reasoned." }]);
 		// An Amp thread's messages carry their tool steps in `parts`: the call on the assistant's, the result on the wordless user message after it.
 		const add = (role: string, data: object) => d.stack.admin.query("insert into pim_forge.forge_events (thread_id, seq, kind, role, data) select $1, max(seq) + 1, 'message', $2, $3 from pim_forge.forge_events where thread_id = $1", [id, role, data]);
 		await add("assistant", { text: "", parts: [{ type: "toolCall", id: "toolu_1", name: "Bash", arguments: { cmd: "ls" } }] });
@@ -270,7 +282,7 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 		await reader.cancel();
 		// A caller that doesn't ask for a stream gets the log, from `since`, with where to ask next.
 		const log = (await web.call("GET", `/api/coding/threads/${id}/log?since=0`)).json;
-		expect(log.events.at(-3)).toMatchObject({ kind: "message", data: { text: "Live now." } });
+		expect(log.events.at(-4)).toMatchObject({ kind: "message", data: { text: "Live now." } });
 		expect(log.next).toBe(Number(log.events.at(-1).seq));
 		expect((await web.call("GET", `/api/coding/threads/${id}/log?since=${log.next}`)).json).toEqual({ events: [], next: log.next });
 		expect((await web.call("GET", `/api/coding/threads/${id}/diff`)).json).toEqual({ since: null, head: null, diff: "", truncated: false });
@@ -315,7 +327,7 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 	}, 90_000);
 
 	it("a claude-code thread waits for the person's login, then runs on it once connected", async () => {
-		const started = await web.call("POST", "/api/coding/threads", { operationId: "role-claude", task: "Fix the greeting", repo: REPO, harness: "claude-code", chat: chatId });
+		const started = await web.call("POST", "/api/coding/threads", { operationId: "role-claude", task: "Fix the greeting", repo: REPO, harness: "claude-code", profile: { providerId: "claude-code", model: "default" }, chat: chatId });
 		expect(started.status).toBe(201);
 		const id = started.json.threadId as string;
 		await waitFor("the login wait", async () => ((await state(id)).stateReason === "login_required" ? true : undefined));

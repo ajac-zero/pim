@@ -110,5 +110,7 @@ export class ScriptedPort implements TurnPort {
 	}
 }
 
-export const startReq = (operationId: string, over: Partial<Parameters<Forge["start"]>[1]> = {}) => ({ operationId, task: "Fix the login bug", repo: REPO, chatId: "chat-1", ...over });
+/** The model a thread of this harness is started on: Pi's is the faux model the Pi tests serve, a CLI's is its own (`default`), as every start names one. */
+export const profileFor = (harness?: string) => (harness && harness !== "pi" ? { providerId: harness, model: "default" } : { providerId: "faux", model: "faux-model" });
+export const startReq = (operationId: string, over: Partial<Parameters<Forge["start"]>[1]> = {}) => ({ operationId, task: "Fix the login bug", repo: REPO, chatId: "chat-1", profile: profileFor(over.harness), ...over });
 export type { Harness };

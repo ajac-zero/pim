@@ -2,7 +2,7 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-export type MockMessage = { messageId: string; role: "user" | "assistant"; createdAt: number; content: { type: "text"; text: string }[] };
+export type MockMessage = { messageId: string; role: "user" | "assistant"; createdAt: number; content: ({ type: "text"; text: string } | Record<string, unknown>)[] };
 
 export class MockAmp {
 	server!: Server;
@@ -31,6 +31,11 @@ export class MockAmp {
 	say(threadId: string, role: "user" | "assistant", text: string) {
 		const t = this.threads.get(threadId)!;
 		t.messages.push({ messageId: String(t.messages.length + 1), role, createdAt: Date.now(), content: [{ type: "text", text }] });
+	}
+	/** A message of the given content blocks, such as the reasoning an agent printed before its words. */
+	sayBlocks(threadId: string, role: "user" | "assistant", content: MockMessage["content"]) {
+		const t = this.threads.get(threadId)!;
+		t.messages.push({ messageId: String(t.messages.length + 1), role, createdAt: Date.now(), content });
 	}
 	deliver(threadId: string) {
 		const t = this.threads.get(threadId)!;

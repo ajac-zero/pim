@@ -215,13 +215,6 @@ function fakeApi(thread = view(), messages: TranscriptMessage[] = []) {
     start: vi.fn<CodingApi["start"]>(async () => view({ id: "t2" })),
     thread: vi.fn<CodingApi["thread"]>(async () => thread),
     transcript: vi.fn<CodingApi["transcript"]>(async () => ({ messages })),
-    diff: vi.fn<CodingApi["diff"]>(async () => ({
-      since: "abc",
-      head: null,
-      diff: "",
-      truncated: false,
-    })),
-    tests: vi.fn<CodingApi["tests"]>(async () => ({ runs: [] })),
     steer: vi.fn<CodingApi["steer"]>(async () => thread),
     abort: vi.fn<CodingApi["abort"]>(async () =>
       view({ state: "idle", stateReason: "aborted" }),
@@ -321,6 +314,18 @@ const modelSettings: ModelSettings = {
   chatgptImages: { connected: false, email: null },
   providers: [],
 };
+
+/** Choose the space's one model in the start form's menu, as a person does. */
+const chooseModel = async () =>
+  fireEvent.change(await screen.findByRole("combobox", { name: /Model/ }), {
+    target: { value: JSON.stringify([model.provider, model.id]) },
+  });
+
+/** Type the model a harness other than Pi is started on. */
+const typeModel = (value: string) =>
+  fireEvent.change(screen.getByRole("textbox", { name: /Model/ }), {
+    target: { value },
+  });
 
 function renderWith(
   api: CodingApi,
@@ -474,6 +479,10 @@ describe("the start form", () => {
     fireEvent.click(start);
     expect(screen.getByText("Enter the repository's address.")).toBeTruthy();
     expect(screen.getByText("Say what the thread should do.")).toBeTruthy();
+    // No model is chosen for the person: the form waits for one.
+    expect(
+      screen.getByText("Choose the model the thread runs on."),
+    ).toBeTruthy();
     expect(field(/Repository/).getAttribute("aria-invalid")).toBe("true");
 
     fireEvent.change(field(/Repository/), {
@@ -488,6 +497,38 @@ describe("the start form", () => {
     expect(api.start).not.toHaveBeenCalled();
   });
 
+  it("offers no model until one is chosen, and sends nothing without it", async () => {
+    const { api } = fakeApi();
+    renderWith(api, CodingPage);
+    const menu = (await screen.findByRole("combobox", {
+      name: /Model/,
+    })) as HTMLSelectElement;
+    // Nothing is selected for the person, and the empty choice can't be picked again.
+    expect(menu.value).toBe("");
+    const empty = within(menu).getByRole("option", {
+      name: "Choose a model",
+    }) as HTMLOptionElement;
+    expect(empty.disabled).toBe(true);
+    expect(
+      within(menu)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Choose a model", "Model"]);
+    fireEvent.change(field(/Repository/), {
+      target: { value: "https://github.com/acme/widgets" },
+    });
+    fireEvent.change(field(/Task/), { target: { value: "Fix it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(
+      screen.getByText("Choose the model the thread runs on."),
+    ).toBeTruthy();
+    expect(menu.getAttribute("aria-invalid")).toBe("true");
+    expect(api.start).not.toHaveBeenCalled();
+    await chooseModel();
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+  });
+
   it("starts the thread with what was given and opens its page", async () => {
     const { api } = fakeApi();
     const router = renderWith(api, CodingPage, "/coding");
@@ -499,6 +540,7 @@ describe("the start form", () => {
     );
     fireEvent.change(field(/Task/), { target: { value: " Fix it " } });
     fireEvent.change(field(/Budget/), { target: { value: "5" } });
+    await chooseModel();
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
     expect(api.start.mock.calls[0]).toEqual([
@@ -506,6 +548,7 @@ describe("the start form", () => {
         repo: "https://github.com/acme/widgets",
         task: "Fix it",
         budgetUsd: 5,
+        profile: { providerId: "test", model: "model" },
         operationId: expect.any(String),
       },
     ]);
@@ -527,6 +570,7 @@ describe("the start form", () => {
       },
     );
     fireEvent.change(field(/Task/), { target: { value: "Fix it" } });
+    await chooseModel();
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     expect((await screen.findByRole("alert")).textContent).toBe(
       "No coding grant covers that repository. Ask an admin for access.",
@@ -1129,6 +1173,144 @@ describe("a thread's page", () => {
     ).toBeTruthy();
   });
 
+  it("shows what the agent reasoned, folded to a line, from the transcript and as it arrives live", async () => {
+    const { api, connections } = fakeApi(view({ state: "running" }), [
+      {
+        id: "1",
+        role: "user",
+        parts: [{ type: "text", text: "Fix it" }],
+        timestamp: 1,
+      },
+      {
+        id: "2",
+        role: "assistant",
+        parts: [
+          { type: "thinking", text: "The failing test reads the clock." },
+          { type: "text", text: "Found the cause." },
+        ],
+        timestamp: 2,
+      },
+    ]);
+    threadPage(api);
+    expect(await screen.findByText("Found the cause.")).toBeTruthy();
+    // Folded to one line, opening to what the agent reasoned, before what it said.
+    const row = document.querySelector("li[data-kind=thinking]") as HTMLElement;
+    expect(row).toBeTruthy();
+    expect(within(row).getByText("Thought")).toBeTruthy();
+    const details = row.querySelector("details") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain("The failing test reads the clock.");
+    fireEvent.click(within(row).getByText("Thought"));
+    expect(
+      within(row).getByText("The failing test reads the clock."),
+    ).toBeTruthy();
+    expect(
+      row.compareDocumentPosition(
+        screen.getByText("Found the cause.").closest("li") as HTMLElement,
+      ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // What the stream appends has its reasoning too, with a heading for its line.
+    await waitFor(() => expect(connections).toHaveLength(1));
+    (connections[0] as Connection).send({
+      type: "events",
+      events: [
+        {
+          type: "entry_appended",
+          entry: assistantEntry("3", [
+            { type: "thinking", thinking: "**Checking the fix**\n\nRun it." },
+            { type: "text", text: "Fixed it." },
+          ]),
+        },
+      ],
+    } as unknown as CodingStreamMessage);
+    expect(await screen.findByText("Fixed it.")).toBeTruthy();
+    const rows = document.querySelectorAll("li[data-kind=thinking]");
+    expect(rows).toHaveLength(2);
+    expect(rows[1]?.querySelector("summary")?.textContent).toBe(
+      "Checking the fix",
+    );
+  });
+
+  it("shows each message the person sent once, however the transcript and the stream both give it", async () => {
+    const { api, connections } = fakeApi(view({ state: "running" }), [
+      {
+        id: "2",
+        role: "user",
+        parts: [{ type: "text", text: "Fix the parser" }],
+        timestamp: 1,
+      },
+      {
+        id: "3",
+        role: "assistant",
+        parts: [{ type: "text", text: "On it." }],
+        timestamp: 2,
+      },
+      {
+        id: "6",
+        role: "user",
+        parts: [{ type: "text", text: "Also add a test" }],
+        timestamp: 3,
+      },
+    ]);
+    threadPage(api);
+    expect(await screen.findByText("Also add a test")).toBeTruthy();
+    await waitFor(() => expect(connections).toHaveLength(1));
+    const first = connections[0] as Connection;
+    // The stream names the same messages again, its ids numbers where the transcript's are strings.
+    first.send(
+      snapshot([
+        { ...userEntry("2", "Fix the parser"), id: 2 } as never,
+        {
+          ...assistantEntry("3", [{ type: "text", text: "On it." }]),
+          id: 3,
+        } as never,
+        { ...userEntry("6", "Also add a test"), id: 6 } as never,
+      ]),
+    );
+    first.send({
+      type: "events",
+      events: [
+        {
+          type: "entry_appended",
+          entry: { ...userEntry("6", "Also add a test"), id: 6 },
+        },
+      ],
+    } as unknown as CodingStreamMessage);
+    await waitFor(() => expect(api.events).toHaveBeenCalled());
+    // The header's title repeats the task's first line, so the task is counted in the conversation.
+    const conversation = within(
+      screen.getByRole("list", { name: "Conversation" }),
+    );
+    expect(conversation.getAllByText("Fix the parser")).toHaveLength(1);
+    expect(conversation.getAllByText("Also add a test")).toHaveLength(1);
+    expect(conversation.getAllByText("On it.")).toHaveLength(1);
+  });
+
+  it("shows only the conversation: no Changes or Tests, and neither is fetched", async () => {
+    const { api } = fakeApi(view(), [
+      {
+        id: "1",
+        role: "user",
+        parts: [{ type: "text", text: "Fix it" }],
+        timestamp: 1,
+      },
+    ]);
+    threadPage(api);
+    expect(
+      await screen.findByRole("list", { name: "Conversation" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.queryByRole("tablist")).toBeNull();
+    for (const name of ["Changes", "Tests", "Thread"]) {
+      expect(screen.queryByText(name)).toBeNull();
+    }
+    // The page only reads the thread, its transcript and its stream.
+    expect(
+      Object.keys(api).filter((key) => /^(diff|tests)$/.test(key)),
+    ).toEqual([]);
+  });
+
   it("keeps the task to the transcript, with the rest of the thread's facts as one compact row", async () => {
     const { api } = fakeApi(
       view({ createdBy: { type: "agent", agent: "a1", chat: "chat-1" } }),
@@ -1534,7 +1716,11 @@ describe("the harness", () => {
     expect(
       within(header).queryByRole("link", { name: /All coding threads/ }),
     ).toBeNull();
-    expect(within(header).getByRole("tab", { name: "Changes" })).toBeTruthy();
+    // Only the conversation: no Changes or Tests to switch to.
+    expect(within(header).queryByRole("tab")).toBeNull();
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(screen.queryByText("Changes")).toBeNull();
+    expect(screen.queryByText("Tests")).toBeNull();
     expect(header.querySelector("[data-harness='claude-code']")).toBeTruthy();
   });
 
@@ -1566,12 +1752,24 @@ describe("the harness", () => {
     fireEvent.change(screen.getByRole("textbox", { name: /Task/ }), {
       target: { value: "Fix it" },
     });
+    // A CLI is asked for a model the person types; none is filled in.
+    expect(
+      (screen.getByRole("textbox", { name: /Model/ }) as HTMLInputElement)
+        .value,
+    ).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(
+      screen.getByText("Choose the model the thread runs on."),
+    ).toBeTruthy();
+    expect(api.start).not.toHaveBeenCalled();
+    typeModel("sonnet");
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
     expect(api.start.mock.calls[0]?.[0]).toMatchObject({
       repo: "https://github.com/acme/widgets",
       task: "Fix it",
       harness: "claude-code",
+      profile: { providerId: "claude-code", model: "sonnet" },
     });
   });
 
@@ -1744,9 +1942,13 @@ describe("connecting Codex", () => {
     fireEvent.change(screen.getByRole("textbox", { name: /Task/ }), {
       target: { value: "Fix it" },
     });
+    typeModel("default");
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
-    expect(api.start.mock.calls[0]?.[0]).toMatchObject({ harness: "codex" });
+    expect(api.start.mock.calls[0]?.[0]).toMatchObject({
+      harness: "codex",
+      profile: { providerId: "codex", model: "default" },
+    });
   });
 
   it("shows the page and the code to enter there, with nothing to paste, and polls until Codex is connected", async () => {
@@ -2151,10 +2353,12 @@ describe("connecting with an API key", () => {
     fireEvent.change(screen.getByRole("textbox", { name: /Task/ }), {
       target: { value: "Fix it" },
     });
+    typeModel("mistral-medium-3.5");
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
     expect(api.start.mock.calls[0]?.[0]).toMatchObject({
       harness: "mistral-vibe",
+      profile: { providerId: "mistral-vibe", model: "mistral-medium-3.5" },
     });
   });
 
@@ -2251,11 +2455,18 @@ describe("connecting with an API key", () => {
     fireEvent.change(screen.getByRole("textbox", { name: /Task/ }), {
       target: { value: "Fix it" },
     });
+    // Amp's model is named with its provider.
+    typeModel("gpt-6.1-sol");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(screen.getByText("Write the model as provider/model.")).toBeTruthy();
+    expect(api.start).not.toHaveBeenCalled();
+    typeModel("openai/gpt-6.1-sol");
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
     expect(vi.mocked(api.start).mock.calls[0]?.[0]).toMatchObject({
       harness: "amp",
       provider: "orbs",
+      profile: { providerId: "openai", model: "gpt-6.1-sol" },
     });
   });
 

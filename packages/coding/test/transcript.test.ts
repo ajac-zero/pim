@@ -103,6 +103,14 @@ describe("one message of a coding thread's transcript whole", () => {
 		expect(transcriptOutput([message("assistant", [], "empty")], "empty")).toBe("(nothing in that message)");
 	});
 
+	it("leaves out what the agent reasoned, which is the person's to read in the thread, so it never crowds out the answer a page cuts to fit", () => {
+		const answer = message("assistant", [{ type: "thinking", text: "r".repeat(2 * MESSAGE_CHARS) }, { type: "text", text: "Done: the test passes." }], "answered");
+		expect(transcriptText(answer)).toBe("Done: the test passes.");
+		expect(transcriptOutput([answer], "answered")).toBe("Done: the test passes.");
+		expect(pageTranscript([answer]).messages).toEqual([{ id: "answered", role: "assistant", text: "Done: the test passes." }]);
+		expect(pageTranscript([answer], { summary: true }).messages[0]!.text).toBe("Done: the test passes.");
+	});
+
 	it("pages a long message by lines, and says how to read on", () => {
 		const long = Array.from({ length: 5 }, (_, index) => `line ${index + 1}`).join("\n");
 		const messages = [said("assistant", long, "long")];

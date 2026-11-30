@@ -10,7 +10,7 @@ VERSION=v2.10.22
 SHA256=db0b3ccbe4cbdd3872ae7486ec4f6b0f85824632a0789f4da2e0a8518390483e
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-curl -fsSL -o "$TMP/nats.tar.gz" "https://github.com/nats-io/nats-server/releases/download/${VERSION}/nats-server-${VERSION}-linux-amd64.tar.gz"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$TMP/nats.tar.gz" "https://github.com/nats-io/nats-server/releases/download/${VERSION}/nats-server-${VERSION}-linux-amd64.tar.gz"
 echo "${SHA256}  $TMP/nats.tar.gz" | sha256sum -c -
 tar -xzf "$TMP/nats.tar.gz" -C "$TMP"
 SUDO=""

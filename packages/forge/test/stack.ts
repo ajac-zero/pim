@@ -25,7 +25,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user
 export const REPO = "https://github.com/acme/app";
 export const ada: Actor = { ownerId: "ada", role: "member" };
 
-export async function stack(o: { ampConfigured?: boolean } = {}) {
+export async function stack(o: { ampConfigured?: boolean; now?: number } = {}) {
 	const admin = new pg.Client(inject("pgUrl" as never) as string);
 	await admin.connect();
 	const name = `t_${process.pid}_${++seq}_${Date.now()}`;
@@ -46,7 +46,7 @@ export async function stack(o: { ampConfigured?: boolean } = {}) {
 	git(seed, "commit", "-m", "init");
 	git(seed, "push", bare, "main");
 
-	let now = Date.now();
+	let now = o.now ?? Date.now();
 	const clock = () => now;
 	const sandboxes = new LocalSandboxProvider(join(dir, "sandboxes"));
 	const gitHost = new LocalGitHost(sandboxes, { "acme/app": bare });

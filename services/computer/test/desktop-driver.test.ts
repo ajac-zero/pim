@@ -3,11 +3,23 @@
 // `desktop` job too, with PIM_REQUIRE_DESKTOP=1 so a missing one fails rather than skips).
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { parseWindows } from "../desktop-driver";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { desktopDriver, driverServer, parseWindows } from "../desktop-driver";
 import { DisplayClient } from "../pim-computer";
+
+function freePort(): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const probe = net.createServer();
+		probe.listen(0, "127.0.0.1", () => {
+			const { port } = probe.address() as { port: number };
+			probe.close(() => resolve(port));
+		});
+		probe.on("error", reject);
+	});
+}
 
 const ROOT = path.resolve(import.meta.dirname, "../../..");
 const available = (() => {
@@ -51,18 +63,67 @@ describe("Pim's desktop driver on parsing", () => {
 			{ id: 0x40000a, pid: 0, x: 0, y: 0, w: 1280, h: 800, title: "" },
 		]);
 	});
+
+	it("survives an aborted HTTP request without crashing the driver server", async () => {
+		const server = driverServer("secret", desktopDriver());
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const { port } = server.address() as { port: number };
+		try {
+			// Wait until the server has entered `for await (req)` and received the partial body chunk, then destroy the socket mid-stream and wait for the server-side request to close.
+			let socket!: net.Socket;
+			const aborted = new Promise<void>((resolve) => {
+				server.once("request", (req) => {
+					req.once("data", () => socket.destroy());
+					req.once("close", () => resolve());
+				});
+			});
+			socket = net.connect(port, "127.0.0.1", () => {
+				socket.write("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Length: 100\r\n\r\n{\"partial\":");
+			});
+			await aborted;
+			const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+				method: "POST",
+				headers: { authorization: "Bearer secret", "content-type": "application/json" },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+			});
+			expect(res.status).toBe(200);
+			expect((await res.json()) as Record<string, unknown>).toMatchObject({ id: 1, result: { serverInfo: { name: "pim-desktop-driver" } } });
+		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
 });
 
 describe.skipIf(!available && process.env.PIM_REQUIRE_DESKTOP !== "1")("Pim's desktop driver on a real display", () => {
 	let dir: string;
 	let displayd: ChildProcess;
+	let displaydLogs = "";
 	let client: DisplayClient;
 	let url: string;
 	const thread = "desktop-test";
 	const text = (result: { content: readonly unknown[] }) => (result.content as { type: string; text?: string }[]).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+	const readLogs = async () => {
+		const parts = [`displayd: ${displaydLogs.trim().slice(-1500) || "(empty)"}`];
+		const contexts = await fs.readdir(path.join(dir, "displays")).catch(() => [] as string[]);
+		for (const ctx of contexts) {
+			const ctxDir = path.join(dir, "displays", ctx);
+			const files = (await fs.readdir(ctxDir).catch(() => [] as string[])).filter((f) => f.endsWith(".log")).sort();
+			for (const file of files) {
+				const content = (await fs.readFile(path.join(ctxDir, file), "utf8").catch(() => "")).trim();
+				if (content) parts.push(`${ctx}/${file}: ${content.slice(-800)}`);
+			}
+		}
+		return parts.join("\n");
+	};
 	const call = async (tool: string, args: Record<string, unknown> = {}) => {
-		const result = await client.call(thread, tool, args);
-		return { ...result, text: text(result) };
+		try {
+			const result = await client.call(thread, tool, args);
+			return { ...result, text: text(result) };
+		} catch (error) {
+			const logs = await readLogs();
+			const message = error instanceof Error ? error.message : String(error);
+			throw new Error(`${message}\n--- display diagnostics ---\n${logs}`, { cause: error });
+		}
 	};
 	const until = async <T>(read: () => Promise<T>, ok: (value: T) => boolean): Promise<T> => {
 		const deadline = Date.now() + 30_000;
@@ -73,13 +134,18 @@ describe.skipIf(!available && process.env.PIM_REQUIRE_DESKTOP !== "1")("Pim's de
 		}
 	};
 
+	const dumpLogs = async () => {
+		console.error(await readLogs());
+	};
+
 	beforeAll(async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "desktop-driver-"));
 		await fs.mkdir(path.join(dir, "bin"));
 		await fs.writeFile(path.join(dir, "bin", "pim-test-app"), APP, { mode: 0o755 });
 		await fs.writeFile(path.join(dir, "token"), "secret\n");
 		await fs.mkdir("/tmp/.X11-unix", { recursive: true, mode: 0o1777 }).catch(() => {});
-		const port = 19_900 + (process.pid % 90);
+		const port = await freePort();
+		displaydLogs = "";
 		displayd = spawn(process.execPath, [path.join(ROOT, "services/displayd/src/main.js")], {
 			env: {
 				PATH: `${path.join(dir, "bin")}:${process.env.PATH}`,
@@ -90,18 +156,31 @@ describe.skipIf(!available && process.env.PIM_REQUIRE_DESKTOP !== "1")("Pim's de
 				DISPLAYD_PORT: String(port),
 				DISPLAYD_DRIVER_BIN: path.join(ROOT, "services/computer/desktop-driver.ts"),
 			},
-			stdio: "ignore",
+			stdio: ["ignore", "pipe", "pipe"],
 		});
+		const record = (chunk: Buffer) => {
+			if (displaydLogs.length < 16_000) displaydLogs += chunk.toString("utf8");
+		};
+		displayd.stdout?.on("data", record);
+		displayd.stderr?.on("data", record);
 		url = `http://127.0.0.1:${port}`;
 		client = new DisplayClient({ url, tokenFile: path.join(dir, "token") });
 		await until(() => client.leases(), (leases) => leases !== undefined);
 	}, 60_000);
 
+	afterEach(async (ctx) => {
+		if (ctx.task.result?.state === "fail") await dumpLogs();
+	});
+
 	afterAll(async () => {
 		// The display outlives displayd, as it does on a computer: release it first, which ends its processes.
 		await fetch(`${url}/release`, { method: "POST", headers: { authorization: "Bearer secret", "content-type": "application/json" }, body: JSON.stringify({ threadId: thread }) }).catch(() => undefined);
 		await until(async () => (await client.leases())?.some((one) => one.threadId === thread && one.state !== "gone"), (held) => !held);
-		displayd?.kill("SIGTERM");
+		if (displayd && displayd.exitCode === null) {
+			const exited = new Promise<void>((resolve) => displayd.once("exit", () => resolve()));
+			displayd.kill("SIGTERM");
+			await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 3_000))]);
+		}
 		await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
 	});
 

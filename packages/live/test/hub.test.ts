@@ -4,7 +4,7 @@ import { LogStore } from "../src/server/log-store.ts";
 import { MemoryPulse } from "../src/server/pulse.ts";
 import { Projector } from "../src/projections/projector.ts";
 import { type Database, POSTGRES, seeded, startPostgres, until, describeWith } from "./support/infra.ts";
-import { ADA, C1, FakeTransport, FixtureAuthorizer, FixtureIdentity, GRACE, Outbox, P1, addSession, assistant, principal, reset } from "./support/fixtures.ts";
+import { ADA, C1, FakeTransport, FixtureAuthorizer, FixtureIdentity, GRACE, Outbox, P1, P3, addSession, assistant, principal, reset } from "./support/fixtures.ts";
 
 const live = describeWith(!!POSTGRES);
 const FAST = { heartbeatMs: 40, revalidateMs: 60, pumpMs: 2 };
@@ -44,8 +44,9 @@ live("Live bridge over PostgreSQL", () => {
 	/** The runtime commits one message of a chat and the projector projects it. */
 	async function say(text: string, options: { owner?: typeof ADA; chat?: string; partial?: boolean; id?: number } = {}) {
 		const owner = options.owner ?? ADA;
-		await outbox.entry(P1, owner, options.chat ?? C1, assistant(options.id ?? ++entryId, text), options.partial ?? false);
-		await projector.drain(owner, P1);
+		const partition = owner === ADA ? P1 : P3;
+		await outbox.entry(partition, owner, options.chat ?? C1, assistant(options.id ?? ++entryId, text), options.partial ?? false);
+		await projector.drain(owner, partition);
 	}
 
 	async function open(topic = TOPIC, cursor?: string, who = principal(ADA, "s1"), h = hub) {

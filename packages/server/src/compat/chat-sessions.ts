@@ -431,11 +431,13 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const sessions = await app.conversations.list(p.ownerId, { archived: url.searchParams.get("archived") === "true", limit: Number.isInteger(limit) && limit > 0 ? limit : 100 });
 			const seats = new Set((await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT public_chat_id FROM pim_app.conversations WHERE room_of IS NOT NULL AND public_chat_id = ANY($1::uuid[])", [sessions.map((s) => s.id)])).rows)).map((r) => r.public_chat_id as string));
 			const shown = sessions.filter((s) => !seats.has(s.id));
+			// A chat is busy while a command is still in the inbox or while Live's projection reports an active run, matching `sessionView` and `POST /api/sessions/:id/compact`.
+			const projectedBusy = shown.length === 0 ? new Set<string>() : new Set((await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT chat_id FROM pim_projection.sidebar_session_projection WHERE chat_id = ANY($1::text[]) AND busy", [shown.map((s) => s.id)])).rows)).map((r) => r.chat_id as string));
 			// Reading the list names one untitled chat, as reading the sidebar does.
 			const named = url.searchParams.get("archived") === "true" ? null : await nameOneUntitled(app, process.env, p, shown);
 			if (named) for (const s of shown) if (s.id === named.id) s.title = named.title;
 			const rooms = await roomViews(app, p.ownerId, shown.map((s) => s.id));
-			return ok({ sessions: shown.map((s) => ({ ...s, room: rooms.get(s.id) ?? null })) });
+			return ok({ sessions: shown.map((s) => ({ ...s, busy: s.busy || projectedBusy.has(s.id), room: rooms.get(s.id) ?? null })) });
 		}),
 
 		// ---- a group chat's room ----

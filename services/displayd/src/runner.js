@@ -34,19 +34,36 @@ cd "$PIM_DIR"
 trap 'trap - EXIT TERM; kill 0 2>/dev/null; exit 0' EXIT TERM INT
 Xvnc ":$PIM_DISPLAY" -geometry "$PIM_GEOMETRY" -depth 24 -rfbport "$PIM_VNC_PORT" -localhost -SecurityTypes None \
 	-nolisten tcp -auth "$XAUTHORITY" -AlwaysShared >"$PIM_DIR/xvnc.log" 2>&1 &
+XVNC_PID=$!
 for _ in $(seq 100); do [ -S "/tmp/.X11-unix/X$PIM_DISPLAY" ] && break; sleep 0.2; done
-[ -S "/tmp/.X11-unix/X$PIM_DISPLAY" ] || exit 1
+[ -S "/tmp/.X11-unix/X$PIM_DISPLAY" ] || { echo "xvnc socket did not appear" >"$PIM_DIR/supervisor.log"; exit 1; }
 dbus-daemon --session --nofork --address="$DBUS_SESSION_BUS_ADDRESS" >"$PIM_DIR/dbus.log" 2>&1 &
+DBUS_PID=$!
 for _ in $(seq 50); do [ -S "$PIM_DIR/bus" ] && break; sleep 0.1; done
+[ -S "$PIM_DIR/bus" ] || { echo "dbus socket did not appear" >"$PIM_DIR/supervisor.log"; exit 1; }
 openbox >"$PIM_DIR/openbox.log" 2>&1 &
+OPENBOX_PID=$!
 ATSPI=$(command -v at-spi-bus-launcher || echo /usr/libexec/at-spi-bus-launcher)
 "$ATSPI" --launch-immediately >"$PIM_DIR/atspi.log" 2>&1 &
+ATSPI_PID=$!
+DRIVER_PID=""
 if [ -x "$PIM_DRIVER_BIN" ]; then
 	"$PIM_DRIVER_BIN" serve --listen "127.0.0.1:$PIM_DRIVER_PORT" --token-file "$PIM_DIR/driver-token" >"$PIM_DIR/driver.log" 2>&1 &
+	DRIVER_PID=$!
 fi
 sleep 0.5
 touch "$PIM_DIR/ready"
-wait -n
+STATUS=0
+wait -n || STATUS=$?
+{
+	echo "child exited with status $STATUS"
+	for entry in "xvnc:$XVNC_PID" "dbus:$DBUS_PID" "openbox:$OPENBOX_PID" "atspi:$ATSPI_PID" "driver:$DRIVER_PID"; do
+		IFS=: read -r name pid <<< "$entry"
+		[ -n "$pid" ] || continue
+		if kill -0 "$pid" 2>/dev/null; then state=alive; else state=exited; fi
+		echo "$name (pid $pid): $state"
+	done
+} >"$PIM_DIR/supervisor.log"
 exit 1
 `
 

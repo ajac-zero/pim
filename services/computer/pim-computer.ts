@@ -2458,7 +2458,8 @@ export function spacesdDriver(base: string, tokenFile: string): DriverHost {
 			body: JSON.stringify(body),
 			signal: AbortSignal.timeout(120_000),
 		}).catch((error: Error) => {
-			throw new CallError(`cua-spacesd isn't answering at ${base}: ${error.message}`, "ESPACESD");
+			const cause = error.cause instanceof Error && error.cause.message ? ` (${error.cause.message})` : "";
+			throw new CallError(`cua-spacesd isn't answering at ${base}: ${error.message}${cause}`, "ESPACESD");
 		});
 	};
 	// The answer to a request, sent as JSON or as an event stream whose last message with an id is it.

@@ -32,14 +32,25 @@ real("the backend and the web app as separate components", () => {
 	const volume = join(scratch, "pim-web");
 	let backend: ReturnType<typeof spawn>;
 	let web: ReturnType<typeof spawn> | undefined;
+	let backendPort: number;
 	let webPort: number;
 	let backendOrigin: string;
 	const webOrigin = () => `http://127.0.0.1:${webPort}`;
 
 	/** Starts the web host as its image does: publish its build into the volume, serve it. Resolves once it is ready. */
 	const startWeb = async (source: string) => {
-		web = spawn(process.execPath, [WEB_HOST], { env: { PATH: process.env.PATH!, PIM_HTTP_PORT: String(webPort), PIM_WEB_SOURCE: source, PIM_WEB_RELEASES: volume }, stdio: "ignore" });
-		await waitFor("the web host to be ready", async () => ((await fetch(`${webOrigin()}/readyz`).catch(() => undefined))?.status === 200 ? true : undefined), 15_000);
+		let logs = "";
+		const child = spawn(process.execPath, [WEB_HOST], { env: { PATH: process.env.PATH!, PIM_HTTP_PORT: String(webPort), PIM_WEB_SOURCE: source, PIM_WEB_RELEASES: volume }, stdio: ["ignore", "pipe", "pipe"] });
+		web = child;
+		const record = (chunk: Buffer) => {
+			if (logs.length < 8_000) logs += chunk.toString("utf8");
+		};
+		child.stdout?.on("data", record);
+		child.stderr?.on("data", record);
+		await waitFor("the web host to be ready", async () => {
+			if (child.exitCode !== null) throw new Error(`web-host exited early (code ${child.exitCode}): ${logs.trim()}`);
+			return (await fetch(`${webOrigin()}/readyz`).catch(() => undefined))?.status === 200 ? true : undefined;
+		}, 15_000);
 	};
 	const stopWeb = async () => {
 		const child = web;
@@ -53,9 +64,9 @@ real("the backend and the web app as separate components", () => {
 		const stack = await createStack();
 		d = { stack, nats: await startNats(), s3: await startS3(), gatePort: await freePort(), ingressSecret: "ingress-secret" };
 		webPort = await freePort();
-		backendOrigin = `http://127.0.0.1:${d.gatePort}`;
 		const env = envFor(d, "all-in-one", {
-			PIM_HTTP_PORT: String(d.gatePort),
+			// Bind an OS-assigned port so parallel workers cannot claim a pre-probed port while tsx compiles src/main.ts.
+			PIM_HTTP_PORT: "0",
 			PIM_DEV_SIGN_IN: "1",
 			// What once made the Gate serve a build: there is nothing in the backend that reads either now.
 			PIM_WEB_DIR: build(join(scratch, "legacy"), "legacy"),
@@ -63,9 +74,35 @@ real("the backend and the web app as separate components", () => {
 			PIM_KEK_CURRENT: "t",
 			PIM_KEK_t: randomBytes(32).toString("base64"),
 		});
-		backend = spawn(process.execPath, ["--import", "tsx", "src/main.ts", "all-in-one"], { cwd: fileURLToPath(new URL("..", import.meta.url)), env: { PATH: process.env.PATH!, ...env }, stdio: "ignore" });
-		await waitFor("Pim to be ready", async () => ((await fetch(`${backendOrigin}/readyz`).catch(() => undefined))?.status === 200 ? true : undefined), 60_000);
-	}, 120_000);
+		let logs = "";
+		let startedPort: number | undefined;
+		let stdoutBuf = "";
+		backend = spawn(process.execPath, ["--import", "tsx", "src/main.ts", "all-in-one"], { cwd: fileURLToPath(new URL("..", import.meta.url)), env: { PATH: process.env.PATH!, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+		backend.stdout?.on("data", (chunk: Buffer) => {
+			const text = chunk.toString("utf8");
+			if (logs.length < 16_000) logs += text;
+			stdoutBuf += text;
+			for (const line of stdoutBuf.split("\n").slice(0, -1)) {
+				try {
+					const parsed = JSON.parse(line) as { event?: string; port?: number };
+					if (parsed.event === "pim.started" && typeof parsed.port === "number") startedPort = parsed.port;
+				} catch {}
+			}
+			stdoutBuf = stdoutBuf.slice(stdoutBuf.lastIndexOf("\n") + 1);
+		});
+		backend.stderr?.on("data", (chunk: Buffer) => {
+			if (logs.length < 16_000) logs += chunk.toString("utf8");
+		});
+		backendPort = await waitFor("Pim to announce its listening port", async () => {
+			if (backend.exitCode !== null) throw new Error(`Pim exited early (code ${backend.exitCode}):\n${logs.trim()}`);
+			return startedPort;
+		}, 90_000);
+		backendOrigin = `http://127.0.0.1:${backendPort}`;
+		await waitFor("Pim to be ready", async () => {
+			if (backend.exitCode !== null) throw new Error(`Pim exited before ready (code ${backend.exitCode}):\n${logs.trim()}`);
+			return (await fetch(`${backendOrigin}/readyz`).catch(() => undefined))?.status === 200 ? true : undefined;
+		}, 30_000);
+	}, 150_000);
 	afterAll(async () => {
 		await stopWeb();
 		backend?.kill("SIGTERM");
@@ -103,7 +140,7 @@ real("the backend and the web app as separate components", () => {
 		expect(cookie).not.toBe("");
 		const session = async () => ((await (await fetch(`${backendOrigin}/auth/session`, { headers: ingress({ cookie }) })).json()) as { signedIn: boolean; account?: { username: string } });
 		expect((await session()).account?.username).toBe("ada");
-		const socket = new WebSocket(`ws://127.0.0.1:${d.gatePort}/api/ws`, { headers: ingress({ cookie }) });
+		const socket = new WebSocket(`ws://127.0.0.1:${backendPort}/api/ws`, { headers: ingress({ cookie }) });
 		let closed = false;
 		socket.on("close", () => (closed = true));
 		await new Promise((resolve, reject) => (socket.once("open", resolve), socket.once("error", reject)));

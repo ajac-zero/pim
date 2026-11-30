@@ -11,6 +11,7 @@ import { OpenShellWorkspaceProvider } from "@pim/coding/workspace/openshell";
 import { GitHubApp } from "@pim/coding/git-broker/github-app";
 import { GitHubProvider } from "@pim/coding/git-broker/github-provider";
 import { ProviderRegistry } from "@pim/coding/git-broker/provider";
+import { workspaceCredentialHelper } from "@pim/coding/git-broker/workspace-credential";
 import { gitBroker, pushCommands } from "../src/http/git-broker";
 import { codingRest } from "../src/http/rest";
 import { ProviderGitHost, providerUpstream } from "../src/provider-git";
@@ -68,6 +69,8 @@ describe("git broker over smart HTTP", () => {
 		let protectedHead = false;
 		let closed = false;
 		let head = "existing-layout";
+		let defaultBranch = "main";
+		let afterAncestry: (() => Promise<void>) | undefined;
 		const mints: Record<string, string>[] = [];
 		const metadata: unknown[] = [];
 		const api: typeof fetch = async (input, init) => {
@@ -87,11 +90,15 @@ describe("git broker over smart HTTP", () => {
 				mints.push(sent.permissions);
 				return Response.json({ token: `host-token-${mints.length}`, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
 			}
-			if (u.pathname === "/repos/acme/app") return Response.json({ default_branch: "main" });
+			if (u.pathname === "/repos/acme/app") return Response.json({ default_branch: defaultBranch });
 			if (u.pathname.includes("/branches/")) return Response.json({ name: head, protected: protectedHead });
 			if (u.pathname.includes("/compare/")) {
 				const [a, b] = u.pathname.split("/compare/")[1]!.split("...");
-				return Response.json({ status: await s.git.isAncestor(t.repo, a!, b!) ? "ahead" : "diverged" });
+				const ancestor = await s.git.isAncestor(t.repo, a!, b!);
+				const change = afterAncestry;
+				afterAncestry = undefined;
+				await change?.();
+				return Response.json({ status: ancestor ? "ahead" : "diverged" });
 			}
 			if (u.pathname === "/repos/acme/app/pulls/57") {
 				if (init?.method === "PATCH") metadata.push(JSON.parse(init.body as string));
@@ -111,6 +118,12 @@ describe("git broker over smart HTTP", () => {
 		const main = hostRef("main");
 		execFileSync("git", ["--git-dir", s.bare, "update-ref", `refs/heads/${head}`, main]);
 		const dir = sandbox();
+		// Install the unchanged pre-grant helper once, just as an existing workspace already has it.
+		writeFileSync(join(dir, "helper.mjs"), workspaceCredentialHelper, { mode: 0o700 });
+		writeFileSync(join(dir, "credential.json"), JSON.stringify({ url: `${exposed.url}/api/coding/git/acme/app.git`, token }), { mode: 0o600 });
+		const helper = (...args: string[]) => new Promise<{ status: number; stdout: string; stderr: string }>((done) =>
+			execFile(process.execPath, [join(dir, "helper.mjs"), "pull-request", ...args], { env: { PATH: process.env.PATH!, NO_PROXY: "*" }, encoding: "utf8" }, (err, stdout, stderr) => done({ status: err ? 1 : 0, stdout, stderr })),
+		);
 		try {
 			expect((await git(dir, token, "clone", `${exposed.url}/api/coding/git/acme/app.git`, "w")).status).toBe(0);
 			const w = join(dir, "w");
@@ -158,9 +171,17 @@ describe("git broker over smart HTTP", () => {
 			expect(hostRef(head)).toBe(saved);
 			expect(execFileSync("git", ["--git-dir", s.bare, "show", `${head}:.github/workflows/check.yml`], { encoding: "utf8" })).toContain("name: Check");
 			expect(mints).toContainEqual({ contents: "write", workflows: "write" });
+			const existing = await helper();
+			expect(existing.status, existing.stderr).toBe(0);
+			expect(existing.stdout).toBe("https://github.com/acme/app/pull/57\n#57\n");
+			expect(metadata).toEqual([]);
+			const updated = await helper("--title", "From old helper", "--body", "No workspace rebuild");
+			expect(updated.status, updated.stderr).toBe(0);
+			expect(updated.stdout).toBe(existing.stdout);
+			expect(readFileSync(join(dir, "helper.mjs"), "utf8")).toBe(workspaceCredentialHelper);
 			const pr = await fetch(`${exposed.url}/api/coding/git/acme/app.git/pull-request`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ title: "Refreshed", body: "Checked", head: "main", base: "evil" }) });
 			expect(await pr.json()).toMatchObject({ number: 57, head, base: "main" });
-			expect(metadata).toEqual([{ title: "Refreshed", body: "Checked" }]);
+			expect(metadata).toEqual([{ title: "From old helper", body: "No workspace rebuild" }, { title: "Refreshed", body: "Checked" }]);
 			// More saved work: protection and PR changes take effect with the old credential too.
 			writeFileSync(join(w, "refresh.txt"), "more saved work\n");
 			await git(w, null, "commit", "-am", "More work");
@@ -175,7 +196,35 @@ describe("git broker over smart HTTP", () => {
 			protectedHead = false;
 			const oldCredentialPush = await push(token);
 			expect(oldCredentialPush.status, oldCredentialPush.stderr).toBe(0);
-			const latestSaved = (await git(w, null, "rev-parse", "HEAD")).stdout.trim();
+			let latestSaved = (await git(w, null, "rev-parse", "HEAD")).stdout.trim();
+			expect(hostRef(head)).toBe(latestSaved);
+			// A credential and successful advertisement do not freeze permission for a receive-pack already staging a valid fast-forward.
+			writeFileSync(join(w, "refresh.txt"), "candidate held during authorization change\n");
+			await git(w, null, "commit", "-am", "Race candidate");
+			for (const condition of ["revoked", "protected", "default"] as const) {
+				afterAncestry = async () => {
+					if (condition === "revoked") expect((await grant(null)).status).toBe(200);
+					else if (condition === "protected") protectedHead = true;
+					else defaultBranch = head;
+				};
+				const refused = await push(fresh);
+				expect(refused.status, condition).not.toBe(0);
+				expect(afterAncestry, "the push reached the staging/ancestry boundary").toBeUndefined();
+				expect(hostRef(head)).toBe(latestSaved);
+				expect(execFileSync("git", ["--git-dir", s.bare, "for-each-ref", "refs/heads/pim-staging"], { encoding: "utf8" }).trim()).toBe("");
+				protectedHead = false;
+				defaultBranch = "main";
+				if (condition === "revoked") {
+					const approval = await (await grant(57)).json() as { status: string; approvalId: string };
+					expect(approval.status).toBe("approval_required");
+					await forge.decideApproval(ada, approval.approvalId, true);
+					expect((await grant(57)).status).toBe(200);
+				}
+			}
+			// The very same candidate succeeds once the grant and protection are valid again.
+			const resumed = await push(token);
+			expect(resumed.status, resumed.stderr).toBe(0);
+			latestSaved = (await git(w, null, "rev-parse", "HEAD")).stdout.trim();
 			expect(hostRef(head)).toBe(latestSaved);
 			expect((await git(w, token, "push", "origin", `:refs/heads/${head}`)).status).not.toBe(0);
 			await git(w, null, "reset", "--hard", main);

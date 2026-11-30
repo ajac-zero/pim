@@ -151,13 +151,18 @@ async function receive(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, re
 	if (!cmd.ref.startsWith("refs/heads/")) throw new ForgeError("push_refused", "Only branches can be pushed");
 	if (cmd.next === ZERO) throw new ForgeError("push_refused", "A branch can't be deleted through a push");
 	const branch = cmd.ref.slice("refs/heads/".length);
-	const first = await d.credentials.verifyGit(token, { repo, op: "advertise-push" });
-	const thread = (await storeOf(d, first.ownerId).get(first.threadId))!;
-	const who = await d.credentials.verifyGit(token, { repo, op: "push", branch, defaultBranch: await d.git.defaultBranch(thread.repo) });
-	if (ownBranch(thread) !== branch) {
-		const pr = await grantedPullRequest(d.git, thread);
-		if (pr.branch !== branch || cmd.old === ZERO) throw new ForgeError("push_refused", "Only an update of the authorized PR head is allowed");
-	}
+	const authorize = async () => {
+		const first = await d.credentials.verifyGit(token, { repo, op: "advertise-push" });
+		const thread = (await storeOf(d, first.ownerId).get(first.threadId))!;
+		if (ownBranch(thread) !== branch) {
+			const pr = await grantedPullRequest(d.git, thread);
+			if (pr.branch !== branch || cmd.old === ZERO) throw new ForgeError("push_refused", "Only an update of the authorized PR head is allowed");
+		}
+		// Check the live grant after the host lookups too, rather than trusting the earlier thread snapshot.
+		const who = await d.credentials.verifyGit(token, { repo, op: "push", branch, defaultBranch: await d.git.defaultBranch(thread.repo) });
+		return { thread, who };
+	};
+	const { thread, who } = await authorize();
 	const send = (b: Uint8Array) => proxy(d, doFetch, new Request(req.url, { method: "POST", headers: req.headers }), thread.repo, "write", "git-receive-pack", b);
 	let answer: Uint8Array;
 	let status = 200;
@@ -178,6 +183,8 @@ async function receive(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, re
 		if (staged.status !== 200 || !stagedText.includes(`ok ${staging}`)) return report(caps, cmd.ref, "ng", "the host refused the push", 200);
 		try {
 			if (!(await d.git.isAncestor(thread.repo, cmd.old, cmd.next))) throw new ForgeError("push_refused", `This isn't a fast-forward of ${branch}: fetch it, rebase onto it and push again; a force push is refused`);
+			// Staging and ancestry checks can outlive a grant or protection change. Revalidate before moving the real branch.
+			await authorize();
 			const moved = await send(commandPacket(cmd.old, cmd.next, cmd.ref, "report-status", EMPTY_PACK));
 			if (moved.status !== 200 || !new TextDecoder("latin1").decode(new Uint8Array(await moved.arrayBuffer())).includes(`ok ${cmd.ref}`)) return report(caps, cmd.ref, "ng", "the branch moved meanwhile: fetch and try again", 200);
 		} finally {

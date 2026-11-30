@@ -6,7 +6,7 @@
 //   LANGFUSE_URL=http://127.0.0.1:3100 LANGFUSE_PUBLIC_KEY=pk-lf-... LANGFUSE_SECRET_KEY=sk-lf-... node scripts/langfuse-smoke.mjs
 //
 // For the stack in deploy/langfuse, `deploy/langfuse/init-env.sh` makes the project and its keys, and `docker compose up -d --wait` there starts it. Nothing here touches Pim. Exits 0 when
-// Langfuse showed everything, 1 otherwise, saying which part was missing. It sends one trace, and the keys are never printed. LANGFUSE_HEALTH_WAIT_SECONDS (default 60) is how long it waits for the health endpoint, and LANGFUSE_SMOKE_WAIT_SECONDS (default 90) is how long it waits for the trace to appear.
+// Langfuse showed everything, 1 otherwise, saying which part was missing. It sends one trace, and the keys are never printed. LANGFUSE_SMOKE_WAIT_SECONDS (default 90) is how long it waits for the trace to appear.
 import { randomUUID } from "node:crypto";
 import { PiTelemetry } from "../packages/ops/src/observability/pi-telemetry.ts";
 import { createTracerProvider, otlpHttpExporter, telemetryConfigFromEnv } from "../packages/ops/src/observability/tracing.ts";
@@ -22,32 +22,8 @@ const auth = `Basic ${Buffer.from(`${publicKey}:${secretKey}`).toString("base64"
 const failures = [];
 const check = (ok, what) => (ok ? console.log(`ok    ${what}`) : (failures.push(what), console.log(`FAIL  ${what}`)));
 
-// `docker compose up --wait` calls the web container healthy by a probe from inside it; this reaches it through the published port, which has reset connections in the moment after that
-// (CI, 2026-11-29 and 30: the health check and then the first export both got ECONNRESET with the container healthy and nothing in its log). So the endpoint is waited for, for
-// LANGFUSE_HEALTH_WAIT_SECONDS (default 60), and every refused attempt is printed with its reason; a service that never answers, or never says OK, still fails here, with the last reason.
-// Nothing after this is retried: the export and the read-back have their own checks.
-const reason = (error) => error?.cause?.code ?? error?.code ?? error?.message ?? String(error);
-let health;
-let lastReason = "no attempt";
-const startedAt = Date.now();
-for (let attempt = 1; ; attempt++) {
-	try {
-		const response = await fetch(`${base}/api/public/health`, { signal: AbortSignal.timeout(5_000) });
-		const body = await response.json().catch(() => undefined);
-		if (response.ok && body?.status === "OK") {
-			health = body;
-			break;
-		}
-		lastReason = `HTTP ${response.status}${body?.status ? ` ${body.status}` : ""}`;
-	} catch (error) {
-		lastReason = reason(error);
-	}
-	const waited = Date.now() - startedAt;
-	console.log(`wait  /api/public/health: ${lastReason} (attempt ${attempt}, ${(waited / 1000).toFixed(1)} s)`);
-	if (waited >= Number(process.env.LANGFUSE_HEALTH_WAIT_SECONDS ?? 60) * 1000) break;
-	await new Promise((r) => setTimeout(r, 1_000));
-}
-check(health?.status === "OK", health ? `Langfuse answers /api/public/health${health.version ? ` (version ${health.version})` : ""}` : `Langfuse answers /api/public/health (last: ${lastReason})`);
+const health = await fetch(`${base}/api/public/health`).then((r) => r.json(), () => undefined);
+check(health?.status === "OK", `Langfuse answers /api/public/health${health?.version ? ` (version ${health.version})` : ""}`);
 
 const config = telemetryConfigFromEnv({ OTEL_EXPORTER_OTLP_ENDPOINT: `${base}/api/public/otel`, OTEL_EXPORTER_OTLP_HEADERS: `Authorization=${auth}` }, "pim-smoke");
 check(config.enabled && config.profile === "langfuse" && config.headers["x-langfuse-ingestion-version"] === "4", "Pim's configuration for the endpoint is the Langfuse one, with real-time ingestion");

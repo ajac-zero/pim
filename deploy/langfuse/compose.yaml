@@ -63,6 +63,10 @@ services:
       NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:?run ./init-env.sh}
       # The UI is for the people this stack was made for: sign-up is off, and the first organization, project, user and API keys come from the LANGFUSE_INIT_* values in .env.
       AUTH_DISABLE_SIGNUP: "true"
+      # Next.js listens on $HOSTNAME, which Docker sets to the container id, and that resolves to the address on ONE of the container's two networks (the stack's own and Pim's trace network),
+      # whichever Docker joined first. The published port is routed through the other when the order differs, and is then reset with the container healthy (found in CI, 2026-11-30:
+      # the listener was on the stack's network and the proxy dialed the trace network's address). Listening on every interface makes the order not matter.
+      HOSTNAME: 0.0.0.0
       LANGFUSE_INIT_ORG_ID: pim
       LANGFUSE_INIT_ORG_NAME: Pim
       LANGFUSE_INIT_PROJECT_ID: pim
@@ -75,7 +79,7 @@ services:
     networks:
       default: {}
       pim-traces: { aliases: [langfuse-web] }
-    # The container's own address, not 127.0.0.1: the Next.js server listens on its hostname's interface.
+    # The container's own address: the server listens on every interface, and this reaches it the way the published port and the Runner do.
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://' + require('os').hostname() + ':3000/api/public/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
       interval: 10s

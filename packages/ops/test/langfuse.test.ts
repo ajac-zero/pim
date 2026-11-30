@@ -51,6 +51,12 @@ describe("the Langfuse stack", () => {
 		for (const [name, service] of Object.entries<any>(pim.services)) if (name !== "runner") expect(JSON.stringify(service.networks ?? []), name).not.toContain("traces");
 	});
 
+	it("listens on every interface, since its web container joins two networks and the published port may be routed through either", () => {
+		const web = parse(readFileSync(join(ROOT, "deploy/langfuse/compose.yaml"), "utf8")).services["langfuse-web"];
+		expect(Object.keys(web.networks).length).toBeGreaterThan(1);
+		expect(web.environment.HOSTNAME).toBe("0.0.0.0");
+	});
+
 	it("has no default for any secret, so it does not start with a guessed one, and signs no one up", () => {
 		// Every credential is `${NAME:?…}`: required, never `${NAME:-default}`.
 		expect(text).not.toMatch(/\$\{LANGFUSE_[A-Z_]*(PASSWORD|SECRET|SALT|KEY)[A-Z_]*:-/);

@@ -74,13 +74,14 @@ services:
       PIM_CONTENT_DOMAIN: ${PIM_CONTENT_DOMAIN:-content.invalid}
       PIM_APPS_DOMAIN: ${PIM_APPS_DOMAIN:-apps.invalid}
       PIM_APPS_SITE: ${PIM_APPS_SITE:-*.${PIM_APPS_DOMAIN:-apps.invalid}}
+      PIM_DEPLOY_DOMAIN: ${PIM_DEPLOY_DOMAIN:-deploy.invalid}
       PIM_ACME_EMAIL: ${PIM_ACME_EMAIL:-}
       PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
-    networks: [internal, edge]
+    networks: [internal, edge, deploy]
     depends_on:
       gate: { condition: service_healthy }
       live: { condition: service_healthy }
@@ -150,10 +151,13 @@ services:
     volumes:
       - seaweedfs-data:/data
       - ./seaweedfs/s3.json.template:/etc/seaweedfs/s3.json.template:ro
-    entrypoint: ["/bin/sh", "-c", "sed -e \"s|__ACCESS__|$$SEAWEED_ACCESS_KEY|; s|__SECRET__|$$SEAWEED_SECRET_KEY|\" /etc/seaweedfs/s3.json.template > /etc/seaweedfs/s3.json && exec weed \"$$@\"", "--"]
+    entrypoint: ["/bin/sh", "-c", "sed -e \"s|__ACCESS__|$$SEAWEED_ACCESS_KEY|; s|__SECRET__|$$SEAWEED_SECRET_KEY|; s|__CELLD_ACCESS__|$$CELLD_S3_ACCESS_KEY|; s|__CELLD_SECRET__|$$CELLD_S3_SECRET_KEY|; s|__CELLD_BUCKET__|$$CELLD_S3_BUCKET|g\" /etc/seaweedfs/s3.json.template > /etc/seaweedfs/s3.json && exec weed \"$$@\"", "--"]
     environment:
       SEAWEED_ACCESS_KEY: ${SEAWEED_ACCESS_KEY:?}
       SEAWEED_SECRET_KEY: ${SEAWEED_SECRET_KEY:?}
+      CELLD_S3_ACCESS_KEY: ${CELLD_S3_ACCESS_KEY:?}
+      CELLD_S3_SECRET_KEY: ${CELLD_S3_SECRET_KEY:?}
+      CELLD_S3_BUCKET: ${CELLD_S3_BUCKET:-celld-fleet}
     networks: [internal]
     healthcheck:
       # Healthy once the master, the filer and the S3 gateway all answer: the bucket is created through the filer.
@@ -169,6 +173,89 @@ services:
     entrypoint: ["/bin/sh", "-c", "for i in $$(seq 1 30); do echo \"s3.bucket.create -name $$BUCKET\" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 >/dev/null 2>&1; echo s3.bucket.list | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 2>/dev/null | grep -q \"$$BUCKET\" && exit 0; sleep 2; done; exit 1"]
     environment:
       BUCKET: ${PIM_S3_BUCKET:-pim-objects}
+    networks: [internal]
+    depends_on:
+      seaweedfs: { condition: service_healthy }
+
+  # ---- celld: the runtime for agent-built apps that need a server (Workers and Durable Objects), kept apart from everything else. -----------------------------------------------------
+  # One celld is one fleet is one application, and it trusts that application's code: its internal listener has no authentication and its bucket credentials are fleet-admin, so it is not
+  # safe for code from people who distrust each other. The containment is the container and the network: celld is on `deploy` (internal: true: no route to the internet, the host or
+  # 169.254.169.254) with the S3 relay and Caddy, and on nothing else, so PostgreSQL, NATS and SeaweedFS's master, filer and volume ports are not reachable from it.
+  # Operator notes:
+  #   - Needs CELLD_S3_ACCESS_KEY and CELLD_S3_SECRET_KEY in .env (init-env.sh writes them; pim.sh adds them to an older .env). They belong to an identity that can use only the bucket CELLD_S3_BUCKET.
+  #   - The Worker listener is served on PIM_DEPLOY_DOMAIN (Caddy); until it is set, the route exists only for the unresolvable deploy.invalid.
+  #   - A loaded Worker that allocates without end is not stopped by CELLD_V8_HEAP_LIMIT_MB; the 1 GiB cgroup limit is the backstop. The kernel kills celld, `restart: always` (no attempt limit) starts it again,
+  #     and cells are recovered from the bucket. Check `docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' <container>` after one.
+  #   - scripts/v2-compose/celld-verify.sh proves the isolation and the OOM behaviour against this file.
+  celld:
+    build: { context: ./celld }
+    image: pim-celld:0.6.3
+    restart: always
+    # Sized for a 4 vCPU host that is shared with the rest of the stack. No swap, so the limit is hard.
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1.0
+    pids_limit: 512
+    read_only: true
+    # tmpfs is charged to the memory limit, so it stays small; the working state is on the celld-state volume.
+    tmpfs: ["/tmp:size=32m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # No env_file: celld gets its own credentials and none of Pim's.
+    environment:
+      CELLD_BUCKET: s3://${CELLD_S3_BUCKET:-celld-fleet}
+      S3_ENDPOINT: http://deploy-s3:8333
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${CELLD_S3_ACCESS_KEY:?}
+      AWS_SECRET_ACCESS_KEY: ${CELLD_S3_SECRET_KEY:?}
+      CELLD_ADDR: 0.0.0.0:8080
+      # Peer and operator API, with no authentication: the container's own loopback only. A single node has no peers, so nothing is advertised.
+      CELLD_INTERNAL_ADDR: 127.0.0.1:8081
+      # Caddy replaces X-Forwarded-Host and X-Forwarded-Proto on every request, so request.url in the app is the public URL.
+      CELLD_TRUST_FORWARDED_HEADERS: "1"
+      # 75% of mem_limit: past this celld sheds idle cells (the cap at 95% is its last resort before the kernel's).
+      CELLD_MAX_RSS_MB: "768"
+      # One node has no fleet to wait for.
+      CELLD_READY_FLEET_GATE_MS: "0"
+    volumes: [celld-state:/var/lib/celld]
+    networks: [deploy]
+    depends_on:
+      celld-init: { condition: service_completed_successfully }
+      deploy-s3: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/celld-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+
+  # celld's only way to storage: a byte relay for the S3 port of SeaweedFS. `seaweedfs` itself stays off `deploy`, because its `server` mode listens for the master, filer and volume APIs on every
+  # interface and those, unauthenticated, would be open to whatever runs in celld.
+  deploy-s3:
+    image: alpine/socat:1.8.0.1
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65534"
+    mem_limit: 64m
+    entrypoint: ["socat", "TCP-LISTEN:8333,fork,reuseaddr", "TCP:seaweedfs:8333"]
+    networks: [internal, deploy]
+    depends_on:
+      seaweedfs: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8333"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Creates celld's bucket, as objects-init does Pim's. The `celld` identity in seaweedfs/s3.json.template can use this bucket and no other.
+  celld-init:
+    image: chrislusf/seaweedfs:4.55
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c", "for i in $$(seq 1 30); do echo \"s3.bucket.create -name $$BUCKET\" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 >/dev/null 2>&1; echo s3.bucket.list | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 2>/dev/null | grep -q \"$$BUCKET\" && exit 0; sleep 2; done; exit 1"]
+    environment:
+      BUCKET: ${CELLD_S3_BUCKET:-celld-fleet}
     networks: [internal]
     depends_on:
       seaweedfs: { condition: service_healthy }
@@ -400,6 +487,8 @@ networks:
   internal: {}
   # Only the Runner and a trace backend share it: deploy/langfuse's web container joins this network and Pim never needs it to exist elsewhere.
   traces: { name: pim-traces }
+  # celld and what only it needs (the S3 relay, Caddy's way to its Worker listener). `internal: true` gives it no gateway: no internet, no host, no cloud metadata address.
+  deploy: { internal: true }
   # pim-computer's own: it reaches the host (and so the stack's published ports) and the internet, and nothing inside the stack.
   computer: {}
 
@@ -410,6 +499,7 @@ volumes:
   pim-computer-home: {}
   postgres-data: {}
   seaweedfs-data: {}
+  celld-state: {}
   caddy-data: {}
   caddy-config: {}
   prometheus-data: {}

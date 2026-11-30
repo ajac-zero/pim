@@ -101,3 +101,13 @@
 		import headers
 	}
 }
+
+# celld's Worker listener (the app an agent deployed to it). It has its own origin, so nothing here shares cookies or storage with Pim, and no Pim secret or header is sent to it: the code behind
+# it is not trusted with them. PIM_DEPLOY_DOMAIN unset leaves only `deploy.invalid`, which nothing resolves.
+{$PIM_DEPLOY_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy celld:8080 {
+		health_uri /.well-known/celld/health
+		health_interval 5s
+	}
+}

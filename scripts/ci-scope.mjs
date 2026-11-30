@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Which parts of Pim a change reaches, so CI, the image builds and the smoke test run only what it can affect (docs/operations.md, "What CI runs").
 //
-// The unit is a component: each workspace package under packages/, each daemon under services/ (computer, displayd, sandbox-manager, workspace-agentd, web-host), and each top-level
+// The unit is a component: each workspace package under packages/, each daemon under services/ (computer, displayd, hostopsd, workspace-agentd, deploy-broker, web-host), and each top-level
 // directory that holds code or data (web, deploy, scripts, docs, config). The graph between them is read from the code, not written down: `workspace:` dependencies in package.json, and every
 // import, `new URL(...)` and path literal in a source file that is written relative to it and leads into another component; `DECLARED_INPUTS` adds the few reads that are not
 // written that way (a test that reads a manifest). A change reaches its component and everything that depends on it, transitively, so a shared package fans out to its dependents
@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 /** The old paths of two daemons, kept for hosts installed before services/ existed (docs/operations.md, "Transitional paths"): a change there is a change to the daemon. */
-const TRANSITIONAL = { "sandbox-manager": "services/sandbox-manager", displayd: "services/displayd" };
+const TRANSITIONAL = { "sandbox-manager": "services/hostopsd", displayd: "services/displayd" };
 
 /** Top-level directories that are components, by what they hold. Anything else at the top level is unknown. */
 const TOP_LEVEL = ["web", "deploy", "scripts", "docs", "config"];
@@ -37,8 +37,10 @@ const PROSE = [/^README\.md$/, /^LICENSE$/, /^AGENTS\.md$/, /^docs\/.+/, /\.md$/
  * (scripts/ci-scope.test.ts) fails when a test of a package names a path of the repository that is neither imported nor declared here.
  */
 export const DECLARED_INPUTS = {
-	// The deployment checks read the Compose and Kubernetes files, the Caddyfile and the Dockerfiles (all of deploy/), and the development preview; the Langfuse checks run the smoke script.
-	"packages/ops": ["deploy", "scripts/dev/preview.mjs", "scripts/langfuse-smoke.mjs", "scripts/langfuse-qualify.sh"],
+	// The deployment checks read the Compose and Kubernetes files, the Caddyfile and the Dockerfiles (all of deploy/), the development preview and the backup scripts; the Langfuse checks run the smoke script.
+	"packages/ops": ["deploy", "scripts/dev/preview.mjs", "scripts/backup", "scripts/langfuse-smoke.mjs", "scripts/langfuse-qualify.sh"],
+	// The deploy-agent end-to-end test spawns services/deploy-broker/src/main.js from the repository root rather than via a relative import.
+	"packages/server": ["services/deploy-broker"],
 };
 
 const SOURCE = /\.(?:[cm]?[jt]sx?)$/;
@@ -187,7 +189,7 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 		const checks = {
 			typecheck: { root: full || has("services/computer") || direct("scripts"), packages: full ? graph.components.filter((c) => c.startsWith("packages/")).map((c) => c.slice(9)) : packages, web: has("web") },
 			packages: { rest: packages.filter((p) => p !== "server"), server: packages.includes("server") },
-			daemons: ["displayd", "sandbox-manager", "workspace-agentd", "web-host"].filter((d) => has(`services/${d}`)),
+			daemons: ["displayd", "hostopsd", "workspace-agentd", "deploy-broker", "web-host"].filter((d) => has(`services/${d}`)),
 		};
 		return {
 			full,

@@ -39,6 +39,11 @@ export type ForgeConfig = {
 	repoDir?: string;
 	/** How long a push or a merge waits for the worker to make a given-back sandbox again, in ms; three minutes unless given. */
 	reviveWaitMs?: number;
+	/**
+	 * True for a process that holds no credentials for the compute backend (the Runner, which archives a thread for an agent's `coding_stop` but is never given the OpenShell gateway's client
+	 * certificate): `archive` then only records the archive, and the forge role's sweep (`ForgeWorker.reapArchived`) deletes the sandbox.
+	 */
+	deferTeardown?: boolean;
 };
 
 /** A thread as a person or an agent reads it: the row without what signs its credentials or says who steps it. */
@@ -551,7 +556,7 @@ export class Forge {
 
 	/**
 	 * The only way onto the default branch: fast-forward, else rebase, never force; a conflict aborts and changes nothing.
-	 * A sandbox thread's branch is pushed first if its own push didn't leave it on the host; an Amp thread's work is already on the host, pushed by Amp, so it is merged from there. The agents themselves push their own branch and open a pull request, which a person merges.
+	 * A sandbox thread's branch is pushed first if its own push didn't leave it on the host; an Amp thread's work is already on the host, pushed by Amp, so it is merged from there. The agents themselves push their own branch and open a pull request; merging requires user authorization, applicable approvals and repository branch protection.
 	 */
 	async merge(actor: Actor, ref: string): Promise<Gated<{ outcome: "merged" | "conflict"; method?: string; detail?: string; sha?: string; base: string }>> {
 		const t = await this.own(actor, ref);
@@ -594,7 +599,9 @@ export class Forge {
 		});
 		await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
 		await this.c.scheduler.release(t.threadId, "archived", { promote: this.c.promoteOnRelease !== false });
-		await this.teardownCompute(actor, ref);
+		// The thread is archived whether or not its sandbox could be deleted now: one that is still there is found again, and deleted, by `ForgeWorker.reapArchived`.
+		if (this.c.deferTeardown) return;
+		await this.teardownCompute(actor, ref).catch((error) => console.error(JSON.stringify({ event: "pim.forge.teardown_failed", thread: t.threadId, error: String(error?.message ?? error).slice(0, 300) })));
 	}
 
 	/**

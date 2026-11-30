@@ -7,6 +7,7 @@
  * The event log is `pim_app.diagnostic_events`, which the Runners and the Gate write: a model that failed over, a provider's cooldown, a request that failed for good or was slow. A chat's turns and
  * what a chat at work waits on are read from its transcript, the ledger and its approvals (`./activity.ts`).
  */
+import { openShellProvider } from "../openshell.ts";
 import type { App } from "@pim/app/app";
 import { BadRequestError } from "@pim/app/errors";
 import { S3ObjectStore } from "@pim/app/objects";
@@ -54,7 +55,7 @@ export function scrubValue(value: unknown, depth = 0): unknown {
 const PROBE_MS = 4000;
 type Probe = { service: string; status: "ok" | "failed" | "not_configured"; ms?: number; error?: string; /** The service of the host operations (`hostops_logs`) whose log says more. */ logs?: string; detail?: unknown };
 
-/** Whether each service this Pim needs answers from here (the process the tool runs in): PostgreSQL, NATS, the object store and, when set, the sandbox manager. Each is tried alone with a time limit, and a failure says what the service answered. */
+/** Whether each service this Pim needs answers from here (the process the tool runs in): PostgreSQL, NATS, the object store and, when set, the OpenShell gateway. Each is tried alone with a time limit, and a failure says what the service answered. */
 async function probeServices(app: App, env: Readonly<Record<string, string | undefined>>): Promise<Probe[]> {
 	const timed = async <T>(work: Promise<T>): Promise<T> => {
 		let timer: NodeJS.Timeout | undefined;
@@ -85,12 +86,9 @@ async function probeServices(app: App, env: Readonly<Record<string, string | und
 		env.PIM_S3_ENDPOINT && env.PIM_S3_BUCKET
 			? probe("object_store", "seaweedfs", async () => void (await new S3ObjectStore(env.PIM_S3_BUCKET!, { endpoint: env.PIM_S3_ENDPOINT!, region: env.PIM_S3_REGION ?? "us-east-1", ...(env.PIM_S3_ACCESS_KEY && env.PIM_S3_SECRET_KEY ? { credentials: { accessKeyId: env.PIM_S3_ACCESS_KEY, secretAccessKey: env.PIM_S3_SECRET_KEY } } : {}) }).check()))
 			: absent("object_store", "seaweedfs", "PIM_S3_ENDPOINT or PIM_S3_BUCKET is not set"),
-		env.PIM_CODING_MANAGER_URL
-			? probe("sandbox_manager", "sandbox-manager", async () => {
-				const res = await fetch(new URL("/health", env.PIM_CODING_MANAGER_URL), { signal: AbortSignal.timeout(PROBE_MS), ...(env.PIM_CODING_MANAGER_TOKEN ? { headers: { authorization: `Bearer ${env.PIM_CODING_MANAGER_TOKEN}` } } : {}) });
-				if (!res.ok) throw new Error(`/health answered ${res.status}`);
-			})
-			: absent("sandbox_manager", "sandbox-manager", "PIM_CODING_MANAGER_URL is not set, so coding threads have no sandbox"),
+		env.PIM_OPENSHELL_GATEWAY
+			? probe("openshell", "openshell-gateway", async () => ({ workspaces: (await openShellProvider(env)!.list()).length }))
+			: absent("openshell", "openshell-gateway", "PIM_OPENSHELL_GATEWAY is not set, so coding threads have no sandbox"),
 	]);
 }
 

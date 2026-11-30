@@ -16,7 +16,16 @@ if [ "${PIM_DEV:-}" = 1 ]; then
 	[ -f ../../web/dist/index.html ] || { echo "PIM_DEV=1 needs the built web app: run pnpm --filter pim-web build first" >&2; exit 1; }
 	files="$files -f compose.dev.yaml"
 fi
-case "${1:-}" in update | update-web) ;; *) exec docker compose $files "$@" ;; esac
+case "${1:-}" in update | update-web) ;; *)
+	# An .env from before celld has no S3 identity for it, and Compose refuses to start without one: make it once (a name that is already set is never changed). `update` does this when it calls
+	# this script for the backup and the new stack, so a failed update still leaves .env as it was.
+	if [ -f .env ]; then
+		for key in CELLD_S3_ACCESS_KEY CELLD_S3_SECRET_KEY; do
+			grep -q "^$key=" .env || printf '\n%s=%s\n' "$key" "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> .env
+		done
+	fi
+	exec docker compose $files "$@" ;;
+esac
 command="$1"
 shift
 env_get() { sed -n "s/^$1=//p" .env | tail -1; }

@@ -225,8 +225,14 @@ real("a chat over its life", () => {
 			const calls = async () => (await d.stack.admin.query("SELECT model FROM pim_app.model_calls WHERE run_kind = 'background' ORDER BY at")).rows.map((r) => r.model as string);
 			const earlier = (await calls()).length;
 			faux.setResponses(Array(5).fill((ctx: { messages?: unknown[] }) => (JSON.stringify(ctx.messages?.[0] ?? "").includes("context summarization assistant") ? fauxAssistantMessage(`SUMMARY: delta words on ${chosen}.`) : fauxAssistantMessage("unexpected"))) as never);
-			// The context's size is projected before the turn's busy flag clears, so a request that comes first is told the agent is at work: it asks again until it is let in.
-			await waitFor("the chat to accept the compaction", async () => ((await web.call("POST", `/api/sessions/${chat}/compact`, {})).status === 202 ? true : undefined), 30_000);
+			// The context's size is projected a little before the turn's busy flag clears, so a request that comes first is told the agent is at work ("busy"): that one answer, and only that, is asked again.
+			// Any other answer (nothing to compact, already compacting, a refusal) fails at once, and a chat that never becomes idle fails after the wait.
+			let asked: { status: number; json: any } = { status: 0, json: null };
+			await waitFor("the chat to accept the compaction", async () => {
+				asked = await web.call("POST", `/api/sessions/${chat}/compact`, {});
+				return asked.status === 409 && asked.json?.error === "busy" ? undefined : true;
+			}, 30_000);
+			expect(asked.status).toBe(202);
 			await waitFor("the compaction", async () => ((await transcript(chat)).some((e) => e.kind.includes("compaction")) ? true : undefined), 60_000);
 			expect((await contextOf(chat, (tokens) => tokens < before)).tokens).toBeLessThan(before);
 			expect(JSON.stringify(await transcript(chat))).toContain(`SUMMARY: delta words on ${chosen}.`);

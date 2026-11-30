@@ -38,10 +38,10 @@ const packageOf = (file) => /^packages\/([^/]+)\//.exec(file)?.[1] ?? null;
 const packageTest = (file) => /^packages\/[^/]+\/test\//.test(file) && !file.includes("/test/support/");
 
 /** The standalone daemons, each with its own `node --test` tests (`pnpm test:daemons`). */
-const DAEMONS = ["services/displayd/", "services/sandbox-manager/", "services/workspace-agentd/", "services/web-host/", "displayd/", "sandbox-manager/"];
+const DAEMONS = ["services/displayd/", "services/hostopsd/", "services/workspace-agentd/", "services/deploy-broker/", "services/web-host/", "displayd/", "sandbox-manager/"];
 
-/** Whether a root test reads a file of a daemon: only displayd's bundle, which the computer's install test checks. */
-const readByRootTests = (file) => file.startsWith("services/displayd/bundle.");
+/** Whether a root test reads a file of a daemon: displayd's bundle (computer install test) and deploy-broker's bundler (pim-deploy test). */
+const readByRootTests = (file) => file.startsWith("services/displayd/bundle.") || file.startsWith("services/deploy-broker/src/bundle.");
 
 /** What `pnpm test:changed` runs for a diff's files: the whole suite and why, or the projects it maps the change to. */
 export function selectRuns(changed) {

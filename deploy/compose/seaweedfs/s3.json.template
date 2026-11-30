@@ -4,6 +4,11 @@
       "name": "pim",
       "credentials": [{ "accessKey": "__ACCESS__", "secretKey": "__SECRET__" }],
       "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    },
+    {
+      "name": "celld",
+      "credentials": [{ "accessKey": "__CELLD_ACCESS__", "secretKey": "__CELLD_SECRET__" }],
+      "actions": ["Read:__CELLD_BUCKET__", "Write:__CELLD_BUCKET__", "List:__CELLD_BUCKET__", "Tagging:__CELLD_BUCKET__"]
     }
   ]
 }

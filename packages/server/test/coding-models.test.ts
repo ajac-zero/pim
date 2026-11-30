@@ -7,7 +7,7 @@ import { chatgptContext } from "@pim/app/chatgpt";
 import { KeyringCrypto, sealString } from "@pim/app/crypto";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
-import { ownerModels } from "../src/forge-assembly.ts";
+import { ownerChosenModel, ownerModels } from "../src/forge-assembly.ts";
 import { createStack, describeWith, type Stack } from "./support/stack.ts";
 
 const real = describeWith(true);
@@ -45,6 +45,15 @@ real("the models of a pi coding thread", () => {
 		const theirs = await availableTo(grace.ownerId);
 		expect(theirs).not.toContain("pv_ada/local");
 		expect(theirs.some((m) => m.startsWith("openai/"))).toBe(false);
+	});
+
+	it("reads the model a person chose for their agents, so a pi thread with no model of its own runs on it, and nobody else's", async () => {
+		const ada = (await stack.admin.query("SELECT owner_id FROM pim_app.accounts WHERE username = 'ada'")).rows[0].owner_id as string;
+		const chosen = ownerChosenModel(forge);
+		expect(await chosen({ ownerId: ada } as never)).toEqual([]);
+		await stack.admin.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1, 'model', $2)", [ada, JSON.stringify({ provider: "own:pv_ada", id: "local" })]);
+		expect(await chosen({ ownerId: ada } as never)).toEqual([{ provider: "pv_ada", modelId: "local" }]);
+		expect(await chosen({ ownerId: "o_grace" } as never)).toEqual([]);
 	});
 
 	it("keeps the role out of the application's tables", async () => {

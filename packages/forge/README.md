@@ -20,7 +20,7 @@ Forge depends on `@pim/contracts`: `codingThreadId`, the `ForgeCompletionWake` /
 
 ## Adapters (real, not test ports)
 
-- `workspace-agent.ts`: `WorkspaceAgentComputeProvider` puts `@pim/coding`'s `WorkspaceProvider` (`ComposeWorkspaceProvider`, the sandbox-manager client whose sandboxes run workspace-agentd) behind Forge's tag contract. The tag is the thread id, which is the manager's session id.
+- `workspace-agent.ts`: `WorkspaceAgentComputeProvider` puts `@pim/coding`'s `WorkspaceProvider` (`OpenShellWorkspaceProvider`, whose sandboxes run through an OpenShell gateway) behind Forge's tag contract. The tag is the thread id, which is the sandbox's name.
 - `cli-port.ts`: `CliTurnPort` runs claude-code, codex and mistral-vibe turns with `@pim/coding`'s `HarnessRunner`, command builders and parsers: the person's login restored from the vault and written back, their login lock, API-key mode, the session's cost as a delta, messages and test runs recorded, a dead worker's run finished off by `recoverRun`.
 - `pi-storage.ts`, `pi-port.ts`: a real pi-durable 1.5.2 `Harness` per `pi` thread on `PgPiStorage` (an event-sourced Storage: the in-memory engine validates each commit, `forge_pi_commits` keeps it under the lease epoch, opening replays the log), with the coding tools in the sandbox and their journal in `forge_tool_journal`.
 - `amp-adapter.ts`: `AmpHttpOrbClient` with `PgAmpStore` and the person's Amp key from the vault, and an attachment fetcher that checks magic bytes. A steer is never sent twice or dropped silently: it is `sending`, then `sent` or `uncertain` (settled against Amp's own transcript, resent only by `Forge.retrySteer`). A start whose answer was lost waits in `waiting_input / orb_start_uncertain`.
@@ -44,4 +44,4 @@ Portable `(req: Request) => Promise<Response | null>` handlers, composed with `c
 - The gateway's catalog prices: it takes a `price` function and defaults to the family's dearest.
 - A production `EnvelopeCrypto`, the `@pim/contracts` Gate wiring and row-level security.
 
-Tests run against a real PostgreSQL (`embedded-postgres`, started once by `test/global-setup.ts`): `pnpm --filter @pim/forge test`. The sandbox manager is the `@pim/coding` fake manager, vendor CLIs are its fixtures, Amp and Gitea are local `http.createServer` mocks, and the git host is `git http-backend`.
+Tests run against a real PostgreSQL (`embedded-postgres`, started once by `test/global-setup.ts`): `pnpm --filter @pim/forge test`. The sandbox is the `@pim/coding` fake workspace, vendor CLIs are its fixtures, Amp and Gitea are local `http.createServer` mocks, and the git host is `git http-backend`.

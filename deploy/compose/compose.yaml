@@ -6,7 +6,7 @@
 #   docker compose --profile canvas up -d       # shared-notes canvas server (/api/notes/live)
 #   docker compose --profile computer up -d     # personal-computer relay and TURN (relay, coturn)
 #   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/operations.md "A computer on the same machine")
-#   docker compose --profile coding up -d       # sandbox manager, egress proxy and workspace image for coding
+#   docker compose --profile coding up -d       # the OpenShell gateway and the workspace image for coding (docs/operations.md, "Coding sandboxes")
 #   docker compose --profile observability up -d  # Prometheus (with the alert rules) and Grafana (with the Pim dashboard) on 127.0.0.1:3000
 #
 # The core stack runs with every optional profile off: chat, agents, memory, apps and sharing work without a computer or a coding backend.
@@ -57,6 +57,13 @@ x-pim: &pim
     nats: { condition: service_healthy }
     objects-init: { condition: service_completed_successfully }
 
+# What the gate and forge roles, the two that reach coding sandboxes, are given to authenticate to the OpenShell gateway (the coding profile fills the volume; PIM_OPENSHELL_GATEWAY in .env turns it on).
+x-openshell-env: &openshell-env
+  PIM_OPENSHELL_CA: /run/openshell/ca.crt
+  PIM_OPENSHELL_CERT: /run/openshell/tls.crt
+  PIM_OPENSHELL_KEY: /run/openshell/tls.key
+x-openshell-client: &openshell-client ["openshell-client:/run/openshell:ro"]
+
 services:
   caddy:
     image: caddy:2.8.4-alpine
@@ -67,14 +74,15 @@ services:
       PIM_CONTENT_DOMAIN: ${PIM_CONTENT_DOMAIN:-content.invalid}
       PIM_APPS_DOMAIN: ${PIM_APPS_DOMAIN:-apps.invalid}
       PIM_APPS_SITE: ${PIM_APPS_SITE:-*.${PIM_APPS_DOMAIN:-apps.invalid}}
+      PIM_DEPLOY_DOMAIN: ${PIM_DEPLOY_DOMAIN:-deploy.invalid}
+      PIM_DEPLOY_SITE: ${PIM_DEPLOY_SITE:-*.${PIM_DEPLOY_DOMAIN:-deploy.invalid}}
       PIM_ACME_EMAIL: ${PIM_ACME_EMAIL:-}
       PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
-    # `front.pim.internal` is the name a coding workspace's egress proxy reaches the front door by (PIM_CODING_BROKER_URL), dotted because the sandbox manager only takes dotted hostnames.
-    networks: { internal: { aliases: [front.pim.internal] }, edge: {} }
+    networks: [internal, edge, deploy, deploy-control]
     depends_on:
       gate: { condition: service_healthy }
       live: { condition: service_healthy }
@@ -144,10 +152,13 @@ services:
     volumes:
       - seaweedfs-data:/data
       - ./seaweedfs/s3.json.template:/etc/seaweedfs/s3.json.template:ro
-    entrypoint: ["/bin/sh", "-c", "sed -e \"s|__ACCESS__|$$SEAWEED_ACCESS_KEY|; s|__SECRET__|$$SEAWEED_SECRET_KEY|\" /etc/seaweedfs/s3.json.template > /etc/seaweedfs/s3.json && exec weed \"$$@\"", "--"]
+    entrypoint: ["/bin/sh", "-c", "sed -e \"s|__ACCESS__|$$SEAWEED_ACCESS_KEY|; s|__SECRET__|$$SEAWEED_SECRET_KEY|; s|__CELLD_ACCESS__|$$CELLD_S3_ACCESS_KEY|; s|__CELLD_SECRET__|$$CELLD_S3_SECRET_KEY|; s|__CELLD_BUCKET__|$$CELLD_S3_BUCKET|g\" /etc/seaweedfs/s3.json.template > /etc/seaweedfs/s3.json && exec weed \"$$@\"", "--"]
     environment:
       SEAWEED_ACCESS_KEY: ${SEAWEED_ACCESS_KEY:?}
       SEAWEED_SECRET_KEY: ${SEAWEED_SECRET_KEY:?}
+      CELLD_S3_ACCESS_KEY: ${CELLD_S3_ACCESS_KEY:?}
+      CELLD_S3_SECRET_KEY: ${CELLD_S3_SECRET_KEY:?}
+      CELLD_S3_BUCKET: ${CELLD_S3_BUCKET:-celld-fleet}
     networks: [internal]
     healthcheck:
       # Healthy once the master, the filer and the S3 gateway all answer: the bucket is created through the filer.
@@ -167,6 +178,147 @@ services:
     depends_on:
       seaweedfs: { condition: service_healthy }
 
+  # ---- celld: the runtime for agent-built apps that need a server (Workers and Durable Objects), kept apart from everything else. -----------------------------------------------------
+  # One celld is one fleet is one application, and it trusts that application's code: its internal listener has no authentication and its bucket credentials are fleet-admin, so it is not
+  # safe for code from people who distrust each other. The containment is the container and the network: celld is on `deploy` (internal: true: no route to the internet, the host or
+  # 169.254.169.254) with the S3 relay and Caddy, and on nothing else, so PostgreSQL, NATS and SeaweedFS's master, filer and volume ports are not reachable from it.
+  # Operator notes:
+  #   - Needs CELLD_S3_ACCESS_KEY and CELLD_S3_SECRET_KEY in .env (init-env.sh writes them; pim.sh adds them to an older .env). They belong to an identity that can use only the bucket CELLD_S3_BUCKET.
+  #   - The Worker listener is served on PIM_DEPLOY_DOMAIN (Caddy); until it is set, the route exists only for the unresolvable deploy.invalid.
+  #   - A loaded Worker that allocates without end is not stopped by CELLD_V8_HEAP_LIMIT_MB; the 1 GiB cgroup limit is the backstop. The kernel kills celld, `restart: always` (no attempt limit) starts it again,
+  #     and cells are recovered from the bucket. Check `docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' <container>` after one.
+  #   - scripts/compose/celld-verify.sh proves the isolation and the OOM behaviour against this file.
+  celld:
+    build: { context: ./celld }
+    image: pim-celld:0.6.3
+    restart: always
+    # Sized for a 4 vCPU host that is shared with the rest of the stack. No swap, so the limit is hard.
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1.0
+    pids_limit: 512
+    read_only: true
+    # tmpfs is charged to the memory limit, so it stays small; the working state is on the celld-state volume.
+    tmpfs: ["/tmp:size=32m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # No env_file: celld gets its own credentials and none of Pim's.
+    environment:
+      CELLD_BUCKET: s3://${CELLD_S3_BUCKET:-celld-fleet}
+      S3_ENDPOINT: http://deploy-s3:8333
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${CELLD_S3_ACCESS_KEY:?}
+      AWS_SECRET_ACCESS_KEY: ${CELLD_S3_SECRET_KEY:?}
+      CELLD_ADDR: 0.0.0.0:8080
+      # Peer and operator API, with no authentication: the container's own loopback only. A single node has no peers, so nothing is advertised.
+      CELLD_INTERNAL_ADDR: 127.0.0.1:8081
+      # Caddy replaces X-Forwarded-Host and X-Forwarded-Proto on every request, so request.url in the app is the public URL.
+      CELLD_TRUST_FORWARDED_HEADERS: "1"
+      # 75% of mem_limit: past this celld sheds idle cells (the cap at 95% is its last resort before the kernel's).
+      CELLD_MAX_RSS_MB: "768"
+      # One node has no fleet to wait for.
+      CELLD_READY_FLEET_GATE_MS: "0"
+      # How soon a new deploy (the pointer the deploy broker writes to the bucket) is adopted: the default is 30 seconds, which a person waiting for their app to change feels.
+      CELLD_DEPLOY_POLL_S: "5"
+    volumes: [celld-state:/var/lib/celld]
+    networks: [deploy]
+    depends_on:
+      celld-init: { condition: service_completed_successfully }
+      deploy-s3: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/celld-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+
+  # celld's only way to storage: a byte relay for the S3 port of SeaweedFS. `seaweedfs` itself stays off `deploy`, because its `server` mode listens for the master, filer and volume APIs on every
+  # interface and those, unauthenticated, would be open to whatever runs in celld.
+  deploy-s3:
+    image: alpine/socat:1.8.0.1
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65534"
+    mem_limit: 64m
+    entrypoint: ["socat", "TCP-LISTEN:8333,fork,reuseaddr", "TCP:seaweedfs:8333"]
+    networks: [internal, deploy, deploy-control]
+    depends_on:
+      seaweedfs: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8333"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # The deploy broker (services/deploy-broker/): the one way to celld. A space's machine (pim-computer's token, which `pim-deploy` sends) asks it to publish an app; it asks the Gate which space that is, applies
+  # the quotas and the one-app-per-fleet rule, audits, and runs `celld deploy` with the bucket key that only it and celld hold. It is on `deploy-control` only (internal: true: no internet, and no
+  # route to PostgreSQL, NATS or SeaweedFS's own ports) with the three things it needs: Caddy, which sends it `/api/deploy/*` on the Pim's own domain, the Gate, which says who a machine is, and the `deploy-s3`
+  # relay to the bucket. celld, which runs the app's code, is not on it.
+  # Operator notes: it needs PIM_DEPLOY_DOMAIN to give an app an address (without it every deploy is refused, saying so); its state (what is deployed, the source a rollback returns to, audit.jsonl) is the
+  # deploy-broker-state volume; the quotas are the PIM_DEPLOY_* variables below.
+  deploy-broker:
+    build: { context: ../.., dockerfile: services/deploy-broker/Dockerfile, additional_contexts: { celld: "service:celld" } }
+    image: pim-deploy-broker:local
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # esbuild bundles an app here, and a bundle is bounded by PIM_DEPLOY_MAX_UNPACKED_BYTES; a runaway one hits this, not the host.
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
+    pids_limit: 256
+    # No env_file: the broker gets the ingress secret, celld's bucket key and its own settings, and none of Pim's other secrets.
+    environment:
+      PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+      DEPLOY_GATE_URL: http://gate:8080
+      DEPLOY_BUCKET: ${CELLD_S3_BUCKET:-celld-fleet}
+      DEPLOY_S3_ENDPOINT: http://deploy-s3:8333
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${CELLD_S3_ACCESS_KEY:?}
+      AWS_SECRET_ACCESS_KEY: ${CELLD_S3_SECRET_KEY:?}
+      DEPLOY_DOMAIN: ${PIM_DEPLOY_DOMAIN:-}
+      DEPLOY_MAX_BUNDLE_BYTES: ${PIM_DEPLOY_MAX_BUNDLE_BYTES:-8388608}
+      DEPLOY_MAX_UNPACKED_BYTES: ${PIM_DEPLOY_MAX_UNPACKED_BYTES:-33554432}
+      DEPLOY_MAX_FILES: ${PIM_DEPLOY_MAX_FILES:-1000}
+      DEPLOY_MIN_INTERVAL_S: ${PIM_DEPLOY_MIN_INTERVAL_S:-30}
+      DEPLOY_MAX_PER_HOUR: ${PIM_DEPLOY_MAX_PER_HOUR:-20}
+      DEPLOY_KEEP: ${PIM_DEPLOY_KEEP:-5}
+      DEPLOY_MAX_APPS_PER_SPACE: ${PIM_DEPLOY_MAX_APPS_PER_SPACE:-10}
+      DEPLOY_MAX_APPS: ${PIM_DEPLOY_MAX_APPS:-50}
+      DEPLOY_MAX_BYTES_PER_SPACE: ${PIM_DEPLOY_MAX_BYTES_PER_SPACE:-134217728}
+      DEPLOY_MAX_BYTES: ${PIM_DEPLOY_MAX_BYTES:-1073741824}
+      DEPLOY_MAX_PER_HOUR_TOTAL: ${PIM_DEPLOY_MAX_PER_HOUR_TOTAL:-200}
+      DEPLOY_MAX_BUILDS: ${PIM_DEPLOY_MAX_BUILDS:-2}
+      DEPLOY_APP_CPU_MS: ${PIM_DEPLOY_APP_CPU_MS:-10000}
+      DEPLOY_APP_SUBREQUESTS: ${PIM_DEPLOY_APP_SUBREQUESTS:-100}
+    volumes: [deploy-broker-state:/data]
+    networks: [deploy-control]
+    depends_on:
+      gate: { condition: service_healthy }
+      deploy-s3: { condition: service_healthy }
+      celld-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+
+  # Creates celld's bucket, as objects-init does Pim's. The `celld` identity in seaweedfs/s3.json.template can use this bucket and no other.
+  celld-init:
+    image: chrislusf/seaweedfs:4.55
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c", "for i in $$(seq 1 30); do echo \"s3.bucket.create -name $$BUCKET\" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 >/dev/null 2>&1; echo s3.bucket.list | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 2>/dev/null | grep -q \"$$BUCKET\" && exit 0; sleep 2; done; exit 1"]
+    environment:
+      BUCKET: ${CELLD_S3_BUCKET:-celld-fleet}
+    networks: [internal]
+    depends_on:
+      seaweedfs: { condition: service_healthy }
+
   migrator:
     <<: *pim
     restart: "no"
@@ -182,7 +334,10 @@ services:
   gate:
     <<: *pim
     command: ["gate"]
-    environment: { <<: *pim-env, PIM_ROLE: gate, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
+    # `deploy-control` is how the deploy broker asks it who a machine is.
+    networks: [internal, deploy-control]
+    environment: { <<: [*pim-env, *openshell-env], PIM_ROLE: gate, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
+    volumes: *openshell-client
     depends_on: *pim-deps
     healthcheck: &http-health
       # The image is node:*-slim, which has no wget or curl.
@@ -235,7 +390,8 @@ services:
   forge:
     <<: *pim
     command: ["forge"]
-    environment: { <<: *pim-env, PIM_ROLE: forge, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_forge_login:${PIM_FORGE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
+    environment: { <<: [*pim-env, *openshell-env], PIM_ROLE: forge, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_forge_login:${PIM_FORGE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
+    volumes: *openshell-client
     depends_on: *pim-deps
     healthcheck: *http-health
 
@@ -300,59 +456,67 @@ services:
     # when the host cannot reach its own public address (no hairpin NAT).
     extra_hosts: ["host.docker.internal:host-gateway", "${PIM_COMPUTER_HOST_ALIAS:-pim.invalid}:host-gateway"]
 
-  # The coding profile: a sandbox manager that gives each coding workspace (and each harness sign-in) one gVisor container, behind an egress proxy that lets a workspace reach only the
-  # hosts it is allowed, and a socket proxy that is the only service holding the Docker socket. The host needs Docker with gVisor registered as the `runsc` runtime; the manager refuses to start without it.
-  # Set PIM_CODING_MANAGER_URL=http://sandbox-manager:8080 in .env so the forge and gate roles use it. A workspace reaches Pim (its git broker) only through the egress proxy, which tunnels HTTPS to
-  # public hostnames, so PIM_PUBLIC_URL must be an https URL the proxy can reach (not http://localhost).
+  # The coding profile: an OpenShell gateway (https://github.com/ai-openshell/openshell, pinned to 0.1.10 by digest) that gives each coding workspace (and each harness sign-in) one sandbox: a runc container with no
+  # capabilities and no network, confined by Landlock and seccomp and reaching only the hosts its egress policy allows, through OpenShell's own supervisor. There is no manager, agent daemon or egress proxy of Pim's.
+  # The host needs Docker 28 or newer, Linux 6.2 or newer with Landlock, and a Docker daemon set up to cap every container's disk (docs/operations.md, "Coding sandboxes"): a sandbox whose /workspace is not
+  # capped to PIM_CODING_DISK_QUOTA_MIB is deleted and no thread runs in it. Set PIM_OPENSHELL_GATEWAY=https://openshell-gateway:8080 and PIM_CODING_DISK_QUOTA_MIB in .env so the forge and gate roles use it.
+  # The gateway holds the Docker socket (root on the host, as the old socket proxy's POST access was) and reaches nothing a workspace can: the workspace has no network at all, and the gateway authorizes only clients
+  # with a certificate from its own CA (which only the gate and forge roles are given) or a sandbox's own token, though its TLS handshake accepts a client with none.
   workspace-image:
-    build: { context: ../../services/workspace-agentd }
+    build: { context: ../../services/workspace-agentd, target: compose }
     image: pim-workspace:local
     profiles: [coding]
     entrypoint: ["true"]
     network_mode: none
     restart: "no"
 
-  docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.3.0
+  # Makes the gateway's CA, its server certificate, the client certificate Pim authenticates with and the key that signs sandbox tokens, once; existing ones are kept.
+  openshell-pki:
+    image: quay.io/ai-openshell/gateway:0.1.10@sha256:9ee945079d1f9b784d59232ba38e133b9b2797b821dc5cadb4abfccb51902f1d
     profiles: [coding]
-    restart: unless-stopped
-    # Only the API groups the manager needs; EXEC stays off, because commands run through workspace-agentd.
-    environment: { CONTAINERS: "1", VOLUMES: "1", NETWORKS: "1", IMAGES: "1", INFO: "1", SYSTEM: "1", POST: "1" }
-    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
-    networks: [control]
+    user: "0"
+    restart: "no"
+    network_mode: none
+    command: ["generate-certs", "--output-dir", "/var/lib/pim-openshell/tls", "--server-san", "openshell-gateway", "--server-san", "127.0.0.1", "--server-san", "localhost"]
+    environment: { HOME: /var/lib/pim-openshell }
+    volumes: ["/var/lib/pim-openshell:/var/lib/pim-openshell"]
 
-  egress-proxy:
-    build: { context: ../../services/sandbox-manager, target: egress-proxy }
-    image: pim-egress-proxy:local
-    container_name: egress-proxy # the manager connects it to every workspace network by this name
+  # Hands the gate and forge roles the CA and their client certificate, and nothing else of the PKI (not the CA's key, not the token signing key).
+  openshell-client:
+    image: busybox:1.37.0
     profiles: [coding]
-    restart: unless-stopped
-    # EGRESS_INTERNAL_HOSTS: host:port pairs of the stack's own front door that a workspace may reach over plain HTTP, for a machine with no public HTTPS address (PIM_CODING_BROKER_URL names the same one).
-    environment: { PROXY_ADMIN_TOKEN: "${PROXY_ADMIN_TOKEN:?}", EGRESS_INTERNAL_HOSTS: "${PIM_CODING_INTERNAL_HOSTS:-}" }
-    networks: [control, outbound, internal]
+    restart: "no"
+    network_mode: none
+    depends_on: { openshell-pki: { condition: service_completed_successfully } }
+    command: ["sh", "-c", "cp /pki/ca.crt /pki/client/tls.crt /pki/client/tls.key /out/ && chown 1000:1000 /out/* && chmod 0400 /out/tls.key && chmod 0444 /out/ca.crt /out/tls.crt"]
+    volumes: ["/var/lib/pim-openshell/tls:/pki:ro", "openshell-client:/out"]
 
-  sandbox-manager:
-    build: { context: ../../services/sandbox-manager, target: manager }
-    image: pim-sandbox-manager:local
-    container_name: sandbox-manager # it attaches itself to each workspace network by this name
-    restart: unless-stopped
+  openshell-gateway:
+    image: quay.io/ai-openshell/gateway:0.1.10@sha256:9ee945079d1f9b784d59232ba38e133b9b2797b821dc5cadb4abfccb51902f1d
     profiles: [coding]
+    restart: unless-stopped
+    user: "0"
+    # The image's own CMD would override the TOML's listener (deploy/compose/openshell/gateway.toml).
+    command: []
     depends_on:
-      docker-socket-proxy: { condition: service_started }
-      egress-proxy: { condition: service_started }
+      openshell-pki: { condition: service_completed_successfully }
+      openshell-client: { condition: service_completed_successfully }
       workspace-image: { condition: service_completed_successfully }
     environment:
-      DOCKER_HOST: tcp://docker-socket-proxy:2375
-      MANAGER_TOKEN: "${PIM_CODING_MANAGER_TOKEN:?}"
-      PROXY_ADMIN_TOKEN: "${PROXY_ADMIN_TOKEN:?}"
-      ALLOWED_IMAGES: "${PIM_ALLOWED_SANDBOX_IMAGES:-pim-workspace:local}"
-      MANAGER_CONTAINER: sandbox-manager
-      EGRESS_PROXY_CONTAINER: egress-proxy
-      DOCKER_ROOT: /docker-root
-      DATA_DIR: /data
-    # statfs() runs inside this container, so it needs a directory on the same filesystem as Docker's data root.
-    volumes: ["${DOCKER_ROOT_HOST:-/var/lib/pim-sandbox}:/docker-root:ro", "manager-data:/data"]
-    networks: [control, internal]
+      OPENSHELL_GATEWAY_CONFIG: /etc/openshell/gateway.toml
+      OPENSHELL_DB_URL: "sqlite:/var/lib/pim-openshell/gateway.db?mode=rwc"
+      # The gateway logs the first 120 characters of every command line it runs (crates/openshell-server/src/grpc/sandbox.rs, at info). RUST_LOG, which it reads before OPENSHELL_LOG_LEVEL, keeps everything else at info and silences that module's info events (warnings and errors still show).
+      RUST_LOG: "info,openshell_server::grpc::sandbox=warn"
+      # Where the gateway keeps the supervisor binary it takes from its image: the host's Docker resolves the bind mount, so the path is the same on the host and in here.
+      XDG_DATA_HOME: /var/lib/pim-openshell
+      HOME: /var/lib/pim-openshell
+    # Sandboxes' supervisors run in the host's network namespace and reach the gateway on the host's loopback; Pim's roles reach it as openshell-gateway:8080 on `internal`.
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/pim-openshell:/var/lib/pim-openshell
+      - ./openshell/gateway.toml:/etc/openshell/gateway.toml:ro
+    networks: [internal]
 
   prometheus:
     image: prom/prometheus:v2.55.1
@@ -380,13 +544,14 @@ services:
 
 networks:
   edge: {}
-  # `internal` carries service-to-service traffic; only caddy is on `edge` and publishes ports. Coding workspaces live on networks the sandbox manager makes, apart from these: nothing there can reach PostgreSQL, NATS or object storage.
+  # `internal` carries service-to-service traffic; only caddy is on `edge` and publishes ports. A coding workspace has no network at all: nothing there can reach PostgreSQL, NATS or object storage.
   internal: {}
-  # `control` carries the manager's calls to the socket proxy and the egress proxy's admin port: no route out. `outbound` is the egress proxy's way to the internet.
-  control: { internal: true }
-  outbound: {}
   # Only the Runner and a trace backend share it: deploy/langfuse's web container joins this network and Pim never needs it to exist elsewhere.
   traces: { name: pim-traces }
+  # celld and what only it needs (the S3 relay, Caddy's way to its Worker listener). `internal: true` gives it no gateway: no internet, no host, no cloud metadata address.
+  deploy: { internal: true }
+  # The deploy broker's: Caddy, the Gate, the S3 relay and the broker, with no gateway, so a broker that is taken over has no internet, no database, no NATS and no object store but its own bucket.
+  deploy-control: { internal: true }
   # pim-computer's own: it reaches the host (and so the stack's published ports) and the internet, and nothing inside the stack.
   computer: {}
 
@@ -397,8 +562,11 @@ volumes:
   pim-computer-home: {}
   postgres-data: {}
   seaweedfs-data: {}
+  celld-state: {}
+  deploy-broker-state: {}
   caddy-data: {}
   caddy-config: {}
   prometheus-data: {}
   grafana-data: {}
-  manager-data: {}
+  # The CA and client certificate of the OpenShell gateway, for the gate and forge roles (the coding profile fills it).
+  openshell-client: {}

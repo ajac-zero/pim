@@ -10,7 +10,7 @@ import { copySources } from "./ci-scope.mjs";
 const root = path.resolve(__dirname, "..");
 
 /** The old paths kept for hosts installed before services/ existed (docs/operations.md, "Transitional paths"): the only files at the old places. */
-const TRANSITIONAL = ["sandbox-manager/up.sh", "sandbox-manager/hostopsd/hostopsd.js", "sandbox-manager/hostopsd/install.sh", "displayd/install.sh", "displayd/src/main.js", "deploy/Dockerfile.v2"];
+const TRANSITIONAL = ["sandbox-manager/hostopsd/hostopsd.js", "sandbox-manager/hostopsd/install.sh", "displayd/install.sh", "displayd/src/main.js", "deploy/Dockerfile.v2"];
 const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 }).split("\0").filter(Boolean);
 const exists = (file: string) => fs.existsSync(path.join(root, file));
 const directories = (dir: string): string[] => fs.readdirSync(path.join(root, dir), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
@@ -31,11 +31,14 @@ describe("the repository's layout", () => {
 	});
 
 	it("keeps the daemons under services/, and none of them at the root", () => {
-		for (const dir of ["computer", "displayd", "sandbox-manager", "workspace-agentd", "web-host"]) {
+		for (const dir of ["computer", "deploy-broker", "displayd", "hostopsd", "workspace-agentd", "web-host"]) {
 			expect(exists(`services/${dir}`), `services/${dir}`).toBe(true);
+		}
+		for (const dir of ["computer", "deploy-broker", "displayd", "hostopsd", "sandbox-manager", "workspace-agentd", "web-host"]) {
 			// Only the transitional launchers may remain at an old place.
 			expect(tracked.filter((file) => file.startsWith(`${dir}/`) && !TRANSITIONAL.includes(file)), `${dir} at the root`).toEqual([]);
 		}
+		expect(exists("services/sandbox-manager")).toBe(false);
 		expect(exists("workerd-runtime.d.ts")).toBe(false);
 	});
 
@@ -46,8 +49,9 @@ describe("the repository's layout", () => {
 			["a script directory named for v2", /scripts\/v2-/],
 			["the old operations guide", /docs\/v2-operations|\]\(v2-operations\.md/],
 			["the retired architecture notes", /docs\/architecture\//],
-			// A path that starts at the repository, not one inside a container image (`/app/computer`) or after another directory.
-			["a daemon at the root", /(?<![\w./${}@:-])(computer|displayd|sandbox-manager|workspace-agentd|web-host)\/[A-Za-z_.][\w.-]*\.(?:[cm]?[jt]sx?|sh|py|service|ya?ml|md)\b/],
+			["the removed sandbox-manager service directory", /services\/sandbox-manager\b/],
+			// A path that starts at the repository (or `./<daemon>/...`), not one inside a container image (`/app/computer`) or after another directory.
+			["a daemon at the root", /(?<![\w./${}@:-])(?:\.\/)?(computer|deploy-broker|displayd|hostopsd|sandbox-manager|workspace-agentd|web-host)\/[A-Za-z_.][\w.-]*\.(?:[cm]?[jt]sx?|sh|py|service|ya?ml|md)\b/],
 		];
 		const found: string[] = [];
 		for (const { file, text } of texts) {
@@ -71,7 +75,7 @@ describe("the repository's layout", () => {
 			for (const [, literal] of code.matchAll(/["'`](\.\.\/[^"'`\s$*]*\.(?:[cm]?[jt]sx?|json|sql|sh|md|ya?ml|py))["'`]/g)) {
 				const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), literal!));
 				// A path that stays inside its own package or service is checked by the module system; one that leaves it is a layout fact.
-				const leaves = !target.startsWith(`${own(file)}/`) && /^(packages|services|deploy|scripts|docs|web|config|patches|computer|displayd|sandbox-manager|workspace-agentd|web-host)\//.test(target);
+				const leaves = !target.startsWith(`${own(file)}/`) && /^(packages|services|deploy|scripts|docs|web|config|patches|computer|deploy-broker|displayd|hostopsd|sandbox-manager|workspace-agentd|web-host)\//.test(target);
 				if (leaves && !exists(target)) missing.push(`${file}: ${literal}`);
 			}
 		}
@@ -91,7 +95,7 @@ describe("the repository's layout", () => {
 
 	it("builds each image and Compose service from paths that exist", () => {
 		const missing: string[] = [];
-		for (const dockerfile of ["deploy/Dockerfile.server", "deploy/Dockerfile.web", "deploy/Dockerfile.computer"]) {
+		for (const dockerfile of ["deploy/Dockerfile.server", "deploy/Dockerfile.web", "deploy/Dockerfile.computer", "services/deploy-broker/Dockerfile"]) {
 			expect(exists(dockerfile), dockerfile).toBe(true);
 			for (const source of copySources(dockerfile, root)) if (source !== "." && !exists(source)) missing.push(`${dockerfile}: COPY ${source}`);
 		}

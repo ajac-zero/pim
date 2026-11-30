@@ -8,6 +8,7 @@ declare type SqlStorageValue = ArrayBuffer | string | number | null;
 declare type RequestInfo = string | URL | Request;
 declare type BodyInit = NonNullable<RequestInit["body"]>;
 declare type CryptoKey = import("node:crypto").webcrypto.CryptoKey;
+declare type CryptoKeyPair = import("node:crypto").webcrypto.CryptoKeyPair;
 declare type BufferSource = ArrayBufferView | ArrayBuffer;
 declare interface DurableObjectNamespace {
 	getByName(name: string): any;

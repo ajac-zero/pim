@@ -1,15 +1,20 @@
-// Which tools an agent has: one tool for what used to be several, none for what only a person does, and none of the owner's agent-management tools for an agent working a task.
+// Which tools an agent has: one tool for what used to be several, no dedicated coding delivery tools, and none of the owner's agent-management tools for an agent working a task.
 import { describe, expect, it } from "vitest";
 import { createCodingTools } from "@pim/coding/tools/index";
 import { ADMIN_TOOL_NAMES } from "../src/admin-tools.ts";
 import { pimExtension, WORKER_HIDDEN } from "../src/agent-tools.ts";
 import { HOSTOPS_TOOL_NAMES, hostopsTools } from "../src/hostops/tools.ts";
 
-const registered = (pimExtension({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).tools as unknown as { name: string }[]).map((t) => t.name);
+const tools = pimExtension({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).tools as unknown as { name: string; description: string }[];
+const registered = tools.map((t) => t.name);
 
 describe("the tools of a Pim agent", () => {
 	it("has one tool to read a coding thread, one to stop it, and none to push, open a pull request or merge", () => {
 		expect(registered.filter((n) => n.startsWith("coding_")).sort()).toEqual(["coding_inspect", "coding_start", "coding_steer", "coding_stop"]);
+		const description = tools.find((t) => t.name === "coding_start")!.description;
+		expect(description).toContain("it pushes its own branch and opens its own pull request");
+		expect(description).toContain("You may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.");
+		expect(description).not.toMatch(/a person reviews and merges|you can't push or merge/);
 	});
 
 	it("has one tool for triggers, scheduled tasks and connector watches, apart from the person's grant for a computer source", () => {
@@ -29,7 +34,7 @@ describe("the tools of a Pim agent", () => {
 	it("names every deployment tool an agent that is not the admin's majordomo or Pimbot is not offered", () => {
 		expect([...ADMIN_TOOL_NAMES].sort()).toEqual(registered.filter((n) => /^(admin_|ui_(routes|read|write|audit)|pim_(diagnostics|health))/.test(n)).sort());
 		expect([...HOSTOPS_TOOL_NAMES].sort()).toEqual(hostopsTools({ ownerId: "o_", partitionId: "", app: undefined, chatOf: async () => null }).map((t) => (t as unknown as { name: string }).name).sort());
-		expect(HOSTOPS_TOOL_NAMES).toHaveLength(11);
+		expect(HOSTOPS_TOOL_NAMES).toHaveLength(10);
 		expect(registered).toEqual(expect.arrayContaining(["guest_tools", "guest_call"]));
 	});
 

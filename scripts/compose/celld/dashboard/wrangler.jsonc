@@ -1,0 +1,10 @@
+{
+	"name": "__NAME__",
+	"main": "index.js",
+	"compatibility_date": "2026-01-01",
+	// Every dashboard uses the same binding names, and the same KV namespace and D1 database names: each still gets its own, which is what the checks look for.
+	"kv_namespaces": [{ "binding": "KV", "id": "dashboard-cache" }],
+	"d1_databases": [{ "binding": "DB", "database_name": "dashboard-db" }],
+	"vars": { "APP": "__NAME__", "VERSION": "__VERSION__" },
+	"assets": { "directory": "public" },
+}

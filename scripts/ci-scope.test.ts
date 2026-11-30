@@ -74,9 +74,11 @@ describe("what a change reaches", () => {
 		expect(s.packages.server).toBe(true);
 		expect(s.jobs.web).toBe(false);
 		expect(s.images).toEqual({ backend: true, web: false, computer: true });
-		expect(scope("services/sandbox-manager/src/manager.js").daemons).toEqual(["sandbox-manager"]);
+		expect(scope("services/hostopsd/ops.js").daemons).toEqual(["hostopsd"]);
+		expect(scope("services/deploy-broker/src/broker.js").daemons).toEqual(["deploy-broker"]);
+		expect(scope("services/deploy-broker/src/broker.js").packages.server).toBe(true);
 		// The transitional old paths kept for installed hosts belong to their daemons.
-		expect(scope("sandbox-manager/up.sh").daemons).toEqual(["sandbox-manager"]); // transitional
+		expect(scope("sandbox-manager/hostopsd/hostopsd.js").daemons).toEqual(["hostopsd"]); // transitional
 		expect(scope("displayd/src/main.js").daemons).toEqual(["displayd"]); // transitional
 		expect(scope("services/web-host/src/assets.js").daemons).toEqual(["web-host"]);
 		expect(scope("services/web-host/src/assets.js").images).toEqual({ backend: false, web: true, computer: false });
@@ -145,7 +147,7 @@ describe("what a change reaches", () => {
 	});
 
 	it("knows every path a package's tests read: a read the graph does not show is declared", () => {
-		const names = ["deploy", "scripts", "docs", "services/web-host", "services/computer", "services/displayd", "web", "services/sandbox-manager", "services/workspace-agentd", "config"];
+		const names = ["deploy", "scripts", "docs", "services/web-host", "services/computer", "services/displayd", "web", "services/hostopsd", "services/workspace-agentd", "services/deploy-broker", "config"];
 		const pattern = new RegExp(`["'\`]((?:${names.join("|")})/[A-Za-z0-9_./@-]*)`, "g");
 		const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.name === "node_modules" ? [] : e.isDirectory() ? files(path.join(dir, e.name)) : [path.join(dir, e.name)]));
 		const unreached: string[] = [];

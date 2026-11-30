@@ -20,7 +20,7 @@ Everything below was checked against Vibe 3.1.0 (`mistral-vibe` on PyPI, Apache-
 - **A run directory of its own.** The shell removes `/workspace/.pim-vibe/<session>/` and makes it again, writes Pim's instructions to `home/AGENTS.md` and the prompt to `prompt.md`, and `exec`s Vibe with `VIBE_HOME` set to `home/`. So every run starts from a new Vibe home holding nothing but Pim's instructions (below), and `exec` makes the process Pim signals Vibe's own. The directory is outside the checkout, so it never shows in the diff, and the parser removes it once the run has ended. `<session>` is the id the turn started with: one Pim made for a first turn, Vibe's own afterwards.
 - **`--output streaming`**: one JSON object a line on stdout, each an entry of the session's history (below). Vibe's warnings go to stderr.
 - **`--output-dir`**: Vibe writes `export.json` there on every exit but a kill: how the run ended, its tokens and its cost, which stdout doesn't carry. It also copies the session's journal there.
-- **`--auto-approve`** approves every tool call. Without it, a headless run denies every call that would ask, since nobody can answer (the `denied` fixture). The workspace is a gVisor sandbox of the thread's own with an egress allowlist, holding no credential but the API key, and every change is reviewed as a diff before it is pushed, as for Claude Code's `Bash` and Codex's `danger-full-access`.
+- **`--auto-approve`** approves every tool call. Without it, a headless run denies every call that would ask, since nobody can answer (the `denied` fixture). The workspace is an OpenShell sandbox of the thread's own (no capabilities, no network, Landlock and seccomp) with an egress allowlist, holding no credential but the API key, and every change is reviewed as a diff before it is pushed, as for Claude Code's `Bash` and Codex's `danger-full-access`.
 - **`--resume <session>`** on every turn after the first, with the session id Vibe printed. Vibe refuses `--model` on a resumed session ("--model only applies to a new session"), so the model is asked for only on a new session: `--model <alias>` when the thread's profile names one (`{ providerId: "mistral-vibe", model }`). It is an alias of Vibe's config; the default config has only `mistral-medium-3.5`, and an unknown one fails the turn ("Unknown model: … Available: …").
 - **`--max-price`**: the budget left, rounded down to the cent. Vibe checks it after each model answer, so a run can go past it by one answer; it then ends `price_limit`, cancelling the tool call it hadn't run, and the turn ends with `stateReason: "budget"`. `--max-price 0` stops after the first answer; it doesn't mean no limit.
 - **`--prompt-file`**: the prompt is read from a file, so a prompt that starts with a dash is never read as a flag, and the prompt isn't on Vibe's command line.
@@ -114,17 +114,16 @@ Nothing is written to the checkout.
 
 It was built on an orb with Docker: `docker build -t pim-workspace:local services/workspace-agentd` succeeded and printed `vibe 3.1.0`.
 
-To roll it out on the sandbox host, from the repository's checkout there (here `~/pim-src`) with this change in it, in the same environment the stack was first started with (`MANAGER_TOKEN`, `PROXY_ADMIN_TOKEN` and `AGENTD_TOKEN_SECRET` exported or in `services/sandbox-manager/.env`):
+To roll it out on the Docker host, from the repository's checkout there with this change in it, rebuild the workspace image and confirm it. A workspace made earlier keeps the image it was made with; a thread gets the new one with its next workspace:
 
 ```sh
-cd ~/pim-src && git pull && services/sandbox-manager/up.sh
+git pull
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from services/workspace-agentd/
 docker run --rm --entrypoint vibe pim-workspace:local --version     # vibe 3.1.0
 docker run --rm --entrypoint codex pim-workspace:local --version    # codex-cli 0.167.0
 ```
 
-`up.sh` rebuilds `pim-workspace:local` from `../workspace-agentd` (the `workspace-image` service) and recreates the containers whose image changed, leaving the egress proxy alone unless it changed. `git pull` brings the change once it is on the branch the checkout follows; before that, `git fetch origin && git checkout review/coding-h2-vibe`. Workspaces that already exist keep the image they were made with; a thread gets the new one with its next workspace. If `ALLOWED_IMAGES` pins the image by digest, put the new digest there.
-
-To move to a newer Vibe, change `VIBE_VERSION`, rebuild, and check `vibe --help` for the flags above, the untrusted checkout (a repository's hooks must not run), the `VIBE_*` settings (`vibe config schema`), and a run's output and export against `packages/coding/src/harness/vibe.ts` and `packages/coding/test/support/vibe/`.
+The stack's gateway starts new sandboxes from `pim-workspace:local`, so nothing else is restarted.
 
 ## How it was checked
 
@@ -134,6 +133,5 @@ The fixtures in `packages/coding/test/support/vibe/` are real: the real `vibe` i
 
 - A real turn with a real key: what Mistral's own model streams (its thinking, its tool call ids, a refusal), the real cost of a turn, and how close `--max-price` stops with real prices.
 - Whether `cost_usd` counts compaction, which Vibe does on long sessions; the export says that `steps` doesn't.
-- Vibe under gVisor with the workspace's limits (`/tmp` is a 64 MiB `noexec` tmpfs there), and the egress proxy refusing `chat.mistral.ai` (checked only with a local proxy that refuses).
+- Vibe under OpenShell (runc, Landlock and seccomp) with the workspace's limits (`/tmp` is a 64 MiB `noexec` tmpfs there), and the egress policy refusing `chat.mistral.ai` (checked only against a live gateway with other hosts).
 - Tools reached through `run_typescript`, and their entries.
-- `services/sandbox-manager/up.sh` on the sandbox host.

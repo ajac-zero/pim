@@ -2,8 +2,7 @@
 
 A small host service that gives each thread of the agent computer its own X display, so two
 threads never share a screen, pointer, clipboard or accessibility tree. Plain Node 22 ESM, no
-dependencies. It runs on the Pim host next to [sandbox-manager](../sandbox-manager/README.md) and
-[hostopsd](../sandbox-manager/hostopsd/README.md), and listens on loopback only.
+dependencies. It runs on the Pim host next to [hostopsd](../hostopsd/README.md), and listens on loopback only.
 
 This part covers leasing displays, supervising them, the HTTP API, and the queue with preemption
 and a person's take-over. `DisplayAllocator` takes its runner, store and memory reader as parameters so they can grow.

@@ -7,15 +7,24 @@ import type { GitHubAppConfig } from "./config";
  * JWT with its private key (RS256, with WebCrypto), finds the installation
  * that has a repository, and gets that installation's tokens, each for that
  * one repository and no other, with the least it needs: `contents: read` to
- * clone and fetch, `contents: write` only to push. A token is kept until 5
+ * clone and fetch, `contents: write` only to push, `pull_requests: write`
+ * only to open a pull request. A token is kept until 5
  * minutes before GitHub says it expires, and nothing else is kept. Tokens go
  * only to github.com, from Pim; never to a workspace, a log, or an error.
  */
 
 export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
-/** What a token may do with the repository's contents. */
-export type Access = "read" | "write";
+/**
+ * What a token may do: read or write the repository's contents, or open pull
+ * requests on it. Opening one is its own access because GitHub refuses
+ * `POST /pulls` to a token without `pull_requests: write`, which a token for
+ * pushing doesn't (and shouldn't) have.
+ */
+export type Access = "read" | "write" | "pull_request";
+
+/** The permissions GitHub is asked for to give a token `access`, and no others. */
+const permissionsFor = (access: Access) => (access === "pull_request" ? { pull_requests: "write" } : { contents: access });
 
 export type InstallationToken = { readonly token: string; readonly expiresAt: number };
 
@@ -164,9 +173,10 @@ export class GitHubApp {
 	}
 
 	/**
-	 * A token for `repo` alone, with `contents` at `access` and nothing else
-	 * (GitHub adds `metadata: read`, which every token has). A token from
-	 * before is used again until `TOKEN_MARGIN_MS` before it expires.
+	 * A token for `repo` alone, with just the permission `access` needs:
+	 * `contents` at read or write, or `pull_requests: write` (GitHub adds
+	 * `metadata: read`, which every token has). A token from before is used
+	 * again until `TOKEN_MARGIN_MS` before it expires.
 	 */
 	async installationToken(repo: RepoRef, access: Access): Promise<InstallationToken> {
 		const cacheKey = `${repo.fullName.toLowerCase()}:${access}`;
@@ -177,7 +187,7 @@ export class GitHubApp {
 		const installation = await this.installationFor(repo);
 		const response = await this.#api(`/app/installations/${installation}/access_tokens`, {
 			method: "POST",
-			body: { repositories: [repo.name], permissions: { contents: access } },
+			body: { repositories: [repo.name], permissions: permissionsFor(access) },
 		});
 		// GitHub answers 422 when the installation can't see the repository.
 		if (response.status === 404 || response.status === 422) throw new RepoNotInstalledError(repo);

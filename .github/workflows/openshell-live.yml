@@ -1,0 +1,225 @@
+# Coding sandboxes on a real OpenShell gateway (packages/coding/src/workspace/openshell.ts), end to end on a CI runner: nothing in it is mocked and the runner's own disk is never filled.
+# The runner's Docker is moved, as docs/operations.md describes, from the containerd image store (the Docker 29 default, which ignores a container disk cap) to overlay2 with only
+# /var/lib/docker/overlay2 on a 10 GiB XFS image mounted with pquota and a default overlay2.size of 512 MiB, so every container's disk is capped and a disk-fill test can only fill that image.
+# The move is checked on the way: a named volume keeps its data, the images and a writable layer's files are restored from a backup, and a rollback brings the original container back. The gateway and the workspace image come from deploy/compose/compose.yaml (profile coding), pinned to
+# OpenShell 0.1.10. OpenShell's capability probes run unchanged in every sandbox (Landlock ABI 3, nested seccomp notification, task-memory access): a runner whose kernel fails them fails this job.
+# What it needs, and cannot get on a runner, is a harness login, so no Claude Code, Codex or Vibe turn is run here.
+name: OpenShell live
+
+on:
+  pull_request:
+    paths:
+      - packages/coding/src/workspace/openshell.ts
+      - packages/coding/src/workspace/egress.ts
+      - packages/coding/src/git-broker/**
+      - packages/coding/test/live/**
+      - packages/coding/vitest.live.config.ts
+      - packages/forge/src/**
+      - packages/forge/test/git-broker.test.ts
+      - packages/forge/test/serve.ts
+      - packages/server/src/openshell.ts
+      - packages/server/src/forge-assembly.ts
+      - deploy/compose/openshell/**
+      - deploy/compose/compose.yaml
+      - services/workspace-agentd/Dockerfile
+      - .github/workflows/openshell-live.yml
+  workflow_dispatch:
+
+concurrency:
+  group: openshell-live-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          filter: "@pim/forge..."
+
+      - name: What this runner is
+        run: |
+          uname -r
+          cat /sys/kernel/security/lsm; echo
+          docker version --format 'Docker {{.Server.Version}}'
+          python3 -c "import ctypes;l=ctypes.CDLL(None,use_errno=True);print('Landlock ABI',l.syscall(444,None,0,1))"
+
+      # The cutover's free-space gate for a retry that reuses a backup is the images archive's real unpacked size. gzip's footer (32 bits, and of the last member only) says 5 bytes for this 4.5 GB stream.
+      - name: The retry gate measures the archive, not gzip's footer
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gate"
+          head -c 4500000000 /dev/zero | gzip -1 > "$RUNNER_TEMP/gate/images.tgz"
+          echo tail | gzip >> "$RUNNER_TEMP/gate/images.tgz"
+          test "$(gzip -l "$RUNNER_TEMP/gate/images.tgz" | awk 'NR==2{print $2}')" -lt 1000
+          need="$(REUSE="$RUNNER_TEMP/gate" bash -c 'source <(sed "/^case /,\$d" deploy/compose/overlay2-cutover.sh); REUSE_DIR=$REUSE; compute_retry_need > /dev/null; echo $RETRY_NEED')"
+          test "$need" = 5315   # 4500000005 / 1048576 + 1024
+          rm -rf "$RUNNER_TEMP/gate"
+
+      # The host as docs/operations.md finds it on a Docker 29 install: the containerd image store, which ignores a container disk cap, with a named volume and a container holding data. The next step
+      # moves that same daemon to overlay2 with only /var/lib/docker/overlay2 on XFS, and nothing may be lost.
+      - name: A daemon on the containerd image store holding a volume, a writable layer and an image
+        run: |
+          set -euxo pipefail
+          sudo systemctl stop docker.socket docker
+          printf '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl start docker
+          test "$(docker info --format '{{.Driver}}')" = overlayfs
+          findmnt -no FSTYPE,OPTIONS -T /var/lib/docker
+          docker pull -q busybox:1.37.0
+          docker volume create canary-data
+          docker run --rm -v canary-data:/d busybox:1.37.0 sh -c 'echo volume-canary > /d/f'
+          docker run -d --name canary-ctr busybox:1.37.0 sleep infinity
+          docker exec canary-ctr sh -c 'mkdir -p /srv/canary && echo layer-canary > /srv/canary/f'
+          docker run -d --name vol-user -v canary-data:/d busybox:1.37.0 sleep infinity
+
+      # deploy/compose/overlay2-cutover.sh is what the host runs: here with a 10 GiB image and a 512 MiB cap, and no stack (no .env) to stop. First a run that fails right after the images are restored, which must
+      # put everything back by itself; then the real one.
+      - name: Move that daemon to overlay2 with deploy/compose/overlay2-cutover.sh
+        env:
+          PIM_CUTOVER_IMAGE_FILE: /mnt/docker-overlay2.img
+          PIM_CUTOVER_IMAGE_MIB: "10240"
+          PIM_CUTOVER_CAP_MIB: "512"
+          PIM_CUTOVER_MIN_START_MIB: "20000"
+          PIM_CUTOVER_BACKUPS: /mnt/cutover
+          PIM_CUTOVER_LOGDIR: /mnt/cutover-log
+          PIM_COMPOSE_DIR: ${{ runner.temp }}/stack
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xfsprogs
+          # The writable layer's files are not part of a cutover (the script lists their paths): a real container's are restored from here.
+          mkdir -p "$RUNNER_TEMP/backup"
+          docker cp canary-ctr:/srv/canary "$RUNNER_TEMP/backup/canary"
+          # A stand-in for the stack, owned by this user: it answers what the script asks of pim.sh and records who ran it and with what, so the order (stop before the backup, up after the switch, stop and up again in a
+          # rollback) and that root does not run it are checked here; the real stack is the host's.
+          mkdir -p "$PIM_COMPOSE_DIR"
+          echo X=1 > "$PIM_COMPOSE_DIR/.env"
+          cat > "$PIM_COMPOSE_DIR/pim.sh" <<'STUB'
+          #!/bin/sh
+          d=$(dirname "$0")
+          echo "$(id -un) $*" >> "$d/calls.log"
+          case "$*" in
+            "config --images") echo busybox:1.37.0 ;;
+            "up -d --wait --wait-timeout 300")
+              # What `up` does to a recreated stack: a container on the named volume again (unless told not to), and an anonymous volume that an image's VOLUME makes.
+              docker rm -f vol-user > /dev/null 2>&1
+              [ -e "$d/skip-vol" ] || docker run -d --name vol-user -v canary-data:/d busybox:1.37.0 sleep infinity > /dev/null
+              docker volume create "$(openssl rand -hex 32)" > /dev/null ;;
+          esac
+          STUB
+          chmod +x "$PIM_COMPOSE_DIR/pim.sh"
+          S=deploy/compose/overlay2-cutover.sh
+          sudo -E $S plan
+          sudo -E $S check
+          if sudo -E env PIM_CUTOVER_FAIL_AT=loaded $S run; then echo "the injected failure did not fail the run"; exit 1; fi
+          test "$(sudo cat /mnt/cutover/latest/state)" = rolled-back
+          grep -qx "$(id -un) stop" "$PIM_COMPOSE_DIR/calls.log"
+          grep -q "^$(id -un) up -d --wait" "$PIM_COMPOSE_DIR/calls.log"
+          ! grep -q '^root ' "$PIM_COMPOSE_DIR/calls.log"
+          test "$(docker info --format '{{.Driver}}')" = overlayfs
+          ! mountpoint -q /var/lib/docker/overlay2
+          test ! -e /etc/systemd/system/docker.service.d/overlay2-mount.conf
+          test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
+          docker start canary-ctr
+          test "$(docker exec canary-ctr cat /srv/canary/f)" = layer-canary
+          # A stack that does not come back on its named volume must be rolled back, not accepted because a list of names looks the same.
+          touch "$PIM_COMPOSE_DIR/skip-vol"
+          if sudo -E $S run; then echo "a stack off its volume was accepted"; exit 1; fi
+          rm "$PIM_COMPOSE_DIR/skip-vol"
+          docker run -d --name vol-user -v canary-data:/d busybox:1.37.0 sleep infinity
+          test "$(sudo cat /mnt/cutover/latest/state)" = rolled-back
+          sudo grep -q 'was in use before and is not now' /mnt/cutover-log/*.log
+          FIRST="$(sudo readlink -f /mnt/cutover/latest)"
+          # The retry reuses that attempt's image file and its verified backup: nothing is backed up again, and the anonymous volumes the stack's `up` made do not count as a difference.
+          sudo -E $S run --reuse-backup "$FIRST"
+          test "$(sudo cat /mnt/cutover/latest/state)" = done
+          sudo test -L /mnt/cutover/latest/backup-reused
+          ! sudo test -e /mnt/cutover/latest/volumes.tgz
+          test -n "$(docker volume ls -q | grep -E '^[0-9a-f]{64}$' || true)"
+          tail -n 4 "$PIM_COMPOSE_DIR/calls.log"
+          test "$(grep -c "^$(id -un) up -d --wait" "$PIM_COMPOSE_DIR/calls.log")" -ge 2
+          sudo cat /mnt/cutover/latest/container-changes.txt
+          docker info --format '{{.Driver}} on {{(index .DriverStatus 0)}}'
+          findmnt -no FSTYPE,OPTIONS /var/lib/docker/overlay2 | grep -q 'xfs.*prjquota'
+          # The volume survived, and a container is made again from the backup.
+          test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
+          docker create --name canary-restored busybox:1.37.0 sleep infinity
+          docker start canary-restored
+          docker exec canary-restored mkdir -p /srv
+          docker cp "$RUNNER_TEMP/backup/canary" canary-restored:/srv/canary
+          test "$(docker exec canary-restored cat /srv/canary/f)" = layer-canary
+          docker rm -f canary-restored
+          # A stop unmounts the XFS and the next start mounts it again, still capped.
+          sudo systemctl stop docker.socket docker
+          ! mountpoint -q /var/lib/docker/overlay2
+          sudo systemctl reset-failed docker docker.socket || true
+          sudo systemctl start docker || { sudo systemctl status docker --no-pager; sudo journalctl -u docker -n 30 --no-pager; exit 1; }
+          findmnt -no FSTYPE,OPTIONS /var/lib/docker/overlay2 | grep -q 'xfs.*prjquota'
+          test "$(docker info --format '{{.Driver}}')" = overlay2
+
+      - name: Start the gateway and build the workspace image from the Compose file
+        working-directory: deploy/compose
+        run: |
+          set -euxo pipefail
+          ./init-env.sh https://pim.example.test --image pim:ci
+          docker compose --profile coding up -d openshell-gateway
+          docker compose --profile coding ps -a
+          echo "OPENSHELL_LIVE_GATEWAY_CONTAINER=$(docker compose --profile coding ps -q openshell-gateway)" >> "$GITHUB_ENV"
+          sudo install -d -m 755 /tmp/openshell-client
+          sudo cp /var/lib/pim-openshell/tls/ca.crt /var/lib/pim-openshell/tls/client/tls.crt /var/lib/pim-openshell/tls/client/tls.key /tmp/openshell-client/
+          sudo chown -R "$USER" /tmp/openshell-client
+
+      - name: Live checks
+        working-directory: packages/coding
+        env:
+          OPENSHELL_LIVE_GATEWAY: https://127.0.0.1:8080
+          OPENSHELL_LIVE_CA: /tmp/openshell-client/ca.crt
+          OPENSHELL_LIVE_CERT: /tmp/openshell-client/tls.crt
+          OPENSHELL_LIVE_KEY: /tmp/openshell-client/tls.key
+          OPENSHELL_LIVE_IMAGE: pim-workspace:local
+          OPENSHELL_LIVE_QUOTA_MIB: "512"
+          OPENSHELL_LIVE_BACKING_IMAGE: /mnt/docker-overlay2.img
+          OPENSHELL_LIVE_REPORT: ${{ runner.temp }}/openshell-live-report.json
+        run: |
+          pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
+          pnpm --filter @pim/forge exec vitest run test/git-broker.test.ts --reporter=verbose
+
+      # The way back, with the script: the old backend's data was never touched, so the original container, image and volume come back.
+      - name: Roll back to the containerd image store
+        env:
+          PIM_CUTOVER_BACKUPS: /mnt/cutover
+          PIM_CUTOVER_LOGDIR: /mnt/cutover-log
+          PIM_CUTOVER_IMAGE_FILE: /mnt/docker-overlay2.img
+          PIM_COMPOSE_DIR: /nonexistent # the job's own stack is taken down above, and is not part of the daemon being rolled back
+        run: |
+          set -euxo pipefail
+          docker compose --project-directory deploy/compose --profile coding down -v --remove-orphans || true
+          sudo -E deploy/compose/overlay2-cutover.sh rollback
+          test "$(docker info --format '{{.Driver}}')" = overlayfs
+          test "$(docker run --rm -v canary-data:/d busybox:1.37.0 cat /d/f)" = volume-canary
+          docker start canary-ctr
+          test "$(docker exec canary-ctr cat /srv/canary/f)" = layer-canary
+
+      - name: What the gateway said
+        if: always()
+        run: |
+          docker logs "$OPENSHELL_LIVE_GATEWAY_CONTAINER" 2>&1 | tail -n 300 > "$RUNNER_TEMP/gateway.log" || true
+          docker ps -a --format '{{.Names}} {{.Status}}' > "$RUNNER_TEMP/containers.txt" || true
+          tail -n 80 "$RUNNER_TEMP/gateway.log"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: openshell-live
+          path: |
+            ${{ runner.temp }}/openshell-live-report.json
+            ${{ runner.temp }}/gateway.log
+            ${{ runner.temp }}/containers.txt
+            /mnt/cutover-log/*.log
+          if-no-files-found: warn

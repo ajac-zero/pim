@@ -433,7 +433,7 @@ real("guests, circles and the admin's majordomo", () => {
 			for (const [key, value] of [["PIM_NATS_URL", saved.nats], ["PIM_S3_ENDPOINT", saved.endpoint], ["PIM_S3_BUCKET", saved.bucket], ["PIM_S3_ACCESS_KEY", undefined], ["PIM_S3_SECRET_KEY", undefined]] as const) if (value === undefined) delete process.env[key]; else process.env[key] = value;
 		}
 		const [up, down] = (await results(asPimbot, "pim_diagnostics")).slice(-2).map((r) => JSON.parse(r).body);
-		expect(up.services).toMatchObject([{ service: "postgres", status: "ok", logs: "postgres" }, { service: "nats", status: "ok" }, { service: "object_store", status: "ok", logs: "seaweedfs" }, { service: "sandbox_manager", status: "not_configured" }]);
+		expect(up.services).toMatchObject([{ service: "postgres", status: "ok", logs: "postgres" }, { service: "nats", status: "ok" }, { service: "object_store", status: "ok", logs: "seaweedfs" }, { service: "openshell", status: "not_configured" }]);
 		expect(up.failing).toEqual([]);
 		expect(down.failing).toEqual(["nats"]);
 		expect(down.services[1]).toMatchObject({ status: "failed", logs: "nats", error: expect.any(String) });

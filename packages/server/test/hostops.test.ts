@@ -52,7 +52,7 @@ describe("host operations", () => {
 	});
 
 	it("allows exactly the daemon's own services, which its own copy must say too", () => {
-		const daemon = readFileSync(fileURLToPath(new URL("../../../services/sandbox-manager/hostopsd/validate.js", import.meta.url)), "utf8");
+		const daemon = readFileSync(fileURLToPath(new URL("../../../services/hostopsd/validate.js", import.meta.url)), "utf8");
 		const listed = /export const COMPOSE_SERVICES = \[([^\]]*)\]/.exec(daemon)?.[1]?.match(/'([^']+)'/g)?.map((s) => s.slice(1, -1));
 		expect(listed).toEqual([...HOST_SERVICES]);
 		expect(() => checkHostOp("restart", { service: "gate; rm -rf /", approval: "ap_1" })).toThrow(/service must be one of/);

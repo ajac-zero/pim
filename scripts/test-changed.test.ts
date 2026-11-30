@@ -46,20 +46,22 @@ describe("selecting which tests a change reaches", () => {
 	it("keeps a package's own tests out of the root project, but not the support modules other tests import", () => {
 		expect(selectRuns(["packages/ui-lang/test/ui-lang.test.ts"])).toEqual({ full: false, root: false, web: false, daemons: false, packages: ["ui-lang"] });
 		expect(selectRuns(["packages/coding/test/pools.test.ts"])).toEqual({ full: false, root: false, web: false, daemons: false, packages: ["coding"] });
-		expect(selectRuns(["packages/coding/test/support/fake-manager.ts"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: ["coding"] });
+		expect(selectRuns(["packages/coding/test/support/claude-code.ts"])).toEqual({ full: false, root: true, web: false, daemons: false, packages: ["coding"] });
 	});
 
 	it("maps each daemon to its own tests, and a daemon's bundle that web/ builds from to the web app's as well", () => {
-		expect(selectRuns(["services/sandbox-manager/src/main.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
-		expect(selectRuns(["services/sandbox-manager/hostopsd/test/install.test.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
-		expect(selectRuns(["sandbox-manager/up.sh", "displayd/install.sh"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] }); // transitional
+		expect(selectRuns(["services/hostopsd/ops.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["services/hostopsd/test/install.test.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["services/deploy-broker/src/broker.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["services/deploy-broker/src/bundle.js"])).toEqual({ full: false, root: true, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["sandbox-manager/hostopsd/install.sh", "displayd/install.sh"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] }); // transitional
 		expect(selectRuns(["services/workspace-agentd/test/agentd.test.mjs"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 		// What the root's tests read of displayd is its bundle; the rest is its own.
 		expect(selectRuns(["services/displayd/src/allocator.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 		expect(selectRuns(["services/displayd/bundle.js"])).toEqual({ full: false, root: true, web: true, daemons: true, packages: [] });
 		expect(selectRuns(["services/displayd/bundle.d.ts", "services/computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: true, daemons: true, packages: [] });
-		expect(selectRuns(["services/sandbox-manager/src/main.js", "web/src/main.tsx"])).toEqual({ full: false, root: false, web: true, daemons: true, packages: [] });
-		expect(selectRuns(["services/sandbox-manager/README.md", "docs/reference.md"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["services/hostopsd/ops.js", "web/src/main.tsx"])).toEqual({ full: false, root: false, web: true, daemons: true, packages: [] });
+		expect(selectRuns(["services/hostopsd/README.md", "docs/reference.md"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 	});
 
 	it("keeps services/computer/ with the root project, whose node tests run it", () => {

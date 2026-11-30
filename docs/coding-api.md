@@ -105,24 +105,24 @@ type CodingThreadView = {
 
 /**
  * The repository's prepared environment in the thread's workspace: the toolchains and dependencies its files pin,
- * provisioned, then its setup script run, restored from the person's snapshot when one was kept (see Coding threads in
+ * provisioned, then its setup script run, in the thread's own sandbox every time (nothing is kept between threads; see Coding threads in
  * reference.md, and coding-environment.md). Durations are milliseconds; times are ms since the epoch.
  */
 type CodingEnvironment = {
-  state: "none" | "unsupported" | "restoring" | "cached" | "building" | "failed"; // none: nothing to provision and no setup script; unsupported: no longer produced (every backend runs the lifecycle; a backend without snapshots builds in place), kept for threads saved before; failed: the setup script failed (a failed provisioning step is on its item)
+  state: "none" | "unsupported" | "restoring" | "cached" | "building" | "failed"; // none: nothing to provision and no setup script; unsupported: no longer produced, kept for threads saved before; restoring and cached: no longer produced either, since there are no environment snapshots; failed: the setup script failed (a failed provisioning step is on its item)
   reason?: string;               // why, for a thread saved as "unsupported"
   key: string | null;           // 64 hex digits: the person, the repository, the provisioning steps, the script, its lockfiles and the workspace image
   source: "settings" | "env" | "repository" | "mise" | "devcontainer" | null; // the person's setting, the repository's .pim/env.json `setup`, its .pim/setup.sh, its mise task `setup`, or its dev container's lifecycle commands (the first that exists); null without a setup
-  pool: string | null;          // the sandbox pool whose snapshot this is: the one the thread restored from or, cold-provisioned, keeps its snapshot for; null until ready. With readyFrom, it says whether the thread restored or cold-provisioned in that pool
-  builtAt: number | null;       // when the snapshot the thread has was made
-  restoredFromKey: string | null; // the snapshot the workspace started from, an older key's when the repository moved on
-  provisionMs: number | null;   // making the workspace and checking the repository out, restore included
-  restoreMs: number | null;
+  pool: string | null;          // the sandbox pool the thread set up in; null until ready
+  builtAt: number | null;       // when the environment was set up
+  restoredFromKey: string | null; // always null: there are no snapshots to restore
+  provisionMs: number | null;   // making the workspace and checking the repository out
+  restoreMs: number | null;      // always null
   setupMs: number | null;       // provisioning and the setup script together
-  snapshotMs: number | null;
-  snapshotBytes: number | null; // the snapshot taken or restored, compressed, as the backend stores it
-  snapshotKept: boolean | null; // false: restoring it was expected to take longer than the setup, so it was deleted, or a provisioning step failed, so none was taken
-  readyFrom: "snapshot" | "setup" | null; // restored from a snapshot (a cache hit), or provisioned and set up in this workspace
+  snapshotMs: number | null;     // always null; the snapshot fields stay so that clients and saved threads read the same shape
+  snapshotBytes: number | null;  // always null
+  snapshotKept: boolean | null;  // always null
+  readyFrom: "snapshot" | "setup" | null; // "setup": provisioned and set up in this workspace
   preparedAt: number | null;    // when the thread last readied it; null before its first turn
   rebuildRequested: boolean;
   error?: string;               // why it failed, at most 500 characters; the end of the script's output is the repository's
@@ -141,7 +141,7 @@ type CodingEnvironment = {
   cachePaths: string[];         // the paths .pim/env.json says are worth caching
 };
 
-// pending: not run yet; installed: in this workspace; cached: came with the snapshot; failed; skipped: a toolchain it needs failed; present: the image has it
+// pending: not run yet; installed: in this workspace; cached: no longer produced; failed; skipped: a toolchain it needs failed; present: the image has it
 type ProvisionStatus = "pending" | "installed" | "cached" | "failed" | "skipped" | "present";
 
 /** The person's settings for one of their repositories. */
@@ -173,7 +173,7 @@ Paths are under `/api`. Bodies are JSON. `operationId` makes a call idempotent: 
 | POST | `/coding/threads/:id/seen` | | `{ seen: true }`: says the person has viewed the thread, setting its `lastSeenAt` to now. A thread is unread while its `lastTurnEndedAt` is later than its `lastSeenAt`; the web app marks it on the icon, and every open page hears of the change on the chat list's socket |
 | POST | `/coding/threads/:id/archive` | | `CodingThreadView`: ends the thread, deleting its workspace. Reading it still works |
 | GET | `/coding/threads/:id/environment` | | `CodingEnvironment` |
-| POST | `/coding/threads/:id/environment/rebuild` | | `CodingEnvironment`, now `building` with `rebuildRequested`: deletes the person's snapshot of its key, then provisions the toolchains and dependencies and runs the setup script again in the thread's workspace between turns and keeps a new snapshot. A thread without a slot asks for one; a failed one rebuilds once continued. During a turn: `conflict` |
+| POST | `/coding/threads/:id/environment/rebuild` | | `CodingEnvironment`, now `building` with `rebuildRequested`: provisions the toolchains and dependencies and runs the setup script again in the thread's workspace between turns. A thread without a slot asks for one; a failed one rebuilds once continued. During a turn: `conflict` |
 | GET | `/coding/repos/:owner/:name/settings` | | `CodingRepoSettings`, the person's own; empty when they set none |
 | PUT | `/coding/repos/:owner/:name/settings` | `{ setupScript: string \| null }` | `CodingRepoSettings`. A null or blank script clears it. A repository the deployment doesn't allow is `forbidden`; a script over 64 KiB, `invalid` |
 | POST | `/coding/threads/:id/push` | `{ branch? }` | `202` with `{ approval, status, branch, head, bytes, summary }`: asks the person to approve pushing the thread's latest checkpoint to `branch` (its own branch by default) on GitHub. `approval` is the id of the approval to decide with `POST /approvals/:id/approve` or `/deny`, as any other; `status` is `pending` until then. The same push asked again is the same approval. Pushing needs the thread's workspace running. Errors: `github_app_not_configured`, `push_refused`, `nothing_to_push`, `workspace_not_running` |
@@ -193,10 +193,10 @@ Paths are under `/api`. Bodies are JSON. `operationId` makes a call idempotent: 
 - `thread.pushed`: `data: { repo, branch, before, after, outcome }`, where `outcome` is `created`, `updated` or `unchanged`. It is logged when Pim pushes after approval and when the workspace pushes its own branch through the git broker (`git push` from the thread; fast-forward only, see "Git access inside a thread" in coding-environment.md).
 - `thread.autopush_failed`: `data: { branch, sha, error, failures }`. Pim pushes the thread's own branch by itself (`git push origin HEAD:refs/heads/<branch>` in the workspace, through the git broker, never forced) after a command that may have committed, at most once per 20 seconds, and at the end of each turn, whenever HEAD is on that branch past its base and not at `lastPushedSha`. It never pushes from a detached HEAD or another branch. A failed push (a rejection because the remote branch moved, say) is logged here with a redacted, short `error` and doesn't fail the turn; it is tried again at the next trigger, and after three failures in a row only at the end of a turn. A successful push logs `thread.pushed` and sets `lastPushedSha`.
 - `thread.merged`: `data: { repo, branch, before, after, outcome, rebased }`, a merge into the default branch (`branch`); `rebased` says whether the thread's commits were rebased onto it first. A rebase also adds a checkpoint, `Rebased onto <branch>`.
-- `environment.started`: `data: { pool, provider, key, source, snapshots }`, once the environment's key is known; `snapshots` is whether the backend keeps environment snapshots. `environment.step`: `data: { step: "restore" | "provision" | "setup", command, outcome: "ok" | "failed" | "skipped", exitCode, ms, output, outputChars, truncated }`, one for the restore, each provisioning step and the setup script; `command` is at most 240 characters and `output` the last 2048 characters of what it printed, cleaned and redacted. They show in the transcript as notices (`id: "environment-<seq>"`) before the agent's first message. A failed setup (`environment.failed`) sets `stateReason: "environment_failed"` until it is retried.
-- `environment.built`, `environment.restored`: `data: { key, setupMs?, snapshotKept? }`, the environment was set up (and its snapshot kept, unless `snapshotKept` is false), or restored from the person's snapshot.
+- `environment.started`: `data: { pool, provider, key, source, snapshots }`, once the environment's key is known; `snapshots` is always false. `environment.step`: `data: { step: "restore" | "provision" | "setup", command, outcome: "ok" | "failed" | "skipped", exitCode, ms, output, outputChars, truncated }`, one for the restore, each provisioning step and the setup script; `command` is at most 240 characters and `output` the last 2048 characters of what it printed, cleaned and redacted. They show in the transcript as notices (`id: "environment-<seq>"`) before the agent's first message. A failed setup (`environment.failed`) sets `stateReason: "environment_failed"` until it is retried.
+- `environment.built`: `data: { key, setupMs? }`, the environment was set up. (`environment.restored`, once sent when a snapshot was restored, is no longer.)
 - `environment.detected`: `data: { toolchains, dependencies }` (comma-separated tool names), a repository with no `.pim/env.json` whose files named what to install.
-- `environment.failed`: `data: { key, error }`; `environment.restore_failed`: `data: { key, error }`, a snapshot that couldn't be restored, after which the thread cloned as usual.
+- `environment.failed`: `data: { key, error }`; `environment.restore_failed` is no longer sent.
 - `environment.provision_failed`: `data: { step, error }`, a provisioning step that failed (`step` is `mise`, `toolchain:<tool>` or `dependencies:<tool>`); the thread went on, and `environment.built` has `provisionFailures`.
 - `thread.waiting_input`: `data: { reason, harness, operationId }`: a CLI harness thread's input waits for the person to connect the harness (`reason: "login_required"`): to sign in with their subscription, or to give their API key.
 - `harness.api_retry`: `data: { attempt, maxRetries, delayMs, error, status }`: the CLI is retrying a model request.
@@ -234,7 +234,7 @@ POST /api/coding/threads
 - `parent` must be a thread of this space (`not_found`).
 - `harness` is the coding agent that runs it: `pi` by default, `claude-code`, Anthropic's Claude Code CLI ([coding-claude-code.md](coding-claude-code.md)), or `codex`, OpenAI's Codex CLI ([coding-codex.md](coding-codex.md)), each run in the thread's workspace with the person's own subscription, or `mistral-vibe`, Mistral's Vibe CLI ([coding-vibe.md](coding-vibe.md)), or `amp`, Amp's agent-hosted Orbs ([coding-orbs.md](coding-orbs.md)), each run with the person's own API key. A `claude-code` thread's `profile` is `{ providerId: "claude-code", model: "default" }`, the CLI's own model, unless it is given one with that `providerId`, whose `model` the CLI is asked for (`--model`); a `codex` thread's likewise, with `providerId: "codex"` (`-m`), and a `mistral-vibe` thread's with `providerId: "mistral-vibe"` and one of Vibe's model aliases (`--model`, on a new session only). An `amp` thread's `model` is one of Amp's modes, `low`, `medium`, `high` or `ultra`; another fails its turn.
 - `chat` is the chat the thread is started from, for the chat list to show it under that chat. A thread an agent starts records its own chat, so it needs none.
-- `rebuildEnvironment` is a boolean, false by default. When true, the thread starts with a freshly rebuilt environment: its workspace is made from a clean clone, the repository's setup script is run from scratch, and no cached snapshot is restored. This is useful when you need a fresh environment, such as after changing dependencies or the setup script.
+- `rebuildEnvironment` is a boolean, false by default. When true, the thread starts with a freshly rebuilt environment: its workspace is made from a clean clone, the repository's setup script is run from scratch, and nothing is reused. This is useful when you need a fresh environment, such as after changing dependencies or the setup script.
 
 ## Agents
 

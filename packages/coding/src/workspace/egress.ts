@@ -1,6 +1,6 @@
 // Egress policy helpers shared by the thread and the backends: normalizing a policy, the rules that keep Pim's tokens out of a workspace, and what is left to hand a workspace when its backend can't inject them.
 
-import type { EgressInjection, EgressPolicy, WorkspaceProvider, WorkspaceRef, WorkspaceSpec } from "./types";
+import type { EgressInjection, EgressPolicy, LegacyWorkspaceProvider, WorkspaceProvider, WorkspaceRef, WorkspaceSpec } from "./types";
 import { WorkspaceUnsupportedError } from "./types";
 
 const lower = (host: string) => host.trim().toLowerCase();
@@ -23,6 +23,19 @@ export function egressPolicy(policy: EgressPolicy): { allow: string[]; inject: E
 	const injected = [...rules.values()].map((rule) => rule.host);
 	return { allow: [...new Set([...policy.allow.map(lower), ...injected].filter(Boolean))], inject: [...rules.values()] };
 }
+
+/**
+ * What every coding workspace may reach besides Pim's git broker and the hosts its harness needs (`CliHarness.egress`): the package registries the dependency steps use (Go's proxy redirects module zips to
+ * `storage.googleapis.com`), where mise downloads the toolchains a repository pins (its version lists; Go, Node and Rust from their projects' own sites; Go's checksum database; GitHub's releases for Python,
+ * uv, Bun and the rest), and the JDK, Gradle, Maven and Minecraft mod toolchain hosts, so Java builds work. The list is v1's (`docs/coding-environment.md`, "Downloads need the egress allowlist"). The sandbox
+ * has no network but what its allowlist names, so a host missing here fails its step with "Permission denied".
+ */
+export const BUILD_EGRESS: readonly string[] = [
+	"registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "crates.io", "static.crates.io", "index.crates.io", "proxy.golang.org", "storage.googleapis.com",
+	"mise-versions.jdx.dev", "dl.google.com", "go.dev", "sum.golang.org", "nodejs.org", "static.rust-lang.org", "github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
+	"mise-java.jdx.dev", "api.foojay.io", "api.adoptium.net", "repo.maven.apache.org", "repo1.maven.org", "services.gradle.org", "downloads.gradle.org", "plugins.gradle.org", "plugins-artifacts.gradle.org",
+	"maven.neoforged.net", "maven.minecraftforge.net", "piston-meta.mojang.com", "piston-data.mojang.com", "launchermeta.mojang.com", "libraries.minecraft.net", "resources.download.minecraft.net",
+];
 
 /**
  * The path a request means, as a server would resolve it: percent-encoding decoded per segment, `.` and `..`
@@ -90,12 +103,12 @@ export const INJECTED_PLACEHOLDER = "pim-injected-by-egress-proxy";
  * Decides where a secret goes. A backend that injects (`capabilities.egressInjection`) gets the rule and the
  * workspace gets the placeholder; any other backend gets the secret in the workspace's environment, as before.
  */
-export function placeSecret(provider: Pick<WorkspaceProvider, "capabilities">, rule: EgressInjection, secret: string): { env: string; rule?: EgressInjection } {
+export function placeSecret(provider: Pick<LegacyWorkspaceProvider, "capabilities">, rule: EgressInjection, secret: string): { env: string; rule?: EgressInjection } {
 	return provider.capabilities.egressInjection ? { env: INJECTED_PLACEHOLDER, rule } : { env: secret };
 }
 
 /** The default `resumeOrCreate` for a backend that doesn't suspend: the workspace as it is, started if stopped, or a new one. */
-export async function resumeOrCreate(provider: Pick<WorkspaceProvider, "get" | "create">, ref: WorkspaceRef, spec: WorkspaceSpec): Promise<{ ref: WorkspaceRef; resumed: boolean }> {
+export async function resumeOrCreate(provider: Pick<LegacyWorkspaceProvider, "get" | "create">, ref: WorkspaceRef, spec: WorkspaceSpec): Promise<{ ref: WorkspaceRef; resumed: boolean }> {
 	const found = await provider.get(ref);
 	const state = found ? (await found.status()).state : "gone";
 	if (found && state !== "gone") {

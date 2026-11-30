@@ -1,4 +1,4 @@
-// The admin's majordomo on host operations, end to end: a Gate and a Runner (separate process roles) over a real PostgreSQL and NATS, the real `services/sandbox-manager/hostopsd` daemon dialling out to the
+// The admin's majordomo on host operations, end to end: a Gate and a Runner (separate process roles) over a real PostgreSQL and NATS, the real `services/hostopsd` daemon dialling out to the
 // Gate with its own credential, and the model scripted. A command waits in Approvals and runs on the host only after the person approves exactly it, as the daemon's unprivileged user; a declined one
 // never reaches the queue; another agent of the admin is not offered the tools; and a member's partition is not offered the tools at all.
 import { type ChildProcess, spawn } from "node:child_process";
@@ -18,7 +18,7 @@ import { type Deployment, base, start, startS3 } from "./support/processes.ts";
 import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
-const HOSTOPSD = fileURLToPath(new URL("../../../services/sandbox-manager/hostopsd/hostopsd.js", import.meta.url));
+const HOSTOPSD = fileURLToPath(new URL("../../../services/hostopsd/hostopsd.js", import.meta.url));
 const CHECKOUT = fileURLToPath(new URL("../../..", import.meta.url));
 
 real("host operations through the admin's majordomo", () => {

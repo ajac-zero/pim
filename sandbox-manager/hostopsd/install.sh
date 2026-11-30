@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Transitional: the old path of hostopsd's installer (docs/operations.md, "Transitional paths"). The manager's `.env` stays beside
-# the old scripts on an existing host; this links it into the new directory, where the installer looks, and runs the installer from there.
+# Transitional: the old path of hostopsd's installer (docs/operations.md, "Transitional paths").
+# Runs services/hostopsd/install.sh, which rewrites the systemd unit to point at services/hostopsd/hostopsd.js.
 set -euo pipefail
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-new=$here/../services/sandbox-manager
-if [ -f "$here/.env" ] && [ ! -e "$new/.env" ]; then ln -s "$here/.env" "$new/.env"; fi
-exec "$new/hostopsd/install.sh" "$@"
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+echo "install.sh: started through the transitional path sandbox-manager/hostopsd/install.sh; forwarding to services/hostopsd/install.sh" >&2
+exec "$here/../../services/hostopsd/install.sh" "$@"

@@ -69,6 +69,14 @@ describe("coding REST routes", () => {
 		expect(read).not.toHaveProperty("leaseHolder");
 	});
 
+	it("preserves an Amp model profile and its effort through REST and Forge", async () => {
+		const profile = { provider: "openai", model: "gpt-6.1-sol", effort: "high" };
+		const started = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Use this Amp model", harness: "amp", operationId: "rest-amp-model", profile });
+		expect(started.status).toBe(201);
+		expect((await s.store.get(started.body.threadId))!.profile).toEqual(profile);
+		expect((await call("ada", "GET", `/api/coding/threads/${started.body.threadId}`)).body.profile).toEqual(profile);
+	});
+
 	it("starts a thread (201), the same operation again is the same thread (200), and lists, reads, steers and archives it", async () => {
 		const first = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "claude-code", operationId: "rest-1" });
 		expect(first.status).toBe(201);

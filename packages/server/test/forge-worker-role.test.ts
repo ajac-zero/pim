@@ -1,10 +1,8 @@
 // Forge as a deployment runs it: the real `forge` role's worker loop, the `gate` (REST, git broker, vault) and `maintenance` (wakes) roles, on real PostgreSQL, with a local `git http-backend`
-// as the git host, a local Amp (`http.createServer`) and the sandbox manager's contract served over HTTP. Nothing in Forge is called directly: threads start over POST /api/coding/threads
+// as the git host, a local Amp (`http.createServer`) and a fake workspace behind Forge's compute provider. Nothing in Forge is called directly: threads start over POST /api/coding/threads
 // and the forge role's own loop provisions them, runs their turns, mirrors Amp, and wakes the chat that started them.
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +12,8 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import type { HarnessOptions } from "@earendil-works/pi-durable";
 import { createRegistry } from "@earendil-works/pi-durable";
 import { claudeFixture } from "@pim/coding/support/claude-code";
-import { fakeManager, TOKEN } from "@pim/coding/support/fake-manager";
+import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
+import { WorkspaceAgentComputeProvider } from "@pim/forge/workspace-agent";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -50,13 +49,12 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 	let appForTools: App;
 	let amp: MockAmp;
 	let gitHost: GitHttpHost;
-	let managerServer: Server;
 	let uninstall = () => {};
 	let bare: string;
 	const dir = mkdtempSync(join(tmpdir(), "forge-role-"));
 	const codeModel = fauxProvider({ provider: "codefaux", models: [{ id: "m", contextWindow: 200_000 }] });
 	const chatModel = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
-	const manager = fakeManager(8);
+	const backing = new FakeWorkspaceProvider({ maxConcurrent: 8 });
 	let twoUnpushed = false;
 	/** The git host, which notes the pushes Forge itself makes (the sandbox's own go through the broker). */
 	const pushes = new (class extends LocalGitHost {
@@ -70,33 +68,6 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 	const UPSTREAM = `Basic ${btoa("host:secret")}`;
 	const hostGit = (...a: string[]) => execFileSync("git", ["--git-dir", bare, ...a], { encoding: "utf8" }).trim();
 
-	/** The sandbox manager's route contract on a real port: the fake manager's fetch behind an http server. */
-	const serveManager = async () => {
-		const server = createServer(async (req, res) => {
-			try {
-				await handle(req, res);
-			} catch (error) {
-				console.error("manager server", error);
-				if (!res.headersSent) res.writeHead(500);
-				res.end(String(error));
-			}
-		});
-		const handle = async (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
-			const chunks: Buffer[] = [];
-			for await (const c of req) chunks.push(c as Buffer);
-			const abort = new AbortController();
-			res.on("close", () => abort.abort());
-			const r = await manager.fetch(`http://127.0.0.1:8080${req.url}`, { method: req.method, headers: req.headers as Record<string, string>, body: chunks.length ? (String(req.headers["content-type"] ?? "").includes("json") ? Buffer.concat(chunks).toString("utf8") : new Uint8Array(Buffer.concat(chunks))) : undefined, signal: abort.signal });
-			const headers: Record<string, string> = {};
-			r.headers.forEach((v, k) => (headers[k] = v));
-			res.writeHead(r.status, headers);
-			if (r.body) for await (const chunk of r.body as unknown as AsyncIterable<Uint8Array>) res.write(chunk);
-			res.end();
-		};
-		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-		return server;
-	};
-
 	const hooks = () => {
 		const models = createModels();
 		models.setProvider(chatModel.provider);
@@ -104,7 +75,7 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 		return { harnessOptions: (): HarnessOptions => ({ models, registry: createRegistry() }), homeRoot: () => ({ agent }), chatAgent: () => agent, pollMs: 40 };
 	};
 	const go = async (role: Parameters<typeof start>[1], h = {}, extra: Record<string, string> = {}) => {
-		const p = await start(d, role, h, { PIM_KEK_K1: KEK, PIM_KEK_CURRENT: "k1", PIM_CODING_SIGNING_KEY: "role-test-signing-key", PIM_CODING_MANAGER_URL: `http://127.0.0.1:${(managerServer.address() as AddressInfo).port}`, PIM_CODING_MANAGER_TOKEN: TOKEN, PIM_AMP_BASE_URL: amp.baseUrl, PIM_FORGE_ORB_POLL_MS: "150", PIM_CODING_DEFAULT_MODEL: "codefaux/m", ...extra });
+		const p = await start(d, role, h, { PIM_KEK_K1: KEK, PIM_KEK_CURRENT: "k1", PIM_CODING_SIGNING_KEY: "role-test-signing-key", PIM_AMP_BASE_URL: amp.baseUrl, PIM_FORGE_ORB_POLL_MS: "150", PIM_CODING_DEFAULT_MODEL: "codefaux/m", ...extra });
 		everyone.push(p);
 		return p;
 	};
@@ -126,18 +97,19 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 		gitHost = await new GitHttpHost(dir).start();
 		amp = await new MockAmp().start();
 		// The fake sandbox: `git` makes the checkout, `claude` prints a recorded turn, `sh` runs the pi agent's tools.
-		manager.backing.register("git", async ({ argv, workspace }) => {
+		backing.register("git", async ({ argv, workspace }) => {
 			if (argv.includes("clone")) await workspace.writeFile("/workspace/repo/.git/HEAD", new TextEncoder().encode("ref: refs/heads/main\n"));
 			// Two commits on no remote branch, the newest named `fix greeting`.
 			if (twoUnpushed && argv.includes("rev-list")) return { stdout: "2\n", code: 0 };
 			if (twoUnpushed && argv.includes("log")) return { stdout: `${COMMIT}\x1ffix greeting\x1f1700000000\n`, code: 0 };
 			return { code: 0 };
 		});
-		manager.backing.register("test", async ({ workspace }) => ((await workspace.stat("/workspace/repo/.git").then(() => true, () => false)) ? { code: 0 } : { code: 1 }));
-		manager.backing.register("claude", async ({ argv }) => (claudeArgv.push(argv), { stdout: claudeFixture("turn"), code: 0 }));
-		manager.backing.register("sh", async () => ({ stdout: "built ok\n", code: 0 }));
-		managerServer = await serveManager();
+		backing.register("test", async ({ workspace }) => ((await workspace.stat("/workspace/repo/.git").then(() => true, () => false)) ? { code: 0 } : { code: 1 }));
+		backing.register("claude", async ({ argv }) => (claudeArgv.push(argv), { stdout: claudeFixture("turn"), code: 0 }));
+		backing.register("sh", async () => ({ stdout: "built ok\n", code: 0 }));
 		uninstall = useForgeOverrides({
+			workspaces: backing,
+			compute: new WorkspaceAgentComputeProvider(backing),
 			git: pushes,
 			gitUpstream: async () => ({ url: `${gitHost.url}/app.git`, authorization: UPSTREAM }),
 			models: async () => {
@@ -160,8 +132,6 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 		await appForTools?.db.end();
 		await amp?.stop();
 		await gitHost?.stop();
-		managerServer?.closeAllConnections();
-		managerServer?.close();
 		d?.nats.stop();
 		await d?.s3.stop();
 		await d?.stack.drop();
@@ -195,7 +165,7 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: "m-0", text: "hi" })).status).toBe(202);
 		const granted = await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["coding:start", "coding:steer", "coding:push", "coding:pr", "coding:merge"], repositories: ["github.com/acme/*"] });
 		expect(granted.status).toBe(201);
-		// The forge role created the default pool when it started (a sandbox manager is configured).
+		// The forge role created the default pool when it started (a sandbox host is configured).
 		const pools = (await web.call("GET", "/api/admin/coding/pools")).status;
 		expect([200, 403]).toContain(pools);
 		await waitFor("the default pool", async () => ((await d.stack.admin.query("select 1 from pim_forge.forge_pools")).rows.length ? true : undefined));
@@ -310,8 +280,8 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 		const id = (await d.stack.admin.query("select thread_id from pim_forge.forge_threads where start_operation = 'role-pi'")).rows[0].thread_id as string;
 		const t = await state(id);
 		// What the sandbox holds: the grant prepareCheckout wrote for its credential helper.
-		const ref = (await manager.backing.list()).find((i) => i.ref.sessionId === id)!.ref;
-		const ws = await manager.backing.get(ref);
+		const ref = (await backing.list()).find((i) => i.ref.sessionId === id)!.ref;
+		const ws = await backing.get(ref);
 		const cred = JSON.parse(new TextDecoder().decode(await ws!.readFile("/workspace/.config/pim/git/credential.json")));
 		expect(cred.url).toBe(`http://127.0.0.1:${d.gatePort}/api/coding/git/acme/app.git`);
 		const sandbox = mkdtempSync(join(tmpdir(), "sbx-"));

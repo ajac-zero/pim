@@ -1,5 +1,5 @@
 /**
- * The HTTP surface of the computer host and of host operations, in the shapes the web app and the two daemons (`services/computer/pim-host.ts`, `services/sandbox-manager/hostopsd`) were built for:
+ * The HTTP surface of the computer host and of host operations, in the shapes the web app and the two daemons (`services/computer/pim-host.ts`, `services/hostopsd`) were built for:
  *
  *   POST /api/computer-host/sync            the host asking for work, with its `pimh_` token
  *   GET / POST / DELETE /api/admin/computer-host   the admin pairing the host and seeing it

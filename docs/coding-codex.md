@@ -25,7 +25,7 @@ codex exec --json --ignore-user-config --ignore-rules \
 - **`-m`** when the thread's profile names a model (`{ providerId: "codex", model }`); otherwise Codex's default.
 - **`developer_instructions`** is Pim's instructions to every CLI harness (`cliInstructions`), as a developer message. The value is a JSON string, which is also a TOML basic string, so it is never read as another type.
 - **`resume <session>`** on every turn after the first, with the session `thread.started` named. A session Codex no longer has fails with "no rollout found for thread id …" and no events, so the thread lets it go and the next turn starts a new one. Sessions are kept in `$CODEX_HOME/sessions/`, on the workspace's volume.
-- **`--` before the prompt**, so a prompt that starts with a dash is never read as a flag. agentd closes the command's stdin at once, so Codex appends nothing from it.
+- **`--` before the prompt**, so a prompt that starts with a dash is never read as a flag. The sandbox closes the command's stdin at once, so Codex appends nothing from it.
 - **`analytics.enabled=false`**: no usage analytics.
 
 `$CODEX_HOME` is `/workspace/.codex` (`harnessEnv("codex")`); Codex won't start unless that directory exists ("Error finding codex home"). With a subscription it always does, since the login was just restored into it; the API-key mode, when it is built, has to make it.
@@ -90,21 +90,20 @@ A `codex` thread's workspace may reach what every coding thread may, plus `chatg
 
 It was built on an orb with Docker: `docker build -t pim-workspace:local services/workspace-agentd` succeeded and printed `codex-cli 0.167.0`; `codex exec --help` in it lists the flags above.
 
-To roll it out on the sandbox host, from the repository's checkout there (here `~/pim-src`) with this change in it, in the same environment the stack was first started with (`MANAGER_TOKEN`, `PROXY_ADMIN_TOKEN` and `AGENTD_TOKEN_SECRET` exported or in `services/sandbox-manager/.env`; compose refuses to start without the first two, and new values would cut Pim off from the manager):
+To roll it out on the Docker host, from the repository's checkout there with this change in it, rebuild the workspace image and confirm it. A workspace made earlier keeps the image it was made with; a thread gets the new one with its next workspace:
 
 ```sh
-cd ~/pim-src && git pull && services/sandbox-manager/up.sh
+git pull
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from services/workspace-agentd/
 docker run --rm --entrypoint codex pim-workspace:local --version    # codex-cli 0.167.0
 docker run --rm --entrypoint claude pim-workspace:local --version   # 2.1.311 (Claude Code)
 ```
 
-`up.sh` rebuilds the images the compose file builds, `pim-workspace:local` from `../workspace-agentd` included (its `workspace-image` service, which the manager waits for), and recreates the containers whose image changed, leaving the egress proxy alone unless it changed. `git pull` brings the change once it is on the branch the checkout follows; before that, `git fetch origin && git checkout review/coding-s5-codex`. Workspaces that already exist keep the image they were made with; a thread gets the new one with its next workspace. If `ALLOWED_IMAGES` pins the image by digest, put the new digest there.
-
-To move to a newer Codex, change `CODEX_VERSION`, rebuild, and check `codex exec --help` for the flags above, the trust behavior (a repository's `.codex/config.toml` MCP server must not start), and a run's JSONL against `packages/coding/src/harness/codex.ts` and `packages/coding/test/support/codex/`.
+The stack's gateway starts new sandboxes from `pim-workspace:local`, so nothing else is restarted.
 
 ## Not yet verified
 
 - A real turn with a real login. The `turn` and `failed` fixtures are written from the 0.167.0 schema; `login` and `expired` are real output of 0.167.0 without a login and with a refused one.
 - A real device-code sign-in end to end, and whether `auth.json` is all a later run needs.
 - That `thread.started` names the resumed session on `resume` (the source says so; the parser assumes the resumed id if it doesn't).
-- Codex under gVisor with the workspace's limits, and its WebSocket to `chatgpt.com` through the egress proxy (it falls back to HTTPS when the WebSocket fails).
+- Codex under OpenShell (runc, Landlock and seccomp) with the workspace's limits, and its WebSocket to `chatgpt.com` through OpenShell's egress policy (it falls back to HTTPS when the WebSocket fails).

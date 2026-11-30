@@ -42,7 +42,7 @@ Paths are absolute or relative to the root. Anything that resolves outside it, i
 ## Test
 
 ```sh
-cd workspace-agentd && node --test
+cd services/workspace-agentd && node --test
 ```
 
 Exec timeouts apply to the detached process group, not just the shell. At the

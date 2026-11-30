@@ -1,24 +1,24 @@
 // The conformance suite every workspace backend must pass. A backend's test file calls `runConformanceSuite` with a way to make a fresh provider; passing the same cases is what shows the loop is not tied to one backend. Cases that depend on an optional capability are registered as skipped, with the reason in their name, so a skip is always visible.
 
 import { afterEach, describe, expect, it } from "vitest";
-import { type ExecEvent, type Workspace, WorkspaceCapacityError, WorkspaceNotFoundError, type WorkspaceProvider, type WorkspaceRef, type WorkspaceSpec, WorkspaceUnsupportedError } from "./types";
+import { type ExecEvent, type LegacyWorkspace, WorkspaceCapacityError, WorkspaceNotFoundError, type LegacyWorkspaceProvider, type WorkspaceRef, type WorkspaceSpec, WorkspaceUnsupportedError } from "./types";
 
 export type ConformanceOptions = {
 	/** Fields of the spec to replace, such as the image a real backend needs. */
 	spec?: Partial<Omit<WorkspaceSpec, "sessionId">>;
 	/** Proves the backend enforces a resource limit: it should make a workspace with a small limit and fail unless going past it is refused. Without it the limit case is skipped. */
-	checkLimit?: (provider: WorkspaceProvider, spec: WorkspaceSpec) => Promise<void>;
+	checkLimit?: (provider: LegacyWorkspaceProvider, spec: WorkspaceSpec) => Promise<void>;
 	/** A URL on a host in `allow` and one outside it, for the egress case. Defaults to made-up hosts, which suits only backends that do not really connect. */
 	egress?: { allow: string; allowedUrl: string; blockedUrl: string };
 	/** Starts a background process in a workspace and tells whether it is still there, to prove a suspend ends processes and keeps files. Without it that part of the suspend case is skipped. */
-	process?: { start: (workspace: Workspace) => Promise<void>; alive: (workspace: Workspace) => Promise<boolean> };
+	process?: { start: (workspace: LegacyWorkspace) => Promise<void>; alive: (workspace: LegacyWorkspace) => Promise<boolean> };
 };
 
 const decode = (data: Uint8Array) => new TextDecoder().decode(data);
 const encode = (text: string) => new TextEncoder().encode(text);
 
 /** Runs a command to its end and gathers what it printed. */
-async function run(workspace: Workspace, cmd: string[], o: { timeoutMs?: number; signal?: AbortSignal; stdin?: string } = {}) {
+async function run(workspace: LegacyWorkspace, cmd: string[], o: { timeoutMs?: number; signal?: AbortSignal; stdin?: string } = {}) {
 	const events: ExecEvent[] = [];
 	for await (const event of workspace.exec(cmd, { timeoutMs: 10_000, ...o })) events.push(event);
 	const exits = events.filter((event) => event.type === "exit");
@@ -28,9 +28,9 @@ async function run(workspace: Workspace, cmd: string[], o: { timeoutMs?: number;
 	return { stdout: text("stdout"), stderr: text("stderr"), exit: exits[0] as Extract<ExecEvent, { type: "exit" }> };
 }
 
-export function runConformanceSuite(name: string, makeProvider: () => WorkspaceProvider, opts: ConformanceOptions = {}): void {
+export function runConformanceSuite(name: string, makeProvider: () => LegacyWorkspaceProvider, opts: ConformanceOptions = {}): void {
 	const capabilities = makeProvider().capabilities;
-	const created: { provider: WorkspaceProvider; ref: WorkspaceRef }[] = [];
+	const created: { provider: LegacyWorkspaceProvider; ref: WorkspaceRef }[] = [];
 	let sessions = 0;
 
 	const specFor = (overrides: Partial<WorkspaceSpec> = {}): WorkspaceSpec => ({

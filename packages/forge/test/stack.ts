@@ -8,7 +8,7 @@ import { inject } from "vitest";
 import { FakeOrbClient } from "@pim/coding/orb/fake";
 import { Authz, type Actor } from "../src/authz";
 import { migrate, type Db } from "../src/db";
-import { Forge } from "../src/forge";
+import { Forge, type ForgeConfig } from "../src/forge";
 import { LocalGitHost } from "../src/local-git";
 import { LocalSandboxProvider } from "../src/local-sandbox";
 import { MemoryObjects, type TurnPort, type TurnRequest, type TurnResult } from "../src/ports";
@@ -58,7 +58,10 @@ export async function stack(o: { ampConfigured?: boolean } = {}) {
 	const orb = new FakeOrbClient();
 	const orbs = () => orb;
 	// The local sandbox is the checkout itself: its working directory is the repository.
-	const forge = new Forge({ db, store, authz, scheduler, credentials, git: gitHost, objects, orbs, compute: sandboxes, ampConfigured: o.ampConfigured ?? true, repoDir: "." });
+	const config: ForgeConfig = { db, store, authz, scheduler, credentials, git: gitHost, objects, orbs, compute: sandboxes, ampConfigured: o.ampConfigured ?? true, repoDir: "." };
+	const forge = new Forge(config);
+	/** Another Forge over the same database, such as the Runner's, which is not given the compute backend's credentials. */
+	const forgeWith = (changes: Partial<ForgeConfig>) => new Forge({ ...config, ...changes });
 	await scheduler.upsertPool({ poolId: "default", provider: "local", size: 50 });
 
 	const worker = (deps: Partial<WorkerDeps> = {}, holder?: string) => new ForgeWorker({ store, scheduler, turns: {}, compute: sandboxes, orbs, objects, defaultPool: "default", clock, holder, repoDir: ".", watchMs: 25, ...deps });
@@ -93,7 +96,7 @@ export async function stack(o: { ampConfigured?: boolean } = {}) {
 	const close = async () => {
 		await pool.end();
 	};
-	return { db, pool, store, authz, scheduler, credentials, objects, orb, forge, worker, sandboxes, git: gitHost, bare, dir, grantAll, checkout, commit, sh, advance, clock, stall: new StallSupervisor(db, store, clock), journal: new Journal(db, clock), close };
+	return { db, pool, store, authz, scheduler, credentials, objects, orb, forge, forgeWith, worker, sandboxes, git: gitHost, bare, dir, grantAll, checkout, commit, sh, advance, clock, stall: new StallSupervisor(db, store, clock), journal: new Journal(db, clock), close };
 }
 
 /** A turn runner a test scripts: each call takes the next script entry (a result or a function). */

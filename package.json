@@ -17,7 +17,7 @@
     "test:packages": "pnpm --filter \"./packages/*\" --no-sort test",
     "test:packages:server": "pnpm --filter @pim/server test",
     "test:packages:rest": "pnpm --filter \"./packages/*\" --filter \"!@pim/server\" --no-sort test",
-    "test:daemons": "node --test \"services/displayd/test/*.test.js\" \"services/sandbox-manager/test/*.test.js\" \"services/sandbox-manager/hostopsd/test/*.test.js\" \"services/workspace-agentd/test/*.test.mjs\" \"services/web-host/test/*.test.js\"",
+    "test:daemons": "node --test \"services/displayd/test/*.test.js\" \"services/hostopsd/test/*.test.js\" \"services/workspace-agentd/test/*.test.mjs\" \"services/deploy-broker/test/*.test.js\" \"services/web-host/test/*.test.js\"",
     "test:changed": "node scripts/test-changed.mjs"
   },
   "dependencies": {

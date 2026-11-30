@@ -600,7 +600,7 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 			repo: S({ minLength: 1, description: "The repository's address, such as https://github.com/<owner>/<name> or the same on the deployment's Gitea." }),
 			ref: O(S({ description: "The branch, tag or commit to start from; main by default." })),
 			task: S({ minLength: 1 }),
-			profile: O(Type.Object({ provider: S(), model: S() }, { description: "The model it runs on, by provider and model id. Leave it out for the deployment's default." })),
+			profile: O(Type.Object({ provider: S(), model: S(), effort: O(S({ description: "Optional reasoning effort supported by the model, such as low, medium, high or xhigh." })) }, { description: "The model it runs on, by provider and model id. For harness amp, selects the Amp model (for example provider openai, model gpt-6.1-sol) and optional reasoning effort; leave it out to use the user's Amp default. For pi, leave it out for the deployment's default." })),
 			harness: O(S({ description: "The coding agent that runs it: pi, claude-code, codex, mistral-vibe or amp; pi by default. The others run the vendor's own CLI signed in as the person, who connects it on the coding page first." })),
 			budget: O(Type.Number({ exclusiveMinimum: 0, description: "The most it may spend on its model, in US dollars. None by default: a thread runs until it finishes. Only Pi, Claude Code and Mistral Vibe report what they spend; for Codex and Amp the budget is ignored." })),
 			budget_usd: O(Type.Number({ exclusiveMinimum: 0, description: "Same as budget." })),
@@ -617,7 +617,7 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 				if (available && !available.some((m) => m.provider === provider)) throw new Error(`This Pim has no model provider ${a.profile.provider} for you`);
 				if (available && !available.some((m) => m.provider === provider && m.id === a.profile.model)) throw new Error(`${a.profile.provider} has no model ${a.profile.model}`);
 			}
-			const started = await f.forge.start(actor, { operationId: `coding:${ownerId}:${c.api.taskId}:${c.api.callId}`, task: a.task, repo: a.repo, ref: a.ref, harness: a.harness, pool: a.pool, provider: a.provider, ...(c.chat ? { chatId: c.chat } : {}), ...(budget !== undefined ? { budgetUsd: budget } : {}), ...(a.profile ? { profile: { providerId: a.profile.provider, model: a.profile.model } } : {}), ...(a.parent ? { parent: a.parent } : {}) });
+			const started = await f.forge.start(actor, { operationId: `coding:${ownerId}:${c.api.taskId}:${c.api.callId}`, task: a.task, repo: a.repo, ref: a.ref, harness: a.harness, pool: a.pool, provider: a.provider, ...(c.chat ? { chatId: c.chat } : {}), ...(budget !== undefined ? { budgetUsd: budget } : {}), ...(a.profile ? { profile: { providerId: a.profile.provider, model: a.profile.model, ...(a.profile.effort !== undefined ? { effort: a.profile.effort } : {}) } } : {}), ...(a.parent ? { parent: a.parent } : {}) });
 			const t = await about(f, actor, started.threadId);
 			return { thread_id: t.thread_id, url: t.url, status: t.status, ...(t.position ? { position: t.position, waiting_for: t.waiting_for } : {}), branch: t.branch, provider: t.provider, pool: t.pool };
 		}),

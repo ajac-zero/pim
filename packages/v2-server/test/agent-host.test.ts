@@ -651,6 +651,12 @@ real("the default agent host", () => {
 		expect((await web.call("POST", "/api/admin/coding-grants", { ownerId: "o_nobody", permissions: ["coding:start"], repositories: ["acme/*"] })).status).toBe(404);
 		expect((await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["coding:start"], repositories: ["not a repo"] })).status).toBe(400);
 		expect((await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["admin:grants"], repositories: ["acme/*"] })).status).toBe(400);
+		// Amp models belong to the person's Amp account, not Pim's pi model catalog. The tool keeps the selected model and effort in Forge's profile.
+		await say("use this Amp model", toolUse(fauxToolCall("coding_start", { task: "Use this Amp model", repo: REPO, harness: "amp", profile: { provider: "openai", model: "gpt-6.1-sol", effort: "xhigh" } })));
+		const selected = (await d.stack.admin.query("SELECT thread_id, harness, profile FROM pim_forge.forge_threads WHERE owner_id = $1 AND task = 'Use this Amp model'", [ownerId])).rows;
+		expect(selected).toHaveLength(1);
+		expect(selected[0]).toMatchObject({ harness: "amp", profile: { providerId: "openai", model: "gpt-6.1-sol", effort: "xhigh" } });
+		expect((await results("coding_start")).at(-1)).toContain(selected[0].thread_id);
 		void forgeDb;
 	}, 120_000);
 	it("manages agents, skills, schedules and triggers", async () => {

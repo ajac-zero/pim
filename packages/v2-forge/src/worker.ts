@@ -730,7 +730,12 @@ export class ForgeWorker {
 		});
 		let handle;
 		try {
-			handle = await client.start({ project: thread.repo, prompt: thread.task, mode: null, title: null, idempotencyKey: key });
+			const profile = thread.profile;
+			const model = typeof profile?.model === "string" ? profile.model.trim() : "";
+			const provider = [profile?.providerId, profile?.provider].find((value) => typeof value === "string" && value.trim())?.trim();
+			const mode = model && provider && !model.includes("/") ? `${provider}/${model}` : model || null;
+			const effort = typeof profile?.effort === "string" ? profile.effort.trim() || null : null;
+			handle = await client.start({ project: thread.repo, prompt: thread.task, mode, effort, title: null, idempotencyKey: key });
 		} catch (error) {
 			if (error instanceof OrbError && error.code === "orb_start_uncertain") {
 				// The cloud may have created a thread and Amp can't be asked by key: a person checks Amp, and Forge never starts a second.

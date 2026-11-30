@@ -161,7 +161,8 @@ describe("git broker over smart HTTP", () => {
 			expect(text).toContain("git push origin HEAD:refs/heads/<branch>");
 			expect(text).toContain("helper.mjs pull-request");
 			expect(text).toMatch(/never push[^.]*main/i);
-			expect(text).toContain("A person reviews and merges");
+			expect(text).toContain("The coordinating assistant may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.");
+			expect(text).not.toContain("A person reviews and merges");
 			expect(text).not.toMatch(/Pim pushes|coding_merge|coding_push/);
 		}
 	});

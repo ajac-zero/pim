@@ -37,6 +37,8 @@ ARG PIM_VERSION=dev
 ARG PIM_REVISION=unknown
 LABEL org.opencontainers.image.version=$PIM_VERSION org.opencontainers.image.revision=$PIM_REVISION
 ENV NODE_ENV=production PIM_VERSION=$PIM_VERSION PIM_REVISION=$PIM_REVISION
+# Forge compares saved git bundles in the Runner too, without reaching a sandbox or checking out repository code.
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/packages/v2-server
 COPY --from=build /app /app
 # pim-computer, pim-host and the triggers runtime: the Gate serves them (/pim-computer.ts, /pim-host.ts, /triggers-host.ts, ...; machines update themselves from them), and the `local-computer` profile and a container host run them.

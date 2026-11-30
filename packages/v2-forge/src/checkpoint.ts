@@ -4,6 +4,12 @@ import { type ComputeHandle, type ComputeProvider } from "./compute";
 import { type Queryable, type Row } from "./db";
 import { type ForgeStore, type ThreadRow } from "./store";
 import { REPO_DIR } from "./git-checkout";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import type { Objects } from "./ports";
 
 /** The most of a diff that is kept and shown: 256 KiB, as v1 kept. */
 export const MAX_DIFF_CHARS = 256 * 1024;
@@ -43,6 +49,35 @@ export async function ensureBase(d: CheckpointDeps, store: ForgeStore, t: Thread
 export async function latestCheckpoint(db: Queryable, threadId: string): Promise<Checkpoint | null> {
 	const r = (await db.query<Row>("select seq, sha, label from pim_forge.forge_checkpoints where thread_id = $1 order by seq desc limit 1", [threadId])).rows[0];
 	return r ? { seq: Number(r.seq), sha: r.sha, message: r.label ?? "" } : null;
+}
+
+/** Compares saved commits without a sandbox or a git host. The autosave holds HEAD's history, including work that was never pushed; no working tree, repository code or hooks are run. */
+export async function savedDiff(d: { db: Queryable; objects: Objects }, threadId: string, since: string, head: string): Promise<{ diff: string; truncated: boolean; since: string; head: string } | null> {
+	const save = (await d.db.query<Row>("select object_key from pim_forge.forge_autosaves where thread_id = $1", [threadId])).rows[0];
+	const got = save ? await d.objects.get(save.object_key) : null;
+	if (!got) return null;
+	const dir = await mkdtemp(join(tmpdir(), "forge-diff-"));
+	const run = promisify(execFile);
+	const git = (...args: string[]) => run("git", args, { cwd: dir, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" }, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
+	try {
+		await git("init", "--bare", "-q");
+		await writeFile(join(dir, "in.bundle"), got.body, { mode: 0o600 });
+		await git("fetch", "-q", join(dir, "in.bundle"), "HEAD");
+		const commit = async (ref: string) => {
+			try {
+				return (await git("rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`)).stdout.trim();
+			} catch {
+				return null;
+			}
+		};
+		const from = await commit(since);
+		const to = await commit(head);
+		if (!from || !to) return null;
+		const { stdout } = await git("diff", "--no-ext-diff", "--no-textconv", from, to, "--");
+		return { diff: stdout.slice(0, MAX_DIFF_CHARS), truncated: stdout.length > MAX_DIFF_CHARS, since: from, head: to };
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
 }
 
 /**

@@ -17,7 +17,7 @@ import { threadRef } from "./identity";
 import { refuseFollowedBranch, refuseOrbBranch } from "./orb-branch";
 import { StallSupervisor } from "./stall";
 import { eventMessages } from "./event-messages";
-import { MAX_DIFF_CHARS, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn, keepDiff, latestCheckpoint, makeDiff } from "./checkpoint";
+import { MAX_DIFF_CHARS, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn, keepDiff, latestCheckpoint, makeDiff, savedDiff } from "./checkpoint";
 import { REPO_DIR } from "./git-checkout";
 import { type TestSummary, parseTestSummary } from "@pim/coding/tools/test-results";
 import { grantedPullRequest } from "./pull-request-grant";
@@ -448,7 +448,7 @@ export class Forge {
 
 	/**
 	 * What a thread changed: `git diff` from `since` (the commit it started from, by default) to its latest checkpoint (or `head`), at most 256 KiB. While a turn runs the work tree is the end of it. Each checkpoint's diff from the start is kept,
-	 * so it is there once the sandbox is gone; another needs the workspace. An Amp thread has no workspace: its diff is read from the git host, of its branch (or `head`), from `since` (the default branch by default).
+	 * so it is there without access to the sandbox; other saved commit comparisons use its autosave bundle. An Amp thread has no workspace: its diff is read from the git host, of its branch (or `head`), from `since` (the default branch by default).
 	 */
 	async diff(actor: Actor, ref: string, o: { since?: string; head?: string } = {}): Promise<ThreadDiff> {
 		let t = await this.own(actor, ref);
@@ -474,8 +474,14 @@ export class Forge {
 			if (!made) throw new ForgeError("invalid", `${from} isn't a commit of this thread's checkout`);
 			return { source: "workspace", diff: made.diff, unpushedOrb: false, since: from, head, truncated: made.truncated };
 		}
-		const kept = (await this.c.db.query<Row>("select source, diff, unpushed_orb, files from pim_forge.forge_diffs where thread_id = $1 and ($2::text is null or files ->> 'since' = $2) and ($3::text is null or files ->> 'head' = $3) order by seq desc limit 1", [t.threadId, o.since ?? null, o.head ?? null])).rows[0];
-		if (!kept && (o.since || o.head)) throw new ForgeError("workspace_not_running", "That diff isn't kept and this thread has no running workspace");
+		const head = o.head ?? await this.savedHead(t);
+		const kept = (await this.c.db.query<Row>("select source, diff, unpushed_orb, files from pim_forge.forge_diffs where thread_id = $1 and ($2::text is null or files ->> 'since' = $2) and ($3::text is null or files ->> 'head' = $3) order by seq desc limit 1", [t.threadId, o.since ?? t.baseSha, head])).rows[0];
+		if (!kept) {
+			const since = o.since ?? t.baseSha;
+			const made = since && head ? await savedDiff(this.c, t.threadId, since, head) : null;
+			if (made) return { source: "workspace", unpushedOrb: false, ...made };
+			if (o.since || o.head || (since && head)) throw new ForgeError("workspace_not_running", "That diff isn't saved; this process can only compare commits kept in the thread's diffs or autosave bundle");
+		}
 		const meta = (kept?.files ?? {}) as { since?: string | null; head?: string | null; truncated?: boolean };
 		return { source: kept?.source ?? "workspace", diff: kept?.diff ?? "", unpushedOrb: kept?.unpushed_orb ?? false, since: meta.since ?? null, head: meta.head ?? null, truncated: meta.truncated ?? false };
 	}

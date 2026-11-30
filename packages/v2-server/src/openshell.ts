@@ -11,9 +11,9 @@ import { readFileSync } from "node:fs";
 
 type Env = Readonly<Record<string, string | undefined>>;
 
-/** The deployment's OpenShell provider, or null when it names no gateway. Throws when the gateway is named but its certificates or disk cap are not. */
+/** This process's OpenShell provider, or null without a gateway and all three credential paths. Credential files are read on first use; a configured provider still requires the disk cap. */
 export function openShellProvider(env: Env): OpenShellWorkspaceProvider | null {
-	if (!env.PIM_OPENSHELL_GATEWAY) return null;
+	if (!env.PIM_OPENSHELL_GATEWAY || !env.PIM_OPENSHELL_CA || !env.PIM_OPENSHELL_CERT || !env.PIM_OPENSHELL_KEY) return null;
 	const file = (name: string) => {
 		const path = env[name];
 		if (!path) throw new Error(`${name} is not set: the OpenShell gateway is reached with mutual TLS`);

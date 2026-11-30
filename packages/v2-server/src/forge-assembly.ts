@@ -111,7 +111,16 @@ export function ownerModels(db: ForgeDb, crypto: EnvelopeCrypto | undefined, env
 	return async (thread) => (await ownerCatalog({ db: catalog, crypto: crypto as KeyringCrypto | undefined, env, chatgpt: overrides.chatgpt }, thread.ownerId)).models;
 }
 
-export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypto?: EnvelopeCrypto, opts: { scoped?: boolean; /** Whether this deployment can run Amp, for a process that holds no vault of its own (the Runner, which only starts threads). Default: this process has a vault. */ ampConfigured?: boolean; /** Where a person answers what Forge asks them to approve. */ onApprovalFiled?: (filed: ApprovalFiled) => Promise<void> } = {}): ForgeParts {
+/** The model the person chose for their agents in Settings (`pim_app.runner_model`, migration 0719), as a catalog id; none when they chose none. */
+export function ownerChosenModel(db: ForgeDb): NonNullable<PiPortDeps["preferred"]> {
+	return async (thread) => {
+		const chosen = await tx(db, async (q) => (await q.query("SELECT set_config('pim.owner_id', $1, true)", [thread.ownerId]), (await q.query("SELECT pim_app.runner_model($1) AS m", [thread.ownerId])).rows[0]?.m as { provider?: unknown; id?: unknown; modelId?: unknown } | null | undefined));
+		const id = chosen?.id ?? chosen?.modelId;
+		return typeof chosen?.provider === "string" && typeof id === "string" ? [{ provider: chosen.provider.replace(/^own:/, ""), modelId: id }] : [];
+	};
+}
+
+export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypto?: EnvelopeCrypto, opts: { scoped?: boolean; /** Whether this deployment can run Amp, for a process that holds no vault of its own (the Runner, which only starts threads). Default: this process has a vault. */ ampConfigured?: boolean; /** True for a process that is not given the compute backend's credentials (the Runner): its archives leave the sandbox to the forge role's sweep. */ deferTeardown?: boolean; /** Where a person answers what Forge asks them to approve. */ onApprovalFiled?: (filed: ApprovalFiled) => Promise<void> } = {}): ForgeParts {
 	const store = new ForgeStore(db);
 	const authz = new Authz(db, opts.onApprovalFiled);
 	const clock = overrides.clock ?? Date.now;
@@ -151,8 +160,9 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 	const turns: Partial<Record<Harness, TurnPort>> = {};
 	const models = overrides.models ?? ownerModels(db, crypto, env);
 	if (compute) {
-		const [provider, ...rest] = (env.PIM_CODING_DEFAULT_MODEL ?? "anthropic/claude-sonnet-5").split("/");
-		turns.pi = new PiTurnPort({ store, compute, models, defaultModel: { provider: provider!, modelId: rest.join("/") } });
+		// What a thread that names no model runs on: the person's own choice (Settings), then the deployment's coding default, then its default for every agent, then Claude; and when the person cannot run any of those, the best model they can.
+		const [provider, ...rest] = (env.PIM_CODING_DEFAULT_MODEL || env.PIM_DEFAULT_MODEL || "anthropic/claude-sonnet-5").split("/");
+		turns.pi = new PiTurnPort({ store, compute, models, preferred: ownerChosenModel(db), defaultModel: { provider: provider!, modelId: rest.join("/") } });
 		if (vault) for (const cli of [claudeCode, codex, mistralVibe]) turns[cli.id as Harness] = new CliTurnPort({ cli, compute, store, scheduler, vault });
 	}
 	const wiring = vault ? { db, vault, baseUrl: env.PIM_AMP_BASE_URL ?? "https://ampcode.com", ...(overrides.fetch ? { fetch: overrides.fetch } : {}) } : null;
@@ -183,7 +193,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 			: undefined,
 	});
 	const ampConfigured = opts.ampConfigured ?? vault !== null;
-	const forge = new Forge({ db, store, authz, scheduler, credentials, git, objects: objects as never, orbs: wiring ? ampOrbClients(wiring) : () => null, compute, ampConfigured, promoteOnRelease: !opts.scoped });
+	const forge = new Forge({ db, store, authz, scheduler, credentials, git, objects: objects as never, orbs: wiring ? ampOrbClients(wiring) : () => null, compute, ampConfigured, promoteOnRelease: !opts.scoped, ...(opts.deferTeardown ? { deferTeardown: true } : {}) });
 	return { forge, store, authz, scheduler, credentials, db, worker, stalls: new StallSupervisor(db, store, clock), compute, models, workspaces, git, gitUpstream, gitea, vault, ampConfigured, env };
 }
 
@@ -236,6 +246,7 @@ export async function startForgeLoops(parts: ForgeParts, o: ForgeLoopOptions): P
 				pending = false;
 				await parts.scheduler.sweep().catch((e) => fail("scheduler", e));
 				await parts.worker.reap((id) => parts.forge.autosave(id)).catch((e) => fail("reap", e));
+				await parts.worker.reapArchived().catch((e) => fail("reap_archived", e));
 				await parts.worker.dispatch().catch((e) => fail("worker", e));
 			} while (pending && !stopped);
 		})().finally(() => (active = undefined));

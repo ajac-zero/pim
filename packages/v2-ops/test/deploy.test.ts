@@ -136,6 +136,9 @@ describe("the Compose homelab profile", () => {
 		expect(toml).toMatch(/enable_bind_mounts\s*=\s*false/);
 		// Only the gate and forge roles get the client certificate, and not the CA's key or the token signing key.
 		for (const [name, service] of Object.entries<any>(compose.services)) expect(JSON.stringify(service.volumes ?? []).includes("openshell-client:"), name).toBe(["gate", "forge", "openshell-client"].includes(name));
+		// The Runner (which runs an agent's coding_stop) is given neither, so it leaves deleting an archived thread's sandbox to the forge role (`ForgeWorker.reapArchived`) and never reaches for the gateway.
+		for (const name of ["gate", "forge"]) expect(Object.keys(compose.services[name].environment), name).toEqual(expect.arrayContaining(["PIM_OPENSHELL_CA", "PIM_OPENSHELL_CERT", "PIM_OPENSHELL_KEY"]));
+		for (const name of ["runner", "live", "maintenance"]) expect(Object.keys(compose.services[name].environment), name).not.toContain("PIM_OPENSHELL_CA");
 		expect(compose.services["openshell-client"].command.join(" ")).toMatch(/\/pki\/ca\.crt \/pki\/client\/tls\.crt \/pki\/client\/tls\.key/);
 		expect(compose.services["openshell-client"].command.join(" ")).not.toMatch(/ca\.key|jwt/);
 		// No manager, agent daemon or egress proxy of Pim's is left in the stack.

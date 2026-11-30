@@ -39,6 +39,7 @@ export function brief(t: Omit<ThreadView, "capabilities"> & { capabilities?: Thr
 		...(o.queue.position !== null ? { position: o.queue.position, waiting_for: "slots_full" } : {}),
 		repo: t.repo,
 		branch: t.branch ?? "",
+		...(t.pullRequestGrant ? { update_pull_request: t.pullRequestGrant } : {}),
 		provider: t.workspaceRef?.provider ?? t.placement?.provider ?? "",
 		pool,
 		task: t.task.length > 300 ? `${t.task.slice(0, 300)}…` : t.task,

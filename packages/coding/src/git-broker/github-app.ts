@@ -7,9 +7,10 @@ import type { GitHubAppConfig } from "./config";
  * JWT with its private key (RS256, with WebCrypto), finds the installation
  * that has a repository, and gets that installation's tokens, each for that
  * one repository and no other, with the least it needs: `contents: read` to
- * clone and fetch, `contents: write` only to push, `pull_requests: write`
- * only to open a pull request. A token is kept until 5
- * minutes before GitHub says it expires, and nothing else is kept. Tokens go
+ * clone and fetch, `contents: write` only to push (with `workflows: write`
+ * when the installation grants it), `pull_requests: write` only to open a
+ * pull request. A token is kept until 5 minutes before GitHub says it expires.
+ * Write permissions are checked again before reusing a token. Tokens go
  * only to github.com, from Pim; never to a workspace, a log, or an error.
  */
 
@@ -24,7 +25,7 @@ export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Re
 export type Access = "read" | "write" | "pull_request";
 
 /** The permissions GitHub is asked for to give a token `access`, and no others. */
-const permissionsFor = (access: Access) => (access === "pull_request" ? { pull_requests: "write" } : { contents: access });
+const permissionsFor = (access: Access, workflows: boolean) => (access === "pull_request" ? { pull_requests: "write" } : { contents: access, ...(access === "write" && workflows ? { workflows: "write" } : {}) });
 
 export type InstallationToken = { readonly token: string; readonly expiresAt: number };
 
@@ -126,7 +127,7 @@ export class GitHubApp {
 	readonly #fetch: Fetch;
 	readonly #now: () => number;
 	#key: Promise<CryptoKey> | null = null;
-	readonly #tokens = new Map<string, InstallationToken>();
+	readonly #tokens = new Map<string, { value: InstallationToken; scope: string }>();
 
 	constructor(config: GitHubAppConfig, options: { fetch?: Fetch; now?: () => number } = {}) {
 		this.#config = config;
@@ -167,36 +168,63 @@ export class GitHubApp {
 		const response = await this.#api(`/repos/${repo.owner}/${repo.name}/installation`);
 		if (response.status === 404) throw new RepoNotInstalledError(repo);
 		if (!response.ok) throw new GitHubAppError(`GitHub answered HTTP ${response.status} when asked for the App's installation on ${repo.fullName}`, response.status);
-		const { id } = (await response.json()) as { id?: unknown };
+		const { id } = await this.#json(response);
 		if (typeof id !== "number" && typeof id !== "string") throw new GitHubAppError("GitHub didn't name the App's installation", response.status);
 		return String(id);
 	}
 
+	/** Never include a response body (which may contain a token) in an error. */
+	async #json(response: Response): Promise<Record<string, unknown>> {
+		try {
+			const body: unknown = await response.json();
+			if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
+			return body as Record<string, unknown>;
+		} catch {
+			throw new GitHubAppError("GitHub's API answer was malformed", response.status);
+		}
+	}
+
+	/** Check the installation's grant, not the App's requested permissions. */
+	async #workflowWriteGranted(installation: string): Promise<boolean> {
+		const response = await this.#api(`/app/installations/${installation}`);
+		if (!response.ok) throw new GitHubAppError(`GitHub answered HTTP ${response.status} when asked for the App's installation permissions`, response.status);
+		const { permissions } = await this.#json(response);
+		if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) throw new GitHubAppError("GitHub's installation permissions were malformed", response.status);
+		return (permissions as Record<string, unknown>).workflows === "write";
+	}
+
 	/**
 	 * A token for `repo` alone, with just the permission `access` needs:
-	 * `contents` at read or write, or `pull_requests: write` (GitHub adds
-	 * `metadata: read`, which every token has). A token from before is used
-	 * again until `TOKEN_MARGIN_MS` before it expires.
+	 * `contents` at read or write, plus `workflows: write` for pushes when
+	 * granted, or `pull_requests: write` (GitHub adds `metadata: read`). Write
+	 * grants are never cached: a change replaces the cached token immediately,
+	 * including with a configured installation ID. Otherwise tokens are reused
+	 * until `TOKEN_MARGIN_MS` before expiry. A failed lookup or mint is not
+	 * retried with weaker permissions or an old token.
 	 */
 	async installationToken(repo: RepoRef, access: Access): Promise<InstallationToken> {
 		const cacheKey = `${repo.fullName.toLowerCase()}:${access}`;
+		const writeInstallation = access === "write" ? await this.installationFor(repo) : null;
+		const workflows = writeInstallation !== null && await this.#workflowWriteGranted(writeInstallation);
+		const scope = writeInstallation === null ? "" : `${writeInstallation}:${workflows}`;
 		const now = this.#now();
 		const cached = this.#tokens.get(cacheKey);
-		if (cached && cached.expiresAt - TOKEN_MARGIN_MS > now) return cached;
+		if (cached && cached.scope === scope && cached.value.expiresAt - TOKEN_MARGIN_MS > now) return cached.value;
 		this.#tokens.delete(cacheKey);
-		const installation = await this.installationFor(repo);
+		const installation = writeInstallation ?? await this.installationFor(repo);
 		const response = await this.#api(`/app/installations/${installation}/access_tokens`, {
 			method: "POST",
-			body: { repositories: [repo.name], permissions: permissionsFor(access) },
+			body: { repositories: [repo.name], permissions: permissionsFor(access, workflows) },
 		});
-		// GitHub answers 422 when the installation can't see the repository.
-		if (response.status === 404 || response.status === 422) throw new RepoNotInstalledError(repo);
+		// A 422 can also reject permission elevation; preserve that failure rather
+		// than presenting it as a missing installation or trying a weaker token.
+		if (response.status === 404 || (response.status === 422 && !workflows)) throw new RepoNotInstalledError(repo);
 		if (!response.ok) throw new GitHubAppError(`GitHub answered HTTP ${response.status} when asked for a token for ${repo.fullName}`, response.status);
-		const body = (await response.json()) as { token?: unknown; expires_at?: unknown };
+		const body = await this.#json(response);
 		const expiresAt = typeof body.expires_at === "string" ? Date.parse(body.expires_at) : Number.NaN;
 		if (typeof body.token !== "string" || body.token === "" || !Number.isFinite(expiresAt)) throw new GitHubAppError("GitHub's token answer was malformed", response.status);
 		const token = { token: body.token, expiresAt };
-		if (expiresAt - TOKEN_MARGIN_MS > now) this.#tokens.set(cacheKey, token);
+		if (expiresAt - TOKEN_MARGIN_MS > now) this.#tokens.set(cacheKey, { value: token, scope });
 		return token;
 	}
 }

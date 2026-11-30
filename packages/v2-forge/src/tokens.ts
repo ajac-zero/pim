@@ -68,15 +68,19 @@ export class Credentials {
 		return row;
 	}
 
-	/** Clone/fetch need a read or push token for the repository; a pull request needs a push token; a push also needs exactly the thread's own branch, which is never the default. */
+	/** Clone/fetch need a read or push token for the repository; a pull request needs a push token; a push also needs the generated branch or the live, exact PR-head grant, never the default. */
 	async verifyGit(token: string, access: { repo: string; op: "fetch" | "push" | "advertise-push" | "pull-request"; branch?: string; defaultBranch?: string }): Promise<{ threadId: string; ownerId: string }> {
 		const c = open("pimgit_", this.key, token, this.clock());
 		if (c.repo !== repoName(access.repo)) throw new ForbiddenError("credential", "this credential is for another repository");
 		const row = await this.live(c);
+		if (repoName(row.repo) !== c.repo) throw new ForbiddenError("credential", "the thread's repository has changed");
 		if ((access.op === "advertise-push" || access.op === "pull-request") && c.scope !== "push") throw new ForgeError("push_refused", "This credential can only fetch");
 		if (access.op === "push") {
 			if (c.scope !== "push") throw new ForgeError("push_refused", "This credential can only fetch");
-			assertPushBranch(access.branch ?? "", access.defaultBranch ?? "main", ownBranch({ harness: row.harness as string, task: row.task as string, threadId: row.thread_id as string, branch: row.branch as string | null }));
+			const grant = row.pull_request_grant;
+			const own = ownBranch({ harness: row.harness as string, task: row.task as string, threadId: row.thread_id as string, branch: row.branch as string | null });
+			const granted = grant?.repo === row.repo && grant.branch === access.branch;
+			assertPushBranch(access.branch ?? "", access.defaultBranch ?? "main", granted ? grant.branch : own);
 		}
 		return { threadId: c.thread, ownerId: c.owner };
 	}

@@ -6,6 +6,18 @@ Each thread belongs to the space that started it. Every route checks that the th
 
 Placement skips an unhealthy pool with `placement.skipped[].reason: "unhealthy"`. Three consecutive workspace infrastructure failures open a pool for five minutes; after that only one thread probes it. A successful workspace start closes it, and a failed probe restarts the cooldown. Capacity and low-disk refusals do not count. A thread pinned to an open pool stays queued with `queue.reason: "unhealthy"` rather than failing or moving to another pool, subject to the usual queue deadline. Breaker state belongs to the space’s scheduler and survives its restart.
 
+## Refreshing an existing pull request
+
+The default push target remains the thread's generated branch. To authorize an existing sandbox thread to refresh one open GitHub PR in its own repository, call `coding_steer` with `{ thread: "<id>", update_pull_request: 57 }`, or send `{ "update_pull_request": 57 }` to `POST /api/coding/threads/:id/steer`. No `text` is needed. This checks both `coding:steer` and repository-scoped `coding:push`, including applicable push approvals. An approval-required answer grants nothing: the person decides it in Approvals, then the caller repeats the same request. With text, the steer is sent only after the grant succeeds.
+
+The grant is persisted on this thread as `pullRequestGrant: { repo, number, branch, grantedBy }`; `coding_inspect`'s status exposes it as `update_pull_request`. The exact head is read from GitHub, never from the caller. It must belong to the same repository, be unprotected and not be `main`, `master`, the default branch or a Pim staging ref. Unsupported hosts and Amp threads cannot use this sandbox-broker grant. Invalid PR numbers are refused. Set the field to `null` to revoke it immediately.
+
+This does not restart, rebuild, rename or archive the thread or its workspace. Its saved work and original branch remain. Steer the existing coding agent to fetch the authorized head, confirm its saved commit is a descendant of that remote tip, and push that commit with `git push origin <saved-commit>:refs/heads/<authorized-head>`. If it is not a descendant, stop and reconcile the history without forcing. Existing and renewed broker credentials read the live grant, so no credential copying or cache reset is needed. Expired broker credentials still need the normal workspace credential renewal; the grant does not extend their lifetime.
+
+Every additional-head push rechecks that the PR is still open, in the same repository, on the exact authorized head, and unprotected. Only a fast-forward update is accepted; creation of a deleted head, deletion, another branch, tags, malformed refs and force pushes remain forbidden. The generated branch remains usable under the original rules. The person's ordinary Push and Merge controls still use that original branch.
+
+Once authorized, the existing workspace helper `node /workspace/.config/pim/git/helper.mjs pull-request --title … --body …` returns the authorized existing PR and updates only the supplied title and description. Its broker endpoint remains `POST /api/coding/git/<owner>/<name>.git/pull-request`; it cannot choose another repository, PR, head, base or state. Omitting title and body only returns the existing PR. Nothing here merges it. GitHub workflow-file edits also require the installation's **Workflows: Read and write** grant, as described in [GitHub for coding threads](reference.md#github-for-coding-threads).
+
 ## Errors
 
 Every error is JSON with the HTTP status:

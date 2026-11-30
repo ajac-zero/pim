@@ -87,6 +87,9 @@ export type MergeOutcome = { outcome: "merged" | "conflict"; method?: "fast-forw
 /** A git host (GitHub App or Gitea). The branch rules are Forge's; the host only moves refs and never force-pushes. */
 export interface GitHost {
 	defaultBranch(repo: string): Promise<string>;
+	/** Only an open, same-repository pull request with an unprotected head can be adopted. */
+	pullRequestHead?(repo: string, number: number): Promise<{ branch: string; base: string; url: string; number: number }>;
+	updatePullRequest?(repo: string, number: number, changes: { title?: string; body?: string }): Promise<void>;
 	/** Pushes the thread's checkout HEAD to `branch`; `unchanged` when the branch already is there. */
 	push(workspace: ComputeHandle, repo: string, branch: string): Promise<PushOutcome>;
 	/** Integrates `branch`, already on the host, onto the default branch by fast-forward, else rebase, in a throwaway clone; a conflict aborts and leaves the default branch alone. Works for any thread, including an Amp orb's. */

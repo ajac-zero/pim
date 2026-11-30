@@ -1,6 +1,6 @@
 // The git broker, end to end: the real git client in a "sandbox" directory talks to the broker, which talks to `git http-backend` standing in for the git host.
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -8,7 +8,12 @@ import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { BUILD_EGRESS } from "@pim/coding/workspace/egress";
 import { OpenShellWorkspaceProvider } from "@pim/coding/workspace/openshell";
+import { GitHubApp } from "@pim/coding/git-broker/github-app";
+import { GitHubProvider } from "@pim/coding/git-broker/github-provider";
+import { ProviderRegistry } from "@pim/coding/git-broker/provider";
 import { gitBroker, pushCommands } from "../src/http/git-broker";
+import { codingRest } from "../src/http/rest";
+import { ProviderGitHost, providerUpstream } from "../src/provider-git";
 import { FORGE_INSTRUCTIONS } from "../src/cli-port";
 import { PI_CODING_PROMPT, PiTurnPort } from "../src/pi-port";
 import { prepareCheckout, REPO_DIR } from "../src/git-checkout";
@@ -52,6 +57,151 @@ describe("git broker over smart HTTP", () => {
 	const url = () => `${broker.url}/api/coding/git/acme/app.git`;
 	const hostRef = (ref: string) => execFileSync("git", ["--git-dir", s.bare, "rev-parse", ref], { encoding: "utf8" }).trim();
 	const sandbox = () => mkdtempSync(join(tmpdir(), "sbx-"));
+
+	it("adopts an existing PR through steer, preserves the workspace and old credentials, and only refreshes that exact head", async () => {
+		const t = await thread();
+		const other = await thread();
+		const { privateKey } = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: Uint8Array.of(1, 0, 1), hash: "SHA-256" }, true, ["sign", "verify"]) as CryptoKeyPair;
+		const pem = `-----BEGIN PRIVATE KEY-----\n${Buffer.from(await crypto.subtle.exportKey("pkcs8", privateKey) as ArrayBuffer).toString("base64")}\n-----END PRIVATE KEY-----`;
+		const prHost = await new GitHttpHost(s.dir).start();
+		let workflows = false;
+		let protectedHead = false;
+		let closed = false;
+		let head = "existing-layout";
+		const mints: Record<string, string>[] = [];
+		const metadata: unknown[] = [];
+		const api: typeof fetch = async (input, init) => {
+			const u = new URL(String(input));
+			if (u.hostname === "github.com") {
+				if (workflows && init?.method === "POST" && u.pathname.endsWith("/git-receive-pack")) {
+					const authorization = new Headers(init.headers).get("authorization")!;
+					const index = Number(atob(authorization.slice(6)).split("host-token-")[1]) - 1;
+					if (mints[index]?.workflows !== "write") return new Response("Workflow write permission required", { status: 403 });
+				}
+				return fetch(`${prHost.url}/app.git${u.pathname.slice("/acme/app.git".length)}${u.search}`, init);
+			}
+			if (u.pathname === "/app/installations/99") return Response.json({ permissions: { contents: "write", ...(workflows ? { workflows: "write" } : {}) } });
+			if (u.pathname.endsWith("/access_tokens")) {
+				const sent = JSON.parse(init!.body as string);
+				expect(sent.repositories).toEqual(["app"]);
+				mints.push(sent.permissions);
+				return Response.json({ token: `host-token-${mints.length}`, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+			}
+			if (u.pathname === "/repos/acme/app") return Response.json({ default_branch: "main" });
+			if (u.pathname.includes("/branches/")) return Response.json({ name: head, protected: protectedHead });
+			if (u.pathname.includes("/compare/")) {
+				const [a, b] = u.pathname.split("/compare/")[1]!.split("...");
+				return Response.json({ status: await s.git.isAncestor(t.repo, a!, b!) ? "ahead" : "diverged" });
+			}
+			if (u.pathname === "/repos/acme/app/pulls/57") {
+				if (init?.method === "PATCH") metadata.push(JSON.parse(init.body as string));
+				return Response.json({ number: 57, state: closed ? "closed" : "open", merged: false, html_url: "https://github.com/acme/app/pull/57", head: { ref: head, repo: { full_name: "acme/app" } }, base: { ref: "main", repo: { full_name: "acme/app" } } });
+			}
+			throw new Error(`Unexpected fake GitHub route ${u.pathname}`);
+		};
+		const app = new GitHubApp({ appId: "1", privateKey: pem, installationId: "99", webhookSecret: null }, { fetch: api });
+		const registry = new ProviderRegistry([new GitHubProvider(app, { fetch: api })]);
+		const gitHost = new ProviderGitHost({ registry });
+		const forge = s.forgeWith({ git: gitHost });
+		const rest = codingRest({ forge, store: s.store, scheduler: s.scheduler, db: s.db, authenticate: async () => ({ actor: ada, via: "session" }) });
+		const grant = async (value: unknown) => (await rest(new Request("https://pim.test/api/coding/threads/" + t.threadId + "/steer", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ update_pull_request: value }) })))!;
+		const exposed = await serve(gitBroker({ credentials: s.credentials, store: s.store, git: gitHost, upstream: providerUpstream({ registry }), fetch: api }));
+		const token = s.credentials.gitToken(t, { repo: t.repo, scope: "push" });
+		const read = s.credentials.gitToken(t, { repo: t.repo, scope: "read" });
+		const main = hostRef("main");
+		execFileSync("git", ["--git-dir", s.bare, "update-ref", `refs/heads/${head}`, main]);
+		const dir = sandbox();
+		try {
+			expect((await git(dir, token, "clone", `${exposed.url}/api/coding/git/acme/app.git`, "w")).status).toBe(0);
+			const w = join(dir, "w");
+			writeFileSync(join(w, "refresh.txt"), "saved work\n");
+			await git(w, null, "add", ".");
+			await git(w, null, "commit", "-m", "Ordinary work");
+			// An installation without Workflows still pushes ordinary files to its generated branch.
+			expect((await git(w, token, "push", "origin", `HEAD:refs/heads/${t.branch}`)).status).toBe(0);
+			mkdirSync(join(w, ".github/workflows"), { recursive: true });
+			writeFileSync(join(w, ".github/workflows/check.yml"), "name: Check\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo checked\n");
+			await git(w, null, "add", ".");
+			await git(w, null, "commit", "-m", "Refresh existing PR");
+			const saved = (await git(w, null, "rev-parse", "HEAD")).stdout.trim();
+			const push = (tok = token, ref = head, flags: string[] = []) => git(w, tok, "push", ...flags, "origin", `HEAD:refs/heads/${ref}`);
+			expect((await push()).status).not.toBe(0);
+			// A grant still needs coding:push, and an applicable human approval is not replaced by coding:steer.
+			await s.db.query("update pim_forge.forge_grants set revoked_at = now() where permission = 'coding:push'");
+			expect((await grant(57)).status).toBe(403);
+			await s.authz.grant({ subjectType: "user", subjectId: ada.ownerId, permission: "coding:push", grantedBy: "admin", requiresApproval: true });
+			const pending = await (await grant(57)).json() as { status: string; approvalId: string };
+			expect(pending.status).toBe("approval_required");
+			expect((await push()).status).not.toBe(0);
+			await forge.decideApproval(ada, pending.approvalId, true);
+			expect((await grant(57)).status).toBe(200);
+			const adopted = (await s.store.get(t.threadId))!;
+			expect(adopted).toMatchObject({ branch: t.branch, workspaceRef: t.workspaceRef, gatewayNonce: t.gatewayNonce, pullRequestGrant: { repo: t.repo, number: 57, branch: head } });
+			// Malformed commands and ref injection are refused by the actual broker, not merely by the git client.
+			for (const ref of [`refs/heads/${head}\nrefs/heads/main`, `refs/heads/${head}\0hidden`, "refs/heads/main", `refs/heads/${head}:refs/heads/other`]) {
+				const line = `${main} ${saved} ${ref}\0report-status`;
+				const body = (Buffer.byteLength(line) + 4).toString(16).padStart(4, "0") + line + "0000";
+				const response = await fetch(`${exposed.url}/api/coding/git/acme/app.git/git-receive-pack`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/x-git-receive-pack-request" }, body });
+				expect([400, 403]).toContain(response.status);
+			}
+			// A contents-only write token already exists. A newly granted workflows permission must replace it, even before expiry.
+			expect(mints).toContainEqual({ contents: "write" });
+			workflows = true;
+			const renewed = await fetch(`${exposed.url}/api/coding/git/acme/app.git/credential`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+			const fresh = (await renewed.json() as { token: string }).token;
+			expect((await push(read)).status).not.toBe(0);
+			expect((await push(s.credentials.gitToken(other, { repo: other.repo, scope: "push" }))).status).not.toBe(0);
+			expect((await push(token, "unrelated-layout")).status).not.toBe(0);
+			expect((await push(s.credentials.gitToken(t, { repo: "acme/elsewhere", scope: "push" }))).status).not.toBe(0);
+			const accepted = await push(fresh);
+			expect(accepted.status, accepted.stderr).toBe(0);
+			expect(hostRef(head)).toBe(saved);
+			expect(execFileSync("git", ["--git-dir", s.bare, "show", `${head}:.github/workflows/check.yml`], { encoding: "utf8" })).toContain("name: Check");
+			expect(mints).toContainEqual({ contents: "write", workflows: "write" });
+			const pr = await fetch(`${exposed.url}/api/coding/git/acme/app.git/pull-request`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ title: "Refreshed", body: "Checked", head: "main", base: "evil" }) });
+			expect(await pr.json()).toMatchObject({ number: 57, head, base: "main" });
+			expect(metadata).toEqual([{ title: "Refreshed", body: "Checked" }]);
+			// More saved work: protection and PR changes take effect with the old credential too.
+			writeFileSync(join(w, "refresh.txt"), "more saved work\n");
+			await git(w, null, "commit", "-am", "More work");
+			for (const condition of ["protected", "closed", "retargeted"] as const) {
+				protectedHead = condition === "protected";
+				closed = condition === "closed";
+				head = condition === "retargeted" ? "different-head" : "existing-layout";
+				expect((await push(token, "existing-layout")).status, condition).not.toBe(0);
+			}
+			head = "existing-layout";
+			closed = false;
+			protectedHead = false;
+			const oldCredentialPush = await push(token);
+			expect(oldCredentialPush.status, oldCredentialPush.stderr).toBe(0);
+			const latestSaved = (await git(w, null, "rev-parse", "HEAD")).stdout.trim();
+			expect(hostRef(head)).toBe(latestSaved);
+			expect((await git(w, token, "push", "origin", `:refs/heads/${head}`)).status).not.toBe(0);
+			await git(w, null, "reset", "--hard", main);
+			writeFileSync(join(w, "fork.txt"), "divergent\n");
+			await git(w, null, "add", ".");
+			await git(w, null, "commit", "-m", "Divergent");
+			expect((await push(token, head, ["--force"])).status).not.toBe(0);
+			expect(hostRef(head)).toBe(latestSaved);
+			expect(hostRef("main")).toBe(main);
+			// Revocation must refuse an otherwise valid fast-forward, with either credential.
+			await git(w, null, "reset", "--hard", latestSaved);
+			writeFileSync(join(w, "refresh.txt"), "work after revocation\n");
+			await git(w, null, "commit", "-am", "Not authorized");
+			expect((await grant(null)).status).toBe(200);
+			expect((await push(token)).status).not.toBe(0);
+			expect((await push(fresh)).status).not.toBe(0);
+			expect(hostRef(head)).toBe(latestSaved);
+			expect((await s.store.get(t.threadId))!.pullRequestGrant).toBeNull();
+			expect(execFileSync("git", ["--git-dir", s.bare, "for-each-ref", "refs/heads/pim-staging"], { encoding: "utf8" }).trim()).toBe("");
+		} finally {
+			await exposed.stop();
+			await prHost.stop();
+			await s.db.query("update pim_forge.forge_grants set revoked_at = now() where permission = 'coding:push'");
+			await s.authz.grant({ subjectType: "user", subjectId: ada.ownerId, permission: "coding:push", grantedBy: "admin" });
+		}
+	});
 
 	it.skipIf(!process.env.OPENSHELL_LIVE_GATEWAY)("runs Pi's clone, edit, test, commit, push and PR request through the real OpenShell workspace and git broker", async () => {
 		// The model alone is scripted. The worker, database, credential helper, git client, broker, smart-HTTP host and sandbox commands are real. A PR is recorded by the disposable local host, never GitHub.

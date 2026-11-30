@@ -34,6 +34,18 @@ export class ProviderGitHost implements GitHost {
 		return provider.defaultBranch(repo);
 	}
 
+	async pullRequestHead(repoUrl: string, number: number) {
+		const { provider, repo } = this.resolve(repoUrl);
+		if (!provider.pullRequestHead) throw new ForgeError("unsupported", `${provider.instance.label} can't authorize an existing pull request`);
+		return provider.pullRequestHead(repo, number);
+	}
+
+	async updatePullRequest(repoUrl: string, number: number, changes: { title?: string; body?: string }) {
+		const { provider, repo } = this.resolve(repoUrl);
+		if (!provider.updatePullRequest) throw new ForgeError("unsupported", `${provider.instance.label} can't update a pull request`);
+		await provider.updatePullRequest(repo, number, changes);
+	}
+
 	async hasBranch(repoUrl: string, branch: string) {
 		const { provider, repo } = this.resolve(repoUrl);
 		return (await provider.listBranches(repo)).has(branch);

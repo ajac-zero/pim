@@ -1,13 +1,15 @@
 // `/api/coding/git/:owner/:name.git/*`: git smart HTTP for the sandboxes, in front of the git host (GitHub App or Gitea).
-// A sandbox holds only a `pimgit_` token. Every request is checked against PostgreSQL (the thread's nonce and state, the owner not suspended), a push may only update exactly the thread's own branch (never the default branch, never another, never a delete), and a pushed branch is recorded on the thread.
+// A sandbox holds only a `pimgit_` token. Every request is checked against PostgreSQL (the thread's nonce and state, the owner not suspended). A push targets its generated branch or an explicitly authorized existing PR head, never the default branch or a deletion, and is recorded on the thread.
 import { createHash, randomUUID } from "node:crypto";
 import { MAX_FETCH_RESPONSE_BYTES, MAX_UPLOAD_REQUEST_BYTES, askWithRetries } from "@pim/coding/git-broker/routes";
+import { parseReceivePackRequest } from "@pim/coding/git-broker/broker";
 import { type Row } from "../db";
 import { type ForgeStore, ownBranch } from "../store";
 import { ForgeError } from "../errors";
 import { type GitHost } from "../ports";
 import { type Credentials } from "../tokens";
 import { openThreadPullRequest } from "../forge";
+import { grantedPullRequest } from "../pull-request-grant";
 import { type Handler, errorResponse, json, match } from "./common";
 
 /** `repoUrl` is the repository as the thread names it (its provider instance is found from it). Where the host's smart HTTP endpoint is, and how to sign in to it for this repository. The broker never gives this to a sandbox. */
@@ -31,18 +33,12 @@ export function tokenOf(req: Request): string | null {
 
 /** The ref updates a receive-pack request asks for: pkt-lines of `old new ref` up to the flush, the first carrying capabilities after a NUL. */
 export function pushCommands(body: Uint8Array): { old: string; next: string; ref: string }[] {
-	const out: { old: string; next: string; ref: string }[] = [];
-	let at = 0;
-	for (;;) {
-		if (at + 4 > body.length) throw new ForgeError("invalid", "Malformed push");
-		const len = Number.parseInt(new TextDecoder().decode(body.subarray(at, at + 4)), 16);
-		if (!Number.isFinite(len)) throw new ForgeError("invalid", "Malformed push");
-		if (len === 0) return out;
-		if (len < 4 || at + len > body.length) throw new ForgeError("invalid", "Malformed push");
-		const line = new TextDecoder().decode(body.subarray(at + 4, at + len)).split("\0")[0]!.trim();
-		const m = /^([0-9a-f]{40}) ([0-9a-f]{40}) (.+)$/.exec(line);
-		if (m) out.push({ old: m[1]!, next: m[2]!, ref: m[3]! });
-		at += len;
+	try {
+		const { commands, capabilities } = parseReceivePackRequest(body);
+		if (capabilities.some((c) => c === "push-options" || c.startsWith("push-cert"))) throw new Error();
+		return commands.map((c) => ({ old: c.old, next: c.new, ref: c.ref }));
+	} catch {
+		throw new ForgeError("invalid", "Malformed push or unsupported push options/certificate");
 	}
 }
 
@@ -143,12 +139,13 @@ async function pullRequest(d: GitBrokerDeps, req: Request, repo: string, token: 
 }
 
 async function receive(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, repo: string, token: string): Promise<Response> {
+	if (req.headers.get("content-type") !== "application/x-git-receive-pack-request" || req.headers.has("content-encoding")) throw new ForgeError("invalid", "The broker takes uncompressed git receive-pack requests only");
 	const max = d.maxPushBytes ?? MAX_PUSH_BYTES;
 	if (Number(req.headers.get("content-length") ?? 0) > max) return json(413, { error: "The push is too big", code: "push_refused" });
 	const body = new Uint8Array(await req.arrayBuffer());
 	if (body.length > max) return json(413, { error: "The push is too big", code: "push_refused" });
 	const commands = pushCommands(body);
-	// One branch at a time: the thread's own, as a plain create or update.
+	// One branch at a time: create or update the generated branch, or update an authorized existing PR head.
 	if (commands.length !== 1) throw new ForgeError("push_refused", "A push updates exactly one branch");
 	const cmd = commands[0]!;
 	if (!cmd.ref.startsWith("refs/heads/")) throw new ForgeError("push_refused", "Only branches can be pushed");
@@ -157,7 +154,10 @@ async function receive(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, re
 	const first = await d.credentials.verifyGit(token, { repo, op: "advertise-push" });
 	const thread = (await storeOf(d, first.ownerId).get(first.threadId))!;
 	const who = await d.credentials.verifyGit(token, { repo, op: "push", branch, defaultBranch: await d.git.defaultBranch(thread.repo) });
-	if (!thread.branch || thread.branch !== branch || ownBranch(thread) !== branch) throw new ForgeError("push_refused", thread.branch ? `This thread pushes only its own branch, ${thread.branch}` : "This thread has no branch of its own to push");
+	if (ownBranch(thread) !== branch) {
+		const pr = await grantedPullRequest(d.git, thread);
+		if (pr.branch !== branch || cmd.old === ZERO) throw new ForgeError("push_refused", "Only an update of the authorized PR head is allowed");
+	}
 	const send = (b: Uint8Array) => proxy(d, doFetch, new Request(req.url, { method: "POST", headers: req.headers }), thread.repo, "write", "git-receive-pack", b);
 	let answer: Uint8Array;
 	let status = 200;

@@ -1,4 +1,4 @@
--- What a model request looked like to the provider's prompt cache, as keyed hashes and counts and nothing of its content (`packages/server/src/request-fingerprint.ts`): kept with every model call,
+-- What a model request looked like to the provider's prompt cache, as keyed hashes and counts and nothing of its content (`packages/v2-server/src/request-fingerprint.ts`): kept with every model call,
 -- a fast successful one too, so two consecutive calls of a chat can be compared to find where their shared prefix ends and whether a cache breakpoint an earlier call wrote lies on the later one.
 -- The Runner sends it in the call's detail (`p_detail -> 'cacheTrace'`), so the function keeps its signature.
 ALTER TABLE pim_app.model_calls ADD COLUMN cache_trace jsonb;

@@ -151,4 +151,16 @@ describe('the stack on Docker Compose', () => {
 		assert.equal(r.state, 'succeeded')
 		assert.ok(!/POSTGRES|HOSTOPS|PIM_/.test(r.data.output), r.data.output)
 	})
+
+	test('falls back to the transitional Dockerfile path when rolling back to a pre-rename commit', async () => {
+		const d = await start()
+		const { mkdirSync, writeFileSync } = await import('node:fs')
+		const path = await import('node:path')
+		mkdirSync(path.join(h.repo.checkout, 'deploy'), { recursive: true })
+		writeFileSync(path.join(h.repo.checkout, 'deploy/Dockerfile.v2'), 'FROM scratch\n') // transitional
+		const r = await op(d, 'rollback', { commit: h.repo.c1 })
+		assert.equal(r.state, 'succeeded', r.summary)
+		const builds = ran('docker', (a) => a[0] === 'build')
+		assert.equal(builds[0].args[2], 'deploy/Dockerfile.v2') // transitional
+	})
 })

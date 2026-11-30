@@ -1,7 +1,7 @@
 -- The application ledger replaces the Directory, Auth and Gallery Durable Objects and the per-space pim_* tables.
 -- Tenant tables carry owner_id and are sealed by row-level security keyed on the transaction-local setting pim.owner_id,
 -- so a pooled connection that served one tenant can never leak that tenant's rows to the next (a missing setting matches nothing).
--- The schema, the roles and public.pim_current_owner_id() come from 0001_foundation.sql in @pim/contracts.
+-- The schema, the roles and public.pim_current_owner_id() come from 0001_foundation.sql in @pim/v2-contracts.
 
 CREATE FUNCTION pim_app.cur_lookup() RETURNS text LANGUAGE sql STABLE
 AS $$ SELECT nullif(current_setting('pim.lookup', true), '') $$;

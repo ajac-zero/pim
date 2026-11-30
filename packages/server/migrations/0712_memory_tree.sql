@@ -1,7 +1,7 @@
 -- v1's memory tree (OptMem's, `src/extensions/optmem` at the tag v1-final) over V2's memories. Each scope's memories have places 0, 1, 2, … in the order they were kept (`pos`):
 -- a memory moved to another scope takes the next place there and leaves its old place empty, and a forgotten one leaves its place empty. An aligned power-of-two block of
 -- places is summarized in one line (`memory_summaries`): a block of up to 16 places from its memories' titles, a larger one from its two halves' summaries, by the Runner's
--- memory pass (`packages/server/src/memory-tree.ts`). The prompt shows a scope's newest memories as they are and older ones in ever coarser summaries.
+-- memory pass (`packages/v2-server/src/memory-tree.ts`). The prompt shows a scope's newest memories as they are and older ones in ever coarser summaries.
 -- The summaries are a cache: a memory whose title changes, or that is forgotten or moved, drops every summary over its place, and the pass builds them again. One lock per owner
 -- orders those drops against the pass's writes, so a summary of what a memory said before it changed is never kept.
 

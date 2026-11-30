@@ -21,7 +21,7 @@ create table pim_runtime.due_work (
 );
 create index due_work_claimable on pim_runtime.due_work (state, next_due_at);
 
--- Work submitted to a partition (CommandSubmission in @pim/contracts). command_id deduplicates a resubmission;
+-- Work submitted to a partition (CommandSubmission in @pim/v2-contracts). command_id deduplicates a resubmission;
 -- pi_request_id becomes pi's submission requestId, so redelivery after a crash is harmless.
 create table pim_runtime.command_inbox (
 	owner_id text not null,

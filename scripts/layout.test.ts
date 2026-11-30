@@ -56,8 +56,8 @@ describe("the repository's layout", () => {
 		const found: string[] = [];
 		for (const { file, text } of texts) {
 			if (TRANSITIONAL.includes(file)) continue;
-			// The comments of the migrations are history: they name the files of the day, and a migration is never rewritten.
-			if (file === "scripts/layout.test.ts" || /^packages\/[^/]+\/migrations\//.test(file)) continue;
+			// The comments of the migrations are history: they name the files of the day, and a migration is never rewritten (checksums are verified against public.pim_schema_migrations).
+			if (file === "scripts/layout.test.ts" || /^packages\/[^/]+\/(?:migrations|sql)\//.test(file)) continue;
 			// The docs' section on transitional paths, and a line that says it is about one, may name the old paths.
 			const body = text.replace(/^## Transitional paths\n[\s\S]*?(?=^## )/m, "").split("\n").filter((line) => !/transitional/i.test(line)).join("\n");
 			for (const [what, pattern] of stale) if (pattern.test(body)) found.push(`${file}: ${what}`);

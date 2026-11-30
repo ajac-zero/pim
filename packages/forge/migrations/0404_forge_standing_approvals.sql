@@ -1,4 +1,4 @@
--- Standing approvals (@pim/contracts StandingApproval): an auditable record that a kind of gated action may go ahead without asking again.
+-- Standing approvals (@pim/v2-contracts StandingApproval): an auditable record that a kind of gated action may go ahead without asking again.
 create table pim_forge.forge_standing_approvals (
 	approval_id text primary key,
 	owner_id text not null,

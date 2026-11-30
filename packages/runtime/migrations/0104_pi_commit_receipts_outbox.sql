@@ -16,7 +16,7 @@ create table pim_runtime.commit_receipts (
 );
 create unique index commit_receipts_by_seq on pim_runtime.commit_receipts (owner_id, partition_id, commit_seq);
 
--- What each commit changed, one row per conversation it touched (RuntimeOutboxEvent in @pim/contracts). commit_seq
+-- What each commit changed, one row per conversation it touched (RuntimeOutboxEvent in @pim/v2-contracts). commit_seq
 -- is gapless per partition: a commit that rolls back does not consume one. payload holds the changed records as
 -- references (consumers read the canonical tables), as JSON text.
 create table pim_runtime.runtime_outbox (

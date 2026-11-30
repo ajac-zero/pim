@@ -1,4 +1,4 @@
--- Tool calls with effects outside the database (ExternalOperationRecord in @pim/contracts), kept so a crash is
+-- Tool calls with effects outside the database (ExternalOperationRecord in @pim/v2-contracts), kept so a crash is
 -- reconciled instead of repeated. early_signal holds a decision or result that arrived before the task parked; the
 -- store also writes it as a durable signal, which the owner re-applies at every activation until the task has left waiting.
 

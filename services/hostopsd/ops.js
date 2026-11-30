@@ -3,7 +3,7 @@
 // deploy and rollback change the checkout; the one in progress is recorded in the state file
 // (state.deploy), which is also the deploy lock, so a daemon that restarts mid-deploy can finish
 // the job (recover()).
-import { readFileSync, promises as fs } from 'node:fs'
+import { existsSync, readFileSync, promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describeFailure, run } from './exec.js'
@@ -137,7 +137,8 @@ export function createOps(cfg, { state, save, log = () => {} }) {
 		const co = await git(['checkout', '--detach', '--quiet', sha], t.git)
 		if (co.code !== 0) return { ok: false, step: 'checkout', error: failText(`git checkout ${short(sha)}`, co) }
 		// The image says which commit it is (shown in Settings → Deployment); a source build has no release version.
-		const build = await run('docker', ['build', '-f', 'deploy/Dockerfile.server', '--build-arg', `PIM_REVISION=${sha}`, '-t', image, '.'], { cwd: checkout, env: baseEnv, timeoutMs: t.up })
+		const dockerfile = !existsSync(path.join(checkout, 'deploy/Dockerfile.server')) && existsSync(path.join(checkout, 'deploy/Dockerfile.v2')) ? 'deploy/Dockerfile.v2' : 'deploy/Dockerfile.server' // transitional: rolling back to a commit before the rename
+		const build = await run('docker', ['build', '-f', dockerfile, '--build-arg', `PIM_REVISION=${sha}`, '-t', image, '.'], { cwd: checkout, env: baseEnv, timeoutMs: t.up })
 		if (build.code !== 0) return { ok: false, step: 'build', error: failText('docker build', build) }
 		const web = await run('docker', ['build', '-f', 'deploy/Dockerfile.web', '--build-arg', `PIM_REVISION=${sha}`, '-t', webImage, '.'], { cwd: checkout, env: baseEnv, timeoutMs: t.up })
 		if (web.code !== 0) return { ok: false, step: 'build', error: failText('docker build (web app)', web) }

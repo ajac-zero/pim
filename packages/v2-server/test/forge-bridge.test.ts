@@ -1,4 +1,8 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FakeOrbClient } from "@pim/coding/orb/fake";
 import { projectEntries } from "@pim/shared/transcript";
@@ -9,6 +13,7 @@ import { MemoryObjects } from "@pim/v2-forge/ports";
 import { ForgeScheduler } from "@pim/v2-forge/scheduler";
 import { ForgeStore } from "@pim/v2-forge/store";
 import { Credentials } from "@pim/v2-forge/tokens";
+import { keepDiff, MAX_DIFF_CHARS } from "@pim/v2-forge/checkpoint";
 import { connect } from "@pim/v2-app/db";
 import { Usage } from "@pim/v2-app/usage";
 import { Projector } from "@pim/v2-live/projections/projector";
@@ -17,6 +22,7 @@ import { combineSources, forgeOutboxSource, forgePartitionId } from "../src/forg
 import { deliverCosts } from "../src/deliveries.ts";
 import { deliverForgeWakes } from "../src/forge-wakes.ts";
 import { runtimeOutboxSource } from "../src/runtime-source.ts";
+import { assembleForge } from "../src/forge-assembly.ts";
 import { readTranscript, textOf, waitFor } from "../../v2-runtime/test/support/rig.ts";
 import { createStack, type Stack } from "./support/stack.ts";
 import { ADA, createTurnRig, fauxAssistantMessage } from "./support/turn.ts";
@@ -54,6 +60,95 @@ describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 	});
 
 	const wakes = () => deliverForgeWakes({ forge, forgeDb: forgeDb(), runtime: stack.runtime, inbox: rig.runner.inbox, onUnroutable: (id, why) => unroutable.push(`${id}: ${why}`) });
+
+	it("assembles credential-free Forge processes and reads persisted and checkpoint-relative diffs without OpenShell or a git host", async () => {
+		const isolated = await createStack();
+		const db = new pg.Pool({ connectionString: isolated.url("forge"), max: 2 });
+		const objects = new MemoryObjects();
+		const gateway = { PIM_OPENSHELL_GATEWAY: "https://unreachable.invalid:8080" };
+		const certs = { PIM_OPENSHELL_CA: "/not-mounted/ca", PIM_OPENSHELL_CERT: "/not-mounted/cert", PIM_OPENSHELL_KEY: "/not-mounted/key" };
+		const dir = mkdtempSync(join(tmpdir(), "runner-diff-"));
+		const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+		try {
+			// Each missing credential disables the provider, not just the CA. The Runner opts out even if credential paths leaked into its environment.
+			for (const env of [gateway, ...Object.keys(certs).map((key) => ({ ...gateway, ...certs, [key]: undefined }))]) {
+				const parts = assembleForge(db as unknown as ForgeDb, objects, env);
+				expect(parts.compute).toBeNull();
+				expect(parts.workspaces).toBeNull();
+			}
+			const parts = assembleForge(db as unknown as ForgeDb, objects, { ...gateway, ...certs }, undefined, { deferTeardown: true });
+			expect(parts.compute).toBeNull();
+			expect(parts.workspaces).toBeNull();
+			const runner = assembleForge(db as unknown as ForgeDb, objects, gateway, undefined, { deferTeardown: true });
+			await runner.authz.grant({ subjectType: "user", subjectId: ADA, permission: "coding:steer", grantedBy: "admin" });
+			const { thread: t } = await runner.store.start({ ownerId: ADA, operationId: "runner-diff", harness: "pi", task: "Edit", repo: REPO, createdBy: ADA });
+			expect(await runner.forge.diff(ada, t.threadId)).toMatchObject({ diff: "", head: null, since: null });
+			git("init", "-q", "-b", "main");
+			writeFileSync(join(dir, "value.txt"), "base\n");
+			git("add", ".");
+			git("commit", "-qm", "base");
+			const base = git("rev-parse", "HEAD").trim();
+			writeFileSync(join(dir, "value.txt"), "first\n");
+			writeFileSync(join(dir, "first-only.txt"), "kept from the first turn\n");
+			git("add", ".");
+			git("commit", "-qm", "first");
+			const first = git("rev-parse", "HEAD").trim();
+			writeFileSync(join(dir, "value.txt"), "second\n");
+			git("commit", "-qam", "second");
+			const head = git("rev-parse", "HEAD").trim();
+			await runner.store.locked(t.threadId, async (q) => {
+				await runner.store.patch(q, t.threadId, { workspace_ref: { id: "active", provider: "openshell", tag: t.threadId }, base_sha: base });
+				await runner.store.setState(q, t.threadId, "idle");
+				await q.query("insert into pim_forge.forge_checkpoints (thread_id, seq, sha) values ($1,1,$2), ($1,2,$3)", [t.threadId, first, head]);
+			});
+			await keepDiff(runner.db, t.threadId, { since: base, head, diff: git("diff", base, head), truncated: false });
+			// A saved comparison with an older head must not shadow the requested comparison to the latest checkpoint.
+			await keepDiff(runner.db, t.threadId, { since: first, head: first, diff: "", truncated: false });
+			const ordinary = await runner.forge.diff(ada, t.threadId);
+			expect(ordinary).toMatchObject({ since: base, head, truncated: false, diff: expect.stringContaining("+second") });
+			expect(ordinary.diff).toContain("first-only.txt");
+			// Nothing was ever pushed; a full autosave bundle has the earlier checkpoints as well as HEAD.
+			const save = async () => {
+				git("bundle", "create", "autosave.bundle", "HEAD");
+				const bytes = readFileSync(join(dir, "autosave.bundle"));
+				await objects.put("saved.bundle", bytes, { contentType: "application/x-git-bundle" });
+				await db.query("insert into pim_forge.forge_autosaves (thread_id, head_sha, object_key, bytes) values ($1,$2,'saved.bundle',$3) on conflict (thread_id) do update set head_sha = $2, bytes = $3", [t.threadId, git("rev-parse", "HEAD").trim(), bytes.length]);
+			};
+			await save();
+			for (const f of [runner.forge, assembleForge(db as unknown as ForgeDb, objects, gateway).forge]) {
+				expect(await f.diff(ada, t.threadId)).toEqual(ordinary);
+				const relative = await f.diff(ada, t.threadId, { since: first });
+				expect(relative).toMatchObject({ source: "workspace", since: first, head, truncated: false, unpushedOrb: false });
+				expect(relative.diff).toContain("-first\n+second");
+				expect(relative.diff).not.toContain("first-only.txt");
+				expect(await f.diff(ada, t.threadId, { since: head })).toMatchObject({ since: head, head, diff: "" });
+				expect(await f.diff(ada, t.threadId, { since: base, head: first })).toMatchObject({ since: base, head: first, diff: expect.stringContaining("+first") });
+				await expect(f.diff(ada, t.threadId, { since: "deadbeef" })).rejects.toMatchObject({ code: "workspace_not_running" });
+				await expect(f.diff({ ownerId: "someone-else", role: "member" }, t.threadId, { since: first })).rejects.toMatchObject({ code: "not_found" });
+				expect(await f.unpushed(ada, t.threadId)).toBeNull();
+				expect(await f.tests(ada, t.threadId)).toEqual([]);
+				await expect(f.runTests(ada, t.threadId, ["true"])).rejects.toMatchObject({ code: "workspace_not_running" });
+				await f.autosave(t.threadId);
+			}
+			writeFileSync(join(dir, "large.txt"), "x".repeat(MAX_DIFF_CHARS + 100));
+			git("add", "large.txt");
+			git("commit", "-qm", "large");
+			const largeHead = git("rev-parse", "HEAD").trim();
+			await save();
+			const large = await runner.forge.diff(ada, t.threadId, { since: head, head: largeHead });
+			expect(large).toMatchObject({ since: head, head: largeHead, truncated: true });
+			expect(large.diff).toHaveLength(MAX_DIFF_CHARS);
+			await runner.forge.archive(ada, t.threadId);
+			expect(await runner.forge.diff(ada, t.threadId, { since: first })).toMatchObject({ head, diff: expect.stringContaining("+second") });
+			await objects.delete("saved.bundle");
+			await expect(runner.forge.diff(ada, t.threadId, { since: first })).rejects.toMatchObject({ code: "workspace_not_running" });
+			expect(await runner.forge.diff(ada, t.threadId)).toEqual(ordinary);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+			await db.end();
+			await isolated.drop();
+		}
+	});
 
 	it("shows a coding thread in the sidebar and its transcript in a coding topic, in order, and survives an owner id Live can't project", async () => {
 		const { threadId } = await forge.start(ada, { operationId: "op-1", task: "Fix the flaky login test\nand add a regression test", repo: REPO, chatId: chat });

@@ -312,6 +312,7 @@ describe("stopping, keeping and retrying turns", () => {
 		const base = (await s.store.get(threadId))!.baseSha;
 		expect(base).toMatch(/^[0-9a-f]{40}$/);
 		expect(await s.forge.diff(ada, threadId)).toMatchObject({ since: base, truncated: false, diff: expect.stringContaining("+one.txt") });
+		const first = (await s.forge.checkpoint(ada, threadId))!.sha;
 		// Work left after the turn is committed before it is pushed, and before the sandbox is given back.
 		await s.sandboxes.exec(t.workspaceRef, ["sh", "-c", "echo two > two.txt"]);
 		const pushed = await s.forge.push(ada, threadId);
@@ -322,9 +323,14 @@ describe("stopping, keeping and retrying turns", () => {
 		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
 		const bundled = (await s.pool.query("select head_sha from pim_forge.forge_autosaves where thread_id = $1", [threadId])).rows[0]!.head_sha;
 		expect(bundled).not.toBe((pushed as any).sha);
-		// The sandbox is gone; the diff is what was kept, and one that was never kept needs a workspace.
+		// The sandbox is gone; the ordinary diff is kept, and the bundle can compare earlier checkpoints without compute credentials.
 		const after = await s.forge.diff(ada, threadId);
 		expect(after).toMatchObject({ head: bundled, diff: expect.stringContaining("+three") });
+		const relative = await s.forgeWith({ compute: null }).diff(ada, threadId, { since: first });
+		expect(relative).toMatchObject({ since: first, head: bundled, truncated: false });
+		expect(relative.diff).toContain("+two");
+		expect(relative.diff).toContain("+three");
+		expect(relative.diff).not.toContain("one.txt");
 		await expect(s.forge.diff(ada, threadId, { since: "deadbeef" })).rejects.toMatchObject({ code: "workspace_not_running" });
 	});
 

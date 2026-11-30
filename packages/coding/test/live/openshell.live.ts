@@ -2,12 +2,16 @@ import { SandboxClient } from "@ai-openshell/sdk";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import dgram from "node:dgram";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { SETUP_ENV } from "../../src/environment-cache";
+import { claudeCode } from "../../src/harness/claude-code";
+import { detectRepository, provisionPlan, type RepoFiles, runProvisionStep } from "../../src/repo-environment";
+import { BUILD_EGRESS } from "../../src/workspace/egress";
 import { OpenShellWorkspaceProvider, sandboxName, WorkspaceUnboundedError } from "../../src/workspace/openshell";
 import { type ExecEvent, type Workspace, WorkspaceLostError, type WorkspaceRef, type WorkspaceSpec } from "../../src/workspace/types";
 
@@ -249,6 +253,39 @@ describe.skipIf(!live)("OpenShell, live", () => {
 		const anonymous = await SandboxClient.connect({ gateway: env.OPENSHELL_LIVE_GATEWAY!, caCert: readFileSync(env.OPENSHELL_LIVE_CA!) });
 		await expect(anonymous.listAll()).rejects.toThrow();
 	});
+
+	it("readies this repository's own toolchains, Node and pnpm as it pins them, under the egress every workspace gets, and reaches the vendor host of Claude Code", async () => {
+		// The real steps of this repository's environment (`.nvmrc` and `packageManager`), run by mise in the workspace image behind the gateway's real policy: the one a deployment builds, `BUILD_EGRESS` and the harness's hosts.
+		const root = join(process.cwd(), "..", "..");
+		const files: RepoFiles = {
+			list: async (dir) => (existsSync(join(root, dir)) ? readdirSync(join(root, dir), { withFileTypes: true }).map((e) => ({ name: e.name, dir: e.isDirectory(), size: e.isFile() ? statSync(join(root, dir, e.name)).size : 0 })) : []),
+			read: async (path) => (existsSync(join(root, path)) ? readFileSync(join(root, path), "utf8") : null),
+		};
+		const plan = provisionPlan(await detectRepository(files)).filter((step) => step.kind === "toolchain");
+		expect(plan.map((step) => step.tool)).toEqual(expect.arrayContaining(["node", "pnpm"]));
+		const { ws } = await open("bootstrap", [`host.openshell.internal:${brokerPort}`, ...BUILD_EGRESS, ...claudeCode.egress]);
+		const steps: Record<string, unknown> = {};
+		for (const step of plan) {
+			const result = await runProvisionStep(ws, step, { cwd: "/workspace", env: SETUP_ENV, timeoutMs: 8 * 60_000 });
+			steps[step.tool] = { outcome: result.outcome, ms: "ms" in result ? result.ms : null };
+			expect(result, step.script).toMatchObject({ outcome: "ok" });
+		}
+		report.bootstrap = steps;
+		// A scoped package's address on the npm registry carries an encoded slash, which the gateway's path canonicalizer rejects unless the endpoint allows it: the connection was reset, and with it every `@scope/package` install.
+		expect((await sh(ws, "curl -sS -o /dev/null -m 60 -w '%{http_code}' 'https://registry.npmjs.org/@pnpm%2fexe.linux-x64'")).out.trim()).toBe("200");
+		// What the steps installed is what an ordinary command runs afterwards (the image's PATH has mise's shims), and it is what the git credential helper is run by: the versions this repository pins.
+		const [node, pnpm, sum] = (await sh(ws, "node --version && pnpm --version && node -e 'console.log(1+1)'")).out.trim().split("\n");
+		expect(node).toMatch(new RegExp(`^v${readFileSync(join(root, ".nvmrc"), "utf8").trim().replace(/^v/, "")}\\.`));
+		expect([pnpm, sum]).toEqual(["12.0.0", "2"]);
+		expect(await sh(ws, `curl -fsS http://host.openshell.internal:${brokerPort}/`)).toMatchObject({ code: 0, out: "broker-ok" });
+		// A listening private service and unnamed public hosts must be denied by the policy, not merely fail a DNS lookup, TLS handshake or connection to an absent service.
+		for (const url of [`http://host.openshell.internal:${otherPort}/`, "http://169.254.169.254/", "https://1.1.1.1/", "https://example.org/"]) {
+			const denied = await sh(ws, `node -e 'fetch(process.argv[1],{signal:AbortSignal.timeout(15000)}).then(r=>console.log("allowed",r.status),e=>console.log(e.cause?.code??e.message))' ${JSON.stringify(url)}`);
+			expect(denied, url).toMatchObject({ code: 0, out: "EACCES\n" });
+		}
+		// The harness's vendor host answers; this is transport reachability only, not a Pi model endpoint or an authenticated CLI turn.
+		expect((await sh(ws, "curl -sS -o /dev/null -m 30 -w '%{http_code}' https://api.anthropic.com/")).out.trim()).toMatch(/^[1-5]\d\d$/);
+	}, 600_000);
 
 	it("makes a sandbox for the ids Pim really uses, a 36-character thread id and a 55-character login id, which the gateway's 19-character names would refuse as they are", async () => {
 		for (const id of [randomUUID(), `login-claude-code-${randomUUID()}`]) {

@@ -25,6 +25,19 @@ export function egressPolicy(policy: EgressPolicy): { allow: string[]; inject: E
 }
 
 /**
+ * What every coding workspace may reach besides Pim's git broker and the hosts its harness needs (`CliHarness.egress`): the package registries the dependency steps use (Go's proxy redirects module zips to
+ * `storage.googleapis.com`), where mise downloads the toolchains a repository pins (its version lists; Go, Node and Rust from their projects' own sites; Go's checksum database; GitHub's releases for Python,
+ * uv, Bun and the rest), and the JDK, Gradle, Maven and Minecraft mod toolchain hosts, so Java builds work. The list is v1's (`docs/coding-environment.md`, "Downloads need the egress allowlist"). The sandbox
+ * has no network but what its allowlist names, so a host missing here fails its step with "Permission denied".
+ */
+export const BUILD_EGRESS: readonly string[] = [
+	"registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "crates.io", "static.crates.io", "index.crates.io", "proxy.golang.org", "storage.googleapis.com",
+	"mise-versions.jdx.dev", "dl.google.com", "go.dev", "sum.golang.org", "nodejs.org", "static.rust-lang.org", "github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
+	"mise-java.jdx.dev", "api.foojay.io", "api.adoptium.net", "repo.maven.apache.org", "repo1.maven.org", "services.gradle.org", "downloads.gradle.org", "plugins.gradle.org", "plugins-artifacts.gradle.org",
+	"maven.neoforged.net", "maven.minecraftforge.net", "piston-meta.mojang.com", "piston-data.mojang.com", "launchermeta.mojang.com", "libraries.minecraft.net", "resources.download.minecraft.net",
+];
+
+/**
  * The path a request means, as a server would resolve it: percent-encoding decoded per segment, `.` and `..`
  * resolved, empty segments dropped. Null (matches nothing) for a path that can't be read safely: bad
  * percent-encoding, or an encoded slash or backslash, which servers disagree about.

@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, lstatSync, readdirS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
+import { claudeCode } from "../src/harness/claude-code";
+import { BUILD_EGRESS } from "../src/workspace/egress";
 import { OpenShellWorkspaceProvider, type OpenShellSandboxes, sandboxName, WorkspaceUnboundedError } from "../src/workspace/openshell";
 import { type ExecEvent, type Workspace, WorkspaceFileError, WorkspaceLostError, type WorkspaceSpec } from "../src/workspace/types";
 
@@ -140,6 +142,16 @@ describe("OpenShellWorkspaceProvider", () => {
 			{ host: "**.npmjs.org", port: 443, binaries: [{ path: "/**" }] },
 			{ host: "front.pim.internal", port: 8088, binaries: [{ path: "/**" }] },
 		]);
+	});
+
+	it("makes one network rule for each host of the build and harness allowlist, which is what a deployment gives every workspace", async () => {
+		await provider.create(spec("build", { egress: { allow: ["pim.example.com:8443", ...BUILD_EGRESS, ...claudeCode.egress] } }));
+		const endpoints = Object.values((gateway.created[0] as any).policy.networkPolicies as Record<string, any>).map((rule) => rule.endpoints[0]);
+		expect(endpoints.map((e) => `${e.host}:${e.port}`)).toEqual(["pim.example.com:8443", ...BUILD_EGRESS.map((h) => `${h}:443`), ...claudeCode.egress.map((h) => `${h}:443`)]);
+		// Only the npm registry may carry an encoded slash (a scoped package's address is `/@scope%2fname`); no other host is told to accept one.
+		expect(endpoints.filter((e) => e.allowEncodedSlash).map((e) => e.host)).toEqual(["registry.npmjs.org"]);
+		// As a REST endpoint with every operation allowed (the proxy ignores the option on one without a protocol), and no other endpoint gets a protocol.
+		expect(endpoints.filter((e) => e.protocol).map((e) => ({ host: e.host, protocol: e.protocol, access: e.access }))).toEqual([{ host: "registry.npmjs.org", protocol: "rest", access: 3 }]);
 	});
 
 	it("refuses an egress entry that is an address, localhost or malformed, so a workspace reaches hosts by name only", async () => {

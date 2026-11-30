@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
 import type { Handler } from "../src/http/common";
 
-export async function serve(handler: Handler): Promise<{ url: string; stop(): Promise<void>; server: Server }> {
+export async function serve(handler: Handler, host = "127.0.0.1"): Promise<{ url: string; stop(): Promise<void>; server: Server }> {
 	const server = createServer(async (req, res) => {
 		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}${req.url}`;
 		const hasBody = req.method !== "GET" && req.method !== "HEAD";
@@ -21,7 +21,7 @@ export async function serve(handler: Handler): Promise<{ url: string; stop(): Pr
 			res.destroy();
 		}
 	});
-	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => server.listen(0, host, r));
 	return {
 		url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
 		server,

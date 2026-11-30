@@ -38,7 +38,7 @@ export type PagedTranscript = {
 	readonly next_offset?: number;
 };
 
-/** One message's whole text: what the person or the agent said, a tool call as its name and arguments, a tool result as what it printed. */
+/** One message's whole text: what the person or the agent said, a tool call as its name and arguments, a tool result as what it printed. What the agent reasoned is for the person reading the thread: it is not here, where it would crowd out the answer a page cuts to fit. */
 export function transcriptText(message: TranscriptMessage): string {
 	const parts: string[] = [];
 	for (const part of message.parts) {
@@ -47,7 +47,6 @@ export function transcriptText(message: TranscriptMessage): string {
 				parts.push(part.text);
 				break;
 			case "thinking":
-				parts.push(`[Thinking] ${part.text}`);
 				break;
 			case "tool-call":
 				parts.push(`${part.name}(${JSON.stringify(part.arguments)})`);

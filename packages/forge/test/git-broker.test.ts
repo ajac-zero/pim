@@ -268,7 +268,7 @@ describe("git broker over smart HTTP", () => {
 		models.setProvider(faux.provider);
 		const pi = new PiTurnPort({ store: s.store, compute, models: async () => models, defaultModel: { provider: "coding-live", modelId: "m" }, lookMs: 50 });
 		const worker = s.worker({ compute, repoDir: REPO_DIR, image: env.OPENSHELL_LIVE_IMAGE!, prepareWorkspace: (t, h) => prepareCheckout({ compute, credentials: s.credentials, publicUrl: brokerUrl }, t, h), turns: { pi } });
-		const { threadId } = await s.forge.start(ada, startReq("openshell-pi-flow", { harness: "pi" }));
+		const { threadId } = await s.forge.start(ada, startReq("openshell-pi-flow", { harness: "pi", profile: { providerId: "coding-live", model: "m" } }));
 		const branch = (await s.store.get(threadId))!.branch!;
 		const main = hostRef("main");
 		const prs = s.git.pullRequests.length;

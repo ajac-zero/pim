@@ -19,20 +19,38 @@ describe("Amp: a remote orb Forge adopts and never restarts", () => {
 	afterAll(async () => s.close());
 
 	it.each([
-		{ profile: { providerId: " openai ", model: " gpt-6.1-sol ", effort: " xhigh " }, mode: "openai/gpt-6.1-sol", effort: "xhigh" },
-		{ profile: { provider: "anthropic", model: "claude-opus-5-5" }, mode: "anthropic/claude-opus-5-5", effort: null },
-		{ profile: { providerId: "ignored", model: "openai/gpt-6.1-sol", effort: " " }, mode: "openai/gpt-6.1-sol", effort: null },
-		{ profile: { model: "custom-agent" }, mode: "custom-agent", effort: null },
-		{ profile: { providerId: " ", provider: "openai", model: "gpt-6.1-sol" }, mode: "openai/gpt-6.1-sol", effort: null },
-		{ profile: { providerId: "openai", model: " " }, mode: null, effort: null },
-		{ profile: null, mode: null, effort: null },
-	])("forwards the saved coding profile to the orb: $profile", async ({ profile, mode, effort }) => {
+		{ profile: { providerId: " openai ", model: " gpt-6.1-sol ", effort: " xhigh " }, saved: { providerId: "openai", model: "gpt-6.1-sol", effort: "xhigh" }, mode: "openai/gpt-6.1-sol", effort: "xhigh" },
+		{ profile: { provider: "anthropic", model: "claude-opus-5-5" }, saved: { providerId: "anthropic", model: "claude-opus-5-5" }, mode: "anthropic/claude-opus-5-5", effort: null },
+		{ profile: { providerId: "ignored", model: "openai/gpt-6.1-sol", effort: " " }, saved: { providerId: "ignored", model: "openai/gpt-6.1-sol" }, mode: "openai/gpt-6.1-sol", effort: null },
+		{ profile: { providerId: " ", provider: "openai", model: "gpt-6.1-sol" }, saved: { providerId: "openai", model: "gpt-6.1-sol" }, mode: "openai/gpt-6.1-sol", effort: null },
+	])("forwards the coding profile a start named to the orb: $profile", async ({ profile, saved, mode, effort }) => {
 		const orb = new FakeOrbClient();
 		const start = vi.spyOn(orb, "start");
 		const id = await amp({ profile });
-		expect((await s.store.get(id))!.profile).toEqual(profile);
+		expect((await s.store.get(id))!.profile).toEqual(saved);
 		expect(await s.worker({ orbs: () => orb }).step(id)).toBe("done");
 		expect(start).toHaveBeenCalledWith(expect.objectContaining({ mode, effort, idempotencyKey: expect.stringContaining(id) }));
+	});
+
+	it.each([
+		{ profile: { model: "custom-agent" }, mode: "custom-agent", effort: null },
+		{ profile: { providerId: "openai", model: " " }, mode: null, effort: null },
+		{ profile: null, mode: null, effort: null },
+	])("still starts a thread saved before every start named a model, from the profile it has: $profile", async ({ profile, mode, effort }) => {
+		const orb = new FakeOrbClient();
+		const start = vi.spyOn(orb, "start");
+		const { thread } = await s.store.start({ ownerId: "ada", operationId: `legacy-amp-${++n}`, harness: "amp", task: "Fix the login bug", repo: "https://github.com/acme/app", createdBy: "ada", profile });
+		expect(await s.worker({ orbs: () => orb }).step(thread.threadId)).toBe("done");
+		expect(start).toHaveBeenCalledWith(expect.objectContaining({ mode, effort }));
+	});
+
+	it("refuses a start that names no model, or half of one, and starts nothing", async () => {
+		const orb = new FakeOrbClient();
+		const start = vi.spyOn(orb, "start");
+		for (const profile of [undefined, null, {}, { model: "gpt-6.1-sol" }, { providerId: "openai" }, { providerId: "openai", model: " " }, "openai/gpt-6.1-sol", []]) {
+			await expect(s.forge.start(ada, startReq(`amp-bare-${++n}`, { harness: "amp", profile: profile as never })), JSON.stringify(profile)).rejects.toMatchObject({ code: "invalid", status: 400 });
+		}
+		expect(start).not.toHaveBeenCalled();
 	});
 
 	it("records the intent, starts through the idempotency key and persists the handle before anything else", async () => {

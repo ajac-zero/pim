@@ -15,7 +15,7 @@ import { applyChanges } from "~/lib/pim-view";
 /*
  * Coding threads, as the API in docs/coding-api.md gives them: the types,
  * a client for its routes, and how the thread's page reads its live stream
- * and its diff. Pure apart from the client, so it is tested without Pim.
+ * Pure apart from the client, so it is tested without Pim.
  */
 
 export type CodingThreadState =
@@ -270,36 +270,13 @@ export type StartCodingThread = {
   repo: string;
   ref?: string;
   task: string;
-  profile?: AgentProfile;
+  /** The model it runs on: always named, since no thread starts on whatever a harness or the deployment would pick. */
+  profile: AgentProfile;
   harness?: CodingHarness;
   chat?: string;
   budgetUsd?: number;
   parent?: string;
   operationId?: string;
-};
-
-export type CodingDiff = {
-  since: string | null;
-  head: string | null;
-  diff: string;
-  truncated: boolean;
-};
-
-export type CodingTestRun = {
-  seq: number;
-  command: string;
-  exitCode: number | null;
-  timedOut: boolean;
-  startedAt: number;
-  durationMs: number;
-  summary: {
-    format: string;
-    passed: number;
-    failed: number;
-    skipped: number;
-    total: number;
-  } | null;
-  output: string;
 };
 
 export type CodingPushRequested = {
@@ -407,8 +384,6 @@ export type CodingApi = {
   start: (input: StartCodingThread) => Promise<CodingThreadView>;
   thread: (id: string) => Promise<CodingThreadView>;
   transcript: (id: string) => Promise<{ messages: TranscriptMessage[] }>;
-  diff: (id: string) => Promise<CodingDiff>;
-  tests: (id: string) => Promise<{ runs: CodingTestRun[] }>;
   steer: (
     id: string,
     body: { text: string; interrupt?: boolean; operationId?: string },
@@ -463,8 +438,6 @@ export const codingApi: CodingApi = {
   start: (input) => call("/coding/threads", post(input)),
   thread: (id) => call(path(id)),
   transcript: (id) => call(path(id, "/transcript")),
-  diff: (id) => call(path(id, "/diff")),
-  tests: (id) => call(path(id, "/tests")),
   steer: (id, body) => call(path(id, "/steer"), post(body)),
   abort: (id) => call(path(id, "/abort"), post()),
   continue: (id, body) => call(path(id, "/continue"), post(body)),
@@ -707,6 +680,10 @@ export type StartForm = {
   budget: string;
   /** The coding agent that runs it; Pi when absent. */
   harness?: CodingHarness;
+  /** The model's provider, set along with `model` by choosing one of the space's models (Pi). */
+  modelProvider?: string;
+  /** The model it runs on, which has to be chosen or typed: Pi's is one of the space's models, another harness's is its CLI's model (`default` for the CLI's own), and Amp's is `provider/model`. */
+  model?: string;
 };
 
 /** The harnesses a thread can be started on. */
@@ -723,6 +700,34 @@ export type StartProblems = Partial<Record<keyof StartForm, TranslationKey>>;
 const REPO_URL = /^https:\/\/[a-z0-9.-]+(:\d+)?\/[\w.-]+\/[\w.-]+\/?$/;
 export const MAX_TASK = 2000;
 
+/** The vendor each CLI harness's profile names as its provider (docs/coding-api.md). */
+const CLI_PROVIDERS: Partial<Record<CodingHarness, string>> = {
+  "claude-code": "claude-code",
+  codex: "codex",
+  "mistral-vibe": "mistral-vibe",
+};
+
+/**
+ * The model the form names, as the API takes it, or null while none is named: a Pi thread's is the model
+ * chosen from the space's, a CLI's is the model typed for it, and an Amp thread's is typed as `provider/model`.
+ */
+export function startProfile(form: StartForm): AgentProfile | null {
+  const model = (form.model ?? "").trim();
+  if (!model) return null;
+  const harness = form.harness ?? "pi";
+  if (harness === "pi") {
+    const provider = (form.modelProvider ?? "").trim();
+    return provider ? { providerId: provider, model } : null;
+  }
+  if (harness === "amp") {
+    const slash = model.indexOf("/");
+    const providerId = model.slice(0, slash).trim();
+    const name = model.slice(slash + 1).trim();
+    return slash > 0 && name ? { providerId, model: name } : null;
+  }
+  return { providerId: CLI_PROVIDERS[harness] ?? harness, model };
+}
+
 /** What's wrong with the start form, by field; empty when it can be sent. */
 export function startProblems(form: StartForm): StartProblems {
   const problems: StartProblems = {};
@@ -734,6 +739,12 @@ export function startProblems(form: StartForm): StartProblems {
   else if (task.length > MAX_TASK) problems.task = "codingTaskTooLong";
   const budget = form.budget.trim();
   if (budget && !(Number(budget) > 0)) problems.budget = "codingBudgetInvalid";
+  if (!startProfile(form)) {
+    problems.model =
+      form.harness === "amp" && (form.model ?? "").trim()
+        ? "codingAmpModelInvalid"
+        : "codingModelMissing";
+  }
   return problems;
 }
 
@@ -744,9 +755,13 @@ export function startInput(
 ): StartCodingThread {
   const ref = form.ref.trim();
   const budget = form.budget.trim();
+  const profile = startProfile(form);
+  // A form without a model can't be sent: the person is asked for one first.
+  if (!profile) throw new Error("A coding thread needs a model");
   return {
     repo: form.repo.trim().replace(/\/$/, ""),
     task: form.task.trim(),
+    profile,
     ...(ref ? { ref } : {}),
     ...(budget ? { budgetUsd: Number(budget) } : {}),
     ...(form.harness && form.harness !== "pi" ? { harness: form.harness } : {}),
@@ -1012,6 +1027,13 @@ export type TranscriptRow =
     }
   | {
       key: string;
+      kind: "thinking";
+      /** What the agent reasoned before it answered or acted. */
+      text: string;
+      writing: boolean;
+    }
+  | {
+      key: string;
       kind: "tool";
       name: string;
       args: unknown;
@@ -1026,7 +1048,8 @@ const textOf = (parts: readonly MessagePart[]) =>
 /**
  * The rows to show: the person's first message is the task and later ones
  * are steers; each tool call carries its result, so results aren't rows of
- * their own; thinking isn't shown.
+ * their own; what the agent reasoned is a row of its own, before what it said
+ * or did next.
  */
 export function transcriptRows(
   messages: readonly TranscriptMessage[],
@@ -1066,7 +1089,14 @@ export function transcriptRows(
     }
     message.parts.forEach((part, index) => {
       const key = `${message.id}:${index}`;
-      if (part.type === "text" && part.text.trim()) {
+      if (part.type === "thinking" && part.text.trim()) {
+        rows.push({
+          key,
+          kind: "thinking",
+          text: part.text.trim(),
+          writing: live,
+        });
+      } else if (part.type === "text" && part.text.trim()) {
         const { text, replies } = splitSuggestedReplies(part.text, live);
         // A message of nothing but suggestions keeps its row, with no text, to say they end the conversation.
         rows.push({ key, kind: "text", text, writing: live, replies });
@@ -1108,51 +1138,6 @@ export function resultText(result: ToolResult): string {
     .join("\n");
 }
 
-/* The diff. */
-
-export type DiffFile = {
-  path: string;
-  added: number;
-  removed: number;
-  /** Its lines from the `diff --git` header on. */
-  lines: string[];
-};
-
-/** A unified diff by file, with how many lines each adds and removes. */
-export function parseDiff(diff: string): DiffFile[] {
-  const files: DiffFile[] = [];
-  let current: DiffFile | null = null;
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("diff --git ")) {
-      const header = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
-      current = {
-        path: header?.[2] ?? line.slice("diff --git ".length),
-        added: 0,
-        removed: 0,
-        lines: [line],
-      };
-      files.push(current);
-      continue;
-    }
-    if (!current) continue;
-    current.lines.push(line);
-    if (line.startsWith("+++ ") || line.startsWith("--- ")) {
-      const named = line.slice(4);
-      if (line.startsWith("+++ ") && named.startsWith("b/")) {
-        current.path = named.slice(2);
-      }
-      continue;
-    }
-    if (line.startsWith("+")) current.added++;
-    else if (line.startsWith("-")) current.removed++;
-  }
-  // A diff cut short ends in a partial line; the trailing empty one is the final newline.
-  for (const file of files) {
-    if (file.lines.at(-1) === "") file.lines.pop();
-  }
-  return files;
-}
-
 /* Queries. Each takes the client, so tests can give the pages a fake. */
 
 export const codingThreadsQuery = (api: CodingApi) =>
@@ -1172,18 +1157,6 @@ export const codingTranscriptQuery = (api: CodingApi, id: string) =>
   queryOptions({
     queryKey: ["coding", "transcript", id],
     queryFn: () => api.transcript(id).then((body) => body.messages),
-  });
-
-export const codingDiffQuery = (api: CodingApi, id: string) =>
-  queryOptions({
-    queryKey: ["coding", "diff", id],
-    queryFn: () => api.diff(id),
-  });
-
-export const codingTestsQuery = (api: CodingApi, id: string) =>
-  queryOptions({
-    queryKey: ["coding", "tests", id],
-    queryFn: () => api.tests(id).then((body) => body.runs),
   });
 
 /* Suggested replies: what an agent offers the person to say next. */

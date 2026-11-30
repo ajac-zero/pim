@@ -56,6 +56,16 @@ describe("vendor CLI turns through a workspace", () => {
 		expect(msgs.map((e) => e.role)).toEqual(expect.arrayContaining(["user", "assistant", "tool"]));
 		expect(msgs.some((e) => String(e.data.text).includes("Fixed `greet`"))).toBe(true);
 		expect((await s.forge.tests(ada, threadId)).length).toBeGreaterThan(0);
+		// The CLI prints one message for each block of a response, all with the response's id: its reasoning, its words and its call are each recorded, none dropped as a replay of the first.
+		const assistant = msgs.filter((e) => e.role === "assistant");
+		expect(assistant.map((e) => [e.data.thinking ?? null, e.data.text, (e.data.toolCalls ?? []).map((c: { name: string }) => c.name)]).slice(0, 4)).toEqual([
+			["The greeting test fails; run it first.", "", []],
+			[null, "I'll run the tests first.", []],
+			[null, "", ["Bash"]],
+			[null, "", ["Edit"]],
+		]);
+		expect(new Set(assistant.map((e) => e.source_cursor)).size).toBe(assistant.length);
+		expect((await s.forge.transcriptMessages(ada, threadId)).filter((m) => m.parts.some((p) => p.type === "thinking")).map((m) => m.parts)).toEqual([[{ type: "thinking", text: "The greeting test fails; run it first." }]]);
 		const sess = (await s.pool.query("select * from pim_forge.forge_harness_sessions where thread_id = $1", [threadId])).rows[0];
 		expect(sess).toMatchObject({ session_id: CLAUDE_SESSION, harness: "claude-code" });
 		expect(Number(sess.cost_usd)).toBeCloseTo(0.0841);
@@ -70,6 +80,15 @@ describe("vendor CLI turns through a workspace", () => {
 		// The wake carries the contract's envelope once per turn.
 		const wakes = await s.pool.query("select dedupe_key from pim_forge.forge_outbox where topic = 'wake' and thread_id = $1 order by id", [threadId]);
 		expect(wakes.rows.map((r) => r.dedupe_key)).toEqual([`coding:${threadId}:cli-real`, `coding:${threadId}:cli-real-2`]);
+	});
+
+	it("asks the CLI for the model the thread was started on, and for its own when the profile says default", async () => {
+		const { threadId } = await s.forge.start(ada, startReq("cli-model", { harness: "claude-code", profile: { providerId: "claude-code", model: "opus" } }));
+		await worker().step(threadId);
+		expect(argv.at(-1)).toEqual(expect.arrayContaining(["--model", "opus"]));
+		const own = await s.forge.start(ada, startReq("cli-model-default", { harness: "claude-code" }));
+		await worker().step(own.threadId);
+		expect(argv.at(-1)).not.toContain("--model");
 	});
 
 	it("a login another of the person's threads is using makes this one wait, with its input kept", async () => {

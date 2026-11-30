@@ -14,6 +14,7 @@ import { ForgeScheduler } from "./scheduler";
 import { ForgeStore, type OutboxTopic, ownBranch, type ThreadRow } from "./store";
 import { type Credentials } from "./tokens";
 import { threadRef } from "./identity";
+import { codingProfile } from "./profile";
 import { refuseFollowedBranch, refuseOrbBranch } from "./orb-branch";
 import { StallSupervisor } from "./stall";
 import { eventMessages } from "./event-messages";
@@ -50,7 +51,7 @@ export type ForgeConfig = {
 /** A thread as a person or an agent reads it: the row without what signs its credentials or says who steps it. */
 export type ThreadView = Omit<ThreadRow, "gatewayNonce" | "leaseHolder"> & { capabilities: ReturnType<typeof capabilitiesOf> };
 
-export type StartRequest = { operationId: string; harness?: Harness; task: string; repo: string; ref?: string; chatId?: string; budgetUsd?: number | null; pool?: string; /** Pins to this sandbox provider's first usable pool instead of naming one. */ provider?: string; profile?: object; /** A thread of the same person that this one continues from. */ parent?: string };
+export type StartRequest = { operationId: string; harness?: Harness; task: string; repo: string; ref?: string; chatId?: string; budgetUsd?: number | null; pool?: string; /** Pins to this sandbox provider's first usable pool instead of naming one. */ provider?: string; /** The model it runs on; required, as { providerId, model } (`provider` is accepted for `providerId`). */ profile?: object; /** A thread of the same person that this one continues from. */ parent?: string };
 export type ThreadDiff = { source: "workspace" | "orb"; diff: string; unpushedOrb: boolean; since: string | null; head: string | null; truncated: boolean };
 export type Gated<T> = ({ status: "done" } & T) | { status: "approval_required"; approvalId: string };
 
@@ -172,10 +173,12 @@ export class Forge {
 		if (harness !== "amp" && !req.pool && req.provider && !pool) throw new ForgeError("invalid", `No usable sandbox pool of provider ${req.provider}`);
 		// Permission first (a person without a grant learns that, not what the deployment lacks), then whether the deployment can run it at all.
 		await this.c.authz.check(actor, "coding:start", { repo: req.repo, pool: harness === "amp" ? null : (pool ?? null) });
+		// The model is always named: a thread never starts on whatever its harness or the deployment would pick.
+		const profile = codingProfile(req.profile);
 		await assertCapability(this.c.db, harness, this.c.ampConfigured, pool);
 		await tx(this.c.db, (q) => this.c.scheduler.checkQuota(q, actor.ownerId, actor.tenantId ?? null, { startingWorkspaceThread: false }));
 		const parent = req.parent ? (await this.own(actor, req.parent)).threadId : null;
-		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: req.repo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile: req.profile, limits: parent ? { parent } : null });
+		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: req.repo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile, limits: parent ? { parent } : null });
 		if (created) {
 			await this.c.store.locked(thread.threadId, async (q) => {
 				if (pool) await this.c.store.patch(q, thread.threadId, { placement: { pool } });
@@ -393,7 +396,7 @@ export class Forge {
 			if (!got.length) break;
 			for (const m of got) {
 				const parts = m.parts ?? [{ type: "text" as const, text: m.text }];
-				messages.push({ id: m.id, role: m.role, timestamp: m.at, parts: parts.flatMap((p): TranscriptMessage["parts"][number][] => (p.type === "text" ? [{ type: "text", text: p.text }] : p.type === "toolCall" ? [{ type: "tool-call", id: p.id, name: p.name, arguments: p.arguments as never }] : [])) });
+				messages.push({ id: m.id, role: m.role, timestamp: m.at, parts: parts.flatMap((p): TranscriptMessage["parts"][number][] => (p.type === "text" ? [{ type: "text", text: p.text }] : p.type === "thinking" ? [{ type: "thinking", text: p.text }] : p.type === "toolCall" ? [{ type: "tool-call", id: p.id, name: p.name, arguments: p.arguments as never }] : [])) });
 				for (const p of parts) if (p.type === "toolResult") messages.push({ id: `${m.id}:${p.id}`, role: "tool", timestamp: m.at, parts: [{ type: "tool-result", id: p.id, name: p.name, content: [{ type: "text", text: p.text }], error: p.isError }] });
 			}
 			after = got.at(-1)!.id;

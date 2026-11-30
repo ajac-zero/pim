@@ -12,6 +12,7 @@ import type { TurnPort, TurnRequest, TurnResult } from "./ports";
 import { type ForgeStore, type ThreadRow } from "./store";
 import { environmentBrief } from "@pim/coding/repo-environment";
 import { NO_ENVIRONMENT, type CodingEnvironment } from "@pim/coding/environment-cache";
+import { thinkingLevelOf } from "./profile";
 import { rootOperation } from "./worker";
 
 export const PI_CODING_PROMPT = "You are a coding agent working in a sandboxed checkout of the repository. Make the change the task asks for, run its tests, and commit your work on the branch you are on. When the work is ready and the tests pass, push that branch with `git push origin HEAD:refs/heads/<branch>` from bash (fast-forward only: never force; never push or merge main or the default branch, the broker refuses it), then open the pull request with `node /workspace/.config/pim/git/helper.mjs pull-request --title \"<title>\" --body \"<what changed and how you checked it>\"`. The coordinating assistant may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.";
@@ -39,7 +40,7 @@ export type PiPortDeps = {
 	compute: ComputeProvider;
 	/** The models this thread may use (the person's providers, the deployment's default); the port asks once per turn. */
 	models: (thread: ThreadRow) => Promise<Models>;
-	/** What a thread that names no model runs on when the person chose none and nothing below is theirs to use: the deployment's coding default (`PIM_CODING_DEFAULT_MODEL`, then `PIM_DEFAULT_MODEL`). */
+	/** What a thread saved before every start named a model runs on when the person chose none and nothing below is theirs to use: the deployment's coding default (`PIM_CODING_DEFAULT_MODEL`, then `PIM_DEFAULT_MODEL`). */
 	defaultModel: { provider: string; modelId: string };
 	/** The models the person chose for their agents (Settings, Models), best first, tried before the deployment's. */
 	preferred?: (thread: ThreadRow) => Promise<{ provider: string; modelId: string }[]>;
@@ -49,6 +50,14 @@ export type PiPortDeps = {
 
 const costOf = (usage: { models: Record<string, any> }) => Object.values(usage.models).reduce((sum: number, u: any) => sum + Number(u?.cost?.total ?? 0), 0);
 const textOf = (content: readonly any[] | undefined) => (content ?? []).flatMap((c) => (c?.type === "text" ? [c.text as string] : [])).join("\n");
+/** What the model reasoned before it answered: its thinking blocks, in order, apart from its words. A block a provider redacted holds none to show. */
+export const thinkingOf = (content: readonly any[] | undefined) =>
+	(content ?? [])
+		.flatMap((c) => (c?.type === "thinking" && !c.redacted && typeof c.thinking === "string" && c.thinking.trim() ? [c.thinking.trim()] : []))
+		.join("\n\n");
+
+/** How hard a thread reasons when its profile says nothing: a little, as every chat does (pi-durable's own default is not to think at all, which leaves a thread with no reasoning to show). */
+export const DEFAULT_THINKING = "low";
 
 /** What the thread's record says of its environment, for the agent to be told (what is installed, what failed, the checks to run). */
 const environmentOf = (t: ThreadRow): CodingEnvironment => {
@@ -110,15 +119,14 @@ export class PiTurnPort implements TurnPort {
 		const models = await this.d.models(thread);
 		const harness = await Harness.open(storage, { models, registry }, BACKGROUND_CONTEXT);
 		try {
-			// The model the thread asked for, as the person's catalog has it; a thread that asked for none runs on the model the person chose in Settings, else the deployment's default, and where neither is theirs to use, on the best model the person can run.
+			// The model the thread asked for, as the person's catalog has it; a thread saved without one runs on the model the person chose in Settings, else the deployment's default, and where neither is theirs to use, on the best model the person can run.
 			const asked = thread.profile?.providerId ? { provider: String(thread.profile.providerId).replace(/^own:/, ""), modelId: thread.profile.model as string } : null;
 			const available = asked ? [] : await models.getAvailable().catch(() => []);
 			const chosen = asked ? [] : ((await this.d.preferred?.(thread).catch(() => [])) ?? []);
 			const picked = asked ? null : chooseModel([...chosen, this.d.defaultModel], available);
 			const model = asked ?? (picked ? { provider: picked.provider, modelId: picked.modelId } : this.d.defaultModel);
 			await store.patch(store.db, thread.threadId, { resolved_profile: { provider: model.provider, model: model.modelId, source: asked ? "explicit" : "default" } }).catch(() => {});
-			const thinking = thread.profile?.thinking;
-			const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model, ...(["minimal", "low", "medium", "high", "xhigh"].includes(thinking) ? { thinkingLevel: thinking } : {}) } });
+			const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model, thinkingLevel: thinkingLevelOf(thread.profile) ?? DEFAULT_THINKING } });
 			harness.resume();
 			const before = costOf(await harness.usage(BACKGROUND_CONTEXT));
 			// The request id is the turn's root operation: a resumed turn finds the submission the dead worker made instead of submitting twice. A retry after a failure is a new submission.
@@ -132,7 +140,8 @@ export class PiTurnPort implements TurnPort {
 					const m = (e.model?.[0] ?? null) as any;
 					if (AssistantEntry.is(e) && m) {
 						const calls = (m.content as any[]).filter((c) => c.type === "toolCall").map((c) => ({ id: c.id, name: c.name, arguments: c.arguments }));
-						await turn.emit({ kind: "message", role: "assistant", sourceCursor: `pi:${e.id}`, data: { text: textOf(m.content), operationId: turn.operationId, ...(calls.length ? { toolCalls: calls } : {}) } });
+						const thought = thinkingOf(m.content);
+						await turn.emit({ kind: "message", role: "assistant", sourceCursor: `pi:${e.id}`, data: { text: textOf(m.content), ...(thought ? { thinking: thought } : {}), operationId: turn.operationId, ...(calls.length ? { toolCalls: calls } : {}) } });
 					} else if (ToolResultEntry.is(e) && m) {
 						await turn.emit({ kind: "message", role: "tool", sourceCursor: `pi:${e.id}`, data: { toolCallId: m.toolCallId, name: m.toolName, text: textOf(m.content), isError: !!m.isError, operationId: turn.operationId } });
 					}

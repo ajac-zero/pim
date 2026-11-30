@@ -1,7 +1,7 @@
 import { HARNESS_API_KEYS, HARNESS_DISCLOSURES } from "@pim/shared/harnesses";
+import { reasoningHeadings } from "@pim/shared/transcript";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { Tabs } from "radix-ui";
 import {
   createContext,
   type ReactNode,
@@ -25,6 +25,7 @@ import {
   stepView,
   UserMessage,
 } from "~/components/chat/items";
+import { Markdown } from "~/components/chat/markdown";
 import {
   EnvironmentFailedBanner,
   EnvironmentSection,
@@ -40,6 +41,7 @@ import {
   DollarSign,
   ExternalLink,
   GitFork,
+  Lightbulb,
   ListChecks,
   Loader2,
   Play,
@@ -65,16 +67,13 @@ import {
   type CodingHarness,
   type CodingPushRequested,
   type CodingStreamMessage,
-  type CodingTestRun,
   type CodingThreadState,
   type CodingThreadSummary,
   type CodingThreadView,
   type ConnectableHarness,
   codingApi,
-  codingDiffQuery,
   codingErrorCode,
   codingStateBadge,
-  codingTestsQuery,
   codingThreadQuery,
   codingThreadsQuery,
   codingTranscriptQuery,
@@ -87,7 +86,6 @@ import {
   isGiteaRepo,
   MAX_TASK,
   mergeMessages,
-  parseDiff,
   queueReasonKey,
   reduceLive,
   repoName,
@@ -107,7 +105,7 @@ import {
 } from "~/lib/coding";
 import { ApiError, pim, SignInRequired } from "~/lib/pim-api";
 import { textOf } from "~/lib/pim-client";
-import { accountQuery, approvalsQuery } from "~/lib/queries";
+import { accountQuery, approvalsQuery, modelQuery } from "~/lib/queries";
 import { cn } from "~/lib/utils";
 
 /*
@@ -370,6 +368,8 @@ const EMPTY_FORM: StartForm = {
   task: "",
   budget: "",
   harness: "pi",
+  modelProvider: "",
+  model: "",
 };
 
 /** Starts a thread on a repository: where, what to do, and at most how much to spend. */
@@ -481,7 +481,23 @@ export function StartThreadForm() {
       </Field>
       <HarnessChooser
         value={form.harness ?? "pi"}
-        onChange={(harness) => setForm((current) => ({ ...current, harness }))}
+        // The model means something else for each harness, so the one chosen for another is let go.
+        onChange={(harness) =>
+          setForm((current) => ({
+            ...current,
+            harness,
+            modelProvider: "",
+            model: "",
+          }))
+        }
+      />
+      <ModelField
+        harness={form.harness ?? "pi"}
+        form={form}
+        problem={problems.model}
+        onChange={(model, modelProvider = "") =>
+          setForm((current) => ({ ...current, model, modelProvider }))
+        }
       />
       {form.harness && form.harness !== "pi" && (
         <HarnessConnectPanel key={form.harness} harness={form.harness} />
@@ -497,6 +513,97 @@ export function StartThreadForm() {
         </Button>
       </div>
     </form>
+  );
+}
+
+/** The one-line way each non-Pi harness's model is named: what the CLI is asked for, or `provider/model` for Amp. */
+const MODEL_TEXT: Record<
+  Exclude<CodingHarness, "pi">,
+  { placeholder: string; hint: TranslationKey }
+> = {
+  "claude-code": { placeholder: "sonnet", hint: "codingModelCliHint" },
+  codex: { placeholder: "gpt-5-codex", hint: "codingModelCliHint" },
+  "mistral-vibe": {
+    placeholder: "mistral-medium-3.5",
+    hint: "codingModelVibeHint",
+  },
+  amp: { placeholder: "openai/gpt-6.1-sol", hint: "codingModelAmpHint" },
+};
+
+/**
+ * The model the thread runs on, which has to be named before it starts: for Pi, one of the space's own models (nothing is
+ * chosen until the person chooses); for another harness, the model its CLI is asked for, typed.
+ */
+function ModelField({
+  harness,
+  form,
+  problem,
+  onChange,
+}: {
+  harness: CodingHarness;
+  form: StartForm;
+  problem?: TranslationKey;
+  onChange: (model: string, provider?: string) => void;
+}) {
+  const { t } = useI18n();
+  const settings = useQuery({ ...modelQuery(), enabled: harness === "pi" });
+  if (harness !== "pi") {
+    const text = MODEL_TEXT[harness];
+    return (
+      <Field label={t("codingModel")} hint={t(text.hint)} problem={problem}>
+        {(props) => (
+          <Input
+            {...props}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder={text.placeholder}
+            value={form.model ?? ""}
+            onChange={(event) => onChange(event.target.value)}
+          />
+        )}
+      </Field>
+    );
+  }
+  const choices = settings.data?.choices ?? [];
+  // A model is told apart by its provider and its id together, which two providers may share.
+  const keyOf = (model: { provider: string; id: string }) =>
+    JSON.stringify([model.provider, model.id]);
+  const chosen = form.model
+    ? keyOf({ provider: form.modelProvider ?? "", id: form.model })
+    : "";
+  return (
+    <Field
+      label={t("codingModel")}
+      hint={
+        settings.isError ? problemText(settings.error) : t("codingModelPiHint")
+      }
+      problem={problem}
+    >
+      {(props) => (
+        <select
+          {...props}
+          className={FIELD_CLASS}
+          disabled={settings.isPending}
+          value={chosen}
+          onChange={(event) => {
+            const picked = choices.find(
+              (model) => keyOf(model) === event.target.value,
+            );
+            if (picked) onChange(picked.id, picked.provider);
+            else onChange("");
+          }}
+        >
+          <option value="" disabled>
+            {settings.isPending ? t("loading") : t("codingModelChoose")}
+          </option>
+          {choices.map((model) => (
+            <option key={keyOf(model)} value={keyOf(model)}>
+              {model.name}
+            </option>
+          ))}
+        </select>
+      )}
+    </Field>
   );
 }
 
@@ -1157,7 +1264,7 @@ function isAmpOrb(thread: { provider: string }): boolean {
   return thread.provider === "amp-http" || thread.provider === "amp-orbs";
 }
 
-/** One thread: what it works on and how far, its conversation live, its diff and tests, and what can be done with it now. */
+/** One thread: what it works on and how far, its conversation live, and what can be done with it now. */
 export function CodingThreadPage({ id }: { id: string }) {
   const { t } = useI18n();
   const api = useCodingApi();
@@ -1206,91 +1313,38 @@ function useMarkSeen(id: string, updatedAt: number | undefined) {
 }
 
 function ThreadView({ thread }: { thread: CodingThreadView }) {
-  const { t } = useI18n();
-  const [tab, setTab] = useState("conversation");
-  // Above the panels: what the thread works on, why it waits, its environment and what can be done with it.
+  // Above the conversation: what the thread works on, why it waits, its environment and what can be done with it.
   const controls = useThreadControls(thread);
   const { steer, fill, setFill } = useSteer(thread);
-  const top = (
-    <>
-      <ThreadSummary thread={thread} />
-      <RunActivity activity={thread.activity} />
-      <StateNotice thread={thread} />
-      <EnvironmentFailedBanner thread={thread} />
-      <EnvironmentSection thread={thread} />
-      <ThreadActions thread={thread} controls={controls} />
-    </>
-  );
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <Tabs.Root
-        value={tab}
-        onValueChange={setTab}
-        className="flex min-h-0 flex-1 flex-col"
-      >
-        <ChatHeader
-          title={<ThreadTitle thread={thread} />}
-          actions={
-            <>
-              <Tabs.List
-                aria-label={t("codingPanels")}
-                className="flex shrink-0 gap-1"
-              >
-                {(
-                  [
-                    ["conversation", "codingConversation"],
-                    ["changes", "codingChanges"],
-                    ["tests", "codingTests"],
-                  ] as const
-                ).map(([value, label]) => (
-                  <Tabs.Trigger
-                    key={value}
-                    value={value}
-                    className="rounded-full px-2.5 py-1.5 text-[15px] text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-[state=active]:bg-muted data-[state=active]:text-foreground md:px-3"
-                  >
-                    {t(label)}
-                  </Tabs.Trigger>
-                ))}
-              </Tabs.List>
-              <ThreadControls thread={thread} controls={controls} />
-            </>
-          }
-        />
-        {tab === "conversation" ? (
-          <Conversation className="scrollbar-thin" initial="instant">
-            <ConversationContent
-              scrollClassName="overflow-auto"
-              className={cn(FRAME, "min-h-full gap-3 pt-2 pb-4")}
-            >
-              {top}
-              <Tabs.Content value="conversation" className="outline-none">
-                <Transcript
-                  thread={thread}
-                  onSuggestion={(text, edit) =>
-                    edit
-                      ? setFill({ text, id: Date.now() })
-                      : !steer.isPending && steer.mutate(text)
-                  }
-                />
-              </Tabs.Content>
-            </ConversationContent>
-            <ConversationScrollButton />
-          </Conversation>
-        ) : (
-          <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin">
-            <div className={cn(FRAME, "flex flex-col gap-3 pt-2 pb-8")}>
-              {top}
-              <Tabs.Content value="changes" className="outline-none">
-                <DiffPanel id={thread.id} />
-              </Tabs.Content>
-              <Tabs.Content value="tests" className="outline-none">
-                <TestsPanel id={thread.id} />
-              </Tabs.Content>
-            </div>
-          </div>
-        )}
-      </Tabs.Root>
-      {/* The message box sits under every panel, as a chat's does. */}
+      <ChatHeader
+        title={<ThreadTitle thread={thread} />}
+        actions={<ThreadControls thread={thread} controls={controls} />}
+      />
+      <Conversation className="scrollbar-thin" initial="instant">
+        <ConversationContent
+          scrollClassName="overflow-auto"
+          className={cn(FRAME, "min-h-full gap-3 pt-2 pb-4")}
+        >
+          <ThreadSummary thread={thread} />
+          <RunActivity activity={thread.activity} />
+          <StateNotice thread={thread} />
+          <EnvironmentFailedBanner thread={thread} />
+          <EnvironmentSection thread={thread} />
+          <ThreadActions thread={thread} controls={controls} />
+          <Transcript
+            thread={thread}
+            onSuggestion={(text, edit) =>
+              edit
+                ? setFill({ text, id: Date.now() })
+                : !steer.isPending && steer.mutate(text)
+            }
+          />
+        </ConversationContent>
+        <ConversationScrollButton />
+      </Conversation>
+      {/* The message box sits under the conversation, as a chat's does. */}
       <div className="shrink-0 bg-background pb-2">
         <div className={cn("mx-auto w-full max-w-4xl px-4")}>
           <SteerForm
@@ -1949,11 +2003,6 @@ function useLiveTranscript(
       if (event.type === "run_end") {
         invalidate("thread");
         invalidate("transcript");
-        invalidate("diff");
-        invalidate("tests");
-      }
-      if (event.type === "tool_execution_end" && event.toolName === "test") {
-        invalidate("tests");
       }
     }
   };
@@ -2155,9 +2204,45 @@ function Row({ row }: { row: TranscriptRow }) {
           {row.text}
         </p>
       );
+    case "thinking":
+      return <ThinkingRow row={row} />;
     case "tool":
       return <ToolRow row={row} />;
   }
+}
+
+/**
+ * What the agent reasoned, as a step of the chat's step list with the lightbulb a reasoning step has there: one line
+ * that opens to the reasoning in full, in the muted type of the steps around it. While the agent is still
+ * thinking it says so.
+ */
+function ThinkingRow({
+  row,
+}: {
+  row: Extract<TranscriptRow, { kind: "thinking" }>;
+}) {
+  const { t } = useI18n();
+  // A model that summarizes its reasoning under headings has the first for its line.
+  const heading = reasoningHeadings(row.text)[0];
+  return (
+    <StepList live>
+      <StepRow icon={<Lightbulb className="mt-[3px] size-3.5 shrink-0" />}>
+        <details className="group min-w-0 flex-1">
+          <summary className="flex cursor-pointer list-none items-start gap-2 rounded-sm outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              {row.writing
+                ? t("codingThinking")
+                : (heading ?? t("codingThought"))}
+            </span>
+            <ChevronRight className="mt-[3px] size-3.5 shrink-0 transition-transform group-open:rotate-90" />
+          </summary>
+          <div className="mt-1.5 min-w-0 text-[13px] leading-5">
+            <Markdown text={row.text} untrusted streaming={row.writing} />
+          </div>
+        </details>
+      </StepRow>
+    </StepList>
+  );
 }
 
 /** A tool call and its result as a step of the chat's step list, which opens to its input and output. Tests show how they went on the step. */
@@ -2292,190 +2377,5 @@ function SteerForm({
       }
       autoFocus
     />
-  );
-}
-
-/* The diff and the tests. */
-
-function DiffPanel({ id }: { id: string }) {
-  const { t } = useI18n();
-  const api = useCodingApi();
-  const diff = useQuery(codingDiffQuery(api, id));
-  const files = useMemo(
-    () => (diff.data ? parseDiff(diff.data.diff) : []),
-    [diff.data],
-  );
-  if (diff.isPending) {
-    return (
-      <p role="status" className="text-muted-foreground text-sm">
-        {t("loading")}
-      </p>
-    );
-  }
-  if (diff.isError) {
-    return (
-      <p role="alert" className="text-destructive text-sm">
-        {problemText(diff.error)}
-      </p>
-    );
-  }
-  if (files.length === 0) {
-    return <EmptyState icon={<Code />} text={t("codingNoChanges")} />;
-  }
-  const added = files.reduce((sum, file) => sum + file.added, 0);
-  const removed = files.reduce((sum, file) => sum + file.removed, 0);
-  return (
-    <div className="flex flex-col gap-4">
-      {diff.data.truncated && (
-        <p role="status" className="rounded-xl bg-muted px-4 py-3 text-sm">
-          {t("codingDiffTruncated")}
-        </p>
-      )}
-      <p className="text-[13px] text-muted-foreground">
-        {t(files.length === 1 ? "codingFilesOne" : "codingFiles", {
-          count: files.length,
-        })}{" "}
-        <span className="text-success">+{added}</span>{" "}
-        <span className="text-destructive">−{removed}</span>
-      </p>
-      <ul aria-label={t("codingChangedFiles")} className="flex flex-col">
-        {files.map((file, index) => (
-          <li key={file.path}>
-            <a
-              href={`#diff-${id}-${index}`}
-              className={cn(
-                "flex items-center gap-3 rounded-xl px-2 py-1.5 font-mono text-[13px] hover:bg-muted",
-                LINK_RING,
-              )}
-            >
-              <span className="min-w-0 flex-1 truncate">{file.path}</span>
-              <span className="shrink-0 text-success">+{file.added}</span>
-              <span className="shrink-0 text-destructive">−{file.removed}</span>
-            </a>
-          </li>
-        ))}
-      </ul>
-      {files.map((file, index) => (
-        <section
-          key={file.path}
-          id={`diff-${id}-${index}`}
-          aria-label={file.path}
-          className="overflow-hidden rounded-xl border"
-        >
-          <h3 className="truncate border-b bg-muted px-3 py-2 font-mono text-[13px]">
-            {file.path}
-          </h3>
-          <pre className="overflow-x-auto py-2 font-mono text-[12px] leading-5">
-            {file.lines.map((line, number) => (
-              <span
-                // Lines repeat; their place is what tells them apart.
-                // biome-ignore lint/suspicious/noArrayIndexKey: a diff's lines are fixed
-                key={number}
-                className={cn(
-                  "block px-3",
-                  line.startsWith("+") &&
-                    !line.startsWith("+++") &&
-                    "bg-success/10 text-success",
-                  line.startsWith("-") &&
-                    !line.startsWith("---") &&
-                    "bg-destructive/10 text-destructive",
-                  line.startsWith("@@") && "text-muted-foreground",
-                )}
-              >
-                {line || " "}
-              </span>
-            ))}
-          </pre>
-        </section>
-      ))}
-    </div>
-  );
-}
-
-function TestsPanel({ id }: { id: string }) {
-  const { t } = useI18n();
-  const api = useCodingApi();
-  const tests = useQuery(codingTestsQuery(api, id));
-  if (tests.isPending) {
-    return (
-      <p role="status" className="text-muted-foreground text-sm">
-        {t("loading")}
-      </p>
-    );
-  }
-  if (tests.isError) {
-    return (
-      <p role="alert" className="text-destructive text-sm">
-        {problemText(tests.error)}
-      </p>
-    );
-  }
-  if (tests.data.length === 0) {
-    return <EmptyState icon={<ListChecks />} text={t("codingNoTests")} />;
-  }
-  return (
-    <ul className="divide-y divide-border">
-      {[...tests.data].reverse().map((run) => (
-        <TestRunRow key={run.seq} run={run} />
-      ))}
-    </ul>
-  );
-}
-
-function TestRunRow({ run }: { run: CodingTestRun }) {
-  const { t, formatNumber } = useI18n();
-  const date = useDate();
-  const passed = run.exitCode === 0 && !run.timedOut;
-  return (
-    <li className="flex flex-col gap-1.5 py-4">
-      <div className="flex items-start gap-2">
-        <code className="min-w-0 flex-1 break-all font-mono text-[13px]">
-          {run.command}
-        </code>
-        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-[13px]">
-          <span
-            aria-hidden
-            className={cn(
-              "size-1.5 rounded-full",
-              passed ? "bg-success" : "bg-destructive",
-            )}
-          />
-          {run.timedOut
-            ? t("codingTestTimedOut")
-            : t(passed ? "codingTestPassed" : "codingTestFailed", {
-                code: run.exitCode ?? "?",
-              })}
-        </span>
-      </div>
-      <p className="text-[13px] text-muted-foreground">
-        {run.summary
-          ? t("codingTestSummary", {
-              passed: run.summary.passed,
-              failed: run.summary.failed,
-              skipped: run.summary.skipped,
-              total: run.summary.total,
-            })
-          : t("codingTestNoSummary")}
-        {" · "}
-        {t("codingTestDuration", {
-          seconds: formatNumber(run.durationMs / 1000, {
-            maximumFractionDigits: 1,
-          }),
-        })}
-        {" · "}
-        {date(run.startedAt)}
-      </p>
-      {run.output && (
-        <details className="group text-[13px]">
-          <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-            <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-            {t("codingTestOutput")}
-          </summary>
-          <pre className="mt-2 max-h-96 overflow-auto rounded-xl bg-muted px-3 py-2 font-mono text-[12px] leading-5 whitespace-pre-wrap break-all">
-            {run.output}
-          </pre>
-        </details>
-      )}
-    </li>
   );
 }

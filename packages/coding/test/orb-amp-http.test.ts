@@ -240,7 +240,9 @@ describe("AmpHttpOrbClient contract", () => {
 		fetcher.mockImplementation(async () => reply("tail-tools"));
 		const all = await client.messages("T-abc-1");
 		expect(all[1]!.text).toBe("Reading.");
+		// What the agent reasoned is kept apart from its words, in the order it came.
 		expect(all[1]!.parts).toEqual([
+			{ type: "thinking", text: "hmm" },
 			{ type: "text", text: "Reading." },
 			{ type: "toolCall", id: "toolu_1", name: "Read", arguments: { path: "a.ts" } },
 			{ type: "toolCall", id: "toolu_2", name: "Bash", arguments: { cmd: "echo hi" } },

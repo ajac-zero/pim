@@ -45,6 +45,8 @@ describe("pi on pi-durable and PostgreSQL", () => {
 		const events = (await s.forge.transcript(ada, threadId)).events;
 		expect(events.map((e) => e.role)).toEqual(["user", "assistant", "tool", "assistant"]);
 		expect(events[1]!.data.toolCalls[0]).toMatchObject({ name: "bash" });
+		// A model that reasoned nothing leaves no reasoning on its message.
+		expect(events[1]!.data).not.toHaveProperty("thinking");
 		expect(events[2]!.data.text).toContain("built ok");
 		expect(await s.forge.transcriptOutput(ada, threadId)).toEqual({ text: "Built it." });
 		// The call was journaled in forge_tool_journal before and after it ran.
@@ -105,7 +107,7 @@ describe("pi on pi-durable and PostgreSQL", () => {
 		models.setProvider({ ...priced.provider, stream: billed(priced.provider.stream), streamSimple: billed(priced.provider.streamSimple) } as never);
 		const pricey = new PiTurnPort({ store: s.store, compute: agent, models: async () => models, defaultModel: { provider: "priced", modelId: "m" }, lookMs: 50 });
 		priced.setResponses([fauxAssistantMessage(fauxToolCall("bash", { command: "sleepy one" }), { stopReason: "toolUse" }), fauxAssistantMessage("never reached")]);
-		const { threadId } = await s.forge.start(ada, startReq("pi-budget", { harness: "pi", budgetUsd: 0.5 }));
+		const { threadId } = await s.forge.start(ada, startReq("pi-budget", { harness: "pi", budgetUsd: 0.5, profile: { providerId: "priced", model: "m" } }));
 		await s.worker({ compute: agent, turns: { pi: pricey } }).step(threadId);
 		// The first call alone cost $2 of the $0.50: the second was never made.
 		expect(priced.getPendingResponseCount()).toBe(1);
@@ -126,7 +128,14 @@ describe("pi on pi-durable and PostgreSQL", () => {
 		// One turn, not two.
 		expect((await s.pool.query("select count(*) c from pim_forge.forge_harness_runs where thread_id = $1", [threadId])).rows[0]!.c).toBe("1");
 	});
-	it("runs on the model the thread asked for in the person's own catalog, with its thinking level, and on the first model they can run when it asked for none and the default is not theirs", async () => {
+	/** A thread as it was saved before every start named a model: no profile at all. */
+	const unnamed = async (operationId: string) => {
+		const { threadId } = await s.forge.start(ada, startReq(operationId, { harness: "pi" }));
+		await s.pool.query("update pim_forge.forge_threads set profile = null where thread_id = $1", [threadId]);
+		return threadId;
+	};
+
+	it("runs on the model the thread asked for in the person's own catalog, with its thinking level, and a thread saved with none runs on the first model they can run when the default is not theirs", async () => {
 		const own = fauxProvider({ provider: "pv_own", models: [{ id: "local", reasoning: true }] });
 		const models = createModels();
 		models.setProvider(own.provider);
@@ -136,12 +145,49 @@ describe("pi on pi-durable and PostgreSQL", () => {
 		await s.worker({ compute: agent, turns: { pi: mine } }).step(asked.threadId);
 		expect(own.getPendingResponseCount()).toBe(0);
 		expect(await s.store.get(asked.threadId)).toMatchObject({ state: "idle", resolvedProfile: { provider: "pv_own", model: "local", source: "explicit" } });
-		// No profile, and the deployment's default model is not in this person's catalog: their first available model answers.
+		// No profile (a thread saved before every start named one), and the deployment's default model is not in this person's catalog: their first available model answers.
 		own.setResponses([fauxAssistantMessage("On the first I can run.")]);
-		const plain = await s.forge.start(ada, startReq("pi-default-model", { harness: "pi" }));
+		const plain = { threadId: await unnamed("pi-default-model") };
 		await s.worker({ compute: agent, turns: { pi: mine } }).step(plain.threadId);
 		expect(own.getPendingResponseCount()).toBe(0);
 		expect(await s.store.get(plain.threadId)).toMatchObject({ state: "idle", resolvedProfile: { provider: "pv_own", model: "local", source: "default" } });
+	});
+
+	it("reasons at a low effort unless the profile asks for more, and records what it reasoned apart from what it said, before it", async () => {
+		const thinker = fauxProvider({ provider: "think", models: [{ id: "m", reasoning: true }] });
+		const models = createModels();
+		models.setProvider(thinker.provider);
+		// Its own sandboxes: the ones this file's other threads still hold would leave these threads no room.
+		const room = new Seeded(new FakeWorkspaceProvider({ maxConcurrent: 10 }));
+		const mind = new PiTurnPort({ store: s.store, compute: room, models: async () => models, defaultModel: { provider: "think", modelId: "m" }, lookMs: 50 });
+		const asked: unknown[] = [];
+		const answer = (text: string) => (_context: unknown, options?: { reasoning?: unknown }) => {
+			asked.push(options?.reasoning);
+			return fauxAssistantMessage([{ type: "thinking", thinking: "  The date test reads the clock.  " }, { type: "thinking", thinking: "" }, { type: "text", text }] as never);
+		};
+		const run = async (name: string, profile: object) => {
+			thinker.setResponses([answer(`Done ${name}.`) as never]);
+			const { threadId } = await s.forge.start(ada, startReq(name, { harness: "pi", profile }));
+			await s.worker({ compute: room, turns: { pi: mind } }).step(threadId);
+			expect(thinker.getPendingResponseCount()).toBe(0);
+			return threadId;
+		};
+		// A profile that says nothing of effort reasons a little, as every chat does; the profile's `thinking`, or the tools' `effort`, asks for another level; a word that is no level changes nothing.
+		const id = await run("think-default", { providerId: "think", model: "m" });
+		await run("think-thinking", { providerId: "think", model: "m", thinking: "high" });
+		await run("think-effort", { providerId: "think", model: "m", effort: "XHigh" });
+		await run("think-bogus", { providerId: "think", model: "m", effort: "ultra" });
+		expect(asked).toEqual(["low", "high", "xhigh", "low"]);
+		// The reasoning is kept with the message it came before, never in its words.
+		const events = (await s.forge.transcript(ada, id)).events;
+		expect(events.map((e) => e.role)).toEqual(["user", "assistant"]);
+		expect(events[1]!.data).toMatchObject({ text: "Done think-default.", thinking: "The date test reads the clock." });
+		expect((await s.forge.transcriptMessages(ada, id)).map((m) => [m.role, m.parts])).toEqual([
+			["user", [{ type: "text", text: "Fix the login bug" }]],
+			["assistant", [{ type: "thinking", text: "The date test reads the clock." }, { type: "text", text: "Done think-default." }]],
+		]);
+		// What an agent reads of the thread is its words and its work, not its reasoning.
+		expect((await s.forge.transcriptOutput(ada, id)).text).toBe("Done think-default.");
 	});
 
 	it("never falls back to `chat-latest`, which a ChatGPT account refuses: a thread with no model of its own runs on the person's chosen model, else the deployment's, else the best model they can run", async () => {
@@ -152,7 +198,7 @@ describe("pi on pi-durable and PostgreSQL", () => {
 		// Its own sandboxes: the ones this file's other threads still hold would leave this test no room.
 		const room = new Seeded(new FakeWorkspaceProvider({ maxConcurrent: 10 }));
 		const run = async (name: string, deployment: { provider: string; modelId: string }, preferred?: { provider: string; modelId: string }[]) => {
-			const thread = await s.forge.start(ada, startReq(name, { harness: "pi" }));
+			const thread = { threadId: await unnamed(name) };
 			const mine = new PiTurnPort({ store: s.store, compute: room, models: async () => models, defaultModel: deployment, ...(preferred ? { preferred: async () => preferred } : {}), lookMs: 50 });
 			openai.setResponses([fauxAssistantMessage("ok")]);
 			await s.worker({ compute: room, turns: { pi: mine } }).step(thread.threadId);
@@ -168,7 +214,7 @@ describe("pi on pi-durable and PostgreSQL", () => {
 		expect(await run("pi-chosen", { provider: "openai", modelId: "gpt-5.4" }, [{ provider: "openai", modelId: "o3" }])).toMatchObject({ resolvedProfile: { provider: "openai", model: "o3" } });
 		expect(await run("pi-chosen-gone", { provider: "openai", modelId: "gpt-5.4" }, [{ provider: "anthropic", modelId: "claude-opus-5" }])).toMatchObject({ resolvedProfile: { provider: "openai", model: "gpt-5.4" } });
 		// A chosen model that cannot be read does not stop the thread.
-		const thread = await s.forge.start(ada, startReq("pi-chosen-unreadable", { harness: "pi" }));
+		const thread = { threadId: await unnamed("pi-chosen-unreadable") };
 		const failing = new PiTurnPort({ store: s.store, compute: room, models: async () => models, defaultModel: { provider: "openai", modelId: "gpt-5" }, preferred: async () => Promise.reject(new Error("no")), lookMs: 50 });
 		openai.setResponses([fauxAssistantMessage("ok")]);
 		await s.worker({ compute: room, turns: { pi: failing } }).step(thread.threadId);

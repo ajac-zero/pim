@@ -17,6 +17,17 @@ function calls(d: Record<string, unknown>): { id: string; name: string; argument
 	return found;
 }
 
+/** The reasoning an event carries, a block each: `data.thinking` (pi and the CLIs), or the thinking parts of an Amp message. */
+function thoughts(d: Record<string, unknown>): string[] {
+	const found: string[] = [];
+	if (typeof d.thinking === "string" && d.thinking.trim()) found.push(d.thinking.trim());
+	for (const p of Array.isArray(d.parts) ? d.parts : []) {
+		const o = object(p);
+		if (o.type === "thinking" && typeof o.text === "string" && o.text.trim()) found.push(o.text.trim());
+	}
+	return found;
+}
+
 /** The tool results an Amp event carries. */
 function results(d: Record<string, unknown>): { id: string; name: string; text: string; isError: boolean }[] {
 	const found: { id: string; name: string; text: string; isError: boolean }[] = [];
@@ -36,6 +47,8 @@ export function eventMessages(e: Row): TranscriptMessage[] {
 		return [{ id, role: "tool", timestamp, parts: [{ type: "tool-result", id: String(d.toolCallId ?? ""), name: String(d.name ?? "tool"), content: [{ type: "text", text: String(d.text ?? "") }], error: d.isError === true }] }];
 	}
 	const parts: MessagePart[] = [];
+	// What the agent reasoned comes before what it said and did, as the model produced it. An Amp message carries its reasoning among its `parts`; pi and the vendor CLIs record it on the event as `thinking`.
+	for (const t of thoughts(d)) parts.push({ type: "thinking", text: t });
 	if (d.text) parts.push({ type: "text", text: String(d.text) });
 	for (const c of calls(d)) parts.push({ type: "tool-call", id: c.id, name: c.name, arguments: c.arguments as never });
 	const answers = results(d);

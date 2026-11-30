@@ -32,6 +32,14 @@ export type CliPortDeps = {
 };
 
 const text = (parts: readonly { type: string; text?: string }[]) => parts.flatMap((p) => (p.type === "text" && p.text ? [p.text] : [])).join("\n");
+/** What the CLI's model reasoned, from the thinking blocks of its message. */
+const thinking = (parts: readonly { type: string; thinking?: string }[]) => parts.flatMap((p) => (p.type === "thinking" && p.thinking?.trim() ? [p.thinking.trim()] : [])).join("\n\n");
+
+/** The model a CLI is asked for: the profile's, or the CLI's own when it says `default`. */
+export const cliModel = (profile: { model?: unknown } | null | undefined): string | null => {
+	const model = typeof profile?.model === "string" ? profile.model.trim() : "";
+	return model && model.toLowerCase() !== "default" ? model : null;
+};
 
 export class CliTurnPort implements TurnPort {
 	constructor(private readonly d: CliPortDeps) {}
@@ -48,6 +56,7 @@ export class CliTurnPort implements TurnPort {
 		// A person's thread is their workspace's session: its tag is derived from the thread.
 		const owns = async (userId: string, sessionId: string) => userId === owner && sessionId === tag;
 		let queue: Promise<unknown> = Promise.resolve();
+		const blocks = new Map<string, number>();
 		const journal: RunJournal = {
 			save: (record: RunRecord) => void (queue = queue.then(() => store.db.query("update pim_forge.forge_harness_runs set record = $3 where thread_id = $1 and operation_id = $2", [threadId, operationId, record]).catch(() => {}))),
 			clear: () => void (queue = queue.then(() => store.db.query("update pim_forge.forge_harness_runs set record = null where thread_id = $1 and operation_id = $2", [threadId, operationId]).catch(() => {}))),
@@ -62,7 +71,7 @@ export class CliTurnPort implements TurnPort {
 			},
 			lock: { acquire: () => scheduler.acquireLogin(owner, cli.id, threadId, HARNESS_LOCK_LEASE_MS), release: () => scheduler.releaseLogin(owner, cli.id, threadId) },
 			journal,
-			onEvent: turn ? (event) => this.onEvent(turn, event) : undefined,
+			onEvent: turn ? (event) => this.onEvent(turn, blocks, event) : undefined,
 			onTestRun: turn ? (run) => void turn.recordTest({ command: run.command, exitCode: run.exitCode, output: run.output }).catch(() => {}) : undefined,
 			now: this.d.now,
 			graceMs: this.d.graceMs,
@@ -70,10 +79,15 @@ export class CliTurnPort implements TurnPort {
 		};
 	}
 
-	private async onEvent(turn: TurnRequest, event: Parameters<NonNullable<RunnerDeps["onEvent"]>>[0]) {
+	/** `blocks` counts the messages of each model response recorded so far in this run: a CLI prints one message for each content block of a response, all with the response's id. */
+	private async onEvent(turn: TurnRequest, blocks: Map<string, number>, event: Parameters<NonNullable<RunnerDeps["onEvent"]>>[0]) {
 		if (event.type === "assistant") {
 			const calls = event.message.content.flatMap((c) => (c.type === "toolCall" ? [{ id: c.id, name: c.name, arguments: c.arguments }] : []));
-			await turn.emit({ kind: "message", role: "assistant", sourceCursor: event.messageId ? `msg:${turn.operationId}:${event.messageId}` : null, data: { text: text(event.message.content as never), operationId: turn.operationId, ...(calls.length ? { toolCalls: calls } : {}) } });
+			const thought = thinking(event.message.content as never);
+			// The response's id says which response it is; a counter tells its blocks (its reasoning, its words, each call) apart, or all but the first would be dropped as replays.
+			const block = blocks.get(event.messageId ?? "") ?? 0;
+			if (event.messageId) blocks.set(event.messageId, block + 1);
+			await turn.emit({ kind: "message", role: "assistant", sourceCursor: event.messageId ? `msg:${turn.operationId}:${event.messageId}:${block}` : null, data: { text: text(event.message.content as never), ...(thought ? { thinking: thought } : {}), operationId: turn.operationId, ...(calls.length ? { toolCalls: calls } : {}) } });
 		} else if (event.type === "tool_result") {
 			await turn.emit({ kind: "message", role: "tool", data: { toolCallId: event.message.toolCallId, name: event.message.toolName, text: text(event.message.content as never), isError: event.message.isError, operationId: turn.operationId } });
 		} else if (event.type === "notice") {
@@ -96,7 +110,7 @@ export class CliTurnPort implements TurnPort {
 			if (prepared.status === "busy") return { outcome: "busy", detail: `Another of your coding threads is running ${cli.name}; this one starts when it ends` };
 			if (prepared.status === "login_required") return { outcome: "login_required", detail: `Connect ${cli.name} with ${cli.apiKeyEnv ? "your API key" : "your subscription"}, then continue the thread` };
 			const before = { costUsd: sess ? Number(sess.cost_usd) : 0, usage: sess?.usage ?? null };
-			const r = await runner.run({ prompt: turn.prompt, sessionId, resume: turn.resume, maxBudgetUsd: cli.reportsCost ? turn.maxBudgetUsd : null, model: null, instructions: [this.d.instructions ?? FORGE_INSTRUCTIONS, (() => { const e = (thread.provisioning as { environment?: CodingEnvironment } | null)?.environment; return e && Array.isArray(e.toolchains) ? environmentBrief(e) : null; })()].filter(Boolean).join("\n\n"), sessionBefore: before }, null).catch((error): RunResult => ({ status: "unanswered", reason: "harness_error", detail: String(error instanceof Error ? error.message : error).slice(0, 500), sessionId: null, sessionCostUsd: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessionUsage: null, model: null, lines: 0 }));
+			const r = await runner.run({ prompt: turn.prompt, sessionId, resume: turn.resume, maxBudgetUsd: cli.reportsCost ? turn.maxBudgetUsd : null, model: cliModel(thread.profile), instructions: [this.d.instructions ?? FORGE_INSTRUCTIONS, (() => { const e = (thread.provisioning as { environment?: CodingEnvironment } | null)?.environment; return e && Array.isArray(e.toolchains) ? environmentBrief(e) : null; })()].filter(Boolean).join("\n\n"), sessionBefore: before }, null).catch((error): RunResult => ({ status: "unanswered", reason: "harness_error", detail: String(error instanceof Error ? error.message : error).slice(0, 500), sessionId: null, sessionCostUsd: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessionUsage: null, model: null, lines: 0 }));
 			return this.map(r, sess && sess.session_id === r.sessionId ? before : { costUsd: 0, usage: null });
 		} finally {
 			turn.signal.removeEventListener("abort", onAbort);

@@ -158,6 +158,50 @@ describe("AmpHttpOrbClient against a local Amp", () => {
 		expect((await s.pool.query("select count(*) c from pim_forge.forge_events where thread_id = $1 and data ->> 'external' = 'true'", [id])).rows[0].c).toBe("0");
 	});
 
+	it("shows a steer once: Amp's own copy of the message is the one Pim recorded when it sent it, whichever of them is seen first", async () => {
+		const id = await start();
+		const w = worker();
+		await w.step(id);
+		const h = (await s.store.get(id))!.orb!.threadId;
+		const said = async () => (await s.forge.transcript(ada, id)).events.filter((e) => e.role === "user").map((e) => e.data.text);
+		await w.step(id);
+		// Pim records the steer when it sends it, and the next look at the thread reports Amp's copy of it.
+		await s.forge.steer(ada, id, "use tabs", "once-a");
+		await w.step(id);
+		await w.step(id);
+		await w.step(id);
+		expect(await said()).toEqual([expect.stringContaining("Fix the login bug"), "use tabs"]);
+		// A steer whose answer was lost, which Amp's own copy of the message shows once it takes it: if that copy was mirrored before Pim settled the steer, it is the record, and Pim records none of its own.
+		amp.deliverAtOnce = false;
+		amp.fail.sendMessageToThread = { status: 502, times: 1, afterWork: true };
+		s.advance(60 * 60_000);
+		await s.forge.steer(ada, id, "use spaces", "once-b");
+		await w.step(id);
+		expect((await s.pool.query("select status from pim_forge.forge_inbox where thread_id = $1 and operation_id = 'once-b'", [id])).rows[0].status).toBe("uncertain");
+		amp.deliver(h);
+		await s.pool.query("insert into pim_forge.forge_events (thread_id, seq, kind, role, data, source_cursor) select $1, max(seq) + 1, 'message', 'user', $2, $3 from pim_forge.forge_events where thread_id = $1", [id, { text: "use spaces", at: Date.now() }, `orb:${amp.threads.get(h)!.messages.length}`]);
+		s.advance(60 * 60_000);
+		await w.step(id);
+		await w.step(id);
+		expect((await s.pool.query("select status from pim_forge.forge_inbox where thread_id = $1 and operation_id = 'once-b'", [id])).rows[0].status).toBe("done");
+		expect(await said()).toEqual([expect.stringContaining("Fix the login bug"), "use tabs", "use spaces"]);
+		// None of it was taken for something said in Amp itself.
+		expect((await s.pool.query("select count(*) c from pim_forge.forge_events where thread_id = $1 and data ->> 'external' = 'true'", [id])).rows[0].c).toBe("0");
+		amp.deliverAtOnce = true;
+	});
+
+	it("shows what Amp's agent reasoned, apart from its words and before them", async () => {
+		const id = await start();
+		const w = worker();
+		await w.step(id);
+		const h = (await s.store.get(id))!.orb!.threadId;
+		amp.sayBlocks(h, "assistant", [{ type: "thinking", thinking: "The config is read twice." }, { type: "redacted_thinking", data: "x" }, { type: "text", text: "Found it." }]);
+		amp.threads.get(h)!.state = "idle";
+		await w.step(id);
+		const mine = (await s.forge.transcriptMessages(ada, id)).filter((m) => m.role === "assistant");
+		expect(mine.map((m) => m.parts)).toEqual([[{ type: "thinking", text: "The config is read twice." }, { type: "text", text: "[redacted_thinking]\nFound it." }]]);
+	});
+
 	it("a worker that died while sending reconciles on restart, and a person resends an uncertain steer explicitly", async () => {
 		const id = await start();
 		const w = worker();

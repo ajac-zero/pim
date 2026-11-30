@@ -850,14 +850,25 @@ export class ForgeWorker {
 			let turn = (t.orb?.turn as string | undefined) ?? thread.startOperation;
 			for (const { m, text } of mirrored) {
 				const split = m.role === "assistant" ? splitSuggestedReplies(text) : { text, replies: [] as string[] };
-				const sentByPim = m.role === "user" && (await q.query("select 1 from pim_forge.forge_events where thread_id = $1 and role = 'user' and data ->> 'text' = $2 and source_cursor is null", [t.threadId, m.text])).rows.length > 0;
+				// A message of the person's that Pim sent is recorded when it is sent; Amp then reports that same message, which is that record's, not a second one: the record takes Amp's cursor and stays where it is.
+				const cursor = `orb:${m.id}`;
+				// Read again with a later page (the cursor to read on from is the newest event's): recorded already.
+				if ((await q.query<Row>("select 1 from pim_forge.forge_events where thread_id = $1 and source_cursor = $2", [t.threadId, cursor])).rows.length > 0) continue;
+				let sent: Row | undefined;
+				if (m.role === "user" && m.text !== "") {
+					sent = (await q.query<Row>("select seq from pim_forge.forge_events where thread_id = $1 and kind = 'message' and role = 'user' and source_cursor is null and btrim(data ->> 'text') = btrim($2) order by seq limit 1", [t.threadId, m.text])).rows[0];
+				}
+				if (sent) {
+					await q.query("update pim_forge.forge_events set source_cursor = $3 where thread_id = $1 and seq = $2", [t.threadId, sent.seq, cursor]);
+					continue;
+				}
 				// A user message with no words is Amp handing tool results back to the agent, not a person steering it.
-				const external = m.role === "user" && m.text !== "" && !sentByPim && m.text !== t.task;
+				const external = m.role === "user" && m.text !== "" && m.text !== t.task;
 				if (external) {
 					turn = `external-${m.id}`;
 					await store.appendEvent(q, t.threadId, { kind: "thread.turn_started", data: { operationId: turn, provider: client.id, orb: orb.threadId, external: true } });
 				}
-				await store.appendEvent(q, t.threadId, { kind: "message", role: m.role, sourceCursor: `orb:${m.id}`, data: { text: split.text, at: m.at, ...(split.replies.length ? { suggestedReplies: split.replies } : {}), ...(m.parts ? { parts: m.parts } : {}), ...(external ? { external: true } : {}) } });
+				await store.appendEvent(q, t.threadId, { kind: "message", role: m.role, sourceCursor: cursor, data: { text: split.text, at: m.at, ...(split.replies.length ? { suggestedReplies: split.replies } : {}), ...(m.parts ? { parts: m.parts } : {}), ...(external ? { external: true } : {}) } });
 				// What the cloud says this message cost, once per message: the cursor makes a message seen again, or its usage read again, count nothing more. A message that reports no dollars adds no cost row.
 				const spend = m.usage;
 				if (spend?.usd !== undefined && spend.usd > 0) await store.appendEvent(q, t.threadId, { kind: "model_call", costUsd: spend.usd, tokensIn: spend.input ?? 0, tokensOut: spend.output ?? 0, sourceCursor: `usage:msg:${m.id}`, data: { via: "orb", harness: t.harness, ...(spend.model ? { model: spend.model } : {}), ...(spend.cacheRead ? { cacheReadTokens: spend.cacheRead } : {}), ...(spend.cacheWrite ? { cacheWriteTokens: spend.cacheWrite } : {}) } });
@@ -929,7 +940,9 @@ export class ForgeWorker {
 		const markSent = (item: Row) =>
 			store.fenced(thread.threadId, epoch, async (q) => {
 				await q.query("update pim_forge.forge_inbox set status = 'done' where thread_id = $1 and operation_id = $2", [thread.threadId, item.operation_id]);
-				await store.appendEvent(q, thread.threadId, { kind: "message", role: "user", data: { text: item.payload.prompt, operationId: item.operation_id, sentByPim: true } });
+				// Amp's own copy of the message may have been mirrored already (a steer settled by the remote's transcript): it is the record, and Pim's own would show the message twice.
+				const mirrored = (await q.query<Row>("select 1 from pim_forge.forge_events e where e.thread_id = $1 and e.kind = 'message' and e.role = 'user' and e.source_cursor like 'orb:%' and btrim(e.data ->> 'text') = btrim($2) and e.at >= (select i.created_at from pim_forge.forge_inbox i where i.thread_id = $1 and i.operation_id = $3) limit 1", [thread.threadId, String(item.payload.prompt), item.operation_id])).rows.length > 0;
+				if (!mirrored) await store.appendEvent(q, thread.threadId, { kind: "message", role: "user", data: { text: item.payload.prompt, operationId: item.operation_id, sentByPim: true } });
 				await store.patch(q, thread.threadId, { orb: { ...(thread.orb as object), turn: item.operation_id } as never });
 			});
 		const markUncertain = (item: Row, why: string) =>

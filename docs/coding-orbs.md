@@ -30,7 +30,7 @@ The same status, a body snippet (500 chars) and safe headers (`www-authenticate`
 
 ### Creation and retries
 
-For `harness: "amp"`, `coding_start` accepts a model profile such as `{ provider: "openai", model: "gpt-6.1-sol", effort: "xhigh" }`; `effort` is optional. Forge joins the provider and model as `agentMode`, or uses the model directly if it already contains `/` or no provider is given. An agent/model key is accepted too. A non-empty effort is sent as `reasoningEffort`; otherwise Amp chooses the effort.
+For `harness: "amp"`, `coding_start` takes a model profile, as it does for every harness (it is required), such as `{ provider: "openai", model: "gpt-6.1-sol", effort: "xhigh" }`; `effort` is optional. Forge joins the provider and model as `agentMode`, or uses the model directly if it already contains `/` or no provider is given. An agent/model key is accepted too. A non-empty effort is sent as `reasoningEffort`; otherwise Amp chooses the effort.
 
 Start resolves the project and, when no model is selected, calls `listAgentModes` with `{ client: "model-picker" }`. It uses the entry whose `pickerModel.startsNewThreads` is true, falling back to the first non-empty key. Both lookups create nothing: if Amp returns no usable model, start fails before reserving creation. Then a durable reservation precedes `createRemoteExecutorThread`, and its thread handle is stored before any poll. A title is not sent.
 

@@ -11,11 +11,11 @@ import {
   inlineSpans,
   type LiveTranscript,
   ndjson,
-  parseDiff,
   reduceLive,
   splitSuggestedReplies,
   startInput,
   startProblems,
+  startProfile,
   stateReasonKey,
   transcriptRows,
   writingMessage,
@@ -126,6 +126,45 @@ describe("the live transcript", () => {
       name: "test",
       result: { error: true },
     });
+  });
+
+  it("shows what the agent reasoned as a row before what it said, from the transcript's parts and the stream's entries alike", () => {
+    const thought = assistant("2", [
+      { type: "thinking", thinking: "The test depends on the clock." },
+      { type: "text", text: "Running the tests first." },
+    ]);
+    const rows = transcriptRows(fold([snapshot([task, thought])]).messages);
+    expect(rows.map((row) => row.kind)).toEqual(["task", "thinking", "text"]);
+    expect(rows[1]).toMatchObject({
+      kind: "thinking",
+      text: "The test depends on the clock.",
+      writing: false,
+    });
+    // The transcript route gives the same reasoning as a part of the message.
+    expect(
+      transcriptRows([
+        {
+          id: "2",
+          role: "assistant",
+          timestamp: 2,
+          parts: [
+            { type: "thinking", text: "The test depends on the clock." },
+            { type: "text", text: "Running the tests first." },
+          ],
+        },
+      ]).map((row) => row.kind),
+    ).toEqual(["thinking", "text"]);
+    // A message of nothing but reasoning is still shown; an empty one says nothing.
+    expect(
+      transcriptRows(
+        fold([
+          snapshot([
+            assistant("5", [{ type: "thinking", thinking: "Hm." }]),
+            assistant("6", [{ type: "thinking", thinking: "  " }]),
+          ]),
+        ]).messages,
+      ).map((row) => row.kind),
+    ).toEqual(["thinking"]);
   });
 
   it("calls the person's later messages steers", () => {
@@ -285,48 +324,17 @@ describe("the stream's lines", () => {
   });
 });
 
-describe("the diff", () => {
-  it("splits it by file and counts lines added and removed, not the file headers", () => {
-    const diff = [
-      "diff --git a/src/date.ts b/src/date.ts",
-      "index 1..2 100644",
-      "--- a/src/date.ts",
-      "+++ b/src/date.ts",
-      "@@ -1,3 +1,3 @@",
-      " keep",
-      "-old",
-      "+new",
-      "+newer",
-      "diff --git a/old.txt b/old.txt",
-      "deleted file mode 100644",
-      "--- a/old.txt",
-      "+++ /dev/null",
-      "@@ -1 +0,0 @@",
-      "-gone",
-      "",
-    ].join("\n");
-    const files = parseDiff(diff);
-    expect(
-      files.map(({ path, added, removed }) => ({ path, added, removed })),
-    ).toEqual([
-      { path: "src/date.ts", added: 2, removed: 1 },
-      { path: "old.txt", added: 0, removed: 1 },
-    ]);
-    expect(files[1]?.lines.at(-1)).toBe("-gone");
-  });
-
-  it("has no files for an empty diff", () => {
-    expect(parseDiff("")).toEqual([]);
-  });
-});
-
 describe("the start form", () => {
   const form = {
     repo: "https://github.com/acme/widgets",
     ref: "",
     task: "Fix the flaky date test",
     budget: "",
+    modelProvider: "openai",
+    model: "gpt-5.5",
   };
+
+  const base = () => ({ ...form });
 
   it("asks for a GitHub repository and a task", () => {
     expect(startProblems({ ...form, repo: "", task: " " })).toEqual({
@@ -349,6 +357,57 @@ describe("the start form", () => {
     );
   });
 
+  it("asks for the model, which no harness has a default for", () => {
+    // Pi's is one of the space's models, chosen with its provider.
+    expect(startProblems({ ...form, model: "" }).model).toBe(
+      "codingModelMissing",
+    );
+    expect(startProblems({ ...form, modelProvider: "" }).model).toBe(
+      "codingModelMissing",
+    );
+    expect(startProblems({ ...form, model: "  " }).model).toBe(
+      "codingModelMissing",
+    );
+    // A CLI's is typed, with no provider to choose.
+    const { modelProvider: _, ...typed } = form;
+    for (const harness of ["claude-code", "codex", "mistral-vibe"] as const) {
+      expect(startProblems({ ...typed, harness, model: "" }).model).toBe(
+        "codingModelMissing",
+      );
+      expect(startProblems({ ...typed, harness })).toEqual({});
+    }
+    // Amp's is written as provider/model.
+    expect(startProblems({ ...typed, harness: "amp", model: "" }).model).toBe(
+      "codingModelMissing",
+    );
+    for (const model of ["gpt-6.1-sol", "/gpt-6.1-sol", "openai/"]) {
+      expect(startProblems({ ...typed, harness: "amp", model }).model).toBe(
+        "codingAmpModelInvalid",
+      );
+    }
+    expect(
+      startProblems({ ...typed, harness: "amp", model: "openai/gpt-6.1-sol" }),
+    ).toEqual({});
+  });
+
+  it("names the model as each harness takes it", () => {
+    expect(startProfile(form)).toEqual({
+      providerId: "openai",
+      model: "gpt-5.5",
+    });
+    expect(startProfile({ ...form, modelProvider: undefined })).toBeNull();
+    expect(startProfile({ ...form, model: "" })).toBeNull();
+    expect(
+      startProfile({ ...form, harness: "claude-code", model: " sonnet " }),
+    ).toEqual({ providerId: "claude-code", model: "sonnet" });
+    expect(
+      startProfile({ ...form, harness: "amp", model: "openai/gpt-6.1-sol" }),
+    ).toEqual({ providerId: "openai", model: "gpt-6.1-sol" });
+    expect(
+      startProfile({ ...form, harness: "amp", model: "smart" }),
+    ).toBeNull();
+  });
+
   it("takes a budget only above zero", () => {
     for (const budget of ["0", "-1", "abc"]) {
       expect(startProblems({ ...form, budget }).budget).toBe(
@@ -366,6 +425,8 @@ describe("the start form", () => {
           ref: " ",
           task: " Fix it ",
           budget: "5",
+          modelProvider: "own:p1",
+          model: " local ",
         },
         "op-1",
       ),
@@ -373,6 +434,7 @@ describe("the start form", () => {
       repo: "https://github.com/acme/widgets",
       task: "Fix it",
       budgetUsd: 5,
+      profile: { providerId: "own:p1", model: "local" },
       operationId: "op-1",
     });
     const base = {
@@ -380,13 +442,26 @@ describe("the start form", () => {
       ref: "",
       task: "Fix it",
       budget: "",
+      modelProvider: "openai",
+      model: "gpt-5.5",
     };
     expect(startInput({ ...base, harness: "pi" }, "op-2")).not.toHaveProperty(
       "harness",
     );
     expect(
       startInput({ ...base, harness: "claude-code" }, "op-3"),
-    ).toMatchObject({ harness: "claude-code" });
+    ).toMatchObject({
+      harness: "claude-code",
+      profile: { providerId: "claude-code", model: "gpt-5.5" },
+    });
+  });
+
+  it("never builds a start without a model", () => {
+    const { model: _, ...without } = base();
+    expect(() => startInput(without, "op-4")).toThrow(/needs a model/);
+    expect(() => startInput({ ...without, model: " " }, "op-5")).toThrow(
+      /needs a model/,
+    );
   });
 });
 

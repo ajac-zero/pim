@@ -235,11 +235,11 @@ real("the vertical slice", () => {
 		expect(vault.json.supported).toEqual(expect.arrayContaining(["claude-code", "codex"]));
 		expect(JSON.stringify(vault.json)).not.toMatch(/sealed|secret/i);
 		// Without a grant, coding is refused.
-		expect((await web.call("POST", "/api/coding/threads", { operationId: "op-0", task: "Nothing", repo: REPO, chat: chatId })).status).toBe(403);
+		expect((await web.call("POST", "/api/coding/threads", { operationId: "op-0", task: "Nothing", repo: REPO, profile: { providerId: "faux", model: "faux-model" }, chat: chatId })).status).toBe(403);
 		// The admin grants through the Gate; Forge enforces the same grant. With one but no compute pool configured, it is unavailable (not forbidden): the deployment has nothing to run it on.
 		const granted = await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["coding:start", "coding:merge"], repositories: ["github.com/acme/*"] });
 		expect(granted.status).toBe(201);
-		expect((await web.call("POST", "/api/coding/threads", { operationId: "op-0", task: "Nothing", repo: REPO, chat: chatId })).status).toBe(503);
+		expect((await web.call("POST", "/api/coding/threads", { operationId: "op-0", task: "Nothing", repo: REPO, profile: { providerId: "faux", model: "faux-model" }, chat: chatId })).status).toBe(503);
 		await new ForgeScheduler(forgeDb, new ForgeStore(forgeDb), Date.now).upsertPool({ poolId: "default", provider: "local", size: 10 });
 		// Merge is permitted but needs a person; a standing approval, recorded by the admin and auditable, stands in for them.
 		expect((await authz.check(actor, "coding:merge", { repo: REPO })).requiresApproval).toBe(true);
@@ -249,7 +249,7 @@ real("the vertical slice", () => {
 		expect((await web.call("DELETE", `/api/admin/standing-approvals/${ownerId}/${standing.json.approvalId}`)).status).toBe(200);
 		expect((await authz.check(actor, "coding:merge", { repo: REPO })).requiresApproval).toBe(true);
 
-		const started = await web.call("POST", "/api/coding/threads", { operationId: "op-1", task: "Fix the flaky login test", repo: REPO, chat: chatId });
+		const started = await web.call("POST", "/api/coding/threads", { operationId: "op-1", task: "Fix the flaky login test", repo: REPO, profile: { providerId: "faux", model: "faux-model" }, chat: chatId });
 		expect(started.status).toBe(201);
 		const threadId = started.json.threadId as string;
 		// The worker's part, as it would write it: the thread's work, its spend, and the wake that ends the turn.

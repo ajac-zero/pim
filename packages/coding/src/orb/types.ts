@@ -38,6 +38,8 @@ export type OrbStatus = { readonly state: OrbState; readonly lastEventAt: number
 /** A piece of a message: its words, a tool the agent called, or what a tool answered. */
 export type OrbPart =
 	| { readonly type: "text"; readonly text: string }
+	/** What the model reasoned before it answered, as the agent's cloud shows it. */
+	| { readonly type: "thinking"; readonly text: string }
 	| { readonly type: "toolCall"; readonly id: string; readonly name: string; readonly arguments: Record<string, unknown> }
 	| { readonly type: "toolResult"; readonly id: string; readonly name: string; readonly text: string; readonly isError: boolean };
 

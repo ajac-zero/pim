@@ -25,6 +25,21 @@ cleanup() {
 			# Why a container is not healthy: the last results of its own healthcheck, then the tail of every log.
 			for c in $(lf ps -a -q 2>/dev/null); do docker inspect --format '{{.Name}} {{json .State.Health}}' "$c" 2>/dev/null | cut -c1-700 || true; done
 		fi
+		if [ "$status" -ne 0 ]; then
+			# Why the published port might not reach a healthy web container (CI: the health check and the export were reset with the container healthy): the networks it is on and its address
+			# on each, the one the port is published through, the interfaces its server can listen on, and what each address and the published port answer from the host.
+			web=$(lf ps -q langfuse-web 2>/dev/null | head -n 1)
+			if [ -n "$web" ]; then
+				echo "diag  networks: $(docker inspect --format '{{range $n, $v := .NetworkSettings.Networks}}{{$n}}={{$v.IPAddress}} {{end}}' "$web" 2>&1)"
+				echo "diag  ports: $(docker port "$web" 2>&1 | tr '\n' ' ')"
+				echo "diag  hosts: $(docker exec "$web" sh -c 'tail -n 3 /etc/hosts' 2>&1 | tr '\n' ';')"
+				echo "diag  interfaces: $(docker exec "$web" node -e 'const i=require("os").networkInterfaces();console.log(require("os").hostname(),JSON.stringify(Object.entries(i).map(([n,a])=>n+":"+a.map((x)=>x.address).join(","))))' 2>&1)"
+				for ip in $(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$web" 2>/dev/null); do echo "diag  http://$ip:3000/api/public/health -> $(curl -sS -m 3 -o /dev/null -w '%{http_code}' "http://$ip:3000/api/public/health" 2>&1)"; done
+				echo "diag  $LANGFUSE_URL/api/public/health -> $(curl -sS -m 3 -o /dev/null -w '%{http_code}' "$LANGFUSE_URL/api/public/health" 2>&1)"
+				echo "diag  proxy: $(ps -eo args 2>/dev/null | grep -E "docker-proxy.* -host-port $LANGFUSE_PORT " | grep -v grep | sed -E 's/^[^ ]*docker-proxy //' | tr '\n' ';')"
+				echo "diag  listeners on $LANGFUSE_PORT: $( (ss -ltnp 2>/dev/null || sudo -n ss -ltnp 2>/dev/null) | grep ":$LANGFUSE_PORT " | tr -s ' ' | tr '\n' ';')"
+			fi
+		fi
 		[ "$status" -eq 0 ] || lf logs --no-color --tail 40 2>&1 | sed -E 's/(sk-lf-|pk-lf-)[0-9a-f]+/\1.../g' || true
 		lf down -v --remove-orphans >/dev/null 2>&1 || true
 	fi

@@ -99,7 +99,7 @@ describe("init-env.sh", () => {
 });
 
 /** A stand-in for the few calls the smoke script makes of Langfuse, with the project's own key check and the mapping Langfuse documents for the attributes Pim sends. */
-function standIn(keys: { pk: string; sk: string }, options: { ingest: boolean }) {
+function standIn(keys: { pk: string; sk: string }, options: { ingest: boolean; resetHealth?: number; resetIngest?: boolean }) {
 	const spans: any[] = [];
 	const seen: { path: string; auth: string | undefined; version: string | undefined }[] = [];
 	const server = createServer((req, res) => {
@@ -110,6 +110,9 @@ function standIn(keys: { pk: string; sk: string }, options: { ingest: boolean })
 			const authorized = req.headers.authorization === `Basic ${Buffer.from(`${keys.pk}:${keys.sk}`).toString("base64")}`;
 			seen.push({ path: url.pathname, auth: req.headers.authorization, version: req.headers["x-langfuse-ingestion-version"] as string | undefined });
 			const json = (status: number, body: unknown) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+			// A connection that is accepted and then reset, as the published port did on a runner just after the container was healthy.
+			if (url.pathname === "/api/public/health" && (options.resetHealth ?? 0) > 0) return options.resetHealth!-- && req.socket.destroy();
+			if (url.pathname === "/api/public/otel/v1/traces" && options.resetIngest) return req.socket.destroy();
 			if (url.pathname === "/api/public/health") return json(200, { status: "OK", version: "stand-in" });
 			if (!authorized) return json(401, { message: "Invalid credentials" });
 			if (url.pathname === "/api/public/otel/v1/traces" && req.method === "POST") {
@@ -161,6 +164,30 @@ describe("the Langfuse smoke script", () => {
 		wrong.server.close();
 		expect(refused.code).toBe(1);
 		expect(refused.out).toMatch(/FAIL\s+Langfuse accepted the batch \(HTTP 401\)/);
+	}, 60_000);
+
+	it("waits, for a bounded time, for the health endpoint a published port resets at first, and says what it saw", async () => {
+		const langfuse = standIn(keys, { ingest: true, resetHealth: 3 });
+		const result = await smoke({ LANGFUSE_URL: await langfuse.listen(), LANGFUSE_PUBLIC_KEY: keys.pk, LANGFUSE_SECRET_KEY: keys.sk, LANGFUSE_SMOKE_WAIT_SECONDS: "20", LANGFUSE_HEALTH_WAIT_SECONDS: "30" });
+		langfuse.server.close();
+		expect(result.out.match(/wait {2}\/api\/public\/health: \S+ \(attempt \d+/g)).toHaveLength(3);
+		expect(result.out).toMatch(/wait {2}\/api\/public\/health: (ECONNRESET|UND_ERR_SOCKET|other side closed)/);
+		expect(result.out).toMatch(/ok {4}Langfuse answers \/api\/public\/health \(version stand-in\)/);
+		expect(result.code).toBe(0);
+	}, 60_000);
+
+	it("still fails, with the last reason, when the health endpoint never answers, and when ingestion is reset", async () => {
+		const down = standIn(keys, { ingest: true, resetHealth: 1_000_000 });
+		const failed = await smoke({ LANGFUSE_URL: await down.listen(), LANGFUSE_PUBLIC_KEY: keys.pk, LANGFUSE_SECRET_KEY: keys.sk, LANGFUSE_SMOKE_WAIT_SECONDS: "5", LANGFUSE_HEALTH_WAIT_SECONDS: "2" });
+		down.server.close();
+		expect(failed.code).toBe(1);
+		expect(failed.out).toMatch(/FAIL {2}Langfuse answers \/api\/public\/health \(last: \S+\)/);
+		const reset = standIn(keys, { ingest: true, resetIngest: true });
+		const refused = await smoke({ LANGFUSE_URL: await reset.listen(), LANGFUSE_PUBLIC_KEY: keys.pk, LANGFUSE_SECRET_KEY: keys.sk, LANGFUSE_SMOKE_WAIT_SECONDS: "3" });
+		reset.server.close();
+		expect(refused.code).toBe(1);
+		expect(refused.out).toMatch(/FAIL {2}Langfuse accepted the batch/);
+		expect(refused.out).not.toContain("wait  /api/public/health");
 	}, 60_000);
 });
 

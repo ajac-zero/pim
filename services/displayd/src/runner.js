@@ -53,8 +53,8 @@ if [ -x "$PIM_DRIVER_BIN" ]; then
 fi
 sleep 0.5
 touch "$PIM_DIR/ready"
-wait -n
-STATUS=$?
+STATUS=0
+wait -n || STATUS=$?
 {
 	echo "child exited with status $STATUS"
 	for entry in "xvnc:$XVNC_PID" "dbus:$DBUS_PID" "openbox:$OPENBOX_PID" "atspi:$ATSPI_PID" "driver:$DRIVER_PID"; do

@@ -74,7 +74,7 @@ export class Projector {
 			for (const commit of commits) {
 				// Gapless: the next commit is the next number. A hole is a commit not visible yet; it is waited for.
 				if (Number(commit.commitSeq) !== expected + 1) return applied;
-				const status = await this.#applyCommit(ownerId, partitionId, commit, mark);
+				const status = await this.#applyCommit(ownerId, partitionId, commit, expected);
 				if (status === "reset") return applied;
 				if (status === "applied") applied++;
 				expected++;
@@ -101,21 +101,25 @@ export class Projector {
 
 	/** Applies one event as a commit of its own; false when it was applied before or is not one Live projects. */
 	async apply(event: RuntimeOutboxEvent): Promise<boolean> {
-		return (await this.#applyCommit(event.ownerId, event.partitionId, { commitSeq: event.commitSeq, committedAt: new Date(event.committedAt), events: [event] }, 0)) === "applied";
+		return (await this.#applyCommit(event.ownerId, event.partitionId, { commitSeq: event.commitSeq, committedAt: new Date(event.committedAt), events: [event] }, null)) === "applied";
 	}
 
-	/** Applies every event of a commit in one transaction; reports whether it was applied, skipped as already applied, or stopped because a rebuild reset the watermark below `minWatermark`. */
-	async #applyCommit(ownerId: string, partitionId: string, commit: CommitUnit, minWatermark: number): Promise<"applied" | "skipped" | "reset"> {
+	/** Applies every event of a commit in one transaction; reports whether it was applied, skipped as already applied, or stopped because a rebuild reset the watermark behind `expectedPredecessor`. */
+	async #applyCommit(ownerId: string, partitionId: string, commit: CommitUnit, expectedPredecessor: number | null): Promise<"applied" | "skipped" | "reset"> {
 		const events = commit.events.filter((event) => event.projectionVersion === this.version);
 		if (events.length === 0 && commit.events.length > 0) return "skipped";
 		const hints: { topic: string; cursor: string }[] = [];
 		const status = await withOwner(this.#pool, ownerId, async (client) => {
 			// Serialize against an owner-wide rebuild (exclusive) while letting partitions of the same owner project concurrently (shared).
 			await client.query("SELECT pg_advisory_xact_lock_shared(hashtext('pim_projection'), hashtext($1))", [ownerId]);
-			// One projector at a time per partition: the watermark row is the lock.
-			await client.query("INSERT INTO pim_projection.projection_watermarks (owner_id, partition_id, projection_version) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [ownerId, partitionId, this.version]);
-			const mark = await client.query<{ projected_seq: string }>("SELECT projected_seq FROM pim_projection.projection_watermarks WHERE partition_id = $1 AND projection_version = $2 FOR UPDATE", [partitionId, this.version]);
-			if (minWatermark > 0 && num(mark.rows[0]?.projected_seq) < minWatermark) return "reset" as const;
+			// One projector at a time per partition: the watermark row is the lock. If draining a commit whose predecessor must already be projected and a rebuild cleared the partition, stop the stale batch without recreating a zero watermark.
+			let mark = await client.query<{ projected_seq: string }>("SELECT projected_seq FROM pim_projection.projection_watermarks WHERE partition_id = $1 AND projection_version = $2 FOR UPDATE", [partitionId, this.version]);
+			if (mark.rowCount === 0) {
+				if (expectedPredecessor !== null && expectedPredecessor > 0) return "reset" as const;
+				await client.query("INSERT INTO pim_projection.projection_watermarks (owner_id, partition_id, projection_version) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [ownerId, partitionId, this.version]);
+				mark = await client.query<{ projected_seq: string }>("SELECT projected_seq FROM pim_projection.projection_watermarks WHERE partition_id = $1 AND projection_version = $2 FOR UPDATE", [partitionId, this.version]);
+			}
+			if (expectedPredecessor !== null && num(mark.rows[0]?.projected_seq) < expectedPredecessor) return "reset" as const;
 			const fresh = await client.query("INSERT INTO pim_projection.projection_applied (owner_id, partition_id, commit_seq, projection_version) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", [ownerId, partitionId, commit.commitSeq.toString(), this.version]);
 			if (fresh.rowCount === 0) return "skipped" as const;
 			// A commit has one cursor, so a topic gets one row per commit: several events for it fold into a batch.

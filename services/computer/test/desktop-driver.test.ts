@@ -69,16 +69,18 @@ describe("Pim's desktop driver on parsing", () => {
 		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 		const { port } = server.address() as { port: number };
 		try {
-			// Open a POST with an incomplete body and destroy the socket mid-stream so `for await (req)` throws.
-			await new Promise<void>((resolve) => {
-				const socket = net.connect(port, "127.0.0.1", () => {
-					socket.write("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Length: 100\r\n\r\n{\"partial\":");
-					setTimeout(() => {
-						socket.destroy();
-						resolve();
-					}, 20);
+			// Wait until the server has entered `for await (req)` and received the partial body chunk, then destroy the socket mid-stream and wait for the server-side request to close.
+			let socket!: net.Socket;
+			const aborted = new Promise<void>((resolve) => {
+				server.once("request", (req) => {
+					req.once("data", () => socket.destroy());
+					req.once("close", () => resolve());
 				});
 			});
+			socket = net.connect(port, "127.0.0.1", () => {
+				socket.write("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Length: 100\r\n\r\n{\"partial\":");
+			});
+			await aborted;
 			const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
 				method: "POST",
 				headers: { authorization: "Bearer secret", "content-type": "application/json" },

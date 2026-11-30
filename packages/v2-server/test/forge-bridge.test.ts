@@ -99,6 +99,9 @@ describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 		expect(heard[0]).toContain(`[Coding thread ${threadId}] It finished its turn.\nState: `);
 		expect(heard[0]).toContain("Detail: Opened a pull request.");
 		expect(heard[0]).toContain("It last said:\ndone");
+		expect(heard[0]).toContain("It pushes its own branch and opens its own pull request when its work is ready.");
+		expect(heard[0]).toContain("You may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.");
+		expect(heard[0]).not.toMatch(/a person merges it|you cannot/);
 		// Delivered rows are not delivered again, and the same wake sent again is the same command.
 		expect(await wakes()).toBe(0);
 		await store.locked(threadId, (q) => store.emitCompletionWake(q, { threadId, chatId: chat }, "op-2", "completed", "Opened a pull request."));

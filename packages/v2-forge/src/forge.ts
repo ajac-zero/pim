@@ -551,7 +551,7 @@ export class Forge {
 
 	/**
 	 * The only way onto the default branch: fast-forward, else rebase, never force; a conflict aborts and changes nothing.
-	 * A sandbox thread's branch is pushed first if its own push didn't leave it on the host; an Amp thread's work is already on the host, pushed by Amp, so it is merged from there. The agents themselves push their own branch and open a pull request, which a person merges.
+	 * A sandbox thread's branch is pushed first if its own push didn't leave it on the host; an Amp thread's work is already on the host, pushed by Amp, so it is merged from there. The agents themselves push their own branch and open a pull request; merging requires user authorization, applicable approvals and repository branch protection.
 	 */
 	async merge(actor: Actor, ref: string): Promise<Gated<{ outcome: "merged" | "conflict"; method?: string; detail?: string; sha?: string; base: string }>> {
 		const t = await this.own(actor, ref);

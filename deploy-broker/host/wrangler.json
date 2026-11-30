@@ -1,0 +1,41 @@
+{
+	"name": "pim-host",
+	"main": "index.js",
+	"compatibility_date": "2026-01-01",
+	"worker_loaders": [
+		{
+			"binding": "LOADER"
+		}
+	],
+	"r2_buckets": [
+		{
+			"binding": "APPS",
+			"bucket_name": "apps"
+		}
+	],
+	"kv_namespaces": [
+		{
+			"binding": "KV",
+			"id": "pim-apps"
+		}
+	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "SQLDB",
+				"class_name": "SqlDb"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"SqlDb"
+			]
+		}
+	],
+	"vars": {
+		"BASE_DOMAIN": "deploy.localhost"
+	}
+}

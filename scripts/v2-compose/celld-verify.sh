@@ -50,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 
 "$COMPOSE_DIR/init-env.sh" http://localhost:8088 --image pim:v2-celld-verify --web-image pim-web:v2-celld-verify >/dev/null
-echo 'PIM_DEPLOY_DOMAIN=http://deploy.localhost:8088' >> "$COMPOSE_DIR/.env"
+printf 'PIM_DEPLOY_DOMAIN=http://deploy.localhost:8088\nPIM_DEPLOY_SITE=http://*.deploy.localhost:8088\n' >> "$COMPOSE_DIR/.env"
 env_get() { sed -n "s/^$1=//p" "$COMPOSE_DIR/.env" | tail -1; }
 CELLD_KEY="$(env_get CELLD_S3_ACCESS_KEY)"; CELLD_SECRET="$(env_get CELLD_S3_SECRET_KEY)"
 ADMIN_KEY="$(env_get SEAWEED_ACCESS_KEY)"; ADMIN_SECRET="$(env_get SEAWEED_SECRET_KEY)"
@@ -105,7 +105,7 @@ step "(c) the network around celld"
 networks_of() { docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$1"; }
 [ "$(networks_of "$CID")" = "${P}_deploy " ] && pass "celld is on the deploy network and no other"
 for service in postgres nats pgbouncer gate runner seaweedfs; do
-	networks_of "$("$C" ps -q $service)" | grep -q "${P}_deploy" && die "$service is on the deploy network"
+	networks_of "$("$C" ps -q $service)" | grep -q "${P}_deploy " && die "$service is on the deploy network"
 done
 pass "postgres, nats, pgbouncer, gate, runner and seaweedfs are not on it"
 ip_of() { docker inspect -f "{{(index .NetworkSettings.Networks \"${P}_internal\").IPAddress}}" "$("$C" ps -q "$1")"; }

@@ -75,13 +75,14 @@ services:
       PIM_APPS_DOMAIN: ${PIM_APPS_DOMAIN:-apps.invalid}
       PIM_APPS_SITE: ${PIM_APPS_SITE:-*.${PIM_APPS_DOMAIN:-apps.invalid}}
       PIM_DEPLOY_DOMAIN: ${PIM_DEPLOY_DOMAIN:-deploy.invalid}
+      PIM_DEPLOY_SITE: ${PIM_DEPLOY_SITE:-*.${PIM_DEPLOY_DOMAIN:-deploy.invalid}}
       PIM_ACME_EMAIL: ${PIM_ACME_EMAIL:-}
       PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
-    networks: [internal, edge, deploy]
+    networks: [internal, edge, deploy, deploy-control]
     depends_on:
       gate: { condition: service_healthy }
       live: { condition: service_healthy }
@@ -217,6 +218,8 @@ services:
       CELLD_MAX_RSS_MB: "768"
       # One node has no fleet to wait for.
       CELLD_READY_FLEET_GATE_MS: "0"
+      # How soon a new deploy (the pointer the deploy broker writes to the bucket) is adopted: the default is 30 seconds, which a person waiting for their app to change feels.
+      CELLD_DEPLOY_POLL_S: "5"
     volumes: [celld-state:/var/lib/celld]
     networks: [deploy]
     depends_on:
@@ -240,7 +243,7 @@ services:
     user: "65534"
     mem_limit: 64m
     entrypoint: ["socat", "TCP-LISTEN:8333,fork,reuseaddr", "TCP:seaweedfs:8333"]
-    networks: [internal, deploy]
+    networks: [internal, deploy, deploy-control]
     depends_on:
       seaweedfs: { condition: service_healthy }
     healthcheck:
@@ -248,6 +251,62 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  # The deploy broker (deploy-broker/): the one way to celld. A space's machine (pim-computer's token, which `pim-deploy` sends) asks it to publish an app; it asks the Gate which space that is, applies
+  # the quotas and the one-app-per-fleet rule, audits, and runs `celld deploy` with the bucket key that only it and celld hold. It is on `deploy-control` only (internal: true: no internet, and no
+  # route to PostgreSQL, NATS or SeaweedFS's own ports) with the three things it needs: Caddy, which sends it `/api/deploy/*` on the Pim's own domain, the Gate, which says who a machine is, and the `deploy-s3`
+  # relay to the bucket. celld, which runs the app's code, is not on it.
+  # Operator notes: it needs PIM_DEPLOY_DOMAIN to give an app an address (without it every deploy is refused, saying so); its state (what is deployed, the source a rollback returns to, audit.jsonl) is the
+  # deploy-broker-state volume; the quotas are the PIM_DEPLOY_* variables below.
+  deploy-broker:
+    build: { context: ../.., dockerfile: deploy-broker/Dockerfile, additional_contexts: { celld: "service:celld" } }
+    image: pim-deploy-broker:local
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # esbuild bundles an app here, and a bundle is bounded by PIM_DEPLOY_MAX_UNPACKED_BYTES; a runaway one hits this, not the host.
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
+    pids_limit: 256
+    # No env_file: the broker gets the ingress secret, celld's bucket key and its own settings, and none of Pim's other secrets.
+    environment:
+      PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+      DEPLOY_GATE_URL: http://gate:8080
+      DEPLOY_BUCKET: ${CELLD_S3_BUCKET:-celld-fleet}
+      DEPLOY_S3_ENDPOINT: http://deploy-s3:8333
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${CELLD_S3_ACCESS_KEY:?}
+      AWS_SECRET_ACCESS_KEY: ${CELLD_S3_SECRET_KEY:?}
+      DEPLOY_DOMAIN: ${PIM_DEPLOY_DOMAIN:-}
+      DEPLOY_MAX_BUNDLE_BYTES: ${PIM_DEPLOY_MAX_BUNDLE_BYTES:-8388608}
+      DEPLOY_MAX_UNPACKED_BYTES: ${PIM_DEPLOY_MAX_UNPACKED_BYTES:-33554432}
+      DEPLOY_MAX_FILES: ${PIM_DEPLOY_MAX_FILES:-1000}
+      DEPLOY_MIN_INTERVAL_S: ${PIM_DEPLOY_MIN_INTERVAL_S:-30}
+      DEPLOY_MAX_PER_HOUR: ${PIM_DEPLOY_MAX_PER_HOUR:-20}
+      DEPLOY_KEEP: ${PIM_DEPLOY_KEEP:-5}
+      DEPLOY_MAX_APPS_PER_SPACE: ${PIM_DEPLOY_MAX_APPS_PER_SPACE:-10}
+      DEPLOY_MAX_APPS: ${PIM_DEPLOY_MAX_APPS:-50}
+      DEPLOY_MAX_BYTES_PER_SPACE: ${PIM_DEPLOY_MAX_BYTES_PER_SPACE:-134217728}
+      DEPLOY_MAX_BYTES: ${PIM_DEPLOY_MAX_BYTES:-1073741824}
+      DEPLOY_MAX_PER_HOUR_TOTAL: ${PIM_DEPLOY_MAX_PER_HOUR_TOTAL:-200}
+      DEPLOY_MAX_BUILDS: ${PIM_DEPLOY_MAX_BUILDS:-2}
+      DEPLOY_APP_CPU_MS: ${PIM_DEPLOY_APP_CPU_MS:-10000}
+      DEPLOY_APP_SUBREQUESTS: ${PIM_DEPLOY_APP_SUBREQUESTS:-100}
+    volumes: [deploy-broker-state:/data]
+    networks: [deploy-control]
+    depends_on:
+      gate: { condition: service_healthy }
+      deploy-s3: { condition: service_healthy }
+      celld-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
 
   # Creates celld's bucket, as objects-init does Pim's. The `celld` identity in seaweedfs/s3.json.template can use this bucket and no other.
   celld-init:
@@ -275,6 +334,8 @@ services:
   gate:
     <<: *pim
     command: ["gate"]
+    # `deploy-control` is how the deploy broker asks it who a machine is.
+    networks: [internal, deploy-control]
     environment: { <<: [*pim-env, *openshell-env], PIM_ROLE: gate, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
     volumes: *openshell-client
     depends_on: *pim-deps
@@ -489,6 +550,8 @@ networks:
   traces: { name: pim-traces }
   # celld and what only it needs (the S3 relay, Caddy's way to its Worker listener). `internal: true` gives it no gateway: no internet, no host, no cloud metadata address.
   deploy: { internal: true }
+  # The deploy broker's: Caddy, the Gate, the S3 relay and the broker, with no gateway, so a broker that is taken over has no internet, no database, no NATS and no object store but its own bucket.
+  deploy-control: { internal: true }
   # pim-computer's own: it reaches the host (and so the stack's published ports) and the internet, and nothing inside the stack.
   computer: {}
 
@@ -500,6 +563,7 @@ volumes:
   postgres-data: {}
   seaweedfs-data: {}
   celld-state: {}
+  deploy-broker-state: {}
   caddy-data: {}
   caddy-config: {}
   prometheus-data: {}

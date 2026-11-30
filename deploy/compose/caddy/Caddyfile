@@ -4,6 +4,10 @@
 {
 	email {$PIM_ACME_EMAIL}
 	# Caddy trusts no client's X-Forwarded-*, and sets its own.
+	# A certificate for an app's address, `<name>.<PIM_DEPLOY_DOMAIN>`, is made when the name is first asked for, and only for an app the deploy broker has: a wildcard certificate needs a DNS challenge.
+	on_demand_tls {
+		ask http://deploy-broker:8080/ask
+	}
 }
 
 (headers) {
@@ -57,6 +61,16 @@
 		}
 	}
 
+	# The deploy broker (deploy-broker/): what a space's machine sends with `pim-deploy`. Under /api, so the web app never sees it, and before the backend's own list, so the Gate does not.
+	@deploy path /api/deploy /api/deploy/*
+	handle @deploy {
+		reverse_proxy deploy-broker:8080 {
+			import headers
+			health_uri /healthz
+			health_interval 5s
+		}
+	}
+
 	# What the backend owns, by path prefix (web-host/src/routes.js is the one list; a test fails when this differs from it). Everything else is the web app, served by the
 	# web host from its own container: the interface is released on its own, and the Gate serves no static file.
 	@backend path /api /api/* /auth /auth/* /health /health/* /install.sh /install.sh/* /mcp /mcp/* /oauth /oauth/* /.well-known /.well-known/* /images /images/* /app-pages /app-pages/* /hosted /hosted/* /p /p/* /snapshot /snapshot/* /live /live/* /__dev /__dev/* /pim-computer.ts /pim-computer.ts/* /pim-host.ts /pim-host.ts/* /triggers-host.ts /triggers-host.ts/* /triggers-runtime.ts /triggers-runtime.ts/* /triggers-adapters /triggers-adapters/* /displayd.tar.gz /displayd.tar.gz/*
@@ -102,12 +116,24 @@
 	}
 }
 
-# celld's Worker listener (the app an agent deployed to it). It has its own origin, so nothing here shares cookies or storage with Pim, and no Pim secret or header is sent to it: the code behind
-# it is not trusted with them. PIM_DEPLOY_DOMAIN unset leaves only `deploy.invalid`, which nothing resolves.
-{$PIM_DEPLOY_DOMAIN} {
+# celld's host Worker, which serves every app an agent deployed (see deploy-broker/): each app at `<name>.<PIM_DEPLOY_DOMAIN>`, and the domain itself, which answers 404. They have their own origins, so nothing here shares
+# cookies or storage with Pim, and no Pim secret or header is sent to them: the code behind them is not trusted with them. PIM_DEPLOY_DOMAIN unset leaves only `deploy.invalid`, which nothing resolves.
+(deploy_upstream) {
 	encode zstd gzip
 	reverse_proxy celld:8080 {
 		health_uri /.well-known/celld/health
 		health_interval 5s
 	}
+}
+
+{$PIM_DEPLOY_DOMAIN} {
+	import deploy_upstream
+}
+
+# PIM_DEPLOY_SITE is `*.<PIM_DEPLOY_DOMAIN>` unless .env sets it (a plain-HTTP trial sets `http://*.deploy.localhost:8088`, see compose.yaml).
+{$PIM_DEPLOY_SITE} {
+	tls {
+		on_demand
+	}
+	import deploy_upstream
 }

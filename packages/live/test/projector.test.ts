@@ -157,6 +157,28 @@ live("projections over PostgreSQL", () => {
 		expect((await db.admin.query("SELECT what FROM pim_runtime.effects_ledger ORDER BY id")).rows.map((row) => row.what)).toEqual(["model call billed once", "tool ran once"]);
 	});
 
+	it("rebuilds without deadlocking when another projector drains the same owner concurrently", async () => {
+		await history();
+		const a = new Projector(db.pool);
+		const b = new Projector(db.pool);
+		await a.drainAll();
+		const expected = await views();
+		let draining = true;
+		const drainer = (async () => {
+			while (draining) await b.drainAll();
+		})();
+		try {
+			for (let round = 0; round < 10; round++) {
+				await a.rebuild(ADA);
+			}
+		} finally {
+			draining = false;
+			await drainer;
+		}
+		await a.drainAll();
+		expect(await views()).toEqual(expected);
+	});
+
 	it("waits at a gap in a partition's commits instead of skipping it", async () => {
 		await outbox.commit(P1, ADA, C1, "chat.meta", { title: "a" });
 		await db.admin.query("INSERT INTO pim_runtime.runtime_outbox (partition_id, commit_seq, projection_version, owner_id, public_chat_id, conversation_id, event_kind, payload) VALUES ($1, 3, 1, $2, $3, 1, 'chat.meta', '{\"title\":\"c\"}')", [P1, ADA, C1]);

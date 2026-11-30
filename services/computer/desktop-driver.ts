@@ -322,37 +322,48 @@ const text = (s: string): ToolResult => ({ content: [{ type: "text", text: s }] 
 /** The driver's MCP server: JSON-RPC over POST /mcp, answered as JSON, behind the bearer token. */
 export function driverServer(token: string, driver: ReturnType<typeof desktopDriver>): Server {
 	const send = (res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}) => {
+		if (res.writableEnded || res.destroyed) return;
 		res.writeHead(status, { ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers });
 		res.end(body === undefined ? undefined : JSON.stringify(body));
 	};
-	return createServer(async (req: IncomingMessage, res: ServerResponse) => {
-		if (req.headers.authorization !== `Bearer ${token}`) return send(res, 401, { error: "unauthorized" });
-		const chunks: Buffer[] = [];
-		for await (const chunk of req) chunks.push(chunk as Buffer);
-		if (req.url !== "/mcp") {
-			// cua-env-driver also streams its display over gRPC-Web; this one doesn't.
-			res.writeHead(200, { "content-type": "application/grpc-web+proto", "grpc-status": "12", "grpc-message": encodeURIComponent("Pim's desktop driver doesn't stream the display: watch the chat's browser instead.") });
-			return res.end();
-		}
-		if (req.method !== "POST") return send(res, 405);
-		let message: { id?: number | string; method?: string; params?: { name?: string; arguments?: Args } };
-		try {
-			message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-		} catch {
-			return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
-		}
-		const reply = (result: unknown, headers?: Record<string, string>) => send(res, 200, { jsonrpc: "2.0", id: message.id, result }, headers);
-		switch (message.method) {
-			case "initialize":
-				return reply({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "pim-desktop-driver", version: "1" } }, { "mcp-session-id": randomUUID() });
-			case "tools/list":
-				return reply({ tools: driver.tools.map((name) => ({ name, inputSchema: { type: "object" } })) });
-			case "tools/call":
-				return reply(await driver.call(String(message.params?.name ?? ""), message.params?.arguments ?? {}));
-			default:
-				if (message.id === undefined) return send(res, 202);
-				return send(res, 200, { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Unknown method ${message.method}` } });
-		}
+	return createServer((req: IncomingMessage, res: ServerResponse) => {
+		void (async () => {
+			if (req.headers.authorization !== `Bearer ${token}`) return send(res, 401, { error: "unauthorized" });
+			const chunks: Buffer[] = [];
+			for await (const chunk of req) chunks.push(chunk as Buffer);
+			if (req.url !== "/mcp") {
+				// cua-env-driver also streams its display over gRPC-Web; this one doesn't.
+				if (!res.writableEnded && !res.destroyed) {
+					res.writeHead(200, { "content-type": "application/grpc-web+proto", "grpc-status": "12", "grpc-message": encodeURIComponent("Pim's desktop driver doesn't stream the display: watch the chat's browser instead.") });
+					res.end();
+				}
+				return;
+			}
+			if (req.method !== "POST") return send(res, 405);
+			let message: { id?: number | string; method?: string; params?: { name?: string; arguments?: Args } };
+			try {
+				message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+			} catch {
+				return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+			}
+			const reply = (result: unknown, headers?: Record<string, string>) => send(res, 200, { jsonrpc: "2.0", id: message.id, result }, headers);
+			switch (message.method) {
+				case "initialize":
+					return reply({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "pim-desktop-driver", version: "1" } }, { "mcp-session-id": randomUUID() });
+				case "tools/list":
+					return reply({ tools: driver.tools.map((name) => ({ name, inputSchema: { type: "object" } })) });
+				case "tools/call":
+					return reply(await driver.call(String(message.params?.name ?? ""), message.params?.arguments ?? {}));
+				default:
+					if (message.id === undefined) return send(res, 202);
+					return send(res, 200, { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Unknown method ${message.method}` } });
+			}
+		})().catch((error: unknown) => {
+			// A client that disconnects mid-request aborts `for await (req)`: do not let that crash the driver process.
+			const message = error instanceof Error ? error.message : String(error);
+			console.error(`desktop-driver request error: ${message}`);
+			if (!res.headersSent && !res.writableEnded && !res.destroyed) send(res, 500, { error: "internal error" });
+		});
 	});
 }
 

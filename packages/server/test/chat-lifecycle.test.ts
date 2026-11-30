@@ -64,6 +64,7 @@ real("a chat over its life", () => {
 			return context && until(context.tokens) ? (context as { tokens: number; window: number; model: string }) : undefined;
 		}, 30_000);
 	const listed = async (chat: string) => (await web.call("GET", "/api/sessions")).json.sessions.find((s: { id: string }) => s.id === chat);
+	const sidebarOf = async (chat: string) => (await web.call("GET", "/api/snapshot/sidebar")).json.sessions.find((s: { chatId: string }) => s.chatId === chat) as { chatId: string; busy: boolean; unread: boolean; summary?: { compacting?: boolean } } | undefined;
 
 	beforeAll(async () => {
 		const stack = await createStack();
@@ -188,12 +189,14 @@ real("a chat over its life", () => {
 		faux.setResponses([async () => (await held, toolUse(fauxToolCall("send_to_user", { message: "Slow." })))] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "compact-busy", text: "slowly" })).status).toBe(202);
 		expect(await compact()).toMatchObject({ status: 409, json: { error: "busy" } });
-		// The sidebar follows the runtime a little behind. Once it shows the chat at work, the idle it shows after the turn is the turn's end, not the idle from before it began.
-		await waitFor("the sidebar to show the chat at work", async () => ((await listed(chat)).busy === true ? true : undefined), 30_000);
+		// The sidebar projection follows the runtime a little behind. Waiting on the sidebar snapshot (which reads `sidebar_session_projection` directly, not the inbox) ensures the projection
+		// has recorded this turn as busy before we release it, so seeing it become idle afterwards is guaranteed to reflect the turn's end rather than the pre-turn state.
+		await waitFor("the sidebar projection to show the chat at work", async () => ((await sidebarOf(chat))?.busy === true ? true : undefined), 30_000);
+		expect((await listed(chat)).busy).toBe(true);
 		release();
 		await waitFor("the slow turn to end", async () => (sentAndAnswered(await transcript(chat), "Slow.") ? true : undefined), 60_000);
 		expect((await transcript(chat)).some((e) => e.kind.includes("compaction"))).toBe(false);
-		await waitFor("the chat to be idle", async () => ((await listed(chat)).busy === false && (await web.call("GET", `/api/sessions/${chat}/pending`)).json.commands.every((c: { inboxAccepted: boolean }) => !c.inboxAccepted) ? true : undefined), 30_000);
+		await waitFor("the chat to be idle", async () => ((await sidebarOf(chat))?.busy === false && (await listed(chat)).busy === false && (await web.call("GET", `/api/sessions/${chat}/pending`)).json.commands.every((c: { inboxAccepted: boolean }) => !c.inboxAccepted) ? true : undefined), 30_000);
 		// Idle, it is compacted: the model is asked to summarise, the summary is in the transcript, and the context is smaller.
 		faux.setResponses([(ctx: { messages?: unknown[] }) => (JSON.stringify(ctx.messages?.[0] ?? "").includes("context summarization assistant") ? fauxAssistantMessage("SUMMARY: gamma words and a slow turn.") : fauxAssistantMessage("unexpected"))] as never);
 		const accepted = await compact({ commandId: "compact-1" });
@@ -201,7 +204,7 @@ real("a chat over its life", () => {
 		await waitFor("the compaction", async () => ((await transcript(chat)).some((e) => e.kind.includes("compaction")) ? true : undefined), 60_000);
 		const after = (await contextOf(chat, (tokens) => tokens < before)).tokens;
 		expect(after).toBeLessThan(before);
-		await waitFor("the chat to be done compacting", async () => ((await listed(chat)).busy === false && (await d.stack.admin.query("SELECT summary FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.summary.compacting === false ? true : undefined), 30_000);
+		await waitFor("the chat to be done compacting", async () => ((await sidebarOf(chat))?.busy === false && (await listed(chat)).busy === false && (await d.stack.admin.query("SELECT summary FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.summary.compacting === false ? true : undefined), 30_000);
 		// Nothing is deleted: every message is still in the transcript, and the summary's model call is in the usage ledger like an automatic compaction's.
 		expect(JSON.stringify(await transcript(chat))).toContain("gamma5000");
 		expect(await background()).toBe(calls + 1);

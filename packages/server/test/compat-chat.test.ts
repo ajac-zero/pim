@@ -527,6 +527,9 @@ describe("a chat's activity and the diagnostics of how its turns went", () => {
 
 		const activity = (await call(ada, "GET", `/api/sessions/${chat}/activity`)).body;
 		expect(activity).toMatchObject({ running: true });
+		// The session list reflects Live's busy projection even when no command is queued in the inbox.
+		expect((await call(ada, "GET", "/api/sessions")).body.sessions.find((s: any) => s.id === chat)).toMatchObject({ busy: true });
+		expect((await call(ada, "GET", "/api/snapshot/sidebar")).body.sessions.find((s: any) => s.chatId === chat)).toMatchObject({ busy: true });
 		const tools = activity.steps.filter((step: any) => step.kind === "tool");
 		// The call that ended took what the result's time says after the answer (3 s of it the model's); the one that did not is running now, with its declared timeout in ms.
 		expect(tools[0]).toMatchObject({ id: "call-a", name: "http_request", ms: 4_000, timeoutMs: 30_000, error: false });

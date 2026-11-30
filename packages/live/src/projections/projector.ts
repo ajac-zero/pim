@@ -17,7 +17,7 @@ import { withOwner } from "../owner-tx.ts";
 import { type CommitUnit, type OutboxSource, tableOutboxSource } from "./outbox-source.ts";
 import type { Pulse } from "../server/pulse.ts";
 
-const TABLES = ["chat_transcript_projection", "sidebar_session_projection", "coding_thread_projection", "live_event_log", "live_stream_heads", "projection_applied", "projection_watermarks"];
+const TABLES = ["projection_watermarks", "projection_applied", "chat_transcript_projection", "sidebar_session_projection", "coding_thread_projection", "live_event_log", "live_stream_heads"];
 
 export type ProjectorOptions = {
 	/** Announces new events after they commit. Optional: a Live service finds them in PostgreSQL either way. */
@@ -74,7 +74,9 @@ export class Projector {
 			for (const commit of commits) {
 				// Gapless: the next commit is the next number. A hole is a commit not visible yet; it is waited for.
 				if (Number(commit.commitSeq) !== expected + 1) return applied;
-				if (await this.#applyCommit(ownerId, partitionId, commit)) applied++;
+				const status = await this.#applyCommit(ownerId, partitionId, commit, true);
+				if (status === "reset") return applied;
+				if (status === "applied") applied++;
 				expected++;
 			}
 			if (commits.length < batch) return applied;
@@ -99,30 +101,33 @@ export class Projector {
 
 	/** Applies one event as a commit of its own; false when it was applied before or is not one Live projects. */
 	async apply(event: RuntimeOutboxEvent): Promise<boolean> {
-		return this.#applyCommit(event.ownerId, event.partitionId, { commitSeq: event.commitSeq, committedAt: new Date(event.committedAt), events: [event] });
+		return (await this.#applyCommit(event.ownerId, event.partitionId, { commitSeq: event.commitSeq, committedAt: new Date(event.committedAt), events: [event] }, false)) === "applied";
 	}
 
-	/** Applies every event of a commit in one transaction; false when the commit was applied before. */
-	async #applyCommit(ownerId: string, partitionId: string, commit: CommitUnit): Promise<boolean> {
+	/** Applies every event of a commit in one transaction; reports whether it was applied, skipped as already applied, or stopped because a rebuild reset the watermark. */
+	async #applyCommit(ownerId: string, partitionId: string, commit: CommitUnit, requireSequential: boolean): Promise<"applied" | "skipped" | "reset"> {
 		const events = commit.events.filter((event) => event.projectionVersion === this.version);
-		if (events.length === 0 && commit.events.length > 0) return false;
+		if (events.length === 0 && commit.events.length > 0) return "skipped";
 		const hints: { topic: string; cursor: string }[] = [];
-		const done = await withOwner(this.#pool, ownerId, async (client) => {
+		const status = await withOwner(this.#pool, ownerId, async (client) => {
+			// Serialize against an owner-wide rebuild (exclusive) while letting partitions of the same owner project concurrently (shared).
+			await client.query("SELECT pg_advisory_xact_lock_shared(hashtext('pim_projection'), hashtext($1))", [ownerId]);
 			// One projector at a time per partition: the watermark row is the lock.
 			await client.query("INSERT INTO pim_projection.projection_watermarks (owner_id, partition_id, projection_version) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [ownerId, partitionId, this.version]);
-			await client.query("SELECT 1 FROM pim_projection.projection_watermarks WHERE partition_id = $1 AND projection_version = $2 FOR UPDATE", [partitionId, this.version]);
+			const mark = await client.query<{ projected_seq: string }>("SELECT projected_seq FROM pim_projection.projection_watermarks WHERE partition_id = $1 AND projection_version = $2 FOR UPDATE", [partitionId, this.version]);
+			if (requireSequential && Number(commit.commitSeq) > num(mark.rows[0]?.projected_seq) + 1) return "reset" as const;
 			const fresh = await client.query("INSERT INTO pim_projection.projection_applied (owner_id, partition_id, commit_seq, projection_version) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", [ownerId, partitionId, commit.commitSeq.toString(), this.version]);
-			if (fresh.rowCount === 0) return false;
+			if (fresh.rowCount === 0) return "skipped" as const;
 			// A commit has one cursor, so a topic gets one row per commit: several events for it fold into a batch.
 			const emitted = new Map<string, Emitted[]>();
 			for (const event of events) if (PROJECTED_KINDS.includes(event.eventKind)) await this.#project(client, { ...event, payload: withoutNul(event.payload) as RuntimeOutboxEvent["payload"] }, emitted);
 			for (const [topic, list] of emitted) hints.push(await this.#log(client, ownerId, partitionId, commit.commitSeq, topic, list));
 			await client.query("UPDATE pim_projection.projection_watermarks SET projected_seq = greatest(projected_seq, $3), updated_at = now() WHERE partition_id = $1 AND projection_version = $2", [partitionId, this.version, commit.commitSeq.toString()]);
-			return true;
+			return "applied" as const;
 		});
 		// After the commit, and only a hint: if this is lost, Live finds the rows in PostgreSQL.
-		if (done && this.#pulse) for (const { topic, cursor } of hints) await this.#pulse.publish(topic, { ownerId: ownerId as OwnerId, cursor }).catch(() => {});
-		return done;
+		if (status === "applied" && this.#pulse) for (const { topic, cursor } of hints) await this.#pulse.publish(topic, { ownerId: ownerId as OwnerId, cursor }).catch(() => {});
+		return status;
 	}
 
 	async #project(client: PoolClient, event: RuntimeOutboxEvent, emitted: Map<string, Emitted[]>): Promise<void> {
@@ -240,6 +245,7 @@ export class Projector {
 	 */
 	async rebuild(ownerId: string): Promise<number> {
 		await withOwner(this.#pool, ownerId, async (client) => {
+			await client.query("SELECT pg_advisory_xact_lock(hashtext('pim_projection'), hashtext($1))", [ownerId]);
 			for (const table of TABLES) await client.query(`DELETE FROM pim_projection.${table}`);
 		});
 		let applied = 0;

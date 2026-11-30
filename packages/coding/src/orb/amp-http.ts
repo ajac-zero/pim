@@ -41,7 +41,6 @@ export const AMP_MAX_TOOL_VALUE_CHARS = 500;
 export const AMP_MAX_TOOL_OUTPUT_CHARS = 32_000;
 /** The windows of a thread's tail tried in turn, while a response is over the size cap. */
 const TAIL_WINDOWS = [200, 80, 30, 10];
-const AGENT_MODES = new Set(["low", "medium", "high", "ultra"]);
 
 /** Stored in the thread DO. claim must atomically insert only when absent. */
 export interface AmpHttpStore {
@@ -190,6 +189,14 @@ export class AmpHttpOrbClient implements OrbClient {
 		if (previous && "thread" in previous) return previous.thread;
 		// Resolving creates nothing, so a failure here never reserves the start.
 		const projectID = await this.#project(repositoryURL);
+		let agentMode = typeof start.mode === "string" ? start.mode.trim() : "";
+		if (!agentMode) {
+			const result = await this.#call("listAgentModes", { client: "model-picker" });
+			const modes = (Array.isArray(result) ? result : []).map(object).filter((mode) => typeof mode.key === "string" && mode.key.trim());
+			const selected = modes.find((mode) => object(mode.pickerModel).startsNewThreads === true) ?? modes[0];
+			if (typeof selected?.key !== "string") throw new AmpRejectedError("Amp returned no model for new threads; choose a model in Amp or specify one in the coding profile");
+			agentMode = selected.key;
+		}
 		if (previous || !await this.options.store.claim(key, { pending: true })) {
 			const saved = await this.options.store.get(key) as StartRecord;
 			if (saved && "thread" in saved) return saved.thread;
@@ -202,7 +209,8 @@ export class AmpHttpOrbClient implements OrbClient {
 		this.#sent = false;
 		try {
 			const result = object(await this.#call("createRemoteExecutorThread", {
-				agentMode: start.mode && AGENT_MODES.has(start.mode) ? start.mode : "medium",
+				agentMode,
+				...(typeof start.effort === "string" && start.effort.trim() ? { reasoningEffort: start.effort.trim() } : {}),
 				content: textContent(start.prompt),
 				features: [],
 				userState: userState(),

@@ -69,6 +69,8 @@ export class MockAmp {
 		switch (method) {
 			case "resolveProjectByRepositoryURLs":
 				return answer({ projectID: "proj-1" });
+			case "listAgentModes":
+				return answer([{ key: "openai/gpt-6.1-sol", pickerModel: { startsNewThreads: true } }]);
 			case "createRemoteExecutorThread": {
 				this.creates++;
 				const id = `T-mock${++this.n}`;

@@ -110,11 +110,39 @@ describe("the Compose homelab profile", () => {
 		const core = ["caddy", "postgres", "pgbouncer", "nats", "seaweedfs", "objects-init", "migrator", "gate", "live", "runner", "forge", "maintenance", "web"];
 		for (const name of core) expect(compose.services[name], name).toBeDefined();
 		for (const name of core) expect(compose.services[name].profiles, `${name} is core`).toBeUndefined();
-		const profiled: Record<string, string[]> = { canvas: ["canvas"], relay: ["computer"], coturn: ["computer"], "sandbox-manager": ["coding"], prometheus: ["observability"], grafana: ["observability"] };
+		const profiled: Record<string, string[]> = { canvas: ["canvas"], relay: ["computer"], coturn: ["computer"], "workspace-image": ["coding"], "openshell-pki": ["coding"], "openshell-client": ["coding"], "openshell-gateway": ["coding"], prometheus: ["observability"], grafana: ["observability"] };
 		for (const [name, profiles] of Object.entries(profiled)) expect(compose.services[name].profiles, name).toEqual(profiles);
 		// Nothing in the core waits for an optional service.
 		for (const name of core) for (const dep of Object.keys(compose.services[name].depends_on ?? {})) expect(core, `${name} depends on ${dep}`).toContain(dep);
 		expect(Object.keys(compose.services.runner.depends_on)).toEqual(expect.arrayContaining(["migrator", "pgbouncer", "nats", "objects-init"]));
+	});
+
+	it("runs coding sandboxes on a pinned OpenShell gateway that only the gate and forge roles can authenticate to, and that no sandbox can reach", () => {
+		const gateway = compose.services["openshell-gateway"];
+		const toml = read("deploy/compose/openshell/gateway.toml");
+		// Pinned by digest, as the runtime and supervisor images it starts are.
+		for (const image of [gateway.image, compose.services["openshell-pki"].image, toml.match(/sandbox_runtime_image\s*=\s*"([^"]+)"/)![1], toml.match(/supervisor_image\s*=\s*"([^"]+)"/)![1]]) expect(image, image).toMatch(/:0\.1\.10@sha256:[0-9a-f]{64}$/);
+		// The Docker socket is the gateway's alone; nothing else in the stack holds it.
+		for (const [name, service] of Object.entries<any>(compose.services)) {
+			const holds = JSON.stringify(service.volumes ?? []).includes("docker.sock");
+			expect(holds, name).toBe(name === "openshell-gateway");
+		}
+		// Its port is on the host's loopback only (the sandboxes' supervisors run in the host's network namespace), and it answers only clients of its own CA.
+		expect(gateway.ports).toEqual(["127.0.0.1:8080:8080"]);
+		expect(toml).toMatch(/\[openshell\.gateway\.mtls_auth\]\s+enabled = true/);
+		expect(toml).not.toMatch(/disable_tls|allow_unauthenticated_users\s*=\s*true/);
+		// Pim's roles cannot add a mount, a bind or a volume to a sandbox.
+		expect(toml).toMatch(/allow_driver_config\s*=\s*false/);
+		expect(toml).toMatch(/enable_bind_mounts\s*=\s*false/);
+		// Only the gate and forge roles get the client certificate, and not the CA's key or the token signing key.
+		for (const [name, service] of Object.entries<any>(compose.services)) expect(JSON.stringify(service.volumes ?? []).includes("openshell-client:"), name).toBe(["gate", "forge", "openshell-client"].includes(name));
+		// The Runner (which runs an agent's coding_stop) is given neither, so it leaves deleting an archived thread's sandbox to the forge role (`ForgeWorker.reapArchived`) and never reaches for the gateway.
+		for (const name of ["gate", "forge"]) expect(Object.keys(compose.services[name].environment), name).toEqual(expect.arrayContaining(["PIM_OPENSHELL_CA", "PIM_OPENSHELL_CERT", "PIM_OPENSHELL_KEY"]));
+		for (const name of ["runner", "live", "maintenance"]) expect(Object.keys(compose.services[name].environment), name).not.toContain("PIM_OPENSHELL_CA");
+		expect(compose.services["openshell-client"].command.join(" ")).toMatch(/\/pki\/ca\.crt \/pki\/client\/tls\.crt \/pki\/client\/tls\.key/);
+		expect(compose.services["openshell-client"].command.join(" ")).not.toMatch(/ca\.key|jwt/);
+		// No manager, agent daemon or egress proxy of Pim's is left in the stack.
+		for (const gone of ["sandbox-manager", "egress-proxy", "docker-socket-proxy"]) expect(compose.services[gone], gone).toBeUndefined();
 	});
 
 	it("makes the web app its own component: its own image, container and volume, no dependency on the backend, and nothing of it in the backend's image or services", () => {

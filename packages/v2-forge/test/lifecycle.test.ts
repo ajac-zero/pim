@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ForbiddenError } from "../src/errors";
 import { MAX_TOKEN_TTL_MS } from "../src/tokens";
 import { ESCALATED_STALL_MS } from "../src/stall";
@@ -243,6 +243,59 @@ describe("credentials, archive and cancellation", () => {
 		expect(s.objects.map.has(auto.object_key)).toBe(false);
 		await s.forge.deleteRemoteBranch(ada, t.threadId);
 		expect(() => host(s, "rev-parse", "--verify", `refs/heads/${branch}`)).toThrow();
+	});
+
+	// OpenShell refuses a client with no certificate: the Runner, which runs an agent's `coding_stop`, is not given one.
+	const unauthenticated = (s: Awaited<ReturnType<typeof stack>>, calls: string[]) =>
+		Object.assign(Object.create(s.sandboxes), {
+			destroy: async () => {
+				calls.push("destroy");
+				throw new Error("PIM_OPENSHELL_CA is not set: the OpenShell gateway is reached with mutual TLS");
+			},
+		});
+
+	it("an archive from a process that cannot reach the sandbox backend is recorded, and the forge role's sweep deletes the sandbox", async () => {
+		const t = await ready();
+		const calls: string[] = [];
+		const runner = s.forgeWith({ deferTeardown: true, compute: unauthenticated(s, calls) as never });
+		await runner.archive(ada, t.threadId);
+		// Archived at once, and the Runner never tried the gateway; the sandbox is still there for the forge role.
+		expect(calls).toEqual([]);
+		expect(await s.store.get(t.threadId)).toMatchObject({ state: "archived", computeTornDownAt: null });
+		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(true);
+		expect(await s.scheduler.slots("default")).not.toContain(t.threadId);
+		expect(await s.worker().reapArchived()).toContain(t.threadId);
+		const after = (await s.store.get(t.threadId))!;
+		expect(after.computeTornDownAt).toBeTruthy();
+		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(false);
+		// Nothing is left to do, and a second sweep does not touch it again.
+		expect(await s.worker().reapArchived()).not.toContain(t.threadId);
+	});
+
+	it("an archive whose sandbox deletion fails still archives the thread and is retried by the sweep until the sandbox is gone", async () => {
+		const t = await ready();
+		const calls: string[] = [];
+		const failing = s.forgeWith({ compute: unauthenticated(s, calls) as never });
+		const log = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			await expect(failing.archive(ada, t.threadId)).resolves.toBeUndefined();
+			expect(log).toHaveBeenCalledWith(expect.stringContaining("pim.forge.teardown_failed"));
+		} finally {
+			log.mockRestore();
+		}
+		expect(calls).toEqual(["destroy"]);
+		expect(await s.store.get(t.threadId)).toMatchObject({ state: "archived", computeTornDownAt: null });
+		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(true);
+		// A sweep that cannot delete it either keeps it for the next one.
+		const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			expect(await s.worker({ compute: unauthenticated(s, calls) as never }).reapArchived()).toEqual([]);
+		} finally {
+			quiet.mockRestore();
+		}
+		expect((await s.store.get(t.threadId))!.computeTornDownAt).toBeNull();
+		expect(await s.worker().reapArchived()).toContain(t.threadId);
+		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(false);
 	});
 
 	it("a running turn cancelled on another worker settles cancelled, not completed", async () => {

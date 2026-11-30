@@ -74,7 +74,7 @@ describe("what a change reaches", () => {
 		expect(s.packages.v2Server).toBe(true);
 		expect(s.jobs.web).toBe(false);
 		expect(s.images).toEqual({ backend: true, web: false, computer: true });
-		expect(scope("sandbox-manager/src/manager.js").daemons).toEqual(["sandbox-manager"]);
+		expect(scope("sandbox-manager/hostopsd/ops.js").daemons).toEqual(["sandbox-manager"]);
 		expect(scope("web-host/src/assets.js").daemons).toEqual(["web-host"]);
 		expect(scope("web-host/src/assets.js").images).toEqual({ backend: false, web: true, computer: false });
 		expect(scope("displayd/src/main.js").packages.v2Server).toBe(true);

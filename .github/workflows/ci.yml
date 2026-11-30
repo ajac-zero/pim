@@ -95,7 +95,7 @@ jobs:
           filter: pim-web...
       - run: pnpm --filter pim-web build
 
-  # The standalone daemons that were reached (displayd, sandbox-manager and its hostopsd, workspace-agentd, the deploy broker, the web host): `node --test`, each one's own tests.
+  # The standalone daemons that were reached (displayd, hostopsd (which lives in sandbox-manager/), workspace-agentd, the deploy broker, the web host): `node --test`, each one's own tests.
   daemons:
     needs: changes
     if: fromJSON(needs.changes.outputs.scope).jobs.daemons
@@ -108,7 +108,7 @@ jobs:
           for daemon in $(printf '%s' "$SCOPE" | jq -r '.daemons[]'); do
             case "$daemon" in
               displayd) globs="$globs displayd/test/*.test.js" ;;
-              sandbox-manager) globs="$globs sandbox-manager/test/*.test.js sandbox-manager/hostopsd/test/*.test.js" ;;
+              sandbox-manager) globs="$globs sandbox-manager/hostopsd/test/*.test.js" ;;
               workspace-agentd) globs="$globs workspace-agentd/test/*.test.mjs" ;;
               deploy-broker) globs="$globs deploy-broker/test/*.test.js" ;;
               web-host) globs="$globs web-host/test/*.test.js" ;;

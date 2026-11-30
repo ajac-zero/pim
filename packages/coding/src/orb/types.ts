@@ -21,6 +21,8 @@ export type OrbStart = {
 	readonly prompt: string;
 	/** The agent's own mode to run in, or null for its default. */
 	readonly mode: string | null;
+	/** The model's reasoning effort, or null for its default. */
+	readonly effort?: string | null;
 	/** A title for the thread, as the person sees it on the agent's site; null to let the agent name it. */
 	readonly title: string | null;
 	/** What makes `start` idempotent: the same key again is the thread the first call started, so a retry never starts a second agent. */

@@ -244,13 +244,17 @@ function messagesProvider(id: string, name: string, baseUrl: string, models: Con
 		models: models.map((m) => {
 			const catalogued = known.get(m.id) as any;
 			const { supportsMidConvoEffort: _e, supportsMidConvoSystemMessages: _s, supportsMidConvoToolChanges: _t, allowedFallbackModels: _f, ...compat } = catalogued?.compat ?? {};
+			const shape = described(m, 200_000);
 			return {
 				id: m.id,
 				name: m.name ?? m.id,
 				api: "anthropic-messages",
 				provider: id,
 				baseUrl,
-				...described(m, 200_000),
+				...shape,
+				// `thinking` is Anthropic's request parameter: pi-ai sends it (to turn thinking on, or `{type: "disabled"}`) for every model it believes reasons, and an endpoint that fronts another maker's model
+				// refuses it (OpenAI's: "Unknown parameter: 'thinking'"). `described` takes `reasoning` from any maker's catalog, so here a model that is not Claude reasons only when the person said so.
+				reasoning: m.reasoning ?? (catalogued || /^(anthropic\/)?claude/i.test(m.id) ? shape.reasoning : false),
 				...(catalogued ? { compat, ...(catalogued.thinkingLevelMap ? { thinkingLevelMap: catalogued.thinkingLevelMap } : {}) } : {}),
 			};
 		}),

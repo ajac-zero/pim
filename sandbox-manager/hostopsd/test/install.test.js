@@ -1,4 +1,4 @@
-// Runs up.sh and install.sh from a copy of the checkout's scripts, with fake curl, sudo, systemctl,
+// Runs install.sh from a copy of the checkout's scripts, with fake curl, sudo, systemctl,
 // docker and the other system tools first on PATH. Nothing touches the real system.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const REAL = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
-const MANAGER_TOKEN = 'mgr-secret-0123456789abcdef'
+const ENROLL_TOKEN = 'enroll-secret-0123456789abcdef'
 const ENROLLED = 'enrolled-token-0123456789abcdef'
 const OLD = 'installed-token-fedcba9876543210'
 const URL = 'https://pim.test'
@@ -28,7 +28,7 @@ case "$url" in
 $FAKE_DIST/SHASUMS256.txt) cat "$FAKE_DIST_ROOT/SHASUMS256.txt"; exit 0 ;;
 $FAKE_DIST/*.tar.gz) cat "$FAKE_DIST_ROOT/node.tar.gz"; exit 0 ;;
 */enroll)
-  [ "$bearer" = "${MANAGER_TOKEN}" ] || { echo 401; exit 0; }
+  [ "$bearer" = "${ENROLL_TOKEN}" ] || { echo 401; exit 0; }
   status=$(cat "$PIM/enroll_status" 2>/dev/null || echo 201)
   echo "enroll" >>"$PIM/calls"
   [ "$status" = 201 ] && echo '{"token":"${ENROLLED}"}' >"$out" || echo '{"error":"revoked"}' >"$out"
@@ -66,17 +66,18 @@ beforeEach(() => {
 	mkdirSync(`${tmp}/pim`)
 	mkdirSync(`${tmp}/etc`)
 	for (const [name, body] of Object.entries(FAKES)) {
-		writeFileSync(`${bin}/${name}`, body.replaceAll('${MANAGER_TOKEN}', MANAGER_TOKEN).replaceAll('${ENROLLED}', ENROLLED))
+		writeFileSync(`${bin}/${name}`, body.replaceAll('${ENROLL_TOKEN}', ENROLL_TOKEN).replaceAll('${ENROLLED}', ENROLLED))
 		chmodSync(`${bin}/${name}`, 0o755)
 	}
 	// A checkout holding the scripts under test, a git repository so install.sh can inspect it.
 	const checkout = `${tmp}/checkout`
 	mkdirSync(`${checkout}/sandbox-manager`, { recursive: true })
-	cpSync(`${REAL}/up.sh`, `${checkout}/sandbox-manager/up.sh`)
-	// up.sh tags the egress proxy's image by a hash of these.
-	for (const f of ['Dockerfile', 'package.json', 'src/proxy.js', 'src/proxy-main.js']) cpSync(`${REAL}/${f}`, `${checkout}/sandbox-manager/${f}`)
 	cpSync(`${REAL}/hostopsd`, `${checkout}/sandbox-manager/hostopsd`, { recursive: true, filter: (s) => !s.includes('/test') && !s.includes('/support') })
-	writeFileSync(`${checkout}/sandbox-manager/.env`, `MANAGER_TOKEN=${MANAGER_TOKEN}\n`)
+	// The stack's directory: pim.sh, which install.sh only looks for, and the .env that holds the secret a host enrolls with.
+	mkdirSync(`${checkout}/deploy/compose`, { recursive: true })
+	writeFileSync(`${checkout}/deploy/compose/pim.sh`, '#!/bin/sh\n')
+	chmodSync(`${checkout}/deploy/compose/pim.sh`, 0o755)
+	writeFileSync(`${checkout}/deploy/compose/.env`, `PIM_HOSTOPS_ENROLL_TOKEN=${ENROLL_TOKEN}\n`)
 	spawnSync('git', ['init', '-q'], { cwd: checkout })
 	spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '-A'], { cwd: checkout })
 	spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'c'], { cwd: checkout })
@@ -90,19 +91,17 @@ beforeEach(() => {
 		HOSTOPSD_STATE_DIR: `${tmp}/state`,
 		HOSTOPSD_UNIT_DIR: `${tmp}/units`,
 		HOSTOPS_URL: URL,
-		BUILD_SHA: 'abc1234',
 	}
 	mkdirSync(`${tmp}/units`)
 })
 afterEach(() => rmSync(tmp, { recursive: true, force: true }))
 
-const up = (over = {}) => spawnSync('bash', [`${tmp}/checkout/sandbox-manager/up.sh`], { env: { ...env, ...over }, encoding: 'utf8', stdin: 'ignore' })
 const install = (args = [], over = {}) =>
 	spawnSync('bash', [`${tmp}/checkout/sandbox-manager/hostopsd/install.sh`, '--checkout', `${tmp}/checkout`, ...args], { env: { ...env, FAKE_UID: '0', ...over }, encoding: 'utf8', input: '' })
 const noToken = (r) => {
 	assert.ok(!(r.stdout + r.stderr).includes(ENROLLED), 'credential printed')
-	assert.ok(!(r.stdout + r.stderr).includes(MANAGER_TOKEN), 'manager token printed')
-	assert.ok(!log().includes(ENROLLED) && !log().includes(MANAGER_TOKEN), 'secret on a command line')
+	assert.ok(!(r.stdout + r.stderr).includes(ENROLL_TOKEN), 'enroll token printed')
+	assert.ok(!log().includes(ENROLLED) && !log().includes(ENROLL_TOKEN), 'secret on a command line')
 }
 
 // A fake Node.js binary: node_major asks it for its major version with -p.
@@ -129,7 +128,7 @@ const makeMirror = () => {
 	return { root, url: 'http://dist.test' }
 }
 
-// The fake tools plus the real ones install.sh and up.sh need, with no node on PATH: the host the
+// The fake tools plus the real ones install.sh needs, with no node on PATH: the host the
 // daemon installs on may not have one at all.
 const binWithoutNode = () => {
 	const bin = `${tmp}/bin-no-node`
@@ -151,102 +150,84 @@ const nodeSh = `${REAL}/hostopsd/node.sh`
 const DIST = 'http://dist.test'
 const mirrorEnv = (mirror) => ({ PATH: `${tmp}/bin:${process.env.PATH}`, FAKE_DIST: mirror.url, FAKE_DIST_ROOT: mirror.root })
 
-describe('up.sh ensures hostopsd', () => {
-	test('first install enrolls through sudo and stores the credential only in /etc/hostopsd/env', () => {
-		const r = up()
+describe('installing for the stack on Compose', () => {
+	test('a first install enrolls with the stack\'s enroll token and stores the credential only in /etc/hostopsd/env', () => {
+		const r = install(['--url', URL])
 		assert.equal(r.status, 0, r.stderr)
-		// The proxy's image exists at its tag (the fake docker finds every image), so only the rest is built.
-		assert.match(log(), /^docker image inspect pim-egress-proxy:[0-9a-f]{16}$/m)
-		assert.doesNotMatch(log(), /compose build egress-proxy/)
-		assert.match(log(), /docker compose up -d --no-build/)
-		assert.match(log(), /sudo -n .*install\.sh --url https:\/\/pim\.test/)
-		assert.match(log(), /--node \S+\/node(\s|$)/)
 		assert.deepEqual(pimCalls(), ['enroll'])
 		assert.match(etcFile('env'), new RegExp(`^HOSTOPS_TOKEN=${ENROLLED}$`, 'm'))
+		assert.match(etcFile('env'), /^HOSTOPSD_STACK=compose$/m)
+		assert.match(etcFile('env'), new RegExp(`^PIM_COMPOSE_DIR=${tmp}/checkout/deploy/compose$`, 'm'))
+		assert.doesNotMatch(etcFile('env'), /MANAGER/)
 		assert.match(r.stdout, /hostopsd: enrolled with Pim, running and polling https:\/\/pim\.test/)
 		noToken(r)
 	})
 
-	test('a rerun changes nothing and does not rotate the credential', () => {
-		up()
-		const before = etcFile('env')
-		const calls = log().split('\n').length
-		const r = up()
-		assert.equal(r.status, 0)
-		assert.equal(etcFile('env'), before)
-		assert.deepEqual(pimCalls(), ['enroll'])
-		assert.ok(!log().split('\n').slice(calls).some((l) => l.startsWith('sudo')), 'sudo ran again')
-	})
-
 	test('an installer run again with a good installed credential keeps it', () => {
 		writeFileSync(`${tmp}/pim/good_tokens`, `${ENROLLED}\n`)
-		install()
+		install(['--url', URL])
 		const r = install()
 		assert.equal(r.status, 0, r.stderr)
 		assert.deepEqual(pimCalls(), ['enroll', 'poll'])
 		assert.match(r.stdout, /kept the installed credential/)
 	})
 
-	test('a stale installer reinstalls', () => {
-		up()
-		writeFileSync(`${tmp}/checkout/sandbox-manager/hostopsd/hostopsd.service`, `${readFileSync(`${tmp}/checkout/sandbox-manager/hostopsd/hostopsd.service`, 'utf8')}# new\n`)
-		const r = up()
-		assert.match(r.stdout, /installing hostopsd/)
-		assert.equal(r.status, 0)
-	})
-
-	test('as the hostopsd user, or without sudo rights, nothing needing root runs when current', () => {
-		up()
-		const calls = log().split('\n').length
-		const r = up({ FAKE_USER: 'hostopsd' })
-		assert.equal(r.status, 0)
-		assert.ok(!log().split('\n').slice(calls).some((l) => l.startsWith('sudo')))
-	})
-
-	test('a stale install run as hostopsd only prints the command', () => {
-		const r = up({ FAKE_USER: 'hostopsd' })
-		assert.equal(r.status, 0)
-		assert.match(r.stderr, /run 'sudo .*install\.sh --url https:\/\/pim\.test/)
-		assert.ok(!log().includes('sudo '))
-	})
-
-	test('without sudo it prints the one command to run and exits 0', () => {
-		const bin = `${tmp}/nosudo`
-		mkdirSync(bin)
-		for (const n of ['id', 'docker', 'systemctl']) cpSync(`${tmp}/bin/${n}`, `${bin}/${n}`)
-		for (const n of ['bash', 'sed', 'grep', 'tail', 'cut', 'sha256sum', 'git', 'dirname']) symlinkSync(execFileSync('sh', ['-c', `command -v ${n}`], { encoding: 'utf8' }).trim(), `${bin}/${n}`)
-		const r = up({ PATH: bin })
-		assert.equal(r.status, 0, r.stderr)
-		assert.match(r.stderr, /sudo is not available; to finish installing hostopsd run: sudo \S*install\.sh --url https:\/\/pim\.test --checkout \S+/)
-		assert.deepEqual(pimCalls(), [])
-	})
-
-	test("with no node on the invoking user's PATH it still runs the installer, without --node", () => {
-		const r = up({ PATH: binWithoutNode() })
-		assert.equal(r.status, 0, r.stderr)
-		assert.match(log(), /sudo -n .*install\.sh --url https:\/\/pim\.test/)
-		assert.ok(!/--node/.test(log()), '--node passed without a node to point at')
-		assert.deepEqual(pimCalls(), ['enroll'])
-	})
-
-	test('a revoked credential does not fail up.sh, installs the unit and is not retried', () => {
+	test('a revoked credential installs the unit without starting it, and is not retried', () => {
 		writeFileSync(`${tmp}/pim/enroll_status`, '403')
-		const r = up()
+		const r = install(['--url', URL])
 		assert.equal(r.status, 0, r.stderr)
 		assert.match(r.stdout, /credential was revoked in Pim's Settings/)
 		assert.ok(existsSync(`${tmp}/units/hostopsd.service`))
 		assert.ok(!/^HOSTOPS_TOKEN=/m.test(etcFile('env')))
 		assert.ok(!log().includes('systemctl restart'))
-		up()
+	})
+
+	test('a wrong enroll token fails with a message that names the stack\'s .env, and a missing one says what to set', () => {
+		writeFileSync(`${tmp}/checkout/deploy/compose/.env`, 'PIM_HOSTOPS_ENROLL_TOKEN=some-other-token-123\n')
+		const wrong = install(['--url', URL])
+		assert.notEqual(wrong.status, 0)
+		assert.match(wrong.stderr, /Pim rejected the enroll token \(401\)/)
+		writeFileSync(`${tmp}/checkout/deploy/compose/.env`, 'POSTGRES_PASSWORD=x\n')
+		const none = install(['--url', URL])
+		assert.notEqual(none.status, 0)
+		assert.match(none.stderr, /has no PIM_HOSTOPS_ENROLL_TOKEN/)
+	})
+
+	test('falls back to PIM_CODING_MANAGER_TOKEN, which Pim accepts for enrolling as well', () => {
+		writeFileSync(`${tmp}/checkout/deploy/compose/.env`, `PIM_CODING_MANAGER_TOKEN=${ENROLL_TOKEN}\n`)
+		assert.equal(install(['--url', URL]).status, 0)
 		assert.deepEqual(pimCalls(), ['enroll'])
 	})
 
-	test('a failing install (wrong manager token) is a warning, not a failure', () => {
-		writeFileSync(`${tmp}/checkout/sandbox-manager/.env`, 'MANAGER_TOKEN=some-other-token-123\n')
-		const r = up()
-		assert.equal(r.status, 0)
-		assert.match(r.stderr, /Pim rejected MANAGER_TOKEN \(401\)/)
-		assert.match(r.stderr, /hostopsd was not installed/)
+	test('an install from before, with the source stack\'s settings in its env file, is upgraded in place: the credential kept, the path and the stack named, nothing of the manager left', () => {
+		writeFileSync(`${tmp}/pim/good_tokens`, `${OLD}\n`)
+		writeFileSync(`${tmp}/etc/env`, `HOSTOPS_URL=${URL}\nHOSTOPS_TOKEN=${OLD}\nPIM_CHECKOUT=${tmp}/checkout\nMANAGER_URL=http://127.0.0.1:8080\nMANAGER_ENV_FILE=${tmp}/checkout/sandbox-manager/.env\n`)
+		const r = install()
+		assert.equal(r.status, 0, r.stderr)
+		assert.match(r.stdout, /kept the installed credential/)
+		assert.deepEqual(pimCalls(), ['poll'])
+		const env = etcFile('env')
+		assert.match(env, new RegExp(`^HOSTOPS_TOKEN=${OLD}$`, 'm'))
+		assert.match(env, /^HOSTOPSD_STACK=compose$/m)
+		assert.doesNotMatch(env, /MANAGER/)
+		// The unit still starts the daemon from the same path in the checkout, which an update fast-forwards and then restarts.
+		assert.match(readFileSync(`${tmp}/units/hostopsd.service`, 'utf8'), /ExecStart=.*\$\{PIM_CHECKOUT\}\/sandbox-manager\/hostopsd\/hostopsd\.js/)
+		assert.ok(!(r.stdout + r.stderr + log()).includes(OLD), 'credential printed or on a command line')
+	})
+
+	test('refuses a host that was set up for the removed source stack and is not a Compose stack, saying so', () => {
+		writeFileSync(`${tmp}/etc/env`, `HOSTOPS_URL=${URL}\nHOSTOPS_TOKEN=${OLD}\nMANAGER_ENV_FILE=${tmp}/checkout/sandbox-manager/.env\n`)
+		rmSync(`${tmp}/checkout/deploy`, { recursive: true })
+		const r = install(['--url', URL])
+		assert.notEqual(r.status, 0)
+		assert.match(r.stderr, /set up for the removed source-built sandbox manager stack/)
+		assert.ok(!r.stderr.includes(OLD))
+	})
+
+	test('refuses a directory that is not a Compose stack', () => {
+		const r = install(['--url', URL, '--compose-dir', tmp])
+		assert.notEqual(r.status, 0)
+		assert.match(r.stderr, /no pim\.sh/)
 	})
 })
 
@@ -297,15 +278,6 @@ describe('install.sh', () => {
 		assert.equal(spawnSync('stat', ['-c', '%a', `${tmp}/opt/node`], { encoding: 'utf8' }).stdout.trim(), '755')
 		assert.equal(spawnSync('stat', ['-c', '%a', `${tmp}/opt`], { encoding: 'utf8' }).stdout.trim(), '755')
 		assert.ok(!log().includes('SHASUMS256.txt'), 'downloaded Node.js although nvm had one')
-	})
-
-	test("a node too old on the invoking user's PATH is not passed on by up.sh", () => {
-		const bin = binWithoutNode()
-		const old = fakeNode(`${tmp}/old-bin`, 18)
-		symlinkSync(old, `${bin}/node`)
-		const r = up({ PATH: bin })
-		assert.equal(r.status, 0, r.stderr)
-		assert.ok(!/--node/.test(log()), 'up.sh passed a Node.js older than 22')
 	})
 
 	test('a --node older than 22 is refused with a clear message', () => {

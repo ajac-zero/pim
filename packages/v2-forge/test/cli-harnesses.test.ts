@@ -4,9 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { codex } from "@pim/coding/harness/codex";
 import { mistralVibe } from "@pim/coding/harness/vibe";
 import { codexFixture, CODEX_SESSION } from "@pim/coding/support/codex";
-import { fakeManager, TOKEN, URL_BASE } from "@pim/coding/support/fake-manager";
 import { vibeExport, vibeOutput, VIBE_SESSION } from "@pim/coding/support/vibe";
-import { ComposeWorkspaceProvider } from "@pim/coding/workspace/compose";
+import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
 import { CliTurnPort } from "../src/cli-port";
 import { ForgeVault, LocalEnvelopeCrypto } from "../src/vault";
 import { Seeded } from "./seeded";
@@ -22,8 +21,8 @@ describe("codex and mistral-vibe turns", () => {
 	beforeAll(async () => {
 		s = await stack();
 		await s.grantAll("ada");
-		const manager = fakeManager(5);
-		manager.backing.register("codex", async (ctx) => {
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 5 });
+		backing.register("codex", async (ctx) => {
 			argv.codex!.push(ctx.argv);
 			return { stdout: codexFixture("turn"), code: 0 };
 		});
@@ -36,9 +35,9 @@ describe("codex and mistral-vibe turns", () => {
 			await ctx.workspace.writeFile(`${dir}/out/export.json`, new TextEncoder().encode(vibeExport("turn")));
 			return { stdout: vibeOutput("turn"), code: 0 };
 		};
-		manager.backing.register("sh", vibe as never);
-		manager.backing.register("/bin/sh", vibe as never);
-		agent = new Seeded(new ComposeWorkspaceProvider({ managerUrl: URL_BASE, token: TOKEN, fetch: manager.fetch, sleep: async () => {} }));
+		backing.register("sh", vibe as never);
+		backing.register("/bin/sh", vibe as never);
+		agent = new Seeded(backing);
 		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
 	});
 	afterAll(async () => s.close());

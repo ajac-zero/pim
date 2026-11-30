@@ -14,8 +14,8 @@ import {
 	type WorkspaceInfo,
 	WorkspaceNotFoundError,
 	WorkspacePathError,
-	type Workspace,
-	type WorkspaceProvider,
+	type LegacyWorkspace,
+	type LegacyWorkspaceProvider,
 	type WorkspaceRef,
 	type WorkspaceSpec,
 	type WorkspaceState,
@@ -82,7 +82,7 @@ function parseStat(line: string): FileStat {
 	return { name: name.join("|"), type: kind === "d" ? "dir" : kind === "l" ? "symlink" : "file", size: Number(size), mode: Number.parseInt(mode, 8), mtimeMs: Math.round(Number(mtime) * 1000) };
 }
 
-class CloudflareWorkspace implements Workspace {
+class CloudflareWorkspace implements LegacyWorkspace {
 	constructor(
 		private entry: Entry,
 		private provider: CloudflareSandboxProvider,
@@ -269,9 +269,9 @@ class CloudflareWorkspace implements Workspace {
 }
 
 /** Workspaces on Cloudflare Sandbox. Which workspaces exist is remembered in this instance only: after the Durable Object restarts `get` reopens a workspace from its ref by checking that `/workspace` exists in the sandbox, but `list` shows only workspaces made or opened since. */
-export class CloudflareSandboxProvider implements WorkspaceProvider {
+export class CloudflareSandboxProvider implements LegacyWorkspaceProvider {
 	readonly id = "cloudflare";
-	readonly capabilities: WorkspaceProvider["capabilities"];
+	readonly capabilities: LegacyWorkspaceProvider["capabilities"];
 	private entries = new Map<string, Entry>();
 	private kept = new Map<string, string>();
 
@@ -328,7 +328,7 @@ export class CloudflareSandboxProvider implements WorkspaceProvider {
 		return ref;
 	}
 
-	async get(ref: WorkspaceRef): Promise<Workspace | null> {
+	async get(ref: WorkspaceRef): Promise<LegacyWorkspace | null> {
 		if (ref.providerId !== this.id) return null;
 		let entry = this.entries.get(ref.sessionId);
 		if (entry?.state === "gone") return null;

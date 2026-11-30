@@ -1,12 +1,18 @@
 // The git broker, end to end: the real git client in a "sandbox" directory talks to the broker, which talks to `git http-backend` standing in for the git host.
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createModels } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BUILD_EGRESS } from "@pim/coding/workspace/egress";
+import { OpenShellWorkspaceProvider } from "@pim/coding/workspace/openshell";
 import { gitBroker, pushCommands } from "../src/http/git-broker";
 import { FORGE_INSTRUCTIONS } from "../src/cli-port";
-import { PI_CODING_PROMPT } from "../src/pi-port";
+import { PI_CODING_PROMPT, PiTurnPort } from "../src/pi-port";
+import { prepareCheckout, REPO_DIR } from "../src/git-checkout";
+import { WorkspaceAgentComputeProvider } from "../src/workspace-agent";
 import { ScriptedPort, startReq, ada, stack } from "./stack";
 import { GitHttpHost } from "./git-http-backend";
 import { serve } from "./serve";
@@ -46,6 +52,65 @@ describe("git broker over smart HTTP", () => {
 	const url = () => `${broker.url}/api/coding/git/acme/app.git`;
 	const hostRef = (ref: string) => execFileSync("git", ["--git-dir", s.bare, "rev-parse", ref], { encoding: "utf8" }).trim();
 	const sandbox = () => mkdtempSync(join(tmpdir(), "sbx-"));
+
+	it.skipIf(!process.env.OPENSHELL_LIVE_GATEWAY)("runs Pi's clone, edit, test, commit, push and PR request through the real OpenShell workspace and git broker", async () => {
+		// The model alone is scripted. The worker, database, credential helper, git client, broker, smart-HTTP host and sandbox commands are real. A PR is recorded by the disposable local host, never GitHub.
+		const seed = join(s.dir, "seed");
+		writeFileSync(join(seed, ".nvmrc"), "26\n");
+		writeFileSync(join(seed, "package.json"), JSON.stringify({ name: "coding-live", private: true, packageManager: "pnpm@12.0.0" }));
+		for (const args of [["add", "."], ["commit", "-m", "Pin Node and pnpm"], ["push", s.bare, "main"]]) expect((await git(seed, null, ...args)).status).toBe(0);
+		const env = process.env;
+		const provider = OpenShellWorkspaceProvider.connect({ gateway: env.OPENSHELL_LIVE_GATEWAY!, credentials: () => ({ caCert: readFileSync(env.OPENSHELL_LIVE_CA!), clientCert: readFileSync(env.OPENSHELL_LIVE_CERT!), clientKey: readFileSync(env.OPENSHELL_LIVE_KEY!) }), diskQuotaMiB: Number(env.OPENSHELL_LIVE_QUOTA_MIB), readySeconds: 240 });
+		const exposed = await serve(gitBroker({ credentials: s.credentials, store: s.store, git: s.git, upstream: async () => ({ url: `${host.url}/app.git`, authorization: UPSTREAM_AUTH }) }), "0.0.0.0");
+		const brokerUrl = exposed.url.replace("127.0.0.1", "host.openshell.internal");
+		const compute = new WorkspaceAgentComputeProvider(provider, { image: env.OPENSHELL_LIVE_IMAGE!, egressAllow: [new URL(brokerUrl).host, ...BUILD_EGRESS] });
+		const faux = fauxProvider({ provider: "coding-live", models: [{ id: "m" }] });
+		const models = createModels();
+		models.setProvider(faux.provider);
+		const pi = new PiTurnPort({ store: s.store, compute, models: async () => models, defaultModel: { provider: "coding-live", modelId: "m" }, lookMs: 50 });
+		const worker = s.worker({ compute, repoDir: REPO_DIR, image: env.OPENSHELL_LIVE_IMAGE!, prepareWorkspace: (t, h) => prepareCheckout({ compute, credentials: s.credentials, publicUrl: brokerUrl }, t, h), turns: { pi } });
+		const { threadId } = await s.forge.start(ada, startReq("openshell-pi-flow", { harness: "pi" }));
+		const branch = (await s.store.get(threadId))!.branch!;
+		const main = hostRef("main");
+		const prs = s.git.pullRequests.length;
+		const upstreamStart = host.requests.length;
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("write", { path: "sum.cjs", content: "module.exports = (a, b) => a + b;\n" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("test", { command: "node -e 'const a=require(\"node:assert/strict\");a.match(process.version,/^v26\\./);a.equal(require(\"./sum.cjs\")(7, -3), 4)' && test \"$(pnpm --version)\" = 12.0.0" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("bash", { command: `git add sum.cjs && git -c user.name=Pim -c user.email=coding@pim.invalid commit -m 'Add sum' && git push origin HEAD:refs/heads/${branch} && node /workspace/.config/pim/git/helper.mjs pull-request --title 'Add sum' --body 'Tested 7 plus -3'` }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("Committed, tested and requested review."),
+		]);
+		try {
+			expect(await worker.step(threadId)).toBe("done");
+			const t = (await s.store.get(threadId))!;
+			expect(t, t.stateDetail ?? "").toMatchObject({ state: "idle", stateReason: null });
+			expect(t.provisioning).toMatchObject({ environment: { toolchains: expect.arrayContaining([expect.objectContaining({ tool: "node", status: "installed" }), expect.objectContaining({ tool: "pnpm", status: "installed" })]) } });
+			expect(faux.getPendingResponseCount()).toBe(0);
+			const messages = (await s.forge.transcript(ada, threadId)).events;
+			expect(messages.filter((e) => e.role === "tool").map((e) => e.data.isError)).toEqual([false, false, false]);
+			expect(messages.at(-1)!.data.text).toBe("Committed, tested and requested review.");
+			expect(execFileSync("git", ["--git-dir", s.bare, "show", `${branch}:sum.cjs`], { encoding: "utf8" })).toBe("module.exports = (a, b) => a + b;\n");
+			expect(t.lastPushedSha).toBe(hostRef(branch));
+			expect(hostRef("main")).toBe(main);
+			expect(s.git.pullRequests.slice(prs)).toEqual([expect.objectContaining({ branch, base: "main", title: "Add sum", body: "Tested 7 plus -3" })]);
+			expect(t.pullRequest).toMatchObject({ number: prs + 1 });
+			expect(host.requests.length).toBeGreaterThan(upstreamStart);
+			expect(host.requests.slice(upstreamStart).every((r) => r.auth === UPSTREAM_AUTH)).toBe(true);
+			// A usable helper must renew the sandbox's bounded grant, not copy the git host's credential into the workspace.
+			const ws = await compute.workspace(t.workspaceRef);
+			const cred = JSON.parse(new TextDecoder().decode(await ws.readFile("/workspace/.config/pim/git/credential.json")));
+			expect(cred.url).toBe(`${brokerUrl}/api/coding/git/acme/app.git`);
+			expect(cred.token).toMatch(/^pimgit_/);
+			expect(JSON.stringify(cred)).not.toContain(UPSTREAM_AUTH);
+			const refused = await compute.exec(t.workspaceRef, ["git", "push", "origin", "HEAD:refs/heads/main"], { cwd: REPO_DIR });
+			expect(refused.code).not.toBe(0);
+			expect(hostRef("main")).toBe(main);
+		} finally {
+			const t = await s.store.get(threadId);
+			if (t?.workspaceRef) await compute.destroy(t.workspaceRef);
+			await exposed.stop();
+		}
+	}, 300_000);
 
 	it("clones with a token, pushes the thread's own branch, records it, and hides the host's credential", async () => {
 		const t = await thread();
@@ -161,7 +226,8 @@ describe("git broker over smart HTTP", () => {
 			expect(text).toContain("git push origin HEAD:refs/heads/<branch>");
 			expect(text).toContain("helper.mjs pull-request");
 			expect(text).toMatch(/never push[^.]*main/i);
-			expect(text).toContain("A person reviews and merges");
+			expect(text).toContain("The coordinating assistant may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.");
+			expect(text).not.toContain("A person reviews and merges");
 			expect(text).not.toMatch(/Pim pushes|coding_merge|coding_push/);
 		}
 	});

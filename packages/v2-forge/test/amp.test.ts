@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { FakeOrbClient } from "@pim/coding/orb/fake";
 import { OrbUnreachableError, type OrbClient, type OrbStart } from "@pim/coding/orb/types";
 import { LEGACY_AMP_WORKSPACE_MESSAGE } from "../src/harnesses";
@@ -17,6 +17,23 @@ describe("Amp: a remote orb Forge adopts and never restarts", () => {
 		await s.grantAll("ada");
 	});
 	afterAll(async () => s.close());
+
+	it.each([
+		{ profile: { providerId: " openai ", model: " gpt-6.1-sol ", effort: " xhigh " }, mode: "openai/gpt-6.1-sol", effort: "xhigh" },
+		{ profile: { provider: "anthropic", model: "claude-opus-5-5" }, mode: "anthropic/claude-opus-5-5", effort: null },
+		{ profile: { providerId: "ignored", model: "openai/gpt-6.1-sol", effort: " " }, mode: "openai/gpt-6.1-sol", effort: null },
+		{ profile: { model: "custom-agent" }, mode: "custom-agent", effort: null },
+		{ profile: { providerId: " ", provider: "openai", model: "gpt-6.1-sol" }, mode: "openai/gpt-6.1-sol", effort: null },
+		{ profile: { providerId: "openai", model: " " }, mode: null, effort: null },
+		{ profile: null, mode: null, effort: null },
+	])("forwards the saved coding profile to the orb: $profile", async ({ profile, mode, effort }) => {
+		const orb = new FakeOrbClient();
+		const start = vi.spyOn(orb, "start");
+		const id = await amp({ profile });
+		expect((await s.store.get(id))!.profile).toEqual(profile);
+		expect(await s.worker({ orbs: () => orb }).step(id)).toBe("done");
+		expect(start).toHaveBeenCalledWith(expect.objectContaining({ mode, effort, idempotencyKey: expect.stringContaining(id) }));
+	});
 
 	it("records the intent, starts through the idempotency key and persists the handle before anything else", async () => {
 		const id = await amp();

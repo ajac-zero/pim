@@ -1,4 +1,4 @@
-// A person signing a harness's CLI in with their subscription, in a short-lived workspace of the sandbox manager (`@pim/coding/harness/login`).
+// A person signing a harness's CLI in with their subscription, in a short-lived coding workspace (`@pim/coding/harness/login`).
 // One sign-in per person and harness lives in this process's memory, so a restart ends it and its workspace is deleted; the login the CLI saves goes to the person's vault.
 import { cliHarness } from "@pim/coding/harness/index";
 import { HarnessLoginFlow, type LoginStatus } from "@pim/coding/harness/login";
@@ -9,7 +9,7 @@ import type { LoginFlows } from "./http/vault";
 import type { ForgeVault } from "./vault";
 
 export type HarnessLoginsOptions = {
-	/** The sandbox manager's workspaces; null when the deployment has none, and every sign-in then answers 503. */
+	/** The coding workspace provider; null when the deployment has none, and every sign-in then answers 503. */
 	provider: WorkspaceProvider | null;
 	image: string;
 	/** The person's vault, read and written under their own row-level security scope. */
@@ -38,7 +38,7 @@ export class HarnessLogins implements LoginFlows {
 
 	async start(ownerId: string, harness: string): Promise<LoginStatus> {
 		const cli = this.cli(harness);
-		if (!this.o.provider) throw new CapabilityUnavailableError("coding:login", "this deployment has no sandbox manager to run the sign-in in");
+		if (!this.o.provider) throw new CapabilityUnavailableError("coding:login", "this deployment has no coding workspace backend to run the sign-in in");
 		await this.cancel(ownerId, harness);
 		const key = `${ownerId}\n${harness}`;
 		let wallClockMin: number | null = null;

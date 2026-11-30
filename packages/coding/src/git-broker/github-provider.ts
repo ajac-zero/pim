@@ -90,8 +90,9 @@ export class GitHubProvider implements GitProvider {
 	}
 
 	async createPullRequest({ repo, head, base, title, body }: PullRequestInput): Promise<{ url: string; number: number }> {
-		const credential = await this.credential(repo, "write");
-		if (!credential) throw new GitBrokerNotConfiguredError();
+		// Opening a pull request needs `pull_requests: write`, which the push token doesn't have.
+		if (!this.#app) throw new GitBrokerNotConfiguredError();
+		const credential = { token: (await this.#app.installationToken(repo, "pull_request")).token };
 		let response: Response;
 		try {
 			response = await this.#fetch(`${GITHUB_API}/repos/${repo.owner}/${repo.name}/pulls`, {

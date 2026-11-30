@@ -6,7 +6,7 @@
 #   docker compose --profile canvas up -d       # shared-notes canvas server (/api/notes/live)
 #   docker compose --profile computer up -d     # personal-computer relay and TURN (relay, coturn)
 #   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/v2-operations.md "A computer on the same machine")
-#   docker compose --profile coding up -d       # sandbox manager, egress proxy and workspace image for coding
+#   docker compose --profile coding up -d       # the OpenShell gateway and the workspace image for coding (docs/v2-operations.md, "Coding sandboxes")
 #   docker compose --profile observability up -d  # Prometheus (with the alert rules) and Grafana (with the Pim dashboard) on 127.0.0.1:3000
 #
 # The core stack runs with every optional profile off: chat, agents, memory, apps and sharing work without a computer or a coding backend.
@@ -57,6 +57,13 @@ x-pim: &pim
     nats: { condition: service_healthy }
     objects-init: { condition: service_completed_successfully }
 
+# What the gate and forge roles, the two that reach coding sandboxes, are given to authenticate to the OpenShell gateway (the coding profile fills the volume; PIM_OPENSHELL_GATEWAY in .env turns it on).
+x-openshell-env: &openshell-env
+  PIM_OPENSHELL_CA: /run/openshell/ca.crt
+  PIM_OPENSHELL_CERT: /run/openshell/tls.crt
+  PIM_OPENSHELL_KEY: /run/openshell/tls.key
+x-openshell-client: &openshell-client ["openshell-client:/run/openshell:ro"]
+
 services:
   caddy:
     image: caddy:2.8.4-alpine
@@ -75,8 +82,7 @@ services:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
-    # `front.pim.internal` is the name a coding workspace's egress proxy reaches the front door by (PIM_CODING_BROKER_URL), dotted because the sandbox manager only takes dotted hostnames.
-    networks: { internal: { aliases: [front.pim.internal] }, edge: {}, deploy: {}, deploy-control: {} }
+    networks: [internal, edge, deploy, deploy-control]
     depends_on:
       gate: { condition: service_healthy }
       live: { condition: service_healthy }
@@ -330,7 +336,8 @@ services:
     command: ["gate"]
     # `deploy-control` is how the deploy broker asks it who a machine is.
     networks: [internal, deploy-control]
-    environment: { <<: *pim-env, PIM_ROLE: gate, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
+    environment: { <<: [*pim-env, *openshell-env], PIM_ROLE: gate, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
+    volumes: *openshell-client
     depends_on: *pim-deps
     healthcheck: &http-health
       # The image is node:*-slim, which has no wget or curl.
@@ -383,7 +390,8 @@ services:
   forge:
     <<: *pim
     command: ["forge"]
-    environment: { <<: *pim-env, PIM_ROLE: forge, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_forge_login:${PIM_FORGE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
+    environment: { <<: [*pim-env, *openshell-env], PIM_ROLE: forge, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_forge_login:${PIM_FORGE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
+    volumes: *openshell-client
     depends_on: *pim-deps
     healthcheck: *http-health
 
@@ -448,59 +456,67 @@ services:
     # when the host cannot reach its own public address (no hairpin NAT).
     extra_hosts: ["host.docker.internal:host-gateway", "${PIM_COMPUTER_HOST_ALIAS:-pim.invalid}:host-gateway"]
 
-  # The coding profile: a sandbox manager that gives each coding workspace (and each harness sign-in) one gVisor container, behind an egress proxy that lets a workspace reach only the
-  # hosts it is allowed, and a socket proxy that is the only service holding the Docker socket. The host needs Docker with gVisor registered as the `runsc` runtime; the manager refuses to start without it.
-  # Set PIM_CODING_MANAGER_URL=http://sandbox-manager:8080 in .env so the forge and gate roles use it. A workspace reaches Pim (its git broker) only through the egress proxy, which tunnels HTTPS to
-  # public hostnames, so PIM_PUBLIC_URL must be an https URL the proxy can reach (not http://localhost).
+  # The coding profile: an OpenShell gateway (https://github.com/ai-openshell/openshell, pinned to 0.1.10 by digest) that gives each coding workspace (and each harness sign-in) one sandbox: a runc container with no
+  # capabilities and no network, confined by Landlock and seccomp and reaching only the hosts its egress policy allows, through OpenShell's own supervisor. There is no manager, agent daemon or egress proxy of Pim's.
+  # The host needs Docker 28 or newer, Linux 6.2 or newer with Landlock, and a Docker daemon set up to cap every container's disk (docs/v2-operations.md, "Coding sandboxes"): a sandbox whose /workspace is not
+  # capped to PIM_CODING_DISK_QUOTA_MIB is deleted and no thread runs in it. Set PIM_OPENSHELL_GATEWAY=https://openshell-gateway:8080 and PIM_CODING_DISK_QUOTA_MIB in .env so the forge and gate roles use it.
+  # The gateway holds the Docker socket (root on the host, as the old socket proxy's POST access was) and reaches nothing a workspace can: the workspace has no network at all, and the gateway authorizes only clients
+  # with a certificate from its own CA (which only the gate and forge roles are given) or a sandbox's own token, though its TLS handshake accepts a client with none.
   workspace-image:
-    build: { context: ../../workspace-agentd }
+    build: { context: ../../workspace-agentd, target: compose }
     image: pim-workspace:local
     profiles: [coding]
     entrypoint: ["true"]
     network_mode: none
     restart: "no"
 
-  docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.3.0
+  # Makes the gateway's CA, its server certificate, the client certificate Pim authenticates with and the key that signs sandbox tokens, once; existing ones are kept.
+  openshell-pki:
+    image: quay.io/ai-openshell/gateway:0.1.10@sha256:9ee945079d1f9b784d59232ba38e133b9b2797b821dc5cadb4abfccb51902f1d
     profiles: [coding]
-    restart: unless-stopped
-    # Only the API groups the manager needs; EXEC stays off, because commands run through workspace-agentd.
-    environment: { CONTAINERS: "1", VOLUMES: "1", NETWORKS: "1", IMAGES: "1", INFO: "1", SYSTEM: "1", POST: "1" }
-    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
-    networks: [control]
+    user: "0"
+    restart: "no"
+    network_mode: none
+    command: ["generate-certs", "--output-dir", "/var/lib/pim-openshell/tls", "--server-san", "openshell-gateway", "--server-san", "127.0.0.1", "--server-san", "localhost"]
+    environment: { HOME: /var/lib/pim-openshell }
+    volumes: ["/var/lib/pim-openshell:/var/lib/pim-openshell"]
 
-  egress-proxy:
-    build: { context: ../../sandbox-manager, target: egress-proxy }
-    image: pim-egress-proxy:local
-    container_name: egress-proxy # the manager connects it to every workspace network by this name
+  # Hands the gate and forge roles the CA and their client certificate, and nothing else of the PKI (not the CA's key, not the token signing key).
+  openshell-client:
+    image: busybox:1.37.0
     profiles: [coding]
-    restart: unless-stopped
-    # EGRESS_INTERNAL_HOSTS: host:port pairs of the stack's own front door that a workspace may reach over plain HTTP, for a machine with no public HTTPS address (PIM_CODING_BROKER_URL names the same one).
-    environment: { PROXY_ADMIN_TOKEN: "${PROXY_ADMIN_TOKEN:?}", EGRESS_INTERNAL_HOSTS: "${PIM_CODING_INTERNAL_HOSTS:-}" }
-    networks: [control, outbound, internal]
+    restart: "no"
+    network_mode: none
+    depends_on: { openshell-pki: { condition: service_completed_successfully } }
+    command: ["sh", "-c", "cp /pki/ca.crt /pki/client/tls.crt /pki/client/tls.key /out/ && chown 1000:1000 /out/* && chmod 0400 /out/tls.key && chmod 0444 /out/ca.crt /out/tls.crt"]
+    volumes: ["/var/lib/pim-openshell/tls:/pki:ro", "openshell-client:/out"]
 
-  sandbox-manager:
-    build: { context: ../../sandbox-manager, target: manager }
-    image: pim-sandbox-manager:local
-    container_name: sandbox-manager # it attaches itself to each workspace network by this name
-    restart: unless-stopped
+  openshell-gateway:
+    image: quay.io/ai-openshell/gateway:0.1.10@sha256:9ee945079d1f9b784d59232ba38e133b9b2797b821dc5cadb4abfccb51902f1d
     profiles: [coding]
+    restart: unless-stopped
+    user: "0"
+    # The image's own CMD would override the TOML's listener (deploy/compose/openshell/gateway.toml).
+    command: []
     depends_on:
-      docker-socket-proxy: { condition: service_started }
-      egress-proxy: { condition: service_started }
+      openshell-pki: { condition: service_completed_successfully }
+      openshell-client: { condition: service_completed_successfully }
       workspace-image: { condition: service_completed_successfully }
     environment:
-      DOCKER_HOST: tcp://docker-socket-proxy:2375
-      MANAGER_TOKEN: "${PIM_CODING_MANAGER_TOKEN:?}"
-      PROXY_ADMIN_TOKEN: "${PROXY_ADMIN_TOKEN:?}"
-      ALLOWED_IMAGES: "${PIM_ALLOWED_SANDBOX_IMAGES:-pim-workspace:local}"
-      MANAGER_CONTAINER: sandbox-manager
-      EGRESS_PROXY_CONTAINER: egress-proxy
-      DOCKER_ROOT: /docker-root
-      DATA_DIR: /data
-    # statfs() runs inside this container, so it needs a directory on the same filesystem as Docker's data root.
-    volumes: ["${DOCKER_ROOT_HOST:-/var/lib/pim-sandbox}:/docker-root:ro", "manager-data:/data"]
-    networks: [control, internal]
+      OPENSHELL_GATEWAY_CONFIG: /etc/openshell/gateway.toml
+      OPENSHELL_DB_URL: "sqlite:/var/lib/pim-openshell/gateway.db?mode=rwc"
+      # The gateway logs the first 120 characters of every command line it runs (crates/openshell-server/src/grpc/sandbox.rs, at info). RUST_LOG, which it reads before OPENSHELL_LOG_LEVEL, keeps everything else at info and silences that module's info events (warnings and errors still show).
+      RUST_LOG: "info,openshell_server::grpc::sandbox=warn"
+      # Where the gateway keeps the supervisor binary it takes from its image: the host's Docker resolves the bind mount, so the path is the same on the host and in here.
+      XDG_DATA_HOME: /var/lib/pim-openshell
+      HOME: /var/lib/pim-openshell
+    # Sandboxes' supervisors run in the host's network namespace and reach the gateway on the host's loopback; Pim's roles reach it as openshell-gateway:8080 on `internal`.
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/pim-openshell:/var/lib/pim-openshell
+      - ./openshell/gateway.toml:/etc/openshell/gateway.toml:ro
+    networks: [internal]
 
   prometheus:
     image: prom/prometheus:v2.55.1
@@ -528,11 +544,8 @@ services:
 
 networks:
   edge: {}
-  # `internal` carries service-to-service traffic; only caddy is on `edge` and publishes ports. Coding workspaces live on networks the sandbox manager makes, apart from these: nothing there can reach PostgreSQL, NATS or object storage.
+  # `internal` carries service-to-service traffic; only caddy is on `edge` and publishes ports. A coding workspace has no network at all: nothing there can reach PostgreSQL, NATS or object storage.
   internal: {}
-  # `control` carries the manager's calls to the socket proxy and the egress proxy's admin port: no route out. `outbound` is the egress proxy's way to the internet.
-  control: { internal: true }
-  outbound: {}
   # Only the Runner and a trace backend share it: deploy/langfuse's web container joins this network and Pim never needs it to exist elsewhere.
   traces: { name: pim-traces }
   # celld and what only it needs (the S3 relay, Caddy's way to its Worker listener). `internal: true` gives it no gateway: no internet, no host, no cloud metadata address.
@@ -555,4 +568,5 @@ volumes:
   caddy-config: {}
   prometheus-data: {}
   grafana-data: {}
-  manager-data: {}
+  # The CA and client certificate of the OpenShell gateway, for the gate and forge roles (the coding profile fills it).
+  openshell-client: {}

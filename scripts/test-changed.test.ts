@@ -50,15 +50,15 @@ describe("selecting which tests a change reaches", () => {
 	});
 
 	it("maps each daemon to its own tests, and a daemon's bundle that web/ builds from to the web app's as well", () => {
-		expect(selectRuns(["sandbox-manager/src/main.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["sandbox-manager/hostopsd/ops.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 		expect(selectRuns(["sandbox-manager/hostopsd/test/install.test.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 		expect(selectRuns(["workspace-agentd/test/agentd.test.mjs"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 		// What the root's tests read of displayd is its bundle; the rest is its own.
 		expect(selectRuns(["displayd/src/allocator.js"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 		expect(selectRuns(["displayd/bundle.js"])).toEqual({ full: false, root: true, web: true, daemons: true, packages: [] });
 		expect(selectRuns(["displayd/bundle.d.ts", "computer/pim-computer.ts"])).toEqual({ full: false, root: true, web: true, daemons: true, packages: [] });
-		expect(selectRuns(["sandbox-manager/src/main.js", "web/src/main.tsx"])).toEqual({ full: false, root: false, web: true, daemons: true, packages: [] });
-		expect(selectRuns(["sandbox-manager/README.md", "docs/reference.md"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
+		expect(selectRuns(["sandbox-manager/hostopsd/ops.js", "web/src/main.tsx"])).toEqual({ full: false, root: false, web: true, daemons: true, packages: [] });
+		expect(selectRuns(["sandbox-manager/hostopsd/README.md", "docs/reference.md"])).toEqual({ full: false, root: false, web: false, daemons: true, packages: [] });
 	});
 
 	it("keeps computer/ with the root project, whose node tests run it", () => {

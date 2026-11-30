@@ -247,8 +247,9 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 	const forgePool = !hooks.harnessOptions && env.PIM_FORGE_DATABASE_URL ? new pg.Pool({ connectionString: env.PIM_FORGE_DATABASE_URL, max: 4 }).on("error", () => {}) : undefined;
 	const objects = appDb || forgePool ? s3Of(config, env) : undefined;
 	const app = appDb && objects ? new App(appDb, objects, { ...(crypto ? { crypto } : {}), ...(env.PIM_APP_SECRET_KEY ? { appKey: env.PIM_APP_SECRET_KEY } : {}), ...(mailerFrom(env) ? { mailer: mailerFrom(env)! } : {}) }) : undefined;
+	// The Runner is not given the OpenShell gateway's client certificate (only the gate and forge roles are: deploy/compose/compose.yaml), so an archive from `coding_stop` leaves deleting the sandbox to the forge role's sweep.
 	// With the deployment's keys, so the coding tools see the vault: Amp threads start only when Forge can open the person's Amp key.
-	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}) : undefined;
+	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}) }) : undefined;
 	// The computer's tools reach a paired computer over the Relay's bus (NATS). The connection is made when an agent first uses one, so a Runner that never does needs no NATS.
 	let relayPulse: Promise<NatsPulse> | undefined;
 	const relayBus = async () => natsRelayBus(await (relayPulse ??= NatsPulse.connect(config.natsUrl)));

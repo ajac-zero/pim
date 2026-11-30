@@ -251,6 +251,35 @@ real("the default agent host", () => {
 		await ask("gone", ["m2", "m", "m2", "m"]);
 	}, 120_000);
 
+	it("ends the turn at a send_to_user that shares its round with other tools, unless it failed or asked to continue", async () => {
+		const chat = (await web.call("POST", "/api/sessions", { title: "Batch" })).json.id as string;
+		const busy = async () => (await d.stack.admin.query("SELECT busy FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.busy as boolean | undefined;
+		let asked = 0;
+		let turn = 0;
+		/** Runs one turn whose first round is `round`; `later` are the model's answers to a second request, which a turn that ended never makes. Returns how many requests the model got. */
+		const run = async (round: ReturnType<typeof toolUse>, later: unknown[]) => {
+			asked = 0;
+			const count = (message: unknown) => () => (asked++, message);
+			faux.setResponses([count(round), ...later.map(count)] as never);
+			expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `batch-${++turn}`, text: "go" })).status).toBe(202);
+			await waitFor(`the turn ${turn} to end`, async () => (asked >= 1 + later.length || (asked >= 1 && (await busy()) === false) ? true : undefined), 60_000);
+			// A request that was never made would show up late, so give the Runner a moment to make it.
+			await new Promise((r) => setTimeout(r, 1500));
+			faux.setResponses([] as never);
+			return asked;
+		};
+		const note = () => fauxToolCall("note", { title: `Tea ${turn}`, body: "Black tea" });
+		const send = (extra: Record<string, unknown> = {}) => fauxToolCall("send_to_user", { message: `sent ${turn}`, ...extra });
+		const again = () => [toolUse(send())];
+		// Another tool before or after the send does not keep the turn going.
+		expect(await run(toolUse(note(), send()), again())).toBe(1);
+		expect(await run(toolUse(send(), note()), again())).toBe(1);
+		// A send that asked to continue does, and so does one that failed: the model is asked again.
+		expect(await run(toolUse(note(), send({ complete: false })), again())).toBe(2);
+		expect(await run(toolUse(note(), send({ message: "Try:\n```ui\n<box><gauge/></box>\n```" })), again())).toBe(2);
+		expect((await results("send_to_user")).some((r) => /gauge|ui/i.test(r))).toBe(true);
+	}, 240_000);
+
 	it("asks the model again in a chat whose request failed, and starts a new context at a person's request", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Retry" })).json.id as string;
 		const entries = async () => {
@@ -300,8 +329,8 @@ real("the default agent host", () => {
 		faux.setResponses([fauxAssistantMessage([], { stopReason: "error", errorMessage: "400 INVALID_ARGUMENT: Unable to submit request because it must include at least one parts field" })] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "refused-1", text: "hello" })).status).toBe(202);
 		await waitFor("the refused turn to end", async () => ((await lastShown())?.stopReason === "error" && (await busy()) === false ? true : undefined), 60_000);
-		// A later message is a new turn: the model answers with send_to_user, then stops with a lone newline and an empty thought, as in the incident (a send finishes the turn only when no other call is made in its round).
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: "Hello!" }), fauxToolCall("trigger", { action: "list" })), fauxAssistantMessage([{ type: "text", text: "\n" }, { type: "thinking", thinking: "" }] as never)] as never);
+		// A later message is a new turn: the model answers with send_to_user, then stops with a lone newline and an empty thought, as in the incident, and is reminded to deliver, which it then does (a send that asked to continue leaves the turn open and owes no less).
+		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: "Hello!", complete: false }), fauxToolCall("trigger", { action: "list" })), fauxAssistantMessage([{ type: "text", text: "\n" }, { type: "thinking", thinking: "" }] as never), toolUse(fauxToolCall("send_to_user", { message: "Hello again!" }))] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "refused-2", text: "hello again" })).status).toBe(202);
 		await waitFor("the turn after the refusal", async () => ((await entries()).some((e) => JSON.stringify(e).includes("Hello!")) && (await busy()) === false ? true : undefined), 60_000);
 		// The blank stop is stored with no content, and the chat shows nothing for it.
@@ -622,6 +651,12 @@ real("the default agent host", () => {
 		expect((await web.call("POST", "/api/admin/coding-grants", { ownerId: "o_nobody", permissions: ["coding:start"], repositories: ["acme/*"] })).status).toBe(404);
 		expect((await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["coding:start"], repositories: ["not a repo"] })).status).toBe(400);
 		expect((await web.call("POST", "/api/admin/coding-grants", { ownerId, permissions: ["admin:grants"], repositories: ["acme/*"] })).status).toBe(400);
+		// Amp models belong to the person's Amp account, not Pim's pi model catalog. The tool keeps the selected model and effort in Forge's profile.
+		await say("use this Amp model", toolUse(fauxToolCall("coding_start", { task: "Use this Amp model", repo: REPO, harness: "amp", profile: { provider: "openai", model: "gpt-6.1-sol", effort: "xhigh" } })));
+		const selected = (await d.stack.admin.query("SELECT thread_id, harness, profile FROM pim_forge.forge_threads WHERE owner_id = $1 AND task = 'Use this Amp model'", [ownerId])).rows;
+		expect(selected).toHaveLength(1);
+		expect(selected[0]).toMatchObject({ harness: "amp", profile: { providerId: "openai", model: "gpt-6.1-sol", effort: "xhigh" } });
+		expect((await results("coding_start")).at(-1)).toContain(selected[0].thread_id);
 		void forgeDb;
 	}, 120_000);
 	it("manages agents, skills, schedules and triggers", async () => {

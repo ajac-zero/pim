@@ -9,7 +9,7 @@ import { CapabilityUnavailableError, ForgeError, LeaseLostError } from "./errors
 import { capabilitiesOf, LEGACY_AMP_WORKSPACE_MESSAGE, MAX_RESUMES, MAX_SESSION_RESTARTS, type Harness } from "./harnesses";
 import { type AttachmentFetcher, type GitHost, type Objects, type OrbClients, type TurnPort, type TurnRequest, type TurnResult } from "./ports";
 import { computeTag, Provisioner, type ComputeHandle, type ComputeProvider, type ComputeSpec } from "./compute";
-import { EnvironmentStopped, SNAPSHOT_SKIP_TTL_MS, environmentOwner, prepareEnvironment } from "./environment";
+import { EnvironmentStopped, prepareEnvironment } from "./environment";
 import { WAITING_SLOT_GRACE_MS, type ForgeScheduler } from "./scheduler";
 import { DUE, rootOperation, type ForgeStore, type ThreadRow } from "./store";
 import { type CheckpointDeps, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn } from "./checkpoint";
@@ -28,7 +28,7 @@ export type WorkerDeps = {
 	/** What a thread's sandbox is made from: its repository (through the git broker) and egress. */
 	computeSpec?: (thread: ThreadRow) => ComputeSpec;
 	/** Makes the checkout in a new sandbox (see git-checkout.ts); runs once, after the sandbox exists. */
-	prepareWorkspace?: (thread: ThreadRow, handle: ComputeHandle, o?: { restored?: boolean }) => Promise<void>;
+	prepareWorkspace?: (thread: ThreadRow, handle: ComputeHandle) => Promise<void>;
 	/** The workspace image as the manager names it: part of an environment's key. */
 	image?: string;
 	orbs: OrbClients;
@@ -80,8 +80,7 @@ export class ForgeWorker {
 	constructor(private readonly d: WorkerDeps) {
 		this.holder = d.holder ?? `worker-${randomUUID()}`;
 		this.clock = d.clock ?? Date.now;
-		// A host that keeps environment snapshots is told whose sandbox it is, so the person's dependency cache and snapshots follow them.
-		this.provisioner = d.compute ? new Provisioner(d.store, d.compute, this.clock, undefined, (t) => ({ ...(d.computeSpec?.(t) ?? {}), ...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}), ...(d.compute!.environments ? { environment: environmentOwner(t) } : {}) })) : null;
+		this.provisioner = d.compute ? new Provisioner(d.store, d.compute, this.clock, undefined, (t) => ({ ...(d.computeSpec?.(t) ?? {}), ...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}) })) : null;
 	}
 
 	/** How long the sandbox of a thread being provisioned may run, as its admission gave it (the session limit, or the month's minutes left); the sandbox host stops it then. */
@@ -120,7 +119,8 @@ export class ForgeWorker {
 					continue;
 				}
 				await autosave?.(id).catch(() => {});
-				await this.d.compute?.destroy(t.workspaceRef).catch(() => {});
+				// A sandbox that could not be deleted is not forgotten: the thread keeps its handle and its slot, and the next sweep tries again.
+				if (!(await this.destroyed(id, t.workspaceRef))) continue;
 				await store.fenced(id, epoch, async (q) => {
 					await store.patch(q, id, { workspace_ref: null, provisioning: null });
 					await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
@@ -142,7 +142,7 @@ export class ForgeWorker {
 				const t = await store.get(id);
 				if (t?.workspaceRef) {
 					await autosave?.(id).catch(() => {});
-					await this.d.compute?.destroy(t.workspaceRef).catch(() => {});
+					if (!(await this.destroyed(id, t.workspaceRef))) continue;
 					await store.fenced(id, epoch, async (q) => {
 						await store.patch(q, id, { workspace_ref: null, provisioning: null });
 						await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
@@ -156,6 +156,36 @@ export class ForgeWorker {
 			}
 		}
 		return reaped;
+	}
+
+	/** Deletes a thread's sandbox, and says whether it is gone. A failure is logged, not thrown: the caller keeps the handle so that it is deleted on a later sweep instead of leaking. */
+	private async destroyed(threadId: string, handle: ComputeHandle): Promise<boolean> {
+		try {
+			await this.d.compute?.destroy(handle);
+			return true;
+		} catch (error) {
+			console.error(JSON.stringify({ event: "pim.forge.destroy_failed", thread: threadId, error: String((error as Error)?.message ?? error).slice(0, 300) }));
+			return false;
+		}
+	}
+
+	/**
+	 * Deletes the sandboxes of archived threads that still have one: an archive made by a process that cannot reach the compute backend (the Runner's `coding_stop`), or one whose deletion failed. Returns the threads
+	 * whose sandbox is gone now. Run by the process that holds the backend's credentials (the forge role), on every sweep.
+	 */
+	async reapArchived(): Promise<string[]> {
+		const { store } = this.d;
+		if (!this.d.compute) return [];
+		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null order by archived_at limit 50")).rows;
+		const gone: string[] = [];
+		for (const { thread_id: id } of rows) {
+			const t = await store.get(id);
+			if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
+			if (!(await this.destroyed(id, t.workspaceRef))) continue;
+			await store.locked(id, (q) => store.patch(q, id, { compute_torn_down_at: new Date() }));
+			gone.push(id);
+		}
+		return gone;
 	}
 
 	/** The turns this worker is running, by thread: what `cancel` stops. */
@@ -401,15 +431,17 @@ export class ForgeWorker {
 				await this.d.prepareWorkspace(fresh, fresh.workspaceRef);
 			} catch (error) {
 				// The checkout didn't come: the sandbox goes, so that continuing the thread makes a new one instead of failing in this one for good.
-				await this.d.compute!.destroy(fresh.workspaceRef).catch(() => {});
+				const gone = await this.destroyed(thread.threadId, fresh.workspaceRef);
 				await store.fenced(thread.threadId, epoch, async (q) => {
-					await store.patch(q, thread.threadId, { workspace_ref: null, provisioning: null });
+					await store.patch(q, thread.threadId, gone ? { workspace_ref: null, provisioning: null } : { provisioning: null });
 					await store.failEarly(q, thread.threadId, "checkout_failed", String(error instanceof Error ? error.message : error).slice(0, 500));
 				});
-				await scheduler.release(thread.threadId, "checkout_failed");
+				// A sandbox that could not be deleted keeps its handle and its slot, idle: `reap` deletes it again (and frees the slot) instead of leaving it running unaccounted.
+				if (gone) await scheduler.release(thread.threadId, "checkout_failed");
+				else await scheduler.markIdle(thread.threadId, 0);
 				return "done";
 			}
-			// What the thread started from, and the repository's environment: restored from the person's snapshot of it, or built, once per workspace.
+			// What the thread started from, and the repository's environment, built once per workspace.
 			const based = await ensureBase(this.dep, store, fresh).catch(() => fresh);
 			environment = await this.environment(based, epoch, poolId, false);
 		}
@@ -432,8 +464,7 @@ export class ForgeWorker {
 	}
 
 	/**
-	 * Readies the thread's environment (`environment.ts`): the repository's toolchains, dependencies and setup script, restored from the person's snapshot of it where the host keeps
-	 * them, else built here and kept. The record is kept on the thread as it goes, so the page follows it. A step that fails is recorded and the thread goes on, as in v1. Null when the
+	 * Readies the thread's environment (`environment.ts`): the repository's toolchains, dependencies and setup script, built in this thread's sandbox. The record is kept on the thread as it goes, so the page follows it. A step that fails is recorded and the thread goes on, as in v1. Null when the
 	 * host gives no workspace to read the repository through.
 	 */
 	private async environment(t: ThreadRow, epoch: number, poolId: string, rebuild: boolean): Promise<CodingEnvironment | null> {
@@ -441,10 +472,9 @@ export class ForgeWorker {
 		const compute = this.d.compute!;
 		// A host whose workspace is no more than files (a local process sandbox) runs the setup script alone.
 		if (typeof (await compute.workspace?.(t.workspaceRef as ComputeHandle).catch(() => undefined))?.exec !== "function") return this.execSetup(t, epoch);
-		let handle = t.workspaceRef as ComputeHandle;
+		const handle = t.workspaceRef as ComputeHandle;
 		const name = repoName(t.repo);
 		const saved = name ? ((await store.db.query<Row>("select setup_script from pim_forge.forge_repo_settings where owner_id = $1 and repo = $2", [t.ownerId, name])).rows[0]?.setup_script as string | undefined) : undefined;
-		const owner = environmentOwner(t);
 		const save = (env: CodingEnvironment) => store.fenced(t.threadId, epoch, (q, cur) => store.patch(q, t.threadId, { provisioning: { ...(cur.provisioning ?? {}), environment: env } }));
 		try {
 			return await prepareEnvironment(
@@ -457,27 +487,7 @@ export class ForgeWorker {
 					image: this.d.image,
 					event: (kind, data) => store.fenced(t.threadId, epoch, (q) => store.appendEvent(q, t.threadId, { kind, data })).then(() => undefined),
 					save,
-					skipped: async (key) => (await store.db.query("select 1 from pim_forge.forge_environment_skips where owner_id = $1 and key = $2 and decided_at > $3", [t.ownerId, key, new Date(this.clock() - SNAPSHOT_SKIP_TTL_MS)])).rows.length > 0,
-					setSkipped: async (key, skipped) => {
-						if (skipped) await store.db.query("insert into pim_forge.forge_environment_skips (owner_id, key, decided_at) values ($1,$2,$3) on conflict (owner_id, key) do update set decided_at = $3", [t.ownerId, key, new Date(this.clock())]);
-						else await store.db.query("delete from pim_forge.forge_environment_skips where owner_id = $1 and key = $2", [t.ownerId, key]);
-					},
-					// Nothing has worked in the sandbox yet: it is replaced by one restored from the snapshot, which checks the repository out again at the thread's ref and branch.
 					handle: () => handle,
-					refreshGit: () => this.refresh(t.threadId),
-					restore: async (key) => {
-						const fresh = (await store.get(t.threadId))!;
-						await compute.destroy(handle);
-						const created = await compute.create(computeTag(fresh), { ...(this.d.computeSpec?.(fresh) ?? {}), environment: { ...owner, restoreFrom: key } });
-						await store.fenced(t.threadId, epoch, (q) => store.patch(q, t.threadId, { workspace_ref: created, base_sha: null }));
-						handle = created;
-						// A host that couldn't restore the snapshot made a plain sandbox (its checkout is not there yet): the repository is cloned and the environment built in it.
-						const restored = (await compute.exec(created, ["test", "-d", `${this.d.repoDir ?? REPO_DIR}/.git`], { cwd: "/workspace" }).catch(() => ({ code: 1 }))).code === 0;
-						const moved = (await store.get(t.threadId))!;
-						await this.d.prepareWorkspace?.(moved, created, { restored });
-						await ensureBase(this.dep, store, moved).catch(() => undefined);
-						return restored;
-					},
 				},
 				t,
 				{ rebuild, current: ((t.provisioning as { environment?: CodingEnvironment } | null)?.environment as CodingEnvironment | undefined) ?? NO_ENVIRONMENT },
@@ -753,7 +763,12 @@ export class ForgeWorker {
 		});
 		let handle;
 		try {
-			handle = await client.start({ project: thread.repo, prompt: thread.task, mode: null, title: null, idempotencyKey: key });
+			const profile = thread.profile;
+			const model = typeof profile?.model === "string" ? profile.model.trim() : "";
+			const provider = [profile?.providerId, profile?.provider].find((value) => typeof value === "string" && value.trim())?.trim();
+			const mode = model && provider && !model.includes("/") ? `${provider}/${model}` : model || null;
+			const effort = typeof profile?.effort === "string" ? profile.effort.trim() || null : null;
+			handle = await client.start({ project: thread.repo, prompt: thread.task, mode, effort, title: null, idempotencyKey: key });
 		} catch (error) {
 			if (error instanceof OrbError && error.code === "orb_start_uncertain") {
 				// The cloud may have created a thread and Amp can't be asked by key: a person checks Amp, and Forge never starts a second.

@@ -1,26 +1,17 @@
-// hostopsd looking after the Pim stack on Docker Compose (HOSTOPSD_STACK=compose): the same allowlist and results, with `docker build` and deploy/compose/pim.sh in place of the sandbox manager's up.sh.
+// hostopsd looking after the Pim stack on Docker Compose: `docker build` and deploy/compose/pim.sh, the allowlist of the stack's services, and what it reports.
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
-import path from 'node:path'
 import { afterEach, describe, test } from 'node:test'
-import { fileURLToPath } from 'node:url'
 import { createDaemon, loadConfig } from '../hostopsd.js'
 import { COMPOSE_SERVICES, validateOp } from '../validate.js'
 import { setup } from '../support/harness.js'
 
-const FAKES = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'support', 'fakes.js')
 let h
 let nextId = 0
 afterEach(() => h?.close())
 
-async function start(opts, env = 'PIM_IMAGE=pim:test\nPIM_WEB_IMAGE=pim-web:test\n') {
-	h = await setup(opts)
-	const dir = path.join(h.tmp, 'compose')
-	mkdirSync(dir)
-	writeFileSync(path.join(dir, '.env'), `${env}POSTGRES_PASSWORD="db-password-value-123"\n`)
-	writeFileSync(path.join(dir, 'pim.sh'), `#!/bin/sh\nexec "${process.execPath}" "${FAKES}" pimsh "${path.join(h.tmp, 'fake')}" "$@"\n`)
-	chmodSync(path.join(dir, 'pim.sh'), 0o755)
-	const d = createDaemon(loadConfig({ ...h.env, HOSTOPSD_STACK: 'compose', PIM_COMPOSE_DIR: dir, MANAGER_ENV_FILE: path.join(h.tmp, 'no-manager-env') }), { log: () => {} })
+async function start(opts, env) {
+	h = await setup({ ...opts, ...(env ? { composeEnv: env } : {}) })
+	const d = createDaemon(loadConfig(h.env), { log: () => {} })
 	await d.start()
 	return d
 }
@@ -36,11 +27,10 @@ async function op(d, name, args) {
 const ran = (tool, pred = () => true) => h.calls().filter((c) => c.tool === tool && pred(c.args))
 
 describe('the stack on Docker Compose', () => {
-	test('allows the stack services and refuses the sandbox manager stack ones', () => {
+	test('allows the stack services and refuses any other', () => {
 		assert.equal(validateOp({ id: 'a', name: 'restart', args: { service: 'gate' } }, COMPOSE_SERVICES).error, undefined)
-		assert.match(validateOp({ id: 'a', name: 'restart', args: { service: 'egress-proxy' } }, COMPOSE_SERVICES).error, /must be one of/)
+		assert.match(validateOp({ id: 'a', name: 'restart', args: { service: 'egress-proxy' } }).error, /must be one of/)
 		assert.match(validateOp({ id: 'a', name: 'restart', args: { service: 'gate; id' } }, COMPOSE_SERVICES).error, /must be one of/)
-		assert.equal(validateOp({ id: 'a', name: 'restart', args: { service: 'egress-proxy' } }).error, undefined)
 	})
 
 	test('deploys a commit by building the backend and the web images under their names and bringing the stack up healthy', async () => {
@@ -146,13 +136,13 @@ describe('the stack on Docker Compose', () => {
 		assert.match(refused.summary, /Refused/)
 	})
 
-	test('reads the stats, with the stack services and no sandbox manager where there is none', async () => {
+	test('reads the stats, with the stack services', async () => {
 		const d = await start()
 		const r = await op(d, 'stats', {})
 		assert.equal(r.state, 'succeeded', r.summary)
-		assert.equal(r.data.manager, null)
+		assert.equal(r.data.manager, undefined)
 		assert.deepEqual(r.data.compose.map((c) => c.service), ['gate', 'runner'])
-		assert.equal(r.data.errors?.manager, undefined)
+		assert.equal(r.data.errors, undefined)
 	})
 
 	test('runs a command as the daemon user with none of the stack credentials, and does not need the stack .env to', async () => {

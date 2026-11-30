@@ -36,7 +36,7 @@ The flags were checked against Anthropic's docs (code.claude.com: CLI reference,
 - **No `--bare`.** Bare mode skips the CLI's own login and reads only API keys, so a subscription couldn't be used.
 - **`--session-id` / `--resume`.** Pim picks the session id for a thread's first turn, so it knows it before the CLI prints anything (for signalling and restarts), and resumes it on later turns.
 - **Untrusted repository.** A `-p` run uses a project's `.claude/settings.json` hooks and its `.mcp.json` servers without the trust dialog ("What runs before you trust a folder" in the permissions docs). `--setting-sources user` loads none of the project's settings, MCP config, skills, commands or subagents; `--settings '{"disableAllHooks":true}'` turns off every hook, the person's own included, since nobody watches them; `--strict-mcp-config` with no `--mcp-config`, plus `--disallowedTools 'mcp__*'`, leaves no MCP server or tool.
-- **Permissions.** The workspace is a gVisor sandbox of the thread's own with an egress allowlist, holding no credential but the CLI's login, and every change is reviewed as a diff before it is pushed. So the agent may edit files (`acceptEdits`) and run any shell command (`--allowedTools Bash`) without asking. Anything else that would ask, such as fetching a web page, is denied without a prompt (`--permission-prompts none`, since nobody answers in `-p`). `bypassPermissions` is not used: it would also skip the CLI's own safety checks.
+- **Permissions.** The workspace is an OpenShell sandbox of the thread's own (no capabilities, no network, Landlock and seccomp) with an egress allowlist, holding no credential but the CLI's login, and every change is reviewed as a diff before it is pushed. So the agent may edit files (`acceptEdits`) and run any shell command (`--allowedTools Bash`) without asking. Anything else that would ask, such as fetching a web page, is denied without a prompt (`--permission-prompts none`, since nobody answers in `-p`). `bypassPermissions` is not used: it would also skip the CLI's own safety checks.
 - **Environment.** `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1` and `DISABLE_AUTOUPDATER=1`: no telemetry, error reports or update checks, so the workspace needs no host for them.
 
 ## Signing in
@@ -57,16 +57,14 @@ A `claude-code` thread's workspace may reach what every coding thread may (Pim's
 
 It was built on an orb with Docker: `docker build -t pim-workspace:local workspace-agentd` succeeded and printed `2.1.311 (Claude Code)`. The CLI's npm package installs a native binary (about 290 MB) for the platform from an optional dependency.
 
-To roll it out on the sandbox host:
+To roll it out on the Docker host:
 
 ```sh
-cd sandbox-manager
-docker compose build workspace-image      # rebuilds pim-workspace:local from ../workspace-agentd
-docker compose up -d                      # the manager uses the new image for new workspaces
-docker run --rm --entrypoint claude pim-workspace:local --version   # 2.1.311 (Claude Code)
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from workspace-agentd/
+docker run --rm --entrypoint claude pim-workspace:local --version     # 2.1.311 (Claude Code)
 ```
 
-Without compose: `docker build -t pim-workspace:local workspace-agentd` from the repository root. Workspaces that already exist keep the image they were created with; a thread gets the new one with its next workspace. If `ALLOWED_IMAGES` pins the image by digest, put the new digest there and restart the manager.
+The OpenShell gateway starts new workspaces from the rebuilt image; workspaces that already exist keep the image they were made with, and a thread gets the new one with its next workspace.
 
 To move to a newer CLI, change `CLAUDE_CODE_VERSION`, rebuild, and check `claude --help` for the flags above and a run's stream-json against `packages/coding/src/harness/claude-code.ts` and its fixtures (`packages/coding/test/support/claude-code/`) before deploying.
 
@@ -74,4 +72,4 @@ To move to a newer CLI, change `CLAUDE_CODE_VERSION`, rebuild, and check `claude
 
 - A real turn with a real login: the parser's `turn` and `budget` fixtures are written from Anthropic's documented stream-json schema; the `login` fixture is real output of 2.1.311 without a login.
 - A real sign-in end to end, and whether the vault's file list (`.credentials.json`, `.claude.json`, `settings.json`) is everything a later `-p` run needs to be signed in.
-- The CLI under gVisor with the workspace's limits; `/tmp` is a 64 MiB `noexec` tmpfs there, and the CLI puts a messaging socket under `/tmp`.
+- The CLI under OpenShell (runc, Landlock and seccomp) with the workspace's limits; `/tmp` is writable there and on the workspace's disk cap.

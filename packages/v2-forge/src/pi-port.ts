@@ -39,7 +39,10 @@ export type PiPortDeps = {
 	compute: ComputeProvider;
 	/** The models this thread may use (the person's providers, the deployment's default); the port asks once per turn. */
 	models: (thread: ThreadRow) => Promise<Models>;
+	/** What a thread that names no model runs on when the person chose none and nothing below is theirs to use: the deployment's coding default (`PIM_CODING_DEFAULT_MODEL`, then `PIM_DEFAULT_MODEL`). */
 	defaultModel: { provider: string; modelId: string };
+	/** The models the person chose for their agents (Settings, Models), best first, tried before the deployment's. */
+	preferred?: (thread: ThreadRow) => Promise<{ provider: string; modelId: string }[]>;
 	/** How often a running turn is looked at for its spend and for steers, in ms. */
 	lookMs?: number;
 };
@@ -61,6 +64,26 @@ export function unansweredDetail(settled: { reason?: string; detail?: unknown },
 	const said = typeof settled.detail === "string" ? settled.detail : settled.detail === undefined || settled.detail === null ? "" : JSON.stringify(settled.detail);
 	if (settled.reason === "model_error") return `The model request failed on ${model.provider}/${model.modelId}: ${describeModelFailure(said, "the provider gave no error message")}`;
 	return `The run ended unanswered${settled.reason ? `: ${settled.reason}` : ""}${said ? ` (${describeModelFailure(said)})` : ""}`;
+}
+
+/** Models of a provider's catalog that its own plan or API will not serve to an agent: ChatGPT's "chat" models are refused with a ChatGPT account (`The 'chat-latest' model is not supported when using Codex with a ChatGPT account`), and are not for coding anyway. */
+const NOT_FOR_CODING = /(^|-)chat-latest$/;
+/** What to run on when nothing the person or the deployment named can run, newest first: a catalog lists models alphabetically, which put `chat-latest` ahead of every coding model. */
+const FALLBACK_ORDER = ["gpt-5.5", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2", "gpt-5.1", "gpt-5"];
+
+/**
+ * The model a `pi` thread with no model of its own runs on: the first of the person's chosen models, then the deployment's default, that the person's catalog can run; and when none can, the best the catalog has
+ * (the first provider's, with the likes of `chat-latest` left out and `FALLBACK_ORDER` first), never just its first entry. Null when the catalog has no model at all, which fails the turn with what is missing.
+ */
+export function chooseModel(wanted: readonly { provider: string; modelId: string }[], available: readonly { provider: string; id: string }[]): { provider: string; modelId: string } | null {
+	for (const w of wanted) if (available.some((m) => m.provider === w.provider && m.id === w.modelId)) return { provider: w.provider, modelId: w.modelId };
+	const usable = available.filter((m) => !NOT_FOR_CODING.test(m.id));
+	const pool = usable.length > 0 ? usable : available;
+	const provider = pool[0]?.provider;
+	const mine = pool.filter((m) => m.provider === provider);
+	const rank = (id: string) => (FALLBACK_ORDER.includes(id) ? FALLBACK_ORDER.indexOf(id) : FALLBACK_ORDER.length);
+	const best = [...mine].sort((a, b) => rank(a.id) - rank(b.id))[0];
+	return best ? { provider: best.provider, modelId: best.id } : null;
 }
 
 export class PiTurnPort implements TurnPort {
@@ -87,11 +110,12 @@ export class PiTurnPort implements TurnPort {
 		const models = await this.d.models(thread);
 		const harness = await Harness.open(storage, { models, registry }, BACKGROUND_CONTEXT);
 		try {
-			// The model the thread asked for, as the person's catalog has it; a thread that asked for none runs on the deployment's default, or on the first model the person can run when that one is not theirs to use.
+			// The model the thread asked for, as the person's catalog has it; a thread that asked for none runs on the model the person chose in Settings, else the deployment's default, and where neither is theirs to use, on the best model the person can run.
 			const asked = thread.profile?.providerId ? { provider: String(thread.profile.providerId).replace(/^own:/, ""), modelId: thread.profile.model as string } : null;
 			const available = asked ? [] : await models.getAvailable().catch(() => []);
-			const first = available[0];
-			const model = asked ?? (first && !available.some((m) => m.provider === this.d.defaultModel.provider && m.id === this.d.defaultModel.modelId) ? { provider: first.provider, modelId: first.id } : this.d.defaultModel);
+			const chosen = asked ? [] : ((await this.d.preferred?.(thread).catch(() => [])) ?? []);
+			const picked = asked ? null : chooseModel([...chosen, this.d.defaultModel], available);
+			const model = asked ?? (picked ? { provider: picked.provider, modelId: picked.modelId } : this.d.defaultModel);
 			await store.patch(store.db, thread.threadId, { resolved_profile: { provider: model.provider, model: model.modelId, source: asked ? "explicit" : "default" } }).catch(() => {});
 			const thinking = thread.profile?.thinking;
 			const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model, ...(["minimal", "low", "medium", "high", "xhigh"].includes(thinking) ? { thinkingLevel: thinking } : {}) } });

@@ -4,7 +4,7 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
-import { PiTurnPort } from "../src/pi-port";
+import { chooseModel, PiTurnPort } from "../src/pi-port";
 import { PgPiStorage, piCommitCount } from "../src/pi-storage";
 import { Seeded } from "./seeded";
 import type { WorkspaceAgentComputeProvider } from "../src/workspace-agent";
@@ -142,6 +142,51 @@ describe("pi on pi-durable and PostgreSQL", () => {
 		await s.worker({ compute: agent, turns: { pi: mine } }).step(plain.threadId);
 		expect(own.getPendingResponseCount()).toBe(0);
 		expect(await s.store.get(plain.threadId)).toMatchObject({ state: "idle", resolvedProfile: { provider: "pv_own", model: "local", source: "default" } });
+	});
+
+	it("never falls back to `chat-latest`, which a ChatGPT account refuses: a thread with no model of its own runs on the person's chosen model, else the deployment's, else the best model they can run", async () => {
+		// A catalog as pi-ai lists the OpenAI provider, alphabetically, so that `chat-latest` is first.
+		const openai = fauxProvider({ provider: "openai", models: ["chat-latest", "gpt-4.1", "gpt-5", "gpt-5.4", "gpt-5.5", "gpt-5.5-pro", "o3"].map((id) => ({ id })) });
+		const models = createModels();
+		models.setProvider(openai.provider);
+		// Its own sandboxes: the ones this file's other threads still hold would leave this test no room.
+		const room = new Seeded(new FakeWorkspaceProvider({ maxConcurrent: 10 }));
+		const run = async (name: string, deployment: { provider: string; modelId: string }, preferred?: { provider: string; modelId: string }[]) => {
+			const thread = await s.forge.start(ada, startReq(name, { harness: "pi" }));
+			const mine = new PiTurnPort({ store: s.store, compute: room, models: async () => models, defaultModel: deployment, ...(preferred ? { preferred: async () => preferred } : {}), lookMs: 50 });
+			openai.setResponses([fauxAssistantMessage("ok")]);
+			await s.worker({ compute: room, turns: { pi: mine } }).step(thread.threadId);
+			const row = (await s.store.get(thread.threadId))!;
+			expect(openai.getPendingResponseCount(), JSON.stringify([row.state, row.stateDetail, row.resolvedProfile])).toBe(0);
+			return row;
+		};
+		// The deployment's default is Anthropic's, which a person signed in with ChatGPT cannot run: not `chat-latest`, but the best of what they can.
+		expect(await run("pi-chatgpt-fallback", { provider: "anthropic", modelId: "claude-sonnet-5" })).toMatchObject({ state: "idle", resolvedProfile: { provider: "openai", model: "gpt-5.5", source: "default" } });
+		// The deployment's default, when it is theirs to run.
+		expect(await run("pi-deployment-default", { provider: "openai", modelId: "gpt-5.4" })).toMatchObject({ resolvedProfile: { provider: "openai", model: "gpt-5.4" } });
+		// What the person chose in Settings beats the deployment's default; one they cannot run is passed over.
+		expect(await run("pi-chosen", { provider: "openai", modelId: "gpt-5.4" }, [{ provider: "openai", modelId: "o3" }])).toMatchObject({ resolvedProfile: { provider: "openai", model: "o3" } });
+		expect(await run("pi-chosen-gone", { provider: "openai", modelId: "gpt-5.4" }, [{ provider: "anthropic", modelId: "claude-opus-5" }])).toMatchObject({ resolvedProfile: { provider: "openai", model: "gpt-5.4" } });
+		// A chosen model that cannot be read does not stop the thread.
+		const thread = await s.forge.start(ada, startReq("pi-chosen-unreadable", { harness: "pi" }));
+		const failing = new PiTurnPort({ store: s.store, compute: room, models: async () => models, defaultModel: { provider: "openai", modelId: "gpt-5" }, preferred: async () => Promise.reject(new Error("no")), lookMs: 50 });
+		openai.setResponses([fauxAssistantMessage("ok")]);
+		await s.worker({ compute: room, turns: { pi: failing } }).step(thread.threadId);
+		expect(await s.store.get(thread.threadId)).toMatchObject({ state: "idle", resolvedProfile: { model: "gpt-5" } });
+	});
+
+	it("chooses a pi model: the first wanted that is available, else the first provider's best model with chat models left out", () => {
+		const catalog = (...ids: string[]) => ids.map((id) => ({ provider: "openai", id }));
+		const all = catalog("chat-latest", "gpt-4.1", "gpt-5", "gpt-5-chat-latest", "gpt-5.5");
+		expect(chooseModel([{ provider: "openai", modelId: "gpt-4.1" }, { provider: "anthropic", modelId: "x" }], all)).toEqual({ provider: "openai", modelId: "gpt-4.1" });
+		expect(chooseModel([{ provider: "anthropic", modelId: "x" }], all)).toEqual({ provider: "openai", modelId: "gpt-5.5" });
+		// Nothing preferred is there: the first provider's first model that is not a chat model, when the catalog has no preferred one.
+		expect(chooseModel([], catalog("chat-latest", "gpt-5-chat-latest", "o3", "o4-mini"))).toEqual({ provider: "openai", modelId: "o3" });
+		// A catalog of nothing but chat models still gives one, which then fails with the provider's own words.
+		expect(chooseModel([], catalog("chat-latest"))).toEqual({ provider: "openai", modelId: "chat-latest" });
+		expect(chooseModel([{ provider: "a", modelId: "b" }], [])).toBeNull();
+		// The first provider's, as the catalog lists them, not another's better one.
+		expect(chooseModel([], [{ provider: "pv_own", id: "local" }, ...all])).toEqual({ provider: "pv_own", modelId: "local" });
 	});
 
 	it("tells the person why the model request failed, with the provider's own words and no credential, and always names the model", async () => {

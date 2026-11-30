@@ -119,7 +119,8 @@ export class ForgeWorker {
 					continue;
 				}
 				await autosave?.(id).catch(() => {});
-				await this.d.compute?.destroy(t.workspaceRef).catch(() => {});
+				// A sandbox that could not be deleted is not forgotten: the thread keeps its handle and its slot, and the next sweep tries again.
+				if (!(await this.destroyed(id, t.workspaceRef))) continue;
 				await store.fenced(id, epoch, async (q) => {
 					await store.patch(q, id, { workspace_ref: null, provisioning: null });
 					await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
@@ -141,7 +142,7 @@ export class ForgeWorker {
 				const t = await store.get(id);
 				if (t?.workspaceRef) {
 					await autosave?.(id).catch(() => {});
-					await this.d.compute?.destroy(t.workspaceRef).catch(() => {});
+					if (!(await this.destroyed(id, t.workspaceRef))) continue;
 					await store.fenced(id, epoch, async (q) => {
 						await store.patch(q, id, { workspace_ref: null, provisioning: null });
 						await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
@@ -155,6 +156,36 @@ export class ForgeWorker {
 			}
 		}
 		return reaped;
+	}
+
+	/** Deletes a thread's sandbox, and says whether it is gone. A failure is logged, not thrown: the caller keeps the handle so that it is deleted on a later sweep instead of leaking. */
+	private async destroyed(threadId: string, handle: ComputeHandle): Promise<boolean> {
+		try {
+			await this.d.compute?.destroy(handle);
+			return true;
+		} catch (error) {
+			console.error(JSON.stringify({ event: "pim.forge.destroy_failed", thread: threadId, error: String((error as Error)?.message ?? error).slice(0, 300) }));
+			return false;
+		}
+	}
+
+	/**
+	 * Deletes the sandboxes of archived threads that still have one: an archive made by a process that cannot reach the compute backend (the Runner's `coding_stop`), or one whose deletion failed. Returns the threads
+	 * whose sandbox is gone now. Run by the process that holds the backend's credentials (the forge role), on every sweep.
+	 */
+	async reapArchived(): Promise<string[]> {
+		const { store } = this.d;
+		if (!this.d.compute) return [];
+		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null order by archived_at limit 50")).rows;
+		const gone: string[] = [];
+		for (const { thread_id: id } of rows) {
+			const t = await store.get(id);
+			if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
+			if (!(await this.destroyed(id, t.workspaceRef))) continue;
+			await store.locked(id, (q) => store.patch(q, id, { compute_torn_down_at: new Date() }));
+			gone.push(id);
+		}
+		return gone;
 	}
 
 	/** The turns this worker is running, by thread: what `cancel` stops. */
@@ -400,12 +431,14 @@ export class ForgeWorker {
 				await this.d.prepareWorkspace(fresh, fresh.workspaceRef);
 			} catch (error) {
 				// The checkout didn't come: the sandbox goes, so that continuing the thread makes a new one instead of failing in this one for good.
-				await this.d.compute!.destroy(fresh.workspaceRef).catch(() => {});
+				const gone = await this.destroyed(thread.threadId, fresh.workspaceRef);
 				await store.fenced(thread.threadId, epoch, async (q) => {
-					await store.patch(q, thread.threadId, { workspace_ref: null, provisioning: null });
+					await store.patch(q, thread.threadId, gone ? { workspace_ref: null, provisioning: null } : { provisioning: null });
 					await store.failEarly(q, thread.threadId, "checkout_failed", String(error instanceof Error ? error.message : error).slice(0, 500));
 				});
-				await scheduler.release(thread.threadId, "checkout_failed");
+				// A sandbox that could not be deleted keeps its handle and its slot, idle: `reap` deletes it again (and frees the slot) instead of leaving it running unaccounted.
+				if (gone) await scheduler.release(thread.threadId, "checkout_failed");
+				else await scheduler.markIdle(thread.threadId, 0);
 				return "done";
 			}
 			// What the thread started from, and the repository's environment, built once per workspace.

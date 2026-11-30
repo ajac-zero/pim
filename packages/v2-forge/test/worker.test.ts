@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AmbiguousCreateError, type ComputeHandle, type ComputeProvider } from "../src/compute";
 import { CAPABILITIES, HARNESSES, MAX_RESUMES, MAX_SESSION_RESTARTS } from "../src/harnesses";
 import { SETTLE_MS } from "../src/compute";
@@ -177,6 +177,30 @@ describe("sandbox harness turns", () => {
 		s.advance(121_000);
 		await s.store.locked(threadId, (q) => s.store.enqueueInbox(q, threadId, "reap-3", "steer", { prompt: "x" }));
 		expect(await w.reap()).not.toContain(threadId);
+	});
+
+	it("keeps a sandbox it could not delete, and its slot, for the next sweep instead of forgetting it", async () => {
+		const port = new ScriptedPort([{ outcome: "completed", text: "done" }]);
+		const real = s.sandboxes;
+		let refuse = true;
+		const flaky: ComputeProvider = { id: "local", find: (tag) => real.find(tag), exec: (h, c, o) => real.exec(h, c, o), create: (tag, spec) => real.create(tag, spec), destroy: async (h) => (refuse ? Promise.reject(new Error("PIM_OPENSHELL_CA is not set")) : real.destroy(h)) };
+		const w = s.worker({ turns: { codex: port }, compute: flaky });
+		const { threadId } = await s.forge.start(ada, startReq("leak-1", { harness: "codex" }));
+		await w.step(threadId);
+		const handle = (await s.store.get(threadId))!.workspaceRef;
+		s.advance(121_000);
+		const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			expect(await w.reap()).not.toContain(threadId);
+		} finally {
+			quiet.mockRestore();
+		}
+		expect((await s.store.get(threadId))!.workspaceRef).toEqual(handle);
+		expect(await s.scheduler.slots("default")).toContain(threadId);
+		refuse = false;
+		expect(await w.reap()).toContain(threadId);
+		expect(await s.store.get(threadId)).toMatchObject({ workspaceRef: null });
+		expect(s.sandboxes.list().some((tag) => tag === handle.tag)).toBe(false);
 	});
 
 	it("makes a sandbox with the minutes its quota leaves, and gives it back once it has run past them, though it never went idle", async () => {

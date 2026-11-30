@@ -7,7 +7,11 @@ describe("ForgeScheduler on PostgreSQL", () => {
 	let n = 0;
 	/** A thread row to schedule, made the way a start makes it. */
 	const thread = async (owner = "ada") => (await s.store.start({ ownerId: owner, operationId: `op-${++n}`, harness: "claude-code", task: "t", repo: "acme/app", createdBy: owner })).thread.threadId;
-	beforeAll(async () => (s = await stack()));
+	// Start mid-day on the 1st of the current UTC month so advancing the test clock by hours never crosses a UTC month boundary while keeping `date_trunc('month', clock())` aligned with PostgreSQL's `created_at`.
+	beforeAll(async () => {
+		const today = new Date();
+		s = await stack({ now: Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1, 12, 0, 0) });
+	});
 	afterAll(async () => s.close());
 
 	it("caps a pool at its size and queues the rest FIFO; a release promotes the head", async () => {

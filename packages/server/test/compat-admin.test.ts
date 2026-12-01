@@ -6,6 +6,7 @@ import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { createGate } from "@pim/app/gate";
 import { MemoryObjectStore } from "@pim/app/objects";
+import { adminTools, needsApproval } from "../src/admin-tools.ts";
 import { adminCompatRoutes } from "../src/compat/admin.ts";
 import { hostRoutes } from "../src/hostops/routes.ts";
 import { createStack, type Stack } from "./support/stack.ts";
@@ -37,6 +38,29 @@ describe("the web app's apps, gallery and admin routes", () => {
 		await new Promise<void>((r) => server?.close(() => r()));
 		await app?.db.end();
 		await stack?.drop();
+	});
+
+	const toolCall = async (name: string, args: Record<string, unknown>) => {
+		const tools = adminTools({ ownerId: people.ada!.ownerId, app, env: {},
+			principalOf: async () => ({ kind: "agent", ownerId: people.ada!.ownerId, agentId: "pim" } as never),
+			chatOf: async () => null, runtime: { read: async () => ({ rows: [{ payload: { approved: true } }] }) } as never });
+		return (tools.find((t) => t.name === name) as any).execute(args, { conversationId: 1, taskId: "route-test", callId: "1" });
+	};
+	const toolJson = async (name: string, args: Record<string, unknown>) => JSON.parse((await toolCall(name, args)).output[0].text);
+
+	it("dispatches quota, account limits, host and release routes through admin tools", async () => {
+		for (const path of ["/api/admin/compute/quota", "/api/admin/accounts/bob/compute-quota", "/api/admin/accounts/bob/limits", "/api/admin/accounts/x/status", "/api/admin/registration"]) {
+			const method = /status|registration/.test(path) ? "POST" : "PUT";
+			expect(needsApproval(method, path)).toBe(true);
+			expect((await toolCall("admin_write", { method, path })).output[0].text).toContain("use admin_write_approved");
+		}
+		expect(await toolJson("admin_write_approved", { method: "PUT", path: "/api/admin/compute/quota", body: { quota: { maxConcurrentWorkspaces: 2, monthlySandboxMinutes: 120, maxSessionMinutes: 30 } } })).toMatchObject({ status: 200, body: { quota: { maxConcurrentWorkspaces: 2 } } });
+		expect((await stack.admin.query("SELECT max_concurrent FROM pim_forge.forge_quotas WHERE subject_type = 'deployment' AND subject_id = '*'")).rows[0].max_concurrent).toBe(2);
+		expect(await toolJson("admin_read", { path: "/api/admin/compute" })).toMatchObject({ status: 200, body: { quota: { maxConcurrentWorkspaces: 2 } } });
+		expect(await toolJson("admin_write_approved", { method: "PUT", path: "/api/admin/accounts/bob/compute-quota", body: { quota: { maxConcurrentWorkspaces: 1 } } })).toMatchObject({ status: 200, body: { quota: { maxConcurrentWorkspaces: 1 } } });
+		expect(await toolJson("admin_write_approved", { method: "PUT", path: "/api/admin/accounts/bob/limits", body: { limits: null } })).toMatchObject({ status: 200 });
+		for (const path of ["/api/admin/release", "/api/admin/computer-host"]) expect(await toolJson("admin_read", { path })).toMatchObject({ status: 200 });
+		expect(await toolJson("admin_write_approved", { method: "PUT", path: "/api/admin/compute/quota", body: { quota: null } })).toMatchObject({ status: 200, body: { quota: { maxConcurrentWorkspaces: null } } });
 	});
 
 	it("keeps an app's versions, restores one, shares the latest with a circle's members only, and publishes a copy others can make their own", async () => {

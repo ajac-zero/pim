@@ -106,6 +106,7 @@ export type ExecArgs = { readonly command: string; readonly cwd?: string; readon
 
 /** Where this computer keeps the space's files, how it runs commands, and its browser (tests give their own). */
 export type Machine = {
+	readonly backend?: "host" | "unkernel";
 	/** The real path of the folder `/workspace` stands for. */
 	readonly root: string;
 	exec(args: ExecArgs, cwd: string): Promise<ExecResult>;
@@ -302,6 +303,7 @@ export class Link {
 	}
 
 	async #call(op: string, args: Args): Promise<unknown> {
+		if (this.#machine.backend === "unkernel" && (op === "driver" || op.startsWith("desktop_") || op.startsWith("screen_") || op.startsWith("displays_") || ["display_control", "clipboard"].includes(op))) throw new CallError("Desktop tools are unsupported by the managed unkernel computer: this runtime has no desktop. Use shell, file, or browser tools.", "ENOSYS");
 		if (op === "driver" && typeof args.thread === "string" && args.thread !== "") {
 			if (!this.#machine.displays) throw new CallError(NO_DISPLAY, "ENOSYS");
 			if (typeof args.tool !== "string") throw new CallError("tool must name one of Cua Driver's tools", "EINVAL");
@@ -313,6 +315,7 @@ export class Link {
 			if (typeof args.tool !== "string") throw new CallError("tool must name one of Cua Driver's tools", "EINVAL");
 			return driver.call(args.tool, (args.arguments ?? {}) as Args);
 		}
+		if (this.#machine.backend === "unkernel" && op.startsWith("app_")) throw new CallError("App backends are unsupported by the managed unkernel computer; use shell tools inside the guest.", "ENOSYS");
 		if (op.startsWith("app_")) return appCall(this.#machine, op, args);
 		// The space times its round trip to here, for the Computer dialog.
 		if (op === "ping") return null;
@@ -3453,20 +3456,23 @@ async function main(): Promise<void> {
 		console.log(USAGE);
 		process.exit(values.help ? 0 : 1);
 	}
-	const folder = path.resolve(values.root ?? env.PIM_COMPUTER_ROOT ?? path.join(os.homedir(), "pim"));
+	if (env.PIM_COMPUTER_BACKEND && !["host", "unkernel"].includes(env.PIM_COMPUTER_BACKEND)) throw new Error("PIM_COMPUTER_BACKEND must be host or unkernel");
+	const folder = path.resolve(values.root ?? (env.PIM_COMPUTER_BACKEND === "unkernel" ? env.PIM_WORKSPACE : undefined) ?? env.PIM_COMPUTER_ROOT ?? path.join(os.homedir(), "pim"));
 	await fs.mkdir(folder, { recursive: true });
 	const root = await fs.realpath(folder);
 	const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
+	const managed = env.PIM_COMPUTER_BACKEND === "unkernel" ? await (await import("./managed-computer.ts")).managedComputer(root, env, log) : undefined;
+	const browserRoot = env.PIM_BROWSER_DATA_DIR ?? path.join(os.homedir(), ".pim-computer");
 	const chrome = values.chrome ?? env.PIM_CHROME ?? (await findChrome());
-	const headful = values.headful === true || env.PIM_BROWSER_HEADFUL === "1";
-	const browser = chrome ? localBrowser(chrome, path.join(os.homedir(), ".pim-computer", "browser"), headful, log) : undefined;
+	const headful = !managed && (values.headful === true || env.PIM_BROWSER_HEADFUL === "1");
+	const browser = chrome ? localBrowser(chrome, path.join(browserRoot, "browser"), headful, log) : undefined;
 	if (!chrome) log("No Chrome or Chromium found, so your agents have no browser here. Install one, or name it with --chrome.");
 	// The desktop streams where cua-spacesd runs, as it does on the computers a Pim's host keeps: its token is the sign.
 	// Cua's containers keep it readable by the desktop's user at /run/cua/env-token; its VMs keep that one root's
 	// own and a copy for the desktop's user at /run/cua-env/env-token, which appears a moment after cua-spacesd starts.
 	const readable = (file: string) => fs.access(file, fs.constants.R_OK).then(() => true, () => false);
 	const tokenFiles = env.PIM_SPACESD_TOKEN_FILE ? [env.PIM_SPACESD_TOKEN_FILE] : ["/run/cua-env/env-token", "/run/cua/env-token"];
-	const cuaImage = await readable("/usr/local/bin/cua-spacesd");
+	const cuaImage = !managed && await readable("/usr/local/bin/cua-spacesd");
 	let spacesdTokenFile: string | undefined;
 	for (let waited = 0; ; waited += 1_000) {
 		for (const file of tokenFiles) if (!spacesdTokenFile && (await readable(file))) spacesdTokenFile = file;
@@ -3475,17 +3481,17 @@ async function main(): Promise<void> {
 	}
 	if (cuaImage && !spacesdTokenFile) log(`cua-spacesd is here, but none of ${tokenFiles.join(", ")} is readable: the desktop won't stream, and the agents can't use its apps.`);
 	const spacesd = values.spacesd ?? env.PIM_SPACESD_URL ?? "http://127.0.0.1:3211";
-	const screen = spacesdTokenFile ? spacesdScreen(spacesd, spacesdTokenFile) : undefined;
-	const driver = spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
+	const screen = !managed && spacesdTokenFile ? spacesdScreen(spacesd, spacesdTokenFile) : undefined;
+	const driver = !managed && spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
 	// Triggers' observers, like apps, outlast a dropped connection until the space's lease ends, and end with this process.
-	const triggers = await loadTriggers({ url, token: token!, stateDir: path.join(os.homedir(), ".pim-computer"), root, log });
+	const triggers = managed ? null : await loadTriggers({ url, token: token!, stateDir: path.join(os.homedir(), ".pim-computer"), root, log });
 	// Apps keep running when the connection to the space drops; they end with this process.
 	const apps = new Apps();
 	process.on("exit", () => apps.killAll());
 	if (triggers) process.on("exit", () => triggers.killOwned());
 	// Set once the agents' browser exists: saves their sign-ins and quits it before the program exits.
 	let endBrowsers: () => Promise<unknown> = async () => {};
-	const stop = () => Promise.allSettled([apps.stopAll(), endBrowsers(), ...(triggers ? [triggers.close()] : [])]).finally(() => process.exit(0));
+	const stop = () => Promise.allSettled([apps.stopAll(), endBrowsers(), ...(triggers ? [triggers.close()] : [])]).then(() => managed?.close()).finally(() => process.exit(0));
 	for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => void stop());
 	const displays = new DisplayClient({
 		url: env.DISPLAYD_URL ?? "http://127.0.0.1:9900",
@@ -3499,31 +3505,31 @@ async function main(): Promise<void> {
 	const agentBrowsers =
 		chrome && browser
 			? new AgentBrowsers({
-					shared: localBrowser(chrome, path.join(os.homedir(), ".pim-computer", "agents-browser"), false, log, false),
-					root: path.join(os.homedir(), ".pim-computer", "agents"),
-					primaryProfile: path.join(os.homedir(), ".pim-computer", "browser"),
+					shared: localBrowser(chrome, path.join(browserRoot, "agents-browser"), false, log, false),
+					root: path.join(browserRoot, "agents"),
+					primaryProfile: path.join(browserRoot, "browser"),
 					primary: browser,
 					storageOrigins: path.join(os.homedir(), ".displayd", "storage-origins.json"),
 					sites: () => displays.sites(),
 					log,
 				})
 			: undefined;
-	if (agentBrowsers) endBrowsers = () => agentBrowsers.endAll();
+	if (agentBrowsers) endBrowsers = async () => { await agentBrowsers.endAll(); if (managed) await browser?.stop(); };
 	const machine: Machine = {
 		root,
-		exec: (args, cwd) => runCommand(args, cwd, root),
+		exec: managed ? (args, cwd) => managed.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root),
+		...(managed ? { backend: "unkernel" as const } : {}),
 		...(browser ? { browser } : {}),
 		...(agentBrowsers ? { agentBrowsers } : {}),
 		...(screen ? { screen } : {}),
 		...(driver ? { driver } : {}),
-		displays,
-		apps,
+		...(!managed ? { displays, apps } : {}),
 		terminals: new Terminals(),
 	};
 	// An update of pim-computer is how an older computer gets displayd, which runs on in the background and never stops this.
-	const embedded = await startEmbeddedDisplayd({ say: log });
+	const embedded = managed ? null : await startEmbeddedDisplayd({ say: log });
 	if (embedded) process.on("exit", () => embedded.stop());
-	else void ensureDisplayd(url, log);
+	else if (!managed) void ensureDisplayd(url, log);
 	const hello = {
 		type: "hello",
 		version: PROTOCOL_VERSION,
@@ -3534,7 +3540,7 @@ async function main(): Promise<void> {
 		release: os.release(),
 		user: os.userInfo().username,
 		root: machine.root,
-		shell: env.SHELL || "/bin/bash",
+		shell: managed ? "/bin/sh (unkernel)" : env.SHELL || "/bin/bash",
 		browser: chrome ?? null,
 		screen: screen !== undefined,
 		desktop: driver !== undefined,

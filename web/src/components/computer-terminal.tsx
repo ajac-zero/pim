@@ -49,7 +49,15 @@ export function ComputerTerminal() {
       const fit = new FitAddon();
       terminal.loadAddon(fit);
       terminal.open(container.current);
-      fit.fit();
+      const fitTerminal = () => {
+        fit.fit();
+        // The relay accepts 2–500 in both dimensions; keep xterm and the guest in sync even in a tiny viewport.
+        terminal.resize(
+          Math.max(2, Math.min(500, terminal.cols)),
+          Math.max(2, Math.min(500, terminal.rows)),
+        );
+      };
+      fitTerminal();
       let queue = Promise.resolve();
       let pending = 0;
       let sequence = 0;
@@ -75,8 +83,8 @@ export function ComputerTerminal() {
                 id,
                 ++sequence,
                 chunk,
-                Math.min(500, terminal.cols),
-                Math.min(500, terminal.rows),
+                terminal.cols,
+                terminal.rows,
               );
               pending -= chunk.length;
             })
@@ -85,7 +93,7 @@ export function ComputerTerminal() {
       };
       const input = terminal.onData(send);
       const resize = new ResizeObserver(() => {
-        fit.fit();
+        fitTerminal();
         send("");
       });
       resize.observe(container.current);

@@ -472,7 +472,7 @@ services:
     working_dir: /workspace
     cpus: 2.0
     mem_limit: 4g
-    pids_limit: 256
+    pids_limit: 1024
     shm_size: 256mb
     environment:
       PIM_URL: ${PIM_MANAGED_COMPUTER_URL:-}
@@ -480,7 +480,7 @@ services:
       PIM_COMPUTER_BACKEND: unkernel
       PIM_UNKERNEL_IMAGE: ${PIM_UNKERNEL_IMAGE:-/opt/unkernel/debian.erofs}
       PIM_UNKERNEL_ACTIVE_GUESTS: ${PIM_UNKERNEL_ACTIVE_GUESTS:-1}
-      PIM_UNKERNEL_MEMORY_MIB: ${PIM_UNKERNEL_MEMORY_MIB:-512}
+      PIM_UNKERNEL_MEMORY_MIB: ${PIM_UNKERNEL_MEMORY_MIB:-1024}
       PIM_UNKERNEL_IDLE_MS: ${PIM_UNKERNEL_IDLE_MS:-60000}
       PIM_UNKERNEL_CONNECTIONS: ${PIM_UNKERNEL_CONNECTIONS:-32}
       PIM_UNKERNEL_BYTES_PER_SECOND: ${PIM_UNKERNEL_BYTES_PER_SECOND:-4194304}

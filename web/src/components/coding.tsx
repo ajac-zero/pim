@@ -1727,7 +1727,7 @@ function ContinueButton({
       <Button
         type="button"
         variant="ghost"
-        size="icon"
+        size={thread.state === "failed" ? "sm" : "icon"}
         aria-label={t("codingContinue")}
         title={t("codingContinue")}
         className="rounded-full"
@@ -1737,6 +1737,7 @@ function ContinueButton({
         }
       >
         <Play className="size-4.5" />
+        {thread.state === "failed" && t("codingContinue")}
       </Button>
       {go.error && (
         <p role="alert" className="basis-full text-destructive text-sm">

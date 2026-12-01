@@ -853,6 +853,31 @@ describe("a thread's page", () => {
     );
   });
 
+  it.each([
+    "Codex usage limit reached: quota exhausted; resets tomorrow",
+    "Provider outage: HTTP 503",
+  ])("shows the failure and a visible Continue button: %s", async (detail) => {
+    const { api } = fakeApi(
+      view({
+        harness: "codex",
+        state: "failed",
+        stateReason: "error",
+        stateDetail: detail,
+      }),
+    );
+    threadPage(api);
+    expect(await screen.findByText(detail)).toBeTruthy();
+    const button = screen.getByRole("button", { name: "Continue" });
+    expect(button.textContent).toContain("Continue");
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(api.continue).toHaveBeenCalledWith("t1", {
+        operationId: expect.any(String),
+      }),
+    );
+    expect(api.start).not.toHaveBeenCalled();
+  });
+
   it("shows a budget stop in the transcript and continues with a bigger budget", async () => {
     const { api } = fakeApi(
       view({

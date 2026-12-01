@@ -1,3 +1,4 @@
+import type { GuestPty } from "./guest-terminal.ts";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -8,6 +9,7 @@ import type { ExecArgs, ExecResult } from "./pim-computer.ts";
 export const UNKERNEL_REVISION = "280ebb7254fa8518b51223426cf6474b73910574";
 
 type Guest = {
+	spawn?(file: string, args: string[], options: { cwd: string; env: Record<string, string>; cols: number; rows: number }): Promise<GuestPty>;
 	exec(file: string, args: string[], options: { cwd: string; env: Record<string, string>; signal: AbortSignal; maxBuffer: number; user?: string }): Promise<{ stdout: string; stderr: string; exitCode: number | null; signal: number | null }>;
 	snapshot(options: { commit(snapshot: unknown, signal: AbortSignal): Promise<void> }): Promise<unknown>;
 	stop(): Promise<unknown>;
@@ -56,6 +58,7 @@ export class UnkernelRuntime {
 	#timer?: ReturnType<typeof setTimeout>;
 	#queue: Promise<unknown> = Promise.resolve();
 	#closed = false;
+	#ptys = new Set<GuestPty>();
 	constructor(options: RuntimeOptions) { this.options = options; }
 	#serial<T>(fn: () => Promise<T>): Promise<T> {
 		const next = this.#queue.then(fn);
@@ -124,7 +127,7 @@ export class UnkernelRuntime {
 		}
 	}
 	#armIdle(): void {
-		if (this.#closed) return;
+		if (this.#closed || this.#ptys.size) return;
 		clearTimeout(this.#timer);
 		this.#timer = setTimeout(() => {
 			void this.idle().catch((error) => { this.options.log?.(`Idle snapshot failed: ${String(error)}`); this.#armIdle(); });
@@ -136,6 +139,20 @@ export class UnkernelRuntime {
 		// boundaries so host edits are visible immediately and cached file pages do not bloat snapshots.
 		const result = await guest.exec("/bin/sh", ["-c", "sync && echo 3 > /proc/sys/vm/drop_caches"], { cwd: "/", env: {}, user: "root", signal: AbortSignal.timeout(30_000), maxBuffer: 4096 });
 		if (result.exitCode !== 0) throw new Error(`Cannot synchronize guest workspace: ${result.stderr}`);
+	}
+	openTerminal(cols: number, rows: number): Promise<GuestPty> {
+		return this.#serial(async () => {
+			if (this.#closed) throw new Error("Managed guest is closed");
+			clearTimeout(this.#timer);
+			try {
+				const guest = await this.#boot();
+				if (!guest.spawn) throw new Error("The installed unkernel SDK does not support PTYs");
+				const pty = await guest.spawn("/bin/sh", ["-l"], { cwd: "/workspace", env: { PIM_WORKSPACE: "/workspace" }, cols, rows });
+				this.#ptys.add(pty);
+				void pty.ended.catch(() => {}).finally(() => { this.#ptys.delete(pty); this.#armIdle(); });
+				return pty;
+			} finally { this.#armIdle(); }
+		});
 	}
 	exec(args: ExecArgs, hostCwd: string): Promise<ExecResult> {
 		return this.#serial(async () => {
@@ -163,7 +180,7 @@ export class UnkernelRuntime {
 		return this.#serial(async () => {
 			clearTimeout(this.#timer);
 			const guest = this.#guest;
-			if (!guest) return;
+			if (!guest || this.#ptys.size) return;
 			const target = path.join(this.options.snapshots, "guest.snapshot");
 			const temporary = target + ".tmp";
 			try {
@@ -191,7 +208,11 @@ export class UnkernelRuntime {
 	}
 	async close(): Promise<void> {
 		this.#closed = true;
-		try { await this.idle(); } finally {
+		try {
+			await Promise.all([...this.#ptys].map((pty) => pty.close()));
+			this.#ptys.clear();
+			await this.idle();
+		} finally {
 			await this.#serial(async () => {
 				await this.#guest?.stop();
 				this.#guest = undefined;

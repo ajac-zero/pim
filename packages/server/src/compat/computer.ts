@@ -185,6 +185,25 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 			if (!png) throw new NotFoundError("The browser is closed");
 			return { status: 200, headers: { "content-type": "image/png", "cache-control": "no-store, private", "x-content-type-options": "nosniff" }, raw: png };
 		}),
+		// All PTY operations use the signed-in owner's existing authenticated computer relay.
+		route("POST", "/api/computer/terminal", async (ctx) => {
+			const { computer } = await withComputer(ctx, "shell");
+			const b = await ctx.json();
+			return ok(await computer.call("pty_open", { cols: b.cols, rows: b.rows }, 60_000), 200, noStore);
+		}),
+		route("GET", "/api/computer/terminal", async (ctx) => {
+			const { computer } = await withComputer(ctx, "shell");
+			return ok(await computer.call("pty_read", { id: ctx.url.searchParams.get("id"), offset: Number(ctx.url.searchParams.get("offset")) }, 15_000), 200, noStore);
+		}),
+		route("PUT", "/api/computer/terminal", async (ctx) => {
+			const { computer } = await withComputer(ctx, "shell");
+			const b = await ctx.json();
+			return ok(await computer.call("pty_input", { id: b.id, sequence: b.sequence, data: b.data, cols: b.cols, rows: b.rows }), 200, noStore);
+		}),
+		route("DELETE", "/api/computer/terminal", async (ctx) => {
+			const { computer } = await withComputer(ctx, "shell");
+			return ok(await computer.call("pty_close", { id: ctx.url.searchParams.get("id") }), 200, noStore);
+		}),
 		// The commands a chat's agents ran in the shell, with what they printed as they run; `version` the reader has seen gets no copy again.
 		route("GET", "/api/terminal", async (ctx) => {
 			const p = await ctx.principal();

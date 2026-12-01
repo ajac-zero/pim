@@ -484,6 +484,8 @@ services:
       PIM_UNKERNEL_CONNECTIONS: ${PIM_UNKERNEL_CONNECTIONS:-32}
       PIM_UNKERNEL_BYTES_PER_SECOND: ${PIM_UNKERNEL_BYTES_PER_SECOND:-4194304}
       HOME: /home/node
+      XDG_CONFIG_HOME: /tmp/xdg-config
+      XDG_CACHE_HOME: /tmp/xdg-cache
     volumes:
       - pim-managed-workspace:/workspace
       - pim-managed-browser:/var/lib/pim-browser

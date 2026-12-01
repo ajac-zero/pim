@@ -170,6 +170,15 @@ export interface CliHarness {
 	 * there (Amp).
 	 */
 	readonly loginFailure?: RegExp;
+	/**
+	 * Whether several runs of one person may use the login at once, which the others may not (the runner then takes the person's lock). It is
+	 * for a CLI that, before it refreshes a login whose refresh token rotates, reads the login again from disk and uses one another run refreshed
+	 * (Codex does), so that keeping every run's copy in step with the vault (`credentials.sync`) lets them share it, as sessions on one
+	 * machine share one `auth.json`.
+	 */
+	readonly concurrentLogin?: boolean;
+	/** What the CLI says when its refresh of the login was refused, as another run may have spent the token first: the turn is then tried once more with the vault's newest login. */
+	readonly refreshFailure?: RegExp;
 	/** The CLI's own sign-in with a subscription, where it has one Pim can relay. */
 	readonly login?: HarnessLoginFlow;
 	/**

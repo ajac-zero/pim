@@ -1,7 +1,8 @@
 import { WORKSPACE_ROOT, type Workspace, WorkspaceFileError, type WorkspaceRef } from "../workspace/types";
 import { ArchiveError, type ArchiveFile, MAX_ARCHIVE_BYTES, packArchive } from "./archive";
 import { HARNESS_FILES, type Harness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
-import type { CodingVault, Ownership } from "./vault";
+import type { CodingVault, Ownership, VaultEntry } from "./vault";
+import type { VaultWriteResult } from "./store";
 
 /**
  * Puts a person's harness login (./vault.ts) into one of their workspaces
@@ -55,7 +56,7 @@ export type Restored = {
 	readonly fingerprint: string | null;
 };
 
-/** What a write-back did: kept a changed login, found nothing changed or nothing there, was refused for an unsafe file, or lost to a newer write. */
+/** What a write-back did: kept a changed login, found nothing changed or nothing there, was refused for an unsafe file, or lost to a login saved later (a stale one is never kept over it). */
 export type WriteBack = { readonly outcome: "saved" | "unchanged" | "absent" | "refused" | "conflict"; readonly version: number };
 
 async function assertOwned(owns: Ownership, target: HarnessTarget): Promise<void> {
@@ -88,6 +89,13 @@ async function clear(workspace: Workspace, harness: LoginHarness): Promise<void>
 	}
 }
 
+/** Writes an entry's files into the workspace, each moved into place whole (a CLI that reads one while it is replaced never sees half of it), and returns the fingerprint of what was written. */
+async function install(workspace: Workspace, harness: LoginHarness, entry: readonly ArchiveFile[]): Promise<string> {
+	const files = entry.map((file) => ({ ...file, mode: ownerOnly(file.mode) }));
+	for (const file of files) await workspace.writeFile(`${harnessConfigDir(harness)}/${file.path}`, file.data, file.mode);
+	return fingerprint(packArchive(files, HARNESS_FILES[harness].files));
+}
+
 /**
  * Puts the person's login for `harness` into their workspace, replacing
  * whatever of its allowlisted files was there; with no login, it only
@@ -99,10 +107,47 @@ export async function restoreHarnessCredentials(vault: CodingVault, owns: Owners
 	await clear(target.workspace, harness);
 	const restored = { userId: target.userId, sessionId: target.ref.sessionId, harness, version: entry.version };
 	if (!entry.files) return { ...restored, connected: false, fingerprint: null };
-	const files = entry.files.map((file) => ({ ...file, mode: ownerOnly(file.mode) }));
-	for (const file of files) await target.workspace.writeFile(`${harnessConfigDir(harness)}/${file.path}`, file.data, file.mode);
+	const installed = await install(target.workspace, harness, entry.files);
 	console.info(JSON.stringify({ event: "pim.coding.vault_restored", user: target.userId, session: target.ref.sessionId, harness, version: entry.version }));
-	return { ...restored, connected: true, fingerprint: await fingerprint(packArchive(files, HARNESS_FILES[harness].files)) };
+	return { ...restored, connected: true, fingerprint: installed };
+}
+
+/**
+ * When a login was last refreshed, in milliseconds, for a harness whose
+ * refresh tokens rotate: Codex stamps `last_refresh` in `auth.json` each
+ * time it refreshes. A refresh spends the token it used and issues the next,
+ * so of two copies of one login the one refreshed later is the one that
+ * still works. Null for a harness that keeps no such stamp, and for a file
+ * that doesn't have one.
+ */
+export function loginFreshness(harness: LoginHarness, files: readonly ArchiveFile[]): number | null {
+	if (harness !== "codex") return null;
+	const file = files.find((each) => each.path === "auth.json");
+	if (!file) return null;
+	try {
+		const at = Date.parse((JSON.parse(new TextDecoder().decode(file.data)) as { last_refresh?: unknown }).last_refresh as string);
+		return Number.isFinite(at) ? at : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Saves `files` over the entry the run restored. A save that lost to another run's is tried again over that run's only when ours was
+ * refreshed later (`loginFreshness`); otherwise it is refused, so a stale login never replaces a newer one, as Codex's own compare-and-save refuses to.
+ */
+async function saveNewest(vault: CodingVault, restored: Restored, files: readonly ArchiveFile[]): Promise<VaultWriteResult> {
+	const { userId, harness } = restored;
+	let version = restored.version;
+	for (let attempt = 0; ; attempt++) {
+		const written = await vault.save(userId, harness, files, version);
+		if (written.ok || attempt === 2) return written;
+		const ours = loginFreshness(harness, files);
+		const latest: VaultEntry = await vault.load(userId, harness);
+		const theirs = latest.files ? loginFreshness(harness, latest.files) : null;
+		if (ours === null || theirs === null || ours <= theirs) return { ok: false, version: latest.version };
+		version = latest.version;
+	}
 }
 
 /** The allowlisted files as the CLI left them, or a reason they can't be kept. */
@@ -128,8 +173,9 @@ async function readBack(workspace: Workspace, harness: LoginHarness): Promise<Ar
 
 /**
  * After a harness run, keeps what the CLI changed of its allowlisted files,
- * if the person's entry is still the version that was restored: a newer
- * login, another workspace's newer write, or a disconnect wins, and this
+ * if the person's entry is still the version that was restored, or this
+ * login was refreshed later than the one saved since (`saveNewest`): a newer
+ * login, a disconnect, or a login another run refreshed later wins, and this
  * one is dropped. Then the files are removed from the workspace, unless
  * `scrub` is false. Throws `VaultOwnershipError` when the workspace isn't
  * the one the login was restored into or isn't the person's.
@@ -160,9 +206,70 @@ export async function writeBackHarnessCredentials(
 			throw error;
 		}
 		if ((await fingerprint(archive)) === restored.fingerprint) return log("unchanged", restored.version);
-		const written = await vault.save(restored.userId, harness, files, restored.version);
+		const written = await saveNewest(vault, restored, files);
 		return log(written.ok ? "saved" : "conflict", written.version);
 	} finally {
 		if (options.scrub !== false) await clear(target.workspace, harness);
 	}
+}
+
+/**
+ * One step of keeping a running CLI's copy of a login and the vault's in step, for a harness whose runs may share a login (`concurrentLogin`).
+ * It stands in for what the CLI relies on when several sessions share one `auth.json` on a machine: it saves what the CLI refreshed (a refresh
+ * the vault doesn't have yet could be reused by no one else), and puts a login another run refreshed into this workspace, where the CLI's own
+ * reload before it refreshes finds it, instead of spending a token that was already spent. Returns what the workspace now holds.
+ */
+export async function syncHarnessCredentials(vault: CodingVault, owns: Ownership, restored: Restored, target: HarnessTarget): Promise<Restored> {
+	if (target.userId !== restored.userId || target.ref.sessionId !== restored.sessionId) throw new VaultOwnershipError();
+	await assertOwned(owns, target);
+	const { harness, userId } = restored;
+	const files = await readBack(target.workspace, harness);
+	if (Array.isArray(files) && files.length > 0) {
+		let archive: Uint8Array | null = null;
+		try {
+			archive = packArchive(files, HARNESS_FILES[harness].files);
+		} catch (error) {
+			if (!(error instanceof ArchiveError)) throw error;
+		}
+		const changed = archive ? await fingerprint(archive) : null;
+		if (changed && changed !== restored.fingerprint) {
+			const written = await saveNewest(vault, restored, files);
+			console.info(JSON.stringify({ event: "pim.coding.vault_sync", user: userId, session: restored.sessionId, harness, outcome: written.ok ? "saved" : "stale", version: written.version }));
+			if (written.ok) return { ...restored, version: written.version, fingerprint: changed };
+			// A login refreshed later is in the vault: this one is stale, and replaced below.
+		}
+	}
+	const version = (await vault.status(userId)).find((status) => status.harness === harness)?.version;
+	if (version === undefined || version === restored.version) return restored;
+	const entry = await vault.load(userId, harness);
+	// Disconnected, or unreadable: the run goes on with what it has, and its write-back is refused.
+	if (!entry.files) return restored;
+	const installed = await install(target.workspace, harness, entry.files);
+	console.info(JSON.stringify({ event: "pim.coding.vault_sync", user: userId, session: restored.sessionId, harness, outcome: "pulled", version: entry.version }));
+	return { ...restored, version: entry.version, fingerprint: installed };
+}
+
+/** How long `renewHarnessCredentials` waits for a newer login, and how often it looks. */
+export const RENEW_WAIT_MS = 15_000;
+const RENEW_POLL_MS = 1000;
+
+/**
+ * After a CLI's refresh was refused: puts the vault's login into the workspace once it is newer than the one the run holds, waiting a
+ * little for the run that refreshed it to save it. A refresh is refused when another run spent the token first, and that run's login is the
+ * one to go on with. Null when none came, or the vault's is the login the run already has: the refusal then stands.
+ */
+export async function renewHarnessCredentials(vault: CodingVault, owns: Ownership, restored: Restored, target: HarnessTarget, options: { waitMs?: number; pollMs?: number } = {}): Promise<Restored | null> {
+	if (target.userId !== restored.userId || target.ref.sessionId !== restored.sessionId) throw new VaultOwnershipError();
+	await assertOwned(owns, target);
+	const { harness, userId } = restored;
+	const deadline = Date.now() + (options.waitMs ?? RENEW_WAIT_MS);
+	while ((await vault.status(userId)).find((status) => status.harness === harness)?.version === restored.version) {
+		if (Date.now() >= deadline) return null;
+		await new Promise((resolve) => setTimeout(resolve, options.pollMs ?? RENEW_POLL_MS));
+	}
+	const entry = await vault.load(userId, harness);
+	if (!entry.files) return null;
+	const installed = await install(target.workspace, harness, entry.files);
+	console.info(JSON.stringify({ event: "pim.coding.vault_renewed", user: userId, session: restored.sessionId, harness, version: entry.version }));
+	return installed === restored.fingerprint ? null : { ...restored, version: entry.version, fingerprint: installed };
 }

@@ -1,6 +1,6 @@
 # Codex threads
 
-A coding thread started with `harness: "codex"` is run by OpenAI's `codex` CLI, unmodified, inside the thread's own workspace, signed in with the person's own ChatGPT plan. It is the second CLI harness, after Claude Code, and goes through the same framework: [coding-claude-code.md](coding-claude-code.md) explains the runner, the person's lock, steering, aborts, restarts and the vault. This page covers what is Codex's own: its command, its events, its device-code sign-in, and the image.
+A coding thread started with `harness: "codex"` is run by OpenAI's `codex` CLI, unmodified, inside the thread's own workspace, signed in with the person's own ChatGPT plan. It is the second CLI harness, after Claude Code, and goes through the same framework: [coding-claude-code.md](coding-claude-code.md) explains the runner, steering, aborts, restarts and the vault. This page covers what is Codex's own: its command, its events, its device-code sign-in, how several of a person's threads share one login, and the image. Unlike Claude Code, Codex takes no per-person lock: any number of a person's Codex threads run at once.
 
 Everything below was checked against Codex 0.167.0 (npm's `latest` on 2026-11-09), its source at the `rust-v0.167.0` tag, and by running the CLI in the workspace image built from this repository.
 
@@ -76,9 +76,26 @@ Pim relays the link and the code (`url`, `userCode`; the login flow's `mode: "de
 
 OpenAI's docs call device-code sign-in beta; a person may first have to turn it on in ChatGPT's security settings, and Codex says "device code login is not enabled" when it is off. Running the command in the image did get a real code from OpenAI; no sign-in was finished.
 
-Before each turn the login is restored into the thread's workspace and written back after it, as for Claude Code. OpenAI's refresh tokens rotate, and reusing one is a permanent failure, so one Codex run per person at a time (the person's lock) matters more here: two runs refreshing one login would sign each other out.
+Before each turn the login is restored into the thread's workspace and written back after it, as for Claude Code, and kept in step with the vault while the turn runs: see the next section.
 
-**API key or gateway (not built).** `authEnv` in `packages/coding/src/harness/auth.ts` is the seam, as for Claude Code: `{ mode: "env", env }` with `OPENAI_API_KEY`/`CODEX_API_KEY`, or Pim's gateway (`OPENAI_BASE_URL`), runs Codex without a login or the lock.
+**API key or gateway (not built).** `authEnv` in `packages/coding/src/harness/auth.ts` is the seam, as for Claude Code: `{ mode: "env", env }` with `OPENAI_API_KEY`/`CODEX_API_KEY`, or Pim's gateway (`OPENAI_BASE_URL`), runs Codex without a login.
+
+## Several threads at once
+
+OpenAI's refresh tokens rotate: a refresh spends the token it used and issues the next, and a spent one is refused (`refresh_token_reused`). Two copies of one login that both refresh would sign each other out, which is why Codex runs used to be one at a time per person. That was Pim's limit, not Codex's. On one machine any number of `codex` processes share one `~/.codex/auth.json` safely, because of how Codex treats that file (`codex-rs/login/src/auth/manager.rs`, `storage_commit.rs` and `storage.rs` at `rust-v0.167.0`; `rust-v0.169.1`, the newest checked, has the same refresh path):
+
+- **It reads the file again before it refreshes.** `refresh_token_with_reason` does a "guarded reload" first (`reload_if_account_id_matches`): when the login on disk differs from the one in memory, Codex adopts it and skips the refresh ("Skipping token refresh because auth changed after guarded reload."). Its recovery from a 401 (`UnauthorizedRecovery`) starts with the same reload.
+- **It saves only over the login it refreshed.** `persist_tokens` takes the commit lock (an `flock` on a sidecar file, never held across the network request), reads the file, and fails with "Account credentials changed during refresh." unless the file still has the access and refresh tokens it started from (`compare_and_save`); it then stamps `last_refresh` with the time. The lock inside a process is a semaphore (`refresh_lock`); nothing orders the network refreshes of two processes, so even there the refresh itself is not mutually exclusive.
+- **It refreshes rarely**: when the access token's `exp` is within five minutes, or, without one, `last_refresh` is more than eight days old (`proactive_refresh_reason`); and after a 401.
+
+Each of Pim's workspaces has a copy of `auth.json`, so the copies are what no longer share a disk. Pim makes the vault the shared file, and does for it what Codex does for the file (`packages/coding/src/vault/inject.ts`, `packages/coding/src/harness/runner.ts`), so a harness that sets `concurrentLogin` takes no lock:
+
+1. **Restore the freshest login each turn.** The vault is read fresh (not from the 30-second cache) when a turn starts.
+2. **Save a refresh as it happens, not at the turn's end.** While a turn runs, the runner takes a step every 5 s (`LOGIN_SYNC_MS`, `syncHarnessCredentials`): if Codex changed `auth.json`, it is saved to the vault, compare-and-set on the vault's version, so the next thread to start, and every running one, has the new refresh token. A save that lost to another run's is kept only when its `last_refresh` is later than the one that won (`saveNewest`); otherwise it is refused as stale, and the later login stays. The write-back at the turn's end is the same save.
+3. **Put another run's refresh into a running workspace.** The same step, when the vault has moved on and Codex has not changed the file, writes the vault's login into the workspace (each file moved into place whole, so Codex never reads half of it). Codex's own reload before it refreshes, or after a 401, then finds it there and does not spend a token that was already spent.
+4. **A refused refresh is tried once more.** When a turn ends with "Your access token could not be refreshed…" (the two runs refreshed in the same few seconds, before either was saved), the runner waits up to 15 s for the vault to hold a newer login (`renewHarnessCredentials`), puts it in the workspace and runs the turn again once: from the session (`resume`, "Continue where you left off.") when the model had begun, else with the same prompt. If the vault has nothing newer the refusal stands and the thread waits for the person to sign in, as before.
+
+What is left: two runs that both find a login about to expire within the same few seconds both ask OpenAI to refresh it, and one is refused; step 4 makes that cost a re-run, not a sign-in. Whether OpenAI invalidates a whole login family when it sees a spent refresh token used (rather than refusing that one request) was not tested; if it does, the winner's next refresh would fail too. A real turn with two simultaneous refreshes has not been run.
 
 ## Egress
 
@@ -103,6 +120,7 @@ The stack's gateway starts new sandboxes from `pim-workspace:local`, so nothing 
 
 ## Not yet verified
 
+- Several threads sharing one real login while it refreshes (above): the tests use a stand-in for OpenAI that rotates and refuses spent tokens, and a stand-in `codex` that reads, refreshes and saves `auth.json` as the source says.
 - A real turn with a real login. The `turn` and `failed` fixtures are written from the 0.167.0 schema; `login` and `expired` are real output of 0.167.0 without a login and with a refused one.
 - A real device-code sign-in end to end, and whether `auth.json` is all a later run needs.
 - That `thread.started` names the resumed session on `resume` (the source says so; the parser assumes the resumed id if it doesn't).

@@ -971,7 +971,8 @@ describe("a Codex run", () => {
 		// Codex reports no tokens per message, only the session's at the turn's end.
 		expect(result.usage).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 		expect(result.sessionUsage).toEqual({ input: 5110, output: 1180, cacheRead: 19200, cacheWrite: 0 });
-		expect(log).toEqual(["lock", "restore", "codex", "write back", "unlock"]);
+		// Codex's runs share the login, so the run takes no lock.
+		expect(log).toEqual(["restore", "codex", "write back"]);
 		expect(commands[0]!.cmd).toEqual(codex.buildCommand(CODEX_TURN));
 		expect(commands[0]!.options).toMatchObject({ cwd: "/workspace/repo", env: { HOME: "/workspace", CODEX_HOME: "/workspace/.codex" } });
 		expect(commands[0]!.options.env).not.toHaveProperty("CLAUDE_CONFIG_DIR");
@@ -1019,7 +1020,7 @@ describe("a Codex run", () => {
 			const { workspace, log } = scripted(script);
 			const { options } = codexDeps(workspace, log);
 			expect(await (await prepared(options)).run(CODEX_TURN, 60_000)).toMatchObject(expected);
-			expect(log.slice(-2)).toEqual(["write back", "unlock"]);
+			expect(log.slice(-2)).toEqual(["codex", "write back"]);
 		}
 	});
 
@@ -1041,7 +1042,99 @@ describe("a Codex run", () => {
 		const pkill = commands.find((command) => command.cmd[0] === "pkill")!.cmd;
 		expect(pkill).toEqual(["pkill", "-INT", "-f", CODEX_TURN.sessionId]);
 		expect(commands[0]!.cmd.join(" ")).toContain(CODEX_TURN.sessionId);
-		expect(log).toEqual(["lock", "restore", "codex", "signal -INT", "write back", "unlock"]);
+		expect(log).toEqual(["restore", "codex", "signal -INT", "write back"]);
+	});
+
+	it("shares the login: takes no lock, so two runs of one person go on together, and keeps its login in step with the vault while it runs", async () => {
+		const log: string[] = [];
+		const stepped: number[] = [];
+		const credentials = {
+			restore: async () => (log.push("restore"), { ...RESTORED, harness: "codex" as const }),
+			writeBack: async (restored: Restored) => void log.push(`write back v${restored.version}`),
+			// Another run refreshed the login while this one ran: each step finds the vault one version ahead.
+			sync: async (restored: Restored) => {
+				stepped.push(restored.version);
+				return { ...restored, version: restored.version + 1 };
+			},
+		};
+		const run = async (name: string) => {
+			const { workspace } = scripted(async function* () {
+				yield { type: "stdout", data: `${codexLines("turn")[0]}\n` };
+				await new Promise((resolve) => setTimeout(resolve, 60));
+				for (const line of codexLines("turn").slice(1)) yield { type: "stdout", data: `${line}\n` };
+				yield { type: "exit", code: 0 };
+			});
+			const { options, records } = codexDeps(workspace, log, { credentials, syncMs: 20, lock: { acquire: async () => (log.push(`lock ${name}`), false), release: async () => void log.push(`unlock ${name}`) } });
+			const runner = new HarnessRunner(options);
+			expect(await runner.prepare(`op-${name}`, { sessionId: CODEX_TURN.sessionId, resume: false })).toEqual({ status: "ready" });
+			return { result: await runner.run(CODEX_TURN, 60_000), records };
+		};
+		// The lock is held by someone else, and neither run so much as asks for it.
+		const [a, b] = await Promise.all([run("a"), run("b")]);
+		expect(a.result.status).toBe("done");
+		expect(b.result.status).toBe("done");
+		expect(log.filter((entry) => entry.includes("lock"))).toEqual([]);
+		expect(a.records[1]).toMatchObject({ locked: false, restored: { ...RESTORED, harness: "codex" } });
+		// What a step found was kept, and written back after the last one, never alongside it.
+		expect(stepped.length).toBeGreaterThanOrEqual(2);
+		const written = log.filter((entry) => entry.startsWith("write back"));
+		expect(written).toHaveLength(2);
+		expect(Number(written[0]!.slice("write back v".length))).toBeGreaterThan(RESTORED.version);
+	});
+
+	it("tries a turn whose refresh was refused once more with the vault's newest login, saying it all again when it got no further than the login", async () => {
+		let call = 0;
+		const { workspace, log } = scripted(() => prints(codexLines(call++ === 0 ? "expired" : "turn"), call === 1 ? 1 : 0));
+		const renewed = { ...RESTORED, harness: "codex" as const, version: 4, fingerprint: "g" };
+		const credentials = {
+			restore: async () => (log.push("restore"), { ...RESTORED, harness: "codex" as const }),
+			writeBack: async (restored: Restored) => void log.push(`write back v${restored.version}`),
+			renew: async (restored: Restored) => (log.push(`renew v${restored.version}`), renewed),
+		};
+		const { options, records } = codexDeps(workspace, log, { credentials });
+		const runner = new HarnessRunner(options);
+		await runner.prepare("op-1", { sessionId: CODEX_TURN.sessionId, resume: false });
+		expect(await runner.run(CODEX_TURN, 60_000)).toMatchObject({ status: "done", sessionId: CODEX_SESSION });
+		expect(log).toEqual(["restore", "codex", `renew v${RESTORED.version}`, "codex", "write back v4"]);
+		expect(records.some((record) => record?.restored === renewed)).toBe(true);
+	});
+
+	it("carries on from the session when the refused refresh came after the model had begun, and tries only once", async () => {
+		const refused = JSON.stringify({ type: "turn.failed", error: { message: "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again." } });
+		const cases: { script: string[]; renew: boolean; asked: number; tries: number; resumed: boolean }[] = [
+			// After the model's first message: the second try resumes the session.
+			{ script: [...codexLines("turn").slice(0, 5), refused], renew: true, asked: 1, tries: 2, resumed: true },
+			// No newer login: the refusal stands, and nothing is run again.
+			{ script: codexLines("expired"), renew: false, asked: 1, tries: 1, resumed: false },
+			// A login that was never there (a plain 401) isn't a refused refresh: nothing to renew.
+			{ script: codexLines("login"), renew: true, asked: 0, tries: 1, resumed: false },
+		];
+		for (const { script, renew, asked, tries, resumed } of cases) {
+			const log: string[] = [];
+			const { workspace, commands } = scripted(() => prints(script, 1));
+			let renewals = 0;
+			const credentials = {
+				restore: async () => ({ ...RESTORED, harness: "codex" as const }),
+				writeBack: async () => {},
+				renew: async (restored: Restored) => (renewals++, renew ? { ...restored, version: restored.version + 1, fingerprint: "g" } : null),
+			};
+			const { options } = codexDeps(workspace, log, { credentials });
+			const runner = new HarnessRunner(options);
+			await runner.prepare("op-1", { sessionId: CODEX_TURN.sessionId, resume: false });
+			expect((await runner.run(CODEX_TURN, 60_000)).reason).toBe("login_required");
+			const runs = commands.filter((command) => command.cmd[0] === "codex");
+			expect(runs).toHaveLength(tries);
+			expect(runs.at(-1)!.cmd.includes("resume")).toBe(resumed);
+			if (resumed) expect(runs.at(-1)!.cmd.slice(-3)).toEqual([CODEX_SESSION, "--", "Continue where you left off."]);
+			expect(renewals).toBe(asked);
+		}
+	});
+
+	it("still takes the lock for a harness whose runs can't share a login", async () => {
+		const { workspace, log } = scripted(() => prints(lines("turn")));
+		const { options } = deps(workspace, log, { syncMs: 5 });
+		await (await prepared(options)).run(TURN, 60_000);
+		expect(log).toEqual(["lock", "restore", "claude", "write back", "unlock"]);
 	});
 
 	it("waits for the person's login when there is none, without running Codex", async () => {
@@ -1049,7 +1142,7 @@ describe("a Codex run", () => {
 		const { options } = codexDeps(workspace, log, { connected: false });
 		expect(await new HarnessRunner(options).prepare("op-1", { sessionId: CODEX_TURN.sessionId, resume: false })).toEqual({ status: "login_required" });
 		expect(commands).toEqual([]);
-		expect(log).toEqual(["lock", "restore", "write back", "unlock"]);
+		expect(log).toEqual(["restore", "write back"]);
 	});
 });
 

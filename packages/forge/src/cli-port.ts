@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { type CliHarness } from "@pim/coding/harness/types";
 import { authEnv } from "@pim/coding/harness/auth";
 import { HarnessRunner, recoverRun, type RunJournal, type RunnerDeps, type RunRecord, type RunResult } from "@pim/coding/harness/runner";
-import { restoreHarnessCredentials, writeBackHarnessCredentials, type Restored } from "@pim/coding/vault/inject";
+import { renewHarnessCredentials, restoreHarnessCredentials, syncHarnessCredentials, writeBackHarnessCredentials, type Restored } from "@pim/coding/vault/inject";
 import { isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
 import { computeTag, type ComputeProvider } from "./compute";
 import { type Row } from "./db";
@@ -28,6 +28,9 @@ export type CliPortDeps = {
 	instructions?: string;
 	graceMs?: number;
 	stallMs?: number;
+	/** How often a run keeps a login it shares with the person's other runs in step with the vault, and how long it waits for another run's refresh after its own was refused. */
+	syncMs?: number;
+	renew?: { waitMs?: number; pollMs?: number };
 	now?: () => number;
 };
 
@@ -49,7 +52,7 @@ export class CliTurnPort implements TurnPort {
 		return this.d.compute.workspace(turn.workspace);
 	}
 
-	/** What a CLI run needs of the thread: how it signs in, the person's login and lock, and where its record goes. */
+	/** What a CLI run needs of the thread: how it signs in, the person's login (kept in step with the vault while it runs, for a harness whose runs share it) and lock, and where its record goes. */
 	private deps(threadId: string, owner: string, tag: string, operationId: string, workspace: Awaited<ReturnType<CliPortDeps["compute"]["workspace"] & {}>>, auth: RunnerDeps["auth"], turn?: TurnRequest): RunnerDeps {
 		const { cli, vault, scheduler, store } = this.d;
 		const session = (sid: string) => ({ userId: owner, ref: { id: "", providerId: this.d.compute.id, sessionId: sid }, workspace });
@@ -68,6 +71,8 @@ export class CliTurnPort implements TurnPort {
 			credentials: {
 				restore: async (): Promise<Restored> => (isLoginHarness(cli.id) ? restoreHarnessCredentials(vault, owns, session(tag), cli.id as LoginHarness) : ({ userId: owner, sessionId: tag, harness: cli.id as LoginHarness, version: 0, connected: true, fingerprint: null } as Restored)),
 				writeBack: (restored: Restored) => writeBackHarnessCredentials(vault, owns, restored, session(tag)),
+				sync: (restored: Restored) => syncHarnessCredentials(vault, owns, restored, session(tag)),
+				renew: (restored: Restored) => renewHarnessCredentials(vault, owns, restored, session(tag), this.d.renew),
 			},
 			lock: { acquire: () => scheduler.acquireLogin(owner, cli.id, threadId, HARNESS_LOCK_LEASE_MS), release: () => scheduler.releaseLogin(owner, cli.id, threadId) },
 			journal,
@@ -76,6 +81,7 @@ export class CliTurnPort implements TurnPort {
 			now: this.d.now,
 			graceMs: this.d.graceMs,
 			stallMs: this.d.stallMs,
+			syncMs: this.d.syncMs,
 		};
 	}
 

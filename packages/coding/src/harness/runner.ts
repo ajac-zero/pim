@@ -19,7 +19,12 @@ import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn, HarnessUsage 
  * changed of it is kept afterwards (`credentials.writeBack`, which also
  * removes it from the workspace), whatever happened in between. Only one
  * such run per person and harness goes on at a time (`lock`), since two
- * CLIs refreshing one login would race.
+ * CLIs refreshing one login would race, unless the CLI re-reads the login
+ * before it refreshes (`concurrentLogin`, Codex): its runs then share the
+ * login, and while one goes on its copy is kept in step with the vault
+ * (`credentials.sync`). A turn that ends because its refresh was refused
+ * (another run spent the token first) is tried once more with the vault's
+ * newest login (`credentials.renew`).
  *
  * What the thread keeps of the run while it goes on (`RunRecord`, in its
  * `journal`) is enough for a thread that restarted mid-run to finish it off
@@ -69,7 +74,14 @@ export type RunnerDeps = {
 	readonly workspace: Workspace;
 	readonly auth: HarnessAuth;
 	/** The person's login for the harness, put in and written back for this workspace (../vault/inject.ts). */
-	readonly credentials: { restore(): Promise<Restored>; writeBack(restored: Restored): Promise<unknown> };
+	readonly credentials: {
+		restore(): Promise<Restored>;
+		writeBack(restored: Restored): Promise<unknown>;
+		/** For a harness with a `concurrentLogin`: one step of keeping the workspace's login and the vault's in step; returns what the workspace now holds. */
+		sync?(restored: Restored): Promise<Restored>;
+		/** After a refused refresh: the vault's login put into the workspace once it is newer than `restored`; null when there is none. */
+		renew?(restored: Restored): Promise<Restored | null>;
+	};
 	/** The person's one run at a time for the harness; `acquire` is false while another run holds it. */
 	readonly lock: { acquire(): Promise<boolean>; release(): Promise<void> };
 	readonly journal: RunJournal;
@@ -84,6 +96,8 @@ export type RunnerDeps = {
 	readonly stallMs?: number;
 	/** How often the person's lock is renewed while the turn runs (`LOCK_RENEW_MS`). */
 	readonly lockRenewMs?: number;
+	/** How often a run that shares the login with others keeps it in step with the vault (`LOGIN_SYNC_MS`). */
+	readonly syncMs?: number;
 };
 
 /** Why a turn didn't complete. */
@@ -118,6 +132,9 @@ export const STALL_MS = 30 * 60_000;
 
 /** How often a running turn renews the person's lock, which is leased for a while at a time so a thread that is gone can't keep it. */
 export const LOCK_RENEW_MS = 10 * 60_000;
+
+/** How often a running turn keeps a login it shares with the person's other runs in step with the vault: how long one run's refresh can go unseen by the others. */
+export const LOGIN_SYNC_MS = 5_000;
 
 /** What a turn with no time limit asks of the workspace as its command's timeout: a week, which no turn reaches. */
 export const UNLIMITED_EXEC_MS = 7 * 24 * 60 * 60_000;
@@ -161,6 +178,9 @@ export class HarnessRunner {
 	#timedOut = false;
 	#stalled = false;
 	#running = false;
+	/** Whether the last turn ended on the CLI's refresh of the login being refused, and whether it had got as far as the model's first message. */
+	#refused = false;
+	#progressed = false;
 	#interrupted: Promise<void> | null = null;
 	/** Resolves when the run under way has ended. */
 	#ended: Promise<void> = Promise.resolve();
@@ -172,19 +192,19 @@ export class HarnessRunner {
 
 	/**
 	 * Gets the run ready, before its turn starts: takes the person's lock for
-	 * the harness and puts their login into the workspace. Without a login
+	 * the harness (unless the harness's runs share the login) and puts their login into the workspace. Without a login
 	 * the workspace is cleared again and the lock let go. Signed in through
 	 * its environment, it needs neither; signed out, it touches nothing.
 	 */
 	async prepare(operationId: string, session: { sessionId: string; resume: boolean }): Promise<Prepared> {
 		const { auth, credentials, lock, journal } = this.#deps;
 		if (auth.mode === "signed_out") return { status: "login_required" };
-		const record: RunRecord = { operationId, ...session, startedAt: this.#now(), lines: 0, restored: null, locked: auth.mode === "subscription" };
+		const record: RunRecord = { operationId, ...session, startedAt: this.#now(), lines: 0, restored: null, locked: auth.mode === "subscription" && !this.#deps.harness.concurrentLogin };
 		if (auth.mode !== "subscription") {
 			this.#keep(record);
 			return { status: "ready" };
 		}
-		if (!(await lock.acquire())) return { status: "busy" };
+		if (record.locked && !(await lock.acquire())) return { status: "busy" };
 		this.#keep(record);
 		let restored: Restored;
 		try {
@@ -211,7 +231,16 @@ export class HarnessRunner {
 			ended = resolve;
 		});
 		try {
-			return await this.#execute(record, turn, timeoutMs);
+			const result = await this.#execute(record, turn, timeoutMs);
+			if (result.reason !== "login_required" || !this.#refused || this.#aborted) return result;
+			// The CLI's refresh was refused, most likely because another run spent the token first and saved the next: go on with the vault's newest login, once.
+			const restored = this.#record?.restored;
+			const renewed = restored && this.#deps.credentials.renew ? await this.#deps.credentials.renew(restored).catch(() => null) : null;
+			if (!renewed || this.#aborted) return result;
+			this.#keep({ ...this.#record!, restored: renewed });
+			// What the first try did stays in the session: carry on from it when it got as far as the model, else say it all again.
+			const again: HarnessTurn = this.#progressed && result.sessionId ? { ...turn, resume: true, sessionId: result.sessionId, prompt: "Continue where you left off." } : turn;
+			return await this.#execute(this.#record!, again, timeoutMs);
 		} finally {
 			this.#running = false;
 			ended();
@@ -231,6 +260,8 @@ export class HarnessRunner {
 	async #execute(record: RunRecord, turn: HarnessTurn, timeoutMs: number | null): Promise<RunResult> {
 		const { harness, workspace, auth } = this.#deps;
 		const parser = harness.parser(turn);
+		this.#refused = false;
+		this.#progressed = false;
 		// A key the CLI was given never goes further than its process: what it prints is read without it.
 		const secrets = auth.mode === "env" ? (auth.secrets ?? []).filter((secret) => secret.length > 0) : [];
 		const scrub = (text: string) => secrets.reduce((clean, secret) => clean.replaceAll(secret, REDACTED), text);
@@ -261,6 +292,7 @@ export class HarnessRunner {
 						seen.model = event.model ?? seen.model;
 						break;
 					case "assistant":
+						this.#progressed = true;
 						usage.set(event.messageId ?? `unnamed-${unnamed++}`, event.message.usage);
 						seen.model = event.message.model;
 						for (const part of event.message.content) {
@@ -342,6 +374,23 @@ export class HarnessRunner {
 			watch();
 			// The person's lock is leased, and renewed for as long as the turn runs.
 			const renew = record.locked ? setInterval(() => void this.#deps.lock.acquire().catch(() => {}), this.#deps.lockRenewMs ?? LOCK_RENEW_MS) : undefined;
+			// A login shared with the person's other runs is kept in step with the vault as the turn goes on; a step that fails is tried again at the next.
+			let stepping: Promise<void> | null = null;
+			const step = () => {
+				const { credentials } = this.#deps;
+				const restored = this.#record?.restored;
+				if (stepping || !restored?.connected || !credentials.sync) return;
+				stepping = credentials
+					.sync(restored)
+					.then((next) => {
+						if (next !== restored) this.#keep({ ...this.#record!, restored: next });
+					})
+					.catch((error) => console.warn(JSON.stringify({ event: "pim.coding.harness_sync_failed", harness: harness.id, error: error instanceof Error ? error.name : "unknown" })))
+					.finally(() => {
+						stepping = null;
+					});
+			};
+			const sync = harness.concurrentLogin ? setInterval(step, this.#deps.syncMs ?? LOGIN_SYNC_MS) : undefined;
 			try {
 				// The workspace's own timeout is the last resort, past the grace the CLI gets after SIGINT.
 				const execMs = timeoutMs === null ? UNLIMITED_EXEC_MS : timeoutMs + 2 * grace;
@@ -366,6 +415,9 @@ export class HarnessRunner {
 				clearTimeout(timer);
 				clearTimeout(stall);
 				clearInterval(renew);
+				clearInterval(sync);
+				// The login is written back after the last step, never alongside it.
+				await stepping;
 			}
 		}
 
@@ -379,7 +431,10 @@ export class HarnessRunner {
 		if (this.#stalled) return ended("stalled", `The turn made no progress for ${Math.round((this.#deps.stallMs ?? STALL_MS) / 60_000)} minutes, so it was stopped`);
 		// A SIGTERM Pim never sent, and no result: most likely the sandbox's gateway went down under the command (OpenShell reports that as exit 143, the same status a CLI that handles SIGTERM itself would return, so the two cannot be told apart), and the turn is cut off, not failed. Its files and the vendor session are kept, and the next turn resumes them.
 		if (!result && (exit?.signal === "SIGTERM" || exit?.code === 143)) return ended("workspace_lost", `The sandbox's gateway most likely restarted while ${harness.name} ran (it was ended by SIGTERM), so its turn was ended; the next turn resumes the session`);
-		if (authFailed !== null || (!result && harness.loginFailure?.test(stderr))) return ended("login_required", `${harness.name} isn't signed in: connect it again`);
+		if (authFailed !== null || (!result && harness.loginFailure?.test(stderr))) {
+			this.#refused = harness.refreshFailure?.test(authFailed ?? stderr) === true;
+			return ended("login_required", `${harness.name} isn't signed in: connect it again`);
+		}
 		if (result) {
 			if (result.ok) return { status: "done", sessionId, sessionCostUsd: result.sessionCostUsd, usage: sum(usage), sessionUsage, model, lines: count };
 			if (result.reason === "budget") return ended("budget", "The turn reached its budget");

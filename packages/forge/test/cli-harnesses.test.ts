@@ -89,3 +89,185 @@ describe("codex and mistral-vibe turns", () => {
 		expect(await s.scheduler.acquireLogin("ada", "mistral-vibe", "other")).toBe(true);
 	});
 });
+
+// OpenAI rotates a Codex login's refresh tokens: a refresh spends the token it used and issues the next, and a spent one is refused for good. The fake `codex` below
+// does what the real one does with `auth.json` (reads it when it starts, refreshes a stale access token, saves what it got), so a run that spends a token another run
+// already spent fails as the real one does.
+describe("codex threads of one person at once", () => {
+	let s: Awaited<ReturnType<typeof stack>>;
+	let agent: Seeded;
+	let vault: ForgeVault;
+	/** The refresh token OpenAI would accept now, and how many refreshes it has served and refused. */
+	const openai = { valid: "R1", issued: 1, served: 0, refused: 0 };
+	/** What each fake `codex` does after it has its login: how long it works, and anything else a test wants to happen in the middle. */
+	let work: { ms: number; during?: (login: Login) => Promise<void> } = { ms: 0 };
+	let running = 0;
+	let peak = 0;
+	let runs = 0;
+	type Login = { tokens: { access_token: string; refresh_token: string }; last_refresh: string };
+	const enc = (login: Login) => new TextEncoder().encode(JSON.stringify(login));
+	const login = (refresh: string, access: string, at: string): Login => ({ tokens: { access_token: access, refresh_token: refresh }, last_refresh: at });
+	const AUTH = "/workspace/.codex/auth.json";
+
+	/** The person's login in the vault, replaced whatever it was. */
+	const setLogin = async (value: Login) => void (await vault.save("ada", "codex", [{ path: "auth.json", mode: 0o600, data: enc(value) }], (await vault.load("ada", "codex")).version));
+	const vaulted = async () => {
+		const entry = await vault.load("ada", "codex");
+		return { version: entry.version, login: JSON.parse(new TextDecoder().decode(entry.files!.find((f) => f.path === "auth.json")!.data)) as Login };
+	};
+
+	beforeAll(async () => {
+		s = await stack();
+		await s.grantAll("ada");
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 10 });
+		backing.register("codex", async (ctx) => {
+			runs++;
+			running++;
+			peak = Math.max(peak, running);
+			try {
+				let have: Login = JSON.parse(new TextDecoder().decode(await ctx.workspace.readFile(AUTH)));
+				if (have.tokens.access_token.startsWith("stale")) {
+					if (have.tokens.refresh_token !== openai.valid) {
+						openai.refused++;
+						return { stdout: codexFixture("expired"), code: 1 };
+					}
+					openai.served++;
+					openai.valid = `R${++openai.issued}`;
+					have = login(openai.valid, `fresh-${openai.valid}`, new Date().toISOString());
+					await ctx.workspace.writeFile(AUTH, enc(have), 0o600);
+				}
+				await work.during?.(have);
+				await new Promise((resolve) => setTimeout(resolve, work.ms));
+				return { stdout: codexFixture("turn"), code: 0 };
+			} finally {
+				running--;
+			}
+		});
+		agent = new Seeded(backing);
+		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
+	});
+	afterAll(async () => s.close());
+
+	const start = async (name: string, port = new CliTurnPort({ cli: codex, compute: agent, store: s.store, scheduler: s.scheduler, vault, syncMs: 10, renew: { waitMs: 3000, pollMs: 20 } })) => {
+		const { threadId } = await s.forge.start(ada, startReq(name, { harness: "codex" }));
+		return { threadId, step: () => s.worker({ compute: agent, turns: { codex: port } }, name).step(threadId) };
+	};
+	const reset = (o: Partial<typeof openai> = {}) => {
+		Object.assign(openai, { valid: "R1", issued: 1, served: 0, refused: 0 }, o);
+		running = peak = runs = 0;
+		work = { ms: 0 };
+	};
+
+	it("runs two threads of one person together, with no one waiting for the other, and leaves the login as it was", async () => {
+		reset();
+		await setLogin(login("R1", "fresh-R1", "2026-01-01T00:00:00.000Z"));
+		const before = await vaulted();
+		work = { ms: 150 };
+		const [a, b] = await Promise.all([start("par-a"), start("par-b")]);
+		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
+		expect(peak).toBe(2);
+		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
+		// Nothing was refreshed, so nothing was written: the login is the version the runs restored.
+		expect(await vaulted()).toEqual(before);
+		// No lock was taken for Codex.
+		expect(await s.scheduler.acquireLogin("ada", "codex", "probe")).toBe(true);
+		await s.scheduler.releaseLogin("ada", "codex", "probe");
+	});
+
+	it("survives a rotation race: the run that refreshed second finds the first one's login in the vault and goes on with it, and OpenAI never sees a spent token twice", async () => {
+		reset();
+		await setLogin(login("R1", "stale-R1", "2026-01-01T00:00:00.000Z"));
+		// Both runs start from the same stale login and both try to refresh it. Whichever is second is refused, and has to find the other's.
+		work = { ms: 250 };
+		const [a, b] = await Promise.all([start("race-a"), start("race-b")]);
+		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
+		expect(openai).toMatchObject({ served: 1, refused: 1, valid: "R2" });
+		// Three runs of Codex in all: one refreshed, one was refused, and was run again with the login that refresh made.
+		expect(runs).toBe(3);
+		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
+		const kept = await vaulted();
+		expect(kept.login.tokens).toEqual({ access_token: "fresh-R2", refresh_token: "R2" });
+		// The login that stays is the one OpenAI still accepts; and no workspace keeps a copy.
+		expect(kept.login.tokens.refresh_token).toBe(openai.valid);
+		for (const { threadId } of [a, b]) await expect((await agent.workspace((await s.store.get(threadId))!.workspaceRef)).readFile(AUTH)).rejects.toThrow();
+	});
+
+	it("saves a refresh while the run goes on, so a thread that starts then has it, not a spent token", async () => {
+		reset();
+		await setLogin(login("R1", "stale-R1", "2026-01-01T00:00:00.000Z"));
+		const slow = await start("early-a");
+		let late: Awaited<ReturnType<typeof start>> | null = null;
+		// The first run refreshes, then keeps working. Meanwhile a second thread starts: the vault already has the refresh (a run's copy is saved as the run goes on, not at its end).
+		work = {
+			ms: 0,
+			during: async () => {
+				work = { ms: 0 };
+				await new Promise((resolve) => setTimeout(resolve, 120));
+				late = await start("early-b");
+				expect(await late.step()).toBe("done");
+			},
+		};
+		expect(await slow.step()).toBe("done");
+		expect(late).not.toBeNull();
+		// The second run began with R2 (fresh) and so refreshed nothing and was refused nothing.
+		expect(openai).toMatchObject({ served: 1, refused: 0, valid: "R2" });
+		expect((await vaulted()).login.tokens.refresh_token).toBe("R2");
+	});
+
+	it("puts a login another run refreshed into a running workspace, where Codex's own reload before it refreshes finds it, and doesn't write it back as its own", async () => {
+		reset();
+		await setLogin(login("R1", "fresh-R1", "2026-01-01T00:00:00.000Z"));
+		const t = await start("pull");
+		const before = (await vaulted()).version;
+		const newer = login("R2", "fresh-R2", "2026-02-01T00:00:00.000Z");
+		let seen: Login | null = null;
+		work = {
+			ms: 0,
+			during: async () => {
+				await setLogin(newer);
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				seen = JSON.parse(new TextDecoder().decode(await (await agent.workspace((await s.store.get(t.threadId))!.workspaceRef)).readFile(AUTH)));
+			},
+		};
+		expect(await t.step()).toBe("done");
+		expect(seen).toEqual(newer);
+		// The vault was only ever given R2 by the other run: this run's write-back found it unchanged.
+		expect((await vaulted()).version).toBe(before + 1);
+		expect((await vaulted()).login).toEqual(newer);
+	});
+
+	it("refuses a stale write-back: a login another run refreshed later stays in the vault, and one refreshed later than it replaces it", async () => {
+		// No steps while the run goes on: only what it writes back at its end.
+		const port = new CliTurnPort({ cli: codex, compute: agent, store: s.store, scheduler: s.scheduler, vault, syncMs: 3_600_000 });
+		const other = login("R9", "fresh-R9", "2026-06-01T00:00:00.000Z");
+		// A run begins from the January login and refreshes it to R2, which it stamps as the test says; while it works, another run saves R9, refreshed in June.
+		const settle = async (name: string, stamp: string) => {
+			reset();
+			await setLogin(login("R1", "stale-R1", "2026-01-01T00:00:00.000Z"));
+			const t = await start(name, port);
+			work = {
+				ms: 0,
+				during: async (have) => {
+					await (await agent.workspace((await s.store.get(t.threadId))!.workspaceRef)).writeFile(AUTH, enc({ ...have, last_refresh: stamp }), 0o600);
+					await setLogin(other);
+				},
+			};
+			expect(await t.step()).toBe("done");
+			return (await vaulted()).login;
+		};
+		// Refreshed in March, before June: the run's write-back is refused, though it was made from the version the vault has moved on from.
+		expect(await settle("stale-wb", "2026-03-01T00:00:00.000Z")).toEqual(other);
+		// Refreshed in August, after June: it goes over R9.
+		expect((await settle("newer-wb", "2026-08-01T00:00:00.000Z")).tokens).toEqual({ access_token: "fresh-R2", refresh_token: "R2" });
+	});
+
+	it("still ends the turn login_required when the login really is gone: no newer one in the vault, so nothing is run again", async () => {
+		reset();
+		// A refresh token OpenAI no longer knows, and no other run to have refreshed it.
+		await setLogin(login("R0", "stale-R0", "2026-01-01T00:00:00.000Z"));
+		const t = await start("dead-login", new CliTurnPort({ cli: codex, compute: agent, store: s.store, scheduler: s.scheduler, vault, syncMs: 10, renew: { waitMs: 150, pollMs: 20 } }));
+		await t.step();
+		expect(await s.store.get(t.threadId)).toMatchObject({ state: "waiting_input", stateReason: "login_required" });
+		expect(runs).toBe(1);
+	});
+});

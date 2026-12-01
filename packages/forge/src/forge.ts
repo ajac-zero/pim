@@ -209,15 +209,7 @@ export class Forge {
 
 	/** Goes on after a stop (a failure, a budget raised): a steer that carries no new words. */
 	async continueThread(actor: Actor, ref: string, operationId: string, budgetUsd?: number): Promise<{ queued: boolean }> {
-		const t = await this.own(actor, ref);
-		await this.allow(actor, "coding:steer", t);
-		if (t.state === "archived") throw new ForgeError("archived", "This thread is archived");
-		if (t.budgetUsd !== null && t.spentUsd >= t.budgetUsd && !(budgetUsd !== undefined && budgetUsd > t.spentUsd)) throw new ForgeError("budget_spent", "The thread's budget is spent; give it a bigger one to continue");
-		return this.c.store.locked(t.threadId, async (q) => {
-			if (budgetUsd !== undefined) await q.query("update pim_forge.forge_threads set budget_usd = $2 where thread_id = $1", [t.threadId, budgetUsd]);
-			if (t.state === "failed" || t.state === "waiting_input") await this.c.store.setState(q, t.threadId, "idle");
-			return { queued: await this.c.store.enqueueInbox(q, t.threadId, operationId, "continue", { prompt: "Continue." }) };
-		});
+		return this.queueTurn(actor, ref, "Continue.", operationId, { budgetUsd });
 	}
 
 	/**
@@ -288,14 +280,22 @@ export class Forge {
 	 * and with `interrupt` it stops the turn and starts on it at once. An Amp thread can't be cut short: its steer is queued at the remote.
 	 */
 	async steer(actor: Actor, ref: string, text: string, operationId: string, o: { interrupt?: boolean } = {}): Promise<{ queued: boolean }> {
+		return this.queueTurn(actor, ref, text, operationId, o);
+	}
+
+	/** Continue and steer use the same locked transition, keeping the checkout and harness session intact. */
+	private async queueTurn(actor: Actor, ref: string, text: string, operationId: string, o: { interrupt?: boolean; budgetUsd?: number }): Promise<{ queued: boolean }> {
 		const t = await this.own(actor, ref);
 		await this.allow(actor, "coding:steer", t);
-		if (t.state === "archived") throw new ForgeError("archived", "This thread is archived");
-		if (t.state === "failed" && t.stateReason === "budget" ) throw new ForgeError("budget_spent", "The thread's budget is spent");
 		const interrupt = o.interrupt === true && capabilitiesOf(t.harness).family !== "remote-orb";
 		const out = await this.c.store.locked(t.threadId, async (q, cur) => {
+			if (cur.state === "archived") throw new ForgeError("archived", "This thread is archived");
+			if (cur.budgetUsd !== null && cur.spentUsd >= cur.budgetUsd && !(o.budgetUsd !== undefined && o.budgetUsd > cur.spentUsd)) throw new ForgeError("budget_spent", "The thread's budget is spent; raise its budget and continue this same thread rather than starting a new one");
 			const queued = await this.c.store.enqueueInbox(q, t.threadId, operationId, "steer", { prompt: text, ...(interrupt && cur.state === "running" ? { interrupt: true } : {}) });
-			if (queued && cur.state === "failed") await this.c.store.setState(q, t.threadId, "idle");
+			if (queued) {
+				if (o.budgetUsd !== undefined) await q.query("update pim_forge.forge_threads set budget_usd = $2 where thread_id = $1", [t.threadId, o.budgetUsd]);
+				if (cur.state === "failed" || cur.state === "waiting_input") await this.c.store.setState(q, t.threadId, "idle");
+			}
 			return { queued };
 		});
 		if (interrupt) await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);

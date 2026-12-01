@@ -1,3 +1,4 @@
+import { codingFailureReason } from "@pim/shared/coding-failure";
 import { HARNESS_API_KEYS, HARNESS_DISCLOSURES } from "@pim/shared/harnesses";
 import { reasoningHeadings } from "@pim/shared/transcript";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1542,7 +1543,11 @@ function StateNotice({ thread }: { thread: CodingThreadView }) {
       <p className="text-muted-foreground text-sm">{t("codingArchivedNote")}</p>
     );
   }
-  const why = stateReasonKey(thread.stateReason);
+  const why = stateReasonKey(
+    thread.state === "failed" && thread.stateReason === "error"
+      ? codingFailureReason(thread.stateDetail)
+      : thread.stateReason,
+  );
   if (!why) return null;
   const failed = thread.state === "failed";
   return (
@@ -1635,9 +1640,14 @@ function ThreadControls({
       (thread.stateReason === "aborted" || thread.stateReason === "cancelled"));
   return (
     <div className="flex shrink-0 items-center self-center">
-      {stopped && !continuing && !isAmpOrb(thread) && (
-        <ContinueButton thread={thread} onExpand={() => setContinuing(true)} />
-      )}
+      {stopped &&
+        !continuing &&
+        (!isAmpOrb(thread) || thread.state === "failed") && (
+          <ContinueButton
+            thread={thread}
+            onExpand={() => setContinuing(true)}
+          />
+        )}
       {!waiting && <PushButton thread={thread} push={push} />}
       <Button
         type="button"
@@ -1727,7 +1737,7 @@ function ContinueButton({
       <Button
         type="button"
         variant="ghost"
-        size="icon"
+        size={thread.state === "failed" ? "sm" : "icon"}
         aria-label={t("codingContinue")}
         title={t("codingContinue")}
         className="rounded-full"
@@ -1737,6 +1747,7 @@ function ContinueButton({
         }
       >
         <Play className="size-4.5" />
+        {thread.state === "failed" && t("codingContinue")}
       </Button>
       {go.error && (
         <p role="alert" className="basis-full text-destructive text-sm">
@@ -2349,7 +2360,7 @@ function SteerForm({
   fill: ReturnType<typeof useSteer>["fill"];
 }) {
   const { t } = useI18n();
-  if (thread.state === "archived" || thread.state === "failed") return null;
+  if (thread.state === "archived") return null;
   const working =
     thread.state === "running" || thread.currentOperation !== null;
   return (

@@ -1,3 +1,5 @@
+import { codingWakeText } from "../src/coding-wake";
+import { codingFailureReason } from "../src/coding-failure";
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { base64UrlDecode, base64UrlEncode } from "../src/encoding";
@@ -249,5 +251,29 @@ describe("maskCode", () => {
 	it("keeps an unclosed backtick, and a fence's longer closing line", () => {
 		expect(maskCode("it` is")).toBe("it` is");
 		expect(maskCode("````\n```\n````\nx")).toBe("    \n   \n    \nx");
+	});
+});
+
+describe("coding failure reasons", () => {
+	it.each([
+		["Codex usage limit reached: You've hit your limit", "provider_quota"],
+		["HTTP 429: insufficient_quota", "provider_quota"],
+		["no paid credits", "provider_quota"],
+		["HTTP 429: too many requests", "rate_limit"],
+		["rate_limit_exceeded", "rate_limit"],
+		["Provider unavailable: HTTP 503", "error"],
+		[null, "error"],
+	] as const)("classifies %s as %s", (detail, reason) => {
+		expect(codingFailureReason(detail)).toBe(reason);
+	});
+});
+
+describe("coding failure wakes", () => {
+	it("tells the coordinating agent to resume the same thread after its blocker clears", () => {
+		const message = codingWakeText({ threadId: "quota-thread", outcome: "failed", state: "failed", spentUsd: 0, budgetUsd: null, origin: null, detail: "Codex quota exhausted" });
+		expect(message).toContain("coding_steer on this same thread");
+		expect(message).toContain('text="Continue where you left off."');
+		expect(message).toContain("do not start a replacement thread");
+		expect(message).not.toContain("starting a fresh thread");
 	});
 });

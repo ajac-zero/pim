@@ -110,6 +110,22 @@ describe("coding REST routes", () => {
 		expect((await s.store.get(ok.body.threadId))!.profile).toEqual({ providerId: "own:pv_1", model: "local", thinking: "high" });
 	});
 
+	it.each(["steer", "continue"])("%s resumes a failed thread and deduplicates the retry", async (action) => {
+		const { threadId } = await s.forge.start(ada, startReq(`rest-quota-${action}`, { harness: "codex" }));
+		const port = new ScriptedPort([{ outcome: "failed", detail: "Codex quota exhausted", sessionId: "quota-session" }, { outcome: "completed" }]);
+		const w = s.worker({ turns: { codex: port } });
+		await w.step(threadId);
+		const failed = (await s.store.get(threadId))!;
+		const path = `/api/coding/threads/${threadId}/${action}`;
+		const body = { text: "Continue.", operationId: `rest-retry-${action}` };
+		expect(await call("eve", "POST", path, body)).toMatchObject({ status: 404 });
+		expect(await call("ada", "POST", path, body)).toMatchObject({ status: 202, body: { queued: true } });
+		expect(await call("ada", "POST", path, body)).toMatchObject({ status: 202, body: { queued: false } });
+		await w.step(threadId);
+		expect(await s.store.get(threadId)).toMatchObject({ state: "idle", workspaceRef: failed.workspaceRef, branch: failed.branch });
+		expect(port.calls[1]).toMatchObject({ resume: true, sessionId: "quota-session" });
+	});
+
 	it("starts a thread (201), the same operation again is the same thread (200), and lists, reads, steers and archives it", async () => {
 		const first = await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "claude-code", profile: cli, operationId: "rest-1" });
 		expect(first.status).toBe(201);

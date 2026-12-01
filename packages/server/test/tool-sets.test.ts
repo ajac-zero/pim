@@ -17,6 +17,18 @@ describe("the tools of a Pim agent", () => {
 		expect(description).not.toMatch(/a person reviews and merges|you can't push or merge/);
 	});
 
+	it("directs transient failures to the same thread instead of a replacement", () => {
+		const start = tools.find((t) => t.name === "coding_start")!.description;
+		const steer = tools.find((t) => t.name === "coding_steer")!.description;
+		expect(start).toContain("Do not start a fresh thread");
+		expect(start).not.toContain("retry once by starting a fresh thread");
+		for (const description of [start, steer]) {
+			expect(description).toContain("quota");
+			expect(description).toContain("Continue where you left off.");
+			expect(description).toContain("branch");
+		}
+	});
+
 	it("always asks for the model a coding thread runs on: profile is required, with a provider and a model, and nothing in the tool says to leave it out", () => {
 		const start = tools.find((t) => t.name === "coding_start") as unknown as { description: string; parameters: { required: string[]; properties: { profile: { required: string[]; properties: Record<string, { minLength?: number }> } } } };
 		expect(start.parameters.required).toEqual(expect.arrayContaining(["repo", "task", "profile"]));

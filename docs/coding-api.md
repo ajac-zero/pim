@@ -6,6 +6,12 @@ Each thread belongs to the space that started it. Every route checks that the th
 
 Placement skips an unhealthy pool with `placement.skipped[].reason: "unhealthy"`. Three consecutive workspace infrastructure failures open a pool for five minutes; after that only one thread probes it. A successful workspace start closes it, and a failed probe restarts the cooldown. Capacity and low-disk refusals do not count. A thread pinned to an open pool stays queued with `queue.reason: "unhealthy"` rather than failing or moving to another pool, subject to the usual queue deadline. Breaker state belongs to the space’s scheduler and survives its restart.
 
+## Continuing a failed thread
+
+After a provider quota resets, a rate limit clears, or an outage ends, use the failed thread's **Continue** button, or send `coding_steer` with its existing ID and `text: "Continue where you left off."`. Both resume the existing thread through the same queue path; do not start a replacement thread. The page shows the failure reason and accepts a message with corrections too. A spent Pim budget must be raised before continuing.
+
+API clients can use `POST /api/coding/threads/:id/continue` with `{ "operationId": "<unique-id>" }`, or `POST /api/coding/threads/:id/steer` with text and an operation ID. Reusing the operation ID does not enqueue a second turn. The workspace, branch and transcript stay with the thread. While the sandbox remains, vendor CLIs resume their saved session. After idle cleanup releases the sandbox, the checkout is restored from its autosave on the same branch, and a new CLI session receives the original task and up to 20 recent user and assistant messages (up to 4,000 characters each); the full transcript remains readable.
+
 ## Refreshing an existing pull request
 
 The default push target remains the thread's generated branch. To authorize an existing sandbox thread to refresh one open GitHub PR in its own repository, call `coding_steer` with `{ thread: "<id>", update_pull_request: 57 }`, or send `{ "update_pull_request": 57 }` to `POST /api/coding/threads/:id/steer`. No `text` is needed. This checks both `coding:steer` and repository-scoped `coding:push`, including applicable push approvals. An approval-required answer grants nothing: the person decides it in Approvals, then the caller repeats the same request. With text, the steer is sent only after the grant succeeds.

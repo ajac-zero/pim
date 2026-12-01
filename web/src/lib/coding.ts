@@ -638,6 +638,10 @@ export function stateReasonKey(
       return { key: "codingReasonBudget" };
     case "no_backend":
       return { key: "codingReasonNoBackend" };
+    case "provider_quota":
+      return { key: "codingReasonProviderQuota" };
+    case "rate_limit":
+      return { key: "codingReasonRateLimit" };
     case "compute_quota":
       return { key: "codingReasonComputeQuota" };
     case "aborted":

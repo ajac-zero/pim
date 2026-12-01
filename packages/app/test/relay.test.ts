@@ -281,12 +281,13 @@ describe("the desktop and the browser, relayed", () => {
 		await until(() => c.calls.some((x) => x.op === "screen_close" && x.args.channel === channel));
 	});
 
-	it("takes the browser over through DevTools on the computer's cdp channel", async () => {
-		const u = await mk("rl-browser");
+	it.each([false, true])("takes the browser over through DevTools (legacy=%s)", async (legacy) => {
+		const u = await mk(legacy ? "rl-browser-old" : "rl-browser");
 		const { c } = await pairAndConnect(u);
 		const sent: any[] = [];
 		c.handlers.set("browser_connect", () => ({ channel: 77 }));
 		c.handlers.set("browser_disconnect", () => ({}));
+		c.handlers.set("browser_control", (args: any) => { if (legacy) throw new Error("This computer doesn't know the call browser_control. Update pim-computer."); return { userControlled: args.mode === "user" }; });
 		c.ws.on("message", (data) => {
 			const m = JSON.parse(data.toString());
 			if (m.type !== "cdp") return;
@@ -305,10 +306,15 @@ describe("the desktop and the browser, relayed", () => {
 		const viewer = await wsOpen("/api/browser/live?session=chat1", { cookie: u.cookie });
 		const got: any[] = [];
 		viewer.on("message", (d) => got.push(JSON.parse(d.toString())));
-		await until(() => got.length === 2);
-		expect(got).toEqual([{ type: "frame", data: "JPEGDATA", width: 800, height: 600 }, { type: "page", url: "https://example.com/", title: "" }]);
+		await until(() => got.length === 3);
+		expect(got).toEqual([{ type: "frame", data: "JPEGDATA", width: 800, height: 600 }, { type: "page", url: "https://example.com/", title: "" }, { type: "control", userControlled: false }]);
 		expect(c.calls.find((x) => x.op === "browser_connect")!.args).toEqual({ thread: "chat1" });
 		await until(() => sent.some((s) => s.method === "Page.screencastFrameAck" && s.params.sessionId === 5));
+		viewer.send(JSON.stringify({ type: "control", mode: "user" }));
+		await until(() => got.some((message) => message.type === "control" && message.userControlled));
+		expect(c.calls.find((x) => x.op === "browser_control")!.args).toEqual({ thread: "chat1", channel: 77, mode: "user" });
+		const computer = await app.relay.acquire(u.principal.ownerId, "browser");
+		await expect(computer.call("browser_assert_control", { thread: "chat1" })).rejects.toThrow(/browser_user_controlled/);
 		viewer.send(JSON.stringify({ type: "mouse", event: "mousePressed", x: 10, y: 20, button: "left", clickCount: 1 }));
 		await until(() => sent.some((s) => s.method === "Input.dispatchMouseEvent"));
 		expect(sent.find((s) => s.method === "Input.dispatchMouseEvent")).toMatchObject({ sessionId: "S1", params: { type: "mousePressed", x: 10, y: 20, button: "left", clickCount: 1 } });
@@ -324,6 +330,9 @@ describe("the desktop and the browser, relayed", () => {
 		viewer.send(JSON.stringify({ type: "back" }));
 		await until(() => sent.some((s) => s.method === "Page.navigateToHistoryEntry"));
 		expect(sent.find((s) => s.method === "Page.navigateToHistoryEntry")!.params).toEqual({ entryId: 7 });
+		viewer.send(JSON.stringify({ type: "control", mode: "agent" }));
+		await until(() => got.filter((message) => message.type === "control" && !message.userControlled).length === 2);
+		await expect(computer.call("browser_assert_control", { thread: "chat1" })).resolves.toBeNull();
 		viewer.close();
 		await until(() => c.calls.some((x) => x.op === "browser_disconnect"));
 	});

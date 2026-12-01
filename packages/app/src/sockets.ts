@@ -212,6 +212,8 @@ async function viewBrowser(app: App, p: Principal, ws: WebSocket, url: URL): Pro
 	// A computer without displayd has one browser, which the chats share: a chat with no display of its own takes that one over.
 	const transport = await open(thread).catch((error: Error) => (/no display allocated|displayd is not reachable/.test(error.message) ? open(undefined) : Promise.reject(error))).catch((error: Error) => (send({ type: "error", message: error.message }), ws.close(1011, "No browser"), null));
 	if (!transport) return;
+	if (ws.readyState !== WebSocket.OPEN) { transport.close(); return; }
+	ws.once("close", () => transport.close());
 	const command = (method: string, params: object = {}, session = sessionId): Promise<any> =>
 		new Promise((resolve) => {
 			const id = ++nextId;
@@ -224,13 +226,30 @@ async function viewBrowser(app: App, p: Principal, ws: WebSocket, url: URL): Pro
 	sessionId = (await command("Target.attachToTarget", { targetId: page.targetId, flatten: true }, undefined)).sessionId;
 	await command("Page.enable");
 	await command("Page.startScreencast", { format: "jpeg", quality: 60, everyNthFrame: 1 });
-	ws.on("message", (data) => {
+	let userControlled = false;
+	send({ type: "control", userControlled });
+	ws.on("message", async (data) => {
 		let input: any;
 		try {
 			input = JSON.parse(data.toString());
 		} catch {
 			return;
 		}
+		if (input.type === "control") {
+			try {
+				if (input.mode === "agent") userControlled = false;
+				const state = await conn.call<{ userControlled: boolean }>("browser_control", { thread, channel: transport.channel, mode: input.mode });
+				userControlled = state.userControlled;
+				send({ type: "control", userControlled });
+			} catch (error) {
+				if (/ENOSYS|doesn.t know the call/.test((error as Error).message)) {
+					userControlled = input.mode === "user";
+					send({ type: "control", userControlled });
+				} else send({ type: "error", message: (error as Error).message });
+			}
+			return;
+		}
+		if (!userControlled) return;
 		if (input.type === "mouse") void command("Input.dispatchMouseEvent", { type: input.event, x: input.x, y: input.y, button: input.button ?? "none", clickCount: input.clickCount ?? 0, deltaX: input.deltaX ?? 0, deltaY: input.deltaY ?? 0, modifiers: input.modifiers ?? 0 });
 		else if (input.type === "key") void command("Input.dispatchKeyEvent", { type: input.event, key: input.key, code: input.code, ...(input.text ? { text: input.text } : {}), windowsVirtualKeyCode: input.keyCode ?? 0, modifiers: input.modifiers ?? 0 });
 		else if (input.type === "text" && typeof input.text === "string") void command("Input.insertText", { text: input.text });
@@ -243,7 +262,6 @@ async function viewBrowser(app: App, p: Principal, ws: WebSocket, url: URL): Pro
 			});
 		}
 	});
-	ws.on("close", () => transport.close());
 	ws.on("error", () => undefined);
 }
 

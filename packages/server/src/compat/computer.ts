@@ -200,7 +200,7 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 		route("DELETE", "/api/browser", async (ctx) => {
 			const { computer } = await withComputer(ctx, "browser");
 			const session = ctx.url.searchParams.get("session");
-			await computer.call("browser_stop", session ? { thread: session } : {}, 30_000).catch(() => undefined);
+			await computer.call("browser_stop", { user: true, ...(session ? { thread: session } : {}) }, 30_000).catch(() => undefined);
 			return ok({ closed: true }, 200, noStore);
 		}),
 

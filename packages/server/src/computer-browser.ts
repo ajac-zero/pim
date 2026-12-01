@@ -8,6 +8,8 @@ import puppeteer, { type Browser, type CDPSession, type Dialog, type ElementHand
 /** `context` is the agent's browser context in the computer's shared Chrome, where it has one: the windows of other agents there are not this connection's to see. */
 export type BrowserTransport = { onmessage?: (message: string) => void; onclose?: () => void; note?: string; context?: string; send(message: string): void; close(): void };
 export type Computer = {
+	/** Rejects a mutation while the person owns the browser. */
+	assertControl?(thread: string): Promise<void>;
 	/** Whether a computer is connected now; a use that needs one says so when it is not. */
 	paired(): boolean;
 	status(): { state: "online" | "offline" };
@@ -15,7 +17,7 @@ export type Computer = {
 	connectBrowser(thread?: string): Promise<BrowserTransport>;
 	stopBrowser(thread?: string): Promise<void>;
 	fs: { mkdir(path: string, options: { recursive: boolean }): Promise<void> };
-	localPath(path: string): Promise<string>;
+	localPath(path: string, directory?: boolean): Promise<string>;
 };
 
 /**
@@ -116,6 +118,7 @@ export const BROWSER_TAG = "browser";
 
 /** What a socket taking the browser over hears. */
 export type BrowserLiveMessage =
+	| { type: "control"; userControlled: boolean }
 	| { type: "frame"; data: string; width: number; height: number }
 	| { type: "page"; url: string; title: string }
 	| { type: "error"; message: string };
@@ -144,7 +147,8 @@ export type BrowserInput =
 			modifiers?: number;
 	  }
 	| { type: "key"; event: "keyDown" | "keyUp"; key: string; code: string; text?: string; keyCode?: number; modifiers?: number }
-	| { type: "text"; text: string }
+	| { type: "control"; mode: "user" | "agent" }
+  | { type: "text"; text: string }
 	| { type: "navigate"; url: string }
 	| { type: "back" | "forward" | "reload" };
 
@@ -298,7 +302,9 @@ export class PimBrowser {
 
 	/** Goes to `url` in the chat's window, opening one if it has none, and reads the page. */
 	async visit(chat: string, url: string): Promise<PageView> {
+		await this.#computer.assertControl?.(chat);
 		return this.#use(chat, "open", async (page) => {
+			await this.#computer.assertControl?.(chat);
 			const since = Date.now();
 			try {
 				await untilDialog(page, page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 }));
@@ -407,7 +413,9 @@ export class PimBrowser {
 
 	/** Answers the dialog the chat's page shows: accepts it (with `text`, for a prompt) or dismisses it; then reads the page. */
 	async answerDialog(chat: string, accept: boolean, text?: string): Promise<PageView> {
+		await this.#computer.assertControl?.(chat);
 		const view = await this.#use(chat, "existing", async (page) => {
+			await this.#computer.assertControl?.(chat);
 			const dialog = this.#dialogs.get(page);
 			if (!dialog) throw new Error("Your window's page shows no dialog now. Read it with browser_read.");
 			const since = Date.now();
@@ -551,7 +559,9 @@ export class PimBrowser {
 
 	/** Closes the chat's window, and forgets where it was; the browser and its other windows go on. */
 	async close(chat: string): Promise<void> {
+		await this.#computer.assertControl?.(chat);
 		await this.#use(chat, "existing", async (page) => {
+			await this.#computer.assertControl?.(chat);
 			await page.close();
 		});
 		this.#pages.delete(chat);
@@ -576,7 +586,9 @@ export class PimBrowser {
 	}
 
 	async #act(chat: string, ref: number, act: (page: Page, element: ElementHandle) => Promise<void>): Promise<PageView> {
+		await this.#computer.assertControl?.(chat);
 		const view = await this.#use(chat, "existing", async (page) => {
+			await this.#computer.assertControl?.(chat);
 			this.#noDialog(page);
 			const element = await page.$(`[data-pim-ref="${ref}"]`);
 			if (!element) throw new Error(`There is no [${ref}] on the page now. Read the page again with browser_read and use a number it shows.`);
@@ -797,7 +809,7 @@ export class PimBrowser {
 	 */
 	async #downloadToFiles(browser: Browser): Promise<void> {
 		await this.#computer.fs.mkdir(DOWNLOADS, { recursive: true });
-		const folder = await this.#computer.localPath(DOWNLOADS);
+		const folder = await this.#computer.localPath(DOWNLOADS, true);
 		const session = await browser.target().createCDPSession();
 		session.on("Browser.downloadWillBegin", (event) => {
 			const { guid, frameId, suggestedFilename } = event as { guid: string; frameId: string; suggestedFilename: string };
@@ -809,7 +821,10 @@ export class PimBrowser {
 			if (!download) return;
 			download.state = state;
 			// Chrome names the file itself (adding " (1)" beside one of the same name), and says where, on most systems.
-			if (filePath?.startsWith(folder)) download.path = posix.join(DOWNLOADS, filePath.slice(folder.length).replaceAll("\\", "/"));
+			if (filePath) {
+				const relative = posix.relative(folder.replaceAll("\\", "/"), filePath.replaceAll("\\", "/"));
+				if (relative && !relative.startsWith("../") && relative !== ".." && !posix.isAbsolute(relative)) download.path = posix.join(DOWNLOADS, relative);
+			}
 		});
 		await session.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: folder, eventsEnabled: true });
 	}

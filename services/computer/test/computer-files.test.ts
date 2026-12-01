@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { handle, type Machine, newerProgram, supervision } from "../pim-computer";
+import { chromiumLaunchOptions, prepareBrowserProfile, pipeBrowser, handle, type Machine, newerProgram, supervision } from "../pim-computer";
 
 let root: string;
 let machine: Machine;
@@ -61,4 +61,58 @@ it("exits to update only where something starts it again", () => {
 	expect(supervision({}, 1, false)).toBe("container");
 	// A terminal: it stays up, and tells the person to update.
 	expect(supervision({}, 4242, false)).toBeNull();
+});
+
+it("canonicalizes browser upload and download paths and rejects workspace escapes", async () => {
+	await fs.writeFile(path.join(root, "upload.txt"), "safe");
+	await fs.symlink(path.join(root, "upload.txt"), path.join(root, "alias"));
+	expect(await handle(machine, "browser_path", { path: "/workspace/alias" })).toEqual({ path: path.join(root, "upload.txt") });
+	await fs.mkdir(path.join(root, "downloads"));
+	expect(await handle(machine, "browser_path", { path: "/workspace/downloads", directory: true })).toEqual({ path: path.join(root, "downloads") });
+	await expect(handle(machine, "browser_path", { path: "/workspace/downloads" })).rejects.toMatchObject({ code: "EINVAL" });
+	await fs.symlink(os.tmpdir(), path.join(root, "outside"));
+	await expect(handle(machine, "browser_path", { path: "/workspace/outside" })).rejects.toMatchObject({ code: "EACCES" });
+	await expect(handle(machine, "browser_path", { path: "/workspace/../etc/passwd" })).rejects.toBeDefined();
+	await fs.rm(path.join(root, "downloads"), { recursive: true });
+	await fs.symlink(os.tmpdir(), path.join(root, "downloads"));
+	await expect(handle(machine, "browser_path", { path: "/workspace/downloads", directory: true })).rejects.toMatchObject({ code: "EACCES" });
+});
+
+it("builds portable Chromium flags with opt-in pipe and proxy isolation and repairs profile permissions", async () => {
+	const profile = path.join(root, "profile");
+	await fs.mkdir(profile, { mode: 0o755 });
+	await prepareBrowserProfile(profile);
+	expect((await fs.stat(profile)).mode & 0o777).toBe(0o700);
+	const args = chromiumLaunchOptions(profile, false, true, "http://egress:8080");
+	expect(args).toEqual(expect.arrayContaining(["--remote-debugging-pipe", "--user-data-dir=" + profile, "--password-store=basic", "--use-mock-keychain", "--proxy-server=http://egress:8080", "--proxy-bypass-list=<-loopback>"]));
+	expect(args.some((arg) => arg.startsWith("--remote-debugging-port"))).toBe(false);
+	expect(chromiumLaunchOptions(profile, true, false, "")).toContain("--remote-debugging-port=0");
+});
+
+it("carries concurrent CDP connections over the native pipe without a TCP port", async () => {
+	const executable = path.join(root, "chrome.cjs");
+	await fs.writeFile(executable, "#!" + process.execPath + "\n" + `
+const fs = require('node:fs');
+const input = fs.createReadStream(null, { fd: 3 });
+let buffer = '';
+input.on('data', chunk => {
+ buffer += chunk.toString(); let end;
+ while ((end = buffer.indexOf('\\0')) !== -1) {
+  const message = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+  if (message.method === 'Browser.close') process.exit(0);
+  fs.writeSync(4, JSON.stringify({ id: message.id, result: { method: message.method } }) + '\\0');
+ }
+});
+`, { mode: 0o755 });
+	const host = pipeBrowser(executable, path.join(root, "pipe-profile"), false, false);
+	const receive = () => { let answer!: (raw: string) => void; const result = new Promise<string>(resolve => { answer = resolve; }); return { result, answer }; };
+	const one = receive(), two = receive();
+	const [a, b] = await Promise.all([host.connect(one.answer, () => {}), host.connect(two.answer, () => {})]);
+	a.send(JSON.stringify({ id: 1, method: "Browser.getVersion" }));
+	b.send(JSON.stringify({ id: 1, method: "Target.getTargets" }));
+	expect(JSON.parse(await one.result)).toEqual({ id: 1, result: { method: "Browser.getVersion" } });
+	expect(JSON.parse(await two.result)).toEqual({ id: 1, result: { method: "Target.getTargets" } });
+	expect(await host.running()).toBe(true);
+	await host.stop();
+	expect(await host.running()).toBe(false);
 });

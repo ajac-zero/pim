@@ -252,7 +252,11 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}) }) : undefined;
 	// The computer's tools reach a paired computer over the Relay's bus (NATS). The connection is made when an agent first uses one, so a Runner that never does needs no NATS.
 	let relayPulse: Promise<NatsPulse> | undefined;
-	const relayBus = async () => natsRelayBus(await (relayPulse ??= NatsPulse.connect(config.natsUrl)));
+	const relayBus = async () => {
+		const bus = natsRelayBus(await (relayPulse ??= NatsPulse.connect(config.natsUrl)));
+		app?.relay.useBus(bus);
+		return bus;
+	};
 	// What an agent's tools tell the person's open apps (open a file in the canvas, ask about it) goes by the same connection, made when it is first needed.
 	if (app) {
 		const bus = () => (relayPulse ??= NatsPulse.connect(config.natsUrl));

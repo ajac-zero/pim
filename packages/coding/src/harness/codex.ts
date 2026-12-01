@@ -85,6 +85,9 @@ export const codex: CliHarness = {
 	},
 	parser: (turn) => new CodexJsonParser(turn),
 	reportsCost: false,
+	// Codex reloads auth.json before it refreshes, and saves only over the login it refreshed (codex-rs/login/src/auth/manager.rs: `refresh_token_with_reason`, `persist_tokens`).
+	concurrentLogin: true,
+	refreshFailure: /could not be refreshed/i,
 	shellTool: "shell",
 	env: {},
 	// ChatGPT's Codex backend (chatgpt.com/backend-api/codex), where a ChatGPT login's turns go; the API, where an API key's

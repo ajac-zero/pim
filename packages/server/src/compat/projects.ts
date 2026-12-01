@@ -39,7 +39,7 @@ export function projectRoutes(): Route[] {
 			await app.db.owner(p.ownerId, async (tx) => {
 				const id = uuid(params[0]);
 				if (!(await tx.query("SELECT id FROM pim_app.projects WHERE id = $1 FOR UPDATE", [id])).rows[0]) throw new NotFoundError("No such project");
-				await tx.query("UPDATE pim_app.conversations SET project_id = NULL WHERE project_id = $1", [id]);
+				await tx.query("UPDATE pim_app.conversations SET project_id = NULL, updated_at = CASE WHEN archived_at IS NULL THEN now() ELSE updated_at END WHERE project_id = $1", [id]);
 				await tx.query("DELETE FROM pim_app.projects WHERE id = $1", [id]);
 			});
 			return ok({ ok: true });
@@ -52,7 +52,7 @@ export function projectRoutes(): Route[] {
 			const project = value === null ? null : uuid(value);
 			await app.db.owner(p.ownerId, async (tx) => {
 				if (project && !(await tx.query("SELECT id FROM pim_app.projects WHERE id = $1 FOR KEY SHARE", [project])).rows[0]) throw new NotFoundError("No such project");
-				if (!(await tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1 AND deleted_at IS NULL AND room_of IS NULL RETURNING public_chat_id", [chat, project])).rows[0]) throw new NotFoundError("No such chat");
+				if (!(await tx.query("UPDATE pim_app.conversations SET updated_at = CASE WHEN $2::uuid IS NULL AND project_id IS NOT NULL AND archived_at IS NULL THEN now() ELSE updated_at END, project_id = $2 WHERE public_chat_id = $1 AND deleted_at IS NULL AND room_of IS NULL RETURNING public_chat_id", [chat, project])).rows[0]) throw new NotFoundError("No such chat");
 			});
 			return ok({ ok: true });
 		}),

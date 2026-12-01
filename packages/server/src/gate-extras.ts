@@ -64,14 +64,14 @@ export function snapshotRoutes(pool: Pool): Route[] {
 				const sessions = page.sessions.filter((s) => !kept.get(s.chatId)?.deleted_at && !kept.get(s.chatId)?.seat).map((s) => {
 					const row = kept.get(s.chatId);
 					const summary = row ? summaryOf(row, s.summary) : s.summary;
-					return { ...s, title: row?.title ?? s.title, unread: row?.unread ?? s.unread, ...(row || rooms.has(s.chatId) ? { summary: { ...((summary as object | null) ?? {}), ...(rooms.has(s.chatId) ? { room: rooms.get(s.chatId) } : {}) } } : {}) };
+					return { ...s, updatedAt: Math.max(s.updatedAt, row ? new Date(row.updated_at).getTime() : 0), title: row?.title ?? s.title, unread: row?.unread ?? s.unread, ...(row || rooms.has(s.chatId) ? { summary: { ...((summary as object | null) ?? {}), ...(rooms.has(s.chatId) ? { room: rooms.get(s.chatId) } : {}) } } : {}) };
 				});
 				// The projection learns of a chat only when the Runner first commits to it, a moment after the chat is made. Until then a new chat
 				// (the majordomo's welcome chat, right after the first passkey) is listed from the application's own table, so the page opening it finds it.
 				// Project chats also load here regardless of age or pagination, retaining their full projected state.
 				if (!url.searchParams.has("after")) {
 					const known = new Set(sessions.map((s) => s.chatId));
-					const fresh = await chats("c.deleted_at IS NULL AND c.room_of IS NULL AND (c.project_id IS NOT NULL OR c.public_chat_id IN (SELECT public_chat_id FROM pim_app.conversations WHERE deleted_at IS NULL AND archived_at IS NULL AND room_of IS NULL AND kind IN ('normal','group') AND created_at > now() - interval '10 minutes' ORDER BY updated_at DESC LIMIT 20)) ORDER BY c.updated_at DESC", []);
+					const fresh = await chats("c.deleted_at IS NULL AND c.room_of IS NULL AND (c.project_id IS NOT NULL OR c.public_chat_id IN (SELECT public_chat_id FROM pim_app.conversations WHERE deleted_at IS NULL AND archived_at IS NULL AND room_of IS NULL AND kind IN ('normal','group') AND updated_at > now() - interval '10 minutes' ORDER BY updated_at DESC LIMIT 20)) ORDER BY c.updated_at DESC", []);
 					const projectRooms = await roomViews(app, p.ownerId, fresh.map((r) => r.id));
 					for (const r of fresh) if (!known.has(r.id) && !kept.has(r.id)) sessions.unshift({
 						chatId: r.id, title: r.title, busy: r.busy, unread: r.unread ?? false, stalled: r.stalled ?? false,

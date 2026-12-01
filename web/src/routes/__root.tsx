@@ -356,6 +356,10 @@ function usePimEvents() {
         queryClient.invalidateQueries({ queryKey: ["computer"] });
         queryClient.invalidateQueries({ queryKey: ["files"] });
       },
+      onProjects: () => {
+        queryClient.invalidateQueries({ queryKey: ["projects"] });
+        queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      },
       onSettings: () => {
         queryClient.invalidateQueries({ queryKey: ["settings"] });
       },

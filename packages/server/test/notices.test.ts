@@ -49,6 +49,15 @@ afterAll(async () => {
 });
 
 describe("what changed in a person's space, told to their open apps", () => {
+	it("announces empty project creation, rename and deletion only to its owner's tabs", async () => {
+		const project = await app.db.owner(ada, async (tx) => (await tx.query("INSERT INTO pim_app.projects (id, owner_id, name) VALUES (gen_random_uuid(), $1, 'Research') RETURNING id", [ada])).rows[0].id);
+		await until("project creation", () => notices(ada, "projects").length === 1);
+		await app.db.owner(ada, (tx) => tx.query("UPDATE pim_app.projects SET name = 'Renamed' WHERE id = $1", [project]));
+		await until("project rename", () => notices(ada, "projects").length === 2);
+		await app.db.owner(ada, (tx) => tx.query("DELETE FROM pim_app.projects WHERE id = $1", [project]));
+		await until("empty project deletion", () => notices(ada, "projects").length === 3);
+		expect(notices(bob, "projects")).toEqual([]);
+	});
 	it("tells of an approval filed and decided, with what the app reads of it, and only its owner", async () => {
 		await app.db.owner(ada, (tx) => tx.query("INSERT INTO pim_app.approvals (id, owner_id, public_chat_id, tool, args, timeout_policy, expires_at) VALUES ('ap-1',$1,NULL,'http_request','{\"summary\":\"GET x\"}','deny', now() + interval '1 hour')", [ada]));
 		const filed = await until("the approval", () => notices(ada, "approval")[0]);

@@ -1734,6 +1734,7 @@ export type ServerMessage =
   | { type: "tasks"; session: string }
   | { type: "computer" }
   | { type: "settings" }
+  | { type: "projects" }
   | {
       type: "file_changed";
       path: string;

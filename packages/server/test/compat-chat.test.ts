@@ -998,12 +998,23 @@ describe("persistent projects", () => {
 		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, archived: true } });
 		expect((await call(ada, "POST", `/api/sessions/${chat}/unarchive`)).status).toBe(200);
 		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, archived: false } });
+		// Returning a sixty-day-old active chat starts its normal inactivity clock again.
+		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = $1", [chat]));
+		await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: null });
+		expect((await call(ada, "GET", "/api/sessions")).body.sessions.find((s: any) => s.id === chat)).toMatchObject({ projectId: null, archived: false });
+		const returned = (await snapshot()).find((s: any) => s.chatId === chat);
+		expect(returned).toMatchObject({ summary: { projectId: null, archived: false } });
+		expect(returned.updatedAt).toBeGreaterThan(Date.now() - 60_000);
+		await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: project.id });
+		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = $1", [chat]));
 		await call(ada, "POST", `/api/sessions/${other}/archive`);
 		await call(ada, "DELETE", `/api/projects/${project.id}`);
 		const remaining = await app.db.owner(owner, async (tx) => (await tx.query("SELECT public_chat_id, project_id, archived_at, deleted_at FROM pim_app.conversations WHERE public_chat_id = ANY($1::uuid[])", [[chat, other]])).rows);
 		expect(remaining).toHaveLength(2);
 		expect(remaining.every((r) => r.project_id === null && r.deleted_at === null)).toBe(true);
 		expect(remaining.find((r) => r.public_chat_id === other)!.archived_at).not.toBeNull();
+		expect((await call(ada, "GET", "/api/sessions")).body.sessions.find((s: any) => s.id === chat)).toMatchObject({ projectId: null, archived: false });
+		expect((await snapshot()).find((s: any) => s.chatId === chat).updatedAt).toBeGreaterThan(Date.now() - 60_000);
 		expect((await call(ada, "GET", `/api/sessions/${chat}`)).status).toBe(200);
 		expect((await call(ada, "GET", `/api/snapshot/chat/${chat}`)).body.messages[0].parts).toEqual([{ type: "text", text: "Keep this history" }]);
 	});

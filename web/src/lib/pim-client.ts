@@ -83,6 +83,7 @@ export type ClientHandlers = {
   /** Your computer was connected or removed, came online or went offline. */
   onComputer?: () => void;
   onSettings?: () => void;
+  onProjects?: () => void;
   /** Pim v2: reads the sidebar's snapshot into the lists, and says where to follow it from. */
   loadSidebar?: V2Handlers["loadSidebar"];
   /** Pim v2: a chat's line in the sidebar changed. */
@@ -217,6 +218,7 @@ export class PimClient {
           // Notices said while the socket was down were missed: what they stand for is read again.
           this.handlers.onSessions?.();
           this.handlers.onSettings?.();
+          this.handlers.onProjects?.();
           this.handlers.onComputer?.();
           this.handlers.onVisits?.();
         },
@@ -662,6 +664,9 @@ export class PimClient {
         return;
       case "computer":
         this.handlers.onComputer?.();
+        return;
+      case "projects":
+        this.handlers.onProjects?.();
         return;
       case "settings":
         this.handlers.onSettings?.();

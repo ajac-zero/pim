@@ -10,8 +10,9 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { useDisplayText } from "~/components/computer-display-chip";
+import { ComputerTerminal } from "~/components/computer-terminal";
 import { useI18n } from "~/components/i18n";
-import { Loader2, Maximize2, Monitor, X } from "~/components/icons";
+import { Loader2, Maximize2, Monitor, Terminal, X } from "~/components/icons";
 import { Action } from "~/components/ui/actions";
 import { Button } from "~/components/ui/button";
 import {
@@ -83,6 +84,7 @@ export function ComputerDialog({
       queryClient.invalidateQueries({ queryKey: ["computer", "displays"] }),
     onError: (error) => toast.error(error.message),
   });
+  const [terminal, setTerminal] = useState(false);
   const [latency, setLatency] = useState<ScreenLatency | null>(null);
 
   return (
@@ -93,24 +95,35 @@ export function ComputerDialog({
           aria-describedby={undefined}
           // Escape on the desktop is the computer's.
           onEscapeKeyDown={(event) => {
-            if (document.activeElement instanceof HTMLCanvasElement)
+            if (terminal || document.activeElement instanceof HTMLCanvasElement)
               event.preventDefault();
           }}
           className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-background outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:inset-auto sm:top-1/2 sm:left-1/2 sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border sm:shadow-xl"
         >
           <header className="flex items-center gap-2 py-1.5 pr-1.5 pl-4">
             <Dialog.Title className="min-w-0 flex-1 truncate font-medium text-[15px]">
-              {t("computer")}
+              {t(terminal ? "terminal" : "computer")}
             </Dialog.Title>
-            {live && displays.length > 0 && (
+            {status?.managed && status.state === "online" && (
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-pressed={terminal}
+                onClick={() => setTerminal(!terminal)}
+              >
+                <Terminal className="size-4" />
+                {t(terminal ? "computer" : "terminal")}
+              </Button>
+            )}
+            {!terminal && live && displays.length > 0 && (
               <DisplayList
                 displays={displays}
                 selected={selected?.threadId ?? null}
                 onSelect={setPicked}
               />
             )}
-            {live && latency && <Latency latency={latency} />}
-            {live && (
+            {!terminal && live && latency && <Latency latency={latency} />}
+            {!terminal && live && (
               <Action
                 tooltip={t("computerFullScreen")}
                 className="size-8 rounded-full text-muted-foreground"
@@ -124,7 +137,7 @@ export function ComputerDialog({
               <span className="sr-only">{t("close")}</span>
             </Dialog.Close>
           </header>
-          {live && displays.length > 0 && (
+          {!terminal && live && displays.length > 0 && (
             // Always there, so the window is as tall for every display.
             <div className="flex h-10 items-center">
               {selected && (
@@ -148,12 +161,16 @@ export function ComputerDialog({
             }
             className={cn(
               "relative flex min-h-0 flex-1 items-center justify-center overflow-hidden",
-              live
-                ? "bg-black sm:w-(--desktop-width) sm:flex-none sm:aspect-(--desktop-ratio)"
-                : "px-6 pt-10 pb-14 sm:w-md sm:flex-none",
+              terminal
+                ? "h-[min(75dvh,48rem)] w-full sm:w-[min(90vw,72rem)] sm:flex-none"
+                : live
+                  ? "bg-black sm:w-(--desktop-width) sm:flex-none sm:aspect-(--desktop-ratio)"
+                  : "px-6 pt-10 pb-14 sm:w-md sm:flex-none",
             )}
           >
-            {!status || choosing ? (
+            {terminal && open ? (
+              <ComputerTerminal />
+            ) : !status || choosing ? (
               <Loader2 className="size-4 animate-spin text-muted-foreground" />
             ) : live && selected && !showable(selected) ? (
               <p className="px-6 text-center text-muted-foreground text-sm">

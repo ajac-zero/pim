@@ -1,3 +1,4 @@
+import type { GuestTerminals } from "./guest-terminal.ts";
 /**
  * pim-computer: connects a machine of the person's (a server, a VM, a box at
  * home) to their space on a Pim, so their agents can use it: run commands
@@ -124,6 +125,7 @@ export type Machine = {
 	readonly apps?: Apps;
 	/** What each thread's commands printed, for the person to watch; none where nobody keeps it (tests give their own). */
 	readonly terminals?: Terminals;
+	readonly guestTerminals?: GuestTerminals;
 };
 
 /**
@@ -1016,6 +1018,21 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 					shown?.end({ exitCode: null, signal: null, timedOut: false });
 					throw error;
 				}
+			}
+			case "pty_open":
+			case "pty_read":
+			case "pty_input":
+			case "pty_close": {
+				const terminals = machine.backend === "unkernel" ? machine.guestTerminals : undefined;
+				if (!terminals) throw new CallError("Interactive terminals require a managed unkernel computer", "ENOSYS");
+				if (op !== "pty_open" && (typeof args.id !== "string" || !/^[0-9a-f-]{36}$/.test(args.id))) throw new CallError("Invalid terminal id", "EINVAL");
+				if (op === "pty_close") return terminals.close(args.id as string).then(() => ({ closed: true }));
+				if (op === "pty_read") return terminals.read(args.id as string, args.offset as number);
+				if (![args.cols, args.rows].every((n) => Number.isInteger(n) && (n as number) >= 2 && (n as number) <= 500)) throw new CallError("Invalid terminal size", "EINVAL");
+				if (op === "pty_open") return terminals.open(args.cols as number, args.rows as number);
+				if (typeof args.data !== "string" || Buffer.byteLength(args.data) > 16_384 || !Number.isSafeInteger(args.sequence) || (args.sequence as number) < 1) throw new CallError("Invalid terminal input", "EINVAL");
+				await terminals.input(args.id as string, args.sequence as number, args.data, args.cols as number, args.rows as number);
+				return { sent: true };
 			}
 			case "terminal_read":
 				if (typeof args.thread !== "string" || args.thread === "") throw new CallError("thread must name the thread whose commands to read", "EINVAL");
@@ -3518,7 +3535,7 @@ async function main(): Promise<void> {
 	const machine: Machine = {
 		root,
 		exec: managed ? (args, cwd) => managed.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root),
-		...(managed ? { backend: "unkernel" as const } : {}),
+		...(managed ? { backend: "unkernel" as const, guestTerminals: managed.terminals } : {}),
 		...(browser ? { browser } : {}),
 		...(agentBrowsers ? { agentBrowsers } : {}),
 		...(screen ? { screen } : {}),

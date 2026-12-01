@@ -136,3 +136,15 @@ describe("the chat header's computer chip", () => {
     expect(screen.queryByText(/Computer:/)).toBeNull();
   });
 });
+
+vi.mock("~/components/computer-terminal", () => ({
+  ComputerTerminal: () => <div>Interactive guest PTY</div>,
+}));
+it("offers Terminal alongside Computer and lets the person return to Computer", async () => {
+  pim("none");
+  mount(<ComputerDialog open onOpenChange={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Terminal" }));
+  expect(await screen.findByText("Interactive guest PTY")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Computer" }));
+  expect(screen.queryByText("Interactive guest PTY")).toBeNull();
+});

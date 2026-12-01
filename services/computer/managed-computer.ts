@@ -1,3 +1,4 @@
+import { GuestTerminals } from "./guest-terminal.ts";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -23,8 +24,9 @@ export async function managedComputer(root: string, env: NodeJS.ProcessEnv, log:
 			bytesPerSecond: positiveSetting(env.PIM_UNKERNEL_BYTES_PER_SECOND, 4 * 1024 * 1024),
 			log,
 		});
+		const terminals = new GuestTerminals((cols, rows) => runtime.openTerminal(cols, rows));
 		const proxy = await startEgressProxy();
 		process.env.PIM_BROWSER_PROXY_SERVER = proxy.url;
-		return { runtime, proxy, async close() { try { await runtime.close(); } finally { await proxy.close(); await owner.close(); } } };
+		return { runtime, terminals, proxy, async close() { try { try { await terminals.closeAll(); } finally { await runtime.close(); } } finally { await proxy.close(); await owner.close(); } } };
 	} catch (error) { await owner.close(); throw error; }
 }

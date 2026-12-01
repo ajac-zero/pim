@@ -843,8 +843,8 @@ describe("a thread's page", () => {
     expect(screen.getByText(/The Pim's owner must set one up/)).toBeTruthy();
     expect(screen.getByText(/PIM_CODING_MANAGER_URL/)).toBeTruthy();
     expect(screen.getByText("Failed")).toBeTruthy();
-    // Failed threads accept a correction as well as a continuation.
-    expect(screen.getByRole("textbox")).toBeTruthy();
+    // Steering a failed thread does nothing; continuing it does.
+    expect(screen.queryByRole("textbox")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     await waitFor(() =>
       expect(api.continue).toHaveBeenCalledWith("t1", {
@@ -854,33 +854,29 @@ describe("a thread's page", () => {
   });
 
   it.each([
-    [
-      "error",
-      "Codex usage limit reached: quota exhausted; resets tomorrow",
-      /usage quota is exhausted/,
-    ],
-    ["rate_limit", "HTTP 429: too many requests", /rate limiting requests/],
-    ["error", "Provider outage: HTTP 503", /It stopped/],
-  ])(
-    "continues a failed thread with its reason: %s / %s",
-    async (reason, detail, explanation) => {
-      const { api } = fakeApi(
-        view({ state: "failed", stateReason: reason, stateDetail: detail }),
-      );
-      threadPage(api);
-      expect(await screen.findByText(explanation)).toBeTruthy();
-      expect(screen.getByText(detail)).toBeTruthy();
-      const button = screen.getByRole("button", { name: "Continue" });
-      expect(button.textContent).toContain("Continue");
-      fireEvent.click(button);
-      await waitFor(() =>
-        expect(api.continue).toHaveBeenCalledWith("t1", {
-          operationId: expect.any(String),
-        }),
-      );
-      expect(api.start).not.toHaveBeenCalled();
-    },
-  );
+    "Codex usage limit reached: quota exhausted; resets tomorrow",
+    "Provider outage: HTTP 503",
+  ])("shows the failure and a visible Continue button: %s", async (detail) => {
+    const { api } = fakeApi(
+      view({
+        harness: "codex",
+        state: "failed",
+        stateReason: "error",
+        stateDetail: detail,
+      }),
+    );
+    threadPage(api);
+    expect(await screen.findByText(detail)).toBeTruthy();
+    const button = screen.getByRole("button", { name: "Continue" });
+    expect(button.textContent).toContain("Continue");
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(api.continue).toHaveBeenCalledWith("t1", {
+        operationId: expect.any(String),
+      }),
+    );
+    expect(api.start).not.toHaveBeenCalled();
+  });
 
   it("shows a budget stop in the transcript and continues with a bigger budget", async () => {
     const { api } = fakeApi(
@@ -1453,7 +1449,7 @@ describe("a thread's page", () => {
     });
   });
 
-  it("offers Continue for a failed Amp thread and warns that archiving reaches Amp", async () => {
+  it("offers no Continue for a stopped Amp thread named amp-orbs, and warns that archiving reaches Amp", async () => {
     const { api } = fakeApi(
       view({
         harness: "amp",
@@ -1467,9 +1463,7 @@ describe("a thread's page", () => {
     threadPage(api);
     fireEvent.click(await screen.findByRole("button", { name: "Archive" }));
     expect(screen.getByText(/It is archived on Amp too/)).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Continue" }).textContent,
-    ).toContain("Continue");
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
   });
 
   it("reads an agent-hosted thread again when an entry is appended, and when the page is focused again", async () => {

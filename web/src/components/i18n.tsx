@@ -2047,10 +2047,6 @@ const translations = {
     codingReasonCapacity:
       "There was no room for its workspace. It tries again on its own.",
     codingReasonWorkspace: "Its workspace failed.",
-    codingReasonProviderQuota:
-      "The provider’s usage quota is exhausted. When it resets or credits are available, continue this thread to keep its work and history.",
-    codingReasonRateLimit:
-      "The provider is rate limiting requests. Continue this thread when the limit clears.",
     codingReasonOther: "It stopped ({reason}).",
     codingReasonLoginRequired: "{harness} needs you to connect your account.",
     codingReasonHarnessBusy:
@@ -4265,10 +4261,6 @@ const translations = {
     codingReasonCapacity:
       "No había sitio para su espacio de trabajo. Lo vuelve a intentar solo.",
     codingReasonWorkspace: "Su espacio de trabajo falló.",
-    codingReasonProviderQuota:
-      "Se agotó la cuota del proveedor. Cuando se restablezca o haya créditos, continúa este hilo para conservar su trabajo e historial.",
-    codingReasonRateLimit:
-      "El proveedor está limitando las solicitudes. Continúa este hilo cuando se levante el límite.",
     codingReasonOther: "Se detuvo ({reason}).",
     codingReasonLoginRequired: "{harness} necesita que conectes tu cuenta.",
     codingReasonHarnessBusy:

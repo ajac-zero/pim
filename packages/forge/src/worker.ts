@@ -1,7 +1,6 @@
 // The Forge worker: steps threads one at a time under their lease, for all three execution families.
 // Family A and B (sandbox pi and vendor CLIs) run a turn per inbox item; family C (Amp) is a remote thread Forge adopts, polls and mirrors, and never restarts.
 import { randomUUID } from "node:crypto";
-import { codingFailureReason } from "@pim/shared/coding-failure";
 import { OrbAuthError, OrbLostError, OrbUnreachableError, OrbUnsupportedError, OrbError, type OrbClient, type OrbMessage } from "@pim/coding/orb/types";
 import { ampAttachments, replaceAmpAttachments } from "@pim/coding/orb/amp-attachments";
 import { createHash } from "node:crypto";
@@ -613,15 +612,14 @@ export class ForgeWorker {
 	}
 
 	/**
-	 * What a CLI that starts a session anew is told, when its earlier session went with its sandbox (a thread's sandbox is given back when it has been idle): the original task and recent user and assistant messages, including instructions sent after the task.
+	 * What a CLI that starts a session anew is told, when its earlier session went with its sandbox (a thread's sandbox is given back when it has been idle): the task it was given and what it last said, as v1 told a lost session.
 	 * The first turn of a thread, and a harness that holds its own state (pi), get the prompt as it is.
 	 */
 	private async recap(t: ThreadRow, prompt: string): Promise<string> {
 		if (capabilitiesOf(t.harness).family !== "sandbox-cli") return prompt;
-		const messages = (await this.d.store.db.query<Row>("select role, data ->> 'text' as text from pim_forge.forge_events where thread_id = $1 and kind = 'message' and role in ('user', 'assistant') and coalesce(data ->> 'text', '') <> '' order by seq desc limit 20", [t.threadId])).rows.reverse();
-		if (messages.length <= 1) return prompt;
-		const history = messages.map((m) => `${m.role}: ${String(m.text).slice(0, 4000)}`).join("\n\n");
-		return [prompt, "Your earlier session was lost with the workspace, so this is a new one in the same coding thread; the repository holds your work as it was last saved.", "The task you were given:", t.task, "Recent conversation (oldest first):", history].join("\n\n");
+		const said = (await this.d.store.db.query<Row>("select data ->> 'text' as text from pim_forge.forge_events where thread_id = $1 and kind = 'message' and role = 'assistant' and coalesce(data ->> 'text', '') <> '' order by seq desc limit 1", [t.threadId])).rows[0]?.text as string | undefined;
+		if (!said) return prompt;
+		return [prompt, "Your earlier session was lost with the workspace, so this is a new one; the repository holds your work as it was last saved.", "The task you were given:", t.task, "What you last said:", said.length > 2000 ? `${said.slice(0, 1200)}\n…\n${said.slice(-700)}` : said].join("\n\n");
 	}
 
 	/** Commits what a turn left as a checkpoint, bundles it for the next sandbox, and pushes the thread's branch. None of it can fail the turn. */
@@ -730,7 +728,7 @@ export class ForgeWorker {
 				return;
 			}
 			await store.appendEvent(q, t.threadId, { kind: "thread.turn_ended", data: { operationId: root, outcome: r.outcome } });
-			await store.setState(q, t.threadId, "failed", r.outcome === "budget" ? "budget" : codingFailureReason(r.detail), r.detail ?? null);
+			await store.setState(q, t.threadId, "failed", r.outcome === "budget" ? "budget" : "error", r.detail ?? null);
 			await wake("failed", r.outcome === "budget" ? "budget" : (r.detail ?? "error"));
 		}
 	}

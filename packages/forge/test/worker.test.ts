@@ -593,32 +593,6 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		expect(await s.scheduler.slots("default")).toContain(threadId);
 	});
 
-	it("continues a failed CLI after idle cleanup with its branch, saved work and operator context", async () => {
-		const port = new ScriptedPort([
-			{ outcome: "completed", text: "Initial work", sessionId: "saved-session" },
-			async (turn) => ({ ...(await editing("before-quota.txt")(turn)), outcome: "failed", detail: "Codex quota exhausted" }),
-			{ outcome: "completed", text: "Resumed" },
-		]);
-		const w = s.worker({ turns: { codex: port }, prepareWorkspace: prepare });
-		const { threadId } = await s.forge.start(ada, startReq(`quota-reap-${++n}`, { harness: "codex" }));
-		await w.step(threadId);
-		await s.forge.steer(ada, threadId, "Keep the legacy API compatible", `quota-instruction-${n}`);
-		await w.step(threadId);
-		const failed = (await s.store.get(threadId))!;
-		expect(failed.state).toBe("failed");
-		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
-		await s.forge.continueThread(ada, threadId, `quota-continue-${n}`);
-		await w.step(threadId);
-		const resumed = (await s.store.get(threadId))!;
-		expect(resumed).toMatchObject({ state: "idle", branch: failed.branch });
-		expect(await s.sandboxes.exec(resumed.workspaceRef, ["cat", "before-quota.txt"])).toMatchObject({ code: 0, stdout: "before-quota.txt\n" });
-		expect(port.calls[2]).toMatchObject({ resume: false, sessionId: null });
-		expect(port.calls[2]!.prompt).toContain("Keep the legacy API compatible");
-		expect(port.calls[2]!.prompt).toContain("Fix the login bug");
-		expect(port.calls[2]!.prompt).toContain("Initial work");
-	});
-
 	it("a CLI turn that stalls is continued once by itself, resuming its session", async () => {
 		const stalled = { outcome: "failed" as const, detail: "The turn made no progress for 10 minutes, so it was stopped", sessionId: "s-stall" };
 		const port = new ScriptedPort([stalled, stalled]);

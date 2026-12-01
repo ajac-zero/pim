@@ -15,17 +15,15 @@ describe("codex and mistral-vibe turns", () => {
 	let s: Awaited<ReturnType<typeof stack>>;
 	let agent: Seeded;
 	let vault: ForgeVault;
-	let codexFailure: string | null = null;
 	const argv: Record<string, string[][]> = { codex: [], vibe: [] };
 	const env: Record<string, Record<string, string>[]> = { vibe: [] };
 
 	beforeAll(async () => {
 		s = await stack();
 		await s.grantAll("ada");
-		const backing = new FakeWorkspaceProvider({ maxConcurrent: 20 });
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 5 });
 		backing.register("codex", async (ctx) => {
 			argv.codex!.push(ctx.argv);
-			if (codexFailure) return { stdout: [JSON.stringify({ type: "thread.started", thread_id: CODEX_SESSION }), JSON.stringify({ type: "turn.failed", error: { message: codexFailure } })].join("\n") + "\n", code: 1 };
 			return { stdout: codexFixture("turn"), code: 0 };
 		});
 		// Vibe runs through `sh -c <script> vibe <dir> …`: the script's effect is the run's export.json in its output directory.
@@ -44,7 +42,7 @@ describe("codex and mistral-vibe turns", () => {
 	});
 	afterAll(async () => s.close());
 
-	const run = (cli: typeof codex | typeof mistralVibe) => s.worker({ retryDelayMs: 0, compute: agent, turns: { [cli.id]: new CliTurnPort({ cli, compute: agent, store: s.store, scheduler: s.scheduler, vault }) } });
+	const run = (cli: typeof codex | typeof mistralVibe) => s.worker({ compute: agent, turns: { [cli.id]: new CliTurnPort({ cli, compute: agent, store: s.store, scheduler: s.scheduler, vault }) } });
 
 	it("codex: signs in from the vault, resumes its session, and reports tokens with no dollars", async () => {
 		const { threadId } = await s.forge.start(ada, startReq("codex-1", { harness: "codex" }));
@@ -68,39 +66,6 @@ describe("codex and mistral-vibe turns", () => {
 		await w.step(threadId);
 		expect(argv.codex!.at(-1)).toContain("resume");
 		expect((await s.forge.transcript(ada, threadId)).events.some((e) => e.role === "assistant")).toBe(true);
-	});
-
-	it.each((["steer", "continue"] as const).flatMap((action) => [
-		{ action, reason: "provider_quota", error: "You've hit your usage limit. Your quota resets tomorrow." },
-		{ action, reason: "rate_limit", error: "HTTP 429: too many requests" },
-		{ action, reason: "error", error: "Provider unavailable: HTTP 503" },
-	]))("Codex $reason failure: $action keeps the workspace, branch, history and vendor session", async ({ action, reason, error }) => {
-		const { threadId } = await s.forge.start(ada, startReq(`codex-retry-${reason}-${action}`, { harness: "codex" }));
-		const w = run(codex);
-		codexFailure = error;
-		try {
-			await w.step(threadId);
-		} finally {
-			codexFailure = null;
-		}
-		const failed = (await s.store.get(threadId))!;
-		expect(failed).toMatchObject({ state: "failed", stateReason: reason });
-		expect(failed.stateDetail).toContain(error);
-		const ws = await agent.workspace(failed.workspaceRef);
-		await ws.writeFile("/workspace/repo/unfinished.txt", new TextEncoder().encode("keep this work"));
-		const before = (await s.forge.transcript(ada, threadId)).events;
-		const operationId = `codex-manual-retry-${reason}-${action}`;
-		const retry = () => action === "steer"
-			? s.forge.steer(ada, threadId, "Continue where you left off.", operationId)
-			: s.forge.continueThread(ada, threadId, operationId);
-		expect(await retry()).toEqual({ queued: true });
-		expect(await retry()).toEqual({ queued: false });
-		await w.step(threadId);
-		const resumed = (await s.store.get(threadId))!;
-		expect(resumed).toMatchObject({ state: "idle", workspaceRef: failed.workspaceRef, branch: failed.branch });
-		expect(new TextDecoder().decode(await ws.readFile("/workspace/repo/unfinished.txt"))).toBe("keep this work");
-		expect(argv.codex!.at(-1)).toEqual(expect.arrayContaining(["resume", CODEX_SESSION]));
-		expect((await s.forge.transcript(ada, threadId)).events.slice(0, before.length)).toEqual(before);
 	});
 
 	it("mistral-vibe: runs on the person's API key, which never reaches the transcript, and charges the run's cost from export.json", async () => {

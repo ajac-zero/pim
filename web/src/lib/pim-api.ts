@@ -657,6 +657,7 @@ export type ArtifactBackend = {
 
 /** An app, as its latest version. */
 export type Artifact = {
+  computerApp?: { appId: string; documentPath: string; link: string };
   id: string;
   title: string;
   kind: ArtifactKind;

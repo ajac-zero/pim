@@ -14,6 +14,7 @@ import {
   ArtifactPreview,
   ArtifactPrint,
 } from "~/components/artifact";
+import { ComputerAppView } from "~/components/computer-app";
 import { useI18n } from "~/components/i18n";
 import {
   ArrowLeft,
@@ -238,6 +239,13 @@ export function ArtifactView({
     );
   }
   if (!artifact || version === undefined) return null;
+  if (artifact.computerApp)
+    return (
+      <ComputerAppView
+        appId={artifact.computerApp.appId}
+        document={artifact.computerApp.documentPath}
+      />
+    );
   const current = artifact.history.find((entry) => entry.version === version);
   if (!current && !live) {
     if (askedFor !== wanted) return null;

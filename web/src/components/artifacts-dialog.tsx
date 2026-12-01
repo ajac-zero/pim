@@ -217,6 +217,17 @@ export function ArtifactsDialog({
   const notesOn = useNotesOn();
   const { data } = useQuery(artifactsQuery());
   const { data: shared } = useQuery(sharedArtifactsQuery());
+  const { data: computerApps } = useQuery({
+    queryKey: ["computer-apps"],
+    enabled: open,
+    queryFn: async () => {
+      const response = await fetch("/api/computer-apps");
+      if (!response.ok) throw new Error("Computer apps unavailable");
+      return response.json() as Promise<
+        { id: string; title: string; root: string }[]
+      >;
+    },
+  });
   const close = () => onOpenChange(false);
   const createNote = useMutation({
     mutationFn: () => pim.createNote(t("untitledNote")),
@@ -306,9 +317,30 @@ export function ArtifactsDialog({
           <Dialog.Title className="mb-6 pr-8 font-semibold text-xl">
             {t("artifacts")}
           </Dialog.Title>
-          {apps?.length === 0 && !(notesOn || shared?.length) && (
-            <p className="text-muted-foreground text-sm">{t("noArtifacts")}</p>
+          {!!computerApps?.length && (
+            <ul aria-label="Computer apps" className={GRID}>
+              {computerApps.map((app) => (
+                <li key={app.id} className="contents">
+                  <Link
+                    to="/computer-apps/$appId"
+                    params={{ appId: app.id }}
+                    search={{ document: undefined }}
+                    onClick={close}
+                    className={CARD_CLASS}
+                  >
+                    <ArtifactIcon kind="html" className="size-8" />
+                    <CardText title={app.title} meta={app.root} />
+                  </Link>
+                </li>
+              ))}
+            </ul>
           )}
+          {apps?.length === 0 &&
+            !(notesOn || shared?.length || computerApps?.length) && (
+              <p className="text-muted-foreground text-sm">
+                {t("noArtifacts")}
+              </p>
+            )}
           {!!apps?.length && (
             <ul aria-label={t("artifacts")} className={GRID}>
               {apps.map(card)}

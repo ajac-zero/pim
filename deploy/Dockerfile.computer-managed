@@ -1,5 +1,5 @@
 # The hardened SDK is source-first and needs no npm dependencies at runtime.
-FROM node:26-bookworm-slim AS unkernel
+FROM node:26-trixie-slim AS unkernel
 RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates erofs-utils && rm -rf /var/lib/apt/lists/*
 RUN git clone https://github.com/ajac-zero/unkernel.git /opt/unkernel \
     && cd /opt/unkernel \

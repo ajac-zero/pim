@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { createHmac } from "node:crypto";
 import { computerAppId } from "../src/hosted-run.ts";
 import { type Server, request as httpRequest } from "node:http";
@@ -12,7 +13,7 @@ import { App } from "../src/app.ts";
 import { connect } from "../src/db.ts";
 import { createGate } from "../src/gate.ts";
 import { MemoryObjectStore } from "../src/objects.ts";
-import { attachSockets } from "../src/sockets.ts";
+import { BROWSER_SELECTION_EXPRESSION, attachSockets } from "../src/sockets.ts";
 import { bootstrap, freshDatabase, member } from "./support/fixture.ts";
 
 let app: App;
@@ -285,6 +286,7 @@ describe("the desktop and the browser, relayed", () => {
 		const u = await mk(legacy ? "rl-browser-old" : "rl-browser");
 		const { c } = await pairAndConnect(u);
 		const sent: any[] = [];
+		let selectedText = "remote selection";
 		c.handlers.set("browser_connect", () => ({ channel: 77 }));
 		c.handlers.set("browser_disconnect", () => ({}));
 		c.handlers.set("browser_control", (args: any) => { if (legacy) throw new Error("This computer doesn't know the call browser_control. Update pim-computer."); return { userControlled: args.mode === "user" }; });
@@ -300,7 +302,8 @@ describe("the desktop and the browser, relayed", () => {
 				answer({});
 				c.ws.send(JSON.stringify({ type: "cdp", channel: 77, data: JSON.stringify({ sessionId: "S1", method: "Page.screencastFrame", params: { data: "JPEGDATA", sessionId: 5, metadata: { deviceWidth: 800, deviceHeight: 600 } } }) }));
 				c.ws.send(JSON.stringify({ type: "cdp", channel: 77, data: JSON.stringify({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: { url: "https://example.com/" } } }) }));
-			} else if (cdp.method === "Page.getNavigationHistory") answer({ currentIndex: 1, entries: [{ id: 7 }, { id: 8 }] });
+			} else if (cdp.method === "Runtime.evaluate") answer({ result: { value: selectedText } });
+			else if (cdp.method === "Page.getNavigationHistory") answer({ currentIndex: 1, entries: [{ id: 7 }, { id: 8 }] });
 			else answer({});
 		});
 		const viewer = await wsOpen("/api/browser/live?session=chat1", { cookie: u.cookie });
@@ -310,14 +313,26 @@ describe("the desktop and the browser, relayed", () => {
 		expect(got).toEqual([{ type: "frame", data: "JPEGDATA", width: 800, height: 600 }, { type: "page", url: "https://example.com/", title: "" }, { type: "control", userControlled: false }]);
 		expect(c.calls.find((x) => x.op === "browser_connect")!.args).toEqual({ thread: "chat1" });
 		await until(() => sent.some((s) => s.method === "Page.screencastFrameAck" && s.params.sessionId === 5));
+		viewer.send(JSON.stringify({ type: "copy" }));
 		viewer.send(JSON.stringify({ type: "control", mode: "user" }));
 		await until(() => got.some((message) => message.type === "control" && message.userControlled));
 		expect(c.calls.find((x) => x.op === "browser_control")!.args).toEqual({ thread: "chat1", channel: 77, mode: "user" });
+		expect(sent.some((s) => s.method === "Runtime.evaluate")).toBe(false);
+		viewer.send(JSON.stringify({ type: "copy" }));
+		await until(() => got.some((message) => message.type === "clipboard"));
+		expect(got.find((message) => message.type === "clipboard")).toEqual({ type: "clipboard", text: "remote selection" });
+		expect(sent.find((s) => s.method === "Runtime.evaluate")).toMatchObject({ sessionId: "S1", params: { expression: BROWSER_SELECTION_EXPRESSION, returnByValue: true } });
+		selectedText = "";
+		viewer.send(JSON.stringify({ type: "copy" }));
+		await until(() => got.filter((message) => message.type === "clipboard").length === 2);
+		expect(got.filter((message) => message.type === "clipboard").at(-1)).toEqual({ type: "clipboard", text: "" });
+		viewer.send(JSON.stringify({ type: "key", event: "keyDown", key: "a", modifiers: 4 }));
+		await until(() => sent.some((s) => s.params?.commands?.includes("selectAll")));
 		const computer = await app.relay.acquire(u.principal.ownerId, "browser");
 		await expect(computer.call("browser_assert_control", { thread: "chat1" })).rejects.toThrow(/browser_user_controlled/);
 		viewer.send(JSON.stringify({ type: "mouse", event: "mousePressed", x: 10, y: 20, button: "left", clickCount: 1 }));
 		await until(() => sent.some((s) => s.method === "Input.dispatchMouseEvent"));
-		expect(sent.find((s) => s.method === "Input.dispatchMouseEvent")).toMatchObject({ sessionId: "S1", params: { type: "mousePressed", x: 10, y: 20, button: "left", clickCount: 1 } });
+		expect(sent.find((s) => s.method === "Input.dispatchMouseEvent")).toMatchObject({ sessionId: "S1", params: { type: "mousePressed", x: 10, y: 20, button: "left", buttons: 1, clickCount: 1 } });
 		viewer.send(JSON.stringify({ type: "key", event: "keyDown", key: "a", code: "KeyA", text: "a", keyCode: 65 }));
 		await until(() => sent.some((s) => s.method === "Input.dispatchKeyEvent"));
 		// What the browser screen sends besides the pointer and keys: typed text, an address, and back, forward and reload.
@@ -605,4 +620,24 @@ describe("apps with a backend, through the computer", () => {
 		await app.identity.setStatus(admin.principal, u.account.ownerId, "suspended");
 		await expect(wsOpen(`${path}socket`)).rejects.toMatchObject({ status: 403 });
 	});
+});
+
+describe("remote browser selection expression", () => {
+  const selection = (document: object) => runInNewContext(BROWSER_SELECTION_EXPRESSION, { document });
+  it("reads page selection and empty selections", () => {
+    expect(selection({ activeElement: null, defaultView: { getSelection: () => "page text" } })).toBe("page text");
+    expect(selection({ activeElement: null, defaultView: { getSelection: () => null } })).toBe("");
+  });
+  it.each(["INPUT", "TEXTAREA"])("reads the focused %s range instead of page selection", (tagName) => {
+    expect(selection({ activeElement: { tagName, value: "hello world", selectionStart: 1, selectionEnd: 5 } })).toBe("ello");
+    expect(selection({ activeElement: { tagName, value: "hello", selectionStart: 2, selectionEnd: 2 } })).toBe("");
+  });
+  it("follows focused same-origin frames and shadow roots", () => {
+    const field = { tagName: "TEXTAREA", value: "nested", selectionStart: 0, selectionEnd: 6 };
+    expect(selection({ activeElement: { contentDocument: { activeElement: { shadowRoot: { activeElement: field } } } } })).toBe("nested");
+  });
+  it("tolerates inaccessible frames", () => {
+    const frame = { get contentDocument() { throw new Error("cross origin"); } };
+    expect(selection({ activeElement: frame, defaultView: { getSelection: () => "" } })).toBe("");
+  });
 });

@@ -806,6 +806,25 @@ export class Relay {
 		return (await this.acquire(p.ownerId, capability)).call<T>(op, args, timeoutMs);
 	}
 
+	/** Scoped computer-source operations; authorization of the root belongs to the caller. */
+	async staticRead(ownerId: string, root: string, path: string): Promise<{ data: string; revision: string; size: number }> {
+		const result = await (await this.acquire(ownerId, "static app files")).call<{ data: string; sha256: string; size: number }>("static_read", { root, path });
+		return { data: result.data, revision: result.sha256, size: result.size };
+	}
+
+	async staticList(ownerId: string, root: string, path: string): Promise<{ entries: { path: string; name: string; type: "file" | "directory" }[] }> {
+		return (await this.acquire(ownerId, "static app files")).call("static_list", { root, path });
+	}
+
+	async staticIdentity(ownerId: string, root: string): Promise<{ identity: string }> {
+		return (await this.acquire(ownerId, "static app identity")).call("static_identity", { root });
+	}
+
+	async staticWrite(ownerId: string, root: string, path: string, text: string, expectedRevision: string): Promise<{ revision: string }> {
+		const result = await (await this.acquire(ownerId, "static app files")).call<{ sha256: string }>("static_write", { root, path, text, expectedHash: expectedRevision });
+		return { revision: result.sha256 };
+	}
+
 	// ---- apps with a backend ----
 
 	/** The key a backend checks `x-pim-signature` against: made from the Relay's key, one per app. */

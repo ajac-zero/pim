@@ -116,3 +116,60 @@ input.on('data', chunk => {
 	await host.stop();
 	expect(await host.running()).toBe(false);
 });
+
+it("serializes competing conditional writers, including aliases, without clobbering", async () => {
+	await fs.writeFile(path.join(root, "shared.md"), "original");
+	await fs.symlink(path.join(root, "shared.md"), path.join(root, "alias.md"));
+	const { sha256 } = await handle(machine, "stat", { path: "/workspace/shared.md" }) as { sha256: string };
+	const results = await Promise.allSettled([
+		write("/workspace/shared.md", "first", { expectedHash: sha256 }),
+		write("/workspace/alias.md", "second", { expectedHash: sha256 }),
+	]);
+	expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+	expect(results.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "conflict" } });
+	expect(["first", "second"]).toContain(await fs.readFile(path.join(root, "shared.md"), "utf8"));
+});
+
+it("reads scoped static assets on managed computers and refuses traversal and links", async () => {
+	await fs.mkdir(path.join(root, "app", "assets"), { recursive: true });
+	await fs.writeFile(path.join(root, "app", "index.html"), '<script type="module" src="assets/main.js"></script>');
+	await fs.writeFile(path.join(root, "app", "assets", "main.js"), "export default 1;");
+	await fs.writeFile(path.join(root, "secret"), "private");
+	const scoped = (op: string, args = {}) => handle({ ...machine, backend: "unkernel" }, op, { root: "/workspace/app", path: "", ...args });
+	expect(await scoped("static_list")).toMatchObject({ entries: [{ name: "assets", type: "directory" }, { name: "index.html", type: "file" }] });
+	expect(await scoped("static_read", { path: "assets/main.js" })).toMatchObject({ data: Buffer.from("export default 1;").toString("base64") });
+	for (const path of ["../secret", "/workspace/secret", "assets/../../secret", "assets\\..\\secret", "assets/./main.js"]) await expect(scoped("static_read", { path })).rejects.toMatchObject({ code: "EACCES" });
+	const before = await scoped("static_identity");
+	await fs.writeFile(path.join(root, "app", "assets", "main.js"), "changed");
+	expect(await scoped("static_identity")).not.toEqual(before);
+	await fs.symlink(path.join(root, "secret"), path.join(root, "app", "link"));
+	await expect(scoped("static_read", { path: "link" })).rejects.toMatchObject({ code: "EACCES" });
+	await expect(scoped("static_identity")).rejects.toMatchObject({ code: "EACCES" });
+	await fs.symlink(path.join(root, "app"), path.join(root, "linked-app"));
+	await expect(scoped("static_read", { root: "/workspace/linked-app", path: "index.html" })).rejects.toMatchObject({ code: "EACCES" });
+});
+
+it("requires conditional revisions for scoped writes and returns a reusable revision", async () => {
+	await fs.mkdir(path.join(root, "docs"));
+	const args = { root: "/workspace/docs", path: "new.md", text: "one", expectedHash: "absent" };
+	const result = await handle(machine, "static_write", args) as { sha256: string };
+	await expect(handle(machine, "static_write", { ...args, text: "lost" })).rejects.toMatchObject({ code: "conflict" });
+	await expect(handle(machine, "static_write", { ...args, expectedHash: undefined })).rejects.toMatchObject({ code: "EINVAL" });
+	await handle(machine, "static_write", { ...args, text: "two", expectedHash: result.sha256 });
+	expect(await fs.readFile(path.join(root, "docs", "new.md"), "utf8")).toBe("two");
+});
+
+it("materializes binary migration files in newly created scoped folders without following links", async () => {
+	await handle(machine, "static_mkdir", { root: "/workspace", path: "notes/id/assets" });
+	const data = Buffer.from([0, 255, 17, 128]);
+	const result = await handle(machine, "static_write", { root: "/workspace/notes", path: "id/assets/image", data: data.toString("base64"), expectedRevision: "absent" }) as { revision: string };
+	expect(await handle(machine, "static_read", { root: "/workspace/notes", path: "id/assets/image" })).toMatchObject({ data: data.toString("base64"), revision: result.revision });
+	await fs.symlink(os.tmpdir(), path.join(root, "notes", "escape"));
+	await expect(handle(machine, "static_mkdir", { root: "/workspace/notes", path: "escape/created" })).rejects.toMatchObject({ code: "EACCES" });
+});
+
+it("rejects files too large for the authenticated transport with a useful error", async () => {
+	await fs.writeFile(path.join(root, "large.js"), Buffer.alloc(524_289));
+	await expect(handle(machine, "static_read", { root: "/workspace", path: "large.js" })).rejects.toMatchObject({ code: "EFBIG", message: expect.stringContaining("512 KiB") });
+	await expect(handle(machine, "static_write", { root: "/workspace", path: "new", text: "x".repeat(524_289), expectedRevision: "absent" })).rejects.toMatchObject({ code: "EFBIG" });
+});

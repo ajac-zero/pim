@@ -926,11 +926,13 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 			}
 			case "static_identity": {
 				const hash = createHash("sha256");
-				let count = 0, bytes = 0;
+				const files: Record<string, string> = Object.create(null);
+				let count = 0, bytes = 0, pathBytes = 0;
 				const visit = async (child: string): Promise<void> => {
 					const { file } = await scopedLocal(machine, args.root, child);
 					const stat = await fs.lstat(file);
-					if (++count > 4096) throw new CallError("App folders are limited to 4096 entries", "EFBIG");
+					pathBytes += Buffer.byteLength(child);
+					if (++count > 4096 || pathBytes > 131_072) throw new CallError("App folder identity exceeds the entry or path limit", "EFBIG");
 					if (stat.isDirectory()) {
 						hash.update(JSON.stringify([child, "directory"]));
 						for (const name of (await fs.readdir(file)).sort()) await visit([child, name].filter(Boolean).join("/"));
@@ -938,11 +940,12 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 						const data = await staticRead(machine, args.root, child, 4_194_304);
 						bytes += data.size;
 						if (bytes > 33_554_432) throw new CallError("App folders are limited to 32 MiB", "EFBIG");
+						files[child] = data.sha256;
 						hash.update(JSON.stringify([child, "file", data.sha256]));
 					}
 				};
 				await visit("");
-				return { identity: hash.digest("hex") };
+				return { identity: hash.digest("hex"), files };
 			}
 			case "static_mkdir": {
 				const { file } = await scopedLocal(machine, args.root, args.path);

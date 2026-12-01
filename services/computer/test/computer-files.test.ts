@@ -173,3 +173,14 @@ it("rejects files too large for the authenticated transport with a useful error"
 	await expect(handle(machine, "static_read", { root: "/workspace", path: "large.js" })).rejects.toMatchObject({ code: "EFBIG", message: expect.stringContaining("512 KiB") });
 	await expect(handle(machine, "static_write", { root: "/workspace", path: "new", text: "x".repeat(524_289), expectedRevision: "absent" })).rejects.toMatchObject({ code: "EFBIG" });
 });
+
+it("pins every asset revision in the content identity for validation after a raced read", async () => {
+	await fs.mkdir(path.join(root, "app"));
+	await fs.writeFile(path.join(root, "app", "index.html"), "original");
+	const before = await handle(machine, "static_identity", { root: "/workspace/app" }) as { identity: string; files: Record<string, string> };
+	const original = await handle(machine, "static_read", { root: "/workspace/app", path: "index.html" }) as { revision: string };
+	expect(before.files["index.html"]).toBe(original.revision);
+	await fs.writeFile(path.join(root, "app", "index.html"), "changed after identity");
+	const raced = await handle(machine, "static_read", { root: "/workspace/app", path: "index.html" }) as { revision: string };
+	expect(before.files["index.html"]).not.toBe(raced.revision);
+});

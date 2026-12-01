@@ -7,7 +7,7 @@ export const BUILTIN_SKILLS: readonly BuiltinSkill[] = [
 		description: "Build and open static multi-file apps on the computer with the shell and Pim CLI, request scoped document access, and reuse durable app links.",
 		instructions: `# Computer apps
 
-Build an ordinary static React or JavaScript SPA into HTML, JS, CSS and assets in a folder on the person's computer, for example /workspace/apps/planner/dist. Use the ordinary shell to install dependencies and build. No app-specific server, deployment or backend is needed. Existing deployed backend apps remain supported through their existing tools.
+Build an ordinary static React or JavaScript SPA into HTML, JS, CSS and assets in a folder on the person's computer, for example /workspace/apps/planner/dist. Use the ordinary shell to install dependencies and build. No app-specific server, deployment or backend is needed. Each transported asset or document is limited to 512 KiB; split larger bundles into relative modules. Existing deployed backend apps remain supported through their existing tools.
 
 Use one Pim command per shell invocation:
 - pim app open /workspace/apps/planner/dist

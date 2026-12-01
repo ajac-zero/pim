@@ -29,6 +29,7 @@ import {
   Settings,
   Shapes,
   Sun,
+  Terminal,
   Users,
 } from "~/components/icons";
 import { Shortcut } from "~/components/shortcut";
@@ -77,6 +78,7 @@ export function CommandPalette({
   const { data: computer } = useQuery(computerQuery());
   const hasDesktop =
     !!computer && (computer.managed || !!computer.computer?.screen);
+  const hasTerminal = computer?.state === "online";
   const newChat = useNewChat();
   const awaitingApproval = useAwaitingApproval();
   const { preference, setPreference, themes, colorTheme, setColorTheme } =
@@ -146,6 +148,7 @@ export function CommandPalette({
       | "apps"
       | "artifacts"
       | "computer"
+      | "terminal"
       | "agents",
     agent?: string,
   ) =>
@@ -225,6 +228,14 @@ export function CommandPalette({
                   >
                     <Monitor /> {t("computer")}
                     <Shortcut keys="⇧D" />
+                  </Command.Item>
+                )}
+                {hasTerminal && (
+                  <Command.Item
+                    className={ITEM}
+                    onSelect={openDialog("terminal")}
+                  >
+                    <Terminal /> {t("terminal")}
                   </Command.Item>
                 )}
                 <Command.Item

@@ -45,6 +45,7 @@ import {
   ShieldCheck,
   Sparkles,
   SquarePen,
+  Terminal,
   Trash2,
   Users,
   X,
@@ -155,6 +156,7 @@ export function useNavigationState() {
   return {
     account,
     profile,
+    hasTerminal: computer?.state === "online",
     // The Computer dialog shows its desktop: the one this Pim keeps for you, or yours when it streams it.
     hasDesktop: !!computer && (computer.managed || !!computer.computer?.screen),
     // Alone on this Pim, there is nobody to share with or discover.
@@ -214,6 +216,7 @@ export function AppSidebar({
     account,
     profile,
     hasDesktop,
+    hasTerminal,
     withOthers,
     triggers,
     awaitingApproval,
@@ -285,6 +288,13 @@ export function AppSidebar({
               dialog="computer"
               icon={<Monitor className="size-4.5" />}
               label={t("computer")}
+            />
+          )}
+          {hasTerminal && (
+            <RailDialogLink
+              dialog="terminal"
+              icon={<Terminal className="size-4.5" />}
+              label={t("terminal")}
             />
           )}
           {withOthers && (
@@ -612,6 +622,7 @@ function RailDialogLink({
     | "apps"
     | "artifacts"
     | "computer"
+    | "terminal"
     | "agents";
   icon: ReactNode;
   label: string;

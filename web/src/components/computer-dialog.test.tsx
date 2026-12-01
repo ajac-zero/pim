@@ -39,12 +39,12 @@ const online = {
 };
 
 /** A Pim whose computer is online with these displays; the posts it gets are returned. */
-function pim(displays: ComputerDisplays | "none") {
+function pim(displays: ComputerDisplays | "none", status = online) {
   const posts: unknown[] = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string, init?: RequestInit) => {
-      if (input === "/api/computer") return Response.json(online);
+      if (input === "/api/computer") return Response.json(status);
       if (input === "/api/computer/displays")
         return displays === "none"
           ? Response.json({ error: "no displayd" }, { status: 500 })
@@ -147,4 +147,11 @@ it("offers Terminal alongside Computer and lets the person return to Computer", 
   expect(await screen.findByText("Interactive guest PTY")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Computer" }));
   expect(screen.queryByText("Interactive guest PTY")).toBeNull();
+});
+
+it("opens a headless managed computer directly in Terminal", async () => {
+  pim("none", { ...online, computer: { screen: false, desktop: false } });
+  mount(<ComputerDialog open initialTerminal onOpenChange={() => {}} />);
+  expect(await screen.findByText("Interactive guest PTY")).toBeTruthy();
+  expect(screen.queryByRole("navigation", { name: "Displays" })).toBeNull();
 });

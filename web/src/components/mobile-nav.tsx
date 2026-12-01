@@ -23,6 +23,7 @@ import {
   Settings,
   Shapes,
   SquarePen,
+  Terminal,
   Users,
   Zap,
 } from "~/components/icons";
@@ -200,6 +201,7 @@ function MoreSheet({
   account,
   profile,
   hasDesktop,
+  hasTerminal,
   withOthers,
   triggers,
   guestRequests,
@@ -237,6 +239,7 @@ function MoreSheet({
       | "apps"
       | "artifacts"
       | "computer"
+      | "terminal"
       | "agents",
     icon: ReactNode,
     label: string,
@@ -326,6 +329,12 @@ function MoreSheet({
             "computer",
             <Monitor className={ROW_ICON_CLASS} />,
             t("computer"),
+          )}
+        {hasTerminal &&
+          dialogRow(
+            "terminal",
+            <Terminal className={ROW_ICON_CLASS} />,
+            t("terminal"),
           )}
         {withOthers &&
           dialogRow(

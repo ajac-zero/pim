@@ -50,10 +50,12 @@ import { cn } from "~/lib/utils";
 export function ComputerDialog({
   open,
   chat,
+  initialTerminal = false,
   onOpenChange,
 }: {
   open: boolean;
   chat?: string | undefined;
+  initialTerminal?: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
   const { t } = useI18n();
@@ -84,7 +86,10 @@ export function ComputerDialog({
       queryClient.invalidateQueries({ queryKey: ["computer", "displays"] }),
     onError: (error) => toast.error(error.message),
   });
-  const [terminal, setTerminal] = useState(false);
+  const [terminal, setTerminal] = useState(initialTerminal);
+  useEffect(() => {
+    if (open) setTerminal(initialTerminal);
+  }, [open, initialTerminal]);
   const [latency, setLatency] = useState<ScreenLatency | null>(null);
 
   return (
@@ -104,7 +109,7 @@ export function ComputerDialog({
             <Dialog.Title className="min-w-0 flex-1 truncate font-medium text-[15px]">
               {t(terminal ? "terminal" : "computer")}
             </Dialog.Title>
-            {status?.managed && status.state === "online" && (
+            {status?.state === "online" && (
               <Button
                 variant="ghost"
                 size="sm"

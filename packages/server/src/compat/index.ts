@@ -7,7 +7,7 @@ import { NotFoundError } from "@pim/app/errors";
 import type { Reply, Route } from "@pim/app/http";
 import { CapabilityUnavailableError } from "@pim/contracts/authz";
 import { fileRoutes } from "./chat-files.ts";
-import { adminCompatRoutes } from "./admin.ts";
+import { adminCompatRoutesFor } from "./admin.ts";
 import { bootRoutes } from "./boot.ts";
 import { modelRoutes } from "./model.ts";
 import { computerRoutes } from "./computer.ts";
@@ -51,24 +51,26 @@ function filesOverBoth(computer: Route[], objects: Route[]): Route[] {
 	});
 }
 
-export const webCompatRoutes: Route[] = [
+export const webCompatRoutesFor = (env: Record<string, string | undefined>): Route[] => [
 	// Circles, visits and a guest's bot first: they replace the application's own answers to the same paths, which the web app does not read.
 	...guestRoutes(),
-	...notificationRoutes(process.env),
+	...notificationRoutes(env),
 	// Connectors come first: their approve and deny add "always approve" to the plain decision the boot routes make.
 	...connectorScreens(),
 	...connectorRoutes(),
 	...bootRoutes,
 	// Model settings first: /api/providers/built-in is answered by both, and the model work's answer is the one the provider forms use.
-	...modelRoutes(process.env),
-	...chatgptImagesRoutes(process.env),
+	...modelRoutes(env),
+	...chatgptImagesRoutes(env),
 	// The computer host and host operations, and a person's computer where the host keeps it (`../hostops/`): before the computer routes, which answer none paired.
-	...hostRoutes(),
+	...hostRoutes({ env }),
 	...filesOverBoth(managedComputerRoutes(computerRoutes()), fileRoutes()),
-	...bridgeRoutes(process.env),
-	...adminCompatRoutes,
+	...bridgeRoutes(env),
+	...adminCompatRoutesFor(env),
 	...chatRoutes,
 	...usageRoutes(),
 	...apiClientRoutes(),
-	...diagnosticsRoutes(process.env),
+	...diagnosticsRoutes(env),
 ];
+
+export const webCompatRoutes: Route[] = webCompatRoutesFor(process.env);

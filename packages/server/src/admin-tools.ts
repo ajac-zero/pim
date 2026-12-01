@@ -13,7 +13,7 @@ import { httpStatus } from "@pim/app/errors";
 import type { Ctx, Route } from "@pim/app/http";
 import type { Principal } from "@pim/contracts/identity";
 import { OwnerId } from "@pim/contracts/identity";
-import { adminCompatRoutes } from "./compat/admin.ts";
+import type { ForgeParts } from "./forge-assembly.ts";
 import { diagnosticsRoutes } from "./compat/diagnostics.ts";
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
@@ -31,9 +31,7 @@ export function stripSecrets(value: unknown): unknown {
 
 /** A change that cannot be undone, or that handles a credential: it needs the admin's yes each time. */
 export const needsApproval = (method: string, path: string) =>
-	method === "DELETE" || /^\/api\/admin\/(providers|compute|computer-host|sign-in|invites|coding\/pools)(\/|$)/.test(path) || /^\/api\/admin\/accounts\/[^/]+\/(setup-link|suspend|limits)$/.test(path);
-
-const ROUTES: Route[] = adminCompatRoutes;
+	method === "DELETE" || /^\/api\/admin\/(providers|compute|computer-host|sign-in|invites|coding\/pools|coding-grants|registration)(\/|$)/.test(path) || /^\/api\/admin\/accounts\/[^/]+\/(setup-link|suspend|limits|compute-quota|status)$/.test(path);
 
 function normalise(raw: string): URL {
 	// A connector of the directory is `custom/<id>`; its slash is part of the id, as the web app sends it.
@@ -58,14 +56,14 @@ function normaliseUi(raw: string): URL {
 }
 
 /** The routes of the web app, as `ui_*` reaches them: Pim's own and the compatibility routes the web app reads. */
-async function appRoutes(): Promise<Route[]> {
-	const [{ webCompatRoutes }, { builtInRoutes }] = await Promise.all([import("./compat/index.ts"), import("@pim/app/gate")]);
-	return [...webCompatRoutes, ...builtInRoutes];
+async function appRoutes(env: Record<string, string | undefined>): Promise<Route[]> {
+	const [{ webCompatRoutesFor }, { builtInRoutes }] = await Promise.all([import("./compat/index.ts"), import("@pim/app/gate")]);
+	return [...webCompatRoutesFor(env), ...builtInRoutes];
 }
 const readable = (r: Route) => r.pattern.source.replace(/^\^|\$$/g, "").replace(/\(\[\^\/\]\+\)/g, ":id").replace(/\(\.\+\)/g, "*").replace(/\\\//g, "/").replace(/\\\./g, ".");
 
 /** Runs one admin route in-process as the admin. */
-async function dispatch(app: App, admin: Principal, env: Record<string, string | undefined>, method: string, url: URL, body: Record<string, unknown>, routes: readonly Route[] = ROUTES): Promise<{ status: number; body: unknown }> {
+async function dispatch(app: App, admin: Principal, env: Record<string, string | undefined>, method: string, url: URL, body: Record<string, unknown>, routes: readonly Route[]): Promise<{ status: number; body: unknown }> {
 	for (const r of routes) {
 		if (r.method !== method) continue;
 		const m = r.pattern.exec(url.pathname);
@@ -89,6 +87,7 @@ async function dispatch(app: App, admin: Principal, env: Record<string, string |
 export type AdminToolsDeps = {
 	ownerId: string;
 	app: App | undefined;
+	forge?: ForgeParts;
 	env: Record<string, string | undefined>;
 	/** The principal of the chat a call runs in. */
 	principalOf(app: App, chat: string | null): Promise<Principal>;
@@ -114,6 +113,17 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 	const { ownerId } = deps;
 	const admin: Principal = { kind: "user", ownerId: OwnerId.parse(ownerId), role: "admin", sessionId: "majordomo" };
 
+	const routes = async (): Promise<Route[]> => {
+		const base = await appRoutes(deps.env);
+		if (!deps.forge) return base;
+		const [{ codingRest }, { poolRoutes }, { codingAdminRoutes }] = await Promise.all([import("@pim/forge/http/rest"), import("./compat/admin.ts"), import("./gate-extras.ts")]);
+		const forge = deps.forge;
+		// The tool has already checked the operator and the per-call approval; Forge receives the same admin authority as the Gate.
+		const coding = codingRest({ forge: forge.forge, scheduler: forge.scheduler, store: forge.store, db: forge.db, scoped: true,
+			authenticate: async () => ({ actor: { ownerId, role: "admin" }, via: "session" }) });
+		return [...base, ...codingAdminRoutes(forge), ...poolRoutes(coding)];
+	};
+
 	const allowed = async (app: App, chat: string | null): Promise<string | null> => operatorRefusal(app, ownerId, await deps.principalOf(app, chat));
 	const audit = (app: App, tool: string, method: string, path: string, decision: string, keys: string[] = [], status?: number) =>
 		app.db.owner(ownerId, (tx) => tx.query("INSERT INTO pim_app.audit_log (owner_id, actor, action, resource, decision, detail) VALUES ($1,'agent:majordomo',$2,$3,$4,$5)", [ownerId, tool, JSON.stringify({ method, path }), decision, JSON.stringify({ keys, ...(status !== undefined ? { status } : {}) })])).catch(() => undefined);
@@ -132,7 +142,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 				const refusal = await allowed(app, await deps.chatOf(api.conversationId));
 				if (refusal) return text(refusal, true);
 				const url = normalise(args.path);
-				const r = await dispatch(app, admin, deps.env, "GET", url, {});
+				const r = await dispatch(app, admin, deps.env, "GET", url, {}, await routes());
 				await audit(app, "admin_read", "GET", url.pathname, r.status < 400 ? "allowed" : "denied");
 				return answer(r);
 			} catch (error) {
@@ -180,7 +190,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 						return waiting;
 					}
 				}
-				const r = await dispatch(app, admin, deps.env, args.method, url, args.body ?? {}, ui ? await appRoutes() : ROUTES);
+				const r = await dispatch(app, admin, deps.env, args.method, url, args.body ?? {}, await routes());
 				await audit(app, name, args.method, url.pathname, r.status < 400 ? "allowed" : "denied", Object.keys(args.body ?? {}), r.status);
 				return answer(r);
 			} catch (error) {
@@ -210,18 +220,18 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 		return text(JSON.stringify({ writes: rows.map((r) => ({ at: r.at, tool: r.action, ...(JSON.parse(r.resource ?? "{}") as object), decision: r.decision, status: r.detail?.status ?? null, keys: r.detail?.keys ?? [] })) }, null, 1));
 	};
 	const limitOnly = Type.Object({ limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "How many, 50 unless given." })) });
-	const through = (method: string, path: (a: any) => URL, routes?: () => Promise<Route[]>) => async (app: App, a: any): Promise<Result> => answer(await dispatch(app, admin, deps.env, method, path(a), {}, routes ? await routes() : ROUTES));
+	const through = (method: string, path: (a: any) => URL, getRoutes?: () => Promise<Route[]>) => async (app: App, a: any): Promise<Result> => answer(await dispatch(app, admin, deps.env, method, path(a), {}, getRoutes ? await getRoutes() : await routes()));
 	
 	return [
 		read, write("admin_write", false), write("admin_write_approved", true),
 		guarded("admin_audit", "The writes made to the admin area through admin_write and admin_write_approved, newest first: method, path, the admin's decision, status and the keys of the body.", limitOnly, auditOf(["admin_write", "admin_write_approved"])),
 		guarded("pim_diagnostics", "What went wrong in this Pim lately, read only: chats at work now and what each waits on, how long turns took and where the time went (turns), failed runs and tasks, triggers' health, model call errors, prompt cache (give chat: how each model call's request compares with the one before it, as hashes, to see why a cache was not reused), provider cooldowns, connectors that aren't ready, approvals waiting, an event log, and whether the services it needs (PostgreSQL, NATS, the object store, the sandbox manager) answer (services). Give kind to read one kind, since (an ISO time, or 90m, 6h, 2d) and limit; give chat (a chat's id) with kind turns to read that chat's turns step by step.", Type.Object({ since: Type.Optional(Type.String()), kind: Type.Optional(Type.String()), chat: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })) }), through("GET", (a) => { const u = new URL("/api/admin/diagnostics", "http://admin.invalid"); for (const k of ["since", "kind", "chat", "limit"]) if (a[k] !== undefined) u.searchParams.set(k, String(a[k])); return u; }, async () => diagnosticsRoutes(deps.env))),
 		guarded("pim_health", "How this Pim is doing, read only: how many accounts are active, being erased, how many approvals wait, and how the deployment is set (without addresses or keys).", Type.Object({}), through("GET", () => new URL("/api/admin/health", "http://admin.invalid"), async () => diagnosticsRoutes(deps.env))),
-		guarded("ui_routes", "Every route of the app you can use through ui_read and ui_write, with its class: read, write, destructive (ui_write_destructive, which asks the admin) or blocked (never open to you).", Type.Object({}), async () => text(JSON.stringify({ routes: (await appRoutes()).map((r) => ({ method: r.method, path: readable(r) })).filter((r) => r.path.startsWith("/api/")).map((r) => ({ ...r, class: classOf(r.method, r.path.replace(/:id/g, "x").replace(/\*/g, "x")) })) }))),
+		guarded("ui_routes", "Every route of the app you can use through ui_read and ui_write, with its class: read, write, destructive (ui_write_destructive, which asks the admin) or blocked (never open to you).", Type.Object({}), async () => text(JSON.stringify({ routes: (await routes()).map((r) => ({ method: r.method, path: readable(r) })).filter((r) => r.path.startsWith("/api/")).map((r) => ({ ...r, class: classOf(r.method, r.path.replace(/:id/g, "x").replace(/\*/g, "x")) })) }))),
 		guarded("ui_read", "Read anything the app reads, through its own route (a GET), such as /api/sessions. Answers JSON as it is, cut at 100,000 characters; give a query to ask for less.", Type.Object({ path: Type.String({ description: "A route of the app, starting /api/, with any query." }) }), async (app, a: { path: string }) => {
 			const url = normaliseUi(a.path);
 			if (classOf("GET", url.pathname) === "blocked") return text(`GET ${url.pathname} is not open to you.`, true);
-			const reply = await dispatch(app, admin, deps.env, "GET", url, {}, await appRoutes());
+			const reply = await dispatch(app, admin, deps.env, "GET", url, {}, await routes());
 			await audit(app, "ui_read", "GET", url.pathname, reply.status < 400 ? "allowed" : "denied", [], reply.status);
 			const out = JSON.stringify({ status: reply.status, body: stripSecrets(reply.body) });
 			return text(out.length > 100_000 ? `${out.slice(0, 100_000)} … [cut: ask for less with a query]` : out, reply.status >= 400);

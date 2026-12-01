@@ -11,4 +11,5 @@ import { screenRoutes } from "./admin-screens.ts";
 
 export { poolRoutes } from "./admin-screens.ts";
 
-export const adminCompatRoutes: Route[] = [...adminDirectoryRoutes(), ...artifactRoutes(), ...galleryRoutes(process.env), ...screenRoutes(process.env)];
+export const adminCompatRoutesFor = (env: Record<string, string | undefined>): Route[] => [...adminDirectoryRoutes(), ...artifactRoutes(), ...galleryRoutes(env), ...screenRoutes(env)];
+export const adminCompatRoutes: Route[] = adminCompatRoutesFor(process.env);

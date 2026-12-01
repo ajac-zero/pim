@@ -2110,6 +2110,32 @@ export const pim = {
     }),
   browser: (sessionId: string) =>
     call<BrowserStatus>(`/browser?session=${encodeURIComponent(sessionId)}`),
+  openComputerTerminal: (cols: number, rows: number) =>
+    call<{ id: string }>("/computer/terminal", {
+      method: "POST",
+      body: JSON.stringify({ cols, rows }),
+    }),
+  readComputerTerminal: (id: string, offset: number, signal: AbortSignal) =>
+    call<{ data: string; offset: number; ended: boolean }>(
+      `/computer/terminal?id=${encodeURIComponent(id)}&offset=${offset}`,
+      { signal },
+    ),
+  inputComputerTerminal: (
+    id: string,
+    sequence: number,
+    data: string,
+    cols: number,
+    rows: number,
+  ) =>
+    call("/computer/terminal", {
+      method: "PUT",
+      body: JSON.stringify({ id, sequence, data, cols, rows }),
+    }),
+  closeComputerTerminal: (id: string) =>
+    call(`/computer/terminal?id=${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      keepalive: true,
+    }),
   terminal: (sessionId: string, version?: number) =>
     call<TerminalStatus>(
       `/terminal?session=${encodeURIComponent(sessionId)}${version ? `&version=${version}` : ""}`,

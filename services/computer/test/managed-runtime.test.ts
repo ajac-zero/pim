@@ -181,3 +181,43 @@ it.skipIf(!process.env.PIM_UNKERNEL_MODULE)("real pinned worker boots, snapshots
 	expect(await runtime.exec({ command: "test ! -e /tmp/os-proof && cat proof; wc -c < large" }, root)).toMatchObject({ exitCode: 0, stdout: "host-update16777216\n" });
 	expect((await readFile(path.join(root, "large"))).equals(Buffer.alloc(16 * 1024 * 1024, 71))).toBe(true);
 }, 300_000);
+
+it("spawns the interactive shell inside the guest and prevents idle snapshots until hangup", async () => {
+	const f = await runtimeFixture();
+	let end!: (value: unknown) => void;
+	const pty = { output: new ReadableStream<Uint8Array>(), write: vi.fn(async () => {}), resize: vi.fn(), close: vi.fn(async () => { end({ type: "closed" }); }), ended: new Promise((resolve) => { end = resolve; }) };
+	const spawn = vi.fn(async () => pty);
+	const kernel = await f.createKernel({});
+	f.createKernel.mockResolvedValueOnce(Object.assign(kernel, { spawn }));
+	await f.runtime.openTerminal(100, 40);
+	expect(spawn).toHaveBeenCalledWith("/bin/sh", ["-l"], { cwd: "/workspace", env: { PIM_WORKSPACE: "/workspace" }, cols: 100, rows: 40 });
+	await f.runtime.idle();
+	expect(kernel.snapshot).not.toHaveBeenCalled();
+	await f.runtime.close();
+	expect(pty.close).toHaveBeenCalledOnce();
+	expect(kernel.snapshot).toHaveBeenCalledOnce();
+});
+
+it.skipIf(!process.env.PIM_UNKERNEL_MODULE)("real interactive PTY runs in the managed guest with control keys, workspace files and resize", async () => {
+	const { base, root } = await fixture();
+	const runtime = new UnkernelRuntime({ root, snapshots: path.join(base, "snapshots"), guard: path.join(base, "guard"), image: process.env.PIM_UNKERNEL_IMAGE });
+	cleanups.push(() => runtime.close());
+	const pty = await runtime.openTerminal(80, 24);
+	let output = "";
+	const reader = (async () => { for await (const bytes of pty.output) output += Buffer.from(bytes).toString(); })();
+	try {
+		pty.resize(100, 40);
+		await pty.write("uname -s; pwd; stty size; echo guest-pty > /workspace/pty-proof\r");
+		await vi.waitFor(() => expect(output).toContain("40 100"), { timeout: 30_000 });
+		expect(output).toContain("Linux\r\n/workspace\r\n");
+		await vi.waitFor(async () => expect(await readFile(path.join(root, "pty-proof"), "utf8")).toBe("guest-pty\n"));
+		await pty.write("sleep 30\r");
+		await vi.waitFor(() => expect(output).toContain("sleep 30\r\n"));
+		await pty.write("\x03");
+		await pty.write("echo __PTY_CONTROL_OK__\r");
+		await vi.waitFor(() => expect(output).toContain("\r\n__PTY_CONTROL_OK__\r\n"), { timeout: 10_000 });
+		await pty.write("exit\r");
+		await reader;
+		expect(await pty.ended).toMatchObject({ type: "exit", code: 0 });
+	} finally { await pty.close(); }
+}, 120_000);

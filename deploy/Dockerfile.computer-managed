@@ -1,0 +1,26 @@
+# The hardened SDK is source-first and needs no npm dependencies at runtime.
+FROM node:26-bookworm-slim AS unkernel
+RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN git clone https://github.com/ajac-zero/unkernel.git /opt/unkernel \
+    && cd /opt/unkernel \
+    && git checkout 280ebb7254fa8518b51223426cf6474b73910574 \
+    && test "$(git rev-parse HEAD)" = 280ebb7254fa8518b51223426cf6474b73910574 \
+    && rm js/unkernel.wasm \
+    && curl -fsSL https://github.com/pithings/unkernel/releases/download/v0.2.0-261128-df6d726/unkernel.wasm -o js/unkernel.wasm \
+    && echo '820bc1d4e6d38f09b4e258de42278f5e02d3bb4ab694961163f8dffc9e4e9f12  js/unkernel.wasm' | sha256sum -c - \
+    && rm -rf .git
+# That release's kernel/guest sources are identical to the fork's pinned revision.
+FROM node:26-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-noto-color-emoji ca-certificates util-linux \
+    && rm -rf /var/lib/apt/lists/*
+RUN printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' > /usr/local/bin/pim-chromium && chmod +x /usr/local/bin/pim-chromium
+COPY --from=unkernel /opt/unkernel /opt/unkernel
+COPY services/computer /app/computer
+RUN mkdir -p /workspace /var/lib/pim-browser /var/lib/pim-snapshots /var/lib/pim-guest-guard \
+    && chown node:node /workspace /var/lib/pim-browser /var/lib/pim-snapshots /var/lib/pim-guest-guard
+ENV PIM_COMPUTER_BACKEND=unkernel PIM_CHROME=/usr/local/bin/pim-chromium \
+    PIM_WORKSPACE=/workspace PIM_BROWSER_DATA_DIR=/var/lib/pim-browser \
+    PIM_UNKERNEL_SNAPSHOTS=/var/lib/pim-snapshots PIM_UNKERNEL_GUARD_DIR=/var/lib/pim-guest-guard
+USER node
+WORKDIR /workspace
+ENTRYPOINT ["node", "/app/computer/pim-computer.ts"]

@@ -456,6 +456,43 @@ services:
     # when the host cannot reach its own public address (no hairpin NAT).
     extra_hosts: ["host.docker.internal:host-gateway", "${PIM_COMPUTER_HOST_ALIAS:-pim.invalid}:host-gateway"]
 
+  # Parallel trial: pair a SEPARATE TEST SPACE; pairing the live space would replace its computer.
+  # docker compose --profile managed-computer up -d --build pim-computer-managed
+  # Milestone 4 copies data after verification. These volumes share no data with pim-computer.
+  pim-computer-managed:
+    build: { context: ../.., dockerfile: deploy/Dockerfile.computer-managed }
+    image: ${PIM_MANAGED_COMPUTER_IMAGE:-pim-computer-managed:local}
+    profiles: [managed-computer]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: node
+    working_dir: /workspace
+    cpus: 2.0
+    mem_limit: 4g
+    pids_limit: 256
+    shm_size: 256mb
+    environment:
+      PIM_URL: ${PIM_MANAGED_COMPUTER_URL:-}
+      PIM_COMPUTER_TOKEN: ${PIM_MANAGED_COMPUTER_TOKEN:-}
+      PIM_COMPUTER_BACKEND: unkernel
+      PIM_UNKERNEL_ACTIVE_GUESTS: ${PIM_UNKERNEL_ACTIVE_GUESTS:-1}
+      PIM_UNKERNEL_MEMORY_MIB: ${PIM_UNKERNEL_MEMORY_MIB:-512}
+      PIM_UNKERNEL_IDLE_MS: ${PIM_UNKERNEL_IDLE_MS:-60000}
+      PIM_UNKERNEL_CONNECTIONS: ${PIM_UNKERNEL_CONNECTIONS:-32}
+      PIM_UNKERNEL_BYTES_PER_SECOND: ${PIM_UNKERNEL_BYTES_PER_SECOND:-4194304}
+      HOME: /home/node
+    volumes:
+      - pim-managed-workspace:/workspace
+      - pim-managed-browser:/var/lib/pim-browser
+      - pim-managed-snapshots:/var/lib/pim-snapshots
+      # Every managed container on this Docker host must share this volume and slot count.
+      - pim-managed-guest-guard:/var/lib/pim-guest-guard
+    networks: [computer]
+    extra_hosts: ["host.docker.internal:host-gateway", "${PIM_COMPUTER_HOST_ALIAS:-pim.invalid}:host-gateway"]
+
   # The coding profile: an OpenShell gateway (https://github.com/ai-openshell/openshell, pinned to 0.1.10 by digest) that gives each coding workspace (and each harness sign-in) one sandbox: a runc container with no
   # capabilities and no network, confined by Landlock and seccomp and reaching only the hosts its egress policy allows, through OpenShell's own supervisor. There is no manager, agent daemon or egress proxy of Pim's.
   # The host needs Docker 28 or newer, Linux 6.2 or newer with Landlock, and a Docker daemon set up to cap every container's disk (docs/operations.md, "Coding sandboxes"): a sandbox whose /workspace is not
@@ -558,6 +595,10 @@ networks:
 volumes:
   # Releases of the web app (services/web-host/src/release.js): the web container publishes into it as it starts and keeps the earlier ones for open pages.
   pim-web: {}
+  pim-managed-workspace: {}
+  pim-managed-browser: {}
+  pim-managed-snapshots: {}
+  pim-managed-guest-guard: {}
   pim-files: {}
   pim-computer-home: {}
   postgres-data: {}

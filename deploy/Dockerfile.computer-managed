@@ -1,6 +1,6 @@
 # The hardened SDK is source-first and needs no npm dependencies at runtime.
 FROM node:26-bookworm-slim AS unkernel
-RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates erofs-utils && rm -rf /var/lib/apt/lists/*
 RUN git clone https://github.com/ajac-zero/unkernel.git /opt/unkernel \
     && cd /opt/unkernel \
     && git checkout 280ebb7254fa8518b51223426cf6474b73910574 \
@@ -8,8 +8,13 @@ RUN git clone https://github.com/ajac-zero/unkernel.git /opt/unkernel \
     && rm js/unkernel.wasm \
     && curl -fsSL https://github.com/pithings/unkernel/releases/download/v0.2.0-261128-df6d726/unkernel.wasm -o js/unkernel.wasm \
     && echo '820bc1d4e6d38f09b4e258de42278f5e02d3bb4ab694961163f8dffc9e4e9f12  js/unkernel.wasm' | sha256sum -c - \
+    && curl -fsSL https://github.com/pithings/unkernel/releases/download/v0.2.0-261128-df6d726/debian.erofs -o debian.erofs \
+    && echo '220c005af53267f26ab23afe540ca1ae8416463012f9ed1b7de2d19f0e055ab9  debian.erofs' | sha256sum -c - \
     && rm -rf .git
 # That release's kernel/guest sources are identical to the fork's pinned revision.
+COPY deploy/prepare-managed-distro.mjs /tmp/prepare-managed-distro.mjs
+RUN node /tmp/prepare-managed-distro.mjs \
+    && mv /opt/unkernel/managed-debian.erofs /opt/unkernel/debian.erofs
 FROM node:26-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-noto-color-emoji ca-certificates util-linux \
     && rm -rf /var/lib/apt/lists/*
@@ -21,6 +26,7 @@ RUN mkdir -p /workspace /var/lib/pim-browser /var/lib/pim-snapshots /var/lib/pim
 ENV XDG_CONFIG_HOME=/tmp/xdg-config XDG_CACHE_HOME=/tmp/xdg-cache
 ENV PIM_COMPUTER_BACKEND=unkernel PIM_CHROME=/usr/local/bin/pim-chromium \
     PIM_WORKSPACE=/workspace PIM_BROWSER_DATA_DIR=/var/lib/pim-browser \
+    PIM_UNKERNEL_IMAGE=/opt/unkernel/debian.erofs \
     PIM_UNKERNEL_SNAPSHOTS=/var/lib/pim-snapshots PIM_UNKERNEL_GUARD_DIR=/var/lib/pim-guest-guard
 USER node
 WORKDIR /workspace

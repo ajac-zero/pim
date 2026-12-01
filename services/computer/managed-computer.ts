@@ -13,6 +13,7 @@ export async function managedComputer(root: string, env: NodeJS.ProcessEnv, log:
 	try {
 		const runtime = new UnkernelRuntime({
 			root,
+			image: env.PIM_UNKERNEL_IMAGE,
 			snapshots: env.PIM_UNKERNEL_SNAPSHOTS ?? path.join(os.homedir(), ".pim-computer", "snapshots"),
 			guard: env.PIM_UNKERNEL_GUARD_DIR ?? "/tmp/pim-unkernel-guests",
 			memoryMiB: positiveSetting(env.PIM_UNKERNEL_MEMORY_MIB, 512),
@@ -23,7 +24,6 @@ export async function managedComputer(root: string, env: NodeJS.ProcessEnv, log:
 			log,
 		});
 		const proxy = await startEgressProxy();
-		process.env.PIM_BROWSER_TRANSPORT = "pipe";
 		process.env.PIM_BROWSER_PROXY_SERVER = proxy.url;
 		return { runtime, proxy, async close() { try { await runtime.close(); } finally { await proxy.close(); await owner.close(); } } };
 	} catch (error) { await owner.close(); throw error; }

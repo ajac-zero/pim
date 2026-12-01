@@ -56,3 +56,16 @@ it("makes no model request when none was chosen", async () => {
   await result.current.start("hello");
   expect(calls).toEqual(["create", "send"]);
 });
+
+it("creates a chat in its project before sending the first message", async () => {
+  const calls = spies();
+  const { result } = renderHook(() => useStartChat("a", null, "project-id"), {
+    wrapper,
+  });
+  await result.current.start("hello");
+  expect(pim.createSession).toHaveBeenCalledWith({
+    agent: "a",
+    projectId: "project-id",
+  });
+  expect(calls).toEqual(["create", "send"]);
+});

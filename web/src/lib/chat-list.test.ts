@@ -168,6 +168,9 @@ describe("nestChats", () => {
 });
 
 describe("isInactive", () => {
+  it("keeps old project chats accessible until explicitly archived", () => {
+    expect(isInactive(chat("project", 1, { projectId: "p" }))).toBe(false);
+  });
   const now = 1_000_000_000_000;
   const hours = (n: number) => now - n * 60 * 60 * 1000;
 

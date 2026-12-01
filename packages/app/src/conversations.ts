@@ -48,11 +48,16 @@ export class Conversations {
 	}
 
 	/** A new chat starts a new family (partition) with the next id of the tenant-wide sequence. */
-	async create(p: Principal, input: { agentId?: string; title?: string; kind?: "normal" | "group" | "task" | "trigger" | "review" | "visit"; roomMode?: string; id?: string }): Promise<string> {
+	async create(p: Principal, input: { projectId?: string; agentId?: string; title?: string; kind?: "normal" | "group" | "task" | "trigger" | "review" | "visit"; roomMode?: string; id?: string }): Promise<string> {
 		await this.authz.enforce(p, "api:write");
 		return this.db.owner(p.ownerId, async (tx) => {
 			if (!input.kind || input.kind === "normal" || input.kind === "group") await this.quota?.admitNew(tx, p.ownerId, "sessions");
-			return createChat(tx, p.ownerId, input);
+			if (input.projectId) {
+				if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.projectId) || !(await tx.query("SELECT id FROM pim_app.projects WHERE id = $1 FOR KEY SHARE", [input.projectId])).rows[0]) throw new NotFoundError("No such project");
+			}
+			const id = await createChat(tx, p.ownerId, input);
+			if (input.projectId) await tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1", [id, input.projectId]);
+			return id;
 		});
 	}
 
@@ -167,20 +172,20 @@ export class Conversations {
 		return this.db.owner(ownerId, async (tx) => {
 			// A chat that has been idle for two weeks is archived by age, as in v1, unless it is at work or has a reply not yet read; its next activity lists it again.
 			const { rows } = await tx.query(
-				`SELECT * FROM (
-				   SELECT c.public_chat_id, c.title, c.kind, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.continued_from, c.agent_id, c.room_mode,
+				`SELECT * FROM (SELECT l.*, row_number() OVER (PARTITION BY (l.project_id IS NULL) ORDER BY l.updated_at DESC) AS recent_rank FROM (
+				   SELECT c.public_chat_id, c.project_id, c.title, c.kind, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.continued_from, c.agent_id, c.room_mode,
 				          t.task_id, t.status AS task_status, t.started_by,
 				          (SELECT coalesce(jsonb_agg(m.member), '[]') FROM pim_app.room_members m WHERE m.public_chat_id = c.public_chat_id) AS members,
 				          (SELECT count(*)::int FROM pim_app.command_inbox i JOIN pim_app.accepted_commands a ON a.command_id = i.command_id AND a.owner_id = i.owner_id WHERE a.public_chat_id = c.public_chat_id) AS queued
 				   FROM pim_app.conversations c LEFT JOIN pim_app.tasks t ON t.task_chat = c.public_chat_id
 				   WHERE c.deleted_at IS NULL) l
-				 WHERE (l.archived_at IS NOT NULL OR (l.queued = 0 AND l.updated_at < now() - interval '14 days' AND NOT (l.response_at IS NOT NULL AND (l.read_at IS NULL OR l.read_at < l.response_at)))) = $1
-				 ORDER BY l.updated_at DESC LIMIT $2`,
+				 WHERE (l.archived_at IS NOT NULL OR (l.project_id IS NULL AND l.queued = 0 AND l.updated_at < now() - interval '14 days' AND NOT (l.response_at IS NOT NULL AND (l.read_at IS NULL OR l.read_at < l.response_at)))) = $1
+				  ) ranked WHERE ranked.project_id IS NOT NULL OR ranked.recent_rank <= $2 ORDER BY ranked.updated_at DESC`,
 				[opts.archived ?? false, Math.min(opts.limit ?? 100, 200)],
 			);
 			return rows.map((r) => ({
-				id: r.public_chat_id as string, title: r.title as string | null, kind: r.kind as string, createdAt: r.created_at as Date, updatedAt: r.updated_at as Date, responseAt: r.response_at as Date | null,
-				unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), archived: r.archived_at !== null || (r.queued === 0 && r.updated_at < new Date(Date.now() - ARCHIVE_AFTER_MS) && !(r.response_at !== null && (r.read_at === null || r.read_at < r.response_at))), busy: r.queued > 0,
+				id: r.public_chat_id as string, projectId: r.project_id as string | null, title: r.title as string | null, kind: r.kind as string, createdAt: r.created_at as Date, updatedAt: r.updated_at as Date, responseAt: r.response_at as Date | null,
+				unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), archived: r.archived_at !== null || (r.project_id === null && r.queued === 0 && r.updated_at < new Date(Date.now() - ARCHIVE_AFTER_MS) && !(r.response_at !== null && (r.read_at === null || r.read_at < r.response_at))), busy: r.queued > 0,
 				agent: r.agent_id as string | null, continuedFrom: r.continued_from as string | null,
 				startedBy: r.task_id ? { session: r.started_by as string, task: r.task_id as string, state: r.task_status as string } : null,
 				room: r.room_mode || r.kind === "group" ? { mode: (r.room_mode as string | null) ?? "host", members: r.members as string[] } : null,
@@ -234,6 +239,7 @@ export class Conversations {
 			const from = await requireChat(tx, chatId);
 			if (from.continued_to) return from.continued_to as string;
 			const id = await createChat(tx, p.ownerId, { agentId: from.agent_id, title: from.title, summary, summaryOf: chatId, continuedFrom: chatId });
+			await tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1", [id, from.project_id]);
 			await tx.query("UPDATE pim_app.conversations SET continued_to = $2, archived_at = coalesce(archived_at, now()) WHERE public_chat_id = $1", [chatId, id]);
 			// The Runner carries the summary into the new chat's first turn.
 			const commandId = `handoff:${chatId}`;

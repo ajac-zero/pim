@@ -955,3 +955,56 @@ describe("where the turns put a request that failed over", () => {
 		expect(callsOf(rows).failed.map((f) => [f.model, f.at, f.ms])).toEqual([["gw/c", 270_000, 30_000], ["gw/b", 200_000, 70_000], ["gw/a", 100_000, 100_000]]);
 	});
 });
+
+describe("persistent projects", () => {
+	it("isolates projects and membership by owner and leaves existing chats unassigned", async () => {
+		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Project chat" })).body.id;
+		const project = (await call(ada, "POST", "/api/projects", { name: "  My project  " })).body;
+		expect(project.name).toBe("My project");
+		expect((await call(ada, "POST", "/api/projects", { name: " " })).status).toBe(400);
+		expect((await call(ada, "POST", "/api/projects", { name: "x".repeat(101) })).status).toBe(400);
+		expect((await call(bob, "GET", "/api/projects")).body.projects).not.toContainEqual(project);
+		expect((await call(bob, "PUT", `/api/projects/${project.id}`, { name: "Stolen" })).status).toBe(404);
+		expect((await call(bob, "DELETE", `/api/projects/${project.id}`)).status).toBe(404);
+		expect((await call(bob, "PUT", `/api/sessions/${chat}/project`, { projectId: project.id })).status).toBe(404);
+		const foreign = (await call(bob, "POST", "/api/projects", { name: "Bob's" })).body;
+		expect((await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: foreign.id })).status).toBe(404);
+		expect((await call(bob, "POST", "/api/sessions", { projectId: project.id })).status).toBe(404);
+		const owner = (await app.identity.authenticate(ada))!.ownerId;
+		expect(await app.db.owner(owner, async (tx) => (await tx.query("SELECT project_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0])).toMatchObject({ project_id: null });
+		expect((await call(ada, "PUT", `/api/projects/${project.id}`, { name: "Renamed" })).body.name).toBe("Renamed");
+		const before = Number((await stack.admin.query("SELECT last_seq FROM pim_app.chat_feed_counters WHERE owner_id = $1", [owner])).rows[0].last_seq);
+		expect((await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: project.id })).status).toBe(200);
+		const feed = (await stack.admin.query("SELECT chat_id, project_id FROM pim_app.live_chat_feed($1, $2, 10)", [owner, before])).rows;
+		expect(feed).toEqual([{ chat_id: chat, project_id: project.id }]);
+		await expect(app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1", [chat, foreign.id]))).rejects.toThrow();
+		expect((await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: null })).status).toBe(200);
+		expect((await call(ada, "DELETE", `/api/projects/${project.id}`)).status).toBe(200);
+	});
+
+	it("loads old project chats beyond pagination, preserves archive membership and returns chats safely on deletion", async () => {
+		const project = (await call(ada, "POST", "/api/projects", { name: "Long-lived" })).body;
+		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Old project chat", projectId: project.id })).body.id;
+		const other = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Archive me", projectId: project.id })).body.id;
+		const owner = (await app.identity.authenticate(ada))!.ownerId;
+		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET created_at = now() - interval '60 days', updated_at = now() - interval '60 days' WHERE public_chat_id = ANY($1::uuid[])", [[chat, other]]));
+		await stack.admin.query(`INSERT INTO pim_projection.chat_transcript_projection (owner_id, stream_kind, chat_id, entry_id, position, message, partition_id, commit_seq, projection_version)
+			SELECT owner_id, 'chat', public_chat_id::text, '1', 1, $2::jsonb, partition_id, 1, 1 FROM pim_app.conversations WHERE public_chat_id = $1`,
+			[chat, JSON.stringify({ id: "1", role: "user", parts: [{ type: "text", text: "Keep this history" }], timestamp: 1 })]);
+		const snapshot = async () => (await call(ada, "GET", "/api/snapshot/sidebar?limit=1")).body.sessions;
+		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, archived: false } });
+		expect((await call(ada, "GET", "/api/sessions?limit=1")).body.sessions.some((s: any) => s.id === chat && !s.archived)).toBe(true);
+		expect((await call(ada, "POST", `/api/sessions/${chat}/archive`)).status).toBe(200);
+		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, archived: true } });
+		expect((await call(ada, "POST", `/api/sessions/${chat}/unarchive`)).status).toBe(200);
+		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, archived: false } });
+		await call(ada, "POST", `/api/sessions/${other}/archive`);
+		await call(ada, "DELETE", `/api/projects/${project.id}`);
+		const remaining = await app.db.owner(owner, async (tx) => (await tx.query("SELECT public_chat_id, project_id, archived_at, deleted_at FROM pim_app.conversations WHERE public_chat_id = ANY($1::uuid[])", [[chat, other]])).rows);
+		expect(remaining).toHaveLength(2);
+		expect(remaining.every((r) => r.project_id === null && r.deleted_at === null)).toBe(true);
+		expect(remaining.find((r) => r.public_chat_id === other)!.archived_at).not.toBeNull();
+		expect((await call(ada, "GET", `/api/sessions/${chat}`)).status).toBe(200);
+		expect((await call(ada, "GET", `/api/snapshot/chat/${chat}`)).body.messages[0].parts).toEqual([{ type: "text", text: "Keep this history" }]);
+	});
+});

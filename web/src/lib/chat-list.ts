@@ -23,6 +23,7 @@ const INACTIVE_AFTER_MS = 72 * 60 * 60 * 1000;
  */
 export function isInactive(session: Session, now = Date.now()) {
   return (
+    !session.projectId &&
     !session.archived &&
     !session.busy &&
     !session.unread &&

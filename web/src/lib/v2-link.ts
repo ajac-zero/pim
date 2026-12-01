@@ -64,7 +64,10 @@ export async function fetchSidebar(
   );
   const rows = [...first.sessions];
   let after = first.nextAfter;
-  while (after && rows.length < SIDEBAR_MAX) {
+  while (
+    after &&
+    rows.filter((row) => !row.summary?.projectId).length < SIDEBAR_MAX
+  ) {
     const page = await getJson<SidebarPage>(
       `/api/snapshot/sidebar?limit=${SIDEBAR_PAGE}&after=${encodeURIComponent(after)}`,
       fetchImpl,
@@ -72,7 +75,12 @@ export async function fetchSidebar(
     rows.push(...page.sessions);
     after = page.nextAfter;
   }
-  return { sessions: rows.map(sessionOf), liveCursor: first.liveCursor };
+  return {
+    sessions: [
+      ...new Map(rows.map((row) => [row.chatId, sessionOf(row)])).values(),
+    ],
+    liveCursor: first.liveCursor,
+  };
 }
 
 type ChatPage = {

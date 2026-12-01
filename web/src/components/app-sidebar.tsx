@@ -9,6 +9,7 @@ import type { ReactNode } from "react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AgentIcon } from "~/components/agent-icon";
+import { ChatProjects } from "~/components/chat-projects";
 import { useCodingApi } from "~/components/coding";
 import {
   CodingSubthreadRow,
@@ -65,6 +66,9 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
@@ -86,6 +90,7 @@ import {
   extensionsQuery,
   notificationsQuery,
   profileQuery,
+  projectsQuery,
   sessionsQuery,
 } from "~/lib/queries";
 import { newChatSearch } from "~/lib/start-chat";
@@ -379,7 +384,8 @@ export function ChatsPanel({
   );
   const inactive = current.filter((session) => isInactive(session));
   const open = current.filter(
-    (session) => !session.archived && !inactive.includes(session),
+    (session) =>
+      !session.projectId && !session.archived && !inactive.includes(session),
   );
 
   return (
@@ -413,6 +419,24 @@ export function ChatsPanel({
         aria-label={t("chats")}
         className="flex-1 overflow-y-auto px-3 py-3 scrollbar-thin [mask-image:linear-gradient(to_bottom,transparent,black_12px,black_calc(100%-12px),transparent)]"
       >
+        <ChatProjects
+          sessions={current}
+          searching={!!search}
+          onNavigate={onNavigate}
+          renderChat={(session) => (
+            <ChatTree
+              key={session.id}
+              session={session}
+              tree={new Map()}
+              activeId={activeId}
+              awaitingApproval={awaitingApproval}
+              onNavigate={onNavigate}
+            />
+          )}
+        />
+        <h2 className="px-2 py-2 font-medium text-muted-foreground text-xs">
+          Conversations
+        </h2>
         {open.length === 0 ? (
           (archived.length + archivedCoding.length + inactive.length === 0 ||
             !search) && (
@@ -953,6 +977,13 @@ function SessionRow({
   ].filter((candidate) => candidate !== undefined);
   const queryClient = useQueryClient();
   const title = sessionTitle(session, t);
+  const { data: projects } = useQuery(projectsQuery());
+  const move = useMutation({
+    mutationFn: (projectId: string | null) =>
+      pim.moveSession(session.id, projectId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+    onError: (error) => toast.error(error.message),
+  });
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(title);
 
@@ -1236,6 +1267,34 @@ function SessionRow({
           >
             <Sparkles className="size-4" /> {t("regenerate")}
           </DropdownMenuItem>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>Move to project</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent>
+              {session.projectId && (
+                <DropdownMenuItem
+                  disabled={move.isPending}
+                  onClick={() => move.mutate(null)}
+                >
+                  Remove from project
+                </DropdownMenuItem>
+              )}
+              {projects?.map((project) => (
+                <DropdownMenuItem
+                  key={project.id}
+                  disabled={move.isPending || session.projectId === project.id}
+                  onClick={() => move.mutate(project.id)}
+                >
+                  {project.name}
+                  {session.projectId === project.id ? " ✓" : ""}
+                </DropdownMenuItem>
+              ))}
+              {projects?.length === 0 && (
+                <DropdownMenuItem disabled>
+                  Create a project above Conversations first
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
           {session.archived ? (
             <DropdownMenuItem
               disabled={unarchive.isPending}

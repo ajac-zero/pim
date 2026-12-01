@@ -11,6 +11,7 @@ import { fetchSidebar } from "~/lib/v2-link";
 
 export type Session = {
   id: string;
+  projectId?: string | null;
   title: string | null;
   busy: boolean;
   /** Its run waits for you to try again after a model error: not at work. */
@@ -1975,6 +1976,20 @@ export const pim = {
     call<unknown>(`/memory/scopes/${encodeURIComponent(key)}`, {
       method: "DELETE",
     }),
+  projects: () =>
+    call<{ projects: { id: string; name: string }[] }>("/projects").then(
+      (body) => body.projects,
+    ),
+  createProject: (name: string) =>
+    call("/projects", { method: "POST", body: JSON.stringify({ name }) }),
+  renameProject: (id: string, name: string) =>
+    call(`/projects/${id}`, { method: "PUT", body: JSON.stringify({ name }) }),
+  deleteProject: (id: string) => call(`/projects/${id}`, { method: "DELETE" }),
+  moveSession: (id: string, projectId: string | null) =>
+    call(`/sessions/${id}/project`, {
+      method: "PUT",
+      body: JSON.stringify({ projectId }),
+    }),
   sessions: async () => {
     // Pim v2 lists chats from the sidebar's bounded snapshot; which Pim this is is learned before the first list is asked for.
     if ((await probeServer()) === "v2") {
@@ -1984,7 +1999,9 @@ export const pim = {
       (body) => body.sessions,
     );
   },
-  createSession: (options: { title?: string; agent?: string } = {}) =>
+  createSession: (
+    options: { title?: string; agent?: string; projectId?: string } = {},
+  ) =>
     call<Session>("/sessions", {
       method: "POST",
       body: JSON.stringify(options),

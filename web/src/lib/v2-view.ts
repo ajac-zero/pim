@@ -248,6 +248,7 @@ export function sessionOf(row: SidebarRow): Session {
       typeof summary.responseAt === "number" ? summary.responseAt : null,
     unread: row.unread,
     archived: summary.archived === true,
+    projectId: typeof summary.projectId === "string" ? summary.projectId : null,
     ...(typeof summary.contextTokens === "number"
       ? { contextTokens: summary.contextTokens }
       : {}),

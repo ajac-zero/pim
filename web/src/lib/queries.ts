@@ -386,3 +386,6 @@ export const triggerRunsQuery = (id: string) =>
     getNextPageParam: (page) => page.nextCursor ?? undefined,
     retry: false,
   });
+
+export const projectsQuery = () =>
+  queryOptions({ queryKey: ["projects"], queryFn: pim.projects });

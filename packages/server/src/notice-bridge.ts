@@ -24,6 +24,7 @@ export async function noticeOf(app: App, heard: Heard): Promise<{ kind: string; 
 		}
 		case "tasks":
 			return { kind: "tasks", data: { session: heard.id } };
+		case "projects":
 		case "settings":
 		case "visits":
 			return { kind: heard.kind };

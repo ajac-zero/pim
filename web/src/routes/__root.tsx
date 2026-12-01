@@ -86,6 +86,7 @@ type AppDialog = (typeof DIALOGS)[number];
  * as you move between chats.
  */
 type AppSearch = {
+  project?: string;
   dialog?: AppDialog;
   tab?: SettingsTab;
   agent?: string;
@@ -147,6 +148,7 @@ export const Route = createRootRouteWithContext<RouterContext>()({
     }),
     ...(typeof search.agent === "string" && { agent: search.agent }),
     ...(typeof search.prompt === "string" && { prompt: search.prompt }),
+    ...(typeof search.project === "string" && { project: search.project }),
     ...(SIDEBAR_PANELS.includes(search.panel as SidebarPanel) && {
       panel: search.panel as SidebarPanel,
     }),
@@ -353,6 +355,10 @@ function usePimEvents() {
       onComputer: () => {
         queryClient.invalidateQueries({ queryKey: ["computer"] });
         queryClient.invalidateQueries({ queryKey: ["files"] });
+      },
+      onProjects: () => {
+        queryClient.invalidateQueries({ queryKey: ["projects"] });
+        queryClient.invalidateQueries({ queryKey: ["sessions"] });
       },
       onSettings: () => {
         queryClient.invalidateQueries({ queryKey: ["settings"] });
@@ -568,15 +574,21 @@ function AppLayout() {
 }
 
 function AppDialogs() {
-  const { dialog, tab, agent, prompt } = Route.useSearch();
+  const { dialog, tab, agent, prompt, project } = Route.useSearch();
   const { sessionId } = useParams({ strict: false }) as { sessionId?: string };
   const navigate = useNavigate();
   const close = (open: boolean) => {
     if (open) return;
     navigate({
       to: ".",
-      search: ({ dialog: _, tab: __, agent: ___, prompt: ____, ...rest }) =>
-        rest,
+      search: ({
+        dialog: _,
+        tab: __,
+        agent: ___,
+        prompt: ____,
+        project: _____,
+        ...rest
+      }) => rest,
       replace: true,
     });
   };
@@ -596,6 +608,7 @@ function AppDialogs() {
           open={dialog === "new-chat"}
           agent={agent}
           prompt={prompt}
+          project={project}
           onOpenChange={close}
         />
         <ComputerDialog

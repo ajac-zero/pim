@@ -6,6 +6,7 @@
 
 /** The columns of a chat the summary is made of, as the snapshot's query and migration 0711's feed function both return them. */
 export type ChatColumns = {
+	project_id?: string | null;
 	created_at: Date;
 	response_at: Date | null;
 	archived: boolean;
@@ -22,6 +23,7 @@ const chosenModel = (m: { provider: string; id: string }) => ({ model: { provide
 /** A key a chat no longer has is `null`, not absent: the projection merges summaries, and a merge can't take a key away. */
 export function chatSummary(r: ChatColumns) {
 	return {
+		projectId: r.project_id ?? null,
 		createdAt: new Date(r.created_at).getTime(),
 		responseAt: r.response_at ? new Date(r.response_at).getTime() : null,
 		archived: r.archived,

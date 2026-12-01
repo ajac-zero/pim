@@ -17,6 +17,7 @@ import { sessionsQuery } from "~/lib/queries";
 export function useStartChat(
   agent: string | undefined,
   model?: Pick<ModelInfo, "provider" | "id"> | null,
+  project?: string,
 ) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -25,7 +26,13 @@ export function useStartChat(
   const start = async (content: UserContent) => {
     setStarting(true);
     try {
-      const session = await pim.createSession(agent ? { agent } : {});
+      const session = await pim.createSession({
+        ...(agent && { agent }),
+        ...(project && { projectId: project }),
+      });
+      if (project) {
+        session.projectId = project;
+      }
       // Chosen before the first message goes, so its first turn already runs on it.
       if (model) await pim.chooseSessionModel(session.id, model);
       // The chat's page finds the chat in the list at once, rather than
@@ -108,6 +115,7 @@ export const newChatSearch =
   <T extends object>(prev: T) => ({
     ...prev,
     dialog: "new-chat" as const,
+    project: undefined,
     ...(agent && { agent }),
     ...(prompt && { prompt }),
   });

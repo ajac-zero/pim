@@ -72,6 +72,7 @@ const DIALOGS = [
   "artifacts",
   "new-chat",
   "computer",
+  "terminal",
   "agents",
 ] as const;
 type AppDialog = (typeof DIALOGS)[number];
@@ -612,7 +613,8 @@ function AppDialogs() {
           onOpenChange={close}
         />
         <ComputerDialog
-          open={dialog === "computer"}
+          open={dialog === "computer" || dialog === "terminal"}
+          initialTerminal={dialog === "terminal"}
           chat={sessionId}
           onOpenChange={close}
         />

@@ -90,11 +90,25 @@ describe("the computer host", () => {
 		expect(await as("ada", "GET", "/api/admin/computer-host")).toMatchObject({ json: { connected: true, image: "pim:test", kind: "container", version: "9.9", machines: 1, running: 1, pending: 1 } });
 
 		// The token connects as bob and as nobody else, and nothing else of Pim opens with it.
-		const link = await connectsWith(bobsRequest.token);
+		const link = await app.relay.connect(bobsRequest.token, {
+			send: (raw) => {
+				if (typeof raw !== "string") return;
+				const frame = JSON.parse(raw);
+				if (frame.type === "call") queueMicrotask(() => link.receive(JSON.stringify({ type: "reply", id: frame.id, result: frame.op === "pty_open" ? { id: "guest-pty" } : {} })));
+			},
+			close: () => undefined,
+		});
 		expect(link.ownerId).toBe(people.bob!.ownerId);
 		expect((await call(bobsRequest.token, "GET", "/api/sessions")).status).not.toBe(200);
 		expect((await sync(bobsRequest.token)).status).toBe(401);
 		expect((await stack.admin.query("SELECT name, machine FROM pim_app.computers WHERE owner_id = $1 AND revoked_at IS NULL", [people.bob!.ownerId])).rows).toEqual([{ name: bobsRequest.name, machine: bobsRequest.name }]);
+		// A managed unkernel has no desktop, but its owner can still open a PTY.
+		link.receive(JSON.stringify({ type: "hello", agent: "pim-computer", hostname: "unkernel", platform: "linux", arch: "x64", user: "pim", root: "/workspace", browser: false, screen: false, desktop: false, version: 2 }));
+		expect((await as("bob", "GET", "/api/computer")).json).toMatchObject({ managed: true, state: "online", computer: { screen: false, desktop: false } });
+		expect(await app.relay.acquire(people.bob!.ownerId, "shell")).toBe(link);
+		expect(await as("bob", "POST", "/api/computer/terminal", { cols: 80, rows: 24 })).toMatchObject({ status: 200, json: { id: "guest-pty" } });
+		// A different owner cannot use this connection just because the container is connected.
+		expect(await as("dee", "POST", "/api/computer/terminal", { cols: 80, rows: 24 })).toMatchObject({ status: 501, json: { error: "capability_unavailable" } });
 		// No computer's token is stored in the clear.
 		expect(JSON.stringify((await stack.admin.query("SELECT * FROM pim_app.token_consumers")).rows) + JSON.stringify((await stack.admin.query("SELECT * FROM pim_app.computer_requests")).rows)).not.toContain(bobsRequest.token);
 

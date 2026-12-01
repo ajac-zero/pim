@@ -37,10 +37,11 @@ const NOTE = "SELECT n.note_id, n.title, n.created_at, COALESCE((SELECT max(u.at
 type NoteRow = { note_id: string; title: string; created_at: Date; updated_at: Date; versions: number };
 
 async function noteAs(app: App, p: Principal, row: NoteRow) {
-	const { text, version } = await app.canvas.read(p.ownerId, row.note_id);
+	const computerApp = await app.noteExtraction.destination(p.ownerId, row.note_id);
+	const { text, version } = await app.canvas.read(p.ownerId, row.note_id, !computerApp);
 	const size = Buffer.byteLength(text);
 	const sha256 = textDigest(text);
-	return { text, size, sha256, artifact: { id: row.note_id, title: row.title, kind: "markdown", session: null, version, versions: Math.max(1, row.versions), size, files: 1, sha256, createdAt: ms(row.created_at), updatedAt: ms(row.updated_at) } };
+	return { text, size, sha256, artifact: { id: row.note_id, title: row.title, kind: "markdown", session: null, version, versions: Math.max(1, row.versions), size, files: 1, sha256, createdAt: ms(row.created_at), updatedAt: ms(row.updated_at), ...(computerApp ? { computerApp: { ...computerApp, link: `/computer-apps/${computerApp.appId}?document=${encodeURIComponent(computerApp.documentPath)}` } } : {}) } };
 }
 
 async function noteOf(app: App, p: Principal, id: string) {
@@ -151,6 +152,39 @@ export function artifactRoutes(): Route[] {
 	};
 
 	return [
+		// Explicit person action: stage and verify files before switching old note links.
+		route("POST", "/api/notes/:id/file-cutover", async ({ app, principal, params, json }) => {
+			const p = await principal();
+			if (p.kind !== "user") throw new RefusedError("Only the signed-in person can migrate their notes", "person_required");
+			await app.identity.authz.enforce(p, "api:write");
+			const body = await json();
+			if (body.confirm !== true || typeof body.appId !== "string") throw new BadRequestError("Send confirm: true and the installed Notes appId to freeze and migrate this note");
+			const target = await app.computerApps.get(p, body.appId);
+			if (target.documentRoot !== "/workspace/notes" || !target.grants.includes("files:read") || !target.grants.includes("files:write")) throw new BadRequestError("Grant the installed Notes app read and write access to /workspace/notes first");
+			if (await app.computerApps.identity(p, target) !== target.grantedIdentity) throw new ConflictError("Review changed Notes app code and grant its access again", "code_changed");
+			const noteId = params[0]!;
+			if (!/^[A-Za-z0-9_-]+$/.test(noteId)) throw new BadRequestError("Invalid legacy note id");
+			const root = "/workspace";
+			const prefix = `notes/${encodeURIComponent(noteId)}/`;
+			const relative = (path: string) => {
+				const value = path.slice(root.length + 1);
+				if (!path.startsWith(root + "/") || !value.startsWith(prefix) || value.includes("..")) throw new BadRequestError("Migration path escaped its note directory");
+				return value;
+			};
+			await app.relay.call(p, "files", "static_mkdir", { root, path: prefix.slice(0, -1) + "/assets" });
+			const result = await app.noteExtraction.importAndActivate(p.ownerId, noteId, target.id, {
+				writeAbsent: (path, bytes) => app.relay.call(p, "files", "static_write", { root, path: relative(path), data: Buffer.from(bytes).toString("base64"), expectedRevision: "absent" }),
+				read: async (path) => Buffer.from((await app.relay.call<{ data: string }>(p, "files", "static_read", { root, path: relative(path) })).data, "base64"),
+			});
+			return ok({ ...result, appId: target.id, link: `${target.link}?document=${encodeURIComponent(result.documentPath)}` });
+		}),
+		route("POST", "/api/notes/:id/file-cutover/abort", async ({ app, principal, params }) => {
+			const p = await principal();
+			if (p.kind !== "user") throw new RefusedError("Only the signed-in person can abort a migration", "person_required");
+			await app.identity.authz.enforce(p, "api:write");
+			await app.noteExtraction.abort(p.ownerId, params[0]!);
+			return ok({ aborted: true, stagedFilesRetained: true });
+		}),
 		// ---- your own ----
 		route("GET", "/api/artifacts", async ({ app, principal }) => {
 			const p = await principal();
@@ -170,6 +204,7 @@ export function artifactRoutes(): Route[] {
 			await readable(app, p);
 			const note = await noteOf(app, p, params[0]!);
 			if (!note) return ok(await detail(app, p, params[0]!));
+			if (note.artifact.computerApp) return ok({ ...note.artifact, circles: [], history: [] });
 			const history = (await app.canvas.versions(p.ownerId, params[0]!)).map((v) => ({ version: v.version, sha256: textDigest(v.text), size: Buffer.byteLength(v.text), source: v.source, restoredFrom: v.restoredFrom, createdAt: ms(v.createdAt) }));
 			return ok({ ...note.artifact, versions: history.length, circles: [], history });
 		}),

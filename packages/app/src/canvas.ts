@@ -118,12 +118,12 @@ export class Canvas {
 	}
 
 	/** The live text and the latest kept version, which may be older than the text while someone is typing. A note with no kept version keeps its text as version 1. */
-	async read(ownerId: string, noteId: string): Promise<{ text: string; version: number }> {
+	async read(ownerId: string, noteId: string, keepUnversioned = true): Promise<{ text: string; version: number }> {
 		const { text, kept } = await this.db.owner(ownerId, async (tx) => {
 			const { doc, kept } = await this.#load(tx, noteId);
 			return { text: doc.getText(TEXT).toString(), kept };
 		});
-		return { text, version: kept || (await this.keep(ownerId, noteId, "person")) };
+		return { text, version: kept || (keepUnversioned ? await this.keep(ownerId, noteId, "person") : 0) };
 	}
 
 	/**

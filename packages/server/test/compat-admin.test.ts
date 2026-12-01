@@ -48,6 +48,7 @@ describe("the web app's apps, gallery and admin routes", () => {
 	};
 	const toolJson = async (name: string, args: Record<string, unknown>) => JSON.parse((await toolCall(name, args)).output[0].text);
 
+
 	it("dispatches quota, account limits, host and release routes through admin tools", async () => {
 		for (const path of ["/api/admin/compute/quota", "/api/admin/accounts/bob/compute-quota", "/api/admin/accounts/bob/limits", "/api/admin/accounts/x/status", "/api/admin/registration"]) {
 			const method = /status|registration/.test(path) ? "POST" : "PUT";
@@ -287,4 +288,30 @@ describe("the web app's apps, gallery and admin routes", () => {
 			gateway.close();
 		}
 	});
+	it("requires explicit confirmation and verifies computer files before resolving old note cards", async () => {
+		const account = await app.identity.register({ username: "note-migrator" });
+		people.migrator = { ownerId: account.ownerId, token: await app.identity.createSession(account.ownerId) };
+		const p = { kind: "user", ownerId: account.ownerId, role: "member", sessionId: "s" } as const;
+		const id = await app.canvas.create(p as never, "Migrated note", "latest Markdown");
+		expect((await call("migrator", "POST", `/api/notes/${id}/file-cutover`, { appId: "notes-app" })).status).toBe(400);
+		const target = { id: "notes-app", documentRoot: "/workspace/notes", grants: ["files:read", "files:write"], grantedIdentity: "reviewed", link: "/computer-apps/notes-app" };
+		const get = vi.spyOn(app.computerApps, "get").mockResolvedValue(target as never);
+		const identity = vi.spyOn(app.computerApps, "identity").mockResolvedValue("reviewed");
+		const files = new Map<string, string>();
+		const relay = vi.spyOn(app.relay, "call").mockImplementation(async (_p, _cap, op, args) => {
+			if (op === "static_mkdir") return {} as never;
+			const path = String(args?.path);
+			if (op === "static_write") { if (files.has(path)) throw new Error("exists"); files.set(path, String(args?.data)); return {} as never; }
+			if (op === "static_read") return { data: files.get(path) } as never;
+			throw new Error(`Unexpected call ${op}`);
+		});
+		try {
+			expect((await call("bob", "POST", `/api/notes/${id}/file-cutover`, { confirm: true, appId: "notes-app" })).status).toBe(404);
+			const result = await call("migrator", "POST", `/api/notes/${id}/file-cutover`, { confirm: true, appId: "notes-app" });
+			expect(result.status).toBe(200);
+			expect(Buffer.from(files.get(`notes/${id}/document.md`)!, "base64").toString()).toBe("latest Markdown");
+			expect((await call("migrator", "GET", `/api/artifacts/${id}`)).json.computerApp).toMatchObject({ appId: "notes-app", documentPath: `/workspace/notes/${id}/document.md` });
+		} finally { get.mockRestore(); identity.mockRestore(); relay.mockRestore(); }
+	});
+
 });

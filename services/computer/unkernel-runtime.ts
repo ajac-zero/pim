@@ -8,7 +8,7 @@ import type { ExecArgs, ExecResult } from "./pim-computer.ts";
 export const UNKERNEL_REVISION = "280ebb7254fa8518b51223426cf6474b73910574";
 
 type Guest = {
-	exec(file: string, args: string[], options: { cwd: string; env: Record<string, string>; signal: AbortSignal; maxBuffer: number }): Promise<{ stdout: string; stderr: string; exitCode: number | null; signal: number | null }>;
+	exec(file: string, args: string[], options: { cwd: string; env: Record<string, string>; signal: AbortSignal; maxBuffer: number; user?: string }): Promise<{ stdout: string; stderr: string; exitCode: number | null; signal: number | null }>;
 	snapshot(options: { commit(snapshot: unknown, signal: AbortSignal): Promise<void> }): Promise<unknown>;
 	stop(): Promise<unknown>;
 };
@@ -20,6 +20,7 @@ export type KernelSdk = {
 };
 export type RuntimeOptions = {
 	root: string;
+	image?: string;
 	snapshots: string;
 	guard: string;
 	activeGuests?: number;
@@ -80,6 +81,7 @@ export class UnkernelRuntime {
 			}))();
 			const sdk = this.#sdk;
 			const options = {
+				...(o.image ? { distro: o.image } : {}),
 				worker: true,
 				cpus: 1,
 				memoryMiB: o.memoryMiB ?? 512,
@@ -132,7 +134,7 @@ export class UnkernelRuntime {
 	async #flush(guest: Guest): Promise<void> {
 		// The pinned 9p client caches metadata for one second. Drop clean caches at tool
 		// boundaries so host edits are visible immediately and cached file pages do not bloat snapshots.
-		const result = await guest.exec("/bin/sh", ["-c", "sync && echo 3 > /proc/sys/vm/drop_caches"], { cwd: "/", env: {}, signal: AbortSignal.timeout(30_000), maxBuffer: 4096 });
+		const result = await guest.exec("/bin/sh", ["-c", "sync && echo 3 > /proc/sys/vm/drop_caches"], { cwd: "/", env: {}, user: "root", signal: AbortSignal.timeout(30_000), maxBuffer: 4096 });
 		if (result.exitCode !== 0) throw new Error(`Cannot synchronize guest workspace: ${result.stderr}`);
 	}
 	exec(args: ExecArgs, hostCwd: string): Promise<ExecResult> {

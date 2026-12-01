@@ -32,8 +32,24 @@ describe("managed guest lifecycle", () => {
 		const f = await runtimeFixture();
 		await f.runtime.exec({ command: "pwd", env: { FOO: "bar" } }, path.join(f.root, "sub"));
 		expect(f.createKernel).toHaveBeenCalledWith(expect.objectContaining({ worker: true, cpus: 1, mounts: { "/workspace": { host: f.root } }, net: { kind: "net", backend: { kind: "direct", egress: "public", limits: { connections: 32, bytes: 4194304, intervalMs: 1000 } } } }));
+		expect(f.createKernel.mock.calls[0]![0]).not.toHaveProperty("distro");
 		expect(f.exec).toHaveBeenCalledWith("/bin/sh", ["-lc", "pwd"], expect.objectContaining({ cwd: "/workspace/sub", env: { FOO: "bar", PIM_WORKSPACE: "/workspace" } }));
 		await expect(f.runtime.exec({ command: "pwd" }, path.dirname(f.root))).rejects.toThrow("escapes");
+	});
+	it("passes the distro image on boot, restore and fallback, and flushes as root", async () => {
+		const f = await runtimeFixture();
+		const runtime = new UnkernelRuntime({ ...f.options, image: "/opt/unkernel/debian.erofs" });
+		cleanups.push(() => runtime.close());
+		await runtime.exec({ command: "true" }, f.root);
+		expect(f.exec).toHaveBeenCalledWith("/bin/sh", ["-c", "sync && echo 3 > /proc/sys/vm/drop_caches"], expect.objectContaining({ user: "root" }));
+		await runtime.idle();
+		await runtime.exec({ command: "true" }, f.root);
+		expect(f.createKernel.mock.calls[1]![0]).toHaveProperty("restore", { os: "saved" });
+		await runtime.idle();
+		f.createKernel.mockRejectedValueOnce(new Error("bad fingerprint"));
+		await runtime.exec({ command: "true" }, f.root);
+		expect(f.createKernel).toHaveBeenCalledTimes(4);
+		for (const [options] of f.createKernel.mock.calls) expect(options).toHaveProperty("distro", "/opt/unkernel/debian.erofs");
 	});
 	it("commits idle OS state without copying workspace, restores, and consumes the snapshot", async () => {
 		const f = await runtimeFixture(); const bytes = Buffer.alloc(1024 * 1024, 42);
@@ -88,7 +104,7 @@ describe("managed guest lifecycle", () => {
 	});
 });
 
-it("wires managed shell and canonical files, denies desktop, and forces Chromium pipe/proxy with a storage owner", async () => {
+it("wires managed shell and canonical files, denies desktop, and defaults Chromium to WebSocket/proxy with a storage owner", async () => {
 	const f = await runtimeFixture();
 	await symlink(f.root, path.join(f.base, "alias"));
 	const root = await realpath(path.join(f.base, "alias"));
@@ -102,9 +118,12 @@ it("wires managed shell and canonical files, denies desktop, and forces Chromium
 	const profile = path.join(f.base, "browser");
 	const old = { transport: process.env.PIM_BROWSER_TRANSPORT, proxy: process.env.PIM_BROWSER_PROXY_SERVER };
 	const env = { PIM_BROWSER_DATA_DIR: profile, PIM_UNKERNEL_SNAPSHOTS: f.options.snapshots, PIM_UNKERNEL_GUARD_DIR: f.options.guard };
-	const managed = await managedComputer(root, env, () => {});
+	delete process.env.PIM_BROWSER_TRANSPORT;
+	const managed = await managedComputer(root, { ...env, PIM_UNKERNEL_IMAGE: "/opt/unkernel/debian.erofs" }, () => {});
 	try {
-		expect(chromiumLaunchOptions(profile, false)).toEqual(expect.arrayContaining(["--remote-debugging-pipe", `--proxy-server=${managed.proxy.url}`, "--proxy-bypass-list=<-loopback>", "--password-store=basic", "--use-mock-keychain"]));
+		expect(managed.runtime.options.image).toBe("/opt/unkernel/debian.erofs");
+		expect(process.env.PIM_BROWSER_TRANSPORT).toBeUndefined();
+		expect(chromiumLaunchOptions(profile, false)).toEqual(expect.arrayContaining(["--remote-debugging-port=0", `--proxy-server=${managed.proxy.url}`, "--proxy-bypass-list=<-loopback>", "--password-store=basic", "--use-mock-keychain"]));
 		await expect(managedComputer(root, env, () => {})).rejects.toThrow("owned");
 		await prepareBrowserProfile(profile); expect((await stat(profile)).mode & 0o777).toBe(0o700);
 	} finally {
@@ -113,11 +132,37 @@ it("wires managed shell and canonical files, denies desktop, and forces Chromium
 	}
 });
 
+it("preserves explicit pipe transport opt-in", async () => {
+	const { base, root } = await fixture();
+	const old = { transport: process.env.PIM_BROWSER_TRANSPORT, proxy: process.env.PIM_BROWSER_PROXY_SERVER };
+	process.env.PIM_BROWSER_TRANSPORT = "pipe";
+	const managed = await managedComputer(root, { PIM_BROWSER_DATA_DIR: path.join(base, "browser") }, () => {});
+	try {
+		expect(process.env.PIM_BROWSER_TRANSPORT).toBe("pipe");
+		expect(chromiumLaunchOptions(path.join(base, "browser"), false)).toContain("--remote-debugging-pipe");
+	} finally {
+		await managed.close();
+		for (const [key, value] of [["PIM_BROWSER_TRANSPORT", old.transport], ["PIM_BROWSER_PROXY_SERVER", old.proxy]]) { if (value === undefined) delete process.env[key!]; else process.env[key!] = value; }
+	}
+});
+
 it.skipIf(!process.env.PIM_UNKERNEL_MODULE)("real pinned worker boots, snapshots, restores host files, and falls back from corruption", async () => {
 	const { base, root } = await fixture();
-	const runtime = new UnkernelRuntime({ root, snapshots: path.join(base, "snapshots"), guard: path.join(base, "guard") });
+	const runtime = new UnkernelRuntime({ root, snapshots: path.join(base, "snapshots"), guard: path.join(base, "guard"), image: process.env.PIM_UNKERNEL_IMAGE });
 	cleanups.push(() => runtime.close());
 	const machine: Machine = { backend: "unkernel", root, exec: (args, cwd) => runtime.exec(args, cwd) };
+	if (process.env.PIM_UNKERNEL_IMAGE) {
+		const distro = await runtime.exec({ command: "cat /usr/lib/kw-distro; id -u; for tool in apt apt-get curl sudo; do command -v \"$tool\" || exit; done; sudo -n true; test -w /workspace" }, root);
+		expect(distro.exitCode, distro.stderr).toBe(0);
+		expect(distro.stdout).toContain("debian\n1000\n");
+		for (const tool of ["apt", "apt-get", "curl", "sudo"]) expect(distro.stdout).toMatch(new RegExp("/[^\\n]*/" + tool + "\\n"));
+		if ((await runtime.exec({ command: "cat /usr/lib/kw-image" }, root)).stdout.includes("pim-managed-git-python3")) {
+			expect(await runtime.exec({ command: "git --version && python3 --version" }, root)).toMatchObject({ exitCode: 0, stdout: expect.stringMatching(/git version .*\nPython 3\./) });
+		}
+		// Install a local package without depending on a remote repository.
+		const install = await runtime.exec({ command: "mkdir -p /tmp/pkg/DEBIAN /tmp/pkg/usr/local/share; printf 'Package: pim-snapshot-test\\nVersion: 1\\nArchitecture: all\\nMaintainer: test <test@example.com>\\nDescription: snapshot test\\n' > /tmp/pkg/DEBIAN/control; echo installed > /tmp/pkg/usr/local/share/pim-snapshot-test; dpkg-deb --root-owner-group -b /tmp/pkg /tmp/pkg.deb && sudo -n apt-get install -y /tmp/pkg.deb", timeoutMs: 120_000 }, root);
+		expect(install.exitCode, install.stderr).toBe(0);
+	}
 	const first = await handle(machine, "exec", { command: "printf os-state > /tmp/os-proof; printf guest-data > proof; pwd; cat proof", cwd: "/workspace" });
 	expect(first).toMatchObject({ exitCode: 0, stdout: "/workspace\nguest-data" });
 	expect(await readFile(path.join(root, "proof"), "utf8")).toBe("guest-data");
@@ -129,9 +174,10 @@ it.skipIf(!process.env.PIM_UNKERNEL_MODULE)("real pinned worker boots, snapshots
 	expect((await stat(path.join(base, "snapshots", "guest.snapshot"))).size).toBe(initialSize);
 	const restored = await runtime.exec({ command: "cat /tmp/os-proof; cat proof; cat large > /dev/null; wc -c < large" }, root);
 	expect(restored).toMatchObject({ exitCode: 0, stdout: "os-statehost-update16777216\n" });
+	if (process.env.PIM_UNKERNEL_IMAGE) expect(await runtime.exec({ command: "dpkg-query -W -f '${Status}' pim-snapshot-test; cat /usr/local/share/pim-snapshot-test" }, root)).toMatchObject({ exitCode: 0, stdout: "install ok installedinstalled\n" });
 	await runtime.idle();
 	expect((await stat(path.join(base, "snapshots", "guest.snapshot"))).size).toBeLessThan(initialSize + 8 * 1024 * 1024);
 	await writeFile(path.join(base, "snapshots", "guest.snapshot"), "corrupt");
 	expect(await runtime.exec({ command: "test ! -e /tmp/os-proof && cat proof; wc -c < large" }, root)).toMatchObject({ exitCode: 0, stdout: "host-update16777216\n" });
 	expect((await readFile(path.join(root, "large"))).equals(Buffer.alloc(16 * 1024 * 1024, 71))).toBe(true);
-});
+}, 300_000);

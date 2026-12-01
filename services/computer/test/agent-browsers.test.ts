@@ -95,7 +95,7 @@ async function setup(options: { cookies?: Cookie[]; storage?: [string, string][]
 		link.receive(JSON.stringify({ type: "cdp", channel, data: JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) }));
 		for (let waited = 0; waited < 2_000; waited += 5) {
 			const answer = sent.find((message) => message.type === "cdp" && message.channel === channel && JSON.parse(message.data).id === id);
-			if (answer) return JSON.parse(answer.data).result;
+			if (answer) { const reply = JSON.parse(answer.data); if (reply.error) throw new Error(reply.error.message); return reply.result; }
 			await new Promise((resolve) => setTimeout(resolve, 5));
 		}
 		throw new Error(`no answer to ${method}`);
@@ -125,6 +125,24 @@ describe("a browser for each agent", () => {
 		expect(await call("browser_status", { thread: "chat-1", agent: "ada" })).toEqual({ available: true, running: true, agents: true });
 		// A chat of an agent with no browser yet: not running, though another agent's is.
 		expect((await call("browser_status", { thread: "chat-4", agent: "cy" })).running).toBe(false);
+	});
+
+	it("locks agent mutations until hand back and releases ownership on disconnect", async () => {
+		const { call, cdp } = await setup();
+		const agent = await call("browser_connect", { thread: "chat-1", agent: "ada" });
+		const viewer = await call("browser_connect", { thread: "chat-1" });
+		expect(await call("browser_control", { thread: "chat-1", channel: viewer.channel, mode: "user" })).toEqual({ userControlled: true });
+		await expect(call("browser_assert_control", { thread: "chat-1", agent: "ada" })).rejects.toThrow(/browser_user_controlled.*hand back/);
+		await expect(cdp(agent.channel, "Input.dispatchMouseEvent", { type: "mousePressed", x: 1, y: 1 })).rejects.toThrow(/browser_user_controlled/);
+		expect(await cdp(viewer.channel, "Input.insertText", { text: "signed in" })).toEqual({});
+		await expect(call("browser_stop", { thread: "chat-1", agent: "ada" })).rejects.toThrow(/browser_user_controlled/);
+		expect(await call("browser_assert_control", { thread: "chat-2", agent: "ada" })).toBeNull();
+		await call("browser_control", { thread: "chat-1", channel: viewer.channel, mode: "agent" });
+		expect(await call("browser_assert_control", { thread: "chat-1", agent: "ada" })).toBeNull();
+		await call("browser_control", { thread: "chat-1", channel: viewer.channel, mode: "user" });
+		await call("browser_disconnect", { channel: viewer.channel });
+		expect(await call("browser_assert_control", { thread: "chat-1", agent: "ada" })).toBeNull();
+		await expect(call("browser_control", { thread: "chat-1", channel: viewer.channel, mode: "user" })).rejects.toThrow(/disconnected/);
 	});
 
 	it("keeps an agent's windows and downloads in its context, and shows a chat's viewer only that chat's windows", async () => {

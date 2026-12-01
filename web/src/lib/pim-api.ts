@@ -1008,6 +1008,7 @@ export const BROWSER_LIVE_PATH = "/api/browser/live";
 
 /** What the browser's socket says: the page as a picture, which page it is, or what went wrong. */
 export type BrowserLiveMessage =
+  | { type: "control"; userControlled: boolean }
   | { type: "frame"; data: string; width: number; height: number }
   | { type: "page"; url: string; title: string }
   | { type: "error"; message: string };
@@ -1034,6 +1035,7 @@ export type BrowserInput =
       keyCode?: number;
       modifiers?: number;
     }
+  | { type: "control"; mode: "user" | "agent" }
   | { type: "text"; text: string }
   | { type: "navigate"; url: string }
   | { type: "back" | "forward" | "reload" };

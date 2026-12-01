@@ -38,7 +38,7 @@ export class ComputerError extends PimError {
 }
 
 export type ComputerInfo = { agent: string; hostname: string; platform: string; arch: string; user: string; root: string; browser: string | null; screen: boolean; desktop: boolean; protocol: number; connectedAt: number };
-export type BrowserLink = { send(data: string): void; close(): void; context?: string; note?: string };
+export type BrowserLink = { channel?: number; send(data: string): void; close(): void; context?: string; note?: string };
 export type FileEvent = { event: "file_changed"; path: string; [key: string]: unknown } | { event: "watch_error"; path: string; code: string | null };
 
 /** What a caller needs of a paired computer, wherever its socket is held: in this process (`ComputerConnection`) or in another one, over the bus (`RemoteComputer`). */
@@ -106,6 +106,8 @@ export class ComputerConnection implements Computer {
 	readonly connectedAt = Date.now();
 	readonly #pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 	readonly #screens = new Map<number, (data: string | Uint8Array | null) => void>();
+	readonly #browserOwners = new Map<string, number>();
+	readonly #browserScopes = new Map<number, string>();
 	readonly #cdp = new Map<number, (data: string | null) => void>();
 	readonly #appSockets = new Map<number, (data: Uint8Array | string | null) => void>();
 	#serial: Promise<unknown> = Promise.resolve();
@@ -181,6 +183,7 @@ export class ComputerConnection implements Computer {
 			const handler = this.#cdp.get(m.channel);
 			if (m.type === "cdp_closed") {
 				this.#cdp.delete(m.channel);
+				this.#releaseBrowser(m.channel);
 				handler?.(null);
 			} else handler?.(String(m.data));
 		} else if (m.type === "app_ws" || m.type === "app_ws_closed") {
@@ -216,6 +219,8 @@ export class ComputerConnection implements Computer {
 		}
 		for (const [c, h] of this.#screens) h(null), this.#screens.delete(c);
 		for (const [c, h] of this.#cdp) h(null), this.#cdp.delete(c);
+		this.#browserOwners.clear();
+		this.#browserScopes.clear();
 		for (const [c, h] of this.#appSockets) h(null), this.#appSockets.delete(c);
 	}
 
@@ -224,7 +229,40 @@ export class ComputerConnection implements Computer {
 	}
 
 	/** Calls the computer and waits for its answer. */
-	call<T = unknown>(op: string, args: Record<string, unknown> = {}, timeoutMs = FILE_CALL_MS): Promise<T> {
+	async call<T = unknown>(op: string, args: Record<string, unknown> = {}, timeoutMs = FILE_CALL_MS): Promise<T> {
+		const scope = String(args.thread ?? "");
+		if ((op === "browser_assert_control" || (op === "browser_stop" && args.user !== true)) && (this.#browserOwners.has("") || this.#browserOwners.has(scope))) throw new ComputerError(409, "browser_user_controlled The person is using this browser. Wait until they hand back control.");
+		if (op === "browser_assert_control") return null as T;
+		if (op !== "browser_control") return this.#request<T>(op, args, timeoutMs);
+		const channel = Number(args.channel);
+		const target = this.#browserScopes.get(channel);
+		if (target === undefined || !this.#cdp.has(channel)) throw new ComputerError(409, "Browser viewer disconnected");
+		if (args.mode !== "user" && args.mode !== "agent") throw new ComputerError(400, "Browser control mode must be user or agent");
+		const previous = this.#browserOwners.get(target);
+		if (previous !== undefined && previous !== channel) throw new ComputerError(409, "browser_user_controlled Another viewer has control");
+		if (args.mode === "user") this.#browserOwners.set(target, channel);
+		else this.#browserOwners.delete(target);
+		try {
+			await this.#request(op, args, timeoutMs);
+		} catch (error) {
+			// Older paired computers keep working; ownership is enforced by their Relay too.
+			if (!/ENOSYS|doesn.t know the call/.test(String(error))) {
+				if (!this.#cdp.has(channel)) this.#releaseBrowser(channel);
+				else if (previous === undefined) this.#browserOwners.delete(target);
+				else this.#browserOwners.set(target, previous);
+				throw error;
+			}
+		}
+		if (!this.#cdp.has(channel)) this.#releaseBrowser(channel);
+		return { userControlled: this.#browserOwners.get(target) === channel } as T;
+	}
+
+	#releaseBrowser(channel: number): void {
+		this.#browserScopes.delete(channel);
+		for (const [scope, owner] of this.#browserOwners) if (owner === channel) this.#browserOwners.delete(scope);
+	}
+
+	#request<T = unknown>(op: string, args: Record<string, unknown> = {}, timeoutMs = FILE_CALL_MS): Promise<T> {
 		if (this.#closed) return Promise.reject(new ComputerError(503, "The computer is offline."));
 		const id = newId("call");
 		return new Promise<T>((resolve, reject) => {
@@ -312,7 +350,9 @@ export class ComputerConnection implements Computer {
 	async openBrowser(handler: (data: string | null) => void, thread?: string, agent?: string): Promise<BrowserLink> {
 		const { channel, context, note } = await this.call<{ channel: number; context?: string; note?: string }>("browser_connect", { ...(thread ? { thread } : {}), ...(agent ? { agent } : {}) }, 120_000);
 		this.#cdp.set(channel, handler);
+		if (!agent) this.#browserScopes.set(channel, context ? (thread ?? "") : "");
 		return {
+			channel,
 			...(context ? { context } : {}),
 			...(note ? { note } : {}),
 			send: (data) => {
@@ -320,6 +360,7 @@ export class ComputerConnection implements Computer {
 			},
 			close: () => {
 				if (!this.#cdp.delete(channel)) return;
+				this.#releaseBrowser(channel);
 				void this.call("browser_disconnect", { channel, ...(thread ? { thread } : {}) }).catch(() => undefined);
 			},
 		};
@@ -475,7 +516,7 @@ export class RemoteComputer implements Computer {
 
 	async openBrowser(handler: (data: string | null) => void, thread?: string, agent?: string): Promise<BrowserLink> {
 		const id = newId("rb");
-		const opened = ((await this.#open(id, { op: "browser_open", id, ...(thread ? { thread } : {}), ...(agent ? { agent } : {}) }, (m) => this.#down(id, m, (d) => handler(d === null ? null : String(d))), 120_000 + 3_000)) ?? {}) as { context?: string; note?: string };
+		const opened = ((await this.#open(id, { op: "browser_open", id, ...(thread ? { thread } : {}), ...(agent ? { agent } : {}) }, (m) => this.#down(id, m, (d) => handler(d === null ? null : String(d))), 120_000 + 3_000)) ?? {}) as { channel?: number; context?: string; note?: string };
 		return { ...opened, send: (data) => this.#streams.has(id) && this.bus.publish(this.ownerId, { k: "data", id, dir: "up", binary: false, data }), close: () => this.#end(id) };
 	}
 
@@ -703,7 +744,7 @@ export class Relay {
 				case "browser_open": {
 					const transport = await link.openBrowser((data) => down(request.id, data), request.thread, request.agent);
 					this.#hosted.set(request.id, { up: (data) => transport.send(String(data)), close: () => (this.#hosted.delete(request.id), transport.close()) });
-					return { ok: true, result: { ...(transport.context ? { context: transport.context } : {}), ...(transport.note ? { note: transport.note } : {}) } };
+					return { ok: true, result: { ...(transport.channel !== undefined ? { channel: transport.channel } : {}), ...(transport.context ? { context: transport.context } : {}), ...(transport.note ? { note: transport.note } : {}) } };
 				}
 				case "appws_open": {
 					const transport = await link.openAppSocket(request.appId, request.path, request.headers, (data) => down(request.id, data));

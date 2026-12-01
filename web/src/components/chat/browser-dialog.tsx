@@ -116,6 +116,7 @@ function LiveBrowser({
   });
   const socket = useRef<WebSocket | null>(null);
   const keys = useRef<HTMLTextAreaElement | null>(null);
+  const [userControlled, setUserControlled] = useState(false);
   const [frame, setFrame] = useState<Frame | null>(null);
   const [page, setPage] = useState<{ url: string; title: string } | null>(null);
   const [address, setAddress] = useState("");
@@ -125,6 +126,9 @@ function LiveBrowser({
   const lastMove = useRef(0);
 
   useEffect(() => {
+    setUserControlled(false);
+    setStatus("connecting");
+    setFrame(null);
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const live = new WebSocket(
       `${scheme}://${location.host}${BROWSER_LIVE_PATH}?session=${encodeURIComponent(session)}`,
@@ -132,7 +136,9 @@ function LiveBrowser({
     socket.current = live;
     live.addEventListener("message", (event) => {
       const message = JSON.parse(event.data as string) as BrowserLiveMessage;
-      if (message.type === "frame") {
+      if (message.type === "control") {
+        setUserControlled(message.userControlled);
+      } else if (message.type === "frame") {
         setStatus("live");
         setFrame({
           url: `data:image/jpeg;base64,${message.data}`,
@@ -145,7 +151,10 @@ function LiveBrowser({
         setError(message.message);
       }
     });
-    live.addEventListener("close", () => setStatus("closed"));
+    live.addEventListener("close", () => {
+      setUserControlled(false);
+      setStatus("closed");
+    });
     return () => live.close();
   }, [session]);
 
@@ -161,7 +170,10 @@ function LiveBrowser({
   }, [page, editing]);
 
   const send = (input: BrowserInput) => {
-    if (socket.current?.readyState === WebSocket.OPEN)
+    if (
+      (input.type === "control" || userControlled) &&
+      socket.current?.readyState === WebSocket.OPEN
+    )
       socket.current.send(JSON.stringify(input));
   };
 
@@ -254,12 +266,20 @@ function LiveBrowser({
     <>
       <header className="flex h-11 shrink-0 items-center gap-1.5 border-b pr-1.5 pl-3">
         <Button
+          disabled={status !== "live"}
+          onClick={() =>
+            send({ type: "control", mode: userControlled ? "agent" : "user" })
+          }
+        >
+          {t(userControlled ? "computerHandBack" : "computerTakeOver")}
+        </Button>
+        <Button
           variant="ghost"
           size="icon"
           className="size-8 rounded-full text-muted-foreground"
           aria-label={t("browserBack")}
           title={t("browserBack")}
-          disabled={status !== "live"}
+          disabled={status !== "live" || !userControlled}
           onClick={() => send({ type: "back" })}
         >
           <ChevronLeft className="size-4" />
@@ -270,7 +290,7 @@ function LiveBrowser({
           className="size-8 rounded-full text-muted-foreground"
           aria-label={t("browserForward")}
           title={t("browserForward")}
-          disabled={status !== "live"}
+          disabled={status !== "live" || !userControlled}
           onClick={() => send({ type: "forward" })}
         >
           <ChevronRight className="size-4" />
@@ -281,7 +301,7 @@ function LiveBrowser({
           className="size-8 rounded-full text-muted-foreground"
           aria-label={t("browserReload")}
           title={t("browserReload")}
-          disabled={status !== "live"}
+          disabled={status !== "live" || !userControlled}
           onClick={() => send({ type: "reload" })}
         >
           <RefreshCw className="size-4" />
@@ -292,7 +312,7 @@ function LiveBrowser({
             className="h-8 w-full rounded-xl bg-muted px-3 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
             placeholder={t("browserAddressPlaceholder")}
             value={address}
-            disabled={status !== "live"}
+            disabled={status !== "live" || !userControlled}
             spellCheck={false}
             autoCapitalize="off"
             onFocus={(event) => {
@@ -342,6 +362,7 @@ function LiveBrowser({
             />
             <textarea
               ref={keys}
+              disabled={!userControlled}
               aria-label={t("browserKeyboard")}
               className="pointer-events-none absolute size-px opacity-0"
               autoCapitalize="off"

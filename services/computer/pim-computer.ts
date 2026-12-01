@@ -36,6 +36,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { type FSWatcher, realpathSync, statSync, watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 import type { TriggersHost, TriggersHostOptions } from "./triggers-host.ts";
 
@@ -179,8 +180,10 @@ export type BrowserChannel = { send(data: string): void; close(): void; readonly
 export class Link {
 	readonly #machine: Machine;
 	readonly #send: (message: string | Uint8Array) => void;
+	/** The viewer channel holding each window, or the shared browser, while the person uses it. */
+	readonly #browserOwners = new Map<string, number>();
 	/** The DevTools connections, by the thread they're for ("" for the primary browser). */
-	readonly #channels = new Map<string, { id: number; browser: BrowserChannel }>();
+	readonly #channels = new Map<string, { id: number; browser: BrowserChannel; scope?: string; viewer?: boolean }>();
 	#next = 1;
 	readonly #screens = new Map<number, ScreenChannel>();
 	/** The files the space watches, whose changes go to it as `event` messages. */
@@ -202,7 +205,14 @@ export class Link {
 		}
 		if (message.type === "cdp") {
 			const channel = [...this.#channels.values()].find((one) => one.id === message.channel);
-			if (channel && typeof message.data === "string") channel.browser.send(message.data);
+			if (channel && typeof message.data === "string") {
+				let command: { id?: number; sessionId?: string; method?: string };
+				try { command = JSON.parse(message.data); } catch { return; }
+				if (!command || typeof command !== "object") return;
+				if (!channel.viewer && this.#browserOwners.has(channel.scope ?? "") && /^(Input\.|DOM.setFileInputFiles|Page.navigate|Page.reload|Page.handleJavaScriptDialog|Target.createTarget|Target.closeTarget|Browser.close)/.test(command.method ?? "")) {
+					this.#send(JSON.stringify({ type: "cdp", channel: channel.id, data: JSON.stringify({ id: command.id, sessionId: command.sessionId, error: { code: -32000, message: "browser_user_controlled The person is using this browser. Wait until they hand back control." } }) }));
+				} else channel.browser.send(message.data);
+			}
 			return;
 		}
 		if (message.type === "screen") {
@@ -228,6 +238,7 @@ export class Link {
 	#closeChannel(key: string): void {
 		const channel = this.#channels.get(key);
 		this.#channels.delete(key);
+		for (const [scope, owner] of this.#browserOwners) if (owner === channel?.id) this.#browserOwners.delete(scope);
 		channel?.browser.close();
 	}
 
@@ -336,7 +347,7 @@ export class Link {
 			screen?.close();
 			return null;
 		}
-		if (!op.startsWith("browser_")) return handle(this.#machine, op, args);
+		if (op === "browser_path" || !op.startsWith("browser_")) return handle(this.#machine, op, args);
 		const browser = this.#machine.browser;
 		// A call that names a thread is for the browser of the agent it names (or, from a viewer, of the agent the thread browses as); never the primary one.
 		const thread = typeof args.thread === "string" && args.thread !== "" ? args.thread : undefined;
@@ -344,6 +355,22 @@ export class Link {
 		const agentBrowsers = thread === undefined ? undefined : this.#machine.agentBrowsers;
 		// A viewer of a thread's window (which names no agent) has a channel beside the agent's own, so watching doesn't cut the agent off.
 		const key = thread === undefined ? "" : agentBrowsers && !agent ? `view ${thread}` : thread;
+		if (op === "browser_control") {
+			const scope = agentBrowsers ? thread! : "";
+			const channel = Number(args.channel);
+			if (![...this.#channels.values()].some((one) => one.id === channel && one.viewer && one.scope === scope)) throw new CallError("Browser viewer disconnected", "EBROWSER");
+			const owner = this.#browserOwners.get(scope);
+			if (args.mode !== "user" && args.mode !== "agent") throw new CallError("Browser control mode must be user or agent", "EINVAL");
+			if (args.mode === "user") {
+				if (owner !== undefined && owner !== channel) throw new CallError("browser_user_controlled Another viewer has control", "EBUSY");
+				this.#browserOwners.set(scope, channel);
+			} else if (owner === channel) this.#browserOwners.delete(scope);
+			return { userControlled: this.#browserOwners.get(scope) === channel };
+		}
+		if (op === "browser_assert_control" || (op === "browser_stop" && args.user !== true)) {
+			if (this.#browserOwners.has(agentBrowsers ? thread! : "")) throw new CallError("browser_user_controlled The person is using this browser. Wait until they hand back control.", "EBUSY");
+			if (op === "browser_assert_control") return null;
+		}
 		if (op === "browser_status") {
 			const running = agentBrowsers ? await agentBrowsers.running(thread!, agent) : browser ? await browser.running() : false;
 			// `agents` says the agents browse in a browser of their own here, never in the primary one.
@@ -360,10 +387,11 @@ export class Link {
 				const onClose = () => {
 					if (this.#channels.get(key)?.id !== id) return;
 					this.#channels.delete(key);
+					for (const [scope, owner] of this.#browserOwners) if (owner === id) this.#browserOwners.delete(scope);
 					this.#send(JSON.stringify({ type: "cdp_closed", channel: id }));
 				};
 				const link: BrowserChannel & { context?: string } = await (agentBrowsers ? agentBrowsers.connect(thread!, agent, onMessage, onClose) : browser.connect(onMessage, onClose));
-				this.#channels.set(key, { id, browser: link });
+				this.#channels.set(key, { id, browser: link, scope: agentBrowsers ? thread! : "", viewer: !agent });
 				return { channel: id, ...(link.context ? { context: link.context } : {}), ...(link.note ? { note: link.note } : {}) };
 			}
 			case "browser_disconnect": {
@@ -845,6 +873,13 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 	const at = String(args.path ?? WORKSPACE);
 	try {
 		switch (op) {
+			case "browser_path": {
+				const resolved = await fs.realpath(await local(machine, args.path));
+				if (resolved !== machine.root && !resolved.startsWith(`${machine.root}${path.sep}`)) throw new CallError(`${String(args.path)} leads outside ${WORKSPACE}`, "EACCES");
+				const stat = await fs.stat(resolved);
+				if (args.directory === true ? !stat.isDirectory() : !stat.isFile()) throw new CallError("The browser bridge requires a regular file for uploads or a directory for downloads", "EINVAL");
+				return { path: resolved };
+			}
 			case "stat": {
 				const file = await local(machine, args.path);
 				const stat = await fs.stat(file);
@@ -1515,6 +1550,122 @@ async function keepSessions(profile: string): Promise<void> {
 	await fs.writeFile(file, JSON.stringify(preferences));
 }
 
+/** Launch flags shared by the paired TCP browser and the managed pipe browser. */
+export function chromiumLaunchOptions(
+	profile: string,
+	headful: boolean,
+	pipe = process.env.PIM_BROWSER_TRANSPORT === "pipe",
+	proxy = process.env.PIM_BROWSER_PROXY_SERVER,
+): string[] {
+	return [
+		pipe ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
+		"--disable-blink-features=AutomationControlled",
+		"--user-data-dir=" + profile,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--password-store=basic",
+		"--use-mock-keychain",
+		"--disable-dev-shm-usage",
+		"--window-size=1280,800",
+		...(headful ? [] : ["--headless=new"]),
+		...(process.getuid?.() === 0 ? ["--no-sandbox"] : []),
+		...(proxy ? ["--proxy-server=" + proxy, "--proxy-bypass-list=<-loopback>", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] : []),
+	];
+}
+
+export async function prepareBrowserProfile(profile: string): Promise<void> {
+	await fs.mkdir(profile, { recursive: true, mode: 0o700 });
+	await fs.chmod(profile, 0o700);
+}
+
+/** Pipe CDP uses null-delimited JSON on Chrome's fd 3 and 4, with ids isolated for each relay connection. */
+export function pipeBrowser(executable: string, profile: string, headful: boolean, restore: boolean): BrowserHost {
+	let child: import("node:child_process").ChildProcess | undefined;
+	let starting: Promise<void> | undefined;
+	let next = 0;
+	const peers = new Set<{ message(data: string): void; closed(): void }>();
+	const pending = new Map<number, { peer: { message(data: string): void }; id: number }>();
+	const start = async () => {
+		await prepareBrowserProfile(profile);
+		if (restore) await keepSessions(profile);
+		const { spawn } = await import("node:child_process");
+		const proc = spawn(executable, chromiumLaunchOptions(profile, headful, true), { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+		child = proc;
+		let buffer = "";
+		const decoder = new StringDecoder("utf8");
+		proc.stdio[4]!.on("data", (chunk: Buffer) => {
+			buffer += decoder.write(chunk);
+			let end: number;
+			while ((end = buffer.indexOf("\0")) !== -1) {
+				const raw = buffer.slice(0, end);
+				buffer = buffer.slice(end + 1);
+				if (!raw) continue;
+				const message = JSON.parse(raw);
+				if (message.id !== undefined) {
+					const reply = pending.get(message.id);
+					pending.delete(message.id);
+					if (reply) reply.peer.message(JSON.stringify({ ...message, id: reply.id }));
+				} else for (const peer of peers) peer.message(raw);
+			}
+		});
+		const closed = () => {
+			if (child === proc) child = undefined;
+			pending.clear();
+			for (const peer of peers) peer.closed();
+			peers.clear();
+		};
+		proc.once("exit", closed);
+		proc.once("error", closed);
+		proc.stdio[3]!.on("error", () => {});
+		await new Promise<void>((resolve, reject) => {
+			proc.once("spawn", resolve);
+			proc.once("error", reject);
+		});
+	};
+	return {
+		running: async () => child !== undefined,
+		stop: async () => {
+			const proc = child;
+			if (!proc) return;
+			(proc.stdio[3] as import("node:stream").Writable).write(JSON.stringify({ id: ++next, method: "Browser.close" }) + "\0");
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(() => {
+					proc.kill("SIGKILL");
+					resolve();
+				}, 5_000);
+				proc.once("exit", () => {
+					clearTimeout(timer);
+					resolve();
+				});
+			});
+		},
+		async connect(message, closed) {
+			if (!child)
+				await (starting ??= start().finally(() => {
+					starting = undefined;
+				}));
+			const peer = { message, closed };
+			peers.add(peer);
+			return {
+				send(raw) {
+					const message = JSON.parse(raw);
+					if (message.id !== undefined) {
+						const id = ++next;
+						pending.set(id, { peer, id: message.id });
+						message.id = id;
+					}
+					(child?.stdio[3] as import("node:stream").Writable | undefined)?.write(JSON.stringify(message) + "\0");
+				},
+				close() {
+					peers.delete(peer);
+					for (const [id, request] of pending) if (request.peer === peer) pending.delete(id);
+					closed();
+				},
+			};
+		},
+	};
+}
+
 /**
  * The computer's own Chrome, with a profile of its own that keeps what's
  * signed in there between runs. It starts when the space first connects to
@@ -1527,6 +1678,7 @@ async function keepSessions(profile: string): Promise<void> {
  * that end with it.
  */
 function localBrowser(executable: string, profile: string, headful: boolean, log: (line: string) => void, restore = true): BrowserHost {
+	if (process.env.PIM_BROWSER_TRANSPORT === "pipe") return pipeBrowser(executable, profile, headful, restore);
 	let child: import("node:child_process").ChildProcess | undefined;
 	let starting: Promise<string> | undefined;
 	let connections = 0;
@@ -1552,25 +1704,10 @@ function localBrowser(executable: string, profile: string, headful: boolean, log
 
 	const start = async (): Promise<string> => {
 		const { spawn } = await import("node:child_process");
-		await fs.mkdir(profile, { recursive: true });
+		await prepareBrowserProfile(profile);
 		await fs.rm(portFile, { force: true });
 		if (restore) await keepSessions(profile);
-		const args = [
-			"--remote-debugging-port=0",
-			// Chrome started with the flag above tells pages it's automated (`navigator.webdriver`), and Google's sign-in turns it away.
-			"--disable-blink-features=AutomationControlled",
-			`--user-data-dir=${profile}`,
-			"--no-first-run",
-			"--no-default-browser-check",
-			"--password-store=basic",
-			"--use-mock-keychain",
-			"--disable-dev-shm-usage",
-			"--window-size=1280,800",
-			...(headful ? [] : ["--headless=new"]),
-			// Chrome's sandbox can't run as root, as in a container.
-			...(process.getuid?.() === 0 ? ["--no-sandbox"] : []),
-			// No page to open: it opens the pages it had (`keepSessions`), which another page would join each time.
-		];
+		const args = chromiumLaunchOptions(profile, headful);
 		log(`Starting the browser: ${executable}`);
 		const started = spawn(executable, args, { stdio: ["ignore", "ignore", "pipe"] });
 		child = started;
@@ -1614,6 +1751,7 @@ function localBrowser(executable: string, profile: string, headful: boolean, log
 		running: async () => (await running()) !== undefined,
 		stop,
 		async connect(onMessage, onClose) {
+			await prepareBrowserProfile(profile);
 			clearTimeout(idle);
 			const address = (await running()) ?? (await (starting ??= start().finally(() => (starting = undefined))));
 			const socket = new WebSocket(address);

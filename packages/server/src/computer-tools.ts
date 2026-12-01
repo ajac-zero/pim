@@ -450,13 +450,24 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 		}
 	};
 	const asBrowser: BrowserComputer = {
+		assertControl: async (thread) => {
+			await perThread(thread, (t) => current!.call("browser_assert_control", t ? scoped(t) : {}).catch((error) => {
+				if (!/ENOSYS|doesn.t know the call/.test(String(error))) throw error;
+			}));
+		},
 		paired: () => current !== null,
 		status: () => ({ state: current ? "online" : "offline" }),
 		browserStatus: (thread) => (current ? perThread(thread, (t) => current!.call("browser_status", t ? scoped(t) : {})) : Promise.resolve({ available: false, running: false })),
 		stopBrowser: async (thread) => void (await current?.call("browser_stop", thread ? scoped(thread) : {}).catch(() => undefined)),
 		fs: { mkdir: async (path, options) => void (await current!.call("mkdir", { path, recursive: options.recursive })) },
-		localPath: async (path) => {
-			await current!.call("stat", { path });
+		localPath: async (path, directory = false) => {
+			const resolved = await current!.call<{ path: string }>("browser_path", { path, directory }).catch((error) => {
+				if (!/ENOSYS|doesn.t know the call/.test(String(error))) throw error;
+				return null;
+			});
+			if (resolved) return resolved.path;
+			const stat = await current!.call<{ isFile: boolean; isDirectory: boolean }>("stat", { path });
+			if (directory ? !stat.isDirectory : !stat.isFile) throw new Error("The browser bridge requires a regular file for uploads or a directory for downloads");
 			const rest = posix.relative(FILES_ROOT, posix.resolve(path));
 			if (rest === "") return root;
 			const sep = root.includes("\\") ? "\\" : "/";
@@ -490,7 +501,10 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			tool: action,
 			resource: { tool: action },
 			args,
-			prepare: () => browse(api, (chat) => prepare(chat)),
+			prepare: () => browse(api, async (chat) => {
+				await asBrowser.assertControl?.(chat);
+				return prepare(chat);
+			}),
 			run: async () => (await browse(api, async (chat) => ({ text: await run(chat) }))),
 		});
 

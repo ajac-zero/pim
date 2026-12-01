@@ -190,7 +190,7 @@ it("spawns the interactive shell inside the guest and prevents idle snapshots un
 	const kernel = await f.createKernel({});
 	f.createKernel.mockResolvedValueOnce(Object.assign(kernel, { spawn }));
 	await f.runtime.openTerminal(100, 40);
-	expect(spawn).toHaveBeenCalledWith("/bin/sh", ["-l"], { cwd: "/workspace", env: { PIM_WORKSPACE: "/workspace" }, cols: 100, rows: 40 });
+	expect(spawn).toHaveBeenCalledWith("/bin/bash", ["-l"], { cwd: "/workspace", env: { PIM_WORKSPACE: "/workspace", TERM: "xterm-256color" }, cols: 100, rows: 40 });
 	await f.runtime.idle();
 	expect(kernel.snapshot).not.toHaveBeenCalled();
 	await f.runtime.close();

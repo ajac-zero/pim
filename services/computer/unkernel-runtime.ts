@@ -147,7 +147,8 @@ export class UnkernelRuntime {
 			try {
 				const guest = await this.#boot();
 				if (!guest.spawn) throw new Error("The installed unkernel SDK does not support PTYs");
-				const pty = await guest.spawn("/bin/sh", ["-l"], { cwd: "/workspace", env: { PIM_WORKSPACE: "/workspace" }, cols, rows });
+				// bash, not /bin/sh: the guest's /etc/profile.d/kw-prompt.sh sets a bash-style PS1 (\[ \] \w), which Debian's sh (dash) prints literally.
+				const pty = await guest.spawn("/bin/bash", ["-l"], { cwd: "/workspace", env: { PIM_WORKSPACE: "/workspace", TERM: "xterm-256color" }, cols, rows });
 				this.#ptys.add(pty);
 				void pty.ended.catch(() => {}).finally(() => { this.#ptys.delete(pty); this.#armIdle(); });
 				return pty;

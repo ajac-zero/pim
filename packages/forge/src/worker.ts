@@ -550,7 +550,8 @@ export class ForgeWorker {
 			const session = (await q.query<Row>("select session_id from pim_forge.forge_harness_sessions where thread_id = $1 and harness = $2", [threadId, t.harness])).rows[0];
 			await store.setState(q, threadId, "running");
 			await store.appendEvent(q, threadId, { kind: "thread.turn_started", data: { operationId: item.operationId, harness: t.harness } });
-			if (item.payload?.prompt && !item.operationId.startsWith("resume-") && !item.operationId.startsWith("retry-")) await store.appendEvent(q, threadId, { kind: "message", role: "user", data: { text: item.payload.prompt, operationId: item.operationId } });
+			// An input that is tried again (the harness was busy, or the thread failed before its turn and was continued) reaches here once for each try; its message is written once, under a cursor of its own.
+			if (item.payload?.prompt && !item.operationId.startsWith("resume-") && !item.operationId.startsWith("retry-")) await store.appendEvent(q, threadId, { kind: "message", role: "user", sourceCursor: `user:${item.operationId}`, data: { text: item.payload.prompt, operationId: item.operationId } });
 			return { thread: t, sessionId: (session?.session_id as string | undefined) ?? null };
 		});
 		if (!prep) return true;

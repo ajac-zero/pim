@@ -1011,6 +1011,7 @@ export type BrowserLiveMessage =
   | { type: "control"; userControlled: boolean }
   | { type: "frame"; data: string; width: number; height: number }
   | { type: "page"; url: string; title: string }
+  | { type: "clipboard"; text: string }
   | { type: "error"; message: string };
 
 /** What the person does in the browser, in DevTools' terms (src/browser.ts's `BrowserInput`). */
@@ -1036,6 +1037,7 @@ export type BrowserInput =
       modifiers?: number;
     }
   | { type: "control"; mode: "user" | "agent" }
+  | { type: "copy" }
   | { type: "text"; text: string }
   | { type: "navigate"; url: string }
   | { type: "back" | "forward" | "reload" };

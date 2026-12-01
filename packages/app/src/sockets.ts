@@ -187,6 +187,24 @@ async function viewScreen(app: App, p: Principal, ws: WebSocket, url: URL): Prom
 	ws.on("error", () => undefined);
 }
 
+// Runs in the remote page, following focus into same-origin frames and shadow roots.
+export const BROWSER_SELECTION_EXPRESSION = `(() => {
+  let doc = document;
+  let el = doc.activeElement;
+  while (el) {
+    if (el.shadowRoot?.activeElement) { el = el.shadowRoot.activeElement; continue; }
+    try {
+      if (el.contentDocument) { doc = el.contentDocument; el = doc.activeElement; continue; }
+    } catch {}
+    break;
+  }
+  if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA") &&
+      typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+    return el.value.slice(el.selectionStart, el.selectionEnd);
+  }
+  return doc.defaultView?.getSelection()?.toString() || "";
+})()`;
+
 /**
  * Taking the agent's browser over: the page as JPEG frames (`{type:"frame"}`), the page's address and title (`{type:"page"}`), and the viewer's mouse
  * and keyboard as DevTools input. The Relay speaks DevTools itself over the computer's `cdp` channel, so no Runner or Harness is in this path.
@@ -250,8 +268,11 @@ async function viewBrowser(app: App, p: Principal, ws: WebSocket, url: URL): Pro
 			return;
 		}
 		if (!userControlled) return;
-		if (input.type === "mouse") void command("Input.dispatchMouseEvent", { type: input.event, x: input.x, y: input.y, button: input.button ?? "none", clickCount: input.clickCount ?? 0, deltaX: input.deltaX ?? 0, deltaY: input.deltaY ?? 0, modifiers: input.modifiers ?? 0 });
-		else if (input.type === "key") void command("Input.dispatchKeyEvent", { type: input.event, key: input.key, code: input.code, ...(input.text ? { text: input.text } : {}), windowsVirtualKeyCode: input.keyCode ?? 0, modifiers: input.modifiers ?? 0 });
+		if (input.type === "copy") {
+			const result = await command("Runtime.evaluate", { expression: BROWSER_SELECTION_EXPRESSION, returnByValue: true });
+			if (userControlled) send({ type: "clipboard", text: typeof result?.result?.value === "string" ? result.result.value : "" });
+		} else if (input.type === "mouse") void command("Input.dispatchMouseEvent", { type: input.event, x: input.x, y: input.y, button: input.button ?? "none", buttons: input.event === "mouseReleased" ? 0 : input.button === "left" ? 1 : input.button === "right" ? 2 : input.button === "middle" ? 4 : 0, clickCount: input.clickCount ?? 0, deltaX: input.deltaX ?? 0, deltaY: input.deltaY ?? 0, modifiers: input.modifiers ?? 0 });
+		else if (input.type === "key") void command("Input.dispatchKeyEvent", { type: input.event, key: input.key, code: input.code, ...(input.text ? { text: input.text } : {}), windowsVirtualKeyCode: input.keyCode ?? 0, modifiers: input.modifiers ?? 0, ...(input.event === "keyDown" && input.key?.toLowerCase() === "a" && (input.modifiers & 6) && !(input.modifiers & 1) ? { commands: ["selectAll"] } : {}) });
 		else if (input.type === "text" && typeof input.text === "string") void command("Input.insertText", { text: input.text });
 		else if (input.type === "navigate" && typeof input.url === "string") void command("Page.navigate", { url: input.url });
 		else if (input.type === "reload") void command("Page.reload");

@@ -124,6 +124,7 @@ function LiveBrowser({
   const [status, setStatus] = useState<Status>("connecting");
   const [error, setError] = useState<string | null>(null);
   const lastMove = useRef(0);
+  const copyPending = useRef(false);
 
   useEffect(() => {
     setUserControlled(false);
@@ -138,6 +139,7 @@ function LiveBrowser({
       const message = JSON.parse(event.data as string) as BrowserLiveMessage;
       if (message.type === "control") {
         setUserControlled(message.userControlled);
+        if (!message.userControlled) copyPending.current = false;
       } else if (message.type === "frame") {
         setStatus("live");
         setFrame({
@@ -145,6 +147,20 @@ function LiveBrowser({
           width: message.width,
           height: message.height,
         });
+      } else if (message.type === "clipboard") {
+        if (!copyPending.current) return;
+        copyPending.current = false;
+        if (message.text) {
+          void (async () => {
+            try {
+              await navigator.clipboard.writeText(message.text);
+            } catch {
+              setError(
+                "Could not write to your clipboard. Check clipboard permissions.",
+              );
+            }
+          })();
+        }
       } else if (message.type === "page") {
         setPage({ url: message.url, title: message.title });
       } else {
@@ -152,10 +168,14 @@ function LiveBrowser({
       }
     });
     live.addEventListener("close", () => {
+      copyPending.current = false;
       setUserControlled(false);
       setStatus("closed");
     });
-    return () => live.close();
+    return () => {
+      copyPending.current = false;
+      live.close();
+    };
   }, [session]);
 
   useEffect(() => {
@@ -194,7 +214,11 @@ function LiveBrowser({
     (event: PointerEvent<HTMLImageElement>) => {
       if (!frame) return;
       event.preventDefault();
-      if (kind === "mousePressed") keys.current?.focus({ preventScroll: true });
+      if (kind === "mousePressed") {
+        keys.current?.focus({ preventScroll: true });
+        if (userControlled)
+          event.currentTarget.setPointerCapture?.(event.pointerId);
+      }
       send({
         type: "mouse",
         event: kind,
@@ -234,7 +258,17 @@ function LiveBrowser({
     (event: KeyboardEvent<HTMLTextAreaElement>) => {
       // Phones' keyboards say little in key events; what they type comes as input.
       if (event.key === "Unidentified" || event.key === "Process") return;
+      const shortcut = (event.ctrlKey || event.metaKey) && !event.altKey;
+      // Let the local browser deliver its clipboard data through onPaste.
+      if (shortcut && event.key.toLowerCase() === "v") return;
       event.preventDefault();
+      if (shortcut && event.key.toLowerCase() === "c") {
+        if (kind === "keyDown" && userControlled && !event.repeat) {
+          copyPending.current = true;
+          send({ type: "copy" });
+        }
+        return;
+      }
       const printable =
         event.key.length === 1 && !event.ctrlKey && !event.metaKey;
       const text = printable

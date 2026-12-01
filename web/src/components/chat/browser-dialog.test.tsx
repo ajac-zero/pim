@@ -80,3 +80,95 @@ it("watches without input, takes over explicitly, hands back, and closes the liv
   cleanup();
   expect(socket.readyState).toBe(3);
 });
+
+it.each(["ctrlKey", "metaKey"])(
+  "copies remote selections with %s and preserves paste",
+  async (modifier) => {
+    vi.stubGlobal("WebSocket", Socket);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <BrowserDialog session="chat" open onOpenChange={() => {}} />
+        </QueryClientProvider>,
+      );
+      const socket = Socket.current;
+      await act(async () => {
+        socket.message({
+          type: "frame",
+          data: "jpeg",
+          width: 800,
+          height: 600,
+        });
+        socket.message({ type: "control", userControlled: true });
+      });
+      const image = screen.getByRole("img");
+      const capture = vi.fn();
+      Object.defineProperty(image, "setPointerCapture", {
+        configurable: true,
+        value: capture,
+      });
+      fireEvent.pointerDown(image, { button: 0, pointerId: 1 });
+      fireEvent.pointerMove(image, { buttons: 1, clientX: 20, clientY: 20 });
+      fireEvent.pointerUp(image, { button: 0 });
+      expect(capture).toHaveBeenCalled();
+      expect(socket.sent).toContainEqual(
+        expect.objectContaining({ type: "mouse", event: "mousePressed" }),
+      );
+      expect(socket.sent).toContainEqual(
+        expect.objectContaining({
+          type: "mouse",
+          event: "mouseMoved",
+          button: "left",
+        }),
+      );
+      expect(socket.sent).toContainEqual(
+        expect.objectContaining({ type: "mouse", event: "mouseReleased" }),
+      );
+      socket.sent = [];
+      const keyboard = screen.getByRole("textbox", { name: "browserKeyboard" });
+      fireEvent.keyDown(keyboard, { key: "c", [modifier]: true });
+      fireEvent.keyUp(keyboard, { key: "c", [modifier]: true });
+      expect(socket.sent).toEqual([{ type: "copy" }]);
+      await act(async () =>
+        socket.message({ type: "clipboard", text: "remote text" }),
+      );
+      expect(writeText).toHaveBeenCalledWith("remote text");
+      fireEvent.keyDown(keyboard, { key: "c", [modifier]: true });
+      await act(async () => socket.message({ type: "clipboard", text: "" }));
+      expect(writeText).toHaveBeenCalledTimes(1);
+      writeText.mockRejectedValueOnce(new Error("denied"));
+      fireEvent.keyDown(keyboard, { key: "c", [modifier]: true });
+      await act(async () =>
+        socket.message({ type: "clipboard", text: "denied" }),
+      );
+      expect(screen.getByText(/Check clipboard permissions/)).toBeDefined();
+      expect(fireEvent.keyDown(keyboard, { key: "v", [modifier]: true })).toBe(
+        true,
+      );
+      fireEvent.paste(keyboard, {
+        clipboardData: { getData: () => "local text" },
+      });
+      expect(socket.sent.at(-1)).toEqual({ type: "text", text: "local text" });
+      fireEvent.keyDown(keyboard, { key: "a", code: "KeyA", [modifier]: true });
+      expect(socket.sent.at(-1)).toMatchObject({ type: "key", key: "a" });
+      fireEvent.keyDown(keyboard, { key: "c", [modifier]: true });
+      await act(async () => {
+        socket.message({ type: "control", userControlled: false });
+        socket.message({ type: "clipboard", text: "stale" });
+      });
+      expect(writeText).toHaveBeenCalledTimes(2);
+      const count = socket.sent.length;
+      fireEvent.keyDown(keyboard, { key: "c", [modifier]: true });
+      expect(socket.sent).toHaveLength(count);
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  },
+);

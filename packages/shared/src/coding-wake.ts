@@ -36,7 +36,7 @@ export function codingWakeText(f: CodingWakeFacts): string {
 		`Link: ${f.origin?.replace(/\/$/, "") ?? ""}${codingThreadPath(f.threadId)}`,
 	];
 	if (f.detail) lines.push(`Detail: ${f.detail}`);
-	if (f.outcome === "failed") lines.push("This looks like a failure. If it is transient (workspace, manager or harness error), retry once by starting a fresh thread with the same task; if it fails again, tell the person.");
+	if (f.outcome === "failed") lines.push("This looks like a failure. The thread keeps its workspace, branch, transcript and saved harness session, so once the blocker is cleared continue the same thread with coding_steer; it resumes in place. Start a fresh thread with the same task only if coding_steer reports workspace_not_running (the workspace cannot be made again); if that fails too, tell the person.");
 	if (f.checkpoint) lines.push(`Its changes are committed as ${f.checkpoint.slice(0, 12)}.`);
 	if (f.said) lines.push("It last said:", f.said);
 	lines.push(

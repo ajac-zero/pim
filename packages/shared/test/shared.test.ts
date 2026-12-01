@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { codingWakeText } from "../src/coding-wake";
 import { base64UrlDecode, base64UrlEncode } from "../src/encoding";
 import { apiKeyProblem, HARNESS_API_KEYS } from "../src/harnesses";
 import { dispatch, HttpError, match, type Route, routeOf } from "../src/http";
@@ -249,5 +250,17 @@ describe("maskCode", () => {
 	it("keeps an unclosed backtick, and a fence's longer closing line", () => {
 		expect(maskCode("it` is")).toBe("it` is");
 		expect(maskCode("````\n```\n````\nx")).toBe("    \n   \n    \nx");
+	});
+});
+
+describe("the wake for a coding thread that failed", () => {
+	const facts = { threadId: "t1", outcome: "failed", state: "failed", spentUsd: 0, budgetUsd: null, origin: null } as const;
+
+	it("tells the agent to continue the same thread, and to start a fresh one only when its workspace can't be made again", () => {
+		const text = codingWakeText(facts);
+		expect(text).toContain("continue the same thread with coding_steer");
+		expect(text).toContain("only if coding_steer reports workspace_not_running");
+		expect(text).not.toContain("retry once");
+		expect(codingWakeText({ ...facts, outcome: "completed", state: "idle" })).not.toContain("workspace_not_running");
 	});
 });

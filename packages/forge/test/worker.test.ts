@@ -179,6 +179,34 @@ describe("sandbox harness turns", () => {
 		expect(await w.reap()).not.toContain(threadId);
 	});
 
+	it("puts a steer in the transcript once, however many times it is tried again after the thread failed early or the harness was busy", async () => {
+		const port = new ScriptedPort([{ outcome: "completed", text: "first" }, { outcome: "busy", detail: "login in use" }, { outcome: "busy", detail: "login in use" }, { outcome: "busy", detail: "login in use" }, { outcome: "completed", text: "second" }]);
+		const w = s.worker({ turns: { "claude-code": port } });
+		const { threadId } = await s.forge.start(ada, startReq("steer-once", { harness: "claude-code" }));
+		await w.step(threadId);
+		const sent = async () => (await s.forge.transcript(ada, threadId, { role: "user" })).events.filter((e) => e.data.operationId === "steer-once-retry");
+		// Its sandbox is given back, and the person's quota refuses a new one: the steer finds the thread failing before its turn.
+		s.advance(121_000);
+		expect(await w.reap()).toContain(threadId);
+		await s.pool.query("insert into pim_forge.forge_quotas values ('user', 'ada', 0, null, null) on conflict (subject_type, subject_id) do update set max_concurrent = 0");
+		try {
+			await s.forge.steer(ada, threadId, "Retry: the previous attempt failed", "steer-once-retry");
+			await w.step(threadId);
+			expect(await s.store.get(threadId)).toMatchObject({ state: "failed", stateReason: "compute_quota" });
+		} finally {
+			await s.pool.query("delete from pim_forge.forge_quotas where subject_id = 'ada'");
+		}
+		// Continued, it provisions again and the harness is busy three times; the steer waits each time and is tried again, and then it runs.
+		await s.forge.continueThread(ada, threadId, "steer-once-continue");
+		for (let i = 0; i < 3; i++) {
+			expect(await w.step(threadId)).toBe("retry");
+			expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: "harness_busy" });
+		}
+		expect(await w.step(threadId)).toBe("done");
+		expect(port.calls.filter((c) => c.operationId === "steer-once-retry")).toHaveLength(4);
+		expect(await sent()).toHaveLength(1);
+	});
+
 	it("keeps a sandbox it could not delete, and its slot, for the next sweep instead of forgetting it", async () => {
 		const port = new ScriptedPort([{ outcome: "completed", text: "done" }]);
 		const real = s.sandboxes;

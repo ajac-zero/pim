@@ -95,7 +95,7 @@ describe("the repository's layout", () => {
 
 	it("builds each image and Compose service from paths that exist", () => {
 		const missing: string[] = [];
-		for (const dockerfile of ["deploy/Dockerfile.server", "deploy/Dockerfile.web", "deploy/Dockerfile.computer", "services/deploy-broker/Dockerfile"]) {
+		for (const dockerfile of ["deploy/Dockerfile.server", "deploy/Dockerfile.web", "deploy/Dockerfile.computer", "deploy/Dockerfile.pimos", "services/deploy-broker/Dockerfile"]) {
 			expect(exists(dockerfile), dockerfile).toBe(true);
 			for (const source of copySources(dockerfile, root)) if (source !== "." && !exists(source)) missing.push(`${dockerfile}: COPY ${source}`);
 		}

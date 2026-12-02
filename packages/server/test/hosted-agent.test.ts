@@ -121,6 +121,11 @@ real("an app with a backend, deployed by an agent", () => {
 	}, 240_000);
 
 	it("shows the agent the backend's state and stops it; the person runs a version again", async () => {
+		// Persisted static artifacts remain API-compatible, but backend discovery never exposes them as a specialized static-app tool.
+		const p = { kind: "agent", ownerId, agentId: "pim" } as never;
+		await app.apps.create(p, { title: "Legacy static page", kind: "html", files: { "index.html": "<p>Kept for compatibility</p>" } });
+		await (await ask("which backend apps exist", toolUse(fauxToolCall("app_backends", {}))))();
+		expect(JSON.parse((await results("app_backends")).at(-1)!)).toMatchObject({ apps: [{ id: appId, kind: "backend", link: `/artifacts/${appId}` }] });
 		const end = await ask("how is it", toolUse(fauxToolCall("app_logs", { id: appId })));
 		await end();
 		expect((await results("app_logs"))[0]).toMatch(/^running, restarted 0 times, version 1\./);
@@ -156,21 +161,7 @@ real("an app with a backend, deployed by an agent", () => {
 		await waitFor("the new version to answer", async () => ((await web.call("GET", path)).json === "hello from the backend / v2" ? true : undefined), 30_000);
 		expect((await d.stack.admin.query("SELECT latest_version, kind FROM pim_app.artifacts WHERE id = $1", [appId])).rows[0]).toEqual({ latest_version: 2, kind: "backend" });
 	}, 240_000);
-	it("copies one of the person's files into an app, a picture as bytes, and shows it inline", async () => {
-		const end = await ask("make a page with the picture", toolUse(fauxToolCall("app_create", { title: "Pic", kind: "html", files: { "index.html": '<!doctype html><img src="images/dot.png">' }, copy_files: [{ path: "images/dot.png", from_file: "/workspace/site/images/dot.png" }, { path: "notes.txt", from_file: "/workspace/site/version.txt" }] }), fauxToolCall("app_create", { title: "Bad", kind: "html", files: { "index.html": "<p>x</p>" }, copy_files: [{ path: "x.png", from_file: "/etc/passwd" }] })));
-		await end();
-		const all = await results("app_create");
-		const made = all.find((r) => r.startsWith("{"));
-		const refused = all.find((r) => !r.startsWith("{"));
-		expect(JSON.parse(made!).artifact).toMatchObject({ title: "Pic", kind: "html", version: 1 });
-		expect(refused).toMatch(/not one of the person's files/);
-		const id = JSON.parse(made!).artifact.id as string;
-		const stored = (await d.stack.admin.query("SELECT files FROM pim_app.artifact_versions WHERE artifact_id = $1", [id])).rows[0].files;
-		expect(stored["images/dot.png"]).toBe(`pim-binary:${PNG.toString("base64")}`);
-		expect(stored["notes.txt"]).toBe("2");
-		const frame = await fetch(`${base(gate)}/api/artifacts/${id}/versions/1/frame`, { headers: { "x-pim-ingress-secret": d.ingressSecret, cookie: web.cookie } });
-		expect(await frame.text()).toContain(`src="data:image/png;base64,${PNG.toString("base64")}"`);
-	}, 240_000);
+
 	it("streams a file of the computer of any size, and answers a Range with 206 so a player seeks", async () => {
 		// Bigger than the 25 MB an upload may be: it is read as it is sent, not held, and not refused.
 		const big = Buffer.alloc(26_000_000);

@@ -3,14 +3,13 @@
 #   cp env.example .env     # then replace every CHANGE_ME
 #   docker compose up -d                        # core: caddy, postgres, pgbouncer, nats, seaweedfs, migrator, gate, live, runner, forge, maintenance, and web (the interface, its own image)
 #   docker compose up -d --scale runner=3       # more Runners; partitions are leased between them
-#   docker compose --profile canvas up -d       # shared-notes canvas server (/api/notes/live)
 #   docker compose --profile computer up -d     # personal-computer relay and TURN (relay, coturn)
 #   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/operations.md "A computer on the same machine")
 #   docker compose --profile coding up -d       # the OpenShell gateway and the workspace image for coding (docs/operations.md, "Coding sandboxes")
 #   docker compose --profile observability up -d  # Prometheus (with the alert rules) and Grafana (with the Pim dashboard) on 127.0.0.1:3000
 #
 # The core stack runs with every optional profile off: chat, agents, memory, apps and sharing work without a computer or a coding backend.
-# The Pim image is one image that runs one role per container, chosen by PIM_ROLE (migrator, gate, live, runner, forge, maintenance, canvas, relay).
+# The Pim image is one image that runs one role per container, chosen by PIM_ROLE (migrator, gate, live, runner, forge, maintenance, relay).
 # Every role serves GET /healthz on PIM_HTTP_PORT and exits non-zero when it cannot start; see docs/operations.md for the role contract.
 
 name: pim
@@ -400,14 +399,6 @@ services:
     command: ["maintenance"]
     # Retention, vacuum helpers, lease sweeps and export jobs; one instance, connecting to PostgreSQL directly for long statements.
     environment: { <<: *pim-env, PIM_ROLE: maintenance, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_maintenance_login:${PIM_MAINTENANCE_DB_PASSWORD:?}@postgres:5432/pim" }
-    depends_on: *pim-deps
-    healthcheck: *http-health
-
-  canvas:
-    <<: *pim
-    profiles: [canvas]
-    command: ["canvas"]
-    environment: { <<: *pim-env, PIM_ROLE: canvas, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
     depends_on: *pim-deps
     healthcheck: *http-health
 

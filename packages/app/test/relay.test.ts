@@ -2,12 +2,8 @@ import { runInNewContext } from "node:vm";
 import { createHmac } from "node:crypto";
 import { computerAppId } from "../src/hosted-run.ts";
 import { type Server, request as httpRequest } from "node:http";
-import * as decoding from "lib0/decoding";
-import * as encoding from "lib0/encoding";
 import { OwnerId, type Principal } from "@pim/contracts/identity";
 import { WebSocket } from "ws";
-import * as syncProtocol from "y-protocols/sync";
-import * as Y from "yjs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { App } from "../src/app.ts";
 import { connect } from "../src/db.ts";
@@ -376,85 +372,11 @@ describe("the desktop and the browser, relayed", () => {
 	});
 });
 
-/** A y-websocket-style editor: syncs a Y.Doc over the socket. */
-async function editor(ws: WebSocket, doc: Y.Doc) {
-	ws.on("message", (data) => {
-		const decoder = decoding.createDecoder(new Uint8Array(data as Buffer));
-		if (decoding.readVarUint(decoder) !== 0) return;
-		const reply = encoding.createEncoder();
-		encoding.writeVarUint(reply, 0);
-		syncProtocol.readSyncMessage(decoder, reply, doc, "server");
-		if (encoding.length(reply) > 1) ws.send(encoding.toUint8Array(reply));
-	});
-	doc.on("update", (update: Uint8Array, origin: unknown) => {
-		if (origin === "server" || ws.readyState !== WebSocket.OPEN) return;
-		const enc = encoding.createEncoder();
-		encoding.writeVarUint(enc, 0);
-		syncProtocol.writeUpdate(enc, update);
-		ws.send(encoding.toUint8Array(enc));
-	});
-	const hello = encoding.createEncoder();
-	encoding.writeVarUint(hello, 0);
-	syncProtocol.writeSyncStep1(hello, doc);
-	ws.send(encoding.toUint8Array(hello));
-}
-
-describe("live notes over WebSocket", () => {
-	it("syncs editors with each other and with agents' edits, and persists every update through Canvas", async () => {
-		const u = await mk("rl-notes");
-		const note = await app.canvas.create(u.principal, "n", "Hello");
-		const docA = new Y.Doc();
-		const docB = new Y.Doc();
-		const a = await wsOpen(`/api/notes/live?note=${note}`, { cookie: u.cookie });
-		const b = await wsOpen(`/api/notes/live?note=${note}`, { cookie: u.cookie });
-		await editor(a, docA);
-		await editor(b, docB);
-		await until(() => docA.getText("markdown").toString() === "Hello" && docB.getText("markdown").toString() === "Hello");
-		// A types at the end; B sees it, and the log has it.
-		docA.getText("markdown").insert(5, " world");
-		await until(() => docB.getText("markdown").toString() === "Hello world");
-		await until(async () => (await app.canvas.read(u.account.ownerId, note)).text === "Hello world");
-		// An agent edits at the current version; both open editors receive it, with what B typed meanwhile kept.
-		docB.getText("markdown").insert(0, ">> ");
-		await until(async () => (await app.canvas.read(u.account.ownerId, note)).text === ">> Hello world");
-		await app.canvas.edit(u.principal, note, "world", "there");
-		await until(() => docA.getText("markdown").toString() === ">> Hello there" && docB.getText("markdown").toString() === ">> Hello there");
-		expect((await app.canvas.read(u.account.ownerId, note)).text).toBe(">> Hello there");
-		// Someone else's note, and a note that is not there, are not opened.
-		const other = await mk("rl-notes2");
-		const refused = await wsOpen(`/api/notes/live?note=${note}`, { cookie: other.cookie });
-		const closed = await new Promise<number>((r) => refused.once("close", (code) => r(code)));
-		expect(closed).toBe(4004);
-		await expect(wsOpen(`/api/notes/live?note=${note}`)).rejects.toMatchObject({ status: 401 });
-		// A suspended person's open editor is cut off at its next write, and that write does not reach the log.
-		await app.identity.setStatus(admin.principal, u.account.ownerId, "suspended");
-		const closedA = new Promise<number>((r) => a.once("close", (code) => r(code)));
-		docA.getText("markdown").insert(0, "SPAM");
-		expect(await closedA).toBe(4003);
-		expect((await app.canvas.read(u.account.ownerId, note)).text).toBe(">> Hello there");
-		b.close();
-	});
-
-	it("keeps one version when typing pauses, and one when the note is closed, not one per update", async () => {
-		const u = await mk("rl-notes-kept");
-		const note = await app.canvas.create(u.principal, "n", "Hi");
-		const kept = async () => (await app.canvas.versions(u.account.ownerId, note)).map((v) => v.text);
-		app.canvas.pauseMs = 100;
-		const doc = new Y.Doc();
-		const ws = await wsOpen(`/api/notes/live?note=${note}`, { cookie: u.cookie });
-		// The server listens once it has loaded the note; a message sent before that is dropped.
-		await new Promise((r) => setTimeout(r, 200));
-		await editor(ws, doc);
-		await until(() => doc.getText("markdown").toString() === "Hi");
-		for (const ch of " you") doc.getText("markdown").insert(doc.getText("markdown").length, ch);
-		await until(async () => (await kept()).length === 2);
-		expect(await kept()).toEqual(["Hi you", "Hi"]);
-		doc.getText("markdown").insert(0, "Oh, ");
-		await until(async () => (await app.canvas.read(u.account.ownerId, note)).text === "Oh, Hi you");
-		ws.close();
-		await until(async () => (await kept()).length === 3);
-		expect((await kept())[0]).toBe("Oh, Hi you");
-		app.canvas.pauseMs = 5_000;
+describe("retired live Notes endpoint", () => {
+	it("refuses upgrades explicitly instead of creating a live writer", async () => {
+		const u = await mk("retired-notes");
+		await expect(wsOpen("/api/notes/live?note=retained", { cookie: u.cookie })).rejects.toMatchObject({ status: 410 });
+		await expect(wsOpen("/api/notes/live?note=retained")).rejects.toMatchObject({ status: 410 });
 	});
 });
 

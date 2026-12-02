@@ -657,6 +657,8 @@ export type ArtifactBackend = {
 
 /** An app, as its latest version. */
 export type Artifact = {
+  migrationNeeded?: boolean;
+  readOnly?: boolean;
   computerApp?: { appId: string; documentPath: string; link: string };
   id: string;
   title: string;
@@ -2798,12 +2800,12 @@ export const pim = {
       method: "PUT",
       body: JSON.stringify({ title }),
     }),
-  /** Starts an empty note, to write in with your agents. */
-  createNote: (title: string) =>
-    call<Artifact>("/notes", {
-      method: "POST",
-      body: JSON.stringify({ title }),
-    }),
+  /** Explicit person action: verified file import before editing in the computer app. */
+  migrateLegacyNote: (id: string, appId: string) =>
+    call<{ appId: string; documentPath: string; link: string }>(
+      `/notes/${encodeURIComponent(id)}/file-cutover`,
+      { method: "POST", body: JSON.stringify({ confirm: true, appId }) },
+    ),
   deleteArtifact: (id: string) =>
     call<{ deleted: boolean }>(`/artifacts/${encodeURIComponent(id)}`, {
       method: "DELETE",

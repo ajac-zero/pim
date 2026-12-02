@@ -1,6 +1,6 @@
 # TLS and routing for the Compose stack. Caddy gets and renews certificates itself (ports 80 and 443 reachable, DNS pointing here).
-# Routes, by what the path is for: HTTP and the API to `gate`; the realtime WebSocket to `live`; shared notes to `canvas`; the personal computer's
-# media and relay to `relay`. The last two exist only with their Compose profiles; when they are off the Gate, which runs the same sockets, answers.
+# Routes, by what the path is for: HTTP and the API to `gate`; the realtime WebSocket to `live`; the personal computer's
+# media and relay to `relay`. The relay exists only with its Compose profile; when it is off the Gate, which runs the same sockets, answers.
 {
 	email {$PIM_ACME_EMAIL}
 	# Caddy trusts no client's X-Forwarded-*, and sets its own.
@@ -32,19 +32,6 @@
 			flush_interval -1
 			health_uri /healthz
 			health_interval 5s
-		}
-	}
-
-	@canvas path /api/notes/live /api/notes/live/*
-	handle @canvas {
-		# Without the canvas profile the Gate serves these sockets itself: it is the fallback when canvas is absent or unhealthy.
-		reverse_proxy canvas:8080 gate:8080 {
-			lb_policy first
-			fail_duration 30s
-			import headers
-			flush_interval -1
-			health_uri /healthz
-			lb_try_duration 2s
 		}
 	}
 

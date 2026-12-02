@@ -17,12 +17,7 @@ import {
   TooltipTrigger,
 } from "~/components/ui/tooltip";
 import { type PimNotification, pim } from "~/lib/pim-api";
-import {
-  approvalsQuery,
-  builtinAppsQuery,
-  notificationsQuery,
-  skillsQuery,
-} from "~/lib/queries";
+import { approvalsQuery, notificationsQuery, skillsQuery } from "~/lib/queries";
 import { cn } from "~/lib/utils";
 
 /*
@@ -302,12 +297,6 @@ function NotificationRow({
       )}
     </li>
   );
-}
-
-/** Whether the admin left Notes on; while that's loading, it is. */
-export function useNotesOn() {
-  const { data } = useQuery(builtinAppsQuery());
-  return data?.some((app) => app.id === "notes") ?? true;
 }
 
 /** How your agents do work that comes up again, by name; each opens the skill. */

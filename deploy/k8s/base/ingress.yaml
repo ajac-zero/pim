@@ -20,7 +20,7 @@ spec:
       http:
         paths:
           - { path: /api/ws, pathType: Prefix, backend: { service: { name: pim-live, port: { name: http } } } }
-          - { path: /api/notes/live, pathType: Prefix, backend: { service: { name: pim-canvas, port: { name: http } } } }
+          - { path: /api/notes/live, pathType: Prefix, backend: { service: { name: pim-gate, port: { name: http } } } }
           - { path: /api/computer, pathType: Prefix, backend: { service: { name: pim-relay, port: { name: http } } } }
           - { path: /api/browser/live, pathType: Prefix, backend: { service: { name: pim-relay, port: { name: http } } } }
           # What the backend owns, by path prefix (services/web-host/src/routes.js is the one list; a test fails when this differs from it): the Gate. Everything else is the web app.

@@ -195,7 +195,7 @@ it("shows how an app's backend is doing, and offers to run the latest version on
   expect(running).not.toContain("Your circles");
 });
 
-it("draws the answer of V2's note tools as a note card", () => {
+it("keeps historical note tool answers readable as cards", () => {
   const answer = JSON.stringify({
     artifact: {
       id: "n_1",
@@ -266,7 +266,7 @@ async function openAtOldVersion(kind: "markdown" | "hosted") {
   return { client, router };
 }
 
-it("opens a note pinned at a version its history lacks as the live latest", async () => {
+it("keeps an old note version read-only rather than opening the retired live editor", async () => {
   const { client, router } = await openAtOldVersion("markdown");
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
@@ -274,8 +274,31 @@ it("opens a note pinned at a version its history lacks as the live latest", asyn
     </QueryClientProvider>,
   );
   expect(html).not.toContain("no version");
-  // The live note's header: its title is editable, which a missing version's screen never shows.
-  expect(html).toContain('aria-label="Note title"');
+  expect(html).toContain("Read-only legacy note");
+  expect(html).toContain("Version 2");
+  expect(html).not.toContain('aria-label="Note title"');
+  expect(html).not.toContain("<textarea");
+  client.clear();
+});
+
+it("keeps a migrated note's historical link on that version instead of redirecting to its writable document", async () => {
+  const { client, router } = await openAtOldVersion("markdown");
+  client.setQueryData(artifactQuery("a1").queryKey, {
+    ...oldPin("markdown"),
+    computerApp: {
+      appId: "notes",
+      documentPath: "/workspace/notes/a1/document.md",
+      link: "/computer-apps/notes?document=%2Fworkspace%2Fnotes%2Fa1%2Fdocument.md",
+    },
+  });
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  expect(html).toContain("Read-only legacy note");
+  expect(html).toContain("Version 2");
+  expect(html).not.toContain("<iframe");
   client.clear();
 });
 

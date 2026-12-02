@@ -1,10 +1,9 @@
 import { ChatGPT, type ChatGPTOptions } from "./chatgpt.ts";
 import { Agents } from "./agents.ts";
 import { ComputerApps } from "./computer-apps.ts";
-import { NoteExtraction } from "./note-extraction.ts";
+import { NoteExtraction } from "./migration/legacy-notes.ts";
 import { Apps } from "./apps.ts";
 import { Bundles } from "./bundles.ts";
-import { Canvas } from "./canvas.ts";
 import { Conversations } from "./conversations.ts";
 import { type Connectors as ConnectorsType, Connectors, type CodeExchanger, type ToolFetcher } from "./connectors.ts";
 import { KeyringCrypto } from "./crypto.ts";
@@ -39,7 +38,6 @@ export class App {
 	readonly operations: Operations;
 	readonly approvals: Approvals;
 	readonly objects: Objects;
-	readonly canvas: Canvas;
 	readonly relay: Relay;
 	readonly signin: SignIn;
 	readonly external: ExternalSignIn;
@@ -81,7 +79,6 @@ export class App {
 		this.operations = new Operations(db);
 		this.approvals = new Approvals(db);
 		this.objects = new Objects(db, store, opts);
-		this.canvas = new Canvas(db, store);
 		this.noteExtraction = new NoteExtraction(db, store);
 		this.relay = new Relay(db, this.identity, undefined, opts.appKey);
 		this.signin = new SignIn(db, this.identity);

@@ -1,7 +1,7 @@
 {
   "name": "@pim/app",
   "version": "0.1.0",
-  "description": "Pim's portable application backend: the PostgreSQL application ledger under pim_app, the Authorizer, envelope crypto, the Gate HTTP service, Objects, Canvas and Relay. Node.js only; no Cloudflare runtime.",
+  "description": "Pim's portable application backend: the PostgreSQL application ledger under pim_app, the Authorizer, envelope crypto, the Gate HTTP service, Objects and Relay. Node.js only; no Cloudflare runtime.",
   "private": true,
   "type": "module",
   "license": "FSL-1.1-ALv2",
@@ -17,11 +17,9 @@
     "@aws-sdk/s3-request-presigner": "^3.1169.0",
     "@pim/triggers": "workspace:*",
     "@pim/contracts": "workspace:*",
-    "lib0": "^0.2.119",
     "pg": "^8.13.0",
     "sucrase": "^3.35.1",
     "ws": "^8.18.0",
-    "y-protocols": "^1.0.7",
     "yjs": "^13.6.33",
     "zod": "^4.4.3"
   },

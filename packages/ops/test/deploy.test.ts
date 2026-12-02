@@ -110,7 +110,7 @@ describe("the Compose homelab profile", () => {
 		const core = ["caddy", "postgres", "pgbouncer", "nats", "seaweedfs", "objects-init", "migrator", "gate", "live", "runner", "forge", "maintenance", "web"];
 		for (const name of core) expect(compose.services[name], name).toBeDefined();
 		for (const name of core) expect(compose.services[name].profiles, `${name} is core`).toBeUndefined();
-		const profiled: Record<string, string[]> = { canvas: ["canvas"], relay: ["computer"], coturn: ["computer"], "workspace-image": ["coding"], "openshell-pki": ["coding"], "openshell-client": ["coding"], "openshell-gateway": ["coding"], prometheus: ["observability"], grafana: ["observability"] };
+		const profiled: Record<string, string[]> = { relay: ["computer"], coturn: ["computer"], "workspace-image": ["coding"], "openshell-pki": ["coding"], "openshell-client": ["coding"], "openshell-gateway": ["coding"], prometheus: ["observability"], grafana: ["observability"] };
 		for (const [name, profiles] of Object.entries(profiled)) expect(compose.services[name].profiles, name).toEqual(profiles);
 		// Nothing in the core waits for an optional service.
 		for (const name of core) for (const dep of Object.keys(compose.services[name].depends_on ?? {})) expect(core, `${name} depends on ${dep}`).toContain(dep);
@@ -452,7 +452,7 @@ describe("the Compose homelab profile", () => {
 
 	it("gives every role an environment that @pim/contracts' loadProcessConfig accepts, and a role it names", () => {
 		const filled = (value: unknown) => String(value).replace(/\$\{([A-Z0-9_]+)(?::[-?][^}]*)?\}/g, (_m, name: string) => (name === "PIM_PUBLIC_URL" ? "https://pim.example.test" : `value-of-${name}`));
-		for (const [service, role] of [["gate", "gate"], ["live", "live"], ["runner", "runner"], ["forge", "forge"], ["maintenance", "maintenance"], ["canvas", "canvas"], ["relay", "relay"]] as const) {
+		for (const [service, role] of [["gate", "gate"], ["live", "live"], ["runner", "runner"], ["forge", "forge"], ["maintenance", "maintenance"], ["relay", "relay"]] as const) {
 			const env = Object.fromEntries(Object.entries<unknown>(compose.services[service].environment).map(([k, v]) => [k, filled(v)]));
 			const config = loadProcessConfig(env);
 			expect(config.role, service).toBe(role);
@@ -481,7 +481,8 @@ describe("the Compose homelab profile", () => {
 		expect(Number(compose.services.runner.environment.PIM_DRAIN_WINDOW_SECONDS)).toBeLessThan(120);
 		const caddy = read("deploy/compose/caddy/Caddyfile");
 		expect(caddy).toMatch(/@live path \/api\/ws[^\n]*\n\s*handle @live \{\s*reverse_proxy live:8080/);
-		expect(caddy).toMatch(/\/api\/notes\/live[\s\S]*reverse_proxy canvas:8080/);
+		expect(caddy).not.toContain("canvas:8080");
+		expect(compose.services.canvas).toBeUndefined();
 		expect(caddy).toMatch(/\/api\/computer[\s\S]*reverse_proxy relay:8080/);
 		expect(caddy).toMatch(/handle @backend \{\s*reverse_proxy gate:8080/);
 		expect(caddy).toMatch(/handle \{\s*reverse_proxy web:8080/);
@@ -531,19 +532,19 @@ describe("the Kubernetes manifests (Kustomize)", () => {
 	}, 120_000);
 
 	it("gives each role its own Deployment, a disruption budget, and (where it scales) an HPA that targets it", () => {
-		const roles = ["gate", "live", "runner", "forge", "canvas", "relay", "maintenance"];
+		const roles = ["gate", "live", "runner", "forge", "relay", "maintenance"];
 		const deployments = new Map(kind("Deployment").map((d) => [d.metadata.name, d]));
 		for (const role of roles) expect(deployments.get(`pim-${role}`), role).toBeDefined();
 		const pdbs = new Set(kind("PodDisruptionBudget").map((p) => p.metadata.name));
 		for (const role of roles.filter((r) => r !== "maintenance")) expect(pdbs.has(`pim-${role}`), `${role} PDB`).toBe(true);
 		for (const hpa of kind("HorizontalPodAutoscaler")) expect(deployments.has(hpa.spec.scaleTargetRef.name), hpa.metadata.name).toBe(true);
-		expect(new Set(kind("HorizontalPodAutoscaler").map((h) => h.metadata.name))).toEqual(new Set(["gate", "live", "runner", "forge", "canvas", "relay"].map((r) => `pim-${r}`)));
+		expect(new Set(kind("HorizontalPodAutoscaler").map((h) => h.metadata.name))).toEqual(new Set(["gate", "live", "runner", "forge", "relay"].map((r) => `pim-${r}`)));
 		for (const p of kind("PodDisruptionBudget")) expect(p.spec.minAvailable !== undefined || p.spec.maxUnavailable !== undefined).toBe(true);
 	});
 
 	it("gives every role an environment that loadProcessConfig accepts, from the ConfigMap, literals and Secret references", () => {
 		const cm = kind("ConfigMap").find((c) => c.metadata.name === "pim-config").data as Record<string, string>;
-		for (const role of ["gate", "live", "runner", "forge", "canvas", "relay", "maintenance"]) {
+		for (const role of ["gate", "live", "runner", "forge", "relay", "maintenance"]) {
 			const deployment = kind("Deployment").find((d) => d.metadata.name === `pim-${role}`);
 			const container = deployment.spec.template.spec.containers[0];
 			const env: Record<string, string> = { ...cm };
@@ -586,9 +587,11 @@ describe("the Kubernetes manifests (Kustomize)", () => {
 		for (const path of BACKEND_PATHS) expect(to(main, path), path).toBe("pim-gate");
 		expect(to(main, "/")).toBe("pim-web");
 		expect(to(main, "/api/ws")).toBe("pim-live");
+		expect(to(main, "/api/notes/live")).toBe("pim-gate");
+		expect(kind("Deployment").some((d) => d.metadata.name === "pim-canvas")).toBe(false);
 		const content = rules.get("content.pim.example.test")!;
 		expect(content.map((p) => [p.path, p.backend.service.name])).toEqual([["/p", "pim-gate"], ["/artifact-runtime", "pim-web"]]);
-		expect(JSON.stringify(kind("NetworkPolicy"))).toMatch(/"values":\["gate","live","canvas","relay","web"\]/);
+		expect(JSON.stringify(kind("NetworkPolicy"))).toMatch(/"values":\["gate","live","relay","web"\]/);
 		const images = (parse(read("deploy/k8s/base/kustomization.yaml")) as any).images;
 		expect(images.map((i: any) => i.name)).toEqual(expect.arrayContaining(["registry.example.test/pim", "registry.example.test/pim-web"]));
 	});

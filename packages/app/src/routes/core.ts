@@ -1,5 +1,4 @@
-import { principalId } from "../authz.ts";
-import { CapabilityUnavailableError, NotFoundError } from "../errors.ts";
+import { NotFoundError, PimError } from "../errors.ts";
 import { ok, type Route, route } from "../http.ts";
 
 /** Health, account, tokens, admin, chats, approvals, memories, schedules, notes and images. */
@@ -51,25 +50,23 @@ export const coreRoutes: Route[] = [
 		await app.approvals.decide(await principal(), params[0]!, (await json()).approve === true);
 		return ok({ ok: true });
 	}),
-	// ---- memories, schedules, notes ----
-	route("POST", "/api/notes", async ({ app, principal, json }) => {
-		const b = await json();
-		const p = await principal();
-		const title = String(b.title ?? "");
-		const id = await app.canvas.create(p, title, b.text);
-		const { text, version } = await app.canvas.read(p.ownerId, id);
-		// The web app's markdown app: what it navigates to as the new note's page.
-		const now = Date.now();
-		return ok({ id, title, kind: "markdown", session: null, version, versions: 1, size: Buffer.byteLength(text), files: 1, sha256: "", createdAt: now, updatedAt: now }, 201);
+	// Legacy notes remain readable for migration, but never accept new writes or live editors.
+	route("POST", "/api/notes", async ({ app, principal }) => {
+		await app.identity.authz.enforce(await principal(), "api:write");
+		throw new PimError(410, "migration_needed", "Create Markdown documents on the computer with the shared-documents skill. Built-in Notes is read-only.");
+	}),
+	route("GET", "/api/notes/live", async ({ app, principal }) => {
+		await app.identity.authz.enforce(await principal(), "api:read");
+		throw new PimError(410, "migration_needed", "Live Notes editing has retired. Open the retained note read-only and migrate it to computer files.");
 	}),
 	route("GET", "/api/notes/:id", async ({ app, principal, params }) => {
 		const p = await principal();
 		await app.identity.authz.enforce(p, "api:read");
-		return ok(await app.canvas.read(p.ownerId, params[0]!));
+		return ok(await app.noteExtraction.readLegacy(p.ownerId, params[0]!));
 	}),
-	route("POST", "/api/notes/:id/edit", async ({ app, principal, json, params }) => {
-		const b = await json();
-		return ok(await app.canvas.edit(await principal(), params[0]!, String(b.find ?? ""), String(b.replace ?? "")));
+	route("POST", "/api/notes/:id/edit", async ({ app, principal }) => {
+		await app.identity.authz.enforce(await principal(), "api:write");
+		throw new PimError(410, "migration_needed", "This retained note is read-only. Migrate it to computer files before editing.");
 	}),
 	// ---- objects ----
 	route("POST", "/api/images", async ({ app, principal, bytes, req }) => ok(await app.objects.put(await principal(), { bytes: await bytes(), contentType: String(req.headers["content-type"] ?? ""), purpose: "image" }), 201)),

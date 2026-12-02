@@ -1,5 +1,6 @@
 // The web app's apps, gallery and admin routes over a real PostgreSQL with every migration applied: shapes the web app reads, who may see what
 // (a circle's members, the admin), and that the last admin cannot be suspended through the admin screens.
+import { LegacyNoteFixture } from "../../app/test/support/legacy-notes.ts";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { App } from "@pim/app/app";
@@ -14,6 +15,7 @@ import { createStack, type Stack } from "./support/stack.ts";
 describe("the web app's apps, gallery and admin routes", () => {
 	let stack: Stack;
 	let app: App;
+	let store: MemoryObjectStore;
 	let server: Server;
 	let base: string;
 	const people: Record<string, { token: string; ownerId: string }> = {};
@@ -25,7 +27,7 @@ describe("the web app's apps, gallery and admin routes", () => {
 
 	beforeAll(async () => {
 		stack = await createStack();
-		app = new App(connectApp(stack.url("gate"), 6), new MemoryObjectStore());
+		app = new App(connectApp(stack.url("gate"), 6), store = new MemoryObjectStore());
 		const ada = await app.identity.register({ username: "ada", bootstrap: await app.identity.issueClaim("bootstrap", null, 3_600_000) });
 		await app.identity.setRegistrationOpen({ kind: "user", ownerId: ada.ownerId, role: "admin", sessionId: "s" }, true);
 		const bob = await app.identity.register({ username: "bob" });
@@ -100,29 +102,89 @@ describe("the web app's apps, gallery and admin routes", () => {
 		expect((await call("bob", "GET", "/api/published-artifacts")).json.artifacts).toEqual([]);
 	});
 
-	it("opens a note as the markdown app the web app's card names, and renames it", async () => {
+	it("preserves legacy cards, uncompacted text and immutable version links while refusing all legacy writes", async () => {
 		const ownerId = people.ada!.ownerId as never;
-		const principal = { kind: "user", ownerId, role: "admin", sessionId: "s" } as never;
-		const id = await app.canvas.create(principal, "Plan", "Week one");
-		expect((await call("ada", "GET", `/api/artifacts/${id}`)).json).toMatchObject({ id, title: "Plan", kind: "markdown", version: 1, history: [{ version: 1 }] });
-		expect((await call("ada", "GET", `/api/artifacts/${id}/versions/1`)).json).toMatchObject({ kind: "markdown", content: "Week one", version: 1, latest: 1 });
-		expect((await call("ada", "GET", `/api/artifacts/${id}/versions/2`)).status).toBe(404);
-		// An agent's edit keeps versions, so an older one still reads back its text, is listed in the history, and can be restored.
-		await app.canvas.edit(principal, id, "one", "two");
-		expect((await call("ada", "GET", `/api/artifacts/${id}`)).json).toMatchObject({ version: 2, versions: 2, history: [{ version: 2, source: "agent" }, { version: 1, source: "person" }] });
-		expect((await call("ada", "GET", `/api/artifacts/${id}/versions/1`)).json).toMatchObject({ content: "Week one", version: 1, latest: 2 });
-		expect((await call("ada", "POST", `/api/artifacts/${id}/restore`, { version: 1, baseVersion: 2 })).json).toMatchObject({ version: 3, restored: 1 });
-		expect((await call("ada", "GET", `/api/artifacts/${id}/versions/3`)).json).toMatchObject({ content: "Week one", source: "restore", restoredFrom: 1 });
-		expect((await call("ada", "PUT", `/api/artifacts/${id}`, { title: "Plan B" })).json).toMatchObject({ title: "Plan B", kind: "markdown" });
+		const principal = { kind: "user", ownerId, role: "admin", sessionId: "s",
+		} as const;
+		const legacy = new LegacyNoteFixture(app.db, store);
+		const id = await legacy.create(principal, "Plan", "Week one");
+		await legacy.change(principal, id, { content: "Week two" });
+		await legacy.restore(principal, id, 1);
+		await legacy.type(ownerId,id," still typing");
+		expect((await call("ada", "GET", `/api/artifacts/${id}`)).json,
+		).toMatchObject({
+			id,
+			title: "Plan",
+			kind: "markdown",
+			readOnly: true,
+			migrationNeeded: true,
+			version: 4,
+			history: [
+				{ version: 4 },
+				{ version: 3, source: "restore", restoredFrom: 1 },
+				{ version: 2 },
+				{ version: 1 },
+			],
+		});
+		expect(
+			(await call("ada", "GET", `/api/artifacts/${id}/versions/4`)).json
+				.content,
+		).toBe("Week one still typing");
+		expect((await call("ada", "GET", `/api/artifacts/${id}/versions/3`)).json,
+		).toMatchObject({ content: "Week one", source: "restore", restoredFrom: 1,
+		});
+		expect(
+			(await call("ada", "GET", `/api/artifacts/${id}/versions/1/download`))
+				.status,
+		).toBe(200);
+		expect(
+			(await call("ada", "GET", `/api/artifacts/${id}/versions/1/frame`))
+				.status,
+		).toBe(200);
+		for (const [method, path, body] of [
+			["PUT", `/api/artifacts/${id}`, { title: "Lost" }],
+			["DELETE", `/api/artifacts/${id}`, {}],
+			["POST", `/api/artifacts/${id}/restore`, { version: 1 }],
+			[
+				"POST",
+				`/api/artifacts/${id}/versions`,
+				{ content: "Lost", baseVersion: 4 },
+			],
+		] as const) {
+			expect(await call("ada", method, path, body)).toMatchObject({
+				status: 410,
+				json: { error: "migration_needed" },
+			});
+		}
 		expect((await call("bob", "GET", `/api/artifacts/${id}`)).status).toBe(404);
-		// The list the Notes section reads holds it, and a note started from "New note" is one with a version to open.
-		expect((await call("ada", "GET", "/api/artifacts")).json.artifacts.filter((a: { kind: string }) => a.kind === "markdown")).toMatchObject([{ id, title: "Plan B", version: 3, size: 8 }]);
-		expect((await call("bob", "GET", "/api/artifacts")).json.artifacts.filter((a: { kind: string }) => a.kind === "markdown")).toEqual([]);
-		const started = (await call("ada", "POST", "/api/notes", { title: "Untitled" })).json;
-		expect(started).toMatchObject({ title: "Untitled", kind: "markdown", version: 1 });
-		expect((await call("ada", "GET", `/api/artifacts/${started.id}`)).json).toMatchObject({ id: started.id, kind: "markdown" });
-		expect((await call("ada", "DELETE", `/api/artifacts/${started.id}`)).json).toEqual({ deleted: true });
-		expect((await call("ada", "GET", `/api/artifacts/${started.id}`)).status).toBe(404);
+		expect((await call("bob", "GET", `/api/notes/${id}/export`)).status).toBe(
+			404,
+		);
+		const archive = await call("ada", "GET", `/api/notes/${id}/export`);
+		expect(archive).toMatchObject({
+			status: 200,
+			json: {
+				text: "Week one still typing",
+				title: "Plan",
+				history: [
+					{ version: 1 },
+					{ version: 2 },
+					{ version: 3, source: "restore", restoredFrom: 1 },
+				],
+			},
+		});
+		// Read/export never freeze or append a retained version.
+		expect(await app.noteExtraction.destination(ownerId, id)).toBeNull();
+		expect(
+			(
+				await app.db.owner(ownerId, (tx) =>
+					tx.query(
+						"SELECT count(*)::int AS n FROM pim_app.note_versions WHERE note_id=$1",
+						[id],
+					),
+				)
+			).rows[0].n,
+		).toBe(3);
 	});
 
 	it("publishes an agent as a template with its uploaded icon, counts who made it their own, and shares it as a bot with limits", async () => {
@@ -292,7 +354,7 @@ describe("the web app's apps, gallery and admin routes", () => {
 		const account = await app.identity.register({ username: "note-migrator" });
 		people.migrator = { ownerId: account.ownerId, token: await app.identity.createSession(account.ownerId) };
 		const p = { kind: "user", ownerId: account.ownerId, role: "member", sessionId: "s" } as const;
-		const id = await app.canvas.create(p as never, "Migrated note", "latest Markdown");
+		const id = await new LegacyNoteFixture(app.db,store).create(p as never, "Migrated note", "latest Markdown");
 		expect((await call("migrator", "POST", `/api/notes/${id}/file-cutover`, { appId: "notes-app" })).status).toBe(400);
 		const target = { id: "notes-app", documentRoot: "/workspace/notes", grants: ["files:read", "files:write"], grantedIdentity: "reviewed", link: "/computer-apps/notes-app" };
 		const get = vi.spyOn(app.computerApps, "get").mockResolvedValue(target as never);

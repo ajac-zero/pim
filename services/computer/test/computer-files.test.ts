@@ -1,5 +1,5 @@
 // These run against the real file system, which keeps modes and inodes.
-import * as fs from "node:fs/promises";
+import fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -183,4 +183,96 @@ it("pins every asset revision in the content identity for validation after a rac
 	await fs.writeFile(path.join(root, "app", "index.html"), "changed after identity");
 	const raced = await handle(machine, "static_read", { root: "/workspace/app", path: "index.html" }) as { revision: string };
 	expect(before.files["index.html"]).not.toBe(raced.revision);
+});
+
+it.each(["static_read", "static_write", "static_list", "static_identity", "static_mkdir"])("pins ancestors when an attacker substitutes a symlink during %s", async (op) => {
+	const outside = await fs.mkdtemp(path.join(os.tmpdir(), "pim-outside-"));
+	await fs.mkdir(path.join(root, "docs"));
+	await fs.writeFile(path.join(root, "docs", "file"), "inside");
+	await fs.writeFile(path.join(outside, "file"), "secret");
+	const original = fs.open;
+	let swapped = false;
+	const spy = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		const result = await original(...args);
+		if (!swapped && String(args[0]).endsWith("/docs")) {
+			swapped = true;
+			await fs.rename(path.join(root, "docs"), path.join(root, "held"));
+			await fs.symlink(outside, path.join(root, "docs"));
+		}
+		return result;
+	});
+	try {
+		const result = await handle(machine, op, { root: "/workspace/docs", path: op === "static_mkdir" ? "new/sub" : ["static_list", "static_identity"].includes(op) ? "" : "file", text: "changed", expectedRevision: (await import("node:crypto")).createHash("sha256").update("inside").digest("hex") });
+		expect(swapped).toBe(true);
+		if (op === "static_read") expect(result).toMatchObject({ data: Buffer.from("inside").toString("base64") });
+		expect(await fs.readFile(path.join(outside, "file"), "utf8")).toBe("secret");
+		expect(await fs.readdir(outside)).toEqual(["file"]);
+	} catch (error) {
+		// Traversals reopened after substitution must fail closed.
+		expect(error).toMatchObject({ code: "EACCES" });
+		expect(await fs.readFile(path.join(outside, "file"), "utf8")).toBe("secret");
+	} finally {
+		spy.mockRestore();
+		await fs.rm(outside, { recursive: true, force: true });
+	}
+});
+
+it("serializes scoped CAS writers even when each has different directory descriptors", async () => {
+	await fs.mkdir(path.join(root, "docs"));
+	const args = { root: "/workspace/docs", path: "file", text: "first", expectedRevision: "absent" };
+	const results = await Promise.allSettled([handle(machine, "static_write", args), handle(machine, "static_write", { ...args, text: "second" })]);
+	expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+	expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "conflict" } });
+});
+
+it("shares conditional write locks between scoped apps and the shared-file primitive", async () => {
+	await fs.mkdir(path.join(root, "docs"));
+	const results = await Promise.allSettled([
+		handle(machine, "static_write", { root: "/workspace/docs", path: "file", text: "app", expectedRevision: "absent" }),
+		write("/workspace/docs/file", "agent", { expectedHash: "absent" }),
+	]);
+	expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+	expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "conflict" } });
+});
+
+it("fails closed when descriptor-relative procfs access is unavailable", async () => {
+	const original = fs.stat;
+	const spy = vi.spyOn(fs, "stat").mockImplementation((...args: Parameters<typeof fs.stat>) => {
+		if (String(args[0]).startsWith("/proc/self/fd/")) return Promise.reject(Object.assign(new Error("unavailable"), { code: "ENOENT" }));
+		return original(...args);
+	});
+	try {
+		await expect(handle(machine, "static_list", { root: "/workspace", path: "" })).rejects.toMatchObject({ code: "ENOTSUP" });
+	} finally { spy.mockRestore(); }
+});
+
+it("keeps temporary-file metadata operations on the open file after a malicious leaf replacement", async () => {
+	await fs.mkdir(path.join(root, "docs"));
+	await fs.writeFile(path.join(root, "docs", "file"), "original");
+	await fs.chmod(path.join(root, "docs", "file"), 0o640);
+	const secret = path.join(root, "secret");
+	await fs.writeFile(secret, "private", { mode: 0o600 });
+	const original = fs.open;
+	let swapped = false;
+	const spy = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		const handle = await original(...args);
+		const name = String(args[0]);
+		if (name.includes(".pim-")) {
+			const sync = handle.sync.bind(handle);
+			handle.sync = async () => {
+				await sync();
+				await fs.rename(name, name + ".held");
+				await fs.symlink(secret, name);
+				swapped = true;
+			};
+		}
+		return handle;
+	});
+	try {
+		await handle(machine, "static_write", { root: "/workspace/docs", path: "file", text: "new", expectedRevision: (await import("node:crypto")).createHash("sha256").update("original").digest("hex") });
+		expect(swapped).toBe(true);
+		expect((await fs.stat(secret)).mode & 0o777).toBe(0o600);
+		expect(await fs.readFile(secret, "utf8")).toBe("private");
+		await expect(handle(machine, "static_read", { root: "/workspace/docs", path: "file" })).rejects.toMatchObject({ code: "EACCES" });
+	} finally { spy.mockRestore(); }
 });

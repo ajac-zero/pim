@@ -369,6 +369,12 @@ describe("the web app's apps, gallery and admin routes", () => {
 		});
 		try {
 			expect((await call("bob", "POST", `/api/notes/${id}/file-cutover`, { confirm: true, appId: "notes-app" })).status).toBe(404);
+			const large = await new LegacyNoteFixture(app.db, store).create(p as never, "Oversized output", "x".repeat(524_289));
+			relay.mockClear();
+			const refused = await call("migrator", "POST", `/api/notes/${large}/file-cutover`, { confirm: true, appId: "notes-app" });
+			expect(refused).toMatchObject({ status: 409, json: { error: "migration_transport_limit" } });
+			expect(relay).not.toHaveBeenCalled();
+			expect((await app.db.owner(account.ownerId, (tx) => tx.query("SELECT state FROM pim_app.note_file_cutovers WHERE note_id=$1", [large]))).rows).toEqual([]);
 			const result = await call("migrator", "POST", `/api/notes/${id}/file-cutover`, { confirm: true, appId: "notes-app" });
 			expect(result.status).toBe(200);
 			expect(Buffer.from(files.get(`notes/${id}/document.md`)!, "base64").toString()).toBe("latest Markdown");

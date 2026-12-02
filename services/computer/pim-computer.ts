@@ -31,11 +31,12 @@ import type { GuestTerminals } from "./guest-terminal.ts";
  * be in a file named by `PIM_COMPUTER_TOKEN_FILE`.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Buffer } from "node:buffer";
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants, type FSWatcher, realpathSync, statSync, watch } from "node:fs";
-import * as fs from "node:fs/promises";
+import fs from "node:fs/promises";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
@@ -463,6 +464,8 @@ function sha256(bytes: Uint8Array): string {
  */
 const writes = new Map<string, Promise<void>>();
 async function withWriteLock<T>(target: string, run: () => Promise<T>): Promise<T> {
+	const parent = await fs.stat(path.dirname(target));
+	target = parent.dev + ":" + parent.ino + ":" + path.basename(target);
 	const previous = writes.get(target) ?? Promise.resolve();
 	let release!: () => void;
 	const done = new Promise<void>((resolve) => { release = resolve; });
@@ -476,47 +479,53 @@ async function withWriteLock<T>(target: string, run: () => Promise<T>): Promise<
 }
 
 /** Writes a synced temporary file and renames it after checking the revision. */
-async function replace(virtual: string, file: string, source: { data: Buffer } | { temp: string }, expected: string | undefined, mode: number | undefined): Promise<WriteResult> {
+async function replace(virtual: string, file: string, source: { data: Buffer } | { temp: string }, expected: string | undefined, mode: number | undefined, scoped = false): Promise<WriteResult> {
 	// A dangling link has no target to follow: it is replaced, not written through.
-	const target = await fs.realpath(file).catch((error) => {
+	const target = scoped ? file : await fs.realpath(file).catch((error) => {
 		if ((error as { code?: string }).code === "ENOENT") return file;
 		throw error;
 	});
 	return withWriteLock(target, async () => {
 		const temp = "temp" in source ? source.temp : path.join(path.dirname(target), `.${path.basename(target)}.pim-${randomUUID()}`);
+		let stagedHandle: fs.FileHandle | undefined;
 		try {
 			if (!("temp" in source)) {
 				const handle = await fs.open(temp, "wx", mode ?? 0o666);
+				if (scoped) stagedHandle = handle;
 				try {
 					await handle.writeFile(source.data);
 					await handle.sync();
 				} finally {
-					await handle.close();
+					if (!scoped) await handle.close();
 				}
 			}
-			const before = await fs.stat(target).catch((error) => {
+			const before = await (scoped ? fs.lstat(target) : fs.stat(target)).catch((error) => {
 				if ((error as { code?: string }).code === "ENOENT") return null;
 				throw error;
 			});
+			if (scoped && before?.isSymbolicLink()) throw new CallError("App files cannot be symbolic links", "EACCES");
 			if (before?.isDirectory()) throw new CallError(`EISDIR: is a directory, open '${virtual}'`, "EISDIR");
 			if (expected !== undefined) {
 				const now = before;
-				const hash = now && now.size <= HASH_MAX_BYTES ? sha256(await fs.readFile(target)) : null;
+				const hash = now && now.size <= HASH_MAX_BYTES ? sha256(scoped ? Buffer.from((await staticReadFromPath(target)).data, "base64") : await fs.readFile(target)) : null;
 				const code = now === null ? (expected === "absent" ? undefined : "missing") : expected === "absent" ? "exists" : hash === expected ? undefined : "hash_mismatch";
 				if (code) {
 					const conflict: FileConflict = { error: "conflict", code, path: virtual, expectedHash: expected, currentHash: hash, currentSize: now?.size ?? null, currentMtime: now?.mtimeMs ?? null };
 					throw new CallError(`${virtual} ${code === "exists" ? "already exists" : code === "missing" ? "is gone" : "changed since it was read"}`, "conflict", conflict);
 				}
 			}
-			if (before) await fs.chmod(temp, before.mode & 0o7777);
-			const written = await fs.stat(temp);
+			if (before) {
+				if (stagedHandle) await stagedHandle.chmod(before.mode & 0o7777);
+				else await fs.chmod(temp, before.mode & 0o7777);
+			}
+			const written = stagedHandle ? await stagedHandle.stat() : await fs.stat(temp);
 			const hash = written.size <= HASH_MAX_BYTES ? sha256("data" in source ? source.data : await fs.readFile(temp)) : null;
 			await fs.rename(temp, target);
 			return { path: virtual, sha256: hash, size: written.size, mtime: written.mtimeMs };
 		} catch (error) {
 			await fs.rm(temp, { force: true }).catch(() => undefined);
 			throw error;
-		}
+		} finally { await stagedHandle?.close(); }
 	});
 }
 
@@ -881,26 +890,41 @@ async function grepFile(file: string, matcher: RegExp, context: number): Promise
 	return found;
 }
 
-/** Scoped app paths reject links, including links elsewhere inside the workspace. */
-async function scopedLocal(machine: Machine, scope: unknown, child: unknown): Promise<{ file: string; virtual: string }> {
+/** Keep no-follow directory descriptors alive through the operation. Procfs paths must never be realpathed. */
+const scopedHandles = new AsyncLocalStorage<fs.FileHandle[]>();
+async function scopedLocal(machine: Machine, scope: unknown, child: unknown, directories = false, create = false): Promise<{ file: string; virtual: string }> {
+	if (process.platform !== "linux") throw new CallError("Scoped app files require Linux descriptor-relative procfs access", "ENOTSUP");
 	const rootRelative = relative(scope);
 	if (typeof child !== "string" || child.includes("\0") || child.includes("\\") || child.startsWith("/") || child.split("/").some((part) => part === ".." || part === ".")) throw new CallError("App paths must be relative to the granted folder without traversal", "EACCES");
 	const parts = [...rootRelative.split("/"), ...child.split("/")].filter(Boolean);
-	let file = machine.root;
-	for (const part of parts) {
-		file = path.join(file, part);
-		const stat = await fs.lstat(file).catch((error) => {
-			if ((error as { code?: string }).code === "ENOENT") return null;
+	const openDirectory = async (name: string) => {
+		try {
+			const handle = await fs.open(name, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+			scopedHandles.getStore()!.push(handle);
+			return "/proc/self/fd/" + handle.fd;
+		} catch (error) {
+			if (["ELOOP", "ENOTDIR"].includes(String((error as { code?: string }).code))) throw new CallError("App folders cannot contain symbolic links", "EACCES");
 			throw error;
-		});
-		if (stat?.isSymbolicLink()) throw new CallError("App folders cannot contain symbolic links", "EACCES");
+		}
+	};
+	let file = await openDirectory(machine.root);
+	try { await fs.stat(file); } catch { throw new CallError("Scoped app files require accessible /proc/self/fd", "ENOTSUP"); }
+	for (const part of parts.slice(0, directories ? parts.length : -1)) {
+		const next = file + "/" + part;
+		if (create) await fs.mkdir(next).catch((error) => { if (error.code !== "EEXIST") throw error; });
+		file = await openDirectory(next);
 	}
+	if (!directories) file += parts.length ? "/" + parts.at(-1) : "/.";
 	return { file, virtual: WORKSPACE + "/" + parts.join("/") };
 }
 
 async function staticRead(machine: Machine, root: unknown, child: unknown, limit = 524_288): Promise<{ data: string; size: number; sha256: string; revision: string }> {
 	const { file } = await scopedLocal(machine, root, child);
-	const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	return staticReadFromPath(file, limit);
+}
+
+async function staticReadFromPath(file: string, limit = 524_288) {
+	const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error) => { if (error.code === "ELOOP") throw new CallError("App files cannot be symbolic links", "EACCES"); throw error; });
 	try {
 		const stat = await handle.stat();
 		if (!stat.isFile()) throw new CallError("App assets must be regular files", "EINVAL");
@@ -915,12 +939,21 @@ type Args = Record<string, unknown>;
 
 /** Answers one of the space's calls. */
 export async function handle(machine: Machine, op: string, args: Args): Promise<unknown> {
+	if (!op.startsWith("static_")) return handleCall(machine, op, args);
+	const handles: fs.FileHandle[] = [];
+	return scopedHandles.run(handles, async () => {
+		try { return await handleCall(machine, op, args); }
+		finally { for (const handle of handles.reverse()) await handle.close(); }
+	});
+}
+
+async function handleCall(machine: Machine, op: string, args: Args): Promise<unknown> {
 	const at = String(args.path ?? WORKSPACE);
 	try {
 		switch (op) {
-			case "static_read": return staticRead(machine, args.root, args.path);
+			case "static_read": return await staticRead(machine, args.root, args.path);
 			case "static_list": {
-				const { file } = await scopedLocal(machine, args.root, args.path);
+				const { file } = await scopedLocal(machine, args.root, args.path, true);
 				const entries = await fs.readdir(file, { withFileTypes: true });
 				return { entries: entries.filter((entry) => entry.isFile() || entry.isDirectory()).map((entry) => ({ name: entry.name, type: entry.isDirectory() ? "directory" : "file", path: [args.path, entry.name].filter(Boolean).join("/") })).sort((a, b) => a.name.localeCompare(b.name)) };
 			}
@@ -935,7 +968,7 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 					if (++count > 4096 || pathBytes > 131_072) throw new CallError("App folder identity exceeds the entry or path limit", "EFBIG");
 					if (stat.isDirectory()) {
 						hash.update(JSON.stringify([child, "directory"]));
-						for (const name of (await fs.readdir(file)).sort()) await visit([child, name].filter(Boolean).join("/"));
+						for (const name of (await fs.readdir((await scopedLocal(machine, args.root, child, true)).file)).sort()) await visit([child, name].filter(Boolean).join("/"));
 					} else {
 						const data = await staticRead(machine, args.root, child, 4_194_304);
 						bytes += data.size;
@@ -948,8 +981,7 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 				return { identity: hash.digest("hex"), files };
 			}
 			case "static_mkdir": {
-				const { file } = await scopedLocal(machine, args.root, args.path);
-				await fs.mkdir(file, { recursive: true });
+				await scopedLocal(machine, args.root, args.path, true, true);
 				return null;
 			}
 			case "static_write": {
@@ -959,7 +991,7 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 				if (typeof args.text !== "string" && typeof args.data !== "string") throw new CallError("App write requires text or base64 data", "EINVAL");
 				const data = typeof args.text === "string" ? Buffer.from(args.text) : Buffer.from(String(args.data), "base64");
 				if (data.length > 524_288) throw new CallError("App file exceeds the 512 KiB transport limit", "EFBIG");
-				const result = await replace(virtual, file, { data }, expected, undefined);
+				const result = await replace(virtual, file, { data }, expected, undefined, true);
 				return { ...result, revision: result.sha256 };
 			}
 			case "browser_path": {

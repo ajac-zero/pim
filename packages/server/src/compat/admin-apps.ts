@@ -175,7 +175,6 @@ export function artifactRoutes(): Route[] {
 				if (!path.startsWith(root + "/") || !value.startsWith(prefix) || value.includes("..")) throw new BadRequestError("Migration path escaped its note directory");
 				return value;
 			};
-			await app.relay.call(p, "files", "static_mkdir", { root, path: prefix.slice(0, -1) + "/assets" });
 			const result = await app.noteExtraction.importAndActivate(p.ownerId, noteId, target.id, {
 				writeAbsent: async (path, bytes) => {
 					const name = relative(path);

@@ -181,6 +181,7 @@ export class NoteExtraction {
 		ownerId: string,
 		noteId: string,
 		requireFrozen = true,
+		prepare?: (archive: ExtractedNote, tx: import("../db.ts").Tx) => Promise<void>,
 	): Promise<ExtractedNote> {
 		return this.db.owner(ownerId, async (tx) => {
 			await tx.query(
@@ -237,7 +238,7 @@ export class NoteExtraction {
 					[noteId, n.created_at],
 				)
 			).rows[0].at;
-			return {
+			const archive: ExtractedNote = {
 				format: 1,
 				noteId,
 				title: n.title,
@@ -250,6 +251,8 @@ export class NoteExtraction {
 				yjsBase64,
 				assets,
 			};
+			await prepare?.(archive, tx);
+			return archive;
 		});
 	}
 
@@ -264,71 +267,77 @@ export class NoteExtraction {
 			throw new Error(
 				"The Notes static app must be installed before activating a cutover",
 			);
-		const documentPath = await this.freeze(ownerId, noteId);
-		const generation = await this.db.owner(
-			ownerId,
-			async (tx) =>
-				(
-					await tx.query(
-						"SELECT generation FROM pim_app.note_file_cutovers WHERE note_id = $1",
-						[noteId],
-					)
-				).rows[0]?.generation,
-		);
-		if (!generation)
-			throw new ConflictError("The cutover was aborted", "cutover_conflict");
-		const archive = await this.archive(ownerId, noteId);
-		// Binary attachments live next to this manifest, avoiding a second base64 copy in one oversized file.
-		const archiveBytes = bytes(
-			JSON.stringify({
-				...archive,
-				assets: archive.assets.map(({ base64: _body, ...asset }) => ({
-					...asset,
-					path: `assets/${asset.sha256}`,
-				})),
-			}),
-		);
-		const archiveSha256 = hash(archiveBytes);
-		const root = documentPath.slice(0, documentPath.lastIndexOf("/"));
-		let document = archive.text;
-		for (const asset of archive.assets) {
-			if (
-				![
-					"image/png",
-					"image/jpeg",
-					"image/gif",
-					"image/webp",
-					"image/avif",
-				].includes(asset.contentType)
-			)
-				continue;
-			const references = [`/api/images/${asset.key}`];
-			if (asset.key.startsWith(`${ownerId}/`))
-				references.push(`/api/images/${asset.key.slice(ownerId.length + 1)}`);
-			for (const reference of references) {
-				const escaped = reference.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-				// The app's asset root is separate from its document root. Inline images need no privileged document URL.
-				document = document.replace(
-					new RegExp(escaped + String.raw`(?=[\s)\]"'<>]|$)`, "g"),
-					() => `data:${asset.contentType};base64,${asset.base64}`,
-				);
+		const documentPath = `/workspace/notes/${encodeURIComponent(noteId)}/document.md`;
+		let generation: string | undefined;
+		let archiveSha256 = "";
+		let outputs: [string, Uint8Array][] = [];
+		await this.archive(ownerId, noteId, false, async (archive, tx) => {
+			// Binary attachments live next to this manifest, avoiding a second base64 copy in one oversized file.
+			const archiveBytes = bytes(
+				JSON.stringify({
+					...archive,
+					assets: archive.assets.map(({ base64: _body, ...asset }) => ({
+						...asset,
+						path: `assets/${asset.sha256}`,
+					})),
+				}),
+			);
+			archiveSha256 = hash(archiveBytes);
+			const root = documentPath.slice(0, documentPath.lastIndexOf("/"));
+			let document = archive.text;
+			for (const asset of archive.assets) {
+				if (
+					![
+						"image/png",
+						"image/jpeg",
+						"image/gif",
+						"image/webp",
+						"image/avif",
+					].includes(asset.contentType)
+				)
+					continue;
+				const references = [`/api/images/${asset.key}`];
+				if (asset.key.startsWith(`${ownerId}/`))
+					references.push(`/api/images/${asset.key.slice(ownerId.length + 1)}`);
+				for (const reference of references) {
+					const escaped = reference.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+					// The app's asset root is separate from its document root. Inline images need no privileged document URL.
+					document = document.replace(
+						new RegExp(escaped + String.raw`(?=[\s)\]"'<>]|$)`, "g"),
+						() => `data:${asset.contentType};base64,${asset.base64}`,
+					);
+				}
 			}
-		}
-		const outputs = [
-			[documentPath, bytes(document)],
-			[`${root}/history.json`, bytes(JSON.stringify(archive.history))],
-			[`${root}/backup.json`, archiveBytes],
-		] as [string, Uint8Array][];
-		for (const version of archive.history)
-			outputs.push([
-				`${root}/history/version-${version.version}.md`,
-				bytes(version.text),
-			]);
-		for (const asset of archive.assets)
-			outputs.push([
-				`${root}/assets/${asset.sha256}`,
-				Buffer.from(asset.base64, "base64"),
-			]);
+			outputs = [
+				[documentPath, bytes(document)],
+				[`${root}/history.json`, bytes(JSON.stringify(archive.history))],
+				[`${root}/backup.json`, archiveBytes],
+			] as [string, Uint8Array][];
+			for (const version of archive.history)
+				outputs.push([
+					`${root}/history/version-${version.version}.md`,
+					bytes(version.text),
+				]);
+			for (const asset of archive.assets)
+				outputs.push([
+					`${root}/assets/${asset.sha256}`,
+					Buffer.from(asset.base64, "base64"),
+				]);
+			for (const [path, body] of outputs) {
+				if (body.byteLength > 524_288)
+					throw new ConflictError(
+						`Migration output ${path} is ${body.byteLength} bytes; the computer transport supports 524288 bytes per file. Download the recovery archive via /api/notes/${noteId}/export for safekeeping; retry cutover only after a transport supporting this output size is available. No files were staged and no new freeze was created.`,
+						"migration_transport_limit",
+					);
+			}
+			// The source row stays locked from snapshot through preflight and freeze.
+			await tx.query(
+				"INSERT INTO pim_app.note_file_cutovers (owner_id, note_id, state, document_path) VALUES ($1, $2, 'frozen', $3) ON CONFLICT DO NOTHING",
+				[ownerId, noteId, documentPath],
+			);
+			generation = (await tx.query("SELECT generation FROM pim_app.note_file_cutovers WHERE note_id=$1", [noteId])).rows[0]?.generation;
+		});
+		if (!generation) throw new ConflictError("The cutover was aborted", "cutover_conflict");
 		for (const [path, body] of outputs) {
 			try {
 				await files.writeAbsent(path, body);

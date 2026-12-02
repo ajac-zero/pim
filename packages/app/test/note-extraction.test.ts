@@ -192,3 +192,35 @@ describe("Notes file cutover", () => {
 		expect(await extraction.destination(p.ownerId, note)).toBeNull();
 	});
 });
+
+it.each(["unrelated attachment", "document", "inline document", "history/archive", "backup"])("preflights oversized %s before freezing or staging", async (kind) => {
+	const p = f.admin.principal;
+	const extraction = new NoteExtraction(f.db, f.store);
+	let text = kind === "document" ? "é".repeat(262_145) : "small";
+	let attachmentKey: string | undefined;
+	if (kind.includes("attachment") || kind === "inline document") {
+		const data = new Uint8Array(kind === "inline document" ? 400_000 : 524_289);
+		data.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const attachment = await f.app.objects.put(p, { bytes: data, contentType: "image/png", purpose: "image" });
+		attachmentKey = attachment.key;
+		if (kind === "inline document") text = `![image](/api/images/${attachment.key})`;
+	}
+	const note = await legacy.create(p, "Large output", text);
+	if (kind === "backup") await legacy.change(p, note, { append: "b".repeat(280_000) });
+	if (kind === "history/archive") {
+		await legacy.change(p, note, { append: "x".repeat(280_000) });
+		await legacy.change(p, note, { append: "y".repeat(100_000) });
+	}
+	let writes = 0;
+	try {
+		await expect(extraction.importAndActivate(p.ownerId, note, "notes-v2", {
+			writeAbsent: async () => { writes++; }, read: async () => new Uint8Array(),
+		})).rejects.toMatchObject({ code: "migration_transport_limit", message: expect.stringContaining(kind.includes("document") ? "document.md" : kind === "backup" ? "backup.json" : kind === "history/archive" ? "history.json" : "/assets/") });
+		expect(writes).toBe(0);
+		expect((await f.db.owner(p.ownerId, (tx) => tx.query("SELECT state FROM pim_app.note_file_cutovers WHERE note_id=$1", [note]))).rows).toEqual([]);
+		await legacy.change(p, note, { append: "still writable" });
+		expect((await extraction.exportLegacy(p.ownerId, note)).text).toContain("still writable");
+	} finally {
+		if (attachmentKey) await f.db.owner(p.ownerId, (tx) => tx.query("DELETE FROM pim_app.objects WHERE key=$1", [attachmentKey]));
+	}
+});

@@ -13,7 +13,6 @@
 import type { App } from "@pim/app/app";
 import { PimError } from "@pim/app/errors";
 import type { Ctx, Reply, Route } from "@pim/app/http";
-import { disabledBuiltins } from "./compat/admin-directory.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
 const WINDOW_MS = 60_000;
@@ -83,7 +82,6 @@ export function gateBefore(app: App, env: Env): (ctx: Ctx, route: Route) => Prom
 			return undefined;
 		}
 		if (!path.startsWith("/api/")) return undefined;
-		if (path.startsWith("/api/notes") && (await disabledBuiltins(app)).includes("notes")) return { status: 404, body: { error: "not_found", message: "Notes are turned off for everyone by this Pim's admin." } };
 		const p = await ctx.maybePrincipal().catch(() => null);
 		if (!p) return undefined;
 		if ((p.kind === "user" || p.kind === "token") && p.role === "guest" && !guestMayCall(method, path)) {

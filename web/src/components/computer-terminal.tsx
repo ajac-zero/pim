@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Plus, X } from "~/components/icons";
 import { Button } from "~/components/ui/button";
+import { decodeOsc52 } from "~/lib/osc52";
 import { pim } from "~/lib/pim-api";
 import { parseTerminalSearch, tmuxAttachCommand } from "~/lib/pimos-links";
 import { cn } from "~/lib/utils";
@@ -70,7 +71,7 @@ export function ComputerTerminal() {
       const colors = getComputedStyle(container.current);
       const terminal = new Terminal({
         cursorBlink: true,
-        scrollback: 3000,
+        scrollback: 10000,
         fontSize: 14,
         fontFamily:
           colors.getPropertyValue("--theme-font-code").trim() || "monospace",
@@ -79,6 +80,12 @@ export function ComputerTerminal() {
       const fit = new FitAddon();
       terminal.loadAddon(fit);
       terminal.open(container.current);
+      // tmux (mouse on, set-clipboard on) sends a selection as OSC 52, so dragging text copies it with no modifier key.
+      const copy = terminal.parser.registerOscHandler(52, (data) => {
+        const text = decodeOsc52(data);
+        if (text) void navigator.clipboard?.writeText(text).catch(() => {});
+        return true;
+      });
       const fitTerminal = () => {
         fit.fit();
         // The relay accepts 2–500 in both dimensions; keep xterm and the guest in sync even in a tiny viewport.
@@ -130,6 +137,7 @@ export function ComputerTerminal() {
       dispose = () => {
         resize.disconnect();
         input.dispose();
+        copy.dispose();
         terminal.dispose();
       };
       // An older or unmanaged computer has no sessions call, or none that are kept: it gets a plain shell, as before.

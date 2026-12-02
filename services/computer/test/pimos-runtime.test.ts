@@ -121,6 +121,14 @@ describe.skipIf(!hasTmux)("persistent terminal sessions in tmux", () => {
 		expect(await runtime.killSession("main")).toBe(false);
 		for (const bad of ["a.b", "a:b", "", "x".repeat(33), "$(id)", "../x"]) await expect(runtime.ensureSession(bad)).rejects.toThrow("session name");
 	});
+	it("gives the server scrolling, a long history and clipboard defaults, even when a session was made by another client", async () => {
+		const option = async (flag: string, name: string) => (await runtime.exec({ command: `tmux -L ${runtime.socket} show-options ${flag} -v ${name}` }, base)).stdout.trim();
+		await runtime.ensureSession("main");
+		expect([await option("-g", "mouse"), await option("-g", "history-limit"), await option("-s", "set-clipboard")]).toEqual(["on", "50000", "on"]);
+		await runtime.exec({ command: `tmux -L ${runtime.socket} set -g mouse off \\; set -s set-clipboard off` }, base);
+		await runtime.ensureSession("main");
+		expect([await option("-g", "mouse"), await option("-s", "set-clipboard")]).toEqual(["on", "on"]);
+	});
 	it("keeps a session's processes running when its view closes, and shows them again on reattach", async () => {
 		const first = await terminals.open(100, 30);
 		const seen = { offset: 0, text: "" };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { OUTPUT, swayConfig, WORKSPACES, waybarConfig, waylandEnv } from '../src/wayland.js'
+import { OUTPUT, swayConfig, WAYBAR_STYLE, WORKSPACES, waybarConfig, waylandEnv } from '../src/wayland.js'
 
 test('sway\'s configuration has XWayland, the named workspaces, the shortcuts and floating dialogs', () => {
 	const conf = swayConfig({ geometry: '1280x800' })
@@ -23,14 +23,47 @@ test('sway\'s configuration has XWayland, the named workspaces, the shortcuts an
 	assert.ok(lines.includes('for_window [window_type="menu"] floating enable'))
 })
 
+test('a floating desktop is only what the primary display asks for, with every shortcut and rule intact', () => {
+	const plain = swayConfig({ geometry: '1280x800' }).split('\n')
+	assert.ok(!plain.includes('default_floating_border normal 3'))
+	assert.ok(!plain.includes('for_window [app_id=".*"] floating enable'))
+	assert.ok(plain.includes('floating_modifier Mod1 normal'))
+	const conf = swayConfig({ geometry: '1280x800', floating: true }).split('\n')
+	for (const line of [
+		'default_floating_border normal 3',
+		'titlebar_padding 10 6',
+		'output * bg #141821 solid_color',
+		'for_window [app_id=".*"] floating enable',
+		'for_window [class=".*"] floating enable',
+		'for_window [app_id="foot"] resize set 960 600, move position center',
+		'for_window [app_id="chromium"] resize set 1120 720, move position center',
+		'bindsym Mod1+Tab focus next',
+		'bindsym Mod1+F4 kill',
+		'bindsym Mod1+Shift+q kill',
+		`output ${OUTPUT} resolution 1280x800 position 0 0`,
+		'for_window [window_role="dialog"] floating enable',
+	]) assert.ok(conf.includes(line), line)
+	assert.equal(conf.filter((line) => line === 'floating_modifier Mod1 normal').length, 1)
+	assert.equal(conf.filter((line) => /^client\.(focused|unfocused|focused_inactive) /.test(line)).length, 3)
+	// The specific sizes come after the rule that makes every window float.
+	assert.ok(conf.indexOf('for_window [app_id=".*"] floating enable') < conf.indexOf('for_window [app_id="foot"] resize set 960 600, move position center'))
+})
+
 test('a terminal opens at start only where it is asked for, on the Web Terminal\'s tmux server', () => {
 	assert.ok(!/^exec foot/m.test(swayConfig({ geometry: '1280x800' })))
 	assert.ok(swayConfig({ geometry: '1280x800', terminal: true }).split('\n').includes('exec foot tmux -L pimos new-session -A -s main'))
 })
 
-test('waybar has buttons that open a terminal and the browser', () => {
+test('waybar has buttons that open a terminal and the browser, a taskbar, the window title, a close button and the clock', () => {
 	const bar = JSON.parse(waybarConfig())
-	assert.deepEqual(bar['modules-left'], ['sway/workspaces', 'custom/terminal', 'custom/browser'])
+	assert.deepEqual(bar['modules-left'], ['custom/terminal', 'custom/browser', 'wlr/taskbar'])
+	assert.deepEqual(bar['modules-center'], ['sway/window'])
+	assert.deepEqual(bar['modules-right'], ['custom/close', 'clock'])
+	assert.equal(bar['custom/close']['on-click'], 'swaymsg kill')
+	assert.equal(bar['wlr/taskbar']['on-click'], 'activate')
+	assert.equal(bar['wlr/taskbar']['on-click-middle'], 'close')
+	assert.match(WAYBAR_STYLE, /window#waybar \{ background: #11151e;/)
+	assert.match(WAYBAR_STYLE, /#custom-close:hover/)
 	assert.equal(bar['custom/terminal']['on-click'], 'foot tmux -L pimos new-session -A -s main')
 	assert.equal(bar['custom/browser']['on-click'], 'pim-chromium')
 })

@@ -17,6 +17,8 @@ const f = vi.hoisted(() => ({
   write: vi.fn((_bytes: Uint8Array, done: () => void) => done()),
   dispose: vi.fn(),
   resize: undefined as undefined | (() => void),
+  osc: undefined as undefined | [number, (data: string) => boolean],
+  oscDispose: vi.fn(),
   open: vi.fn(async (..._args: unknown[]) => ({ id: "guest-pty" })),
   sessions: vi.fn(async () => ({
     persistent: false,
@@ -39,6 +41,12 @@ vi.mock("@xterm/xterm", () => ({
       f.size = { cols, rows };
       f.terminalResize(cols, rows);
     }
+    parser = {
+      registerOscHandler(ident: number, fn: (data: string) => boolean) {
+        f.osc = [ident, fn];
+        return { dispose: f.oscDispose };
+      },
+    };
     loadAddon() {}
     open() {}
     focus() {}
@@ -111,6 +119,22 @@ it("streams bytes into xterm, sends keys/control sequences and resize, and hangs
   cleanup();
   expect(f.close).toHaveBeenCalledWith("guest-pty");
   expect(f.dispose).toHaveBeenCalledOnce();
+});
+it("copies what tmux sends as OSC 52 to the clipboard, and ignores clipboard queries and a refused write", async () => {
+  const writeText = vi.fn(async (_text: string) => {});
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  f.read.mockImplementation(() => new Promise(() => {}));
+  mount();
+  await screen.findByText("Connected · managed computer");
+  const [ident, handle] = f.osc ?? [0, () => false];
+  expect(ident).toBe(52);
+  expect(handle(`c;${btoa("copied")}`)).toBe(true);
+  expect(handle("c;?")).toBe(true);
+  expect(writeText.mock.calls).toEqual([["copied"]]);
+  writeText.mockRejectedValueOnce(new Error("denied"));
+  expect(handle(`c;${btoa("again")}`)).toBe(true);
+  cleanup();
+  expect(f.oscDispose).toHaveBeenCalledOnce();
 });
 it("offers an explicit new shell when the guest shell exits", async () => {
   f.read.mockResolvedValue({ data: "", offset: 0, ended: true });

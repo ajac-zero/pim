@@ -389,4 +389,47 @@ describe("the web app's apps, gallery and admin routes", () => {
 		} finally { get.mockRestore(); identity.mockRestore(); relay.mockRestore(); }
 	});
 
+	it("lists host commands for the admin alone, and lets only an approved write add or remove one on the admin's computer", async () => {
+		const adaPrincipal = { kind: "user", ownerId: people.ada!.ownerId, role: "admin", sessionId: "s" } as never;
+		const calls: { op: string; args: Record<string, unknown> }[] = [];
+		const { token } = await app.relay.pair(adaPrincipal, "managed", 2);
+		const link = await app.relay.connect(token, {
+			send: (raw) => {
+				const frame = JSON.parse(String(raw));
+				if (frame.type !== "call") return;
+				calls.push({ op: frame.op, args: frame.args });
+				const reply = frame.op === "host_commands_list" ? { result: { commands: [{ name: "gh" }] } }
+					: frame.op === "host_commands_add" ? (frame.args.name === "bad" ? { error: { message: "bad is not allowed", code: "EINVAL" } } : frame.args.name === "gh" ? { error: { message: "gh is already a host command", code: "EEXIST" } } : { result: { command: { name: frame.args.name } } })
+					: { result: { removed: frame.args.name === "gh" } };
+				queueMicrotask(() => link.receive(JSON.stringify({ type: "reply", id: frame.id, ...reply })));
+			},
+			close: () => undefined,
+		});
+		const path = "/api/admin/computer/host-commands";
+		try {
+			expect(needsApproval("POST", path)).toBe(true);
+			expect(needsApproval("DELETE", `${path}/gh`)).toBe(true);
+			expect(await call("ada", "GET", path)).toMatchObject({ status: 200, json: { commands: [{ name: "gh" }] } });
+			expect(await toolJson("admin_read", { path })).toMatchObject({ status: 200, body: { commands: [{ name: "gh" }] } });
+			// A member, who has no part of the admin's computer, changes nothing and reaches no computer.
+			calls.length = 0;
+			for (const [method, at] of [["GET", path], ["POST", path], ["DELETE", `${path}/gh`]] as const) expect((await call("bob", method, at, method === "POST" ? { name: "tool", executable: "/usr/bin/tool" } : undefined)).status, method).toBe(403);
+			// The majordomo's plain writes are refused for it, as is everything unapproved; nothing reaches the computer.
+			expect((await toolCall("admin_write", { method: "POST", path, body: { name: "tool", executable: "/usr/bin/tool" } })).output[0].text).toContain("use admin_write_approved");
+			expect((await toolCall("admin_write", { method: "DELETE", path: `${path}/gh` })).output[0].text).toContain("use admin_write_approved");
+			expect(calls).toEqual([]);
+			// Approved, the admin's call carries only the fields of a host command to the computer, which decides what it accepts.
+			const added = { name: "tool", install: { kind: "npm", package: "tool@1.2.3" }, envAllowlist: ["TOOL_TOKEN"], adminOnly: true };
+			expect(await toolJson("admin_write_approved", { method: "POST", path, body: { ...added, addedAt: "2000-01-01", arbitrary: 1 } })).toMatchObject({ status: 201, body: { command: { name: "tool" } } });
+			expect(calls).toEqual([{ op: "host_commands_add", args: added }]);
+			expect(await call("ada", "POST", path, { name: "bad", executable: "/bin/sh" })).toMatchObject({ status: 400, json: { message: "bad is not allowed" } });
+			expect(await call("ada", "POST", path, { name: "gh", executable: "/usr/bin/gh" })).toMatchObject({ status: 409 });
+			expect((await call("ada", "POST", path, { executable: "/usr/bin/gh" })).status).toBe(400);
+			expect(await toolJson("admin_write_approved", { method: "DELETE", path: `${path}/gh` })).toMatchObject({ status: 200, body: { removed: true } });
+			expect(calls.at(-1)).toEqual({ op: "host_commands_remove", args: { name: "gh" } });
+			expect((await call("ada", "DELETE", `${path}/nope`)).status).toBe(404);
+		} finally { await app.relay.unpair(adaPrincipal); }
+		// Without a connected computer there is nothing to change.
+		expect(await call("ada", "GET", path)).toMatchObject({ status: 501, json: { error: "capability_unavailable" } });
+	});
 });

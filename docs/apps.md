@@ -1,5 +1,23 @@
 # Apps
 
+## Static computer apps
+
+A static computer app is an ordinary folder of HTML, JavaScript, CSS and assets on the paired computer. It needs no server or deployment. In an agent's authorized shell, use `pim app open /workspace/apps/example/dist --data-root /workspace/documents` to register it and receive a reusable `/computer-apps/<id>` link. Use `pim app list --json`, `pim app inspect PATH --json`, and `pim open /workspace/documents/example.md --with /workspace/apps/example/dist` to find and reopen apps and documents. Run one Pim request per shell call: its structured result arrives in the tool response after the shell exits, so pipelines cannot consume it. Existing shell approvals and agent attribution apply.
+
+The default entry is `index.html`. An optional `pim-app.json` supplies `id`, `title`, `entry`, and `capabilities` (`files:read`, `files:write`). Assets and documents must live in separate, non-overlapping folders. The person grants requested document access in the app window; a change to any app file invalidates that grant and requires review again. The sandbox has no direct network or privileged fetch access. Assets come only from the paired computer, with relative module and asset URLs; individual transported files are limited to 512 KiB.
+
+Apps use `window.pim.files.list`, `read`, `write`, and `watch`. Reads return a revision; writes require that revision or `absent`, and reject stale writes with `conflict`. The computer serializes participating writes. Arbitrary shell programs bypass this coordination; agents should use `pim files read PATH` and `pim files write PATH --expected REVISION --text TEXT` when editing shared documents. Watches poll and resume after a connection returns.
+
+The standalone Notes app lives in `apps/notes-v2`. Run `pnpm install --frozen-lockfile` and `pnpm build` there, copy its `dist` folder to the computer, and open that folder with a separate document root. Its files are ordinary Markdown. Built-in Notes remains available for documents that have not been explicitly migrated.
+
+### Moving an existing note
+
+Migration is an explicit signed-in person action, never an automatic production task. Back up the deployment first. Install the standalone Notes build, open it with `--data-root /workspace/notes`, and grant its requested read and write access. For each legacy note, send an authenticated `POST /api/notes/<id>/file-cutover` with `{ "confirm": true, "appId": "<installed app id>" }`.
+
+The operation freezes legacy writers, merges the latest Yjs updates, retains history, titles, timestamps and restore provenance, and writes `document.md`, `history.json`, `backup.json` and retained attachment bytes under `/workspace/notes/<id>/`. It verifies every file by reading it back before activating the old-card redirect. Source rows and snapshots remain recoverable. Missing source data, transport limits, changed app code or verification failures stop activation. An interrupted import can be retried if its existing files match exactly. Before activation only, `POST /api/notes/<id>/file-cutover/abort` resumes legacy writes and retains staged files; inspect and remove those files before retrying changed content. Activated notes cannot be aborted into a second writable system.
+
+This is a staged extraction: legacy Notes tools, service and tables are retained for unconverted documents. Their removal requires a later verified completion of the cutover across retained notes; this release does not drop source tables.
+
 Apps are what people use: Pim's built-in apps, such as [Notes](#notes), and the small interactive pages and React apps the agent makes for its owner, such as a calculator, a chart or a game. They are private to the owner until the owner [shares](#sharing) one with their circles or [publishes](#publishing) it, and can keep data and use the owner's model and tools through [the bridge](#the-bridge).
 
 In the API, in storage and in code, apps still go by their older name, artifacts: the paths (`/artifacts`, `/shared-artifacts`, `/published-artifacts`), the `{ artifact }` and `{ artifacts }` keys, the `PIM_LIMIT_ARTIFACT*` variables, `/artifact-runtime/` and the web app's `/artifacts/<id>` addresses keep their names. This page writes them as the code has them.

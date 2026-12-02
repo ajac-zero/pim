@@ -47,7 +47,7 @@ describe("Computer app iframe boundary", () => {
 			text: "draft",
 			expectedRevision: "old",
 		});
-		const first = parent.postMessage.mock.calls[0][0];
+		const first = parent.postMessage.mock.calls[0]![0];
 		let done = false;
 		promise.catch(() => {
 			done = true;

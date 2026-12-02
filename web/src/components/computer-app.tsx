@@ -118,9 +118,10 @@ export function ComputerAppView({
       window.removeEventListener("message", onMessage);
     };
   }, [appId, attempt, app?.identity]);
-  if (!app || app.id !== appId) return <p className="p-4">{error || "Opening computer app…"}</p>;
+  if (!app || app.id !== appId)
+    return <p className="p-4">{error || "Opening computer app…"}</p>;
   const query = new URLSearchParams();
-  if (document) query.set("document", document);
+  if (document) query.set("path", document);
   if (app.documentRoot) query.set("root", app.documentRoot);
   return (
     <main className="flex min-h-0 flex-1 flex-col">
@@ -145,7 +146,13 @@ export function ComputerAppView({
           <Button
             variant="outline"
             onClick={() =>
-              void api(`${appId}/grants`, { capabilities: app.requested,reviewed:{identity:app.identity,documentRoot:app.documentRoot} })
+              void api(`${appId}/grants`, {
+                capabilities: app.requested,
+                reviewed: {
+                  identity: app.identity,
+                  documentRoot: app.documentRoot,
+                },
+              })
                 .then(() => {
                   setAttempt((x) => x + 1);
                   return api(appId);

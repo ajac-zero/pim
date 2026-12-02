@@ -1,0 +1,6 @@
+{
+  "id": "pim-notes",
+  "title": "Notes",
+  "entry": "index.html",
+  "capabilities": ["files:read", "files:write"]
+}

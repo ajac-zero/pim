@@ -387,11 +387,29 @@ describe("the Wayland bridge", () => {
 		expect(r.encoders()).toHaveLength(1);
 		expect(r.encoders()[0]?.command).toBe("wf-recorder");
 		expect(r.encoders()[0]?.args).toEqual(wfRecorderArgs("HEADLESS-2"));
-		expect(r.encoders()[0]?.args.join(" ")).toContain("-c libx264 -m h264");
+		expect(r.encoders()[0]?.args.join(" ")).toContain("-c libx264 -m h264 -F fps=30,format=yuv420p");
+		// wf-recorder 0.3 lets -F override -x (4:4:4, which baseline refuses) and has no -y.
+		expect(r.encoders()[0]?.args).not.toContain("-x");
+		expect(r.encoders()[0]?.args).not.toContain("-y");
 		// Its video goes where the host says, which is a socket and not the buffered standard output.
 		expect(r.encoders()[0]?.args.slice(-2)).toEqual(["-f", VIDEO_URL]);
 		expect(r.encoders()[0]?.args.join(" ")).toContain("-p preset=ultrafast -p tune=zerolatency -p profile=baseline -p g=60");
 		expect(r.bridge.viewers).toBe(1);
+	});
+
+	it("nudges the pointer when a quiet desktop's encoder has written nothing, and not when it has", async () => {
+		const nudges = (r: Rig) => r.runs.filter((run) => run.command === "swaymsg" && run.args.join(" ").includes("cursor move"));
+		const quiet = rig();
+		await watch(quiet);
+		await vi.advanceTimersByTimeAsync(140);
+		expect(nudges(quiet)).toEqual([]);
+		await vi.advanceTimersByTimeAsync(20);
+		expect(nudges(quiet)).toEqual([{ command: "swaymsg", args: ["--quiet", "seat - cursor move 1 0; seat - cursor move -1 0"] }]);
+		const busy = rig();
+		await watch(busy);
+		encode(busy, keyframe);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(nudges(busy)).toEqual([]);
 	});
 
 	it("stops the encoder when the last viewer goes, and starts it again for the next", async () => {

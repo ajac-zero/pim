@@ -469,6 +469,8 @@ const IDLE_FLUSH_MS = 15;
 const RESTART_MS = 1_000;
 /** How long a new encoder may take to write its first frame, which is a whole picture. */
 const FIRST_FRAME_MS = 3_000;
+/** How long wf-recorder is given to write its first frame before the pointer is nudged: 0.3 waits for the output to change, which a quiet desktop doesn't do. */
+const NUDGE_AFTER_MS = 150;
 const FRAMES_PER_SECOND = 30;
 const KEYFRAME_EVERY = 60;
 const MIN_SIDE = 320;
@@ -487,9 +489,10 @@ export function outputSize(width: number, height: number): Geometry | null {
 /** The command of the encoder that writes Annex B H.264 of the output to `VIDEO_URL`, a frame at a time as the screen changes (it writes none while it doesn't). */
 export function wfRecorderArgs(output: string): string[] {
 	return [
-		"-o", output, "-c", "libx264", "-m", "h264", "-x", "yuv420p", "-F", `fps=${FRAMES_PER_SECOND}`,
+		// One filter string sets the rate and the pixel format: wf-recorder 0.3 (Debian bookworm) lets `-F` override `-x`, and then gives libx264's baseline profile 4:4:4, which it refuses.
+		"-o", output, "-c", "libx264", "-m", "h264", "-F", `fps=${FRAMES_PER_SECOND},format=yuv420p`,
 		"-p", "preset=ultrafast", "-p", "tune=zerolatency", "-p", "profile=baseline", "-p", `g=${KEYFRAME_EVERY}`, "-p", "crf=26",
-		"-y", "-f", VIDEO_URL,
+		"-f", VIDEO_URL,
 	];
 }
 
@@ -628,6 +631,10 @@ export class WaylandBridge {
 		if (this.#encoder === "wf-recorder") {
 			child = this.#host.spawnStreaming("wf-recorder", wfRecorderArgs(this.#output));
 			stop = () => child.kill();
+			// A change of the screen makes wf-recorder write its first frame; moving the pointer one pixel and back is one that nobody sees.
+			setTimeout(() => {
+				if (generation === this.#generation && !this.#hasFrames) void this.#host.run("swaymsg", ["--quiet", "seat - cursor move 1 0; seat - cursor move -1 0"]);
+			}, NUDGE_AFTER_MS).unref?.();
 		} else {
 			const encoder = this.#host.spawn("ffmpeg", ffmpegArgs());
 			child = encoder;

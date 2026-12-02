@@ -3,6 +3,7 @@
  *
  *   POST /api/computer-host/sync            the host asking for work, with its `pimh_` token
  *   GET / POST / DELETE /api/admin/computer-host   the admin pairing the host and seeing it
+ *   GET / POST / DELETE /api/admin/computer/host-commands(/:name)   the admin's own managed computer's host commands: the programs of its machine that its guest runs by name
  *   GET /pim-host.ts                        what installs and updates the host
  *   /api/hostops/{status,audit,credential,ops}      the admin reading, and the refusal of everyone who is not the majordomo
  *   GET /api/admin/release, POST /api/admin/release/check, POST /api/hostops/update   the admin's view of the version and the update check, the button that checks now, and the button that updates the stack
@@ -14,7 +15,8 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import type { App } from "@pim/app/app";
-import { BadRequestError, ForbiddenError, NotFoundError, PimError, UnauthorizedError } from "@pim/app/errors";
+import { ComputerError } from "@pim/app/relay";
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, PimError, UnauthorizedError } from "@pim/app/errors";
 import { type Ctx, ok, type Reply, type Route, route } from "@pim/app/http";
 import { ComputerHost, readSync } from "./computer-host.ts";
 import { checkForUpdate, readRecord, releaseView } from "../update-check.ts";
@@ -32,6 +34,22 @@ export function hostServices(app: App, env: Readonly<Record<string, string | und
 		held.set(app, s);
 	}
 	return s;
+}
+
+/** The longest an install of a host command is given on the computer (`INSTALL_TIMEOUT_MS` in services/computer/host-commands.ts), with a margin. */
+const HOST_COMMAND_CALL_MS = 330_000;
+const HOST_COMMAND_FIELDS = ["name", "executable", "install", "argsPrefix", "envAllowlist", "adminOnly"] as const;
+
+/** What the computer refuses a host command for, as the status a client expects. */
+function hostCommandFailure(error: unknown): never {
+	if (error instanceof ComputerError && error.remote) {
+		const code = error.remote.code;
+		if (code === "EINVAL") throw new BadRequestError(error.message);
+		if (code === "EEXIST") throw new ConflictError(error.message, "conflict");
+		if (code === "ENOENT") throw new NotFoundError(error.message);
+		if (code === "ENOSYS" || code === "EUNSUPPORTED") throw new PimError(501, "not_supported", error.message);
+	}
+	throw error;
 }
 
 const isInt = (v: unknown, min: number, max: number): v is number => Number.isInteger(v) && (v as number) >= min && (v as number) <= max;
@@ -52,6 +70,14 @@ export function hostRoutes(options: { hostSource?: string; env?: Readonly<Record
 		await ctx.app.identity.authz.enforce(p, "admin:settings");
 		if (p.kind !== "user") throw new ForbiddenError("hostops", "session-only");
 		return p;
+	};
+	/**
+	 * The admin's own computer, for the host commands of its guest: only an admin's session gets here (`admin:compute`, which no token, agent or guest holds), and the admin's tools
+	 * run a change only after the admin approves it (`needsApproval` in admin-tools.ts), so no one else changes what the computer's machine runs on a guest's word.
+	 */
+	const adminComputer = async (ctx: Ctx) => {
+		const p = await admin(ctx);
+		return ctx.app.relay.acquire(p.ownerId, "host_commands");
 	};
 	/** What runs, what the last check found, whether a daemon is there to update the stack, and the newest update (while it runs, and for an hour after). */
 	const releaseOf = async (ctx: Ctx) => {
@@ -79,6 +105,25 @@ export function hostRoutes(options: { hostSource?: string; env?: Readonly<Record
 		}),
 		// Public, as the computer's own is: a machine fetches it before it has a token, and again to update itself.
 		route("GET", "/pim-host.ts", async () => ({ status: 200, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-cache" }, raw: await readFile(source).catch(() => { throw new NotFoundError("This deployment does not carry pim-host.ts (set PIM_HOST_SOURCE)"); }) })),
+
+		// ---- host commands on the admin's own managed computer ----
+		route("GET", "/api/admin/computer/host-commands", async (ctx) => {
+			const computer = await adminComputer(ctx);
+			return ok(await computer.call("host_commands_list").catch(hostCommandFailure), 200, noStore);
+		}),
+		route("POST", "/api/admin/computer/host-commands", async (ctx) => {
+			const computer = await adminComputer(ctx);
+			const body: Record<string, unknown> = await ctx.json();
+			if (typeof body.name !== "string") throw new BadRequestError("name must be the command's name");
+			const args = Object.fromEntries(HOST_COMMAND_FIELDS.filter((key) => body[key] !== undefined).map((key) => [key, body[key]]));
+			return ok(await computer.call("host_commands_add", args, HOST_COMMAND_CALL_MS).catch(hostCommandFailure), 201, noStore);
+		}),
+		route("DELETE", "/api/admin/computer/host-commands/:name", async (ctx) => {
+			const computer = await adminComputer(ctx);
+			const removed = await computer.call<{ removed: boolean }>("host_commands_remove", { name: ctx.params[0] }).catch(hostCommandFailure);
+			if (!removed.removed) throw new NotFoundError("No such host command");
+			return ok(removed, 200, noStore);
+		}),
 
 		// ---- host operations: what a person or a token may do is read and nothing else; an operation is asked for by the majordomo's tool only ----
 		route("POST", "/api/hostops/ops", async (ctx) => {

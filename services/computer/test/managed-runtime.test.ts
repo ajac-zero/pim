@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handle, Link, chromiumLaunchOptions, prepareBrowserProfile, type Machine } from "../pim-computer.ts";
 import { managedComputer } from "../managed-computer.ts";
-import { UnkernelRuntime, type KernelSdk } from "../unkernel-runtime.ts";
+import { DEFAULT_IDLE_MS, KW_BIN_FIRST, UnkernelRuntime, type KernelSdk } from "../unkernel-runtime.ts";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -16,9 +16,14 @@ async function fixture() {
 }
 function sdkFake(root: string) {
 	const exec = vi.fn(async (_file, _args, _options) => ({ stdout: "guest", stderr: "", exitCode: 0, signal: null }));
-	const createKernel = vi.fn(async (_options) => ({ exec, snapshot: vi.fn(async ({ commit }) => { await commit({ os: "saved" }, new AbortController().signal); }), stop: vi.fn(async () => {}) }));
-	const sdk: KernelSdk = { createKernel, nodeFs: vi.fn(() => ({ host: root })), encodeSnapshot: (s) => Buffer.from(JSON.stringify(s)), decodeSnapshot: (b) => JSON.parse(Buffer.from(b).toString()) };
-	return { sdk, createKernel, exec };
+	const vsock = { listen: vi.fn() };
+	const createKernel = vi.fn(async (_options) => ({ exec, vsock, addCommand: vi.fn(async () => {}), removeCommand: vi.fn(async () => {}), snapshot: vi.fn(async ({ commit }) => { await commit({ os: "saved" }, new AbortController().signal); }), stop: vi.fn(async () => {}) }));
+	const wasi = { close: vi.fn() };
+	const serveWasiPrograms = vi.fn((_vsock, _options) => wasi);
+	const sdk: KernelSdk = { createKernel, nodeFs: vi.fn(() => ({ host: root })), encodeSnapshot: (s) => Buffer.from(JSON.stringify(s)), decodeSnapshot: (b) => JSON.parse(Buffer.from(b).toString()), serveWasiPrograms };
+	/** The `drop_caches` writes the runtime made, in order: "2" or "3". */
+	const drops = () => exec.mock.calls.flatMap(([, args]) => (/drop_caches/.test(String(args[1])) ? [String(args[1]).match(/echo (\d)/)![1]!] : []));
+	return { sdk, createKernel, exec, vsock, wasi, serveWasiPrograms, drops };
 }
 async function runtimeFixture() {
 	const { base, root } = await fixture(); const fake = sdkFake(root);
@@ -33,7 +38,7 @@ describe("managed guest lifecycle", () => {
 		await f.runtime.exec({ command: "pwd", env: { FOO: "bar" } }, path.join(f.root, "sub"));
 		expect(f.createKernel).toHaveBeenCalledWith(expect.objectContaining({ worker: true, cpus: 1, mounts: { "/workspace": { host: f.root } }, net: { kind: "net", backend: { kind: "direct", egress: "public", limits: { connections: 32, bytes: 4194304, intervalMs: 1000 } } } }));
 		expect(f.createKernel.mock.calls[0]![0]).not.toHaveProperty("distro");
-		expect(f.exec).toHaveBeenCalledWith("/bin/sh", ["-lc", "pwd"], expect.objectContaining({ cwd: "/workspace/sub", env: { FOO: "bar", PIM_WORKSPACE: "/workspace" } }));
+		expect(f.exec).toHaveBeenCalledWith("/bin/sh", ["-lc", `${KW_BIN_FIRST}\npwd`], expect.objectContaining({ cwd: "/workspace/sub", env: { FOO: "bar", PIM_WORKSPACE: "/workspace" } }));
 		await expect(f.runtime.exec({ command: "pwd" }, path.dirname(f.root))).rejects.toThrow("escapes");
 	});
 	it("passes the distro image on boot, restore and fallback, and flushes as root", async () => {
@@ -41,8 +46,9 @@ describe("managed guest lifecycle", () => {
 		const runtime = new UnkernelRuntime({ ...f.options, image: "/opt/unkernel/debian.erofs" });
 		cleanups.push(() => runtime.close());
 		await runtime.exec({ command: "true" }, f.root);
-		expect(f.exec).toHaveBeenCalledWith("/bin/sh", ["-c", "sync && echo 3 > /proc/sys/vm/drop_caches"], expect.objectContaining({ user: "root" }));
+		expect(f.drops()).toEqual([]);
 		await runtime.idle();
+		expect(f.exec).toHaveBeenCalledWith("/bin/sh", ["-c", "sync && echo 3 > /proc/sys/vm/drop_caches"], expect.objectContaining({ user: "root", cwd: "/" }));
 		await runtime.exec({ command: "true" }, f.root);
 		expect(f.createKernel.mock.calls[1]![0]).toHaveProperty("restore", { os: "saved" });
 		await runtime.idle();
@@ -95,6 +101,95 @@ describe("managed guest lifecycle", () => {
 		await expect(stat(path.join(f.options.snapshots, "guest.snapshot"))).rejects.toMatchObject({ code: "ENOENT" });
 		await f.runtime.exec({ command: "true" }, f.root); expect(f.createKernel).toHaveBeenCalledTimes(1);
 	});
+	it("keeps the guest's caches between commands and drops them only for a host edit, or before a snapshot", async () => {
+		const f = await runtimeFixture();
+		const machine: Machine = { backend: "unkernel", root: f.root, exec: (args, cwd) => f.runtime.exec(args, cwd), workspaceChanged: () => f.runtime.markWorkspaceDirty() };
+		const run = () => f.runtime.exec({ command: "cat file" }, f.root);
+		await run(); await run(); await run();
+		// Reading through the file tools is no change.
+		await writeFile(path.join(f.root, "file"), "a");
+		await handle(machine, "read", { path: "/workspace/file" }); await handle(machine, "readdir", { path: "/workspace" }); await handle(machine, "stat", { path: "/workspace/file" });
+		await run();
+		expect(f.drops()).toEqual([]);
+		// A host write (and each other change of the files) makes the next command look again, once, without dropping file pages.
+		await handle(machine, "write", { path: "/workspace/file", data: Buffer.from("b").toString("base64") });
+		await run(); await run();
+		expect(f.drops()).toEqual(["2"]);
+		for (const [op, args] of [["mkdir", { path: "/workspace/d" }], ["rename", { from: "/workspace/d", to: "/workspace/e" }], ["rm", { path: "/workspace/e", recursive: true }]] as const) {
+			await handle(machine, op, args); await run();
+		}
+		expect(f.drops()).toEqual(["2", "2", "2", "2"]);
+		// A write that fails may have changed something: it counts.
+		await expect(handle(machine, "rm", { path: "/workspace/missing" })).rejects.toThrow();
+		await run();
+		expect(f.drops()).toHaveLength(5);
+		// Before a snapshot, everything clean is dropped, so the saved state stays small.
+		await f.runtime.idle();
+		expect(f.drops().at(-1)).toBe("3");
+		const guest = await f.createKernel.mock.results[0]!.value;
+		expect(f.exec.mock.invocationCallOrder.at(-1)!).toBeLessThan(guest.snapshot.mock.invocationCallOrder[0]!);
+		// A restored guest has nothing cached: it needs no drop for what the host changed while it slept.
+		await writeFile(path.join(f.root, "file"), "c"); f.runtime.markWorkspaceDirty();
+		await f.runtime.exec({ command: "true" }, f.root);
+		expect(f.drops()).toHaveLength(6);
+		await f.runtime.idle(); f.runtime.markWorkspaceDirty();
+		await run();
+		expect(f.drops()).toHaveLength(7);
+	});
+	it("retries the drop on the next command if it failed, and a change made while it ran is not lost", async () => {
+		const f = await runtimeFixture();
+		await f.runtime.exec({ command: "true" }, f.root);
+		f.runtime.markWorkspaceDirty();
+		f.exec.mockResolvedValueOnce({ stdout: "", stderr: "denied", exitCode: 1, signal: null });
+		await expect(f.runtime.exec({ command: "true" }, f.root)).rejects.toThrow("denied");
+		await f.runtime.exec({ command: "true" }, f.root);
+		await f.runtime.exec({ command: "true" }, f.root);
+		expect(f.drops()).toEqual(["2", "2"]);
+	});
+	it("defaults to five minutes before the guest is put to sleep", async () => {
+		expect(DEFAULT_IDLE_MS).toBe(300_000);
+		const f = await runtimeFixture();
+		vi.useFakeTimers();
+		try {
+			await f.runtime.exec({ command: "true" }, f.root);
+			await vi.advanceTimersByTimeAsync(299_000);
+			expect(f.exec).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(2_000);
+			await vi.waitFor(() => expect(f.drops()).toEqual(["3"]));
+		} finally { vi.useRealTimers(); }
+	});
+	it("serves WASI programs on the guest's vsock until it sleeps or stops, and boots without it where it cannot", async () => {
+		const f = await runtimeFixture();
+		await f.runtime.exec({ command: "true" }, f.root); await f.runtime.exec({ command: "true" }, f.root);
+		expect(f.serveWasiPrograms).toHaveBeenCalledOnce();
+		expect(f.serveWasiPrograms.mock.calls[0]![0]).toBe(f.vsock);
+		expect(f.wasi.close).not.toHaveBeenCalled();
+		await f.runtime.idle();
+		expect(f.wasi.close).toHaveBeenCalledOnce();
+		await f.runtime.exec({ command: "true" }, f.root);
+		expect(f.serveWasiPrograms).toHaveBeenCalledTimes(2);
+		await f.runtime.close();
+		expect(f.wasi.close).toHaveBeenCalledTimes(2);
+		const g = await runtimeFixture();
+		g.serveWasiPrograms.mockImplementationOnce(() => { throw new Error("port busy"); });
+		const log = vi.fn();
+		const runtime = new UnkernelRuntime({ ...g.options, log }); cleanups.push(() => runtime.close());
+		await expect(runtime.exec({ command: "true" }, g.root)).resolves.toHaveProperty("exitCode", 0);
+		expect(log).toHaveBeenCalledWith(expect.stringContaining("port busy"));
+		const h = await runtimeFixture();
+		const { serveWasiPrograms: _, ...old } = h.sdk;
+		const bare = new UnkernelRuntime({ ...h.options, load: async () => old }); cleanups.push(() => bare.close());
+		await expect(bare.exec({ command: "true" }, h.root)).resolves.toHaveProperty("exitCode", 0);
+	});
+	it("puts /run/kw/bin before ~/.local/bin in commands and terminals, whatever the login profile did to PATH", async () => {
+		const { execFileSync } = await import("node:child_process");
+		const fixed = (path: string) => execFileSync("/bin/sh", ["-c", `${KW_BIN_FIRST}\nprintf %s "$PATH"`], { env: { PATH: path } }).toString();
+		expect(fixed("/home/u/.local/bin:/usr/bin:/run/kw/bin")).toBe("/run/kw/bin:/home/u/.local/bin:/usr/bin:/run/kw/bin");
+		expect(fixed("/run/kw/bin:/home/u/.local/bin")).toBe("/run/kw/bin:/home/u/.local/bin");
+		expect(fixed("/usr/bin")).toBe("/run/kw/bin:/usr/bin");
+		// The same line as an interactive shell's prompt hook, for the login profile that runs before it.
+		expect(execFileSync("/bin/sh", ["-c", `eval "$PROMPT_COMMAND"; printf %s "$PATH"`], { env: { PATH: "/home/u/.local/bin", PROMPT_COMMAND: KW_BIN_FIRST } }).toString()).toBe("/run/kw/bin:/home/u/.local/bin");
+	});
 	it("runs the configured idle timer and serializes concurrent calls", async () => {
 		const f = await runtimeFixture(); f.options.load = async () => f.sdk;
 		const runtime = new UnkernelRuntime({ ...f.options, idleMs: 10 }); cleanups.push(() => runtime.close());
@@ -109,7 +204,7 @@ it("wires managed shell and canonical files, denies desktop, and defaults Chromi
 	await symlink(f.root, path.join(f.base, "alias"));
 	const root = await realpath(path.join(f.base, "alias"));
 	const machine: Machine = { backend: "unkernel", root, exec: (args, cwd) => f.runtime.exec(args, cwd) };
-	await handle(machine, "exec", { command: "pwd", cwd: "/workspace" }); expect(f.exec).toHaveBeenCalledTimes(2);
+	await handle(machine, "exec", { command: "pwd", cwd: "/workspace" }); expect(f.exec).toHaveBeenCalledTimes(1);
 	await writeFile(path.join(root, "file"), "canonical");
 	expect(await handle(machine, "browser_path", { path: "/workspace/file" })).toEqual({ path: path.join(root, "file") });
 	const replies: string[] = []; const link = new Link(machine, (s) => replies.push(String(s)));
@@ -190,7 +285,7 @@ it("spawns the interactive shell inside the guest and prevents idle snapshots un
 	const kernel = await f.createKernel({});
 	f.createKernel.mockResolvedValueOnce(Object.assign(kernel, { spawn }));
 	await f.runtime.openTerminal(100, 40);
-	expect(spawn).toHaveBeenCalledWith("/bin/bash", ["-l"], { cwd: "/workspace", env: { PIM_WORKSPACE: "/workspace", TERM: "xterm-256color" }, cols: 100, rows: 40 });
+	expect(spawn).toHaveBeenCalledWith("/bin/bash", ["-l"], { cwd: "/workspace", env: { PIM_WORKSPACE: "/workspace", TERM: "xterm-256color", PROMPT_COMMAND: KW_BIN_FIRST }, cols: 100, rows: 40 });
 	await f.runtime.idle();
 	expect(kernel.snapshot).not.toHaveBeenCalled();
 	await f.runtime.close();

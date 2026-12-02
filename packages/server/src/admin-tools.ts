@@ -1,7 +1,7 @@
 /**
  * The admin's majordomo runs this deployment through the same admin API the Admin screens use, as three tools: `admin_read` (any GET), `admin_write` (a change that
  * can be undone, such as switching a built-in app or setting the default agent) and `admin_write_approved` (a change that cannot, or that handles a credential: every
- * DELETE, providers and their keys, compute, sign-in and setup links, suspending an account, invites). The last asks the admin each time (an approval, decided in the
+ * DELETE, providers and their keys, compute, the programs the computer's guest may run on its machine, sign-in and setup links, suspending an account, invites). The last asks the admin each time (an approval, decided in the
  * admin's chat) and never runs on a standing approval. Only the majordomo or Pimbot of an active admin has them: another agent of the admin, a delegate, or anyone else is refused,
  * and each call goes through the very route a person's screen does, under the Authorizer's `admin:*` actions, so the last-admin guard and every other rule stand.
  * What the tools answer has secrets stripped, and each call is recorded in the audit log.
@@ -31,7 +31,7 @@ export function stripSecrets(value: unknown): unknown {
 
 /** A change that cannot be undone, or that handles a credential: it needs the admin's yes each time. */
 export const needsApproval = (method: string, path: string) =>
-	method === "DELETE" || /^\/api\/admin\/(providers|compute|computer-host|sign-in|invites|coding\/pools|coding-grants|registration)(\/|$)/.test(path) || /^\/api\/admin\/accounts\/[^/]+\/(setup-link|suspend|limits|compute-quota|status)$/.test(path);
+	method === "DELETE" || /^\/api\/admin\/(providers|compute|computer-host|computer\/host-commands|sign-in|invites|coding\/pools|coding-grants|registration)(\/|$)/.test(path) || /^\/api\/admin\/accounts\/[^/]+\/(setup-link|suspend|limits|compute-quota|status)$/.test(path);
 
 function normalise(raw: string): URL {
 	// A connector of the directory is `custom/<id>`; its slash is part of the id, as the web app sends it.

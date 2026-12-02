@@ -126,6 +126,14 @@ export type Machine = {
 	/** What each thread's commands printed, for the person to watch; none where nobody keeps it (tests give their own). */
 	readonly terminals?: Terminals;
 	readonly guestTerminals?: GuestTerminals;
+	/** Called after this computer changes a file of `/workspace` for the space (files, and the browser, which saves downloads there): a guest that caches the folder then looks again. */
+	workspaceChanged?(): void;
+	/** The programs of this machine the guest runs by name, which only the admin's calls change (a managed unkernel computer). */
+	readonly hostCommands?: {
+		list(): Promise<unknown>;
+		add(request: Record<string, unknown>): Promise<unknown>;
+		remove(name: string): Promise<boolean>;
+	};
 };
 
 /**
@@ -207,6 +215,7 @@ export class Link {
 			return;
 		}
 		if (message.type === "cdp") {
+			this.#machine.workspaceChanged?.();
 			const channel = [...this.#channels.values()].find((one) => one.id === message.channel);
 			if (channel && typeof message.data === "string") {
 				let command: { id?: number; sessionId?: string; method?: string };
@@ -387,6 +396,7 @@ export class Link {
 				this.#closeChannel(key);
 				const id = this.#next++;
 				const onMessage = (data: string) => {
+					this.#machine.workspaceChanged?.();
 					if (this.#channels.get(key)?.id === id) this.#send(JSON.stringify({ type: "cdp", channel: id, data }));
 				};
 				const onClose = () => {
@@ -878,6 +888,16 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 	const at = String(args.path ?? WORKSPACE);
 	try {
 		switch (op) {
+			case "host_commands_list":
+			case "host_commands_add":
+			case "host_commands_remove": {
+				const commands = machine.backend === "unkernel" ? machine.hostCommands : undefined;
+				if (!commands) throw new CallError("Host commands need a managed unkernel computer with a tools directory", "ENOSYS");
+				if (op === "host_commands_list") return { commands: await commands.list() };
+				if (op === "host_commands_add") return { command: await commands.add(args) };
+				if (typeof args.name !== "string") throw new CallError("name must be the host command's name", "EINVAL");
+				return { removed: await commands.remove(args.name) };
+			}
 			case "browser_path": {
 				const resolved = await fs.realpath(await local(machine, args.path));
 				if (resolved !== machine.root && !resolved.startsWith(`${machine.root}${path.sep}`)) throw new CallError(`${String(args.path)} leads outside ${WORKSPACE}`, "EACCES");
@@ -1042,6 +1062,8 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 		}
 	} catch (error) {
 		throw failure(error, at);
+	} finally {
+		if (op === "write" || op === "mkdir" || op === "rm" || op === "rename") machine.workspaceChanged?.();
 	}
 }
 
@@ -3535,7 +3557,12 @@ async function main(): Promise<void> {
 	const machine: Machine = {
 		root,
 		exec: managed ? (args, cwd) => managed.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root),
-		...(managed ? { backend: "unkernel" as const, guestTerminals: managed.terminals } : {}),
+		...(managed ? {
+			backend: "unkernel" as const,
+			guestTerminals: managed.terminals,
+			workspaceChanged: () => managed.runtime.markWorkspaceDirty(),
+			hostCommands: { list: () => managed.runtime.listHostCommands(), add: (request: Record<string, unknown>) => managed.runtime.addHostCommand(request as never), remove: (name: string) => managed.runtime.removeHostCommand(name) },
+		} : {}),
 		...(browser ? { browser } : {}),
 		...(agentBrowsers ? { agentBrowsers } : {}),
 		...(screen ? { screen } : {}),

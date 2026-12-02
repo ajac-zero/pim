@@ -21,13 +21,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-
 RUN printf '#!/bin/sh\nexport XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-/tmp/xdg-config}"\nexport XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/xdg-cache}"\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' > /usr/local/bin/pim-chromium && chmod +x /usr/local/bin/pim-chromium
 COPY --from=unkernel /opt/unkernel /opt/unkernel
 COPY services/computer /app/computer
-RUN mkdir -p /workspace /var/lib/pim-browser /var/lib/pim-snapshots /var/lib/pim-guest-guard \
-    && chown node:node /workspace /var/lib/pim-browser /var/lib/pim-snapshots /var/lib/pim-guest-guard
+RUN mkdir -p /workspace /var/lib/pim-browser /var/lib/pim-snapshots /var/lib/pim-guest-guard /var/lib/pim-tools \
+    && chown node:node /workspace /var/lib/pim-browser /var/lib/pim-snapshots /var/lib/pim-guest-guard /var/lib/pim-tools
 ENV XDG_CONFIG_HOME=/tmp/xdg-config XDG_CACHE_HOME=/tmp/xdg-cache
 ENV PIM_COMPUTER_BACKEND=unkernel PIM_CHROME=/usr/local/bin/pim-chromium \
     PIM_WORKSPACE=/workspace PIM_BROWSER_DATA_DIR=/var/lib/pim-browser \
     PIM_UNKERNEL_IMAGE=/opt/unkernel/debian.erofs \
-    PIM_UNKERNEL_SNAPSHOTS=/var/lib/pim-snapshots PIM_UNKERNEL_GUARD_DIR=/var/lib/pim-guest-guard
+    PIM_UNKERNEL_SNAPSHOTS=/var/lib/pim-snapshots PIM_UNKERNEL_GUARD_DIR=/var/lib/pim-guest-guard \
+    PIM_UNKERNEL_TOOLS_DIR=/var/lib/pim-tools
 USER node
 WORKDIR /workspace
 ENTRYPOINT ["node", "/app/computer/pim-computer.ts"]

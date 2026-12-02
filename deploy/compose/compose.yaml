@@ -481,9 +481,10 @@ services:
       PIM_UNKERNEL_IMAGE: ${PIM_UNKERNEL_IMAGE:-/opt/unkernel/debian.erofs}
       PIM_UNKERNEL_ACTIVE_GUESTS: ${PIM_UNKERNEL_ACTIVE_GUESTS:-1}
       PIM_UNKERNEL_MEMORY_MIB: ${PIM_UNKERNEL_MEMORY_MIB:-1024}
-      PIM_UNKERNEL_IDLE_MS: ${PIM_UNKERNEL_IDLE_MS:-60000}
+      PIM_UNKERNEL_IDLE_MS: ${PIM_UNKERNEL_IDLE_MS:-300000}
       PIM_UNKERNEL_CONNECTIONS: ${PIM_UNKERNEL_CONNECTIONS:-32}
       PIM_UNKERNEL_BYTES_PER_SECOND: ${PIM_UNKERNEL_BYTES_PER_SECOND:-4194304}
+      PIM_UNKERNEL_TOOLS_DIR: /var/lib/pim-tools
       HOME: /home/node
       XDG_CONFIG_HOME: /tmp/xdg-config
       XDG_CACHE_HOME: /tmp/xdg-cache
@@ -493,6 +494,8 @@ services:
       - pim-managed-snapshots:/var/lib/pim-snapshots
       # Every managed container on this Docker host must share this volume and slot count.
       - pim-managed-guest-guard:/var/lib/pim-guest-guard
+      # The programs the admin approved for the guest to run on this container (tools.json and what was installed for them); the admin API changes them, this keeps them.
+      - pim-managed-tools:/var/lib/pim-tools
     networks: [computer]
     extra_hosts: ["host.docker.internal:host-gateway", "${PIM_COMPUTER_HOST_ALIAS:-pim.invalid}:host-gateway"]
 
@@ -602,6 +605,7 @@ volumes:
   pim-managed-browser: {}
   pim-managed-snapshots: {}
   pim-managed-guest-guard: {}
+  pim-managed-tools: {}
   pim-files: {}
   pim-computer-home: {}
   postgres-data: {}

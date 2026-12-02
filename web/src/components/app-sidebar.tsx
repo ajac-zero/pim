@@ -41,7 +41,6 @@ import {
   ScrollText,
   Search,
   Settings,
-  Shapes,
   ShieldCheck,
   Sparkles,
   SquarePen,
@@ -51,6 +50,7 @@ import {
   X,
   Zap,
 } from "~/components/icons";
+import { InstalledAppLinks } from "~/components/installed-app-links";
 import {
   ProfilePopover,
   ProfilePopoverTrigger,
@@ -251,11 +251,9 @@ export function AppSidebar({
             label={t("chats")}
             count={panel || collapsed ? awaitingApproval.size : 0}
           />
-          <RailDialogLink
-            dialog="artifacts"
-            icon={<Shapes className="size-4.5" />}
-            label={t("artifacts")}
-          />
+          <div className="flex max-h-[30vh] shrink-0 flex-col gap-1 overflow-y-auto scrollbar-thin">
+            <InstalledAppLinks />
+          </div>
           <RailPanel
             {...railPanel}
             panel="skills"
@@ -620,7 +618,6 @@ function RailDialogLink({
     | "sharing"
     | "discover"
     | "apps"
-    | "artifacts"
     | "computer"
     | "terminal"
     | "agents";

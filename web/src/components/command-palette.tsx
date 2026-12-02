@@ -27,7 +27,6 @@ import {
   Plus,
   Search,
   Settings,
-  Shapes,
   Sun,
   Terminal,
   Users,
@@ -146,7 +145,6 @@ export function CommandPalette({
       | "sharing"
       | "discover"
       | "apps"
-      | "artifacts"
       | "computer"
       | "terminal"
       | "agents",
@@ -238,12 +236,6 @@ export function CommandPalette({
                     <Terminal /> {t("terminal")}
                   </Command.Item>
                 )}
-                <Command.Item
-                  className={ITEM}
-                  onSelect={openDialog("artifacts")}
-                >
-                  <Shapes /> {t("artifacts")}
-                </Command.Item>
                 <Command.Item className={ITEM} onSelect={openDialog("apps")}>
                   <Blocks /> {t("connectedApps")}
                 </Command.Item>

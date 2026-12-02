@@ -1,8 +1,8 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
 
-/** Notes are in the Apps dialog; this address opens it over the home page. */
+/** Retired gallery address; direct document links still resolve separately. */
 export const Route = createFileRoute("/notes")({
   beforeLoad: () => {
-    throw redirect({ to: "/", search: { dialog: "artifacts" }, replace: true });
+    throw redirect({ to: "/", replace: true });
   },
 });

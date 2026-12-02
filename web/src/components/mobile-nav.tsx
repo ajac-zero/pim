@@ -21,12 +21,12 @@ import {
   MoreHorizontal,
   ScrollText,
   Settings,
-  Shapes,
   SquarePen,
   Terminal,
   Users,
   Zap,
 } from "~/components/icons";
+import { InstalledAppLinks } from "~/components/installed-app-links";
 import {
   ProfilePopover,
   ProfilePopoverTrigger,
@@ -35,14 +35,12 @@ import { Button } from "~/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import { cn } from "~/lib/utils";
 
-const noop = () => {};
-
 /** The panels that live under More rather than in the bar. */
 const MORE_PANELS: readonly (SidebarPanel | undefined)[] = ["skills"];
 
 /**
  * The navigation on narrow screens, in place of the sidebar: a bar of icons
- * along the bottom of every page, as the rail is beside every page. Chats, notifications and apps fill the screen with
+ * along the bottom of every page, as the rail is beside every page. Chats and notifications fill the screen with
  * their list (`list`), New chat opens over the page with the open chat's agent
  * (your majordomo anywhere else), and More opens
  * a sheet with the rest: skills, triggers, the dialogs (Agents among
@@ -72,7 +70,7 @@ export function MobileNav({
   return (
     <nav
       aria-label={t("navigation")}
-      className="grid shrink-0 grid-cols-5 items-center border-sidebar-border border-t bg-sidebar px-2 py-1 md:hidden"
+      className="grid shrink-0 grid-cols-4 items-center border-sidebar-border border-t bg-sidebar px-2 py-1 md:hidden"
     >
       <NavItem
         to="."
@@ -101,14 +99,6 @@ export function MobileNav({
       >
         <SquarePen className="size-5" />
       </Button>
-      <NavItem
-        to="."
-        search={(prev) => ({ ...prev, dialog: "artifacts" })}
-        onClick={noop}
-        active={false}
-        icon={<Shapes className="size-5" />}
-        label={t("artifacts")}
-      />
       <button
         type="button"
         onClick={() => setMoreOpen(true)}
@@ -237,7 +227,6 @@ function MoreSheet({
       | "sharing"
       | "discover"
       | "apps"
-      | "artifacts"
       | "computer"
       | "terminal"
       | "agents",
@@ -274,6 +263,9 @@ function MoreSheet({
         className="gap-0 rounded-t-2xl border-0 p-2 pb-4 data-[state=closed]:duration-150 data-[state=open]:duration-200 md:hidden"
       >
         <SheetTitle className="sr-only">{t("more")}</SheetTitle>
+        <div className="max-h-[30vh] overflow-y-auto">
+          <InstalledAppLinks showTitles onOpen={close} />
+        </div>
         {account && (
           <ProfilePopover
             account={account}

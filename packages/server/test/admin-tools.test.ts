@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { builtInRoutes } from "@pim/app/gate";
+import { Relay, type RelayBus, type RelayRequest } from "@pim/app/relay";
 import { adminTools, needsApproval, type AdminToolsDeps } from "../src/admin-tools.ts";
 import * as compat from "../src/compat/index.ts";
 
 // Route selection needs no services: the selected handler reports its index.
 describe("admin tool route selection", () => {
-	const toolJson = async (name: string, args: Record<string, unknown>, extra: Partial<AdminToolsDeps> = {}) => {
+	const toolJson = async (name: string, args: Record<string, unknown>, extra: Partial<AdminToolsDeps> = {}, relay: Relay | undefined = undefined) => {
 		const tools = adminTools({ ownerId: "o_admin", env: {},
-			app: { identity: { authz: { account: async () => ({ status: "active", role: "admin" }), enforce: async () => {} } }, db: { owner: async (_owner: string, work: any) => work({ query: async () => ({ rows: [] }) }) } } as never,
+			app: { ...(relay ? { relay } : {}), identity: { authz: { account: async () => ({ status: "active", role: "admin" }), enforce: async () => {} } }, db: { owner: async (_owner: string, work: any) => work({ query: async () => ({ rows: [] }) }) } } as never,
 			principalOf: async () => ({ kind: "agent", agentId: "pim" } as never), chatOf: async () => null,
 			runtime: { read: async () => ({ rows: [{ payload: { approved: true } }] }) } as never, ...extra });
 		const result = await (tools.find((t) => t.name === name) as any).execute(args, { conversationId: 1, taskId: "selection", callId: "1" });
@@ -58,5 +59,19 @@ describe("admin tool route selection", () => {
 		for (const [method, path] of [["PUT", "/api/admin/compute/quota"], ["PUT", "/api/admin/accounts/ada/compute-quota"], ["POST", "/api/admin/accounts/o_ada/status"], ["POST", "/api/admin/registration"], ["POST", "/api/admin/coding-grants"]]) {
 			expect(needsApproval(method!, path!)).toBe(true);
 		}
+	});
+
+	// A Runner's own Relay holds no socket: the computer is the Gate's, reached over the bus, as the computer tools do.
+	it("reaches the admin's computer over the bus when this process holds no connection", async () => {
+		const asked: RelayRequest[] = [];
+		const bus = { request: async (_owner: string, request: RelayRequest) => {
+			asked.push(request);
+			return request.op === "info" ? { ok: true, result: { protocol: 2 } } : { ok: true, result: { commands: ["ffmpeg"] } };
+		} } as unknown as RelayBus;
+		const relay = new Relay({} as never);
+		expect(await toolJson("admin_read", { path: "/api/admin/computer/host-commands" }, {}, relay)).toMatchObject({ status: 501 });
+		expect(await toolJson("admin_read", { path: "/api/admin/computer/host-commands" }, { relay: async () => bus }, relay)).toMatchObject({ status: 200, body: { commands: ["ffmpeg"] } });
+		expect(asked.map((r) => r.op)).toEqual(["info", "call"]);
+		expect(await toolJson("admin_write_approved", { method: "DELETE", path: "/api/admin/computer/host-commands/ffmpeg" }, { relay: async () => ({ request: async () => { throw new Error("down"); } }) as never }, relay)).toMatchObject({ status: 501 });
 	});
 });

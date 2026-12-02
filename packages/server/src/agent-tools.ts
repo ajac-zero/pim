@@ -707,7 +707,7 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 	// Finding, connecting and managing connectors (`./connector-admin-tools.ts`).
 	tools.push(...connectorAdminTools({ ownerId, runtime, read, write, env: process.env, transport, now: deps.now }));
 	// The admin's majordomo runs the deployment (`./admin-tools.ts`); every other agent is refused there.
-	tools.push(...adminTools({ ownerId, app: deps.app, forge: deps.forge, env: process.env, principalOf, chatOf: deps.chatOf, runtime: runtime as never }));
+	tools.push(...adminTools({ ownerId, app: deps.app, forge: deps.forge, env: process.env, principalOf, chatOf: deps.chatOf, relay: deps.relay, runtime: runtime as never }));
 	// A guest's agent, and a chat that is someone's visit to a bot, work with a short list of tools: nothing of the owner's computer, files, coding or other connectors.
 	tools.push(...guestToolset({ ownerId, partitionId, runtime, app: deps.app, crypto: deps.crypto, transport, ops, owner, now: deps.now, chatOf: deps.chatOf, imagesOf: deps.imagesOf, fetch: deps.fetch }));
 	// Every tool call that gets this far counts against the owner's day (migration 0621); once the day's allowance is used the call is refused with the space's usual message.

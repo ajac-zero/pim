@@ -41,7 +41,7 @@ looks at it with `grim` and drives it through sway (`services/computer/desktop-d
 What is different in the context directory and the environment: the `env` file has `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY` (`wayland-<slot>`), `SWAYSOCK` (a link to sway's own socket, which is named after its pid),
 `PIM_INPUT_SOCKET`, `DBUS_SESSION_BUS_ADDRESS`, `GTK_MODULES=gail:atk-bridge`, `QT_ACCESSIBILITY=1` and the toolkits' Wayland switches, and `DISPLAY` once sway has made XWayland's (its number is sway's to choose,
 so it is added to the file and not to the lease's `env`). `sway.conf` (written each time the display starts; `waybar.json` and `waybar.css` beside it) has the workspaces `1: Main`, `2: Groves`, `3: Jens`,
-`4: Browser` and `5: Apps` (Alt+1..9 or Mod4+1..9 switches, with Shift moves the window there), Alt+Return or Mod4+Return for `foot` attached to `tmux`, Alt+Shift+Q to close the window, and floating dialogs and popups.
+`4: Browser` and `5: Apps` (Alt+1..9 or Mod4+1..9 switches, with Shift moves the window there), Alt+Return or Mod4+Return for `foot` attached to the session `main` of `tmux -L pimos` (the Web Terminal's server; the primary desktop opens one at start), Terminal and Browser buttons in waybar, Alt+Shift+Q to close the window, and floating dialogs and popups.
 The output's size is changed with `swaymsg output HEADLESS-1 resolution WxH`, which the stream does when the app asks for another.
 
 A headless sway has no keyboard or pointer, and a seat with no pointer tells its clients it has none, so one more process keeps them (`src/wayland-input.py`, Python's standard library and libxkbcommon):

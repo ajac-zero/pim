@@ -397,6 +397,21 @@ describe("the Wayland bridge", () => {
 		expect(r.bridge.viewers).toBe(1);
 	});
 
+	it("says nothing until open has returned, so the app has its answer to screen_open first, and nothing to a viewer that left meanwhile", async () => {
+		const r = rig();
+		const heard: string[] = [];
+		const channel = await r.bridge.open((data) => void heard.push(String(data)), () => {});
+		expect(heard).toEqual([]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(heard.map((m) => JSON.parse(m).type)).toEqual(["hello", "session_opened"]);
+		const gone: string[] = [];
+		const left = await r.bridge.open((data) => void gone.push(String(data)), () => {});
+		left.close();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(gone).toEqual([]);
+		channel.close();
+	});
+
 	it("nudges the pointer when a quiet desktop's encoder has written nothing, and not when it has", async () => {
 		const nudges = (r: Rig) => r.runs.filter((run) => run.command === "swaymsg" && run.args.join(" ").includes("cursor move"));
 		const quiet = rig();

@@ -379,7 +379,7 @@ export class DisplayAllocator {
 
 	#spec(l) {
 		const dir = this.runner.contextDir(l.id)
-		return { id: l.id, display: l.display, vncPort: l.vncPort, cdpPort: l.cdpPort, driverPort: this.config.driverBasePort + l.slot, dir, geometry: this.config.geometry, env: this.#env(l, dir) }
+		return { id: l.id, threadId: l.threadId, display: l.display, vncPort: l.vncPort, cdpPort: l.cdpPort, driverPort: this.config.driverBasePort + l.slot, dir, geometry: this.config.geometry, env: this.#env(l, dir) }
 	}
 
 	#env(l, dir) {

@@ -582,12 +582,16 @@ export class WaylandBridge {
 		if (this.#encoder === null) throw new MediaError("This computer can't stream a Wayland desktop: it needs wf-recorder, or grim and ffmpeg.");
 		const viewer: Viewer = { id: randomUUID(), send: onMessage, close: onClose, sequence: 1, acked: 0, needKey: true };
 		this.#viewers.add(viewer);
-		this.#say(viewer, "hello", { capabilities: ["frame_ack.v1", "resize.v1"] });
-		this.#say(viewer, "session_opened", { session_id: viewer.id, geometry: { width_px: this.#geometry.width, height_px: this.#geometry.height } });
-		if (this.#viewers.size === 1) {
-			this.#startCapture();
-			void this.#startClipboard();
-		} else this.#catchUp(viewer);
+		// Deferred past this call's return, so the app has the answer to screen_open (and its handler) before the first message, even from a relay that registers the stream late.
+		setImmediate(() => {
+			if (!this.#viewers.has(viewer)) return;
+			this.#say(viewer, "hello", { capabilities: ["frame_ack.v1", "resize.v1"] });
+			this.#say(viewer, "session_opened", { session_id: viewer.id, geometry: { width_px: this.#geometry.width, height_px: this.#geometry.height } });
+			if (!this.#capture) {
+				this.#startCapture();
+				void this.#startClipboard();
+			} else this.#catchUp(viewer);
+		});
 		return {
 			send: (data) => this.#heard(viewer, data),
 			close: () => this.#detach(viewer),

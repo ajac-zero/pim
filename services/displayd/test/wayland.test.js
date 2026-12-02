@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { OUTPUT, swayConfig, WORKSPACES, waylandEnv } from '../src/wayland.js'
+import { OUTPUT, swayConfig, WORKSPACES, waybarConfig, waylandEnv } from '../src/wayland.js'
 
 test('sway\'s configuration has XWayland, the named workspaces, the shortcuts and floating dialogs', () => {
 	const conf = swayConfig({ geometry: '1280x800' })
@@ -16,11 +16,23 @@ test('sway\'s configuration has XWayland, the named workspaces, the shortcuts an
 		assert.ok(lines.includes(`bindsym ${mod}+5 workspace number "5: Apps"`))
 		assert.ok(lines.includes(`bindsym ${mod}+9 workspace number "9"`))
 		assert.ok(lines.includes(`bindsym ${mod}+Shift+2 move container to workspace number "2: Groves"`))
-		assert.ok(lines.includes(`bindsym ${mod}+Return exec foot tmux new-session -A -s main`))
+		assert.ok(lines.includes(`bindsym ${mod}+Return exec foot tmux -L pimos new-session -A -s main`))
 	}
 	assert.ok(lines.includes('bindsym Mod1+Shift+q kill'))
 	assert.ok(lines.includes('for_window [window_role="dialog"] floating enable'))
 	assert.ok(lines.includes('for_window [window_type="menu"] floating enable'))
+})
+
+test('a terminal opens at start only where it is asked for, on the Web Terminal\'s tmux server', () => {
+	assert.ok(!/^exec foot/m.test(swayConfig({ geometry: '1280x800' })))
+	assert.ok(swayConfig({ geometry: '1280x800', terminal: true }).split('\n').includes('exec foot tmux -L pimos new-session -A -s main'))
+})
+
+test('waybar has buttons that open a terminal and the browser', () => {
+	const bar = JSON.parse(waybarConfig())
+	assert.deepEqual(bar['modules-left'], ['sway/workspaces', 'custom/terminal', 'custom/browser'])
+	assert.equal(bar['custom/terminal']['on-click'], 'foot tmux -L pimos new-session -A -s main')
+	assert.equal(bar['custom/browser']['on-click'], 'pim-chromium')
 })
 
 test('the bar is waybar where it is given, and sway\'s own otherwise', () => {

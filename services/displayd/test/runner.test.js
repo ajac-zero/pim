@@ -188,6 +188,10 @@ test('waybar is configured where it is installed, and sway\'s own bar stands in 
 	const conf = readFileSync(path.join(dir, 'sway.conf'), 'utf8')
 	assert.match(conf, new RegExp(`^exec_always waybar -c "${dir}/waybar.json" -s "${dir}/waybar.css"$`, 'm'))
 	assert.doesNotMatch(conf, /^bar \{$/m)
-	assert.deepEqual(JSON.parse(readFileSync(path.join(dir, 'waybar.json'), 'utf8'))['modules-left'], ['sway/workspaces'])
+	assert.deepEqual(JSON.parse(readFileSync(path.join(dir, 'waybar.json'), 'utf8'))['modules-left'], ['sway/workspaces', 'custom/terminal', 'custom/browser'])
+	// Only the primary desktop opens with a terminal.
+	assert.doesNotMatch(conf, /^exec foot/m)
+	make(bin).writeWaylandFiles({ ...spec, threadId: 'primary' })
+	assert.match(readFileSync(path.join(dir, 'sway.conf'), 'utf8'), /^exec foot tmux -L pimos new-session -A -s main$/m)
 	rmSync(root, { recursive: true, force: true })
 })

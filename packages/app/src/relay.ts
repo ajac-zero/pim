@@ -354,8 +354,14 @@ export class ComputerConnection implements Computer {
 
 	/** Opens a stream of the desktop on `channel`; frames go to `handler` until it is closed (null). */
 	async openScreen(channel: number, handler: (data: string | Uint8Array | null) => void, display?: string): Promise<void> {
-		await this.call("screen_open", { channel, ...(display ? { display } : {}) });
+		// Registered first: the computer may say hello before it answers screen_open, and that must not be lost.
 		this.#screens.set(channel, handler);
+		try {
+			await this.call("screen_open", { channel, ...(display ? { display } : {}) });
+		} catch (error) {
+			this.#screens.delete(channel);
+			throw error;
+		}
 	}
 
 	screenInput(channel: number, data: string): void {

@@ -3567,6 +3567,22 @@ export async function loadTriggers(options: TriggersHostOptions & { readonly url
 	}
 }
 
+/**
+ * PimOS hooks (docs/pimos-hooks.md): where a terminal on this computer reaches the person's chats, over this connection. It starts when `PIM_OS_SOCK` names the socket
+ * and `pimos-hooks.ts` is beside this file (as in the computer's image and in Pim's own source); otherwise nothing of it runs.
+ */
+async function startPimOs(env: Record<string, string | undefined>, root: string, log: (line: string) => void) {
+	if (!env.PIM_OS_SOCK) return null;
+	try {
+		const { createPimOsRelay, startPimOsHooks } = await import("./pimos-hooks.ts");
+		const relay = createPimOsRelay();
+		return { relay, hooks: await startPimOsHooks({ socketPath: env.PIM_OS_SOCK, workspace: root, relay, log }) };
+	} catch (error) {
+		log(`PimOS hooks couldn't start here (${(error as Error).message}).`);
+		return null;
+	}
+}
+
 async function main(): Promise<void> {
 	const { parseArgs } = await import("node:util");
 	const os = await import("node:os");
@@ -3644,13 +3660,14 @@ async function main(): Promise<void> {
 	const driver = !managed && spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
 	// Triggers' observers, like apps, outlast a dropped connection until the space's lease ends, and end with this process.
 	const triggers = managed ? null : await loadTriggers({ url, token: token!, stateDir: path.join(os.homedir(), ".pim-computer"), root, log });
+	const pimos = await startPimOs(env, root, log);
 	// Apps keep running when the connection to the space drops; they end with this process.
 	const apps = new Apps();
 	process.on("exit", () => apps.killAll());
 	if (triggers) process.on("exit", () => triggers.killOwned());
 	// Set once the agents' browser exists: saves their sign-ins and quits it before the program exits.
 	let endBrowsers: () => Promise<unknown> = async () => {};
-	const stop = () => Promise.allSettled([apps.stopAll(), endBrowsers(), ...(triggers ? [triggers.close()] : [])]).then(() => managed?.close()).finally(() => process.exit(0));
+	const stop = () => Promise.allSettled([apps.stopAll(), endBrowsers(), ...(triggers ? [triggers.close()] : []), ...(pimos ? [pimos.hooks.close()] : [])]).then(() => managed?.close()).finally(() => process.exit(0));
 	for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => void stop());
 	const displays = new DisplayClient({
 		url: env.DISPLAYD_URL ?? "http://127.0.0.1:9900",
@@ -3731,10 +3748,12 @@ async function main(): Promise<void> {
 			// The space answers "ping" without waking; it keeps the connection through proxies and NATs.
 			ping = setInterval(() => socket.send("ping"), 30_000);
 			triggers?.attach(socket);
+			pimos?.relay.attach((message) => socket.readyState === WebSocket.OPEN && socket.send(message));
 		});
 		socket.addEventListener("message", (event) => {
 			if (typeof event.data !== "string" || event.data === "pong") return;
 			if (triggers?.receive(socket, event.data)) return;
+			if (pimos?.relay.receive(event.data)) return;
 			logRun(event.data);
 			link.receive(event.data);
 		});
@@ -3742,6 +3761,7 @@ async function main(): Promise<void> {
 			clearInterval(ping);
 			link.close();
 			triggers?.detach(socket);
+			pimos?.relay.detach();
 			if (event.code === REPLACED) {
 				log("Another computer connected with this token, so this one stops.");
 				if (!triggers) process.exit(1);

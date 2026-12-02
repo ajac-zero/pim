@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "~/components/ui/button";
 import { pim } from "~/lib/pim-api";
+import { parseTerminalSearch, tmuxAttachCommand } from "~/lib/pimos-links";
 import "@xterm/xterm/css/xterm.css";
 
 /** A real guest PTY. Closing this view hangs up the shell; temporary read failures resume at the acknowledged byte offset. */
@@ -114,6 +115,11 @@ export function ComputerTerminal() {
       setStatus("Connected · managed computer");
       terminal.focus();
       send("");
+      // A link to a tmux session (`?terminal=1&session=<name>`, `pim open tmux:<name>`) lands in it.
+      const { session, pane } = parseTerminalSearch(
+        Object.fromEntries(new URLSearchParams(location.search)),
+      );
+      if (session) send(tmuxAttachCommand(session, pane));
       let offset = 0;
       let failedAt = 0;
       while (!stopped) {

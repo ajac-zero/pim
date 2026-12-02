@@ -1,6 +1,7 @@
 import { runInNewContext } from "node:vm";
 import { createHmac } from "node:crypto";
 import { computerAppId } from "../src/hosted-run.ts";
+import { handlePimOsHook } from "../src/pimos-hooks.ts";
 import { type Server, request as httpRequest } from "node:http";
 import { OwnerId, type Principal } from "@pim/contracts/identity";
 import { WebSocket } from "ws";
@@ -562,4 +563,38 @@ describe("remote browser selection expression", () => {
     const frame = { get contentDocument() { throw new Error("cross origin"); } };
     expect(selection({ activeElement: frame, defaultView: { getSelection: () => "" } })).toBe("");
   });
+});
+
+describe("PimOS hooks over the computer's connection", () => {
+	it("answers a hook a terminal sent for the space the connection belongs to, and says why when it refuses", async () => {
+		app.relay.pimosHook = (owner, hook, signal) => handlePimOsHook(app, owner, hook, { signal });
+		try {
+			const u = await mk("rl-pimos");
+			const other = await mk("rl-pimos-other");
+			const chat = await app.conversations.create(u.principal, {});
+			const otherChat = await app.conversations.create(other.principal, {});
+			const { c } = await pairAndConnect(u);
+			const answer = async (id: string, hook: unknown) => {
+				c.ws.send(JSON.stringify({ type: "pimos", id, hook }));
+				await until(() => c.frames.some((f) => f.type === "pimos_reply" && f.id === id));
+				return c.frames.find((f) => f.type === "pimos_reply" && f.id === id);
+			};
+			expect(await answer("h1", { action: "send", chatId: chat, message: "hello from the terminal" })).toMatchObject({ ok: true, result: { delivered: true, chatId: chat } });
+			expect((await app.conversations.pending(u.account.ownerId, chat)).map((one) => one.kind)).toEqual(["user_message"]);
+			// Another space's chat, and a hook that is not one: each is refused with its status, and nothing is written.
+			expect(await answer("h2", { action: "send", chatId: otherChat, message: "no" })).toMatchObject({ ok: false, error: { status: 404 } });
+			expect(await answer("h3", { action: "nope" })).toMatchObject({ ok: false, error: { status: 400 } });
+			expect(await app.conversations.pending(other.account.ownerId, otherChat)).toEqual([]);
+		} finally {
+			app.relay.pimosHook = null;
+		}
+	});
+
+	it("says so when this Pim has no handler for hooks", async () => {
+		const u = await mk("rl-pimos-none");
+		const { c } = await pairAndConnect(u);
+		c.ws.send(JSON.stringify({ type: "pimos", id: "h1", hook: { action: "send", message: "hi" } }));
+		await until(() => c.frames.some((f) => f.type === "pimos_reply"));
+		expect(c.frames.find((f) => f.type === "pimos_reply")).toMatchObject({ id: "h1", ok: false, error: { status: 501 } });
+	});
 });

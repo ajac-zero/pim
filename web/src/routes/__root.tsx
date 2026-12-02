@@ -45,9 +45,11 @@ import { ResizeHandle, useStoredSize } from "~/components/ui/resize-handle";
 import { Toaster } from "~/components/ui/sonner";
 import { TooltipProvider } from "~/components/ui/tooltip";
 import { authSessionQuery } from "~/lib/auth";
+import { openCanvasTab } from "~/lib/canvas";
 import { closeScreen } from "~/lib/computer-screen";
 import type { Session } from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
+import { parseTerminalSearch, pimOsAction } from "~/lib/pimos-links";
 import { pushEnabled, pushSupported } from "~/lib/push";
 import { majordomoQuery } from "~/lib/queries";
 import { adoptOwner, wipeSavedQueries } from "~/lib/saved-queries";
@@ -93,6 +95,10 @@ type AppSearch = {
   agent?: string;
   prompt?: string;
   panel?: SidebarPanel;
+  /** `?dialog=computer&terminal=1&session=<name>`: the computer's terminal, on that tmux session (see `pimos-links.ts`). */
+  terminal?: 1;
+  session?: string;
+  pane?: string;
 };
 
 // The dialogs over the app bring much of what they draw, such as the composer
@@ -153,6 +159,7 @@ export const Route = createRootRouteWithContext<RouterContext>()({
     ...(SIDEBAR_PANELS.includes(search.panel as SidebarPanel) && {
       panel: search.panel as SidebarPanel,
     }),
+    ...parseTerminalSearch(search),
   }),
   search: { middlewares: [retainSearchParams(["panel"])] },
   // Schedules had a panel of their own; links to it go to Triggers, which lists them now.
@@ -368,6 +375,33 @@ function usePimEvents() {
         queryClient.invalidateQueries({ queryKey: ["visits"] });
         queryClient.invalidateQueries({ queryKey: ["sessions"] });
       },
+      // `pim open` in a terminal of the computer: an app opens in a browser tab, the terminal and desktop in the Computer dialog, a file in the canvas of its chat.
+      onPimOsOpen: (open) => {
+        const action = pimOsAction(open);
+        if (action.kind === "browser") {
+          // Not from a click, so a browser may refuse the tab: the toast is then the way to it.
+          if (!window.open(action.url, "_blank", "noopener,noreferrer")) {
+            toast(action.url, {
+              action: {
+                label: t("view"),
+                onClick: () =>
+                  window.open(action.url, "_blank", "noopener,noreferrer"),
+              },
+            });
+          }
+        } else if (action.kind === "dialog") {
+          void navigate({
+            to: ".",
+            search: (prev) => ({ ...prev, ...action.search }) as never,
+          });
+        } else if (action.chatId ?? sessionId) {
+          void navigate({
+            to: "/chat/$sessionId",
+            params: { sessionId: (action.chatId ?? sessionId) as string },
+            search: openCanvasTab({}, action.path) as never,
+          });
+        }
+      },
       onApproval: (approval) => {
         queryClient.invalidateQueries({ queryKey: ["approvals"] });
         if (approval.action === "file_delete" && approval.status === "approved")
@@ -575,7 +609,7 @@ function AppLayout() {
 }
 
 function AppDialogs() {
-  const { dialog, tab, agent, prompt, project } = Route.useSearch();
+  const { dialog, tab, agent, prompt, project, terminal } = Route.useSearch();
   const { sessionId } = useParams({ strict: false }) as { sessionId?: string };
   const navigate = useNavigate();
   const close = (open: boolean) => {
@@ -588,6 +622,9 @@ function AppDialogs() {
         agent: ___,
         prompt: ____,
         project: _____,
+        terminal: ______,
+        session: _______,
+        pane: ________,
         ...rest
       }) => rest,
       replace: true,
@@ -614,7 +651,7 @@ function AppDialogs() {
         />
         <ComputerDialog
           open={dialog === "computer" || dialog === "terminal"}
-          initialTerminal={dialog === "terminal"}
+          initialTerminal={dialog === "terminal" || terminal === 1}
           chat={sessionId}
           onOpenChange={close}
         />

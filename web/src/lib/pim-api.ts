@@ -1747,6 +1747,8 @@ export type ServerMessage =
     }
   | { type: "file_resync" }
   | { type: "canvas_open"; session: string; path: string; line?: number }
+  /** A terminal or desktop of PimOS asks to show something (`pim open`); `target` is checked by `parsePimOsOpen`. */
+  | { type: "pimos_open"; chatId?: string; target: unknown }
   | {
       type: "canvas_query";
       session: string;

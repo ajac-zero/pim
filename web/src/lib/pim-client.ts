@@ -16,6 +16,7 @@ import {
   type SessionView,
   type StreamState,
 } from "~/lib/pim-view";
+import { type PimOsOpen, parsePimOsOpen } from "~/lib/pimos-links";
 import {
   onServerGeneration,
   serverGeneration,
@@ -84,6 +85,8 @@ export type ClientHandlers = {
   onComputer?: () => void;
   onSettings?: () => void;
   onProjects?: () => void;
+  /** PimOS asks to show something: an app in a browser tab, the computer's terminal or desktop, or a file of a chat other than the one on screen. */
+  onPimOsOpen?: (open: PimOsOpen) => void;
   /** Pim v2: reads the sidebar's snapshot into the lists, and says where to follow it from. */
   loadSidebar?: V2Handlers["loadSidebar"];
   /** Pim v2: a chat's line in the sidebar changed. */
@@ -681,6 +684,25 @@ export class PimClient {
       case "file_resync":
         this.#rewatch();
         return;
+      case "pimos_open": {
+        const open = parsePimOsOpen(message);
+        if (!open) return;
+        // A file opens in the canvas of the chat on screen when it is the chat named, or none is; anywhere else it is the app's to take there.
+        if (
+          open.target.kind === "file" &&
+          this.#canvas.size > 0 &&
+          (!open.chatId || open.chatId === this.#state.session)
+        ) {
+          const request: CanvasRequest = {
+            type: "open",
+            path: open.target.path,
+          };
+          for (const listener of [...this.#canvas]) listener(request);
+          return;
+        }
+        this.handlers.onPimOsOpen?.(open);
+        return;
+      }
       case "canvas_open":
       case "canvas_query": {
         if (message.session !== this.#state.session) return;

@@ -288,6 +288,54 @@ describe("watching files", () => {
   });
 });
 
+describe("what PimOS asks to be shown", () => {
+  it("opens a file in the canvas of the chat on screen, and gives the app everything else", () => {
+    const client = new PimClient();
+    const handler = vi.fn();
+    client.handlers = { onPimOsOpen: handler };
+    client.open("s1");
+    const socket = latest();
+    socket.serve();
+    const asked = vi.fn();
+    client.listenCanvas(asked);
+    const file = { kind: "file", path: "/workspace/a.ts" };
+    // For the chat on screen, or for none in particular: the canvas takes it.
+    socket.say({ type: "pimos_open", chatId: "s1", target: file });
+    socket.say({ type: "pimos_open", target: file });
+    expect(asked.mock.calls).toEqual([
+      [{ type: "open", path: "/workspace/a.ts" }],
+      [{ type: "open", path: "/workspace/a.ts" }],
+    ]);
+    expect(handler).not.toHaveBeenCalled();
+    // For another chat, a terminal, an app or the desktop: the app decides where it goes.
+    socket.say({ type: "pimos_open", chatId: "s2", target: file });
+    socket.say({
+      type: "pimos_open",
+      target: { kind: "terminal", session: "work" },
+    });
+    socket.say({
+      type: "pimos_open",
+      target: { kind: "app", url: "http://127.0.0.1:3000/" },
+    });
+    expect(handler.mock.calls.map(([open]) => open)).toEqual([
+      { chatId: "s2", target: file },
+      { target: { kind: "terminal", session: "work" } },
+      { target: { kind: "app", url: "http://127.0.0.1:3000/" } },
+    ]);
+    // What is not an instruction a hook could have made is ignored.
+    socket.say({
+      type: "pimos_open",
+      target: { kind: "app", url: "javascript:alert(1)" },
+    });
+    socket.say({
+      type: "pimos_open",
+      target: { kind: "file", path: "/etc/passwd" },
+    });
+    expect(handler).toHaveBeenCalledTimes(3);
+    expect(asked).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("sending a message", () => {
   it("tries a send that times out again under the same operation id, then shows it failed until the person retries", async () => {
     const send = hangingSend();

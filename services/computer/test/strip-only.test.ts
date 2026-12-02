@@ -7,7 +7,7 @@ import { describe, expect, test } from "vitest";
 const computer = (file: string) => fileURLToPath(new URL(`../${file}`, import.meta.url));
 
 describe("Node's strip-only TypeScript mode", () => {
-	test.each(["host-commands.ts", "unkernel-runtime.ts", "managed-computer.ts"])("imports %s", (file) => {
+	test.each(["host-commands.ts", "unkernel-runtime.ts", "managed-computer.ts", "pimos-hooks.ts", "bin/pim-cli.ts"])("imports %s", (file) => {
 		const result = spawnSync(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(computer(file))})`], {
 			encoding: "utf8",
 			timeout: 20_000,

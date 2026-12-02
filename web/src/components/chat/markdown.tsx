@@ -44,6 +44,7 @@ import {
 import { type CanvasSearch, openCanvasTab } from "~/lib/canvas";
 import { previewOf } from "~/lib/files";
 import { type Agent, FILES_ROOT, fileContentUrl } from "~/lib/pim-api";
+import { terminalOfHref, terminalSearch } from "~/lib/pimos-links";
 import { agentsQuery, sessionsQuery } from "~/lib/queries";
 import { newChatSearch } from "~/lib/start-chat";
 import { cn } from "~/lib/utils";
@@ -188,6 +189,9 @@ function inApp(origin: string | undefined): boolean {
   );
 }
 
+const appOrigin = () =>
+  typeof location === "undefined" ? "" : location.origin;
+
 /** The chat a link goes to, when it goes to one in this app. */
 function chatOf(href: string | undefined): string | undefined {
   const match = href ? CHAT_HREF.exec(href) : null;
@@ -255,6 +259,34 @@ function ArtifactLink({
       params={{ artifactId: id }}
       search={{ v: version }}
       className={LINK_CLASS}
+    >
+      {children}
+    </Link>
+  );
+}
+
+/** A link to a tmux session of the computer's terminal (`pim open`, an agent's message): opens the Computer dialog on that session, over the page it is on. */
+function TerminalLink({
+  session,
+  pane,
+  className = LINK_CLASS,
+  children,
+}: {
+  session: string;
+  pane?: string | undefined;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Link
+      to="."
+      search={
+        ((previous: object) => ({
+          ...previous,
+          ...terminalSearch(session, pane),
+        })) as never
+      }
+      className={className}
     >
       {children}
     </Link>
@@ -916,6 +948,13 @@ export const Markdown = memo(function Markdown({
             <FileKindIcon name={fileOf(href) as string} type="" />
             {children}
           </FileLink>
+        ) : (!safe || bubble) && terminalOfHref(href, appOrigin()) ? (
+          <TerminalLink
+            {...(terminalOfHref(href, appOrigin()) as { session: string })}
+            className={tone.link}
+          >
+            {children}
+          </TerminalLink>
         ) : safe && !safeLink(href) ? (
           <span>{children}</span>
         ) : (

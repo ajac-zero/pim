@@ -13,6 +13,7 @@ Start with [reference.md](reference.md), which explains how Pim works and what i
 - [reference.md](reference.md): the architecture, the agent's abilities, the API, memory, sharing.
 - [connectors.md](connectors.md), [extensions.md](extensions.md): connectors, watches, Pim's own MCP server, and what Pim is built from.
 - [apps.md](apps.md), [code-editor.md](code-editor.md): what agents build and how files open beside a chat.
+- [pimos-hooks.md](pimos-hooks.md): how terminals and the desktop of a PimOS computer reach web chats, triggers and approvals.
 - [guests-and-admin.md](guests-and-admin.md): guests of a shared agent, circles, the majordomo and the Gate's limits.
 
 ## Triggers

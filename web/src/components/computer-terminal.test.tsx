@@ -256,6 +256,48 @@ it("opens main and lists the sessions that are kept, with the hint that they sta
   ).toBeTruthy();
 });
 
+it("opens the session a link names, selecting its pane with tmux's prefix, and uses the link up", async () => {
+  window.history.replaceState(
+    null,
+    "",
+    "/?dialog=computer&terminal=1&session=build&pane=%253",
+  );
+  persistentMount(["main", "build"]);
+  await screen.findByRole("tablist");
+  expect(f.open).toHaveBeenCalledExactlyOnceWith(80, 24, "build");
+  expect(tabs()).toEqual([
+    ["main", "false"],
+    ["build", "true"],
+  ]);
+  await waitFor(() =>
+    expect(f.send.mock.calls.map((call) => call[2])).toContain(
+      "\u0002:select-pane -t %3\r",
+    ),
+  );
+  // Choosing main afterwards is not sent back to the link's session.
+  fireEvent.click(screen.getByRole("tab", { name: "main" }));
+  await waitFor(() => expect(f.open).toHaveBeenLastCalledWith(80, 24, "main"));
+  window.history.replaceState(null, "", "/");
+});
+
+it("types tmux's attach into the plain shell when the computer keeps no sessions", async () => {
+  window.history.replaceState(
+    null,
+    "",
+    "/?dialog=computer&terminal=1&session=build",
+  );
+  f.read.mockImplementation(() => new Promise(() => {}));
+  mount();
+  await screen.findByText("Connected · managed computer");
+  expect(f.open).toHaveBeenCalledExactlyOnceWith(80, 24);
+  await waitFor(() =>
+    expect(f.send.mock.calls.map((call) => call[2])).toContain(
+      "tmux -L pimos attach -t build\r",
+    ),
+  );
+  window.history.replaceState(null, "", "/");
+});
+
 it("detaches the view and attaches another when a session is chosen, and does not end the one left", async () => {
   persistentMount(["main", "build"]);
   await screen.findByRole("tablist");

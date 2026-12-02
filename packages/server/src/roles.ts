@@ -14,6 +14,7 @@ import { connect as connectApp } from "@pim/app/db";
 import { createGate } from "@pim/app/gate";
 import { S3ObjectStore } from "@pim/app/objects";
 import { ComputerTriggers } from "./computer-triggers.ts";
+import { servePimOsHooks } from "./pimos-hooks.ts";
 import { attachSockets, BROWSER_LIVE, COMPUTER_CONNECT, COMPUTER_SCREEN, NOTES_LIVE } from "@pim/app/sockets";
 import { runnerMayStart } from "@pim/ops/backup/reconcile";
 import { createPimMetrics, instrumentPool, monitorEventLoop } from "@pim/ops/observability/signals";
@@ -134,6 +135,8 @@ export async function startGate(config: ProcessConfig, env: Env, host: Host, nat
 	nameChatsFromFirstMessage(app, env);
 	// What the triggers runtime on a person's computer says over its connection is answered here, in the process that holds the socket.
 	app.relay.computerTriggers = new ComputerTriggers(app);
+	// And what a terminal on it asks of the person's chats (`pim send`, `pim ask`, `pim approve`, the shell hook's events).
+	servePimOsHooks(app);
 	const secure = config.publicUrl.startsWith("https:");
 	const forge = assembleForge(db.pool as never, objects, env, crypto, { scoped: true, onApprovalFiled: surfaceForgeApprovals(app) });
 	mirrorCodingGrants(app, forge.authz as never);

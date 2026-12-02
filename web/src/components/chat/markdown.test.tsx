@@ -596,6 +596,33 @@ describe("chats an agent names", () => {
     }
   });
 
+  it("opens a link to a tmux session of the computer's terminal in the Computer dialog, over the page it is on", async () => {
+    const hrefs = (html: string) =>
+      [...html.matchAll(/<a [^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/g)].map(
+        ([, href, text]) => [
+          decodeURIComponent((href ?? "").replaceAll("&amp;", "&")),
+          String(text).replace(/<[^>]+>/g, ""),
+        ],
+      );
+    const text = [
+      "[the build](/?dialog=computer&terminal=1&session=build&pane=%252)",
+      "[logs](/chat/abc?dialog=computer&terminal=1&session=logs)",
+      "[not a session](/?dialog=computer&terminal=1&session=a%20b)",
+    ].join("\n\n");
+    for (const bubble of [false, true]) {
+      const [first, second] = hrefs(await render(text, "/", false, bubble));
+      // Where the person already is: the link adds the terminal to this page's address instead of leaving it.
+      expect(first).toEqual([
+        "/?dialog=computer&terminal=1&session=build&pane=%2",
+        "the build",
+      ]);
+      expect(second).toEqual([
+        "/?dialog=computer&terminal=1&session=logs",
+        "logs",
+      ]);
+    }
+  });
+
   it("links a chat by its id, bare, in backticks or as its address, and shows its title", async () => {
     const links = (html: string) =>
       [...html.matchAll(/<a [^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/g)].map(

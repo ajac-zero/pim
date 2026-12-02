@@ -3,7 +3,7 @@ import { ApprovalRequiredError, CapabilityUnavailableError } from "@pim/contract
 import type { Principal } from "@pim/contracts/identity";
 import { Authorizer } from "./authz.ts";
 import type { Db } from "./db.ts";
-import { NotFoundError, PimError } from "./errors.ts";
+import { httpStatus, NotFoundError, PimError } from "./errors.ts";
 import { Identity } from "./identity.ts";
 import { computerAppId, runBackend } from "./hosted-run.ts";
 import { newId, secret } from "./ids.ts";
@@ -27,6 +27,8 @@ export const TRIGGERS_ENVELOPE = '{"type":"triggers","frame":';
 export interface ComputerTriggersHost {
 	open(connection: { readonly ownerId: string; readonly computerId: string; sendRaw(text: string): void }, token: string): { receive(raw: string): void; close(): void };
 }
+/** What the space does with a PimOS hook a terminal on the computer sent (`packages/app/src/pimos-hooks.ts`): the owner it came from, the hook as sent, and a signal that the connection it came on closed. */
+export type PimOsHookHandler = (ownerId: string, hook: unknown, signal: AbortSignal) => Promise<unknown>;
 const OUTDATED_RETRY_MS = 10 * 60_000;
 const MAX_WATCHED_PATHS = 200;
 
@@ -114,6 +116,9 @@ export class ComputerConnection implements Computer {
 	#closed = false;
 	/** The space's side of the triggers runtime on this computer (`ComputerTriggers`), once the Relay is given one. */
 	triggers: { receive(raw: string): void; close(): void } | null = null;
+	/** Answers the PimOS hooks this computer sends (`{"type":"pimos"}`), once the Relay is given a handler. */
+	pimos: ((hook: unknown, signal: AbortSignal) => Promise<unknown>) | null = null;
+	readonly #gone = new AbortController();
 
 	constructor(
 		readonly ownerId: string,
@@ -193,6 +198,8 @@ export class ComputerConnection implements Computer {
 				this.#appSockets.delete(m.channel);
 				handler?.(null);
 			} else if (typeof m.data === "string") handler?.((m as { binary?: unknown }).binary === true ? new Uint8Array(Buffer.from(m.data, "base64")) : m.data);
+		} else if (m.type === "pimos" && typeof m.id === "string") {
+			void this.#pimosHook(m.id, (m as { hook?: unknown }).hook);
 		} else if (m.type === "reply" && typeof m.id === "string") {
 			const p = this.#pending.get(m.id);
 			if (!p) return;
@@ -203,6 +210,19 @@ export class ComputerConnection implements Computer {
 		}
 	}
 
+	/** One hook from a terminal on the computer, answered with `pimos_reply`: what the space returned, or why it refused. */
+	async #pimosHook(id: string, hook: unknown): Promise<void> {
+		let reply: object;
+		try {
+			if (!this.pimos) throw new PimError(501, "not_supported", "This Pim does not take PimOS hooks.");
+			reply = { ok: true, result: (await this.pimos(hook, this.#gone.signal)) ?? null };
+		} catch (error) {
+			const known = httpStatus(error);
+			reply = { ok: false, error: { status: known?.status ?? 500, message: known ? (error as Error).message : "Something went wrong" } };
+		}
+		if (!this.#closed) this.socket.send(JSON.stringify({ type: "pimos_reply", id, ...reply }));
+	}
+
 	/** Sends a message as it is, for protocols that carry their own framing over this connection. */
 	sendRaw(text: string): void {
 		this.socket.send(text);
@@ -211,6 +231,7 @@ export class ComputerConnection implements Computer {
 	/** The socket closed: calls waiting on it fail now rather than at their timeouts. */
 	closed(): void {
 		this.#closed = true;
+		this.#gone.abort();
 		this.triggers?.close();
 		for (const [id, p] of this.#pending) {
 			clearTimeout(p.timer);
@@ -572,6 +593,8 @@ export class Relay {
 	#bus: RelayBus | null = null;
 	/** Set by the Gate, so a computer's triggers frames have somewhere to go. */
 	computerTriggers: ComputerTriggersHost | null = null;
+	/** Set by the Gate, so the hooks a terminal on a computer sends have somewhere to go (`servePimOsHooks`). */
+	pimosHook: PimOsHookHandler | null = null;
 	/** Told when an owner's computer is paired, forgotten, connects or drops, so their open apps show it (set by the Gate; the Live service carries it on). */
 	changed: ((ownerId: string) => void) | null = null;
 	/** Names this process on the bus, so it hears its own notices as its own. */
@@ -647,6 +670,7 @@ export class Relay {
 			void this.db.owner(p.ownerId, (tx) => tx.query("UPDATE pim_app.computers SET protocol = $2, last_seen_at = now() WHERE id = $1", [computerId, Math.min(c.protocol, 2)])).catch(() => undefined);
 		});
 		conn.triggers = this.computerTriggers?.open(conn, token) ?? null;
+		conn.pimos = this.pimosHook ? (hook, signal) => this.pimosHook!(p.ownerId, hook, signal) : null;
 		const previous = this.#links.get(p.ownerId);
 		this.#links.set(p.ownerId, conn);
 		previous?.close(REPLACED, "Another computer connected with this token");

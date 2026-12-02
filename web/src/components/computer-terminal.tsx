@@ -2,11 +2,23 @@ import { useEffect, useRef, useState } from "react";
 import { Plus, X } from "~/components/icons";
 import { Button } from "~/components/ui/button";
 import { pim } from "~/lib/pim-api";
+import { parseTerminalSearch, tmuxAttachCommand } from "~/lib/pimos-links";
 import { cn } from "~/lib/utils";
 import "@xterm/xterm/css/xterm.css";
 
 /** The session a terminal opens, which cannot be left out of the switcher. */
 const MAIN = "main";
+
+/** What a session of a computer that keeps them may be called (the computer's own rule, services/computer/pimos-runtime.ts). */
+const OPENABLE_SESSION = /^[A-Za-z0-9_-]{1,32}$/;
+
+/** The terminal a link asks for (`?dialog=computer&terminal=1&session=<name>[&pane=%3]`), read once when the terminal is first shown. */
+function linkedTerminal() {
+  const { session, pane } = parseTerminalSearch(
+    Object.fromEntries(new URLSearchParams(location.search)),
+  );
+  return { session, pane };
+}
 
 /**
  * A real PTY on the managed computer. Where the computer keeps sessions (PimOS, in tmux) a switcher chooses among them and
@@ -18,7 +30,13 @@ export function ComputerTerminal() {
   const [generation, setGeneration] = useState(0);
   const [persistent, setPersistent] = useState(false);
   const [sessions, setSessions] = useState<string[]>([MAIN]);
-  const [session, setSession] = useState(MAIN);
+  // A linked session is opened by name; the link is used up when its session has been shown, so choosing another tab is not undone.
+  const link = useRef(linkedTerminal());
+  const [session, setSession] = useState(
+    link.current.session && OPENABLE_SESSION.test(link.current.session)
+      ? link.current.session
+      : MAIN,
+  );
   const [status, setStatus] = useState("Connecting…");
   const [ended, setEnded] = useState(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: New shell explicitly starts a fresh PTY, and a session is opened when it is chosen.
@@ -131,6 +149,17 @@ export function ComputerTerminal() {
       setStatus("Connected · managed computer");
       terminal.focus();
       send("");
+      // A link to a tmux session (`?terminal=1&session=<name>`, `pim open tmux:<name>`) lands in it: opened by name where the computer
+      // keeps sessions, with a pane chosen by tmux's own prefix command, and elsewhere by typing tmux's attach into the shell.
+      const wanted = link.current.session;
+      if (wanted) {
+        const { pane } = link.current;
+        link.current = {};
+        if (keeps && OPENABLE_SESSION.test(wanted)) {
+          if (pane && wanted === session)
+            send(`\u0002:select-pane -t ${pane}\r`);
+        } else send(tmuxAttachCommand(wanted, pane));
+      }
       let offset = 0;
       let failedAt = 0;
       while (!stopped) {

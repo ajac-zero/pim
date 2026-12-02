@@ -25,9 +25,28 @@ its place (`DISPLAYD_DRIVER_BIN`, below). If any of them exits the group ends. I
 | `driver-token` | The driver's bearer token, 32 random hex characters (0600), written by displayd |
 | `pgid`, `ready`, `*.log` | The process group, written when all five are up, and their output |
 
+(Under the Wayland backend below, `Xauthority` and the VNC are replaced by `sway.conf`, `sway.sock` and `input.sock`.)
+
 Display, VNC and Chrome DevTools ports come from the slot a lease holds: display `100 + slot`, VNC
 `5910 + slot`, CDP `9320 + slot`, driver `3220 + slot`. A slot is free again when its lease is gone, so the ports are
 unique among live displays and reserved for Chrome before it starts.
+
+## The Wayland backend
+
+With `DISPLAYD_BACKEND=wayland` a display is a headless `sway` (`WLR_BACKENDS=headless`, `WLR_LIBINPUT_NO_DEVICES=1`, one output, `HEADLESS-1`, at the lease's geometry) with XWayland for X11 and Java apps,
+`waybar` where it is installed (sway's own bar where it is not), and the same private session bus, accessibility bus and driver as the X11 backend, which stays the default. There is no VNC port:
+pim-computer streams the display itself, as H.264 over the Computer dialog's own media plane (`services/computer/wayland-media.ts`), and Pim's desktop driver
+looks at it with `grim` and drives it through sway (`services/computer/desktop-driver.ts`). `deploy/pimos-wayland.packages` lists the Debian packages it needs.
+
+What is different in the context directory and the environment: the `env` file has `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY` (`wayland-<slot>`), `SWAYSOCK` (a link to sway's own socket, which is named after its pid),
+`PIM_INPUT_SOCKET`, `DBUS_SESSION_BUS_ADDRESS`, `GTK_MODULES=gail:atk-bridge`, `QT_ACCESSIBILITY=1` and the toolkits' Wayland switches, and `DISPLAY` once sway has made XWayland's (its number is sway's to choose,
+so it is added to the file and not to the lease's `env`). `sway.conf` (written each time the display starts; `waybar.json` and `waybar.css` beside it) has the workspaces `1: Main`, `2: Groves`, `3: Jens`,
+`4: Browser` and `5: Apps` (Alt+1..9 or Mod4+1..9 switches, with Shift moves the window there), Alt+Return or Mod4+Return for `foot` attached to `tmux`, Alt+Shift+Q to close the window, and floating dialogs and popups.
+The output's size is changed with `swaymsg output HEADLESS-1 resolution WxH`, which the stream does when the app asks for another.
+
+A headless sway has no keyboard or pointer, and a seat with no pointer tells its clients it has none, so one more process keeps them (`src/wayland-input.py`, Python's standard library and libxkbcommon):
+a virtual keyboard with one US keymap that never changes (a keymap that changes with every key, as `wtype` makes, leaves GTK's key bindings, such as Backspace and Ctrl+A in an entry, unanswered)
+and a virtual pointer. It takes `{"op": "key", ...}` and `{"op": "text", ...}` on the `input.sock` of the context directory, and types what its keymap has no key for (accents, other scripts) through `wtype`.
 
 ## Leases
 
@@ -126,6 +145,8 @@ Adding a site is an entry in the file.
 | `DISPLAYD_STATE_DIR` | `/var/lib/displayd` | Holds `state.json` |
 | `DISPLAYD_CONTEXT_DIR` | `/run/pim/displays` | Context directories |
 | `DISPLAYD_MAX_DISPLAYS` | 6 | Lowers the hard maximum (the memory guard may already set it lower) |
+| `DISPLAYD_BACKEND` | `x11` | `wayland` makes each display a headless sway instead of Xvnc and openbox (see [The Wayland backend](#the-wayland-backend)) |
+| `DISPLAYD_WLR_RENDERER` | `pixman` | The renderer a Wayland display's sway uses; pixman needs no GPU |
 | `DISPLAYD_DRIVER_BIN` | `/usr/local/bin/cua-env-driver` | The display's driver: Cua's, or Pim's own, `services/computer/desktop-driver.ts` (which needs `wmctrl`, `xdotool` and `python3-gi` with `gir1.2-atspi-2.0` and `gir1.2-gtk-3.0`), which serves the same tools and doesn't stream the display |
 | `DISPLAYD_IDLE_TTL_MIN`, `DISPLAYD_BROWSER_TTL_MIN` | 10, 20 | Idle TTLs |
 

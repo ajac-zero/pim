@@ -279,6 +279,33 @@ describe("the desktop and the browser, relayed", () => {
 		await until(() => c.calls.some((x) => x.op === "screen_close" && x.args.channel === channel));
 	});
 
+	it("delivers what the computer says while it answers screen_open, and forgets a stream that failed to open", async () => {
+		const u = await mk("rl-screen-early");
+		const { c } = await pairAndConnect(u);
+		const say = (args: any, data: string) => c.ws.send(JSON.stringify({ type: "screen", channel: args.channel, data }));
+		c.handlers.set("screen_open", (args: any) => {
+			if (args.display === "broken") {
+				say(args, "too late");
+				throw new Error("no such display");
+			}
+			// The computer's hello and session_opened go out before its reply does.
+			say(args, '{"type":"hello"}');
+			say(args, '{"type":"session_opened"}');
+			return {};
+		});
+		const computer = await app.relay.acquire(u.principal.ownerId, "desktop_screen");
+		const heard: (string | Uint8Array | null)[] = [];
+		await computer.openScreen(5, (data) => void heard.push(data));
+		await until(() => heard.length === 2);
+		expect(heard).toEqual(['{"type":"hello"}', '{"type":"session_opened"}']);
+		const failed: (string | Uint8Array | null)[] = [];
+		await expect(computer.openScreen(6, (data) => void failed.push(data), "broken")).rejects.toThrow(/no such display/);
+		c.ws.send(JSON.stringify({ type: "screen", channel: 6, data: "after" }));
+		c.ws.send(JSON.stringify({ type: "screen", channel: 5, data: "sentinel" }));
+		await until(() => heard.length === 3);
+		expect(failed.filter((data) => data !== "too late")).toEqual([]);
+	});
+
 	it.each([false, true])("takes the browser over through DevTools (legacy=%s)", async (legacy) => {
 		const u = await mk(legacy ? "rl-browser-old" : "rl-browser");
 		const { c } = await pairAndConnect(u);

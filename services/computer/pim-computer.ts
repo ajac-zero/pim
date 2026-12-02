@@ -2143,13 +2143,13 @@ export class DisplayClient {
 		}
 	}
 
-	/** The displays in use and the threads queued for one, in queue order after the displays; gone and timed-out leases are left out. */
+	/** The displays in use and the threads queued for one, in queue order after the displays; gone and timed-out leases are left out, and so is the primary desktop, which the dialog shows on its own. */
 	async list(): Promise<{ displays: DisplaySummary[]; queue: DisplaySummary[] }> {
 		const leases = await this.leases();
 		if (!leases) throw new CallError(NO_DISPLAY, "ENODISPLAY");
 		const now = Date.now();
 		const shown = leases
-			.filter((lease) => ["queued", "starting", "active", "idle"].includes(lease.state))
+			.filter((lease) => lease.threadId !== PRIMARY_DISPLAY && ["queued", "starting", "active", "idle"].includes(lease.state))
 			.map((lease): DisplaySummary => ({
 				threadId: String(lease.threadId),
 				state: lease.state,

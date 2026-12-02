@@ -370,6 +370,7 @@ describe("showing a thread's display", () => {
 		{ threadId: "q1", state: "queued", position: 1, estimatedWaitSec: 30 },
 		{ threadId: "s", state: "starting", driver: null },
 		{ threadId: "g", state: "gone", reason: "preempted" },
+		{ ...lease("primary", driver), createdAt: 0 },
 	];
 
 	async function rig() {

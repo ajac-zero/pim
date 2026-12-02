@@ -22,7 +22,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { waybarCommand, waybarConfig, WAYBAR_STYLE, swayConfig, WAYLAND_SUPERVISOR } from './wayland.js'
+import { PRIMARY_THREAD, waybarCommand, waybarConfig, WAYBAR_STYLE, swayConfig, WAYLAND_SUPERVISOR } from './wayland.js'
 
 const run = promisify(execFile)
 const INPUT_HELPER = fileURLToPath(new URL('./wayland-input.py', import.meta.url))
@@ -118,7 +118,7 @@ export class RealRunner {
 			writeFileSync(path.join(spec.dir, 'waybar.json'), waybarConfig(), { mode: 0o600 })
 			writeFileSync(path.join(spec.dir, 'waybar.css'), WAYBAR_STYLE, { mode: 0o600 })
 		}
-		writeFileSync(path.join(spec.dir, 'sway.conf'), swayConfig({ geometry: spec.geometry, waybar: waybar ? waybarCommand(spec.dir) : null }), { mode: 0o600 })
+		writeFileSync(path.join(spec.dir, 'sway.conf'), swayConfig({ geometry: spec.geometry, waybar: waybar ? waybarCommand(spec.dir) : null, terminal: spec.threadId === PRIMARY_THREAD }), { mode: 0o600 })
 	}
 
 	async start(spec) {

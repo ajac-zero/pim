@@ -31,11 +31,20 @@ export function waylandEnv(slot, dir) {
 	}
 }
 
+/** The terminal PimOS opens: foot, attached to the session `main` of the tmux server the Web Terminal uses (`tmux -L pimos`). */
+const TERMINAL = 'foot tmux -L pimos new-session -A -s main'
+
+/** The browser PimOS installs (deploy/Dockerfile.pimos). */
+const BROWSER = 'pim-chromium'
+
+/** The thread whose display is the person's own desktop; it opens with a terminal, where an agent's display opens empty. */
+export const PRIMARY_THREAD = 'primary'
+
 /**
  * sway's configuration for one display. `waybar` is the command that runs waybar in the bar, or null where it is not
- * installed, which leaves sway's own small bar.
+ * installed, which leaves sway's own small bar. `terminal` opens a terminal on the first workspace when the display starts.
  */
-export function swayConfig({ geometry, waybar = null }) {
+export function swayConfig({ geometry, waybar = null, terminal = false }) {
 	if (!/^\d+x\d+$/.test(geometry)) throw new Error(`geometry ${geometry} is not WIDTHxHEIGHT`)
 	const lines = [
 		'# Written by displayd for one display; it is rewritten each time the display starts.',
@@ -58,8 +67,8 @@ export function swayConfig({ geometry, waybar = null }) {
 	})
 	lines.push(
 		'',
-		'bindsym Mod1+Return exec foot tmux new-session -A -s main',
-		'bindsym Mod4+Return exec foot tmux new-session -A -s main',
+		`bindsym Mod1+Return exec ${TERMINAL}`,
+		`bindsym Mod4+Return exec ${TERMINAL}`,
 		'bindsym Mod1+Shift+q kill',
 		'bindsym Mod4+Shift+q kill',
 		'',
@@ -75,22 +84,25 @@ export function swayConfig({ geometry, waybar = null }) {
 		'for_window [app_id="xdg-desktop-portal-gtk"] floating enable',
 		'',
 	)
+	if (terminal) lines.push(`exec ${TERMINAL}`, '')
 	if (waybar) lines.push(`exec_always ${waybar}`)
 	else lines.push('bar {', '\tposition top', '\tstatus_command while :; do date +"%a %H:%M"; sleep 30; done', '}')
 	return `${lines.join('\n')}\n`
 }
 
-/** waybar's configuration: the workspaces on the left, the focused window's title, the time. */
+/** waybar's configuration: the workspaces and buttons that open a terminal and the browser on the left, the focused window's title, the time. */
 export function waybarConfig() {
 	return `${JSON.stringify(
 		{
 			layer: 'top',
 			position: 'top',
 			height: 22,
-			'modules-left': ['sway/workspaces'],
+			'modules-left': ['sway/workspaces', 'custom/terminal', 'custom/browser'],
 			'modules-center': ['sway/window'],
 			'modules-right': ['clock'],
 			'sway/workspaces': { 'disable-scroll': true, 'all-outputs': true },
+			'custom/terminal': { format: 'Terminal', tooltip: false, 'on-click': TERMINAL },
+			'custom/browser': { format: 'Browser', tooltip: false, 'on-click': BROWSER },
 			'sway/window': { 'max-length': 80 },
 			clock: { format: '{:%a %H:%M}' },
 		},
@@ -104,6 +116,8 @@ window#waybar { background: #1d1f21; color: #c5c8c6; }
 #workspaces button { padding: 0 8px; color: #8a8d8b; border-radius: 0; }
 #workspaces button.focused { color: #ffffff; background: #373b41; }
 #clock, #window { padding: 0 10px; }
+#custom-terminal, #custom-browser { padding: 0 10px; margin: 2px 2px; color: #c5c8c6; background: #373b41; border-radius: 3px; }
+#custom-terminal:hover, #custom-browser:hover { background: #4b5058; }
 `
 
 /** The command that starts waybar from sway's configuration, where it is installed. */

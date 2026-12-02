@@ -10,6 +10,8 @@ import { Type } from "typebox";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { App } from "@pim/app/app";
 import { httpStatus } from "@pim/app/errors";
+import { acquireRemote, type RelayBus } from "@pim/app/relay";
+import { CapabilityUnavailableError } from "@pim/contracts/authz";
 import type { Ctx, Route } from "@pim/app/http";
 import type { Principal } from "@pim/contracts/identity";
 import { OwnerId } from "@pim/contracts/identity";
@@ -62,6 +64,33 @@ async function appRoutes(env: Record<string, string | undefined>): Promise<Route
 }
 const readable = (r: Route) => r.pattern.source.replace(/^\^|\$$/g, "").replace(/\(\[\^\/\]\+\)/g, ":id").replace(/\(\.\+\)/g, "*").replace(/\\\//g, "/").replace(/\\\./g, ".");
 
+/** Routes keep per-app state in WeakMaps keyed by the app, so one app is wrapped once per bus. */
+const wrapped = new WeakMap<App, WeakMap<() => Promise<RelayBus>, App>>();
+
+/** `app` with a Relay whose `acquire` falls back to the process that holds the owner's computer socket, over the bus: a Runner's own Relay holds none. */
+function viaBus(app: App, bus: () => Promise<RelayBus>): App {
+	let byBus = wrapped.get(app);
+	if (!byBus) wrapped.set(app, (byBus = new WeakMap()));
+	let proxy = byBus.get(bus);
+	if (!proxy) {
+		const relay = new Proxy(app.relay, {
+			get(target, prop) {
+				if (prop === "acquire") {
+					return (ownerId: string, capability: string) => target.acquire(ownerId, capability).catch(async (error) => {
+						if (!(error instanceof CapabilityUnavailableError)) throw error;
+						return acquireRemote(await bus().catch(() => null), ownerId, capability);
+					});
+				}
+				const value = Reflect.get(target, prop);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		proxy = new Proxy(app, { get: (target, prop) => (prop === "relay" ? relay : Reflect.get(target, prop)) });
+		byBus.set(bus, proxy);
+	}
+	return proxy;
+}
+
 /** Runs one admin route in-process as the admin. */
 async function dispatch(app: App, admin: Principal, env: Record<string, string | undefined>, method: string, url: URL, body: Record<string, unknown>, routes: readonly Route[]): Promise<{ status: number; body: unknown }> {
 	for (const r of routes) {
@@ -92,6 +121,8 @@ export type AdminToolsDeps = {
 	/** The principal of the chat a call runs in. */
 	principalOf(app: App, chat: string | null): Promise<Principal>;
 	chatOf(conversationId: number | string): Promise<string | null>;
+	/** The bus to the process that holds the owner's computer socket, set in a Runner, whose own Relay holds none. */
+	relay?: (() => Promise<RelayBus>) | undefined;
 	runtime: { read<R = unknown>(ownerId: string, text: string, values?: unknown[]): Promise<{ rows: R[] }> };
 };
 
@@ -112,6 +143,9 @@ export const ADMIN_TOOL_NAMES = ["admin_read", "admin_write", "admin_write_appro
 export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 	const { ownerId } = deps;
 	const admin: Principal = { kind: "user", ownerId: OwnerId.parse(ownerId), role: "admin", sessionId: "majordomo" };
+
+	/** The app a route runs against: the owner's computer is the local connection's when this process holds it, else the holder's over the bus, as the computer tools reach it. */
+	const remote = (app: App): App => (deps.relay ? viaBus(app, deps.relay) : app);
 
 	const routes = async (): Promise<Route[]> => {
 		const base = await appRoutes(deps.env);
@@ -142,7 +176,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 				const refusal = await allowed(app, await deps.chatOf(api.conversationId));
 				if (refusal) return text(refusal, true);
 				const url = normalise(args.path);
-				const r = await dispatch(app, admin, deps.env, "GET", url, {}, await routes());
+				const r = await dispatch(remote(app), admin, deps.env, "GET", url, {}, await routes());
 				await audit(app, "admin_read", "GET", url.pathname, r.status < 400 ? "allowed" : "denied");
 				return answer(r);
 			} catch (error) {
@@ -190,7 +224,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 						return waiting;
 					}
 				}
-				const r = await dispatch(app, admin, deps.env, args.method, url, args.body ?? {}, await routes());
+				const r = await dispatch(remote(app), admin, deps.env, args.method, url, args.body ?? {}, await routes());
 				await audit(app, name, args.method, url.pathname, r.status < 400 ? "allowed" : "denied", Object.keys(args.body ?? {}), r.status);
 				return answer(r);
 			} catch (error) {
@@ -220,7 +254,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 		return text(JSON.stringify({ writes: rows.map((r) => ({ at: r.at, tool: r.action, ...(JSON.parse(r.resource ?? "{}") as object), decision: r.decision, status: r.detail?.status ?? null, keys: r.detail?.keys ?? [] })) }, null, 1));
 	};
 	const limitOnly = Type.Object({ limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "How many, 50 unless given." })) });
-	const through = (method: string, path: (a: any) => URL, getRoutes?: () => Promise<Route[]>) => async (app: App, a: any): Promise<Result> => answer(await dispatch(app, admin, deps.env, method, path(a), {}, getRoutes ? await getRoutes() : await routes()));
+	const through = (method: string, path: (a: any) => URL, getRoutes?: () => Promise<Route[]>) => async (app: App, a: any): Promise<Result> => answer(await dispatch(remote(app), admin, deps.env, method, path(a), {}, getRoutes ? await getRoutes() : await routes()));
 	
 	return [
 		read, write("admin_write", false), write("admin_write_approved", true),
@@ -231,7 +265,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 		guarded("ui_read", "Read anything the app reads, through its own route (a GET), such as /api/sessions. Answers JSON as it is, cut at 100,000 characters; give a query to ask for less.", Type.Object({ path: Type.String({ description: "A route of the app, starting /api/, with any query." }) }), async (app, a: { path: string }) => {
 			const url = normaliseUi(a.path);
 			if (classOf("GET", url.pathname) === "blocked") return text(`GET ${url.pathname} is not open to you.`, true);
-			const reply = await dispatch(app, admin, deps.env, "GET", url, {}, await routes());
+			const reply = await dispatch(remote(app), admin, deps.env, "GET", url, {}, await routes());
 			await audit(app, "ui_read", "GET", url.pathname, reply.status < 400 ? "allowed" : "denied", [], reply.status);
 			const out = JSON.stringify({ status: reply.status, body: stripSecrets(reply.body) });
 			return text(out.length > 100_000 ? `${out.slice(0, 100_000)} … [cut: ask for less with a query]` : out, reply.status >= 400);

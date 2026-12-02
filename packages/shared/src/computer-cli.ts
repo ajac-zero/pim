@@ -3,8 +3,18 @@ export const PIM_CLI_EXIT = 75;
 const PREFIX = "PIM-CONTROL-1:";
 export const PIM_CLI_USAGE = "pim app open PATH [--data-root PATH] | pim app list [--json] | pim app inspect PATH [--json] | pim open DOCUMENT --with APP | pim files list PATH | pim files read PATH | pim files write PATH --expected REVISION --text TEXT";
 
-/** Installed in each authorized shell invocation, including the managed guest's POSIX shell. A request ends the command; the originating tool prints its result. */
+/**
+ * Installed in each authorized shell invocation, including the managed guest's POSIX shell. A request ends the command; the originating tool prints its result.
+ * A PimOS computer also has a `pim` program of its own (services/computer/bin/pim-cli.ts, docs/pimos-hooks.md): this function would hide it, so the commands only it has,
+ * and `open` without `--with`, run it.
+ */
 export const PIM_CLI_SHELL = `pim() {
+ case "$1" in
+  send|attach|ask|approve|worktree|sessions|event) pim_hooks=1 ;;
+  open) case " $* " in *' --with '*) pim_hooks= ;; *) pim_hooks=1 ;; esac ;;
+  *) pim_hooks= ;;
+ esac
+ if [ -n "$pim_hooks" ] && [ -x "\${PIM_HOOK_CLI:-/usr/local/bin/pim}" ]; then "\${PIM_HOOK_CLI:-/usr/local/bin/pim}" "$@"; return $?; fi
  if [ "$#" -eq 0 ] || [ "$1" = '--help' ] || [ "$1" = '-h' ]; then
   printf '%s\\n' '${PIM_CLI_USAGE}'
   printf '%s\\n' 'Run one pim request per shell call. Results and approval requests appear in the shell tool response; pipelines cannot consume them.'

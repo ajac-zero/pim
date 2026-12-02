@@ -20,7 +20,7 @@ const minutes = (k, name) => (e[k] ? { [name]: Number(e[k]) * 60_000 } : {})
 const stateDir = e.DISPLAYD_STATE_DIR || '/var/lib/displayd'
 const allocator = new DisplayAllocator({
 	sites: loadSites(e.DISPLAYD_SITES_FILE || `${stateDir}/sites.json`),
-	runner: new RealRunner({ root: e.DISPLAYD_CONTEXT_DIR || '/run/pim/displays' }),
+	runner: new RealRunner({ root: e.DISPLAYD_CONTEXT_DIR || '/run/pim/displays', env: e }),
 	store: new FileStore(stateDir),
 	readMemory: async () => parseMeminfo(readFileSync('/proc/meminfo', 'utf8')),
 	log,

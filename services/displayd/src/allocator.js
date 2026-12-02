@@ -17,6 +17,7 @@
 // whose person has taken over ('user' control) is never taken and is not idle.
 import { randomBytes } from 'node:crypto'
 import { memoryGuard } from './memory.js'
+import { waylandEnv } from './wayland.js'
 
 export const STATES = ['queued', 'starting', 'active', 'idle', 'reaping', 'gone']
 const MIN = 60_000
@@ -382,6 +383,8 @@ export class DisplayAllocator {
 	}
 
 	#env(l, dir) {
+		// Under the Wayland backend (a runner with `backend: 'wayland'`) a display has a sway instead of an X server.
+		if (this.runner.backend === 'wayland') return waylandEnv(l.slot, dir)
 		return {
 			DISPLAY: `:${l.display}`,
 			XAUTHORITY: `${dir}/Xauthority`,

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { rmSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { computerCliRequest, PIM_CLI_SHELL } from "../src/computer-cli.ts";
 
@@ -28,6 +29,28 @@ describe("the attributed shell control channel", () => {
    stdout = result.stdout;
   }
   expect(computerCliRequest(stdout, 75)).toEqual({ operation: "open", root: "/workspace/café space", documentRoot: "/workspace/docs" });
+ });
+ it("hands the commands only a PimOS computer's own pim program has to it, and keeps the control channel's open --with and app", () => {
+  const run = (command: string, program: string) => {
+   try {
+    return { status: 0, stdout: execFileSync("/bin/sh", ["-c", `${PIM_CLI_SHELL}\n${command}`], { cwd: "/tmp", env: { PATH: process.env.PATH, PIM_WORKSPACE: "/tmp", PIM_HOOK_CLI: program }, encoding: "utf8" }) };
+   } catch (error) {
+    return error as { status: number; stdout: string };
+   }
+  };
+  // A program that says what it was given and fails with 3, so that it is told from the control channel (75).
+  const program = "/tmp/pim-hook-cli-test.sh";
+  writeFileSync(program, "#!/bin/sh\necho \"program: $*\"\nexit 3\n", { mode: 0o755 });
+  try {
+   expect(run("pim send 'build done'", program)).toMatchObject({ status: 3, stdout: "program: send build done\n" });
+   expect(run("pim open tmux:build", program)).toMatchObject({ status: 3, stdout: "program: open tmux:build\n" });
+   expect(run("pim open a.md --with notes", program).status).toBe(75);
+   expect(run("pim app list", program).status).toBe(75);
+   // Without the program, as on a computer that has none, every command is the control channel's.
+   expect(run("pim send hi", "/nonexistent/pim").status).toBe(75);
+  } finally {
+   rmSync(program, { force: true });
+  }
  });
  it("requires revisions on shared writes and preserves text option values", () => {
   expect(computerCliRequest(frame("/workspace", "files", "write", "doc.md", "--expected", "absent", "--text", "--json"), 75)).toEqual({ operation: "file-write", path: "/workspace/doc.md", expectedRevision: "absent", text: "--json" });

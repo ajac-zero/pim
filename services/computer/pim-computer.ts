@@ -104,11 +104,11 @@ export type ExecResult = {
 	readonly truncated: boolean;
 };
 
-export type ExecArgs = { readonly command: string; readonly cwd?: string; readonly timeoutMs?: number; readonly maxBytes?: number; readonly thread?: string; readonly env?: Readonly<Record<string, string>>; /** Variables taken out of the process environment before `env` is added. */ readonly unset?: readonly string[]; /** Hears the output as it comes, stdout and stderr together. */ readonly onOutput?: (text: string) => void };
+export type ExecArgs = { readonly command: string; readonly cwd?: string; readonly timeoutMs?: number; readonly maxBytes?: number; readonly thread?: string; /** The agent the command is for, which a PimOS computer tells the `pim` command it runs. */ readonly agent?: string; readonly env?: Readonly<Record<string, string>>; /** Variables taken out of the process environment before `env` is added. */ readonly unset?: readonly string[]; /** Hears the output as it comes, stdout and stderr together. */ readonly onOutput?: (text: string) => void };
 
 /** Where this computer keeps the space's files, how it runs commands, and its browser (tests give their own). */
 export type Machine = {
-	readonly backend?: "host" | "unkernel";
+	readonly backend?: "host" | "unkernel" | "pimos";
 	/** The real path of the folder `/workspace` stands for. */
 	readonly root: string;
 	exec(args: ExecArgs, cwd: string): Promise<ExecResult>;
@@ -1162,14 +1162,22 @@ async function handleCall(machine: Machine, op: string, args: Args): Promise<unk
 			case "pty_open":
 			case "pty_read":
 			case "pty_input":
-			case "pty_close": {
-				const terminals = machine.backend === "unkernel" ? machine.guestTerminals : undefined;
-				if (!terminals) throw new CallError("Interactive terminals require a managed unkernel computer", "ENOSYS");
+			case "pty_close":
+			case "pty_sessions":
+			case "pty_kill": {
+				const terminals = machine.backend === "unkernel" || machine.backend === "pimos" ? machine.guestTerminals : undefined;
+				if (!terminals) throw new CallError("Interactive terminals require a managed unkernel or PimOS computer", "ENOSYS");
+				if (op === "pty_sessions") return terminals.sessions();
+				if (args.session !== undefined && (typeof args.session !== "string" || !TERMINAL_SESSION.test(args.session))) throw new CallError("session must be 1 to 32 letters, digits, - or _", "EINVAL");
+				if (op === "pty_kill") {
+					if (args.session === undefined) throw new CallError("session must name the terminal session to end", "EINVAL");
+					return terminals.kill(args.session as string);
+				}
 				if (op !== "pty_open" && (typeof args.id !== "string" || !/^[0-9a-f-]{36}$/.test(args.id))) throw new CallError("Invalid terminal id", "EINVAL");
 				if (op === "pty_close") return terminals.close(args.id as string).then(() => ({ closed: true }));
 				if (op === "pty_read") return terminals.read(args.id as string, args.offset as number);
 				if (![args.cols, args.rows].every((n) => Number.isInteger(n) && (n as number) >= 2 && (n as number) <= 500)) throw new CallError("Invalid terminal size", "EINVAL");
-				if (op === "pty_open") return terminals.open(args.cols as number, args.rows as number);
+				if (op === "pty_open") return terminals.open(args.cols as number, args.rows as number, args.session as string | undefined);
 				if (typeof args.data !== "string" || Buffer.byteLength(args.data) > 16_384 || !Number.isSafeInteger(args.sequence) || (args.sequence as number) < 1) throw new CallError("Invalid terminal input", "EINVAL");
 				await terminals.input(args.id as string, args.sequence as number, args.data, args.cols as number, args.rows as number);
 				return { sent: true };
@@ -1224,6 +1232,9 @@ class Output {
 		return this.dropped ? `${head}\n[… output cut …]\n${tail.toString("utf8")}` : head + tail.toString("utf8");
 	}
 }
+
+/** What a terminal session of a PimOS computer is called (tmux reads `.` and `:` in a name as separators). */
+const TERMINAL_SESSION = /^[A-Za-z0-9_-]{1,32}$/;
 
 /** One command a thread ran, as its terminal shows it. */
 export type TerminalCommand = { id: number; command: string; cwd: string; startedAt: number; endedAt: number | null; exitCode: number | null; signal: string | null; timedOut: boolean; output: string };
@@ -1718,6 +1729,7 @@ export function chromiumLaunchOptions(
 	headful: boolean,
 	pipe = process.env.PIM_BROWSER_TRANSPORT === "pipe",
 	proxy = process.env.PIM_BROWSER_PROXY_SERVER,
+	loopback = process.env.PIM_BROWSER_LOOPBACK === "direct",
 ): string[] {
 	return [
 		pipe ? "--remote-debugging-pipe" : "--remote-debugging-port=0",
@@ -1731,7 +1743,7 @@ export function chromiumLaunchOptions(
 		"--window-size=1280,800",
 		...(headful ? [] : ["--headless=new"]),
 		...(process.getuid?.() === 0 ? ["--no-sandbox"] : []),
-		...(proxy ? ["--proxy-server=" + proxy, "--proxy-bypass-list=<-loopback>", "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] : []),
+		...(proxy ? ["--proxy-server=" + proxy, ...(loopback ? [] : ["--proxy-bypass-list=<-loopback>"]), "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] : []),
 	];
 }
 
@@ -2081,9 +2093,12 @@ export class DisplayClient {
 	readonly #makeDriver: (base: string, tokenFile: string) => DriverHost;
 	readonly #screens = new Map<string, ScreenHost>();
 	readonly #makeScreen: (base: string, tokenFile: string) => ScreenHost;
+	/** Whether a display with a Wayland environment is streamed by wayland-media.ts (not where a test gives its own screens). */
+	readonly #streamsWayland: boolean;
 
 	constructor(options: { url?: string; token?: string; tokenFile?: string; driver?: (base: string, tokenFile: string) => DriverHost; screen?: (base: string, tokenFile: string) => ScreenHost } = {}) {
 		this.#makeScreen = options.screen ?? spacesdScreen;
+		this.#streamsWayland = options.screen === undefined;
 		this.#url = options.url ?? "http://127.0.0.1:9900";
 		// The token is made by the displayd installer, which may still be running when pim-computer starts: look for it on each request, in the system place and then the user's own.
 		this.#token = async () => {
@@ -2158,8 +2173,10 @@ export class DisplayClient {
 		if (lease.state === "queued") throw new CallError(`The display of thread ${thread} is still queued.`, "ENODISPLAY");
 		if ((lease.state !== "active" && lease.state !== "idle") || !lease.driver) throw new CallError(`The display of thread ${thread} is ${lease.state}, not ready to show yet.`, "ENODISPLAY");
 		const key = `${lease.driver.base} ${lease.driver.tokenFile}`;
+		// A Wayland display (displayd's DISPLAYD_BACKEND=wayland) has no cua-spacesd: it is streamed here, by a module that ships beside this program in the computer image.
+		const wayland = this.#streamsWayland && lease.env?.WAYLAND_DISPLAY ? (await import("./wayland-media.ts")).waylandScreen : undefined;
 		let screen = this.#screens.get(key);
-		if (!screen) this.#screens.set(key, (screen = this.#makeScreen(lease.driver.base, lease.driver.tokenFile)));
+		if (!screen) this.#screens.set(key, (screen = wayland ? wayland(lease.env!) : this.#makeScreen(lease.driver.base, lease.driver.tokenFile)));
 		return screen;
 	}
 
@@ -2229,6 +2246,37 @@ export class DisplayClient {
 		const sent = INPUT_TOOLS.has(tool) && args.delivery_mode === undefined ? { ...args, delivery_mode: "foreground" } : args;
 		return driver.call(tool, sent);
 	}
+}
+
+/** The thread displayd holds the primary desktop of a PimOS computer under: the one the Computer dialog opens without choosing a display. */
+export const PRIMARY_DISPLAY = "primary";
+
+/**
+ * The desktop of a computer with no cua-spacesd, as the person's primary desktop and the agents' own desktop tools: a display of displayd's under the thread `primary`, leased when it is
+ * first opened or driven and kept alive while it is streamed. A person taking it over does not stop them watching it.
+ */
+export function primaryDesktop(displays: DisplayClient, thread = PRIMARY_DISPLAY): { screen: ScreenHost; driver: DriverHost } {
+	const lease = async () => {
+		const acquired = await displays.acquire(thread);
+		if ("error" in acquired && !acquired.error.startsWith("display_user_controlled")) throw new CallError(acquired.error, "ENODISPLAY");
+		return displays.screenOf(thread);
+	};
+	return {
+		screen: {
+			async open(onMessage, onClose) {
+				const source = await lease();
+				let keep: ReturnType<typeof setInterval> | undefined;
+				const channel = await source.open(onMessage, () => {
+					clearInterval(keep);
+					onClose();
+				});
+				keep = setInterval(() => void displays.touchViewer(thread).catch(() => undefined), VIEWER_TOUCH_MS);
+				return { send: (data) => channel.send(data), close: () => (clearInterval(keep), channel.close()) };
+			},
+			clipboard: async () => (await lease()).clipboard(),
+		},
+		driver: { call: (tool, args) => displays.call(thread, tool, args) },
+	};
 }
 
 /** A DevTools connection as `AgentBrowsers` uses it: text in and out, as over a WebSocket. */
@@ -3409,7 +3457,7 @@ export async function startEmbeddedDisplayd(options: { env?: NodeJS.ProcessEnv; 
 	try {
 		const main = env.PIM_DISPLAYD_MAIN ?? "/app/displayd/src/main.js";
 		await fs.access(main);
-		for (const program of ["Xvnc", "openbox", "dbus-daemon", "xauth"]) {
+		for (const program of env.DISPLAYD_BACKEND === "wayland" ? ["sway", "dbus-daemon", "python3"] : ["Xvnc", "openbox", "dbus-daemon", "xauth"]) {
 			const found = await Promise.all((env.PATH ?? "/usr/local/bin:/usr/bin:/bin").split(":").map((dir) => fs.access(path.join(dir, program)).then(() => true, () => false)));
 			if (!found.some(Boolean)) {
 				say(`displayd: ${program} is missing in this image, so there are no displays of their own.`);
@@ -3567,6 +3615,22 @@ export async function loadTriggers(options: TriggersHostOptions & { readonly url
 	}
 }
 
+/**
+ * PimOS hooks (docs/pimos-hooks.md): where a terminal on this computer reaches the person's chats, over this connection. It starts when `PIM_OS_SOCK` names the socket
+ * and `pimos-hooks.ts` is beside this file (as in the computer's image and in Pim's own source); otherwise nothing of it runs.
+ */
+async function startPimOs(env: Record<string, string | undefined>, root: string, log: (line: string) => void) {
+	if (!env.PIM_OS_SOCK) return null;
+	try {
+		const { createPimOsRelay, startPimOsHooks } = await import("./pimos-hooks.ts");
+		const relay = createPimOsRelay();
+		return { relay, hooks: await startPimOsHooks({ socketPath: env.PIM_OS_SOCK, workspace: root, relay, log }) };
+	} catch (error) {
+		log(`PimOS hooks couldn't start here (${(error as Error).message}).`);
+		return null;
+	}
+}
+
 async function main(): Promise<void> {
 	const { parseArgs } = await import("node:util");
 	const os = await import("node:os");
@@ -3615,15 +3679,22 @@ async function main(): Promise<void> {
 		console.log(USAGE);
 		process.exit(values.help ? 0 : 1);
 	}
-	if (env.PIM_COMPUTER_BACKEND && !["host", "unkernel"].includes(env.PIM_COMPUTER_BACKEND)) throw new Error("PIM_COMPUTER_BACKEND must be host or unkernel");
-	const folder = path.resolve(values.root ?? (env.PIM_COMPUTER_BACKEND === "unkernel" ? env.PIM_WORKSPACE : undefined) ?? env.PIM_COMPUTER_ROOT ?? path.join(os.homedir(), "pim"));
+	if (env.PIM_COMPUTER_BACKEND && !["host", "unkernel", "pimos"].includes(env.PIM_COMPUTER_BACKEND)) throw new Error("PIM_COMPUTER_BACKEND must be host, unkernel or pimos");
+	const backend = env.PIM_COMPUTER_BACKEND === "unkernel" || env.PIM_COMPUTER_BACKEND === "pimos" ? env.PIM_COMPUTER_BACKEND : undefined;
+	const folder = path.resolve(values.root ?? (backend ? env.PIM_WORKSPACE : undefined) ?? env.PIM_COMPUTER_ROOT ?? path.join(os.homedir(), "pim"));
 	await fs.mkdir(folder, { recursive: true });
 	const root = await fs.realpath(folder);
 	const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
-	const managed = env.PIM_COMPUTER_BACKEND === "unkernel" ? await (await import("./managed-computer.ts")).managedComputer(root, env, log) : undefined;
+	const managedModule = backend ? await import("./managed-computer.ts") : undefined;
+	const managed = backend === "unkernel" ? await managedModule!.managedComputer(root, env, log) : undefined;
+	const pimos = backend === "pimos" ? await managedModule!.pimosComputer(root, env, log) : undefined;
+	// Either kind of managed computer owns its browser storage and runs no desktop, triggers or computer-wide displays.
+	const owned = managed ?? pimos;
+	// A PimOS computer's apps and commands run natively beside this process, so it keeps its token to itself.
+	if (pimos) { delete process.env.PIM_COMPUTER_TOKEN; delete process.env.PIM_COMPUTER_TOKEN_FILE; }
 	const browserRoot = env.PIM_BROWSER_DATA_DIR ?? path.join(os.homedir(), ".pim-computer");
 	const chrome = values.chrome ?? env.PIM_CHROME ?? (await findChrome());
-	const headful = !managed && (values.headful === true || env.PIM_BROWSER_HEADFUL === "1");
+	const headful = !owned && (values.headful === true || env.PIM_BROWSER_HEADFUL === "1");
 	const browser = chrome ? localBrowser(chrome, path.join(browserRoot, "browser"), headful, log) : undefined;
 	if (!chrome) log("No Chrome or Chromium found, so your agents have no browser here. Install one, or name it with --chrome.");
 	// The desktop streams where cua-spacesd runs, as it does on the computers a Pim's host keeps: its token is the sign.
@@ -3631,7 +3702,7 @@ async function main(): Promise<void> {
 	// own and a copy for the desktop's user at /run/cua-env/env-token, which appears a moment after cua-spacesd starts.
 	const readable = (file: string) => fs.access(file, fs.constants.R_OK).then(() => true, () => false);
 	const tokenFiles = env.PIM_SPACESD_TOKEN_FILE ? [env.PIM_SPACESD_TOKEN_FILE] : ["/run/cua-env/env-token", "/run/cua/env-token"];
-	const cuaImage = !managed && await readable("/usr/local/bin/cua-spacesd");
+	const cuaImage = !owned && await readable("/usr/local/bin/cua-spacesd");
 	let spacesdTokenFile: string | undefined;
 	for (let waited = 0; ; waited += 1_000) {
 		for (const file of tokenFiles) if (!spacesdTokenFile && (await readable(file))) spacesdTokenFile = file;
@@ -3640,17 +3711,18 @@ async function main(): Promise<void> {
 	}
 	if (cuaImage && !spacesdTokenFile) log(`cua-spacesd is here, but none of ${tokenFiles.join(", ")} is readable: the desktop won't stream, and the agents can't use its apps.`);
 	const spacesd = values.spacesd ?? env.PIM_SPACESD_URL ?? "http://127.0.0.1:3211";
-	const screen = !managed && spacesdTokenFile ? spacesdScreen(spacesd, spacesdTokenFile) : undefined;
-	const driver = !managed && spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
+	const screen = !owned && spacesdTokenFile ? spacesdScreen(spacesd, spacesdTokenFile) : undefined;
+	const driver = !owned && spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
 	// Triggers' observers, like apps, outlast a dropped connection until the space's lease ends, and end with this process.
-	const triggers = managed ? null : await loadTriggers({ url, token: token!, stateDir: path.join(os.homedir(), ".pim-computer"), root, log });
+	const triggers = owned ? null : await loadTriggers({ url, token: token!, stateDir: path.join(os.homedir(), ".pim-computer"), root, log });
+	const pimosHooks = await startPimOs(env, root, log);
 	// Apps keep running when the connection to the space drops; they end with this process.
 	const apps = new Apps();
 	process.on("exit", () => apps.killAll());
 	if (triggers) process.on("exit", () => triggers.killOwned());
 	// Set once the agents' browser exists: saves their sign-ins and quits it before the program exits.
 	let endBrowsers: () => Promise<unknown> = async () => {};
-	const stop = () => Promise.allSettled([apps.stopAll(), endBrowsers(), ...(triggers ? [triggers.close()] : [])]).then(() => managed?.close()).finally(() => process.exit(0));
+	const stop = () => Promise.allSettled([apps.stopAll(), endBrowsers(), ...(triggers ? [triggers.close()] : []), ...(pimosHooks ? [pimosHooks.hooks.close()] : [])]).then(() => owned?.close()).finally(() => process.exit(0));
 	for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => void stop());
 	const displays = new DisplayClient({
 		url: env.DISPLAYD_URL ?? "http://127.0.0.1:9900",
@@ -3673,27 +3745,32 @@ async function main(): Promise<void> {
 					log,
 				})
 			: undefined;
-	if (agentBrowsers) endBrowsers = async () => { await agentBrowsers.endAll(); if (managed) await browser?.stop(); };
+	if (agentBrowsers) endBrowsers = async () => { await agentBrowsers.endAll(); if (owned) await browser?.stop(); };
+	// An update of pim-computer is how an older computer gets displayd, which runs on in the background and never stops this.
+	// A PimOS computer runs it itself where it is asked to (`PIM_DISPLAYD_EMBEDDED=1`), and then its primary desktop is a display of its own, not cua-spacesd's.
+	const embedded = managed ? null : await startEmbeddedDisplayd({ say: log });
+	if (embedded) process.on("exit", () => embedded.stop());
+	else if (!owned) void ensureDisplayd(url, log);
+	const desktop = pimos && embedded ? primaryDesktop(displays) : undefined;
 	const machine: Machine = {
 		root,
-		exec: managed ? (args, cwd) => managed.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root),
+		exec: owned ? (args, cwd) => owned.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root),
 		...(managed ? {
 			backend: "unkernel" as const,
 			guestTerminals: managed.terminals,
 			workspaceChanged: () => managed.runtime.markWorkspaceDirty(),
 			hostCommands: { list: () => managed.runtime.listHostCommands(), add: (request: Record<string, unknown>) => managed.runtime.addHostCommand(request as never), remove: (name: string) => managed.runtime.removeHostCommand(name) },
 		} : {}),
+		...(pimos ? { backend: "pimos" as const, guestTerminals: pimos.terminals } : {}),
 		...(browser ? { browser } : {}),
 		...(agentBrowsers ? { agentBrowsers } : {}),
 		...(screen ? { screen } : {}),
 		...(driver ? { driver } : {}),
-		...(!managed ? { displays, apps } : {}),
+		...(!managed ? { apps } : {}),
+		...(!owned || desktop ? { displays } : {}),
+		...(desktop ?? {}),
 		terminals: new Terminals(),
 	};
-	// An update of pim-computer is how an older computer gets displayd, which runs on in the background and never stops this.
-	const embedded = managed ? null : await startEmbeddedDisplayd({ say: log });
-	if (embedded) process.on("exit", () => embedded.stop());
-	else if (!managed) void ensureDisplayd(url, log);
 	const hello = {
 		type: "hello",
 		version: PROTOCOL_VERSION,
@@ -3706,8 +3783,8 @@ async function main(): Promise<void> {
 		root: machine.root,
 		shell: managed ? "/bin/sh (unkernel)" : env.SHELL || "/bin/bash",
 		browser: chrome ?? null,
-		screen: screen !== undefined,
-		desktop: driver !== undefined,
+		screen: machine.screen !== undefined,
+		desktop: machine.driver !== undefined,
 	};
 	const logRun = (message: string) => {
 		if (message.startsWith('{"type":"call"') && message.includes('"op":"exec"')) {
@@ -3731,10 +3808,12 @@ async function main(): Promise<void> {
 			// The space answers "ping" without waking; it keeps the connection through proxies and NATs.
 			ping = setInterval(() => socket.send("ping"), 30_000);
 			triggers?.attach(socket);
+			pimosHooks?.relay.attach((message) => socket.readyState === WebSocket.OPEN && socket.send(message));
 		});
 		socket.addEventListener("message", (event) => {
 			if (typeof event.data !== "string" || event.data === "pong") return;
 			if (triggers?.receive(socket, event.data)) return;
+			if (pimosHooks?.relay.receive(event.data)) return;
 			logRun(event.data);
 			link.receive(event.data);
 		});
@@ -3742,6 +3821,7 @@ async function main(): Promise<void> {
 			clearInterval(ping);
 			link.close();
 			triggers?.detach(socket);
+			pimosHooks?.relay.detach();
 			if (event.code === REPLACED) {
 				log("Another computer connected with this token, so this one stops.");
 				if (!triggers) process.exit(1);

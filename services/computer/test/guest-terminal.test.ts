@@ -136,3 +136,50 @@ it("loads in the managed computer's native Node TypeScript runtime without a tra
 	const result = execFileSync(process.execPath, ["--input-type=module", "-e", `import { GuestTerminals } from ${JSON.stringify(module)}; const terminals = new GuestTerminals(async () => { throw new Error('unused'); }); await terminals.closeAll(); console.log('loaded');`], { encoding: "utf8" });
 	expect(result.trim()).toBe("loaded");
 });
+
+function persistentFixture() {
+	const views: { session: string | undefined; pty: GuestPty }[] = [];
+	const kept = new Set<string>();
+	const spawn = vi.fn(async (_cols: number, _rows: number, session?: string) => {
+		const f = fixture(); views.push({ session, pty: f.pty }); kept.add(session ?? "main");
+		return f.pty;
+	});
+	const persistence = { list: vi.fn(async () => [...kept]), kill: vi.fn(async (session: string) => kept.delete(session)) };
+	const terminals = new GuestTerminals(spawn, persistence); cleanup.push(terminals);
+	return { terminals, spawn, persistence, views, kept };
+}
+it("opens named sessions, detaches a closed view without ending its session, and reattaches", async () => {
+	const f = persistentFixture();
+	const first = await f.terminals.open(80, 24, "main");
+	await f.terminals.open(80, 24, "build");
+	expect(f.spawn.mock.calls.map((call) => call[2])).toEqual(["main", "build"]);
+	expect(await f.terminals.sessions()).toEqual({ persistent: true, sessions: ["main", "build"] });
+	await f.terminals.close(first.id);
+	expect(f.views[0]!.pty.close).toHaveBeenCalledOnce();
+	expect(f.persistence.kill).not.toHaveBeenCalled();
+	expect((await f.terminals.sessions()).sessions).toEqual(["main", "build"]);
+	const again = await f.terminals.open(100, 30, "main");
+	expect(f.spawn).toHaveBeenLastCalledWith(100, 30, "main");
+	await expect(f.terminals.read(first.id, 0)).rejects.toThrow("expired");
+	await expect(f.terminals.read(again.id, 0).then(() => "readable")).resolves.toBe("readable");
+});
+it("ends a session only when asked to, and allows eight views at once", async () => {
+	const f = persistentFixture();
+	expect(await f.terminals.kill("build")).toEqual({ killed: false });
+	for (let i = 0; i < 8; i++) await f.terminals.open(80, 24, `s${i}`);
+	await expect(f.terminals.open(80, 24, "s9")).rejects.toThrow("Close an existing terminal");
+	expect(await f.terminals.kill("s3")).toEqual({ killed: true });
+	expect(f.persistence.kill).toHaveBeenCalledWith("s3");
+	expect((await f.terminals.sessions()).sessions).not.toContain("s3");
+});
+it("keeps an unkernel computer's terminals non-persistent and its session calls honest", async () => {
+	const f = fixture();
+	expect(await f.terminals.sessions()).toEqual({ persistent: false, sessions: [] });
+	await expect(f.terminals.open(80, 24, "main")).rejects.toThrow("not persistent");
+	await expect(f.terminals.kill("main")).rejects.toThrow("not persistent");
+	const machine = { backend: "unkernel" as const, root: "/unused", exec: vi.fn(), guestTerminals: f.terminals };
+	expect(await handle(machine, "pty_sessions", {})).toEqual({ persistent: false, sessions: [] });
+	expect(f.spawn).not.toHaveBeenCalled();
+	await handle(machine, "pty_open", { cols: 80, rows: 24 });
+	expect(f.spawn).toHaveBeenCalledExactlyOnceWith(80, 24);
+});

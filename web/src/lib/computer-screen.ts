@@ -1,8 +1,10 @@
 /**
  * Your computer's desktop, live: a client of Cua's media plane (rcdp wire
  * v2, `libs/cua/proto/MEDIA.md` in github.com/trycua/cua), which the space
- * passes through from cua-spacesd on the computer unread. The server speaks
- * first: `hello`, then `session_opened`. Then H.264 of the whole display
+ * passes through from cua-spacesd on the computer unread, or from a Wayland
+ * display's own stream (`services/computer/wayland-media.ts`), which speaks
+ * it too and also takes `resize` (its `hello` says `resize.v1`). The server
+ * speaks first: `hello`, then `session_opened`. Then H.264 of the whole display
  * comes as binary packets, which WebCodecs decodes onto a canvas, and what
  * the person does on the canvas goes back as `interactive_input` batches.
  * Each frame decoded is acknowledged (`frame_ack`), which paces the stream to
@@ -84,6 +86,8 @@ export type InputEvent =
   | {
       kind: "key";
       key: string;
+      /** The physical key (`KeyboardEvent.code`, such as `KeyC` or `Digit1`), so a shortcut is the same key whatever layout this keyboard has. */
+      code?: string;
       state: "down" | "up";
       modifiers: Modifier[];
       repeat: boolean;
@@ -111,6 +115,7 @@ type Modifier = "shift" | "control" | "option" | "command";
 
 type Keys = {
   key: string;
+  code?: string;
   repeat?: boolean;
   shiftKey: boolean;
   ctrlKey: boolean;
@@ -127,23 +132,59 @@ export function modifiers(event: Omit<Keys, "key">): Modifier[] {
   return held;
 }
 
+/** The shortcuts a Mac's ⌘ makes that are Ctrl's on a Linux desktop: copy, paste, cut, undo, select all, find, location, new tab, close, reload, save, print, search. */
+const CMD_SHORTCUTS = new Set([
+  "c",
+  "v",
+  "x",
+  "z",
+  "a",
+  "f",
+  "l",
+  "t",
+  "w",
+  "r",
+  "s",
+  "p",
+  "k",
+]);
+
+/** Whether a key is one of `CMD_SHORTCUTS`: by its physical key where it is known (`KeyC`), so another layout's ⌘+C is still copy. */
+function isCmdShortcut(event: Pick<Keys, "key" | "code">): boolean {
+  const letter = /^Key([A-Z])$/.exec(event.code ?? "")?.[1] ?? event.key;
+  return CMD_SHORTCUTS.has(letter.toLowerCase());
+}
+
 /**
  * A key, as the desktop takes it: a character typed without a shortcut
  * modifier is text, committed once as the key goes down; anything else,
  * such as Enter, an arrow or Ctrl+C, is the key itself going down and up,
- * by its name in lowercase.
+ * by its name in lowercase and its physical `code`.
+ *
+ * `macCmdToCtrl` makes the shortcuts a Mac makes with ⌘ (`CMD_SHORTCUTS`)
+ * Ctrl's, which are the ones a Linux desktop's apps know; a Ctrl pressed
+ * on its own, such as Ctrl+C or Ctrl+D in a terminal, stays Ctrl's.
  */
-export function keyEvent(event: Keys, state: "down" | "up"): InputEvent | null {
+export function keyEvent(
+  event: Keys,
+  state: "down" | "up",
+  macCmdToCtrl = false,
+): InputEvent | null {
   if (event.key === "Unidentified" || event.key === "Process") return null;
   const shortcut = event.ctrlKey || event.metaKey || event.altKey;
   if (event.key.length === 1 && !shortcut) {
     return state === "down" ? { kind: "text_commit", text: event.key } : null;
   }
+  const swap =
+    macCmdToCtrl && event.metaKey && !event.ctrlKey && isCmdShortcut(event);
   return {
     kind: "key",
     key: event.key === " " ? "space" : event.key.toLowerCase(),
+    ...(event.code ? { code: event.code } : {}),
     state,
-    modifiers: modifiers(event),
+    modifiers: modifiers(
+      swap ? { ...event, metaKey: false, ctrlKey: true } : event,
+    ),
     repeat: state === "down" && event.repeat === true,
   };
 }
@@ -193,6 +234,38 @@ const SILENT_MS = 3_000;
  */
 const BEHIND_MS = 1_000;
 const STALLED_MS = 500;
+
+/**
+ * The keys the browser would keep for itself (tabs, windows, the address bar, reload, Alt+Tab) that Keyboard Lock hands to the desktop while it has
+ * the keys; where the browser has no Keyboard Lock, they are the browser's.
+ */
+export const LOCKED_KEYS = [
+  "Escape",
+  "Tab",
+  "AltLeft",
+  "AltRight",
+  "MetaLeft",
+  "MetaRight",
+  "ControlLeft",
+  "ControlRight",
+  "KeyW",
+  "KeyT",
+  "KeyN",
+  "KeyL",
+  "KeyR",
+  "KeyQ",
+  "F5",
+  "F11",
+  "F12",
+];
+
+/** The least time between two requests for another size of the desktop, as its container is dragged to one. */
+const RESIZE_MS = 300;
+
+/** The parts of the browser's Keyboard Lock API that this uses; not every browser has it. */
+type KeyboardLock = { lock?(keys?: string[]): Promise<void>; unlock?(): void };
+const keyboardLock = (): KeyboardLock | undefined =>
+  (navigator as Navigator & { keyboard?: KeyboardLock }).keyboard;
 
 /** How often the app times its round trips to the computer. */
 const PING_MS = 2_000;
@@ -271,6 +344,18 @@ export class ComputerScreen {
   readonly #listeners: [string, EventListener][] = [];
   /** Keys pressed on the desktop and not yet let go, which go up when it loses the keyboard. */
   readonly #held = new Map<string, Extract<InputEvent, { kind: "key" }>>();
+  /** Whether a Mac's ⌘ shortcuts are Ctrl's on the desktop (`keyEvent`). */
+  #cmdToCtrl = false;
+  /** Whether the person asked for the browser's own shortcuts to go to the desktop, and whether Keyboard Lock is on for them now. */
+  #capture = false;
+  #locked = false;
+  /** Whether the stream takes `resize` (it says so in its `hello`), the size last asked for and last sent, and when. */
+  #resizable = false;
+  #wanted: { width: number; height: number } | null = null;
+  #sentSize: { width: number; height: number } | null = null;
+  #resizedAt = Number.NEGATIVE_INFINITY;
+  #resizeTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #onFullscreen = () => this.#syncKeyboardLock();
 
   constructor(canvas: HTMLCanvasElement, display: string | null = null) {
     this.canvas = canvas;
@@ -293,6 +378,7 @@ export class ComputerScreen {
       });
     });
     this.#listen();
+    document.addEventListener("fullscreenchange", this.#onFullscreen);
   }
 
   get state(): ScreenState {
@@ -319,6 +405,75 @@ export class ComputerScreen {
   setInput(on: boolean): void {
     if (!on) this.releaseKeys();
     this.#input = on;
+    this.#syncKeyboardLock();
+  }
+
+  /** Makes a Mac's ⌘ shortcuts (copy, paste, find, new tab...) Ctrl's on the desktop; a Ctrl pressed itself stays Ctrl's. */
+  setMacCmdToCtrl(on: boolean): void {
+    this.#cmdToCtrl = on;
+  }
+
+  /**
+   * Keeps the browser's own shortcuts (Ctrl/⌘+W and T, Alt+Tab, Ctrl+L, Escape) for the desktop while it has the keyboard, with Keyboard Lock: when
+   * the person asks for it, and always in full screen. It is let go when the desktop loses the keyboard, when this stops, and where the browser has
+   * no Keyboard Lock there is nothing to do.
+   */
+  setKeyboardCapture(on: boolean): void {
+    this.#capture = on;
+    this.#syncKeyboardLock();
+  }
+
+  #syncKeyboardLock(): void {
+    const fullscreen =
+      document.fullscreenElement?.contains(this.canvas) === true;
+    const want =
+      this.#input &&
+      (this.#capture || fullscreen) &&
+      document.activeElement === this.canvas;
+    if (want === this.#locked) return;
+    this.#locked = want;
+    const keyboard = keyboardLock();
+    if (want) void keyboard?.lock?.(LOCKED_KEYS)?.catch(() => {});
+    else keyboard?.unlock?.();
+  }
+
+  /**
+   * Asks for the desktop to be this size, in pixels, which a stream that can (its `hello` says `resize.v1`) does by making its display that size; at
+   * most one request in `RESIZE_MS`, the last of those made in it, so dragging the container's edge is not a request for every pixel.
+   */
+  sendResize(width: number, height: number): void {
+    if (!(width > 0 && height > 0)) return;
+    this.#wanted = { width: Math.round(width), height: Math.round(height) };
+    this.#flushResize();
+  }
+
+  #flushResize(): void {
+    const wanted = this.#wanted;
+    if (
+      !wanted ||
+      !this.#resizable ||
+      this.#socket.readyState !== WebSocket.OPEN
+    )
+      return;
+    if (
+      this.#sentSize?.width === wanted.width &&
+      this.#sentSize.height === wanted.height
+    )
+      return;
+    const wait = RESIZE_MS - (performance.now() - this.#resizedAt);
+    if (wait > 0) {
+      this.#resizeTimer ??= setTimeout(() => {
+        this.#resizeTimer = undefined;
+        this.#flushResize();
+      }, wait);
+      return;
+    }
+    this.#resizedAt = performance.now();
+    this.#sentSize = wanted;
+    this.#control("resize", {
+      width_px: wanted.width,
+      height_px: wanted.height,
+    });
   }
 
   /** Lets go of the keys still held on the desktop, as when it loses the keyboard before they're released. */
@@ -335,6 +490,11 @@ export class ComputerScreen {
     cancelAnimationFrame(this.#flush);
     clearInterval(this.#watch);
     clearInterval(this.#ping);
+    clearTimeout(this.#resizeTimer);
+    document.removeEventListener("fullscreenchange", this.#onFullscreen);
+    this.#capture = false;
+    this.#input = false;
+    this.#syncKeyboardLock();
     this.#socket.close(1000);
     if (this.#decoder?.state !== "closed") this.#decoder?.close();
   }
@@ -373,9 +533,13 @@ export class ComputerScreen {
       else if (payload.error)
         console.warn("Copying from the computer:", payload.error);
     } else if (message.type === "hello") {
-      this.#acks =
-        Array.isArray(payload.capabilities) &&
-        payload.capabilities.includes("frame_ack.v1");
+      const capabilities = Array.isArray(payload.capabilities)
+        ? payload.capabilities
+        : [];
+      this.#acks = capabilities.includes("frame_ack.v1");
+      this.#resizable = capabilities.includes("resize.v1");
+      this.#sentSize = null;
+      this.#flushResize();
     } else if (message.type === "session_opened") {
       this.#session = String(payload.session_id);
       const geometry = payload.geometry as
@@ -607,7 +771,7 @@ export class ComputerScreen {
           ["c", "x"].includes(event.key.toLowerCase())
         )
           setTimeout(() => this.#control("pim_clipboard", {}), 250);
-        const input = keyEvent(event, state);
+        const input = keyEvent(event, state, this.#cmdToCtrl);
         if (!input) return;
         // The computer's keys aren't the app's shortcuts too.
         event.preventDefault();
@@ -619,7 +783,11 @@ export class ComputerScreen {
         this.#send(input);
       });
     }
-    this.#on("blur", () => this.releaseKeys());
+    this.#on("blur", () => {
+      this.releaseKeys();
+      this.#syncKeyboardLock();
+    });
+    this.#on("focus", () => this.#syncKeyboardLock());
     this.#on("paste", (event) => {
       const text = event.clipboardData?.getData("text");
       event.preventDefault();

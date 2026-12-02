@@ -1747,6 +1747,8 @@ export type ServerMessage =
     }
   | { type: "file_resync" }
   | { type: "canvas_open"; session: string; path: string; line?: number }
+  /** A terminal or desktop of PimOS asks to show something (`pim open`); `target` is checked by `parsePimOsOpen`. */
+  | { type: "pimos_open"; chatId?: string; target: unknown }
   | {
       type: "canvas_query";
       session: string;
@@ -2113,11 +2115,23 @@ export const pim = {
     }),
   browser: (sessionId: string) =>
     call<BrowserStatus>(`/browser?session=${encodeURIComponent(sessionId)}`),
-  openComputerTerminal: (cols: number, rows: number) =>
+  /** The terminal sessions a computer keeps beyond a view of them (`persistent`); a computer without them has none and hangs up a shell when its view closes. */
+  computerTerminalSessions: () =>
+    call<{ persistent: boolean; sessions: string[] }>(
+      "/computer/terminal/sessions",
+    ),
+  /** A view of the named session, which a computer that keeps sessions makes if it is missing; without a name, a new shell. */
+  openComputerTerminal: (cols: number, rows: number, session?: string) =>
     call<{ id: string }>("/computer/terminal", {
       method: "POST",
-      body: JSON.stringify({ cols, rows }),
+      body: JSON.stringify({ cols, rows, ...(session ? { session } : {}) }),
     }),
+  /** Ends a session and what runs in it. */
+  killComputerTerminalSession: (session: string) =>
+    call<{ killed: boolean }>(
+      `/computer/terminal/sessions?session=${encodeURIComponent(session)}`,
+      { method: "DELETE" },
+    ),
   readComputerTerminal: (id: string, offset: number, signal: AbortSignal) =>
     call<{ data: string; offset: number; ended: boolean }>(
       `/computer/terminal?id=${encodeURIComponent(id)}&offset=${offset}`,

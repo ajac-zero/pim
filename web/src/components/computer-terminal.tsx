@@ -1,15 +1,45 @@
 import { useEffect, useRef, useState } from "react";
+import { Plus, X } from "~/components/icons";
 import { Button } from "~/components/ui/button";
 import { pim } from "~/lib/pim-api";
+import { parseTerminalSearch, tmuxAttachCommand } from "~/lib/pimos-links";
+import { cn } from "~/lib/utils";
 import "@xterm/xterm/css/xterm.css";
 
-/** A real guest PTY. Closing this view hangs up the shell; temporary read failures resume at the acknowledged byte offset. */
+/** The session a terminal opens, which cannot be left out of the switcher. */
+const MAIN = "main";
+
+/** What a session of a computer that keeps them may be called (the computer's own rule, services/computer/pimos-runtime.ts). */
+const OPENABLE_SESSION = /^[A-Za-z0-9_-]{1,32}$/;
+
+/** The terminal a link asks for (`?dialog=computer&terminal=1&session=<name>[&pane=%3]`), read once when the terminal is first shown. */
+function linkedTerminal() {
+  const { session, pane } = parseTerminalSearch(
+    Object.fromEntries(new URLSearchParams(location.search)),
+  );
+  return { session, pane };
+}
+
+/**
+ * A real PTY on the managed computer. Where the computer keeps sessions (PimOS, in tmux) a switcher chooses among them and
+ * closing this view only detaches, so what runs in a session goes on; elsewhere closing it hangs up the shell.
+ * Temporary read failures resume at the acknowledged byte offset.
+ */
 export function ComputerTerminal() {
   const container = useRef<HTMLDivElement>(null);
   const [generation, setGeneration] = useState(0);
+  const [persistent, setPersistent] = useState(false);
+  const [sessions, setSessions] = useState<string[]>([MAIN]);
+  // A linked session is opened by name; the link is used up when its session has been shown, so choosing another tab is not undone.
+  const link = useRef(linkedTerminal());
+  const [session, setSession] = useState(
+    link.current.session && OPENABLE_SESSION.test(link.current.session)
+      ? link.current.session
+      : MAIN,
+  );
   const [status, setStatus] = useState("Connecting…");
   const [ended, setEnded] = useState(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: New shell explicitly starts a fresh PTY.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: New shell explicitly starts a fresh PTY, and a session is opened when it is chosen.
   useEffect(() => {
     const abort = new AbortController();
     let id: string | undefined;
@@ -102,10 +132,15 @@ export function ComputerTerminal() {
         input.dispose();
         terminal.dispose();
       };
-      const opened = await pim.openComputerTerminal(
-        terminal.cols,
-        terminal.rows,
-      );
+      // An older or unmanaged computer has no sessions call, or none that are kept: it gets a plain shell, as before.
+      const kept = await pim.computerTerminalSessions().catch(() => null);
+      if (stopped) return;
+      const keeps = kept?.persistent === true;
+      setPersistent(keeps);
+      if (keeps) setSessions(withSession(kept.sessions, session));
+      const opened = keeps
+        ? await pim.openComputerTerminal(terminal.cols, terminal.rows, session)
+        : await pim.openComputerTerminal(terminal.cols, terminal.rows);
       id = opened.id;
       if (stopped) {
         void pim.closeComputerTerminal(id).catch(() => {});
@@ -114,6 +149,17 @@ export function ComputerTerminal() {
       setStatus("Connected · managed computer");
       terminal.focus();
       send("");
+      // A link to a tmux session (`?terminal=1&session=<name>`, `pim open tmux:<name>`) lands in it: opened by name where the computer
+      // keeps sessions, with a pane chosen by tmux's own prefix command, and elsewhere by typing tmux's attach into the shell.
+      const wanted = link.current.session;
+      if (wanted) {
+        const { pane } = link.current;
+        link.current = { session: undefined, pane: undefined };
+        if (keeps && OPENABLE_SESSION.test(wanted)) {
+          if (pane && wanted === session)
+            send(`\u0002:select-pane -t ${pane}\r`);
+        } else send(tmuxAttachCommand(wanted, pane));
+      }
       let offset = 0;
       let failedAt = 0;
       while (!stopped) {
@@ -132,6 +178,13 @@ export function ComputerTerminal() {
           if (read.ended) {
             setEnded(true);
             close();
+            // A shell that exited took its session with it.
+            if (keeps) {
+              void pim
+                .computerTerminalSessions()
+                .then((now) => setSessions(withSession(now.sessions, session)))
+                .catch(() => {});
+            }
             return;
           }
         } catch (error) {
@@ -158,7 +211,28 @@ export function ComputerTerminal() {
       close();
       dispose?.();
     };
-  }, [generation]);
+  }, [generation, session]);
+  const newSession = () => {
+    let n = 2;
+    while (sessions.includes(`shell-${n}`)) n++;
+    setSession(`shell-${n}`);
+  };
+  const kill = async (name: string) => {
+    try {
+      await pim.killComputerTerminalSession(name);
+    } catch (error) {
+      setStatus(
+        error instanceof Error ? error.message : "Could not end the session",
+      );
+      return;
+    }
+    setSessions((now) => now.filter((other) => other !== name));
+    if (name === session) {
+      // The view of it has ended; main is opened again, made if it was the one ended.
+      setSession(MAIN);
+      setGeneration((n) => n + 1);
+    }
+  };
   return (
     <div className="flex h-full w-full min-w-0 flex-col">
       <div className="flex min-h-10 items-center gap-3 px-4 text-muted-foreground text-xs">
@@ -174,8 +248,61 @@ export function ComputerTerminal() {
             New shell
           </Button>
         )}
-        <span className="hidden sm:inline">Closing hangs up the shell</span>
+        <span className="hidden sm:inline">
+          {persistent
+            ? "Sessions stay running in tmux"
+            : "Closing hangs up the shell"}
+        </span>
       </div>
+      {persistent && (
+        <div
+          role="tablist"
+          aria-label="Terminal sessions"
+          className="flex items-center gap-1 overflow-x-auto px-3 pb-1"
+        >
+          {sessions.map((name) => (
+            <div
+              key={name}
+              className={cn(
+                "flex shrink-0 items-center rounded-full text-xs",
+                name === session
+                  ? "bg-secondary text-foreground"
+                  : "text-muted-foreground hover:bg-accent hover:text-accent-foreground",
+              )}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={name === session}
+                className="h-7 rounded-full px-3 outline-none focus-visible:ring-[3px] focus-visible:ring-ring"
+                onClick={() => setSession(name)}
+              >
+                {name}
+              </button>
+              {(name !== MAIN || name === session) && (
+                <button
+                  type="button"
+                  aria-label={`End session ${name}`}
+                  title="End this session and what runs in it"
+                  className="mr-1 grid size-5 place-items-center rounded-full hover:bg-background"
+                  onClick={() => void kill(name)}
+                >
+                  <X className="size-3" />
+                </button>
+              )}
+            </div>
+          ))}
+          <Button
+            variant="ghost"
+            size="xs"
+            aria-label="New session"
+            onClick={newSession}
+          >
+            <Plus />
+            New
+          </Button>
+        </div>
+      )}
       <div
         ref={container}
         role="region"
@@ -184,4 +311,10 @@ export function ComputerTerminal() {
       />
     </div>
   );
+}
+
+/** The sessions as the switcher lists them: `main` first, then the rest, and the chosen one even before the computer has made it. */
+function withSession(sessions: string[], chosen: string) {
+  const all = new Set([MAIN, ...sessions, chosen]);
+  return [MAIN, ...[...all].filter((name) => name !== MAIN)];
 }

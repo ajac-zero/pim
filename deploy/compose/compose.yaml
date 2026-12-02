@@ -5,6 +5,7 @@
 #   docker compose up -d --scale runner=3       # more Runners; partitions are leased between them
 #   docker compose --profile computer up -d     # personal-computer relay and TURN (relay, coturn)
 #   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/operations.md "A computer on the same machine")
+#   docker compose --profile pimos-computer up -d --build pim-computer-pimos  # the PimOS managed computer (docs/operations.md "PimOS, the native managed computer")
 #   docker compose --profile coding up -d       # the OpenShell gateway and the workspace image for coding (docs/operations.md, "Coding sandboxes")
 #   docker compose --profile observability up -d  # Prometheus (with the alert rules) and Grafana (with the Pim dashboard) on 127.0.0.1:3000
 #
@@ -490,6 +491,43 @@ services:
     networks: [computer]
     extra_hosts: ["host.docker.internal:host-gateway", "${PIM_COMPUTER_HOST_ALIAS:-pim.invalid}:host-gateway"]
 
+  # PimOS (deploy/Dockerfile.pimos): the managed computer as a native Linux container, with persistent tmux terminals and apps on 127.0.0.1. Like the trial above, pair a SEPARATE TEST SPACE.
+  # docker compose --profile pimos-computer up -d --build pim-computer-pimos
+  # /workspace is its one data volume (HOME is /workspace/.home in it); the browser's profile is the second. These volumes share no data with the other computers.
+  pim-computer-pimos:
+    build: { context: ../.., dockerfile: deploy/Dockerfile.pimos }
+    image: ${PIM_PIMOS_COMPUTER_IMAGE:-pimos:local}
+    profiles: [pimos-computer]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: node
+    working_dir: /workspace
+    cpus: 2.0
+    mem_limit: 4g
+    pids_limit: 1024
+    # Chromium and the Wayland desktop's clients share memory through /dev/shm.
+    shm_size: 512mb
+    environment:
+      PIM_URL: ${PIM_PIMOS_COMPUTER_URL:-}
+      PIM_COMPUTER_TOKEN: ${PIM_PIMOS_COMPUTER_TOKEN:-}
+      PIM_COMPUTER_BACKEND: pimos
+      # The image sets these too; they are here so the stack says what a PimOS computer is: a Wayland desktop run by displayd inside it, and the hook daemon's socket.
+      PIM_DISPLAYD_EMBEDDED: "1"
+      DISPLAYD_BACKEND: wayland
+      DISPLAYD_DRIVER_BIN: /app/computer/desktop-driver.ts
+      PIM_OS_SOCK: /tmp/pimos-hooks.sock
+      HOME: /workspace/.home
+      XDG_CONFIG_HOME: /workspace/.home/.config
+      XDG_CACHE_HOME: /workspace/.home/.cache
+    volumes:
+      - pim-pimos-workspace:/workspace
+      - pim-pimos-browser:/var/lib/pim-browser
+    networks: [computer]
+    extra_hosts: ["host.docker.internal:host-gateway", "${PIM_COMPUTER_HOST_ALIAS:-pim.invalid}:host-gateway"]
+
   # The coding profile: an OpenShell gateway (https://github.com/ai-openshell/openshell, pinned to 0.1.10 by digest) that gives each coding workspace (and each harness sign-in) one sandbox: a runc container with no
   # capabilities and no network, confined by Landlock and seccomp and reaching only the hosts its egress policy allows, through OpenShell's own supervisor. There is no manager, agent daemon or egress proxy of Pim's.
   # The host needs Docker 28 or newer, Linux 6.2 or newer with Landlock, and a Docker daemon set up to cap every container's disk (docs/operations.md, "Coding sandboxes"): a sandbox whose /workspace is not
@@ -594,6 +632,8 @@ volumes:
   pim-web: {}
   pim-managed-workspace: {}
   pim-managed-browser: {}
+  pim-pimos-workspace: {}
+  pim-pimos-browser: {}
   pim-managed-snapshots: {}
   pim-managed-guest-guard: {}
   pim-managed-tools: {}

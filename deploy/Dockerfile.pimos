@@ -1,0 +1,40 @@
+# PimOS: the managed computer (`PIM_COMPUTER_BACKEND=pimos`, docs/operations.md "PimOS, the native managed computer") as one Linux container for a space.
+# Commands run natively in /workspace as the unprivileged `node` user, Web Terminals are tmux sessions that keep their processes when a view closes, and an
+# app's backend is reached on 127.0.0.1 as on any Linux machine. It is built for the host's own architecture and emulates nothing. It runs displayd inside itself
+# (PIM_DISPLAYD_EMBEDDED=1) with its Wayland backend: the primary desktop the Computer dialog opens, and each agent's own, are headless sway displays (services/displayd/README.md),
+# streamed by pim-computer and driven by its own desktop driver; the agents' browser is one headless Chromium. It carries no Pim server code and no credentials; it dials out
+# to the stack with the `pimc_` token of the space it belongs to.
+#
+# The `pim` command (services/computer/bin/pim-cli.ts) and the shell hook (services/computer/pimos-shell-hook.sh) are installed for every terminal, and PIM_OS_SOCK is where
+# pim-computer's hook daemon listens, so a terminal or the desktop reaches the person's chats as docs/pimos-hooks.md describes.
+#
+# /workspace is the one data volume. The shell's home is /workspace/.home inside it, so dotfiles, tmux's configuration and the tools people install into their home survive a rebuilt container,
+# while the Files view of /workspace stays clean (the home is a dot folder) and a volume of an earlier backend needs no migration.
+#
+#   docker build -f deploy/Dockerfile.pimos -t pimos:local .
+FROM node:26-bookworm-slim
+# deploy/pimos-wayland.packages is the Wayland desktop's; socat is how the shell hook writes to the hook daemon's socket, and xdotool, wmctrl and xclip are what the desktop driver uses for X11 apps under XWayland.
+COPY deploy/pimos-wayland.packages /tmp/pimos-wayland.packages
+RUN apt-get update \
+	&& grep -vE '^\s*(#|$)' /tmp/pimos-wayland.packages \
+		| xargs apt-get install -y --no-install-recommends tmux git ripgrep jq curl ca-certificates fonts-noto-color-emoji chromium procps util-linux socat xdotool wmctrl xclip \
+	&& rm -rf /var/lib/apt/lists/* /tmp/pimos-wayland.packages
+# Chromium's own sandbox needs user namespaces, which the container's dropped capabilities and seccomp profile deny; the container is the boundary here (and is not a sandbox for agent code).
+RUN printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' > /usr/local/bin/pim-chromium && chmod +x /usr/local/bin/pim-chromium
+COPY services/computer /app/computer
+# displayd (services/displayd/README.md): pim-computer starts it itself where PIM_DISPLAYD_EMBEDDED=1, with its token in the home and its displays' files in /tmp (a read-only root has no other place).
+COPY services/displayd/package.json /app/displayd/package.json
+COPY services/displayd/src /app/displayd/src
+# `pim` reaches the person's chats from any terminal; the shell hook (pimos.cmd.done events and $PIM_LAST_EXIT) is loaded by every interactive bash, login or not.
+RUN printf '#!/bin/sh\nexec node /app/computer/bin/pim-cli.ts "$@"\n' > /usr/local/bin/pim && chmod +x /usr/local/bin/pim \
+	&& printf '[ -n "$BASH_VERSION" ] && [ -r /app/computer/pimos-shell-hook.sh ] && . /app/computer/pimos-shell-hook.sh\n' > /etc/profile.d/pimos-shell-hook.sh \
+	&& printf '\n# PimOS: the hook that reports finished commands to the web chats (sourced once, whichever of this file and /etc/profile.d loads it first).\n[ -r /app/computer/pimos-shell-hook.sh ] && . /app/computer/pimos-shell-hook.sh\n' >> /etc/bash.bashrc
+# Named volumes mounted here take this owner on first use, so the unprivileged user can write them.
+RUN mkdir -p /workspace /var/lib/pim-browser && chown node:node /workspace /var/lib/pim-browser
+ENV PIM_COMPUTER_BACKEND=pimos PIM_WORKSPACE=/workspace PIM_BROWSER_DATA_DIR=/var/lib/pim-browser PIM_CHROME=/usr/local/bin/pim-chromium \
+	PIM_DISPLAYD_EMBEDDED=1 DISPLAYD_BACKEND=wayland DISPLAYD_DRIVER_BIN=/app/computer/desktop-driver.ts PIM_OS_SOCK=/tmp/pimos-hooks.sock \
+	HOME=/workspace/.home XDG_CONFIG_HOME=/workspace/.home/.config XDG_CACHE_HOME=/workspace/.home/.cache \
+	SHELL=/bin/bash LANG=C.UTF-8
+USER node
+WORKDIR /workspace
+ENTRYPOINT ["node", "/app/computer/pim-computer.ts"]

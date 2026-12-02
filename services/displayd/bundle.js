@@ -11,7 +11,7 @@ const here = path.dirname(new URL(import.meta.url).pathname)
 /** The files of displayd that run, relative to its folder, in a fixed order. */
 export function displaydFiles(dir = here) {
 	const files = ['package.json']
-	for (const name of readdirSync(path.join(dir, 'src'), { recursive: true, encoding: 'utf8' })) if (name.endsWith('.js')) files.push(`src/${name}`)
+	for (const name of readdirSync(path.join(dir, 'src'), { recursive: true, encoding: 'utf8' })) if (name.endsWith('.js') || name.endsWith('.py')) files.push(`src/${name}`)
 	return files.sort()
 }
 

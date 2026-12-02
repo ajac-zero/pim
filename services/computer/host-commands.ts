@@ -76,8 +76,10 @@ const MAX_CONCURRENT = 8;
 export const MAX_COMMANDS = 64;
 
 export class HostCommandError extends Error {
-	constructor(readonly code: "EINVAL" | "EEXIST" | "ENOENT" | "EUNSUPPORTED", message: string) {
+	readonly code: "EINVAL" | "EEXIST" | "ENOENT" | "EUNSUPPORTED";
+	constructor(code: "EINVAL" | "EEXIST" | "ENOENT" | "EUNSUPPORTED", message: string) {
 		super(message);
+		this.code = code;
 	}
 }
 const invalid = (message: string) => new HostCommandError("EINVAL", message);

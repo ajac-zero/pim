@@ -508,11 +508,20 @@ services:
     cpus: 2.0
     mem_limit: 4g
     pids_limit: 1024
-    shm_size: 256mb
+    # Chromium and the Wayland desktop's clients share memory through /dev/shm.
+    shm_size: 512mb
     environment:
       PIM_URL: ${PIM_PIMOS_COMPUTER_URL:-}
       PIM_COMPUTER_TOKEN: ${PIM_PIMOS_COMPUTER_TOKEN:-}
       PIM_COMPUTER_BACKEND: pimos
+      # The image sets these too; they are here so the stack says what a PimOS computer is: a Wayland desktop run by displayd inside it, and the hook daemon's socket.
+      PIM_DISPLAYD_EMBEDDED: "1"
+      DISPLAYD_BACKEND: wayland
+      DISPLAYD_DRIVER_BIN: /app/computer/desktop-driver.ts
+      PIM_OS_SOCK: /tmp/pimos-hooks.sock
+      HOME: /workspace/.home
+      XDG_CONFIG_HOME: /workspace/.home/.config
+      XDG_CACHE_HOME: /workspace/.home/.cache
     volumes:
       - pim-pimos-workspace:/workspace
       - pim-pimos-browser:/var/lib/pim-browser

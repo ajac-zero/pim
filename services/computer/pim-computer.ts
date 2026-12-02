@@ -104,7 +104,7 @@ export type ExecResult = {
 	readonly truncated: boolean;
 };
 
-export type ExecArgs = { readonly command: string; readonly cwd?: string; readonly timeoutMs?: number; readonly maxBytes?: number; readonly thread?: string; readonly env?: Readonly<Record<string, string>>; /** Variables taken out of the process environment before `env` is added. */ readonly unset?: readonly string[]; /** Hears the output as it comes, stdout and stderr together. */ readonly onOutput?: (text: string) => void };
+export type ExecArgs = { readonly command: string; readonly cwd?: string; readonly timeoutMs?: number; readonly maxBytes?: number; readonly thread?: string; /** The agent the command is for, which a PimOS computer tells the `pim` command it runs. */ readonly agent?: string; readonly env?: Readonly<Record<string, string>>; /** Variables taken out of the process environment before `env` is added. */ readonly unset?: readonly string[]; /** Hears the output as it comes, stdout and stderr together. */ readonly onOutput?: (text: string) => void };
 
 /** Where this computer keeps the space's files, how it runs commands, and its browser (tests give their own). */
 export type Machine = {
@@ -2248,6 +2248,37 @@ export class DisplayClient {
 	}
 }
 
+/** The thread displayd holds the primary desktop of a PimOS computer under: the one the Computer dialog opens without choosing a display. */
+export const PRIMARY_DISPLAY = "primary";
+
+/**
+ * The desktop of a computer with no cua-spacesd, as the person's primary desktop and the agents' own desktop tools: a display of displayd's under the thread `primary`, leased when it is
+ * first opened or driven and kept alive while it is streamed. A person taking it over does not stop them watching it.
+ */
+export function primaryDesktop(displays: DisplayClient, thread = PRIMARY_DISPLAY): { screen: ScreenHost; driver: DriverHost } {
+	const lease = async () => {
+		const acquired = await displays.acquire(thread);
+		if ("error" in acquired && !acquired.error.startsWith("display_user_controlled")) throw new CallError(acquired.error, "ENODISPLAY");
+		return displays.screenOf(thread);
+	};
+	return {
+		screen: {
+			async open(onMessage, onClose) {
+				const source = await lease();
+				let keep: ReturnType<typeof setInterval> | undefined;
+				const channel = await source.open(onMessage, () => {
+					clearInterval(keep);
+					onClose();
+				});
+				keep = setInterval(() => void displays.touchViewer(thread).catch(() => undefined), VIEWER_TOUCH_MS);
+				return { send: (data) => channel.send(data), close: () => (clearInterval(keep), channel.close()) };
+			},
+			clipboard: async () => (await lease()).clipboard(),
+		},
+		driver: { call: (tool, args) => displays.call(thread, tool, args) },
+	};
+}
+
 /** A DevTools connection as `AgentBrowsers` uses it: text in and out, as over a WebSocket. */
 export type DevToolsSocket = {
 	send(data: string): void;
@@ -3426,7 +3457,7 @@ export async function startEmbeddedDisplayd(options: { env?: NodeJS.ProcessEnv; 
 	try {
 		const main = env.PIM_DISPLAYD_MAIN ?? "/app/displayd/src/main.js";
 		await fs.access(main);
-		for (const program of ["Xvnc", "openbox", "dbus-daemon", "xauth"]) {
+		for (const program of env.DISPLAYD_BACKEND === "wayland" ? ["sway", "dbus-daemon", "python3"] : ["Xvnc", "openbox", "dbus-daemon", "xauth"]) {
 			const found = await Promise.all((env.PATH ?? "/usr/local/bin:/usr/bin:/bin").split(":").map((dir) => fs.access(path.join(dir, program)).then(() => true, () => false)));
 			if (!found.some(Boolean)) {
 				say(`displayd: ${program} is missing in this image, so there are no displays of their own.`);
@@ -3715,6 +3746,12 @@ async function main(): Promise<void> {
 				})
 			: undefined;
 	if (agentBrowsers) endBrowsers = async () => { await agentBrowsers.endAll(); if (owned) await browser?.stop(); };
+	// An update of pim-computer is how an older computer gets displayd, which runs on in the background and never stops this.
+	// A PimOS computer runs it itself where it is asked to (`PIM_DISPLAYD_EMBEDDED=1`), and then its primary desktop is a display of its own, not cua-spacesd's.
+	const embedded = managed ? null : await startEmbeddedDisplayd({ say: log });
+	if (embedded) process.on("exit", () => embedded.stop());
+	else if (!owned) void ensureDisplayd(url, log);
+	const desktop = pimos && embedded ? primaryDesktop(displays) : undefined;
 	const machine: Machine = {
 		root,
 		exec: owned ? (args, cwd) => owned.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root),
@@ -3730,13 +3767,10 @@ async function main(): Promise<void> {
 		...(screen ? { screen } : {}),
 		...(driver ? { driver } : {}),
 		...(!managed ? { apps } : {}),
-		...(!owned ? { displays } : {}),
+		...(!owned || desktop ? { displays } : {}),
+		...(desktop ?? {}),
 		terminals: new Terminals(),
 	};
-	// An update of pim-computer is how an older computer gets displayd, which runs on in the background and never stops this.
-	const embedded = owned ? null : await startEmbeddedDisplayd({ say: log });
-	if (embedded) process.on("exit", () => embedded.stop());
-	else if (!owned) void ensureDisplayd(url, log);
 	const hello = {
 		type: "hello",
 		version: PROTOCOL_VERSION,
@@ -3749,8 +3783,8 @@ async function main(): Promise<void> {
 		root: machine.root,
 		shell: managed ? "/bin/sh (unkernel)" : env.SHELL || "/bin/bash",
 		browser: chrome ?? null,
-		screen: screen !== undefined,
-		desktop: driver !== undefined,
+		screen: machine.screen !== undefined,
+		desktop: machine.driver !== undefined,
 	};
 	const logRun = (message: string) => {
 		if (message.startsWith('{"type":"call"') && message.includes('"op":"exec"')) {

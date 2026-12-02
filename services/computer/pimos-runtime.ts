@@ -11,6 +11,8 @@ import type { ExecArgs, ExecResult } from "./pim-computer.ts";
 export const DEFAULT_SESSION = "main";
 /** tmux reads `.` and `:` in a target as separators, and the name is also shown in a tab. */
 const SESSION_NAME = /^[A-Za-z0-9_-]{1,32}$/;
+/** What a chat or agent id the hooks are told may look like, as it is put in an environment variable. */
+const HOOK_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const NO_PROXY = "127.0.0.1,localhost,::1";
 /** How long a closed terminal's helper has to hang up the tmux client before it is killed. */
@@ -66,8 +68,12 @@ export class PimOsRuntime {
 			await fs.copyFile(path.join("/etc/skel", file), path.join(this.home, file), fs.constants.COPYFILE_EXCL).catch(() => {});
 		}
 	}
-	/** The environment of a command or terminal: `$TMPDIR` is the agent's own when `thread` names one. */
-	env(thread?: string): Record<string, string> {
+	/**
+	 * The environment of a command or terminal: `$TMPDIR` is the agent's own when `thread` names one. `thread` is the chat the command is for, so it is also `$PIM_CHAT_ID`, and
+	 * `agent` is `$PIM_AGENT_ID`: where the `pim` command (docs/pimos-hooks.md) says which chat and agent it speaks for. `$PIM_OS_SOCK`, where the hook daemon listens, is
+	 * passed to every command and terminal; nothing else of this process's environment is.
+	 */
+	env(thread?: string, agent?: string): Record<string, string> {
 		const inherited = this.options.env ?? process.env;
 		const proxy = this.options.proxyUrl;
 		const env: Record<string, string> = {
@@ -82,14 +88,16 @@ export class PimOsRuntime {
 			no_proxy: NO_PROXY,
 			...(proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, https_proxy: proxy } : {}),
 		};
-		for (const name of ["TZ", "SHELL", "USER", "LOGNAME", "PIM_CHROME"]) if (inherited[name]) env[name] = inherited[name]!;
+		for (const name of ["TZ", "SHELL", "USER", "LOGNAME", "PIM_CHROME", "PIM_OS_SOCK"]) if (inherited[name]) env[name] = inherited[name]!;
+		if (thread && HOOK_ID.test(thread)) env.PIM_CHAT_ID = thread;
+		if (agent && HOOK_ID.test(agent)) env.PIM_AGENT_ID = agent;
 		if (thread) env.TMPDIR = path.join(this.agentTmp, /^[A-Za-z0-9_-]{1,64}$/.test(thread) ? thread : createHash("sha256").update(thread).digest("hex").slice(0, 32));
 		return env;
 	}
 	async exec(args: ExecArgs, cwd: string): Promise<ExecResult> {
 		const relative = path.relative(this.options.root, cwd);
 		if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error("Working directory escapes /workspace");
-		const env = this.env(args.thread);
+		const env = this.env(args.thread, args.agent);
 		if (env.TMPDIR) await fs.mkdir(env.TMPDIR, { recursive: true, mode: 0o700 });
 		const { runCommand } = await import("./pim-computer.ts");
 		// Everything the command gets is in `env`; nothing of this process's environment (its token, its URL) is inherited.

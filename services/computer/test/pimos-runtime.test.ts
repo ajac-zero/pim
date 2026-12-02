@@ -71,6 +71,21 @@ describe("the PimOS computer's native shell", () => {
 			expect(path.dirname(hostile.stdout)).toBe(`${base}/agents`);
 		} finally { delete process.env.PIM_COMPUTER_TOKEN; }
 	});
+	it("tells every command where the hook daemon is, and the chat and agent it is for, as the pim command reads them, without anything a hostile id could add", async () => {
+		process.env.PIM_OS_SOCK = "/tmp/hooks-test.sock";
+		try {
+			const show = 'printf "%s|%s|%s" "${PIM_OS_SOCK-unset}" "${PIM_CHAT_ID-unset}" "${PIM_AGENT_ID-unset}"';
+			expect((await runtime.exec({ command: show, thread: "chat-1", agent: "agent_7" }, base)).stdout).toBe("/tmp/hooks-test.sock|chat-1|agent_7");
+			expect((await runtime.exec({ command: show }, base)).stdout).toBe("/tmp/hooks-test.sock|unset|unset");
+			expect((await runtime.exec({ command: show, thread: "a b;c", agent: "$(x)" }, base)).stdout).toBe("/tmp/hooks-test.sock|unset|unset");
+			// A terminal session has the socket too, and no chat of its own.
+			await runtime.ensureSession("hooks");
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			const environment = (await runtime.exec({ command: `tmux -L ${runtime.socket} show-environment -t hooks PIM_OS_SOCK` }, base)).stdout;
+			expect(environment.trim()).toBe("PIM_OS_SOCK=/tmp/hooks-test.sock");
+			await runtime.killSession("hooks");
+		} finally { delete process.env.PIM_OS_SOCK; }
+	});
 	it("refuses a working directory outside /workspace and kills a timed-out command's whole process group", async () => {
 		await expect(runtime.exec({ command: "true" }, path.dirname(base))).rejects.toThrow("escapes");
 		const started = Date.now();

@@ -230,6 +230,9 @@ it("keeps the plain shell, with no switcher and the old hint, where sessions are
   expect(screen.queryByRole("tablist")).toBeNull();
 });
 
+const typedKeys = () =>
+  (f.send.mock.calls as unknown as unknown[][]).map((call) => call[2]);
+
 function persistentMount(sessions: string[]) {
   f.read.mockImplementation(() => new Promise(() => {}));
   f.sessions.mockResolvedValue({ persistent: true, sessions });
@@ -270,9 +273,7 @@ it("opens the session a link names, selecting its pane with tmux's prefix, and u
     ["build", "true"],
   ]);
   await waitFor(() =>
-    expect(f.send.mock.calls.map((call) => call[2])).toContain(
-      "\u0002:select-pane -t %3\r",
-    ),
+    expect(typedKeys()).toContain("\u0002:select-pane -t %3\r"),
   );
   // Choosing main afterwards is not sent back to the link's session.
   fireEvent.click(screen.getByRole("tab", { name: "main" }));
@@ -291,9 +292,7 @@ it("types tmux's attach into the plain shell when the computer keeps no sessions
   await screen.findByText("Connected · managed computer");
   expect(f.open).toHaveBeenCalledExactlyOnceWith(80, 24);
   await waitFor(() =>
-    expect(f.send.mock.calls.map((call) => call[2])).toContain(
-      "tmux -L pimos attach -t build\r",
-    ),
+    expect(typedKeys()).toContain("tmux -L pimos attach -t build\r"),
   );
   window.history.replaceState(null, "", "/");
 });

@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DisplayClient, handle, Link, type Machine, runCommand, type ScreenHost, Terminals } from "../pim-computer";
+import { DisplayClient, handle, Link, type Machine, primaryDesktop, runCommand, type ScreenHost, Terminals } from "../pim-computer";
 
 // The Wayland stream is a module of its own that the computer loads when a display needs it; here it is stood in for.
 vi.mock("../wayland-media", () => ({
@@ -296,6 +296,48 @@ describe("showing a Wayland display", () => {
 		expect(heard).toEqual(["hello from wayland-3"]);
 		// An X display has no Wayland to stream: it is Cua's, which has no token here.
 		await expect((await client.screenOf("x")).clipboard()).rejects.toThrow(/doesn't stream its desktop/);
+	});
+});
+
+describe("a PimOS computer's primary desktop", () => {
+	it("leases the display `primary` when the person opens it or an agent drives it, keeps it alive while it is shown, and never uses cua-spacesd", async () => {
+		const driver = await start(fakeDriver("primary"));
+		const primary = { threadId: "primary", state: "active", driver: { base: driver.base, tokenFile: tokenFile() }, env: { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/x" } };
+		const displayd = await start(serve((r) => (r.url === "/acquire" ? { json: { lease: primary } } : r.url === "/displays" ? { json: { displays: [primary] } } : { json: {} })));
+		const displays = new DisplayClient({ url: displayd.base, tokenFile: tokenFile() });
+		const machine: Machine = { root: dir, exec: async () => ({}) as never, displays, ...primaryDesktop(displays) };
+		const sent: any[] = [];
+		const link = new Link(machine, (m) => sent.push(typeof m === "string" ? JSON.parse(m) : m));
+		const call = async (op: string, args: Record<string, unknown>) => {
+			const id = `${op}-${sent.length}`;
+			link.receive(JSON.stringify({ type: "call", id, op, args }));
+			await vi.waitFor(() => expect(sent.some((m) => m.id === id)).toBe(true));
+			return sent.find((m) => m.id === id);
+		};
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		try {
+			// No display is named: the stream is the primary desktop, a Wayland display leased for the thread `primary`.
+			expect((await call("screen_open", { channel: 1 })).error).toBeUndefined();
+			expect(displayd.seen.find((r) => r.url === "/acquire")!.body).toMatchObject({ threadId: "primary" });
+			expect(sent.find((m) => m.type === "screen")).toMatchObject({ channel: 1, data: "hello from wayland-1" });
+			expect((await call("screen_clipboard", {})).result).toBe("wayland wayland-1");
+			const touches = () => displayd.seen.filter((r) => r.url === "/touch" && r.body.viewer);
+			await vi.advanceTimersByTimeAsync(30_000);
+			await vi.waitFor(() => expect(touches()).toHaveLength(1));
+			expect(touches()[0]!.body).toEqual({ threadId: "primary", viewer: true });
+			await call("screen_close", { channel: 1 });
+			await vi.advanceTimersByTimeAsync(120_000);
+			expect(touches()).toHaveLength(1);
+		} finally {
+			vi.useRealTimers();
+		}
+		// The desktop tools without a thread reach the same display's driver, which input tools use in the foreground.
+		const result = await call("driver", { tool: "click", arguments: { x: 1 } });
+		expect(JSON.parse(text(result.result))).toMatchObject({ driver: "primary", name: "click", arguments: { x: 1, delivery_mode: "foreground" } });
+		// A queued display is the retryable reason, not a blank stream.
+		const queued = await start(serve(() => ({ json: { lease: { threadId: "primary", state: "queued", position: 1 } } })));
+		const waiting = primaryDesktop(new DisplayClient({ url: queued.base, tokenFile: tokenFile() }));
+		await expect(waiting.screen.open(() => {}, () => {})).rejects.toThrow(/display_queued/);
 	});
 });
 

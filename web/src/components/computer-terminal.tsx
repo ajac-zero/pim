@@ -154,7 +154,7 @@ export function ComputerTerminal() {
       const wanted = link.current.session;
       if (wanted) {
         const { pane } = link.current;
-        link.current = {};
+        link.current = { session: undefined, pane: undefined };
         if (keeps && OPENABLE_SESSION.test(wanted)) {
           if (pane && wanted === session)
             send(`\u0002:select-pane -t ${pane}\r`);

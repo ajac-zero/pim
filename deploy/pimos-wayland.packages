@@ -22,6 +22,7 @@ at-spi2-core
 python3
 python3-gi
 gir1.2-atspi-2.0
+gir1.2-gtk-3.0
 
 # The keyboard and pointer a headless sway lacks (services/displayd/src/wayland-input.py): its keymap comes from libxkbcommon and xkb-data,
 # and the characters it has no key for are typed with wtype.

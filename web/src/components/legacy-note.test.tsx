@@ -109,6 +109,10 @@ it("shows latest legacy text without loading a writable editor and preserves ret
   const { client, changed } = await mount();
   await screen.findByText("Latest uncompacted text");
   expect(screen.getByText("Read-only legacy note")).toBeTruthy();
+  expect(
+    screen.getByText(/Attachments are not copied; originals remain in Pim/),
+  ).toBeTruthy();
+  expect(screen.getByText(/links may not work in Notes/)).toBeTruthy();
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(
     screen.queryByRole("button", { name: /save|restore|rename/i }),
@@ -174,6 +178,9 @@ it("keeps a migrated historical version readable and links to the new document",
       .getAttribute("href"),
   ).toContain("/computer-apps/notes");
   expect(fetch).not.toHaveBeenCalled();
+  expect(
+    screen.getByText(/Attachments are not copied; originals remain in Pim/),
+  ).toBeTruthy();
   expect(
     screen.queryByRole("button", { name: "Migrate to computer files" }),
   ).toBeNull();

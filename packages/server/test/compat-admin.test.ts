@@ -354,6 +354,7 @@ describe("the web app's apps, gallery and admin routes", () => {
 		const account = await app.identity.register({ username: "note-migrator" });
 		people.migrator = { ownerId: account.ownerId, token: await app.identity.createSession(account.ownerId) };
 		const p = { kind: "user", ownerId: account.ownerId, role: "member", sessionId: "s" } as const;
+		const attachment = await app.objects.put(p as never, { bytes: new Uint8Array(600_000), contentType: "application/octet-stream", purpose: "file" });
 		const id = await new LegacyNoteFixture(app.db,store).create(p as never, "Migrated note", "latest Markdown");
 		expect((await call("migrator", "POST", `/api/notes/${id}/file-cutover`, { appId: "notes-app" })).status).toBe(400);
 		const target = { id: "notes-app", documentRoot: "/workspace/notes", grants: ["files:read", "files:write"], grantedIdentity: "reviewed", link: "/computer-apps/notes-app" };
@@ -376,7 +377,13 @@ describe("the web app's apps, gallery and admin routes", () => {
 			expect(relay).not.toHaveBeenCalled();
 			expect((await app.db.owner(account.ownerId, (tx) => tx.query("SELECT state FROM pim_app.note_file_cutovers WHERE note_id=$1", [large]))).rows).toEqual([]);
 			const result = await call("migrator", "POST", `/api/notes/${id}/file-cutover`, { confirm: true, appId: "notes-app" });
-			expect(result.status).toBe(200);
+			expect(result).toMatchObject({ status: 200, json: { attachments: { status: "omitted", originals: "preserved", references: "unchanged" }, warning: expect.stringContaining("not migrated") } });
+			expect(relay.mock.calls.some(([, , , args]) => String(args?.path).includes("/assets"))).toBe(false);
+			expect((await store.get(attachment.key))?.body.byteLength).toBe(600_000);
+			const recovery = await call("migrator", "GET", `/api/notes/${id}/export`);
+			expect(recovery.status).toBe(200);
+			expect(recovery.json.assets.find((asset: { key: string }) => asset.key === attachment.key)?.base64).toBe(Buffer.alloc(600_000).toString("base64"));
+			expect((await app.db.owner(account.ownerId, (tx) => tx.query("SELECT key FROM pim_app.objects WHERE key=$1", [attachment.key]))).rows).toHaveLength(1);
 			expect(Buffer.from(files.get(`notes/${id}/document.md`)!, "base64").toString()).toBe("latest Markdown");
 			expect((await call("migrator", "GET", `/api/artifacts/${id}`)).json.computerApp).toMatchObject({ appId: "notes-app", documentPath: `/workspace/notes/${id}/document.md` });
 		} finally { get.mockRestore(); identity.mockRestore(); relay.mockRestore(); }

@@ -28,7 +28,7 @@ export type ExtractedNote = {
 	}[];
 	/** A complete merged Yjs state permits recovery even if no kept version contains the latest typing. */
 	yjsBase64: string;
-	/** Conservatively retain all the owner's attachments: arbitrary Markdown URLs cannot be safely inferred as complete references. */
+	/** Recovery exports retain all owner attachments; cutover omits them without resolving Markdown URLs. */
 	assets: {
 		key: string;
 		contentType: string;
@@ -36,6 +36,13 @@ export type ExtractedNote = {
 		base64: string;
 	}[];
 };
+
+const omittedAttachments = {
+	status: "omitted",
+	originals: "preserved",
+	references: "unchanged",
+} as const;
+const attachmentWarning = "Attachments were not migrated. Originals remain in Pim; attachment URLs are unchanged and may not work in Notes.";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 const hash = (body: Uint8Array) =>
@@ -182,6 +189,7 @@ export class NoteExtraction {
 		noteId: string,
 		requireFrozen = true,
 		prepare?: (archive: ExtractedNote, tx: import("../db.ts").Tx) => Promise<void>,
+		includeAttachments = true,
 	): Promise<ExtractedNote> {
 		return this.db.owner(ownerId, async (tx) => {
 			await tx.query(
@@ -216,21 +224,23 @@ export class NoteExtraction {
 				createdAt: date(r.created_at),
 			}));
 			const assets: ExtractedNote["assets"] = [];
-			for (const row of (
-				await tx.query(
-					"SELECT key, content_type, sha256 FROM pim_app.objects WHERE purpose IN ('image', 'media', 'file') ORDER BY key",
-				)
-			).rows) {
-				const asset = await this.store.get(row.key);
-				if (!asset) throw new Error(`Missing retained attachment: ${row.key}`);
-				if (hash(asset.body) !== row.sha256)
-					throw new Error(`Attachment checksum mismatch: ${row.key}`);
-				assets.push({
-					key: row.key,
-					contentType: row.content_type,
-					sha256: row.sha256,
-					base64: Buffer.from(asset.body).toString("base64"),
-				});
+			if (includeAttachments) {
+				for (const row of (
+					await tx.query(
+						"SELECT key, content_type, sha256 FROM pim_app.objects WHERE purpose IN ('image', 'media', 'file') ORDER BY key",
+					)
+				).rows) {
+					const asset = await this.store.get(row.key);
+					if (!asset) throw new Error(`Missing retained attachment: ${row.key}`);
+					if (hash(asset.body) !== row.sha256)
+						throw new Error(`Attachment checksum mismatch: ${row.key}`);
+					assets.push({
+						key: row.key,
+						contentType: row.content_type,
+						sha256: row.sha256,
+						base64: Buffer.from(asset.body).toString("base64"),
+					});
+				}
 			}
 			const updated = (
 				await tx.query(
@@ -262,7 +272,7 @@ export class NoteExtraction {
 		noteId: string,
 		appId: string,
 		files: NoteExtractionFiles,
-	): Promise<{ documentPath: string; archiveSha256: string }> {
+	): Promise<{ documentPath: string; archiveSha256: string; attachments: typeof omittedAttachments; warning: string }> {
 		if (!appId.trim())
 			throw new Error(
 				"The Notes static app must be installed before activating a cutover",
@@ -272,44 +282,16 @@ export class NoteExtraction {
 		let archiveSha256 = "";
 		let outputs: [string, Uint8Array][] = [];
 		await this.archive(ownerId, noteId, false, async (archive, tx) => {
-			// Binary attachments live next to this manifest, avoiding a second base64 copy in one oversized file.
-			const archiveBytes = bytes(
-				JSON.stringify({
-					...archive,
-					assets: archive.assets.map(({ base64: _body, ...asset }) => ({
-						...asset,
-						path: `assets/${asset.sha256}`,
-					})),
-				}),
-			);
+			// Cutover intentionally omits attachments; the separate recovery export retains them.
+			const archiveBytes = bytes(JSON.stringify({
+				...archive,
+				attachments: omittedAttachments,
+				warning: attachmentWarning,
+			}));
 			archiveSha256 = hash(archiveBytes);
 			const root = documentPath.slice(0, documentPath.lastIndexOf("/"));
-			let document = archive.text;
-			for (const asset of archive.assets) {
-				if (
-					![
-						"image/png",
-						"image/jpeg",
-						"image/gif",
-						"image/webp",
-						"image/avif",
-					].includes(asset.contentType)
-				)
-					continue;
-				const references = [`/api/images/${asset.key}`];
-				if (asset.key.startsWith(`${ownerId}/`))
-					references.push(`/api/images/${asset.key.slice(ownerId.length + 1)}`);
-				for (const reference of references) {
-					const escaped = reference.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-					// The app's asset root is separate from its document root. Inline images need no privileged document URL.
-					document = document.replace(
-						new RegExp(escaped + String.raw`(?=[\s)\]"'<>]|$)`, "g"),
-						() => `data:${asset.contentType};base64,${asset.base64}`,
-					);
-				}
-			}
 			outputs = [
-				[documentPath, bytes(document)],
+				[documentPath, bytes(archive.text)],
 				[`${root}/history.json`, bytes(JSON.stringify(archive.history))],
 				[`${root}/backup.json`, archiveBytes],
 			] as [string, Uint8Array][];
@@ -317,11 +299,6 @@ export class NoteExtraction {
 				outputs.push([
 					`${root}/history/version-${version.version}.md`,
 					bytes(version.text),
-				]);
-			for (const asset of archive.assets)
-				outputs.push([
-					`${root}/assets/${asset.sha256}`,
-					Buffer.from(asset.base64, "base64"),
 				]);
 			for (const [path, body] of outputs) {
 				if (body.byteLength > 524_288)
@@ -336,7 +313,7 @@ export class NoteExtraction {
 				[ownerId, noteId, documentPath],
 			);
 			generation = (await tx.query("SELECT generation FROM pim_app.note_file_cutovers WHERE note_id=$1", [noteId])).rows[0]?.generation;
-		});
+		}, false);
 		if (!generation) throw new ConflictError("The cutover was aborted", "cutover_conflict");
 		for (const [path, body] of outputs) {
 			try {
@@ -373,7 +350,7 @@ export class NoteExtraction {
 				[noteId, appId, archiveSha256],
 			);
 		});
-		return { documentPath, archiveSha256 };
+		return { documentPath, archiveSha256, attachments: omittedAttachments, warning: attachmentWarning };
 	}
 
 	async destination(

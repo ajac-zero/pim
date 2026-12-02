@@ -156,6 +156,12 @@ export function LegacyNoteView({
         >
           Download recovery archive
         </a>
+        <p>
+          Computer-file migration moves note text and retained history only.
+          Attachments are not copied; originals remain in Pim. Old attachment
+          links may not work in Notes. The recovery download includes retained
+          attachments.
+        </p>
         {artifact.computerApp ? (
           <p>
             This retained version stays available here.{" "}

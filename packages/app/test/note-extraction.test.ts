@@ -1,5 +1,5 @@
 import * as Y from "yjs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { NoteExtraction } from "../src/migration/legacy-notes.ts";
 import { LegacyNoteFixture } from "./support/legacy-notes.ts";
 import { fixture } from "./support/fixture.ts";
@@ -152,7 +152,7 @@ describe("Notes file cutover", () => {
 		);
 	});
 
-	it("retains attachment bytes and original references while making the document use local assets", async () => {
+	it("omits referenced attachments from cutover while preserving original URLs and recovery export", async () => {
 		const p = f.admin.principal;
 		const attachmentBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3,
 		]);
@@ -162,18 +162,22 @@ describe("Notes file cutover", () => {
 		const note = await legacy.create(p, "Attachment", text);
 		const extraction = new NoteExtraction(f.db, f.store);
 		const staged = new Map<string, Uint8Array>();
-		const { documentPath } = await extraction.importAndActivate(p.ownerId, note, "notes-v2", {
+		const result = await extraction.importAndActivate(p.ownerId, note, "notes-v2", {
 			writeAbsent: async (path, body) => { staged.set(path, body); }, read: async (path) => staged.get(path)!,
 		},
 		);
-		const archive = await extraction.archive(p.ownerId, note);
+		const { documentPath } = result;
+		expect(result).toMatchObject({ attachments: { status: "omitted", originals: "preserved", references: "unchanged" }, warning: expect.stringContaining("not migrated") });
+		const backup = JSON.parse(new TextDecoder().decode(staged.get(documentPath.replace("document.md", "backup.json"))));
+		expect(backup).toMatchObject({ text, assets: [], attachments: result.attachments, warning: result.warning });
+		expect([...staged.keys()].some((name) => name.includes("/assets/"))).toBe(false);
+		const archive = await extraction.exportLegacy(p.ownerId, note);
 		const asset = archive.assets.find((a) => a.key === attachment.key)!;
-		expect(new TextDecoder().decode(staged.get(documentPath))).toBe(`![attachment](data:${asset.contentType};base64,${asset.base64})`,
-		);
+		expect(new TextDecoder().decode(staged.get(documentPath))).toBe(text);
 		expect(archive.text).toBe(text);
-		expect([...staged.get(documentPath.replace("document.md", `assets/${asset.sha256}`),
-			)!,
-		]).toEqual([...attachmentBytes]);
+		expect([...Buffer.from(asset.base64, "base64")]).toEqual([...attachmentBytes]);
+		expect([...(await f.store.get(attachment.key))!.body]).toEqual([...attachmentBytes]);
+		expect((await f.db.owner(p.ownerId, (tx) => tx.query("SELECT key FROM pim_app.objects WHERE key=$1", [attachment.key]))).rows).toHaveLength(1);
 	});
 
 	it("refuses to export an incomplete update log", async () => {
@@ -193,18 +197,10 @@ describe("Notes file cutover", () => {
 	});
 });
 
-it.each(["unrelated attachment", "document", "inline document", "history/archive", "backup"])("preflights oversized %s before freezing or staging", async (kind) => {
+it.each(["document", "history/archive", "backup"])("preflights oversized %s before freezing or staging", async (kind) => {
 	const p = f.admin.principal;
 	const extraction = new NoteExtraction(f.db, f.store);
-	let text = kind === "document" ? "é".repeat(262_145) : "small";
-	let attachmentKey: string | undefined;
-	if (kind.includes("attachment") || kind === "inline document") {
-		const data = new Uint8Array(kind === "inline document" ? 400_000 : 524_289);
-		data.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-		const attachment = await f.app.objects.put(p, { bytes: data, contentType: "image/png", purpose: "image" });
-		attachmentKey = attachment.key;
-		if (kind === "inline document") text = `![image](/api/images/${attachment.key})`;
-	}
+	const text = kind === "document" ? "é".repeat(262_145) : "small";
 	const note = await legacy.create(p, "Large output", text);
 	if (kind === "backup") await legacy.change(p, note, { append: "b".repeat(280_000) });
 	if (kind === "history/archive") {
@@ -212,15 +208,52 @@ it.each(["unrelated attachment", "document", "inline document", "history/archive
 		await legacy.change(p, note, { append: "y".repeat(100_000) });
 	}
 	let writes = 0;
+	await expect(extraction.importAndActivate(p.ownerId, note, "notes-v2", {
+		writeAbsent: async () => { writes++; }, read: async () => new Uint8Array(),
+	})).rejects.toMatchObject({ code: "migration_transport_limit", message: expect.stringContaining(kind === "document" ? "document.md" : kind === "backup" ? "backup.json" : "history.json") });
+	expect(writes).toBe(0);
+	expect((await f.db.owner(p.ownerId, (tx) => tx.query("SELECT state FROM pim_app.note_file_cutovers WHERE note_id=$1", [note]))).rows).toEqual([]);
+	await legacy.change(p, note, { append: "still writable" });
+	expect((await extraction.exportLegacy(p.ownerId, note)).text).toContain("still writable");
+});
+
+it.each([false, true])("migrates text and recovery state without collecting oversized attachments (referenced: %s)", async (referenced) => {
+	const p = f.admin.principal;
+	const data = new Uint8Array(524_289);
+	data.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	const attachment = await f.app.objects.put(p, { bytes: data, contentType: "image/png", purpose: "image" });
+	const text = referenced ? `![image](/api/images/${attachment.key})` : "No attachment references";
+	const note = await legacy.create(p, "Text only", text);
+	await legacy.change(p, note, { append: "retained history" });
+	await legacy.type(p.ownerId, note, " latest typing");
+	const extraction = new NoteExtraction(f.db, f.store);
+	const staged = new Map<string, Uint8Array>();
+	const originalGet = f.store.get.bind(f.store);
+	const get = vi.spyOn(f.store, "get").mockImplementation(async (key) => {
+		if (key === attachment.key) throw new Error("Cutover must not read attachment objects");
+		return originalGet(key);
+	});
 	try {
-		await expect(extraction.importAndActivate(p.ownerId, note, "notes-v2", {
-			writeAbsent: async () => { writes++; }, read: async () => new Uint8Array(),
-		})).rejects.toMatchObject({ code: "migration_transport_limit", message: expect.stringContaining(kind.includes("document") ? "document.md" : kind === "backup" ? "backup.json" : kind === "history/archive" ? "history.json" : "/assets/") });
-		expect(writes).toBe(0);
-		expect((await f.db.owner(p.ownerId, (tx) => tx.query("SELECT state FROM pim_app.note_file_cutovers WHERE note_id=$1", [note]))).rows).toEqual([]);
-		await legacy.change(p, note, { append: "still writable" });
-		expect((await extraction.exportLegacy(p.ownerId, note)).text).toContain("still writable");
-	} finally {
-		if (attachmentKey) await f.db.owner(p.ownerId, (tx) => tx.query("DELETE FROM pim_app.objects WHERE key=$1", [attachmentKey]));
-	}
+		const result = await extraction.importAndActivate(p.ownerId, note, "notes-v2", {
+			writeAbsent: async (path, body) => { staged.set(path, body); }, read: async (path) => staged.get(path)!,
+		});
+		expect(get).not.toHaveBeenCalledWith(attachment.key);
+		expect(result.attachments).toEqual({ status: "omitted", originals: "preserved", references: "unchanged" });
+		const migrated = new TextDecoder().decode(staged.get(result.documentPath));
+		expect(migrated).toBe(text + "\nretained history latest typing");
+		const backup = JSON.parse(new TextDecoder().decode(staged.get(result.documentPath.replace("document.md", "backup.json"))));
+		expect(backup).toMatchObject({ text: migrated, assets: [], attachments: result.attachments, warning: result.warning });
+		expect(backup.history).toHaveLength(2);
+		const doc = new Y.Doc();
+		try {
+			Y.applyUpdate(doc, Buffer.from(backup.yjsBase64, "base64"));
+			expect(doc.getText("markdown").toString()).toBe(migrated);
+		} finally { doc.destroy(); }
+		expect([...staged.keys()].some((name) => name.includes("/assets/"))).toBe(false);
+		expect(await extraction.destination(p.ownerId, note)).toEqual({ documentPath: result.documentPath, appId: "notes-v2" });
+	} finally { get.mockRestore(); }
+	const recovery = await extraction.exportLegacy(p.ownerId, note);
+	expect(recovery.assets.find((asset) => asset.key === attachment.key)?.base64).toBe(Buffer.from(data).toString("base64"));
+	expect((await f.store.get(attachment.key))?.body).toEqual(data);
+	expect((await f.db.owner(p.ownerId, (tx) => tx.query("SELECT key FROM pim_app.objects WHERE key=$1", [attachment.key]))).rows).toHaveLength(1);
 });

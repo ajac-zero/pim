@@ -71,6 +71,18 @@ describe("the PimOS computer's native shell", () => {
 			expect(path.dirname(hostile.stdout)).toBe(`${base}/agents`);
 		} finally { delete process.env.PIM_COMPUTER_TOKEN; }
 	});
+	it("starts a shell with what people install into their home, mise's shims first, ahead of the system's PATH, and keeps mise's data in the home", () => {
+		const home = `${base}/.home`;
+		const env = runtime.env();
+		const dirs = env.PATH!.split(":");
+		expect(dirs.slice(0, 2)).toEqual([`${home}/.local/share/mise/shims`, `${home}/.local/bin`]);
+		expect(dirs.length).toBe(new Set(dirs).size);
+		expect(dirs.indexOf("/usr/bin")).toBeGreaterThan(1);
+		expect([env.MISE_DATA_DIR, env.MISE_CONFIG_DIR, env.MISE_CACHE_DIR]).toEqual([`${home}/.local/share/mise`, `${home}/.config/mise`, `${home}/.cache/mise`]);
+		// A PATH that already has them, as the image's does, is not given them twice.
+		const again = new PimOsRuntime({ root: base, env: { PATH: `${home}/.local/bin:/usr/bin`, LANG: "C.UTF-8" } });
+		expect(again.env().PATH).toBe(`${home}/.local/share/mise/shims:${home}/.local/bin:/usr/bin`);
+	});
 	it("tells every command where the hook daemon is, and the chat and agent it is for, as the pim command reads them, without anything a hostile id could add", async () => {
 		process.env.PIM_OS_SOCK = "/tmp/hooks-test.sock";
 		try {

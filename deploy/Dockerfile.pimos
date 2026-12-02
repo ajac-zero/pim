@@ -21,6 +21,19 @@ RUN apt-get update \
 	&& rm -rf /var/lib/apt/lists/* /tmp/pimos-wayland.packages
 # Chromium's own sandbox needs user namespaces, which the container's dropped capabilities and seccomp profile deny; the container is the boundary here (and is not a sandbox for agent code).
 RUN printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' > /usr/local/bin/pim-chromium && chmod +x /usr/local/bin/pim-chromium
+# mise (https://mise.jdx.dev), pinned by checksum: `mise use -g uv`, `gh`, `python`, `ffmpeg` and the like install into the home (/workspace/.home/.local/share/mise), so they persist with the volume.
+ARG MISE_VERSION=2026.12.1
+RUN arch="$(dpkg --print-architecture)" \
+	&& case "$arch" in \
+		amd64) file=mise-v${MISE_VERSION}-linux-x64; sha=54d8ad3a649752eebefb30d4e9bc6febc9f158fc6f472ff51a38e6a777c3a610 ;; \
+		arm64) file=mise-v${MISE_VERSION}-linux-arm64; sha=a82a02048e4802535fa703a2d197885f64a840c97bb5592ca81a1a020a9e864f ;; \
+		*) echo "no mise for $arch" >&2; exit 1 ;; \
+	esac \
+	&& curl -fsSL "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/$file" -o /usr/local/bin/mise \
+	&& echo "$sha  /usr/local/bin/mise" | sha256sum -c - \
+	&& chmod +x /usr/local/bin/mise
+# Debian's /etc/profile resets PATH for every login shell (which is what runs commands and tmux sessions), so the home's directories are put in front again here.
+RUN printf 'case ":$PATH:" in *":$HOME/.local/share/mise/shims:"*) ;; *) PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH" ;; esac\nexport PATH\n' > /etc/profile.d/pimos-path.sh
 COPY services/computer /app/computer
 # displayd (services/displayd/README.md): pim-computer starts it itself where PIM_DISPLAYD_EMBEDDED=1, with its token in the home and its displays' files in /tmp (a read-only root has no other place).
 COPY services/displayd/package.json /app/displayd/package.json
@@ -34,6 +47,8 @@ RUN mkdir -p /workspace /var/lib/pim-browser && chown node:node /workspace /var/
 ENV PIM_COMPUTER_BACKEND=pimos PIM_WORKSPACE=/workspace PIM_BROWSER_DATA_DIR=/var/lib/pim-browser PIM_CHROME=/usr/local/bin/pim-chromium \
 	PIM_DISPLAYD_EMBEDDED=1 DISPLAYD_BACKEND=wayland DISPLAYD_DRIVER_BIN=/app/computer/desktop-driver.ts PIM_OS_SOCK=/tmp/pimos-hooks.sock \
 	HOME=/workspace/.home XDG_CONFIG_HOME=/workspace/.home/.config XDG_CACHE_HOME=/workspace/.home/.cache \
+	MISE_DATA_DIR=/workspace/.home/.local/share/mise MISE_CONFIG_DIR=/workspace/.home/.config/mise MISE_CACHE_DIR=/workspace/.home/.cache/mise \
+	PATH=/workspace/.home/.local/share/mise/shims:/workspace/.home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 	SHELL=/bin/bash LANG=C.UTF-8
 USER node
 WORKDIR /workspace

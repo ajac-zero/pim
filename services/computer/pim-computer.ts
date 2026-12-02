@@ -2081,9 +2081,12 @@ export class DisplayClient {
 	readonly #makeDriver: (base: string, tokenFile: string) => DriverHost;
 	readonly #screens = new Map<string, ScreenHost>();
 	readonly #makeScreen: (base: string, tokenFile: string) => ScreenHost;
+	/** Whether a display with a Wayland environment is streamed by wayland-media.ts (not where a test gives its own screens). */
+	readonly #streamsWayland: boolean;
 
 	constructor(options: { url?: string; token?: string; tokenFile?: string; driver?: (base: string, tokenFile: string) => DriverHost; screen?: (base: string, tokenFile: string) => ScreenHost } = {}) {
 		this.#makeScreen = options.screen ?? spacesdScreen;
+		this.#streamsWayland = options.screen === undefined;
 		this.#url = options.url ?? "http://127.0.0.1:9900";
 		// The token is made by the displayd installer, which may still be running when pim-computer starts: look for it on each request, in the system place and then the user's own.
 		this.#token = async () => {
@@ -2158,8 +2161,10 @@ export class DisplayClient {
 		if (lease.state === "queued") throw new CallError(`The display of thread ${thread} is still queued.`, "ENODISPLAY");
 		if ((lease.state !== "active" && lease.state !== "idle") || !lease.driver) throw new CallError(`The display of thread ${thread} is ${lease.state}, not ready to show yet.`, "ENODISPLAY");
 		const key = `${lease.driver.base} ${lease.driver.tokenFile}`;
+		// A Wayland display (displayd's DISPLAYD_BACKEND=wayland) has no cua-spacesd: it is streamed here, by a module that ships beside this program in the computer image.
+		const wayland = this.#streamsWayland && lease.env?.WAYLAND_DISPLAY ? (await import("./wayland-media.ts")).waylandScreen : undefined;
 		let screen = this.#screens.get(key);
-		if (!screen) this.#screens.set(key, (screen = this.#makeScreen(lease.driver.base, lease.driver.tokenFile)));
+		if (!screen) this.#screens.set(key, (screen = wayland ? wayland(lease.env!) : this.#makeScreen(lease.driver.base, lease.driver.tokenFile)));
 		return screen;
 	}
 

@@ -11,13 +11,20 @@
  * `click`, `double_click`, `right_click`, `type_text`, `press_key`, `hotkey`, `scroll`, `set_value` and `kill_app`. What it reads of the apps goes through the display's
  * accessibility bus (AT-SPI) and GDK, in desktop-atspi.py; the windows come from the window manager (`wmctrl`), and the pointer and keys from `xdotool`. Coordinates are the
  * screen's pixels, as `get_desktop_state`'s screenshot shows them. It does not stream the display: the stream's gRPC-Web methods answer UNIMPLEMENTED.
+ *
+ * On a Wayland display (displayd's `DISPLAYD_BACKEND=wayland`: the environment has a `WAYLAND_DISPLAY` or `SWAYSOCK`) it works the same through sway instead: the screenshot is `grim`'s
+ * (PNG), the windows and the focus come from `swaymsg -t get_tree` and `swaymsg '[con_id=N] focus'`, and the pointer and keys go in through the injector of wayland-media.ts (`swaymsg`'s
+ * `seat cursor` commands and `wtype`). AT-SPI reads the apps the same way; a native Wayland toolkit reports an element's place within its window, and the window's own place on the
+ * screen, from sway, is added to it, so the places an agent reads are the screenshot's pixels for those apps too.
  */
+import { Buffer } from "node:buffer";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { type Chord, type Injector, inputHelper, type Modifier, swayInjector } from "./wayland-media.ts";
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 export type ToolResult = { content: Content[]; isError?: boolean };
@@ -41,7 +48,7 @@ const SCROLL = { up: 4, down: 5, left: 6, right: 7 } as const;
 class ToolError extends Error {}
 
 /** A window the window manager shows. */
-export type Window = { id: number; pid: number; x: number; y: number; w: number; h: number; title: string };
+export type Window = { id: number; pid: number; x: number; y: number; w: number; h: number; title: string; /** Where sway keeps it, and whether that workspace is showing: Wayland displays only. */ workspace?: string; visible?: boolean; /** Where its contents start on the screen, inside any border: Wayland displays only. */ content?: { x: number; y: number } };
 
 /** Parses `wmctrl -lpG`: id, desktop, pid, x, y, width, height, host, title. */
 export function parseWindows(listing: string): Window[] {
@@ -51,17 +58,68 @@ export function parseWindows(listing: string): Window[] {
 	});
 }
 
+type SwayNode = { id?: number; type?: string; name?: string | null; pid?: number; focused?: boolean; visible?: boolean; rect?: { x: number; y: number; width: number; height: number }; window_rect?: { x: number; y: number }; nodes?: SwayNode[]; floating_nodes?: SwayNode[] };
+
+/** Parses `swaymsg -t get_tree`: the windows (the containers that hold no others), each with its workspace, and the one that has the focus. */
+export function parseSwayTree(tree: string): { windows: Window[]; focused: number | undefined } {
+	const windows: Window[] = [];
+	let focused: number | undefined;
+	let root: SwayNode;
+	try {
+		root = JSON.parse(tree) as SwayNode;
+	} catch {
+		return { windows, focused };
+	}
+	const walk = (node: SwayNode, workspace: string | undefined) => {
+		const children = [...(node.nodes ?? []), ...(node.floating_nodes ?? [])];
+		const here = node.type === "workspace" ? (node.name ?? undefined) : workspace;
+		if (children.length === 0 && (node.type === "con" || node.type === "floating_con") && typeof node.id === "number") {
+			const rect = node.rect ?? { x: 0, y: 0, width: 0, height: 0 };
+			// `window_rect` is the contents' place within the container's rect, inside its border.
+			const inside = node.window_rect ?? { x: 0, y: 0 };
+			windows.push({ id: node.id, pid: node.pid ?? 0, x: rect.x, y: rect.y, w: rect.width, h: rect.height, title: node.name ?? "", ...(here === undefined ? {} : { workspace: here }), visible: node.visible === true, content: { x: rect.x + inside.x, y: rect.y + inside.y } });
+			if (node.focused) focused = node.id;
+		}
+		for (const child of children) walk(child, here);
+	};
+	walk(root, undefined);
+	return { windows, focused };
+}
+
+/** The width and height a PNG says it has, from its header. */
+export function pngSize(png: Uint8Array): { width: number; height: number } {
+	const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+	return { width: view.getUint32(16), height: view.getUint32(20) };
+}
+
+const CHORD_MODIFIERS: Record<string, Modifier> = { ctrl: "ctrl", alt: "alt", shift: "shift", super: "logo" };
+
+/** A key combination written as an agent does ("ctrl", "s"), as the modifiers held and the key pressed: the last that isn't a modifier. */
+function chordOfKeys(keys: string[]): Chord {
+	const modifiers: Modifier[] = [];
+	let key: string | undefined;
+	for (const name of keys.map(keysym)) {
+		const modifier = CHORD_MODIFIERS[name];
+		if (modifier) modifiers.push(modifier);
+		else key = name.length === 1 ? name.toLowerCase() : name;
+	}
+	if (key === undefined) throw new ToolError("Name a key to press with the modifiers, such as [\"ctrl\", \"s\"].");
+	return { keysym: key, modifiers };
+}
+
 type Element = { path: number[]; role: string; name: string; value?: string; states: string[]; actions: string[]; x: number; y: number; w: number; h: number };
-type Snapshot = { pid: number; elements: Element[] };
+type Snapshot = { pid: number; elements: Element[]; /** What is added to the places the accessibility bus gives, for an app that says them within its window (a native Wayland toolkit does). */ offset: { x: number; y: number } };
 
 /** How the driver reaches the display: programs it runs, and processes it starts. Tests give their own. */
 export type DesktopHost = {
 	run(command: string, args: string[], input?: string): Promise<string>;
+	/** Runs a program whose output is bytes, such as a screenshot. */
+	runBinary(command: string, args: string[]): Promise<Uint8Array>;
 	start(command: string, args: string[]): Promise<{ pid: number; exited: Promise<number | null>; said(): string }>;
 	env: Record<string, string | undefined>;
 };
 
-const realHost = (env: Record<string, string | undefined> = process.env): DesktopHost => ({
+export const realHost = (env: Record<string, string | undefined> = process.env): DesktopHost => ({
 	env,
 	run: (command, args, input) =>
 		new Promise((resolve, reject) => {
@@ -70,6 +128,13 @@ const realHost = (env: Record<string, string | undefined> = process.env): Deskto
 				else resolve(stdout);
 			});
 			child.stdin?.end(input ?? "");
+		}),
+	runBinary: (command, args) =>
+		new Promise((resolve, reject) => {
+			execFile(command, args, { env: env as NodeJS.ProcessEnv, timeout: HELPER_MS, maxBuffer: 64 * 1024 * 1024, encoding: "buffer" }, (error, stdout, stderr) => {
+				if (error) reject(new ToolError(`${path.basename(command)} failed: ${stderr.toString("utf8").trim().split("\n").slice(-3).join(" ") || error.message}`));
+				else resolve(new Uint8Array(stdout.buffer, stdout.byteOffset, stdout.byteLength));
+			});
 		}),
 	start: async (command, args) => {
 		const child = spawn(command, args, { env: env as NodeJS.ProcessEnv, detached: true, stdio: ["ignore", "ignore", "pipe"] });
@@ -98,17 +163,26 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 		if (answer.error !== undefined) throw new ToolError(answer.error);
 		return answer.ok as T;
 	};
+	// A Wayland display is told by its environment, and is looked at and driven through sway; an X display through wmctrl and xdotool.
+	const wayland = Boolean(host.env.WAYLAND_DISPLAY || host.env.SWAYSOCK);
+	const injector: Injector | undefined = wayland ? swayInjector({ run: async (command, args, input) => ({ code: 0, output: await host.run(command, args, input) }), input: inputHelper(host.env.PIM_INPUT_SOCKET) }) : undefined;
+	const sway = (...args: string[]) => host.run("swaymsg", args);
+	const swayTree = async () => parseSwayTree(await sway("--raw", "--type", "get_tree").catch(() => "{}"));
 	const xdotool = (...args: string[]) => host.run("xdotool", args);
-	const windows = async () => parseWindows(await host.run("wmctrl", ["-lpG"]).catch(() => ""));
-	const activeWindow = async () => Number((await xdotool("getactivewindow").catch(() => "")).trim()) || undefined;
-	const describe = (w: Window, active?: number) => `- window_id ${w.id}, pid ${w.pid}: ${JSON.stringify(w.title)} at (${w.x}, ${w.y}), ${w.w}×${w.h}${w.id === active ? " (active)" : ""}`;
+	const windows = async () => (wayland ? (await swayTree()).windows : parseWindows(await host.run("wmctrl", ["-lpG"]).catch(() => "")));
+	const activeWindow = async () => (wayland ? (await swayTree()).focused : Number((await xdotool("getactivewindow").catch(() => "")).trim()) || undefined);
+	const describe = (w: Window, active?: number) =>
+		`- window_id ${w.id}, pid ${w.pid}: ${JSON.stringify(w.title)} at (${w.x}, ${w.y}), ${w.w}×${w.h}${w.workspace === undefined ? "" : `, workspace ${JSON.stringify(w.workspace)}${w.visible === false ? " (not showing)" : ""}`}${w.id === active ? " (active)" : ""}`;
+	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 	/** Brings the window the call names, or the first of its app's, to the front, so keys and clicks reach it. */
 	const focus = async (args: Args) => {
 		const all = await windows();
 		const target = typeof args.window_id === "number" ? all.find((w) => w.id === args.window_id) : typeof args.pid === "number" ? all.find((w) => w.pid === args.pid) : undefined;
 		if (typeof args.window_id === "number" && !target) throw new ToolError(`There is no window ${args.window_id}: desktop_look lists them.`);
-		if (target) await xdotool("windowactivate", "--sync", String(target.id)).catch(() => xdotool("windowfocus", "--sync", String(target.id)).catch(() => ""));
+		// sway's focus also shows the window's workspace.
+		if (target && wayland) await sway(`[con_id=${target.id}] focus`).catch(() => "");
+		else if (target) await xdotool("windowactivate", "--sync", String(target.id)).catch(() => xdotool("windowfocus", "--sync", String(target.id)).catch(() => ""));
 	};
 
 	/** The element a token names, checked to be still there, with where it is now. */
@@ -118,7 +192,8 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 		if (!m || !snapshot) throw new ToolError(`${String(token)} is not an element of a recent read: read the window again with desktop_read.`);
 		const el = snapshot.elements[Number(m[2]) - 1];
 		if (!el) throw new ToolError(`${token} is not an element of that read.`);
-		const at = await helper<{ x: number; y: number; w: number; h: number }>("act", { pid: snapshot.pid, path: el.path, role: el.role, name: el.name, op: "extents" });
+		const raw = await helper<{ x: number; y: number; w: number; h: number }>("act", { pid: snapshot.pid, path: el.path, role: el.role, name: el.name, op: "extents" });
+		const at = raw.w > 0 && raw.h > 0 ? { ...raw, x: raw.x + snapshot.offset.x, y: raw.y + snapshot.offset.y } : raw;
 		const visible = at.w > 0 && at.h > 0 && at.x + at.w > 0 && at.y + at.h > 0;
 		return { pid: snapshot.pid, el, center: visible ? { x: Math.round(at.x + at.w / 2), y: Math.round(at.y + at.h / 2) } : undefined };
 	};
@@ -144,7 +219,13 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 			const done = await act(at.target, "press");
 			return `Pressed ${at.target.el.role} ${JSON.stringify(at.target.el.name)} (${String(done.done)}).`;
 		}
-		await xdotool("mousemove", "--sync", String(at.x), String(at.y), "click", ...(times === 2 ? ["--repeat", "2", "--delay", "80"] : []), String(button));
+		if (injector) {
+			for (let i = 0; i < times; i++) {
+				if (i > 0) await sleep(80);
+				await injector.pointer(at.x, at.y, { button: button === 3 ? "right" : "left", state: "down" });
+				await injector.pointer(at.x, at.y, { button: button === 3 ? "right" : "left", state: "up" });
+			}
+		} else await xdotool("mousemove", "--sync", String(at.x), String(at.y), "click", ...(times === 2 ? ["--repeat", "2", "--delay", "80"] : []), String(button));
 		const what = at.target ? `${at.target.el.role} ${JSON.stringify(at.target.el.name)} at (${at.x}, ${at.y})` : `(${at.x}, ${at.y})`;
 		return `${times === 2 ? "Double-clicked" : button === 3 ? "Right-clicked" : "Clicked"} ${what}.`;
 	};
@@ -184,13 +265,18 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 
 	const tools: Record<string, (args: Args) => Promise<ToolResult>> = {
 		async get_desktop_state() {
-			const [shot, all, active] = await Promise.all([helper<{ width: number; height: number; jpeg: string }>("screenshot", { quality: 70 }), windows(), activeWindow()]);
+			const look = async (): Promise<{ width: number; height: number; image: Content }> => {
+				if (!wayland) {
+					const shot = await helper<{ width: number; height: number; jpeg: string }>("screenshot", { quality: 70 });
+					return { width: shot.width, height: shot.height, image: { type: "image", data: shot.jpeg, mimeType: "image/jpeg" } };
+				}
+				const png = await host.runBinary("grim", ["-"]);
+				return { ...pngSize(png), image: { type: "image", data: Buffer.from(png).toString("base64"), mimeType: "image/png" } };
+			};
+			const [shot, all, active] = await Promise.all([look(), windows(), activeWindow()]);
 			const listed = all.length ? all.map((w) => describe(w, active)).join("\n") : "- none";
 			return {
-				content: [
-					{ type: "image", data: shot.jpeg, mimeType: "image/jpeg" },
-					{ type: "text", text: `The desktop, ${shot.width}×${shot.height}; x and y in desktop_act are this screenshot's pixels.\nWindows:\n${listed}` },
-				],
+				content: [shot.image, { type: "text", text: `The desktop, ${shot.width}×${shot.height}; x and y in desktop_act are this screenshot's pixels.\nWindows:\n${listed}` }],
 			};
 		},
 		async list_apps() {
@@ -208,8 +294,17 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 			if (typeof args.pid !== "number") throw new ToolError("pid names the app: list_apps or desktop_look shows it.");
 			const title = typeof args.window_id === "number" ? (await windows()).find((w) => w.id === args.window_id)?.title : undefined;
 			const tree = await helper<{ app: string; window: string; elements: Element[]; cut: boolean }>("tree", { pid: args.pid, ...(title ? { title } : {}), limit: MAX_ELEMENTS });
+			// A native Wayland toolkit tells where an element is within its window, and not on the screen: its window's place, from sway, is added.
+			let offset = { x: 0, y: 0 };
+			if (wayland) {
+				const mine = (await windows()).filter((w) => w.pid === args.pid);
+				const place = (mine.find((w) => w.title === tree.window) ?? mine[0])?.content;
+				const frame = tree.elements[0];
+				if (place && frame) offset = { x: place.x - frame.x, y: place.y - frame.y };
+				tree.elements = tree.elements.map((el) => (el.w > 0 && el.h > 0 ? { ...el, x: el.x + offset.x, y: el.y + offset.y } : el));
+			}
 			const id = `s${++taken}`;
-			snapshots.set(id, { pid: args.pid, elements: tree.elements });
+			snapshots.set(id, { pid: args.pid, elements: tree.elements, offset });
 			for (const old of snapshots.keys()) if (snapshots.size > SNAPSHOTS) snapshots.delete(old);
 			const query = typeof args.query === "string" && args.query.trim() !== "" ? args.query.trim().toLowerCase() : undefined;
 			const lines = tree.elements.flatMap((el, i) => {
@@ -229,20 +324,23 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 			if (typeof args.text !== "string" || args.text === "") throw new ToolError("text is what to type.");
 			await focus(args);
 			if (args.element_token !== undefined) await click(args, 1, 1);
-			await xdotool("type", "--delay", "8", "--", args.text);
+			if (injector) await injector.text(args.text);
+			else await xdotool("type", "--delay", "8", "--", args.text);
 			return text(`Typed ${args.text.length} characters.`);
 		},
 		async press_key(args) {
 			if (typeof args.key !== "string" || args.key === "") throw new ToolError("key is the key to press, such as enter.");
 			await focus(args);
-			await xdotool("key", "--clearmodifiers", "--", args.key.split("+").map(keysym).join("+"));
+			if (injector) await injector.key(chordOfKeys(args.key.split("+")));
+			else await xdotool("key", "--clearmodifiers", "--", args.key.split("+").map(keysym).join("+"));
 			return text(`Pressed ${args.key}.`);
 		},
 		async hotkey(args) {
 			const keys = Array.isArray(args.keys) ? args.keys.filter((k): k is string => typeof k === "string" && k !== "") : [];
 			if (keys.length === 0) throw new ToolError("keys are the keys to press together, such as [\"ctrl\", \"s\"].");
 			await focus(args);
-			await xdotool("key", "--clearmodifiers", "--", keys.map(keysym).join("+"));
+			if (injector) await injector.key(chordOfKeys(keys));
+			else await xdotool("key", "--clearmodifiers", "--", keys.map(keysym).join("+"));
 			return text(`Pressed ${keys.join("+")}.`);
 		},
 		async scroll(args) {
@@ -258,7 +356,10 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 				const w = (await windows()).find((one) => one.id === args.window_id || (args.window_id === undefined && one.pid === args.pid));
 				if (w) at = { x: Math.round(w.x + w.w / 2), y: Math.round(w.y + w.h / 2) };
 			}
-			await xdotool(...(at ? ["mousemove", "--sync", String(at.x), String(at.y)] : []), "click", "--repeat", String(amount), "--delay", "30", String(SCROLL[direction]));
+			if (injector) {
+				const sign = direction === "up" || direction === "left" ? -1 : 1;
+				await injector.wheel(at ?? null, direction === "up" || direction === "down" ? { x: 0, y: sign * amount } : { x: sign * amount, y: 0 });
+			} else await xdotool(...(at ? ["mousemove", "--sync", String(at.x), String(at.y)] : []), "click", "--repeat", String(amount), "--delay", "30", String(SCROLL[direction]));
 			return text(`Scrolled ${direction} ${amount}${at ? ` at (${at.x}, ${at.y})` : ""}.`);
 		},
 		async set_value(args) {

@@ -118,7 +118,8 @@ export class RealRunner {
 			writeFileSync(path.join(spec.dir, 'waybar.json'), waybarConfig(), { mode: 0o600 })
 			writeFileSync(path.join(spec.dir, 'waybar.css'), WAYBAR_STYLE, { mode: 0o600 })
 		}
-		writeFileSync(path.join(spec.dir, 'sway.conf'), swayConfig({ geometry: spec.geometry, waybar: waybar ? waybarCommand(spec.dir) : null, terminal: spec.threadId === PRIMARY_THREAD }), { mode: 0o600 })
+		const primary = spec.threadId === PRIMARY_THREAD
+		writeFileSync(path.join(spec.dir, 'sway.conf'), swayConfig({ geometry: spec.geometry, waybar: waybar ? waybarCommand(spec.dir) : null, terminal: primary, floating: primary }), { mode: 0o600 })
 	}
 
 	async start(spec) {

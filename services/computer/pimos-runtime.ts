@@ -18,6 +18,12 @@ const NO_PROXY = "127.0.0.1,localhost,::1";
 /** How long a closed terminal's helper has to hang up the tmux client before it is killed. */
 const DETACH_MS = 3_000;
 
+/**
+ * What every session of the tmux server gets, as one command sequence: the mouse scrolls the history and selects text, a long
+ * history, and a selection is sent to the Web Terminal as OSC 52, which the browser puts on the clipboard (computer-terminal.tsx).
+ */
+const SERVER_DEFAULTS = ["set-option", "-g", "mouse", "on", ";", "set-option", "-g", "history-limit", "50000", ";", "set-option", "-s", "set-clipboard", "on"];
+
 export function checkSession(name: string): string {
 	if (!SESSION_NAME.test(name)) throw new Error("A terminal session name is 1 to 32 letters, digits, - or _");
 	return name;
@@ -136,10 +142,16 @@ export class PimOsRuntime {
 	async ensureSession(name: string): Promise<void> {
 		checkSession(name);
 		// `=` makes the name exact; without it tmux takes a prefix of one.
-		if ((await this.#tmux(["has-session", "-t", `=${name}`])).code === 0) return;
+		if ((await this.#tmux(["has-session", "-t", `=${name}`])).code === 0) {
+			// A server another client started, such as the desktop's terminal, has not had the defaults yet.
+			await this.#tmux(SERVER_DEFAULTS);
+			return;
+		}
 		// A server that outlived this process has the variables of the one before it, so the session is given the current ones.
 		const env = Object.entries(this.env()).flatMap(([key, value]) => (key === "TERM" ? [] : ["-e", `${key}=${value}`]));
-		const made = await this.#tmux(["new-session", "-d", "-s", name, "-c", this.options.root, "-x", "200", "-y", "50", ...env]);
+		// One invocation, because a server with no session ends when its command sequence does, and the defaults come before the
+		// session so its first pane gets the history limit.
+		const made = await this.#tmux(["start-server", ";", ...SERVER_DEFAULTS, ";", "new-session", "-d", "-s", name, "-c", this.options.root, "-x", "200", "-y", "50", ...env]);
 		if (made.code !== 0 && !/duplicate session/.test(made.stderr)) throw new Error(`Cannot start terminal session ${name}: ${made.stderr.trim()}`);
 		// The Web Terminal lists the sessions itself, so tmux's status line would only cost a row; `tmux set status on` brings it back.
 		if (made.code === 0) await this.#tmux(["set-option", "-t", `=${name}:`, "status", "off"]);

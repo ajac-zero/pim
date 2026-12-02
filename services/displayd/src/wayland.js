@@ -41,10 +41,36 @@ const BROWSER = 'pim-chromium'
 export const PRIMARY_THREAD = 'primary'
 
 /**
+ * What makes sway a floating desktop: windows open floating, drag by their titlebar and resize by their edges (Alt and a drag
+ * does either from anywhere in the window, `floating_modifier` above), the familiar Alt+Tab and Alt+F4 work, and the colors are
+ * a dark slate. The rules for foot and chromium come after the general ones, since the last matching rule's size is the one that stays.
+ */
+const FLOATING_DESKTOP = [
+	'# The desktop is floating and mouse-driven.',
+	'default_floating_border normal 3',
+	'titlebar_padding 10 6',
+	'font pango:Inter 10',
+	'output * bg #141821 solid_color',
+	'#                       border   background text     indicator child_border',
+	'client.focused          #5b6b8c  #2b3345   #ffffff  #5b6b8c   #5b6b8c',
+	'client.focused_inactive #2a3040  #1c212d   #8b93a7  #2a3040   #2a3040',
+	'client.unfocused        #2a3040  #1c212d   #6b7386  #2a3040   #2a3040',
+	'for_window [app_id=".*"] floating enable',
+	'for_window [class=".*"] floating enable',
+	'for_window [app_id="foot"] resize set 960 600, move position center',
+	'for_window [app_id="chromium"] resize set 1120 720, move position center',
+	'bindsym Mod1+Tab focus next',
+	'bindsym Mod1+F4 kill',
+	'',
+]
+
+/**
  * sway's configuration for one display. `waybar` is the command that runs waybar in the bar, or null where it is not
  * installed, which leaves sway's own small bar. `terminal` opens a terminal on the first workspace when the display starts.
+ * `floating` makes it the person's mouse-driven desktop: every window floats, with a titlebar and borders to drag, and apps open
+ * centered at a usable size; an agent's display keeps sway's plain tiling, where its windows are laid out for it.
  */
-export function swayConfig({ geometry, waybar = null, terminal = false }) {
+export function swayConfig({ geometry, waybar = null, terminal = false, floating = false }) {
 	if (!/^\d+x\d+$/.test(geometry)) throw new Error(`geometry ${geometry} is not WIDTHxHEIGHT`)
 	const lines = [
 		'# Written by displayd for one display; it is rewritten each time the display starts.',
@@ -84,26 +110,33 @@ export function swayConfig({ geometry, waybar = null, terminal = false }) {
 		'for_window [app_id="xdg-desktop-portal-gtk"] floating enable',
 		'',
 	)
+	if (floating) lines.push(...FLOATING_DESKTOP)
 	if (terminal) lines.push(`exec ${TERMINAL}`, '')
 	if (waybar) lines.push(`exec_always ${waybar}`)
 	else lines.push('bar {', '\tposition top', '\tstatus_command while :; do date +"%a %H:%M"; sleep 30; done', '}')
 	return `${lines.join('\n')}\n`
 }
 
-/** waybar's configuration: the workspaces and buttons that open a terminal and the browser on the left, the focused window's title, the time. */
+/**
+ * waybar's configuration, a desktop's bar: buttons that open a terminal and the browser, then a button for each open window
+ * (click focuses it, middle-click closes it) on the left; the focused window's title in the middle; a button that closes it
+ * and the time on the right.
+ */
 export function waybarConfig() {
 	return `${JSON.stringify(
 		{
 			layer: 'top',
 			position: 'top',
-			height: 22,
-			'modules-left': ['sway/workspaces', 'custom/terminal', 'custom/browser'],
+			height: 34,
+			spacing: 6,
+			'modules-left': ['custom/terminal', 'custom/browser', 'wlr/taskbar'],
 			'modules-center': ['sway/window'],
-			'modules-right': ['clock'],
-			'sway/workspaces': { 'disable-scroll': true, 'all-outputs': true },
+			'modules-right': ['custom/close', 'clock'],
 			'custom/terminal': { format: 'Terminal', tooltip: false, 'on-click': TERMINAL },
 			'custom/browser': { format: 'Browser', tooltip: false, 'on-click': BROWSER },
+			'wlr/taskbar': { format: '{icon} {app_id}', 'icon-size': 16, 'tooltip-format': '{title}', 'all-outputs': true, 'on-click': 'activate', 'on-click-middle': 'close' },
 			'sway/window': { 'max-length': 80 },
+			'custom/close': { format: '✕ Close', tooltip: false, 'on-click': 'swaymsg kill' },
 			clock: { format: '{:%a %H:%M}' },
 		},
 		null,
@@ -111,13 +144,16 @@ export function waybarConfig() {
 	)}\n`
 }
 
-export const WAYBAR_STYLE = `* { font-family: Inter, sans-serif; font-size: 12px; min-height: 0; }
-window#waybar { background: #1d1f21; color: #c5c8c6; }
-#workspaces button { padding: 0 8px; color: #8a8d8b; border-radius: 0; }
-#workspaces button.focused { color: #ffffff; background: #373b41; }
-#clock, #window { padding: 0 10px; }
-#custom-terminal, #custom-browser { padding: 0 10px; margin: 2px 2px; color: #c5c8c6; background: #373b41; border-radius: 3px; }
-#custom-terminal:hover, #custom-browser:hover { background: #4b5058; }
+export const WAYBAR_STYLE = `* { font-family: Inter, sans-serif; font-size: 13px; min-height: 0; border: none; border-radius: 0; }
+window#waybar { background: #11151e; color: #c9d1e0; }
+#custom-terminal, #custom-browser, #custom-close, #taskbar button { padding: 0 12px; margin: 4px 0 4px 6px; color: #c9d1e0; background: #232a3a; border-radius: 8px; }
+#custom-terminal:hover, #custom-browser:hover, #taskbar button:hover { background: #333d54; }
+#custom-close { color: #f0a3a3; margin: 4px 0; }
+#custom-close:hover { color: #ffffff; background: #b04a4a; }
+#taskbar button { margin-left: 4px; }
+#taskbar button.active { color: #ffffff; background: #3d4b6b; }
+#window { padding: 0 12px; color: #8b93a7; }
+#clock { padding: 0 14px 0 6px; color: #ffffff; }
 `
 
 /** The command that starts waybar from sway's configuration, where it is installed. */

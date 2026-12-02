@@ -2,7 +2,10 @@
 """What Pim's desktop driver (desktop-driver.ts) reads and does through the display's accessibility bus (AT-SPI) and GDK.
 
 One command a run: `desktop-atspi.py <command>` with its arguments as JSON on stdin, and its answer as JSON on stdout. It runs in the
-display's environment (DISPLAY, XAUTHORITY, DBUS_SESSION_BUS_ADDRESS), which displayd's supervisor gives the driver.
+display's environment (DISPLAY, XAUTHORITY, DBUS_SESSION_BUS_ADDRESS), which displayd's supervisor gives the driver. On a Wayland display
+(DISPLAYD_BACKEND=wayland) the accessibility bus is the same private one, so `apps`, `tree` and `act` read and do the same; the screen is
+grim's there, taken by the driver, and `screenshot` is the X display's. A native Wayland toolkit gives an element's extents within its
+window, which the driver puts on the screen by the window's place.
 
 - screenshot {quality}: the whole screen as a JPEG, base64.
 - apps {}: the apps on the accessibility bus, with their pids and top-level windows.

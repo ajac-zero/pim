@@ -7,7 +7,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { desktopDriver, driverServer, parseWindows } from "../desktop-driver";
+import { type DesktopHost, desktopDriver, driverServer, parseSwayTree, parseWindows, pngSize } from "../desktop-driver";
 import { DisplayClient } from "../pim-computer";
 
 function freePort(): Promise<number> {
@@ -91,6 +91,209 @@ describe("Pim's desktop driver on parsing", () => {
 		} finally {
 			await new Promise<void>((resolve) => server.close(() => resolve()));
 		}
+	});
+});
+
+/** sway's tree as `swaymsg -t get_tree` gives it: the workspaces of one output, with a split of two windows, a floating dialog and a window in the scratchpad. */
+const SWAY_TREE = JSON.stringify({
+	id: 1,
+	type: "root",
+	nodes: [
+		{
+			id: 2,
+			type: "output",
+			name: "HEADLESS-1",
+			nodes: [
+				{
+					id: 3,
+					type: "workspace",
+					name: "1: Main",
+					nodes: [
+						{
+							id: 10,
+							type: "con",
+							name: null,
+							nodes: [
+								{ id: 11, type: "con", name: "foot", pid: 100, focused: false, visible: true, rect: { x: 0, y: 22, width: 640, height: 778 }, window_rect: { x: 1, y: 1, width: 638, height: 776 }, nodes: [], floating_nodes: [] },
+								{ id: 12, type: "con", name: "Pim desktop test", pid: 200, focused: true, visible: true, rect: { x: 640, y: 22, width: 640, height: 778 }, window_rect: { x: 1, y: 1, width: 638, height: 776 }, nodes: [], floating_nodes: [] },
+							],
+							floating_nodes: [],
+						},
+					],
+					floating_nodes: [{ id: 13, type: "floating_con", name: "Save as", pid: 200, focused: false, visible: true, rect: { x: 300, y: 200, width: 400, height: 300 }, window_rect: { x: 2, y: 2, width: 396, height: 296 }, nodes: [], floating_nodes: [] }],
+				},
+				{ id: 4, type: "workspace", name: "4: Browser", nodes: [{ id: 14, type: "con", name: "Chromium", pid: 300, visible: false, rect: { x: 0, y: 22, width: 1280, height: 778 }, nodes: [], floating_nodes: [] }], floating_nodes: [] },
+			],
+			floating_nodes: [],
+		},
+	],
+	floating_nodes: [],
+});
+
+/** A PNG's first bytes: its signature and the header chunk, which says how large it is. */
+const png = (width: number, height: number) => {
+	const bytes = new Uint8Array(33);
+	bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+	new DataView(bytes.buffer).setUint32(16, width);
+	new DataView(bytes.buffer).setUint32(20, height);
+	return bytes;
+};
+
+describe("Pim's desktop driver on parsing a Wayland display", () => {
+	it("reads sway's tree: the windows with their workspaces, where their contents start, and the one in focus", () => {
+		const { windows, focused } = parseSwayTree(SWAY_TREE);
+		// The split that holds two windows is not one; the floating dialog and the window of another workspace are.
+		expect(windows.map((w) => [w.id, w.pid, w.title, w.workspace, w.visible])).toEqual([
+			[11, 100, "foot", "1: Main", true],
+			[12, 200, "Pim desktop test", "1: Main", true],
+			[13, 200, "Save as", "1: Main", true],
+			[14, 300, "Chromium", "4: Browser", false],
+		]);
+		expect(windows[1]).toMatchObject({ x: 640, y: 22, w: 640, h: 778, content: { x: 641, y: 23 } });
+		expect(windows[2]?.content).toEqual({ x: 302, y: 202 });
+		expect(focused).toBe(12);
+		expect(parseSwayTree("not json")).toEqual({ windows: [], focused: undefined });
+	});
+
+	it("reads a PNG's size from its header", () => {
+		expect(pngSize(png(1280, 800))).toEqual({ width: 1280, height: 800 });
+		// As a view into a larger buffer, as a read file's bytes are.
+		const inside = new Uint8Array(100);
+		inside.set(png(1920, 1080), 10);
+		expect(pngSize(inside.subarray(10))).toEqual({ width: 1920, height: 1080 });
+	});
+});
+
+describe("Pim's desktop driver on a Wayland display, with its programs stood in for", () => {
+	/** The programs the driver runs, recorded, with the answers a display would give. */
+	function rig(env: Record<string, string> = { WAYLAND_DISPLAY: "wayland-1", SWAYSOCK: "/run/sway.sock" }) {
+		const ran: string[] = [];
+		const helperAnswers: Record<string, unknown> = {};
+		const host: DesktopHost = {
+			env,
+			async run(command, args) {
+				if (command === "python3") {
+					ran.push(`atspi ${args[1]}`);
+					return JSON.stringify({ ok: helperAnswers[args[1]!] });
+				}
+				ran.push([command, ...args].join(" "));
+				if (command === "swaymsg" && args.includes("get_tree")) return SWAY_TREE;
+				if (command === "wmctrl") return "0x00200003  0 13780  441  327  400  200  host Window\n";
+				if (command === "xdotool" && args[0] === "getactivewindow") return "2097155\n";
+				return "";
+			},
+			async runBinary(command, args) {
+				ran.push([command, ...args].join(" "));
+				return png(1280, 800);
+			},
+			async start() {
+				throw new Error("not here");
+			},
+		};
+		return { driver: desktopDriver(host), ran, helperAnswers };
+	}
+	const text = (result: { content: readonly unknown[] }) => (result.content as { type: string; text?: string }[]).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+
+	it("looks at the desktop with grim, and lists the windows sway has, with their workspaces", async () => {
+		const { driver, ran } = rig();
+		const result = await driver.call("get_desktop_state", {});
+		expect(result.isError).toBeUndefined();
+		expect(ran).toContain("grim -");
+		expect(ran.some((line) => /wmctrl|xdotool/.test(line))).toBe(false);
+		const image = result.content[0] as { type: string; mimeType: string; data: string };
+		expect(image).toMatchObject({ type: "image", mimeType: "image/png" });
+		expect(Buffer.from(image.data, "base64")).toEqual(Buffer.from(png(1280, 800)));
+		expect(text(result)).toBe(
+			[
+				"The desktop, 1280×800; x and y in desktop_act are this screenshot's pixels.",
+				"Windows:",
+				'- window_id 11, pid 100: "foot" at (0, 22), 640×778, workspace "1: Main"',
+				'- window_id 12, pid 200: "Pim desktop test" at (640, 22), 640×778, workspace "1: Main" (active)',
+				'- window_id 13, pid 200: "Save as" at (300, 200), 400×300, workspace "1: Main"',
+				'- window_id 14, pid 300: "Chromium" at (0, 22), 1280×778, workspace "4: Browser" (not showing)',
+			].join("\n"),
+		);
+	});
+
+	it("clicks with sway's pointer: focus the window by its container, move, press and let go", async () => {
+		const { driver, ran } = rig();
+		await driver.call("click", { x: 120, y: 340, window_id: 14 });
+		expect(ran.filter((line) => !line.includes("get_tree"))).toEqual([
+			"swaymsg [con_id=14] focus",
+			"swaymsg --quiet seat seat0 cursor set 120 340; seat seat0 cursor press button1",
+			"swaymsg --quiet seat seat0 cursor set 120 340; seat seat0 cursor release button1",
+		]);
+		ran.length = 0;
+		expect(text(await driver.call("right_click", { x: 5, y: 6 }))).toBe("Right-clicked (5, 6).");
+		expect(ran.filter((line) => /button/.test(line)).map((line) => line.replace(/.*; /, ""))).toEqual(["seat seat0 cursor press button3", "seat seat0 cursor release button3"]);
+		ran.length = 0;
+		expect(text(await driver.call("double_click", { x: 5, y: 6 }))).toBe("Double-clicked (5, 6).");
+		expect(ran.filter((line) => /press button1/.test(line))).toHaveLength(2);
+		expect((await driver.call("click", { x: 1, y: 1, window_id: 999 })).isError).toBe(true);
+	});
+
+	it("types and presses keys through wtype where the display has no input helper, names as an agent writes them", async () => {
+		const { driver, ran } = rig();
+		await driver.call("type_text", { text: "héllo" });
+		await driver.call("press_key", { key: "enter" });
+		await driver.call("press_key", { key: "ctrl+shift+T" });
+		await driver.call("hotkey", { keys: ["cmd", "Page_Down"] });
+		await driver.call("hotkey", { keys: ["alt", "F4"] });
+		expect(ran.filter((line) => line.startsWith("wtype"))).toEqual([
+			"wtype -s 30 -- héllo",
+			"wtype -s 30 -k Return",
+			"wtype -s 30 -M ctrl -M shift -k t -m shift -m ctrl",
+			"wtype -s 30 -M logo -k Next -m logo",
+			"wtype -s 30 -M alt -k F4 -m alt",
+		]);
+		const modifiersOnly = await driver.call("hotkey", { keys: ["ctrl", "shift"] });
+		expect(modifiersOnly.isError).toBe(true);
+		expect(text(modifiersOnly)).toMatch(/Name a key/);
+	});
+
+	it("scrolls with sway's wheel buttons at the place named, or where the pointer is", async () => {
+		const { driver, ran } = rig();
+		expect(text(await driver.call("scroll", { direction: "down", amount: 3, x: 50, y: 60 }))).toBe("Scrolled down 3 at (50, 60).");
+		expect(ran.at(-1)).toBe("swaymsg --quiet seat seat0 cursor set 50 60; seat seat0 cursor press button5; seat seat0 cursor press button5; seat seat0 cursor press button5");
+		await driver.call("scroll", { direction: "left", amount: 1 });
+		expect(ran.at(-1)).toBe("swaymsg --quiet seat seat0 cursor press button6");
+		expect((await driver.call("scroll", { direction: "sideways" })).isError).toBe(true);
+	});
+
+	it("adds the window's place to what a native Wayland toolkit says of its elements, which it gives within the window", async () => {
+		const { driver, ran, helperAnswers } = rig();
+		// The accessibility bus puts the window's frame at (0, 0): a toolkit that doesn't know where its window is.
+		helperAnswers.tree = {
+			app: "app.py",
+			window: "Pim desktop test",
+			cut: false,
+			elements: [
+				{ path: [0], role: "frame", name: "Pim desktop test", states: [], actions: [], x: 0, y: 0, w: 638, h: 776 },
+				{ path: [0, 1], role: "button", name: "Count", states: [], actions: ["click"], x: 0, y: 46, w: 638, h: 34 },
+				{ path: [0, 2], role: "label", name: "hidden", states: [], actions: [], x: 0, y: 0, w: 0, h: 0 },
+			],
+		};
+		const read = text(await driver.call("get_window_state", { pid: 200 }));
+		expect(read).toContain('[1] frame "Pim desktop test" at (641, 23) 638×776');
+		expect(read).toContain('[2] button "Count" at (641, 69) 638×34');
+		// An element with no place on the screen has none still.
+		expect(read).toContain('[3] label "hidden" at (0, 0) 0×0');
+		// Acting on it goes to the middle of where it is on the screen.
+		helperAnswers.act = { x: 0, y: 46, w: 638, h: 34 };
+		ran.length = 0;
+		expect(text(await driver.call("click", { element_token: "s1:2", pid: 200 }))).toBe('Clicked button "Count" at (960, 86).');
+		expect(ran.filter((line) => /cursor press/.test(line))).toEqual(["swaymsg --quiet seat seat0 cursor set 960 86; seat seat0 cursor press button1"]);
+	});
+
+	it("still drives an X display with wmctrl and xdotool", async () => {
+		const { driver, ran } = rig({ DISPLAY: ":100" });
+		await driver.call("click", { x: 10, y: 20 });
+		await driver.call("press_key", { key: "ctrl+s" });
+		await driver.call("list_apps", {});
+		expect(ran).toContain("xdotool mousemove --sync 10 20 click 1");
+		expect(ran).toContain("xdotool key --clearmodifiers -- ctrl+s");
+		expect(ran).toContain("wmctrl -lpG");
+		expect(ran.some((line) => line.startsWith("swaymsg") || line.startsWith("grim") || line.startsWith("wtype"))).toBe(false);
 	});
 });
 

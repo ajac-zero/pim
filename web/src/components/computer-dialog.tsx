@@ -91,6 +91,9 @@ export function ComputerDialog({
     if (open) setTerminal(initialTerminal);
   }, [open, initialTerminal]);
   const [latency, setLatency] = useState<ScreenLatency | null>(null);
+  // Keeping the browser's own shortcuts for the desktop is for the person to ask for; a Mac's ⌘ is Ctrl's on Linux, which is on by default there.
+  const [captureKeys, setCaptureKeys] = useState(false);
+  const [cmdToCtrl, setCmdToCtrl] = useState(isMac);
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -125,6 +128,14 @@ export function ComputerDialog({
                 displays={displays}
                 selected={selected?.threadId ?? null}
                 onSelect={setPicked}
+              />
+            )}
+            {!terminal && live && (
+              <KeyToggles
+                captureKeys={captureKeys}
+                cmdToCtrl={cmdToCtrl}
+                onCaptureKeys={setCaptureKeys}
+                onCmdToCtrl={setCmdToCtrl}
               />
             )}
             {!terminal && live && latency && <Latency latency={latency} />}
@@ -187,6 +198,8 @@ export function ComputerDialog({
               <Desktop
                 display={selected?.threadId ?? null}
                 input={!selected || selected.control === "user"}
+                captureKeys={captureKeys}
+                cmdToCtrl={cmdToCtrl}
                 onLatency={setLatency}
               />
             ) : (
@@ -310,6 +323,75 @@ function TakeOver({
   );
 }
 
+/** Whether this is a Mac, whose ⌘ is where a Linux desktop has Ctrl. */
+function isMac(): boolean {
+  return /Mac|iPhone|iPad/.test(navigator.userAgent);
+}
+
+/**
+ * How your keyboard reaches the desktop, as two compact toggles: keeping the browser's shortcuts (Ctrl/⌘+W, Alt+Tab, Escape...) for the desktop, and
+ * making a Mac's ⌘ shortcuts Ctrl's. A dot says Capture Keys is on. A phone has no keyboard for them, so they are left out there.
+ */
+function KeyToggles({
+  captureKeys,
+  cmdToCtrl,
+  onCaptureKeys,
+  onCmdToCtrl,
+}: {
+  captureKeys: boolean;
+  cmdToCtrl: boolean;
+  onCaptureKeys: (on: boolean) => void;
+  onCmdToCtrl: (on: boolean) => void;
+}) {
+  const { t } = useI18n();
+  const toggle = (
+    on: boolean,
+    label: string,
+    hint: string,
+    onChange: (on: boolean) => void,
+    dot = false,
+  ) => (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          aria-pressed={on}
+          onClick={() => onChange(!on)}
+          className={cn(
+            "flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            on
+              ? "border-foreground/30 bg-accent font-medium text-foreground"
+              : "border-transparent text-muted-foreground hover:bg-accent/50",
+          )}
+        >
+          {dot && on && <span className="size-1.5 rounded-full bg-link" />}
+          {label}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-64">{hint}</TooltipContent>
+    </Tooltip>
+  );
+  return (
+    <TooltipProvider>
+      <div className="hidden shrink-0 items-center gap-1 sm:flex">
+        {toggle(
+          captureKeys,
+          t("computerCaptureKeys"),
+          t("computerCaptureKeysHint"),
+          onCaptureKeys,
+          true,
+        )}
+        {toggle(
+          cmdToCtrl,
+          t("computerCmdToCtrl"),
+          t("computerCmdToCtrlHint"),
+          onCmdToCtrl,
+        )}
+      </div>
+    </TooltipProvider>
+  );
+}
+
 /** The round trip to the computer, which the desktop's stream times, with its two parts on hover or focus. */
 function Latency({ latency }: { latency: ScreenLatency }) {
   const { t } = useI18n();
@@ -414,12 +496,17 @@ function NotLive({ status }: { status: ComputerStatus }) {
 function Desktop({
   display,
   input,
+  captureKeys,
+  cmdToCtrl,
   onLatency,
 }: {
   /** The chat whose display it shows, or null for the primary desktop. */
   display: string | null;
   /** Whether what you do goes to it; a chat's display is watched only until you take it over. */
   input: boolean;
+  /** Whether the browser's own shortcuts go to it, and whether a Mac's ⌘ is Ctrl's there. */
+  captureKeys: boolean;
+  cmdToCtrl: boolean;
   onLatency: (latency: ScreenLatency | null) => void;
 }) {
   const { t } = useI18n();
@@ -443,11 +530,20 @@ function Desktop({
     host.append(screen.canvas);
     screen.observe(setState, onLatency);
     screen.canvas.focus({ preventScroll: true });
+    // The desktop is the size of the space it is shown in, where its stream can make it so.
+    const size = new ResizeObserver(([entry]) => {
+      if (entry)
+        screen.sendResize(entry.contentRect.width, entry.contentRect.height);
+    });
+    size.observe(host);
     return () => {
+      size.disconnect();
       screen.observe(
         () => {},
         () => {},
       );
+      // The keyboard goes back to the browser; the stream may outlive the dialog.
+      screen.setKeyboardCapture(false);
       screen.releaseKeys();
       screen.canvas.remove();
       onLatency(null);
@@ -460,6 +556,12 @@ function Desktop({
   useEffect(() => {
     shown.current?.setInput(input);
   }, [input, attempt, display]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new attempt or display is a new screen to tell.
+  useEffect(() => {
+    shown.current?.setMacCmdToCtrl(cmdToCtrl);
+    shown.current?.setKeyboardCapture(captureKeys);
+  }, [cmdToCtrl, captureKeys, attempt, display]);
 
   useEffect(() => {
     holder.current?.querySelector("canvas")?.setAttribute("aria-label", label);

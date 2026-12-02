@@ -1,0 +1,37 @@
+# The Debian packages of the Wayland desktop that displayd runs under DISPLAYD_BACKEND=wayland (services/displayd/README.md).
+# One per line; blank lines and # comments are ignored. In a Dockerfile:
+#
+#   COPY deploy/pimos-wayland.packages /tmp/pimos-wayland.packages
+#   RUN apt-get update \
+#       && grep -vE '^\s*(#|$)' /tmp/pimos-wayland.packages | xargs apt-get install -y --no-install-recommends \
+#       && rm -rf /var/lib/apt/lists/* /tmp/pimos-wayland.packages
+#
+# and start displayd with DISPLAYD_BACKEND=wayland. The X11 backend (Xvnc and openbox) needs none of these.
+
+# The compositor: headless sway, with XWayland for X11 and Java apps, a bar, a terminal and the multiplexer Alt+Return attaches it to.
+sway
+xwayland
+waybar
+foot
+tmux
+fonts-dejavu-core
+
+# The display's session bus and accessibility bus (AT-SPI), and what Pim's desktop driver reads them with (services/computer/desktop-atspi.py).
+dbus
+at-spi2-core
+python3
+python3-gi
+gir1.2-atspi-2.0
+
+# The keyboard and pointer a headless sway lacks (services/displayd/src/wayland-input.py): its keymap comes from libxkbcommon and xkb-data,
+# and the characters it has no key for are typed with wtype.
+libxkbcommon0
+xkb-data
+wtype
+
+# The stream and the screenshots (services/computer/wayland-media.ts, desktop-driver.ts): wf-recorder encodes H.264, grim and ffmpeg stand in for
+# it where it isn't installed, and wl-clipboard is the clipboard both ways.
+wf-recorder
+ffmpeg
+grim
+wl-clipboard

@@ -840,6 +840,12 @@ const translations = {
     computerNoScreen:
       "Your computer doesn't share its desktop. Run pim-computer in its desktop session, with cua-spacesd, to use it here.",
     computerFullScreen: "Full screen",
+    computerCaptureKeys: "Capture Keys",
+    computerCaptureKeysHint:
+      "Send the browser's own shortcuts (Ctrl/⌘+W, Ctrl/⌘+T, Alt+Tab, Ctrl+L, Escape) to the desktop while it has the keyboard. Where your browser can't, they stay the browser's.",
+    computerCmdToCtrl: "⌘→Ctrl",
+    computerCmdToCtrlHint:
+      "Make ⌘+C, V, X, Z, A, F, L, T, W, R, S, P and K work as Ctrl's on the desktop, which is what its apps expect. A Ctrl you press yourself stays Ctrl.",
     computerLatency: "{total}\u00a0ms",
     computerLatencyDetail:
       "Round trip to your computer: {pim}\u00a0ms between you and Pim, {computer}\u00a0ms between Pim and your computer.",
@@ -3032,6 +3038,12 @@ const translations = {
     computerNoScreen:
       "Tu computadora no comparte su escritorio. Ejecuta pim-computer en su sesión de escritorio, con cua-spacesd, para usarla aquí.",
     computerFullScreen: "Pantalla completa",
+    computerCaptureKeys: "Capturar teclas",
+    computerCaptureKeysHint:
+      "Envía al escritorio los atajos del propio navegador (Ctrl/⌘+W, Ctrl/⌘+T, Alt+Tab, Ctrl+L, Escape) mientras tiene el teclado. Donde tu navegador no puede, siguen siendo del navegador.",
+    computerCmdToCtrl: "⌘→Ctrl",
+    computerCmdToCtrlHint:
+      "Hace que ⌘+C, V, X, Z, A, F, L, T, W, R, S, P y K funcionen como Ctrl en el escritorio, que es lo que esperan sus aplicaciones. Un Ctrl que pulsas tú sigue siendo Ctrl.",
     computerLatency: "{total}\u00a0ms",
     computerLatencyDetail:
       "Ida y vuelta hasta tu computadora: {pim}\u00a0ms entre tú y Pim, {computer}\u00a0ms entre Pim y tu computadora.",

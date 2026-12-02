@@ -155,3 +155,43 @@ it("opens a headless managed computer directly in Terminal", async () => {
   expect(await screen.findByText("Interactive guest PTY")).toBeTruthy();
   expect(screen.queryByRole("navigation", { name: "Displays" })).toBeNull();
 });
+
+describe("how the keyboard reaches the desktop", () => {
+  const userAgent = (value: string) =>
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value,
+    });
+  afterEach(() => Reflect.deleteProperty(navigator, "userAgent"));
+
+  it("offers Capture Keys, off, and ⌘→Ctrl, on for a Mac and off elsewhere, while the desktop is shown", async () => {
+    userAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+    pim("none");
+    mount(<ComputerDialog open onOpenChange={() => {}} />);
+    const capture = await screen.findByRole("button", { name: "Capture Keys" });
+    const cmd = screen.getByRole("button", { name: "⌘→Ctrl" });
+    expect(capture.getAttribute("aria-pressed")).toBe("false");
+    expect(cmd.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(capture);
+    fireEvent.click(cmd);
+    expect(capture.getAttribute("aria-pressed")).toBe("true");
+    expect(cmd.getAttribute("aria-pressed")).toBe("false");
+    cleanup();
+    userAgent("Mozilla/5.0 (X11; Linux x86_64) Chrome/130");
+    pim("none");
+    mount(<ComputerDialog open onOpenChange={() => {}} />);
+    expect(
+      (await screen.findByRole("button", { name: "⌘→Ctrl" })).getAttribute(
+        "aria-pressed",
+      ),
+    ).toBe("false");
+  });
+
+  it("offers them for the desktop only, not the terminal", async () => {
+    pim("none");
+    mount(<ComputerDialog open onOpenChange={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Terminal" }));
+    expect(screen.queryByRole("button", { name: "Capture Keys" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "⌘→Ctrl" })).toBeNull();
+  });
+});

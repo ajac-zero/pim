@@ -1,0 +1,25 @@
+# PimOS: the managed computer (`PIM_COMPUTER_BACKEND=pimos`, docs/operations.md "PimOS, the native managed computer") as one Linux container for a space.
+# Commands run natively in /workspace as the unprivileged `node` user, Web Terminals are tmux sessions that keep their processes when a view closes, and an
+# app's backend is reached on 127.0.0.1 as on any Linux machine. It is built for the host's own architecture and emulates nothing. Unlike deploy/Dockerfile.computer it
+# has no displayd or virtual display, so the desktop tools are unavailable; the agents' browser is one headless Chromium. It carries no Pim server code and no credentials; it dials out
+# to the stack with the `pimc_` token of the space it belongs to.
+#
+# /workspace is the one data volume. The shell's home is /workspace/.home inside it, so dotfiles, tmux's configuration and the tools people install into their home survive a rebuilt container,
+# while the Files view of /workspace stays clean (the home is a dot folder) and a volume of an earlier backend needs no migration.
+#
+#   docker build -f deploy/Dockerfile.pimos -t pimos:local .
+FROM node:26-bookworm-slim
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends tmux git ripgrep jq curl python3 ca-certificates fonts-noto-color-emoji chromium procps util-linux \
+	&& rm -rf /var/lib/apt/lists/*
+# Chromium's own sandbox needs user namespaces, which the container's dropped capabilities and seccomp profile deny; the container is the boundary here (and is not a sandbox for agent code).
+RUN printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' > /usr/local/bin/pim-chromium && chmod +x /usr/local/bin/pim-chromium
+COPY services/computer /app/computer
+# Named volumes mounted here take this owner on first use, so the unprivileged user can write them.
+RUN mkdir -p /workspace /var/lib/pim-browser && chown node:node /workspace /var/lib/pim-browser
+ENV PIM_COMPUTER_BACKEND=pimos PIM_WORKSPACE=/workspace PIM_BROWSER_DATA_DIR=/var/lib/pim-browser PIM_CHROME=/usr/local/bin/pim-chromium \
+	HOME=/workspace/.home XDG_CONFIG_HOME=/workspace/.home/.config XDG_CACHE_HOME=/workspace/.home/.cache \
+	SHELL=/bin/bash LANG=C.UTF-8
+USER node
+WORKDIR /workspace
+ENTRYPOINT ["node", "/app/computer/pim-computer.ts"]

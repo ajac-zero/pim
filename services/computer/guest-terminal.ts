@@ -8,26 +8,41 @@ export type GuestPty = {
 	close(): Promise<void>;
 	ended: Promise<unknown>;
 };
+/** What keeps terminal sessions beyond a view of them (tmux on a PimOS computer): a computer without it has none, and closing a view hangs up its shell. */
+export type Persistence = { list(): Promise<string[]>; kill(session: string): Promise<boolean> };
 type Session = { pty: GuestPty; reader: ReadableStreamDefaultReader<Uint8Array>; bytes: Buffer; offset: number; processEnded: boolean; outputDrained: boolean; closed: boolean; timer?: ReturnType<typeof setTimeout>; wake?: () => void; reading: boolean; sequence: number; drain?: () => void };
 const LEASE_MS = 30_000;
 const MAX_BYTES = 262_144;
+/** How many views of terminals a computer has open at once. */
+const MAX_VIEWS = 8;
 
 /** A computer-local lease: no host shell, credentials, or externally reachable listener. */
 export class GuestTerminals {
 	#sessions = new Map<string, Session>();
 	#opening = false;
-	#spawn: (cols: number, rows: number) => Promise<GuestPty>;
-	constructor(spawn: (cols: number, rows: number) => Promise<GuestPty>) { this.#spawn = spawn; }
+	#spawn: (cols: number, rows: number, session?: string) => Promise<GuestPty>;
+	#persistence?: Persistence;
+	constructor(spawn: (cols: number, rows: number, session?: string) => Promise<GuestPty>, persistence?: Persistence) { this.#spawn = spawn; this.#persistence = persistence; }
+	get persistent() { return this.#persistence !== undefined; }
+	/** The sessions that are kept, with or without a view of them. */
+	async sessions() { return { persistent: this.persistent, sessions: await this.#persistence?.list() ?? [] }; }
+	/** Ends a kept session and what runs in it; its views end with it. */
+	async kill(session: string) {
+		if (!this.#persistence) throw new Error("This computer's terminals are not persistent");
+		return { killed: await this.#persistence.kill(session) };
+	}
 	#renew(id: string, session: Session) {
 		clearTimeout(session.timer);
 		session.timer = setTimeout(() => { void this.close(id).catch(() => {}); }, LEASE_MS);
 		session.timer.unref();
 	}
-	async open(cols: number, rows: number) {
-		if (this.#opening || this.#sessions.size >= 2) throw new Error("Close an existing terminal before opening another");
+	/** Opens a view: of the named session when this computer keeps them (`main` by default), or of a new shell. */
+	async open(cols: number, rows: number, name?: string) {
+		if (this.#opening || this.#sessions.size >= MAX_VIEWS) throw new Error("Close an existing terminal before opening another");
+		if (name !== undefined && !this.#persistence) throw new Error("This computer's terminals are not persistent");
 		this.#opening = true;
 		try {
-			const pty = await this.#spawn(cols, rows);
+			const pty = await (name === undefined ? this.#spawn(cols, rows) : this.#spawn(cols, rows, name));
 			const id = randomUUID();
 			const reader = pty.output.getReader();
 			const session: Session = { pty, reader, bytes: Buffer.alloc(0), offset: 0, processEnded: false, outputDrained: false, closed: false, reading: false, sequence: 0 };

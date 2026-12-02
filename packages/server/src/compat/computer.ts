@@ -189,7 +189,16 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 		route("POST", "/api/computer/terminal", async (ctx) => {
 			const { computer } = await withComputer(ctx, "shell");
 			const b = await ctx.json();
-			return ok(await computer.call("pty_open", { cols: b.cols, rows: b.rows }, 60_000), 200, noStore);
+			return ok(await computer.call("pty_open", { cols: b.cols, rows: b.rows, ...(b.session === undefined ? {} : { session: b.session }) }, 60_000), 200, noStore);
+		}),
+		// The sessions a computer keeps beyond a view of them (`persistent`), and ending one; a computer without them says so.
+		route("GET", "/api/computer/terminal/sessions", async (ctx) => {
+			const { computer } = await withComputer(ctx, "shell");
+			return ok(await computer.call("pty_sessions", {}, 15_000), 200, noStore);
+		}),
+		route("DELETE", "/api/computer/terminal/sessions", async (ctx) => {
+			const { computer } = await withComputer(ctx, "shell");
+			return ok(await computer.call("pty_kill", { session: ctx.url.searchParams.get("session") }, 15_000), 200, noStore);
 		}),
 		route("GET", "/api/computer/terminal", async (ctx) => {
 			const { computer } = await withComputer(ctx, "shell");

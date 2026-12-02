@@ -68,6 +68,11 @@ export class PimOsRuntime {
 			await fs.copyFile(path.join("/etc/skel", file), path.join(this.home, file), fs.constants.COPYFILE_EXCL).catch(() => {});
 		}
 	}
+	/** `PATH` with what people install into their home (mise's shims, then `~/.local/bin`) ahead of the system's, once. */
+	path(inherited: string): string {
+		const first = [path.join(this.home, ".local/share/mise/shims"), path.join(this.home, ".local/bin")];
+		return [...new Set([...first, ...inherited.split(":").filter((dir) => dir !== "")])].join(":");
+	}
 	/**
 	 * The environment of a command or terminal: `$TMPDIR` is the agent's own when `thread` names one. `thread` is the chat the command is for, so it is also `$PIM_CHAT_ID`, and
 	 * `agent` is `$PIM_AGENT_ID`: where the `pim` command (docs/pimos-hooks.md) says which chat and agent it speaks for. `$PIM_OS_SOCK`, where the hook daemon listens, is
@@ -77,10 +82,14 @@ export class PimOsRuntime {
 		const inherited = this.options.env ?? process.env;
 		const proxy = this.options.proxyUrl;
 		const env: Record<string, string> = {
-			PATH: inherited.PATH ?? DEFAULT_PATH,
+			PATH: this.path(inherited.PATH ?? DEFAULT_PATH),
 			HOME: this.home,
 			XDG_CONFIG_HOME: path.join(this.home, ".config"),
 			XDG_CACHE_HOME: path.join(this.home, ".cache"),
+			// mise (https://mise.jdx.dev) installs CLIs and runtimes into the home, so they outlast a rebuilt container.
+			MISE_DATA_DIR: path.join(this.home, ".local/share/mise"),
+			MISE_CONFIG_DIR: path.join(this.home, ".config/mise"),
+			MISE_CACHE_DIR: path.join(this.home, ".cache/mise"),
 			PIM_WORKSPACE: this.options.root,
 			LANG: inherited.LANG ?? "C.UTF-8",
 			TERM: "xterm-256color",

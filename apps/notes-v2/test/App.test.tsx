@@ -154,16 +154,51 @@ it("asks before switching away from an unsaved note and preserves the draft on r
   const editor = await screen.findByRole("textbox", { name: "Markdown text" });
   await waitFor(() => expect((editor as HTMLTextAreaElement).value).toBe("A"));
   fireEvent.change(editor, { target: { value: "unsaved A" } });
-  const confirm = vi.fn().mockReturnValue(false);
+  const confirm = vi.fn(() => {
+    throw new Error("Native dialogs are blocked in the opaque app frame");
+  });
   vi.stubGlobal("confirm", confirm);
   fireEvent.click(screen.getByRole("button", { name: "b" }));
-  expect(confirm).toHaveBeenCalledOnce();
+  expect(
+    screen.getByRole("dialog", { name: "Keep your unsaved draft?" }),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Stay here" }));
   expect((editor as HTMLTextAreaElement).value).toBe("unsaved A");
-  confirm.mockReturnValue(true);
   fireEvent.click(screen.getByRole("button", { name: "b" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Keep drafts and continue" }),
+  );
   await waitFor(() => expect((editor as HTMLTextAreaElement).value).toBe("B"));
   fireEvent.click(screen.getByRole("button", { name: "a" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Keep drafts and continue" }),
+  );
   await waitFor(() =>
     expect((editor as HTMLTextAreaElement).value).toBe("unsaved A"),
   );
+  expect(confirm).not.toHaveBeenCalled();
+});
+
+it("uses the in-app warning before creating a note and allows keyboard cancellation", async () => {
+  const { files } = mount();
+  const editor = await screen.findByRole("textbox", { name: "Markdown text" });
+  await waitFor(() =>
+    expect((editor as HTMLTextAreaElement).value).toContain("Welcome"),
+  );
+  fireEvent.change(editor, { target: { value: "unsaved draft" } });
+  const trigger = screen.getByRole("button", { name: "+ New note" });
+  trigger.focus();
+  fireEvent.click(trigger);
+  const stay = screen.getByRole("button", { name: "Stay here" });
+  expect(document.activeElement).toBe(stay);
+  fireEvent.keyDown(stay, { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+  expect(files.write).not.toHaveBeenCalled();
+  fireEvent.click(trigger);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Keep drafts and continue" }),
+  );
+  expect(screen.getByRole("dialog", { name: "A fresh page" })).toBeTruthy();
+  expect((editor as HTMLTextAreaElement).value).toBe("unsaved draft");
 });

@@ -58,18 +58,20 @@ export function App() {
   const [view, setView] = useState<"split" | "edit" | "preview">("split");
   const [showList, setShowList] = useState(!environment.path);
   const [creating, setCreating] = useState(false);
+  const [pendingNavigation, setPendingNavigation] = useState<() => void>();
   const [name, setName] = useState("");
   const [createError, setCreateError] = useState("");
   const [busy, setBusy] = useState(false);
   const dialog = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (!creating) return;
+    if (!creating && !pendingNavigation) return;
     const previous = document.activeElement as HTMLElement | null;
-    dialog.current?.querySelector<HTMLInputElement>("input")?.focus();
+    dialog.current?.querySelector<HTMLElement>("input, button")?.focus();
     const keyboard = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !busy) {
         event.preventDefault();
         setCreating(false);
+        setPendingNavigation(undefined);
       }
       if (event.key !== "Tab") return;
       const controls = [
@@ -92,7 +94,7 @@ export function App() {
       document.removeEventListener("keydown", keyboard);
       previous?.focus();
     };
-  }, [creating, busy]);
+  }, [creating, pendingNavigation, busy]);
 
   useEffect(() => {
     if (environment.path) void store?.open(environment.path);
@@ -161,31 +163,28 @@ export function App() {
       window.removeEventListener("keydown", keyboard);
     };
   }, [store]);
+  const navigate = (action: () => void) => {
+    if (store?.hasUnsaved) setPendingNavigation(() => action);
+    else action();
+  };
+  const startCreating = () =>
+    navigate(() => {
+      setCreating(true);
+      setCreateError("");
+    });
   const open = (path: string) => {
     if (path === note?.path) {
       setShowList(false);
       return;
     }
-    if (
-      store?.hasUnsaved &&
-      !window.confirm(
-        "Some changes are not saved to the computer. Keep those drafts in this tab and open another note? Closing this tab will lose unsaved drafts.",
-      )
-    )
-      return;
-    void store?.open(path);
-    setShowList(false);
+    navigate(() => {
+      void store?.open(path);
+      setShowList(false);
+    });
   };
   const create = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!store || busy) return;
-    if (
-      store.hasUnsaved &&
-      !window.confirm(
-        "Keep unsaved drafts in this tab and create another note? Closing this tab will lose unsaved drafts.",
-      )
-    )
-      return;
     setCreateError("");
     const trimmed = name.trim();
     if (
@@ -261,14 +260,7 @@ export function App() {
           </button>
         </header>
         <div className="sidebar-tools">
-          <button
-            type="button"
-            className="primary"
-            onClick={() => {
-              setCreating(true);
-              setCreateError("");
-            }}
-          >
+          <button type="button" className="primary" onClick={startCreating}>
             + New note
           </button>
           <button
@@ -520,18 +512,49 @@ export function App() {
               <br />
               Open a note, or start a fresh page.
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                setCreating(true);
-                setCreateError("");
-              }}
-            >
+            <button type="button" onClick={startCreating}>
               Create your first note <span aria-hidden="true">↗</span>
             </button>
           </div>
         )}
       </main>
+      {pendingNavigation && (
+        <div className="modal-backdrop">
+          <section
+            className="modal"
+            ref={dialog}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="unsaved-title"
+          >
+            <h2 id="unsaved-title">Keep your unsaved draft?</h2>
+            <p>
+              Some changes are not saved to the computer. You can keep those
+              drafts in this tab and continue. Closing or reloading this tab
+              will lose unsaved drafts.
+            </p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                onClick={() => setPendingNavigation(undefined)}
+              >
+                Stay here
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  const action = pendingNavigation;
+                  setPendingNavigation(undefined);
+                  action();
+                }}
+              >
+                Keep drafts and continue
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       {creating && (
         <div className="modal-backdrop">
           <section

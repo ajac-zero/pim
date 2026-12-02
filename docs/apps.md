@@ -10,6 +10,10 @@ Apps use `window.pim.files.list`, `read`, `write`, and `watch`. Reads return a r
 
 The standalone Notes app lives in `apps/notes-v2`. Run `pnpm install --frozen-lockfile` and `pnpm build` there, copy its `dist` folder to the computer, and open that folder with a separate document root. Its files are ordinary Markdown. Built-in Notes remains available for documents that have not been explicitly migrated.
 
+Notes reads `root` and `path` from the entry page's query at startup; `path` may be a relative Markdown path or an absolute path within `root`. The host injects `window.pim.files` before its module starts. The sandbox permits scripts while retaining an opaque origin and blocking network access. Notes uses an in-app dialog for unsaved-draft navigation warnings because native dialogs are blocked in an opaque frame. Unsaved drafts remain in memory only and are lost if the tab is closed or reloaded; a native unload warning is not guaranteed in this sandbox.
+
+With the repository and standalone app dependencies installed and Notes built, run `pnpm exec vitest run --config apps/notes-v2/vitest.platform.config.ts` from the repository root for the cross-component functional test. It connects the real Notes store, injected bridge and computer filesystem handler through an in-process parent adapter, and verifies save, external edits, conflict protection, reconnect and cleanup. Browser sandbox enforcement is covered separately by host boundary tests; this test does not substitute for visual browser verification. CI runs the standalone tests, lint, build and this integration test in its Node job.
+
 ### Moving an existing note
 
 Migration is an explicit signed-in person action, never an automatic production task. Back up the deployment first. Install the standalone Notes build, open it with `--data-root /workspace/notes`, and grant its requested read and write access. For each legacy note, send an authenticated `POST /api/notes/<id>/file-cutover` with `{ "confirm": true, "appId": "<installed app id>" }`.

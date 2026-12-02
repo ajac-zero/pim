@@ -140,6 +140,7 @@ describe("conditional autosave and reconciliation", () => {
     });
     expect(docs.get("/notes/a.md")?.text).toBe("one\ntwo\nthree\n");
     await store.create("/notes/new.md");
+    expect(docs.get("/notes/new.md")?.text).toBe("# new\n\n");
     expect(files.write.mock.calls[1]?.[0].expectedRevision).toBe("absent");
     expect(store.note?.path).toBe("/notes/new.md");
     expect(store.note?.status).toBe("saved");

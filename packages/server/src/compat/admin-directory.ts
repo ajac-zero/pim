@@ -1,9 +1,4 @@
-/**
- * The deployment's directory of accounts and of what Pim brings, as the admin screens and the admin's majordomo read it: the accounts (paged, by status, one by name),
- * the deployment's numbers, and the built-in apps with the admin's switch for each. Built-in apps are the ones Pim brings itself (Notes); every one is on until the admin
- * turns it off for everyone, and an app that is off is not offered to anyone's agents or shown in anyone's sidebar. The connectors the admin added to the directory are in
- * `admin-screens.ts` and `admin-gallery.ts` (the instance settings' `custom_apps`).
- */
+/** Deployment account directory and retained built-in app API compatibility. */
 import type { App } from "@pim/app/app";
 import { BadRequestError, NotFoundError } from "@pim/app/errors";
 import { route, type Route } from "@pim/app/http";
@@ -11,7 +6,8 @@ import type { Principal } from "@pim/contracts/identity";
 import { ms, ok } from "./admin-util.ts";
 import { computeReport, usageReport } from "./usage.ts";
 
-export const BUILTIN_APPS = [{ id: "notes", name: "Notes", description: "Documents people write with their agents, live, with diagrams and drawings in them." }] as const;
+// Retain the API shape for older clients; Notes is now a standalone computer app.
+export const BUILTIN_APPS: readonly { id: string; name: string; description: string }[] = [];
 export const DISABLED_BUILTIN_KEY = "disabled_builtin_apps";
 
 const STATUSES = ["pending", "active", "suspended", "deleting", "deleted"];

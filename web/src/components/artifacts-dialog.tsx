@@ -194,7 +194,7 @@ function SectionHeading({
 }
 
 /**
- * Your apps and legacy read-only documents, as cards over whatever page
+ * Your apps, as cards over whatever page
  * is open, followed by the apps shared with you. Choosing a
  * card closes the dialog and opens it.
  */
@@ -223,7 +223,6 @@ export function ArtifactsDialog({
   const isNote = (artifact: { kind: ArtifactKind }) =>
     artifact.kind === "markdown";
   const apps = data?.artifacts.filter((artifact) => !isNote(artifact));
-  const notes = data?.artifacts.filter(isNote);
   const card = (artifact: Artifact | SharedArtifact) => {
     const host = "host" in artifact ? artifact.host : undefined;
     const date = formatDate(new Date(artifact.updatedAt), {
@@ -313,24 +312,13 @@ export function ArtifactsDialog({
               ))}
             </ul>
           )}
-          {apps?.length === 0 &&
-            !(notes?.length || shared?.length || computerApps?.length) && (
-              <p className="text-muted-foreground text-sm">
-                {t("noArtifacts")}
-              </p>
-            )}
+          {apps?.length === 0 && !(shared?.length || computerApps?.length) && (
+            <p className="text-muted-foreground text-sm">{t("noArtifacts")}</p>
+          )}
           {!!apps?.length && (
             <ul aria-label={t("artifacts")} className={GRID}>
               {apps.map(card)}
             </ul>
-          )}
-          {!!notes?.length && (
-            <>
-              <SectionHeading>Legacy notes · read-only</SectionHeading>
-              <ul aria-label={t("notes")} className={GRID}>
-                {notes.map(card)}
-              </ul>
-            </>
           )}
           {!!shared?.length && (
             <>

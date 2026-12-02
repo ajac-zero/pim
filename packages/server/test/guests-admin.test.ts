@@ -357,15 +357,20 @@ real("guests, circles and the admin's majordomo", () => {
 		expect(read[1]).toContain("PIM_PUBLIC_URL");
 		expect(read[2]).toMatch(/starting \/api\/admin|A path is/);
 
-		// A change that can be undone runs; one that cannot is not offered through that tool.
-		await send(host, "turn notes off", false, toolUse(fauxToolCall("admin_write", { method: "PUT", path: "/api/admin/builtin-apps/notes", body: { enabled: false } })), toolUse(fauxToolCall("admin_write", { method: "DELETE", path: "/api/admin/apps/custom/none" })));
+		// Retired built-ins cannot be revived through the retained admin API.
+		await send(host, "try the retired notes switch", false, toolUse(fauxToolCall("admin_write", { method: "PUT", path: "/api/admin/builtin-apps/notes", body: { enabled: false } })), toolUse(fauxToolCall("admin_write", { method: "DELETE", path: "/api/admin/apps/custom/none" })));
 		const wrote = await results(host, "admin_write");
-		expect(JSON.parse(wrote[0]!)).toMatchObject({ status: 200, body: { apps: [{ id: "notes", enabled: false }] } });
+		expect(JSON.parse(wrote[0]!)).toMatchObject({ status: 404, body: { error: "not_found" } });
 		expect(wrote[1]).toMatch(/use admin_write_approved/);
 		expect((await host.web.call("GET", "/api/builtin-apps")).json.apps).toEqual([]);
-		expect((await host.web.call("GET", "/api/notes")).status).toBe(404);
-		await host.web.call("PUT", "/api/admin/builtin-apps/notes", { enabled: true });
-		expect((await host.web.call("GET", "/api/builtin-apps")).json.apps).toMatchObject([{ id: "notes" }]);
+		expect((await host.web.call("GET", "/api/admin/builtin-apps")).json.apps).toEqual([]);
+		expect((await host.web.call("PUT", "/api/admin/builtin-apps/notes", { enabled: true })).status).toBe(404);
+		expect((await host.web.call("GET", "/api/builtin-apps")).json.apps).toEqual([]);
+
+		// Old switch state must not hide the retained recovery routes.
+		await d.stack.admin.query("INSERT INTO pim_app.instance_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", ["disabled_builtin_apps", JSON.stringify(["notes"])]);
+		expect((await host.web.call("GET", "/api/notes/live")).status).toBe(410);
+		expect((await host.web.call("GET", "/api/notes/missing/export")).status).toBe(404);
 
 		// A credential or a delete asks the admin each time, and runs only on a yes.
 		const entry = (await host.web.call("POST", "/api/admin/apps", { name: "Temp", url: "https://example.com/mcp" })).json.app.id as string;

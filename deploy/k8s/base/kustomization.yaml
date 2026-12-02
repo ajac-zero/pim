@@ -10,7 +10,6 @@ resources:
   - live.yaml
   - runner.yaml
   - forge.yaml
-  - canvas.yaml
   - relay.yaml
   - maintenance.yaml
   - ingress.yaml

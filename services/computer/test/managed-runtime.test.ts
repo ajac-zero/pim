@@ -119,10 +119,15 @@ describe("managed guest lifecycle", () => {
 			await handle(machine, op, args); await run();
 		}
 		expect(f.drops()).toEqual(["2", "2", "2", "2"]);
+		// Static apps and Notes also edit the host mount; the next shell command must see their changes.
+		await handle(machine, "static_mkdir", { root: "/workspace", path: "notes" });
+		await handle(machine, "static_write", { root: "/workspace", path: "notes/document.md", text: "from Notes", expectedRevision: "absent" });
+		await run(); await run();
+		expect(f.drops()).toEqual(["2", "2", "2", "2", "2"]);
 		// A write that fails may have changed something: it counts.
 		await expect(handle(machine, "rm", { path: "/workspace/missing" })).rejects.toThrow();
 		await run();
-		expect(f.drops()).toHaveLength(5);
+		expect(f.drops()).toHaveLength(6);
 		// Before a snapshot, everything clean is dropped, so the saved state stays small.
 		await f.runtime.idle();
 		expect(f.drops().at(-1)).toBe("3");
@@ -131,10 +136,10 @@ describe("managed guest lifecycle", () => {
 		// A restored guest has nothing cached: it needs no drop for what the host changed while it slept.
 		await writeFile(path.join(f.root, "file"), "c"); f.runtime.markWorkspaceDirty();
 		await f.runtime.exec({ command: "true" }, f.root);
-		expect(f.drops()).toHaveLength(6);
+		expect(f.drops()).toHaveLength(7);
 		await f.runtime.idle(); f.runtime.markWorkspaceDirty();
 		await run();
-		expect(f.drops()).toHaveLength(7);
+		expect(f.drops()).toHaveLength(8);
 	});
 	it("retries the drop on the next command if it failed, and a change made while it ran is not lost", async () => {
 		const f = await runtimeFixture();

@@ -143,6 +143,24 @@ real("an agent on a paired computer", () => {
 		expect(content.status === 200 ? await content.text() : "").toBe("line one\nline 2\n");
 	}, 180_000);
 
+	it("brokers Pim requests from the original shell without credentials or caller identities", async () => {
+		await (await ask("read through the Pim CLI", toolUse(fauxToolCall("shell", { command: "pim files read hello.txt" }))))();
+		const read = JSON.parse((await results("shell")).at(-1)!);
+		expect(read, JSON.stringify(read)).toMatchObject({ ok: true, exitCode: 0, result: { text: "line one\nline 2\n", revision: expect.any(String) } });
+		await (await ask("write safely through the Pim CLI", toolUse(fauxToolCall("shell", { command: "pim files write cli.md --expected absent --text draft" }))))();
+		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: true, exitCode: 0 });
+		await (await ask("refuse a conflicting write", toolUse(fauxToolCall("shell", { command: "pim files write cli.md --expected absent --text replacement" }))))();
+		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: false, exitCode: 1 });
+		expect(readFileSync(join(root, "cli.md"), "utf8")).toBe("draft");
+		await (await ask("open a static folder through the Pim CLI", toolUse(fauxToolCall("shell", { command: "mkdir -p cli-app; printf '<html><body>App</body></html>' >cli-app/index.html; pim app open cli-app" }))))();
+		const opened = JSON.parse((await results("shell")).at(-1)!);
+		expect(opened).toMatchObject({ ok: true, exitCode: 0, result: { root: "/workspace/cli-app", link: expect.stringMatching(/^\/computer-apps\//), grants: [] } });
+		await (await ask("list registered apps", toolUse(fauxToolCall("shell", { command: "pim app list --json" }))))();
+		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: true, result: { apps: [ { id: opened.result.id } ] } });
+		await (await ask("reject caller impersonation", toolUse(fauxToolCall("shell", { command: "pim app list --chat another-chat" }))))();
+		expect((await results("shell")).at(-1)).toContain("Unknown Pim command");
+	}, 180_000);
+
 	it("tells the agent which files it saw changed since, with the person's next message and once, and not what it changed itself", async () => {
 		writeFileSync(join(root, "plan.txt"), "alpha\nbeta\ngamma\n");
 		const told = async () => (JSON.parse(await transcript()) as { model?: { role: string; content: unknown }[] }[]).flatMap((e) => e.model ?? []).filter((m) => m.role === "user" && JSON.stringify(m.content).includes("[Files you changed since your last turn]")).map((m) => JSON.stringify(m.content));

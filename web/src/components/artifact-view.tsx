@@ -1,19 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useCanGoBack, useRouter } from "@tanstack/react-router";
-import {
-  lazy,
-  type ReactNode,
-  Suspense,
-  useCallback,
-  useEffect,
-  useState,
-} from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
   ARTIFACT_LANGUAGES,
   ArtifactPreview,
   ArtifactPrint,
 } from "~/components/artifact";
+import { ComputerAppView } from "~/components/computer-app";
 import { useI18n } from "~/components/i18n";
 import {
   ArrowLeft,
@@ -35,6 +29,7 @@ import {
   Users,
   X,
 } from "~/components/icons";
+import { LegacyNoteView } from "~/components/legacy-note";
 import { Button } from "~/components/ui/button";
 import { CodeBlock } from "~/components/ui/code-block";
 import {
@@ -67,13 +62,6 @@ import {
 } from "~/lib/queries";
 import { newChatSearch } from "~/lib/start-chat";
 import { cn, formatBytes } from "~/lib/utils";
-
-// The note editor brings CodeMirror and Yjs, loaded only when a note opens.
-const NoteEditor = lazy(() =>
-  import("~/components/note-editor").then((module) => ({
-    default: module.NoteEditor,
-  })),
-);
 
 /**
  * An app with its versions: a preview or its source, the person's own
@@ -123,27 +111,14 @@ export function ArtifactView({
     ...artifactBackendQuery(artifactId),
     enabled: artifact?.kind === "hosted",
   });
-  // A note pinned at a version its history lacks, such as an old card's, opens live at the latest rather than as a missing version.
-  const version =
-    artifact?.kind === "markdown" &&
-    v !== undefined &&
-    !artifact.history.some((entry) => entry.version === v)
-      ? artifact.version
-      : (v ?? artifact?.version);
-  // A note on its latest version is its live text, which the person and the agent write in together; a version
-  // newer than the cached history is one just made, which the editor already shows.
-  const live =
-    artifact?.kind === "markdown" &&
-    version !== undefined &&
-    version >= artifact.version;
-  const { data: account } = useQuery({ ...accountQuery(), enabled: live });
+  const version = v ?? artifact?.version;
   const listed = artifact?.history.some((entry) => entry.version === version);
   // A version the cached history lacks may be one made since (the agent works on): ask once, for this app
   // and version, before calling it missing. An answer to an earlier app or version counts for nothing.
   const wanted = `${artifactId}:${version}`;
   const [askedFor, setAskedFor] = useState<string>();
   useEffect(() => {
-    if (listed !== false || askedFor === wanted || live) return;
+    if (listed !== false || askedFor === wanted) return;
     let current = true;
     void refetch().finally(() => {
       if (current) setAskedFor(wanted);
@@ -151,10 +126,10 @@ export function ArtifactView({
     return () => {
       current = false;
     };
-  }, [listed, askedFor, wanted, refetch, live]);
+  }, [listed, askedFor, wanted, refetch]);
   const source = useQuery({
     ...artifactVersionQuery(artifactId, version ?? 0, undefined, file),
-    enabled: (view === "source" || draft !== null) && listed === true && !live,
+    enabled: (view === "source" || draft !== null) && listed === true,
   });
   // Another version, or another app, isn't the one being edited.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new version or app ends the edit
@@ -238,8 +213,25 @@ export function ArtifactView({
     );
   }
   if (!artifact || version === undefined) return null;
+  if (artifact.computerApp && (v === undefined || v === artifact.version))
+    return (
+      <ComputerAppView
+        appId={artifact.computerApp.appId}
+        document={artifact.computerApp.documentPath}
+      />
+    );
+  if (artifact.kind === "markdown")
+    return (
+      <LegacyNoteView
+        artifact={artifact}
+        version={version}
+        onVersion={onVersion}
+        onClose={onClose}
+        tabs={tabs}
+      />
+    );
   const current = artifact.history.find((entry) => entry.version === version);
-  if (!current && !live) {
+  if (!current) {
     if (askedFor !== wanted) return null;
     return (
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-4 text-center">
@@ -284,14 +276,11 @@ export function ArtifactView({
               </Link>
             </Button>
           ))}
-        {tabs ??
-          (artifact.kind === "markdown" ? (
-            <NoteTitle key={artifact.title} artifact={artifact} />
-          ) : (
-            <h1 className="min-w-0 flex-1 truncate font-semibold">
-              {artifact.title}
-            </h1>
-          ))}
+        {tabs ?? (
+          <h1 className="min-w-0 flex-1 truncate font-semibold">
+            {artifact.title}
+          </h1>
+        )}
         {artifact.history.length > 1 && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -343,20 +332,18 @@ export function ArtifactView({
         )}
         {draft === null ? (
           <>
-            {live ? null : (
-              <ModeSwitch
-                value={view}
-                onChange={setView}
-                modes={[
-                  { mode: "preview", label: t("artifactPreview"), icon: Eye },
-                  { mode: "source", label: t("artifactSource"), icon: Code },
-                ]}
-              />
-            )}
+            <ModeSwitch
+              value={view}
+              onChange={setView}
+              modes={[
+                { mode: "preview", label: t("artifactPreview"), icon: Eye },
+                { mode: "source", label: t("artifactSource"), icon: Code },
+              ]}
+            />
             {(artifact.kind !== "hosted" || !!backend?.address) && (
               <ShareMenu artifact={artifact} />
             )}
-            {live ? null : isLatest ? (
+            {isLatest ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -542,24 +529,11 @@ export function ArtifactView({
               ))}
             </select>
           )}
-        {live ? (
-          <Suspense fallback={null}>
-            <NoteEditor
-              key={artifactId}
-              noteId={artifactId}
-              name={account?.username ?? ""}
-              onVersion={(made) => {
-                void queryClient.invalidateQueries({ queryKey: ["artifacts"] });
-                onVersion(made);
-              }}
-            />
-          </Suspense>
-        ) : draft !== null ? (
+        {draft !== null ? (
           <textarea
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             aria-label={t("artifactSource")}
-            spellCheck={artifact.kind === "markdown"}
             className="min-h-0 flex-1 resize-none rounded-lg border bg-background p-3 font-mono text-sm leading-6 outline-none scrollbar-thin focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/20"
           />
         ) : view === "preview" ? (
@@ -638,46 +612,6 @@ function ModeSwitch<Mode extends string>({
         </button>
       ))}
     </div>
-  );
-}
-
-/** A note's title, which its owner renames where it stands. */
-function NoteTitle({ artifact }: { artifact: ArtifactDetail }) {
-  const { t } = useI18n();
-  const queryClient = useQueryClient();
-  const [title, setTitle] = useState(artifact.title);
-  const rename = useMutation({
-    mutationFn: (next: string) => pim.renameArtifact(artifact.id, next),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["artifacts"] }),
-    onError: (failure) => {
-      toast.error(failure.message);
-      setTitle(artifact.title);
-    },
-  });
-  const commit = () => {
-    const next = title.trim();
-    if (next === "" || next === artifact.title) setTitle(artifact.title);
-    else rename.mutate(next);
-  };
-  return (
-    <input
-      value={title}
-      onChange={(event) => setTitle(event.target.value)}
-      onBlur={commit}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") event.currentTarget.blur();
-        if (event.key === "Escape") {
-          setTitle(artifact.title);
-          // The old title is back before the blur saves it.
-          requestAnimationFrame(() =>
-            (event.target as HTMLInputElement).blur(),
-          );
-        }
-      }}
-      maxLength={200}
-      aria-label={t("noteTitle")}
-      className="-mx-1.5 h-8 min-w-0 flex-1 truncate rounded-md bg-transparent px-1.5 font-semibold outline-none hover:bg-muted focus-visible:bg-muted"
-    />
   );
 }
 

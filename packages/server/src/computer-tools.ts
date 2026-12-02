@@ -9,6 +9,7 @@
  * to check. Every path is confined to /workspace, and a write that names the file's hash is refused when the file changed since.
  */
 import { createHash } from "node:crypto";
+import { computerCliRequest, PIM_CLI_SHELL } from "@pim/shared/computer-cli";
 import { posix } from "node:path";
 import { Type } from "typebox";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -361,7 +362,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 		}),
 		tool(
 			"shell",
-			`Run a command on the person's computer, in a bash login shell, as the user pim-computer runs as there. ${FILES_ROOT} exists only for the file tools: in the shell it is a real folder elsewhere, $PIM_WORKSPACE, where the shell starts, so ${FILES_ROOT}/uploads/a.pdf is $PIM_WORKSPACE/uploads/a.pdf there, or uploads/a.pdf from the start.`,
+			`Run a command on the person's computer, in a bash login shell, as the user pim-computer runs as there. ${FILES_ROOT} exists only for the file tools: in the shell it is a real folder elsewhere, $PIM_WORKSPACE, where the shell starts. The pim command opens static computer apps and documents; run pim --help. Run one pim request per shell call; its result appears in this tool response and cannot be piped inside the shell. So ${FILES_ROOT}/uploads/a.pdf is $PIM_WORKSPACE/uploads/a.pdf there, or uploads/a.pdf from the start.`,
 			Type.Object({ command: Type.String({ minLength: 1 }), cwd: Type.Optional(Type.String({ description: `A folder under ${FILES_ROOT}.` })), timeout_seconds: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_COMMAND_MS / 1000 })) }),
 			async (a, api) => {
 				const bad = confined(a.cwd);
@@ -373,7 +374,33 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 					tool: "shell",
 					args: { command: String(a.command).slice(0, 4000), ...(a.cwd ? { cwd: a.cwd } : {}), summary: "Run a command" },
 					run: async (c) => {
-						const r = await c.call<{ exitCode: number | null; signal: string | null; stdout: string; stderr: string; timedOut?: boolean }>("exec", { command: a.command, timeoutMs, maxBytes: COMMAND_OUTPUT_BYTES, thread, ...(a.cwd ? { cwd: a.cwd } : {}) }, timeoutMs + 15_000);
+						const r = await c.call<{ exitCode: number | null; signal: string | null; stdout: string; stderr: string; timedOut?: boolean }>("exec", { command: a.command, controlPrelude: PIM_CLI_SHELL, timeoutMs, maxBytes: COMMAND_OUTPUT_BYTES, thread, ...(a.cwd ? { cwd: a.cwd } : {}) }, timeoutMs + 15_000);
+						const request = computerCliRequest(r.stdout, r.exitCode);
+						if (request) {
+							// The control request carries no identity. Its authority is the original shell invocation.
+							const { app, p } = await caller(api);
+							try {
+								let result: unknown;
+								if (request.operation === "file-list") {
+									result = await app.relay.call(p, "files", "static_list", { root: request.path, path: "" });
+								} else if (request.operation === "file-read") {
+									const file = await app.relay.call<{ data: string; revision: string }>(p, "files", "static_read", { root: posix.dirname(request.path), path: posix.basename(request.path) });
+									result = { text: Buffer.from(file.data, "base64").toString("utf8"), revision: file.revision };
+								} else if (request.operation === "file-write") {
+									result = await app.relay.call(p, "files", "static_write", { root: posix.dirname(request.path), path: posix.basename(request.path), text: request.text, expectedRevision: request.expectedRevision });
+								} else if (request.operation === "list") result = { apps: await app.computerApps.list(p) };
+								else if (request.operation === "inspect") result = await app.computerApps.inspect(p, request.root);
+								else {
+									const existing = request.document ? (await app.computerApps.list(p)).find(a => a.root === request.root) : undefined;
+									if (request.document && !existing?.documentRoot) throw new Error("Configure the app's document root first: pim app open PATH --data-root DOCUMENT_DIRECTORY");
+									result = await app.computerApps.open(p, { root: request.root, ...(request.documentRoot ? { documentRoot: request.documentRoot } : existing?.documentRoot ? { documentRoot: existing.documentRoot } : {}), ...(request.document ? { document: request.document } : {}) });
+								}
+								return { text: JSON.stringify({ ok: true, exitCode: 0, result }) };
+							} catch (error) {
+								const code = (error as { remote?: { code?: string } }).remote?.code ?? (error as { code?: string }).code ?? "request_failed";
+								return { text: JSON.stringify({ ok: false, exitCode: code === "approval_required" ? 75 : 1, code, error: reason(error), ...(code === "approval_required" ? { pending: true } : {}) }), isError: true };
+							}
+						}
 						const status = r.timedOut ? `Stopped after ${timeoutMs / 1000} seconds` : r.exitCode === null ? `Ended by ${r.signal ?? "a signal"}` : `Exit code ${r.exitCode}`;
 						const parts = [status];
 						if (r.stdout) parts.push(`stdout:\n${r.stdout}`);

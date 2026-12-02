@@ -1,11 +1,7 @@
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
-import * as decoding from "lib0/decoding";
-import * as encoding from "lib0/encoding";
 import type { Principal } from "@pim/contracts/identity";
 import { WebSocket, WebSocketServer } from "ws";
-import * as syncProtocol from "y-protocols/sync";
-import * as Y from "yjs";
 import type { App } from "./app.ts";
 import { type GateOptions, originOf } from "./gate.ts";
 import { computerAppId } from "./hosted-run.ts";
@@ -17,15 +13,12 @@ import type { ComputerConnection } from "./relay.ts";
 export const COMPUTER_CONNECT = "/api/computer/connect";
 export const COMPUTER_SCREEN = "/api/computer/screen";
 export const BROWSER_LIVE = "/api/browser/live";
+/** Retired compatibility endpoint: old clients receive a migration-needed refusal, never a live document. */
 export const NOTES_LIVE = "/api/notes/live";
 
 /** How a message from an app showing the desktop begins when it times its round trips, which the Relay answers itself. */
 const SCREEN_PING = '{"type":"pim_ping"';
 const SCREEN_CLIPBOARD = '{"type":"pim_clipboard"';
-const MAX_NOTE_MESSAGE = 2_000_000;
-/** Messages of a note's socket, numbered as y-websocket does. */
-const SYNC = 0;
-const AWARENESS = 1;
 
 function refuse(socket: Duplex, status: number, message: string): void {
 	socket.write(`HTTP/1.1 ${status} ${message.replace(/[\r\n]/g, " ").slice(0, 80)}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
@@ -33,19 +26,13 @@ function refuse(socket: Duplex, status: number, message: string): void {
 }
 
 /**
- * The Gate's WebSockets, handled by the Relay and Canvas rather than the request router: a computer connecting (`/api/computer/connect`, `pimc_` token),
- * the app showing its desktop (`/api/computer/screen`), taking its browser over (`/api/browser/live`) and editing a note live (`/api/notes/live`).
+ * The Gate's WebSockets, handled by the Relay rather than the request router: a computer connecting (`/api/computer/connect`, `pimc_` token),
+ * the app showing its desktop (`/api/computer/screen`) and taking its browser over (`/api/browser/live`).
  * Screen and browser media go straight between the computer's socket and the viewer's, never through the Runner or the chat bus. A browser's
  * socket must come from this app's own origin, and its credential is the session cookie (or `?token=`, which only an upgrade may use).
  */
 export function attachSockets(server: Server, app: App, options: GateOptions = {}): { close(): void } {
 	const wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
-	const noteRooms = new Map<string, NoteRoom>();
-	const stopCanvas = app.canvas.onUpdate((noteId, update, origin) => {
-		// What agents wrote reaches the editors open on the note; what an editor wrote already did.
-		if (origin.startsWith("user:")) return;
-		for (const room of noteRooms.values()) if (room.noteId === noteId) room.agentUpdate(update);
-	});
 	const sweeper = setInterval(() => void app.relay.sweep().catch(() => undefined), 30_000);
 	sweeper.unref();
 
@@ -73,7 +60,8 @@ export function attachSockets(server: Server, app: App, options: GateOptions = {
 					wss.handleUpgrade(req, socket, head, (ws) => void proxyAppSocket(app, target, ws));
 					return;
 				}
-				if (![COMPUTER_SCREEN, BROWSER_LIVE, NOTES_LIVE].includes(url.pathname)) return refuse(socket, 404, "Not found");
+				if (url.pathname === NOTES_LIVE) return refuse(socket, 410, "migration_needed: Open the retained note read-only and migrate it to computer files");
+				if (![COMPUTER_SCREEN, BROWSER_LIVE].includes(url.pathname)) return refuse(socket, 404, "Not found");
 				if (fromAnotherSite(req)) return refuse(socket, 403, "Requests must come from this app");
 				const { bearer } = bearerOf(req, url, secure);
 				const p = await app.identity.authenticate(bearer);
@@ -86,7 +74,6 @@ export function attachSockets(server: Server, app: App, options: GateOptions = {
 				wss.handleUpgrade(req, socket, head, (ws) => {
 					if (url.pathname === COMPUTER_SCREEN) void viewScreen(app, p, ws, url);
 					else if (url.pathname === BROWSER_LIVE) void viewBrowser(app, p, ws, url);
-					else void openNote(app, noteRooms, p, ws, url);
 				});
 			} catch (error) {
 				const known = httpStatus(error);
@@ -94,7 +81,7 @@ export function attachSockets(server: Server, app: App, options: GateOptions = {
 			}
 		})();
 	});
-	return { close: () => (clearInterval(sweeper), stopCanvas(), [...wss.clients].forEach((c) => c.terminate()), wss.close()) };
+	return { close: () => (clearInterval(sweeper), [...wss.clients].forEach((c) => c.terminate()), wss.close()) };
 }
 
 type AppTarget = { ownerId: string; appId: string; path: string; headers: Record<string, string> };
@@ -281,116 +268,6 @@ async function viewBrowser(app: App, p: Principal, ws: WebSocket, url: URL): Pro
 				const entry = history?.entries?.[history.currentIndex + (input.type === "back" ? -1 : 1)];
 				if (entry) void command("Page.navigateToHistoryEntry", { entryId: entry.id });
 			});
-		}
-	});
-	ws.on("error", () => undefined);
-}
-
-// ---- notes ----
-
-/** One live note in this process: its document, and the editors on it. Persistence goes through Canvas, which fences writers across processes. */
-class NoteRoom {
-	readonly doc = new Y.Doc();
-	readonly peers = new Map<WebSocket, { id: string; awareness: Uint8Array | null }>();
-	/** Fires when typing has paused, to keep what was written as a version. */
-	pause?: ReturnType<typeof setTimeout>;
-	constructor(readonly ownerId: string, readonly noteId: string) {}
-
-	broadcast(message: Uint8Array, except?: WebSocket) {
-		for (const peer of this.peers.keys()) if (peer !== except && peer.readyState === WebSocket.OPEN) peer.send(message);
-	}
-
-	/** An agent's edit, already in the log, reaches the editors. */
-	agentUpdate(update: Uint8Array) {
-		Y.applyUpdate(this.doc, update, "agent");
-		const enc = encoding.createEncoder();
-		encoding.writeVarUint(enc, SYNC);
-		syncProtocol.writeUpdate(enc, update);
-		this.broadcast(encoding.toUint8Array(enc));
-	}
-}
-
-async function openNote(app: App, rooms: Map<string, NoteRoom>, p: Principal, ws: WebSocket, url: URL): Promise<void> {
-	const noteId = url.searchParams.get("note") ?? "";
-	const key = `${p.ownerId}/${noteId}`;
-	let room = rooms.get(key);
-	try {
-		if (!room) {
-			const fresh = new NoteRoom(p.ownerId, noteId);
-			const { update } = await app.canvas.state(p.ownerId, noteId);
-			Y.applyUpdate(fresh.doc, update);
-			room = rooms.get(key) ?? fresh;
-			rooms.set(key, room);
-		}
-	} catch {
-		ws.close(4004, `No note ${noteId}`.slice(0, 120));
-		return;
-	}
-	const joined = room;
-	const peer = { id: `${p.ownerId}:${Math.random().toString(36).slice(2)}`, awareness: null as Uint8Array | null };
-	joined.peers.set(ws, peer);
-	// The editor gets the document's state step and who else is there.
-	const hello = encoding.createEncoder();
-	encoding.writeVarUint(hello, SYNC);
-	syncProtocol.writeSyncStep1(hello, joined.doc);
-	ws.send(encoding.toUint8Array(hello));
-	for (const [other, o] of joined.peers) if (other !== ws && o.awareness) ws.send(o.awareness);
-
-	ws.on("message", async (data, isBinary) => {
-		const bytes = new Uint8Array(Array.isArray(data) ? Buffer.concat(data) : (data as Buffer));
-		if (!isBinary) return;
-		if (bytes.byteLength > MAX_NOTE_MESSAGE) return ws.close(1009, "The message is too large");
-		try {
-			// Writing needs the account to be alive and allowed each time: a suspended person's open editor stops, it does not just stop reading.
-			const decoder = decoding.createDecoder(bytes);
-			const type = decoding.readVarUint(decoder);
-			if (type === SYNC) {
-				const reply = encoding.createEncoder();
-				encoding.writeVarUint(reply, SYNC);
-				const peerOrigin = {};
-				const updates: Uint8Array[] = [];
-				const collect = (update: Uint8Array, origin: unknown) => {
-					if (origin === peerOrigin) updates.push(update);
-				};
-				joined.doc.on("update", collect);
-				try {
-					syncProtocol.readSyncMessage(decoder, reply, joined.doc, peerOrigin);
-				} finally {
-					joined.doc.off("update", collect);
-				}
-				if (encoding.length(reply) > 1) ws.send(encoding.toUint8Array(reply));
-				for (const update of updates) {
-					await app.identity.authz.enforce(p, "api:write");
-					await app.canvas.applyLive(p.ownerId, noteId, peer.id, update);
-					clearTimeout(joined.pause);
-					joined.pause = setTimeout(() => void app.canvas.keep(p.ownerId, noteId, "person").catch(() => undefined), app.canvas.pauseMs);
-					const fan = encoding.createEncoder();
-					encoding.writeVarUint(fan, SYNC);
-					syncProtocol.writeUpdate(fan, update);
-					joined.broadcast(encoding.toUint8Array(fan), ws);
-				}
-			} else if (type === AWARENESS) {
-				peer.awareness = bytes;
-				joined.broadcast(bytes, ws);
-			}
-		} catch (error) {
-			if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "error", message: (error as Error).message }));
-			const status = httpStatus(error)?.status;
-			if (status === 403 || status === 410) return void ws.close(4003, "Not allowed");
-			// A write that did not reach the log must not stay in the live document: everyone on the note reloads from the log.
-			rooms.delete(key);
-			for (const other of joined.peers.keys()) other.close(4010, "Reconnect to resync");
-		}
-	});
-	ws.on("close", () => {
-		joined.peers.delete(ws);
-		if (joined.peers.size === 0) {
-			rooms.delete(key);
-			// Closing the note keeps what was written, without waiting for a pause.
-			if (joined.pause) {
-				clearTimeout(joined.pause);
-				void app.canvas.keep(p.ownerId, noteId, "person").catch(() => undefined);
-			}
 		}
 	});
 	ws.on("error", () => undefined);

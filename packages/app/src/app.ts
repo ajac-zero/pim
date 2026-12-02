@@ -1,8 +1,9 @@
 import { ChatGPT, type ChatGPTOptions } from "./chatgpt.ts";
 import { Agents } from "./agents.ts";
+import { ComputerApps } from "./computer-apps.ts";
+import { NoteExtraction } from "./migration/legacy-notes.ts";
 import { Apps } from "./apps.ts";
 import { Bundles } from "./bundles.ts";
-import { Canvas } from "./canvas.ts";
 import { Conversations } from "./conversations.ts";
 import { type Connectors as ConnectorsType, Connectors, type CodeExchanger, type ToolFetcher } from "./connectors.ts";
 import { KeyringCrypto } from "./crypto.ts";
@@ -37,7 +38,6 @@ export class App {
 	readonly operations: Operations;
 	readonly approvals: Approvals;
 	readonly objects: Objects;
-	readonly canvas: Canvas;
 	readonly relay: Relay;
 	readonly signin: SignIn;
 	readonly external: ExternalSignIn;
@@ -52,6 +52,8 @@ export class App {
 	readonly quota: Quota;
 	readonly triggers: Triggers;
 	readonly apps: Apps;
+	readonly computerApps: ComputerApps;
+	readonly noteExtraction: NoteExtraction;
 	readonly sharing: Sharing;
 	readonly guests: Guests;
 	readonly limits: RateLimits;
@@ -77,7 +79,7 @@ export class App {
 		this.operations = new Operations(db);
 		this.approvals = new Approvals(db);
 		this.objects = new Objects(db, store, opts);
-		this.canvas = new Canvas(db, store);
+		this.noteExtraction = new NoteExtraction(db, store);
 		this.relay = new Relay(db, this.identity, undefined, opts.appKey);
 		this.signin = new SignIn(db, this.identity);
 		this.external = new ExternalSignIn(db, this.signin, this.identity, opts.providers ?? {});
@@ -92,6 +94,7 @@ export class App {
 		this.quota = new Quota(opts.env);
 		this.triggers = new Triggers(db, this.conversations);
 		this.connectors = new Connectors(db, this.crypto, this.triggers, this.signin, { ...(opts.fetchTools ? { fetchTools: opts.fetchTools } : {}), ...(opts.exchange ? { exchange: opts.exchange } : {}), ...(opts.allowHttpConnectors ? { allowHttp: true } : {}) });
+		this.computerApps = new ComputerApps(db, this.relay, this.identity.authz);
 		this.apps = new Apps(db, this.signin, { hideSuspended: opts.hideSuspended ?? false });
 		this.sharing = new Sharing(db, this.conversations, this.agents, opts.transcripts);
 		this.guests = new Guests(db, this.agents);

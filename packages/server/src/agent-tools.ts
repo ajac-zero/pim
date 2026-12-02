@@ -39,14 +39,11 @@ import { roomTools } from "./room-tools.ts";
 import { triggerTools } from "./trigger-tools.ts";
 import { copiedFiles, listPersonFolder, readPersonFile, savePersonFile } from "./app-from-files.ts";
 import { bytesOf, isBinary, sizeOfFile, typeOfFile } from "@pim/app/app-files";
-import { noteTools } from "./note-tools.ts";
 import { memoryTools } from "./memory-tools.ts";
 import { skillTools } from "./skill-tools.ts";
 import { clipText, webTools } from "./web-tools.ts";
 import { plainReply, widgetMarkdown } from "./shared-chat.ts";
 import { blockImages, blocksAsMarkdown, fetchImage, imageCopyId, MAX_REPLY_IMAGES, MAX_UI_STATE_CHARS, REPLY_BLOCKS_GUIDANCE, replyBlocks, uiBlockLabel, uiProgramsOf } from "./reply-blocks.ts";
-import { disabledBuiltins } from "./compat/admin-directory.ts";
-import { textDigest } from "./compat/admin-util.ts";
 import { guestToolset } from "./guest-tools.ts";
 
 export type ToolDeps = {
@@ -135,30 +132,6 @@ export async function timeZoneOf(runtime: RuntimeDb, ownerId: string): Promise<s
 	const chosen = await runtime.read<{ z: string | null }>(ownerId, "SELECT pim_app.runner_time_zone($1) AS z", [ownerId]).then((r) => r.rows[0]?.z ?? null, () => null);
 	return chosen ?? (process.env.PIM_TIME_ZONE || "UTC");
 }
-
-/** What the web app reads from an app tool's answer to show the app as a card in the chat that opens in the canvas: `{ artifact }`, an app with a backend being `hosted` there. */
-const appCard = (ref: { id: string; title: string; kind: string; version: number; sha256: string; size: number }, note: string): Result =>
-	text(JSON.stringify({ artifact: { id: ref.id, title: ref.title, kind: ref.kind === "backend" ? "hosted" : ref.kind, version: ref.version, sha256: ref.sha256, size: ref.size }, note }));
-
-/** What the web app reads from a note tool's answer to show the note as a card in the chat that opens it beside the chat: `{ artifact }`, the same shape as an app's, of kind `markdown`. */
-const noteCard = async (app: App, ownerId: string, id: string, note: string): Promise<Result> => {
-	await app.canvas.keep(ownerId, id, "person");
-	const [{ text: body, version }, row] = await Promise.all([app.canvas.read(ownerId, id), app.db.owner(ownerId, async (tx) => (await tx.query("SELECT title FROM pim_app.notes WHERE note_id = $1 AND deleted_at IS NULL", [id])).rows[0])]);
-	return text(JSON.stringify({ artifact: { id, title: String(row?.title ?? ""), kind: "markdown", version, sha256: textDigest(body), size: Buffer.byteLength(body) }, note }));
-};
-
-/** How an app runs, for the agent that writes one (the same words as v1's). */
-const HOW_APPS_RUN =
-	"An HTML app is a page, index.html: put its CSS in <style> and its JavaScript in <script>, or in files of its own. It runs in a sandbox: fetch, forms, anything from the web (scripts, stylesheets, fonts, images), cookies, localStorage and alert() are blocked, so images must be inline (data: URLs or SVG) or files of its own. It shows in the chat and on a full screen, including on phones, so make it responsive. " +
-	"Any app can use window.pim, whose calls return promises and can fail: pim.storage.get(key), .set(key, text), .delete(key) and .list(prefix) keep text that stays across visits and new versions (up to 1 MB; JSON.stringify anything else); " +
-	"pim.shared has the same calls, for text everyone the user shares the app with sees and changes; pim.ask(prompt) answers with text from Pim's model, which has no tools and sees only the prompt; " +
-	"pim.tools.call(name, input) runs one of the user's connector tools that runs without asking, by its tool name, and answers with its result as text. " +
-	"The user is asked once per version before ask or a tool first runs; tools that ask before they run can't be used. Show a message when a call fails. " +
-	"A jsx app is a React app, App.jsx: `export default function App() { ... }`, with hooks from \"react\"; it may import \"react\", \"recharts\", \"lucide-react\" and its own files, is styled with Tailwind classes, and is compiled when you save it: a compile error comes back to you to fix. " +
-	"HTML and JSX apps can have more files than the main one, by relative path (\"app.js\", \"components/Chart.jsx\", \"data.json\", \"images/logo.png\"): " +
-	"a page loads its own with <script src=\"app.js\">, <link rel=\"stylesheet\" href=\"style.css\"> and <img src=\"images/logo.png\">, and reads data from <script type=\"application/json\" id=\"data\" src=\"data.json\"> (JSON.parse(document.getElementById(\"data\").textContent)), and keeps markup it reuses in <template> elements in index.html, not files of its own; " +
-	"an app imports them: import Chart from \"./components/Chart\", import rows from \"./data.json\", import \"./styles.css\", import logo from \"./logo.png\" (a URL). " +
-	"Give a file's content as text in files, or in copy_files a path in the user's files (/workspace/...) to copy, for an image or a dataset the user has (up to 10 MB in all, 100 files). Split a large app into files, and change one with edits and path. ";
 
 /**
  * Makes a tool stoppable: its call ends when the chat is stopped (the abort signal) even if the tool's own work ignores it, and with an error after `timeoutMs` instead of
@@ -276,8 +249,6 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 	const O = Type.Optional;
 	const strings = Type.Array(Type.String());
 	const anyObject = Type.Record(Type.String(), Type.Any());
-	const files = Type.Record(Type.String(), Type.String());
-	const copyFiles = Type.Array(Type.Object({ path: S({ minLength: 1, maxLength: 200, description: "Where it goes in the app." }), from_file: S({ description: "A path in the user's files, such as /workspace/photos/logo.png, to copy." }) }), { maxItems: 100, description: "Files of the user's to copy into the app, such as an image or a dataset." });
 	const copied = (app: App, call: Call, list: { path: string; from_file: string }[] | undefined) => copiedFiles({ ownerId, app, relay: deps.relay }, call.p, list);
 
 	const tools: ToolRegistration[] = [
@@ -490,17 +461,6 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 					return text(error instanceof Error ? error.message : String(error), true);
 				}
 			}, "safe"),
-		// Notes and apps.
-		write("note_create", "Create a note a person can open and edit alongside you. The answer is the note's card in the chat, which is how the person sees and opens it; there is no panel for you to open.", Type.Object({ title: S({ minLength: 1, maxLength: 200 }), text: O(S()) }), async (app, call, a) =>
-			noteCard(app, ownerId, await app.canvas.create(call.p, a.title, a.text ?? "", "agent"), "Made it. The person sees it as a card in the chat and opens it beside the chat.")),
-		read("note_show", "Show the person a note that already exists, such as one from another chat or the one they asked you to open, as the card in this chat that opens it beside the chat. It changes nothing. Find its id with note_list.", Type.Object({ id: S() }), async (app, _call, a) => noteCard(app, ownerId, a.id, "Showed it. The person sees the card in the chat and opens the note from it.")),
-		write("app_create", `Create an app: kind html or jsx, or backend (with a pim.app.json). Files are by path. ${HOW_APPS_RUN}`, Type.Object({ title: S({ minLength: 1 }), kind: Type.Union([Type.Literal("html"), Type.Literal("jsx"), Type.Literal("backend")]), files, copy_files: O(copyFiles), message: O(S()) }), async (app, call, a) => appCard(await app.apps.create(call.p, { title: a.title, kind: a.kind, files: { ...a.files, ...(await copied(app, call, a.copy_files)) }, message: a.message }), "Made it. The person sees it in the chat and opens it beside the chat.")),
-		write("app_update", "Change an app. base_version is the version you read; an app that changed since is refused.", Type.Object({ id: S(), base_version: Type.Integer({ minimum: 1 }), title: O(S()), files: O(files), copy_files: O(copyFiles), delete_files: O(strings), edits: O(Type.Array(Type.Object({ path: O(S()), find: S(), replace: S() }))), message: O(S()) }), async (app, call, a) =>
-			appCard(await app.apps.update(call.p, a.id, { baseVersion: a.base_version, title: a.title, files: a.copy_files ? { ...a.files, ...(await copied(app, call, a.copy_files)) } : a.files, deleteFiles: a.delete_files, edits: a.edits, message: a.message }), "Saved. The person sees the new version in the chat.")),
-		read("app_show", "Show the person an app that already exists, such as one made in another chat, as the card in this chat that opens it beside the chat: the latest version, or the one asked for. It changes nothing; don't make a new version just to show one. Find its id with app_list.", Type.Object({ id: S(), version: O(Type.Integer({ minimum: 1 })) }), async (app, call, a) => appCard(await app.apps.read(call.p, a.id, { version: a.version, path: undefined, offset: undefined }), "Showed it. The person sees it in the chat.")),
-		read("app_read", "Read an app: its files, or one file.", Type.Object({ id: S(), version: O(Type.Integer({ minimum: 1 })), path: O(S()), offset: O(Type.Integer({ minimum: 0 })) }), async (app, call, a) => json(await app.apps.read(call.p, a.id, { version: a.version, path: a.path, offset: a.offset }))),
-		read("app_list", "Your apps.", Type.Object({ query: O(S()) }), async (app, call, a) => json(await app.apps.list(call.p, a.query ?? ""))),
-
 		// The web.
 		tool("http_request", "Make an HTTP request that may change something elsewhere (POST, PUT, PATCH, DELETE). It is sent once: if its outcome cannot be known, it is not sent again.", Type.Object({ method: Type.Union(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].map((m) => Type.Literal(m))), url: S(), headers: O(Type.Record(Type.String(), Type.String())), body: O(S()) }),
 			async (args, api) => {
@@ -555,11 +515,10 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 	tools.push(...roomTools({ ownerId, runtime, read }));
 	// Triggers, typed, with the person's grant for a computer source (`./trigger-tools.ts`).
 	tools.push(...triggerTools({ ownerId, runtime, read, write, now: deps.now, watch: watchOps({ ownerId, runtime, watch: () => (deps.app && deps.crypto ? { app: deps.app, crypto: deps.crypto, transport, publicUrl: process.env.PIM_PUBLIC_URL, now: deps.now } : undefined) }) }));
-	// Memory (`./memory-tools.ts`), and reading, changing and listing notes (`./note-tools.ts`).
+	// Memory and on-demand skills. Documents and static apps use the computer shell.
 	tools.push(...webTools({ tool, fetch: deps.fetch, publicUrl }));
 	tools.push(...memoryTools({ ownerId, runtime, read, write }));
 	tools.push(...skillTools({ ownerId, runtime, read, copy: copied }));
-	tools.push(...noteTools({ ownerId, read, write, card: (app, id, note) => noteCard(app, ownerId, id, note) }));
 
 	// Coding: Forge, with the Authorizer deciding first whether this agent may.
 	/** `pi`, which runs in a sandbox pool, unless this deployment has no pool to run it in and can run Amp, whose orbs need none. */
@@ -719,7 +678,6 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 		return { ...t, execute: async (args: any, api: any, context: any): Promise<Result> => {
 			const app = deps.app;
 			const allowed = app ? await toolsAllowed(app, ownerId, await deps.chatOf(api.conversationId)) : null;
-			if (app && name.startsWith("note_") && (await disabledBuiltins(app)).includes("notes")) return text("Notes are turned off for everyone by this Pim's admin.", true);
 			if (allowed && !allowed.has(name)) return text(`${name} isn't available here: this chat only has ${[...allowed].join(", ")}.`, true);
 			if (app && WORKER_HIDDEN.includes(name) && (await chatToolLimits(app, ownerId, await deps.chatOf(api.conversationId))).hidden.includes(name)) return text(`${name} isn't available in a chat made for a task you were handed.`, true);
 			if (!(await withinToolCalls())) return text(`${QUOTA_MESSAGE} too many tool calls today. It resets at midnight UTC.`, true);

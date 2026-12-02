@@ -105,7 +105,7 @@ const pool = (config: ProcessConfig, name: keyof ProcessConfig["pools"]) => {
 	return new pg.Pool({ connectionString: config.databaseUrl, max: b.max, idleTimeoutMillis: b.idleTimeoutMs, statement_timeout: b.statementTimeoutMs }).on("error", () => {});
 };
 
-/** The Gate: the application's HTTP API and sockets, the projections' snapshots, Forge's coding API. It also runs the Canvas and Relay sockets, which `canvas` and `relay` containers serve with the same code. */
+/** The Gate: the application's HTTP API and sockets, the projections' snapshots, Forge's coding API. It also runs the Relay sockets; `relay` and the legacy `canvas` process alias serve the same code. */
 export async function startGate(config: ProcessConfig, env: Env, host: Host, nats?: NatsPulse): Promise<Role> {
 	const metrics = metricsOf(host);
 	const db = connectApp(config.databaseUrl, config.pools.foreground.max, config.pools.foreground.statementTimeoutMs);
@@ -252,7 +252,11 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}) }) : undefined;
 	// The computer's tools reach a paired computer over the Relay's bus (NATS). The connection is made when an agent first uses one, so a Runner that never does needs no NATS.
 	let relayPulse: Promise<NatsPulse> | undefined;
-	const relayBus = async () => natsRelayBus(await (relayPulse ??= NatsPulse.connect(config.natsUrl)));
+	const relayBus = async () => {
+		const bus = natsRelayBus(await (relayPulse ??= NatsPulse.connect(config.natsUrl)));
+		app?.relay.useBus(bus);
+		return bus;
+	};
 	// What an agent's tools tell the person's open apps (open a file in the canvas, ask about it) goes by the same connection, made when it is first needed.
 	if (app) {
 		const bus = () => (relayPulse ??= NatsPulse.connect(config.natsUrl));

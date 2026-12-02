@@ -66,10 +66,10 @@ export function hostedTools(kit: HostedKit): unknown[] {
 	const { root, tool, use, gated, caller, confined } = kit;
 	const deploy = tool(
 		"app_deploy",
-		`Deploy an app with a backend: save a folder of the person's files as a new version of an app and run its backend on their computer. ${HOW(root)} Give id to deploy a new version of an app you deployed before; without it a new app is made, with title as its name. Returns the version and what the backend printed if it didn't start. Show it in the chat with app_show.`,
+		`Deploy an app with a backend: save a folder of the person's files as a new version of an app and run its backend on their computer. ${HOW(root)} Give id to deploy a new version of an app you deployed before; without it a new app is made, with title as its name. Returns its reusable app link, the version and what the backend printed if it didn't start. Static computer apps use pim app open through shell instead.`,
 		Type.Object({
 			path: Type.String({ minLength: 1, description: `The folder, under ${root}.` }),
-			id: Type.Optional(Type.String({ description: "The app to deploy a new version of, from app_list." })),
+			id: Type.Optional(Type.String({ description: "The backend app to deploy a new version of, from app_backends." })),
 			title: Type.Optional(Type.String({ maxLength: 200, description: "A new app's name; the folder's name if left out." })),
 			access: Type.Optional(Type.Union(ACCESS_LEVELS.map((level) => Type.Literal(level)), { description: `Who may open the app, the same as the manifest's "access", which must agree: the person reads it when they approve. "owner" if left out.` })),
 		}),
@@ -110,7 +110,7 @@ export function hostedTools(kit: HostedKit): unknown[] {
 						throw new Error(`Saved ${go.id} version ${go.version}, but its backend didn't start: ${error instanceof Error ? error.message : String(error)}`);
 					}
 					await app.apps.backendRan(p, go.id, go.version, go.manifest.access);
-					return { text: `Deployed app ${go.id}, version ${go.version}: its backend is running on the person's computer. Show it in the chat with app_show.` };
+					return { text: `Deployed app ${go.id}, version ${go.version}: its backend is running on the person's computer. Open it: [${go.id}](/artifacts/${go.id}).` };
 				},
 			});
 		},
@@ -143,5 +143,10 @@ export function hostedTools(kit: HostedKit): unknown[] {
 			return text("Stopped.");
 		},
 	);
-	return [deploy, logs, stop];
+	const list = tool("app_backends", "List existing apps with a backend, with their ids and reusable links. Static computer apps use pim app list through shell instead.", Type.Object({}), async (_args, api) => {
+		const { app, p } = await caller(api);
+		const apps = (await app.apps.list(p, "")).filter((entry) => entry.kind === "backend");
+		return text(JSON.stringify({ apps: apps.map((entry) => ({ ...entry, link: `/artifacts/${entry.id}` })) }));
+	}, "safe");
+	return [deploy, list, logs, stop];
 }

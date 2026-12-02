@@ -1,5 +1,5 @@
 // The default agent host on the real stack: a Runner started without any `harnessOptions` runs a real Pim agent. The only thing given to it is a model provider (pi-ai's
-// faux one, as a deployment's own provider would be) and the databases the tools write through. The agent keeps notes, creates a note and an app, makes an
+// faux one, as a deployment's own provider would be) and the databases the tools write through. The agent keeps memory, loads shell workflow skills, makes an
 // HTTP request that is sent at once and only once, and starts a coding thread under an admin's grant; every model call lands in the cost ledger.
 import { createHash, randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -128,25 +128,17 @@ real("the default agent host", () => {
 		await d?.stack.drop();
 	}, 60_000);
 
-	it("keeps memories, notes and apps with the application's services, and puts them in the next prompt", async () => {
+	it("keeps memories with the application service and puts them in the next prompt", async () => {
 		await say(
 			"remember my tea and write it down",
 			toolUse(
 				fauxToolCall("note", { title: "Tea", body: "Anibal drinks black tea" }),
-				fauxToolCall("note_create", { title: "Plan", text: "Week one: run 2k" }),
-				fauxToolCall("app_create", { title: "Tracker", kind: "html", files: { "index.html": "<h1>5k</h1>" } }),
 			),
 			toolUse(fauxToolCall("recall", { pattern: "black" })),
 		);
 		const rows = async (sql: string) => (await d.stack.admin.query(sql)).rows;
 		expect((await rows("SELECT scope, title FROM pim_app.memories")).map((r) => [r.scope, r.title])).toEqual([["everyone", "Tea"]]);
-		expect((await rows("SELECT title, version FROM pim_app.notes"))[0]).toMatchObject({ title: "Plan" });
-		expect((await rows("SELECT title, kind FROM pim_app.artifacts"))[0]).toMatchObject({ title: "Tracker", kind: "html" });
 		expect((await results("recall"))[0]).toContain("Tea");
-		// The app comes back as the reference the web app shows as a card and opens in the canvas.
-		expect(JSON.parse((await results("app_create"))[0]!).artifact).toMatchObject({ title: "Tracker", kind: "html", version: 1 });
-		// A note comes back as a markdown reference too, with its text's version, so the chat draws a card that opens it.
-		expect(JSON.parse((await results("note_create"))[0]!).artifact).toMatchObject({ title: "Plan", kind: "markdown", version: 1, size: "Week one: run 2k".length });
 		// The next turn's prompt carries what the agent knows: who it is and its memory.
 		await say("what do you know?", seen(toolUse(fauxToolCall("current_time", {}))) as never);
 		expect(prompts).toHaveLength(1);
@@ -176,16 +168,25 @@ real("the default agent host", () => {
 		expect(steps.some((step) => step.kind === "tool" && typeof step.ms === "number")).toBe(true);
 	}, 120_000);
 
-	it("answers note_edit and note_show with the note's card, and shows a note without changing it", async () => {
-		const note = JSON.parse((await results("note_create"))[0]!).artifact as { id: string };
-		await say("tweak the plan", toolUse(fauxToolCall("note_read", { id: note.id })), toolUse(fauxToolCall("note_edit", { id: note.id, base_version: 1, find: "run 2k", replace: "run 3k" })), toolUse(fauxToolCall("note_show", { id: note.id })));
-		const edited = JSON.parse((await results("note_edit")).at(-1)!);
-		expect(edited.artifact).toMatchObject({ id: note.id, title: "Plan", kind: "markdown", version: 2, size: "Week one: run 3k".length, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
-		const shown = JSON.parse((await results("note_show")).at(-1)!);
-		expect(shown.artifact).toEqual(edited.artifact);
-		expect((await d.stack.admin.query("SELECT kept_version FROM pim_app.notes WHERE note_id = $1", [note.id])).rows[0].kept_version).toBe(2);
-		await say("show a missing one", toolUse(fauxToolCall("note_show", { id: "n_nope" })));
-		expect((await results("note_show")).at(-1)).toBe("No such note");
+	it("offers shell and discoverable workflow skills instead of legacy Notes and static-app tools", async () => {
+		let offered: string[] = [];
+		await say("work with a document", (ctx: { messages: { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
+			const tools = new Set<string>();
+			for (const message of ctx.messages) if (message.role === "system") {
+				for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
+				for (const tool of message.toolsAdded ?? []) tools.add(tool.name);
+			}
+			offered = [...tools];
+			return toolUse(fauxToolCall("read_skill", { name: "shared-documents" }), fauxToolCall("read_skill", { name: "computer-apps" }));
+		});
+		expect(offered).toEqual(expect.arrayContaining(["shell", "read_skill", "app_deploy", "app_backends", "app_logs", "app_stop", "note", "recall"]));
+		for (const retired of ["note_create", "note_show", "note_read", "note_edit", "note_list", "app_create", "app_update", "app_read", "app_show", "app_list"]) expect(offered).not.toContain(retired);
+		const loaded = await results("read_skill");
+		expect(loaded.some((body) => body.startsWith("# Shared documents") && body.includes("pim files write"))).toBe(true);
+		expect(loaded.some((body) => body.startsWith("# Computer apps") && body.includes("pim app open"))).toBe(true);
+		const transcriptText = await transcript();
+		expect(transcriptText).toContain("- computer-apps: Build and open static multi-file apps");
+		expect(transcriptText).toContain("- shared-documents: Work with ordinary shared Markdown files");
 	}, 120_000);
 
 	it("refuses a message whose ui block cannot be drawn or that names a widget it cannot show, and loads the widgets it can", async () => {
@@ -520,9 +521,9 @@ real("the default agent host", () => {
 		expect((await d.stack.admin.query("SELECT 1 FROM pim_app.skills WHERE name = 'coffee'")).rowCount).toBe(0);
 
 		// A skill that comes with Pim is read like the person's own, and is listed in the prompt without anyone writing it.
-		await say("how do notes work", toolUse(fauxToolCall("read_skill", { name: "notes" })));
-		expect((await results("read_skill")).at(-1)).toMatch(/^# Notes[\s\S]*note_edit/);
-		expect(await transcript()).toContain("- notes: How to write in the person's notes");
+		await say("how do shared documents work", toolUse(fauxToolCall("read_skill", { name: "shared-documents" })));
+		expect((await results("read_skill")).at(-1)).toMatch(/^# Shared documents[\s\S]*pim files write/);
+		expect(await transcript()).toContain("- shared-documents: Work with ordinary shared Markdown files");
 
 		// A folder without a SKILL.md, or a source that is not GitHub, is refused before anyone is asked.
 		await say("install a bad one", toolUse(fauxToolCall("install_skill", { source: "https://example.com/skills" })));
@@ -1181,32 +1182,6 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		expect((await resultsIn(chatId, "share_memory_scope")).at(-1)).toBe('Rememberer reads "Health" from its next step.');
 	}, 300_000);
 
-	it("reads, edits and lists notes as v1 did: versions and offsets, all-or-nothing edits, append, rename, and a whole rewrite only from the latest version", async () => {
-		const chat = (await web.call("POST", "/api/sessions", { title: "Notes" })).json.id as string;
-		await turnWith(chat, [fauxToolCall("note_create", { title: "Reading plan", text: "alpha beta gamma" })]);
-		const id = (await d.stack.admin.query("SELECT note_id FROM pim_app.notes WHERE title = 'Reading plan'")).rows[0].note_id as string;
-		await turnWith(chat, [fauxToolCall("note_read", { id })]);
-		// The calls that change the note run one turn at a time: the note has one writer at once.
-		await turnWith(chat, [fauxToolCall("note_edit", { id, edits: [{ find: "alpha", replace: "ALPHA" }, { find: "gamma", replace: "GAMMA" }], title: "Renamed plan" })]);
-		await turnWith(chat, [fauxToolCall("note_edit", { id, edits: [{ find: "ALPHA", replace: "x" }, { find: "missing", replace: "y" }] })]);
-		await turnWith(chat, [fauxToolCall("note_edit", { id, append: "- delta" })]);
-		await turnWith(chat, [fauxToolCall("note_edit", { id, content: "stale rewrite", base_version: 1 })]);
-		await turnWith(chat, [fauxToolCall("note_read", { id, version: 1 }), fauxToolCall("note_read", { id, offset: 6 }), fauxToolCall("note_read", { id, version: 99 }), fauxToolCall("note_list", { query: "renamed" }), fauxToolCall("note_list", { query: "nothing like it" })]);
-		const edits = await resultsIn(chat, "note_edit");
-		expect(JSON.parse(edits[0]!)).toMatchObject({ artifact: { id, title: "Renamed plan", kind: "markdown" }, note: expect.stringMatching(/^Made version 2;/) });
-		// One edit that does not match changes nothing at all.
-		expect(edits[1]).toMatch(/^Edit 2: its find text is not in the note/);
-		expect(JSON.parse(edits[2]!).note).toMatch(/^Made version 3;/);
-		expect(edits[3]).toMatch(/^Version 1 is not the latest: version 3 is\./);
-		expect((await app.canvas.read(ownerId, id)).text).toBe("ALPHA beta GAMMA\n- delta");
-		const reads = await resultsIn(chat, "note_read");
-		const read = (re: RegExp) => reads.find((r) => re.test(r));
-		expect(reads[0]).toBe(`Note ${id} "Reading plan", version 1 of 1, 16 characters:\nalpha beta gamma`);
-		expect(read(/version 1 of 3/)).toBe(`Note ${id} "Renamed plan", version 1 of 3, 16 characters:\nalpha beta gamma`);
-		expect(read(/from 6/)).toBe(`Note ${id} "Renamed plan", version 3 of 3, 24 characters, from 6:\nbeta GAMMA\n- delta`);
-		expect(read(/^No version 99/)).toBe(`No version 99 of note ${id}.`);
-		expect(await resultsIn(chat, "note_list")).toEqual(expect.arrayContaining([`- Renamed plan (id ${id}, version 3, 24 bytes)`, "No note's title has nothing and like and it."]));
-	}, 240_000);
 
 	it("reads a web page as text with its images, follows redirects only to public addresses, clips long pages, and clips an HTTP answer", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Web" })).json.id as string;

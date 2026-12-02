@@ -1,20 +1,16 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { Dialog } from "radix-ui";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { toast } from "sonner";
 import { ARTIFACT_KIND_NAMES, ArtifactIcon } from "~/components/artifact-icon";
 import { useI18n } from "~/components/i18n";
-import { SquarePen, X } from "~/components/icons";
-import { useNotesOn } from "~/components/sidebar-panels";
-import { Button } from "~/components/ui/button";
+import { X } from "~/components/icons";
 import { thumbnail } from "~/lib/artifact-thumbnails";
 import {
   type Artifact,
   type ArtifactFrom,
   type ArtifactKind,
   artifactFrameUrl,
-  pim,
   type SharedArtifact,
 } from "~/lib/pim-api";
 import { artifactsQuery, sharedArtifactsQuery } from "~/lib/queries";
@@ -198,10 +194,8 @@ function SectionHeading({
 }
 
 /**
- * Your apps, the documents and pages your agents made, as cards over
- * whatever page is open, most recently changed first; with Notes on, your
- * notes, which you write in with your agents, are a section of their own
- * with a button that starts one; then the ones shared with you. Choosing a
+ * Your apps and legacy read-only documents, as cards over whatever page
+ * is open, followed by the apps shared with you. Choosing a
  * card closes the dialog and opens it.
  */
 export function ArtifactsDialog({
@@ -212,27 +206,22 @@ export function ArtifactsDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { t, formatDate } = useI18n();
-  const queryClient = useQueryClient();
-  const navigate = useNavigate();
-  const notesOn = useNotesOn();
   const { data } = useQuery(artifactsQuery());
   const { data: shared } = useQuery(sharedArtifactsQuery());
-  const close = () => onOpenChange(false);
-  const createNote = useMutation({
-    mutationFn: () => pim.createNote(t("untitledNote")),
-    onSuccess: async (note) => {
-      await queryClient.invalidateQueries({ queryKey: ["artifacts"] });
-      close();
-      await navigate({
-        to: "/artifacts/$artifactId",
-        params: { artifactId: note.id },
-        search: { v: note.version },
-      });
+  const { data: computerApps } = useQuery({
+    queryKey: ["computer-apps"],
+    enabled: open,
+    queryFn: async () => {
+      const response = await fetch("/api/computer-apps");
+      if (!response.ok) throw new Error("Computer apps unavailable");
+      return response.json() as Promise<
+        { id: string; title: string; root: string }[]
+      >;
     },
-    onError: (error) => toast.error(error.message),
   });
+  const close = () => onOpenChange(false);
   const isNote = (artifact: { kind: ArtifactKind }) =>
-    notesOn && artifact.kind === "markdown";
+    artifact.kind === "markdown";
   const apps = data?.artifacts.filter((artifact) => !isNote(artifact));
   const notes = data?.artifacts.filter(isNote);
   const card = (artifact: Artifact | SharedArtifact) => {
@@ -306,40 +295,41 @@ export function ArtifactsDialog({
           <Dialog.Title className="mb-6 pr-8 font-semibold text-xl">
             {t("artifacts")}
           </Dialog.Title>
-          {apps?.length === 0 && !(notesOn || shared?.length) && (
-            <p className="text-muted-foreground text-sm">{t("noArtifacts")}</p>
+          {!!computerApps?.length && (
+            <ul aria-label="Computer apps" className={GRID}>
+              {computerApps.map((app) => (
+                <li key={app.id} className="contents">
+                  <Link
+                    to="/computer-apps/$appId"
+                    params={{ appId: app.id }}
+                    search={{ document: undefined }}
+                    onClick={close}
+                    className={CARD_CLASS}
+                  >
+                    <ArtifactIcon kind="html" className="size-8" />
+                    <CardText title={app.title} meta={app.root} />
+                  </Link>
+                </li>
+              ))}
+            </ul>
           )}
+          {apps?.length === 0 &&
+            !(notes?.length || shared?.length || computerApps?.length) && (
+              <p className="text-muted-foreground text-sm">
+                {t("noArtifacts")}
+              </p>
+            )}
           {!!apps?.length && (
             <ul aria-label={t("artifacts")} className={GRID}>
               {apps.map(card)}
             </ul>
           )}
-          {notesOn && (
+          {!!notes?.length && (
             <>
-              <SectionHeading
-                action={
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 gap-1.5 px-3"
-                    disabled={createNote.isPending}
-                    onClick={() => createNote.mutate()}
-                  >
-                    <SquarePen className="size-3.5" />
-                    {t("newNote")}
-                  </Button>
-                }
-              >
-                {t("notes")}
-              </SectionHeading>
-              {notes?.length === 0 && (
-                <p className="text-muted-foreground text-sm">{t("noNotes")}</p>
-              )}
-              {!!notes?.length && (
-                <ul aria-label={t("notes")} className={GRID}>
-                  {notes.map(card)}
-                </ul>
-              )}
+              <SectionHeading>Legacy notes · read-only</SectionHeading>
+              <ul aria-label={t("notes")} className={GRID}>
+                {notes.map(card)}
+              </ul>
             </>
           )}
           {!!shared?.length && (

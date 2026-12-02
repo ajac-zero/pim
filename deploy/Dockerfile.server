@@ -1,5 +1,6 @@
-# The one Pim server image. It runs one role per container, chosen by the command: `migrate`, `gate`, `live`, `runner`, `forge`, `canvas`,
+# The one Pim server image. It runs one role per container, chosen by the command: `migrate`, `gate`, `live`, `runner`, `forge`,
 # `relay`, `maintenance` or `all-in-one` (deploy/compose/compose.yaml and deploy/k8s/ set `command: [<role>]` and PIM_IMAGE to this image).
+# The retired `canvas` process name remains a Gate alias for existing configurations.
 #
 #   docker build -f deploy/Dockerfile.server -t registry.example.test/pim:2.0.0 .
 #

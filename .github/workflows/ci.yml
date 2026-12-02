@@ -132,6 +132,14 @@ jobs:
           if [ "$COMPUTER" = true ]; then pnpm exec vitest run --maxWorkers=4; else pnpm exec vitest run scripts/ --maxWorkers=4; fi
         env:
           COMPUTER: ${{ fromJSON(needs.changes.outputs.scope).node.computer }}
+      - name: Validate standalone Notes and its platform bridge
+        if: fromJSON(needs.changes.outputs.scope).node.computer
+        run: |
+          pnpm --dir apps/notes-v2 install --frozen-lockfile
+          pnpm --dir apps/notes-v2 test
+          pnpm --dir apps/notes-v2 lint
+          pnpm --dir apps/notes-v2 build
+          pnpm exec vitest run --config apps/notes-v2/vitest.platform.config.ts
 
   # Pim's desktop driver on a real display: displayd starts Xvnc, openbox, the accessibility bus and the driver, as in the computer image (deploy/Dockerfile.computer),
   # and the test drives a GTK app with it. The node job skips the file, which has no display there.

@@ -15,6 +15,7 @@ afterEach(() => {
   window.pim = undefined;
   window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 function mount(text = "# Welcome\n\nA quiet page.") {
   const mock = mockFiles({ "/notes/a.md": text });
@@ -153,14 +154,15 @@ it("asks before switching away from an unsaved note and preserves the draft on r
   const editor = await screen.findByRole("textbox", { name: "Markdown text" });
   await waitFor(() => expect((editor as HTMLTextAreaElement).value).toBe("A"));
   fireEvent.change(editor, { target: { value: "unsaved A" } });
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-  fireEvent.click(screen.getByRole("button", { name: "≡ b" }));
+  const confirm = vi.fn().mockReturnValue(false);
+  vi.stubGlobal("confirm", confirm);
+  fireEvent.click(screen.getByRole("button", { name: "b" }));
   expect(confirm).toHaveBeenCalledOnce();
   expect((editor as HTMLTextAreaElement).value).toBe("unsaved A");
   confirm.mockReturnValue(true);
-  fireEvent.click(screen.getByRole("button", { name: "≡ b" }));
+  fireEvent.click(screen.getByRole("button", { name: "b" }));
   await waitFor(() => expect((editor as HTMLTextAreaElement).value).toBe("B"));
-  fireEvent.click(screen.getByRole("button", { name: "≡ a" }));
+  fireEvent.click(screen.getByRole("button", { name: "a" }));
   await waitFor(() =>
     expect((editor as HTMLTextAreaElement).value).toBe("unsaved A"),
   );

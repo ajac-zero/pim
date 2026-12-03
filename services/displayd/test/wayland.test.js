@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { test } from 'node:test'
 import { BROWSER, TERMINAL } from '../src/desktop.js'
-import { checkGeometry, OUTPUT, startupScript, WAYLAND_SUPERVISOR, waylandEnv } from '../src/wayland.js'
+import { checkGeometry, OUTPUT, startupScript, WAYLAND_SUPERVISOR, waylandEnv, writeHiddenCursors } from '../src/wayland.js'
 
 test('a display\'s environment names its own runtime directory and wayland socket, and says it is Xfce on Wayland', () => {
 	assert.deepEqual(waylandEnv(3, '/run/pim/displays/abc'), {
@@ -18,6 +21,8 @@ test('a display\'s environment names its own runtime directory and wayland socke
 		QT_QPA_PLATFORM: 'wayland;xcb',
 		MOZ_ENABLE_WAYLAND: '1',
 		_JAVA_AWT_WM_NONREPARENTING: '1',
+		XCURSOR_PATH: '/run/pim/displays/abc/cursors',
+		XCURSOR_THEME: 'pim-hidden',
 	})
 	assert.equal(OUTPUT, 'HEADLESS-1')
 })
@@ -46,4 +51,23 @@ test('the supervisor starts labwc headless, sets the output with wlr-randr, and 
 	assert.match(WAYLAND_SUPERVISOR, /labwc -s "\$PIM_DIR\/startup.sh"/)
 	assert.match(WAYLAND_SUPERVISOR, /wlr-randr --output "\$PIM_OUTPUT" --custom-mode "\$PIM_GEOMETRY"/)
 	assert.doesNotMatch(WAYLAND_SUPERVISOR, /sway|waybar/i)
+})
+
+test('the display\'s cursor theme is one transparent pixel under every name a cursor is asked for, and the only theme on its XCURSOR_PATH', () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'displayd-cursors-'))
+	writeHiddenCursors(dir)
+	const env = waylandEnv(1, dir)
+	assert.deepEqual(readdirSync(env.XCURSOR_PATH), [env.XCURSOR_THEME])
+	const cursors = path.join(env.XCURSOR_PATH, env.XCURSOR_THEME, 'cursors')
+	// The names toolkits ask for: CSS's (`text`, `pointer`), X11's (`left_ptr`, `xterm`) and the resize ones.
+	for (const name of ['default', 'left_ptr', 'text', 'xterm', 'pointer', 'hand2', 'nwse-resize', 'bottom_right_corner', 'grabbing', 'not-allowed', 'watch']) assert.ok(readdirSync(cursors).includes(name), name)
+	// Xcursor (xcursor(3)): the magic, one image chunk of 1x1 whose single pixel has alpha 0.
+	const file = readFileSync(path.join(cursors, 'default'))
+	assert.equal(file.toString('latin1', 0, 4), 'Xcur')
+	assert.equal(file.readUInt32LE(12), 1)
+	assert.deepEqual([file.readUInt32LE(28 + 16), file.readUInt32LE(28 + 20)], [1, 1])
+	assert.equal(file.readUInt32LE(file.length - 4) >>> 24, 0)
+	assert.equal(file.length, 28 + 36 + 4)
+	assert.ok(lstatSync(path.join(cursors, 'text')).isSymbolicLink())
+	rmSync(dir, { recursive: true, force: true })
 })

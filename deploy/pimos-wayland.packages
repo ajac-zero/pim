@@ -9,12 +9,17 @@
 # and start displayd with DISPLAYD_BACKEND=wayland. The X11 backend (Xvnc and openbox) needs none of these.
 
 # The compositor: labwc, a stacking Wayland compositor with titlebar buttons (headless here), wlr-randr to set the output's size, and XWayland for X11 and Java apps.
+# swaybg paints the wallpaper, which xfdesktop does not on Wayland (labwc only suggests it, so it is not pulled in).
 labwc
+swaybg
 wlr-randr
 xwayland
 
 # The desktop on it: Xfce 4.20's own panel, desktop, settings daemon (with its configuration service), terminal, application finder and file manager, in the Arc-Dark
-# GTK theme and Adwaita icons (no window manager, login manager, screensaver, power manager or sound server: labwc and the container have those parts).
+# GTK theme and Papirus-Dark icons (no window manager, login manager, screensaver, power manager or sound server: labwc and the container have those parts).
+# Papirus has the icons the launchers name (utilities-terminal, web-browser, system-file-manager), which Adwaita 48 only has as symbolic ones. Its icons and Adwaita's are SVG:
+# GTK reads them with librsvg's pixbuf loader, which GTK, xfdesktop and the themes only recommend, so without it every icon is a missing image or a 16 px PNG scaled up.
+# adwaita-icon-theme stays for the cursors and as the fallback.
 xfce4-panel
 xfdesktop4
 xfce4-settings
@@ -23,7 +28,9 @@ xfce4-terminal
 xfce4-appfinder
 thunar
 arc-theme
+papirus-icon-theme
 adwaita-icon-theme
+librsvg2-common
 fonts-dejavu-core
 
 # The multiplexer the terminal attaches to.

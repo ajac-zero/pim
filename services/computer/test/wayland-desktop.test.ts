@@ -10,7 +10,7 @@ import { RealRunner } from "../../displayd/src/runner.js";
 // @ts-expect-error displayd is plain JavaScript, without declarations.
 import { waylandEnv } from "../../displayd/src/wayland.js";
 import { desktopDriver, realHost } from "../desktop-driver";
-import { decodePacket, waylandScreen } from "../wayland-media";
+import { askInputHelper, decodePacket, waylandScreen } from "../wayland-media";
 
 /** The part of displayd's runner this uses. */
 type Runner = { contextDir(id: string): string; start(spec: object): Promise<{ pgid: number }>; probe(spec: object, pgid: number): Promise<boolean>; kill(pgid: number, spec: object): Promise<void> };
@@ -127,6 +127,37 @@ describe.skipIf(!available && process.env.PIM_REQUIRE_WAYLAND !== "1")("a real W
 		expect(apps).toMatch(/- xfdesktop, pid \d+/);
 		// A window of the desktop is listed with its app id, and has labwc's titlebar and no place that isn't known.
 		expect(text(await driver.call("get_desktop_state", {}))).toMatch(/"Pim wayland test" \(\S+\)/);
+	});
+
+	// The desktop is painted by swaybg, over the black layer xfdesktop leaves (displayd/src/desktop.js); the pointer is the person's own, drawn by their browser.
+	const grab = () => execFileSync("grim", ["-t", "ppm", "-"], { env: { ...process.env, ...env }, maxBuffer: 16 << 20 });
+	const pixel = (ppm: Buffer, x: number, y: number) => {
+		const header = /^P6\n(\d+) \d+\n255\n/.exec(ppm.toString("latin1", 0, 32))!;
+		const at = header[0].length + (y * Number(header[1]) + x) * 3;
+		return [ppm[at], ppm[at + 1], ppm[at + 2]];
+	};
+	const swaybg = (() => {
+		try {
+			execFileSync("sh", ["-c", "command -v swaybg"], { stdio: "ignore" });
+			return true;
+		} catch {
+			return false;
+		}
+	})();
+	it.skipIf(!xfce || !swaybg)("paints the seeded wallpaper under the desktop's icons, which xfdesktop leaves black", async () => {
+		const corner = await until(async () => pixel(grab(), 1200, 700), (rgb) => rgb.some((channel) => channel !== 0));
+		expect(corner.some((channel) => channel !== 0)).toBe(true);
+		expect(existsSync(path.join(home, ".config/labwc/wallpaper.png"))).toBe(true);
+	});
+
+	it("draws no pointer into the output, so the stream and the screenshots carry only the person's own", async () => {
+		const move = (x: number, y: number) => askInputHelper(env.PIM_INPUT_SOCKET, { op: "pointer", x, y });
+		await move(1100, 650);
+		const first = grab();
+		await move(1180, 720);
+		const second = grab();
+		// The same pixels with the pointer in two places: a compositor that drew one would differ at both.
+		expect(second.equals(first)).toBe(true);
 	});
 
 	it("clicks, types and presses shortcuts in a GTK app through the agents' tools: the keys that need a stable keymap too", async () => {

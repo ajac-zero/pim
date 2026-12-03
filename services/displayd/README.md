@@ -44,10 +44,15 @@ What is different in the context directory and the environment: the `env` file h
 so `startup.sh`, which labwc runs with `-s`, writes it to `xdisplay`, and it is added to the file and not to the lease's `env`). The output is set to the lease's geometry with `wlr-randr --output HEADLESS-1 --custom-mode WxH` once labwc is up,
 and the stream does the same when the app asks for another size. `startup.sh` (written each time the display starts) also opens the terminal on the primary desktop, which an agent's display does not have.
 `labwc`'s `autostart` starts `xfsettingsd`, `xfce4-panel` and `xfdesktop`, whose output goes to `xfsettingsd.log`, `xfce4-panel.log` and `xfdesktop.log` in the context directory. They need no GPU, logind or session manager.
+xfdesktop 4.20 fills a layer of its own with black on Wayland and takes no color or image from its settings, so `swaybg` paints the seeded wallpaper (`labwc/wallpaper.png`) once xfdesktop is on the bus, over that black (one started earlier would be under it), and xfdesktop's icons are drawn above both.
+
+The pointer is the person's own: their browser draws it over the stream (`web/src/components/computer-dialog.tsx`). The headless output has no hardware cursor, so labwc draws its pointer into the output, and from there into every frame of the stream and every screenshot, whatever the capture asks for
+(`wf-recorder` and `grim` both ask for none), where it trails the browser's. So each display's environment names a cursor theme (`cursors/pim-hidden` in its context directory, `XCURSOR_PATH` and `XCURSOR_THEME`) in which every cursor is one transparent pixel, for the compositor and for its clients;
+the cost is that the cursor shapes (the text beam, the resize arrows) are not mirrored in the browser, which shows its arrow.
 
 The desktop is the person's to change. Where `$XDG_CONFIG_HOME/labwc` (`/workspace/.home/.config/labwc` in PimOS) and `$XDG_CONFIG_HOME/xfce4` do not exist, the first display that starts writes them (`src/desktop.js`), and it never writes over a directory that is there:
-`labwc/rc.xml`, `themerc-override` and `autostart` (labwc: a titlebar with real minimize, maximize and close buttons, edge snapping, Alt+Tab, Alt+F4, Alt+drag to move or resize, Alt+Return or Super+Return for the terminal, in Arc-Dark's colors),
-and for Xfce a top panel (the Applications menu, launchers for the terminal, the browser and the files, the windows' buttons and the clock), the Arc-Dark GTK theme with Adwaita icons, Xfce Terminal's colors and font, and its preferred applications
+`labwc/rc.xml`, `themerc-override`, `autostart` and `wallpaper.png` (labwc: a titlebar with real minimize, maximize and close buttons, edge snapping, Alt+Tab, Alt+F4, Alt+drag to move or resize, Alt+Return or Super+Return for the terminal, in Arc-Dark's colors),
+and for Xfce a top panel (the Applications menu, launchers for the terminal, the browser and the files, the windows' buttons and the clock), the Arc-Dark GTK theme with Papirus-Dark icons, Xfce Terminal's colors and font, and its preferred applications
 (`helpers.rc`: the terminal is `xfce4-terminal -e "tmux -L pimos new-session -A -s main"`, attached to the Web Terminal's tmux server, and the browser is `pim-chromium`). The settings dialogs, the panel editor, `xfconf-query`, `~/.themes`, `~/.icons`,
 `~/.local/share/fonts` and the files in `~/.config/labwc` all work, and what they change stays in the home. `pim desktop reset` removes `~/.config/xfce4` and `~/.config/labwc`, and the next display that starts is given the defaults again.
 

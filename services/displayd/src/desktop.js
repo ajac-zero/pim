@@ -5,7 +5,7 @@
 // directory does not exist, and never over what a person has changed, so the desktop is theirs to rice with Xfce's settings, its panel editor, `xfconf-query`,
 // `~/.themes`, `~/.icons`, `~/.local/share/fonts` and the files in `~/.config/labwc`. `pim desktop reset` (services/computer/bin/pim-cli.ts) removes both
 // directories, and the next display starts with these again.
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 /** The terminal PimOS opens: Xfce's, attached to the session `main` of the tmux server the Web Terminal uses (`tmux -L pimos`). */
@@ -16,6 +16,9 @@ export const BROWSER = 'pim-chromium'
 
 /** The directories of the home's configuration that are seeded, and that `pim desktop reset` removes. */
 export const SEEDED = ['labwc', 'xfce4']
+
+/** The default wallpaper: a dark radial gradient (Arc-Dark's colors) that swaybg scales to the output. */
+const WALLPAPER = readFileSync(new URL('./wallpaper.png', import.meta.url))
 
 const xml = (body) => `<?xml version="1.0" encoding="UTF-8"?>\n${body}\n`
 
@@ -79,11 +82,21 @@ const RC_XML = xml(`<labwc_config>
   </mouse>
 </labwc_config>`)
 
-// labwc runs this at the start of every display. It is Xfce's own, on Wayland: settings, the panel and the desktop.
-const AUTOSTART = `# Run by labwc when a display starts: Xfce 4.20's settings daemon, panel and desktop.
+// labwc runs this at the start of every display. It is Xfce's own, on Wayland: settings, the panel and the desktop. xfdesktop (4.20) fills a layer of its own with
+// black and takes no color or image from its settings on Wayland, and a wallpaper started before it is under that layer: so swaybg paints the wallpaper (seeded beside
+// this file), once xfdesktop is on the bus, and xfdesktop's icons (a layer above) are drawn over it.
+const AUTOSTART = `# Run by labwc when a display starts: Xfce 4.20's settings daemon, panel and desktop, and the wallpaper over the desktop's black.
 xfsettingsd >"\${PIM_DIR:-/dev/null}/xfsettingsd.log" 2>&1 &
 xfce4-panel >"\${PIM_DIR:-/dev/null}/xfce4-panel.log" 2>&1 &
 xfdesktop >"\${PIM_DIR:-/dev/null}/xfdesktop.log" 2>&1 &
+(
+	for _ in $(seq 50); do
+		dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.xfce.xfdesktop 2>/dev/null | grep -q 'boolean true' && break
+		sleep 0.2
+	done
+	sleep 0.5
+	exec swaybg -i "\${XDG_CONFIG_HOME:-\$HOME/.config}/labwc/wallpaper.png" -m fill -c '#171a21' >"\${PIM_DIR:-/dev/null}/swaybg.log" 2>&1
+) &
 `
 
 const launcher = (name, comment, icon, exec) => `[Desktop Entry]
@@ -162,7 +175,7 @@ const PANEL_XML = xml(`<channel name="xfce4-panel" version="1.0">
 const XSETTINGS_XML = xml(`<channel name="xsettings" version="1.0">
   <property name="Net" type="empty">
     ${property('ThemeName', 'string', 'Arc-Dark')}
-    ${property('IconThemeName', 'string', 'Adwaita')}
+    ${property('IconThemeName', 'string', 'Papirus-Dark')}
   </property>
   <property name="Gtk" type="empty">
     ${property('FontName', 'string', 'DejaVu Sans 10')}
@@ -192,7 +205,7 @@ FileManager=thunar
 /** What a home is given, by the directory of its configuration and the path in it. */
 export function desktopDefaults() {
 	return {
-		labwc: { 'rc.xml': RC_XML, 'themerc-override': THEMERC, autostart: AUTOSTART },
+		labwc: { 'rc.xml': RC_XML, 'themerc-override': THEMERC, autostart: AUTOSTART, 'wallpaper.png': WALLPAPER },
 		xfce4: {
 			'helpers.rc': HELPERS_RC,
 			'panel/launcher-3/terminal.desktop': launcher('Terminal', 'The terminal, attached to tmux', 'utilities-terminal', TERMINAL),

@@ -399,13 +399,17 @@ describe("the Wayland bridge", () => {
 		expect(r.encoders()).toHaveLength(1);
 		expect(r.encoders()[0]?.command).toBe("wf-recorder");
 		expect(r.encoders()[0]?.args).toEqual(wfRecorderArgs("HEADLESS-2"));
-		expect(r.encoders()[0]?.args.join(" ")).toContain("-c libx264 -m h264 -F fps=30,format=yuv420p");
+		expect(r.encoders()[0]?.args.join(" ")).toContain("-c libx264 -m h264 -F format=yuv420p");
+		// No `fps` filter: it holds each frame until the next one arrives, and a recorder that sends frames as the screen changes sends it only when the screen changes again.
+		expect(r.encoders()[0]?.args.join(" ")).not.toContain("fps=30,");
 		// wf-recorder 0.3 lets -F override -x (4:4:4, which baseline refuses) and has no -y.
 		expect(r.encoders()[0]?.args).not.toContain("-x");
 		expect(r.encoders()[0]?.args).not.toContain("-y");
 		// Its video goes where the host says, which is a socket and not the buffered standard output.
 		expect(r.encoders()[0]?.args.slice(-2)).toEqual(["-f", VIDEO_URL]);
-		expect(r.encoders()[0]?.args.join(" ")).toContain("-p preset=ultrafast -p tune=zerolatency -p profile=baseline -p g=60");
+		expect(r.encoders()[0]?.args.join(" ")).toContain("-p preset=ultrafast -p tune=zerolatency -p profile=baseline -p g=300 -p crf=18");
+		// Bursts are capped, and the frame rate is told to libx264 (wf-recorder tells it none, which would starve every frame of the budget).
+		expect(r.encoders()[0]?.args.join(" ")).toContain("-p maxrate=10M -p bufsize=2M -p x264-params=fps=30/1");
 		expect(r.bridge.viewers).toBe(1);
 	});
 
@@ -633,7 +637,7 @@ describe("the Wayland bridge", () => {
 		encode(r, keyframe);
 		viewer.send("resize", { width_px: 1001, height_px: 601 });
 		await vi.advanceTimersByTimeAsync(10);
-		expect(r.runs.at(-1)).toEqual({ command: "wlr-randr", args: ["--output", "HEADLESS-2", "--on", "--custom-mode", "1000x600", "--scale", "1"] });
+		expect(r.runs.at(-1)).toEqual({ command: "wlr-randr", args: ["--output", "HEADLESS-2", "--on", "--custom-mode", "1000x600@30Hz", "--scale", "1"] });
 		expect(r.encoders()).toHaveLength(2);
 		expect(r.encoders()[0]?.child.killed).toBe(true);
 		encode(r, keyframe, delta);
@@ -658,7 +662,7 @@ describe("the Wayland bridge", () => {
 		const modes = () => r.runs.filter((run) => run.command === "wlr-randr" && run.args.includes("--custom-mode")).map((run) => run.args.slice(3).join(" "));
 		viewer.send("resize", { width_px: 2252, height_px: 1408, scale: 2 });
 		await vi.advanceTimersByTimeAsync(10);
-		expect(modes()).toEqual(["--custom-mode 2252x1408 --scale 2"]);
+		expect(modes()).toEqual(["--custom-mode 2252x1408@30Hz --scale 2"]);
 		encode(r, keyframe, delta);
 		expect(viewer.frames().at(-1)).toMatchObject({ width_px: 2252, height_px: 1408 });
 		// The pointer is a fraction of the output's pixels, whatever its scale: the last pixel is the corner.
@@ -675,7 +679,7 @@ describe("the Wayland bridge", () => {
 			viewer.send("resize", resize);
 			await vi.advanceTimersByTimeAsync(10);
 		}
-		expect(modes()).toEqual(["--custom-mode 2252x1408 --scale 2", "--custom-mode 2252x1408 --scale 1", "--custom-mode 1000x600 --scale 1"]);
+		expect(modes()).toEqual(["--custom-mode 2252x1408@30Hz --scale 2", "--custom-mode 2252x1408@30Hz --scale 1", "--custom-mode 1000x600@30Hz --scale 1"]);
 	});
 
 	it("starts from the scale the output already has, so a resize that changes only that is not skipped", async () => {

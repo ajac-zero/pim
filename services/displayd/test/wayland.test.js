@@ -49,7 +49,7 @@ test('a geometry that is not WIDTHxHEIGHT is refused, not passed on to wlr-randr
 test('the supervisor starts labwc headless, sets the output with wlr-randr, and has no sway or waybar left in it', () => {
 	assert.match(WAYLAND_SUPERVISOR, /WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1/)
 	assert.match(WAYLAND_SUPERVISOR, /labwc -s "\$PIM_DIR\/startup.sh"/)
-	assert.match(WAYLAND_SUPERVISOR, /wlr-randr --output "\$PIM_OUTPUT" --on --custom-mode "\$PIM_GEOMETRY"/)
+	assert.match(WAYLAND_SUPERVISOR, /wlr-randr --output "\$PIM_OUTPUT" --on --custom-mode "\$PIM_GEOMETRY@30Hz"/)
 	assert.doesNotMatch(WAYLAND_SUPERVISOR, /sway|waybar/i)
 })
 

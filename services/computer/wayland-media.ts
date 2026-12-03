@@ -476,8 +476,11 @@ export const MAX_INFLIGHT = 30;
 /** The frames after a keyframe that are sent again to a viewer that asks for one: more than the app's decoder keeps up with starts the encoder again. */
 export const MAX_REPLAY_DELTAS = 4;
 const MAX_GOP_BYTES = 8 * 1024 * 1024;
-/** How soon after the last bytes of an encoder's output the picture they end is taken as whole. */
-const IDLE_FLUSH_MS = 15;
+/**
+ * How soon after the last bytes of an encoder's output the picture they end is taken as whole. The pieces of one picture arrive within a tenth of a
+ * millisecond of each other (measured with 500 KB keyframes under full CPU load), so this is only the wait for a picture's end that nothing follows.
+ */
+const IDLE_FLUSH_MS = 5;
 /** The least time between two starts of the encoder for a keyframe, which the app asks for at most once a second. */
 const RESTART_MS = 1_000;
 /** How long a new encoder may take to write its first frame, which is a whole picture. */
@@ -485,7 +488,8 @@ const FIRST_FRAME_MS = 3_000;
 /** How long wf-recorder is given to write its first frame before the pointer is nudged: 0.3 waits for the output to change, which a quiet desktop doesn't do. */
 const NUDGE_AFTER_MS = 150;
 const FRAMES_PER_SECOND = 30;
-const KEYFRAME_EVERY = 60;
+/** Frames between keyframes. Frames come as the screen changes, so a still desktop sends few, and a moving one at most `FRAMES_PER_SECOND` a second: this is 10 seconds of motion. */
+const KEYFRAME_EVERY = 300;
 const MIN_SIDE = 320;
 const MAX_SIDE = 3_840;
 const DEFAULT_OUTPUT = "HEADLESS-1";
@@ -507,9 +511,14 @@ export function outputSize(width: number, height: number): Geometry | null {
 /** The command of the encoder that writes Annex B H.264 of the output to `VIDEO_URL`, a frame at a time as the screen changes (it writes none while it doesn't). */
 export function wfRecorderArgs(output: string): string[] {
 	return [
-		// One filter string sets the rate and the pixel format: wf-recorder 0.3 (Debian bookworm) lets `-F` override `-x`, and then gives libx264's baseline profile 4:4:4, which it refuses.
-		"-o", output, "-c", "libx264", "-m", "h264", "-F", `fps=${FRAMES_PER_SECOND},format=yuv420p`,
+		// One filter string sets the pixel format: wf-recorder 0.3 (Debian bookworm) lets `-F` override `-x`, and then gives libx264's baseline profile 4:4:4, which it refuses.
+		// It has no `fps` filter, which holds each frame until the next one arrives to know how long it lasts, and a damage-driven recorder sends the next one only when the screen changes again.
+		// The output's own refresh rate (30 Hz, set with `wlr-randr`) is the cap on the rate.
+		"-o", output, "-c", "libx264", "-m", "h264", "-F", "format=yuv420p",
 		"-p", "preset=ultrafast", "-p", "tune=zerolatency", "-p", "profile=baseline", "-p", `g=${KEYFRAME_EVERY}`, "-p", "crf=18",
+		// A cap on the bursts of a moving screen, which constant quality alone lets a keyframe or a scroll spend at will. wf-recorder timestamps frames in microseconds and tells libx264 no
+		// frame rate, so the buffer would drain by a frame's duration of a millionth of a second and starve every frame: the rate is set here, as libx264's own parameter.
+		"-p", "maxrate=10M", "-p", "bufsize=2M", "-p", `x264-params=fps=${FRAMES_PER_SECOND}/1`,
 		"-f", VIDEO_URL,
 	];
 }
@@ -836,7 +845,7 @@ export class WaylandBridge {
 	async #resize(width: number, height: number, scale: 1 | 2): Promise<void> {
 		const size = outputSize(width, height);
 		if (!size || (size.width === this.#geometry.width && size.height === this.#geometry.height && scale === this.#scale)) return;
-		const done = await this.#host.run("wlr-randr", ["--output", this.#output, "--on", "--custom-mode", `${size.width}x${size.height}`, "--scale", String(scale)]);
+		const done = await this.#host.run("wlr-randr", ["--output", this.#output, "--on", "--custom-mode", `${size.width}x${size.height}@${FRAMES_PER_SECOND}Hz`, "--scale", String(scale)]);
 		if (done.code !== 0) return this.#host.warn(`couldn't resize the output: ${done.output.trim()}`);
 		this.#geometry = size;
 		this.#scale = scale;

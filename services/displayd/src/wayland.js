@@ -118,9 +118,9 @@ for _ in $(seq 100); do
 done
 [ -n "$REAL_WL" ] || { echo "labwc's socket did not appear" >"$PIM_DIR/supervisor.log"; exit 1; }
 [ -e "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] || ln -sfn "$REAL_WL" "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
-# The output starts at wlroots' size: it is set to the display's, and is switched on, whatever disabled it.
+# The output starts at wlroots' size: it is set to the display's, and is switched on, whatever disabled it. Its refresh rate is 30 Hz, the most the stream sends (wf-recorder sends a frame per refresh, and has no rate of its own).
 for _ in $(seq 25); do
-	wlr-randr --output "$PIM_OUTPUT" --on --custom-mode "$PIM_GEOMETRY" >"$PIM_DIR/randr.log" 2>&1 && break
+	wlr-randr --output "$PIM_OUTPUT" --on --custom-mode "$PIM_GEOMETRY@30Hz" >"$PIM_DIR/randr.log" 2>&1 && break
 	sleep 0.2
 done
 python3 "$PIM_INPUT_HELPER" --socket "$PIM_INPUT_SOCKET" >"$PIM_DIR/input.log" 2>&1 &

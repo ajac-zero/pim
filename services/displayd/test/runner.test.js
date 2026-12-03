@@ -145,7 +145,7 @@ test('a Wayland display starts labwc headless, sets its output, links its socket
 		// Its socket is where the environment says.
 		assert.equal(realpathSync(path.join(dir, 'run', 'wayland-1')), path.join(dir, 'run', 'wayland-0'))
 		// The output is the display's geometry.
-		assert.equal(readFileSync(path.join(dir, 'randr.args'), 'utf8').trim(), '--output HEADLESS-1 --on --custom-mode 1024x768')
+		assert.equal(readFileSync(path.join(dir, 'randr.args'), 'utf8').trim(), '--output HEADLESS-1 --on --custom-mode 1024x768@30Hz')
 		// XWayland's display is found, and joins the env file for whoever sources it.
 		const env = readFileSync(path.join(dir, 'env'), 'utf8')
 		assert.match(env, /^export WAYLAND_DISPLAY='wayland-1'$/m)

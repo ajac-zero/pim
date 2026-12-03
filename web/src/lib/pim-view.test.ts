@@ -686,6 +686,36 @@ describe("an agent's reply as plain text", () => {
     ]);
   });
 
+  it("is drawn when the model thought before it, and while it streams after a thought", () => {
+    const thought = { type: "thinking", thinking: "Hmm." };
+    expect(
+      kinds(rows([user(1, "Hi"), said(2, [thought, text("Hello.")])])),
+    ).toEqual(["entry 1", "reply 2:1: Hello."]);
+    const state = run([
+      snapshot({ entries: [user(1, "hi")] }),
+      event({ type: "run_start", inputs: ["s1"] }),
+      event({
+        type: "message_start",
+        message: { role: "assistant", content: [] },
+      }),
+      event({
+        type: "message_update",
+        changes: [
+          { type: "thinking_start", contentIndex: 0, block: thought },
+          { type: "text_start", contentIndex: 1, block: text("Hel") },
+        ],
+      }),
+    ]);
+    expect(
+      kinds(
+        layoutThread([...state.view.entries, ...state.view.live], {
+          shown: () => false,
+          work: { running: true },
+        }),
+      ),
+    ).toEqual(["entry 1", "reply live:1: Hel"]);
+  });
+
   it("is only a message the Runner marked: an older chat's text stays private, and a failed answer's is no reply", () => {
     expect(
       kinds(

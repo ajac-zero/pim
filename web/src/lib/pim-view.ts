@@ -1130,7 +1130,7 @@ function repliesOf(
     const { message } = entry;
     if (!message.direct || message.stop === "error") continue;
     const known = messages.get(message.key) ?? {
-      first: entry.key,
+      first: "",
       text: [],
       calls: false,
     };
@@ -1138,8 +1138,11 @@ function repliesOf(
     // A later message of the turn makes the one before it a progress note.
     turn = message.key;
     if (entry.item.type === "function_call") known.calls = true;
-    else if (entry.item.type === "message")
+    else if (entry.item.type === "message") {
+      // The reply is drawn where its first text is, which a thinking block before it does not move.
+      if (known.first === "") known.first = entry.key;
       known.text.push(messageText(entry.item as MessageItem));
+    }
   }
   end();
   return final;

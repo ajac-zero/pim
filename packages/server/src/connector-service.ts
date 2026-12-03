@@ -18,20 +18,26 @@ import { type ConnectorSkill, listSkills } from "./connector-skills.ts";
 import { mcpFetchTools, parseCredential, type Transport } from "./connector-tools.ts";
 import { type CustomApp } from "./compat/admin-gallery.ts";
 import { ApiError, AuthRefused } from "./native/http.ts";
-import { endpointsOf, type Env, missingSettings, nativeApp, type NativeApp, offeredNativeApps } from "./native/native.ts";
-import { authorizeUrl, type Bundle, bundleOf, discover, GrantGone, newVerifier, probe, registerClient, tokenRequest } from "./native/oauth-client.ts";
-import { POPULAR_APPS } from "./native/popular-apps.ts";
+import { endpointsOf, type Env, missingSettings, nativeApp, type NativeApp, offeredNativeApps, RETIRED_NATIVE_APPS } from "./native/native.ts";
+import { authorizeUrl, type Bundle, bundleOf, discover, GrantGone, newVerifier, type Probe, probe, registerClient, tokenRequest } from "./native/oauth-client.ts";
+import { POPULAR_APPS, type PopularApp } from "./native/popular-apps.ts";
 
 export const SIGN_IN_MS = 15 * 60_000;
 export const NATIVE_CALLBACK = "/mcp/callback/apps";
 
-export type DirectoryApp = { ref: string; name: string; description: string; url: string | null; custom: boolean; icon: string | null; category: string | null; page?: { url: string; label: { en: string; es: string } } };
+export type DirectoryApp = { ref: string; name: string; description: string; url: string | null; custom: boolean; icon: string | null; category: string | null };
 export type ConnectedApp = { id: string; app: string | null; name: string; url: string; state: "ready" | "authenticating" | "failed"; error: string | null; authUrl: string | null; agents: string[]; tools: { name: string }[] };
 
 /** What a flow in `auth_flows` holds while a person signs in. */
 type Pending = { mode: "native" | "mcp"; owner: string; connector: string; verifier: string; redirectUri: string; tokenEndpoint: string; clientId: string; clientSecret?: string; resource?: string };
 
 type Row = { id: string; kind: string; name: string; url: string | null; status: string; app_ref: string | null; auth_url: string | null; error: string | null; credential: string | null; enabled_tools: string[]; discovered_tools: Tool[] };
+
+/** Why a connection to a directory entry that is not offered cannot be used: a retired connector says what replaced it. */
+const gone = (ref: string) => {
+	const replacement = POPULAR_APPS.find((a) => `pim.apps/${a.id}` === RETIRED_NATIVE_APPS.get(ref));
+	return replacement ? `${replacement.name} now connects through Google's own server: disconnect this one, then connect that.` : "This Pim no longer offers it.";
+};
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -40,21 +46,21 @@ export class ConnectorService {
 
 	// ---- the directory ----
 
-	/** What this Pim offers: the popular servers (GitHub once its OAuth app is set), the native connectors whose client the admin set, then the admin's own. */
+	/** What this Pim offers: the popular servers (GitHub and Google Workspace's once their OAuth apps are set), the native connectors whose client the admin set, then the admin's own. */
 	directory(custom: readonly CustomApp[]): DirectoryApp[] {
 		return [
 			...POPULAR_APPS.filter((a) => typeof a.client !== "object" || (this.env[a.client.id] && this.env[a.client.secret])).map((a) => ({ ref: `pim.apps/${a.id}`, name: a.name, description: a.description, url: a.url, custom: false, icon: a.icon, category: a.category })),
-			...offeredNativeApps(this.env).map((a) => ({ ref: a.ref, name: a.name, description: a.description, url: null, custom: false, icon: a.icon ?? null, category: a.category, ...(a.page ? { page: { url: `/app-pages/${a.ref}`, label: a.page.label } } : {}) })),
+			...offeredNativeApps(this.env).map((a) => ({ ref: a.ref, name: a.name, description: a.description, url: null, custom: false, icon: a.icon ?? null, category: a.category })),
 			...custom.map((c) => ({ ref: `custom/${c.id}`, name: c.name, description: c.description, url: c.url, custom: true, icon: c.icon, category: c.category })),
 		];
 	}
 
-	/** Why a native connector is not offered here: what its admin must set. For the answer to a person who asks for one anyway. */
+	/** Why a connector that needs the admin's OAuth client is not offered here: what its admin must set. For the answer to a person who asks for one anyway. */
 	notOffered(ref: string): string | null {
 		const native = nativeApp(ref);
-		if (!native) return null;
-		const missing = missingSettings(native, this.env);
-		return missing.length ? `This Pim isn't set up for ${native.name} yet: its admin must set ${missing.join(", ")}.` : null;
+		const popular = POPULAR_APPS.find((a) => `pim.apps/${a.id}` === ref);
+		const missing = native ? missingSettings(native, this.env) : typeof popular?.client === "object" ? [popular.client.id, popular.client.secret].filter((name) => !this.env[name]) : [];
+		return missing.length ? `This Pim isn't set up for ${(native ?? popular)!.name} yet: its admin must set ${missing.join(", ")}.` : null;
 	}
 
 	// ---- the connections ----
@@ -73,7 +79,7 @@ export class ConnectorService {
 			name: r.name,
 			url: r.url ?? "",
 			state: r.status === "auth_required" ? (r.auth_url ? "authenticating" : "failed") : r.status === "connected" ? "ready" : r.error ? "failed" : "ready",
-			error: r.error ?? (r.app_ref && !directory.some((d) => d.ref === r.app_ref) ? "This Pim no longer offers it." : null),
+			error: r.error ?? (r.app_ref && !directory.some((d) => d.ref === r.app_ref) ? gone(r.app_ref) : null),
 			authUrl: r.status === "auth_required" ? r.auth_url : null,
 			agents: agents.filter((a) => a.apps.includes(r.id) || (r.app_ref !== null && a.apps.includes(r.app_ref)) || a.apps.includes(r.name)).map((a) => a.id),
 			tools: r.discovered_tools.map((t) => ({ name: t.name })),
@@ -100,7 +106,7 @@ export class ConnectorService {
 		if (ref) await this.app.db.owner(p.ownerId, (tx) => tx.query("UPDATE pim_app.connectors SET app_ref = $2 WHERE id = $1", [connector.id, ref]));
 		try {
 			if (native) return { id: connector.id, ...(await this.#startNative(p, origin, native, connector.id)) };
-			return { id: connector.id, ...(await this.#startMcp(p, origin, connector.id, target.url!, ref ? POPULAR_APPS.find((a) => `pim.apps/${a.id}` === ref)?.client : undefined, "credential" in target && !!target.credential)) };
+			return { id: connector.id, ...(await this.#startMcp(p, origin, connector.id, target.url!, ref ? POPULAR_APPS.find((a) => `pim.apps/${a.id}` === ref) : undefined, "credential" in target && !!target.credential)) };
 		} catch (error) {
 			// The connection is kept, so the person sees what went wrong and can try again.
 			await this.#signIn(p.ownerId, connector.id, { status: "disconnected", error: message(error) });
@@ -116,14 +122,17 @@ export class ConnectorService {
 		const redirectUri = `${origin}${NATIVE_CALLBACK}`;
 		const pending: Pending = { mode: "native", owner: p.ownerId, connector: id, verifier, redirectUri, tokenEndpoint: native.tokenUrl(endpoints), clientId: this.env[native.client.id]!, clientSecret: this.env[native.client.secret]! };
 		const state = await this.app.signin.startFlow("oauth", pending, SIGN_IN_MS);
-		const url = authorizeUrl(native.authorizeUrl(endpoints), { clientId: pending.clientId, redirectUri, scope: native.scopes.join(" "), state, verifier, ...(native.authorizeParams ? { extra: native.authorizeParams } : {}) });
+		const url = authorizeUrl(native.authorizeUrl(endpoints), { clientId: pending.clientId, redirectUri, scope: native.scopes.join(" "), state, verifier });
 		await this.#signIn(p.ownerId, id, { status: "auth_required", authUrl: url });
 		return { state: "authenticating" as const, authUrl: url };
 	}
 
-	async #startMcp(p: Principal, origin: string, id: string, url: string, client: "metadata-document" | { id: string; secret: string } | undefined, hasCredential: boolean) {
+	async #startMcp(p: Principal, origin: string, id: string, url: string, popular: PopularApp | undefined, hasCredential: boolean) {
+		const client = popular?.client;
 		// A token the person gave stands in for a sign-in; a server that wants none is simply connected.
-		const found = hasCredential ? { open: true as const } : await probe(this.transport, url);
+		let found: Probe = hasCredential ? { open: true } : await probe(this.transport, url);
+		// A server with a client the admin registered wants a sign-in however it answers: Google's initializes and lists its tools for anyone, and refuses the calls.
+		if (found.open && typeof client === "object") found = { open: false, resourceMetadata: null, scope: null };
 		if (found.open) return { state: "ready" as const, ...(await this.#discoverAll(p.ownerId, id)) };
 		const server = await discover(this.transport, url, found);
 		// A client the admin registered by hand has one address registered, so it uses the same one a native connector does; a client Pim registers names its own.
@@ -134,10 +143,10 @@ export class ConnectorService {
 		else if (server.registration_endpoint) registered = await registerClient(this.transport, server.registration_endpoint, redirectUri);
 		else throw new Error("The server's sign-in does not let Pim register, and this Pim has no client for it. Connect it with a token instead.");
 		const verifier = newVerifier();
-		const scope = found.scope ?? (server.scopes_supported?.length ? server.scopes_supported.join(" ") : undefined);
+		const scope = found.scope ?? popular?.scope ?? (server.scopes_supported?.length ? server.scopes_supported.join(" ") : undefined);
 		const pending: Pending = { mode: "mcp", owner: p.ownerId, connector: id, verifier, redirectUri, tokenEndpoint: server.token_endpoint, clientId: registered.client_id, ...(registered.client_secret ? { clientSecret: registered.client_secret } : {}), resource: server.resource };
 		const state = await this.app.signin.startFlow("oauth", pending, SIGN_IN_MS);
-		const authUrl = authorizeUrl(server.authorization_endpoint, { clientId: registered.client_id, redirectUri, ...(scope ? { scope } : {}), state, verifier, resource: server.resource });
+		const authUrl = authorizeUrl(server.authorization_endpoint, { clientId: registered.client_id, redirectUri, ...(scope ? { scope } : {}), state, verifier, resource: server.resource, ...(popular?.params ? { extra: popular.params } : {}) });
 		await this.#signIn(p.ownerId, id, { status: "auth_required", authUrl });
 		return { state: "authenticating" as const, authUrl };
 	}
@@ -184,16 +193,8 @@ export class ConnectorService {
 			if (denied) return await fail(serviceError(params.get("error_description") ?? denied));
 			const code = params.get("code");
 			if (!code) return await fail("The sign-in came back without a code.");
-			const native = pending.mode === "native" ? nativeApp(row.app_ref ?? "") : undefined;
 			const answer = await tokenRequest(this.transport.fetch, pending.tokenEndpoint, { grant_type: "authorization_code", code, redirect_uri: pending.redirectUri, code_verifier: pending.verifier, client_id: pending.clientId, ...(pending.clientSecret ? { client_secret: pending.clientSecret } : {}), ...(pending.resource ? { resource: pending.resource } : {}) });
 			const bundle = bundleOf(answer, { token_endpoint: pending.tokenEndpoint, client_id: pending.clientId, ...(pending.clientSecret ? { client_secret: pending.clientSecret } : {}) }, this.now());
-			if (native?.check) {
-				const problem = native.check(String(bundle.scope ?? "").split(/\s+/).filter(Boolean), bundle.refresh_token);
-				if (problem) {
-					await this.#revoke(native, bundle);
-					return await fail(problem);
-				}
-			}
 			await this.app.connectors.setCredential(pending.owner, id, JSON.stringify(bundle));
 			const found = await this.#discoverAll(pending.owner, id);
 			if (found.error) return { error: found.error };
@@ -203,10 +204,20 @@ export class ConnectorService {
 		}
 	}
 
-	async #revoke(native: NativeApp, bundle: Bundle): Promise<void> {
-		const url = native.revokeUrl?.(endpointsOf(this.env));
+	/**
+	 * Where a connection's grant is revoked, when it can be: a native connector's own address, Google's for a retired Google connector, and, when an account is erased, for one of Google
+	 * Workspace's MCP servers. Disconnecting one of those leaves its grant, since revoking it would end all nine's, which share one client.
+	 */
+	#revokeUrl(row: Row, erasing: boolean): string | undefined {
+		const endpoints = endpointsOf(this.env);
+		const ref = row.app_ref ?? "";
+		if (row.kind === "native") return RETIRED_NATIVE_APPS.has(ref) ? endpoints.googleRevoke : nativeApp(ref)?.revokeUrl?.(endpoints);
+		return erasing && POPULAR_APPS.find((a) => `pim.apps/${a.id}` === ref)?.revoke === "google" ? endpoints.googleRevoke : undefined;
+	}
+
+	async #revoke(url: string, bundle: Bundle): Promise<void> {
 		const token = bundle.refresh_token ?? bundle.access_token;
-		if (!url || !token) return;
+		if (!token) return;
 		await this.transport.fetch(url, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token }), signal: AbortSignal.timeout(10_000), redirect: "manual" }).then((r) => r.body?.cancel()).catch(() => undefined);
 	}
 
@@ -215,48 +226,34 @@ export class ConnectorService {
 		await this.app.identity.authz.enforce(p, "api:write");
 		const row = (await this.#rows(p.ownerId)).find((r) => r.id === id);
 		if (!row) throw new NotFoundError("No such connector");
-		const native = row.kind === "native" ? nativeApp(row.app_ref ?? "") : undefined;
-		const credential = row.credential && native?.revokeUrl ? await openString(this.app.crypto, row.credential, `connector:${p.ownerId}/${id}`).catch(() => null) : null;
+		const url = this.#revokeUrl(row, false);
+		const credential = row.credential && url ? await openString(this.app.crypto, row.credential, `connector:${p.ownerId}/${id}`).catch(() => null) : null;
 		await this.app.connectors.remove(p, id);
-		if (native && credential) await this.#revoke(native, parseCredential(credential).bundle ?? { access_token: credential });
+		if (url && credential) await this.#revoke(url, parseCredential(credential).bundle ?? { access_token: credential });
 	}
 
-	/** An account being erased: every native connection's grant is revoked at its service, if it can be, and whether or not that works the erasure goes on. */
+	/** An account being erased: every connection's grant is revoked at its service, if it can be, and whether or not that works the erasure goes on. */
 	async revokeAll(ownerId: string): Promise<void> {
 		for (const row of await this.#rows(ownerId)) {
-			const native = row.kind === "native" ? nativeApp(row.app_ref ?? "") : undefined;
-			if (!native?.revokeUrl || !row.credential) continue;
+			const url = this.#revokeUrl(row, true);
+			if (!url || !row.credential) continue;
 			const stored = await openString(this.app.crypto, row.credential, `connector:${ownerId}/${row.id}`).catch(() => null);
-			if (stored) await this.#revoke(native, parseCredential(stored).bundle ?? { access_token: stored });
+			if (stored) await this.#revoke(url, parseCredential(stored).bundle ?? { access_token: stored });
 		}
 	}
 
-	// ---- a connector's own actions, for the person in their browser ----
+	// ---- a native connector's tools ----
 
-	/** The credential, renewed if it is about to expire (one renewal at a time, written over only the credential it began from: `connector-credential.ts`), and what to call to change it. */
-	async #open(ownerId: string, row: Row): Promise<{ bundle: Bundle; update: (change: (b: Record<string, unknown>) => Record<string, unknown>) => Promise<void> }> {
+	/** The credential, renewed if it is about to expire (one renewal at a time, written over only the credential it began from: `connector-credential.ts`). */
+	async #open(ownerId: string, row: Row): Promise<Bundle> {
 		if (!row.credential || !parseCredential(await openString(this.app.crypto, row.credential, `connector:${ownerId}/${row.id}`)).bundle) throw new BadRequestError("Connect it first.");
 		const renewals = new CredentialRenewals({ crypto: this.app.crypto, store: appStore(this.app), fetch: this.transport.fetch, now: this.now, leadMs: 60_000 });
-		let bundle: Bundle;
 		try {
-			bundle = (await renewals.open(ownerId, row)).bundle as Bundle;
+			return (await renewals.open(ownerId, row)).bundle as Bundle;
 		} catch (error) {
 			if (error instanceof SignInLost) throw new BadRequestError("The sign-in expired. Connect it again from Connectors.");
 			throw error;
 		}
-		return { bundle, update: async (change) => { bundle = change(bundle) as Bundle; await this.app.connectors.setCredential(ownerId, row.id, JSON.stringify(bundle)); } };
-	}
-
-	/** One of a native connector's actions (Drive's file picker): the person's own, in their own signed-in browser. */
-	async act(p: Principal, ref: string, action: string, input: Record<string, unknown>): Promise<unknown> {
-		await this.app.identity.authz.enforce(p, "api:write");
-		const native = nativeApp(ref);
-		const run = native?.actions?.[action];
-		if (!native || !run) throw new NotFoundError(`${ref} has no action ${action}`);
-		const row = (await this.#rows(p.ownerId)).find((r) => r.app_ref === ref && r.status === "connected");
-		if (!row) throw new BadRequestError(`${native.name} isn't connected.`);
-		const { bundle, update } = await this.#open(p.ownerId, row);
-		return run(input, { bearer: bundle.access_token, bundle, endpoints: endpointsOf(this.env), fetch: this.transport.fetch, env: this.env, update });
 	}
 
 	/** A native connector's tool, called for an app on the person's behalf (the bridge checked the grant and that the tool is On): its credential renewed first, its answer as text. */
@@ -265,9 +262,9 @@ export class ConnectorService {
 		const native = row ? nativeApp(row.app_ref ?? "") : undefined;
 		const run = native?.tools.find((t) => t.name === tool);
 		if (!row || !native || !run) throw new NotFoundError(`No connector tool ${connectorId}/${tool}`);
-		const { bundle } = await this.#open(ownerId, row);
+		const bundle = await this.#open(ownerId, row);
 		try {
-			return await run.execute(input, { bearer: bundle.access_token, bundle, endpoints: endpointsOf(this.env), fetch: this.transport.fetch });
+			return await run.execute(input, { bearer: bundle.access_token, endpoints: endpointsOf(this.env), fetch: this.transport.fetch });
 		} catch (error) {
 			if (error instanceof AuthRefused) throw new BadRequestError(`${native.name} refused the connection's credential; connect it again in Connectors.`);
 			throw error;

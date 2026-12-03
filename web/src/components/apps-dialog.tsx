@@ -400,9 +400,8 @@ function Apps() {
 
 /**
  * One connector as a card: its logo, what it does, your connection, and what you
- * can do with it. A connector with a page of its own, such as Drive's file
- * picker, offers it once the connection is ready; one whose sign-in failed
- * or was revoked says why, and connects again.
+ * can do with it. One whose sign-in failed or was revoked says why, and
+ * connects again.
  */
 export function AppCard({
   row: { app, connection },
@@ -421,10 +420,9 @@ export function AppCard({
   onChangeIcon: (app: DirectoryApp) => void;
   onUnlist: (app: DirectoryApp) => void;
 }) {
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
   const name = app?.name ?? connection?.name ?? "";
   const state = connection?.state;
-  const page = state === "ready" ? app?.page : undefined;
   const stateLabel =
     state === "ready"
       ? t("appReady")
@@ -454,16 +452,6 @@ export function AppCard({
             onClick={() => onConnect(app)}
           >
             {state === "failed" ? t("reconnect") : t("connect")}
-          </Button>
-        )}
-        {page && (
-          <Button variant="outline" size="sm" asChild>
-            <a href={page.url} target="_blank" rel="noopener">
-              {typeof page.label === "string"
-                ? page.label
-                : (page.label[locale] ?? page.label.en)}{" "}
-              <ExternalLink />
-            </a>
           </Button>
         )}
       </div>

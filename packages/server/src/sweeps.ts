@@ -107,7 +107,7 @@ export async function sweepErasures(app: App, pool: Pool, objects: ObjectStore, 
 	const owners = (await app.db.anonymous(async (tx) => (await tx.query("SELECT owner_id FROM pim_app.accounts WHERE status = 'deleting' ORDER BY status_changed_at LIMIT $1", [limit])).rows)).map((r) => r.owner_id as string);
 	const done: string[] = [];
 	for (const owner of owners) {
-		// What leaves the platform first, while the account's connectors can still be read: its grants at other services (Gmail's, Drive's) are revoked, so erasing a person leaves nothing of theirs valid there.
+		// What leaves the platform first, while the account's connectors can still be read: its grants at other services (Google's, for the connectors Pim once implemented itself) are revoked, so erasing a person leaves nothing of theirs valid there.
 		await beforeErasing?.(owner).catch((error) => console.error("erasure: revoking grants", owner, error));
 		const keys = (await app.db.owner(owner, async (tx) => (await tx.query("SELECT key FROM pim_app.objects")).rows)).map((r) => r.key as string);
 		for (const key of keys) await objects.delete(key);

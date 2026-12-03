@@ -70,8 +70,6 @@ export type DirectoryApp = {
   icon: string | null;
   /** Where the Connectors page files it; null for Other. */
   category: AppCategory | null;
-  /** Its page for you once you've connected it, such as Drive's file picker, and what its button says. */
-  page?: { url: string; label: ExtensionText };
 };
 
 /** The categories connectors are filed under, in the order the Connectors page shows them (src/extensions/define.ts). */

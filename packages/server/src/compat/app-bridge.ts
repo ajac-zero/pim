@@ -124,7 +124,7 @@ export function createBridge(app: App, env: Env, fetcher: typeof fetch = fetch):
 				const input = args.input ?? {};
 				if (typeof input !== "object" || input === null || Array.isArray(input)) throw new BadRequestError("A tool's input must be an object");
 				const { connector } = t;
-				// A native connector (Gmail, Drive, Spotify) is Pim's own client of the service, not an MCP server: its tool runs here with the person's credential.
+				// A native connector (Spotify) is Pim's own client of the service, not an MCP server: its tool runs here with the person's credential.
 				if (connector.kind === "native") return { value: await new ConnectorService(app, env, transport).callTool(p.ownerId, connector.id, t.tool.name, input as Record<string, unknown>) };
 				const url = connector.url!;
 				const bearer = connector.credential ? parseCredential(await openString(app.crypto, connector.credential, `connector:${p.ownerId}/${connector.id}`)).bearer : null;

@@ -15,6 +15,7 @@ import { usageReport, computeReport } from "./usage.ts";
 import { customApps } from "./admin-gallery.ts";
 import { requireChoices } from "./model.ts";
 import { ConnectorService } from "../connector-service.ts";
+import { RETIRED_NATIVE_APPS } from "../native/native.ts";
 import { MAX_APPS } from "../connector-admin-tools.ts";
 import { fromAnotherSite, ok, route, sessionCookieName, setCookie, type Route } from "@pim/app/http";
 import { newId } from "@pim/app/ids";
@@ -138,13 +139,13 @@ function majordomoStart(body: Record<string, unknown>): { yourName: string | nul
 
 /**
  * What a person may give an agent through the app that must be real, as v1 checked it: its connectors are ones this Pim offers (a directory entry, or one of the person's own connections
- * by its id or name), at most as many as an agent may list, and its fallback models are ones the person can choose.
+ * by its id or name; a native connector Pim retired still counts, so an agent that lists one can be saved), at most as many as an agent may list, and its fallback models are ones the person can choose.
  */
 async function checkAgentInput(app: App, p: Principal, body: Record<string, unknown>): Promise<void> {
 	if (body.apps !== undefined) {
 		if (!Array.isArray(body.apps) || body.apps.some((x) => typeof x !== "string")) throw new BadRequestError("Each connector must be a connector's id, such as custom/notes");
 		if (new Set(body.apps).size > MAX_APPS) throw new BadRequestError(`An agent works with up to ${MAX_APPS} connectors`);
-		const known = new Set([...new ConnectorService(app, process.env, { fetch, allowPrivate: false, check: async (u) => new URL(u) }).directory(await customApps(app)).map((d) => d.ref), ...(await app.connectors.list(p)).flatMap((c) => [c.id, c.name])]);
+		const known = new Set([...RETIRED_NATIVE_APPS.keys(), ...new ConnectorService(app, process.env, { fetch, allowPrivate: false, check: async (u) => new URL(u) }).directory(await customApps(app)).map((d) => d.ref), ...(await app.connectors.list(p)).flatMap((c) => [c.id, c.name])]);
 		const unknown = (body.apps as string[]).find((ref) => !known.has(ref));
 		if (unknown !== undefined) throw new BadRequestError(`This Pim offers no connector ${unknown}`);
 	}

@@ -3,9 +3,9 @@
  * remote MCP servers (the MCP authorization spec: the server's protected-resource metadata, the authorization server's metadata, dynamic client registration or a client the admin
  * registered). What comes back is a credential bundle, kept sealed in `pim_app.connectors.credential` and renewed by whoever uses it (`refresh` in `connector-tools.ts`):
  *
- *     { access_token, refresh_token?, expires_at?, token_endpoint, client_id, client_secret?, scope?, files? }
+ *     { access_token, refresh_token?, expires_at?, token_endpoint, client_id, client_secret?, scope? }
  *
- * (`expires_at` in milliseconds; `files` is Google Drive's picked files). A bundle in this shape is all a migrated v1 connection needs to become a working connector here.
+ * (`expires_at` in milliseconds). A bundle in this shape is all a migrated v1 connection needs to become a working connector here.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { readJsonObject, serviceText } from "./http.ts";

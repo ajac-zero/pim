@@ -40,8 +40,9 @@ function subscribe(listener: () => void) {
 /**
  * The edge of a panel the person drags to resize it, or moves with the
  * arrow keys once it has focus; a double click puts back the default size.
- * It sits over the panel's border, at the side `edge` names. The parent
- * keeps the size and turns a pointer position into one (`fromPointer`).
+ * It sits over the panel's border, at the side `edge` names; the top edge
+ * is a horizontal divider, dragged up or down. The parent keeps the size and
+ * turns a pointer position (x, or y for the top edge) into one (`fromPointer`).
  */
 export function ResizeHandle({
   label,
@@ -56,7 +57,7 @@ export function ResizeHandle({
   className,
 }: {
   label: string;
-  edge: "left" | "right";
+  edge: "left" | "right" | "top";
   value: number;
   min: number;
   max: number;
@@ -64,19 +65,28 @@ export function ResizeHandle({
   step: number;
   onChange: (value: number) => void;
   onReset: () => void;
-  fromPointer: (clientX: number) => number;
+  fromPointer: (position: number) => number;
   className?: string;
 }) {
   const clamp = (next: number) => Math.min(max, Math.max(min, next));
+  const horizontal = edge === "top";
   // The arrow that points away from the panel makes it bigger.
-  const grow = edge === "right" ? "ArrowRight" : "ArrowLeft";
-  const shrink = edge === "right" ? "ArrowLeft" : "ArrowRight";
+  const grow = horizontal
+    ? "ArrowUp"
+    : edge === "right"
+      ? "ArrowRight"
+      : "ArrowLeft";
+  const shrink = horizontal
+    ? "ArrowDown"
+    : edge === "right"
+      ? "ArrowLeft"
+      : "ArrowRight";
   return (
     // biome-ignore lint/a11y/useSemanticElements: a focusable separator is the ARIA pattern for a splitter; <hr> can't take focus or be dragged.
     <div
       role="separator"
       aria-label={label}
-      aria-orientation="vertical"
+      aria-orientation={horizontal ? "horizontal" : "vertical"}
       aria-valuenow={Math.round(value)}
       aria-valuemin={min}
       aria-valuemax={max}
@@ -87,11 +97,11 @@ export function ResizeHandle({
         event.preventDefault();
         event.currentTarget.setPointerCapture(event.pointerId);
         // While dragging, nothing animates or gets selected, and the cursor stays.
-        document.documentElement.dataset.resizing = "";
+        document.documentElement.dataset.resizing = horizontal ? "row" : "";
       }}
       onPointerMove={(event) => {
         if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-        onChange(clamp(fromPointer(event.clientX)));
+        onChange(clamp(fromPointer(horizontal ? event.clientY : event.clientX)));
       }}
       onPointerUp={(event) => {
         event.currentTarget.releasePointerCapture(event.pointerId);
@@ -110,12 +120,24 @@ export function ResizeHandle({
         event.preventDefault();
       }}
       className={cn(
-        "group absolute inset-y-0 z-20 w-2 cursor-col-resize touch-none outline-none",
-        edge === "right" ? "-right-1" : "-left-1",
+        "group absolute z-20 touch-none outline-none",
+        horizontal
+          ? "inset-x-0 -top-[5px] h-2 cursor-row-resize"
+          : cn(
+              "inset-y-0 w-2 cursor-col-resize",
+              edge === "right" ? "-right-1" : "-left-1",
+            ),
         className,
       )}
     >
-      <span className="absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-ring/60 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-active:opacity-100" />
+      <span
+        className={cn(
+          "absolute bg-ring/60 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-active:opacity-100",
+          horizontal
+            ? "inset-x-0 top-1/2 h-0.5 -translate-y-1/2"
+            : "inset-y-0 left-1/2 w-0.5 -translate-x-1/2",
+        )}
+      />
     </div>
   );
 }

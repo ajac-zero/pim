@@ -247,6 +247,10 @@ html[data-resizing] * {
   user-select: none;
   transition: none !important;
 }
+html[data-resizing="row"],
+html[data-resizing="row"] * {
+  cursor: row-resize !important;
+}
 html[data-resizing] iframe {
   pointer-events: none;
 }

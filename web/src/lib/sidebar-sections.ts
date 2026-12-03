@@ -62,3 +62,8 @@ export function useCollapsedSections() {
     () => EMPTY,
   );
 }
+
+/** Whether a section shows its list: open unless collapsed, and `forced` opens it whatever was chosen. */
+export function useSectionOpen(section: SidebarSection, forced = false) {
+  return !useCollapsedSections().has(section) || forced;
+}

@@ -34,10 +34,12 @@ beforeEach(() => {
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => stored.get(key) ?? null,
     setItem: (key: string, value: string) => stored.set(key, value),
+    removeItem: (key: string) => stored.delete(key),
   });
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -199,6 +201,43 @@ it("starts with Chats collapsed when it was left that way, and shows what waits 
       { name: "Waiting for your approval" },
     ),
   ).toBeTruthy();
+});
+
+it("splits the height between Folders and Chats with a handle that keyboard and double click move, and drops it while either is collapsed", async () => {
+  // 600px for the two lists, so a split has bounds to be kept within.
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
+    height: 600,
+    top: 0,
+  } as DOMRect);
+  localStorage.setItem("pim-sidebar-split", "0.4");
+  setup({ sessions: [chat("apples")] });
+  const handle = await screen.findByRole("separator", {
+    name: "Resize Folders and Chats",
+  });
+  expect(handle.getAttribute("aria-orientation")).toBe("horizontal");
+  expect(handle.getAttribute("aria-valuenow")).toBe("60");
+  expect(handle.tabIndex).toBe(0);
+  // The line moves up, so Chats gets more and Folders keeps the rest as a ratio.
+  fireEvent.keyDown(handle, { key: "ArrowUp" });
+  expect(localStorage.getItem("pim-sidebar-split")).toBe("0.36");
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  expect(localStorage.getItem("pim-sidebar-split")).toBe("0.44");
+  // Neither list goes below its minimum height (72 of 600px).
+  fireEvent.keyDown(handle, { key: "End" });
+  expect(localStorage.getItem("pim-sidebar-split")).toBe("0.12");
+  fireEvent.keyDown(handle, { key: "Home" });
+  expect(localStorage.getItem("pim-sidebar-split")).toBe("0.88");
+  fireEvent.doubleClick(handle);
+  expect(localStorage.getItem("pim-sidebar-split")).toBeNull();
+
+  for (const section of ["Chats", "Folders"]) {
+    const toggle = screen.getByRole("button", { name: section });
+    fireEvent.click(toggle);
+    expect(screen.queryByRole("separator")).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("separator")).toBeTruthy();
+  }
 });
 
 it("New chat opens the New chat dialog", async () => {

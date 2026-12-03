@@ -37,7 +37,7 @@ import {
 } from "~/lib/folders";
 import { pim, type Session } from "~/lib/pim-api";
 import { projectsQuery } from "~/lib/queries";
-import { setSectionOpen, useCollapsedSections } from "~/lib/sidebar-sections";
+import { setSectionOpen, useSectionOpen } from "~/lib/sidebar-sections";
 import { newChatSearch } from "~/lib/start-chat";
 
 /**
@@ -88,16 +88,13 @@ export function ChatProjects({
   const tree = folderTree(projects ?? []);
   const listId = useId();
   // Searching shows the folders' chats, so it opens the list as it does each folder.
-  const expanded = !useCollapsedSections().has("folders") || searching;
+  const expanded = useSectionOpen("folders", searching);
   const attention = attentionChats(
     sessions.filter((session) => session.projectId),
     awaitingApproval,
   );
   return (
-    <section
-      aria-label="Folders"
-      className="flex max-h-[40%] shrink-0 flex-col border-sidebar-border border-b pb-2"
-    >
+    <section aria-label="Folders" className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center justify-between px-5 py-1">
         <SectionToggle
           section="folders"
@@ -132,7 +129,7 @@ export function ChatProjects({
       <div
         id={listId}
         hidden={!expanded}
-        className="min-h-0 flex-1 overflow-y-auto px-3 scrollbar-thin"
+        className="min-h-0 flex-1 overflow-y-auto px-3 pb-2 scrollbar-thin"
       >
         {creating && (
           <NameForm

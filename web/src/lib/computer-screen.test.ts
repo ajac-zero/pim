@@ -442,6 +442,18 @@ describe("the desktop's keyboard and size", () => {
       });
     });
 
+    it("asks at scale 2 for a size wanted before the stream's hello, which is when the dialog first measures its space", () => {
+      hidpi(2);
+      screen.sendResize(1126, 704);
+      expect(socket.asked("resize")).toEqual([]);
+      socket.say("hello", {
+        capabilities: ["frame_ack.v1", "resize.v1", "resize_scale.v1"],
+      });
+      expect(socket.asked("resize").map((m) => m.payload)).toEqual([
+        { width_px: 2252, height_px: 1408, scale: 2 },
+      ]);
+    });
+
     it("keeps the picture within what software H.264 encodes live, in the space's shape", () => {
       hidpi(2);
       socket.say("hello", {

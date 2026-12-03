@@ -172,7 +172,8 @@ esac
 		// The host Worker went out when the broker started, with the bucket key only the broker holds.
 		expect(celldCalls()[0]).toMatch(new RegExp(`^deploy \\S+ key=${BUCKET_KEY} bucket=s3://celld-fleet$`));
 		const { answer } = await turn("publish it", pimDeploy("deploy ."));
-		expect(answer).toMatch(/Exit code 0\nstdout:\nSending 2 files .*\nDeployed hello: deploy d_[0-9a-f]{10}, version [0-9a-f]{16}\nURL: http:\/\/hello\.deploy\.test\//);
+		expect(answer).toMatch(/^Exit code 0\n/);
+		expect(answer).toMatch(/^stdout:\nSending 2 files .*\nDeployed hello: deploy d_[0-9a-f]{10}, version [0-9a-f]{16}\nURL: http:\/\/hello\.deploy\.test\//m);
 		const id = /deploy (d_[0-9a-f]{10})/.exec(answer)![1]!;
 		// What the host Worker reads, under the app and the deploy, written with that key; the pointer last, and the files that must not leave the machine not at all.
 		expect(puts().map((l) => l.split(" ")[2])).toEqual([`key=${BUCKET_KEY}`, `key=${BUCKET_KEY}`, `key=${BUCKET_KEY}`]);

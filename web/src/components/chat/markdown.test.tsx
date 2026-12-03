@@ -677,6 +677,28 @@ describe("chats an agent names", () => {
     ]);
   });
 
+  it("opens a computer app an agent links to beside the chat, on its document, and on its own page outside a chat", async () => {
+    const links = (html: string) =>
+      [...html.matchAll(/<a [^>]*>[\s\S]*?<\/a>/g)].map(([tag]) => [
+        /href="([^"]*)"/.exec(tag)?.[1]?.replaceAll("&amp;", "&"),
+        tag.includes('target="_blank"'),
+      ]);
+    const document = encodeURIComponent("/workspace/notes/a b.md");
+    const text = `Open [Notes](/computer-apps/app-1), [the plan](/computer-apps/app-1?document=${document}) or [elsewhere](https://other.example/computer-apps/app-1).`;
+    expect(links(await render(text, `/chat/${chat}`))).toEqual([
+      [`/chat/${chat}?app=%2Fcomputer-apps%2Fapp-1`, false],
+      [
+        `/chat/${chat}?app=%2Fcomputer-apps%2Fapp-1%3Fdocument%3D${encodeURIComponent(document)}`,
+        false,
+      ],
+      ["https://other.example/computer-apps/app-1", true],
+    ]);
+    expect(links(await render(text)).slice(0, 2)).toEqual([
+      ["/computer-apps/app-1", false],
+      ["/computer-apps/app-1?document=%2Fworkspace%2Fnotes%2Fa+b.md", false],
+    ]);
+  });
+
   it("opens file links beside the chat, but leaves external links and explicit downloads alone", async () => {
     const links = (html: string) =>
       [...html.matchAll(/<a [^>]*>[\s\S]*?<\/a>/g)].map(([tag]) => [

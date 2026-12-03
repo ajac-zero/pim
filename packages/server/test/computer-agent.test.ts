@@ -12,6 +12,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
+import { NatsPulse } from "@pim/live/server/pulse";
 import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
@@ -59,6 +60,11 @@ real("an agent on a paired computer", () => {
 		daemon = spawn(process.execPath, [COMPUTER, "--url", `http://127.0.0.1:${d.gatePort}`, "--token", token, "--root", root, ...extra], { stdio: process.env.PIM_TEST_DAEMON_LOG ? "inherit" : "ignore", env: { ...process.env, HOME: home } });
 	};
 
+	// What the person's open apps are told to show (`pimos_open`), as the Live service carries it to the web app.
+	let pulse: NatsPulse;
+	let stopShown: (() => void) | undefined;
+	const shown: unknown[] = [];
+
 	beforeAll(async () => {
 		home = mkdtempSync(join(tmpdir(), "pim-computer-home-"));
 		root = join(home, "files");
@@ -75,9 +81,13 @@ real("an agent on a paired computer", () => {
 		// An image endpoint, for generate_image: it answers every request with a real 1x1 PNG.
 		images = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ b64_json: PNG.toString("base64") }] })));
 		await new Promise<void>((resolve) => images!.listen(0, "127.0.0.1", resolve));
+		pulse = await NatsPulse.connect(d.nats.url);
+		stopShown = pulse.subscribeNotices(ownerId, (notice) => void (notice.kind === "pimos_open" && shown.push(notice.data)));
 		runner = await start(d, "runner", { pollMs: 40, providers: () => [faux.provider] }, { PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: stack.url("gate"), OPENAI_API_KEY: "sk-images", PIM_OPENAI_BASE_URL: `http://127.0.0.1:${(images.address() as { port: number }).port}/v1`, PIM_IMAGE_MODEL: "openai/gpt-image-1" });
 	}, 180_000);
 	afterAll(async () => {
+		stopShown?.();
+		await pulse?.close();
 		daemon?.kill("SIGKILL");
 		images?.close();
 		await Promise.allSettled([runner?.close(), gate?.close()]);
@@ -157,6 +167,16 @@ real("an agent on a paired computer", () => {
 		expect(opened).toMatchObject({ ok: true, exitCode: 0, result: { root: "/workspace/cli-app", link: expect.stringMatching(/^\/computer-apps\//), grants: [] } });
 		await (await ask("list registered apps", toolUse(fauxToolCall("shell", { command: "pim app list --json" }))))();
 		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: true, result: { apps: [ { id: opened.result.id } ] } });
+		await (await ask("inspect it", toolUse(fauxToolCall("shell", { command: "pim app inspect cli-app --json" }))))();
+		// Opening an app also shows it, in the canvas of this chat; listing and inspecting do not.
+		await (await ask("open it on a document", toolUse(fauxToolCall("shell", { command: "mkdir -p cli-docs; printf '# A' >cli-docs/a.md; pim app open cli-app --data-root cli-docs" })), toolUse(fauxToolCall("shell", { command: "pim open cli-docs/a.md --with cli-app" }))))();
+		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: true, result: { link: `/computer-apps/${opened.result.id}?document=${encodeURIComponent("/workspace/cli-docs/a.md")}` } });
+		await waitFor("the notices of the opens", () => (shown.length >= 3 ? true : undefined), 10_000);
+		expect(shown).toEqual([
+			{ chatId, target: { kind: "computer-app", appId: opened.result.id } },
+			{ chatId, target: { kind: "computer-app", appId: opened.result.id } },
+			{ chatId, target: { kind: "computer-app", appId: opened.result.id, document: "/workspace/cli-docs/a.md" } },
+		]);
 		await (await ask("reject caller impersonation", toolUse(fauxToolCall("shell", { command: "pim app list --chat another-chat" }))))();
 		expect((await results("shell")).at(-1)).toContain("Unknown Pim command");
 	}, 180_000);

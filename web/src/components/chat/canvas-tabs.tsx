@@ -1,14 +1,23 @@
 import { useQuery } from "@tanstack/react-query";
-import { isFilePath } from "~/lib/canvas";
+import { isFilePath, parseComputerAppTab } from "~/lib/canvas";
 import { baseName } from "~/lib/files";
-import { artifactQuery } from "~/lib/queries";
+import { artifactQuery, computerAppsQuery } from "~/lib/queries";
 import { cn } from "~/lib/utils";
 
 function TabName({ tab }: { tab: string }) {
+  const computerApp = parseComputerAppTab(tab);
   const { data } = useQuery({
     ...artifactQuery(tab),
-    enabled: !isFilePath(tab),
+    enabled: !isFilePath(tab) && !computerApp,
   });
+  const { data: apps } = useQuery({
+    ...computerAppsQuery(),
+    enabled: !!computerApp,
+  });
+  if (computerApp) {
+    const title = apps?.find((app) => app.id === computerApp.appId)?.title;
+    return `${title ?? "…"}${computerApp.document ? ` · ${baseName(computerApp.document)}` : ""}`;
+  }
   return isFilePath(tab) ? baseName(tab) : (data?.title ?? "…");
 }
 
@@ -33,7 +42,11 @@ export function CanvasTabs({
           type="button"
           role="tab"
           aria-selected={tab === active}
-          title={isFilePath(tab) ? tab : undefined}
+          title={
+            isFilePath(tab)
+              ? tab
+              : (parseComputerAppTab(tab)?.document ?? undefined)
+          }
           onClick={() => onSelect(tab)}
           className={cn(
             "h-12 max-w-48 shrink-0 truncate border-b-2 px-3 pt-0.5 text-sm",

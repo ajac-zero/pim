@@ -41,7 +41,12 @@ import {
   CodeBlockHeader,
   CodeBlockTitle,
 } from "~/components/ui/code-block";
-import { type CanvasSearch, openCanvasTab } from "~/lib/canvas";
+import {
+  type CanvasSearch,
+  computerAppTab,
+  openCanvasTab,
+  parseComputerAppTab,
+} from "~/lib/canvas";
 import { previewOf } from "~/lib/files";
 import { type Agent, FILES_ROOT, fileContentUrl } from "~/lib/pim-api";
 import { terminalOfHref, terminalSearch } from "~/lib/pimos-links";
@@ -59,6 +64,9 @@ const ARTIFACT_HREF = new RegExp(
   `^(https?://[^/]+)?/artifacts/(${UUID})(?:\\?v=(\\d+))?$`,
   "i",
 );
+/** A link to a static computer app in this app, perhaps on a document (`pim app open`). */
+const COMPUTER_APP_HREF =
+  /^(https?:\/\/[^/]+)?(\/computer-apps\/[^/?#]+(?:\?[^#]*)?)$/i;
 /** An app named by an address an agent made up, such as `artifact://<id>`, which browsers can't open. */
 const ARTIFACT_SCHEME = new RegExp(`^artifacts?:(?://)?(${UUID})$`, "i");
 /** Link text that is only the chat's id or address, which its title reads better than. */
@@ -211,6 +219,15 @@ function artifactOf(
   };
 }
 
+/** The static computer app a link goes to, and the document it opens, when it goes to one in this app. */
+function computerAppOf(
+  href: string | undefined,
+): { appId: string; document?: string } | undefined {
+  const match = href ? COMPUTER_APP_HREF.exec(href) : null;
+  if (!match?.[2] || !inApp(match[1])) return undefined;
+  return parseComputerAppTab(match[2]) ?? undefined;
+}
+
 const LINK_CLASS =
   "text-link underline underline-offset-2 transition-colors hover:decoration-foreground";
 
@@ -258,6 +275,43 @@ function ArtifactLink({
       to="/artifacts/$artifactId"
       params={{ artifactId: id }}
       search={{ v: version }}
+      className={LINK_CLASS}
+    >
+      {children}
+    </Link>
+  );
+}
+
+/** A static computer app an agent's message links to, opened in the canvas beside the chat like an app; on its own page where there's no chat around it. */
+function ComputerAppLink({
+  appId,
+  document,
+  children,
+}: {
+  appId: string;
+  document?: string | undefined;
+  children: ReactNode;
+}) {
+  const sessionId = useParams({
+    strict: false,
+    select: (params) => params.sessionId,
+  });
+  return sessionId ? (
+    <Link
+      to="/chat/$sessionId"
+      params={{ sessionId }}
+      search={(previous: CanvasSearch) =>
+        openCanvasTab(previous, computerAppTab(appId, document))
+      }
+      className={LINK_CLASS}
+    >
+      {children}
+    </Link>
+  ) : (
+    <Link
+      to="/computer-apps/$appId"
+      params={{ appId }}
+      search={{ document }}
       className={LINK_CLASS}
     >
       {children}
@@ -940,6 +994,10 @@ export const Markdown = memo(function Markdown({
           <ArtifactLink {...(artifactOf(href) as { id: string })}>
             {children}
           </ArtifactLink>
+        ) : !safe && computerAppOf(href) ? (
+          <ComputerAppLink {...(computerAppOf(href) as { appId: string })}>
+            {children}
+          </ComputerAppLink>
         ) : (!safe || bubble) && fileOf(href) ? (
           <FileLink
             path={fileOf(href) as string}

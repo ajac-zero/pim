@@ -14,6 +14,7 @@ import { posix } from "node:path";
 import { Type } from "typebox";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { App } from "@pim/app/app";
+import { PIMOS_OPEN } from "@pim/app/pimos-hooks";
 import { sniffImage } from "@pim/app/objects";
 import { fitImage } from "./message-images.ts";
 import { acquireRemote, type Computer, type RelayBus, type RemoteComputer } from "@pim/app/relay";
@@ -378,7 +379,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 						const request = computerCliRequest(r.stdout, r.exitCode);
 						if (request) {
 							// The control request carries no identity. Its authority is the original shell invocation.
-							const { app, p } = await caller(api);
+							const { app, p, chat } = await caller(api);
 							try {
 								let result: unknown;
 								if (request.operation === "file-list") {
@@ -393,7 +394,10 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 								else {
 									const existing = request.document ? (await app.computerApps.list(p)).find(a => a.root === request.root) : undefined;
 									if (request.document && !existing?.documentRoot) throw new Error("Configure the app's document root first: pim app open PATH --data-root DOCUMENT_DIRECTORY");
-									result = await app.computerApps.open(p, { root: request.root, ...(request.documentRoot ? { documentRoot: request.documentRoot } : existing?.documentRoot ? { documentRoot: existing.documentRoot } : {}), ...(request.document ? { document: request.document } : {}) });
+									const opened = await app.computerApps.open(p, { root: request.root, ...(request.documentRoot ? { documentRoot: request.documentRoot } : existing?.documentRoot ? { documentRoot: existing.documentRoot } : {}), ...(request.document ? { document: request.document } : {}) });
+									result = opened;
+									// Opening is also showing it: the person's open apps put it in the canvas of this chat.
+									app.notices.publish(p.ownerId, PIMOS_OPEN, { ...(chat ? { chatId: chat } : {}), target: { kind: "computer-app", appId: opened.id, ...(request.document ? { document: request.document } : {}) } });
 								}
 								return { text: JSON.stringify({ ok: true, exitCode: 0, result }) };
 							} catch (error) {

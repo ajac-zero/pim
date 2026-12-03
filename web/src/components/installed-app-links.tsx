@@ -7,6 +7,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "~/components/ui/tooltip";
+import { computerAppsQuery } from "~/lib/queries";
 
 /** Installed apps stay reachable independently of legacy content galleries. */
 export function InstalledAppLinks({
@@ -20,15 +21,7 @@ export function InstalledAppLinks({
     data: apps,
     isError,
     refetch,
-  } = useQuery({
-    queryKey: ["computer-apps"],
-    queryFn: async () => {
-      const response = await fetch("/api/computer-apps");
-      if (!response.ok) throw new Error("Computer apps unavailable");
-      return response.json() as Promise<{ id: string; title: string }[]>;
-    },
-    refetchInterval: 30_000,
-  });
+  } = useQuery({ ...computerAppsQuery(), refetchInterval: 30_000 });
   if (isError) {
     return (
       <button

@@ -369,7 +369,7 @@ function usePimEvents() {
         queryClient.invalidateQueries({ queryKey: ["visits"] });
         queryClient.invalidateQueries({ queryKey: ["sessions"] });
       },
-      // `pim open` in a terminal of the computer: an app opens in a browser tab, the terminal and desktop in the Computer dialog, a file in the canvas of its chat.
+      // `pim open` in a terminal of the computer: an app opens in a browser tab, the terminal and desktop in the Computer dialog, a file or a computer app in the canvas of its chat.
       onPimOsOpen: (open) => {
         const action = pimOsAction(open);
         if (action.kind === "browser") {
@@ -392,7 +392,7 @@ function usePimEvents() {
           void navigate({
             to: "/chat/$sessionId",
             params: { sessionId: (action.chatId ?? sessionId) as string },
-            search: openCanvasTab({}, action.path) as never,
+            search: openCanvasTab({}, action.tab) as never,
           });
         }
       },

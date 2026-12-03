@@ -334,6 +334,36 @@ describe("what PimOS asks to be shown", () => {
     expect(handler).toHaveBeenCalledTimes(3);
     expect(asked).toHaveBeenCalledTimes(2);
   });
+
+  it("opens a computer app in the canvas of the chat it names when that chat is on screen, and gives the app any other", () => {
+    const client = new PimClient();
+    const handler = vi.fn();
+    client.handlers = { onPimOsOpen: handler };
+    client.open("s1");
+    const socket = latest();
+    socket.serve();
+    const asked = vi.fn();
+    client.listenCanvas(asked);
+    const target = {
+      kind: "computer-app",
+      appId: "a1",
+      document: "/workspace/docs/a b.md",
+    };
+    socket.say({ type: "pimos_open", chatId: "s1", target });
+    expect(asked.mock.calls).toEqual([
+      [
+        {
+          type: "open",
+          path: "/computer-apps/a1?document=%2Fworkspace%2Fdocs%2Fa%20b.md",
+        },
+      ],
+    ]);
+    socket.say({ type: "pimos_open", chatId: "s2", target });
+    expect(handler.mock.calls.map(([open]) => open)).toEqual([
+      { chatId: "s2", target },
+    ]);
+    expect(asked).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("sending a message", () => {

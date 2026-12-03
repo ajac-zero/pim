@@ -16,7 +16,7 @@ import {
   type SessionView,
   type StreamState,
 } from "~/lib/pim-view";
-import { type PimOsOpen, parsePimOsOpen } from "~/lib/pimos-links";
+import { type PimOsOpen, parsePimOsOpen, pimOsAction } from "~/lib/pimos-links";
 import {
   onServerGeneration,
   serverGeneration,
@@ -103,7 +103,7 @@ export type FileChange = {
   size: number | null;
 };
 
-/** What an agent asks of the canvas of the chat on screen. */
+/** What an agent asks of the canvas of the chat on screen. An `open` names a file's path, or the tab of a computer app (`computerAppTab`). */
 export type CanvasRequest =
   | { type: "open"; path: string; line?: number }
   | { type: "query"; request: string; what: "tabs" | "selection" };
@@ -687,16 +687,14 @@ export class PimClient {
       case "pimos_open": {
         const open = parsePimOsOpen(message);
         if (!open) return;
-        // A file opens in the canvas of the chat on screen when it is the chat named, or none is; anywhere else it is the app's to take there.
+        // A file or a computer app opens in the canvas of the chat on screen when it is the chat named, or none is; anywhere else it is the app's to take there.
+        const action = pimOsAction(open);
         if (
-          open.target.kind === "file" &&
+          action.kind === "canvas" &&
           this.#canvas.size > 0 &&
           (!open.chatId || open.chatId === this.#state.session)
         ) {
-          const request: CanvasRequest = {
-            type: "open",
-            path: open.target.path,
-          };
+          const request: CanvasRequest = { type: "open", path: action.tab };
           for (const listener of [...this.#canvas]) listener(request);
           return;
         }

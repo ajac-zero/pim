@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Plus, X } from "~/components/icons";
 import { Button } from "~/components/ui/button";
 import { decodeOsc52 } from "~/lib/osc52";
@@ -26,7 +27,12 @@ function linkedTerminal() {
  * closing this view only detaches, so what runs in a session goes on; elsewhere closing it hangs up the shell.
  * Temporary read failures resume at the acknowledged byte offset.
  */
-export function ComputerTerminal() {
+export function ComputerTerminal({
+  tabsHost = null,
+}: {
+  /** Where the session tabs are shown, in the header of the dialog that holds the terminal. */
+  tabsHost?: HTMLElement | null;
+}) {
   const container = useRef<HTMLDivElement>(null);
   const [generation, setGeneration] = useState(0);
   const [persistent, setPersistent] = useState(false);
@@ -241,9 +247,77 @@ export function ComputerTerminal() {
       setGeneration((n) => n + 1);
     }
   };
+  // The tabs scroll when there are many; New stays beside them.
+  const tabs = persistent && (
+    <div className="flex min-w-0 items-center gap-1">
+      <div
+        role="tablist"
+        aria-label="Terminal sessions"
+        className="flex min-w-0 items-center gap-1 overflow-x-auto"
+      >
+        {sessions.map((name) => (
+          <div
+            key={name}
+            className={cn(
+              "flex shrink-0 items-center rounded-none text-xs",
+              name === session
+                ? "bg-secondary text-foreground"
+                : "text-muted-foreground hover:bg-accent hover:text-accent-foreground",
+            )}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={name === session}
+              className="h-7 rounded-none px-3 outline-none focus-visible:ring-[3px] focus-visible:ring-ring"
+              onClick={() => setSession(name)}
+            >
+              {name}
+            </button>
+            {(name !== MAIN || name === session) && (
+              <button
+                type="button"
+                aria-label={`End session ${name}`}
+                title="End this session and what runs in it"
+                className="mr-1 grid size-5 place-items-center rounded-none hover:bg-background"
+                onClick={() => void kill(name)}
+              >
+                <X className="size-3" />
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+      <Button
+        variant="ghost"
+        size="xs"
+        className="shrink-0 rounded-none"
+        aria-label="New session"
+        onClick={newSession}
+      >
+        <Plus />
+        New
+      </Button>
+    </div>
+  );
   return (
-    <div className="flex h-full w-full min-w-0 flex-col">
-      <div className="flex min-h-10 items-center gap-3 px-4 text-muted-foreground text-xs">
+    <div className="relative flex h-full w-full min-w-0 flex-col">
+      {/* The shell tabs sit in the dialog's header, beside its title. */}
+      {tabs && tabsHost && createPortal(tabs, tabsHost)}
+      <div
+        ref={container}
+        role="region"
+        aria-label="Managed computer terminal"
+        className="min-h-0 flex-1 rounded-none bg-background p-2 text-foreground"
+      />
+      {/* The connection's state is for screen readers, and shown on the terminal once its shell has ended. */}
+      <div
+        className={
+          ended
+            ? "absolute inset-x-0 bottom-0 z-10 flex items-center gap-3 border-t bg-background px-4 py-2 text-muted-foreground text-xs"
+            : "sr-only"
+        }
+      >
         <span role="status" className="min-w-0 flex-1 truncate">
           {status}
         </span>
@@ -251,72 +325,13 @@ export function ComputerTerminal() {
           <Button
             variant="secondary"
             size="sm"
+            className="rounded-none"
             onClick={() => setGeneration((n) => n + 1)}
           >
             New shell
           </Button>
         )}
-        <span className="hidden sm:inline">
-          {persistent
-            ? "Sessions stay running in tmux"
-            : "Closing hangs up the shell"}
-        </span>
       </div>
-      {persistent && (
-        <div
-          role="tablist"
-          aria-label="Terminal sessions"
-          className="flex items-center gap-1 overflow-x-auto px-3 pb-1"
-        >
-          {sessions.map((name) => (
-            <div
-              key={name}
-              className={cn(
-                "flex shrink-0 items-center rounded-full text-xs",
-                name === session
-                  ? "bg-secondary text-foreground"
-                  : "text-muted-foreground hover:bg-accent hover:text-accent-foreground",
-              )}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={name === session}
-                className="h-7 rounded-full px-3 outline-none focus-visible:ring-[3px] focus-visible:ring-ring"
-                onClick={() => setSession(name)}
-              >
-                {name}
-              </button>
-              {(name !== MAIN || name === session) && (
-                <button
-                  type="button"
-                  aria-label={`End session ${name}`}
-                  title="End this session and what runs in it"
-                  className="mr-1 grid size-5 place-items-center rounded-full hover:bg-background"
-                  onClick={() => void kill(name)}
-                >
-                  <X className="size-3" />
-                </button>
-              )}
-            </div>
-          ))}
-          <Button
-            variant="ghost"
-            size="xs"
-            aria-label="New session"
-            onClick={newSession}
-          >
-            <Plus />
-            New
-          </Button>
-        </div>
-      )}
-      <div
-        ref={container}
-        role="region"
-        aria-label="Managed computer terminal"
-        className="min-h-0 flex-1 bg-background p-2 text-foreground"
-      />
     </div>
   );
 }

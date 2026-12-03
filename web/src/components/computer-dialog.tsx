@@ -60,6 +60,7 @@ export function ComputerDialog({
 }) {
   const { t } = useI18n();
   const frame = useRef<HTMLDivElement | null>(null);
+  const [tabsHost, setTabsHost] = useState<HTMLElement | null>(null);
   const { data: status } = useQuery({
     ...computerQuery(),
     // While it's being set up, look now and then too, in case the socket missed it connecting.
@@ -106,13 +107,25 @@ export function ComputerDialog({
             if (terminal || document.activeElement instanceof HTMLCanvasElement)
               event.preventDefault();
           }}
-          className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-background outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:inset-auto sm:top-1/2 sm:left-1/2 sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-2xl sm:border sm:shadow-xl"
+          className={cn(
+            "fixed inset-0 z-50 flex flex-col overflow-hidden bg-background outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:inset-auto sm:top-1/2 sm:left-1/2 sm:-translate-x-1/2 sm:-translate-y-1/2 sm:border sm:shadow-xl",
+            terminal ? "sm:rounded-none" : "sm:rounded-2xl",
+          )}
         >
           <header className="flex items-center gap-2 py-1.5 pr-1.5 pl-4">
-            <Dialog.Title className="min-w-0 flex-1 truncate font-medium text-[15px]">
+            <Dialog.Title
+              className={cn(
+                "truncate font-medium text-[15px]",
+                terminal ? "shrink-0" : "min-w-0 flex-1",
+              )}
+            >
               {t(terminal ? "terminal" : "computer")}
             </Dialog.Title>
-            {status?.state === "online" && (
+            {terminal && (
+              // The terminal's shell tabs, which it puts here itself, beside the title.
+              <div ref={setTabsHost} className="flex w-0 min-w-0 flex-1" />
+            )}
+            {!terminal && status?.state === "online" && (
               <Button
                 variant="ghost"
                 size="sm"
@@ -148,7 +161,12 @@ export function ComputerDialog({
                 <Maximize2 className="size-4" />
               </Action>
             )}
-            <Dialog.Close className="rounded-full p-2 text-muted-foreground hover:bg-accent hover:text-foreground">
+            <Dialog.Close
+              className={cn(
+                "p-2 text-muted-foreground hover:bg-accent hover:text-foreground",
+                terminal ? "rounded-none" : "rounded-full",
+              )}
+            >
               <X className="size-4" />
               <span className="sr-only">{t("close")}</span>
             </Dialog.Close>
@@ -185,7 +203,7 @@ export function ComputerDialog({
             )}
           >
             {terminal && open ? (
-              <ComputerTerminal />
+              <ComputerTerminal tabsHost={tabsHost} />
             ) : !status || choosing ? (
               <Loader2 className="size-4 animate-spin text-muted-foreground" />
             ) : live && selected && !showable(selected) ? (

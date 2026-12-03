@@ -75,6 +75,7 @@ vi.mock("~/lib/pim-api", () => ({
 }));
 afterEach(() => {
   cleanup();
+  document.body.replaceChildren();
   vi.clearAllMocks();
   f.sessions.mockResolvedValue({ persistent: false, sessions: [] });
   f.kill.mockResolvedValue({ killed: true });
@@ -93,7 +94,9 @@ function mount() {
       disconnect() {}
     },
   );
-  render(<ComputerTerminal />);
+  // The session tabs are shown in the header of the dialog that holds the terminal.
+  const header = document.body.appendChild(document.createElement("header"));
+  render(<ComputerTerminal tabsHost={header} />);
 }
 it("streams bytes into xterm, sends keys/control sequences and resize, and hangs up on unmount", async () => {
   f.read.mockImplementation(() => new Promise(() => {}));
@@ -237,13 +240,12 @@ it("renders the final bytes before hanging up a drained shell", async () => {
   expect(f.close).toHaveBeenCalledWith("guest-pty");
 });
 
-it("keeps the plain shell, with no switcher and the old hint, where sessions are not kept or cannot be asked for", async () => {
+it("keeps the plain shell, with no switcher, where sessions are not kept or cannot be asked for", async () => {
   f.read.mockImplementation(() => new Promise(() => {}));
   mount();
   await screen.findByText("Connected · managed computer");
   expect(f.open).toHaveBeenCalledExactlyOnceWith(80, 24);
   expect(screen.queryByRole("tablist")).toBeNull();
-  expect(screen.getByText("Closing hangs up the shell")).toBeTruthy();
   cleanup();
   f.sessions.mockRejectedValue(
     new Error("This computer doesn't know the call"),
@@ -267,7 +269,7 @@ const tabs = () =>
     .getAllByRole("tab")
     .map((tab) => [tab.textContent, tab.getAttribute("aria-selected")]);
 
-it("opens main and lists the sessions that are kept, with the hint that they stay running", async () => {
+it("opens main and lists the sessions that are kept, ", async () => {
   persistentMount(["shell-2", "main"]);
   await screen.findByRole("tablist", { name: "Terminal sessions" });
   expect(f.open).toHaveBeenCalledExactlyOnceWith(80, 24, "main");
@@ -275,7 +277,6 @@ it("opens main and lists the sessions that are kept, with the hint that they sta
     ["main", "true"],
     ["shell-2", "false"],
   ]);
-  expect(screen.getByText("Sessions stay running in tmux")).toBeTruthy();
   // Only the chosen session or one that is not main can be ended.
   expect(screen.getByRole("button", { name: "End session main" })).toBeTruthy();
   expect(

@@ -96,7 +96,7 @@ describe("Computer app files", () => {
 		// The document root is the scope.
 		for (const path of ["/workspace/secret/a.md", "/workspace/docs-two/a.md", "/workspace/editor/index.html"])
 			await expect(app.computerApps.file(p, a.id, "read", { path })).rejects.toMatchObject({ code: "scope_denied" });
-		for (const path of ["/workspace/docs/../secret/a.md", "docs/a.md", "/workspace/docs/a\\b"])
+		for (const path of ["/workspace/docs/../secret/a.md", "notes/a.md", "/workspace/docs/a\\b"])
 			await expect(app.computerApps.file(p, a.id, "read", { path })).rejects.toThrow();
 		await expect(app.computerApps.file(p, a.id, "delete", { path: "/workspace/docs/a.md" })).rejects.toThrow("Unsupported file operation");
 		await expect(app.computerApps.file(p, a.id, "write", { path: "/workspace/docs/a.md", text: "x" })).rejects.toThrow("expectedRevision");

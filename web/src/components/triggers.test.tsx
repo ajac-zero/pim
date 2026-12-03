@@ -485,23 +485,12 @@ describe("the list", () => {
 });
 
 describe("the entry point", () => {
-  it("appears in the rail only once the API answers", async () => {
-    const off = clientWith();
-    off.setQueryData(triggersAvailableQuery().queryKey, false);
-    expect(await render(() => <AppSidebar />, off)).not.toContain(
-      'href="/triggers"',
-    );
-
-    const unknown = clientWith();
-    expect(await render(() => <AppSidebar />, unknown)).not.toContain(
-      'href="/triggers"',
-    );
-
+  it("is not in the sidebar, where the API answers or not", async () => {
+    // Triggers are reached by their own address while the sidebar's navigation is reworked.
     const on = clientWith();
     on.setQueryData(triggersAvailableQuery().queryKey, true);
     const html = await render(() => <AppSidebar />, on);
-    expect(linkTo(html, "/triggers")).toContain('aria-label="Triggers"');
-    // Schedules are listed among the triggers, with no entry of their own.
+    expect(html).not.toContain('href="/triggers"');
     expect(html).not.toContain("Schedules");
     expect(html).not.toContain("panel=schedules");
   });

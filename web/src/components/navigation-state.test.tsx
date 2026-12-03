@@ -19,9 +19,9 @@ vi.mock("~/lib/queries", async (original) => {
     accountQuery: empty("account"),
     profileQuery: empty("profile"),
     computerQuery: empty("computer"),
+    sessionsQuery: empty("sessions"),
   };
 });
-vi.mock("~/components/triggers", () => ({ useTriggersAvailable: () => false }));
 afterEach(cleanup);
 
 it.each(["online", "offline", "none"])(

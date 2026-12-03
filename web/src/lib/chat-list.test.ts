@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { chatAge, flatChats, isInactive, nestChats } from "~/lib/chat-list";
+import {
+  attentionChats,
+  chatAge,
+  flatChats,
+  isInactive,
+  nestChats,
+} from "~/lib/chat-list";
 import type { Session } from "~/lib/pim-api";
 
 const chat = (
@@ -191,5 +197,37 @@ describe("isInactive", () => {
     expect(isInactive(chat("a", hours(200), { archived: true }), now)).toBe(
       false,
     );
+  });
+});
+
+describe("attentionChats", () => {
+  it("lists approvals first, then unread chats, each newest first, and never archived chats", () => {
+    const list = [
+      chat("read newest", 99),
+      chat("unread new", 80, { unread: true }),
+      chat("approval old", 10),
+      chat("unread old", 20, { unread: true }),
+      chat("approval new, also unread", 30, { unread: true }),
+      chat("archived approval", 95, { archived: true }),
+    ];
+    expect(
+      attentionChats(
+        list,
+        new Set([
+          "approval old",
+          "approval new, also unread",
+          "archived approval",
+        ]),
+      ).map((session) => session.id),
+    ).toEqual([
+      "approval new, also unread",
+      "approval old",
+      "unread new",
+      "unread old",
+    ]);
+  });
+
+  it("is empty when nothing waits", () => {
+    expect(attentionChats([chat("read", 1)], new Set())).toEqual([]);
   });
 });

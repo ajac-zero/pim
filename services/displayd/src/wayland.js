@@ -5,6 +5,8 @@
 // Nothing here listens on TCP. The desktop is streamed by pim-computer (services/computer/wayland-media.ts), which captures the output with
 // `wf-recorder` and injects input through the display's input helper (wayland-input.py), in the environment below.
 
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import { TERMINAL } from './desktop.js'
 
 /** The output a headless labwc creates first; the display's geometry is its resolution, set with `wlr-randr`. */
@@ -28,7 +30,42 @@ export function waylandEnv(slot, dir) {
 		MOZ_ENABLE_WAYLAND: '1',
 		// Java's toolkits assume a reparenting window manager.
 		_JAVA_AWT_WM_NONREPARENTING: '1',
+		// The pointer is drawn by the person's own browser, so the compositor draws none (writeHiddenCursors).
+		XCURSOR_PATH: `${dir}/cursors`,
+		XCURSOR_THEME: HIDDEN_CURSORS,
 	}
+}
+
+/** The cursor theme of a display: every cursor is one transparent pixel, so none is drawn into the stream. */
+export const HIDDEN_CURSORS = 'pim-hidden'
+
+/** The names the cursors of a theme are asked for by (CSS's, X11's and the older toolkits'): those of Adwaita's own. */
+const CURSOR_NAMES = `X_cursor alias all-resize all-scroll arrow bd_double_arrow bottom_left_corner bottom_right_corner bottom_side cell col-resize context-menu copy
+cross cross_reverse crosshair default diamond_cross dnd-move e-resize ew-resize fd_double_arrow fleur grab grabbing hand1 hand2 help left_ptr left_side move n-resize
+ne-resize nesw-resize no-drop not-allowed ns-resize nw-resize nwse-resize pointer progress question_arrow right_side row-resize s-resize sb_h_double_arrow
+sb_v_double_arrow se-resize sw-resize tcross text top_left_arrow top_left_corner top_right_corner top_side vertical-text w-resize wait watch xterm zoom-in zoom-out`.split(/\s+/)
+
+/** An Xcursor file (xcursor(3)) of one transparent pixel. */
+function transparentCursor() {
+	const file = Buffer.alloc(68)
+	const words = [0x72756358, 16, 0x10000, 1, 0xfffd0002, 24, 28, 36, 0xfffd0002, 24, 1, 1, 1, 0, 0, 0, 0]
+	words.forEach((word, i) => file.writeUInt32LE(word, i * 4))
+	return file
+}
+
+/**
+ * Writes the display's cursor theme into `dir/cursors`. The headless backend has no hardware cursor, so the compositor draws the pointer into the output
+ * itself, and then it is in every frame that is streamed or grabbed, whatever the capture asks for; the person's browser draws their own pointer over the
+ * stream, and the one in the video trails it. A theme where every cursor is transparent, and the only one on the display's `XCURSOR_PATH`, leaves
+ * none for the compositor and for its clients, which ask for their cursors by name.
+ */
+export function writeHiddenCursors(dir) {
+	rmSync(path.join(dir, 'cursors'), { recursive: true, force: true })
+	const themeDir = path.join(dir, 'cursors', HIDDEN_CURSORS, 'cursors')
+	mkdirSync(themeDir, { recursive: true })
+	writeFileSync(path.join(themeDir, 'left_ptr'), transparentCursor())
+	for (const name of CURSOR_NAMES) if (name !== 'left_ptr') symlinkSync('left_ptr', path.join(themeDir, name))
+	writeFileSync(path.join(dir, 'cursors', HIDDEN_CURSORS, 'index.theme'), '[Icon Theme]\nName=Hidden\n')
 }
 
 /** The thread whose display is the person's own desktop; it opens with a terminal, where an agent's display opens empty. */

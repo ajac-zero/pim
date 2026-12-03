@@ -23,7 +23,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { seedDesktop } from './desktop.js'
-import { checkGeometry, OUTPUT, PRIMARY_THREAD, startupScript, WAYLAND_SUPERVISOR } from './wayland.js'
+import { checkGeometry, OUTPUT, PRIMARY_THREAD, startupScript, WAYLAND_SUPERVISOR, writeHiddenCursors } from './wayland.js'
 
 const run = promisify(execFile)
 const INPUT_HELPER = fileURLToPath(new URL('./wayland-input.py', import.meta.url))
@@ -114,6 +114,7 @@ export class RealRunner {
 	writeWaylandFiles(spec) {
 		checkGeometry(spec.geometry)
 		seedDesktop(this.configHome)
+		writeHiddenCursors(spec.dir)
 		writeFileSync(path.join(spec.dir, 'startup.sh'), startupScript({ terminal: spec.threadId === PRIMARY_THREAD }), { mode: 0o700 })
 	}
 

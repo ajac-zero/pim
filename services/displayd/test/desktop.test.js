@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -35,6 +36,23 @@ test('the panel has the Applications menu, launchers for the terminal, the brows
 	assert.match(files['panel/launcher-4/browser.desktop'], /^Exec=pim-chromium %U$/m)
 	assert.match(files['panel/launcher-5/files.desktop'], /^Exec=thunar$/m)
 	assert.match(files['xfconf/xfce-perchannel-xml/xsettings.xml'], /name="ThemeName" type="string" value="Arc-Dark"/)
+	// Papirus has the icons the launchers name (Adwaita 48 has them only as symbolic ones).
+	assert.match(files['xfconf/xfce-perchannel-xml/xsettings.xml'], /name="IconThemeName" type="string" value="Papirus-Dark"/)
+	assert.match(files['panel/launcher-3/terminal.desktop'], /^Icon=utilities-terminal$/m)
+	assert.match(files['panel/launcher-4/browser.desktop'], /^Icon=web-browser$/m)
+	assert.match(files['panel/launcher-5/files.desktop'], /^Icon=system-file-manager$/m)
+})
+
+test('the wallpaper is a PNG seeded beside labwc\'s autostart, which paints it with swaybg after xfdesktop is up', () => {
+	const labwc = desktopDefaults().labwc
+	assert.deepEqual([...labwc['wallpaper.png'].subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+	assert.ok(labwc['wallpaper.png'].length < 64 * 1024)
+	const autostart = labwc.autostart
+	assert.match(autostart, /labwc\/wallpaper\.png/)
+	// xfdesktop's own layer is black, and a wallpaper started before it is under it.
+	assert.ok(autostart.indexOf('exec swaybg') > autostart.indexOf('xfdesktop >'))
+	assert.match(autostart, /NameHasOwner string:org\.xfce\.xfdesktop/)
+	assert.equal(spawnSync('sh', ['-n', '-c', autostart]).status, 0)
 })
 
 test('a directory that is there is left as the person made it, and the other is still seeded', () => {

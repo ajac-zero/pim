@@ -639,6 +639,52 @@ describe("the utility model", () => {
 	});
 });
 
+describe("a utility model on a person's own Anthropic Messages endpoint", () => {
+	it("posts to /v1/messages with the key and version headers, and says it failed rather than that none is configured", async () => {
+		const seen: { url: string; headers: Record<string, string | string[] | undefined>; body: any }[] = [];
+		let broken = false;
+		const gateway = createServer(async (req, res) => {
+			let raw = "";
+			for await (const chunk of req) raw += chunk;
+			seen.push({ url: req.url!, headers: req.headers, body: JSON.parse(raw) });
+			if (broken) return void res.writeHead(404).end(`unsupported path: ${req.url}`);
+			res.setHeader("content-type", "application/json").end(JSON.stringify({ content: [{ type: "text", text: "Plan my " }, { type: "text", text: "week in detail" }] }));
+		});
+		await new Promise<void>((resolve) => gateway.listen(0, "127.0.0.1", resolve));
+		const root = `http://127.0.0.1:${(gateway.address() as { port: number }).port}`;
+		try {
+			const person = (await app.identity.authenticate(ada)) as never;
+			const choose = async (id: string) => stack.admin.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1, 'model_utility', $2) ON CONFLICT (owner_id, key) DO UPDATE SET value = EXCLUDED.value", [await ownerOf(ada), JSON.stringify({ provider: id, id: "claude-haiku" })]);
+			const made = async (url: string) => (await app.providers.create(person, { kind: "openai_compatible", name: "Messages", config: { baseUrl: url, api: "anthropic-messages", models: [{ id: "claude-haiku" }] }, apiKey: "sk-gateway" })).id;
+			// A trailing slash is dropped, and a URL that already ends in /v1 is not given a second one.
+			for (const [url, path] of [[`${root}/anthropic/`, "/anthropic/v1/messages"], [`${root}/anthropic/v1`, "/anthropic/v1/messages"]] as const) {
+				await choose(await made(url));
+				expect((await call(ada, "POST", "/api/prompts/improve", { text: "plan" })).body).toEqual({ text: "Plan my week in detail" });
+				const request = seen.at(-1)!;
+				expect(request.url).toBe(path);
+				expect(request.headers).toMatchObject({ "x-api-key": "sk-gateway", "anthropic-version": "2023-06-01", authorization: "Bearer sk-gateway" });
+				expect(request.body).toEqual({ model: "claude-haiku", max_tokens: 1024, system: expect.stringContaining("improve messages"), messages: [{ role: "user", content: "plan" }] });
+			}
+			// A model that is chosen but answers an error is not "no utility model": the person is told what it said.
+			broken = true;
+			const failed = await call(ada, "POST", "/api/prompts/improve", { text: "plan" });
+			expect(failed.status).toBe(502);
+			expect(JSON.stringify(failed.body)).toContain("configured but failed");
+			expect(JSON.stringify(failed.body)).toContain("answered 404: unsupported path: /anthropic/v1/messages");
+			expect(JSON.stringify(failed.body)).not.toContain("no utility model");
+			const owner = await ownerOf(ada);
+			const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent })).body.id as string;
+			await stack.admin.query("INSERT INTO pim_projection.chat_transcript_projection (owner_id, stream_kind, chat_id, entry_id, position, message, partition_id, commit_seq, projection_version) VALUES ($1,'chat',$2,'m1',1,$3,'00000000-0000-0000-0000-000000000001',1,1)", [owner, chat, JSON.stringify({ id: "m1", role: "user", timestamp: 1, parts: [{ type: "text", text: "Help me plan" }] })]);
+			const title = await call(ada, "POST", `/api/sessions/${chat}/title`);
+			expect(title.status).toBe(502);
+			expect(JSON.stringify(title.body)).toContain("configured but failed");
+		} finally {
+			gateway.close();
+			await stack.admin.query("DELETE FROM pim_app.owner_settings WHERE key = 'model_utility' AND owner_id = $1", [await ownerOf(ada)]);
+		}
+	});
+});
+
 describe("an approval's card", () => {
 	it("carries the note the person left with their decision, the majordomo's own note, and what the action returned", () => {
 		const row = (more: object) => ({ id: "ap_1", tool: "http:request", public_chat_id: null, created_at: new Date(), expires_at: null, timeout_policy: "deny", decided_at: new Date(), via_standing_grant: null, ...more });

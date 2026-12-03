@@ -276,7 +276,7 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			await app.identity.authz.enforce(p, "api:write");
 			const id = chatId(params[0]!);
 			await sessionView(app, p, id);
-			if ((await titleChat(app, env, p, id).catch((error) => (console.warn("the chat's title failed", error), null))) === null) needsModel("title");
+			if ((await titleChat(app, env, p, id)) === null) needsModel("title");
 			return ok(await sessionView(app, p, id));
 		}),
 		route("POST", "/api/prompts/improve", async ({ app, principal, json }) => {
@@ -284,7 +284,7 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			await app.identity.authz.enforce(p, "api:write");
 			const text = String((await json()).text ?? "").trim();
 			if (text === "" || text.length > 20_000) throw new BadRequestError("text is 1 to 20000 characters");
-			const improved = await runUtility(app, env, p, IMPROVE_PROMPT, text).catch((error) => (console.warn("improving a prompt failed", error), null));
+			const improved = await runUtility(app, env, p, IMPROVE_PROMPT, text);
 			return improved === null ? needsModel("prompt improvement") : ok({ text: improved });
 		}),
 

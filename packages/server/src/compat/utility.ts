@@ -8,6 +8,7 @@
  */
 import { createModels, type Message } from "@earendil-works/pi-ai";
 import type { App } from "@pim/app/app";
+import { PimError } from "@pim/app/errors";
 import type { Principal } from "@pim/contracts/identity";
 import { transcriptPage } from "@pim/live/projections/snapshots";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
@@ -99,7 +100,7 @@ export function conversationText(messages: readonly TranscriptMessage[], limit: 
 type Endpoint =
 	| { api: "chat"; url: string; key: string | null; model: string }
 	| { api: "plan"; resource: string; token: string; model: string }
-	| { api: "anthropic"; key: string; model: string }
+	| { api: "anthropic"; key: string | null; model: string; url?: string }
 	| { api: "google"; key: string; model: string };
 
 const warned = new Set<string>();
@@ -128,7 +129,11 @@ async function endpointOf(app: App, env: Env, p: Principal): Promise<Endpoint | 
 	const own = rows.find((r) => r.id === chosen.provider);
 	if (own) {
 		const url = (own.config.baseUrl ?? own.config.url) as unknown;
-		return typeof url === "string" ? { api: "chat", url: `${strip(url)}/chat/completions`, key: await app.providers.reveal(p.ownerId, own.id), model: chosen.id } : unreachable(p, chosen);
+		if (typeof url !== "string") return unreachable(p, chosen);
+		const key = await app.providers.reveal(p.ownerId, own.id);
+		// An endpoint that speaks Anthropic's Messages API, such as a gateway in front of Claude, has no /chat/completions; its URL may already end in /v1.
+		if (own.config.api === "anthropic-messages") return { api: "anthropic", url: /\/v1$/.test(strip(url)) ? `${strip(url)}/messages` : `${strip(url)}/v1/messages`, key, model: chosen.id };
+		return { api: "chat", url: `${strip(url)}/chat/completions`, key, model: chosen.id };
 	}
 	const service = rows.find((r) => ((r.config.builtin as string | undefined) ?? r.kind) === chosen.provider && r.hasKey);
 	const key = service ? await app.providers.reveal(p.ownerId, service.id) : null;
@@ -160,14 +165,26 @@ export async function planAnswer(endpoint: { resource: string; token: string; mo
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 
-/** Runs a side job on the person's utility model and returns its answer, cleaned as the task says. Null when there is no utility model; throws when it fails. */
+/** Runs a side job on the person's utility model and returns its answer, cleaned as the task says. Null when there is no utility model; throws a `UtilityModelFailed` when there is one and it fails. */
 export async function runUtility(app: App, env: Env, p: Principal, task: UtilityTask, input: string): Promise<string | null> {
 	const endpoint = await endpointOf(app, env, p);
 	if (!endpoint) return null;
-	const answer = await rawAnswer(endpoint, task, input);
-	const cleaned = (task.clean ? task.clean(answer) : answer.trim()).trim();
-	if (cleaned === "") throw new Error("The utility model answered nothing usable");
-	return cleaned;
+	try {
+		const answer = await rawAnswer(endpoint, task, input);
+		const cleaned = (task.clean ? task.clean(answer) : answer.trim()).trim();
+		if (cleaned === "") throw new Error("The utility model answered nothing usable");
+		return cleaned;
+	} catch (error) {
+		throw new UtilityModelFailed(error);
+	}
+}
+
+/** A utility model is chosen and reachable from here, but the call to it failed; the routes say so, rather than that none is configured. */
+export class UtilityModelFailed extends PimError {
+	constructor(cause: unknown) {
+		super(502, "utility_model_failed", `The utility model is configured but failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+		this.cause = cause;
+	}
 }
 
 async function rawAnswer(endpoint: Endpoint, task: UtilityTask, input: string): Promise<string> {
@@ -179,7 +196,7 @@ async function rawAnswer(endpoint: Endpoint, task: UtilityTask, input: string): 
 		endpoint.api === "chat"
 			? await post(endpoint.url, endpoint.key ? { authorization: `Bearer ${endpoint.key}` } : {}, { model: endpoint.model, stream: false, max_completion_tokens: Math.max(task.maxTokens, 1024), messages: [{ role: "system", content: task.instructions }, { role: "user", content: input }] })
 			: endpoint.api === "anthropic"
-				? await post("https://api.anthropic.com/v1/messages", { "x-api-key": endpoint.key, "anthropic-version": "2023-06-01" }, { model: endpoint.model, max_tokens: Math.max(task.maxTokens, 1024), system: task.instructions, messages: [{ role: "user", content: input }] })
+				? await post(endpoint.url ?? "https://api.anthropic.com/v1/messages", { "x-api-key": endpoint.key ?? "none", "anthropic-version": "2023-06-01", ...(endpoint.url && endpoint.key ? { authorization: `Bearer ${endpoint.key}` } : {}) }, { model: endpoint.model, max_tokens: Math.max(task.maxTokens, 1024), system: task.instructions, messages: [{ role: "user", content: input }] })
 				: await post(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(endpoint.model)}:generateContent`, { "x-goog-api-key": endpoint.key }, { systemInstruction: { parts: [{ text: task.instructions }] }, contents: [{ role: "user", parts: [{ text: input }] }], generationConfig: { maxOutputTokens: Math.max(task.maxTokens, 1024) } });
 	if (!response.ok) throw new Error(`The utility model answered ${response.status}: ${(await response.text().catch(() => "")).slice(0, 300)}`);
 	const body = (await response.json()) as any;

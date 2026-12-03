@@ -112,12 +112,14 @@ fi
 backups="$(env_get PIM_BACKUP_DIR)"; backups="${backups:-$PWD/backups}"
 echo "Backing up to $backups" >&2
 if ! ../../scripts/backup/compose-backup.sh "$backups" >&2; then echo "backup failed; nothing was changed" >&2; say failed; exit 1; fi
-# Update backups older than PIM_BACKUP_KEEP_DAYS (14 by default; 0 keeps them all) go once a new one has been taken. Only directories named
-# like a backup's stamp are touched, and the newest one is always kept.
-keep="$(env_get PIM_BACKUP_KEEP_DAYS)"; keep="${keep:-14}"
+# Only the newest PIM_BACKUP_KEEP update backups (2 by default; 0 keeps them all) stay once a new one has been taken. Only directories named
+# like a backup's stamp are touched, and the one just taken is the newest, so it is always kept.
+keep="${PIM_BACKUP_KEEP:-$(env_get PIM_BACKUP_KEEP)}"; keep="${keep:-2}"
 if [ "$keep" -gt 0 ] 2>/dev/null; then
-	newest="$(ls -1d "$backups"/[0-9]*T[0-9]*Z 2>/dev/null | sort | tail -1)"
-	find "$backups" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*T[0-9]*Z' -mtime +"$keep" ! -path "$newest" -print -exec rm -rf {} + >&2
+	ls -1d "$backups"/[0-9]*T[0-9]*Z 2>/dev/null | sort -r | tail -n +"$((keep + 1))" | while IFS= read -r old; do
+		echo "Removing old backup $old" >&2
+		rm -rf "$old"
+	done
 fi
 
 previous="$(env_get PIM_IMAGE_PREVIOUS)"

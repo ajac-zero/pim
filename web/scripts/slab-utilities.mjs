@@ -88,7 +88,7 @@ export const utilities = {
   Play: body("M7 3.5q-1-.5-1 1v13q0 1.5 1 .8l13-7q1-.6 0-1.2Z"),
   Plug: body(plug, "M8.5 3v5m7-5v5M12 18v3"),
   Mic: body(box(9, 2.5, 6, 12, 3), "M5.5 10v1a6.5 6.5 0 0 0 13 0v-1M12 17.5V21m-3 0h6"),
-  Paperclip: line("m8 11 6-6a3.5 3.5 0 0 1 5 5l-8 8a5 5 0 0 1-7-7l8-8m3 5-7 7"),
+  Paperclip: line("M19.99 11.23L12.0 19.22a5.17 5.17 0 0 1-7.33-7.33L12.66 3.9a3.48 3.48 0 0 1 4.89 4.89L9.56 16.78a1.79 1.79 0 0 1-2.54-2.54l7.43-7.43"),
   Plus: line("M12 4v14M5 11h14"),
   Minus: line("M5 11h14"),
   Menu: line("M4 5h16M4 11h16M4 17h16"),

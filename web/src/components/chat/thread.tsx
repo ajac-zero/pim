@@ -725,6 +725,7 @@ export const Thread = memo(function Thread({
                   key={entry.key}
                   item={item as MessageItem}
                   at={entry.at}
+                  via={entry.via}
                   onEdit={
                     forkable && !liveKeys.has(entry.key) ? edit : undefined
                   }

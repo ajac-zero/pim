@@ -293,6 +293,39 @@ real("an agent on a paired computer", () => {
 		expect(Buffer.from(await shown.arrayBuffer()).equals(PNG)).toBe(true);
 	}, 120_000);
 
+	it("lets an app beside the chat send to it as the person, only once allowed, and the agent answers as to any message", async () => {
+		await (await ask("make an app that sends to the chat", toolUse(fauxToolCall("shell", { command: `mkdir -p chat-app; printf '<html><body>Sketch</body></html>' >chat-app/index.html; printf '{"title":"Sketchpad","capabilities":["chat:compose","chat:send"]}' >chat-app/pim-app.json; pim app open chat-app` }))))();
+		const opened = JSON.parse((await results("shell")).at(-1)!).result;
+		expect(opened).toMatchObject({ title: "Sketchpad", documentRoot: null, requested: ["chat:compose", "chat:send"], grants: [] });
+		const { identity } = (await web.call("GET", `/api/computer-apps/${opened.id}`)).json;
+		const chat = (op: string, body: object) => web.call("POST", `/api/computer-apps/${opened.id}/chat/${op}`, { identity, ...body });
+		const args = { text: "Make the sky darker", attachments: [{ name: "sky.png", mime: "image/png", data: PNG.toString("base64") }, { name: "pick.json", mime: "application/json", data: '{"x": "```"}' }] };
+		// Not allowed yet: nothing is checked, nothing is sent.
+		expect((await chat("compose", { args })).json).toMatchObject({ error: "not_granted" });
+		const userTurns = async () => (JSON.parse(await transcript()) as { model?: { role: string; content: { type: string; text?: string }[] | string }[] }[]).flatMap((e) => e.model ?? []).filter((m) => m.role === "user");
+		const before = (await userTurns()).length;
+		expect((await chat("send", { args, session: chatId })).status).toBe(403);
+		// The person allows what it asks, with no document folder, as the code they reviewed.
+		expect((await web.call("POST", `/api/computer-apps/${opened.id}/grants`, { capabilities: opened.requested, reviewed: { identity, documentRoot: null } })).status).toBe(200);
+		const draft = await chat("compose", { args });
+		expect(draft.status).toBe(200);
+		expect(draft.json).toMatchObject({ title: "Sketchpad", text: "Make the sky darker", attachments: [{ name: "sky.png", mime: "image/png" }, { name: "pick.json", mime: "application/json", data: Buffer.from('{"x": "```"}').toString("base64") }] });
+		// A draft is not a message: the chat has nothing new yet. A send needs a chat, which is the person's own.
+		expect((await chat("send", { args })).json).toMatchObject({ error: "no_chat" });
+		expect((await chat("send", { args, session: "7f1e1c1e-3b1f-4b8e-9c1d-2a4f5e6d7c8b" })).status).toBe(404);
+		expect(await userTurns()).toHaveLength(before);
+		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		const sent = await chat("send", { args, session: chatId });
+		expect(sent.status).toBe(202);
+		expect(sent.json).toEqual({ delivered: "sent" });
+		await waitFor("the app's message to be answered", async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+		// The person's own turn, named for the app; its text attachment is a fenced block that the text inside cannot end, and its image goes as a picture.
+		const turn = (await userTurns()).at(-1)!.content as { type: string; text?: string }[];
+		const text = turn.map((part) => part.text ?? "").filter((part) => !part.startsWith("[Files you changed")).join("");
+		expect(text).toBe("[Via app: Sketchpad]\nMake the sky darker\n\nAttached image: sky.png\n\nAttached file pick.json (application/json):\n````\n{\"x\": \"```\"}\n````");
+		expect(turn.filter((part) => part.type === "image")).toHaveLength(1);
+	}, 180_000);
+
 	it("goes unavailable when the computer leaves", async () => {
 		daemon?.kill("SIGKILL");
 		await connected(false);

@@ -110,6 +110,17 @@ export const CODING_EVENT = /^\[Coding thread /;
 /** How a message starts that another agent in a group chat said, with its name (see ./rooms.ts). */
 export const ROOM_POST = /^\[From ([^\]\n]+)\]\n?/;
 
+/**
+ * How a message starts that a computer app sent in the person's name (`pim.chat.compose({ send: true })`, see ../app/computer-apps.ts), with the app's title. It is the person's own
+ * turn, so the agent answers it as any message, and the web app shows the label in its place and the rest as the message. The title is cleaned of what would end the label.
+ */
+export const APP_POST = /^\[Via app: ([^\]\n]+)\]\n?/;
+
+/** The line that starts a message sent from the app titled `title`. */
+export function viaApp(title: string): string {
+	return `[Via app: ${title.replace(/[\p{Cc}[\]]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "App"}]\n`;
+}
+
 /** How the text part starts that Pim puts before the person's message when files the agent saw changed since its last turn (see ./file-changes.ts); the person's own message follows it, and the app shows only that. */
 export const FILE_CHANGES = "[Files you changed since your last turn]";
 

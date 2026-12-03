@@ -51,6 +51,11 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "~/components/ui/tooltip";
+import {
+  type AppDraft,
+  ComposeError,
+  chatComposers,
+} from "~/lib/chat-composers";
 import { baseName } from "~/lib/files";
 import {
   type Agent,
@@ -461,6 +466,71 @@ function ComposerInner({
   const voice = useVoiceInput(text, controller.textInput.setInput);
   const hasText = text.trim().length > 0;
   const hasContent = hasText || files.length > 0;
+  // What a computer app added to the draft, which the person reviews before sending: named above it until it is sent or cleared.
+  const [fromApps, setFromApps] = useState<string[]>([]);
+  useEffect(() => {
+    if (!hasContent) setFromApps([]);
+  }, [hasContent]);
+  // An app's attachments are held as the person's own would be: with the same limits and types, and no more than the chat can take.
+  const addDraft = ({ from, text: added, attachments }: AppDraft) => {
+    if (disabled)
+      throw new ComposeError(
+        "unavailable",
+        "The chat isn't ready for a message",
+      );
+    const incoming = attachments.map(
+      (a) =>
+        new File(
+          [Uint8Array.from(atob(a.data), (c) => c.charCodeAt(0))],
+          a.name,
+          {
+            type: a.mime,
+          },
+        ),
+    );
+    if (incoming.length > 0) {
+      const room = hideAttach
+        ? 0
+        : saves
+          ? MAX_UPLOADS
+          : seesImages
+            ? MAX_IMAGES
+            : 0;
+      if (!saves && incoming.some((file) => !IMAGE_TYPES.includes(file.type)))
+        throw new ComposeError("refused", t("imagesOnly"));
+      if (room === 0)
+        throw new ComposeError(
+          "refused",
+          t("modelCantSeeImages", { model: model?.name ?? "" }),
+        );
+      if (files.length + incoming.length > room)
+        throw new ComposeError(
+          "refused",
+          t(saves ? "tooManyFiles" : "tooManyImages", { count: room }),
+        );
+      controller.attachments.add(incoming, from);
+    }
+    const addition = added.trim();
+    if (addition)
+      controller.textInput.setInput((now) =>
+        now.trim() ? `${now.trimEnd()}\n\n${addition}` : addition,
+      );
+    setFromApps((now) => (now.includes(from) ? now : [...now, from]));
+    const input = textareaRef.current;
+    input?.focus();
+    queueMicrotask(() =>
+      input?.setSelectionRange(input.value.length, input.value.length),
+    );
+  };
+  const addDraftRef = useRef(addDraft);
+  addDraftRef.current = addDraft;
+  useEffect(
+    () =>
+      session
+        ? chatComposers.register(session, (draft) => addDraftRef.current(draft))
+        : undefined,
+    [session],
+  );
   // The utility model rewrites the draft in place.
   const improve = useMutation({
     mutationFn: (draft: string) => pim.improvePrompt(draft),
@@ -476,6 +546,11 @@ function ComposerInner({
 
   const cantSeeImages = () =>
     toast.info(t("modelCantSeeImages", { model: model?.name ?? "" }));
+
+  const attachmentTitle = (file: PromptInputAttachment) =>
+    file.from
+      ? `${file.filename} (${t("addedFromApp", { app: file.from })})`
+      : file.filename;
 
   const send = (content: UserContent) => {
     // Dismiss the phone's keyboard, including when sending opens a new chat.
@@ -721,13 +796,22 @@ function ComposerInner({
             </span>
           </div>
         )}
+        {fromApps.length > 0 && (
+          <p className="px-4 pt-3 text-muted-foreground text-xs">
+            {t("addedFromApp", { app: fromApps.join(", ") })}
+          </p>
+        )}
         {/* An image is a small preview of itself; any other file is a chip,
             as the app above is, with its kind and its name. */}
         {files.length > 0 && (
           <ul className="flex flex-wrap items-center gap-2 px-4 pt-3">
             {files.map((file) =>
               IMAGE_TYPES.includes(file.mediaType) ? (
-                <li key={file.id} title={file.filename} className="relative">
+                <li
+                  key={file.id}
+                  title={attachmentTitle(file)}
+                  className="relative"
+                >
                   <img
                     src={file.url}
                     alt={file.filename}
@@ -760,7 +844,7 @@ function ComposerInner({
               ) : (
                 <li
                   key={file.id}
-                  title={file.filename}
+                  title={attachmentTitle(file)}
                   className="inline-flex max-w-60 items-center gap-1.5 rounded-full bg-muted py-1 pr-1 pl-3 text-sm"
                 >
                   <FileKindIcon name={file.filename} type={file.mediaType} />

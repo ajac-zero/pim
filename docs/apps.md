@@ -6,7 +6,7 @@ A static computer app is an ordinary folder of HTML, JavaScript, CSS and assets 
 
 Opening is also showing. When `pim app open` or `pim open --with` succeeds in an agent's shell, the web app opens the app in the canvas beside that agent's chat (over it on phones), on the document when one was named, with the same `pimos_open` notice `pim open` uses in a PimOS terminal (`{ kind: "computer-app", appId, document? }`, see [PimOS hooks](pimos-hooks.md)). `pim app list` and `pim app inspect` show nothing. A link in an agent's message to `/computer-apps/<id>` (or `/computer-apps/<id>?document=<path>`, the link `pim` returns) opens the same canvas tab, like a link to an app (`/artifacts/<id>`). Each app and document pair is a tab of its own beside the chat's other files and apps, so unsaved state in one stays when another is opened, and the canvas's address names it (`/chat/<id>?app=/computer-apps/<id>?document=<path>`, URL-encoded) and can be linked. Outside a chat, and from the sidebar's installed-app links, the link goes to the page of its own, `/computer-apps/<id>`, as before. The person's review of the access an app asks for (Allow …) is shown in the canvas under the tabs and works as on the page.
 
-The default entry is `index.html`. An optional `pim-app.json` supplies `id`, `title`, `entry`, and `capabilities` (`files:read`, `files:write`). Assets and documents must live in separate, non-overlapping folders. The person grants requested document access in the app window; a change to any app file invalidates that grant and requires review again. The sandbox has no direct network or privileged fetch access. Assets come only from the paired computer, with relative module and asset URLs; individual transported files are limited to 512 KiB. Scoped file access requires Linux with accessible `/proc/self/fd`; other runtimes return an explicit unsupported error. Directory descriptors and no-follow traversal keep ancestor symlink replacement from redirecting an operation.
+The default entry is `index.html`. An optional `pim-app.json` supplies `id`, `title`, `entry`, and `capabilities` (`files:read`, `files:write`, `chat:compose`, `chat:send`). Assets and documents must live in separate, non-overlapping folders. The person reviews what the app asks for in the app window, where each capability is listed in plain words with one Allow button, and the row stays until the code the app has now is allowed; a change to any app file invalidates the grant and requires review again. The chat capabilities need no document folder (the file ones mean nothing without one, and are not offered). The sandbox has no direct network or privileged fetch access. Assets come only from the paired computer, with relative module and asset URLs; individual transported files are limited to 512 KiB. Scoped file access requires Linux with accessible `/proc/self/fd`; other runtimes return an explicit unsupported error. Directory descriptors and no-follow traversal keep ancestor symlink replacement from redirecting an operation.
 
 Apps use `window.pim.files.list`, `read`, `write`, and `watch`. Reads return a revision; writes require that revision or `absent`, and reject stale writes with `conflict`. The computer serializes participating writes. Arbitrary shell programs bypass this coordination; agents should use `pim files read PATH` and `pim files write PATH --expected REVISION --text TEXT` when editing shared documents. Watches poll and resume after a connection returns.
 
@@ -15,6 +15,35 @@ The standalone Notes app lives in `apps/notes-v2`. Run `pnpm install --frozen-lo
 Notes reads `root` and `path` from the entry page's query at startup; `path` may be a relative Markdown path or an absolute path within `root`. The host injects `window.pim.files` before its module starts. The sandbox permits scripts while retaining an opaque origin and blocking network access. Notes uses an in-app dialog for unsaved-draft navigation warnings because native dialogs are blocked in an opaque frame. Unsaved drafts remain in memory only and are lost if the tab is closed or reloaded; a native unload warning is not guaranteed in this sandbox.
 
 With the repository and standalone app dependencies installed and Notes built, run `pnpm exec vitest run --config apps/notes-v2/vitest.platform.config.ts` from the repository root for the cross-component functional test. It connects the real Notes store, injected bridge and computer filesystem handler through an in-process parent adapter, and verifies save, external edits, conflict protection, reconnect and cleanup. Browser sandbox enforcement is covered separately by host boundary tests; this test does not substitute for visual browser verification. CI runs the standalone tests, lint, build and this integration test in its Node job.
+
+### Sending to the chat
+
+An app open in the canvas beside a chat (`/chat/<id>?app=…`) can hand content to that chat, such as a drawing the person selected or coordinates picked in a model, with `window.pim.chat.compose({ text?, attachments?, send? })`. It returns `{ delivered: "draft" | "sent" }`, or rejects with an error whose `code` is one of:
+
+| Code | Meaning |
+| --- | --- |
+| `no_chat` | The app is on a page of its own (`/computer-apps/<id>`), not beside a chat. Pim does not start a chat for it. |
+| `not_granted` | The person has not allowed `chat:compose` (or `chat:send` for `send: true`) for this code, or the app's files changed since they did. |
+| `too_large` | More than 4 attachments, one over 512 KiB, or text and attachments over 1 MiB together (the text itself is at most 100,000 characters). |
+| `rate_limited` | More than 30 drafts, or 5 sends, a minute from this app. |
+| `invalid` | A field is missing or malformed, a file name has a path or control characters, the type is not allowed, or the bytes of an image are not that image. |
+| `unavailable`, `refused` | The chat's message box isn't open yet, or cannot hold the attachment as the person's own would be (below). |
+
+- **A draft** (the default) adds the text after what is in the chat's message box and the attachments to its attachments, which the person can remove like any they attached, and focuses the box. The chat's own limits and types apply (with a paired computer, any file up to 10; without one, only images, to a model that sees them), and a refusal adds nothing. The added text is named above the box ("Added from Sketchpad"), and each attachment's hover text says where it came from. The person reviews and sends it as their own message; nothing about it is marked afterwards. It needs `chat:compose`.
+- **A send** (`send: true`) needs `chat:send`, which is separate: `chat:compose` does not allow it, nor does `chat:send` allow a draft. The server places it in the chat as the person's own message, which the agent answers as any other, and so it works in any number of chats at once. No trigger or watcher is involved. The message starts with `[Via app: <title>]`, which the transcript shows as a "via <title>" label above the message in place of that line, so the person can tell it from what they typed. A text or JSON attachment follows as a fenced block naming the file; an image goes as a picture, as the person's own would to a model that sees them. The chat takes it as it takes any message (queued while the agent is at work).
+- **An attachment** is `{ name, mime, data }`: an image (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) with `data` as base64, or text or JSON (`text/*`, `application/json`) with `data` as the text itself.
+- **The chat is the canvas's.** The web app, not the frame, says which chat: the one the app is open beside. The permission is the app's, but it is used only there. Pim checks that the chat is the person's own, and cannot tell that the app is shown beside it; the web app is what limits it. Both calls are the web app's requests as the signed-in person: a token or an agent cannot use the route.
+- **Limits are checked again by Pim.** The web app limits the frame's calls (30 drafts and 5 sends a minute, 2 at once), and Pim checks the grant, the code the frame runs, the rate (per app, per Pim process), the sizes, the types and each image's bytes itself, whatever the frame sent.
+
+```js
+// An app that lets the person select a region and ask about it.
+await window.pim.chat.compose({
+  text: "Make the sky in this region darker.",
+  attachments: [{ name: "selection.png", mime: "image/png", data: canvas.toDataURL("image/png").split(",")[1] }],
+});
+```
+
+The app's `pim-app.json` asks for it with `"capabilities": ["chat:compose"]`. The built-in `computer-apps` skill tells agents how to build this.
 
 ### Moving an existing note
 

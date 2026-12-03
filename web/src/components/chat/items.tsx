@@ -21,6 +21,7 @@ import { ReplyImages } from "~/components/chat/reply-blocks";
 import { FileLink } from "~/components/file-link";
 import { type TranslationKey, useI18n } from "~/components/i18n";
 import {
+  AppWindow,
   Bell,
   Blocks,
   Brain,
@@ -273,10 +274,13 @@ export const UserMessage = memo(function UserMessage({
   onRetry,
   busy,
   status,
+  via,
 }: {
   item: MessageItem;
   /** When it was sent, in ms; without it no time shows. */
   at?: number;
+  /** The computer app that sent it for the person, named so it isn't taken for what they typed. */
+  via?: string;
   /** Sends the message again changed, in a fork of the chat up to it (by the message's id); without it, it can't be edited. */
   onEdit?: (id: string, content: UserContent) => Promise<void>;
   /**
@@ -336,6 +340,12 @@ export const UserMessage = memo(function UserMessage({
             />
           ))}
         </div>
+      )}
+      {via && (
+        <span className="inline-flex max-w-[88%] items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[13px] text-muted-foreground">
+          <AppWindow className="size-3.5 shrink-0" />
+          <span className="truncate">{t("sentViaApp", { app: via })}</span>
+        </span>
       )}
       {editing && onEdit && id ? (
         <MessageEditor

@@ -10,6 +10,7 @@ import type {
 } from "@earendil-works/pi-durable";
 import { redactSecrets } from "@pim/shared/redact";
 import {
+  APP_POST,
   compactionText,
   fromPerson,
   INTRODUCTION,
@@ -119,6 +120,8 @@ export type ThreadEntry =
       at: number;
       /** For a `send_to_user` call: who is behind what it sent, as the server kept it with the message; absent when none was kept. */
       provenance?: Provenance;
+      /** For the person's message that a computer app sent for them: the app's title. */
+      via?: string;
     }
   /** `at` is when Pim gave it, except for a reset. */
   | { key: string; kind: "notice"; notice: PimNotice; at?: number }
@@ -402,6 +405,21 @@ function queueOf(items: readonly InboxItem[]): QueuedMessage[] {
   });
 }
 
+/** `content` without `prefix`, which its text starts with. */
+function withoutPrefix(
+  content: UserMessage["content"],
+  prefix: string,
+): UserMessage["content"] {
+  if (typeof content === "string") return content.slice(prefix.length);
+  let left = prefix.length;
+  return content.map((part) => {
+    if (part.type !== "text" || left === 0) return part;
+    const cut = Math.min(left, part.text.length);
+    left -= cut;
+    return { ...part, text: part.text.slice(cut) };
+  });
+}
+
 /** What the person sent, as an item: its text, then its images. */
 export function userItem(
   content: UserMessage["content"],
@@ -501,13 +519,16 @@ export function projectMessage(message: Message, key: string): ThreadEntry[] {
             ...provenanceOf(message),
           },
         ];
+      // A message a computer app sent for the person is theirs, shown with the app's name in place of the line that says it.
+      const app = APP_POST.exec(text);
       return [
         {
           key,
           kind: "item",
           source: "user",
-          item: userItem(content, key),
+          item: userItem(app ? withoutPrefix(content, app[0]) : content, key),
           at: message.timestamp,
+          ...(app && { via: app[1] as string }),
         },
       ];
     }

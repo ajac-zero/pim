@@ -1445,6 +1445,52 @@ describe("files that changed since the agent's last turn", () => {
   });
 });
 
+describe("a message a computer app sent for the person", () => {
+  const project = (content: unknown) =>
+    projectMessage({ role: "user", content, timestamp: 1 } as never, "m1");
+
+  it("is the person's own message, named for the app in place of the line that says so", () => {
+    for (const content of [
+      "[Via app: Sketchpad]\nMake the sky darker",
+      [
+        { type: "text", text: "[Via app: Sketchpad]\nMake the sky darker" },
+        { type: "image", data: "AAAA", mimeType: "image/png" },
+      ],
+    ]) {
+      const [entry, ...rest] = project(content);
+      expect(rest).toEqual([]);
+      expect(entry).toMatchObject({
+        kind: "item",
+        source: "user",
+        via: "Sketchpad",
+        item: {
+          content: [
+            { type: "input_text", text: "Make the sky darker" },
+            ...(typeof content === "string"
+              ? []
+              : [
+                  {
+                    type: "input_image",
+                    image_url: "data:image/png;base64,AAAA",
+                  },
+                ]),
+          ],
+        },
+      });
+    }
+  });
+
+  it("is not claimed by text that only looks like it, or is not at the start", () => {
+    for (const text of [
+      "x [Via app: Sketchpad]\nhi",
+      "[Via app: ]\nhi",
+      "[Via app: a\nb]\nhi",
+    ]) {
+      expect(project(text)[0]).not.toHaveProperty("via");
+    }
+  });
+});
+
 describe("a model that was asked again or replaced", () => {
   const retry = { kind: "retry", model: "gemini-4-neon" };
   const fallback = {

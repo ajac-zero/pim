@@ -226,18 +226,6 @@ export function modelRoutes(env: Env): Route[] {
 			if (!changed) throw new NotFoundError("No such chat");
 			return ok({ level });
 		}),
-		// The model of an agent besides the host in a group chat, for this chat alone: that agent's seat is a chat of its own, so it is the seat's model; null follows the agent's again.
-		route("PUT", "/api/sessions/:id/room/members/:agent/model", async ({ app, principal, params, json }) => {
-			const p = await principal();
-			await app.identity.authz.enforce(p, "api:write");
-			const body = await json();
-			const now = await settings(app, p);
-			const found = body.provider === null || body.provider === undefined ? null : now.choices.find((c) => c.provider === body.provider && c.id === body.id);
-			if (found === undefined) throw new PimError(400, "bad_request", "That model is not one of the choices");
-			const changed = await app.db.owner(p.ownerId, async (tx: any) => (await tx.query("UPDATE pim_app.conversations SET model = $3 WHERE deleted_at IS NULL AND public_chat_id = (SELECT seat_chat_id FROM pim_app.room_members WHERE public_chat_id::text = $1 AND member = $2)", [params[0]!, params[1]!, found && JSON.stringify({ provider: found.provider, id: found.id })])).rowCount);
-			if (!changed) throw new NotFoundError("That agent is not in this chat");
-			return ok({ model: found ?? now.model });
-		}),
 		// The saved fallbacks are bare `{ provider, id }` (the cutover carries them so); the web app lists them by name.
 		route("GET", "/api/model/fallbacks", async ({ app, principal }) => {
 			const p = await principal();

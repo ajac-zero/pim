@@ -325,7 +325,7 @@ It keeps one record per operation (`pim_trigger_host_operations`, `HOST_TABLES`)
 
 | Method | In Pim |
 | --- | --- |
-| `preflight` | The space is erased: refused. Suspended: refused, to try again. The agent was deleted: refused. An existing chat, and the last chat it was carried on in if it was, must be one of the space's own chats, there and not deleted (not a group chat's seat, an old task's conversation or a visit), and with the trigger's agent as Pim says (`ofSession`): refused otherwise, never another chat or agent |
+| `preflight` | The space is erased: refused. Suspended: refused, to try again. The agent was deleted: refused. An existing chat, and the last chat it was carried on in if it was, must be one of the space's own chats, there and not deleted (not an old task's conversation or a visit), and with the trigger's agent as Pim says (`ofSession`): refused otherwise, never another chat or agent |
 | `findChat`, `createChat` | Above. The person's limit on chats refuses a new one (`denied`) |
 | `lookupSubmission`, `submit` | Above. An existing chat carried on in a new one is submitted to in the chat it carries on in (below). The run limit is `budget_blocked`, with nothing reserved or recorded; a suspended space is `suspended`; a deleted chat or agent is `failed`; a failure after the key was recorded is `uncertain` |
 | `lookupRun` | pi's record of the key: `queued`; `placed` is `running`, or `waiting_approval` while an approval filed in the chat since the key was recorded waits for its decision; `done` is `completed`; `unanswered` is `cancelled` when aborted, `failed` otherwise; no record, or another receipt, is `unknown` |
@@ -467,7 +467,7 @@ A pause, an edit of the source or condition, or a deletion all start a new gener
 | A guest | Nothing: `/triggers` and `/trigger-runs` aren't in their routes (`GUEST_ROUTES`, `403`), and their space has neither routes nor tools | — |
 | No caller | Nothing: the Worker answers `401` before the space is asked | — |
 
-A trigger the caller may not see is `not_found`, exactly as one that doesn't exist. A tool acts as the agent of the chat it is called in (`#roleOf`); a task's conversation, a review and a visit don't select the tools. An existing chat a trigger delivers to must be one the host's preflight would take (open, the owning agent's, not a group chat's seat or a visit). A trigger the person made over HTTP has `originChatId` `api` (`origin: {"type":"api"}`), or the existing chat it delivers to.
+A trigger the caller may not see is `not_found`, exactly as one that doesn't exist. A tool acts as the agent of the chat it is called in (`#roleOf`); a task's conversation, a review and a visit don't select the tools. An existing chat a trigger delivers to must be one the host's preflight would take (open, the owning agent's, not a visit). A trigger the person made over HTTP has `originChatId` `api` (`origin: {"type":"api"}`), or the existing chat it delivers to.
 
 ### Routes
 

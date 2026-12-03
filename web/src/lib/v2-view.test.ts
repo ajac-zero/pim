@@ -515,19 +515,6 @@ describe("the provenance a message carries", () => {
     const live = applyMessage(streamOf([user(1, "Hi")]), send(-1, kept, true));
     expect(provenances(live.view.live)).toEqual([kept]);
   });
-
-  it("reaches a post another agent made in a group chat, carried beside its text", () => {
-    const post: V2Message = {
-      ...user(5, "[From Ada]\nOver to you"),
-      provenance: kept,
-    };
-    const [entry] = streamOf([post]).view.entries;
-    expect(entry).toMatchObject({
-      kind: "post",
-      from: "Ada",
-      provenance: kept,
-    });
-  });
 });
 
 describe("a model that was asked again or replaced", () => {

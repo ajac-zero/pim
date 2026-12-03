@@ -201,29 +201,36 @@ export function AppSidebar({
 }) {
   const { t } = useI18n();
   const { awaitingApproval } = useNavigationState();
+  const filter = useChatsFilter();
 
   return (
     <TooltipProvider delayDuration={0}>
       <div className="flex h-full w-full flex-col overflow-hidden bg-sidebar text-sidebar-foreground">
         <div className="flex h-14 shrink-0 items-center justify-between pr-3 pl-5">
           <SidebarLogo />
-          {onToggleCollapse && (
-            <SidebarButton
-              label={
-                <>
-                  {t("toggleSidebar")}
-                  <Shortcut keys="B" />
-                </>
-              }
-              ariaLabel={t("toggleSidebar")}
-              onClick={onToggleCollapse}
-              className="size-8"
-            >
-              <PanelLeft className="size-4.5" />
-            </SidebarButton>
-          )}
+          <div className="flex items-center gap-0.5">
+            <ChatsFilterButtons
+              state={filter}
+              awaitingApproval={awaitingApproval}
+            />
+            {onToggleCollapse && (
+              <SidebarButton
+                label={
+                  <>
+                    {t("toggleSidebar")}
+                    <Shortcut keys="B" />
+                  </>
+                }
+                ariaLabel={t("toggleSidebar")}
+                onClick={onToggleCollapse}
+                className="size-8"
+              >
+                <PanelLeft className="size-4.5" />
+              </SidebarButton>
+            )}
+          </div>
         </div>
-        <ChatsPanel awaitingApproval={awaitingApproval} />
+        <ChatsPanel awaitingApproval={awaitingApproval} filter={filter} />
         <SidebarFooter />
       </div>
     </TooltipProvider>
@@ -361,6 +368,77 @@ function SidebarButton({
   );
 }
 
+/** What Search has typed, and whether its field is open. */
+function useChatsFilter() {
+  const [searching, setSearching] = useState(false);
+  const [search, setSearch] = useState("");
+  return {
+    searching,
+    search,
+    setSearch,
+    toggleSearch: () => {
+      setSearching(!searching);
+      if (searching) setSearch("");
+    },
+    closeSearch: () => {
+      setSearching(false);
+      setSearch("");
+    },
+  };
+}
+type ChatsFilter = ReturnType<typeof useChatsFilter>;
+
+/** Search and Notifications, which narrow the chats list. */
+function ChatsFilterButtons({
+  state,
+  awaitingApproval,
+}: {
+  state: ChatsFilter;
+  awaitingApproval: ReadonlySet<string>;
+}) {
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  const { panel } = useSearch({ strict: false });
+  const needsYou = panel === "notifications";
+  const waiting = useAttentionCount(awaitingApproval);
+  return (
+    <>
+      <SidebarButton
+        label={t("searchChats")}
+        ariaLabel={t("searchChats")}
+        pressed={state.searching}
+        onClick={state.toggleSearch}
+        className="size-7"
+      >
+        <Search className="size-4" />
+      </SidebarButton>
+      <SidebarButton
+        label={t("notifications")}
+        ariaLabel={
+          waiting > 0
+            ? `${t("notifications")} (${waiting})`
+            : t("notifications")
+        }
+        pressed={needsYou}
+        dot={waiting > 0}
+        onClick={() =>
+          navigate({
+            to: ".",
+            search: (prev) => ({
+              ...prev,
+              panel: needsYou ? undefined : "notifications",
+            }),
+            replace: true,
+          })
+        }
+        className="size-7"
+      >
+        <Bell className="size-4" />
+      </SidebarButton>
+    </>
+  );
+}
+
 /**
  * Your chats, most recently active first, under dividers by age, below your
  * folders, which keep to a section of their own. Beside the title are
@@ -371,21 +449,24 @@ function SidebarButton({
 export function ChatsPanel({
   awaitingApproval,
   onNavigate,
+  filter,
 }: {
   awaitingApproval: ReadonlySet<string>;
   onNavigate?: () => void;
+  /** The filter's state when its buttons are elsewhere, as in the sidebar's top row. */
+  filter?: ChatsFilter;
 }) {
   const { t } = useI18n();
-  const navigate = useNavigate();
   const { panel } = useSearch({ strict: false });
   const needsYou = panel === "notifications";
-  const [searching, setSearching] = useState(false);
-  const [search, setSearch] = useState("");
+  const own = useChatsFilter();
+  const external = !!filter;
+  const state = filter ?? own;
+  const { searching, search, setSearch, closeSearch } = state;
   const { data: sessions } = useQuery(sessionsQuery());
   const params = useParams({ strict: false }) as { sessionId?: string };
   const activeId = params.sessionId;
   const newChat = useNewChat(onNavigate);
-  const waiting = useAttentionCount(awaitingApproval);
   const current = useMemo(
     () => flatChats(sessions ?? [], search, t("newChat")),
     [sessions, search, t],
@@ -408,10 +489,6 @@ export function ChatsPanel({
     (session) =>
       !session.projectId && !session.archived && !inactive.includes(session),
   );
-  const closeSearch = () => {
-    setSearching(false);
-    setSearch("");
-  };
   const flatRow = (session: Session) => (
     <ChatTree
       key={session.id}
@@ -437,38 +514,12 @@ export function ChatsPanel({
           {t("chats")}
         </h2>
         <div className="flex items-center gap-0.5">
-          <SidebarButton
-            label={t("searchChats")}
-            ariaLabel={t("searchChats")}
-            pressed={searching}
-            onClick={() => (searching ? closeSearch() : setSearching(true))}
-            className="size-7"
-          >
-            <Search className="size-4" />
-          </SidebarButton>
-          <SidebarButton
-            label={t("notifications")}
-            ariaLabel={
-              waiting > 0
-                ? `${t("notifications")} (${waiting})`
-                : t("notifications")
-            }
-            pressed={needsYou}
-            dot={waiting > 0}
-            onClick={() =>
-              navigate({
-                to: ".",
-                search: (prev) => ({
-                  ...prev,
-                  panel: needsYou ? undefined : "notifications",
-                }),
-                replace: true,
-              })
-            }
-            className="size-7"
-          >
-            <Bell className="size-4" />
-          </SidebarButton>
+          {!external && (
+            <ChatsFilterButtons
+              state={state}
+              awaitingApproval={awaitingApproval}
+            />
+          )}
           <SidebarButton
             label={
               <>
@@ -933,13 +984,6 @@ function SessionRow({
   const starter =
     session.startedBy &&
     agents?.find((candidate) => candidate.id === session.startedBy?.agent.id);
-  // A group chat shows every agent in it, its host first.
-  const chatAgents = [
-    agent,
-    ...(session.room?.members ?? []).map((member) =>
-      agents?.find((candidate) => candidate.id === member.id),
-    ),
-  ].filter((candidate) => candidate !== undefined);
   const queryClient = useQueryClient();
   const title = sessionTitle(session, t);
   const { data: projects } = useQuery(projectsQuery());
@@ -1104,29 +1148,9 @@ function SessionRow({
             {stateBadge}
           </span>
         ) : (
-          chatAgents.length > 0 && (
+          agent && (
             <span className="relative flex shrink-0 items-center">
-              {chatAgents.slice(0, 4).map((member, index) => (
-                <span
-                  key={member.id}
-                  className={cn(
-                    chatAgents.length > 1 &&
-                      "rounded-md bg-sidebar ring-2 ring-sidebar",
-                    index > 0 && "-ml-1.5",
-                  )}
-                >
-                  <AgentIcon
-                    // The crown stays off group rows, where it would crowd the next tile.
-                    agent={
-                      chatAgents.length > 1
-                        ? { ...member, majordomo: false }
-                        : member
-                    }
-                    tile
-                    className="size-5 rounded-md"
-                  />
-                </span>
-              ))}
+              <AgentIcon agent={agent} tile className="size-5 rounded-md" />
               {starter && (
                 <span
                   className="-right-1 -bottom-1 absolute flex rounded-[4px] bg-sidebar ring-1 ring-sidebar"
@@ -1139,11 +1163,6 @@ function SessionRow({
                     tile
                     className="size-2.5 rounded-[3px]"
                   />
-                </span>
-              )}
-              {chatAgents.length > 4 && (
-                <span className="ml-1 text-muted-foreground text-xs">
-                  +{chatAgents.length - 4}
                 </span>
               )}
               {continuedBadge}

@@ -36,7 +36,7 @@ it("says the model is unknown for a message that recorded none, instead of namin
   expect(screen.getByText("Model unknown")).toBeTruthy();
 });
 
-it("shows no label for a message with no provenance, as what others said in a group chat", () => {
+it("shows no label for a message with no provenance, as in a public link's copy", () => {
   const { container } = show(undefined);
   expect(container.querySelector("[data-model]")).toBeNull();
 });

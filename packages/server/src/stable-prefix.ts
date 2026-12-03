@@ -6,7 +6,7 @@
 // request carries it at the same place, byte for byte, as part of the history the provider has cached. Nothing new is stored: this is applied to each request.
 
 /** The prompt sections whose text changes while a chat runs; every other section is written once and left in the system message. */
-export const VOLATILE_SECTIONS = ["memory", "room"] as const;
+export const VOLATILE_SECTIONS = ["memory"] as const;
 
 const volatile = new Set<string>(VOLATILE_SECTIONS);
 

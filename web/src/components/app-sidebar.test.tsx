@@ -128,7 +128,15 @@ it("has no search field or New chat row, only icons beside a Chats title", async
     within(header)
       .getAllByRole("button")
       .map((button) => button.getAttribute("aria-label")),
-  ).toEqual(["Search chats", "Notifications", "New chat"]);
+  ).toEqual(["New chat"]);
+  // Search and Notifications sit in the top row, before the collapse control.
+  const top = screen.getByRole("button", { name: "Search chats" })
+    .parentElement as HTMLElement;
+  expect(
+    within(top)
+      .getAllByRole("button")
+      .map((button) => button.getAttribute("aria-label")),
+  ).toEqual(["Search chats", "Notifications", "Hide or show the sidebar"]);
   // New chat is an icon: no button shows its name as text.
   expect(screen.queryByText("New chat")).toBeNull();
 });

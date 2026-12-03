@@ -21,8 +21,6 @@ function piMessage(m: V2Message): Message | null {
         (part) => part.type === "text" || part.type === "image",
       ) as never,
       timestamp: m.timestamp,
-      // What another agent's post carries, for the chat to show who is behind it.
-      ...(m.provenance ? { provenance: m.provenance } : {}),
     } as Message;
   }
   if (m.role === "assistant") return assistantOf(m);
@@ -278,10 +276,6 @@ export function sessionOf(row: SidebarRow): Session {
     // A chat an agent started for a task says who started it, so the sidebar lists it under that chat.
     ...(typeof summary.startedBy === "object" && summary.startedBy !== null
       ? { startedBy: summary.startedBy as Session["startedBy"] }
-      : {}),
-    // A group chat's room rides in the row's summary, like its agent.
-    ...(typeof summary.room === "object" && summary.room !== null
-      ? { room: summary.room as Session["room"] }
       : {}),
   };
 }

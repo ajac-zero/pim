@@ -21,7 +21,7 @@ import { OwnerId, type PartitionId, type PublicChatId } from "@pim/contracts/ide
 import type { RuntimeOutboxEvent } from "@pim/contracts/runtime-seam";
 import { Db } from "@pim/runtime/db";
 import { PgPiStorage } from "@pim/runtime/storage";
-import { ROOM_POST, type Provenance } from "@pim/shared/transcript";
+import type { Provenance } from "@pim/shared/transcript";
 import { onlyNative, provenanceOfEntry } from "./send-provenance.ts";
 import { withOwner } from "@pim/live/owner-tx";
 import type { CommitUnit, OutboxSource } from "@pim/live/projections/outbox-source";
@@ -126,18 +126,12 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 		committedAt: committedAt.toISOString(),
 	});
 	const events: RuntimeOutboxEvent[] = [];
-	/** What a committed entry carries beyond itself, worked out where it was written: who is behind each send of an answer, and behind another agent's post in a group chat. */
-	const provenanceOf = async (entry: EntryRecord, conversation: number, partial = false): Promise<{ provenance?: Record<string, Provenance>; post?: Provenance }> => {
+	/** What a committed entry carries beyond itself, worked out where it was written: who is behind each send of an answer. */
+	const provenanceOf = async (entry: EntryRecord, conversation: number, partial = false): Promise<{ provenance?: Record<string, Provenance> }> => {
+		if (!isAssistant(entry)) return {};
 		const read = (sql: string, params: unknown[]) => withOwner(pool, ownerId, (client) => client.query(sql, params));
-		if (isAssistant(entry)) {
-			const provenance = await provenanceOfEntry(read, ownerId, conversation, entry, partial);
-			return Object.keys(provenance).length > 0 ? { provenance } : {};
-		}
-		const message = entry.model?.[0];
-		const text = message?.role === "user" ? (typeof message.content === "string" ? message.content : message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")) : "";
-		if (partial || !ROOM_POST.test(text)) return {};
-		const post = (await read("SELECT pim_app.live_post_provenance($1, $2, $3) AS post", [ownerId, conversation, entry.id])).rows[0]?.post as Provenance | null | undefined;
-		return post ? { post } : {};
+		const provenance = await provenanceOfEntry(read, ownerId, conversation, entry, partial);
+		return Object.keys(provenance).length > 0 ? { provenance } : {};
 	};
 	// A fork starts with what its parent said up to the entry it forked at, which is none of its own entries: the transcript it shows is made of them.
 	if (changes.some((c) => c.type === "conversation")) {

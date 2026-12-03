@@ -14,6 +14,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { AgentIcon } from "~/components/agent-icon";
 import { AppIcon } from "~/components/app-icon";
 import { imageContent } from "~/components/chat/composer";
 import { Markdown } from "~/components/chat/markdown-lazy";
@@ -52,7 +53,6 @@ import {
   Search,
   Shapes,
   ShieldCheck,
-  Users,
   Workflow,
   Wrench,
   X,
@@ -88,6 +88,7 @@ import {
   messageText,
 } from "~/lib/openresponses";
 import {
+  type Agent,
   type Approval,
   type ApprovalStatus,
   FILES_ROOT,
@@ -481,6 +482,18 @@ function ModelBadge({ provenance }: { provenance: Provenance }) {
   );
 }
 
+/** Who wrote a message another agent handed over: its icon and name, above the message. */
+export function Speaker({ name, agent }: { name: string; agent?: Agent }) {
+  return (
+    <div className="mb-1.5 flex min-w-0 items-center gap-2 text-muted-foreground text-[13px]">
+      {agent && (
+        <AgentIcon agent={agent} tile className="size-5 shrink-0 rounded-md" />
+      )}
+      <span className="truncate">{name}</span>
+    </div>
+  );
+}
+
 export const AssistantMessage = memo(function AssistantMessage({
   item,
   at,
@@ -499,13 +512,13 @@ export const AssistantMessage = memo(function AssistantMessage({
   provenance,
 }: {
   item: MessageItem;
-  /** The models behind it, when it is a message the agent sent; none for what others said in a group chat. */
+  /** The models behind it, when it is a message the agent sent; none for a task another agent handed over, or in a public link's copy. */
   provenance?: Provenance;
   /** Opens a new chat with what was said through this message; without it, it can't be forked. */
   onFork?: () => Promise<void>;
   /** Keeps its time and copy button showing, rather than only on hover: for the latest message of a chat. */
   pinned?: boolean;
-  /** Who wrote it, in a group chat. */
+  /** Who wrote it, when another agent handed it over. */
   speaker?: ReactNode;
   /** Set when the message mentions the person: what the chat's button to mentions finds it by. */
   mention?: string;
@@ -633,7 +646,6 @@ const NOTICE_ICONS = {
   schedule: Bell,
   event: Zap,
   task: Workflow,
-  room: Users,
   coding: Code,
   reset: RotateCcw,
   compaction: History,

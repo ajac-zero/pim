@@ -36,22 +36,15 @@ export class Conversations {
 	readonly authz: Authorizer;
 	/** Per-space limits, when the deployment's application has them: a refused chat or run is not made. */
 	quota: Quota | undefined;
-	/**
-	 * Runs inside the transaction that accepts a person's message, for a deployment that gives a chat more than one reader (a group chat's seats, `server/src/rooms.ts`).
-	 * It answers whether the chat's own agent is woken by the message; when not, the message is only written into its conversation.
-	 */
-	onUserMessage: ((tx: Tx, ownerId: string, chatId: string, commandId: string, payload: Record<string, unknown>) => Promise<{ host: boolean }>) | undefined;
-	/** The other chats that work with a chat and stop with it: the seats of a group chat's other agents. Installed by a deployment that has rooms. */
-	seatsOf: ((tx: Tx, chatId: string) => Promise<string[]>) | undefined;
 	constructor(private readonly db: Db) {
 		this.authz = new Authorizer(db);
 	}
 
 	/** A new chat starts a new family (partition) with the next id of the tenant-wide sequence. */
-	async create(p: Principal, input: { projectId?: string; agentId?: string; title?: string; kind?: "normal" | "group" | "task" | "trigger" | "review" | "visit"; roomMode?: string; id?: string }): Promise<string> {
+	async create(p: Principal, input: { projectId?: string; agentId?: string; title?: string; kind?: "normal" | "task" | "trigger" | "review" | "visit"; id?: string }): Promise<string> {
 		await this.authz.enforce(p, "api:write");
 		return this.db.owner(p.ownerId, async (tx) => {
-			if (!input.kind || input.kind === "normal" || input.kind === "group") await this.quota?.admitNew(tx, p.ownerId, "sessions");
+			if (!input.kind || input.kind === "normal") await this.quota?.admitNew(tx, p.ownerId, "sessions");
 			if (input.projectId) {
 				if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.projectId) || !(await tx.query("SELECT id FROM pim_app.projects WHERE id = $1 FOR KEY SHARE", [input.projectId])).rows[0]) throw new NotFoundError("No such folder");
 			}
@@ -93,8 +86,7 @@ export class Conversations {
 				chatId = await fork(tx, p.ownerId, chatId!, uuidFrom(`${p.ownerId}\nfork\n${input.commandId}`), payload.title as string | undefined);
 				result = { forkedChatId: chatId };
 			} else if (input.kind === "abort") {
-				// Stopping a chat stops every agent at work in it, and what they waited on from the person is withdrawn with them: no request is left that nothing can wake.
-				for (const seat of (await this.seatsOf?.(tx, chatId!)) ?? []) await stopChat(tx, p.ownerId, seat, `abort:${input.commandId}:${seat}`.slice(0, 128), "Its chat was stopped.");
+				// What the agent waited on from the person is withdrawn with the run: no request is left that nothing can wake.
 				await denyWaiting(tx, p.ownerId, chatId!, "Its chat was stopped.");
 			} else if (input.kind === "unarchive") {
 				await resume(tx, chatId!);
@@ -118,8 +110,6 @@ export class Conversations {
 			await tx.query("UPDATE pim_app.accepted_commands SET public_chat_id = $2, payload = payload || $3::jsonb WHERE command_id = $1", [input.commandId, chatId, JSON.stringify(result ? { _result: result } : {})]);
 			if (RUNTIME_KINDS.has(input.kind)) {
 				if (!chatId) throw new BadRequestError(`A ${input.kind} command needs a chat`);
-				const heard = input.kind === "user_message" && payload.write !== true && this.onUserMessage ? await this.onUserMessage(tx, p.ownerId, chatId, input.commandId, payload) : { host: true };
-				if (!heard.host) await tx.query("UPDATE pim_app.accepted_commands SET payload = payload || '{\"write\": true}'::jsonb WHERE command_id = $1", [input.commandId]);
 				await tx.query("INSERT INTO pim_app.command_inbox (owner_id, command_id, partition_id) VALUES ($1, $2, (SELECT partition_id FROM pim_app.conversations WHERE public_chat_id = $3))", [p.ownerId, input.commandId, chatId]);
 			}
 			return { commandId: input.commandId, piRequestId, duplicate: false, state: "inbox_accepted", chatId, result };
@@ -173,9 +163,8 @@ export class Conversations {
 			// A chat that has been idle for two weeks is archived by age, as in v1, unless it is at work or has a reply not yet read; its next activity lists it again.
 			const { rows } = await tx.query(
 				`SELECT * FROM (SELECT l.*, row_number() OVER (PARTITION BY (l.project_id IS NULL) ORDER BY l.updated_at DESC) AS recent_rank FROM (
-				   SELECT c.public_chat_id, c.project_id, c.title, c.kind, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.continued_from, c.agent_id, c.room_mode,
+				   SELECT c.public_chat_id, c.project_id, c.title, c.kind, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.continued_from, c.agent_id,
 				          t.task_id, t.status AS task_status, t.started_by,
-				          (SELECT coalesce(jsonb_agg(m.member), '[]') FROM pim_app.room_members m WHERE m.public_chat_id = c.public_chat_id) AS members,
 				          (SELECT count(*)::int FROM pim_app.command_inbox i JOIN pim_app.accepted_commands a ON a.command_id = i.command_id AND a.owner_id = i.owner_id WHERE a.public_chat_id = c.public_chat_id) AS queued
 				   FROM pim_app.conversations c LEFT JOIN pim_app.tasks t ON t.task_chat = c.public_chat_id
 				   WHERE c.deleted_at IS NULL) l
@@ -188,7 +177,6 @@ export class Conversations {
 				unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), archived: r.archived_at !== null || (r.project_id === null && r.queued === 0 && r.updated_at < new Date(Date.now() - ARCHIVE_AFTER_MS) && !(r.response_at !== null && (r.read_at === null || r.read_at < r.response_at))), busy: r.queued > 0,
 				agent: r.agent_id as string | null, continuedFrom: r.continued_from as string | null,
 				startedBy: r.task_id ? { session: r.started_by as string, task: r.task_id as string, state: r.task_status as string } : null,
-				room: r.room_mode || r.kind === "group" ? { mode: (r.room_mode as string | null) ?? "host", members: r.members as string[] } : null,
 			}));
 		});
 	}
@@ -262,25 +250,24 @@ export class Conversations {
 
 	/**
 	 * Deletes a chat and withdraws what hangs on it, so nothing keeps working in a chat the person can no longer see: its turn is aborted and what it waits on from the person is
-	 * denied, in every seat of its room too; the tasks it handed out, and the tasks those handed out, are canceled and their chats stopped; if it is a task's chat, that task is canceled
+	 * denied; the tasks it handed out, and the tasks those handed out, are canceled and their chats stopped; if it is a task's chat, that task is canceled
 	 * and its requester hears so; messages not yet read are dropped; and the scheduled tasks, triggers and watches that deliver to it end with it, while those that start new chats go on.
 	 */
 	async remove(p: Principal, chatId: string): Promise<void> {
 		await this.authz.enforce(p, "api:write");
 		await this.db.owner(p.ownerId, async (tx) => {
 			await requireChat(tx, chatId);
-			const chats = [chatId, ...((await this.seatsOf?.(tx, chatId)) ?? [])];
-			await tx.query("DELETE FROM pim_app.command_inbox i USING pim_app.accepted_commands c WHERE c.owner_id = i.owner_id AND c.command_id = i.command_id AND c.public_chat_id = ANY($1::uuid[]) AND c.state = 'inbox_accepted' AND c.kind <> 'abort'", [chats]);
-			await tx.query("UPDATE pim_app.accepted_commands SET state = 'rejected' WHERE public_chat_id = ANY($1::uuid[]) AND state = 'inbox_accepted' AND kind <> 'abort' AND command_id NOT IN (SELECT command_id FROM pim_app.command_inbox)", [chats]);
+			await tx.query("DELETE FROM pim_app.command_inbox i USING pim_app.accepted_commands c WHERE c.owner_id = i.owner_id AND c.command_id = i.command_id AND c.public_chat_id = $1 AND c.state = 'inbox_accepted' AND c.kind <> 'abort'", [chatId]);
+			await tx.query("UPDATE pim_app.accepted_commands SET state = 'rejected' WHERE public_chat_id = $1 AND state = 'inbox_accepted' AND kind <> 'abort' AND command_id NOT IN (SELECT command_id FROM pim_app.command_inbox)", [chatId]);
 			// A task's chat is canceled before its run is stopped, so that the run ending does not fail the task first: its requester hears it was canceled.
 			const own = (await tx.query("SELECT task_id FROM pim_app.tasks WHERE task_chat = $1 AND status IN ('working', 'auth-required')", [chatId])).rows[0];
 			if (own) await moveTask(tx, p.ownerId, own.task_id, "canceled", "The person deleted its chat.");
 			const handed = await tx.query(
 				`WITH RECURSIVE handed(task_id, task_chat, status) AS (
-				   SELECT task_id, task_chat, status FROM pim_app.tasks WHERE started_by = ANY($1::uuid[])
+				   SELECT task_id, task_chat, status FROM pim_app.tasks WHERE started_by = $1
 				   UNION SELECT t.task_id, t.task_chat, t.status FROM pim_app.tasks t JOIN handed h ON t.started_by = h.task_chat)
 				 SELECT task_id, task_chat, status FROM handed`,
-				[chats],
+				[chatId],
 			);
 			for (const t of handed.rows) {
 				if (t.status === "working" || t.status === "auth-required") await tx.query("UPDATE pim_app.tasks SET status = 'canceled', result = 'Its chat was deleted.', updated_at = now() WHERE task_id = $1", [t.task_id]);
@@ -288,16 +275,14 @@ export class Conversations {
 			}
 			await denyWaiting(tx, p.ownerId, chatId, "Its chat was deleted.");
 			await enqueue(tx, p.ownerId, `abort:delete:${chatId}`, "abort", chatId, {});
-			for (const seat of chats.slice(1)) await stopChat(tx, p.ownerId, seat, `abort:delete:${seat}`, "Its chat was deleted.");
-			await tx.query("DELETE FROM pim_app.schedules WHERE chat_id = ANY($1::uuid[])", [chats]);
-			const gone = (await tx.query("SELECT id FROM pim_app.triggers WHERE lifecycle <> 'deleted' AND spec->'destination'->>'type' = 'existing_chat' AND spec->'destination'->>'chatId' = ANY($1::text[])", [chats])).rows.map((r) => r.id as string);
+			await tx.query("DELETE FROM pim_app.schedules WHERE chat_id = $1", [chatId]);
+			const gone = (await tx.query("SELECT id FROM pim_app.triggers WHERE lifecycle <> 'deleted' AND spec->'destination'->>'type' = 'existing_chat' AND spec->'destination'->>'chatId' = $1::text", [chatId])).rows.map((r) => r.id as string);
 			if (gone.length) {
 				await tx.query("DELETE FROM pim_app.trigger_runs WHERE trigger_id = ANY($1::text[])", [gone]);
 				await tx.query("DELETE FROM pim_app.trigger_computer_grants WHERE trigger_id = ANY($1::text[])", [gone]);
 				await tx.query("UPDATE pim_app.triggers SET lifecycle = 'deleted', enabled = false, updated_at = now() WHERE id = ANY($1::text[])", [gone]);
 			}
-			await tx.query("DELETE FROM pim_app.room_members WHERE public_chat_id = ANY($1::uuid[])", [chats]);
-			await tx.query("UPDATE pim_app.conversations SET deleted_at = now() WHERE public_chat_id = ANY($1::uuid[]) AND deleted_at IS NULL", [chats]);
+			await tx.query("UPDATE pim_app.conversations SET deleted_at = now() WHERE public_chat_id = $1 AND deleted_at IS NULL", [chatId]);
 		});
 	}
 
@@ -379,7 +364,7 @@ export async function requireChat(tx: Tx, chatId: string) {
 	return rows[0];
 }
 
-type NewChat = { agentId?: string | null; title?: string | null; kind?: string; roomMode?: string; summary?: string; summaryOf?: string; continuedFrom?: string; id?: string };
+type NewChat = { agentId?: string | null; title?: string | null; kind?: string; summary?: string; summaryOf?: string; continuedFrom?: string; id?: string };
 
 /** The next id of the tenant's sequence, which lives on its home partition so ids never collide across the families they are split into. */
 async function nextConversationId(tx: Tx, ownerId: string): Promise<number> {
@@ -396,9 +381,9 @@ export async function createChat(tx: Tx, ownerId: string, input: NewChat, partit
 		await tx.query("INSERT INTO pim_app.partitions (partition_id, owner_id) VALUES ($1, $2)", [partition, ownerId]);
 	}
 	await tx.query(
-		`INSERT INTO pim_app.conversations (public_chat_id, owner_id, partition_id, conversation_id, agent_id, title, kind, room_mode, summary, summary_of, continued_from)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-		[id, ownerId, partition, await nextConversationId(tx, ownerId), input.agentId ?? null, input.title ?? null, input.kind ?? "normal", input.roomMode ?? null, input.summary ?? null, input.summaryOf ?? null, input.continuedFrom ?? null],
+		`INSERT INTO pim_app.conversations (public_chat_id, owner_id, partition_id, conversation_id, agent_id, title, kind, summary, summary_of, continued_from)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		[id, ownerId, partition, await nextConversationId(tx, ownerId), input.agentId ?? null, input.title ?? null, input.kind ?? "normal", input.summary ?? null, input.summaryOf ?? null, input.continuedFrom ?? null],
 	);
 	return id;
 }
@@ -406,7 +391,7 @@ export async function createChat(tx: Tx, ownerId: string, input: NewChat, partit
 /** A fork stays in its parent's family: pi's fork needs the parent's entries in the same storage. */
 async function fork(tx: Tx, ownerId: string, parentId: string, id: string, title?: string): Promise<string> {
 	const parent = await requireChat(tx, parentId);
-	const chat = await createChat(tx, ownerId, { id, agentId: parent.agent_id, title: title ?? parent.title, kind: parent.kind === "group" ? "group" : "normal" }, parent.partition_id);
+	const chat = await createChat(tx, ownerId, { id, agentId: parent.agent_id, title: title ?? parent.title, kind: "normal" }, parent.partition_id);
 	await tx.query("UPDATE pim_app.conversations SET forked_from = $2 WHERE public_chat_id = $1", [chat, parentId]);
 	return chat;
 }

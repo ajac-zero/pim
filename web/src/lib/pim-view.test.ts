@@ -86,7 +86,7 @@ function describeEntries(entries: readonly ThreadEntry[]): string[] {
     if (entry.kind === "notice") {
       return `${entry.key} notice:${entry.notice.kind} ${entry.notice.title}`;
     }
-    if (entry.kind === "post")
+    if (entry.kind === "handoff")
       return `${entry.key} ${entry.from}: ${entry.text}`;
     const item = entry.item as unknown as Record<string, unknown>;
     switch (item.type) {
@@ -147,8 +147,7 @@ describe("snapshot", () => {
           ]),
           toolResult(3, "call-a", "<html>…</html>"),
           user(4, "[Scheduled task 9] Morning briefing\nSummarize my day."),
-          user(5, "[Room] Coach joined the chat."),
-          user(6, "[From Coach]\nRun **5 km** today."),
+          user(5, "[From Coach]\nRun **5 km** today."),
         ],
         run: { inputs: ["s1"] },
         generation: {
@@ -185,8 +184,7 @@ describe("snapshot", () => {
       '2:2 call call-a web_fetch({"url":"https://news.ycombinator.com"})',
       "3 output call-a [completed]: <html>…</html>",
       "4 notice:schedule Morning briefing",
-      "5 notice:room Coach joined the chat.",
-      "6 Coach: Run **5 km** today.",
+      "5 Coach: Run **5 km** today.",
     ]);
     expect(describeEntries(state.view.live)).toEqual([
       "live:0 assistant: Here's",

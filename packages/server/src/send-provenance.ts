@@ -1,7 +1,7 @@
 /**
  * Who is behind a message an agent sent: read from the conversation's own entries by `sendProvenance` (`@pim/shared/transcript`), where the work toward it is defined, and kept with the
  * message when it is projected, so a reload, a page of older messages or a compaction cannot change it. Entries are read newest first, a page at a time, until the work toward the message
- * is settled by what opened it. The same answer goes with an agent's post in a group chat to the chats that hear it (`./rooms.ts`).
+ * is settled by what opened it.
  */
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { type Provenance, sendProvenance } from "@pim/shared/transcript";
@@ -76,11 +76,4 @@ async function history(rows: (before: number, limit: number) => Promise<EntryRec
 /** Whether a conversation continues a parent's, whose entries it does not hold. */
 async function forked(read: Read, ownerId: string, conversationId: number): Promise<boolean> {
 	return (await read("SELECT 1 FROM pim_runtime.conversations WHERE owner_id = $1 AND id = $2 AND parent_conversation_id IS NOT NULL", [ownerId, conversationId])).rows.length > 0;
-}
-
-/** The provenance of one `send_to_user` call, by its id: the answer that made it is found among the conversation's entries. Undefined when no such answer is stored. */
-export async function provenanceOfCall(read: Read, ownerId: string, conversationId: number, callId: string): Promise<Provenance | undefined> {
-	const row = (await read("SELECT record FROM pim_runtime.entries WHERE owner_id = $1 AND conversation_id = $2 AND record LIKE '%\"role\":\"assistant\"%' AND strpos(record, $3) > 0 AND strpos(record, '\"send_to_user\"') > 0 ORDER BY id DESC LIMIT 1", [ownerId, conversationId, JSON.stringify(callId)])).rows[0];
-	if (!row) return undefined;
-	return (await provenanceOfEntry(read, ownerId, conversationId, JSON.parse(row.record as string) as EntryRecord))[callId];
 }

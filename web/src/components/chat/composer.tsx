@@ -2,7 +2,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog } from "radix-ui";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
-import { AgentIcon } from "~/components/agent-icon";
 import { AppIcon } from "~/components/app-icon";
 import { ArtifactIcon } from "~/components/artifact-icon";
 import {
@@ -96,8 +95,7 @@ export interface ComposerProps {
   controls?: ReactNode;
   /**
    * The agent the chat is with, whose connectors an @ offers and whose model
-   * the chat starts on; none shows no picker, as in a group chat, which has it
-   * in the header.
+   * the chat starts on; none shows no picker.
    */
   agent?: Pick<Agent, "id" | "name">;
   /**
@@ -113,8 +111,6 @@ export interface ComposerProps {
     ReturnType<typeof useSessionModel>,
     "settings" | "current" | "pinned" | "fallback"
   > & { choose: ModelChoice; thinking?: ThinkingChoice | undefined };
-  /** The agents in the chat, which an @ offers to mention. */
-  mentions?: readonly Agent[];
   /**
    * Whether attachments are saved to your files, where your agents read
    * them. Not in a visit or a guest's app, whose agent can't reach your
@@ -128,10 +124,8 @@ export interface ComposerProps {
 /** The mention being typed just before the caret: an @ at the start of a word, and what follows it. */
 const MENTION = /(?:^|\s)@([^\s@]{0,40})$/;
 
-/** What an @ offers: an agent in the chat, or a connector, with whether the chat's agent works with it already. */
-type MentionChoice =
-  | { kind: "agent"; agent: Agent }
-  | { kind: "app"; app: DirectoryApp; listed: boolean };
+/** What an @ offers: a connector, with whether the chat's agent works with it already. */
+type MentionChoice = { app: DirectoryApp; listed: boolean };
 
 /** A connector picked from an @, and the text its mention replaces. */
 type AppMention = { app: DirectoryApp; start: number; end: number };
@@ -307,7 +301,6 @@ function ComposerInner({
   autoFocus,
   draftKey,
   fill,
-  mentions,
   agent,
   session,
   draftModel,
@@ -359,9 +352,9 @@ function ComposerInner({
     input?.focus();
     input?.setSelectionRange(fill.text.length, fill.text.length);
   }, [fill, controller.textInput.setInput]);
-  // Typing @ offers the agents to mention, by the start of their name, and
-  // connectors, by the start of a word of theirs: the ones the chat's agent works
-  // with first, then those you connected, then the rest of the directory.
+  // Typing @ offers connectors, by the start of a word of their name: the ones
+  // the chat's agent works with first, then those you connected, then the rest
+  // of the directory.
   const [caret, setCaret] = useState(0);
   const [highlighted, setHighlighted] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
@@ -392,9 +385,6 @@ function ComposerInner({
     query === undefined || dismissed === typed
       ? []
       : [
-          ...(mentions ?? [])
-            .filter((agent) => agent.name.toLowerCase().startsWith(query))
-            .map((agent) => ({ kind: "agent" as const, agent })),
           ...(self ? directory : [])
             .filter((app) =>
               app.name
@@ -403,11 +393,7 @@ function ComposerInner({
                 .some((word) => word.startsWith(query)),
             )
             .sort((a, b) => rank(a) - rank(b))
-            .map((app) => ({
-              kind: "app" as const,
-              app,
-              listed: listed.has(app.ref),
-            })),
+            .map((app) => ({ app, listed: listed.has(app.ref) })),
         ].slice(0, MAX_MENTION_CHOICES);
   const mentionId = useId();
   /** Puts `@name` in place of the text between `start` and `end`. */
@@ -450,15 +436,11 @@ function ComposerInner({
   const pickMention = (choice: MentionChoice) => {
     if (query === undefined) return;
     const start = caret - query.length - 1;
-    if (choice.kind === "app" && !choice.listed) {
+    if (!choice.listed) {
       setAdding({ app: choice.app, start, end: caret });
       return;
     }
-    insertMention(
-      choice.kind === "agent" ? choice.agent.name : choice.app.name,
-      start,
-      caret,
-    );
+    insertMention(choice.app.name, start, caret);
   };
   const [preparing, setPreparing] = useState(false);
   const files = controller.attachments.files;
@@ -631,12 +613,12 @@ function ComposerInner({
         <div
           id={mentionId}
           role="listbox"
-          aria-label={t(self ? "mentionAgentOrApp" : "mentionAgent")}
+          aria-label={t("mentionApp")}
           className="absolute bottom-full left-0 z-20 mb-2 w-64 animate-in rounded-xl border bg-popover p-1 text-popover-foreground shadow-[0_8px_30px_-6px_rgb(0_0_0/0.18)] duration-150 fade-in"
         >
           {choices.map((choice, index) => (
             <button
-              key={choice.kind === "agent" ? choice.agent.id : choice.app.ref}
+              key={choice.app.ref}
               type="button"
               role="option"
               aria-selected={index === highlighted % choices.length}
@@ -646,23 +628,13 @@ function ComposerInner({
               onClick={() => pickMention(choice)}
               className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm aria-selected:bg-muted"
             >
-              {choice.kind === "agent" ? (
-                <AgentIcon
-                  agent={choice.agent}
-                  tile
-                  className="size-5 shrink-0 rounded-md"
-                />
-              ) : (
-                <AppIcon
-                  name={choice.app.name}
-                  icon={choice.app.icon}
-                  className="size-5 text-[11px]"
-                />
-              )}
-              <span className="min-w-0 flex-1 truncate">
-                {choice.kind === "agent" ? choice.agent.name : choice.app.name}
-              </span>
-              {choice.kind === "app" && !choice.listed && (
+              <AppIcon
+                name={choice.app.name}
+                icon={choice.app.icon}
+                className="size-5 text-[11px]"
+              />
+              <span className="min-w-0 flex-1 truncate">{choice.app.name}</span>
+              {!choice.listed && (
                 <span className="flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs">
                   <Plus className="size-3" />
                   {t("mentionAdd")}

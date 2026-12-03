@@ -94,22 +94,17 @@ export function useAgentModel(agentId: string | undefined) {
  * The model one chat runs on and the means to change it for this chat alone:
  * its own choice if it has one, else its agent's, else the default model.
  * `fallback` is what "Default" in the menu goes back to: the agent's model.
- * With `member`, it is that agent's conversation in a group chat; the choice is
- * still the chat's, never the agent's own.
  */
 export function useSessionModel(
   sessionId: string,
   agentId: string | undefined,
-  member = false,
 ) {
   const queryClient = useQueryClient();
   const { data: settings } = useQuery(modelQuery());
   const { data: agents } = useQuery(agentsQuery());
   const { data: sessions } = useQuery(sessionsQuery());
   const session = sessions?.find((candidate) => candidate.id === sessionId);
-  const shown = member
-    ? session?.room?.members.find((seat) => seat.id === agentId)?.model
-    : session?.model;
+  const shown = session?.model;
   const own = agents?.find((agent) => agent.id === agentId)?.model;
   const find = (
     model: Pick<ModelInfo, "provider" | "id"> | undefined | null,
@@ -122,9 +117,7 @@ export function useSessionModel(
       : undefined;
   const choose = useMutation({
     mutationFn: (model: Pick<ModelInfo, "provider" | "id"> | null) =>
-      member
-        ? pim.chooseRoomMemberModel(sessionId, agentId ?? "", model)
-        : pim.chooseSessionModel(sessionId, model),
+      pim.chooseSessionModel(sessionId, model),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["sessions"] }),
     onError: (error) => toast.error(error.message),
   });
@@ -142,16 +135,13 @@ export function useSessionModel(
     pinned: shown?.override ?? false,
     fallback: find(own) ?? settings?.model,
     choose,
-    // A seat in a group chat has no level of its own to choose.
-    thinking: member
-      ? undefined
-      : thinkingChoice(
-          current,
-          chooseThinking.isPending
-            ? chooseThinking.variables
-            : session?.thinkingLevel,
-          chooseThinking,
-        ),
+    thinking: thinkingChoice(
+      current,
+      chooseThinking.isPending
+        ? chooseThinking.variables
+        : session?.thinkingLevel,
+      chooseThinking,
+    ),
   };
 }
 

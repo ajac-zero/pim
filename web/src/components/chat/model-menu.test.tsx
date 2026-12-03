@@ -20,7 +20,7 @@ const brief = {
   thinkingLevels: ["low", "high"],
 } as ModelInfo;
 
-/** A chat with a host and one more agent, each on a model, with the agent `p_buddy` pinned to `vision` for all its chats. */
+/** A chat on its own model, and two agents, with the agent `p_buddy` pinned to `vision` for all its chats. */
 function setup() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
@@ -42,10 +42,6 @@ function setup() {
     {
       id: "chat",
       model: { model: own, override: true },
-      room: {
-        mode: "mentions",
-        members: [{ id: "p_buddy", model: { model: vision, override: false } }],
-      },
     },
   ] as never);
   // A choice refreshes the chat list, which here is the list the test began with.
@@ -63,7 +59,6 @@ it("shows the chat's own model with its agent's as the one to go back to, and ch
   const chat = vi
     .spyOn(pim, "chooseSessionModel")
     .mockResolvedValue({ model: vision });
-  const member = vi.spyOn(pim, "chooseRoomMemberModel");
   const agent = vi.spyOn(pim, "chooseAgentModel");
   const { result } = renderHook(() => useSessionModel("chat", "p_host"), {
     wrapper: setup(),
@@ -75,27 +70,6 @@ it("shows the chat's own model with its agent's as the one to go back to, and ch
   await waitFor(() => expect(chat).toHaveBeenCalledWith("chat", vision));
   act(() => result.current.choose.mutate(null));
   await waitFor(() => expect(chat).toHaveBeenLastCalledWith("chat", null));
-  expect(member).not.toHaveBeenCalled();
-  expect(agent).not.toHaveBeenCalled();
-});
-
-it("chooses another agent's model in a group chat for that chat's seat, never for the agent", async () => {
-  const member = vi
-    .spyOn(pim, "chooseRoomMemberModel")
-    .mockResolvedValue({ model: own });
-  const chat = vi.spyOn(pim, "chooseSessionModel");
-  const agent = vi.spyOn(pim, "chooseAgentModel");
-  const { result } = renderHook(
-    () => useSessionModel("chat", "p_buddy", true),
-    { wrapper: setup() },
-  );
-  expect(result.current.current).toEqual(vision);
-  expect(result.current.pinned).toBe(false);
-  act(() => result.current.choose.mutate(own));
-  await waitFor(() =>
-    expect(member).toHaveBeenCalledWith("chat", "p_buddy", own),
-  );
-  expect(chat).not.toHaveBeenCalled();
   expect(agent).not.toHaveBeenCalled();
 });
 

@@ -9,7 +9,6 @@ import { bearerOf, ok, type Reply, type Route } from "@pim/app/http";
 import { principalId } from "@pim/app/authz";
 import type { TranscriptSource } from "@pim/app/sharing";
 import { chatSummary } from "./chat-summary.ts";
-import { roomViews } from "./rooms.ts";
 import { MAX_PAGE, sidebarPage, transcriptPage } from "@pim/live/projections/snapshots";
 import { sharedMessages } from "./shared-chat.ts";
 import type { TranscriptMessage } from "@pim/shared/transcript";
@@ -53,30 +52,27 @@ export function snapshotRoutes(pool: Pool): Route[] {
 				// where the app reads them from.
 				const chats = (where: string, params: unknown[]) =>
 					app.db.owner(p.ownerId, async (tx) => (await tx.query(
-						`SELECT c.public_chat_id::text AS id, c.project_id, sp.summary AS projected_summary, sp.stalled, sp.updated_at AS projected_updated_at, coalesce(sp.busy, c.created_at > now() - interval '10 minutes') AS busy, c.title, c.deleted_at, c.room_of IS NOT NULL AS seat, (c.response_at IS NOT NULL AND (c.read_at IS NULL OR c.read_at < c.response_at)) AS unread, c.model, c.thinking_level, c.archived_at IS NOT NULL AS archived, c.created_at, c.updated_at, c.response_at, a.id AS agent_id, a.name AS agent_name, pim_app.task_started_by(c.owner_id, c.public_chat_id) AS started_by
+						`SELECT c.public_chat_id::text AS id, c.project_id, sp.summary AS projected_summary, sp.stalled, sp.updated_at AS projected_updated_at, coalesce(sp.busy, c.created_at > now() - interval '10 minutes') AS busy, c.title, c.deleted_at, (c.response_at IS NOT NULL AND (c.read_at IS NULL OR c.read_at < c.response_at)) AS unread, c.model, c.thinking_level, c.archived_at IS NOT NULL AS archived, c.created_at, c.updated_at, c.response_at, a.id AS agent_id, a.name AS agent_name, pim_app.task_started_by(c.owner_id, c.public_chat_id) AS started_by
 						 FROM pim_app.conversations c LEFT JOIN pim_projection.sidebar_session_projection sp ON sp.owner_id = c.owner_id AND sp.chat_id = c.public_chat_id::text
 						 LEFT JOIN pim_app.agents a ON a.id = coalesce(c.agent_id, (SELECT value #>> '{}' FROM pim_app.owner_settings WHERE key = 'majordomo')) AND a.deleted_at IS NULL
 						 WHERE ${where}`, params)).rows);
 				const summaryOf = (r: any, own: unknown) => ({ ...(own as Record<string, unknown> | null), ...chatSummary(r) });
 				const kept = new Map((await chats("c.public_chat_id::text = ANY($1)", [page.sessions.map((s) => s.chatId)])).map((r) => [r.id as string, r]));
-				// A room member's seat is not a chat the person opens; a room's members ride in the host chat's summary.
-				const rooms = await roomViews(app, p.ownerId, page.sessions.map((s) => s.chatId));
-				const sessions = page.sessions.filter((s) => !kept.get(s.chatId)?.deleted_at && !kept.get(s.chatId)?.seat).map((s) => {
+				const sessions = page.sessions.filter((s) => !kept.get(s.chatId)?.deleted_at).map((s) => {
 					const row = kept.get(s.chatId);
 					const summary = row ? summaryOf(row, s.summary) : s.summary;
-					return { ...s, updatedAt: Math.max(s.updatedAt, row ? new Date(row.updated_at).getTime() : 0), title: row?.title ?? s.title, unread: row?.unread ?? s.unread, ...(row || rooms.has(s.chatId) ? { summary: { ...((summary as object | null) ?? {}), ...(rooms.has(s.chatId) ? { room: rooms.get(s.chatId) } : {}) } } : {}) };
+					return { ...s, updatedAt: Math.max(s.updatedAt, row ? new Date(row.updated_at).getTime() : 0), title: row?.title ?? s.title, unread: row?.unread ?? s.unread, ...(row ? { summary } : {}) };
 				});
 				// The projection learns of a chat only when the Runner first commits to it, a moment after the chat is made. Until then a new chat
 				// (the majordomo's welcome chat, right after the first passkey) is listed from the application's own table, so the page opening it finds it.
 				// Project chats also load here regardless of age or pagination, retaining their full projected state.
 				if (!url.searchParams.has("after")) {
 					const known = new Set(sessions.map((s) => s.chatId));
-					const fresh = await chats("c.deleted_at IS NULL AND c.room_of IS NULL AND (c.project_id IS NOT NULL OR c.public_chat_id IN (SELECT public_chat_id FROM pim_app.conversations WHERE deleted_at IS NULL AND archived_at IS NULL AND room_of IS NULL AND kind IN ('normal','group') AND updated_at > now() - interval '10 minutes' ORDER BY updated_at DESC LIMIT 20)) ORDER BY c.updated_at DESC", []);
-					const projectRooms = await roomViews(app, p.ownerId, fresh.map((r) => r.id));
+					const fresh = await chats("c.deleted_at IS NULL AND (c.project_id IS NOT NULL OR c.public_chat_id IN (SELECT public_chat_id FROM pim_app.conversations WHERE deleted_at IS NULL AND archived_at IS NULL AND kind = 'normal' AND updated_at > now() - interval '10 minutes' ORDER BY updated_at DESC LIMIT 20)) ORDER BY c.updated_at DESC", []);
 					for (const r of fresh) if (!known.has(r.id) && !kept.has(r.id)) sessions.unshift({
 						chatId: r.id, title: r.title, busy: r.busy, unread: r.unread ?? false, stalled: r.stalled ?? false,
 						updatedAt: Math.max(new Date(r.updated_at).getTime(), Number(r.projected_updated_at ?? 0)),
-						summary: { ...summaryOf(r, r.projected_summary), ...(projectRooms.has(r.id) ? { room: projectRooms.get(r.id) } : {}) },
+						summary: summaryOf(r, r.projected_summary),
 					} as (typeof sessions)[number]);
 				}
 				// A chat with no title is named by the utility model once it is idle and has something said in it (nothing happens with no utility model).

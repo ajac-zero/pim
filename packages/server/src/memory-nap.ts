@@ -2,8 +2,8 @@
  * The memory nap: while nobody is in a chat, a Runner reads what was said in it since it last napped there and keeps what is worth remembering as a memory, on the memory model.
  * The same loop summarizes the memory into its tree (v1's optmem nap, `src/extensions/optmem`; see `./memory-tree.ts`).
  *
- * - Which chats: those quiet for `PIM_MEMORY_NAP_IDLE_SECONDS` (default 600) that moved since their last nap (`pim_app.nap_candidates`, migration 0647, the one read across
- *   owners). Chats made for tasks, triggers, reviews and visits, a room's seats, archived and deleted chats are not napped.
+ * - Which chats: those quiet for `PIM_MEMORY_NAP_IDLE_SECONDS` (default 600) that moved since their last nap (`pim_app.nap_candidates`, migrations 0647 and 0724, the one read across
+ *   owners). Chats made for tasks, triggers, reviews and visits, archived and deleted chats are not napped.
  * - What it writes: one memory per chat, `m_nap_<hash of the chat>`, rewritten each time the chat is napped again, in the scope of the chat's agent (`everyone` for the majordomo).
  *   The memory and the chat's `napped_at` are one transaction, so a nap that is repeated, or raced by another Runner, writes the same row and never a second memory.
  * - Which model: `complete` of the agent host (`PIM_MEMORY_MODEL`, else the utility model, else the chosen model). A chat whose model is unavailable or fails is tried again later, not

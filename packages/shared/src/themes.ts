@@ -87,7 +87,7 @@ export type ThemeIcons = "lucide" | "pixel";
 
 const FONTS = {
 	ui: {
-		system: 'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji"',
+		system: '"Allo", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
 		pixel: '"Pixeloid Sans", ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji"',
 	},
 	code: {
@@ -102,7 +102,7 @@ export type Theme = {
 	readonly name: string;
 	readonly light: ThemeColors;
 	readonly dark: ThemeColors;
-	/** Omitted roles keep the system fonts, even inside another theme's preview. */
+	/** Omitted roles use Pim's default fonts, even inside another theme's preview. */
 	readonly fonts?: { readonly ui?: ThemeFont; readonly code?: ThemeFont };
 	/** Utility and named agent icons. Images, emoji and brand logos keep their identity. */
 	readonly icons?: ThemeIcons;

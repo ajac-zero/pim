@@ -98,7 +98,7 @@ export function ContextMeter({ sessionId }: { sessionId: string }) {
           <Ring fraction={fraction} compactAt={compactAt} />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-80">
+      <DropdownMenuContent align="end" className="w-80 tabular-nums">
         <DropdownMenuLabel className="font-medium text-sm">
           {label}
         </DropdownMenuLabel>

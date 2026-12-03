@@ -1,5 +1,6 @@
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type { AgentEvent, EntryRecord } from "@earendil-works/pi-durable";
+import { isThinkingLevel } from "@pim/shared/thinking";
 import { MODEL_NOTICES, type TranscriptMessage } from "@pim/shared/transcript";
 import type { Session } from "~/lib/pim-api";
 import { EMPTY_STREAM, reduce, type StreamState } from "~/lib/pim-view";
@@ -263,6 +264,13 @@ export function sessionOf(row: SidebarRow): Session {
     ...(typeof summary.model === "object" && summary.model !== null
       ? { model: summary.model as Session["model"] }
       : {}),
+    ...(summary.thinkingLevel !== undefined
+      ? {
+          thinkingLevel: isThinkingLevel(summary.thinkingLevel)
+            ? summary.thinkingLevel
+            : null,
+        }
+      : {}),
     agent:
       typeof agent === "object" && agent !== null
         ? (agent as { id: string; name: string })
@@ -288,8 +296,15 @@ export function upsertSession(
   const before = list?.find((s) => s.id === next.id);
   const model = next.model ?? before?.model;
   const agent = next.agent ?? before?.agent;
+  const thinkingLevel =
+    next.thinkingLevel === undefined ? before?.thinkingLevel : undefined;
   return [
     ...others,
-    { ...next, ...(model ? { model } : {}), ...(agent ? { agent } : {}) },
+    {
+      ...next,
+      ...(model ? { model } : {}),
+      ...(agent ? { agent } : {}),
+      ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+    },
   ].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }

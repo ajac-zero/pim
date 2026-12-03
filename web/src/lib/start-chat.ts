@@ -1,3 +1,4 @@
+import type { ThinkingLevel } from "@pim/shared/thinking";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
@@ -12,12 +13,14 @@ import { sessionsQuery } from "~/lib/queries";
  * send, then sent to and opened together, in place of the page that started
  * it, so Back skips New chat. `starting` is true from the moment the message
  * is sent until the chat opens, or fails to. With `model`, the chat is set to
- * it before its first message, so it runs on it from the first turn.
+ * it before its first message, so it runs on it from the first turn, and
+ * the same for `thinkingLevel`.
  */
 export function useStartChat(
   agent: string | undefined,
   model?: Pick<ModelInfo, "provider" | "id"> | null,
   project?: string,
+  thinkingLevel?: ThinkingLevel | null,
 ) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -35,6 +38,9 @@ export function useStartChat(
       }
       // Chosen before the first message goes, so its first turn already runs on it.
       if (model) await pim.chooseSessionModel(session.id, model);
+      if (thinkingLevel) {
+        await pim.chooseSessionThinking(session.id, thinkingLevel);
+      }
       // The chat's page finds the chat in the list at once, rather than
       // fetching the list, which sending's own refresh of it would cancel.
       queryClient.setQueryData(

@@ -4,13 +4,15 @@
  * The choices are what the Gate can know: the plan's catalog when ChatGPT is signed in, the services whose key a person added, their own OpenAI-compatible endpoints,
  * the deployment's gateway and its default model. The Runner is what runs them, from its own catalog (`agent-host.ts`); a person's providers are `own:<id>` here and `<id>` there.
  */
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { type Api, getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { BadRequestError, NotFoundError, PimError } from "@pim/app/errors";
 import { ok, type Route, route } from "@pim/app/http";
 import { providerCatalog, toWebProvider } from "@pim/app/web-providers";
+import { isThinkingLevel, THINKING_LEVELS } from "@pim/shared/thinking";
 import { CodexImagesSignIn } from "../codex-images.ts";
+import { compatibleProvider } from "../agent-host.ts";
 import { offeredModels } from "../deployment.ts";
 import { priceOf } from "../model-prices.ts";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
@@ -29,6 +31,11 @@ const CATALOGS: Record<string, { name: string; models: () => readonly Model<Api>
 
 const describe = (m: Model<Api>, provider = m.provider) => ({ provider, id: m.id, name: m.name ?? m.id, images: Array.isArray(m.input) && m.input.includes("image"), contextWindow: m.contextWindow, maxTokens: m.maxTokens, cost: m.cost });
 const catalogInfo = (m: Model<Api>) => ({ id: m.id, name: m.name ?? m.id, contextWindow: m.contextWindow, maxTokens: m.maxTokens, maxTokensSource: "catalog" as const, images: Array.isArray(m.input) && m.input.includes("image"), reasoning: m.reasoning === true, cost: m.cost });
+/** The reasoning levels a model takes natively, by pi-ai's catalog; none when it has fewer than two, since there is then nothing to choose. */
+const levelsOf = (m: Model<Api> | undefined): string[] => {
+	const levels = m ? getSupportedThinkingLevels(m) : [];
+	return levels.length > 1 ? levels : [];
+};
 const parse = (v: string | undefined): ModelRef | null => (v && v.includes("/") ? { provider: v.split("/")[0]!, id: v.split("/").slice(1).join("/") } : null);
 const same = (a: ModelRef, b: ModelRef) => a.provider === b.provider && a.id === b.id;
 
@@ -77,25 +84,44 @@ export async function modelSettings(env: Env, app: any, p: any) {
 	// What an admin shares is everyone's, and is `shared:<id>` to the catalog whoever's row it is; an admin's own list does not repeat it.
 	const providers = all.filter((r: any) => r.config.shared !== true);
 	const shared = await app.providers.shared(p);
-	const choices: ReturnType<typeof describe>[] = [];
+	const choices: (ReturnType<typeof describe> & { thinkingLevels?: string[] })[] = [];
 	const add = (m: ReturnType<typeof describe>) => choices.some((c) => same(c, m)) || choices.push(m);
 	const fallback = parse(env.PIM_DEFAULT_MODEL);
 	const known = (r: ModelRef) => Object.values(CATALOGS).flatMap((c) => c.models()).find((m) => m.provider === r.provider && m.id === r.id);
 	if (fallback) add(known(fallback) ? describe(known(fallback)!) : { provider: fallback.provider, id: fallback.id, name: fallback.id, images: false } as never);
+	// The Runner's models for the endpoints pi-ai's catalog does not list, built as its catalog builds them, so what a choice takes natively is what the Runner will run.
+	const endpoints = new Map<string, Model<Api>>();
+	const learn = (provider: string, id: string, url: unknown, models: { id: string }[], api?: unknown) => {
+		if (typeof url !== "string") return;
+		for (const m of compatibleProvider(id, id, url, models, () => undefined, api === "anthropic-messages" ? "anthropic-messages" : "openai-completions").getModels() as Model<Api>[]) endpoints.set(`${provider}/${m.id}`, m);
+	};
 	if (chatgpt.connected) for (const m of CATALOGS.openai!.models()) add(describe(m));
 	for (const row of providers) {
+		if (Array.isArray(row.config.models)) learn(`${OWN}${row.id}`, row.id, row.config.baseUrl ?? row.config.url, row.config.models.filter((m: any) => typeof m?.id === "string"), row.config.api);
 		const kind = row.config.builtin ?? row.kind;
 		if (row.hasKey && row.config.builtin && kind !== "openai") for (const m of CATALOGS[kind]?.models() ?? []) if (!row.config.chosen || row.config.chosen.includes(m.id)) add(describe(m));
 		if (row.kind === "openai_compatible" && Array.isArray(row.config.models)) for (const m of row.config.models) add({ provider: `${OWN}${row.id}`, id: m.id, name: m.name ?? m.id, images: m.images === true } as never);
 	}
 	// The providers the admin shared with everyone: their models, by the name the Runner's catalog gives them.
-	for (const shared of ((await app.db.anonymous(async (tx: any) => (await tx.query("SELECT pim_app.instance_provider_models() AS p")).rows[0]?.p)) ?? []) as { id: string; models: { id: string; name?: string; images?: boolean }[] }[]) for (const m of shared.models) add({ provider: shared.id, id: m.id, name: m.name ?? m.id, images: m.images === true } as never);
+	for (const shared of ((await app.db.anonymous(async (tx: any) => (await tx.query("SELECT pim_app.instance_provider_models() AS p")).rows[0]?.p)) ?? []) as { id: string; models: { id: string; name?: string; images?: boolean }[] }[]) {
+		learn(shared.id, shared.id, "http://shared.invalid", shared.models);
+		for (const m of shared.models) add({ provider: shared.id, id: m.id, name: m.name ?? m.id, images: m.images === true } as never);
+	}
 	for (const row of shared) {
+		if (Array.isArray(row.config.models)) learn(`${SHARED}${row.id}`, row.id, row.config.baseUrl ?? row.config.url, row.config.models.filter((m: any) => typeof m?.id === "string"), row.config.api);
 		const kind = row.config.builtin ?? row.kind;
 		if (row.hasKey && row.config.builtin && kind !== "openai") for (const m of CATALOGS[kind]?.models() ?? []) if (!row.config.chosen || row.config.chosen.includes(m.id)) add(describe(m));
 		if (row.kind === "openai_compatible" && Array.isArray(row.config.models)) for (const m of row.config.models) add({ provider: `${SHARED}${row.id}`, id: m.id, name: m.name ?? m.id, images: m.images === true } as never);
 	}
-	if (env.PIM_AI_GATEWAY_URL) for (const id of offeredModels(env)) add({ provider: "gateway", id, name: id, images: false } as never);
+	if (env.PIM_AI_GATEWAY_URL) {
+		learn("gateway", "gateway", env.PIM_AI_GATEWAY_URL, offeredModels(env).map((id) => ({ id })));
+		for (const id of offeredModels(env)) add({ provider: "gateway", id, name: id, images: false } as never);
+	}
+	// What each model takes natively, which the web app offers as the chat's thinking level: nothing for a model with no choice to make.
+	for (const c of choices) {
+		const levels = levelsOf(known(c) ?? endpoints.get(`${c.provider}/${c.id}`));
+		if (levels.length > 0) c.thinkingLevels = levels;
+	}
 	const info = (r: ModelRef | null) => (r ? (choices.find((c) => same(c, r)) ?? null) : null);
 	const chosen = await setting(app, p.ownerId, "model");
 	const utilitySaved = await setting(app, p.ownerId, "model_utility");
@@ -170,7 +196,7 @@ export function modelRoutes(env: Env): Route[] {
 			// Null, or an empty model, clears the chat's own choice: it follows its agent's again.
 			const clears = body.model === null || body.model === "" || body.provider === null || (body.provider === undefined && body.id === undefined && body.model === undefined);
 			const hint = `Send {provider, id} of one of GET /model's choices (for example {"provider":"own:ai-gateway","id":"claude-sonnet-5-5"}), or {model:"<provider>/<id>"}.`;
-			let found: { provider: string; id: string; name: string; images: boolean } | null | undefined = null;
+			let found: { provider: string; id: string; name: string; images: boolean; thinkingLevels?: string[] } | null | undefined = null;
 			if (!clears) {
 				if (typeof body.provider === "string" && typeof body.id === "string") found = now.choices.find((c) => c.provider === body.provider && c.id === body.id);
 				else if (typeof body.model === "string") {
@@ -182,9 +208,23 @@ export function modelRoutes(env: Env): Route[] {
 				} else found = undefined;
 				if (found === undefined) throw new PimError(400, "bad_request", `That model is not one of the choices. ${hint}`);
 			}
-			const changed = await app.db.owner(p.ownerId, async (tx: any) => (await tx.query("UPDATE pim_app.conversations SET model = $2 WHERE public_chat_id::text = $1 AND deleted_at IS NULL", [params[0]!, found && JSON.stringify({ provider: found.provider, id: found.id })])).rowCount);
+			// A thinking level the new model does not take goes back to the default; a chat that follows its agent's model again keeps its level, which the Runner and the web app each check against whatever model that is.
+			const changed = await app.db.owner(p.ownerId, async (tx: any) => (await tx.query(
+				"UPDATE pim_app.conversations SET model = $2, thinking_level = CASE WHEN $3::text[] IS NULL OR thinking_level = ANY($3::text[]) THEN thinking_level END WHERE public_chat_id::text = $1 AND deleted_at IS NULL",
+				[params[0]!, found && JSON.stringify({ provider: found.provider, id: found.id }), found ? (found.thinkingLevels ?? []) : null])).rowCount);
 			if (!changed) throw new NotFoundError("No such chat");
 			return ok({ model: found ?? now.model, override: found });
+		}),
+		// One chat's thinking level (reasoning effort), for its next turns until it is changed; null goes back to the default. The Runner reads it before the chat's next turn (migration 0722).
+		// A level the chat's model does not take is not refused here, since the model may be its agent's or the default, which only the Runner's catalog settles: it is not used, and the default is.
+		route("PUT", "/api/sessions/:id/thinking", async ({ app, principal, params, json }) => {
+			const p = await principal();
+			await app.identity.authz.enforce(p, "api:write");
+			const { level = null } = await json();
+			if (level !== null && !isThinkingLevel(level)) throw new BadRequestError(`level is one of ${THINKING_LEVELS.join(", ")}, or null for the default`);
+			const changed = await app.db.owner(p.ownerId, async (tx: any) => (await tx.query("UPDATE pim_app.conversations SET thinking_level = $2 WHERE public_chat_id::text = $1 AND deleted_at IS NULL", [params[0]!, level])).rowCount);
+			if (!changed) throw new NotFoundError("No such chat");
+			return ok({ level });
 		}),
 		// The model of an agent besides the host in a group chat, for this chat alone: that agent's seat is a chat of its own, so it is the seat's model; null follows the agent's again.
 		route("PUT", "/api/sessions/:id/room/members/:agent/model", async ({ app, principal, params, json }) => {

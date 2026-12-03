@@ -31,7 +31,7 @@ real("the default agent host", () => {
 	let ownerId: string;
 	let chatId: string;
 	let n = 0;
-	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }, { id: "m2" }] });
+	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }, { id: "m2" }, { id: "thinker", reasoning: true }] });
 	const prompts: string[] = [];
 	const sent: { url: string; method: string; headers: Record<string, string>; body: unknown }[] = [];
 	let failNext = false;
@@ -166,6 +166,31 @@ real("the default agent host", () => {
 		expect(steps.length).toBeGreaterThanOrEqual(4);
 		expect(steps.filter((step) => step.kind === "model").every((step) => typeof step.ms === "number" && step.model === "faux/m")).toBe(true);
 		expect(steps.some((step) => step.kind === "tool" && typeof step.ms === "number")).toBe(true);
+	}, 120_000);
+
+	it("thinks at the level the person chose for the chat when its model takes it, and at a low one when it does not", async () => {
+		const pin = (id: string) => d.stack.admin.query("UPDATE pim_app.conversations SET model = $2 WHERE public_chat_id = $1", [chatId, JSON.stringify({ provider: "faux", id })]);
+		const choose = async (level: string | null) => expect((await web.call("PUT", `/api/sessions/${chatId}/thinking`, { level })).status).toBe(200);
+		const askedAt = async (words: string) => {
+			efforts.length = 0;
+			await say(words, seen(toolUse(fauxToolCall("current_time", {}))) as never);
+			return efforts.slice();
+		};
+		// A model that does not reason takes no level: the chat thinks at the default, whatever was chosen.
+		await choose("high");
+		expect(await askedAt("plain model")).toEqual(["low"]);
+		// The reasoning model takes pi's levels but xhigh and max, which its catalog entry does not map.
+		await pin("thinker");
+		expect(await askedAt("think hard")).toEqual(["high"]);
+		// It holds for every later turn, until it is changed.
+		expect(await askedAt("and again")).toEqual(["high"]);
+		await choose("minimal");
+		expect(await askedAt("less")).toEqual(["minimal"]);
+		await choose("xhigh");
+		expect(await askedAt("too much")).toEqual(["low"]);
+		await choose(null);
+		expect(await askedAt("default")).toEqual(["low"]);
+		await pin("m");
 	}, 120_000);
 
 	it("offers shell and discoverable workflow skills instead of legacy Notes and static-app tools", async () => {

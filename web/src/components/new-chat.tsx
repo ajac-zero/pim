@@ -52,6 +52,7 @@ export function NewChatDialog({
     agent?.id,
     draftModel.model,
     project,
+    draftModel.thinkingLevel,
   );
   // The model is for this chat alone: the next New chat starts from the default again.
   const { reset } = draftModel;

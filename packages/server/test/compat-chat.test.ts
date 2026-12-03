@@ -778,6 +778,62 @@ describe("a chat's own model", () => {
 	});
 });
 
+describe("a chat's thinking level", () => {
+	let thinking: Server;
+	let origin = "";
+	const asAda = async (method: string, path: string, body?: unknown) => {
+		const res = await fetch(origin + path, { method, headers: { authorization: `Bearer ${ada}`, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+		const text = await res.text();
+		return { status: res.status, body: text.startsWith("{") ? JSON.parse(text) : text };
+	};
+	beforeAll(async () => {
+		// The default model is Claude's, which pi-ai's catalog knows; the gateway serves one model of the catalog by its id, and one it does not know.
+		const env = { PIM_AI_GATEWAY_URL: process.env.PIM_AI_GATEWAY_URL, PIM_AI_GATEWAY_MODELS: "u1,claude-sonnet-5-5", PIM_DEFAULT_MODEL: "anthropic/claude-sonnet-5-5" };
+		thinking = createGate(app, { first: [...modelRoutes(env), ...snapshotRoutes(app.db.pool)] });
+		await new Promise<void>((resolve) => thinking.listen(0, "127.0.0.1", resolve));
+		origin = `http://127.0.0.1:${(thinking.address() as { port: number }).port}`;
+	});
+	afterAll(() => void thinking?.close());
+
+	it("offers each model's own levels, is kept for the chat and handed to the Runner, and goes back to the default when the model cannot take it", async () => {
+		const owner = (await stack.admin.query("SELECT owner_id FROM pim_app.accounts WHERE username = 'ada'")).rows[0].owner_id as string;
+		const choices = (await asAda("GET", "/api/model")).body.choices as { provider: string; id: string; thinkingLevels?: string[] }[];
+		const levels = (provider: string, id: string) => choices.find((c) => c.provider === provider && c.id === id)?.thinkingLevels;
+		// What pi-ai's catalog says each takes: Claude Sonnet 5.5 low to max; the gateway's copy of it has no xhigh or max, as the Runner builds it; a model nobody knows reasons not at all.
+		expect(levels("anthropic", "claude-sonnet-5-5")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+		expect(levels("gateway", "claude-sonnet-5-5")).toEqual(["off", "minimal", "low", "medium", "high"]);
+		expect(choices.find((c) => c.provider === "gateway" && c.id === "u1")).toBeDefined();
+		expect(levels("gateway", "u1")).toBeUndefined();
+
+		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Thinks" })).body.id as string;
+		const context = async () => (await stack.admin.query("SELECT pim_app.runner_context($1, $2) AS c", [owner, chat])).rows[0].c;
+		const sidebar = async () => ((await asAda("GET", "/api/snapshot/sidebar")).body.sessions as { chatId: string; summary: any }[]).find((s) => s.chatId === chat)?.summary;
+		expect((await context()).chat_thinking_level).toBeNull();
+		expect((await sidebar()).thinkingLevel).toBeNull();
+		expect((await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: "extreme" })).status).toBe(400);
+		expect((await call(bob, "PUT", `/api/sessions/${chat}/thinking`, { level: "high" })).status).toBe(404);
+		expect((await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: "xhigh" })).body).toEqual({ level: "xhigh" });
+		expect((await context()).chat_thinking_level).toBe("xhigh");
+		expect((await sidebar()).thinkingLevel).toBe("xhigh");
+
+		// A model that takes the level keeps it; one that has no xhigh, or no levels at all, sends the chat back to the default; following the agent's model again changes nothing.
+		const choose = (provider: string | null, id: string | null) => asAda("PUT", `/api/sessions/${chat}/model`, { provider, id });
+		await choose("anthropic", "claude-sonnet-5-5");
+		expect((await context()).chat_thinking_level).toBe("xhigh");
+		await choose(null, null);
+		expect((await context()).chat_thinking_level).toBe("xhigh");
+		await choose("gateway", "claude-sonnet-5-5");
+		expect((await context()).chat_thinking_level).toBeNull();
+		await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: "high" });
+		await choose("gateway", "u1");
+		expect((await context()).chat_thinking_level).toBeNull();
+		expect((await sidebar()).thinkingLevel).toBeNull();
+		await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: "low" });
+		expect((await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: null })).body).toEqual({ level: null });
+		expect((await context()).chat_thinking_level).toBeNull();
+	});
+});
+
 describe("a chat an agent started for a task", () => {
 	it("says in the sidebar who started it, so the app lists it under that chat, and is announced again when its task ends", async () => {
 		const owner = (await stack.admin.query("SELECT owner_id FROM pim_app.accounts WHERE username = 'ada'")).rows[0].owner_id as string;

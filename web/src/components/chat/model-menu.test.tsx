@@ -10,6 +10,15 @@ import { agentsQuery, modelQuery, sessionsQuery } from "~/lib/queries";
 const model = (id: string) =>
   ({ provider: "own:home", id, name: id, images: false }) as ModelInfo;
 const [base, vision, own] = [model("base"), model("vision"), model("own")];
+/** Models that think: `deep` takes up to xhigh, and `brief` has only low and high. */
+const deep = {
+  ...model("deep"),
+  thinkingLevels: ["low", "medium", "high", "xhigh"],
+} as ModelInfo;
+const brief = {
+  ...model("brief"),
+  thinkingLevels: ["low", "high"],
+} as ModelInfo;
 
 /** A chat with a host and one more agent, each on a model, with the agent `p_buddy` pinned to `vision` for all its chats. */
 function setup() {
@@ -142,4 +151,111 @@ it("drops a drafted model that is no longer one of the choices", async () => {
   );
   await waitFor(() => expect(result.current.model).toBeNull());
   expect(result.current.current).toEqual(base);
+});
+
+it("offers a chat the thinking levels its model takes, at the default until one is chosen, and keeps the choice for the chat", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(modelQuery().queryKey, {
+    model: base,
+    choices: [base, deep, brief],
+    providers: [],
+  } as never);
+  client.setQueryData(agentsQuery().queryKey, [
+    { id: "a", name: "A", model: null },
+  ] as never);
+  const sessions = (thinkingLevel: string | null, model = deep) => [
+    { id: "chat", model: { model, override: true }, thinkingLevel },
+    { id: "plain", model: { model: base, override: true } },
+  ];
+  client.setQueryData(sessionsQuery().queryKey, sessions(null) as never);
+  vi.spyOn(pim, "sessions").mockResolvedValue(sessions("xhigh") as never);
+  const choose = vi
+    .spyOn(pim, "chooseSessionThinking")
+    .mockResolvedValue({ level: "xhigh" });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  const { result, rerender } = renderHook(
+    ({ id }) => useSessionModel(id, "a"),
+    { wrapper, initialProps: { id: "chat" } },
+  );
+  // Nothing chosen: the default, low, which this model takes.
+  expect(result.current.thinking?.levels).toEqual(deep.thinkingLevels);
+  expect(result.current.thinking?.level).toBe("low");
+  act(() => result.current.thinking?.choose.mutate("xhigh"));
+  await waitFor(() => expect(choose).toHaveBeenCalledWith("chat", "xhigh"));
+  // Its list is read again, and the chat is at what was chosen.
+  await waitFor(() => expect(result.current.thinking?.level).toBe("xhigh"));
+  // A model with no levels to choose among has no picker.
+  rerender({ id: "plain" });
+  expect(result.current.thinking).toBeUndefined();
+});
+
+it("keeps a chat's level to what its model takes: the default when it takes none of its own", () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(modelQuery().queryKey, {
+    model: base,
+    choices: [base, deep, brief],
+    providers: [],
+  } as never);
+  client.setQueryData(agentsQuery().queryKey, [
+    { id: "a", name: "A", model: null },
+  ] as never);
+  // xhigh was chosen on `deep`; the chat's model is `brief` now, which has low and high only, so the default, low.
+  client.setQueryData(sessionsQuery().queryKey, [
+    {
+      id: "chat",
+      model: { model: brief, override: true },
+      thinkingLevel: "xhigh",
+    },
+  ] as never);
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  const { result } = renderHook(() => useSessionModel("chat", "a"), {
+    wrapper,
+  });
+  expect(result.current.thinking?.level).toBe("low");
+});
+
+it("drafts a new chat's thinking level, drops it when the model chosen after cannot take it, and gives only a level the model takes", () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(modelQuery().queryKey, {
+    model: deep,
+    choices: [base, deep, brief],
+    providers: [],
+  } as never);
+  client.setQueryData(agentsQuery().queryKey, [
+    { id: "a", model: null },
+  ] as never);
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  const { result } = renderHook(() => useDraftModel("a"), { wrapper });
+  expect(result.current.thinking?.level).toBe("low");
+  expect(result.current.thinkingLevel).toBeNull();
+  act(() => result.current.thinking?.choose.mutate("xhigh"));
+  expect(result.current.thinkingLevel).toBe("xhigh");
+  // `brief` has no xhigh: the chat starts at the default, and the next model that has it does not bring it back.
+  act(() => result.current.choose.mutate(brief));
+  expect(result.current.thinking?.level).toBe("low");
+  expect(result.current.thinkingLevel).toBeNull();
+  act(() => result.current.choose.mutate(deep));
+  expect(result.current.thinking?.level).toBe("low");
+  // A model that reasons not at all has no picker.
+  act(() => result.current.thinking?.choose.mutate("high"));
+  expect(result.current.thinkingLevel).toBe("high");
+  act(() => result.current.choose.mutate(base));
+  expect(result.current.thinking).toBeUndefined();
+  expect(result.current.thinkingLevel).toBeNull();
+  act(() => result.current.choose.mutate(deep));
+  act(() => result.current.thinking?.choose.mutate("high"));
+  act(() => result.current.reset());
+  expect(result.current.thinkingLevel).toBeNull();
 });

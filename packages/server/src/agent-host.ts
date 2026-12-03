@@ -14,7 +14,7 @@
  * an owner changes is seen by the partitions opened after the change (an idle partition is released after a short while, by default 30 seconds).
  */
 import { randomUUID } from "node:crypto";
-import { createAssistantMessageEventStream, createModels, type Models, type MutableModels, type Provider } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, createModels, getSupportedThinkingLevels, type Models, type MutableModels, type Provider } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { createProvider } from "@earendil-works/pi-ai/models";
@@ -22,6 +22,7 @@ import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import { createRegistry, defineExtension, GenerationTask, hook, section, type HarnessOptions } from "@earendil-works/pi-durable";
+import { DEFAULT_THINKING_LEVEL, isThinkingLevel } from "@pim/shared/thinking";
 import { deliveryOwed, DELIVERY_REMINDER, enforceDelivery, LENGTH_REMINDER, NOT_DELIVERED, ROOM_POST } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
 import { deploymentLimits, QUOTA_MESSAGE } from "@pim/app/quota";
@@ -67,6 +68,8 @@ export type RunnerContext = {
 	fallbacks: ModelRef[];
 	/** The model the person chose for this chat alone (migration 0670); it comes before the agent's own. */
 	chat_model?: ModelRef | null;
+	/** The reasoning effort the person chose for this chat alone (migration 0722). */
+	chat_thinking_level?: string | null;
 };
 
 export type AgentHostOptions = {
@@ -771,9 +774,12 @@ export function createAgentHost(options: AgentHostOptions) {
 		const c = await readContext(ownerId, chat ?? null).catch(() => undefined);
 		const own = c?.agent ? [asModelRef(c.chat_model), asModelRef(c.agent.config.model), ...((c.agent.config.fallbacks ?? []) as unknown[]).map(asModelRef)] : [];
 		const { explicit, ...model } = await choose(ownerId, [...(c?.agent ? [] : [asModelRef(c?.chat_model)]), ...own, await chosenModel(ownerId), ...(c?.fallbacks ?? []).map(asModelRef)]);
-		// Every chat thinks at a low effort, as in v1: a reasoning model reasons a little before it answers, and the harness's own default is not to.
+		// A chat thinks at the effort its person chose when its model takes it natively, else at a low one, as in v1: a reasoning model reasons a little before it answers, and the harness's own default is not to.
+		const chosen = c?.chat_thinking_level;
+		const taken: string[] = chosen ? getSupportedThinkingLevels(((await refreshCatalog(ownerId).catch(() => undefined))?.getModel(model.provider, model.modelId) ?? { reasoning: false }) as never) : [];
+		const thinkingLevel = chosen && isThinkingLevel(chosen) && taken.includes(chosen) ? chosen : DEFAULT_THINKING_LEVEL;
 		const hideTools = options.app && chat ? (await chatToolLimits(options.app, ownerId, chat).catch(() => undefined))?.hidden : undefined;
-		return { model, thinkingLevel: "low", explicit, ...(hideTools && hideTools.length > 0 ? { hideTools } : {}) };
+		return { model, thinkingLevel, explicit, ...(hideTools && hideTools.length > 0 ? { hideTools } : {}) };
 	};
 
 	/** One model call as an owner's own models, for what is not a chat turn (an approval review): the same catalog, failover and ledger, no tools. */

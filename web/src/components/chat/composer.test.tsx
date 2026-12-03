@@ -88,3 +88,47 @@ it("offers the model picker on a chat not yet started, from its draft model", ()
     client.clear();
   }
 });
+
+it("puts the thinking level picker beside the model picker, only for a model that takes levels", () => {
+  const client = new QueryClient();
+  vi.stubGlobal("window", { matchMedia: () => ({ matches: false }) });
+  const model = { provider: "p", id: "m", name: "Draft Model", images: false };
+  const render = (thinking: boolean | undefined) =>
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <Composer
+          busy={false}
+          onSend={() => {}}
+          agent={{ id: "a", name: "Ada" }}
+          draftModel={{
+            settings: { model, choices: [model], providers: [] } as never,
+            current: model,
+            pinned: false,
+            fallback: model,
+            choose: { mutate: () => {}, isPending: false },
+            ...(thinking
+              ? {
+                  thinking: {
+                    levels: ["low", "medium", "high"],
+                    level: "medium",
+                    choose: { mutate: () => {}, isPending: false },
+                  },
+                }
+              : {}),
+          }}
+        />
+      </QueryClientProvider>,
+    );
+  try {
+    const html = render(true);
+    expect(html).toContain('aria-label="Thinking: Medium"');
+    // Right before the model picker.
+    expect(html.indexOf('aria-label="Thinking: Medium"')).toBeLessThan(
+      html.indexOf('aria-label="Model: Draft Model"'),
+    );
+    expect(render(undefined)).not.toMatch(/aria-label="Thinking:/);
+  } finally {
+    vi.unstubAllGlobals();
+    client.clear();
+  }
+});

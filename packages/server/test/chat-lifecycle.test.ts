@@ -10,7 +10,7 @@ import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, replied, repliesIn } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 
@@ -29,8 +29,8 @@ real("a chat over its life", () => {
 	const faux = fauxProvider({ provider: "faux", models: [{ id: "m", contextWindow: 116_000 }, { id: "cheap", contextWindow: 116_000 }] });
 	const prompts: string[] = [];
 	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
-	// A reply that does not end the turn: the turn ends with the send `say` adds.
-	const reply = (message: string) => toolUse(fauxToolCall("send_to_user", { message, complete: false }));
+	// A turn's reply: the text of its last answer, which ends it.
+	const reply = (message: string) => fauxAssistantMessage(message);
 	/** A response that notes every message it was asked with. */
 	const asked = (build: () => ReturnType<typeof fauxAssistantMessage>) => (ctx: { messages?: unknown[] }) => (prompts.push(JSON.stringify(ctx.messages ?? [])), build());
 
@@ -42,11 +42,12 @@ real("a chat over its life", () => {
 	};
 	const say = async (chat: string, words: string, ...script: unknown[]) => {
 		const id = ++n;
-		// A turn ends by sending its answer, except background work, which may stay silent.
+		// A turn ends with its reply, except background work, which may stay silent: with nothing scripted it answers `done`, or `NO_REPLY` for a scheduled task.
 		const background = words.startsWith("[Scheduled task");
 		// What the model is asked for decides the answer: pi's own request to summarise a chat (compaction starts when the prompt and the chat pass its thresholds, which a longer prompt moves) is answered
-		// with the summary, and every other request takes the next of the script, then the send that ends the turn.
-		const queue: unknown[] = [...script, ...(background ? [] : [toolUse(fauxToolCall("send_to_user", { message: `done ${id}` }))])];
+		// with the summary, and every other request takes the next of the script.
+		const queue: unknown[] = script.length > 0 ? [...script] : [fauxAssistantMessage(background ? "NO_REPLY" : `done ${id}`)];
+		const before = repliesIn(await transcript(chat)).length;
 		const answer = (ctx: { messages?: unknown[] }) => {
 			if (JSON.stringify(ctx.messages?.[0] ?? "").includes("context summarization assistant")) return fauxAssistantMessage("SUMMARY: the person sent alpha words and beta words.");
 			const next = queue.shift() ?? fauxAssistantMessage(`ended ${id}`);
@@ -54,7 +55,7 @@ real("a chat over its life", () => {
 		};
 		faux.setResponses(Array(40).fill(answer) as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `m-${id}`, text: words })).status).toBe(202);
-		await waitFor(`the turn "${words.slice(0, 20)}" to end`, async () => ((background ? JSON.stringify(await transcript(chat)).includes(`ended ${id}`) : sentAndAnswered(await transcript(chat), `done ${id}`)) ? true : undefined), 60_000);
+		await waitFor(`the turn "${words.slice(0, 20)}" to end`, async () => (repliesIn(await transcript(chat)).length > before ? true : undefined), 60_000);
 	};
 	/** How full the chat's context is, once Live has projected what the runtime counted. */
 	const contextOf = async (chat: string, until: (tokens: number) => boolean = () => true) =>
@@ -99,7 +100,7 @@ real("a chat over its life", () => {
 		expect((await web.call("POST", `/api/sessions/${chat}/read`)).status).toBe(200);
 		expect((await listed(chat)).unread).toBe(false);
 		expect((await sidebar()).unread).toBe(false);
-		// A background turn that sends nothing leave it read; the next reply makes it unread again.
+		// A background turn that answers NO_REPLY leaves it read; the next reply makes it unread again.
 		await say(chat, "[Scheduled task: tidy] and again");
 		expect((await listed(chat)).unread).toBe(false);
 		await say(chat, "one more", reply("Here you go."));
@@ -185,7 +186,7 @@ real("a chat over its life", () => {
 		// A chat at work is refused, and nothing is compacted.
 		let release!: () => void;
 		const held = new Promise<void>((resolve) => (release = resolve));
-		faux.setResponses([async () => (await held, toolUse(fauxToolCall("send_to_user", { message: "Slow." })))] as never);
+		faux.setResponses([async () => (await held, fauxAssistantMessage("Slow."))] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "compact-busy", text: "slowly" })).status).toBe(202);
 		expect(await compact()).toMatchObject({ status: 409, json: { error: "busy" } });
 		// The sidebar projection follows the runtime a little behind. Waiting on the sidebar snapshot (which reads `sidebar_session_projection` directly, not the inbox) ensures the projection
@@ -193,7 +194,7 @@ real("a chat over its life", () => {
 		await waitFor("the sidebar projection to show the chat at work", async () => ((await sidebarOf(chat))?.busy === true ? true : undefined), 30_000);
 		expect((await listed(chat)).busy).toBe(true);
 		release();
-		await waitFor("the slow turn to end", async () => (sentAndAnswered(await transcript(chat), "Slow.") ? true : undefined), 60_000);
+		await waitFor("the slow turn to end", async () => (replied(await transcript(chat), "Slow.") ? true : undefined), 60_000);
 		expect((await transcript(chat)).some((e) => e.kind.includes("compaction"))).toBe(false);
 		await waitFor("the chat to be idle", async () => ((await sidebarOf(chat))?.busy === false && (await listed(chat)).busy === false && (await web.call("GET", `/api/sessions/${chat}/pending`)).json.commands.every((c: { inboxAccepted: boolean }) => !c.inboxAccepted) ? true : undefined), 30_000);
 		// Idle, it is compacted: the model is asked to summarise, the summary is in the transcript, and the context is smaller.

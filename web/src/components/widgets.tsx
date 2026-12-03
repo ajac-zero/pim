@@ -1,3 +1,5 @@
+import { widgetNamesIn } from "@pim/shared/widgets";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { useI18n } from "~/components/i18n";
@@ -9,6 +11,7 @@ import type {
   WidgetListItem,
   WidgetProgressItem,
 } from "~/lib/pim-api";
+import { pim } from "~/lib/pim-api";
 import { cn } from "~/lib/utils";
 
 /**
@@ -179,6 +182,49 @@ export function SentWidgets({
             />
           ))}
     </div>
+  );
+}
+
+/**
+ * A ```widget block of a reply: the widgets it names, drawn from the person's data as it is when they read it, so a widget is not a snapshot of what was true when the agent wrote it. While
+ * the reply is still arriving, or until they are loaded, each is a placeholder. A name the chat can't show, or a chat that shows none (someone else's agent's), is the block's own code with a note.
+ */
+export function WidgetBlock({
+  source,
+  chat,
+  streaming,
+  fallback,
+}: {
+  source: string;
+  chat: string | undefined;
+  streaming: boolean;
+  fallback: ReactNode;
+}) {
+  const { t } = useI18n();
+  const refs = widgetNamesIn(source);
+  const { data, isError } = useQuery({
+    queryKey: ["widgets", chat, refs],
+    queryFn: () => pim.widgets(chat as string, refs),
+    enabled: chat !== undefined && !streaming && refs.length > 0,
+    staleTime: 30_000,
+  });
+  const missing =
+    data !== undefined && refs.some((ref) => !data.some((w) => w.id === ref));
+  if (refs.length === 0 || chat === undefined || isError || missing) {
+    return (
+      <div className="my-4 min-w-0">
+        <p className="mb-1 text-[13px] text-muted-foreground">
+          {t("widgetNotDrawn")}
+        </p>
+        {fallback}
+      </div>
+    );
+  }
+  return (
+    <SentWidgets
+      requested={refs.length}
+      widgets={streaming || data === undefined ? null : data}
+    />
   );
 }
 

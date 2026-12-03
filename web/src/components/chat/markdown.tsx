@@ -27,6 +27,7 @@ import { AgentIcon } from "~/components/agent-icon";
 import {
   Diagram,
   isReplyBlock,
+  Reply,
   ReplyBlock,
 } from "~/components/chat/reply-blocks";
 import { isUiBlock, UiBlock } from "~/components/chat/ui-block";
@@ -41,6 +42,7 @@ import {
   CodeBlockHeader,
   CodeBlockTitle,
 } from "~/components/ui/code-block";
+import { WidgetBlock } from "~/components/widgets";
 import {
   type CanvasSearch,
   computerAppTab,
@@ -823,6 +825,7 @@ function slotted(text: string, fences: readonly UiFence[]): string {
 function Fence(props: ComponentProps<"code">) {
   const { className, children } = props;
   const { safe, drawings, ui } = useContext(Fences);
+  const reply = useContext(Reply);
   // The whole of the language: `ui-response` is not `ui`.
   const match = /language-(\S+)/.exec(String(className ?? ""));
   const language = (match?.[1] ?? "text") as BundledLanguage;
@@ -848,6 +851,16 @@ function Fence(props: ComponentProps<"code">) {
   }
   if (isReplyBlock(language)) {
     return <ReplyBlock kind={language} source={source} fallback={code} />;
+  }
+  if ((language as string) === "widget") {
+    return (
+      <WidgetBlock
+        source={source}
+        chat={reply.chat}
+        streaming={reply.streaming}
+        fallback={code}
+      />
+    );
   }
   if (isUiBlock(language)) {
     // Which of the text's ui fences it is, from the info string `slotted` wrote; a fence it didn't find (inside a quote, say) has none.

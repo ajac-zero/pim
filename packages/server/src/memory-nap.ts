@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { App } from "@pim/app/app";
+import { replyOfMessage } from "@pim/shared/transcript";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import { PgPiStorage } from "@pim/runtime/storage";
 import type { Pool } from "pg";
@@ -33,7 +34,7 @@ const SYSTEM = [
 type Candidate = { owner_id: string; public_chat_id: string; title: string | null; agent_id: string | null; updated_at: Date };
 type Piece = { type?: string; text?: string; name?: string; arguments?: { message?: unknown } };
 
-/** What the person said and what their agent sent them, one turn after another (what the agent only thought, and tool calls other than `send_to_user`, are left out); a long chat keeps its latest part. */
+/** What the person said and what their agent replied, one turn after another (what the agent only thought, its progress notes and its tool calls are left out); a long chat keeps its latest part. */
 export function chatText(entries: readonly { model?: readonly any[] | undefined }[]): string {
 	const turns: string[] = [];
 	for (const message of entries.flatMap((e) => e.model ?? [])) {
@@ -43,7 +44,10 @@ export function chatText(entries: readonly { model?: readonly any[] | undefined 
 			if (body === "") continue;
 			turns.push(from ? `${from[1]}: ${body.slice(from[0].length).trim()}` : body.startsWith("[") ? `Event: ${body}` : `Person: ${body}`);
 		} else if (message.role === "assistant" && Array.isArray(message.content)) {
-			for (const part of message.content as Piece[]) {
+			const reply = replyOfMessage(message);
+			if (reply !== undefined) turns.push(`Assistant: ${reply}`);
+			// A chat from before agents answered in plain text holds what they sent.
+			else for (const part of message.content as Piece[]) {
 				const sent = part.type === "toolCall" && part.name === "send_to_user" ? part.arguments?.message : undefined;
 				if (typeof sent === "string" && sent.trim() !== "") turns.push(`Assistant: ${sent.trim()}`);
 			}

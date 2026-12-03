@@ -8,7 +8,7 @@ The Cloudflare version of Pim let a deployment add *extensions* in code (a `pim.
 
 | Layer | What it is | Where |
 | --- | --- | --- |
-| Core | How every space works: talking through `send_to_user`, approvals, honesty, time. No space's instructions change it | The core preamble in [`packages/server/src/agent-prompts.ts`](../packages/server/src/agent-prompts.ts) |
+| Core | How every space works: replying in plain text (the person reads the final answer; `NO_REPLY` when a background run has nothing to say), approvals, honesty, time. No space's instructions change it | The core preamble in [`packages/server/src/agent-prompts.ts`](../packages/server/src/agent-prompts.ts) |
 | Abilities | Tools, prompt sections and background work every space has: schedules and triggers, memory, apps, tasks, the web, the computer, coding, connectors; and actions that ask first | `packages/server/src/*-tools.ts`, registered by [`agent-host.ts`](../packages/server/src/agent-host.ts) |
 | Agents | What a person talks with: a name and their own instructions and connectors on top of how Pim's assistant works. Stored data, made in the app or by the agent | Your agents |
 
@@ -46,24 +46,23 @@ Drive reads only the files the person picks for Pim, on Pim's page `/app-pages/g
 
 ## Widgets
 
-A widget is data of a kind the web app knows how to draw ([`agent-widgets.ts`](../packages/server/src/agent-widgets.ts)). Its loader runs on the server, in the person's own space, when an agent sends it with a message. No code runs in the browser.
+A widget is data of a kind the web app knows how to draw ([`agent-widgets.ts`](../packages/server/src/agent-widgets.ts)). Its loader runs on the server, in the person's own space, when the app draws a reply that names it. No code runs in the browser.
 
 | Kind | Items | Drawn as |
 | --- | --- | --- |
 | `list` | `{ title, detail?, time?, link? }` | Rows. `time` is ISO 8601, shown in the person's language and time zone |
 | `progress` | `{ title, value, max, detail?, link? }` | A bar with `value/max`, and the detail under it |
 
-A `link` is `{ chat }` or `{ artifact }`: the item opens it. `{ artifact, chat }` opens the app beside that chat. (`artifact` is still the key's name in the code.) The built-in widgets are `pim.schedule/upcoming` and `pim.memory/recent`. Each shows what belongs to the chat's agent: `pim.memory/recent` shows the newest memories of the [scopes](reference.md#scopes) it reads, so the majordomo's shows all of them. A widget that throws shows as failed, with the error logged; the message's other widgets still load.
+A `link` is `{ chat }` or `{ artifact }`: the item opens it. `{ artifact, chat }` opens the app beside that chat. (`artifact` is still the key's name in the code.) The built-in widgets are `pim.schedule/upcoming` and `pim.memory/recent`. Each shows what belongs to the chat's agent: `pim.memory/recent` shows the newest memories of the [scopes](reference.md#scopes) it reads, so the majordomo's shows all of them. A widget that throws shows as failed, with the error logged; the reply's other widgets still load.
 
-The model reads a `widgets` section listing the ones the chat can show, each with its description. It names them in `send_to_user`'s `widgets`, up to four, instead of retyping what they show.
+The model reads in its `replying` section which widgets the chat can show, each with its description. It names them in a ` ```widget ` block of its reply, one name to a line, up to four, instead of retyping what they show.
 
-- **Loaded once, when sent.** A message and its widgets always agree, as the person sees it later.
-- **The model sees what was shown.** The tool's result holds the widgets' content, which the app draws from, so the model knows what the person is looking at.
-- **Mistakes come back to the model.** A widget the chat can't show refuses the whole message, and says which widgets it can show. Nothing reaches the person, and the model tries again within the turn.
-- **Text where they can't be drawn.** An email gets them as Markdown under the message, and so does an API client's `replies`.
-- **Not in visits or tasks' conversations**: a guest never sees the host's data in a widget, and an agent at work on a task doesn't talk to the person.
+- **Loaded when read.** The app asks for the widgets as it draws the reply (`GET /api/sessions/:id/widgets?ref=…`), so a widget shows what is true then, not what was true when the agent wrote the reply. Nothing is kept with the message.
+- **Mistakes stay visible.** A name the chat can't show, or a block that can't be loaded, is drawn as the block's own code with a note; the reply is not refused and the model isn't told.
+- **Text where they can't be drawn.** An email, an API client's `replies`, a public link's copy and a notification leave the block out; `email_me` sends the widgets it names as Markdown under the message.
+- **Not in visits or tasks' conversations**: a guest never sees the host's data in a widget (the route answers `404` for a chat with someone else's agent, and that chat's prompt doesn't offer them), and an agent at work on a task doesn't talk to the person.
 
-Beyond widgets, a message can carry interactive blocks the agent writes in the `ui` language (see [Interactive blocks](reference.md#interactive-blocks)).
+Beyond widgets, a reply can carry interactive blocks the agent writes in the `ui` language (see [Interactive blocks](reference.md#interactive-blocks)).
 
 ## Themes
 

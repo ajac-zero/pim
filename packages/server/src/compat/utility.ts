@@ -11,7 +11,7 @@ import type { App } from "@pim/app/app";
 import type { Principal } from "@pim/contracts/identity";
 import { transcriptPage } from "@pim/live/projections/snapshots";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
-import { HANDOFF, INTRODUCTION, isDeliveryReminder, type TranscriptMessage } from "@pim/shared/transcript";
+import { HANDOFF, INTRODUCTION, isReplyReminder, replyOfProjected, sentOfCall, type TranscriptMessage } from "@pim/shared/transcript";
 
 type Env = Record<string, string | undefined>;
 type ModelRef = { provider: string; id: string };
@@ -73,22 +73,25 @@ export const SUGGEST_PROMPTS: UtilityTask = {
 	maxTokens: 300,
 };
 
-/** What the person said and what their agent sent them, one turn after another; events Pim delivers, tool calls and private notes are left out. A long one keeps its latest `limit` characters. */
+/** What the person said and what their agent replied, one turn after another; events Pim delivers, tool calls and progress notes are left out. A long one keeps its latest `limit` characters. */
 export function conversationText(messages: readonly TranscriptMessage[], limit: number): string {
 	const turns: string[] = [];
 	for (const message of messages) {
 		const body = message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n").trim();
 		if (message.role === "user") {
-			if (body === "" || isDeliveryReminder(body) || body.startsWith(INTRODUCTION)) continue;
+			if (body === "" || isReplyReminder(body) || body.startsWith(INTRODUCTION)) continue;
 			const handoff = HANDOFF.exec(body);
 			turns.push(handoff ? `${handoff[1]}: ${body.slice(handoff[0].length).trim()}` : `${body.startsWith("[") ? "Event" : "Person"}: ${body}`);
 		} else if (message.compaction) {
 			if (body !== "") turns.push(`Earlier in this chat: ${body}`);
 		} else if (message.role === "assistant") {
-			for (const part of message.parts) {
+			const reply = replyOfProjected(message);
+			if (reply !== undefined) turns.push(`Assistant: ${reply}`);
+			// A chat from before agents answered in plain text holds what they sent.
+			else for (const part of message.parts) {
 				if (part.type !== "tool-call" || part.name !== "send_to_user") continue;
-				const sent = (part.arguments as { message?: unknown } | null)?.message;
-				if (typeof sent === "string" && sent.trim() !== "") turns.push(`Assistant: ${sent.trim()}`);
+				const sent = sentOfCall(part.arguments);
+				if (sent !== undefined) turns.push(`Assistant: ${sent.trim()}`);
 			}
 		}
 	}

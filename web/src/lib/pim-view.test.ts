@@ -1,8 +1,8 @@
 import type { AgentEvent, EntryRecord } from "@earendil-works/pi-durable";
 import {
-  DELIVERY_REMINDER,
   FILE_CHANGES,
   INTRODUCTION,
+  REPLY_REMINDER,
 } from "@pim/shared/transcript";
 import { describe, expect, it } from "vitest";
 import type { FunctionCallItem } from "~/lib/openresponses";
@@ -11,6 +11,7 @@ import {
   codingNoticeOf,
   conversationMarkdown,
   EMPTY_STREAM,
+  emailOf,
   layoutThread,
   noticeOf,
   projectEntry,
@@ -108,6 +109,10 @@ function describeEntries(entries: readonly ThreadEntry[]): string[] {
   });
 }
 
+/** The harness's reminder in chats from before agents answered in plain text. */
+const DELIVERY_REMINDER =
+  "[Delivery required] Use send_to_user to deliver your answer now.";
+
 const run = (events: AgentEvent[], from: StreamState = EMPTY_STREAM) =>
   reduceAll(from, events);
 
@@ -119,13 +124,14 @@ describe("snapshot", () => {
           user(1, `${INTRODUCTION} The person just joined.`),
           user(2, "Please answer."),
           user(3, DELIVERY_REMINDER),
-          user(4, `Why does it say ${INTRODUCTION}?`),
+          user(4, REPLY_REMINDER),
+          user(5, `Why does it say ${INTRODUCTION}?`),
         ],
       }),
     ]);
     expect(describeEntries(state.view.entries)).toEqual([
       "2 user: Please answer.",
-      `4 user: Why does it say ${INTRODUCTION}?`,
+      `5 user: Why does it say ${INTRODUCTION}?`,
     ]);
   });
 
@@ -396,8 +402,8 @@ describe("streaming a message Pim sends", () => {
 /** Rows as compact strings: the entries each holds, by key. */
 function describeRows(rows: ReturnType<typeof layoutThread>): string[] {
   return rows.map((row) =>
-    row.kind === "sent"
-      ? `sent ${row.key}: ${row.sent.message}`
+    row.kind === "reply"
+      ? `reply ${row.key}: ${row.text}`
       : `${row.kind} ${row.key}`,
   );
 }
@@ -434,7 +440,7 @@ describe("layoutThread", () => {
         toolResult(5, "m", "Sent."),
         assistant(6, [{ type: "text", text: "Told them." }]),
       ]),
-    ).toEqual(["entry 1", "sent 4:0: It's sunny."]);
+    ).toEqual(["entry 1", "reply 4:0: It's sunny."]);
   });
 
   it("shows the provenance the server kept with each send, and says it is unknown for a send that has none", () => {
@@ -457,7 +463,7 @@ describe("layoutThread", () => {
       { shown: () => false },
     );
     expect(
-      rows.flatMap((row) => (row.kind === "sent" ? [row.provenance] : [])),
+      rows.flatMap((row) => (row.kind === "reply" ? [row.provenance] : [])),
     ).toEqual([kept, { emitter: null, contributors: [], complete: false }]);
   });
 
@@ -479,7 +485,7 @@ describe("layoutThread", () => {
     );
     expect(
       rows.map((row) =>
-        row.kind === "sent"
+        row.kind === "reply"
           ? row.at
           : row.kind === "entry" && row.entry.kind === "item"
             ? row.entry.at
@@ -546,7 +552,7 @@ describe("layoutThread", () => {
           { type: "text", text: "The answer is 42." },
         ]),
       ]),
-    ).toEqual(["entry 1", "sent 2:0: I’ll look into it."]);
+    ).toEqual(["entry 1", "reply 2:0: I’ll look into it."]);
   });
 
   it("lets work Pim gave itself stay silent", () => {
@@ -558,7 +564,7 @@ describe("layoutThread", () => {
         user(4, "[Scheduled task] Check the price."),
         assistant(5, [{ type: "text", text: "Unchanged; nothing to say." }]),
       ]),
-    ).toEqual(["entry 1", "sent 2:0: Will do.", "entry 4"]);
+    ).toEqual(["entry 1", "reply 2:0: Will do.", "entry 4"]);
   });
 
   it("hides a message the tool refused: it never reached the person", () => {
@@ -595,7 +601,7 @@ describe("layoutThread", () => {
           refused: (call) => failed.has(call.call_id),
         }),
       ),
-    ).toEqual(["entry 1", "sent 4:0: No ledger here."]);
+    ).toEqual(["entry 1", "reply 4:0: No ledger here."]);
   });
 
   it("keeps user-facing approval and artifact surfaces without exposing surrounding tool work", () => {
@@ -620,6 +626,209 @@ describe("layoutThread", () => {
         (call) => ["http_request", "artifact_create"].includes(call.name),
       ),
     ).toEqual(["entry 1", "entry 2:1", "entry 2:3"]);
+  });
+});
+
+describe("an agent's reply as plain text", () => {
+  /** What the Runner writes: an answer marked as written in plain text. */
+  const said = (
+    id: number,
+    content: unknown[],
+    fields: Record<string, unknown> = {},
+  ) =>
+    assistant(id, content, {
+      directReply: true,
+      stopReason: "stop",
+      ...fields,
+    });
+  const text = (t: string) => ({ type: "text", text: t });
+  const search = {
+    type: "toolCall",
+    id: "s",
+    name: "web_search",
+    arguments: { query: "Private search terms" },
+  };
+  const work = { running: false };
+  const rows = (entries: EntryRecord[], running = false) =>
+    layoutThread(run([snapshot({ entries })]).view.entries, {
+      shown: () => false,
+      work: { ...work, running },
+    });
+  const kinds = (list: ReturnType<typeof layoutThread>) =>
+    list.map((row) =>
+      row.kind === "reply"
+        ? `reply ${row.key}: ${row.text}`
+        : row.kind === "work"
+          ? `work ${row.steps.map((step) => (step.said ? `said(${step.text})` : (step.tool ?? step.text))).join(",")}`
+          : `entry ${row.key}`,
+    );
+
+  it("is the text of the turn's final answer, and the text before it, beside tool calls or in an earlier message, is a note in the work", () => {
+    expect(
+      kinds(
+        rows([
+          user(1, "Weather?"),
+          said(2, [
+            { type: "thinking", thinking: "**Checking**\n\nPrivate." },
+            text("Let me look."),
+            search,
+          ]),
+          toolResult(3, "s", "sunny"),
+          said(4, [text("Half an answer")]),
+          user(5, REPLY_REMINDER),
+          said(6, [text("It's sunny.")]),
+        ]),
+      ),
+    ).toEqual([
+      "entry 1",
+      "work Checking,said(Let me look.),web_search,said(Half an answer)",
+      "reply 6:0: It's sunny.",
+    ]);
+  });
+
+  it("is only a message the Runner marked: an older chat's text stays private, and a failed answer's is no reply", () => {
+    expect(
+      kinds(
+        rows([
+          user(1, "Hi"),
+          assistant(2, [text("Private note from before.")], {
+            stopReason: "stop",
+          }),
+          user(3, "Again"),
+          said(4, [text("Cut off")], { stopReason: "error" }),
+        ]),
+      ),
+    ).toEqual(["entry 1", "entry 3"]);
+  });
+
+  it("is nothing when it is NO_REPLY, but the work before it still shows", () => {
+    expect(
+      kinds(
+        rows([
+          user(1, "[Scheduled task] check the news"),
+          said(2, [search]),
+          toolResult(3, "s", "nothing new"),
+          said(4, [text(" NO_REPLY\n")]),
+        ]),
+      ),
+    ).toEqual(["entry 1", "work web_search"]);
+  });
+
+  it("keeps the model chip: the provenance the server kept with the message", () => {
+    const neon = { provider: "ai-gateway", model: "gemini-4-neon" };
+    const kept = { emitter: neon, contributors: [neon], complete: true };
+    const list = layoutThread(
+      [
+        ...projectMessage(
+          {
+            role: "assistant",
+            directReply: true,
+            provenance: kept,
+            content: [text("Hi")],
+          } as never,
+          "2",
+        ),
+        ...projectMessage({ role: "user", content: "Next" } as never, "3"),
+        ...projectMessage(
+          {
+            role: "assistant",
+            directReply: true,
+            content: [text("Older")],
+          } as never,
+          "4",
+        ),
+      ],
+      { shown: () => false },
+    );
+    expect(
+      list.flatMap((row) => (row.kind === "reply" ? [row.provenance] : [])),
+    ).toEqual([kept, { emitter: null, contributors: [], complete: false }]);
+  });
+
+  it("draws a reply while it streams, hides what may still become NO_REPLY, and folds the text into the work when a tool call follows it", () => {
+    const streaming = (changes: unknown[]) =>
+      run([
+        snapshot({ entries: [user(1, "hi")] }),
+        event({ type: "run_start", inputs: ["s1"] }),
+        event({
+          type: "message_start",
+          message: { role: "assistant", content: [] },
+        }),
+        event({ type: "message_update", changes }),
+      ]);
+    const layoutOf = (state: StreamState) =>
+      kinds(
+        layoutThread([...state.view.entries, ...state.view.live], {
+          shown: () => false,
+          work: { running: true },
+        }),
+      );
+    const start = { type: "text_start", contentIndex: 0, block: text("Sun") };
+    expect(layoutOf(streaming([start]))).toEqual([
+      "entry 1",
+      "reply live:0: Sun",
+    ]);
+    expect(
+      layoutOf(
+        streaming([
+          { type: "text_start", contentIndex: 0, block: text("NO_RE") },
+        ]),
+      ),
+    ).toEqual(["entry 1"]);
+    expect(
+      layoutOf(
+        streaming([
+          start,
+          { type: "toolcall_start", contentIndex: 1, block: search },
+        ]),
+      ),
+    ).toEqual(["entry 1", "work said(Sun),web_search"]);
+  });
+
+  it("shows an email the agent sent as a call of its own, not a step of the work", () => {
+    const email = {
+      type: "toolCall",
+      id: "e",
+      name: "email_me",
+      arguments: { message: "The report", title: "Report" },
+    };
+    const list = layoutThread(
+      run([
+        snapshot({
+          entries: [
+            user(1, "Email it"),
+            said(2, [email]),
+            toolResult(3, "e", "Emailed it to a@b.c."),
+            said(4, [text("Done.")]),
+          ],
+        }),
+      ]).view.entries,
+      { shown: (call) => call.name === "email_me", work: { running: false } },
+    );
+    expect(kinds(list)).toEqual(["entry 1", "entry 2:0", "reply 4:0: Done."]);
+    expect(
+      emailOf(
+        list[1]?.kind === "entry" && list[1].entry.kind === "item"
+          ? (list[1].entry.item as FunctionCallItem)
+          : ({} as FunctionCallItem),
+      ),
+    ).toEqual({ subject: "Report", text: "The report" });
+  });
+
+  it("reads as the conversation does in the copied Markdown", () => {
+    const entries = run([
+      snapshot({
+        entries: [
+          user(1, "Weather?"),
+          said(2, [text("Looking."), search]),
+          toolResult(3, "s", "sunny"),
+          said(4, [text("Sunny.")]),
+        ],
+      }),
+    ]).view.entries;
+    expect(conversationMarkdown(entries, "Pim")).toBe(
+      "## User\n\nWeather?\n\n---\n\n## Agent: Pim\n\nSunny.",
+    );
   });
 });
 
@@ -684,7 +893,7 @@ describe("work rows", () => {
         time: { thinking: 5_000, tools: 1_000, approvals: 0 },
         live: false,
       },
-      expect.objectContaining({ kind: "sent", key: "4:0", at: 7_000 }),
+      expect.objectContaining({ kind: "reply", key: "4:0", at: 7_000 }),
     ]);
     // Never the reasoning's text, a tool's arguments or its results.
     for (const secret of [
@@ -1562,7 +1771,7 @@ describe("a model that was asked again or replaced", () => {
     expect(told).toHaveLength(plain.length + 2);
     expect(others).toEqual(plain);
     expect(
-      told.flatMap((row) => (row.kind === "sent" ? [row.provenance] : [])),
+      told.flatMap((row) => (row.kind === "reply" ? [row.provenance] : [])),
     ).toEqual([kept]);
     // It is shown where it happened, before the work of its answer.
     expect(describeRows(told).slice(0, 4)).toEqual([

@@ -32,8 +32,8 @@ live("projections over PostgreSQL", () => {
 		await outbox.entry(P1, ADA, C1, user(10, "hello"));
 		await outbox.commit(P1, ADA, C1, "chat.meta", { title: "Greeting", busy: true, updatedAt: 5 });
 		await outbox.entry(P1, ADA, C1, assistant(11, "Hi th"), true);
-		await outbox.entry(P1, ADA, C1, assistant(11, "Hi there", [{ type: "toolCall", id: "call-1", name: "send_to_user", arguments: { a: 1 } }]));
-		await outbox.entry(P1, ADA, C1, entry(12, "pi.message", { role: "toolResult", toolCallId: "call-1", toolName: "send_to_user", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 1012 }));
+		await outbox.entry(P1, ADA, C1, assistant(11, "Hi there", [{ type: "toolCall", id: "call-1", name: "say", arguments: { a: 1 } }]));
+		await outbox.entry(P1, ADA, C1, entry(12, "pi.message", { role: "toolResult", toolCallId: "call-1", toolName: "say", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 1012 }));
 		await outbox.entry(P1, ADA, C1, entry(13, "pi.compaction", { role: "user", content: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nThey said hello.\n</summary>", timestamp: 1013 }));
 		await outbox.commit(P1, ADA, C1, "chat.ui_state", { entryId: "11", block: "form", state: { picked: 2 } });
 		await outbox.commit(P1, ADA, C1, "chat.meta", { busy: false, stalled: false, updatedAt: 9, summary: { agent: "Majordomo" } });
@@ -86,7 +86,7 @@ live("projections over PostgreSQL", () => {
 	it("keeps the provenance the server worked out with the message it is for, on the streaming partial and the stored message, so a page of older messages carries it as well as the newest", async () => {
 		const neon = { provider: "ai-gateway", model: "gemini-4-neon" };
 		const behind = { emitter: neon, contributors: [{ provider: "openai", model: "gpt-6-sol" }, neon], complete: true };
-		const send = (id: number, call: string) => entry(id, "pi.message", { role: "assistant", content: [{ type: "toolCall", id: call, name: "send_to_user", arguments: { message: "Hi" } }], stopReason: "toolUse", timestamp: 1000 + id });
+		const send = (id: number, call: string) => entry(id, "pi.message", { role: "assistant", content: [{ type: "toolCall", id: call, name: "say", arguments: { message: "Hi" } }], stopReason: "toolUse", timestamp: 1000 + id });
 		await outbox.entry(P1, ADA, C1, user(10, "hello"));
 		await outbox.commit(P1, ADA, C1, "chat.entry", { entry: send(-1, "c1"), partial: true, provenance: { c1: behind } });
 		await outbox.commit(P1, ADA, C1, "chat.entry", { entry: send(11, "c1"), replaces: "-1", provenance: { c1: behind } });
@@ -107,6 +107,22 @@ live("projections over PostgreSQL", () => {
 			["12", null],
 		]);
 		expect(older.messages.map((m) => [m.id, provenance(m) ?? null])).toEqual([["10", null]]);
+	});
+
+	it("keeps the provenance of a reply with the message it is the text of, and the mark that it was written in plain text", async () => {
+		const neon = { provider: "ai-gateway", model: "gemini-4-neon" };
+		const behind = { emitter: neon, contributors: [neon], complete: true };
+		const said = (id: number) => entry(id, "pi.message", { role: "assistant", content: [{ type: "text", text: "Hi" }], stopReason: "stop", directReply: true, timestamp: 1000 + id });
+		await outbox.entry(P1, ADA, C1, user(10, "hello"));
+		await outbox.commit(P1, ADA, C1, "chat.entry", { entry: said(11), replyProvenance: behind });
+		await outbox.entry(P1, ADA, C1, said(12));
+		await new Projector(db.pool).drainAll();
+		const whole = (await transcriptPage(db.pool, ADA, C1)).messages;
+		expect(whole.map((m) => [m.id, m.role === "assistant" ? (m.directReply ?? null) : null, m.role === "assistant" ? (m.provenance ?? null) : null])).toEqual([
+			["10", null, null],
+			["11", true, behind],
+			["12", true, null],
+		]);
 	});
 
 	it("is idempotent: applying commits again, from one projector or two at once, changes nothing", async () => {

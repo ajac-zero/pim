@@ -46,8 +46,8 @@ const standIn: typeof fetch = async (url, init) => {
 	return new Response(null, { status: answer });
 };
 
-/** What the runtime commits for a chat: the person's message and the agent's `send_to_user` call. Only then does the Runner report the reply. */
-async function agentSays(who: string, message: string, options: { personAsked?: boolean; commit?: boolean } = {}) {
+/** What the runtime commits for a chat: the person's message and the agent's answer, whose text is its reply. Only then does the Runner mark the reply. */
+async function agentSays(who: string, message: string, options: { personAsked?: boolean; commit?: boolean; legacy?: boolean } = {}) {
 	const { ownerId, chat } = people[who]!;
 	const row = (await stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0];
 	await stack.admin.query("INSERT INTO pim_runtime.partitions (owner_id, partition_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [ownerId, row.partition_id]);
@@ -56,7 +56,7 @@ async function agentSays(who: string, message: string, options: { personAsked?: 
 	const next = Number((await stack.admin.query("SELECT coalesce(max(id), 0) + 1 AS n FROM pim_runtime.entries WHERE owner_id = $1", [ownerId])).rows[0].n);
 	const records = [
 		...(options.personAsked === false ? [] : [{ role: "user", content: "hello" }]),
-		...(options.commit === false ? [] : [{ role: "assistant", content: [{ type: "toolCall", id: `c${next}`, name: "send_to_user", arguments: { message } }] }]),
+		...(options.commit === false ? [] : [options.legacy ? { role: "assistant", content: [{ type: "toolCall", id: `c${next}`, name: "send_to_user", arguments: { message } }] } : { role: "assistant", content: [{ type: "text", text: message }], stopReason: "stop", directReply: true }]),
 	];
 	for (const [i, model] of records.entries()) {
 		await stack.admin.query("INSERT INTO pim_runtime.entries (owner_id, partition_id, id, conversation_id, commit_seq, record) VALUES ($1,$2,$3,$4,$3,$5)", [ownerId, row.partition_id, next + i, Number(row.conversation_id) + 100, JSON.stringify({ id: next + i, kind: "pi.message", model: [model] })]);
@@ -101,14 +101,28 @@ afterAll(async () => {
 });
 
 describe("what is read from committed entries", () => {
-	it("finds the agent's last message, whether the person spoke since the one before it, and whether @name names the person", () => {
+	it("finds the agent's reply, whether the person spoke since the one before it, and whether @name names the person", () => {
 		const user = { model: [{ role: "user", content: "hi" }] };
-		const say = (message: string) => ({ model: [{ role: "assistant", content: [{ type: "text", text: "thinking" }, { type: "toolCall", id: "x", name: "send_to_user", arguments: { message } }] }] });
+		const say = (message: string) => ({ model: [{ role: "assistant", content: [{ type: "text", text: message }], stopReason: "stop", directReply: true }] });
 		expect(lastSaid([say("two"), user, say("one")])).toEqual({ message: "two", asked: true });
 		expect(lastSaid([say("two"), say("one"), user])).toEqual({ message: "two", asked: false });
 		expect(lastSaid([{ model: [{ role: "assistant", content: [{ type: "toolCall", id: "y", name: "other", arguments: {} }] }] }])).toBeUndefined();
 		expect(mentionsPerson("@Ada, a word", ["ada"])).toBe(true);
 		expect(mentionsPerson("mail ada@example.com or @adam", ["ada"])).toBe(false);
+	});
+
+	it("announces the turn's final answer only: not a note beside a tool call, not NO_REPLY, not what an older chat's agent kept private", () => {
+		const turn = (...content: unknown[]) => ({ model: [{ role: "assistant", content, stopReason: "stop", directReply: true }] });
+		const note = turn({ type: "text", text: "Looking it up." }, { type: "toolCall", id: "t", name: "web_search", arguments: {} });
+		const result = { model: [{ role: "toolResult", toolCallId: "t", toolName: "web_search", content: [] }] };
+		const user = { model: [{ role: "user", content: "hi" }] };
+		// Newest first: the answer after the work; with only the note and the tool's result so far, there is nothing to announce yet.
+		expect(lastSaid([turn({ type: "text", text: "It's sunny." }), result, note, user])).toEqual({ message: "It's sunny.", asked: true });
+		expect(lastSaid([result, note, user])).toBeUndefined();
+		expect(lastSaid([turn({ type: "text", text: " NO_REPLY " }), user, turn({ type: "text", text: "An older reply." })])).toBeUndefined();
+		expect(lastSaid([{ model: [{ role: "assistant", content: [{ type: "text", text: "Private notes." }], stopReason: "stop" }] }, user])).toBeUndefined();
+		// A chat from before agents answered in plain text holds its replies in send_to_user calls.
+		expect(lastSaid([result, { model: [{ role: "assistant", content: [{ type: "toolCall", id: "s", name: "send_to_user", arguments: { message: "From before." } }] }] }, user])).toEqual({ message: "From before.", asked: true });
 	});
 });
 

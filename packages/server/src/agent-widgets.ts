@@ -1,13 +1,11 @@
 /**
- * What `send_to_user` shows under a message besides its text: widgets, cards the web app draws from data (`web/src/components/widgets.tsx`). Pim's own are
- * what is scheduled and the newest memories; each is loaded once, as the message is sent, and goes back to the model in the tool's result so it knows what the person saw.
- * A ```ui block in the message is checked by the `ui` language's compiler (`@pim/ui-lang`) first, and a block that cannot be drawn refuses the message, with what to fix.
+ * What a reply shows under its text besides what it says: widgets, cards the web app draws from data (`web/src/components/widgets.tsx`). An agent asks for them in a ```widget block of its
+ * reply, one name per line (`@pim/shared/widgets`). Pim's own are what is scheduled and the newest memories; the web app asks for each as it draws the reply (`GET /api/widgets`), so a widget
+ * shows what is true then, not what was true when the agent wrote it.
  */
 import type { App } from "@pim/app/app";
 import type { Principal } from "@pim/contracts/identity";
-import { closedUiSources, compile } from "@pim/ui-lang";
 
-export const MAX_WIDGETS = 4;
 type Text = string | { en: string; [locale: string]: string };
 type Item = { title: string; detail?: string; time?: string; value?: number; max?: number };
 export type ShownWidget = { id: string; title: Text; empty: Text } & ({ kind: "list" | "progress"; items: Item[] } | { failed: true });
@@ -41,7 +39,7 @@ const OWN_EXTENSIONS: Record<string, { name: string; description: string }> = {
 export const installedExtensions = () =>
 	Object.entries(OWN_EXTENSIONS).map(([id, e]) => ({ id, ...e, widgets: widgetRefs().filter((ref) => ref.startsWith(`${id}/`)) }));
 
-/** The widgets a chat can show, for the tool's description and its refusals. */
+/** The widgets a chat can show, for the prompt that tells the model which ones exist. */
 export const widgetRefs = () => Object.keys(WIDGETS);
 
 /** Loads each widget asked for; one that throws comes back failed and the others still load. */
@@ -55,16 +53,4 @@ export async function loadWidgets(app: App, p: Principal, agentId: string | null
 			return { id, title: w.title, empty: w.empty, failed: true };
 		}
 	}));
-}
-
-/**
- * What is wrong with a message's ```ui blocks, as the model can read and fix. The compiler only warns about what it could not use, such as JSON, which it drops and draws as plain text;
- * a message that shows the person that instead of the piece the model meant is refused, with what to fix, so the model can send it again.
- */
-export function uiDiagnostics(message: string): { error?: string } {
-	for (const body of closedUiSources(message)) {
-		const [d] = compile(body).diagnostics;
-		if (d) return { error: `a \`\`\`ui block${d.line > 0 ? ` (line ${d.line})` : ""} ${d.message}` };
-	}
-	return {};
 }

@@ -1,5 +1,5 @@
 import { codingWakeText } from "@pim/shared/coding-wake";
-import { DELIVERY_REMINDER, NOT_DELIVERED } from "@pim/shared/transcript";
+import { NOT_ANSWERED, REPLY_REMINDER } from "@pim/shared/transcript";
 import { describe, expect, it } from "vitest";
 import { codingNoticeOf, EMPTY_STREAM, layoutThread } from "~/lib/pim-view";
 import {
@@ -12,6 +12,11 @@ import {
   upsertSession,
   type V2Message,
 } from "~/lib/v2-view";
+
+/** What chats from before agents answered in plain text hold: the harness's reminder, and the error of an agent that would not send its reply. */
+const DELIVERY_REMINDER =
+  "[Delivery required] Use send_to_user to deliver your answer now.";
+const NOT_DELIVERED = "The agent did not deliver its reply with send_to_user.";
 
 const user = (id: number, text: string): V2Message => ({
   id: String(id),
@@ -120,6 +125,22 @@ describe("a v2 chat drawn by the same reducer as v1's", () => {
     );
     expect(JSON.stringify(stream.view.entries)).toContain("find my homework");
     expect(JSON.stringify(stream)).toContain(NOT_DELIVERED);
+  });
+
+  it("leaves the harness's reminder to answer out of the chat and shows an unanswered message as the error", () => {
+    const failed: V2Message = {
+      ...assistant(4, ""),
+      parts: [],
+      stopReason: "error",
+      error: NOT_ANSWERED,
+    };
+    const stream = streamOf([
+      user(1, "find my homework"),
+      user(3, REPLY_REMINDER),
+      failed,
+    ]);
+    expect(JSON.stringify(stream.view.entries)).not.toContain("Reply required");
+    expect(stream.view.error).toMatchObject({ problem: "undelivered" });
   });
 
   it("builds the view of a snapshot: messages, a compaction summary, and an answer still being written", () => {
@@ -503,7 +524,7 @@ describe("the provenance a message carries", () => {
     );
   const provenances = (entries: Parameters<typeof layoutThread>[0]) =>
     layoutThread(entries, { shown: () => false }).flatMap((row) =>
-      row.kind === "sent" ? [row.provenance] : [],
+      row.kind === "reply" ? [row.provenance] : [],
     );
 
   it("reaches a message loaded from history and one still streaming, and is unknown for one that kept none", () => {

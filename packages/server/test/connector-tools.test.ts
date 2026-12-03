@@ -14,7 +14,7 @@ import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, replied } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 const TOKEN = "mcp-secret-token";
@@ -93,12 +93,12 @@ real("connector tools", () => {
 		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
 	/** Sends a message, scripting the model; resolves once the turn ended unless it parks. */
 	const send = async (words: string, park: boolean, ...script: unknown[]) => {
-		faux.setResponses([...script, toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
-		if (!park) await waitFor(`the turn "${words}" to end`, async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+		if (!park) await waitFor(`the turn "${words}" to end`, async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
 	};
 	const waiting = () => waitFor("an approval to be filed", async () => (await d.stack.admin.query("SELECT id, tool, args FROM pim_app.approvals WHERE state = 'waiting'")).rows[0], 60_000);
-	const finish = () => waitFor("the turn to end", async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+	const finish = () => waitFor("the turn to end", async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
 	const callNames = () => mcp.calls.map((c) => c.name);
 	/** One agent's permission for a connector's tool, as its page sets it. */
 	const setFor = (agent: string, tool: string, permission: string | null, app = connector) => web.call("PUT", "/api/permissions", { agent, app, tool, permission });

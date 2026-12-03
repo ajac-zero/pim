@@ -1,10 +1,11 @@
 /**
- * What `send_to_user` checks in a reply's Markdown besides its ```ui blocks (`./agent-widgets.ts`), ported from v1 (`src/extensions/messaging.ts`): the fenced blocks the web app draws itself,
- * `cards` (things the agent found, as rows with their images), `gallery` (images in a grid) and `videos` (YouTube videos and video files that play in the chat once the person chooses), each a JSON array
- * of items; the images they show, which must have come from a tool's result in the chat; and the copies Pim keeps of them (`keepImages`), so a reply never loads from a third party.
+ * What Pim knows of a reply's Markdown besides its ```ui blocks, ported from v1 (`src/extensions/messaging.ts`): the fenced blocks the web app draws itself, `cards` (things the agent found, as rows
+ * with their images), `gallery` (images in a grid) and `videos` (YouTube videos and video files that play in the chat once the person chooses), each a JSON array of items; the images a reply
+ * shows, which must have come from a tool's result in the chat, and the addresses of the copies Pim keeps of them (`rewriteImages`), so a reply never loads from a third party.
  * It also reads which ```ui blocks a message holds, for `ui_state` and the route that keeps a block's state.
  */
 import { createHash } from "node:crypto";
+import { maskCode } from "@pim/shared/markdown-code";
 import { closedUiSources, compile, uiBlockIds, type UiProgram } from "@pim/ui-lang";
 
 /** How many images one message can show, in all its blocks. */
@@ -122,17 +123,59 @@ export function blocksAsMarkdown(message: string): string {
 	});
 }
 
-/** The images a reply's blocks show, each once. */
-export const blockImages = (blocks: readonly ReplyBlock[]): string[] => [...new Set(blocks.flatMap((block) => block.items.flatMap((item) => (item.image ? [item.image] : []))))];
-
-/** How an agent is told to write these blocks, as part of `send_to_user`'s message parameter (v1's words). */
+/** How an agent is told to write these blocks, as part of the prompt's section on replying (v1's words). */
 export const REPLY_BLOCKS_GUIDANCE =
-	"To show things you found, such as products, places or pages, put a ```cards block in it, alone on its lines: a JSON array of { title, url?, image?, meta?, text? }, where meta is a short line such as its maker and price. " +
+	"To show things you found, such as products, places or pages, put a ```cards block in your reply, alone on its lines: a JSON array of { title, url?, image?, meta?, text? }, where meta is a short line such as its maker and price. " +
 	"To show pictures, such as an image search's results, put a ```gallery block: a JSON array of { image, caption?, url? }, where url is the page it's from. " +
 	"To show a video, such as an exercise demonstration, put a ```videos block: a JSON array of { url, title? } of YouTube watch, youtu.be or shorts addresses, or https addresses of .mp4, .webm, .m4v or .mov files, of real videos a tool's result gave you, never made up; it plays in the chat only when the person chooses, and other links stay ordinary Markdown links. " +
 	"To show a video file in the person's files, such as one you made or downloaded on their computer, write it as an image by its path, such as ![Demo](/workspace/demo.mp4); it plays in the chat. " +
 	"To draw a diagram, such as a flowchart, a sequence or a timeline, put a ```mermaid block of Mermaid source in it; the person sees it drawn. " +
-	"An image must be an address a tool's result in this chat gave you, such as a page's image from fetch_url, never one you made up; Pim shows a copy of it.";
+	"An image, in one of these blocks or written as Markdown, must be an address a tool's result in this chat gave you, such as a page's image from fetch_url, never one you made up: Pim shows a copy of it, and leaves out any other.";
+
+/** The web addresses of the images a reply's Markdown shows outside code, and its ```cards and ```gallery blocks' items show, each once, in order. */
+export function imagesIn(message: string): string[] {
+	const found: string[] = [];
+	rewriteImages(message, (url) => (found.push(url), url));
+	return [...new Set(found)];
+}
+
+const MARKDOWN_IMAGE = /!\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)(?:\s+"[^"\n]*")?\)/g;
+const IMAGE_BLOCK = /^```(cards|gallery)[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm;
+
+/**
+ * A reply with each image it shows by a web address put at `resolve(address)`: Markdown images outside code, and the `image` of the items of its ```cards and ```gallery blocks. An image
+ * `resolve` gives null for is left out: a Markdown image becomes its alt text, a card loses its picture, a gallery its item (and the block, with none left). Blocks that are not a JSON array of
+ * objects are left as the agent wrote them, since the web app draws them as code.
+ */
+export function rewriteImages(message: string, resolve: (address: string) => string | null): string {
+	const blocks = message.replace(IMAGE_BLOCK, (fence, kind: string, body: string) => {
+		let items: unknown;
+		try {
+			items = JSON.parse(body);
+		} catch {
+			return fence;
+		}
+		if (!Array.isArray(items) || items.some((item) => typeof item !== "object" || item === null || Array.isArray(item))) return fence;
+		const kept = (items as Record<string, unknown>[]).flatMap((item) => {
+			if (typeof item.image !== "string" || !/^https?:\/\//i.test(item.image)) return [item];
+			const copy = resolve(item.image);
+			if (copy !== null) return [{ ...item, image: copy }];
+			const { image: _, ...rest } = item;
+			return kind === "gallery" ? [] : [rest];
+		});
+		return kept.length === 0 ? "" : `\`\`\`${kind}\n${JSON.stringify(kept)}\n\`\`\``;
+	});
+	// Only what is not code: the mask has the same length, so what it finds is at the same place in the message.
+	const outside = maskCode(blocks);
+	let result = "";
+	let at = 0;
+	for (const match of outside.matchAll(MARKDOWN_IMAGE)) {
+		const copy = resolve(match[2]!);
+		result += blocks.slice(at, match.index) + (copy === null ? match[1]! : `![${match[1]}](${copy})`);
+		at = match.index + match[0].length;
+	}
+	return result + blocks.slice(at);
+}
 
 /** The id under which Pim keeps the copy of an image in a chat: the same image of the same chat is the same object, so a replayed send keeps one. */
 export const imageCopyId = (chat: string, url: string): string => `img-${createHash("sha256").update(`${chat}\n${url}`).digest("hex").slice(0, 32)}`;
@@ -190,11 +233,14 @@ export function uiBlockLabel(program: UiProgram): string {
 export const MAX_UI_STATE_CHARS = 8000;
 
 /**
- * The ```ui blocks a projected transcript message holds, by block id, compiled: what the agent sent in its `send_to_user` calls, in order. Empty for a message that sent none.
- * `parts` are the message's parts as `@pim/shared/transcript` projects them.
+ * The ```ui blocks a projected transcript message holds, by block id, compiled, in order. A message of the old delivery protocol holds the ones its `send_to_user` calls sent, and its text is private;
+ * any other message, the ones in its text. `parts` are the message's parts as `@pim/shared/transcript` projects them.
  */
-export function uiProgramsOf(parts: readonly { type: string; name?: string; arguments?: unknown }[]): Map<string, UiProgram> {
-	const sources = parts.flatMap((part) => (part.type === "tool-call" && part.name === "send_to_user" && typeof (part.arguments as { message?: unknown } | undefined)?.message === "string" ? closedUiSources((part.arguments as { message: string }).message) : []));
+export function uiProgramsOf(parts: readonly { type: string; name?: string; arguments?: unknown; text?: string }[]): Map<string, UiProgram> {
+	const sends = parts.filter((part) => part.type === "tool-call" && part.name === "send_to_user");
+	const sources = sends.length > 0
+		? sends.flatMap((part) => (typeof (part.arguments as { message?: unknown } | undefined)?.message === "string" ? closedUiSources((part.arguments as { message: string }).message) : []))
+		: closedUiSources(parts.flatMap((part) => (part.type === "text" ? [part.text ?? ""] : [])).join("\n\n"));
 	const ids = uiBlockIds(sources);
 	return new Map(sources.map((source, index) => [ids[index]!, compile(source)]));
 }

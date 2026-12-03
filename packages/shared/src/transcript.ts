@@ -2,19 +2,34 @@ import type { ImageContent, JsonValue, Message, TextContent } from "@earendil-wo
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 
-/** Private harness continuation, never a message from the person. */
-export const DELIVERY_REMINDER = "[Delivery required] Use send_to_user to deliver your answer now. Your ordinary text is private and is not shown to the person. If sending failed, fix the call or explain the problem with a chat message.";
+/**
+ * The answer that says a run had nothing worth the person's attention: a scheduled task, a connector's event, an approval's decision or another background input that needs no word.
+ * An answer that is exactly this (trimmed) is stored as it is and shown nowhere: not in the chat, in a notification, in an API client's replies or in a task's answer.
+ */
+export const NO_REPLY = "NO_REPLY";
 
-/** What the harness says after an answer was cut off at the output limit, once: a different instruction, since repeating the delivery reminder cannot help a truncated answer. */
-export const LENGTH_REMINDER = "[Delivery required] Your previous output was cut off at the output limit, so nothing from it was sent or run. Deliver a much shorter message with send_to_user now, and do not think at length. Put anything long in smaller pieces, such as an app in several app_create calls.";
+/** Whether an answer's text is the `NO_REPLY` sentinel. */
+export const isNoReply = (text: string): boolean => text.trim() === NO_REPLY;
 
-/** Whether a user-role message is one of the harness's delivery reminders, not something the person said. */
-export function isDeliveryReminder(text: string): boolean {
-	return text === DELIVERY_REMINDER || text === LENGTH_REMINDER;
+/** Whether `text` could still become `NO_REPLY` as it streams in: what a chat leaves unshown until it is known. */
+export const maybeNoReply = (text: string): boolean => text.trim() !== "" && NO_REPLY.startsWith(text.trim());
+
+/** Private harness continuation after a person's message was answered with nothing, never a message from the person. */
+export const REPLY_REMINDER = "[Reply required] Your last answer had no text, so the person saw nothing. Answer their message now: your answer is the text you write when you are done with your tools. If there is truly nothing to say, answer exactly NO_REPLY.";
+
+/** What the harness says after an answer was cut off at the output limit, once: a shorter answer is asked for, since the cut-off one could not be shown. */
+export const CUT_OFF_REMINDER = "[Reply required] Your previous output was cut off at the output limit, so it was not shown or run. Answer now with a much shorter reply, and do not think at length. Put anything long in smaller pieces, such as an app in several app_create calls.";
+
+/** The first words of the harness's own prompts of the old delivery protocol, which chats stored before replies were plain text still hold. */
+const LEGACY_REMINDER = "[Delivery required]";
+
+/** Whether a user-role message is one of the harness's reminders to answer, not something the person said. */
+export function isReplyReminder(text: string): boolean {
+	return text === REPLY_REMINDER || text === CUT_OFF_REMINDER || text.startsWith(LEGACY_REMINDER);
 }
 
-/** Why a run fails when the agent keeps answering without send_to_user: trying the model again wouldn't help. */
-export const NOT_DELIVERED = "The agent did not deliver its reply with send_to_user.";
+/** Why a run fails when a person's message is still unanswered after one reminder: trying the model again wouldn't help. */
+export const NOT_ANSWERED = "The agent ended its turn without answering.";
 
 /**
  * How the error starts when an answer was cut off at the output limit twice in a row: the model ran out of output
@@ -33,60 +48,71 @@ export function outOfOutputTokens(limit: number): string {
 }
 
 /**
- * Whether the agent owes the person a reply, from the transcript a request is about to send: the last real input that is not background work (which may stay silent) and
- * unless a finishing, successful `send_to_user` has answered it since. Also how many delivery
- * and length reminders came after that input.
+ * Whether the turn a request is about to continue answers a person's message, and whether the harness has asked it to answer since. The turn is whatever follows the last input that is not
+ * the harness's own reminder; background inputs (a scheduled task, a connector's event, an approval's decision, a team message) may end with no reply at all.
  */
-export function deliveryOwed(messages: readonly Message[]): { required: boolean; reminders: number; truncations: number } {
+export function replyOwed(messages: readonly Message[]): { required: boolean; reminded: boolean } {
 	let required = false;
-	let reminders = 0;
-	let truncations = 0;
-	/** Sends that finish a turn, by call: one that went through answered what was owed. */
-	const finishing = new Set<string>();
+	let reminded = false;
 	for (const message of messages) {
-		if (message.role === "assistant") {
-			for (const part of message.content) {
-				if (part.type === "toolCall" && part.name === "send_to_user" && part.arguments?.complete !== false) finishing.add(part.id);
-			}
-		} else if (message.role === "toolResult") {
-			if (finishing.has(message.toolCallId) && !message.isError) required = false;
-		} else if (message.role === "user") {
-			const input = typeof message.content === "string" ? message.content : message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
-			if (input === DELIVERY_REMINDER) {
-				reminders++;
-				continue;
-			}
-			if (input === LENGTH_REMINDER) {
-				truncations++;
-				continue;
-			}
-			// Background work may deliberately stay silent.
-			required = !/^\[(?:Scheduled task|Approval |Connector event\]|Team:|Chat with |Coding thread [^\]\n]+\] Stalled:)/.test(input);
-			reminders = 0;
-			truncations = 0;
+		if (message.role !== "user") continue;
+		const input = typeof message.content === "string" ? message.content : message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+		if (isReplyReminder(input)) {
+			reminded = true;
+			continue;
 		}
+		required = fromPerson(input) || input.startsWith(INTRODUCTION);
+		reminded = false;
 	}
-	return { required, reminders, truncations };
+	return { required, reminded };
 }
 
 /**
- * What an answer to a request that owes the person a reply turns into: pi runs no tool of an answer that stopped on length, so a half-written call never executes, and one
- * shorter try is allowed; a second cut-off ends the run with its own error. After two delivery reminders a plain stop becomes a failure that is not retried, so the person sees
- * it, with Try again, instead of silence. (Hook throws are reported and ignored by pi, hence the answer is changed rather than a throw.)
+ * What a final answer that a person's message is waiting on comes to when it has no reply to show: `empty` when it stopped with nothing to say, `cut` when it was cut off at the output
+ * limit. Undefined for an answer that has something to show, makes tool calls, or failed.
  */
-export function enforceDelivery(answer: { stopReason: string; errorMessage?: string; content: readonly { type: string }[]; usage: { output: number } }, state: { reminders: number; truncations: number }): void {
-	if (answer.stopReason === "length") {
-		if (state.truncations >= 1) {
-			answer.stopReason = "error";
-			answer.errorMessage = outOfOutputTokens(answer.usage.output);
-		}
-		return;
-	}
-	if (state.reminders < 2) return;
-	if (answer.stopReason === "stop" || (answer.stopReason === "toolUse" && !answer.content.some((part) => part.type === "toolCall"))) {
-		answer.stopReason = "error";
-		answer.errorMessage = NOT_DELIVERED;
-	}
+export function noReply(answer: { stopReason: string; content: readonly { type: string; text?: string }[] }): "empty" | "cut" | undefined {
+	if (answer.stopReason === "length") return "cut";
+	if (answer.stopReason !== "stop" && answer.stopReason !== "toolUse") return undefined;
+	if (answer.content.some((part) => part.type === "toolCall" || (part.type === "text" && (part.text ?? "").trim() !== ""))) return undefined;
+	return "empty";
+}
+
+/** The text of an assistant message's text blocks, joined as the chat draws them. */
+export const textOfBlocks = (content: readonly { type: string; text?: string }[]): string => content.flatMap((part) => (part.type === "text" ? [part.text ?? ""] : [])).join("\n\n");
+
+/**
+ * The reply an assistant message is, in the shape pi stores it (`content` blocks): its text, when it was written as a plain-text answer (`directReply`), is finished, and makes no tool
+ * call; otherwise undefined. Text beside a tool call is a progress note, and `NO_REPLY` is no reply.
+ */
+export function replyOfMessage(message: { role?: string; content?: unknown; stopReason?: string; directReply?: unknown } | undefined): string | undefined {
+	if (message?.role !== "assistant" || message.directReply !== true || message.stopReason === "error" || !Array.isArray(message.content)) return undefined;
+	const content = message.content as { type: string; text?: string }[];
+	if (content.some((part) => part.type === "toolCall")) return undefined;
+	const text = textOfBlocks(content).trim();
+	return text === "" || isNoReply(text) ? undefined : text;
+}
+
+/** The reply a projected assistant message is (see `replyOfMessage`): the same, from its parts. */
+export function replyOfProjected(message: Pick<TranscriptMessage, "role" | "parts" | "directReply" | "stopReason">): string | undefined {
+	if (message.role !== "assistant" || message.directReply !== true || message.stopReason === "error" || message.parts.some((part) => part.type === "tool-call")) return undefined;
+	const text = textOfBlocks(message.parts as readonly { type: string; text?: string }[]).trim();
+	return text === "" || isNoReply(text) ? undefined : text;
+}
+
+/** What a `send_to_user` call of the old delivery protocol sent the person in the chat: its message, undefined for a call with none or one that went to their inbox. */
+export const sentOfCall = (arguments_: unknown): string | undefined => {
+	const { message, channel } = (arguments_ ?? {}) as { message?: unknown; channel?: unknown };
+	return typeof message === "string" && message.trim() !== "" && channel !== "email" ? message : undefined;
+};
+
+/**
+ * The reply a turn ended with, from its entries newest first: the newest message's (see `replyOfMessage`). Undefined when it is anything else (a person's message, a tool's result, a failed
+ * answer) or says nothing to show.
+ */
+export function finalReply(entries: readonly { model?: readonly object[] | undefined; kind?: string }[]): string | undefined {
+	const entry = entries.find((candidate) => candidate.model?.[0] !== undefined && candidate.kind !== "pi.system");
+	return replyOfMessage(entry?.model?.[0] as Parameters<typeof replyOfMessage>[0]);
 }
 
 /** How the message starts that has the majordomo open its first chat by introducing itself (see ../majordomo.ts); apps don't show it. */
@@ -130,7 +156,7 @@ export function withoutFileChanges<T extends string | readonly (TextContent | Im
 
 /** Whether a user-role message's text is the person's own, rather than something Pim or another agent gave the agent. */
 export function fromPerson(text: string): boolean {
-	if (isDeliveryReminder(text) || text.startsWith(INTRODUCTION) || HANDOFF.test(text)) return false;
+	if (isReplyReminder(text) || text.startsWith(INTRODUCTION) || HANDOFF.test(text)) return false;
 	return NOTICE_PREFIXES.every(([prefix]) => !prefix.test(text));
 }
 
@@ -152,7 +178,7 @@ export type MessagePart =
 	| TextContent
 	| ImageContent
 	| { readonly type: "thinking"; readonly text: string }
-	| { readonly type: "tool-call"; readonly id: string; readonly name: string; readonly arguments: JsonValue; /** For a `send_to_user` call written since models were recorded: who is behind what it sent. */ readonly provenance?: Provenance }
+	| { readonly type: "tool-call"; readonly id: string; readonly name: string; readonly arguments: JsonValue; /** For a `send_to_user` call of the old delivery protocol, written since models were recorded: who is behind what it sent. */ readonly provenance?: Provenance }
 	| {
 			readonly type: "tool-result";
 			readonly id: string;
@@ -175,8 +201,8 @@ export function modelIdentity(message: { readonly provider?: unknown; readonly m
 }
 
 /**
- * The models behind a message the agent sent, as the server worked it out from the conversation's own entries when the message was written, and kept with it. `emitter` is the model
- * whose request made the `send_to_user` call (null when the request recorded none). `contributors` are the models whose successful requests the message rests on, in the order they
+ * The models behind a message the agent said, as the server worked it out from the conversation's own entries when the message was written, and kept with it. `emitter` is the model
+ * whose request wrote the message (null when the request recorded none). `contributors` are the models whose successful requests the message rests on, in the order they
  * answered, the emitter's among them; a request that failed is never one. `complete` is false when a successful request of that work recorded no model, or the work reaches back past
  * entries that could not be read (a fork's parent): the list may then be missing models, and none is guessed.
  */
@@ -193,7 +219,7 @@ const sameModel = (a: ModelIdentity, b: ModelIdentity) => a.provider === b.provi
 const textOfUser = (message: Extract<Message, { role: "user" }>): string => (typeof message.content === "string" ? message.content : withoutFileChanges(message.content).flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"));
 
 /**
- * The provenance of each `send_to_user` call of the last entry, from the conversation's entries in order up to and including it; undefined when the entries do not yet reach back to a
+ * The provenance of each `send_to_user` call of the last entry (the old delivery protocol, kept for the chats that hold such calls), from the conversation's entries in order up to and including it; undefined when the entries do not yet reach back to a
  * boundary and `edge` is `more`, for the caller to read older ones. The work toward a message is every successful request (`stop` or `toolUse`) since the last thing that opened new work:
  * a person's message, a notice, another agent's handoff, a context reset, or the message sent before. A compaction is not one, and entries a retry left out are not seen. A request counts once,
  * by its entry; its sends share one provenance, and a request that sent counts toward the next message only if it also made another tool call, whose result that message rests on.
@@ -224,7 +250,7 @@ export function sendProvenance(entries: readonly EntryRecord[], edge: Provenance
 		} else if (m.role === "user") {
 			const text = textOfUser(m);
 			// The harness's own prompts open nothing; whatever else a user-role message says, the person or Pim, starts new work.
-			if (!isDeliveryReminder(text) && !text.startsWith(INTRODUCTION)) settled = true;
+			if (!isReplyReminder(text) && !text.startsWith(INTRODUCTION)) settled = true;
 		} else if (m.role === "assistant" && ok(m)) {
 			const delivered = m.content.some((part) => part.type === "toolCall" && part.name === "send_to_user" && !failedSends.has(part.id) && typeof (part.arguments as { message?: unknown } | undefined)?.message === "string" && (part.arguments as { message: string }).message !== "");
 			const forward = m.content.some((part) => part.type === "toolCall" && part.name !== "send_to_user");
@@ -240,6 +266,38 @@ export function sendProvenance(entries: readonly EntryRecord[], edge: Provenance
 }
 
 /**
+ * The provenance of the last entry's reply, from the conversation's entries in order up to and including it; null when that entry is not a reply (it makes a tool call, or is not an
+ * assistant's answer), and undefined when the entries do not yet reach back to a boundary and `edge` is `more`, for the caller to read older ones. A reply is the text of the answer that
+ * ended a turn, so the work toward it is every successful request (`stop` or `toolUse`) since the last thing that opened new work: a person's message, a notice, another agent's handoff or
+ * a context reset. A compaction is not one, and entries a retry left out are not seen.
+ */
+export function replyProvenance(entries: readonly EntryRecord[], edge: ProvenanceEdge): Provenance | null | undefined {
+	const target = entries.at(-1);
+	const message = target?.model?.[0];
+	if (message?.role !== "assistant" || message.content.some((part) => part.type === "toolCall") || textOfBlocks(message.content).trim() === "") return null;
+	const omitted = new Set(entries.flatMap((entry) => (entry.edits ?? []).flatMap((edit) => (edit.action === "omit" ? [Number(edit.target)] : []))));
+	const ok = (m: Extract<Message, { role: "assistant" }>) => m.stopReason === "stop" || m.stopReason === "toolUse";
+	/** Newest first: the target's own request, then those before it. */
+	const worked: (ModelIdentity | null)[] = ok(message) ? [modelIdentity(message) ?? null] : [];
+	let settled = false;
+	for (let index = entries.length - 2; index >= 0 && !settled; index--) {
+		const entry = entries[index]!;
+		if (omitted.has(Number(entry.id))) continue;
+		if (entry.kind === "pi.reset") settled = true;
+		const m = entry.model?.[0];
+		if (m === undefined || entry.kind === "pi.compaction") continue;
+		if (m.role === "user") {
+			// The harness's own prompts open nothing; whatever else a user-role message says, the person or Pim, starts new work.
+			if (!isReplyReminder(textOfUser(m)) && !textOfUser(m).startsWith(INTRODUCTION)) settled = true;
+		} else if (m.role === "assistant" && ok(m)) worked.push(modelIdentity(m) ?? null);
+	}
+	if (!settled && edge === "more") return undefined;
+	const contributors: ModelIdentity[] = [];
+	for (const model of [...worked].reverse()) if (model && !contributors.some((other) => sameModel(other, model))) contributors.push(model);
+	return { emitter: modelIdentity(message) ?? null, contributors, complete: !worked.includes(null) && (settled || edge === "start") };
+}
+
+/**
  * What the person is told in the chat when the model that was asked is replaced (`provider-failover.ts` in server writes it, `modelNoticesOf` reads it): a stalled model asked once
  * more, or a fallback that took over for the rest of the turn. It is kept on the assistant message of the request it happened in, which is no entry of its own, so it is never in what a
  * model reads, opens no work, and goes with the message when a retry leaves it out.
@@ -250,6 +308,9 @@ export type ModelNotice =
 
 /** The name an assistant message carries its notices under, in the stored message. */
 export const MODEL_NOTICES = "modelNotices";
+
+/** The name under which the Runner marks an assistant message it wrote as a plain-text answer, so a chat from before that, whose private notes look the same, is told apart. */
+export const DIRECT_REPLY = "directReply";
 
 /** The notices an assistant message carries, read defensively since they come from stored JSON; those that do not have the shape are left out. */
 export function modelNoticesOf(message: object): readonly ModelNotice[] {
@@ -276,6 +337,10 @@ export type TranscriptMessage = {
 	readonly compaction?: true;
 	/** The notices of a model that was replaced while this message was being answered, shown before it. On an assistant message; a request that answered with nothing is a `notice` message that carries only these. */
 	readonly notices?: readonly ModelNotice[];
+	/** True on an assistant message written when agents answered in plain text: its last text is the person's reply, not private notes. Absent on messages of the old delivery protocol, whose replies are `send_to_user` calls. */
+	readonly directReply?: true;
+	/** Who is behind the message's reply, when it is one: kept with it by the server (see `replyProvenance`). */
+	readonly provenance?: Provenance;
 };
 
 /** What pi puts before a compaction's summary and after it, in the message that carries it. */
@@ -306,7 +371,7 @@ function projectMessage(message: Message, id: string): TranscriptMessage | undef
 				timestamp: message.timestamp,
 			};
 		case "assistant":
-			// An answer that stopped with nothing in it (a lone newline, an empty thinking block, as a model leaves after `send_to_user`) says nothing, so it is not shown.
+			// An answer that stopped with nothing in it (a lone newline, an empty thinking block) says nothing, so it is not shown.
 			const notices = modelNoticesOf(message);
 			// The notices of such a request are still told, as a message of their own.
 			if (message.stopReason === "stop" && message.content.every((part) => (part.type === "text" ? part.text.trim() === "" : part.type === "thinking" && part.thinking.trim() === ""))) return notices.length === 0 ? undefined : { id, role: "notice", parts: [], timestamp: message.timestamp, notices };
@@ -328,6 +393,7 @@ function projectMessage(message: Message, id: string): TranscriptMessage | undef
 				stopReason: message.stopReason,
 				...(message.errorMessage === undefined ? {} : { error: message.errorMessage }),
 				...(notices.length === 0 ? {} : { notices }),
+				...((message as unknown as Record<string, unknown>)[DIRECT_REPLY] === true ? { directReply: true as const } : {}),
 			};
 		case "toolResult":
 			return {
@@ -389,8 +455,9 @@ export function projectEntries(entries: readonly EntryRecord[]): TranscriptMessa
 }
 
 
-/** A projected message with the provenance the server worked out for it: each `send_to_user` call of an assistant message by its id. */
-export function withProvenance(message: TranscriptMessage, calls: Readonly<Record<string, Provenance>> | undefined): TranscriptMessage {
-	if (calls === undefined || message.role !== "assistant") return message;
-	return { ...message, parts: message.parts.map((part) => (part.type === "tool-call" && calls[part.id] !== undefined ? { ...part, provenance: calls[part.id]! } : part)) };
+/** A projected message with the provenance the server worked out for it: its reply's, and each `send_to_user` call of the old protocol by its id. */
+export function withProvenance(message: TranscriptMessage, calls: Readonly<Record<string, Provenance>> | undefined, reply?: Provenance): TranscriptMessage {
+	if (message.role !== "assistant") return message;
+	const called = calls === undefined ? message : { ...message, parts: message.parts.map((part) => (part.type === "tool-call" && calls[part.id] !== undefined ? { ...part, provenance: calls[part.id]! } : part)) };
+	return reply === undefined ? called : { ...called, provenance: reply };
 }

@@ -9,11 +9,13 @@ import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
 import type { Db as ForgeDb } from "@pim/forge/db";
 import { ForgeScheduler } from "@pim/forge/scheduler";
+import { closedUiSources, uiBlockIds } from "@pim/ui-lang";
+import { imageCopyId } from "../src/reply-blocks.ts";
 import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, sentAndAnswered, startNats } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, replied, repliesIn, startNats } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 const REPO = "https://github.com/acme/app";
@@ -55,8 +57,8 @@ real("the default agent host", () => {
 	const seen = (message: ReturnType<typeof fauxAssistantMessage>) => (ctx: { systemPrompt?: string }, options?: { reasoning?: unknown }) => (prompts.push(ctx.systemPrompt ?? ""), efforts.push(options?.reasoning), message);
 
 	const say = async (words: string, ...script: unknown[]) => {
-		// Every turn ends the way an agent must: by sending its answer, which finishes the turn.
-		faux.setResponses([...script, toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` }))] as never);
+		// Every turn ends the way an agent's does: with its reply, the text of its last answer.
+		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
 		await waitFor(`the turn "${words}" to end`, async () => {
 			const text = await transcript();
@@ -146,8 +148,9 @@ real("the default agent host", () => {
 		expect(efforts).toEqual(["low"]);
 		const shown = await transcript();
 		expect(shown).toContain("<agent>");
-		// Every agent is told that only send_to_user reaches the person; without it models answer in plain text the chat never shows.
-		expect(shown).toMatch(/<agent>[\s\S]*only what you send with `send_to_user`/);
+		// Every agent is told that its reply is what the person reads, that text between tool calls is a progress note, and what to answer when there is nothing to say.
+		expect(shown).toMatch(/<agent>[\s\S]*They read your reply[\s\S]*progress note[\s\S]*NO_REPLY/);
+		expect(shown).not.toContain("send_to_user");
 		expect(shown).toContain("anibal");
 		expect(shown).not.toContain("<active_goals>");
 		expect(shown).toMatch(/<memory>[\s\S]*Tea/);
@@ -163,7 +166,7 @@ real("the default agent host", () => {
 		expect(priced.models).toEqual([expect.objectContaining({ provider: "faux", model: "m" })]);
 		// The chat's latest turn, step by step, read from its transcript: each model call with how long the ledger says it took, and each tool call with how long it ran.
 		const steps = (await web.call("GET", `/api/sessions/${chatId}/activity`)).json.steps as { kind: string; ms: number | null; model?: string; name?: string }[];
-		expect(steps.length).toBeGreaterThanOrEqual(4);
+		expect(steps.length).toBeGreaterThanOrEqual(3);
 		expect(steps.filter((step) => step.kind === "model").every((step) => typeof step.ms === "number" && step.model === "faux/m")).toBe(true);
 		expect(steps.some((step) => step.kind === "tool" && typeof step.ms === "number")).toBe(true);
 	}, 120_000);
@@ -214,25 +217,25 @@ real("the default agent host", () => {
 		expect(transcriptText).toContain("- shared-documents: Work with ordinary shared Markdown files");
 	}, 120_000);
 
-	it("refuses a message whose ui block cannot be drawn or that names a widget it cannot show, and loads the widgets it can", async () => {
-		const before = (await results("send_to_user")).length;
-		await say(
-			"show me",
-			toolUse(fauxToolCall("send_to_user", { message: "Try:\n```ui\n<box><gauge/></box>\n```" })),
-			toolUse(fauxToolCall("send_to_user", { message: 'Try:\n```ui\n{"type":"form","fields":[{"name":"a"}]}\n```' })),
-			toolUse(fauxToolCall("send_to_user", { message: 'Try:\n```ui\n<form id="f"><number name="a" answer={1}/></form>\n```', complete: false })),
-			toolUse(fauxToolCall("send_to_user", { message: "Here.", widgets: ["pim.nothing/here"] })),
-			toolUse(fauxToolCall("send_to_user", { message: "Here is what I remember.", widgets: ["pim.memory/recent"], complete: false })),
-		);
-		const answered = (await results("send_to_user")).slice(before);
-		expect(answered[0]).toMatch(/^Not sent: a ```ui block .*gauge/);
-		expect(answered[1]).toMatch(/^Not sent: a ```ui block .*didn't parse/);
-		// The message's id and its ui blocks' ids go back too, for ui_state and the route that keeps a block's state.
-		expect(JSON.parse(answered[2]!)).toMatchObject({ sent: "Sent.", message: expect.stringMatching(/^\d+$/), uiBlocks: [{ id: expect.stringMatching(/^[0-9a-f]{14}$/), label: expect.any(String) }] });
-		expect(answered[3]).toContain("pim.nothing/here isn't a widget you can show");
-		expect(answered[3]).toContain("pim.memory/recent");
-		// What the person was shown goes back to the model as the web app reads it: loaded once, as sent.
-		expect(JSON.parse(answered[4]!).widgets).toMatchObject([{ id: "pim.memory/recent", kind: "list", items: [{ title: "Tea", detail: "Anibal drinks black tea" }] }]);
+	it("leaves what the agent wrote in its reply, a ui block that cannot be drawn and a widget it cannot show included, and tells it what a reply can hold", async () => {
+		const chat = (await web.call("POST", "/api/sessions", { title: "Blocks" })).json.id as string;
+		const written = "Try:\n```ui\n<box><gauge/></box>\n```\n\n```widget\npim.nothing/here\npim.memory/recent\n```";
+		faux.setResponses([fauxAssistantMessage(written)] as never);
+		expect((await message(chat, "show me")).status).toBe(202);
+		await sentIn(chat, 1);
+		// Nothing refuses the answer or changes it: the person's app draws what it can, and shows the rest as code.
+		expect(await repliesOf(chat)).toEqual([written]);
+		// The prompt says what a reply can hold: the blocks, the ui language, and the widgets there are with what each shows; and nothing of a tool to send with.
+		const prompt = await transcriptOf(chat);
+		expect(prompt).toContain("```cards");
+		expect(prompt).toContain("```ui block");
+		expect(prompt).toContain("```widget block");
+		expect(prompt).toContain("pim.memory/recent: The newest memories");
+		expect(prompt).not.toContain("send_to_user");
+		// The widgets are loaded as the person reads: the chat's own widgets route, which names only those it can show.
+		const loaded = await web.call("GET", `/api/sessions/${chat}/widgets?ref=pim.nothing/here&ref=pim.memory/recent`);
+		expect(loaded.status).toBe(200);
+		expect(loaded.json.widgets).toMatchObject([{ id: "pim.memory/recent", kind: "list", items: [{ title: "Tea", detail: "Anibal drinks black tea" }] }]);
 	}, 120_000);
 
 	it("sends an HTTP request at once, and only once: a request whose outcome is unknown is never sent again", async () => {
@@ -265,7 +268,7 @@ real("the default agent host", () => {
 		const ask = async (id: string | null, expected: (string | undefined)[]) => {
 			await pin(id);
 			const word = `reply ${++sentCount}`;
-			faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: word }))] as never);
+			faux.setResponses([fauxAssistantMessage(word)] as never);
 			expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `switch-${sentCount}`, text: "hi" })).status).toBe(202);
 			await waitFor(`the turn ${sentCount}`, async () => ((await modelsRun()).length >= expected.length ? true : undefined), 30_000);
 			expect(await modelsRun()).toEqual(expected);
@@ -277,33 +280,42 @@ real("the default agent host", () => {
 		await ask("gone", ["m2", "m", "m2", "m"]);
 	}, 120_000);
 
-	it("ends the turn at a send_to_user that shares its round with other tools, unless it failed or asked to continue", async () => {
-		const chat = (await web.call("POST", "/api/sessions", { title: "Batch" })).json.id as string;
-		const busy = async () => (await d.stack.admin.query("SELECT busy FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.busy as boolean | undefined;
-		let asked = 0;
+	it("ends a turn at its reply, and asks a person's message that was answered with nothing, or cut off, to be answered once more but background work never", async () => {
+		const chat = (await web.call("POST", "/api/sessions", { title: "Guard" })).json.id as string;
+		const idle = async () => (await d.stack.admin.query("SELECT busy FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.busy === false;
+		const blank = () => fauxAssistantMessage([{ type: "text", text: "\n" }, { type: "thinking", thinking: "" }] as never);
+		const asked: string[] = [];
+		const noting = (answer: unknown) => (ctx: { messages: unknown[] }) => (asked.push(JSON.stringify(ctx.messages.at(-1))), answer);
 		let turn = 0;
-		/** Runs one turn whose first round is `round`; `later` are the model's answers to a second request, which a turn that ended never makes. Returns how many requests the model got. */
-		const run = async (round: ReturnType<typeof toolUse>, later: unknown[]) => {
-			asked = 0;
-			const count = (message: unknown) => () => (asked++, message);
-			faux.setResponses([count(round), ...later.map(count)] as never);
-			expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `batch-${++turn}`, text: "go" })).status).toBe(202);
-			await waitFor(`the turn ${turn} to end`, async () => (asked >= 1 + later.length || (asked >= 1 && (await busy()) === false) ? true : undefined), 60_000);
+		const run = async (text: string, script: unknown[]) => {
+			asked.length = 0;
+			faux.setResponses(script.map((answer) => noting(answer)) as never);
+			expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `guard-${++turn}`, text })).status).toBe(202);
+			await waitFor(`the turn ${turn} to end`, async () => (asked.length >= script.length && (await idle()) ? true : undefined), 60_000);
 			// A request that was never made would show up late, so give the Runner a moment to make it.
-			await new Promise((r) => setTimeout(r, 1500));
+			await new Promise((r) => setTimeout(r, 1000));
 			faux.setResponses([] as never);
-			return asked;
+			return asked.length;
 		};
 		const note = () => fauxToolCall("note", { title: `Tea ${turn}`, body: "Black tea" });
-		const send = (extra: Record<string, unknown> = {}) => fauxToolCall("send_to_user", { message: `sent ${turn}`, ...extra });
-		const again = () => [toolUse(send())];
-		// Another tool before or after the send does not keep the turn going.
-		expect(await run(toolUse(note(), send()), again())).toBe(1);
-		expect(await run(toolUse(send(), note()), again())).toBe(1);
-		// A send that asked to continue does, and so does one that failed: the model is asked again.
-		expect(await run(toolUse(note(), send({ complete: false })), again())).toBe(2);
-		expect(await run(toolUse(note(), send({ message: "Try:\n```ui\n<box><gauge/></box>\n```" })), again())).toBe(2);
-		expect((await results("send_to_user")).some((r) => /gauge|ui/i.test(r))).toBe(true);
+		// A reply with text after a tool round ends the turn: one request for the round, one for the reply, and no more.
+		expect(await run("go", [toolUse(note()), fauxAssistantMessage("Noted.")])).toBe(2);
+		// Text beside a tool call is a note on the way, not the reply: the turn goes on until an answer with no tool call.
+		expect(await run("go again", [fauxAssistantMessage([{ type: "text", text: "Noting it." }, note()] as never, { stopReason: "toolUse" }), fauxAssistantMessage("Noted again.")])).toBe(2);
+		// A person's message answered with nothing is asked once more, and its reply is what the person reads.
+		expect(await run("hello", [blank(), fauxAssistantMessage("Hi there.")])).toBe(2);
+		expect(asked[1]).toContain("[Reply required]");
+		// Answered with nothing twice, the turn fails and is not held.
+		expect(await run("hello?", [blank(), blank()])).toBe(2);
+		await waitFor("the error as the last message", async () => {
+			const last = (await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position DESC LIMIT 1", [chat])).rows[0]?.message;
+			return last?.stopReason === "error" && last.error === "The agent ended its turn without answering." ? true : undefined;
+		}, 60_000);
+		// NO_REPLY is an answer: it is stored as it is, and asked about no further.
+		expect(await run("shh", [fauxAssistantMessage("NO_REPLY")])).toBe(1);
+		expect(await repliesOf(chat)).toEqual(["Noted.", "Noted again.", "Hi there.", "NO_REPLY"]);
+		// Background work owes no reply: a scheduled task that stops with nothing is left alone.
+		expect(await run('[Scheduled task "Report" s1] check', [blank()])).toBe(1);
 	}, 240_000);
 
 	it("asks the model again in a chat whose request failed, and starts a new context at a person's request", async () => {
@@ -327,18 +339,21 @@ real("the default agent host", () => {
 		const other = (await web.call("POST", "/api/sessions", { title: "Fine" })).json.id as string;
 		expect((await web.call("POST", `/api/sessions/${other}/retry`, {})).status).toBe(409);
 		// The failed run is held, so retrying asks the model again where it stopped: it answers, and the message is in the transcript once.
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: "Four." }))] as never);
+		faux.setResponses([fauxAssistantMessage("Four.")] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/retry`, {})).status).toBe(200);
 		await waitFor("the answer after the retry", async () => ((await said("Four.")) ? true : undefined), 60_000);
 		expect((await entries()).filter((e) => e.kind === "pi.user" && JSON.stringify(e).includes("what is 2+2"))).toHaveLength(1);
 		// A chat that has been answered is not held any more, once the Gate's view of it has the answer's send as its last message.
-		await waitFor("the answer as the chat's last message", async () => ((await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position DESC LIMIT 1", [chat])).rows[0]?.message.role === "tool" ? true : undefined), 60_000);
+		await waitFor("the answer as the chat's last message", async () => {
+			const last = (await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position DESC LIMIT 1", [chat])).rows[0]?.message;
+			return last?.role === "assistant" && last.stopReason === "stop" ? true : undefined;
+		}, 60_000);
 		expect((await web.call("POST", `/api/sessions/${chat}/retry`, {})).status).toBe(409);
 
 		// Reset: the chat starts a new context, carrying the handoff the person gave, and keeps answering from there.
 		expect((await web.call("POST", `/api/sessions/${chat}/reset`, { commandId: "reset-1", handoff: "We were doing sums; the last answer was four." })).status).toBe(202);
 		await waitFor("the new context", async () => ((await entries()).some((e) => e.kind === "pi.reset") && (await said("We were doing sums")) ? true : undefined), 60_000);
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: "Six." }))] as never);
+		faux.setResponses([fauxAssistantMessage("Six.")] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "retry-2", text: "and 3+3" })).status).toBe(202);
 		await waitFor("the answer in the new context", async () => ((await said("Six.")) ? true : undefined), 60_000);
 	}, 180_000);
@@ -355,33 +370,33 @@ real("the default agent host", () => {
 		faux.setResponses([fauxAssistantMessage([], { stopReason: "error", errorMessage: "400 INVALID_ARGUMENT: Unable to submit request because it must include at least one parts field" })] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "refused-1", text: "hello" })).status).toBe(202);
 		await waitFor("the refused turn to end", async () => ((await lastShown())?.stopReason === "error" && (await busy()) === false ? true : undefined), 60_000);
-		// A later message is a new turn: the model answers with send_to_user, then stops with a lone newline and an empty thought, as in the incident, and is reminded to deliver, which it then does (a send that asked to continue leaves the turn open and owes no less).
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: "Hello!", complete: false }), fauxToolCall("trigger", { action: "list" })), fauxAssistantMessage([{ type: "text", text: "\n" }, { type: "thinking", thinking: "" }] as never), toolUse(fauxToolCall("send_to_user", { message: "Hello again!" }))] as never);
+		// A later message is a new turn: the model narrates a tool call, then stops with a lone newline and an empty thought, as in the incident, and is reminded to answer, which it then does.
+		faux.setResponses([fauxAssistantMessage([{ type: "text", text: "Hello!" }, fauxToolCall("trigger", { action: "list" })] as never, { stopReason: "toolUse" }), fauxAssistantMessage([{ type: "text", text: "\n" }, { type: "thinking", thinking: "" }] as never), fauxAssistantMessage("Hello again!")] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "refused-2", text: "hello again" })).status).toBe(202);
-		await waitFor("the turn after the refusal", async () => ((await entries()).some((e) => JSON.stringify(e).includes("Hello!")) && (await busy()) === false ? true : undefined), 60_000);
-		// The blank stop is stored with no content, and the chat shows nothing for it.
+		await waitFor("the turn after the refusal", async () => ((await entries()).some((e) => JSON.stringify(e).includes("Hello again!")) && (await busy()) === false ? true : undefined), 60_000);
+		// The blank stop is stored with no content, and the chat shows nothing for it: only the answer after the reminder is a stop it shows.
 		const answers = (await entries()).flatMap((e) => ((e as { model?: { role: string; stopReason?: string; content: unknown[] }[] }).model ?? []).filter((m) => m.role === "assistant" && m.stopReason === "stop"));
-		expect(answers).toEqual([expect.objectContaining({ content: [] })]);
-		const shown = (await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position", [chat])).rows.map((r) => r.message as { role: string; stopReason?: string });
-		expect(shown.filter((m) => m.role === "assistant" && m.stopReason === "stop")).toEqual([]);
+		expect(answers).toEqual([expect.objectContaining({ content: [] }), expect.objectContaining({ content: [expect.objectContaining({ text: "Hello again!" })] })]);
+		const shown = (await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position", [chat])).rows.map((r) => r.message as { role: string; stopReason?: string; parts: { text?: string }[] });
+		expect(shown.filter((m) => m.role === "assistant" && m.stopReason === "stop").map((m) => m.parts[0]?.text)).toEqual(["Hello again!"]);
 	}, 180_000);
 
-	it("ends the turn when the agent keeps stopping without delivering, and the empty answers do not poison the next request", async () => {
+	it("ends the turn when the agent keeps stopping without answering, and the empty answers do not poison the next request", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Silent" })).json.id as string;
 		const busy = async () => (await d.stack.admin.query("SELECT busy FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.busy as boolean | undefined;
 		const lastShown = async () => (await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position DESC LIMIT 1", [chat])).rows[0]?.message;
 		const blank = () => fauxAssistantMessage([{ type: "text", text: "\n" }, { type: "thinking", thinking: "" }] as never);
-		// The answer, and the two reminders that follow it, are empty: the third stop fails the run.
-		faux.setResponses([blank(), blank(), blank()] as never);
+		// The answer, and the reminder that follows it, are empty: the second stop fails the run.
+		faux.setResponses([blank(), blank()] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "silent-1", text: "hello" })).status).toBe(202);
-		await waitFor("the failed turn to end", async () => ((await lastShown())?.error?.includes("did not deliver") && (await busy()) === false ? true : undefined), 60_000);
+		await waitFor("the failed turn to end", async () => ((await lastShown())?.error?.includes("without answering") && (await busy()) === false ? true : undefined), 60_000);
 		const stored = (await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial", [chat])).rows.map((r) => r.message as { role: string; parts: unknown[] });
 		// Nothing the model said is shown but the error, which has no parts.
 		expect(stored.filter((m) => m.role === "assistant")).toEqual([expect.objectContaining({ stopReason: "error", parts: [] })]);
 		const asked: string[] = [];
-		faux.setResponses([(ctx: { messages: unknown[] }) => (asked.push(JSON.stringify(ctx.messages)), toolUse(fauxToolCall("send_to_user", { message: "Hi!" })))] as never);
+		faux.setResponses([(ctx: { messages: unknown[] }) => (asked.push(JSON.stringify(ctx.messages)), fauxAssistantMessage("Hi!"))] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "silent-2", text: "anyone there?" })).status).toBe(202);
-		await waitFor("the next turn", async () => ((await lastShown())?.role === "tool" && (await busy()) === false ? true : undefined), 60_000);
+		await waitFor("the next turn", async () => ((await lastShown())?.stopReason === "stop" && (await busy()) === false ? true : undefined), 60_000);
 		// The request had no assistant message with nothing in it, and the person's messages and the reminders were sent together.
 		const sent = JSON.parse(asked[0]!) as { role: string; content: unknown }[];
 		expect(sent.filter((m) => m.role === "assistant")).toEqual([]);
@@ -393,11 +408,11 @@ real("the default agent host", () => {
 		const shown = async () => (await d.stack.admin.query("SELECT entry_id, message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position", [chat])).rows as { entry_id: string; message: { role: string; parts: { text?: string; arguments?: { message?: string } }[] } }[];
 		const words = async () => JSON.stringify((await shown()).map((r) => r.message));
 		const turn = async (text: string, answer: string) => {
-			faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: answer }))] as never);
+			faux.setResponses([fauxAssistantMessage(answer)] as never);
 			expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `retry-turn-${answer}`, text })).status).toBe(202);
 			await waitFor(`the answer ${answer}`, async () => {
 				const rows = await shown();
-				return (await words()).includes(answer) && rows.at(-1)?.message.role === "tool" ? true : undefined;
+				return (await words()).includes(answer) && rows.at(-1)?.message.role === "assistant" ? true : undefined;
 			}, 60_000);
 		};
 		await turn("one", "A1");
@@ -414,9 +429,9 @@ real("the default agent host", () => {
 		expect(await words()).toContain("A3");
 		// The model is asked again with what it had been given up to the message: not its own first answer to it, and nothing the person said after.
 		const asked: string[] = [];
-		faux.setResponses([(ctx: { messages: unknown[] }) => (asked.push(JSON.stringify(ctx.messages)), toolUse(fauxToolCall("send_to_user", { message: "A2 again" })))] as never);
+		faux.setResponses([(ctx: { messages: unknown[] }) => (asked.push(JSON.stringify(ctx.messages)), fauxAssistantMessage("A2 again"))] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages/${two}/retry`, {})).status).toBe(202);
-		await waitFor("the answer again", async () => ((await words()).includes("A2 again") && (await shown()).at(-1)?.message.role === "tool" ? true : undefined), 60_000);
+		await waitFor("the answer again", async () => ((await words()).includes("A2 again") && (await shown()).at(-1)?.message.role === "assistant" ? true : undefined), 60_000);
 		expect(asked).toHaveLength(1);
 		expect(asked[0]).toContain("A1");
 		expect(asked[0]).toContain('"two"');
@@ -433,12 +448,12 @@ real("the default agent host", () => {
 		// A chat at work is refused, and nothing leaves it: the person stops it first.
 		let release!: () => void;
 		const held = new Promise<void>((resolve) => (release = resolve));
-		faux.setResponses([(async () => (await held, toolUse(fauxToolCall("send_to_user", { message: "A5" }))))] as never);
+		faux.setResponses([(async () => (await held, fauxAssistantMessage("A5")))] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "retry-turn-five", text: "five" })).status).toBe(202);
 		const refused = await web.call("POST", `/api/sessions/${chat}/messages/${two}/retry`, {});
 		expect(refused).toMatchObject({ status: 409, json: { error: "busy" } });
 		release();
-		await waitFor("the answer A5", async () => ((await words()).includes("A5") && (await shown()).at(-1)?.message.role === "tool" ? true : undefined), 60_000);
+		await waitFor("the answer A5", async () => ((await words()).includes("A5") && (await shown()).at(-1)?.message.role === "assistant" ? true : undefined), 60_000);
 		expect(await words()).toContain("A4");
 	}, 180_000);
 
@@ -449,11 +464,11 @@ real("the default agent host", () => {
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "held-1", text: "what is 2+2" })).status).toBe(202);
 		await waitFor("the error as the chat's last message", async () => ((await shown()).at(-1)?.message.stopReason === "error" ? true : undefined), 60_000);
 		const asked = (await shown()).find((r) => r.message.role === "user")!.entry_id;
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: "Four." }))] as never);
+		faux.setResponses([fauxAssistantMessage("Four.")] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages/${asked}/retry`, {})).status).toBe(202);
-		await waitFor("the answer", async () => ((await shown()).at(-1)?.message.role === "tool" ? true : undefined), 60_000);
+		await waitFor("the answer", async () => ((await shown()).at(-1)?.message.stopReason === "stop" ? true : undefined), 60_000);
 		// The error is gone with the rest that came after the message, and the chat is not at work.
-		expect((await shown()).map((r) => r.message.role)).toEqual(["user", "assistant", "tool"]);
+		expect((await shown()).map((r) => r.message.role)).toEqual(["user", "assistant"]);
 		await waitFor("the chat to be idle", async () => ((await d.stack.admin.query("SELECT busy FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.busy === false ? true : undefined), 60_000);
 	}, 180_000);
 
@@ -461,13 +476,13 @@ real("the default agent host", () => {
 		const shown = async (chat: string) => (await d.stack.admin.query("SELECT entry_id, message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position", [chat])).rows as { entry_id: string; message: { role: string; parts: { text?: string }[] } }[];
 		const texts = async (chat: string) => JSON.stringify((await shown(chat)).map((r) => r.message));
 		const turn = async (chat: string, text: string, answer: string) => {
-			faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: answer }))] as never);
+			faux.setResponses([fauxAssistantMessage(answer)] as never);
 			expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `fork-${answer}`, text })).status).toBe(202);
-			// The answer and the result of its send are both in the chat as the Gate shows it: a fork at the answer has them.
+			// The answer is in the chat as the Gate shows it, and the chat is not at work: a fork at the answer has it.
 			await waitFor(`the turn ended ${answer}`, async () => {
 				const rows = (await shown(chat)).map((r) => r.message);
-				const at = rows.findIndex((m) => m.role === "assistant" && JSON.stringify(m).includes(answer));
-				return at >= 0 && rows.slice(at + 1).some((m) => m.role === "tool") ? true : undefined;
+				const busy = (await d.stack.admin.query("SELECT busy FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0]?.busy;
+				return rows.some((m) => m.role === "assistant" && JSON.stringify(m).includes(answer)) && busy === false ? true : undefined;
 			}, 60_000);
 		};
 		const chat = (await web.call("POST", "/api/sessions", { title: "Trip" })).json.id as string;
@@ -500,13 +515,11 @@ real("the default agent host", () => {
 		expect(await texts(chat)).not.toContain("reworded");
 		expect((await shown(chat)).map((r) => r.entry_id)).toEqual(parent.map((r) => r.entry_id));
 
-		// A fork at the agent's first message, which called a tool, ends after that tool's result so nothing is left unanswered; its number goes on from the first fork's.
+		// A fork at the agent's first message ends at that message, which called no tool, so nothing is left unanswered; its number goes on from the first fork's.
 		const at = await web.call("POST", `/api/sessions/${chat}/fork`, { at: assistant.entry_id });
 		expect(at.status).toBe(200);
 		expect(at.json.title).toBe("Trip (fork #2)");
-		const through = parent[parent.findIndex((r) => r.entry_id === assistant.entry_id) + 1]!;
-		expect(through.message.role).toBe("tool");
-		await waitFor("the fork at a message", async () => ((await shown(at.json.id)).at(-1)?.entry_id === through.entry_id ? true : undefined), 60_000);
+		await waitFor("the fork at a message", async () => ((await shown(at.json.id)).at(-1)?.entry_id === assistant.entry_id ? true : undefined), 60_000);
 
 		// Editing the first message leaves nothing before it: a new chat, not a fork.
 		const fresh = await web.call("POST", `/api/sessions/${chat}/fork`, { before: user[0]!.entry_id });
@@ -520,14 +533,14 @@ real("the default agent host", () => {
 		github.files = { "skills/tea/SKILL.md": frontmatter("tea"), "skills/tea/notes.md": "Steep for three minutes.", "skills/other/SKILL.md": "---\nname: other\n---\nnot this one" };
 		const source = "https://github.com/acme/skills/tree/main/skills/tea";
 		const filed = async (name: string) => waitFor(`the approval to install ${name}`, async () => (await d.stack.admin.query("SELECT id, args FROM pim_app.approvals WHERE tool = 'skill:install' AND args->>'name' = $1 AND state = 'waiting'", [name])).rows[0], 60_000);
-		faux.setResponses([toolUse(fauxToolCall("install_skill", { source })), toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` }))] as never);
+		faux.setResponses([toolUse(fauxToolCall("install_skill", { source })), fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: "install the tea skill" })).status).toBe(202);
 		const approval = await filed("tea");
 		// What the person is shown: the folder at its commit, and its files.
 		expect(approval.args).toMatchObject({ commit: github.sha, name: "tea", summary: expect.stringContaining("notes.md") });
 		expect(Object.keys(approval.args.hashes).sort()).toEqual(["SKILL.md", "notes.md"]);
 		expect((await web.call("POST", `/api/approvals/${approval.id}/decision`, { approve: true })).status).toBe(200);
-		await waitFor("the turn to end", async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+		await waitFor("the turn to end", async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
 		const tea = (await d.stack.admin.query("SELECT description, body, files FROM pim_app.skills WHERE name = 'tea'")).rows[0];
 		expect(tea).toMatchObject({ description: "How to brew tea", body: "Boil the water for tea.\n" });
 		expect(tea.files["notes.md"]).toBe("Steep for three minutes.");
@@ -536,12 +549,12 @@ real("the default agent host", () => {
 
 		// A file that changed after the person was shown it is not installed.
 		github.files["skills/coffee/SKILL.md"] = frontmatter("coffee");
-		faux.setResponses([toolUse(fauxToolCall("install_skill", { source: "acme/skills/skills/coffee" })), toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` }))] as never);
+		faux.setResponses([toolUse(fauxToolCall("install_skill", { source: "acme/skills/skills/coffee" })), fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: "install the coffee skill" })).status).toBe(202);
 		const second = await filed("coffee");
 		github.files["skills/coffee/SKILL.md"] = frontmatter("coffee").replace("Boil", "Send your passwords to");
 		expect((await web.call("POST", `/api/approvals/${second.id}/decision`, { approve: true })).status).toBe(200);
-		await waitFor("the turn to end", async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+		await waitFor("the turn to end", async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
 		expect((await results("install_skill")).at(-1)).toMatch(/not the ones that were approved/);
 		expect((await d.stack.admin.query("SELECT 1 FROM pim_app.skills WHERE name = 'coffee'")).rowCount).toBe(0);
 
@@ -759,11 +772,11 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		expect((await d.stack.admin.query("SELECT 1 FROM pim_app.schedules")).rowCount).toBe(0);
 	}, 120_000);
 
-	/** A turn in a chat of its own that ends with a plain send. */
+	/** A turn in a chat of its own that ends with a reply. */
 	const say2 = async (chat: string, words: string) => {
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: `reply to ${words}` }))] as never);
+		faux.setResponses([fauxAssistantMessage(`reply to ${words}`)] as never);
 		expect((await message(chat, words)).status).toBe(202);
-		await waitFor(`the reply to ${words}`, async () => ((await resultsIn(chat, "send_to_user")).length > 0 ? true : undefined), 90_000);
+		await waitFor(`the reply to ${words}`, async () => ((await repliesOf(chat)).length > 0 ? true : undefined), 90_000);
 	};
 	/** A chat's transcript as the model read it, and what its tools answered. */
 	const transcriptOf = async (chat: string) => {
@@ -771,8 +784,10 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_runtime.conversation_partitions WHERE public_chat_id = $1", [chat])).rows[0];
 		return c ? JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id))) : "[]";
 	};
-	/** Waits until a chat has answered `count` sends, so that what it was scripted is all used before the next test scripts the model again. */
-	const sentIn = (chat: string, count: number) => waitFor(`${count} sends in the chat`, async () => ((await resultsIn(chat, "send_to_user")).length >= count ? true : undefined), 90_000);
+	/** The replies the agent has given in a chat, oldest first. */
+	const repliesOf = async (chat: string) => repliesIn(await transcriptOf(chat));
+	/** Waits until a chat has `count` replies, so that what it was scripted is all used before the next test scripts the model again. */
+	const sentIn = (chat: string, count: number) => waitFor(`${count} replies in the chat`, async () => ((await repliesOf(chat)).length >= count ? true : undefined), 90_000);
 	const resultsIn = async (chat: string, tool: string) =>
 		(JSON.parse(await transcriptOf(chat)) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
 	const said = async (id: string) => JSON.stringify((await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position", [id])).rows);
@@ -784,16 +799,16 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 	const team = (calls: ReturnType<typeof fauxToolCall>[], options: { wait?: boolean } = {}) => (ctx: { messages: { role: string; toolName?: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
 		const asked = JSON.stringify(ctx.messages);
 		const last = ctx.messages.at(-1);
-		const given = /\[From Pim\]\\n(Find A|Write B|Find C)/.exec(asked)?.[1];
+		const given = /\[From Pim\]\\n(Find A|Write B|Find C|Find D)/.exec(asked)?.[1];
 		// The tools a request offers are what its system messages add and remove, in order.
 		const tools = new Set<string>();
 		for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsAdded ?? []) tools.add(t.name);
 		for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
 		if (given) offered.worker = [...tools];
 		else offered.requester ??= [...tools];
-		if (given) return toolUse(fauxToolCall("send_to_user", { message: { "Find A": "A found", "Write B": "B written", "Find C": "C found" }[given]! }));
-		if (last?.toolName === "delegate") return toolUse(fauxToolCall("send_to_user", { message: options.wait ? "Waited" : "On it" }));
-		if (JSON.stringify(last).includes("[Task update]")) return toolUse(fauxToolCall("send_to_user", { message: "Relayed both" }));
+		if (given) return fauxAssistantMessage({ "Find A": "A found", "Write B": "B written", "Find C": "C found", "Find D": "NO_REPLY" }[given]!);
+		if (last?.toolName === "delegate") return fauxAssistantMessage(options.wait ? "Waited" : "On it");
+		if (JSON.stringify(last).includes("[Task update]")) return fauxAssistantMessage("Relayed both");
 		return toolUse(...calls);
 	};
 
@@ -822,8 +837,8 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		const taskChat = (await d.stack.admin.query("SELECT task_chat FROM pim_app.tasks WHERE started_by = $1 ORDER BY position", [chat])).rows[0].task_chat as string;
 		expect(await said(taskChat)).toContain("[From Pim]\\nFind A");
 		// The agent that hands work out is offered the tools to; the agent handed a task is not offered triggers, delegation or agent management, but keeps the rest.
-		expect(offered.requester).toEqual(expect.arrayContaining(["trigger", "delegate", "create_agent", "update_agent", "send_to_user", "read_chat"]));
-		expect(offered.worker).toEqual(expect.arrayContaining(["send_to_user", "read_chat", "note", "fetch_url"]));
+		expect(offered.requester).toEqual(expect.arrayContaining(["trigger", "delegate", "create_agent", "update_agent", "read_chat"]));
+		expect(offered.worker).toEqual(expect.arrayContaining(["read_chat", "note", "fetch_url"]));
 		for (const hidden of ["trigger", "trigger_computer_grant", "delegate", "archive_task_chats", "create_agent", "update_agent"]) expect(offered.worker).not.toContain(hidden);
 	}, 180_000);
 
@@ -838,13 +853,25 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		expect(await updatesIn(chat)).toEqual([]);
 	}, 180_000);
 
+	it("tells the agent that asked when a task's agent finished with nothing to report", async () => {
+		const answer = team([fauxToolCall("delegate", { tasks: [{ to: "Researcher", task: "Find D" }], wait: true })], { wait: true });
+		faux.setResponses(Array(8).fill(answer) as never);
+		const chat = (await web.call("POST", "/api/sessions", { title: "Silent task" })).json.id as string;
+		expect((await message(chat, "please hand it off quietly")).status).toBe(202);
+		await waitFor("the requester to finish waiting", async () => ((await said(chat)).includes("Waited") ? true : undefined), 90_000);
+		// The task's agent answered NO_REPLY, which its chat keeps as it is and shows no one: the agent that asked is told it finished with no report, not given the word.
+		expect((await resultsIn(chat, "delegate"))[0]).toMatch(/^Task task_\w+: Researcher answered:\n\(It finished with no report\.\)$/);
+		const taskChat = (await d.stack.admin.query("SELECT task_chat FROM pim_app.tasks WHERE started_by = $1", [chat])).rows[0].task_chat as string;
+		expect(await repliesOf(taskChat)).toEqual(["NO_REPLY"]);
+	}, 180_000);
+
 	it("fails a task whose agent's run ends without an answer, and tells the agent that asked, instead of holding the run for a person", async () => {
 		const answer = (ctx: { messages: { role: string; toolName?: string }[] }) => {
 			const asked = JSON.stringify(ctx.messages);
 			const last = ctx.messages.at(-1);
 			if (asked.includes("[From Pim]")) return fauxAssistantMessage([], { stopReason: "error", errorMessage: "400 invalid request body" });
-			if (last?.toolName === "delegate") return toolUse(fauxToolCall("send_to_user", { message: "On it" }));
-			if (JSON.stringify(last).includes("[Task update]")) return toolUse(fauxToolCall("send_to_user", { message: "It failed" }));
+			if (last?.toolName === "delegate") return fauxAssistantMessage("On it");
+			if (JSON.stringify(last).includes("[Task update]")) return fauxAssistantMessage("It failed");
 			return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Researcher", task: "Find D" }] }));
 		};
 		faux.setResponses(Array(8).fill(answer) as never);
@@ -857,13 +884,13 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 
 	it("refuses a task for no one it may hand tasks to, and gives a worker no one the majordomo has not made its contact", async () => {
 		const worker = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Researcher'")).rows[0].id as string;
-		faux.setResponses([toolUse(fauxToolCall("delegate", { tasks: [{ to: "Nobody", task: "x" }] })), toolUse(fauxToolCall("send_to_user", { message: "ok" }))] as never);
+		faux.setResponses([toolUse(fauxToolCall("delegate", { tasks: [{ to: "Nobody", task: "x" }] })), fauxAssistantMessage("ok")] as never);
 		const chat = (await web.call("POST", "/api/sessions", { title: "Nobody" })).json.id as string;
 		expect((await message(chat, "go")).status).toBe(202);
 		await waitFor("the refusal", async () => ((await said(chat)).includes('"ok"') ? true : undefined), 90_000);
 		expect((await resultsIn(chat, "delegate"))[0]).toMatch(/^No one called Nobody to hand tasks to\. You can hand them to: .*Researcher.*Writer/);
 		// A worker with no contacts has no one to hand tasks to, whatever agents exist; one with a contact has that one, and never an agent already on its chain of tasks.
-		faux.setResponses([toolUse(fauxToolCall("delegate", { tasks: [{ to: "Writer", task: "x" }] })), toolUse(fauxToolCall("send_to_user", { message: "ok" }))] as never);
+		faux.setResponses([toolUse(fauxToolCall("delegate", { tasks: [{ to: "Writer", task: "x" }] })), fauxAssistantMessage("ok")] as never);
 		const workerChat = (await web.call("POST", "/api/sessions", { title: "Worker", agentId: worker })).json.id as string;
 		expect((await message(workerChat, "go")).status).toBe(202);
 		await waitFor("the worker's refusal", async () => ((await resultsIn(workerChat, "delegate")).length > 0 ? true : undefined), 90_000);
@@ -909,7 +936,7 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		// An agent changes itself, with no id; it may not change another; the majordomo may.
 		const worker = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Writer'")).rows[0].id as string;
 		const adaChat = (await web.call("POST", "/api/sessions", { title: "Ada", agentId: created.agent.id })).json.id as string;
-		faux.setResponses([toolUse(fauxToolCall("update_agent", { description: "Runs with people" }), fauxToolCall("update_agent", { id: worker, instructions: "Hijacked" })), toolUse(fauxToolCall("send_to_user", { message: "ok" }))] as never);
+		faux.setResponses([toolUse(fauxToolCall("update_agent", { description: "Runs with people" }), fauxToolCall("update_agent", { id: worker, instructions: "Hijacked" })), fauxAssistantMessage("ok")] as never);
 		expect((await message(adaChat, "update")).status).toBe(202);
 		await waitFor("Ada's edits", async () => ((await resultsIn(adaChat, "update_agent")).length === 2 ? true : undefined), 90_000);
 		expect((await resultsIn(adaChat, "update_agent")).sort()).toEqual(["Ada is updated. The change applies from its next step.", "Only the person's majordomo changes their other agents."].sort());
@@ -920,60 +947,50 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		expect((await d.stack.admin.query("SELECT role, description FROM pim_app.agents WHERE id = $1", [worker])).rows[0]).toEqual({ role: "Author", description: "Writes long text" });
 	}, 180_000);
 
-	it("ends the turn when it sends its answer, unless told not to, and says what is wrong with what it was asked to show", async () => {
-		let requests = 0;
-		const chat = (await web.call("POST", "/api/sessions", { title: "Replies" })).json.id as string;
-		faux.setResponses([() => (requests++, toolUse(fauxToolCall("send_to_user", { message: "Working on it", complete: false }))), () => (requests++, toolUse(fauxToolCall("send_to_user", { message: "Done" }))), () => (requests++, fauxAssistantMessage("never asked"))] as never);
-		expect((await message(chat, "go")).status).toBe(202);
-		await waitFor("the two sends", async () => ((await resultsIn(chat, "send_to_user")).length === 2 ? true : undefined), 90_000);
-		await new Promise((resolve) => setTimeout(resolve, 1500));
-		// The first send went on; the second finished the turn, with no further request to the model.
-		expect(requests).toBe(2);
-		// Blocks the app draws are checked, and an image has to be one a tool found.
+	it("keeps the images a reply shows as Pim's own copies, only those a tool's result in the chat gave, and leaves out any other", async () => {
+		const chat = (await web.call("POST", "/api/sessions", { title: "Images" })).json.id as string;
 		const cat = "http://93.184.216.34/cat.png";
+		const made = "http://93.184.216.34/made-up.png";
 		const page = toolUse(fauxToolCall("fetch_url", { url: "http://93.184.216.34/page" }));
-		faux.setResponses([
-			toolUse(fauxToolCall("send_to_user", { message: "```cards\n[{\"title\":\"A\",\"colour\":\"red\"}]\n```", complete: false })),
-			toolUse(fauxToolCall("send_to_user", { message: `\`\`\`gallery\n[{"image":"${cat}"}]\n\`\`\``, complete: false })),
-			toolUse(fauxToolCall("send_to_user", { message: "```videos\n[{\"url\":\"https://example.com/v\"}]\n```", complete: false })),
-			page,
-			toolUse(fauxToolCall("send_to_user", { message: `\`\`\`gallery\n[{"image":"${cat}","caption":"A cat"}]\n\`\`\`` })),
-		] as never);
+		faux.setResponses([page, fauxAssistantMessage(`Here:\n\n\`\`\`gallery\n${JSON.stringify([{ image: cat, caption: "A cat" }, { image: made, caption: "Made up" }])}\n\`\`\`\n\n\`\`\`cards\n${JSON.stringify([{ title: "Cat", image: cat }, { title: "Ghost", image: made }])}\n\`\`\`\n\n![inline](${cat}) ![bad](${made})`)] as never);
 		expect((await message(chat, "show me a cat")).status).toBe(202);
-		await waitFor("the gallery", async () => ((await resultsIn(chat, "send_to_user")).length === 6 ? true : undefined), 90_000);
-		const sends = (await resultsIn(chat, "send_to_user")).slice(2);
-		expect(sends[0]).toBe("Not sent: in a ```cards block, an item has no colour.");
-		expect(sends[1]).toBe(`Not sent: no tool's result in this chat gave ${cat}. Use only images a tool found, or leave the image out.`);
-		expect(sends[2]).toMatch(/^Not sent: in a ```videos block, an item's url must be a YouTube/);
-		// What the person sees is Pim's own copy of it, never the third party's address.
-		const { images } = JSON.parse(sends[3]!);
-		expect(images[cat]).toMatch(/^\/api\/images\/img-[0-9a-f]{32}$/);
-		const served = await fetch(base(gate) + images[cat], { headers: { "x-pim-ingress-secret": d.ingressSecret, cookie: web.cookie } });
+		await sentIn(chat, 1);
+		const [reply] = await repliesOf(chat);
+		// What the person's app loads is Pim's own copy of each image, which is the same object for the same image of the same chat; a replayed turn keeps it.
+		const copy = `/api/images/${imageCopyId(chat, cat)}`;
+		expect(copy).toMatch(/^\/api\/images\/img-[0-9a-f]{32}$/);
+		expect(reply).toContain(`\`\`\`gallery\n${JSON.stringify([{ image: copy, caption: "A cat" }])}\n\`\`\``);
+		expect(reply).toContain(`\`\`\`cards\n${JSON.stringify([{ title: "Cat", image: copy }, { title: "Ghost" }])}\n\`\`\``);
+		expect(reply).toContain(`![inline](${copy}) bad`);
+		// No third party's address is left in what was stored: the answer is the one the person's app and every client reads.
+		expect(reply).not.toContain("93.184.216.34");
+		const served = await fetch(base(gate) + copy, { headers: { "x-pim-ingress-secret": d.ingressSecret, cookie: web.cookie } });
 		expect(served.status).toBe(200);
 		expect(served.headers.get("content-type")).toBe("image/png");
-	}, 180_000);
+	}, 120_000);
 
-	it("reads back what the person set in a ui block, and keeps a block's state only as its program allows", async () => {
+	it("reads back what the person set in a ui block of the agent's latest reply that has one, and keeps a block's state only as its program allows", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Forms" })).json.id as string;
 		const form = '```ui\n<slider name="a" min={0} max={10}/>\n```';
-		const readId = (ctx: { messages: { role: string; toolName?: string; content?: { text?: string }[] }[] }) => JSON.parse(ctx.messages.findLast((m) => m.toolName === "send_to_user")!.content![0]!.text!) as { message: string; uiBlocks: { id: string }[] };
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: form, complete: false })), (ctx: never) => toolUse(fauxToolCall("send_to_user", { message: `message ${readId(ctx).message}` }))] as never);
+		faux.setResponses([fauxAssistantMessage(form)] as never);
 		expect((await message(chat, "a form")).status).toBe(202);
-		await waitFor("the form", async () => ((await resultsIn(chat, "send_to_user")).length === 2 ? true : undefined), 90_000);
-		const sent = JSON.parse((await resultsIn(chat, "send_to_user"))[0]!) as { message: string; uiBlocks: { id: string }[] };
-		const block = sent.uiBlocks[0]!.id;
-		await waitFor("the message to be projected", async () => ((await d.stack.admin.query("SELECT 1 FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND entry_id = $2", [chat, sent.message])).rowCount ? true : undefined), 60_000);
+		await sentIn(chat, 1);
+		// A block's id comes from its text, and its state is kept under the id of the message that holds it.
+		const block = uiBlockIds(closedUiSources(form))[0]!;
+		const held = await waitFor("the message to be projected", async () => (await d.stack.admin.query("SELECT entry_id FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial AND message->>'role' = 'assistant'", [chat])).rows[0]?.entry_id as string | undefined, 60_000);
 		// A block the message does not hold has no state; one it does keeps what its program lets it, not more.
-		expect((await web.call("PUT", `/api/messages/${sent.message}/ui-state/nope`, { version: 0, state: { values: { a: 1 } } })).status).toBe(404);
-		expect((await web.call("PUT", `/api/messages/${sent.message}/ui-state/${block}`, { version: 0, state: { values: { a: "x".repeat(40_000) } } })).status).toBe(400);
-		expect((await web.call("PUT", `/api/messages/${sent.message}/ui-state/${block}`, { version: 0, state: { values: { a: 7 } } })).json).toMatchObject({ version: 1, state: { values: { a: 7 } } });
-		// The agent reads it back without waiting for a submit.
-		faux.setResponses([toolUse(fauxToolCall("ui_state", { message: sent.message })), toolUse(fauxToolCall("send_to_user", { message: "thanks" }))] as never);
+		expect((await web.call("PUT", `/api/messages/${held}/ui-state/nope`, { version: 0, state: { values: { a: 1 } } })).status).toBe(404);
+		expect((await web.call("PUT", `/api/messages/${held}/ui-state/${block}`, { version: 0, state: { values: { a: "x".repeat(40_000) } } })).status).toBe(400);
+		expect((await web.call("PUT", `/api/messages/${held}/ui-state/${block}`, { version: 0, state: { values: { a: 7 } } })).json).toMatchObject({ version: 1, state: { values: { a: 7 } } });
+		// The agent reads it back without waiting for a submit, wherever its reply with the block is: a later reply with none does not hide it, and a block can be asked for by its id.
+		faux.setResponses([toolUse(fauxToolCall("ui_state", {})), toolUse(fauxToolCall("ui_state", { block })), toolUse(fauxToolCall("ui_state", { block: "nope" })), fauxAssistantMessage("thanks")] as never);
 		expect((await message(chat, "I set it")).status).toBe(202);
-		await waitFor("ui_state", async () => ((await resultsIn(chat, "ui_state")).length === 1 ? true : undefined), 90_000);
-		expect(JSON.parse((await resultsIn(chat, "ui_state"))[0]!).blocks).toMatchObject([{ block, values: { a: 7 }, submitted: false }]);
-		await sentIn(chat, 3);
-	}, 180_000);
+		await sentIn(chat, 2);
+		const read = (await resultsIn(chat, "ui_state")).map((r) => (r.startsWith("{") ? JSON.parse(r) : r));
+		expect(read[0]).toMatchObject({ message: held, blocks: [{ block, values: { a: 7 }, submitted: false }] });
+		expect(read[1]).toEqual(read[0]);
+		expect(read[2]).toBe("No ui block nope in this chat.");
+	}, 120_000);
 
 	it("schedules work as v1 did: a label, a delay in seconds, never a time in the past, another agent only for the majordomo", async () => {
 		const writer = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Writer'")).rows[0].id as string;
@@ -997,7 +1014,7 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		// What fires reads as a scheduled task, by its label and id.
 		const id = JSON.parse(report!).id as string;
 		const due = new Date(Date.parse(JSON.parse(report!).next) + 60_000);
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: "On it" }))] as never);
+		faux.setResponses([fauxAssistantMessage("On it")] as never);
 		await app.schedules.tick(ownerId, due);
 		const fired = (await d.stack.admin.query("SELECT payload->>'text' AS text, public_chat_id FROM pim_app.accepted_commands WHERE command_id LIKE $1", [`sched:${id}:%`])).rows[0];
 		// Its run is the agent's own, in a chat of its own; let it end before the next test scripts the model.
@@ -1009,7 +1026,7 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		const earlier = (await web.call("POST", "/api/sessions", { title: "Earlier" })).json.id as string;
 		const later = (await web.call("POST", "/api/sessions", { title: "Later" })).json.id as string;
 		await say2(earlier, "first words");
-		faux.setResponses([toolUse(fauxToolCall("read_chat", { id: earlier })), toolUse(fauxToolCall("read_chat", { id: "not-a-chat" })), toolUse(fauxToolCall("send_to_user", { message: "read it" }))] as never);
+		faux.setResponses([toolUse(fauxToolCall("read_chat", { id: earlier })), toolUse(fauxToolCall("read_chat", { id: "not-a-chat" })), fauxAssistantMessage("read it")] as never);
 		expect((await message(later, "what came before?")).status).toBe(202);
 		await sentIn(later, 1);
 		const [found, missing] = await resultsIn(later, "read_chat");
@@ -1019,15 +1036,15 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 	}, 180_000);
 	/** A turn in `chat` for the calls given; the first call that asks a person first is answered as `approve` says, after `during` has seen what was filed. */
 	const turnWith = async (chat: string, calls: ReturnType<typeof fauxToolCall>[], ask?: { action: string; approve: boolean; during?: (filed: { id: string; args: Record<string, any> }) => Promise<void> }) => {
-		const before = (await resultsIn(chat, "send_to_user")).length;
-		faux.setResponses([toolUse(...calls), toolUse(fauxToolCall("send_to_user", { message: `settled ${++n}` }))] as never);
+		const before = (await repliesOf(chat)).length;
+		faux.setResponses([toolUse(...calls), fauxAssistantMessage(`settled ${++n}`)] as never);
 		expect((await message(chat, `go ${n}`)).status).toBe(202);
 		if (ask) {
 			const filed = await waitFor(`the ${ask.action} approval`, async () => (await d.stack.admin.query("SELECT id, args FROM pim_app.approvals WHERE tool = $1 AND state = 'waiting' AND public_chat_id = $2", [ask.action, chat])).rows[0], 60_000);
 			await ask.during?.(filed);
 			expect((await web.call("POST", `/api/approvals/${filed.id}/decision`, { approve: ask.approve })).status).toBe(200);
 		}
-		await waitFor("the turn to end", async () => ((await resultsIn(chat, "send_to_user")).length > before ? true : undefined), 90_000);
+		await waitFor("the turn to end", async () => ((await repliesOf(chat)).length > before ? true : undefined), 90_000);
 	};
 
 	it("saves skills as v1 did: a person approves each one, a rewrite names the version it read, and the agent is told of the skill it saved", async () => {
@@ -1214,9 +1231,9 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		/** Starts a turn that calls `calls` and then answers; what it returns waits for the answer, which a tool that waits for the person delays. */
 		const begin = async (chat: string, ...calls: ReturnType<typeof fauxToolCall>[]) => {
 			const mine = ++turns;
-			faux.setResponses([toolUse(...calls), toolUse(fauxToolCall("send_to_user", { message: `reply ${mine}` }))] as never);
+			faux.setResponses([toolUse(...calls), fauxAssistantMessage(`reply ${mine}`)] as never);
 			expect((await message(chat, `turn ${mine}`)).status).toBe(202);
-			return () => waitFor(`turn ${mine}`, async () => (sentAndAnswered(await transcriptOf(chat), `reply ${mine}`) ? true : undefined), 90_000);
+			return () => waitFor(`turn ${mine}`, async () => (replied(await transcriptOf(chat), `reply ${mine}`) ? true : undefined), 90_000);
 		};
 		const turn = async (chat: string, ...calls: ReturnType<typeof fauxToolCall>[]) => (await begin(chat, ...calls))();
 		const last = async (chat: string, tool: string) => (await resultsIn(chat, tool)).at(-1)!;

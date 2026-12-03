@@ -11,7 +11,7 @@ import { createFailover, failureMessage } from "../src/provider-failover.ts";
 import { createAgentHost } from "../src/agent-host.ts";
 import { compareTraces, createFingerprinter } from "../src/request-fingerprint.ts";
 
-const tool = { name: "send_to_user", description: "Say something.", parameters: { type: "object", properties: { text: { type: "string" } } } };
+const tool = { name: "say", description: "Say something.", parameters: { type: "object", properties: { text: { type: "string" } } } };
 const tagged = (key: string, text: string) => `<${key}>\n${text}\n</${key}>`;
 const system = (sections: Record<string, string | null>, extra: object = {}) => ({ role: "system", content: "", sections, timestamp: 1, ...extra });
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -22,8 +22,8 @@ const first = system({ agent: tagged("agent", "You are Pim."), memory: tagged("m
 const memoryV2 = system({ memory: tagged("memory", "- [1] likes tea\n- [2] moved to Oslo") });
 const person = { role: "user", content: "hello there", timestamp: 2 };
 const round = (n: number, api = "anthropic-messages", provider = "anthropic", model = "claude-sonnet-5-5") => [
-	{ role: "assistant", content: [{ type: "toolCall", id: `t${n}`, name: "send_to_user", arguments: { text: `round ${n}` } }], api, provider, model, providerThinkingLevel: "high", usage, stopReason: "toolUse", timestamp: 100 + n },
-	{ role: "toolResult", toolCallId: `t${n}`, toolName: "send_to_user", content: [{ type: "text", text: `sent ${n}` }], isError: false, timestamp: 200 + n },
+	{ role: "assistant", content: [{ type: "toolCall", id: `t${n}`, name: "say", arguments: { text: `round ${n}` } }], api, provider, model, providerThinkingLevel: "high", usage, stopReason: "toolUse", timestamp: 100 + n },
+	{ role: "toolResult", toolCallId: `t${n}`, toolName: "say", content: [{ type: "text", text: `sent ${n}` }], isError: false, timestamp: 200 + n },
 ];
 /** The harness writes a change of a section after the tool result the next request answers (here the first round's), so the patches sit there and the rounds after them follow. */
 const chat = (rounds: number, ...patches: object[]) => [first, person, ...round(1), ...patches, ...Array.from({ length: rounds - 1 }, (_, i) => round(i + 2)).flat()];
@@ -109,7 +109,7 @@ describe("what is recorded of a request", () => {
 		expect(trace.tail.roles).toMatch(/^[uats]+$/);
 		// Nothing a person or an agent wrote, no key and no signature, is in it: only hex, counts, role letters and the names of the request's settings.
 		const text = JSON.stringify(trace);
-		for (const secret of ["hello there", "Pim", "likes tea", "send_to_user", "sent 1", "see this", "SECRETIMAGEBYTES", "claude", "ephemeral"]) expect(text).not.toContain(secret);
+		for (const secret of ["hello there", "Pim", "likes tea", "say", "sent 1", "see this", "SECRETIMAGEBYTES", "claude", "ephemeral"]) expect(text).not.toContain(secret);
 		expect(Object.keys(trace.settingKeys)).toEqual(expect.arrayContaining(["model", "max_tokens", "thinking", "output_config"]));
 		expect(text.length).toBeLessThan(2_000);
 	});

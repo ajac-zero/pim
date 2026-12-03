@@ -58,6 +58,7 @@ import { messageText } from "~/lib/openresponses";
 import { pim, type StartedBy, type UserContent } from "~/lib/pim-api";
 import { type PendingSend, pimClient, usePimClient } from "~/lib/pim-client";
 import {
+  emailOf,
   layoutThread,
   type ModelProblem,
   type SessionView,
@@ -446,6 +447,9 @@ export const Thread = memo(function Thread({
       layoutThread(entries, {
         shown: (call) =>
           call.name === "shell" ||
+          // An email the agent sent, unless it could not go.
+          (emailOf(call) !== null &&
+            outputs.get(call.call_id)?.status !== "incomplete") ||
           history.delegations.has(call.call_id) ||
           (ARTIFACT_TOOLS.has(call.name) &&
             artifactReference(outputs.get(call.call_id)?.output) !== null) ||
@@ -497,8 +501,8 @@ export const Thread = memo(function Thread({
   // A reply being written in the chat shows the work going on by itself.
   const replying = rows.some(
     (row) =>
-      row.kind === "sent" &&
-      row.sent.channel === "chat" &&
+      row.kind === "reply" &&
+      row.sent?.sent.channel !== "email" &&
       liveKeys.has(row.key),
   );
 
@@ -517,7 +521,7 @@ export const Thread = memo(function Thread({
   const lastRow = rows.at(-1);
   const latestKey =
     footer && lastRow
-      ? lastRow.kind === "sent" || lastRow.kind === "work"
+      ? lastRow.kind === "reply" || lastRow.kind === "work"
         ? lastRow.key
         : lastRow.entry.key
       : null;
@@ -549,29 +553,33 @@ export const Thread = memo(function Thread({
           )
         )}
         {rows.slice(windowStart).map((row) => {
-          if (row.kind === "sent" && row.sent.channel === "email") {
+          // In a chat from before agents answered in plain text, an email is a `send_to_user` call with the inbox as its channel.
+          if (row.kind === "reply" && row.sent?.sent.channel === "email") {
             return (
               <EmailedMessage
                 key={row.key}
                 subject={
-                  row.sent.title ?? row.sent.message.split("\n")[0] ?? ""
+                  row.sent.sent.title ??
+                  row.sent.sent.message.split("\n")[0] ??
+                  ""
                 }
-                text={row.sent.message}
+                text={row.sent.sent.message}
               />
             );
           }
-          if (row.kind === "sent") {
+          if (row.kind === "reply") {
+            const { sent } = row;
             return (
               <AssistantMessage
                 key={row.key}
                 item={{
                   type: "message",
                   role: "assistant",
-                  content: [{ type: "output_text", text: row.sent.message }],
+                  content: [{ type: "output_text", text: row.text }],
                 }}
                 at={row.at}
                 provenance={row.provenance}
-                mention={mention(row.key, row.sent.message)}
+                mention={mention(row.key, row.text)}
                 streaming={liveKeys.has(row.key)}
                 pinned={row.key === latestKey}
                 // Its key is its block's: the transcript entry's id, then the block's place in it.
@@ -580,20 +588,26 @@ export const Thread = memo(function Thread({
                     ? () => fork(row.key.split(":")[0] as string)
                     : undefined
                 }
+                // The copies Pim keeps are in the text itself; a chat from before that has them in the call's result, which comes once the call has run.
                 images={
-                  outputs.has(row.call.call_id)
-                    ? sentImages(outputs.get(row.call.call_id)?.output)
-                    : null
+                  sent
+                    ? outputs.has(sent.call.call_id)
+                      ? sentImages(outputs.get(sent.call.call_id)?.output)
+                      : null
+                    : liveKeys.has(row.key)
+                      ? null
+                      : {}
                 }
                 submitted={submittedAfter.get(row.key)}
                 messageId={row.key.split(":")[0]}
                 uiSend={sendTurn}
+                chat={visit ? undefined : sessionId}
                 attachments={
-                  row.sent.widgets.length > 0 ? (
+                  sent && sent.sent.widgets.length > 0 ? (
                     <SentWidgets
-                      requested={row.sent.widgets.length}
+                      requested={sent.sent.widgets.length}
                       widgets={shownWidgets(
-                        outputs.get(row.call.call_id)?.output,
+                        outputs.get(sent.call.call_id)?.output,
                       )}
                     />
                   ) : null
@@ -730,6 +744,16 @@ export const Thread = memo(function Thread({
                   command={terminal.commands.find(
                     (command) => command.callId === call.call_id,
                   )}
+                />
+              );
+            }
+            const emailed = emailOf(call);
+            if (emailed) {
+              return (
+                <EmailedMessage
+                  key={entry.key}
+                  subject={emailed.subject}
+                  text={emailed.text}
                 />
               );
             }

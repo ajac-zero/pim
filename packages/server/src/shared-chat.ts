@@ -1,9 +1,10 @@
 /**
  * What a chat's public link shows: a copy of what the person read in it, made from the projected transcript when the link is made or updated. It is what they
- * said (their images only counted) and what their agent sent them with `send_to_user`, with the widgets that went with each message. Pim's own inputs, the model's
- * reasoning, tool calls and their results, and image bytes are never in it.
+ * said (their images only counted) and what their agent replied: the text of each turn's final answer. Pim's own inputs, the model's reasoning, tool calls and their results, the
+ * progress notes the agent wrote between them, widgets (the person's own data) and image bytes are never in it.
  */
-import { HANDOFF, INTRODUCTION, isDeliveryReminder, NOTICE_PREFIXES, type MessagePart, type TranscriptMessage } from "@pim/shared/transcript";
+import { HANDOFF, INTRODUCTION, isReplyReminder, NOTICE_PREFIXES, replyOfProjected, sentOfCall, type MessagePart, type TranscriptMessage } from "@pim/shared/transcript";
+import { WIDGET_FENCE } from "@pim/shared/widgets";
 import { compile } from "@pim/ui-lang";
 import type { SharedMessage } from "@pim/app/sharing";
 
@@ -13,12 +14,12 @@ const UI_BLOCK = /```ui[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*(?:\r?\n|$)/g;
 
 export const textOf = (parts: readonly MessagePart[]) => parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
 
-/** A reply as plain Markdown, where its ```ui blocks can't be drawn: they become the readable pieces the app drew from them. */
+/** A reply as plain Markdown, where its ```ui blocks can't be drawn: they become the readable pieces the app drew from them. Its ```widget blocks, which draw the person's own data, are left out. */
 export function plainReply(message: string): string {
-	return message.replace(UI_BLOCK, (fence, body: string) => {
+	return message.replace(WIDGET_FENCE, "").replace(UI_BLOCK, (fence, body: string) => {
 		const fallback = compile(body).fallbackMarkdown;
 		return fallback.trim() === "" ? fence : fallback;
-	});
+	}).trim();
 }
 
 /** A widget as Markdown, for a client that can't draw it. */
@@ -45,7 +46,7 @@ export function widgetsOf(result: string): unknown[] {
 	}
 }
 
-/** The messages a chat shows: only those since the newest reset, and of the agent's messages only its successful sends to this chat (an email went to the person's inbox instead). */
+/** The messages a chat shows: only those since the newest reset, and of the agent's messages only the replies that ended its turns (an email went to the person's inbox instead). */
 export function sharedMessages(transcript: readonly TranscriptMessage[]): SharedMessage[] {
 	const reset = transcript.findLastIndex((m) => m.role === "notice" && !m.compaction && textOf(m.parts) === "Context reset");
 	const shown = transcript.slice(reset + 1).filter((m) => !(m as { partial?: boolean }).partial);
@@ -57,7 +58,7 @@ export function sharedMessages(transcript: readonly TranscriptMessage[]): Shared
 	for (const m of shown) {
 		if (m.role === "user") {
 			const text = textOf(m.parts);
-			if (isDeliveryReminder(text) || text.startsWith(INTRODUCTION) || NOTICE_PREFIXES.some(([prefix]) => prefix.test(text))) continue;
+			if (isReplyReminder(text) || text.startsWith(INTRODUCTION) || NOTICE_PREFIXES.some(([prefix]) => prefix.test(text))) continue;
 			// The task another agent handed over to a task's chat.
 			const handoff = HANDOFF.exec(text);
 			if (handoff) {
@@ -66,12 +67,17 @@ export function sharedMessages(transcript: readonly TranscriptMessage[]): Shared
 			}
 			messages.push({ role: "user", text, images: m.parts.filter((part) => part.type === "image").length, at: m.timestamp });
 		} else if (m.role === "assistant") {
-			for (const part of m.parts) {
-				if (part.type !== "tool-call" || part.name !== SEND_TO_USER) continue;
-				const result = results.get(part.id);
-				const { message, channel } = (part.arguments ?? {}) as { message?: unknown; channel?: unknown };
-				if (!result || result.error || typeof message !== "string" || message.trim() === "" || channel === "email") continue;
-				messages.push({ role: "agent", text: plainReply(message), widgets: widgetsOf(result.text), at: m.timestamp });
+			const reply = replyOfProjected(m);
+			if (reply !== undefined) messages.push({ role: "agent", text: plainReply(reply), widgets: [], at: m.timestamp });
+			// What an agent wrote before replying in plain text was private, and a message of the old delivery protocol holds its replies in its `send_to_user` calls.
+			else if (m.directReply !== true) {
+				for (const part of m.parts) {
+					if (part.type !== "tool-call" || part.name !== SEND_TO_USER) continue;
+					const result = results.get(part.id);
+					const message = sentOfCall(part.arguments);
+					if (!result || result.error || message === undefined) continue;
+					messages.push({ role: "agent", text: plainReply(message), widgets: widgetsOf(result.text), at: m.timestamp });
+				}
 			}
 		}
 	}

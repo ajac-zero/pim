@@ -2010,6 +2010,11 @@ export const pim = {
       method: "POST",
       body: JSON.stringify(from),
     }),
+  /** The widgets a reply's ```widget block draws, loaded as they are now; a name this chat can't show is left out. */
+  widgets: (chat: string, refs: readonly string[]) =>
+    call<{ widgets: ShownWidget[] }>(
+      `/sessions/${chat}/widgets?${refs.map((ref) => `ref=${encodeURIComponent(ref)}`).join("&")}`,
+    ).then((body) => body.widgets),
   /** What the ```ui blocks of a message hold, by block id. */
   uiStates: (message: string) =>
     call<{ blocks: Record<string, StoredUiState> }>(

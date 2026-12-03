@@ -11,7 +11,7 @@ import type { TranscriptSource } from "@pim/app/sharing";
 import { chatSummary } from "./chat-summary.ts";
 import { MAX_PAGE, sidebarPage, transcriptPage } from "@pim/live/projections/snapshots";
 import { sharedMessages } from "./shared-chat.ts";
-import type { TranscriptMessage } from "@pim/shared/transcript";
+import { replyOfProjected, type TranscriptMessage } from "@pim/shared/transcript";
 import { nameOneUntitled } from "./compat/utility.ts";
 import { HARNESSES } from "@pim/forge/harnesses";
 import type { ForgeParts } from "./forge-assembly.ts";
@@ -33,7 +33,7 @@ export function projectedTranscripts(pool: Pool): TranscriptSource {
 			}
 		},
 	};
-	return { ...source, shared: async (ownerId, chatId) => sharedMessages((await source.readAll!(ownerId, chatId)) as TranscriptMessage[]) };
+	return { ...source, shared: async (ownerId, chatId) => sharedMessages((await source.readAll!(ownerId, chatId)) as TranscriptMessage[]), reply: (message) => replyOfProjected(message as TranscriptMessage) };
 }
 
 /** `GET /api/snapshot/sidebar`, `/api/snapshot/chat/:id` and `/api/snapshot/coding/:id`: bounded, paginated, read as the caller. */

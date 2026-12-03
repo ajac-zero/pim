@@ -12,11 +12,14 @@ import { redactSecrets } from "@pim/shared/redact";
 import {
   APP_POST,
   compactionText,
+  DIRECT_REPLY,
   fromPerson,
   HANDOFF,
   INTRODUCTION,
-  isDeliveryReminder,
+  isNoReply,
+  isReplyReminder,
   type ModelNotice,
+  maybeNoReply,
   modelNoticesOf,
   NOTICE_PREFIXES,
   type Provenance,
@@ -117,8 +120,14 @@ export type ThreadEntry =
       source: "user" | "agent";
       /** When it was said, in ms: when the person sent it, or when the agent finished writing it. */
       at: number;
-      /** For a `send_to_user` call: who is behind what it sent, as the server kept it with the message; absent when none was kept. */
+      /** For an agent's text: who is behind the reply, as the server kept it with the message (a `send_to_user` call of the old protocol carries its own); absent when none was kept. */
       provenance?: Provenance;
+      /** For a block of an assistant message: which message it is, and how it was written. */
+      message?: {
+        key: string /** Written as a plain-text answer, so its last text may be the reply; false for a chat from before that, whose text is private. */;
+        direct: boolean;
+        stop: string;
+      };
       /** For the person's message that a computer app sent for them: the app's title. */
       via?: string;
     }
@@ -265,7 +274,7 @@ const MODEL_TASKS = new Set(["pi.generation", "pi.compaction"]);
 
 /** First match wins. */
 const MODEL_PROBLEMS: ReadonlyArray<[ModelProblem, RegExp]> = [
-  // OUT_OF_OUTPUT_TOKENS in src/extensions/messaging.ts: two answers in a row were cut off at the output limit. First, since its limit's digits could read as a status.
+  // OUT_OF_OUTPUT_TOKENS in @pim/shared/transcript: two answers in a row were cut off at the output limit. First, since its limit's digits could read as a status.
   ["out_of_output", /^The model ran out of output tokens/],
   // Sign in with ChatGPT: the plan's usage, or Pim's own App limit, is used up.
   [
@@ -283,8 +292,11 @@ const MODEL_PROBLEMS: ReadonlyArray<[ModelProblem, RegExp]> = [
     "too_long",
     /context.?(length|window)|maximum context|too many tokens|prompt is too long/i,
   ],
-  // NOT_DELIVERED in src/extensions/messaging.ts: the agent ended its turn without sending a reply.
-  ["undelivered", /did not deliver its reply/i],
+  // NOT_ANSWERED in @pim/shared/transcript: the agent ended its turn without answering; and, in chats from before replies were plain text, without sending its reply.
+  [
+    "undelivered",
+    /ended its turn without answering|did not deliver its reply/i,
+  ],
   [
     "busy",
     /rate.?limit|too many requests|\b429\b|overloaded|capacity|\b50[0234]\b|unavailable|timed? ?out|network|fetch failed|connection/i,
@@ -473,7 +485,7 @@ function blockItem(
   }
 }
 
-/** The provenance the server kept with one of a message's calls, which the projection carries on the pi message it was put back into. */
+/** The provenance the server kept with a message or one of its calls, which the projection carries on the pi message it was put back into. */
 const provenanceOf = (carrier: object): { provenance?: Provenance } => {
   const { provenance } = carrier as { provenance?: Provenance };
   return provenance ? { provenance } : {};
@@ -494,7 +506,7 @@ export function projectMessage(message: Message, key: string): ThreadEntry[] {
       const content = withoutFileChanges(message.content);
       const text = textOf(content);
       // Pim's own prompts: the majordomo's introduction starts with its message.
-      if (isDeliveryReminder(text) || text.startsWith(INTRODUCTION)) return [];
+      if (isReplyReminder(text) || text.startsWith(INTRODUCTION)) return [];
       const notice = noticeOf(text);
       if (notice)
         return [{ key, kind: "notice", notice, at: message.timestamp }];
@@ -539,6 +551,14 @@ export function projectMessage(message: Message, key: string): ThreadEntry[] {
           at: message.timestamp,
         }),
       );
+      // A message the Runner wrote as a plain-text answer says so; so does the one being written, unless it is sending the old way. Any other keeps its text private, as it always was.
+      const direct =
+        (message as unknown as Record<string, unknown>)[DIRECT_REPLY] ===
+          true ||
+        (key === LIVE &&
+          !message.content.some(
+            (block) => block.type === "toolCall" && block.name === SEND_TO_USER,
+          ));
       const blocks = message.content.flatMap((block, index): ThreadEntry[] => {
         // Empty text blocks are placeholders while a block starts.
         if (block.type === "text" && block.text === "") return [];
@@ -551,7 +571,9 @@ export function projectMessage(message: Message, key: string): ThreadEntry[] {
                 source: "agent",
                 item,
                 at,
+                ...provenanceOf(message),
                 ...provenanceOf(block),
+                message: { key, direct, stop: message.stopReason },
               },
             ]
           : [];
@@ -916,10 +938,10 @@ export function reduceAll(
   return events.reduce(reduce, state);
 }
 
-/** The tool Pim speaks with: its calls are the messages the person reads. */
+/** The tool agents spoke with before they answered in plain text: chats that hold its calls show them as replies. */
 export const SEND_TO_USER = "send_to_user";
 
-/** What a `send_to_user` call sends; partial while it streams. */
+/** What a `send_to_user` call of such a chat sends; partial while it streams. */
 export type Sent = {
   message: string;
   /** Where it went: this conversation, or the person's inbox. */
@@ -947,15 +969,38 @@ export function sentOf(call: FunctionCallItem): Sent | null {
   };
 }
 
+/** The tool that emails the person a message: its calls are shown in the thread, as an email sent. */
+export const EMAIL_ME = "email_me";
+
+/** What an `email_me` call emails: its subject (its title, else the message's first line) and message; null until its message has started to arrive. */
+export function emailOf(
+  call: FunctionCallItem,
+): { subject: string; text: string } | null {
+  if (call.name !== EMAIL_ME) return null;
+  let args: Record<string, unknown> = {};
+  try {
+    args = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
+  } catch {
+    // Not whole yet.
+  }
+  const text = typeof args.message === "string" ? args.message : "";
+  if (text === "") return null;
+  const title = typeof args.title === "string" ? args.title.trim() : "";
+  return { subject: title || (text.split("\n")[0] ?? ""), text };
+}
+
 /**
  * One step of an agent's work the person doesn't read: a heading of its
- * summarized reasoning (`text` alone), or a tool it called (`tool`), with
+ * summarized reasoning (`text` alone), a note it wrote beside its tool calls
+ * (`said`), or a tool it called (`tool`), with
  * the utility model's line for the call as `text` when there is one; the
  * app names the others. A gated tool also has its approval's `status`.
  */
 export type WorkStep = {
   tool: string | null;
   text: string | null;
+  /** The agent's own words between its tool calls, as a progress note: `text` alone, in full. */
+  said?: true;
   approval?: ApprovalStatus;
   /** A tool call's: when it began, as the model's answer ended. */
   at?: number;
@@ -979,16 +1024,17 @@ export type WorkTime = { thinking: number; tools: number; approvals: number };
 export type ThreadRow =
   /** Something they said, a notice, or a user-facing approval or app. */
   | { kind: "entry"; key: string; entry: ThreadEntry }
-  /** A message Pim sent them. */
+  /** What the agent replied: the text of its final answer in a turn. */
   | {
-      kind: "sent";
+      kind: "reply";
       key: string;
-      call: FunctionCallItem;
-      sent: Sent;
-      /** When it was sent, in ms. */
+      text: string;
+      /** When it was written, in ms. */
       at: number;
       /** Who is behind it, as the server kept it with the message. */
       provenance: Provenance;
+      /** In a chat from before agents answered in plain text, the `send_to_user` call it is: where it went, and what it asked to show. */
+      sent?: { call: FunctionCallItem; sent: Sent };
     }
   /** The work the agent did before the next row, or is doing now (`live`). */
   | {
@@ -1054,15 +1100,68 @@ function stepsOf(
 }
 
 /**
- * Lays the thread out as the person reads it: what they said and what Pim sent
- * them. `shown` picks user-facing apps and the like, never raw tool calls.
+ * Which messages of the thread are the final answer of their turn: for each stretch of the agent's work between the things the person or Pim said, its last plain-text
+ * answer that made no tool call, and which of its text is the reply. Text in any earlier message, and text beside a tool call, is a progress note.
+ */
+function repliesOf(
+  entries: readonly ThreadEntry[],
+): Map<string, { key: string; text: string }> {
+  const final = new Map<string, { key: string; text: string }>();
+  const messages = new Map<
+    string,
+    { first: string; text: string[]; calls: boolean }
+  >();
+  let turn: string | null = null;
+  const end = () => {
+    const found = turn === null ? undefined : messages.get(turn);
+    if (found && !found.calls) {
+      const text = found.text.join("\n\n");
+      final.set(turn as string, { key: found.first, text });
+    }
+    turn = null;
+  };
+  for (const entry of entries) {
+    if (entry.kind !== "item" || entry.source !== "agent" || !entry.message) {
+      // Told in its place, a model's notice is not something said: it ends nothing.
+      if (entry.kind === "notice" && entry.notice.kind === "model") continue;
+      if (entry.kind !== "item" || entry.source === "user") end();
+      continue;
+    }
+    const { message } = entry;
+    if (!message.direct || message.stop === "error") continue;
+    const known = messages.get(message.key) ?? {
+      first: entry.key,
+      text: [],
+      calls: false,
+    };
+    messages.set(message.key, known);
+    // A later message of the turn makes the one before it a progress note.
+    turn = message.key;
+    if (entry.item.type === "function_call") known.calls = true;
+    else if (entry.item.type === "message")
+      known.text.push(messageText(entry.item as MessageItem));
+  }
+  end();
+  return final;
+}
+
+/**
+ * Lays the thread out as the person reads it: what they said and what the
+ * agent replied. `shown` picks user-facing apps and the like, never raw tool
+ * calls.
  *
- * Only explicit send_to_user calls are presented as assistant text. Ordinary
- * assistant text, raw reasoning, tool arguments and results are private, even
- * without a send. With `work`, the agent's work before each row is a work row
- * of its steps: its reasoning's headings, and the tools it used, or the
- * utility model's `lines` for them. While it is `running`, the work after the
- * last row is a live work row, which grows as it goes.
+ * A reply is the text of the final answer of a turn: the last assistant
+ * message that makes no tool call. Everything else the agent wrote is private
+ * working notes, raw reasoning and tool arguments and results, and none of it
+ * is a reply: with `work`, the agent's work before each row is a work row of its
+ * steps: its reasoning's headings, the notes it wrote beside its tool calls,
+ * and the tools it used, or the utility model's `lines` for them. While it is
+ * `running`, the work after the last row is a live work row, which grows as it
+ * goes. A message that is only `NO_REPLY` is no row at all.
+ *
+ * Chats from before agents answered in plain text hold their replies in
+ * `send_to_user` calls, which are laid out as replies as they always were; the
+ * text beside them is private.
  */
 export function layoutThread(
   entries: readonly ThreadEntry[],
@@ -1093,6 +1192,7 @@ export function layoutThread(
   let until: number | null = null;
   const lines = options.work?.lines ?? {};
   const approvals = options.work?.approvals ?? {};
+  const replies = repliesOf(entries);
   const fold = (end: number | null, live = false) => {
     if (options.work && steps.length > 0) {
       const ms =
@@ -1146,10 +1246,44 @@ export function layoutThread(
       case "message":
       case "reasoning":
         if ((item as MessageItem).role === "user") own(entry);
-        else if (entry.source === "agent") {
+        else if (entry.source === "agent" && item.type === "reasoning") {
           if (steps.length === 0) workKey = entry.key;
           steps.push(...stepsOf(item, lines, approvals));
           until = entry.at;
+        } else if (entry.source === "agent") {
+          const { message } = entry;
+          const text = messageText(item as MessageItem);
+          // Text of a chat from before replies were plain text is private, and so is a failed answer's: no step of its own.
+          if (!message?.direct || message.stop === "error") {
+            if (steps.length === 0) workKey = entry.key;
+            until = entry.at;
+            break;
+          }
+          const reply = replies.get(message.key);
+          if (reply === undefined) {
+            // A note beside its tool calls, or before a later answer: the agent's own words, in the work.
+            if (steps.length === 0) workKey = entry.key;
+            if (text.trim() !== "" && !isNoReply(text))
+              steps.push({ tool: null, text: text.trim(), said: true });
+            until = entry.at;
+          } else if (reply.key === entry.key) {
+            // Nothing to read until its text starts streaming, and nothing when all it says is that there is nothing to say, which may still be coming in.
+            if (
+              reply.text.trim() === "" ||
+              isNoReply(reply.text) ||
+              (entry.key.startsWith(`${LIVE}:`) && maybeNoReply(reply.text))
+            )
+              break;
+            fold(entry.at);
+            rows.push({
+              kind: "reply",
+              key: entry.key,
+              text: reply.text,
+              at: entry.at,
+              provenance: entry.provenance ?? UNKNOWN_PROVENANCE,
+            });
+            since = entry.at;
+          }
         }
         break;
       case "function_call": {
@@ -1162,12 +1296,12 @@ export function layoutThread(
           if (message.message === "") break;
           fold(entry.at);
           rows.push({
-            kind: "sent",
+            kind: "reply",
             key: entry.key,
-            call,
-            sent: message,
+            text: message.message,
             at: entry.at,
             provenance: entry.provenance ?? UNKNOWN_PROVENANCE,
+            sent: { call, sent: message },
           });
           since = entry.at;
         } else if (options.shown(call)) own(entry);
@@ -1249,9 +1383,9 @@ export function conversationMarkdown(
           : [row],
       )
       .map((row) => {
-        if (row.kind === "sent") {
-          const email = row.sent.channel === "email" ? " (email)" : "";
-          return `## Agent: ${name}${email}\n\n${row.sent.message}`;
+        if (row.kind === "reply") {
+          const email = row.sent?.sent.channel === "email" ? " (email)" : "";
+          return `## Agent: ${name}${email}\n\n${row.text}`;
         }
         const { entry } = row;
         if (entry.kind === "notice") {

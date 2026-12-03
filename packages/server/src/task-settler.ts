@@ -1,7 +1,7 @@
 /**
  * Ends the tasks agents hand each other, as v1 did when a task's run settled (`#taskSettled` in `src/space/conversations.ts`). A task is one agent working in a chat of its own on the
- * message that handed it out; when the run of that message ends, the task is over: its answer is what the agent sent while working on it (the application keeps those, `Conversations.taskSaid`),
- * or, when the run ended without an answer, the task failed. An agent that handed out tasks of its own while working on one answers its task only after those come back, so a run that
+ * message that handed it out; when the run of that message ends, the task is over: its answer is the text of the agent's final answer in the task's chat (read here from the runtime's entries; an answer of `NO_REPLY` is a task that
+ * finished with no report), or, when the run ended without an answer, the task failed. An agent that handed out tasks of its own while working on one answers its task only after those come back, so a run that
  * ended with some still at work does not end it yet; their update starts the run that does (`Conversations.deliverBatch`).
  *
  * A task is found across owners by the Runner with `pim_app.tasks_open` (migration 0691) and its run's outcome read from the runtime's own table of submissions, so nothing is added to
@@ -13,6 +13,7 @@
 import type pg from "pg";
 import type { App } from "@pim/app/app";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
+import { isNoReply, replyOfMessage } from "@pim/shared/transcript";
 
 export type SettlerOptions = {
 	pool: pg.Pool;
@@ -34,6 +35,17 @@ const reasonOf = (record: string): string => {
 	}
 };
 
+/** What a finished task's agent answered, in the words the asking agent reads; undefined when its newest message is not a plain-text answer (a task from before agents answered that way). */
+async function answerOf(db: RuntimeDb, ownerId: string, chat: string): Promise<string | undefined> {
+	const entries = (await db.read<{ record: string }>(ownerId, "SELECT e.record FROM pim_runtime.entries e JOIN pim_runtime.conversation_partitions c ON c.owner_id = e.owner_id AND c.conversation_id = e.conversation_id WHERE e.owner_id = $1 AND c.public_chat_id = $2 ORDER BY e.id DESC LIMIT 10", [ownerId, chat])).rows.map((row) => JSON.parse(row.record) as { model?: object[]; kind?: string });
+	const message = entries.find((entry) => entry.model?.[0] !== undefined && entry.kind !== "pi.system")?.model?.[0] as { role?: string; content?: { type: string; text?: string }[]; directReply?: unknown } | undefined;
+	if (message?.role !== "assistant" || message.directReply !== true) return undefined;
+	const reply = replyOfMessage(message);
+	if (reply !== undefined) return reply;
+	// A final answer with no text is no answer; one that is `NO_REPLY` says the agent had nothing to report.
+	return (message.content ?? []).some((part) => part.type === "text" && isNoReply(part.text ?? "")) ? "(It finished with no report.)" : undefined;
+}
+
 /** One pass: the tasks whose run has settled are ended, and the calls waiting for tasks that can no longer be woken are told. */
 export async function settleTasks(o: SettlerOptions): Promise<void> {
 	const open = (await o.pool.query<Open>("SELECT * FROM pim_app.tasks_open($1)", [200])).rows;
@@ -43,7 +55,7 @@ export async function settleTasks(o: SettlerOptions): Promise<void> {
 			if (!submission || (submission.status !== "done" && submission.status !== "unanswered")) continue;
 			if (submission.status === "done") {
 				if (task.waits_on_tasks) continue;
-				await o.app.conversations.settleTask(task.owner_id, task.task_id);
+				await o.app.conversations.settleTask(task.owner_id, task.task_id, undefined, await answerOf(o.db, task.owner_id, task.task_chat));
 			} else await o.app.conversations.settleTask(task.owner_id, task.task_id, reasonOf(submission.record));
 		} catch (error) {
 			o.onError?.(error);

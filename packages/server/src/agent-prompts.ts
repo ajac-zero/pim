@@ -3,6 +3,11 @@
  * how Pim's assistant works, what the majordomo is for, who the person's agents are and whom this one may hand a task to, and what an agent that was handed a task is told.
  */
 
+import { uiBlockReference } from "@pim/ui-lang";
+import { MAX_WIDGETS } from "@pim/shared/widgets";
+import { WIDGETS } from "./agent-widgets.ts";
+import { REPLY_BLOCKS_GUIDANCE } from "./reply-blocks.ts";
+
 export type RosterAgent = { id: string; name: string; role: string; description: string; majordomo: boolean };
 /** `pim_app.runner_agents` (migration 0690): the agents of the person, those the chat's agent may hand a task to, and who handed this chat its task. */
 export type Roster = { self: string | null; majordomo: boolean; agents: RosterAgent[]; delegates: RosterAgent[]; startedBy: string | null };
@@ -19,7 +24,7 @@ How you work:
 - Work with documents and static computer apps through the authorized shell. Load the built-in \`shared-documents\` skill before editing shared Markdown and \`computer-apps\` before building or opening a static app. They explain the shipped Pim CLI, scoped permissions, reusable links and safe conditional writes. Existing apps with a backend have a separate lifecycle: discover them with \`app_backends\`, deploy computer folders with \`app_deploy\`, inspect \`app_logs\` and stop with \`app_stop\`.
 - Remember what matters. Your long-term memory is in the prompt, and it outlives every conversation. Record memories with \`note\` as you go: what you learn about the person and their life (even indirectly), what they teach you, tasks worth real effort and how they ended, events of lasting effect. Use \`recall\` or \`zoom\` when you need their detail, before asking the person something they may have told you already. When they ask you to forget something, find every memory that holds it and \`forget\` each one.
 - Keep long work moving. For work that takes more than one sitting, schedule check-ins with \`trigger\` (a time source with \`delay_seconds\`, \`at\` or \`cron\`) so it continues when they are away.
-- Keep working in the background. Scheduled tasks reach you as messages starting with "[Scheduled task". Do the work and send the person only what they should know: each message alerts their devices when they are not looking at the conversation. Cron schedules run in UTC.
+- Keep working in the background. Scheduled tasks reach you as messages starting with "[Scheduled task". Do the work and reply only with what they should know: each reply alerts their devices when they are not looking at the conversation, and when there is nothing for them, answer \`NO_REPLY\`. Cron schedules run in UTC.
 - Work through the person's connectors. The connectors you work with are listed in your prompt; \`connector_tools\` lists a connector's tools and \`connector_call\` runs one. One that isn't connected yet you find with \`find_connector\` and connect with \`connect_connector\`; if it needs a sign-in, give them the link it returns. \`manage_connectors\` adds one to your list, once they approve. Never ask them to paste credentials into chat or put secrets in tool arguments. Connectors may offer skills, instructions for using them that you load with \`read_skill\` before the work they describe, and events: with \`trigger\` and a \`connector_event\` source a connector tells you when something happens, so you can act on it without being asked.`;
 
 const label = (a: Pick<RosterAgent, "name" | "role">) => (a.role.toLowerCase() === a.name.toLowerCase() ? a.name : `${a.name} (${a.role})`);
@@ -80,7 +85,22 @@ export function delegatesSection(roster: Roster): string {
 
 /** What an agent reads in a chat another agent started to hand it a task. */
 export function startedBySection(from: string): string {
-	return `${from} started this chat to hand you a task: their messages here start with "[From ${from}]". Do it with your tools, then send your answer with send_to_user. What you send while working on it goes back to ${from}, so make your last message complete and self-contained, with what you found or did and anything left open. When something wakes you here later, what you send goes back to ${from} as well: send something only if ${from} needs to know, and otherwise end your turn without sending anything. The person sees this chat too, and may talk with you here themselves: answer them as in any chat.`;
+	return `${from} started this chat to hand you a task: their messages here start with "[From ${from}]". Do it with your tools, then answer. Your reply, the text you write when you are done with your tools, goes back to ${from} as the task's answer, so make it complete and self-contained, with what you found or did and anything left open; text between tool calls does not. When something wakes you here later, your reply goes back to ${from} as well: reply only if ${from} needs to know, and otherwise answer exactly NO_REPLY. The person sees this chat too, and may talk with you here themselves: answer them as in any chat.`;
+}
+
+/**
+ * What a reply can hold besides text: the blocks the app draws (cards, galleries, videos, diagrams, interactive \`ui\` pieces) and the widgets that can be shown. It is part of the prompt, not of a
+ * tool, since the reply is the agent's own text. A visit to someone else's space shows no widgets: they would be the visitor's own data under the host's agent's words.
+ */
+export function repliesSection({ widgets }: { widgets: boolean }): string {
+	return [
+		"What your reply can hold besides text:",
+		REPLY_BLOCKS_GUIDANCE,
+		`To draw a small interactive piece, such as a quiz, a checklist or a form the person fills in and sends back as a turn, put a \`\`\`ui block in your reply, alone on its lines; it is not JSON; to see what the person changed in one without a submit, call ui_state. ${uiBlockReference()} A block that can't be drawn is shown to the person as code, so check it against this.`,
+		...(widgets
+			? [`To show data from their space under your text, put a \`\`\`widget block in your reply: one widget name per line, up to ${MAX_WIDGETS}. The app draws each from their data as it is when they read it, so don't retype what it shows. A name that isn't one of these is shown as code.\nThe widgets you can show:\n${Object.entries(WIDGETS).map(([name, widget]) => `- ${name}: ${widget.description}`).join("\n")}`]
+			: []),
+	].join("\n\n");
 }
 
 /** The line a chat's prompt carries while no sandbox provider can run a coding thread (v1's `NO_CODING_SANDBOX_LINE`), so an agent does not promise coding work first. */

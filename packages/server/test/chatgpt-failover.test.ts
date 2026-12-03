@@ -55,34 +55,20 @@ async function fakeOpenAI() {
 			return json(200, { access_token: `access-${state.refreshes + 1}`, refresh_token: state.valid, expires_in: 3600 });
 		}
 		if (req.url?.endsWith("/responses")) {
-			// A turn is asked once and answers with a send_to_user call, which finishes it.
-			const followUp = (JSON.parse(text) as { input?: { type?: string }[] }).input?.at(-1)?.type === "function_call_output";
-			if (!followUp) state.responses.push(String(req.headers.authorization));
+			// A turn is asked once and answers in plain text, which finishes it.
+			state.responses.push(String(req.headers.authorization));
 			if (state.limited) return json(429, { error: { message: "Rate limit reached", type: "rate_limit_error", code: "rate_limit_exceeded" } });
 			const sse = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...(data as object) })}\n\n`;
 			const usage = { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } };
 			const done = (output: unknown[]) => ({ id: "resp_1", object: "response", status: "completed", model: MODEL, output, usage });
 			res.writeHead(200, { "content-type": "text/event-stream" });
-			if (!followUp) {
-				const args = JSON.stringify({ message: "plan says hi" });
-				const call = { id: "fc_1", type: "function_call", status: "completed", call_id: "call_1", name: "send_to_user", arguments: args };
-				res.end(
-					sse("response.created", { response: { ...done([]), status: "in_progress" } }) +
-						sse("response.output_item.added", { output_index: 0, item: { ...call, status: "in_progress", arguments: "" } }) +
-						sse("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: args }) +
-						sse("response.function_call_arguments.done", { item_id: "fc_1", output_index: 0, arguments: args }) +
-						sse("response.output_item.done", { output_index: 0, item: call }) +
-						sse("response.completed", { response: done([call]) }),
-				);
-				return;
-			}
-			const msg = { id: "msg_1", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: "ended plan", annotations: [] }] };
+			const msg = { id: "msg_1", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: "plan says hi", annotations: [] }] };
 			res.end(
 				sse("response.created", { response: { ...done([]), status: "in_progress" } }) +
 					sse("response.output_item.added", { output_index: 0, item: { ...msg, status: "in_progress", content: [] } }) +
 					sse("response.content_part.added", { item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } }) +
-					sse("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: "ended plan" }) +
-					sse("response.output_text.done", { item_id: "msg_1", output_index: 0, content_index: 0, text: "ended plan" }) +
+					sse("response.output_text.delta", { item_id: "msg_1", output_index: 0, content_index: 0, delta: "plan says hi" }) +
+					sse("response.output_text.done", { item_id: "msg_1", output_index: 0, content_index: 0, text: "plan says hi" }) +
 					sse("response.content_part.done", { item_id: "msg_1", output_index: 0, content_index: 0, part: msg.content[0] }) +
 					sse("response.output_item.done", { output_index: 0, item: msg }) +
 					sse("response.completed", { response: done([msg]) }),
@@ -222,7 +208,7 @@ real("Sign in with ChatGPT and provider failover", () => {
 
 	it("moves to the next model on a 429, leaves nothing of the failed attempt, and skips the cooling model afterwards", async () => {
 		openai.state.limited = true;
-		faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_user", { message: "from the fallback" })], { stopReason: "toolUse" }), fauxAssistantMessage("ended the fallback")] as never);
+		faux.setResponses([fauxAssistantMessage("from the fallback")] as never);
 		await say("hello again", "from the fallback");
 		const asked = openai.state.responses.length;
 		expect(asked).toBeGreaterThanOrEqual(2);
@@ -230,7 +216,7 @@ real("Sign in with ChatGPT and provider failover", () => {
 		expect(shown).not.toMatch(/rate limit/i);
 		expect(shown).not.toContain('"stopReason":"error"');
 		// The plan's model is cooling: the next turn goes straight to the fallback without asking it.
-		faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_user", { message: "fallback again" })], { stopReason: "toolUse" }), fauxAssistantMessage("ended again")] as never);
+		faux.setResponses([fauxAssistantMessage("fallback again")] as never);
 		await say("and again", "fallback again");
 		expect(openai.state.responses).toHaveLength(asked);
 		// The cooldown is in the database, where every other Runner reads it.
@@ -243,7 +229,7 @@ real("Sign in with ChatGPT and provider failover", () => {
 		const failed = (await d.stack.admin.query("SELECT provider, stop_reason, error, public_chat_id, latency_ms, request FROM pim_app.model_calls WHERE stop_reason = 'error'")).rows;
 		expect(failed[0]).toMatchObject({ provider: "openai", stop_reason: "error", error: expect.stringMatching(/429|rate|usage/i), public_chat_id: expect.any(String) });
 		expect(failed[0].request).toHaveProperty("phases");
-		expect((await d.stack.admin.query("SELECT stop_reason, latency_ms, prompt_bytes, tool_count, run_kind FROM pim_app.model_calls WHERE provider = 'faux' AND stop_reason = 'toolUse'")).rows[0]).toMatchObject({ latency_ms: expect.any(Number), prompt_bytes: expect.any(Number), tool_count: expect.any(Number), run_kind: "chat" });
+		expect((await d.stack.admin.query("SELECT stop_reason, latency_ms, prompt_bytes, tool_count, run_kind FROM pim_app.model_calls WHERE provider = 'faux' AND stop_reason = 'stop'")).rows[0]).toMatchObject({ latency_ms: expect.any(Number), prompt_bytes: expect.any(Number), tool_count: expect.any(Number), run_kind: "chat" });
 		expect((await d.stack.admin.query("SELECT DISTINCT kind FROM pim_app.diagnostic_events")).rows.map((r) => r.kind)).toEqual(expect.arrayContaining(["model_call_failed", "provider_cooldown"]));
 	}, 90_000);
 
@@ -266,12 +252,11 @@ real("Sign in with ChatGPT and provider failover", () => {
 		expect(await sweep()).toBe(0);
 		// The limit resets: the plan answers again, and the chat goes on without a message from the person, and without saying it twice.
 		openai.state.limited = false;
-		faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage([fauxToolCall("send_to_user", { message: "went on by itself" })], { stopReason: "toolUse" })) as never);
+		faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("went on by itself")) as never);
 		await d.stack.admin.query("UPDATE pim_app.held_retries SET resume_at = now() - interval '1 second' WHERE public_chat_id = $1", [chat]);
 		expect(await sweep()).toBe(1);
-		// Whichever of the plan and the fallback takes the run first, it is answered: by the model, which sends its answer.
+		// Whichever of the plan and the fallback takes the run first, it is answered: by the model, which replies.
 		await waitFor("the chat to go on", async () => (/plan says hi|went on by itself/.test(await entries()) ? true : undefined), 15_000);
-		await waitFor("the turn to end", async () => ((await entries()).includes('"text":"Sent."') ? true : undefined), 60_000);
 		expect((await entries()).split("work out of usage").length - 1).toBe(1);
 		expect((await d.stack.admin.query("SELECT done_at FROM pim_app.held_retries WHERE public_chat_id = $1", [chat])).rows[0].done_at).not.toBeNull();
 		// A retry for a chat that is no longer held changes nothing: the person answered first.

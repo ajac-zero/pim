@@ -4,7 +4,7 @@
  * they were for. A model call's step starts at its answer's time; a tool call starts as the answer that made it ends, and ends when its result comes.
  */
 import type { Activity, CallApproval, Turn, TurnStep } from "@pim/shared/activity-types";
-import { isDeliveryReminder } from "@pim/shared/transcript";
+import { isReplyReminder } from "@pim/shared/transcript";
 import type { MessagePart, TranscriptMessage } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
 import { transcriptPage } from "@pim/live/projections/snapshots";
@@ -44,7 +44,7 @@ export function turnsOf(messages: readonly TranscriptMessage[], approvals: Reado
 	const turns: { startedAt: number; endedAt: number; modelMs: number; toolsMs: number; approvalsMs: number; steps: TurnStep[] }[] = [];
 	for (const message of messages) {
 		if (message.role === "user") {
-			if (!isDeliveryReminder(textOf(message))) turns.push({ startedAt: message.timestamp, endedAt: message.timestamp, modelMs: 0, toolsMs: 0, approvalsMs: 0, steps: [] });
+			if (!isReplyReminder(textOf(message))) turns.push({ startedAt: message.timestamp, endedAt: message.timestamp, modelMs: 0, toolsMs: 0, approvalsMs: 0, steps: [] });
 			continue;
 		}
 		const turn = turns.at(-1);

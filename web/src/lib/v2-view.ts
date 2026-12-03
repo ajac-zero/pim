@@ -1,7 +1,11 @@
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type { AgentEvent, EntryRecord } from "@earendil-works/pi-durable";
 import { isThinkingLevel } from "@pim/shared/thinking";
-import { MODEL_NOTICES, type TranscriptMessage } from "@pim/shared/transcript";
+import {
+  DIRECT_REPLY,
+  MODEL_NOTICES,
+  type TranscriptMessage,
+} from "@pim/shared/transcript";
 import type { Session } from "~/lib/pim-api";
 import { EMPTY_STREAM, reduce, type StreamState } from "~/lib/pim-view";
 
@@ -70,6 +74,9 @@ export function assistantOf(m: V2Message): AssistantMessage {
     stopReason: (m.stopReason ?? "stop") as never,
     ...(m.error === undefined ? {} : { errorMessage: m.error }),
     ...(m.notices ? { [MODEL_NOTICES]: m.notices } : {}),
+    // Who is behind the reply, and that the message was written as a plain-text answer.
+    ...(m.provenance ? { provenance: m.provenance } : {}),
+    ...(m.directReply ? { [DIRECT_REPLY]: true } : {}),
     timestamp: m.timestamp,
   } as AssistantMessage;
 }

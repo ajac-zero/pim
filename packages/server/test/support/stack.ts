@@ -93,13 +93,15 @@ export async function createStack(): Promise<Stack> {
 	};
 }
 
-/**
- * Whether the agent sent `message` with `send_to_user` and the call has its answer. A successful send finishes the turn, so nothing follows it: a test waits for that, not for a
- * second model request. `transcript` is a chat's entries, or their JSON.
- */
-export function sentAndAnswered(transcript: string | unknown[], message: string): boolean {
-	if (transcript === "") return false;
+/** The replies in a chat's entries (or their JSON), oldest first: the text of each answer that made no tool call, as an agent's reply is. */
+export function repliesIn(transcript: string | unknown[]): string[] {
+	if (transcript === "") return [];
 	const entries = ((typeof transcript === "string" ? JSON.parse(transcript) : transcript) as { model?: any[] }[]).flatMap((e) => e.model ?? []);
-	const call = entries.flatMap((m) => (m.role === "assistant" && Array.isArray(m.content) ? m.content : [])).find((c: any) => c.type === "toolCall" && c.name === "send_to_user" && c.arguments?.message === message);
-	return call !== undefined && entries.some((m) => m.role === "toolResult" && m.toolCallId === call.id);
+	return entries.flatMap((m) => (m.role === "assistant" && m.stopReason !== "error" && Array.isArray(m.content) && !m.content.some((c: any) => c.type === "toolCall") ? [m.content.flatMap((c: any) => (c.type === "text" ? [c.text] : [])).join("\n\n")] : [])).filter((text) => text.trim() !== "");
 }
+
+/**
+ * Whether the agent has replied `message`: an answer of that text that made no tool call, which ends its turn. A test waits for that, not for a second model request. `transcript` is a chat's
+ * entries, or their JSON.
+ */
+export const replied = (transcript: string | unknown[], message: string): boolean => repliesIn(transcript).includes(message);

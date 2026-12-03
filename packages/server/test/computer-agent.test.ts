@@ -17,7 +17,7 @@ import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, replied } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 /** A Chrome for the browser test: `PIM_TEST_CHROME`, or the one the orb's agent-browser keeps; the test is skipped without one. */
@@ -50,10 +50,10 @@ real("an agent on a paired computer", () => {
 	const results = async (tool: string) =>
 		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
 	const ask = async (words: string, ...script: unknown[]) => {
-		faux.setResponses([...script, toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
 		const mine = n;
-		return () => waitFor(`the turn "${words}" to end`, async () => (sentAndAnswered(await transcript(), `done ${mine}`) ? true : undefined), 60_000);
+		return () => waitFor(`the turn "${words}" to end`, async () => (replied(await transcript(), `done ${mine}`) ? true : undefined), 60_000);
 	};
 	const connected = (online: boolean) => waitFor(`the computer to be ${online ? "online" : "offline"}`, async () => ((await web.call("GET", "/api/computer")).json.state === (online ? "online" : "offline") ? true : undefined), 30_000);
 	const startDaemon = (...extra: string[]) => {
@@ -245,13 +245,13 @@ real("an agent on a paired computer", () => {
 		faux.setResponses([
 			(context: { messages: { role: string; content: string | Seen }[] }) => {
 				asked = context.messages.flatMap((m) => (m.role === "user" && Array.isArray(m.content) ? m.content.filter((part) => part.type === "image") : []));
-				return toolUse(fauxToolCall("send_to_user", { message: `done ${mine}` }));
+				return fauxAssistantMessage(`done ${mine}`);
 			},
 			fauxAssistantMessage(`ended ${mine}`),
 		] as never);
 		const content = [{ type: "text", text: "What is this?" }, { type: "image", data: photo.toString("base64"), mimeType: "image/jpeg" }];
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${mine}`, operationId: `m-${mine}`, text: "What is this?", content })).status).toBe(202);
-		await waitFor("the turn with the photo to end", async () => (sentAndAnswered(await transcript(), `done ${mine}`) ? true : undefined), 60_000);
+		await waitFor("the turn with the photo to end", async () => (replied(await transcript(), `done ${mine}`) ? true : undefined), 60_000);
 		expect(asked).toHaveLength(1);
 		expect(asked[0]!.mimeType).toBe("image/jpeg");
 		expect(fitted(asked[0]!).length).toBeLessThan(750_000);
@@ -320,11 +320,11 @@ real("an agent on a paired computer", () => {
 		expect((await bearer.call("POST", `/api/computer-apps/${opened.id}/chat/send`, { args, session: chatId }, asToken)).json).toMatchObject({ error: "person_required" });
 		expect((await bearer.call("POST", `/api/computer-apps/${opened.id}/files/read`, { args: { path: "/workspace/x" } }, asToken)).json).toMatchObject({ error: "person_required" });
 		expect(await userTurns()).toHaveLength(before);
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([fauxAssistantMessage(`done ${++n}`)] as never);
 		const sent = await chat("send", { args, session: chatId });
 		expect(sent.status).toBe(202);
 		expect(sent.json).toEqual({ delivered: "sent" });
-		await waitFor("the app's message to be answered", async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+		await waitFor("the app's message to be answered", async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
 		// The person's own turn, named for the app; its text attachment is a fenced block that the text inside cannot end, and its image goes as a picture.
 		const turn = (await userTurns()).at(-1)!.content as { type: string; text?: string }[];
 		const text = turn.map((part) => part.text ?? "").filter((part) => !part.startsWith("[Files you changed")).join("");

@@ -14,7 +14,8 @@ import { modelError } from "~/lib/pim-view";
 
 afterEach(cleanup);
 
-/** NOT_DELIVERED in src/extensions/messaging.ts, which the web app's type check can't import. */
+/** NOT_ANSWERED in @pim/shared/transcript, and what chats from before agents answered in plain text hold. */
+const NOT_ANSWERED = "The agent ended its turn without answering.";
 const NOT_DELIVERED = "The agent did not deliver its reply with send_to_user.";
 /** The start of OUT_OF_OUTPUT_TOKENS's error in the same file, with the limit it adds. */
 const OUT_OF_OUTPUT =
@@ -22,9 +23,14 @@ const OUT_OF_OUTPUT =
 
 it.each([
   [
+    NOT_ANSWERED,
+    "undelivered",
+    "The agent ended its turn without answering. Try again.",
+  ],
+  [
     NOT_DELIVERED,
     "undelivered",
-    "The agent ended its turn without sending a reply. Try again.",
+    "The agent ended its turn without answering. Try again.",
   ],
   [
     OUT_OF_OUTPUT,
@@ -32,7 +38,7 @@ it.each([
     /^The model ran out of output tokens before it finished, twice\./,
   ],
 ] as const)(
-  "tells why an agent sent no reply (%#), and lets the person try again",
+  "tells why an agent gave no reply (%#), and lets the person try again",
   async (text, problem, message) => {
     const error = modelError(text);
     expect(error.problem).toBe(problem);

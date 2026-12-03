@@ -7,7 +7,7 @@
  * Only facts are kept: sizes, times, status codes and the provider's error without credentials. Never a prompt, an address or a key.
  */
 import { redactSecrets } from "@pim/shared/redact";
-import { isDeliveryReminder, NOTICE_PREFIXES } from "@pim/shared/transcript";
+import { isReplyReminder, NOTICE_PREFIXES } from "@pim/shared/transcript";
 import { CallPhases, type ModelPhases } from "./model-phases.ts";
 import type { CacheTrace, Fingerprinter } from "./request-fingerprint.ts";
 
@@ -86,7 +86,7 @@ const textOf = (message: { content?: unknown }) => (typeof message.content === "
 
 /** What the request is for, from the message that began the turn: Pim's notice of a schedule, a trigger or a task, else the person. */
 function runKindOf(messages: readonly { role?: string; content?: unknown }[]): RunKind {
-	const started = messages.findLast((m) => m.role === "user" && !isDeliveryReminder(textOf(m)));
+	const started = messages.findLast((m) => m.role === "user" && !isReplyReminder(textOf(m)));
 	const text = started ? textOf(started) : "";
 	const notice = NOTICE_PREFIXES.find(([prefix]) => prefix.test(text))?.[1];
 	return notice === "schedule" ? "scheduled" : notice === "event" ? "trigger" : notice === "task" ? "task" : "chat";

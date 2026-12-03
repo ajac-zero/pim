@@ -110,6 +110,7 @@ const translations = {
     everyonesDefault: "Everyone who joins gets a copy",
     makeEveryonesDefault: "Give everyone who joins a copy",
     widgetFailed: "This couldn't load. Try again later.",
+    widgetNotDrawn: "This widget couldn't be drawn:",
     stopEveryonesDefault: "Stop",
     everyonesDefaultSet: "People who join now get a copy of {name}.",
     everyonesDefaultCleared:
@@ -651,8 +652,7 @@ const translations = {
       "This chat is too long for the model, so Pim couldn't answer. Start a new chat.",
     modelBusy:
       "The model provider is busy or unreachable, so Pim couldn't answer. Try again in a moment.",
-    modelUndelivered:
-      "The agent ended its turn without sending a reply. Try again.",
+    modelUndelivered: "The agent ended its turn without answering. Try again.",
     modelOutOfOutput:
       "The model ran out of output tokens before it finished, twice. Ask for something smaller, pick a model with a longer output limit, or set the model's longest answer in Settings. Then try again.",
     modelOther:
@@ -2314,6 +2314,7 @@ const translations = {
     everyonesDefault: "Quien se une recibe una copia",
     makeEveryonesDefault: "Dar una copia a quien se una",
     widgetFailed: "No se pudo cargar. Inténtalo más tarde.",
+    widgetNotDrawn: "Este widget no se pudo mostrar:",
     stopEveryonesDefault: "Quitar",
     everyonesDefaultSet: "Quien se una ahora recibirá una copia de {name}.",
     everyonesDefaultCleared:
@@ -2864,7 +2865,7 @@ const translations = {
     modelBusy:
       "El proveedor del modelo está ocupado o no responde, así que Pim no pudo responder. Inténtalo de nuevo en un momento.",
     modelUndelivered:
-      "El agente terminó su turno sin enviar una respuesta. Inténtalo de nuevo.",
+      "El agente terminó su turno sin responder. Inténtalo de nuevo.",
     modelOutOfOutput:
       "El modelo se quedó sin tokens de salida antes de terminar, dos veces. Pide algo más pequeño, elige un modelo con un límite de salida mayor o indica la respuesta más larga del modelo en Ajustes. Luego inténtalo de nuevo.",
     modelOther:

@@ -20,8 +20,7 @@ import { computerTools, filesPath } from "./computer-tools.ts";
 import { type ImageSources, imageTools } from "./image-tools.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
 import type { EnvelopeCrypto } from "@pim/contracts/platform";
-import { uiBlockReference } from "@pim/ui-lang";
-import { loadWidgets, MAX_WIDGETS, type ShownWidget, uiDiagnostics, widgetRefs } from "./agent-widgets.ts";
+import { loadWidgets, widgetRefs } from "./agent-widgets.ts";
 import { chatApps, connectorToolset, type Transport } from "./connector-tools.ts";
 import { watchOps } from "./watch-tools.ts";
 import { canvasTools } from "./canvas-tools.ts";
@@ -40,9 +39,11 @@ import { bytesOf, isBinary, sizeOfFile, typeOfFile } from "@pim/app/app-files";
 import { memoryTools } from "./memory-tools.ts";
 import { skillTools } from "./skill-tools.ts";
 import { clipText, webTools } from "./web-tools.ts";
+import { MAX_WIDGETS, widgetNamesIn, WIDGET_FENCE } from "@pim/shared/widgets";
 import { plainReply, widgetMarkdown } from "./shared-chat.ts";
-import { blockImages, blocksAsMarkdown, fetchImage, imageCopyId, MAX_REPLY_IMAGES, MAX_UI_STATE_CHARS, REPLY_BLOCKS_GUIDANCE, replyBlocks, uiBlockLabel, uiProgramsOf } from "./reply-blocks.ts";
+import { blocksAsMarkdown, MAX_UI_STATE_CHARS, uiBlockLabel, uiProgramsOf } from "./reply-blocks.ts";
 import { guestToolset } from "./guest-tools.ts";
+import { replyHook } from "./reply-hooks.ts";
 
 export type ToolDeps = {
 	ownerId: string;
@@ -155,8 +156,8 @@ export function stoppable(tool: ToolRegistration, timeoutMs = 600_000): ToolRegi
 }
 
 /** What a guest's agent, and a bot's visitor's chat in the host's space, may use: its own memory and the clock, and a guest's calls to the host's shared tools. */
-const GUEST_TOOLS = new Set(["send_to_user", "current_time", "note", "recall", "zoom", "forget", "move_memory", "read_skill", "read_skill_file", "guest_tools", "guest_call"]);
-const VISIT_TOOLS = new Set(["send_to_user", "current_time"]);
+const GUEST_TOOLS = new Set(["current_time", "note", "recall", "zoom", "forget", "move_memory", "read_skill", "read_skill_file", "guest_tools", "guest_call"]);
+const VISIT_TOOLS = new Set(["current_time"]);
 /** What a guest's agent uses to reach the host's shared tools; no other agent has them. */
 const GUEST_CALL_TOOLS = ["guest_tools", "guest_call"];
 /**
@@ -250,112 +251,42 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 	const copied = (app: App, call: Call, list: { path: string; from_file: string }[] | undefined) => copiedFiles({ ownerId, app, relay: deps.relay }, call.p, list);
 
 	const tools: ToolRegistration[] = [
-		tool(
-			"send_to_user",
-			`Send the person a message. It is the only way they see anything you write: the rest of your text is private working notes. It finishes your turn unless you set complete to false. When you are working on a task another agent handed you, what you send is your answer to it. ${REPLY_BLOCKS_GUIDANCE} To draw a small interactive piece, such as a quiz, a checklist or a form the person fills in and sends back as a turn, put a \`\`\`ui block in the message, alone on its lines; it is not JSON; to see what the person changed in one without a submit, call ui_state. ${uiBlockReference()} A block that can't be drawn refuses the message with what to fix. widgets shows data under the message, by name, up to ${MAX_WIDGETS}: ${widgetRefs().join(", ")}.`,
-			Type.Object({
-				message: S({ minLength: 1, maxLength: 20_000 }),
-				complete: O(Type.Boolean({ description: "Finish this turn (default true). Set false only for a progress update; send the final answer in a separate call with no other tools." })),
-				widgets: O(Type.Array(Type.String(), { maxItems: MAX_WIDGETS })),
-				// Email is a channel only where the deployment can send it.
-				...(deps.app?.mail.available
-					? {
-							title: O(S({ maxLength: 120, description: "The email's subject; else the message's first line." })),
-							channel: O(Type.Union([Type.Literal("chat"), Type.Literal("email")], { description: 'Where it goes: "chat" (the default), this conversation; "email", their inbox, when they ask for email or for something they will want to keep, such as a report. The conversation shows that it was emailed.' })),
-						}
-					: {}),
-			}),
-			async (args, api) => {
-				const app = deps.app;
-				const message = String(args.message);
-				const wanted = [...new Set<string>(args.widgets ?? [])];
-				const unknown = wanted.filter((ref) => !widgetRefs().includes(ref));
-				if (unknown.length > 0) return text(`Not sent: ${unknown.join(", ")} ${unknown.length === 1 ? "isn't a widget" : "aren't widgets"} you can show. The widgets you can show here: ${widgetRefs().join(", ")}.`, true);
-				// A block it wrote wrong, or an image no tool gave it (which it may have made up), is a mistake the model can fix: say what is wrong and send nothing.
-				const blocks = replyBlocks(message);
-				if ("error" in blocks) return text(`Not sent: ${blocks.error}.`, true);
-				const ui = uiDiagnostics(message);
-				if (ui.error !== undefined) return text(`Not sent: ${ui.error}.`, true);
-				const pictured = blockImages(blocks);
-				if (pictured.length > MAX_REPLY_IMAGES) return text(`Not sent: a message can show at most ${MAX_REPLY_IMAGES} images.`, true);
-				const chat = await deps.chatOf(api.conversationId);
-				if (pictured.length > 0) {
-					const seen = (await runtime.read<{ record: string }>(ownerId, "SELECT record FROM pim_runtime.entries WHERE owner_id = $1 AND conversation_id = $2 AND record LIKE '%\"role\":\"toolResult\"%' AND record NOT LIKE '%\"toolName\":\"send_to_user\"%' AND record NOT LIKE '%\"toolName\":\"ui_state\"%'", [ownerId, api.conversationId])).rows.map((r) => r.record).join("\n");
-					const unseen = pictured.filter((url) => !seen.includes(url));
-					if (unseen.length > 0) return text(`Not sent: no tool's result in this chat gave ${unseen.join(", ")}. Use only images a tool found, or leave the image out.`, true);
-				}
-				// An email goes to the person's own inbox, and only there: not from a chat with someone else's agent.
-				if (args.channel === "email") {
-					if (!app?.mail.available || !chat) return text("Not sent: this Pim can't send email.", true);
-					try {
-						const p = await principalOf(app, chat);
+		// Mail goes to the person's own inbox, and only there: not from a chat with someone else's agent. The chat shows the call as an email sent.
+		...(deps.app?.mail.available
+			? [
+					tool("email_me", "Email the person a message, at their own address and nowhere else, when they ask for email or for something they will want to keep, such as a report. Write it as you would a reply: Markdown, with the same blocks; widgets and ui blocks are sent as text. Your reply in the chat still says what you did; the conversation shows that it was emailed.", Type.Object({ message: S({ minLength: 1, maxLength: 20_000 }), title: O(S({ maxLength: 120, description: "The email's subject; else the message's first line." })) }), withApp(async (app, call, a) => {
+						const { chat, p } = call;
+						const message = String(a.message);
+						if (!chat) return text("Not sent: this Pim can't send email.", true);
 						const kind = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT kind FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0]?.kind)) as string | undefined;
 						if (kind === "visit") return text("Not sent: there is no email to send from a chat with someone else's agent.", true);
 						// An inbox can't draw widgets: they go as text.
-						const shownWidgets = wanted.length > 0 ? await loadWidgets(app, p, p.kind === "agent" && p.agentId !== "pim" ? p.agentId : null, wanted) : [];
+						const names = [...message.matchAll(WIDGET_FENCE)].flatMap((fence) => widgetNamesIn(fence[1]!)).filter((name) => widgetRefs().includes(name)).slice(0, MAX_WIDGETS);
+						const shown = names.length > 0 ? await loadWidgets(app, p, call.agentId, names) : [];
 						const origin = process.env.PIM_PUBLIC_URL;
 						const link = origin ? `\n\n—\nFrom your Pim: ${new URL(`/chat/${chat}`, origin)}` : "";
-						const body = [plainReply(blocksAsMarkdown(message)), ...shownWidgets.map((widget) => widgetMarkdown(widget))].join("\n\n");
-						const emailed = await app.mail.send(ownerId, { id: `${api.taskId}:${api.callId}`, chat, subject: String(args.title ?? "").trim() || headline(message), text: `${body}${link}` });
+						const body = [plainReply(blocksAsMarkdown(message.replace(WIDGET_FENCE, ""))), ...shown.map((widget) => widgetMarkdown(widget))].join("\n\n");
+						const emailed = await app.mail.send(ownerId, { id: `${call.api.taskId}:${call.api.callId}`, chat, subject: String(a.title ?? "").trim() || headline(message), text: `${body}${link}` });
 						if ("error" in emailed) return text(`Not sent: ${emailed.error}`, true);
-						await app.conversations.markResponse(ownerId, chat);
-						return { ...text(`Emailed it to ${emailed.to}.`), ...(args.complete === false ? {} : { control: { terminate: true as const } }) } as Result;
-					} catch (error) {
-						return text(`Not sent: ${error instanceof Error ? error.message : String(error)}`, true);
-					}
-				}
-				let shown: ShownWidget[] = [];
-				const images: Record<string, string> = {};
-				if (app && chat) {
-					try {
-						const p = await principalOf(app, chat);
-						// Copies of the images, kept once under a name of their own, so the reply never loads from a third party and a replayed send keeps the same ones.
-						for (const url of pictured) {
-							const got = await fetchImage(url, publicUrl, deps.fetch);
-							if (!got) continue;
-							const id = imageCopyId(chat, url);
-							await app.objects.put(p, { bytes: got.bytes, contentType: got.type, purpose: "image", key: `${ownerId}/${id}` });
-							images[url] = `/api/images/${id}`;
-						}
-						await app.conversations.markResponse(ownerId, chat);
-						// What an agent sends in a chat a task started is its answer to the agent that asked, once its turn ends.
-						await app.conversations.taskSaid(ownerId, chat, `${api.taskId}:${api.callId}`, message);
-						// Loaded once, as sent: the message and what it shows stay together, and the model is told what the person saw.
-						if (wanted.length > 0) shown = await loadWidgets(app, p, p.kind === "agent" && p.agentId !== "pim" ? p.agentId : null, wanted);
-					} catch (error) {
-						return text(`Not sent: ${error instanceof Error ? error.message : String(error)}`, true);
-					}
-				}
-				// Where the person's ui blocks can be read back with ui_state: this message's id, and each block's id with a short label.
-				const programs = uiProgramsOf([{ type: "tool-call", name: "send_to_user", arguments: { message } }]);
-				const messageId = programs.size > 0 ? (await runtime.read<{ id: string }>(ownerId, "SELECT id::text AS id FROM pim_runtime.entries WHERE owner_id = $1 AND conversation_id = $2 AND record LIKE '%\"role\":\"assistant\"%' AND strpos(record, $3) > 0 AND strpos(record, '\"send_to_user\"') > 0 ORDER BY id DESC LIMIT 1", [ownerId, api.conversationId, JSON.stringify(String(api.callId))])).rows[0]?.id : undefined;
-				const missing = pictured.filter((url) => !images[url]);
-				const result = {
-					sent: "Sent.",
-					...(messageId !== undefined ? { message: messageId, uiBlocks: [...programs].map(([id, program]) => ({ id, label: uiBlockLabel(program) })) } : {}),
-					...(shown.length > 0 ? { widgets: shown } : {}),
-					...(Object.keys(images).length > 0 ? { images } : {}),
-					...(missing.length > 0 && app && chat ? { notShown: `${missing.join(", ")}: not an image Pim could load` } : {}),
-				};
-				// A successful send finishes the turn: no further model request, so nothing is said twice.
-				return { ...text(Object.keys(result).length === 1 ? "Sent." : JSON.stringify(result)), ...(args.complete === false ? {} : { control: { terminate: true as const } }) } as Result;
-			},
-			"safe",
-		),
-		read("ui_state", "Read what the person has set in the ```ui blocks of a message you sent in this chat, without waiting for a submit: sliders, checkboxes, drafts and submitted forms, with when each block last changed. The message id and each block's id are in send_to_user's result.", Type.Object({ message: S({ minLength: 1, maxLength: 40, description: "The id of a message you sent with send_to_user, from its result." }), block: O(S({ maxLength: 40, description: "Only this block, by the id send_to_user's result gave." })) }), async (app, call, a) => {
-			const message = String(a.message).trim();
-			const row = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND chat_id = $2 AND entry_id = $3 LIMIT 1", [ownerId, call.chat, message])).rows))[0];
-			if (!row) return text(`No message ${message} in this chat.`, true);
-			const blocks = uiProgramsOf(row.message?.parts ?? []);
-			if (a.block !== undefined && !blocks.has(a.block)) return text(`Message ${message} has no ui block ${a.block}. Its blocks: ${[...blocks.keys()].join(", ") || "none"}.`, true);
+						return text(`Emailed it to ${emailed.to}.`);
+					}), "safe"),
+				]
+			: []),
+		read("ui_state", "Read what the person has set in the ```ui blocks of your latest reply that has any, without waiting for a submit: sliders, checkboxes, drafts and submitted forms, with when each block last changed. Each block's id and label are in the result.", Type.Object({ block: O(S({ maxLength: 40, description: "Only this block, by the id a result gave, wherever in this chat it is." })) }), async (app, call, a) => {
+			const wanted = a.block === undefined ? undefined : String(a.block).trim();
+			// The newest message that holds ui blocks, or, for one block, the newest that holds that one.
+			const candidates = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT entry_id, message FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND chat_id = $2 AND NOT partial AND message->>'role' = 'assistant' AND message::text LIKE '%```ui%' ORDER BY position DESC LIMIT 50", [ownerId, call.chat])).rows)) as { entry_id: string; message: { parts?: Parameters<typeof uiProgramsOf>[0] } }[];
+			const found = candidates.map((row) => ({ message: row.entry_id, blocks: uiProgramsOf(row.message?.parts ?? []) })).find((row) => row.blocks.size > 0 && (wanted === undefined || row.blocks.has(wanted)));
+			if (!found) return text(wanted === undefined ? "No reply of yours in this chat has ui blocks." : `No ui block ${wanted} in this chat.`, true);
+			const { message, blocks } = found;
 			const kept = new Map((await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT block, state, submitted, updated_at FROM pim_app.ui_states WHERE message_id = $1", [message])).rows)).map((r) => [r.block as string, r]));
-			const entries = [...blocks].filter(([id]) => a.block === undefined || id === a.block).map(([id, program]) => {
+			const entries = [...blocks].filter(([id]) => wanted === undefined || id === wanted).map(([id, program]) => {
 				const record = kept.get(id);
 				const state = (record?.state ?? {}) as { values?: Record<string, unknown>; submitted?: Record<string, unknown> };
 				return { block: id, label: uiBlockLabel(program), values: state.values ?? {}, submitted: record?.submitted ?? false, submittedForms: Object.keys(state.submitted ?? {}), updatedAt: record === undefined ? null : new Date(record.updated_at).toISOString() };
 			});
-			if (entries.length === 0) return text("That message has no ui blocks.");
 			const render = (shown: typeof entries) => ({
+				message,
 				summary: shown.map((entry) => {
 					const values = Object.entries(entry.values).map(([key, value]) => `${key} = ${JSON.stringify(value)}`);
 					return `- ${entry.label} [${entry.block}], ${entry.updatedAt === null ? "not changed yet" : `changed ${entry.updatedAt}`}${entry.submitted ? ", submitted" : ""}: ${values.length > 0 ? values.join(", ") : "no values"}`;
@@ -674,5 +605,5 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 			return run(args, api, context);
 		} };
 	}) as unknown as ToolRegistration[];
-	return defineExtension({ name: "pim", tools: guarded.map((t) => stoppable(t, deps.toolTimeoutMs)), sections: [...sections, ...connectors.sections] });
+	return defineExtension({ name: "pim", tools: guarded.map((t) => stoppable(t, deps.toolTimeoutMs)), sections: [...sections, ...connectors.sections], hooks: [replyHook({ ownerId, runtime, app: deps.app, fetch: deps.fetch, publicUrl, chatOf: deps.chatOf, principalOf })] });
 }

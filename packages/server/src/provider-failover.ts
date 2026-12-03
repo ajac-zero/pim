@@ -17,7 +17,7 @@
 import { type Models, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
-import { isDeliveryReminder, MODEL_NOTICES, type ModelNotice } from "@pim/shared/transcript";
+import { isReplyReminder, MODEL_NOTICES, type ModelNotice } from "@pim/shared/transcript";
 import { isUsageLimitError, limitCooldown, type LimitState } from "./usage-limits.ts";
 import type { Fingerprinter } from "./request-fingerprint.ts";
 import { type CallDetail, type FailedAttempt, keepCall, SLOW_CALL_MS, trackAttempt } from "./call-details.ts";
@@ -62,7 +62,7 @@ export function turnOf(context: { messages?: readonly any[] } | undefined): stri
 	for (const m of context?.messages ?? []) {
 		if (m?.role !== "user") continue;
 		const text = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((part: any) => (part?.type === "text" ? part.text : "")).join("") : "";
-		if (isDeliveryReminder(text)) continue;
+		if (isReplyReminder(text)) continue;
 		count++;
 		at = m.timestamp;
 	}

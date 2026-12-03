@@ -4,7 +4,7 @@
  * shapes (`{ commandId, text }`, the snapshots) still answer on the same paths; these accept both.
  */
 import { randomUUID } from "node:crypto";
-import type { TranscriptMessage } from "@pim/shared/transcript";
+import { replyOfProjected, sentOfCall, type TranscriptMessage } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
 import { BadRequestError, ConflictError } from "@pim/app/errors";
 import { ok, type Reply, type Route, route } from "@pim/app/http";
@@ -20,13 +20,14 @@ function textOf(body: Record<string, unknown>): string {
 	return "";
 }
 
-/** What a sent message came to, as a client that waits for it reads it: `done` with what the agent sent the person, or `failed` and why. */
+/** What a sent message came to, as a client that waits for it reads it: `done` with what the agent replied the person, or `failed` and why. */
 export type Outcome = { status: "done" | "failed" | "aborted"; replies: string[]; text?: string; reason?: string };
 
 /**
  * What the turn that began with a message accepted at `since` (ms) came to, from the chat's projected transcript, or null while it goes on: the turn ended when nothing
- * is still streaming and the newest message is an agent's answer that called no tool. `replies` are only its successful sends to this chat, in order, with the widgets that
- * went with each as Markdown; private notes are never a fallback, and what went to the person's inbox is not a reply here.
+ * is still streaming and the newest message is an agent's answer that called no tool. `replies` is that final answer's text, as plain Markdown: the progress notes the agent wrote between
+ * tool calls are never part of it, and an answer that is `NO_REPLY` gives none. In a chat from before agents answered in plain text it is the successful `send_to_user` calls of the turn, in order,
+ * and what went to the person's inbox is not a reply here.
  */
 export function outcomeOf(messages: readonly TranscriptMessage[], since: number): Outcome | null {
 	const begun = messages.findIndex((m) => m.role === "user" && m.timestamp >= since);
@@ -34,23 +35,27 @@ export function outcomeOf(messages: readonly TranscriptMessage[], since: number)
 	const turn = messages.slice(begun);
 	// What the chat told of a model that was asked again or replaced is neither the agent's word nor the end of the turn.
 	const last = turn.findLast((m) => m.notices === undefined || m.role !== "notice")!;
-	// A reply not marked `complete: false` ends the turn: the agent asks the model nothing more, so the newest message is that call's result, not an answer.
+	// A legacy reply not marked `complete: false` ends the turn: the agent asks the model nothing more, so the newest message is that call's result, not an answer.
 	const closing = new Set<string>();
 	for (const m of turn) for (const part of m.role === "assistant" ? m.parts : []) if (part.type === "tool-call" && part.name === "send_to_user" && (part.arguments as { complete?: unknown } | undefined)?.complete !== false) closing.add(part.id);
 	const closed = last.role !== "assistant" && last.parts.some((part) => part.type === "tool-result" && closing.has(part.id));
 	if (turn.some((m) => (m as { partial?: boolean }).partial)) return null;
 	if (!closed && (last.role !== "assistant" || last.stopReason === undefined || last.stopReason === "toolUse")) return null;
-	const results = new Map<string, { text: string; error: boolean }>();
-	for (const m of turn) for (const part of m.parts) if (part.type === "tool-result") results.set(part.id, { text: partsText(part.content), error: part.error });
+	const direct = replyOfProjected(last);
 	const replies: string[] = [];
-	for (const m of turn) {
-		if (m.role !== "assistant") continue;
-		for (const part of m.parts) {
-			if (part.type !== "tool-call" || part.name !== "send_to_user") continue;
-			const sent = results.get(part.id);
-			const { message, channel } = (part.arguments ?? {}) as { message?: unknown; channel?: unknown };
-			if (!sent || sent.error || typeof message !== "string" || channel === "email") continue;
-			replies.push([plainReply(message), ...widgetsOf(sent.text).map((w) => widgetMarkdown(w as never))].join("\n\n"));
+	if (direct !== undefined) replies.push(plainReply(direct));
+	else {
+		const results = new Map<string, { text: string; error: boolean }>();
+		for (const m of turn) for (const part of m.parts) if (part.type === "tool-result") results.set(part.id, { text: partsText(part.content), error: part.error });
+		for (const m of turn) {
+			if (m.role !== "assistant" || m.directReply === true) continue;
+			for (const part of m.parts) {
+				if (part.type !== "tool-call" || part.name !== "send_to_user") continue;
+				const sent = results.get(part.id);
+				const message = sentOfCall(part.arguments);
+				if (!sent || sent.error || message === undefined) continue;
+				replies.push([plainReply(message), ...widgetsOf(sent.text).map((w) => widgetMarkdown(w as never))].join("\n\n"));
+			}
 		}
 	}
 	const status = closed ? "done" : last.stopReason === "error" ? "failed" : last.stopReason === "aborted" ? "aborted" : "done";

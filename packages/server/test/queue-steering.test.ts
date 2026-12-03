@@ -73,7 +73,7 @@ real("the queue behind a running turn", () => {
 
 	it("queues what is sent while the agent works, lets the person edit, steer and cancel it, and runs what is left", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Queue" })).json.id as string;
-		const answer = (text: string) => toolUse(fauxToolCall("send_to_user", { message: text }));
+		const answer = (text: string) => fauxAssistantMessage(text);
 		// The turn: fetch a page that is held; then answer with the steered messages the agent takes one at a time after each step.
 		faux.setResponses([
 			toolUse(fauxToolCall("fetch_url", { url: SLOW })),

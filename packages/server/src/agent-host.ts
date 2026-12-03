@@ -531,7 +531,7 @@ export function createAgentHost(options: AgentHostOptions) {
 				const state = await api.memo("reply", context);
 				// Continuations make new generation tasks, so the reminder is counted in the transcript, not in the task.
 				const none = state?.required && !state.reminded ? noReply(answer) : undefined;
-				if (none) return { continue: none === "cut" ? CUT_OFF_REMINDER : REPLY_REMINDER };
+				if (none) return { kind: "continue", continue: none === "cut" ? CUT_OFF_REMINDER : REPLY_REMINDER };
 			},
 		} as never);
 

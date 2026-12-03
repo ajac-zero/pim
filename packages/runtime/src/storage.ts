@@ -175,11 +175,11 @@ export class PgPiStorage implements Storage {
 				try {
 					receipts.push(await this.#commitBatch(writes));
 				} catch (error) {
-					if (error instanceof StorageRejected) return { stored: receipts.length, refused: error };
+					if (error instanceof StorageRejected) return { kind: "refused", stored: receipts.length, refused: error };
 					throw error;
 				}
 			}
-			return { stored: receipts.length };
+			return { kind: "stored", stored: receipts.length };
 		} finally {
 			for (const [index, seq] of receipts.entries()) receive(index, seq);
 		}

@@ -1,3 +1,4 @@
+import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PartitionDirectory } from "../src/directory.ts";
 import { PartitionInbox } from "../src/signals.ts";
@@ -100,6 +101,36 @@ describe("quiescence and wake", () => {
 		await runner.inbox.recordSignal(ownerId, partitionId, { key: `approval:${taskId}`, kind: "approval", taskId, payload: { decision: "approve" } });
 		const resident = await waitFor("the partition to wake", () => runner.resident(ownerId, partitionId));
 		await waitFor("the turn to finish", async () => (await readTranscript(database.db, ownerId, partitionId, 1)).some((e) => textOf(e) === "all done"));
+		await runner.stop();
+	});
+
+	it("wakes a run that a pi-durable 1.5.2 Runner left suspended on an approval, whose tasks are stored at the older versions", async () => {
+		const ownerId = uniqueOwner();
+		const rig = createRig(database.db, ownerId);
+		const partitionId = await homeWithGateTurn(rig, ownerId);
+		const runner = rig.runner();
+		await runner.start();
+		await submitHello(runner.inbox, ownerId, partitionId);
+		await waitFor("the partition to be released while suspended", () => rig.events.find((e) => e.type === "released" && e.ownerId === ownerId));
+		// What 1.5.2 stored for the same state: pi.generation at version 2, pi.tool at version 3, and no start times.
+		const stored = new pg.Client({ connectionString: database.url });
+		await stored.connect();
+		try {
+			const older = { "pi.generation": 2, "pi.tool": 3 };
+			const rows = (await stored.query<{ id: string; record: string }>("SELECT id, record FROM pim_runtime.tasks WHERE owner_id = $1", [ownerId])).rows;
+			expect(rows).toHaveLength(2);
+			for (const row of rows) {
+				const { startedAt: _startedAt, ...record } = JSON.parse(row.record) as { kind: keyof typeof older; version: number; startedAt?: number };
+				await stored.query("UPDATE pim_runtime.tasks SET record = $3 WHERE owner_id = $1 AND id = $2", [ownerId, row.id, JSON.stringify({ ...record, version: older[record.kind] })]);
+			}
+		} finally {
+			await stored.end();
+		}
+		const taskId = await toolTaskId(ownerId);
+		await runner.inbox.recordSignal(ownerId, partitionId, { key: `approval:${taskId}`, kind: "approval", taskId, payload: { decision: "approve" } });
+		await waitFor("the turn to finish", async () => (await readTranscript(database.db, ownerId, partitionId, 1)).some((e) => textOf(e) === "all done"));
+		await waitFor("the signal to settle", async () => ((await settledAt(ownerId))[0] !== null ? true : undefined));
+		expect(rig.reports).toEqual([]);
 		await runner.stop();
 	});
 

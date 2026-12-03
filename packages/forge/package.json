@@ -13,9 +13,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.5.2",
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-durable": "1.5.2",
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
     "@pim/coding": "workspace:*",
     "@pim/shared": "workspace:*",
     "@pim/contracts": "workspace:*",

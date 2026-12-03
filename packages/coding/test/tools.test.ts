@@ -41,6 +41,7 @@ async function setup(options: { handlers?: Record<string, FakeCommandHandler>; w
 		const tool = tools.find((each) => each.name === name);
 		if (!tool) throw new Error(`No tool ${name}`);
 		const result = await tool.execute(args as never, api as unknown as ToolExecutionApi, context as unknown as Context);
+		if (result.kind !== undefined) throw new Error(`Tool ${name} parked`);
 		return { result, text: textOf(result), isError: result.isError === true, streamed: output.join("") };
 	}
 	const file = async (path: string) => decode(await workspace.readFile(path));

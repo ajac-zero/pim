@@ -1,4 +1,4 @@
-// Family A: a real pi-durable 1.5.2 Harness per thread, on PostgreSQL, with the coding tools running in the sandbox.
+// Family A: a real pi-durable 1.8.0 Harness per thread, on PostgreSQL, with the coding tools running in the sandbox.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";

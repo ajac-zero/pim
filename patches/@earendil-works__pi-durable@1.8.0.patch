@@ -219,10 +219,10 @@ index 0000000000000000000000000000000000000000..b125f32136f9d21d965a031a52b0c741
 +    };
 +}
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
-index 27e60bb9b479b5600a7314f13bba25177a5e47d9..93c9dd3393ccc9a86714974eb2c5c56e99c24888 100644
+index cb9461c181f2aba124f5a0e57f8f45251026544f..2956834c55d0427d54948230b530329a9685210d 100644
 --- a/dist/harness/generation.js
 +++ b/dist/harness/generation.js
-@@ -630,11 +630,17 @@ async function classify(runtime, request, message, context) {
+@@ -675,11 +675,17 @@ async function classify(runtime, request, message, context) {
          policy.enabled &&
          attempt <= policy.maxRetries;
      const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
@@ -241,24 +241,24 @@ index 27e60bb9b479b5600a7314f13bba25177a5e47d9..93c9dd3393ccc9a86714974eb2c5c56e
          if (failure === undefined) {
              live.generation = { attempt, retry: { at: until, error: message.errorMessage ?? "" } };
              const checkpoint = {
-@@ -861,8 +867,8 @@ async function finishToolRound(runtime, assistant, tools, context) {
-     await runtime.hooks.each("afterTools", (hook) => hook(assistant, results, runtime, context));
+@@ -1002,8 +1008,8 @@ async function endToolRound(runtime, assistant, tools, taskTerminates, context)
+     const { slots, results } = await roundSlots(runtime, context);
      // In call order, the slots' order; a slot without a task (faulted or orphaned before it got one) has no control.
      const ordered = slots.map((slot) => (slot.taskId === undefined ? undefined : controls.get(slot.taskId)));
--    // Every call of the round must ask to terminate.
--    const terminate = slots.length > 0 && ordered.every((control) => control?.terminate === true);
+-    // Every call of the round must ask to terminate, unless an `afterTools` task asked for it.
+-    const terminate = taskTerminates || (slots.length > 0 && ordered.every((control) => control?.terminate === true));
 +    // One call that asks to terminate ends the run once the whole round has settled; the other calls need not ask.
-+    const terminate = ordered.some((control) => control?.terminate === true);
++    const terminate = taskTerminates || ordered.some((control) => control?.terminate === true);
      const added = ordered.flatMap((control) => control?.addTools ?? []);
      // The last handoff in call order wins.
      const handoff = ordered.findLast((control) => control?.handoff !== undefined)?.handoff;
 diff --git a/dist/harness/harness.js b/dist/harness/harness.js
-index e286f00f872ebec79367a594938040c6a37a879f..d7d0884e848062361e471beb018962db4ac6f036 100644
+index 0d2d784019ed1d09e622dfe1b74571129ffe5111..5bde6f89331c73ebea3309aab93e2ae43adbdc19 100644
 --- a/dist/harness/harness.js
 +++ b/dist/harness/harness.js
-@@ -211,6 +211,10 @@ class HarnessImpl extends SessionImpl {
-     abortTask(id, context) {
-         return this.#tasks.abort(id, context);
+@@ -219,6 +219,10 @@ class HarnessImpl extends SessionImpl {
+         this.#tasks.resume();
+         return this.commitWith((tx) => tx.signal(taskId, token, key, value), context);
      }
 +    resumeTask(id, context) {
 +        this.#tasks.resume();
@@ -268,10 +268,10 @@ index e286f00f872ebec79367a594938040c6a37a879f..d7d0884e848062361e471beb018962db
          this.#tasks.resume();
          return this.#tasks.waitForTask(id, context);
 diff --git a/dist/harness/scheduler.js b/dist/harness/scheduler.js
-index df651a4f8f0769d10daee02292ea91380b158d5e..594dd2c3032d9f9155b04c17276c444ab56c5618 100644
+index 64e6e6e8761cab44477f2477028851b64a03c475..87ad8c4c2acbc19687b49d8b4e9e43bd6af955b9 100644
 --- a/dist/harness/scheduler.js
 +++ b/dist/harness/scheduler.js
-@@ -156,6 +156,8 @@ export class TaskScheduler {
+@@ -161,6 +161,8 @@ export class TaskScheduler {
       * one of their tasks fails.
       */
      #failFastChecks = new Set();
@@ -280,7 +280,7 @@ index df651a4f8f0769d10daee02292ea91380b158d5e..594dd2c3032d9f9155b04c17276c444a
      /**
       * Live tasks with `abandonOnRestart` found at open, from an earlier Harness. The first reservation pass abort-marks
       * them with reason `restart`, so nothing of them or below them runs a phase again.
-@@ -420,6 +422,22 @@ export class TaskScheduler {
+@@ -437,6 +439,22 @@ export class TaskScheduler {
          }
          return marked.result;
      }
@@ -303,7 +303,7 @@ index df651a4f8f0769d10daee02292ea91380b158d5e..594dd2c3032d9f9155b04c17276c444a
      async waitForTask(id, context) {
          // Check and register on the line so no terminal publication falls between them.
          const found = await this.#session.readOnLine(async (storage) => {
-@@ -592,6 +610,7 @@ export class TaskScheduler {
+@@ -610,6 +628,7 @@ export class TaskScheduler {
              if (liveness && dirty !== undefined && !this.#addScopesAbove(record, dirty))
                  dirty = undefined;
              if (record.state.status === "terminal") {
@@ -311,7 +311,7 @@ index df651a4f8f0769d10daee02292ea91380b158d5e..594dd2c3032d9f9155b04c17276c444a
                  this.#failedMigrations.delete(record.id);
                  this.#failFastChecks.delete(record.id);
                  this.#taskWaiters.resolve(record.id, record);
-@@ -599,6 +618,8 @@ export class TaskScheduler {
+@@ -617,6 +636,8 @@ export class TaskScheduler {
                  this.#scheduleReconcile();
                  continue;
              }
@@ -320,15 +320,15 @@ index df651a4f8f0769d10daee02292ea91380b158d5e..594dd2c3032d9f9155b04c17276c444a
              if (record.abortRequested && previous?.abortRequested !== true) {
                  this.#cascadePending = true;
                  // Signal a run invocation of the newly marked task; its next step ends it. Abort listeners are task code, which
-@@ -1880,6 +1901,7 @@ export class TaskScheduler {
+@@ -1924,6 +1945,7 @@ export class TaskScheduler {
              // after its time comes, which the timer, `resume()`, or any change starts.
              if (record === undefined ||
                  record.state.status === "completing" ||
 +                (!record.abortRequested && record.state.status === "waiting" && record.state.on.length === 0) ||
                  this.#waitingOn(record, true).length > 0 ||
-                 this.#notDue(record)) {
+                 this.#asleep(record, now)) {
                  dropped.push(id);
-@@ -2010,6 +2032,8 @@ export class TaskScheduler {
+@@ -2074,6 +2096,8 @@ export class TaskScheduler {
              return { kind: "running" };
          if (record.state.status === "completing")
              return { kind: "completing" };
@@ -338,44 +338,36 @@ index df651a4f8f0769d10daee02292ea91380b158d5e..594dd2c3032d9f9155b04c17276c444a
          if (on.length > 0)
              return { kind: "waiting", on };
 diff --git a/dist/harness/tool.js b/dist/harness/tool.js
-index 2da76582241fad1f38970312a9135c290333560e..0590c973cd39045bc3528362e2fe505a8fab4856 100644
+index 83571ac4fc60e7675e73267a30a2c77ea23c9e91..798ac1d79d444efa3444ede92d075061b4049964 100644
 --- a/dist/harness/tool.js
 +++ b/dist/harness/tool.js
-@@ -409,12 +409,26 @@ async function run(runtime, input, call, tool, args, context) {
-     ended = true;
-     // No admission starts after `ended`; let those underway commit, so settlement aborts and lists their calls.
-     await Promise.allSettled(admissions);
--    reported.output.end();
-+    if (ending === COMPLETED && result?.control?.suspend === true && tool.replay !== "safe")
-+        result = harnessError("tool_error", `Tool ${call.name} cannot suspend: it is not replay-safe`);
-+    const suspended = ending === COMPLETED && result?.control?.suspend === true;
-+    if (!suspended)
-+        reported.output.end();
-     // Details still waiting for a progress commit settle with the terminal commit, the final flush.
-     const pending = await progress.stop();
+@@ -403,6 +403,21 @@ async function run(runtime, input, call, tool, args, resumed, context) {
+     // Details still waiting for a progress commit settle with the next commit, the park's or the result's.
+     const pending = await attempt.end();
      try {
--        const settled = await finalResult(runtime, input, call, tool, result, reported, context);
--        await settle(runtime, input, call, ending, settled, context, durationMs);
-+        if (suspended) {
-+            await runtime.commit(async () => ({
-+                status: "waiting",
-+                checkpoint: { phase: "execute", arguments: args, replay: "safe" },
-+                on: [],
-+                policy: "allSettled",
-+            }), context);
++        // Pim's suspend: a replay-safe call that asks to hold waits for `Harness.resumeTask()` and then executes again.
++        if (ending === COMPLETED && returned?.control?.suspend === true) {
++            if (tool.replay === "safe") {
++                await runtime.commit(async () => ({
++                    status: "waiting",
++                    checkpoint: { phase: "execute", arguments: args, replay: "safe" },
++                    on: [],
++                    policy: "allSettled",
++                }), context);
++                for (const waiter of pending)
++                    waiter.resolve();
++                return;
++            }
++            returned = harnessError("tool_error", `Tool ${call.name} cannot suspend: it is not replay-safe`);
 +        }
-+        else {
-+            const settled = await finalResult(runtime, input, call, tool, result, reported, context);
-+            await settle(runtime, input, call, ending, settled, context, durationMs);
-+        }
-     }
-     catch (error) {
-         for (const waiter of pending)
+         if (isPark(returned)) {
+             const invalid = await park(runtime, input, call, tool, args, returned, attempt, context);
+             if (invalid === undefined) {
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
-index 7f4a0ba59df6d5870248c60c055dd188fdab51c4..24b3cce047a82b4307f3b802cac2c9fe3b98be71 100644
+index b122613225b7b4238ecc80497f726d8efaf5f44d..bccd01b013d6cd4bba4dfb92e6d0d65ed4232110 100644
 --- a/dist/harness/types.d.ts
 +++ b/dist/harness/types.d.ts
-@@ -122,13 +122,15 @@ export interface ConversationHandle {
+@@ -136,13 +136,15 @@ export interface ConversationHandle {
  /** Post-tools controls requested by a tool result. */
  export type ToolControl = {
      readonly addTools?: readonly string[];
@@ -392,7 +384,7 @@ index 7f4a0ba59df6d5870248c60c055dd188fdab51c4..24b3cce047a82b4307f3b802cac2c9fe
  };
  /** Remark about a call for the model and the UI, such as truncation or a spill path; never part of the tool's data. */
  export type ToolDiagnostic = {
-@@ -513,6 +515,8 @@ export type ConversationRetryPolicy = {
+@@ -602,6 +604,8 @@ export type ConversationRetryPolicy = {
      maxRetries: number;
      baseDelayMs: number;
      maxAgentDelayMs?: number;
@@ -401,7 +393,7 @@ index 7f4a0ba59df6d5870248c60c055dd188fdab51c4..24b3cce047a82b4307f3b802cac2c9fe
  };
  /** Automatic compaction thresholds (spec §8.7); manual compaction ignores `enabled`. */
  export type CompactionPolicy = {
-@@ -723,6 +727,10 @@ export type TaskInspection = {
+@@ -813,6 +817,10 @@ export type TaskInspection = {
          readonly kind: "waiting";
          readonly on: readonly TaskId[];
      }
@@ -409,19 +401,19 @@ index 7f4a0ba59df6d5870248c60c055dd188fdab51c4..24b3cce047a82b4307f3b802cac2c9fe
 +     | {
 +        readonly kind: "suspended";
 +    }
-     /** Sleeps until the Harness clock reaches `until`. */
+     /** Sleeps until the Harness clock reaches `until`, if set, or a signal it sleeps on arrives. */
       | {
          readonly kind: "sleeping";
-@@ -859,6 +867,8 @@ export interface Harness extends Session {
+@@ -949,6 +957,8 @@ export interface Harness extends Session {
       * definition cannot take it settles as `orphaned` instead.
       */
      abortTask(id: TaskId, context: Context): Promise<"marked" | "terminal">;
 +    /** Wake a suspended task; a live task not yet suspended wakes as soon as it suspends (`requested`). */
 +    resumeTask(id: TaskId, context: Context): Promise<"resumed" | "requested" | "terminal">;
-     /** Resolve with the terminal receipt; cancelling `context` cancels only this wait. */
-     waitForTask<R>(id: TaskId<R>, context: Context): Promise<SettledTask<R>>;
-     /** Resolve when the ordinary ownership scope of every ownerless conversation has no live non-background task. */
-@@ -943,7 +953,7 @@ export interface GenerationHooks {
+     /**
+      * `tx.signal()` in a commit of its own: deliver `value` to task `taskId` under `key`. Enables scheduling, so a host
+      * arms its recovery wakeup first, as before `submit()`. Checks nothing about the caller.
+@@ -1058,7 +1068,7 @@ export interface GenerationHooks {
  }
  /** How a run ended, for `afterRun` hooks. Read the run's history with `api.entries({ minEntryId: first, maxEntryId: last })`. */
  export type RunSummary = {
@@ -431,24 +423,24 @@ index 7f4a0ba59df6d5870248c60c055dd188fdab51c4..24b3cce047a82b4307f3b802cac2c9fe
      /**
       * The run's first entry (`LiveRun.first`): the first one the boundary that started it placed, for a continue the failed
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 051d498c54f04ec527cacde335d5ab5d1bf93dd1..2471ab7fd83cd4a975e9b7fd0f04ecf66e5ae6cb 100644
+index 01315042a755c9225fd17cf5d31442e51c8afe81..0e4efad05b4c8819c802774a3a16ff8cf42f8b88 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
 @@ -6,6 +6,7 @@ export { AgentDoc, configure, DEFAULT_COMPACTION_POLICY, DEFAULT_PROGRESS_POLICY
  export { type CompactionCheckpoint, type CompactionInput, CompactionTask, type SummaryRequest, } from "./harness/compaction.ts";
- export { defineExtension, defineTool, hook, runEndTask, section, wrapSection, wrapTool } from "./harness/define.ts";
+ export { defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool } from "./harness/define.ts";
  export { type GenerationCheckpoint, type GenerationInput, type GenerationResult, GenerationTask, } from "./harness/generation.ts";
 +export { type AgentEvent, type AgentEventStream, type SnapshotEvent, type MessageChange, type ToolEventCall, watchEvents } from "./harness/events.ts";
  export { DEFAULT_HARNESS_IDENTITY, Harness } from "./harness/harness.ts";
  export { InboxDoc, type InboxItem, type InboxState } from "./harness/inbox.ts";
  export { type CompactionFailure, type CompactionStatus, LiveDoc, type LiveRun, type LiveState, type NestedToolSlot, type NestedToolSummary, type RunFailure, type RunFailureReason, type ToolSlot, } from "./harness/live.ts";
 diff --git a/dist/index.js b/dist/index.js
-index 0f748f53ffb1be5bd1fe46c0f8f01d1335e7a41c..a7cf32068ff30ee2a18c423e73da5391f7dc9178 100644
+index 44f61dbb91df94b18dfffd7180be7be6aa185971..1138047070bf550694b46ad5f0dee9516579b44a 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -5,6 +5,7 @@ export { AgentDoc, configure, DEFAULT_COMPACTION_POLICY, DEFAULT_PROGRESS_POLICY
  export { CompactionTask, } from "./harness/compaction.js";
- export { defineExtension, defineTool, hook, runEndTask, section, wrapSection, wrapTool } from "./harness/define.js";
+ export { defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool } from "./harness/define.js";
  export { GenerationTask, } from "./harness/generation.js";
 +export { watchEvents } from "./harness/events.js";
  export { DEFAULT_HARNESS_IDENTITY, Harness } from "./harness/harness.js";

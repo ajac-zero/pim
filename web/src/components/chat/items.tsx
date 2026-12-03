@@ -42,10 +42,10 @@ import {
   Lightbulb,
   ListChecks,
   Loader2,
-  type LucideIcon,
   Mail,
   Monitor,
   Pencil,
+  type PimIcon,
   RefreshCw,
   Repeat,
   RotateCcw,
@@ -1221,7 +1221,7 @@ function Elapsed({ since }: { since: number }) {
 }
 
 /** How the steps that use a tool are named and marked, by the tool's name; other tools get a wrench and their name. */
-const TOOL_STEPS: ReadonlyArray<[RegExp, TranslationKey, LucideIcon]> = [
+const TOOL_STEPS: ReadonlyArray<[RegExp, TranslationKey, PimIcon]> = [
   [/^web_search$/, "stepSearchingWeb", Search],
   [/^fetch_url$/, "stepReadingPage", Globe],
   [/^http_request$/, "stepWebRequest", Globe],

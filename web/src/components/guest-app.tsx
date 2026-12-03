@@ -23,12 +23,12 @@ import { Thread } from "~/components/chat/thread";
 import { useI18n } from "~/components/i18n";
 import {
   AlertCircle,
+  ChatNew,
   Download,
   Loader2,
   LogOut,
   MessagesSquare,
   MoreHorizontal,
-  SquarePen,
   Trash2,
   X,
 } from "~/components/icons";
@@ -240,7 +240,7 @@ function GuestSidebar({
           asChild
         >
           <Link to="/" onClick={onNavigate}>
-            <SquarePen /> {t("newChat")}
+            <ChatNew /> {t("newChat")}
           </Link>
         </Button>
       </div>

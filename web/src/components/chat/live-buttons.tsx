@@ -1,9 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { BrowserDialog } from "~/components/chat/browser-dialog";
-import { TerminalDialog, useTerminal } from "~/components/chat/terminal-dialog";
 import { useI18n } from "~/components/i18n";
-import { AppWindow, Terminal } from "~/components/icons";
+import { AppWindow } from "~/components/icons";
 import { Action } from "~/components/ui/actions";
 import { floatingButtonClass } from "~/components/ui/conversation";
 import { browserQuery } from "~/lib/queries";
@@ -22,10 +21,8 @@ const liveButton = (visible: boolean) =>
 /**
  * What the chat's agents are using on the person's computer, as buttons
  * floating over the thread in the row of the scroll to bottom button, at the composer's right corner, each its icon alone
- * (what it shows is its tooltip): the chat's browser window while it's open,
- * and the terminal once they have run a command, with a dot while one runs.
- * Each opens over the page, as the Computer dialog does: the browser live, to
- * watch or take over, and the terminal's output.
+ * (what it shows is its tooltip): the chat's browser window while it's open.
+ * It opens over the page, as the Computer dialog does, to watch or take over.
  */
 export function LiveButtons({
   sessionId,
@@ -36,20 +33,16 @@ export function LiveButtons({
   working: boolean;
 }) {
   const { t } = useI18n();
-  const [shown, setShown] = useState<"browser" | "terminal" | null>(null);
+  const [shown, setShown] = useState(false);
   const { data: browser } = useQuery({
     ...browserQuery(sessionId),
     refetchInterval: working ? BROWSER_REFRESH_MS : false,
   });
-  const terminal = useTerminal(sessionId, working);
   // The last page stays while its button fades out.
   const lastPage = useRef(browser?.page);
   if (browser?.page) lastPage.current = browser.page;
   const page = browser?.page;
   const shownPage = lastPage.current;
-  const current = terminal.commands.findLast(
-    (command) => command.endedAt === null,
-  );
   const title = shownPage ? shownPage.title || hostOf(shownPage.url) : "";
   return (
     // Floats over the thread above the composer's right corner, in the row of
@@ -62,44 +55,12 @@ export function LiveButtons({
           variant="outline"
           aria-hidden={!page}
           tabIndex={page ? 0 : -1}
-          onClick={() => setShown("browser")}
+          onClick={() => setShown(true)}
         >
           <AppWindow />
         </Action>
       )}
-      {terminal.commands.length > 0 && (
-        <Action
-          tooltip={
-            current
-              ? t("openTerminalRunning", {
-                  command:
-                    current.command.length > 60
-                      ? `${current.command.slice(0, 60)}…`
-                      : current.command,
-                })
-              : t("openTerminal")
-          }
-          className={liveButton(true)}
-          variant="outline"
-          onClick={() => setShown("terminal")}
-        >
-          <Terminal />
-          {terminal.running && (
-            // A command runs now.
-            <span className="absolute top-1 right-1 size-2 animate-pulse rounded-full bg-primary" />
-          )}
-        </Action>
-      )}
-      <BrowserDialog
-        session={sessionId}
-        open={shown === "browser"}
-        onOpenChange={(open) => setShown(open ? "browser" : null)}
-      />
-      <TerminalDialog
-        commands={terminal.commands}
-        open={shown === "terminal"}
-        onOpenChange={(open) => setShown(open ? "terminal" : null)}
-      />
+      <BrowserDialog session={sessionId} open={shown} onOpenChange={setShown} />
     </div>
   );
 }

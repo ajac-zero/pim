@@ -210,14 +210,14 @@ describe("a thread's terminal", () => {
 	it("shows a thread's commands with their output as it comes, how they ended, and nothing of other threads", async () => {
 		const machine: Machine = { root: dir, exec: (args, cwd) => runCommand(args, cwd, dir), terminals: new Terminals() };
 		const read = (thread: string, version?: number) => handle(machine, "terminal_read", { thread, ...(version === undefined ? {} : { version }) }) as Promise<any>;
-		const running = handle(machine, "exec", { command: "printf 'one\\n'; sleep 0.4; printf 'two\\n' >&2; exit 3", thread: "a" });
+		const running = handle(machine, "exec", { command: "printf 'one\\n'; sleep 0.4; printf 'two\\n' >&2; exit 3", thread: "a", callId: "shell-1" });
 		let during: any;
 		for (let waited = 0; waited < 2_000; waited += 20) {
 			during = await read("a");
 			if (during.commands[0]?.output) break;
 			await new Promise((resolve) => setTimeout(resolve, 20));
 		}
-		expect(during.commands).toMatchObject([{ id: 1, command: "printf 'one\\n'; sleep 0.4; printf 'two\\n' >&2; exit 3", cwd: "/workspace", output: "one\n", endedAt: null, exitCode: null }]);
+		expect(during.commands).toMatchObject([{ id: 1, callId: "shell-1", command: "printf 'one\\n'; sleep 0.4; printf 'two\\n' >&2; exit 3", cwd: dir, output: "one\n", endedAt: null, exitCode: null }]);
 		expect((await running as any).exitCode).toBe(3);
 		const after = await read("a");
 		expect(after.commands).toMatchObject([{ id: 1, output: "one\ntwo\n", exitCode: 3, timedOut: false }]);
@@ -243,6 +243,7 @@ describe("a thread's terminal", () => {
 		expect(commands).toHaveLength(20);
 		expect(commands!.at(-1)!.output).toHaveLength(32_000);
 		expect(commands!.at(-1)!.output.endsWith("END")).toBe(true);
+		expect(commands!.at(-1)!.truncated).toBe(true);
 	});
 });
 

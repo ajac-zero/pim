@@ -4,12 +4,14 @@ import type { ReactNode } from "react";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
+  ChatNew,
   ChevronDown,
   Folder,
+  FolderInput,
+  FolderPlus,
   MoreHorizontal,
   Pencil,
   Plus,
-  SquarePen,
   Trash2,
 } from "~/components/icons";
 import { Button } from "~/components/ui/button";
@@ -17,12 +19,42 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
+import {
+  type FolderNode,
+  flattenFolders,
+  folderTree,
+  moveTargets,
+  setFolderOpen,
+  useCollapsedFolders,
+} from "~/lib/folders";
 import { pim, type Session } from "~/lib/pim-api";
 import { projectsQuery } from "~/lib/queries";
 import { newChatSearch } from "~/lib/start-chat";
+
+/**
+ * The sidebar's Folders: a tree of folders that hold chats and other folders.
+ * The code and the API still call a folder a project.
+ */
+
+type Shared = {
+  tree: FolderNode[];
+  sessions: Session[];
+  searching: boolean;
+  renderChat: (session: Session) => ReactNode;
+  onNavigate?: () => void;
+};
+
+/** The active chats directly in a folder; archived ones stay out of sight. */
+const chatsIn = (node: FolderNode, sessions: Session[]) =>
+  sessions.filter(
+    (session) => session.projectId === node.folder.id && !session.archived,
+  );
 
 export function ChatProjects({
   sessions,
@@ -48,73 +80,56 @@ export function ChatProjects({
     },
     onError: (error) => toast.error(error.message),
   });
+  const tree = folderTree(projects ?? []);
   return (
     <section
-      aria-label="Projects"
+      aria-label="Folders"
       className="flex max-h-[40%] shrink-0 flex-col border-sidebar-border border-b pb-2"
     >
       <div className="flex shrink-0 items-center justify-between px-5 py-1">
-        <h2 className="font-medium text-muted-foreground text-xs">Projects</h2>
+        <h2 className="font-medium text-muted-foreground text-xs">Folders</h2>
         <Button
           variant="ghost"
           size="icon"
           className="size-7 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-          title="New project"
-          aria-label="New project"
+          title="New folder"
+          aria-label="New folder"
           aria-pressed={creating}
           onClick={() => setCreating(!creating)}
         >
           <Plus className="size-4" />
         </Button>
       </div>
-      {/* Projects scroll on their own, so scrolling Chats never moves them. */}
+      {/* Folders scroll on their own, so scrolling Chats never moves them. */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 scrollbar-thin">
         {creating && (
-          <form
-            className="flex gap-1 py-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              create.mutate();
-            }}
-          >
-            <Input
-              aria-label="Project name"
-              placeholder="My project"
-              maxLength={100}
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              autoFocus
-              onKeyDown={(event) => {
-                if (event.key === "Escape") setCreating(false);
-              }}
-            />
-            <Button
-              type="submit"
-              size="sm"
-              disabled={!name.trim() || create.isPending}
-            >
-              Create
-            </Button>
-          </form>
+          <NameForm
+            label="Folder name"
+            placeholder="My folder"
+            name={name}
+            setName={setName}
+            submit="Create"
+            pending={create.isPending}
+            onSubmit={() => create.mutate()}
+            onCancel={() => setCreating(false)}
+          />
         )}
         {isError && (
           <Button variant="ghost" onClick={() => refetch()}>
-            Couldn't load projects. Retry
+            Couldn't load folders. Retry
           </Button>
         )}
         {projects?.length === 0 && !creating && (
           <p className="px-2 py-2 text-muted-foreground text-xs">
-            Keep related chats together in a project.
+            Keep related chats together in a folder.
           </p>
         )}
-        {projects?.map((project) => (
-          <ProjectGroup
-            key={project.id}
-            project={project}
-            sessions={sessions.filter(
-              (session) =>
-                session.projectId === project.id && !session.archived,
-            )}
+        {tree.map((node) => (
+          <FolderGroup
+            key={node.folder.id}
+            node={node}
+            tree={tree}
+            sessions={sessions}
             searching={searching}
             renderChat={renderChat}
             onNavigate={onNavigate}
@@ -125,47 +140,130 @@ export function ChatProjects({
   );
 }
 
-function ProjectGroup({
-  project,
+function NameForm({
+  label,
+  placeholder,
+  name,
+  setName,
+  submit,
+  pending,
+  onSubmit,
+  onCancel,
+}: {
+  label: string;
+  placeholder?: string;
+  name: string;
+  setName: (name: string) => void;
+  submit: string;
+  pending: boolean;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <form
+      className="flex gap-1 py-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSubmit();
+      }}
+    >
+      <Input
+        aria-label={label}
+        placeholder={placeholder}
+        maxLength={100}
+        value={name}
+        onChange={(event) => setName(event.target.value)}
+        autoFocus
+        onKeyDown={(event) => {
+          if (event.key === "Escape") onCancel();
+        }}
+      />
+      <Button type="submit" size="sm" disabled={!name.trim() || pending}>
+        {submit}
+      </Button>
+      <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
+        Cancel
+      </Button>
+    </form>
+  );
+}
+
+function FolderGroup({
+  node,
+  tree,
   sessions,
   searching,
   renderChat,
   onNavigate,
-}: {
-  project: { id: string; name: string };
-  sessions: Session[];
-  searching: boolean;
-  renderChat: (session: Session) => ReactNode;
-  onNavigate?: () => void;
-}) {
+}: Shared & { node: FolderNode }) {
+  const { folder } = node;
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const [open, setOpen] = useState(true);
+  const collapsed = useCollapsedFolders();
   const [renaming, setRenaming] = useState(false);
-  const [name, setName] = useState(project.name);
+  const [name, setName] = useState(folder.name);
+  const [adding, setAdding] = useState(false);
+  const [subfolder, setSubfolder] = useState("");
   const [deleting, setDeleting] = useState(false);
+  const refresh = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["projects"] });
+    await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+  };
   const change = useMutation({
     mutationFn: (action: "rename" | "delete") =>
       action === "delete"
-        ? pim.deleteProject(project.id)
-        : pim.renameProject(project.id, name.trim()),
+        ? pim.deleteProject(folder.id)
+        : pim.renameProject(folder.id, name.trim()),
     onSuccess: async () => {
       setRenaming(false);
       setDeleting(false);
-      await queryClient.invalidateQueries({ queryKey: ["projects"] });
-      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      await refresh();
     },
     onError: (error) => toast.error(error.message),
   });
-  const expanded = open || searching;
+  const addSubfolder = useMutation({
+    mutationFn: () => pim.createProject(subfolder.trim(), folder.id),
+    onSuccess: async () => {
+      setAdding(false);
+      setSubfolder("");
+      setFolderOpen(folder.id, true);
+      await refresh();
+    },
+    onError: (error) => toast.error(error.message),
+  });
+  const move = useMutation({
+    mutationFn: (parentId: string | null) =>
+      pim.moveProject(folder.id, parentId),
+    onSuccess: async (_, parentId) => {
+      if (parentId) setFolderOpen(parentId, true);
+      await refresh();
+    },
+    onError: (error) => toast.error(error.message),
+  });
+  const own = chatsIn(node, sessions);
+  const count = flattenFolders([node]).reduce(
+    (total, n) => total + chatsIn(n, sessions).length,
+    0,
+  );
+  const targets = moveTargets(tree, node);
+  const expanded = !collapsed.has(folder.id) || searching;
+  const parent = flattenFolders(tree).find(
+    (n) => n.folder.id === folder.parentId,
+  );
   return (
-    <section aria-label={project.name} className="mb-2">
-      <div className="flex items-center">
+    <section
+      aria-label={folder.name}
+      className={node.depth === 0 ? "mb-2" : "mt-px"}
+    >
+      <div
+        className="flex items-center"
+        style={{ paddingLeft: `${node.depth * 0.75}rem` }}
+      >
         <button
           type="button"
           className="flex min-w-0 flex-1 items-center gap-1 rounded-md px-2 py-2 text-sm hover:bg-sidebar-accent"
           aria-expanded={expanded}
-          onClick={() => setOpen(!expanded)}
+          onClick={() => setFolderOpen(folder.id, !expanded)}
         >
           <ChevronDown
             className={
@@ -173,10 +271,8 @@ function ProjectGroup({
             }
           />
           <Folder className="size-4 shrink-0 text-muted-foreground" />
-          <span className="truncate">{project.name}</span>
-          <span className="text-muted-foreground text-xs">
-            {sessions.length}
-          </span>
+          <span className="truncate">{folder.name}</span>
+          <span className="text-muted-foreground text-xs">{count}</span>
         </button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -184,7 +280,7 @@ function ProjectGroup({
               variant="ghost"
               size="icon"
               className="size-7"
-              aria-label={`Options for ${project.name}`}
+              aria-label={`Options for ${folder.name}`}
             >
               <MoreHorizontal className="size-4" />
             </Button>
@@ -196,62 +292,99 @@ function ProjectGroup({
                   to: ".",
                   search: (prev) => ({
                     ...newChatSearch()(prev),
-                    project: project.id,
+                    project: folder.id,
                   }),
                 });
                 onNavigate?.();
               }}
             >
-              <SquarePen className="size-4" />
-              New chat in project
+              <ChatNew className="size-4" />
+              New chat in folder
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => setAdding(true)}>
+              <FolderPlus className="size-4" />
+              New subfolder
             </DropdownMenuItem>
             <DropdownMenuItem
               onClick={() => {
-                setName(project.name);
+                setName(folder.name);
                 setRenaming(true);
               }}
             >
               <Pencil className="size-4" />
-              Rename project
+              Rename folder
             </DropdownMenuItem>
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <FolderInput className="size-4" />
+                Move to…
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="max-h-72 overflow-y-auto">
+                {folder.parentId && (
+                  <DropdownMenuItem
+                    disabled={move.isPending}
+                    onClick={() => move.mutate(null)}
+                  >
+                    Top level
+                  </DropdownMenuItem>
+                )}
+                {targets.map((target) => (
+                  <DropdownMenuItem
+                    key={target.folder.id}
+                    disabled={
+                      move.isPending || target.folder.id === folder.parentId
+                    }
+                    style={{ paddingLeft: `${0.5 + target.depth * 0.75}rem` }}
+                    onClick={() => move.mutate(target.folder.id)}
+                  >
+                    {target.folder.name}
+                    {target.folder.id === folder.parentId ? " ✓" : ""}
+                  </DropdownMenuItem>
+                ))}
+                {targets.length === 0 && !folder.parentId && (
+                  <DropdownMenuItem disabled>
+                    No other folder to move into
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
             <DropdownMenuItem onClick={() => setDeleting(true)}>
               <Trash2 className="size-4" />
-              Delete project
+              Delete folder
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
       {renaming && (
-        <form
-          className="flex gap-1 py-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            change.mutate("rename");
-          }}
-        >
-          <Input
-            aria-label="Project name"
-            value={name}
-            maxLength={100}
-            onChange={(event) => setName(event.target.value)}
-            autoFocus
-          />
-          <Button
-            type="submit"
-            size="sm"
-            disabled={!name.trim() || change.isPending}
-          >
-            Save
-          </Button>
-          <Button variant="ghost" size="sm" onClick={() => setRenaming(false)}>
-            Cancel
-          </Button>
-        </form>
+        <NameForm
+          label="Folder name"
+          name={name}
+          setName={setName}
+          submit="Save"
+          pending={change.isPending}
+          onSubmit={() => change.mutate("rename")}
+          onCancel={() => setRenaming(false)}
+        />
+      )}
+      {adding && (
+        <NameForm
+          label="Subfolder name"
+          placeholder="New subfolder"
+          name={subfolder}
+          setName={setSubfolder}
+          submit="Create"
+          pending={addSubfolder.isPending}
+          onSubmit={() => addSubfolder.mutate()}
+          onCancel={() => setAdding(false)}
+        />
       )}
       {deleting && (
         <div className="rounded-lg border p-2 text-sm" role="alert">
           <p>
-            Delete “{project.name}”? Chats will return to the Chats list.
+            Delete “{folder.name}”?{" "}
+            {parent
+              ? `Its chats and folders move up to “${parent.folder.name}”.`
+              : "Its chats return to the Chats list and its folders move to the top level."}{" "}
             Archived chats stay archived. No chats or history will be deleted.
           </p>
           <div className="mt-2 flex gap-2">
@@ -261,7 +394,7 @@ function ProjectGroup({
               disabled={change.isPending}
               onClick={() => change.mutate("delete")}
             >
-              Delete project
+              Delete folder
             </Button>
             <Button
               variant="ghost"
@@ -273,16 +406,40 @@ function ProjectGroup({
           </div>
         </div>
       )}
-      {expanded &&
-        (sessions.length ? (
-          <ul className="space-y-px">{sessions.map(renderChat)}</ul>
-        ) : (
-          <p className="px-2 py-2 text-muted-foreground text-xs">
-            {searching
-              ? "No chats match"
-              : "No chats yet. Move a chat here from its options menu."}
-          </p>
-        ))}
+      {expanded && (
+        <>
+          {node.children.map((child) => (
+            <FolderGroup
+              key={child.folder.id}
+              node={child}
+              tree={tree}
+              sessions={sessions}
+              searching={searching}
+              renderChat={renderChat}
+              onNavigate={onNavigate}
+            />
+          ))}
+          {own.length ? (
+            <ul
+              className="space-y-px"
+              style={{ paddingLeft: `${node.depth * 0.75}rem` }}
+            >
+              {own.map(renderChat)}
+            </ul>
+          ) : (
+            node.children.length === 0 && (
+              <p
+                className="py-2 pr-2 text-muted-foreground text-xs"
+                style={{ paddingLeft: `${0.5 + node.depth * 0.75}rem` }}
+              >
+                {searching
+                  ? "No chats match"
+                  : "No chats yet. Move a chat here from its options menu."}
+              </p>
+            )
+          )}
+        </>
+      )}
     </section>
   );
 }

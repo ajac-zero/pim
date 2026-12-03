@@ -12,6 +12,7 @@ import { maskCode } from "../src/markdown-code";
 import { redact, redactSecrets } from "../src/redact";
 import { thinkingLevelFor } from "../src/thinking";
 import { pimThemes } from "../src/theme-data/index";
+import { PimThemes } from "../src/themes";
 import { fromPerson, projectEntries, sendProvenance, withProvenance, DELIVERY_REMINDER } from "../src/transcript";
 
 describe("base64url", () => {
@@ -217,6 +218,20 @@ describe("who is behind a message that was sent", () => {
 });
 
 describe("Pim's own themes", () => {
+	it("uses Allo for UI text without replacing monospace or Pixel fonts", () => {
+		const css = new PimThemes([{ id: "pim", themes: pimThemes }], "tokyo-night").stylesheet();
+		for (const theme of pimThemes) {
+			const typography = css.match(new RegExp(`\\[data-theme="${theme.id}"\\] \\{\\s*--theme-font-ui: ([^;]+);\\s*--theme-font-code: ([^;]+);`));
+			expect(typography, theme.id).not.toBeNull();
+			expect(typography![1]).toBe(theme.fonts?.ui === "pixel"
+				? '"Pixeloid Sans", ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji"'
+				: '"Allo", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif');
+			expect(typography![2]).toBe(theme.fonts?.code === "pixel"
+				? '"Pixeloid Mono", ui-monospace, monospace'
+				: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace');
+		}
+	});
+
 	it("each have both modes with the colors the app reads", () => {
 		expect(new Set(pimThemes.map((theme) => theme.id)).size).toBe(pimThemes.length);
 		for (const theme of pimThemes) {

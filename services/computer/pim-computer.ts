@@ -1149,11 +1149,11 @@ async function handleCall(machine: Machine, op: string, args: Args): Promise<unk
 				const env = typeof args.thread === "string" && machine.displays ? await machine.displays.envOf(args.thread) : undefined;
 				const unset = typeof args.thread === "string" && machine.displays && !env ? DISPLAY_VARIABLES : undefined;
 				// The person watches a thread's commands as they run (`terminal_read`).
-				const shown = typeof args.thread === "string" ? machine.terminals?.start(args.thread, args.command, typeof args.cwd === "string" ? args.cwd : WORKSPACE) : undefined;
+				const shown = typeof args.thread === "string" ? machine.terminals?.start(args.thread, args.command, cwd, typeof args.callId === "string" ? args.callId : undefined) : undefined;
 				try {
 					const result = await machine.exec({ ...(args as ExecArgs), command: typeof args.controlPrelude === "string" ? `${args.controlPrelude}\n${args.command}` : args.command, ...(env ? { env } : {}), ...(unset ? { unset } : {}), ...(shown ? { onOutput: shown.write } : {}) }, cwd);
 					shown?.end(result);
-					return result;
+					return { ...result, cwd };
 				} catch (error) {
 					shown?.end({ exitCode: null, signal: null, timedOut: false });
 					throw error;
@@ -1237,7 +1237,7 @@ class Output {
 const TERMINAL_SESSION = /^[A-Za-z0-9_-]{1,32}$/;
 
 /** One command a thread ran, as its terminal shows it. */
-export type TerminalCommand = { id: number; command: string; cwd: string; startedAt: number; endedAt: number | null; exitCode: number | null; signal: string | null; timedOut: boolean; output: string };
+export type TerminalCommand = { id: number; callId?: string; command: string; cwd: string; startedAt: number; endedAt: number | null; exitCode: number | null; signal: string | null; timedOut: boolean; output: string; truncated?: boolean };
 
 /** How many of a thread's commands its terminal keeps, how much of each one's output (its end), and how many threads' terminals are kept. */
 const TERMINAL_COMMANDS = 20;
@@ -1258,13 +1258,13 @@ export class Terminals {
 	}
 
 	/** A command the thread starts: `write` adds to what it printed, `end` says how it ended. */
-	start(thread: string, command: string, cwd: string): { write(text: string): void; end(result: Pick<ExecResult, "exitCode" | "signal" | "timedOut">): void } {
+	start(thread: string, command: string, cwd: string, callId?: string): { write(text: string): void; end(result: Pick<ExecResult, "exitCode" | "signal" | "timedOut">): void } {
 		let terminal = this.#threads.get(thread);
 		this.#threads.delete(thread);
 		terminal ??= { version: 0, next: 1, commands: [] };
 		this.#threads.set(thread, terminal);
 		while (this.#threads.size > TERMINAL_THREADS) this.#threads.delete(this.#threads.keys().next().value!);
-		const entry: TerminalCommand = { id: terminal.next++, command, cwd, startedAt: this.#now(), endedAt: null, exitCode: null, signal: null, timedOut: false, output: "" };
+		const entry: TerminalCommand = { id: terminal.next++, ...(callId ? { callId } : {}), command, cwd, startedAt: this.#now(), endedAt: null, exitCode: null, signal: null, timedOut: false, output: "" };
 		terminal.commands.push(entry);
 		if (terminal.commands.length > TERMINAL_COMMANDS) terminal.commands.shift();
 		terminal.version++;
@@ -1273,7 +1273,10 @@ export class Terminals {
 			write: (text) => {
 				if (!text) return;
 				entry.output += text;
-				if (entry.output.length > TERMINAL_OUTPUT_CHARS) entry.output = entry.output.slice(-TERMINAL_OUTPUT_CHARS);
+				if (entry.output.length > TERMINAL_OUTPUT_CHARS) {
+					entry.output = entry.output.slice(-TERMINAL_OUTPUT_CHARS);
+					entry.truncated = true;
+				}
 				live.version++;
 			},
 			end: (result) => {

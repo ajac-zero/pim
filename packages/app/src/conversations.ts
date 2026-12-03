@@ -53,7 +53,7 @@ export class Conversations {
 		return this.db.owner(p.ownerId, async (tx) => {
 			if (!input.kind || input.kind === "normal" || input.kind === "group") await this.quota?.admitNew(tx, p.ownerId, "sessions");
 			if (input.projectId) {
-				if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.projectId) || !(await tx.query("SELECT id FROM pim_app.projects WHERE id = $1 FOR KEY SHARE", [input.projectId])).rows[0]) throw new NotFoundError("No such project");
+				if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.projectId) || !(await tx.query("SELECT id FROM pim_app.projects WHERE id = $1 FOR KEY SHARE", [input.projectId])).rows[0]) throw new NotFoundError("No such folder");
 			}
 			const id = await createChat(tx, p.ownerId, input);
 			if (input.projectId) await tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1", [id, input.projectId]);

@@ -1,6 +1,6 @@
 // The web app's chat-side routes over a real PostgreSQL and the real migrations: what each answers in the shape the app reads, that a person reaches
 // only their own rows, and that a change made on a stale revision or an old ui-block version is refused.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { App } from "@pim/app/app";
@@ -1036,6 +1036,62 @@ describe("persistent projects", () => {
 		await expect(app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1", [chat, foreign.id]))).rejects.toThrow();
 		expect((await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: null })).status).toBe(200);
 		expect((await call(ada, "DELETE", `/api/projects/${project.id}`)).status).toBe(200);
+	});
+
+	it("nests folders, refuses cycles and over-deep trees, and moves what a deleted folder held up to its parent", async () => {
+		const make = async (token: string, name: string, parentId?: string | null) => (await call(token, "POST", "/api/projects", { name, parentId })).body;
+		const top = await make(ada, "Top");
+		const middle = await make(ada, "Middle", top.id);
+		const leaf = await make(ada, "Leaf", middle.id);
+		expect(top.parentId).toBeNull();
+		expect(middle.parentId).toBe(top.id);
+		expect((await call(ada, "GET", "/api/projects")).body.projects.filter((f: any) => [top.id, middle.id, leaf.id].includes(f.id))).toEqual([top, middle, leaf]);
+		// A parent must be one of the person's own folders.
+		const foreign = await make(bob, "Bob's");
+		expect((await call(ada, "POST", "/api/projects", { name: "X", parentId: foreign.id })).status).toBe(404);
+		expect((await call(ada, "POST", "/api/projects", { name: "X", parentId: randomUUID() })).status).toBe(404);
+		expect((await call(ada, "PUT", `/api/projects/${leaf.id}/parent`, { parentId: foreign.id })).status).toBe(404);
+		expect((await call(bob, "PUT", `/api/projects/${leaf.id}/parent`, { parentId: foreign.id })).status).toBe(404);
+		// No folder goes into itself or into one of its own descendants.
+		const move = (id: string, parentId: string | null) => call(ada, "PUT", `/api/projects/${id}/parent`, { parentId });
+		for (const [id, parent] of [[top.id, top.id], [top.id, middle.id], [top.id, leaf.id], [middle.id, leaf.id]]) expect((await move(id, parent)).status).toBe(400);
+		expect((await call(ada, "GET", "/api/projects")).body.projects.find((f: any) => f.id === top.id).parentId).toBeNull();
+		// Moving a folder takes its whole subtree along, and null returns it to the top level.
+		expect((await move(middle.id, null)).body).toMatchObject({ id: middle.id, parentId: null });
+		expect((await move(top.id, leaf.id)).body).toMatchObject({ id: top.id, parentId: leaf.id });
+		expect((await move(middle.id, top.id)).status).toBe(400);
+		expect((await move(top.id, null)).status).toBe(200);
+		expect((await move(middle.id, top.id)).status).toBe(200);
+		// Folders go eight levels deep: a ninth is refused, and so is a move that would push a subtree past it.
+		let chain = await make(ada, "Level 1");
+		const first = chain;
+		for (let level = 2; level <= 8; level++) chain = await make(ada, `Level ${level}`, chain.id);
+		expect((await call(ada, "POST", "/api/projects", { name: "Level 9", parentId: chain.id })).status).toBe(400);
+		const pair = await make(ada, "Pair");
+		await make(ada, "Pair child", pair.id);
+		expect((await move(pair.id, chain.id)).status).toBe(400);
+		expect((await move(pair.id, (await make(ada, "Level 2'", first.id)).id)).status).toBe(200);
+		// Deleting a folder deletes no chat and no folder: they go up to its parent, or out to the Chats list from the top.
+		const owner = (await app.identity.authenticate(ada))!.ownerId;
+		const placed = async (chat: string) => (await app.db.owner(owner, async (tx) => (await tx.query("SELECT project_id, archived_at, deleted_at, updated_at FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0]));
+		const held = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Held", projectId: middle.id })).body.id;
+		const archived = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Archived", projectId: middle.id })).body.id;
+		await call(ada, "POST", `/api/sessions/${archived}/archive`);
+		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = ANY($1::uuid[])", [[held, archived]]));
+		expect((await call(ada, "DELETE", `/api/projects/${middle.id}`)).status).toBe(200);
+		const folders = (await call(ada, "GET", "/api/projects")).body.projects;
+		expect(folders.find((f: any) => f.id === middle.id)).toBeUndefined();
+		expect(folders.find((f: any) => f.id === leaf.id)).toMatchObject({ parentId: top.id });
+		expect(await placed(held)).toMatchObject({ project_id: top.id, deleted_at: null });
+		expect((await placed(held)).updated_at.getTime()).toBeLessThan(Date.now() - 30 * 86_400_000);
+		expect(await placed(archived)).toMatchObject({ project_id: top.id, deleted_at: null });
+		expect((await placed(archived)).archived_at).not.toBeNull();
+		expect((await call(ada, "DELETE", `/api/projects/${top.id}`)).status).toBe(200);
+		expect((await call(ada, "GET", "/api/projects")).body.projects.find((f: any) => f.id === leaf.id)).toMatchObject({ parentId: null });
+		expect(await placed(held)).toMatchObject({ project_id: null, archived_at: null });
+		expect((await placed(held)).updated_at.getTime()).toBeGreaterThan(Date.now() - 60_000);
+		expect(await placed(archived)).toMatchObject({ project_id: null });
+		expect((await placed(archived)).archived_at).not.toBeNull();
 	});
 
 	it("loads old project chats beyond pagination, preserves archive membership and returns chats safely on deletion", async () => {

@@ -28,6 +28,7 @@ import {
 } from "~/components/chat/items";
 import { sentImages } from "~/components/chat/reply-blocks";
 import { MembersWorking, Speaker } from "~/components/chat/room";
+import { ShellCall } from "~/components/chat/shell-call";
 import {
   ContinuedFrom,
   StartedFrom,
@@ -35,6 +36,7 @@ import {
   TaskCard,
   TaskJump,
 } from "~/components/chat/tasks";
+import { useTerminal } from "~/components/chat/terminal-dialog";
 import { mentionsUser, useUserNames } from "~/components/chat/user-names";
 import { CHATGPT_USAGE_URL } from "~/components/chatgpt-logo";
 import { type TranslationKey, useI18n } from "~/components/i18n";
@@ -278,6 +280,7 @@ export const Thread = memo(function Thread({
   footer?: ReactNode;
 }) {
   const { t } = useI18n();
+  const terminal = useTerminal(sessionId, view.running, !visit);
 
   // A run whose model request failed for good waits where it stopped, for a
   // person to ask again; its error shows like a failed run's.
@@ -375,11 +378,11 @@ export const Thread = memo(function Thread({
 
   /* A tool call renders with its result (call ids are unique per session). */
   const outputs = useMemo(() => {
-    const map = new Map<string, FunctionCallOutputItem>();
+    const map = new Map<string, FunctionCallOutputItem & { at: number }>();
     for (const entry of entries) {
       if (entry.kind === "item" && entry.item.type === "function_call_output") {
         const output = entry.item as FunctionCallOutputItem;
-        map.set(output.call_id, output);
+        map.set(output.call_id, { ...output, at: entry.at });
       }
     }
     return map;
@@ -480,6 +483,7 @@ export const Thread = memo(function Thread({
     () =>
       layoutThread(entries, {
         shown: (call) =>
+          call.name === "shell" ||
           history.delegations.has(call.call_id) ||
           (ARTIFACT_TOOLS.has(call.name) &&
             artifactReference(outputs.get(call.call_id)?.output) !== null) ||
@@ -756,6 +760,20 @@ export const Thread = memo(function Thread({
           }
           if (item.type === "function_call") {
             const call = item as FunctionCallItem;
+            if (call.name === "shell") {
+              return (
+                <ShellCall
+                  key={entry.key}
+                  call={call}
+                  at={entry.at}
+                  result={outputs.get(call.call_id)}
+                  approval={approvalsByCall.get(call.call_id)?.status}
+                  command={terminal.commands.find(
+                    (command) => command.callId === call.call_id,
+                  )}
+                />
+              );
+            }
             const delegated = history.delegations.get(call.call_id);
             if (delegated) {
               return (

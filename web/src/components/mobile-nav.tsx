@@ -14,13 +14,13 @@ import { useI18n } from "~/components/i18n";
 import {
   Bell,
   Blocks,
+  ChatNew,
   Compass,
   Contact,
   MessagesSquare,
   Monitor,
   MoreHorizontal,
   Settings,
-  SquarePen,
   Terminal,
   Users,
 } from "~/components/icons";
@@ -90,7 +90,7 @@ export function MobileNav({
         className="size-11 justify-self-center"
         aria-label={t("newChat")}
       >
-        <SquarePen className="size-5" />
+        <ChatNew className="size-5" />
       </Button>
       <button
         type="button"

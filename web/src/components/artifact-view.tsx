@@ -218,6 +218,8 @@ export function ArtifactView({
       <ComputerAppView
         appId={artifact.computerApp.appId}
         document={artifact.computerApp.documentPath}
+        tabs={tabs}
+        {...(onClose && { onClose })}
       />
     );
   if (artifact.kind === "markdown")

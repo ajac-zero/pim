@@ -1,15 +1,43 @@
 import { FILES_ROOT } from "~/lib/pim-api";
 
-/** What a chat's search names of its canvas: the open tabs, each a file's path or an app's id. */
+/** What a chat's search names of its canvas: the open tabs, each a file's path, an app's id or a static computer app's address. */
 export type CanvasSearch = {
   artifact?: string;
   v?: number;
   file?: string;
+  app?: string;
   tabs?: string[];
 };
 
 export const isFilePath = (value: unknown): value is string =>
   typeof value === "string" && value.startsWith(`${FILES_ROOT}/`);
+
+const COMPUTER_APP_TAB = "/computer-apps/";
+
+/** The tab of a static computer app, with the document it opens when it has one: the address its link has (`pim app open`), so one tab is one app on one document. */
+export function computerAppTab(appId: string, document?: string): string {
+  return `${COMPUTER_APP_TAB}${encodeURIComponent(appId)}${document ? `?document=${encodeURIComponent(document)}` : ""}`;
+}
+
+/** The app and document a tab names, or null when it is not the tab of a computer app. */
+export function parseComputerAppTab(
+  tab: unknown,
+): { appId: string; document?: string } | null {
+  if (typeof tab !== "string" || !tab.startsWith(COMPUTER_APP_TAB)) return null;
+  const match = /^\/computer-apps\/([^/?#]+)(?:\?(.*))?$/.exec(tab);
+  if (!match?.[1]) return null;
+  const params = new URLSearchParams(match[2]);
+  const document = params.get("document");
+  try {
+    const appId = decodeURIComponent(match[1]);
+    return { appId, ...(document && { document }) };
+  } catch {
+    return null;
+  }
+}
+
+export const isComputerAppTab = (tab: unknown): tab is string =>
+  parseComputerAppTab(tab) !== null;
 
 /** The canvas showing `tab`, with the tabs already open and `tab` among them. */
 export function openCanvasTab(
@@ -22,7 +50,9 @@ export function openCanvasTab(
   const rest = tabs.length > 1 ? { tabs } : {};
   return isFilePath(tab)
     ? { file: tab, ...rest }
-    : { artifact: tab, ...(v && { v }), ...rest };
+    : isComputerAppTab(tab)
+      ? { app: tab, ...rest }
+      : { artifact: tab, ...(v && { v }), ...rest };
 }
 
 /** The canvas after closing `tab`: its neighbor is shown, and the last tab closes the canvas. */

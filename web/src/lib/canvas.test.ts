@@ -1,0 +1,51 @@
+import { describe, expect, it } from "vitest";
+import {
+  closeCanvasTab,
+  computerAppTab,
+  openCanvasTab,
+  parseComputerAppTab,
+} from "~/lib/canvas";
+
+describe("a static computer app in the canvas", () => {
+  it("names a tab by the app's address, with its document when it has one, and reads it back", () => {
+    const tab = computerAppTab("a1", "/workspace/my docs/a&b.md");
+    expect(tab).toBe(
+      "/computer-apps/a1?document=%2Fworkspace%2Fmy%20docs%2Fa%26b.md",
+    );
+    expect(parseComputerAppTab(tab)).toEqual({
+      appId: "a1",
+      document: "/workspace/my docs/a&b.md",
+    });
+    expect(parseComputerAppTab(computerAppTab("a1"))).toEqual({ appId: "a1" });
+  });
+
+  it("takes no other tab for an app's", () => {
+    for (const other of [
+      "/workspace/a.md",
+      "9f1c2d3e-0000-4000-8000-000000000000",
+      "/computer-apps/",
+      "/computer-apps/a/b",
+      "/computer-apps/%E0%A4%A",
+      undefined,
+    ]) {
+      expect(parseComputerAppTab(other), String(other)).toBeNull();
+    }
+  });
+
+  it("opens beside the files and apps already open, and closes to a neighbor", () => {
+    const tab = computerAppTab("a1", "/workspace/a.md");
+    expect(openCanvasTab({}, tab)).toEqual({ app: tab });
+    const search = openCanvasTab({ tabs: ["/workspace/b.ts"] }, tab);
+    expect(search).toEqual({ app: tab, tabs: ["/workspace/b.ts", tab] });
+    // The same tab twice is one tab.
+    expect(openCanvasTab(search, tab)).toEqual(search);
+    expect(openCanvasTab(search, "/workspace/b.ts")).toEqual({
+      file: "/workspace/b.ts",
+      tabs: ["/workspace/b.ts", tab],
+    });
+    expect(closeCanvasTab(["/workspace/b.ts", tab], tab)).toEqual({
+      file: "/workspace/b.ts",
+    });
+    expect(closeCanvasTab([tab], tab)).toEqual({});
+  });
+});

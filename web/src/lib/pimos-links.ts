@@ -1,3 +1,4 @@
+import { computerAppTab } from "~/lib/canvas";
 import { FILES_ROOT } from "~/lib/pim-api";
 
 /**
@@ -9,6 +10,7 @@ import { FILES_ROOT } from "~/lib/pim-api";
 export type PimOsTarget =
   | { kind: "file"; path: string }
   | { kind: "app"; url: string }
+  | { kind: "computer-app"; appId: string; document?: string }
   | { kind: "terminal"; session: string; pane?: string }
   | { kind: "desktop"; workspace?: string };
 
@@ -50,6 +52,23 @@ export function parsePimOsOpen(data: unknown): PimOsOpen | null {
         ? { ...to, target: { kind: "app", url } }
         : null;
     }
+    case "computer-app": {
+      const appId = text(t.appId);
+      const document = text(t.document);
+      return appId &&
+        (!document ||
+          (document.startsWith(`${FILES_ROOT}/`) &&
+            !document.split("/").includes("..")))
+        ? {
+            ...to,
+            target: {
+              kind: "computer-app",
+              appId,
+              ...(document && { document }),
+            },
+          }
+        : null;
+    }
     case "terminal": {
       const session = text(t.session);
       const pane = text(t.pane);
@@ -72,9 +91,9 @@ export function parsePimOsOpen(data: unknown): PimOsOpen | null {
   }
 }
 
-/** What the app does about an instruction: opens a file in the canvas of a chat, an app in a browser tab, or a dialog of the computer. */
+/** What the app does about an instruction: opens a file or a computer app in the canvas of a chat (as the tab `openCanvasTab` takes), an app in a browser tab, or a dialog of the computer. */
 export type PimOsAction =
-  | { kind: "file"; path: string; chatId?: string }
+  | { kind: "canvas"; tab: string; chatId?: string }
   | { kind: "browser"; url: string }
   | { kind: "dialog"; search: Record<string, string | number> };
 
@@ -83,8 +102,14 @@ export function pimOsAction(open: PimOsOpen): PimOsAction {
   switch (target.kind) {
     case "file":
       return {
-        kind: "file",
-        path: target.path,
+        kind: "canvas",
+        tab: target.path,
+        ...(open.chatId && { chatId: open.chatId }),
+      };
+    case "computer-app":
+      return {
+        kind: "canvas",
+        tab: computerAppTab(target.appId, target.document),
         ...(open.chatId && { chatId: open.chatId }),
       };
     case "app":

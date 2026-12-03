@@ -157,6 +157,17 @@ export const browserQuery = (sessionId: string) =>
     queryFn: () => pim.browser(sessionId),
   });
 
+/** The static computer apps registered with `pim app open`. */
+export const computerAppsQuery = () =>
+  queryOptions({
+    queryKey: ["computer-apps"],
+    queryFn: async () => {
+      const response = await fetch("/api/computer-apps");
+      if (!response.ok) throw new Error("Computer apps unavailable");
+      return response.json() as Promise<{ id: string; title: string }[]>;
+    },
+  });
+
 export const artifactQuery = (id: string) =>
   queryOptions({
     queryKey: ["artifacts", id],

@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ComputerAppView } from "~/components/computer-app";
 
@@ -83,4 +90,53 @@ it("isolates the frame and admits file calls only from that frame's opaque origi
     args: data.args,
     identity: "code",
   });
+});
+
+it("keeps its file-access grant working in the canvas, with the canvas's tabs and a way to close", async () => {
+  const app = {
+    id: "id",
+    title: "Static editor",
+    entry: "index.html",
+    assetBase: "/assets/",
+    identity: "code",
+    documentRoot: "/workspace/docs",
+    requested: ["files:read"],
+    grants: [] as string[],
+  };
+  const calls = vi.fn().mockImplementation(async (path: string) => {
+    if (path.endsWith("/grants")) app.grants = ["files:read"];
+    return new Response(JSON.stringify(app));
+  });
+  vi.stubGlobal("fetch", calls);
+  const onClose = vi.fn();
+  render(
+    <ComputerAppView
+      appId="id"
+      onClose={onClose}
+      tabs={<div role="tablist">tabs</div>}
+    />,
+  );
+  await screen.findByTitle("Static editor");
+  expect(screen.getByRole("tablist")).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Allow files:read in /workspace/docs",
+    }),
+  );
+  await waitFor(() =>
+    expect(calls).toHaveBeenCalledWith(
+      "/api/computer-apps/id/grants",
+      expect.objectContaining({ method: "POST" }),
+    ),
+  );
+  expect(
+    JSON.parse(
+      calls.mock.calls.find(([path]) => path.endsWith("/grants"))?.[1].body,
+    ),
+  ).toEqual({
+    capabilities: ["files:read"],
+    reviewed: { identity: "code", documentRoot: "/workspace/docs" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  expect(onClose).toHaveBeenCalledTimes(1);
 });

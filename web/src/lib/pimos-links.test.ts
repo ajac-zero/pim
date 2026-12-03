@@ -27,6 +27,26 @@ describe("what PimOS asks the app to open", () => {
     ).toEqual({ target: { kind: "app", url: "http://127.0.0.1:3000/x?y=1" } });
     expect(
       parsePimOsOpen({
+        chatId: "c1",
+        target: {
+          kind: "computer-app",
+          appId: "a1",
+          document: "/workspace/docs/a.md",
+        },
+      }),
+    ).toEqual({
+      chatId: "c1",
+      target: {
+        kind: "computer-app",
+        appId: "a1",
+        document: "/workspace/docs/a.md",
+      },
+    });
+    expect(
+      parsePimOsOpen({ target: { kind: "computer-app", appId: "a1" } }),
+    ).toEqual({ target: { kind: "computer-app", appId: "a1" } });
+    expect(
+      parsePimOsOpen({
         target: { kind: "terminal", session: "build-2", pane: "%3" },
       }),
     ).toEqual({ target: { kind: "terminal", session: "build-2", pane: "%3" } });
@@ -48,6 +68,15 @@ describe("what PimOS asks the app to open", () => {
       { target: { kind: "file", path: "/etc/passwd" } },
       { target: { kind: "file", path: "/workspace/../etc/passwd" } },
       { target: { kind: "file", path: "/workspace" } },
+      { target: { kind: "computer-app" } },
+      { target: { kind: "computer-app", appId: "a1", document: "/etc/hosts" } },
+      {
+        target: {
+          kind: "computer-app",
+          appId: "a1",
+          document: "/workspace/../etc/hosts",
+        },
+      },
       { target: { kind: "app", url: "javascript:alert(1)" } },
       { target: { kind: "app", url: "ftp://example.com" } },
       { target: { kind: "app", url: "http://" } },
@@ -66,10 +95,24 @@ describe("what PimOS asks the app to open", () => {
         chatId: "c",
         target: { kind: "file", path: "/workspace/a.ts" },
       }),
-    ).toEqual({ kind: "file", path: "/workspace/a.ts", chatId: "c" });
+    ).toEqual({ kind: "canvas", tab: "/workspace/a.ts", chatId: "c" });
     expect(
       pimOsAction({ target: { kind: "file", path: "/workspace/a.ts" } }),
-    ).toEqual({ kind: "file", path: "/workspace/a.ts" });
+    ).toEqual({ kind: "canvas", tab: "/workspace/a.ts" });
+    expect(
+      pimOsAction({
+        chatId: "c",
+        target: {
+          kind: "computer-app",
+          appId: "a1",
+          document: "/workspace/my docs/a.md",
+        },
+      }),
+    ).toEqual({
+      kind: "canvas",
+      tab: "/computer-apps/a1?document=%2Fworkspace%2Fmy%20docs%2Fa.md",
+      chatId: "c",
+    });
     expect(
       pimOsAction({ target: { kind: "app", url: "http://127.0.0.1:3000/" } }),
     ).toEqual({ kind: "browser", url: "http://127.0.0.1:3000/" });

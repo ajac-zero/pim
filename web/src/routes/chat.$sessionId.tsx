@@ -30,6 +30,7 @@ import { QueuedMessages } from "~/components/chat/queued-messages";
 import { ChatTabs, ChatTitle, useChatDrop } from "~/components/chat/tabs";
 import { TaskView } from "~/components/chat/tasks";
 import { Thread } from "~/components/chat/thread";
+import { ComputerAppView } from "~/components/computer-app";
 import { ComputerDisplayChip } from "~/components/computer-display-chip";
 import { FileView } from "~/components/file-view";
 import { useI18n } from "~/components/i18n";
@@ -40,8 +41,10 @@ import { useElementHeight } from "~/hooks/use-element-size";
 import {
   type CanvasSearch,
   closeCanvasTab,
+  isComputerAppTab,
   isFilePath,
   openCanvasTab,
+  parseComputerAppTab,
 } from "~/lib/canvas";
 import { canvasSessions, requestReveal } from "~/lib/canvas-live";
 import { pim, type UserContent } from "~/lib/pim-api";
@@ -54,7 +57,7 @@ import { cn } from "~/lib/utils";
 /** The canvas's width, as a percentage of the page beside the sidebar, which the person can drag. */
 const CANVAS_WIDTH = { default: 56, min: 30, max: 75 };
 
-/** What the canvas beside the chat shows: an app version, a file, or one of the chat's tasks. */
+/** What the canvas beside the chat shows: an app version, a file, a static computer app, or one of the chat's tasks. */
 type ChatSearch = CanvasSearch & { task?: string };
 
 /** The strip, in pixels, an overlay scrollbar draws in at the thread's edge. */
@@ -112,12 +115,16 @@ export const Route = createFileRoute("/chat/$sessionId")({
       typeof search.artifact === "string" && search.artifact
         ? search.artifact
         : undefined;
+    const app = parseComputerAppTab(search.app)
+      ? (search.app as string)
+      : undefined;
     // The canvas shows an app before a file, as it always has.
     const shown =
-      artifact ?? (isFilePath(search.file) ? search.file : undefined);
+      artifact ?? app ?? (isFilePath(search.file) ? search.file : undefined);
     return {
       ...(artifact && { artifact }),
       ...(Number.isSafeInteger(v) && v > 0 && { v }),
+      ...(app && { app }),
       ...(isFilePath(search.file) && { file: search.file }),
       ...(shown && {
         tabs: [
@@ -165,7 +172,7 @@ function SessionNotFound() {
 function ChatPage() {
   const { t, locale } = useI18n();
   const { sessionId } = Route.useParams();
-  const { artifact, v, file, tabs = [], task } = Route.useSearch();
+  const { artifact, v, file, app, tabs = [], task } = Route.useSearch();
   const navigate = useNavigate();
   const page = useRef<HTMLElement>(null);
   const [canvasWidth, setCanvasWidth] = useStoredSize(
@@ -176,7 +183,7 @@ function ChatPage() {
   // Leaving the chat remembers what its canvas showed. The ref is set in an
   // effect so that, on a switch, it still holds the chat being left.
   useEffect(() => {
-    canvas.current = { artifact, v, file, tabs, task };
+    canvas.current = { artifact, v, file, app, tabs, task };
   });
   useEffect(
     () => () => {
@@ -198,7 +205,7 @@ function ChatPage() {
       replace: true,
     });
   // Files and apps open together share one strip of tabs, in place of a lone title.
-  const shown = artifact ?? file;
+  const shown = artifact ?? app ?? file;
   const strip =
     shown && tabs.length > 1 ? (
       <CanvasTabs
@@ -230,6 +237,7 @@ function ChatPage() {
       pimClient.listenCanvas((request) => {
         const {
           artifact: shownApp,
+          app: shownComputerApp,
           file: shownFile,
           tabs: open = [],
         } = canvas.current;
@@ -243,7 +251,8 @@ function ChatPage() {
           if (request.line) requestReveal(request.path, request.line);
           return;
         }
-        const active = shownApp ? null : (shownFile ?? null);
+        const active =
+          shownApp || shownComputerApp ? null : (shownFile ?? null);
         const selected =
           request.what === "selection" && active
             ? canvasSessions.get(active)?.selection()
@@ -554,7 +563,7 @@ function ChatPage() {
           )}
         </div>
       </div>
-      {(artifact || file || task) && (
+      {(shown || task) && (
         // The canvas: beside the chat, as wide as the person last made it, or over it on phones.
         <aside
           style={{ "--canvas-width": `${canvasWidth}%` } as CSSProperties}
@@ -583,7 +592,7 @@ function ChatPage() {
               key={path}
               className={cn(
                 "flex min-h-0 flex-1 flex-col",
-                (artifact || path !== file) && "hidden",
+                path !== shown && "hidden",
               )}
             >
               <FileView
@@ -593,8 +602,30 @@ function ChatPage() {
               />
             </div>
           ))}
+          {tabs.filter(isComputerAppTab).map((tab) => {
+            const { appId, document } = parseComputerAppTab(tab) as {
+              appId: string;
+              document?: string;
+            };
+            return (
+              <div
+                key={tab}
+                className={cn(
+                  "flex min-h-0 flex-1 flex-col",
+                  tab !== shown && "hidden",
+                )}
+              >
+                <ComputerAppView
+                  appId={appId}
+                  {...(document && { document })}
+                  tabs={strip}
+                  onClose={() => showCanvas(closeCanvasTab(tabs, tab))}
+                />
+              </div>
+            );
+          })}
           {tabs
-            .filter((tab) => !isFilePath(tab))
+            .filter((tab) => !isFilePath(tab) && !isComputerAppTab(tab))
             .map((id) => (
               <div
                 key={id}
@@ -619,7 +650,7 @@ function ChatPage() {
                 />
               </div>
             ))}
-          {!artifact && !file && task && (
+          {!shown && task && (
             <TaskView
               key={task}
               sessionId={sessionId}

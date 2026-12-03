@@ -7,7 +7,7 @@ import {
   FileSpreadsheet,
   FileText,
   FileVideo,
-  type LucideIcon,
+  type PimIcon,
   Presentation,
 } from "~/components/icons";
 import { cn } from "~/lib/utils";
@@ -16,7 +16,7 @@ import { cn } from "~/lib/utils";
 const FILE_KINDS: {
   extensions: readonly string[];
   type?: string;
-  icon: LucideIcon;
+  icon: PimIcon;
   color: string;
 }[] = [
   {

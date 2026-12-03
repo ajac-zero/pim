@@ -1,8 +1,8 @@
 "use client";
 
-import { ArrowDownRight } from "lucide-react";
 import type { ComponentProps, MouseEvent } from "react";
 import { useCallback } from "react";
+import { ArrowDownRight } from "~/components/icons";
 import { cn } from "~/lib/utils";
 
 export type SuggestionsProps = ComponentProps<"div">;

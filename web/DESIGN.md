@@ -39,10 +39,10 @@ Semantic colors, used only for their meaning:
 
 ### Themes
 
-A theme chooses colors and may choose bundled fonts and an icon set. Every theme has a light and a dark mode. People pick both in Settings, under General → Appearance, where each theme previews its colors, typography and icons in the current mode.
+A theme chooses colors and may choose bundled fonts. Every theme has a light and a dark mode. People pick both in Settings, under General → Appearance, where each theme previews its colors, typography and Slab icons in the current mode.
 
 - **Tokyo Night** (the default): "Night" navy for dark mode and the "Day" palette for light mode, with text darkened for contrast. Its blue is the primary.
-- **Pixel:** Tokyo Night's palettes with Pixeloid Sans (regular and bold) for interface text, Pixeloid Mono for code, and pixel-outline icons. Other themes keep Allo, system monospace fonts and Lucide icons unless they explicitly choose another bundled style.
+- **Pixel:** Tokyo Night's palettes with Pixeloid Sans (regular and bold) for interface text and Pixeloid Mono for code. Other themes keep Allo and system monospace fonts. All themes share Pim's Slab icons.
 - **Gronk:** neutral grays, with a near-black primary in light mode that inverts to near-white in dark mode. User bubbles stay near the canvas in both modes.
 - **Classics:** Catppuccin (Latte / Mocha), Solarized, Gruvbox (medium), Rosé Pine (Dawn / Main), One (Light / Dark), Everforest (medium), Nord (a light mode built from its Snow Storm palette), Dracula (Alucard / Dracula), and Ayu (Light / Mirage). Each uses the official palette, adjusted only in lightness where a pair missed contrast; each theme's header comment lists its deviations.
 - **Gronk:** neutral grays, with a near-black primary in light mode that inverts to near-white in dark mode. User bubbles stay near the canvas in both modes.
@@ -169,7 +169,7 @@ Keep these screens plain: Pim's mark, a title, one muted sentence, the fields, a
 
 ## Icons
 
-Import utility icons from `src/components/icons.tsx`, not directly from an icon library, so the theme selects their drawings. The default is Lucide; Pixel uses grid-aligned outlines. Use icons at 16–20px, in muted or foreground color. Icons support labels. Avoid filled or colored icons except brand logos for connectors.
+Import utility icons from `src/components/icons/`, not directly from an icon library. All themes use Pim's Slab icons: rounded 1.65-unit outlines with a straight-down depth that disappears when a button is pressed. Use icons at 16–20px, in muted or foreground color. Icons support labels and default to being decorative next to text. Brand logos keep their own drawings. See [`ICONS.md`](../ICONS.md) for the source geometry, generation pipeline and visual verification rules.
 
 ## Motion
 

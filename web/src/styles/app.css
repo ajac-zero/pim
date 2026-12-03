@@ -125,15 +125,26 @@
   font-family: var(--theme-font-ui);
 }
 
-/* Both drawings share one SVG box; CSS selects the set before first paint. */
-.themed-icon > :not(.pixel-glyph) {
-  display: var(--theme-icon-lucide);
+/* Swap silhouettes atomically: a crossfade would briefly double their edges. */
+.pim-icon {
+  --pim-icon-rest: inline;
+  --pim-icon-press: none;
+  --pim-icon-shift: 0px;
 }
 
-.themed-icon > .pixel-glyph {
-  display: var(--theme-icon-pixel);
-  width: 24px;
-  height: 24px;
+.pim-icon > .pim-icon-rest {
+  display: var(--pim-icon-rest);
+}
+
+.pim-icon > .pim-icon-line {
+  transform: translateY(var(--pim-icon-shift));
+}
+
+.pim-icon[data-pressed="true"],
+:where(button, [role="button"]):is(:active, [aria-pressed="true"]):not(:disabled, [aria-disabled="true"]) .pim-icon:not([data-pressed="false"]) {
+  --pim-icon-rest: none;
+  --pim-icon-press: inline;
+  --pim-icon-shift: 1.65px;
 }
 
 @layer base {

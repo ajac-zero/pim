@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
+  ChatNew,
   ChevronDown,
   Folder,
   FolderInput,
@@ -11,7 +12,6 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
-  SquarePen,
   Trash2,
 } from "~/components/icons";
 import { Button } from "~/components/ui/button";
@@ -298,7 +298,7 @@ function FolderGroup({
                 onNavigate?.();
               }}
             >
-              <SquarePen className="size-4" />
+              <ChatNew className="size-4" />
               New chat in folder
             </DropdownMenuItem>
             <DropdownMenuItem onClick={() => setAdding(true)}>

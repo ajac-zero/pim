@@ -22,6 +22,7 @@ import {
   Archive,
   Bell,
   Blocks,
+  ChatNew,
   Check,
   ChevronDown,
   Clock,
@@ -39,7 +40,6 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
-  SquarePen,
   Terminal,
   Trash2,
   X,
@@ -480,7 +480,7 @@ export function ChatsPanel({
             onClick={newChat}
             className="size-7"
           >
-            <SquarePen className="size-4" />
+            <ChatNew className="size-4" />
           </SidebarButton>
         </div>
       </div>

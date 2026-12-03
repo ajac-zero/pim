@@ -1,6 +1,9 @@
 // Contract test for the Amp internal-API client against recorded fixtures
 // (packages/coding/test/support/amp-internal, shapes verified live, tokens redacted).
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer, type WebSocket } from "ws";
 import { AmpCancelError, AmpHttpOrbClient, AMP_CLI_VERSION_LABEL, AMP_MAX_MESSAGE_CHARS, AMP_MAX_TOOL_OUTPUT_CHARS, AMP_MAX_TOOL_VALUE_CHARS, AMP_RIVET_PUBLIC_KEY, type AmpSocket, type AmpHttpOptions, type AmpHttpStore } from "../src/orb/amp-http";
 import { runOrbClientConformanceSuite } from "../src/orb/conformance";
 import { OrbAuthError, OrbLostError, OrbUnreachableError, OrbUnsupportedError } from "../src/orb/types";
@@ -233,6 +236,34 @@ describe("AmpHttpOrbClient contract", () => {
 		now = 120_000;
 		expect(await state("error")).toBe("error");
 		expect(await state("idle")).toBe("idle");
+	});
+
+	it.each(["streaming", "tool_use", "running_tools"])("treats %s as an active turn: a later idle ends it at once, with no unknown-state warning", async (value) => {
+		const { client, fetcher } = fixture({ now: () => 0 });
+		const warn = logs();
+		await client.start(start);
+		const tail = (state: string) => fetcher.mockImplementation(async () => json({ ok: true, result: { thread: { data: { meta: { lastKnownAgentState: { state } } } }, messages: [] } }));
+		tail(value);
+		expect((await client.state("T-abc-1")).state).toBe("working");
+		// With no clock movement, only a seen working state lets this idle count (otherwise it waits out the 60s grace period).
+		tail("idle");
+		expect((await client.state("T-abc-1")).state).toBe("idle");
+		await expect(client.readThread("T-abc-1")).resolves.toMatchObject({ state: "idle" });
+		tail(value);
+		await expect(client.readThread("T-abc-1")).resolves.toMatchObject({ state: "working" });
+		expect(warn.mock.calls.join("\n")).not.toContain("amp_http_unknown_state");
+	});
+
+	it("still warns about a state it does not know, and treats it as working", async () => {
+		const { client, fetcher } = fixture({ now: () => 0 });
+		const warn = logs();
+		await client.start(start);
+		fetcher.mockImplementation(async () => json({ ok: true, result: { thread: { data: { meta: { lastKnownAgentState: { state: "thinking_hard" } } } }, messages: [] } }));
+		expect((await client.state("T-abc-1")).state).toBe("working");
+		expect(warn.mock.calls.join("\n")).toContain("amp_http_unknown_state");
+		// An unknown state is not a sighting of work: idle still waits for the grace period.
+		fetcher.mockImplementation(async () => reply("tail-idle"));
+		expect((await client.state("T-abc-1")).state).toBe("working");
 	});
 
 	it("maps tool_use and tool_result blocks to tool calls and outputs", async () => {
@@ -688,5 +719,120 @@ describe("AmpHttpOrbClient cancel (recorded frames, injected WebSocket)", () => 
 		const { client, fetcher } = setup(ok, { token: null });
 		await expect(client.cancel("T-abc-1")).rejects.toBeInstanceOf(OrbAuthError);
 		expect(fetcher).not.toHaveBeenCalled();
+	});
+});
+
+describe("AmpHttpOrbClient cancel (real WebSocket on Node)", () => {
+	const WS_TOKEN = `eyJhbGciOiJIUzI1NiJ9.${"A".repeat(300)}.sig`;
+	const servers: Server[] = [];
+	afterEach(() => { vi.restoreAllMocks(); for (const server of servers.splice(0)) server.closeAllConnections(); });
+
+	type Seen = { url: string; protocols: string[]; frames: any[]; closed: [number, string][] };
+	/** A local gateway: an HTTP server that either refuses the upgrade or accepts it and runs `onFrame` for each JSON-RPC frame. */
+	async function gateway(o: { onFrame?: (socket: WebSocket, frame: any) => void; onOpen?: (socket: WebSocket) => void; refuse?: number } = {}) {
+		const seen: Seen = { url: "", protocols: [], frames: [], closed: [] };
+		const wss = new WebSocketServer({ noServer: true, handleProtocols: (protocols) => protocols.has("rivet") ? "rivet" : false });
+		const server = createServer((_request, response) => { response.statusCode = 404; response.end(); });
+		server.on("upgrade", (request: IncomingMessage, socket, head) => {
+			seen.url = request.url ?? "";
+			seen.protocols = String(request.headers["sec-websocket-protocol"] ?? "").split(/,\s*/);
+			if (o.refuse) { socket.end(`HTTP/1.1 ${o.refuse} Refused\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`); return; }
+			wss.handleUpgrade(request, socket, head, (ws) => {
+				ws.on("message", (data) => { const frame = JSON.parse(String(data)); seen.frames.push(frame); o.onFrame?.(ws, frame); });
+				ws.on("close", (code, reason) => seen.closed.push([code, reason.toString()]));
+				o.onOpen?.(ws);
+			});
+		});
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		return { seen, baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, server };
+	}
+	// Only the gateway is local: thread-actors is served by the injected fetch, and `connect` is the default (the real WebSocket).
+	const client = (baseUrl: string, timeout = 2000) => new AmpHttpOrbClient({
+		store: new MemoryStore(), baseUrl, cancelTimeoutMs: timeout, token: async () => TOKEN,
+		fetch: vi.fn<typeof fetch>(async () => Response.json({ wsToken: WS_TOKEN })),
+	});
+	const noSecrets = (error: unknown, warn: ReturnType<typeof vi.spyOn>) => {
+		const all = [String((error as Error).message), JSON.stringify(warn.mock.calls)].join("\n");
+		for (const secret of [TOKEN, WS_TOKEN, "rivet_conn_params.%7B", "eyJ"]) expect(all).not.toContain(secret);
+	};
+	const ok = (socket: WebSocket, frame: any) => socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { ok: true } }));
+
+	it("connects with the rvt query and subprotocols, sends client_cancel, and closes 1000", async () => {
+		const { seen, baseUrl } = await gateway({ onOpen: (socket) => socket.send("pong"), onFrame: ok });
+		await client(baseUrl).cancel("T-abc/1");
+		expect(seen.url).toBe(`/actors/gateway/threadActor/websocket/?rvt-namespace=default&rvt-method=get&rvt-key=T-abc%2F1&rvt-token=${AMP_RIVET_PUBLIC_KEY}&rvt-skip-ready-wait=true`);
+		expect(seen.protocols.slice(0, 3)).toEqual(["rivet", "rivet_encoding.bare", "rivet_skip_ready_wait"]);
+		expect(seen.protocols).toHaveLength(4);
+		expect(seen.protocols[3]!.startsWith("rivet_conn_params.")).toBe(true);
+		expect(JSON.parse(decodeURIComponent(seen.protocols[3]!.slice("rivet_conn_params.".length)))).toEqual({ wsToken: WS_TOKEN, clientApplication: { type: "cli", name: "CLI", version: AMP_CLI_VERSION_LABEL }, interactiveClient: true, transport: "json-rpc" });
+		expect(seen.frames).toEqual([{ jsonrpc: "2.0", id: expect.stringMatching(/^pim-cancel-.+/), method: "client_cancel", params: {} }]);
+		await vi.waitFor(() => expect(seen.closed).toEqual([[1000, "done"]]));
+	});
+
+	it("fails with the redacted JSON-RPC error", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { baseUrl } = await gateway({ onFrame: (socket, frame) => socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, error: { code: -1, message: `nope ${WS_TOKEN} ${TOKEN}` } })) });
+		const error = await client(baseUrl).cancel("T-abc-1").catch((e) => e);
+		expect(error).toBeInstanceOf(AmpCancelError);
+		expect(error.message).toContain("nope [redacted]");
+		noSecrets(error, warn);
+	});
+
+	it("maps a 1008 auth.invalid_token close to the rotated-key error", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { baseUrl } = await gateway({ onOpen: (socket) => socket.close(1008, "auth.invalid_token#abc123") });
+		const error = await client(baseUrl).cancel("T-abc-1").catch((e) => e);
+		expect(error).toBeInstanceOf(AmpCancelError);
+		expect(error.message).toBe("Amp rejected the rivet key (it may have rotated; see AMP_RIVET_PUBLIC_KEY)");
+		noSecrets(error, warn);
+	});
+
+	it("reports another close as unreachable", async () => {
+		const { baseUrl } = await gateway({ onFrame: (socket) => socket.close(1011, "boom") });
+		const error = await client(baseUrl).cancel("T-abc-1").catch((e) => e);
+		expect(error).toBeInstanceOf(OrbUnreachableError);
+		expect(error.message).toContain("1011: boom");
+	});
+
+	it("times out when the gateway never answers, and closes the socket", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { baseUrl, seen } = await gateway({ onFrame: (socket) => socket.send("pong") });
+		const error = await client(baseUrl, 50).cancel("T-abc-1").catch((e) => e);
+		expect(error).toBeInstanceOf(OrbUnreachableError);
+		expect(error.message).toContain("did not answer");
+		noSecrets(error, warn);
+		await vi.waitFor(() => expect(seen.closed).toEqual([[1000, "done"]]));
+	});
+
+	it.each([[401, OrbAuthError], [403, OrbAuthError], [502, AmpCancelError]])("classifies an upgrade refused with HTTP %s", async (status, type) => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { baseUrl, seen } = await gateway({ refuse: status });
+		const error = await client(baseUrl).cancel("T-abc-1").catch((e) => e);
+		expect(error).toBeInstanceOf(type);
+		expect(error.message).toContain(String(status));
+		expect(seen.frames).toEqual([]);
+		noSecrets(error, warn);
+	});
+
+	it("reports a refused connection as unreachable without leaking secrets", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { baseUrl, server } = await gateway();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		const error = await client(baseUrl).cancel("T-abc-1").catch((e) => e);
+		expect(error).toBeInstanceOf(OrbUnreachableError);
+		expect(error.message).toContain("Amp cancel failed (upgrade)");
+		noSecrets(error, warn);
+	});
+
+	it("gives up on a gateway that accepts the TCP connection but never completes the upgrade", async () => {
+		const stuck = createServer();
+		stuck.on("upgrade", () => {});
+		servers.push(stuck);
+		await new Promise<void>((resolve) => stuck.listen(0, "127.0.0.1", resolve));
+		const started = Date.now();
+		const error = await client(`http://127.0.0.1:${(stuck.address() as AddressInfo).port}`, 100).cancel("T-abc-1").catch((e) => e);
+		expect(error).toBeInstanceOf(OrbUnreachableError);
+		expect(Date.now() - started).toBeLessThan(1500);
 	});
 });

@@ -26,7 +26,7 @@ export type Outcome = { status: "done" | "failed" | "aborted"; replies: string[]
 /**
  * What the turn that began with a message accepted at `since` (ms) came to, from the chat's projected transcript, or null while it goes on: the turn ended when nothing
  * is still streaming and the newest message is an agent's answer that called no tool. `replies` is that final answer's text, as plain Markdown: the progress notes the agent wrote between
- * tool calls are never part of it, and an answer that is `NO_REPLY` gives none. In a chat from before agents answered in plain text it is the successful `send_to_user` calls of the turn, in order,
+ * tool calls are never part of it, and an answer with no text gives none. In a chat from before agents answered in plain text it is the successful `send_to_user` calls of the turn, in order,
  * and what went to the person's inbox is not a reply here.
  */
 export function outcomeOf(messages: readonly TranscriptMessage[], since: number): Outcome | null {

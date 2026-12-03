@@ -149,7 +149,7 @@ export class McpOAuth {
 	}
 
 	/**
-	 * What the agent has said to the person in a chat so far, by message id: each turn's final text (a plain-text answer that makes no tool call, and is not `NO_REPLY`), and, in a chat from
+	 * What the agent has said to the person in a chat so far, by message id: each turn's final text (a plain-text answer that makes no tool call), and, in a chat from
 	 * before agents answered that way, what its `send_to_user` calls sent, by call id.
 	 */
 	async #read(ownerId: string, chat: string): Promise<{ sent: Map<string, string>; last: any; closing: Set<string> }> {
@@ -185,7 +185,7 @@ export class McpOAuth {
 			const { sent, last, closing } = await this.#read(ownerId, chat);
 			replies = [...sent].filter(([id]) => !before.has(id)).map(([, text]) => text);
 			// The turn is over when the newest message is the agent's final answer, one that calls no tool, or the result of a legacy reply that ended it, or when it ended in an error. A turn that ended
-			// with `NO_REPLY` (which the transcript holds as an answer with no reply) ended with nothing to say.
+			// with an answer with no text ended with nothing to say.
 			ended = (last?.role === "assistant" && last.partial !== true && last.stopReason !== undefined && last.stopReason !== "toolUse") || (last?.role === "tool" && (last.parts ?? []).some((part: any) => part.type === "tool-result" && closing.has(String(part.id))));
 			if (ended && last.stopReason === "error") failed = String(last.error ?? "the turn ended with an error").slice(0, 200);
 			if ((ended && replies.length) || (ended && failed) || Date.now() >= until) return { replies, failed, ended };

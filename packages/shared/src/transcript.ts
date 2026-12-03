@@ -2,20 +2,8 @@ import type { ImageContent, JsonValue, Message, TextContent } from "@earendil-wo
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 
-/**
- * The answer that says a run had nothing worth the person's attention: a scheduled task, a connector's event, an approval's decision or another background input that needs no word.
- * An answer that is exactly this (trimmed) is stored as it is and shown nowhere: not in the chat, in a notification, in an API client's replies or in a task's answer.
- */
-export const NO_REPLY = "NO_REPLY";
-
-/** Whether an answer's text is the `NO_REPLY` sentinel. */
-export const isNoReply = (text: string): boolean => text.trim() === NO_REPLY;
-
-/** Whether `text` could still become `NO_REPLY` as it streams in: what a chat leaves unshown until it is known. */
-export const maybeNoReply = (text: string): boolean => text.trim() !== "" && NO_REPLY.startsWith(text.trim());
-
 /** Private harness continuation after a person's message was answered with nothing, never a message from the person. */
-export const REPLY_REMINDER = "[Reply required] Your last answer had no text, so the person saw nothing. Answer their message now: your answer is the text you write when you are done with your tools. If there is truly nothing to say, answer exactly NO_REPLY.";
+export const REPLY_REMINDER = "[Reply required] Your last answer had no text, so the person saw nothing. Answer their message now: your answer is the text you write when you are done with your tools.";
 
 /** What the harness says after an answer was cut off at the output limit, once: a shorter answer is asked for, since the cut-off one could not be shown. */
 export const CUT_OFF_REMINDER = "[Reply required] Your previous output was cut off at the output limit, so it was not shown or run. Answer now with a much shorter reply, and do not think at length. Put anything long in smaller pieces, such as an app in several app_create calls.";
@@ -83,21 +71,21 @@ export const textOfBlocks = (content: readonly { type: string; text?: string }[]
 
 /**
  * The reply an assistant message is, in the shape pi stores it (`content` blocks): its text, when it was written as a plain-text answer (`directReply`), is finished, and makes no tool
- * call; otherwise undefined. Text beside a tool call is a progress note, and `NO_REPLY` is no reply.
+ * call; otherwise undefined. Text beside a tool call is a progress note.
  */
 export function replyOfMessage(message: { role?: string; content?: unknown; stopReason?: string; directReply?: unknown } | undefined): string | undefined {
 	if (message?.role !== "assistant" || message.directReply !== true || message.stopReason === "error" || !Array.isArray(message.content)) return undefined;
 	const content = message.content as { type: string; text?: string }[];
 	if (content.some((part) => part.type === "toolCall")) return undefined;
 	const text = textOfBlocks(content).trim();
-	return text === "" || isNoReply(text) ? undefined : text;
+	return text === "" ? undefined : text;
 }
 
 /** The reply a projected assistant message is (see `replyOfMessage`): the same, from its parts. */
 export function replyOfProjected(message: Pick<TranscriptMessage, "role" | "parts" | "directReply" | "stopReason">): string | undefined {
 	if (message.role !== "assistant" || message.directReply !== true || message.stopReason === "error" || message.parts.some((part) => part.type === "tool-call")) return undefined;
 	const text = textOfBlocks(message.parts as readonly { type: string; text?: string }[]).trim();
-	return text === "" || isNoReply(text) ? undefined : text;
+	return text === "" ? undefined : text;
 }
 
 /** What a `send_to_user` call of the old delivery protocol sent the person in the chat: its message, undefined for a call with none or one that went to their inbox. */

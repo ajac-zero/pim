@@ -10,7 +10,7 @@ import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, replied, repliesIn } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, replied } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 
@@ -42,12 +42,14 @@ real("a chat over its life", () => {
 	};
 	const say = async (chat: string, words: string, ...script: unknown[]) => {
 		const id = ++n;
-		// A turn ends with its reply, except background work, which may stay silent: with nothing scripted it answers `done`, or `NO_REPLY` for a scheduled task.
+		// A turn ends with its reply, except background work, which may end with no text: with nothing scripted it answers `done`, or nothing for a scheduled task.
 		const background = words.startsWith("[Scheduled task");
 		// What the model is asked for decides the answer: pi's own request to summarise a chat (compaction starts when the prompt and the chat pass its thresholds, which a longer prompt moves) is answered
 		// with the summary, and every other request takes the next of the script.
-		const queue: unknown[] = script.length > 0 ? [...script] : [fauxAssistantMessage(background ? "NO_REPLY" : `done ${id}`)];
-		const before = repliesIn(await transcript(chat)).length;
+		const queue: unknown[] = script.length > 0 ? [...script] : [fauxAssistantMessage(background ? [] : `done ${id}`)];
+		// An answer with no text is not a reply, so the turn is over when the chat holds one more assistant message that calls no tool.
+		const endings = async () => ((await transcript(chat)) as { model?: { role: string; content?: { type: string }[] }[] }[]).flatMap((e) => e.model ?? []).filter((m) => m.role === "assistant" && !m.content?.some((c) => c.type === "toolCall")).length;
+		const before = await endings();
 		const answer = (ctx: { messages?: unknown[] }) => {
 			if (JSON.stringify(ctx.messages?.[0] ?? "").includes("context summarization assistant")) return fauxAssistantMessage("SUMMARY: the person sent alpha words and beta words.");
 			const next = queue.shift() ?? fauxAssistantMessage(`ended ${id}`);
@@ -55,7 +57,7 @@ real("a chat over its life", () => {
 		};
 		faux.setResponses(Array(40).fill(answer) as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `m-${id}`, text: words })).status).toBe(202);
-		await waitFor(`the turn "${words.slice(0, 20)}" to end`, async () => (repliesIn(await transcript(chat)).length > before ? true : undefined), 60_000);
+		await waitFor(`the turn "${words.slice(0, 20)}" to end`, async () => ((await endings()) > before ? true : undefined), 60_000);
 	};
 	/** How full the chat's context is, once Live has projected what the runtime counted. */
 	const contextOf = async (chat: string, until: (tokens: number) => boolean = () => true) =>
@@ -100,7 +102,7 @@ real("a chat over its life", () => {
 		expect((await web.call("POST", `/api/sessions/${chat}/read`)).status).toBe(200);
 		expect((await listed(chat)).unread).toBe(false);
 		expect((await sidebar()).unread).toBe(false);
-		// A background turn that answers NO_REPLY leaves it read; the next reply makes it unread again.
+		// A background turn that ends with no text leaves it read; the next reply makes it unread again.
 		await say(chat, "[Scheduled task: tidy] and again");
 		expect((await listed(chat)).unread).toBe(false);
 		await say(chat, "one more", reply("Here you go."));

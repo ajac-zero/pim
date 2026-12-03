@@ -16,10 +16,8 @@ import {
   fromPerson,
   HANDOFF,
   INTRODUCTION,
-  isNoReply,
   isReplyReminder,
   type ModelNotice,
-  maybeNoReply,
   modelNoticesOf,
   NOTICE_PREFIXES,
   type Provenance,
@@ -1160,7 +1158,7 @@ function repliesOf(
  * steps: its reasoning's headings, the notes it wrote beside its tool calls,
  * and the tools it used, or the utility model's `lines` for them. While it is
  * `running`, the work after the last row is a live work row, which grows as it
- * goes. A message that is only `NO_REPLY` is no row at all.
+ * goes.
  *
  * Chats from before agents answered in plain text hold their replies in
  * `send_to_user` calls, which are laid out as replies as they always were; the
@@ -1266,17 +1264,12 @@ export function layoutThread(
           if (reply === undefined) {
             // A note beside its tool calls, or before a later answer: the agent's own words, in the work.
             if (steps.length === 0) workKey = entry.key;
-            if (text.trim() !== "" && !isNoReply(text))
+            if (text.trim() !== "")
               steps.push({ tool: null, text: text.trim(), said: true });
             until = entry.at;
           } else if (reply.key === entry.key) {
-            // Nothing to read until its text starts streaming, and nothing when all it says is that there is nothing to say, which may still be coming in.
-            if (
-              reply.text.trim() === "" ||
-              isNoReply(reply.text) ||
-              (entry.key.startsWith(`${LIVE}:`) && maybeNoReply(reply.text))
-            )
-              break;
+            // Nothing to read until its text starts streaming.
+            if (reply.text.trim() === "") break;
             fold(entry.at);
             rows.push({
               kind: "reply",

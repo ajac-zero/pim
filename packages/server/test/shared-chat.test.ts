@@ -47,7 +47,7 @@ describe("a chat's public copy", () => {
 		expect((copy[1] as { text: string }).text).not.toContain("```ui");
 	});
 
-	it("keeps only the final text of each turn of an agent that answers in plain text: never its reasoning, tool calls, notes between them, widgets or NO_REPLY", () => {
+	it("keeps only the final text of each turn of an agent that answers in plain text: never its reasoning, tool calls, notes between them or widgets", () => {
 		const said = (id: string, parts: TranscriptMessage["parts"][number][], extra: Partial<TranscriptMessage> = {}): TranscriptMessage => ({ id, role: "assistant", timestamp: 2, parts, directReply: true, stopReason: "stop", ...extra });
 		const text = (t: string) => ({ type: "text" as const, text: t });
 		const copy = sharedMessages([
@@ -56,7 +56,6 @@ describe("a chat's public copy", () => {
 			{ id: "3", role: "tool", timestamp: 3, parts: [{ type: "tool-result", id: "s", name: "web_search", content: [{ type: "text", text: "secret result" }], error: false }] },
 			said("4", [text("Lisbon it is.\n\n```widget\npim.memory/recent\n```\n\n```ui\nText \"Hello there\"\n```")]),
 			user("5", text("[Scheduled task] check")),
-			said("6", [text("NO_REPLY")]),
 			user("7", text("thanks")),
 			// An older chat's private text is not a reply.
 			{ id: "8", role: "assistant", timestamp: 2, parts: [text("Private text from before.")], stopReason: "stop" },
@@ -65,6 +64,6 @@ describe("a chat's public copy", () => {
 		expect(copy[1]).toMatchObject({ role: "agent", widgets: [] });
 		expect((copy[1] as { text: string }).text).toMatch(/^Lisbon it is\./);
 		const raw = JSON.stringify(copy);
-		for (const hidden of ["They want Lisbon", "Let me look it up", "web_search", "secret", "NO_REPLY", "```widget", "pim.memory", "Private text", "```ui"]) expect(raw).not.toContain(hidden);
+		for (const hidden of ["They want Lisbon", "Let me look it up", "web_search", "secret", "```widget", "pim.memory", "Private text", "```ui"]) expect(raw).not.toContain(hidden);
 	});
 });

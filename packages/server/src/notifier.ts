@@ -83,7 +83,7 @@ type Entry = { model?: { role?: string; content?: unknown; directReply?: unknown
 
 /**
  * What an agent last said to the person in a chat, and whether the person had spoken since the agent said something before it. It is the reply the newest turn ended with (the text of its final
- * answer, never a progress note and never `NO_REPLY`), or, in a chat from before agents answered in plain text, what its newest `send_to_user` call sent. Entries are newest first.
+ * answer, never a progress note), or, in a chat from before agents answered in plain text, what its newest `send_to_user` call sent. Entries are newest first.
  */
 export function lastSaid(entries: readonly Entry[]): { message: string; asked: boolean } | undefined {
 	const said = (entry: Entry): string | undefined => {
@@ -94,7 +94,7 @@ export function lastSaid(entries: readonly Entry[]): { message: string; asked: b
 		const call = (message.content as { type?: string; name?: string; arguments?: { message?: unknown } }[]).findLast((part) => part.type === "toolCall" && part.name === "send_to_user");
 		return typeof call?.arguments?.message === "string" ? call.arguments.message : undefined;
 	};
-	// A newer answer that says nothing (NO_REPLY, a progress note before more work) leaves the chat with nothing new to announce: the reply is the newest answer's, or none.
+	// A newer answer that says nothing (a progress note before more work, or no text) leaves the chat with nothing new to announce: the reply is the newest answer's, or none.
 	const newest = entries.find((entry) => entry.model?.[0]?.role === "assistant");
 	if (newest === undefined || said(newest) === undefined) return undefined;
 	const at = entries.indexOf(newest);

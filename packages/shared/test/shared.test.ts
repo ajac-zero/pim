@@ -13,7 +13,7 @@ import { redact, redactSecrets } from "../src/redact";
 import { thinkingLevelFor } from "../src/thinking";
 import { pimThemes } from "../src/theme-data/index";
 import { PimThemes } from "../src/themes";
-import { CUT_OFF_REMINDER, finalReply, fromPerson, isNoReply, isReplyReminder, maybeNoReply, noReply, projectEntries, REPLY_REMINDER, replyOfProjected, replyOwed, replyProvenance, sendProvenance, withProvenance } from "../src/transcript";
+import { CUT_OFF_REMINDER, finalReply, fromPerson, isReplyReminder, noReply, projectEntries, REPLY_REMINDER, replyOfProjected, replyOwed, replyProvenance, sendProvenance, withProvenance } from "../src/transcript";
 import { widgetNamesIn, WIDGET_FENCE } from "../src/widgets";
 
 /** The harness's reminder in chats from before agents answered in plain text. */
@@ -232,19 +232,15 @@ describe("a reply", () => {
 	const search = { type: "toolCall", id: "s", name: "web_search", arguments: {} };
 	const names = (list: readonly { model: string }[] | undefined) => list?.map((m) => m.model);
 
-	it("is the text of the answer that makes no tool call, never a progress note beside one, and never NO_REPLY or a failed answer", () => {
+	it("is the text of the answer that makes no tool call, never a progress note beside one, and never a failed answer", () => {
 		const reply = (content: unknown[], extra: Record<string, unknown> = {}) => replyOfProjected(projectEntries([entry({ role: "assistant", content, stopReason: "stop", timestamp: 0, directReply: true, ...extra })])[0] as never);
 		expect(reply([text("Here you go."), text("More.")])).toBe("Here you go.\n\nMore.");
 		expect(reply([text("Let me look."), search])).toBeUndefined();
-		expect(reply([text(" NO_REPLY\n")])).toBeUndefined();
 		expect(reply([text("Oops")], { stopReason: "error" })).toBeUndefined();
 		// A chat from before agents answered in plain text keeps its private notes private: only the Runner's mark makes text a reply.
 		expect(replyOfProjected(projectEntries([entry({ role: "assistant", content: [text("private")], stopReason: "stop", timestamp: 0 })])[0] as never)).toBeUndefined();
 		expect(finalReply([answer(neon, [text("Done.")]), user("Go")] as never)).toBe("Done.");
 		expect(finalReply([entry({ role: "toolResult", toolCallId: "t", toolName: "x", content: [], isError: false, timestamp: 0 }), answer(neon, [text("Done.")])] as never)).toBeUndefined();
-		expect(isNoReply("  NO_REPLY ")).toBe(true);
-		expect(isNoReply("NO_REPLY.")).toBe(false);
-		expect([maybeNoReply("NO_"), maybeNoReply("NO_REPLY"), maybeNoReply("Nobody"), maybeNoReply("")]).toEqual([true, true, false, false]);
 	});
 
 	it("is put on a projected message with the models behind it", () => {

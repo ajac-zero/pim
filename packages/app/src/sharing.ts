@@ -14,7 +14,7 @@ export interface TranscriptSource {
 	readAll?(ownerId: string, chatId: string): Promise<unknown[]>;
 	/** What the chat's public copy holds: the messages the person read, from the projected transcript. Absent, a public copy has no messages. */
 	shared?(ownerId: string, chatId: string): Promise<SharedMessage[]>;
-	/** The reply a projected message of the transcript is: the text of a final answer of an agent, not a progress note and not `NO_REPLY`. Undefined for any other message. */
+	/** The reply a projected message of the transcript is: the text of a final answer of an agent, not a progress note. Undefined for any other message. */
 	reply?(message: unknown): string | undefined;
 }
 

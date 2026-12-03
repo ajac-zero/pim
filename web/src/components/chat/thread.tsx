@@ -1,5 +1,5 @@
 import { type UiResponse, uiResponseOf } from "@pim/ui-lang";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   Fragment,
@@ -21,13 +21,13 @@ import {
   GeneratedImage,
   generatedImagePath,
   ModelSwitchNotice,
+  Speaker,
   ThinkingDot,
   type ToolApps,
   UserMessage,
   WorkedSteps,
 } from "~/components/chat/items";
 import { sentImages } from "~/components/chat/reply-blocks";
-import { MembersWorking, Speaker } from "~/components/chat/room";
 import { ShellCall } from "~/components/chat/shell-call";
 import {
   ContinuedFrom,
@@ -55,22 +55,15 @@ import type {
   MessageItem,
 } from "~/lib/openresponses";
 import { messageText } from "~/lib/openresponses";
-import {
-  pim,
-  type Room,
-  type StartedBy,
-  type UserContent,
-} from "~/lib/pim-api";
+import { pim, type StartedBy, type UserContent } from "~/lib/pim-api";
 import { type PendingSend, pimClient, usePimClient } from "~/lib/pim-client";
 import {
   layoutThread,
   type ModelProblem,
-  modelError,
   type SessionView,
   type ThreadEntry,
   taskHistory,
   thinkingSince,
-  UNKNOWN_PROVENANCE,
   userItem,
   type ViewError,
 } from "~/lib/pim-view";
@@ -140,8 +133,8 @@ const scrollPositions = new Map<string, number>();
 /** How close to the bottom counts as there, as `use-stick-to-bottom` counts it. */
 const NEAR_BOTTOM = 70;
 
-/** Pim's copies of images a group chat message shows, which it names by their own addresses. */
-function postedImages(text: string): Record<string, string> {
+/** Pim's copies of images a handed-over task shows, which it names by their own addresses. */
+function handedImages(text: string): Record<string, string> {
   return Object.fromEntries(
     [...text.matchAll(/\/api\/images\/[\w-]+/g)].map(([url]) => [url, url]),
   );
@@ -150,27 +143,23 @@ function postedImages(text: string): Record<string, string> {
 /**
  * What a model failure tells the person, with the ways out: ask again when
  * the run is held, and the settings or the plan's usage page where they help.
- * `name` is the agent it is about in a group chat.
  */
 export function ModelErrorNotice({
   error: shownError,
   held,
   retrying,
   onRetry,
-  name,
 }: {
   error: ViewError;
   held: boolean;
   retrying: boolean;
   onRetry: () => void;
-  name?: string;
 }) {
   const { t } = useI18n();
   return (
     <div className="flex items-start gap-3 rounded-2xl bg-muted px-4 py-3 text-sm">
       <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" />
       <div className="flex-1 space-y-2">
-        {name && <p className="font-medium">{name}</p>}
         {"problem" in shownError ? (
           <>
             <p>{t(PROBLEM_TEXT[shownError.problem])}</p>
@@ -243,8 +232,6 @@ export const Thread = memo(function Thread({
   sessionId,
   synced,
   visit,
-  host,
-  room,
   startedBy,
   continuedFrom,
   view,
@@ -260,10 +247,6 @@ export const Thread = memo(function Thread({
   synced: boolean;
   /** The username whose space this conversation is with, when it's someone else's. */
   visit?: string;
-  /** The agent the chat is with; in a group chat, its host. */
-  host?: { id: string; name: string } | null;
-  /** The other agents in a group chat, if it is one. */
-  room?: Room | null;
   /** Who started the chat for a task, if another agent did. */
   startedBy?: StartedBy | null;
   continuedFrom?: string | null;
@@ -299,7 +282,6 @@ export const Thread = memo(function Thread({
     mutationFn: () => pim.retry(sessionId),
     onError: (error) => toast.error(error.message),
   });
-  const queryClient = useQueryClient();
   const { fork, edit } = useForkChat(sessionId);
   const { mutateAsync: retryFrom } = useMutation({
     mutationFn: (message: string) => pim.retryFrom(sessionId, message),
@@ -314,11 +296,6 @@ export const Thread = memo(function Thread({
       ),
     [retryFrom],
   );
-  const retryMember = useMutation({
-    mutationFn: (agent: string) => pim.retryInRoom(sessionId, agent),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["sessions"] }),
-    onError: (error) => toast.error(error.message),
-  });
 
   const entries = useMemo<ThreadEntry[]>(() => {
     const all = [...view.entries];
@@ -447,32 +424,17 @@ export const Thread = memo(function Thread({
       ),
     [connected, directory],
   );
+  const { data: agents } = useQuery(agentsQuery());
   const liveKeys = useMemo(
     () => new Set(view.live.map((entry) => entry.key)),
     [view.live],
   );
-  /* In a group chat each agent's message says who wrote it, once for messages in a row from one agent. */
-  const { data: agents } = useQuery(agentsQuery());
-  // A chat whose other agents all left still says who wrote what they said.
-  const grouped =
-    (room?.members.length ?? 0) > 0 ||
-    entries.some((entry) => entry.kind === "post");
   /* A message that mentions the person is marked, for the button to the next one. */
   const userNames = useUserNames();
   const mention = (key: string, text: string) =>
     !visit && mentionsUser(text, userNames) ? key : undefined;
-  // A chat with someone else's agent, or with other agents in it, isn't forked: a fork has only the chat's own agent.
-  const forkable = !visit && (room?.members.length ?? 0) === 0;
-  const working = room?.members.filter((member) => member.busy) ?? [];
-  let lastSpeaker: string | null = null;
-  const speaker = (name: string, id?: string) => {
-    if (!grouped || lastSpeaker === name) return undefined;
-    lastSpeaker = name;
-    const agent =
-      agents?.find((candidate) => candidate.id === id) ??
-      agents?.find((candidate) => candidate.name === name);
-    return <Speaker name={name} agent={agent} />;
-  };
+  // A chat with someone else's agent isn't forked: a fork has only the chat's own agent.
+  const forkable = !visit;
 
   /*
    * Only user-facing approvals, tasks, apps and images are drawn from tool
@@ -549,9 +511,7 @@ export const Thread = memo(function Thread({
   const earlierOnServer = usePimClient((state) => state.earlier);
 
   const empty =
-    !view.running &&
-    working.length === 0 &&
-    entries.every((entry) => entry.kind === "notice");
+    !view.running && entries.every((entry) => entry.kind === "notice");
 
   // With suggestions under it, the last message keeps its actions in view.
   const lastRow = rows.at(-1);
@@ -604,7 +564,6 @@ export const Thread = memo(function Thread({
             return (
               <AssistantMessage
                 key={row.key}
-                speaker={host ? speaker(host.name, host.id) : undefined}
                 item={{
                   type: "message",
                   role: "assistant",
@@ -655,35 +614,35 @@ export const Thread = memo(function Thread({
             );
           }
           const { entry } = row;
-          if (entry.kind === "post") {
+          // The task another agent handed over, said by that agent.
+          if (entry.kind === "handoff") {
+            const from = agents?.find(
+              (candidate) => candidate.name === entry.from,
+            );
             return (
               <AssistantMessage
                 key={entry.key}
-                speaker={speaker(entry.from)}
+                speaker={<Speaker name={entry.from} agent={from} />}
                 item={{
                   type: "message",
                   role: "assistant",
                   content: [{ type: "output_text", text: entry.text }],
                 }}
                 at={entry.at}
-                provenance={entry.provenance ?? UNKNOWN_PROVENANCE}
-                mention={mention(entry.key, entry.text)}
                 pinned={entry.key === latestKey}
-                images={postedImages(entry.text)}
+                images={handedImages(entry.text)}
                 submitted={submittedAfter.get(entry.key)}
                 messageId={entry.key}
                 uiSend={sendTurn}
               />
             );
           }
-          // Told between an agent's messages and its next, so the same agent goes on without being named again.
+          // Told between an agent's messages and its next.
           if (entry.kind === "notice" && entry.notice.model) {
             return (
               <ModelSwitchNotice key={entry.key} notice={entry.notice.model} />
             );
           }
-          // Anything else between two of an agent's messages names it again.
-          lastSpeaker = null;
           if (entry.kind === "notice") {
             // A decision whose approval is a step in the work is told there.
             if (entry.notice.approval && placed.has(entry.notice.approval)) {
@@ -825,16 +784,7 @@ export const Thread = memo(function Thread({
           </div>
         )}
 
-        {view.running &&
-          !replying &&
-          !held &&
-          (grouped && host ? (
-            <MembersWorking members={[host]} agents={agents} />
-          ) : (
-            <ThinkingDot since={thinking} />
-          ))}
-
-        <MembersWorking members={working} agents={agents} />
+        {view.running && !replying && !held && <ThinkingDot since={thinking} />}
 
         {view.retry && !held && (
           <div className="flex items-center justify-center gap-2 text-muted-foreground text-[13px]">
@@ -851,20 +801,6 @@ export const Thread = memo(function Thread({
             onRetry={() => retry.mutate()}
           />
         )}
-
-        {/* An agent of a group chat has no chat of its own to show its error in. */}
-        {room?.members
-          .filter((member) => member.held)
-          .map((member) => (
-            <ModelErrorNotice
-              key={member.id}
-              name={member.name}
-              error={modelError(member.error ?? "")}
-              held
-              retrying={retryMember.isPending}
-              onRetry={() => retryMember.mutate(member.id)}
-            />
-          ))}
 
         {footer}
       </ConversationContent>

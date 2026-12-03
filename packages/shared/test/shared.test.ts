@@ -71,6 +71,7 @@ describe("transcript", () => {
 	it("tells a person's message from Pim's own notices", () => {
 		expect(fromPerson("hello")).toBe(true);
 		expect(fromPerson("[Introduction]")).toBe(false);
+		expect(fromPerson("[From Ada]\nPlease find a flight")).toBe(false);
 	});
 
 	it("does not show an answer that stopped with nothing in it, but shows an error or an aborted answer that has none", () => {
@@ -169,7 +170,7 @@ describe("who is behind a message that was sent", () => {
 		expect(names(run(also)?.c?.contributors)).toEqual(["gemini-4-neon", "gpt-6-sol"]);
 	});
 
-	it("starts after a person's message, a context reset, a post or the message sent before, but not after a compaction, the harness's reminders or a send that was refused", () => {
+	it("starts after a person's message, a context reset, another agent's handoff or the message sent before, but not after a compaction, the harness's reminders or a send that was refused", () => {
 		const reset = { id: ++next, kind: "pi.reset", head: "self" } as never;
 		const compaction = { id: ++next, kind: "pi.compaction", model: [{ role: "user", content: "summary", timestamp: 0 }] } as never;
 		const after = (middle: unknown) => names(run([user("Go"), answer(sol, [search], "toolUse"), result("s"), middle, answer(neon, [send("a")])])?.a?.contributors);
@@ -207,13 +208,11 @@ describe("who is behind a message that was sent", () => {
 		for (const stopReason of ["toolUse", "stop"]) expect(names(run([...earlier, answer(neon, [send("a")], stopReason)])?.a?.contributors)).toEqual(["gpt-6-sol", "gemini-4-neon"]);
 	});
 
-	it("is put on a projected message by call id, and a post carries its own", () => {
+	it("is put on a projected message by call id", () => {
 		const [message] = projectEntries([answer(neon, [send("a"), send("b")])]);
 		const found = run([user("Go"), answer(neon, [send("a")])])!;
 		const withIt = withProvenance(message!, found);
 		expect(withIt.parts.map((part) => ("provenance" in part ? part.provenance : undefined))).toEqual([found.a, undefined]);
-		const [post] = projectEntries([user("[From Ada]\nhi")]);
-		expect(withProvenance(post!, undefined, found.a).provenance).toBe(found.a);
 	});
 });
 

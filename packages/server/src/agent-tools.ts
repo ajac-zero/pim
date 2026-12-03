@@ -16,8 +16,6 @@ import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { Actor } from "@pim/forge/authz";
 import { BRANCH_OR_COMMIT, COMMIT, MAX_DIFF_CHARS, MAX_TEST_RUNS, brief, diffText, latestTests, listing, testRun, threadArg } from "./coding-tools.ts";
 import type { RelayBus } from "@pim/app/relay";
-import { hostSpeaks, postToRoom } from "./rooms.ts";
-import { provenanceOfCall } from "./send-provenance.ts";
 import { computerTools, filesPath } from "./computer-tools.ts";
 import { type ImageSources, imageTools } from "./image-tools.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
@@ -35,7 +33,7 @@ import { ADMIN_TOOL_NAMES, adminTools, operatorRefusal } from "./admin-tools.ts"
 import { HOSTOPS_TOOL_NAMES } from "./hostops/tools.ts";
 import { rosterOf, teamTools } from "./agent-team-tools.ts";
 import { recordResult } from "./tool-approval.ts";
-import { roomTools } from "./room-tools.ts";
+import { chatTools } from "./chat-tools.ts";
 import { triggerTools } from "./trigger-tools.ts";
 import { copiedFiles, listPersonFolder, readPersonFile, savePersonFile } from "./app-from-files.ts";
 import { bytesOf, isBinary, sizeOfFile, typeOfFile } from "@pim/app/app-files";
@@ -319,15 +317,7 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 							await app.objects.put(p, { bytes: got.bytes, contentType: got.type, purpose: "image", key: `${ownerId}/${id}` });
 							images[url] = `/api/images/${id}`;
 						}
-						// An agent in a group chat speaks into the host chat, where the person reads it; its own seat is not a chat they open.
-						// Who is behind what is said travels with it to the chats that hear it, as data, not as words.
-						const provenance = await provenanceOfCall((sql, params) => runtime.read(ownerId, sql, params), ownerId, api.conversationId, String(api.callId)).catch(() => undefined);
-						const posted = await postToRoom(app, p, chat, `${api.taskId}:${api.callId}`, message, provenance);
-						if (!posted) {
-							await app.conversations.markResponse(ownerId, chat);
-							// A room's host speaks to the agents in its seats too.
-							await hostSpeaks(app, p, chat, `${api.taskId}:${api.callId}`, message, provenance);
-						}
+						await app.conversations.markResponse(ownerId, chat);
 						// What an agent sends in a chat a task started is its answer to the agent that asked, once its turn ends.
 						await app.conversations.taskSaid(ownerId, chat, `${api.taskId}:${api.callId}`, message);
 						// Loaded once, as sent: the message and what it shows stay together, and the model is told what the person saw.
@@ -511,8 +501,8 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 	];
 	// Delegation and agents (`./agent-team-tools.ts`).
 	tools.push(...teamTools({ ownerId, runtime, fetch: deps.fetch, publicUrl, read, write }));
-	// Group chats and other chats (`./room-tools.ts`).
-	tools.push(...roomTools({ ownerId, runtime, read }));
+	// Reading another chat (`./chat-tools.ts`).
+	tools.push(...chatTools({ ownerId, read }));
 	// Triggers, typed, with the person's grant for a computer source (`./trigger-tools.ts`).
 	tools.push(...triggerTools({ ownerId, runtime, read, write, now: deps.now, watch: watchOps({ ownerId, runtime, watch: () => (deps.app && deps.crypto ? { app: deps.app, crypto: deps.crypto, transport, publicUrl: process.env.PIM_PUBLIC_URL, now: deps.now } : undefined) }) }));
 	// Memory and on-demand skills. Documents and static apps use the computer shell.

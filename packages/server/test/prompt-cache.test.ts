@@ -350,11 +350,11 @@ describe("the cache across the tool rounds of one chat", () => {
 	it("bills only the new messages of each call, with sections as large as a real chat's changing mid-chat", async () => {
 		const r = await rig("anthropic", "claude-sonnet-5-5");
 		const cache = cacheModel();
-		// About 24 KB of memory and 32 KB of room, the size the sections reach in a long-lived space; the room changes with the memory.
+		// About 57 KB of memory, the size the section reaches in a long-lived space.
 		const lines = (label: string, n: number) => Array.from({ length: n }, (_, i) => `- [${i}] ${label} ${"x".repeat(150)}`).join("\n");
-		const big = (n: number) => system({ memory: tagged("memory", lines("memory", 150 + n)), room: tagged("room", lines("room", 200 + n)) });
-		const section = big(0).sections.memory!.length + big(0).sections.room!.length;
-		const base = [system({ agent: tagged("agent", "You are Pim."), memory: tagged("memory", lines("memory", 150)), room: tagged("room", lines("room", 200)) }, { toolsAdded: [tool] }), person, ...round(1)];
+		const big = (n: number) => system({ memory: tagged("memory", lines("memory", 350 + n)) });
+		const section = big(0).sections.memory!.length;
+		const base = [system({ agent: tagged("agent", "You are Pim."), memory: tagged("memory", lines("memory", 350)) }, { toolsAdded: [tool] }), person, ...round(1)];
 		// Round 1 is answered with the sections as they began; a change lands before round 2 and another before round 4.
 		const calls = [
 			base,

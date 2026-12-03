@@ -32,7 +32,7 @@ it.each([
     /^The model ran out of output tokens before it finished, twice\./,
   ],
 ] as const)(
-  "tells a room's group chat why an agent sent no reply (%#), and lets the person try again",
+  "tells why an agent sent no reply (%#), and lets the person try again",
   async (text, problem, message) => {
     const error = modelError(text);
     expect(error.problem).toBe(problem);
@@ -40,7 +40,6 @@ it.each([
     const root = createRootRoute({
       component: () => (
         <ModelErrorNotice
-          name="Coach"
           error={error}
           held
           retrying={false}
@@ -56,8 +55,7 @@ it.each([
     });
     await router.load();
     render(<RouterProvider router={router} />);
-    expect(await screen.findByText("Coach")).toBeTruthy();
-    expect(screen.getByText(message)).toBeTruthy();
+    expect(await screen.findByText(message)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   },

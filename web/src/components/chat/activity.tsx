@@ -15,7 +15,6 @@ import {
 } from "~/components/chat/copy-conversation";
 import { ApprovalBlock } from "~/components/chat/items";
 import { Markdown } from "~/components/chat/markdown-lazy";
-import { RoomMenu } from "~/components/chat/room";
 import { SessionCostMenu } from "~/components/chat/session-cost";
 import { TerminalDialog, useTerminal } from "~/components/chat/terminal-dialog";
 import { useI18n } from "~/components/i18n";
@@ -104,7 +103,6 @@ export function ActivityBox({
         {open && (
           <>
             <div className="flex items-center gap-1 border-b px-2 py-1.5">
-              <RoomMenu sessionId={sessionId} />
               <span className="ml-auto flex gap-0.5">
                 <CopyConversation sessionId={sessionId} />
                 <PinChat sessionId={sessionId} />

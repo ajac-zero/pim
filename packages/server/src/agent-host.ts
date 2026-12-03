@@ -23,7 +23,7 @@ import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import { createRegistry, defineExtension, GenerationTask, hook, section, type HarnessOptions } from "@earendil-works/pi-durable";
 import { DEFAULT_THINKING_LEVEL, isThinkingLevel } from "@pim/shared/thinking";
-import { deliveryOwed, DELIVERY_REMINDER, enforceDelivery, LENGTH_REMINDER, NOT_DELIVERED, ROOM_POST } from "@pim/shared/transcript";
+import { deliveryOwed, DELIVERY_REMINDER, enforceDelivery, LENGTH_REMINDER, NOT_DELIVERED } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
 import { deploymentLimits, QUOTA_MESSAGE } from "@pim/app/quota";
 import { acquireRemote, type RelayBus } from "@pim/app/relay";
@@ -39,7 +39,6 @@ import { fileChangesBlock } from "./file-changes.ts";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { chatgptCredentialStore, chatgptProvider, type ChatGPTRunnerOptions, type CredentialDb } from "./chatgpt-auth.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
-import { mentionedAgents } from "./rooms.ts";
 import { withStablePrefix } from "./stable-prefix.ts";
 import { agentsSection, ASSISTANT_INSTRUCTIONS, delegatesSection, identity, majordomoRole, MAX_TASK_DEPTH, pimbotRole, NO_CODING_SANDBOX_LINE, startedBySection, type Roster } from "./agent-prompts.ts";
 import { compactionModelHook } from "./compaction-model.ts";
@@ -508,7 +507,7 @@ export function createAgentHost(options: AgentHostOptions) {
 
 	/**
 	 * Enforces delivery: a request that owes the person a reply (`deliveryOwed`) gets a reminder when the agent stops without `send_to_user`, and after two the run fails with
-	 * NOT_DELIVERED, which holds it for the person's Try again. In a group chat, what others said that was not for this agent leaves what it owes as it was.
+	 * NOT_DELIVERED, which holds it for the person's Try again.
 	 */
 	const deliveryHook = (ownerId: string) =>
 		hook(GenerationTask, {
@@ -516,18 +515,7 @@ export function createAgentHost(options: AgentHostOptions) {
 				const chat = await publicChatId(ownerId, api.conversationId);
 				// A task another agent handed this one is not held for a person's Try again when its model fails for good: it ends, and the agent that asked is told it did not finish.
 				if (chat && (await readRoster(ownerId, chat).catch(() => undefined))?.startedBy) taskConversations.add(`${ownerId}\u0000${api.conversationId}`);
-				const room = chat ? (await db.read<{ r: { role: "host" | "seat"; host: { id: string; name: string } | null; members: { id: string; name: string }[] } | null }>(ownerId, "SELECT pim_app.runner_room($1, $2) AS r", [ownerId, chat]).catch(() => ({ rows: [] as never[] }))).rows[0]?.r : undefined;
-				const self = room ? (room.role === "host" ? (room.host?.id ?? "host") : (await readContext(ownerId, chat).catch(() => undefined))?.agent?.id) : undefined;
-				const everyone = room ? [room.host ?? { id: "host", name: "Pim" }, ...room.members] : [];
-				const skip = (input: string) => {
-					if (!room) return false;
-					if (input.startsWith("[Room]")) return true;
-					const named = mentionedAgents(input, everyone);
-					if (self !== undefined && named.includes(self)) return false;
-					// What the person says to no one in particular is for the host.
-					return ROOM_POST.test(input) || room.role === "seat" || named.length > 0;
-				};
-				await api.memo("delivery", deliveryOwed(messages, skip), context);
+				await api.memo("delivery", deliveryOwed(messages), context);
 			},
 			async afterResponse(answer: any, api: any, context: any) {
 				const state = await api.memo("delivery", context);
@@ -710,14 +698,6 @@ export function createAgentHost(options: AgentHostOptions) {
 				const view = await memoryView(db, ownerId, scopes, memoryLinesOf(env), own);
 				const about = `Your long-term memory, oldest first, in scopes that different agents read; \`note\` keeps a memory in your own, ${own}, unless you name another scope you read. Recent memories show as [id] title; a line "#<scope>/a-b" summarizes memories a through b of that scope, and zoom opens it into its halves. Later memories override earlier ones. Find any memory with recall, and read one in full with zoom.`;
 				return `${about}\n${view.length ? view.join("\n") : "Nothing is remembered yet."}`;
-			}),
-			section("room", async (input) => {
-				const chat = await publicChatId(ownerId, input.conversationId);
-				const room = chat ? (await db.read<{ r: { role: "host" | "seat"; mode: string; host: { id: string; name: string } | null; members: { id: string; name: string }[] } | null }>(ownerId, "SELECT pim_app.runner_room($1, $2) AS r", [ownerId, chat]).catch(() => ({ rows: [] as never[] }))).rows[0]?.r : undefined;
-				if (!room) return undefined;
-				const names = (room.role === "host" ? room.members : [room.host ?? { id: "", name: "Pim" }, ...room.members]).map((m) => m.name);
-				const turns = room.mode === "open" ? "Everything the person says wakes every agent in the room; each decides whether it has something to add." : "The host answers what the person says to no one in particular; an agent answers when it is mentioned as @Name.";
-				return `This is a group chat${room.role === "seat" ? " and you are one of its agents, not its host" : " and you are its host"}. ${room.role === "host" ? "Also in it" : "Others in it"}: ${names.join(", ") || "no one else yet"}. ${turns} What another agent says reaches you as a message that starts "[From Name]"; what you send with send_to_user is shown in the chat as yours, under your name. Mention an agent by @Name to bring its attention; do not repeat what others have said. ${room.role === "host" ? "When an agent you or the person brought in has done what it was here for, take it out of the chat with `remove_from_chat`: it hears nothing more, and can be brought in again later." : "You joined knowing nothing of what was said here before; when what you are asked refers to it, read it with `read_chat` and no id."}`;
 			}),
 			section("delegates", async (input) => {
 				if (await visitOf(input.conversationId)) return undefined;

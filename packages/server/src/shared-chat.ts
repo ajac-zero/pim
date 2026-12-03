@@ -3,7 +3,7 @@
  * said (their images only counted) and what their agent sent them with `send_to_user`, with the widgets that went with each message. Pim's own inputs, the model's
  * reasoning, tool calls and their results, and image bytes are never in it.
  */
-import { INTRODUCTION, isDeliveryReminder, NOTICE_PREFIXES, ROOM_POST, type MessagePart, type TranscriptMessage } from "@pim/shared/transcript";
+import { HANDOFF, INTRODUCTION, isDeliveryReminder, NOTICE_PREFIXES, type MessagePart, type TranscriptMessage } from "@pim/shared/transcript";
 import { compile } from "@pim/ui-lang";
 import type { SharedMessage } from "@pim/app/sharing";
 
@@ -58,10 +58,10 @@ export function sharedMessages(transcript: readonly TranscriptMessage[]): Shared
 		if (m.role === "user") {
 			const text = textOf(m.parts);
 			if (isDeliveryReminder(text) || text.startsWith(INTRODUCTION) || NOTICE_PREFIXES.some(([prefix]) => prefix.test(text))) continue;
-			// What another agent in a group chat said there.
-			const post = ROOM_POST.exec(text);
-			if (post) {
-				messages.push({ role: "agent", text: plainReply(text.slice(post[0].length)), widgets: [], at: m.timestamp, from: post[1]! });
+			// The task another agent handed over to a task's chat.
+			const handoff = HANDOFF.exec(text);
+			if (handoff) {
+				messages.push({ role: "agent", text: plainReply(text.slice(handoff[0].length)), widgets: [], at: m.timestamp, from: handoff[1]! });
 				continue;
 			}
 			messages.push({ role: "user", text, images: m.parts.filter((part) => part.type === "image").length, at: m.timestamp });

@@ -52,7 +52,7 @@ export const STALL_RETRY_NOTE = "model stalled; retrying once";
 const STICKY_KEPT = 1_000;
 
 /**
- * The turn a model request belongs to: from the last message a person (or a trigger, a task or a room) put in front of the agent to the answer that ends it, which every request of the
+ * The turn a model request belongs to: from the last message a person (or a trigger or a task) put in front of the agent to the answer that ends it, which every request of the
  * run shares, its tool rounds and the harness's own retries included. Delivery reminders are the harness's, not a new message. Named by how many such messages the context holds and
  * when the last was written, so a new message, a compaction and a conversation carried on elsewhere are each another turn; a held run asked again is the same one.
  */

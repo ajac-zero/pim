@@ -39,12 +39,6 @@ export type Session = {
   visit?: { username: string; available: boolean } | null;
   /** The agent of yours it talks with: the one it was started with, or your default one. Null in a visit. */
   agent?: { id: string; name: string } | null;
-  /**
-   * A group chat: how its agents take turns, and the agents in it besides
-   * `agent`, its host, each with whether it is at work. Null for a chat with
-   * one agent.
-   */
-  room?: Room | null;
   /** Another of your agents started it to hand its agent a task: who, from which chat, and how the task is going. Null for chats you started. */
   startedBy?: StartedBy | null;
   /** The chat it carries on, which grew too long to go on in: the sidebar lists it under that chat. Null for chats you started fresh. */
@@ -57,23 +51,6 @@ export type StartedBy = {
   agent: { id: string; name: string };
   task: string;
   state: AgentTask["state"];
-};
-
-/** How a group chat's agents take turns: `mentions`, answering when mentioned; `open`, each deciding for itself. */
-export type RoomMode = "mentions" | "open";
-
-export type Room = {
-  mode: RoomMode;
-  /** `held`: its run waits for a Try again after a model error, which `error` says. */
-  members: {
-    id: string;
-    name: string;
-    busy: boolean;
-    held: boolean;
-    error: string | null;
-    /** The model its conversation in the chat runs on, and whether it was chosen for this chat alone. */
-    model: { model: ModelInfo; override: boolean };
-  }[];
 };
 
 /**
@@ -380,7 +357,7 @@ export type SharedChat = {
         text: string;
         widgets: ShownWidget[];
         at: number;
-        /** In a group chat, another agent than the chat's own. */
+        /** The agent that handed over the task a task chat's first message states. */
         from?: string;
       }
   )[];
@@ -2359,21 +2336,6 @@ export const pim = {
         signal: options.signal,
       },
     ),
-  addToRoom: (session: string, agent: string) =>
-    call<{ room: Room | null }>(`/sessions/${session}/room/members`, {
-      method: "POST",
-      body: JSON.stringify({ agent }),
-    }).then((body) => body.room),
-  removeFromRoom: (session: string, agent: string) =>
-    call<{ room: Room | null }>(`/sessions/${session}/room/members/${agent}`, {
-      method: "DELETE",
-    }).then((body) => body.room),
-  /** Asks a group chat's agent again, whose run is held after a model error. */
-  retryInRoom: (session: string, agent: string) =>
-    call<{ room: Room | null }>(
-      `/sessions/${session}/room/members/${agent}/retry`,
-      { method: "POST" },
-    ).then((body) => body.room),
   /** Has a message queued behind the work join it after the agent's current step. */
   steerQueued: (session: string, id: number) =>
     call<{ id: number }>(`/sessions/${session}/queue/${id}/steer`, {
@@ -2610,19 +2572,6 @@ export const pim = {
     call<{ level: ThinkingLevel | null }>(
       `/sessions/${encodeURIComponent(session)}/thinking`,
       { method: "PUT", body: JSON.stringify({ level }) },
-    ),
-  /** Chooses the model of an agent besides the host in a group chat, for this chat alone; null follows the agent's again. */
-  chooseRoomMemberModel: (
-    session: string,
-    agent: string,
-    model: Pick<ModelInfo, "provider" | "id"> | null,
-  ) =>
-    call<{ model: ModelInfo }>(
-      `/sessions/${encodeURIComponent(session)}/room/members/${encodeURIComponent(agent)}/model`,
-      {
-        method: "PUT",
-        body: JSON.stringify(model ?? { provider: null, id: null }),
-      },
     ),
   setAgentFallbacks: (
     agent: string,

@@ -153,11 +153,10 @@ function Choice<T extends string>({
   );
 }
 
-/** The chats a trigger may deliver to: the agent's own, open, not a visit or a group chat. */
+/** The chats a trigger may deliver to: the agent's own, open, not a visit. */
 const chatsOf = (sessions: readonly Session[] | undefined, agentId: string) =>
   (sessions ?? []).filter(
-    (session) =>
-      session.agent?.id === agentId && !session.visit && !session.room,
+    (session) => session.agent?.id === agentId && !session.visit,
   );
 
 /** The form or its review, for a new trigger or for changing `trigger`. */

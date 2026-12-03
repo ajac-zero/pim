@@ -1,5 +1,5 @@
 /**
- * What the web app asks of one chat beyond its transcript: its activity, cost, summary, the tasks it handed out, its group-chat room, what a
+ * What the web app asks of one chat beyond its transcript: its activity, cost, summary, the tasks it handed out, what a
  * ```ui block of one of its messages holds, and renaming or deleting it. Everything is read and written as the signed-in owner, through the
  * application's tables, so row-level security decides what a person can reach.
  *
@@ -12,7 +12,6 @@ import { checkUiState } from "@pim/ui-lang";
 import { uiProgramsOf } from "../reply-blocks.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { App } from "@pim/app/app";
-import { addRoomMember, removeRoomMember, roomViews } from "../rooms.ts";
 import { BadRequestError, CapabilityUnavailableError, ConflictError, NotFoundError } from "@pim/app/errors";
 import { ok, type Route, route } from "@pim/app/http";
 import type { Principal } from "@pim/contracts/identity";
@@ -79,11 +78,6 @@ async function forkTitle(app: App, p: Principal, title: string | null): Promise<
 	return `${base} (fork #${Math.max(0, ...numbers) + 1})`;
 }
 
-/** The group chat's room: how its agents take turns and who besides its host is in it; null for a chat with one agent. */
-async function roomView(app: App, p: Principal, id: string) {
-	return (await roomViews(app, p.ownerId, [id])).get(id) ?? null;
-}
-
 type QueuedInput = { id: number; mode: "steer" | "followUp"; content: string | ({ type: string; text?: string })[] };
 
 const queuedText = (content: QueuedInput["content"]) => (typeof content === "string" ? content : content.flatMap((part) => (part.type === "text" ? [part.text ?? ""] : [])).join("\n"));
@@ -122,12 +116,10 @@ const taskView = (r: any) => ({
 	task: r.title as string, state: r.status as string, result: r.result as string | null, createdAt: ms(r.created_at), updatedAt: ms(r.updated_at),
 });
 
-/** The chat, the seats of its room, and every chat of a task they, or those they handed out in turn, started. */
+/** The chat and every chat of a task it, or those it handed out in turn, started. */
 const FAMILY = `WITH RECURSIVE family(chat) AS (
 	SELECT $1::uuid UNION
-	SELECT next.chat FROM family f CROSS JOIN LATERAL (
-		SELECT c.public_chat_id AS chat FROM pim_app.conversations c WHERE c.room_of = f.chat
-		UNION ALL SELECT t.task_chat FROM pim_app.tasks t WHERE t.started_by = f.chat AND t.task_chat IS NOT NULL) next)`;
+	SELECT t.task_chat FROM family f JOIN pim_app.tasks t ON t.started_by = f.chat AND t.task_chat IS NOT NULL)`;
 
 /** What a chat with nothing said in it offers to start with, before any model has read anything: Pim's own, in the person's language (English when it has no others), as in v1. */
 const STARTERS: Record<string, string[]> = { en: ["What can you do?", "Plan my week"], es: ["¿Qué puedes hacer?", "Planea mi semana"] };
@@ -334,8 +326,8 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const p = await principal();
 			const id = chatId(params[0]!);
 			const view = await sessionView(app, p, id);
-			const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT kind, room_of FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [id])).rows))[0];
-			if (chat.kind === "visit" || chat.kind === "group" || chat.room_of !== null) throw new BadRequestError("A chat with someone else's agent, or with several agents, can't be retried from a message");
+			const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT kind FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [id])).rows))[0];
+			if (chat.kind === "visit") throw new BadRequestError("A chat with someone else's agent can't be retried from a message");
 			const messages = (await transcriptPage(app.db.pool, p.ownerId, id)).messages.filter((m) => !m.partial);
 			const message = messages.find((m) => m.id === params[1]);
 			const said = message?.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
@@ -388,10 +380,9 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const { at, before } = (await json()) as { at?: unknown; before?: unknown };
 			const message = before ?? at;
 			if (typeof message !== "string" || (at !== undefined && before !== undefined)) throw new BadRequestError("Give either at or before: a message's id");
-			const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT agent_id, title, kind, room_of FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [id])).rows))[0];
+			const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT agent_id, title, kind FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [id])).rows))[0];
 			if (!chat) throw new NotFoundError("No such chat");
 			if (chat.kind === "visit") throw new BadRequestError("A chat with someone else's agent can't be forked");
-			if (chat.kind === "group" || chat.room_of !== null) throw new BadRequestError("A group chat can't be forked");
 			const point = await forkPoint(app, p, id, message, before !== undefined);
 			if (point === undefined) throw new BadRequestError(before !== undefined ? "before must be one of your messages in this chat" : "at must be one of the agent's messages in this chat");
 			const title = await forkTitle(app, p, chat.title);
@@ -423,51 +414,18 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			return ok({ id: Number(params[1]) });
 		}),
 
-		// ---- the chat list, without the seats of group chats ----
+		// ---- the chat list ----
 		route("GET", "/api/sessions", async ({ app, principal, url }) => {
 			const p = await principal();
 			await app.identity.authz.enforce(p, "api:read");
 			const limit = Number(url.searchParams.get("limit"));
 			const sessions = await app.conversations.list(p.ownerId, { archived: url.searchParams.get("archived") === "true", limit: Number.isInteger(limit) && limit > 0 ? limit : 100 });
-			const seats = new Set((await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT public_chat_id FROM pim_app.conversations WHERE room_of IS NOT NULL AND public_chat_id = ANY($1::uuid[])", [sessions.map((s) => s.id)])).rows)).map((r) => r.public_chat_id as string));
-			const shown = sessions.filter((s) => !seats.has(s.id));
 			// A chat is busy while a command is still in the inbox or while Live's projection reports an active run, matching `sessionView` and `POST /api/sessions/:id/compact`.
-			const projectedBusy = shown.length === 0 ? new Set<string>() : new Set((await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT chat_id FROM pim_projection.sidebar_session_projection WHERE chat_id = ANY($1::text[]) AND busy", [shown.map((s) => s.id)])).rows)).map((r) => r.chat_id as string));
+			const projectedBusy = sessions.length === 0 ? new Set<string>() : new Set((await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT chat_id FROM pim_projection.sidebar_session_projection WHERE chat_id = ANY($1::text[]) AND busy", [sessions.map((s) => s.id)])).rows)).map((r) => r.chat_id as string));
 			// Reading the list names one untitled chat, as reading the sidebar does.
-			const named = url.searchParams.get("archived") === "true" ? null : await nameOneUntitled(app, process.env, p, shown);
-			if (named) for (const s of shown) if (s.id === named.id) s.title = named.title;
-			const rooms = await roomViews(app, p.ownerId, shown.map((s) => s.id));
-			return ok({ sessions: shown.map((s) => ({ ...s, busy: s.busy || projectedBusy.has(s.id), room: rooms.get(s.id) ?? null })) });
-		}),
-
-		// ---- a group chat's room ----
-		route("POST", "/api/sessions/:id/room/members", async ({ app, principal, params, json }) => {
-			const p = await principal();
-			const id = chatId(params[0]!);
-			await addRoomMember(app, p, id, String((await json()).agent ?? ""));
-			return ok({ room: await roomView(app, p, id) }, 201);
-		}),
-		// How the agents of a group chat take turns: when mentioned (the default), or whenever the person speaks.
-		route("PUT", "/api/sessions/:id/room", async ({ app, principal, params, json }) => {
-			const p = await principal();
-			await app.identity.authz.enforce(p, "api:write");
-			const id = chatId(params[0]!);
-			const mode = (await json()).mode;
-			if (mode !== "mentions" && mode !== "open") throw new BadRequestError("mode is mentions or open");
-			const changed = await app.db.owner(p.ownerId, async (tx) => (await tx.query("UPDATE pim_app.conversations SET room_mode = $2 WHERE public_chat_id = $1 AND deleted_at IS NULL AND room_of IS NULL AND EXISTS (SELECT 1 FROM pim_app.room_members WHERE public_chat_id = $1)", [id, mode])).rowCount);
-			if (!changed) throw new NotFoundError("This chat is not a group chat");
-			return ok({ room: await roomView(app, p, id) });
-		}),
-		route("DELETE", "/api/sessions/:id/room/members/:agent", async ({ app, principal, params }) => {
-			const p = await principal();
-			const id = chatId(params[0]!);
-			await removeRoomMember(app, p, id, params[1]!);
-			return ok({ room: await roomView(app, p, id) });
-		}),
-		// A held run is the runtime's to try again; the room is answered as it stands.
-		route("POST", "/api/sessions/:id/room/members/:agent/retry", async ({ app, principal, params }) => {
-			const p = await principal();
-			return ok({ room: await roomView(app, p, chatId(params[0]!)) });
+			const named = url.searchParams.get("archived") === "true" ? null : await nameOneUntitled(app, process.env, p, sessions);
+			if (named) for (const s of sessions) if (s.id === named.id) s.title = named.title;
+			return ok({ sessions: sessions.map((s) => ({ ...s, busy: s.busy || projectedBusy.has(s.id) })) });
 		}),
 
 		// ---- what a ```ui block of a message holds ----

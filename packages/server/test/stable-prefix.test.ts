@@ -16,7 +16,7 @@ const history = [
 	{ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "send_to_user", arguments: { text: "hi" } }], api: "openai-completions", provider: "p", model: "m", usage, stopReason: "toolUse", timestamp: 3 },
 	{ role: "toolResult", toolCallId: "t1", toolName: "send_to_user", content: [{ type: "text", text: "sent" }], isError: false, timestamp: 4 },
 ];
-const first = system({ agent: tagged("agent", "You are Pim."), memory: tagged("memory", "- [1] likes tea"), room: tagged("room", "Run a 5k") }, { toolsAdded: [tool] });
+const first = system({ agent: tagged("agent", "You are Pim."), memory: tagged("memory", "- [1] likes tea") }, { toolsAdded: [tool] });
 const memoryV2 = system({ memory: tagged("memory", "- [1] likes tea\n- [2] moved to Oslo") });
 const at = (messages: any[]) => ({ messages });
 const resolved = (context: { messages: any[] }): any[] => resolveTranscript(context as never, false).messages;
@@ -38,14 +38,13 @@ describe("the start of a request when memory changes", () => {
 	it("leaves the system message as it was and puts the change where the harness stored it, once", () => {
 		const before = request([first, ...history]);
 		// The harness writes the patch after the tool result the next model call answers, and the model's next answer follows it.
-		const after = request([first, ...history, memoryV2, system({ room: null })]);
+		const after = request([first, ...history, memoryV2]);
 		expect(JSON.stringify(after.slice(0, before.length))).toBe(JSON.stringify(before));
 		expect(after).toHaveLength(before.length + 1);
 		const update = after[after.length - 1];
 		expect(update.role).toBe("user");
 		expect(update.content).toContain("- [2] moved to Oslo");
-		expect(update.content).toContain("<room>\nNothing now.\n</room>");
-		expect(update.content).not.toContain("likes tea\n</memory>\n\n<room>");
+		expect(update.content).not.toContain("<agent>");
 	});
 
 	it("shares the whole earlier request, the update included, with every request after it", () => {
@@ -68,8 +67,8 @@ describe("the start of a request when memory changes", () => {
 		expect(updates(four)).toHaveLength(2);
 		expect(older.content).toContain("moved to Oslo");
 		expect(newer.content).toContain("has a dog");
-		// The room did not change after the first update, so the second does not carry it.
-		expect(newer.content).not.toContain("<room>");
+		// The memory is all that ever changes, so an update carries nothing else.
+		expect(newer.content).not.toContain("<agent>");
 		expect(four.indexOf(newer)).toBe(four.length - 1);
 	});
 
@@ -102,8 +101,8 @@ describe("the start of a request when memory changes", () => {
 	});
 
 	it("tells of a section that first appears later", () => {
-		const bare = system({ agent: tagged("agent", "You are Pim."), memory: tagged("memory", "none") }, { toolsAdded: [tool] });
-		const out = withStablePrefix(at([bare, ...history, system({ room: tagged("room", "Learn Norwegian") })]) as any).messages;
+		const bare = system({ agent: tagged("agent", "You are Pim.") }, { toolsAdded: [tool] });
+		const out = withStablePrefix(at([bare, ...history, system({ memory: tagged("memory", "Learn Norwegian") })]) as any).messages;
 		expect(out[0].sections).toEqual(bare.sections);
 		expect(out[out.length - 1].content).toContain("Learn Norwegian");
 	});

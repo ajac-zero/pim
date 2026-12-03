@@ -50,7 +50,7 @@ import { canvasSessions, requestReveal } from "~/lib/canvas-live";
 import { pim, type UserContent } from "~/lib/pim-api";
 import { pimClient, textOf, usePimClient } from "~/lib/pim-client";
 import { modelError } from "~/lib/pim-view";
-import { agentsQuery, sessionsQuery, suggestionsQuery } from "~/lib/queries";
+import { sessionsQuery, suggestionsQuery } from "~/lib/queries";
 import { useTabs } from "~/lib/tabs";
 import { cn } from "~/lib/utils";
 
@@ -216,10 +216,6 @@ function ChatPage() {
     ) : undefined;
   const { data: sessions } = useQuery(sessionsQuery());
   const session = sessions?.find((candidate) => candidate.id === sessionId);
-  const { data: agents } = useQuery(agentsQuery());
-  // In a group chat, Stop stops every agent at work in it.
-  const roomBusy =
-    session?.room?.members.some((member) => member.busy) ?? false;
 
   // The socket outlives this page, so notifications and approvals keep
   // arriving elsewhere in the app; it switches when another chat opens.
@@ -295,14 +291,12 @@ function ChatPage() {
   );
 
   // What to say next, after a response of an agent's own chat.
-  const alone =
-    !!session?.agent && !session.visit && !session.room?.members.length;
+  const alone = !!session?.agent && !session.visit;
   const settled =
     ready &&
     loaded &&
     alone &&
     !view.running &&
-    !roomBusy &&
     pending.length === 0 &&
     view.error === null &&
     view.retry === null &&
@@ -438,8 +432,6 @@ function ChatPage() {
                 sessionId={sessionId}
                 synced={synced}
                 visit={session?.visit?.username}
-                host={session?.agent}
-                room={session?.room}
                 startedBy={session?.startedBy}
                 continuedFrom={session?.continuedFrom}
                 view={view}
@@ -499,10 +491,7 @@ function ChatPage() {
                 className="pointer-events-auto relative w-full max-w-4xl px-4"
               >
                 {ready && (
-                  <LiveButtons
-                    sessionId={sessionId}
-                    working={view.running || roomBusy}
-                  />
+                  <LiveButtons sessionId={sessionId} working={view.running} />
                 )}
                 <QueuedMessages sessionId={sessionId} queue={view.queue} />
                 <Composer
@@ -513,30 +502,14 @@ function ChatPage() {
                   placeholder={
                     session?.visit
                       ? t("messageVisit", { username: session.visit.username })
-                      : session?.room?.members.length
-                        ? t("messageRoom")
-                        : session?.agent
-                          ? t("messageAgent", { name: session.agent.name })
-                          : undefined
+                      : session?.agent
+                        ? t("messageAgent", { name: session.agent.name })
+                        : undefined
                   }
                   onStop={stop}
-                  busy={ready && (view.running || roomBusy)}
-                  mentions={
-                    session?.agent && session.room?.members.length
-                      ? agents?.filter(
-                          (agent) =>
-                            agent.id === session.agent?.id ||
-                            session.room?.members.some(
-                              (member) => member.id === agent.id,
-                            ),
-                        )
-                      : undefined
-                  }
-                  // A group chat chooses each agent's model in its header menu.
+                  busy={ready && view.running}
                   agent={
-                    session?.visit || session?.room?.members.length
-                      ? undefined
-                      : (session?.agent ?? undefined)
+                    session?.visit ? undefined : (session?.agent ?? undefined)
                   }
                   session={sessionId}
                   disabled={!ready}

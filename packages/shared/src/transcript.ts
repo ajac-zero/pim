@@ -34,10 +34,10 @@ export function outOfOutputTokens(limit: number): string {
 
 /**
  * Whether the agent owes the person a reply, from the transcript a request is about to send: the last real input that is not background work (which may stay silent) and
- * not skipped (`skip`: what others said in a room that was not for this agent), unless a finishing, successful `send_to_user` has answered it since. Also how many delivery
+ * unless a finishing, successful `send_to_user` has answered it since. Also how many delivery
  * and length reminders came after that input.
  */
-export function deliveryOwed(messages: readonly Message[], skip: (input: string) => boolean = () => false): { required: boolean; reminders: number; truncations: number } {
+export function deliveryOwed(messages: readonly Message[]): { required: boolean; reminders: number; truncations: number } {
 	let required = false;
 	let reminders = 0;
 	let truncations = 0;
@@ -60,7 +60,6 @@ export function deliveryOwed(messages: readonly Message[], skip: (input: string)
 				truncations++;
 				continue;
 			}
-			if (skip(input)) continue;
 			// Background work may deliberately stay silent.
 			required = !/^\[(?:Scheduled task|Approval |Connector event\]|Team:|Chat with |Coding thread [^\]\n]+\] Stalled:)/.test(input);
 			reminders = 0;
@@ -100,15 +99,14 @@ export const NOTICE_PREFIXES = [
 	[/^\[Trigger "[^\n]*" [^\]\s]+\]\s*/, "schedule"],
 	[/^\[(?:Connector|App) event\]\s*/, "event"],
 	[/^\[Task update\]\s*/, "task"],
-	[/^\[Room\]\s*/, "room"],
 	[/^\[Coding thread [^\]\n]+\]\s*/, "coding"],
 ] as const;
 
 /** How a message starts that tells an agent a coding thread it started ended a turn (see ./coding/supervisor.ts). */
 export const CODING_EVENT = /^\[Coding thread /;
 
-/** How a message starts that another agent in a group chat said, with its name (see ./rooms.ts). */
-export const ROOM_POST = /^\[From ([^\]\n]+)\]\n?/;
+/** How a message starts that another agent put in a task's chat, with its name: the task it handed over (`delegateTasks` in `@pim/app/conversations`). */
+export const HANDOFF = /^\[From ([^\]\n]+)\]\n?/;
 
 /** How the text part starts that Pim puts before the person's message when files the agent saw changed since its last turn (see ./file-changes.ts); the person's own message follows it, and the app shows only that. */
 export const FILE_CHANGES = "[Files you changed since your last turn]";
@@ -121,7 +119,7 @@ export function withoutFileChanges<T extends string | readonly (TextContent | Im
 
 /** Whether a user-role message's text is the person's own, rather than something Pim or another agent gave the agent. */
 export function fromPerson(text: string): boolean {
-	if (isDeliveryReminder(text) || text.startsWith(INTRODUCTION) || ROOM_POST.test(text)) return false;
+	if (isDeliveryReminder(text) || text.startsWith(INTRODUCTION) || HANDOFF.test(text)) return false;
 	return NOTICE_PREFIXES.every(([prefix]) => !prefix.test(text));
 }
 
@@ -186,7 +184,7 @@ const textOfUser = (message: Extract<Message, { role: "user" }>): string => (typ
 /**
  * The provenance of each `send_to_user` call of the last entry, from the conversation's entries in order up to and including it; undefined when the entries do not yet reach back to a
  * boundary and `edge` is `more`, for the caller to read older ones. The work toward a message is every successful request (`stop` or `toolUse`) since the last thing that opened new work:
- * a person's message, a notice, another agent's post, a context reset, or the message sent before. A compaction is not one, and entries a retry left out are not seen. A request counts once,
+ * a person's message, a notice, another agent's handoff, a context reset, or the message sent before. A compaction is not one, and entries a retry left out are not seen. A request counts once,
  * by its entry; its sends share one provenance, and a request that sent counts toward the next message only if it also made another tool call, whose result that message rests on.
  */
 export function sendProvenance(entries: readonly EntryRecord[], edge: ProvenanceEdge): Record<string, Provenance> | undefined {
@@ -214,7 +212,7 @@ export function sendProvenance(entries: readonly EntryRecord[], edge: Provenance
 			if (m.isError) failedSends.add(m.toolCallId);
 		} else if (m.role === "user") {
 			const text = textOfUser(m);
-			// The harness's own prompts open nothing; whatever else a user-role message says, the person or Pim or another agent, starts new work.
+			// The harness's own prompts open nothing; whatever else a user-role message says, the person or Pim, starts new work.
 			if (!isDeliveryReminder(text) && !text.startsWith(INTRODUCTION)) settled = true;
 		} else if (m.role === "assistant" && ok(m)) {
 			const delivered = m.content.some((part) => part.type === "toolCall" && part.name === "send_to_user" && !failedSends.has(part.id) && typeof (part.arguments as { message?: unknown } | undefined)?.message === "string" && (part.arguments as { message: string }).message !== "");
@@ -259,8 +257,6 @@ export type TranscriptMessage = {
 	readonly role: "user" | "assistant" | "tool" | "notice";
 	/** An assistant message's model, as it was recorded when the request ran; absent when it was not recorded, which is not the chat's current model. */
 	readonly model?: ModelIdentity;
-	/** A message another agent said in a group chat, as it reached this chat: the models behind it, carried from the chat where it was written, never in its text. */
-	readonly provenance?: Provenance;
 	readonly parts: readonly MessagePart[];
 	readonly timestamp: number;
 	readonly stopReason?: string;
@@ -382,9 +378,8 @@ export function projectEntries(entries: readonly EntryRecord[]): TranscriptMessa
 }
 
 
-/** A projected message with the provenance the server worked out for it: each `send_to_user` call of an assistant message by its id, or what a post in a group chat carries. */
-export function withProvenance(message: TranscriptMessage, calls: Readonly<Record<string, Provenance>> | undefined, post?: Provenance): TranscriptMessage {
-	if (post !== undefined && message.role === "user") return { ...message, provenance: post };
+/** A projected message with the provenance the server worked out for it: each `send_to_user` call of an assistant message by its id. */
+export function withProvenance(message: TranscriptMessage, calls: Readonly<Record<string, Provenance>> | undefined): TranscriptMessage {
 	if (calls === undefined || message.role !== "assistant") return message;
 	return { ...message, parts: message.parts.map((part) => (part.type === "tool-call" && calls[part.id] !== undefined ? { ...part, provenance: calls[part.id]! } : part)) };
 }

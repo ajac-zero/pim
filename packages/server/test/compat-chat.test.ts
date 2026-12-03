@@ -854,33 +854,6 @@ describe("a chat an agent started for a task", () => {
 	});
 });
 
-describe("a group chat's room", () => {
-	it("takes its mode from the person, and runs each agent besides the host on a model chosen for its seat alone", async () => {
-		const owner = (await stack.admin.query("SELECT owner_id FROM pim_app.accounts WHERE username = 'ada'")).rows[0].owner_id as string;
-		const guest = (await call(ada, "POST", "/api/agents", { name: "Coach", role: "Coach", description: "Coaches" })).body;
-		expect(guest).toMatchObject({ role: "Coach", description: "Coaches" });
-		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Room" })).body.id as string;
-		// A chat with one agent is no room: it has no mode, and its agents have no seats.
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/room`, { mode: "open" })).status).toBe(404);
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/room/members/${guest.id}/model`, { provider: "gateway", id: "u1" })).status).toBe(404);
-		expect((await call(ada, "POST", `/api/sessions/${chat}/room/members`, { agent: guest.id })).status).toBe(201);
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/room`, { mode: "sideways" })).status).toBe(400);
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/room`, { mode: "open" })).body.room).toMatchObject({ mode: "open" });
-		expect((await call(bob, "PUT", `/api/sessions/${chat}/room`, { mode: "mentions" })).status).toBe(404);
-		const member = async () => (await call(ada, "GET", "/api/sessions")).body.sessions.find((s: { id: string }) => s.id === chat).room.members[0];
-		expect(await member()).toMatchObject({ id: guest.id, model: { override: false } });
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/room/members/${guest.id}/model`, { provider: "gateway", id: "nope" })).status).toBe(400);
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/room/members/${guest.id}/model`, { provider: "gateway", id: "u1" })).body).toMatchObject({ model: { provider: "gateway", id: "u1" } });
-		// The seat is a chat of its own, so its model is the one the Runner reads for it; the host's is untouched.
-		const seat = (await stack.admin.query("SELECT seat_chat_id FROM pim_app.room_members WHERE public_chat_id = $1", [chat])).rows[0].seat_chat_id as string;
-		expect((await stack.admin.query("SELECT pim_app.runner_context($1, $2) AS c", [owner, seat])).rows[0].c.chat_model).toEqual({ provider: "gateway", id: "u1" });
-		expect((await stack.admin.query("SELECT pim_app.runner_context($1, $2) AS c", [owner, chat])).rows[0].c.chat_model).toBeNull();
-		expect(await member()).toMatchObject({ model: { model: { provider: "gateway", id: "u1" }, override: true } });
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/room/members/${guest.id}/model`, { provider: null, id: null })).status).toBe(200);
-		expect(await member()).toMatchObject({ model: { override: false } });
-	});
-});
-
 describe("joining, API tokens and the deployment screen", () => {
 	let people: Server;
 	let origin: string;

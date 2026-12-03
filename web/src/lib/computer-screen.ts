@@ -261,6 +261,8 @@ export const LOCKED_KEYS = [
 
 /** The least time between two requests for another size of the desktop, as its container is dragged to one. */
 const RESIZE_MS = 300;
+/** The most pixels asked of a desktop's picture, which software H.264 encodes live: a larger space is asked for at this size in its shape. */
+const MAX_DESKTOP_PX = { width: 2560, height: 1600 };
 
 /** The parts of the browser's Keyboard Lock API that this uses; not every browser has it. */
 type KeyboardLock = { lock?(keys?: string[]): Promise<void>; unlock?(): void };
@@ -351,8 +353,10 @@ export class ComputerScreen {
   #locked = false;
   /** Whether the stream takes `resize` (it says so in its `hello`), the size last asked for and last sent, and when. */
   #resizable = false;
-  #wanted: { width: number; height: number } | null = null;
-  #sentSize: { width: number; height: number } | null = null;
+  /** Whether it takes `scale` too (`resize_scale.v1`): one that doesn't would make a display twice the size at scale 1, with everything on it half as large. */
+  #scalable = false;
+  #wanted: { width: number; height: number; scale: 1 | 2 } | null = null;
+  #sentSize: { width: number; height: number; scale: 1 | 2 } | null = null;
   #resizedAt = Number.NEGATIVE_INFINITY;
   #resizeTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #onFullscreen = () => this.#syncKeyboardLock();
@@ -438,12 +442,24 @@ export class ComputerScreen {
   }
 
   /**
-   * Asks for the desktop to be this size, in pixels, which a stream that can (its `hello` says `resize.v1`) does by making its display that size; at
-   * most one request in `RESIZE_MS`, the last of those made in it, so dragging the container's edge is not a request for every pixel.
+   * Asks for the desktop to fill this size, in CSS pixels, which a stream that can (its `hello` says `resize.v1`) does by making its display that size; at
+   * most one request in `RESIZE_MS`, the last of those made in it, so dragging the container's edge is not a request for every pixel. On a HiDPI screen
+   * (a device pixel ratio of 1.5 or more) and a stream that takes `scale` (`resize_scale.v1`) the display is asked for in device pixels, at scale 2: a whole number, since apps scale by whole numbers, and
+   * the picture is sharp rather than a smaller one stretched.
    */
   sendResize(width: number, height: number): void {
     if (!(width > 0 && height > 0)) return;
-    this.#wanted = { width: Math.round(width), height: Math.round(height) };
+    const scale = this.#scalable && window.devicePixelRatio >= 1.5 ? 2 : 1;
+    const fit = Math.min(
+      1,
+      MAX_DESKTOP_PX.width / (width * scale),
+      MAX_DESKTOP_PX.height / (height * scale),
+    );
+    this.#wanted = {
+      width: Math.round(width * scale * fit),
+      height: Math.round(height * scale * fit),
+      scale,
+    };
     this.#flushResize();
   }
 
@@ -457,7 +473,8 @@ export class ComputerScreen {
       return;
     if (
       this.#sentSize?.width === wanted.width &&
-      this.#sentSize.height === wanted.height
+      this.#sentSize.height === wanted.height &&
+      this.#sentSize.scale === wanted.scale
     )
       return;
     const wait = RESIZE_MS - (performance.now() - this.#resizedAt);
@@ -473,6 +490,7 @@ export class ComputerScreen {
     this.#control("resize", {
       width_px: wanted.width,
       height_px: wanted.height,
+      scale: wanted.scale,
     });
   }
 
@@ -538,6 +556,7 @@ export class ComputerScreen {
         : [];
       this.#acks = capabilities.includes("frame_ack.v1");
       this.#resizable = capabilities.includes("resize.v1");
+      this.#scalable = capabilities.includes("resize_scale.v1");
       this.#sentSize = null;
       this.#flushResize();
     } else if (message.type === "session_opened") {

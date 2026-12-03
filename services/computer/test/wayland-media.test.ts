@@ -392,7 +392,7 @@ describe("the Wayland bridge", () => {
 		expect(r.spawned).toEqual([]);
 		const viewer = await watch(r);
 		expect(viewer.texts().map((m) => m.type)).toEqual(["hello", "session_opened"]);
-		expect(viewer.texts()[0]?.payload).toEqual({ capabilities: ["frame_ack.v1", "resize.v1"] });
+		expect(viewer.texts()[0]?.payload).toEqual({ capabilities: ["frame_ack.v1", "resize.v1", "resize_scale.v1"] });
 		expect(viewer.texts()[1]?.payload).toMatchObject({ geometry: { width_px: 1920, height_px: 1080 } });
 		expect(viewer.texts()[1]?.payload.session_id).toMatch(/^[0-9a-f-]{36}$/);
 		// wf-recorder records the output sway has, to the standard output, as H.264 that lets a viewer begin.
@@ -633,7 +633,7 @@ describe("the Wayland bridge", () => {
 		encode(r, keyframe);
 		viewer.send("resize", { width_px: 1001, height_px: 601 });
 		await vi.advanceTimersByTimeAsync(10);
-		expect(r.runs.at(-1)).toEqual({ command: "wlr-randr", args: ["--output", "HEADLESS-2", "--on", "--custom-mode", "1000x600"] });
+		expect(r.runs.at(-1)).toEqual({ command: "wlr-randr", args: ["--output", "HEADLESS-2", "--on", "--custom-mode", "1000x600", "--scale", "1"] });
 		expect(r.encoders()).toHaveLength(2);
 		expect(r.encoders()[0]?.child.killed).toBe(true);
 		encode(r, keyframe, delta);
@@ -649,6 +649,42 @@ describe("the Wayland bridge", () => {
 		await vi.advanceTimersByTimeAsync(10);
 		expect(r.encoders()).toHaveLength(encoders);
 		expect(r.runs.filter((run) => run.command === "wlr-randr" && run.args.includes("--custom-mode"))).toHaveLength(1);
+	});
+
+	it("sets the output's scale with its size, and again for a new scale at the same size; only 1 and 2 are scales", async () => {
+		const r = rig();
+		const viewer = await watch(r);
+		encode(r, keyframe);
+		const modes = () => r.runs.filter((run) => run.command === "wlr-randr" && run.args.includes("--custom-mode")).map((run) => run.args.slice(3).join(" "));
+		viewer.send("resize", { width_px: 2252, height_px: 1408, scale: 2 });
+		await vi.advanceTimersByTimeAsync(10);
+		expect(modes()).toEqual(["--custom-mode 2252x1408 --scale 2"]);
+		encode(r, keyframe, delta);
+		expect(viewer.frames().at(-1)).toMatchObject({ width_px: 2252, height_px: 1408 });
+		// The pointer is a fraction of the output's pixels, whatever its scale: the last pixel is the corner.
+		viewer.send("interactive_input", { session_id: viewer.session(), first_sequence: 1, events: [{ kind: "pointer", phase: "move", button: null, x_normalized: 1, y_normalized: 0.5 }] });
+		await vi.advanceTimersByTimeAsync(10);
+		expect(r.injected).toEqual(["pointer 2251,704"]);
+		// The same size and scale does nothing; the same size at another scale is a resize; a scale that is neither 1 nor 2 is 1 (a fraction would blur GTK 3).
+		for (const resize of [
+			{ width_px: 2252, height_px: 1408, scale: 2 },
+			{ width_px: 2252, height_px: 1408, scale: 1 },
+			{ width_px: 1000, height_px: 600, scale: 1.25 },
+			{ width_px: 1000, height_px: 600, scale: "2" },
+		]) {
+			viewer.send("resize", resize);
+			await vi.advanceTimersByTimeAsync(10);
+		}
+		expect(modes()).toEqual(["--custom-mode 2252x1408 --scale 2", "--custom-mode 2252x1408 --scale 1", "--custom-mode 1000x600 --scale 1"]);
+	});
+
+	it("starts from the scale the output already has, so a resize that changes only that is not skipped", async () => {
+		const r = rig({ outputs: JSON.stringify([{ name: "HEADLESS-2", scale: 2, modes: [{ width: 1000, height: 600, current: true }] }]) });
+		const viewer = await watch(r);
+		viewer.send("resize", { width_px: 1000, height_px: 600, scale: 2 });
+		viewer.send("resize", { width_px: 1000, height_px: 600, scale: 1 });
+		await vi.advanceTimersByTimeAsync(10);
+		expect(r.runs.filter((run) => run.args.includes("--custom-mode")).map((run) => run.args.at(-1))).toEqual(["1"]);
 	});
 
 	it("puts what the viewer copies on the desktop's clipboard", async () => {

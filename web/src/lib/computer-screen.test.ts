@@ -388,7 +388,7 @@ describe("the desktop's keyboard and size", () => {
     expect(socket.asked("resize")).toEqual([]);
     socket.say("hello", { capabilities: ["frame_ack.v1", "resize.v1"] });
     expect(socket.asked("resize").map((m) => m.payload)).toEqual([
-      { width_px: 1200, height_px: 750 },
+      { width_px: 1200, height_px: 750, scale: 1 },
     ]);
     // Dragging an edge: the requests in between collapse into the last, sent when the wait is over.
     screen.sendResize(1100, 700);
@@ -403,7 +403,7 @@ describe("the desktop's keyboard and size", () => {
         .asked("resize")
         .map((m) => m.payload)
         .at(-1),
-    ).toEqual({ width_px: 900, height_px: 600 });
+    ).toEqual({ width_px: 900, height_px: 600, scale: 1 });
     expect(socket.asked("resize")).toHaveLength(2);
     // The same size again, or nonsense, is not a request.
     screen.sendResize(900, 600);
@@ -411,6 +411,61 @@ describe("the desktop's keyboard and size", () => {
     screen.sendResize(Number.NaN, 600);
     vi.advanceTimersByTime(1_000);
     expect(socket.asked("resize")).toHaveLength(2);
+  });
+
+  describe("on a HiDPI screen", () => {
+    const ratio = window.devicePixelRatio;
+    afterEach(() => {
+      vi.stubGlobal("devicePixelRatio", ratio);
+    });
+    const hidpi = (value: number) => vi.stubGlobal("devicePixelRatio", value);
+
+    it("asks for device pixels at scale 2 where the stream takes a scale, in whole numbers however fractional the ratio", () => {
+      hidpi(1.75);
+      socket.say("hello", {
+        capabilities: ["frame_ack.v1", "resize.v1", "resize_scale.v1"],
+      });
+      screen.sendResize(1126, 704);
+      expect(socket.asked("resize").at(-1)?.payload).toEqual({
+        width_px: 2252,
+        height_px: 1408,
+        scale: 2,
+      });
+      // Below 1.5 there is no sharpness to gain from a second pixel: it stays 1.
+      hidpi(1.25);
+      vi.advanceTimersByTime(300);
+      screen.sendResize(1000, 600);
+      expect(socket.asked("resize").at(-1)?.payload).toEqual({
+        width_px: 1000,
+        height_px: 600,
+        scale: 1,
+      });
+    });
+
+    it("keeps the picture within what software H.264 encodes live, in the space's shape", () => {
+      hidpi(2);
+      socket.say("hello", {
+        capabilities: ["frame_ack.v1", "resize.v1", "resize_scale.v1"],
+      });
+      // 1728×1117 CSS pixels would be 3456×2234: it is cut to 2475×1600 (the display makes it even), the shape of the space, at scale 2.
+      screen.sendResize(1728, 1117);
+      expect(socket.asked("resize").at(-1)?.payload).toEqual({
+        width_px: 2475,
+        height_px: 1600,
+        scale: 2,
+      });
+    });
+
+    it("asks in CSS pixels at scale 1 of a stream that takes no scale, which would make a display twice the size with everything on it half as large", () => {
+      hidpi(2);
+      socket.say("hello", { capabilities: ["frame_ack.v1", "resize.v1"] });
+      screen.sendResize(1126, 704);
+      expect(socket.asked("resize").at(-1)?.payload).toEqual({
+        width_px: 1126,
+        height_px: 704,
+        scale: 1,
+      });
+    });
   });
 
   it("doesn't ask a stream that doesn't take it", () => {

@@ -4,9 +4,9 @@
  * streams its desktop too. pim-computer opens it for a display whose environment has a `WAYLAND_DISPLAY` (`DisplayClient.screenOf`).
  *
  * The wire, as the app reads it:
- *   - text messages `{type, payload}`. This side sends `hello` (`capabilities: ["frame_ack.v1", "resize.v1"]`: the second says `resize` is taken, which is how the app knows to send it) and `session_opened` (`session_id`, `geometry`) first; and
+ *   - text messages `{type, payload}`. This side sends `hello` (`capabilities: ["frame_ack.v1", "resize.v1", "resize_scale.v1"]`: the second says `resize` is taken, which is how the app knows to send it, and the third that it takes `scale` with it) and `session_opened` (`session_id`, `geometry`) first; and
  *     `pim_clipboard_text` when the desktop's clipboard changes. The app sends `interactive_input` (`session_id`, `first_sequence`, `events`), `frame_ack`,
- *     `request_keyframe`, `resize` (`width_px`, `height_px`) and `clipboard_set` (`text`).
+ *     `request_keyframe`, `resize` (`width_px` and `height_px`, in the output's pixels, and `scale`, 1 or 2) and `clipboard_set` (`text`).
  *   - binary packets, which are video: two big-endian lengths (of the header and of the payload), the JSON header `{direction: "video", message: VideoFrame}`,
  *     and one H.264 access unit in Annex B form.
  *
@@ -295,8 +295,8 @@ export type InputRequest =
 /** A window as the input helper lists it (the toplevels of zwlr_foreign_toplevel_management_v1): `states` are `maximized`, `minimized`, `activated` and `fullscreen`. */
 export type ToplevelWindow = { id: number; title: string; app_id: string; states: string[] };
 
-/** What the input helper answers: `ok`, or an `error` that says why not, and for `windows` the list and the output's size. */
-export type InputAnswer = { ok?: boolean; error?: string; output?: Geometry | null; windows?: ToplevelWindow[] };
+/** What the input helper answers: `ok`, or an `error` that says why not, and for `windows` the list and the output's size and scale. */
+export type InputAnswer = { ok?: boolean; error?: string; output?: (Geometry & { scale?: number }) | null; windows?: ToplevelWindow[] };
 
 /** Asks the input helper of the display whose socket is `socketPath` (its `PIM_INPUT_SOCKET`): one request on a line, one answer; undefined where there is none. */
 export function askInputHelper(socketPath: string | undefined, request: InputRequest): Promise<InputAnswer | undefined> {
@@ -492,6 +492,11 @@ const DEFAULT_OUTPUT = "HEADLESS-1";
 
 export type Geometry = { width: number; height: number };
 
+/** An output's integer scale: 2 on a HiDPI screen, where the app sends it, and otherwise 1 (a fraction blurs GTK 3, which scales by whole numbers). */
+export function outputScale(scale: unknown): 1 | 2 {
+	return typeof scale === "number" && scale >= 1.5 ? 2 : 1;
+}
+
 /** An output's size: even, as 4:2:0 video is, and within what an encoder and a browser take. */
 export function outputSize(width: number, height: number): Geometry | null {
 	if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
@@ -504,7 +509,7 @@ export function wfRecorderArgs(output: string): string[] {
 	return [
 		// One filter string sets the rate and the pixel format: wf-recorder 0.3 (Debian bookworm) lets `-F` override `-x`, and then gives libx264's baseline profile 4:4:4, which it refuses.
 		"-o", output, "-c", "libx264", "-m", "h264", "-F", `fps=${FRAMES_PER_SECOND},format=yuv420p`,
-		"-p", "preset=ultrafast", "-p", "tune=zerolatency", "-p", "profile=baseline", "-p", `g=${KEYFRAME_EVERY}`, "-p", "crf=26",
+		"-p", "preset=ultrafast", "-p", "tune=zerolatency", "-p", "profile=baseline", "-p", `g=${KEYFRAME_EVERY}`, "-p", "crf=18",
 		"-f", VIDEO_URL,
 	];
 }
@@ -513,7 +518,7 @@ export function wfRecorderArgs(output: string): string[] {
 export function ffmpegArgs(): string[] {
 	return [
 		"-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-framerate", String(FRAMES_PER_SECOND), "-c:v", "ppm", "-i", "-",
-		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-g", String(KEYFRAME_EVERY), "-crf", "26",
+		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-g", String(KEYFRAME_EVERY), "-crf", "18",
 		"-flush_packets", "1", "-f", "h264", "-",
 	];
 }
@@ -541,6 +546,7 @@ export class WaylandBridge {
 	readonly #viewers = new Set<Viewer>();
 	#output = DEFAULT_OUTPUT;
 	#geometry: Geometry = { width: 1280, height: 800 };
+	#scale: 1 | 2 = 1;
 	#encoder: "wf-recorder" | "grim" | null | undefined;
 	#capture: { child: Child; stop(): void } | null = null;
 	#generation = 0;
@@ -598,7 +604,7 @@ export class WaylandBridge {
 		// Deferred past this call's return, so the app has the answer to screen_open (and its handler) before the first message, even from a relay that registers the stream late.
 		setImmediate(() => {
 			if (!this.#viewers.has(viewer)) return;
-			this.#say(viewer, "hello", { capabilities: ["frame_ack.v1", "resize.v1"] });
+			this.#say(viewer, "hello", { capabilities: ["frame_ack.v1", "resize.v1", "resize_scale.v1"] });
 			this.#say(viewer, "session_opened", { session_id: viewer.id, geometry: { width_px: this.#geometry.width, height_px: this.#geometry.height } });
 			if (!this.#capture) {
 				this.#startCapture();
@@ -616,8 +622,9 @@ export class WaylandBridge {
 		this.#encoder = (await this.#host.has("wf-recorder")) ? "wf-recorder" : (await this.#host.has("grim")) && (await this.#host.has("ffmpeg")) ? "grim" : null;
 		const outputs = await this.#host.run("wlr-randr", ["--json"]);
 		try {
-			const first = (JSON.parse(outputs.output) as { name?: string; modes?: { width: number; height: number; current?: boolean }[] }[])[0];
+			const first = (JSON.parse(outputs.output) as { name?: string; scale?: number; modes?: { width: number; height: number; current?: boolean }[] }[])[0];
 			if (first?.name) this.#output = first.name;
+			this.#scale = outputScale(first?.scale);
 			const mode = first?.modes?.find((m) => m.current);
 			const size = mode ? outputSize(mode.width, mode.height) : null;
 			if (size) this.#geometry = size;
@@ -815,7 +822,7 @@ export class WaylandBridge {
 				if (payload.session_id === viewer.id && Array.isArray(payload.events)) this.#enqueue(payload.events as InputEvent[]);
 				break;
 			case "resize":
-				if (typeof payload.width_px === "number" && typeof payload.height_px === "number") void this.#resize(payload.width_px, payload.height_px);
+				if (typeof payload.width_px === "number" && typeof payload.height_px === "number") void this.#resize(payload.width_px, payload.height_px, outputScale(payload.scale));
 				break;
 			case "clipboard_set":
 				if (typeof payload.text === "string") void this.#setClipboard(payload.text);
@@ -825,12 +832,14 @@ export class WaylandBridge {
 
 	// ---- Resizing ----
 
-	async #resize(width: number, height: number): Promise<void> {
+	/** Makes the output `width`×`height` pixels at `scale`: the pixels are the picture's, and apps lay themselves out in `scale` times fewer. */
+	async #resize(width: number, height: number, scale: 1 | 2): Promise<void> {
 		const size = outputSize(width, height);
-		if (!size || (size.width === this.#geometry.width && size.height === this.#geometry.height)) return;
-		const done = await this.#host.run("wlr-randr", ["--output", this.#output, "--on", "--custom-mode", `${size.width}x${size.height}`]);
+		if (!size || (size.width === this.#geometry.width && size.height === this.#geometry.height && scale === this.#scale)) return;
+		const done = await this.#host.run("wlr-randr", ["--output", this.#output, "--on", "--custom-mode", `${size.width}x${size.height}`, "--scale", String(scale)]);
 		if (done.code !== 0) return this.#host.warn(`couldn't resize the output: ${done.output.trim()}`);
 		this.#geometry = size;
+		this.#scale = scale;
 		// The encoder was told the old size: a new one starts, and its first keyframe has the new size.
 		if (this.#capture) {
 			this.#stopCapture();

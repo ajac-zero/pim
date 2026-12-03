@@ -17,7 +17,7 @@ Requests are one JSON object on a line, to the socket; the answer is one line, `
                                                              and "state": "down" or "up" it presses or lets go of the button there
     {"op": "move", "dx": 1, "dy": 0}                         the pointer by pixels from where it is
     {"op": "wheel", "dx": 0, "dy": 3}                        wheel notches, down and right positive, at "x" and "y" when they are given
-    {"op": "windows"}                                        {"ok": true, "output": {"width": W, "height": H}, "windows": [{"id", "title", "app_id", "states"}]}
+    {"op": "windows"}                                        {"ok": true, "output": {"width": W, "height": H, "scale": S}, "windows": [{"id", "title", "app_id", "states"}]}
     {"op": "activate" | "maximize" | "close", "id": 3}       a window of that list, by its id
 
 Keys go in as evdev keycodes, as a keyboard's do, so a modifier is held by pressing its key.
@@ -165,6 +165,7 @@ class Devices:
         wire.request(1, 1, registry)  # wl_display.get_registry
         globals_ = {}
         self.outputs = {}  # wl_output object -> (width, height) of its current mode
+        self.scales = {}  # wl_output object -> its integer scale, which apps lay themselves out by: they are 1/scale as large as the mode's pixels
         self.toplevels = {}  # foreign toplevel handle object -> its window, as the list shows it
         self.numbers = 0
         self.manager = None
@@ -219,6 +220,8 @@ class Devices:
                 flags, width, height = struct.unpack_from("<Iii", body)
                 if flags & 1:
                     self.outputs[obj] = (width, height)
+            elif obj in self.outputs and opcode == 3:  # wl_output.scale: factor
+                self.scales[obj] = struct.unpack_from("<i", body)[0]
             elif obj == self.manager and opcode == 0:  # a new toplevel
                 handle = struct.unpack_from("<I", body)[0]
                 self.numbers += 1
@@ -329,7 +332,8 @@ class Devices:
 
     def windows(self):
         size = self.size
-        return {"ok": True, "output": {"width": size[0], "height": size[1]} if size else None, "windows": list(self.toplevels.values())}
+        scale = next((self.scales[obj] for obj, mode in self.outputs.items() if mode and obj in self.scales), 1)
+        return {"ok": True, "output": {"width": size[0], "height": size[1], "scale": scale} if size else None, "windows": list(self.toplevels.values())}
 
     def window(self, request):
         for handle, window in self.toplevels.items():

@@ -64,7 +64,7 @@ export function parseWindows(listing: string): Window[] {
 	});
 }
 
-/** An app of the accessibility bus (desktop-atspi.py `apps`): its process, and its windows as they are in it, their sizes included. */
+/** An app of the accessibility bus (desktop-atspi.py `apps`): its process, and its windows as they are in it, their sizes included (in the output's scaled pixels, not the screen's). */
 type AccessibleApp = { name: string; pid: number; windows: { name: string; w: number; h: number }[] };
 
 /**
@@ -72,7 +72,9 @@ type AccessibleApp = { name: string; pid: number; windows: { name: string; w: nu
  * two have the same title) and, where it is maximized or fullscreen, its place on an output of the size `output`: fullscreen fills it; maximized contents end at its corner.
  * A window the bus has no app for has pid 0.
  */
-export function waylandWindows(toplevels: ToplevelWindow[], apps: AccessibleApp[], output: { width: number; height: number } | null | undefined): Window[] {
+export function waylandWindows(toplevels: ToplevelWindow[], apps: AccessibleApp[], output: { width: number; height: number; scale?: number } | null | undefined): Window[] {
+	// The bus gives sizes in the pixels apps lay themselves out in, which are `scale` times as large on the screen, whose pixels the screenshot and the clicks are in.
+	const scale = output?.scale ?? 1;
 	const taken = new Set<string>();
 	return toplevels.map((t) => {
 		let hit: { pid: number; w: number; h: number } | undefined;
@@ -80,7 +82,7 @@ export function waylandWindows(toplevels: ToplevelWindow[], apps: AccessibleApp[
 			app.windows.forEach((w, i) => {
 				if (!hit && t.title !== "" && w.name === t.title && !taken.has(`${app.pid}:${i}`)) {
 					taken.add(`${app.pid}:${i}`);
-					hit = { pid: app.pid, w: w.w, h: w.h };
+					hit = { pid: app.pid, w: w.w * scale, h: w.h * scale };
 				}
 			});
 		}
@@ -193,6 +195,8 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 		const known = waylandWindows(toplevels, apps, answer?.output);
 		return Promise.all(known.map(async (w) => (w.pid === 0 ? { ...w, pid: await pidOf(w.appId ?? "") } : w)));
 	};
+	/** How many screen pixels an app's pixel is on this display: 2 on a HiDPI one, which the accessibility bus's places and sizes are in. */
+	const appScale = async () => (wayland ? ((await askInputHelper(inputSocket, { op: "windows" }))?.output?.scale ?? 1) : 1);
 	const windows = async () => (wayland ? waylandList() : parseWindows(await host.run("wmctrl", ["-lpG"]).catch(() => "")));
 	const activeWindow = async (all: Window[]) => (wayland ? all.find((w) => w.states?.includes("activated"))?.id : Number((await xdotool("getactivewindow").catch(() => "")).trim()) || undefined);
 	const describe = (w: Window, active?: number) => {
@@ -228,7 +232,9 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 		if (!m || !snapshot) throw new ToolError(`${String(token)} is not an element of a recent read: read the window again with desktop_read.`);
 		const el = snapshot.elements[Number(m[2]) - 1];
 		if (!el) throw new ToolError(`${token} is not an element of that read.`);
-		const raw = await helper<{ x: number; y: number; w: number; h: number }>("act", { pid: snapshot.pid, path: el.path, role: el.role, name: el.name, op: "extents" });
+		const k = await appScale();
+		const got = await helper<{ x: number; y: number; w: number; h: number }>("act", { pid: snapshot.pid, path: el.path, role: el.role, name: el.name, op: "extents" });
+		const raw = { x: got.x * k, y: got.y * k, w: got.w * k, h: got.h * k };
 		const at = raw.w > 0 && raw.h > 0 && snapshot.offset ? { ...raw, x: raw.x + snapshot.offset.x, y: raw.y + snapshot.offset.y } : raw;
 		const visible = snapshot.offset !== null && at.w > 0 && at.h > 0 && at.x + at.w > 0 && at.y + at.h > 0;
 		return { pid: snapshot.pid, el, center: visible ? { x: Math.round(at.x + at.w / 2), y: Math.round(at.y + at.h / 2) } : undefined };
@@ -331,6 +337,8 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 			if (typeof args.pid !== "number") throw new ToolError("pid names the app: list_apps or desktop_look shows it.");
 			const title = typeof args.window_id === "number" ? (await windows()).find((w) => w.id === args.window_id)?.title : undefined;
 			const tree = await helper<{ app: string; window: string; elements: Element[]; cut: boolean }>("tree", { pid: args.pid, ...(title ? { title } : {}), limit: MAX_ELEMENTS });
+			const k = await appScale();
+			if (k !== 1) tree.elements = tree.elements.map((el) => ({ ...el, x: el.x * k, y: el.y * k, w: el.w * k, h: el.h * k }));
 			// A native Wayland toolkit tells where an element is within its window, and not on the screen: the window's place is added, which is known where it is maximized.
 			let offset: { x: number; y: number } | null = { x: 0, y: 0 };
 			if (wayland) {

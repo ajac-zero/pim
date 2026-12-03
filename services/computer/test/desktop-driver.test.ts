@@ -130,6 +130,12 @@ describe("Pim's desktop driver on parsing a Wayland display", () => {
 		expect(windows[3]).toMatchObject({ x: 0, y: 0, w: 1280, h: 800, content: { x: 0, y: 0 } });
 	});
 
+	it("puts a window's size in the screen's pixels where the output is scaled, since the accessibility bus gives it in the app's", () => {
+		const windows = waylandWindows(toplevels, apps, { width: 2560, height: 1600, scale: 2 });
+		expect(windows[1]).toMatchObject({ x: 0, y: 124, w: 2560, h: 1476, content: { x: 0, y: 124 } });
+		expect(windows[2]).toMatchObject({ w: 800, h: 400 });
+	});
+
 	it("says the size and no place for a window that is neither, and for one whose output is not known", () => {
 		const windows = waylandWindows(toplevels, apps, { width: 1280, height: 800 });
 		expect(windows[0]).toMatchObject({ w: 817, h: 483 });
@@ -151,7 +157,7 @@ describe("Pim's desktop driver on parsing a Wayland display", () => {
 type FakeWindow = { id: number; title: string; app_id: string; states: string[] };
 
 /** The display's input helper, stood in for on its socket: it lists windows, maximizes and activates them as the real one does, and notes what else it is asked. */
-async function fakeHelper(windows: FakeWindow[], output = { width: 1280, height: 800 }) {
+async function fakeHelper(windows: FakeWindow[], output: { width: number; height: number; scale?: number } = { width: 1280, height: 800 }) {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "dd-"));
 	const socket = path.join(dir, "input.sock");
 	const requests: Record<string, unknown>[] = [];
@@ -182,14 +188,14 @@ describe("Pim's desktop driver on a Wayland display, with its programs stood in 
 	});
 
 	/** The programs the driver runs, recorded, with the answers a display would give; the input helper is a real socket. */
-	async function rig(options: { env?: Record<string, string>; helper?: boolean; windows?: FakeWindow[] } = {}) {
+	async function rig(options: { env?: Record<string, string>; helper?: boolean; windows?: FakeWindow[]; output?: { width: number; height: number; scale: number } } = {}) {
 		const windows = options.windows ?? [
 			{ id: 11, title: "Terminal", app_id: "foot-not-running", states: [] },
 			{ id: 12, title: "Pim desktop test", app_id: "app.py", states: ["maximized", "activated"] },
 			{ id: 13, title: "Save as", app_id: "app.py", states: [] },
 			{ id: 14, title: "Chromium", app_id: "chromium-not-running", states: ["minimized"] },
 		];
-		if (options.helper !== false && !options.env?.DISPLAY) helper = await fakeHelper(windows);
+		if (options.helper !== false && !options.env?.DISPLAY) helper = await fakeHelper(windows, options.output);
 		const env = options.env ?? { WAYLAND_DISPLAY: "wayland-1", XDG_RUNTIME_DIR: "/run/display", PIM_INPUT_SOCKET: helper?.socket ?? "/nonexistent/input.sock" };
 		const ran: string[] = [];
 		const helperAnswers: Record<string, unknown> = {
@@ -343,6 +349,27 @@ describe("Pim's desktop driver on a Wayland display, with its programs stood in 
 			{ op: "pointer", x: 319, y: 125, button: "left", state: "down" },
 			{ op: "pointer", x: 319, y: 125, button: "left", state: "up" },
 		]);
+	});
+
+	it("gives an element's place in the screen's pixels where the output is scaled, as the screenshot and the clicks are", async () => {
+		const { driver, helperAnswers, asked } = await rig({ output: { width: 2560, height: 1600, scale: 2 } });
+		// The toolkit's pixels: the window is 1280×738 of them, which are 2560×1476 of the screen's.
+		helperAnswers.tree = {
+			app: "app.py",
+			window: "Pim desktop test",
+			cut: false,
+			elements: [
+				{ path: [0], role: "frame", name: "Pim desktop test", states: [], actions: [], x: 0, y: 0, w: 1280, h: 738 },
+				{ path: [0, 1], role: "button", name: "Count", states: [], actions: ["click"], x: 0, y: 46, w: 638, h: 34 },
+			],
+		};
+		const read = text(await driver.call("get_window_state", { pid: 200, window_id: 12 }));
+		expect(read).toContain('[1] frame "Pim desktop test" at (0, 124) 2560×1476');
+		expect(read).toContain('[2] button "Count" at (0, 216) 1276×68');
+		helperAnswers.act = { x: 0, y: 46, w: 638, h: 34 };
+		asked().length = 0;
+		expect(text(await driver.call("click", { element_token: "s1:2", pid: 200 }))).toBe('Clicked button "Count" at (638, 250).');
+		expect(asked().filter((r) => r.op === "pointer")[0]).toEqual({ op: "pointer", x: 638, y: 250, button: "left", state: "down" });
 	});
 
 	it("maximizes a window whose place is not known when it is read, so that the places it reads are the screen's", async () => {

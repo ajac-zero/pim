@@ -1,8 +1,8 @@
 diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
-index 4f7052d2bb80b14c00ac3a1ef0684bbcac166a5b..81b53b34f5ea68d5ac84c0120a0e9b6aeb1452ea 100644
+index e54a4db070ccad890d530adf8fcda5e8acc31cd9..dc9687b246fc1134d94b424f9f7f5a34bac8220b 100644
 --- a/dist/api/anthropic-messages.js
 +++ b/dist/api/anthropic-messages.js
-@@ -84,7 +84,7 @@ const fromClaudeCodeName = (name, tools) => {
+@@ -85,7 +85,7 @@ const fromClaudeCodeName = (name, tools) => {
  function convertImageBlock(image) {
      return {
          type: "image",
@@ -12,10 +12,10 @@ index 4f7052d2bb80b14c00ac3a1ef0684bbcac166a5b..81b53b34f5ea68d5ac84c0120a0e9b6a
              media_type: image.mimeType,
              data: image.data,
 diff --git a/dist/api/openai-responses-shared.js b/dist/api/openai-responses-shared.js
-index 3901bfc4bc6dee0eb45a209dbcbdb59d6c55d054..42db87c65ba97a8189ef7c3a2e3e77c5e9ec1700 100644
+index 7b58756cfedf129d62d479dc894492b45824ca10..d82e7fbb319ee0b188d97d53d76b55d77663922c 100644
 --- a/dist/api/openai-responses-shared.js
 +++ b/dist/api/openai-responses-shared.js
-@@ -52,7 +52,7 @@ function convertToolResultOutput(model, content) {
+@@ -53,7 +53,7 @@ function convertToolResultOutput(model, content) {
          output.push({
              type: "input_image",
              detail: "auto",
@@ -24,7 +24,7 @@ index 3901bfc4bc6dee0eb45a209dbcbdb59d6c55d054..42db87c65ba97a8189ef7c3a2e3e77c5
          });
      }
      return output;
-@@ -213,7 +213,7 @@ export function convertResponsesMessages(model, context, allowedToolCallProvider
+@@ -231,7 +231,7 @@ function renderResponsesTranscript(model, context, allowedToolCallProviders, opt
                      return {
                          type: "input_image",
                          detail: "auto",
@@ -34,10 +34,10 @@ index 3901bfc4bc6dee0eb45a209dbcbdb59d6c55d054..42db87c65ba97a8189ef7c3a2e3e77c5
                  });
                  if (content.length === 0)
 diff --git a/dist/types.d.ts b/dist/types.d.ts
-index b410a7bab16c395090ab63e362288306950dec64..e48e6015c68e5f171e1b0d2f82905ee165cf8a6a 100644
+index 3d11ef451d1a88367a662ebabea20e3947f4fd61..91ec20151c97318d3e8ff0de2041a4e512bde0d9 100644
 --- a/dist/types.d.ts
 +++ b/dist/types.d.ts
-@@ -274,6 +274,8 @@ export interface ImageContent {
+@@ -285,6 +285,8 @@ export interface ImageContent {
      type: "image";
      data: string;
      mimeType: string;

@@ -98,7 +98,7 @@ export const compactionModelHook = (chosen: () => Promise<ModelRef | null>, now:
 			const model = ref ? api.models.getModel(ref.provider, ref.id) : undefined;
 			if (!ref || !model) return undefined;
 			const kept = await api.memo<string>("summary", context);
-			if (kept !== undefined) return { summary: kept };
+			if (kept !== undefined) return { kind: "summary", summary: kept };
 			const at = now();
 			const messages = [
 				{ role: "system", content: SYSTEM_PROMPT, timestamp: at },
@@ -114,7 +114,7 @@ export const compactionModelHook = (chosen: () => Promise<ModelRef | null>, now:
 				});
 				context.abortSignal?.throwIfAborted();
 				const summary = summaryText(message);
-				return summary === undefined ? undefined : { summary: await api.memo("summary", summary, context) };
+				return summary === undefined ? undefined : { kind: "summary", summary: await api.memo("summary", summary, context) };
 			} catch (error) {
 				// A cancelled compaction stays cancelled; any other failure is pi-durable's to handle on the chat's own model.
 				if (context.abortSignal?.aborted) throw error;

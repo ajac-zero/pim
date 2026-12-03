@@ -13,7 +13,11 @@ import { redact, redactSecrets } from "../src/redact";
 import { thinkingLevelFor } from "../src/thinking";
 import { pimThemes } from "../src/theme-data/index";
 import { PimThemes } from "../src/themes";
-import { fromPerson, projectEntries, sendProvenance, withProvenance, DELIVERY_REMINDER } from "../src/transcript";
+import { CUT_OFF_REMINDER, finalReply, fromPerson, isNoReply, isReplyReminder, maybeNoReply, noReply, projectEntries, REPLY_REMINDER, replyOfProjected, replyOwed, replyProvenance, sendProvenance, withProvenance } from "../src/transcript";
+import { widgetNamesIn, WIDGET_FENCE } from "../src/widgets";
+
+/** The harness's reminder in chats from before agents answered in plain text. */
+const DELIVERY_REMINDER = "[Delivery required] Use send_to_user to deliver your answer now.";
 
 describe("base64url", () => {
 	it("round-trips bytes that base64 would pad and escape", () => {
@@ -213,6 +217,86 @@ describe("who is behind a message that was sent", () => {
 		const found = run([user("Go"), answer(neon, [send("a")])])!;
 		const withIt = withProvenance(message!, found);
 		expect(withIt.parts.map((part) => ("provenance" in part ? part.provenance : undefined))).toEqual([found.a, undefined]);
+	});
+});
+
+describe("a reply", () => {
+	const neon = { provider: "ai-gateway", model: "gemini-4-neon" };
+	const sol = { provider: "openai", model: "gpt-6-sol" };
+	let next = 100;
+	const entry = (message: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({ id: ++next, kind: "pi.message", model: [message], ...extra }) as never;
+	const user = (text: string) => entry({ role: "user", content: text, timestamp: 0 });
+	const answer = (model: Record<string, string> | null, content: unknown[], stopReason = "stop") => entry({ role: "assistant", content, stopReason, timestamp: 0, directReply: true, ...(model ?? {}) });
+	const result = (id: string) => entry({ role: "toolResult", toolCallId: id, toolName: "x", content: [], isError: false, timestamp: 0 });
+	const text = (t: string) => ({ type: "text", text: t });
+	const search = { type: "toolCall", id: "s", name: "web_search", arguments: {} };
+	const names = (list: readonly { model: string }[] | undefined) => list?.map((m) => m.model);
+
+	it("is the text of the answer that makes no tool call, never a progress note beside one, and never NO_REPLY or a failed answer", () => {
+		const reply = (content: unknown[], extra: Record<string, unknown> = {}) => replyOfProjected(projectEntries([entry({ role: "assistant", content, stopReason: "stop", timestamp: 0, directReply: true, ...extra })])[0] as never);
+		expect(reply([text("Here you go."), text("More.")])).toBe("Here you go.\n\nMore.");
+		expect(reply([text("Let me look."), search])).toBeUndefined();
+		expect(reply([text(" NO_REPLY\n")])).toBeUndefined();
+		expect(reply([text("Oops")], { stopReason: "error" })).toBeUndefined();
+		// A chat from before agents answered in plain text keeps its private notes private: only the Runner's mark makes text a reply.
+		expect(replyOfProjected(projectEntries([entry({ role: "assistant", content: [text("private")], stopReason: "stop", timestamp: 0 })])[0] as never)).toBeUndefined();
+		expect(finalReply([answer(neon, [text("Done.")]), user("Go")] as never)).toBe("Done.");
+		expect(finalReply([entry({ role: "toolResult", toolCallId: "t", toolName: "x", content: [], isError: false, timestamp: 0 }), answer(neon, [text("Done.")])] as never)).toBeUndefined();
+		expect(isNoReply("  NO_REPLY ")).toBe(true);
+		expect(isNoReply("NO_REPLY.")).toBe(false);
+		expect([maybeNoReply("NO_"), maybeNoReply("NO_REPLY"), maybeNoReply("Nobody"), maybeNoReply("")]).toEqual([true, true, false, false]);
+	});
+
+	it("is put on a projected message with the models behind it", () => {
+		const [message] = projectEntries([answer(neon, [text("Hi")])]);
+		expect(message).toMatchObject({ role: "assistant", directReply: true });
+		const found = replyProvenance([user("Go"), answer(neon, [text("Hi")])] as never, "start")!;
+		expect(withProvenance(message!, undefined, found).provenance).toEqual(found);
+	});
+
+	it("rests on every successful request since the turn began, including earlier text and the harness's reminder, never a failed one", () => {
+		const found = replyProvenance([user("Weather?"), answer(neon, [], "error"), answer(sol, [text("Looking."), search], "toolUse"), result("s"), answer(neon, [text("Sunny.")])] as never, "start");
+		expect(found?.emitter).toEqual(neon);
+		expect(names(found?.contributors)).toEqual(["gpt-6-sol", "gemini-4-neon"]);
+		expect(found?.complete).toBe(true);
+		// A reminder opens nothing; a person's message, or a context reset, does.
+		const remind = [user("Go"), answer(sol, [text("Partial")], "length"), user(CUT_OFF_REMINDER), answer(neon, [text("Short.")])];
+		expect(replyProvenance(remind as never, "start")?.contributors).toEqual([neon]);
+		expect(names(replyProvenance([user("Go"), answer(sol, [text("x")], "stop"), user(REPLY_REMINDER), answer(neon, [text("Short.")])] as never, "start")?.contributors)).toEqual(["gpt-6-sol", "gemini-4-neon"]);
+		expect(names(replyProvenance([user("Go"), answer(sol, [search], "toolUse"), result("s"), user("Next"), answer(neon, [text("Hi")])] as never, "start")?.contributors)).toEqual(["gemini-4-neon"]);
+		// Not a reply when it makes a tool call; asks for older entries until the turn's start is in view.
+		expect(replyProvenance([user("Go"), answer(neon, [text("x"), search], "toolUse")] as never, "start")).toBeNull();
+		const open = [answer(sol, [search], "toolUse"), result("s"), answer(neon, [text("Hi")])] as never;
+		expect(replyProvenance(open, "more")).toBeUndefined();
+		expect(replyProvenance(open, "cut")?.complete).toBe(false);
+	});
+
+	it("is owed to a person's message, not to background work, and one reminder has been sent when it comes again", () => {
+		const messages = (...texts: string[]) => texts.map((content) => ({ role: "user", content, timestamp: 0 })) as never;
+		expect(replyOwed(messages("hello"))).toEqual({ required: true, reminded: false });
+		expect(replyOwed(messages("[Scheduled task] check"))).toEqual({ required: false, reminded: false });
+		expect(replyOwed(messages("[Approval ap_1] approved"))).toEqual({ required: false, reminded: false });
+		expect(replyOwed(messages("[From Ada]\ndo it"))).toEqual({ required: false, reminded: false });
+		expect(replyOwed(messages("[Introduction]"))).toEqual({ required: true, reminded: false });
+		expect(replyOwed(messages("hello", REPLY_REMINDER))).toEqual({ required: true, reminded: true });
+		expect(replyOwed(messages("hello", CUT_OFF_REMINDER, "again"))).toEqual({ required: true, reminded: false });
+		expect(replyOwed(messages("[Scheduled task] x", REPLY_REMINDER))).toEqual({ required: false, reminded: true });
+		expect([REPLY_REMINDER, CUT_OFF_REMINDER, DELIVERY_REMINDER, "hello"].map(isReplyReminder)).toEqual([true, true, true, false]);
+	});
+
+	it("has no reply to show when it stopped with nothing, or was cut off, and has one when it has text or calls a tool", () => {
+		const answerOf = (stopReason: string, content: unknown[]) => ({ stopReason, content }) as never;
+		expect(noReply(answerOf("stop", []))).toBe("empty");
+		expect(noReply(answerOf("stop", [text("  \n")]))).toBe("empty");
+		expect(noReply(answerOf("toolUse", [{ type: "thinking", thinking: "hm" }]))).toBe("empty");
+		expect(noReply(answerOf("length", [text("Half an ans")]))).toBe("cut");
+		expect(noReply(answerOf("stop", [text("Hi")]))).toBeUndefined();
+		expect(noReply(answerOf("toolUse", [search]))).toBeUndefined();
+		expect(noReply(answerOf("error", []))).toBeUndefined();
+	});
+
+	it("names its widgets one to a line, each once", () => {
+		expect([..."```widget\npim.schedule/upcoming\n\n pim.memory/recent \npim.schedule/upcoming\n```".matchAll(WIDGET_FENCE)].map((m) => widgetNamesIn(m[1]!))).toEqual([["pim.schedule/upcoming", "pim.memory/recent"]]);
 	});
 });
 

@@ -15,7 +15,7 @@ import { reconcileWatches, renewDue } from "../src/watches.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, replied, repliesIn } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 const b64 = (s: string) => Buffer.from(s).toString("base64url");
@@ -152,9 +152,9 @@ real("native and OAuth connectors", () => {
 	const results = async (tool: string) =>
 		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
 	const send = async (words: string, ...script: unknown[]) => {
-		faux.setResponses([...script, toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
-		await waitFor(`the turn "${words}" to end`, async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+		await waitFor(`the turn "${words}" to end`, async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
 	};
 	/** The person's browser: goes to the sign-in address, which sends it back to Pim with a code; Pim's own callback page is what it ends on. */
 	let lastReturn = "";
@@ -347,9 +347,9 @@ real("native and OAuth connectors", () => {
 
 	it("watches a server's events: subscribes with its own secret, takes each signed delivery once, tells the chat, renews the grant and stops", async () => {
 		const mcpId = (await web.call("GET", "/api/mcp")).json.servers.find((x: { url: string }) => x.url === `${standOrigin}/mcp`).id as string;
-		faux.setResponses([toolUse(fauxToolCall("trigger", { action: "sources", kind: "connector_event" })), toolUse(fauxToolCall("trigger", { action: "create", source: { kind: "connector_event", connectorId: mcpId, event: "ticket.created", arguments: { project: "P" } }, instruction: "Summarise the ticket" })), toolUse(fauxToolCall("trigger", { action: "create", source: { kind: "connector_event", connectorId: mcpId, event: "nothing" }, instruction: "x" })), toolUse(fauxToolCall("trigger", { action: "list", sourceKind: "connector_event" })), toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([toolUse(fauxToolCall("trigger", { action: "sources", kind: "connector_event" })), toolUse(fauxToolCall("trigger", { action: "create", source: { kind: "connector_event", connectorId: mcpId, event: "ticket.created", arguments: { project: "P" } }, instruction: "Summarise the ticket" })), toolUse(fauxToolCall("trigger", { action: "create", source: { kind: "connector_event", connectorId: mcpId, event: "nothing" }, instruction: "x" })), toolUse(fauxToolCall("trigger", { action: "list", sourceKind: "connector_event" })), fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: "watch tickets" })).status).toBe(202);
-		await waitFor("the watch turn", async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+		await waitFor("the watch turn", async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
 		const [listed, watching, unknown, watches] = (await results("trigger")) as [string, string, string, string];
 		expect(listed).toContain("ticket.created");
 		expect(listed).not.toContain("polled.only");
@@ -379,9 +379,9 @@ real("native and OAuth connectors", () => {
 		expect(await deliver({ type: "verification", challenge: "abc" }, { id: "v1" }).then((r) => r.json())).toEqual({ challenge: "abc" });
 		expect((await deliver(event, { secret: "whsec_" + Buffer.from("wrong").toString("base64") })).status).toBe(401);
 		expect((await deliver(event, { sub: "someone-else" })).status).toBe(401);
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await deliver(event)).status).toBe(204);
-		await waitFor("the event's turn", async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+		await waitFor("the event's turn", async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
 		expect(await transcript()).toContain("[Connector event] ticket.created");
 		expect(await transcript()).toContain("Printer on fire");
 		// The same event retried is taken once.
@@ -401,9 +401,9 @@ real("native and OAuth connectors", () => {
 		expect((await d.stack.admin.query("SELECT status, last_error FROM pim_app.watch_subscriptions")).rows[0]).toMatchObject({ status: "ended", last_error: expect.stringContaining("-32012") });
 		expect((await deliver({ ...event, eventId: "evt-2" })).status).toBe(401);
 
-		faux.setResponses([toolUse(fauxToolCall("trigger", { action: "delete", id: watchId })), toolUse(fauxToolCall("trigger", { action: "delete", id: watchId })), toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([toolUse(fauxToolCall("trigger", { action: "delete", id: watchId })), toolUse(fauxToolCall("trigger", { action: "delete", id: watchId })), fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: "stop watching" })).status).toBe(202);
-		await waitFor("the stop turn", async () => (sentAndAnswered(await transcript(), `done ${n}`) ? true : undefined), 60_000);
+		await waitFor("the stop turn", async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
 		expect(JSON.parse((await results("trigger"))[4]!)).toEqual({ deleted: true, id: watchId });
 		expect((await results("trigger"))[5]).toContain('"code":"not_found"');
 		expect(stand.unsubscribed).toEqual([{ name: "ticket.created", arguments: { project: "P" }, delivery: { url: sub.delivery.url } }]);
@@ -521,16 +521,20 @@ real("native and OAuth connectors", () => {
 			return (await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
 		};
 		/** A turn in `chat`; a call that asks first is answered as `decide` says, and the turn is waited for. */
+		const repliesOf = async (chat: string) => {
+			const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_runtime.conversation_partitions WHERE public_chat_id = $1", [chat])).rows[0];
+			return c ? repliesIn(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id))) : [];
+		};
 		const turn = async (chat: string, calls: ReturnType<typeof fauxToolCall>[], decide?: { tool: string; approve: boolean }) => {
-			const before = (await resultsIn(chat, "send_to_user")).length;
-			faux.setResponses([toolUse(...calls), toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+			const before = (await repliesOf(chat)).length;
+			faux.setResponses([toolUse(...calls), fauxAssistantMessage(`done ${++n}`)] as never);
 			expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `m-${n}`, text: `go ${n}` })).status).toBe(202);
 			if (decide) {
 				const filed = await waitFor(`the ${decide.tool} approval`, async () => (await d.stack.admin.query("SELECT id, args FROM pim_app.approvals WHERE tool = $1 AND state = 'waiting' AND public_chat_id = $2", [decide.tool, chat])).rows[0], 60_000);
 				expect(filed.args.explicit).toBe(true);
 				expect((await web.call("POST", `/api/approvals/${filed.id}/decision`, { approve: decide.approve })).status).toBe(200);
 			}
-			await waitFor("the turn to end", async () => ((await resultsIn(chat, "send_to_user")).length > before ? true : undefined), 30_000);
+			await waitFor("the turn to end", async () => ((await repliesOf(chat)).length > before ? true : undefined), 30_000);
 		};
 		const appsOf = async (id: string) => (await d.stack.admin.query("SELECT config->'apps' AS apps FROM pim_app.agents WHERE id = $1", [id])).rows[0].apps as string[];
 

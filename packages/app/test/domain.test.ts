@@ -100,15 +100,12 @@ describe("command admission", () => {
 		expect((await f.app.conversations.get(owner(), d.chatId!)).archived).toBe(true);
 	});
 
-	it("keeps what a task's agent sent as its answer, fails it with why when its run did not end in one, and wakes a call that waits once all its tasks are done", async () => {
+	it("answers a task with its agent's final answer (or what an older agent sent), fails it with why when its run did not end in one, and wakes a call that waits once all its tasks are done", async () => {
 		const chat = await f.app.conversations.create(u.principal, {});
 		const d = await f.app.conversations.admit(u.principal, { commandId: "d2", kind: "delegate", chatId: chat, payload: { tasks: [{ text: "a" }, { text: "b" }], waits: true, waiterTask: 42 } });
 		const [one, two] = d.result!.tasks as { taskId: string; chatId: string }[];
-		// What the agent sends in the task's chat is kept once per call, and is the task's answer when its run settles.
-		expect(await f.app.conversations.taskSaid(owner(), one!.chatId, "call-1", "first part")).toBe(true);
-		expect(await f.app.conversations.taskSaid(owner(), one!.chatId, "call-1", "first part")).toBe(true);
-		await f.app.conversations.taskSaid(owner(), one!.chatId, "call-2", "second part");
-		expect(await f.app.conversations.taskSaid(owner(), chat, "call-3", "not a task's chat")).toBe(false);
+		// The task's answer is the agent's final answer in the task's chat, which the caller reads and words; a task whose agent sent its messages the older way (kept in `said`) is told those.
+		await f.db.owner(owner(), (tx) => tx.query("UPDATE pim_app.tasks SET said = $2::jsonb WHERE task_id = $1", [one!.taskId, JSON.stringify([{ key: "call-1", text: "first part" }, { key: "call-2", text: "second part" }])]));
 		await f.app.conversations.settleTask(owner(), one!.taskId);
 		expect((await f.app.conversations.batch(owner(), d.result!.batch as string)).map((t) => [t.status, t.result])).toEqual([["completed", "first part\n\nsecond part"], ["working", null]]);
 		// Nothing is told, and nothing woken, while one is at work; a call that waits is woken, once, when the last is done, and no update is sent in its place.
@@ -193,8 +190,9 @@ describe("withdrawing what hangs on a chat", () => {
 		const chat = await f.app.conversations.create(u.principal, {});
 		const task = await f.app.conversations.admit(u.principal, { commandId: "wake-task", kind: "delegate", chatId: chat, payload: { title: "watch" } });
 		const taskId = task.result!.taskId as string;
-		await f.app.conversations.settleTask(owner(), taskId);
+		await f.app.conversations.settleTask(owner(), taskId, undefined, "It is done: three results.");
 		expect(await f.app.conversations.task(owner(), taskId)).toMatchObject({ status: "completed" });
+		expect((await rows("SELECT result FROM pim_app.tasks WHERE task_id = $1", taskId))[0].result).toBe("It is done: three results.");
 		// An event reaches the task's chat: the task works again, and its run is the one that ends it.
 		const woke = await f.app.conversations.admit(u.principal, { commandId: "wake-event", kind: "trigger_fire", chatId: task.chatId!, payload: { text: "[Connector event] new mail" } });
 		expect(await f.app.conversations.task(owner(), taskId)).toMatchObject({ status: "working" });

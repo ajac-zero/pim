@@ -15,7 +15,7 @@ import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, replied } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 const HOSTOPSD = fileURLToPath(new URL("../../../services/hostopsd/hostopsd.js", import.meta.url));
@@ -45,10 +45,10 @@ real("host operations through the admin's majordomo", () => {
 	const resultsOf = async (chat: string, owner: string, tool: string) =>
 		(JSON.parse(await transcriptOf(chat, owner)) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
 	const ask = async (client: Client, chat: string, owner: string, words: string, ...script: unknown[]) => {
-		faux.setResponses([...script, toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await client.call("POST", `/api/sessions/${chat}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
 		const mine = n;
-		return () => waitFor(`the turn "${words}" to end`, async () => (sentAndAnswered(await transcriptOf(chat, owner), `done ${mine}`) ? true : undefined), 60_000);
+		return () => waitFor(`the turn "${words}" to end`, async () => (replied(await transcriptOf(chat, owner), `done ${mine}`) ? true : undefined), 60_000);
 	};
 	const waiting = () => waitFor("the approval to be filed", async () => (await d.stack.admin.query("SELECT id, tool, args FROM pim_app.approvals WHERE state = 'waiting' ORDER BY created_at LIMIT 1")).rows[0], 60_000);
 	const audit = async () => (await web.call("GET", "/api/hostops/audit?limit=200")).json.audit as { action: string; outcome: string; actorKind: string; args: any }[];

@@ -212,6 +212,21 @@ describe("ui-block state", () => {
 	});
 });
 
+describe("ui-block state of a reply in plain text", () => {
+	it("is kept for a block in the text of an agent's reply, and not for one in the private text of a message of the old delivery protocol", async () => {
+		const { rows } = await stack.admin.query("SELECT owner_id FROM pim_app.accounts WHERE username = 'ada'");
+		const source = '<slider name="v" min={0} max={9}/>';
+		const fence = `Try:\n\`\`\`ui\n${source}\n\`\`\``;
+		const project = (id: string, position: number, message: object) =>
+			stack.admin.query("INSERT INTO pim_projection.chat_transcript_projection (owner_id, stream_kind, chat_id, entry_id, position, message, partition_id, commit_seq, projection_version) VALUES ($1,'chat','c',$2,$3,$4,'00000000-0000-0000-0000-000000000001',1,1)", [rows[0].owner_id, id, position, JSON.stringify({ id, role: "assistant", timestamp: 1, ...message })]);
+		await project("r1", 10, { directReply: true, stopReason: "stop", parts: [{ type: "text", text: fence }] });
+		await project("r2", 11, { stopReason: "toolUse", parts: [{ type: "text", text: fence }, { type: "tool-call", id: "s", name: "send_to_user", arguments: { message: "No block here." } }] });
+		const block = uiBlockIds([source])[0]!;
+		expect((await call(ada, "PUT", `/api/messages/r1/ui-state/${block}`, { version: 0, state: { values: { v: 3 } } })).body).toMatchObject({ version: 1, state: { values: { v: 3 } } });
+		expect((await call(ada, "PUT", `/api/messages/r2/ui-state/${block}`, { version: 0, state: { values: { v: 3 } } })).status).toBe(404);
+	});
+});
+
 describe("chats and the account", () => {
 	it("renames and deletes a chat, answers cost and tasks, and lists tokens without secrets", async () => {
 		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "First" })).body.id as string;
@@ -407,6 +422,22 @@ describe("the API's clients", () => {
 		// What the chat told of a model asked again, which a request that answered with nothing leaves as its newest message, does not make the turn look unfinished.
 		const told = { role: "notice", timestamp: 4, parts: [], notices: [{ kind: "retry", model: "a" }] };
 		expect(outcomeOf([...turn(), told] as never, 0)).toEqual({ status: "done", replies: ["Hello."], text: "Hello." });
+	});
+
+	it("replies with the final text of an agent that answers in plain text: not the notes it wrote between its tool calls, and nothing for NO_REPLY", () => {
+		const said = (timestamp: number, parts: unknown[], stopReason = "stop") => ({ role: "assistant", timestamp, stopReason, directReply: true, parts });
+		const text = (t: string) => ({ type: "text", text: t });
+		const turn = (...rest: unknown[]) => [
+			{ role: "user", timestamp: 1, parts: [text("hi")] },
+			said(2, [text("Let me look."), { type: "tool-call", id: "s", name: "web_search", arguments: {} }], "toolUse"),
+			{ role: "tool", timestamp: 3, parts: [{ type: "tool-result", id: "s", name: "web_search", content: [text("sunny")], error: false }] },
+			...rest,
+		] as never;
+		// Still going until an answer that calls no tool comes.
+		expect(outcomeOf(turn(), 0)).toBeNull();
+		expect(outcomeOf(turn(said(4, [text("It's sunny.\n\n```widget\npim.memory/recent\n```")])), 0)).toEqual({ status: "done", replies: ["It's sunny."], text: "It's sunny." });
+		expect(outcomeOf(turn(said(4, [text("NO_REPLY")])), 0)).toEqual({ status: "done", replies: [] });
+		expect(outcomeOf(turn({ role: "assistant", timestamp: 4, stopReason: "error", error: "boom", directReply: true, parts: [] }), 0)).toEqual({ status: "failed", replies: [], reason: "boom" });
 	});
 
 	it("shows one trigger run by its id, and no other person's", async () => {

@@ -1,4 +1,4 @@
-// What a chat's public copy keeps of the projected transcript: what the person said and what their agent sent them, never its reasoning, tool calls, results or images.
+// What a chat's public copy keeps of the projected transcript: what the person said and what their agent replied, never its reasoning, tool calls, results, progress notes or images.
 import { describe, expect, it } from "vitest";
 import type { TranscriptMessage } from "@pim/shared/transcript";
 import { sharedMessages } from "../src/shared-chat.ts";
@@ -45,5 +45,26 @@ describe("a chat's public copy", () => {
 		expect(copy.map((m) => m.role)).toEqual(["user", "agent"]);
 		expect(copy[0]).toMatchObject({ text: "after" });
 		expect((copy[1] as { text: string }).text).not.toContain("```ui");
+	});
+
+	it("keeps only the final text of each turn of an agent that answers in plain text: never its reasoning, tool calls, notes between them, widgets or NO_REPLY", () => {
+		const said = (id: string, parts: TranscriptMessage["parts"][number][], extra: Partial<TranscriptMessage> = {}): TranscriptMessage => ({ id, role: "assistant", timestamp: 2, parts, directReply: true, stopReason: "stop", ...extra });
+		const text = (t: string) => ({ type: "text" as const, text: t });
+		const copy = sharedMessages([
+			user("1", text("Plan a trip to Lisbon")),
+			said("2", [{ type: "thinking", text: "They want Lisbon." }, text("Let me look it up."), { type: "tool-call", id: "s", name: "web_search", arguments: { query: "secret query" } }], { stopReason: "toolUse" }),
+			{ id: "3", role: "tool", timestamp: 3, parts: [{ type: "tool-result", id: "s", name: "web_search", content: [{ type: "text", text: "secret result" }], error: false }] },
+			said("4", [text("Lisbon it is.\n\n```widget\npim.memory/recent\n```\n\n```ui\nText \"Hello there\"\n```")]),
+			user("5", text("[Scheduled task] check")),
+			said("6", [text("NO_REPLY")]),
+			user("7", text("thanks")),
+			// An older chat's private text is not a reply.
+			{ id: "8", role: "assistant", timestamp: 2, parts: [text("Private text from before.")], stopReason: "stop" },
+		]);
+		expect(copy.map((m) => m.role)).toEqual(["user", "agent", "user"]);
+		expect(copy[1]).toMatchObject({ role: "agent", widgets: [] });
+		expect((copy[1] as { text: string }).text).toMatch(/^Lisbon it is\./);
+		const raw = JSON.stringify(copy);
+		for (const hidden of ["They want Lisbon", "Let me look it up", "web_search", "secret", "NO_REPLY", "```widget", "pim.memory", "Private text", "```ui"]) expect(raw).not.toContain(hidden);
 	});
 });

@@ -15,7 +15,7 @@ import { chatToolLimits } from "../src/agent-tools.ts";
 import { HOSTOPS_TOOL_NAMES } from "../src/hostops/tools.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, replied } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 const TOKEN = "host-mcp-token";
@@ -87,9 +87,9 @@ real("guests, circles and the admin's majordomo", () => {
 	};
 	const results = async (who: Person, tool: string) =>
 		(JSON.parse(await transcript(who)) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
-	const finish = (who: Person) => waitFor("the turn to end", async () => (sentAndAnswered(await transcript(who), `done ${n}`) ? true : undefined), 60_000);
+	const finish = (who: Person) => waitFor("the turn to end", async () => (replied(await transcript(who), `done ${n}`) ? true : undefined), 60_000);
 	const send = async (who: Person, words: string, park: boolean, ...script: unknown[]) => {
-		faux.setResponses([...script, toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await who.web.call("POST", `/api/sessions/${who.chat}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
 		if (!park) await finish(who);
 	};
@@ -504,10 +504,13 @@ real("guests, circles and the admin's majordomo", () => {
 		const bots = await offeredTo(asPimbot);
 		const helper = await offeredTo(asHelper);
 		const member = await offeredTo(bob);
-		for (const kept of [majordomo, bots]) expect(kept).toEqual(expect.arrayContaining(["send_to_user", "note", ...deployment]));
+		for (const kept of [majordomo, bots]) expect(kept).toEqual(expect.arrayContaining(["note", ...deployment]));
 		// Another agent of the same admin, and a member's majordomo, keep everything else and none of the deployment's.
 		for (const other of [helper, member]) {
-			expect(other).toEqual(expect.arrayContaining(["send_to_user", "note", "fetch_url"]));
+			expect(other).toEqual(expect.arrayContaining(["note", "fetch_url"]));
+			// Agents speak in plain text: no tool to say anything, and no tool to email without a mail server to send with.
+			expect(other).not.toContain("send_to_user");
+			expect(other).not.toContain("email_me");
 			for (const name of deployment) expect(other).not.toContain(name);
 		}
 		// The guest's tools belong to a guest alone, and a guest's own agent has them as before.
@@ -558,7 +561,7 @@ real("guests, circles and the admin's majordomo", () => {
 				await d.stack.admin.query("UPDATE pim_app.accounts SET status = 'suspended' WHERE owner_id = $1", [bob.ownerId]);
 				return toolUse(fauxToolCall("current_time", {}));
 			},
-			toolUse(fauxToolCall("send_to_user", { message: "never sent" })),
+			fauxAssistantMessage("never sent"),
 		] as never);
 		expect((await bob.web.call("POST", `/api/sessions/${bob.chat}/messages`, { commandId: "suspend-1", text: "think for a while" })).status).toBe(202);
 		await waitFor("the refusal", async () => ((await transcript(bob)).includes("This account is suspended") ? true : undefined), 60_000);

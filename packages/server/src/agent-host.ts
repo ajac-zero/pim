@@ -10,7 +10,7 @@
  *
  * The Runner connects as `pim_runtime`, which has no grant on `pim_app`: what the host reads from the application goes through the definer functions of 0604. What the tools write
  * needs the application's services, so it needs `PIM_APP_DATABASE_URL`, a login that is a member of the gate role; without it a tool that needs them says so, and
- * `send_to_user`, `current_time` and `fetch_url` still work. The model catalog is built when a partition is opened and lives as long as it is resident: a provider or key
+ * `current_time` and `fetch_url` still work. The model catalog is built when a partition is opened and lives as long as it is resident: a provider or key
  * an owner changes is seen by the partitions opened after the change (an idle partition is released after a short while, by default 30 seconds).
  */
 import { randomUUID } from "node:crypto";
@@ -23,7 +23,7 @@ import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import { createRegistry, defineExtension, GenerationTask, hook, section, type HarnessOptions } from "@earendil-works/pi-durable";
 import { DEFAULT_THINKING_LEVEL, isThinkingLevel } from "@pim/shared/thinking";
-import { deliveryOwed, DELIVERY_REMINDER, enforceDelivery, LENGTH_REMINDER, NOT_DELIVERED } from "@pim/shared/transcript";
+import { CUT_OFF_REMINDER, DIRECT_REPLY, NOT_ANSWERED, noReply, outOfOutputTokens, REPLY_REMINDER, replyOwed } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
 import { deploymentLimits, QUOTA_MESSAGE } from "@pim/app/quota";
 import { acquireRemote, type RelayBus } from "@pim/app/relay";
@@ -40,7 +40,8 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { chatgptCredentialStore, chatgptProvider, type ChatGPTRunnerOptions, type CredentialDb } from "./chatgpt-auth.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
 import { withStablePrefix } from "./stable-prefix.ts";
-import { agentsSection, ASSISTANT_INSTRUCTIONS, delegatesSection, identity, majordomoRole, MAX_TASK_DEPTH, pimbotRole, NO_CODING_SANDBOX_LINE, startedBySection, type Roster } from "./agent-prompts.ts";
+import { agentsSection, ASSISTANT_INSTRUCTIONS, delegatesSection, identity, majordomoRole, MAX_TASK_DEPTH, pimbotRole, NO_CODING_SANDBOX_LINE, repliesSection, startedBySection, type Roster } from "./agent-prompts.ts";
+import { withoutSendToUser } from "./legacy-replies.ts";
 import { compactionModelHook } from "./compaction-model.ts";
 import { createFingerprinter } from "./request-fingerprint.ts";
 import { createFailover, failureKind, failureMessage } from "./provider-failover.ts";
@@ -99,17 +100,15 @@ export type AgentHostOptions = {
 const SHARED = "shared:";
 
 /**
- * How every agent talks to the person and the rules no agent's instructions change, v1's preamble
- * (src/extensions/agents.ts). It opens the `agent` section; without it a model answers in plain
- * text, which the chat never shows.
+ * How every agent talks to the person and the rules no agent's instructions change, v1's preamble (src/extensions/agents.ts). It opens the `agent` section. The person reads the agent's reply,
+ * the text of its final answer; `repliesSection` (./agent-prompts.ts) says what a reply can hold.
  */
 const AGENT_PREAMBLE = `You are an AI agent working for one person. Who you are and how you work follows below.
 
 How you talk to the person:
-- They see only what you send with \`send_to_user\`. Everything else you write, between tool calls or at the end of your work, is private working notes they never see.
-- When they message you, answer with \`send_to_user\`: usually once, when you have the answer. A successful send finishes the turn by default: call it separately, after all other tools. For long work, a short note first with \`complete: false\` is fine, but you must still send the final answer when done.
-- A failed send does not finish the turn; fix it or send a chat message explaining the problem.
-- When something else wakes you (a scheduled task, a connector event, an approval's decision), do the work and send only what is worth their attention. Staying silent is fine, and often right.
+- They read your reply: the text you write when you are done with your tools. Answer their message with it, usually once, when you have the answer, and don't put the answer anywhere else.
+- Text you write between tool calls is a progress note: they can open it under the work, but it is not your reply. Keep notes short, and don't repeat them in your reply.
+- When something else wakes you (a scheduled task, a connector event, an approval's decision), do the work and reply only if there is something worth their attention. When there isn't, answer exactly \`NO_REPLY\` and nothing else: it is shown to no one.
 - Write like a capable assistant messaging them: short, warm, direct. No filler.
 
 Rules that always hold:
@@ -268,7 +267,7 @@ function messagesProvider(id: string, name: string, baseUrl: string, models: Con
 }
 
 /**
- * A history as every provider can take it: an assistant message with nothing to say (a lone newline after `send_to_user`, an empty thinking block) is left out, since Vertex refuses a
+ * A history as every provider can take it: an assistant message with nothing to say (a lone newline, an empty thinking block) is left out, since Vertex refuses a
  * message without parts ("must include at least one parts field") and Claude refuses the system message such an answer displaces. This runs when a request is built, so a chat that
  * already stored such a message works again and nothing stored is changed. Whitespace-only text and empty thinking go from every assistant message; a message that makes tool calls stays
  * (so every `tool_result` keeps its `tool_use`) with any signed thinking, which Claude wants back in a tool round. User messages left next to each other by a dropped answer become one.
@@ -303,7 +302,7 @@ const asBlocks = (content: string | any[]) => (typeof content === "string" ? [{ 
 /** A provider whose requests are built from a history with `withoutEmptyAssistants` applied, whichever API it speaks. */
 function withCleanHistory(provider: Provider): Provider {
 	const wrap = (stream: (model: any, context: any, options?: any) => any) => (model: any, context: any, options?: any) => {
-		return stream(model, withoutEmptyAssistants(withStablePrefix(context)), options);
+		return stream(model, withoutEmptyAssistants(withoutSendToUser(withStablePrefix(context))), options);
 	};
 	return new Proxy(provider, {
 		get(target, property) {
@@ -430,7 +429,7 @@ export function createAgentHost(options: AgentHostOptions) {
 	/** The conversations that are chats of tasks, as far as this process has seen them run: a model that fails for good ends such a run instead of holding it. */
 	const taskConversations = new Set<string>();
 	/** A request the provider refused as malformed or too large, which asking again does not change; a refused credential or a limit is not, and is left to the person's Try again. */
-	const rejectedAsInvalid = (message: FailedAnswer): boolean => failureKind(message as never) === null && (message.errorMessage === NOT_DELIVERED || /\b(400|413|422)\b|INVALID_ARGUMENT|invalid_request_error/i.test(message.errorMessage ?? ""));
+	const rejectedAsInvalid = (message: FailedAnswer): boolean => failureKind(message as never) === null && (message.errorMessage === NOT_ANSWERED || /\b(400|413|422)\b|INVALID_ARGUMENT|invalid_request_error/i.test(message.errorMessage ?? ""));
 	const chatgptOptions: ChatGPTRunnerOptions = options.chatgpt ?? {};
 	/** The reads of one request's sections share one query; the next request reads again, so what an agent just saved is in its next prompt. */
 	const contexts = new Map<string, Promise<RunnerContext>>();
@@ -506,27 +505,34 @@ export function createAgentHost(options: AgentHostOptions) {
 			: { model: env.PIM_IMAGE_MODEL?.trim() || undefined, codex: () => (options.crypto ? new CodexImagesClient(db, options.crypto, ownerId, env, { fetch: options.fetch, now }) : undefined), endpoints: () => imageEndpoints(db, options.crypto, env, ownerId) };
 
 	/**
-	 * Enforces delivery: a request that owes the person a reply (`deliveryOwed`) gets a reminder when the agent stops without `send_to_user`, and after two the run fails with
-	 * NOT_DELIVERED, which holds it for the person's Try again.
+	 * What an agent's answers come to. Each is marked as written in plain text (`DIRECT_REPLY`), which tells it from a chat's older answers, whose text was private. A request that answers a
+	 * person's message (`replyOwed`) must end with a reply: when the agent stops with no text, or is cut off at the output limit, it is asked once to answer (or, for a message that needs none,
+	 * `NO_REPLY`), and when that fails too the run ends with an error that holds it for the person's Try again.
 	 */
-	const deliveryHook = (ownerId: string) =>
+	const replyHook = (ownerId: string) =>
 		hook(GenerationTask, {
 			async beforeRequest({ messages }: { messages: any[] }, api: any, context: any) {
 				const chat = await publicChatId(ownerId, api.conversationId);
 				// A task another agent handed this one is not held for a person's Try again when its model fails for good: it ends, and the agent that asked is told it did not finish.
 				if (chat && (await readRoster(ownerId, chat).catch(() => undefined))?.startedBy) taskConversations.add(`${ownerId}\u0000${api.conversationId}`);
-				await api.memo("delivery", deliveryOwed(messages), context);
+				await api.memo("reply", replyOwed(messages), context);
 			},
 			async afterResponse(answer: any, api: any, context: any) {
-				const state = await api.memo("delivery", context);
-				if (state?.required) enforceDelivery(answer, state);
-				// An answer that stops with nothing in it (a lone newline after `send_to_user`, or the empty answers that end in a failure to deliver) is stored with no content, not as parts a provider would refuse.
-				if ((answer.stopReason === "stop" || answer.errorMessage === NOT_DELIVERED) && answer.content.every((part: any) => (part.type === "text" ? part.text.trim() === "" : part.type === "thinking" && part.thinking.trim() === ""))) answer.content = [];
+				answer[DIRECT_REPLY] = true;
+				const state = await api.memo("reply", context);
+				const none = state?.required && state.reminded ? noReply(answer) : undefined;
+				if (none) {
+					answer.stopReason = "error";
+					answer.errorMessage = none === "cut" ? outOfOutputTokens(answer.usage.output) : NOT_ANSWERED;
+				}
+				// An answer that stops with nothing in it (a lone newline, an empty thought, or the empty answer that ends in a failure to answer) is stored with no content, not as parts a provider would refuse.
+				if ((answer.stopReason === "stop" || answer.errorMessage === NOT_ANSWERED) && answer.content.every((part: any) => (part.type === "text" ? part.text.trim() === "" : part.type === "thinking" && part.thinking.trim() === ""))) answer.content = [];
 			},
 			async onYield(answer: any, api: any, context: any) {
-				const state = await api.memo("delivery", context);
-				// Continuations make new generation tasks, so the reminders are counted in the transcript, not in the task.
-				if (state?.required) return { continue: answer.stopReason === "length" ? LENGTH_REMINDER : DELIVERY_REMINDER };
+				const state = await api.memo("reply", context);
+				// Continuations make new generation tasks, so the reminder is counted in the transcript, not in the task.
+				const none = state?.required && !state.reminded ? noReply(answer) : undefined;
+				if (none) return { continue: none === "cut" ? CUT_OFF_REMINDER : REPLY_REMINDER };
 			},
 		} as never);
 
@@ -672,6 +678,7 @@ export function createAgentHost(options: AgentHostOptions) {
 				const own = c.agent?.instructions ? `Your instructions, which come before your general habits wherever the two differ:\n${c.agent.instructions}` : undefined;
 				return [AGENT_PREAMBLE, who, me ? identity(me) : undefined, c.agent?.majordomo ? majordomoRole(c.agent.name) : undefined, c.agent?.config?.system === "pimbot" ? pimbotRole(c.agent.name) : undefined, ASSISTANT_INSTRUCTIONS, own].filter(Boolean).join("\n\n");
 			}),
+			section("replying", async (input) => repliesSection({ widgets: !(await visitOf(input.conversationId)) })),
 			section("your_agents", async (input) => {
 				if (await visitOf(input.conversationId)) return undefined;
 				const roster = await readRoster(ownerId, await publicChatId(ownerId, input.conversationId)).catch(() => undefined);
@@ -713,13 +720,12 @@ export function createAgentHost(options: AgentHostOptions) {
 				return amp ? undefined : NO_CODING_SANDBOX_LINE;
 			}),
 		]));
-		// Only what send_to_user sends reaches the person, so a turn that ends in plain text is sent back for delivery, and after two reminders it fails (v1's messaging extension).
-		registry.install(defineExtension({ name: "delivery", hooks: [deliveryHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
+		registry.install(defineExtension({ name: "replies", hooks: [replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
 		// The admin's majordomo may ask the host daemon for operations, each after a person approves it (`./hostops/`).
 		const hostops = await hostopsExtension({ ownerId, partitionId: partition.partitionId, app: options.app, chatOf: deps.chatOf });
 		if (hostops) registry.install(hostops);
 		// A request that failed for good, with nothing left to retry or fail over to, holds the run where it stopped: the person's Try again on the error card asks the model again (`POST /api/sessions/:id/retry`), so they need not say it twice.
-		// A request the provider rejected as invalid (a 400), or an agent that would not deliver its reply after two reminders, fails the same way when asked again, so such a run ends instead: the chat is not at work, and Try again sends the message again.
+		// A request the provider rejected as invalid (a 400), or an agent that would not answer after a reminder, fails the same way when asked again, so such a run ends instead: the chat is not at work, and Try again sends the message again.
 		// pi 1.5 stores a streamed answer and running tool output up to a second late; the live projector reads them from PostgreSQL, so each is stored as it is committed, as in pi 1.1.
 		return { ...(telemetry ? { telemetry: telemetry.partition(ownerId, partition.partitionId) } : {}), models: metered, registry, settings: { retry: { suspend: (message: unknown, conversationId: unknown) => {
 			if (taskConversations.has(`${ownerId}\u0000${conversationId}`) || rejectedAsInvalid(message as FailedAnswer)) return false;

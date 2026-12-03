@@ -6,6 +6,7 @@
  */
 import type { Pool } from "pg";
 import type { App } from "@pim/app/app";
+import { replyOfMessage } from "@pim/shared/transcript";
 import { publicUrl } from "./agent-tools.ts";
 import { webApproval } from "./compat/boot.ts";
 import { type PushSubscription, type VapidKeys, sendPush } from "./push.ts";
@@ -78,18 +79,25 @@ async function acrossOwners(pool: Pool, sql: string, params: unknown[]): Promise
 	}
 }
 
-type Entry = { model?: { role?: string; content?: unknown }[] };
+type Entry = { model?: { role?: string; content?: unknown; directReply?: unknown; stopReason?: string }[] };
 
-/** What an agent last said to the person in a chat (what `send_to_user` was given) and whether the person had spoken since the agent said something before it. Entries are newest first. */
+/**
+ * What an agent last said to the person in a chat, and whether the person had spoken since the agent said something before it. It is the reply the newest turn ended with (the text of its final
+ * answer, never a progress note and never `NO_REPLY`), or, in a chat from before agents answered in plain text, what its newest `send_to_user` call sent. Entries are newest first.
+ */
 export function lastSaid(entries: readonly Entry[]): { message: string; asked: boolean } | undefined {
 	const said = (entry: Entry): string | undefined => {
 		const message = entry.model?.[0];
 		if (message?.role !== "assistant" || !Array.isArray(message.content)) return undefined;
+		const direct = replyOfMessage(message as Parameters<typeof replyOfMessage>[0]);
+		if (direct !== undefined) return direct;
 		const call = (message.content as { type?: string; name?: string; arguments?: { message?: unknown } }[]).findLast((part) => part.type === "toolCall" && part.name === "send_to_user");
 		return typeof call?.arguments?.message === "string" ? call.arguments.message : undefined;
 	};
-	const at = entries.findIndex((entry) => said(entry) !== undefined);
-	if (at < 0) return undefined;
+	// A newer answer that says nothing (NO_REPLY, a progress note before more work) leaves the chat with nothing new to announce: the reply is the newest answer's, or none.
+	const newest = entries.find((entry) => entry.model?.[0]?.role === "assistant");
+	if (newest === undefined || said(newest) === undefined) return undefined;
+	const at = entries.indexOf(newest);
 	let asked = false;
 	for (const entry of entries.slice(at + 1)) {
 		if (said(entry) !== undefined) break;
@@ -98,7 +106,7 @@ export function lastSaid(entries: readonly Entry[]): { message: string; asked: b
 			break;
 		}
 	}
-	return { message: said(entries[at]!)!, asked };
+	return { message: said(newest)!, asked };
 }
 
 /** One pass: announce what is new, then send what is due. How many notifications and device alerts it made or sent. */

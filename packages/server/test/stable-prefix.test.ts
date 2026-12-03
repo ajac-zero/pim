@@ -7,14 +7,14 @@ import type { Db as RuntimeDb } from "@pim/runtime/db";
 import { createAgentHost } from "../src/agent-host.ts";
 import { withStablePrefix } from "../src/stable-prefix.ts";
 
-const tool = { name: "send_to_user", description: "Say something.", parameters: { type: "object", properties: { text: { type: "string" } } } };
+const tool = { name: "say", description: "Say something.", parameters: { type: "object", properties: { text: { type: "string" } } } };
 const tagged = (key: string, text: string) => `<${key}>\n${text}\n</${key}>`;
 const system = (sections: Record<string, string | null>, extra: object = {}) => ({ role: "system", content: "", sections, timestamp: 1, ...extra });
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const history = [
 	{ role: "user", content: "hello", timestamp: 2 },
-	{ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "send_to_user", arguments: { text: "hi" } }], api: "openai-completions", provider: "p", model: "m", usage, stopReason: "toolUse", timestamp: 3 },
-	{ role: "toolResult", toolCallId: "t1", toolName: "send_to_user", content: [{ type: "text", text: "sent" }], isError: false, timestamp: 4 },
+	{ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "say", arguments: { text: "hi" } }], api: "openai-completions", provider: "p", model: "m", usage, stopReason: "toolUse", timestamp: 3 },
+	{ role: "toolResult", toolCallId: "t1", toolName: "say", content: [{ type: "text", text: "sent" }], isError: false, timestamp: 4 },
 ];
 const first = system({ agent: tagged("agent", "You are Pim."), memory: tagged("memory", "- [1] likes tea") }, { toolsAdded: [tool] });
 const memoryV2 = system({ memory: tagged("memory", "- [1] likes tea\n- [2] moved to Oslo") });
@@ -22,8 +22,8 @@ const at = (messages: any[]) => ({ messages });
 const resolved = (context: { messages: any[] }): any[] => resolveTranscript(context as never, false).messages;
 const request = (messages: any[]) => resolved(withStablePrefix(at(messages) as any));
 const round = (n: number) => [
-	{ role: "assistant", content: [{ type: "toolCall", id: `r${n}`, name: "send_to_user", arguments: { text: `round ${n}` } }], api: "openai-completions", provider: "p", model: "m", usage, stopReason: "toolUse", timestamp: 10 * n },
-	{ role: "toolResult", toolCallId: `r${n}`, toolName: "send_to_user", content: [{ type: "text", text: `sent ${n}` }], isError: false, timestamp: 10 * n + 1 },
+	{ role: "assistant", content: [{ type: "toolCall", id: `r${n}`, name: "say", arguments: { text: `round ${n}` } }], api: "openai-completions", provider: "p", model: "m", usage, stopReason: "toolUse", timestamp: 10 * n },
+	{ role: "toolResult", toolCallId: `r${n}`, toolName: "say", content: [{ type: "text", text: `sent ${n}` }], isError: false, timestamp: 10 * n + 1 },
 ];
 const updates = (messages: any[]) => messages.filter((m) => typeof m.content === "string" && m.content.startsWith("[Context update]"));
 const memoryV3 = system({ memory: tagged("memory", "- [1] likes tea\n- [2] moved to Oslo\n- [3] has a dog") }, { timestamp: 7 });
@@ -82,7 +82,7 @@ describe("the start of a request when memory changes", () => {
 
 	it("keeps an update from coming between a tool call and its result", () => {
 		const parallel = [
-			{ ...round(2)[0], content: [{ type: "toolCall", id: "a", name: "send_to_user", arguments: {} }, { type: "toolCall", id: "b", name: "send_to_user", arguments: {} }] },
+			{ ...round(2)[0], content: [{ type: "toolCall", id: "a", name: "say", arguments: {} }, { type: "toolCall", id: "b", name: "say", arguments: {} }] },
 			{ ...round(2)[1], toolCallId: "a" },
 			memoryV2,
 			{ ...round(2)[1], toolCallId: "b" },

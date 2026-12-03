@@ -5,7 +5,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { defineTool } from "@earendil-works/pi-durable";
-import { DELIVERY_REMINDER } from "@pim/shared/transcript";
+import { REPLY_REMINDER } from "@pim/shared/transcript";
 import { stoppable } from "../src/agent-tools.ts";
 import { type CooldownStore, createFailover, turnOf } from "../src/provider-failover.ts";
 
@@ -127,8 +127,8 @@ describe("a stalled model is asked once more, then replaced for the rest of the 
 		expect(first.model).toBe("b");
 		await new Promise((r) => setTimeout(r, 30));
 		expect(f.isCooling("o", { provider: "faux", id: "a" })).toBe(false);
-		// A later request of the same turn (after a tool round and a delivery reminder) is b's, though a's cooldown has ended.
-		const round = [...turn, first, { role: "toolResult", toolCallId: "t", toolName: "x", content: [], isError: false, timestamp: 2 }, user(DELIVERY_REMINDER, 3)];
+		// A later request of the same turn (after a tool round and the harness's reminder to answer) is b's, though a's cooldown has ended.
+		const round = [...turn, first, { role: "toolResult", toolCallId: "t", toolName: "x", content: [], isError: false, timestamp: 2 }, user(REPLY_REMINDER, 3)];
 		faux.setResponses([fauxAssistantMessage("b2")]);
 		expect(((await ask(wrapped, round)) as any).model).toBe("b");
 		// The person's next message is another turn: a is asked first again.

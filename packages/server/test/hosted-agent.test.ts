@@ -16,7 +16,7 @@ import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, replied } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
 const COMPUTER = fileURLToPath(new URL("../../../services/computer/pim-computer.ts", import.meta.url));
@@ -44,10 +44,10 @@ real("an app with a backend, deployed by an agent", () => {
 	const results = async (tool: string) =>
 		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
 	const ask = async (words: string, ...script: unknown[]) => {
-		faux.setResponses([...script, toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
+		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
 		const mine = n;
-		return () => waitFor(`the turn "${words}" to end`, async () => (sentAndAnswered(await transcript(), `done ${mine}`) ? true : undefined), 90_000);
+		return () => waitFor(`the turn "${words}" to end`, async () => (replied(await transcript(), `done ${mine}`) ? true : undefined), 90_000);
 	};
 	const connected = (online: boolean) => waitFor(`the computer to be ${online ? "online" : "offline"}`, async () => ((await web.call("GET", "/api/computer")).json.state === (online ? "online" : "offline") ? true : undefined), 30_000);
 	const backend = () => web.call("GET", `/api/artifacts/${appId}/backend`);

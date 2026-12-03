@@ -1,4 +1,4 @@
-// Email to the person: the SMTP client against a stand-in server, the confirmation flow of Settings with its limits, and an agent emailing the person with `send_to_user` on
+// Email to the person: the SMTP client against a stand-in server, the confirmation flow of Settings with its limits, and an agent emailing the person with `email_me` on
 // the real stack (Gate, Runner, Live and the faux model), only at the address they confirmed.
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -128,34 +128,43 @@ real("email to the person", () => {
 			faux.setResponses(script as never);
 			const before = (await web.call("GET", `/api/snapshot/chat/${chat}`)).json.messages.length;
 			expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `m-${Math.random()}`, text: words })).status).toBe(202);
+			// The turn ends with the agent's reply, which says what it did.
 			await waitFor(`the turn "${words}" to end`, async () => {
 				const page = (await web.call("GET", `/api/snapshot/chat/${chat}`)).json.messages as { role: string; stopReason?: string; partial?: boolean }[];
-				const last = page.at(-1) as { role: string; parts: { content?: { text?: string }[] }[] } | undefined;
-				const said = last?.role === "tool" ? last.parts.flatMap((p) => p.content?.map((c) => c.text ?? "") ?? []).join("") : "";
-				return page.length > before + 1 && (said === "Sent." || said.startsWith("Emailed it")) ? page : undefined;
+				const last = page.at(-1);
+				return page.length > before + 1 && last?.role === "assistant" && last.stopReason === "stop" && !last.partial ? page : undefined;
 			}, 60_000);
 			return (await web.call("GET", `/api/snapshot/chat/${chat}`)).json.messages as { role: string; parts: { type: string; content?: { text?: string }[] }[] }[];
 		};
 		const resultOf = (messages: Awaited<ReturnType<typeof turn>>) => messages.filter((m) => m.role === "tool").at(-1)!.parts.flatMap((p) => p.content?.map((c) => c.text ?? "") ?? []).join("");
-		const email = { channel: "email", title: "Your week", message: "3 workouts, 1 flight booked." };
-		// The agent is offered email as a channel, because this deployment sends it.
+		const email = { title: "Your week", message: "3 workouts, 1 flight booked." };
 		// No address yet: nothing is sent, and the model is told why.
-		const unsent = await turn("Email me my week.", toolUse(fauxToolCall("send_to_user", email)), (ctx: { messages: { role: string; content: unknown }[] }) => (asked.push(JSON.stringify(ctx.messages.at(-1))), toolUse(fauxToolCall("send_to_user", { message: "Add an email address first." }))));
-		expect(resultOf(unsent)).toContain("Sent.");
+		const unsent = await turn("Email me my week.", toolUse(fauxToolCall("email_me", email)), (ctx: { messages: { role: string; content: unknown }[] }) => (asked.push(JSON.stringify(ctx.messages.at(-1))), fauxAssistantMessage("Add an email address first.")));
+		expect(resultOf(unsent)).toContain("hasn't added an email address");
 		expect(asked.at(-1)).toContain("hasn't added an email address");
 		expect(smtp.received).toEqual([]);
 
 		await web.call("PUT", "/api/email", { address: "ada@example.com" }).catch(() => undefined);
 		// The day's five codes were used above; the address is confirmed as the person would have, by the code that came.
 		await app.db.owner(ownerId, (tx) => tx.query("INSERT INTO pim_app.email_addresses (owner_id, address) VALUES ($1, 'ada@example.com')", [ownerId]));
-		const sent = await turn("Email me my week again.", toolUse(fauxToolCall("send_to_user", email)));
+		const sent = await turn("Email me my week again.", toolUse(fauxToolCall("email_me", email)), fauxAssistantMessage("Done: it is in your inbox."));
 		expect(resultOf(sent)).toBe("Emailed it to ada@example.com.");
+		// The chat shows the call as the email it sent, with the reply after it.
+		expect(sent.at(-1)!.parts).toMatchObject([{ type: "text", text: "Done: it is in your inbox." }]);
 		await waitFor("the email", () => smtp.received.length === 1 || undefined);
 		const [mail] = smtp.received;
 		expect(mail).toMatchObject({ from: "pim@example.com", to: ["ada@example.com"] });
 		const message = readMessage(mail!.raw);
 		expect(message.subject).toBe("Your week");
 		expect(message.text.trim()).toBe(`3 workouts, 1 flight booked.\n\n—\nFrom your Pim: http://127.0.0.1:${d.gatePort}/chat/${chat}`);
+
+		// Not from a chat with someone else's agent: a visit has no email to send, whatever the agent was told.
+		const kind = (await d.stack.admin.query("UPDATE pim_app.conversations SET kind = 'visit' WHERE public_chat_id = $1 RETURNING (SELECT kind FROM pim_app.conversations WHERE public_chat_id = $1) AS was", [chat])).rows[0].was as string;
+		const visit = await turn("Email me from a visit.", toolUse(fauxToolCall("email_me", email)), fauxAssistantMessage("I can't."));
+		expect(resultOf(visit)).toMatch(/isn't available here|no email to send/);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(smtp.received).toHaveLength(1);
+		await d.stack.admin.query("UPDATE pim_app.conversations SET kind = $2 WHERE public_chat_id = $1", [chat, kind]);
 
 		// The same call again sends nothing twice; fifty a day, and the fifty-first says so.
 		const id = "replayed-call";

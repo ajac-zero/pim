@@ -287,29 +287,17 @@ export class Conversations {
 	}
 
 	/**
-	 * What an agent sends in a chat a task started is part of its answer to the agent that asked. Kept under `key` (the call's), so a replayed send is kept once; false when the chat is
-	 * not the chat of a task that is working.
+	 * Ends a task whose agent's run has settled, and tells whoever asked: with the agent's `answer` (the text of its final answer in the task's chat; the caller words a run that finished with
+	 * nothing to say), or, given a `failure`, why it did not finish. A task from before agents answered in plain text has no answer, and is told what the agent sent while working on it, which
+	 * was kept in `said`. Nothing if it was ended already (canceled, say).
 	 */
-	async taskSaid(ownerId: string, chatId: string, key: string, text: string): Promise<boolean> {
-		return this.db.owner(ownerId, async (tx) => {
-			const task = (await tx.query("SELECT task_id, said FROM pim_app.tasks WHERE task_chat = $1 AND status IN ('working', 'auth-required') ORDER BY created_at DESC LIMIT 1 FOR UPDATE", [chatId])).rows[0];
-			if (!task) return false;
-			if (!(task.said as { key: string }[]).some((s) => s.key === key)) await tx.query("UPDATE pim_app.tasks SET said = said || $2::jsonb WHERE task_id = $1", [task.task_id, JSON.stringify([{ key, text }])]);
-			return true;
-		});
-	}
-
-	/**
-	 * Ends a task whose agent's run has settled, and tells whoever asked: with what the agent sent while working on it as its answer, or, given a `failure`, why it did not finish.
-	 * Nothing if it was ended already (canceled, say).
-	 */
-	async settleTask(ownerId: string, taskId: string, failure?: string): Promise<void> {
+	async settleTask(ownerId: string, taskId: string, failure?: string, answer?: string): Promise<void> {
 		await this.db.owner(ownerId, async (tx) => {
 			const task = (await tx.query("SELECT status, said FROM pim_app.tasks WHERE task_id = $1 FOR UPDATE", [taskId])).rows[0];
 			if (!task || (task.status !== "working" && task.status !== "auth-required")) return;
 			const said = (task.said as { text: string }[]).map((s) => s.text.trim()).filter(Boolean).join("\n\n");
 			if (failure !== undefined) await moveTask(tx, ownerId, taskId, "failed", `It didn't finish: ${failure}.`.slice(0, 2000));
-			else await moveTask(tx, ownerId, taskId, "completed", (said || "(It gave no answer.)").slice(0, 20_000));
+			else await moveTask(tx, ownerId, taskId, "completed", (answer?.trim() || said || "(It gave no answer.)").slice(0, 20_000));
 		});
 	}
 

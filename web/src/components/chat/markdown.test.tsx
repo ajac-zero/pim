@@ -415,6 +415,59 @@ describe("an agent's Markdown", () => {
     expect(pending).not.toContain("Image unavailable");
   });
 
+  it("draws the copies Pim wrote into a reply's cards and gallery, and never an address from elsewhere, whether the reply is still arriving or kept", () => {
+    const text = `\`\`\`cards\n${JSON.stringify([
+      { title: "Kept", image: own },
+      { title: "Third party", image: "https://shop.example/lead.png" },
+    ])}\n\`\`\`\n\n\`\`\`gallery\n${JSON.stringify([
+      { image: own, caption: "Mine" },
+      { image: "https://x.example/a.gif", caption: "Theirs" },
+    ])}\n\`\`\`\n\n![Own](${own}) ![Elsewhere](https://evil.example/pixel.png)`;
+    const sources = (html: string) =>
+      elements(html).flatMap((element) =>
+        element.tag === "img"
+          ? element.attributes
+              .filter((a) => a.name === "src")
+              .map((a) => a.value)
+          : [],
+      );
+    // Kept: a copy loads where the answer says so; everything else is a placeholder or its alt text.
+    const kept = renderToStaticMarkup(
+      <ReplyImages images={{}} streaming={false}>
+        <Markdown text={text} />
+      </ReplyImages>,
+    );
+    expect(sources(kept)).toEqual([own, own, own]);
+    expect(kept).toContain("Image unavailable");
+    expect(kept).not.toContain("evil.example");
+    expect(kept).not.toContain("x.example/a.gif");
+    expect(kept).not.toContain("shop.example/lead.png");
+    // Still arriving: the copies are not written yet, so what is there is a placeholder.
+    const arriving = renderToStaticMarkup(
+      <ReplyImages images={null} streaming>
+        <Markdown text={text} streaming />
+      </ReplyImages>,
+    );
+    expect(sources(arriving)).not.toContain("https://x.example/a.gif");
+    expect(arriving).not.toContain('evil.example/pixel.png"');
+    expect(arriving).not.toContain("Image unavailable");
+  });
+
+  it("draws a ```widget block as code with a note where it can't be drawn: no chat to load it for, or a name it doesn't know", () => {
+    const text = "```widget\npim.schedule/upcoming\n```";
+    const none = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <Markdown text={text} />
+      </QueryClientProvider>,
+    );
+    expect(none).toContain("This widget couldn&#x27;t be drawn:");
+    expect(none).toContain("pim.schedule/upcoming");
+    // Another person's view of it, a public link's copy, never loads the owner's data.
+    expect(
+      renderToStaticMarkup(<Markdown text={text} untrusted />),
+    ).not.toContain("couldn");
+  });
+
   it("draws a diagram only in a sandboxed frame, and anyone else's as code", () => {
     const text = "```mermaid\nflowchart LR\n  A --> B\n```";
     const found = elements(renderToStaticMarkup(<Markdown text={text} />));

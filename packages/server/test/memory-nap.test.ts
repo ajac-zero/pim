@@ -7,13 +7,33 @@ import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
 import type { Process } from "../src/main.ts";
-import { napMemoryId } from "../src/memory-nap.ts";
+import { chatText, napMemoryId } from "../src/memory-nap.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
-import { createStack, describeWith, freePort, hasNats, startNats, sentAndAnswered } from "./support/stack.ts";
+import { createStack, describeWith, freePort, hasNats, startNats, repliesIn } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
+
+describe("what a nap reads of a chat", () => {
+	it("is what the person said and what the agent replied: never its notes between tool calls, NO_REPLY or a failed answer, and what an older chat sent", () => {
+		const answer = (content: unknown[], extra: Record<string, unknown> = {}) => ({ model: [{ role: "assistant", content, stopReason: "stop", directReply: true, ...extra }] });
+		const text = (t: string) => ({ type: "text", text: t });
+		const entries = [
+			{ model: [{ role: "user", content: "Remember I like tea." }] },
+			answer([text("Saving that."), { type: "toolCall", id: "n", name: "note", arguments: { title: "Tea" } }], { stopReason: "toolUse" }),
+			{ model: [{ role: "toolResult", toolCallId: "n", toolName: "note", content: [] }] },
+			answer([text("Noted: you like tea.")]),
+			{ model: [{ role: "user", content: "[Scheduled task] check" }] },
+			answer([text("NO_REPLY")]),
+			{ model: [{ role: "user", content: "again" }] },
+			answer([text("Half")], { stopReason: "error" }),
+			{ model: [{ role: "user", content: "and from before" }] },
+			{ model: [{ role: "assistant", content: [text("private"), { type: "toolCall", id: "s", name: "send_to_user", arguments: { message: "Sent the old way." } }], stopReason: "toolUse" }] },
+		];
+		expect(chatText(entries)).toBe("Person: Remember I like tea.\n\nAssistant: Noted: you like tea.\n\nEvent: [Scheduled task] check\n\nPerson: again\n\nPerson: and from before\n\nAssistant: Sent the old way.");
+	});
+});
 
 real("the memory nap", () => {
 	let d: Deployment;
@@ -24,8 +44,8 @@ real("the memory nap", () => {
 	let ownerId: string;
 	let n = 0;
 	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
-	// A reply in a script does not end the turn; the send `say` adds does.
-	const reply = (message: string, ends = false) => fauxAssistantMessage([fauxToolCall("send_to_user", { message, ...(ends ? {} : { complete: false }) })], { stopReason: "toolUse" });
+	// A reply is the text of a turn's last answer, which ends it.
+	const reply = (message: string) => fauxAssistantMessage(message);
 
 	const transcript = async (chat: string) => {
 		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_runtime.conversation_partitions WHERE public_chat_id = $1", [chat])).rows[0];
@@ -33,9 +53,10 @@ real("the memory nap", () => {
 	};
 	const say = async (chat: string, words: string, ...script: unknown[]) => {
 		const id = ++n;
-		faux.setResponses([...script, reply(`done ${id}`, true), fauxAssistantMessage(`ended ${id}`)] as never);
+		faux.setResponses((script.length > 0 ? script : [reply(`done ${id}`)]) as never);
+		const before = repliesIn(await transcript(chat)).length;
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `m-${id}`, text: words })).status).toBe(202);
-		await waitFor(`the turn to end`, async () => (sentAndAnswered(await transcript(chat), `done ${id}`) ? true : undefined), 60_000);
+		await waitFor(`the turn to end`, async () => (repliesIn(await transcript(chat)).length > before ? true : undefined), 60_000);
 	};
 	const memory = async (chat: string) => (await d.stack.admin.query("SELECT scope, title, body, deleted_at FROM pim_app.memories WHERE id = $1", [napMemoryId(chat)])).rows[0];
 	const napped = async (chat: string) => (await d.stack.admin.query("SELECT napped_at, memory_id FROM pim_app.chat_naps WHERE public_chat_id = $1", [chat])).rows[0];

@@ -61,7 +61,7 @@ real("the default agent host with tracing on", () => {
 		expect((await web.call("POST", "/auth/register", { username: "anibal", bootstrap: claim, session: true })).status).toBe(201);
 		const chat = (await web.call("POST", "/api/sessions", { title: "Traced" })).json.id as string;
 		for (const [n, words] of ["hello", "again"].entries()) {
-			faux.setResponses([fauxAssistantMessage([fauxToolCall("current_time", {})], { stopReason: "toolUse" }), fauxAssistantMessage([fauxToolCall("send_to_user", { message: `done ${n}` })], { stopReason: "toolUse" })] as never);
+			faux.setResponses([fauxAssistantMessage([fauxToolCall("current_time", {})], { stopReason: "toolUse" }), fauxAssistantMessage(`done ${n}`)] as never);
 			expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
 			await waitFor(`turn ${n} in the ledger`, async () => ((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.model_calls WHERE public_chat_id = $1 AND run_kind = 'chat'", [chat])).rows[0].n >= (n + 1) * 2 ? true : undefined), 60_000);
 		}

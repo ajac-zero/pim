@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { projectEntries } from "@pim/shared/transcript";
+import { DIRECT_REPLY, projectEntries } from "@pim/shared/transcript";
 import { Projector } from "@pim/live/projections/projector";
 import { transcriptPage } from "@pim/live/projections/snapshots";
 import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
@@ -87,22 +87,22 @@ describe("Live's projector over the runtime's own tables", () => {
 		expect(rig.echoRuns).toEqual(["ping"]);
 	});
 
-	it("keeps with each send_to_user the models behind it, worked out from the conversation's own entries: the answer that made the call and the requests of the turn before it; a rebuild gives the same", async () => {
-		const sent = (text: string) => fauxToolCall("send_to_user", { message: text });
+	it("keeps with each reply the models behind it, worked out from the conversation's own entries: the answer that wrote it and the requests of the turn before it; a rebuild gives the same", async () => {
 		rig.faux.setResponses([
 			fauxAssistantMessage([{ type: "text", text: "Looking." }, fauxToolCall("echo", { text: "pong" })], { stopReason: "toolUse" }),
-			fauxAssistantMessage([sent("It said pong.")], { stopReason: "toolUse" }),
-			fauxAssistantMessage("Done."),
+			// This rig has no agent host, which is what marks an answer as written in plain text (`DIRECT_REPLY`): the scripted answer is marked as it would be.
+			{ ...fauxAssistantMessage("It said pong."), [DIRECT_REPLY]: true } as never,
 		]);
 		await rig.submit("c3", "say pong");
 		const chat = await waitFor("the home conversation's public id", () => rig.chatId());
 		const faux = { provider: "faux", model: "m" };
-		const sends = async () => (await transcriptPage(stack.live, ADA, chat)).messages.filter((m) => !m.partial).flatMap((m) => m.parts.flatMap((p) => (p.type === "tool-call" && p.name === "send_to_user" ? [p.provenance ?? null] : [])));
-		await waitFor("the send's provenance", async () => ((await sends()).length > 0 ? true : undefined), 30_000);
-		// Its own request and the one before it that called a tool; the faux model is `m` for both, so the list is one model.
-		expect(await sends()).toEqual([{ emitter: faux, contributors: [faux], complete: true }]);
-		// The turn ends with the scripted last answer: until it is committed the transcript is still growing, and a rebuild would show more than the page did.
-		await waitFor("the turn to end", async () => { const { messages } = await transcriptPage(stack.live, ADA, chat); return messages.every((m) => !m.partial) && messages.some((m) => m.parts.some((p) => "text" in p && p.text === "Done.")) ? true : undefined; }, 30_000);
+		const replies = async () => (await transcriptPage(stack.live, ADA, chat)).messages.filter((m) => !m.partial && m.role === "assistant" && m.parts.some((p) => p.type === "text" && ["Looking.", "It said pong."].includes(p.text))).map((m) => ({ text: m.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join(""), provenance: m.provenance ?? null, tools: m.parts.some((p) => p.type === "tool-call") }));
+		await waitFor("the reply's provenance", async () => ((await replies()).some((m) => m.text === "It said pong." && m.provenance) ? true : undefined), 30_000);
+		// Its own request and the one before it that called a tool; the faux model is `m` for both, so the list is one model. The note beside the tool call is no reply and carries none.
+		expect(await replies()).toEqual([
+			{ text: "Looking.", provenance: null, tools: true },
+			{ text: "It said pong.", provenance: { emitter: faux, contributors: [faux], complete: true }, tools: false },
+		]);
 		await waitFor("the projector to catch up", async () => ((await projector.lag()).every((l) => l.lagCommits === 0) ? true : undefined));
 		const before = JSON.stringify((await transcriptPage(stack.live, ADA, chat)).messages);
 		await projector.rebuild(ADA);
@@ -117,14 +117,17 @@ describe("Live's projector over the runtime's own tables", () => {
 			const entries = (await client.query("SELECT id, record FROM pim_runtime.entries WHERE owner_id = $1 AND conversation_id = 1 ORDER BY id", [ADA])).rows;
 			const echo = entries.find((row) => row.record.includes('"name":"echo"') && row.record.includes('"pong"'));
 			const answers = (list: { record: string }[]) => list.flatMap((row) => (JSON.parse(row.record).model ?? []).filter((m: { role: string }) => m.role === "assistant").map((m: { provider: string; model: string }) => `${m.provider}/${m.model}`));
-			// As written by the runtime, the turn's request that called a tool recorded its model, and a send after it names it among the contributors.
+			// As written by the runtime, the turn's request that called a tool recorded its model, and a reply after it names it among the contributors, as does a `send_to_user` call of the old way.
 			const send = { id: 1_000_000_000, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "toolCall", id: "z", name: "send_to_user", arguments: { message: "x" } }], provider: "faux", model: "m", stopReason: "toolUse", timestamp: 1 }] } as never;
+			const reply = { id: 1_000_000_001, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "x" }], directReply: true, provider: "faux", model: "m", stopReason: "stop", timestamp: 1 }] } as never;
 			const before = await provenanceOfEntry(read, ADA, 1, send);
-			expect(before.z).toMatchObject({ emitter: { provider: "faux", model: "m" }, contributors: [{ provider: "faux", model: "m" }], complete: true });
+			expect(before.calls.z).toMatchObject({ emitter: { provider: "faux", model: "m" }, contributors: [{ provider: "faux", model: "m" }], complete: true });
+			expect((await provenanceOfEntry(read, ADA, 1, reply)).reply).toMatchObject({ emitter: { provider: "faux", model: "m" }, contributors: [{ provider: "faux", model: "m" }], complete: true });
 			// Take away the receipts of the commits that wrote the turn, as an import has none: what it recorded is not read.
 			await client.query("DELETE FROM pim_runtime.commit_receipts WHERE owner_id = $1 AND commit_seq IN (SELECT commit_seq FROM pim_runtime.entries WHERE owner_id = $1 AND id >= $2)", [ADA, echo.id]);
 			const after = await provenanceOfEntry(read, ADA, 1, send);
-			expect(after.z).toMatchObject({ emitter: { provider: "faux", model: "m" }, contributors: [{ provider: "faux", model: "m" }], complete: false });
+			expect(after.calls.z).toMatchObject({ emitter: { provider: "faux", model: "m" }, contributors: [{ provider: "faux", model: "m" }], complete: false });
+			expect((await provenanceOfEntry(read, ADA, 1, reply)).reply).toMatchObject({ emitter: { provider: "faux", model: "m" }, contributors: [{ provider: "faux", model: "m" }], complete: false });
 			const kept = await onlyNative(read, ADA, entries.map((row) => JSON.parse(row.record)));
 			expect(answers(kept.map((entry) => ({ record: JSON.stringify(entry) })))).toContain("/");
 			expect(answers(entries)).not.toContain("/");

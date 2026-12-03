@@ -148,15 +148,23 @@ export class McpOAuth {
 		if (!n) throw new NotFoundError("No such connection");
 	}
 
-	/** What the agent has sent the person in a chat so far (`send_to_user` calls), by tool-call id. */
+	/**
+	 * What the agent has said to the person in a chat so far, by message id: each turn's final text (a plain-text answer that makes no tool call, and is not `NO_REPLY`), and, in a chat from
+	 * before agents answered that way, what its `send_to_user` calls sent, by call id.
+	 */
 	async #read(ownerId: string, chat: string): Promise<{ sent: Map<string, string>; last: any; closing: Set<string> }> {
 		const messages = (await this.opts.transcripts?.read(ownerId, chat, 200).catch(() => [])) as any[] | undefined;
 		const sent = new Map<string, string>();
-		// A reply that is not marked `complete: false` ends the turn: the agent makes no further request, so the newest message is that call's result.
+		// A legacy reply that is not marked `complete: false` ends the turn: the agent makes no further request, so the newest message is that call's result.
 		const closing = new Set<string>();
-		for (const m of messages ?? []) for (const part of m.role === "assistant" ? m.parts ?? [] : []) if (part.type === "tool-call" && part.name === "send_to_user" && typeof part.arguments?.message === "string") {
-			sent.set(String(part.id), part.arguments.message);
-			if (part.arguments.complete !== false) closing.add(String(part.id));
+		for (const m of messages ?? []) {
+			if (m.role !== "assistant" || m.partial === true) continue;
+			const reply = this.opts.transcripts?.reply?.(m);
+			if (reply !== undefined) sent.set(String(m.id), reply);
+			else if (m.directReply !== true) for (const part of m.parts ?? []) if (part.type === "tool-call" && part.name === "send_to_user" && typeof part.arguments?.message === "string") {
+				sent.set(String(part.id), part.arguments.message);
+				if (part.arguments.complete !== false) closing.add(String(part.id));
+			}
 		}
 		return { sent, last: messages?.at(-1), closing };
 	}
@@ -165,20 +173,22 @@ export class McpOAuth {
 		return new Set((await this.#read(ownerId, chat)).sent.keys());
 	}
 
-	/** Waits for the turn to end, and answers what it sent the person (or why it did not finish). */
-	async #await(ownerId: string, chat: string, before: Set<string>): Promise<{ replies: string[]; failed: string | null }> {
-		if (!this.opts.transcripts) return { replies: [], failed: null };
+	/** Waits for the turn to end, and answers what the agent replied (or why it did not finish). */
+	async #await(ownerId: string, chat: string, before: Set<string>): Promise<{ replies: string[]; failed: string | null; ended: boolean }> {
+		if (!this.opts.transcripts) return { replies: [], failed: null, ended: false };
 		const until = Date.now() + (this.opts.replyWaitMs ?? 45_000);
 		let replies: string[] = [];
 		let failed: string | null = null;
+		let ended = false;
 		for (;;) {
 			await new Promise((r) => setTimeout(r, 300));
 			const { sent, last, closing } = await this.#read(ownerId, chat);
 			replies = [...sent].filter(([id]) => !before.has(id)).map(([, text]) => text);
-			// The turn is over when the newest message is the agent's final one, after it sent something, or when it ended in an error.
-			const ended = (last?.role === "assistant" && last.partial !== true && last.stopReason !== undefined && last.stopReason !== "toolUse") || (last?.role === "tool" && (last.parts ?? []).some((part: any) => part.type === "tool-result" && closing.has(String(part.id))));
+			// The turn is over when the newest message is the agent's final answer, one that calls no tool, or the result of a legacy reply that ended it, or when it ended in an error. A turn that ended
+			// with `NO_REPLY` (which the transcript holds as an answer with no reply) ended with nothing to say.
+			ended = (last?.role === "assistant" && last.partial !== true && last.stopReason !== undefined && last.stopReason !== "toolUse") || (last?.role === "tool" && (last.parts ?? []).some((part: any) => part.type === "tool-result" && closing.has(String(part.id))));
 			if (ended && last.stopReason === "error") failed = String(last.error ?? "the turn ended with an error").slice(0, 200);
-			if ((ended && replies.length) || (ended && failed) || Date.now() >= until) return { replies, failed };
+			if ((ended && replies.length) || (ended && failed) || Date.now() >= until) return { replies, failed, ended };
 		}
 	}
 
@@ -187,7 +197,7 @@ export class McpOAuth {
 	/**
 	 * `/mcp`: JSON-RPC 2.0 over HTTP (initialize, ping, tools/list, tools/call) with one tool, `pim`, a message to the person's majordomo. Every call
 	 * re-checks the bearer, the account's status and the `mcp:call` scope, and refuses guests. The tool accepts the message into the command inbox and then, as v1's did,
-	 * waits (up to `replyWaitMs`, 45 s) for what the agent sends the person in this turn and answers with it and the chat it went to; a turn that outlasts the wait answers that
+	 * waits (up to `replyWaitMs`, 45 s) for what the agent replies in this turn and answers with it and the chat it went to; a turn that outlasts the wait answers that
 	 * the agent is still working. Without a transcript source (a process that cannot read chats) it answers at once that the message was accepted.
 	 */
 	async rpc(bearer: string | undefined, message: any): Promise<{ status: number; body?: unknown }> {
@@ -223,7 +233,9 @@ export class McpOAuth {
 						? turn.replies.join("\n\n")
 						: turn.failed
 							? `Pim didn't finish: ${turn.failed}.`
-							: "Pim is still working on this. Ask again in a little while, in this conversation.";
+							: turn.ended
+								? "Pim finished and had nothing to say to that."
+								: "Pim is still working on this. Ask again in a little while, in this conversation.";
 				return ok({ content: [{ type: "text", text: `${said}\n\n[conversation: ${chat}]` }], structuredContent: { conversation: chat, reply: said }, isError: !turn.replies.length && !!turn.failed });
 			}
 			default:

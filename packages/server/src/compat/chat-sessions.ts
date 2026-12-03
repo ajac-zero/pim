@@ -7,8 +7,10 @@
  * a running turn lives in the runtime's inbox; the chat's projection shows it, and a change to a queued message goes to the runtime as a command.
  */
 import { DEFAULT_COMPACTION_POLICY } from "@earendil-works/pi-durable";
-import { fromPerson, isDeliveryReminder, withoutFileChanges } from "@pim/shared/transcript";
+import { fromPerson, isReplyReminder, withoutFileChanges } from "@pim/shared/transcript";
 import { checkUiState } from "@pim/ui-lang";
+import { MAX_WIDGETS } from "@pim/shared/widgets";
+import { loadWidgets, widgetRefs } from "../agent-widgets.ts";
 import { uiProgramsOf } from "../reply-blocks.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { App } from "@pim/app/app";
@@ -312,7 +314,7 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const messages = (await transcriptPage(app.db.pool, p.ownerId, id)).messages.filter((m) => !m.partial);
 			const last = messages.at(-1);
 			// The harness's own delivery reminders are user entries too, but not what the person asked.
-			const asked = messages.findLast((m) => m.role === "user" && !isDeliveryReminder(m.parts.map((part) => (part.type === "text" ? part.text : "")).join("")));
+			const asked = messages.findLast((m) => m.role === "user" && !isReplyReminder(m.parts.map((part) => (part.type === "text" ? part.text : "")).join("")));
 			const text = asked?.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 			if (last?.role !== "assistant" || last.stopReason !== "error" || !text) throw new ConflictError("This chat isn't waiting to try again", "not_held");
 			const commandId = String(((await json().catch(() => ({}))) as Record<string, unknown>).commandId ?? `retry-${randomUUID()}`);
@@ -426,6 +428,19 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const named = url.searchParams.get("archived") === "true" ? null : await nameOneUntitled(app, process.env, p, sessions);
 			if (named) for (const s of sessions) if (s.id === named.id) s.title = named.title;
 			return ok({ sessions: sessions.map((s) => ({ ...s, busy: s.busy || projectedBusy.has(s.id) })) });
+		}),
+
+		// ---- the widgets a reply's ```widget block draws, loaded as the person reads it ----
+		route("GET", "/api/sessions/:id/widgets", async ({ app, principal, params, url }) => {
+			const p = await principal();
+			await app.identity.authz.enforce(p, "api:read");
+			const id = chatId(params[0]!);
+			const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT kind, agent_id FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [id])).rows))[0];
+			if (!chat) throw new NotFoundError("No such chat");
+			// A visit is someone else's agent speaking: what a widget shows is the person's own data, not what that agent knows.
+			if (chat.kind === "visit") throw new NotFoundError("A chat with someone else's agent shows no widgets");
+			const refs = [...new Set(url.searchParams.getAll("ref"))].filter((ref) => widgetRefs().includes(ref)).slice(0, MAX_WIDGETS);
+			return ok({ widgets: await loadWidgets(app, p, chat.agent_id as string | null, refs) });
 		}),
 
 		// ---- what a ```ui block of a message holds ----

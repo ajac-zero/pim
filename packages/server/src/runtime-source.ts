@@ -127,11 +127,11 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 	});
 	const events: RuntimeOutboxEvent[] = [];
 	/** What a committed entry carries beyond itself, worked out where it was written: who is behind each send of an answer. */
-	const provenanceOf = async (entry: EntryRecord, conversation: number, partial = false): Promise<{ provenance?: Record<string, Provenance> }> => {
+	const provenanceOf = async (entry: EntryRecord, conversation: number, partial = false): Promise<{ provenance?: Record<string, Provenance>; replyProvenance?: Provenance }> => {
 		if (!isAssistant(entry)) return {};
 		const read = (sql: string, params: unknown[]) => withOwner(pool, ownerId, (client) => client.query(sql, params));
-		const provenance = await provenanceOfEntry(read, ownerId, conversation, entry, partial);
-		return Object.keys(provenance).length > 0 ? { provenance } : {};
+		const { calls, reply } = await provenanceOfEntry(read, ownerId, conversation, entry, partial);
+		return { ...(Object.keys(calls).length > 0 ? { provenance: calls } : {}), ...(reply === undefined ? {} : { replyProvenance: reply }) };
 	};
 	// A fork starts with what its parent said up to the entry it forked at, which is none of its own entries: the transcript it shows is made of them.
 	if (changes.some((c) => c.type === "conversation")) {

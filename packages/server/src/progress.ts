@@ -5,7 +5,7 @@
  * keep the tools' names. Lines are never stored: they go to the person's open apps as a notice, and last as long as the app.
  */
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import { isDeliveryReminder, reasoningHeadings } from "@pim/shared/transcript";
+import { isReplyReminder, reasoningHeadings } from "@pim/shared/transcript";
 
 /** The least time between two lines of one chat, so a burst of quick steps costs a request or two, not one each. */
 export const GAP_MS = 5_000;
@@ -40,7 +40,7 @@ export class Progress {
 	/** A model's answer: the tool calls of its step are described, unless it is a final answer, or its own headings say it better. */
 	step(conversation: string, message: AssistantMessage): void {
 		const describing = this.#describing.get(conversation);
-		const calls = message.content.flatMap((part) => (part.type === "toolCall" && part.name !== "send_to_user" ? [part] : []));
+		const calls = message.content.flatMap((part) => (part.type === "toolCall" ? [part] : []));
 		const notes = message.content.flatMap((part) => (part.type === "thinking" ? [part.thinking] : part.type === "text" ? [part.text] : [])).join("\n");
 		if (calls.length === 0 || reasoningHeadings(notes).length > 0) {
 			if (describing) describing.next = undefined;
@@ -92,11 +92,11 @@ function requestContext(messages: readonly Message[]): string {
 		const message = messages[index]!;
 		if (message.role === "toolResult" && results.length < 3 && request === "") {
 			const text = message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
-			if (message.toolName !== "send_to_user") results.unshift(`- ${message.toolName}: ${clip(text, 300)}`);
+			results.unshift(`- ${message.toolName}: ${clip(text, 300)}`);
 		}
 		if (message.role === "user") {
 			const text = typeof message.content === "string" ? message.content : message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
-			if (text.trim() === "" || isDeliveryReminder(text)) continue;
+			if (text.trim() === "" || isReplyReminder(text)) continue;
 			request = clip(text.trim(), 1_000);
 			break;
 		}

@@ -68,13 +68,13 @@ real("Pim's MCP server", () => {
 	});
 
 	it("waits for what the agent sends the person, and continues the conversation it names", async () => {
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: "Hello from the majordomo." })), fauxAssistantMessage("done")] as never);
+		faux.setResponses([fauxAssistantMessage("Hello from the majordomo.")] as never);
 		const first = (await rpc({ method: "tools/call", params: { name: "pim", arguments: { message: "Say hello" } } })).json.result;
 		expect(first.isError).toBe(false);
 		expect(first.structuredContent.reply).toBe("Hello from the majordomo.");
 		expect(first.content[0].text).toBe(`Hello from the majordomo.\n\n[conversation: ${first.structuredContent.conversation}]`);
 
-		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: "Second answer." })), fauxAssistantMessage("done again")] as never);
+		faux.setResponses([fauxAssistantMessage("Second answer.")] as never);
 		const second = (await rpc({ method: "tools/call", params: { name: "pim", arguments: { message: "And again", conversation: first.structuredContent.conversation } } })).json.result;
 		// Only what this turn sent: not the first answer again.
 		expect(second.structuredContent).toEqual({ conversation: first.structuredContent.conversation, reply: "Second answer." });

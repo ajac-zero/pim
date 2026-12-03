@@ -44,6 +44,7 @@ import {
   ListChecks,
   Loader2,
   Mail,
+  MessageCircle,
   Monitor,
   Pencil,
   type PimIcon,
@@ -509,10 +510,11 @@ export const AssistantMessage = memo(function AssistantMessage({
   uiSend,
   submitted,
   messageId,
+  chat,
   provenance,
 }: {
   item: MessageItem;
-  /** The models behind it, when it is a message the agent sent; none for a task another agent handed over, or in a public link's copy. */
+  /** The models behind it, when it is the agent's reply; none for a task another agent handed over, or in a public link's copy. */
   provenance?: Provenance;
   /** Opens a new chat with what was said through this message; without it, it can't be forked. */
   onFork?: () => Promise<void>;
@@ -539,6 +541,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   submitted?: ReadonlyMap<string, UiResponse>;
   /** This message's id, which the trailer of a form's turn names it by. */
   messageId?: string;
+  /** The chat it is in, for the widgets its ```widget blocks draw from the person's data; none where there are none to show. */
+  chat?: string;
 }) {
   const { t } = useI18n();
   const [forking, setForking] = useState(false);
@@ -560,6 +564,7 @@ export const AssistantMessage = memo(function AssistantMessage({
         send={uiSend}
         submitted={submitted}
         messageId={messageId}
+        chat={chat}
       >
         <Markdown
           text={text}
@@ -1264,6 +1269,14 @@ export function stepView(
 ): { text: string; mark: string; icon: ReactNode } {
   // Level with the first line of the step's text.
   const iconClass = "mt-[3px] size-3.5 shrink-0";
+  // What the agent wrote beside its tool calls, in its own words.
+  if (step.said) {
+    return {
+      text: step.text ?? "",
+      mark: "said",
+      icon: <MessageCircle className={iconClass} />,
+    };
+  }
   if (step.tool === null) {
     return {
       text: step.text ?? "",
@@ -1482,7 +1495,12 @@ export const WorkedSteps = memo(function WorkedSteps({
           icon={view.icon}
         >
           <span
-            className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]"
+            className={cn(
+              "min-w-0 [overflow-wrap:anywhere]",
+              view.mark === "said"
+                ? "line-clamp-6 whitespace-pre-line"
+                : "line-clamp-2",
+            )}
             title={view.text}
           >
             {view.text}

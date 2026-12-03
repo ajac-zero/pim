@@ -39,8 +39,8 @@ describe("the lines of a step", () => {
 		expect(asked[0]).toContain("Their request: find me flights");
 		expect(asked[0]).toContain("- fetch_url");
 		expect(asked[1]).toContain("Previous line: Line 1");
-		// Nothing for a final answer, for the headings the model wrote itself, or when there is no utility model.
-		progress.step("c", message([{ id: "send", name: "send_to_user" }]));
+		// Nothing for a final answer (text with no tool call), for the headings the model wrote itself, or when there is no utility model.
+		progress.step("c", message([], "Here is what I found."));
 		progress.step("c", message([{ id: "d", name: "fetch_url" }], "**Comparing prices**\nmore"));
 		await new Promise((resolve) => setTimeout(resolve, 80));
 		expect(shown).toHaveLength(2);
@@ -105,7 +105,7 @@ real("progress lines on the real stack", () => {
 
 	it("tells the person's open apps, in a few words, what the agent is doing for the tool calls of its step", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Work" })).json.id as string;
-		faux.setResponses([toolUse(fauxToolCall("fetch_url", { url: "http://93.184.216.34/page" })), toolUse(fauxToolCall("send_to_user", { message: "done" }))] as never);
+		faux.setResponses([toolUse(fauxToolCall("fetch_url", { url: "http://93.184.216.34/page" })), fauxAssistantMessage("done")] as never);
 		expect((await web.call("POST", `/api/sessions/${chat}/messages`, { commandId: "p-1", text: "what is on that page?" })).status).toBe(202);
 		const line = await waitFor("the progress notice", () => heard.find((notice) => notice.kind === "progress"), 60_000);
 		expect(line.data).toMatchObject({ session: chat, text: "Checking the page", calls: [expect.any(String)] });

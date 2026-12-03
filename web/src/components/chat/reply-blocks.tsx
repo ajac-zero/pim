@@ -17,9 +17,12 @@ import { FileVideo, Video, videoFileAddress, youtubeId } from "./video-block";
  * ```gallery and ```videos fences are JSON arrays, drawn with the app's own
  * components: things it found, as rows with their images, and images in a
  * grid, and players for YouTube and video files that load only when played. A ```mermaid fence is a
- * diagram, drawn in a sandboxed frame. Pim checks each block when the
- * message is sent and keeps copies of its images; the send's result maps
- * each image's address on the web to its copy here.
+ * diagram, drawn in a sandboxed frame. Pim keeps copies of the images a reply
+ * shows when the answer is complete and writes their own addresses
+ * (`/api/images/<id>`) into it; a chat from before that has each image's
+ * address on the web mapped to its copy by the send's result. Only those
+ * copies are ever loaded: an address from the web in a reply that is still
+ * arriving, or that Pim didn't keep, is a placeholder, or unavailable.
  */
 
 /** Something a block shows, as the agent wrote it. */
@@ -57,6 +60,8 @@ export type ReplyContext = {
   submitted?: ReadonlyMap<string, UiResponse>;
   /** The message this reply is drawn from, for the trailer a form's turn carries. */
   messageId?: string;
+  /** The chat it is in, which its ```widget blocks load their widgets for; none where it shows no widgets. */
+  chat?: string;
 };
 
 const Reply = createContext<ReplyContext>({ images: {}, streaming: false });
@@ -69,16 +74,31 @@ export function ReplyImages({
   send,
   submitted,
   messageId,
+  chat,
   children,
 }: ReplyContext & { children: ReactNode }) {
   return (
-    <Reply.Provider value={{ images, streaming, send, submitted, messageId }}>
+    <Reply.Provider
+      value={{ images, streaming, send, submitted, messageId, chat }}
+    >
       {children}
     </Reply.Provider>
   );
 }
 
-/** Where each image's copy is, from a `send_to_user` result. */
+/** Where Pim serves the copies it keeps of a reply's images. */
+const OWN_IMAGE = /^\/api\/images\/[\w-]+$/;
+
+/** An image's copy: the one the send's result maps it to (a chat from before replies were plain text), or itself when it is one Pim keeps. Never an address from elsewhere. */
+function copyOf(
+  images: ReplyContext["images"],
+  address: string | undefined,
+): string | undefined {
+  if (address === undefined) return undefined;
+  return images?.[address] ?? (OWN_IMAGE.test(address) ? address : undefined);
+}
+
+/** Where each image's copy is, from a `send_to_user` result of a chat from before replies were plain text. */
 export function sentImages(output: unknown): Record<string, string> {
   if (typeof output !== "string") return {};
   try {
@@ -196,7 +216,7 @@ function Gallery({
   return (
     <div className={cn("my-4 grid gap-3", items.length > 1 && "grid-cols-2")}>
       {items.map((item, index) => {
-        const copy = item.image ? images?.[item.image] : undefined;
+        const copy = copyOf(images, item.image);
         const picture = copy ? (
           <img
             src={copy}
@@ -252,7 +272,7 @@ function CardRow({
 }) {
   const link = card.url && WEB_ADDRESS.test(card.url) ? card.url : undefined;
   const host = link ? new URL(link).hostname.replace(/^www\./, "") : null;
-  const image = card.image ? images?.[card.image] : undefined;
+  const image = copyOf(images, card.image);
   const meta = [card.meta, host].filter(Boolean).join(" · ");
   return (
     <div className="flex gap-4 py-4 first:pt-0 last:pb-0">

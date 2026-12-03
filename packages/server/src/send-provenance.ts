@@ -1,10 +1,10 @@
 /**
- * Who is behind a message an agent sent: read from the conversation's own entries by `sendProvenance` (`@pim/shared/transcript`), where the work toward it is defined, and kept with the
+ * Who is behind a message an agent said: read from the conversation's own entries by `replyProvenance` (`@pim/shared/transcript`), where the work toward it is defined, and kept with the
  * message when it is projected, so a reload, a page of older messages or a compaction cannot change it. Entries are read newest first, a page at a time, until the work toward the message
- * is settled by what opened it.
+ * is settled by what opened it. A chat that holds `send_to_user` calls, which agents made before they answered in plain text, has each call's provenance too (`sendProvenance`).
  */
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import { type Provenance, sendProvenance } from "@pim/shared/transcript";
+import { type Provenance, replyProvenance, sendProvenance } from "@pim/shared/transcript";
 
 /** Runs a query over `pim_runtime` as the owner the entries belong to. */
 export type Read = (sql: string, params: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
@@ -36,14 +36,20 @@ const MAX_ENTRIES = 2_000;
 const kept = new Map<string, { top: number; older: EntryRecord[]; edge: "start" | "cut" | "more" }>();
 const KEPT = 200;
 
-const sendsOf = (entry: EntryRecord) => (entry.model?.[0] as { role?: string; content?: { type: string; name?: string }[] } | undefined)?.content?.some((part) => part.type === "toolCall" && part.name === "send_to_user") === true && (entry.model?.[0] as { role?: string }).role === "assistant";
+const first = (entry: EntryRecord) => entry.model?.[0] as { role?: string; content?: { type: string; name?: string }[] } | undefined;
+const sendsOf = (entry: EntryRecord) => first(entry)?.role === "assistant" && first(entry)?.content?.some((part) => part.type === "toolCall" && part.name === "send_to_user") === true;
+/** Whether an assistant entry written as a plain-text answer (or the one being written) makes no tool call: what it says may be the reply that ends a turn. */
+const answersOf = (entry: EntryRecord, partial: boolean) => first(entry)?.role === "assistant" && (partial || (first(entry) as { directReply?: unknown }).directReply === true) && first(entry)?.content?.some((part) => part.type === "text") === true && first(entry)?.content?.every((part) => part.type !== "toolCall") === true;
+
+/** What the models behind an assistant entry's replies are: each `send_to_user` call's by its id (old protocol), and the entry's own reply's. */
+export type EntryProvenance = { calls: Record<string, Provenance>; reply?: Provenance };
 
 /**
- * The provenance of each `send_to_user` call of `entry`, by call id; empty when it makes none. A committed entry is in `pim_runtime.entries`; the answer still being written is not (`partial`),
- * and goes after the newest committed entry.
+ * The provenance of `entry`'s reply and of each of its `send_to_user` calls; empty when it makes neither. A committed entry is in `pim_runtime.entries`; the answer still being written is not
+ * (`partial`), and goes after the newest committed entry.
  */
-export async function provenanceOfEntry(read: Read, ownerId: string, conversationId: number, entry: EntryRecord, partial = false): Promise<Record<string, Provenance>> {
-	if (!sendsOf(entry)) return {};
+export async function provenanceOfEntry(read: Read, ownerId: string, conversationId: number, entry: EntryRecord, partial = false): Promise<EntryProvenance> {
+	if (!sendsOf(entry) && !answersOf(entry, partial)) return { calls: {} };
 	const rows = async (before: number, limit: number) => (await read(`SELECT e.record, ${NATIVE} AS native FROM pim_runtime.entries e WHERE e.owner_id = $1 AND e.conversation_id = $2 AND e.id < $3 ORDER BY e.id DESC LIMIT $4`, [ownerId, conversationId, before, limit])).rows.map((row) => (row.native ? (JSON.parse(row.record as string) as EntryRecord) : unrecorded(JSON.parse(row.record as string) as EntryRecord)));
 	const key = `${ownerId}\u0000${conversationId}`;
 	let target = entry;
@@ -51,7 +57,7 @@ export async function provenanceOfEntry(read: Read, ownerId: string, conversatio
 		const top = Number(((await read("SELECT max(id) AS top FROM pim_runtime.entries WHERE owner_id = $1 AND conversation_id = $2", [ownerId, conversationId])).rows[0]?.top ?? 0) as number | string);
 		target = { ...entry, id: top + 1 } as EntryRecord;
 		const cached = kept.get(key);
-		const found = cached?.top === top ? sendProvenance([...cached.older, target], cached.edge) : undefined;
+		const found = cached?.top === top ? provenanceIn([...cached.older, target], cached.edge) : undefined;
 		if (found) return found;
 		const read_ = await history(rows, await forked(read, ownerId, conversationId), target);
 		kept.set(key, { top, older: read_.older, edge: read_.edge });
@@ -61,6 +67,14 @@ export async function provenanceOfEntry(read: Read, ownerId: string, conversatio
 	return (await history(rows, await forked(read, ownerId, conversationId), target)).found;
 }
 
+/** Both provenances of the last entry; undefined until the entries reach back far enough for either. */
+function provenanceIn(entries: readonly EntryRecord[], edge: "more" | "start" | "cut"): EntryProvenance | undefined {
+	const calls = sendProvenance(entries, edge);
+	const reply = replyProvenance(entries, edge);
+	if (calls === undefined || reply === undefined) return undefined;
+	return { calls, ...(reply === null ? {} : { reply }) };
+}
+
 /** Reads the entries before `target` back, a page at a time, until the work toward it is settled. */
 async function history(rows: (before: number, limit: number) => Promise<EntryRecord[]>, fork: boolean, target: EntryRecord) {
 	let older: EntryRecord[] = [];
@@ -68,7 +82,7 @@ async function history(rows: (before: number, limit: number) => Promise<EntryRec
 		const page = await rows(older.length > 0 ? Number(older[0]!.id) : Number(target.id), PAGE);
 		older = [...page.reverse(), ...older];
 		const edge = page.length < PAGE ? (fork ? "cut" : "start") : older.length >= MAX_ENTRIES ? "cut" : "more";
-		const found = sendProvenance([...older, target], edge);
+		const found = provenanceIn([...older, target], edge);
 		if (found) return { older, edge, found } as const;
 	}
 }

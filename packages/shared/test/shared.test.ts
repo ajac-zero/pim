@@ -288,6 +288,8 @@ describe("a reply", () => {
 		const answerOf = (stopReason: string, content: unknown[]) => ({ stopReason, content }) as never;
 		expect(noReply(answerOf("stop", []))).toBe("empty");
 		expect(noReply(answerOf("stop", [text("  \n")]))).toBe("empty");
+		expect(noReply(answerOf("stop", [text(" NO_REPLY ")]))).toBe("empty");
+		expect(noReply(answerOf("stop", [text("NO_REPLY is a word I may say.")]))).toBeUndefined();
 		expect(noReply(answerOf("toolUse", [{ type: "thinking", thinking: "hm" }]))).toBe("empty");
 		expect(noReply(answerOf("length", [text("Half an ans")]))).toBe("cut");
 		expect(noReply(answerOf("stop", [text("Hi")]))).toBeUndefined();

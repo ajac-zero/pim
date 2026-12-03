@@ -311,11 +311,13 @@ real("the default agent host", () => {
 			const last = (await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position DESC LIMIT 1", [chat])).rows[0]?.message;
 			return last?.stopReason === "error" && last.error === "The agent ended its turn without answering." ? true : undefined;
 		}, 60_000);
-		// NO_REPLY is an answer: it is stored as it is, and asked about no further.
-		expect(await run("shh", [fauxAssistantMessage("NO_REPLY")])).toBe(1);
-		expect(await repliesOf(chat)).toEqual(["Noted.", "Noted again.", "Hi there.", "NO_REPLY"]);
-		// Background work owes no reply: a scheduled task that stops with nothing is left alone.
+		// NO_REPLY is for background work: to a person's message it is no answer, and is asked about once, like an empty one.
+		expect(await run("shh", [fauxAssistantMessage("NO_REPLY"), fauxAssistantMessage("Sorry, here is an answer.")])).toBe(2);
+		expect(asked[1]).toContain("[Reply required]");
+		expect(await repliesOf(chat)).toEqual(["Noted.", "Noted again.", "Hi there.", "NO_REPLY", "Sorry, here is an answer."]);
+		// Background work owes no reply: a scheduled task that stops with nothing, or answers NO_REPLY, is left alone.
 		expect(await run('[Scheduled task "Report" s1] check', [blank()])).toBe(1);
+		expect(await run('[Scheduled task "Report" s2] check', [fauxAssistantMessage("NO_REPLY")])).toBe(1);
 	}, 240_000);
 
 	it("asks the model again in a chat whose request failed, and starts a new context at a person's request", async () => {

@@ -15,7 +15,7 @@ export const isNoReply = (text: string): boolean => text.trim() === NO_REPLY;
 export const maybeNoReply = (text: string): boolean => text.trim() !== "" && NO_REPLY.startsWith(text.trim());
 
 /** Private harness continuation after a person's message was answered with nothing, never a message from the person. */
-export const REPLY_REMINDER = "[Reply required] Your last answer had no text, so the person saw nothing. Answer their message now: your answer is the text you write when you are done with your tools. If there is truly nothing to say, answer exactly NO_REPLY.";
+export const REPLY_REMINDER = "[Reply required] The person wrote to you, and your last answer had no text (or was NO_REPLY, which is only for background work), so they saw nothing. Answer their message now, in plain text.";
 
 /** What the harness says after an answer was cut off at the output limit, once: a shorter answer is asked for, since the cut-off one could not be shown. */
 export const CUT_OFF_REMINDER = "[Reply required] Your previous output was cut off at the output limit, so it was not shown or run. Answer now with a much shorter reply, and do not think at length. Put anything long in smaller pieces, such as an app in several app_create calls.";
@@ -68,14 +68,16 @@ export function replyOwed(messages: readonly Message[]): { required: boolean; re
 }
 
 /**
- * What a final answer that a person's message is waiting on comes to when it has no reply to show: `empty` when it stopped with nothing to say, `cut` when it was cut off at the output
+ * What a final answer that a person's message is waiting on comes to when it has no reply to show: `empty` when it stopped with nothing to say (or only `NO_REPLY`), `cut` when it was cut off at the output
  * limit. Undefined for an answer that has something to show, makes tool calls, or failed.
  */
 export function noReply(answer: { stopReason: string; content: readonly { type: string; text?: string }[] }): "empty" | "cut" | undefined {
 	if (answer.stopReason === "length") return "cut";
 	if (answer.stopReason !== "stop" && answer.stopReason !== "toolUse") return undefined;
-	if (answer.content.some((part) => part.type === "toolCall" || (part.type === "text" && (part.text ?? "").trim() !== ""))) return undefined;
-	return "empty";
+	if (answer.content.some((part) => part.type === "toolCall")) return undefined;
+	// `NO_REPLY` is for background work; to a person's message it is no answer either.
+	const said = textOfBlocks(answer.content).trim();
+	return said === "" || isNoReply(said) ? "empty" : undefined;
 }
 
 /** The text of an assistant message's text blocks, joined as the chat draws them. */

@@ -201,29 +201,36 @@ export function AppSidebar({
 }) {
   const { t } = useI18n();
   const { awaitingApproval } = useNavigationState();
+  const filter = useChatsFilter();
 
   return (
     <TooltipProvider delayDuration={0}>
       <div className="flex h-full w-full flex-col overflow-hidden bg-sidebar text-sidebar-foreground">
         <div className="flex h-14 shrink-0 items-center justify-between pr-3 pl-5">
           <SidebarLogo />
-          {onToggleCollapse && (
-            <SidebarButton
-              label={
-                <>
-                  {t("toggleSidebar")}
-                  <Shortcut keys="B" />
-                </>
-              }
-              ariaLabel={t("toggleSidebar")}
-              onClick={onToggleCollapse}
-              className="size-8"
-            >
-              <PanelLeft className="size-4.5" />
-            </SidebarButton>
-          )}
+          <div className="flex items-center gap-0.5">
+            <ChatsFilterButtons
+              state={filter}
+              awaitingApproval={awaitingApproval}
+            />
+            {onToggleCollapse && (
+              <SidebarButton
+                label={
+                  <>
+                    {t("toggleSidebar")}
+                    <Shortcut keys="B" />
+                  </>
+                }
+                ariaLabel={t("toggleSidebar")}
+                onClick={onToggleCollapse}
+                className="size-8"
+              >
+                <PanelLeft className="size-4.5" />
+              </SidebarButton>
+            )}
+          </div>
         </div>
-        <ChatsPanel awaitingApproval={awaitingApproval} />
+        <ChatsPanel awaitingApproval={awaitingApproval} filter={filter} />
         <SidebarFooter />
       </div>
     </TooltipProvider>
@@ -361,6 +368,77 @@ function SidebarButton({
   );
 }
 
+/** What Search has typed, and whether its field is open. */
+function useChatsFilter() {
+  const [searching, setSearching] = useState(false);
+  const [search, setSearch] = useState("");
+  return {
+    searching,
+    search,
+    setSearch,
+    toggleSearch: () => {
+      setSearching(!searching);
+      if (searching) setSearch("");
+    },
+    closeSearch: () => {
+      setSearching(false);
+      setSearch("");
+    },
+  };
+}
+type ChatsFilter = ReturnType<typeof useChatsFilter>;
+
+/** Search and Notifications, which narrow the chats list. */
+function ChatsFilterButtons({
+  state,
+  awaitingApproval,
+}: {
+  state: ChatsFilter;
+  awaitingApproval: ReadonlySet<string>;
+}) {
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  const { panel } = useSearch({ strict: false });
+  const needsYou = panel === "notifications";
+  const waiting = useAttentionCount(awaitingApproval);
+  return (
+    <>
+      <SidebarButton
+        label={t("searchChats")}
+        ariaLabel={t("searchChats")}
+        pressed={state.searching}
+        onClick={state.toggleSearch}
+        className="size-7"
+      >
+        <Search className="size-4" />
+      </SidebarButton>
+      <SidebarButton
+        label={t("notifications")}
+        ariaLabel={
+          waiting > 0
+            ? `${t("notifications")} (${waiting})`
+            : t("notifications")
+        }
+        pressed={needsYou}
+        dot={waiting > 0}
+        onClick={() =>
+          navigate({
+            to: ".",
+            search: (prev) => ({
+              ...prev,
+              panel: needsYou ? undefined : "notifications",
+            }),
+            replace: true,
+          })
+        }
+        className="size-7"
+      >
+        <Bell className="size-4" />
+      </SidebarButton>
+    </>
+  );
+}
+
 /**
  * Your chats, most recently active first, under dividers by age, below your
  * folders, which keep to a section of their own. Beside the title are
@@ -371,21 +449,24 @@ function SidebarButton({
 export function ChatsPanel({
   awaitingApproval,
   onNavigate,
+  filter,
 }: {
   awaitingApproval: ReadonlySet<string>;
   onNavigate?: () => void;
+  /** The filter's state when its buttons are elsewhere, as in the sidebar's top row. */
+  filter?: ChatsFilter;
 }) {
   const { t } = useI18n();
-  const navigate = useNavigate();
   const { panel } = useSearch({ strict: false });
   const needsYou = panel === "notifications";
-  const [searching, setSearching] = useState(false);
-  const [search, setSearch] = useState("");
+  const own = useChatsFilter();
+  const external = !!filter;
+  const state = filter ?? own;
+  const { searching, search, setSearch, closeSearch } = state;
   const { data: sessions } = useQuery(sessionsQuery());
   const params = useParams({ strict: false }) as { sessionId?: string };
   const activeId = params.sessionId;
   const newChat = useNewChat(onNavigate);
-  const waiting = useAttentionCount(awaitingApproval);
   const current = useMemo(
     () => flatChats(sessions ?? [], search, t("newChat")),
     [sessions, search, t],
@@ -408,10 +489,6 @@ export function ChatsPanel({
     (session) =>
       !session.projectId && !session.archived && !inactive.includes(session),
   );
-  const closeSearch = () => {
-    setSearching(false);
-    setSearch("");
-  };
   const flatRow = (session: Session) => (
     <ChatTree
       key={session.id}
@@ -437,38 +514,12 @@ export function ChatsPanel({
           {t("chats")}
         </h2>
         <div className="flex items-center gap-0.5">
-          <SidebarButton
-            label={t("searchChats")}
-            ariaLabel={t("searchChats")}
-            pressed={searching}
-            onClick={() => (searching ? closeSearch() : setSearching(true))}
-            className="size-7"
-          >
-            <Search className="size-4" />
-          </SidebarButton>
-          <SidebarButton
-            label={t("notifications")}
-            ariaLabel={
-              waiting > 0
-                ? `${t("notifications")} (${waiting})`
-                : t("notifications")
-            }
-            pressed={needsYou}
-            dot={waiting > 0}
-            onClick={() =>
-              navigate({
-                to: ".",
-                search: (prev) => ({
-                  ...prev,
-                  panel: needsYou ? undefined : "notifications",
-                }),
-                replace: true,
-              })
-            }
-            className="size-7"
-          >
-            <Bell className="size-4" />
-          </SidebarButton>
+          {!external && (
+            <ChatsFilterButtons
+              state={state}
+              awaitingApproval={awaitingApproval}
+            />
+          )}
           <SidebarButton
             label={
               <>

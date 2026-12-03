@@ -22,7 +22,7 @@ const DETACH_MS = 3_000;
  * What every session of the tmux server gets, as one command sequence: the mouse scrolls the history and selects text, a long
  * history, and a selection is sent to the Web Terminal as OSC 52, which the browser puts on the clipboard (computer-terminal.tsx).
  */
-const SERVER_DEFAULTS = ["set-option", "-g", "mouse", "on", ";", "set-option", "-g", "history-limit", "50000", ";", "set-option", "-s", "set-clipboard", "on"];
+const SERVER_DEFAULTS = ["set-option", "-g", "mouse", "on", ";", "set-option", "-g", "history-limit", "50000", ";", "set-option", "-s", "set-clipboard", "on", ";", "set-option", "-g", "status", "off"];
 
 export function checkSession(name: string): string {
 	if (!SESSION_NAME.test(name)) throw new Error("A terminal session name is 1 to 32 letters, digits, - or _");
@@ -153,8 +153,6 @@ export class PimOsRuntime {
 		// session so its first pane gets the history limit.
 		const made = await this.#tmux(["start-server", ";", ...SERVER_DEFAULTS, ";", "new-session", "-d", "-s", name, "-c", this.options.root, "-x", "200", "-y", "50", ...env]);
 		if (made.code !== 0 && !/duplicate session/.test(made.stderr)) throw new Error(`Cannot start terminal session ${name}: ${made.stderr.trim()}`);
-		// The Web Terminal lists the sessions itself, so tmux's status line would only cost a row; `tmux set status on` brings it back.
-		if (made.code === 0) await this.#tmux(["set-option", "-t", `=${name}:`, "status", "off"]);
 	}
 	/** Ends the session and what runs in it; false when there was none. */
 	async killSession(name: string): Promise<boolean> {

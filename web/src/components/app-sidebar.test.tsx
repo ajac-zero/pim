@@ -15,7 +15,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppSidebar } from "~/components/app-sidebar";
 import type { Session } from "~/lib/pim-api";
 import {
@@ -29,7 +29,17 @@ import {
   sessionsQuery,
 } from "~/lib/queries";
 
-afterEach(cleanup);
+beforeEach(() => {
+  const stored = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => stored.set(key, value),
+  });
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 const now = Date.now();
 const ago = (minutes: number) => now - minutes * 60_000;
@@ -127,8 +137,8 @@ it("has no search field or New chat row, only icons beside a Chats title", async
   expect(
     within(header)
       .getAllByRole("button")
-      .map((button) => button.getAttribute("aria-label")),
-  ).toEqual(["New chat"]);
+      .map((button) => button.getAttribute("aria-label") ?? button.textContent),
+  ).toEqual(["Chats", "New chat"]);
   // Search and Notifications sit in the top row, before the collapse control.
   const top = screen.getByRole("button", { name: "Search chats" })
     .parentElement as HTMLElement;
@@ -139,6 +149,56 @@ it("has no search field or New chat row, only icons beside a Chats title", async
   ).toEqual(["Search chats", "Notifications", "Hide or show the sidebar"]);
   // New chat is an icon: no button shows its name as text.
   expect(screen.queryByText("New chat")).toBeNull();
+});
+
+it("collapses the Chats list to its title, remembers it, and opens it again for a search", async () => {
+  setup({ sessions: [chat("apples")] });
+  const toggle = await screen.findByRole("button", { name: "Chats" });
+  const nav = screen.getByRole("navigation", { name: "Chats", hidden: true });
+  expect(toggle.getAttribute("aria-controls")).toBe(nav.id);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(nav.hidden).toBe(true);
+  expect(screen.queryByRole("link", { name: "apples" })).toBeNull();
+  expect(screen.getByRole("button", { name: "New chat" })).toBeTruthy();
+  expect(localStorage.getItem("pim-sidebar-sections-collapsed")).toBe(
+    '["chats"]',
+  );
+  // Searching shows the matches without forgetting the choice.
+  fireEvent.click(screen.getByRole("button", { name: "Search chats" }));
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(nav.hidden).toBe(false);
+  fireEvent.keyDown(await screen.findByRole("textbox"), { key: "Escape" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+});
+
+it("starts with Chats collapsed when it was left that way, and shows what waits on its title", async () => {
+  localStorage.setItem("pim-sidebar-sections-collapsed", '["chats"]');
+  setup({
+    sessions: [
+      chat("quiet"),
+      chat("unread", { unread: true }),
+      // A folder's chat is the Folders title's to show, not Chats'.
+      chat("filed", { projectId: "p", unread: true }),
+    ],
+  });
+  const toggle = await screen.findByRole("button", { name: /^Chats/ });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(
+    within(toggle).getByRole("img", { name: "Unread response" }),
+  ).toBeTruthy();
+  cleanup();
+  setup({
+    sessions: [chat("unread", { unread: true }), chat("ask")],
+    approvals: [approval("1", "ask")],
+  });
+  expect(
+    within(await screen.findByRole("button", { name: /^Chats/ })).getByRole(
+      "img",
+      { name: "Waiting for your approval" },
+    ),
+  ).toBeTruthy();
 });
 
 it("New chat opens the New chat dialog", async () => {

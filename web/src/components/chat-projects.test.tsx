@@ -36,13 +36,19 @@ const folders: Project[] = [
   { id: "empty", name: "Empty folder", parentId: null },
 ];
 
-function setup(searching = false) {
+function setup(searching = false, awaiting: string[] = []) {
   const client = new QueryClient({
     defaultOptions: { queries: { staleTime: Infinity, retry: false } },
   });
   client.setQueryData(["projects"], folders);
   const sessions = [
-    { id: "old", title: "Old chat", projectId: "p", archived: false },
+    {
+      id: "old",
+      title: "Old chat",
+      projectId: "p",
+      archived: false,
+      unread: awaiting.includes("unread"),
+    },
     { id: "deep", title: "Deep chat", projectId: "sub", archived: false },
     { id: "archived", title: "Archived chat", projectId: "p", archived: true },
     { id: "unassigned", title: "Unassigned chat", projectId: null },
@@ -54,6 +60,7 @@ function setup(searching = false) {
         <ChatProjects
           sessions={sessions}
           searching={searching}
+          awaitingApproval={new Set(awaiting)}
           renderChat={(session) => <li key={session.id}>{session.title}</li>}
         />
       </QueryClientProvider>,
@@ -215,4 +222,76 @@ it("renames a folder and opens the existing New chat modal in that folder", asyn
     dialog: "new-chat",
     project: "p",
   });
+});
+
+it("collapses the whole Folders list from its title, keeps the title, and stays collapsed after a reload", () => {
+  const { remount } = setup();
+  const toggle = screen.getByRole("button", { name: "Folders" });
+  const list = document.getElementById(
+    toggle.getAttribute("aria-controls") as string,
+  ) as HTMLElement;
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(list.hidden).toBe(false);
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(list.hidden).toBe(true);
+  // The folders' own state is untouched, and the header's New folder button stays.
+  expect(screen.getByRole("button", { name: "New folder" })).toBeTruthy();
+  expect(stored.get("pim-folders-collapsed")).toBeUndefined();
+  remount();
+  expect(
+    screen
+      .getByRole("button", { name: "Folders" })
+      .getAttribute("aria-expanded"),
+  ).toBe("false");
+  fireEvent.click(screen.getByRole("button", { name: "Folders" }));
+  expect(
+    screen
+      .getByRole("button", { name: "Folders" })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+});
+
+it("opens a collapsed Folders list while searching and for a new folder", () => {
+  stored.set("pim-sidebar-sections-collapsed", JSON.stringify(["folders"]));
+  setup(true);
+  expect(
+    screen
+      .getByRole("button", { name: "Folders" })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  cleanup();
+  setup();
+  expect(
+    screen
+      .getByRole("button", { name: "Folders" })
+      .getAttribute("aria-expanded"),
+  ).toBe("false");
+  fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+  expect(
+    screen
+      .getByRole("button", { name: "Folders" })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  expect(screen.getByRole("textbox", { name: "Folder name" })).toBeTruthy();
+});
+
+it("shows on a collapsed Folders title that a chat inside waits for you", () => {
+  setup(false, ["unread"]);
+  const toggle = screen.getByRole("button", { name: "Folders" });
+  // An open list shows the chat's own mark instead.
+  expect(within(toggle).queryByRole("img")).toBeNull();
+  fireEvent.click(toggle);
+  expect(
+    within(screen.getByRole("button", { name: /^Folders/ })).getByRole("img", {
+      name: "Unread response",
+    }),
+  ).toBeTruthy();
+  cleanup();
+  setup(false, ["old"]);
+  expect(
+    within(screen.getByRole("button", { name: /^Folders/ })).getByRole("img", {
+      name: "Waiting for your approval",
+    }),
+  ).toBeTruthy();
 });

@@ -355,7 +355,8 @@ export class ComputerScreen {
   #resizable = false;
   /** Whether it takes `scale` too (`resize_scale.v1`): one that doesn't would make a display twice the size at scale 1, with everything on it half as large. */
   #scalable = false;
-  #wanted: { width: number; height: number; scale: 1 | 2 } | null = null;
+  /** The size asked for, in CSS pixels: what it is in device pixels depends on the stream's capabilities and the device pixel ratio, which are known only when it is sent. */
+  #wanted: { width: number; height: number } | null = null;
   #sentSize: { width: number; height: number; scale: 1 | 2 } | null = null;
   #resizedAt = Number.NEGATIVE_INFINITY;
   #resizeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -449,17 +450,7 @@ export class ComputerScreen {
    */
   sendResize(width: number, height: number): void {
     if (!(width > 0 && height > 0)) return;
-    const scale = this.#scalable && window.devicePixelRatio >= 1.5 ? 2 : 1;
-    const fit = Math.min(
-      1,
-      MAX_DESKTOP_PX.width / (width * scale),
-      MAX_DESKTOP_PX.height / (height * scale),
-    );
-    this.#wanted = {
-      width: Math.round(width * scale * fit),
-      height: Math.round(height * scale * fit),
-      scale,
-    };
+    this.#wanted = { width, height };
     this.#flushResize();
   }
 
@@ -471,10 +462,22 @@ export class ComputerScreen {
       this.#socket.readyState !== WebSocket.OPEN
     )
       return;
+    const scale: 1 | 2 =
+      this.#scalable && window.devicePixelRatio >= 1.5 ? 2 : 1;
+    const fit = Math.min(
+      1,
+      MAX_DESKTOP_PX.width / (wanted.width * scale),
+      MAX_DESKTOP_PX.height / (wanted.height * scale),
+    );
+    const size = {
+      width: Math.round(wanted.width * scale * fit),
+      height: Math.round(wanted.height * scale * fit),
+      scale,
+    };
     if (
-      this.#sentSize?.width === wanted.width &&
-      this.#sentSize.height === wanted.height &&
-      this.#sentSize.scale === wanted.scale
+      this.#sentSize?.width === size.width &&
+      this.#sentSize.height === size.height &&
+      this.#sentSize.scale === size.scale
     )
       return;
     const wait = RESIZE_MS - (performance.now() - this.#resizedAt);
@@ -486,11 +489,11 @@ export class ComputerScreen {
       return;
     }
     this.#resizedAt = performance.now();
-    this.#sentSize = wanted;
+    this.#sentSize = size;
     this.#control("resize", {
-      width_px: wanted.width,
-      height_px: wanted.height,
-      scale: wanted.scale,
+      width_px: size.width,
+      height_px: size.height,
+      scale: size.scale,
     });
   }
 

@@ -9,6 +9,7 @@
 // agent. `cancel` is the real Stop: a short-lived WebSocket to Amp's rivet
 // gateway sending the JSON-RPC `client_cancel`. Only Authorization and content-type headers are sent;
 // the CLI's x-amp-* headers were not needed.
+import WebSocket from "ws";
 import { OrbAuthError, OrbError, OrbLostError, OrbUnreachableError, OrbUnsupportedError, type OrbClient, type OrbMessage, type OrbMessageUsage, type OrbPart, type OrbStart, type OrbStatus, type OrbThread, type OrbUsage } from "./types";
 
 export const AMP_HTTP_UNSUPPORTED = "not supported by Amp: archiving may not halt a running agent";
@@ -24,15 +25,36 @@ export const AMP_CLI_VERSION_LABEL = "0.0.1794600035-g3776ae";
 const CANCEL_TIMEOUT_MS = 10_000;
 const AMP_RIVET_KEY_REJECTED = "Amp rejected the rivet key (it may have rotated; see AMP_RIVET_PUBLIC_KEY)";
 
-/** The part of a Workers WebSocket (from `response.webSocket`) that cancel uses. */
+/** The part of a WebSocket that cancel uses; `ws`'s own WebSocket satisfies it. */
 export interface AmpSocket {
-	accept(): void;
+	/** Only Workers sockets need it (before the first send); `ws` sockets are already open. */
+	accept?(): void;
 	send(data: string): void;
 	close(code?: number, reason?: string): void;
 	addEventListener(type: "message" | "close" | "error", listener: (event: any) => void): void;
 }
-/** Opens the outbound upgrade; the default is `fetch`, which in Workers answers with `webSocket`. */
-export type AmpConnect = (url: string, init: { headers: Record<string, string> }) => Promise<{ status: number; webSocket?: AmpSocket | null }>;
+/**
+ * Opens the outbound upgrade and answers once it has an outcome: status 101 with the socket, or the status of an HTTP refusal.
+ * The default is `connectWebSocket`, which works on Node; a Workers-style `fetch` Upgrade can be injected instead.
+ */
+export type AmpConnect = (url: string, init: { headers: Record<string, string>; timeoutMs?: number }) => Promise<{ status: number; webSocket?: AmpSocket | null }>;
+/** The states Amp's `getThreadTail` reports while a turn is active: the coarse `working` and the finer steps of a turn. */
+const WORKING_STATES = ["working", "streaming", "tool_use", "running_tools"];
+const KNOWN_STATES = [...WORKING_STATES, "idle", "awaiting_approval", "error"];
+
+/** The default `AmpConnect`: Node's `fetch` refuses an Upgrade, so this opens a real WebSocket (`https:` becomes `wss:`) and answers when it is open or refused. */
+export const connectWebSocket: AmpConnect = (url, init) => new Promise((resolve, reject) => {
+	const protocols = (init.headers["Sec-WebSocket-Protocol"] ?? "").split(",").map((each) => each.trim()).filter(Boolean);
+	const socket = new WebSocket(url.replace(/^http/, "ws"), protocols, { handshakeTimeout: init.timeoutMs, followRedirects: false });
+	// The first outcome settles the promise; later errors only need a listener so they are not thrown.
+	socket.on("error", reject);
+	socket.on("open", () => resolve({ status: 101, webSocket: socket }));
+	socket.on("unexpected-response", (request, response) => {
+		response.resume();
+		request.destroy();
+		resolve({ status: response.statusCode ?? 0 });
+	});
+});
 const DEFAULT_BASE = "https://ampcode.com";
 /** Upper bound on a response body read, and on one transcript message's text. */
 export const AMP_MAX_RESPONSE_BYTES = 2_000_000;
@@ -56,7 +78,7 @@ export type AmpHttpOptions = {
 	now?: () => number;
 	/** Defaults to https://ampcode.com. */
 	baseUrl?: string;
-	/** Opens the cancel WebSocket. Defaults to a fetch Upgrade. */
+	/** Opens the cancel WebSocket. Defaults to a `ws` connection (`connectWebSocket`). */
 	connect?: AmpConnect;
 	/** How long cancel waits for the answer. Defaults to 10s. */
 	cancelTimeoutMs?: number;
@@ -292,15 +314,15 @@ export class AmpHttpOrbClient implements OrbClient {
 		const protocols = ["rivet", "rivet_encoding.bare", "rivet_skip_ready_wait", `rivet_conn_params.${params}`];
 		const query = `rvt-namespace=default&rvt-method=get&rvt-key=${encodeURIComponent(id)}&rvt-token=${AMP_RIVET_PUBLIC_KEY}&rvt-skip-ready-wait=true`;
 		const url = `${this.#base}/actors/gateway/threadActor/websocket/?${query}`;
-		const connect: AmpConnect = this.options.connect ?? ((u, init) => fetch(u, init) as unknown as ReturnType<AmpConnect>);
+		const connect = this.options.connect ?? connectWebSocket;
+		const timeoutMs = this.options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS;
 		let upgrade: Awaited<ReturnType<AmpConnect>>;
-		try { upgrade = await connect(url, { headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": protocols.join(", ") } }); } catch (error) { return fail(error, "upgrade"); }
+		try { upgrade = await connect(url, { headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": protocols.join(", ") }, timeoutMs }); } catch (error) { return fail(error, "upgrade"); }
 		if (upgrade.status === 401 || upgrade.status === 403) throw new OrbAuthError(`Amp rejected the cancel connection (HTTP ${upgrade.status})`);
 		const socket = upgrade.webSocket;
 		if (upgrade.status !== 101 || !socket) throw new AmpCancelError(`Amp did not upgrade the cancel connection (HTTP ${upgrade.status}${socket ? "" : ", no webSocket"})`);
 
 		const requestId = `pim-cancel-${crypto.randomUUID()}`;
-		const timeoutMs = this.options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			await new Promise<void>((resolve, reject) => {
@@ -325,7 +347,7 @@ export class AmpHttpOrbClient implements OrbClient {
 				});
 				socket.addEventListener("error", () => reject(new OrbUnreachableError("Amp cancel connection failed")));
 				try {
-					socket.accept();
+					socket.accept?.();
 					socket.send(JSON.stringify({ jsonrpc: "2.0", id: requestId, method: "client_cancel", params: {} }));
 				} catch (error) { reject(error); }
 			});
@@ -347,10 +369,10 @@ export class AmpHttpOrbClient implements OrbClient {
 		// Amp may have taken the steered message and finished before the first look: a newer message id says so.
 		const advanced = progress.minMessage !== undefined && Number.isFinite(messageId) && messageId > progress.minMessage;
 		let state: OrbStatus["state"] = "working";
-		if (agent.state === "working") progress.working = true;
+		if (WORKING_STATES.includes(String(agent.state))) progress.working = true;
 		if (agent.state === "idle" && (stored === null || progress.working || advanced || this.#now() - progress.startedAt >= 60_000)) state = "idle";
 		if (agent.state === "awaiting_approval") state = "awaiting_approval";
-		if (agent.state !== undefined && !["working", "idle", "awaiting_approval", "error"].includes(String(agent.state))) {
+		if (agent.state !== undefined && !KNOWN_STATES.includes(String(agent.state))) {
 			// Unknown states are treated as still working, never as finished.
 			console.warn(JSON.stringify({ event: "pim.coding.amp_http_unknown_state", state: snippet(String(agent.state)).slice(0, 60) }));
 		}

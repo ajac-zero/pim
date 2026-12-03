@@ -10,7 +10,7 @@ The conformance suite (`packages/coding/src/orb/conformance.ts`) checks the cont
 
 ## Amp over HTTPS
 
-`AmpHttpOrbClient` (`packages/coding/src/orb/amp-http.ts`) uses only fetch, from the Forge worker, to Amp's **internal** HTTPS API (`POST https://ampcode.com/api/internal?<method>`), the one the Amp CLI itself uses. Amp's documented `/api/v2` rejects the `sgamp_` access token with 401, so it is not used. The client never starts a CLI, opens a WebSocket, or holds a sandbox slot. The **workspace Amp harness is retired**; `harness: "amp"` now defaults to agent-hosted Orbs (amp-http) with no sandbox slot. Old threads that used the workspace Amp harness remain readable. See [coding-amp.md](coding-amp.md) for legacy information.
+`AmpHttpOrbClient` (`packages/coding/src/orb/amp-http.ts`) uses only fetch, from the Forge worker, to Amp's **internal** HTTPS API (`POST https://ampcode.com/api/internal?<method>`), the one the Amp CLI itself uses. Amp's documented `/api/v2` rejects the `sgamp_` access token with 401, so it is not used. The client never starts a CLI or holds a sandbox slot, and opens a WebSocket only for Stop (see below). The **workspace Amp harness is retired**; `harness: "amp"` now defaults to agent-hosted Orbs (amp-http) with no sandbox slot. Old threads that used the workspace Amp harness remain readable. See [coding-amp.md](coding-amp.md) for legacy information.
 
 Every call sends only `Authorization: Bearer <token>` and `content-type: application/json`, with body `{"method","params"}`, and gets `{"ok":true,"result"}`, `{"ok":false,"error":{"code","message"}}`, or `{"status","message"}` for 400/401. The base URL is `https://ampcode.com` unless `baseUrl` is given.
 
@@ -36,7 +36,7 @@ Start resolves the project and, when no model is selected, calls `listAgentModes
 
 Amp has no caller idempotency key. After a network failure, a 5xx, or a crash before the handle is saved, Pim **cannot know whether creation succeeded**. It refuses to create again under that key and asks the person to check Amp. This trades automatic recovery of an ambiguous start for never double-starting. Definitive rejections (authentication, rate limit, `ok:false`, other 4xx) can be retried. A saved handle is returned on retries, including after eviction.
 
-The Forge worker polls every 30 seconds. A missing state keeps polling; `working` is running; `idle` ends the turn only after working was seen or a 60-second creation grace period. Unknown states are logged and treated as still working. Approval means needs-attention on Amp. Amp may retry its own errors, so an error must persist for two minutes before Pim fails the turn. Progress and retry backoff survive eviction. 429/5xx and network errors back off with a bounded attempt count and honor Retry-After; ambiguous creation is never resent.
+The Forge worker polls every 30 seconds. A missing state keeps polling; `working`, `streaming`, `tool_use` and `running_tools` all mean a turn is running (and count as having seen work); `idle` ends the turn only after working was seen or a 60-second creation grace period. Unknown states are logged and treated as still working. Approval means needs-attention on Amp. Amp may retry its own errors, so an error must persist for two minutes before Pim fails the turn. Progress and retry backoff survive eviction. 429/5xx and network errors back off with a bounded attempt count and honor Retry-After; ambiguous creation is never resent.
 
 ### Steering and archiving
 
@@ -45,10 +45,10 @@ Steering is supported. Amp's internal HTTP API has no cancel call (`cancelThread
 Cancel goes over a short-lived outbound WebSocket (one attempt, ~10 s):
 
 1. `POST /api/thread-actors` with the saved bearer and `{"threadId","usesThreadActors":true}` returns a `wsToken` (a secret JWT).
-2. `fetch` an Upgrade to `/actors/gateway/threadActor/websocket/?rvt-namespace=default&rvt-method=get&rvt-key=<thread>&rvt-token=<AMP_RIVET_PUBLIC_KEY>&rvt-skip-ready-wait=true` with subprotocols `rivet`, `rivet_encoding.bare`, `rivet_skip_ready_wait`, `rivet_conn_params.<encoded JSON with wsToken>`.
-3. Send `client_cancel` as JSON-RPC and wait for the response with the same id (`{"ok":true}`); notifications such as `pong` and `tool_approval_queue` are ignored. Then close with 1000.
+2. Open a WebSocket (the `ws` package, which works on Node, unlike `fetch`, whose Upgrade Node refuses) to `/actors/gateway/threadActor/websocket/?rvt-namespace=default&rvt-method=get&rvt-key=<thread>&rvt-token=<AMP_RIVET_PUBLIC_KEY>&rvt-skip-ready-wait=true` with subprotocols `rivet`, `rivet_encoding.bare`, `rivet_skip_ready_wait`, `rivet_conn_params.<encoded JSON with wsToken>`. An HTTP refusal of the upgrade is classified from its status (401/403 mean the token was rejected), and the handshake is bounded by the same timeout.
+3. Once the socket is open, send `client_cancel` as JSON-RPC and wait for the response with the same id (`{"ok":true}`); notifications such as `pong` and `tool_approval_queue` are ignored. Then close with 1000.
 
-`AMP_RIVET_PUBLIC_KEY` is not a secret (every Amp CLI embeds it). If Amp rotates it the socket closes 1008 `auth.invalid_token` and Pim reports "Amp rejected the rivet key"; re-extract it with `strings $(readlink -f $(which amp)) | grep -oE 'pk_[A-Za-z0-9_]{60,}' | head -1`. The wsToken, the access token and the `rivet_conn_params` subprotocol are redacted from every error and log. Unverified until tried live: Workers' fetch-Upgrade to the gateway in production, and whether the long-lived `sgamp_` token is accepted by `/api/thread-actors`.
+`AMP_RIVET_PUBLIC_KEY` is not a secret (every Amp CLI embeds it). If Amp rotates it the socket closes 1008 `auth.invalid_token` and Pim reports "Amp rejected the rivet key"; re-extract it with `strings $(readlink -f $(which amp)) | grep -oE 'pk_[A-Za-z0-9_]{60,}' | head -1`. The wsToken, the access token and the `rivet_conn_params` subprotocol are redacted from every error and log. Unverified until tried live: whether the long-lived `sgamp_` token is accepted by `/api/thread-actors`.
 
 ### Usage
 

@@ -169,7 +169,7 @@ Keep these screens plain: Pim's mark, a title, one muted sentence, the fields, a
 
 ## Icons
 
-Import utility icons from `src/components/icons/`, not directly from an icon library. All themes use Pim's Slab icons: rounded 1.65-unit outlines with a straight-down depth that disappears when a button is pressed. Use icons at 16–20px, in muted or foreground color. Icons support labels and default to being decorative next to text. Brand logos keep their own drawings. See [`ICONS.md`](../ICONS.md) for the source geometry, generation pipeline and visual verification rules.
+Import utility icons from `src/components/icons/`, not directly from an icon library. All themes use Pim's Slab icons: rounded 2-unit outlines with a straight-down depth that disappears when a button is pressed. Use icons at 16–20px, in muted or foreground color. Icons support labels and default to being decorative next to text. Brand logos keep their own drawings. See [`ICONS.md`](../ICONS.md) for the source geometry, generation pipeline and visual verification rules.
 
 ## Motion
 

@@ -6,8 +6,8 @@ import { PaperOffset } from "paperjs-offset";
 import { utilities } from "./slab-utilities.mjs";
 import { symbols } from "./slab-symbols.mjs";
 
-export const SW = 1.65;
-export const DEPTH = 1.65;
+export const SW = 2.0;
+export const DEPTH = 2.0;
 paper.setup(new paper.Size(24, 24));
 
 // This is a vertical sweep, not the union of just its two endpoints.

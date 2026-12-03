@@ -34,7 +34,7 @@ export function createIcon(
         height={size}
         viewBox="0 0 24 24"
         fill="none"
-        strokeWidth={1.65}
+        strokeWidth={2}
         strokeLinecap="round"
         strokeLinejoin="round"
         {...props}
@@ -55,7 +55,7 @@ export function createIcon(
             </g>
             <g
               className="pim-icon-press"
-              transform="translate(0 1.65)"
+              transform="translate(0 2)"
               style={{ display: "var(--pim-icon-press, none)" }}
             >
               <path

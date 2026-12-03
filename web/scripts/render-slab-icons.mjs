@@ -1,4 +1,4 @@
-/** Review every drawing in both states, at 84px and at 20px enlarged 3× without smoothing. */
+/** Review every drawing in both states, at 84px and at 16px enlarged 4× without smoothing. */
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Resvg } from "@resvg/resvg-js";
@@ -41,16 +41,16 @@ for (const [mode, background, color] of [["light", "#fafafa", "#24262d"], ["dark
     const batch = entries.slice(start, start + 24);
     const height = header + Math.ceil(batch.length / 4) * tileHeight;
     const layers = [];
-    const labels = [`<text x="20" y="25" font-size="18">Slab · ${mode} · ${start + 1}–${start + batch.length} / ${entries.length}</text><text x="20" y="48" font-size="12">Each tile: Rest / Pressed at 84px, then 20px × 3 nearest-neighbor. SW = depth = 1.65.</text>`];
+    const labels = [`<text x="20" y="25" font-size="18">Slab · ${mode} · ${start + 1}–${start + batch.length} / ${entries.length}</text><text x="20" y="48" font-size="12">Each tile: Rest / Pressed at 84px, then 16px × 4 nearest-neighbor. SW = depth = ${SW}.</text>`];
     for (const [i, [name, drawing]] of batch.entries()) {
       const left = (i % 4) * tileWidth;
       const top = header + Math.floor(i / 4) * tileHeight;
       labels.push(`<text x="${left + 20}" y="${top + 18}" font-size="14">${name}</text>`);
       for (const [j, pressed] of [false, true].entries()) {
         const large = new Resvg(drawingSVG(drawing, pressed, 84, color), iconOptions).render().asPng();
-        const small = new Resvg(drawingSVG(drawing, pressed, 20, color), iconOptions).render().asPng();
+        const small = new Resvg(drawingSVG(drawing, pressed, 16, color), iconOptions).render().asPng();
         layers.push({ input: large, left: left + 40 + j * 150, top: top + 30 });
-        layers.push({ input: await sharp(small).resize(60, 60, { kernel: "nearest" }).png().toBuffer(), left: left + 52 + j * 150, top: top + 130 });
+        layers.push({ input: await sharp(small).resize(64, 64, { kernel: "nearest" }).png().toBuffer(), left: left + 52 + j * 150, top: top + 130 });
       }
     }
     const labelSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><g fill="${color}" font-family="Inter, sans-serif">${labels.join("")}</g></svg>`;

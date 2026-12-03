@@ -41,7 +41,7 @@ for (const [mode, background, color] of [["light", "#fafafa", "#24262d"], ["dark
     const batch = entries.slice(start, start + 24);
     const height = header + Math.ceil(batch.length / 4) * tileHeight;
     const layers = [];
-    const labels = [`<text x="20" y="25" font-size="18">Slab · ${mode} · ${start + 1}–${start + batch.length} / ${entries.length}</text><text x="20" y="48" font-size="12">Each tile: Rest / Pressed at 84px, then 16px × 4 nearest-neighbor. SW = depth = ${SW}.</text>`];
+    const labels = [`<text x="20" y="25" font-size="18">Slab · ${mode} · ${start + 1}–${start + batch.length} / ${entries.length}</text><text x="20" y="48" font-size="12">Each tile: Rest / Pressed at 84px, then 16px × 4 nearest-neighbor. SW = ${SW}, depth = ${DEPTH}.</text>`];
     for (const [i, [name, drawing]] of batch.entries()) {
       const left = (i % 4) * tileWidth;
       const top = header + Math.floor(i / 4) * tileHeight;

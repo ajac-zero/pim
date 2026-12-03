@@ -66,7 +66,7 @@ function setup({
   client.setQueryData(approvalsQuery().queryKey, approvals as never);
   client.setQueryData(agentsQuery().queryKey, []);
   client.setQueryData(projectsQuery().queryKey, [
-    { id: "p", name: "Research" },
+    { id: "p", name: "Research", parentId: null },
   ]);
   client.setQueryData(extensionsQuery().queryKey, {} as never);
   client.setQueryData(computerQuery().queryKey, computer as never);
@@ -211,26 +211,26 @@ it("says so when no chat needs you, and shows no dot", async () => {
   expect(screen.queryByText("plain")).toBeNull();
 });
 
-it("keeps Projects in a section of their own, outside the Chats list", async () => {
+it("keeps Folders in a section of their own, outside the Chats list", async () => {
   setup({
     sessions: [chat("in project", { projectId: "p" }), chat("loose")],
   });
-  const projects = await screen.findByRole("region", { name: "Projects" });
+  const folders = await screen.findByRole("region", { name: "Folders" });
   const chats = screen.getByRole("navigation", { name: "Chats" });
-  expect(projects.contains(chats)).toBe(false);
-  expect(chats.contains(projects)).toBe(false);
-  expect(within(projects).getByText("in project")).toBeTruthy();
+  expect(folders.contains(chats)).toBe(false);
+  expect(chats.contains(folders)).toBe(false);
+  expect(within(folders).getByText("in project")).toBeTruthy();
   expect(within(chats).getByText("loose")).toBeTruthy();
   expect(within(chats).queryByText("in project")).toBeNull();
   expect(within(chats).queryByText("Research")).toBeNull();
   // Its own scroll, and an icon button to add one.
-  expect(projects.querySelector(".overflow-y-auto")).toBeTruthy();
+  expect(folders.querySelector(".overflow-y-auto")).toBeTruthy();
   expect(
-    within(projects)
-      .getByRole("button", { name: "New project" })
+    within(folders)
+      .getByRole("button", { name: "New folder" })
       .getAttribute("title"),
-  ).toBe("New project");
-  expect(within(projects).queryByText("New project")).toBeNull();
+  ).toBe("New folder");
+  expect(within(folders).queryByText("New folder")).toBeNull();
 });
 
 it("opens the profile menu upward with Agents and Settings, and closes on Escape", async () => {

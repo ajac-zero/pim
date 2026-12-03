@@ -1,6 +1,7 @@
 import type { AgentEvent } from "@earendil-works/pi-durable";
 import type { ThinkingLevel } from "@pim/shared/thinking";
 import type { UiState } from "@pim/ui-lang";
+import type { Project } from "~/lib/folders";
 import { probeServer } from "~/lib/server-capabilities";
 import { fetchSidebar } from "~/lib/v2-link";
 
@@ -1988,11 +1989,18 @@ export const pim = {
       method: "DELETE",
     }),
   projects: () =>
-    call<{ projects: { id: string; name: string }[] }>("/projects").then(
-      (body) => body.projects,
-    ),
-  createProject: (name: string) =>
-    call("/projects", { method: "POST", body: JSON.stringify({ name }) }),
+    call<{ projects: Project[] }>("/projects").then((body) => body.projects),
+  createProject: (name: string, parentId?: string) =>
+    call("/projects", {
+      method: "POST",
+      body: JSON.stringify({ name, parentId }),
+    }),
+  /** Moves a folder into another, or to the top level with a null `parentId`. */
+  moveProject: (id: string, parentId: string | null) =>
+    call(`/projects/${id}/parent`, {
+      method: "PUT",
+      body: JSON.stringify({ parentId }),
+    }),
   renameProject: (id: string, name: string) =>
     call(`/projects/${id}`, { method: "PUT", body: JSON.stringify({ name }) }),
   deleteProject: (id: string) => call(`/projects/${id}`, { method: "DELETE" }),

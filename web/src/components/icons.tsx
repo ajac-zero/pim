@@ -156,6 +156,8 @@ export const Flower2 = themedIcon(
 );
 export const FoldVertical = themedIcon(Lucide.FoldVertical, Pixel.Collapse);
 export const Folder = themedIcon(Lucide.Folder, Pixel.Folder);
+export const FolderInput = themedIcon(Lucide.FolderInput, Pixel.Move);
+export const FolderPlus = themedIcon(Lucide.FolderPlus, Pixel.FolderPlus);
 export const Footprints = themedIcon(
   Lucide.Footprints,
   pixelPath(

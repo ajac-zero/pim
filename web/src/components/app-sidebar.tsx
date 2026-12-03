@@ -75,6 +75,7 @@ import {
   nestChats,
 } from "~/lib/chat-list";
 import { type CodingThreadSummary, codingThreadsQuery } from "~/lib/coding";
+import { flattenFolders, folderTree } from "~/lib/folders";
 import { pim, type Session } from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
 import {
@@ -189,7 +190,7 @@ export function useNavigationState() {
 
 /**
  * The sidebar on wider screens, the one column of navigation: Pim's mark and
- * the control that hides the sidebar at the top, then your projects and chats,
+ * the control that hides the sidebar at the top, then your folders and chats,
  * and at the bottom your profile menu (Agents and Settings among others) beside
  * what opens over the page: Connectors, the Shell and the Computer.
  */
@@ -362,7 +363,7 @@ function SidebarButton({
 
 /**
  * Your chats, most recently active first, under dividers by age, below your
- * projects, which keep to a section of their own. Beside the title are
+ * folders, which keep to a section of their own. Beside the title are
  * Search, which opens a field over the list; Notifications, which lists only
  * the chats that need you (an approval waiting first, then an unread
  * response); and New chat.
@@ -1232,29 +1233,32 @@ function SessionRow({
             <Sparkles className="size-4" /> {t("regenerate")}
           </DropdownMenuItem>
           <DropdownMenuSub>
-            <DropdownMenuSubTrigger>Move to project</DropdownMenuSubTrigger>
+            <DropdownMenuSubTrigger>Move to folder</DropdownMenuSubTrigger>
             <DropdownMenuSubContent>
               {session.projectId && (
                 <DropdownMenuItem
                   disabled={move.isPending}
                   onClick={() => move.mutate(null)}
                 >
-                  Remove from project
+                  Remove from folder
                 </DropdownMenuItem>
               )}
-              {projects?.map((project) => (
-                <DropdownMenuItem
-                  key={project.id}
-                  disabled={move.isPending || session.projectId === project.id}
-                  onClick={() => move.mutate(project.id)}
-                >
-                  {project.name}
-                  {session.projectId === project.id ? " ✓" : ""}
-                </DropdownMenuItem>
-              ))}
+              {flattenFolders(folderTree(projects ?? [])).map(
+                ({ folder, depth }) => (
+                  <DropdownMenuItem
+                    key={folder.id}
+                    disabled={move.isPending || session.projectId === folder.id}
+                    style={{ paddingLeft: `${0.5 + depth * 0.75}rem` }}
+                    onClick={() => move.mutate(folder.id)}
+                  >
+                    {folder.name}
+                    {session.projectId === folder.id ? " ✓" : ""}
+                  </DropdownMenuItem>
+                ),
+              )}
               {projects?.length === 0 && (
                 <DropdownMenuItem disabled>
-                  Create a project above Chats first
+                  Create a folder above Chats first
                 </DropdownMenuItem>
               )}
             </DropdownMenuSubContent>

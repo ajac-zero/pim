@@ -121,9 +121,9 @@ describe("Computer app iframe boundary", () => {
 		reply({}, "pim:chat:reply", first.id, { value: { delivered: "sent" } });
 		reply(parent, "pim:files:reply", first.id, { value: { revision: "r" } });
 		reply(parent, "pim:chat:reply", first.id, { value: { delivered: "draft" } });
-		reply(parent, "pim:chat:reply", second.id, { error: { code: "not_granted", message: "Ask the person to allow it" } });
+		reply(parent, "pim:chat:reply", second.id, { error: { code: "no_chat", message: "Not beside a chat" } });
 		await expect(draft).resolves.toEqual({ delivered: "draft" });
-		await expect(sent).rejects.toMatchObject({ code: "not_granted", message: "Ask the person to allow it" });
+		await expect(sent).rejects.toMatchObject({ code: "no_chat", message: "Not beside a chat" });
 		// Nothing to send is refused without bothering the parent.
 		await expect(window.pim.chat.compose()).rejects.toMatchObject({ code: "invalid" });
 		expect(parent.postMessage).toHaveBeenCalledTimes(2);

@@ -54,7 +54,7 @@ afterAll(async () => {
 	vi.restoreAllMocks();
 	await app.db.end();
 });
-describe("Computer app grants", () => {
+describe("Computer app files", () => {
 	it("rejects traversal and noncomputer roots", () => {
 		for (const path of [
 			"/workspace/a/../b",
@@ -72,7 +72,6 @@ describe("Computer app grants", () => {
 		files.delete("pim-app.json");
 		const opened = await app.computerApps.open(p, { root: "/workspace/plain" });
 		expect(opened.entry).toBe("index.html");
-		expect(opened.requested).toEqual([]);
 		files.set("pim-app.json", manifest);
 		await expect(
 			app.computerApps.open(p, {
@@ -81,74 +80,56 @@ describe("Computer app grants", () => {
 			}),
 		).rejects.toThrow("separate");
 	});
-	it("requires explicit scoped grants bound to the loaded code, and resets them when scope changes", async () => {
+	it("serves files from the document root of any app, with no grant step, and nothing outside it", async () => {
+		// The manifest lists capabilities, as older apps' do; opening it and using it needs no allowance.
 		const a = await app.computerApps.open(p, {
 			root: "/workspace/editor",
 			documentRoot: "/workspace/docs",
 		});
-		expect(a.link).toBe(`/computer-apps/${a.id}`);
-		await expect(
-			app.computerApps.file(
-				p,
-				a.id,
-				"read",
-				{ path: "/workspace/docs/a.md" },
-				identity,
-			),
-		).rejects.toMatchObject({ code: "capability_absent" });
-		const agent = {
-			kind: "agent",
-			ownerId: p.ownerId,
-			agentId: "untrusted",
-		} as Principal;
-		await expect(
-			app.computerApps.grant(agent, a.id, ["files:read"]),
-		).rejects.toMatchObject({ code: "approval_required" });
-		await app.computerApps.grant(p, a.id, ["files:read", "files:write"],{identity,documentRoot:a.documentRoot});
-		await expect(
-			app.computerApps.file(
-				p,
-				a.id,
-				"read",
-				{ path: "/workspace/secret/a.md" },
-				identity,
-			),
-		).rejects.toMatchObject({ code: "scope_denied" });
-		expect(
-			await app.computerApps.file(
-				p,
-				a.id,
-				"read",
-				{ path: "/workspace/docs/a.md" },
-				identity,
-			),
-		).toEqual({ text: "Hello", revision: "revision-1" });
+		expect(a).toEqual({ id: a.id, root: "/workspace/editor", title: "Editor", entry: "index.html", documentRoot: "/workspace/docs", link: `/computer-apps/${a.id}` });
+		expect(await app.computerApps.file(p, a.id, "read", { path: "/workspace/docs/a.md" })).toEqual({ text: "Hello", revision: "revision-1" });
+		expect(await app.computerApps.file(p, a.id, "write", { path: "/workspace/docs/a.md", text: "x", expectedRevision: "revision-1" })).toEqual({ revision: "revision-2" });
+		expect(await app.computerApps.file(p, a.id, "list", { path: "/workspace/docs" })).toMatchObject({ entries: expect.any(Array) });
+		// The code the app runs does not matter any more: it is the person's to change.
 		identity = "code-b";
-		await expect(
-			app.computerApps.file(
-				p,
-				a.id,
-				"read",
-				{ path: "/workspace/docs/a.md" },
-				"code-a",
-			),
-		).rejects.toMatchObject({ code: "code_changed" });
-		await app.computerApps.grant(p, a.id, ["files:read"],{identity,documentRoot:a.documentRoot});
-		await expect(
-			app.computerApps.file(
-				p,
-				a.id,
-				"read",
-				{ path: "/workspace/docs/a.md" },
-				"code-a",
-			),
-		).rejects.toMatchObject({ code: "code_changed" });
+		expect(await app.computerApps.file(p, a.id, "read", { path: "/workspace/docs/a.md" })).toMatchObject({ text: "Hello" });
+		// The document root is the scope.
+		for (const path of ["/workspace/secret/a.md", "/workspace/docs-two/a.md", "/workspace/editor/index.html"])
+			await expect(app.computerApps.file(p, a.id, "read", { path })).rejects.toMatchObject({ code: "scope_denied" });
+		for (const path of ["/workspace/docs/../secret/a.md", "notes/a.md", "/workspace/docs/a\\b"])
+			await expect(app.computerApps.file(p, a.id, "read", { path })).rejects.toThrow();
+		await expect(app.computerApps.file(p, a.id, "delete", { path: "/workspace/docs/a.md" })).rejects.toThrow("Unsupported file operation");
+		await expect(app.computerApps.file(p, a.id, "write", { path: "/workspace/docs/a.md", text: "x" })).rejects.toThrow("expectedRevision");
 		const changed = await app.computerApps.open(p, {
 			root: "/workspace/editor",
 			documentRoot: "/workspace/newdocs",
 		});
-		expect(changed.grants).toEqual([]);
 		expect(changed.documentRoot).toBe("/workspace/newdocs");
+	});
+	it("fails every file call with no_document_root when the app was opened without one", async () => {
+		const a = await app.computerApps.open(p, { root: "/workspace/rootless" });
+		expect(a.documentRoot).toBeNull();
+		for (const op of ["list", "read", "write"])
+			await expect(app.computerApps.file(p, a.id, op, { path: "/workspace/docs/a.md", text: "x", expectedRevision: "absent" })).rejects.toMatchObject({ code: "no_document_root", status: 400 });
+	});
+	it("serves file calls to the signed-in person only", async () => {
+		const a = await app.computerApps.open(p, { root: "/workspace/editor", documentRoot: "/workspace/docs" });
+		const agent = { kind: "agent", ownerId: p.ownerId, agentId: "untrusted" } as Principal;
+		const token = { kind: "token", ownerId: p.ownerId, role: "member" } as unknown as Principal;
+		for (const other of [agent, token])
+			await expect(app.computerApps.file(other, a.id, "read", { path: "/workspace/docs/a.md" })).rejects.toMatchObject({ code: "person_required" });
+	});
+	it("accepts any capabilities in a manifest, or none, and ignores them", async () => {
+		const manifest = files.get("pim-app.json")!;
+		try {
+			for (const capabilities of [undefined, [], ["files:read"], ["chat:compose", "chat:send"], ["chat:read", "whatever", 3], "files:read", { files: true }, null]) {
+				files.set("pim-app.json", JSON.stringify({ title: "Legacy", ...(capabilities === undefined ? {} : { capabilities }) }));
+				expect(await app.computerApps.inspect(p, "/workspace/legacy")).toEqual({ root: "/workspace/legacy", manifestId: undefined, title: "Legacy", entry: "index.html" });
+				expect(await app.computerApps.open(p, { root: "/workspace/legacy" })).toMatchObject({ title: "Legacy", entry: "index.html" });
+			}
+		} finally {
+			files.set("pim-app.json", manifest);
+		}
 	});
 	it("asset tokens cannot authorize another app or code identity", () => {
 		const token = app.computerApps.assetToken(p.ownerId, "one", "digest");
@@ -166,52 +147,38 @@ describe("Computer app grants", () => {
 
 describe("Computer app chat access", () => {
 	const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
-	const manifest = (capabilities: unknown) => files.set("pim-app.json", JSON.stringify({ title: "Sketchpad", capabilities }));
 	const person = () => p;
 	const code = (promise: Promise<unknown>) => promise.then(() => "ok", (e) => e.code as string);
-	/** An app with no document folder, with `granted` allowed to the code it has now. */
-	const sketch = async (granted: string[], root = "/workspace/sketch") => {
+	/** An app with no document folder, opened from a manifest that lists `capabilities` as given, or none. */
+	const sketch = async (capabilities?: unknown, root = "/workspace/sketch") => {
 		identity = "sketch-code";
-		manifest(["chat:compose", "chat:send"]);
+		files.set("pim-app.json", JSON.stringify({ title: "Sketchpad", ...(capabilities === undefined ? {} : { capabilities }) }));
 		const a = await app.computerApps.open(p, { root });
-		expect(a).toMatchObject({ documentRoot: null, requested: ["chat:compose", "chat:send"] });
-		await app.computerApps.grant(p, a.id, granted, { identity, documentRoot: null });
+		expect(a.documentRoot).toBeNull();
 		return a;
 	};
-	it("accepts the chat capabilities in a manifest, and no other", async () => {
-		manifest(["files:read", "chat:compose", "chat:send"]);
-		expect((await app.computerApps.inspect(p, "/workspace/sketch")).requested).toEqual(["files:read", "chat:compose", "chat:send"]);
-		for (const bad of ["chat:read", "chat", "chat:send "]) {
-			manifest(["chat:compose", bad]);
-			await expect(app.computerApps.inspect(p, "/workspace/sketch")).rejects.toThrow("Supported capabilities are files:read, files:write, chat:compose, chat:send");
-		}
-	});
-	it("needs the person's grant for the capability asked, to the code the frame runs", async () => {
-		const a = await sketch(["chat:compose"]);
+	it("lets any app compose and send, with no grant step, whatever its manifest lists", async () => {
 		const args = { text: "hi" };
-		// A draft is allowed; a send is not, as it is a capability of its own, and a draft is not allowed by it.
-		expect(await app.computerApps.chat(person(), a.id, "compose", args, identity)).toMatchObject({ title: "Sketchpad", text: "hi", attachments: [] });
-		expect(await code(app.computerApps.chat(person(), a.id, "send", args, identity))).toBe("not_granted");
-		const b = await sketch(["chat:send"]);
-		expect(await code(app.computerApps.chat(person(), b.id, "compose", args, identity))).toBe("not_granted");
-		expect(await code(app.computerApps.chat(person(), b.id, "send", args, identity))).toBe("ok");
-		// A frame that runs other code than the one reviewed, or none, or code changed since.
-		expect(await code(app.computerApps.chat(person(), b.id, "send", args, "other"))).toBe("not_granted");
-		expect(await code(app.computerApps.chat(person(), b.id, "send", args, undefined))).toBe("not_granted");
+		for (const [n, capabilities] of [undefined, [], ["chat:compose"], ["chat:send"], ["files:read", "nonsense"]].entries()) {
+			const a = await sketch(capabilities, `/workspace/sketch-open-${n}`);
+			expect(await app.computerApps.chat(person(), a.id, "compose", args)).toMatchObject({ title: "Sketchpad", text: "hi", attachments: [] });
+			expect(await app.computerApps.chat(person(), a.id, "send", args)).toMatchObject({ title: "Sketchpad", text: "hi" });
+		}
+		// The code the app has is not checked either.
+		const a = await sketch(undefined, "/workspace/sketch-code");
 		identity = "changed";
-		expect(await code(app.computerApps.chat(person(), b.id, "send", args, "sketch-code"))).toBe("not_granted");
-		expect(await code(app.computerApps.chat(person(), b.id, "send", args, identity))).toBe("not_granted");
+		expect(await code(app.computerApps.chat(person(), a.id, "send", args))).toBe("ok");
 	});
 	it("serves only the signed-in person, and only the two operations", async () => {
-		const a = await sketch(["chat:compose", "chat:send"]);
+		const a = await sketch();
 		const agent = { kind: "agent", ownerId: p.ownerId, agentId: "x" } as Principal;
 		const token = { kind: "token", ownerId: p.ownerId, role: "member" } as unknown as Principal;
-		for (const other of [agent, token]) expect(await code(app.computerApps.chat(other, a.id, "compose", { text: "hi" }, identity))).toBe("person_required");
-		await expect(app.computerApps.chat(person(), a.id, "delete", { text: "hi" }, identity)).rejects.toThrow("Unsupported chat operation");
+		for (const other of [agent, token]) expect(await code(app.computerApps.chat(other, a.id, "compose", { text: "hi" }))).toBe("person_required");
+		await expect(app.computerApps.chat(person(), a.id, "delete", { text: "hi" })).rejects.toThrow("Unsupported chat operation");
 	});
 	it("checks the text and attachments itself, and hands over every attachment as base64", async () => {
-		const a = await sketch(["chat:compose"]);
-		const ask = (args: Record<string, unknown>) => app.computerApps.chat(person(), a.id, "compose", args, identity);
+		const a = await sketch();
+		const ask = (args: Record<string, unknown>) => app.computerApps.chat(person(), a.id, "compose", args);
 		const bytes = (n: number) => "A".repeat(n);
 		const result = await ask({ text: "Look", attachments: [{ name: "sky.png", mime: "image/png", data: PNG }, { name: "pick.json", mime: "application/json", data: '{"x":"é"}' }] });
 		expect(result.attachments).toEqual([
@@ -255,9 +222,9 @@ describe("Computer app chat access", () => {
 		expect(await code(ask({ text: "x", attachments: [{ ...text(1), data: "x".repeat(512 * 1024) }] }))).toBe("ok");
 	});
 	it("limits sends to five a minute and drafts to thirty, apart, for each app", async () => {
-		const a = await sketch(["chat:compose", "chat:send"], "/workspace/sketch-rate");
-		const other = await sketch(["chat:compose", "chat:send"], "/workspace/sketch-rate-two");
-		const use = (id: string, op: string) => code(app.computerApps.chat(person(), id, op, { text: "hi" }, identity));
+		const a = await sketch(undefined, "/workspace/sketch-rate");
+		const other = await sketch(undefined, "/workspace/sketch-rate-two");
+		const use = (id: string, op: string) => code(app.computerApps.chat(person(), id, op, { text: "hi" }));
 		const sent = [];
 		for (let n = 0; n < 6; n++) sent.push(await use(a.id, "send"));
 		expect(sent).toEqual(["ok", "ok", "ok", "ok", "ok", "rate_limited"]);

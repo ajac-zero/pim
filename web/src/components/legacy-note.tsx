@@ -21,7 +21,6 @@ type MigrationApp = {
   id: string;
   title: string;
   documentRoot: string | null;
-  grants: string[];
 };
 
 /** Legacy notes stay readable until verified file cutover. They have no editor or live socket. */
@@ -56,12 +55,7 @@ export function LegacyNoteView({
     },
   });
   const ready =
-    apps.data?.filter(
-      (app) =>
-        app.documentRoot === "/workspace/notes" &&
-        app.grants?.includes("files:read") &&
-        app.grants.includes("files:write"),
-    ) ?? [];
+    apps.data?.filter((app) => app.documentRoot === "/workspace/notes") ?? [];
   const migrate = useMutation({
     mutationFn: () => pim.migrateLegacyNote(artifact.id, target),
     onSuccess: async () => {
@@ -209,7 +203,7 @@ export function LegacyNoteView({
             ) : (
               <p className="text-muted-foreground">
                 {apps.error?.message ??
-                  "Install Notes on your computer, open it with document root /workspace/notes, and grant its requested read and write access to enable migration."}
+                  "Install Notes on your computer, open it with document root /workspace/notes to enable migration."}
               </p>
             )}
             {migrate.error && (

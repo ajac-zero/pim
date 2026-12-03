@@ -135,13 +135,11 @@ it("requires an explicit eligible app selection before migration and leaves text
           id: "notes",
           title: "Installed Notes",
           documentRoot: "/workspace/notes",
-          grants: ["files:read", "files:write"],
         },
         {
           id: "wrong-scope",
           title: "Other app",
           documentRoot: "/workspace/other",
-          grants: ["files:read", "files:write"],
         },
       ]),
     ),

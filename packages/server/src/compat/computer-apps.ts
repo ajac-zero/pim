@@ -72,7 +72,6 @@ export const computerAppRoutes: Route[] = [
 			assetBase: `/api/computer-app-assets/${p.ownerId}/${app.id}/${identity}/${token}/`,
 		});
 	}),
-	route("POST", "/api/computer-apps/:id/grants",async c=>{const body=await c.json();return ok(await c.app.computerApps.grant(await c.principal(),c.params[0]!,body.capabilities,body.reviewed))}),
 	route("POST", "/api/computer-apps/:id/files/:op", async (c) => {
 		const body = await c.json();
 		return ok(
@@ -81,7 +80,6 @@ export const computerAppRoutes: Route[] = [
 				c.params[0]!,
 				c.params[1]!,
 				body.args,
-				body.identity,
 			),
 		);
 	}),
@@ -89,7 +87,7 @@ export const computerAppRoutes: Route[] = [
 	route("POST", "/api/computer-apps/:id/chat/:op", async (c) => {
 		const body = await c.json(2_000_000);
 		const p = await c.principal();
-		const content = await c.app.computerApps.chat(p, c.params[0]!, c.params[1]!, body.args, body.identity);
+		const content = await c.app.computerApps.chat(p, c.params[0]!, c.params[1]!, body.args);
 		if (c.params[1] === "compose") return ok(content);
 		if (typeof body.session !== "string" || !UUID.test(body.session)) throw new PimError(400, "no_chat", "This app is not open beside a chat");
 		await c.app.conversations.admit(p, { commandId: `cmd_${randomUUID()}`, kind: "user_message", chatId: body.session, payload: await appMessage(content.title, content) });

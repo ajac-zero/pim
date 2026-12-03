@@ -42,7 +42,7 @@ Semantic colors, used only for their meaning:
 A theme chooses colors and may choose bundled fonts and an icon set. Every theme has a light and a dark mode. People pick both in Settings, under General → Appearance, where each theme previews its colors, typography and icons in the current mode.
 
 - **Tokyo Night** (the default): "Night" navy for dark mode and the "Day" palette for light mode, with text darkened for contrast. Its blue is the primary.
-- **Pixel:** Tokyo Night's palettes with Pixeloid Sans (regular and bold) for interface text, Pixeloid Mono for code, and pixel-outline icons. Other themes keep system fonts and Lucide icons unless they explicitly choose another bundled style.
+- **Pixel:** Tokyo Night's palettes with Pixeloid Sans (regular and bold) for interface text, Pixeloid Mono for code, and pixel-outline icons. Other themes keep Allo, system monospace fonts and Lucide icons unless they explicitly choose another bundled style.
 - **Gronk:** neutral grays, with a near-black primary in light mode that inverts to near-white in dark mode. User bubbles stay near the canvas in both modes.
 - **Classics:** Catppuccin (Latte / Mocha), Solarized, Gruvbox (medium), Rosé Pine (Dawn / Main), One (Light / Dark), Everforest (medium), Nord (a light mode built from its Snow Storm palette), Dracula (Alucard / Dracula), and Ayu (Light / Mirage). Each uses the official palette, adjusted only in lightness where a pair missed contrast; each theme's header comment lists its deviations.
 - **Gronk:** neutral grays, with a near-black primary in light mode that inverts to near-white in dark mode. User bubbles stay near the canvas in both modes.
@@ -60,7 +60,7 @@ An agent is identified by its own icon: a named symbol drawn in the theme's icon
 
 ## Typography
 
-Use the theme's UI and monospace font variables (`--theme-font-ui` and `--theme-font-code`), including in forms, dialogs and notifications. They default to the system stacks, which use SF Pro on Apple devices for UI text. Pixel fonts are bundled and fall back to system fonts for unsupported characters. Keep the scale small:
+Use the theme's UI and monospace font variables (`--theme-font-ui` and `--theme-font-code`), including in forms, dialogs and notifications. UI text defaults to self-hosted Allo Friendly (ROND 50), with automatic optical sizing, contextual alternates (`calt`), disambiguated characters (`ss02`) and prose arrows (`clig`). Code, keyboard hints, editors and terminals keep the system monospace stack without prose arrows. Use `tabular-nums` for numeric counters and metrics; timestamps, tables and badges get it by default. Allo and Pixel fonts are bundled under the SIL Open Font License and fall back to system fonts for unsupported characters. Keep the scale small:
 
 | Style | Size / weight | Use |
 | --- | --- | --- |

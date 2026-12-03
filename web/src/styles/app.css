@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "allo-font/friendly";
 /* The fade a streaming reply's new words come in with. */
 @import "streamdown/styles.css";
 /* Formulas in replies. */
@@ -120,7 +121,7 @@
 }
 
 /* Nested theme previews use their own typography, not the page's selection. */
-:where(body, [data-theme]) {
+:where(html, body, [data-theme]) {
   font-family: var(--theme-font-ui);
 }
 
@@ -141,7 +142,32 @@
   }
   body {
     @apply bg-background text-foreground antialiased;
-    font-feature-settings: "cv11", "ss01";
+  }
+  html {
+    font-optical-sizing: auto;
+    font-feature-settings: "calt" 1, "ss02" 1, "clig" 1;
+  }
+  /* Prose alternates and arrows must not change source code or terminal text. */
+  code,
+  pre,
+  kbd,
+  .font-mono,
+  .cm-scroller,
+  .xterm {
+    font-family: var(--theme-font-code);
+  }
+  code,
+  pre,
+  kbd,
+  .font-mono,
+  .cm-editor,
+  .xterm {
+    font-feature-settings: "clig" 0;
+  }
+  time,
+  table,
+  [data-slot="badge"] {
+    font-variant-numeric: tabular-nums;
   }
 }
 

@@ -23,13 +23,14 @@ import {
 import { toast } from "sonner";
 import {
   AppSidebar,
+  ChatsPanel,
   SIDEBAR_PANELS,
   type SidebarPanel,
-  SidebarPanelContent,
   useAwaitingApproval,
 } from "~/components/app-sidebar";
 import { CommandPalette } from "~/components/command-palette";
 import { I18nProvider, useI18n } from "~/components/i18n";
+import { PanelLeft } from "~/components/icons";
 import { MeetMajordomo } from "~/components/majordomo-setup";
 import { MobileNav } from "~/components/mobile-nav";
 import { RouteError } from "~/components/route-error";
@@ -43,7 +44,6 @@ import { SignIn } from "~/components/sign-in";
 import { ThemeProvider } from "~/components/theme";
 import { ResizeHandle, useStoredSize } from "~/components/ui/resize-handle";
 import { Toaster } from "~/components/ui/sonner";
-import { TooltipProvider } from "~/components/ui/tooltip";
 import { authSessionQuery } from "~/lib/auth";
 import { openCanvasTab } from "~/lib/canvas";
 import { closeScreen } from "~/lib/computer-screen";
@@ -84,8 +84,8 @@ type AppDialog = (typeof DIALOGS)[number];
  * them: `?dialog=settings&tab=model`, `?dialog=new-chat&agent=<id>&prompt=…`
  * for a chat with that agent, starting from that message, or
  * `?dialog=agents&agent=<id>` for that agent's settings.
- * What the sidebar shows is in the URL too (`?panel=skills`), and stays
- * as you move between chats.
+ * Whether the chats list shows only the chats that need you is in the URL too
+ * (`?panel=notifications`), and stays as you move between chats.
  */
 type AppSearch = {
   project?: string;
@@ -485,32 +485,30 @@ function usePimEvents() {
 
 /**
  * The sidebar beside the page on wider screens. On narrow ones a bar along
- * the bottom takes its place, always there like the rail, and its lists fill
- * the screen over the page.
+ * the bottom takes its place, and its chats list fills the screen over the page.
  */
-/** The desktop sidebar's width in pixels, rail included, which the person can drag. */
+/** The desktop sidebar's width in pixels, which the person can drag. */
 const SIDEBAR_WIDTH = { default: 320, min: 256, max: 480 };
 
 function AppLayout() {
   const { t } = useI18n();
   const { panel } = Route.useSearch();
-  // Collapsing hides the panel the sidebar was showing; showing another opens it again.
-  // The choice is kept in this browser, so a reload does not reopen the sidebar.
-  const [collapsedOn, setCollapsedOnState] = useState<string | null>(() => {
+  // Hiding the sidebar leaves only a button to bring it back. The choice is
+  // kept in this browser, so a reload does not reopen the sidebar.
+  const [collapsed, setCollapsedState] = useState(() => {
     try {
-      return localStorage.getItem("pim-sidebar-collapsed-on");
+      return localStorage.getItem("pim-sidebar-collapsed") === "1";
     } catch {
-      return null;
+      return false;
     }
   });
-  const setCollapsedOn = (value: string | null) => {
-    setCollapsedOnState(value);
+  const toggleCollapsed = () => {
+    setCollapsedState(!collapsed);
     try {
-      if (value) localStorage.setItem("pim-sidebar-collapsed-on", value);
-      else localStorage.removeItem("pim-sidebar-collapsed-on");
+      if (collapsed) localStorage.removeItem("pim-sidebar-collapsed");
+      else localStorage.setItem("pim-sidebar-collapsed", "1");
     } catch {}
   };
-  const sidebarCollapsed = collapsedOn === (panel ?? "chats");
   const [sidebarWidth, setSidebarWidth] = useStoredSize(
     "pim-sidebar-width",
     SIDEBAR_WIDTH.default,
@@ -532,22 +530,28 @@ function AppLayout() {
       <div className="relative hidden shrink-0 md:flex">
         <aside
           ref={sidebar}
-          style={sidebarCollapsed ? undefined : { width: sidebarWidth }}
+          inert={collapsed}
+          style={{ width: collapsed ? 0 : sidebarWidth }}
           className={cn(
-            "shrink-0 overflow-hidden border-sidebar-border border-r transition-[width] duration-200",
-            sidebarCollapsed && "w-16",
+            "shrink-0 overflow-hidden border-sidebar-border transition-[width] duration-200",
+            !collapsed && "border-r",
           )}
         >
-          <div className="h-full w-full">
-            <AppSidebar
-              collapsed={sidebarCollapsed}
-              onToggleCollapse={() =>
-                setCollapsedOn(sidebarCollapsed ? null : (panel ?? "chats"))
-              }
-            />
+          <div className="h-full" style={{ width: sidebarWidth }}>
+            <AppSidebar onToggleCollapse={toggleCollapsed} />
           </div>
         </aside>
-        {!sidebarCollapsed && (
+        {collapsed ? (
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            aria-label={t("toggleSidebar")}
+            title={t("toggleSidebar")}
+            className="absolute top-3 left-2 z-20 flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+          >
+            <PanelLeft className="size-4.5" />
+          </button>
+        ) : (
           <ResizeHandle
             label={t("resizeSidebar")}
             edge="right"
@@ -567,12 +571,10 @@ function AppLayout() {
       <div className="flex min-w-0 flex-1 flex-col">
         {listOpen && (
           <div className="flex min-h-0 flex-1 flex-col bg-sidebar text-sidebar-foreground md:hidden">
-            <TooltipProvider>
-              <SidebarPanelContent
-                awaitingApproval={awaitingApproval}
-                onNavigate={() => setListOpen(false)}
-              />
-            </TooltipProvider>
+            <ChatsPanel
+              awaitingApproval={awaitingApproval}
+              onNavigate={() => setListOpen(false)}
+            />
           </div>
         )}
 
@@ -581,6 +583,8 @@ function AppLayout() {
           className={cn(
             "flex min-h-0 flex-1 flex-col",
             listOpen && "hidden md:flex",
+            // Room for the button that shows the sidebar again.
+            collapsed && "md:pl-12",
           )}
         >
           <Outlet />
@@ -593,11 +597,7 @@ function AppLayout() {
         />
       </div>
       <AppDialogs />
-      <CommandPalette
-        onToggleSidebar={() =>
-          setCollapsedOn(sidebarCollapsed ? null : (panel ?? "chats"))
-        }
-      />
+      <CommandPalette onToggleSidebar={toggleCollapsed} />
     </div>
   );
 }

@@ -25,43 +25,31 @@ import {
   Check,
   ChevronDown,
   Clock,
-  Compass,
-  Contact,
   CornerDownRight,
   History,
   Loader2,
-  MessagesSquare,
   Monitor,
   MoreHorizontal,
   Package,
+  PanelLeft,
   Pencil,
   Pin,
   PinOff,
   RotateCcw,
-  ScrollText,
   Search,
-  Settings,
   ShieldCheck,
   Sparkles,
   SquarePen,
   Terminal,
   Trash2,
-  Users,
   X,
-  Zap,
 } from "~/components/icons";
-import { InstalledAppLinks } from "~/components/installed-app-links";
-import {
-  ProfilePopover,
-  ProfilePopoverTrigger,
-} from "~/components/profile-popover";
+import { ProfileMenu } from "~/components/profile-popover";
 import { Shortcut } from "~/components/shortcut";
 import {
-  NotificationsPanel,
+  BotRequests,
   SIDEBAR_TOOLTIP_CLASS,
-  SkillsPanel,
 } from "~/components/sidebar-panels";
-import { useTriggersAvailable } from "~/components/triggers";
 import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
@@ -79,7 +67,13 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "~/components/ui/tooltip";
-import { flatChats, groupByAge, isInactive, nestChats } from "~/lib/chat-list";
+import {
+  attentionChats,
+  flatChats,
+  groupByAge,
+  isInactive,
+  nestChats,
+} from "~/lib/chat-list";
 import { type CodingThreadSummary, codingThreadsQuery } from "~/lib/coding";
 import { pim, type Session } from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
@@ -89,7 +83,6 @@ import {
   approvalsQuery,
   computerQuery,
   extensionsQuery,
-  notificationsQuery,
   profileQuery,
   projectsQuery,
   sessionsQuery,
@@ -138,21 +131,41 @@ export function useAwaitingApproval() {
   );
 }
 
-/** What the sidebar can show beside the rail instead of your chats, named in the URL (`?panel=skills`). */
-export const SIDEBAR_PANELS = ["notifications", "skills"] as const;
+/**
+ * What the chats list can show instead of every chat, named in the URL
+ * (`?panel=notifications`): only the chats that need you.
+ */
+export const SIDEBAR_PANELS = ["notifications"] as const;
 export type SidebarPanel = (typeof SIDEBAR_PANELS)[number];
 
 /**
- * What the navigation shows beside its icons: who you are, whether there
- * are others on this Pim, and what waits for you behind each icon.
+ * How many things the notifications filter lists: chats with an approval
+ * waiting or an unread response, and calls your bots' guests wait on you for.
+ */
+function useAttentionCount(awaitingApproval: ReadonlySet<string>) {
+  const { data: approvals } = useQuery(approvalsQuery());
+  const { data: sessions } = useQuery(sessionsQuery());
+  return (
+    attentionChats(sessions ?? [], awaitingApproval).length +
+    (approvals?.filter(
+      (approval) =>
+        approval.status === "pending" &&
+        approval.requestedBy?.bot !== undefined,
+    ).length ?? 0)
+  );
+}
+
+/**
+ * What the navigation shows: who you are, whether there are others on this
+ * Pim, and what waits for you behind each control.
  */
 export function useNavigationState() {
   const { data: approvals } = useQuery(approvalsQuery());
-  const { data: notifications } = useQuery(notificationsQuery());
   // Sharing, Discover and your profile are with the other people on this Pim.
   const { data: account } = useQuery(accountQuery());
   const { data: profile } = useQuery({ ...profileQuery(), enabled: !!account });
   const { data: computer } = useQuery(computerQuery());
+  const awaitingApproval = useAwaitingApproval();
   return {
     account,
     profile,
@@ -161,9 +174,7 @@ export function useNavigationState() {
     hasDesktop: !!computer && (computer.managed || !!computer.computer?.screen),
     // Alone on this Pim, there is nobody to share with or discover.
     withOthers: !!account && !account.alone,
-    // Triggers show only once their API answers: where it doesn't, nothing of them does.
-    triggers: useTriggersAvailable(),
-    awaitingApproval: useAwaitingApproval(),
+    awaitingApproval,
     /* Requests from people in your circles, waiting in Sharing. */
     guestRequests:
       approvals?.filter(
@@ -172,198 +183,190 @@ export function useNavigationState() {
           approval.requestedBy &&
           approval.requestedBy.bot === undefined,
       ).length ?? 0,
-    unreadNotifications:
-      notifications?.filter((notification) => notification.readAt === null)
-        .length ?? 0,
+    attention: useAttentionCount(awaitingApproval),
   };
 }
 
-/** The panel the URL names: notifications, your chats or skills. */
-export function SidebarPanelContent({
-  awaitingApproval,
-  onNavigate,
-}: {
-  awaitingApproval: ReadonlySet<string>;
-  onNavigate?: () => void;
-}) {
-  const { panel } = useSearch({ strict: false });
-  return panel === "notifications" ? (
-    <NotificationsPanel onNavigate={onNavigate} />
-  ) : panel === "skills" ? (
-    <SkillsPanel onNavigate={onNavigate} />
-  ) : (
-    <ChatsPanel awaitingApproval={awaitingApproval} onNavigate={onNavigate} />
-  );
-}
-
 /**
- * The sidebar on wider screens: a rail of icons beside a panel. The icons at
- * the top choose what the panel shows (notifications, your chats or
- * skills) while the open chat stays where it is; those at
- * the bottom open dialogs over it. Choosing the panel that's already showing
- * collapses the sidebar to the rail, and choosing any panel brings it back.
+ * The sidebar on wider screens, the one column of navigation: Pim's mark and
+ * the control that hides the sidebar at the top, then your projects and chats,
+ * and at the bottom your profile menu (Agents and Settings among others) beside
+ * what opens over the page: Connectors, the Shell and the Computer.
  */
 export function AppSidebar({
-  collapsed = false,
   onToggleCollapse,
 }: {
-  collapsed?: boolean;
   onToggleCollapse?: () => void;
 }) {
   const { t } = useI18n();
-  const { panel } = useSearch({ strict: false });
+  const { awaitingApproval } = useNavigationState();
+
+  return (
+    <TooltipProvider delayDuration={0}>
+      <div className="flex h-full w-full flex-col overflow-hidden bg-sidebar text-sidebar-foreground">
+        <div className="flex h-14 shrink-0 items-center justify-between pr-3 pl-5">
+          <SidebarLogo />
+          {onToggleCollapse && (
+            <SidebarButton
+              label={
+                <>
+                  {t("toggleSidebar")}
+                  <Shortcut keys="B" />
+                </>
+              }
+              ariaLabel={t("toggleSidebar")}
+              onClick={onToggleCollapse}
+              className="size-8"
+            >
+              <PanelLeft className="size-4.5" />
+            </SidebarButton>
+          )}
+        </div>
+        <ChatsPanel awaitingApproval={awaitingApproval} />
+        <SidebarFooter />
+      </div>
+    </TooltipProvider>
+  );
+}
+
+/** The sidebar's bottom: your profile menu, then what opens over the page. */
+function SidebarFooter() {
+  const { t } = useI18n();
   const {
     account,
     profile,
     hasDesktop,
     hasTerminal,
     withOthers,
-    triggers,
-    awaitingApproval,
     guestRequests,
-    unreadNotifications,
   } = useNavigationState();
-  const railPanel = {
-    current: panel,
-    collapsed,
-    onToggleCollapse,
-  };
-
+  const link = (
+    target: "apps" | "terminal" | "computer",
+    icon: ReactNode,
+    label: string,
+  ) => (
+    <Tip label={label} side="top">
+      <Link
+        to="."
+        search={(prev) => ({
+          ...prev,
+          dialog: target,
+          tab: undefined,
+          agent: undefined,
+        })}
+        className={cn(
+          iconButtonClass("size-9"),
+          "data-[status=active]:bg-sidebar-accent data-[status=active]:text-foreground",
+        )}
+        aria-label={label}
+      >
+        {icon}
+      </Link>
+    </Tip>
+  );
   return (
-    <TooltipProvider delayDuration={0}>
-      <div className="flex h-full w-full overflow-hidden bg-sidebar text-sidebar-foreground">
-        {/* Rail */}
-        <nav
-          aria-label={t("navigation")}
-          className="flex w-16 shrink-0 flex-col items-center gap-1 bg-sidebar-accent/40 py-3"
-        >
-          <SidebarLogo />
-          <RailPanel
-            {...railPanel}
-            panel="notifications"
-            icon={<Bell className="size-4.5" />}
-            label={t("notifications")}
-            count={unreadNotifications}
-          />
-          <RailPanel
-            {...railPanel}
-            icon={<MessagesSquare className="size-4.5" />}
-            label={t("chats")}
-            count={panel || collapsed ? awaitingApproval.size : 0}
-          />
-          <div className="flex max-h-[30vh] shrink-0 flex-col gap-1 overflow-y-auto scrollbar-thin">
-            <InstalledAppLinks />
-          </div>
-          <RailPanel
-            {...railPanel}
-            panel="skills"
-            icon={<ScrollText className="size-4.5" />}
-            label={t("skills")}
-          />
-          {triggers && (
-            <RailItem icon={<Zap className="size-4.5" />} label={t("triggers")}>
-              {(content) => (
-                <Link
-                  to="/triggers"
-                  className={cn(RAIL_ITEM_CLASS, RAIL_ACTIVE_CLASS)}
-                  activeOptions={{ includeSearch: false }}
-                  aria-label={t("triggers")}
-                >
-                  {content}
-                </Link>
-              )}
-            </RailItem>
-          )}
-          {/* Below, what opens over the chat instead of beside it. */}
-          <div className="mt-auto" />
-          <RailDialogLink
-            dialog="agents"
-            icon={<Contact className="size-4.5" />}
-            label={t("agents")}
-          />
-          {hasDesktop && (
-            <RailDialogLink
-              dialog="computer"
-              icon={<Monitor className="size-4.5" />}
-              label={t("computer")}
-            />
-          )}
-          {hasTerminal && (
-            <RailDialogLink
-              dialog="terminal"
-              icon={<Terminal className="size-4.5" />}
-              label={t("terminal")}
-            />
-          )}
-          {withOthers && (
-            <RailDialogLink
-              dialog="discover"
-              icon={<Compass className="size-4.5" />}
-              label={t("discover")}
-            />
-          )}
-          <RailDialogLink
-            dialog="apps"
-            icon={<Blocks className="size-4.5" />}
-            label={t("connectedApps")}
-          />
-          {withOthers && (
-            <RailDialogLink
-              dialog="sharing"
-              icon={<Users className="size-4.5" />}
-              label={t("sharing")}
-              count={guestRequests}
-            />
-          )}
-          <RailDialogLink
-            dialog="settings"
-            icon={<Settings className="size-4.5" />}
-            label={t("settings")}
-          />
-          {account && (
-            <ProfilePopover account={account} profile={profile}>
-              <RailItem
-                icon={
-                  <span className="flex size-7 items-center justify-center rounded-full bg-background font-medium text-foreground text-xs uppercase">
-                    {(profile?.displayName ?? account.username).slice(0, 1)}
-                  </span>
-                }
-                label={profile?.displayName ?? `@${account.username}`}
-              >
-                {(content) => (
-                  <ProfilePopoverTrigger asChild>
-                    <button
-                      type="button"
-                      className={cn(
-                        RAIL_ITEM_CLASS,
-                        "aria-expanded:bg-sidebar-accent",
-                      )}
-                      aria-label={t("profile")}
-                    >
-                      {content}
-                    </button>
-                  </ProfilePopoverTrigger>
-                )}
-              </RailItem>
-            </ProfilePopover>
-          )}
-        </nav>
-
-        <div
-          inert={collapsed}
-          className={cn(
-            "flex min-w-0 flex-1 flex-col transition-opacity duration-200",
-            collapsed && "opacity-0",
-          )}
-        >
-          <SidebarPanelContent awaitingApproval={awaitingApproval} />
-        </div>
-      </div>
-    </TooltipProvider>
+    <div className="flex shrink-0 items-center gap-1 border-sidebar-border border-t px-3 py-2">
+      {account && (
+        <ProfileMenu
+          account={account}
+          profile={profile}
+          withOthers={withOthers}
+          guestRequests={guestRequests}
+        />
+      )}
+      {link("apps", <Blocks className="size-4.5" />, t("connectedApps"))}
+      {hasTerminal &&
+        link("terminal", <Terminal className="size-4.5" />, t("terminal"))}
+      {hasDesktop &&
+        link("computer", <Monitor className="size-4.5" />, t("computer"))}
+    </div>
   );
 }
 
-/** Every chat in one list, most recently active first, under dividers by age. */
+/** An icon button of the sidebar, with the muted fill while it's on. */
+function iconButtonClass(size: string, on = false) {
+  return cn(
+    "relative flex shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground",
+    on && "bg-sidebar-accent text-foreground",
+    size,
+  );
+}
+
+/** A control's label, as a tooltip. */
+function Tip({
+  label,
+  side,
+  children,
+}: {
+  label: ReactNode;
+  side: "top" | "bottom";
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent
+        side={side}
+        sideOffset={6}
+        showArrow={false}
+        className={cn(SIDEBAR_TOOLTIP_CLASS, "flex items-center gap-2")}
+      >
+        {label}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+/**
+ * An icon button in the sidebar's header. `pressed` makes it a toggle that
+ * has the muted fill while on, and `dot` marks that something waits behind it.
+ */
+function SidebarButton({
+  label,
+  ariaLabel,
+  onClick,
+  pressed,
+  dot,
+  className,
+  children,
+}: {
+  /** The tooltip. */
+  label: ReactNode;
+  ariaLabel: string;
+  onClick: () => void;
+  pressed?: boolean;
+  dot?: boolean;
+  className: string;
+  children: ReactNode;
+}) {
+  return (
+    <Tip label={label} side="bottom">
+      <button
+        type="button"
+        className={iconButtonClass(className, pressed)}
+        aria-label={ariaLabel}
+        aria-pressed={pressed}
+        onClick={onClick}
+      >
+        {children}
+        {dot && (
+          <span
+            data-testid="dot"
+            className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
+          />
+        )}
+      </button>
+    </Tip>
+  );
+}
+
+/**
+ * Your chats, most recently active first, under dividers by age, below your
+ * projects, which keep to a section of their own. Beside the title are
+ * Search, which opens a field over the list; Notifications, which lists only
+ * the chats that need you (an approval waiting first, then an unread
+ * response); and New chat.
+ */
 export function ChatsPanel({
   awaitingApproval,
   onNavigate,
@@ -372,14 +375,23 @@ export function ChatsPanel({
   onNavigate?: () => void;
 }) {
   const { t } = useI18n();
+  const navigate = useNavigate();
+  const { panel } = useSearch({ strict: false });
+  const needsYou = panel === "notifications";
+  const [searching, setSearching] = useState(false);
   const [search, setSearch] = useState("");
   const { data: sessions } = useQuery(sessionsQuery());
   const params = useParams({ strict: false }) as { sessionId?: string };
   const activeId = params.sessionId;
   const newChat = useNewChat(onNavigate);
+  const waiting = useAttentionCount(awaitingApproval);
   const current = useMemo(
     () => flatChats(sessions ?? [], search, t("newChat")),
     [sessions, search, t],
+  );
+  const attention = useMemo(
+    () => attentionChats(current, awaitingApproval),
+    [current, awaitingApproval],
   );
   const archived = current.filter((session) => session.archived);
   const { data: codingThreads } = useQuery(codingThreadsQuery(useCodingApi()));
@@ -395,254 +407,198 @@ export function ChatsPanel({
     (session) =>
       !session.projectId && !session.archived && !inactive.includes(session),
   );
+  const closeSearch = () => {
+    setSearching(false);
+    setSearch("");
+  };
+  const flatRow = (session: Session) => (
+    <ChatTree
+      key={session.id}
+      session={session}
+      tree={new Map()}
+      activeId={activeId}
+      awaitingApproval={awaitingApproval}
+      onNavigate={onNavigate}
+    />
+  );
 
   return (
-    <>
-      <div className="px-3 pt-4 pb-2">
-        <div className="relative">
-          <Search className="-translate-y-1/2 absolute top-1/2 left-2.5 size-4 text-muted-foreground" />
-          <Input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t("searchChats")}
-            className="h-8 truncate border-transparent bg-sidebar-accent/60 pl-8 text-sm shadow-none focus-visible:border-sidebar-border focus-visible:bg-sidebar-accent/60 focus-visible:ring-0"
-          />
+    <TooltipProvider delayDuration={0}>
+      <ChatProjects
+        sessions={current}
+        searching={!!search}
+        onNavigate={onNavigate}
+        renderChat={flatRow}
+      />
+
+      <div className="flex shrink-0 items-center justify-between py-1 pr-3 pl-5">
+        <h2 className="font-medium text-muted-foreground text-xs">
+          {t("chats")}
+        </h2>
+        <div className="flex items-center gap-0.5">
+          <SidebarButton
+            label={t("searchChats")}
+            ariaLabel={t("searchChats")}
+            pressed={searching}
+            onClick={() => (searching ? closeSearch() : setSearching(true))}
+            className="size-7"
+          >
+            <Search className="size-4" />
+          </SidebarButton>
+          <SidebarButton
+            label={t("notifications")}
+            ariaLabel={
+              waiting > 0
+                ? `${t("notifications")} (${waiting})`
+                : t("notifications")
+            }
+            pressed={needsYou}
+            dot={waiting > 0}
+            onClick={() =>
+              navigate({
+                to: ".",
+                search: (prev) => ({
+                  ...prev,
+                  panel: needsYou ? undefined : "notifications",
+                }),
+                replace: true,
+              })
+            }
+            className="size-7"
+          >
+            <Bell className="size-4" />
+          </SidebarButton>
+          <SidebarButton
+            label={
+              <>
+                {t("newChat")}
+                <Shortcut keys="⇧O" />
+              </>
+            }
+            ariaLabel={t("newChat")}
+            onClick={newChat}
+            className="size-7"
+          >
+            <SquarePen className="size-4" />
+          </SidebarButton>
         </div>
       </div>
 
-      <div className="flex justify-start px-3 pb-3">
-        <Button
-          variant="ghost"
-          size="lg"
-          className="w-full justify-start rounded-lg px-2 text-foreground hover:bg-sidebar-accent hover:text-foreground has-[>svg]:px-2"
-          onClick={newChat}
-        >
-          <SquarePen className="size-4.5" />
-          {t("newChat")}
-          <Shortcut keys="⇧O" />
-        </Button>
-      </div>
+      {searching && (
+        <div className="shrink-0 px-3 pb-2">
+          <div className="relative">
+            <Search className="-translate-y-1/2 absolute top-1/2 left-2.5 size-4 text-muted-foreground" />
+            <Input
+              autoFocus
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") closeSearch();
+              }}
+              placeholder={t("searchChats")}
+              aria-label={t("searchChats")}
+              className="h-8 truncate border-transparent bg-sidebar-accent/60 px-8 text-sm shadow-none focus-visible:border-sidebar-border focus-visible:bg-sidebar-accent/60 focus-visible:ring-0"
+            />
+            <button
+              type="button"
+              onClick={closeSearch}
+              aria-label={t("closeSearch")}
+              className="-translate-y-1/2 absolute top-1/2 right-1.5 rounded-md p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       <nav
         aria-label={t("chats")}
-        className="flex-1 overflow-y-auto px-3 py-3 scrollbar-thin [mask-image:linear-gradient(to_bottom,transparent,black_12px,black_calc(100%-12px),transparent)]"
+        className="min-h-0 flex-1 overflow-y-auto px-3 py-1 scrollbar-thin [mask-image:linear-gradient(to_bottom,transparent,black_4px,black_calc(100%-12px),transparent)]"
       >
-        <ChatProjects
-          sessions={current}
-          searching={!!search}
-          onNavigate={onNavigate}
-          renderChat={(session) => (
-            <ChatTree
-              key={session.id}
-              session={session}
-              tree={new Map()}
-              activeId={activeId}
-              awaitingApproval={awaitingApproval}
-              onNavigate={onNavigate}
-            />
-          )}
-        />
-        <h2 className="px-2 py-2 font-medium text-muted-foreground text-xs">
-          Conversations
-        </h2>
-        {open.length === 0 ? (
-          (archived.length + archivedCoding.length + inactive.length === 0 ||
-            !search) && (
-            <p className="px-2 py-6 text-center text-muted-foreground text-sm">
-              {t(
-                archived.length + archivedCoding.length + inactive.length > 0
-                  ? "noRecentChats"
-                  : search
-                    ? "noChatsMatch"
-                    : "noChatsYet",
-              )}
-            </p>
-          )
+        {needsYou ? (
+          <>
+            <BotRequests />
+            {attention.length === 0 ? (
+              <p className="px-2 py-6 text-center text-muted-foreground text-sm">
+                {t("noChatsNeedYou")}
+              </p>
+            ) : (
+              <ul className="space-y-px">{attention.map(flatRow)}</ul>
+            )}
+          </>
         ) : (
-          <DatedChats
-            list={open}
-            all={current}
-            activeId={activeId}
-            awaitingApproval={awaitingApproval}
-            onNavigate={onNavigate}
-          />
-        )}
-        {inactive.length > 0 && (
-          <FoldedChats
-            label={t("inactive")}
-            list={inactive}
-            all={current}
-            activeId={activeId}
-            searching={!!search}
-            awaitingApproval={awaitingApproval}
-            onNavigate={onNavigate}
-          />
-        )}
-        {archived.length + archivedCoding.length > 0 && (
-          <FoldedChats
-            label={t("archived")}
-            list={archived}
-            coding={archivedCoding}
-            all={current}
-            activeId={activeId}
-            searching={!!search}
-            awaitingApproval={awaitingApproval}
-            onNavigate={onNavigate}
-          />
+          <>
+            {open.length === 0 ? (
+              (archived.length + archivedCoding.length + inactive.length ===
+                0 ||
+                !search) && (
+                <p className="px-2 py-6 text-center text-muted-foreground text-sm">
+                  {t(
+                    archived.length + archivedCoding.length + inactive.length >
+                      0
+                      ? "noRecentChats"
+                      : search
+                        ? "noChatsMatch"
+                        : "noChatsYet",
+                  )}
+                </p>
+              )
+            ) : (
+              <DatedChats
+                list={open}
+                all={current}
+                activeId={activeId}
+                awaitingApproval={awaitingApproval}
+                onNavigate={onNavigate}
+              />
+            )}
+            {inactive.length > 0 && (
+              <FoldedChats
+                label={t("inactive")}
+                list={inactive}
+                all={current}
+                activeId={activeId}
+                searching={!!search}
+                awaitingApproval={awaitingApproval}
+                onNavigate={onNavigate}
+              />
+            )}
+            {archived.length + archivedCoding.length > 0 && (
+              <FoldedChats
+                label={t("archived")}
+                list={archived}
+                coding={archivedCoding}
+                all={current}
+                activeId={activeId}
+                searching={!!search}
+                awaitingApproval={awaitingApproval}
+                onNavigate={onNavigate}
+              />
+            )}
+          </>
         )}
       </nav>
-    </>
-  );
-}
-
-const RAIL_ITEM_CLASS =
-  "relative flex size-10 shrink-0 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground";
-const RAIL_ACTIVE_CLASS =
-  "data-[status=active]:bg-sidebar-accent data-[status=active]:text-foreground";
-
-/** An icon in the rail, with a dot while something waits there and its label as a tooltip. */
-function RailItem({
-  icon,
-  label,
-  count = 0,
-  children,
-}: {
-  icon: ReactNode;
-  label: string;
-  count?: number;
-  children: (content: ReactNode) => ReactNode;
-}) {
-  const content = (
-    <>
-      {icon}
-      {count > 0 && (
-        <span className="absolute top-2 right-2 size-2 rounded-full bg-primary" />
-      )}
-    </>
-  );
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>{children(content)}</TooltipTrigger>
-      <TooltipContent
-        side="right"
-        sideOffset={12}
-        showArrow={false}
-        className={SIDEBAR_TOOLTIP_CLASS}
-      >
-        {count > 0 ? `${label} (${count})` : label}
-      </TooltipContent>
-    </Tooltip>
+    </TooltipProvider>
   );
 }
 
 /**
- * The deployment's logo, or Pim's own mark, at the
- * top of the rail. It goes nowhere; hovering it shows which Pim this is.
+ * The deployment's logo, or Pim's own mark, at the top of the sidebar. It
+ * goes nowhere; hovering it shows which Pim this is.
  */
 function SidebarLogo() {
   const { data, isPending } = useQuery(extensionsQuery());
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <div className="mb-2 flex size-10 items-center justify-center">
-          {/* Nothing until the logo is known, so Pim's mark doesn't flash before another. */}
-          {isPending ? null : data?.logo ? (
-            <img src={data.logo} alt="" className="size-8 object-contain" />
-          ) : (
-            <PimMark className="h-4 w-8" />
-          )}
-        </div>
-      </TooltipTrigger>
-      <TooltipContent
-        side="right"
-        sideOffset={12}
-        showArrow={false}
-        className={SIDEBAR_TOOLTIP_CLASS}
-      >
-        v{__PIM_VERSION__}
-      </TooltipContent>
-    </Tooltip>
-  );
-}
-
-/** A rail icon that shows its panel in the sidebar, or collapses the sidebar when it's already showing. */
-function RailPanel({
-  panel,
-  current,
-  collapsed,
-  onToggleCollapse,
-  ...props
-}: {
-  /** Which panel; none for your chats. */
-  panel?: SidebarPanel;
-  current?: SidebarPanel;
-  collapsed: boolean;
-  onToggleCollapse?: () => void;
-  icon: ReactNode;
-  label: string;
-  count?: number;
-}) {
-  const selected = panel === current;
-  return (
-    <RailItem {...props}>
-      {(content) => (
-        <Link
-          to="."
-          search={(prev) => ({ ...prev, panel })}
-          onClick={(event) => {
-            if (!selected || !onToggleCollapse) return;
-            event.preventDefault();
-            onToggleCollapse();
-          }}
-          className={cn(
-            RAIL_ITEM_CLASS,
-            selected && !collapsed && "bg-sidebar-accent text-foreground",
-          )}
-          aria-label={props.label}
-          aria-current={selected && !collapsed ? "true" : undefined}
-        >
-          {content}
-        </Link>
-      )}
-    </RailItem>
-  );
-}
-
-/** A rail icon that opens a dialog over the current page. */
-function RailDialogLink({
-  dialog,
-  ...props
-}: {
-  dialog:
-    | "settings"
-    | "sharing"
-    | "discover"
-    | "apps"
-    | "computer"
-    | "terminal"
-    | "agents";
-  icon: ReactNode;
-  label: string;
-  count?: number;
-}) {
-  return (
-    <RailItem {...props}>
-      {(content) => (
-        <Link
-          to="."
-          search={(prev) => ({
-            ...prev,
-            dialog,
-            tab: undefined,
-            agent: undefined,
-          })}
-          className={cn(RAIL_ITEM_CLASS, RAIL_ACTIVE_CLASS)}
-          aria-label={props.label}
-        >
-          {content}
-        </Link>
-      )}
-    </RailItem>
+    <Tip label={`v${__PIM_VERSION__}`} side="bottom">
+      <div className="flex h-8 items-center">
+        {/* Nothing until the logo is known, so Pim's mark doesn't flash before another. */}
+        {isPending ? null : data?.logo ? (
+          <img src={data.logo} alt="" className="size-8 object-contain" />
+        ) : (
+          <PimMark className="h-4 w-8" />
+        )}
+      </div>
+    </Tip>
   );
 }
 
@@ -1298,7 +1254,7 @@ function SessionRow({
               ))}
               {projects?.length === 0 && (
                 <DropdownMenuItem disabled>
-                  Create a project above Conversations first
+                  Create a project above Chats first
                 </DropdownMenuItem>
               )}
             </DropdownMenuSubContent>

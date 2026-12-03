@@ -19,14 +19,11 @@ import {
   MessagesSquare,
   Monitor,
   MoreHorizontal,
-  ScrollText,
   Settings,
   SquarePen,
   Terminal,
   Users,
-  Zap,
 } from "~/components/icons";
-import { InstalledAppLinks } from "~/components/installed-app-links";
 import {
   ProfilePopover,
   ProfilePopoverTrigger,
@@ -35,16 +32,12 @@ import { Button } from "~/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import { cn } from "~/lib/utils";
 
-/** The panels that live under More rather than in the bar. */
-const MORE_PANELS: readonly (SidebarPanel | undefined)[] = ["skills"];
-
 /**
  * The navigation on narrow screens, in place of the sidebar: a bar of icons
- * along the bottom of every page, as the rail is beside every page. Chats and notifications fill the screen with
+ * along the bottom of every page, as the sidebar is beside every page. Chats and notifications fill the screen with
  * their list (`list`), New chat opens over the page with the open chat's agent
  * (your majordomo anywhere else), and More opens
- * a sheet with the rest: skills, triggers, the dialogs (Agents among
- * them) and your profile.
+ * a sheet with the rest: the dialogs (Agents among them) and your profile.
  */
 export function MobileNav({
   list,
@@ -64,7 +57,7 @@ export function MobileNav({
   const [moreOpen, setMoreOpen] = useState(false);
   const navigation = useNavigationState();
   const newChat = useNewChat(onHideList);
-  const { awaitingApproval, guestRequests, unreadNotifications } = navigation;
+  const { awaitingApproval, guestRequests, attention } = navigation;
   const showing = (shown?: SidebarPanel) => list && panel === shown;
 
   return (
@@ -79,13 +72,13 @@ export function MobileNav({
         active={showing("notifications")}
         icon={<Bell className="size-5" />}
         label={t("notifications")}
-        count={unreadNotifications}
+        count={attention}
       />
       <NavItem
         to="."
         search={(prev) => ({ ...prev, panel: undefined })}
         onClick={onShowList}
-        // An open chat counts as being in your chats, as the rail shows it.
+        // An open chat counts as being in your chats.
         active={showing(undefined) || (!list && pathname.startsWith("/chat/"))}
         icon={<MessagesSquare className="size-5" />}
         label={t("chats")}
@@ -108,10 +101,7 @@ export function MobileNav({
         }
         aria-expanded={moreOpen}
       >
-        <NavIcon
-          active={moreOpen || (list && MORE_PANELS.includes(panel))}
-          count={guestRequests}
-        >
+        <NavIcon active={moreOpen} count={guestRequests}>
           <MoreHorizontal className="size-5" />
         </NavIcon>
       </button>
@@ -119,7 +109,6 @@ export function MobileNav({
         {...navigation}
         open={moreOpen}
         onOpenChange={setMoreOpen}
-        onShowList={onShowList}
         onHideList={onHideList}
       />
     </nav>
@@ -186,41 +175,24 @@ const ROW_CLASS =
 const ROW_ICON_CLASS =
   "size-8 shrink-0 rounded-[10px] bg-muted p-2 text-muted-foreground";
 
-/** What doesn't fit in the bar: your profile, the other lists, and the dialogs. */
+/** What doesn't fit in the bar: your profile and the dialogs. */
 function MoreSheet({
   account,
   profile,
   hasDesktop,
   hasTerminal,
   withOthers,
-  triggers,
   guestRequests,
   open,
   onOpenChange,
-  onShowList,
   onHideList,
 }: ReturnType<typeof useNavigationState> & {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onShowList: () => void;
   onHideList: () => void;
 }) {
   const { t } = useI18n();
   const close = () => onOpenChange(false);
-  const panelRow = (panel: SidebarPanel, icon: ReactNode, label: string) => (
-    <Link
-      to="."
-      search={(prev) => ({ ...prev, panel })}
-      onClick={() => {
-        close();
-        onShowList();
-      }}
-      className={ROW_CLASS}
-    >
-      {icon}
-      {label}
-    </Link>
-  );
   const dialogRow = (
     dialog:
       | "settings"
@@ -263,9 +235,6 @@ function MoreSheet({
         className="gap-0 rounded-t-2xl border-0 p-2 pb-4 data-[state=closed]:duration-150 data-[state=open]:duration-200 md:hidden"
       >
         <SheetTitle className="sr-only">{t("more")}</SheetTitle>
-        <div className="max-h-[30vh] overflow-y-auto">
-          <InstalledAppLinks showTitles onOpen={close} />
-        </div>
         {account && (
           <ProfilePopover
             account={account}
@@ -296,24 +265,6 @@ function MoreSheet({
           "agents",
           <Contact className={ROW_ICON_CLASS} />,
           t("agents"),
-        )}
-        {panelRow(
-          "skills",
-          <ScrollText className={ROW_ICON_CLASS} />,
-          t("skills"),
-        )}
-        {triggers && (
-          <Link
-            to="/triggers"
-            onClick={() => {
-              close();
-              onHideList();
-            }}
-            className={ROW_CLASS}
-          >
-            <Zap className={ROW_ICON_CLASS} />
-            {t("triggers")}
-          </Link>
         )}
         <div className="mx-3 my-1 h-px bg-border" />
         {hasDesktop &&

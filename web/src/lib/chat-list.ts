@@ -14,6 +14,27 @@ export function flatChats(
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }
 
+/**
+ * The chats that need the person: those with an action waiting for their
+ * approval first, then those with an unread response, each group most
+ * recently active first. Archived chats never do.
+ */
+export function attentionChats(
+  sessions: readonly Session[],
+  awaitingApproval: ReadonlySet<string>,
+) {
+  const rank = (session: Session) => (awaitingApproval.has(session.id) ? 0 : 1);
+  return sessions
+    .filter(
+      (session) =>
+        !session.archived &&
+        (awaitingApproval.has(session.id) || session.unread),
+    )
+    .sort(
+      (a, b) => rank(a) - rank(b) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0),
+    );
+}
+
 const INACTIVE_AFTER_MS = 72 * 60 * 60 * 1000;
 
 /**

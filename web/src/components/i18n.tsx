@@ -157,6 +157,7 @@ const translations = {
     nothingPublished: "Nothing published yet.",
     messageTheirPim: "Message {username}'s space",
     yourPage: "Your page",
+    editProfile: "Edit profile",
     profile: "Profile",
     profileDescription:
       "How others on this Pim see you: on your page, and next to the agents you publish.",
@@ -454,6 +455,8 @@ const translations = {
     noChatsMatch: "No chats match your search.",
     noChatsYet: "No chats yet.",
     noRecentChats: "No recent chats.",
+    noChatsNeedYou: "No chats are waiting for you.",
+    closeSearch: "Close search",
     today: "Today",
     yesterday: "Yesterday",
     lastWeek: "Last week",
@@ -2355,6 +2358,7 @@ const translations = {
     nothingPublished: "Nada publicado todavía.",
     messageTheirPim: "Escribir al espacio de {username}",
     yourPage: "Tu página",
+    editProfile: "Editar perfil",
     profile: "Perfil",
     profileDescription:
       "Cómo te ven otros en este Pim: en tu página y junto a los agentes que publicas.",
@@ -2656,6 +2660,8 @@ const translations = {
     noChatsMatch: "Ningún chat coincide con la búsqueda.",
     noChatsYet: "Aún no hay chats.",
     noRecentChats: "No hay chats recientes.",
+    noChatsNeedYou: "Ningún chat espera tu respuesta.",
+    closeSearch: "Cerrar la búsqueda",
     today: "Hoy",
     yesterday: "Ayer",
     lastWeek: "La semana pasada",

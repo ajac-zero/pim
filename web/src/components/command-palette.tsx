@@ -18,7 +18,6 @@ import {
   Check,
   Compass,
   Contact,
-  Lightbulb,
   MessagesSquare,
   Monitor,
   Moon,
@@ -47,10 +46,7 @@ const PANELS: {
   panel: SidebarPanel;
   label: TranslationKey;
   icon: ReactNode;
-}[] = [
-  { panel: "notifications", label: "notifications", icon: <Bell /> },
-  { panel: "skills", label: "skills", icon: <Lightbulb /> },
-];
+}[] = [{ panel: "notifications", label: "notifications", icon: <Bell /> }];
 
 const ITEM =
   "flex h-10 cursor-default items-center gap-3 rounded-xl px-3 text-[15px] outline-none select-none data-[selected=true]:bg-muted [&_svg]:size-4 [&_svg]:shrink-0 [&_svg]:text-muted-foreground";

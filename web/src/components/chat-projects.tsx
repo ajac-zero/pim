@@ -8,6 +8,7 @@ import {
   Folder,
   MoreHorizontal,
   Pencil,
+  Plus,
   SquarePen,
   Trash2,
 } from "~/components/icons";
@@ -48,67 +49,78 @@ export function ChatProjects({
     onError: (error) => toast.error(error.message),
   });
   return (
-    <section aria-label="Projects" className="mb-4">
-      <div className="flex items-center justify-between px-2">
+    <section
+      aria-label="Projects"
+      className="flex max-h-[40%] shrink-0 flex-col border-sidebar-border border-b pb-2"
+    >
+      <div className="flex shrink-0 items-center justify-between px-5 py-1">
         <h2 className="font-medium text-muted-foreground text-xs">Projects</h2>
         <Button
           variant="ghost"
-          size="sm"
+          size="icon"
+          className="size-7 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+          title="New project"
+          aria-label="New project"
+          aria-pressed={creating}
           onClick={() => setCreating(!creating)}
         >
-          New project
+          <Plus className="size-4" />
         </Button>
       </div>
-      {creating && (
-        <form
-          className="flex gap-1 py-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            create.mutate();
-          }}
-        >
-          <Input
-            aria-label="Project name"
-            placeholder="My project"
-            maxLength={100}
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            autoFocus
-            onKeyDown={(event) => {
-              if (event.key === "Escape") setCreating(false);
+      {/* Projects scroll on their own, so scrolling Chats never moves them. */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 scrollbar-thin">
+        {creating && (
+          <form
+            className="flex gap-1 py-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              create.mutate();
             }}
-          />
-          <Button
-            type="submit"
-            size="sm"
-            disabled={!name.trim() || create.isPending}
           >
-            Create
+            <Input
+              aria-label="Project name"
+              placeholder="My project"
+              maxLength={100}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              autoFocus
+              onKeyDown={(event) => {
+                if (event.key === "Escape") setCreating(false);
+              }}
+            />
+            <Button
+              type="submit"
+              size="sm"
+              disabled={!name.trim() || create.isPending}
+            >
+              Create
+            </Button>
+          </form>
+        )}
+        {isError && (
+          <Button variant="ghost" onClick={() => refetch()}>
+            Couldn't load projects. Retry
           </Button>
-        </form>
-      )}
-      {isError && (
-        <Button variant="ghost" onClick={() => refetch()}>
-          Couldn't load projects. Retry
-        </Button>
-      )}
-      {projects?.length === 0 && !creating && (
-        <p className="px-2 py-2 text-muted-foreground text-xs">
-          Keep related chats together in a project.
-        </p>
-      )}
-      {projects?.map((project) => (
-        <ProjectGroup
-          key={project.id}
-          project={project}
-          sessions={sessions.filter(
-            (session) => session.projectId === project.id && !session.archived,
-          )}
-          searching={searching}
-          renderChat={renderChat}
-          onNavigate={onNavigate}
-        />
-      ))}
+        )}
+        {projects?.length === 0 && !creating && (
+          <p className="px-2 py-2 text-muted-foreground text-xs">
+            Keep related chats together in a project.
+          </p>
+        )}
+        {projects?.map((project) => (
+          <ProjectGroup
+            key={project.id}
+            project={project}
+            sessions={sessions.filter(
+              (session) =>
+                session.projectId === project.id && !session.archived,
+            )}
+            searching={searching}
+            renderChat={renderChat}
+            onNavigate={onNavigate}
+          />
+        ))}
+      </div>
     </section>
   );
 }
@@ -239,7 +251,7 @@ function ProjectGroup({
       {deleting && (
         <div className="rounded-lg border p-2 text-sm" role="alert">
           <p>
-            Delete “{project.name}”? Chats will return to Conversations.
+            Delete “{project.name}”? Chats will return to the Chats list.
             Archived chats stay archived. No chats or history will be deleted.
           </p>
           <div className="mt-2 flex gap-2">

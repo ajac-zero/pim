@@ -25,8 +25,10 @@ export const USAGE = `pim: reach your web chats from this terminal.
 Usage:
   pim send <message>                  Say something in the linked chat (--level info|success|warn|error).
   pim attach <path> [caption]         Attach a file from /workspace to the linked chat.
-  pim ask [@agent] <prompt>           Ask the chat, or an agent, about this terminal: it sends the prompt with
+  pim ask [@agent] <prompt>           Ask the chat's agent, or another agent in a new chat, about this terminal: it sends the prompt with
                                       the directory, the last exit status (--exit-code N) and the last ${SCROLLBACK_LINES} lines of the tmux pane.
+  pim done                            Mark the linked chat Done, when there is nothing for the person in it: it marks
+                                      nothing unread and sends no notification.
   pim open <target>                   Show something in the web app: a /workspace file, a URL such as
                                       http://127.0.0.1:3000, tmux:<session>[:<pane>] or desktop[:<workspace>].
   pim approve <title> [--detail text] Wait for you to approve or deny in the web app; exits 0 when approved, 1 when
@@ -159,6 +161,11 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
 					if (captured.code === 0 && captured.stdout.trim()) scrollback = captured.stdout.replace(/\s+$/, "");
 				}
 				await asked({ action: "ask", ...link, ...(target ? { targetAgent: target } : {}), prompt, cwd: io.cwd, ...(exit !== undefined ? { exitCode: Number(exit) } : {}), ...(scrollback ? { scrollback } : {}) });
+				return 0;
+			}
+			case "done": {
+				if (!chatId) throw new Usage("pim done: this terminal is not linked to a chat; run it where PIM_CHAT_ID is set, or name one with --chat");
+				await asked({ action: "done", chatId });
 				return 0;
 			}
 			case "open": {

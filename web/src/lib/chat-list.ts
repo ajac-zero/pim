@@ -17,7 +17,7 @@ export function flatChats(
 /**
  * The chats that need the person: those with an action waiting for their
  * approval first, then those with an unread response, each group most
- * recently active first. Archived chats never do.
+ * recently active first. Done chats never do.
  */
 export function attentionChats(
   sessions: readonly Session[],
@@ -27,8 +27,7 @@ export function attentionChats(
   return sessions
     .filter(
       (session) =>
-        !session.archived &&
-        (awaitingApproval.has(session.id) || session.unread),
+        !session.done && (awaitingApproval.has(session.id) || session.unread),
     )
     .sort(
       (a, b) => rank(a) - rank(b) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0),
@@ -39,13 +38,13 @@ const INACTIVE_AFTER_MS = 72 * 60 * 60 * 1000;
 
 /**
  * A chat that has gone 72 hours without activity, with nothing unread or
- * running: folded away before it is archived. Sending it a message brings it
+ * running: folded away before it is two weeks old and Done. Sending it a message brings it
  * back.
  */
 export function isInactive(session: Session, now = Date.now()) {
   return (
     !session.projectId &&
-    !session.archived &&
+    !session.done &&
     !session.busy &&
     !session.unread &&
     session.updatedAt !== null &&
@@ -58,7 +57,7 @@ export type ChatAge = "today" | "yesterday" | "lastWeek" | "last14Days";
 /**
  * Which divider a chat sits under, by calendar days in the browser's time
  * zone: today, yesterday, the week before that, then the rest of the 14 days
- * before it is archived. A chat never used counts as today.
+ * before it is Done. A chat never used counts as today.
  */
 export function chatAge(updatedAt: number | null, now = Date.now()): ChatAge {
   const day = (daysAgo: number) => {
@@ -92,21 +91,21 @@ export function groupByAge(sessions: readonly Session[], now = Date.now()) {
  * Chats your agents started for tasks under the chat they were started from,
  * however deep the chain goes: the chats with none above them in the list, in
  * its order, and for each chat the ones directly under it, oldest first. A
- * chat whose starting chat isn't in the list, such as one archived, folded
+ * chat whose starting chat isn't in the list, such as one that is Done, folded
  * away or left out by a search, goes under the nearest chat above it that is;
  * with none, such as when the starting chat was deleted, it stands on its own.
  *
  * A chat that carries on a longer one takes its place: chats the longer one
  * started go under the chat that carries it on, even though the longer one,
- * archived, is listed apart; one the person went on in again is not replaced. `all` is every chat, for finding that chat when
+ * Done, is listed apart; one the person went on in again is not replaced. `all` is every chat, for finding that chat when
  * `list` is only some of them.
  */
 export function nestChats(list: readonly Session[], all = list) {
   const byId = new Map(all.map((session) => [session.id, session]));
   const next = new Map<string, Session>();
   for (const session of all) {
-    // A chat the person went on in again, which is no longer archived, is not taken the place of.
-    if (session.continuedFrom && byId.get(session.continuedFrom)?.archived)
+    // A chat the person went on in again, which is no longer Done, is not taken the place of.
+    if (session.continuedFrom && byId.get(session.continuedFrom)?.done)
       next.set(session.continuedFrom, session);
   }
   const latest = (session: Session) => {
@@ -120,7 +119,7 @@ export function nestChats(list: readonly Session[], all = list) {
     return last;
   };
   const listed = new Set(list);
-  // A chat whose own parent is listed elsewhere, such as an archived or folded one, stands under the nearest one above it that is listed.
+  // A chat whose own parent is listed elsewhere, such as a Done or folded one, stands under the nearest one above it that is listed.
   const parentFor = (session: Session) => {
     const seen = new Set([session]);
     const above = (chat: Session) => {

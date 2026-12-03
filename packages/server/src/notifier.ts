@@ -112,7 +112,9 @@ export function lastSaid(entries: readonly Entry[]): { message: string; asked: b
 /** One pass: announce what is new, then send what is due. How many notifications and device alerts it made or sent. */
 export async function notifyPass(app: App, pool: Pool, options: NotifierOptions): Promise<number> {
 	const now = (options.now ?? (() => new Date()))();
-	return (await announceApprovals(app, pool, now)) + (await announceLostSignIns(app, pool, now)) + (await announceSchedules(app, pool, now)) + (await announceReplies(app, pool, now)) + (await deliver(app, pool, options, now));
+	const made = (await announceApprovals(app, pool, now)) + (await announceLostSignIns(app, pool, now)) + (await announceSchedules(app, pool, now)) + (await announceReplies(app, pool, now)) + (await deliver(app, pool, options, now));
+	await readDoneChats(app, pool, now);
+	return made;
 }
 
 /** The bell entry and, as a row of the same id, the device alert; once however often the event is seen. */
@@ -197,7 +199,7 @@ async function announceSchedules(app: App, pool: Pool, now: Date): Promise<numbe
 async function announceReplies(app: App, pool: Pool, now: Date): Promise<number> {
 	const rows = await acrossOwners(
 		pool,
-		`SELECT c.owner_id, c.public_chat_id, c.title, c.response_at, a.name AS agent_name
+		`SELECT c.owner_id, c.public_chat_id, c.title, c.response_at, c.archived_at IS NOT NULL AS done, a.name AS agent_name
 		   FROM pim_app.conversations c LEFT JOIN pim_app.agents a ON a.owner_id = c.owner_id AND a.id = c.agent_id
 		  WHERE c.response_at > $1 AND (c.notified_response_at IS NULL OR c.notified_response_at < c.response_at) AND c.deleted_at IS NULL AND c.kind NOT IN ('task', 'review')
 		  ORDER BY c.response_at LIMIT 100`,
@@ -207,6 +209,11 @@ async function announceReplies(app: App, pool: Pool, now: Date): Promise<number>
 	for (const row of rows) {
 		const owner = row.owner_id as string;
 		const at = row.response_at as Date;
+		// A chat that is Done, such as a background run that found nothing and marked itself so, announces nothing; it is passed over for good, so reopening it does not announce its old reply.
+		if (row.done) {
+			await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET notified_response_at = $2 WHERE public_chat_id = $1", [row.public_chat_id, at]));
+			continue;
+		}
 		const said = await app.db.owner(owner, async (tx) => {
 			const { rows: entries } = await tx.query("SELECT record FROM pim_runtime.entries WHERE owner_id = $1 AND conversation_id = (SELECT conversation_id FROM pim_runtime.conversation_partitions WHERE owner_id = $1 AND public_chat_id = $2) ORDER BY id DESC LIMIT 80", [owner, row.public_chat_id]);
 			return lastSaid(entries.map((e) => JSON.parse(e.record)));
@@ -233,6 +240,20 @@ async function announceReplies(app: App, pool: Pool, now: Date): Promise<number>
 		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET notified_response_at = $2 WHERE public_chat_id = $1", [chat, at]));
 	}
 	return made;
+}
+
+/**
+ * A chat that is Done has nothing on the bell: a mention or a scheduled run announced before it was marked Done (a scheduled run is announced as it fires, before its agent has decided) is read.
+ * A chat that was carried on by compaction is Done too, and keeps what it announced.
+ */
+async function readDoneChats(app: App, pool: Pool, now: Date): Promise<void> {
+	const rows = await acrossOwners(
+		pool,
+		`SELECT DISTINCT n.owner_id, n.public_chat_id FROM pim_app.notifications n JOIN pim_app.conversations c ON c.owner_id = n.owner_id AND c.public_chat_id = n.public_chat_id
+		  WHERE n.read_at IS NULL AND n.kind IN ('mention', 'scheduled') AND n.created_at > $1 AND c.archived_at IS NOT NULL AND c.continued_to IS NULL LIMIT 100`,
+		[new Date(now.getTime() - LOOKBACK_MS)],
+	);
+	for (const row of rows) await app.db.owner(row.owner_id, (tx) => tx.query("UPDATE pim_app.notifications SET read_at = $2 WHERE public_chat_id = $1 AND kind IN ('mention', 'scheduled') AND read_at IS NULL", [row.public_chat_id, now]));
 }
 
 /** Sends the device alerts that are due, each claimed first so two passes never send one twice; one that cannot be sent now is tried again later. */

@@ -148,8 +148,8 @@ real("the default agent host", () => {
 		expect(efforts).toEqual(["low"]);
 		const shown = await transcript();
 		expect(shown).toContain("<agent>");
-		// Every agent is told that its reply is what the person reads, that text between tool calls is a progress note, and what to answer when there is nothing to say.
-		expect(shown).toMatch(/<agent>[\s\S]*They read your reply[\s\S]*progress note/);
+		// Every agent is told that its reply is what the person reads, that text between tool calls is a progress note, and what to do when something else wakes it and there is nothing for the person: mark the chat Done.
+		expect(shown).toMatch(/<agent>[\s\S]*They read your reply[\s\S]*progress note[\s\S]*`mark_done`[\s\S]*`pim done`/);
 		expect(shown).not.toContain("send_to_user");
 		expect(shown).toContain("anibal");
 		expect(shown).not.toContain("<active_goals>");
@@ -835,9 +835,9 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		const taskChat = (await d.stack.admin.query("SELECT task_chat FROM pim_app.tasks WHERE started_by = $1 ORDER BY position", [chat])).rows[0].task_chat as string;
 		expect(await said(taskChat)).toContain("[From Pim]\\nFind A");
 		// The agent that hands work out is offered the tools to; the agent handed a task is not offered triggers, delegation or agent management, but keeps the rest.
-		expect(offered.requester).toEqual(expect.arrayContaining(["trigger", "delegate", "create_agent", "update_agent", "read_chat"]));
+		expect(offered.requester).toEqual(expect.arrayContaining(["trigger", "delegate", "mark_task_chats_done", "mark_done", "create_agent", "update_agent", "read_chat"]));
 		expect(offered.worker).toEqual(expect.arrayContaining(["read_chat", "note", "fetch_url"]));
-		for (const hidden of ["trigger", "trigger_computer_grant", "delegate", "archive_task_chats", "create_agent", "update_agent"]) expect(offered.worker).not.toContain(hidden);
+		for (const hidden of ["trigger", "trigger_computer_grant", "delegate", "mark_task_chats_done", "create_agent", "update_agent"]) expect(offered.worker).not.toContain(hidden);
 	}, 180_000);
 
 	it("waits for the answers of the tasks it hands out when asked to, and gets them as the call's result instead of an update", async () => {

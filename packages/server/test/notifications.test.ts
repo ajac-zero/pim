@@ -244,6 +244,46 @@ describe("replies and mentions", () => {
 	});
 });
 
+describe("a chat that is Done", () => {
+	it("announces nothing for the reply its turn ends with, nor later, and a chat that is not Done is announced as ever", async () => {
+		const owner = (await gate.identity.register({ username: "dee" })).ownerId;
+		const token = await gate.identity.createSession(owner);
+		const principal = (await gate.identity.authenticate(token))! as never;
+		const chat = await gate.conversations.create(principal, { title: "Job scout" });
+		people.dee = { ownerId: owner, token, chat };
+		const announced = async () => ({
+			queued: Number((await stack.admin.query("SELECT count(*) AS n FROM pim_app.push_queue WHERE owner_id = $1", [owner])).rows[0].n),
+			bell: (await call(token, "GET", "/api/notifications?unread=true")).body.notifications.length as number,
+		});
+		const pass = async (ahead = 0) => notifyPass(maint, maintPool, { ...options, now: () => new Date(Date.now() + ahead) });
+
+		// The agent marked its chat Done during the turn; the turn ended with a reply, even one that mentions the person.
+		await gate.conversations.markDone(principal, chat);
+		await agentSays("dee", "@dee Nothing new today.");
+		expect(await pass()).toBe(0);
+		expect(await pass(REPLY_DELAY_MS + 1000)).toBe(0);
+		expect(await announced()).toEqual({ queued: 0, bell: 0 });
+		// The reply is not held back for later: reopening the chat announces nothing of it either.
+		await gate.conversations.reopen(owner, chat);
+		expect(await pass(REPLY_DELAY_MS + 1000)).toBe(0);
+		expect(await announced()).toEqual({ queued: 0, bell: 0 });
+
+		// A run that does not mark itself Done notifies as always.
+		await agentSays("dee", "Found a job for you.");
+		expect(await pass()).toBe(1);
+		expect(await announced()).toEqual({ queued: 1, bell: 0 });
+
+		// What the bell announced before the chat was marked Done is read once it is: a scheduled run is announced as it fires, before its agent has decided.
+		await agentSays("dee", "@dee Here is a decision to make.");
+		await gate.db.owner(owner, (tx) => tx.query("INSERT INTO pim_app.notifications (id, owner_id, kind, public_chat_id, title, body) VALUES ('scheduled-x', $1, 'scheduled', $2, 'Scout', '')", [owner, chat]));
+		await pass();
+		expect((await announced()).bell).toBe(2);
+		await gate.conversations.markDone(principal, chat);
+		await pass();
+		expect((await announced()).bell).toBe(0);
+	});
+});
+
 describe("reading a chat", () => {
 	it("reads it only as far as the reply the person saw, so a slow acknowledgement never hides a newer reply", async () => {
 		const ada = people.ada!;

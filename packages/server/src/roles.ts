@@ -133,7 +133,7 @@ export async function startGate(config: ProcessConfig, env: Env, host: Host, nat
 	nameChatsFromFirstMessage(app, env);
 	// What the triggers runtime on a person's computer says over its connection is answered here, in the process that holds the socket.
 	app.relay.computerTriggers = new ComputerTriggers(app);
-	// And what a terminal on it asks of the person's chats (`pim send`, `pim ask`, `pim approve`, the shell hook's events).
+	// And what a terminal on it asks of the person's chats (`pim send`, `pim ask`, `pim done`, `pim approve`, the shell hook's events).
 	servePimOsHooks(app);
 	const secure = config.publicUrl.startsWith("https:");
 	const forge = assembleForge(db.pool as never, objects, env, crypto, { scoped: true, onApprovalFiled: surfaceForgeApprovals(app) });
@@ -401,7 +401,7 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 			await sweepErasures(sweeper, maint, objects, 5, grants ? (owner) => grants.revokeAll(owner) : undefined).catch((e) => console.error("erasure sweep", e));
 			await trimForgeOutbox(maint).catch((e) => console.error("outbox trim", e));
 		}
-		await deliverForgeWakes({ forge: parts.forge, forgeDb: maint as never, runtime, inbox, publicUrl: env.PIM_PUBLIC_URL, onUnroutable: (id, why) => console.warn("wake dropped", id, why) });
+		await deliverForgeWakes({ forge: parts.forge, forgeDb: maint as never, runtime, inbox, reopen: (owner, chat) => sweeper.conversations.reopen(owner, chat), publicUrl: env.PIM_PUBLIC_URL, onUnroutable: (id, why) => console.warn("wake dropped", id, why) });
 		await deliverCosts({ forge: parts.forge, forgeDb: maint as never, usage, onUnroutable: (id, why) => console.warn("cost dropped", id, why) });
 		await notifyPass(sweeper, maint, notifier).catch((e) => console.error("notifications", e));
 	};

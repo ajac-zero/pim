@@ -53,10 +53,10 @@ type Shared = {
   onNavigate?: () => void;
 };
 
-/** The active chats directly in a folder; archived ones stay out of sight. */
+/** The active chats directly in a folder; Done ones stay out of sight. */
 const chatsIn = (node: FolderNode, sessions: Session[]) =>
   sessions.filter(
-    (session) => session.projectId === node.folder.id && !session.archived,
+    (session) => session.projectId === node.folder.id && !session.done,
   );
 
 export function ChatProjects({
@@ -417,7 +417,7 @@ function FolderGroup({
             {parent
               ? `Its chats and folders move up to “${parent.folder.name}”.`
               : "Its chats return to the Chats list and its folders move to the top level."}{" "}
-            Archived chats stay archived. No chats or history will be deleted.
+            Done chats stay Done. No chats or history will be deleted.
           </p>
           <div className="mt-2 flex gap-2">
             <Button

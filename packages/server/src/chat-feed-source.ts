@@ -1,5 +1,5 @@
 /**
- * The application's side of what Live projects of a chat: what the runtime doesn't know (its title, whether it is unread or archived, its agent and
+ * The application's side of what Live projects of a chat: what the runtime doesn't know (its title, whether it is unread or Done, its agent and
  * model), as `chat.meta`. Migration 0711 announces each change in a feed numbered per owner and gives Live functions to read it, so, as with Forge's
  * feed, an owner's rows are one stream, a pseudo-partition with a stable id, and the projector's watermark, cursors and rebuild work as for the runtime's.
  */

@@ -8,7 +8,7 @@ The Cloudflare version of Pim let a deployment add *extensions* in code (a `pim.
 
 | Layer | What it is | Where |
 | --- | --- | --- |
-| Core | How every space works: replying in plain text (the person reads the final answer), approvals, honesty, time. No space's instructions change it | The core preamble in [`packages/server/src/agent-prompts.ts`](../packages/server/src/agent-prompts.ts) |
+| Core | How every space works: replying in plain text (the person reads the final answer; `mark_done` when a background run has nothing to say), approvals, honesty, time. No space's instructions change it | The core preamble in [`packages/server/src/agent-prompts.ts`](../packages/server/src/agent-prompts.ts) |
 | Abilities | Tools, prompt sections and background work every space has: schedules and triggers, memory, apps, tasks, the web, the computer, coding, connectors; and actions that ask first | `packages/server/src/*-tools.ts`, registered by [`agent-host.ts`](../packages/server/src/agent-host.ts) |
 | Agents | What a person talks with: a name and their own instructions and connectors on top of how Pim's assistant works. Stored data, made in the app or by the agent | Your agents |
 

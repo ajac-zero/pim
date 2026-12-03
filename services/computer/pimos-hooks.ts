@@ -36,6 +36,7 @@ export type PimOsHook =
 	| { action: "send"; chatId?: string; agentId?: string; message: string; level?: (typeof LEVELS)[number] }
 	| { action: "attach"; chatId?: string; agentId?: string; path: string; caption?: string; size?: number; text?: string }
 	| { action: "ask"; chatId?: string; agentId?: string; targetAgent?: string; prompt: string; cwd: string; exitCode?: number; scrollback?: string }
+	| { action: "done"; chatId: string }
 	| { action: "open"; chatId?: string; target: PimOsTarget }
 	| { action: "approve"; chatId?: string; title: string; detail: string; timeoutMs?: number }
 	| { action: "event"; kind: PimOsEventKind; payload: Record<string, unknown> };
@@ -143,6 +144,9 @@ export async function prepareHook(workspace: string, raw: unknown): Promise<PimO
 			const scrollback = text(h.scrollback, "scrollback", MAX_SCROLLBACK, false);
 			return { action: "ask", ...link, ...(targetAgent ? { targetAgent } : {}), prompt: text(h.prompt, "prompt", MAX_PROMPT)!, cwd: place?.virtual ?? cwd, ...(h.exitCode !== undefined ? { exitCode: h.exitCode as number } : {}), ...(scrollback ? { scrollback } : {}) };
 		}
+		case "done":
+			if (!chatId) throw new HookError("done is for a chat: run it from a terminal that has PIM_CHAT_ID, or name one with chatId");
+			return { action: "done", chatId };
 		case "open": {
 			const t = asObject(h.target);
 			const to = chatId ? { chatId } : {};
@@ -183,7 +187,7 @@ export async function prepareHook(workspace: string, raw: unknown): Promise<PimO
 			return { action: "event", kind, payload };
 		}
 		default:
-			throw new HookError("action is send, attach, ask, open, approve or event");
+			throw new HookError("action is send, attach, ask, done, open, approve or event");
 	}
 }
 

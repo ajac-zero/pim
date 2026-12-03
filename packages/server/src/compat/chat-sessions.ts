@@ -42,7 +42,7 @@ export async function sessionView(app: App, p: Principal, id: string) {
 		if (!r) throw new NotFoundError("No such chat");
 		return {
 			id: r.public_chat_id as string, title: r.title as string | null, busy: r.busy as boolean, createdAt: ms(r.created_at), updatedAt: ms(r.updated_at), responseAt: ms(r.response_at),
-			unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), archived: r.archived_at !== null,
+			unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), done: r.archived_at !== null, archived: r.archived_at !== null,
 			agent: r.agent_id ? { id: r.agent_id as string, name: (r.agent_name as string | null) ?? r.agent_id } : null,
 		};
 	});
@@ -370,11 +370,13 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const admission = await app.conversations.admit(p, { commandId, kind: "compact", chatId: id, payload: {} });
 			return ok({ session: id, commandId, tokens: state.tokens ?? null, duplicate: admission.duplicate }, 202);
 		}),
-		// Lists an archived chat again; the web sends no command id, so one is made here.
-		route("POST", "/api/sessions/:id/unarchive", async ({ app, principal, params }) => {
-			await app.conversations.admit(await principal(), { commandId: `unarchive-${randomUUID()}`, kind: "unarchive", chatId: chatId(params[0]!), payload: {} });
-			return ok({ ok: true });
-		}),
+		// Takes a chat out of Done and lists it again; the web sends no command id, so one is made here. `unarchive` is its name for pages opened before Done.
+		...["reopen", "unarchive"].map((name) =>
+			route("POST", `/api/sessions/:id/${name}`, async ({ app, principal, params }) => {
+				await app.conversations.admit(await principal(), { commandId: `reopen-${randomUUID()}`, kind: "unarchive", chatId: chatId(params[0]!), payload: {} });
+				return ok({ ok: true });
+			}),
+		),
 		// A new chat with what was said in this one: through an agent's message (`at`), or up to one of the person's (`before`), to send it again changed.
 		route("POST", "/api/sessions/:id/fork", async ({ app, principal, params, json }) => {
 			const p = await principal();
@@ -421,11 +423,13 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const p = await principal();
 			await app.identity.authz.enforce(p, "api:read");
 			const limit = Number(url.searchParams.get("limit"));
-			const sessions = await app.conversations.list(p.ownerId, { archived: url.searchParams.get("archived") === "true", limit: Number.isInteger(limit) && limit > 0 ? limit : 100 });
+			// `archived` is the old name of `done`, for pages opened before Done.
+			const done = url.searchParams.get("done") === "true" || url.searchParams.get("archived") === "true";
+			const sessions = await app.conversations.list(p.ownerId, { done, limit: Number.isInteger(limit) && limit > 0 ? limit : 100 });
 			// A chat is busy while a command is still in the inbox or while Live's projection reports an active run, matching `sessionView` and `POST /api/sessions/:id/compact`.
 			const projectedBusy = sessions.length === 0 ? new Set<string>() : new Set((await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT chat_id FROM pim_projection.sidebar_session_projection WHERE chat_id = ANY($1::text[]) AND busy", [sessions.map((s) => s.id)])).rows)).map((r) => r.chat_id as string));
 			// Reading the list names one untitled chat, as reading the sidebar does.
-			const named = url.searchParams.get("archived") === "true" ? null : await nameOneUntitled(app, process.env, p, sessions);
+			const named = done ? null : await nameOneUntitled(app, process.env, p, sessions);
 			if (named) for (const s of sessions) if (s.id === named.id) s.title = named.title;
 			return ok({ sessions: sessions.map((s) => ({ ...s, busy: s.busy || projectedBusy.has(s.id) })) });
 		}),

@@ -1125,57 +1125,57 @@ describe("persistent projects", () => {
 		const owner = (await app.identity.authenticate(ada))!.ownerId;
 		const placed = async (chat: string) => (await app.db.owner(owner, async (tx) => (await tx.query("SELECT project_id, archived_at, deleted_at, updated_at FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0]));
 		const held = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Held", projectId: middle.id })).body.id;
-		const archived = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Archived", projectId: middle.id })).body.id;
-		await call(ada, "POST", `/api/sessions/${archived}/archive`);
-		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = ANY($1::uuid[])", [[held, archived]]));
+		const marked = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Done", projectId: middle.id })).body.id;
+		await call(ada, "POST", `/api/sessions/${marked}/done`);
+		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = ANY($1::uuid[])", [[held, marked]]));
 		expect((await call(ada, "DELETE", `/api/projects/${middle.id}`)).status).toBe(200);
 		const folders = (await call(ada, "GET", "/api/projects")).body.projects;
 		expect(folders.find((f: any) => f.id === middle.id)).toBeUndefined();
 		expect(folders.find((f: any) => f.id === leaf.id)).toMatchObject({ parentId: top.id });
 		expect(await placed(held)).toMatchObject({ project_id: top.id, deleted_at: null });
 		expect((await placed(held)).updated_at.getTime()).toBeLessThan(Date.now() - 30 * 86_400_000);
-		expect(await placed(archived)).toMatchObject({ project_id: top.id, deleted_at: null });
-		expect((await placed(archived)).archived_at).not.toBeNull();
+		expect(await placed(marked)).toMatchObject({ project_id: top.id, deleted_at: null });
+		expect((await placed(marked)).archived_at).not.toBeNull();
 		expect((await call(ada, "DELETE", `/api/projects/${top.id}`)).status).toBe(200);
 		expect((await call(ada, "GET", "/api/projects")).body.projects.find((f: any) => f.id === leaf.id)).toMatchObject({ parentId: null });
 		expect(await placed(held)).toMatchObject({ project_id: null, archived_at: null });
 		expect((await placed(held)).updated_at.getTime()).toBeGreaterThan(Date.now() - 60_000);
-		expect(await placed(archived)).toMatchObject({ project_id: null });
-		expect((await placed(archived)).archived_at).not.toBeNull();
+		expect(await placed(marked)).toMatchObject({ project_id: null });
+		expect((await placed(marked)).archived_at).not.toBeNull();
 	});
 
-	it("loads old project chats beyond pagination, preserves archive membership and returns chats safely on deletion", async () => {
+	it("loads old project chats beyond pagination, preserves Done membership and returns chats safely on deletion", async () => {
 		const project = (await call(ada, "POST", "/api/projects", { name: "Long-lived" })).body;
 		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Old project chat", projectId: project.id })).body.id;
-		const other = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Archive me", projectId: project.id })).body.id;
+		const other = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Mark me Done", projectId: project.id })).body.id;
 		const owner = (await app.identity.authenticate(ada))!.ownerId;
 		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET created_at = now() - interval '60 days', updated_at = now() - interval '60 days' WHERE public_chat_id = ANY($1::uuid[])", [[chat, other]]));
 		await stack.admin.query(`INSERT INTO pim_projection.chat_transcript_projection (owner_id, stream_kind, chat_id, entry_id, position, message, partition_id, commit_seq, projection_version)
 			SELECT owner_id, 'chat', public_chat_id::text, '1', 1, $2::jsonb, partition_id, 1, 1 FROM pim_app.conversations WHERE public_chat_id = $1`,
 			[chat, JSON.stringify({ id: "1", role: "user", parts: [{ type: "text", text: "Keep this history" }], timestamp: 1 })]);
 		const snapshot = async () => (await call(ada, "GET", "/api/snapshot/sidebar?limit=1")).body.sessions;
-		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, archived: false } });
-		expect((await call(ada, "GET", "/api/sessions?limit=1")).body.sessions.some((s: any) => s.id === chat && !s.archived)).toBe(true);
-		expect((await call(ada, "POST", `/api/sessions/${chat}/archive`)).status).toBe(200);
-		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, archived: true } });
-		expect((await call(ada, "POST", `/api/sessions/${chat}/unarchive`)).status).toBe(200);
-		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, archived: false } });
+		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, done: false } });
+		expect((await call(ada, "GET", "/api/sessions?limit=1")).body.sessions.some((s: any) => s.id === chat && !s.done)).toBe(true);
+		expect((await call(ada, "POST", `/api/sessions/${chat}/done`)).status).toBe(200);
+		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, done: true } });
+		expect((await call(ada, "POST", `/api/sessions/${chat}/reopen`)).status).toBe(200);
+		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, done: false } });
 		// Returning a sixty-day-old active chat starts its normal inactivity clock again.
 		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = $1", [chat]));
 		await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: null });
-		expect((await call(ada, "GET", "/api/sessions")).body.sessions.find((s: any) => s.id === chat)).toMatchObject({ projectId: null, archived: false });
+		expect((await call(ada, "GET", "/api/sessions")).body.sessions.find((s: any) => s.id === chat)).toMatchObject({ projectId: null, done: false });
 		const returned = (await snapshot()).find((s: any) => s.chatId === chat);
-		expect(returned).toMatchObject({ summary: { projectId: null, archived: false } });
+		expect(returned).toMatchObject({ summary: { projectId: null, done: false } });
 		expect(returned.updatedAt).toBeGreaterThan(Date.now() - 60_000);
 		await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: project.id });
 		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = $1", [chat]));
-		await call(ada, "POST", `/api/sessions/${other}/archive`);
+		await call(ada, "POST", `/api/sessions/${other}/done`);
 		await call(ada, "DELETE", `/api/projects/${project.id}`);
 		const remaining = await app.db.owner(owner, async (tx) => (await tx.query("SELECT public_chat_id, project_id, archived_at, deleted_at FROM pim_app.conversations WHERE public_chat_id = ANY($1::uuid[])", [[chat, other]])).rows);
 		expect(remaining).toHaveLength(2);
 		expect(remaining.every((r) => r.project_id === null && r.deleted_at === null)).toBe(true);
 		expect(remaining.find((r) => r.public_chat_id === other)!.archived_at).not.toBeNull();
-		expect((await call(ada, "GET", "/api/sessions")).body.sessions.find((s: any) => s.id === chat)).toMatchObject({ projectId: null, archived: false });
+		expect((await call(ada, "GET", "/api/sessions")).body.sessions.find((s: any) => s.id === chat)).toMatchObject({ projectId: null, done: false });
 		expect((await snapshot()).find((s: any) => s.chatId === chat).updatedAt).toBeGreaterThan(Date.now() - 60_000);
 		expect((await call(ada, "GET", `/api/sessions/${chat}`)).status).toBe(200);
 		expect((await call(ada, "GET", `/api/snapshot/chat/${chat}`)).body.messages[0].parts).toEqual([{ type: "text", text: "Keep this history" }]);

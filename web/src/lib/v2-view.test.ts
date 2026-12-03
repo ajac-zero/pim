@@ -256,6 +256,22 @@ describe("a v2 chat drawn by the same reducer as v1's", () => {
     expect(applyBusy(stream, false).view.running).toBe(false);
   });
 
+  it("reads a row as Done by its summary, also from a row projected before Done, which says archived", () => {
+    const row = (summary: Record<string, unknown>) =>
+      sessionOf({
+        chatId: "a",
+        title: "A",
+        busy: false,
+        unread: false,
+        updatedAt: 1,
+        summary,
+      });
+    expect(row({ done: true, archived: true }).done).toBe(true);
+    expect(row({ archived: true }).done).toBe(true);
+    expect(row({ done: false, archived: false }).done).toBe(false);
+    expect(row({}).done).toBe(false);
+  });
+
   it("maps the sidebar's rows onto the app's sessions, most recently active first", () => {
     const a = sessionOf({
       chatId: "a",
@@ -263,7 +279,7 @@ describe("a v2 chat drawn by the same reducer as v1's", () => {
       busy: true,
       unread: false,
       updatedAt: 5,
-      summary: { agent: { id: "m", name: "Majordomo" }, archived: false },
+      summary: { agent: { id: "m", name: "Majordomo" }, done: false },
     });
     expect(a).toMatchObject({
       id: "a",

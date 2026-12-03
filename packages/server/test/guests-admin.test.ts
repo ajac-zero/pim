@@ -223,7 +223,7 @@ real("guests, circles and the admin's majordomo", () => {
 	}, 180_000);
 
 	it("gives a guest's agent only the host's shared tools: a read runs, a call that asks waits for the host, a tool it was not given does not exist", async () => {
-		await send(guest, "what can I use?", false, toolUse(fauxToolCall("guest_tools", {})), toolUse(fauxToolCall("fetch_url", { url: "https://example.com" })), toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("guest_call", { connector, tool: "search", arguments: { q: "printer" } })), toolUse(fauxToolCall("guest_call", { connector, tool: "internal", arguments: {} })));
+		await send(guest, "what can I use?", false, toolUse(fauxToolCall("guest_tools", {})), toolUse(fauxToolCall("fetch_url", { url: "https://example.com" })), toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("mark_done", {})), toolUse(fauxToolCall("guest_call", { connector, tool: "search", arguments: { q: "printer" } })), toolUse(fauxToolCall("guest_call", { connector, tool: "internal", arguments: {} })));
 		const listed = (await results(guest, "guest_tools"))[0]!;
 		expect(listed).toContain("create_ticket");
 		expect(listed).toContain('"asksFirst": true');
@@ -231,6 +231,8 @@ real("guests, circles and the admin's majordomo", () => {
 		// Nothing of the host's own tools, the web or the host's connectors outside the bot's list.
 		expect((await results(guest, "fetch_url"))[0]).toMatch(/isn't available here/);
 		expect((await results(guest, "connector_tools"))[0]).toMatch(/isn't available here/);
+		// Nor can it mark its chat Done: that is the person's own agent's to do in their own chats.
+		expect((await results(guest, "mark_done"))[0]).toMatch(/isn't available here/);
 		expect((await results(guest, "guest_call"))[0]).toContain('search ok {"q":"printer"}');
 		expect((await results(guest, "guest_call"))[1]).toMatch(/doesn't share a tool internal/);
 		expect(mcp.calls).toEqual([{ name: "search", arguments: { q: "printer" }, authorization: `Bearer ${TOKEN}` }]);
@@ -300,6 +302,9 @@ real("guests, circles and the admin's majordomo", () => {
 		// A new circle has every tool off.
 		await send(visitor, "search", false, toolUse(fauxToolCall("guest_call", { connector, tool: "search", arguments: { q: "x" } })));
 		expect((await results(visitor, "guest_call"))[0]).toMatch(/doesn't share a tool search/);
+		// A chat in the host's space that someone visits a bot in is someone else's agent speaking, and has no way to mark it Done (nor anything but the time).
+		const visited = await app.conversations.create({ kind: "agent", ownerId: host.ownerId, agentId: `visit:${bob.ownerId}` } as never, { kind: "visit", title: "Visit" });
+		expect([...(await chatToolLimits(app, host.ownerId, visited)).allowed!]).toEqual(["current_time"]);
 		const perms = (await host.web.call("GET", `/api/permissions?circle=${circleId}`)).json.tools as { tool: string; permission: string }[];
 		expect(Object.fromEntries(perms.map((t) => [t.tool, t.permission]))).toMatchObject({ search: "off", create_ticket: "off", delete_all: "off" });
 		expect((await host.web.call("PUT", "/api/permissions", { circle: circleId, app: connector, tool: "search", permission: "on" })).json).toMatchObject({ permission: "on", chosen: "on" });
@@ -504,10 +509,10 @@ real("guests, circles and the admin's majordomo", () => {
 		const bots = await offeredTo(asPimbot);
 		const helper = await offeredTo(asHelper);
 		const member = await offeredTo(bob);
-		for (const kept of [majordomo, bots]) expect(kept).toEqual(expect.arrayContaining(["note", ...deployment]));
+		for (const kept of [majordomo, bots]) expect(kept).toEqual(expect.arrayContaining(["note", "mark_done", ...deployment]));
 		// Another agent of the same admin, and a member's majordomo, keep everything else and none of the deployment's.
 		for (const other of [helper, member]) {
-			expect(other).toEqual(expect.arrayContaining(["note", "fetch_url"]));
+			expect(other).toEqual(expect.arrayContaining(["note", "fetch_url", "mark_done"]));
 			// Agents speak in plain text: no tool to say anything, and no tool to email without a mail server to send with.
 			expect(other).not.toContain("send_to_user");
 			expect(other).not.toContain("email_me");

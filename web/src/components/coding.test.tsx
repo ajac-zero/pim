@@ -2165,7 +2165,7 @@ describe("a coding subthread in the chat list", () => {
 });
 
 describe("archived coding threads in the chat list", () => {
-  it("are listed under Archived, and live ones are not", async () => {
+  it("are listed under Done, and live ones are not", async () => {
     const { api } = fakeApi();
     api.list.mockResolvedValue({
       threads: [
@@ -2183,7 +2183,7 @@ describe("archived coding threads in the chat list", () => {
       "/",
       client,
     );
-    const archived = await screen.findByRole("region", { name: "Archived" });
+    const archived = await screen.findByRole("region", { name: "Done" });
     fireEvent.click(within(archived).getByRole("button"));
     expect(within(archived).getByRole("link").getAttribute("href")).toBe(
       "/coding/old",
@@ -2202,7 +2202,7 @@ describe("archived coding threads in the chat list", () => {
       busy: false,
       responseAt: null,
       unread: false,
-      archived: true,
+      done: true,
       agent: { id: "majordomo", name: "Pim" },
       ...overrides,
     });
@@ -2226,21 +2226,21 @@ describe("archived coding threads in the chat list", () => {
       "/",
       client,
     );
-    const archived = await screen.findByRole("region", { name: "Archived" });
-    fireEvent.click(within(archived).getByRole("button", { name: /Archived/ }));
+    const archived = await screen.findByRole("region", { name: "Done" });
+    fireEvent.click(within(archived).getByRole("button", { name: /Done/ }));
     expect(within(archived).getByText("parent")).toBeTruthy();
     expect(within(archived).queryByText("child")).toBeNull();
   });
 });
 
 describe("marks in the chat list", () => {
-  it("show unread responses on active chats but not on archived ones", async () => {
+  it("show unread responses on active chats but not on Done ones", async () => {
     const { api } = fakeApi();
     api.list.mockResolvedValue({ threads: [] });
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     });
-    const chat = (id: string, archived: boolean) => ({
+    const chat = (id: string, done: boolean) => ({
       id,
       title: id,
       busy: false,
@@ -2248,7 +2248,7 @@ describe("marks in the chat list", () => {
       updatedAt: 2,
       responseAt: 2,
       unread: true,
-      archived,
+      done,
       visit: { username: "ada", available: true },
     });
     client.setQueryData(sessionsQuery().queryKey, [
@@ -2261,7 +2261,7 @@ describe("marks in the chat list", () => {
       "/",
       client,
     );
-    const archived = await screen.findByRole("region", { name: "Archived" });
+    const archived = await screen.findByRole("region", { name: "Done" });
     fireEvent.click(within(archived).getByRole("button"));
     expect(within(archived).getByText("old-chat")).toBeTruthy();
     expect(within(archived).queryByLabelText("Unread response")).toBeNull();

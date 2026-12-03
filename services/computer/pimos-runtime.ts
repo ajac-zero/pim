@@ -13,6 +13,9 @@ export const DEFAULT_SESSION = "main";
 const SESSION_NAME = /^[A-Za-z0-9_-]{1,32}$/;
 /** What a chat or agent id the hooks are told may look like, as it is put in an environment variable. */
 const HOOK_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+/** What `$PIM_USER`, the name the shell prompt shows before `@pimos`, may hold: it is put in an environment variable and in a prompt. */
+const PIM_USER_CHARS = /[^A-Za-z0-9._-]/g;
+const DEFAULT_USER = "pim";
 const DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const NO_PROXY = "127.0.0.1,localhost,::1";
 /** How long a closed terminal's helper has to hang up the tmux client before it is killed. */
@@ -23,6 +26,11 @@ const DETACH_MS = 3_000;
  * history, and a selection is sent to the Web Terminal as OSC 52, which the browser puts on the clipboard (computer-terminal.tsx).
  */
 const SERVER_DEFAULTS = ["set-option", "-g", "mouse", "on", ";", "set-option", "-g", "history-limit", "50000", ";", "set-option", "-s", "set-clipboard", "on", ";", "set-option", "-g", "status", "off"];
+
+/** The prompt's user name from `$PIM_USER`: its letters, digits, `.`, `_` and `-`, at most 32, or `pim` when none are left. */
+export function promptUser(value: string | undefined): string {
+	return (value ?? "").replace(PIM_USER_CHARS, "").slice(0, 32) || DEFAULT_USER;
+}
 
 export function checkSession(name: string): string {
 	if (!SESSION_NAME.test(name)) throw new Error("A terminal session name is 1 to 32 letters, digits, - or _");
@@ -81,8 +89,8 @@ export class PimOsRuntime {
 	}
 	/**
 	 * The environment of a command or terminal: `$TMPDIR` is the agent's own when `thread` names one. `thread` is the chat the command is for, so it is also `$PIM_CHAT_ID`, and
-	 * `agent` is `$PIM_AGENT_ID`: where the `pim` command (docs/pimos-hooks.md) says which chat and agent it speaks for. `$PIM_OS_SOCK`, where the hook daemon listens, is
-	 * passed to every command and terminal; nothing else of this process's environment is.
+	 * `agent` is `$PIM_AGENT_ID`: where the `pim` command (docs/pimos-hooks.md) says which chat and agent it speaks for. `$PIM_OS_SOCK`, where the hook daemon listens, and `$PIM_USER`, the
+	 * name the shell prompt shows (`<user>@pimos`, from /etc/bash.bashrc), are passed to every command and terminal; nothing else of this process's environment is.
 	 */
 	env(thread?: string, agent?: string): Record<string, string> {
 		const inherited = this.options.env ?? process.env;
@@ -98,6 +106,7 @@ export class PimOsRuntime {
 			MISE_CACHE_DIR: path.join(this.home, ".cache/mise"),
 			PIM_WORKSPACE: this.options.root,
 			LANG: inherited.LANG ?? "C.UTF-8",
+			PIM_USER: promptUser(inherited.PIM_USER),
 			TERM: "xterm-256color",
 			NO_PROXY: NO_PROXY,
 			no_proxy: NO_PROXY,

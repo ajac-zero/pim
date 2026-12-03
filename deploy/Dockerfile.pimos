@@ -1,5 +1,5 @@
 # PimOS: the managed computer (`PIM_COMPUTER_BACKEND=pimos`, docs/operations.md "PimOS, the native managed computer") as one Linux container for a space.
-# Commands run natively in /workspace as the unprivileged `node` user, Web Terminals are tmux sessions that keep their processes when a view closes, and an
+# Commands run natively in /workspace as the unprivileged `pim` user (the image's UID and GID 1000, renamed from `node`), Web Terminals are tmux sessions that keep their processes when a view closes, and an
 # app's backend is reached on 127.0.0.1 as on any Linux machine. It is built for the host's own architecture and emulates nothing. It runs displayd inside itself
 # (PIM_DISPLAYD_EMBEDDED=1) with its Wayland backend: the primary desktop the Computer dialog opens, and each agent's own, are headless labwc displays with Xfce 4.20's own panel and desktop (services/displayd/README.md),
 # streamed by pim-computer and driven by its own desktop driver; the agents' browser is one headless Chromium. It carries no Pim server code and no credentials; it dials out
@@ -45,14 +45,20 @@ COPY services/displayd/src /app/displayd/src
 RUN printf '#!/bin/sh\nexec node /app/computer/bin/pim-cli.ts "$@"\n' > /usr/local/bin/pim && chmod +x /usr/local/bin/pim \
 	&& printf '[ -n "$BASH_VERSION" ] && [ -r /app/computer/pimos-shell-hook.sh ] && . /app/computer/pimos-shell-hook.sh\n' > /etc/profile.d/pimos-shell-hook.sh \
 	&& printf '\n# PimOS: the hook that reports finished commands to the web chats (sourced once, whichever of this file and /etc/profile.d loads it first).\n[ -r /app/computer/pimos-shell-hook.sh ] && . /app/computer/pimos-shell-hook.sh\n' >> /etc/bash.bashrc
+# The base image's UID and GID 1000 user is `node`; it is renamed in place, so the numeric owner of every file on a /workspace volume stays the same.
+# The prompt is `<user>@<host>:<dir>$`, with $PIM_USER (the space owner's handle, set by the stack) for the user and the container's hostname (`pimos`) for the host. /etc/bash.bashrc runs before ~/.bashrc,
+# so a PS1 the person sets there wins; the stock prompt Debian's /etc/skel/.bashrc gives a new home is changed to show $PIM_USER too (an existing home keeps the copy it already has).
+RUN groupmod -n pim node && usermod -l pim -g pim -c PimOS node \
+	&& printf '%s\n' '' "# PimOS: the prompt shows the space owner's handle (\$PIM_USER) at the computer's hostname." 'PS1='"'"'${PIM_USER:-pim}@\h:\w\$ '"'"'' >> /etc/bash.bashrc \
+	&& sed -i 's/\\u@\\h/${PIM_USER:-pim}@\\h/g' /etc/skel/.bashrc
 # Named volumes mounted here take this owner on first use, so the unprivileged user can write them.
-RUN mkdir -p /workspace /var/lib/pim-browser && chown node:node /workspace /var/lib/pim-browser
+RUN mkdir -p /workspace /var/lib/pim-browser && chown pim:pim /workspace /var/lib/pim-browser
 ENV PIM_COMPUTER_BACKEND=pimos PIM_WORKSPACE=/workspace PIM_BROWSER_DATA_DIR=/var/lib/pim-browser PIM_CHROME=/usr/local/bin/pim-chromium \
 	PIM_DISPLAYD_EMBEDDED=1 DISPLAYD_BACKEND=wayland DISPLAYD_DRIVER_BIN=/app/computer/desktop-driver.ts PIM_OS_SOCK=/tmp/pimos-hooks.sock \
 	HOME=/workspace/.home XDG_CONFIG_HOME=/workspace/.home/.config XDG_CACHE_HOME=/workspace/.home/.cache \
 	MISE_DATA_DIR=/workspace/.home/.local/share/mise MISE_CONFIG_DIR=/workspace/.home/.config/mise MISE_CACHE_DIR=/workspace/.home/.cache/mise \
 	PATH=/workspace/.home/.local/share/mise/shims:/workspace/.home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 	SHELL=/bin/bash LANG=C.UTF-8
-USER node
+USER pim
 WORKDIR /workspace
 ENTRYPOINT ["node", "/app/computer/pim-computer.ts"]

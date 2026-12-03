@@ -13,7 +13,7 @@
 //
 // spec is {id, display, vncPort, cdpPort, driverPort, dir, geometry, env}.
 //
-// With DISPLAYD_BACKEND=wayland a display is a headless sway with XWayland instead of Xvnc and openbox (wayland.js), and
+// With DISPLAYD_BACKEND=wayland a display is a headless labwc with XWayland and Xfce's panel and desktop instead of Xvnc and openbox (wayland.js, desktop.js), and
 // there is no VNC port: pim-computer streams it (services/computer/wayland-media.ts). X11 stays the default.
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
@@ -22,7 +22,8 @@ import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { PRIMARY_THREAD, waybarCommand, waybarConfig, WAYBAR_STYLE, swayConfig, WAYLAND_SUPERVISOR } from './wayland.js'
+import { seedDesktop } from './desktop.js'
+import { checkGeometry, OUTPUT, PRIMARY_THREAD, startupScript, WAYLAND_SUPERVISOR } from './wayland.js'
 
 const run = promisify(execFile)
 const INPUT_HELPER = fileURLToPath(new URL('./wayland-input.py', import.meta.url))
@@ -95,10 +96,13 @@ export class RealRunner {
 	constructor({ root = '/run/pim/displays', env = process.env } = {}) {
 		this.root = root
 		this.backend = env.DISPLAYD_BACKEND === 'wayland' ? 'wayland' : 'x11'
-		// A headless sway has no GPU to draw with; pixman is the software renderer.
+		// A headless labwc has no GPU to draw with; pixman is the software renderer.
 		this.renderer = env.DISPLAYD_WLR_RENDERER || 'pixman'
 		this.driverBin = env.DISPLAYD_DRIVER_BIN || '/usr/local/bin/cua-env-driver'
 		this.baseEnv = { PATH: env.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: env.HOME ?? '/', LANG: env.LANG ?? 'C.UTF-8' }
+		// Where labwc's and Xfce's configuration is, and is seeded where a home has none (desktop.js).
+		this.configHome = env.XDG_CONFIG_HOME || path.join(this.baseEnv.HOME, '.config')
+		this.baseEnv.XDG_CONFIG_HOME = this.configHome
 		mkdirSync(root, { recursive: true, mode: 0o700 })
 	}
 
@@ -106,20 +110,11 @@ export class RealRunner {
 		return path.join(this.root, id)
 	}
 
-	// Whether a program is on the PATH the display's processes get.
-	hasProgram(name) {
-		return this.baseEnv.PATH.split(':').some((d) => d && existsSync(path.join(d, name)))
-	}
-
-	// The files sway is started with: its configuration, and waybar's where waybar is installed.
+	// What labwc is started with: the home's configuration, seeded where it has none, and this display's startup script.
 	writeWaylandFiles(spec) {
-		const waybar = this.hasProgram('waybar')
-		if (waybar) {
-			writeFileSync(path.join(spec.dir, 'waybar.json'), waybarConfig(), { mode: 0o600 })
-			writeFileSync(path.join(spec.dir, 'waybar.css'), WAYBAR_STYLE, { mode: 0o600 })
-		}
-		const primary = spec.threadId === PRIMARY_THREAD
-		writeFileSync(path.join(spec.dir, 'sway.conf'), swayConfig({ geometry: spec.geometry, waybar: waybar ? waybarCommand(spec.dir) : null, terminal: primary, floating: primary }), { mode: 0o600 })
+		checkGeometry(spec.geometry)
+		seedDesktop(this.configHome)
+		writeFileSync(path.join(spec.dir, 'startup.sh'), startupScript({ terminal: spec.threadId === PRIMARY_THREAD }), { mode: 0o700 })
 	}
 
 	async start(spec) {
@@ -136,7 +131,7 @@ export class RealRunner {
 		// A file to source, for a person or a tool that joins the display.
 		const exports = Object.entries(spec.env).map(([k, v]) => `export ${k}='${v}'`)
 		writeFileSync(path.join(dir, 'env'), `${exports.join('\n')}\n`, { mode: 0o600 })
-		const env = { ...this.baseEnv, ...spec.env, PIM_DIR: dir, PIM_DISPLAY: String(spec.display), PIM_VNC_PORT: String(spec.vncPort), PIM_GEOMETRY: spec.geometry, PIM_DRIVER_BIN: this.driverBin, PIM_DRIVER_PORT: String(spec.driverPort), WLR_RENDERER: this.renderer, PIM_INPUT_HELPER: INPUT_HELPER }
+		const env = { ...this.baseEnv, ...spec.env, PIM_DIR: dir, PIM_DISPLAY: String(spec.display), PIM_VNC_PORT: String(spec.vncPort), PIM_GEOMETRY: spec.geometry, PIM_DRIVER_BIN: this.driverBin, PIM_DRIVER_PORT: String(spec.driverPort), WLR_RENDERER: this.renderer, PIM_INPUT_HELPER: INPUT_HELPER, PIM_OUTPUT: OUTPUT }
 		// $0 names the display so isAlive can tell it from an unrelated process that reuses the pid.
 		const child = spawn('bash', ['-c', this.backend === 'wayland' ? WAYLAND_SUPERVISOR : SUPERVISOR, `pim-display-${spec.id}`], { env, detached: true, stdio: 'ignore' })
 		child.unref()
@@ -157,7 +152,7 @@ export class RealRunner {
 	}
 
 	async probe(spec, pgid) {
-		if (this.backend === 'wayland') return this.isAlive(pgid, spec) && existsSync(path.join(spec.dir, 'ready')) && existsSync(spec.env.SWAYSOCK) && existsSync(spec.env.PIM_INPUT_SOCKET) && existsSync(path.join(spec.env.XDG_RUNTIME_DIR, spec.env.WAYLAND_DISPLAY)) && (await this.probeDriver(spec))
+		if (this.backend === 'wayland') return this.isAlive(pgid, spec) && existsSync(path.join(spec.dir, 'ready')) && existsSync(spec.env.PIM_INPUT_SOCKET) && existsSync(path.join(spec.env.XDG_RUNTIME_DIR, spec.env.WAYLAND_DISPLAY)) && (await this.probeDriver(spec))
 		return this.isAlive(pgid, spec) && existsSync(path.join(spec.dir, 'ready')) && existsSync(`/tmp/.X11-unix/X${spec.display}`) && (await connects(spec.vncPort)) && (await this.probeDriver(spec))
 	}
 

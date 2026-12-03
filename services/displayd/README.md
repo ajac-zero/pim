@@ -25,7 +25,7 @@ its place (`DISPLAYD_DRIVER_BIN`, below). If any of them exits the group ends. I
 | `driver-token` | The driver's bearer token, 32 random hex characters (0600), written by displayd |
 | `pgid`, `ready`, `*.log` | The process group, written when all five are up, and their output |
 
-(Under the Wayland backend below, `Xauthority` and the VNC are replaced by `sway.conf`, `sway.sock` and `input.sock`.)
+(Under the Wayland backend below, `Xauthority` and the VNC are replaced by `startup.sh` and `input.sock`.)
 
 Display, VNC and Chrome DevTools ports come from the slot a lease holds: display `100 + slot`, VNC
 `5910 + slot`, CDP `9320 + slot`, driver `3220 + slot`. A slot is free again when its lease is gone, so the ports are
@@ -33,20 +33,30 @@ unique among live displays and reserved for Chrome before it starts.
 
 ## The Wayland backend
 
-With `DISPLAYD_BACKEND=wayland` a display is a headless `sway` (`WLR_BACKENDS=headless`, `WLR_LIBINPUT_NO_DEVICES=1`, one output, `HEADLESS-1`, at the lease's geometry) with XWayland for X11 and Java apps,
-`waybar` where it is installed (sway's own bar where it is not), and the same private session bus, accessibility bus and driver as the X11 backend, which stays the default. There is no VNC port:
+With `DISPLAYD_BACKEND=wayland` a display is a headless `labwc` (`WLR_BACKENDS=headless`, `WLR_LIBINPUT_NO_DEVICES=1`, one output, `HEADLESS-1`, at the lease's geometry) with XWayland for X11 and Java apps,
+and Xfce 4.20's own panel, desktop and settings daemon on it, running natively on Wayland, under the same private session bus (one `dbus-daemon` per display), accessibility bus and driver as the X11 backend, which stays the default.
+It is the one desktop of PimOS: there is no session to choose and no X11 desktop nested in it. There is no VNC port:
 pim-computer streams the display itself, as H.264 over the Computer dialog's own media plane (`services/computer/wayland-media.ts`), and Pim's desktop driver
-looks at it with `grim` and drives it through sway (`services/computer/desktop-driver.ts`). `deploy/pimos-wayland.packages` lists the Debian packages it needs.
+looks at it with `grim` and drives it through the input helper below (`services/computer/desktop-driver.ts`). `deploy/pimos-wayland.packages` lists the Debian 13 packages it needs.
 
-What is different in the context directory and the environment: the `env` file has `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY` (`wayland-<slot>`), `SWAYSOCK` (a link to sway's own socket, which is named after its pid),
-`PIM_INPUT_SOCKET`, `DBUS_SESSION_BUS_ADDRESS`, `GTK_MODULES=gail:atk-bridge`, `QT_ACCESSIBILITY=1` and the toolkits' Wayland switches, and `DISPLAY` once sway has made XWayland's (its number is sway's to choose,
-so it is added to the file and not to the lease's `env`). `sway.conf` (written each time the display starts; `waybar.json` and `waybar.css` beside it) has the workspaces `1: Main`, `2: Groves`, `3: Jens`,
-`4: Browser` and `5: Apps` (Alt+1..9 or Mod4+1..9 switches, with Shift moves the window there), Alt+Return or Mod4+Return for `foot` attached to the session `main` of `tmux -L pimos` (the Web Terminal's server; the primary desktop opens one at start), Alt+Shift+Q to close the window, and floating dialogs and popups. The primary desktop is a floating, mouse-driven one: every window floats with a titlebar and borders to drag (Alt and a drag moves or resizes from anywhere), foot and Chromium open centered at 960×600 and 1120×720, Alt+Tab cycles windows and Alt+F4 closes one. Its waybar has Terminal and Browser buttons and a taskbar (`wlr/taskbar`: click focuses a window, middle-click closes it) on the left, the focused window's title in the middle, and a Close button and the clock on the right. An agent's display stays tiling and has the same bar.
-The output's size is changed with `swaymsg output HEADLESS-1 resolution WxH`, which the stream does when the app asks for another.
+What is different in the context directory and the environment: the `env` file has `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY` (`wayland-<slot>`, a link to labwc's own socket, which labwc names itself),
+`PIM_INPUT_SOCKET`, `DBUS_SESSION_BUS_ADDRESS`, `GTK_MODULES=gail:atk-bridge`, `QT_ACCESSIBILITY=1`, `XDG_CURRENT_DESKTOP=XFCE`, `XDG_MENU_PREFIX=xfce-`, `XDG_SESSION_TYPE=wayland` and the toolkits' Wayland switches, and `DISPLAY` once labwc has made XWayland's (its number is labwc's to choose,
+so `startup.sh`, which labwc runs with `-s`, writes it to `xdisplay`, and it is added to the file and not to the lease's `env`). The output is set to the lease's geometry with `wlr-randr --output HEADLESS-1 --custom-mode WxH` once labwc is up,
+and the stream does the same when the app asks for another size. `startup.sh` (written each time the display starts) also opens the terminal on the primary desktop, which an agent's display does not have.
+`labwc`'s `autostart` starts `xfsettingsd`, `xfce4-panel` and `xfdesktop`, whose output goes to `xfsettingsd.log`, `xfce4-panel.log` and `xfdesktop.log` in the context directory. They need no GPU, logind or session manager.
 
-A headless sway has no keyboard or pointer, and a seat with no pointer tells its clients it has none, so one more process keeps them (`src/wayland-input.py`, Python's standard library and libxkbcommon):
+The desktop is the person's to change. Where `$XDG_CONFIG_HOME/labwc` (`/workspace/.home/.config/labwc` in PimOS) and `$XDG_CONFIG_HOME/xfce4` do not exist, the first display that starts writes them (`src/desktop.js`), and it never writes over a directory that is there:
+`labwc/rc.xml`, `themerc-override` and `autostart` (labwc: a titlebar with real minimize, maximize and close buttons, edge snapping, Alt+Tab, Alt+F4, Alt+drag to move or resize, Alt+Return or Super+Return for the terminal, in Arc-Dark's colors),
+and for Xfce a top panel (the Applications menu, launchers for the terminal, the browser and the files, the windows' buttons and the clock), the Arc-Dark GTK theme with Adwaita icons, Xfce Terminal's colors and font, and its preferred applications
+(`helpers.rc`: the terminal is `xfce4-terminal -e "tmux -L pimos new-session -A -s main"`, attached to the Web Terminal's tmux server, and the browser is `pim-chromium`). The settings dialogs, the panel editor, `xfconf-query`, `~/.themes`, `~/.icons`,
+`~/.local/share/fonts` and the files in `~/.config/labwc` all work, and what they change stays in the home. `pim desktop reset` removes `~/.config/xfce4` and `~/.config/labwc`, and the next display that starts is given the defaults again.
+
+labwc has no IPC of its own and a headless one has no keyboard or pointer, and a seat with no pointer tells its clients it has none, so one more process keeps them (`src/wayland-input.py`, Python's standard library and libxkbcommon):
 a virtual keyboard with one US keymap that never changes (a keymap that changes with every key, as `wtype` makes, leaves GTK's key bindings, such as Backspace and Ctrl+A in an entry, unanswered)
-and a virtual pointer. It takes `{"op": "key", ...}` and `{"op": "text", ...}` on the `input.sock` of the context directory, and types what its keymap has no key for (accents, other scripts) through `wtype`.
+and a virtual pointer (`zwlr_virtual_pointer_manager_v1`), and, over the same connection, the list of windows (`zwlr_foreign_toplevel_management_v1`: title, app id and state, with activate, maximize and close). It takes
+`{"op": "key", ...}`, `{"op": "text", ...}`, `{"op": "pointer", ...}`, `{"op": "move", ...}`, `{"op": "wheel", ...}`, `{"op": "windows"}` and `{"op": "activate" | "maximize" | "close", "id": N}` on the `input.sock` of the context directory (the module's docstring has each),
+and types what its keymap has no key for (accents, other scripts) through `wtype`. The desktop driver takes a window's process from the accessibility bus (by its title) or, for an app that isn't on it, from the app id;
+labwc doesn't say where a window is, so a window's place is known only where it is maximized or fullscreen (its contents then end at the output's corner), and reading a window's elements with `get_window_state` maximizes it.
 
 ## Leases
 
@@ -145,8 +155,8 @@ Adding a site is an entry in the file.
 | `DISPLAYD_STATE_DIR` | `/var/lib/displayd` | Holds `state.json` |
 | `DISPLAYD_CONTEXT_DIR` | `/run/pim/displays` | Context directories |
 | `DISPLAYD_MAX_DISPLAYS` | 6 | Lowers the hard maximum (the memory guard may already set it lower) |
-| `DISPLAYD_BACKEND` | `x11` | `wayland` makes each display a headless sway instead of Xvnc and openbox (see [The Wayland backend](#the-wayland-backend)) |
-| `DISPLAYD_WLR_RENDERER` | `pixman` | The renderer a Wayland display's sway uses; pixman needs no GPU |
+| `DISPLAYD_BACKEND` | `x11` | `wayland` makes each display a headless labwc with Xfce's panel and desktop instead of Xvnc and openbox (see [The Wayland backend](#the-wayland-backend)) |
+| `DISPLAYD_WLR_RENDERER` | `pixman` | The renderer a Wayland display's labwc uses; pixman needs no GPU |
 | `DISPLAYD_DRIVER_BIN` | `/usr/local/bin/cua-env-driver` | The display's driver: Cua's, or Pim's own, `services/computer/desktop-driver.ts` (which needs `wmctrl`, `xdotool` and `python3-gi` with `gir1.2-atspi-2.0` and `gir1.2-gtk-3.0`), which serves the same tools and doesn't stream the display |
 | `DISPLAYD_IDLE_TTL_MIN`, `DISPLAYD_BROWSER_TTL_MIN` | 10, 20 | Idle TTLs |
 

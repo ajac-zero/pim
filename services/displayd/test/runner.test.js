@@ -99,10 +99,11 @@ const stubs = (dir, busPath) => {
 	const stub = (name, body) => writeFileSync(path.join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 })
 	const listenUnix = (sockPath) => `${JSON.stringify(process.execPath)} -e 'require("node:net").createServer().listen(process.argv[1]); setTimeout(() => process.exit(0), 8000)' ${JSON.stringify(sockPath)}`
 	stub('dbus-daemon', `exec ${listenUnix(busPath)}`)
-	// sway names its sockets itself, as the real one does, and checks that its environment is the headless one.
-	stub('sway', `echo "$WLR_BACKENDS $WLR_LIBINPUT_NO_DEVICES $WLR_RENDERER \${WAYLAND_DISPLAY:-unset}" >"$PIM_DIR/sway.env"; cp "$2" "$PIM_DIR/sway.conf.seen"; touch "$XDG_RUNTIME_DIR/sway-ipc.1000.4242.sock" "$XDG_RUNTIME_DIR/wayland-0" "$XDG_RUNTIME_DIR/wayland-0.lock"; exec sleep 8`)
-	// swaymsg -s SOCK exec "printenv DISPLAY > file": answers as XWayland's display would.
-	stub('swaymsg', `echo ":7" >"$PIM_DIR/xdisplay"`)
+	// labwc names its socket itself, as the real one does, checks that its environment is the headless one, and runs its startup script (-s) with the DISPLAY XWayland would have.
+	stub('labwc', `echo "$WLR_BACKENDS $WLR_LIBINPUT_NO_DEVICES $WLR_RENDERER \${WAYLAND_DISPLAY:-unset}" >"$PIM_DIR/labwc.env"; echo "$@" >"$PIM_DIR/labwc.args"; touch "$XDG_RUNTIME_DIR/wayland-0" "$XDG_RUNTIME_DIR/wayland-0.lock"; DISPLAY=:7 sh "$2" & exec sleep 8`)
+	// wlr-randr sets the output's size; the terminal the primary display opens is only noted.
+	stub('wlr-randr', `echo "$@" >"$PIM_DIR/randr.args"`)
+	stub('xfce4-terminal', `echo "$@" >"$PIM_DIR/terminal.args"`)
 	stub('at-spi-bus-launcher', 'exec sleep 8')
 	// The input helper is python3 running wayland-input.py: it makes its socket, and says what it was started with.
 	stub('python3', `echo "$@" >"$PIM_DIR/input.args"; exec ${JSON.stringify(process.execPath)} -e 'require("node:net").createServer().listen(process.argv[1]); setTimeout(() => process.exit(0), 8000)' "$PIM_INPUT_SOCKET"`)
@@ -124,7 +125,7 @@ test('the Wayland supervisor is valid shell', () => {
 	assert.equal(spawnSync('bash', ['-n', '-c', WAYLAND_SUPERVISOR]).status, 0)
 })
 
-test('a Wayland display starts sway headless with its configuration, links its sockets and is healthy', async () => {
+test('a Wayland display starts labwc headless, sets its output, links its socket and is healthy', async () => {
 	const root = mkdtempSync(path.join(tmpdir(), 'displayd-wl-'))
 	const dir = path.join(root, 'ctx', 'w1')
 	// The stub dbus-daemon listens where the display's address says.
@@ -138,22 +139,25 @@ test('a Wayland display starts sway headless with its configuration, links its s
 		for (let i = 0; i < 100 && !existsSync(path.join(dir, 'ready')); i++) await sleep(100)
 		assert.ok(existsSync(path.join(dir, 'ready')), existsSync(path.join(dir, 'supervisor.log')) ? readFileSync(path.join(dir, 'supervisor.log'), 'utf8') : 'not ready')
 		assert.equal(await wl.probe(spec, pgid), true)
-		// sway was started headless, on pixman, with no parent Wayland display to nest in.
-		assert.equal(readFileSync(path.join(dir, 'sway.env'), 'utf8').trim(), 'headless 1 pixman unset')
-		// Its sockets are where the environment says.
-		assert.equal(realpathSync(spec.env.SWAYSOCK), path.join(dir, 'run', 'sway-ipc.1000.4242.sock'))
+		// labwc was started headless, on pixman, with no parent Wayland display to nest in, and this display's startup script.
+		assert.equal(readFileSync(path.join(dir, 'labwc.env'), 'utf8').trim(), 'headless 1 pixman unset')
+		assert.equal(readFileSync(path.join(dir, 'labwc.args'), 'utf8').trim(), `-s ${dir}/startup.sh`)
+		// Its socket is where the environment says.
 		assert.equal(realpathSync(path.join(dir, 'run', 'wayland-1')), path.join(dir, 'run', 'wayland-0'))
+		// The output is the display's geometry.
+		assert.equal(readFileSync(path.join(dir, 'randr.args'), 'utf8').trim(), '--output HEADLESS-1 --custom-mode 1024x768')
 		// XWayland's display is found, and joins the env file for whoever sources it.
 		const env = readFileSync(path.join(dir, 'env'), 'utf8')
 		assert.match(env, /^export WAYLAND_DISPLAY='wayland-1'$/m)
-		assert.match(env, /^export SWAYSOCK='.*\/sway.sock'$/m)
+		assert.match(env, /^export XDG_CURRENT_DESKTOP='XFCE'$/m)
+		assert.doesNotMatch(env, /SWAYSOCK/)
 		assert.match(env, /^export DISPLAY=':7'$/m)
-		// The keyboard and pointer a headless sway lacks are kept by the input helper, on the socket the environment names.
+		// The keyboard and pointer a headless labwc lacks are kept by the input helper, on the socket the environment names.
 		assert.equal(readFileSync(path.join(dir, 'input.args'), 'utf8').trim(), `${fileURLToPath(new URL('../src/wayland-input.py', import.meta.url))} --socket ${spec.env.PIM_INPUT_SOCKET}`)
 		assert.match(env, /^export PIM_INPUT_SOCKET='.*\/input.sock'$/m)
 		assert.equal(statSync(path.join(dir, 'env')).mode & 0o777, 0o600)
-		// The configuration it was started with is the one displayd wrote for this geometry.
-		assert.match(readFileSync(path.join(dir, 'sway.conf.seen'), 'utf8'), /output HEADLESS-1 resolution 1024x768/)
+		// An agent's display has no terminal of its own.
+		assert.equal(existsSync(path.join(dir, 'terminal.args')), false)
 	} finally {
 		await wl.kill(pgid, spec)
 		rmSync(root, { recursive: true, force: true })
@@ -161,7 +165,7 @@ test('a Wayland display starts sway headless with its configuration, links its s
 	assert.equal(wl.isAlive(pgid, spec), false)
 })
 
-test('a Wayland display is unhealthy until sway\'s socket is there, and the X11 probes are not asked for', async () => {
+test('a Wayland display is unhealthy until its socket is there, and the X11 probes are not asked for', async () => {
 	const root = mkdtempSync(path.join(tmpdir(), 'displayd-wl-'))
 	const wl = new RealRunner({ root, env: { PATH: process.env.PATH, HOME: root, DISPLAYD_BACKEND: 'wayland', DISPLAYD_DRIVER_BIN: '/nonexistent' } })
 	const spec = waylandSpec(path.join(root, 'w1'))
@@ -172,29 +176,30 @@ test('a Wayland display is unhealthy until sway\'s socket is there, and the X11 
 	rmSync(root, { recursive: true, force: true })
 })
 
-test('waybar is configured where it is installed, and sway\'s own bar stands in where it is not', () => {
+test('the home is seeded the first time a display starts and never over what it has, and only the primary display opens a terminal', () => {
 	const root = mkdtempSync(path.join(tmpdir(), 'displayd-wl-'))
-	const bin = path.join(root, 'bin')
-	mkdirSync(bin)
-	const make = (PATH) => new RealRunner({ root: path.join(root, 'ctx'), env: { PATH, HOME: root, DISPLAYD_BACKEND: 'wayland' } })
+	const make = (home) => new RealRunner({ root: path.join(root, 'ctx'), env: { PATH: process.env.PATH, HOME: home, DISPLAYD_BACKEND: 'wayland' } })
 	const dir = path.join(root, 'd')
 	mkdirSync(dir)
 	const spec = waylandSpec(dir)
-	make(bin).writeWaylandFiles(spec)
-	assert.match(readFileSync(path.join(dir, 'sway.conf'), 'utf8'), /^bar \{$/m)
-	assert.equal(existsSync(path.join(dir, 'waybar.json')), false)
-	writeFileSync(path.join(bin, 'waybar'), '#!/bin/sh\n', { mode: 0o755 })
-	make(bin).writeWaylandFiles(spec)
-	const conf = readFileSync(path.join(dir, 'sway.conf'), 'utf8')
-	assert.match(conf, new RegExp(`^exec_always waybar -c "${dir}/waybar.json" -s "${dir}/waybar.css"$`, 'm'))
-	assert.doesNotMatch(conf, /^bar \{$/m)
-	assert.deepEqual(JSON.parse(readFileSync(path.join(dir, 'waybar.json'), 'utf8'))['modules-left'], ['custom/terminal', 'custom/browser', 'wlr/taskbar'])
-	// Only the primary desktop opens with a terminal, and floats its windows.
-	assert.doesNotMatch(conf, /^exec foot/m)
-	assert.doesNotMatch(conf, /^for_window \[app_id=".\*"\] floating enable$/m)
-	make(bin).writeWaylandFiles({ ...spec, threadId: 'primary' })
-	const primaryConf = readFileSync(path.join(dir, 'sway.conf'), 'utf8')
-	assert.match(primaryConf, /^exec foot tmux -L pimos new-session -A -s main$/m)
-	assert.match(primaryConf, /^for_window \[app_id=".\*"\] floating enable$/m)
+	const fresh = path.join(root, 'fresh')
+	make(fresh).writeWaylandFiles(spec)
+	assert.ok(existsSync(path.join(fresh, '.config/labwc/rc.xml')))
+	assert.ok(existsSync(path.join(fresh, '.config/xfce4/helpers.rc')))
+	// An agent's display opens empty; the primary one opens the terminal that attaches to tmux.
+	assert.doesNotMatch(readFileSync(path.join(dir, 'startup.sh'), 'utf8'), /xfce4-terminal/)
+	make(fresh).writeWaylandFiles({ ...spec, threadId: 'primary' })
+	assert.match(readFileSync(path.join(dir, 'startup.sh'), 'utf8'), /^exec xfce4-terminal -e "tmux -L pimos new-session -A -s main"$/m)
+	assert.equal(statSync(path.join(dir, 'startup.sh')).mode & 0o777, 0o700)
+	// XDG_CONFIG_HOME is where the configuration goes where it is set.
+	const elsewhere = path.join(root, 'cfg')
+	new RealRunner({ root: path.join(root, 'ctx'), env: { PATH: process.env.PATH, HOME: fresh, XDG_CONFIG_HOME: elsewhere, DISPLAYD_BACKEND: 'wayland' } }).writeWaylandFiles(spec)
+	assert.ok(existsSync(path.join(elsewhere, 'labwc/rc.xml')))
+	// What a person edited stays.
+	writeFileSync(path.join(fresh, '.config/labwc/autostart'), 'my-panel &\n')
+	make(fresh).writeWaylandFiles(spec)
+	assert.equal(readFileSync(path.join(fresh, '.config/labwc/autostart'), 'utf8'), 'my-panel &\n')
+	// A geometry that isn't WIDTHxHEIGHT never reaches the supervisor's command line.
+	assert.throws(() => make(fresh).writeWaylandFiles({ ...spec, geometry: '1x1 --evil' }), /not WIDTHxHEIGHT/)
 	rmSync(root, { recursive: true, force: true })
 })

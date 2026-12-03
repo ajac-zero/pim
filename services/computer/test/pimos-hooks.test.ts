@@ -481,10 +481,35 @@ describe("pim", () => {
 		expect(await pim(["sessions"], { env: { PATH: path.join(scratch, "nothing-here") } })).toMatchObject({ code: 1, err: expect.stringContaining("tmux is not installed") });
 	});
 
+	test("desktop reset: removes the desktop's configuration from the home's, and nothing else", async () => {
+		const home = path.join(scratch, "reset-home");
+		const config = path.join(home, ".config");
+		for (const file of ["xfce4/helpers.rc", "labwc/rc.xml", "tmux/tmux.conf", "mise/config.toml"]) {
+			mkdirSync(path.dirname(path.join(config, file)), { recursive: true });
+			writeFileSync(path.join(config, file), "mine\n");
+		}
+		const reset = await pim(["desktop", "reset"], { env: { HOME: home } });
+		expect(reset).toMatchObject({ code: 0, out: expect.stringContaining(`Removed ${path.join(config, "xfce4")} and ${path.join(config, "labwc")}.`) });
+		expect(existsSync(path.join(config, "xfce4"))).toBe(false);
+		expect(existsSync(path.join(config, "labwc"))).toBe(false);
+		// What else the home has is left alone.
+		expect(existsSync(path.join(config, "tmux/tmux.conf"))).toBe(true);
+		expect(existsSync(path.join(config, "mise/config.toml"))).toBe(true);
+		// Again, there is nothing to remove, which is not a failure. XDG_CONFIG_HOME is where the configuration is where it is set.
+		expect(await pim(["desktop", "reset"], { env: { HOME: home } })).toMatchObject({ code: 0, out: expect.stringContaining("already at its defaults") });
+		mkdirSync(path.join(scratch, "elsewhere", "labwc"), { recursive: true });
+		expect(await pim(["desktop", "reset"], { env: { HOME: home, XDG_CONFIG_HOME: path.join(scratch, "elsewhere") } })).toMatchObject({ code: 0, out: expect.stringContaining(`Removed ${path.join(scratch, "elsewhere", "labwc")}.`) });
+		expect(existsSync(path.join(scratch, "elsewhere", "labwc"))).toBe(false);
+		// Only `reset`; and a home to find the configuration in.
+		expect(await pim(["desktop"], { env: { HOME: home } })).toMatchObject({ code: 2, err: expect.stringContaining("pim desktop reset") });
+		expect(await pim(["desktop", "wipe"], { env: { HOME: home } })).toMatchObject({ code: 2 });
+		expect(await pim(["desktop", "reset"], { env: {} })).toMatchObject({ code: 1, err: expect.stringContaining("neither XDG_CONFIG_HOME nor HOME") });
+	});
+
 	test("--help, no command, an unknown one and a daemon that is not there", async () => {
 		const help = await pim(["--help"]);
 		expect(help.code).toBe(0);
-		for (const word of ["pim send", "pim attach", "pim ask", "pim open", "pim approve", "pim worktree", "pim sessions"]) expect(help.out).toContain(word);
+		for (const word of ["pim send", "pim attach", "pim ask", "pim open", "pim approve", "pim worktree", "pim sessions", "pim desktop reset"]) expect(help.out).toContain(word);
 		expect(await pim([])).toMatchObject({ code: 2, out: expect.stringContaining("Usage:") });
 		expect(await pim(["frobnicate"])).toMatchObject({ code: 2, err: expect.stringContaining('no command "frobnicate"') });
 		expect(await pim(["send", "--wat", "x"])).toMatchObject({ code: 2 });

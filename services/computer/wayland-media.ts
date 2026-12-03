@@ -15,9 +15,9 @@
  * are few of them (a desktop that has not changed since sends none, so its picture is there at once), and otherwise the encoder starts again, which begins with one.
  * A viewer that falls behind (more than `MAX_INFLIGHT` frames not acknowledged) is sent no more frames until its next keyframe.
  *
- * Input goes in through `swaymsg` (the pointer, which sway's own `seat cursor` commands move, press and scroll) and the display's input helper
- * (services/displayd/src/wayland-input.py: the keyboard, with a keymap that stays the same, which GTK's key bindings need); where a display has no helper,
- * through `wtype`. `Injector` is how tests do without them.
+ * Input goes in through the display's input helper (services/displayd/src/wayland-input.py: a virtual pointer, and a virtual keyboard with a keymap that
+ * stays the same, which GTK's key bindings need); where a display has no helper, keys and text go through `wtype`. `Injector` is how tests do without them.
+ * The output is looked at and resized with `wlr-randr`, which labwc, like any wlroots compositor, answers.
  */
 import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
@@ -264,7 +264,7 @@ export type Child = {
 export type WaylandHost = {
 	has(command: string): Promise<boolean>;
 	run(command: string, args: string[], input?: string): Promise<{ code: number; output: string }>;
-	/** Asks the display's input helper for keys or text; false where it can't (there is none, or it has no such key). */
+	/** Asks the display's input helper for keys, text, the pointer or the wheel; false where it can't (there is none, or it has no such key). */
 	input?(request: InputRequest): Promise<boolean>;
 	spawn(command: string, args: string[]): Child;
 	/**
@@ -279,28 +279,48 @@ export type WaylandHost = {
 /** Where `spawnStreaming`'s argument for the video's destination goes. */
 export const VIDEO_URL = "{video}";
 
-/** What the input helper is asked: a key pressed with modifiers held, or text typed. */
-export type InputRequest = { op: "key"; keysym: string; modifiers: Modifier[] } | { op: "text"; text: string };
+/**
+ * What the input helper is asked: a key pressed with modifiers held, text typed, the pointer moved to a pixel of the output (and a button pressed or let go there)
+ * or by pixels, the wheel turned, and the windows listed, focused, maximized or closed.
+ */
+export type InputRequest =
+	| { op: "key"; keysym: string; modifiers: Modifier[] }
+	| { op: "text"; text: string }
+	| { op: "pointer"; x: number; y: number; button?: Button; state?: "down" | "up" }
+	| { op: "move"; dx: number; dy: number }
+	| { op: "wheel"; dx: number; dy: number; x?: number; y?: number }
+	| { op: "windows" }
+	| { op: "activate" | "maximize" | "close"; id: number };
 
-/** The way to the input helper of the display whose socket is `socketPath` (its `PIM_INPUT_SOCKET`): one request on a line, one answer. */
-export function inputHelper(socketPath: string | undefined): (request: InputRequest) => Promise<boolean> {
-	return (request) =>
-		new Promise((resolve) => {
-			if (!socketPath) return resolve(false);
-			const socket = net.connect(socketPath);
-			let answer = "";
-			socket.setTimeout(10_000, () => socket.destroy());
-			socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
-			socket.on("data", (chunk) => (answer += chunk.toString("utf8")));
-			socket.on("error", () => resolve(false));
-			socket.on("close", () => {
-				try {
-					resolve((JSON.parse(answer) as { ok?: boolean }).ok === true);
-				} catch {
-					resolve(false);
-				}
-			});
+/** A window as the input helper lists it (the toplevels of zwlr_foreign_toplevel_management_v1): `states` are `maximized`, `minimized`, `activated` and `fullscreen`. */
+export type ToplevelWindow = { id: number; title: string; app_id: string; states: string[] };
+
+/** What the input helper answers: `ok`, or an `error` that says why not, and for `windows` the list and the output's size. */
+export type InputAnswer = { ok?: boolean; error?: string; output?: Geometry | null; windows?: ToplevelWindow[] };
+
+/** Asks the input helper of the display whose socket is `socketPath` (its `PIM_INPUT_SOCKET`): one request on a line, one answer; undefined where there is none. */
+export function askInputHelper(socketPath: string | undefined, request: InputRequest): Promise<InputAnswer | undefined> {
+	return new Promise((resolve) => {
+		if (!socketPath) return resolve(undefined);
+		const socket = net.connect(socketPath);
+		let answer = "";
+		socket.setTimeout(10_000, () => socket.destroy());
+		socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+		socket.on("data", (chunk) => (answer += chunk.toString("utf8")));
+		socket.on("error", () => resolve(undefined));
+		socket.on("close", () => {
+			try {
+				resolve(JSON.parse(answer) as InputAnswer);
+			} catch {
+				resolve(undefined);
+			}
 		});
+	});
+}
+
+/** The way to the input helper as the host's `input`: whether it did what it was asked. */
+export function inputHelper(socketPath: string | undefined): (request: InputRequest) => Promise<boolean> {
+	return async (request) => (await askInputHelper(socketPath, request))?.ok === true;
 }
 
 /** What every child has: how it exits, and how it is stopped (asked to end, and ended if it doesn't: wf-recorder, waiting for the screen to change, only notices at the next frame). */
@@ -322,7 +342,7 @@ function wrap(child: ReturnType<typeof spawn>): Pick<Child, "onExit" | "kill"> {
 	};
 }
 
-/** The host for the display whose environment is `env` (its `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and `SWAYSOCK`). */
+/** The host for the display whose environment is `env` (its `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and `PIM_INPUT_SOCKET`). */
 export function realHost(env: Record<string, string | undefined>): WaylandHost {
 	const childEnv = { ...process.env, ...env } as NodeJS.ProcessEnv;
 	const warned = new Set<string>();
@@ -403,8 +423,6 @@ export type Injector = {
 	wheel(at: { x: number; y: number } | null, notches: { x: number; y: number }): Promise<void>;
 };
 
-/** sway's names of the pointer's buttons (`seat cursor press`): its first three are the left, middle and right. */
-const BUTTON_NAMES: Record<Button, string> = { left: "button1", middle: "button2", right: "button3" };
 const MAX_TEXT = 1_000;
 /**
  * wtype makes a keyboard of its own for each run and sends the compositor its keymap, which the app in focus reads: a key pressed in the same
@@ -413,18 +431,17 @@ const MAX_TEXT = 1_000;
 const KEYMAP_SETTLE_MS = 30;
 
 /**
- * The injector for a sway display: the display's input helper for the keyboard (`wtype` where it has none), and sway's own `seat cursor` commands
- * for the pointer and the wheel. What a program says when it fails is thrown, for whoever asked (the desktop driver's tools tell the agent; the
- * stream's input is only logged).
+ * The injector for a display: the display's input helper for the keyboard (`wtype` where it has none), the pointer and the wheel. What a program says when
+ * it fails is thrown, for whoever asked (the desktop driver's tools tell the agent; the stream's input is only logged).
  */
-export function swayInjector(host: Pick<WaylandHost, "run" | "input">, seat = "seat0"): Injector {
-	const run = async (command: string, args: string[]) => {
-		const done = await host.run(command, args);
-		if (done.code !== 0) throw new Error(`${command} failed: ${done.output.trim().split("\n").slice(-1)[0] || `exit ${done.code}`}`);
+export function inputInjector(host: Pick<WaylandHost, "run" | "input">): Injector {
+	const wtype = async (args: string[]) => {
+		const done = await host.run("wtype", ["-s", String(KEYMAP_SETTLE_MS), ...args]);
+		if (done.code !== 0) throw new Error(`wtype failed: ${done.output.trim().split("\n").slice(-1)[0] || `exit ${done.code}`}`);
 	};
-	const sway = (commands: string[]) => run("swaymsg", ["--quiet", commands.join("; ")]);
-	const wtype = (args: string[]) => run("wtype", ["-s", String(KEYMAP_SETTLE_MS), ...args]);
-	const at = (x: number, y: number) => `seat ${seat} cursor set ${Math.round(x)} ${Math.round(y)}`;
+	const helped = async (request: InputRequest) => {
+		if (!(await host.input?.(request))) throw new Error("the display's input helper did not do it: the pointer needs it to be running");
+	};
 	return {
 		async key(chord) {
 			if (await host.input?.({ op: "key", keysym: chord.keysym, modifiers: chord.modifiers })) return;
@@ -436,12 +453,8 @@ export function swayInjector(host: Pick<WaylandHost, "run" | "input">, seat = "s
 				if (!(await host.input?.({ op: "text", text: piece }))) await wtype(["--", piece]);
 			}
 		},
-		pointer: (x, y, button) => sway([at(x, y), ...(button ? [`seat ${seat} cursor ${button.state === "down" ? "press" : "release"} ${BUTTON_NAMES[button.button]}`] : [])]),
-		wheel(position, notches) {
-			const axis = (count: number, negative: string, positive: string) => Array.from({ length: Math.abs(count) }, () => `seat ${seat} cursor press ${count < 0 ? negative : positive}`);
-			// button4 to button7 are sway's wheel: up, down, left, right.
-			return sway([...(position ? [at(position.x, position.y)] : []), ...axis(notches.y, "button4", "button5"), ...axis(notches.x, "button6", "button7")]);
-		},
+		pointer: (x, y, button) => helped({ op: "pointer", x: Math.round(x), y: Math.round(y), ...(button ? { button: button.button, state: button.state } : {}) }),
+		wheel: (position, notches) => helped({ op: "wheel", dx: notches.x, dy: notches.y, ...(position ? { x: Math.round(position.x), y: Math.round(position.y) } : {}) }),
 	};
 }
 
@@ -553,7 +566,7 @@ export class WaylandBridge {
 
 	constructor(host: WaylandHost, options: { injector?: Injector; now?: () => number } = {}) {
 		this.#host = host;
-		this.#injector = options.injector ?? swayInjector(host);
+		this.#injector = options.injector ?? inputInjector(host);
 		this.#now = options.now ?? (() => Math.round(performance.now() * 1000));
 	}
 
@@ -601,14 +614,15 @@ export class WaylandBridge {
 	/** What there is to stream with, and the output's size. */
 	async #prepare(): Promise<void> {
 		this.#encoder = (await this.#host.has("wf-recorder")) ? "wf-recorder" : (await this.#host.has("grim")) && (await this.#host.has("ffmpeg")) ? "grim" : null;
-		const outputs = await this.#host.run("swaymsg", ["--raw", "--type", "get_outputs"]);
+		const outputs = await this.#host.run("wlr-randr", ["--json"]);
 		try {
-			const first = (JSON.parse(outputs.output) as { name?: string; current_mode?: { width: number; height: number } }[])[0];
+			const first = (JSON.parse(outputs.output) as { name?: string; modes?: { width: number; height: number; current?: boolean }[] }[])[0];
 			if (first?.name) this.#output = first.name;
-			const size = first?.current_mode ? outputSize(first.current_mode.width, first.current_mode.height) : null;
+			const mode = first?.modes?.find((m) => m.current);
+			const size = mode ? outputSize(mode.width, mode.height) : null;
 			if (size) this.#geometry = size;
 		} catch {
-			// The defaults are sway's own, for a headless output.
+			// The defaults are those of a headless output.
 		}
 	}
 
@@ -637,7 +651,11 @@ export class WaylandBridge {
 			stop = () => child.kill();
 			// A change of the screen makes wf-recorder write its first frame; moving the pointer one pixel and back is one that nobody sees.
 			setTimeout(() => {
-				if (generation === this.#generation && !this.#hasFrames) void this.#host.run("swaymsg", ["--quiet", "seat - cursor move 1 0; seat - cursor move -1 0"]);
+				if (generation !== this.#generation || this.#hasFrames) return;
+				void (async () => {
+					await this.#host.input?.({ op: "move", dx: 1, dy: 0 });
+					await this.#host.input?.({ op: "move", dx: -1, dy: 0 });
+				})();
 			}, NUDGE_AFTER_MS).unref?.();
 		} else {
 			const encoder = this.#host.spawn("ffmpeg", ffmpegArgs());
@@ -810,7 +828,7 @@ export class WaylandBridge {
 	async #resize(width: number, height: number): Promise<void> {
 		const size = outputSize(width, height);
 		if (!size || (size.width === this.#geometry.width && size.height === this.#geometry.height)) return;
-		const done = await this.#host.run("swaymsg", ["--quiet", `output ${this.#output} resolution ${size.width}x${size.height}`]);
+		const done = await this.#host.run("wlr-randr", ["--output", this.#output, "--custom-mode", `${size.width}x${size.height}`]);
 		if (done.code !== 0) return this.#host.warn(`couldn't resize the output: ${done.output.trim()}`);
 		this.#geometry = size;
 		// The encoder was told the old size: a new one starts, and its first keyframe has the new size.

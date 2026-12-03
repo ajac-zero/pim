@@ -35,6 +35,8 @@ Usage:
                                       Make, or reuse, a git worktree at /workspace/.worktrees/<name> and print its
                                       path, so parallel agents never share a git index.
   pim sessions                        List the tmux sessions of this computer (tmux -L pimos) and whether each is attached.
+  pim desktop reset                   Put the desktop back as it first was: removes ~/.config/xfce4 and ~/.config/labwc, which the
+                                      next desktop that starts is given new defaults for (your own settings in them are lost).
   pim event <kind> [json]             Send a pimos.cmd.done, pimos.port.opened or pimos.pane.bell event (for hooks).
   pim --help                          This text.
 
@@ -179,6 +181,8 @@ export async function run(argv: string[], io: CliIo): Promise<number> {
 				return await worktree(words, values, io);
 			case "sessions":
 				return await sessions(io);
+			case "desktop":
+				return await desktop(words, io);
 			case "event": {
 				const [kind, json] = words;
 				if (!kind) throw new Usage("pim event: name the event, as in: pim event pimos.pane.bell '{\"session\":\"work\"}'");
@@ -238,6 +242,27 @@ async function worktree(words: string[], values: { repo?: string | undefined; br
 	if (added.code !== 0) throw new Failure(`pim worktree: git could not make it: ${added.stderr.trim()}`);
 	io.stderr(`pim: made the worktree ${destination} on ${branch}\n`);
 	io.stdout(`${destination}\n`);
+	return 0;
+}
+
+/** The directories of the home's configuration that make up the desktop (displayd's seeded defaults, services/displayd/src/desktop.js). */
+const DESKTOP_CONFIG = ["xfce4", "labwc"];
+
+/** `pim desktop reset`: removes the desktop's configuration, so the next display that starts is seeded with the defaults again; a desktop that is open keeps what it loaded. */
+async function desktop(words: string[], io: CliIo): Promise<number> {
+	if (words.length !== 1 || words[0] !== "reset") throw new Usage("pim desktop: the command is `pim desktop reset`");
+	const config = io.env.XDG_CONFIG_HOME || (io.env.HOME ? path.join(io.env.HOME, ".config") : undefined);
+	if (!config) throw new Failure("pim desktop reset: neither XDG_CONFIG_HOME nor HOME is set.");
+	const removed: string[] = [];
+	for (const name of DESKTOP_CONFIG) {
+		const directory = path.join(config, name);
+		if (!existsSync(directory)) continue;
+		await fs.rm(directory, { recursive: true, force: true });
+		removed.push(directory);
+	}
+	if (removed.length === 0) io.stdout("The desktop has no settings of its own: it is already at its defaults.\n");
+	else io.stdout(`Removed ${removed.join(" and ")}.\n`);
+	io.stdout("The defaults come back when the next desktop starts; one that is open keeps what it loaded.\n");
 	return 0;
 }
 

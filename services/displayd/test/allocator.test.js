@@ -58,13 +58,14 @@ test('the lease carries the display environment', async () => {
 	})
 })
 
-test('under the Wayland backend the lease carries a sway display\'s environment, slot by slot', async () => {
+test('under the Wayland backend the lease carries a labwc display\'s environment, slot by slot', async () => {
 	runner.backend = 'wayland'
 	const a = make()
 	await up(a, 't1')
 	const l = await up(a, 't2')
 	assert.equal(l.env.WAYLAND_DISPLAY, 'wayland-1')
-	assert.equal(l.env.SWAYSOCK, `/fake/displays/${l.id}/sway.sock`)
+	assert.equal(l.env.SWAYSOCK, undefined)
+	assert.equal(l.env.XDG_CURRENT_DESKTOP, 'XFCE')
 	assert.equal(l.env.XDG_RUNTIME_DIR, `/fake/displays/${l.id}/run`)
 	assert.equal(l.env.DBUS_SESSION_BUS_ADDRESS, `unix:path=/fake/displays/${l.id}/bus`)
 	assert.equal(l.env.GTK_MODULES, 'gail:atk-bridge')

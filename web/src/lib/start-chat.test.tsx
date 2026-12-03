@@ -29,6 +29,12 @@ function spies() {
     calls.push(`model:${model?.id}`);
     return { model: model as ModelInfo };
   });
+  vi.spyOn(pim, "chooseSessionThinking").mockImplementation(
+    async (_, level) => {
+      calls.push(`thinking:${level}`);
+      return { level };
+    },
+  );
   vi.spyOn(pimClient, "open").mockImplementation(() => {});
   vi.spyOn(pimClient, "send").mockImplementation(async () => {
     calls.push("send");
@@ -48,6 +54,22 @@ it("sets the chosen model on the new chat before its first message goes", async 
     id: "vision",
   });
   expect(calls).toEqual(["create", "model:vision", "send"]);
+});
+
+it("sets the chosen thinking level on the new chat after its model and before its first message", async () => {
+  const calls = spies();
+  const { result } = renderHook(
+    () =>
+      useStartChat(
+        "a",
+        { provider: "own:home", id: "vision" },
+        undefined,
+        "high",
+      ),
+    { wrapper },
+  );
+  await result.current.start("hello");
+  expect(calls).toEqual(["create", "model:vision", "thinking:high", "send"]);
 });
 
 it("makes no model request when none was chosen", async () => {

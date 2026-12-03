@@ -1,4 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { googleProvider } from "@earendil-works/pi-ai/providers/google";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { describe, expect, it } from "vitest";
 import { codingWakeText } from "../src/coding-wake";
 import { base64UrlDecode, base64UrlEncode } from "../src/encoding";
@@ -6,6 +10,7 @@ import { apiKeyProblem, HARNESS_API_KEYS } from "../src/harnesses";
 import { dispatch, HttpError, match, type Route, routeOf } from "../src/http";
 import { maskCode } from "../src/markdown-code";
 import { redact, redactSecrets } from "../src/redact";
+import { thinkingLevelFor } from "../src/thinking";
 import { pimThemes } from "../src/theme-data/index";
 import { fromPerson, projectEntries, sendProvenance, withProvenance, DELIVERY_REMINDER } from "../src/transcript";
 
@@ -262,5 +267,21 @@ describe("the wake for a coding thread that failed", () => {
 		expect(text).toContain("only if coding_steer reports workspace_not_running");
 		expect(text).not.toContain("retry once");
 		expect(codingWakeText({ ...facts, outcome: "completed", state: "idle" })).not.toContain("workspace_not_running");
+	});
+});
+
+describe("thinkingLevelFor", () => {
+	it("keeps a level the model takes, and otherwise settles on the default as pi-ai's clamp does for every model in its catalog", () => {
+		expect(thinkingLevelFor(["low", "medium", "high"], "high")).toBe("high");
+		expect(thinkingLevelFor([], "high")).toBeUndefined();
+		// The default is low; a model without it moves up first (Gemma has minimal and high), and only then down.
+		expect(thinkingLevelFor(["minimal", "high"], null)).toBe("high");
+		expect(thinkingLevelFor(["minimal"], "xhigh")).toBe("minimal");
+		const models = [anthropicProvider(), openaiProvider(), googleProvider()].flatMap((p) => (p as unknown as { getModels(): any[] }).getModels());
+		for (const model of models) {
+			const levels = getSupportedThinkingLevels(model);
+			expect(thinkingLevelFor(levels, undefined), `${model.provider}/${model.id}`).toBe(clampThinkingLevel(model, "low"));
+			expect(thinkingLevelFor(levels, "xhigh"), `${model.provider}/${model.id}`).toBe(levels.includes("xhigh") ? "xhigh" : clampThinkingLevel(model, "low"));
+		}
 	});
 });

@@ -8,13 +8,15 @@ import { ArtifactIcon } from "~/components/artifact-icon";
 import {
   ModelMark,
   ModelMenuItems,
+  type ThinkingChoice,
   useSessionModel,
 } from "~/components/chat/model-menu";
 import { FileKindIcon } from "~/components/file-kind-icon";
-import { useI18n } from "~/components/i18n";
+import { type TranslationKey, useI18n } from "~/components/i18n";
 import {
   AlertCircle,
   ArrowUp,
+  Brain,
   Camera,
   Check,
   Loader2,
@@ -29,6 +31,7 @@ import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
@@ -104,7 +107,7 @@ export interface ComposerProps {
   draftModel?: Pick<
     ReturnType<typeof useSessionModel>,
     "settings" | "current" | "pinned" | "fallback"
-  > & { choose: ModelChoice };
+  > & { choose: ModelChoice; thinking?: ThinkingChoice | undefined };
   /** The agents in the chat, which an @ offers to mention. */
   mentions?: readonly Agent[];
   /**
@@ -328,7 +331,7 @@ function ComposerInner({
     else drafts.delete(draftKey);
   }, [draftKey, text]);
   const sessionModel = useSessionModel(session ?? "", agent?.id);
-  const { settings, current, pinned, fallback, choose } =
+  const { settings, current, pinned, fallback, choose, thinking } =
     draftModel ?? sessionModel;
   const model = current;
   const seesImages = model?.images ?? false;
@@ -896,14 +899,17 @@ function ComposerInner({
               fallback &&
               agent &&
               (session || draftModel) && (
-                <ModelPicker
-                  settings={settings}
-                  current={current}
-                  pinned={pinned}
-                  fallback={fallback}
-                  choose={choose}
-                  agent={agent}
-                />
+                <>
+                  {thinking && <ThinkingPicker thinking={thinking} />}
+                  <ModelPicker
+                    settings={settings}
+                    current={current}
+                    pinned={pinned}
+                    fallback={fallback}
+                    choose={choose}
+                    agent={agent}
+                  />
+                </>
               )}
             {voice.supported && !hasContent && !showStop && !preparing ? (
               <Button
@@ -1030,6 +1036,71 @@ function ModelPicker({
           fallback={fallback}
           choose={choose.mutate}
         />
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+const THINKING_NAMES: Record<ThinkingChoice["level"], TranslationKey> = {
+  off: "thinkingOff",
+  minimal: "thinkingMinimal",
+  low: "thinkingLow",
+  medium: "thinkingMedium",
+  high: "thinkingHigh",
+  xhigh: "thinkingXhigh",
+  max: "thinkingMax",
+};
+
+/**
+ * The chat's thinking level (reasoning effort), beside the model picker: the
+ * levels its model takes natively, with the one it thinks at now marked.
+ * The choice holds for every turn of this chat until it is changed.
+ */
+function ThinkingPicker({ thinking }: { thinking: ThinkingChoice }) {
+  const { t } = useI18n();
+  const name = t(THINKING_NAMES[thinking.level]);
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          aria-label={t("chooseThinking", { level: name })}
+          disabled={thinking.choose.isPending}
+          className="h-9 shrink-0 gap-1.5 px-2.5 text-[13px] text-muted-foreground max-sm:w-9 max-sm:px-0"
+        >
+          {thinking.choose.isPending ? (
+            <Loader2 className="size-4 animate-spin" />
+          ) : (
+            <Brain className="size-4" />
+          )}
+          <span className="max-sm:hidden">{name}</span>
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="end"
+        side="top"
+        className="w-56 max-w-[calc(100vw-2rem)]"
+      >
+        <DropdownMenuLabel className="font-normal text-muted-foreground text-xs">
+          {t("thinkingForChat")}
+        </DropdownMenuLabel>
+        {thinking.levels.map((level) => (
+          <DropdownMenuItem
+            key={level}
+            onSelect={() => {
+              if (level !== thinking.level) thinking.choose.mutate(level);
+            }}
+            className="min-h-11 gap-3"
+          >
+            <span className="min-w-0 flex-1 truncate">
+              {t(THINKING_NAMES[level])}
+            </span>
+            {level === thinking.level && (
+              <Check className="size-4 text-primary" />
+            )}
+          </DropdownMenuItem>
+        ))}
       </DropdownMenuContent>
     </DropdownMenu>
   );

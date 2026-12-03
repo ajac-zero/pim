@@ -1,4 +1,5 @@
 import type { AgentEvent } from "@earendil-works/pi-durable";
+import type { ThinkingLevel } from "@pim/shared/thinking";
 import type { UiState } from "@pim/ui-lang";
 import { probeServer } from "~/lib/server-capabilities";
 import { fetchSidebar } from "~/lib/v2-link";
@@ -24,6 +25,8 @@ export type Session = {
   unread: boolean;
   /** The model the chat runs on, and whether it was chosen for this chat alone rather than followed from its agent. */
   model?: { model: ModelInfo; override: boolean };
+  /** The thinking level chosen for this chat alone; null follows the default. */
+  thinkingLevel?: ThinkingLevel | null;
   /** Archived by hand, or two weeks without activity with nothing unread or running: listed apart until it is active again. */
   archived?: boolean;
   /** How many tokens the chat's context holds, as of its last answer; the sidebar's rows carry it so a meter follows the chat live. */
@@ -1604,6 +1607,8 @@ export type ModelInfo = {
   name: string;
   /** It can see images sent with a message. */
   images: boolean;
+  /** The reasoning efforts it takes natively, least to most; missing when it has no choice to offer. */
+  thinkingLevels?: ThinkingLevel[];
 };
 
 /** What a person sends: text, or text and images (base64, with their type). */
@@ -2589,6 +2594,12 @@ export const pim = {
         method: "PUT",
         body: JSON.stringify(model ?? { provider: null, id: null }),
       },
+    ),
+  /** Chooses the thinking level (reasoning effort) of one chat, for its next turns; null goes back to the default. */
+  chooseSessionThinking: (session: string, level: ThinkingLevel | null) =>
+    call<{ level: ThinkingLevel | null }>(
+      `/sessions/${encodeURIComponent(session)}/thinking`,
+      { method: "PUT", body: JSON.stringify({ level }) },
     ),
   /** Chooses the model of an agent besides the host in a group chat, for this chat alone; null follows the agent's again. */
   chooseRoomMemberModel: (

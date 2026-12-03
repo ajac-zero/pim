@@ -290,6 +290,37 @@ describe("a v2 chat drawn by the same reducer as v1's", () => {
     expect(sessionOf(row)).not.toHaveProperty("contextTokens");
   });
 
+  it("reads a chat's own thinking level from its summary, and a live row that does not carry it keeps the list's", () => {
+    const row = {
+      chatId: "a",
+      title: "A",
+      busy: false,
+      unread: false,
+      updatedAt: 5,
+    };
+    const chosen = sessionOf({ ...row, summary: { thinkingLevel: "high" } });
+    expect(chosen.thinkingLevel).toBe("high");
+    // The chat went back to the default, or was given a level this app does not know.
+    expect(
+      sessionOf({ ...row, summary: { thinkingLevel: null } }).thinkingLevel,
+    ).toBeNull();
+    expect(
+      sessionOf({ ...row, summary: { thinkingLevel: "extreme" } })
+        .thinkingLevel,
+    ).toBeNull();
+    expect(sessionOf(row)).not.toHaveProperty("thinkingLevel");
+    expect(
+      upsertSession([chosen], sessionOf({ ...row, updatedAt: 6 }))[0]
+        ?.thinkingLevel,
+    ).toBe("high");
+    expect(
+      upsertSession(
+        [chosen],
+        sessionOf({ ...row, updatedAt: 6, summary: { thinkingLevel: null } }),
+      )[0]?.thinkingLevel,
+    ).toBeNull();
+  });
+
   it("reads who started a chat made for a task from its summary", () => {
     const startedBy = {
       session: "a",

@@ -1,3 +1,4 @@
+import { type ThinkingLevel, thinkingLevelFor } from "@pim/shared/thinking";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
@@ -32,6 +33,33 @@ export function ModelMark({
       className={className}
     />
   );
+}
+
+/**
+ * What a chat's thinking level (reasoning effort) picker needs: the levels
+ * the chat's model takes natively, the one it thinks at now, and the means to
+ * choose another. The level is the person's choice when the model takes it,
+ * else the default or the nearest the model takes. None for a model that
+ * has no choice to offer, which has no picker.
+ */
+export type ThinkingChoice = {
+  levels: readonly ThinkingLevel[];
+  level: ThinkingLevel;
+  choose: {
+    mutate: (level: ThinkingLevel) => void;
+    isPending: boolean;
+  };
+};
+
+function thinkingChoice(
+  model: ModelInfo | undefined,
+  chosen: string | null | undefined,
+  choose: ThinkingChoice["choose"],
+): ThinkingChoice | undefined {
+  const levels = model?.thinkingLevels;
+  if (!levels || levels.length < 2) return undefined;
+  const level = thinkingLevelFor(levels, chosen);
+  return level && { levels, level, choose };
 }
 
 /**
@@ -100,12 +128,30 @@ export function useSessionModel(
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["sessions"] }),
     onError: (error) => toast.error(error.message),
   });
+  const chooseThinking = useMutation({
+    mutationFn: (level: ThinkingLevel) =>
+      pim.chooseSessionThinking(sessionId, level),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+    onError: (error) => toast.error(error.message),
+  });
+  const current =
+    find(shown?.model) ?? shown?.model ?? find(own) ?? settings?.model;
   return {
     settings,
-    current: find(shown?.model) ?? shown?.model ?? find(own) ?? settings?.model,
+    current,
     pinned: shown?.override ?? false,
     fallback: find(own) ?? settings?.model,
     choose,
+    // A seat in a group chat has no level of its own to choose.
+    thinking: member
+      ? undefined
+      : thinkingChoice(
+          current,
+          chooseThinking.isPending
+            ? chooseThinking.variables
+            : session?.thinkingLevel,
+          chooseThinking,
+        ),
   };
 }
 
@@ -115,7 +161,9 @@ export function useSessionModel(
  * The choice is kept when the person picks another agent, since every agent
  * runs on the same choices; one no longer offered is dropped, with a note.
  * It has the shape of `useSessionModel`'s, so the same picker shows it;
- * `model` is what to give the chat once it exists, and `reset` forgets it.
+ * `model` and `thinkingLevel` are what to give the chat once it exists, and
+ * `reset` forgets them. A thinking level the model does not take is dropped
+ * when the model changes, and is not given.
  */
 export function useDraftModel(agentId: string | undefined) {
   const { t } = useI18n();
@@ -134,6 +182,7 @@ export function useDraftModel(agentId: string | undefined) {
             choice.provider === model.provider && choice.id === model.id,
         )
       : undefined;
+  const [level, setLevel] = useState<ThinkingLevel | null>(null);
   const chosen = find(picked);
   const stale = Boolean(picked && settings && !chosen);
   useEffect(() => {
@@ -142,18 +191,35 @@ export function useDraftModel(agentId: string | undefined) {
     toast.info(t("modelNoLongerOffered"));
   }, [stale, t]);
   const own = find(agents?.find((agent) => agent.id === agentId)?.model);
+  const current = chosen ?? own ?? settings?.model;
+  const thinking = thinkingChoice(current, level, {
+    mutate: setLevel,
+    isPending: false,
+  });
   return {
     settings,
-    current: chosen ?? own ?? settings?.model,
+    current,
     pinned: Boolean(chosen),
     fallback: own ?? settings?.model,
     choose: {
-      mutate: (model: Pick<ModelInfo, "provider" | "id"> | null) =>
-        setPicked(model && { provider: model.provider, id: model.id }),
+      mutate: (model: Pick<ModelInfo, "provider" | "id"> | null) => {
+        setPicked(model && { provider: model.provider, id: model.id });
+        const next = (model && find(model)) ?? own ?? settings?.model;
+        setLevel((kept) =>
+          kept && next?.thinkingLevels?.includes(kept) ? kept : null,
+        );
+      },
       isPending: false,
     },
+    thinking,
     model: chosen ? { provider: chosen.provider, id: chosen.id } : null,
-    reset: () => setPicked(null),
+    // Only a level the chat's model takes is given to it.
+    thinkingLevel:
+      level && current?.thinkingLevels?.includes(level) ? level : null,
+    reset: () => {
+      setPicked(null);
+      setLevel(null);
+    },
   };
 }
 

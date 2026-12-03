@@ -98,6 +98,21 @@ describe("the PimOS computer's native shell", () => {
 			await runtime.killSession("hooks");
 		} finally { delete process.env.PIM_OS_SOCK; }
 	});
+	it("tells every command and terminal the name its prompt shows as $PIM_USER, cut to letters, digits and . _ -, at most 32, and pim when none is left", async () => {
+		const user = (value: string | undefined) => new PimOsRuntime({ root: base, env: { PATH: "/usr/bin", ...(value === undefined ? {} : { PIM_USER: value }) } }).env().PIM_USER;
+		expect(user("anibal")).toBe("anibal");
+		expect(user("a.b_c-9")).toBe("a.b_c-9");
+		expect(user(undefined)).toBe("pim");
+		expect(user("")).toBe("pim");
+		expect(user("$(id);`x` y")).toBe("idxy");
+		expect(user("!! ??")).toBe("pim");
+		expect(user("a".repeat(40))).toBe("a".repeat(32));
+		process.env.PIM_USER = "anibal";
+		try {
+			expect((await runtime.exec({ command: 'printf "%s" "$PIM_USER"', thread: "chat-1" }, base)).stdout).toBe("anibal");
+		} finally { delete process.env.PIM_USER; }
+		expect((await runtime.exec({ command: 'printf "%s" "$PIM_USER"' }, base)).stdout).toBe("pim");
+	});
 	it("refuses a working directory outside /workspace and kills a timed-out command's whole process group", async () => {
 		await expect(runtime.exec({ command: "true" }, path.dirname(base))).rejects.toThrow("escapes");
 		const started = Date.now();

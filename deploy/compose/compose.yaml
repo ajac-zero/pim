@@ -504,7 +504,8 @@ services:
     tmpfs: ["/tmp:size=512m,mode=1777,exec,nosuid,nodev"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    user: node
+    user: pim
+    hostname: pimos
     working_dir: /workspace
     cpus: 2.0
     mem_limit: 4g
@@ -520,6 +521,8 @@ services:
       DISPLAYD_BACKEND: wayland
       DISPLAYD_DRIVER_BIN: /app/computer/desktop-driver.ts
       PIM_OS_SOCK: /tmp/pimos-hooks.sock
+      # The user name the shell prompt shows before `@pimos`: set it to the space owner's handle.
+      PIM_USER: ${PIM_PIMOS_USER:-pim}
       HOME: /workspace/.home
       XDG_CONFIG_HOME: /workspace/.home/.config
       XDG_CACHE_HOME: /workspace/.home/.cache

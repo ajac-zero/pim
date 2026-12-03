@@ -1,7 +1,6 @@
 // What happens to a chat over its life, end to end on the real stack with a scripted model: read state (an agent's reply makes it unread, reading it clears that, and the
 // sidebar and the chat agree), compaction (a chat that outgrows the model's context is compacted in place by pi, and the next turn runs on the summary), and reset with a
-// handoff (a summary carried into a new chat that continues the old one, which is archived and detaches again when the person writes in it), and a group chat (a room: a
-// seat for each agent, who hears what the person says, answers when mentioned, and speaks into the host chat as "[From Name]").
+// handoff (a summary carried into a new chat that continues the old one, which is archived and detaches again when the person writes in it).
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { App } from "@pim/app/app";

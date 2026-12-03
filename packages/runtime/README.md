@@ -53,7 +53,7 @@ The package implements `@pim/contracts` (`runtime-seam.ts`, `identity.ts`, `db.t
 ## Model
 
 - A **partition** is a conversation family: a conversation and every fork of it. One partition is one pi storage, one
-  Harness, one mutation line and one lease owner. Unrelated chats, group-chat seats, delegated task chats, trigger chats,
+  Harness, one mutation line and one lease owner. Unrelated chats, delegated task chats, trigger chats,
   reviews, visits and post-idle continuations are separate partitions, so a person's active threads run concurrently.
 - **pi ids are one owner-wide namespace.** A `PartitionId` only says where a record is stored. Ids are minted from
   blocks (default 256) leased from `owner_id_allocators`, so minting touches the shared row once per block, gaps are

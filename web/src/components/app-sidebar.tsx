@@ -933,13 +933,6 @@ function SessionRow({
   const starter =
     session.startedBy &&
     agents?.find((candidate) => candidate.id === session.startedBy?.agent.id);
-  // A group chat shows every agent in it, its host first.
-  const chatAgents = [
-    agent,
-    ...(session.room?.members ?? []).map((member) =>
-      agents?.find((candidate) => candidate.id === member.id),
-    ),
-  ].filter((candidate) => candidate !== undefined);
   const queryClient = useQueryClient();
   const title = sessionTitle(session, t);
   const { data: projects } = useQuery(projectsQuery());
@@ -1104,29 +1097,9 @@ function SessionRow({
             {stateBadge}
           </span>
         ) : (
-          chatAgents.length > 0 && (
+          agent && (
             <span className="relative flex shrink-0 items-center">
-              {chatAgents.slice(0, 4).map((member, index) => (
-                <span
-                  key={member.id}
-                  className={cn(
-                    chatAgents.length > 1 &&
-                      "rounded-md bg-sidebar ring-2 ring-sidebar",
-                    index > 0 && "-ml-1.5",
-                  )}
-                >
-                  <AgentIcon
-                    // The crown stays off group rows, where it would crowd the next tile.
-                    agent={
-                      chatAgents.length > 1
-                        ? { ...member, majordomo: false }
-                        : member
-                    }
-                    tile
-                    className="size-5 rounded-md"
-                  />
-                </span>
-              ))}
+              <AgentIcon agent={agent} tile className="size-5 rounded-md" />
               {starter && (
                 <span
                   className="-right-1 -bottom-1 absolute flex rounded-[4px] bg-sidebar ring-1 ring-sidebar"
@@ -1139,11 +1112,6 @@ function SessionRow({
                     tile
                     className="size-2.5 rounded-[3px]"
                   />
-                </span>
-              )}
-              {chatAgents.length > 4 && (
-                <span className="ml-1 text-muted-foreground text-xs">
-                  +{chatAgents.length - 4}
                 </span>
               )}
               {continuedBadge}

@@ -11,7 +11,7 @@ import type { App } from "@pim/app/app";
 import type { Principal } from "@pim/contracts/identity";
 import { transcriptPage } from "@pim/live/projections/snapshots";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
-import { INTRODUCTION, isDeliveryReminder, ROOM_POST, type TranscriptMessage } from "@pim/shared/transcript";
+import { HANDOFF, INTRODUCTION, isDeliveryReminder, type TranscriptMessage } from "@pim/shared/transcript";
 
 type Env = Record<string, string | undefined>;
 type ModelRef = { provider: string; id: string };
@@ -80,8 +80,8 @@ export function conversationText(messages: readonly TranscriptMessage[], limit: 
 		const body = message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n").trim();
 		if (message.role === "user") {
 			if (body === "" || isDeliveryReminder(body) || body.startsWith(INTRODUCTION)) continue;
-			const post = ROOM_POST.exec(body);
-			turns.push(post ? `${post[1]}: ${body.slice(post[0].length).trim()}` : `${body.startsWith("[") ? "Event" : "Person"}: ${body}`);
+			const handoff = HANDOFF.exec(body);
+			turns.push(handoff ? `${handoff[1]}: ${body.slice(handoff[0].length).trim()}` : `${body.startsWith("[") ? "Event" : "Person"}: ${body}`);
 		} else if (message.compaction) {
 			if (body !== "") turns.push(`Earlier in this chat: ${body}`);
 		} else if (message.role === "assistant") {
@@ -264,9 +264,9 @@ export function nameChatsFromFirstMessage(app: App, env: Env): void {
 
 /** Titles a chat that has none from what its person said, and says what the utility model is to name it from, in place of that title; null when the chat keeps the name it has. */
 async function titleFromFirstMessage(app: App, p: Principal, chatId: string, text: string): Promise<{ current: string; conversation: string } | null> {
-	const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT title, kind, room_of FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [chatId])).rows[0])) as { title: string | null; kind: string; room_of: string | null } | undefined;
-	// A visit is a chat in someone else's space, and a seat in a room is not a chat of its own.
-	if (!chat || chat.kind === "visit" || chat.room_of !== null) return null;
+	const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT title, kind FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [chatId])).rows[0])) as { title: string | null; kind: string } | undefined;
+	// A visit is a chat in someone else's space.
+	if (!chat || chat.kind === "visit") return null;
 	const said = `Person: ${text.slice(0, 2_000)}`;
 	if (!chat.title?.trim()) {
 		const current = clipTitle(text);

@@ -16,7 +16,7 @@ export function chatFeedPartitionId(ownerId: string): PartitionId {
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}` as PartitionId;
 }
 
-type FeedRow = ChatColumns & { owner_seq: string; announced_at: Date; chat_id: string; found: boolean; deleted: boolean; seat: boolean; title: string | null; unread: boolean; updated_at: Date | null };
+type FeedRow = ChatColumns & { owner_seq: string; announced_at: Date; chat_id: string; found: boolean; deleted: boolean; title: string | null; unread: boolean; updated_at: Date | null };
 
 export function chatFeedSource(pool: Pool): OutboxSource {
 	/** Owners with a feed that Live can project: an id that is not an owner's is skipped, so one bad row never stops the others. */
@@ -38,8 +38,8 @@ export function chatFeedSource(pool: Pool): OutboxSource {
 			const { rows } = await pool.query<FeedRow>("SELECT * FROM pim_app.live_chat_feed($1, $2, $3)", [ownerId, after, limit]);
 			return rows.map((row): CommitUnit => {
 				const commitSeq = BigInt(row.owner_seq);
-				// A chat that was deleted, or is a room member's seat, is no row of the sidebar: its announcement only moves the watermark.
-				const listed = row.found && !row.deleted && !row.seat;
+				// A chat that was deleted is no row of the sidebar: its announcement only moves the watermark.
+				const listed = row.found && !row.deleted;
 				const events: RuntimeOutboxEvent[] = listed
 					? [{
 						partitionId: partitionId as PartitionId,

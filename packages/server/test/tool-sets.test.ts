@@ -31,9 +31,10 @@ describe("the tools of a Pim agent", () => {
 		expect(registered.filter((n) => /trigger|schedul|watch|connector_event/.test(n)).sort()).toEqual(["trigger", "trigger_computer_grant"]);
 	});
 
-	it("reads another chat, and the part of a group chat before it joined, with one tool", () => {
+	it("reads another chat with one tool", () => {
 		expect(registered).toContain("read_chat");
 		expect(registered).not.toContain("chat_history");
+		expect(registered).not.toContain("remove_from_chat");
 	});
 
 	it("has no tool twice, and every tool an agent handed a task never has exists", () => {

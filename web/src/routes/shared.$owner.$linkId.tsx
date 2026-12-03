@@ -3,8 +3,11 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { AgentIcon } from "~/components/agent-icon";
 import { PimMark } from "~/components/app-sidebar";
-import { AssistantMessage, UserMessage } from "~/components/chat/items";
-import { Speaker } from "~/components/chat/room";
+import {
+  AssistantMessage,
+  Speaker,
+  UserMessage,
+} from "~/components/chat/items";
 import { useI18n } from "~/components/i18n";
 import { Loader2 } from "~/components/icons";
 import { SentWidgets } from "~/components/widgets";
@@ -50,7 +53,7 @@ function SharedChatPage() {
       </main>
     );
   }
-  // A group chat's copy says who wrote each agent's message.
+  // A task chat's copy says who handed over the task.
   const grouped = chat.messages.some(
     (message) => message.role === "agent" && message.from !== undefined,
   );

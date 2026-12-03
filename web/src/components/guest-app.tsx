@@ -504,7 +504,6 @@ function GuestChat({
         <Thread
           sessionId={sessionId}
           synced={synced}
-          host={{ id: agent.id, name: agent.name }}
           view={view}
           pending={pending}
           onDiscard={(content) =>

@@ -7,7 +7,6 @@ import { createRegistry, type HarnessOptions } from "@earendil-works/pi-durable"
 import type { ProcessConfig } from "@pim/contracts/platform";
 import { App } from "@pim/app/app";
 import { startMemoryNap } from "./memory-nap.ts";
-import { installRooms } from "./rooms.ts";
 import { OPENAI_ENDPOINTS } from "@pim/app/chatgpt";
 import { KeyringCrypto } from "@pim/app/crypto";
 import { connect as connectApp } from "@pim/app/db";
@@ -115,7 +114,6 @@ export async function startGate(config: ProcessConfig, env: Env, host: Host, nat
 	const objects = s3Of(config, env);
 	const crypto = keyringFromProcessEnv(env);
 	const app = new App(db, objects, { fetchTools: mcpFetchTools({ fetch, allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }), ...(crypto ? { crypto } : {}), ...(env.PIM_APP_SECRET_KEY ? { appKey: env.PIM_APP_SECRET_KEY } : {}), transcripts: projectedTranscripts(db.pool), ...(chatgptFromEnv(env) ? { chatgpt: chatgptFromEnv(env)! } : {}), allowHttpConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", env, ...(mailerFrom(env) ? { mailer: mailerFrom(env)! } : {}) }).limitSpaces();
-	installRooms(app);
 	// Whether a chat is working a turn is what Live's projection of the sidebar says: it is how a trigger knows its last run is over before it hands on the next.
 	app.triggers.chatBusy = chatBusyOf(app);
 	if (nats) publishRevocations(app, nats);

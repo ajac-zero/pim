@@ -35,7 +35,7 @@ const PUSH_BODY_LENGTH = 240;
 
 const WORD = /[\p{L}\p{N}_]/u;
 
-/** Whether a message mentions the person, as `@` and any of their names, by the rules v1 used for its rooms. */
+/** Whether a message mentions the person, as `@` and any of their names, by the rules v1 used. */
 export function mentionsPerson(text: string, names: readonly string[]): boolean {
 	const keys = names.map((name) => name.toLowerCase()).filter((name) => name !== "");
 	const lower = text.toLowerCase();

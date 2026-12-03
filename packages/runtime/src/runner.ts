@@ -519,9 +519,9 @@ const inputCommand: CommandHandler = async (resident, command, context) => {
 	const conversation = await conversationOf(resident, command, context);
 	let content = (command.payload.content ?? command.payload.text) as Input | undefined;
 	if (content === undefined) throw new CommandRejected(`Command ${command.commandId} has no content`);
-	// A message in a room that is not for this conversation's agent is written into it without waking the agent: it is in its context from its next request.
+	// A message written with `write` goes into the conversation without waking its agent (a hook's words): it is in its context from its next request.
 	if (command.payload.write === true) {
-		await conversation.submit({ type: "write", requestId: command.piRequestId, entry: { kind: "pim.room", model: [{ role: "user", content, timestamp: Date.now() }] } }, context);
+		await conversation.submit({ type: "write", requestId: command.piRequestId, entry: { kind: "pim.write", model: [{ role: "user", content, timestamp: Date.now() }] } }, context);
 		return;
 	}
 	// A run held after its model request failed for good waits for a person: a retry asks the model again without saying the message twice, and a new message goes on with it.

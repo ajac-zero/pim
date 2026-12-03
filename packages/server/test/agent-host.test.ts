@@ -1005,39 +1005,17 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		expect(fired.text).toBe(`[Scheduled task "Report" ${id}] Weekly report`);
 	}, 180_000);
 
-	it("lets the host take agents out of a group chat, lets a late agent read what came before it, and any agent read another chat", async () => {
-		const ada = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Ada'")).rows[0].id as string;
-		const room = (await web.call("POST", "/api/sessions", { title: "Room" })).json.id as string;
-		const chat0 = (await web.call("POST", "/api/sessions", { title: "Alone" })).json.id as string;
-		await say2(room, "first words");
-		expect((await web.call("POST", `/api/sessions/${room}/room/members`, { agent: ada })).status).toBe(201);
-		const seat = (await d.stack.admin.query("SELECT seat_chat_id FROM pim_app.room_members WHERE public_chat_id = $1", [room])).rows[0].seat_chat_id as string;
-		// The room's mode is the person's to set.
-		expect((await web.call("PUT", `/api/sessions/${room}/room`, { mode: "bad" })).status).toBe(400);
-		expect((await web.call("PUT", `/api/sessions/${room}/room`, { mode: "mentions" })).json.room).toMatchObject({ mode: "mentions" });
-		// Ada is mentioned, wakes in her seat, reads what was said before she joined, and answers by mentioning the host, which wakes in its turn.
-		faux.setResponses([toolUse(fauxToolCall("read_chat", {})), toolUse(fauxToolCall("read_chat", { id: room })), toolUse(fauxToolCall("send_to_user", { message: "@Pim over to you" })), toolUse(fauxToolCall("send_to_user", { message: "thanks Ada" }))] as never);
-		expect((await message(room, "@Ada what came before?")).status).toBe(202);
-		await waitFor("Ada's reading", async () => ((await resultsIn(seat, "read_chat")).length === 2 ? true : undefined), 90_000);
-		expect((await resultsIn(seat, "read_chat"))[0]).toContain("The person: first words");
-		expect((await resultsIn(seat, "read_chat"))[1]).toMatch(/^Chat "Room":\n\n/);
-		await waitFor("the host to answer Ada", async () => ((await resultsIn(room, "send_to_user")).length === 2 ? true : undefined), 90_000);
-		await waitFor("Ada's post in the room", async () => ((await said(room)).includes("[From Ada]\\n@Pim over to you") ? true : undefined), 30_000);
-		// The models behind Ada's post come with it from her seat's chat as data beside the message, never in what it says or what the other agents read; the host's own send keeps its own.
-		const projected = (await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position", [room])).rows.map((r) => r.message as { role: string; parts: { text?: string; name?: string; provenance?: { emitter: { provider: string }; contributors: unknown[]; complete: boolean } }[]; provenance?: { emitter: { provider: string }; contributors: unknown[]; complete: boolean } });
-		const post = projected.find((m) => m.role === "user" && m.parts[0]?.text === "[From Ada]\n@Pim over to you");
-		expect(post?.provenance).toMatchObject({ emitter: { provider: "faux" }, complete: true });
-		expect(post?.provenance?.contributors.length).toBeGreaterThan(0);
-		expect(JSON.stringify(post?.parts)).not.toContain("provenance");
-		expect(projected.flatMap((m) => m.parts.filter((p) => p.name === "send_to_user").map((p) => p.provenance?.emitter.provider))).toContain("faux");
-		expect((await web.call("PUT", `/api/sessions/${chat0}/room`, { mode: "open" })).status).toBe(404);
-		// Only the host takes agents out; an agent that is not there is said not to be.
-		faux.setResponses([toolUse(fauxToolCall("remove_from_chat", { agents: ["@Ada", "Nobody"] })), toolUse(fauxToolCall("send_to_user", { message: "removed" }))] as never);
-		expect((await message(room, "thanks, you can go")).status).toBe(202);
-		await waitFor("the removal", async () => ((await resultsIn(room, "remove_from_chat")).length === 1 ? true : undefined), 90_000);
-		expect((await resultsIn(room, "remove_from_chat"))[0]).toBe("Ada left the chat.\nNobody isn't in this chat.");
-		await sentIn(room, 3);
-		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.room_members WHERE public_chat_id = $1", [room])).rows[0].n).toBe(0);
+	it("lets any agent read another of the person's chats by its id", async () => {
+		const earlier = (await web.call("POST", "/api/sessions", { title: "Earlier" })).json.id as string;
+		const later = (await web.call("POST", "/api/sessions", { title: "Later" })).json.id as string;
+		await say2(earlier, "first words");
+		faux.setResponses([toolUse(fauxToolCall("read_chat", { id: earlier })), toolUse(fauxToolCall("read_chat", { id: "not-a-chat" })), toolUse(fauxToolCall("send_to_user", { message: "read it" }))] as never);
+		expect((await message(later, "what came before?")).status).toBe(202);
+		await sentIn(later, 1);
+		const [found, missing] = await resultsIn(later, "read_chat");
+		expect(found).toMatch(/^Chat "Earlier":\n\n/);
+		expect(found).toContain("Person: first words");
+		expect(missing).toBe("The person has no chat with id not-a-chat.");
 	}, 180_000);
 	/** A turn in `chat` for the calls given; the first call that asks a person first is answered as `approve` says, after `during` has seen what was filed. */
 	const turnWith = async (chat: string, calls: ReturnType<typeof fauxToolCall>[], ask?: { action: string; approve: boolean; during?: (filed: { id: string; args: Record<string, any> }) => Promise<void> }) => {

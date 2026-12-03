@@ -13,13 +13,13 @@ import {
   APP_POST,
   compactionText,
   fromPerson,
+  HANDOFF,
   INTRODUCTION,
   isDeliveryReminder,
   type ModelNotice,
   modelNoticesOf,
   NOTICE_PREFIXES,
   type Provenance,
-  ROOM_POST,
   reasoningHeadings,
   withoutFileChanges,
 } from "@pim/shared/transcript";
@@ -41,14 +41,13 @@ import type { AgentTask, ApprovalStatus } from "~/lib/pim-api";
  * function_call / function_call_output.
  */
 
-/** Something Pim fed itself: an approval decision, a scheduled task, a connector event, tasks' answers, who joined a group chat, a reset. */
+/** Something Pim fed itself: an approval decision, a scheduled task, a connector event, tasks' answers, a reset. */
 export type PimNotice = {
   kind:
     | "approval"
     | "schedule"
     | "event"
     | "task"
-    | "room"
     | "coding"
     | "reset"
     | "compaction"
@@ -125,16 +124,8 @@ export type ThreadEntry =
     }
   /** `at` is when Pim gave it, except for a reset. */
   | { key: string; kind: "notice"; notice: PimNotice; at?: number }
-  /** What another agent in a group chat said there, by its name. */
-  | {
-      key: string;
-      kind: "post";
-      from: string;
-      text: string;
-      at: number;
-      /** Who is behind it, carried from the chat where the other agent wrote it; absent when none was kept. */
-      provenance?: Provenance;
-    };
+  /** The task another agent handed over to this chat, by its name. */
+  | { key: string; kind: "handoff"; from: string; text: string; at: number };
 
 export type RunningTool = { callId: string; name: string; output: string };
 
@@ -482,7 +473,7 @@ function blockItem(
   }
 }
 
-/** The provenance the server kept with a message or one of its calls, which the projection carries on the pi message it was put back into. */
+/** The provenance the server kept with one of a message's calls, which the projection carries on the pi message it was put back into. */
 const provenanceOf = (carrier: object): { provenance?: Provenance } => {
   const { provenance } = carrier as { provenance?: Provenance };
   return provenance ? { provenance } : {};
@@ -507,16 +498,15 @@ export function projectMessage(message: Message, key: string): ThreadEntry[] {
       const notice = noticeOf(text);
       if (notice)
         return [{ key, kind: "notice", notice, at: message.timestamp }];
-      const post = ROOM_POST.exec(text);
-      if (post)
+      const handoff = HANDOFF.exec(text);
+      if (handoff)
         return [
           {
             key,
-            kind: "post",
-            from: post[1] as string,
-            text: text.slice(post[0].length),
+            kind: "handoff",
+            from: handoff[1] as string,
+            text: text.slice(handoff[0].length),
             at: message.timestamp,
-            ...provenanceOf(message),
           },
         ];
       // A message a computer app sent for the person is theirs, shown with the app's name in place of the line that says it.
@@ -1147,7 +1137,7 @@ export function layoutThread(
       rows.push({ kind: "entry", key: entry.key, entry });
       continue;
     }
-    if (entry.kind === "notice" || entry.kind === "post") {
+    if (entry.kind === "notice" || entry.kind === "handoff") {
       own(entry);
       continue;
     }
@@ -1267,7 +1257,7 @@ export function conversationMarkdown(
         if (entry.kind === "notice") {
           return `## System\n\n${entry.notice.text || entry.notice.title}`;
         }
-        if (entry.kind === "post") {
+        if (entry.kind === "handoff") {
           return `## Agent: ${heading(entry.from)}\n\n${entry.text}`;
         }
         const item = entry.item as MessageItem;

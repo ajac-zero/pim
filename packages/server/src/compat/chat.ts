@@ -1,6 +1,6 @@
 /**
  * What a signed-in person uses around chatting, in the shapes the web app was written against (v1's `/api`), over V2's services: a chat's
- * activity, cost, tasks, room and ui-block state, memory, files, triggers, the account screens, and the page diagrams are drawn in.
+ * activity, cost, tasks and ui-block state, memory, files, triggers, the account screens, and the page diagrams are drawn in.
  * These routes are tried before the application's own, so where one answers a path that both do, the app's shape wins.
  */
 import { type Reply, type Route, route } from "@pim/app/http";

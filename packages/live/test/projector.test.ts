@@ -91,30 +91,22 @@ live("projections over PostgreSQL", () => {
 		await outbox.commit(P1, ADA, C1, "chat.entry", { entry: send(-1, "c1"), partial: true, provenance: { c1: behind } });
 		await outbox.commit(P1, ADA, C1, "chat.entry", { entry: send(11, "c1"), replaces: "-1", provenance: { c1: behind } });
 		await outbox.entry(P1, ADA, C1, send(12, "c2"));
-		// Another agent's post, with the models behind it carried beside its text.
-		await outbox.commit(P1, ADA, C1, "chat.entry", { entry: user(13, "[From Ada]\nOver to you"), post: behind });
-		await outbox.entry(P1, ADA, C1, user(14, "[From Ada]\nOlder, with nothing kept"));
 		await new Projector(db.pool).drainAll();
 		const whole = (await transcriptPage(db.pool, ADA, C1)).messages;
-		const provenance = (m: (typeof whole)[number]) => (m.role === "assistant" ? m.parts.map((part) => ("provenance" in part ? part.provenance : undefined))[0] : m.provenance);
+		const provenance = (m: (typeof whole)[number]) => (m.role === "assistant" ? m.parts.map((part) => ("provenance" in part ? part.provenance : undefined))[0] : undefined);
 		expect(whole.map((m) => [m.id, provenance(m) ?? null])).toEqual([
 			["10", null],
 			["11", behind],
 			["12", null],
-			["13", behind],
-			["14", null],
 		]);
 		// An older page reads it from the stored row, not from the newest messages around it.
 		const newest = await transcriptPage(db.pool, ADA, C1, { limit: 2 });
 		const older = await transcriptPage(db.pool, ADA, C1, { limit: 2, before: newest.nextBefore });
 		expect(newest.messages.map((m) => [m.id, provenance(m) ?? null])).toEqual([
-			["13", behind],
-			["14", null],
-		]);
-		expect(older.messages.map((m) => [m.id, provenance(m) ?? null])).toEqual([
 			["11", behind],
 			["12", null],
 		]);
+		expect(older.messages.map((m) => [m.id, provenance(m) ?? null])).toEqual([["10", null]]);
 	});
 
 	it("is idempotent: applying commits again, from one projector or two at once, changes nothing", async () => {

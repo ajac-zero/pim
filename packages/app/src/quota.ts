@@ -103,7 +103,7 @@ export class Quota {
 		const limit = (await this.limits(tx, ownerId))[what];
 		if (limit === null) return;
 		const have = what === "sessions"
-			? (await tx.query("SELECT count(*)::int AS n FROM pim_app.conversations WHERE deleted_at IS NULL AND kind IN ('normal', 'group')")).rows[0].n
+			? (await tx.query("SELECT count(*)::int AS n FROM pim_app.conversations WHERE deleted_at IS NULL AND kind = 'normal'")).rows[0].n
 			: (await tx.query("SELECT count(*)::int AS n FROM pim_app.schedules WHERE enabled")).rows[0].n;
 		if (have >= limit) throw new QuotaError(`${limit} ${what}.`);
 	}

@@ -375,7 +375,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 					tool: "shell",
 					args: { command: String(a.command).slice(0, 4000), ...(a.cwd ? { cwd: a.cwd } : {}), summary: "Run a command" },
 					run: async (c) => {
-						const r = await c.call<{ exitCode: number | null; signal: string | null; stdout: string; stderr: string; timedOut?: boolean }>("exec", { command: a.command, controlPrelude: PIM_CLI_SHELL, timeoutMs, maxBytes: COMMAND_OUTPUT_BYTES, thread, ...(a.cwd ? { cwd: a.cwd } : {}) }, timeoutMs + 15_000);
+						const r = await c.call<{ exitCode: number | null; signal: string | null; stdout: string; stderr: string; timedOut?: boolean; cwd?: string }>("exec", { command: a.command, callId: String(api.callId), controlPrelude: PIM_CLI_SHELL, timeoutMs, maxBytes: COMMAND_OUTPUT_BYTES, thread, ...(a.cwd ? { cwd: a.cwd } : {}) }, timeoutMs + 15_000);
 						const request = computerCliRequest(r.stdout, r.exitCode);
 						if (request) {
 							// The control request carries no identity. Its authority is the original shell invocation.
@@ -406,7 +406,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 							}
 						}
 						const status = r.timedOut ? `Stopped after ${timeoutMs / 1000} seconds` : r.exitCode === null ? `Ended by ${r.signal ?? "a signal"}` : `Exit code ${r.exitCode}`;
-						const parts = [status];
+						const parts = [status, `Directory: ${r.cwd ?? a.cwd ?? c.info?.root ?? "$PIM_WORKSPACE"}`];
 						if (r.stdout) parts.push(`stdout:\n${r.stdout}`);
 						if (r.stderr) parts.push(`stderr:\n${r.stderr}`);
 						if (!r.stdout && !r.stderr) parts.push("(no output)");

@@ -176,6 +176,53 @@ describe("a history from before agents answered in plain text", () => {
 		expect(clean.messages[2]).toMatchObject({ toolCallId: "mail", toolName: "email_me", content: [{ text: "Emailed it to a@b.c." }] });
 	});
 
+	// Anthropic refuses a message whose signed thinking was changed, so a message this rewrites or joins goes without its thinking, and one it leaves alone keeps it.
+	describe("with signed thinking", () => {
+		const thought = (n: number) => ({ type: "thinking", thinking: `Thought ${n}.`, thinkingSignature: `sig-${n}` });
+		const redacted = { type: "thinking", thinking: "", thinkingSignature: "opaque", redacted: true };
+		const thinking = (messages: any[]) => messages.flatMap((m) => (m.role === "assistant" ? m.content.filter((b: any) => b.type === "thinking" || b.type === "redacted_thinking") : []));
+
+		it("leaves no thinking on a message that was a send", () => {
+			const clean = withoutSendToUser({ messages: [{ role: "user", content: "hi", timestamp: 1 }, assistant("p", "x", "m", [thought(1), redacted, send("a", { message: "Hello." })], "toolUse"), result("a", "send_to_user"), { role: "user", content: "and?", timestamp: 2 }] });
+			expect(roles(clean.messages)).toEqual(["user", "assistant", "user"]);
+			expect((clean.messages[1] as any).content).toEqual([{ type: "text", text: "Hello." }]);
+		});
+
+		it("leaves no thinking on a message whose private text beside a send went", () => {
+			const clean = withoutSendToUser({ messages: [{ role: "user", content: "hi", timestamp: 1 }, assistant("p", "x", "m", [thought(1), { type: "text", text: "Private." }, send("a", { message: "Hello." })], "toolUse"), result("a", "send_to_user"), { role: "user", content: "and?", timestamp: 2 }] });
+			expect((clean.messages[1] as any).content).toEqual([{ type: "text", text: "Hello." }]);
+		});
+
+		it("leaves no thinking on messages that were joined, and no empty message for the model", () => {
+			const clean = withoutSendToUser({
+				messages: [
+					{ role: "user", content: "hi", timestamp: 1 },
+					assistant("p", "x", "m", [thought(1), send("a", { message: "One." })], "toolUse"),
+					result("a", "send_to_user"),
+					assistant("p", "x", "m", [thought(2), { type: "text", text: "Two." }]),
+					assistant("p", "x", "m", [thought(3), send("b", { message: "x" })], "toolUse"),
+					result("b", "send_to_user", "Not sent: nope", true),
+					{ role: "user", content: "and?", timestamp: 2 },
+				],
+			});
+			expect(roles(clean.messages)).toEqual(["user", "assistant", "user"]);
+			expect(thinking(clean.messages)).toEqual([]);
+			expect((clean.messages[1] as any).content).toEqual([{ type: "text", text: "One." }, { type: "text", text: "Two." }]);
+			// A message with only thinking and a failed send is nothing once the thinking goes, and is left out like any empty answer.
+			const only = withoutSendToUser({ messages: [{ role: "user", content: "hi", timestamp: 1 }, assistant("p", "x", "m", [thought(1), send("b", { message: "x" })], "toolUse"), result("b", "send_to_user", "Not sent: nope", true), { role: "user", content: "and?", timestamp: 2 }] });
+			expect(roles(withoutEmptyAssistants(only).messages)).toEqual(["user"]);
+		});
+
+		it("keeps the thinking of a message it does not touch, even beside ones it rewrites", () => {
+			const kept = assistant("p", "x", "m", [thought(1), { type: "text", text: "Fine." }]);
+			const clean = withoutSendToUser({
+				messages: [{ role: "user", content: "a", timestamp: 1 }, kept, { role: "user", content: "b", timestamp: 2 }, assistant("p", "x", "m", [thought(2), send("a", { message: "Hi." })], "toolUse"), result("a", "send_to_user"), { role: "user", content: "c", timestamp: 3 }],
+			});
+			expect(clean.messages[1]).toBe(kept);
+			expect(thinking(clean.messages)).toEqual([thought(1)]);
+		});
+	});
+
 	it("is the same history when it holds nothing of the old way, and makes the request the provider can take once the empty answers are left out", () => {
 		const plain = { messages: [{ role: "user", content: "hi", timestamp: 1 }, assistant("p", "x", "m", [{ type: "text", text: "Hello." }])] };
 		expect(withoutSendToUser(plain)).toBe(plain);

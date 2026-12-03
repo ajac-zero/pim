@@ -18,10 +18,15 @@ function sentText(args: { message?: unknown; widgets?: unknown }): string {
 	return widgets.length === 0 ? message : `${message}\n\n\`\`\`widget\n${widgets.join("\n")}\n\`\`\``;
 }
 
-/** One assistant message made of two that followed each other: thinking first, as a provider that signs it expects, then the rest in order; what the later one carries (its stop and usage) wins. */
+/**
+ * An assistant message without its thinking. Anthropic signs thinking and refuses a request in which a message that carries it was changed ("thinking or redacted_thinking blocks in
+ * the latest assistant message cannot be modified"), while every provider accepts a history that leaves thinking out. So a message this file rewrites or joins goes without its thinking.
+ */
+const withoutThinking = (message: any): any => ({ ...message, content: message.content.filter((block: any) => block.type !== "thinking" && block.type !== "redacted_thinking") });
+
+/** One assistant message made of two that followed each other, with no thinking; what the later one carries (its stop and usage) wins. */
 function merged(first: any, second: any): any {
-	const content = [...first.content, ...second.content];
-	return { ...second, content: [...content.filter((block) => block.type === "thinking"), ...content.filter((block) => block.type !== "thinking")] };
+	return withoutThinking({ ...second, content: [...first.content, ...second.content] });
 }
 
 export function withoutSendToUser<C extends { messages: any[] }>(context: C): C {
@@ -50,8 +55,7 @@ export function withoutSendToUser<C extends { messages: any[] }>(context: C): C 
 			const text = sentText(block.arguments ?? {});
 			return text.trim() === "" ? [] : [{ type: "text", text }];
 		});
-		const rewritten = { ...message, content, ...(content.some((block: any) => block.type === "toolCall") ? {} : { stopReason: message.stopReason === "toolUse" ? "stop" : message.stopReason }) };
-		out.push(rewritten);
+		out.push(withoutThinking({ ...message, content, ...(content.some((block: any) => block.type === "toolCall") ? {} : { stopReason: message.stopReason === "toolUse" ? "stop" : message.stopReason }) }));
 	}
 	// An assistant message left next to another (a send's result and a reminder went between them) is one message with it.
 	const joined: any[] = [];

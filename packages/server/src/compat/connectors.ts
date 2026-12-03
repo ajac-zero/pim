@@ -1,16 +1,14 @@
 /**
  * The web app's connector screens over `ConnectorService` (`../connector-service.ts`): the directory of connectors, the person's connections (`/api/mcp`), connecting and disconnecting
- * one, where each service sends the browser back after a sign-in (`/mcp/callback/…`), and a native connector's own page and actions (Google Drive's file picker). Ported from v1's
- * `src/space/routes.ts` (`/app-directory`, `/mcp`, `/app-actions`) and `native-apps.ts`.
+ * one, where each service sends the browser back after a sign-in (`/mcp/callback/…`). Ported from v1's `src/space/routes.ts` (`/app-directory`, `/mcp`) and
+ * `native-apps.ts`.
  */
-import { randomBytes } from "node:crypto";
-import { BadRequestError, NotFoundError } from "@pim/app/errors";
+import { BadRequestError } from "@pim/app/errors";
 import { ok, route, type Route } from "@pim/app/http";
 import { publicUrl } from "../agent-tools.ts";
 import { ConnectorService } from "../connector-service.ts";
 import { type Env } from "../native/native.ts";
 import { receiveWatchEvent } from "../watches.ts";
-import { drivePage } from "../native/drive.ts";
 import { customApps } from "./admin-gallery.ts";
 
 const html = (status: number, body: string, headers: Record<string, string> = {}) => ({ status, raw: body, headers: { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff", ...headers } });
@@ -69,25 +67,6 @@ export function connectorScreens(env: Env = process.env): Route[] {
 			const headers = new Headers(Object.entries(req.headers).flatMap(([k, v]) => (typeof v === "string" ? [[k, v] as [string, string]] : [])));
 			const r = await receiveWatchEvent({ app, crypto: app.crypto, transport: transportOf(env), publicUrl: undefined, now: Date.now }, params[0]!, params[1]!, headers, raw);
 			return r.status === 204 ? { status: 204 } : ok(r.body ?? {}, r.status);
-		}),
-		// A native connector's action, for the person in their own browser only, such as Drive's file picker.
-		route("POST", "/api/app-actions/:extension/:app/:action", async ({ app, principal, params, json }) => {
-			const p = await principal();
-			if (p.kind !== "user") throw new BadRequestError("Only the person, signed in to Pim in their browser, can do this");
-			const s = service(app);
-			const ref = `${params[0]}/${params[1]}`;
-			const body = await json();
-			return ok({ result: (await s.act(p, ref, params[2]!, body)) ?? null });
-		}),
-		// The connector's page for the person once connected: Drive's file picker.
-		route("GET", "/app-pages/:extension/:app", async ({ app, principal, params }) => {
-			const p = await principal();
-			const ref = `${params[0]}/${params[1]}`;
-			if (ref !== "google/drive" || !service(app).directory([]).some((d) => d.ref === ref)) throw new NotFoundError("No such page");
-			const nonce = randomBytes(16).toString("base64");
-			const page = drivePage(nonce);
-			void p;
-			return html(200, page.html, { "content-security-policy": page.contentSecurityPolicy, "referrer-policy": "no-referrer" });
 		}),
 	];
 }

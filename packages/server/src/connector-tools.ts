@@ -22,7 +22,7 @@ import { endpointsOf, type Env, nativeApp } from "./native/native.ts";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 
 export type McpTool = { name: string; description?: string; inputSchema?: Record<string, unknown>; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; title?: string }; /** A digest of the tool as the server describes it (`toolDefinition`), kept when the Gate discovers it. */ definition?: string };
-export type ConnectorRow = { id: string; kind: string; name: string; url: string | null; status: string; credential: string | null; /** The directory entry it connects, for a native connector (`google/gmail`). */ appRef?: string | null };
+export type ConnectorRow = { id: string; kind: string; name: string; url: string | null; status: string; credential: string | null; /** The directory entry it connects, for a native connector (`spotify/spotify`). */ appRef?: string | null };
 export type Permission = "off" | "ask" | "on";
 export type PermissionRow = { audience: string; app: string; tool: string; permission: Permission; /** The tool's definition when the choice was made. */ definition?: string | null };
 
@@ -33,7 +33,7 @@ export async function chatApps(runtime: RuntimeDb, ownerId: string, chat: string
 	return (await runtime.read<{ r: { agent: string | null; apps: string[] } }>(ownerId, "SELECT pim_app.runner_chat_apps($1, $2) AS r", [ownerId, chat])).rows[0]!.r;
 }
 
-/** Whether an agent lists a connector: by its id, by the directory entry it connects (`google/gmail`), or by its name, as the Connectors screen shows which agents have it. */
+/** Whether an agent lists a connector: by its id, by the directory entry it connects (`spotify/spotify`), or by its name, as the Connectors screen shows which agents have it. */
 export const listsConnector = (apps: readonly string[], c: Pick<ConnectorRow, "id" | "name" | "appRef">): boolean => apps.includes(c.id) || (c.appRef != null && apps.includes(c.appRef)) || apps.includes(c.name);
 
 /**
@@ -225,7 +225,7 @@ export type ConnectorToolsDeps = {
 	ops: ExternalOperations;
 	owner: unknown;
 	now: () => number;
-	/** The environment the native connectors' service addresses come from (`PIM_GMAIL_API_URL` and the like); the process's own when absent. */
+	/** The environment the native connectors' service addresses come from (`PIM_SPOTIFY_API_URL` and the like); the process's own when absent. */
 	env?: Env;
 	chatOf(conversationId: number | string): Promise<string | null>;
 	principalOf(app: App, chat: string | null): Promise<Principal>;
@@ -261,7 +261,7 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 	}
 	const withBearer = <T>(c: ConnectorRow, run: (bearer: string | null) => Promise<T>): Promise<T> => withCredential(c, (credential) => run(credential.bearer));
 
-	const connectors = async (): Promise<ConnectorRow[]> => (await runtime.read<{ c: ConnectorRow[] }>(ownerId, "SELECT pim_app.runner_connectors($1) AS c", [ownerId])).rows[0]!.c.filter((c) => c.status === "connected" || (c.credential === null && c.kind !== "native" && c.status !== "auth_required"));
+	const connectors = async (): Promise<ConnectorRow[]> => (await runtime.read<{ c: ConnectorRow[] }>(ownerId, "SELECT pim_app.runner_connectors($1) AS c", [ownerId])).rows[0]!.c.filter((c) => (c.kind !== "native" || nativeApp(c.appRef ?? "")) && (c.status === "connected" || (c.credential === null && c.kind !== "native" && c.status !== "auth_required")));
 	const permissions = async (): Promise<PermissionRow[]> => (await runtime.read<{ p: PermissionRow[] }>(ownerId, "SELECT pim_app.runner_tool_permissions($1) AS p", [ownerId])).rows[0]!.p;
 	const toolsOf = (c: ConnectorRow): Promise<McpTool[]> => {
 		// A native connector's tools are Pim's own: nothing to ask a server.
@@ -437,7 +437,7 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 				const nativeTool = c.kind === "native" ? nativeApp(c.appRef ?? "")?.tools.find((t) => t.name === tool.name) : undefined;
 				const endpoints = endpointsOf(deps.env ?? process.env);
 				const run = nativeTool
-					? () => withCredential(c, async (credential) => ({ content: [{ type: "text", text: await nativeTool.execute(args.arguments ?? {}, { bearer: credential.bearer ?? "", bundle: credential.bundle ?? {}, endpoints, fetch: deps.transport.fetch }) }] }))
+					? () => withCredential(c, async (credential) => ({ content: [{ type: "text", text: await nativeTool.execute(args.arguments ?? {}, { bearer: credential.bearer ?? "", endpoints, fetch: deps.transport.fetch }) }] }))
 					: () => withBearer(c, (bearer) => withSession(deps.transport, c.url ?? "", bearer, (rpc) => rpc("tools/call", { name: tool.name, arguments: args.arguments ?? {} }), 30_000));
 				if (readOnly) {
 					const result = await run();

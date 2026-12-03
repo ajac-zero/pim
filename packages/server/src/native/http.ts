@@ -11,14 +11,6 @@ export class ApiError extends Error {
 	}
 }
 
-/** An answer longer than the caller reads. */
-export class TooLarge extends Error {
-	override readonly name = "TooLarge";
-	constructor(readonly maxBytes: number) {
-		super(`The service's answer is larger than ${maxBytes} bytes.`);
-	}
-}
-
 /** At most `maxBytes` of a response's body, and whether there was more; the rest is never read. */
 export async function readBody(response: Response, maxBytes: number): Promise<{ bytes: Uint8Array; truncated: boolean }> {
 	const reader = response.body?.getReader();
@@ -67,8 +59,6 @@ export type Request = {
 	readonly body?: string;
 	/** Whether sending it twice does no harm: GET, HEAD, PUT and DELETE are; others are retried only when this says so. */
 	readonly idempotent?: boolean;
-	/** For `json`: the most bytes of answer it reads (default 2 MiB); a longer one throws `TooLarge`. */
-	readonly maxBytes?: number;
 };
 
 /** How many times a request is sent, at most, when the service is busy or unreachable. */
@@ -128,18 +118,4 @@ export async function call(who: string, fetcher: typeof fetch, bearer: string, u
 		const after = Number(response.headers.get("retry-after"));
 		await wait(Math.min(MAX_WAIT_MS, Number.isFinite(after) && after > 0 ? after * 1000 : BACKOFF_MS * 2 ** (attempt - 1) * (1 + Math.random())));
 	}
-}
-
-/** `call`'s answer as JSON, read up to `maxBytes`; null for an empty one. */
-export async function json<T>(who: string, fetcher: typeof fetch, bearer: string, url: string, allowedBase: string, request: Request = {}): Promise<T | null> {
-	const maxBytes = request.maxBytes ?? 2 * 1024 * 1024;
-	const response = await call(who, fetcher, bearer, url, allowedBase, request);
-	if (Number(response.headers.get("content-length")) > maxBytes) {
-		await response.body?.cancel();
-		throw new TooLarge(maxBytes);
-	}
-	const { bytes, truncated } = await readBody(response, maxBytes);
-	if (truncated) throw new TooLarge(maxBytes);
-	const text = new TextDecoder().decode(bytes);
-	return text === "" ? null : (JSON.parse(text) as T);
 }

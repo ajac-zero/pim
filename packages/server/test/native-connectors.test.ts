@@ -1,6 +1,7 @@
 // The directory's connectors on the real stack, against local stand-ins of the services (no real provider, credential or network): a native connector's OAuth sign-in
-// (Gmail, Spotify, Google Drive) and its tools called by an agent through the Runner, token renewal, revocation on disconnect; and a remote MCP server's own OAuth
-// sign-in (discovery, dynamic registration, PKCE, refresh) that makes an agent's connector tool work with no pasted token.
+// (Spotify) and its tools called by an agent through the Runner, token renewal; Google Workspace's MCP servers, signed in to with the admin's one OAuth client; the Google
+// connectors Pim no longer implements; and a remote MCP server's own OAuth sign-in (discovery, dynamic registration, PKCE, refresh) that makes an agent's connector tool
+// work with no pasted token.
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -8,8 +9,10 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { signWebhook } from "@pim/shared/webhook";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
+import { openString } from "@pim/app/crypto";
 import { MemoryObjectStore } from "@pim/app/objects";
 import type { Process } from "../src/main.ts";
+import { ConnectorService } from "../src/connector-service.ts";
 import { keyringFromProcessEnv } from "../src/roles.ts";
 import { reconcileWatches, renewDue } from "../src/watches.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
@@ -18,10 +21,9 @@ import { type Deployment, base, start, startS3 } from "./support/processes.ts";
 import { createStack, describeWith, freePort, hasNats, startNats, replied, repliesIn } from "./support/stack.ts";
 
 const real = describeWith(hasNats());
-const b64 = (s: string) => Buffer.from(s).toString("base64url");
 
 /**
- * One server standing in for Google, Spotify and a remote MCP server with its own authorization server. Every path says whose it is; every call is recorded so the test can see what
+ * One server standing in for Google's revocation, Spotify and a remote MCP server with its own authorization server. Every path says whose it is; every call is recorded so the test can see what
  * Pim sent (the client, the PKCE verifier, the bearer).
  */
 function providers() {
@@ -31,8 +33,6 @@ function providers() {
 	const live = new Map<string, string>(); // refresh token -> who
 	let tokens = 0;
 	let origin = "";
-	/** What Google grants Drive's client, when a test wants it wrong. */
-	const grant = { drive: "https://www.googleapis.com/auth/drive.file" };
 	const issued = new Set<string>();
 	const subscribed: { name: string; arguments: unknown; delivery: { url: string; secret: string }; cursor: unknown }[] = [];
 	const unsubscribed: { name: string; delivery: { url: string } }[] = [];
@@ -48,7 +48,7 @@ function providers() {
 			const send = (status: number, body: unknown, headers: Record<string, string> = {}) => res.writeHead(status, { "content-type": "application/json", ...headers }).end(typeof body === "string" ? body : JSON.stringify(body));
 			const who = url.pathname.split("/")[1] ?? "";
 			// The sign-in page: it would ask the person, and sends the browser back with a code.
-			if (url.pathname === "/google/auth" || url.pathname === "/spotify/auth" || url.pathname === "/mcpas/authorize") {
+			if (url.pathname === "/spotify/auth" || url.pathname === "/mcpas/authorize") {
 				const redirect = url.searchParams.get("redirect_uri") ?? "";
 				const client = url.searchParams.get("client_id") ?? "";
 				if (who === "mcpas" && !clients.get(client)?.redirects.includes(redirect)) return send(400, { error: "unregistered redirect" });
@@ -60,10 +60,9 @@ function providers() {
 				back.searchParams.set("state", url.searchParams.get("state") ?? "");
 				return void res.writeHead(302, { location: back.toString() }).end();
 			}
-			if (url.pathname === "/google/token" || url.pathname === "/spotify/token" || url.pathname === "/mcpas/token") {
+			if (url.pathname === "/spotify/token" || url.pathname === "/mcpas/token") {
 				const form = new URLSearchParams(raw);
-				const clientId = form.get("client_id") ?? "";
-				const scope = who === "google" ? (clientId === "drive-client" ? grant.drive : "https://www.googleapis.com/auth/gmail.readonly") : who === "spotify" ? "user-read-currently-playing user-read-playback-state user-modify-playback-state" : "";
+				const scope = who === "spotify" ? "user-read-currently-playing user-read-playback-state user-modify-playback-state" : "";
 				const issue = (refresh: string) => {
 					const access = `${who}-at-${++tokens}`;
 					issued.add(access);
@@ -84,13 +83,10 @@ function providers() {
 				live.delete(new URLSearchParams(raw).get("token") ?? "");
 				return send(200, {});
 			}
-			// Gmail, Spotify and Drive's APIs: only a token this stand-in issued is good.
-			if (/^\/(gmail|spotify-api|drive)\//.test(url.pathname)) {
+			// Spotify's API: only a token this stand-in issued is good.
+			if (url.pathname.startsWith("/spotify-api/")) {
 				if (!req.headers.authorization || !issued.has(req.headers.authorization.slice(7))) return send(401, { error: { message: "bad token" } });
-				if (url.pathname === "/gmail/messages") return send(200, { messages: [{ id: "m1", threadId: "t1" }] });
-				if (url.pathname === "/gmail/messages/m1") return send(200, { id: "m1", threadId: "t1", snippet: "Please review", internalDate: "1700000000000", payload: { mimeType: "text/plain", headers: [{ name: "From", value: "Ada <ada@example.test>" }, { name: "Subject", value: "Quarterly plan" }], body: { size: 5, data: b64("Hello") } } });
 				if (url.pathname === "/spotify-api/me/player/currently-playing") return send(200, { is_playing: true, progress_ms: 61_000, item: { name: "Song", uri: "spotify:track:1", duration_ms: 180_000, artists: [{ name: "Band" }], album: { name: "Album" } } });
-				if (url.pathname === "/drive/files/abcdefghij1") return send(200, { id: "abcdefghij1", name: "Notes.txt", mimeType: "text/plain" });
 				return send(404, { error: { message: "no such thing", status: "NOT_FOUND" } });
 			}
 			// A remote MCP server that wants a sign-in (the MCP authorization spec): resource metadata, authorization server metadata, registration, then tools.
@@ -127,7 +123,7 @@ function providers() {
 			send(404, {});
 		});
 	});
-	return { server, log, clients, live, grant, subscribed, unsubscribed, answer, setOrigin: (o: string) => (origin = o), calls: (path: string) => log.filter((l) => l.path === path) };
+	return { server, log, clients, live, subscribed, unsubscribed, answer, setOrigin: (o: string) => (origin = o), calls: (path: string) => log.filter((l) => l.path === path) };
 }
 
 real("native and OAuth connectors", () => {
@@ -181,11 +177,8 @@ real("native and OAuth connectors", () => {
 		// The deployment's OAuth clients, and the services' addresses pointed at the stand-in. The Gate and the Runner run in this process, so they read these.
 		Object.assign(process.env, {
 			PIM_CONNECTOR_ALLOW_PRIVATE: "1",
-			GOOGLE_GMAIL_CLIENT_ID: "gmail-client", GOOGLE_GMAIL_CLIENT_SECRET: "gmail-secret",
-			GOOGLE_DRIVE_CLIENT_ID: "drive-client", GOOGLE_DRIVE_CLIENT_SECRET: "drive-secret", GOOGLE_DRIVE_API_KEY: "key", GOOGLE_DRIVE_APP_ID: "123",
 			SPOTIFY_CLIENT_ID: "spotify-client", SPOTIFY_CLIENT_SECRET: "spotify-secret",
-			PIM_GOOGLE_AUTH_URL: `${at}/google/auth`, PIM_GOOGLE_TOKEN_URL: `${at}/google/token`, PIM_GOOGLE_REVOKE_URL: `${at}/google/revoke`,
-			PIM_GMAIL_API_URL: `${at}/gmail`, PIM_DRIVE_API_URL: `${at}/drive/files`,
+			PIM_GOOGLE_REVOKE_URL: `${at}/google/revoke`,
 			PIM_SPOTIFY_AUTH_URL: `${at}/spotify/auth`, PIM_SPOTIFY_TOKEN_URL: `${at}/spotify/token`, PIM_SPOTIFY_API_URL: `${at}/spotify-api`,
 		});
 		const stack = await createStack();
@@ -202,9 +195,9 @@ real("native and OAuth connectors", () => {
 		origin = `http://127.0.0.1:${d.gatePort}`;
 		process.env.PIM_PUBLIC_URL = origin;
 		chatId = (await web.call("POST", "/api/sessions", { title: "Work" })).json.id;
-		// The majordomo answers this chat, and works with the directory's connectors these tests connect.
+		// The majordomo answers this chat, and works with the connectors these tests connect (google/gmail is one Pim retired: an agent that lists it can still be saved).
 		majordomo = (await web.call("GET", "/api/majordomo")).json.agent.id as string;
-		expect((await web.call("PUT", `/api/agents/${majordomo}`, { apps: ["google/gmail", "google/drive", "spotify/spotify"] })).status).toBe(200);
+		expect((await web.call("PUT", `/api/agents/${majordomo}`, { apps: ["google/gmail", "spotify/spotify"] })).status).toBe(200);
 		runner = await start(d, "runner", { pollMs: 40, providers: () => [faux.provider] }, { PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: stack.url("gate"), ...keys });
 	}, 180_000);
 	afterAll(async () => {
@@ -216,52 +209,29 @@ real("native and OAuth connectors", () => {
 		await d?.stack.drop();
 	}, 60_000);
 
-	it("offers the popular servers always, and a native connector once the deployment's OAuth client is set", async () => {
-		const refs = (await directory()).map((a) => a.ref);
-		expect(refs).toEqual(expect.arrayContaining(["pim.apps/linear", "google/gmail", "google/drive", "spotify/spotify"]));
-		// GitHub's server takes no registration, so it is offered only with the admin's OAuth app.
-		expect(refs).not.toContain("pim.apps/github");
-		expect((await directory()).find((a) => a.ref === "google/drive")).toMatchObject({ url: null });
+	it("offers the popular servers always, a native connector once the deployment's OAuth client is set, and Google Workspace's once the admin's client is", async () => {
+		const refs = async () => (await directory()).map((a) => a.ref);
+		expect(await refs()).toEqual(expect.arrayContaining(["pim.apps/linear", "spotify/spotify"]));
+		// GitHub's server and Google's take no registration, so they are offered only with the admin's OAuth app. Gmail and Drive are no longer Pim's own.
+		const google = ["gmail", "google-calendar", "google-chat", "google-contacts", "google-docs", "google-drive", "google-sheets", "google-slides", "google-tasks"].map((id) => `pim.apps/${id}`);
+		for (const ref of ["pim.apps/github", "google/gmail", "google/drive", ...google]) expect(await refs()).not.toContain(ref);
 		const asked = await web.call("POST", "/api/mcp", { app: "pim.apps/github" });
 		expect(asked.status).toBe(400);
+		expect(JSON.stringify((await web.call("POST", "/api/mcp", { app: "pim.apps/gmail" })).json)).toContain("its admin must set GOOGLE_WORKSPACE_CLIENT_ID, GOOGLE_WORKSPACE_CLIENT_SECRET");
+		Object.assign(process.env, { GOOGLE_WORKSPACE_CLIENT_ID: "workspace-client", GOOGLE_WORKSPACE_CLIENT_SECRET: "workspace-secret" });
+		try {
+			const offered = Object.fromEntries((await directory()).filter((a) => google.includes(a.ref)).map((a) => [a.ref, a.url]));
+			// Every one at /mcp/v1self, where Pim asks before a tool with effects runs; People has no such endpoint.
+			expect(offered).toEqual({
+				...Object.fromEntries(["gmail", "calendar", "chat", "docs", "drive", "sheets", "slides", "tasks"].map((p) => [`pim.apps/${p === "gmail" ? p : `google-${p}`}`, `https://${p}mcp.googleapis.com/mcp/v1self`])),
+				"pim.apps/google-contacts": "https://people.googleapis.com/mcp/v1",
+			});
+			expect(await refs()).not.toContain("pim.apps/github");
+		} finally {
+			delete process.env.GOOGLE_WORKSPACE_CLIENT_ID;
+			delete process.env.GOOGLE_WORKSPACE_CLIENT_SECRET;
+		}
 	});
-
-	it("signs in to Gmail with PKCE, keeps the credential sealed, and an agent searches mail with it", async () => {
-		const started = (await web.call("POST", "/api/mcp", { app: "google/gmail" })).json;
-		expect(started).toMatchObject({ state: "authenticating" });
-		const url = new URL(started.authUrl);
-		expect(started.authUrl.startsWith(`${process.env.PIM_GOOGLE_AUTH_URL}?`)).toBe(true);
-		expect(Object.fromEntries(url.searchParams)).toMatchObject({ client_id: "gmail-client", response_type: "code", redirect_uri: `${origin}/mcp/callback/apps`, code_challenge_method: "S256", access_type: "offline", prompt: "consent", scope: "https://www.googleapis.com/auth/gmail.readonly" });
-		expect(await connection("google/gmail")).toMatchObject({ state: "authenticating", authUrl: started.authUrl });
-		// A return nobody started finds nothing.
-		expect((await web.call("GET", "/mcp/callback/apps?code=x&state=nope")).json).toContain("expired");
-
-		const page = await signIn(started.authUrl);
-		expect(page.status).toBe(200);
-		expect(page.json).toContain("Gmail is connected");
-		// The same return arriving twice finishes once.
-		expect((await web.call("GET", lastReturn)).json).toContain("expired");
-		const connected = await connection("google/gmail");
-		expect(connected).toMatchObject({ state: "ready", authUrl: null, tools: [{ name: "search" }, { name: "get_message" }, { name: "get_thread" }] });
-		const stored = (await d.stack.admin.query("SELECT credential, status, kind, app_ref FROM pim_app.connectors WHERE id = $1", [connected!.id])).rows[0];
-		expect(stored).toMatchObject({ status: "connected", kind: "native", app_ref: "google/gmail" });
-		expect(stored.credential).not.toContain("gmail-secret");
-		expect(stored.credential).not.toContain("rt-google");
-		// All three are read-only, and still off for the majordomo until the person turns them on.
-		expect((await toolsOf(connected!.id)).map((t) => [t.tool, t.permission, t.readOnly])).toEqual([["search", "off", true], ["get_message", "off", true], ["get_thread", "off", true]]);
-		await allow(connected!.id, ["search", "get_message", "get_thread"]);
-
-		await send("find the plan mail", toolUse(fauxToolCall("connector_call", { connector: connected!.id, tool: "search", arguments: { query: "plan" } })));
-		const result = (await results("connector_call"))[0]!;
-		expect(result).toContain("Quarterly plan");
-		expect(result).toContain("Message m1");
-		// The access token was one hour short of nothing (expires in 1 s), so it was renewed with the refresh token first, and the API saw the renewed one.
-		const refreshes = stand.log.filter((l) => l.path === "POST /google/token" && l.body.includes("grant_type=refresh_token"));
-		expect(refreshes.length).toBeGreaterThan(0);
-		expect(refreshes[0]!.body).toContain("client_id=gmail-client");
-		expect(stand.calls("GET /gmail/messages").every((c) => /^Bearer google-at-\d+$/.test(c.auth ?? ""))).toBe(true);
-		expect(stand.calls("GET /gmail/messages").length).toBeGreaterThan(0);
-	}, 180_000);
 
 	it("connects Spotify, whose playback tools run like the rest, and reads what is playing", async () => {
 		const started = (await web.call("POST", "/api/mcp", { app: "spotify/spotify" })).json;
@@ -275,49 +245,113 @@ real("native and OAuth connectors", () => {
 		expect((await results("connector_call")).at(-1)).toContain("Playing: Song by Band · Album (61s of 180s)");
 	}, 120_000);
 
-	it("keeps the files a person picks in Drive, checks each with Google, and lets an agent list them", async () => {
-		const started = (await web.call("POST", "/api/mcp", { app: "google/drive" })).json;
-		expect((await signIn(started.authUrl)).json).toContain("Google Drive is connected");
-		const dir = (await directory()).find((a) => a.ref === "google/drive") as { page?: { url: string } };
-		expect(dir.page?.url).toBe("/app-pages/google/drive");
-		const page = await web.call("GET", "/app-pages/google/drive");
-		expect(page.status).toBe(200);
-		expect(page.json).toContain("Drive files for Pim");
-		const picked = await web.call("POST", "/api/app-actions/google/drive/select", { files: [{ id: "abcdefghij1" }, { id: "zzzzzzzzzz9" }, { id: "bad id" }] });
-		expect(picked.status).toBe(200);
-		expect(picked.json.result.added).toEqual([{ id: "abcdefghij1", name: "Notes.txt", mimeType: "text/plain" }]);
-		expect(picked.json.result.rejected.map((r: { id: string }) => r.id)).toEqual(["zzzzzzzzzz9", "bad id"]);
-		expect((await web.call("POST", "/api/app-actions/google/drive/files", {})).json.result.files).toHaveLength(1);
-		expect((await web.call("POST", "/api/app-actions/google/drive/nothing", {})).status).toBe(404);
-		const c = (await connection("google/drive"))!;
-		await allow(c.id, ["list_files"]);
-		await send("what files?", toolUse(fauxToolCall("connector_call", { connector: c.id, tool: "list_files" })));
-		expect((await results("connector_call")).at(-1)).toContain("Notes.txt [abcdefghij1]");
-		expect((await web.call("POST", "/api/app-actions/google/drive/forget", { id: "abcdefghij1" })).json.result.files).toEqual([]);
+	it("signs in to Google Workspace's MCP servers with the admin's one OAuth client, though they answer before any sign-in", async () => {
+		const clientEnv = { GOOGLE_WORKSPACE_CLIENT_ID: "workspace-client", GOOGLE_WORKSPACE_CLIENT_SECRET: "workspace-secret" };
+		const googleLog: { url: string; auth: string | null; form: URLSearchParams | null }[] = [];
+		const challenges = new Map<string, string>();
+		/** Google as it answers: any caller initializes and lists tools; only a signed-in one calls them; its authorization server has no registration; its metadata offers every scope, the broad ones too. */
+		const google = (async (input: string | URL, init: RequestInit = {}) => {
+			const url = new URL(typeof input === "string" ? input : input.href);
+			const auth = new Headers(init.headers).get("authorization");
+			const form = typeof init.body === "object" && init.body instanceof URLSearchParams ? init.body : null;
+			googleLog.push({ url: `${init.method ?? "GET"} ${url.origin}${url.pathname}`, auth, form });
+			const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+			if (url.pathname.startsWith("/.well-known/oauth-protected-resource/")) return json(200, { resource: `${url.origin}${url.pathname.slice("/.well-known/oauth-protected-resource".length)}`, authorization_servers: ["https://accounts.google.com/"], scopes_supported: ["https://mail.google.com/", "https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/calendar"] });
+			if (url.href === "https://accounts.google.com/.well-known/oauth-authorization-server") return json(200, { issuer: "https://accounts.google.com", authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth", token_endpoint: "https://oauth2.googleapis.com/token", code_challenge_methods_supported: ["plain", "S256"] });
+			if (url.href === "https://oauth2.googleapis.com/token") {
+				const challenge = challenges.get(form?.get("code") ?? "");
+				if (!challenge || createHash("sha256").update(form?.get("code_verifier") ?? "").digest("base64url") !== challenge) return json(400, { error: "invalid_grant" });
+				return json(200, { access_token: "google-access", refresh_token: "google-refresh", expires_in: 3599, token_type: "Bearer", scope: "granted by the person" });
+			}
+			if (init.method === "POST" && url.pathname.startsWith("/mcp/")) {
+				const message = JSON.parse(String(init.body)) as { id?: number; method: string };
+				if (message.id === undefined) return new Response(null, { status: 202 });
+				if (message.method === "tools/call" && auth !== "Bearer google-access") return json(401, { error: "unauthenticated" });
+				return json(200, { jsonrpc: "2.0", id: message.id, result: message.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "StatelessServer", version: "ESF" } } : { tools: [{ name: "search_threads", description: "Search threads", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] } });
+			}
+			return json(404, {});
+		}) as unknown as typeof fetch;
+		const ada = { kind: "user", ownerId, role: "admin", sessionId: "s" } as never;
+		const service = new ConnectorService(app, clientEnv, { fetch: google, allowPrivate: false, check: async (u) => new URL(u) });
+		const directory = service.directory([]);
+
+		// What each asks for is what Google lists for that server, not the broad scopes its metadata offers.
+		const auth = "https://www.googleapis.com/auth/";
+		const expected: Record<string, string[]> = {
+			"pim.apps/gmail": ["gmail.readonly", "gmail.compose", "gmail.modify"],
+			"pim.apps/google-calendar": ["calendar.calendarlist.readonly", "calendar.events.freebusy", "calendar.events.readonly", "calendar.events"],
+			"pim.apps/google-chat": ["chat.spaces.readonly", "chat.memberships.readonly", "chat.messages.readonly", "chat.messages.create", "chat.users.readstate", "chat.users.spacesettings"],
+			"pim.apps/google-contacts": ["directory.readonly", "userinfo.profile", "contacts.readonly"],
+			"pim.apps/google-docs": ["drive.readonly", "drive.file", "documents.readonly", "documents"],
+			"pim.apps/google-drive": ["drive.readonly", "drive.file"],
+			"pim.apps/google-sheets": ["drive.readonly", "drive.file", "spreadsheets.readonly", "spreadsheets"],
+			"pim.apps/google-slides": ["drive.readonly", "drive.file", "presentations.readonly", "presentations"],
+			"pim.apps/google-tasks": ["tasks.readonly", "tasks"],
+		};
+		const started: { ref: string; id: string; authUrl: URL }[] = [];
+		for (const [ref, scopes] of Object.entries(expected)) {
+			const entry = directory.find((a) => a.ref === ref)!;
+			const result = await service.connect(ada, origin, { ref, name: entry.name, url: entry.url }, directory);
+			// The server initialized without a sign-in, yet the connection waits for one instead of being "ready" with tools that fail.
+			expect(result, ref).toMatchObject({ state: "authenticating" });
+			const url = new URL(result.authUrl!);
+			expect(`${url.origin}${url.pathname}`).toBe("https://accounts.google.com/o/oauth2/v2/auth");
+			expect(Object.fromEntries(url.searchParams), ref).toMatchObject({
+				client_id: "workspace-client",
+				response_type: "code",
+				// One address for everyone: a client the admin registered has just one redirect URI.
+				redirect_uri: `${origin}/mcp/callback/apps`,
+				code_challenge_method: "S256",
+				// Without these Google gives a web client no refresh token, and the person signs in again every hour.
+				access_type: "offline",
+				prompt: "consent",
+				resource: entry.url,
+				scope: scopes.map((s) => auth + s).join(" "),
+			});
+			started.push({ ref, id: result.id, authUrl: url });
+		}
+
+		// The person signs in to Gmail: the code is exchanged with the admin's client and its secret, and what is kept renews at Google's token endpoint.
+		const gmail = started.find((s) => s.ref === "pim.apps/gmail")!;
+		challenges.set("code-1", gmail.authUrl.searchParams.get("code_challenge")!);
+		const finished = await service.finish(new URLSearchParams({ code: "code-1", state: gmail.authUrl.searchParams.get("state")! }), null);
+		expect(finished).toEqual({ name: "Gmail", id: gmail.id });
+		const exchange = googleLog.find((l) => l.url === "POST https://oauth2.googleapis.com/token")!.form!;
+		expect(Object.fromEntries(exchange)).toMatchObject({ grant_type: "authorization_code", client_id: "workspace-client", client_secret: "workspace-secret", redirect_uri: `${origin}/mcp/callback/apps`, resource: "https://gmailmcp.googleapis.com/mcp/v1self" });
+		expect((await service.list(ada, directory)).find((c) => c.id === gmail.id)).toMatchObject({ app: "pim.apps/gmail", state: "ready", error: null, tools: [{ name: "search_threads" }] });
+		const sealed = (await d.stack.admin.query("SELECT credential, status FROM pim_app.connectors WHERE id = $1", [gmail.id])).rows[0];
+		expect(sealed.status).toBe("connected");
+		expect(sealed.credential).not.toContain("google-refresh");
+		expect(JSON.parse(await openString(app.crypto, sealed.credential, `connector:${ownerId}/${gmail.id}`))).toMatchObject({ access_token: "google-access", refresh_token: "google-refresh", token_endpoint: "https://oauth2.googleapis.com/token", client_id: "workspace-client", client_secret: "workspace-secret" });
+		// The tools listed after sign-in carried the token.
+		expect(googleLog.filter((l) => l.url === "POST https://gmailmcp.googleapis.com/mcp/v1self").at(-1)!.auth).toBe("Bearer google-access");
+		// Disconnecting one leaves Google's grant, which all nine share; erasing the account revokes it.
+		const revocations = () => googleLog.filter((l) => l.url === "POST https://oauth2.googleapis.com/revoke").map((l) => l.form!.get("token"));
+		for (const s of started) await service.disconnect(ada, s.id);
+		expect(revocations()).toEqual([]);
+		const again = await service.connect(ada, origin, { ref: gmail.ref, name: "Gmail", url: directory.find((a) => a.ref === gmail.ref)!.url }, directory);
+		challenges.set("code-2", new URL(again.authUrl!).searchParams.get("code_challenge")!);
+		await service.finish(new URLSearchParams({ code: "code-2", state: new URL(again.authUrl!).searchParams.get("state")! }), null);
+		await service.revokeAll(ownerId);
+		expect(revocations()).toEqual(["google-refresh"]);
+		await service.disconnect(ada, again.id);
 	}, 120_000);
 
-	it("revokes the grant at the service when a native connector is disconnected", async () => {
-		const c = (await connection("google/gmail"))!;
-		const before = stand.live.size;
-		expect((await web.call("DELETE", `/api/mcp/${c.id}`)).json).toEqual({ deleted: true });
-		expect(stand.calls("POST /google/revoke").length).toBe(1);
-		expect(stand.live.size).toBe(before - 1);
-		expect(await connection("google/gmail")).toBeUndefined();
-		// Connecting it again starts fresh.
-		expect((await web.call("POST", "/api/mcp", { app: "google/gmail" })).json).toMatchObject({ state: "authenticating" });
-	}, 60_000);
-
-	it("refuses a Google sign-in that granted less than the connector asks for", async () => {
-		stand.grant.drive = "https://www.googleapis.com/auth/gmail.readonly";
-		expect((await web.call("DELETE", `/api/mcp/${(await connection("google/drive"))!.id}`)).status).toBe(200);
-		const started = (await web.call("POST", "/api/mcp", { app: "google/drive" })).json;
-		const page = await signIn(started.authUrl);
-		expect(page.json).toContain("didn't connect");
-		const c = (await connection("google/drive"))!;
-		expect(c).toMatchObject({ state: "failed" });
-		expect(c.error).toMatch(/granted more than|didn't grant everything/);
-		expect((await d.stack.admin.query("SELECT credential FROM pim_app.connectors WHERE id = $1", [c.id])).rows[0].credential).toBeNull();
-	}, 60_000);
+	it("keeps a connection to a Google connector Pim no longer implements: it says what replaced it, no agent is offered it, and disconnecting still revokes its grant", async () => {
+		const ada = { kind: "user", ownerId, role: "admin", sessionId: "s" } as never;
+		const { connector } = await app.connectors.create(ada, { kind: "native", name: "Gmail" });
+		await d.stack.admin.query("UPDATE pim_app.connectors SET app_ref = 'google/gmail' WHERE id = $1", [connector.id]);
+		await app.connectors.setCredential(ownerId, connector.id, JSON.stringify({ access_token: "old-access", refresh_token: "old-refresh", expires_at: Date.now() + 3_600_000 }));
+		const listed = (await web.call("GET", "/api/mcp")).json.servers.find((s: { id: string }) => s.id === connector.id);
+		expect(listed).toMatchObject({ app: null, error: "Gmail now connects through Google's own server: disconnect this one, then connect that." });
+		// The majordomo lists google/gmail, which still names this connection: it is neither offered nor reported unreachable.
+		await send("what can you reach?", toolUse(fauxToolCall("connector_tools", {})));
+		expect((await results("connector_tools")).at(-1)!).not.toMatch(/Gmail|unreachable|could not be reached/);
+		// (The credential was sealed with this test's own key, so Pim's disconnect that opens it is this service's, not the Gate's.)
+		await new ConnectorService(app, { PIM_GOOGLE_REVOKE_URL: process.env.PIM_GOOGLE_REVOKE_URL }, { fetch, allowPrivate: true, check: async (u) => new URL(u) }).disconnect(ada, connector.id);
+		expect(stand.calls("POST /google/revoke").map((c) => c.body)).toEqual(["token=old-refresh"]);
+		expect((await web.call("GET", "/api/mcp")).json.servers.find((s: { id: string }) => s.id === connector.id)).toBeUndefined();
+	}, 120_000);
 
 	it("signs in to a remote MCP server by itself: discovery, registration, PKCE, and a tool call with the token", async () => {
 		const started = (await web.call("POST", "/api/mcp", { url: `${standOrigin}/mcp`, name: "Lookup" })).json;
@@ -510,7 +544,7 @@ real("native and OAuth connectors", () => {
 	it("lets an agent find, connect, add and remove connectors, asking the person before it changes anything", async () => {
 		const newAgent = async (name: string, apps: string[] = []) => (await web.call("POST", "/api/agents", { name, description: `${name} helps`, instructions: `You are ${name}.`, apps, contacts: [] })).json.id as string;
 		// An agent connects only the connectors it lists.
-		const listed = ["google/drive", "spotify/spotify"];
+		const listed = ["spotify/spotify"];
 		const [boss, helper] = [await newAgent("Boss"), await newAgent("Helper", listed)];
 		await d.stack.admin.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1, 'majordomo', to_jsonb($2::text)) ON CONFLICT (owner_id, key) DO UPDATE SET value = to_jsonb($2::text)", [ownerId, boss]);
 		const bossChat = (await web.call("POST", "/api/sessions", { title: "Boss", agentId: boss })).json.id as string;
@@ -539,20 +573,21 @@ real("native and OAuth connectors", () => {
 		const appsOf = async (id: string) => (await d.stack.admin.query("SELECT config->'apps' AS apps FROM pim_app.agents WHERE id = $1", [id])).rows[0].apps as string[];
 
 		// Finding, listing and connecting need no approval: the person is only given a link to sign in at.
-		await turn(helperChat, [fauxToolCall("find_connector", { connector: "spotify" }), fauxToolCall("list_connectors", {}), fauxToolCall("connect_connector", { connector: "google/drive" }), fauxToolCall("connect_connector", { connector: "spotify/spotify" }), fauxToolCall("connect_connector", { connector: "nonesuch" }), fauxToolCall("connect_connector", { connector: "google/gmail" })]);
+		await turn(helperChat, [fauxToolCall("find_connector", { connector: "spotify" }), fauxToolCall("list_connectors", {}), fauxToolCall("connect_connector", { connector: "spotify/spotify" }), fauxToolCall("connect_connector", { connector: "nonesuch" }), fauxToolCall("connect_connector", { connector: "pim.apps/linear" })]);
 		expect((await resultsIn(helperChat, "find_connector"))[0]).toMatch(/- Spotify \[id: spotify\/spotify\] \(connected\)/);
 		expect(JSON.parse((await resultsIn(helperChat, "list_connectors"))[0]!)).toEqual(expect.arrayContaining([expect.objectContaining({ app: "spotify/spotify", state: "ready", tools: ["now_playing", "search", "play", "pause"] })]));
 		// The calls of one turn run side by side: what each answered is found by what it says, not by its place.
 		const connects = await resultsIn(helperChat, "connect_connector");
 		const find = (re: RegExp) => connects.find((r) => re.test(r))!;
-		const link = /Give them this link: (\S+)/.exec(find(/Google Drive needs/))?.[1];
-		expect(link).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/google\/auth\?/);
-		// The link is the real one: signing in at it connects the connector.
-		stand.grant.drive = "https://www.googleapis.com/auth/drive.file";
-		expect((await signIn(link!)).json).toContain("Google Drive is connected");
 		expect(find(/^Spotify is already/)).toMatch(/^Spotify is already connected/);
 		expect(find(/nonesuch/)).toMatch(/offers no connector nonesuch/);
-		expect(find(/google\/gmail/)).toMatch(/^This agent doesn't work with google\/gmail; its connectors are Google Drive, Spotify\. /);
+		expect(find(/pim\.apps\/linear/)).toMatch(/^This agent doesn't work with pim\.apps\/linear; its connectors are Spotify\. /);
+		// Disconnected, it gives the link to sign in at, which is the real one: signing in at it connects the connector.
+		expect((await web.call("DELETE", `/api/mcp/${(await connection("spotify/spotify"))!.id}`)).status).toBe(200);
+		await turn(helperChat, [fauxToolCall("connect_connector", { connector: "spotify/spotify" })]);
+		const link = /Give them this link: (\S+)/.exec((await resultsIn(helperChat, "connect_connector")).at(-1)!)?.[1];
+		expect(link).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/spotify\/auth\?/);
+		expect((await signIn(link!)).json).toContain("Spotify is connected");
 
 		// Changing the agent's connectors asks first, every time, and nothing changes before the person says yes.
 		const lookup = (await web.call("POST", "/api/admin/apps", { name: "Lookup two", url: `${standOrigin}/mcp`, description: "Looks things up" })).json.app.id as string;

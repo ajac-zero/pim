@@ -43,6 +43,14 @@ test('the panel has the Applications menu, launchers for the terminal, the brows
 	assert.match(files['panel/launcher-5/files.desktop'], /^Icon=system-file-manager$/m)
 })
 
+test('xfsettingsd is told to leave the outputs alone: it neither opens the display dialog nor applies a profile, and there is no profile to resume', () => {
+	const displays = desktopDefaults().xfce4['xfconf/xfce-perchannel-xml/displays.xml']
+	assert.match(displays, /<channel name="displays" version="1.0">/)
+	assert.match(displays, /name="Notify" type="int" value="0"/)
+	assert.match(displays, /name="AutoEnableProfiles" type="int" value="0"/)
+	assert.doesNotMatch(displays, /ActiveProfile|name="Default"/)
+})
+
 test('the wallpaper is a PNG seeded beside labwc\'s autostart, which paints it with swaybg after xfdesktop is up', () => {
 	const labwc = desktopDefaults().labwc
 	assert.deepEqual([...labwc['wallpaper.png'].subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])

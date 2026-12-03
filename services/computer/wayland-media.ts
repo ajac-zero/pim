@@ -828,7 +828,7 @@ export class WaylandBridge {
 	async #resize(width: number, height: number): Promise<void> {
 		const size = outputSize(width, height);
 		if (!size || (size.width === this.#geometry.width && size.height === this.#geometry.height)) return;
-		const done = await this.#host.run("wlr-randr", ["--output", this.#output, "--custom-mode", `${size.width}x${size.height}`]);
+		const done = await this.#host.run("wlr-randr", ["--output", this.#output, "--on", "--custom-mode", `${size.width}x${size.height}`]);
 		if (done.code !== 0) return this.#host.warn(`couldn't resize the output: ${done.output.trim()}`);
 		this.#geometry = size;
 		// The encoder was told the old size: a new one starts, and its first keyframe has the new size.

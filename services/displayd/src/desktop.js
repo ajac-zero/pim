@@ -196,6 +196,15 @@ const TERMINAL_XML = xml(`<channel name="xfce4-terminal" version="1.0">
   ${property('color-palette', 'string', '#1e2129;#cc575d;#39b252;#d4a84f;#5294e2;#a272c4;#34b5b5;#d3dae3;#505666;#e0757b;#5ccd73;#e6c068;#79adf0;#b98fd6;#58cfcf;#ffffff')}
 </channel>`)
 
+// xfsettingsd manages the outputs of every display it starts on: by default (Notify=1, AutoEnableProfiles=3) it opens xfce4-display-settings for a new output, which saves a
+// profile named Default, and applies a saved profile to the outputs. On a display's only output (HEADLESS-1, with no make, model or serial) that can leave it disabled, so
+// wf-recorder captured nothing and the desktop never connected. The output's size is displayd's (wlr-randr), so xfsettingsd is told to leave outputs alone, and there is
+// no ActiveProfile for it to resume.
+const DISPLAYS_XML = xml(`<channel name="displays" version="1.0">
+  ${property('Notify', 'int', 0)}
+  ${property('AutoEnableProfiles', 'int', 0)}
+</channel>`)
+
 // Xfce's preferred applications (helpers.rc): the ids are exo helpers, which deploy/Dockerfile.pimos installs for the terminal that attaches to tmux and for the browser.
 const HELPERS_RC = `TerminalEmulator=pim-terminal
 WebBrowser=pim-chromium
@@ -214,6 +223,7 @@ export function desktopDefaults() {
 			'xfconf/xfce-perchannel-xml/xfce4-panel.xml': PANEL_XML,
 			'xfconf/xfce-perchannel-xml/xsettings.xml': XSETTINGS_XML,
 			'xfconf/xfce-perchannel-xml/xfce4-terminal.xml': TERMINAL_XML,
+			'xfconf/xfce-perchannel-xml/displays.xml': DISPLAYS_XML,
 		},
 	}
 }

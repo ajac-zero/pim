@@ -633,7 +633,7 @@ describe("the Wayland bridge", () => {
 		encode(r, keyframe);
 		viewer.send("resize", { width_px: 1001, height_px: 601 });
 		await vi.advanceTimersByTimeAsync(10);
-		expect(r.runs.at(-1)).toEqual({ command: "wlr-randr", args: ["--output", "HEADLESS-2", "--custom-mode", "1000x600"] });
+		expect(r.runs.at(-1)).toEqual({ command: "wlr-randr", args: ["--output", "HEADLESS-2", "--on", "--custom-mode", "1000x600"] });
 		expect(r.encoders()).toHaveLength(2);
 		expect(r.encoders()[0]?.child.killed).toBe(true);
 		encode(r, keyframe, delta);

@@ -12,9 +12,19 @@ const mountains = "m4 15 5-5 5 5 3-3 3 3M16 7h.01";
 const user = [circle(12, 6.5, 3), "M5 18q0-6 7-6t7 6v1H5Z"];
 const plug = "M6 8h12v4a6 6 0 0 1-12 0Z";
 const chevron = (d) => line(d);
+// A pushpin: a tall head on a wide collar, with the needle below.
+const pin = (strokes) => ({ bodies: [box(8.8, 3, 6.4, 8, 1.2), box(5.5, 9.5, 13, 4, 1.5)], strokes });
+// Two open capsule halves and the bar between them, turned by `deg` around the icon's center.
+const links = (deg, half, r) => {
+  const a = (deg * Math.PI) / 180;
+  const p = (x, y) => [12 + x * Math.cos(a) - y * Math.sin(a), 11 + x * Math.sin(a) + y * Math.cos(a)].map((n) => +n.toFixed(2)).join(" ");
+  const c = r - half;
+  const e = 2.6;
+  return line(`M${p(-e, r)}L${p(c, r)}A${r} ${r} 0 0 1 ${p(c, -r)}L${p(-e, -r)}M${p(e, -r)}L${p(-c, -r)}A${r} ${r} 0 0 1 ${p(-c, r)}L${p(e, r)}M${p(c, 0)}L${p(-c, 0)}`);
+};
 
 export const utilities = {
-  Activity: line("M3 12h4l3-7 4 13 3-6h4"),
+  Activity: { bodies: [], solid: "M2.4 11.5h4.2l3.2-8.8 4.2 17.1 3-8.3h4.6", strokes: "" },
   AlertCircle: body(circle(12, 10.5, 8), "M12 6.5v5m0 3h.01"),
   AppWindow: body(window, "M3.5 8h17M7 6h.01m3 0h.01"),
   Archive: { bodies: [box(3, 3.5, 18, 4, 1), box(5, 7.5, 14, 11, 1)], strokes: "M10 11.5h4" },
@@ -38,26 +48,26 @@ export const utilities = {
   CornerDownRight: line("M5 4v6q0 3 3 3h11m-5-5 5 5-5 5"),
   CornerDownLeft: line("M19 4v6q0 3-3 3H5m5-5-5 5 5 5"),
   Clock: body(circle(12, 10.5, 8), "M12 5.5v5l3 2"),
-  Package: body("m12 2.5 8 4.5v9l-8 4-8-4V7Z", "m4.5 7.3 7.5 4 7.5-4M12 11.5v8M8 5l8 4.5"),
+  Package: body("m12 2.5 8 4.5v9l-8 4-8-4V7Z", "m4.5 7.3 7.5 4 7.5-4M12 11.5v8"),
   Code: line("m7 6-5 5 5 5m10-10 5 5-5 5M14 3l-4 16"),
   Compass: body(circle(12, 10.5, 8), "m15.5 7-2 5-5 2 2-5Z"),
   Contact: body(box(4, 3, 16, 16), "M2.5 7h3m-3 8h3M9 15q3-4 6 0M12 7a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z"),
-  Copy: { bodies: [box(8, 6.5, 12, 12)], strokes: "M15 3H5q-2 0-2 2v10" },
+  Copy: { bodies: [box(8, 7.5, 13, 13)], strokes: "M14.5 3.5H6q-2 0-2 2V14" },
   Download: line("M12 3v11m-5-5 5 5 5-5M4 15v4h16v-4"),
-  Pin: body("M8 3h8l-1 6 3 4v2H6v-2l3-4Z", "M12 16v5"),
-  PinOff: body("M8 3h8l-1 6 3 4v2H6v-2l3-4Z", "M12 16v5M3 2l18 19"),
+  Pin: pin("M12 14v7"),
+  PinOff: pin("M12 14v7M3 2l18 19"),
   ExternalLink: line("M19 12v6H4V4h6m3-1h8v8M11 13 21 3"),
   Eye: body("M2.5 11Q12-2 21.5 11 12 24 2.5 11Z", circle(12, 11, 3)),
   FileCode2: body(file, `${fold}m-7.5 3-2 2 2 2m4-4 2 2-2 2`),
   Workflow: { bodies: [box(3, 3, 6, 5, 1), box(15, 14, 6, 5, 1)], strokes: "M6 10v6h7m-3-3 3 3-3 3M9 5.5h9V12" },
-  FileArchive: body(file, `${fold}M10 4h1m0 3h1m-2 3h1m0 3h1m-2 3h2`),
-  FileAudio: body(file, `${fold}M13 10v5m0-4 2 1m-2 3c-4-2-4 3-1 2Z`),
+  FileArchive: body(file, `${fold}M12 11v4`),
+  FileAudio: body(file, `${fold}M13.5 10.5v6m0-6 2.5 1M10.5 16.5h3`),
   FileIcon: body(file, fold),
   FileImage: body(file, `${fold}M8 15l2-3 5 4M8 8h.01`),
-  FileSpreadsheet: body(file, `${fold}M8 11h7m-7 4h7M11 9.5v7`),
+  FileSpreadsheet: body(file, `${fold}M8 11h7m-7 4h7M11.5 11v4`),
   FileText: body(file, `${fold}M8 11h7m-7 4h5`),
   FileVideo: body(file, `${fold}M9 10.5l5 3-5 3Z`),
-  FoldVertical: line("M4 3h16M7 6l5 4 5-4M12 4v6M7 16l5-4 5 4M12 12v7M4 20h16"),
+  FoldVertical: line("M12 2.8V6.4M8.8 3.4l3.2 3 3.2-3M12 19.2V15.6M8.8 18.6l3.2-3 3.2 3M4 11h16"),
   Folder: body("M3 6q0-2 2-2h5l2 3h7q2 0 2 2v8q0 2-2 2H5q-2 0-2-2Z"),
   FolderInput: body("M3 6q0-2 2-2h5l2 3h7q2 0 2 2v8q0 2-2 2H5q-2 0-2-2Z", "M8.5 13h7m-3-3 3 3-3 3"),
   FolderPlus: body("M3 6q0-2 2-2h5l2 3h7q2 0 2 2v8q0 2-2 2H5q-2 0-2-2Z", "M12 10.5v5m-2.5-2.5h5"),
@@ -67,7 +77,7 @@ export const utilities = {
   ImagePlus: body(image, `${mountains}M9 4V1.5M7.5 3h3`),
   KeyRound: body("M9.5 13a5.5 5.5 0 1 1 3-3L21 18l-3 2-2-2v-2h-2Z", "M7 6.5h.01"),
   Lock: body(box(5, 9, 14, 10), "M8 9V6a4 4 0 0 1 8 0v3M12 13v2"),
-  Link2: line("m10 7 2-2a5 5 0 0 1 7 7l-2 2M7 9l-2 2a5 5 0 0 0 7 7l2-2m-6-2 8-8"),
+  Link2: links(0, 9.5, 5),
   ListChecks: line("m3 6 1.5 1.5L7 5m-4 7 1.5 1.5L7 11m-4 7 1.5 1.5L7 17M11 6h10m-10 6h10m-10 6h10"),
   ListFilter: line("M3 5h18M6 11h12m-9 6h6"),
   Loader2: line("M12 3a8 8 0 1 1-8 8"),
@@ -104,7 +114,7 @@ export const utilities = {
   ShieldAlert: body(shield, "M12 7v5m0 3h.01"),
   ScrollText: body("M6 3h13v13q0 3-3 3H5q-3 0-3-3v-2h4Z", "M6 3Q3 3 3 6v3h3M6 14h8v2q0 3 2 3M9 7h7m-7 3h5"),
   ShieldCheck: body(shield, "m8.5 11 2.5 2.5 5-5"),
-  SlidersHorizontal: { bodies: [circle(9, 6, 2), circle(16, 16, 2)], strokes: "M3 6h3m6 0h9M3 16h10m6 0h2" },
+  SlidersHorizontal: { bodies: [circle(16, 6, 2.8), circle(8, 15.5, 2.8)], strokes: "M3 6h7.5M13.5 15.5H21" },
   Smartphone: body(box(6.5, 2.5, 11, 17, 2), "M10 5h4m-2 11h.01"),
   Square: body(box(4, 3, 16, 16)),
   Sun: { bodies: [circle(12, 10.5, 4)], strokes: "M12 1.5v2m0 14v2m-9-9h2m14 0h2M5.5 4l1.5 1.5m10 10 1.5 1.5m0-13L17 5.5m-10 10L5.5 17" },

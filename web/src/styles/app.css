@@ -144,7 +144,7 @@
 :where(button, [role="button"], a[href], [role="menuitem"], [role="tab"], summary):is(:active, [aria-pressed="true"]):not(:disabled, [aria-disabled="true"]) .pim-icon:not([data-pressed="false"]) {
   --pim-icon-rest: none;
   --pim-icon-press: inline;
-  --pim-icon-shift: 2px;
+  --pim-icon-shift: 1.55px;
 }
 
 @layer base {

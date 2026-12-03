@@ -6,8 +6,8 @@ import { PaperOffset } from "paperjs-offset";
 import { utilities } from "./slab-utilities.mjs";
 import { symbols } from "./slab-symbols.mjs";
 
-export const SW = 2.0;
-export const DEPTH = 2.0;
+export const SW = 1.85;
+export const DEPTH = 1.55;
 paper.setup(new paper.Size(24, 24));
 
 // This is a vertical sweep, not the union of just its two endpoints.
@@ -28,9 +28,17 @@ export const drawings = Object.fromEntries(
   Object.entries({ ...utilities, ...symbols }).sort(([a], [b]) => a.localeCompare(b)),
 );
 export const geometry = {};
-for (const [name, { bodies, strokes }] of Object.entries(drawings)) {
+for (const [name, { bodies, strokes, solid }] of Object.entries(drawings)) {
   let frame = "";
   let pressed = "";
+  if (solid) {
+    // An open line that gets the same slab as a closed body: its stroked outline, filled and extruded.
+    const line = new paper.Path(solid);
+    const outline = PaperOffset.offsetStroke(line, SW / 2, { cap: "round", join: "round" });
+    line.remove();
+    frame = extrudeDown(outline, DEPTH, 16).getPathData(undefined, 4);
+    pressed = outline.getPathData(undefined, 4);
+  }
   if (bodies.length) {
     for (const d of bodies) {
       const path = new paper.CompoundPath(d);
@@ -55,7 +63,7 @@ for (const [name, { bodies, strokes }] of Object.entries(drawings)) {
     pressed = pressedFrame.getPathData(undefined, 4);
     if (!frame || !pressed) throw new Error(`${name} generated an empty frame`);
   }
-  geometry[name] = { frame, pressed, strokes };
+  geometry[name] = { frame, pressed, strokes: strokes ?? "" };
   paper.project.activeLayer.removeChildren();
 }
 

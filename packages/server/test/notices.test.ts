@@ -49,13 +49,17 @@ afterAll(async () => {
 });
 
 describe("what changed in a person's space, told to their open apps", () => {
-	it("announces empty project creation, rename and deletion only to its owner's tabs", async () => {
+	it("announces empty project creation, rename, move and deletion only to its owner's tabs", async () => {
 		const project = await app.db.owner(ada, async (tx) => (await tx.query("INSERT INTO pim_app.projects (id, owner_id, name) VALUES (gen_random_uuid(), $1, 'Research') RETURNING id", [ada])).rows[0].id);
 		await until("project creation", () => notices(ada, "projects").length === 1);
 		await app.db.owner(ada, (tx) => tx.query("UPDATE pim_app.projects SET name = 'Renamed' WHERE id = $1", [project]));
 		await until("project rename", () => notices(ada, "projects").length === 2);
-		await app.db.owner(ada, (tx) => tx.query("DELETE FROM pim_app.projects WHERE id = $1", [project]));
-		await until("empty project deletion", () => notices(ada, "projects").length === 3);
+		const inside = await app.db.owner(ada, async (tx) => (await tx.query("INSERT INTO pim_app.projects (id, owner_id, name, parent_id) VALUES (gen_random_uuid(), $1, 'Inside', $2) RETURNING id", [ada, project])).rows[0].id);
+		await until("subfolder creation", () => notices(ada, "projects").length === 3);
+		await app.db.owner(ada, (tx) => tx.query("UPDATE pim_app.projects SET parent_id = NULL WHERE id = $1", [inside]));
+		await until("folder move", () => notices(ada, "projects").length === 4);
+		await app.db.owner(ada, (tx) => tx.query("DELETE FROM pim_app.projects WHERE id = ANY($1::uuid[])", [[project, inside]]));
+		await until("empty project deletion", () => notices(ada, "projects").length === 6);
 		expect(notices(bob, "projects")).toEqual([]);
 	});
 	it("tells of an approval filed and decided, with what the app reads of it, and only its owner", async () => {

@@ -357,9 +357,8 @@ describe("the web app's apps, gallery and admin routes", () => {
 		const attachment = await app.objects.put(p as never, { bytes: new Uint8Array(600_000), contentType: "application/octet-stream", purpose: "file" });
 		const id = await new LegacyNoteFixture(app.db,store).create(p as never, "Migrated note", "latest Markdown");
 		expect((await call("migrator", "POST", `/api/notes/${id}/file-cutover`, { appId: "notes-app" })).status).toBe(400);
-		const target = { id: "notes-app", documentRoot: "/workspace/notes", grants: ["files:read", "files:write"], grantedIdentity: "reviewed", link: "/computer-apps/notes-app" };
+		const target = { id: "notes-app", documentRoot: "/workspace/notes", link: "/computer-apps/notes-app" };
 		const get = vi.spyOn(app.computerApps, "get").mockResolvedValue(target as never);
-		const identity = vi.spyOn(app.computerApps, "identity").mockResolvedValue("reviewed");
 		const files = new Map<string, string>();
 		const relay = vi.spyOn(app.relay, "call").mockImplementation(async (_p, _cap, op, args) => {
 			if (op === "static_mkdir") return {} as never;
@@ -386,7 +385,7 @@ describe("the web app's apps, gallery and admin routes", () => {
 			expect((await app.db.owner(account.ownerId, (tx) => tx.query("SELECT key FROM pim_app.objects WHERE key=$1", [attachment.key]))).rows).toHaveLength(1);
 			expect(Buffer.from(files.get(`notes/${id}/document.md`)!, "base64").toString()).toBe("latest Markdown");
 			expect((await call("migrator", "GET", `/api/artifacts/${id}`)).json.computerApp).toMatchObject({ appId: "notes-app", documentPath: `/workspace/notes/${id}/document.md` });
-		} finally { get.mockRestore(); identity.mockRestore(); relay.mockRestore(); }
+		} finally { get.mockRestore(); relay.mockRestore(); }
 	});
 
 	it("lists host commands for the admin alone, and lets only an approved write add or remove one on the admin's computer", async () => {

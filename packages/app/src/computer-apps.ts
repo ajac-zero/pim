@@ -13,8 +13,6 @@ import {
 } from "./errors.ts";
 import { sniffImage } from "./objects.ts";
 
-/** What an app's manifest may ask the person for. Reading and writing files is scoped to its document folder; the chat ones, to the chat it is open beside. */
-export const CAPABILITIES = ["files:read", "files:write", "chat:compose", "chat:send"] as const;
 /** What one `pim.chat.compose` call may carry: a text, and a few attachments each as large as a file the computer moves, in all at most a mebibyte. */
 export const CHAT_LIMITS = { text: 100_000, attachments: 4, attachmentBytes: 512 * 1024, totalBytes: 1024 * 1024 };
 /** How often an app may put things in the person's chat: drafts, which they review, and messages sent for them, which they don't. */
@@ -32,12 +30,9 @@ export type ComputerApp = {
 	title: string;
 	entry: string;
 	documentRoot: string | null;
-	requested: string[];
-	grants: string[];
-	grantedIdentity: string | null;
 	link: string;
 };
-const columns = `id, root, title, entry, document_root AS "documentRoot", requested, grants, granted_identity AS "grantedIdentity"`;
+const columns = `id, root, title, entry, document_root AS "documentRoot"`;
 export function computerPath(value: unknown): string {
 	if (
 		typeof value !== "string" ||
@@ -63,7 +58,7 @@ export function relativePath(value: unknown, empty = false): string {
 		value.split("/").some((p) => p === ".." || p === ".")
 	)
 		throw new BadRequestError(
-			"Use a relative path within the granted directory",
+			"Use a relative path within the document directory",
 		);
 	return value;
 }
@@ -138,14 +133,6 @@ export class ComputerApps {
 			throw new BadRequestError(
 				"Manifest entry cannot include a query or hash",
 			);
-		const requested = manifest.capabilities ?? [];
-		if (
-			!Array.isArray(requested) ||
-			requested.some((c) => !(CAPABILITIES as readonly unknown[]).includes(c))
-		)
-			throw new BadRequestError(
-				`Supported capabilities are ${CAPABILITIES.join(", ")}`,
-			);
 		await this.relay.call(p, "files", "static_read", { root, path: entry });
 		return {
 			root,
@@ -155,7 +142,6 @@ export class ComputerApps {
 					? manifest.title.slice(0, 200)
 					: posix.basename(root),
 			entry,
-			requested: requested as string[],
 		};
 	}
 	async open(
@@ -178,7 +164,7 @@ export class ComputerApps {
 		if (info.manifestId)
 			await this.db.owner(p.ownerId, async (tx) => {
 				await tx.query(
-					"UPDATE pim_app.computer_apps SET root=$2, grants='[]', granted_identity=NULL WHERE manifest_id=$1 AND root<>$2",
+					"UPDATE pim_app.computer_apps SET root=$2 WHERE manifest_id=$1 AND root<>$2",
 					[info.manifestId, info.root],
 				);
 			});
@@ -187,7 +173,7 @@ export class ComputerApps {
 			async (tx) =>
 				(
 					await tx.query(
-						`INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry,document_root,requested,manifest_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(owner_id,root) DO UPDATE SET manifest_id=excluded.manifest_id, title=excluded.title, entry=excluded.entry, requested=excluded.requested, document_root=COALESCE(excluded.document_root,computer_apps.document_root), grants=CASE WHEN excluded.document_root IS NOT NULL AND excluded.document_root IS DISTINCT FROM computer_apps.document_root THEN '[]'::jsonb ELSE computer_apps.grants END, granted_identity=CASE WHEN excluded.document_root IS NOT NULL AND excluded.document_root IS DISTINCT FROM computer_apps.document_root THEN NULL ELSE computer_apps.granted_identity END RETURNING ${columns}`,
+						`INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry,document_root,manifest_id) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(owner_id,root) DO UPDATE SET manifest_id=excluded.manifest_id, title=excluded.title, entry=excluded.entry, document_root=COALESCE(excluded.document_root,computer_apps.document_root) RETURNING ${columns}`,
 						[
 							randomUUID(),
 							p.ownerId,
@@ -195,7 +181,6 @@ export class ComputerApps {
 							info.title,
 							info.entry,
 							documentRoot,
-							JSON.stringify(info.requested),
 							info.manifestId ?? null,
 						],
 					)
@@ -210,9 +195,10 @@ export class ComputerApps {
 	}
 	private documentPath(app: ComputerApp, path: unknown) {
 		if (!app.documentRoot)
-			throw new RefusedError(
-				"This app has no configured document root",
-				"capability_absent",
+			throw new PimError(
+				400,
+				"no_document_root",
+				"This app has no document root; open it with a document folder (pim app open PATH --data-root DIRECTORY)",
 			);
 		if (path === app.documentRoot) return "";
 		const full = computerPath(path);
@@ -232,39 +218,6 @@ export class ComputerApps {
 		);
 		return result.identity;
 	}
-	async grant(p: Principal, id: string, capabilities: string[], reviewed?: {identity:string;documentRoot:string|null}) {
-		if (p.kind !== "user")
-			throw new RefusedError(
-				"Only the person can grant an app access to documents",
-				"approval_required",
-			);
-		const app = await this.get(p, id);
-		if (
-			!Array.isArray(capabilities) ||
-			capabilities.some((c) => !app.requested.includes(c))
-		)
-			throw new BadRequestError(
-				"Grant only capabilities requested by this app",
-			);
-		const identity = await this.identity(p, app);
-		if (!reviewed || reviewed.identity !== identity || reviewed.documentRoot !== app.documentRoot) throw new ConflictError("App code or document scope changed; reload and review access again", "code_changed");
-		const updated = await this.db.owner(p.ownerId, (tx) =>
-			tx.query(
-				"UPDATE pim_app.computer_apps SET grants=$2, granted_identity=$3 WHERE id=$1 AND root=$4 AND document_root IS NOT DISTINCT FROM $5 AND requested=$6::jsonb",
-				[id, JSON.stringify(capabilities), identity,app.root,app.documentRoot,JSON.stringify(app.requested)],
-			),
-		);
-		if (!updated.rowCount) throw new ConflictError("App scope changed while granting access", "scope_changed");
-		return this.get(p, id);
-	}
-	/** Whether the code the frame runs is the code the person reviewed when they granted access, and is still what the computer has. */
-	private async reviewed(p: Principal, app: ComputerApp, frameIdentity?: string) {
-		return (
-			!!frameIdentity &&
-			frameIdentity === app.grantedIdentity &&
-			(await this.identity(p, app)) === frameIdentity
-		);
-	}
 	private recent = new Map<string, number[]>();
 	/** Counts one use of `what` by this app, refusing it past its rate. */
 	private rate(p: Principal, app: ComputerApp, what: keyof typeof CHAT_RATES) {
@@ -279,27 +232,21 @@ export class ComputerApps {
 		this.recent.set(key, [...times, now]);
 	}
 	/**
-	 * What an app asks to put in the chat it is open beside, checked as the frame must not be trusted: the person granted `chat:compose` (a draft they review) or
-	 * `chat:send` (a message sent for them) to this exact code, the call is within its rate, and the text and every attachment are within limits and are what they say
-	 * they are. Gives the content to use. Which chat is the host's to say: the grant is the app's, and the chat is the one its canvas belongs to.
+	 * What an app asks to put in the chat it is open beside, checked as the frame must not be trusted: the caller is the signed-in person (opening the app is their consent),
+	 * the call is within its rate, and the text and every attachment are within limits and are what they say they are. Gives the content to use. Which chat is the host's
+	 * to say: it is the one the app's canvas belongs to, never the frame's.
 	 */
 	async chat(
 		p: Principal,
 		id: string,
 		op: string,
 		args: Record<string, unknown>,
-		frameIdentity?: string,
 	): Promise<ChatContent & { title: string }> {
 		if (p.kind !== "user")
 			throw new RefusedError("Only the person, signed in to Pim in their browser, can use an app's chat access", "person_required");
 		if (op !== "compose" && op !== "send") throw new BadRequestError("Unsupported chat operation");
 		if (!args || typeof args !== "object" || Array.isArray(args)) throw chatError(400, "invalid", "Chat arguments must be an object");
 		const app = await this.get(p, id);
-		const capability = op === "send" ? "chat:send" : "chat:compose";
-		if (!app.grants.includes(capability))
-			throw new RefusedError(`This app needs ${capability} permission`, "not_granted");
-		if (!(await this.reviewed(p, app, frameIdentity)))
-			throw new RefusedError("App code changed. Review and grant access again.", "not_granted");
 		this.rate(p, app, op);
 		const { text = "", attachments = [] } = args;
 		if (typeof text !== "string") throw chatError(400, "invalid", "text must be a string");
@@ -334,24 +281,14 @@ export class ComputerApps {
 		id: string,
 		op: string,
 		args: Record<string, unknown>,
-		frameIdentity?: string,
 	) {
+		if (p.kind !== "user")
+			throw new RefusedError("Only the person, signed in to Pim in their browser, can use an app's file access", "person_required");
 		if (!args || typeof args !== "object" || Array.isArray(args))
 			throw new BadRequestError("File arguments must be an object");
 		const app = await this.get(p, id);
-		const capability = op === "write" ? "files:write" : "files:read";
 		if (!["list", "read", "write"].includes(op))
 			throw new BadRequestError("Unsupported file operation");
-		if (!app.grants.includes(capability))
-			throw new RefusedError(
-				`This app needs ${capability} permission for its document root`,
-				"capability_absent",
-			);
-		if (!(await this.reviewed(p, app, frameIdentity)))
-			throw new RefusedError(
-				"App code changed. Review and grant document access again.",
-				"code_changed",
-			);
 		const path = this.documentPath(app, args.path);
 		if (op === "list") {
 			const result = await this.relay.call<{

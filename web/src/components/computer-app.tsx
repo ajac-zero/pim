@@ -8,14 +8,10 @@ import { cn } from "~/lib/utils";
 type App = {
   id: string;
   identity: string;
-  /** The code the person reviewed when they granted access; grants hold only while it is the code the app has now. */
-  grantedIdentity?: string | null;
   title: string;
   entry: string;
   assetBase: string;
   documentRoot: string | null;
-  requested: string[];
-  grants: string[];
 };
 async function api(path: string, body?: unknown) {
   const response = await fetch(
@@ -41,7 +37,6 @@ const CHAT_RATES = { compose: 30, send: 5 } as const;
 /** What an app is told when a chat call fails; any other failure is `failed`. */
 const CHAT_ERRORS = [
   "no_chat",
-  "not_granted",
   "too_large",
   "rate_limited",
   "invalid",
@@ -122,7 +117,6 @@ export function ComputerAppView({
       chatInFlight++;
       api(`${appId}/chat/${m.op}`, {
         args: { text: m.args.text, attachments: m.args.attachments },
-        identity: app?.identity,
         session,
       })
         .then((value: AppDraft) => {
@@ -179,7 +173,7 @@ export function ComputerAppView({
       if (++count > 30 || inFlight >= 8) return;
       const source = event.source as Window;
       inFlight++;
-      api(`${appId}/files/${m.op}`, { args: m.args, identity: app?.identity })
+      api(`${appId}/files/${m.op}`, { args: m.args })
         .then(
           (value) => {
             if (active)
@@ -215,46 +209,6 @@ export function ComputerAppView({
   const query = new URLSearchParams();
   if (document) query.set("path", document);
   if (app.documentRoot) query.set("root", app.documentRoot);
-  // The person's review of the access the app asks for, in plain words. It takes a row of its own under the title or tabs, and stays until they have allowed what the app asks of the code it has now. File access means nothing without a document folder.
-  const wanted = app.requested.filter(
-    (capability) => app.documentRoot || !capability.startsWith("files:"),
-  );
-  const allowed = app.grantedIdentity === app.identity ? app.grants : [];
-  const words: Record<string, string> = {
-    "files:read": t("appReadFiles", { root: app.documentRoot ?? "" }),
-    "files:write": t("appWriteFiles", { root: app.documentRoot ?? "" }),
-    "chat:compose": t("appComposeChat"),
-    "chat:send": t("appSendChat"),
-  };
-  const grant = wanted.some((capability) => !allowed.includes(capability)) ? (
-    <div className="flex flex-col items-start gap-2 border-b px-4 py-2 text-sm">
-      <p>{t("appWantsTo", { app: app.title })}</p>
-      <ul className="list-disc pl-5">
-        {wanted.map((capability) => (
-          <li key={capability}>{words[capability]}</li>
-        ))}
-      </ul>
-      <Button
-        variant="outline"
-        onClick={() =>
-          void api(`${appId}/grants`, {
-            capabilities: wanted,
-            reviewed: {
-              identity: app.identity,
-              documentRoot: app.documentRoot,
-            },
-          })
-            .then(() => {
-              setAttempt((x) => x + 1);
-              return api(appId);
-            })
-            .then(setApp, (e) => setError(e.message))
-        }
-      >
-        {t("allowApp")}
-      </Button>
-    </div>
-  ) : null;
   return (
     <main className="flex min-h-0 flex-1 flex-col">
       <div
@@ -299,7 +253,6 @@ export function ComputerAppView({
           </Button>
         )}
       </div>
-      {grant}
       {error && (
         <p role="alert" className="p-3 text-destructive">
           {error}

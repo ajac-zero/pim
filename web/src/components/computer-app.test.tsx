@@ -26,8 +26,6 @@ it("isolates the frame and admits file calls only from that frame's opaque origi
           assetBase: "/assets/",
           identity: "code",
           documentRoot: "/workspace/docs",
-          requested: [],
-          grants: [],
         }),
       ),
   );
@@ -88,11 +86,10 @@ it("isolates the frame and admits file calls only from that frame's opaque origi
   expect(calls.mock.calls[1]?.[0]).toBe("/api/computer-apps/id/files/read");
   expect(JSON.parse(calls.mock.calls[1]?.[1].body)).toEqual({
     args: data.args,
-    identity: "code",
   });
 });
 
-it("keeps its file-access grant working in the canvas, with the canvas's tabs and a way to close", async () => {
+it("shows no permission prompt, and keeps the canvas's tabs and a way to close", async () => {
   const app = {
     id: "id",
     title: "Static editor",
@@ -100,13 +97,13 @@ it("keeps its file-access grant working in the canvas, with the canvas's tabs an
     assetBase: "/assets/",
     identity: "code",
     documentRoot: "/workspace/docs",
-    requested: ["files:read"],
+    // What an older server or manifest may still say: nothing is asked of the person.
+    requested: ["files:read", "files:write"],
     grants: [] as string[],
   };
-  const calls = vi.fn().mockImplementation(async (path: string) => {
-    if (path.endsWith("/grants")) app.grants = ["files:read"];
-    return new Response(JSON.stringify(app));
-  });
+  const calls = vi
+    .fn()
+    .mockImplementation(async () => new Response(JSON.stringify(app)));
   vi.stubGlobal("fetch", calls);
   const onClose = vi.fn();
   render(
@@ -118,24 +115,11 @@ it("keeps its file-access grant working in the canvas, with the canvas's tabs an
   );
   await screen.findByTitle("Static editor");
   expect(screen.getByRole("tablist")).toBeTruthy();
-  expect(screen.getByText("read files in /workspace/docs")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
-  await waitFor(() =>
-    expect(calls).toHaveBeenCalledWith(
-      "/api/computer-apps/id/grants",
-      expect.objectContaining({ method: "POST" }),
-    ),
-  );
-  expect(
-    JSON.parse(
-      calls.mock.calls.find(([path]) => path.endsWith("/grants"))?.[1].body,
-    ),
-  ).toEqual({
-    capabilities: ["files:read"],
-    reviewed: { identity: "code", documentRoot: "/workspace/docs" },
-  });
+  expect(screen.queryByRole("button", { name: /allow/i })).toBeNull();
+  expect(screen.queryByText(/asks to/)).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   expect(onClose).toHaveBeenCalledTimes(1);
+  expect(calls).toHaveBeenCalledTimes(1);
 });
 
 // What an app that asks for chat access is shown and may do, beside a chat and on a page of its own.
@@ -146,9 +130,6 @@ const chatApp = (extra: Record<string, unknown> = {}) => ({
   assetBase: "/assets/",
   identity: "code",
   documentRoot: null,
-  requested: ["chat:compose", "chat:send"],
-  grants: ["chat:compose", "chat:send"],
-  grantedIdentity: "code",
   ...extra,
 });
 const mountChatApp = async (
@@ -222,13 +203,12 @@ it("adds what an app composes to the message box of the chat beside it, as a dra
     id,
     value: { delivered: "draft" },
   });
-  // Pim is asked to check it as this code, for this chat; the frame's own extra fields do not go along.
+  // Pim is asked to check it for this chat; the frame's own extra fields do not go along.
   expect(calls.mock.calls.at(-1)?.[0]).toBe(
     "/api/computer-apps/id/chat/compose",
   );
   expect(JSON.parse(calls.mock.calls.at(-1)?.[1].body)).toEqual({
     args: { text: "Darker sky", attachments: checked.attachments },
-    identity: "code",
     session: "chat-1",
   });
   expect(add).toHaveBeenCalledExactlyOnceWith({
@@ -269,11 +249,11 @@ it("passes on why Pim refused, names any other failure, and says when the messag
     new Response(JSON.stringify({ error: code, message: `no: ${code}` }), {
       status,
     });
-  let next = "not_granted";
+  let next = "refused";
   const { call, reply } = await mountChatApp(() => refuse(next), {
     chat: "chat-2",
   });
-  for (const code of ["not_granted", "too_large", "invalid", "rate_limited"]) {
+  for (const code of ["refused", "too_large", "invalid", "rate_limited"]) {
     next = code;
     expect((await reply(call("compose"))).error).toEqual({
       code,
@@ -316,37 +296,42 @@ it("answers chat calls only from its own frame's opaque origin", async () => {
   expect(child.postMessage).not.toHaveBeenCalled();
 });
 
-it("lists what a chat-only app asks for in plain words, with no document folder, and goes once it is allowed", async () => {
-  const app = chatApp({
-    requested: ["chat:compose", "chat:send"],
-    grants: [],
-    grantedIdentity: null,
-  });
-  const { calls } = await mountChatApp(
-    () => {
-      // The person's yes is kept for the code they reviewed.
-      Object.assign(app, {
-        grants: ["chat:compose", "chat:send"],
-        grantedIdentity: "code",
-      });
-      return new Response("{}");
-    },
-    { app },
+it("tells an app opened without a document folder why its file calls fail, as Pim says", async () => {
+  const { child } = await mountChatApp(
+    () =>
+      new Response(
+        JSON.stringify({
+          error: "no_document_root",
+          message: "This app has no document root",
+        }),
+        { status: 400 },
+      ),
   );
-  expect(screen.getByText("Sketchpad asks to:")).toBeTruthy();
-  expect(
-    screen.getByText(/add text and files to your message box/),
-  ).toBeTruthy();
-  expect(
-    screen.getByText(/send messages to the agent in that chat as you/),
-  ).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  act(() => {
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: child as unknown as Window,
+        origin: "null",
+        data: {
+          type: "pim:files:call",
+          id: 7,
+          op: "read",
+          args: { path: "/workspace/docs/a.md" },
+        },
+      }),
+    );
+  });
   await waitFor(() =>
-    expect(screen.queryByRole("button", { name: "Allow" })).toBeNull(),
+    expect(child.postMessage).toHaveBeenCalledWith(
+      {
+        type: "pim:files:reply",
+        id: 7,
+        error: {
+          code: "no_document_root",
+          message: "This app has no document root",
+        },
+      },
+      "*",
+    ),
   );
-  const grant = calls.mock.calls.find(([path]) => path.endsWith("/grants"));
-  expect(JSON.parse(grant?.[1].body)).toEqual({
-    capabilities: ["chat:compose", "chat:send"],
-    reviewed: { identity: "code", documentRoot: null },
-  });
 });

@@ -165,7 +165,7 @@ real("an agent on a paired computer", () => {
 		expect(readFileSync(join(root, "cli.md"), "utf8")).toBe("draft");
 		await (await ask("open a static folder through the Pim CLI", toolUse(fauxToolCall("shell", { command: "mkdir -p cli-app; printf '<html><body>App</body></html>' >cli-app/index.html; pim app open cli-app" }))))();
 		const opened = JSON.parse((await results("shell")).at(-1)!);
-		expect(opened).toMatchObject({ ok: true, exitCode: 0, result: { root: "/workspace/cli-app", link: expect.stringMatching(/^\/computer-apps\//), grants: [] } });
+		expect(opened).toMatchObject({ ok: true, exitCode: 0, result: { root: "/workspace/cli-app", link: expect.stringMatching(/^\/computer-apps\//) } });
 		await (await ask("list registered apps", toolUse(fauxToolCall("shell", { command: "pim app list --json" }))))();
 		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: true, result: { apps: [ { id: opened.result.id } ] } });
 		await (await ask("inspect it", toolUse(fauxToolCall("shell", { command: "pim app inspect cli-app --json" }))))();
@@ -294,26 +294,31 @@ real("an agent on a paired computer", () => {
 		expect(Buffer.from(await shown.arrayBuffer()).equals(PNG)).toBe(true);
 	}, 120_000);
 
-	it("lets an app beside the chat send to it as the person, only once allowed, and the agent answers as to any message", async () => {
-		await (await ask("make an app that sends to the chat", toolUse(fauxToolCall("shell", { command: `mkdir -p chat-app; printf '<html><body>Sketch</body></html>' >chat-app/index.html; printf '{"title":"Sketchpad","capabilities":["chat:compose","chat:send"]}' >chat-app/pim-app.json; pim app open chat-app` }))))();
+	it("lets an app beside the chat add to it or send to it as the person with no allow step, and the agent answers as to any message", async () => {
+		// The manifest still lists capabilities, as older apps' do: they are ignored.
+		await (await ask("make an app that sends to the chat", toolUse(fauxToolCall("shell", { command: `mkdir -p chat-app; printf '<html><body>Sketch</body></html>' >chat-app/index.html; printf '{"title":"Sketchpad","capabilities":["chat:compose"]}' >chat-app/pim-app.json; pim app open chat-app` }))))();
 		const opened = JSON.parse((await results("shell")).at(-1)!).result;
-		expect(opened).toMatchObject({ title: "Sketchpad", documentRoot: null, requested: ["chat:compose", "chat:send"], grants: [] });
-		const { identity } = (await web.call("GET", `/api/computer-apps/${opened.id}`)).json;
-		const chat = (op: string, body: object) => web.call("POST", `/api/computer-apps/${opened.id}/chat/${op}`, { identity, ...body });
+		expect(opened).toMatchObject({ title: "Sketchpad", documentRoot: null });
+		expect(opened).not.toHaveProperty("grants");
+		expect((await web.call("POST", `/api/computer-apps/${opened.id}/grants`, { capabilities: ["chat:send"] })).status).toBe(404);
+		const chat = (op: string, body: object) => web.call("POST", `/api/computer-apps/${opened.id}/chat/${op}`, body);
 		const args = { text: "Make the sky darker", attachments: [{ name: "sky.png", mime: "image/png", data: PNG.toString("base64") }, { name: "pick.json", mime: "application/json", data: '{"x": "```"}' }] };
-		// Not allowed yet: nothing is checked, nothing is sent.
-		expect((await chat("compose", { args })).json).toMatchObject({ error: "not_granted" });
 		const userTurns = async () => (JSON.parse(await transcript()) as { model?: { role: string; content: { type: string; text?: string }[] | string }[] }[]).flatMap((e) => e.model ?? []).filter((m) => m.role === "user");
 		const before = (await userTurns()).length;
-		expect((await chat("send", { args, session: chatId })).status).toBe(403);
-		// The person allows what it asks, with no document folder, as the code they reviewed.
-		expect((await web.call("POST", `/api/computer-apps/${opened.id}/grants`, { capabilities: opened.requested, reviewed: { identity, documentRoot: null } })).status).toBe(200);
 		const draft = await chat("compose", { args });
 		expect(draft.status).toBe(200);
 		expect(draft.json).toMatchObject({ title: "Sketchpad", text: "Make the sky darker", attachments: [{ name: "sky.png", mime: "image/png" }, { name: "pick.json", mime: "application/json", data: Buffer.from('{"x": "```"}').toString("base64") }] });
 		// A draft is not a message: the chat has nothing new yet. A send needs a chat, which is the person's own.
 		expect((await chat("send", { args })).json).toMatchObject({ error: "no_chat" });
 		expect((await chat("send", { args, session: "7f1e1c1e-3b1f-4b8e-9c1d-2a4f5e6d7c8b" })).status).toBe(404);
+		expect((await chat("send", { args: { text: "x".repeat(100_001) }, session: chatId })).json).toMatchObject({ error: "too_large" });
+		expect(await userTurns()).toHaveLength(before);
+		// Only the signed-in person's browser calls these routes: a token cannot, though it can name the chat.
+		const { token } = (await web.call("POST", "/auth/tokens", { name: "cli" })).json;
+		const bearer = new Client(base(gate), d.ingressSecret);
+		const asToken = { authorization: `Bearer ${token}` };
+		expect((await bearer.call("POST", `/api/computer-apps/${opened.id}/chat/send`, { args, session: chatId }, asToken)).json).toMatchObject({ error: "person_required" });
+		expect((await bearer.call("POST", `/api/computer-apps/${opened.id}/files/read`, { args: { path: "/workspace/x" } }, asToken)).json).toMatchObject({ error: "person_required" });
 		expect(await userTurns()).toHaveLength(before);
 		faux.setResponses([toolUse(fauxToolCall("send_to_user", { message: `done ${++n}` })), fauxAssistantMessage(`ended ${n}`)] as never);
 		const sent = await chat("send", { args, session: chatId });

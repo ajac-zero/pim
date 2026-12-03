@@ -164,8 +164,7 @@ export function artifactRoutes(): Route[] {
 			const body = await json();
 			if (body.confirm !== true || typeof body.appId !== "string") throw new BadRequestError("Send confirm: true and the installed Notes appId to freeze and migrate this note");
 			const target = await app.computerApps.get(p, body.appId);
-			if (target.documentRoot !== "/workspace/notes" || !target.grants.includes("files:read") || !target.grants.includes("files:write")) throw new BadRequestError("Grant the installed Notes app read and write access to /workspace/notes first");
-			if (await app.computerApps.identity(p, target) !== target.grantedIdentity) throw new ConflictError("Review changed Notes app code and grant its access again", "code_changed");
+			if (target.documentRoot !== "/workspace/notes") throw new BadRequestError("Open the installed Notes app with document root /workspace/notes first");
 			const noteId = params[0]!;
 			if (!/^[A-Za-z0-9_-]+$/.test(noteId)) throw new BadRequestError("Invalid legacy note id");
 			const root = "/workspace";

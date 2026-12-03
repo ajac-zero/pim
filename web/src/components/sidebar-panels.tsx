@@ -2,13 +2,73 @@ import { useQuery } from "@tanstack/react-query";
 import { AgentIcon } from "~/components/agent-icon";
 import { ApprovalBlock } from "~/components/chat/items";
 import { useI18n } from "~/components/i18n";
-import { AtSign, CalendarClock } from "~/components/icons";
+import {
+  AtSign,
+  CalendarClock,
+  ChevronDown,
+  ShieldCheck,
+} from "~/components/icons";
 import type { PimNotification } from "~/lib/pim-api";
 import { approvalsQuery } from "~/lib/queries";
+import { type SidebarSection, setSectionOpen } from "~/lib/sidebar-sections";
 import { cn } from "~/lib/utils";
 
 export const SIDEBAR_TOOLTIP_CLASS =
   "rounded-md border border-sidebar-border bg-sidebar px-2.5 py-1.5 font-normal text-xs text-sidebar-foreground shadow-md";
+
+/**
+ * The title of a sidebar list, which hides and shows the list it controls.
+ * While the list is hidden, the title still shows whether something in it
+ * waits for the person: an approval first, then an unread response.
+ */
+export function SectionToggle({
+  section,
+  title,
+  expanded,
+  controls,
+  attention,
+}: {
+  section: SidebarSection;
+  title: string;
+  expanded: boolean;
+  controls: string;
+  attention: "approval" | "unread" | null;
+}) {
+  const { t } = useI18n();
+  return (
+    <h2 className="min-w-0 font-medium text-muted-foreground text-xs">
+      <button
+        type="button"
+        className="-ml-2 flex items-center gap-1 rounded-md px-2 py-1 hover:text-foreground"
+        aria-expanded={expanded}
+        aria-controls={controls}
+        onClick={() => setSectionOpen(section, !expanded)}
+      >
+        <ChevronDown
+          className={cn(
+            "size-3.5 shrink-0 transition-transform",
+            !expanded && "-rotate-90",
+          )}
+        />
+        {title}
+        {!expanded &&
+          (attention === "approval" ? (
+            <ShieldCheck
+              className="size-3 shrink-0 text-primary"
+              role="img"
+              aria-label={t("awaitingApproval")}
+            />
+          ) : attention === "unread" ? (
+            <span
+              className="size-1.5 shrink-0 rounded-full bg-link"
+              role="img"
+              aria-label={t("unreadResponse")}
+            />
+          ) : null)}
+      </button>
+    </h2>
+  );
+}
 
 /**
  * Calls your bots' guests asked to make with tools you approve first. They

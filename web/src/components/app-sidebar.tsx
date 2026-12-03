@@ -6,7 +6,7 @@ import {
   useSearch,
 } from "@tanstack/react-router";
 import type { ReactNode } from "react";
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AgentIcon } from "~/components/agent-icon";
 import { ChatProjects } from "~/components/chat-projects";
@@ -48,6 +48,7 @@ import { ProfileMenu } from "~/components/profile-popover";
 import { Shortcut } from "~/components/shortcut";
 import {
   BotRequests,
+  SectionToggle,
   SIDEBAR_TOOLTIP_CLASS,
 } from "~/components/sidebar-panels";
 import { Button } from "~/components/ui/button";
@@ -88,6 +89,7 @@ import {
   projectsQuery,
   sessionsQuery,
 } from "~/lib/queries";
+import { useCollapsedSections } from "~/lib/sidebar-sections";
 import { newChatSearch } from "~/lib/start-chat";
 import { CHAT_DRAG_TYPE, pinTab, unpinTab, useTabs } from "~/lib/tabs";
 import { cn } from "~/lib/utils";
@@ -273,7 +275,7 @@ function SidebarFooter() {
     </Tip>
   );
   return (
-    <div className="flex shrink-0 items-center gap-1 border-sidebar-border border-t px-3 py-2">
+    <div className="mt-auto flex shrink-0 items-center gap-1 border-sidebar-border border-t px-3 py-2">
       {account && (
         <ProfileMenu
           account={account}
@@ -489,6 +491,14 @@ export function ChatsPanel({
     (session) =>
       !session.projectId && !session.archived && !inactive.includes(session),
   );
+  const listId = useId();
+  // Searching and the notifications filter list chats the person came to see, so they open the list.
+  const expanded =
+    !useCollapsedSections().has("chats") || searching || needsYou;
+  const unfiled = attentionChats(
+    current.filter((session) => !session.projectId),
+    awaitingApproval,
+  );
   const flatRow = (session: Session) => (
     <ChatTree
       key={session.id}
@@ -505,14 +515,25 @@ export function ChatsPanel({
       <ChatProjects
         sessions={current}
         searching={!!search}
+        awaitingApproval={awaitingApproval}
         onNavigate={onNavigate}
         renderChat={flatRow}
       />
 
       <div className="flex shrink-0 items-center justify-between py-1 pr-3 pl-5">
-        <h2 className="font-medium text-muted-foreground text-xs">
-          {t("chats")}
-        </h2>
+        <SectionToggle
+          section="chats"
+          title={t("chats")}
+          expanded={expanded}
+          controls={listId}
+          attention={
+            unfiled.some((session) => awaitingApproval.has(session.id))
+              ? "approval"
+              : unfiled.length > 0
+                ? "unread"
+                : null
+          }
+        />
         <div className="flex items-center gap-0.5">
           {!external && (
             <ChatsFilterButtons
@@ -564,6 +585,8 @@ export function ChatsPanel({
       )}
 
       <nav
+        id={listId}
+        hidden={!expanded}
         aria-label={t("chats")}
         className="min-h-0 flex-1 overflow-y-auto px-3 py-1 scrollbar-thin [mask-image:linear-gradient(to_bottom,transparent,black_4px,black_calc(100%-12px),transparent)]"
       >

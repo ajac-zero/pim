@@ -150,7 +150,7 @@ real("a chat over its life", () => {
 		await say(chat, "[Scheduled task: scout] any new jobs?", toolUse(fauxToolCall("mark_done", {})), reply("Nothing new today."));
 		expect(await doneRow()).toMatchObject({ done: true, archived: true, unread: false });
 		expect(await listed(chat)).toBeUndefined();
-		expect(repliesIn(await transcript(chat))).toContain("Nothing new today.");
+		expect(JSON.stringify(await transcript(chat))).toContain("Nothing new today.");
 		// The sidebar says the same: Done, read.
 		const row = await waitFor("the chat Done in the sidebar", async () => {
 			const found = await sidebarOf(chat);

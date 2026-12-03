@@ -420,6 +420,16 @@ const translations = {
     removeImage: "Remove {name}",
     removeArtifact: "Remove app {name}",
     attachedImage: "Attached image",
+    addedFromApp: "Added from {app}",
+    sentViaApp: "via {app}",
+    appWantsTo: "{app} asks to:",
+    appReadFiles: "read files in {root}",
+    appWriteFiles: "change files in {root}",
+    appComposeChat:
+      "add text and files to your message box, in the chat it is open beside, for you to review and send",
+    appSendChat:
+      "send messages to the agent in that chat as you, marked as sent from the app",
+    allowApp: "Allow",
     generatedImageDeleted: "This image is no longer in your files.",
     approvalImageMissing:
       "This image can't be shown: it moved or changed since it was asked for.",
@@ -2632,6 +2642,16 @@ const translations = {
     removeImage: "Quitar {name}",
     removeArtifact: "Quitar app {name}",
     attachedImage: "Imagen adjunta",
+    addedFromApp: "Añadido desde {app}",
+    sentViaApp: "mediante {app}",
+    appWantsTo: "{app} pide permiso para:",
+    appReadFiles: "leer archivos en {root}",
+    appWriteFiles: "cambiar archivos en {root}",
+    appComposeChat:
+      "añadir texto y archivos a tu cuadro de mensaje, en el chat junto al que está abierta, para que los revises y los envíes",
+    appSendChat:
+      "enviar mensajes al agente de ese chat como tú, marcados como enviados desde la app",
+    allowApp: "Permitir",
     generatedImageDeleted: "Esta imagen ya no está en tus archivos.",
     approvalImageMissing:
       "No se puede mostrar esta imagen: se movió o cambió desde que se pidió.",

@@ -618,6 +618,7 @@ function ChatPage() {
                 <ComputerAppView
                   appId={appId}
                   {...(document && { document })}
+                  chat={sessionId}
                   tabs={strip}
                   onClose={() => showCanvas(closeCanvasTab(tabs, tab))}
                 />

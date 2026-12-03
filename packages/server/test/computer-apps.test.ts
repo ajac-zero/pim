@@ -97,6 +97,37 @@ describe("Computer app iframe boundary", () => {
 		expect(intervals.size).toBe(0);
 		await Promise.resolve();
 	});
+	it("lets the page add to the chat beside it: a draft unless it says send, answered only by the parent's chat reply", async () => {
+		const listeners = new Map<string, (e: any) => void>();
+		const parent = { postMessage: vi.fn() };
+		const window: any = {};
+		runInNewContext(computerBridge.slice(8, -9), {
+			window,
+			parent,
+			addEventListener: (name: string, fn: any) => listeners.set(name, fn),
+			setTimeout: () => 1,
+			clearTimeout: vi.fn(),
+			setInterval: () => 1,
+			clearInterval: vi.fn(),
+		});
+		const args = { text: "hi", attachments: [{ name: "a.txt", mime: "text/plain", data: "x" }] };
+		const draft = window.pim.chat.compose(args);
+		const sent = window.pim.chat.compose({ ...args, send: true });
+		const [first, second] = parent.postMessage.mock.calls.map(([message]) => message);
+		expect(first).toMatchObject({ type: "pim:chat:call", op: "compose", args });
+		expect(second).toMatchObject({ type: "pim:chat:call", op: "send", args: { text: "hi", send: true } });
+		const reply = (source: unknown, type: string, id: number, body: object) => listeners.get("message")!({ source, data: { type, id, ...body } });
+		// Not from the parent, or a files reply for a chat call's id, answers nothing.
+		reply({}, "pim:chat:reply", first.id, { value: { delivered: "sent" } });
+		reply(parent, "pim:files:reply", first.id, { value: { revision: "r" } });
+		reply(parent, "pim:chat:reply", first.id, { value: { delivered: "draft" } });
+		reply(parent, "pim:chat:reply", second.id, { error: { code: "not_granted", message: "Ask the person to allow it" } });
+		await expect(draft).resolves.toEqual({ delivered: "draft" });
+		await expect(sent).rejects.toMatchObject({ code: "not_granted", message: "Ask the person to allow it" });
+		// Nothing to send is refused without bothering the parent.
+		await expect(window.pim.chat.compose()).rejects.toMatchObject({ code: "invalid" });
+		expect(parent.postMessage).toHaveBeenCalledTimes(2);
+	});
 	it("never treats arbitrary private-network URLs as static asset sources", () => {
 		expect(
 			computerAppRoutes.some((r) =>

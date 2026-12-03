@@ -54,3 +54,11 @@ it("has no Retry for a message that cannot be retried", () => {
   show({});
   expect(screen.queryByRole("button", { name: "Retry from here" })).toBeNull();
 });
+
+it("names the app that sent a message for the person, and shows nothing for one they typed", () => {
+  show({ via: "Sketchpad" });
+  expect(screen.getByText("via Sketchpad")).toBeTruthy();
+  cleanup();
+  show({});
+  expect(screen.queryByText(/^via /)).toBeNull();
+});

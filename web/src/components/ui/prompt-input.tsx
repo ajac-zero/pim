@@ -53,11 +53,13 @@ export interface PromptInputAttachment {
   mediaType: string;
   /** Object URL (blob:) while the file lives only in the browser. */
   url: string;
+  /** The app that put it here, when it didn't come from the person. */
+  from?: string;
 }
 
 export interface AttachmentsContext {
   files: PromptInputAttachment[];
-  add: (files: File[] | FileList) => void;
+  add: (files: File[] | FileList, from?: string) => void;
   remove: (id: string) => void;
   clear: () => void;
   openFileDialog: () => void;
@@ -66,7 +68,7 @@ export interface AttachmentsContext {
 
 export interface TextInputContext {
   value: string;
-  setInput: (v: string) => void;
+  setInput: (v: string | ((current: string) => string)) => void;
   clear: () => void;
 }
 
@@ -138,7 +140,7 @@ export const PromptInputProvider = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const openRef = useRef<() => void>(() => {});
 
-  const add = useCallback((files: File[] | FileList) => {
+  const add = useCallback((files: File[] | FileList, from?: string) => {
     const incoming = [...files];
     if (incoming.length === 0) return;
     setAttachmentFiles((prev) => [
@@ -148,6 +150,7 @@ export const PromptInputProvider = ({
         id: crypto.randomUUID(),
         mediaType: file.type,
         url: URL.createObjectURL(file),
+        ...(from && { from }),
       })),
     ]);
   }, []);

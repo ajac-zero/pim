@@ -4,7 +4,7 @@ export type BuiltinSkill = { name: string; description: string; instructions: st
 export const BUILTIN_SKILLS: readonly BuiltinSkill[] = [
 	{
 		name: "computer-apps",
-		description: "Build and open static multi-file apps on the computer with the shell and Pim CLI, request scoped document access, and reuse durable app links.",
+		description: "Build and open static multi-file apps on the computer with the shell and Pim CLI, request scoped document or chat access, send content from an app to the chat beside it, and reuse durable app links.",
 		instructions: `# Computer apps
 
 Build an ordinary static React or JavaScript SPA into HTML, JS, CSS and assets in a folder on the person's computer, for example /workspace/apps/planner/dist. Use the ordinary shell to install dependencies and build. No app-specific server, deployment or backend is needed. Each transported asset or document is limited to 512 KiB; split larger bundles into relative modules. Existing deployed backend apps remain supported through their existing tools.
@@ -20,7 +20,22 @@ The authenticated shell broker returns the command's structured result and reusa
 
 A manifest is optional. Keep asset code and writable document folders separate. Request only the document folder needed; a writable app must receive an explicit grant. Permissions belong to the app's code identity, so rebuilding or changing app files requires authorization again. Never request unrestricted network, shell, connector or Pim API access from an app.
 
-App code reads documents through window.pim.files, which the parent supplies, rather than privileged fetches. The host supplies the document root in the root query parameter and the selected document in path. Read query configuration at startup and use the configured document root. files.list({path}) gives {entries:[{path,name,type}]}; files.read({path}) gives {text,revision}; files.write({path,text,expectedRevision}) gives {revision}; files.watch({path}, callback) returns an async unsubscribe function. The path stays inside the granted document folder. Use the revision from the read, or 'absent' to create a file. On conflict preserve the local draft and offer a merge or reread. Unsubscribe on disposal and resubscribe after reconnect. Missing capabilities must explain what access is needed.`,
+App code reads documents through window.pim.files, which the parent supplies, rather than privileged fetches. The host supplies the document root in the root query parameter and the selected document in path. Read query configuration at startup and use the configured document root. files.list({path}) gives {entries:[{path,name,type}]}; files.read({path}) gives {text,revision}; files.write({path,text,expectedRevision}) gives {revision}; files.watch({path}, callback) returns an async unsubscribe function. The path stays inside the granted document folder. Use the revision from the read, or 'absent' to create a file. On conflict preserve the local draft and offer a merge or reread. Unsubscribe on disposal and resubscribe after reconnect. Missing capabilities must explain what access is needed.
+
+## Sending content to the chat
+
+An app opened in the canvas beside a chat can hand content to that chat: a drawing the person selected, coordinates picked in a 3D model, rows chosen in a table. Do not make the person copy and paste, and do not have the app write a file for the person to mention. Request chat access in pim-app.json, in capabilities: "chat:compose" to add to the person's message box for them to review and send (the default, and enough for most apps), and "chat:send" only for an app whose whole point is to message the agent, such as a "Ask the agent" button; it sends a message that the person did not see first, so use it sparingly. The person reviews and allows the access in the app's window, and again after any change to the app's files. Neither needs a document folder.
+
+window.pim.chat.compose({ text?, attachments?: [{ name, mime, data }], send? }) returns a promise of { delivered: 'draft' | 'sent' }. Without send, or with send false, the text is added to the end of the message box and the attachments to its attachments, marked as from the app, and the box is focused; the person adds their own words and sends. With send: true it is placed in the chat at once as the person's own message, labeled in the transcript as sent via the app, and you answer it as any message; it needs chat:send, and chat:compose does not allow it. The effect is always on the chat the app is open beside, at most 5 sends a minute.
+
+An attachment's mime is an image (image/png, image/jpeg, image/webp or image/gif, with data as base64), or text or JSON (text/plain, text/markdown, text/csv, application/json and other text/* types, with data as the text itself). At most 4 attachments of 512 KiB each, 1 MiB with the text. The promise rejects with an error whose code is no_chat (the app is on a page of its own, not beside a chat; do not try to start one), not_granted (the person has not allowed it, or the app changed since), too_large, rate_limited, invalid (a field or type is not allowed), unavailable or refused (the chat cannot hold the attachment now). Explain not_granted and no_chat to the person in the app. Keep the text a short summary and put the substance in an attachment: a canvas.toDataURL('image/png').split(',')[1] picture, or JSON.stringify of the selection.
+
+  await window.pim.chat.compose({
+    text: 'Here is the region I selected. Make the sky darker.',
+    attachments: [{ name: 'selection.png', mime: 'image/png', data: canvas.toDataURL('image/png').split(',')[1] }],
+  });
+
+When a message of the person's starts with [Via app: Name], the app Name sent it for them: read what follows as what they asked, attachments included, as text in a fenced block or as images.`,
 	},
 	{
 		name: "shared-documents",

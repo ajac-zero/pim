@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog } from "radix-ui";
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useI18n } from "~/components/i18n";
 import { Terminal, X } from "~/components/icons";
 import { pim, type TerminalCommand, type TerminalStatus } from "~/lib/pim-api";
@@ -89,11 +89,16 @@ export function terminalRuns(output: string): Run[] {
  * the next may start), and otherwise only when the chat's activity says
  * something changed; only what changed comes back.
  */
-export function useTerminal(sessionId: string, working: boolean) {
+export function useTerminal(
+  sessionId: string,
+  working: boolean,
+  enabled = true,
+) {
   const queryClient = useQueryClient();
   const queryKey = ["terminal", sessionId];
   const terminal = useQuery({
     queryKey,
+    enabled,
     queryFn: async (): Promise<TerminalStatus> => {
       const known = queryClient.getQueryData<TerminalStatus>(queryKey);
       const read = await pim.terminal(sessionId, known?.version);
@@ -131,12 +136,18 @@ export function TerminalDialog({
   const { t } = useI18n();
   const scroller = useRef<HTMLDivElement | null>(null);
   const following = useRef(true);
-  const last = commands.at(-1);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: it scrolls when the output changes.
+  const mountScroller = useCallback((view: HTMLDivElement | null) => {
+    scroller.current = view;
+    if (view) {
+      following.current = true;
+      view.scrollTop = view.scrollHeight;
+    }
+  }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: any command can print, including concurrent ones.
   useEffect(() => {
     const view = scroller.current;
     if (view && following.current) view.scrollTop = view.scrollHeight;
-  }, [open, last?.id, last?.output, last?.endedAt]);
+  }, [open, commands]);
   return (
     <Dialog.Root
       open={open}
@@ -166,7 +177,7 @@ export function TerminalDialog({
             </Dialog.Close>
           </header>
           <div
-            ref={scroller}
+            ref={mountScroller}
             onScroll={(event) => {
               const view = event.currentTarget;
               following.current =
@@ -174,6 +185,7 @@ export function TerminalDialog({
             }}
             className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 font-mono text-[13px] leading-relaxed selection:bg-[#264f78]"
           >
+            {commands.length === 0 && <p>{t("shellNoOutput")}</p>}
             {commands.map((command) => (
               <CommandBlock key={command.id} command={command} />
             ))}

@@ -17,9 +17,17 @@ import { ApprovalBlock } from "~/components/chat/items";
 import { Markdown } from "~/components/chat/markdown-lazy";
 import { RoomMenu } from "~/components/chat/room";
 import { SessionCostMenu } from "~/components/chat/session-cost";
+import { TerminalDialog, useTerminal } from "~/components/chat/terminal-dialog";
 import { useI18n } from "~/components/i18n";
-import { Activity, AlertCircle, FileText, Loader2 } from "~/components/icons";
+import {
+  Activity,
+  AlertCircle,
+  FileText,
+  Loader2,
+  Terminal,
+} from "~/components/icons";
 import { ChatRunActivity } from "~/components/run-activity";
+import { Button } from "~/components/ui/button";
 import { pim } from "~/lib/pim-api";
 
 /**
@@ -47,6 +55,8 @@ export function ActivityBox({
   const approvals = usePendingApprovals(sessionId);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const terminal = useTerminal(sessionId, !settled, open || terminalOpen);
   const summary = useQuery({
     queryKey: ["summary", sessionId, entries],
     queryFn: () => pim.summary(sessionId),
@@ -105,6 +115,14 @@ export function ActivityBox({
                 <SessionCostMenu sessionId={sessionId} />
               </span>
             </div>
+            <Button
+              variant="ghost"
+              className="m-2 justify-start gap-2"
+              onClick={() => setTerminalOpen(true)}
+            >
+              <Terminal className="size-4" />
+              {t("openTerminal")}
+            </Button>
             {/* The section's content mounts only while it's open, so the chat's activity is fetched only then. */}
             <BoxSection
               open={activityOpen}
@@ -159,6 +177,11 @@ export function ActivityBox({
           </>
         )}
       </div>
+      <TerminalDialog
+        commands={terminal.commands}
+        open={terminalOpen}
+        onOpenChange={setTerminalOpen}
+      />
     </aside>
   );
 }

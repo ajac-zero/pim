@@ -982,6 +982,7 @@ export type HostOpsAuditRow = {
 /** One command a chat's agents ran in the shell on the computer, with what it has printed so far (the end of it). */
 export type TerminalCommand = {
   id: number;
+  callId?: string;
   command: string;
   cwd: string;
   startedAt: number;
@@ -991,6 +992,7 @@ export type TerminalCommand = {
   signal: string | null;
   timedOut: boolean;
   output: string;
+  truncated?: boolean;
 };
 
 /** A chat's commands, oldest first; `commands` is left out when nothing changed since the `version` asked with. */

@@ -1,6 +1,6 @@
 // OpenAI-compatible stand-in model for the Compose smoke test (scripts/compose/smoke.sh), like the preview's: it answers each user message in plain text ("Echo: ...");
 // "/tool name {json}" makes it call that tool first (saying so in a line of text beside the call, as a model narrates its work), then answer with its result as text. "/say text" answers with
-// the rest of the message as it is, for trying what a reply can hold (a ```ui or ```widget block, cards); "/silent" answers NO_REPLY. "/stall" sends the response's headers and then
+// the rest of the message as it is, for trying what a reply can hold (a ```ui or ```widget block, cards); "/stall" sends the response's headers and then
 // nothing, as a model whose connection has gone quiet does (the run guard's proof).
 import { createServer } from "node:http";
 const textOf = (m) => (typeof m?.content === "string" ? m.content : (m?.content ?? []).map((p) => p.text ?? "").join(""));
@@ -40,7 +40,6 @@ createServer(async (req, res) => {
 	if (m && !lastTool) call(m[1], JSON.parse(m[2]));
 	else if (lastTool) answer(`Tool result: ${textOf(lastTool).slice(0, 400)}`);
 	else if (say) answer(say[1]);
-	else if (text.startsWith("/silent")) answer("NO_REPLY");
 	else answer(`Echo: ${text}`);
 	res.end("data: [DONE]\n\n");
 }).listen(Number(process.env.PORT ?? 9000), () => console.log(`fake model on ${process.env.PORT ?? 9000}`));

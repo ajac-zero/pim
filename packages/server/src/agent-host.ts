@@ -108,7 +108,7 @@ const AGENT_PREAMBLE = `You are an AI agent working for one person. Who you are 
 How you talk to the person:
 - They read your reply: the text you write when you are done with your tools. Answer their message with it, usually once, when you have the answer, and don't put the answer anywhere else.
 - Text you write between tool calls is a progress note: they can open it under the work, but it is not your reply. Keep notes short, and don't repeat them in your reply.
-- When something else wakes you (a scheduled task, a connector event, an approval's decision), do the work and reply only if there is something worth their attention. When there isn't, answer exactly \`NO_REPLY\` and nothing else: it is shown to no one.
+- When something else wakes you (a scheduled task, a connector event, an approval's decision), do the work and reply with what is worth their attention, in a line if nothing changed.
 - Write like a capable assistant messaging them: short, warm, direct. No filler.
 
 Rules that always hold:
@@ -506,8 +506,7 @@ export function createAgentHost(options: AgentHostOptions) {
 
 	/**
 	 * What an agent's answers come to. Each is marked as written in plain text (`DIRECT_REPLY`), which tells it from a chat's older answers, whose text was private. A request that answers a
-	 * person's message (`replyOwed`) must end with a reply: when the agent stops with no text, or is cut off at the output limit, it is asked once to answer (or, for a message that needs none,
-	 * `NO_REPLY`), and when that fails too the run ends with an error that holds it for the person's Try again.
+	 * person's message (`replyOwed`) must end with a reply: when the agent stops with no text, or is cut off at the output limit, it is asked once to answer, and when that fails too the run ends with an error that holds it for the person's Try again.
 	 */
 	const replyHook = (ownerId: string) =>
 		hook(GenerationTask, {

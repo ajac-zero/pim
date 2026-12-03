@@ -149,7 +149,7 @@ real("the default agent host", () => {
 		const shown = await transcript();
 		expect(shown).toContain("<agent>");
 		// Every agent is told that its reply is what the person reads, that text between tool calls is a progress note, and what to answer when there is nothing to say.
-		expect(shown).toMatch(/<agent>[\s\S]*They read your reply[\s\S]*progress note[\s\S]*NO_REPLY/);
+		expect(shown).toMatch(/<agent>[\s\S]*They read your reply[\s\S]*progress note/);
 		expect(shown).not.toContain("send_to_user");
 		expect(shown).toContain("anibal");
 		expect(shown).not.toContain("<active_goals>");
@@ -311,9 +311,7 @@ real("the default agent host", () => {
 			const last = (await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position DESC LIMIT 1", [chat])).rows[0]?.message;
 			return last?.stopReason === "error" && last.error === "The agent ended its turn without answering." ? true : undefined;
 		}, 60_000);
-		// NO_REPLY is an answer: it is stored as it is, and asked about no further.
-		expect(await run("shh", [fauxAssistantMessage("NO_REPLY")])).toBe(1);
-		expect(await repliesOf(chat)).toEqual(["Noted.", "Noted again.", "Hi there.", "NO_REPLY"]);
+		expect(await repliesOf(chat)).toEqual(["Noted.", "Noted again.", "Hi there."]);
 		// Background work owes no reply: a scheduled task that stops with nothing is left alone.
 		expect(await run('[Scheduled task "Report" s1] check', [blank()])).toBe(1);
 	}, 240_000);
@@ -806,7 +804,7 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
 		if (given) offered.worker = [...tools];
 		else offered.requester ??= [...tools];
-		if (given) return fauxAssistantMessage({ "Find A": "A found", "Write B": "B written", "Find C": "C found", "Find D": "NO_REPLY" }[given]!);
+		if (given) return fauxAssistantMessage({ "Find A": "A found", "Write B": "B written", "Find C": "C found", "Find D": "" }[given]!);
 		if (last?.toolName === "delegate") return fauxAssistantMessage(options.wait ? "Waited" : "On it");
 		if (JSON.stringify(last).includes("[Task update]")) return fauxAssistantMessage("Relayed both");
 		return toolUse(...calls);
@@ -853,16 +851,14 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		expect(await updatesIn(chat)).toEqual([]);
 	}, 180_000);
 
-	it("tells the agent that asked when a task's agent finished with nothing to report", async () => {
+	it("tells the agent that asked when a task's agent ended with no text", async () => {
 		const answer = team([fauxToolCall("delegate", { tasks: [{ to: "Researcher", task: "Find D" }], wait: true })], { wait: true });
 		faux.setResponses(Array(8).fill(answer) as never);
 		const chat = (await web.call("POST", "/api/sessions", { title: "Silent task" })).json.id as string;
 		expect((await message(chat, "please hand it off quietly")).status).toBe(202);
 		await waitFor("the requester to finish waiting", async () => ((await said(chat)).includes("Waited") ? true : undefined), 90_000);
-		// The task's agent answered NO_REPLY, which its chat keeps as it is and shows no one: the agent that asked is told it finished with no report, not given the word.
-		expect((await resultsIn(chat, "delegate"))[0]).toMatch(/^Task task_\w+: Researcher answered:\n\(It finished with no report\.\)$/);
-		const taskChat = (await d.stack.admin.query("SELECT task_chat FROM pim_app.tasks WHERE started_by = $1", [chat])).rows[0].task_chat as string;
-		expect(await repliesOf(taskChat)).toEqual(["NO_REPLY"]);
+		// The task's agent ended with no text, so the agent that asked is told it gave no answer.
+		expect((await resultsIn(chat, "delegate"))[0]).toMatch(/^Task task_\w+: Researcher answered:\n\(It gave no answer\.\)$/);
 	}, 180_000);
 
 	it("fails a task whose agent's run ends without an answer, and tells the agent that asked, instead of holding the run for a person", async () => {

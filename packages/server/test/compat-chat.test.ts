@@ -424,7 +424,7 @@ describe("the API's clients", () => {
 		expect(outcomeOf([...turn(), told] as never, 0)).toEqual({ status: "done", replies: ["Hello."], text: "Hello." });
 	});
 
-	it("replies with the final text of an agent that answers in plain text: not the notes it wrote between its tool calls, and nothing for NO_REPLY", () => {
+	it("replies with the final text of an agent that answers in plain text: not the notes it wrote between its tool calls", () => {
 		const said = (timestamp: number, parts: unknown[], stopReason = "stop") => ({ role: "assistant", timestamp, stopReason, directReply: true, parts });
 		const text = (t: string) => ({ type: "text", text: t });
 		const turn = (...rest: unknown[]) => [
@@ -436,7 +436,7 @@ describe("the API's clients", () => {
 		// Still going until an answer that calls no tool comes.
 		expect(outcomeOf(turn(), 0)).toBeNull();
 		expect(outcomeOf(turn(said(4, [text("It's sunny.\n\n```widget\npim.memory/recent\n```")])), 0)).toEqual({ status: "done", replies: ["It's sunny."], text: "It's sunny." });
-		expect(outcomeOf(turn(said(4, [text("NO_REPLY")])), 0)).toEqual({ status: "done", replies: [] });
+		expect(outcomeOf(turn(said(4, [text("  ")])), 0)).toEqual({ status: "done", replies: [] });
 		expect(outcomeOf(turn({ role: "assistant", timestamp: 4, stopReason: "error", error: "boom", directReply: true, parts: [] }), 0)).toEqual({ status: "failed", replies: [], reason: "boom" });
 	});
 

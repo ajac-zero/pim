@@ -731,14 +731,14 @@ describe("an agent's reply as plain text", () => {
     ).toEqual(["entry 1", "entry 3"]);
   });
 
-  it("is nothing when it is NO_REPLY, but the work before it still shows", () => {
+  it("is nothing when the answer has no text, but the work before it still shows", () => {
     expect(
       kinds(
         rows([
           user(1, "[Scheduled task] check the news"),
           said(2, [search]),
           toolResult(3, "s", "nothing new"),
-          said(4, [text(" NO_REPLY\n")]),
+          said(4, [text(" \n")]),
         ]),
       ),
     ).toEqual(["entry 1", "work web_search"]);
@@ -775,7 +775,7 @@ describe("an agent's reply as plain text", () => {
     ).toEqual([kept, { emitter: null, contributors: [], complete: false }]);
   });
 
-  it("draws a reply while it streams, hides what may still become NO_REPLY, and folds the text into the work when a tool call follows it", () => {
+  it("draws a reply while it streams, and folds the text into the work when a tool call follows it", () => {
     const streaming = (changes: unknown[]) =>
       run([
         snapshot({ entries: [user(1, "hi")] }),
@@ -798,13 +798,6 @@ describe("an agent's reply as plain text", () => {
       "entry 1",
       "reply live:0: Sun",
     ]);
-    expect(
-      layoutOf(
-        streaming([
-          { type: "text_start", contentIndex: 0, block: text("NO_RE") },
-        ]),
-      ),
-    ).toEqual(["entry 1"]);
     expect(
       layoutOf(
         streaming([

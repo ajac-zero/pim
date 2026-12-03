@@ -8,7 +8,7 @@
 // so after rebuilding web/dist, `amp orb service restart preview` (or just restarting the web host) is a frontend-only release that leaves the backend process running.
 //
 // Signing in: `PIM_DEV_SIGN_IN=1` turns on GET /__dev/sign-in/<username>?returnTo=/path (&bot=<id> makes a new account a guest of that bot). It makes the account when it is new, the
-// first being the admin, and sets the session cookie. The stand-in model echoes each message as its reply; `/tool <name> {json}` makes it call that tool, `/say <text>` answers with the text as it is, and `/silent` answers NO_REPLY.
+// first being the admin, and sets the session cookie. The stand-in model echoes each message as its reply; `/tool <name> {json}` makes it call that tool, and `/say <text>` answers with the text as it is.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";

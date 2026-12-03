@@ -111,7 +111,7 @@ describe("what is read from committed entries", () => {
 		expect(mentionsPerson("mail ada@example.com or @adam", ["ada"])).toBe(false);
 	});
 
-	it("announces the turn's final answer only: not a note beside a tool call, not NO_REPLY, not what an older chat's agent kept private", () => {
+	it("announces the turn's final answer only: not a note beside a tool call, not what an older chat's agent kept private", () => {
 		const turn = (...content: unknown[]) => ({ model: [{ role: "assistant", content, stopReason: "stop", directReply: true }] });
 		const note = turn({ type: "text", text: "Looking it up." }, { type: "toolCall", id: "t", name: "web_search", arguments: {} });
 		const result = { model: [{ role: "toolResult", toolCallId: "t", toolName: "web_search", content: [] }] };
@@ -119,7 +119,7 @@ describe("what is read from committed entries", () => {
 		// Newest first: the answer after the work; with only the note and the tool's result so far, there is nothing to announce yet.
 		expect(lastSaid([turn({ type: "text", text: "It's sunny." }), result, note, user])).toEqual({ message: "It's sunny.", asked: true });
 		expect(lastSaid([result, note, user])).toBeUndefined();
-		expect(lastSaid([turn({ type: "text", text: " NO_REPLY " }), user, turn({ type: "text", text: "An older reply." })])).toBeUndefined();
+		expect(lastSaid([turn({ type: "text", text: "  " }), user, turn({ type: "text", text: "An older reply." })])).toBeUndefined();
 		expect(lastSaid([{ model: [{ role: "assistant", content: [{ type: "text", text: "Private notes." }], stopReason: "stop" }] }, user])).toBeUndefined();
 		// A chat from before agents answered in plain text holds its replies in send_to_user calls.
 		expect(lastSaid([result, { model: [{ role: "assistant", content: [{ type: "toolCall", id: "s", name: "send_to_user", arguments: { message: "From before." } }] }] }, user])).toEqual({ message: "From before.", asked: true });

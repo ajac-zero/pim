@@ -16,7 +16,7 @@ import { createStack, describeWith, freePort, hasNats, startNats, repliesIn } fr
 const real = describeWith(hasNats());
 
 describe("what a nap reads of a chat", () => {
-	it("is what the person said and what the agent replied: never its notes between tool calls, NO_REPLY or a failed answer, and what an older chat sent", () => {
+	it("is what the person said and what the agent replied: never its notes between tool calls or a failed answer, and what an older chat sent", () => {
 		const answer = (content: unknown[], extra: Record<string, unknown> = {}) => ({ model: [{ role: "assistant", content, stopReason: "stop", directReply: true, ...extra }] });
 		const text = (t: string) => ({ type: "text", text: t });
 		const entries = [
@@ -25,7 +25,6 @@ describe("what a nap reads of a chat", () => {
 			{ model: [{ role: "toolResult", toolCallId: "n", toolName: "note", content: [] }] },
 			answer([text("Noted: you like tea.")]),
 			{ model: [{ role: "user", content: "[Scheduled task] check" }] },
-			answer([text("NO_REPLY")]),
 			{ model: [{ role: "user", content: "again" }] },
 			answer([text("Half")], { stopReason: "error" }),
 			{ model: [{ role: "user", content: "and from before" }] },

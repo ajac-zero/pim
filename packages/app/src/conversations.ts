@@ -6,7 +6,10 @@ import { CommandSubmission, type CommandKind } from "@pim/contracts/runtime-seam
 import type { Quota } from "./quota.ts";
 import { effectivePrincipal, OwnerId, type Principal } from "@pim/contracts/identity";
 
-/** What a client can submit: the runtime's commands, and two application operations that only change metadata here (unarchive, delegate). */
+/**
+ * What a client can submit: the runtime's commands, and two application operations that only change metadata here: `unarchive`, which takes a chat out of Done (the ledger's name for it
+ * is older than Done, and the previous release writes it), and `delegate`.
+ */
 export type AdmitKind = CommandKind | "unarchive" | "delegate";
 const RUNTIME_KINDS = new Set<string>(["user_message", "approval_decision", "task_wake", "trigger_fire", "coding_wake", "compaction_handoff", "abort", "fork", "queue_change", "retry_from", "compact"]);
 export type Admission = { commandId: string; piRequestId: string; duplicate: boolean; state: "inbox_accepted" | "runtime_committed" | "rejected"; chatId: string | null; result?: Record<string, unknown> };
@@ -17,8 +20,10 @@ const uuidFrom = (seed: string): string => {
 };
 export const requestId = (ownerId: string, commandId: string) => `pimreq_${createHash("sha256").update(`${ownerId}\n${commandId}`).digest("hex").slice(0, 32)}`;
 
-/** How long a chat can be idle before it is archived by age. */
-const ARCHIVE_AFTER_MS = 14 * 86_400_000;
+/** How long a chat can be idle before it is listed under Done by age. */
+const DONE_AFTER_MS = 14 * 86_400_000;
+/** The commands that wake a chat's agent without being the person's message: a Done chat they reach is reopened. */
+const WAKES = new Set<string>(["trigger_fire", "task_wake", "approval_decision", "coding_wake"]);
 
 const TASK_NEXT: Record<string, string[]> = {
 	working: ["auth-required", "completed", "failed", "canceled"],
@@ -56,7 +61,7 @@ export class Conversations {
 
 	/**
 	 * Accepts a command. A duplicate commandId commits once and answers with the first acceptance (a changed payload under the same id is a conflict).
-	 * Cheap metadata the command implies (fork, unarchive, resuming an archived chat, delegation) is applied in the same transaction.
+	 * Cheap metadata the command implies (fork, reopening a Done chat, delegation) is applied in the same transaction.
 	 */
 	async admit(p: Principal, input: { commandId: string; kind: AdmitKind; chatId?: string; payload?: Record<string, unknown> }): Promise<Admission> {
 		await this.authz.enforce(p, input.kind === "approval_decision" ? "approval:decide" : "api:write");
@@ -82,6 +87,8 @@ export class Conversations {
 			let chatId = input.chatId ?? null;
 			let result: Record<string, unknown> | undefined;
 			if (chatId) await requireChat(tx, chatId);
+			// Whatever wakes a Done chat brings it back to the list, as the person's own message does (`resume`), in the same transaction that accepts the command.
+			if (chatId && WAKES.has(input.kind)) await reopen(tx, chatId);
 			if (input.kind === "fork") {
 				chatId = await fork(tx, p.ownerId, chatId!, uuidFrom(`${p.ownerId}\nfork\n${input.commandId}`), payload.title as string | undefined);
 				result = { forkedChatId: chatId };
@@ -90,7 +97,7 @@ export class Conversations {
 				await denyWaiting(tx, p.ownerId, chatId!, "Its chat was stopped.");
 			} else if (input.kind === "unarchive") {
 				await resume(tx, chatId!);
-				// Listed again by hand: it is not archived again by age for two weeks.
+				// Listed again by hand: it is not listed under Done again by age for two weeks.
 				await tx.query("UPDATE pim_app.conversations SET updated_at = now() WHERE public_chat_id = $1", [chatId]);
 			} else if ((input.kind === "user_message" || input.kind === "retry_from") && chatId) {
 				await resume(tx, chatId);
@@ -157,10 +164,13 @@ export class Conversations {
 		});
 	}
 
-	/** `GET /api/sessions`: most recently active first, with what the sidebar shows. `startedBy` names the chat and task that started a chat made for a task. */
-	async list(ownerId: string, opts: { archived?: boolean; limit?: number } = {}) {
+	/**
+	 * `GET /api/sessions`: most recently active first, with what the sidebar shows. `startedBy` names the chat and task that started a chat made for a task. `done` chooses the chats that are Done
+	 * (marked so, or idle for two weeks) or those that are not. A chat is Done in `archived_at`, which the previous release reads as archived: the column keeps its name until a later release can drop the old one.
+	 */
+	async list(ownerId: string, opts: { done?: boolean; limit?: number } = {}) {
 		return this.db.owner(ownerId, async (tx) => {
-			// A chat that has been idle for two weeks is archived by age, as in v1, unless it is at work or has a reply not yet read; its next activity lists it again.
+			// A chat that has been idle for two weeks is listed as Done, as it was archived in v1, unless it is at work or has a reply not yet read; its next activity lists it again.
 			const { rows } = await tx.query(
 				`SELECT * FROM (SELECT l.*, row_number() OVER (PARTITION BY (l.project_id IS NULL) ORDER BY l.updated_at DESC) AS recent_rank FROM (
 				   SELECT c.public_chat_id, c.project_id, c.title, c.kind, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.continued_from, c.agent_id,
@@ -170,20 +180,33 @@ export class Conversations {
 				   WHERE c.deleted_at IS NULL) l
 				 WHERE (l.archived_at IS NOT NULL OR (l.project_id IS NULL AND l.queued = 0 AND l.updated_at < now() - interval '14 days' AND NOT (l.response_at IS NOT NULL AND (l.read_at IS NULL OR l.read_at < l.response_at)))) = $1
 				  ) ranked WHERE ranked.project_id IS NOT NULL OR ranked.recent_rank <= $2 ORDER BY ranked.updated_at DESC`,
-				[opts.archived ?? false, Math.min(opts.limit ?? 100, 200)],
+				[opts.done ?? false, Math.min(opts.limit ?? 100, 200)],
 			);
-			return rows.map((r) => ({
-				id: r.public_chat_id as string, projectId: r.project_id as string | null, title: r.title as string | null, kind: r.kind as string, createdAt: r.created_at as Date, updatedAt: r.updated_at as Date, responseAt: r.response_at as Date | null,
-				unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), archived: r.archived_at !== null || (r.project_id === null && r.queued === 0 && r.updated_at < new Date(Date.now() - ARCHIVE_AFTER_MS) && !(r.response_at !== null && (r.read_at === null || r.read_at < r.response_at))), busy: r.queued > 0,
-				agent: r.agent_id as string | null, continuedFrom: r.continued_from as string | null,
-				startedBy: r.task_id ? { session: r.started_by as string, task: r.task_id as string, state: r.task_status as string } : null,
-			}));
+			return rows.map((r) => {
+				const done = r.archived_at !== null || (r.project_id === null && r.queued === 0 && r.updated_at < new Date(Date.now() - DONE_AFTER_MS) && !(r.response_at !== null && (r.read_at === null || r.read_at < r.response_at)));
+				return {
+					id: r.public_chat_id as string, projectId: r.project_id as string | null, title: r.title as string | null, kind: r.kind as string, createdAt: r.created_at as Date, updatedAt: r.updated_at as Date, responseAt: r.response_at as Date | null,
+					unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), done, archived: done, busy: r.queued > 0,
+					agent: r.agent_id as string | null, continuedFrom: r.continued_from as string | null,
+					startedBy: r.task_id ? { session: r.started_by as string, task: r.task_id as string, state: r.task_status as string } : null,
+				};
+			});
 		});
 	}
 
-	/** The latest delivered reply of a chat, which the Runner reports; it is what "unread" is measured against. */
+	/**
+	 * The latest delivered reply of a chat, which the Runner reports; it is what "unread" is measured against. A reply to a chat that is Done at that moment is stored and shown as it is, but
+	 * marks nothing: the chat counts as read, and the notifier announces nothing for a chat that is Done (`announceReplies`).
+	 */
 	async markResponse(ownerId: string, chatId: string, at = new Date()): Promise<void> {
-		await this.db.owner(ownerId, (tx) => tx.query("UPDATE pim_app.conversations SET response_at = $2, updated_at = greatest(updated_at, $2) WHERE public_chat_id = $1", [chatId, at]));
+		await this.db.owner(ownerId, (tx) =>
+			tx.query(
+				`UPDATE pim_app.conversations SET response_at = $2, updated_at = greatest(updated_at, $2),
+				        read_at = CASE WHEN archived_at IS NULL THEN read_at ELSE greatest(coalesce(read_at, $2), $2) END
+				 WHERE public_chat_id = $1`,
+				[chatId, at],
+			),
+		);
 	}
 
 	/**
@@ -199,13 +222,27 @@ export class Conversations {
 		});
 	}
 
-	/** Archives a chat by hand until its next activity. */
-	async archive(p: Principal, chatId: string): Promise<void> {
+	/**
+	 * Marks a chat Done, by the person or by the agent it runs in (`mark_done`, `pim done`): it leaves the list until its next activity, and what it would mark for the person is cleared: an unread reply
+	 * is read, and the notifier leaves a Done chat alone, announcing nothing for it and reading what it announced on the bell before. Its text stays as it is, and a person finds it by search and under Done.
+	 * The chat is stored Done in `archived_at`, which the previous release reads as archived, so a rollback keeps what is Done as it was.
+	 */
+	async markDone(p: Principal, chatId: string): Promise<void> {
 		await this.authz.enforce(p, "api:write");
 		await this.db.owner(p.ownerId, async (tx) => {
 			await requireChat(tx, chatId);
-			await tx.query("UPDATE pim_app.conversations SET archived_at = coalesce(archived_at, now()) WHERE public_chat_id = $1", [chatId]);
+			await tx.query(
+				`UPDATE pim_app.conversations SET archived_at = coalesce(archived_at, now()),
+				        read_at = CASE WHEN response_at IS NULL THEN read_at ELSE greatest(coalesce(read_at, response_at), response_at) END
+				 WHERE public_chat_id = $1`,
+				[chatId],
+			);
 		});
+	}
+
+	/** Takes a chat out of Done because something woke it without going through `admit`, such as a coding thread's wake, which is put in the runtime's inbox directly. */
+	async reopen(ownerId: string, chatId: string): Promise<void> {
+		await this.db.owner(ownerId, (tx) => reopen(tx, chatId));
 	}
 
 	async get(ownerId: string, chatId: string) {
@@ -213,13 +250,13 @@ export class Conversations {
 			const { rows } = await tx.query("SELECT * FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [chatId]);
 			if (!rows[0]) throw new NotFoundError("No such chat");
 			const r = rows[0];
-			return { id: r.public_chat_id as string, partitionId: r.partition_id as string, conversationId: Number(r.conversation_id), kind: r.kind as string, forkedFrom: r.forked_from as string | null, continuedFrom: r.continued_from as string | null, continuedTo: r.continued_to as string | null, archived: r.archived_at !== null };
+			return { id: r.public_chat_id as string, partitionId: r.partition_id as string, conversationId: Number(r.conversation_id), kind: r.kind as string, forkedFrom: r.forked_from as string | null, continuedFrom: r.continued_from as string | null, continuedTo: r.continued_to as string | null, done: r.archived_at !== null, archived: r.archived_at !== null };
 		});
 	}
 
 	/**
-	 * Post-idle compaction handoff: the summary becomes a new chat in a new family that continues `chatId`, and the old chat is archived.
-	 * Resuming the old chat (a message or unarchive) detaches the pair, see `resume`.
+	 * Post-idle compaction handoff: the summary becomes a new chat in a new family that continues `chatId`, and the old chat is Done.
+	 * Resuming the old chat (a message or reopening it) detaches the pair, see `resume`.
 	 */
 	async handoff(p: Principal, chatId: string, summary: string): Promise<string> {
 		await this.authz.enforce(p, "api:write");
@@ -322,8 +359,8 @@ export class Conversations {
 		});
 	}
 
-	/** archive_task_chats: archives the chats of finished tasks so they leave the list; returns how many. */
-	async archiveTaskChats(p: Principal): Promise<number> {
+	/** mark_task_chats_done: marks the chats of finished tasks Done so they leave the list; returns how many. */
+	async markTaskChatsDone(p: Principal): Promise<number> {
 		await this.authz.enforce(p, "api:write");
 		return this.db.owner(p.ownerId, async (tx) => (await tx.query(
 			`UPDATE pim_app.conversations c SET archived_at = now() FROM pim_app.tasks t
@@ -385,7 +422,15 @@ async function fork(tx: Tx, ownerId: string, parentId: string, id: string, title
 }
 
 /**
- * Resuming an archived chat that was continued (post-idle handoff) detaches it from its continuation: the old chat is the live one again,
+ * Takes a chat out of Done because something woke it, and lists it as active today. A chat that was carried on stays as it is: what is addressed to it goes to the chat that carries it on (`resume`
+ * is what a message to the old one does).
+ */
+async function reopen(tx: Tx, chatId: string): Promise<void> {
+	await tx.query("UPDATE pim_app.conversations SET archived_at = NULL, updated_at = now() WHERE public_chat_id = $1 AND archived_at IS NOT NULL AND continued_to IS NULL", [chatId]);
+}
+
+/**
+ * Resuming a Done chat that was continued (post-idle handoff) detaches it from its continuation: the old chat is the live one again,
  * its `continuedTo` is cleared and the continuation no longer points back, so the two are independent chats.
  */
 async function resume(tx: Tx, chatId: string): Promise<void> {
@@ -417,7 +462,7 @@ async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: 
 		let chat: string;
 		let agentId = one.agentId ?? null;
 		if (one.continues) {
-			// A follow-up goes on in the chat where the earlier task worked, which is brought back if it was archived.
+			// A follow-up goes on in the chat where the earlier task worked, which is brought back if it was Done.
 			const earlier = (await tx.query("SELECT task_chat, agent_id FROM pim_app.tasks WHERE task_id = $1 AND started_by = $2 AND task_chat IS NOT NULL", [one.continues, fromChat])).rows[0];
 			if (!earlier) throw new NotFoundError(`No task ${one.continues} you handed out`);
 			chat = earlier.task_chat as string;
@@ -508,6 +553,7 @@ async function deliverBatch(tx: Tx, ownerId: string, batch: string): Promise<{ d
 	}
 	if (tasks[0]!.waits) {
 		if (tasks.some((t) => !TERMINAL.has(t.status)) || tasks[0]!.waiter_task === null) return { delivered: false };
+		await reopen(tx, requester);
 		await enqueue(tx, ownerId, `task-wake:${createHash("sha256").update(batch).digest("hex").slice(0, 40)}`, "task_wake", requester, { taskId: Number(tasks[0]!.waiter_task) });
 		return { delivered: true };
 	}
@@ -517,6 +563,7 @@ async function deliverBatch(tx: Tx, ownerId: string, batch: string): Promise<{ d
 	);
 	const commandId = `task-update:${createHash("sha256").update(done.map((t) => `${t.task_id}@${t.updated_at.toISOString()}`).join(",")).digest("hex").slice(0, 40)}`;
 	await tx.query("UPDATE pim_app.tasks SET delivered = 1 WHERE task_id = ANY($1::text[])", [done.map((t) => t.task_id)]);
+	await reopen(tx, requester);
 	await enqueue(tx, ownerId, commandId, "user_message", requester, { text, whenBusy: "followUp", tasks: done.map((t) => t.task_id) });
 	// An agent at work on a task of its own goes on with the answers, and finishes its task once it has them all: its task now waits on that turn, which starts over what it has sent.
 	await tx.query("UPDATE pim_app.tasks SET wake_request = $2, said = '[]' WHERE task_chat = $1 AND status IN ('working', 'auth-required')", [requester, requestId(ownerId, commandId)]);

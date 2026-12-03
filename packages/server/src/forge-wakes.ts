@@ -17,6 +17,8 @@ export type WakeDeps = {
 	/** The runtime's, to find the partition that holds the chat. */
 	runtime: Db;
 	inbox: PartitionInbox;
+	/** Takes the chat out of Done, which a wake does as any run that wakes it does (`Conversations.reopen`). */
+	reopen?: (ownerId: string, chat: string) => Promise<void>;
 	/** A wake whose chat is gone or was never a Pim chat has nowhere to go; it is reported and dropped, not retried forever. */
 	onUnroutable?: (wakeId: string, reason: string) => void;
 	/** The deployment's public URL (PIM_PUBLIC_URL), for the link to the thread. */
@@ -53,6 +55,7 @@ export async function deliverForgeWakes(deps: WakeDeps, limit = 100): Promise<nu
 			if (!owner.success || !chat.success) return unroutable("the thread's owner or chat is not a Pim one");
 			const home = (await deps.runtime.read<{ partition_id: string; conversation_id: string }>(owner.data, "SELECT partition_id, conversation_id FROM pim_runtime.conversation_partitions WHERE owner_id = $1 AND public_chat_id = $2", [owner.data, chat.data])).rows[0];
 			if (!home) return unroutable("no such chat");
+			await deps.reopen?.(owner.data, chat.data);
 			await deps.inbox.enqueueCommand({
 				commandId: String(wake.wakeId),
 				ownerId: owner.data,

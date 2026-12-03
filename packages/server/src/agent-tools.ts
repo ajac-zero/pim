@@ -164,7 +164,7 @@ const GUEST_CALL_TOOLS = ["guest_tools", "guest_call"];
  * What an agent that was handed a task (a chat of kind `task`) never has: it does the work it was given with the person's tools, and does not set up triggers or schedules of its own, hand
  * its work on, or make and change agents. The model is not offered these (`chatToolLimits` reaches the Runner through `chatAgent`), and a call that gets here anyway is refused.
  */
-export const WORKER_HIDDEN: readonly string[] = ["trigger", "trigger_computer_grant", "delegate", "archive_task_chats", "create_agent", "update_agent"];
+export const WORKER_HIDDEN: readonly string[] = ["trigger", "trigger_computer_grant", "delegate", "mark_task_chats_done", "create_agent", "update_agent"];
 const kinds = new Map<string, { at: number; limits: ToolLimits }>();
 type ToolLimits = { /** The only tools the chat has, or null when it has all of its owner's. */ allowed: Set<string> | null; /** Tools the model is never offered in it (they stay registered, and a call that gets here anyway is refused where the tool decides). */ hidden: readonly string[] };
 
@@ -428,7 +428,13 @@ export function pimExtension(deps: ToolDeps, sections: PromptSection[]) {
 			}, "safe"),
 
 		// Delegation and agents.
-		write("archive_task_chats", "Archive the chats of tasks that are finished, so they leave the list.", Type.Object({}), async (app, call) => text(`Archived ${await app.conversations.archiveTaskChats(call.p)} task chats.`)),
+		write("mark_task_chats_done", "Mark the chats of tasks that are finished Done, so they leave the list.", Type.Object({}), async (app, call) => text(`Marked ${await app.conversations.markTaskChatsDone(call.p)} task chats done.`)),
+		// The chat the agent runs in, for a run with nothing worth the person's attention (a scheduled task, a connector's event): `pim done` does the same from a terminal. A chat with someone else's agent (a visit) has no such tool: `chatToolLimits` leaves it out.
+		write("mark_done", "Mark this chat Done when there is nothing in it for the person: it leaves their list, and neither it nor this turn's reply marks it unread or notifies them. Do it when a background run found nothing worth their attention; when it did, reply as usual and leave it. A message from the person, or anything that wakes this chat later, brings it back.", Type.Object({}), async (app, call) => {
+			if (!call.chat) return text("There is no chat to mark Done here.", true);
+			await app.conversations.markDone(call.p, call.chat);
+			return text("This chat is Done. Your reply this turn is kept, and marks nothing unread and notifies no one: keep it to a line.");
+		}),
 	];
 	// Delegation and agents (`./agent-team-tools.ts`).
 	tools.push(...teamTools({ ownerId, runtime, fetch: deps.fetch, publicUrl, read, write }));

@@ -1,6 +1,6 @@
 // What happens to a chat over its life, end to end on the real stack with a scripted model: read state (an agent's reply makes it unread, reading it clears that, and the
 // sidebar and the chat agree), compaction (a chat that outgrows the model's context is compacted in place by pi, and the next turn runs on the summary), and reset with a
-// handoff (a summary carried into a new chat that continues the old one, which is archived and detaches again when the person writes in it).
+// handoff (a summary carried into a new chat that continues the old one, which is Done and detaches again when the person writes in it).
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { App } from "@pim/app/app";
@@ -66,7 +66,7 @@ real("a chat over its life", () => {
 			return context && until(context.tokens) ? (context as { tokens: number; window: number; model: string }) : undefined;
 		}, 30_000);
 	const listed = async (chat: string) => (await web.call("GET", "/api/sessions")).json.sessions.find((s: { id: string }) => s.id === chat);
-	const sidebarOf = async (chat: string) => (await web.call("GET", "/api/snapshot/sidebar")).json.sessions.find((s: { chatId: string }) => s.chatId === chat) as { chatId: string; busy: boolean; unread: boolean; summary?: { compacting?: boolean } } | undefined;
+	const sidebarOf = async (chat: string) => (await web.call("GET", "/api/snapshot/sidebar")).json.sessions.find((s: { chatId: string }) => s.chatId === chat) as { chatId: string; busy: boolean; unread: boolean; summary?: { compacting?: boolean; done?: boolean } } | undefined;
 
 	beforeAll(async () => {
 		const stack = await createStack();
@@ -121,27 +121,48 @@ real("a chat over its life", () => {
 		expect((await web.call("POST", `/api/sessions/00000000-0000-4000-8000-000000000000/read`)).status).toBe(404);
 	}, 160_000);
 
-	it("tells the sidebar, as it happens, of a chat's title and whether the person archived it", async () => {
+	it("tells the sidebar, as it happens, of a chat's title and whether it is Done", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Shelved" })).json.id;
 		await say(chat, "hello", reply("Hi there."));
 		// The newest sidebar row Live sent for the chat, which is what the app puts in its list whatever else it knew of the chat before.
-		const sent = async (until: (row: { title: string | null; summary: { archived?: boolean; agent: unknown } }) => boolean) =>
+		const sent = async (until: (row: { title: string | null; summary: { done?: boolean; archived?: boolean; agent: unknown } }) => boolean) =>
 			waitFor("the sidebar row", async () => {
 				const { rows } = await d.stack.admin.query("SELECT payload AS data FROM pim_projection.live_event_log WHERE topic = 'sidebar' AND event_kind = 'sidebar.summary' AND payload->>'chatId' = $1 ORDER BY stream_seq DESC LIMIT 1", [chat]);
 				return rows[0] && until(rows[0].data) ? rows[0].data : undefined;
 			}, 30_000);
-		expect(await sent((row) => row.title === "Shelved")).toMatchObject({ summary: { archived: false } });
+		expect(await sent((row) => row.title === "Shelved")).toMatchObject({ summary: { done: false, archived: false } });
 		expect((await web.call("PUT", `/api/sessions/${chat}`, { title: "Renamed" })).status).toBe(200);
-		expect(await sent((row) => row.title === "Renamed")).toMatchObject({ summary: { archived: false } });
-		expect((await web.call("POST", `/api/sessions/${chat}/archive`)).status).toBe(200);
-		await sent((row) => row.summary.archived === true);
-		// The snapshot says the same, and archived chats come back when unarchived.
+		expect(await sent((row) => row.title === "Renamed")).toMatchObject({ summary: { done: false, archived: false } });
+		expect((await web.call("POST", `/api/sessions/${chat}/done`)).status).toBe(200);
+		await sent((row) => row.summary.done === true);
+		// The snapshot says the same, and Done chats come back when reopened. Other open tabs learn of both from the feed; a page opened before Done reads `archived`, which says the same.
 		const snapshot = async () => (await web.call("GET", "/api/snapshot/sidebar")).json.sessions.find((s: { chatId: string }) => s.chatId === chat);
-		expect(await snapshot()).toMatchObject({ title: "Renamed", summary: { archived: true } });
-		expect((await web.call("POST", `/api/sessions/${chat}/unarchive`)).status).toBe(200);
-		expect(await sent((row) => row.summary.archived === false && row.title === "Renamed")).toBeTruthy();
-		expect(await snapshot()).toMatchObject({ summary: { archived: false } });
+		expect(await snapshot()).toMatchObject({ title: "Renamed", summary: { done: true, archived: true } });
+		expect((await web.call("POST", `/api/sessions/${chat}/reopen`)).status).toBe(200);
+		expect(await sent((row) => row.summary.done === false && row.summary.archived === false && row.title === "Renamed")).toBeTruthy();
+		expect(await snapshot()).toMatchObject({ summary: { done: false, archived: false } });
 	});
+
+	it("leaves a chat its agent marked Done with no unread mark, whatever it replied, and a run that does not mark it Done is unread as always", async () => {
+		const chat = (await web.call("POST", "/api/sessions", { title: "Job scout" })).json.id;
+		const doneRow = async () => (await web.call("GET", "/api/sessions?done=true")).json.sessions.find((s: { id: string }) => s.id === chat);
+		// A scheduled run that finds nothing marks its own chat Done, then ends with a line: the line is kept and marks nothing.
+		await say(chat, "[Scheduled task: scout] any new jobs?", toolUse(fauxToolCall("mark_done", {})), reply("Nothing new today."));
+		expect(await doneRow()).toMatchObject({ done: true, archived: true, unread: false });
+		expect(await listed(chat)).toBeUndefined();
+		expect(JSON.stringify(await transcript(chat))).toContain("Nothing new today.");
+		// The sidebar says the same: Done, read.
+		const row = await waitFor("the chat Done in the sidebar", async () => {
+			const found = await sidebarOf(chat);
+			return found?.summary?.done === true ? found : undefined;
+		}, 30_000);
+		expect(row).toMatchObject({ unread: false, summary: { done: true } });
+		// What wakes it brings it back; a run that finds something does not mark itself Done, and is unread as always.
+		await say(chat, "[Scheduled task: scout] any new jobs?", reply("Found one: a staff role."));
+		expect(await listed(chat)).toMatchObject({ unread: true, done: false });
+		expect(await doneRow()).toBeUndefined();
+		expect(await waitFor("the chat open in the sidebar", async () => ((await sidebarOf(chat))?.summary?.done === false ? true : undefined), 30_000)).toBe(true);
+	}, 160_000);
 
 	it("compacts a chat that outgrew the model's context in place, and the next turn runs on the summary", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Long" })).json.id;
@@ -242,7 +263,7 @@ real("a chat over its life", () => {
 		}
 	}, 180_000);
 
-	it("carries a chat on through a handoff: the summary starts a new chat, the old one is archived, and writing in the old one detaches them", async () => {
+	it("carries a chat on through a handoff: the summary starts a new chat, the old one is Done, and writing in the old one detaches them", async () => {
 		const old = (await web.call("POST", "/api/sessions", { title: "Trip planning" })).json.id;
 		await say(old, "we are planning a trip to Lisbon", reply("Lisbon it is."));
 		const principal = { kind: "user", ownerId, role: "member", sessionId: "test" } as never;
@@ -252,9 +273,9 @@ real("a chat over its life", () => {
 		expect(await app.conversations.handoff(principal, old, "Summary: planning a trip to Lisbon in May; flights not booked.")).toBe(carried);
 		const oldView = (await web.call("GET", `/api/sessions/${old}/info`)).json;
 		expect(oldView).toBeDefined();
-		const sessions = (await web.call("GET", "/api/sessions?archived=1")).json.sessions;
+		const sessions = (await web.call("GET", "/api/sessions")).json.sessions;
 		expect(sessions.find((s: { id: string }) => s.id === carried)).toMatchObject({ continuedFrom: old, title: "Trip planning" });
-		expect((await app.conversations.get(ownerId, old)).archived).toBe(true);
+		expect((await app.conversations.get(ownerId, old)).done).toBe(true);
 		// The Runner reset the new chat's conversation with the summary as its first message: the next turn is asked with it, and with nothing of the old chat.
 		await waitFor("the new chat to start from the summary", async () => (JSON.stringify(await transcript(carried)).includes("flights not booked") ? true : undefined), 60_000);
 		prompts.length = 0;
@@ -264,7 +285,7 @@ real("a chat over its life", () => {
 		expect(JSON.stringify(await transcript(old))).toContain("Lisbon it is.");
 		// Writing in the old chat brings it back and detaches the pair.
 		await say(old, "one more thing about Lisbon", reply("Go on."));
-		expect((await app.conversations.get(ownerId, old))).toMatchObject({ archived: false, continuedTo: null });
+		expect((await app.conversations.get(ownerId, old))).toMatchObject({ done: false, continuedTo: null });
 	}, 180_000);
 
 });

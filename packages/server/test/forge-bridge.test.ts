@@ -55,7 +55,8 @@ describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 		await stack?.drop();
 	});
 
-	const wakes = () => deliverForgeWakes({ forge, forgeDb: forgeDb(), runtime: stack.runtime, inbox: rig.runner.inbox, onUnroutable: (id, why) => unroutable.push(`${id}: ${why}`) });
+	const reopened: string[] = [];
+	const wakes = () => deliverForgeWakes({ forge, forgeDb: forgeDb(), runtime: stack.runtime, inbox: rig.runner.inbox, reopen: async (_owner, chat) => void reopened.push(chat), onUnroutable: (id, why) => unroutable.push(`${id}: ${why}`) });
 
 	it("shows a coding thread in the sidebar and its transcript in a coding topic, in order, and survives an owner id Live can't project", async () => {
 		const { threadId } = await forge.start(ada, { operationId: "op-1", task: "Fix the flaky login test\nand add a regression test", repo: REPO, chatId: chat, profile });
@@ -94,6 +95,8 @@ describe("Forge's outbox joined to the runtime's inbox and to Live", () => {
 		});
 		rig.faux.setResponses([fauxAssistantMessage("Thanks, I will tell her.")]);
 		expect(await wakes()).toBe(1);
+		// The wake reaches the chat outside the command ledger, so the chat is taken out of Done by the delivery itself.
+		expect(reopened).toEqual([chat]);
 		const sees = async () => (await readTranscript(stack.runtime, ADA, rig.home, 1)).map(textOf);
 		await waitFor("the agent to answer the wake", async () => ((await sees()).includes("Thanks, I will tell her.") ? true : undefined));
 		const heard = (await sees()).filter((t) => t.startsWith("[Coding thread"));

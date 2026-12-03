@@ -19,7 +19,6 @@ import {
 import { useI18n } from "~/components/i18n";
 import {
   AlertCircle,
-  Archive,
   Bell,
   Blocks,
   ChatNew,
@@ -477,7 +476,7 @@ export function ChatsPanel({
     () => attentionChats(current, awaitingApproval),
     [current, awaitingApproval],
   );
-  const archived = current.filter((session) => session.archived);
+  const doneChats = current.filter((session) => session.done);
   const { data: codingThreads } = useQuery(codingThreadsQuery(useCodingApi()));
   const archivedCoding = (codingThreads ?? []).filter(
     (thread) =>
@@ -489,7 +488,7 @@ export function ChatsPanel({
   const inactive = current.filter((session) => isInactive(session));
   const open = current.filter(
     (session) =>
-      !session.projectId && !session.archived && !inactive.includes(session),
+      !session.projectId && !session.done && !inactive.includes(session),
   );
   const listId = useId();
   // Searching and the notifications filter list chats the person came to see, so they open the list.
@@ -604,12 +603,12 @@ export function ChatsPanel({
         ) : (
           <>
             {open.length === 0 ? (
-              (archived.length + archivedCoding.length + inactive.length ===
+              (doneChats.length + archivedCoding.length + inactive.length ===
                 0 ||
                 !search) && (
                 <p className="px-2 py-6 text-center text-muted-foreground text-sm">
                   {t(
-                    archived.length + archivedCoding.length + inactive.length >
+                    doneChats.length + archivedCoding.length + inactive.length >
                       0
                       ? "noRecentChats"
                       : search
@@ -638,10 +637,10 @@ export function ChatsPanel({
                 onNavigate={onNavigate}
               />
             )}
-            {archived.length + archivedCoding.length > 0 && (
+            {doneChats.length + archivedCoding.length > 0 && (
               <FoldedChats
-                label={t("archived")}
-                list={archived}
+                label={t("doneChats")}
+                list={doneChats}
                 coding={archivedCoding}
                 all={current}
                 activeId={activeId}
@@ -802,7 +801,7 @@ const DONE_STATES = new Set(["completed", "failed", "canceled"]);
 
 /**
  * Chats folded away below the others, such as those inactive for 72 hours or
- * archived. It opens while searching, and when the open chat is one of them.
+ * Done. It opens while searching, and when the open chat is one of them.
  */
 function FoldedChats({
   label,
@@ -1037,14 +1036,14 @@ function SessionRow({
     onError: (error) => toast.error(error.message),
   });
 
-  const archive = useMutation({
-    mutationFn: () => pim.archiveSession(session.id),
+  const markDone = useMutation({
+    mutationFn: () => pim.markSessionDone(session.id),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["sessions"] }),
     onError: (error) => toast.error(error.message),
   });
 
-  const unarchive = useMutation({
-    mutationFn: () => pim.unarchiveSession(session.id),
+  const reopen = useMutation({
+    mutationFn: () => pim.reopenSession(session.id),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["sessions"] }),
     onError: (error) => toast.error(error.message),
   });
@@ -1116,7 +1115,7 @@ function SessionRow({
             ? "working"
             : session.held
               ? "error"
-              : session.unread && !session.archived
+              : session.unread && !session.done
                 ? "unread"
                 : null
       }
@@ -1305,19 +1304,19 @@ function SessionRow({
               )}
             </DropdownMenuSubContent>
           </DropdownMenuSub>
-          {session.archived ? (
+          {session.done ? (
             <DropdownMenuItem
-              disabled={unarchive.isPending}
-              onClick={() => unarchive.mutate()}
+              disabled={reopen.isPending}
+              onClick={() => reopen.mutate()}
             >
-              <RotateCcw className="size-4" /> {t("unarchiveChat")}
+              <RotateCcw className="size-4" /> {t("reopenChat")}
             </DropdownMenuItem>
           ) : (
             <DropdownMenuItem
-              disabled={archive.isPending}
-              onClick={() => archive.mutate()}
+              disabled={markDone.isPending}
+              onClick={() => markDone.mutate()}
             >
-              <Archive className="size-4" /> {t("archiveChat")}
+              <Check className="size-4" /> {t("doneChat")}
             </DropdownMenuItem>
           )}
           <DropdownMenuItem

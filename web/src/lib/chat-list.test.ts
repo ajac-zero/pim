@@ -114,10 +114,10 @@ describe("nestChats", () => {
     expect(ids(children.get("b") ?? [])).toEqual(["a"]);
   });
   it("puts the chats an old chat started under the chat that carries it on, which is listed apart", () => {
-    const old = chat("trip", 70, { archived: true, createdAt: 1 });
+    const old = chat("trip", 70, { done: true, createdAt: 1 });
     const second = chat("trip, continued", 80, {
       continuedFrom: "trip",
-      archived: true,
+      done: true,
     });
     const third = chat("trip, continued twice", 95, {
       continuedFrom: "trip, continued",
@@ -143,7 +143,7 @@ describe("nestChats", () => {
     ]);
   });
   it("puts a chat that carries on an unlisted task chat under the chat that started that task", () => {
-    const old = chat("task", 1, { archived: true, ...started("trip", 2) });
+    const old = chat("task", 1, { done: true, ...started("trip", 2) });
     const open = [
       chat("task, continued", 3, { continuedFrom: "task" }),
       chat("trip", 2),
@@ -152,8 +152,8 @@ describe("nestChats", () => {
     expect(ids(top)).toEqual(["trip"]);
     expect(ids(children.get("trip") ?? [])).toEqual(["task, continued"]);
   });
-  it("puts a chat whose parent is archived under the nearest listed chat above it", () => {
-    const parent = chat("parent", 1, { archived: true, ...started("trip", 2) });
+  it("puts a chat whose parent is Done under the nearest listed chat above it", () => {
+    const parent = chat("parent", 1, { done: true, ...started("trip", 2) });
     const open = [
       chat("child", 3, started("parent", 3)),
       chat("trip", 2),
@@ -174,7 +174,7 @@ describe("nestChats", () => {
 });
 
 describe("isInactive", () => {
-  it("keeps old project chats accessible until explicitly archived", () => {
+  it("keeps old project chats accessible until explicitly marked Done", () => {
     expect(isInactive(chat("project", 1, { projectId: "p" }))).toBe(false);
   });
   const now = 1_000_000_000_000;
@@ -193,31 +193,25 @@ describe("isInactive", () => {
     expect(isInactive(chat("c", null), now)).toBe(false);
   });
 
-  it("leaves archived chats to Archived", () => {
-    expect(isInactive(chat("a", hours(200), { archived: true }), now)).toBe(
-      false,
-    );
+  it("leaves Done chats to Done", () => {
+    expect(isInactive(chat("a", hours(200), { done: true }), now)).toBe(false);
   });
 });
 
 describe("attentionChats", () => {
-  it("lists approvals first, then unread chats, each newest first, and never archived chats", () => {
+  it("lists approvals first, then unread chats, each newest first, and never Done chats", () => {
     const list = [
       chat("read newest", 99),
       chat("unread new", 80, { unread: true }),
       chat("approval old", 10),
       chat("unread old", 20, { unread: true }),
       chat("approval new, also unread", 30, { unread: true }),
-      chat("archived approval", 95, { archived: true }),
+      chat("done approval", 95, { done: true }),
     ];
     expect(
       attentionChats(
         list,
-        new Set([
-          "approval old",
-          "approval new, also unread",
-          "archived approval",
-        ]),
+        new Set(["approval old", "approval new, also unread", "done approval"]),
       ).map((session) => session.id),
     ).toEqual([
       "approval new, also unread",

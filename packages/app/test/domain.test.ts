@@ -59,15 +59,15 @@ describe("command admission", () => {
 		expect(new Set([parent.conversationId, child.conversationId, other.conversationId]).size).toBe(3);
 	});
 
-	it("detaches a post-idle continuation when the archived chat is unarchived or messaged", async () => {
+	it("detaches a post-idle continuation when the Done chat is reopened or messaged", async () => {
 		for (const kind of ["unarchive", "user_message"] as const) {
 			const old = await f.app.conversations.create(u.principal, { title: `old-${kind}` });
 			const next = await f.app.conversations.handoff(u.principal, old, "## Goal\nsummary");
 			expect(await f.app.conversations.handoff(u.principal, old, "again")).toBe(next); // one continuation
-			expect(await f.app.conversations.get(owner(), old)).toMatchObject({ continuedTo: next, archived: true });
+			expect(await f.app.conversations.get(owner(), old)).toMatchObject({ continuedTo: next, done: true });
 			expect(await f.app.conversations.get(owner(), next)).toMatchObject({ continuedFrom: old });
 			await f.app.conversations.admit(u.principal, { commandId: `r-${kind}`, kind, chatId: old, payload: { text: "back" } });
-			expect(await f.app.conversations.get(owner(), old)).toMatchObject({ continuedTo: null, archived: false });
+			expect(await f.app.conversations.get(owner(), old)).toMatchObject({ continuedTo: null, done: false });
 			expect(await f.app.conversations.get(owner(), next)).toMatchObject({ continuedFrom: null });
 		}
 	});
@@ -96,8 +96,8 @@ describe("command admission", () => {
 		expect(await f.app.conversations.updateTask(u.principal, two!.taskId, "completed")).toEqual({ delivered: false });
 		await expect(f.app.conversations.updateTask(u.principal, two!.taskId, "working")).rejects.toMatchObject({ code: "bad_task_transition" });
 		expect(await updates()).toHaveLength(1);
-		expect(await f.app.conversations.archiveTaskChats(u.principal)).toBeGreaterThanOrEqual(1);
-		expect((await f.app.conversations.get(owner(), d.chatId!)).archived).toBe(true);
+		expect(await f.app.conversations.markTaskChatsDone(u.principal)).toBeGreaterThanOrEqual(1);
+		expect((await f.app.conversations.get(owner(), d.chatId!)).done).toBe(true);
 	});
 
 	it("answers a task with its agent's final answer (or what an older agent sent), fails it with why when its run did not end in one, and wakes a call that waits once all its tasks are done", async () => {
@@ -121,17 +121,17 @@ describe("command admission", () => {
 	});
 });
 
-describe("archiving by age", () => {
-	it("archives a chat idle for two weeks unless it is at work or has a reply not read, and lists it again once it is used", async () => {
+describe("Done by age", () => {
+	it("lists a chat idle for two weeks as Done unless it is at work or has a reply not read, and lists it again once it is used", async () => {
 		const old = (title: string) => f.app.conversations.create(u.principal, { title });
 		const [idle, unread, working] = [await old("idle-14"), await old("unread-14"), await old("working-14")];
 		await f.app.conversations.markResponse(owner(), unread, new Date(Date.now() - 20 * 86_400_000));
 		await f.app.conversations.admit(u.principal, { commandId: "busy-14", kind: "user_message", chatId: working, payload: { text: "hi" } });
 		await f.db.owner(owner(), (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '15 days' WHERE public_chat_id = ANY($1)", [[idle, unread, working]]));
-		const titles = async (archived: boolean) => (await f.app.conversations.list(owner(), { archived, limit: 200 })).filter((s) => s.title?.endsWith("-14")).map((s) => [s.title, s.archived]).sort();
+		const titles = async (done: boolean) => (await f.app.conversations.list(owner(), { done, limit: 200 })).filter((s) => s.title?.endsWith("-14")).map((s) => [s.title, s.done]).sort();
 		expect(await titles(true)).toEqual([["idle-14", true]]);
 		expect(await titles(false)).toEqual([["unread-14", false], ["working-14", false]]);
-		// Unarchiving it by hand lists it again, and it is not archived again by age.
+		// Reopening it by hand lists it again, and it is not Done again by age.
 		await f.app.conversations.admit(u.principal, { commandId: "back-14", kind: "unarchive", chatId: idle });
 		expect(await titles(true)).toEqual([]);
 		expect(await titles(false)).toEqual([["idle-14", false], ["unread-14", false], ["working-14", false]]);
@@ -364,5 +364,76 @@ describe("durable tool operations and approvals", () => {
 		// A standing approval lets the call through with no approval filed, and says which one.
 		const standing = await f.app.identity.authz.grantStanding(f.admin.principal, { ownerId: owner(), action: "coding:push", scope: resource });
 		expect(await f.app.approvals.gate(agent, { action: "coding:push", resource })).toEqual({ outcome: "allowed", viaStandingApproval: standing });
+	});
+});
+
+describe("a chat that is Done", () => {
+	const state = async (chat: string) =>
+		(await rowsOf("SELECT archived_at IS NOT NULL AS done, response_at IS NOT NULL AND (read_at IS NULL OR read_at < response_at) AS unread FROM pim_app.conversations WHERE public_chat_id = $1", chat))[0];
+	const done = async (title: string) => {
+		const chat = await f.app.conversations.create(u.principal, { title });
+		await f.app.conversations.markDone(u.principal, chat);
+		await f.db.owner(owner(), (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '3 days' WHERE public_chat_id = $1", [chat]));
+		return chat;
+	};
+
+	it("clears the unread mark it had, and a reply that ends a turn afterwards marks nothing", async () => {
+		const chat = await f.app.conversations.create(u.principal, { title: "scout" });
+		await f.app.conversations.markResponse(owner(), chat, new Date(Date.now() - 5_000));
+		expect(await state(chat)).toMatchObject({ done: false, unread: true });
+		await f.app.conversations.markDone(u.principal, chat);
+		expect(await state(chat)).toMatchObject({ done: true, unread: false });
+		// The turn's reply is stored (`response_at` moves), and still marks nothing.
+		await f.app.conversations.markResponse(owner(), chat);
+		expect(await state(chat)).toMatchObject({ done: true, unread: false });
+		expect((await rowsOf("SELECT response_at > now() - interval '1 minute' AS fresh FROM pim_app.conversations WHERE public_chat_id = $1", chat))[0]!.fresh).toBe(true);
+		// A chat that is not Done is marked as before.
+		const open = await f.app.conversations.create(u.principal, { title: "finding" });
+		await f.app.conversations.markResponse(owner(), open);
+		expect(await state(open)).toMatchObject({ done: false, unread: true });
+	});
+
+	it("is listed under Done and found by its id, and marking it Done twice changes nothing", async () => {
+		const chat = await done("quiet");
+		const first = (await rowsOf("SELECT archived_at FROM pim_app.conversations WHERE public_chat_id = $1", chat))[0]!.archived_at;
+		await f.app.conversations.markDone(u.principal, chat);
+		expect((await rowsOf("SELECT archived_at FROM pim_app.conversations WHERE public_chat_id = $1", chat))[0]!.archived_at).toEqual(first);
+		expect((await f.app.conversations.list(owner(), { done: true, limit: 200 })).find((s) => s.id === chat)).toMatchObject({ done: true, archived: true });
+		expect((await f.app.conversations.list(owner(), { done: false, limit: 200 })).some((s) => s.id === chat)).toBe(false);
+	});
+
+	it("is reopened by the person's message and by everything that wakes it: a retry, a schedule or trigger, a task's wake, an approval's decision", async () => {
+		for (const kind of ["user_message", "retry_from", "trigger_fire", "task_wake", "approval_decision", "coding_wake"] as const) {
+			const chat = await done(`wake-${kind}`);
+			await f.app.conversations.admit(u.principal, { commandId: `wake-${kind}`, kind, chatId: chat, payload: { text: "hi" } });
+			expect(await state(chat), kind).toMatchObject({ done: false });
+			// It is listed again as active today, not Done again by age.
+			expect((await rowsOf("SELECT updated_at > now() - interval '1 minute' AS fresh FROM pim_app.conversations WHERE public_chat_id = $1", chat))[0]!.fresh, kind).toBe(true);
+		}
+		// Stopping it, or changing its queue, is not waking it.
+		const chat = await done("stopped");
+		await f.app.conversations.admit(u.principal, { commandId: "stop-done", kind: "abort", chatId: chat });
+		expect(await state(chat)).toMatchObject({ done: true });
+	});
+
+	it("is reopened when a task it handed out answers", async () => {
+		const requester = await done("requester");
+		await f.app.conversations.admit(u.principal, { commandId: "d-done", kind: "delegate", chatId: requester, payload: { tasks: [{ text: "look" }], fromName: "Pim" } });
+		// Handing a task out is the agent's own doing in the chat; it marks itself Done afterwards, as a background run does.
+		await f.app.conversations.markDone(u.principal, requester);
+		expect(await state(requester)).toMatchObject({ done: true });
+		const taskId = (await rowsOf("SELECT task_id FROM pim_app.tasks WHERE started_by = $1", requester))[0]!.task_id as string;
+		await f.app.conversations.updateTask(u.principal, taskId, "completed", "found it");
+		expect(await state(requester)).toMatchObject({ done: false });
+	});
+
+	it("is reopened by a wake made outside the command ledger (`Conversations.reopen`), and not when it was carried on", async () => {
+		const chat = await done("coding");
+		await f.app.conversations.reopen(owner(), chat);
+		expect(await state(chat)).toMatchObject({ done: false });
+		const old = await f.app.conversations.create(u.principal, { title: "old" });
+		await f.app.conversations.handoff(u.principal, old, "summary");
+		await f.app.conversations.reopen(owner(), old);
+		expect(await state(old)).toMatchObject({ done: true });
 	});
 });

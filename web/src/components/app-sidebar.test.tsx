@@ -17,7 +17,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppSidebar } from "~/components/app-sidebar";
-import type { Session } from "~/lib/pim-api";
+import { pim, type Session } from "~/lib/pim-api";
 import {
   accountQuery,
   agentsQuery,
@@ -245,7 +245,7 @@ it("filters chats to those needing you, approvals first and then unread, newest 
       chat("unread old", { unread: true, updatedAt: ago(30) }),
       chat("approval old", { updatedAt: ago(60) }),
       chat("approval new", { unread: true, updatedAt: ago(10) }),
-      chat("archived unread", { unread: true, archived: true }),
+      chat("done unread", { unread: true, done: true }),
     ],
     approvals: [approval("1", "approval old"), approval("2", "approval new")],
   });
@@ -268,6 +268,60 @@ it("filters chats to those needing you, approvals first and then unread, newest 
   fireEvent.click(bell);
   await waitFor(() => expect(bell.getAttribute("aria-pressed")).toBe("false"));
   expect(chatLinks()).toContain("plain");
+});
+
+it("folds Done chats under a Done section that opens on request, and marks none of them unread", async () => {
+  setup({
+    sessions: [
+      chat("active", { updatedAt: ago(1) }),
+      chat("shelved", { done: true, unread: true, updatedAt: ago(2) }),
+    ],
+  });
+  await screen.findByText("active");
+  expect(chatLinks()).toEqual(["active"]);
+  const section = screen.getByRole("region", { name: "Done" });
+  const header = within(section).getByRole("button", { name: /Done/ });
+  expect(header.getAttribute("aria-expanded")).toBe("false");
+  expect(header.textContent).toContain("1");
+  fireEvent.click(header);
+  expect(chatLinks()).toEqual(["active", "shelved"]);
+  // Done, so nothing about it needs you, however its reply was left.
+  expect(within(section).queryByLabelText("Unread response")).toBeNull();
+});
+
+it("marks a chat Done from its menu, and a Done chat is reopened from its", async () => {
+  const done = vi
+    .spyOn(pim, "markSessionDone")
+    .mockResolvedValue({} as Session);
+  const reopen = vi
+    .spyOn(pim, "reopenSession")
+    .mockResolvedValue({} as Session);
+  setup({
+    sessions: [chat("active"), chat("shelved", { done: true })],
+  });
+  await screen.findByText("active");
+  const menuOf = async (title: string) => {
+    const row = screen.getByText(title).closest("li") as HTMLElement;
+    fireEvent.pointerDown(
+      within(row).getByRole("button", { name: "Chat options" }),
+      { button: 0, ctrlKey: false },
+    );
+  };
+  await menuOf("active");
+  expect(screen.queryByRole("menuitem", { name: "Reopen" })).toBeNull();
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Mark as done" }),
+  );
+  await waitFor(() => expect(done).toHaveBeenCalledWith("active"));
+  fireEvent.click(
+    within(screen.getByRole("region", { name: "Done" })).getByRole("button", {
+      name: /Done/,
+    }),
+  );
+  await menuOf("shelved");
+  expect(screen.queryByRole("menuitem", { name: "Mark as done" })).toBeNull();
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Reopen" }));
+  await waitFor(() => expect(reopen).toHaveBeenCalledWith("shelved"));
 });
 
 it("says so when no chat needs you, and shows no dot", async () => {

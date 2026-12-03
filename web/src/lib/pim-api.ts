@@ -28,8 +28,8 @@ export type Session = {
   model?: { model: ModelInfo; override: boolean };
   /** The thinking level chosen for this chat alone; null follows the default. */
   thinkingLevel?: ThinkingLevel | null;
-  /** Archived by hand, or two weeks without activity with nothing unread or running: listed apart until it is active again. */
-  archived?: boolean;
+  /** Marked Done (by the person or by the agent), or two weeks without activity with nothing unread or running: listed apart until it is active again. */
+  done?: boolean;
   /** How many tokens the chat's context holds, as of its last answer; the sidebar's rows carry it so a meter follows the chat live. */
   contextTokens?: number;
   /** A compaction of the chat's context is under way, and the error of the last one that failed. */
@@ -2271,10 +2271,10 @@ export const pim = {
       method: "PUT",
       body: JSON.stringify({ title }),
     }),
-  unarchiveSession: (id: string) =>
-    call<Session>(`/sessions/${id}/unarchive`, { method: "POST" }),
-  archiveSession: (id: string) =>
-    call<Session>(`/sessions/${id}/archive`, { method: "POST" }),
+  reopenSession: (id: string) =>
+    call<Session>(`/sessions/${id}/reopen`, { method: "POST" }),
+  markSessionDone: (id: string) =>
+    call<Session>(`/sessions/${id}/done`, { method: "POST" }),
   deleteSession: (id: string) =>
     call<{ deleted: boolean }>(`/sessions/${id}`, { method: "DELETE" }),
   /** What the model requests in a chat have cost, by model. */

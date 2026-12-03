@@ -46,11 +46,11 @@ function setup(searching = false, awaiting: string[] = []) {
       id: "old",
       title: "Old chat",
       projectId: "p",
-      archived: false,
+      done: false,
       unread: awaiting.includes("unread"),
     },
-    { id: "deep", title: "Deep chat", projectId: "sub", archived: false },
-    { id: "archived", title: "Archived chat", projectId: "p", archived: true },
+    { id: "deep", title: "Deep chat", projectId: "sub", done: false },
+    { id: "done", title: "Done chat", projectId: "p", done: true },
     { id: "unassigned", title: "Unassigned chat", projectId: null },
   ] as Session[];
   vi.spyOn(pim, "projects").mockResolvedValue(folders);
@@ -84,7 +84,7 @@ it("shows folders as a tree of active chats, with collapsible folders that stay 
   const { remount } = setup();
   expect(screen.getByText("Old chat")).toBeTruthy();
   expect(screen.getByText("Deep chat")).toBeTruthy();
-  expect(screen.queryByText("Archived chat")).toBeNull();
+  expect(screen.queryByText("Done chat")).toBeNull();
   expect(screen.queryByText("Unassigned chat")).toBeNull();
   expect(screen.getByText(/Move a chat here/)).toBeTruthy();
   // The sub-folder sits inside its parent, which counts the chats of both.

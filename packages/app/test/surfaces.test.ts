@@ -188,7 +188,7 @@ describe("what an adopted agent keeps", () => {
 });
 
 describe("the session list", () => {
-	it("lists the most recently active first with unread, archived, continuedFrom and startedBy", async () => {
+	it("lists the most recently active first with unread, done, continuedFrom and startedBy", async () => {
 		const u = await mk("lister");
 		const a = await app.conversations.create(u.principal, { title: "first" });
 		const b = await app.conversations.create(u.principal, { title: "second" });
@@ -197,19 +197,24 @@ describe("the session list", () => {
 		const d = await app.conversations.admit(u.principal, { commandId: "dl", kind: "delegate", chatId: b, payload: { title: "research" } });
 		let list = (await (await u.http("/api/sessions")).json()) as { sessions: any[] };
 		const byId = Object.fromEntries(list.sessions.map((s) => [s.id, s]));
-		expect(byId[b]).toMatchObject({ unread: true, archived: false, startedBy: null });
+		expect(byId[b]).toMatchObject({ unread: true, done: false, archived: false, startedBy: null });
 		expect(byId[next]).toMatchObject({ continuedFrom: a });
 		expect(byId[d.chatId!]).toMatchObject({ startedBy: { session: b, task: d.result!.taskId, state: "working" } });
-		expect(byId[a]).toBeUndefined(); // archived by its continuation
+		expect(byId[a]).toBeUndefined(); // Done by its continuation
 		await u.http(`/api/sessions/${b}/read`, { method: "POST" });
-		await u.http(`/api/sessions/${b}/archive`, { method: "POST" });
+		await u.http(`/api/sessions/${b}/done`, { method: "POST" });
 		list = (await (await u.http("/api/sessions")).json()) as never;
 		expect(list.sessions.find((s) => s.id === b)).toBeUndefined();
-		const archived = (await (await u.http("/api/sessions?archived=true")).json()) as { sessions: any[] };
-		expect(archived.sessions.map((s) => s.id)).toEqual(expect.arrayContaining([a, b]));
-		expect(archived.sessions.find((s) => s.id === b)).toMatchObject({ unread: false, archived: true });
-		// A message to an archived chat brings it back.
-		await u.http(`/api/sessions/${b}/unarchive`, { method: "POST", body: body({ commandId: "ua1" }) });
+		const done = (await (await u.http("/api/sessions?done=true")).json()) as { sessions: any[] };
+		expect(done.sessions.map((s) => s.id)).toEqual(expect.arrayContaining([a, b]));
+		expect(done.sessions.find((s) => s.id === b)).toMatchObject({ unread: false, done: true, archived: true });
+		// The names a page opened before Done uses still work: `?archived=true` lists the same, `/archive` marks Done and `/unarchive` reopens.
+		expect(((await (await u.http("/api/sessions?archived=true")).json()) as any).sessions.map((s: any) => s.id)).toEqual(done.sessions.map((s) => s.id));
+		await u.http(`/api/sessions/${b}/unarchive`, { method: "POST", body: body({ commandId: "ua0" }) });
+		await u.http(`/api/sessions/${b}/archive`, { method: "POST" });
+		expect(((await (await u.http("/api/sessions?done=true")).json()) as any).sessions.map((s: any) => s.id)).toContain(b);
+		// Reopening it lists it again.
+		await u.http(`/api/sessions/${b}/reopen`, { method: "POST", body: body({ commandId: "ua1" }) });
 		expect(((await (await u.http("/api/sessions")).json()) as any).sessions.map((s: any) => s.id)).toContain(b);
 	});
 });

@@ -91,12 +91,13 @@ describe("the hook daemon", () => {
 			JSON.stringify({ action: "open", target: { kind: "terminal", session: "a;b" } }),
 			JSON.stringify({ action: "event", kind: "pimos.other", payload: {} }),
 			JSON.stringify({ action: "approve", title: "t", timeoutMs: 5 }),
+			JSON.stringify({ action: "done" }),
 		];
 		const replies = await talk(socketPath, bad);
 		expect(replies.map((reply) => reply.ok)).toEqual(bad.map(() => false));
 		expect(replies.map((reply) => reply.error)).toEqual([
 			"That is not a JSON object",
-			"action is send, attach, ask, open, approve or event",
+			"action is send, attach, ask, done, open, approve or event",
 			"message is required",
 			"message must be text",
 			"level is one of info, success, warn, error",
@@ -105,6 +106,7 @@ describe("the hook daemon", () => {
 			"target.session is not a tmux session name",
 			"kind is one of pimos.cmd.done, pimos.port.opened, pimos.pane.bell",
 			"timeoutMs is at least 1000",
+			"done is for a chat: run it from a terminal that has PIM_CHAT_ID, or name one with chatId",
 		]);
 		expect(sent).toEqual([]);
 	});
@@ -388,6 +390,13 @@ describe("pim", () => {
 		expect(await pim(["ask", "--exit-code", "abc", "hi"])).toMatchObject({ code: 2, err: expect.stringContaining("whole number") });
 	});
 
+	test("done: marks the linked chat Done, and is refused without one", async () => {
+		expect(await pim(["done"], { env: { PIM_CHAT_ID: "chat-9", PIM_AGENT_ID: "agent-3" } })).toMatchObject({ code: 0, sent: [{ action: "done", chatId: "chat-9" }] });
+		expect((await pim(["done", "--chat", "other"], { env: { PIM_CHAT_ID: "chat-9" } })).sent).toEqual([{ action: "done", chatId: "other" }]);
+		// The agent alone does not name a chat: it is not guessed.
+		expect(await pim(["done"], { env: { PIM_AGENT_ID: "agent-3" } })).toMatchObject({ code: 2, err: expect.stringContaining("PIM_CHAT_ID"), sent: [] });
+	});
+
 	test("open: tells a file, a URL, a tmux session and the desktop apart", async () => {
 		expect(detectTarget("/workspace/src/main.ts", "/")).toEqual({ kind: "file", path: "/workspace/src/main.ts" });
 		expect(detectTarget("src/report.md", workspace)).toEqual({ kind: "file", path: path.join(workspace, "src", "report.md") });
@@ -509,7 +518,7 @@ describe("pim", () => {
 	test("--help, no command, an unknown one and a daemon that is not there", async () => {
 		const help = await pim(["--help"]);
 		expect(help.code).toBe(0);
-		for (const word of ["pim send", "pim attach", "pim ask", "pim open", "pim approve", "pim worktree", "pim sessions", "pim desktop reset"]) expect(help.out).toContain(word);
+		for (const word of ["pim send", "pim attach", "pim ask", "pim done", "pim open", "pim approve", "pim worktree", "pim sessions", "pim desktop reset"]) expect(help.out).toContain(word);
 		expect(await pim([])).toMatchObject({ code: 2, out: expect.stringContaining("Usage:") });
 		expect(await pim(["frobnicate"])).toMatchObject({ code: 2, err: expect.stringContaining('no command "frobnicate"') });
 		expect(await pim(["send", "--wat", "x"])).toMatchObject({ code: 2 });

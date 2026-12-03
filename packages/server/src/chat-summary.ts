@@ -1,5 +1,5 @@
 /**
- * What a sidebar row says of a chat beyond what the runtime knows: when it began and was last answered, whether it was archived by hand, and the
+ * What a sidebar row says of a chat beyond what the runtime knows: when it began and was last answered, whether it is Done, and the
  * agent, model and reasoning effort it answers with, and, for a chat an agent started for a task, who started it. The application's table holds them; the Gate adds them to the sidebar snapshot (`gate-extras.ts`) and the chat feed
  * (`chat-feed-source.ts`) puts them in the projection, so a row read from the snapshot and a row heard live say the same.
  */
@@ -9,6 +9,7 @@ export type ChatColumns = {
 	project_id?: string | null;
 	created_at: Date;
 	response_at: Date | null;
+	/** Whether the chat is Done: the application's `archived_at`, and the feed function's `archived`, which keep the previous release's names. */
 	archived: boolean;
 	agent_id: string | null;
 	agent_name: string | null;
@@ -28,6 +29,8 @@ export function chatSummary(r: ChatColumns) {
 		projectId: r.project_id ?? null,
 		createdAt: new Date(r.created_at).getTime(),
 		responseAt: r.response_at ? new Date(r.response_at).getTime() : null,
+		done: r.archived,
+		// What a page opened before Done reads.
 		archived: r.archived,
 		agent: r.agent_id ? { id: r.agent_id, name: r.agent_name } : null,
 		model: r.model ? chosenModel(r.model) : null,

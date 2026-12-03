@@ -14,10 +14,12 @@ export const domainRoutes: Route[] = [
 	route("GET", "/api/sessions", async ({ app, principal, url }) => {
 		const p = await principal();
 		await app.identity.authz.enforce(p, "api:read");
-		return ok({ sessions: await app.conversations.list(p.ownerId, { archived: url.searchParams.get("archived") === "true", limit: int(url.searchParams.get("limit"), 100) }) });
+		return ok({ sessions: await app.conversations.list(p.ownerId, { done: url.searchParams.get("done") === "true" || url.searchParams.get("archived") === "true", limit: int(url.searchParams.get("limit"), 100) }) });
 	}),
 	route("POST", "/api/sessions/:id/read", async ({ app, principal, params }) => (await app.conversations.markRead(await principal(), params[0]!), none())),
-	route("POST", "/api/sessions/:id/archive", async ({ app, principal, params }) => (await app.conversations.archive(await principal(), params[0]!), none())),
+	// Marks a chat Done. `archive` is its name for pages opened before Done, which keep working.
+	route("POST", "/api/sessions/:id/done", async ({ app, principal, params }) => (await app.conversations.markDone(await principal(), params[0]!), none())),
+	route("POST", "/api/sessions/:id/archive", async ({ app, principal, params }) => (await app.conversations.markDone(await principal(), params[0]!), none())),
 	// A chat's public link as the web reads it: `{ link: { id, url, sharedAt, messages } }`, and a copy of the chat made when it was made or last updated.
 	route("GET", "/api/sessions/:id/link", async ({ app, principal, params, origin }) => {
 		const p = await principal();

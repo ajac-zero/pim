@@ -35,3 +35,7 @@ The Computer dialog opens on a terminal session with `?dialog=computer&terminal=
 ## Parallel agents
 
 `pim worktree <name> [--repo dir] [--branch name]` makes a git worktree at `/workspace/.worktrees/<name>` on branch `pim/<name>` (or the one named, made if it does not exist) and prints its path; run again, it reuses it. Each worktree has its own index, so agents working in parallel on one repository do not touch each other's staged changes.
+
+## Resetting the desktop
+
+`pim desktop reset` removes `~/.config/xfce4` and `~/.config/labwc` (under `XDG_CONFIG_HOME` where it is set), which hold the desktop's panel, theme and window settings, so the next desktop that starts is given the defaults again; nothing else of the home is touched, and it needs no hook daemon. See [PimOS](operations.md#a-computer-on-the-same-machine) and [displayd](../services/displayd/README.md#the-wayland-backend) for what the defaults are.

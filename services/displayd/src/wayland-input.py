@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""The input devices of a Wayland display, which a headless sway does not have, kept for as long as this runs.
+"""The input devices of a Wayland display, which a headless labwc does not have, kept for as long as this runs, and its list of windows.
 
-A headless sway has no keyboard or pointer. A seat with no pointer tells its clients it has none, so they never ask for one and a click
-made with `swaymsg seat seat0 cursor press` reaches nobody; and a keyboard made by `wtype` for each run brings a keymap of its own each time,
-which GTK's key bindings (Backspace, Ctrl+A, the arrows in an entry) do not survive. So this holds, through the virtual keyboard and virtual
-pointer protocols, one keyboard with one fixed US keymap and one pointer, and types and presses keys on request.
+A headless compositor has no keyboard or pointer. A seat with no pointer tells its clients it has none, so they never ask for one; and a
+keyboard made by `wtype` for each run brings a keymap of its own each time, which GTK's key bindings (Backspace, Ctrl+A, the arrows in an
+entry) do not survive. So this holds, through the virtual keyboard and virtual pointer protocols, one keyboard with one fixed US keymap and
+one pointer, and types, presses keys, clicks and scrolls on request. labwc has no IPC of its own, so the same connection keeps the list of
+windows (the toplevels of zwlr_foreign_toplevel_management_v1) and the output's size, and focuses, maximizes or closes a window on request.
 
     wayland-input.py --socket /run/pim/displays/ID/input.sock       in the environment of the display (XDG_RUNTIME_DIR, WAYLAND_DISPLAY)
 
@@ -12,6 +13,12 @@ Requests are one JSON object on a line, to the socket; the answer is one line, `
 
     {"op": "key", "keysym": "c", "modifiers": ["ctrl"]}      a key, pressed and let go with the modifiers (shift, ctrl, alt, logo) held
     {"op": "text", "text": "héllo"}                          text, typed key by key; what the keymap has no key for is typed with wtype
+    {"op": "pointer", "x": 120, "y": 340}                    the pointer to a pixel of the output; with "button": "left" (or "middle", "right")
+                                                             and "state": "down" or "up" it presses or lets go of the button there
+    {"op": "move", "dx": 1, "dy": 0}                         the pointer by pixels from where it is
+    {"op": "wheel", "dx": 0, "dy": 3}                        wheel notches, down and right positive, at "x" and "y" when they are given
+    {"op": "windows"}                                        {"ok": true, "output": {"width": W, "height": H}, "windows": [{"id", "title", "app_id", "states"}]}
+    {"op": "activate" | "maximize" | "close", "id": 3}       a window of that list, by its id
 
 Keys go in as evdev keycodes, as a keyboard's do, so a modifier is held by pressing its key.
 """
@@ -19,6 +26,7 @@ import ctypes
 import ctypes.util
 import json
 import os
+import select
 import selectors
 import socket
 import struct
@@ -29,6 +37,10 @@ import time
 # evdev's keycodes of the modifiers.
 MODIFIER_KEYS = {"shift": 42, "ctrl": 29, "alt": 56, "logo": 125}
 SETTLE = 0.004
+# evdev's pointer buttons.
+BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112}
+#: zwlr_foreign_toplevel_handle_v1's state values, as the windows' lists name them.
+TOPLEVEL_STATES = {0: "maximized", 1: "minimized", 2: "activated", 3: "fullscreen"}
 
 
 class Wire:
@@ -47,7 +59,7 @@ class Wire:
     @staticmethod
     def _arg(value):
         if isinstance(value, int):
-            return struct.pack("<I", value)
+            return struct.pack("<I", value & 0xFFFFFFFF)
         raw = value.encode() + b"\0"
         return struct.pack("<I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
 
@@ -137,6 +149,13 @@ class Keymap:
         return {"\n": self.keysym("Return"), "\t": self.keysym("Tab")}.get(char) or self.lib.xkb_utf32_to_keysym(ord(char))
 
 
+def read_string(body, at):
+    """A string argument at `at` in an event's body: the text, and where the next argument starts."""
+    length = struct.unpack_from("<I", body, at)[0]
+    text = body[at + 4 : at + 4 + max(length - 1, 0)].decode(errors="replace")
+    return text, at + 4 + ((length + 3) & ~3)
+
+
 class Devices:
     def __init__(self, path):
         self.wire = Wire(path)
@@ -144,19 +163,27 @@ class Devices:
         wire = self.wire
         registry = wire.new_id()
         wire.request(1, 1, registry)  # wl_display.get_registry
-        callback = wire.new_id()
-        wire.request(1, 0, callback)  # wl_display.sync
         globals_ = {}
-        done = False
-        while not done:
-            for obj, opcode, body in wire.events():
-                if obj == registry and opcode == 0:
-                    length = struct.unpack_from("<I", body, 4)[0]
-                    name = body[8 : 8 + length - 1].decode()
-                    version = struct.unpack_from("<I", body, 8 + ((length + 3) & ~3))[0]
-                    globals_[name] = (struct.unpack_from("<I", body)[0], version)
-                elif obj == callback and opcode == 0:
-                    done = True
+        self.outputs = {}  # wl_output object -> (width, height) of its current mode
+        self.toplevels = {}  # foreign toplevel handle object -> its window, as the list shows it
+        self.numbers = 0
+        self.manager = None
+
+        def roundtrip():
+            callback = wire.new_id()
+            wire.request(1, 0, callback)  # wl_display.sync
+            done = False
+            while not done:
+                for obj, opcode, body in wire.events():
+                    if obj == registry and opcode == 0:
+                        interface, at = read_string(body, 4)
+                        globals_[interface] = (struct.unpack_from("<I", body)[0], struct.unpack_from("<I", body, at)[0])
+                    elif obj == callback and opcode == 0:
+                        done = True
+                    else:
+                        self.dispatch([(obj, opcode, body)])
+
+        roundtrip()
 
         def bind(interface, version):
             if interface not in globals_:
@@ -166,18 +193,55 @@ class Devices:
             wire.request(registry, 0, number, interface, min(version, offered), new)
             return new
 
-        seat = bind("wl_seat", 5)
+        self.seat = bind("wl_seat", 5)
         keyboards = bind("zwp_virtual_keyboard_manager_v1", 1)
         pointers = bind("zwlr_virtual_pointer_manager_v1", 1)
         self.keyboard = wire.new_id()
-        wire.request(keyboards, 0, seat, self.keyboard)  # create_virtual_keyboard
+        wire.request(keyboards, 0, self.seat, self.keyboard)  # create_virtual_keyboard
         fd = os.memfd_create("pim-keymap")
         os.write(fd, self.keymap.text)
         wire.request(self.keyboard, 0, 1, len(self.keymap.text), fd=fd)  # keymap, in xkb v1 text format
         os.close(fd)
-        pointer = wire.new_id()
-        wire.request(pointers, 0, seat, pointer)  # create_virtual_pointer: this is all the seat needs of a pointer
+        self.pointer = wire.new_id()
+        wire.request(pointers, 0, self.seat, self.pointer)  # create_virtual_pointer: this is all the seat needs of a pointer
+        # The output's size is the pointer's extent; a compositor that has no foreign toplevel list still types and clicks.
+        if "wl_output" in globals_:
+            self.outputs[bind("wl_output", 3)] = None
+        if "zwlr_foreign_toplevel_manager_v1" in globals_:
+            self.manager = bind("zwlr_foreign_toplevel_manager_v1", 3)
+        roundtrip()
         self.start = time.monotonic()
+
+    def dispatch(self, events):
+        """Keeps what the compositor says of its outputs and windows."""
+        for obj, opcode, body in events:
+            if obj in self.outputs and opcode == 1:  # wl_output.mode: flags, width, height, refresh
+                flags, width, height = struct.unpack_from("<Iii", body)
+                if flags & 1:
+                    self.outputs[obj] = (width, height)
+            elif obj == self.manager and opcode == 0:  # a new toplevel
+                handle = struct.unpack_from("<I", body)[0]
+                self.numbers += 1
+                self.toplevels[handle] = {"id": self.numbers, "title": "", "app_id": "", "states": []}
+            elif obj == self.manager and opcode == 1:  # finished
+                self.toplevels.clear()
+            elif obj in self.toplevels:
+                window = self.toplevels[obj]
+                if opcode == 0:
+                    window["title"] = read_string(body, 0)[0]
+                elif opcode == 1:
+                    window["app_id"] = read_string(body, 0)[0]
+                elif opcode == 4:  # state: an array of uint32
+                    length = struct.unpack_from("<I", body)[0]
+                    values = struct.unpack_from(f"<{length // 4}I", body, 4)
+                    window["states"] = [TOPLEVEL_STATES[v] for v in values if v in TOPLEVEL_STATES]
+                elif opcode == 6:  # closed
+                    del self.toplevels[obj]
+                    self.wire.request(obj, 7)  # destroy
+
+    @property
+    def size(self):
+        return next((mode for mode in self.outputs.values() if mode), None)
 
     def now(self):
         return int((time.monotonic() - self.start) * 1000) & 0xFFFFFFFF
@@ -235,14 +299,83 @@ class Devices:
         """Characters the US keymap has no key for (accents, other scripts) are typed by wtype, whose keyboard has a keymap that does."""
         subprocess.run(["wtype", "-s", "30", "--", text], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    # ---- The pointer ----
+
+    def frame(self):
+        self.wire.request(self.pointer, 4)
+
+    def place(self, x, y):
+        """Moves the pointer to a pixel of the output: the virtual pointer's motion is a fraction of an extent, which is the output's size."""
+        size = self.size
+        if size is None:
+            raise ValueError("the output's size is not known")
+        x, y = min(max(round(x), 0), size[0] - 1), min(max(round(y), 0), size[1] - 1)
+        self.wire.request(self.pointer, 1, self.now(), x, y, size[0], size[1])  # motion_absolute
+
+    def click(self, button, down):
+        if button not in BUTTONS:
+            raise ValueError(f"no button {button}")
+        self.wire.request(self.pointer, 2, self.now(), BUTTONS[button], 1 if down else 0)
+
+    def wheel(self, dx, dy):
+        for axis, notches in ((0, dy), (1, dx)):
+            count = int(notches)
+            if count:
+                self.wire.request(self.pointer, 5, 0)  # axis_source: wheel
+                self.wire.request(self.pointer, 7, self.now(), axis, int(15 * count * 256), count)  # axis_discrete
+                self.frame()
+
+    # ---- The windows ----
+
+    def windows(self):
+        size = self.size
+        return {"ok": True, "output": {"width": size[0], "height": size[1]} if size else None, "windows": list(self.toplevels.values())}
+
+    def window(self, request):
+        for handle, window in self.toplevels.items():
+            if window["id"] == request.get("id"):
+                return handle
+        raise ValueError(f"there is no window {request.get('id')}")
+
+    def catch_up(self):
+        """Reads what the compositor has said since the loop last looked, so a window that has just opened is in the list."""
+        while select.select([self.wire.sock], [], [], 0)[0]:
+            self.dispatch(self.wire.events())
+
     def handle(self, request):
+        self.catch_up()
         op = request.get("op")
         if op == "key" and isinstance(request.get("keysym"), str):
             self.key(request["keysym"], [m for m in request.get("modifiers", []) if m in MODIFIER_KEYS])
         elif op == "text" and isinstance(request.get("text"), str):
             self.text(request["text"])
+        elif op == "pointer" and isinstance(request.get("x"), (int, float)) and isinstance(request.get("y"), (int, float)):
+            self.place(request["x"], request["y"])
+            if request.get("button"):
+                self.click(request["button"], request.get("state") == "down")
+            self.frame()
+        elif op == "move" and isinstance(request.get("dx"), (int, float)) and isinstance(request.get("dy"), (int, float)):
+            self.wire.request(self.pointer, 0, self.now(), int(request["dx"] * 256), int(request["dy"] * 256))
+            self.frame()
+        elif op == "wheel" and isinstance(request.get("dx"), (int, float)) and isinstance(request.get("dy"), (int, float)):
+            if isinstance(request.get("x"), (int, float)) and isinstance(request.get("y"), (int, float)):
+                self.place(request["x"], request["y"])
+                self.frame()
+                time.sleep(SETTLE)
+            self.wheel(request["dx"], request["dy"])
+        elif op == "windows":
+            return self.windows()
+        elif op in ("activate", "maximize", "close"):
+            handle = self.window(request)
+            if op == "activate":
+                self.wire.request(handle, 4, self.seat)
+            elif op == "maximize":
+                self.wire.request(handle, 0)
+            else:
+                self.wire.request(handle, 5)
         else:
             raise ValueError("unknown request")
+        return {"ok": True}
 
 
 def main():
@@ -266,14 +399,13 @@ def main():
     while True:
         for key, _ in selector.select():
             if key.fileobj is devices.wire.sock:
-                devices.wire.events()
+                devices.dispatch(devices.wire.events())
                 continue
             connection, _ = server.accept()
             with connection:
                 try:
                     line = connection.makefile("rb").readline()
-                    devices.handle(json.loads(line))
-                    answer = {"ok": True}
+                    answer = devices.handle(json.loads(line))
                 except Exception as error:  # the caller is told why
                     answer = {"error": str(error) or type(error).__name__}
                 connection.sendall(json.dumps(answer).encode() + b"\n")

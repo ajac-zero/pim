@@ -1,4 +1,4 @@
-# The Debian packages of the Wayland desktop that displayd runs under DISPLAYD_BACKEND=wayland (services/displayd/README.md).
+# The Debian (13, trixie) packages of the Wayland desktop that displayd runs under DISPLAYD_BACKEND=wayland (services/displayd/README.md).
 # One per line; blank lines and # comments are ignored. In a Dockerfile:
 #
 #   COPY deploy/pimos-wayland.packages /tmp/pimos-wayland.packages
@@ -8,15 +8,28 @@
 #
 # and start displayd with DISPLAYD_BACKEND=wayland. The X11 backend (Xvnc and openbox) needs none of these.
 
-# The compositor: headless sway, with XWayland for X11 and Java apps, a bar, a terminal and the multiplexer Alt+Return attaches it to.
-sway
+# The compositor: labwc, a stacking Wayland compositor with titlebar buttons (headless here), wlr-randr to set the output's size, and XWayland for X11 and Java apps.
+labwc
+wlr-randr
 xwayland
-waybar
-foot
-tmux
+
+# The desktop on it: Xfce 4.20's own panel, desktop, settings daemon (with its configuration service), terminal, application finder and file manager, in the Arc-Dark
+# GTK theme and Adwaita icons (no window manager, login manager, screensaver, power manager or sound server: labwc and the container have those parts).
+xfce4-panel
+xfdesktop4
+xfce4-settings
+xfconf
+xfce4-terminal
+xfce4-appfinder
+thunar
+arc-theme
+adwaita-icon-theme
 fonts-dejavu-core
 
-# The display's session bus and accessibility bus (AT-SPI), and what Pim's desktop driver reads them with (services/computer/desktop-atspi.py).
+# The multiplexer the terminal attaches to.
+tmux
+
+# The display's session bus (one dbus-daemon per display, so no dbus-user-session or dbus-x11) and accessibility bus (AT-SPI), and what Pim's desktop driver reads them with (services/computer/desktop-atspi.py).
 dbus
 at-spi2-core
 python3
@@ -24,7 +37,7 @@ python3-gi
 gir1.2-atspi-2.0
 gir1.2-gtk-3.0
 
-# The keyboard and pointer a headless sway lacks (services/displayd/src/wayland-input.py): its keymap comes from libxkbcommon and xkb-data,
+# The keyboard and pointer a headless labwc lacks (services/displayd/src/wayland-input.py): its keymap comes from libxkbcommon and xkb-data,
 # and the characters it has no key for are typed with wtype.
 libxkbcommon0
 xkb-data

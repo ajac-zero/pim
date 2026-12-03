@@ -83,13 +83,13 @@ describe("displayd inside the container image", () => {
 		const { bin, main } = image(["Xvnc", "openbox"]);
 		expect(await startEmbeddedDisplayd({ env: { PIM_DISPLAYD_EMBEDDED: "1", PIM_DISPLAYD_MAIN: main, PATH: bin }, home: tmp(), say: (l) => said.push(l) })).toBeNull();
 		expect(said).toEqual(["displayd: dbus-daemon is missing in this image, so there are no displays of their own."]);
-		// A Wayland display needs sway and not Xvnc.
+		// A Wayland display needs labwc and not Xvnc.
 		said.length = 0;
 		const wayland = { PIM_DISPLAYD_EMBEDDED: "1", PIM_DISPLAYD_MAIN: main, DISPLAYD_BACKEND: "wayland" };
 		expect(await startEmbeddedDisplayd({ env: { ...wayland, PATH: bin }, home: tmp(), say: (l) => said.push(l) })).toBeNull();
-		expect(said).toEqual(["displayd: sway is missing in this image, so there are no displays of their own."]);
-		const sway = image(["sway", "dbus-daemon", "python3"]);
-		const started = await startEmbeddedDisplayd({ env: { ...wayland, PATH: sway.bin }, home: tmp(), say: (l) => said.push(l), spawnProcess: (() => fakeChild()) as never });
+		expect(said).toEqual(["displayd: labwc is missing in this image, so there are no displays of their own."]);
+		const labwc = image(["labwc", "wlr-randr", "dbus-daemon", "python3"]);
+		const started = await startEmbeddedDisplayd({ env: { ...wayland, PATH: labwc.bin }, home: tmp(), say: (l) => said.push(l), spawnProcess: (() => fakeChild()) as never });
 		expect(started).not.toBeNull();
 		started!.stop();
 	});

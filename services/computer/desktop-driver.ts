@@ -12,10 +12,13 @@
  * accessibility bus (AT-SPI) and GDK, in desktop-atspi.py; the windows come from the window manager (`wmctrl`), and the pointer and keys from `xdotool`. Coordinates are the
  * screen's pixels, as `get_desktop_state`'s screenshot shows them. It does not stream the display: the stream's gRPC-Web methods answer UNIMPLEMENTED.
  *
- * On a Wayland display (displayd's `DISPLAYD_BACKEND=wayland`: the environment has a `WAYLAND_DISPLAY` or `SWAYSOCK`) it works the same through sway instead: the screenshot is `grim`'s
- * (PNG), the windows and the focus come from `swaymsg -t get_tree` and `swaymsg '[con_id=N] focus'`, and the pointer and keys go in through the injector of wayland-media.ts (`swaymsg`'s
- * `seat cursor` commands and `wtype`). AT-SPI reads the apps the same way; a native Wayland toolkit reports an element's place within its window, and the window's own place on the
- * screen, from sway, is added to it, so the places an agent reads are the screenshot's pixels for those apps too.
+ * On a Wayland display (displayd's `DISPLAYD_BACKEND=wayland`: the environment has a `WAYLAND_DISPLAY`) it works the same through labwc instead: the screenshot is `grim`'s (PNG),
+ * the windows and the focus come from the display's input helper (services/displayd/src/wayland-input.py), which keeps the list of toplevels labwc announces
+ * (zwlr_foreign_toplevel_management_v1: title, app id, state) and focuses or maximizes one; and the pointer and keys go in through its virtual pointer and keyboard (the injector
+ * of wayland-media.ts). labwc doesn't say where a window is, nor which process owns it: the process is matched through the accessibility bus (by title) or, for an app that
+ * isn't on it, by its name; and a window's place is known where it is maximized or fullscreen, since its contents then end at the output's corner. AT-SPI reads the apps the same way,
+ * but a native Wayland toolkit reports an element's place within its window only: get_window_state maximizes the window it reads, so the window's place is known and
+ * the places an agent reads are the screenshot's pixels for those apps too.
  */
 import { Buffer } from "node:buffer";
 import { execFile, spawn } from "node:child_process";
@@ -24,7 +27,7 @@ import * as fs from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Chord, type Injector, inputHelper, type Modifier, swayInjector } from "./wayland-media.ts";
+import { askInputHelper, type Chord, type Injector, inputHelper, inputInjector, type Modifier, type ToplevelWindow } from "./wayland-media.ts";
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 export type ToolResult = { content: Content[]; isError?: boolean };
@@ -47,8 +50,11 @@ const SCROLL = { up: 4, down: 5, left: 6, right: 7 } as const;
 
 class ToolError extends Error {}
 
-/** A window the window manager shows. */
-export type Window = { id: number; pid: number; x: number; y: number; w: number; h: number; title: string; /** Where sway keeps it, and whether that workspace is showing: Wayland displays only. */ workspace?: string; visible?: boolean; /** Where its contents start on the screen, inside any border: Wayland displays only. */ content?: { x: number; y: number } };
+/**
+ * A window the window manager shows. An X display's has all of `x`, `y`, `w` and `h`; a Wayland display's has `appId` and `states` (`maximized`, `minimized`, `activated`
+ * and `fullscreen`), and a place only where it is known (see the header): `content` is where its contents start on the screen, inside any border.
+ */
+export type Window = { id: number; pid: number; x?: number; y?: number; w?: number; h?: number; title: string; appId?: string; states?: string[]; content?: { x: number; y: number } };
 
 /** Parses `wmctrl -lpG`: id, desktop, pid, x, y, width, height, host, title. */
 export function parseWindows(listing: string): Window[] {
@@ -58,32 +64,32 @@ export function parseWindows(listing: string): Window[] {
 	});
 }
 
-type SwayNode = { id?: number; type?: string; name?: string | null; pid?: number; focused?: boolean; visible?: boolean; rect?: { x: number; y: number; width: number; height: number }; window_rect?: { x: number; y: number }; nodes?: SwayNode[]; floating_nodes?: SwayNode[] };
+/** An app of the accessibility bus (desktop-atspi.py `apps`): its process, and its windows as they are in it, their sizes included. */
+type AccessibleApp = { name: string; pid: number; windows: { name: string; w: number; h: number }[] };
 
-/** Parses `swaymsg -t get_tree`: the windows (the containers that hold no others), each with its workspace, and the one that has the focus. */
-export function parseSwayTree(tree: string): { windows: Window[]; focused: number | undefined } {
-	const windows: Window[] = [];
-	let focused: number | undefined;
-	let root: SwayNode;
-	try {
-		root = JSON.parse(tree) as SwayNode;
-	} catch {
-		return { windows, focused };
-	}
-	const walk = (node: SwayNode, workspace: string | undefined) => {
-		const children = [...(node.nodes ?? []), ...(node.floating_nodes ?? [])];
-		const here = node.type === "workspace" ? (node.name ?? undefined) : workspace;
-		if (children.length === 0 && (node.type === "con" || node.type === "floating_con") && typeof node.id === "number") {
-			const rect = node.rect ?? { x: 0, y: 0, width: 0, height: 0 };
-			// `window_rect` is the contents' place within the container's rect, inside its border.
-			const inside = node.window_rect ?? { x: 0, y: 0 };
-			windows.push({ id: node.id, pid: node.pid ?? 0, x: rect.x, y: rect.y, w: rect.width, h: rect.height, title: node.name ?? "", ...(here === undefined ? {} : { workspace: here }), visible: node.visible === true, content: { x: rect.x + inside.x, y: rect.y + inside.y } });
-			if (node.focused) focused = node.id;
+/**
+ * The windows labwc announces (`toplevels`), each with the process of the app on the accessibility bus that has a window of its title (the first not yet taken, where
+ * two have the same title) and, where it is maximized or fullscreen, its place on an output of the size `output`: fullscreen fills it; maximized contents end at its corner.
+ * A window the bus has no app for has pid 0.
+ */
+export function waylandWindows(toplevels: ToplevelWindow[], apps: AccessibleApp[], output: { width: number; height: number } | null | undefined): Window[] {
+	const taken = new Set<string>();
+	return toplevels.map((t) => {
+		let hit: { pid: number; w: number; h: number } | undefined;
+		for (const app of apps) {
+			app.windows.forEach((w, i) => {
+				if (!hit && t.title !== "" && w.name === t.title && !taken.has(`${app.pid}:${i}`)) {
+					taken.add(`${app.pid}:${i}`);
+					hit = { pid: app.pid, w: w.w, h: w.h };
+				}
+			});
 		}
-		for (const child of children) walk(child, here);
-	};
-	walk(root, undefined);
-	return { windows, focused };
+		const window: Window = { id: t.id, pid: hit?.pid ?? 0, title: t.title, appId: t.app_id, states: t.states };
+		if (t.states.includes("fullscreen") && output) Object.assign(window, { x: 0, y: 0, w: output.width, h: output.height, content: { x: 0, y: 0 } });
+		else if (t.states.includes("maximized") && output && hit) Object.assign(window, { x: output.width - hit.w, y: output.height - hit.h, w: hit.w, h: hit.h, content: { x: output.width - hit.w, y: output.height - hit.h } });
+		else if (hit) Object.assign(window, { w: hit.w, h: hit.h });
+		return window;
+	});
 }
 
 /** The width and height a PNG says it has, from its header. */
@@ -108,7 +114,7 @@ function chordOfKeys(keys: string[]): Chord {
 }
 
 type Element = { path: number[]; role: string; name: string; value?: string; states: string[]; actions: string[]; x: number; y: number; w: number; h: number };
-type Snapshot = { pid: number; elements: Element[]; /** What is added to the places the accessibility bus gives, for an app that says them within its window (a native Wayland toolkit does). */ offset: { x: number; y: number } };
+type Snapshot = { pid: number; elements: Element[]; /** What is added to the places the accessibility bus gives, for an app that says them within its window (a native Wayland toolkit does); null where the window's place is not known. */ offset: { x: number; y: number } | null };
 
 /** How the driver reaches the display: programs it runs, and processes it starts. Tests give their own. */
 export type DesktopHost = {
@@ -163,25 +169,55 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 		if (answer.error !== undefined) throw new ToolError(answer.error);
 		return answer.ok as T;
 	};
-	// A Wayland display is told by its environment, and is looked at and driven through sway; an X display through wmctrl and xdotool.
-	const wayland = Boolean(host.env.WAYLAND_DISPLAY || host.env.SWAYSOCK);
-	const injector: Injector | undefined = wayland ? swayInjector({ run: async (command, args, input) => ({ code: 0, output: await host.run(command, args, input) }), input: inputHelper(host.env.PIM_INPUT_SOCKET) }) : undefined;
-	const sway = (...args: string[]) => host.run("swaymsg", args);
-	const swayTree = async () => parseSwayTree(await sway("--raw", "--type", "get_tree").catch(() => "{}"));
+	// A Wayland display is told by its environment, and is looked at and driven through its input helper and grim; an X display through wmctrl and xdotool.
+	const wayland = Boolean(host.env.WAYLAND_DISPLAY);
+	const inputSocket = host.env.PIM_INPUT_SOCKET;
+	const injector: Injector | undefined = wayland ? inputInjector({ run: async (command, args, input) => ({ code: 0, output: await host.run(command, args, input) }), input: inputHelper(inputSocket) }) : undefined;
 	const xdotool = (...args: string[]) => host.run("xdotool", args);
-	const windows = async () => (wayland ? (await swayTree()).windows : parseWindows(await host.run("wmctrl", ["-lpG"]).catch(() => "")));
-	const activeWindow = async () => (wayland ? (await swayTree()).focused : Number((await xdotool("getactivewindow").catch(() => "")).trim()) || undefined);
-	const describe = (w: Window, active?: number) =>
-		`- window_id ${w.id}, pid ${w.pid}: ${JSON.stringify(w.title)} at (${w.x}, ${w.y}), ${w.w}×${w.h}${w.workspace === undefined ? "" : `, workspace ${JSON.stringify(w.workspace)}${w.visible === false ? " (not showing)" : ""}`}${w.id === active ? " (active)" : ""}`;
+	/** The process of the app of a window that isn't on the accessibility bus: one of this display's, by its name (comm, or the program's name) being the window's app id. */
+	const pidOf = async (appId: string): Promise<number> => {
+		const wanted = [appId.toLowerCase(), appId.toLowerCase().split(".").pop()!];
+		if (appId === "") return 0;
+		for (const name of (await fs.readdir("/proc").catch(() => [] as string[])).filter((n) => /^\d+$/.test(n)).sort((a, b) => Number(a) - Number(b))) {
+			const comm = (await fs.readFile(`/proc/${name}/comm`, "utf8").catch(() => "")).trim().toLowerCase();
+			const environ = comm && wanted.includes(comm) ? await fs.readFile(`/proc/${name}/environ`, "utf8").catch(() => "") : "";
+			if (environ.split("\0").includes(`WAYLAND_DISPLAY=${host.env.WAYLAND_DISPLAY}`) && environ.split("\0").includes(`XDG_RUNTIME_DIR=${host.env.XDG_RUNTIME_DIR}`)) return Number(name);
+		}
+		return 0;
+	};
+	const waylandList = async () => {
+		const answer = await askInputHelper(inputSocket, { op: "windows" });
+		const toplevels = answer?.windows ?? [];
+		if (toplevels.length === 0) return [];
+		const apps = await helper<AccessibleApp[]>("apps").catch(() => [] as AccessibleApp[]);
+		const known = waylandWindows(toplevels, apps, answer?.output);
+		return Promise.all(known.map(async (w) => (w.pid === 0 ? { ...w, pid: await pidOf(w.appId ?? "") } : w)));
+	};
+	const windows = async () => (wayland ? waylandList() : parseWindows(await host.run("wmctrl", ["-lpG"]).catch(() => "")));
+	const activeWindow = async (all: Window[]) => (wayland ? all.find((w) => w.states?.includes("activated"))?.id : Number((await xdotool("getactivewindow").catch(() => "")).trim()) || undefined);
+	const describe = (w: Window, active?: number) => {
+		const size = w.w === undefined || w.h === undefined ? "" : `, ${w.w}×${w.h}`;
+		const place = w.x === undefined || w.y === undefined ? "" : ` at (${w.x}, ${w.y})`;
+		const states = w.states?.filter((state) => state !== "activated");
+		return `- window_id ${w.id}, pid ${w.pid}: ${JSON.stringify(w.title)}${w.appId ? ` (${w.appId})` : ""}${place}${size}${states?.length ? `, ${states.join(" ")}` : ""}${w.id === active ? " (active)" : ""}`;
+	};
 	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+	const ask = async (op: "activate" | "maximize", id: number) => {
+		const answer = await askInputHelper(inputSocket, { op, id });
+		if (answer?.ok !== true) throw new ToolError(`Couldn't ${op} window ${id}: ${answer?.error ?? "the display's input helper did not answer"}.`);
+	};
+
+	/** The window the call names, or the first of its app's. */
+	const targetOf = (all: Window[], args: Args) => {
+		const target = typeof args.window_id === "number" ? all.find((w) => w.id === args.window_id) : typeof args.pid === "number" ? all.find((w) => w.pid === args.pid) : undefined;
+		if (typeof args.window_id === "number" && !target) throw new ToolError(`There is no window ${args.window_id}: desktop_look lists them.`);
+		return target;
+	};
 
 	/** Brings the window the call names, or the first of its app's, to the front, so keys and clicks reach it. */
 	const focus = async (args: Args) => {
-		const all = await windows();
-		const target = typeof args.window_id === "number" ? all.find((w) => w.id === args.window_id) : typeof args.pid === "number" ? all.find((w) => w.pid === args.pid) : undefined;
-		if (typeof args.window_id === "number" && !target) throw new ToolError(`There is no window ${args.window_id}: desktop_look lists them.`);
-		// sway's focus also shows the window's workspace.
-		if (target && wayland) await sway(`[con_id=${target.id}] focus`).catch(() => "");
+		const target = targetOf(await windows(), args);
+		if (target && wayland) await ask("activate", target.id).catch(() => undefined);
 		else if (target) await xdotool("windowactivate", "--sync", String(target.id)).catch(() => xdotool("windowfocus", "--sync", String(target.id)).catch(() => ""));
 	};
 
@@ -193,8 +229,8 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 		const el = snapshot.elements[Number(m[2]) - 1];
 		if (!el) throw new ToolError(`${token} is not an element of that read.`);
 		const raw = await helper<{ x: number; y: number; w: number; h: number }>("act", { pid: snapshot.pid, path: el.path, role: el.role, name: el.name, op: "extents" });
-		const at = raw.w > 0 && raw.h > 0 ? { ...raw, x: raw.x + snapshot.offset.x, y: raw.y + snapshot.offset.y } : raw;
-		const visible = at.w > 0 && at.h > 0 && at.x + at.w > 0 && at.y + at.h > 0;
+		const at = raw.w > 0 && raw.h > 0 && snapshot.offset ? { ...raw, x: raw.x + snapshot.offset.x, y: raw.y + snapshot.offset.y } : raw;
+		const visible = snapshot.offset !== null && at.w > 0 && at.h > 0 && at.x + at.w > 0 && at.y + at.h > 0;
 		return { pid: snapshot.pid, el, center: visible ? { x: Math.round(at.x + at.w / 2), y: Math.round(at.y + at.h / 2) } : undefined };
 	};
 	const act = (target: Awaited<ReturnType<typeof element>>, op: string, value?: string) => helper<{ done: unknown }>("act", { pid: target.pid, path: target.el.path, role: target.el.role, name: target.el.name, op, ...(value === undefined ? {} : { value }) });
@@ -273,7 +309,8 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 				const png = await host.runBinary("grim", ["-"]);
 				return { ...pngSize(png), image: { type: "image", data: Buffer.from(png).toString("base64"), mimeType: "image/png" } };
 			};
-			const [shot, all, active] = await Promise.all([look(), windows(), activeWindow()]);
+			const [shot, all] = await Promise.all([look(), windows()]);
+			const active = await activeWindow(all);
 			const listed = all.length ? all.map((w) => describe(w, active)).join("\n") : "- none";
 			return {
 				content: [shot.image, { type: "text", text: `The desktop, ${shot.width}×${shot.height}; x and y in desktop_act are this screenshot's pixels.\nWindows:\n${listed}` }],
@@ -284,7 +321,7 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 			const lines = apps.filter((a) => a.windows.length > 0 || all.some((w) => w.pid === a.pid)).map((a) => `- ${a.name || "(unnamed)"}, pid ${a.pid}: ${a.windows.map((w) => JSON.stringify(w.name)).join(", ") || "no windows"}`);
 			// Apps that aren't on the accessibility bus are still on the screen: they are used by their windows' places.
 			for (const pid of new Set(all.map((w) => w.pid))) {
-				if (apps.some((a) => a.pid === pid)) continue;
+				if (pid === 0 || apps.some((a) => a.pid === pid)) continue;
 				const name = (await fs.readFile(`/proc/${pid}/comm`, "utf8").catch(() => "")).trim() || "(unknown)";
 				lines.push(`- ${name}, pid ${pid}: ${all.filter((w) => w.pid === pid).map((w) => JSON.stringify(w.title)).join(", ")} (no accessibility tree: act by x and y)`);
 			}
@@ -294,14 +331,29 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 			if (typeof args.pid !== "number") throw new ToolError("pid names the app: list_apps or desktop_look shows it.");
 			const title = typeof args.window_id === "number" ? (await windows()).find((w) => w.id === args.window_id)?.title : undefined;
 			const tree = await helper<{ app: string; window: string; elements: Element[]; cut: boolean }>("tree", { pid: args.pid, ...(title ? { title } : {}), limit: MAX_ELEMENTS });
-			// A native Wayland toolkit tells where an element is within its window, and not on the screen: its window's place, from sway, is added.
-			let offset = { x: 0, y: 0 };
+			// A native Wayland toolkit tells where an element is within its window, and not on the screen: the window's place is added, which is known where it is maximized.
+			let offset: { x: number; y: number } | null = { x: 0, y: 0 };
 			if (wayland) {
-				const mine = (await windows()).filter((w) => w.pid === args.pid);
-				const place = (mine.find((w) => w.title === tree.window) ?? mine[0])?.content;
+				offset = null;
 				const frame = tree.elements[0];
-				if (place && frame) offset = { x: place.x - frame.x, y: place.y - frame.y };
-				tree.elements = tree.elements.map((el) => (el.w > 0 && el.h > 0 ? { ...el, x: el.x + offset.x, y: el.y + offset.y } : el));
+				const find = async () => {
+					const mine = (await windows()).filter((w) => w.pid === args.pid);
+					return mine.find((w) => w.title === tree.window) ?? mine[0];
+				};
+				let window = await find();
+				if (window && !window.content && !window.states?.includes("minimized")) {
+					// The window is made as large as it can be, so that its place is known: it fills the screen below the panel.
+					await ask("maximize", window.id).catch(() => undefined);
+					for (let tries = 0; tries < 10 && !window?.content; tries++) {
+						await sleep(150);
+						window = await find();
+					}
+				}
+				if (window?.content && frame) offset = { x: window.content.x - frame.x, y: window.content.y - frame.y };
+				if (offset) {
+					const { x, y } = offset;
+					tree.elements = tree.elements.map((el) => (el.w > 0 && el.h > 0 ? { ...el, x: el.x + x, y: el.y + y } : el));
+				}
 			}
 			const id = `s${++taken}`;
 			snapshots.set(id, { pid: args.pid, elements: tree.elements, offset });
@@ -311,10 +363,10 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 				if (query && ![el.role, el.name, el.value ?? ""].some((s) => s.toLowerCase().includes(query))) return [];
 				const value = el.value !== undefined && el.value !== el.name ? ` = ${JSON.stringify(el.value.slice(0, 200))}` : "";
 				const states = el.states.length ? ` (${el.states.join(", ")})` : "";
-				return [`[${i + 1}] ${el.role} ${JSON.stringify(el.name)}${value}${states} at (${el.x}, ${el.y}) ${el.w}×${el.h}`];
+				return [`[${i + 1}] ${el.role} ${JSON.stringify(el.name)}${value}${states}${offset ? ` at (${el.x}, ${el.y}) ${el.w}×${el.h}` : ""}`];
 			});
 			const head = `Snapshot ${id}: ${JSON.stringify(tree.window)} of ${tree.app || "the app"}, pid ${args.pid}. An element's token is ${id}:N, such as ${id}:1.`;
-			const tail = tree.cut ? `\n(Only the first ${MAX_ELEMENTS} elements; give a query to find others.)` : "";
+			const tail = (tree.cut ? `\n(Only the first ${MAX_ELEMENTS} elements; give a query to find others.)` : "") + (offset ? "" : "\n(This window's place on the screen is not known, so the elements have none: a click on one presses it, and anything else is by x and y from desktop_look.)");
 			return { content: [{ type: "text", text: `${head}\n${lines.join("\n") || (query ? `No element matches ${JSON.stringify(query)}.` : "No elements.")}${tail}` }] };
 		},
 		click: async (args) => text(await click(args, 1, 1)),
@@ -354,7 +406,7 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 				if (!Number.isNaN(p.x)) at = p;
 			} else if (typeof args.window_id === "number" || typeof args.pid === "number") {
 				const w = (await windows()).find((one) => one.id === args.window_id || (args.window_id === undefined && one.pid === args.pid));
-				if (w) at = { x: Math.round(w.x + w.w / 2), y: Math.round(w.y + w.h / 2) };
+				if (w?.x !== undefined && w.y !== undefined && w.w !== undefined && w.h !== undefined) at = { x: Math.round(w.x + w.w / 2), y: Math.round(w.y + w.h / 2) };
 			}
 			if (injector) {
 				const sign = direction === "up" || direction === "left" ? -1 : 1;

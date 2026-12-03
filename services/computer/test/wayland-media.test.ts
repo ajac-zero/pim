@@ -13,10 +13,11 @@ import {
 	type InputEvent,
 	type Injector,
 	type InputRequest,
+	askInputHelper,
 	inputHelper,
+	inputInjector,
 	MAX_INFLIGHT,
 	outputSize,
-	swayInjector,
 	type VideoFrame,
 	VIDEO_URL,
 	WaylandBridge,
@@ -115,7 +116,7 @@ describe("keys as the desktop takes them", () => {
 		expect(down("c", ["control"], "KeyC")).toEqual({ keysym: "c", modifiers: ["ctrl"] });
 		// A Cyrillic layout's Ctrl+С is still the C key.
 		expect(down("с", ["control"], "KeyC")).toEqual({ keysym: "c", modifiers: ["ctrl"] });
-		// The digit row, with the logo key: Mod4+1 switches workspaces in sway.
+		// The digit row, with the logo key.
 		expect(down("1", ["command"], "Digit1")).toEqual({ keysym: "1", modifiers: ["logo"] });
 		expect(down("Enter", ["option"], "Enter")).toEqual({ keysym: "Return", modifiers: ["alt"] });
 		expect(down("f", ["shift", "control", "option", "command"], "KeyF")).toEqual({ keysym: "f", modifiers: ["shift", "ctrl", "alt", "logo"] });
@@ -149,7 +150,7 @@ describe("keys as the desktop takes them", () => {
 	});
 });
 
-describe("the sway injector", () => {
+describe("the injector", () => {
 	const run = (code = 0, output = "") => {
 		const calls: [string, string[]][] = [];
 		return { calls, host: { run: async (command: string, args: string[]) => (calls.push([command, args]), { code, output }) } };
@@ -157,59 +158,62 @@ describe("the sway injector", () => {
 
 	it("waits for the keymap of wtype's keyboard to be read before pressing keys, which are lost otherwise", async () => {
 		const { calls, host } = run();
-		await swayInjector(host).text("a");
+		await inputInjector(host).text("a");
 		expect(calls[0]?.[1].slice(0, 2)).toEqual(["-s", "30"]);
 	});
 
 	it("holds a chord's modifiers around its key, and lets go in the other order", async () => {
 		const { calls, host } = run();
-		await swayInjector(host).key({ keysym: "t", modifiers: ["shift", "ctrl"] });
+		await inputInjector(host).key({ keysym: "t", modifiers: ["shift", "ctrl"] });
 		expect(calls).toEqual([["wtype", ["-s", "30", "-M", "shift", "-M", "ctrl", "-k", "t", "-m", "ctrl", "-m", "shift"]]]);
 	});
 
 	it("types text after `--`, in pieces, so text that starts with a dash is text", async () => {
 		const { calls, host } = run();
-		await swayInjector(host).text(`-n ${"x".repeat(1500)}`);
+		await inputInjector(host).text(`-n ${"x".repeat(1500)}`);
 		expect(calls.map(([command, args]) => [command, args[2], args[3]?.length])).toEqual([["wtype", "--", 1000], ["wtype", "--", 503]]);
 	});
 
-	it("moves the pointer where it should be, and presses or lets go in one command", async () => {
-		const { calls, host } = run();
-		const injector = swayInjector(host);
+	it("moves the pointer to a whole pixel, and presses or lets go of a button there, in one request", async () => {
+		const asked: InputRequest[] = [];
+		const injector = inputInjector({ ...run().host, input: async (request) => (asked.push(request), true) });
 		await injector.pointer(10, 20);
 		await injector.pointer(11.4, 21.6, { button: "right", state: "down" });
 		await injector.pointer(11, 22, { button: "left", state: "up" });
-		await injector.pointer(5, 6, { button: "middle", state: "down" });
-		expect(calls.map(([, args]) => args.join(" "))).toEqual([
-			"--quiet seat seat0 cursor set 10 20",
-			"--quiet seat seat0 cursor set 11 22; seat seat0 cursor press button3",
-			"--quiet seat seat0 cursor set 11 22; seat seat0 cursor release button1",
-			"--quiet seat seat0 cursor set 5 6; seat seat0 cursor press button2",
+		expect(asked).toEqual([
+			{ op: "pointer", x: 10, y: 20 },
+			{ op: "pointer", x: 11, y: 22, button: "right", state: "down" },
+			{ op: "pointer", x: 11, y: 22, button: "left", state: "up" },
 		]);
 	});
 
-	it("scrolls with sway's wheel buttons: up, down, left and right", async () => {
-		const { calls, host } = run();
-		const injector = swayInjector(host);
-		await injector.wheel({ x: 3, y: 4 }, { x: 0, y: 2 });
+	it("turns the wheel in notches, down and right positive, at a place or where the pointer is", async () => {
+		const asked: InputRequest[] = [];
+		const injector = inputInjector({ ...run().host, input: async (request) => (asked.push(request), true) });
+		await injector.wheel({ x: 3.2, y: 4 }, { x: 0, y: 2 });
 		await injector.wheel(null, { x: -1, y: -1 });
-		await injector.wheel(null, { x: 1, y: 0 });
-		expect(calls.map(([, args]) => args[1])).toEqual([
-			"seat seat0 cursor set 3 4; seat seat0 cursor press button5; seat seat0 cursor press button5",
-			"seat seat0 cursor press button4; seat seat0 cursor press button6",
-			"seat seat0 cursor press button7",
+		expect(asked).toEqual([
+			{ op: "wheel", dx: 0, dy: 2, x: 3, y: 4 },
+			{ op: "wheel", dx: -1, dy: -1 },
 		]);
+	});
+
+	it("says so when the pointer has no input helper to move it, and does not fall back to a program that can't", async () => {
+		const { calls, host } = run();
+		await expect(inputInjector(host).pointer(1, 2)).rejects.toThrow("input helper");
+		await expect(inputInjector({ ...host, input: async () => false }).wheel(null, { x: 0, y: 1 })).rejects.toThrow("input helper");
+		expect(calls).toEqual([]);
 	});
 
 	it("has the display's input helper press keys and type, and wtype where it can't", async () => {
 		const asked: InputRequest[] = [];
 		const { calls, host } = run();
-		const helped = swayInjector({ ...host, input: async (request) => (asked.push(request), true) });
+		const helped = inputInjector({ ...host, input: async (request) => (asked.push(request), true) });
 		await helped.key({ keysym: "a", modifiers: ["ctrl"] });
 		await helped.text("héllo");
 		expect(asked).toEqual([{ op: "key", keysym: "a", modifiers: ["ctrl"] }, { op: "text", text: "héllo" }]);
 		expect(calls).toEqual([]);
-		const unhelped = swayInjector({ ...host, input: async () => false });
+		const unhelped = inputInjector({ ...host, input: async () => false });
 		await unhelped.key({ keysym: "a", modifiers: [] });
 		await unhelped.text("x");
 		expect(calls.map(([command, args]) => [command, args.slice(2).join(" ")])).toEqual([["wtype", "-k a"], ["wtype", "-- x"]]);
@@ -217,7 +221,7 @@ describe("the sway injector", () => {
 
 	it("says what failed, to whoever asked", async () => {
 		const { host } = run(1, "Unable to connect\nto socket");
-		await expect(swayInjector(host).key({ keysym: "a", modifiers: [] })).rejects.toThrow("wtype failed: to socket");
+		await expect(inputInjector(host).key({ keysym: "a", modifiers: [] })).rejects.toThrow("wtype failed: to socket");
 	});
 });
 
@@ -246,6 +250,12 @@ describe("the input helper's socket", () => {
 		const ask = inputHelper(await serve('{"ok": true}\n', requests));
 		expect(await ask({ op: "key", keysym: "BackSpace", modifiers: [] })).toBe(true);
 		expect(requests).toEqual(['{"op":"key","keysym":"BackSpace","modifiers":[]}\n']);
+	});
+
+	it("gives the whole answer where the request has one, as the windows' list", async () => {
+		const answer = { ok: true, output: { width: 1280, height: 800 }, windows: [{ id: 1, title: "Terminal", app_id: "xfce4-terminal", states: ["activated"] }] };
+		expect(await askInputHelper(await serve(`${JSON.stringify(answer)}\n`), { op: "windows" })).toEqual(answer);
+		expect(await askInputHelper(undefined, { op: "windows" })).toBeUndefined();
 	});
 
 	it("answers false for an error, for no socket, for one nobody listens on, and for nonsense", async () => {
@@ -302,6 +312,7 @@ class FakeChild implements Child {
 type Rig = ReturnType<typeof rig>;
 
 function rig(options: { programs?: string[]; outputs?: string; injector?: Partial<Injector> } = {}) {
+	const inputs: InputRequest[] = [];
 	const programs = new Set(options.programs ?? ["wf-recorder", "grim", "ffmpeg"]);
 	const spawned: { command: string; args: string[]; child: FakeChild }[] = [];
 	const runs: { command: string; args: string[] }[] = [];
@@ -309,9 +320,10 @@ function rig(options: { programs?: string[]; outputs?: string; injector?: Partia
 	const clipboard = { text: "" };
 	const host: WaylandHost = {
 		has: async (command) => programs.has(command),
+		input: async (request) => (inputs.push(request), true),
 		run: async (command, args) => {
 			runs.push({ command, args });
-			if (command === "swaymsg" && args.includes("get_outputs")) return { code: 0, output: options.outputs ?? JSON.stringify([{ name: "HEADLESS-2", current_mode: { width: 1920, height: 1080 } }]) };
+			if (command === "wlr-randr" && args.includes("--json")) return { code: 0, output: options.outputs ?? JSON.stringify([{ name: "HEADLESS-2", modes: [{ width: 800, height: 600, current: false }, { width: 1920, height: 1080, current: true }] }]) };
 			if (command === "wl-paste") return { code: clipboard.text ? 0 : 1, output: clipboard.text };
 			return { code: 0, output: "" };
 		},
@@ -336,7 +348,7 @@ function rig(options: { programs?: string[]; outputs?: string; injector?: Partia
 	};
 	let clock = 1_000_000;
 	const bridge = new WaylandBridge(host, { injector: { ...injector, ...options.injector }, now: () => (clock += 33_000) });
-	return { bridge, spawned, runs, warnings, injected, clipboard, encoders: () => spawned.filter((s) => s.command === "wf-recorder" || s.command === "ffmpeg") };
+	return { bridge, spawned, runs, inputs, warnings, injected, clipboard, encoders: () => spawned.filter((s) => s.command === "wf-recorder" || s.command === "ffmpeg") };
 }
 
 /** What a viewer was sent: text messages parsed, and video packets decoded. */
@@ -413,13 +425,13 @@ describe("the Wayland bridge", () => {
 	});
 
 	it("nudges the pointer when a quiet desktop's encoder has written nothing, and not when it has", async () => {
-		const nudges = (r: Rig) => r.runs.filter((run) => run.command === "swaymsg" && run.args.join(" ").includes("cursor move"));
+		const nudges = (r: Rig) => r.inputs.filter((request) => request.op === "move");
 		const quiet = rig();
 		await watch(quiet);
 		await vi.advanceTimersByTimeAsync(140);
 		expect(nudges(quiet)).toEqual([]);
 		await vi.advanceTimersByTimeAsync(20);
-		expect(nudges(quiet)).toEqual([{ command: "swaymsg", args: ["--quiet", "seat - cursor move 1 0; seat - cursor move -1 0"] }]);
+		expect(nudges(quiet)).toEqual([{ op: "move", dx: 1, dy: 0 }, { op: "move", dx: -1, dy: 0 }]);
 		const busy = rig();
 		await watch(busy);
 		encode(busy, keyframe);
@@ -621,7 +633,7 @@ describe("the Wayland bridge", () => {
 		encode(r, keyframe);
 		viewer.send("resize", { width_px: 1001, height_px: 601 });
 		await vi.advanceTimersByTimeAsync(10);
-		expect(r.runs.at(-1)).toEqual({ command: "swaymsg", args: ["--quiet", "output HEADLESS-2 resolution 1000x600"] });
+		expect(r.runs.at(-1)).toEqual({ command: "wlr-randr", args: ["--output", "HEADLESS-2", "--custom-mode", "1000x600"] });
 		expect(r.encoders()).toHaveLength(2);
 		expect(r.encoders()[0]?.child.killed).toBe(true);
 		encode(r, keyframe, delta);
@@ -636,7 +648,7 @@ describe("the Wayland bridge", () => {
 		viewer.send("resize", { width_px: "wide", height_px: 600 });
 		await vi.advanceTimersByTimeAsync(10);
 		expect(r.encoders()).toHaveLength(encoders);
-		expect(r.runs.filter((run) => run.args.some((arg) => arg.startsWith("output")))).toHaveLength(1);
+		expect(r.runs.filter((run) => run.command === "wlr-randr" && run.args.includes("--custom-mode"))).toHaveLength(1);
 	});
 
 	it("puts what the viewer copies on the desktop's clipboard", async () => {

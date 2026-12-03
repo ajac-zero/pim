@@ -3457,7 +3457,7 @@ export async function startEmbeddedDisplayd(options: { env?: NodeJS.ProcessEnv; 
 	try {
 		const main = env.PIM_DISPLAYD_MAIN ?? "/app/displayd/src/main.js";
 		await fs.access(main);
-		for (const program of env.DISPLAYD_BACKEND === "wayland" ? ["sway", "dbus-daemon", "python3"] : ["Xvnc", "openbox", "dbus-daemon", "xauth"]) {
+		for (const program of env.DISPLAYD_BACKEND === "wayland" ? ["labwc", "wlr-randr", "dbus-daemon", "python3"] : ["Xvnc", "openbox", "dbus-daemon", "xauth"]) {
 			const found = await Promise.all((env.PATH ?? "/usr/local/bin:/usr/bin:/bin").split(":").map((dir) => fs.access(path.join(dir, program)).then(() => true, () => false)));
 			if (!found.some(Boolean)) {
 				say(`displayd: ${program} is missing in this image, so there are no displays of their own.`);

@@ -1,8 +1,8 @@
-// Runs against a real Wayland display: displayd (../../displayd) starts a headless sway with its input helper, and this test drives it the two ways Pim does, on a real GTK app:
-// the agents' desktop tools (../desktop-driver.ts) and the person's stream (../wayland-media.ts), whose video is decoded by ffmpeg. It needs sway, wtype, grim, wf-recorder, wl-clipboard,
+// Runs against a real Wayland display: displayd (../../displayd) starts a headless labwc with Xfce's panel and desktop and its input helper, and this test drives it the two ways Pim does, on a real GTK app:
+// the agents' desktop tools (../desktop-driver.ts) and the person's stream (../wayland-media.ts), whose video is decoded by ffmpeg. It needs labwc, wlr-randr, wtype, grim, wf-recorder, wl-clipboard,
 // the accessibility bus and GTK for Python (deploy/pimos-wayland.packages lists them); without them it is skipped, or fails where PIM_REQUIRE_WAYLAND=1.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 // @ts-expect-error displayd is plain JavaScript, without declarations.
@@ -17,7 +17,7 @@ type Runner = { contextDir(id: string): string; start(spec: object): Promise<{ p
 
 const available = (() => {
 	try {
-		for (const program of ["sway", "swaymsg", "wtype", "grim", "wf-recorder", "wl-copy", "wl-paste", "dbus-daemon", "ffmpeg", "python3"]) execFileSync("sh", ["-c", `command -v ${program}`]);
+		for (const program of ["labwc", "wlr-randr", "wtype", "grim", "wf-recorder", "wl-copy", "wl-paste", "dbus-daemon", "ffmpeg", "python3"]) execFileSync("sh", ["-c", `command -v ${program}`]);
 		execFileSync("python3", ["-c", "import gi, ctypes.util; gi.require_version('Atspi', '2.0'); gi.require_version('Gtk', '3.0'); assert ctypes.util.find_library('xkbcommon')"]);
 		return true;
 	} catch {
@@ -51,6 +51,7 @@ Gtk.main()
 
 describe.skipIf(!available && process.env.PIM_REQUIRE_WAYLAND !== "1")("a real Wayland display", () => {
 	let root: string;
+	let home: string;
 	let runner: Runner;
 	let spec: { id: string; env: Record<string, string>; [key: string]: unknown };
 	let pgid: number;
@@ -74,13 +75,15 @@ describe.skipIf(!available && process.env.PIM_REQUIRE_WAYLAND !== "1")("a real W
 	beforeAll(async () => {
 		// A short path: unix sockets have little room.
 		root = mkdtempSync("/tmp/pw-");
-		runner = new RealRunner({ root: path.join(root, "d"), env: { ...process.env, DISPLAYD_BACKEND: "wayland", DISPLAYD_DRIVER_BIN: "/nonexistent" } });
+		// The display's home is a new one, which displayd seeds with labwc's and Xfce's defaults.
+		home = path.join(root, "home");
+		runner = new RealRunner({ root: path.join(root, "d"), env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), DISPLAYD_BACKEND: "wayland", DISPLAYD_DRIVER_BIN: "/nonexistent" } });
 		const dir = runner.contextDir("t");
 		spec = { id: "t", display: 100, vncPort: 5910, cdpPort: 9320, driverPort: 3220, dir, geometry: "1280x800", env: waylandEnv(1, dir) };
 		pgid = (await runner.start(spec)).pgid;
 		await until(() => runner.probe(spec, pgid), Boolean);
 		const log = (file: string) => { try { return readFileSync(path.join(dir, file), "utf8"); } catch { return ""; } };
-		expect(await runner.probe(spec, pgid), `${log("supervisor.log")}${log("sway.log")}${log("input.log")}`).toBe(true);
+		expect(await runner.probe(spec, pgid), `${log("supervisor.log")}${log("labwc.log")}${log("input.log")}`).toBe(true);
 		for (const line of readFileSync(path.join(dir, "env"), "utf8").split("\n")) {
 			const m = /^export (\w+)='(.*)'$/.exec(line);
 			if (m) env[m[1]!] = m[2]!;
@@ -107,15 +110,34 @@ describe.skipIf(!available && process.env.PIM_REQUIRE_WAYLAND !== "1")("a real W
 		rmSync(root, { recursive: true, force: true });
 	});
 
+	// Xfce's panel and desktop are the display's own, started by labwc's autostart from the home's seeded configuration; this runs where they are installed.
+	const xfce = (() => {
+		try {
+			execFileSync("sh", ["-c", "command -v xfce4-panel xfdesktop xfsettingsd"], { stdio: "ignore" });
+			return true;
+		} catch {
+			return false;
+		}
+	})();
+	it.skipIf(!xfce)("seeds the home with labwc's and Xfce's configuration, and runs Xfce's panel and desktop natively on the display", async () => {
+		expect(readdirSync(path.join(home, ".config"))).toEqual(expect.arrayContaining(["labwc", "xfce4"]));
+		expect(existsSync(path.join(home, ".config/labwc/autostart"))).toBe(true);
+		const apps = await until(async () => text(await driver.call("list_apps", {})), (t) => t.includes("xfce4-panel") && t.includes("xfdesktop"));
+		expect(apps).toMatch(/- xfce4-panel, pid \d+/);
+		expect(apps).toMatch(/- xfdesktop, pid \d+/);
+		// A window of the desktop is listed with its app id, and has labwc's titlebar and no place that isn't known.
+		expect(text(await driver.call("get_desktop_state", {}))).toMatch(/"Pim wayland test" \(\S+\)/);
+	});
+
 	it("clicks, types and presses shortcuts in a GTK app through the agents' tools: the keys that need a stable keymap too", async () => {
 		const state = text(await driver.call("get_window_state", { pid }));
 		const token = (role: string) => `s1:${state.split("\n").findIndex((line) => line.includes(`] ${role} `))}`;
 		expect(state).toMatch(/button "Count" at \(\d+, \d+\)/);
-		// A native Wayland toolkit says where an element is within its window: the driver adds the window's own place.
+		// A native Wayland toolkit says where an element is within its window, and labwc doesn't say where the window is: reading the window maximizes it, so the place is known.
 		const windows = text(await driver.call("get_desktop_state", {}));
-		expect(windows).toMatch(/"Pim wayland test" at \((\d+), (\d+)\)/);
-		const [, wx, wy] = /"Pim wayland test" at \((\d+), (\d+)\)/.exec(windows)!;
-		expect(state).toMatch(new RegExp(`frame "Pim wayland test".* at \\(${Number(wx) + 1}, ${Number(wy) + 1}\\)`));
+		expect(windows).toMatch(/"Pim wayland test" \(\S+\) at \((\d+), (\d+)\), (\d+)×(\d+), maximized/);
+		const [, wx, wy] = /"Pim wayland test" \(\S+\) at \((\d+), (\d+)\)/.exec(windows)!;
+		expect(state).toMatch(new RegExp(`frame "Pim wayland test".* at \\(${wx}, ${wy}\\)`));
 
 		await driver.call("click", { element_token: token("button"), pid });
 		await driver.call("double_click", { element_token: token("button"), pid });
@@ -147,6 +169,8 @@ describe.skipIf(!available && process.env.PIM_REQUIRE_WAYLAND !== "1")("a real W
 			() => {},
 		);
 		try {
+			// The first messages follow the call's return.
+			await until(async () => texts.length, (n) => n >= 2);
 			expect(texts.map((m) => m.type)).toEqual(["hello", "session_opened"]);
 			const session = texts[1]!.payload.session_id;
 			const send = (type: string, payload: object) => channel.send(JSON.stringify({ type, payload }));

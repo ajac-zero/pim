@@ -383,7 +383,7 @@ export class DisplayAllocator {
 	}
 
 	#env(l, dir) {
-		// Under the Wayland backend (a runner with `backend: 'wayland'`) a display has a sway instead of an X server.
+		// Under the Wayland backend (a runner with `backend: 'wayland'`) a display has a labwc instead of an X server.
 		if (this.runner.backend === 'wayland') return waylandEnv(l.slot, dir)
 		return {
 			DISPLAY: `:${l.display}`,

@@ -34,11 +34,11 @@ import {
   KeyRound,
   Loader2,
   LogOut,
-  type LucideIcon,
   Mail,
   MessageCircle,
   Monitor,
   Moon,
+  type PimIcon,
   Server,
   Settings,
   ShieldCheck,
@@ -116,7 +116,7 @@ export const SETTINGS_TABS = [
 ] as const;
 export type SettingsTab = (typeof SETTINGS_TABS)[number];
 
-const TAB_LABELS: Record<SettingsTab, [TranslationKey, LucideIcon]> = {
+const TAB_LABELS: Record<SettingsTab, [TranslationKey, PimIcon]> = {
   general: ["settingsGeneral", SlidersHorizontal],
   appearance: ["appearance", Sun],
   model: ["settingsModel", Sparkles],

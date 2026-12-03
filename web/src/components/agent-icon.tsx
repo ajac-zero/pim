@@ -29,12 +29,12 @@ import {
   ImagePlus,
   Leaf,
   Lightbulb,
-  type LucideIcon,
   Mail,
   Map as MapIcon,
   Music,
   Palette,
   PenLine,
+  type PimIcon,
   Plane,
   Rocket,
   Shield,
@@ -53,7 +53,7 @@ import type { Agent } from "~/lib/pim-api";
 import { cn } from "~/lib/utils";
 
 /** The icons an agent can show, by the name the API keeps. The first is the default. */
-export const ICONS: Record<string, LucideIcon> = {
+export const ICONS: Record<string, PimIcon> = {
   bot: Bot,
   sparkles: Sparkles,
   rocket: Rocket,

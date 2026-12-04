@@ -1,36 +1,136 @@
+// @vitest-environment happy-dom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { expect, it } from "vitest";
-import { AgentToolRow } from "~/components/agent-settings";
-import { ContactMap } from "~/components/contact-map";
+import { afterEach, expect, it, vi } from "vitest";
+import { AgentSettings, AgentToolRow } from "~/components/agent-settings";
 import { WorkspaceFallbacks } from "~/components/settings-dialog";
-import type { Agent, ModelSettings, ToolPermissionInfo } from "~/lib/pim-api";
-import { agentsQuery, modelFallbacksQuery } from "~/lib/queries";
+import {
+  type Agent,
+  type ModelSettings,
+  pim,
+  type ToolPermissionInfo,
+} from "~/lib/pim-api";
+import { accountQuery, agentsQuery, modelFallbacksQuery } from "~/lib/queries";
 
-it("draws every contact and brings out the chosen agent's", () => {
-  const look = { icon: null, symbol: null, color: null, contacts: [] };
-  const agents = [
-    { ...look, id: "p_major", name: "Major", majordomo: true },
-    { ...look, id: "p_rowan", name: "Rowan", contacts: ["p_kit"] },
-    { ...look, id: "p_kit", name: "Kit", contacts: ["p_rowan", "p_ash"] },
-    { ...look, id: "p_ash", name: "Ash" },
-  ] as unknown as Agent[];
-  const client = new QueryClient();
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+const agent = (id: string, name: string, isDefault = false) =>
+  ({
+    id,
+    name,
+    role: name,
+    description: "",
+    instructions: "",
+    apps: [],
+    skills: [],
+    memoryScope: `agent:${id}`,
+    memoryScopes: [],
+    model: null,
+    fallbacks: [],
+    source: null,
+    published: null,
+    icon: null,
+    symbol: null,
+    color: null,
+    default: isDefault,
+    createdAt: 1,
+    updatedAt: 1,
+  }) as Agent;
+
+/** An agent's settings over a list of agents, inside a router, as the Agents dialog draws them. */
+async function settingsOf(agents: Agent[], id: string) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response("{}", { status: 404 })),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
   client.setQueryData(agentsQuery().queryKey, agents);
-  const html = renderToStaticMarkup(
+  client.setQueryData(accountQuery().queryKey, {
+    username: "ada",
+    role: "member",
+    alone: true,
+  } as never);
+  const root = createRootRoute({
+    component: () => (
+      <AgentSettings
+        agent={agents.find((choice) => choice.id === id) as Agent}
+        onDeleted={() => {}}
+      />
+    ),
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([
+      createRoute({ getParentRoute: () => root, path: "/" }),
+    ]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(
     <QueryClientProvider client={client}>
-      <ContactMap selected="p_rowan" onSelect={() => {}} />
+      <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  // Every contact has a line, not only the chosen agent's.
-  expect(html.match(/<title>/g)).toHaveLength(3);
-  expect(html).toContain("Kit hands tasks to Ash.");
-  expect(html).toContain('aria-label="Kit. Hands tasks to Rowan, Ash"');
-  // Rowan hands tasks to Kit, but not to Ash, though Kit does.
-  expect(html).toContain('aria-label="Stop Rowan handing tasks to Kit"');
-  expect(html).toContain('aria-label="Have Rowan hand tasks to Ash"');
-  // Only Ash, with no line to or from Rowan, is greyed out.
-  expect(html.match(/opacity-40/g)).toHaveLength(1);
+  await screen.findByRole("link", { name: /^Chat$/ });
+  return client;
+}
+
+it("marks the default agent and sets another as the default from its settings", async () => {
+  const update = vi
+    .spyOn(pim, "updateAgent")
+    .mockResolvedValue(agent("p_rowan", "Rowan", true));
+  const client = await settingsOf(
+    [agent("p_ada", "Ada", true), agent("p_rowan", "Rowan")],
+    "p_rowan",
+  );
+  expect(screen.queryByText("Default")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Set as default" }));
+  await vi.waitFor(() =>
+    expect(update).toHaveBeenCalledWith("p_rowan", { default: true }),
+  );
+  // The agents list moves the default at once, without waiting for the reload.
+  await vi.waitFor(() =>
+    expect(
+      client
+        .getQueryData<Agent[]>(agentsQuery().queryKey)
+        ?.filter((choice) => choice.default)
+        .map((choice) => choice.id),
+    ).toEqual(["p_rowan"]),
+  );
+});
+
+it("shows a Default label instead of the button on the default agent", async () => {
+  await settingsOf(
+    [agent("p_ada", "Ada", true), agent("p_rowan", "Rowan")],
+    "p_ada",
+  );
+  expect(screen.getByText("Default")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Set as default" })).toBeNull();
+});
+
+it("lets any agent be deleted, the default one included, but not the last", async () => {
+  await settingsOf(
+    [agent("p_ada", "Ada", true), agent("p_rowan", "Rowan")],
+    "p_ada",
+  );
+  const del = screen.getByRole("button", { name: "Delete Ada" });
+  expect((del as HTMLButtonElement).disabled).toBe(false);
+  cleanup();
+  await settingsOf([agent("p_ada", "Ada", true)], "p_ada");
+  const last = screen.getByRole("button", { name: "Delete Ada" });
+  expect((last as HTMLButtonElement).disabled).toBe(true);
+  expect(last.getAttribute("title")).toBe("You can't delete your last agent.");
 });
 
 it("draws the space's fallback models in order, each with a way to move or remove it", () => {

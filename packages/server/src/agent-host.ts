@@ -43,7 +43,7 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { chatgptCredentialStore, chatgptProvider, type ChatGPTRunnerOptions, type CredentialDb } from "./chatgpt-auth.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
 import { withStablePrefix } from "./stable-prefix.ts";
-import { agentsSection, ASSISTANT_INSTRUCTIONS, skillsSection, type SkillIndexEntry, delegatesSection, identity, majordomoRole, MAX_TASK_DEPTH, pimbotRole, NO_CODING_SANDBOX_LINE, repliesSection, startedBySection, type Roster } from "./agent-prompts.ts";
+import { agentsSection, ASSISTANT_INSTRUCTIONS, skillsSection, type SkillIndexEntry, delegatesSection, identity, MAX_TASK_DEPTH, NO_CODING_SANDBOX_LINE, repliesSection, startedBySection, temporaryAgentRole, type Roster } from "./agent-prompts.ts";
 import { withoutSendToUser } from "./legacy-replies.ts";
 import { compactionModelHook } from "./compaction-model.ts";
 import { createFingerprinter } from "./request-fingerprint.ts";
@@ -64,9 +64,10 @@ type ModelRef = { provider: string; id: string };
 type ProviderRow = { id: string; kind: string; config: Record<string, any>; secret: string | null; /** The deployment's own (shared with everyone), named `shared:<id>`, its key sealed for the deployment rather than for the owner. */ shared?: boolean };
 export type RunnerContext = {
 	username: string | null;
-	agent: { id: string; name: string; instructions: string; config: Record<string, any>; /** The person's majordomo, which reads every scope. */ majordomo?: boolean } | null;
+	agent: { id: string; name: string; instructions: string; config: Record<string, any> } | null;
+	/** What a temporary agent was given, in a chat of one (migration 0726); it has no `agent`, and no memory. */
+	ephemeral?: { name: string; instructions: string; model?: ModelRef; apps?: string[]; parent?: string } | null;
 	memories: { id: string; scope: string; title: string }[];
-	contacts: { id: string; name: string; about: string }[];
 	fallbacks: ModelRef[];
 	/** The model the person chose for this chat alone (migration 0670); it comes before the agent's own. */
 	chat_model?: ModelRef | null;
@@ -691,12 +692,14 @@ export function createAgentHost(options: AgentHostOptions) {
 				const c = await ctx(input.conversationId);
 				const visit = await visitOf(input.conversationId);
 				if (visit) return [AGENT_PREAMBLE, visitPreamble(visit, c.username ?? "the visitor")].join("\n\n");
+				// A temporary agent is told who it is and nothing of memory, other agents or the person's habits with them.
+				if (c.ephemeral) return [AGENT_PREAMBLE, temporaryAgentRole(c.ephemeral.name, c.username ?? "a person", c.ephemeral.instructions)].join("\n\n");
 				const chat = await publicChatId(ownerId, input.conversationId);
 				const roster = await readRoster(ownerId, chat).catch(() => undefined);
 				const me = roster?.agents.find((a) => a.id === c.agent?.id);
 				const who = c.agent ? `You are ${c.agent.name}, an agent of ${c.username ?? "this person"} in Pim.` : `You are Pim, ${c.username ? `${c.username}'s` : "a person's"} assistant.`;
 				const own = c.agent?.instructions ? `Your instructions, which come before your general habits wherever the two differ:\n${c.agent.instructions}` : undefined;
-				return [AGENT_PREAMBLE, who, me ? identity(me) : undefined, c.agent?.majordomo ? majordomoRole(c.agent.name) : undefined, c.agent?.config?.system === "pimbot" ? pimbotRole(c.agent.name) : undefined, ASSISTANT_INSTRUCTIONS, own].filter(Boolean).join("\n\n");
+				return [AGENT_PREAMBLE, who, me ? identity(me) : undefined, ASSISTANT_INSTRUCTIONS, own].filter(Boolean).join("\n\n");
 			}),
 			section("replying", async (input) => repliesSection({ widgets: !(await visitOf(input.conversationId)) })),
 			section("your_agents", async (input) => {
@@ -720,9 +723,11 @@ export function createAgentHost(options: AgentHostOptions) {
 				const visit = await visitOf(input.conversationId);
 				if (visit) return visitMemory(visit);
 				const c = await ctx(input.conversationId);
+				// A temporary agent has no memory to read or write.
+				if (c.ephemeral) return undefined;
 				const own = c.agent ? (c.agent.config.memoryScope ?? `agent-${c.agent.id}`) : "everyone";
-				// The majordomo reads every scope there is.
-				const scopes = c.agent?.majordomo ? null : c.agent ? [...new Set([own, ...(c.agent.config.memoryScopes ?? []), "everyone"])] : ["everyone"];
+				// An agent reads its own scope, the named scopes it was given and everyone's; no agent reads another's own.
+				const scopes = c.agent ? [...new Set([own, ...(c.agent.config.memoryScopes ?? []), "everyone"])] : ["everyone"];
 				const view = await memoryView(db, ownerId, scopes, memoryLinesOf(env), own);
 				const about = `Your long-term memory, oldest first, in scopes that different agents read; \`note\` keeps a memory in your own, ${own}, unless you name another scope you read. Recent memories show as [id] title; a line "#<scope>/a-b" summarizes memories a through b of that scope, and zoom opens it into its halves. Later memories override earlier ones. Find any memory with recall, and read one in full with zoom.`;
 				return `${about}\n${view.length ? view.join("\n") : "Nothing is remembered yet."}`;
@@ -730,7 +735,7 @@ export function createAgentHost(options: AgentHostOptions) {
 			section("delegates", async (input) => {
 				if (await visitOf(input.conversationId)) return undefined;
 				const roster = await readRoster(ownerId, await publicChatId(ownerId, input.conversationId)).catch(() => undefined);
-				return roster && roster.delegates.length > 0 ? delegatesSection(roster) : undefined;
+				return roster?.delegating ? delegatesSection(roster) : undefined;
 			}),
 			// A thread runs in a sandbox of an enabled pool, or in an Amp orb, which needs none and needs the person's Amp login; with neither, the coding tools only answer that they cannot.
 			section("coding_unavailable", async () => {
@@ -742,7 +747,7 @@ export function createAgentHost(options: AgentHostOptions) {
 			}),
 		])) registry.install(extension);
 		registry.install(defineExtension({ name: "replies", hooks: [replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
-		// The admin's majordomo may ask the host daemon for operations, each after a person approves it (`./hostops/`).
+		// An admin's agents may ask the host daemon for operations, each after a person approves it (`./hostops/`).
 		const hostops = await hostopsExtension({ ownerId, partitionId: partition.partitionId, app: options.app, chatOf: deps.chatOf });
 		if (hostops) registry.install(hostops);
 		// The tools that are not offered upfront are found with `tool_search` and loaded for the next request; `codemode` runs a script that calls any tool the chat has, hidden ones excepted (`chatAgent`).
@@ -782,8 +787,8 @@ export function createAgentHost(options: AgentHostOptions) {
 	};
 	const chatAgent: NonNullable<RunnerOptions["chatAgent"]> = async (ownerId, chat) => {
 		const c = await readContext(ownerId, chat ?? null).catch(() => undefined);
-		const own = c?.agent ? [asModelRef(c.chat_model), asModelRef(c.agent.config.model), ...((c.agent.config.fallbacks ?? []) as unknown[]).map(asModelRef)] : [];
-		const { explicit, ...model } = await choose(ownerId, [...(c?.agent ? [] : [asModelRef(c?.chat_model)]), ...own, await chosenModel(ownerId), ...(c?.fallbacks ?? []).map(asModelRef)]);
+		const own = c?.agent ? [asModelRef(c.chat_model), asModelRef(c.agent.config.model), ...((c.agent.config.fallbacks ?? []) as unknown[]).map(asModelRef)] : c?.ephemeral ? [asModelRef(c.chat_model), asModelRef(c.ephemeral.model)] : [];
+		const { explicit, ...model } = await choose(ownerId, [...(c?.agent || c?.ephemeral ? [] : [asModelRef(c?.chat_model)]), ...own, await chosenModel(ownerId), ...(c?.fallbacks ?? []).map(asModelRef)]);
 		// A chat thinks at the effort its person chose when its model takes it natively, else at a low one, as in v1: a reasoning model reasons a little before it answers, and the harness's own default is not to.
 		const chosen = c?.chat_thinking_level;
 		const taken: string[] = chosen ? getSupportedThinkingLevels(((await refreshCatalog(ownerId).catch(() => undefined))?.getModel(model.provider, model.modelId) ?? { reasoning: false }) as never) : [];
@@ -791,19 +796,6 @@ export function createAgentHost(options: AgentHostOptions) {
 		const limits = options.app && chat ? await chatToolLimits(options.app, ownerId, chat).catch(() => undefined) : undefined;
 		return { model, thinkingLevel, explicit, ...(limits ? { hideTools: limits.hidden, hideExtensions: limits.hiddenExtensions } : {}) };
 	};
-
-	/** One model call as an owner's own models, for what is not a chat turn (an approval review): the same catalog, failover and ledger, no tools. */
-	async function ask(ownerId: string, chat: string | null, system: string, question: string, signal: AbortSignal): Promise<string> {
-		const models = await refreshCatalog(ownerId);
-		const c = await readContext(ownerId, chat).catch(() => undefined);
-		const pick = await choose(ownerId, [await chosenModel(ownerId), ...(c?.fallbacks ?? []).map(asModelRef)]);
-		const model = models.getModel(pick.provider, pick.modelId);
-		if (!model) throw new Error(`The model ${pick.provider}/${pick.modelId} is not available`);
-		const call = (span?: TelemetrySpan) => failover.wrap(models, ownerId).completeSimple(model, { systemPrompt: system, messages: [{ role: "user", content: question, timestamp: now() }] } as never, { signal, ...(span ? { telemetry: span } : {}) } as never);
-		const message: any = await (telemetry ? telemetry.background(ownerId, "approval_review", call) : call());
-		if (message.stopReason === "error" || message.stopReason === "aborted") throw new Error(message.errorMessage ?? "The model did not answer");
-		return (message.content as { type: string; text?: string }[]).filter((p) => p.type === "text").map((p) => p.text ?? "").join("");
-	}
 
 	/**
 	 * One answer from a model for work no chat asked for, such as the memory nap: the deployment's `PIM_MEMORY_MODEL` (`provider/model`), else the utility model the person chose
@@ -824,5 +816,5 @@ export function createAgentHost(options: AgentHostOptions) {
 		return ((answer as any).content as { type: string; text?: string }[]).flatMap((c) => (c.type === "text" ? [c.text ?? ""] : [])).join("").trim();
 	}
 
-	return { harnessOptions, homeRoot, chatAgent, beforeUserMessage, ask, complete, shutdownTelemetry: async () => telemetry?.shutdown(), closeCodemode: async () => sandbox?.close(), flushTelemetry: async () => telemetry?.flush(), context: (ownerId: string, chat: string | null) => readContext(ownerId, chat) };
+	return { harnessOptions, homeRoot, chatAgent, beforeUserMessage, complete, shutdownTelemetry: async () => telemetry?.shutdown(), closeCodemode: async () => sandbox?.close(), flushTelemetry: async () => telemetry?.flush(), context: (ownerId: string, chat: string | null) => readContext(ownerId, chat) };
 }

@@ -23,7 +23,7 @@ type PluggableList = NonNullable<StreamdownProps["rehypePlugins"]>;
 type Pluggable = PluggableList[number];
 
 import { type UiFence, uiBlockIds, uiFences } from "@pim/ui-lang";
-import { AgentIcon } from "~/components/agent-icon";
+import { AgentIcon, TemporaryAgentIcon } from "~/components/agent-icon";
 import {
   Diagram,
   isReplyBlock,
@@ -43,6 +43,7 @@ import {
   CodeBlockTitle,
 } from "~/components/ui/code-block";
 import { WidgetBlock } from "~/components/widgets";
+import { agentOfChat } from "~/lib/agents";
 import {
   type CanvasSearch,
   computerAppTab,
@@ -377,11 +378,8 @@ function ChatLink({
   const { data: agents } = useQuery(agentsQuery());
   const chat = sessions?.find((session) => session.id === id);
   if (!chat) return <>{children}</>;
-  const agent = chat.visit
-    ? undefined
-    : agents?.find((candidate) =>
-        chat.agent ? candidate.id === chat.agent.id : candidate.majordomo,
-      );
+  const agent = chat.visit ? undefined : agentOfChat(agents, chat.agent);
+  const temporary = !chat.visit && chat.agent?.temporary ? chat.agent : null;
   const title = chat.title ?? t("newChat");
   const bare = BARE_CHAT.test(textOf(children));
   return (
@@ -395,6 +393,12 @@ function ChatLink({
         <AgentIcon
           agent={agent}
           tile
+          className="mr-1 inline-flex size-4 rounded align-[-3px]"
+        />
+      )}
+      {temporary && (
+        <TemporaryAgentIcon
+          name={temporary.name}
           className="mr-1 inline-flex size-4 rounded align-[-3px]"
         />
       )}

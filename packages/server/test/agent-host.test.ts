@@ -73,6 +73,8 @@ real("the default agent host", () => {
 		const registered = await web.call("POST", "/auth/register", { username: "anibal", bootstrap: claim, session: true });
 		expect(registered.status).toBe(201);
 		ownerId = registered.json.account.ownerId;
+		// The starter agent is the person's first, so the default agent that answers the chats made without choosing one.
+		await web.call("GET", "/api/agents");
 		chatId = (await web.call("POST", "/api/sessions", { title: "Work" })).json.id;
 		// No harness options, no tool registry: the host builds them. Only a provider and what the tools reach are given.
 		runner = await start(
@@ -125,7 +127,9 @@ real("the default agent host", () => {
 			toolUse(fauxToolCall("recall", { pattern: "black" })),
 		);
 		const rows = async (sql: string) => (await d.stack.admin.query(sql)).rows;
-		expect((await rows("SELECT scope, title FROM pim_app.memories")).map((r) => [r.scope, r.title])).toEqual([["everyone", "Tea"]]);
+		// A chat made without choosing an agent is answered by the default agent, which keeps what it notes in its own scope.
+		const starter = (await rows("SELECT id FROM pim_app.agents ORDER BY created_at LIMIT 1"))[0].id as string;
+		expect((await rows("SELECT scope, title FROM pim_app.memories")).map((r) => [r.scope, r.title])).toEqual([[`agent-${starter}`, "Tea"]]);
 		expect((await results("recall"))[0]).toContain("Tea");
 		// The next turn's prompt carries what the agent knows: who it is and its memory.
 		await say("what do you know?", seen(toolUse(fauxToolCall("current_time", {}))) as never);
@@ -753,7 +757,7 @@ real("the default agent host", () => {
 		return toolUse(...calls);
 	};
 
-	it("hands several tasks out at once, tells the requester their answers in one update, and tells the majordomo who its agents are", async () => {
+	it("hands several tasks out at once, tells the requester their answers in one update, and tells the agent who its peers are", async () => {
 		await web.call("GET", "/api/agents");
 		const researcher = await newAgent("Researcher", "Finds things out", { role: "Researcher" });
 		await newAgent("Writer", "Writes text");
@@ -761,11 +765,13 @@ real("the default agent host", () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Asker" })).json.id as string;
 		expect((await message(chat, "please hand it off")).status).toBe(202);
 		await waitFor("the requester to hear back", async () => ((await said(chat)).includes("Relayed both") ? true : undefined), 90_000);
-		// The majordomo is told who its agents are and what each is for, though it has no contacts configured, and that it hands work out rather than doing it.
+		// The agent is told who the person's agents are and what each is for, though it has no contacts configured, and that they are its peers it may hand work to, or a temporary agent.
 		const prompt = await transcriptOf(chat);
 		expect(prompt).toContain(`- Researcher: Finds things out [id: ${researcher}]`);
+		expect(prompt).toContain("They are your peers");
 		expect(prompt).toContain("Hand tasks to others with `delegate`");
-		expect(prompt).toContain("Don't do the work yourself");
+		expect(prompt).toContain("start a temporary agent");
+		expect(prompt).not.toContain("majordomo");
 		// Two tasks, each in a chat of its own, answered with what its agent sent; the requester heard of both in one update.
 		const tasks = (await d.stack.admin.query("SELECT t.status, t.result, t.batch, c.kind, a.name FROM pim_app.tasks t JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat JOIN pim_app.agents a ON a.id = c.agent_id WHERE t.started_by = $1 ORDER BY t.position", [chat])).rows;
 		expect(tasks).toMatchObject([{ status: "completed", result: "A found", kind: "task", name: "Researcher" }, { status: "completed", result: "B written", kind: "task", name: "Writer" }]);
@@ -784,6 +790,66 @@ real("the default agent host", () => {
 		// The tools it never has, deferred or not, are left out of what it can load and of what a script can call.
 		expect((await chatToolLimits(app, ownerId, taskChat)).hidden).toEqual(expect.arrayContaining([...WORKER_HIDDEN]));
 	}, 180_000);
+
+	it("starts a temporary agent for a task, with no memory and a short list of tools, follows up on it while its chat lasts, and deletes its chat when the task chats are marked done", async () => {
+		const worker: { tools: Set<string>; tasks: string[] } = { tools: new Set(), tasks: [] };
+		let first = "";
+		const toolNames = (ctx: { messages: { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
+			const tools = new Set<string>();
+			for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsAdded ?? []) tools.add(t.name);
+			for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
+			return tools;
+		};
+		const script = (ctx: { messages: { role: string; toolName?: string; content?: unknown; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
+			const asked = JSON.stringify(ctx.messages);
+			const last = ctx.messages.at(-1)!;
+			const lastText = JSON.stringify(last);
+			if (asked.includes("You are Scout, a temporary agent")) {
+				worker.tools = toolNames(ctx);
+				const job = /Scout job (\d)/.exec(lastText)?.[1];
+				if (job === "2" && last.role === "user") return toolUse(fauxToolCall("note", { title: "Scout's note", body: "should not be kept" }));
+				if (job) worker.tasks.push(job);
+				return fauxAssistantMessage(job === "2" || last.toolName === "note" ? "Scouted again" : "Scouted");
+			}
+			if (last.toolName === "delegate") return fauxAssistantMessage("On it");
+			if (last.toolName === "mark_task_chats_done") return fauxAssistantMessage("Cleaned");
+			if (lastText.includes("[Task update]")) return fauxAssistantMessage("Relayed");
+			if (lastText.includes("follow up")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "scout", temporary: true, task: "Scout job 2", continues: first }] }));
+			if (lastText.includes("clean up")) return toolUse(fauxToolCall("mark_task_chats_done", {}));
+			return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Scout", temporary: true, task: "Scout job 1", instructions: "Be quick.", connectors: [] }] }));
+		};
+		faux.setResponses(Array(40).fill(script) as never);
+		const chat = (await web.call("POST", "/api/sessions", { title: "Spawner" })).json.id as string;
+		await message(chat, "go");
+		await waitFor("the requester to hear back", async () => ((await said(chat)).includes("Relayed") ? true : undefined), 90_000);
+		const row = async () => (await d.stack.admin.query("SELECT t.task_id, t.status, t.agent_id, t.task_chat, c.agent_id AS chat_agent, c.ephemeral_agent, c.deleted_at FROM pim_app.tasks t JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.started_by = $1 ORDER BY t.created_at", [chat])).rows;
+		const [task] = await row();
+		first = task.task_id as string;
+		// The temporary agent is the task chat's own: no agent row, no agent id, and not among the person's agents.
+		expect(task).toMatchObject({ status: "completed", agent_id: null, chat_agent: null, deleted_at: null, ephemeral_agent: { name: "Scout", instructions: "Be quick.", apps: [] } });
+		expect((await web.call("GET", "/api/agents")).json.agents.map((a: { name: string }) => a.name)).not.toContain("Scout");
+		// Its prompt says who it is and holds no memory, other agents or delegation; its tools are for doing work.
+		const prompt = await transcriptOf(task.task_chat as string);
+		expect(prompt).toContain("You are Scout, a temporary agent");
+		expect(prompt).toContain("Be quick.");
+		for (const section of ['"memory":', '"your_agents":', '"delegates":']) expect(prompt).not.toContain(section);
+		expect([...worker.tools]).toEqual(expect.arrayContaining(["shell", "file_read", "fetch_url", "connector_call"]));
+		for (const hidden of ["note", "recall", "zoom", "forget", "move_memory", "create_memory_scope", "share_memory_scope", "delegate", "create_agent", "update_agent", "trigger", "mark_task_chats_done", "manage_connectors", "add_custom_connector"]) expect(worker.tools).not.toContain(hidden);
+		expect(await updatesIn(chat)).toEqual([expect.stringContaining("Scout answered")]);
+		expect(await said(task.task_chat as string)).toContain("Scouted");
+		// A follow-up carries on in the same chat, where its earlier work is; what it tries to keep in memory is kept nowhere.
+		await message(chat, "follow up");
+		await waitFor("the follow-up to be answered", async () => ((await updatesIn(chat)).length === 2 ? true : undefined), 90_000);
+		expect((await row()).map((r) => [r.task_chat, r.status])).toEqual([[task.task_chat, "completed"], [task.task_chat, "completed"]]);
+		expect((await d.stack.admin.query("SELECT 1 FROM pim_app.memories WHERE title = 'Scout''s note'")).rowCount).toBe(0);
+		expect((await resultsIn(task.task_chat as string, "note")).join("")).not.toMatch(/Saved as/);
+		// It is never napped, and once the requester marks its task chats done, its chat is deleted and cannot be continued.
+		await message(chat, "clean up");
+		await waitFor("the chats to be marked done", async () => (((await resultsIn(chat, "mark_task_chats_done")).length > 0) ? true : undefined), 90_000);
+		expect((await resultsIn(chat, "mark_task_chats_done"))[0]).toMatch(/^Marked \d+ task chats done\.$/);
+		expect((await d.stack.admin.query("SELECT deleted_at FROM pim_app.conversations WHERE public_chat_id = $1", [task.task_chat])).rows[0].deleted_at).not.toBeNull();
+		expect((await d.stack.admin.query("SELECT public_chat_id FROM pim_app.nap_candidates(0, 1000)")).rows.map((r) => r.public_chat_id)).not.toContain(task.task_chat);
+	}, 240_000);
 
 	it("waits for the answers of the tasks it hands out when asked to, and gets them as the call's result instead of an update", async () => {
 		// A call id as long as OpenAI's (`call_…|fc_…`) must not make the batch's command id too long to accept.
@@ -823,66 +889,77 @@ real("the default agent host", () => {
 		expect(await updatesIn(chat)).toEqual([expect.stringContaining("didn't finish task")]);
 	}, 180_000);
 
-	it("refuses a task for no one it may hand tasks to, and gives a worker no one the majordomo has not made its contact", async () => {
+	it("refuses a task for no one it may hand tasks to, and lets any agent hand one to another that is not on its chain", async () => {
 		const worker = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Researcher'")).rows[0].id as string;
 		faux.setResponses([toolUse(fauxToolCall("delegate", { tasks: [{ to: "Nobody", task: "x" }] })), fauxAssistantMessage("ok")] as never);
 		const chat = (await web.call("POST", "/api/sessions", { title: "Nobody" })).json.id as string;
 		expect((await message(chat, "go")).status).toBe(202);
 		await waitFor("the refusal", async () => ((await said(chat)).includes('"ok"') ? true : undefined), 90_000);
-		expect((await resultsIn(chat, "delegate"))[0]).toMatch(/^No one called Nobody to hand tasks to\. You can hand them to: .*Researcher.*Writer/);
-		// A worker with no contacts has no one to hand tasks to, whatever agents exist; one with a contact has that one, and never an agent already on its chain of tasks.
-		faux.setResponses([toolUse(fauxToolCall("delegate", { tasks: [{ to: "Writer", task: "x" }] })), fauxAssistantMessage("ok")] as never);
+		expect((await resultsIn(chat, "delegate"))[0]).toMatch(/^No one called Nobody to hand tasks to\. You can hand them to: .*Researcher.*Writer.*, or start a temporary agent with temporary: true\.$/);
+		// An agent with no contacts hands a task to another all the same, and never to one already on its chain of tasks, itself included.
+		const handed = (ctx: { messages: { role: string; toolName?: string }[] }) => {
+			const asked = JSON.stringify(ctx.messages);
+			const last = ctx.messages.at(-1);
+			if (asked.includes("[From Researcher]")) return fauxAssistantMessage("Written");
+			if (last?.toolName === "delegate") return fauxAssistantMessage("On it");
+			if (JSON.stringify(last).includes("[Task update]")) return fauxAssistantMessage("Relayed");
+			return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Researcher", task: "x" }] }), fauxToolCall("delegate", { tasks: [{ to: "Writer", task: "x" }] }));
+		};
+		faux.setResponses(Array(8).fill(handed) as never);
 		const workerChat = (await web.call("POST", "/api/sessions", { title: "Worker", agentId: worker })).json.id as string;
 		expect((await message(workerChat, "go")).status).toBe(202);
-		await waitFor("the worker's refusal", async () => ((await resultsIn(workerChat, "delegate")).length > 0 ? true : undefined), 90_000);
-		expect((await resultsIn(workerChat, "delegate"))[0]).toBe("You have no one to hand tasks to: do the work yourself.");
-		await sentIn(workerChat, 1);
+		await waitFor("the worker to hear back", async () => ((await said(workerChat)).includes("Relayed") ? true : undefined), 90_000);
+		expect((await resultsIn(workerChat, "delegate")).some((r) => /^No one called Researcher to hand tasks to\. You can hand them to: .*Writer/.test(r))).toBe(true);
+		expect((await resultsIn(workerChat, "delegate")).some((r) => /^Task task_\w+: Writer is on it\./.test(r))).toBe(true);
+		const tasks = (await d.stack.admin.query("SELECT t.status, t.result, a.name FROM pim_app.tasks t JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat JOIN pim_app.agents a ON a.id = c.agent_id WHERE t.started_by = $1", [workerChat])).rows;
+		expect(tasks).toEqual([{ status: "completed", result: "Written", name: "Writer" }]);
 	}, 180_000);
 
 	it("keeps a task's chain from going round in a circle or on for ever", async () => {
 		const [a, b, c, e] = [await newAgent("Ann", "A"), await newAgent("Bo", "B"), await newAgent("Cy", "C"), await newAgent("Di", "D")];
-		await app.agents.update({ kind: "agent", ownerId: ownerId as never, agentId: "pim" }, a, { contacts: [b, c] });
-		await app.agents.update({ kind: "agent", ownerId: ownerId as never, agentId: "pim" }, b, { contacts: [a, c] });
-		await app.agents.update({ kind: "agent", ownerId: ownerId as never, agentId: "pim" }, c, { contacts: [e] });
 		const chatFor = async (agent: string, startedBy?: string) => {
 			const id = (await web.call("POST", "/api/sessions", { title: "chain", agentId: agent })).json.id as string;
 			if (startedBy) await d.stack.admin.query("INSERT INTO pim_app.tasks (task_id, owner_id, started_by, task_chat, origin_principal, title) VALUES ($1,$2,$3,$4,'{}','t')", [`t_${id.slice(0, 8)}`, ownerId, startedBy, id]);
 			return id;
 		};
-		const delegates = async (chat: string) => ((await d.stack.admin.query("SELECT pim_app.runner_agents($1, $2, 3) AS r", [ownerId, chat])).rows[0].r.delegates as { name: string }[]).map((x) => x.name);
+		const everyone = (await d.stack.admin.query("SELECT name FROM pim_app.agents WHERE deleted_at IS NULL")).rows.map((r) => r.name as string);
+		const without = (...gone: string[]) => everyone.filter((name) => !gone.includes(name)).sort();
+		const delegates = async (chat: string) => ((await d.stack.admin.query("SELECT pim_app.runner_agents($1, $2, 3) AS r", [ownerId, chat])).rows[0].r.delegates as { name: string }[]).map((x) => x.name).sort();
+		// Every agent may hand a task to any other, whatever the contacts it has; never back to one that is on the chain of tasks that led to its chat.
 		const first = await chatFor(a);
-		expect(await delegates(first)).toEqual(["Bo", "Cy"]);
+		expect(await delegates(first)).toEqual(without("Ann"));
 		// Bo, working on a task Ann handed it, may hand one to Cy but not back to Ann.
 		const second = await chatFor(b, first);
-		expect(await delegates(second)).toEqual(["Cy"]);
-		// Four agents deep, no one hands anything out.
+		expect(await delegates(second)).toEqual(without("Ann", "Bo"));
+		expect(await delegates(second)).toContain("Cy");
+		// Three agents deep, Di is still handed tasks; four deep, no one hands anything out.
 		const third = await chatFor(c, second);
-		expect(await delegates(third)).toEqual(["Di"]);
+		expect(await delegates(third)).toEqual(without("Ann", "Bo", "Cy"));
 		const fourth = await chatFor(e, third);
 		expect(await delegates(fourth)).toEqual([]);
 	}, 120_000);
 
-	it("keeps an agent's role and description, makes one agent for one role, and lets only the majordomo change another agent", async () => {
-		await say("make a coach", toolUse(fauxToolCall("create_agent", { name: "Ada", role: "Coach", description: "Coaches runners", instructions: "Coach.", emoji: "🏃", color: "teal", connectors: ["gmail"] })), toolUse(fauxToolCall("create_agent", { name: "Eve", role: "coach", description: "Another coach" })));
+	it("keeps an agent's role and description, makes one agent for one name, and lets any agent change another", async () => {
+		await say("make a coach", toolUse(fauxToolCall("create_agent", { name: "Ada", role: "Coach", description: "Coaches runners", instructions: "Coach.", emoji: "🏃", color: "teal", connectors: ["gmail"] })), toolUse(fauxToolCall("create_agent", { name: "ada", role: "Runner", description: "Another coach" })));
 		const [created, again] = (await results("create_agent")).slice(-2).map((r) => JSON.parse(r));
 		expect(created).toMatchObject({ created: true, agent: { name: "Ada", description: "Coaches runners", connectors: ["gmail"] } });
-		// The same role is the same agent: it is not made twice.
+		// The same name is the same agent: it is not made twice, whatever its case or role.
 		expect(again).toMatchObject({ exists: true, agent: { id: created.agent.id, name: "Ada" } });
-		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.agents WHERE name IN ('Ada', 'Eve')")).rows[0].n).toBe(1);
+		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.agents WHERE lower(name) = 'ada'")).rows[0].n).toBe(1);
 		// The app's own list and form carry them too, and the form's symbol is the agent's emoji.
 		const listed = (await web.call("GET", "/api/agents")).json.agents.find((a: { id: string }) => a.id === created.agent.id);
 		expect(listed).toMatchObject({ name: "Ada", role: "Coach", description: "Coaches runners", symbol: "🏃" });
 		const edited = await web.call("PUT", `/api/agents/${created.agent.id}`, { description: "Coaches runners and walkers", symbol: "🚶" });
 		expect(edited.json).toMatchObject({ role: "Coach", description: "Coaches runners and walkers", symbol: "🚶" });
-		// An agent changes itself, with no id; it may not change another; the majordomo may.
+		// An agent changes itself, with no id, and another of the person's agents by its id: every agent is a peer.
 		const worker = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Writer'")).rows[0].id as string;
 		const adaChat = (await web.call("POST", "/api/sessions", { title: "Ada", agentId: created.agent.id })).json.id as string;
-		faux.setResponses([toolUse(fauxToolCall("update_agent", { description: "Runs with people" }), fauxToolCall("update_agent", { id: worker, instructions: "Hijacked" })), fauxAssistantMessage("ok")] as never);
+		faux.setResponses([toolUse(fauxToolCall("update_agent", { description: "Runs with people" }), fauxToolCall("update_agent", { id: worker, instructions: "You are Writer, and you write carefully." })), fauxAssistantMessage("ok")] as never);
 		expect((await message(adaChat, "update")).status).toBe(202);
 		await waitFor("Ada's edits", async () => ((await resultsIn(adaChat, "update_agent")).length === 2 ? true : undefined), 90_000);
-		expect((await resultsIn(adaChat, "update_agent")).sort()).toEqual(["Ada is updated. The change applies from its next step.", "Only the person's majordomo changes their other agents."].sort());
+		expect((await resultsIn(adaChat, "update_agent")).sort()).toEqual(["Ada is updated. The change applies from its next step.", "Writer is updated. The change applies from its next step."].sort());
 		await sentIn(adaChat, 1);
-		expect((await d.stack.admin.query("SELECT instructions FROM pim_app.agents WHERE id = $1", [worker])).rows[0].instructions).toBe("You are Writer.");
+		expect((await d.stack.admin.query("SELECT instructions FROM pim_app.agents WHERE id = $1", [worker])).rows[0].instructions).toBe("You are Writer, and you write carefully.");
 		await say("rename the writer", toolUse(fauxToolCall("update_agent", { id: worker, role: "Author", description: "Writes long text" })));
 		expect((await results("update_agent")).at(-1)).toBe("Writer is updated. The change applies from its next step.");
 		expect((await d.stack.admin.query("SELECT role, description FROM pim_app.agents WHERE id = $1", [worker])).rows[0]).toEqual({ role: "Author", description: "Writes long text" });
@@ -933,7 +1010,7 @@ real("the default agent host", () => {
 		expect(read[2]).toBe("No ui block nope in this chat.");
 	}, 120_000);
 
-	it("schedules work as v1 did: a label, a delay in seconds, never a time in the past, another agent only for the majordomo", async () => {
+	it("schedules work as v1 did: a label, a delay in seconds, never a time in the past, another agent's work for any agent", async () => {
 		const writer = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Writer'")).rows[0].id as string;
 		await say(
 			"schedule things",
@@ -1025,18 +1102,19 @@ real("the default agent host", () => {
 		for (const tool of ["forget", "zoom", "move_memory"]) expect((await resultsIn(chat, tool))[0]).toBe(`There is no memory ${secret}.`);
 		expect((await d.stack.admin.query("SELECT scope, deleted_at FROM pim_app.memories WHERE id = $1", [secret])).rows[0]).toEqual({ scope: `agent-${other}`, deleted_at: null });
 
-		// The majordomo names a scope once, and shares it with an agent only once the person approves; any other agent has neither tool.
-		await turnWith(chat, [fauxToolCall("create_memory_scope", { name: "Health" })]);
-		expect((await resultsIn(chat, "create_memory_scope"))[0]).toBe("Only the person's majordomo does that.");
+		// Any agent names a scope, which it then reads, and shares it with another only once the person approves.
+		await turnWith(chat, [fauxToolCall("create_memory_scope", { name: "Garden" })]);
+		const garden = /as (scope-\w+)\./.exec((await resultsIn(chat, "create_memory_scope"))[0]!)![1]!;
+		expect((await app.agents.get({ kind: "agent", ownerId: ownerId as never, agentId: "pim" }, mine)).memoryScopes).toEqual([garden]);
 		await turnWith(chatId, [fauxToolCall("create_memory_scope", { name: "Health" })]);
 		await turnWith(chatId, [fauxToolCall("create_memory_scope", { name: "health" })]);
 		const [made, again] = (await resultsIn(chatId, "create_memory_scope")).slice(-2);
 		const key = /as (scope-\w+)\./.exec(made!)![1]!;
 		expect(again).toBe(`The scope "Health" is there already, as ${key}.`);
 		await turnWith(chatId, [fauxToolCall("share_memory_scope", { scope: key, agent: mine })], { action: "memory:share", approve: false, during: async (filed) => expect(filed.args.summary).toBe('Let "Rememberer" read the memory scope "Health"') });
-		expect((await app.agents.get({ kind: "agent", ownerId: ownerId as never, agentId: "pim" }, mine)).memoryScopes).toEqual([]);
+		expect((await app.agents.get({ kind: "agent", ownerId: ownerId as never, agentId: "pim" }, mine)).memoryScopes).toEqual([garden]);
 		await turnWith(chatId, [fauxToolCall("share_memory_scope", { scope: key, agent: mine })], { action: "memory:share", approve: true });
-		expect((await app.agents.get({ kind: "agent", ownerId: ownerId as never, agentId: "pim" }, mine)).memoryScopes).toEqual([key]);
+		expect((await app.agents.get({ kind: "agent", ownerId: ownerId as never, agentId: "pim" }, mine)).memoryScopes).toEqual([garden, key]);
 		expect((await resultsIn(chatId, "share_memory_scope")).at(-1)).toBe('Rememberer reads "Health" from its next step.');
 	}, 300_000);
 
@@ -1062,7 +1140,7 @@ real("the default agent host", () => {
 		expect(page(/not readable as text/)).toBe("HTTP 200: image/png content is not readable as text.");
 		expect((await resultsIn(chat, "http_request"))[0]).toBe(`200 text/plain\n${"y".repeat(8_000)}\n[... 1000 more characters]`);
 	}, 180_000);
-	it("makes triggers from a typed draft, keeps an agent to its own, refuses a stale edit, and asks the person before a computer source runs", async () => {
+	it("makes triggers from a typed draft, lets any agent see and make those of the others, refuses a stale edit, and asks the person before a computer source runs", async () => {
 		const [ann, bob] = [await newAgent("Anya", "Works"), await newAgent("Bobby", "Also works")];
 		const [annChat, bobChat] = [(await web.call("POST", "/api/sessions", { title: "Ann", agentId: ann })).json.id as string, (await web.call("POST", "/api/sessions", { title: "Bob", agentId: bob })).json.id as string];
 		let turns = 0;
@@ -1087,11 +1165,14 @@ real("the default agent host", () => {
 		const made = JSON.parse(madeText!);
 		expect(made.trigger).toMatchObject({ lifecycle: "draft", label: "Morning", agentId: ann, origin: { type: "chat", chatId: annChat }, destination: { type: "existing_chat", chatId: annChat }, capability: { status: "available" } });
 		const id = made.trigger.id as string;
-		// Another agent's triggers are not its to see or change, and an agent cannot make one for another.
-		const [seen, paused, deleted, listed, notMine] = await triggers(bobChat, { action: "get", id }, { action: "pause", id }, { action: "delete", id }, { action: "list" }, { action: "create", label: "Not mine", instruction: "x", source: cron, agentId: ann });
-		for (const refused of [seen, paused, deleted]) expect(refused).toContain('"code":"not_found"');
-		expect(JSON.parse(listed!)).toEqual({ triggers: [], nextCursor: null });
-		expect(notMine).toContain("Only the majordomo makes triggers for other agents");
+		// Every agent works with the triggers of the person's agents: another's is seen, listed, and made for it, and changed like its own.
+		const [seen, listed, madeFor] = await triggers(bobChat, { action: "get", id }, { action: "list" }, { action: "create", label: "For Ann", instruction: "x", source: cron, agentId: ann });
+		expect(JSON.parse(seen!).trigger).toMatchObject({ id, agentId: ann });
+		expect(JSON.parse(listed!).triggers.map((t: { id: string }) => t.id)).toContain(id);
+		const forAnn = JSON.parse(madeFor!).trigger;
+		expect(forAnn).toMatchObject({ agentId: ann, label: "For Ann", destination: { type: "new_chat" } });
+		const [deleted] = await triggers(bobChat, { action: "delete", id: forAnn.id });
+		expect(JSON.parse(deleted!)).toEqual({ deleted: true, id: forAnn.id });
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.triggers WHERE id = $1 AND lifecycle = 'draft'", [id])).rows[0].n).toBe(1);
 
 		// A change needs the revision it is for: a stale or missing one is refused with the current one, and the right one is applied.

@@ -117,7 +117,7 @@ const run = (events: AgentEvent[], from: StreamState = EMPTY_STREAM) =>
   reduceAll(from, events);
 
 describe("snapshot", () => {
-  it("hides private delivery corrections and the majordomo's introduction prompt without hiding the person's message", () => {
+  it("hides private delivery corrections and the introduction prompt older chats opened with without hiding the person's message", () => {
     const state = run([
       snapshot({
         entries: [

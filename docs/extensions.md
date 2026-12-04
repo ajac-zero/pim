@@ -18,7 +18,7 @@ An ability's action that has effects outside the conversation asks first: it is 
 
 ## Connectors
 
-What people on the deployment can connect are remote MCP servers and connectors Pim implements itself, in the directory (`GET /api/app-directory`): the popular servers ([`popular-apps.ts`](../packages/server/src/native/popular-apps.ts)), Pim's own (Spotify), and those the admin adds in Connectors → Create new connector or by asking their majordomo, named `custom/<id>`. Each is named `<provider>/<id>`, and that name is what agents and templates list, never the URL. How they connect, store credentials and watch for events is in [connectors.md](connectors.md).
+What people on the deployment can connect are remote MCP servers and connectors Pim implements itself, in the directory (`GET /api/app-directory`): the popular servers ([`popular-apps.ts`](../packages/server/src/native/popular-apps.ts)), Pim's own (Spotify), and those the admin adds in Connectors → Create new connector or by asking one of their agents, named `custom/<id>`. Each is named `<provider>/<id>`, and that name is what agents and templates list, never the URL. How they connect, store credentials and watch for events is in [connectors.md](connectors.md).
 
 Each person connects a connector once, with their own account, from Connectors in the sidebar, an agent's page in Agents, or by asking an agent, whose `connect_connector` connects only the connectors that agent lists. Every agent of theirs that lists it then works with that one connection. A chat gets the tools and instructions of the connected connectors its agent lists. Connectors connected for another agent stay out of it. With `manage_connectors` enabled (Off / Ask in Tool permissions), an agent can add or remove a connector from its own list once the person approves it.
 
@@ -45,7 +45,7 @@ A widget is data of a kind the web app knows how to draw ([`agent-widgets.ts`](.
 | `list` | `{ title, detail?, time?, link? }` | Rows. `time` is ISO 8601, shown in the person's language and time zone |
 | `progress` | `{ title, value, max, detail?, link? }` | A bar with `value/max`, and the detail under it |
 
-A `link` is `{ chat }` or `{ artifact }`: the item opens it. `{ artifact, chat }` opens the app beside that chat. (`artifact` is still the key's name in the code.) The built-in widgets are `pim.schedule/upcoming` and `pim.memory/recent`. Each shows what belongs to the chat's agent: `pim.memory/recent` shows the newest memories of the [scopes](reference.md#scopes) it reads, so the majordomo's shows all of them. A widget that throws shows as failed, with the error logged; the reply's other widgets still load.
+A `link` is `{ chat }` or `{ artifact }`: the item opens it. `{ artifact, chat }` opens the app beside that chat. (`artifact` is still the key's name in the code.) The built-in widgets are `pim.schedule/upcoming` and `pim.memory/recent`. Each shows what belongs to the chat's agent: `pim.memory/recent` shows the newest memories of the [scopes](reference.md#scopes) it reads, so an agent's shows its own, the named ones it was given and everyone's. A widget that throws shows as failed, with the error logged; the reply's other widgets still load.
 
 The model reads in its `replying` section which widgets the chat can show, each with its description. It names them in a ` ```widget ` block of its reply, one name to a line, up to four, instead of retyping what they show.
 

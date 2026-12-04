@@ -56,13 +56,13 @@ function server(initial: Partial<HostOpsStatus["credential"]>) {
       args: { op: "restart", args: { service: "egress-proxy" } },
       outcome: "rejected",
       detail:
-        "Only the admin's majordomo or Pimbot can run operations on this Pim's host.",
+        "Only an agent of the admin can run operations on this Pim's host.",
     },
     {
       id: 1,
       ts: SEEN,
       actorKind: "agent",
-      actorId: "owner-1/p_majordomo",
+      actorId: "owner-1/p_agent",
       action: "enqueue",
       opId: "9b1d2e3f-0000-4000-8000-000000000000",
       args: { op: "deploy", args: { ref: "origin/main" } },
@@ -164,10 +164,10 @@ describe("Settings → Deployment → Host operations", () => {
       "agentowner-1/p_helper",
       "restartenqueue",
       '{"service":"egress-proxy"}',
-      "rejectedOnly the admin's majordomo or Pimbot can run operations on this Pim's host.",
+      "rejectedOnly an agent of the admin can run operations on this Pim's host.",
     ]);
     expect(cells(rows[3]).slice(1)).toEqual([
-      "agentowner-1/p_majordomo",
+      "agentowner-1/p_agent",
       "deployenqueue",
       '{"ref":"origin/main"}',
       "queued",

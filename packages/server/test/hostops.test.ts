@@ -1,4 +1,4 @@
-// Host operations against a real PostgreSQL with every migration applied: who may ask (only the admin's majordomo, after a person approved exactly that operation, once), what the
+// Host operations against a real PostgreSQL with every migration applied: who may ask (only an agent of the admin, after a person approved exactly that operation, once), what the
 // daemon is handed and what it is not, the audit log (every refusal kept, secrets taken out), the daemon's credential (issued, rotated, revoked, enrolled) and the deadlines.
 import { readFileSync } from "node:fs";
 import type { Server } from "node:http";
@@ -31,7 +31,7 @@ describe("host operations", () => {
 		await stack.admin.query("INSERT INTO pim_app.approvals (id, owner_id, tool, args, state, decided_by, decided_at) VALUES ($1,$2,$3,$4,'approved',$5,now())", [id, people[who]!.ownerId, `hostops_${op}`, JSON.stringify({ op, args, summary: "x" }), by]);
 		return id;
 	};
-	const majordomo = () => ({ kind: "agent" as const, ownerId: people.ada!.ownerId, agentId: "pim", chatId: "chat-1" });
+	const adminAgent = () => ({ kind: "agent" as const, ownerId: people.ada!.ownerId, agentId: "pim", chatId: "chat-1" });
 	const hostops = () => hostServices(app).hostops;
 	const audit = async () => (await as("ada", "GET", "/api/hostops/audit?limit=200")).json.audit as { action: string; outcome: string; actorKind: string; args: any; detail: string | null }[];
 
@@ -61,15 +61,15 @@ describe("host operations", () => {
 		expect(() => checkHostOp("stats", {})).toThrow(/needs the id of the approval/);
 	});
 
-	it("refuses everyone but the majordomo, keeps every refusal, and takes nothing over the API, the admin included", async () => {
+	it("refuses everyone but an agent of the admin, keeps every refusal, and takes nothing over the API, the admin included", async () => {
 		// Nobody can ask over the API: not a person, not the admin, not anonymous.
 		expect((await as("ada", "POST", "/api/hostops/ops", { op: "stats", args: {} })).status).toBe(403);
 		expect((await as("bob", "POST", "/api/hostops/ops", { op: "exec", args: { command: "id" } })).status).toBe(403);
 		expect((await call("", "POST", "/api/hostops/ops", { op: "stats" })).status).toBe(401);
-		// An agent that is not the admin's majordomo, a member's majordomo, a delegated task.
-		const other = { ...majordomo(), agentId: "ag_other" };
+		// An id that is none of the admin's agents, an agent of a member who is not the admin, a delegated task.
+		const other = { ...adminAgent(), agentId: "ag_other" };
 		await expect(hostops().enqueue(other, "stats", {})).rejects.toMatchObject({ status: 403 });
-		await expect(hostops().enqueue({ ...majordomo(), ownerId: people.bob!.ownerId }, "stats", {})).rejects.toMatchObject({ status: 403 });
+		await expect(hostops().enqueue({ ...adminAgent(), ownerId: people.bob!.ownerId }, "stats", {})).rejects.toMatchObject({ status: 403 });
 		await expect(hostops().readFor({ kind: "token", ownerId: people.ada!.ownerId }, "x", 0)).rejects.toMatchObject({ status: 403 });
 		const rows = await audit();
 		expect(rows.filter((r) => r.action === "enqueue" && r.outcome === "rejected").map((r) => r.actorKind).sort()).toEqual(["agent", "agent", "anonymous", "session", "session"]);
@@ -82,23 +82,23 @@ describe("host operations", () => {
 
 	it("queues an operation only under an approval a person gave for exactly it, and only once", async () => {
 		// No approval, someone else's, an agent's or token's decision, and one for other arguments are not approvals.
-		await expect(hostops().enqueue(majordomo(), "exec", { command: "df -h /", approval: "ap_missing" })).rejects.toMatchObject({ code: "approval_required" });
+		await expect(hostops().enqueue(adminAgent(), "exec", { command: "df -h /", approval: "ap_missing" })).rejects.toMatchObject({ code: "approval_required" });
 		const other = await approved("bob", "exec", { command: "df -h /" });
-		await expect(hostops().enqueue(majordomo(), "exec", { command: "df -h /", approval: other })).rejects.toMatchObject({ code: "approval_required" });
+		await expect(hostops().enqueue(adminAgent(), "exec", { command: "df -h /", approval: other })).rejects.toMatchObject({ code: "approval_required" });
 		const byAgent = await approved("ada", "exec", { command: "df -h /", timeoutSeconds: 60, maxOutputBytes: 65536 }, "agent:pim");
-		await expect(hostops().enqueue(majordomo(), "exec", { command: "df -h /", approval: byAgent })).rejects.toMatchObject({ code: "approval_required" });
+		await expect(hostops().enqueue(adminAgent(), "exec", { command: "df -h /", approval: byAgent })).rejects.toMatchObject({ code: "approval_required" });
 		const forOther = await approved("ada", "exec", { command: "ls", timeoutSeconds: 60, maxOutputBytes: 65536 });
-		await expect(hostops().enqueue(majordomo(), "exec", { command: "rm -rf /", approval: forOther })).rejects.toMatchObject({ code: "approval_required" });
+		await expect(hostops().enqueue(adminAgent(), "exec", { command: "rm -rf /", approval: forOther })).rejects.toMatchObject({ code: "approval_required" });
 		const wrongOp = await approved("ada", "stats", {});
-		await expect(hostops().enqueue(majordomo(), "restart", { service: "gate", approval: wrongOp })).rejects.toMatchObject({ code: "approval_required" });
+		await expect(hostops().enqueue(adminAgent(), "restart", { service: "gate", approval: wrongOp })).rejects.toMatchObject({ code: "approval_required" });
 		expect((await stack.admin.query("SELECT count(*)::int AS n FROM pim_app.hostops_ops")).rows[0]!.n).toBe(0);
 
 		const ok = await approved("ada", "exec", { command: "df -h /", timeoutSeconds: 60, maxOutputBytes: 65536 });
-		const queued = await hostops().enqueue(majordomo(), "exec", { command: "df -h /", approval: ok }, "call-1");
+		const queued = await hostops().enqueue(adminAgent(), "exec", { command: "df -h /", approval: ok }, "call-1");
 		expect(queued).toMatchObject({ op: "exec", state: "queued", args: { command: "df -h /", approval: ok, approver: expect.stringContaining(`approval ${ok}`) } });
 		// The same call asks again after a replay: the same operation. Another call under the same approval is refused.
-		expect((await hostops().enqueue(majordomo(), "exec", { command: "df -h /", approval: ok }, "call-1")).id).toBe(queued.id);
-		await expect(hostops().enqueue(majordomo(), "exec", { command: "df -h /", approval: ok }, "call-2")).rejects.toMatchObject({ status: 409 });
+		expect((await hostops().enqueue(adminAgent(), "exec", { command: "df -h /", approval: ok }, "call-1")).id).toBe(queued.id);
+		await expect(hostops().enqueue(adminAgent(), "exec", { command: "df -h /", approval: ok }, "call-2")).rejects.toMatchObject({ status: 409 });
 		expect((await stack.admin.query("SELECT count(*)::int AS n FROM pim_app.hostops_ops")).rows[0]!.n).toBe(1);
 	});
 
@@ -140,14 +140,14 @@ describe("host operations", () => {
 
 	it("runs one deploy or rollback at a time, and expires what the host never took", async () => {
 		const a = await approved("ada", "deploy", { ref: "origin/main" });
-		const first = await hostops().enqueue(majordomo(), "deploy", { ref: "origin/main", approval: a });
+		const first = await hostops().enqueue(adminAgent(), "deploy", { ref: "origin/main", approval: a });
 		const b = await approved("ada", "rollback", { commit: "abcdef1" });
-		await expect(hostops().enqueue(majordomo(), "rollback", { commit: "abcdef1", approval: b })).rejects.toMatchObject({ status: 409 });
+		await expect(hostops().enqueue(adminAgent(), "rollback", { commit: "abcdef1", approval: b })).rejects.toMatchObject({ status: 409 });
 		expect((await audit()).some((r) => r.outcome === "conflict")).toBe(true);
 		// Ten minutes in the queue and it expires; the next deploy may be asked for.
 		await stack.admin.query("UPDATE pim_app.hostops_ops SET created_at = now() - interval '11 minutes' WHERE id = $1", [first.id]);
 		expect(await hostops().get(first.id)).toMatchObject({ state: "expired" });
-		expect(await hostops().enqueue(majordomo(), "rollback", { commit: "abcdef1", approval: b })).toMatchObject({ state: "queued" });
+		expect(await hostops().enqueue(adminAgent(), "rollback", { commit: "abcdef1", approval: b })).toMatchObject({ state: "queued" });
 		// A running operation the daemon never reports fails at its deadline.
 		const cred = (await as("ada", "POST", "/api/hostops/credential")).json.token as string;
 		const taken = (await call(cred, "POST", "/api/hostops/agent/poll", { waitMs: 0 })).json.op;
@@ -156,13 +156,13 @@ describe("host operations", () => {
 		expect((await audit()).filter((r) => ["expire", "timeout"].includes(r.action)).length).toBe(2);
 	});
 
-	it("updates only when the majordomo has an approval for it or the admin presses the button, one update at a time, and hands the daemon the tag alone", async () => {
+	it("updates only when an agent of the admin has an approval for it or the admin presses the button, one update at a time, and hands the daemon the tag alone", async () => {
 		expect(() => checkHostOp("update", { tag: "--force", approval: "ap_1" })).toThrow(/tag must be/);
 		expect(checkHostOp("update", { approval: "ap_1" })).toEqual({ op: "update", args: { approval: "ap_1" } });
-		// The majordomo's call is like any other: no approval, no operation.
-		await expect(hostops().enqueue(majordomo(), "update", { approval: "ap_missing" })).rejects.toMatchObject({ code: "approval_required" });
+		// An agent's call is like any other: no approval, no operation.
+		await expect(hostops().enqueue(adminAgent(), "update", { approval: "ap_missing" })).rejects.toMatchObject({ code: "approval_required" });
 		const wrongOp = await approved("ada", "deploy", { ref: "origin/main" });
-		await expect(hostops().enqueue(majordomo(), "update", { approval: wrongOp })).rejects.toMatchObject({ code: "approval_required" });
+		await expect(hostops().enqueue(adminAgent(), "update", { approval: wrongOp })).rejects.toMatchObject({ code: "approval_required" });
 		// The button is the admin's alone, and not a member's or anonymous.
 		expect((await as("bob", "POST", "/api/hostops/update", {})).status).toBe(403);
 		expect((await call("", "POST", "/api/hostops/update", {})).status).toBe(401);
@@ -179,7 +179,7 @@ describe("host operations", () => {
 		// Another update, a deploy or a rollback waits for it.
 		expect((await as("ada", "POST", "/api/hostops/update", {})).status).toBe(409);
 		const a = await approved("ada", "deploy", { ref: "origin/main" });
-		await expect(hostops().enqueue(majordomo(), "deploy", { ref: "origin/main", approval: a })).rejects.toMatchObject({ status: 409 });
+		await expect(hostops().enqueue(adminAgent(), "deploy", { ref: "origin/main", approval: a })).rejects.toMatchObject({ status: 409 });
 		const polled = (await call(cred, "POST", "/api/hostops/agent/poll", { waitMs: 0 })).json.op;
 		expect(polled).toMatchObject({ id: pressed.json.id, name: "update", args: { tag: "edge" }, deadlineMs: 900_000 });
 		expect(Object.keys(polled.args)).toEqual(["tag"]);

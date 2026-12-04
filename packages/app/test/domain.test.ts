@@ -314,7 +314,7 @@ describe("durable tool operations and approvals", () => {
 		await expect(f.app.operations.cancel(owner(), b.operationId, "requested")).rejects.toMatchObject({ code: "bad_operation_state" });
 	});
 
-	it("keeps the note a person gives with their decision, and defaults to the majordomo's review of requests", async () => {
+	it("keeps the note a person gives with their decision", async () => {
 		const agent: Principal = { kind: "agent", ownerId: OwnerId.parse(owner()), agentId: "dev" };
 		await f.app.identity.authz.grantCoding(f.admin.principal, { ownerId: owner(), permissions: ["coding:push"], repositories: ["github.com/acme/*"] });
 		const filed = await f.app.approvals.gate(agent, { action: "coding:push", resource: { repository: "github.com/acme/app" }, args: { summary: "Push" } });

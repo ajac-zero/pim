@@ -12,9 +12,6 @@ import { triggersAvailable } from "~/lib/triggers";
 export const sessionsQuery = () =>
   queryOptions({ queryKey: ["sessions"], queryFn: pim.sessions });
 
-export const majordomoQuery = () =>
-  queryOptions({ queryKey: ["agents", "majordomo"], queryFn: pim.majordomo });
-
 export const chatLinkQuery = (session: string) =>
   queryOptions({
     queryKey: ["chat-link", session],

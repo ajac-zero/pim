@@ -8,6 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PreferencesSection } from "~/components/account-settings";
 import { I18nProvider } from "~/components/i18n";
 import { ProvidersSection } from "~/components/model-providers";
 import {
@@ -15,6 +16,7 @@ import {
   WorkspaceFallbacks,
 } from "~/components/settings-dialog";
 import { ThemeProvider } from "~/components/theme";
+import { settingsQuery } from "~/lib/queries";
 
 beforeEach(() => {
   const kept = new Map<string, string>();
@@ -185,5 +187,34 @@ describe("Refreshing a provider's models", () => {
     expect((await screen.findByRole("alert")).textContent).toContain(
       "it answered 400",
     );
+  });
+});
+
+describe("Approval settings", () => {
+  it("offers waiting for you or approving by itself, and nothing else", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(settingsQuery().queryKey, {
+      timeZone: "UTC",
+      approvalPolicy: "explicit",
+      deviceAlerts: "important",
+      defaultAgentId: "p_ada",
+      yourName: null,
+      approvalTimeoutSeconds: null,
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <I18nProvider>
+          <PreferencesSection />
+        </I18nProvider>
+      </QueryClientProvider>,
+    );
+    const policies = await screen.findByRole("list", { name: "Approvals" });
+    expect(
+      [...policies.querySelectorAll("li")].map(
+        (item) => item.querySelector("span span")?.textContent,
+      ),
+    ).toEqual(["Wait for me", "Approve it if I don't answer"]);
   });
 });

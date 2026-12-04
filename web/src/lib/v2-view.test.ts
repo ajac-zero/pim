@@ -279,7 +279,7 @@ describe("a v2 chat drawn by the same reducer as v1's", () => {
       busy: true,
       unread: false,
       updatedAt: 5,
-      summary: { agent: { id: "m", name: "Majordomo" }, done: false },
+      summary: { agent: { id: "m", name: "Ada" }, done: false },
     });
     expect(a).toMatchObject({
       id: "a",
@@ -289,7 +289,7 @@ describe("a v2 chat drawn by the same reducer as v1's", () => {
       updatedAt: 5,
       createdAt: 5,
       responseAt: null,
-      agent: { id: "m", name: "Majordomo" },
+      agent: { id: "m", name: "Ada" },
     });
     const b = sessionOf({
       chatId: "b",
@@ -361,7 +361,7 @@ describe("a v2 chat drawn by the same reducer as v1's", () => {
   it("reads who started a chat made for a task from its summary", () => {
     const startedBy = {
       session: "a",
-      agent: { id: "m", name: "Majordomo" },
+      agent: { id: "m", name: "Ada" },
       task: "t1",
       state: "working",
     };
@@ -388,7 +388,7 @@ describe("a v2 chat drawn by the same reducer as v1's", () => {
       unread: false,
       updatedAt: 5,
       summary: {
-        agent: { id: "m", name: "Majordomo" },
+        agent: { id: "m", name: "Ada" },
         model: {
           model: { provider: "gateway", id: "u1", name: "u1", images: false },
           override: true,

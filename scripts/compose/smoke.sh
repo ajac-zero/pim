@@ -37,7 +37,7 @@ sleep 1
 CLAIM="$("$C" logs gate 2>&1 | grep -o '#claim=[A-Za-z0-9_-]*' | tail -1 | cut -d= -f2)"
 [ -n "$CLAIM" ] || { echo "no claim link in the gate's log"; exit 1; }
 api -X POST "$URL/auth/register" -d "{\"username\":\"smoke$RANDOM\",\"bootstrap\":\"$CLAIM\",\"session\":true}" | grep -q '"account"' && echo "admin registered"
-api "$URL/api/majordomo" | grep -q '"majordomo":true' && echo "majordomo ready"
+api "$URL/api/agents" | grep -q '"default":true' && echo "default agent ready"
 step "chat answered by a Runner"
 CHAT="$(api -X POST "$URL/api/sessions" -d '{"title":"smoke"}' | sed -E 's/.*"id":"([^"]+)".*/\1/')"
 send() { api -X POST "$URL/api/sessions/$CHAT/messages" -d "{\"commandId\":\"cmd_$RANDOM$RANDOM\",\"text\":$1}" >/dev/null; }

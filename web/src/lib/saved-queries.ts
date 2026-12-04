@@ -21,7 +21,6 @@ const SAVED = new Set(
   [
     ["auth", "session"],
     ["agents"],
-    ["agents", "majordomo"],
     ["sessions"],
     ["extensions"],
     ["notifications"],

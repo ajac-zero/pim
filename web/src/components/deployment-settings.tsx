@@ -67,7 +67,6 @@ export function DeploymentSection() {
     closed: t("deploymentRegistrationClosed"),
   };
   const approvals: Record<DeploymentSettings["approvalPolicy"], string> = {
-    majordomo: t("deploymentApprovalMajordomo"),
     explicit: t("deploymentApprovalExplicit"),
     auto: t("deploymentApprovalAuto"),
   };

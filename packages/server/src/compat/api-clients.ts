@@ -102,9 +102,9 @@ export function apiClientRoutes(): Route[] {
 		route("GET", "/api", async ({ app, principal }) => {
 			const p = await principal();
 			await app.identity.authz.enforce(p, "api:read");
-			const settings = await app.db.owner(p.ownerId, async (tx) => Object.fromEntries((await tx.query("SELECT key, value FROM pim_app.owner_settings WHERE key IN ('settings.timeZone', 'majordomo_chat', 'model')")).rows.map((r) => [r.key, r.value])));
+			const settings = await app.db.owner(p.ownerId, async (tx) => Object.fromEntries((await tx.query("SELECT key, value FROM pim_app.owner_settings WHERE key IN ('settings.timeZone', 'model')")).rows.map((r) => [r.key, r.value])));
 			const model = (settings.model as { id?: string } | undefined)?.id ?? process.env.PIM_DEFAULT_MODEL?.split("/").slice(1).join("/") ?? null;
-			return ok({ model, timeZone: settings["settings.timeZone"] ?? process.env.PIM_TIME_ZONE ?? "UTC", rootSession: settings.majordomo_chat ?? null, tools: (await listTools()).map((t) => ({ ...t, requiresApproval: NEEDS_APPROVAL.has(t.name) })) });
+			return ok({ model, timeZone: settings["settings.timeZone"] ?? process.env.PIM_TIME_ZONE ?? "UTC", tools: (await listTools()).map((t) => ({ ...t, requiresApproval: NEEDS_APPROVAL.has(t.name) })) });
 		}),
 		route("POST", "/api/sessions/:id/messages", async ({ app, principal, json, params }): Promise<Reply> => {
 			// A message with pictures is bigger than the usual 1 MB of JSON; each picture is fitted to what a model takes before it is kept.

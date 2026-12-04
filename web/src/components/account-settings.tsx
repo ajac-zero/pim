@@ -28,7 +28,7 @@ import {
   EXPORT_URL,
   pim,
 } from "~/lib/pim-api";
-import { accountQuery, majordomoQuery, settingsQuery } from "~/lib/queries";
+import { accountQuery, settingsQuery } from "~/lib/queries";
 import { cn } from "~/lib/utils";
 
 export function Section({
@@ -199,15 +199,11 @@ function RecoveryCodesRow({ account }: { account: Account }) {
   );
 }
 
-/** The person's own settings: time zone, language, and who answers approvals. */
+/** The person's own settings: time zone, language, and how approvals are decided. */
 export function PreferencesSection() {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const { data: settings } = useQuery(settingsQuery());
-  const { data: majordomo } = useQuery({
-    ...majordomoQuery(),
-    select: (state) => state.agent,
-  });
   const update = useMutation({
     mutationFn: pim.updateSettings,
     onSuccess: (next) => {
@@ -219,11 +215,6 @@ export function PreferencesSection() {
   if (!settings) return null;
   const zones = timeZones(settings.timeZone);
   const policies: { value: ApprovalPolicy; title: string; body: string }[] = [
-    {
-      value: "majordomo",
-      title: t("approvalMajordomo"),
-      body: t("approvalMajordomoBody", { name: majordomo?.name ?? "" }),
-    },
     {
       value: "explicit",
       title: t("approvalExplicit"),

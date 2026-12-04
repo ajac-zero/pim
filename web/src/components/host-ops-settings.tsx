@@ -45,10 +45,10 @@ function asked(row: HostOpsAuditRow): { op: string | null; args: string } {
 
 /**
  * Host operations, the admin's view: the host daemon (hostopsd) that runs
- * what the admin's majordomo asks for, its credential, which is issued,
+ * what an admin's agent asks for, its credential, which is issued,
  * rotated and revoked here and shown only once, and the audit log of every
- * request and what came of it, newest first. Read-only otherwise: only the
- * majordomo asks for operations.
+ * request and what came of it, newest first. Read-only otherwise: only an
+ * admin's agent asks for operations.
  */
 export function HostOpsSection() {
   const { t, formatDate, formatNumber } = useI18n();

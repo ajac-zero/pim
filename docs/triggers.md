@@ -334,9 +334,9 @@ It keeps one record per operation (`pim_trigger_host_operations`, `HOST_TABLES`)
 
 **What the run reads**: `[Trigger "<label>" <id>] <instruction>`, then when it was due (the cron's time zone, if it has one) and how many earlier firings were missed. Nothing else: a time source observes nothing. A connector's event reads as watches' events always did: `[Connector event] <connector> sent "<event>" (event <eventId> at <time>) for trigger "<label>" <id>.`, then `Your instruction for this trigger: <instruction>`, then what the event carried, marked as data written by the connector or its users and not instructions, clipped at 8,000 characters. Pim's events route keeps that data from the event's admission until pi has the run's submission, a day at most ("What the event carried", below); with none kept, the run is told it isn't.
 
-**Stopping.** Pausing or deleting a trigger stops its next handoff, never a run already going: a run waiting for an approval keeps waiting for the person, and its approval is theirs to decide. Suspending the space aborts its runs, as it does every run, and defers handoffs until it is restored (or their `deliverBy`). A deleted chat or agent ends each later firing as `not_submitted` with `configuration_error`; nothing goes to the majordomo or another chat instead. Deleting a chat aborts its runs, as it always has.
+**Stopping.** Pausing or deleting a trigger stops its next handoff, never a run already going: a run waiting for an approval keeps waiting for the person, and its approval is theirs to decide. Suspending the space aborts its runs, as it does every run, and defers handoffs until it is restored (or their `deliverBy`). A deleted chat or agent ends each later firing as `not_submitted` with `configuration_error`; nothing goes to the default agent or another chat instead. Deleting a chat aborts its runs, as it always has.
 
-**Cross-agent triggers**: a trigger is handed on only to its owning agent. Only the majordomo makes a trigger for another agent, as with schedules, and only one that starts new chats (see "The API").
+**Cross-agent triggers**: a trigger is handed on only to its owning agent. Any agent makes a trigger for another agent, as with schedules, and only one that starts new chats (see "The API").
 
 ## Connector events: the ingress adapter
 
@@ -461,8 +461,8 @@ A pause, an edit of the source or condition, or a deletion all start a new gener
 
 | Caller | Sees and changes | Makes triggers for |
 | --- | --- | --- |
-| The person (HTTP, signed in or with an API token) | Every trigger of their space | Any of their agents (`agentId`, the majordomo by default), delivering to a new chat or an existing chat of that agent |
-| The majordomo (tools) | Every trigger | Itself, in the chat it asks from or new chats; another agent, only in new chats (as `agentId`) |
+| The person (HTTP, signed in or with an API token) | Every trigger of their space | Any of their agents (`agentId`, the default agent when left out), delivering to a new chat or an existing chat of that agent |
+| An agent (tools) | Every trigger of the person's agents | Itself, in the chat it asks from or new chats; another agent, only in new chats (as `agentId`) |
 | Any other agent (tools) | Only triggers it owns | Itself, in the chat it asks from or new chats |
 | A guest | Nothing: `/triggers` and `/trigger-runs` aren't in their routes (`GUEST_ROUTES`, `403`), and their space has neither routes nor tools | — |
 | No caller | Nothing: the Worker answers `401` before the space is asked | — |
@@ -564,7 +564,7 @@ Every refusal is `{ "error": <message>, "code": <code>, ... }`. Messages name fi
 | --- | --- | --- | --- |
 | 400 | `invalid_request` | A field the spec or the API refuses, an unknown field, a body that isn't JSON, a bad `limit`, `If-Match` or `Idempotency-Key` (413 for a body over 64 KiB) | `field` |
 | 400 | `invalid_cursor` | A cursor this listing didn't give | `field` |
-| 403 | `forbidden` | An agent making a trigger for another agent (not the majordomo), or delivering to a chat other than its own | |
+| 403 | `forbidden` | An agent delivering a trigger to a chat other than its own | |
 | 404 | `not_found` | No such trigger or run, or one the caller may not see | |
 | 409 | `revision_conflict` | The trigger isn't at the named revision | `currentRevision` |
 | 409 | `invalid_transition` | Pausing what isn't enabled, resuming what can't be, editing an ended trigger | `lifecycle` |

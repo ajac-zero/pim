@@ -36,7 +36,7 @@ export function envFor(d: Deployment, role: "gate" | "live" | "runner" | "forge"
 		PIM_DRAIN_WINDOW_SECONDS: "1",
 		// One test person polls the Gate far faster than a person does; the API rate limit has its own test (limits-providers.test.ts).
 		PIM_RATE_API: "1000000",
-		// A deployment's default is that the person's majordomo answers approvals; these tests answer them by hand, and the ones about the majordomo's review choose that policy themselves.
+		// A deployment's default is that a person answers approvals; these tests answer them by hand, and the ones about the auto policy choose that policy themselves.
 		PIM_APPROVAL_POLICY: "explicit",
 		// The memory nap and the memory tree's summaries ask the model in the background, which would take the scripted answers meant for a test's turns; memory-nap.test.ts turns them on.
 		PIM_MEMORY_NAP: "off",

@@ -173,7 +173,7 @@ export class Conversations {
 			// A chat that has been idle for two weeks is listed as Done, as it was archived in v1, unless it is at work or has a reply not yet read; its next activity lists it again.
 			const { rows } = await tx.query(
 				`SELECT * FROM (SELECT l.*, row_number() OVER (PARTITION BY (l.project_id IS NULL) ORDER BY l.updated_at DESC) AS recent_rank FROM (
-				   SELECT c.public_chat_id, c.project_id, c.title, c.kind, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.continued_from, c.agent_id,
+				   SELECT c.public_chat_id, c.project_id, c.title, c.kind, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.continued_from, c.agent_id, c.ephemeral_agent->>'name' AS temporary_agent,
 				          t.task_id, t.status AS task_status, t.started_by,
 				          (SELECT count(*)::int FROM pim_app.command_inbox i JOIN pim_app.accepted_commands a ON a.command_id = i.command_id AND a.owner_id = i.owner_id WHERE a.public_chat_id = c.public_chat_id) AS queued
 				   FROM pim_app.conversations c LEFT JOIN pim_app.tasks t ON t.task_chat = c.public_chat_id
@@ -187,7 +187,7 @@ export class Conversations {
 				return {
 					id: r.public_chat_id as string, projectId: r.project_id as string | null, title: r.title as string | null, kind: r.kind as string, createdAt: r.created_at as Date, updatedAt: r.updated_at as Date, responseAt: r.response_at as Date | null,
 					unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), done, archived: done, busy: r.queued > 0,
-					agent: r.agent_id as string | null, continuedFrom: r.continued_from as string | null,
+					agent: r.agent_id as string | null, temporaryAgent: r.temporary_agent as string | null, continuedFrom: r.continued_from as string | null,
 					startedBy: r.task_id ? { session: r.started_by as string, task: r.task_id as string, state: r.task_status as string } : null,
 				};
 			});
@@ -225,7 +225,8 @@ export class Conversations {
 	/**
 	 * Marks a chat Done, by the person or by the agent it runs in (`mark_done`, `pim done`): it leaves the list until its next activity, and what it would mark for the person is cleared: an unread reply
 	 * is read, and the notifier leaves a Done chat alone, announcing nothing for it and reading what it announced on the bell before. Its text stays as it is, and a person finds it by search and under Done.
-	 * The chat is stored Done in `archived_at`, which the previous release reads as archived, so a rollback keeps what is Done as it was.
+	 * The chat is stored Done in `archived_at`, which the previous release reads as archived, so a rollback keeps what is Done as it was. The temporary agents it started leave with it: the ones
+	 * still at work are canceled, and all their chats are deleted (`retireTemporaryChats`).
 	 */
 	async markDone(p: Principal, chatId: string): Promise<void> {
 		await this.authz.enforce(p, "api:write");
@@ -237,6 +238,7 @@ export class Conversations {
 				 WHERE public_chat_id = $1`,
 				[chatId],
 			);
+			await retireTemporaryChats(tx, p.ownerId, chatId, "Its chat was marked Done.");
 		});
 	}
 
@@ -263,7 +265,7 @@ export class Conversations {
 		return this.db.owner(p.ownerId, async (tx) => {
 			const from = await requireChat(tx, chatId);
 			if (from.continued_to) return from.continued_to as string;
-			const id = await createChat(tx, p.ownerId, { agentId: from.agent_id, title: from.title, summary, summaryOf: chatId, continuedFrom: chatId });
+			const id = await createChat(tx, p.ownerId, { agentId: from.agent_id, ...(from.ephemeral_agent ? { ephemeralAgent: from.ephemeral_agent, kind: "task" } : {}), title: from.title, summary, summaryOf: chatId, continuedFrom: chatId });
 			await tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1", [id, from.project_id]);
 			await tx.query("UPDATE pim_app.conversations SET continued_to = $2, archived_at = coalesce(archived_at, now()) WHERE public_chat_id = $1", [chatId, id]);
 			// The Runner carries the summary into the new chat's first turn.
@@ -310,6 +312,7 @@ export class Conversations {
 				if (t.status === "working" || t.status === "auth-required") await tx.query("UPDATE pim_app.tasks SET status = 'canceled', result = 'Its chat was deleted.', updated_at = now() WHERE task_id = $1", [t.task_id]);
 				if (t.task_chat && (t.status === "working" || t.status === "auth-required")) await stopChat(tx, p.ownerId, t.task_chat, `abort:task:${t.task_id}`, "Its chat was deleted.");
 			}
+			await retireTemporaryChats(tx, p.ownerId, chatId, "Its chat was deleted.");
 			await denyWaiting(tx, p.ownerId, chatId, "Its chat was deleted.");
 			await enqueue(tx, p.ownerId, `abort:delete:${chatId}`, "abort", chatId, {});
 			await tx.query("DELETE FROM pim_app.schedules WHERE chat_id = $1", [chatId]);
@@ -341,7 +344,7 @@ export class Conversations {
 	/** The tasks one `delegate` call handed out, with who did each: what a call that waits returns once they are all done. */
 	async batch(ownerId: string, batch: string): Promise<{ id: string; status: string; result: string | null; by: string }[]> {
 		return this.db.owner(ownerId, async (tx) => (await tx.query(
-			"SELECT t.task_id, t.status, t.result, coalesce(a.name, 'An agent') AS by FROM pim_app.tasks t LEFT JOIN pim_app.agents a ON a.owner_id = t.owner_id AND a.id = t.agent_id WHERE t.batch = $1 ORDER BY t.position",
+			"SELECT t.task_id, t.status, t.result, coalesce(a.name, c.ephemeral_agent->>'name', 'An agent') AS by FROM pim_app.tasks t LEFT JOIN pim_app.agents a ON a.owner_id = t.owner_id AND a.id = t.agent_id LEFT JOIN pim_app.conversations c ON c.owner_id = t.owner_id AND c.public_chat_id = t.task_chat WHERE t.batch = $1 ORDER BY t.position",
 			[batch],
 		)).rows.map((r) => ({ id: r.task_id as string, status: r.status as string, result: r.result as string | null, by: r.by as string })));
 	}
@@ -359,13 +362,23 @@ export class Conversations {
 		});
 	}
 
-	/** mark_task_chats_done: marks the chats of finished tasks Done so they leave the list; returns how many. */
+	/**
+	 * mark_task_chats_done: the chats of finished tasks leave the list; returns how many. A permanent agent's chat is marked Done, as a person marks one; a temporary agent's chat is deleted, since
+	 * the temporary agent is not kept (its task can no longer be continued).
+	 */
 	async markTaskChatsDone(p: Principal): Promise<number> {
 		await this.authz.enforce(p, "api:write");
-		return this.db.owner(p.ownerId, async (tx) => (await tx.query(
-			`UPDATE pim_app.conversations c SET archived_at = now() FROM pim_app.tasks t
-			 WHERE t.task_chat = c.public_chat_id AND t.status IN ('completed', 'failed', 'canceled') AND c.archived_at IS NULL`,
-		)).rowCount ?? 0);
+		return this.db.owner(p.ownerId, async (tx) => {
+			const temporary = await tx.query(
+				`UPDATE pim_app.conversations c SET deleted_at = now(), archived_at = coalesce(c.archived_at, now()) FROM pim_app.tasks t
+				 WHERE t.task_chat = c.public_chat_id AND t.status IN ('completed', 'failed', 'canceled') AND c.ephemeral_agent IS NOT NULL AND c.deleted_at IS NULL`,
+			);
+			const permanent = await tx.query(
+				`UPDATE pim_app.conversations c SET archived_at = now() FROM pim_app.tasks t
+				 WHERE t.task_chat = c.public_chat_id AND t.status IN ('completed', 'failed', 'canceled') AND c.ephemeral_agent IS NULL AND c.archived_at IS NULL`,
+			);
+			return (temporary.rowCount ?? 0) + (permanent.rowCount ?? 0);
+		});
 	}
 
 	/** The principal a delegated task runs as. The Authorizer decides on its origin, the principal that asked, so delegation never adds privilege. */
@@ -389,7 +402,7 @@ export async function requireChat(tx: Tx, chatId: string) {
 	return rows[0];
 }
 
-type NewChat = { agentId?: string | null; title?: string | null; kind?: string; summary?: string; summaryOf?: string; continuedFrom?: string; id?: string };
+type NewChat = { agentId?: string | null; ephemeralAgent?: TemporaryAgent; title?: string | null; kind?: string; summary?: string; summaryOf?: string; continuedFrom?: string; id?: string };
 
 /** The next id of the tenant's sequence, which lives on its home partition so ids never collide across the families they are split into. */
 async function nextConversationId(tx: Tx, ownerId: string): Promise<number> {
@@ -406,9 +419,9 @@ export async function createChat(tx: Tx, ownerId: string, input: NewChat, partit
 		await tx.query("INSERT INTO pim_app.partitions (partition_id, owner_id) VALUES ($1, $2)", [partition, ownerId]);
 	}
 	await tx.query(
-		`INSERT INTO pim_app.conversations (public_chat_id, owner_id, partition_id, conversation_id, agent_id, title, kind, summary, summary_of, continued_from)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		[id, ownerId, partition, await nextConversationId(tx, ownerId), input.agentId ?? null, input.title ?? null, input.kind ?? "normal", input.summary ?? null, input.summaryOf ?? null, input.continuedFrom ?? null],
+		`INSERT INTO pim_app.conversations (public_chat_id, owner_id, partition_id, conversation_id, agent_id, title, kind, summary, summary_of, continued_from, ephemeral_agent)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		[id, ownerId, partition, await nextConversationId(tx, ownerId), input.agentId ?? null, input.title ?? null, input.kind ?? "normal", input.summary ?? null, input.summaryOf ?? null, input.continuedFrom ?? null, input.ephemeralAgent ? JSON.stringify(input.ephemeralAgent) : null],
 	);
 	return id;
 }
@@ -416,6 +429,7 @@ export async function createChat(tx: Tx, ownerId: string, input: NewChat, partit
 /** A fork stays in its parent's family: pi's fork needs the parent's entries in the same storage. */
 async function fork(tx: Tx, ownerId: string, parentId: string, id: string, title?: string): Promise<string> {
 	const parent = await requireChat(tx, parentId);
+	if (parent.ephemeral_agent) throw new BadRequestError("A temporary agent's chat can't be forked: the temporary agent is not kept.");
 	const chat = await createChat(tx, ownerId, { id, agentId: parent.agent_id, title: title ?? parent.title, kind: "normal" }, parent.partition_id);
 	await tx.query("UPDATE pim_app.conversations SET forked_from = $2 WHERE public_chat_id = $1", [chat, parentId]);
 	return chat;
@@ -438,6 +452,9 @@ async function resume(tx: Tx, chatId: string): Promise<void> {
 	await tx.query("UPDATE pim_app.conversations SET continued_to = NULL, archived_at = NULL WHERE public_chat_id = $1", [chatId]);
 }
 
+/** What a temporary agent is: made by a permanent agent for one task and kept on the task's chat (`conversations.ephemeral_agent`), not among the person's agents; it has no memory. */
+export type TemporaryAgent = { name: string; instructions: string; model?: { provider: string; id: string }; apps?: string[]; /** The agent that started it, whose tool permissions it works under. */ parent?: string };
+
 /** The most tasks one `delegate` call hands out, and how deep a chain of tasks goes (v1's limits). */
 export const MAX_TASKS = 8;
 export const MAX_TASK_DEPTH = 3;
@@ -449,39 +466,61 @@ const clipTitle = (text: string) => (text.replace(/\s+/g, " ").trim().slice(0, 6
  * that asked. A task is one `{ agentId, text }`, or the payload is one itself (`title`, `text`, `agentId`). A replay of the call is a replay of the command, which gives none twice.
  */
 async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-	type Handed = { agentId?: string; text?: string; title?: string; continues?: string };
+	type Handed = { agentId?: string; temporary?: TemporaryAgent; text?: string; title?: string; continues?: string };
 	const handed: Handed[] = Array.isArray(payload.tasks) ? (payload.tasks as Handed[]) : [{ agentId: payload.agentId as string | undefined, text: String(payload.text ?? payload.prompt ?? payload.title ?? ""), title: payload.title as string | undefined }];
 	if (handed.length === 0 || handed.length > MAX_TASKS) throw new BadRequestError(`A call hands out 1 to ${MAX_TASKS} tasks`);
 	const from = typeof payload.fromName === "string" && payload.fromName ? payload.fromName : null;
 	const seed = (i: number) => (i === 0 ? commandId : `${commandId}\n${i}`);
 	const parent = (await tx.query("SELECT task_id FROM pim_app.tasks WHERE task_chat = $1 AND status IN ('working', 'auth-required') ORDER BY created_at DESC LIMIT 1", [fromChat])).rows[0]?.task_id ?? null;
-	const tasks: { taskId: string; chatId: string; agentId: string | null }[] = [];
+	const tasks: { taskId: string; chatId: string; agentId: string | null; temporary: boolean }[] = [];
 	for (const [i, one] of handed.entries()) {
 		const text = String(one.text ?? one.title ?? "");
 		const taskId = `task_${createHash("sha256").update(`${p.ownerId}\n${seed(i)}`).digest("hex").slice(0, 16)}`;
 		let chat: string;
 		let agentId = one.agentId ?? null;
+		let temporary = one.temporary !== undefined;
 		if (one.continues) {
-			// A follow-up goes on in the chat where the earlier task worked, which is brought back if it was Done.
-			const earlier = (await tx.query("SELECT task_chat, agent_id FROM pim_app.tasks WHERE task_id = $1 AND started_by = $2 AND task_chat IS NOT NULL", [one.continues, fromChat])).rows[0];
-			if (!earlier) throw new NotFoundError(`No task ${one.continues} you handed out`);
+			// A follow-up goes on in the chat where the earlier task worked, which is brought back if it was Done. A temporary agent's chat is deleted when its work is marked done, and with it the agent.
+			const earlier = (await tx.query("SELECT t.task_chat, t.agent_id, c.ephemeral_agent IS NOT NULL AS temporary, c.deleted_at FROM pim_app.tasks t LEFT JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.task_id = $1 AND t.started_by = $2 AND t.task_chat IS NOT NULL", [one.continues, fromChat])).rows[0];
+			if (!earlier || (earlier.temporary && earlier.deleted_at)) throw new NotFoundError(`No task ${one.continues} you handed out`);
 			chat = earlier.task_chat as string;
 			agentId = agentId ?? earlier.agent_id;
+			temporary = earlier.temporary as boolean;
 			await resume(tx, chat);
 		} else {
-			chat = await createChat(tx, p.ownerId, { id: uuidFrom(`${p.ownerId}\ntask\n${seed(i)}`), agentId: agentId ?? undefined, title: one.title ?? clipTitle(text), kind: "task" });
+			chat = await createChat(tx, p.ownerId, { id: uuidFrom(`${p.ownerId}\ntask\n${seed(i)}`), agentId: temporary ? undefined : (agentId ?? undefined), ...(one.temporary ? { ephemeralAgent: one.temporary } : {}), title: one.title ?? clipTitle(text), kind: "task" });
 		}
 		const wakeId = i === 0 ? `${commandId}:wake` : `${commandId}:wake:${i}`;
 		// The effective principal that asked is recorded: what runs the task is bounded by it, however many agents delegate onward.
 		await tx.query(
 			"INSERT INTO pim_app.tasks (task_id, owner_id, started_by, task_chat, origin_principal, title, agent_id, batch, position, waits, waiter_task, parent_task, body, wake_request) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
-			[taskId, p.ownerId, fromChat, chat, JSON.stringify(effectivePrincipal(p)), one.title ?? clipTitle(text), agentId, commandId, i, payload.waits === true, payload.waits === true && payload.waiterTask !== undefined ? Number(payload.waiterTask) : null, parent, text, requestId(p.ownerId, wakeId)],
+			[taskId, p.ownerId, fromChat, chat, JSON.stringify(effectivePrincipal(p)), one.title ?? clipTitle(text), temporary ? null : agentId, commandId, i, payload.waits === true, payload.waits === true && payload.waiterTask !== undefined ? Number(payload.waiterTask) : null, parent, text, requestId(p.ownerId, wakeId)],
 		);
 		// The task chat starts working: its first message, from the agent that handed it out.
 		await enqueue(tx, p.ownerId, wakeId, "user_message", chat, { text: from ? `[From ${from}]\n${text}` : text, taskId, whenBusy: "followUp" });
-		tasks.push({ taskId, chatId: chat, agentId });
+		tasks.push({ taskId, chatId: chat, agentId: temporary ? null : agentId, temporary });
 	}
 	return { taskId: tasks[0]!.taskId, taskChatId: tasks[0]!.chatId, batch: commandId, tasks };
+}
+
+/**
+ * The temporary agents that a chat started, however deep (a task's chat can itself have handed tasks out), go with it, as the chat is Done or deleted: those still at work are canceled and
+ * their runs stopped, without telling the chat, which is no longer waiting for them, and every one of their chats is deleted, so they are no longer listed anywhere.
+ */
+async function retireTemporaryChats(tx: Tx, ownerId: string, chatId: string, why: string): Promise<void> {
+	const temporary = (await tx.query(
+		`WITH RECURSIVE handed(task_id, task_chat, status) AS (
+		   SELECT task_id, task_chat, status FROM pim_app.tasks WHERE started_by = $1
+		   UNION SELECT t.task_id, t.task_chat, t.status FROM pim_app.tasks t JOIN handed h ON t.started_by = h.task_chat)
+		 SELECT h.task_id, h.task_chat, h.status FROM handed h JOIN pim_app.conversations c ON c.public_chat_id = h.task_chat AND c.ephemeral_agent IS NOT NULL AND c.deleted_at IS NULL`,
+		[chatId],
+	)).rows as { task_id: string; task_chat: string; status: string }[];
+	for (const t of temporary) {
+		if (t.status !== "working" && t.status !== "auth-required") continue;
+		await tx.query("UPDATE pim_app.tasks SET status = 'canceled', result = $2, updated_at = now() WHERE task_id = $1", [t.task_id, why]);
+		await stopChat(tx, ownerId, t.task_chat, `abort:task:${t.task_id}`, why);
+	}
+	if (temporary.length > 0) await tx.query("UPDATE pim_app.conversations SET deleted_at = now(), archived_at = coalesce(archived_at, now()) WHERE public_chat_id = ANY($1::uuid[]) AND deleted_at IS NULL", [temporary.map((t) => t.task_chat)]);
 }
 
 /** Accepts a command for a chat into the same transaction, for the Runner to work in its turn. A command id that was accepted already is not accepted again. */
@@ -539,8 +578,8 @@ export function taskUpdateText(done: readonly { id: string; status: string; resu
  */
 async function deliverBatch(tx: Tx, ownerId: string, batch: string): Promise<{ delivered: boolean }> {
 	const tasks = (await tx.query(
-		`SELECT t.task_id, t.status, t.result, t.started_by, t.delivered, t.waits, t.waiter_task, t.position, t.updated_at, a.name AS by
-		 FROM pim_app.tasks t LEFT JOIN pim_app.agents a ON a.owner_id = t.owner_id AND a.id = t.agent_id WHERE t.batch = $1 ORDER BY t.position FOR UPDATE OF t`,
+		`SELECT t.task_id, t.status, t.result, t.started_by, t.delivered, t.waits, t.waiter_task, t.position, t.updated_at, coalesce(a.name, c.ephemeral_agent->>'name') AS by
+		 FROM pim_app.tasks t LEFT JOIN pim_app.agents a ON a.owner_id = t.owner_id AND a.id = t.agent_id LEFT JOIN pim_app.conversations c ON c.owner_id = t.owner_id AND c.public_chat_id = t.task_chat WHERE t.batch = $1 ORDER BY t.position FOR UPDATE OF t`,
 		[batch],
 	)).rows as TaskRow[];
 	if (tasks.length === 0 || tasks.some((t) => t.status === "working")) return { delivered: false };

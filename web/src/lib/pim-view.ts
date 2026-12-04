@@ -503,7 +503,7 @@ export function projectMessage(message: Message, key: string): ThreadEntry[] {
       // Pim's note of files that changed since the agent's last turn isn't the person's to read.
       const content = withoutFileChanges(message.content);
       const text = textOf(content);
-      // Pim's own prompts: the majordomo's introduction starts with its message.
+      // Pim's own prompts: the introduction older chats opened with starts with its message.
       if (isReplyReminder(text) || text.startsWith(INTRODUCTION)) return [];
       const notice = noticeOf(text);
       if (notice)

@@ -8,7 +8,7 @@ import {
 import type { ReactNode } from "react";
 import { useId, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { AgentIcon } from "~/components/agent-icon";
+import { AgentIcon, TemporaryAgentIcon } from "~/components/agent-icon";
 import { ChatProjects } from "~/components/chat-projects";
 import { useCodingApi } from "~/components/coding";
 import {
@@ -68,6 +68,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "~/components/ui/tooltip";
+import { agentOfChat } from "~/lib/agents";
 import {
   attentionChats,
   flatChats,
@@ -100,7 +101,7 @@ export function sessionTitle(session: Pick<Session, "title">, t: T) {
   return session.title ?? t("newChat");
 }
 
-/** Opens New chat over the page, with the open chat's agent, or the majordomo anywhere else. */
+/** Opens New chat over the page, with the open chat's agent, or your default agent anywhere else. */
 export function useNewChat(onDone?: () => void) {
   const navigate = useNavigate();
   return () => {
@@ -111,8 +112,7 @@ export function useNewChat(onDone?: () => void) {
 
 /**
  * Chats with an action waiting for the user's approval: their own, or one an
- * agent asked for while at work on a task for them. One the majordomo is still
- * deciding asks nothing of the user yet.
+ * agent asked for while at work on a task for them.
  */
 export function useAwaitingApproval() {
   const { data: approvals } = useQuery(approvalsQuery());
@@ -122,9 +122,7 @@ export function useAwaitingApproval() {
         approvals
           ?.filter(
             (approval) =>
-              approval.status === "pending" &&
-              !approval.requestedBy &&
-              approval.review?.status !== "reviewing",
+              approval.status === "pending" && !approval.requestedBy,
           )
           .flatMap(
             (approval) => approval.member?.session ?? approval.session ?? [],
@@ -1012,14 +1010,13 @@ function SessionRow({
 }) {
   const { t } = useI18n();
   const { data: agents } = useQuery(agentsQuery());
-  // Chats from before agents belong to the majordomo.
-  const agent = agents?.find((candidate) =>
-    session.agent ? candidate.id === session.agent.id : candidate.majordomo,
-  );
+  // Chats from before agents belong to the default agent; a temporary agent is not one of yours, so it shows by its name.
+  const agent = agentOfChat(agents, session.agent);
+  const temporary = session.agent?.temporary ? session.agent : null;
   // The agent that started the chat marks its agent's icon.
-  const starter =
-    session.startedBy &&
-    agents?.find((candidate) => candidate.id === session.startedBy?.agent.id);
+  const startedBy = session.startedBy?.agent;
+  const starter = startedBy && agentOfChat(agents, startedBy);
+  const starterName = starter?.name ?? startedBy?.name;
   const queryClient = useQueryClient();
   const title = sessionTitle(session, t);
   const { data: projects } = useQuery(projectsQuery());
@@ -1184,21 +1181,37 @@ function SessionRow({
             {stateBadge}
           </span>
         ) : (
-          agent && (
+          (agent || temporary) && (
             <span className="relative flex shrink-0 items-center">
-              <AgentIcon agent={agent} tile className="size-5 rounded-md" />
-              {starter && (
+              {agent ? (
+                <AgentIcon agent={agent} tile className="size-5 rounded-md" />
+              ) : (
+                temporary && (
+                  <TemporaryAgentIcon
+                    name={temporary.name}
+                    className="size-5 rounded-md"
+                  />
+                )
+              )}
+              {starterName && (
                 <span
                   className="-right-1 -bottom-1 absolute flex rounded-[4px] bg-sidebar ring-1 ring-sidebar"
                   role="img"
-                  aria-label={t("startedBy", { agent: starter.name })}
-                  title={t("startedBy", { agent: starter.name })}
+                  aria-label={t("startedBy", { agent: starterName })}
+                  title={t("startedBy", { agent: starterName })}
                 >
-                  <AgentIcon
-                    agent={{ ...starter, majordomo: false }}
-                    tile
-                    className="size-2.5 rounded-[3px]"
-                  />
+                  {starter ? (
+                    <AgentIcon
+                      agent={starter}
+                      tile
+                      className="size-2.5 rounded-[3px]"
+                    />
+                  ) : (
+                    <TemporaryAgentIcon
+                      name={starterName}
+                      className="size-2.5 rounded-[3px] border-0"
+                    />
+                  )}
                 </span>
               )}
               {continuedBadge}

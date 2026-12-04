@@ -39,8 +39,8 @@ function useDebounced<T>(value: T, ms: number): T {
 
 /**
  * Joining this Pim: give your name, and keep the username made from it or
- * change it, save the recovery codes, make the first passkey, right here. Signed in, your majordomo
- * greets you by that name in your first chat (see `MeetMajordomo`). `claim` is for the first person on a Pim with no
+ * change it, save the recovery codes, make the first passkey, right here. Signed in, your agents
+ * call you by that name. `claim` is for the first person on a Pim with no
  * admin, who becomes it: in the minutes after a deploy (no code), or with
  * the link from the Worker's logs. `bot` joins through a bot's public link,
  * as a guest who chats with that bot.

@@ -57,13 +57,13 @@ describe("agents", () => {
 		expect(await app.agents.update(u.principal, coach.id, { symbol: "🏃🏽‍♀️" } as never)).toMatchObject({ emoji: "🏃🏽‍♀️" });
 		for (const symbol of ["🏃🏃", "hi there", "a😀", "<svg>", "Rocket"]) await expect(app.agents.update(u.principal, coach.id, { symbol } as never), symbol).rejects.toMatchObject({ status: 400 });
 		await expect(app.agents.update(u.principal, coach.id, { color: "#ff0000" })).rejects.toMatchObject({ status: 400 });
-		// Each agent has a name and a role of its own, whatever the case; renaming leaves the role.
+		// Each agent has a name of its own, whatever the case, but agents may share what they are for; renaming leaves the role.
 		await expect(app.agents.create(u.principal, { name: "ada", role: "Editor" })).rejects.toMatchObject({ status: 409 });
-		await expect(app.agents.create(u.principal, { name: "Grace", role: " coach " })).rejects.toMatchObject({ status: 409 });
+		expect(await app.agents.create(u.principal, { name: "Grace", role: " coach " })).toMatchObject({ name: "Grace", role: "coach" });
 		const editor = await app.agents.create(u.principal, { name: "Grete", role: "Editor" });
 		await expect(app.agents.update(u.principal, editor.id, { name: "ADA" })).rejects.toMatchObject({ status: 409 });
-		await expect(app.agents.update(u.principal, editor.id, { role: "COACH" })).rejects.toMatchObject({ status: 409 });
-		expect(await app.agents.update(u.principal, editor.id, { description: "Edits" })).toMatchObject({ role: "Editor" });
+		expect(await app.agents.update(u.principal, editor.id, { role: "COACH" })).toMatchObject({ role: "COACH" });
+		expect(await app.agents.update(u.principal, editor.id, { description: "Edits", role: "Editor" })).toMatchObject({ role: "Editor" });
 		expect(await app.agents.update(u.principal, editor.id, { name: "Gretchen" })).toMatchObject({ name: "Gretchen", role: "Editor" });
 		await app.agents.remove(u.principal, editor.id);
 		// An agent that came from v1 keeps them under config.legacy until it has its own.
@@ -85,12 +85,12 @@ describe("agents", () => {
 	});
 
 	it("lets an admin make a published template the default, adopted once by each person", async () => {
-		const agent = await app.agents.create(admin.principal, { name: "Majordomo", instructions: "help" });
+		const agent = await app.agents.create(admin.principal, { name: "Helper", instructions: "help" });
 		const { id } = await app.sharing.publishTemplate(admin.principal, agent.id);
 		await app.agents.setDefaultTemplate(admin.principal, id);
 		const u = await mk("adopter");
 		const first = await app.agents.adoptDefault(u.principal);
-		expect(first).toMatchObject({ name: "Majordomo", instructions: "help", adoptedFrom: id });
+		expect(first).toMatchObject({ name: "Helper", instructions: "help", adoptedFrom: id });
 		expect((await app.agents.adoptDefault(u.principal))?.id).toBe(first!.id); // once
 		await expect(app.agents.setDefaultTemplate(u.principal, id)).rejects.toMatchObject({ reason: "admin-only" });
 		const copy = await app.sharing.useTemplate(u.principal, id);
@@ -131,6 +131,7 @@ describe("what an adopted agent keeps", () => {
 		expect(row).toEqual([expect.objectContaining({ title: "Coach 2", bundle: expect.objectContaining({ agent: expect.objectContaining({ instructions: "v2" }) }) })]);
 		// Deleted, the agent's template leaves the gallery and its bot's link is off.
 		const bot = await app.sharing.createBot(u.principal, agent.id);
+		await app.agents.create(u.principal, { name: "Keeper" }); // the last agent is never deleted
 		await app.agents.remove(u.principal, agent.id);
 		expect(await app.sharing.templates(u.principal)).not.toContainEqual(expect.objectContaining({ id }));
 		await expect(app.sharing.bot(bot.id)).rejects.toMatchObject({ status: 404 });

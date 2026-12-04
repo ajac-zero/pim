@@ -7,7 +7,11 @@ import {
   useRef,
   useState,
 } from "react";
-import { AgentIcon, swatchClass } from "~/components/agent-icon";
+import {
+  AgentIcon,
+  swatchClass,
+  TemporaryAgentIcon,
+} from "~/components/agent-icon";
 import {
   AwaitingApprovalMark,
   sessionTitle,
@@ -15,6 +19,7 @@ import {
 } from "~/components/app-sidebar";
 import { useI18n } from "~/components/i18n";
 import { AlertCircle, Loader2, X } from "~/components/icons";
+import { agentOfChat } from "~/lib/agents";
 import type { Session } from "~/lib/pim-api";
 import { agentsQuery, sessionsQuery } from "~/lib/queries";
 import {
@@ -83,13 +88,16 @@ export function ChatTitle({ activeId }: { activeId: string }) {
   const { data: agents } = useQuery(agentsQuery());
   const session = sessions?.find((candidate) => candidate.id === activeId);
   if (!session) return null;
-  const agent = session.visit
-    ? undefined
-    : agents?.find((candidate) =>
-        session.agent ? candidate.id === session.agent.id : candidate.majordomo,
-      );
+  const agent = session.visit ? undefined : agentOfChat(agents, session.agent);
   return (
     <>
+      {!session.visit && session.agent?.temporary && (
+        // A temporary agent is not one of yours: no page to open.
+        <TemporaryAgentIcon
+          name={session.agent.name}
+          className="size-6 shrink-0 rounded-md"
+        />
+      )}
       {agent && (
         <Link
           to="."
@@ -224,6 +232,7 @@ export function ChatTabs({ activeId }: { activeId: string }) {
                 title={[
                   title,
                   session.agent?.name ?? session.visit?.username,
+                  session.agent?.temporary ? t("temporaryAgent") : undefined,
                   shortcut,
                 ]
                   .filter(Boolean)

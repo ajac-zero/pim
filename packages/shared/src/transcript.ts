@@ -103,7 +103,7 @@ export function finalReply(entries: readonly { model?: readonly object[] | undef
 	return replyOfMessage(entry?.model?.[0] as Parameters<typeof replyOfMessage>[0]);
 }
 
-/** How the message starts that has the majordomo open its first chat by introducing itself (see ../majordomo.ts); apps don't show it. */
+/** How the message started that had an agent open a person's first chat by introducing itself, which an earlier release sent; chats that hold one still hide it, and apps don't show it. */
 export const INTRODUCTION = "[Introduction]";
 
 /** How the messages start that Pim gives an agent itself, not the person: an approval's decision, a scheduled task or a trigger firing, a connector event, tasks' answers. */

@@ -126,8 +126,8 @@ export class Sharing {
 		await this.authz.enforce(p, "api:write");
 		await this.conversations.get(p.ownerId, chatId);
 		const info = await this.db.owner(p.ownerId, async (tx) => (await tx.query(
-			`SELECT c.title, c.kind, a.name, a.emoji, a.color FROM pim_app.conversations c
-			 LEFT JOIN pim_app.agents a ON a.id = coalesce(c.agent_id, (SELECT value #>> '{}' FROM pim_app.owner_settings WHERE key = 'majordomo')) AND a.deleted_at IS NULL
+			`SELECT c.title, c.kind, coalesce(a.name, c.ephemeral_agent->>'name') AS name, a.emoji, a.color FROM pim_app.conversations c
+			 LEFT JOIN pim_app.agents a ON a.id = coalesce(c.agent_id, pim_app.default_agent_id()) AND c.ephemeral_agent IS NULL AND a.deleted_at IS NULL
 			 WHERE c.public_chat_id = $1`, [chatId])).rows[0]);
 		if (info?.kind === "visit") throw new BadRequestError("A chat with someone else's agent can't have a public link");
 		const copy: SharedChat = {
@@ -219,7 +219,6 @@ export class Sharing {
 	async shareBot(p: Principal, agentId: string, name?: string): Promise<{ id: string; created: boolean }> {
 		await this.authz.enforce(p, "api:write");
 		const agent = await this.agents.get(p, agentId);
-		if (agent.system) throw new BadRequestError(`${agent.name} looks after this Pim and is not shared.`);
 		return this.db.owner(p.ownerId, async (tx) => {
 			const snapshot = (await this.bundles?.of(tx, p.ownerId, agentId)) ?? null;
 			const known = (await tx.query("SELECT id FROM pim_app.bots WHERE owner_id = $1 AND agent_id = $2 FOR UPDATE", [p.ownerId, agentId])).rows[0];
@@ -285,7 +284,6 @@ export class Sharing {
 	async publishTemplate(p: Principal, agentId: string, title?: string) {
 		await this.authz.enforce(p, "api:write");
 		const agent = await this.agents.get(p, agentId);
-		if (agent.system) throw new BadRequestError(`${agent.name} looks after this Pim and is not published.`);
 		let id = `tpl_${secret(9)}`;
 		await this.db.owner(p.ownerId, async (tx) => {
 			const bundle = (await this.bundles?.of(tx, p.ownerId, agentId)) ?? { agent: { name: agent.name, instructions: agent.instructions, emoji: agent.emoji, color: agent.color } };

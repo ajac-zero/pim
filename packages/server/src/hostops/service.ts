@@ -1,10 +1,10 @@
 /**
  * Host operations, ported from v1 (`src/hostops.ts`): a few fixed operations on the machine the stack runs on, such as reading a service's logs, restarting it or deploying a
- * new version, which the admin's majordomo asks for and a small daemon beside the stack (`services/hostopsd`) carries out. The daemon dials out with its own credential
+ * new version, which an admin's agent asks for and a small daemon beside the stack (`services/hostopsd`) carries out. The daemon dials out with its own credential
  * (`pimhostops_…`, only its digest is kept here) and the stack never holds the Docker socket, so the operations wait in a queue here until it polls, and it reports each
  * result back. Arbitrary shell never runs in any role of the stack: `exec` is a command the daemon runs, as an unprivileged user, on the host.
  *
- * Only the admin's majordomo or Pimbot may ask (`assertCaller`), whatever tool or route a request came through; the admin, signed in to the app, reads the status and the audit log and
+ * Only an agent of the admin may ask (`assertCaller`), whatever tool or route a request came through; the admin, signed in to the app, reads the status and the audit log and
  * issues the daemon's credential. Every operation runs only under an approval a person gave in the app for exactly that operation and its arguments, and each approval runs
  * one operation (v1 asked only for `exec`; here everything that reaches the host asks), except reading the host's stats and a service's logs (`READ_ONLY_OPS`). Every request, refused or not, and every change of an
  * operation's state is in the audit log with anything that looks like a secret taken out. What the daemon is allowed to run is checked again by the daemon.
@@ -72,7 +72,7 @@ const ARG_KEYS: Record<HostOpName, readonly string[]> = {
 	exec: ["command", "timeoutSeconds", "maxOutputBytes", "approval"],
 	update: ["tag", "approval"],
 };
-/** Operations that only read, so the admin's majordomo or Pimbot asks for them without an approval; the daemon takes the secrets out of what they return, and each request is in the audit log. */
+/** Operations that only read, so an agent of the admin asks for them without an approval; the daemon takes the secrets out of what they return, and each request is in the audit log. */
 export const READ_ONLY_OPS: readonly HostOpName[] = ["stats", "logs"];
 /** What the daemon is not told of an operation: which approval it ran under, and who approved. */
 const NOT_FOR_DAEMON = ["approval", "approver"];
@@ -194,8 +194,8 @@ export class HostOps {
 	}
 
 	/**
-	 * Whether `caller` may ask for host operations: only the majordomo or Pimbot of the admin's space; the majordomo is the agent a chat answers as when it names none (`pim`) or the one the admin
-	 * named. Throws the error to answer anyone else with, 401 for nobody and 403 for everyone else; the refusal is kept in the audit log.
+	 * Whether `caller` may ask for host operations: any permanent agent of the admin's space, in a chat of its own (`pim` is the agent a chat answers as when it names none). Throws the error to
+	 * answer anyone else with, 401 for nobody and 403 for everyone else; the refusal is kept in the audit log.
 	 */
 	async assertCaller(caller: HostOpsCaller, action: string, asked: unknown): Promise<void> {
 		const refuse = async (error: PimError | ForbiddenError): Promise<never> => {
@@ -203,15 +203,14 @@ export class HostOps {
 			throw error;
 		};
 		if (caller.kind === "anonymous") return refuse(new UnauthorizedError());
-		const refusal = new PimError(403, "forbidden", "Only the admin's majordomo or Pimbot can run operations on this Pim's host.");
+		const refusal = new PimError(403, "forbidden", "Only an agent of the admin can run operations on this Pim's host.");
 		if (caller.kind !== "agent") return refuse(refusal);
 		const row = await this.db.owner(caller.ownerId, async (tx) => ({
 			account: (await tx.query("SELECT role, status FROM pim_app.accounts WHERE owner_id = $1", [caller.ownerId])).rows[0],
-			majordomo: (await tx.query("SELECT pim_app.majordomo_id() AS id")).rows[0]?.id as string | undefined,
-			pimbot: (await tx.query("SELECT value #>> '{}' AS id FROM pim_app.owner_settings WHERE key = 'pimbot'")).rows[0]?.id as string | undefined,
+			agent: (await tx.query("SELECT 1 FROM pim_app.agents WHERE id = $1 AND deleted_at IS NULL", [caller.agentId])).rowCount === 1,
 		}));
 		if (!row.account || row.account.status !== "active" || row.account.role !== "admin") return refuse(refusal);
-		if (caller.agentId !== "pim" && caller.agentId !== row.majordomo && caller.agentId !== row.pimbot) return refuse(refusal);
+		if (caller.agentId !== "pim" && !row.agent) return refuse(refusal);
 	}
 
 	/**

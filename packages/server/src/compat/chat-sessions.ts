@@ -30,11 +30,14 @@ const chatId = (id: string) => {
 	return id;
 };
 
+/** A temporary agent as the app's chat lists name it: it is not one of the person's agents, so it has no id of its own. */
+export const temporaryAgent = (name: string) => ({ id: "temporary", name, temporary: true as const });
+
 /** The chat as the app's `Session`. */
 export async function sessionView(app: App, p: Principal, id: string) {
 	return app.db.owner(p.ownerId, async (tx) => {
 		const r = (await tx.query(
-			`SELECT c.public_chat_id, c.title, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.agent_id, a.name AS agent_name,
+			`SELECT c.public_chat_id, c.title, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.agent_id, a.name AS agent_name, c.ephemeral_agent->>'name' AS temporary_name,
 			        coalesce((SELECT s.busy FROM pim_projection.sidebar_session_projection s WHERE s.chat_id = c.public_chat_id::text), false) AS busy
 			 FROM pim_app.conversations c LEFT JOIN pim_app.agents a ON a.id = c.agent_id WHERE c.public_chat_id = $1 AND c.deleted_at IS NULL`,
 			[id],
@@ -43,7 +46,7 @@ export async function sessionView(app: App, p: Principal, id: string) {
 		return {
 			id: r.public_chat_id as string, title: r.title as string | null, busy: r.busy as boolean, createdAt: ms(r.created_at), updatedAt: ms(r.updated_at), responseAt: ms(r.response_at),
 			unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), done: r.archived_at !== null, archived: r.archived_at !== null,
-			agent: r.agent_id ? { id: r.agent_id as string, name: (r.agent_name as string | null) ?? r.agent_id } : null,
+			agent: r.temporary_name !== null ? temporaryAgent(r.temporary_name as string) : r.agent_id ? { id: r.agent_id as string, name: (r.agent_name as string | null) ?? r.agent_id } : null,
 		};
 	});
 }
@@ -107,13 +110,13 @@ async function changeQueued(app: App, p: Principal, chat: string, id: number, ch
 
 /** A task as the app's `AgentTask`: who handed it out, who has it, and how it stands. */
 const TASKS = `SELECT t.task_id, t.title, t.status, t.result, t.created_at, t.updated_at, t.task_chat, t.started_by,
-	tc.agent_id AS to_agent, ta.name AS to_name, sc.agent_id AS from_agent, sa.name AS from_name
+	tc.agent_id AS to_agent, coalesce(ta.name, tc.ephemeral_agent->>'name') AS to_name, tc.ephemeral_agent IS NOT NULL AS to_temporary, sc.agent_id AS from_agent, sa.name AS from_name
 	FROM pim_app.tasks t
 	LEFT JOIN pim_app.conversations tc ON tc.public_chat_id = t.task_chat LEFT JOIN pim_app.agents ta ON ta.id = tc.agent_id
 	LEFT JOIN pim_app.conversations sc ON sc.public_chat_id = t.started_by LEFT JOIN pim_app.agents sa ON sa.id = sc.agent_id`;
 const taskView = (r: any) => ({
 	id: r.task_id as string, parent: null, call: null, session: r.task_chat as string | null,
-	agent: { id: (r.to_agent as string | null) ?? "", name: (r.to_name as string | null) ?? r.to_agent ?? "" },
+	agent: r.to_temporary ? temporaryAgent(r.to_name as string) : { id: (r.to_agent as string | null) ?? "", name: (r.to_name as string | null) ?? r.to_agent ?? "" },
 	from: { id: (r.from_agent as string | null) ?? "", name: (r.from_name as string | null) ?? r.from_agent ?? "" },
 	task: r.title as string, state: r.status as string, result: r.result as string | null, createdAt: ms(r.created_at), updatedAt: ms(r.updated_at),
 });
@@ -245,9 +248,11 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const locale = url.searchParams.get("locale") ?? "en";
 			const conversation = await chatConversation(app, p, id, SUGGESTION_CHAT_CHARS);
 			if (conversation === "") return ok({ suggestions: STARTERS[locale.split("-")[0]!.toLowerCase()] ?? STARTERS.en });
-			const agent = await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT id, name, description FROM pim_app.agents WHERE deleted_at IS NULL AND id = coalesce($1, pim_app.majordomo_id())", [view.agent?.id ?? null])).rows[0]);
-			const reads = agent ? (await app.agents.memoryOf(p, agent.id as string)).reads : ["everyone"];
-			const remembered = (await app.memories.list(p, reads).catch(() => [])).map((m) => `- ${m.title}: ${m.body.replace(/\s+/g, " ").slice(0, 200)}`).join("\n");
+			// A temporary agent has no memory, and is not among the person's agents.
+			const temporary = view.agent !== null && "temporary" in view.agent;
+			const agent = temporary ? undefined : await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT id, name, description FROM pim_app.agents WHERE deleted_at IS NULL AND id = coalesce($1, pim_app.default_agent_id())", [view.agent?.id ?? null])).rows[0]);
+			const reads = temporary ? [] : agent ? (await app.agents.memoryOf(p, agent.id as string)).reads : ["everyone"];
+			const remembered = (temporary ? [] : await app.memories.list(p, reads).catch(() => [])).map((m) => `- ${m.title}: ${m.body.replace(/\s+/g, " ").slice(0, 200)}`).join("\n");
 			const input = [
 				agent ? `Assistant: ${agent.name}${agent.description ? `, ${agent.description}` : ""}` : "",
 				`Language: ${locale}`,
@@ -384,9 +389,10 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const { at, before } = (await json()) as { at?: unknown; before?: unknown };
 			const message = before ?? at;
 			if (typeof message !== "string" || (at !== undefined && before !== undefined)) throw new BadRequestError("Give either at or before: a message's id");
-			const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT agent_id, title, kind FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [id])).rows))[0];
+			const chat = (await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT agent_id, title, kind, ephemeral_agent IS NOT NULL AS temporary FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [id])).rows))[0];
 			if (!chat) throw new NotFoundError("No such chat");
 			if (chat.kind === "visit") throw new BadRequestError("A chat with someone else's agent can't be forked");
+			if (chat.temporary) throw new BadRequestError("A temporary agent's chat can't be forked: the temporary agent is not kept");
 			const point = await forkPoint(app, p, id, message, before !== undefined);
 			if (point === undefined) throw new BadRequestError(before !== undefined ? "before must be one of your messages in this chat" : "at must be one of the agent's messages in this chat");
 			const title = await forkTitle(app, p, chat.title);

@@ -18,7 +18,6 @@ import {
   artifactsQuery,
   computerQuery,
   extensionsQuery,
-  majordomoQuery,
   notificationsQuery,
   sessionsQuery,
 } from "~/lib/queries";
@@ -91,7 +90,7 @@ window.addEventListener("vite:preloadError", (event) => {
 // small chunks, so the first load would ask for many more files.)
 restoreSavedQueries(queryClient, import.meta.env.PIM_BUILD).then(() => {
   // What the first screen shows, asked for all at once rather than each after
-  // the one it waits behind (the session, then the majordomo, then the lists).
+  // the one it waits behind (the session, then the lists).
   // A chat's or a bot's public link is for anyone, so it asks for none of it.
   // A device signed out last time, or a guest's, which reaches only its bot,
   // asks only for the session. The session is always asked, however recent
@@ -100,7 +99,6 @@ restoreSavedQueries(queryClient, import.meta.env.PIM_BUILD).then(() => {
     queryClient.prefetchQuery({ ...authSessionQuery(), staleTime: 0 });
     const kept = queryClient.getQueryData(authSessionQuery().queryKey);
     if (kept?.signedIn !== false && kept?.account?.role !== "guest") {
-      queryClient.prefetchQuery(majordomoQuery());
       queryClient.prefetchQuery(sessionsQuery());
       queryClient.prefetchQuery(agentsQuery());
       queryClient.prefetchQuery(extensionsQuery());

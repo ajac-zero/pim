@@ -20,7 +20,7 @@ const chat = (
   busy: false,
   responseAt: null,
   unread: false,
-  agent: { id: "majordomo", name: "Pim" },
+  agent: { id: "a_pim", name: "Pim" },
   ...overrides,
 });
 const sessions = [
@@ -81,7 +81,7 @@ describe("nestChats", () => {
     createdAt,
     startedBy: {
       session: from,
-      agent: { id: "majordomo", name: "Pim" },
+      agent: { id: "a_pim", name: "Pim" },
       task: `t-${createdAt}`,
       state: "completed" as const,
     },

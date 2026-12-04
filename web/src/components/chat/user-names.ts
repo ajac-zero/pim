@@ -1,13 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
-import { majordomoQuery, profileQuery } from "~/lib/queries";
+import { profileQuery, settingsQuery } from "~/lib/queries";
 
-/** The names an agent can mention you by: your username, the name you gave your majordomo and your profile's name. */
+/** The names an agent can mention you by: your username, the name you gave when you joined and your profile's name. */
 export function useUserNames(): string[] {
   const { data: profile } = useQuery(profileQuery());
-  const { data: majordomo } = useQuery(majordomoQuery());
+  const { data: settings } = useQuery(settingsQuery());
   return [
     ...new Set(
-      [profile?.username, majordomo?.yourName, profile?.displayName].filter(
+      [profile?.username, settings?.yourName, profile?.displayName].filter(
         (name): name is string => !!name,
       ),
     ),

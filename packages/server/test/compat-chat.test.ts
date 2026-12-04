@@ -119,36 +119,35 @@ describe("memory scopes of agents", () => {
 		const owner = await ownerOf(ada);
 		const as = (agentId: string) => ({ kind: "agent", ownerId: owner, agentId }) as never;
 		const career = (await call(ada, "POST", "/api/memory/scopes", { name: "Career" })).body.key as string;
-		const [reader, plain, majordomo] = (await Promise.all(["Reader", "Plain", "Groves"].map(async (name) => (await call(ada, "POST", "/api/agents", { name })).body.id as string))) as [string, string, string];
+		const [reader, plain, migrated] = (await Promise.all(["Reader", "Plain", "Groves"].map(async (name) => (await call(ada, "POST", "/api/agents", { name })).body.id as string))) as [string, string, string];
 		expect((await call(ada, "PUT", `/api/agents/${reader}`, { memoryScopes: ["scope-missing"] })).status).toBe(400);
 		expect((await call(ada, "PUT", `/api/agents/${reader}`, { memoryScopes: [career] })).body).toMatchObject({ memoryScope: `agent-${reader}`, memoryScopes: [career] });
-		// A migrated majordomo keeps its own scope under another name, as v1's was `private`.
-		await stack.admin.query("UPDATE pim_app.agents SET config = config || '{\"memoryScope\": \"private\"}' WHERE id = $1", [majordomo]);
+		// A migrated agent keeps its own scope under another name, as v1's was `private`.
+		await stack.admin.query("UPDATE pim_app.agents SET config = config || '{\"memoryScope\": \"private\"}' WHERE id = $1", [migrated]);
 		for (const [scope, title] of [[career, "Resume"], ["private", "Diary"], ["everyone", "Name"], [`agent-${plain}`, "Plain's"], [`agent-${reader}`, "Reader's"]]) await app.memories.remember(as(reader), scope!, title!, title!);
 		const titles = new Set(["Resume", "Diary", "Name", "Plain's", "Reader's"]);
 		const recalled = async (id: string) => (await app.memories.recall(as(id), (await app.agents.memoryOf(as(id), id)).reads, ".", 100)).map((m) => m.title).filter((t) => titles.has(t)).sort();
 		expect(await recalled(reader)).toEqual(["Name", "Reader's", "Resume"]);
 		expect(await recalled(plain)).toEqual(["Name", "Plain's"]);
-		// The majordomo is the agent the person named, or else the one v1 marked as the default; it reads every scope and writes to its own.
-		await stack.admin.query("UPDATE pim_app.agents SET config = config || '{\"legacy\": {\"isDefault\": true}}' WHERE id = $1", [majordomo]);
-		expect(await recalled(majordomo)).toEqual(["Diary", "Name", "Plain's", "Reader's", "Resume"]);
-		expect((await app.agents.memoryOf(as(majordomo), majordomo)).own).toBe("private");
-		// A chat with no agent is answered by the majordomo, so it reads and writes as the majordomo does.
+		expect(await recalled(migrated)).toEqual(["Diary", "Name"]);
+		// The default agent reads no more than the others do: it answers the chats started without an agent, and reads and writes as the agent it is.
+		await app.agents.setDefault((await app.identity.authenticate(ada)) as never, migrated);
+		expect(await recalled(migrated)).toEqual(["Diary", "Name"]);
 		expect((await app.agents.memoryOf(as("pim"), null)).own).toBe("private");
 		// What the Runner shows an agent in its prompt follows the same scopes.
 		const context = async (id: string | null) => {
 			const chat = id ? (await call(ada, "POST", "/api/sessions", { agentId: id, title: "Scopes" })).body.id : null;
 			const c = (await stack.admin.query("SELECT pim_app.runner_context($1, $2) AS c", [owner, chat])).rows[0].c;
-			return { majordomo: c.agent.majordomo as boolean, titles: (c.memories as { title: string }[]).map((m) => m.title).filter((t) => titles.has(t)).sort() };
+			return { agent: c.agent.id as string, titles: (c.memories as { title: string }[]).map((m) => m.title).filter((t) => titles.has(t)).sort() };
 		};
-		expect(await context(reader)).toEqual({ majordomo: false, titles: ["Name", "Reader's", "Resume"] });
-		expect(await context(majordomo)).toEqual({ majordomo: true, titles: ["Diary", "Name", "Plain's", "Reader's", "Resume"] });
-		expect(await context(null)).toMatchObject({ majordomo: true });
+		expect(await context(reader)).toEqual({ agent: reader, titles: ["Name", "Reader's", "Resume"] });
+		expect(await context(migrated)).toEqual({ agent: migrated, titles: ["Diary", "Name"] });
+		expect(await context(null)).toEqual({ agent: migrated, titles: ["Diary", "Name"] });
 		// The memory screen lists who reads each scope, and deleting a named scope stops every agent reading it.
 		const list = (await call(ada, "GET", "/api/memory")).body.scopes as { key: string; readers: string[] }[];
-		expect(list.find((s) => s.key === career)!.readers.sort()).toEqual([majordomo, reader].sort());
-		expect(list.find((s) => s.key === "private")!.readers).toEqual([majordomo]);
-		expect(list.find((s) => s.key === `agent-${plain}`)!.readers.sort()).toEqual([majordomo, plain].sort());
+		expect(list.find((s) => s.key === career)!.readers).toEqual([reader]);
+		expect(list.find((s) => s.key === "private")!.readers).toEqual([migrated]);
+		expect(list.find((s) => s.key === `agent-${plain}`)!.readers).toEqual([plain]);
 		expect((await call(ada, "DELETE", `/api/memory/scopes/${career}`)).status).toBe(200);
 		expect((await call(ada, "GET", `/api/agents/${reader}`)).body.memoryScopes).toEqual([]);
 	});
@@ -490,7 +489,7 @@ describe("diagnostics", () => {
 		expect((await call(ada, "GET", "/api/admin/diagnostics?kind=nope")).status).toBe(400);
 		expect((await call(ada, "GET", "/api/admin/diagnostics?since=soon")).status).toBe(400);
 		expect((await call(bob, "GET", "/api/admin/diagnostics")).status).toBe(403);
-		expect((await call(ada, "GET", "/api/admin/health")).body.deployment).toMatchObject({ publicUrlSet: true, approvalPolicy: "majordomo" });
+		expect((await call(ada, "GET", "/api/admin/health")).body.deployment).toMatchObject({ publicUrlSet: true, approvalPolicy: "explicit" });
 	});
 
 	it("keeps the cache trace of every call, and compares a chat's consecutive calls from them without saying what was asked", async () => {
@@ -717,7 +716,7 @@ describe("a utility model on a person's own Anthropic Messages endpoint", () => 
 });
 
 describe("an approval's card", () => {
-	it("carries the note the person left with their decision, the majordomo's own note, and what the action returned", () => {
+	it("carries the note the person left with their decision, the note an older release's majordomo left when it reviewed it, and what the action returned", () => {
 		const row = (more: object) => ({ id: "ap_1", tool: "http:request", public_chat_id: null, created_at: new Date(), expires_at: null, timeout_policy: "deny", decided_at: new Date(), via_standing_grant: null, ...more });
 		expect(webApproval(row({ state: "denied", decided_by: "user:s1", args: { summary: "GET x", note: "Not this week." } }))).toMatchObject({ status: "denied", note: "Not this week.", result: null, args: { summary: "GET x" } });
 		expect(webApproval(row({ state: "approved", decided_by: "user:s1", args: { result: "200 ok" } }))).toMatchObject({ status: "approved", note: null, result: "200 ok" });
@@ -980,14 +979,14 @@ describe("joining, API tokens and the deployment screen", () => {
 
 	it("shows what the deployment's variables say, and what could not be read, never a made-up value", async () => {
 		const shown = (await ask(ada, "GET", "/api/admin/deployment")).body;
-		expect(shown.settings).toMatchObject({ registration: "open", registrationsPerAddress: 7, maxAccounts: 0, models: ["u1"], memoryLines: 96, imageModel: null, utilityModel: null, approvalPolicy: "majordomo" });
+		expect(shown.settings).toMatchObject({ registration: "open", registrationsPerAddress: 7, maxAccounts: 0, models: ["u1"], memoryLines: 96, imageModel: null, utilityModel: null, approvalPolicy: "explicit" });
 		const problems = Object.fromEntries((shown.variables as { name: string; problem: string | null }[]).filter((v) => v.problem).map((v) => [v.name, v.problem]));
 		expect(Object.keys(problems).sort()).toEqual(["PIM_APPROVAL_POLICY", "PIM_MAX_ACCOUNTS", "PIM_MEMORY_LINES"]);
 		expect((shown.variables as { name: string; value: string | null }[]).find((v) => v.name === "PIM_IMAGE_MODEL")?.value).toBe("off");
 	});
 });
 
-describe("the agents' rules and the majordomo", () => {
+describe("the agents' rules", () => {
 	let rules: Server;
 	let origin = "";
 	const call = async (token: string, method: string, path: string, body?: unknown) => {
@@ -1006,18 +1005,20 @@ describe("the agents' rules and the majordomo", () => {
 		delete process.env.PIM_AI_GATEWAY_MODELS;
 	});
 
-	it("keeps the majordomo's role and refuses to delete it, and gives each agent a name and a role of its own", async () => {
-		const [major] = (await call(bob, "GET", "/api/agents")).body.agents as { id: string; role: string; majordomo: boolean }[];
-		expect(major).toMatchObject({ majordomo: true, role: "Majordomo" });
-		expect((await call(bob, "DELETE", `/api/agents/${major!.id}`)).status).toBe(400);
-		expect((await call(bob, "PUT", `/api/agents/${major!.id}`, { name: "Jeeves", role: "Researcher" })).body).toMatchObject({ name: "Jeeves", role: "Majordomo" });
-		const first = await call(bob, "POST", "/api/agents", { name: "Dora", role: "Researcher" });
-		expect(first).toMatchObject({ status: 201, body: { name: "Dora", role: "Researcher" } });
+	it("makes every agent a peer: the default one is renamed and given a role like any other, and each agent has a name of its own, though roles may be shared", async () => {
+		const [first] = (await call(bob, "GET", "/api/agents")).body.agents as { id: string; role: string; default: boolean }[];
+		expect(first).toMatchObject({ default: true, role: "Pim" });
+		expect((await call(bob, "PUT", `/api/agents/${first!.id}`, { name: "Jeeves", role: "Researcher" })).body).toMatchObject({ name: "Jeeves", role: "Researcher", default: true });
+		const dora = await call(bob, "POST", "/api/agents", { name: "Dora", role: "Researcher" });
+		expect(dora).toMatchObject({ status: 201, body: { name: "Dora", role: "Researcher", default: false } });
 		expect((await call(bob, "POST", "/api/agents", { name: "dora", role: "Editor" })).status).toBe(409);
-		expect((await call(bob, "POST", "/api/agents", { name: "Grace", role: " researcher " })).status).toBe(409);
+		expect((await call(bob, "POST", "/api/agents", { name: "jeeves" })).status).toBe(409);
+		const grace = await call(bob, "POST", "/api/agents", { name: "Grace", role: " researcher " });
+		expect(grace).toMatchObject({ status: 201, body: { name: "Grace", role: "researcher" } });
 		expect((await call(bob, "POST", "/api/agents", { name: "Rocket", symbol: "rocket", color: "indigo" })).body).toMatchObject({ symbol: "rocket", color: "indigo" });
 		expect((await call(bob, "POST", "/api/agents", { name: "Runner", symbol: "🏃🏃" })).status).toBe(400);
-		expect((await call(bob, "DELETE", `/api/agents/${first.body.id}`)).status).toBeLessThan(300);
+		expect((await call(bob, "DELETE", `/api/agents/${dora.body.id}`)).status).toBeLessThan(300);
+		expect((await call(bob, "DELETE", `/api/agents/${grace.body.id}`)).status).toBeLessThan(300);
 	});
 
 	it("takes only connectors this Pim offers and fallback models that are choices", async () => {
@@ -1033,16 +1034,11 @@ describe("the agents' rules and the majordomo", () => {
 		expect((await call(bob, "PUT", "/api/model/fallbacks", { models: [] })).body).toEqual({ models: [] });
 	});
 
-	it("starts the majordomo's first chat only for a name, a title and a language it accepts, and greets in that language", async () => {
-		const owner = (await stack.admin.query("SELECT owner_id FROM pim_app.accounts WHERE username = 'bob'")).rows[0]?.owner_id as string | undefined;
-		for (const bad of [{ yourName: "Ana\nSouza" }, { yourName: "x".repeat(81) }, { locale: "Spanish!" }, { title: "x".repeat(101) }]) expect((await call(bob, "POST", "/api/majordomo", bad)).status).toBe(400);
-		expect((await call(bob, "GET", "/api/majordomo")).body).toMatchObject({ introduced: false });
-		const started = (await call(bob, "POST", "/api/majordomo", { yourName: "Anita", locale: "es", title: "Te damos la bienvenida, Anita" })).body;
-		expect(started).toMatchObject({ introduced: true, session: expect.any(String) });
-		const sent = (await stack.admin.query("SELECT payload->>'text' AS text FROM pim_app.accepted_commands WHERE public_chat_id = $1 AND kind = 'user_message'", [started.session])).rows[0]?.text as string;
-		expect(sent).toContain('Their name is Anita.');
-		expect(sent).toContain('"es"');
-		expect(owner).toBeTruthy();
+	it("keeps the name agents call the person only as one line, and the default agent only as one of the person's agents", async () => {
+		for (const bad of [{ yourName: "Ana\nSouza" }, { yourName: "x".repeat(81) }, { yourName: " " }, { defaultAgentId: 7 }]) expect((await call(bob, "PUT", "/api/settings", bad)).status).toBe(400);
+		expect((await call(bob, "PUT", "/api/settings", { defaultAgentId: "a_nobody" })).status).toBe(404);
+		expect((await call(bob, "PUT", "/api/settings", { yourName: "  Anita " })).body).toMatchObject({ yourName: "Anita" });
+		expect((await call(bob, "GET", "/api/settings")).body).toMatchObject({ yourName: "Anita", defaultAgentId: expect.any(String) });
 	});
 });
 

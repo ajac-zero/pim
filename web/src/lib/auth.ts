@@ -339,7 +339,7 @@ export const auth = {
     ),
   register: (input: {
     username: string;
-    /** What you'd like to be called: your majordomo greets you by it. */
+    /** What you'd like to be called: your agents call you by it. */
     name?: string;
     invite?: string;
     claim?: string;

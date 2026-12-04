@@ -1,6 +1,6 @@
-# Guests, circles, the admin's majordomo and the Gate's limits
+# Guests, circles, the admin's agents and the Gate's limits
 
-How guests of a shared bot, circles, the admin's majordomo and the Gate's limits work, where each lives and what it does not do.
+How guests of a shared bot, circles, the admin's agents and the Gate's limits work, where each lives and what it does not do.
 
 ## Guests of a shared bot (`@pim/app/guests`, `packages/server/src/guest-tools.ts`)
 
@@ -16,9 +16,9 @@ Only an admin shares an agent as a bot (`PUT /api/agents/:id/bot`, `admin:bots`)
 
 Circles answer in the web app's shape: up to 20 circles of up to 40-character names, 200 people in all, a person in at most one circle (adding moves them), `enabled` (pause), `memoryScopes`, members with when they came in. A new circle has every tool off. `GET/PUT /api/permissions` with `circle` set the host's Off/Ask/On for the circle (`tool_permissions`, audience `circle:<id>`); the host's own agents never read those rows. A member visits a host with `POST /api/visits/:username`: a chat in the member's own space (`visit_links`) whose `guest_call` is judged by the circle (member removed, circle paused, tool off, calls used: each refuses the next call).
 
-## The admin's majordomo (`admin-tools.ts`)
+## The admin's agents (`admin-tools.ts`)
 
-`admin_read` (any GET of `/api/admin/*`), `admin_write` (what can be undone) and `admin_write_approved` (every DELETE, providers and keys, compute, sign-in, setup links, invites, suspending: the admin approves each one, never a standing approval). Only the majordomo of an active admin has them; each call goes through the same route a screen does, with secrets stripped from the answer and a row in the audit log. `admin_audit` reads the log of those writes, `pim_diagnostics` and `pim_health` read `/api/admin/diagnostics` and `/api/admin/health`, and `ui_routes`, `ui_read`, `ui_write`, `ui_write_destructive` (asks the admin each time) and `ui_audit` do in the app what a person does through its own routes, never the admin API, credentials, the account, approvals' decisions or ui-state. `GET /api/admin/stats` (accounts by status, registrations in the last day, this admin's unused invites, accounts still being erased), paged `GET /api/admin/accounts` and one account by name (with its usage) are the admin API's reads for it.
+`admin_read` (any GET of `/api/admin/*`), `admin_write` (what can be undone) and `admin_write_approved` (every DELETE, providers and keys, compute, sign-in, setup links, invites, suspending: the admin approves each one, never a standing approval). Any permanent agent of an active admin has them, in a chat of its own (a temporary agent does not); each call goes through the same route a screen does, with secrets stripped from the answer and a row in the audit log (its actor is `agent:<the agent's id>`; an earlier release wrote `agent:majordomo`). `admin_audit` reads the log of those writes, `pim_diagnostics` and `pim_health` read `/api/admin/diagnostics` and `/api/admin/health`, and `ui_routes`, `ui_read`, `ui_write`, `ui_write_destructive` (asks the admin each time) and `ui_audit` do in the app what a person does through its own routes, never the admin API, credentials, the account, approvals' decisions or ui-state. `GET /api/admin/stats` (accounts by status, registrations in the last day, this admin's unused invites, accounts still being erased), paged `GET /api/admin/accounts` and one account by name (with its usage) are the admin API's reads for it.
 
 ## Built-in apps, shared providers, limits
 

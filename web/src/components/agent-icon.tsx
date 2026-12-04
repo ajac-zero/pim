@@ -16,7 +16,6 @@ import {
   ChevronRight,
   Code,
   Coffee,
-  Crown,
   Dog,
   Dumbbell,
   Flower2,
@@ -222,8 +221,7 @@ export function tileClass(color: string | null): string {
 /** Named icons are lowercase words; anything else the API keeps is an emoji. */
 const isIconName = (symbol: string) => /^[a-z][a-z0-9-]*$/.test(symbol);
 
-type Look = Pick<Agent, "id" | "icon" | "symbol" | "color"> &
-  Partial<Pick<Agent, "majordomo">>;
+type Look = Pick<Agent, "id" | "icon" | "symbol" | "color">;
 
 /** An agent's symbol alone: its emoji, or its icon, or a robot. */
 function Glyph({
@@ -274,25 +272,6 @@ export function AgentIcon({
   /** An image to show instead, such as one not uploaded yet. */
   src?: string;
 }) {
-  const { t } = useI18n();
-  if (tile && agent.majordomo) {
-    // The majordomo's tile wears a crown, ringed so it reads as cut out of the tile.
-    return (
-      <span className="relative inline-flex shrink-0">
-        <AgentIcon
-          agent={{ ...agent, majordomo: false }}
-          tile
-          className={className}
-          src={src}
-        />
-        <Crown
-          role="img"
-          aria-label={t("majordomoBadge")}
-          className="absolute -right-[14%] -bottom-[14%] size-[50%] fill-current text-yellow-400 drop-shadow-[0_0_1.5px_var(--background)]"
-        />
-      </span>
-    );
-  }
   if (src !== undefined || agent.icon !== null) {
     return (
       <img
@@ -322,6 +301,46 @@ export function AgentIcon({
       symbol={agent.symbol}
       className={cn(agent.color && COLORS[agent.color]?.text, className)}
     />
+  );
+}
+
+/**
+ * The tile of a temporary agent, which one of your agents spawned for a single
+ * task: a neutral tile with the first letter of its name and a dashed outline,
+ * since it has no look of its own. It is never one of your agents, so it has
+ * no page to open.
+ */
+export function TemporaryAgentIcon({
+  name,
+  className,
+}: {
+  name: string;
+  className?: string;
+}) {
+  const { t } = useI18n();
+  return (
+    <span
+      role="img"
+      aria-label={t("temporaryAgent")}
+      title={t("temporaryAgent")}
+      className={cn(
+        "flex shrink-0 select-none items-center justify-center rounded-lg border border-border border-dashed bg-muted text-muted-foreground",
+        className,
+      )}
+    >
+      <svg viewBox="0 0 24 24" className="size-[60%]" aria-hidden="true">
+        <text
+          x="12"
+          y="13"
+          fontSize="18"
+          fill="currentColor"
+          textAnchor="middle"
+          dominantBaseline="central"
+        >
+          {(Array.from(name.trim())[0] ?? "?").toUpperCase()}
+        </text>
+      </svg>
+    </span>
   );
 }
 

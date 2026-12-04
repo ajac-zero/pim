@@ -16,6 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "~/components/ui/select";
+import { defaultAgent } from "~/lib/agents";
 import {
   type Agent,
   type Circle,
@@ -32,10 +33,10 @@ export const memoryQuery = () => ({
 function useScopeLabel() {
   const { t } = useI18n();
   const { data: agents = [] } = useQuery(agentsQuery());
-  const majordomo = agents.find((agent) => agent.majordomo);
+  const fallback = defaultAgent(agents);
   return (scope: MemoryScopeInfo) =>
     scope.kind === "private"
-      ? t("memoryOnly", { name: majordomo?.name ?? "Pim" })
+      ? t("memoryOnly", { name: fallback?.name ?? "Pim" })
       : scope.kind === "everyone"
         ? t("memoryEveryone")
         : scope.kind === "former"
@@ -60,35 +61,29 @@ export function AgentMemoryField({
   return (
     <fieldset className="space-y-3">
       <legend>{t("memory")}</legend>
-      {agent.majordomo ? (
-        <p className="text-muted-foreground text-sm">{t("memoryEveryScope")}</p>
+      <ScopeChecks
+        scopes={[
+          { key: agent.memoryScope, name: t("memoryItsOwn") },
+          { key: "everyone", name: t("memoryEveryone") },
+        ]}
+        value={[agent.memoryScope, "everyone"]}
+        disabled
+      />
+      {error ? (
+        <p role="alert">{error.message}</p>
+      ) : !data ? (
+        <p>{t("loading")}</p>
       ) : (
         <>
           <ScopeChecks
-            scopes={[
-              { key: agent.memoryScope, name: t("memoryItsOwn") },
-              { key: "everyone", name: t("memoryEveryone") },
-            ]}
-            value={[agent.memoryScope, "everyone"]}
-            disabled
+            scopes={data.scopes.filter((scope) => scope.kind === "named")}
+            value={value}
+            onChange={onChange}
           />
-          {error ? (
-            <p role="alert">{error.message}</p>
-          ) : !data ? (
-            <p>{t("loading")}</p>
-          ) : (
-            <>
-              <ScopeChecks
-                scopes={data.scopes.filter((scope) => scope.kind === "named")}
-                value={value}
-                onChange={onChange}
-              />
-              {!data.scopes.some((scope) => scope.kind === "named") && (
-                <p className="text-muted-foreground text-sm">
-                  {t("memoryNoNamed")}
-                </p>
-              )}
-            </>
+          {!data.scopes.some((scope) => scope.kind === "named") && (
+            <p className="text-muted-foreground text-sm">
+              {t("memoryNoNamed")}
+            </p>
           )}
         </>
       )}

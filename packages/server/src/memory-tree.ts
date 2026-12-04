@@ -123,7 +123,7 @@ type Shown = { scope: string; lo: number; hi: number; id: string | null; text: s
 const lineOf = (row: Shown) => (row.id ? `[${row.id}] ${row.text}` : `#${row.scope}/${blockName([row.lo, row.hi])} ${row.text}`);
 
 /**
- * An agent's memory as its prompt shows it: each scope it reads (every scope where `scopes` is null, as the majordomo reads them), under a line naming it, sharing `lines`
+ * An agent's memory as its prompt shows it: each scope it reads (every scope where `scopes` is null), under a line naming it, sharing `lines`
  * lines. Empty when nothing is remembered.
  */
 export async function memoryView(db: RuntimeDb, ownerId: string, scopes: readonly string[] | null, lines: number, own?: string): Promise<string[]> {

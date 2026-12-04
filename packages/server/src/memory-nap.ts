@@ -2,9 +2,9 @@
  * The memory nap: while nobody is in a chat, a Runner reads what was said in it since it last napped there and keeps what is worth remembering as a memory, on the memory model.
  * The same loop summarizes the memory into its tree (v1's optmem nap, `src/extensions/optmem`; see `./memory-tree.ts`).
  *
- * - Which chats: those quiet for `PIM_MEMORY_NAP_IDLE_SECONDS` (default 600) that moved since their last nap (`pim_app.nap_candidates`, migrations 0647 and 0724, the one read across
- *   owners). Chats made for tasks, triggers, reviews and visits, archived and deleted chats are not napped.
- * - What it writes: one memory per chat, `m_nap_<hash of the chat>`, rewritten each time the chat is napped again, in the scope of the chat's agent (`everyone` for the majordomo).
+ * - Which chats: those quiet for `PIM_MEMORY_NAP_IDLE_SECONDS` (default 600) that moved since their last nap (`pim_app.nap_candidates`, migrations 0647, 0724 and 0726, the one read across
+ *   owners). Chats made for tasks (a temporary agent's, which has no memory, among them), triggers, reviews and visits, archived and deleted chats are not napped.
+ * - What it writes: one memory per chat, `m_nap_<hash of the chat>`, rewritten each time the chat is napped again, in the scope of the chat's agent (`everyone` when the person has no agent).
  *   The memory and the chat's `napped_at` are one transaction, so a nap that is repeated, or raced by another Runner, writes the same row and never a second memory.
  * - Which model: `complete` of the agent host (`PIM_MEMORY_MODEL`, else the utility model, else the chosen model). A chat whose model is unavailable or fails is tried again later, not
  *   marked; a chat with nothing worth keeping is marked and its memory, if it had one, forgotten.
@@ -97,10 +97,10 @@ export async function napPass(options: NapOptions, failed = new Map<string, numb
 			const keep = !/^NOTHING\b/i.test((answer ?? "").trim()) && first.trim() !== "";
 			const id = napMemoryId(chat.public_chat_id);
 			await app.db.owner(chat.owner_id, async (tx) => {
-				// A chat's own agent keeps what it learned in the agent's own scope; a migrated majordomo's is `private`.
+				// A chat's own agent keeps what it learned in the agent's own scope; a migrated agent's may be `private`.
 				const scope = await (async () => {
-					// A chat with no agent is the majordomo's.
-					const own = (await tx.query("SELECT id, config->>'memoryScope' AS scope FROM pim_app.agents WHERE deleted_at IS NULL AND id = coalesce($1, pim_app.majordomo_id())", [chat.agent_id])).rows[0];
+					// A chat with no agent is the default agent's.
+					const own = (await tx.query("SELECT id, config->>'memoryScope' AS scope FROM pim_app.agents WHERE deleted_at IS NULL AND id = coalesce($1, pim_app.default_agent_id())", [chat.agent_id])).rows[0];
 					return own ? ((own.scope as string | null) ?? `agent-${own.id}`) : "everyone";
 				})();
 				if (keep) {

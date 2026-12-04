@@ -16,7 +16,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { AppSidebar } from "~/components/app-sidebar";
+import { AppSidebar, ChatsPanel } from "~/components/app-sidebar";
 import { pim, type Session } from "~/lib/pim-api";
 import {
   accountQuery,
@@ -70,6 +70,11 @@ function setup({
   approvals = [] as unknown[],
   computer = { state: "offline", managed: false, computer: null } as unknown,
   at = "/",
+  projects = [{ id: "p", name: "Research", parentId: null }] as {
+    id: string;
+    name: string;
+    parentId: string | null;
+  }[],
 } = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
@@ -77,9 +82,7 @@ function setup({
   client.setQueryData(sessionsQuery().queryKey, sessions);
   client.setQueryData(approvalsQuery().queryKey, approvals as never);
   client.setQueryData(agentsQuery().queryKey, []);
-  client.setQueryData(projectsQuery().queryKey, [
-    { id: "p", name: "Research", parentId: null },
-  ]);
+  client.setQueryData(projectsQuery().queryKey, projects);
   client.setQueryData(extensionsQuery().queryKey, {} as never);
   client.setQueryData(computerQuery().queryKey, computer as never);
   client.setQueryData(accountQuery().queryKey, {
@@ -167,11 +170,14 @@ it("collapses the Chats list to its title, remembers it, and opens it again for 
   expect(localStorage.getItem("pim-sidebar-sections-collapsed")).toBe(
     '["chats"]',
   );
-  // Searching shows the matches without forgetting the choice.
+  // An empty search field leaves the list as it was; typing shows the matches without forgetting the choice.
   fireEvent.click(screen.getByRole("button", { name: "Search chats" }));
+  const input = await screen.findByRole("textbox");
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.change(input, { target: { value: "app" } });
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
   expect(nav.hidden).toBe(false);
-  fireEvent.keyDown(await screen.findByRole("textbox"), { key: "Escape" });
+  fireEvent.keyDown(input, { key: "Escape" });
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
 });
 
@@ -238,6 +244,253 @@ it("splits the height between Folders and Chats with a handle that keyboard and 
     fireEvent.click(toggle);
     expect(screen.getByRole("separator")).toBeTruthy();
   }
+});
+
+// How the DOM reports `flex: none`.
+const NONE = "0 0 auto";
+
+/** The element that holds a section's title and list, which the split sizes. */
+const slot = (section: "Folders" | "Chats") =>
+  screen
+    .getByRole("button", { name: new RegExp(`^${section}`) })
+    .closest<HTMLElement>("div[style]") as HTMLElement;
+
+it("stacks two collapsed sections at the top, and gives the open one the rest", async () => {
+  setup({ sessions: [chat("apples")] });
+  const folders = await screen.findByRole("button", { name: "Folders" });
+  const chats = screen.getByRole("button", { name: "Chats" });
+  // Both open: Folders is as tall as its list, and Chats takes the rest.
+  expect(slot("Chats").style.flex).toBe("1 1 0%");
+  fireEvent.click(chats);
+  // Folders open, Chats collapsed: Folders fills, and Chats stays at the bottom.
+  expect(slot("Folders").style.flex).toBe("1 1 0%");
+  expect(slot("Chats").style.flex).toBe(NONE);
+  fireEvent.click(folders);
+  // Both collapsed: Chats sits right under Folders, not at the bottom.
+  expect(slot("Folders").style.flex).toBe(NONE);
+  expect(slot("Chats").style.flex).toBe(NONE);
+  expect(slot("Chats").className).not.toContain("mt-auto");
+  expect(slot("Folders").nextElementSibling).toBe(slot("Chats"));
+  // Folders collapsed, Chats open: Chats fills.
+  fireEvent.click(chats);
+  expect(slot("Folders").style.flex).toBe(NONE);
+  expect(slot("Chats").style.flex).toBe("1 1 0%");
+});
+
+it("puts the search field above both sections, in the sidebar and in a drawer's list", async () => {
+  setup({ sessions: [chat("apples")] });
+  fireEvent.click(await screen.findByRole("button", { name: "Search chats" }));
+  const input = await screen.findByRole("textbox", { name: "Search chats" });
+  const before = (a: Node, b: Node) =>
+    Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  expect(before(input, screen.getByRole("region", { name: "Folders" }))).toBe(
+    true,
+  );
+  expect(before(input, screen.getByRole("navigation", { name: "Chats" }))).toBe(
+    true,
+  );
+  expect(
+    screen
+      .getByRole("navigation", { name: "Chats" })
+      .parentElement?.contains(input),
+  ).toBe(false);
+  cleanup();
+
+  // Without a header above it, the list has its own Search button.
+  const client = new QueryClient();
+  client.setQueryData(sessionsQuery().queryKey, [chat("apples")]);
+  client.setQueryData(projectsQuery().queryKey, []);
+  client.setQueryData(["coding", "threads"], []);
+  const root = createRootRoute({
+    component: () => <ChatsPanel awaitingApproval={new Set()} />,
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider
+        router={createRouter({
+          routeTree: root.addChildren([
+            createRoute({ getParentRoute: () => root, path: "/" }),
+          ]),
+          history: createMemoryHistory({ initialEntries: ["/"] }),
+        })}
+      />
+    </QueryClientProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Search chats" }));
+  const drawerInput = await screen.findByRole("textbox", {
+    name: "Search chats",
+  });
+  expect(
+    before(drawerInput, screen.getByRole("region", { name: "Folders" })),
+  ).toBe(true);
+  fireEvent.keyDown(drawerInput, { key: "Escape" });
+  expect(screen.queryByRole("textbox")).toBeNull();
+});
+
+/** What a drag carries, as the browser gives it to the drop target's events. */
+const drag = (data: Record<string, string> = {}) => ({
+  dataTransfer: {
+    types: Object.keys(data),
+    getData: (type: string) => data[type] ?? "",
+    setData: (type: string, value: string) => {
+      data[type] = value;
+    },
+  },
+});
+const CHAT = "application/x-pim-chat";
+const SECTION = "application/x-pim-sidebar-section";
+const lit = (element: HTMLElement) =>
+  element.className.includes("ring-primary");
+
+it("moves a chat into a folder it is dropped on, highlighting only the innermost folder and opening it", async () => {
+  const move = vi.spyOn(pim, "moveSession").mockResolvedValue(undefined);
+  localStorage.setItem("pim-folders-collapsed", '["c"]');
+  setup({
+    sessions: [chat("loose"), chat("filed", { projectId: "p" })],
+    projects: [
+      { id: "p", name: "Research", parentId: null },
+      { id: "c", name: "Papers", parentId: "p" },
+    ],
+  });
+  const parent = await screen.findByRole("region", { name: "Research" });
+  const child = within(parent).getByRole("region", { name: "Papers" });
+  const loose = screen.getByRole("link", { name: "loose" });
+  const data = { [CHAT]: "loose" };
+
+  // A drag that is not a chat is none of the folders' business.
+  fireEvent.dragOver(child, drag({ "text/plain": "x" }));
+  expect(lit(child)).toBe(false);
+
+  fireEvent.dragStart(loose, drag(data));
+  fireEvent.dragOver(parent, drag(data));
+  expect(lit(parent)).toBe(true);
+  fireEvent.dragOver(
+    within(child).getByRole("button", { name: /^Papers/ }),
+    drag(data),
+  );
+  expect(lit(child)).toBe(true);
+  expect(lit(parent)).toBe(false);
+  fireEvent.dragEnd(loose);
+  expect(lit(child)).toBe(false);
+
+  fireEvent.dragOver(child, drag(data));
+  fireEvent.drop(child, drag(data));
+  expect(lit(child)).toBe(false);
+  await waitFor(() => expect(move).toHaveBeenCalledWith("loose", "c"));
+  expect(move).toHaveBeenCalledTimes(1);
+  // The folder it went into was collapsed, and shows the chat now.
+  await waitFor(() =>
+    expect(
+      within(child)
+        .getByRole("button", { name: /^Papers/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("true"),
+  );
+
+  // A chat already in the folder stays where it is.
+  fireEvent.drop(parent, drag({ [CHAT]: "filed" }));
+  expect(move).toHaveBeenCalledTimes(1);
+  fireEvent.drop(parent, drag({ [CHAT]: "loose" }));
+  await waitFor(() => expect(move).toHaveBeenLastCalledWith("loose", "p"));
+});
+
+it("takes a chat out of its folder when it is dropped on Chats, collapsed or not", async () => {
+  const move = vi.spyOn(pim, "moveSession").mockResolvedValue(undefined);
+  setup({ sessions: [chat("loose"), chat("filed", { projectId: "p" })] });
+  const nav = await screen.findByRole("navigation", { name: "Chats" });
+  const toggle = screen.getByRole("button", { name: "Chats" });
+  const header = toggle.closest("div[draggable]") as HTMLElement;
+  const area = nav.parentElement as HTMLElement;
+
+  fireEvent.dragOver(nav, drag({ [CHAT]: "filed" }));
+  expect(lit(area)).toBe(true);
+  fireEvent.drop(nav, drag({ [CHAT]: "filed" }));
+  await waitFor(() => expect(move).toHaveBeenCalledWith("filed", null));
+  expect(lit(area)).toBe(false);
+
+  // A chat that is in no folder has nowhere to come out from.
+  fireEvent.drop(nav, drag({ [CHAT]: "loose" }));
+  expect(move).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(toggle);
+  fireEvent.dragOver(header, drag({ [CHAT]: "filed" }));
+  expect(lit(area)).toBe(true);
+  fireEvent.drop(header, drag({ [CHAT]: "filed" }));
+  await waitFor(() => expect(move).toHaveBeenCalledTimes(2));
+});
+
+it("swaps Folders and Chats when one's title is dropped on the other, and remembers the order", async () => {
+  const move = vi.spyOn(pim, "moveSession").mockResolvedValue(undefined);
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
+    height: 600,
+    top: 0,
+  } as DOMRect);
+  localStorage.setItem("pim-sidebar-split", "0.4");
+  setup({ sessions: [chat("apples")] });
+  const folders = await screen.findByRole("region", { name: "Folders" });
+  const chats = screen.getByRole("navigation", { name: "Chats" });
+  const header = (name: string) =>
+    screen
+      .getByRole("button", { name })
+      .closest("div[draggable]") as HTMLElement;
+  const first = () =>
+    screen.getAllByRole("button", { name: /^(Folders|Chats)$/ })[0]
+      ?.textContent;
+  expect(first()).toBe("Folders");
+  expect(header("Chats").getAttribute("draggable")).toBe("true");
+  expect(header("Folders").getAttribute("draggable")).toBe("true");
+
+  // A chat dragged over a section title is not a section, and a title dropped on itself changes nothing.
+  fireEvent.drop(folders, drag({ [CHAT]: "apples" }));
+  fireEvent.dragStart(header("Chats"), drag({}));
+  fireEvent.dragOver(header("Chats"), drag({ [SECTION]: "chats" }));
+  expect(lit(chats.parentElement?.parentElement as HTMLElement)).toBe(false);
+  fireEvent.drop(header("Chats"), drag({ [SECTION]: "chats" }));
+  expect(first()).toBe("Folders");
+  expect(move).not.toHaveBeenCalled();
+
+  fireEvent.dragOver(folders, drag({ [SECTION]: "chats" }));
+  expect(lit(folders)).toBe(true);
+  fireEvent.drop(folders, drag({ [SECTION]: "chats" }));
+  expect(lit(screen.getByRole("region", { name: "Folders" }))).toBe(false);
+  expect(first()).toBe("Chats");
+  expect(localStorage.getItem("pim-sidebar-sections-order")).toBe(
+    '["chats","folders"]',
+  );
+  // The divider, which sizes the bottom section, and collapsing work either way up.
+  expect(screen.getByRole("separator").getAttribute("aria-valuenow")).toBe(
+    "60",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Folders" }));
+  expect(screen.queryByRole("separator")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Folders" }));
+
+  // Dragging the other way puts them back.
+  fireEvent.dragEnd(header("Chats"));
+  fireEvent.dragStart(header("Folders"), drag({}));
+  fireEvent.drop(
+    screen.getByRole("navigation", { name: "Chats" }),
+    drag({ [SECTION]: "folders" }),
+  );
+  expect(first()).toBe("Folders");
+  fireEvent.dragEnd(header("Folders"));
+  fireEvent.dragStart(header("Chats"), drag({}));
+  fireEvent.drop(
+    screen.getByRole("region", { name: "Folders" }),
+    drag({ [SECTION]: "chats" }),
+  );
+  expect(first()).toBe("Chats");
+  cleanup();
+
+  // The order is there on the next visit, and a stored order that is not both sections is ignored.
+  setup({ sessions: [chat("apples")] });
+  await screen.findByRole("region", { name: "Folders" });
+  expect(first()).toBe("Chats");
+  cleanup();
+  localStorage.setItem("pim-sidebar-sections-order", '["chats","chats"]');
+  setup({ sessions: [chat("apples")] });
+  await screen.findByRole("region", { name: "Folders" });
+  expect(first()).toBe("Folders");
 });
 
 it("New chat opens the New chat dialog", async () => {

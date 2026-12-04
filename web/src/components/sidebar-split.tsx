@@ -17,84 +17,84 @@ import {
 } from "~/lib/sidebar-split";
 
 /**
- * The sidebar's Folders above its Chats, sharing the height between them.
- * A collapsed section shrinks to its title row and the other takes what it
- * leaves (Chats at the bottom). With both open, the line between them is a
- * handle the person drags to choose how much each gets; the choice is a
- * ratio kept in this browser. Until they choose, Folders is as tall as its
- * list, up to 40%, and Chats takes the rest. Each list scrolls on its own.
+ * The sidebar's two lists, one above the other, sharing the height between
+ * them; the person chooses which is on top. A collapsed list shrinks to its
+ * title row and the other takes what it leaves, so two collapsed lists stack
+ * at the top. With both open, the line between them is a handle the person
+ * drags to choose how much each gets; the choice is a ratio of the height
+ * kept in this browser. Until they choose, the top list is as tall as its
+ * content, up to 40%, and the bottom takes the rest. Each list scrolls on its
+ * own.
  */
 export function SidebarSplit({
-  foldersOpen,
-  chatsOpen,
-  folders,
-  chats,
+  topOpen,
+  bottomOpen,
+  top,
+  bottom,
 }: {
-  foldersOpen: boolean;
-  chatsOpen: boolean;
-  folders: ReactNode;
-  chats: ReactNode;
+  topOpen: boolean;
+  bottomOpen: boolean;
+  top: ReactNode;
+  bottom: ReactNode;
 }) {
   const { t } = useI18n();
   const wrap = useRef<HTMLDivElement>(null);
-  const top = useRef<HTMLDivElement>(null);
+  const topBox = useRef<HTMLDivElement>(null);
   const [stored, setStored] = useStoredSize("pim-sidebar-split", Number.NaN);
   const saved = validRatio(stored);
-  // The pixels the two sections share and Folders has now, for an unchosen split.
-  const [box, setBox] = useState({ total: 0, folders: 0 });
+  // The pixels the two sections share and the top one has now, for an unchosen split.
+  const [box, setBox] = useState({ total: 0, top: 0 });
   useLayoutEffect(() => {
     const measure = () =>
       setBox({
         total: wrap.current?.getBoundingClientRect().height ?? 0,
-        folders: top.current?.getBoundingClientRect().height ?? 0,
+        top: topBox.current?.getBoundingClientRect().height ?? 0,
       });
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     if (wrap.current) observer.observe(wrap.current);
-    if (top.current) observer.observe(top.current);
+    if (topBox.current) observer.observe(topBox.current);
     return () => observer.disconnect();
   }, []);
 
   const ratio = clampRatio(
     saved ??
-      (box.folders > 0 && box.total > 0
-        ? box.folders / box.total
-        : DEFAULT_RATIO),
+      (box.top > 0 && box.total > 0 ? box.top / box.total : DEFAULT_RATIO),
     box.total,
   );
   const { min, max } = ratioBounds(box.total);
-  // The handle sizes Chats, the section it sits on, as a percentage.
-  const chatsPercent = (1 - ratio) * 100;
+  // The handle sizes the bottom list, the one it sits on, as a percentage.
+  const bottomPercent = (1 - ratio) * 100;
 
-  const foldersStyle: CSSProperties = !foldersOpen
+  const topStyle: CSSProperties = !topOpen
     ? { flex: "none" }
-    : !chatsOpen
+    : !bottomOpen
       ? { flex: "1 1 0%" }
       : saved === null
         ? { flex: "0 1 auto", maxHeight: "40%" }
         : { flex: `${saved} 1 0%`, minHeight: SECTION_MIN };
-  const chatsStyle: CSSProperties = !chatsOpen
+  const bottomStyle: CSSProperties = !bottomOpen
     ? { flex: "none" }
-    : !foldersOpen || saved === null
+    : !topOpen || saved === null
       ? { flex: "1 1 0%" }
       : { flex: `${1 - saved} 1 0%`, minHeight: SECTION_MIN };
 
   return (
     <div ref={wrap} className="flex min-h-0 flex-1 flex-col">
-      <div ref={top} style={foldersStyle} className="flex min-h-0 flex-col">
-        {folders}
+      <div ref={topBox} style={topStyle} className="flex min-h-0 flex-col">
+        {top}
       </div>
       <div
-        style={chatsStyle}
-        className="relative mt-auto flex min-h-0 flex-col border-sidebar-border border-t"
+        style={bottomStyle}
+        className="relative flex min-h-0 flex-col border-sidebar-border border-t"
       >
         {/* Nothing to resize while either list is collapsed. */}
-        {foldersOpen && chatsOpen && (
+        {topOpen && bottomOpen && (
           <ResizeHandle
             label={t("resizeChatsList")}
             edge="top"
-            value={chatsPercent}
+            value={bottomPercent}
             min={(1 - max) * 100}
             max={(1 - min) * 100}
             step={4}
@@ -106,11 +106,11 @@ export function SidebarSplit({
               const area = wrap.current?.getBoundingClientRect();
               return area
                 ? (1 - ratioAt(y - area.top, area.height)) * 100
-                : chatsPercent;
+                : bottomPercent;
             }}
           />
         )}
-        {chats}
+        {bottom}
       </div>
     </div>
   );

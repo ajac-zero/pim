@@ -221,9 +221,9 @@ real("native and OAuth connectors", () => {
 		Object.assign(process.env, { GOOGLE_WORKSPACE_CLIENT_ID: "workspace-client", GOOGLE_WORKSPACE_CLIENT_SECRET: "workspace-secret" });
 		try {
 			const offered = Object.fromEntries((await directory()).filter((a) => google.includes(a.ref)).map((a) => [a.ref, a.url]));
-			// Every one at /mcp/v1self, where Pim asks before a tool with effects runs; People has no such endpoint.
+			// Every one at /mcp/v1, Google's primary endpoint, which asks through form elicitation.
 			expect(offered).toEqual({
-				...Object.fromEntries(["gmail", "calendar", "chat", "docs", "drive", "sheets", "slides", "tasks"].map((p) => [`pim.apps/${p === "gmail" ? p : `google-${p}`}`, `https://${p}mcp.googleapis.com/mcp/v1self`])),
+				...Object.fromEntries(["gmail", "calendar", "chat", "docs", "drive", "sheets", "slides", "tasks"].map((p) => [`pim.apps/${p === "gmail" ? p : `google-${p}`}`, `https://${p}mcp.googleapis.com/mcp/v1`])),
 				"pim.apps/google-contacts": "https://people.googleapis.com/mcp/v1",
 			});
 			expect(await refs()).not.toContain("pim.apps/github");
@@ -317,14 +317,14 @@ real("native and OAuth connectors", () => {
 		const finished = await service.finish(new URLSearchParams({ code: "code-1", state: gmail.authUrl.searchParams.get("state")! }), null);
 		expect(finished).toEqual({ name: "Gmail", id: gmail.id });
 		const exchange = googleLog.find((l) => l.url === "POST https://oauth2.googleapis.com/token")!.form!;
-		expect(Object.fromEntries(exchange)).toMatchObject({ grant_type: "authorization_code", client_id: "workspace-client", client_secret: "workspace-secret", redirect_uri: `${origin}/mcp/callback/apps`, resource: "https://gmailmcp.googleapis.com/mcp/v1self" });
+		expect(Object.fromEntries(exchange)).toMatchObject({ grant_type: "authorization_code", client_id: "workspace-client", client_secret: "workspace-secret", redirect_uri: `${origin}/mcp/callback/apps`, resource: "https://gmailmcp.googleapis.com/mcp/v1" });
 		expect((await service.list(ada, directory)).find((c) => c.id === gmail.id)).toMatchObject({ app: "pim.apps/gmail", state: "ready", error: null, tools: [{ name: "search_threads" }] });
 		const sealed = (await d.stack.admin.query("SELECT credential, status FROM pim_app.connectors WHERE id = $1", [gmail.id])).rows[0];
 		expect(sealed.status).toBe("connected");
 		expect(sealed.credential).not.toContain("google-refresh");
 		expect(JSON.parse(await openString(app.crypto, sealed.credential, `connector:${ownerId}/${gmail.id}`))).toMatchObject({ access_token: "google-access", refresh_token: "google-refresh", token_endpoint: "https://oauth2.googleapis.com/token", client_id: "workspace-client", client_secret: "workspace-secret" });
 		// The tools listed after sign-in carried the token.
-		expect(googleLog.filter((l) => l.url === "POST https://gmailmcp.googleapis.com/mcp/v1self").at(-1)!.auth).toBe("Bearer google-access");
+		expect(googleLog.filter((l) => l.url === "POST https://gmailmcp.googleapis.com/mcp/v1").at(-1)!.auth).toBe("Bearer google-access");
 		// Disconnecting one leaves Google's grant, which all nine share; erasing the account revokes it.
 		const revocations = () => googleLog.filter((l) => l.url === "POST https://oauth2.googleapis.com/revoke").map((l) => l.form!.get("token"));
 		for (const s of started) await service.disconnect(ada, s.id);

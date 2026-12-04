@@ -7,7 +7,7 @@ const gmail: DirectoryApp = {
   ref: "pim.apps/gmail",
   name: "Gmail",
   description: "Search and read email, and draft replies.",
-  url: "https://gmailmcp.googleapis.com/mcp/v1self",
+  url: "https://gmailmcp.googleapis.com/mcp/v1",
   custom: false,
   icon: null,
   category: "productivity",

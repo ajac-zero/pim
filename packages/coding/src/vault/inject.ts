@@ -1,4 +1,4 @@
-import { WORKSPACE_ROOT, type Workspace, WorkspaceFileError, type WorkspaceRef } from "../workspace/types";
+import { WORKSPACE_ROOT, type Workspace, WorkspaceFileError, type WorkspaceRef, workspaceRoot } from "../workspace/types";
 import { ArchiveError, type ArchiveFile, MAX_ARCHIVE_BYTES, packArchive } from "./archive";
 import { HARNESS_FILES, type Harness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
 import type { CodingVault, Ownership, VaultEntry } from "./vault";
@@ -22,14 +22,14 @@ import type { VaultWriteResult } from "./store";
 export const HARNESS_HOME = WORKSPACE_ROOT;
 
 /** Where a harness's config directory is in a workspace. */
-export function harnessConfigDir(harness: LoginHarness): string {
-	return `${HARNESS_HOME}/${HARNESS_FILES[harness].dir}`;
+export function harnessConfigDir(harness: LoginHarness, home = HARNESS_HOME): string {
+	return `${home}/${HARNESS_FILES[harness].dir}`;
 }
 
 /** The environment a harness run sets, so the CLI finds its config directory; none for an API-key harness, which keeps no files. */
-export function harnessEnv(harness: Harness): Record<string, string> {
+export function harnessEnv(harness: Harness, home = HARNESS_HOME): Record<string, string> {
 	if (!isLoginHarness(harness)) return {};
-	return { [HARNESS_FILES[harness].env]: harnessConfigDir(harness) };
+	return { [HARNESS_FILES[harness].env]: harnessConfigDir(harness, home) };
 }
 
 /** A workspace, and the person it is being used for. */
@@ -73,16 +73,17 @@ async function fingerprint(archive: Uint8Array): Promise<string> {
 
 /** Removes a harness's allowlisted files; a symlink is removed itself, never what it points to. */
 async function clear(workspace: Workspace, harness: LoginHarness): Promise<void> {
-	const home = await workspace.list(HARNESS_HOME);
+	const root = workspaceRoot(workspace);
+	const home = await workspace.list(root);
 	const dir = home.find((entry) => entry.name === HARNESS_FILES[harness].dir);
 	if (!dir) return;
 	if (dir.type !== "dir") {
-		await workspace.remove(harnessConfigDir(harness));
+		await workspace.remove(harnessConfigDir(harness, root));
 		return;
 	}
 	for (const path of HARNESS_FILES[harness].files) {
 		try {
-			await workspace.remove(`${harnessConfigDir(harness)}/${path}`);
+			await workspace.remove(`${harnessConfigDir(harness, root)}/${path}`);
 		} catch (error) {
 			if (!(error instanceof WorkspaceFileError)) throw error;
 		}
@@ -92,7 +93,7 @@ async function clear(workspace: Workspace, harness: LoginHarness): Promise<void>
 /** Writes an entry's files into the workspace, each moved into place whole (a CLI that reads one while it is replaced never sees half of it), and returns the fingerprint of what was written. */
 async function install(workspace: Workspace, harness: LoginHarness, entry: readonly ArchiveFile[]): Promise<string> {
 	const files = entry.map((file) => ({ ...file, mode: ownerOnly(file.mode) }));
-	for (const file of files) await workspace.writeFile(`${harnessConfigDir(harness)}/${file.path}`, file.data, file.mode);
+	for (const file of files) await workspace.writeFile(`${harnessConfigDir(harness, workspaceRoot(workspace))}/${file.path}`, file.data, file.mode);
 	return fingerprint(packArchive(files, HARNESS_FILES[harness].files));
 }
 
@@ -152,8 +153,9 @@ async function saveNewest(vault: CodingVault, restored: Restored, files: readonl
 
 /** The allowlisted files as the CLI left them, or a reason they can't be kept. */
 async function readBack(workspace: Workspace, harness: LoginHarness): Promise<ArchiveFile[] | { refused: string }> {
-	const dir = harnessConfigDir(harness);
-	const home = await workspace.list(HARNESS_HOME);
+	const root = workspaceRoot(workspace);
+	const dir = harnessConfigDir(harness, root);
+	const home = await workspace.list(root);
 	const entry = home.find((item) => item.name === HARNESS_FILES[harness].dir);
 	if (!entry) return [];
 	if (entry.type !== "dir") return { refused: "config directory isn't a directory" };

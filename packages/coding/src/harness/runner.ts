@@ -2,8 +2,8 @@ import { describeModelFailure, isModelFailure, MODEL_ERROR_MAX } from "../model-
 import { redact, redactSecrets } from "@pim/shared/redact";
 import { parseTestSummary, type TestRun } from "../tools/index";
 import type { Restored } from "../vault/inject";
-import { harnessEnv, HARNESS_HOME } from "../vault/inject";
-import { type Workspace, WorkspaceFileError } from "../workspace/types";
+import { harnessEnv } from "../vault/inject";
+import { type Workspace, WorkspaceFileError, workspaceRoot } from "../workspace/types";
 import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn, HarnessUsage } from "./types";
 
 /**
@@ -257,8 +257,11 @@ export class HarnessRunner {
 		return this.#interrupt();
 	}
 
-	async #execute(record: RunRecord, turn: HarnessTurn, timeoutMs: number | null): Promise<RunResult> {
+	async #execute(record: RunRecord, given: HarnessTurn, timeoutMs: number | null): Promise<RunResult> {
 		const { harness, workspace, auth } = this.#deps;
+		// The CLI's home, and its checkout under it, are the workspace's root.
+		const home = workspaceRoot(workspace);
+		const turn: HarnessTurn = { ...given, home };
 		const parser = harness.parser(turn);
 		this.#refused = false;
 		this.#progressed = false;
@@ -351,7 +354,7 @@ export class HarnessRunner {
 
 		const startedAt = Date.now();
 		if (!this.#aborted) {
-			const env = { HOME: HARNESS_HOME, ...harnessEnv(harness.id), ...harness.env, ...(auth.mode === "env" ? auth.env : {}) };
+			const env = { HOME: home, ...harnessEnv(harness.id, home), ...harness.env, ...harness.homeEnv?.(home), ...(auth.mode === "env" ? auth.env : {}) };
 			const grace = this.#deps.graceMs ?? INTERRUPT_GRACE_MS;
 			// The turn's own time limit, only when the thread has one.
 			const timer =
@@ -394,7 +397,7 @@ export class HarnessRunner {
 			try {
 				// The workspace's own timeout is the last resort, past the grace the CLI gets after SIGINT.
 				const execMs = timeoutMs === null ? UNLIMITED_EXEC_MS : timeoutMs + 2 * grace;
-				for await (const event of workspace.exec(harness.buildCommand(turn), { cwd: `${HARNESS_HOME}/repo`, env, timeoutMs: execMs, signal: this.#controller.signal })) {
+				for await (const event of workspace.exec(harness.buildCommand(turn), { cwd: `${home}/repo`, env, timeoutMs: execMs, signal: this.#controller.signal })) {
 					if (event.type === "stdout") for (const text of lines.push(event.data)) await line(text);
 					// Scrubbed as a whole before it is cut, so a secret split across chunks is found too.
 					else if (event.type === "stderr") seen.stderr = scrub(seen.stderr + event.data).slice(-STDERR_TAIL);
@@ -542,7 +545,7 @@ async function cleanUp(deps: Pick<RunnerDeps, "harness" | "credentials" | "lock"
 /** Sends a signal to the CLI by its session id; best-effort, as the process may be gone. */
 async function signal(deps: Pick<RunnerDeps, "harness" | "workspace">, sessionId: string, name: "INT" | "KILL"): Promise<void> {
 	try {
-		for await (const _ of deps.workspace.exec(deps.harness.signalCommand(sessionId, name), { timeoutMs: 10_000 })) {
+		for await (const _ of deps.workspace.exec(deps.harness.signalCommand(sessionId, name, workspaceRoot(deps.workspace)), { timeoutMs: 10_000 })) {
 		}
 	} catch (error) {
 		console.warn(JSON.stringify({ event: "pim.coding.harness_signal_failed", harness: deps.harness.id, signal: name, error: String(error) }));

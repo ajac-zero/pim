@@ -32,7 +32,6 @@ import type { CliHarness, HarnessEvent, HarnessFiles, HarnessParser, HarnessTurn
  */
 
 /** Where the repository is checked out, which Vibe works in. */
-const REPO = `${HARNESS_HOME}/repo`;
 
 /** Where Vibe keeps its sessions across turns: its home is new each run. */
 export const VIBE_SESSIONS = `${HARNESS_HOME}/.vibe-sessions`;
@@ -42,7 +41,7 @@ export const VIBE_SESSIONS = `${HARNESS_HOME}/.vibe-sessions`;
  * the output directory (`out/`). Named by the turn's session, so the
  * turn's process is found by it (`signalCommand`).
  */
-export const vibeRunDir = (sessionId: string) => `${HARNESS_HOME}/.pim-vibe/${sessionId.replace(/[^\w-]/g, "_")}`;
+export const vibeRunDir = (sessionId: string, home = HARNESS_HOME) => `${home}/.pim-vibe/${sessionId.replace(/[^\w-]/g, "_")}`;
 
 /**
  * Makes the run's directory anew and starts Vibe in it: `$1` is the
@@ -64,7 +63,8 @@ export const mistralVibe: CliHarness = {
 	id: "mistral-vibe",
 	name: "Mistral Vibe",
 	buildCommand(turn: HarnessTurn): string[] {
-		const dir = vibeRunDir(turn.sessionId);
+		const home = turn.home ?? HARNESS_HOME;
+		const dir = vibeRunDir(turn.sessionId, home);
 		return [
 			"/bin/sh",
 			"-c",
@@ -76,7 +76,7 @@ export const mistralVibe: CliHarness = {
 			"vibe",
 			...VIBE_FLAGS,
 			"--workdir",
-			REPO,
+			`${home}/repo`,
 			"--output-dir",
 			`${dir}/out`,
 			// Vibe refuses `--model` on a resumed session, which keeps the model it started with.
@@ -103,10 +103,11 @@ export const mistralVibe: CliHarness = {
 		VIBE_SHOW_GREETING: "false",
 		VIBE_ENABLE_NOTIFICATIONS: "false",
 	},
+	homeEnv: (home) => ({ VIBE_SESSION_LOGGING__SAVE_DIR: `${home}/.vibe-sessions` }),
 	// The model's API. Vibe also asks chat.mistral.ai for an organization's managed config, which the allowlist refuses; it goes on without.
 	egress: ["api.mistral.ai"],
 	// Each run's output directory is on Vibe's command line, named by the session the turn started with.
-	signalCommand: (sessionId, signal) => ["pkill", `-${signal}`, "-f", `${vibeRunDir(sessionId)}/out`],
+	signalCommand: (sessionId, signal, home) => ["pkill", `-${signal}`, "-f", `${vibeRunDir(sessionId, home)}/out`],
 	apiKeyEnv: "MISTRAL_API_KEY",
 };
 
@@ -139,14 +140,14 @@ const KEY_FAILURE = /invalid api key|missing mistral_api_key/i;
  * session cost and used before (`sessionBefore`).
  */
 export class VibeStreamParser implements HarnessParser {
-	readonly #turn: Pick<HarnessTurn, "sessionId" | "model" | "sessionBefore">;
+	readonly #turn: Pick<HarnessTurn, "sessionId" | "model" | "sessionBefore" | "home">;
 	readonly #model: string;
 	#sessionId: string | null = null;
 	/** Effects already written, so one printed again isn't written twice. */
 	readonly #settled = new Set<string>();
 
 	/** Reads the output of `turn`: the model it asked for, the run's directory, and the session's totals before it. */
-	constructor(turn: Pick<HarnessTurn, "sessionId" | "model" | "sessionBefore">) {
+	constructor(turn: Pick<HarnessTurn, "sessionId" | "model" | "sessionBefore" | "home">) {
 		this.#turn = turn;
 		this.#model = turn.model ?? "mistral-vibe";
 	}
@@ -257,7 +258,7 @@ export class VibeStreamParser implements HarnessParser {
 	 * an export there is no result, and the turn ends as the runner sees it.
 	 */
 	async finish(files: HarnessFiles): Promise<HarnessEvent[]> {
-		const dir = vibeRunDir(this.#turn.sessionId);
+		const dir = vibeRunDir(this.#turn.sessionId, this.#turn.home);
 		try {
 			const text = await files.read(`${dir}/out/export.json`);
 			if (text === null) return [];

@@ -2,6 +2,9 @@
 // from the broker or puts a credential in an argument or environment variable.
 export const WORKSPACE_GIT_AUTH_DIR = "/workspace/.config/pim/git";
 
+/** Where the helper and its grant are in a workspace whose files are under `root`. */
+export const workspaceGitAuthDir = (root: string): string => `${root}/.config/pim/git`;
+
 export const workspaceCredentialHelper = `import fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";

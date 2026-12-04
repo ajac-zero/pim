@@ -1,7 +1,7 @@
 // The conformance suite every workspace backend must pass. A backend's test file calls `runConformanceSuite` with a way to make a fresh provider; passing the same cases is what shows the loop is not tied to one backend. Cases that depend on an optional capability are registered as skipped, with the reason in their name, so a skip is always visible.
 
 import { afterEach, describe, expect, it } from "vitest";
-import { type ExecEvent, type LegacyWorkspace, WorkspaceCapacityError, WorkspaceNotFoundError, type LegacyWorkspaceProvider, type WorkspaceRef, type WorkspaceSpec, WorkspaceUnsupportedError } from "./types";
+import { type ExecEvent, type LegacyWorkspace, type Workspace, type WorkspaceProvider, WorkspaceCapacityError, WorkspaceNotFoundError, type LegacyWorkspaceProvider, type WorkspaceRef, type WorkspaceSpec, WorkspaceUnsupportedError } from "./types";
 
 export type ConformanceOptions = {
 	/** Fields of the spec to replace, such as the image a real backend needs. */
@@ -18,7 +18,7 @@ const decode = (data: Uint8Array) => new TextDecoder().decode(data);
 const encode = (text: string) => new TextEncoder().encode(text);
 
 /** Runs a command to its end and gathers what it printed. */
-async function run(workspace: LegacyWorkspace, cmd: string[], o: { timeoutMs?: number; signal?: AbortSignal; stdin?: string } = {}) {
+async function run(workspace: Workspace, cmd: string[], o: { timeoutMs?: number; signal?: AbortSignal; stdin?: string } = {}) {
 	const events: ExecEvent[] = [];
 	for await (const event of workspace.exec(cmd, { timeoutMs: 10_000, ...o })) events.push(event);
 	const exits = events.filter((event) => event.type === "exit");
@@ -26,6 +26,165 @@ async function run(workspace: LegacyWorkspace, cmd: string[], o: { timeoutMs?: n
 	expect(events[events.length - 1]).toBe(exits[0]);
 	const text = (type: "stdout" | "stderr") => events.map((event) => (event.type === type ? event.data : "")).join("");
 	return { stdout: text("stdout"), stderr: text("stderr"), exit: exits[0] as Extract<ExecEvent, { type: "exit" }> };
+}
+
+/** The cases every backend passes through the `Workspace` interface alone: commands, files and the confinement of paths. */
+function coreCases(open: () => Promise<{ workspace: Workspace }>): void {
+	it("streams stdout and stderr and reports the exit code", async () => {
+		const { workspace } = await open();
+		const result = await run(workspace, ["sh", "-c", "echo out; echo err >&2; exit 3"]);
+		expect(result.stdout).toBe("out\n");
+		expect(result.stderr).toBe("err\n");
+		expect(result.exit).toMatchObject({ code: 3 });
+		expect(result.exit.timedOut).toBeFalsy();
+		expect((await run(workspace, ["echo", "hi"])).exit.code).toBe(0);
+	});
+
+	it("passes stdin to the command", async () => {
+		const { workspace } = await open();
+		expect((await run(workspace, ["cat"], { stdin: "piped" })).stdout).toBe("piped");
+	});
+
+	it("kills a command that outlives its timeout and reports timedOut", async () => {
+		const { workspace } = await open();
+		const started = Date.now();
+		const { exit } = await run(workspace, ["sleep", "30"], { timeoutMs: 200 });
+		expect(exit).toMatchObject({ code: null, timedOut: true });
+		expect(Date.now() - started).toBeLessThan(5_000);
+	});
+
+	it("kills a command when its signal aborts, without reporting timedOut", async () => {
+		const { workspace } = await open();
+		const controller = new AbortController();
+		setTimeout(() => controller.abort(), 100);
+		const started = Date.now();
+		const { exit } = await run(workspace, ["sleep", "30"], { signal: controller.signal });
+		expect(exit.code).toBeNull();
+		expect(exit.timedOut).toBeFalsy();
+		expect(Date.now() - started).toBeLessThan(5_000);
+	});
+
+	it("round-trips files, binary data and modes, making parent directories", async () => {
+		const { workspace } = await open();
+		const binary = new Uint8Array([0, 255, 1, 254, 128, 10, 13]);
+		await workspace.writeFile("/workspace/a/b/blob.bin", binary, 0o755);
+		expect(Array.from(await workspace.readFile("a/b/blob.bin"))).toEqual(Array.from(binary));
+		expect((await workspace.stat("/workspace/a/b/blob.bin")).mode & 0o777).toBe(0o755);
+		await workspace.writeFile("note.txt", encode("héllo"));
+		expect(decode(await workspace.readFile("/workspace/note.txt"))).toBe("héllo");
+		expect((await run(workspace, ["cat", "note.txt"])).stdout).toBe("héllo");
+	});
+
+	it("lists, stats and removes", async () => {
+		const { workspace } = await open();
+		await workspace.writeFile("d/one.txt", encode("1"));
+		await workspace.writeFile("d/two.txt", encode("22"));
+		expect((await workspace.list("d")).map((entry) => entry.name)).toEqual(["one.txt", "two.txt"]);
+		expect(await workspace.stat("d/two.txt")).toMatchObject({ type: "file", size: 2 });
+		expect(await workspace.stat("d")).toMatchObject({ type: "dir" });
+		await workspace.remove("d/one.txt");
+		await expect(workspace.stat("d/one.txt")).rejects.toThrow();
+		await expect(workspace.readFile("d/one.txt")).rejects.toThrow();
+		await workspace.remove("d");
+		await expect(workspace.list("d")).rejects.toThrow();
+		await expect(workspace.remove("d")).rejects.toThrow();
+	});
+
+	it("rejects paths that leave /workspace", async () => {
+		const { workspace } = await open();
+		for (const path of ["/etc/passwd", "../etc/passwd", "/workspace/../etc/passwd", "a/../../x", "/workspace/.."]) {
+		await expect(workspace.readFile(path), path).rejects.toThrow();
+		await expect(workspace.writeFile(path, encode("x")), path).rejects.toThrow();
+		await expect(workspace.stat(path), path).rejects.toThrow();
+		await expect(workspace.remove(path), path).rejects.toThrow();
+		}
+		await expect(workspace.list("/")).rejects.toThrow();
+		await workspace.writeFile("inside/../ok.txt", encode("fine"));
+		expect(decode(await workspace.readFile("/workspace/ok.txt"))).toBe("fine");
+	});
+
+	it("rejects access through a symlink that points outside /workspace", async () => {
+		const { workspace } = await open();
+		expect((await run(workspace, ["ln", "-s", "/etc", "escape"])).exit.code).toBe(0);
+		expect((await run(workspace, ["ln", "-s", "/etc/hostname", "escape-file"])).exit.code).toBe(0);
+		await expect(workspace.readFile("escape/hostname")).rejects.toThrow();
+		await expect(workspace.readFile("escape-file")).rejects.toThrow();
+		await expect(workspace.writeFile("escape/planted", encode("x"))).rejects.toThrow();
+		await expect(workspace.list("escape")).rejects.toThrow();
+		// A link inside the workspace is fine, and removing a link leaves its target.
+		await workspace.writeFile("real.txt", encode("real"));
+		await run(workspace, ["ln", "-s", "real.txt", "inner"]);
+		expect(decode(await workspace.readFile("inner"))).toBe("real");
+		await workspace.remove("inner");
+		expect(decode(await workspace.readFile("real.txt"))).toBe("real");
+	});
+}
+
+/**
+ * The suite for a backend that is a plain `WorkspaceProvider` (OpenShell's, pim-coding-box's): sessions that are created and destroyed idempotently and listed, then the cases every workspace passes. What
+ * `LegacyWorkspaceProvider` adds (snapshots, suspension, keep-alive) is not asked of it.
+ */
+export function runWorkspaceConformance(name: string, makeProvider: () => WorkspaceProvider, opts: { spec?: Partial<Omit<WorkspaceSpec, "sessionId">> } = {}): void {
+	const created: { provider: WorkspaceProvider; ref: WorkspaceRef }[] = [];
+	let sessions = 0;
+
+	const specFor = (): WorkspaceSpec => ({
+		sessionId: `conformance-${++sessions}-${Math.random().toString(36).slice(2, 8)}`,
+		image: "default",
+		repo: { url: "https://example.test/repo.git", ref: "main", branch: "work" },
+		limits: { cpu: 1, memMiB: 256, diskMiB: 64, pids: 64, wallClockMin: 5 },
+		egress: { allow: [] },
+		gitAuth: { mode: "none" },
+		...opts.spec,
+	});
+
+	async function open(provider = makeProvider()) {
+		const spec = specFor();
+		const ref = await provider.create(spec);
+		created.push({ provider, ref });
+		const workspace = await provider.get(ref);
+		if (!workspace) throw new Error("A workspace that was just created could not be opened");
+		return { provider, spec, ref, workspace };
+	}
+
+	afterEach(async () => {
+		for (const { provider, ref } of created.splice(0)) await provider.destroy(ref);
+	});
+
+	describe(`workspace conformance: ${name}`, () => {
+		it("creates idempotently per session and destroys idempotently", async () => {
+			const { provider, spec, ref, workspace } = await open();
+			expect(await provider.create(spec)).toEqual(ref);
+			expect(await provider.list({ sessionId: spec.sessionId })).toMatchObject([{ ref, state: "running" }]);
+			await workspace.writeFile("kept.txt", encode("kept"));
+			// Creating again leaves the files alone.
+			await provider.create(spec);
+			expect(decode(await workspace.readFile("kept.txt"))).toBe("kept");
+			await provider.destroy(ref);
+			await provider.destroy(ref);
+			expect(await provider.get(ref)).toBeNull();
+			expect(await provider.list({ sessionId: spec.sessionId })).toEqual([]);
+		});
+
+		it("lists workspaces and narrows by session", async () => {
+			const first = await open();
+			const second = await open(first.provider);
+			const all = (await first.provider.list()).map((info) => info.ref.id);
+			expect(all).toEqual(expect.arrayContaining([first.ref.id, second.ref.id]));
+			expect((await first.provider.list({ sessionId: second.spec.sessionId })).map((info) => info.ref.id)).toEqual([second.ref.id]);
+		});
+
+		it("keeps the files of one workspace from another's", async () => {
+			const first = await open();
+			const second = await open(first.provider);
+			await first.workspace.writeFile("mine.txt", encode("first"));
+			await expect(second.workspace.readFile("mine.txt")).rejects.toThrow();
+			await expect(second.workspace.stat("mine.txt")).rejects.toThrow();
+			expect(first.workspace.root).not.toBe(second.workspace.root);
+		});
+
+		coreCases(async () => ({ workspace: (await open()).workspace }));
+	});
 }
 
 export function runConformanceSuite(name: string, makeProvider: () => LegacyWorkspaceProvider, opts: ConformanceOptions = {}): void {
@@ -80,94 +239,7 @@ export function runConformanceSuite(name: string, makeProvider: () => LegacyWork
 			expect((await first.provider.list({ sessionId: second.spec.sessionId })).map((info) => info.ref.id)).toEqual([second.ref.id]);
 		});
 
-		it("streams stdout and stderr and reports the exit code", async () => {
-			const { workspace } = await open();
-			const result = await run(workspace, ["sh", "-c", "echo out; echo err >&2; exit 3"]);
-			expect(result.stdout).toBe("out\n");
-			expect(result.stderr).toBe("err\n");
-			expect(result.exit).toMatchObject({ code: 3 });
-			expect(result.exit.timedOut).toBeFalsy();
-			expect((await run(workspace, ["echo", "hi"])).exit.code).toBe(0);
-		});
-
-		it("passes stdin to the command", async () => {
-			const { workspace } = await open();
-			expect((await run(workspace, ["cat"], { stdin: "piped" })).stdout).toBe("piped");
-		});
-
-		it("kills a command that outlives its timeout and reports timedOut", async () => {
-			const { workspace } = await open();
-			const started = Date.now();
-			const { exit } = await run(workspace, ["sleep", "30"], { timeoutMs: 200 });
-			expect(exit).toMatchObject({ code: null, timedOut: true });
-			expect(Date.now() - started).toBeLessThan(5_000);
-		});
-
-		it("kills a command when its signal aborts, without reporting timedOut", async () => {
-			const { workspace } = await open();
-			const controller = new AbortController();
-			setTimeout(() => controller.abort(), 100);
-			const started = Date.now();
-			const { exit } = await run(workspace, ["sleep", "30"], { signal: controller.signal });
-			expect(exit.code).toBeNull();
-			expect(exit.timedOut).toBeFalsy();
-			expect(Date.now() - started).toBeLessThan(5_000);
-		});
-
-		it("round-trips files, binary data and modes, making parent directories", async () => {
-			const { workspace } = await open();
-			const binary = new Uint8Array([0, 255, 1, 254, 128, 10, 13]);
-			await workspace.writeFile("/workspace/a/b/blob.bin", binary, 0o755);
-			expect(Array.from(await workspace.readFile("a/b/blob.bin"))).toEqual(Array.from(binary));
-			expect((await workspace.stat("/workspace/a/b/blob.bin")).mode & 0o777).toBe(0o755);
-			await workspace.writeFile("note.txt", encode("héllo"));
-			expect(decode(await workspace.readFile("/workspace/note.txt"))).toBe("héllo");
-			expect((await run(workspace, ["cat", "note.txt"])).stdout).toBe("héllo");
-		});
-
-		it("lists, stats and removes", async () => {
-			const { workspace } = await open();
-			await workspace.writeFile("d/one.txt", encode("1"));
-			await workspace.writeFile("d/two.txt", encode("22"));
-			expect((await workspace.list("d")).map((entry) => entry.name)).toEqual(["one.txt", "two.txt"]);
-			expect(await workspace.stat("d/two.txt")).toMatchObject({ type: "file", size: 2 });
-			expect(await workspace.stat("d")).toMatchObject({ type: "dir" });
-			await workspace.remove("d/one.txt");
-			await expect(workspace.stat("d/one.txt")).rejects.toThrow();
-			await expect(workspace.readFile("d/one.txt")).rejects.toThrow();
-			await workspace.remove("d");
-			await expect(workspace.list("d")).rejects.toThrow();
-			await expect(workspace.remove("d")).rejects.toThrow();
-		});
-
-		it("rejects paths that leave /workspace", async () => {
-			const { workspace } = await open();
-			for (const path of ["/etc/passwd", "../etc/passwd", "/workspace/../etc/passwd", "a/../../x", "/workspace/.."]) {
-				await expect(workspace.readFile(path), path).rejects.toThrow();
-				await expect(workspace.writeFile(path, encode("x")), path).rejects.toThrow();
-				await expect(workspace.stat(path), path).rejects.toThrow();
-				await expect(workspace.remove(path), path).rejects.toThrow();
-			}
-			await expect(workspace.list("/")).rejects.toThrow();
-			await workspace.writeFile("inside/../ok.txt", encode("fine"));
-			expect(decode(await workspace.readFile("/workspace/ok.txt"))).toBe("fine");
-		});
-
-		it("rejects access through a symlink that points outside /workspace", async () => {
-			const { workspace } = await open();
-			expect((await run(workspace, ["ln", "-s", "/etc", "escape"])).exit.code).toBe(0);
-			expect((await run(workspace, ["ln", "-s", "/etc/hostname", "escape-file"])).exit.code).toBe(0);
-			await expect(workspace.readFile("escape/hostname")).rejects.toThrow();
-			await expect(workspace.readFile("escape-file")).rejects.toThrow();
-			await expect(workspace.writeFile("escape/planted", encode("x"))).rejects.toThrow();
-			await expect(workspace.list("escape")).rejects.toThrow();
-			// A link inside the workspace is fine, and removing a link leaves its target.
-			await workspace.writeFile("real.txt", encode("real"));
-			await run(workspace, ["ln", "-s", "real.txt", "inner"]);
-			expect(decode(await workspace.readFile("inner"))).toBe("real");
-			await workspace.remove("inner");
-			expect(decode(await workspace.readFile("real.txt"))).toBe("real");
-		});
+		coreCases(async () => ({ workspace: (await open()).workspace }));
 
 		gated(opts.checkLimit !== undefined, "the suite was given no checkLimit hook", "enforces resource limits", async () => {
 			const provider = makeProvider();

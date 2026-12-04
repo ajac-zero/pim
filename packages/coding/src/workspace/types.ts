@@ -3,6 +3,9 @@
 /** Every path a workspace accepts is inside this directory. */
 export const WORKSPACE_ROOT = "/workspace";
 
+/** The directory a workspace's files live in: its own `root` on a backend that gives each session a directory of its own, `WORKSPACE_ROOT` everywhere else. */
+export const workspaceRoot = (ws?: { readonly root?: string } | null): string => ws?.root ?? WORKSPACE_ROOT;
+
 /** What a new workspace is made from and how far it may go. */
 export type WorkspaceSpec = {
 	/** The coding thread the workspace belongs to. Creating twice with one session id returns the same workspace. */
@@ -99,6 +102,8 @@ export type WorkspaceStatus = { state: WorkspaceState; diskBytes?: number; cpu?:
 
 /** One running workspace: what the harness runner, the pi tools, the vault and the git checkout use of it. A path is absolute or relative to `/workspace`; what a command or a path may reach is the backend's own confinement (OpenShell's Landlock policy), not a check here. */
 export interface Workspace {
+	/** The directory the workspace's files live in, when it is not `WORKSPACE_ROOT`: the backends that share one machine between sessions give each a directory of its own (`workspaceRoot`). */
+	readonly root?: string;
 	/** Runs a command, streaming its output and ending with one exit event. It never throws for a failing command; a non-zero exit is an event. Iterating starts the command and the timeout. */
 	exec(cmd: string[], o: ExecOptions): AsyncIterable<ExecEvent>;
 	/** Reads a whole file. Throws `WorkspaceFileError` when it does not exist or is a directory. */

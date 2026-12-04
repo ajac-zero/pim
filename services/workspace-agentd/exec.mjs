@@ -65,10 +65,11 @@ export function attach(run, res, after = 0) {
 
 // Runs `spec` and streams NDJSON events to `res`. Rejects with HttpError if the process cannot start.
 // `baseEnv` is agentd's environment without its own token. An exec with `spec.id` is kept in
-// `execs` until `detachMs` after it ends.
+// `execs` until `detachMs` after it ends. `onStart(run)` and `onEnd(run)` see each started exec: `run.kill()` ends its
+// process group as a timeout does, `run.killNow()` with SIGKILL at once, and `run.exited` settles once it is over.
 export async function runExec(spec, cwd, res, { baseEnv, maxOutputBytes, onStart, onEnd, execs, detachMs }) {
 	const kept = spec.id !== undefined
-	const run = { events: [], res: null, finished: false, kill: null, detachMs: kept ? detachMs : 0, detachTimer: null }
+	const run = { events: [], res: null, finished: false, kill: null, killNow: null, exited: null, detachMs: kept ? detachMs : 0, detachTimer: null }
 	if (kept) {
 		if (execs.has(spec.id)) throw new HttpError(409, 'exec_exists', `an exec with id ${spec.id} exists`)
 		execs.set(spec.id, run)
@@ -77,7 +78,8 @@ export async function runExec(spec, cwd, res, { baseEnv, maxOutputBytes, onStart
 		cwd,
 		env: { ...baseEnv, ...spec.env },
 		detached: true,
-		stdio: ['pipe', 'pipe', 'pipe'],
+		// Without stdin the command's is /dev/null, not an open pipe: a program that looks at its stdin to decide what to read (ripgrep, with no path) must not take a pipe for input.
+		stdio: [spec.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
 	})
 	try {
 		await new Promise((resolve, reject) => {
@@ -88,7 +90,6 @@ export async function runExec(spec, cwd, res, { baseEnv, maxOutputBytes, onStart
 		if (kept) execs.delete(spec.id)
 		throw e
 	}
-	onStart()
 	const pid = child.pid
 	let timedOut = false
 	let truncated = false
@@ -101,6 +102,9 @@ export async function runExec(spec, cwd, res, { baseEnv, maxOutputBytes, onStart
 		killTimer ??= setTimeout(() => killGroup(pid, 'SIGKILL'), KILL_GRACE_MS)
 	}
 	run.kill = kill
+	run.killNow = () => killGroup(pid, 'SIGKILL')
+	run.exited = new Promise((resolve) => child.once('close', resolve))
+	onStart(run)
 	const send = (event) => {
 		if (kept) run.events.push(event)
 		const r = run.res
@@ -138,8 +142,10 @@ export async function runExec(spec, cwd, res, { baseEnv, maxOutputBytes, onStart
 	pipe(child.stdout, 'stdout')
 	pipe(child.stderr, 'stderr')
 
-	child.stdin.on('error', () => {})
-	child.stdin.end(spec.stdin ?? '')
+	if (spec.stdin !== undefined) {
+		child.stdin.on('error', () => {})
+		child.stdin.end(spec.stdin)
+	}
 
 	child.once('exit', () => {
 		drainTimer = setTimeout(() => killGroup(pid, 'SIGKILL'), DRAIN_GRACE_MS)
@@ -156,7 +162,7 @@ export async function runExec(spec, cwd, res, { baseEnv, maxOutputBytes, onStart
 			run.res?.end()
 			// Kept a while, so a client that lost the end of the stream can still read it.
 			if (kept) setTimeout(() => execs.get(spec.id) === run && execs.delete(spec.id), detachMs).unref()
-			onEnd()
+			onEnd(run)
 			resolve()
 		})
 	})

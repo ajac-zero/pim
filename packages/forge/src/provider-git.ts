@@ -1,6 +1,8 @@
 // The real GitHost: `@pim/coding`'s GitProvider (the GitHub App or Gitea) behind Forge's port, and the broker's upstream resolver over the same providers.
 import { basicAuth, type GitProvider, type ProviderRegistry } from "@pim/coding/git-broker/provider";
+import { workspaceRoot } from "@pim/coding/workspace/types";
 import { type ComputeHandle, type ComputeProvider } from "./compute";
+import { repoDirOf } from "./git-checkout";
 import { deleteBranch, mergeBranch, pushBundle, type Remote } from "./gitops";
 import { ForgeError } from "./errors";
 import { type GitHost, type MergeOutcome, type PushOutcome } from "./ports";
@@ -88,8 +90,8 @@ export class ProviderGitHost implements GitHost {
 	async push(h: ComputeHandle, repoUrl: string, branch: string): Promise<PushOutcome> {
 		const { compute } = this.d;
 		if (!compute?.workspace) throw new ForgeError("workspace_not_running", "No sandbox to push from");
-		const repoDir = this.d.repoDir ?? "/workspace/repo";
-		const bundlePath = `${this.d.scratchDir ?? "/workspace"}/.pim-push.bundle`;
+		const repoDir = await repoDirOf(compute, h, this.d.repoDir);
+		const bundlePath = `${this.d.scratchDir ?? workspaceRoot(await compute.workspace(h))}/.pim-push.bundle`;
 		const head = (await compute.exec(h, ["git", "-C", repoDir, "rev-parse", "HEAD"])).stdout.trim();
 		if (!head) throw new ForgeError("nothing_to_push", "The workspace has no commits");
 		const { provider, repo } = this.resolve(repoUrl);

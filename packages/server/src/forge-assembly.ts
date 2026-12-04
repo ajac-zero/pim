@@ -1,7 +1,7 @@
 /**
  * Forge assembled from the process configuration, as far as the deployment configures it:
  *
- * - an OpenShell gateway (`PIM_OPENSHELL_GATEWAY`, see `./openshell.ts`) gives it a `ComputeProvider`, which runs the `pi` and vendor-CLI turns; without one a sandbox harness answers 503 and `amp` orbs still run;
+ * - an OpenShell gateway (`PIM_OPENSHELL_GATEWAY`, see `./openshell.ts`; or pim-coding-box, `PIM_CODING_BOX_URL`, see `./coding-provider.ts`) gives it a `ComputeProvider`, which runs the `pi` and vendor-CLI turns; without one a sandbox harness answers 503 and `amp` orbs still run;
  * - the person's harness logins and Amp key live in the vault, sealed under the deployment's keys (`PIM_KEK_*`), so Amp and the vendor CLIs need them;
  * - a git host: the GitHub App (`PIM_GITHUB_APP_ID`, `PIM_GITHUB_APP_PRIVATE_KEY` or `PIM_GITHUB_PRIVATE_KEY`) and/or Gitea (`PIM_GITEA_BASE_URL`, `PIM_GITEA_CLIENT_ID`, `PIM_GITEA_CLIENT_SECRET`), reached through `ProviderGitHost`; without one a thread can't be pushed or merged;
  * - Amp's origin is `PIM_AMP_BASE_URL` (https://ampcode.com).
@@ -51,7 +51,8 @@ import { ForgeVault } from "@pim/forge/vault";
 import { WorkspaceAgentComputeProvider } from "@pim/forge/workspace-agent";
 import { ForgeWorker } from "@pim/forge/worker";
 import type { Harness } from "@pim/forge/harnesses";
-import { harnessEgress, openShellProvider, workspaceEgress } from "./openshell.ts";
+import { codingIdleGraceMs, codingWorkspaceProvider } from "./coding-provider.ts";
+import { harnessEgress, workspaceEgress } from "./openshell.ts";
 import pg from "pg";
 
 type Env = Record<string, string | undefined>;
@@ -124,14 +125,14 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 	const store = new ForgeStore(db);
 	const authz = new Authz(db, opts.onApprovalFiled);
 	const clock = overrides.clock ?? Date.now;
-	const scheduler = new ForgeScheduler(db, store, clock);
+	const workspaces: WorkspaceProvider | null = overrides.workspaces !== undefined ? overrides.workspaces : codingWorkspaceProvider(env);
+	const scheduler = new ForgeScheduler(db, store, clock, codingIdleGraceMs(env, workspaces));
 	// Without a configured signing key a process signs with its own, so the broker tokens it issues die with it: fine for a trial, set one in a deployment.
 	const credentials = new Credentials(db, env.PIM_CODING_SIGNING_KEY ?? randomBytes(32).toString("base64url"), clock, opts.scoped ?? false);
 	const publicUrl = env.PIM_PUBLIC_URL ?? "";
 	// Where a workspace reaches the git broker: Pim's public address, or `PIM_CODING_BROKER_URL` where that isn't reachable from a workspace (a Compose stack with no public HTTPS address: `host.openshell.internal:<port>` of the published front door).
 	const brokerUrl = env.PIM_CODING_BROKER_URL || publicUrl;
 
-	const workspaces: WorkspaceProvider | null = overrides.workspaces !== undefined ? overrides.workspaces : openShellProvider(env);
 	const compute: ComputeProvider | null =
 		overrides.compute !== undefined
 			? overrides.compute

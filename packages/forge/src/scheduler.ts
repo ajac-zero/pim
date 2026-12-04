@@ -6,7 +6,7 @@ import { type ForgeStore } from "./store";
 
 /** A queued thread waits this long for a slot, is requeued once, and then fails. */
 export const QUEUE_DEADLINE_MS = 30 * 60_000;
-/** A held workspace with nothing to do keeps its slot this long. */
+/** A held workspace with nothing to do keeps its slot this long, unless the scheduler is given another grace (`PIM_CODING_IDLE_GRACE_MS`). */
 export const IDLE_SLOT_GRACE_MS = 2 * 60_000;
 /** A thread waiting for the person (a login) keeps its slot this long, as v1 held it. */
 export const WAITING_SLOT_GRACE_MS = 5 * 60_000;
@@ -28,6 +28,8 @@ export class ForgeScheduler {
 		private readonly db: Db,
 		private readonly store: ForgeStore,
 		readonly clock: () => number = Date.now,
+		/** How long a held workspace with nothing to do keeps its slot. */
+		readonly idleGraceMs: number = IDLE_SLOT_GRACE_MS,
 	) {}
 
 	private at = (ms: number) => new Date(ms);
@@ -248,8 +250,8 @@ export class ForgeScheduler {
 	}
 
 	/** The held workspace has nothing to do: its slot is released after the idle grace (`graceMs`, longer for a thread that waits for the person) unless work arrives. */
-	async markIdle(threadId: string, graceMs = IDLE_SLOT_GRACE_MS): Promise<void> {
-		await this.db.query("update pim_forge.forge_slots set idle_since = coalesce(idle_since, $2) where thread_id = $1", [threadId, this.at(this.clock() + graceMs - IDLE_SLOT_GRACE_MS)]);
+	async markIdle(threadId: string, graceMs = this.idleGraceMs): Promise<void> {
+		await this.db.query("update pim_forge.forge_slots set idle_since = coalesce(idle_since, $2) where thread_id = $1", [threadId, this.at(this.clock() + graceMs - this.idleGraceMs)]);
 	}
 
 	async markBusy(threadId: string): Promise<void> {
@@ -258,12 +260,12 @@ export class ForgeScheduler {
 
 	/** Threads whose slot has been idle for the grace period, oldest first; the worker gives their sandboxes back (`ForgeWorker.reap`), which frees the slots. */
 	async idleCandidates(): Promise<string[]> {
-		return (await this.db.query<Row>("select thread_id from pim_forge.forge_slots where idle_since is not null and idle_since <= $1 order by idle_since", [this.at(this.clock() - IDLE_SLOT_GRACE_MS)])).rows.map((r) => r.thread_id as string);
+		return (await this.db.query<Row>("select thread_id from pim_forge.forge_slots where idle_since is not null and idle_since <= $1 order by idle_since", [this.at(this.clock() - this.idleGraceMs)])).rows.map((r) => r.thread_id as string);
 	}
 
 	/** Releases every slot idle for the grace period; the caller also tears down those workspaces. */
 	async releaseIdle(): Promise<string[]> {
-		const due = (await this.db.query<Row>("select thread_id from pim_forge.forge_slots where idle_since is not null and idle_since <= $1", [this.at(this.clock() - IDLE_SLOT_GRACE_MS)])).rows.map((r) => r.thread_id as string);
+		const due = (await this.db.query<Row>("select thread_id from pim_forge.forge_slots where idle_since is not null and idle_since <= $1", [this.at(this.clock() - this.idleGraceMs)])).rows.map((r) => r.thread_id as string);
 		for (const id of due) await this.release(id, "idle");
 		return due;
 	}

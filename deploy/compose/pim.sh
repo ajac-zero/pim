@@ -17,10 +17,10 @@ if [ "${PIM_DEV:-}" = 1 ]; then
 	files="$files -f compose.dev.yaml"
 fi
 case "${1:-}" in update | update-web) ;; *)
-	# An .env from before celld has no S3 identity for it, and Compose refuses to start without one: make it once (a name that is already set is never changed). `update` does this when it calls
+	# An .env from before celld has no S3 identity for it, and one from before pim-coding-box has no token for it (agentd refuses to start without one); Compose refuses to start without the S3 identity: make them once (a name that is already set is never changed). `update` does this when it calls
 	# this script for the backup and the new stack, so a failed update still leaves .env as it was.
 	if [ -f .env ]; then
-		for key in CELLD_S3_ACCESS_KEY CELLD_S3_SECRET_KEY; do
+		for key in CELLD_S3_ACCESS_KEY CELLD_S3_SECRET_KEY PIM_CODING_BOX_TOKEN; do
 			grep -q "^$key=" .env || printf '\n%s=%s\n' "$key" "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> .env
 		done
 	fi

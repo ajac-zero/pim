@@ -16,7 +16,7 @@ import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage
  * alone, a repository's MCP server was started (checked with 0.167.0). So
  * every turn runs with
  *
- * - `-c projects={"/workspace/repo"={trust_level="untrusted"}}`: the
+ * - `-c projects={"<home>/repo"={trust_level="untrusted"}}`: the
  *   checkout is untrusted, so its config, hooks and rules stay off and
  *   nothing is written to mark it trusted;
  * - `--ignore-user-config`: `$CODEX_HOME/config.toml` isn't read either (the
@@ -37,11 +37,8 @@ import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage
  * sandbox` isn't used: it also skips the check that `-C` is a git checkout.
  */
 
-/** Where the repository is checked out, which Codex works in. */
-const REPO = `${HARNESS_HOME}/repo`;
-
-/** The CLI's flags that are the same every turn: JSONL output, and the trust and permission settings above. */
-export const CODEX_FLAGS: readonly string[] = [
+/** The CLI's flags that are the same every turn in a workspace whose home is `home`: JSONL output, and the trust and permission settings above. */
+export const codexFlags = (home: string): readonly string[] => [
 	"--json",
 	"--ignore-user-config",
 	"--ignore-rules",
@@ -50,13 +47,16 @@ export const CODEX_FLAGS: readonly string[] = [
 	"-c",
 	'approval_policy="never"',
 	"-c",
-	`projects={${JSON.stringify(REPO)}={trust_level="untrusted"}}`,
+	`projects={${JSON.stringify(`${home}/repo`)}={trust_level="untrusted"}}`,
 	// No usage analytics, so the workspace needs no host for them.
 	"-c",
 	"analytics.enabled=false",
 	"-C",
-	REPO,
+	`${home}/repo`,
 ];
+
+/** The flags in the `/workspace` home. */
+export const CODEX_FLAGS: readonly string[] = codexFlags(HARNESS_HOME);
 
 /** The file `-o` writes the turn's last message to, named by the session so the turn's process can be found by it. */
 export const lastMessageFile = (sessionId: string) => `/tmp/pim-codex-${sessionId}.txt`;
@@ -68,7 +68,7 @@ export const codex: CliHarness = {
 		return [
 			"codex",
 			"exec",
-			...CODEX_FLAGS,
+			...codexFlags(turn.home ?? HARNESS_HOME),
 			// Codex names a new session itself, after it starts; this puts the id Pim gave the turn on its command line, so
 			// `signalCommand` finds a first turn's process too.
 			"-o",

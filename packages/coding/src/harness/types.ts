@@ -29,6 +29,8 @@ export type HarnessTurn = {
 	 * `result` and `usage` count the whole session, as the other CLIs' do.
 	 */
 	readonly sessionBefore: { readonly costUsd: number; readonly usage: HarnessUsage | null };
+	/** The home the CLI runs with, which is the workspace's root (`workspaceRoot`); the checkout is `${home}/repo`. `/workspace` when absent. */
+	readonly home?: string;
 };
 
 /** How a CLI's usage is counted: tokens of one model response. */
@@ -143,6 +145,8 @@ export interface CliHarness {
 	readonly shellTool: string;
 	/** Environment the CLI always runs with, besides its config directory: such as turning its telemetry off. */
 	readonly env: Readonly<Record<string, string>>;
+	/** What of `env` names a path under the home, for a workspace whose home is not `/workspace`: replaces those entries. */
+	homeEnv?(home: string): Record<string, string>;
 	/** The hosts a workspace running it must reach, besides the git broker and package registries. */
 	readonly egress: readonly string[];
 	/**
@@ -150,7 +154,7 @@ export interface CliHarness {
 	 * session id on its command line: SIGINT ends the turn the way a person
 	 * pressing Ctrl-C does, so the CLI records it; SIGKILL when it doesn't.
 	 */
-	signalCommand(sessionId: string, signal: "INT" | "KILL"): string[];
+	signalCommand(sessionId: string, signal: "INT" | "KILL", home?: string): string[];
 	/**
 	 * For a CLI that keeps its sessions open on the vendor's site (Amp): the
 	 * command that closes the session's there, run in the workspace with the

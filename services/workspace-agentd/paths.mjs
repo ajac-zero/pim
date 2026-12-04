@@ -32,15 +32,18 @@ async function realpathLoose(target, depth = 0) {
 	}
 }
 
-// Confines workspace paths to a root. Paths may be absolute or relative to the root.
-export async function makeResolver(rootInput) {
+// Confines workspace paths to a root. Paths may be absolute or relative to the root. With `virtualRoot` (a session's
+// resolver: '/workspace'), that directory and what is under it name the same place under the root, so a path written
+// for the single-workspace layout means the same here.
+export async function makeResolver(rootInput, { virtualRoot } = {}) {
 	const root = await fs.realpath(path.resolve(rootInput))
-	const lexical = (input) => {
-		if (typeof input !== 'string' || input === '' || input.includes('\0')) {
+	const lexical = (given) => {
+		if (typeof given !== 'string' || given === '' || given.includes('\0')) {
 			throw new HttpError(400, 'bad_path', 'path must be a non-empty string')
 		}
+		const input = virtualRoot && (given === virtualRoot || given.startsWith(`${virtualRoot}/`)) ? root + given.slice(virtualRoot.length) : given
 		const abs = path.resolve(root, input)
-		if (!within(root, abs)) throw escape(input)
+		if (!within(root, abs)) throw escape(given)
 		return abs
 	}
 	return {

@@ -199,6 +199,14 @@ describe('sessions', () => {
 		assert.equal(await fs.readFile(path.join(root, '.tmp', 'from-tmp'), 'utf8'), 'tmp\n')
 	})
 
+	test("a command given no stdin gets /dev/null, not an open pipe (ripgrep with no path would search the pipe)", async () => {
+		await create('stdin-s')
+		const probe = ['sh', '-c', 'if [ -c /dev/stdin ]; then echo null; else echo open; fi']
+		assert.equal((await run('stdin-s', { cmd: probe })).out.trim(), 'null')
+		assert.equal((await run('stdin-s', { cmd: probe, stdin: '' })).out.trim(), 'open')
+		assert.equal((await run('stdin-s', { cmd: ['cat'], stdin: 'hi' })).out, 'hi')
+	})
+
 	test('deleting a session kills its running commands and no one elses, and removes its files', async () => {
 		const { root: a } = await create('del-a')
 		const { root: b } = await create('del-b')

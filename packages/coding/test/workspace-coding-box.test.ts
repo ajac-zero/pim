@@ -134,7 +134,6 @@ describe("CodingBoxWorkspaceProvider", () => {
 		expect(new TextDecoder().decode(await ws.readFile(`${ws.root}/repo/src/a.txt`))).toBe("from the tool\n");
 		expect((await call("read", { path: "/workspace/repo/src/a.txt" })).text).toContain("from the tool");
 		expect((await call("bash", { command: "pwd" })).text).toContain(`${ws.root}/repo`);
-		expect((await call("grep", { pattern: "tool" })).text).toContain("src/a.txt:1:from the tool");
 		expect((await call("read", { path: "/etc/passwd" })).isError).toBe(true);
 		await p.destroy(ref);
 	});

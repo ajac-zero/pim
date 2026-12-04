@@ -8,7 +8,7 @@
 <p align="center"><b>Self-hosted personal agents platform.</b></p>
 
 <p align="center">
-  <img src="docs/images/chat.png" alt="Ada tells her majordomo, Jeeves, that she signed up for the Lisbon Half Marathon. Jeeves hands the training plan to her Coach agent and the trip to her Atlas agent, and tells her what they came back with." width="100%">
+  <img src="docs/images/chat.png" alt="Ada tells her agent, Jeeves, that she signed up for the Lisbon Half Marathon. Jeeves hands the training plan to her Coach agent and the trip to her Atlas agent, and tells her what they came back with." width="100%">
 </p>
 
 Pim is an open-source home for personal agents that you run yourself. Each person on it gets a space of their own, with agents that remember what matters to them, keep working in the background, and ask before acting on the world. Run one for yourself, your family, your friends or a small team; their conversations, memories and files stay on infrastructure you control.
@@ -18,13 +18,13 @@ Pim is an open-source home for personal agents that you run yourself. Each perso
 Pim is [pi](https://github.com/earendil-works/pi), the agent harness it runs on, plus **m** for **multi**:
 
 - **Multiplayer.** One Pim serves everyone you invite. Each person has a private space, can let others talk to their agents through circles, and publishes agents and apps for the others to find. The admin can also share an agent as a public bot: anyone with its link signs up as a guest and chats with it, within daily limits on messages and tool calls, using only the tools the admin switches on, which run as the admin.
-- **Multiagent.** You talk with your majordomo, which hands work to your other agents and tells you what came back. Any agent can hand work to its contacts, others of your agents, working at once.
-- **Multidevice.** Use it on desktop or phone, with push notifications. Agents work on a computer you connect, bots use the API, and Claude, ChatGPT and other MCP clients can talk with your majordomo.
+- **Multiagent.** Your agents are peers: you talk with any of them, and any can hand work to your other agents, or to a temporary agent it starts for one task, working at once, and tells you what came back.
+- **Multidevice.** Use it on desktop or phone, with push notifications. Agents work on a computer you connect, bots use the API, and Claude, ChatGPT and other MCP clients can talk with your default agent.
 - **Multimodel.** Bring the models you want, hosted or local (see [Models](#models)).
 
 ## What your agents do
 
-- **Remember.** Long-term memory, after [OptMem](https://github.com/VictorTaelin/OptMem), in scopes: your majordomo knows everything, each other agent what you let it, and you can make any of it forget.
+- **Remember.** Long-term memory, after [OptMem](https://github.com/VictorTaelin/OptMem), in scopes: each agent has a scope of its own and shares what is for everyone, and what you let it read of the rest, and you can make any of it forget.
 - **Follow up.** Reminders and recurring work on a schedule.
 - **Make things.** Notes you and your agents write together, live, with diagrams and drawings in them, and pages and small React apps, each kept with every version: Pim Apps.
 - **Use your connectors and your computer.** GitHub, Linear, Notion and more than 30 other connectors over MCP; commands and a browser on a machine of yours, or on an Ubuntu desktop Pim keeps for you, which you use from the app and take over from your agents at any time.

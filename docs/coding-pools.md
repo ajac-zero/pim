@@ -34,7 +34,7 @@ Every slot release admits and notifies the next eligible queued thread immediate
 
 ## Admin routes and page
 
-The admin keeps the pools in Settings → Compute, under the compute providers, or through `/api/admin/coding/pools`, with the same sign-in and audit as the other admin routes (the admin's majordomo may read and write them; a delete asks the person first). Every write is kept as a `pim.sandbox_pool_*` event.
+The admin keeps the pools in Settings → Compute, under the compute providers, or through `/api/admin/coding/pools`, with the same sign-in and audit as the other admin routes (an admin's agents may read and write them; a delete asks the person first). Every write is kept as a `pim.sandbox_pool_*` event.
 
 - `GET /api/admin/coding/pools` lists each pool: `id`, `provider`, `size`, `priority`, `enabled`, its `config` with anything that looks like a credential left out, `providerAvailable`, `slots` (`held` and `free`), `queued` (threads queued for it by name) and `breaker` (`state` of `healthy`, `open` or `half_open`, and `retryAt`). The live fields are those of the admin's own space's scheduler, since each space keeps its own slots and breakers.
 - `POST` adds a pool and `PATCH /:id` changes its `size`, `priority`, `enabled`, `config` or `provider`; a pool's id never changes. `DELETE /:id` removes one, and threads already running in it go on until they stop. The id is a slug, the provider must be one this deployment has (a backend or a compute provider the admin added), `size` is a whole number from 1 to 1000 and `priority` a whole number. A duplicate id answers `409`.

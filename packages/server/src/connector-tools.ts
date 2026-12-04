@@ -4,6 +4,8 @@
  * a server's tools over streamable HTTP, and offers the agent the tools its person has not left off for it: `connector_tools` shows them with their inputs, and
  * `connector_call` calls one. A tool set to On runs; a tool set to Ask files an approval and parks until a person decides (as `http_request` does); a tool set to Off, as every
  * tool is until the person sets it for that agent, is neither offered to the model nor callable. A call that is not read-only is sent once: its outcome is on an external operation, so a replay does not send it again.
+ * Whatever a tool's permission, a server that wants the person's own approval of a call (MCP form elicitation, `./connector-elicitation.ts`) answers `input_required`: the call parks on
+ * an approval that carries the server's choices, and is sent again with the person's answer, once for each round the server asks.
  */
 import { Type } from "typebox";
 import { validateToolArguments } from "@earendil-works/pi-ai";
@@ -16,7 +18,8 @@ import type { EnvelopeCrypto } from "@pim/contracts/platform";
 import type { ExternalOperations } from "@pim/runtime/external";
 import { AuthRefused } from "./native/http.ts";
 import { CredentialRenewals, type OAuthBundle, parseCredential, runtimeStore, SignInLost } from "./connector-credential.ts";
-import { recordResult } from "./tool-approval.ts";
+import { type Decision, type Elicitation, ELICITATION_META, inputRequired, inputResponses, parseElicitation, refusalGuidance } from "./connector-elicitation.ts";
+import { recordResult, WAITING } from "./tool-approval.ts";
 import { clip, type ConnectorSkill, DEFAULT_TTL_MS, fileUri, frontmatterName, listSkills, readSkillResource, skillLines, skillRoot, VerificationError } from "./connector-skills.ts";
 import { endpointsOf, type Env, nativeApp } from "./native/native.ts";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
@@ -134,12 +137,13 @@ export async function withSession<T>(transport: Transport, url: string, bearer: 
 	}
 }
 
-export async function listTools(transport: Transport, url: string, bearer: string | null): Promise<McpTool[]> {
+/** The server's tools. `meta` is what a request says of the client (`ELICITATION_META`), for a caller that can answer a server's questions to a person. */
+export async function listTools(transport: Transport, url: string, bearer: string | null, meta?: object): Promise<McpTool[]> {
 	return withSession(transport, url, bearer, async (rpc) => {
 		const tools: McpTool[] = [];
 		let cursor: string | undefined;
 		for (let page = 0; page < 5; page++) {
-			const r = await rpc("tools/list", cursor ? { cursor } : {});
+			const r = await rpc("tools/list", { ...(cursor ? { cursor } : {}), ...(meta ? { _meta: meta } : {}) });
 			for (const t of r?.tools ?? []) if (typeof t?.name === "string") tools.push({ name: t.name, ...(t.description ? { description: String(t.description) } : {}), inputSchema: typeof t.inputSchema === "object" && t.inputSchema ? t.inputSchema : { type: "object", properties: {} }, ...(t.annotations ? { annotations: t.annotations } : {}) });
 			cursor = r?.nextCursor;
 			if (!cursor) break;
@@ -151,7 +155,7 @@ export async function listTools(transport: Transport, url: string, bearer: strin
 /** The Gate's tool discovery, over a real MCP session; what a server says about each tool (read-only, destructive) is kept for the permissions screen. */
 export function mcpFetchTools(transport: Transport): ToolFetcher {
 	return async (url, credential) =>
-		(await listTools(transport, url, credential ? parseCredential(credential).bearer : null)).map((t): DiscoveredTool => ({
+		(await listTools(transport, url, credential ? parseCredential(credential).bearer : null, ELICITATION_META)).map((t): DiscoveredTool => ({
 			name: t.name,
 			definition: toolDefinition(t),
 			...(t.description ? { description: t.description.slice(0, 500) } : {}),
@@ -232,6 +236,8 @@ export type ConnectorToolsDeps = {
 };
 
 const LISTED_FOR_MS = 30_000;
+/** How many times in a row a server may ask for approval of one call: a chain of more is a server that does not stop asking. */
+const MAX_ELICITATIONS = 4;
 
 export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistration[]; sections: PromptSection[]; /** What an agent reads of a connector's skills; `apps` are the connectors it works with. */ skills: { read(apps: readonly string[], connector: string, skill: string): Promise<Result>; readFile(apps: readonly string[], connector: string, skill: string, path: string): Promise<Result> } } {
 	const { ownerId, runtime, crypto } = deps;
@@ -271,7 +277,7 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 		const held = listed.get(key);
 		if (held && deps.now() - held.at < LISTED_FOR_MS) return held.tools;
 		// What the server lists now is what a permission is held to, so the digests kept for the permissions screen follow it.
-		const tools = withBearer(c, (bearer) => listTools(deps.transport, c.url ?? "", bearer)).then(async (live) => {
+		const tools = withBearer(c, (bearer) => listTools(deps.transport, c.url ?? "", bearer, ELICITATION_META)).then(async (live) => {
 			const digests = live.map((t) => ({ name: t.name, definition: toolDefinition(t) }));
 			await runtime.read(ownerId, "SELECT pim_app.runner_refresh_tool_digests($1, $2, $3::jsonb)", [ownerId, c.id, JSON.stringify(digests)]).catch(() => undefined);
 			return live;
@@ -398,7 +404,7 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 
 	const call = defineTool({
 		name: "connector_call",
-		description: "Call a tool of a connected service (see connector_tools for what is available). Arguments are the tool's own. A tool with effects may wait for the person's approval first, and is sent once.",
+		description: "Call a tool of a connected service (see connector_tools for what is available). Arguments are the tool's own. A tool with effects may wait for the person's approval first, and is sent once. The service may also ask the person to approve a call itself; that waits too.",
 		parameters: Type.Object({ connector: Type.String({ minLength: 1 }), tool: Type.String({ minLength: 1 }), arguments: Type.Optional(Type.Record(Type.String(), Type.Any())) }),
 		// Safe to replay because a call with effects is made once through its external operation, and a parked call must be replay-safe.
 		replay: "safe",
@@ -423,45 +429,96 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 					if (!app) return text("This Runner has no application database (PIM_APP_DATABASE_URL), so it cannot ask a person for approval.", true);
 					const chat = await deps.chatOf(api.conversationId);
 					const p = await deps.principalOf(app, chat);
-					// A person's decision, delivered as a signal that wakes this task; or a standing approval, which stands in for it.
-					const signal = (await runtime.read<{ payload: { approved?: boolean } }>(ownerId, "SELECT payload FROM pim_runtime.durable_signals WHERE owner_id = $1 AND task_id = $2 AND kind = 'approval' ORDER BY signal_id DESC LIMIT 1", [ownerId, taskId])).rows[0];
+					// A person's decision on this approval, delivered as a signal that wakes this task; or a standing approval, which stands in for it. A later approval of the same task (the server's own) has signals of its own.
+					const asked = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT id FROM pim_app.approvals WHERE tool = 'connector:call' AND args->>'taskId' = $1 LIMIT 1", [taskId])).rows[0]?.id)) as string | undefined;
+					const signal = asked ? (await runtime.read<{ payload: { approved?: boolean } }>(ownerId, "SELECT payload FROM pim_runtime.durable_signals WHERE owner_id = $1 AND task_id = $2 AND kind = 'approval' AND payload->>'approvalId' = $3 ORDER BY signal_id DESC LIMIT 1", [ownerId, taskId, asked])).rows[0] : undefined;
 					if (signal && signal.payload.approved !== true) return text("A person did not approve this call, so it was not made.", true);
 					if (!signal) {
-						const waiting = { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
-						const filed = await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT id FROM pim_app.approvals WHERE tool = 'connector:call' AND args->>'taskId' = $1 LIMIT 1", [taskId])).rows[0]?.id as string | undefined);
-						if (filed) return waiting;
+						if (asked) return WAITING;
 						const gate = await app.approvals.gate(p, { action: "connector:call", resource: { connector: c.id, tool: tool.name }, ...(chat ? { chatId: chat } : {}), args: { taskId, callId: api.callId, ...(agentId ? { agentId } : {}), connector: c.id, service: c.name, tool: tool.name, readOnly, arguments: redact(args.arguments), definition: toolDefinition(tool), ...(changed ? { changed: true, reason: `${c.name} changed this tool since you turned it On, so it asks again.` } : {}) }, timeoutMs: 24 * 3600_000, onTimeout: "deny", explicit: tool.annotations?.destructiveHint === true });
-						if (gate.outcome === "waiting") return waiting;
+						if (gate.outcome === "waiting") return WAITING;
 					}
 				}
 				const nativeTool = c.kind === "native" ? nativeApp(c.appRef ?? "")?.tools.find((t) => t.name === tool.name) : undefined;
 				const endpoints = endpointsOf(deps.env ?? process.env);
-				const run = nativeTool
-					? () => withCredential(c, async (credential) => ({ content: [{ type: "text", text: await nativeTool.execute(args.arguments ?? {}, { bearer: credential.bearer ?? "", endpoints, fetch: deps.transport.fetch }) }] }))
-					: () => withBearer(c, (bearer) => withSession(deps.transport, c.url ?? "", bearer, (rpc) => rpc("tools/call", { name: tool.name, arguments: args.arguments ?? {} }), 30_000));
-				if (readOnly) {
-					const result = await run();
-					return { output: resultContent(result), ...(result?.isError === true ? { isError: true } : {}) };
-				}
-				// A call with effects, once: its outcome is on the operation, so a replay or a new owner finds it there, and one in flight is reconciled, not made again.
-				const operationId = `connector:${deps.partitionId}:${taskId}`;
-				const op = await deps.ops.begin({ operationId, ownerId: deps.owner, partitionId: PartitionId.parse(deps.partitionId), taskId, toolName: "connector_call", capability: `connector:${c.id}`, idempotencyKey: `pim-${ownerId}-${deps.partitionId}-${taskId}` } as never);
-				if (op.state === "completed") return Array.isArray((op.receipt as any)?.content) ? { output: (op.receipt as any).content } : text(String((op.receipt as any)?.summary ?? "Done."));
-				if (op.state === "failed" || op.state === "cancelled") return text(`The call did not go through: ${String((op.receipt as any)?.error ?? op.state)}`, true);
-				if (op.state !== "pending") return text(`The call was started, but what became of it is not known (${op.state}). It was not made again; check with ${c.name} before asking again.`, true);
-				await deps.ops.transition(ownerId, operationId, "running");
-				try {
-					const result = await run();
-					const summary = resultText(result);
-					const content = resultContent(result);
-					// What the model was shown is kept on the operation, pictures included, so a replay shows the same.
-					await deps.ops.transition(ownerId, operationId, result?.isError === true ? "failed" : "completed", result?.isError === true ? { error: summary } : { summary, ...(content.some((part) => part.type === "image") ? { content } : {}) });
-					if (deps.app) await recordResult(deps.app, ownerId, "connector:call", taskId, summary);
-					return { output: content, ...(result?.isError === true ? { isError: true } : {}) };
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					await deps.ops.transition(ownerId, operationId, "needs_reconciliation", { error: message });
-					return text(`The call may or may not have reached ${c.name} (${message}). It was not made again; check with them before asking again.`, true);
+				/** One `tools/call`. The person can be asked through it (`ELICITATION_META`); a server that wants that answers `input_required`, and the call is made again with what they said. */
+				const run = (again?: { requestState?: unknown; inputResponses: Record<string, unknown> }) =>
+					nativeTool
+						? withCredential(c, async (credential) => ({ content: [{ type: "text", text: await nativeTool.execute(args.arguments ?? {}, { bearer: credential.bearer ?? "", endpoints, fetch: deps.transport.fetch }) }] }))
+						: withBearer(c, (bearer) => withSession(deps.transport, c.url ?? "", bearer, (rpc) => rpc("tools/call", { name: tool.name, arguments: args.arguments ?? {}, ...again, _meta: ELICITATION_META }), 30_000));
+				/** What a finished call says to the model: its content, and for a refusal the server reports, what to do about it. */
+				const answer = (result: any, summary: string) => {
+					const guidance = result?.isError === true ? refusalGuidance(result) : undefined;
+					return { content: [...resultContent(result), ...(guidance ? [{ type: "text", text: guidance } as Part] : [])], isError: result?.isError === true, summary: guidance ? `${summary}\n${guidance}` : summary };
+				};
+				/** One round of the call: it is finished, or the server asks the person something first. Each round of a call with effects is its own operation, so a replay finds what became of it and does not send it again. */
+				type Round = { done: Result } | { ask: Elicitation };
+				const step = async (round: number, again?: { requestState?: unknown; inputResponses: Record<string, unknown> }): Promise<Round> => {
+					const finished = (result: any): Round => {
+						const a = answer(result, resultText(result));
+						return { done: { output: a.content as never, ...(a.isError ? { isError: true } : {}) } };
+					};
+					if (readOnly) {
+						const result = await run(again);
+						if (!inputRequired(result)) return finished(result);
+						const asked = parseElicitation(result);
+						return typeof asked === "string" ? { done: text(asked, true) } : { ask: asked };
+					}
+					// A call with effects, once: its outcome is on the operation, so a replay or a new owner finds it there, and one in flight is reconciled, not made again.
+					const operationId = `connector:${deps.partitionId}:${taskId}${round ? `:r${round}` : ""}`;
+					const op = await deps.ops.begin({ operationId, ownerId: deps.owner, partitionId: PartitionId.parse(deps.partitionId), taskId, toolName: "connector_call", capability: `connector:${c.id}`, idempotencyKey: `pim-${ownerId}-${deps.partitionId}-${taskId}${round ? `-r${round}` : ""}` } as never);
+					const receipt = op.receipt as any;
+					if (op.state === "completed") return receipt?.elicitation ? { ask: receipt.elicitation as Elicitation } : { done: Array.isArray(receipt?.content) ? { output: receipt.content } : text(String(receipt?.summary ?? "Done.")) };
+					if (op.state === "failed" || op.state === "cancelled") return { done: text(`The call did not go through: ${String(receipt?.error ?? op.state)}`, true) };
+					if (op.state !== "pending") return { done: text(`The call was started, but what became of it is not known (${op.state}). It was not made again; check with ${c.name} before asking again.`, true) };
+					await deps.ops.transition(ownerId, operationId, "running");
+					try {
+						const result = await run(again);
+						if (inputRequired(result)) {
+							// The server paused before running the tool: nothing happened yet. The question is kept on the operation, so a replay asks it again without calling the server.
+							const asked = parseElicitation(result);
+							await (typeof asked === "string" ? deps.ops.transition(ownerId, operationId, "failed", { error: asked }) : deps.ops.transition(ownerId, operationId, "completed", { summary: "Waiting for the person's approval.", elicitation: asked }));
+							return typeof asked === "string" ? { done: text(asked, true) } : { ask: asked };
+						}
+						const a = answer(result, resultText(result));
+						// What the model was shown is kept on the operation, pictures included, so a replay shows the same.
+						await deps.ops.transition(ownerId, operationId, a.isError ? "failed" : "completed", a.isError ? { error: a.summary } : { summary: a.summary, ...(a.content.some((part) => part.type === "image") ? { content: a.content } : {}) });
+						if (deps.app) await recordResult(deps.app, ownerId, "connector:call", taskId, a.summary);
+						return { done: { output: a.content as never, ...(a.isError ? { isError: true } : {}) } };
+					} catch (error) {
+						const message = error instanceof Error ? error.message : String(error);
+						await deps.ops.transition(ownerId, operationId, "needs_reconciliation", { error: message });
+						return { done: text(`The call may or may not have reached ${c.name} (${message}). It was not made again; check with them before asking again.`, true) };
+					}
+				};
+				/** The person's decision on what the server asked in `round`: asked if it has not been, `WAITING` until they answer. */
+				const decision = async (round: number, ask: Elicitation): Promise<Decision | Result> => {
+					const app = deps.app;
+					if (!app) return text("This Runner has no application database (PIM_APP_DATABASE_URL), so it cannot ask a person for approval.", true);
+					const filed = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT id FROM pim_app.approvals WHERE tool = 'connector:elicit' AND args->>'taskId' = $1 AND args->>'round' = $2 LIMIT 1", [taskId, String(round)])).rows[0]?.id)) as string | undefined;
+					if (!filed) {
+						const chat = await deps.chatOf(api.conversationId);
+						// Always a person's own answer (`explicit`): neither the auto policy nor the majordomo answers for them what the service asked of them.
+						const gate = await app.approvals.gate(await deps.principalOf(app, chat), { action: "connector:elicit", resource: { connector: c.id, tool: tool.name }, ...(chat ? { chatId: chat } : {}), args: { taskId, callId: api.callId, round, ...(agentId ? { agentId } : {}), connector: c.id, service: c.name, tool: tool.name, arguments: redact(args.arguments), summary: `${c.name} asks you to approve ${tool.name}`, elicitation: ask }, timeoutMs: 24 * 3600_000, onTimeout: "deny", explicit: true });
+						return gate.outcome === "waiting" ? WAITING : { approved: true };
+					}
+					const signal = (await runtime.read<{ payload: { approved?: boolean } }>(ownerId, "SELECT payload FROM pim_runtime.durable_signals WHERE owner_id = $1 AND task_id = $2 AND kind = 'approval' AND payload->>'approvalId' = $3 ORDER BY signal_id DESC LIMIT 1", [ownerId, taskId, filed])).rows[0];
+					if (!signal) return WAITING;
+					const choice = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT args->>'choice' AS choice FROM pim_app.approvals WHERE id = $1", [filed])).rows[0]?.choice)) as string | undefined;
+					return { approved: signal.payload.approved === true, choice: choice ?? undefined };
+				};
+				let again: { requestState?: unknown; inputResponses: Record<string, unknown> } | undefined;
+				for (let round = 0; ; round++) {
+					const out = await step(round, again);
+					if ("done" in out) {
+						// What came of the call goes on the cards the server's questions filed, as it does on a tool's own.
+						if (round > 0 && deps.app) await recordResult(deps.app, ownerId, "connector:elicit", taskId, out.done.output.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"));
+						return out.done;
+					}
+					if (round >= MAX_ELICITATIONS) return text(`${c.name} asked for approval ${round + 1} times in a row, so the call was not made again.`, true);
+					const decided = await decision(round, out.ask);
+					if ("output" in decided) return decided;
+					again = { requestState: out.ask.requestState, inputResponses: inputResponses(out.ask, decided) };
 				}
 			} catch (error) {
 				return text(error instanceof Error ? error.message : String(error), true);

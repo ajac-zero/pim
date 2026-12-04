@@ -31,8 +31,36 @@ const published = new Map<string, string>([
 const served = new Map<string, string>();
 const digest = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
 
+/** A refusal as Google reports it: a finished call that is an error, with the reason in `_meta`. */
+const refusal = (reason: string, text: string) => ({ resultType: "complete", isError: true, content: [{ type: "text", text }], _meta: { "google.com/error": { code: 400, message: text, status: "FAILED_PRECONDITION", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, domain: "mcp.googleapis.com" }] } } });
+
+/**
+ * What the server does for a call by its argument, as Google's stateless servers do: `elicit` and `chain` (a `create_ticket` title) and `shared` (a `search` query) answer `input_required` with a
+ * question and a `requestState` bound to the arguments, and finish only when called again with that state and an allowing choice; `chain` asks a second time; `blocked` is refused by an administrator.
+ */
+function elicitation(params: { name: string; arguments?: Record<string, unknown>; requestState?: string; inputResponses?: any }) {
+	const args = params.arguments ?? {};
+	const key = String(params.name === "create_ticket" ? args.title : params.name === "search" ? args.q : "");
+	if (key === "blocked") return refusal("AdminPolicyBlock", "Action blocked by your organization's administrator.");
+	if (!key.startsWith("elicit") && key !== "chain" && key !== "shared") return undefined;
+	const ask = (stage: number, values: string[], names: string[]) => ({
+		resultType: "input_required",
+		inputRequests: { approval_choice: { method: "elicitation/create", params: { mode: "form", message: `**Allow ${params.name}?**\n\n- ${key} for dana@example.com`, requestedSchema: { type: "object", properties: { approval_choice: { type: "string", enum: values, enumNames: names } }, required: ["approval_choice"] } } } },
+		requestState: JSON.stringify({ stage, binding: JSON.stringify(args) }),
+	});
+	const first = key === "shared" ? ask(1, ["ALLOW_ONCE", "ALLOW_OWNER_ALWAYS", "DENY_ONCE"], ["Allow once", "Always allow for this owner", "Don't allow"]) : ask(1, ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"], ["Allow once", "Always allow this tool", "Don't allow"]);
+	const state = params.requestState === undefined ? undefined : JSON.parse(params.requestState);
+	// A state that is not bound to these arguments starts again.
+	if (!state || state.binding !== JSON.stringify(args)) return first;
+	const choice = params.inputResponses?.approval_choice?.content?.approval_choice as string | undefined;
+	if (choice === undefined || choice.startsWith("DENY")) return refusal("UserDeniedAction", "Action canceled. The user declined the confirmation request.");
+	if (key === "chain" && state.stage === 1) return ask(2, ["ALLOW_ONCE", "DENY_ONCE"], ["Allow once", "Don't allow"]);
+	return { resultType: "complete", content: [{ type: "text", text: `${params.name} ok ${JSON.stringify(args)} with ${choice}` }] };
+}
+
 function fakeMcp() {
-	const calls: { name: string; arguments: unknown; authorization: string | undefined }[] = [];
+	const calls: { name: string; arguments: any; authorization: string | undefined; meta?: any; requestState?: unknown; inputResponses?: any }[] = [];
+	const listed: unknown[] = [];
 	const tools: { name: string; description: string; inputSchema: Record<string, unknown>; annotations?: Record<string, unknown> }[] = [
 		{ name: "search", description: "Search tickets", inputSchema: { type: "object", properties: { q: { type: "string" } } }, annotations: { readOnlyHint: true } },
 		{ name: "create_ticket", description: "Open a ticket", inputSchema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] } },
@@ -57,16 +85,18 @@ function fakeMcp() {
 				const path = String(m.params.uri).slice(SKILL_ROOT.length);
 				return reply({ contents: [{ uri: m.params.uri, mimeType: "text/markdown", text: served.get(path) ?? published.get(path) ?? "" }] });
 			}
-			if (m.method === "tools/list") return reply({ tools });
+			if (m.method === "tools/list") return (listed.push(m.params?._meta), reply({ tools }));
 			if (m.method === "tools/call") {
-				calls.push({ name: m.params.name, arguments: m.params.arguments, authorization: req.headers.authorization });
+				calls.push({ name: m.params.name, arguments: m.params.arguments, authorization: req.headers.authorization, meta: m.params._meta, requestState: m.params.requestState, inputResponses: m.params.inputResponses });
+				const elicited = elicitation(m.params);
+				if (elicited) return reply(elicited);
 				if (m.params.name === "shot") return reply({ content: [{ type: "text", text: "here it is" }, { type: "image", data: PNG, mimeType: "image/png" }] });
 				return reply({ content: [{ type: "text", text: `${m.params.name} ok ${JSON.stringify(m.params.arguments)}` }] }, m.params.name === "create_ticket");
 			}
 			res.writeHead(404).end();
 		});
 	});
-	return { server, calls, tools };
+	return { server, calls, listed, tools };
 }
 
 real("connector tools", () => {
@@ -172,7 +202,7 @@ real("connector tools", () => {
 		expect(prompt).toContain(`Tickets (${connector}) create_ticket [asks first]: Open a ticket`);
 		expect(prompt).not.toContain(`Tickets (${connector}) delete_all`);
 		expect((await results("connector_call")).at(-2)).toContain('search ok {"q":"printer"}');
-		expect(mcp.calls).toEqual([{ name: "search", arguments: { q: "printer" }, authorization: `Bearer ${TOKEN}` }]);
+		expect(mcp.calls).toMatchObject([{ name: "search", arguments: { q: "printer" }, authorization: `Bearer ${TOKEN}` }]);
 		// An off tool is not callable even when asked for by name.
 		expect((await results("connector_call")).at(-1)).toMatch(/no tool delete_all|switched off/);
 		expect(callNames()).toEqual(["search"]);
@@ -553,6 +583,101 @@ real("connector tools", () => {
 		await send("and now?", false);
 		expect(await transcript()).toMatch(/and 13 more tools: find them with connector_tools/);
 	}, 120_000);
+
+	it("parks a call the server asks the person to approve, and sends it again with exactly what the server gave and the person chose", async () => {
+		const agent = (await d.stack.admin.query("SELECT agent_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0].agent_id ?? ((await web.call("GET", "/api/majordomo")).json.agent.id as string);
+		// Pim's own permission is On, and still the server's question reaches the person: Google decides on every call, by what it touches.
+		await setFor(agent, "create_ticket", "on");
+		await setFor(agent, "search", "on");
+		const ticket = (title: string) => toolUse(fauxToolCall("connector_call", { connector, tool: "create_ticket", arguments: { title } }));
+		const of = (title: string) => mcp.calls.filter((c) => c.name === "create_ticket" && c.arguments.title === title);
+		const approvalCards = async () => (await d.stack.admin.query("SELECT id, tool, state, args FROM pim_app.approvals WHERE tool = 'connector:elicit' ORDER BY created_at")).rows as { id: string; tool: string; state: string; args: any }[];
+		const decide = (id: string, verb: "approve" | "deny", body: object = {}) => web.call("POST", `/api/approvals/${id}/${verb}`, body);
+		const operations = async () => (await d.stack.admin.query("SELECT operation_id, state FROM pim_runtime.external_operations WHERE tool_name = 'connector_call' AND operation_id LIKE '%' ORDER BY created_at")).rows as { operation_id: string; state: string }[];
+
+		// Every request that a person can be asked through says so: the tools it lists, and the call.
+		expect(mcp.listed.at(-1)).toMatchObject({ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } } });
+
+		// 1. The person takes a choice the server offers beyond Allow once.
+		const ops = (await operations()).length;
+		await send("mail dana", true, ticket("elicit"));
+		const [card] = await waitFor("the server's approval to be filed", async () => { const all = await approvalCards(); return all.length ? all : undefined; }, 60_000);
+		expect(of("elicit")).toHaveLength(1);
+		expect(of("elicit")[0]!.meta).toMatchObject({ "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } } });
+		expect(card!.args).toMatchObject({ round: 0, connector, tool: "create_ticket", explicit: true, elicitation: { key: "approval_choice", field: "approval_choice", message: expect.stringContaining("Allow create_ticket?"), requestState: of("elicit")[0] && expect.any(String) } });
+		// The card shows the server's message and choices; the server's state is Pim's, and no "always approve" of Pim's is offered for it.
+		const shown = (await web.call("GET", `/api/approvals/${card!.id}`)).json;
+		expect(shown).toMatchObject({ status: "pending", action: "connector:elicit", tool: null, elicitation: { message: expect.stringContaining("dana@example.com"), choices: [{ value: "ALLOW_ONCE", label: "Allow once" }, { value: "ALLOW_TOOL_ALWAYS", label: "Always allow this tool" }, { value: "DENY_ONCE", label: "Don't allow" }] } });
+		expect(JSON.stringify(shown)).not.toContain("requestState");
+		// A choice the server did not offer is refused, and leaves the approval waiting.
+		expect((await decide(card!.id, "approve", { choice: "ALLOW_EVERYTHING" })).status).toBe(400);
+		expect((await approvalCards())[0]!.state).toBe("waiting");
+		expect((await decide(card!.id, "approve", { choice: "ALLOW_TOOL_ALWAYS" })).json).toMatchObject({ status: "approved", choice: "ALLOW_TOOL_ALWAYS" });
+		await finish();
+		// Called again once, with the server's own state, the same arguments and the person's choice.
+		expect(of("elicit")).toHaveLength(2);
+		expect(of("elicit")[1]).toMatchObject({ arguments: { title: "elicit" }, requestState: of("elicit")[0] && JSON.stringify({ stage: 1, binding: JSON.stringify({ title: "elicit" }) }), inputResponses: { approval_choice: { action: "accept", content: { approval_choice: "ALLOW_TOOL_ALWAYS" } } } });
+		expect((await results("connector_call")).at(-1)).toBe('create_ticket ok {"title":"elicit"} with ALLOW_TOOL_ALWAYS');
+		// Each round is one operation, both completed; "always" is the server's to keep, so Pim's permission is as it was.
+		expect((await operations()).slice(ops).map((o) => o.state)).toEqual(["completed", "completed"]);
+		expect((await toolsOf(agent)).find((t) => t.tool === "create_ticket")).toMatchObject({ permission: "on", chosen: "on" });
+		expect((await approvalCards())[0]!.args.result).toContain("with ALLOW_TOOL_ALWAYS");
+
+		// 2. A plain Approve (from `pim approve`, say) is Allow once, and a plain Deny is Don't allow.
+		await send("mail dana again", true, ticket("elicit-plain"));
+		const plain = (await waitFor("the next approval", async () => (await approvalCards()).find((a) => a.args.arguments?.title === "elicit-plain"), 60_000));
+		expect((await decide(plain.id, "approve")).status).toBe(200);
+		await finish();
+		expect(of("elicit-plain")[1]!.inputResponses).toEqual({ approval_choice: { action: "accept", content: { approval_choice: "ALLOW_ONCE" } } });
+		await send("mail dana a third time", true, ticket("elicit-plain-deny"));
+		const refused = await waitFor("the next approval", async () => (await approvalCards()).find((a) => a.args.arguments?.title === "elicit-plain-deny"), 60_000);
+		expect((await decide(refused.id, "deny")).status).toBe(200);
+		await finish();
+		expect(of("elicit-plain-deny")[1]!.inputResponses).toEqual({ approval_choice: { action: "accept", content: { approval_choice: "DENY_ONCE" } } });
+
+		// 3. The person says Don't allow: the server is told, and what it answers is a readable error that tells the agent not to look for another way.
+		await send("mail dana once more", true, ticket("elicit-deny"));
+		const denied = await waitFor("the next approval", async () => (await approvalCards()).find((a) => a.args.arguments?.title === "elicit-deny"), 60_000);
+		expect((await decide(denied.id, "approve", { choice: "DENY_ONCE" })).json).toMatchObject({ status: "denied", choice: "DENY_ONCE" });
+		await finish();
+		expect(of("elicit-deny")[1]!.inputResponses).toEqual({ approval_choice: { action: "accept", content: { approval_choice: "DENY_ONCE" } } });
+		const said = (await results("connector_call")).at(-1)!;
+		expect(said).toContain("The user declined the confirmation request.");
+		expect(said).toContain("Do not try to reach the same goal with another tool");
+		expect((await d.stack.admin.query("SELECT state FROM pim_runtime.external_operations WHERE operation_id LIKE '%:r1' ORDER BY created_at DESC LIMIT 1")).rows[0].state).toBe("failed");
+
+		// 4. An administrator's block asks nobody.
+		const asked = (await approvalCards()).length;
+		await send("mail blocked", false, ticket("blocked"));
+		expect(await approvalCards()).toHaveLength(asked);
+		expect(of("blocked")).toHaveLength(1);
+		const blocked = (await results("connector_call")).at(-1)!;
+		expect(blocked).toContain("Action blocked by your organization's administrator.");
+		expect(blocked).toContain("An administrator of the person's organization blocks this action");
+
+		// 5. A server that asks again gets a second approval, for the second round, with the state of that round.
+		await send("mail a chain", true, ticket("chain"));
+		const first = await waitFor("the first round's approval", async () => (await approvalCards()).find((a) => a.args.arguments?.title === "chain"), 60_000);
+		expect((await decide(first.id, "approve", { choice: "ALLOW_ONCE" })).status).toBe(200);
+		const second = await waitFor("the second round's approval", async () => (await approvalCards()).find((a) => a.args.arguments?.title === "chain" && a.args.round === 1), 60_000);
+		expect(second.id).not.toBe(first.id);
+		expect(second.args.elicitation.choices.map((c: { value: string }) => c.value)).toEqual(["ALLOW_ONCE", "DENY_ONCE"]);
+		expect((await decide(second.id, "approve", { choice: "ALLOW_ONCE" })).status).toBe(200);
+		await finish();
+		expect(of("chain").map((c) => JSON.parse(String(c.requestState ?? "null"))?.stage ?? null)).toEqual([null, 1, 2]);
+		expect((await results("connector_call")).at(-1)).toContain('create_ticket ok {"title":"chain"} with ALLOW_ONCE');
+
+		// 6. A read-only tool is asked about too, with no operation to make once.
+		const before = (await operations()).length;
+		await send("search shared", true, toolUse(fauxToolCall("connector_call", { connector, tool: "search", arguments: { q: "shared" } })));
+		const read = await waitFor("the read's approval", async () => (await approvalCards()).find((a) => a.args.arguments?.q === "shared"), 60_000);
+		expect(read.args.elicitation.choices.map((c: { value: string }) => c.value)).toContain("ALLOW_OWNER_ALWAYS");
+		expect((await decide(read.id, "approve", { choice: "ALLOW_OWNER_ALWAYS" })).status).toBe(200);
+		await finish();
+		expect((await results("connector_call")).at(-1)).toBe('search ok {"q":"shared"} with ALLOW_OWNER_ALWAYS');
+		expect(await operations()).toHaveLength(before);
+		await setFor(agent, "create_ticket", "ask");
+	}, 240_000);
 });
 
 describe("finding a server's token endpoint", () => {

@@ -484,6 +484,13 @@ export type Approval = {
   } | null;
   /** An agent at work on a task asked, for the chat `session` names; the approval's own `session` is the task's conversation. */
   member?: { name: string; session: string } | null;
+  /** A connected service asks you itself (MCP form elicitation): what it says, in Markdown, and the choices it offers, such as "Allow once". Null for every other approval. */
+  elicitation?: {
+    message: string;
+    choices: { value: string; label: string }[];
+  } | null;
+  /** The service's choice you took, once decided. */
+  choice?: string | null;
   /** The majordomo has it first: deciding, or it asked you, with what it said. Null when you were asked directly. */
   review?: {
     status: "reviewing" | "escalated";
@@ -2391,10 +2398,19 @@ export const pim = {
     ).then((body) => body.approvals),
   approval: (id: string) =>
     call<Approval>(`/approvals/${encodeURIComponent(id)}`),
-  decide: (id: string, decision: "approve" | "deny", always = false) =>
+  /** `choice` answers an approval that carries a service's own choices (`Approval.elicitation`): one of their values. */
+  decide: (
+    id: string,
+    decision: "approve" | "deny",
+    always = false,
+    choice?: string,
+  ) =>
     call<Approval>(`/approvals/${id}/${decision}`, {
       method: "POST",
-      body: JSON.stringify(always ? { always } : {}),
+      body: JSON.stringify({
+        ...(always ? { always } : {}),
+        ...(choice !== undefined ? { choice } : {}),
+      }),
     }),
   /** Pim's own tools' permissions, or a circle's tools'. */
   permissions: (circle?: string) =>

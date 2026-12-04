@@ -853,10 +853,19 @@ export const ApprovalBlock = memo(function ApprovalBlock({
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const decide = useMutation({
-    mutationFn: (decision: "approve" | "deny" | "always") =>
-      decision === "always"
-        ? pim.decide(approval.id, "approve", true)
-        : pim.decide(approval.id, decision),
+    mutationFn: (
+      decision: "approve" | "deny" | "always" | { choice: string },
+    ) =>
+      typeof decision === "object"
+        ? pim.decide(
+            approval.id,
+            refuses({ value: decision.choice }) ? "deny" : "approve",
+            false,
+            decision.choice,
+          )
+        : decision === "always"
+          ? pim.decide(approval.id, "approve", true)
+          : pim.decide(approval.id, decision),
     onSuccess: (decided, decision) => {
       queryClient.setQueryData<Approval[]>(["approvals"], (approvals) =>
         approvals?.map((candidate) =>
@@ -933,77 +942,134 @@ export const ApprovalBlock = memo(function ApprovalBlock({
           </CollapsibleContent>
         </Collapsible>
       )}
-      <div className="mt-3 flex flex-wrap justify-end gap-2">
-        {/* The countdown sits on the button the timeout will press. */}
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => decide.mutate("deny")}
-          disabled={decide.isPending}
+      {approval.elicitation && (
+        <div
+          data-part="elicitation"
+          className="mt-2 max-h-72 overflow-y-auto rounded-lg border bg-muted/40 px-3 py-2 text-sm [overflow-wrap:anywhere]"
         >
-          {/* A guest's request waits a day: no countdown for that. */}
-          {approval.expiresAt !== null &&
-          approval.onTimeout === "deny" &&
-          !approval.requestedBy ? (
-            <CountdownRing
-              from={approval.createdAt}
-              until={approval.expiresAt}
-            />
-          ) : (
-            <X className="size-4" />
-          )}{" "}
-          {t("deny")}
-        </Button>
-        {/* Approve, with "always" one step away in its menu rather than a button of its own. */}
-        <div className="flex">
+          <Markdown text={approval.elicitation.message} />
+        </div>
+      )}
+      {approval.elicitation ? (
+        <ElicitationChoices
+          choices={approval.elicitation.choices}
+          disabled={decide.isPending}
+          onChoose={(choice) => decide.mutate({ choice })}
+        />
+      ) : (
+        <div className="mt-3 flex flex-wrap justify-end gap-2">
+          {/* The countdown sits on the button the timeout will press. */}
           <Button
             size="sm"
-            onClick={() => decide.mutate("approve")}
+            variant="outline"
+            onClick={() => decide.mutate("deny")}
             disabled={decide.isPending}
-            className={cn(approval.tool !== null && "rounded-r-none pr-3")}
           >
-            {approval.expiresAt !== null && approval.onTimeout !== "deny" ? (
+            {/* A guest's request waits a day: no countdown for that. */}
+            {approval.expiresAt !== null &&
+            approval.onTimeout === "deny" &&
+            !approval.requestedBy ? (
               <CountdownRing
                 from={approval.createdAt}
                 until={approval.expiresAt}
               />
             ) : (
-              <Check className="size-4" />
+              <X className="size-4" />
             )}{" "}
-            {t("approve")}
+            {t("deny")}
           </Button>
-          {approval.tool !== null && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  size="icon-sm"
-                  disabled={decide.isPending}
-                  aria-label={t("moreApprovalOptions")}
-                  className="rounded-l-none border-primary-foreground/20 border-l"
-                >
-                  <ChevronDown className="size-4" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem
-                  className="cursor-pointer"
-                  onSelect={() => decide.mutate("always")}
-                >
-                  <CheckCheck />{" "}
-                  {approval.requestedBy
-                    ? t("alwaysApproveForCircle", {
-                        circle: approval.requestedBy.circleName,
-                      })
-                    : t("alwaysApprove")}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
+          {/* Approve, with "always" one step away in its menu rather than a button of its own. */}
+          <div className="flex">
+            <Button
+              size="sm"
+              onClick={() => decide.mutate("approve")}
+              disabled={decide.isPending}
+              className={cn(approval.tool !== null && "rounded-r-none pr-3")}
+            >
+              {approval.expiresAt !== null && approval.onTimeout !== "deny" ? (
+                <CountdownRing
+                  from={approval.createdAt}
+                  until={approval.expiresAt}
+                />
+              ) : (
+                <Check className="size-4" />
+              )}{" "}
+              {t("approve")}
+            </Button>
+            {approval.tool !== null && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    size="icon-sm"
+                    disabled={decide.isPending}
+                    aria-label={t("moreApprovalOptions")}
+                    className="rounded-l-none border-primary-foreground/20 border-l"
+                  >
+                    <ChevronDown className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem
+                    className="cursor-pointer"
+                    onSelect={() => decide.mutate("always")}
+                  >
+                    <CheckCheck />{" "}
+                    {approval.requestedBy
+                      ? t("alwaysApproveForCircle", {
+                          circle: approval.requestedBy.circleName,
+                        })
+                      : t("alwaysApprove")}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </article>
   );
 });
+
+const refuses = (choice: { value: string }) => /^DENY/i.test(choice.value);
+
+/** The choices a connected service offers for its own question, as it sent them: the ones that refuse first and quiet, then the ways to allow, the first of them the main button. */
+function ElicitationChoices({
+  choices,
+  disabled,
+  onChoose,
+}: {
+  choices: { value: string; label: string }[];
+  disabled: boolean;
+  onChoose: (value: string) => void;
+}) {
+  const ordered = [
+    ...choices.filter(refuses),
+    ...choices.filter((c) => !refuses(c)),
+  ];
+  const main = choices.find((c) => !refuses(c));
+  return (
+    <div className="mt-3 flex flex-wrap justify-end gap-2">
+      {ordered.map((choice) => (
+        <Button
+          key={choice.value}
+          size="sm"
+          data-choice={choice.value}
+          variant={
+            refuses(choice)
+              ? "outline"
+              : choice === main
+                ? "default"
+                : "secondary"
+          }
+          onClick={() => onChoose(choice.value)}
+          disabled={disabled}
+        >
+          {choice.label}
+        </Button>
+      ))}
+    </div>
+  );
+}
 
 /** A ring that empties as `until` nears, with the seconds left inside (minutes, above 99 seconds). */
 function CountdownRing({ from, until }: { from: number; until: number }) {

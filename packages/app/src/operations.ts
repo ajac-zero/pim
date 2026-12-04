@@ -1,6 +1,6 @@
 import type { Principal } from "@pim/contracts/identity";
 import { type ExternalOperationRecord, type ExternalOperationState, operationSettled } from "@pim/contracts/runtime-seam";
-import { ConflictError, NotFoundError, RefusedError } from "./errors.ts";
+import { BadRequestError, ConflictError, NotFoundError, RefusedError } from "./errors.ts";
 import { Authorizer } from "./authz.ts";
 import { ownToolOf, type Permission } from "./tool-permissions.ts";
 import type { Db, Tx } from "./db.ts";
@@ -88,6 +88,9 @@ export class Operations {
 	}
 }
 
+/** Whether a choice of an MCP server's approval refuses the call: its `DENY_*` values, as Google Workspace names them (`DENY_ONCE`). */
+export const choiceDenies = (choice: string): boolean => /^DENY/i.test(choice);
+
 /** Human approvals. A standing approval (an auditable record) stands in for the person; without one a gated call files an approval and waits. */
 export class Approvals {
 	constructor(private readonly db: Db, private readonly authz = new Authorizer(db)) {}
@@ -143,13 +146,21 @@ export class Approvals {
 		});
 	}
 
-	/** A person decides, and may leave a note the agent reads with the decision. An agent cannot approve its own request. A late decision after a timeout is a conflict. */
-	async decide(p: Principal, approvalId: string, approve: boolean, note?: string): Promise<void> {
+	/**
+	 * A person decides, and may leave a note the agent reads with the decision. An agent cannot approve its own request. A late decision after a timeout is a conflict. An approval that
+	 * carries the server's own choices (`args.elicitation`, from MCP form elicitation) may be decided with one of them, kept as `args.choice`; `approve` then says whether it allows (`choiceDenies`).
+	 */
+	async decide(p: Principal, approvalId: string, approve: boolean, note?: string, choice?: string): Promise<void> {
 		await this.authz.enforce(p, "approval:decide");
 		const by = p.kind === "user" ? p.sessionId : p.kind === "token" ? p.tokenId : p.kind;
-		const n = await this.db.owner(p.ownerId, async (tx) =>
-			(await tx.query("UPDATE pim_app.approvals SET state = $2, decided_by = $3, decided_at = now(), args = args || $4::jsonb WHERE id = $1 AND state = 'waiting'", [approvalId, approve ? "approved" : "denied", `${p.kind}:${by}`, JSON.stringify(note?.trim() ? { note: note.trim().slice(0, 1000) } : {})])).rowCount,
-		);
+		const n = await this.db.owner(p.ownerId, async (tx) => {
+			if (choice !== undefined) {
+				const offered = (await tx.query("SELECT args->'elicitation'->'choices' AS choices FROM pim_app.approvals WHERE id = $1", [approvalId])).rows[0]?.choices as { value?: unknown }[] | null | undefined;
+				if (!offered?.some((o) => o.value === choice)) throw new BadRequestError("That is not one of the choices this approval offers");
+			}
+			const said = { ...(note?.trim() ? { note: note.trim().slice(0, 1000) } : {}), ...(choice !== undefined ? { choice } : {}) };
+			return (await tx.query("UPDATE pim_app.approvals SET state = $2, decided_by = $3, decided_at = now(), args = args || $4::jsonb WHERE id = $1 AND state = 'waiting'", [approvalId, approve ? "approved" : "denied", `${p.kind}:${by}`, JSON.stringify(said)])).rowCount;
+		});
 		if (!n) throw new ConflictError("That approval is not waiting", "approval_closed");
 	}
 

@@ -223,9 +223,10 @@ async function readSettings(app: App, ownerId: string) {
 
 // ---- approvals ----
 const STATUS: Record<string, "pending" | "approved" | "denied"> = { waiting: "pending", approved: "approved", timed_out_approved: "approved", denied: "denied", timed_out_denied: "denied" };
+const isElicitation = (e: unknown): e is { message: string; choices: { value: string; label: string }[] } => typeof e === "object" && e !== null && typeof (e as any).message === "string" && Array.isArray((e as any).choices);
 export const webApproval = (r: any) => {
 	// The runtime's bookkeeping (task, call, policy resource) is not what the person reads.
-	const { taskId: _task, agentId: _agent, callId, resource: _resource, review, explicit, definition: _definition, changed, reason, requestedBy, guestOwner: _g, guestChat: _c, note, result, ...args } = (r.args ?? {}) as Record<string, unknown>;
+	const { taskId: _task, agentId: _agent, callId, resource: _resource, review, explicit, definition: _definition, changed, reason, requestedBy, guestOwner: _g, guestChat: _c, note, result, round: _round, elicitation, choice, ...args } = (r.args ?? {}) as Record<string, unknown>;
 	const reviewed = review as { status?: string; note?: string } | undefined;
 	const brief = typeof args.summary === "string" ? args.summary : Object.entries(args).slice(0, 3).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`.slice(0, 120)).join(", ");
 	return {
@@ -249,6 +250,9 @@ export const webApproval = (r: any) => {
 		onTimeout: r.timeout_policy,
 		decidedBy: r.state.startsWith("timed_out") ? "timeout" : r.decided_by === null ? null : r.decided_by === "majordomo" ? "majordomo" : r.via_standing_grant ? "always" : "user",
 		requestedBy: requestedBy ?? null,
+		// A connector server's own approval (MCP form elicitation): what it says and the choices it offers, and the one the person took. Its opaque state is for Pim.
+		elicitation: isElicitation(elicitation) ? { message: elicitation.message, choices: elicitation.choices } : null,
+		choice: typeof choice === "string" ? choice : null,
 		// While the majordomo has it the person is not asked; once it hands it back, they see what it said.
 		review: r.state === "waiting" && (reviewed?.status === "reviewing" || reviewed?.status === "escalated") ? { status: reviewed.status, note: reviewed.note ?? null } : null,
 	};

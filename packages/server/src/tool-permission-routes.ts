@@ -10,6 +10,7 @@ import type { Principal } from "@pim/contracts/identity";
 import type { Tx } from "@pim/app/db";
 import { BadRequestError, NotFoundError } from "@pim/app/errors";
 import { ok, route, type Route } from "@pim/app/http";
+import { choiceDenies } from "@pim/app/operations";
 import { OWN_TOOLS, ownToolOf, choiceChanged, type OwnTool } from "@pim/app/tool-permissions";
 import { approvalsOf } from "./compat/boot.ts";
 import { type ConnectorRow, type McpTool, type Permission, type PermissionRow, resolvePermission } from "./connector-tools.ts";
@@ -123,14 +124,16 @@ export function permissionRoutes(): Route[] {
 				const p = await principal();
 				await person(app, p, true);
 				const id = params[0]!;
-				const approve = verb === "approve";
 				const body = await json().catch(() => ({}) as Record<string, any>);
+				// An MCP server's own approval is answered with one of its choices; one that refuses ends the call whatever the verb says.
+				const choice = typeof body.choice === "string" ? body.choice : undefined;
+				const approve = verb === "approve" && !(choice !== undefined && choiceDenies(choice));
 				const filed = await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT tool, args FROM pim_app.approvals WHERE id = $1", [id])).rows[0]);
 				if (!filed) throw new NotFoundError("No such approval");
 				// One of Pim's own tools asked: a tool whose every call needs a person's own decision has no "always", and says so before anything is decided.
 				const own = filed.tool === "connector:call" ? undefined : ownToolOf(filed.tool, typeof filed.args?.tool === "string" ? filed.args.tool : undefined);
 				if (approve && body.always === true && own?.explicit) throw new BadRequestError("This action requires an explicit decision for each request");
-				await app.approvals.decide(p, id, approve);
+				await app.approvals.decide(p, id, approve, undefined, choice);
 				if (approve && body.always === true && filed.tool === "connector:call" && filed.args?.requestedBy) {
 					// A guest's call: always approve opens the tool to that bot's or circle's guests, not to the host's own agents, and settles their other waiting calls of it.
 					for (const other of (await app.guests.alwaysFor(p.ownerId, id)).settled) await app.approvals.decide(p, other, true).catch(() => undefined);

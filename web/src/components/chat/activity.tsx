@@ -29,11 +29,32 @@ import { ChatRunActivity } from "~/components/run-activity";
 import { Button } from "~/components/ui/button";
 import { pim } from "~/lib/pim-api";
 
+/** The chat's action icons: copying the conversation or its id, pinning it, its public link, compacting it, how full its context is, and what it has cost. */
+export function ChatActionIcons({
+  sessionId,
+  className,
+}: {
+  sessionId: string;
+  className?: string;
+}) {
+  return (
+    <span className={className}>
+      <CopyConversation sessionId={sessionId} />
+      <PinChat sessionId={sessionId} />
+      <CopyChatId sessionId={sessionId} />
+      <ChatLinkMenu sessionId={sessionId} />
+      <CompactChat sessionId={sessionId} />
+      <ContextMeter sessionId={sessionId} />
+      <SessionCostMenu sessionId={sessionId} />
+    </span>
+  );
+}
+
 /**
- * The chat's options, in a popup floating over its top right corner: the agents in
- * the chat, copying the conversation or its id, its public link, and what it
- * has cost, and how full its context is; then what the agent is doing now, and a quick summary of it and its next steps, from the utility
- * model. Approvals the chat
+ * The chat's options, in a popup floating over its top right corner: opening
+ * the terminal, what the agent is doing now, and a quick summary of it and its
+ * next steps, from the utility model. On narrow screens it also holds the chat's
+ * action icons (`ChatActionIcons`), which the header shows from `sm:` up. Approvals the chat
  * is waiting on come first, and open the box even when it's closed. Nothing is
  * written until the summary dropdown is open. While open, it asks again only
  * when the chat has settled with new entries (`entries`),
@@ -102,16 +123,9 @@ export function ActivityBox({
         )}
         {open && (
           <>
-            <div className="flex items-center gap-1 border-b px-2 py-1.5">
-              <span className="ml-auto flex gap-0.5">
-                <CopyConversation sessionId={sessionId} />
-                <PinChat sessionId={sessionId} />
-                <CopyChatId sessionId={sessionId} />
-                <ChatLinkMenu sessionId={sessionId} />
-                <CompactChat sessionId={sessionId} />
-                <ContextMeter sessionId={sessionId} />
-                <SessionCostMenu sessionId={sessionId} />
-              </span>
+            {/* From sm: up the icons live in the chat's header; the box keeps them only on narrow screens. */}
+            <div className="flex items-center justify-end border-b px-2 py-1.5 sm:hidden">
+              <ChatActionIcons sessionId={sessionId} className="flex gap-0.5" />
             </div>
             <Button
               variant="ghost"

@@ -1,17 +1,13 @@
 -- The majordomo and Pimbot are gone: every agent of a person is a permanent agent, a full peer, and an agent that a permanent agent starts for one task is a temporary agent.
 --
 -- The person's default agent (`owner_settings.default_agent`) is what a chat started without choosing an agent is answered by. It is any active permanent agent and has no privileges
--- of its own; without a setting, the person's oldest agent is it (`pim_app.default_agent_id()`).
+-- of its own; without a setting, the person's oldest agent is it.
 --
--- A temporary agent is not a row of `pim_app.agents`: it is `ephemeral_agent` on the task's chat, `{ name, instructions, model?, apps?, parent }` (`parent` is the agent that started it), with no agent id. A chat with no agent id is answered
--- by the default agent only when it has no `ephemeral_agent` either. A temporary agent has no memory, so no memories reach its context and it is never napped; its chat is deleted (soft) with its parent.
+-- A temporary agent is `ephemeral_agent` on the task's chat (migration 0221 of the application's band, which also has `pim_app.default_agent_id()`). It has no memory, so no memories reach its
+-- context and it is never napped, and its chat is deleted (soft) with its parent.
 --
 -- This release does not follow the additive-migration rule (docs/operations.md, "Installing and updating"): the previous release reads `owner_settings.majordomo` and `pim_app.majordomo_id()`,
 -- which go, so a rollback is the restore of the backup `update` took.
-
-ALTER TABLE pim_app.conversations ADD COLUMN ephemeral_agent jsonb;
-ALTER TABLE pim_app.conversations ADD CONSTRAINT conversation_ephemeral_agent_is_a_task
-	CHECK (ephemeral_agent IS NULL OR (agent_id IS NULL AND kind = 'task' AND jsonb_typeof(ephemeral_agent) = 'object'));
 
 -- A space migrated from v1 that never asked for its majordomo has the agent v1 marked as the default.
 INSERT INTO pim_app.owner_settings (owner_id, key, value)
@@ -27,12 +23,6 @@ DELETE FROM pim_app.owner_settings WHERE key IN ('majordomo', 'pimbot', 'majordo
 -- Pimbot is an ordinary agent from now on, and a majordomo no longer has a role of its own: its role is its name, as for any agent that was given none.
 UPDATE pim_app.agents SET config = config - 'system' WHERE config->>'system' = 'pimbot';
 UPDATE pim_app.agents SET role = name WHERE role = 'Majordomo';
-
-CREATE FUNCTION pim_app.default_agent_id() RETURNS text LANGUAGE sql STABLE AS $$
-	SELECT coalesce(
-		(SELECT a.id FROM pim_app.owner_settings s JOIN pim_app.agents a ON a.owner_id = s.owner_id AND a.id = s.value #>> '{}' WHERE s.key = 'default_agent' AND a.deleted_at IS NULL),
-		(SELECT id FROM pim_app.agents WHERE deleted_at IS NULL ORDER BY created_at LIMIT 1))
-$$;
 
 -- What the Runner reads of a chat: the agent that answers it (the default agent when it has none of its own and is not a temporary agent's), the memories that agent reads, and its settings.
 -- A temporary agent has no row and no memory: `ephemeral` is what it was given, `agent` is null and `memories` is empty.
@@ -172,11 +162,10 @@ GRANT EXECUTE ON FUNCTION pim_app.runner_agents(text, uuid, integer) TO pim_runt
 CREATE OR REPLACE FUNCTION pim_app.task_started_by(p_owner text, p_chat uuid) RETURNS jsonb
 	LANGUAGE sql STABLE
 AS $$
-	SELECT jsonb_build_object('session', t.started_by, 'agent', jsonb_build_object('id', coalesce(r.agent_id, m.value #>> '{}'), 'name', coalesce(a.name, 'An agent')), 'task', t.task_id, 'state', t.status)
+	SELECT jsonb_build_object('session', t.started_by, 'agent', jsonb_build_object('id', coalesce(r.agent_id, pim_app.default_agent_id()), 'name', coalesce(a.name, 'An agent')), 'task', t.task_id, 'state', t.status)
 	FROM pim_app.tasks t
 	JOIN pim_app.conversations r ON r.owner_id = t.owner_id AND r.public_chat_id = t.started_by
-	LEFT JOIN pim_app.owner_settings m ON m.owner_id = t.owner_id AND m.key = 'default_agent'
-	LEFT JOIN pim_app.agents a ON a.owner_id = t.owner_id AND a.deleted_at IS NULL AND a.id = coalesce(r.agent_id, m.value #>> '{}')
+	LEFT JOIN pim_app.agents a ON a.owner_id = t.owner_id AND a.deleted_at IS NULL AND a.id = coalesce(r.agent_id, pim_app.default_agent_id())
 	WHERE t.owner_id = p_owner AND t.task_chat = p_chat
 	ORDER BY t.created_at DESC LIMIT 1
 $$;
@@ -197,7 +186,7 @@ BEGIN
 		FROM pim_app.chat_feed f
 		LEFT JOIN pim_app.conversations c ON c.owner_id = f.owner_id AND c.public_chat_id = f.chat_id
 		LEFT JOIN pim_app.agents a ON a.owner_id = f.owner_id AND a.deleted_at IS NULL AND c.ephemeral_agent IS NULL
-			AND a.id = coalesce(c.agent_id, (SELECT s.value #>> '{}' FROM pim_app.owner_settings s WHERE s.owner_id = f.owner_id AND s.key = 'default_agent'))
+			AND a.id = coalesce(c.agent_id, pim_app.default_agent_id())
 		WHERE f.owner_id = p_owner AND f.owner_seq > p_after
 		ORDER BY f.owner_seq LIMIT p_limit;
 	PERFORM set_config('pim.owner_id', '', true);

@@ -18,7 +18,7 @@ mkdir -p "$DEST/objects"
 sync_bucket() {
 	# An empty bucket makes no folder by itself, and a restore tells "empty" from "not in this backup" by the folder.
 	mkdir -p "$DEST/objects/$1"
-	docker run --rm --network "${PROJECT}_internal" -v "$DEST/objects:/objects" -e AWS_ACCESS_KEY_ID="$SEAWEED_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$SEAWEED_SECRET_KEY" -e AWS_DEFAULT_REGION=us-east-1 \
+	docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp --network "${PROJECT}_internal" -v "$DEST/objects:/objects" -e AWS_ACCESS_KEY_ID="$SEAWEED_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$SEAWEED_SECRET_KEY" -e AWS_DEFAULT_REGION=us-east-1 \
 		amazon/aws-cli:2.22.35 --endpoint-url http://seaweedfs:8333 s3 sync "s3://$1" "/objects/$1" --only-show-errors
 }
 sync_bucket "${PIM_S3_BUCKET:-pim-objects}"
@@ -29,7 +29,8 @@ trap '"$COMPOSE" start celld deploy-broker >/dev/null 2>&1 || true' EXIT
 "$COMPOSE" stop deploy-broker >/dev/null
 "$COMPOSE" stop celld >/dev/null
 sync_bucket "$CELLD_BUCKET"
-docker run --rm -v "${PROJECT}_deploy-broker-state:/data:ro" -v "$DEST:/out" busybox:1.36 tar -C /data -cf /out/deploy-broker-state.tar .
+# Streamed out, so the archive is written by this user whoever owns /data inside the volume.
+docker run --rm -v "${PROJECT}_deploy-broker-state:/data:ro" busybox:1.36 tar -C /data -cf - . > "$DEST/deploy-broker-state.tar"
 "$COMPOSE" start celld deploy-broker >/dev/null
 trap - EXIT
 cat > "$DEST/README.txt" <<EON

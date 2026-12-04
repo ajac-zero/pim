@@ -17,7 +17,7 @@ import { toast } from "sonner";
 import { Suggestion, Suggestions } from "~/components/ai-elements/suggestion";
 import { useNewChat } from "~/components/app-sidebar";
 import { ArtifactView } from "~/components/artifact-view";
-import { ActivityBox } from "~/components/chat/activity";
+import { ActivityBox, ChatActionIcons } from "~/components/chat/activity";
 import {
   ActivityToggle,
   writeSummaryOpen,
@@ -399,6 +399,10 @@ function ChatPage() {
                 </span>
               )}
               <ComputerDisplayChip sessionId={sessionId} />
+              <ChatActionIcons
+                sessionId={sessionId}
+                className="hidden shrink-0 items-center gap-0.5 sm:flex"
+              />
               <ActivityToggle
                 sessionId={sessionId}
                 className="shrink-0 self-center"

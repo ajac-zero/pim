@@ -791,6 +791,66 @@ real("the default agent host", () => {
 		expect((await chatToolLimits(app, ownerId, taskChat)).hidden).toEqual(expect.arrayContaining([...WORKER_HIDDEN]));
 	}, 180_000);
 
+	it("starts a temporary agent for a task, with no memory and a short list of tools, follows up on it while its chat lasts, and deletes its chat when the task chats are marked done", async () => {
+		const worker: { tools: Set<string>; tasks: string[] } = { tools: new Set(), tasks: [] };
+		let first = "";
+		const toolNames = (ctx: { messages: { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
+			const tools = new Set<string>();
+			for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsAdded ?? []) tools.add(t.name);
+			for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
+			return tools;
+		};
+		const script = (ctx: { messages: { role: string; toolName?: string; content?: unknown; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
+			const asked = JSON.stringify(ctx.messages);
+			const last = ctx.messages.at(-1)!;
+			const lastText = JSON.stringify(last);
+			if (asked.includes("You are Scout, a temporary agent")) {
+				worker.tools = toolNames(ctx);
+				const job = /Scout job (\d)/.exec(lastText)?.[1];
+				if (job === "2" && last.role === "user") return toolUse(fauxToolCall("note", { title: "Scout's note", body: "should not be kept" }));
+				if (job) worker.tasks.push(job);
+				return fauxAssistantMessage(job === "2" || last.toolName === "note" ? "Scouted again" : "Scouted");
+			}
+			if (last.toolName === "delegate") return fauxAssistantMessage("On it");
+			if (last.toolName === "mark_task_chats_done") return fauxAssistantMessage("Cleaned");
+			if (lastText.includes("[Task update]")) return fauxAssistantMessage("Relayed");
+			if (lastText.includes("follow up")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "scout", temporary: true, task: "Scout job 2", continues: first }] }));
+			if (lastText.includes("clean up")) return toolUse(fauxToolCall("mark_task_chats_done", {}));
+			return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Scout", temporary: true, task: "Scout job 1", instructions: "Be quick.", connectors: [] }] }));
+		};
+		faux.setResponses(Array(40).fill(script) as never);
+		const chat = (await web.call("POST", "/api/sessions", { title: "Spawner" })).json.id as string;
+		await message(chat, "go");
+		await waitFor("the requester to hear back", async () => ((await said(chat)).includes("Relayed") ? true : undefined), 90_000);
+		const row = async () => (await d.stack.admin.query("SELECT t.task_id, t.status, t.agent_id, t.task_chat, c.agent_id AS chat_agent, c.ephemeral_agent, c.deleted_at FROM pim_app.tasks t JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.started_by = $1 ORDER BY t.created_at", [chat])).rows;
+		const [task] = await row();
+		first = task.task_id as string;
+		// The temporary agent is the task chat's own: no agent row, no agent id, and not among the person's agents.
+		expect(task).toMatchObject({ status: "completed", agent_id: null, chat_agent: null, deleted_at: null, ephemeral_agent: { name: "Scout", instructions: "Be quick.", apps: [] } });
+		expect((await web.call("GET", "/api/agents")).json.agents.map((a: { name: string }) => a.name)).not.toContain("Scout");
+		// Its prompt says who it is and holds no memory, other agents or delegation; its tools are for doing work.
+		const prompt = await transcriptOf(task.task_chat as string);
+		expect(prompt).toContain("You are Scout, a temporary agent");
+		expect(prompt).toContain("Be quick.");
+		for (const section of ['"memory":', '"your_agents":', '"delegates":']) expect(prompt).not.toContain(section);
+		expect([...worker.tools]).toEqual(expect.arrayContaining(["shell", "file_read", "fetch_url", "connector_call"]));
+		for (const hidden of ["note", "recall", "zoom", "forget", "move_memory", "create_memory_scope", "share_memory_scope", "delegate", "create_agent", "update_agent", "trigger", "mark_task_chats_done", "manage_connectors", "add_custom_connector"]) expect(worker.tools).not.toContain(hidden);
+		expect(await updatesIn(chat)).toEqual([expect.stringContaining("Scout answered")]);
+		expect(await said(task.task_chat as string)).toContain("Scouted");
+		// A follow-up carries on in the same chat, where its earlier work is; what it tries to keep in memory is kept nowhere.
+		await message(chat, "follow up");
+		await waitFor("the follow-up to be answered", async () => ((await updatesIn(chat)).length === 2 ? true : undefined), 90_000);
+		expect((await row()).map((r) => [r.task_chat, r.status])).toEqual([[task.task_chat, "completed"], [task.task_chat, "completed"]]);
+		expect((await d.stack.admin.query("SELECT 1 FROM pim_app.memories WHERE title = 'Scout''s note'")).rowCount).toBe(0);
+		expect((await resultsIn(task.task_chat as string, "note")).join("")).not.toMatch(/Saved as/);
+		// It is never napped, and once the requester marks its task chats done, its chat is deleted and cannot be continued.
+		await message(chat, "clean up");
+		await waitFor("the chats to be marked done", async () => (((await resultsIn(chat, "mark_task_chats_done")).length > 0) ? true : undefined), 90_000);
+		expect((await resultsIn(chat, "mark_task_chats_done"))[0]).toBe("Marked 1 task chats done.");
+		expect((await d.stack.admin.query("SELECT deleted_at FROM pim_app.conversations WHERE public_chat_id = $1", [task.task_chat])).rows[0].deleted_at).not.toBeNull();
+		expect((await d.stack.admin.query("SELECT public_chat_id FROM pim_app.nap_candidates(0, 1000)")).rows.map((r) => r.public_chat_id)).not.toContain(task.task_chat);
+	}, 240_000);
+
 	it("waits for the answers of the tasks it hands out when asked to, and gets them as the call's result instead of an update", async () => {
 		// A call id as long as OpenAI's (`call_…|fc_…`) must not make the batch's command id too long to accept.
 		const answer = team([fauxToolCall("delegate", { tasks: [{ to: "Researcher", task: "Find C" }], wait: true }, { id: `call_${"a".repeat(60)}|fc_${"b".repeat(400)}` })], { wait: true });

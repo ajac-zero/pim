@@ -7,7 +7,7 @@
  * The event log is `pim_app.diagnostic_events`, which the Runners and the Gate write: a model that failed over, a provider's cooldown, a request that failed for good or was slow. A chat's turns and
  * what a chat at work waits on are read from its transcript, the ledger and its approvals (`./activity.ts`).
  */
-import { openShellProvider } from "../openshell.ts";
+import { codingWorkspaceProvider } from "../coding-provider.ts";
 import type { App } from "@pim/app/app";
 import { BadRequestError } from "@pim/app/errors";
 import { approvalPolicyOf } from "@pim/app/operations";
@@ -87,9 +87,11 @@ async function probeServices(app: App, env: Readonly<Record<string, string | und
 		env.PIM_S3_ENDPOINT && env.PIM_S3_BUCKET
 			? probe("object_store", "seaweedfs", async () => void (await new S3ObjectStore(env.PIM_S3_BUCKET!, { endpoint: env.PIM_S3_ENDPOINT!, region: env.PIM_S3_REGION ?? "us-east-1", ...(env.PIM_S3_ACCESS_KEY && env.PIM_S3_SECRET_KEY ? { credentials: { accessKeyId: env.PIM_S3_ACCESS_KEY, secretAccessKey: env.PIM_S3_SECRET_KEY } } : {}) }).check()))
 			: absent("object_store", "seaweedfs", "PIM_S3_ENDPOINT or PIM_S3_BUCKET is not set"),
-		env.PIM_OPENSHELL_GATEWAY
-			? probe("openshell", "openshell-gateway", async () => ({ workspaces: (await openShellProvider(env)!.list()).length }))
-			: absent("openshell", "openshell-gateway", "PIM_OPENSHELL_GATEWAY is not set, so coding threads have no sandbox"),
+		env.PIM_CODING_BOX_URL
+			? probe("coding_box", "pim-coding-box", async () => ({ sessions: (await codingWorkspaceProvider(env)!.list()).length }))
+			: env.PIM_OPENSHELL_GATEWAY
+				? probe("openshell", "openshell-gateway", async () => ({ workspaces: (await codingWorkspaceProvider(env)!.list()).length }))
+				: absent("openshell", "openshell-gateway", "Neither PIM_CODING_BOX_URL nor PIM_OPENSHELL_GATEWAY is set, so coding threads have no sandbox"),
 	]);
 }
 

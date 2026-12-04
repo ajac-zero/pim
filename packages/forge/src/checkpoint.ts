@@ -3,17 +3,17 @@
 import { type ComputeHandle, type ComputeProvider } from "./compute";
 import { type Queryable, type Row } from "./db";
 import { type ForgeStore, type ThreadRow } from "./store";
-import { REPO_DIR } from "./git-checkout";
+import { repoDirOf } from "./git-checkout";
 
 /** The most of a diff that is kept and shown: 256 KiB, as v1 kept. */
 export const MAX_DIFF_CHARS = 256 * 1024;
 
-export type CheckpointDeps = { db: Queryable; compute: ComputeProvider; /** Where the checkout is in the sandbox; `/workspace/repo` unless a provider lays it out otherwise. */ repoDir?: string };
+export type CheckpointDeps = { db: Queryable; compute: ComputeProvider; /** Where the checkout is in the sandbox; `repo` under the workspace's root (`/workspace/repo` unless a provider gives it another root) unless given. */ repoDir?: string };
 export type Checkpoint = { seq: number; sha: string; message: string };
 
 const IDENTITY = ["-c", "user.name=Pim", "-c", "user.email=coding@pim.invalid"];
 
-export const gitIn = (d: CheckpointDeps, handle: ComputeHandle, args: readonly string[], timeoutMs = 120_000) => d.compute.exec(handle, ["git", ...IDENTITY, ...args], { cwd: d.repoDir ?? REPO_DIR, timeoutMs });
+export const gitIn = async (d: CheckpointDeps, handle: ComputeHandle, args: readonly string[], timeoutMs = 120_000) => d.compute.exec(handle, ["git", ...IDENTITY, ...args], { cwd: await repoDirOf(d.compute, handle, d.repoDir), timeoutMs });
 
 /** The diff of `from` to `to` (or to the work tree when `to` is null), cut at the limit. */
 export async function makeDiff(d: CheckpointDeps, handle: ComputeHandle, from: string, to: string | null): Promise<{ diff: string; truncated: boolean } | null> {
@@ -84,7 +84,7 @@ export async function checkpointWorkspace(d: CheckpointDeps, t: ThreadRow, opera
 export async function autosaveWorkspace(d: CheckpointDeps & { objects: { put(key: string, body: Uint8Array, o: { contentType: string }): Promise<unknown> } }, t: ThreadRow): Promise<void> {
 	const handle = t.workspaceRef as ComputeHandle | null;
 	if (!handle) return;
-	const exec = (cmd: string[]) => d.compute.exec(handle, cmd, { cwd: d.repoDir ?? REPO_DIR, timeoutMs: 120_000 });
+	const exec = async (cmd: string[]) => d.compute.exec(handle, cmd, { cwd: await repoDirOf(d.compute, handle, d.repoDir), timeoutMs: 120_000 });
 	// Nothing past where the thread started, or what the last bundle already holds, is not bundled again.
 	const head = (await exec(["git", "rev-parse", "HEAD"])).stdout.trim();
 	if (!head || head === t.baseSha) return;

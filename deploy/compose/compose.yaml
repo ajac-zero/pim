@@ -7,6 +7,7 @@
 #   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/operations.md "A computer on the same machine")
 #   docker compose --profile pimos-computer up -d --build pim-computer-pimos  # the PimOS managed computer (docs/operations.md "PimOS, the native managed computer")
 #   docker compose --profile coding up -d       # the OpenShell gateway and the workspace image for coding (docs/operations.md, "Coding sandboxes")
+#   docker compose --profile coding-box up -d  # pim-coding-box: one persistent container for every coding thread, an alternative to the OpenShell gateway (docs/operations.md, "Coding sandboxes")
 #   docker compose --profile observability up -d  # Prometheus (with the alert rules) and Grafana (with the Pim dashboard) on 127.0.0.1:3000
 #
 # The core stack runs with every optional profile off: chat, agents, memory, apps and sharing work without a computer or a coding backend.
@@ -335,7 +336,7 @@ services:
     <<: *pim
     command: ["gate"]
     # `deploy-control` is how the deploy broker asks it who a machine is.
-    networks: [internal, deploy-control]
+    networks: [internal, deploy-control, coding-box]
     environment: { <<: [*pim-env, *openshell-env], PIM_ROLE: gate, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_gate_login:${PIM_GATE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
     volumes: *openshell-client
     depends_on: *pim-deps
@@ -390,6 +391,7 @@ services:
   forge:
     <<: *pim
     command: ["forge"]
+    networks: [internal, coding-box]
     environment: { <<: [*pim-env, *openshell-env], PIM_ROLE: forge, PIM_HTTP_PORT: "8080", PIM_DATABASE_URL: "postgres://pim_forge_login:${PIM_FORGE_DB_PASSWORD:?}@pgbouncer:6432/pim" }
     volumes: *openshell-client
     depends_on: *pim-deps
@@ -501,17 +503,19 @@ services:
     restart: unless-stopped
     read_only: true
     # Docker mounts a tmpfs noexec unless `exec` is given. Bun's single-file programs (amp) load native libraries from /tmp, and compilers and `go run` build there.
-    tmpfs: ["/tmp:size=512m,mode=1777,exec,nosuid,nodev"]
+    tmpfs: ["/tmp:size=1g,mode=1777,exec,nosuid,nodev"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     user: pim
     hostname: pimos
     working_dir: /workspace
-    cpus: 2.0
-    mem_limit: 4g
-    pids_limit: 1024
+    # Elastic limits: it may use most of the machine's CPU when it is idle elsewhere, and pim-coding-box's lower weight yields to it when both are busy.
+    cpus: 3.5
+    cpu_shares: 1024
+    mem_limit: 6g
+    pids_limit: 4096
     # Chromium and the Wayland desktop's clients share memory through /dev/shm.
-    shm_size: 512mb
+    shm_size: 1g
     environment:
       PIM_URL: ${PIM_PIMOS_COMPUTER_URL:-}
       PIM_COMPUTER_TOKEN: ${PIM_PIMOS_COMPUTER_TOKEN:-}
@@ -531,6 +535,43 @@ services:
       - pim-pimos-browser:/var/lib/pim-browser
     networks: [computer]
     extra_hosts: ["host.docker.internal:host-gateway", "${PIM_COMPUTER_HOST_ALIAS:-pim.invalid}:host-gateway"]
+
+  # The coding-box profile: one persistent container that runs every coding thread of the deployment, an alternative to the OpenShell gateway below (docs/operations.md, "Coding sandboxes"). Set PIM_CODING_BOX_URL=http://pim-coding-box:8787
+  # (and PIM_CODING_BOX_TOKEN, which init-env.sh makes) in .env so the forge and gate roles use it; it wins over PIM_OPENSHELL_GATEWAY. agentd (services/workspace-agentd) gives each thread a directory of its own under /data/workspaces
+  # and runs its commands there; the package caches (pnpm, npm, mise, uv, pip, cargo, go) and the git mirrors on /data are shared by every thread, so a dependency is downloaded once.
+  # It is on a network of its own with the gate and forge roles and nothing else of the stack: no route to PostgreSQL, PgBouncer, NATS, object storage, the runner, live, celld, the deploy broker or pim-computer-pimos. It reaches the host and
+  # the internet as pim-computer does, so a thread installs packages without an egress allowlist: use it for a deployment whose people trust one another's code to share a machine, which a thread's commands do (they run as one user, and one
+  # session's commands can read another's directory).
+  pim-coding-box:
+    build: { context: ../../services/workspace-agentd, target: coding-box }
+    image: ${PIM_CODING_BOX_IMAGE:-pim-coding-box:local}
+    profiles: [coding-box]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=1g,mode=1777,exec,nosuid,nodev"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    # Elastic limits, with half the CPU weight of pim-computer-pimos.
+    cpus: 3.5
+    cpu_shares: 512
+    mem_limit: 8g
+    pids_limit: 4096
+    environment:
+      AGENTD_TOKEN: ${PIM_CODING_BOX_TOKEN:?set PIM_CODING_BOX_TOKEN in .env}
+      AGENTD_SESSIONS_ROOT: /data/workspaces
+      AGENTD_ROOT: /data/workspaces
+      AGENTD_PORT: "8787"
+    volumes:
+      - pim-coding-box-data:/data
+    networks: [coding-box]
+    extra_hosts: ["host.docker.internal:host-gateway", "${PIM_COMPUTER_HOST_ALIAS:-pim.invalid}:host-gateway"]
+    healthcheck:
+      # The image is node:*-slim, which has no wget or curl.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health', { headers: { authorization: 'Bearer ' + process.env.AGENTD_TOKEN } }).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   # The coding profile: an OpenShell gateway (https://github.com/ai-openshell/openshell, pinned to 0.1.10 by digest) that gives each coding workspace (and each harness sign-in) one sandbox: a runc container with no
   # capabilities and no network, confined by Landlock and seccomp and reaching only the hosts its egress policy allows, through OpenShell's own supervisor. There is no manager, agent daemon or egress proxy of Pim's.
@@ -628,6 +669,8 @@ networks:
   deploy: { internal: true }
   # The deploy broker's: Caddy, the Gate, the S3 relay and the broker, with no gateway, so a broker that is taken over has no internet, no database, no NATS and no object store but its own bucket.
   deploy-control: { internal: true }
+  # pim-coding-box's: shared with the gate and forge roles, which call it, and nothing else of the stack. Not `internal: true`: a thread's commands reach the internet, and the host as pim-computer does.
+  coding-box: {}
   # pim-computer's own: it reaches the host (and so the stack's published ports) and the internet, and nothing inside the stack.
   computer: {}
 
@@ -638,6 +681,8 @@ volumes:
   pim-managed-browser: {}
   pim-pimos-workspace: {}
   pim-pimos-browser: {}
+  # Every coding thread's session directory, the shared package caches and the git mirrors of pim-coding-box.
+  pim-coding-box-data: {}
   pim-managed-snapshots: {}
   pim-managed-guest-guard: {}
   pim-managed-tools: {}

@@ -19,7 +19,7 @@ import { refuseFollowedBranch, refuseOrbBranch } from "./orb-branch";
 import { StallSupervisor } from "./stall";
 import { eventMessages } from "./event-messages";
 import { MAX_DIFF_CHARS, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn, keepDiff, latestCheckpoint, makeDiff } from "./checkpoint";
-import { REPO_DIR } from "./git-checkout";
+import { repoDirOf } from "./git-checkout";
 import { type TestSummary, parseTestSummary } from "@pim/coding/tools/test-results";
 import { grantedPullRequest } from "./pull-request-grant";
 
@@ -37,7 +37,7 @@ export type ForgeConfig = {
 	ampConfigured: boolean;
 	/** Whether freeing a slot also admits the next waiters. False for a Forge scoped to one owner (the Gate's), which can't see theirs; the worker's sweep does it. */
 	promoteOnRelease?: boolean;
-	/** Where the checkout is in a sandbox; `/workspace/repo`, where `prepareCheckout` makes it, unless a provider lays it out otherwise. */
+	/** Where the checkout is in a sandbox; `repo` under the workspace's root (`/workspace/repo`), where `prepareCheckout` makes it, unless given. */
 	repoDir?: string;
 	/** How long a push or a merge waits for the worker to make a given-back sandbox again, in ms; three minutes unless given. */
 	reviveWaitMs?: number;
@@ -88,16 +88,12 @@ export async function openThreadPullRequest(c: { git: GitHost; store: ForgeStore
 export class Forge {
 	constructor(private readonly c: ForgeConfig) {}
 
-	private get repoDir() {
-		return this.c.repoDir ?? REPO_DIR;
-	}
-
 	/** This Forge as one owner's requests see it: every query runs under that owner's row-level security scope (see `scopedDb`). */
 	scopedTo(ownerId: string): Forge {
 		const db = scopedDb(this.c.db, ownerId);
 		const store = new ForgeStore(db, this.c.store.now);
 		const authz = new Authz(db, this.c.authz.onFiled);
-		return new Forge({ ...this.c, db, store, authz, scheduler: new ForgeScheduler(db, store, this.c.scheduler.clock), promoteOnRelease: false });
+		return new Forge({ ...this.c, db, store, authz, scheduler: new ForgeScheduler(db, store, this.c.scheduler.clock, this.c.scheduler.idleGraceMs), promoteOnRelease: false });
 	}
 
 
@@ -139,7 +135,7 @@ export class Forge {
 	async unpushed(actor: Actor, ref: string): Promise<{ commits: number; sha: string; message: string; at: number } | null> {
 		const t = await this.own(actor, ref);
 		if ((t.state !== "idle" && t.state !== "waiting_input") || !capabilitiesOf(t.harness).forgePush || !t.workspaceRef || !this.c.compute || t.computeTornDownAt) return null;
-		const git = (...args: string[]) => this.c.compute!.exec(t.workspaceRef!, ["git", ...args], { cwd: this.repoDir, timeoutMs: 10_000 });
+		const git = async (...args: string[]) => this.c.compute!.exec(t.workspaceRef!, ["git", ...args], { cwd: await repoDirOf(this.c.compute!, t.workspaceRef!, this.c.repoDir), timeoutMs: 10_000 });
 		try {
 			const ahead = await git("rev-list", "--count", "HEAD", "--not", "--remotes");
 			const commits = Number(ahead.stdout.trim());
@@ -446,7 +442,7 @@ export class Forge {
 
 	/** The checkpoint helpers' view of the config: where the checkout is, and what runs commands in it. */
 	private get dep() {
-		return { db: this.c.db, compute: this.c.compute!, repoDir: this.repoDir };
+		return { db: this.c.db, compute: this.c.compute!, repoDir: this.c.repoDir };
 	}
 
 	/**
@@ -488,7 +484,7 @@ export class Forge {
 		const t = await this.own(actor, ref);
 		await this.allow(actor, "coding:steer", t);
 		if (!t.workspaceRef || !this.c.compute || t.computeTornDownAt) throw new ForgeError("workspace_not_running", "This thread has no running workspace");
-		const r = await this.c.compute.exec(t.workspaceRef, command, { cwd: this.repoDir, timeoutMs: 15 * 60_000 });
+		const r = await this.c.compute.exec(t.workspaceRef, command, { cwd: await repoDirOf(this.c.compute, t.workspaceRef, this.c.repoDir), timeoutMs: 15 * 60_000 });
 		const output = (r.stdout + r.stderr).slice(-20_000);
 		await this.c.db.query("insert into pim_forge.forge_test_runs (thread_id, seq, command, exit_code, output) select $1, coalesce(max(seq), 0) + 1, $2, $3, $4 from pim_forge.forge_test_runs where thread_id = $1", [t.threadId, command.join(" "), r.code, output]);
 		return { exitCode: r.code, timedOut: r.timedOut === true, summary: parseTestSummary(output) ?? null, output };

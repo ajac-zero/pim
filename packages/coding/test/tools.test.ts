@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ToolExecutionApi, ToolExecutionResult } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "vitest";
-import { type CodingToolsDeps, createCodingTools, MemoryToolJournal, parseTestSummary, type TestRun } from "../src/tools/index";
+import { type CodingToolsDeps, createCodingTools, MemoryToolJournal, parseTestSummary, resolvePath, type TestRun } from "../src/tools/index";
 import { type FakeCommandHandler, FakeWorkspaceProvider } from "../src/workspace/fake";
 import type { Workspace, WorkspaceSpec } from "../src/workspace/types";
 
@@ -57,6 +57,24 @@ function counter() {
 	};
 	return { state, handler };
 }
+
+describe("resolving a path", () => {
+	it("keeps a path inside the root, relative to the repository under it", () => {
+		expect(resolvePath("src/a.ts")).toBe("/workspace/repo/src/a.ts");
+		expect(resolvePath("../README.md")).toBe("/workspace/README.md");
+		expect(resolvePath("src/a.ts", "/data/workspaces/s1")).toBe("/data/workspaces/s1/repo/src/a.ts");
+		expect(resolvePath("/data/workspaces/s1/notes.txt", "/data/workspaces/s1")).toBe("/data/workspaces/s1/notes.txt");
+		for (const [path, root] of [["../../etc/passwd", undefined], ["/etc/passwd", undefined], ["/workspacex/a", undefined], ["../../../x", "/data/workspaces/s1"], ["/data/workspaces/s2/a", "/data/workspaces/s1"], ["/data/workspaces", "/data/workspaces/s1"]] as const) {
+			expect(() => resolvePath(path, root), `${path} in ${root}`).toThrow(/outside/);
+		}
+	});
+
+	it("takes /workspace as the root of a workspace that has one of its own", () => {
+		expect(resolvePath("/workspace/repo/a.ts", "/data/workspaces/s1")).toBe("/data/workspaces/s1/repo/a.ts");
+		expect(resolvePath("/workspace", "/data/workspaces/s1")).toBe("/data/workspaces/s1");
+		expect(() => resolvePath("/workspace/../s2/a", "/data/workspaces/s1")).toThrow(/outside/);
+	});
+});
 
 describe("the tool set", () => {
 	it("offers each tool once, with a schema, and says which may run again", async () => {

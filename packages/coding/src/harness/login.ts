@@ -1,7 +1,7 @@
 import { type Harness, isLoginHarness } from "@pim/shared/harnesses";
-import { harnessEnv, HARNESS_HOME, type Restored, writeBackHarnessCredentials } from "../vault/inject";
+import { harnessEnv, type Restored, writeBackHarnessCredentials } from "../vault/inject";
 import type { CodingVault } from "../vault/vault";
-import { WORKSPACE_ROOT, type Workspace, type WorkspaceProvider, type WorkspaceRef, type WorkspaceSpec } from "../workspace/types";
+import { type Workspace, type WorkspaceProvider, type WorkspaceRef, type WorkspaceSpec, workspaceRoot } from "../workspace/types";
 import type { CliHarness, HarnessLoginFlow as CliLogin } from "./types";
 
 /**
@@ -57,8 +57,8 @@ export type LoginDeps = {
 	readonly wallClockMin?: number;
 };
 
-/** The file the code is handed to the CLI through. */
-export const LOGIN_CODE_FILE = `${WORKSPACE_ROOT}/.pim-login-code`;
+/** Where the pasted code goes in a workspace whose root is `root`. */
+const loginCodeFile = (root: string) => `${root}/.pim-login-code`;
 
 /**
  * Waits for the code file, gives it to the command's standard input with a
@@ -148,7 +148,7 @@ export class HarnessLoginFlow {
 		if (!validLoginCode(code)) return { ...this.status(), error: "Paste the code the sign-in page shows" };
 		this.#state = "completing";
 		try {
-			await this.#workspace.writeFile(LOGIN_CODE_FILE, new TextEncoder().encode(`${code.trim()}\n`), 0o600);
+			await this.#workspace.writeFile(loginCodeFile(workspaceRoot(this.#workspace)), new TextEncoder().encode(`${code.trim()}\n`), 0o600);
 		} catch (error) {
 			await this.#cleanUp();
 			return this.#fail(`The sign-in failed: ${error instanceof Error ? error.name : "error"}`);
@@ -216,12 +216,13 @@ export class HarnessLoginFlow {
 	async #run(login: CliLogin): Promise<number | null> {
 		const { harness } = this.#deps;
 		const paste = login.mode === "paste_code";
-		const env = { HOME: HARNESS_HOME, ...harnessEnv(harness.id), ...harness.env, ...(paste ? { PIM_LOGIN_CODE: LOGIN_CODE_FILE } : {}) };
+		const home = workspaceRoot(this.#workspace);
+		const env = { HOME: home, ...harnessEnv(harness.id, home), ...harness.env, ...harness.homeEnv?.(home), ...(paste ? { PIM_LOGIN_CODE: loginCodeFile(home) } : {}) };
 		const command = paste ? ["sh", "-c", LOGIN_SCRIPT, "pim-login", ...login.command] : [...login.command];
 		let code: number | null = null;
 		try {
 			for await (const event of this.#workspace!.exec(command, {
-				cwd: WORKSPACE_ROOT,
+				cwd: home,
 				env,
 				timeoutMs: this.#deps.timeoutMs ?? 15 * 60_000,
 				signal: this.#controller.signal,

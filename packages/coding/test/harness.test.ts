@@ -322,6 +322,11 @@ describe("Codex's command line", () => {
 			"Fix the greeting test",
 		]);
 		expect(command.slice(2, 2 + CODEX_FLAGS.length)).toEqual(CODEX_FLAGS);
+		// A workspace with a root of its own trusts and works in its own checkout.
+		const rooted = codex.buildCommand({ ...CODEX_TURN, home: "/data/workspaces/s1" });
+		expect(rooted).toContain('projects={"/data/workspaces/s1/repo"={trust_level="untrusted"}}');
+		expect(rooted.join(" ")).not.toContain("/workspace/repo");
+		expect(rooted[rooted.indexOf("-C") + 1]).toBe("/data/workspaces/s1/repo");
 		expect(command).not.toContain("resume");
 		expect(command).not.toContain("--skip-git-repo-check");
 		expect(command).not.toContain("--dangerously-bypass-approvals-and-sandbox");
@@ -1189,6 +1194,28 @@ describe("a Mistral Vibe run", () => {
 		expect(events.find((event) => event.type === "notice")).toEqual({ type: "notice", message: "Ignored [redacted] in .env" });
 		expect(JSON.stringify({ events, tests, records, result })).not.toContain(KEY);
 		expect(records.at(-1)).toBeNull();
+	});
+
+	it("works in the workspace's own root when it has one: its home, its checkout, its run directory and its sessions", async () => {
+		const root = "/data/workspaces/session-a";
+		const files = new Map<string, string>();
+		const dir = vibeRunDir(VIBE_TURN.sessionId, root);
+		const { workspace, commands, log } = scripted(async function* () {
+			files.set(`${dir}/out/export.json`, vibeExport("turn"));
+			files.set(`${dir}/out/session/meta.json`, VIBE_META);
+			yield* prints(vibeLines("turn"));
+		}, files);
+		const rooted = Object.assign(workspace, { root });
+		const runner = new HarnessRunner(vibeDeps(rooted, log).options);
+		await runner.prepare("op-1", { sessionId: VIBE_TURN.sessionId, resume: false });
+		expect((await runner.run(VIBE_TURN, 60_000)).status).toBe("done");
+		expect(dir).toBe(`${root}/.pim-vibe/${VIBE_TURN.sessionId}`);
+		expect(commands[0]!.cmd).toEqual(mistralVibe.buildCommand({ ...VIBE_TURN, home: root }));
+		expect(commands[0]!.cmd).toContain(`${root}/repo`);
+		expect(commands[0]!.cmd).not.toContain("/workspace/repo");
+		expect(commands[0]!.options).toMatchObject({ cwd: `${root}/repo`, env: { HOME: root, VIBE_SESSION_LOGGING__SAVE_DIR: `${root}/.vibe-sessions` } });
+		expect(mistralVibe.signalCommand(VIBE_TURN.sessionId, "INT", root)).toEqual(["pkill", "-INT", "-f", `${dir}/out`]);
+		expect(log).toContain(`remove ${dir}`);
 	});
 
 	it("stops on abort with SIGINT to the process its run directory names, and still counts what the run cost", async () => {

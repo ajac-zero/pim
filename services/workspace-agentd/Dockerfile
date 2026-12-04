@@ -1,6 +1,6 @@
 # The workspace image: the tools a coding agent needs and the coding harness CLIs. OpenShell runs it as a sandbox (its own runtime is the entrypoint, so the image has none)
 # and Pim's commands and files go through the gateway.  Build:  docker build -t pim-workspace:local services/workspace-agentd
-# The last stage picks the flavor: `compose` (default), the image above, or `cloudflare` (build arg FLAVOR), which adds agentd for Cloudflare Containers.
+# The last stage picks the flavor: `compose` (default), the image above, or `cloudflare` (build arg FLAVOR), which adds agentd for Cloudflare Containers. The `coding-box` target adds agentd for the persistent multi-session container (`--target coding-box`).
 
 # Mistral Vibe's CLI, unmodified, for coding threads whose harness is `mistral-vibe` (docs/coding-vibe.md).
 # Pinned: bump it on purpose, after checking `vibe --help`, its streaming output and export.json against
@@ -96,5 +96,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends util-linux \
 ENV NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 ENTRYPOINT ["tini", "--", "/usr/local/bin/cloudflare-entrypoint"]
+
+# pim-coding-box: one persistent container for every coding thread of a deployment (deploy/compose, profile `coding-box`), reached over HTTP by Forge.
+# agentd gives each thread a session directory of its own under /data/workspaces; the dependency caches and the git mirrors are shared across sessions on /data.
+# `util-linux` is for `flock`, which serializes updates of a git mirror. The root filesystem is read-only at run time: everything writable is under /data or /tmp.
+FROM compose AS coding-box
+USER root
+COPY --chown=root:root *.mjs package.json /opt/agentd/
+RUN apt-get update && apt-get install -y --no-install-recommends util-linux \
+	&& rm -rf /var/lib/apt/lists/* \
+	&& mkdir -p /data/workspaces /data/cache /data/mirrors \
+	&& chown 10001:10001 /data /data/workspaces /data/cache /data/mirrors
+EXPOSE 8787
+ENV AGENTD_SESSIONS_ROOT=/data/workspaces \
+	AGENTD_ROOT=/data/workspaces \
+	PNPM_STORE_DIR=/data/cache/pnpm-store \
+	npm_config_cache=/data/cache/npm \
+	MISE_DATA_DIR=/data/cache/mise \
+	MISE_CACHE_DIR=/data/cache/mise/cache \
+	MISE_YES=1 \
+	UV_CACHE_DIR=/data/cache/uv \
+	PIP_CACHE_DIR=/data/cache/pip \
+	CARGO_HOME=/data/cache/cargo \
+	GOMODCACHE=/data/cache/go/mod \
+	GOCACHE=/data/cache/go/build \
+	PIM_GIT_MIRRORS_DIR=/data/mirrors \
+	PATH=/data/cache/mise/shims:/home/workspace/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+USER 10001:10001
+WORKDIR /data/workspaces
+ENTRYPOINT ["tini", "--", "node", "/opt/agentd/server.mjs"]
 
 FROM ${FLAVOR} AS final

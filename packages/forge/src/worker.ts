@@ -13,7 +13,7 @@ import { EnvironmentStopped, prepareEnvironment } from "./environment";
 import { WAITING_SLOT_GRACE_MS, type ForgeScheduler } from "./scheduler";
 import { DUE, rootOperation, type ForgeStore, type ThreadRow } from "./store";
 import { type CheckpointDeps, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn } from "./checkpoint";
-import { REPO_DIR } from "./git-checkout";
+import { repoDirOf } from "./git-checkout";
 import { retryPlan } from "./retry";
 import { orbMessageText, pushedByAgent, refuseOrbBranch } from "./orb-branch";
 import { repoName } from "./authz";
@@ -480,7 +480,7 @@ export class ForgeWorker {
 			return await prepareEnvironment(
 				{
 					compute,
-					repoDir: this.d.repoDir ?? REPO_DIR,
+					repoDir: await repoDirOf(compute, handle, this.d.repoDir),
 					clock: this.clock,
 					setting: saved?.trim() ? saved : null,
 					pool: poolId,
@@ -511,7 +511,7 @@ export class ForgeWorker {
 		const name = repoName(t.repo);
 		const saved = name ? ((await store.db.query<Row>("select setup_script from pim_forge.forge_repo_settings where owner_id = $1 and repo = $2", [t.ownerId, name])).rows[0]?.setup_script as string | undefined) : undefined;
 		let script = saved?.trim() ? saved : null;
-		const cwd = this.d.repoDir ?? REPO_DIR;
+		const cwd = await repoDirOf(this.d.compute!, handle, this.d.repoDir);
 		if (!script && (await this.d.compute!.exec(handle, ["test", "-f", ".pim/setup.sh"], { cwd }).catch(() => ({ code: 1 }))).code === 0) script = "bash .pim/setup.sh";
 		if (!script) return null;
 		const started = this.clock();

@@ -1,5 +1,5 @@
 import { MAX_SETUP_SCRIPT_BYTES } from "./environment-cache";
-import type { ExecEvent, Workspace } from "./workspace/types";
+import { type ExecEvent, WORKSPACE_ROOT, type Workspace, workspaceRoot } from "./workspace/types";
 
 /**
  * What a repository needs to be worked on, read from its checkout: the
@@ -378,7 +378,13 @@ export function pendingItems(profile: RepoProfile): { toolchains: EnvironmentToo
 }
 
 /** Whatever a step gets in its environment besides the setup script's: mise answers yes, trusts the checkout's configuration, and uv uses the Python mise installed. */
-export const PROVISION_ENV: Readonly<Record<string, string>> = { MISE_YES: "1", MISE_TRUSTED_CONFIG_PATHS: "/workspace", UV_PYTHON_PREFERENCE: "system" };
+export const PROVISION_ENV: Readonly<Record<string, string>> = { MISE_YES: "1", MISE_TRUSTED_CONFIG_PATHS: WORKSPACE_ROOT, UV_PYTHON_PREFERENCE: "system" };
+
+/** `PROVISION_ENV` for a workspace: one with a root of its own has it trusted too, since its checkout is there and not in `/workspace`. */
+const provisionEnv = (workspace: Workspace): Readonly<Record<string, string>> => {
+	const root = workspaceRoot(workspace);
+	return root === WORKSPACE_ROOT ? PROVISION_ENV : { ...PROVISION_ENV, MISE_TRUSTED_CONFIG_PATHS: `${WORKSPACE_ROOT}:${root}` };
+};
 
 /** Put before every step, so mise's shims are found even on an image whose PATH lacks them. */
 const PATH_PREAMBLE = 'export PATH="$HOME/.local/share/mise/shims:$PATH"\n';
@@ -400,7 +406,7 @@ export async function runProvisionStep(workspace: Workspace, step: ProvisionStep
 	let exit: Extract<ExecEvent, { type: "exit" }> | null = null;
 	const timeoutMs = o.timeoutMs ?? PROVISION_STEP_TIMEOUT_MS;
 	try {
-		for await (const event of workspace.exec(["bash", "-c", `${PATH_PREAMBLE}${step.script}`], { cwd: o.cwd, timeoutMs, env: { ...o.env, ...PROVISION_ENV }, signal: o.signal })) {
+		for await (const event of workspace.exec(["bash", "-c", `${PATH_PREAMBLE}${step.script}`], { cwd: o.cwd, timeoutMs, env: { ...o.env, ...provisionEnv(workspace) }, signal: o.signal })) {
 			if (event.type === "exit") exit = event;
 			else {
 				tail = (tail + event.data).slice(-2048);
@@ -846,7 +852,7 @@ async function resolveVersion(workspace: Workspace, spec: string, cwd: string): 
 	let out = "";
 	let code: number | null = null;
 	try {
-		for await (const event of workspace.exec(["bash", "-c", `${PATH_PREAMBLE}mise latest "$0"`, spec], { cwd, timeoutMs: 60_000, env: PROVISION_ENV })) {
+		for await (const event of workspace.exec(["bash", "-c", `${PATH_PREAMBLE}mise latest "$0"`, spec], { cwd, timeoutMs: 60_000, env: provisionEnv(workspace) })) {
 			if (event.type === "stdout") out += event.data;
 			else if (event.type === "exit") code = event.code;
 		}

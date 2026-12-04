@@ -1,0 +1,256 @@
+import assert from 'node:assert/strict'
+import { promises as fs, readFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { after, before, describe, test } from 'node:test'
+import { createAgentd } from '../server.mjs'
+
+const TOKEN = 'session-token-456'
+let server, base, tmp, sessions
+
+before(async () => {
+	tmp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agentd-sessions-')))
+	sessions = path.join(tmp, 'workspaces')
+	// What the container sets for every session: shared caches, and a token no command may see.
+	process.env.PNPM_STORE_DIR = '/data/cache/pnpm-store'
+	process.env.AGENTD_TOKEN = 'must-not-leak'
+	server = await createAgentd({ token: TOKEN, root: sessions, sessionsRoot: sessions })
+	await new Promise((r) => server.listen(0, '127.0.0.1', r))
+	base = `http://127.0.0.1:${server.address().port}`
+})
+after(() => {
+	delete process.env.PNPM_STORE_DIR
+	delete process.env.AGENTD_TOKEN
+	server.close()
+})
+
+const api = (p, init = {}) => fetch(base + p, { ...init, headers: { authorization: `Bearer ${TOKEN}`, ...init.headers } })
+const json = async (pending, status = 200) => {
+	const res = await pending
+	assert.equal(res.status, status, await res.clone().text())
+	return res.json()
+}
+const create = (id) => json(api(`/sessions/${id}`, { method: 'POST' }))
+const exec = (id, body) => api(`/sessions/${id}/exec`, { method: 'POST', body: JSON.stringify({ timeoutMs: 10000, ...body }) })
+const run = async (id, body) => {
+	const res = await exec(id, body)
+	assert.equal(res.status, 200, await res.clone().text())
+	const events = (await res.text()).trim().split('\n').map((l) => JSON.parse(l))
+	return { out: events.filter((e) => e.type === 'stdout').map((e) => e.data).join(''), exit: events.at(-1) }
+}
+const put = (id, p, body) => api(`/sessions/${id}/file?path=${encodeURIComponent(p)}`, { method: 'PUT', body })
+const get = (id, p) => api(`/sessions/${id}/file?path=${encodeURIComponent(p)}`)
+const alive = (pid) => {
+	try {
+		process.kill(pid, 0)
+		return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8')) // zombies are dead
+	} catch {
+		return false
+	}
+}
+const until = async (fn, ms = 8000) => {
+	const end = Date.now() + ms
+	while (Date.now() < end) {
+		if (await fn()) return true
+		await new Promise((r) => setTimeout(r, 50))
+	}
+	return false
+}
+// Starts a command that records its pid in the session and sleeps; resolves with the pid and the pending response.
+async function sleeper(id, root, file) {
+	const started = exec(id, { cmd: ['sh', '-c', `echo $$ > ${file}; exec sleep 60`], timeoutMs: 120000 })
+	assert.ok(await until(async () => (await fs.readFile(path.join(root, file), 'utf8').catch(() => '')).trim() !== ''))
+	return { started, pid: Number((await fs.readFile(path.join(root, file), 'utf8')).trim()) }
+}
+
+describe('sessions', () => {
+	test('require the bearer token', async () => {
+		for (const [m, p] of [['GET', '/sessions'], ['POST', '/sessions/a'], ['DELETE', '/sessions/a'], ['GET', '/sessions/a/status'], ['POST', '/sessions/a/exec'], ['GET', '/sessions/a/file?path=x']]) {
+			assert.equal((await fetch(base + p, { method: m })).status, 401, `${m} ${p}`)
+		}
+	})
+
+	test('creating is idempotent and makes the directory and its .tmp', async () => {
+		const first = await create('alpha')
+		assert.equal(first.sessionId, 'alpha')
+		assert.equal(first.root, path.join(sessions, 'alpha'))
+		assert.equal(typeof first.createdAt, 'number')
+		assert.ok((await fs.stat(path.join(first.root, '.tmp'))).isDirectory())
+		await fs.writeFile(path.join(first.root, 'kept.txt'), 'kept')
+		assert.deepEqual(await create('alpha'), first)
+		assert.equal(await fs.readFile(path.join(first.root, 'kept.txt'), 'utf8'), 'kept')
+	})
+
+	test('lists the sessions that exist and ignores other directories', async () => {
+		await create('list-a')
+		await create('list-b')
+		await fs.mkdir(path.join(sessions, 'Not_A_Session'))
+		const listed = await json(await api('/sessions'))
+		const ids = listed.map((s) => s.sessionId)
+		assert.ok(ids.includes('list-a') && ids.includes('list-b'))
+		assert.ok(!ids.includes('Not_A_Session'))
+		assert.deepEqual(Object.keys(listed[0]).sort(), ['createdAt', 'root', 'sessionId'])
+	})
+
+	test('refuses ids that are not session ids', async () => {
+		for (const id of ['Upper', '-x', 'x-', 'a_b', 'a.b', 'a'.repeat(64), 'a%20b']) {
+			const res = await api(`/sessions/${id}`, { method: 'POST' })
+			assert.equal(res.status, 400, id)
+			assert.equal((await res.json()).error, 'bad_session_id')
+		}
+		assert.equal((await api(`/sessions/${'a'.repeat(63)}`, { method: 'POST' })).status, 200)
+		assert.equal((await api('/sessions/a', { method: 'POST' })).status, 200)
+	})
+
+	test('a session that does not exist is 404 for status, exec and files, and deleting it is fine', async () => {
+		for (const res of [await api('/sessions/nope/status'), await exec('nope', { cmd: ['true'] }), await get('nope', 'x'), await put('nope', 'x', 'y'), await api('/sessions/nope/list?path=.'), await api('/sessions/nope/stat?path=.')]) {
+			assert.equal(res.status, 404)
+			assert.equal((await res.json()).error, 'session_not_found')
+		}
+		assert.deepEqual(await json(await api('/sessions/nope', { method: 'DELETE' })), { ok: true })
+		assert.deepEqual(await json(await api('/sessions/nope', { method: 'DELETE' })), { ok: true })
+		assert.equal(await fs.stat(path.join(sessions, 'nope')).catch(() => null), null)
+	})
+
+	test('status has the root status shape for the session', async () => {
+		const { root } = await create('stat-s')
+		await fs.writeFile(path.join(root, 'big'), Buffer.alloc(5000))
+		const s = await json(await api('/sessions/stat-s/status'))
+		for (const k of ['diskUsedBytes', 'diskFreeBytes', 'rootBytes', 'activeExecs', 'uptimeSec']) assert.equal(typeof s[k], 'number', k)
+		assert.ok(s.rootBytes >= 5000)
+		assert.equal(s.root, root)
+		assert.equal((await json(await api('/sessions/stat-s/status?quick=1'))).rootBytes, 0)
+	})
+
+	test('files, list and stat work inside a session, and /workspace names its root', async () => {
+		const { root } = await create('files-s')
+		assert.equal((await put('files-s', 'a/b/one.txt', 'one')).status, 200)
+		assert.equal((await put('files-s', '/workspace/two.txt', 'two')).status, 200)
+		assert.equal((await put('files-s', path.join(root, 'three.txt'), 'three')).status, 200)
+		assert.equal(await fs.readFile(path.join(root, 'two.txt'), 'utf8'), 'two')
+		assert.equal(await (await get('files-s', '/workspace/a/b/one.txt')).text(), 'one')
+		assert.equal(await (await get('files-s', 'three.txt')).text(), 'three')
+		assert.equal(await (await get('files-s', path.join(root, 'two.txt'))).text(), 'two')
+		const names = (await json(await api('/sessions/files-s/list?path=/workspace'))).map((e) => e.name)
+		assert.deepEqual(names.filter((n) => !n.startsWith('.')).sort(), ['a', 'three.txt', 'two.txt'])
+		assert.deepEqual(await json(await api('/sessions/files-s/stat?path=/workspace/a')), await json(await api('/sessions/files-s/stat?path=a')))
+		assert.equal((await json(await api('/sessions/files-s/stat?path=two.txt'))).size, 3)
+		assert.equal((await get('files-s', 'missing')).status, 404)
+		assert.deepEqual(await json(await api('/sessions/files-s/file?path=/workspace/two.txt', { method: 'DELETE' })), { ok: true })
+		assert.equal((await get('files-s', 'two.txt')).status, 404)
+		assert.deepEqual(await json(await api('/sessions/files-s/file?path=a&recursive=1', { method: 'DELETE' })), { ok: true })
+		assert.equal((await api('/sessions/files-s/stat?path=a')).status, 404)
+		assert.equal((await api('/sessions/files-s/file?path=/workspace', { method: 'DELETE' })).status, 400)
+	})
+
+	test('rejects paths that leave the session root with path_escape', async () => {
+		const { root: a } = await create('esc-a')
+		const { root: b } = await create('esc-b')
+		await fs.writeFile(path.join(b, 'secret.txt'), 'b-secret')
+		await fs.symlink(b, path.join(a, 'to-b'))
+		await fs.symlink(path.join(b, 'secret.txt'), path.join(a, 'secret-link'))
+		const outside = ['/etc/passwd', '../esc-b/secret.txt', '/workspace/../esc-b/secret.txt', '/workspace/..', '..', path.join(b, 'secret.txt'), b, 'to-b/secret.txt', '/workspaceX/y', sessions, path.dirname(sessions)]
+		for (const p of outside) {
+			for (const res of [await get('esc-a', p), await put('esc-a', p, 'x'), await api(`/sessions/esc-a/stat?path=${encodeURIComponent(p)}`), await api(`/sessions/esc-a/file?path=${encodeURIComponent(p)}`, { method: 'DELETE' })]) {
+				assert.equal(res.status, 400, p)
+				assert.equal((await res.json()).error, 'path_escape', p)
+			}
+		}
+		// A link that points out can't be read or written through; the link itself can be looked at and removed.
+		assert.equal((await get('esc-a', 'secret-link')).status, 400)
+		assert.equal((await put('esc-a', 'secret-link', 'x')).status, 400)
+		assert.equal((await api('/sessions/esc-a/list?path=to-b')).status, 400)
+		assert.equal((await json(await api('/sessions/esc-a/stat?path=secret-link'))).type, 'symlink')
+		await json(await api('/sessions/esc-a/file?path=secret-link', { method: 'DELETE' }))
+		assert.equal(await fs.readFile(path.join(b, 'secret.txt'), 'utf8'), 'b-secret')
+		for (const cwd of ['/', '..', '/workspace/..', b, 'to-b']) {
+			const res = await exec('esc-a', { cmd: ['pwd'], cwd })
+			assert.equal(res.status, 400, cwd)
+			assert.equal((await res.json()).error, 'path_escape', cwd)
+		}
+	})
+
+	test('sessions are isolated: files are not shared', async () => {
+		await create('iso-a')
+		await create('iso-b')
+		await put('iso-a', '/workspace/mine.txt', 'a')
+		assert.equal((await get('iso-b', 'mine.txt')).status, 404)
+		await put('iso-b', '/workspace/mine.txt', 'b')
+		assert.equal(await (await get('iso-a', 'mine.txt')).text(), 'a')
+		assert.equal(await (await get('iso-b', 'mine.txt')).text(), 'b')
+	})
+
+	test('exec runs in the session, resolving cwd as paths are, with its own home and temp directory', async () => {
+		const { root } = await create('exec-s')
+		await fs.mkdir(path.join(root, 'sub'))
+		for (const cwd of [undefined, '.', 'sub', '/workspace/sub', path.join(root, 'sub')]) {
+			const { out, exit } = await run('exec-s', { cmd: ['pwd'], ...(cwd ? { cwd } : {}) })
+			assert.equal(out.trim(), cwd === undefined || cwd === '.' ? root : path.join(root, 'sub'), String(cwd))
+			assert.equal(exit.code, 0)
+		}
+		assert.equal((await exec('exec-s', { cmd: ['pwd'], cwd: 'missing' })).status, 404)
+		const { out } = await run('exec-s', { cmd: ['sh', '-c', 'echo "$HOME|$TMPDIR|$GOTMPDIR|$MISE_TRUSTED_CONFIG_PATHS|$PNPM_STORE_DIR|${AGENTD_TOKEN-unset}"'] })
+		assert.equal(out.trim(), [root, `${root}/.tmp`, `${root}/.tmp`, root, '/data/cache/pnpm-store', 'unset'].join('|'))
+		// A command's own environment wins over the session's defaults.
+		assert.equal((await run('exec-s', { cmd: ['sh', '-c', 'echo $HOME'], env: { HOME: '/elsewhere' } })).out.trim(), '/elsewhere')
+		// What a command writes through its home and temp directory is in the session.
+		await run('exec-s', { cmd: ['sh', '-c', 'echo hi > "$HOME/from-home" && echo tmp > "$TMPDIR/from-tmp"'] })
+		assert.equal(await (await get('exec-s', '/workspace/from-home')).text(), 'hi\n')
+		assert.equal(await fs.readFile(path.join(root, '.tmp', 'from-tmp'), 'utf8'), 'tmp\n')
+	})
+
+	test('deleting a session kills its running commands and no one elses, and removes its files', async () => {
+		const { root: a } = await create('del-a')
+		const { root: b } = await create('del-b')
+		const first = await sleeper('del-a', a, 'pid')
+		const second = await sleeper('del-a', a, 'pid2')
+		const other = await sleeper('del-b', b, 'pid')
+		assert.ok(alive(first.pid) && alive(second.pid) && alive(other.pid))
+		assert.ok((await json(await api('/sessions/del-a/status'))).activeExecs >= 3)
+		assert.deepEqual(await json(await api('/sessions/del-a', { method: 'DELETE' })), { ok: true })
+		assert.ok(await until(() => !alive(first.pid) && !alive(second.pid)), "the session's commands are killed")
+		assert.ok(alive(other.pid), "another session's command is not")
+		assert.equal(await fs.stat(a).catch(() => null), null)
+		const ended = (await (await first.started).text()).trim().split('\n').map((l) => JSON.parse(l)).at(-1)
+		assert.equal(ended.type, 'exit')
+		assert.equal(ended.code, null)
+		assert.equal((await api('/sessions/del-a/status')).status, 404)
+		assert.equal((await json(await api('/sessions/del-b/status'))).sessionId, 'del-b')
+		await api('/sessions/del-b', { method: 'DELETE' })
+		assert.ok(await until(() => !alive(other.pid)))
+		await other.started
+	})
+
+	test('a command a client abandons is killed, and a session can be made again after deleting', async () => {
+		const { root } = await create('abandon')
+		const controller = new AbortController()
+		const started = fetch(`${base}/sessions/abandon/exec`, {
+			method: 'POST',
+			signal: controller.signal,
+			headers: { authorization: `Bearer ${TOKEN}` },
+			body: JSON.stringify({ cmd: ['sh', '-c', 'echo $$ > pid; exec sleep 60'], timeoutMs: 120000 }),
+		}).catch(() => null)
+		assert.ok(await until(async () => (await fs.readFile(path.join(root, 'pid'), 'utf8').catch(() => '')).trim() !== ''))
+		const pid = Number((await fs.readFile(path.join(root, 'pid'), 'utf8')).trim())
+		controller.abort()
+		await started
+		assert.ok(await until(() => !alive(pid)))
+		await api('/sessions/abandon', { method: 'DELETE' })
+		assert.equal((await create('abandon')).root, root)
+		assert.equal((await get('abandon', 'pid')).status, 404)
+	})
+
+	test('the routes outside sessions work as before, and a server without a sessions root has no session routes', async () => {
+		assert.equal((await json(await api('/health'))).ok, true)
+		await create('root-visible')
+		assert.ok((await json(await api('/list?path=.'))).some((e) => e.name === 'root-visible'))
+		const plain = await createAgentd({ token: TOKEN, root: tmp })
+		await new Promise((r) => plain.listen(0, '127.0.0.1', r))
+		try {
+			const res = await fetch(`http://127.0.0.1:${plain.address().port}/sessions`, { headers: { authorization: `Bearer ${TOKEN}` } })
+			assert.equal(res.status, 404)
+		} finally {
+			plain.close()
+		}
+	})
+})

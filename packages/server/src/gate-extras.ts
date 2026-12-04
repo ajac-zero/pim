@@ -136,7 +136,7 @@ export function forgeRoutes(handler: Handler): Route[] {
 /** What coding can run on here, for the admin's Settings: each harness with whether this deployment can run it and why not, and the pools. */
 async function codingAccess(forge: ForgeParts) {
 	const pools = (await forge.db.query("select pool_id, enabled from pim_forge.forge_pools order by priority desc, pool_id")).rows.map((r) => ({ id: r.pool_id as string, enabled: r.enabled as boolean }));
-	const sandbox = pools.some((p) => p.enabled) ? null : "No sandbox pool is enabled. Pools exist once an OpenShell gateway is configured (PIM_OPENSHELL_GATEWAY).";
+	const sandbox = pools.some((p) => p.enabled) ? null : "No sandbox pool is enabled. Pools exist once pim-coding-box (PIM_CODING_BOX_URL) or an OpenShell gateway (PIM_OPENSHELL_GATEWAY) is configured.";
 	const amp = !forge.ampConfigured ? "This deployment has no encryption keys (PIM_KEK_*), so people can't save an Amp key." : null;
 	return {
 		harnesses: HARNESSES.map((id) => {

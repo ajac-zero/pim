@@ -6,7 +6,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { type TSchema, Type } from "typebox";
 import { defineTool, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
-import { WORKSPACE_ROOT, type Workspace, WorkspaceFileError, WorkspaceLimitError, WorkspacePathError } from "../workspace/types";
+import { WORKSPACE_ROOT, type Workspace, WorkspaceFileError, WorkspaceLimitError, WorkspacePathError, workspaceRoot } from "../workspace/types";
 import { redact } from "@pim/shared/redact";
 import { Capture, LineStream } from "./output";
 import { parseTestSummary, type TestSummary } from "./test-results";
@@ -104,24 +104,30 @@ const interrupted = (tool: string) =>
 		true,
 	);
 
-/** An absolute path under the workspace root for `path`, which is absolute or relative to the repository. Refuses paths that leave the root. */
-export function resolvePath(path: string): string {
+/**
+ * An absolute path under the workspace's root (`/workspace` unless the workspace has a root of its own) for `path`, which is absolute or relative to the repository.
+ * Refuses paths that leave the root. In a workspace with a root of its own, a path under `/workspace` is taken as under that root.
+ */
+export function resolvePath(path: string, root = WORKSPACE_ROOT): string {
 	if (path.trim() === "" || path.includes("\0")) throw new ToolInputError("The path is empty or malformed.");
+	const outside = () => new ToolInputError(`${path} is outside ${root}; every path must be inside it.`);
+	const virtual = root !== WORKSPACE_ROOT && (path === WORKSPACE_ROOT || path.startsWith(`${WORKSPACE_ROOT}/`)) ? root + path.slice(WORKSPACE_ROOT.length) : path;
 	const parts: string[] = [];
-	for (const part of (path.startsWith("/") ? path : `${REPO_DIR}/${path}`).split("/")) {
+	for (const part of (virtual.startsWith("/") ? virtual : `${root}/repo/${virtual}`).split("/")) {
 		if (part === "" || part === ".") continue;
 		if (part === "..") {
-			if (parts.pop() === undefined) throw new ToolInputError(`${path} is outside ${WORKSPACE_ROOT}; every path must be inside it.`);
+			if (parts.pop() === undefined) throw outside();
 		} else parts.push(part);
 	}
-	if (parts[0] !== WORKSPACE_ROOT.slice(1)) throw new ToolInputError(`${path} is outside ${WORKSPACE_ROOT}; every path must be inside it.`);
+	const rootParts = root.split("/").filter(Boolean);
+	if (!rootParts.every((part, index) => parts[index] === part)) throw outside();
 	return `/${parts.join("/")}`;
 }
 
-/** The path arguments that make ripgrep, started in the repository, search `path`: none for the repository itself, so it prints paths without a leading `./`. */
-function searchTarget(path: string): string[] {
-	if (path === REPO_DIR) return [];
-	return [path.startsWith(`${REPO_DIR}/`) ? path.slice(REPO_DIR.length + 1) : path];
+/** The path arguments that make ripgrep, started in the repository `repo`, search `path`: none for the repository itself, so it prints paths without a leading `./`. */
+function searchTarget(path: string, repo: string): string[] {
+	if (path === repo) return [];
+	return [path.startsWith(`${repo}/`) ? path.slice(repo.length + 1) : path];
 }
 
 async function sha256(data: Uint8Array): Promise<string> {
@@ -155,7 +161,7 @@ async function run(
 	options: { timeoutMs: number; signal?: AbortSignal; env?: Record<string, string>; onOutput: (data: string, stream: "stdout" | "stderr") => void },
 ): Promise<Exit> {
 	let exit: Exit = { code: null, timedOut: false };
-	for await (const event of workspace.exec(argv, { cwd: REPO_DIR, timeoutMs: options.timeoutMs, signal: options.signal, env: options.env })) {
+	for await (const event of workspace.exec(argv, { cwd: `${workspaceRoot(workspace)}/repo`, timeoutMs: options.timeoutMs, signal: options.signal, env: options.env })) {
 		if (event.type === "exit") exit = { code: event.code, signal: event.signal, timedOut: event.timedOut === true };
 		else options.onOutput(event.data, event.type);
 	}
@@ -228,8 +234,8 @@ async function changeFile(
 	shown: string,
 	change: (before: Uint8Array | null) => { data: Uint8Array; text: string },
 ): Promise<ToolExecutionResult> {
-	const path = resolvePath(shown);
 	const workspace = await deps.workspace();
+	const path = resolvePath(shown, workspaceRoot(workspace));
 	const file = await current(workspace, path, shown);
 	const before = file ? await sha256(file.bytes) : null;
 	const key = journalKey(api);
@@ -351,6 +357,8 @@ function gitRefusal(subcommand: string, args: readonly string[]): string | null 
  */
 export function createCodingTools(deps: CodingToolsDeps): ToolRegistration[] {
 	const identity = deps.gitIdentity ?? { name: "Pim", email: "pim@users.noreply.pim" };
+	/** The workspace's root, and the repository under it: where paths are resolved from. */
+	const rootOf = async () => workspaceRoot(await deps.workspace());
 
 	/** Runs a shell command for `bash` or `test`, streaming its output, and returns what it printed and how it ended. */
 	async function shell(tool: "bash" | "test", command: string, timeoutS: number, api: ToolExecutionApi, context: Context) {
@@ -439,8 +447,8 @@ export function createCodingTools(deps: CodingToolsDeps): ToolRegistration[] {
 		outputLimits: OUTPUT_LIMITS,
 		execute: (args, _api, context) =>
 			guarded(context, async () => {
-				const path = resolvePath(args.path);
 				const workspace = await deps.workspace();
+				const path = resolvePath(args.path, workspaceRoot(workspace));
 				const info = await workspace.stat(path);
 				if (info.type === "dir") throw new ToolInputError(`${args.path} is a directory. Use glob to list the files in it.`);
 				if (info.size > MAX_READ_BYTES) {
@@ -528,7 +536,8 @@ export function createCodingTools(deps: CodingToolsDeps): ToolRegistration[] {
 		outputLimits: OUTPUT_LIMITS,
 		execute: (args, _api, context) =>
 			guarded(context, async () => {
-				const target = searchTarget(resolvePath(args.path ?? REPO_DIR));
+				const root = await rootOf();
+				const target = searchTarget(resolvePath(args.path ?? `${root}/repo`, root), `${root}/repo`);
 				const max = args.max_results ?? DEFAULT_MATCHES;
 				const argv = [
 					"rg",
@@ -568,7 +577,8 @@ export function createCodingTools(deps: CodingToolsDeps): ToolRegistration[] {
 		outputLimits: OUTPUT_LIMITS,
 		execute: (args, _api, context) =>
 			guarded(context, async () => {
-				const target = searchTarget(resolvePath(args.path ?? REPO_DIR));
+				const root = await rootOf();
+				const target = searchTarget(resolvePath(args.path ?? `${root}/repo`, root), `${root}/repo`);
 				const { lines, more, exit, errors } = await ripgrep(["rg", "--files", "--color=never", "--sort=path", `--glob=${args.pattern}`, "--", ...target], MAX_MATCHES, context);
 				if (lines.length === 0) {
 					if (exit.code === 1 || exit.code === 0) return text("No files match.");
@@ -628,7 +638,7 @@ export function createCodingTools(deps: CodingToolsDeps): ToolRegistration[] {
 		outputLimits: { ...OUTPUT_LIMITS, retain: "tail" },
 		execute: (args, api, context) =>
 			guarded(context, async () => {
-				const report = args.junit_report === undefined ? undefined : resolvePath(args.junit_report);
+				const report = args.junit_report === undefined ? undefined : resolvePath(args.junit_report, await rootOf());
 				return once(deps.journal, api, "test", async () => {
 					const timeoutS = args.timeout ?? DEFAULT_TIMEOUT_S;
 					const { workspace, exit, startedAt, durationMs, output, forSummary } = await shell("test", args.command, timeoutS, api, context);

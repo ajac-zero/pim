@@ -1,6 +1,11 @@
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { prepareCheckout } from "../src/git-checkout";
-import type { ComputeProvider } from "../src/compute";
+import type { ComputeHandle, ComputeProvider } from "../src/compute";
 import { ada, startReq, stack } from "./stack";
 
 describe("the sandbox's checkout through the broker", () => {
@@ -79,5 +84,111 @@ describe("the sandbox's checkout through the broker", () => {
 		expect(gave.outcome).toContain("RPC failed; HTTP 503");
 		// A repository that isn't there is not retried.
 		expect(await run(["fatal: repository 'x' not found"], [0, 0, 0])).toMatchObject({ clones: 1, outcome: expect.stringContaining("not found") });
+	});
+
+	// A machine that runs commands for real, with each session's files under a root of its own and the box's mirrors directory in its environment, as pim-coding-box is. The broker's URL is rewritten to a repository on disk.
+	describe("on a machine with a root of its own and a shared mirror", () => {
+		const url = "https://pim.example.test/api/coding/git/acme/app.git";
+		let dir: string;
+		let remote: string;
+		const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
+		beforeAll(() => {
+			dir = mkdtempSync(join(tmpdir(), "checkout-"));
+			remote = join(dir, "remote.git");
+			const seed = join(dir, "seed");
+			git(dir, "init", "-q", "--bare", "-b", "main", remote);
+			git(dir, "init", "-q", "-b", "main", seed);
+			writeFileSync(join(seed, "a.txt"), "one");
+			git(seed, "add", ".");
+			git(seed, "commit", "-qm", "one");
+			git(seed, "push", "-q", remote, "main");
+			writeFileSync(join(dir, "gitconfig"), `[url "${remote}"]\n\tinsteadOf = ${url}\n`);
+		});
+		afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+		const machine = (session: string, mirrors?: string) => {
+			const root = join(dir, "sessions", session);
+			mkdirSync(root, { recursive: true });
+			const env = { PATH: process.env.PATH!, HOME: root, GIT_CONFIG_GLOBAL: join(root, ".gitconfig"), GIT_TERMINAL_PROMPT: "0", ...(mirrors ? { PIM_GIT_MIRRORS_DIR: mirrors } : {}) };
+			writeFileSync(env.GIT_CONFIG_GLOBAL, readFileSync(join(dir, "gitconfig")));
+			const cmds: string[][] = [];
+			const compute = {
+				id: "box",
+				workspace: async () => ({ root, writeFile: async (p: string, d: Uint8Array) => (mkdirSync(join(p, ".."), { recursive: true }), writeFileSync(p, d)) }),
+				exec: (_h: ComputeHandle, cmd: readonly string[], o: { cwd?: string } = {}) =>
+					new Promise((resolve) => {
+						cmds.push([...cmd]);
+						const child = spawn(cmd[0]!, cmd.slice(1), { cwd: o.cwd, env });
+						let stdout = "";
+						let stderr = "";
+						child.stdout.on("data", (c) => (stdout += c));
+						child.stderr.on("data", (c) => (stderr += c));
+						child.on("close", (code) => resolve({ code, stdout, stderr }));
+					}),
+			} as unknown as ComputeProvider;
+			return { root, compute, cmds };
+		};
+		const checkout = async (m: ReturnType<typeof machine>, operation: string) => {
+			const { threadId } = await s.forge.start(ada, startReq(operation, { harness: "claude-code" }));
+			await prepareCheckout({ compute: m.compute, credentials: s.credentials, publicUrl: "https://pim.example.test" }, (await s.store.get(threadId))!, { id: "x", provider: "box", tag: "x" });
+			return join(m.root, "repo");
+		};
+		const mirror = (mirrors: string) => join(mirrors, `${createHash("sha256").update("acme/app").digest("hex")}.git`);
+
+		it("lays the checkout, the helper and the grant out under the session's root, with origin still the broker's URL", async () => {
+			const m = machine("one");
+			const repo = await checkout(m, "root-1");
+			expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("one");
+			expect(JSON.parse(readFileSync(join(m.root, ".config/pim/git/credential.json"), "utf8")).url).toBe(url);
+			expect(existsSync(join(m.root, ".config/pim/git/helper.mjs"))).toBe(true);
+			// The helper's path is the session's own, in the credential config that is the session's own.
+			expect(git(repo, "config", "--get", "remote.origin.url")).toBe(url);
+			expect(readFileSync(join(m.root, ".gitconfig"), "utf8")).toContain(`!node ${m.root}/.config/pim/git/helper.mjs`);
+			// No mirrors directory in its environment: a plain clone.
+			expect(existsSync(join(repo, ".git/objects/info/alternates"))).toBe(false);
+			expect(m.cmds.some((c) => c.includes("--reference-if-able"))).toBe(false);
+		});
+
+		it("keeps one bare mirror that each clone borrows from, brings it up to date for the next, and survives clones made at once", async () => {
+			const mirrors = join(dir, "mirrors");
+			mkdirSync(mirrors);
+			const first = machine("mirror-1", mirrors);
+			const repo = await checkout(first, "mirror-1");
+			expect(git(mirror(mirrors), "rev-parse", "--is-bare-repository")).toBe("true");
+			expect(readFileSync(join(repo, ".git/objects/info/alternates"), "utf8").trim()).toBe(join(mirror(mirrors), "objects"));
+			expect(git(repo, "config", "--get", "remote.origin.url")).toBe(url);
+			expect(first.cmds.find((c) => c.includes("--reference-if-able"))).toContain(mirror(mirrors));
+			// A commit made upstream reaches the next session through the mirror.
+			const seed = join(dir, "seed");
+			writeFileSync(join(seed, "b.txt"), "two");
+			git(seed, "add", ".");
+			git(seed, "commit", "-qm", "two");
+			git(seed, "push", "-q", remote, "main");
+			const tip = git(seed, "rev-parse", "HEAD");
+			expect(git(mirror(mirrors), "rev-parse", "main")).not.toBe(tip);
+			const [a, b, c] = await Promise.all([1, 2, 3].map((n) => checkout(machine(`mirror-par-${n}`, mirrors), `mirror-par-${n}`)));
+			expect(git(mirror(mirrors), "rev-parse", "main")).toBe(tip);
+			for (const each of [a!, b!, c!]) {
+				expect(git(each, "rev-parse", "HEAD")).toBe(tip);
+				expect(git(each, "fsck", "--connectivity-only", "--no-dangling")).toBe("");
+			}
+		});
+
+		it("clones plainly where the mirrors directory is not there to write, and where the mirror cannot be updated", async () => {
+			const missing = join(dir, "no-such-mirrors");
+			const a = machine("plain-1", missing);
+			const repo = await checkout(a, "plain-1");
+			expect(existsSync(join(repo, ".git/objects/info/alternates"))).toBe(false);
+			expect(a.cmds.some((c) => c.includes("--reference-if-able"))).toBe(false);
+			// A mirror that fails to update: its objects directory is a file, so git can't use it.
+			const broken = join(dir, "broken-mirrors");
+			mkdirSync(broken);
+			mkdirSync(mirror(broken));
+			writeFileSync(join(mirror(broken), "HEAD"), "not a repository");
+			const b = machine("plain-2", broken);
+			const second = await checkout(b, "plain-2");
+			expect(readFileSync(join(second, "a.txt"), "utf8")).toBe("one");
+			expect(b.cmds.some((c) => c.includes("--reference-if-able"))).toBe(false);
+		});
 	});
 });

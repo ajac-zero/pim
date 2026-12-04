@@ -25,11 +25,13 @@ import { NatsPulse, type Pulse } from "@pim/live/server/pulse";
 import { liveEndpoint } from "@pim/live/server/ws-server";
 import { runtimePoolConfig, Db as RuntimeDb } from "@pim/runtime/db";
 import { Runner, type RunnerOptions } from "@pim/runtime/runner";
+import type { ServerResponse } from "node:http";
+import { ForgeError, httpStatus } from "@pim/forge/errors";
 import pg from "pg";
 import { createAgentHost, type AgentHostOptions } from "./agent-host.ts";
 import { CommandRelay } from "./command-relay.ts";
 import { deliverCosts } from "./deliveries.ts";
-import { assembleForge, forgeHttp, startForgeLoops } from "./forge-assembly.ts";
+import { assembleForge, type ForgeParts, forgeHttp, startForgeLoops } from "./forge-assembly.ts";
 import { chatFeedSource } from "./chat-feed-source.ts";
 import { combineSources, forgeOutboxSource } from "./forge-source.ts";
 import { deliverForgeWakes } from "./forge-wakes.ts";
@@ -257,7 +259,7 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 	const app = appDb && objects ? new App(appDb, objects, { ...(crypto ? { crypto } : {}), ...(env.PIM_APP_SECRET_KEY ? { appKey: env.PIM_APP_SECRET_KEY } : {}), ...(mailerFrom(env) ? { mailer: mailerFrom(env)! } : {}) }) : undefined;
 	// The Runner is not given the OpenShell gateway's client certificate (only the gate and forge roles are: deploy/compose/compose.yaml), so an archive from `coding_stop` leaves deleting the sandbox to the forge role's sweep.
 	// With the deployment's keys, so the coding tools see the vault: Amp threads start only when Forge can open the person's Amp key.
-	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}) }) : undefined;
+	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(config.role === "runner" ? { noCompute: true } : {}), ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}) }) : undefined;
 	// The computer's tools reach a paired computer over the Relay's bus (NATS, or the process's own for an `all-in-one` without it). The connection is made when an agent first uses one, so a Runner that never does needs no NATS.
 	let relayPulse: Promise<NatsPulse> | undefined;
 	const nats = () => (relayPulse ??= NatsPulse.connect(config.natsUrl!));
@@ -349,6 +351,47 @@ export function sandboxDiagnosticsHandler(env: Env): Parameters<Host["handle"]>[
 	};
 }
 
+const FORGE_BODY_MAX = 256 * 1024;
+
+/** `POST /internal/coding/diff` and `/internal/coding/run-tests`: what a split-role runner, with no route to the sandbox, asks Forge to do for `coding_inspect`. Errors answer `{ error: code, message }` with the code's HTTP status. */
+export function internalForgeCodingHandler(parts: Pick<ForgeParts, "forge">): Parameters<Host["handle"]>[0] {
+	const send = (res: ServerResponse, status: number, body: unknown) => void res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+	return async (req, res) => {
+		const path = (req.url ?? "").split("?")[0];
+		if (req.method !== "POST" || (path !== "/internal/coding/diff" && path !== "/internal/coding/run-tests")) return false;
+		try {
+			let text = "";
+			for await (const chunk of req) {
+				text += chunk;
+				if (text.length > FORGE_BODY_MAX) throw new ForgeError("invalid", "The request body is too big");
+			}
+			let body: any;
+			try { body = JSON.parse(text); } catch { throw new ForgeError("invalid", "The body must be JSON"); }
+			if (body === null || typeof body !== "object" || Array.isArray(body)) throw new ForgeError("invalid", "The body must be a JSON object");
+			const { actor, ref } = body;
+			if (!actor || typeof actor.ownerId !== "string" || !actor.ownerId) throw new ForgeError("invalid", "actor.ownerId is required");
+			if (!["admin", "member", "guest"].includes(actor.role)) throw new ForgeError("invalid", "actor.role is required");
+			if (typeof ref !== "string" || !ref) throw new ForgeError("invalid", "ref is required");
+			const who = { ownerId: actor.ownerId, role: actor.role, ...(typeof actor.agent === "string" ? { agent: actor.agent } : {}) };
+			const scoped = parts.forge.scopedTo(who.ownerId);
+			if (path === "/internal/coding/diff") {
+				for (const k of ["since", "head"]) if (body[k] !== undefined && typeof body[k] !== "string") throw new ForgeError("invalid", `${k} must be a string`);
+				send(res, 200, { diff: await scoped.diff(who, ref, { since: body.since, head: body.head }) });
+			} else {
+				if (!Array.isArray(body.command) || !body.command.length || body.command.some((c: unknown) => typeof c !== "string")) throw new ForgeError("invalid", "command must be a non-empty array of strings");
+				send(res, 200, { run: await scoped.runTests(who, ref, body.command) });
+			}
+		} catch (error) {
+			const status = httpStatus(error);
+			if (status === 500) {
+				console.warn(JSON.stringify({ event: "pim.forge.internal_error", error: String(error).slice(0, 300) }));
+				send(res, 500, { error: "internal", message: "Something went wrong" });
+			} else send(res, status, { error: (error as { code?: string }).code ?? "error", message: (error as Error).message });
+		}
+		return true;
+	};
+}
+
 export async function startForge(config: ProcessConfig, env: Env, host: Host, hooks: Hooks): Promise<Role> {
 	const forgePool = instrumentPool(pool(config, "forge"), metricsOf(host), "forge", "forge");
 	monitorEventLoop(metricsOf(host), "forge");
@@ -356,6 +399,7 @@ export async function startForge(config: ProcessConfig, env: Env, host: Host, ho
 	host.readiness(async () => (await forgePool.query("SELECT 1"), true));
 	// The runner has no route to the coding sandbox, so `pim_diagnostics` asks Forge (behind the host's ingress secret) how it is.
 	host.handle(sandboxDiagnosticsHandler(env));
+	host.handle(internalForgeCodingHandler(parts));
 	const stop = await startForgeLoops(parts, { databaseUrl: config.databaseUrl, pollMs: hooks.pollMs });
 	return {
 		name: "forge",

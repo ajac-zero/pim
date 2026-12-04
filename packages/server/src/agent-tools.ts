@@ -18,6 +18,7 @@ import { BRANCH_OR_COMMIT, COMMIT, MAX_DIFF_CHARS, MAX_TEST_RUNS, brief, diffTex
 import type { RelayBus } from "@pim/app/relay";
 import { computerTools } from "./computer-tools.ts";
 import { type ImageSources, imageTools } from "./image-tools.ts";
+import { diffViaForge, runTestsViaForge, viaForge } from "./runner-forge-proxy.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
 import type { EnvelopeCrypto } from "@pim/contracts/platform";
 import { loadWidgets, widgetRefs } from "./agent-widgets.ts";
@@ -513,12 +514,12 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 					if (a.since !== undefined && !COMMIT.test(a.since)) throw new Error("since must be a commit's sha");
 					if (a.head !== undefined && !BRANCH_OR_COMMIT.test(a.head)) throw new Error("head must be a branch or a commit");
 					const t = await f.forge.status(actor, ref);
-					return diffText(await f.forge.diff(actor, ref, { since: a.since, head: a.head }), t.branch, link(t.threadId));
+					return diffText(await (viaForge(process.env) ? diffViaForge(process.env, actor, ref, { since: a.since, head: a.head }) : f.forge.diff(actor, ref, { since: a.since, head: a.head })), t.branch, link(t.threadId));
 				}
 				// Reading the runs is reading; running a command is what a steer may do.
 				if (a.command) {
 					await deps.app!.identity.authz.authorize({ principal: c.p, ownerId: owner, action: "coding:steer" });
-					return testRun({ command: a.command.join(" "), ...(await f.forge.runTests(actor, ref, a.command)) });
+					return testRun({ command: a.command.join(" "), ...(await (viaForge(process.env) ? runTestsViaForge(process.env, actor, ref, a.command) : f.forge.runTests(actor, ref, a.command))) });
 				}
 				return latestTests(await f.forge.tests(actor, ref));
 			},

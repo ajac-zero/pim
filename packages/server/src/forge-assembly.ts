@@ -121,11 +121,11 @@ export function ownerChosenModel(db: ForgeDb): NonNullable<PiPortDeps["preferred
 	};
 }
 
-export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypto?: EnvelopeCrypto, opts: { scoped?: boolean; /** Whether this deployment can run Amp, for a process that holds no vault of its own (the Runner, which only starts threads). Default: this process has a vault. */ ampConfigured?: boolean; /** True for a process that is not given the compute backend's credentials (the Runner): its archives leave the sandbox to the forge role's sweep. */ deferTeardown?: boolean; /** Where a person answers what Forge asks them to approve. */ onApprovalFiled?: (filed: ApprovalFiled) => Promise<void> } = {}): ForgeParts {
+export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypto?: EnvelopeCrypto, opts: { scoped?: boolean; /** Whether this deployment can run Amp, for a process that holds no vault of its own (the Runner, which only starts threads). Default: this process has a vault. */ ampConfigured?: boolean; /** True for a process that is not given the compute backend's credentials (the Runner): its archives leave the sandbox to the forge role's sweep. */ deferTeardown?: boolean; /** True for the Runner of a split-role deployment, which has no route to the sandbox: it builds no compute client (`workspaces` is null) and reads diffs and runs tests through Forge. A test's `overrides.workspaces` still wins. */ noCompute?: boolean; /** Where a person answers what Forge asks them to approve. */ onApprovalFiled?: (filed: ApprovalFiled) => Promise<void> } = {}): ForgeParts {
 	const store = new ForgeStore(db);
 	const authz = new Authz(db, opts.onApprovalFiled);
 	const clock = overrides.clock ?? Date.now;
-	const workspaces: WorkspaceProvider | null = overrides.workspaces !== undefined ? overrides.workspaces : codingWorkspaceProvider(env);
+	const workspaces: WorkspaceProvider | null = overrides.workspaces !== undefined ? overrides.workspaces : opts.noCompute ? null : codingWorkspaceProvider(env);
 	const scheduler = new ForgeScheduler(db, store, clock, codingIdleGraceMs(env, workspaces));
 	// Without a configured signing key a process signs with its own, so the broker tokens it issues die with it: fine for a trial, set one in a deployment.
 	const credentials = new Credentials(db, env.PIM_CODING_SIGNING_KEY ?? randomBytes(32).toString("base64url"), clock, opts.scoped ?? false);

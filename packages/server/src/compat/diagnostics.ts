@@ -81,7 +81,7 @@ export async function probeSandbox(env: Env): Promise<Probe> {
 }
 
 /** The sandbox's probe as seen from a process with no route to it (the runner): Forge, which has one, is asked. Without PIM_FORGE_URL it is not checked, which is not a failure. */
-async function probeSandboxViaForge(env: Env): Promise<Probe> {
+export async function probeSandboxViaForge(env: Env): Promise<Probe> {
 	if (!env.PIM_CODING_BOX_URL && !env.PIM_OPENSHELL_GATEWAY) return probeSandbox(env);
 	const service = env.PIM_CODING_BOX_URL ? "coding_box" : "openshell";
 	const logs = env.PIM_CODING_BOX_URL ? "pim-coding-box" : "openshell-gateway";

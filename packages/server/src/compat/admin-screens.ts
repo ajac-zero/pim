@@ -13,6 +13,8 @@ import type { Principal } from "@pim/contracts/identity";
 import type { IncomingMessage } from "node:http";
 import { CUSTOM_APPS_KEY, type CustomApp, customApps } from "./admin-gallery.ts";
 import { codingWorkspaceProvider } from "../coding-provider.ts";
+import { probeSandboxViaForge } from "./diagnostics.ts";
+import { viaForge } from "../runner-forge-proxy.ts";
 import { readDeployment } from "../deployment.ts";
 import { deleted, ms, ok } from "./admin-util.ts";
 import { findSiteIcon } from "./site-icon.ts";
@@ -224,6 +226,12 @@ export function screenRoutes(env: Env): Route[] {
 			if (!named && params[0] !== manager?.id) throw new NotFoundError("No such compute provider");
 			if (!manager || params[0] !== manager.id) return ok({ ok: false, message: "This provider is set in the deployment's environment; Pim has no address to check it at.", ms: 0 });
 			const started = Date.now();
+			// A split-role runner has no route to the sandbox: Forge probes it.
+			if (viaForge(env)) {
+				const probe = await probeSandboxViaForge(env);
+				const sessions = (probe.detail as { sessions?: number; workspaces?: number } | undefined);
+				return probe.status === "ok" ? ok({ ok: true, message: `Reachable: ${sessions?.sessions ?? sessions?.workspaces ?? 0} workspaces running.`, ms: Date.now() - started }) : ok({ ok: false, message: String(probe.error ?? probe.status).slice(0, 300), ms: Date.now() - started });
+			}
 			try {
 				const running = (await manager.list({ state: "running" })).length;
 				return ok({ ok: true, message: `Reachable: ${running} workspaces running.`, ms: Date.now() - started });

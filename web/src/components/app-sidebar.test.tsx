@@ -248,6 +248,29 @@ it("New chat opens the New chat dialog", async () => {
   );
 });
 
+it("shows a task's chat with its temporary agent's neutral tile, though that agent is in no list", async () => {
+  setup({
+    sessions: [
+      chat("prices", {
+        agent: { id: "temporary", name: "Runner", temporary: true },
+        startedBy: {
+          session: "a",
+          agent: { id: "temporary", name: "Scout", temporary: true },
+          task: "Fetch the prices",
+          state: "working",
+        },
+      }),
+    ],
+  });
+  const link = await screen.findByRole("link", { name: /prices/ });
+  const tiles = within(link).getAllByRole("img", { name: "Temporary agent" });
+  expect(tiles[0]?.textContent).toBe("R");
+  // The agent that started it marks the corner.
+  expect(
+    within(link).getByRole("img", { name: "Started by Scout" }),
+  ).toBeTruthy();
+});
+
 it("expands an inline search that filters chats, and Escape closes and clears it", async () => {
   setup({ sessions: [chat("apples", { updatedAt: ago(5) }), chat("pears")] });
   await screen.findByText("apples");

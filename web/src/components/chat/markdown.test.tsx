@@ -11,13 +11,18 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Markdown, UNTRUSTED_SCHEMA } from "~/components/chat/markdown";
 import { ReplyImages } from "~/components/chat/reply-blocks";
-import { mentionsUser } from "~/components/chat/user-names";
+import { mentionsUser, useUserNames } from "~/components/chat/user-names";
 import {
   embedAddress,
   videoFileAddress,
   youtubeId,
 } from "~/components/chat/video-block";
-import { agentsQuery, sessionsQuery } from "~/lib/queries";
+import {
+  agentsQuery,
+  profileQuery,
+  sessionsQuery,
+  settingsQuery,
+} from "~/lib/queries";
 import { resetThemes } from "~/lib/themes";
 
 // Code blocks load the color themes; with no server here, they get an empty list.
@@ -532,6 +537,8 @@ describe("chats an agent names", () => {
   const chat = "7af6a6ec-9d58-489a-b2be-512eda1cb34b";
   // An artifact's id, say: no chat of the person's.
   const other = "0b5e8f9c-1d2e-4f3a-8b7c-6d5e4f3a2b1c";
+  // A task's chat, with an agent that is not one of the person's.
+  const task = "3c1d9e52-0a77-4b0e-9d41-52c7f0b5a6e8";
 
   async function render(
     text: string,
@@ -549,6 +556,15 @@ describe("chats an agent names", () => {
         updatedAt: 0,
         visit: null,
         agent: { id: "p_scout", name: "Scout" },
+      },
+      {
+        id: task,
+        title: "Fetch the prices",
+        busy: false,
+        createdAt: 0,
+        updatedAt: 0,
+        visit: null,
+        agent: { id: "temporary", name: "Runner", temporary: true },
       },
     ] as never);
     queryClient.setQueryData(agentsQuery().queryKey, [
@@ -708,6 +724,13 @@ describe("chats an agent names", () => {
       true,
     );
     expect(links(typed)).toEqual([[`/chat/${chat}`, "Autumn trip"]]);
+  });
+
+  it("shows a task's chat with a neutral tile for its temporary agent, which is no agent of the person's", async () => {
+    const html = await render(`See ${task}.`);
+    expect(html).toContain('aria-label="Temporary agent"');
+    expect(html).toContain("Fetch the prices");
+    expect(html).not.toContain("/api/agents/");
   });
 
   it("opens an artifact an agent links to beside the chat, in this window, even by an address it made up", async () => {
@@ -933,6 +956,35 @@ describe("mentions of the person", () => {
     expect(
       mentionsUser("Which flight, @Ada Lovelace?", ["ada", "Ada Lovelace"]),
     ).toBe(true);
+  });
+});
+
+describe("the names an agent can mention the person by", () => {
+  it("are their username, the name they gave when they joined, and their profile's name", () => {
+    const client = new QueryClient();
+    client.setQueryData(profileQuery().queryKey, {
+      username: "ada",
+      displayName: "Ada Lovelace",
+      bio: null,
+    });
+    client.setQueryData(settingsQuery().queryKey, {
+      timeZone: "UTC",
+      approvalPolicy: "explicit",
+      deviceAlerts: "important",
+      defaultAgentId: "p_ada",
+      yourName: "Annie",
+      approvalTimeoutSeconds: null,
+    });
+    function Names() {
+      return <>{useUserNames().join("|")}</>;
+    }
+    expect(
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <Names />
+        </QueryClientProvider>,
+      ),
+    ).toBe("ada|Annie|Ada Lovelace");
   });
 });
 

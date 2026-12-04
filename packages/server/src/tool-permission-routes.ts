@@ -70,7 +70,7 @@ export function permissionRoutes(): Route[] {
 				}
 				const agent = url.searchParams.get("agent");
 				if (agent) return ok({ tools: connectors.flatMap((c) => c.discovered.map((t) => info(c, t, permissions, agent))) });
-				// The host's operations are the admin's majordomo's alone.
+				// The host's operations are the admin's agents' alone.
 				const admin = (await app.identity.authz.account(p.ownerId))?.role === "admin";
 				return ok({ tools: OWN_TOOLS.filter((t) => admin || !t.tool.startsWith("hostops_")).map((t) => ownInfo(t, permissions)) });
 		}),

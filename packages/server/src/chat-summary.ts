@@ -1,6 +1,6 @@
 /**
  * What a sidebar row says of a chat beyond what the runtime knows: when it began and was last answered, whether it is Done, and the
- * agent, model and reasoning effort it answers with, and, for a chat an agent started for a task, who started it. The application's table holds them; the Gate adds them to the sidebar snapshot (`gate-extras.ts`) and the chat feed
+ * agent (or temporary agent), model and reasoning effort it answers with, and, for a chat an agent started for a task, who started it. The application's table holds them; the Gate adds them to the sidebar snapshot (`gate-extras.ts`) and the chat feed
  * (`chat-feed-source.ts`) puts them in the projection, so a row read from the snapshot and a row heard live say the same.
  */
 
@@ -13,6 +13,8 @@ export type ChatColumns = {
 	archived: boolean;
 	agent_id: string | null;
 	agent_name: string | null;
+	/** What a temporary agent was given (migration 0726), for the chat of one; it has no agent id, and is not answered as the default agent. */
+	ephemeral_agent?: { name: string } | null;
 	model: { provider: string; id: string } | null;
 	/** The reasoning effort the person chose for this chat alone (migration 0722); null until they choose. */
 	thinking_level?: string | null;
@@ -32,7 +34,7 @@ export function chatSummary(r: ChatColumns) {
 		done: r.archived,
 		// What a page opened before Done reads.
 		archived: r.archived,
-		agent: r.agent_id ? { id: r.agent_id, name: r.agent_name } : null,
+		agent: r.ephemeral_agent ? { id: "temporary", name: r.ephemeral_agent.name, temporary: true } : r.agent_id ? { id: r.agent_id, name: r.agent_name } : null,
 		model: r.model ? chosenModel(r.model) : null,
 		thinkingLevel: r.thinking_level ?? null,
 		startedBy: r.started_by,

@@ -46,7 +46,6 @@ import { runtimeOutboxSource } from "./runtime-source.ts";
 import { natsRelayBus } from "./relay-bus.ts";
 import { notifyPass } from "./notifier.ts";
 import { vapidFromEnv } from "./push.ts";
-import { startApprovalReviews } from "./approval-review.ts";
 import { startTaskSettler } from "./task-settler.ts";
 import { sweepApprovals, sweepErasures, sweepHeldRetries, tickSchedules, tickTriggers, trimForgeOutbox } from "./sweeps.ts";
 import { poolRoutes } from "./compat/admin.ts";
@@ -293,9 +292,7 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 	});
 	const relay = new CommandRelay({ pool: runtimePool, db, inbox: runner.inbox, directory: runner.directory, holder: holderId, onError: (e) => console.error("relay", e) });
 	metrics.leasesHeld.collect(() => metrics.leasesHeld.set(runner.residents.length, { service: "runner" }));
-	// The majordomo reviews approvals for people whose policy says so; it needs the application's services and the person's models.
 	const settler = app ? startTaskSettler({ pool: runtimePool, db, app, onError: (e) => console.error("task settler", e) }) : undefined;
-	const reviews = host_ && app ? startApprovalReviews({ pool: runtimePool, app, host: host_, defaultPolicy: env.PIM_APPROVAL_POLICY || "majordomo", onError: (e) => console.error("approval review", e) }) : undefined;
 	let started = false;
 	let stopped = false;
 	const tryStart = async () => {
@@ -320,7 +317,6 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 			stopped = true;
 			clearInterval(retry);
 			relay.stop();
-			await reviews?.stop();
 			await settler?.stop();
 			await stopNap?.();
 			await runner.stop();

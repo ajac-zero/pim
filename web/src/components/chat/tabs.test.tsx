@@ -8,8 +8,12 @@ import {
 } from "@tanstack/react-router";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import { ChatTabs, tabShortcutPosition } from "~/components/chat/tabs";
-import { sessionsQuery } from "~/lib/queries";
+import {
+  ChatTabs,
+  ChatTitle,
+  tabShortcutPosition,
+} from "~/components/chat/tabs";
+import { agentsQuery, sessionsQuery } from "~/lib/queries";
 import { pinTab, pruneTabs } from "~/lib/tabs";
 
 it.each([["travel"], ["travel", "work", "weekend"]])(
@@ -126,4 +130,50 @@ it("shows each tab's shortcut and none past the ninth", async () => {
     client.clear();
     pruneTabs(new Set());
   }
+});
+
+async function headerOf(session: object, agents: object[]) {
+  const client = new QueryClient();
+  client.setQueryData(sessionsQuery().queryKey, [
+    { id: "c1", title: "Prices", ...session },
+  ] as never);
+  client.setQueryData(agentsQuery().queryKey, agents as never);
+  const root = createRootRoute({
+    component: () => <ChatTitle activeId="c1" />,
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([
+      createRoute({ getParentRoute: () => root, path: "/" }),
+    ]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  await router.load();
+  return renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+}
+
+it("shows a temporary agent's chat by its name, with no link to settings for an agent that isn't there", async () => {
+  const html = await headerOf(
+    { agent: { id: "temporary", name: "Runner", temporary: true } },
+    [{ id: "p_ada", name: "Ada", default: true, icon: null }],
+  );
+  expect(html).toContain('aria-label="Temporary agent"');
+  expect(html).toContain(">R<");
+  expect(html).toContain("Prices");
+  expect(html).not.toContain("<a ");
+});
+
+it("opens a permanent agent's settings from its icon, and a chat from before agents goes to the default agent's", async () => {
+  const agents = [
+    { id: "p_ada", name: "Ada", default: false, icon: null },
+    { id: "p_rowan", name: "Rowan", default: true, icon: null },
+  ];
+  const named = await headerOf({ agent: { id: "p_ada", name: "Ada" } }, agents);
+  expect(named).toContain("agent=p_ada");
+  expect(named).not.toContain("Temporary agent");
+  const legacy = await headerOf({}, agents);
+  expect(legacy).toContain("agent=p_rowan");
 });

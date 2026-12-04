@@ -1,7 +1,7 @@
 /**
- * The admin's majordomo's tools for the machine the stack runs on, ported from v1 (`src/extensions/hostops.ts`): `hostops_stats`, `_logs`, `_restart`, `_deploy`,
+ * An admin's agents' tools for the machine the stack runs on, ported from v1 (`src/extensions/hostops.ts`): `hostops_stats`, `_logs`, `_restart`, `_deploy`,
  * `_rollback` and `_exec` ask the host daemon through the queue in `./service.ts`; `hostops_status`, `_audit` and `_op` only read it. The tools are offered to the admin's partitions
- * only, and every call is checked again by the service: a chat whose agent is not the majordomo is refused and the refusal is kept in the audit log.
+ * only, and every call is checked again by the service: a chat whose agent is not one of the person's is refused and the refusal is kept in the audit log.
  *
  * Everything that reaches the host asks a person first, except reading stats and logs (`READ_ONLY_OPS`), with the exact operation and its arguments in front of them, and one approval runs one operation (the service checks the
  * application's own record of the decision, not what a tool says). The request is queued once however often the call is replayed. Nothing here runs a command: the daemon does,
@@ -56,7 +56,7 @@ export function hostopsTools(deps: HostOpsToolDeps): ToolRegistration[] {
 		const app = deps.app;
 		if (!app) throw new Error("This Runner has no application database (PIM_APP_DATABASE_URL), so it cannot reach the host.");
 		const chat = await deps.chatOf(api.conversationId);
-		// The agent answering in the chat; a chat that names none is answered by the majordomo (`pim`). A delegated task's chat is no agent's own: it asks as a token and is refused.
+		// The agent answering in the chat; a chat that names none is answered by the default agent (`pim`). A delegated task's chat is no agent's own: it asks as a token and is refused.
 		const row = chat ? await app.db.owner(ownerId, async (tx) => ({ task: (await tx.query("SELECT task_id FROM pim_app.tasks WHERE task_chat = $1", [chat])).rows[0]?.task_id as string | undefined, agent: (await tx.query("SELECT agent_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0]?.agent_id as string | null | undefined })) : null;
 		return { chat, who: row?.task ? { kind: "token", ownerId } : { kind: "agent", ownerId, agentId: row?.agent ?? "pim", chatId: chat } };
 	};
@@ -66,12 +66,12 @@ export function hostopsTools(deps: HostOpsToolDeps): ToolRegistration[] {
 		const app = deps.app!;
 		const { hostops } = hostServices(app);
 		const { who, chat } = await caller(api);
-		// The majordomo's, or a refusal that is kept, before anybody is asked for anything.
+		// An agent of the admin's, or a refusal that is kept, before anybody is asked for anything.
 		await hostops.assertCaller(who, "request", { op, args });
 		// The admin's switch in Tool permissions: off, the operation is not asked for at all (every one is asked about one at a time otherwise).
 		if (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT 1 FROM pim_app.tool_permissions WHERE audience = 'owner' AND app = '' AND tool = $1 AND permission = 'off'", [`hostops_${op}`])).rowCount)) return text(`hostops_${op} is switched off in Settings → Tool permissions, so it was not asked for.`, true);
 		const checked = checkHostOp(op, args, { approval: false });
-		// What only reads is not asked about: the caller is the admin's majordomo or Pimbot, which the service has just checked, and the request is in the audit log.
+		// What only reads is not asked about: the caller is an agent of the admin, which the service has just checked, and the request is in the audit log.
 		if (READ_ONLY_OPS.includes(op)) {
 			const queued = await hostops.enqueue(who, op, checked.args, `${partitionId}:${api.taskId}:${api.callId}`);
 			return describe((await hostops.waitFor(queued.id, WAIT_MS)) ?? queued);
@@ -136,8 +136,8 @@ export async function hostopsExtension(deps: HostOpsToolDeps) {
 	if (role !== "admin") return null;
 	return defineExtension({
 		name: HOSTOPS_EXTENSION,
-		namespace: { name: "hostops", description: "The machine this Pim runs on (the admin's majordomo and Pimbot only): stats, logs, restart a service, update, deploy, roll back, one shell command; each change asks the admin first." },
+		namespace: { name: "hostops", description: "The machine this Pim runs on (the admin's agents only): stats, logs, restart a service, update, deploy, roll back, one shell command; each change asks the admin first." },
 		tools: hostopsTools(deps),
-		sections: [section("host_operations", async () => "If you are the admin's majordomo or Pimbot, you can look after the machine this Pim runs on with the hostops_* tools (find them with tool_search): stats, logs, restarting a service, updating to the newest release, deploying a checkout and rolling back, and one shell command. Each asks the admin for approval, showing the exact operation, and only the admin's majordomo and Pimbot may use them; every request is kept in an audit log (hostops_audit).")],
+		sections: [section("host_operations", async () => "If you are an agent of the admin, you can look after the machine this Pim runs on with the hostops_* tools (find them with tool_search): stats, logs, restarting a service, updating to the newest release, deploying a checkout and rolling back, and one shell command. Each asks the admin for approval, showing the exact operation, and only the admin's agents may use them; every request is kept in an audit log (hostops_audit).")],
 	});
 }

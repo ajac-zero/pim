@@ -47,14 +47,14 @@ export function snapshotRoutes(pool: Pool): Route[] {
 				const p = await principal();
 				await app.identity.authz.enforce(p, "api:read");
 				const page = await sidebarPage(pool, p.ownerId, { after: url.searchParams.get("after"), ...(limit(url) === undefined ? {} : { limit: limit(url)! }) });
-				// What the person renamed, deleted or has read is kept on the chat itself; the projection learns of it only from the runtime. The chat's agent (its
-				// majordomo when it has none of its own), its own model and when it began are in the application's table too, and ride in the row's summary,
+				// What the person renamed, deleted or has read is kept on the chat itself; the projection learns of it only from the runtime. The chat's agent (the
+				// default agent when it has none of its own, a temporary agent's name for its chat), its own model and when it began are in the application's table too, and ride in the row's summary,
 				// where the app reads them from.
 				const chats = (where: string, params: unknown[]) =>
 					app.db.owner(p.ownerId, async (tx) => (await tx.query(
-						`SELECT c.public_chat_id::text AS id, c.project_id, sp.summary AS projected_summary, sp.stalled, sp.updated_at AS projected_updated_at, coalesce(sp.busy, c.created_at > now() - interval '10 minutes') AS busy, c.title, c.deleted_at, (c.response_at IS NOT NULL AND (c.read_at IS NULL OR c.read_at < c.response_at)) AS unread, c.model, c.thinking_level, c.archived_at IS NOT NULL AS archived, c.created_at, c.updated_at, c.response_at, a.id AS agent_id, a.name AS agent_name, pim_app.task_started_by(c.owner_id, c.public_chat_id) AS started_by
+						`SELECT c.public_chat_id::text AS id, c.project_id, sp.summary AS projected_summary, sp.stalled, sp.updated_at AS projected_updated_at, coalesce(sp.busy, c.created_at > now() - interval '10 minutes') AS busy, c.title, c.deleted_at, (c.response_at IS NOT NULL AND (c.read_at IS NULL OR c.read_at < c.response_at)) AS unread, c.model, c.thinking_level, c.ephemeral_agent, c.archived_at IS NOT NULL AS archived, c.created_at, c.updated_at, c.response_at, a.id AS agent_id, a.name AS agent_name, pim_app.task_started_by(c.owner_id, c.public_chat_id) AS started_by
 						 FROM pim_app.conversations c LEFT JOIN pim_projection.sidebar_session_projection sp ON sp.owner_id = c.owner_id AND sp.chat_id = c.public_chat_id::text
-						 LEFT JOIN pim_app.agents a ON a.id = coalesce(c.agent_id, (SELECT value #>> '{}' FROM pim_app.owner_settings WHERE key = 'majordomo')) AND a.deleted_at IS NULL
+						 LEFT JOIN pim_app.agents a ON a.id = coalesce(c.agent_id, pim_app.default_agent_id()) AND c.ephemeral_agent IS NULL AND a.deleted_at IS NULL
 						 WHERE ${where}`, params)).rows);
 				const summaryOf = (r: any, own: unknown) => ({ ...(own as Record<string, unknown> | null), ...chatSummary(r) });
 				const kept = new Map((await chats("c.public_chat_id::text = ANY($1)", [page.sessions.map((s) => s.chatId)])).map((r) => [r.id as string, r]));
@@ -64,7 +64,7 @@ export function snapshotRoutes(pool: Pool): Route[] {
 					return { ...s, updatedAt: Math.max(s.updatedAt, row ? new Date(row.updated_at).getTime() : 0), title: row?.title ?? s.title, unread: row?.unread ?? s.unread, ...(row ? { summary } : {}) };
 				});
 				// The projection learns of a chat only when the Runner first commits to it, a moment after the chat is made. Until then a new chat
-				// (the majordomo's welcome chat, right after the first passkey) is listed from the application's own table, so the page opening it finds it.
+				// (a chat that was just made) is listed from the application's own table, so the page opening it finds it.
 				// Project chats also load here regardless of age or pagination, retaining their full projected state.
 				if (!url.searchParams.has("after")) {
 					const known = new Set(sessions.map((s) => s.chatId));

@@ -31,7 +31,6 @@ import {
 import { CommandPalette } from "~/components/command-palette";
 import { I18nProvider, useI18n } from "~/components/i18n";
 import { PanelLeft } from "~/components/icons";
-import { MeetMajordomo } from "~/components/majordomo-setup";
 import { MobileNav } from "~/components/mobile-nav";
 import { RouteError } from "~/components/route-error";
 import {
@@ -51,7 +50,6 @@ import type { Session } from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
 import { parseTerminalSearch, pimOsAction } from "~/lib/pimos-links";
 import { pushEnabled, pushSupported } from "~/lib/push";
-import { majordomoQuery } from "~/lib/queries";
 import { adoptOwner, wipeSavedQueries } from "~/lib/saved-queries";
 import {
   onServerGeneration,
@@ -188,9 +186,7 @@ function Root() {
               ) : alone ? (
                 <Outlet />
               ) : (
-                <Introduced>
-                  <AppLayout />
-                </Introduced>
+                <AppLayout />
               )
             }
           </SignedIn>
@@ -254,21 +250,6 @@ function SignedIn({
   if (!data) return null;
   if (!data.signedIn) return <SignIn session={data} />;
   return children(data.account?.role);
-}
-
-/** The app once the majordomo has opened the person's first chat; opening it until then, the first time they sign in. */
-function Introduced({ children }: { children: ReactNode }) {
-  const { data, error, refetch } = useQuery(majordomoQuery());
-  if (error) {
-    return (
-      <div className="flex h-svh">
-        <RouteError error={error} reset={() => refetch()} />
-      </div>
-    );
-  }
-  if (!data) return null;
-  if (!data.introduced) return <MeetMajordomo given={data.yourName} />;
-  return children;
 }
 
 /** Live updates from Pim's socket refresh the lists and raise toasts. */
@@ -444,20 +425,16 @@ function usePimEvents() {
           return;
         }
         // The open chat shows it inline; elsewhere, point to its chat (for a team member, the chat it works for).
-        // Nothing to ask yet while the majordomo decides it.
         const chat = approval.member?.session ?? approval.session;
         if (
           chat === null ||
           approval.status !== "pending" ||
-          approval.review?.status === "reviewing" ||
           chat === sessionId
         ) {
           return;
         }
         toast(t("approvalRequested"), {
-          description: approval.review?.note
-            ? `${approval.summary}\n${approval.review.note}`
-            : approval.summary,
+          description: approval.summary,
           action: {
             label: t("review"),
             onClick: () =>

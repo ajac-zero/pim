@@ -1,8 +1,8 @@
 /**
- * The admin's majordomo runs this deployment through the same admin API the Admin screens use, as three tools: `admin_read` (any GET), `admin_write` (a change that
+ * An admin's agents run this deployment through the same admin API the Admin screens use, as three tools: `admin_read` (any GET), `admin_write` (a change that
  * can be undone, such as switching a built-in app or setting the default agent) and `admin_write_approved` (a change that cannot, or that handles a credential: every
  * DELETE, providers and their keys, compute, the programs the computer's guest may run on its machine, sign-in and setup links, suspending an account, invites). The last asks the admin each time (an approval, decided in the
- * admin's chat) and never runs on a standing approval. Only the majordomo or Pimbot of an active admin has them: another agent of the admin, a delegate, or anyone else is refused,
+ * admin's chat) and never runs on a standing approval. Any permanent agent of an active admin has them, in a chat of its own: a temporary agent, a delegate, or anyone else is refused,
  * and each call goes through the very route a person's screen does, under the Authorizer's `admin:*` actions, so the last-admin guard and every other rule stand.
  * What the tools answer has secrets stripped, and each call is recorded in the audit log.
  */
@@ -42,7 +42,7 @@ function normalise(raw: string): URL {
 	return url;
 }
 
-/** What the app's routes never open to the majordomo through `ui_*`: credentials and files handed out, the person's own decisions, the account itself, and the admin API, which has its own tools. */
+/** What the app's routes never open to an agent through `ui_*`: credentials and files handed out, the person's own decisions, the account itself, and the admin API, which has its own tools. */
 const BLOCKED_UI: readonly RegExp[] = [
 	/^\/api\/admin(\/|$)/, /^\/api\/approvals\/[^/]+\/(approve|deny)$/, /\/ui-state(\/|$)/, /\/download$/, /^\/api\/export$/, /^\/api\/account(\/|$)/, /^\/api\/tokens(\/|$)/, /\/callback/, /\/grants$/, /\/bridge$/,
 	/^\/api\/browser\/screenshot$/, /^\/api\/files\/content$/,
@@ -126,23 +126,24 @@ export type AdminToolsDeps = {
 	runtime: { read<R = unknown>(ownerId: string, text: string, values?: unknown[]): Promise<{ rows: R[] }> };
 };
 
-/** The majordomo or Pimbot of an active admin: the agent a chat answers as when none is chosen, or the one the person's settings name as their majordomo (or v1 marked as the default), or the admin's Pimbot (not another agent, not a delegate), on an account that is an admin and active. */
+/**
+ * Any permanent agent of an active admin runs the deployment from a chat of its own: the agent the chat answers as (the default agent when it names none, which is `pim`), on an account that is an
+ * admin and active. A temporary agent, which is not an agent of the person's, or a delegate, may not.
+ */
 export async function operatorRefusal(app: App, ownerId: string, p: Principal): Promise<string | null> {
-	const operators = p.kind === "agent" && p.agentId !== "pim"
-		? await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT pim_app.majordomo_id() AS majordomo, (SELECT value #>> '{}' FROM pim_app.owner_settings WHERE key = 'pimbot') AS pimbot")).rows[0] as { majordomo: string | null; pimbot: string | null })
-		: undefined;
-	if (p.kind !== "agent" || (p.agentId !== "pim" && p.agentId !== operators?.majordomo && p.agentId !== operators?.pimbot)) return "Only your majordomo or Pimbot run the deployment: another agent, or a delegate, may not.";
+	const known = p.kind === "agent" && (p.agentId === "pim" || (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT 1 FROM pim_app.agents WHERE id = $1 AND deleted_at IS NULL", [p.agentId])).rowCount)) === 1);
+	if (!known) return "Only one of your agents, in a chat of its own, runs the deployment: a temporary agent, or a delegate, may not.";
 	const account = await app.identity.authz.account(ownerId);
 	if (!account || account.status !== "active" || account.role !== "admin") return "Only the admin of this Pim runs it.";
 	return null;
 }
 
-/** The tools that only the admin's majordomo or Pimbot are offered: the admin API, the app's own routes, and what looks into how the deployment runs. */
+/** The tools that only an admin's agents are offered: the admin API, the app's own routes, and what looks into how the deployment runs. */
 export const ADMIN_TOOL_NAMES = ["admin_read", "admin_write", "admin_write_approved", "admin_audit", "pim_diagnostics", "pim_health", "ui_routes", "ui_read", "ui_write", "ui_write_destructive", "ui_audit"] as const;
 
 export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 	const { ownerId } = deps;
-	const admin: Principal = { kind: "user", ownerId: OwnerId.parse(ownerId), role: "admin", sessionId: "majordomo" };
+	const admin: Principal = { kind: "user", ownerId: OwnerId.parse(ownerId), role: "admin", sessionId: "agent" };
 
 	/** The app a route runs against: the owner's computer is the local connection's when this process holds it, else the holder's over the bus, as the computer tools reach it. */
 	const remote = (app: App): App => (deps.relay ? viaBus(app, deps.relay) : app);
@@ -158,9 +159,14 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 		return [...base, ...codingAdminRoutes(forge), ...poolRoutes(coding)];
 	};
 
-	const allowed = async (app: App, chat: string | null): Promise<string | null> => operatorRefusal(app, ownerId, await deps.principalOf(app, chat));
-	const audit = (app: App, tool: string, method: string, path: string, decision: string, keys: string[] = [], status?: number) =>
-		app.db.owner(ownerId, (tx) => tx.query("INSERT INTO pim_app.audit_log (owner_id, actor, action, resource, decision, detail) VALUES ($1,'agent:majordomo',$2,$3,$4,$5)", [ownerId, tool, JSON.stringify({ method, path }), decision, JSON.stringify({ keys, ...(status !== undefined ? { status } : {}) })])).catch(() => undefined);
+	/** Whether the agent of a chat may run the deployment (the refusal when not), and who the audit log names for what it does: `agent:<its id>`, the default agent's when the chat names none. */
+	const caller = async (app: App, chat: string | null): Promise<{ refusal: string | null; actor: string }> => {
+		const p = await deps.principalOf(app, chat);
+		const id = p.kind !== "agent" ? "unknown" : p.agentId === "pim" ? ((await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT pim_app.default_agent_id() AS id")).rows[0]?.id as string | null)) ?? "pim") : p.agentId;
+		return { refusal: await operatorRefusal(app, ownerId, p), actor: `agent:${id}` };
+	};
+	const audit = (app: App, actor: string, tool: string, method: string, path: string, decision: string, keys: string[] = [], status?: number) =>
+		app.db.owner(ownerId, (tx) => tx.query("INSERT INTO pim_app.audit_log (owner_id, actor, action, resource, decision, detail) VALUES ($1,$2,$3,$4,$5,$6)", [ownerId, actor, tool, JSON.stringify({ method, path }), decision, JSON.stringify({ keys, ...(status !== undefined ? { status } : {}) })])).catch(() => undefined);
 
 	const answer = (r: { status: number; body: unknown }): Result => text(JSON.stringify({ status: r.status, body: stripSecrets(r.body) }, null, 1), r.status >= 400);
 
@@ -173,11 +179,11 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 			const app = deps.app;
 			if (!app) return text("This Runner has no application database (PIM_APP_DATABASE_URL), so it cannot reach the admin API.", true);
 			try {
-				const refusal = await allowed(app, await deps.chatOf(api.conversationId));
+				const { refusal, actor } = await caller(app, await deps.chatOf(api.conversationId));
 				if (refusal) return text(refusal, true);
 				const url = normalise(args.path);
 				const r = await dispatch(remote(app), admin, deps.env, "GET", url, {}, await routes());
-				await audit(app, "admin_read", "GET", url.pathname, r.status < 400 ? "allowed" : "denied");
+				await audit(app, actor, "admin_read", "GET", url.pathname, r.status < 400 ? "allowed" : "denied");
 				return answer(r);
 			} catch (error) {
 				return text(error instanceof Error ? error.message : String(error), true);
@@ -200,7 +206,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 			if (!app) return text("This Runner has no application database (PIM_APP_DATABASE_URL), so it cannot reach the admin API.", true);
 			try {
 				const chat = await deps.chatOf(api.conversationId);
-				const refusal = await allowed(app, chat);
+				const { refusal, actor } = await caller(app, chat);
 				if (refusal) return text(refusal, true);
 				const url = ui ? normaliseUi(args.path) : normalise(args.path);
 				if (ui && classOf(args.method, url.pathname) === "blocked") return text(`${args.method} ${url.pathname} is not open to you.`, true);
@@ -211,7 +217,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 					const taskId = String(api.taskId);
 					const signal = (await deps.runtime.read<{ payload: { approved?: boolean } }>(ownerId, "SELECT payload FROM pim_runtime.durable_signals WHERE owner_id = $1 AND task_id = $2 AND kind = 'approval' ORDER BY signal_id DESC LIMIT 1", [ownerId, taskId])).rows[0];
 					if (signal && signal.payload.approved !== true) {
-						await audit(app, name, args.method, url.pathname, "denied");
+						await audit(app, actor, name, args.method, url.pathname, "denied");
 						return text("The admin did not approve this change, so it was not made.", true);
 					}
 					if (!signal) {
@@ -220,12 +226,12 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 						if (filed) return waiting;
 						// Every time, by the admin: a standing approval does not stand in for it, so the approval is filed directly and not through the gate.
 						await app.db.owner(ownerId, (tx) => tx.query("INSERT INTO pim_app.approvals (id, owner_id, public_chat_id, tool, args, timeout_policy, expires_at) VALUES ($1,$2,$3,'admin:write',$4,'deny',$5)", [`ap_${taskId}_${api.callId}`.slice(0, 64), ownerId, chat, JSON.stringify({ taskId, callId: String(api.callId), method: args.method, path: url.pathname, summary: `${args.method} ${url.pathname}`, body: stripSecrets(args.body ?? {}), resource: {} }), new Date(Date.now() + 24 * 3600_000)]));
-						await audit(app, name, args.method, url.pathname, "approval_required");
+						await audit(app, actor, name, args.method, url.pathname, "approval_required");
 						return waiting;
 					}
 				}
 				const r = await dispatch(remote(app), admin, deps.env, args.method, url, args.body ?? {}, await routes());
-				await audit(app, name, args.method, url.pathname, r.status < 400 ? "allowed" : "denied", Object.keys(args.body ?? {}), r.status);
+				await audit(app, actor, name, args.method, url.pathname, r.status < 400 ? "allowed" : "denied", Object.keys(args.body ?? {}), r.status);
 				return answer(r);
 			} catch (error) {
 				return text(error instanceof Error ? error.message : String(error), true);
@@ -233,16 +239,16 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 		},
 	} as never) as unknown as ToolRegistration;
 
-	/** Runs a read-only tool for the admin's majordomo: the same checks as every admin tool, then `work`. */
-	const guarded = (name: string, description: string, parameters: unknown, work: (app: App, args: any) => Promise<Result>) => defineTool({
+	/** Runs a read-only tool for an admin's agent: the same checks as every admin tool, then `work`. */
+	const guarded = (name: string, description: string, parameters: unknown, work: (app: App, args: any, actor: string) => Promise<Result>) => defineTool({
 		name, description, parameters, replay: "safe",
 		async execute(args: any, api: any) {
 			const app = deps.app;
 			if (!app) return text("This Runner has no application database (PIM_APP_DATABASE_URL), so it cannot reach this Pim.", true);
 			try {
-				const refusal = await allowed(app, await deps.chatOf(api.conversationId));
+				const { refusal, actor } = await caller(app, await deps.chatOf(api.conversationId));
 				if (refusal) return text(refusal, true);
-				return await work(app, args ?? {});
+				return await work(app, args ?? {}, actor);
 			} catch (error) {
 				return text(error instanceof Error ? error.message : String(error), true);
 			}
@@ -250,7 +256,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 	} as never) as unknown as ToolRegistration;
 
 	const auditOf = (tools: string[]) => async (app: App, a: { limit?: number }): Promise<Result> => {
-		const rows = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT at, action, resource, decision, detail FROM pim_app.audit_log WHERE actor = 'agent:majordomo' AND action = ANY($1) ORDER BY id DESC LIMIT $2", [tools, Math.min(Math.max(a.limit ?? 50, 1), 500)])).rows));
+		const rows = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT at, action, resource, decision, detail FROM pim_app.audit_log WHERE actor LIKE 'agent:%' AND action = ANY($1) ORDER BY id DESC LIMIT $2", [tools, Math.min(Math.max(a.limit ?? 50, 1), 500)])).rows));
 		return text(JSON.stringify({ writes: rows.map((r) => ({ at: r.at, tool: r.action, ...(JSON.parse(r.resource ?? "{}") as object), decision: r.decision, status: r.detail?.status ?? null, keys: r.detail?.keys ?? [] })) }, null, 1));
 	};
 	const limitOnly = Type.Object({ limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "How many, 50 unless given." })) });
@@ -262,11 +268,11 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 		guarded("pim_diagnostics", "What went wrong in this Pim lately, read only: chats at work now and what each waits on, how long turns took and where the time went (turns), failed runs and tasks, triggers' health, model call errors, prompt cache (give chat: how each model call's request compares with the one before it, as hashes, to see why a cache was not reused), provider cooldowns, connectors that aren't ready, approvals waiting, an event log, and whether the services it needs (PostgreSQL, NATS, the object store, the sandbox manager) answer (services). Give kind to read one kind, since (an ISO time, or 90m, 6h, 2d) and limit; give chat (a chat's id) with kind turns to read that chat's turns step by step.", Type.Object({ since: Type.Optional(Type.String()), kind: Type.Optional(Type.String()), chat: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })) }), through("GET", (a) => { const u = new URL("/api/admin/diagnostics", "http://admin.invalid"); for (const k of ["since", "kind", "chat", "limit"]) if (a[k] !== undefined) u.searchParams.set(k, String(a[k])); return u; }, async () => diagnosticsRoutes(deps.env))),
 		guarded("pim_health", "How this Pim is doing, read only: how many accounts are active, being erased, how many approvals wait, and how the deployment is set (without addresses or keys).", Type.Object({}), through("GET", () => new URL("/api/admin/health", "http://admin.invalid"), async () => diagnosticsRoutes(deps.env))),
 		guarded("ui_routes", "Every route of the app you can use through ui_read and ui_write, with its class: read, write, destructive (ui_write_destructive, which asks the admin) or blocked (never open to you).", Type.Object({}), async () => text(JSON.stringify({ routes: (await routes()).map((r) => ({ method: r.method, path: readable(r) })).filter((r) => r.path.startsWith("/api/")).map((r) => ({ ...r, class: classOf(r.method, r.path.replace(/:id/g, "x").replace(/\*/g, "x")) })) }))),
-		guarded("ui_read", "Read anything the app reads, through its own route (a GET), such as /api/sessions. Answers JSON as it is, cut at 100,000 characters; give a query to ask for less.", Type.Object({ path: Type.String({ description: "A route of the app, starting /api/, with any query." }) }), async (app, a: { path: string }) => {
+		guarded("ui_read", "Read anything the app reads, through its own route (a GET), such as /api/sessions. Answers JSON as it is, cut at 100,000 characters; give a query to ask for less.", Type.Object({ path: Type.String({ description: "A route of the app, starting /api/, with any query." }) }), async (app, a: { path: string }, actor) => {
 			const url = normaliseUi(a.path);
 			if (classOf("GET", url.pathname) === "blocked") return text(`GET ${url.pathname} is not open to you.`, true);
 			const reply = await dispatch(remote(app), admin, deps.env, "GET", url, {}, await routes());
-			await audit(app, "ui_read", "GET", url.pathname, reply.status < 400 ? "allowed" : "denied", [], reply.status);
+			await audit(app, actor, "ui_read", "GET", url.pathname, reply.status < 400 ? "allowed" : "denied", [], reply.status);
 			const out = JSON.stringify({ status: reply.status, body: stripSecrets(reply.body) });
 			return text(out.length > 100_000 ? `${out.slice(0, 100_000)} … [cut: ask for less with a query]` : out, reply.status >= 400);
 		}),

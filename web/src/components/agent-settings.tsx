@@ -10,7 +10,6 @@ import {
 import { AppIcon } from "~/components/app-icon";
 import { BotShareButton } from "~/components/bot-share";
 import { ModelMark, useAgentModel } from "~/components/chat/model-menu";
-import { useSaveContacts } from "~/components/contact-map";
 import { useI18n } from "~/components/i18n";
 import {
   AlertCircle,
@@ -24,16 +23,8 @@ import {
   Search,
   Trash2,
   Users,
-  Workflow,
   X,
 } from "~/components/icons";
-import {
-  Chip,
-  InvolvementBar,
-  Question,
-  toneKey,
-  WriteYourOwn,
-} from "~/components/majordomo-setup";
 import { AgentMemoryField } from "~/components/memory-settings";
 import { PermissionChoice } from "~/components/tool-permissions";
 import { Button } from "~/components/ui/button";
@@ -59,8 +50,6 @@ import {
   type Agent,
   type AgentInput,
   admin,
-  MAJORDOMO_TONES,
-  type MajordomoPreferences,
   type ModelInfo,
   type ModelSettings,
   pim,
@@ -74,7 +63,6 @@ import {
   appDirectoryQuery,
   appsQuery,
   defaultAgentQuery,
-  majordomoQuery,
 } from "~/lib/queries";
 import { newChatSearch } from "~/lib/start-chat";
 import { modelName } from "~/lib/utils";
@@ -84,7 +72,6 @@ const EMPTY: AgentInput = {
   description: "",
   instructions: "",
   apps: [],
-  contacts: [],
 };
 
 /** Making an agent: once it exists, `onCreated` shows its settings, where its connectors are added. */
@@ -99,23 +86,23 @@ export function NewAgent({ onCreated }: { onCreated: (agent: Agent) => void }) {
 }
 
 /**
- * An agent's settings: what it is and the actions on it, then how the
- * majordomo works with you, the connectors it works with and their tools, its
- * contacts, and its details, which save together. `onDeleted` says where to go once it's gone.
+ * An agent's settings: what it is and the actions on it, then the models it
+ * runs on, the connectors it works with and their tools, and its details,
+ * which save together. `onDeleted` says where to go once it's gone.
  */
 export function AgentSettings({
   agent,
   onDeleted,
-  onShowNetwork,
 }: {
   agent: Agent;
   onDeleted: () => void;
-  /** Opens the network of your agents, with this one chosen, or none for the majordomo. */
-  onShowNetwork: (agent: string | null) => void;
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const { data: account } = useQuery(accountQuery());
+  const { data: agents } = useQuery(agentsQuery());
+  // Every agent can be deleted but the last one, which the server keeps.
+  const lastOne = !!agents && agents.length <= 1;
   const [confirming, setConfirming] = useState(false);
   const isAdmin = account?.role === "admin";
   const { data: everyones } = useQuery({
@@ -136,10 +123,25 @@ export function AgentSettings({
     onError: (error) => toast.error(error.message),
   });
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["agents"] });
+  const makeDefault = useMutation({
+    mutationFn: () => pim.updateAgent(agent.id, { default: true }),
+    onSuccess: () => {
+      // The agent that was the default stops being it.
+      queryClient.setQueryData<Agent[]>(agentsQuery().queryKey, (all) =>
+        all?.map((other) => ({ ...other, default: other.id === agent.id })),
+      );
+      refresh();
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+      toast.success(t("defaultAgentSet", { name: agent.name }));
+    },
+    onError: (error) => toast.error(error.message),
+  });
   const remove = useMutation({
     mutationFn: () => pim.deleteAgent(agent.id),
     onSuccess: () => {
       refresh();
+      // Deleting the default agent makes the next one the default.
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
       queryClient.invalidateQueries({ queryKey: ["sessions"] });
       onDeleted();
     },
@@ -166,6 +168,11 @@ export function AgentSettings({
         <div className="min-w-0 flex-1">
           <h2 className="flex items-center gap-2 font-semibold text-xl">
             <span className="truncate">{agent.name}</span>
+            {agent.default && (
+              <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 font-normal text-[13px] text-muted-foreground">
+                {t("defaultAgent")}
+              </span>
+            )}
           </h2>
           <p className="mt-1 flex flex-wrap gap-x-3 text-muted-foreground text-xs">
             {agent.source && (
@@ -207,8 +214,18 @@ export function AgentSettings({
             <MessageCircle /> {t("chatWithAgent")}
           </Link>
         </Button>
+        {!agent.default && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => makeDefault.mutate()}
+            disabled={makeDefault.isPending}
+          >
+            {t("setAsDefault")}
+          </Button>
+        )}
         {/* Alone on this Pim, there is nobody to publish for, unless it already is. */}
-        {account && !agent.system && (!account.alone || agent.published) && (
+        {account && (!account.alone || agent.published) && (
           <Button
             size="sm"
             variant="outline"
@@ -229,24 +246,19 @@ export function AgentSettings({
           </Button>
         )}
         {/* The admin pays for guests, so only the admin shares bots. */}
-        {isAdmin && !agent.majordomo && !agent.system && (
-          <BotShareButton agent={agent} />
+        {isAdmin && <BotShareButton agent={agent} />}
+        {isAdmin && everyones !== undefined && !forEveryone && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => choose.mutate(true)}
+            disabled={choose.isPending}
+          >
+            <Users /> {t("makeEveryonesDefault")}
+          </Button>
         )}
-        {isAdmin &&
-          !agent.system &&
-          everyones !== undefined &&
-          !forEveryone && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => choose.mutate(true)}
-              disabled={choose.isPending}
-            >
-              <Users /> {t("makeEveryonesDefault")}
-            </Button>
-          )}
         <span className="ml-auto">
-          {agent.majordomo || agent.system ? null : confirming ? (
+          {confirming && !lastOne ? (
             <span className="flex items-center gap-1">
               <Button
                 size="sm"
@@ -270,7 +282,12 @@ export function AgentSettings({
               variant="ghost"
               className="text-muted-foreground"
               aria-label={t("deleteAgentNamed", { name: agent.name })}
-              title={t("deleteAgentNamed", { name: agent.name })}
+              title={
+                lastOne
+                  ? t("lastAgentCannotBeDeleted")
+                  : t("deleteAgentNamed", { name: agent.name })
+              }
+              disabled={lastOne}
               onClick={() => setConfirming(true)}
             >
               <Trash2 />
@@ -278,10 +295,8 @@ export function AgentSettings({
           )}
         </span>
       </div>
-      {agent.majordomo && <MajordomoPreferencesSection agent={agent} />}
       <AgentModels agent={agent} />
       <AgentApps agent={agent} />
-      <AgentContacts agent={agent} onShowNetwork={onShowNetwork} />
       <section className="mt-8" aria-label={t("agentDetails")}>
         <h2 className="mb-3 text-[13px] text-muted-foreground">
           {t("agentDetails")}
@@ -290,67 +305,6 @@ export function AgentSettings({
         <AgentForm key={agent.updatedAt} agent={agent} />
       </section>
     </>
-  );
-}
-
-/**
- * How the majordomo talks with you and how much it handles on its own, as
- * at setup: each choice is saved as it is made.
- */
-function MajordomoPreferencesSection({ agent }: { agent: Agent }) {
-  const { t } = useI18n();
-  const queryClient = useQueryClient();
-  const { data } = useQuery(majordomoQuery());
-  const save = useMutation({
-    mutationFn: pim.setMajordomoPreferences,
-    onSuccess: (state) => {
-      queryClient.setQueryData(majordomoQuery().queryKey, state);
-      queryClient.invalidateQueries({ queryKey: ["agents"] });
-    },
-    onError: (error) => toast.error(error.message),
-  });
-  if (!data) return null;
-  // What was just chosen shows while it saves.
-  const preferences =
-    save.isPending && save.variables ? save.variables : data.preferences;
-  const change = (next: Partial<MajordomoPreferences>) =>
-    save.mutate({ ...preferences, ...next });
-  return (
-    <section
-      className="mt-6"
-      aria-label={t("majordomoPreferences", { name: agent.name })}
-    >
-      <Question label={t("toneLabel", { name: agent.name })}>
-        {MAJORDOMO_TONES.map((choice) => (
-          <Chip
-            key={choice}
-            selected={preferences.tone === choice}
-            onSelect={() =>
-              change({
-                tone: preferences.tone === choice ? null : choice,
-                customTone: null,
-              })
-            }
-          >
-            {t(toneKey[choice])}
-          </Chip>
-        ))}
-        <WriteYourOwn
-          value={preferences.customTone}
-          onChange={(customTone) =>
-            change({
-              customTone,
-              ...(customTone !== null ? { tone: null } : {}),
-            })
-          }
-        />
-      </Question>
-      <InvolvementBar
-        label={t("involvementLabel", { name: agent.name })}
-        value={preferences.involvement}
-        onChange={(involvement) => change({ involvement })}
-      />
-    </section>
   );
 }
 
@@ -688,11 +642,6 @@ export function AgentToolRow({
 }
 
 /**
- * The agents an agent hands tasks to, each of which can be taken off. They are
- * added in the network of your agents, where Add contacts goes with this agent
- * chosen. Your majordomo hands tasks to all of them, so it has no list.
- */
-/**
  * The models an agent runs on, in order: the first is the one it runs on, and
  * the rest are the ones it moves on to when that fails for good, such as when
  * its provider's quota is used up.
@@ -873,88 +822,9 @@ export function ModelOrderList({
   );
 }
 
-function AgentContacts({
-  agent,
-  onShowNetwork,
-}: {
-  agent: Agent;
-  onShowNetwork: (agent: string | null) => void;
-}) {
-  const { t } = useI18n();
-  const { data: agents = [] } = useQuery(agentsQuery());
-  const save = useSaveContacts();
-  const contacts = agent.contacts.flatMap(
-    (id) => agents.find((other) => other.id === id) ?? [],
-  );
-  return (
-    <section className="mt-8 space-y-2" aria-label={t("contacts")}>
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="text-[13px] text-muted-foreground">{t("contacts")}</h2>
-        <Button
-          size="sm"
-          variant="secondary"
-          onClick={() => onShowNetwork(agent.majordomo ? null : agent.id)}
-        >
-          {agent.majordomo ? <Workflow /> : <Plus />}
-          {t(agent.majordomo ? "seeNetwork" : "addContacts")}
-        </Button>
-      </div>
-      <p className="text-muted-foreground text-xs">
-        {agent.majordomo ? t("majordomoContacts") : t("contactsHint")}
-      </p>
-      {!agent.majordomo &&
-        (contacts.length === 0 ? (
-          <p className="text-muted-foreground text-sm">{t("noContactsYet")}</p>
-        ) : (
-          <ul className="divide-y overflow-hidden rounded-xl border">
-            {contacts.map((contact) => (
-              <li
-                key={contact.id}
-                className="flex items-center gap-3 px-3 py-2.5 text-sm"
-              >
-                <AgentIcon agent={contact} tile className="size-8 rounded-lg" />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate">{contact.name}</span>
-                  {contact.description && (
-                    <span className="block truncate text-muted-foreground text-xs">
-                      {contact.description}
-                    </span>
-                  )}
-                </span>
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  className="text-muted-foreground"
-                  aria-label={t("stopHandingTasks", {
-                    from: agent.name,
-                    to: contact.name,
-                  })}
-                  title={t("stopHandingTasks", {
-                    from: agent.name,
-                    to: contact.name,
-                  })}
-                  onClick={() =>
-                    save.mutate({
-                      from: agent.id,
-                      contacts: agent.contacts.filter(
-                        (id) => id !== contact.id,
-                      ),
-                    })
-                  }
-                >
-                  <X />
-                </Button>
-              </li>
-            ))}
-          </ul>
-        ))}
-    </section>
-  );
-}
-
 /**
  * An agent's details: how it looks, its name, what it's for and
- * instructions. Its connectors and contacts are chosen on its page, where they save as
+ * instructions. Its connectors are chosen on its page, where they save as
  * they change, so saving these leaves them as they are.
  */
 function AgentForm({
@@ -982,7 +852,7 @@ function AgentForm({
     setPreview(url);
     return () => URL.revokeObjectURL(url);
   }, [look.image]);
-  const [value, setValue] = useState<Omit<AgentInput, "apps" | "contacts">>({
+  const [value, setValue] = useState<Omit<AgentInput, "apps">>({
     name: initial.name,
     role: agent?.role ?? "",
     description: initial.description,
@@ -992,7 +862,7 @@ function AgentForm({
   const save = useMutation({
     mutationFn: async () => {
       const { role, ...rest } = value;
-      const input: Omit<AgentInput, "apps" | "contacts"> = {
+      const input: Omit<AgentInput, "apps"> = {
         ...rest,
         ...(role?.trim() ? { role: role.trim() } : {}),
         symbol: look.symbol,
@@ -1000,7 +870,7 @@ function AgentForm({
       };
       const saved = agent
         ? await pim.updateAgent(agent.id, input)
-        : await pim.createAgent({ ...input, apps: [], contacts: [] });
+        : await pim.createAgent({ ...input, apps: [] });
       // An uploaded image shows in place of the symbol, so it is sent, or taken away, once the agent exists.
       if (look.image instanceof Blob)
         await pim.setAgentIcon(saved.id, look.image);
@@ -1077,22 +947,18 @@ function AgentForm({
           />
         </div>
       </div>
-      {!agent?.majordomo && (
-        <label className="block space-y-1">
-          <span className="font-medium text-sm">{t("agentRole")}</span>
-          <Input
-            value={value.role ?? ""}
-            onChange={(event) =>
-              setValue({ ...value, role: event.target.value })
-            }
-            placeholder={t("agentRolePlaceholder")}
-            maxLength={60}
-          />
-          <span className="block text-muted-foreground text-xs">
-            {t("agentRoleHint")}
-          </span>
-        </label>
-      )}
+      <label className="block space-y-1">
+        <span className="font-medium text-sm">{t("agentRole")}</span>
+        <Input
+          value={value.role ?? ""}
+          onChange={(event) => setValue({ ...value, role: event.target.value })}
+          placeholder={t("agentRolePlaceholder")}
+          maxLength={60}
+        />
+        <span className="block text-muted-foreground text-xs">
+          {t("agentRoleHint")}
+        </span>
+      </label>
       <label className="block space-y-1">
         <span className="font-medium text-sm">{t("agentDescription")}</span>
         <Input

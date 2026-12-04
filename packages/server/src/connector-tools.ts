@@ -31,7 +31,7 @@ export type PermissionRow = { audience: string; app: string; tool: string; permi
 
 export const agentAudience = (agentId: string) => `agent:${agentId}`;
 
-/** The connectors an agent works with: the list on the agent that answers a chat (the majordomo when the chat has none of its own, the agent a task was handed to in a task's chat). */
+/** The connectors an agent works with: the list on the agent that answers a chat (the default agent when the chat has none of its own, the agent a task was handed to in a task's chat, and for a temporary agent's the connectors it was given, under the permissions of the agent that started it). */
 export async function chatApps(runtime: RuntimeDb, ownerId: string, chat: string | null): Promise<{ agent: string | null; apps: string[] }> {
 	return (await runtime.read<{ r: { agent: string | null; apps: string[] } }>(ownerId, "SELECT pim_app.runner_chat_apps($1, $2) AS r", [ownerId, chat])).rows[0]!.r;
 }
@@ -375,7 +375,7 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 		out.sort((a, b) => a.connector.name.localeCompare(b.connector.name) || a.tool.name.localeCompare(b.tool.name));
 		return { offered: out, unreachable };
 	}
-	/** The agent that answers the chat (the majordomo when it has none of its own) and the connectors it lists: its permissions are the ones that count. */
+	/** The agent that answers the chat (the default agent when it has none of its own) and the connectors it lists: its permissions are the ones that count. */
 	const scopeOf = async (conversationId: number | string) => {
 		const { agent, apps } = await chatApps(runtime, ownerId, await deps.chatOf(conversationId));
 		return { agentId: agent ?? undefined, apps };
@@ -498,7 +498,7 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 					const filed = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT id FROM pim_app.approvals WHERE tool = 'connector:elicit' AND args->>'taskId' = $1 AND args->>'round' = $2 LIMIT 1", [taskId, String(round)])).rows[0]?.id)) as string | undefined;
 					if (!filed) {
 						const chat = await deps.chatOf(api.conversationId);
-						// Always a person's own answer (`explicit`): neither the auto policy nor the majordomo answers for them what the service asked of them.
+						// Always a person's own answer (`explicit`): the auto policy does not answer for them what the service asked of them.
 						const gate = await app.approvals.gate(await deps.principalOf(app, chat), { action: "connector:elicit", resource: { connector: c.id, tool: tool.name }, ...(chat ? { chatId: chat } : {}), args: { taskId, callId: api.callId, round, ...(agentId ? { agentId } : {}), connector: c.id, service: c.name, tool: tool.name, arguments: redact(args.arguments), summary: `${c.name} asks you to approve ${tool.name}`, elicitation: ask }, timeoutMs: 24 * 3600_000, onTimeout: "deny", explicit: true });
 						return gate.outcome === "waiting" ? WAITING : { approved: true };
 					}

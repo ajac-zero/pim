@@ -92,11 +92,12 @@ async function chatOf(ctx: PimOsHookContext, p: Principal, hook: { chatId?: stri
 	return latest.public_chat_id as string;
 }
 
-/** The agent a chat is with: its own, or the majordomo when it has none of its own. */
+/** The agent a chat is with: its own, or the default agent when it has none of its own; a temporary agent's chat has no agent of the person's. */
 async function agentOfChat(ctx: PimOsHookContext, spaceId: string, chatId: string): Promise<string | null> {
 	return ctx.db.owner(spaceId, async (tx) => {
 		const chat = await requireChat(tx, chatId);
-		return (chat.agent_id as string | null) ?? ((await tx.query("SELECT value #>> '{}' AS id FROM pim_app.owner_settings WHERE key = 'majordomo'")).rows[0]?.id as string | undefined) ?? null;
+		if (chat.ephemeral_agent) return null;
+		return (chat.agent_id as string | null) ?? ((await tx.query("SELECT pim_app.default_agent_id() AS id")).rows[0]?.id as string | undefined) ?? null;
 	});
 }
 
@@ -176,7 +177,7 @@ async function approve(ctx: PimOsHookContext, p: Principal, hook: Extract<PimOsH
 	if (waiting >= MAX_WAITING_APPROVALS) throw new PimError(429, "too_many_approvals", "Too many approvals are waiting from this computer: answer or deny some first.");
 	const timeoutMs = Math.min(hook.timeoutMs ?? APPROVE_DEFAULT_MS, APPROVE_MAX_MS);
 	const id = newId("ap");
-	// `explicit`: neither the auto policy nor the majordomo answers it for the person; the one who asked is a program in their terminal.
+	// `explicit`: the auto policy does not answer it for the person; the one who asked is a program in their terminal.
 	await ctx.db.owner(p.ownerId, (tx) =>
 		tx.query("INSERT INTO pim_app.approvals (id, owner_id, public_chat_id, tool, args, timeout_policy, expires_at) VALUES ($1,$2,$3,'pimos:approve',$4,'deny', now() + $5 * interval '1 millisecond')", [
 			id,

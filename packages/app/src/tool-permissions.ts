@@ -34,7 +34,7 @@ export const OWN_TOOLS: readonly OwnTool[] = [
 	{ tool: "manage_connectors", action: "connector:manage", default: "ask", explicit: true, description: "Change which connectors an agent works with" },
 	{ tool: "add_custom_connector", action: "connector:add", default: "ask", explicit: true, description: "Add a connector for everyone on this Pim" },
 	{ tool: "trigger_computer_grant", action: "trigger:computer_grant", default: "ask", explicit: true, description: "Let a trigger observe your computer" },
-	// What the admin's majordomo asks of the machine Pim runs on: each operation is approved one at a time, so it can be off or asking.
+	// What an admin's agent asks of the machine Pim runs on: each operation is approved one at a time, so it can be off or asking.
 	...["stats", "logs", "restart", "deploy", "update", "rollback", "exec"].map((op): OwnTool => ({ tool: `hostops_${op}`, action: `hostops_${op}`, default: "ask", explicit: true, description: `Ask the host machine for its ${op.replace(/_/g, " ")}` })),
 ];
 

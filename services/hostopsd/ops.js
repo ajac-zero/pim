@@ -362,7 +362,7 @@ export function createOps(cfg, { state, save, log = () => {} }) {
 			return { result: done(op.id, 'succeeded', `${count} lines of ${service} logs${truncated ? ' (cut to the last 60 KB)' : ''}.`, { service, lines, text, truncated }) }
 		},
 
-		// Runs one command for the admin's majordomo, whom the admin approved for this call in Pim, as
+		// Runs one command for an agent of the admin, whom the admin approved for this call in Pim, as
 		// the unprivileged hostopsd user: this daemon never runs as root and never uses sudo. The shell
 		// is non-interactive, with no stdin and no terminal; the timeout kills its whole process group.
 		// The output (stdout and stderr together) is redacted first, then cut to its last maxOutputBytes.

@@ -37,18 +37,29 @@ export type Session = {
   compactionFailure?: { task: number; error: string } | null;
   /** A conversation with someone else's space, shared with you; null for your own chats. */
   visit?: { username: string; available: boolean } | null;
-  /** The agent of yours it talks with: the one it was started with, or your default one. Null in a visit. */
-  agent?: { id: string; name: string } | null;
+  /** The agent it talks with: the one it was started with, or your default one. Null in a visit. */
+  agent?: SessionAgent | null;
   /** Another of your agents started it to hand its agent a task: who, from which chat, and how the task is going. Null for chats you started. */
   startedBy?: StartedBy | null;
   /** The chat it carries on, which grew too long to go on in: the sidebar lists it under that chat. Null for chats you started fresh. */
   continuedFrom?: string | null;
 };
 
+/**
+ * The agent of a chat. A temporary agent, which a permanent one spawned for
+ * one task, is not among your agents: its `id` is the string "temporary" and
+ * `temporary` is true, so show it by its name and never look it up.
+ */
+export type SessionAgent = {
+  id: string;
+  name: string;
+  temporary?: boolean;
+};
+
 export type StartedBy = {
   /** The chat it was started from, which the sidebar lists it under. */
   session: string;
-  agent: { id: string; name: string };
+  agent: SessionAgent;
   task: string;
   state: AgentTask["state"];
 };
@@ -146,43 +157,6 @@ export type AgentTask = {
   updatedAt: number;
 };
 
-export type MajordomoState = {
-  agent: Agent;
-  introduced: boolean;
-  /** How it talks and how much it handles on its own, read from its instructions. */
-  preferences: MajordomoPreferences;
-  /** Your name, as you gave it when you joined or as an account you linked says it; agents can mention you by it. */
-  yourName: string | null;
-};
-
-/** How the majordomo talks with you and how much it handles on its own, as its page sets them. */
-export type MajordomoPreferences = {
-  tone: (typeof MAJORDOMO_TONES)[number] | null;
-  /** How it should talk, in your words. */
-  customTone: string | null;
-  involvement: (typeof MAJORDOMO_INVOLVEMENT)[number] | null;
-};
-
-/** How the majordomo talks. */
-export const MAJORDOMO_TONES = ["warm", "formal", "playful", "brief"] as const;
-
-/** How much the majordomo handles without asking you. */
-export const MAJORDOMO_INVOLVEMENT = [
-  "close",
-  "balanced",
-  "hands_off",
-] as const;
-
-/** How your first chat starts, as the app gives it. */
-export type MajordomoStart = {
-  /** Your name, when the account you joined with says it; it remembers. */
-  yourName: string | null;
-  /** The language your app is in, for its introduction. */
-  locale: string;
-  /** The title of the chat it opens. */
-  title: string;
-};
-
 /** A memory scope, the agents that read it, and how much it holds. */
 export type MemoryScopeInfo = {
   key: string;
@@ -217,8 +191,6 @@ export type Agent = {
   apps: string[];
   /** The names of your skills it uses. */
   skills: string[];
-  /** Your other agents it hands tasks to, by id; your majordomo's is empty, as it hands tasks to all of them. */
-  contacts: string[];
   /** The model it runs on; null follows the default model (Settings → Model). */
   model: { provider: string; id: string } | null;
   /** The models it moves on to, in order, when its own fails for good, such as when its quota runs out. */
@@ -233,10 +205,8 @@ export type Agent = {
   symbol: string | null;
   /** The color of its symbol, such as `teal`; null for the default. */
   color: string | null;
-  /** Your majordomo: the one that talks in chats started without choosing an agent. There is one, always the same, and it can't be deleted. */
-  majordomo: boolean;
-  /** An agent Pim made and keeps: Pimbot, the admin's agent for looking into why this Pim isn't working. It can't be deleted or shared. */
-  system?: "pimbot" | null;
+  /** Your default agent: the one that talks in chats started without choosing an agent. Exactly one of your agents is, and it has no special privileges. */
+  default: boolean;
   createdAt: number;
   updatedAt: number;
 };
@@ -377,10 +347,11 @@ export type AgentInput = {
   instructions: string;
   apps: string[];
   skills?: string[];
-  contacts: string[];
   /** Left out, a new agent has the default look and an edited one keeps its own. */
   symbol?: string | null;
   color?: string | null;
+  /** True makes it your default agent, and the previous one stops being it. */
+  default?: boolean;
 };
 
 /** What this deployment installed: its extensions and their widgets. */
@@ -471,8 +442,8 @@ export type Approval = {
   expiresAt: number | null;
   /** What the timeout decides: approve (the auto policy) or deny (explicit). Missing from older Pims, which approve. */
   onTimeout?: "approve" | "deny";
-  /** Who decided: the user, the timeout, "always approve", or the majordomo for the user. */
-  decidedBy?: "user" | "timeout" | "always" | "majordomo" | null;
+  /** Who decided: "user", "timeout" or "always" (always approve); any other value, such as "majordomo" in past approvals, is an agent that decided for the person. */
+  decidedBy?: string | null;
   /** Someone in one of your circles asked, from their own space; null when your space asked. */
   requestedBy?: {
     ownerId: string;
@@ -491,11 +462,6 @@ export type Approval = {
   } | null;
   /** The service's choice you took, once decided. */
   choice?: string | null;
-  /** The majordomo has it first: deciding, or it asked you, with what it said. Null when you were asked directly. */
-  review?: {
-    status: "reviewing" | "escalated";
-    note: string | null;
-  } | null;
 };
 
 /** One of your circles: people who may message your space, and what they may use. */
@@ -530,7 +496,7 @@ export type Visit = {
   session: string | null;
 };
 
-export type ApprovalPolicy = "majordomo" | "auto" | "explicit";
+export type ApprovalPolicy = "explicit" | "auto";
 
 /** Which messages alert the devices: those that need you, or every one. */
 export type DeviceAlerts = "important" | "all";
@@ -549,6 +515,10 @@ export type PimSettings = {
   timeZone: string;
   approvalPolicy: ApprovalPolicy;
   deviceAlerts: DeviceAlerts;
+  /** The agent that talks in chats started without choosing one; null only while you have no agents. */
+  defaultAgentId: string | null;
+  /** What agents call you: the name you gave when you joined; null for none. */
+  yourName: string | null;
   /** How the app looks on every device; unset until chosen. */
   colorMode?: "light" | "dark" | "system";
   colorTheme?: string;
@@ -2127,20 +2097,6 @@ export const pim = {
   deleteAgent: (id: string) =>
     call<{ deleted: boolean }>(`/agents/${id}`, { method: "DELETE" }),
   extensions: () => call<Extensions>("/extensions"),
-  /** Your majordomo, and whether it has opened your first chat yet. */
-  majordomo: () => call<MajordomoState>("/majordomo"),
-  /** Changes how your majordomo talks and how much it handles on its own. */
-  setMajordomoPreferences: (preferences: MajordomoPreferences) =>
-    call<MajordomoState>("/majordomo/preferences", {
-      method: "PUT",
-      body: JSON.stringify(preferences),
-    }),
-  /** Has your majordomo open your first chat, once, where you set it up by talking with it; returns its id. */
-  setUpMajordomo: (setup: MajordomoStart) =>
-    call<MajordomoState & { session: string }>("/majordomo", {
-      method: "POST",
-      body: JSON.stringify(setup),
-    }),
   /**
    * Messages to say next in a chat, written by the utility model from that chat
    * once something has been said in it. They can take a few seconds.
@@ -2839,7 +2795,7 @@ export const admin = {
     }),
   forgetComputerHost: () =>
     call<ComputerHostStatus>("/admin/computer-host", { method: "DELETE" }),
-  /** The host daemon, which runs the majordomo's host operations. */
+  /** The host daemon, which runs the host operations an admin's agent asks for. */
   hostOpsStatus: () => call<HostOpsStatus>("/hostops/status"),
   /** The host operations' audit log, newest first. */
   hostOpsAudit: () =>

@@ -8,7 +8,7 @@ import { pimClient } from "~/lib/pim-client";
 import { sessionsQuery } from "~/lib/queries";
 
 /**
- * Starts a chat with an agent (the majordomo when `agent` is undefined)
+ * Starts a chat with an agent (your default agent when `agent` is undefined)
  * with its first message: the chat is made only when there is something to
  * send, then sent to and opened together, in place of the page that started
  * it, so Back skips New chat. `starting` is true from the moment the message
@@ -113,7 +113,7 @@ export function useForkChat(session: string) {
 
 /**
  * The search that opens New chat over the page: with `agent`, a chat with
- * that one rather than the open chat's agent or the majordomo, and with
+ * that one rather than the open chat's agent or your default agent, and with
  * `prompt`, a message to start from.
  */
 export const newChatSearch =

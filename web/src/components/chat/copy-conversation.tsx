@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { useI18n } from "~/components/i18n";
 import { Copy, Link2, Pin, PinOff } from "~/components/icons";
 import { Button } from "~/components/ui/button";
+import { defaultAgent } from "~/lib/agents";
 import { usePimClient } from "~/lib/pim-client";
 import { conversationMarkdown } from "~/lib/pim-view";
 import { agentsQuery, sessionsQuery } from "~/lib/queries";
@@ -18,7 +19,7 @@ export function CopyConversation({ sessionId }: { sessionId: string }) {
   const session = sessions?.find((session) => session.id === sessionId);
   const agent = session?.visit
     ? `@${session.visit.username}`
-    : (session?.agent?.name ?? agents?.find((agent) => agent.majordomo)?.name);
+    : (session?.agent?.name ?? defaultAgent(agents)?.name);
   const label = t("copyConversation");
   return (
     <Button

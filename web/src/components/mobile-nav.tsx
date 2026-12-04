@@ -36,7 +36,7 @@ import { cn } from "~/lib/utils";
  * The navigation on narrow screens, in place of the sidebar: a bar of icons
  * along the bottom of every page, as the sidebar is beside every page. Chats and notifications fill the screen with
  * their list (`list`), New chat opens over the page with the open chat's agent
- * (your majordomo anywhere else), and More opens
+ * (your default agent anywhere else), and More opens
  * a sheet with the rest: the dialogs (Agents among them) and your profile.
  */
 export function MobileNav({

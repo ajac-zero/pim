@@ -4,8 +4,8 @@
  * A trigger is typed (what `create`, `update` and `test` take is what a trigger is, as a record the model can read, not a spec it must learn from refusals), with `expectedRevision` so a
  * stale edit is refused. Two kinds of source that were tools of their own are sources here: a time source given as `delay_seconds`, `at` or `cron` is a scheduled task (v1's
  * `schedule_task`, kept by the schedule engine, which wakes the chat with a message starting "[Scheduled task"), and a connector event is a watch (v1's `watch_connector_event`,
- * `./watch-tools.ts`). An agent works only with its own triggers; the majordomo, with everyone's. What Pim fills in (the spec's version, its owner, its origin chat, its destination)
- * is not the agent's to say, so it cannot make a trigger for another agent, or one that reads as another's.
+ * `./watch-tools.ts`). Any agent works with the triggers of the person's agents, its own and the others'. What Pim fills in (the spec's version, its owner, its origin chat, its destination)
+ * is not the agent's to say, so it cannot make a trigger that reads as another's.
  */
 import { Type } from "typebox";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
@@ -79,7 +79,7 @@ const draftFields = {
 	source: Source,
 	condition: Type.Optional(Condition),
 	newChat: Type.Optional(Type.Boolean({ description: "Start a new chat each time it fires, instead of continuing this one. Always so for another agent's trigger." })),
-	agentId: Type.Optional(Type.String({ description: "For the majordomo only: another of the person's agents, from your_agents, whose work it is." })),
+	agentId: Type.Optional(Type.String({ description: "Another of the person's agents, from your_agents, whose work it is, in place of your own." })),
 	maxPendingEvents: optionalInteger("For sources of events: how many may wait to be handed on, 1 to 100; 20 by default."),
 	enabled: Type.Optional(Type.Boolean({ description: "Start it now; otherwise it is kept as a draft." })),
 };
@@ -97,7 +97,7 @@ function conditionOf(value: unknown): unknown {
 }
 
 type DraftArgs = { label?: string; instruction?: string; source?: unknown; condition?: unknown; newChat?: boolean; agentId?: string; maxPendingEvents?: number; enabled?: boolean };
-type Actor = { self: string; majordomo: boolean; agents: Set<string> };
+type Actor = { self: string; agents: Set<string> };
 
 const COMPUTER_GRANT_NOTE = "A poll, stream or process source runs on the person's computer, as their own user: it needs their grant (trigger_computer_grant) before it is enabled, and a changed source needs it again.";
 
@@ -131,16 +131,10 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 	const S = Type.String;
 	const O = Type.Optional;
 
-	/** Who is asking: the agent that answers the chat, and whether it is the majordomo. */
+	/** Who is asking: the agent that answers the chat, and the person's agents it may make triggers for. */
 	const actorOf = async (chat: string | null): Promise<Actor> => {
 		const roster = await rosterOf(runtime, ownerId, chat);
-		return { self: roster.self ?? "", majordomo: roster.majordomo, agents: new Set(roster.agents.map((a) => a.id)) };
-	};
-	/** A trigger the asking agent may see: its own, or any for the majordomo. Another agent's is reported as missing. */
-	const visible = async (app: App, call: Call, actor: Actor, id: string) => {
-		const found = await load(app, call.p, id);
-		if (!actor.majordomo && found.row.spec.owningAgentId !== actor.self) throw new PimError(404, "not_found", "No such trigger");
-		return found;
+		return { self: roster.self ?? "", agents: new Set(roster.agents.map((a) => a.id)) };
 	};
 	/** Triggers as the model reads them, a connector event's with how its watch stands at the connector. */
 	const viewsOf = async (app: App, call: Call, rows: Parameters<typeof viewOf>[1][], ctx: Parameters<typeof viewOf>[2]) => {
@@ -170,7 +164,6 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 	const specOf = (actor: Actor, call: Call, d: DraftArgs): TriggerSpec => {
 		if (scheduledTask(d.source)) throw new BadRequestError("A scheduled task (delay_seconds, at or cron) can't be tested or changed: use schedule once, cron or interval for a trigger that can");
 		const owner = d.agentId ?? actor.self;
-		if (owner !== actor.self && !actor.majordomo) throw new PimError(403, "forbidden", "Only the majordomo makes triggers for other agents");
 		if (!actor.agents.has(owner)) throw new PimError(422, "unknown_agent", "No such agent");
 		return {
 			version: 1,
@@ -218,16 +211,13 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 	const needsId = (a: { id?: string }) => (a.id === undefined ? failure(400, "invalid_request", "id is required") : null);
 	const notATrigger = (id: string) => failure(400, "not_a_trigger", `${id} is a scheduled task (made with delay_seconds, at or cron): it can be read, listed and deleted, not paused, resumed or changed. Delete it and make it again to change it.`);
 
-	/** A scheduled task, v1's `schedule_task`: the schedule engine wakes this chat (or a new chat each time, with another agent's work for the majordomo) with the instruction. */
+	/** A scheduled task, v1's `schedule_task`: the schedule engine wakes this chat (or a new chat each time, with another agent's work) with the instruction. */
 	const scheduleTask = async (app: App, call: Call, actor: Actor, a: TriggerArgs): Promise<Result> => {
 		const given = a.source as { delay_seconds?: number; at?: string; cron?: string };
 		if ([given.delay_seconds, given.at, given.cron].filter((v) => v !== undefined).length !== 1) return text("Give exactly one of delay_seconds, at, or cron.", true);
 		if (!a.instruction) return text("instruction is required: what to do when it fires, written to your future self.", true);
 		const other = a.agentId === undefined || a.agentId === actor.self ? undefined : a.agentId;
-		if (other !== undefined) {
-			if (!actor.majordomo) return text("Only the majordomo schedules work for other agents. Leave out agentId.", true);
-			if (!actor.agents.has(other)) return text(`No agent has the id ${other}. Use an id from your_agents.`, true);
-		}
+		if (other !== undefined && !actor.agents.has(other)) return text(`No agent has the id ${other}. Use an id from your_agents.`, true);
 		let kind: "cron" | "at" | "delay" = "cron";
 		let spec: string = given.cron ?? "";
 		if (given.at !== undefined) {
@@ -259,7 +249,7 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 				source: O(Source),
 				condition: O(Type.Union([...conditionKinds, Type.Null()], { description: `${conditionNote} update: null takes it off.` })),
 				newChat: draftFields.newChat,
-				agentId: O(S({ description: "create: for the majordomo only, another of the person's agents, from your_agents, whose work it is. list: only that agent's triggers (the majordomo)." })),
+				agentId: O(S({ description: "create: another of the person's agents, from your_agents, whose work it is. list: only that agent's triggers." })),
 				maxPendingEvents: draftFields.maxPendingEvents,
 				enabled: O(Type.Boolean({ description: "create: start it now; otherwise it is kept as a draft. A watch is on at once unless this is false." })),
 				lifecycle: O(Type.Union(TRIGGER_LIFECYCLES.map(literal), { description: "list: only triggers in this state." })),
@@ -292,7 +282,7 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 						}
 						case "update": {
 							if (!tg) return notATrigger(a.id!);
-							const { row } = await visible(app, call, actor, a.id!);
+							const { row } = await load(app, call.p, a.id!);
 							const stale = revisionConflict(row, a.expectedRevision);
 							if (stale) return stale;
 							const before = row.spec;
@@ -314,12 +304,12 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 						}
 						case "pause":
 							if (!tg) return notATrigger(a.id!);
-							await visible(app, call, actor, a.id!);
+							await load(app, call.p, a.id!);
 							await app.triggers.setLifecycle(call.p, a.id!, "paused");
 							return json({ trigger: await view(app, call, a.id!) });
 						case "resume": {
 							if (!tg) return notATrigger(a.id!);
-							const { row } = await visible(app, call, actor, a.id!);
+							const { row } = await load(app, call.p, a.id!);
 							const stale = revisionConflict(row, a.expectedRevision);
 							if (stale) return stale;
 							await app.triggers.setLifecycle(call.p, a.id!, "enabled");
@@ -334,7 +324,7 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 								});
 								return json({ deleted: true, id: a.id });
 							}
-							const { row } = await visible(app, call, actor, a.id!);
+							const { row } = await load(app, call.p, a.id!);
 							if (a.expectedRevision !== undefined) {
 								const stale = revisionConflict(row, a.expectedRevision);
 								if (stale) return stale;
@@ -349,28 +339,26 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 								const task = (await app.schedules.list(call.p)).find((s) => s.id === a.id);
 								return task ? json({ scheduled: taskOf(task) }) : failure(404, "not_found", `No trigger or scheduled task with id ${a.id}`);
 							}
-							const { row, ctx } = await visible(app, call, actor, a.id!);
+							const { row, ctx } = await load(app, call.p, a.id!);
 							return json({ trigger: (await viewsOf(app, call, [row], ctx))[0], runs: (await app.triggers.runs(call.p, a.id!, 5)).map((r) => ({ id: r.id, phase: r.phase, at: r.at, detail: r.detail })) });
 						}
 						case "list": {
 							const limit = a.limit ?? 20;
 							const offset = page(a.cursor);
 							if (offset === null) return failure(400, "invalid_cursor", "cursor is what a page gave as nextCursor");
-							// An agent other than the majordomo sees only its own.
-							if (!actor.majordomo && a.agentId !== undefined && a.agentId !== actor.self) return json({ triggers: [], nextCursor: null });
-							const agentId = actor.majordomo ? a.agentId : actor.self;
+							const agentId = a.agentId;
 							const rows = await app.triggers.list(call.p, { ...(a.lifecycle ? { lifecycle: a.lifecycle } : {}), ...(a.sourceKind ? { sourceKind: a.sourceKind } : {}), ...(agentId ? { agentId } : {}), limit: limit + 1, offset });
 							const ctx = await app.db.owner(call.p.ownerId, (tx) => contextOf(tx));
 							const shown = rows.slice(0, limit);
 							const triggers = await viewsOf(app, call, await Promise.all(shown.map(async (t) => (await load(app, call.p, t.id)).row)), ctx);
 							// What was made with delay_seconds, at or cron is pending beside them, on the first page of a list that could hold it.
 							const holds = offset === 0 && (a.sourceKind === undefined || a.sourceKind === "time") && (a.lifecycle === undefined || a.lifecycle === "enabled") && (agentId === undefined || agentId === actor.self);
-							const scheduled = holds ? (await app.schedules.list(call.p)).filter((s) => s.enabled && s.nextRunAt && (actor.majordomo || s.agentId === call.agentId)).map(taskOf) : [];
+							const scheduled = holds ? (await app.schedules.list(call.p)).filter((s) => s.enabled && s.nextRunAt && (agentId === undefined || s.agentId === null || s.agentId === agentId)).map(taskOf) : [];
 							return json({ triggers, ...(scheduled.length > 0 ? { scheduled } : {}), nextCursor: rows.length > limit ? String(offset + limit) : null });
 						}
 						case "runs": {
 							if (!tg) return notATrigger(a.id!);
-							await visible(app, call, actor, a.id!);
+							await load(app, call.p, a.id!);
 							const limit = a.limit ?? 20;
 							const offset = page(a.cursor);
 							if (offset === null) return failure(400, "invalid_cursor", "cursor is what a page gave as nextCursor");
@@ -378,7 +366,7 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 							return json({ runs: runs.slice(0, limit), nextCursor: runs.length > limit ? String(offset + limit) : null });
 						}
 						case "test": {
-							if (a.id !== undefined) await visible(app, call, actor, a.id);
+							if (a.id !== undefined) await load(app, call.p, a.id);
 							return json(await app.triggers.test(call.p, a.id ?? null, { ...(a.count ? { count: a.count } : {}), ...(a.trigger ? { spec: specOf(actor, call, a.trigger) } : {}), ...(a.samples ? { samples: a.samples } : {}) }));
 						}
 						case "sources": {
@@ -391,12 +379,12 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 		// Replay-safe: it parks until the person decides and runs again, and recording the grant twice is recording it once.
 		read(
 			"trigger_computer_grant",
-			"Asks the person to let a trigger's source (a poll, a stream or a process watch) run on their computer, exactly as the trigger has it now. It runs as their own user, with that user's access. A changed source needs asking again. Only the person can answer: no standing approval or majordomo does. Then trigger with action resume enables it.",
+			"Asks the person to let a trigger's source (a poll, a stream or a process watch) run on their computer, exactly as the trigger has it now. It runs as their own user, with that user's access. A changed source needs asking again. Only the person can answer: no standing approval does. Then trigger with action resume enables it.",
 			Type.Object({ triggerId: S({ description: "The trigger's id." }) }),
 			(app, call, a) =>
 				guarded(async () => {
 					const actor = await actorOf(call.chat);
-					const { row } = await visible(app, call, actor, a.triggerId);
+					const { row } = await load(app, call.p, a.triggerId);
 					const spec = row.spec;
 					if (!runsOnComputer(spec.source)) return text(`The trigger "${spec.label}" doesn't run on the computer, so it needs no grant.`, true);
 					if (spec.source.kind === "file") return text("Nothing on the computer watches files yet, so a file source can't be granted.", true);

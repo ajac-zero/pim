@@ -6,7 +6,7 @@ import { useI18n } from "~/components/i18n";
 import { Loader2, TriangleAlert } from "~/components/icons";
 import { Button } from "~/components/ui/button";
 import { auth } from "~/lib/auth";
-import { majordomoQuery } from "~/lib/queries";
+import { agentsQuery } from "~/lib/queries";
 
 export const Route = createFileRoute("/authorize")({
   component: AuthorizePage,
@@ -14,7 +14,7 @@ export const Route = createFileRoute("/authorize")({
 
 /**
  * Where an MCP client, such as Claude or ChatGPT, asks to be let in to talk
- * with the person's majordomo. The client's request is this page's query;
+ * with the person's default agent. The client's request is this page's query;
  * the Worker checks it and says who is asking and where access would go
  * (src/mcp-auth.ts). The answer sends the browser back to the client. The
  * root shows it alone, without the app around it, once signed in.
@@ -30,7 +30,9 @@ function AuthorizePage() {
     refetchOnWindowFocus: false,
     retry: false,
   });
-  const { data: majordomo } = useQuery(majordomoQuery());
+  const { data: agents } = useQuery(agentsQuery());
+  const agentName =
+    (agents?.find((agent) => agent.default) ?? agents?.[0])?.name ?? "Pim";
   const answer = useMutation({
     mutationFn: async (allow: boolean) => {
       if (!request.data || !("handle" in request.data)) return;
@@ -69,7 +71,7 @@ function AuthorizePage() {
               {t("authorizeFailedBody")}
             </p>
           </>
-        ) : !asking || !majordomo ? (
+        ) : !asking ? (
           <Loader2
             className="size-5 animate-spin text-muted-foreground"
             aria-label={t("loading")}
@@ -79,13 +81,13 @@ function AuthorizePage() {
             <h1 className="font-semibold text-2xl">
               {t("authorizeTitle", {
                 client: asking.client.name,
-                majordomo: majordomo.agent.name,
+                agent: agentName,
               })}
             </h1>
             <p className="mt-3 text-muted-foreground text-sm">
               {t("authorizeBody", {
                 client: asking.client.name,
-                majordomo: majordomo.agent.name,
+                agent: agentName,
               })}
             </p>
             {/* Where access goes: the one fact about the client Pim can vouch for. */}

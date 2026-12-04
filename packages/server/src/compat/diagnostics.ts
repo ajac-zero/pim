@@ -1,7 +1,7 @@
 /**
- * What an admin reads to debug this Pim without the web app, as v1's `pim_diagnostics` gave the admin's majordomo (`src/diagnostics.ts`,
+ * What an admin reads to debug this Pim without the web app, as v1's `pim_diagnostics` gave the admin's agent (`src/diagnostics.ts`,
  * `src/space/reports.ts`): a bounded, read-only report of the admin's own space, by kind, and a health report of the deployment. Everything that
- * leaves is cut short and scrubbed of what looks like a secret, an address or an email. The admin majordomo's tool is a thin caller of
+ * leaves is cut short and scrubbed of what looks like a secret, an address or an email. An admin agent's tool is a thin caller of
  * `diagnose`, which is exported for it.
  *
  * The event log is `pim_app.diagnostic_events`, which the Runners and the Gate write: a model that failed over, a provider's cooldown, a request that failed for good or was slow. A chat's turns and
@@ -10,6 +10,7 @@
 import { openShellProvider } from "../openshell.ts";
 import type { App } from "@pim/app/app";
 import { BadRequestError } from "@pim/app/errors";
+import { approvalPolicyOf } from "@pim/app/operations";
 import { S3ObjectStore } from "@pim/app/objects";
 import { probeNats } from "@pim/live/server/pulse";
 import { ok, type Route, route } from "@pim/app/http";
@@ -242,7 +243,7 @@ export async function health(app: App, env: Readonly<Record<string, string | und
 	return scrubValue({
 		generatedAt: new Date().toISOString(),
 		counts,
-		deployment: { publicUrlSet: !!env.PIM_PUBLIC_URL, appsOriginSet: !!env.PIM_APPS_ORIGIN, contentOriginSet: !!env.PIM_CONTENT_ORIGIN, defaultModel: env.PIM_DEFAULT_MODEL ?? null, approvalPolicy: env.PIM_APPROVAL_POLICY ?? "majordomo" },
+		deployment: { publicUrlSet: !!env.PIM_PUBLIC_URL, appsOriginSet: !!env.PIM_APPS_ORIGIN, contentOriginSet: !!env.PIM_CONTENT_ORIGIN, defaultModel: env.PIM_DEFAULT_MODEL ?? null, approvalPolicy: approvalPolicyOf(env.PIM_APPROVAL_POLICY) },
 	});
 }
 

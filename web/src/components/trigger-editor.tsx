@@ -17,6 +17,7 @@ import {
   WhenText,
 } from "~/components/triggers";
 import { Button } from "~/components/ui/button";
+import { defaultAgent } from "~/lib/agents";
 import {
   type Agent,
   pim,
@@ -176,9 +177,9 @@ export function TriggerEditor({
   const { data: agents } = useQuery(agentsQuery());
   const { data: sessions } = useQuery(sessionsQuery());
   const known = useInfiniteQuery(triggersQuery({}));
-  const majordomo = agents?.find((agent) => agent.majordomo)?.id ?? "";
+  const fallback = defaultAgent(agents)?.id ?? "";
   const [form, setForm] = useState<TriggerForm>(() =>
-    trigger ? formOf(trigger) : emptyForm(majordomo),
+    trigger ? formOf(trigger) : emptyForm(fallback),
   );
   // The trigger as the person last saw it: an edit is made at its revision.
   const [base, setBase] = useState(trigger);
@@ -190,12 +191,12 @@ export function TriggerEditor({
   const [status, setStatus] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
 
-  // The majordomo is known only once agents load: a new trigger is its by default.
+  // The default agent is known only once agents load: a new trigger is its by default.
   useEffect(() => {
-    if (!trigger && !form.agentId && majordomo) {
-      setForm((current) => ({ ...current, agentId: majordomo }));
+    if (!trigger && !form.agentId && fallback) {
+      setForm((current) => ({ ...current, agentId: fallback }));
     }
-  }, [trigger, form.agentId, majordomo]);
+  }, [trigger, form.agentId, fallback]);
 
   const loadedKinds = offeredKinds(
     known.data?.pages.flatMap((page) => page.triggers) ?? [],

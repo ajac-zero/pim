@@ -6,6 +6,11 @@ import { ownToolOf, type Permission } from "./tool-permissions.ts";
 import type { Db, Tx } from "./db.ts";
 import { newId } from "./ids.ts";
 
+/** How a call that waits for a person's approval is answered: `explicit` waits for them, `auto` approves what is not answered in time. */
+export type ApprovalPolicy = "explicit" | "auto";
+/** The policy a setting or `PIM_APPROVAL_POLICY` names: `auto` or else `explicit`, which includes the `majordomo` policy that an older release had, where an agent reviewed approvals. */
+export const approvalPolicyOf = (value: unknown): ApprovalPolicy => (value === "auto" ? "auto" : "explicit");
+
 /**
  * Durable tool operations (what the Tools worker keeps), as the contracts' `ExternalOperationRecord`. An operation that may have had an effect
  * outside Pim and whose outcome is unknown is never run again by the system: a call whose provider does not honour its idempotency key (a plain
@@ -124,26 +129,16 @@ export class Approvals {
 		if (allowed) return { outcome: "allowed", ...(standing ? { viaStandingApproval: standing } : {}) };
 		const id = newId("ap");
 		const now = input.now ?? new Date();
-		// The person's approval policy. `auto` approves what is not answered within the timeout (30 seconds unless they set another); `majordomo` has the majordomo review it
-		// (`reviewApprovals`, in the Runner). An explicit action, one a person must always answer for (a tool its connector marks destructive), ignores both.
+		// The person's approval policy. `auto` approves what is not answered within the timeout (30 seconds unless they set another); `explicit` waits for the person. An explicit action, one a person
+		// must always answer for (a tool its connector marks destructive), ignores `auto`.
 		const settings = new Map((await this.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT key, value FROM pim_app.owner_settings WHERE key IN ('settings.approvalPolicy', 'settings.approvalTimeoutSeconds')")).rows)).map((r) => [r.key as string, r.value as unknown]));
-		const policy = (settings.get("settings.approvalPolicy") as string | undefined) ?? (process.env.PIM_APPROVAL_POLICY || "majordomo");
-		const auto = policy === "auto" && !input.explicit;
+		const auto = approvalPolicyOf(settings.get("settings.approvalPolicy") ?? process.env.PIM_APPROVAL_POLICY) === "auto" && !input.explicit;
 		const seconds = settings.get("settings.approvalTimeoutSeconds");
 		const timeoutMs = auto ? (typeof seconds === "number" && seconds > 0 ? seconds : 30) * 1000 : input.timeoutMs;
 		await this.db.owner(p.ownerId, (tx) =>
 			tx.query("INSERT INTO pim_app.approvals (id, owner_id, public_chat_id, tool, args, timeout_policy, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)", [id, p.ownerId, input.chatId ?? null, input.action, JSON.stringify({ ...input.args, resource: input.resource ?? {}, ...(input.explicit ? { explicit: true } : {}) }), auto ? "approve" : (input.onTimeout ?? "deny"), timeoutMs ? new Date(now.getTime() + timeoutMs) : null]),
 		);
 		return { outcome: "waiting", approvalId: id };
-	}
-
-	/** The majordomo's answer to an approval it reviewed: approved or denied, recorded as its own decision, or handed back to the person (`escalate`), who then answers as usual. */
-	async review(ownerId: string, approvalId: string, outcome: "approve" | "deny" | "escalate", note: string): Promise<boolean> {
-		return this.db.owner(ownerId, async (tx) => {
-			const review = JSON.stringify({ review: { status: outcome === "escalate" ? "escalated" : "decided", note: note.slice(0, 1000), at: new Date().toISOString() } });
-			if (outcome === "escalate") return ((await tx.query("UPDATE pim_app.approvals SET args = args || $2::jsonb WHERE id = $1 AND state = 'waiting'", [approvalId, review])).rowCount ?? 0) > 0;
-			return ((await tx.query("UPDATE pim_app.approvals SET state = $2, decided_by = 'majordomo', decided_at = now(), args = args || $3::jsonb WHERE id = $1 AND state = 'waiting'", [approvalId, outcome === "approve" ? "approved" : "denied", review])).rowCount ?? 0) > 0;
-		});
 	}
 
 	/**

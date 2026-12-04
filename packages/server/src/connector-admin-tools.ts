@@ -1,7 +1,7 @@
 /**
  * The tools with which an agent finds, connects and manages connectors, ported from v1 (`src/extensions/mcp.ts`, `agents.ts`) onto `ConnectorService` (`./connector-service.ts`), which the
  * web app's Connectors screen uses too: `find_connector` searches what this Pim offers, `list_connectors` says how each connection stands, `connect_connector` starts a connection and gives
- * back the link the person signs in at, `manage_connectors` changes this agent's connector list once the person approves it, and the admin's majordomo has `add_custom_connector`. What a
+ * back the link the person signs in at, `manage_connectors` changes this agent's connector list once the person approves it, and an admin's agents have `add_custom_connector`. What a
  * connected service's tools do is `./connector-tools.ts`.
  */
 import { randomBytes } from "node:crypto";
@@ -78,9 +78,9 @@ export function connectorAdminTools(deps: { ownerId: string; runtime: RuntimeDb;
 	}
 	/** The agent whose connector list a call changes: the chat's own. */
 	const selfOf = async (call: Call) => (await rosterOf(runtime, ownerId, call.chat)).self;
-	/** Only the person's majordomo, on an active admin's account, runs the deployment. */
-	const adminMajordomo = async (app: App, call: Call): Promise<string | undefined> => {
-		if (!(await rosterOf(runtime, ownerId, call.chat)).majordomo) return "Only the person's majordomo does that.";
+	/** Only one of the person's agents, on an active admin's account, runs the deployment: a temporary agent is none of them. */
+	const adminAgent = async (app: App, call: Call): Promise<string | undefined> => {
+		if (!(await rosterOf(runtime, ownerId, call.chat)).self) return "Only one of the person's agents does that.";
 		const account = await app.identity.authz.account(ownerId);
 		return account && account.status === "active" && account.role === "admin" ? undefined : "Only the admin of this Pim adds connectors to it.";
 	};
@@ -148,7 +148,7 @@ export function connectorAdminTools(deps: { ownerId: string; runtime: RuntimeDb;
 			url: S({ pattern: "^https?://\\S+$", maxLength: 500, description: "The MCP server's https URL." }),
 			description: O(S({ maxLength: 160, description: "What it does, in a sentence." })),
 		}), async (app, call, a) => {
-			const refused = await adminMajordomo(app, call);
+			const refused = await adminAgent(app, call);
 			if (refused) return text(refused, true);
 			let url: URL;
 			try {

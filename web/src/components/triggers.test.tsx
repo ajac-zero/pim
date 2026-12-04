@@ -60,8 +60,8 @@ import {
 } from "~/test/trigger-fixtures";
 
 const agents = [
-  { id: "p_ada", name: "Ada", majordomo: true },
-  { id: "p_rowan", name: "Rowan", majordomo: false },
+  { id: "p_ada", name: "Ada", default: true },
+  { id: "p_rowan", name: "Rowan", default: false },
 ];
 
 function clientWith() {
@@ -765,6 +765,8 @@ describe("turning on a computer source", () => {
         timeZone: "Europe/Lisbon",
         approvalPolicy,
         deviceAlerts: "important",
+        defaultAgentId: "p_ada",
+        yourName: null,
         approvalTimeoutSeconds: approvalPolicy === "auto" ? 30 : null,
       });
     }
@@ -933,20 +935,19 @@ describe("turning on a computer source", () => {
       "Approval policyApproves by itself if you don't answer in 30 seconds",
     );
     expect(auto).not.toContain("Asks you before external actions");
-    const majordomo = await approvals("majordomo");
-    expect(majordomo).toContain(
-      "Approval policyYour majordomo can approve on your behalf",
+    const explicit = await approvals("explicit");
+    expect(explicit).toContain(
+      "Approval policyAsks you before external actions",
     );
-    expect(majordomo).toContain(
+    expect(explicit).toContain(
       "Tools you set to Always approve run without asking",
     );
-    expect(majordomo).not.toContain("Asks you before external actions");
     const unread = await approvals(null);
     expect(unread).not.toContain("Approval policy");
     expect(unread).not.toContain("Asks you before external actions");
     expect(unread).not.toContain("Always approve run without asking");
     // The rest of the disclosure, and its box, stay whatever the policy.
-    for (const text of [auto, majordomo, unread]) {
+    for (const text of [auto, explicit, unread]) {
       expect(text).toContain(ACCESS);
       expect(text).toContain(UNDERSTAND);
     }
@@ -1142,6 +1143,17 @@ describe("the editor", () => {
     expect(text).toContain("Connector event");
     expect(text).not.toContain("Command, checked");
     expect(text).not.toContain("Save draft");
+  });
+
+  it("starts a new trigger with your default agent, wherever it is in the list", async () => {
+    const client = clientWith();
+    client.setQueryData(agentsQuery().queryKey, [
+      { id: "p_ada", name: "Ada", default: false },
+      { id: "p_rowan", name: "Rowan", default: true },
+    ] as never);
+    const html = await render(() => <TriggerEditor />, client);
+    expect(html).toMatch(/<option value="p_rowan"[^>]*selected/);
+    expect(html).not.toMatch(/<option value="p_ada"[^>]*selected/);
   });
 
   it("disables Review until the name and instruction are filled, and says why", async () => {

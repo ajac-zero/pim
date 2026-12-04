@@ -158,8 +158,13 @@ const GUEST_CALL_TOOLS = ["guest_tools", "guest_call"];
  * its work on, or make and change agents. The model is not offered these (`chatToolLimits` reaches the Runner through `chatAgent`), and a call that gets here anyway is refused.
  */
 export const WORKER_HIDDEN: readonly string[] = ["trigger", "trigger_computer_grant", "delegate", "mark_task_chats_done", "create_agent", "update_agent"];
+/**
+ * What a temporary agent never has besides that: it has no memory to read or write, and does not change which connectors anyone works with. It is left out of what the model is offered, of what `tool_search`
+ * finds and of what `codemode` scripts call, and a call that gets here anyway is refused. The tools of the deployment (`admin_*`, `ui_*`, `hostops_*` and the others of `ADMIN_TOOL_NAMES`) are left out for it as for every task chat.
+ */
+export const TEMPORARY_HIDDEN: readonly string[] = ["note", "recall", "zoom", "forget", "move_memory", "create_memory_scope", "share_memory_scope", "manage_connectors", "add_custom_connector"];
 
-/** The extension that holds the deployment's tools (`admin_*` and the others of `ADMIN_TOOL_NAMES`), which only the admin's majordomo and Pimbot have. */
+/** The extension that holds the deployment's tools (`admin_*` and the others of `ADMIN_TOOL_NAMES`), which only the permanent agents of an admin have. */
 export const ADMIN_EXTENSION = "pim-admin";
 
 /**
@@ -187,7 +192,7 @@ export const TOOL_GROUPS: readonly ToolGroup[] = [
 	{ name: "triggers", description: "Triggers: run an agent on a schedule, when a connector reports something, or when something happens on the person's computer.", owns: exactly("trigger", "trigger_computer_grant") },
 	{ name: "agents", description: "The person's other agents: hand one a task, make an agent, change an agent.", owns: exactly("delegate", "create_agent", "update_agent") },
 	{ name: "chat", description: "This chat and others: read another chat, mark this one Done, draw an image, read what the person set in a ui block of your reply, email the person.", owns: exactly("read_chat", "mark_done", "mark_task_chats_done", "generate_image", "ui_state", "email_me") },
-	{ name: "admin", description: "Running this Pim (the admin's majordomo and Pimbot only): its admin API, its app's own routes, diagnostics and health.", owns: (tool) => (ADMIN_TOOL_NAMES as readonly string[]).includes(tool) },
+	{ name: "admin", description: "Running this Pim (the admin's agents only): its admin API, its app's own routes, diagnostics and health.", owns: (tool) => (ADMIN_TOOL_NAMES as readonly string[]).includes(tool) },
 ];
 const groupOf = (tool: string) => TOOL_GROUPS.find((group) => group.owns(tool));
 const nameOf = (tool: ToolRegistration) => (tool as unknown as { name: string }).name;
@@ -202,12 +207,12 @@ export async function chatToolLimits(app: App, ownerId: string, chat: string | n
 	if (held && Date.now() - held.at < 30_000) return held.limits;
 	const row = await app.db.owner(ownerId, async (tx) => ({
 		role: (await tx.query("SELECT role FROM pim_app.accounts WHERE owner_id = $1", [ownerId])).rows[0]?.role as string | undefined,
-		chat: chat ? (await tx.query("SELECT kind, agent_id, EXISTS (SELECT 1 FROM pim_app.tasks WHERE task_chat = $1) AS task, EXISTS (SELECT 1 FROM pim_app.visit_links WHERE chat = $1) AS visiting FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0] as { kind: string; agent_id: string | null; task: boolean; visiting: boolean } | undefined : undefined,
+		chat: chat ? (await tx.query("SELECT kind, agent_id, ephemeral_agent IS NOT NULL AS temporary, EXISTS (SELECT 1 FROM pim_app.tasks WHERE task_chat = $1) AS task, EXISTS (SELECT 1 FROM pim_app.visit_links WHERE chat = $1) AS visiting FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0] as { kind: string; agent_id: string | null; temporary: boolean; task: boolean; visiting: boolean } | undefined : undefined,
 	}));
 	const kind = row.chat?.kind;
-	// The deployment's tools are offered to the admin's majordomo and Pimbot alone (`operatorRefusal`, which also refuses the calls of anyone else), and the guest's tools to a guest and to a chat that is a visit to someone's space.
+	// The deployment's tools are offered to the agents of an admin alone, in chats of their own (`operatorRefusal`, which also refuses the calls of anyone else), and the guest's tools to a guest and to a chat that is a visit to someone's space.
 	const operator = !row.chat?.task && (await operatorRefusal(app, ownerId, { kind: "agent", ownerId: OwnerId.parse(ownerId), agentId: row.chat?.agent_id ?? "pim" })) === null;
-	const hidden = [...(kind === "task" ? WORKER_HIDDEN : []), ...(operator ? [] : [...ADMIN_TOOL_NAMES, ...HOSTOPS_TOOL_NAMES]), ...(row.role === "guest" || kind === "visit" || row.chat?.visiting ? [] : GUEST_CALL_TOOLS)];
+	const hidden = [...(kind === "task" ? WORKER_HIDDEN : []), ...(row.chat?.temporary ? TEMPORARY_HIDDEN : []), ...(operator ? [] : [...ADMIN_TOOL_NAMES, ...HOSTOPS_TOOL_NAMES]), ...(row.role === "guest" || kind === "visit" || row.chat?.visiting ? [] : GUEST_CALL_TOOLS)];
 	const limits: ToolLimits = { allowed: row.role === "guest" ? GUEST_TOOLS : kind === "visit" ? VISIT_TOOLS : null, hidden, hiddenExtensions: operator ? [] : [ADMIN_EXTENSION, HOSTOPS_EXTENSION] };
 	if (kinds.size > 5000) kinds.clear();
 	kinds.set(key, { at: Date.now(), limits });
@@ -558,7 +563,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	tools.push(...canvasTools({ ownerId, read, relay: deps.relay }));
 	// Finding, connecting and managing connectors (`./connector-admin-tools.ts`).
 	tools.push(...connectorAdminTools({ ownerId, runtime, read, write, env: process.env, transport, now: deps.now }));
-	// The admin's majordomo runs the deployment (`./admin-tools.ts`); every other agent is refused there.
+	// An admin's agents run the deployment (`./admin-tools.ts`); everyone else is refused there.
 	tools.push(...adminTools({ ownerId, app: deps.app, forge: deps.forge, env: process.env, principalOf, chatOf: deps.chatOf, relay: deps.relay, runtime: runtime as never }));
 	// A guest's agent, and a chat that is someone's visit to a bot, work with a short list of tools: nothing of the owner's computer, files, coding or other connectors.
 	tools.push(...guestToolset({ ownerId, partitionId, runtime, app: deps.app, crypto: deps.crypto, transport, ops, owner, now: deps.now, chatOf: deps.chatOf, imagesOf: deps.imagesOf, fetch: deps.fetch }));
@@ -573,7 +578,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 			const limits = app ? await chatToolLimits(app, ownerId, await deps.chatOf(api.conversationId)) : undefined;
 			if (limits?.allowed && !limits.allowed.has(name)) return text(`${name} isn't available here: this chat only has ${[...limits.allowed].join(", ")}.`, true);
 			// What the model is not offered is not callable either, by another tool (`codemode` scripts reach every tool of the chat that the harness lists as callable) or by a stale list.
-			if (limits?.hidden.includes(name)) return text(WORKER_HIDDEN.includes(name) ? `${name} isn't available in a chat made for a task you were handed.` : `${name} isn't available in this chat.`, true);
+			if (limits?.hidden.includes(name)) return text(TEMPORARY_HIDDEN.includes(name) ? `${name} isn't available to a temporary agent: it has no memory and changes no agents or connectors.` : WORKER_HIDDEN.includes(name) ? `${name} isn't available in a chat made for a task you were handed.` : `${name} isn't available in this chat.`, true);
 			if (!(await withinToolCalls())) return text(`${QUOTA_MESSAGE} too many tool calls today. It resets at midnight UTC.`, true);
 			return run(args, api, context);
 		} };

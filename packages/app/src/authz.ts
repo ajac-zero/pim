@@ -8,7 +8,7 @@ export type Account = { ownerId: OwnerId; username: string; role: AccountRole; s
 
 /**
  * Actions only a browser session may take; a token, agent or delegate cannot, whatever its scopes: managing credentials, deleting the account, every `admin:` action
- * (the majordomo's own calls run as the admin's session) and the desktop and displays, which take input as if at the computer itself (v1's session-only routes).
+ * (an admin's agent's own calls run as the admin's session) and the desktop and displays, which take input as if at the computer itself (v1's session-only routes).
  */
 const SESSION_ONLY = new Set(["token:create", "token:revoke", "session:revoke", "passkey:manage", "account:delete", "computer:screen"]);
 const sessionOnly = (action: string) => SESSION_ONLY.has(action) || action.startsWith("admin:");

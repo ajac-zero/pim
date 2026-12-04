@@ -510,7 +510,7 @@ const refreshAgent = async (resident: ResidentPartition, conversation: Conversat
 		const chosen = await resident.runner.chatAgent(resident.ownerId, command.publicChatId);
 		const wanted = chosen.explicit === false ? undefined : chosen.model;
 		const current = await conversation.agent(context);
-		// The tools and extensions its kind of chat does not have are left out, also for a chat made before they were; a chat that has them again (an agent made the majordomo) gets them back.
+		// The tools and extensions its kind of chat does not have are left out, also for a chat made before they were; a chat that has them again (a chat that became an agent's again) gets them back.
 		const change = {
 			...(chosen.hideTools !== undefined ? { tools: chosen.hideTools.length > 0 ? removing(chosen.hideTools) : null } : {}),
 			...(chosen.hideExtensions !== undefined ? { extensions: chosen.hideExtensions.length > 0 ? removing(chosen.hideExtensions) : null } : {}),

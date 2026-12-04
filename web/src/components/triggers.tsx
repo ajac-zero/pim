@@ -918,7 +918,7 @@ export function ComputerSourceDisclosure({ trigger }: { trigger: Trigger }) {
   const { t } = useI18n();
   const computer = useQuery(computerQuery());
   const hostname = computer.data?.computer?.hostname;
-  // Only waiting for the person asks them before acting; the majordomo or a timeout may answer otherwise.
+  // Only waiting for the person asks them before acting; a timeout may answer otherwise.
   const policy = useQuery(settingsQuery()).data?.approvalPolicy;
   const fact = (label: string, value: ReactNode) => (
     <div className="flex flex-col gap-0.5 sm:flex-row sm:gap-4">
@@ -949,9 +949,7 @@ export function ComputerSourceDisclosure({ trigger }: { trigger: Trigger }) {
               {t(
                 policy === "explicit"
                   ? "triggerAsksBeforeExternal"
-                  : policy === "auto"
-                    ? "triggerApprovesAfterTimeout"
-                    : "triggerMajordomoMayApprove",
+                  : "triggerApprovesAfterTimeout",
               )}
               <span className="block text-[13px] text-muted-foreground">
                 {t("triggerAlwaysApproveNote")}

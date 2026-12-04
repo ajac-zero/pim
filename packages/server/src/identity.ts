@@ -112,7 +112,7 @@ const CHAT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /**
  * What Forge needs a person to approve (a push, a pull request or a merge) is filed in their approvals list, where they answer it, as one that waits a day and that neither
- * the auto policy nor the majordomo answers for them (`explicit`). Forge's own row is the one its next try reads, so the answer is carried back to it (`deliverForgeDecisions`).
+ * the auto policy answers for them (`explicit`). Forge's own row is the one its next try reads, so the answer is carried back to it (`deliverForgeDecisions`).
  * Asking again while one waits files nothing more.
  */
 export function surfaceForgeApprovals(app: App): (filed: ApprovalFiled) => Promise<void> {

@@ -195,7 +195,7 @@ export class McpOAuth {
 	// ---- the MCP endpoint ----
 
 	/**
-	 * `/mcp`: JSON-RPC 2.0 over HTTP (initialize, ping, tools/list, tools/call) with one tool, `pim`, a message to the person's majordomo. Every call
+	 * `/mcp`: JSON-RPC 2.0 over HTTP (initialize, ping, tools/list, tools/call) with one tool, `pim`, a message to the person's default agent. Every call
 	 * re-checks the bearer, the account's status and the `mcp:call` scope, and refuses guests. The tool accepts the message into the command inbox and then, as v1's did,
 	 * waits (up to `replyWaitMs`, 45 s) for what the agent replies in this turn and answers with it and the chat it went to; a turn that outlasts the wait answers that
 	 * the agent is still working. Without a transcript source (a process that cannot read chats) it answers at once that the message was accepted.
@@ -208,7 +208,7 @@ export class McpOAuth {
 		const fail = (code: number, text: string) => ({ status: 200, body: { jsonrpc: "2.0", id: message.id, error: { code, message: text } } });
 		switch (message.method) {
 			case "initialize":
-				return ok({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Pim", version: "2.0.0" }, instructions: "Talk with the person's majordomo in Pim through the pim tool." });
+				return ok({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Pim", version: "2.0.0" }, instructions: "Talk with the person's default agent in Pim through the pim tool." });
 			case "ping":
 				return ok({});
 			case "notifications/initialized":
@@ -248,7 +248,7 @@ const PIM_TOOL = {
 	name: "pim",
 	title: "Message Pim",
 	description:
-		"Send a message to Pim, the person's majordomo, and get its reply. It knows them, their memory, schedules and connectors, and hands bigger work to their other agents, whose answers come back to it. " +
+		"Send a message to Pim, the person's default agent, and get its reply. It knows them, their memory, schedules and connectors, and hands bigger work to their other agents or to temporary ones, whose answers come back to it. " +
 		"Each call starts a new conversation, which the person can also continue in Pim. Every reply names its conversation: pass it back as conversation to continue, for example to follow up or to hear how handed-off work went.",
 	inputSchema: { type: "object", properties: { message: { type: "string", minLength: 1, description: "What to say, in plain words." }, conversation: { type: "string", minLength: 1, description: "A conversation an earlier reply named, to continue it. Leave out to start a new one." } }, required: ["message"] },
 	outputSchema: { type: "object", properties: { conversation: { type: "string", description: "The conversation this happened in: pass it as conversation to continue." }, reply: { type: "string", description: "What Pim said." } }, required: ["conversation", "reply"] },

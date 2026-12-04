@@ -5,7 +5,7 @@
  *   GET / POST / DELETE /api/admin/computer-host   the admin pairing the host and seeing it
  *   GET / POST / DELETE /api/admin/computer/host-commands(/:name)   the admin's own managed computer's host commands: the programs of its machine that its guest runs by name
  *   GET /pim-host.ts                        what installs and updates the host
- *   /api/hostops/{status,audit,credential,ops}      the admin reading, and the refusal of everyone who is not the majordomo
+ *   /api/hostops/{status,audit,credential,ops}      the admin reading, and the refusal of everyone who is not an agent of the admin
  *   GET /api/admin/release, POST /api/admin/release/check, POST /api/hostops/update   the admin's view of the version and the update check, the button that checks now, and the button that updates the stack
  *   POST /api/hostops/agent/{enroll,poll,result}    the daemon, with its `pimhostops_` credential
  *
@@ -125,14 +125,14 @@ export function hostRoutes(options: { hostSource?: string; env?: Readonly<Record
 			return ok(removed, 200, noStore);
 		}),
 
-		// ---- host operations: what a person or a token may do is read and nothing else; an operation is asked for by the majordomo's tool only ----
+		// ---- host operations: what a person or a token may do is read and nothing else; an operation is asked for by an agent's tool only ----
 		route("POST", "/api/hostops/ops", async (ctx) => {
 			const { hostops } = hostServices(ctx.app);
 			const p = await ctx.maybePrincipal().catch(() => null);
 			const body: Record<string, any> = await ctx.json().catch(() => ({}));
 			// Nobody can ask over the API, the admin included: the refusal is the answer, and it is kept.
 			await hostops.enqueue(p ? { kind: p.kind === "user" ? "session" : "token", ownerId: p.ownerId } : { kind: "anonymous", address: addressOf(ctx) }, body.op, body.args);
-			throw new PimError(403, "forbidden", "Only the admin's majordomo or Pimbot can run operations on this Pim's host.");
+			throw new PimError(403, "forbidden", "Only an agent of the admin can run operations on this Pim's host.");
 		}),
 		route("GET", "/api/admin/release", async (ctx) => (await adminSession(ctx), releaseOf(ctx))),
 		// The admin pressing "Check now": the registry is asked again whatever the age of the last answer (never with the check off), and the view that follows is the answer.

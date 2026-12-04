@@ -3,13 +3,14 @@
  * reported with why and counts as its default, except caps and limits, which count as 0 so that a typo never lifts them. The admin's Deployment screen shows
  * exactly this, never a value made up for it.
  */
+import { type ApprovalPolicy, approvalPolicyOf } from "@pim/app/operations";
 import { LIMIT_NAMES, type Limits, limitVariable } from "@pim/app/quota";
 import { registrationPolicy, type RegistrationMode } from "@pim/app/registration";
 import { emailFrom as emailFromOf, hidePassword, smtpUrl } from "./smtp.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
 export type DeploymentVariable = { name: string; value: string | null; problem: string | null };
-export type ApprovalPolicy = "majordomo" | "auto" | "explicit";
+export type { ApprovalPolicy };
 export type DeploymentSettings = {
 	registration: RegistrationMode;
 	maxAccounts: number | null;
@@ -100,9 +101,10 @@ export function readDeployment(env: Env, origin: string, appsOrigin: string | un
 	// The registration variables are read by `registrationPolicy`, which the account service enforces; this reports what it read.
 	const policy = registrationPolicy(env, adminOpen);
 	for (const name of ["PIM_REGISTRATION", "PIM_MAX_ACCOUNTS", "PIM_REGISTRATIONS_PER_ADDRESS"]) variables.push({ name, value: text(env, name) ?? null, problem: policy.problems[name] ?? null });
-	const approvalPolicy = variable<ApprovalPolicy>("PIM_APPROVAL_POLICY", "majordomo", (value) => {
-		if (value !== "majordomo" && value !== "auto" && value !== "explicit") throw new Error("must be one of majordomo, auto, explicit");
-		return value;
+	const approvalPolicy = variable<ApprovalPolicy>("PIM_APPROVAL_POLICY", "explicit", (value) => {
+		// `majordomo` was a policy of an earlier release, where an agent reviewed approvals first: it is `explicit` now.
+		if (value !== "majordomo" && value !== "auto" && value !== "explicit") throw new Error("must be one of auto, explicit");
+		return approvalPolicyOf(value);
 	});
 	const timeZone = variable("PIM_TIME_ZONE", env.TZ?.trim() || "UTC", (value) => {
 		if (!validTimeZone(value)) throw new Error("must be an IANA time zone, such as Europe/Lisbon");

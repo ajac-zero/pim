@@ -29,7 +29,7 @@ export function clientAddress(req: Ctx["req"], env: Env): string {
 }
 
 const GUEST_ALLOWED: { methods: string[] | "all"; path: RegExp }[] = [
-	{ methods: ["GET"], path: /^\/api\/(usage|bot|majordomo|model|profile|extensions|app-directory|browser|ws|agents(\/[^/]+(\/icon)?)?|images\/[^/]+|account\/export|artifacts(\/.*)?|session|username)$/ },
+	{ methods: ["GET"], path: /^\/api\/(usage|bot|model|profile|extensions|app-directory|browser|ws|agents(\/[^/]+(\/icon)?)?|images\/[^/]+|account\/export|artifacts(\/.*)?|session|username)$/ },
 	{ methods: ["GET", "DELETE"], path: /^\/api\/account$/ },
 	{ methods: ["GET", "PUT"], path: /^\/api\/settings$/ },
 	{ methods: ["POST"], path: /^\/api\/(prompts\/improve|artifacts\/.*)$/ },

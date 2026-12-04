@@ -4,7 +4,7 @@ import type {
   Provenance,
 } from "@pim/shared/transcript";
 import { splitUiResponse, type UiResponse } from "@pim/ui-lang";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   memo,
   type ReactNode,
@@ -103,7 +103,6 @@ import type {
   WorkStep,
   WorkTime,
 } from "~/lib/pim-view";
-import { agentsQuery } from "~/lib/queries";
 import { cn } from "~/lib/utils";
 
 function useCopy(text: string) {
@@ -878,18 +877,6 @@ export const ApprovalBlock = memo(function ApprovalBlock({
     },
     onError: (error) => toast.error(error.message),
   });
-  // The majordomo decides other agents' requests first, and may ask you with a word of its own.
-  const { data: agents } = useQuery(agentsQuery());
-  const majordomo = agents?.find((agent) => agent.majordomo)?.name ?? "";
-  const reviewing = approval.review?.status === "reviewing";
-  const escalated = approval.review?.status === "escalated";
-  const StatusIcon = reviewing ? Loader2 : ShieldCheck;
-  const status = reviewing
-    ? t("majordomoReviewing", { name: majordomo })
-    : escalated
-      ? t("majordomoAsks", { name: majordomo })
-      : t("approvalRequested");
-  const escalation = escalated && approval.review?.note;
   // Someone in a circle asked: who, and through which circle. Or a member of this Pim's team.
   const asker = approval.requestedBy
     ? t("guestAsked", {
@@ -904,10 +891,8 @@ export const ApprovalBlock = memo(function ApprovalBlock({
   return (
     <article className="w-full min-w-0 rounded-xl border bg-background p-3">
       <p className="flex items-center gap-1.5 text-muted-foreground text-xs">
-        <StatusIcon
-          className={cn("size-3.5 shrink-0", reviewing && "animate-spin")}
-        />
-        {status}
+        <ShieldCheck className="size-3.5 shrink-0" />
+        {t("approvalRequested")}
       </p>
       <p
         className="mt-1.5 line-clamp-4 font-medium text-sm [overflow-wrap:anywhere]"
@@ -921,11 +906,6 @@ export const ApprovalBlock = memo(function ApprovalBlock({
         </p>
       )}
       {asker && <p className="mt-1 text-muted-foreground text-xs">{asker}</p>}
-      {escalation && (
-        <p className="mt-1 text-sm [overflow-wrap:anywhere]">
-          {majordomo}: “{escalation}”
-        </p>
-      )}
       {approval.note && (
         <p className="mt-1 text-muted-foreground text-sm [overflow-wrap:anywhere]">
           “{approval.note}”

@@ -58,6 +58,8 @@ Themes are data (see [docs/extensions.md](../docs/extensions.md#themes)); Pim's 
 
 An agent is identified by its own icon: a named symbol drawn in the theme's icon set or an emoji in the agent's color, or an image the person uploaded (see `AgentIcon` in `src/components/agent-icon.tsx`). Show it on a tile tinted with its color wherever it stands for the agent: about 24px in headers and menus, 32–40px in lists and cards. Pim's own mark is the pixel wordmark (`PimMark`). It keeps its own colors in every theme. Emoji, uploaded images and app logos do not change with the icon set.
 
+A temporary agent, which one of your agents spawned for a single task, is not one of your agents and has no look of its own: it shows as a neutral muted tile with a dashed outline and the first letter of its name (`TemporaryAgentIcon`), labelled "Temporary agent", and it links to no settings. Your default agent has no mark on its icon; its page shows a muted "Default" tag by its name, and every other agent's page has a Set as default button.
+
 ## Typography
 
 Use the theme's UI and monospace font variables (`--theme-font-ui` and `--theme-font-code`), including in forms, dialogs and notifications. UI text defaults to self-hosted Allo Friendly (ROND 50), with automatic optical sizing, contextual alternates (`calt`), disambiguated characters (`ss02`) and prose arrows (`clig`). Code, keyboard hints, editors and terminals keep the system monospace stack without prose arrows. Use `tabular-nums` for numeric counters and metrics; timestamps, tables and badges get it by default. Allo and Pixel fonts are bundled under the SIL Open Font License and fall back to system fonts for unsupported characters. Keep the scale small:
@@ -120,7 +122,7 @@ Rich results render as muted cards with the bubble radius:
 
 The composer is a single rounded field at the bottom of the transcript with a hairline border and no fill change. Attachments sit above the text: an image as a small square preview of itself with a `×` badge at its corner, any other file as a muted pill with an icon in the color of its kind, the name truncated to one line, and a ghost `×`. The text takes its full width below them, with the placeholder "Message <agent name>", and grows up to eight lines before it scrolls. Below it is a row of controls: a muted circular `+` on the left, and on the right the model's logo as a ghost icon button, with the model's name as its tooltip, then a primary circular send button, which becomes stop while the agent works. The logo opens a menu of the models you can choose, under a label saying the choice is for every chat: each with its logo and name, a check on the current one, and a link to Settings → Model for more. Model lists omit provider labels and catalog provider prefixes. The provider picker in Settings shows each service's own logo beside its name. Logos are one color (`ModelLogo` and `ModelProviderLogo` in `src/components/model-logo.tsx`). New composer controls go in that row. Messages sent while the agent works wait in a small muted tray on top of the field, inset from its sides and joined to its top border: one line per message, truncated, with a ghost Steer (to send it into the work after the agent's current step, after which it reads Steering), a pencil that edits it in place, and a `×` that takes it back.
 
-In New chat, the composer's row has whom the chat is with after the attach buttons: a muted pill with the agent's icon, its name and a small chevron. It lists only your other agents with their icons, without a selection indicator. With no other agents, the pill has no chevron and doesn't open. Choosing another updates the composer without starting a chat, keeping unsent text; the first message starts the chat with the selected agent. It starts as the open chat's agent, or the majordomo anywhere else.
+In New chat, the composer's row has whom the chat is with after the attach buttons: a muted pill with the agent's icon, its name and a small chevron. It lists only your other agents with their icons, without a selection indicator. With no other agents, the pill has no chevron and doesn't open. Choosing another updates the composer without starting a chat, keeping unsent text; the first message starts the chat with the selected agent. It starts as the open chat's agent, or your default agent anywhere else.
 
 On touch-first devices, sending dismisses the keyboard, and opening a chat does not focus the input automatically. On desktop, sending keeps the input focused for the next message.
 
@@ -152,12 +154,6 @@ A disabled button keeps its shape and turns muted with muted text. A destructive
 ### Lists of connectors and templates
 
 Rows with an icon tile, a name, a one-line muted description, and a secondary pill action on the right. Name each section with a muted label.
-
-### Network
-
-Agents opens with Network at the top of its list: one map of every agent and who hands tasks to whom. The majordomo's tile sits in the middle, a size larger, with faint dashed spokes to every agent; the others sit on rings around it, with their names on the canvas's tone below their tiles. A contact is a line bowed to one side with an arrowhead at the agent handed the tasks, so two agents that hand each other tasks show two lines. Choosing an agent rings it in the focus color, darkens its lines, greys out the agents it has no line to or from, and puts a small round + or × on each other agent to add or take off that contact. Clicking the map's background chooses none. Dragging from one agent to another draws a dashed line in the focus color, red when letting go there would take a line away. Hovering a line turns it red, and clicking it takes it away. New lines draw themselves from the agent that hands tasks out.
-
-An agent's page lists its contacts as rows with a × to take one off, with Add contacts beside the section's label, which opens Network with that agent chosen.
 
 ### Modals
 

@@ -13,6 +13,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
+import { defaultAgent } from "~/lib/agents";
 import type { Agent } from "~/lib/pim-api";
 import { agentsQuery, sessionsQuery } from "~/lib/queries";
 import { useStartChat } from "~/lib/start-chat";
@@ -21,7 +22,7 @@ import { useStartChat } from "~/lib/start-chat";
  * New chat, over whatever page is open: a composer for the first message,
  * which makes the chat and opens it in the current tab. It talks with the
  * agent chosen in its footer: the one asked for, or the open chat's agent,
- * or the majordomo. What's typed stays as a draft when it closes.
+ * or your default agent. What's typed stays as a draft when it closes.
  */
 export function NewChatDialog({
   open,
@@ -46,7 +47,7 @@ export function NewChatDialog({
   const agent =
     agents?.find((choice) => choice.id === asked) ??
     agents?.find((choice) => choice.id === chatAgent) ??
-    agents?.find((choice) => choice.majordomo);
+    defaultAgent(agents);
   const draftModel = useDraftModel(agent?.id);
   const { start, starting } = useStartChat(
     agent?.id,

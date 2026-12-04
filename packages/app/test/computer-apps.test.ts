@@ -1,9 +1,13 @@
-import { beforeAll, afterAll, describe, it, expect, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { beforeAll, afterAll, afterEach, describe, it, expect, vi } from "vitest";
 import type { Principal } from "@pim/contracts/identity";
 import { App } from "../src/app.ts";
 import { connect } from "../src/db.ts";
 import { MemoryObjectStore } from "../src/objects.ts";
 import { computerPath, relativePath } from "../src/computer-apps.ts";
+import { CapabilityUnavailableError } from "../src/errors.ts";
+import { ComputerError } from "../src/relay.ts";
+import { ObjectWorkspace } from "../src/workspace.ts";
 import { bootstrap, freshDatabase } from "./support/fixture.ts";
 let app: App;
 let p: Principal;
@@ -25,8 +29,8 @@ beforeAll(async () => {
 		appKey: "test",
 	});
 	p = (await bootstrap(app, "static-owner")).principal;
-	vi.spyOn(app.relay, "call").mockImplementation(
-		async (_p, _cap, op, args = {}) => {
+	vi.spyOn(app.relay, "acquire").mockImplementation(async () => ({
+		call: async (op: string, args: Record<string, unknown> = {}) => {
 			if (op === "static_identity") return { identity };
 			if (op === "static_list")
 				return {
@@ -48,7 +52,7 @@ beforeAll(async () => {
 			if (op === "static_write") return { revision: "revision-2" };
 			throw new Error("Unexpected " + op);
 		},
-	);
+	}) as never);
 });
 afterAll(async () => {
 	vi.restoreAllMocks();
@@ -241,5 +245,105 @@ describe("Computer app chat access", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe("Computer apps with no computer", () => {
+	const unavailable = () => vi.spyOn(app.relay, "acquire").mockRejectedValue(new CapabilityUnavailableError("files", "it needs a paired personal computer, and none is connected"));
+	const files = () => new ObjectWorkspace({ db: app.db, objects: app.objects, authz: app.identity.authz }, p);
+	const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+	const token = (scopes: string[]) => ({ kind: "token", ownerId: p.ownerId, role: "member", tokenId: "t", scopes }) as unknown as Principal;
+	const code = (promise: Promise<unknown>) => promise.then(() => "ok", (e) => (e.reason ?? e.code) as string);
+	afterEach(() => vi.mocked(app.relay.acquire).mockImplementation(async () => { throw new Error("restored by the next test"); }));
+
+	it("opens an app from the objects behind /workspace, with its title from its manifest, and keeps data and assets apart", async () => {
+		unavailable();
+		await files().write("/workspace/offline/planner/index.html", Buffer.from("<h1>Planner</h1>"));
+		await files().write("/workspace/offline/planner/pim-app.json", Buffer.from(JSON.stringify({ title: "Offline planner", entry: "index.html" })));
+		expect(await app.computerApps.inspect(p, "/workspace/offline/planner")).toEqual({ root: "/workspace/offline/planner", manifestId: undefined, title: "Offline planner", entry: "index.html" });
+		const opened = await app.computerApps.open(p, { root: "/workspace/offline/planner", documentRoot: "/workspace/offline/docs" });
+		expect(opened).toMatchObject({ title: "Offline planner", documentRoot: "/workspace/offline/docs", link: `/computer-apps/${opened.id}` });
+		expect((await app.computerApps.list(p)).map((a) => a.id)).toContain(opened.id);
+		expect((await app.computerApps.get(p, opened.id)).root).toBe("/workspace/offline/planner");
+		await expect(app.computerApps.open(p, { root: "/workspace/offline/planner", documentRoot: "/workspace/offline/planner/data" })).rejects.toThrow("separate");
+		// A folder with no entry page is not an app, and one outside /workspace is refused before anything is read.
+		await files().write("/workspace/offline/empty/readme.md", Buffer.from("x"));
+		await expect(app.computerApps.open(p, { root: "/workspace/offline/empty" })).rejects.toMatchObject({ status: 404 });
+		await expect(app.computerApps.open(p, { root: "/workspace/offline/missing" })).rejects.toMatchObject({ status: 404 });
+		await expect(app.computerApps.open(p, { root: "/etc" })).rejects.toThrow("/workspace/");
+	});
+
+	it("lists, reads and writes the documents of an app with a revision to write against, and keeps to its document root", async () => {
+		unavailable();
+		await files().write("/workspace/offline/notes/index.html", Buffer.from("notes"));
+		await files().write("/workspace/offline/docs-a/plan.md", Buffer.from("# Plan"));
+		const a = await app.computerApps.open(p, { root: "/workspace/offline/notes", documentRoot: "/workspace/offline/docs-a" });
+		expect(await app.computerApps.file(p, a.id, "list", { path: "/workspace/offline/docs-a" })).toEqual({ entries: [{ name: "plan.md", type: "file", path: "/workspace/offline/docs-a/plan.md" }] });
+		const read = await app.computerApps.file(p, a.id, "read", { path: "/workspace/offline/docs-a/plan.md" });
+		expect(read).toEqual({ text: "# Plan", revision: sha("# Plan") });
+		const written = (await app.computerApps.file(p, a.id, "write", { path: "/workspace/offline/docs-a/plan.md", text: "# Plan 2", expectedRevision: read.revision })) as { revision: string };
+		expect(written.revision).toBe(sha("# Plan 2"));
+		// A write from a stale revision, or over a file that is there when it says it creates, is a conflict that keeps the draft.
+		await expect(app.computerApps.file(p, a.id, "write", { path: "/workspace/offline/docs-a/plan.md", text: "late", expectedRevision: read.revision })).rejects.toMatchObject({ status: 409, message: expect.stringContaining("keep your draft") });
+		await expect(app.computerApps.file(p, a.id, "write", { path: "/workspace/offline/docs-a/plan.md", text: "again", expectedRevision: "absent" })).rejects.toMatchObject({ status: 409 });
+		await app.computerApps.file(p, a.id, "write", { path: "/workspace/offline/docs-a/sub/new.md", text: "new", expectedRevision: "absent" });
+		expect((await files().read("/workspace/offline/docs-a/sub/new.md")).sha256).toBe(sha("new"));
+		expect(await code(app.computerApps.file(p, a.id, "read", { path: "/workspace/offline/notes/index.html" }))).toBe("scope_denied");
+		expect(await code(app.computerApps.file(p, a.id, "read", { path: "/workspace/offline/docs-a/../notes/index.html" }))).toBe("bad_request");
+		await expect(app.computerApps.file(p, a.id, "write", { path: "/workspace/offline/docs-a/plan.md", text: "x", expectedRevision: "" })).rejects.toThrow("conditional revision");
+		expect(await code(app.computerApps.file({ kind: "agent", ownerId: p.ownerId, agentId: "x" } as Principal, a.id, "read", { path: "/workspace/offline/docs-a/plan.md" }))).toBe("person_required");
+	});
+
+	it("serves an app's assets under its code identity: the same until a file changes, refused for a wrong token, a changed app or a path outside it", async () => {
+		unavailable();
+		await files().write("/workspace/offline/site/index.html", Buffer.from('<script src="main.js"></script>'));
+		await files().write("/workspace/offline/site/main.js", Buffer.from("console.log(1)"));
+		await files().write("/workspace/offline/secret.txt", Buffer.from("not the app's"));
+		const a = await app.computerApps.open(p, { root: "/workspace/offline/site" });
+		const identity = await app.computerApps.identity(p, a);
+		const asset = (path: string, id = identity, tok = app.computerApps.assetToken(p.ownerId, a.id, id)) => app.computerApps.asset(p.ownerId, a.id, id, tok, path);
+		expect(await asset("main.js")).toMatchObject({ data: Buffer.from("console.log(1)").toString("base64"), revision: sha("console.log(1)") });
+		expect(await app.computerApps.identity(p, a)).toBe(identity);
+		await expect(asset("../secret.txt")).rejects.toThrow("relative path");
+		await expect(asset("nothing.js")).rejects.toMatchObject({ status: 404 });
+		await expect(app.computerApps.asset(p.ownerId, a.id, identity, "0".repeat(64), "main.js")).rejects.toMatchObject({ status: 404 });
+		// The code changed under a page that was opened: its assets are refused until it is reloaded, and a reload is served.
+		await files().write("/workspace/offline/site/main.js", Buffer.from("console.log(2)"));
+		await expect(asset("main.js")).rejects.toMatchObject({ code: "code_changed" });
+		const fresh = await app.computerApps.identity(p, a);
+		expect(fresh).not.toBe(identity);
+		expect((await asset("main.js", fresh)).revision).toBe(sha("console.log(2)"));
+	});
+
+	it("serves an app that is only in the objects while a computer is connected, and one that is on the computer from it", async () => {
+		await files().write("/workspace/offline/pim-only/index.html", Buffer.from("in Pim"));
+		vi.spyOn(app.relay, "acquire").mockImplementation(async () => ({
+			call: async (op: string, args: Record<string, unknown> = {}) => {
+				if (args.root === "/workspace/offline/on-computer") {
+					if (op === "static_identity") return { identity: "computer-code", files: { "index.html": "r" } };
+					if (op === "static_list") return { entries: [{ name: "index.html", path: "index.html", type: "file" }] };
+					if (op === "static_read") return { data: Buffer.from("on the computer").toString("base64"), size: 15, sha256: "r", revision: "r" };
+				}
+				throw new ComputerError(502, "ENOENT: no such file or directory", { code: "ENOENT" });
+			},
+		}) as never);
+		const opened = await app.computerApps.open(p, { root: "/workspace/offline/pim-only" });
+		expect((await app.computerApps.identity(p, opened)).length).toBe(64);
+		const onComputer = await app.computerApps.open(p, { root: "/workspace/offline/on-computer" });
+		expect(await app.computerApps.identity(p, onComputer)).toBe("computer-code");
+		expect(await app.computerApps.asset(p.ownerId, onComputer.id, "computer-code", app.computerApps.assetToken(p.ownerId, onComputer.id, "computer-code"), "index.html")).toMatchObject({ revision: "r" });
+	});
+
+	it("needs only the files' permissions, not a computer's: reading lists, writing opens", async () => {
+		unavailable();
+		await files().write("/workspace/offline/scoped/index.html", Buffer.from("x"));
+		const reader = token(["api:read"]);
+		const worker = token(["api:read", "api:write"]);
+		expect(await code(app.computerApps.list(reader))).toBe("ok");
+		expect(await code(app.computerApps.open(reader, { root: "/workspace/offline/scoped" }))).toBe("scope");
+		expect(await code(app.computerApps.open(worker, { root: "/workspace/offline/scoped" }))).toBe("ok");
+		expect(await code(app.computerApps.list(token([])))).toBe("scope");
+		// An agent of the owner may, and a guest of the instance, who has no computer to use, has none to be refused.
+		expect(await code(app.computerApps.open({ kind: "agent", ownerId: p.ownerId, agentId: "pim" } as Principal, { root: "/workspace/offline/scoped" }))).toBe("ok");
 	});
 });

@@ -94,7 +94,7 @@ export class App {
 		this.quota = new Quota(opts.env);
 		this.triggers = new Triggers(db, this.conversations);
 		this.connectors = new Connectors(db, this.crypto, this.triggers, this.signin, { ...(opts.fetchTools ? { fetchTools: opts.fetchTools } : {}), ...(opts.exchange ? { exchange: opts.exchange } : {}), ...(opts.allowHttpConnectors ? { allowHttp: true } : {}) });
-		this.computerApps = new ComputerApps(db, this.relay, this.identity.authz);
+		this.computerApps = new ComputerApps(db, this.relay, this.identity.authz, this.objects);
 		this.apps = new Apps(db, this.signin, { hideSuspended: opts.hideSuspended ?? false });
 		this.sharing = new Sharing(db, this.conversations, this.agents, opts.transcripts);
 		this.guests = new Guests(db, this.agents);

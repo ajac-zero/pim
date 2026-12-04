@@ -27,15 +27,16 @@ A tab that hears of a hash it already has ignores it: its own save, which the se
 
 ## What the agent can do in the canvas
 
-The `pim.canvas` extension (`src/extensions/canvas.ts`) has three tools, there while the person has a computer.
+The `pim.canvas` extension (`src/extensions/canvas.ts`) has four tools, which work with or without a computer: the files they open are the person's files wherever those are kept (Pim's own, and the paired computer's when one is connected).
 
 - `canvas_open_file(path, line?)` opens a tab on a file, scrolled to a line, in the apps that have the chat open (`canvas_open`). The file must exist. With no app showing the chat it says so, and the agent links the file instead.
+- `canvas_open_app(root, documentRoot?, document?)` opens a static app, and optionally a document in the folder it edits, in the canvas, and returns its reusable `/computer-apps/<id>` link, so an agent with no computer needs no `shell` and `pim app open` (see [Apps](apps.md#static-computer-apps)).
 - `canvas_list_open` lists the file tabs, which one is shown, and which have unsaved changes.
 - `canvas_get_selection` reads where the person's cursor is or what they selected (up to 8000 characters) in the shown file. The server asks the app (`canvas_query`) and waits up to five seconds for its `canvas_answer`; selections are never sent along with messages.
 
 ## What the person changed since the agent's last turn
 
-A chat remembers each file its agent read, wrote, edited or deleted with the file tools: the hash, and the text when it is at most 64 KiB (the 20 most recent files; `pim_file_seen`). When the person sends a message, each file seen is looked at again, and what differs goes before their message as its own text part:
+A chat remembers each file its agent read, wrote, edited or deleted with the file tools: the hash, and the text when it is at most 64 KiB (the 20 most recent files; `pim_file_seen`). When the person sends a message, each file seen is looked at again, in the computer's folder or in Pim's own files, wherever the edit was made (the code editor's save is a write to Pim's own files when no computer is connected), and what differs goes before their message as its own text part:
 
 ```
 [Files you changed since your last turn]

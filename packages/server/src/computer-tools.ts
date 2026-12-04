@@ -1,9 +1,10 @@
 /**
- * The agent's tools on the person's own computer, ported from v1 (`src/extensions/files.ts`, `browser.ts`, `desktop.ts`): the files under /workspace, `shell`, the browser and the
- * desktop. The computer is a paired `pim-computer` whose socket the Gate or Relay holds; a Runner reaches it over the Relay's bus (`acquireRemote`), so with no computer
- * connected, or no bus, every tool answers at once that it is unavailable and the chat goes on without it.
+ * The agent's tools for the person's files, ported from v1 (`src/extensions/files.ts`, `browser.ts`, `desktop.ts`): the files under /workspace, `shell`, the browser and the desktop. The files
+ * work with or without a computer: with a paired `pim-computer` (whose socket the Gate or Relay holds; a Runner reaches it over the Relay's bus, `acquireRemote`) /workspace is its folder, with
+ * what only the objects have still readable; with none it is the objects behind /workspace (`@pim/app/workspace`), which the files screen, uploads and `generate_image` write too. `shell`, the
+ * browser and the desktop are the computer's alone: with none connected, or no bus, they answer at once that it is unavailable and the chat goes on without them.
  *
- * The computer is the agent's own to work on, so nothing here asks a person first. What has effects outside the conversation (`shell`, `file_delete`, a desktop action,
+ * The files are the agent's own to work on, so nothing here asks a person first. What has effects outside the conversation (`shell`, `file_delete`, a desktop action,
  * and in the browser sending a form, pressing Enter in a field that sends one, and uploading files) still goes through the application's approvals, which let it run,
  * and is recorded as an external operation first, so a replay or a new owner of the partition never runs it twice: an outcome that cannot be known is left for a person
  * to check. Every path is confined to /workspace, and a write that names the file's hash is refused when the file changed since.
@@ -17,8 +18,10 @@ import type { App } from "@pim/app/app";
 import { PIMOS_OPEN } from "@pim/app/pimos-hooks";
 import { sniffImage } from "@pim/app/objects";
 import { fitImage } from "./message-images.ts";
-import { acquireRemote, type Computer, type RelayBus, type RemoteComputer } from "@pim/app/relay";
+import { PimError } from "@pim/app/errors";
+import { acquireRemote, type Computer, ComputerError, type RelayBus, type RemoteComputer } from "@pim/app/relay";
 import { CapabilityUnavailableError } from "@pim/contracts/authz";
+import { type SpaceWorkspace, WorkspaceConflict } from "@pim/app/workspace";
 import { OwnerId, PartitionId, type Principal } from "@pim/contracts/identity";
 import type { ExternalOperations } from "@pim/runtime/external";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
@@ -27,6 +30,7 @@ import { recordResult } from "./tool-approval.ts";
 import { sawFile } from "./file-changes.ts";
 import { type BrowserTransport, type Computer as BrowserComputer, describePage, PimBrowser } from "./computer-browser.ts";
 import { rosterOf } from "./agent-team-tools.ts";
+import { connectedComputer, spaceWorkspace } from "./space-workspace.ts";
 
 type Part = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 type Result = { output: Part[]; isError?: boolean };
@@ -69,7 +73,7 @@ export function filesPath(path: unknown): string | null {
 	return resolved === FILES_ROOT || resolved.startsWith(`${FILES_ROOT}/`) ? resolved : null;
 }
 
-const WHERE = `The person's files are under ${FILES_ROOT}, a folder on their computer. Paths outside it are refused: use shell for the rest of the computer.`;
+const WHERE = `The person's files are under ${FILES_ROOT}, kept in Pim and, when they have paired a computer, in a folder on it. Paths outside it are refused; shell, which needs a connected computer, reaches the rest of it.`;
 const clip = (s: string, n = MAX_RESULT_CHARS) => (s.length > n ? `${s.slice(0, n)}\n[… cut; ${s.length - n} more characters]` : s);
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
@@ -167,8 +171,8 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 	};
 
 	/** The chat's agent has seen (or just written) `path`: remembered, so the person's later changes to it can be told to the agent with their next message (`./file-changes.ts`). */
-	const remember = async (c: { app: App; chat: string | null; computer: Computer }, path: string, sha256?: string) => {
-		if (c.chat) await sawFile(c.app, ownerId, c.chat, c.computer, path, sha256);
+	const remember = async (c: { app: App; chat: string | null; space: SpaceWorkspace }, path: string, sha256?: string) => {
+		if (c.chat) await sawFile(c.app, ownerId, c.chat, c.space, path, sha256);
 	};
 	const forget = async (api: any, path: string) => {
 		const { app, chat } = await caller(api);
@@ -178,14 +182,17 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 	// ---- the approval and the once-only effect behind a gated tool ----
 
 	type Prepared = { result: Result } | { summary: string };
-	type Gated = { action: string; tool: string; resource?: Record<string, string>; args: Record<string, unknown>; prepare?: () => Promise<Prepared>; run: (computer: RemoteComputer) => Promise<{ text: string; isError?: boolean; content?: Part[] }> };
+	/** `runWithout` is for a tool that works without a computer too (`file_delete`): it runs when none is connected, and no computer is needed to ask a person first. */
+	type Gated = { action: string; tool: string; resource?: Record<string, string>; args: Record<string, unknown>; prepare?: () => Promise<Prepared>; run: (computer: RemoteComputer) => Promise<{ text: string; isError?: boolean; content?: Part[] }>; runWithout?: () => Promise<{ text: string; isError?: boolean; content?: Part[] }> };
 	const waiting = { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
 	const gated = async (api: any, g: Gated): Promise<Result> => {
 		const { app, chat, p } = await caller(api);
-		await app.identity.authz.enforce(p, "computer:use");
 		const taskId = String(api.taskId);
 		// Unavailable is said before a person is asked for anything.
-		await acquire(g.tool);
+		if (!g.runWithout) {
+			await app.identity.authz.enforce(p, "computer:use");
+			await acquire(g.tool);
+		}
 		// The decision: a person's, delivered as a signal that wakes this task; or a standing approval, which stands in for it.
 		const signal = (await deps.runtime.read<{ payload: { approved?: boolean } }>(ownerId, "SELECT payload FROM pim_runtime.durable_signals WHERE owner_id = $1 AND task_id = $2 AND kind = 'approval' ORDER BY signal_id DESC LIMIT 1", [ownerId, taskId])).rows[0];
 		if (signal && signal.payload.approved !== true) return text("A person did not approve this, so it was not done.", true);
@@ -208,22 +215,23 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 		if (op.state === "failed" || op.state === "cancelled") return text(`It was not done: ${String((op.receipt as any)?.error ?? op.state)}`, true);
 		if (op.state !== "pending") return text(`It was started, but what became of it is not known (${op.state}). It was not run again; look at the computer before asking again.`, true);
 		await ops.transition(ownerId, operationId, "running");
-		let computer: RemoteComputer;
+		let computer: RemoteComputer | null;
 		try {
-			computer = await acquire(g.tool);
+			computer = g.runWithout ? await connectedComputer({ app, relay: deps.relay }, p, g.tool) : await acquire(g.tool);
 		} catch (error) {
 			await ops.transition(ownerId, operationId, "failed", { error: reason(error) });
 			return text(reason(error), true);
 		}
 		try {
-			const done = await g.run(computer);
+			const done = computer ? await g.run(computer) : await g.runWithout!();
 			await ops.transition(ownerId, operationId, "completed", { summary: done.text, isError: done.isError === true });
 			await recordResult(app, ownerId, g.action, taskId, done.text);
 			return done.content ? { output: done.content, ...(done.isError ? { isError: true } : {}) } : text(done.text, done.isError === true);
 		} catch (error) {
 			const message = reason(error);
 			// A call the computer answered with an error did not take effect as asked; one that may have run, or whose answer was lost, is left for a person.
-			const unsent = error instanceof CapabilityUnavailableError || (error as { status?: number }).status === 502;
+			// What the person's files refuse (a folder to delete without saying so, a file that is not there) is a refusal, not an effect of unknown outcome.
+			const unsent = error instanceof CapabilityUnavailableError || (error as { status?: number }).status === 502 || (error instanceof PimError && !(error instanceof ComputerError));
 			await ops.transition(ownerId, operationId, unsent ? "failed" : "needs_reconciliation", { error: message });
 			await recordResult(app, ownerId, g.action, taskId, message);
 			return text(unsent ? `It failed: ${message}` : `It may or may not have run on the computer (${message}). It was not run again; look at the computer before asking again.`, true);
@@ -236,22 +244,22 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 		for (const path of paths) if (path !== undefined && filesPath(path) === null) return text(`${String(path)} is not one of the person's files. Use an absolute path under ${FILES_ROOT}.`, true);
 		return null;
 	};
-	const readFile = async (c: Computer, path: string, length = MAX_READ, offset = 0): Promise<{ bytes: Buffer; size: number }> => {
-		const r = await c.call<{ data: string; size: number }>("read", { path, offset, length });
-		return { bytes: Buffer.from(r.data, "base64"), size: r.size };
-	};
 	/** Where a path under /workspace is for a command in the shell, which has no /workspace: the files' folder is a real one on the computer. */
 	const whereIs = (c: Computer, path: string) => {
 		const root = c.info?.root;
 		return root ? `${path} is ${posix.join(root, path.slice(FILES_ROOT.length))} on the computer, which is $PIM_WORKSPACE${path.slice(FILES_ROOT.length)}.` : `${path} is under $PIM_WORKSPACE${path.slice(FILES_ROOT.length)}.`;
 	};
-	const conflictOf = (error: unknown): Result | null => {
-		const remote = (error as { remote?: Record<string, unknown> })?.remote;
-		return remote?.code === "conflict" ? text(JSON.stringify(remote.conflict ?? remote), true) : null;
+	/** What to tell the model of a file it cannot read itself, by what is there to open it with. */
+	const openWith = (c: Computer | null, path: string) => (c ? `To open it with a program, use shell: ${whereIs(c, path)}` : "No computer is connected to open it with a program; the person can pair one in Settings → Computer.");
+	const conflictOf = (error: unknown): Result | null => (error instanceof WorkspaceConflict ? text(JSON.stringify(error.conflict), true) : null);
+	/** The person's files for this call: the computer's, with the objects behind it, when one is connected and may be used; the objects alone otherwise. */
+	const files = async (api: any, capability: string) => {
+		const c = await caller(api);
+		return { ...c, space: await spaceWorkspace({ app: c.app, relay: deps.relay }, c.p, capability) };
 	};
-	const writeFile = async (c: Computer, path: string, data: Uint8Array, expectedHash?: string) => {
+	const writeFile = async (c: Computer, path: string, data: Uint8Array) => {
 		await c.call("mkdir", { path: posix.dirname(path), recursive: true });
-		return c.call("write", { path, data: Buffer.from(data).toString("base64"), ...(expectedHash ? { expectedHash } : {}) });
+		return c.call("write", { path, data: Buffer.from(data).toString("base64") });
 	};
 	const EXPECTED_HASH = Type.Optional(Type.String({ description: `The sha256 of the file as you last read it (file_read gives it), or "absent" to only create a new file. If the file changed since, nothing is written and the result is a conflict: read it again and redo the change.` }));
 
@@ -259,28 +267,28 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 		tool("file_read", `Read a text file, from line \`offset\` (1-based) for \`limit\` lines. A picture (PNG, JPEG, WebP, GIF) is shown to you instead, scaled down if it is large. ${WHERE}`, Type.Object({ path: Type.String(), offset: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 5000 })) }), async (a, api) => {
 			const bad = confined(a.path);
 			if (bad) return bad;
-			const used = await use(api, "file_read");
-			const { computer } = used;
-			const stat = await computer.call<{ isDirectory: boolean; sha256: string | null }>("stat", { path: a.path });
+			const used = await files(api, "file_read");
+			const { space } = used;
+			const stat = await space.stat(a.path);
 			if (stat.isDirectory) return text(`${a.path} is a folder: list it with file_list.`, true);
-			const { bytes, size } = await readFile(computer, a.path, MAX_TEXT_READ);
+			const { bytes, size } = await space.read(a.path, 0, MAX_TEXT_READ);
 			// As in v1, a picture is shown to the model; other binary files (a PDF, an archive) are for a program to open, so the model is told where that is.
 			// A phone photo is several MB, more than one answer of the bus carries: it is read in pieces and scaled down to what a model takes. A model that cannot see pictures gets the note alone.
 			if (sniffImage(bytes)) {
-				if (size > MAX_IMAGE_FILE) return text(`${a.path} is a picture of ${size} bytes, more than the ${MAX_IMAGE_FILE} bytes file_read opens. To make it smaller, use shell: ${whereIs(computer, a.path)}`, true);
-				const pieces = [bytes];
+				if (size > MAX_IMAGE_FILE) return text(`${a.path} is a picture of ${size} bytes, more than the ${MAX_IMAGE_FILE} bytes file_read opens. To make it smaller, ${space.computer ? `use shell: ${whereIs(space.computer, a.path)}` : "pair a computer in Settings → Computer."}`, true);
+				const pieces = [Buffer.from(bytes)];
 				for (let have = bytes.length; have < size; ) {
-					const next = await readFile(computer, a.path, MAX_TEXT_READ, have);
+					const next = await space.read(a.path, have, MAX_TEXT_READ);
 					if (next.bytes.length === 0) break;
-					pieces.push(next.bytes);
+					pieces.push(Buffer.from(next.bytes));
 					have += next.bytes.length;
 				}
 				const whole = Buffer.concat(pieces);
 				const fitted = await fitImage(whole);
 				if (fitted) return { output: [fitted, { type: "text", text: `${a.path} (${size} bytes${fitted.data.length === Math.ceil(whole.length / 3) * 4 ? "" : "; scaled down to fit"})` }] };
 			}
-			if (bytes.subarray(0, 8192).includes(0)) return text(`${a.path} is a binary file (${size} bytes), not text. To open it with a program, use shell: ${whereIs(computer, a.path)}`, true);
-			const lines = bytes.toString("utf8").split("\n");
+			if (bytes.subarray(0, 8192).includes(0)) return text(`${a.path} is a binary file (${size} bytes), not text. ${openWith(space.computer, a.path)}`, true);
+			const lines = Buffer.from(bytes).toString("utf8").split("\n");
 			const from = (a.offset ?? 1) - 1;
 			const shown = lines.slice(from, from + (a.limit ?? 2000));
 			const more = from + shown.length < lines.length ? `\n[${lines.length - from - shown.length} more lines: read on with offset ${from + shown.length + 1}]` : "";
@@ -292,32 +300,31 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			const path = a.path ?? FILES_ROOT;
 			const bad = confined(path);
 			if (bad) return bad;
-			const { computer } = await use(api, "file_list");
-			const entries = await computer.call<{ name: string; size: number; isDirectory: boolean }[]>("readdir", { path, limit: a.limit ?? 500 });
+			const { space } = await files(api, "file_list");
+			const entries = await space.readdir(path, a.limit ?? 500);
 			return text(entries.length ? entries.map((e) => `${e.isDirectory ? "dir " : "file"} ${e.name}${e.isDirectory ? "/" : ` (${e.size} bytes)`}`).join("\n") : "(empty)");
 		}),
 		tool("file_find", `Find files and folders by a glob pattern such as **/*.md. ${WHERE}`, Type.Object({ pattern: Type.String(), path: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })) }), async (a, api) => {
 			const bad = confined(a.path);
 			if (bad) return bad;
-			const { computer } = await use(api, "file_find");
-			const found = await computer.call<{ path: string; type: string }[]>("find", { pattern: a.pattern, path: a.path ?? FILES_ROOT, limit: a.limit ?? 200 });
+			const { space } = await files(api, "file_find");
+			const found = await space.find(a.pattern, a.path ?? FILES_ROOT, a.limit ?? 200);
 			return text(found.length ? found.map((f) => f.path + (f.type === "dir" ? "/" : "")).join("\n") : "Nothing matches.");
 		}),
 		tool("file_search", `Search the text of files for a string (or a regular expression with regex). ${WHERE}`, Type.Object({ query: Type.String({ minLength: 1 }), path: Type.Optional(Type.String()), regex: Type.Optional(Type.Boolean()), ignoreCase: Type.Optional(Type.Boolean()), include: Type.Optional(Type.Array(Type.String())), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })) }), async (a, api) => {
 			const bad = confined(a.path);
 			if (bad) return bad;
-			const { computer } = await use(api, "file_search");
-			const found = await computer.call<{ path: string; line: number; text: string }[]>("grep", { query: a.query, path: a.path ?? FILES_ROOT, regex: a.regex === true, ignoreCase: a.ignoreCase === true, ...(a.include ? { include: a.include } : {}), limit: a.limit ?? 100 });
+			const { space } = await files(api, "file_search");
+			const found = await space.grep(a.query, { path: a.path ?? FILES_ROOT, regex: a.regex === true, ignoreCase: a.ignoreCase === true, ...(a.include ? { include: a.include } : {}), limit: a.limit ?? 100 });
 			return text(found.length ? clip(found.map((m) => `${m.path}:${m.line}: ${m.text}`).join("\n")) : "Nothing matches.");
 		}),
 		tool("file_write", `Write a text file, creating its folders and replacing what was there. ${WHERE}`, Type.Object({ path: Type.String(), content: Type.String({ maxLength: MAX_WRITE }), expectedHash: EXPECTED_HASH }), async (a, api) => {
 			const bad = confined(a.path);
 			if (bad) return bad;
 			if (a.path === FILES_ROOT) return text(`${FILES_ROOT} is a folder.`, true);
-			const used = await use(api, "file_write");
-			const { computer } = used;
+			const used = await files(api, "file_write");
 			try {
-				await writeFile(computer, a.path, Buffer.from(a.content, "utf8"), a.expectedHash);
+				await used.space.write(a.path, Buffer.from(a.content, "utf8"), a.expectedHash || undefined);
 			} catch (error) {
 				const conflict = conflictOf(error);
 				if (conflict) return conflict;
@@ -329,9 +336,10 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 		tool("file_edit", `Edit a text file: each of \`edits\` replaces text that occurs exactly once. ${WHERE}`, Type.Object({ path: Type.String(), edits: Type.Array(Type.Object({ oldText: Type.String({ minLength: 1 }), newText: Type.String() }), { minItems: 1 }), expectedHash: EXPECTED_HASH }), async (a, api) => {
 			const bad = confined(a.path);
 			if (bad) return bad;
-			const used = await use(api, "file_edit");
-			const { computer } = used;
-			const { bytes, size } = await readFile(computer, a.path);
+			const used = await files(api, "file_edit");
+			const { space } = used;
+			const { bytes: read, size } = await space.read(a.path, 0, MAX_READ);
+			const bytes = Buffer.from(read);
 			if (size > bytes.length) return text(`${a.path} is too large to edit (${size} bytes).`, true);
 			let body = bytes.toString("utf8");
 			for (const [i, e] of (a.edits as { oldText: string; newText: string }[]).entries()) {
@@ -342,7 +350,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			}
 			try {
 				// Held to the bytes that were read, so a change by the person in between is a conflict, not a lost edit.
-				await writeFile(computer, a.path, Buffer.from(body, "utf8"), a.expectedHash || sha256(bytes));
+				await space.write(a.path, Buffer.from(body, "utf8"), a.expectedHash || sha256(bytes));
 			} catch (error) {
 				const conflict = conflictOf(error);
 				if (conflict) return conflict;
@@ -355,12 +363,19 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			const bad = confined(a.path);
 			if (bad) return bad;
 			if (a.path === FILES_ROOT) return text(`${FILES_ROOT} itself can't be deleted.`, true);
+			// With a computer or without, the files go from where they are kept, once a person has said they may.
+			const remove = async () => {
+				await (await files(api, "file_delete")).space.delete(a.path, a.recursive === true);
+				await forget(api, a.path);
+				return { text: `Deleted ${a.path}.` };
+			};
 			return gated(api, {
 				action: "computer:file_delete",
 				tool: "file_delete",
 				resource: { path: a.path },
 				args: { path: a.path, recursive: a.recursive === true, summary: `Delete ${a.path}${a.recursive === true ? " and everything in it" : ""}` },
-				run: async (c) => (await c.call("rm", { path: a.path, recursive: a.recursive === true }), await forget(api, a.path), { text: `Deleted ${a.path}.` }),
+				run: remove,
+				runWithout: remove,
 			});
 		}),
 		tool(

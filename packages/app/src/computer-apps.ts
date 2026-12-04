@@ -2,16 +2,19 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { posix } from "node:path";
 import type { Principal } from "@pim/contracts/identity";
 import type { Db } from "./db.ts";
-import type { Relay } from "./relay.ts";
+import type { Computer, Relay } from "./relay.ts";
 import type { Authorizer } from "./authz.ts";
 import {
 	BadRequestError,
+	CapabilityUnavailableError,
 	ConflictError,
+	ForbiddenError,
 	NotFoundError,
 	PimError,
 	RefusedError,
 } from "./errors.ts";
-import { sniffImage } from "./objects.ts";
+import { type Objects, sniffImage } from "./objects.ts";
+import { ObjectWorkspace, type SpaceWorkspace, WorkspaceConflict, workspaceOf } from "./workspace.ts";
 
 /** What one `pim.chat.compose` call may carry: a text, and a few attachments each as large as a file the computer moves, in all at most a mebibyte. */
 export const CHAT_LIMITS = { text: 100_000, attachments: 4, attachmentBytes: 512 * 1024, totalBytes: 1024 * 1024 };
@@ -62,17 +65,33 @@ export function relativePath(value: unknown, empty = false): string {
 		);
 	return value;
 }
+/**
+ * Static apps and the documents they edit, in the person's files under /workspace: on their paired computer when one is connected, and in the objects behind /workspace
+ * (`./workspace.ts`) when none is, so a person with no computer opens and edits them all the same. Listing and getting what was opened is only the application's own record.
+ */
 export class ComputerApps {
 	constructor(
 		private db: Db,
 		private relay: Relay,
 		private authz: Authorizer,
+		private objects: Objects,
 	) {}
+	/** The person's files for `p`: the computer's when one is connected and `p` may use it, with the objects behind it; the objects alone otherwise. */
+	private async space(p: Principal, capability: string): Promise<SpaceWorkspace> {
+		let computer: Computer | null = null;
+		try {
+			await this.authz.enforce(p, "computer:use");
+			computer = await this.relay.acquire(p.ownerId, capability);
+		} catch (error) {
+			if (!(error instanceof CapabilityUnavailableError || error instanceof ForbiddenError)) throw error;
+		}
+		return workspaceOf(new ObjectWorkspace({ db: this.db, objects: this.objects, authz: this.authz }, p), computer);
+	}
 	private view(row: Omit<ComputerApp, "link">): ComputerApp {
 		return { ...row, link: `/computer-apps/${row.id}` };
 	}
 	async list(p: Principal): Promise<ComputerApp[]> {
-		await this.authz.enforce(p, "computer:use");
+		await this.authz.enforce(p, "api:read");
 		return this.db.owner(p.ownerId, async (tx) =>
 			(
 				await tx.query(
@@ -82,7 +101,7 @@ export class ComputerApps {
 		);
 	}
 	async get(p: Principal, id: string): Promise<ComputerApp> {
-		await this.authz.enforce(p, "computer:use");
+		await this.authz.enforce(p, "api:read");
 		const row = await this.db.owner(
 			p.ownerId,
 			async (tx) =>
@@ -98,20 +117,14 @@ export class ComputerApps {
 	}
 	async inspect(p: Principal, root: string) {
 		root = computerPath(root);
+		const space = await this.space(p, "static app files");
+		return this.inspectIn(space, root);
+	}
+	private async inspectIn(space: SpaceWorkspace, root: string) {
 		let manifest: Record<string, unknown> = {};
-		const entries = await this.relay.call<{ entries: { name: string }[] }>(
-			p,
-			"files",
-			"static_list",
-			{ root, path: "" },
-		);
+		const entries = await space.staticList(root, "");
 		if (entries.entries.some((e) => e.name === "pim-app.json")) {
-			const file = await this.relay.call<{ data: string }>(
-				p,
-				"files",
-				"static_read",
-				{ root, path: "pim-app.json" },
-			);
+			const file = await space.staticRead(root, "pim-app.json");
 			try {
 				manifest = JSON.parse(
 					Buffer.from(file.data, "base64").toString("utf8"),
@@ -133,7 +146,7 @@ export class ComputerApps {
 			throw new BadRequestError(
 				"Manifest entry cannot include a query or hash",
 			);
-		await this.relay.call(p, "files", "static_read", { root, path: entry });
+		await space.staticRead(root, entry);
 		return {
 			root,
 			manifestId: manifest.id as string | undefined,
@@ -148,6 +161,7 @@ export class ComputerApps {
 		p: Principal,
 		args: { root: string; documentRoot?: string; document?: string },
 	) {
+		await this.authz.enforce(p, "api:write");
 		const info = await this.inspect(p, args.root);
 		const documentRoot = args.documentRoot
 			? computerPath(args.documentRoot)
@@ -210,13 +224,7 @@ export class ComputerApps {
 		return relativePath(full.slice(app.documentRoot.length + 1));
 	}
 	async identity(p: Principal, app: ComputerApp): Promise<string> {
-		const result = await this.relay.call<{ identity: string }>(
-			p,
-			"files",
-			"static_identity",
-			{ root: app.root },
-		);
-		return result.identity;
+		return (await (await this.space(p, "files")).staticIdentity(app.root)).identity;
 	}
 	private recent = new Map<string, number[]>();
 	/** Counts one use of `what` by this app, refusing it past its rate. */
@@ -290,10 +298,9 @@ export class ComputerApps {
 		if (!["list", "read", "write"].includes(op))
 			throw new BadRequestError("Unsupported file operation");
 		const path = this.documentPath(app, args.path);
+		const space = await this.space(p, "files");
 		if (op === "list") {
-			const result = await this.relay.call<{
-				entries: { path: string; name: string; type: string }[];
-			}>(p, "files", "static_list", { root: app.documentRoot, path });
+			const result = await space.staticList(app.documentRoot!, path);
 			return {
 				entries: result.entries.map((e) => ({
 					...e,
@@ -302,12 +309,7 @@ export class ComputerApps {
 			};
 		}
 		if (op === "read") {
-			const result = await this.relay.call<{ data: string; revision: string }>(
-				p,
-				"files",
-				"static_read",
-				{ root: app.documentRoot, path },
-			);
+			const result = await space.staticRead(app.documentRoot!, path);
 			return {
 				text: Buffer.from(result.data, "base64").toString("utf8"),
 				revision: result.revision,
@@ -319,14 +321,9 @@ export class ComputerApps {
 		)
 			throw new BadRequestError("Writes require text and expectedRevision");
 		try {
-			return await this.relay.call(p, "files", "static_write", {
-				root: app.documentRoot,
-				path,
-				text: args.text,
-				expectedRevision: args.expectedRevision,
-			});
+			return await space.staticWrite(app.documentRoot!, path, args.text, args.expectedRevision);
 		} catch (error) {
-			if ((error as { remote?: { code: string } }).remote?.code === "conflict")
+			if (error instanceof WorkspaceConflict)
 				throw new ConflictError(
 					"The document changed; keep your draft and reload before saving",
 				);
@@ -368,21 +365,17 @@ export class ComputerApps {
 				).rows[0],
 		);
 		if (!app) throw new NotFoundError();
-		const computer = await this.relay.acquire(owner, "files");
-		const current = await computer.call<{
-			identity: string;
-			files: Record<string, string>;
-		}>("static_identity", { root: app.root });
+		const computer = await this.relay.acquire(owner, "files").catch((error) => (error instanceof CapabilityUnavailableError ? null : Promise.reject(error)));
+		// The owner has been checked above, and the token is the app's own: the files are read as the owner's.
+		const space = workspaceOf(new ObjectWorkspace({ db: this.db, objects: this.objects, authz: this.authz }, { kind: "user", ownerId: account.ownerId, role: account.role, sessionId: "static-assets" }), computer);
+		const current = await space.staticIdentity(app.root);
 		if (current.identity !== identity)
 			throw new RefusedError(
 				"App code changed; reload the app",
 				"code_changed",
 			);
 		const assetPath = relativePath(path);
-		const result = await computer.call<{ data: string; revision: string }>(
-			"static_read",
-			{ root: app.root, path: assetPath },
-		);
+		const result = await space.staticRead(app.root, assetPath);
 		if (
 			!Object.hasOwn(current.files, assetPath) ||
 			current.files[assetPath] !== result.revision

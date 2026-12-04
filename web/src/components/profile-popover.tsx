@@ -7,10 +7,8 @@ import { useI18n } from "~/components/i18n";
 import {
   ArrowUpRight,
   Compass,
-  Contact,
   LogOut,
   Pencil,
-  Settings,
   Users,
 } from "~/components/icons";
 import { Button } from "~/components/ui/button";
@@ -129,7 +127,7 @@ function DialogItem({
   count = 0,
   onSelect,
 }: {
-  dialog: "agents" | "settings" | "discover" | "sharing";
+  dialog: "discover" | "sharing";
   icon: ReactNode;
   label: string;
   count?: number;
@@ -155,8 +153,8 @@ function DialogItem({
 
 /**
  * Your account, from the sidebar's footer: your initial, which opens a menu
- * above it with Agents and Settings (and Discover and Sharing, among others on
- * this Pim), editing your profile in place, and signing out. A dot on the
+ * above it with Discover and Sharing (among others on this Pim), editing your
+ * profile in place, and signing out. A dot on the
  * initial marks requests waiting in Sharing. Escape or a click outside closes it.
  */
 export function ProfileMenu({
@@ -228,12 +226,6 @@ export function ProfileMenu({
             <ProfileForm account={account} profile={profile} onSaved={close} />
           ) : (
             <nav aria-label={t("profile")} className="space-y-px">
-              <DialogItem
-                dialog="agents"
-                icon={<Contact className="size-4 text-muted-foreground" />}
-                label={t("agents")}
-                onSelect={close}
-              />
               {withOthers && (
                 <DialogItem
                   dialog="discover"
@@ -251,12 +243,6 @@ export function ProfileMenu({
                   onSelect={close}
                 />
               )}
-              <DialogItem
-                dialog="settings"
-                icon={<Settings className="size-4 text-muted-foreground" />}
-                label={t("settings")}
-                onSelect={close}
-              />
               {profile && (
                 <button
                   type="button"

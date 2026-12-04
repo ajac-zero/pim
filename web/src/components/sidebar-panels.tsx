@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { AgentIcon } from "~/components/agent-icon";
 import { ApprovalBlock } from "~/components/chat/items";
 import { useI18n } from "~/components/i18n";
@@ -8,6 +9,11 @@ import {
   ChevronDown,
   ShieldCheck,
 } from "~/components/icons";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "~/components/ui/tooltip";
 import type { PimNotification } from "~/lib/pim-api";
 import { approvalsQuery } from "~/lib/queries";
 import { type SidebarSection, setSectionOpen } from "~/lib/sidebar-sections";
@@ -15,6 +21,40 @@ import { cn } from "~/lib/utils";
 
 export const SIDEBAR_TOOLTIP_CLASS =
   "rounded-md border border-sidebar-border bg-sidebar px-2.5 py-1.5 font-normal text-xs text-sidebar-foreground shadow-md";
+
+/** An icon button of the sidebar, with the muted fill while it's on. */
+export function iconButtonClass(size: string, on = false) {
+  return cn(
+    "relative flex shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground",
+    on && "bg-sidebar-accent text-foreground",
+    size,
+  );
+}
+
+/** A control's label, as a tooltip. */
+export function Tip({
+  label,
+  side,
+  children,
+}: {
+  label: ReactNode;
+  side: "top" | "bottom";
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent
+        side={side}
+        sideOffset={6}
+        showArrow={false}
+        className={cn(SIDEBAR_TOOLTIP_CLASS, "flex items-center gap-2")}
+      >
+        {label}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
 /**
  * The title of a sidebar list, which hides and shows the list it controls.

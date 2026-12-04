@@ -1,15 +1,32 @@
 import { type DragEvent, useSyncExternalStore } from "react";
 import { useDropTarget } from "~/lib/drag-drop";
 
-/** The sidebar's lists the person can collapse. */
-export type SidebarSection = "folders" | "chats";
+/** The sidebar's sections the person can collapse and reorder. */
+export type SidebarSection = "folders" | "chats" | "connectors" | "terminal";
+
+/** The sections that are in the sidebar only when the person docks them from its footer. */
+export type DockableSection = "connectors" | "terminal";
+
+const SECTIONS: readonly SidebarSection[] = [
+  "folders",
+  "chats",
+  "connectors",
+  "terminal",
+];
+const isSection = (value: unknown): value is SidebarSection =>
+  SECTIONS.includes(value as SidebarSection);
+export const isDockable = (value: unknown): value is DockableSection =>
+  value === "connectors" || value === "terminal";
 
 const STORAGE_KEY = "pim-sidebar-sections-collapsed";
 const ORDER_KEY = "pim-sidebar-sections-order";
-type SectionOrder = readonly [SidebarSection, SidebarSection];
+type SectionOrder = readonly SidebarSection[];
+/** Folders and Chats are always docked; Connectors and Terminal join them when the person docks them. */
 const DEFAULT_ORDER: SectionOrder = ["folders", "chats"];
 /** What a dragged section header carries; it is not a chat's drag type, so a chat never drops as a section. */
 export const SECTION_DRAG_TYPE = "application/x-pim-sidebar-section";
+/** What a dragged footer icon carries: the section it docks into the sidebar. */
+export const DOCK_DRAG_TYPE = "application/x-pim-sidebar-dock";
 const EMPTY: ReadonlySet<SidebarSection> = new Set();
 
 let raw: string | null = null;
@@ -30,7 +47,7 @@ function read(): ReadonlySet<SidebarSection> {
     try {
       const names: unknown = JSON.parse(stored ?? "[]");
       collapsed = Array.isArray(names)
-        ? new Set(names.filter((n) => n === "folders" || n === "chats"))
+        ? new Set(names.filter(isSection))
         : EMPTY;
     } catch {
       collapsed = EMPTY;
@@ -70,7 +87,7 @@ export function useCollapsedSections() {
 let rawOrder: string | null = null;
 let order = DEFAULT_ORDER;
 
-/** The sections from top to bottom, kept in this browser; anything but both sections once each is the default. */
+/** The docked sections from top to bottom, kept in this browser; anything but each section at most once with Folders and Chats among them is the default. */
 function readOrder(): SectionOrder {
   let stored: string | null = null;
   try {
@@ -86,10 +103,11 @@ function readOrder(): SectionOrder {
       const names: unknown = JSON.parse(stored ?? "null");
       if (
         Array.isArray(names) &&
-        names.length === 2 &&
+        names.every(isSection) &&
+        new Set(names).size === names.length &&
         DEFAULT_ORDER.every((section) => names.includes(section))
       ) {
-        order = names as unknown as SectionOrder;
+        order = names;
       }
     } catch {
       // The default order stands.
@@ -98,17 +116,51 @@ function readOrder(): SectionOrder {
   return order;
 }
 
-/** Puts the other section where this one is, and every open tab of this browser follows. */
-function swapSections() {
-  const [first, second] = readOrder();
-  order = [second, first];
-  rawOrder = JSON.stringify(order);
+/** Keeps the sections in this order, and every open tab of this browser follows. */
+function writeOrder(next: SectionOrder) {
+  order = next;
+  rawOrder = JSON.stringify(next);
   try {
     localStorage.setItem(ORDER_KEY, rawOrder);
   } catch {
     // Without storage the choice lasts until the page reloads.
   }
   for (const listener of listeners) listener();
+}
+
+/** Puts a docked section where another is: the others make room, as in a list whose item is dragged. */
+function moveSection(section: SidebarSection, onto: SidebarSection) {
+  const current = readOrder();
+  if (!current.includes(section) || !current.includes(onto)) return;
+  const without = current.filter((other) => other !== section);
+  without.splice(current.indexOf(onto), 0, section);
+  writeOrder(without);
+}
+
+/**
+ * Docks Connectors or Terminal in the sidebar, above `before` when given and at
+ * the bottom otherwise. One that is docked already moves there instead of
+ * appearing twice, and a docked section is shown open.
+ */
+export function dockSection(section: DockableSection, before?: SidebarSection) {
+  const current = readOrder();
+  if (current.includes(section)) {
+    if (before && before !== section) moveSection(section, before);
+    return;
+  }
+  const next = [...current];
+  const at = before ? next.indexOf(before) : -1;
+  next.splice(at < 0 ? next.length : at, 0, section);
+  writeOrder(next);
+  if (read().has(section)) setSectionOpen(section, true);
+}
+
+/** Takes Connectors or Terminal out of the sidebar; its footer icon is how it comes back. */
+export function undockSection(section: DockableSection) {
+  const current = readOrder();
+  if (current.includes(section)) {
+    writeOrder(current.filter((other) => other !== section));
+  }
 }
 
 export function useSectionOrder() {
@@ -134,12 +186,47 @@ export function sectionDragHandle(section: SidebarSection) {
   };
 }
 
-/** Makes a section a place to drop the other section's header, which swaps them. */
+/** Props that make a footer icon a handle to drag its section into the sidebar by. */
+export function dockDragHandle(section: DockableSection) {
+  return {
+    draggable: true,
+    onDragStart: (event: DragEvent) => {
+      dragged = section;
+      // The icon is a link, which would otherwise carry its address to wherever it is dropped.
+      event.dataTransfer.clearData();
+      event.dataTransfer.setData(DOCK_DRAG_TYPE, section);
+      event.dataTransfer.effectAllowed = "move";
+    },
+    onDragEnd: () => {
+      dragged = null;
+    },
+  };
+}
+
+/**
+ * Makes a section a place to drop another section's header, which moves it
+ * here, or a footer icon, which docks its section here.
+ */
 export function useSectionDrop(section: SidebarSection) {
   return useDropTarget(
-    (type) => type === SECTION_DRAG_TYPE && dragged !== section,
+    (type) =>
+      type === DOCK_DRAG_TYPE ||
+      (type === SECTION_DRAG_TYPE && dragged !== section),
+    (type, from) => {
+      if (type === DOCK_DRAG_TYPE) {
+        if (isDockable(from)) dockSection(from, section);
+      } else if (isSection(from) && from !== section)
+        moveSection(from, section);
+    },
+  );
+}
+
+/** Makes the footer a place to drop a docked Connectors or Terminal header, which undocks it. */
+export function useDockDrop() {
+  return useDropTarget(
+    (type) => type === SECTION_DRAG_TYPE && isDockable(dragged),
     (_, from) => {
-      if (from !== section) swapSections();
+      if (isDockable(from)) undockSection(from);
     },
   );
 }

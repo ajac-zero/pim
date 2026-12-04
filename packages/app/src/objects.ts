@@ -3,8 +3,8 @@ import type { ObjectMetadata, ObjectRange, ObjectStore } from "@pim/contracts/pl
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { GetObjectCommand, HeadBucketCommand, HeadObjectCommand, PutObjectCommand, DeleteObjectCommand, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
 import { Authorizer } from "./authz.ts";
-import type { Db } from "./db.ts";
-import { BadRequestError, GoneError, NotFoundError } from "./errors.ts";
+import type { Db, Tx } from "./db.ts";
+import { BadRequestError, GoneError, NotFoundError, PimError } from "./errors.ts";
 import type { Principal } from "@pim/contracts/identity";
 
 export class MemoryObjectStore implements ObjectStore {
@@ -85,6 +85,13 @@ export function sniffImage(b: Uint8Array): "image/png" | "image/jpeg" | "image/g
 	return null;
 }
 
+/** A conditional write (`put` with `expect`) that found something else there: what the object is now, or null where there is none. */
+export class ObjectConflict extends PimError {
+	constructor(readonly expected: string, readonly current: { sha256: string; size: number; at: Date } | null) {
+		super(412, "precondition_failed", "The file changed since it was read");
+	}
+}
+
 export type Served = { status: 200 | 206 | 416; headers: Record<string, string>; body: Uint8Array };
 
 /** Parses one `Range: bytes=a-b | a- | -n` against a size; null means unsatisfiable. Multiple ranges are not supported and answer with the whole object. */
@@ -111,7 +118,11 @@ export function parseRange(header: string, size: number): { start: number; end: 
 export class Objects {
 	constructor(private readonly db: Db, private readonly store: ObjectStore, private readonly opts: { hideSuspended?: boolean } = {}, private readonly authz = new Authorizer(db)) {}
 
-	async put(p: Principal, input: { bytes: Uint8Array; contentType: string; purpose: "image" | "media" | "artifact_file" | "file"; acl?: "private" | "public"; key?: string }): Promise<{ key: string; contentType: string }> {
+	/**
+	 * Stores an object. With `expect`, only over the object that has that hash (`"absent"`: only where there is none), checked under a lock on the key in the same transaction as the write,
+	 * so two writers holding the same hash cannot both win; the loser gets an `ObjectConflict` saying what is there.
+	 */
+	async put(p: Principal, input: { bytes: Uint8Array; contentType: string; purpose: "image" | "media" | "artifact_file" | "file"; acl?: "private" | "public"; key?: string; expect?: string }): Promise<{ key: string; contentType: string }> {
 		await this.authz.enforce(p, "api:write");
 		let contentType = input.contentType;
 		if (input.purpose === "image") {
@@ -121,13 +132,24 @@ export class Objects {
 		}
 		const key = input.key ?? `${p.ownerId}/${randomBytes(12).toString("hex")}`;
 		if (!key.startsWith(`${p.ownerId}/`)) throw new BadRequestError("An object lives under its owner");
-		await this.store.put(key, input.bytes, { contentType });
-		await this.db.owner(p.ownerId, (tx) =>
+		const record = (tx: Tx) =>
 			tx.query(
 				"INSERT INTO pim_app.objects (key, owner_id, purpose, content_type, size, sha256, acl) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (key) DO UPDATE SET content_type = $4, size = $5, sha256 = $6, acl = $7, deleted_at = NULL",
 				[key, p.ownerId, input.purpose, contentType, input.bytes.length, createHash("sha256").update(input.bytes).digest("hex"), input.acl ?? "private"],
-			),
-		);
+			);
+		if (input.expect === undefined) {
+			await this.store.put(key, input.bytes, { contentType });
+			await this.db.owner(p.ownerId, record);
+		} else {
+			const expect = input.expect;
+			await this.db.owner(p.ownerId, async (tx) => {
+				await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
+				const current = (await tx.query("SELECT size, sha256, created_at FROM pim_app.objects WHERE key = $1 AND deleted_at IS NULL", [key])).rows[0] as { size: string; sha256: string; created_at: Date } | undefined;
+				if (expect === "absent" ? current : current?.sha256 !== expect) throw new ObjectConflict(expect, current ? { sha256: current.sha256, size: Number(current.size), at: current.created_at } : null);
+				await this.store.put(key, input.bytes, { contentType });
+				await record(tx);
+			});
+		}
 		return { key, contentType };
 	}
 
@@ -149,13 +171,14 @@ export class Objects {
 	 * Serves an object. A public object is served to anyone while its owner's account is not deleted; a private one only to its owner (live).
 	 * `Range` gives 206 with Content-Range, so video and audio seek; a range past the end gives 416.
 	 */
-	async serve(p: Principal | null, key: string, rangeHeader?: string): Promise<Served> {
+	async serve(p: Principal | null, key: string, rangeHeader?: string, options: { trusted?: boolean } = {}): Promise<Served> {
 		const ownerId = key.split("/")[0] ?? "";
 		const meta = await this.db.lookup(key, async (tx) => (await tx.query("SELECT owner_id, content_type, size, acl, sha256 FROM pim_app.objects WHERE key = $1 AND deleted_at IS NULL", [key])).rows[0]);
 		if (!meta) throw new NotFoundError();
 		const mine = p && p.ownerId === meta.owner_id;
 		if (meta.acl !== "public" && !mine) throw new NotFoundError();
-		if (mine) await this.authz.enforce(p!, "api:read");
+		// `trusted`: the caller is the host reading its own owner's file for the agent's prompt, which is no act of the principal and leaves no audit row.
+		if (mine && !options.trusted) await this.authz.enforce(p!, "api:read");
 		else {
 			// Serving rules for someone else's public object: a deleted author's is gone (410); a suspended author's stays served unless the instance hides it (audit U3).
 			const author = await this.authz.account(ownerId);

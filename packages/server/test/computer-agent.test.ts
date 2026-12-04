@@ -102,8 +102,14 @@ real("an agent on a paired computer", () => {
 	it("says at once that there is no computer, and pairs one through the same HTTP shapes as v1", async () => {
 		const end = await ask("look at my files", toolUse(fauxToolCall("file_list", { path: "/workspace" }), fauxToolCall("browser_open", { url: "https://example.com" })));
 		await end();
-		expect((await results("file_list"))[0]).toMatch(/Unavailable: file_list.*none is connected/);
+		// The files are Pim's own with no computer, with nothing in them yet but the built-in skills; what needs a computer says so.
+		expect((await results("file_list"))[0]).toBe("dir  skills/");
 		expect((await results("browser_open"))[0]).toMatch(/Unavailable: browser/);
+		// Something saved while there is no computer (the files screen and a drawn image write the same objects), for the test of what a computer connected later still sees of it.
+		const saved = await fetch(`${base(gate)}/api/files/content?path=${encodeURIComponent("/workspace/offline/note.txt")}`, { method: "PUT", headers: { "x-pim-ingress-secret": d.ingressSecret, cookie: web.cookie, origin: base(gate) }, body: "saved while offline\nsecond line\n" });
+		expect(saved.status).toBe(200);
+		await (await ask("look again", toolUse(fauxToolCall("file_list", { path: "/workspace/offline" }))))();
+		expect((await results("file_list"))[1]).toBe("file note.txt (32 bytes)");
 		expect((await web.call("GET", "/api/computer")).json).toMatchObject({ state: "none", managed: false, pairedAt: null, computer: null });
 
 		const paired = await web.call("POST", "/api/computer", {});
@@ -272,6 +278,26 @@ real("an agent on a paired computer", () => {
 		const last = (await told()).at(-1)!;
 		expect(last).toContain("/workspace/plan.txt (deleted)");
 	}, 180_000);
+
+	it("still reads, lists, finds, searches and edits what only Pim's objects hold, such as a file saved while the computer was offline, and puts new files on the computer", async () => {
+		const path = "/workspace/offline/note.txt";
+		expect(existsSync(join(root, "offline"))).toBe(false);
+		await (await ask("what was saved?", toolUse(fauxToolCall("file_read", { path })), toolUse(fauxToolCall("file_list", { path: "/workspace/offline" })), toolUse(fauxToolCall("file_find", { pattern: "offline/**" })), toolUse(fauxToolCall("file_search", { query: "second", path: "/workspace/offline" }))))();
+		expect((await results("file_read")).at(-1)).toContain("saved while offline");
+		expect((await results("file_list")).at(-1)).toBe("file note.txt (32 bytes)");
+		expect((await results("file_find")).at(-1)).toBe("/workspace/offline/note.txt");
+		expect((await results("file_search")).at(-1)).toBe("/workspace/offline/note.txt:2: second line");
+		// An edit of it keeps to the objects it is in, with the hash it was read at; the computer has no copy, and a file that is new goes to the computer.
+		await (await ask("edit it", toolUse(fauxToolCall("file_edit", { path, edits: [{ oldText: "second", newText: "2nd" }] })), toolUse(fauxToolCall("file_write", { path: "/workspace/offline/fresh.txt", content: "on the computer" }))))();
+		expect((await results("file_edit")).at(-1)).toBe(`Edited ${path}.`);
+		expect(existsSync(join(root, "offline", "note.txt"))).toBe(false);
+		expect(readFileSync(join(root, "offline", "fresh.txt"), "utf8")).toBe("on the computer");
+		expect((await web.call("GET", `/api/files/content?path=${encodeURIComponent(path)}`)).json).toBe("saved while offline\n2nd line\n");
+		// Both are in the listing, and a delete takes a file from wherever it is.
+		await (await ask("what is there?", toolUse(fauxToolCall("file_list", { path: "/workspace/offline" })), toolUse(fauxToolCall("file_delete", { path }))))();
+		expect((await results("file_list")).at(-1)).toBe("file fresh.txt (15 bytes)\nfile note.txt (29 bytes)");
+		expect((await web.call("GET", `/api/files/content?path=${encodeURIComponent(path)}`)).status).toBe(404);
+	}, 120_000);
 
 	it("answers at once when the computer's answer is bigger than the bus carries, and tells the model where /workspace is in the shell", async () => {
 		// A 1.5 MB attachment, as a PDF: a read of it asked for 1 MiB, which as base64 is more than NATS's default 1 MB limit, and the Gate waited out its timeout.

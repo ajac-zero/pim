@@ -29,12 +29,16 @@ import { DEFAULT_THINKING_LEVEL, isThinkingLevel } from "@pim/shared/thinking";
 import { CUT_OFF_REMINDER, DIRECT_REPLY, NOT_ANSWERED, noReply, outOfOutputTokens, REPLY_REMINDER, replyOwed } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
 import { deploymentLimits, QUOTA_MESSAGE } from "@pim/app/quota";
-import { acquireRemote, type RelayBus } from "@pim/app/relay";
+import { NotFoundError } from "@pim/app/errors";
+import { type RelayBus } from "@pim/app/relay";
+import { OwnerId, type Principal } from "@pim/contracts/identity";
 import { openString, type KeyringCrypto } from "@pim/app/crypto";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { PartitionContext, RunnerOptions } from "@pim/runtime/runner";
 import { chatToolLimits, pimExtensions, timeZoneOf, type ToolDeps } from "./agent-tools.ts";
 import { BUILTIN_SKILLS } from "./builtin-skills.ts";
+import { connectedTo, skillsIndex, spaceWorkspace } from "./space-workspace.ts";
+import { createSpaceExecutionEnv } from "./space-env.ts";
 import { CodexImagesClient } from "./codex-images.ts";
 import { imageEndpoints } from "./image-tools.ts";
 import { hostopsExtension } from "./hostops/tools.ts";
@@ -43,7 +47,7 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { chatgptCredentialStore, chatgptProvider, type ChatGPTRunnerOptions, type CredentialDb } from "./chatgpt-auth.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
 import { withStablePrefix } from "./stable-prefix.ts";
-import { agentsSection, ASSISTANT_INSTRUCTIONS, skillsSection, type SkillIndexEntry, delegatesSection, identity, MAX_TASK_DEPTH, NO_CODING_SANDBOX_LINE, repliesSection, startedBySection, temporaryAgentRole, type Roster } from "./agent-prompts.ts";
+import { agentsSection, assistantInstructions, skillsSection, type SkillIndexEntry, delegatesSection, identity, MAX_TASK_DEPTH, NO_CODING_SANDBOX_LINE, repliesSection, startedBySection, temporaryAgentRole, type Roster } from "./agent-prompts.ts";
 import { withoutSendToUser } from "./legacy-replies.ts";
 import { compactionModelHook } from "./compaction-model.ts";
 import { createFingerprinter } from "./request-fingerprint.ts";
@@ -378,6 +382,8 @@ const CODEMODE_MEMORY_BYTES = 128 * 1024 * 1024;
 export function createAgentHost(options: AgentHostOptions) {
 	const { db, env } = options;
 	const now = options.now ?? Date.now;
+	/** The agent a chat runs as, as the Authorizer knows it, for what the host itself does with the person's files: the prompt's skills, the changes told with a message, the environment of the harness. */
+	const agentPrincipal = (ownerId: string, agentId?: string): Principal => ({ kind: "agent", ownerId: OwnerId.parse(ownerId), agentId: agentId ?? "pim" });
 	/** Where `codemode` scripts run, one QuickJS VM in a worker thread for each, started when a Runner first opens a partition. `models: false` keeps scripts to Pim's tools: the model catalog stays behind the ledger, limits and failover of `harnessOptions`. */
 	let sandbox: CodemodeSandbox | undefined;
 	const codemodeSandbox = () => (sandbox ??= new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES }));
@@ -671,14 +677,23 @@ export function createAgentHost(options: AgentHostOptions) {
 		const registry = createRegistry();
 		const deps: ToolDeps = { ownerId, partitionId: partition.partitionId, runtime: db, app: options.app, forge: options.forge, relay: options.relay, fetch: options.fetch ?? fetch, now, toolTimeoutMs: options.stallMs?.tool, crypto: options.crypto, allowPrivateConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", images: imageSources(ownerId), imagesOf: imageSources, chatOf: (conversationId) => publicChatId(ownerId, conversationId) };
 		const ctx = (conversationId: number | string) => publicChatId(ownerId, conversationId).then((chat) => readContext(ownerId, chat));
-		/** The skills in the owner's computer's `/workspace/skills`, which it indexes and keeps (`skills_list`), or null with no computer connected, or one too old to have them: the built-in ones are then the only skills told of. */
-		const computerSkills = async (ownerId: string): Promise<SkillIndexEntry[] | null> => {
-			try {
-				const computer = await acquireRemote(options.relay ? await options.relay().catch(() => null) : null, ownerId, "skills");
-				return (await computer.call<{ skills: SkillIndexEntry[] }>("skills_list", {}, 5_000)).skills;
-			} catch {
-				return null;
+		/** Whether a computer is connected, asked once for the sections of one request. */
+		const computers = new Map<string, Promise<boolean>>();
+		const computerOn = (): Promise<boolean> => {
+			let held = computers.get(ownerId);
+			if (!held) {
+				held = options.app ? connectedTo(options.relay, ownerId, "prompt").then((c) => c !== null, () => false) : Promise.resolve(false);
+				computers.set(ownerId, held);
+				void held.then(() => undefined, () => undefined).then(() => computers.delete(ownerId));
 			}
+			return held;
+		};
+		/** The skills in `/workspace/skills`: on the computer when one is connected and in the objects behind /workspace, else the objects and the built-in ones. */
+		const skillIndex = async (agentId: string | undefined): Promise<SkillIndexEntry[]> => {
+			const app = options.app;
+			const builtin = BUILTIN_SKILLS.map(({ name, description }) => ({ name, description, path: `/workspace/skills/${name}/SKILL.md` }));
+			if (!app) return builtin;
+			return skillsIndex({ app, relay: options.relay }, agentPrincipal(ownerId, agentId)).catch(() => builtin);
 		};
 		/** The brief of a visit to someone's space, null in every other chat. */
 		const visitOf = async (conversationId: number | string): Promise<VisitBrief | null> => {
@@ -699,7 +714,7 @@ export function createAgentHost(options: AgentHostOptions) {
 				const me = roster?.agents.find((a) => a.id === c.agent?.id);
 				const who = c.agent ? `You are ${c.agent.name}, an agent of ${c.username ?? "this person"} in Pim.` : `You are Pim, ${c.username ? `${c.username}'s` : "a person's"} assistant.`;
 				const own = c.agent?.instructions ? `Your instructions, which come before your general habits wherever the two differ:\n${c.agent.instructions}` : undefined;
-				return [AGENT_PREAMBLE, who, me ? identity(me) : undefined, ASSISTANT_INSTRUCTIONS, own].filter(Boolean).join("\n\n");
+				return [AGENT_PREAMBLE, who, me ? identity(me) : undefined, assistantInstructions({ computer: await computerOn() }), own].filter(Boolean).join("\n\n");
 			}),
 			section("replying", async (input) => repliesSection({ widgets: !(await visitOf(input.conversationId)) })),
 			section("your_agents", async (input) => {
@@ -717,7 +732,7 @@ export function createAgentHost(options: AgentHostOptions) {
 				// A guest's chat, or a visit, has no file tools to read a skill with, and the skills are its owner's.
 				if (options.app && (await chatToolLimits(options.app, ownerId, chat).catch(() => undefined))?.allowed) return undefined;
 				const c = await ctx(input.conversationId);
-				return skillsSection((await computerSkills(ownerId)) ?? BUILTIN_SKILLS.map(({ name, description }) => ({ name, description, path: `/workspace/skills/${name}/SKILL.md` })), c.agent?.config.skills);
+				return skillsSection(await skillIndex(c.agent?.id), c.agent?.config.skills);
 			}),
 			section("memory", async (input) => {
 				const visit = await visitOf(input.conversationId);
@@ -756,7 +771,9 @@ export function createAgentHost(options: AgentHostOptions) {
 		// A request that failed for good, with nothing left to retry or fail over to, holds the run where it stopped: the person's Try again on the error card asks the model again (`POST /api/sessions/:id/retry`), so they need not say it twice.
 		// A request the provider rejected as invalid (a 400), or an agent that would not answer after a reminder, fails the same way when asked again, so such a run ends instead: the chat is not at work, and Try again sends the message again.
 		// pi 1.5 stores a streamed answer and running tool output up to a second late; the live projector reads them from PostgreSQL, so each is stored as it is committed, as in pi 1.1.
-		return { ...(telemetry ? { telemetry: telemetry.partition(ownerId, partition.partitionId) } : {}), models: metered, registry, settings: { retry: { suspend: (message: unknown, conversationId: unknown) => {
+		// The call's environment, for what asks the harness for one: the person's files, and a shell where a computer is connected.
+		const spaceEnv = options.app ? (target: { cwd?: string }) => createSpaceExecutionEnv({ id: `space:${ownerId}`, ...(target.cwd ? { cwd: target.cwd } : {}), workspace: () => spaceWorkspace({ app: options.app!, relay: options.relay }, agentPrincipal(ownerId), "env") }) : undefined;
+		return { ...(telemetry ? { telemetry: telemetry.partition(ownerId, partition.partitionId) } : {}), ...(spaceEnv ? { env: spaceEnv } : {}), models: metered, registry, settings: { retry: { suspend: (message: unknown, conversationId: unknown) => {
 			if (taskConversations.has(`${ownerId}\u0000${conversationId}`) || rejectedAsInvalid(message as FailedAnswer)) return false;
 			holdUntilReset(ownerId, message as FailedAnswer, conversationId);
 			return true;
@@ -764,13 +781,19 @@ export function createAgentHost(options: AgentHostOptions) {
 	};
 
 	/**
-	 * What the agent is told before a person's message: which of the files it saw changed since (`./file-changes.ts`). It needs the person's computer, so with none connected, or no
-	 * application database, the message goes as it is.
+	 * What the agent is told before a person's message: which of the files it saw changed since (`./file-changes.ts`), in the computer's folder or in the objects behind /workspace, wherever
+	 * the person's edit was made. With no application database the message goes as it is.
 	 */
 	const beforeUserMessage: NonNullable<RunnerOptions["beforeUserMessage"]> = async (ownerId, chat) => {
 		const app = options.app;
-		if (!app || !options.relay) return undefined;
-		const found = await fileChangesBlock(app, ownerId, chat, async () => acquireRemote(await options.relay!().catch(() => null), ownerId, "file_changes"));
+		if (!app) return undefined;
+		const found = await fileChangesBlock(app, ownerId, chat, async () => {
+			const p = agentPrincipal(ownerId);
+			const files = await spaceWorkspace({ app, relay: options.relay, trusted: true }, p, "file_changes");
+			// A computer that is paired but not connected still holds files the objects do not: a file the objects lack is not known to be gone, so it is no change.
+			if (files.computer || !(await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT 1 FROM pim_app.computers WHERE revoked_at IS NULL")).rowCount))) return files;
+			return { read: (path, offset, length) => files.read(path, offset, length), stat: (path) => files.stat(path).catch((error) => Promise.reject(error instanceof NotFoundError ? new Error("The computer is not connected") : error)) };
+		});
 		return found ? { before: [{ type: "text", text: found.block }], taken: found.taken } : undefined;
 	};
 

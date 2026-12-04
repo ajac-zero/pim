@@ -6,6 +6,7 @@
 import { createHash } from "node:crypto";
 import { BadRequestError, ConflictError, NotFoundError, PimError } from "@pim/app/errors";
 import { ok, type Reply, type Route, route } from "@pim/app/http";
+import { fileContentType } from "@pim/app/workspace";
 
 const FILES_ROOT = "/workspace";
 const MAX_UPLOAD_BYTES = 25_000_000;
@@ -27,12 +28,7 @@ function filesPath(value: unknown): string {
 const keyOf = (ownerId: string, path: string) => `${ownerId}/files${path}`;
 const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
-const TYPES: Record<string, string> = {
-	txt: "text/plain; charset=utf-8", md: "text/markdown; charset=utf-8", json: "application/json", csv: "text/csv; charset=utf-8", html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8",
-	css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", ts: "text/plain; charset=utf-8", tsx: "text/plain; charset=utf-8", py: "text/plain; charset=utf-8", xml: "application/xml",
-	svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf", mp4: "video/mp4", webm: "video/webm", mp3: "audio/mpeg", wav: "audio/wav",
-};
-const typeOf = (name: string) => TYPES[name.slice(name.lastIndexOf(".") + 1).toLowerCase()] ?? "application/octet-stream";
+const typeOf = fileContentType;
 
 function fileHeaders(name: string, download: boolean): Record<string, string> {
 	const headers: Record<string, string> = {

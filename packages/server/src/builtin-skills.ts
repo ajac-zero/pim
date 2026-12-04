@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 
 /**
  * The skills that come with Pim, and the one source of them. Each computer writes them into `/workspace/skills/<name>/SKILL.md` when it connects (`GET /api/skills/builtins` gives them,
- * services/computer/pim-computer.ts keeps them there), where agents read them with `file_read` like any other skill; a computer that is not connected is told of them from here.
+ * services/computer/pim-computer.ts keeps them there), where agents read them with `file_read` like any other skill. With no computer connected they are read from here, as the files of
+ * /workspace/skills that nobody has written over (`ObjectWorkspace` of `@pim/app/workspace`), so an agent reads them and overrides them with `file_write` the same way.
  */
 export type BuiltinSkill = { name: string; description: string; instructions: string };
 
@@ -21,7 +22,11 @@ Use one Pim command per shell invocation:
 - pim app inspect /workspace/apps/planner/dist --json
 - pim open /workspace/documents/plan.md --with /workspace/apps/planner/dist
 
-The authenticated shell broker returns the command's structured result and reusable link to the agent after the shell exits. Exit 75 is a broker handoff, not a command failure; do not retry it as a failing shell process. Results cannot be piped into another command in that same shell invocation. An approval may be pending: surface that result and wait for the person's decision. Never supply credentials, agent ids or chat ids to impersonate another caller. An unavailable computer is an error; do not silently switch to an object-store copy.
+The authenticated shell broker returns the command's structured result and reusable link to the agent after the shell exits. Exit 75 is a broker handoff, not a command failure; do not retry it as a failing shell process. Results cannot be piped into another command in that same shell invocation. An approval may be pending: surface that result and wait for the person's decision. Never supply credentials, agent ids or chat ids to impersonate another caller.
+
+## Without a computer
+
+With no computer paired, /workspace is kept in Pim and the pim commands above are not available: write the app's files with file_write (an index.html and its scripts, with relative paths; there is no build step, so write the built files themselves), open it with canvas_open_app, giving documentRoot for the document folder it edits and document for a file to open, and open any file beside the chat with canvas_open_file. The app and its documents work the same way in the canvas.
 
 A manifest is optional, and supplies id, title and entry; a capabilities list left in an older one is ignored. There is no permission step: the person opening an app is their consent to it reading and writing its document folder and adding to or sending to the chat beside it. Keep asset code and writable document folders separate. Give the app only the document folder it needs (--data-root): that folder is the one scope on its file access, so never point it at a parent folder for convenience. Never request unrestricted network, shell, connector or Pim API access from an app.
 
@@ -53,6 +58,8 @@ For a document the person may be editing, use the safe shared-file primitive thr
 - pim files list /workspace/documents
 - pim files read /workspace/documents/plan.md
 - pim files write /workspace/documents/plan.md --expected REVISION --text 'updated Markdown'
+
+Without a computer, use the file tools for the same safe writes: file_read gives the text and a sha256, and file_write or file_edit with expectedHash set to it (or "absent" for a new file) is refused with a conflict if the document changed since, exactly as the revision does here.
 
 Read returns structured text and revision. Write must supply exactly that revision; use --expected absent only when creating a new file. The broker returns the result after the shell exits 75, so consume the tool response in the next agent step. Do not chain or pipe a Pim command's output inside the shell. Pending approvals require a later approved retry; do not wait inside the same shell for a tool approval.
 

@@ -7,7 +7,8 @@
 import { createHash } from "node:crypto";
 import { FILE_CHANGES } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
-import { ComputerError } from "@pim/app/relay";
+import { NotFoundError } from "@pim/app/errors";
+import type { SpaceWorkspace } from "@pim/app/workspace";
 
 /** How many files a chat remembers, the most recently seen first. */
 export const MAX_SEEN_FILES = 20;
@@ -120,23 +121,22 @@ export function changesBlock(changes: readonly string[]): string | null {
 	return `${FILE_CHANGES}\n${parts.join("\n")}\n\n`;
 }
 
-/** The part of a computer the changes are read through. */
-export type SeenComputer = { call<T = unknown>(op: string, args?: Record<string, unknown>): Promise<T> };
+/** The part of the person's files the changes are read through. */
+export type SeenFiles = Pick<SpaceWorkspace, "stat" | "read">;
 
-/** A file on the computer as it is: gone, or its hash and size, and its text when it is small text. Null when the computer cannot say (it is not reachable): that is no change. */
-export async function fileNow(computer: SeenComputer, path: string): Promise<FileNow | null> {
-	let stat: { isFile: boolean; size: number; mtime: number; sha256: string | null };
+/** A file as it is: gone, or its hash and size, and its text when it is small text. Null when the files cannot say (the computer is not reachable): that is no change. */
+export async function fileNow(files: SeenFiles, path: string): Promise<FileNow | null> {
+	let stat: Awaited<ReturnType<SeenFiles["stat"]>>;
 	try {
-		stat = await computer.call("stat", { path });
+		stat = await files.stat(path);
 	} catch (error) {
-		return error instanceof ComputerError && error.remote?.code === "ENOENT" ? { exists: false } : null;
+		return error instanceof NotFoundError ? { exists: false } : null;
 	}
-	if (!stat.isFile) return { exists: false };
+	if (stat.isDirectory) return { exists: false };
 	// A file too big to hash stands for itself by its size and time.
-	if (stat.size > MAX_SEEN_BYTES) return { exists: true, sha256: stat.sha256 ?? `${stat.size}:${stat.mtime}`, size: stat.size, text: null };
+	if (stat.size > MAX_SEEN_BYTES) return { exists: true, sha256: stat.sha256 ?? `${stat.size}:${stat.mtimeMs}`, size: stat.size, text: null };
 	try {
-		const read = await computer.call<{ data: string }>("read", { path, offset: 0, length: MAX_SEEN_BYTES });
-		const bytes = Buffer.from(read.data, "base64");
+		const bytes = (await files.read(path, 0, MAX_SEEN_BYTES)).bytes;
 		return { exists: true, sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.byteLength, text: textOf(bytes) };
 	} catch {
 		return null;
@@ -144,12 +144,12 @@ export async function fileNow(computer: SeenComputer, path: string): Promise<Fil
 }
 
 /**
- * Remembers that the agent of `chat` saw `path` as it is on the computer now (or as `sha256`, when it read it): its hash, and its text while it is small, to show later what the
+ * Remembers that the agent of `chat` saw `path` as it is in the person's files now (or as `sha256`, when it read it): its hash, and its text while it is small, to show later what the
  * person changed. A file that is gone is forgotten. Best effort: remembering never fails the call it follows.
  */
-export async function sawFile(app: App, ownerId: string, chat: string, computer: SeenComputer, path: string, sha256?: string): Promise<void> {
+export async function sawFile(app: App, ownerId: string, chat: string, files: SeenFiles, path: string, sha256?: string): Promise<void> {
 	try {
-		const now = await fileNow(computer, path);
+		const now = await fileNow(files, path);
 		if (now === null) return;
 		if (!now.exists) return void (await app.db.owner(ownerId, (tx) => tx.query("DELETE FROM pim_app.file_seen WHERE chat_id = $1 AND path = $2", [chat, path])));
 		const same = sha256 === undefined || sha256 === now.sha256;
@@ -167,18 +167,18 @@ const keep = (app: App, ownerId: string, chat: string, path: string, sha256: str
 
 /**
  * The block telling the agent of `chat` which of the files it saw have changed since, and what changed: by the person in the editor, or by any program on the computer other than
- * the agent's own file tools. `taken` takes the files as they are now for what the agent is about to read, so each change is told once. Undefined with nothing changed, or no computer.
+ * the agent's own file tools. `taken` takes the files as they are now for what the agent is about to read, so each change is told once. Undefined with nothing changed.
  */
-export async function fileChangesBlock(app: App, ownerId: string, chat: string, acquire: () => Promise<SeenComputer>): Promise<{ block: string; taken: () => Promise<void> } | undefined> {
+export async function fileChangesBlock(app: App, ownerId: string, chat: string, acquire: () => Promise<SeenFiles>): Promise<{ block: string; taken: () => Promise<void> } | undefined> {
 	const known = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT path, sha256, text FROM pim_app.file_seen WHERE chat_id = $1 ORDER BY seen_at DESC, path", [chat])).rows)) as { path: string; sha256: string; text: string | null }[];
 	if (known.length === 0) return undefined;
-	let computer: SeenComputer;
+	let files: SeenFiles;
 	try {
-		computer = await acquire();
+		files = await acquire();
 	} catch {
 		return undefined;
 	}
-	const now = await Promise.all(known.map((file) => fileNow(computer, file.path)));
+	const now = await Promise.all(known.map((file) => fileNow(files, file.path)));
 	const changes: string[] = [];
 	const after: { path: string; now: FileNow }[] = [];
 	known.forEach((file, index) => {

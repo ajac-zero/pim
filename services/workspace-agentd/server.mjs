@@ -275,6 +275,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	}
 	// The session's temp directory (TMPDIR, GOTMPDIR) is on the workspace volume: make sure it exists.
 	for (const dir of new Set([env.TMPDIR, env.GOTMPDIR])) if (dir?.startsWith('/workspace/')) mkdirSync(dir, { recursive: true })
+	// The global npm prefix of the coding-box image is on its data volume, which an older volume may not have it on.
+	if (env.NPM_CONFIG_PREFIX?.startsWith('/data/')) mkdirSync(path.join(env.NPM_CONFIG_PREFIX, 'bin'), { recursive: true })
 	const server = await createAgentd({
 		token: env.AGENTD_TOKEN,
 		root: env.AGENTD_ROOT || '/workspace',

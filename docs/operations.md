@@ -235,7 +235,7 @@ What it does: agentd (`services/workspace-agentd`, the `coding-box` image target
 
 It is on a network of its own, `coding-box`, shared only with the gate and forge roles: it has no route to PostgreSQL, PgBouncer, NATS, object storage, the runner, live, celld, the deploy broker or `pim-computer-pimos`. Its limits are 3.5 CPUs (weight 512, half `pim-computer-pimos`'s, so PimOS wins when both are busy), 8 GiB of memory and 4096 processes; `pim-computer-pimos` has 3.5 CPUs, 6 GiB, 4096 processes and 1 GiB of `/dev/shm` and `/tmp`.
 
-1. `init-env.sh` makes `PIM_CODING_BOX_TOKEN` (`pim.sh` adds one to an `.env` that has none, as Compose refuses to read the file without it). In `.env` set `PIM_CODING_BOX_URL=http://pim-coding-box:8787`; left empty, the gate and forge roles start as before and use the gateway when it is set.
+1. `init-env.sh` makes `PIM_CODING_BOX_TOKEN` (`pim.sh` adds one to an `.env` that has none; the box refuses to start without it). In `.env` set `PIM_CODING_BOX_URL=http://pim-coding-box:8787`; left empty, the gate and forge roles start as before and use the gateway when it is set.
 2. `COMPOSE_PROFILES=coding-box deploy/compose/pim.sh up -d --build pim-coding-box`, then restart the gate and forge roles. Settings → Coding access, grants and the git broker work as they do with the gateway; Diagnostics shows the box as `coding_box`.
 3. A thread's slot is kept after its turn for `PIM_CODING_IDLE_GRACE_MS` milliseconds (15 minutes with the box, 2 otherwise), so a follow-up turn finds its worktree warm.
 

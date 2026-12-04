@@ -99,14 +99,14 @@ ENTRYPOINT ["tini", "--", "/usr/local/bin/cloudflare-entrypoint"]
 
 # pim-coding-box: one persistent container for every coding thread of a deployment (deploy/compose, profile `coding-box`), reached over HTTP by Forge.
 # agentd gives each thread a session directory of its own under /data/workspaces; the dependency caches and the git mirrors are shared across sessions on /data.
-# `util-linux` is for `flock`, which serializes updates of a git mirror. The root filesystem is read-only at run time: everything writable is under /data or /tmp.
+# The root filesystem is read-only at run time: everything writable is under /data or /tmp, so `npm install -g` goes to a prefix on /data. `util-linux` is for `flock`, which serializes updates of a git mirror.
 FROM compose AS coding-box
 USER root
 COPY --chown=root:root *.mjs package.json /opt/agentd/
 RUN apt-get update && apt-get install -y --no-install-recommends util-linux \
 	&& rm -rf /var/lib/apt/lists/* \
-	&& mkdir -p /data/workspaces /data/cache /data/mirrors \
-	&& chown 10001:10001 /data /data/workspaces /data/cache /data/mirrors
+	&& mkdir -p /data/workspaces /data/cache /data/cache/npm-global /data/mirrors \
+	&& chown 10001:10001 /data /data/workspaces /data/cache /data/cache/npm-global /data/mirrors
 EXPOSE 8787
 ENV AGENTD_SESSIONS_ROOT=/data/workspaces \
 	AGENTD_ROOT=/data/workspaces \
@@ -121,7 +121,8 @@ ENV AGENTD_SESSIONS_ROOT=/data/workspaces \
 	GOMODCACHE=/data/cache/go/mod \
 	GOCACHE=/data/cache/go/build \
 	PIM_GIT_MIRRORS_DIR=/data/mirrors \
-	PATH=/data/cache/mise/shims:/home/workspace/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+	NPM_CONFIG_PREFIX=/data/cache/npm-global \
+	PATH=/data/cache/mise/shims:/data/cache/npm-global/bin:/home/workspace/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 USER 10001:10001
 WORKDIR /data/workspaces
 ENTRYPOINT ["tini", "--", "node", "/opt/agentd/server.mjs"]

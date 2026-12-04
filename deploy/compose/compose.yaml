@@ -558,7 +558,8 @@ services:
     mem_limit: 8g
     pids_limit: 4096
     environment:
-      AGENTD_TOKEN: ${PIM_CODING_BOX_TOKEN:?set PIM_CODING_BOX_TOKEN in .env}
+      # Empty with the profile off, so an .env from before it still loads; agentd refuses to start without a token.
+      AGENTD_TOKEN: ${PIM_CODING_BOX_TOKEN:-}
       AGENTD_SESSIONS_ROOT: /data/workspaces
       AGENTD_ROOT: /data/workspaces
       AGENTD_PORT: "8787"

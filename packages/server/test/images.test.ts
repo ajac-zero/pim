@@ -4,7 +4,8 @@
 import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxProvider } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { KeyringCrypto, openString } from "@pim/app/crypto";
 import { connect as connectApp } from "@pim/app/db";

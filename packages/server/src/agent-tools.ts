@@ -64,8 +64,6 @@ export type ToolDeps = {
 	images?: ImageSources | undefined;
 	/** Where any owner's images are drawn: a bot's guests draw on their host's image model (`./guest-tools.ts`). */
 	imagesOf?: ((ownerId: string) => ImageSources | undefined) | undefined;
-	/** Whether the tools of `isDeferred` are left out of the model's requests until `tool_search` loads them; `PIM_DEFERRED_TOOLS=off` turns it off. Default true. */
-	deferTools?: boolean | undefined;
 	/** The public id of the chat that a pi conversation is. */
 	chatOf(conversationId: number | string): Promise<string | null>;
 };
@@ -650,7 +648,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	}) as unknown as ToolRegistration[];
 	const registered = guarded.map((t) => {
 		const tool = stoppable(t, deps.toolTimeoutMs);
-		return deps.deferTools !== false && isDeferred(nameOf(tool)) ? ({ ...tool, deferred: true } as ToolRegistration) : tool;
+		return isDeferred(nameOf(tool)) ? ({ ...tool, deferred: true } as ToolRegistration) : tool;
 	});
 	// One extension for each group of tools, so `codemode` lists them by namespace; the first holds the tools of no group, the prompt's sections and the reply hook.
 	return [

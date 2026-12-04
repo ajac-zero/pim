@@ -20,7 +20,7 @@ const clip = (s: string, n = 60_000) => (s.length > n ? `${s.slice(0, n)}\n[… 
 /** A call waits this long for its operation to end; a deploy can take longer, and then the answer is the operation's id, which `hostops_op` follows. */
 const WAIT_MS = 100_000;
 
-export type HostOpsToolDeps = { ownerId: string; partitionId: string; app: App | undefined; chatOf(conversationId: number | string): Promise<string | null>; /** Whether the tools are left out of the model's requests until `tool_search` loads them (`PIM_DEFERRED_TOOLS`); default true. */ deferTools?: boolean | undefined };
+export type HostOpsToolDeps = { ownerId: string; partitionId: string; app: App | undefined; chatOf(conversationId: number | string): Promise<string | null> };
 
 /** The extension that holds the tools, whose namespace `codemode` lists for the admin's chats. */
 export const HOSTOPS_EXTENSION = "pim-hostops";
@@ -44,7 +44,7 @@ export function hostopsTools(deps: HostOpsToolDeps): ToolRegistration[] {
 	const { ownerId, partitionId } = deps;
 	const waiting = { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
 	const tool = (name: string, description: string, parameters: any, execute: (args: any, api: any) => Promise<Result>) =>
-		defineTool({ name, description, parameters, replay: "safe", ...(deps.deferTools === false ? {} : { deferred: true }), execute: async (args: any, api: any) => {
+		defineTool({ name, description, parameters, replay: "safe", deferred: true, execute: async (args: any, api: any) => {
 			try {
 				return await execute(args, api);
 			} catch (error) {

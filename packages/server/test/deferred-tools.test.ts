@@ -50,8 +50,7 @@ real("deferred tools and codemode", () => {
 			d,
 			"runner",
 			{ pollMs: 40, providers: () => [faux.provider], fetch: (async (url: string | URL, init?: RequestInit) => (sent.push({ url: String(url), method: init?.method ?? "GET" }), new Response('{"ok":true}', { status: 201 }))) as typeof fetch },
-			// The deployment's default: the specialized tools are deferred (the other tests turn that off).
-			{ PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: d.stack.url("gate"), PIM_DEFERRED_TOOLS: "on" },
+			{ PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: d.stack.url("gate") },
 		);
 	const transcriptOf = async (who: Person) => {
 		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [who.chat])).rows[0];

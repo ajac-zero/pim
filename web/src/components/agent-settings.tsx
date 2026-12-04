@@ -55,7 +55,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "~/components/ui/select";
-import { Switch } from "~/components/ui/switch";
 import {
   type Agent,
   type AgentInput,
@@ -71,7 +70,6 @@ import {
 import {
   accountQuery,
   agentPermissionsQuery,
-  agentSkillsPermissionQuery,
   agentsQuery,
   appDirectoryQuery,
   appsQuery,
@@ -283,7 +281,6 @@ export function AgentSettings({
       {agent.majordomo && <MajordomoPreferencesSection agent={agent} />}
       <AgentModels agent={agent} />
       <AgentApps agent={agent} />
-      <AgentSkills agent={agent} />
       <AgentContacts agent={agent} onShowNetwork={onShowNetwork} />
       <section className="mt-8" aria-label={t("agentDetails")}>
         <h2 className="mb-3 text-[13px] text-muted-foreground">
@@ -516,65 +513,6 @@ function AgentApps({ agent }: { agent: Agent }) {
         <p className="text-muted-foreground text-xs">
           {t("agentToolsHint", { name: agent.name })}
         </p>
-      )}
-    </section>
-  );
-}
-
-/**
- * Whether agents may change an agent's skills: on, it writes and installs
- * them, asking first as write_skill's permission and the approval policy
- * say, and the majordomo may for it; off, none does. Only you switch it.
- */
-export function AgentSkills({ agent }: { agent: Agent }) {
-  const { t } = useI18n();
-  const queryClient = useQueryClient();
-  const { data: info, error } = useQuery(agentSkillsPermissionQuery(agent.id));
-  const set = useMutation({
-    mutationFn: (on: boolean) =>
-      pim.setAgentPermission(agent.id, "", "write_skill", on ? "on" : "off"),
-    onSuccess: (next) =>
-      queryClient.setQueryData(
-        agentSkillsPermissionQuery(agent.id).queryKey,
-        next,
-      ),
-    onError: (error) => toast.error(error.message),
-  });
-  if (!info && !error) return null;
-  // What was just chosen shows while it saves.
-  const on = set.isPending ? set.variables : info?.permission === "on";
-  return (
-    <section className="mt-8 space-y-2" aria-label={t("agentSkills")}>
-      <h2 className="text-[13px] text-muted-foreground">{t("agentSkills")}</h2>
-      {!info ? (
-        <p role="alert" className="text-muted-foreground text-sm">
-          {t("writeSkillsUnavailable", {
-            name: agent.name,
-            error: error?.message ?? "",
-          })}
-        </p>
-      ) : (
-        <div className="flex items-center gap-3 rounded-xl border px-3 py-2.5">
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm">{t("writeSkills")}</span>
-            <span className="block text-muted-foreground text-xs">
-              {t(
-                agent.majordomo
-                  ? "writeSkillsHintMajordomo"
-                  : "writeSkillsHint",
-                {
-                  name: agent.name,
-                },
-              )}
-            </span>
-          </span>
-          <Switch
-            checked={on}
-            onCheckedChange={(next) => set.mutate(next)}
-            disabled={set.isPending}
-            aria-label={t("writeSkills")}
-          />
-        </div>
       )}
     </section>
   );

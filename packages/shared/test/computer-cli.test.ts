@@ -57,6 +57,16 @@ describe("the attributed shell control channel", () => {
   expect(() => computerCliRequest(frame("/workspace", "files", "write", "doc.md", "--text", "replacement"), 75)).toThrow("Unknown");
   expect(computerCliRequest(frame("/workspace", "files", "read", "doc.md"), 75)).toEqual({ operation: "file-read", path: "/workspace/doc.md" });
  });
+ it("lists, syncs and resets skills, and takes nothing else of them", () => {
+  expect(computerCliRequest(frame("/workspace", "skills", "list"), 75)).toEqual({ operation: "skills-list" });
+  expect(computerCliRequest(frame("/workspace/apps", "skills", "list", "--json"), 75)).toEqual({ operation: "skills-list" });
+  expect(computerCliRequest(frame("/workspace", "skills", "sync"), 75)).toEqual({ operation: "skills-sync" });
+  expect(computerCliRequest(frame("/workspace", "skills", "reset", "computer-apps"), 75)).toEqual({ operation: "skills-reset", name: "computer-apps" });
+  // A name is a skill's folder, never a path out of the skills folder, and reset names exactly one.
+  for (const bad of [["reset"], ["reset", "../x"], ["reset", "a", "b"], ["sync", "--json"], ["delete", "x"]]) {
+   expect(() => computerCliRequest(frame("/workspace", "skills", ...bad), 75)).toThrow("Unknown");
+  }
+ });
  it("rejects oversized and incomplete envelopes", () => {
   expect(() => computerCliRequest(`PIM-CONTROL-1:${"A".repeat(17_000)}`, 75)).toThrow("Malformed");
   expect(() => computerCliRequest(`PIM-CONTROL-1:${Buffer.from("/workspace").toString("base64")}`, 75)).toThrow("Incomplete");

@@ -731,48 +731,6 @@ export type ArtifactVersion = ArtifactVersionInfo & {
   content: string | null;
 };
 
-/** One version of a skill, without its text. */
-export type SkillVersionInfo = {
-  version: number;
-  /** The agent that wrote it, by name then; null for a version you restored. */
-  author: string | null;
-  /** The version a restore copied. */
-  restoredFrom: number | null;
-  /** Where it was installed from: a GitHub folder at a commit, or a folder in your files; null for one an agent wrote. */
-  source: string | null;
-  createdAt: number;
-};
-
-export type SkillVersion = SkillVersionInfo & {
-  name: string;
-  description: string;
-  instructions: string;
-  /** Supporting files, by their paths relative to the skill, their sizes in bytes and their media types. */
-  files: { path: string; size: number; type: string }[];
-};
-
-/** Where the browser reads a skill's supporting file at a version, or downloads it. */
-export const skillFileUrl = (
-  name: string,
-  version: number,
-  path: string,
-  download = false,
-) =>
-  `/api/skills/${encodeURIComponent(name)}/versions/${version}/file?path=${encodeURIComponent(path)}${download ? "&download" : ""}`;
-
-/** A skill your agents wrote, as its latest version, and the agents that use it. */
-export type Skill = Omit<SkillVersion, "instructions" | "files"> & {
-  updatedAt: number;
-  agents: { id: string; name: string }[];
-};
-
-export type SkillDetail = Skill & {
-  instructions: string;
-  files: SkillVersion["files"];
-  /** The versions kept, newest first. */
-  history: SkillVersionInfo[];
-};
-
 /** What an app tool answers: a reference to the version it made, never its content. */
 export type ArtifactReference = {
   id: string;
@@ -2422,11 +2380,6 @@ export const pim = {
     call<{ tools: ToolPermissionInfo[] }>(
       `/permissions?agent=${encodeURIComponent(agent)}`,
     ).then((body) => body.tools),
-  /** An agent's switch for skills: on, it writes and installs skills with your approval, and your majordomo may for it. */
-  agentSkillsPermission: (agent: string) =>
-    call<{ skills: ToolPermissionInfo }>(
-      `/permissions?agent=${encodeURIComponent(agent)}`,
-    ).then((body) => body.skills),
   setAgentPermission: (
     agent: string,
     app: string,
@@ -2821,23 +2774,6 @@ export const pim = {
     }),
   deleteArtifact: (id: string) =>
     call<{ deleted: boolean }>(`/artifacts/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    }),
-  skills: () =>
-    call<{ skills: Skill[] }>("/skills").then((body) => body.skills),
-  skill: (name: string) =>
-    call<SkillDetail>(`/skills/${encodeURIComponent(name)}`),
-  skillVersion: (name: string, version: number) =>
-    call<SkillVersion>(
-      `/skills/${encodeURIComponent(name)}/versions/${version}`,
-    ),
-  restoreSkill: (name: string, version: number, baseVersion: number) =>
-    call<SkillDetail>(`/skills/${encodeURIComponent(name)}/restore`, {
-      method: "POST",
-      body: JSON.stringify({ version, baseVersion }),
-    }),
-  deleteSkill: (name: string) =>
-    call<{ deleted: string }>(`/skills/${encodeURIComponent(name)}`, {
       method: "DELETE",
     }),
   account: () => call<Account>("/account"),

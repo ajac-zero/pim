@@ -6,6 +6,7 @@
  *   GET / DELETE /api/browser?session=     whether its browser exists, and closing a chat's window
  *   GET /api/terminal?session=             the commands a chat's agents ran in the shell, with their output as it comes
  *   GET / HEAD / PUT /api/files(/content)  the person's files on it, and DELETE /api/files
+ *   GET /api/skills/builtins               the skills that come with Pim, public like the next
  *   GET /install.sh, GET /pim-computer.ts  what installs and updates `pim-computer` on a machine, public like the Worker's, and the triggers runtime's modules it loads beside it
  *
  * The files are the computer's: nothing here keeps a copy. Every call goes to the paired `pim-computer` through the Relay (in this process, or over the bus to the one
@@ -20,6 +21,7 @@ import { type Computer, ComputerError } from "@pim/app/relay";
 import { BadRequestError, ConflictError, NotFoundError } from "@pim/app/errors";
 import { ok, type Reply, type Route, route } from "@pim/app/http";
 import { filesPath, FILES_ROOT } from "../computer-tools.ts";
+import { shippedSkills } from "../builtin-skills.ts";
 import { installScript } from "../computer-install-script.ts";
 import { displaydBundle } from "../../../../services/displayd/bundle.js";
 
@@ -311,6 +313,8 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 		// Public, as the Worker's were: a machine that has no session fetches them before it has paired, and again to update itself.
 		route("GET", "/install.sh", async ({ origin }) => ({ status: 200, headers: { "content-type": "text/x-shellscript; charset=utf-8", "cache-control": "no-cache" }, raw: installScript(origin) })),
 		route("GET", "/pim-computer.ts", async () => ({ status: 200, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-cache" }, raw: await readFile(source).catch(() => { throw new NotFoundError("This deployment does not carry pim-computer.ts (set PIM_COMPUTER_SOURCE)"); }) })),
+		// The skills that come with Pim, which a computer writes into /workspace/skills when it connects (`./builtin-skills.ts`); the same for everyone, so public like the program that fetches them.
+		route("GET", "/api/skills/builtins", async () => ({ status: 200, body: { skills: shippedSkills() }, headers: { "cache-control": "no-cache" } })),
 		// displayd, which pim-computer gets from the same Pim to give each thread its own display (services/displayd/bundle.js): the same bytes for the same files, so a computer can tell by its checksum that it has the newest.
 		route("GET", "/displayd.tar.gz", async () => ({ status: 200, headers: { "content-type": "application/gzip", "cache-control": "no-cache" }, raw: displaydBundle() })),
 		...TRIGGERS_MODULES.map((file) => route("GET", `/${file}`, async () => ({ status: 200, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-cache" }, raw: await readFile(join(dirname(source), file)).catch(() => { throw new NotFoundError(`This deployment does not carry ${file}`); }) }))),

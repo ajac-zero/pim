@@ -55,11 +55,6 @@ export function permissionRoutes(): Route[] {
 		const chosen = permissions.find((x) => x.audience === "owner" && x.app === "" && x.tool === t.tool)?.permission ?? null;
 		return { app: null, appName: null, tool: t.tool, name: t.tool, description: t.description, readOnly: false, destructive: false, permission: chosen ?? t.default, default: t.default, chosen, changed: false, choices: t.explicit ? ["off", "ask"] : CHOICES };
 	};
-	/** An agent's switch for skills: on, its chats write and install skills (asking first, as `write_skill`'s permission says); off, they do not. On unless the person turned it off. */
-	const skillsInfo = (permissions: PermissionRow[], agent: string) => {
-		const chosen = permissions.find((x) => x.audience === `agent:${agent}` && x.app === "" && x.tool === "write_skill")?.permission ?? null;
-		return { app: null, appName: null, tool: "write_skill", name: "write_skill", description: "Write and install skills for this agent, asking first as write_skill's permission says", readOnly: false, destructive: false, permission: chosen === "off" ? "off" : "on", default: "on", chosen, changed: false, choices: ["off", "on"] };
-	};
 	const ownCircle = async (app: App, ownerId: string, id: string) => {
 		if (!(await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT 1 FROM pim_app.circles WHERE id = $1 AND owner_id = $2", [id, ownerId])).rowCount))) throw new NotFoundError("No such circle");
 	};
@@ -74,7 +69,7 @@ export function permissionRoutes(): Route[] {
 					return ok({ tools: connectors.flatMap((c) => c.discovered.map((t) => circleInfo(c, t, permissions, circle))) });
 				}
 				const agent = url.searchParams.get("agent");
-				if (agent) return ok({ tools: connectors.flatMap((c) => c.discovered.map((t) => info(c, t, permissions, agent))), skills: skillsInfo(permissions, agent) });
+				if (agent) return ok({ tools: connectors.flatMap((c) => c.discovered.map((t) => info(c, t, permissions, agent))) });
 				// The host's operations are the admin's majordomo's alone.
 				const admin = (await app.identity.authz.account(p.ownerId))?.role === "admin";
 				return ok({ tools: OWN_TOOLS.filter((t) => admin || !t.tool.startsWith("hostops_")).map((t) => ownInfo(t, permissions)) });
@@ -87,10 +82,8 @@ export function permissionRoutes(): Route[] {
 				if (circle) await ownCircle(app, p.ownerId, circle);
 				const agent = typeof b.agent === "string" ? b.agent : undefined;
 				const app_ = typeof b.app === "string" ? b.app : "";
-				// An agent's one switch among Pim's own tools is for skills, On or Off; its connectors' tools take all three.
-				const choices = agent && app_ === "" ? ["on", "off"] : CHOICES;
 				if (typeof b.tool !== "string" || !b.tool) throw new BadRequestError("A tool is named by its app (a connector's id, none for Pim's own) and tool");
-				if (b.permission !== null && !choices.includes(b.permission)) throw new BadRequestError(`permission must be one of ${choices.join(", ")}, or null for the default`);
+				if (b.permission !== null && !CHOICES.includes(b.permission)) throw new BadRequestError(`permission must be one of ${CHOICES.join(", ")}, or null for the default`);
 				if (app_ !== "" && !agent && !circle) throw new BadRequestError("A connector's tools are set for each agent or circle: say which with agent or circle");
 				const audience = circle ? `circle:${circle}` : agent ? `agent:${agent}` : "owner";
 				const store = (tx: Tx, definition: string | null) =>
@@ -98,12 +91,8 @@ export function permissionRoutes(): Route[] {
 						? tx.query("DELETE FROM pim_app.tool_permissions WHERE audience = $1 AND app = $2 AND tool = $3", [audience, app_, b.tool])
 						: tx.query("INSERT INTO pim_app.tool_permissions (owner_id, audience, app, tool, permission, definition) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (owner_id, audience, app, tool) DO UPDATE SET permission = excluded.permission, definition = excluded.definition, updated_at = now()", [p.ownerId, audience, app_, b.tool, b.permission, definition]);
 				if (app_ === "") {
-					// Pim's own tools are the person's; an agent has one switch of its own, for skills.
-					if (agent) {
-						if (b.tool !== "write_skill") throw new NotFoundError(`That agent has no switch for ${b.tool}`);
-						await app.db.owner(p.ownerId, (tx) => store(tx, null));
-						return ok(skillsInfo((await rows(app, p.ownerId)).permissions, agent));
-					}
+					// Pim's own tools are the person's: an agent has no switch among them.
+					if (agent) throw new NotFoundError(`That agent has no switch for ${b.tool}`);
 					const own = circle ? undefined : OWN_TOOLS.find((t) => t.tool === b.tool);
 					if (!own) throw new NotFoundError(`No tool ${b.tool}`);
 					if (own.explicit && b.permission === "on") throw new BadRequestError("This tool can only be off or ask: every change requires explicit approval");

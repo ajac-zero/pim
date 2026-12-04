@@ -47,6 +47,16 @@ describe("the start of a request when memory changes", () => {
 		expect(update.content).not.toContain("<agent>");
 	});
 
+	it("treats the skills an agent writes mid-chat like a change of memory, so a new skill never rewrites the start of the request", () => {
+		const withSkills = system({ agent: tagged("agent", "You are Pim."), your_skills: tagged("your_skills", "- tea (/workspace/skills/tea/SKILL.md): Brew tea") }, { toolsAdded: [tool] });
+		const learned = system({ your_skills: tagged("your_skills", "- coffee (/workspace/skills/coffee/SKILL.md): Brew coffee\n- tea (/workspace/skills/tea/SKILL.md): Brew tea") });
+		const before = request([withSkills, ...history]);
+		const after = request([withSkills, ...history, learned]);
+		expect(JSON.stringify(after.slice(0, before.length))).toBe(JSON.stringify(before));
+		expect(updates(after)).toHaveLength(1);
+		expect(updates(after)[0].content).toContain("coffee (/workspace/skills/coffee/SKILL.md)");
+	});
+
 	it("shares the whole earlier request, the update included, with every request after it", () => {
 		const two = request([first, ...history, memoryV2]);
 		const three = request([first, ...history, memoryV2, ...round(2)]);

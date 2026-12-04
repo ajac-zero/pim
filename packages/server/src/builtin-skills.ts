@@ -1,4 +1,9 @@
-/** Skills that come with Pim, which every agent can load with `read_skill` and that are listed in its prompt beside the person's own. A skill of the person's with the same name takes their place. */
+import { createHash } from "node:crypto";
+
+/**
+ * The skills that come with Pim, and the one source of them. Each computer writes them into `/workspace/skills/<name>/SKILL.md` when it connects (`GET /api/skills/builtins` gives them,
+ * services/computer/pim-computer.ts keeps them there), where agents read them with `file_read` like any other skill; a computer that is not connected is told of them from here.
+ */
 export type BuiltinSkill = { name: string; description: string; instructions: string };
 
 export const BUILTIN_SKILLS: readonly BuiltinSkill[] = [
@@ -42,7 +47,7 @@ When a message of the person's starts with [Via app: Name], the app Name sent it
 		description: "Work with ordinary shared Markdown files through shell and safe conditional writes, preserving the person's concurrent edits and local drafts.",
 		instructions: `# Shared documents
 
-Notes and other shared documents are ordinary Markdown files on the computer, such as /workspace/documents/notes/plan.md. The standalone Notes app is a static computer app; read computer-apps before opening or building one. Use shell commands to find files and inspect folders. Create document folders with ordinary shell mkdir before writing a new file. Reuse an existing document on the same topic. Use a computer app to open it when useful and return its durable link; do not invent a Notes-specific tool family.
+Notes and other shared documents are ordinary Markdown files on the computer, such as /workspace/documents/notes/plan.md. The standalone Notes app is a static computer app; read /workspace/skills/computer-apps/SKILL.md before opening or building one. Use shell commands to find files and inspect folders. Create document folders with ordinary shell mkdir before writing a new file. Reuse an existing document on the same topic. Use a computer app to open it when useful and return its durable link; do not invent a Notes-specific tool family.
 
 For a document the person may be editing, use the safe shared-file primitive through one Pim command per shell invocation:
 - pim files list /workspace/documents
@@ -59,4 +64,12 @@ Write Markdown headings, lists, task lists, links, tables and fenced code. Use M
 	},
 ];
 
-export const builtinSkill = (name: string): BuiltinSkill | undefined => BUILTIN_SKILLS.find((s) => s.name === name);
+/** A built-in skill as the SKILL.md of its folder: the frontmatter the Agent Skills format asks for (the description as a quoted scalar, so any text is safe in it), then the instructions. */
+export const skillMarkdown = (skill: BuiltinSkill): string => `---\nname: ${skill.name}\ndescription: ${JSON.stringify(skill.description)}\n---\n\n${skill.instructions}\n`;
+
+/** What `GET /api/skills/builtins` gives: each skill's SKILL.md and its SHA-256, which a computer compares with the file it wrote earlier. */
+export const shippedSkills = (): { name: string; description: string; content: string; sha256: string }[] =>
+	BUILTIN_SKILLS.map((skill) => {
+		const content = skillMarkdown(skill);
+		return { name: skill.name, description: skill.description, content, sha256: createHash("sha256").update(content).digest("hex") };
+	});

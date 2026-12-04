@@ -3,7 +3,6 @@ import { Authorizer } from "./authz.ts";
 import type { Db, Tx } from "./db.ts";
 import { BadRequestError, ConflictError, NotFoundError } from "./errors.ts";
 import { newId } from "./ids.ts";
-import { sizeOfFile } from "./app-files.ts";
 import type { Bundle, Bundles } from "./bundles.ts";
 
 export type Agent = {
@@ -19,6 +18,7 @@ export type Agent = {
 	icon: string | null;
 	model: { provider: string; id: string } | null;
 	fallbacks: { provider: string; id: string }[];
+	/** The skills in `/workspace/skills` it is told of, when this lists some; with none, it is told of all of them. */
 	skills: string[];
 	apps: string[];
 	/** Other agents it may mention and hand work to. */
@@ -74,7 +74,7 @@ const rowToAgent = (r: any): Agent => ({
 });
 
 /**
- * Agents and the skills they use. An agent's model, fallbacks, skills, connectors, contacts and delegates live in its config; what people see
+ * Agents. An agent's model, fallbacks, skills, connectors, contacts and delegates live in its config; what people see
  * (name, emoji, color, icon) are columns. Contacts and delegates must be agents of the same owner, so an agent cannot reach outside its space.
  */
 export class Agents {
@@ -85,13 +85,8 @@ export class Agents {
 		if (input.model !== undefined) config.model = modelRef(input.model, "model");
 		if (input.fallbacks !== undefined) config.fallbacks = (input.fallbacks as unknown[]).map((m) => modelRef(m, "fallbacks")!);
 		if (input.apps !== undefined) config.apps = strings(input.apps, "apps");
-		if (input.skills !== undefined) {
-			const names = strings(input.skills, "skills");
-			const have = new Set((await tx.query("SELECT name FROM pim_app.skills WHERE name = ANY($1)", [names])).rows.map((r) => r.name));
-			const missing = names.filter((n) => !have.has(n));
-			if (missing.length) throw new BadRequestError(`No such skill: ${missing.join(", ")}`);
-			config.skills = names;
-		}
+		// Skills are folders on the person's computer (`/workspace/skills`), so a name here is not checked against anything: the list only narrows which of them the agent is told of.
+		if (input.skills !== undefined) config.skills = strings(input.skills, "skills");
 		if (input.memoryScopes !== undefined) {
 			const keys = strings(input.memoryScopes, "memoryScopes");
 			const have = new Set((await tx.query("SELECT key FROM pim_app.memory_scopes WHERE key = ANY($1)", [keys])).rows.map((r) => r.key));
@@ -251,88 +246,4 @@ export class Agents {
 		const id = await this.bundles.adopt(p.ownerId, { ...b, agent: { ...b.agent, name: b.agent?.name ?? template.title, instructions: b.agent?.instructions ?? "" } }, { adoptedFrom: template.id });
 		return this.db.owner(p.ownerId, async (tx) => rowToAgent((await tx.query("SELECT * FROM pim_app.agents WHERE id = $1", [id])).rows[0]));
 	}
-
-	// ---- skills ----
-
-	async createSkill(p: Principal, input: { name: string; description?: string; body?: string; files?: Record<string, string> }) {
-		await this.authz.enforce(p, "api:write");
-		if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(input.name)) throw new BadRequestError("A skill's name is lowercase letters, digits and dashes");
-		const files = checkFiles(input.files ?? {});
-		return this.db.owner(p.ownerId, async (tx) => {
-			if ((await tx.query("SELECT 1 FROM pim_app.skills WHERE name = $1", [input.name])).rowCount) throw new ConflictError("You already have a skill with that name", "skill_exists");
-			const id = newId("sk");
-			await tx.query("INSERT INTO pim_app.skills (id, owner_id, name, description, body, files) VALUES ($1,$2,$3,$4,$5,$6)", [id, p.ownerId, input.name, input.description ?? "", input.body ?? "", JSON.stringify(files)]);
-			await tx.query("INSERT INTO pim_app.skill_versions (owner_id, skill_id, version, body, files) VALUES ($1,$2,1,$3,$4)", [p.ownerId, id, input.body ?? "", JSON.stringify(files)]);
-			return this.#skill(tx, input.name);
-		});
-	}
-
-	async #skill(tx: Tx, name: string) {
-		const r = (await tx.query("SELECT * FROM pim_app.skills WHERE name = $1", [name])).rows[0];
-		if (!r) throw new NotFoundError("No such skill");
-		return { id: r.id as string, name: r.name as string, description: r.description as string, body: r.body as string, files: r.files as Record<string, string>, version: r.version as number, updatedAt: r.updated_at as Date };
-	}
-
-	async listSkills(p: Principal) {
-		await this.authz.enforce(p, "api:read");
-		return this.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT name, description, version, updated_at FROM pim_app.skills ORDER BY name")).rows.map((r) => ({ name: r.name as string, description: r.description as string, version: r.version as number, updatedAt: r.updated_at as Date })));
-	}
-
-	async getSkill(p: Principal, name: string) {
-		await this.authz.enforce(p, "api:read");
-		return this.db.owner(p.ownerId, (tx) => this.#skill(tx, name));
-	}
-
-	/** A new version of a skill: its body and supporting files, with every earlier version kept. */
-	async updateSkill(p: Principal, name: string, input: { description?: string; body?: string; files?: Record<string, string>; /** The version the writer read: a skill that moved on since is refused. */ baseVersion?: number }) {
-		await this.authz.enforce(p, "api:write");
-		const files = input.files === undefined ? undefined : checkFiles(input.files);
-		return this.db.owner(p.ownerId, async (tx) => {
-			const cur = await this.#skill(tx, name);
-			if (input.baseVersion !== undefined && input.baseVersion !== cur.version) throw new ConflictError(`${name} is at version ${cur.version} now, not ${input.baseVersion}: read it again before rewriting it`, "stale_version");
-			const next = cur.version + 1;
-			const body = input.body ?? cur.body;
-			const f = files ?? cur.files;
-			await tx.query("UPDATE pim_app.skills SET description = $2, body = $3, files = $4, version = $5, updated_at = now() WHERE id = $1", [cur.id, input.description ?? cur.description, body, JSON.stringify(f), next]);
-			await tx.query("INSERT INTO pim_app.skill_versions (owner_id, skill_id, version, body, files) VALUES ($1,$2,$3,$4,$5)", [p.ownerId, cur.id, next, body, JSON.stringify(f)]);
-			return this.#skill(tx, name);
-		});
-	}
-
-	async skillVersion(p: Principal, name: string, version: number) {
-		await this.authz.enforce(p, "api:read");
-		return this.db.owner(p.ownerId, async (tx) => {
-			const cur = await this.#skill(tx, name);
-			const r = (await tx.query("SELECT body, files FROM pim_app.skill_versions WHERE skill_id = $1 AND version = $2", [cur.id, version])).rows[0];
-			if (!r) throw new NotFoundError("No such version");
-			return { version, body: r.body as string, files: r.files as Record<string, string> };
-		});
-	}
-
-	/** Restoring writes an older version again as a new one, so history only grows. */
-	async restoreSkill(p: Principal, name: string, version: number) {
-		const v = await this.skillVersion(p, name, version);
-		return this.updateSkill(p, name, { body: v.body, files: v.files });
-	}
-
-	/** Deleting a skill takes it off every agent that listed it. */
-	async deleteSkill(p: Principal, name: string): Promise<void> {
-		await this.authz.enforce(p, "api:write");
-		await this.db.owner(p.ownerId, async (tx) => {
-			if (!(await tx.query("DELETE FROM pim_app.skills WHERE name = $1", [name])).rowCount) throw new NotFoundError("No such skill");
-			await tx.query("UPDATE pim_app.agents SET config = jsonb_set(config, '{skills}', coalesce((SELECT jsonb_agg(v) FROM jsonb_array_elements(config->'skills') v WHERE v <> to_jsonb($1::text)), '[]'::jsonb)) WHERE config ? 'skills'", [name]);
-		});
-	}
-}
-
-/** Supporting files: relative paths with no `..`; text, or bytes (a template, a font) as `pim-binary:` and base64, as an app's files are. Up to 50 files and 10 MB, as in v1. */
-function checkFiles(files: Record<string, string>): Record<string, string> {
-	let total = 0;
-	for (const [path, content] of Object.entries(files)) {
-		if (!/^[\w.-]+(\/[\w.-]+)*$/.test(path) || path.split("/").includes("..")) throw new BadRequestError(`"${path}" is not a plain relative path`);
-		if (typeof content !== "string") throw new BadRequestError(`${path} must be text`);
-		total += sizeOfFile(content);
-	}
-	if (Object.keys(files).length > 50 || total > 10_000_000) throw new BadRequestError("A skill has up to 50 files and 10 MB");
-	return files;
 }

@@ -70,7 +70,7 @@ In the API, in storage and in code, apps still go by their older name, artifacts
 
 ## The agent's workflow
 
-Agents discover and load the built-in `computer-apps` and `shared-documents` skills through `read_skill`. They create and edit ordinary files in an authorized computer shell, build static apps there, and use `pim app open/list/inspect` and `pim open` for reusable links. Conditional `pim files read/write` preserves participating shared-file revisions. There are no Notes-specific model tools or static persisted-artifact creation/read/list/show tools.
+Agents find the built-in `computer-apps` and `shared-documents` skills in `/workspace/skills` (listed in their prompt) and read them with `file_read`. They create and edit ordinary files in an authorized computer shell, build static apps there, and use `pim app open/list/inspect` and `pim open` for reusable links. Conditional `pim files read/write` preserves participating shared-file revisions. There are no Notes-specific model tools or static persisted-artifact creation/read/list/show tools.
 
 Backend apps retain separate lifecycle tools: `app_deploy` builds from a computer folder, `app_backends` lists only backend apps, and `app_logs`/`app_stop` inspect and stop them. Their durable artifact URLs remain usable. Static persisted artifact APIs below are compatibility for existing apps and links, not a specialized model tool family.
 

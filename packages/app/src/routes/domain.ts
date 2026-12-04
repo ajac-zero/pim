@@ -6,7 +6,7 @@ const int = (v: string | null, fallback: number) => (v === null ? fallback : Num
 const none = (): Reply => ({ status: 200, body: { ok: true } });
 
 /**
- * The `/api/*` surface over the domain services: agents and skills, memory, schedules, triggers, providers, connectors, usage, apps,
+ * The `/api/*` surface over the domain services: agents, memory, schedules, triggers, providers, connectors, usage, apps,
  * circles and sharing, people, templates, and account export and deletion. Every handler is one bounded service call.
  */
 export const domainRoutes: Route[] = [
@@ -39,7 +39,7 @@ export const domainRoutes: Route[] = [
 	}),
 	route("GET", "/api/shared/:owner/:link", async ({ app, params }) => ({ status: 200, body: await app.sharing.readSharedChat(params[0]!, params[1]!), headers: { "cache-control": "public, max-age=60", "x-robots-tag": "noindex" } })),
 
-	// ---- agents and skills ----
+	// ---- agents ----
 	route("GET", "/api/agents", async ({ app, principal }) => ok({ agents: await app.agents.list(await principal()) })),
 	route("POST", "/api/agents", async ({ app, principal, json }) => ok(await app.agents.create(await principal(), (await json()) as never), 201)),
 	route("POST", "/api/agents/adopt-default", async ({ app, principal }) => ok({ agent: await app.agents.adoptDefault(await principal()) })),
@@ -54,20 +54,6 @@ export const domainRoutes: Route[] = [
 	route("POST", "/api/agents/:id/publish", async ({ app, principal, params, json }) => ok(await app.sharing.publishTemplate(await principal(), params[0]!, (await json()).title), 201)),
 	route("DELETE", "/api/agents/:id/publish", async ({ app, principal, params }) => (await app.sharing.unpublishTemplate(await principal(), params[0]!), none())),
 	route("PUT", "/api/admin/default-agent", async ({ app, principal, json }) => (await app.agents.setDefaultTemplate(await principal(), (await json()).templateId ?? null), none())),
-	route("GET", "/api/skills", async ({ app, principal }) => ok({ skills: await app.agents.listSkills(await principal()) })),
-	route("POST", "/api/skills", async ({ app, principal, json }) => ok(await app.agents.createSkill(await principal(), (await json()) as never), 201)),
-	route("GET", "/api/skills/:name", async ({ app, principal, params }) => ok(await app.agents.getSkill(await principal(), params[0]!))),
-	route("PUT", "/api/skills/:name", async ({ app, principal, params, json }) => ok(await app.agents.updateSkill(await principal(), params[0]!, (await json()) as never))),
-	route("DELETE", "/api/skills/:name", async ({ app, principal, params }) => (await app.agents.deleteSkill(await principal(), params[0]!), none())),
-	route("GET", "/api/skills/:name/versions/:version", async ({ app, principal, params }) => ok(await app.agents.skillVersion(await principal(), params[0]!, int(params[1]!, 0)))),
-	route("GET", "/api/skills/:name/versions/:version/file", async ({ app, principal, params, url }) => {
-		const v = await app.agents.skillVersion(await principal(), params[0]!, int(params[1]!, 0));
-		const path = url.searchParams.get("path") ?? "";
-		const text = path === "SKILL.md" ? v.body : v.files[path];
-		if (text === undefined) throw new NotFoundError("No such file");
-		return { status: 200, headers: { "content-type": "text/plain; charset=utf-8" }, raw: text };
-	}),
-	route("POST", "/api/skills/:name/restore", async ({ app, principal, params, json }) => ok(await app.agents.restoreSkill(await principal(), params[0]!, Number((await json()).version)))),
 
 	// ---- memory, schedules ----
 	route("GET", "/api/memory/log", async ({ app, principal, url }) => {

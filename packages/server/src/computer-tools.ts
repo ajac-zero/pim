@@ -37,6 +37,8 @@ const DEFAULT_COMMAND_MS = 120_000;
 const MAX_COMMAND_MS = 600_000;
 const COMMAND_OUTPUT_BYTES = 64_000;
 const DRIVER_CALL_MS = 120_000;
+/** What `pim skills` waits for: the computer may fetch the built-in skills from Pim first. */
+const SKILLS_CALL_MS = 60_000;
 const MAX_READ = 1_048_576;
 /** What `file_read` takes of a file: it shows 60,000 characters at most, and an answer this size passes a message bus left at NATS's default 1 MB limit. */
 const MAX_TEXT_READ = 524_288;
@@ -389,6 +391,12 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 									result = { text: Buffer.from(file.data, "base64").toString("utf8"), revision: file.revision };
 								} else if (request.operation === "file-write") {
 									result = await app.relay.call(p, "files", "static_write", { root: posix.dirname(request.path), path: posix.basename(request.path), text: request.text, expectedRevision: request.expectedRevision });
+								} else if (request.operation === "skills-list") {
+									result = await app.relay.call(p, "files", "skills_status", {}, SKILLS_CALL_MS);
+								} else if (request.operation === "skills-sync") {
+									result = await app.relay.call(p, "files", "skills_sync", {}, SKILLS_CALL_MS);
+								} else if (request.operation === "skills-reset") {
+									result = await app.relay.call(p, "files", "skills_reset", { name: request.name }, SKILLS_CALL_MS);
 								} else if (request.operation === "list") result = { apps: await app.computerApps.list(p) };
 								else if (request.operation === "inspect") result = await app.computerApps.inspect(p, request.root);
 								else {

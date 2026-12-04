@@ -214,7 +214,7 @@ describe("withdrawing what hangs on a chat", () => {
 	});
 });
 
-describe("memories and skills", () => {
+describe("memories", () => {
 	it("recalls by regex within scopes, zooms into blocks, forgets and moves", async () => {
 		const a = await f.app.memories.remember(u.principal, "agent-1", "Coffee", "likes oat milk\nno sugar\nstrong");
 		await f.app.memories.remember(u.principal, "everyone", "Tea", "green tea");

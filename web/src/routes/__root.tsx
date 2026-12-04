@@ -292,12 +292,11 @@ function usePimEvents() {
     pimClient.handlers = {
       onActivity: () => {
         queryClient.invalidateQueries({ queryKey: ["sessions"] });
-        // A run may have made an agent, saved a skill, written files, or used the browser.
+        // A run may have made an agent, written files, or used the browser.
         queryClient.invalidateQueries({ queryKey: ["agents"] });
         queryClient.invalidateQueries({ queryKey: ["files"] });
         queryClient.invalidateQueries({ queryKey: ["browser"] });
         queryClient.invalidateQueries({ queryKey: ["terminal"] });
-        queryClient.invalidateQueries({ queryKey: ["skills"] });
         // Or made or changed a trigger, such as by scheduling work, or taken one of its runs; whether triggers exist doesn't change.
         for (const part of ["list", "one", "runs"]) {
           queryClient.invalidateQueries({ queryKey: ["triggers", part] });
@@ -415,13 +414,6 @@ function usePimEvents() {
             queryClient.invalidateQueries({ queryKey: ["apps"] });
           if (approval.action === "add_custom_connector")
             queryClient.invalidateQueries({ queryKey: ["app-directory"] });
-        }
-        if (
-          approval.action === "write_skill" &&
-          approval.status === "approved"
-        ) {
-          queryClient.invalidateQueries({ queryKey: ["skills"] });
-          queryClient.invalidateQueries({ queryKey: ["agents"] });
         }
         if (approval.requestedBy) {
           // Someone in a circle asked: their request waits in Sharing.

@@ -348,7 +348,6 @@ export class Sharing {
 			account: { username: account!.username, role: account!.role },
 			profile: await this.profile(p),
 			agents: await take("SELECT id, name, instructions, emoji, color, config, created_at FROM pim_app.agents WHERE deleted_at IS NULL"),
-			skills: await take("SELECT name, description, body, files, version FROM pim_app.skills"),
 			memories: await take("SELECT id, scope, title, body, created_at FROM pim_app.memories WHERE deleted_at IS NULL"),
 			goals: await take("SELECT g.id, g.title, g.status, (SELECT coalesce(jsonb_agg(jsonb_build_object('title', s.title, 'done', s.done) ORDER BY s.position), '[]') FROM pim_app.goal_steps s WHERE s.goal_id = g.id) AS steps FROM pim_app.goals g"),
 			schedules: await take("SELECT id, kind, spec, target, prompt, enabled FROM pim_app.schedules"),

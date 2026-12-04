@@ -164,7 +164,7 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 			emoji: O(S({ description: "One emoji shown as its icon, such as 🏃 for a running coach." })),
 			color: O(color),
 			model: O(Type.Object({ provider: S(), id: S() })),
-			skills: O(strings),
+			skills: O(Type.Array(S(), { description: "Names of the skills in /workspace/skills it is told of, and no others. Leave it out, or empty, for every skill there is." })),
 			delegates: O(strings),
 		}),
 		async (app, call, a) => {
@@ -196,7 +196,7 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 			color: O(color),
 			icon: O(Type.Union([S(), Type.Null()], { description: `An image shown as the icon in place of the emoji: a PNG, JPEG, WebP or GIF of at most ${MAX_ICON_BYTES / 1024} KB, as a path in the person's files, such as /workspace/images/coach.png, or the http(s) URL of an image on the web. null removes it, to show the emoji again.` })),
 			model: O(Type.Object({ provider: S(), id: S() })),
-			skills: O(strings),
+			skills: O(Type.Array(S(), { description: "Names of the skills in /workspace/skills it is told of, and no others. Leave it out, or empty, for every skill there is." })),
 			delegates: O(strings),
 		}),
 		async (app, call, a) => {

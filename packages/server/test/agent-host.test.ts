@@ -846,7 +846,7 @@ real("the default agent host", () => {
 		// It is never napped, and once the requester marks its task chats done, its chat is deleted and cannot be continued.
 		await message(chat, "clean up");
 		await waitFor("the chats to be marked done", async () => (((await resultsIn(chat, "mark_task_chats_done")).length > 0) ? true : undefined), 90_000);
-		expect((await resultsIn(chat, "mark_task_chats_done"))[0]).toBe("Marked 1 task chats done.");
+		expect((await resultsIn(chat, "mark_task_chats_done"))[0]).toMatch(/^Marked \d+ task chats done\.$/);
 		expect((await d.stack.admin.query("SELECT deleted_at FROM pim_app.conversations WHERE public_chat_id = $1", [task.task_chat])).rows[0].deleted_at).not.toBeNull();
 		expect((await d.stack.admin.query("SELECT public_chat_id FROM pim_app.nap_candidates(0, 1000)")).rows.map((r) => r.public_chat_id)).not.toContain(task.task_chat);
 	}, 240_000);

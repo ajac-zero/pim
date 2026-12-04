@@ -16,7 +16,7 @@ import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { Actor } from "@pim/forge/authz";
 import { BRANCH_OR_COMMIT, COMMIT, MAX_DIFF_CHARS, MAX_TEST_RUNS, brief, diffText, latestTests, listing, testRun, threadArg } from "./coding-tools.ts";
 import type { RelayBus } from "@pim/app/relay";
-import { computerTools, filesPath } from "./computer-tools.ts";
+import { computerTools } from "./computer-tools.ts";
 import { type ImageSources, imageTools } from "./image-tools.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
 import type { EnvelopeCrypto } from "@pim/contracts/platform";
@@ -25,19 +25,12 @@ import { chatApps, connectorToolset, type Transport } from "./connector-tools.ts
 import { watchOps } from "./watch-tools.ts";
 import { canvasTools } from "./canvas-tools.ts";
 import { connectorAdminTools } from "./connector-admin-tools.ts";
-import { builtinSkill } from "./builtin-skills.ts";
-import { readSkillFolder, readSkillFromFiles } from "./skill-sources.ts";
-import { resolveWriter } from "./skill-tools.ts";
 import { ADMIN_TOOL_NAMES, adminTools, operatorRefusal } from "./admin-tools.ts";
 import { HOSTOPS_EXTENSION, HOSTOPS_TOOL_NAMES } from "./hostops/tools.ts";
-import { rosterOf, teamTools } from "./agent-team-tools.ts";
-import { recordResult } from "./tool-approval.ts";
+import { teamTools } from "./agent-team-tools.ts";
 import { chatTools } from "./chat-tools.ts";
 import { triggerTools } from "./trigger-tools.ts";
-import { copiedFiles, listPersonFolder, readPersonFile, savePersonFile } from "./app-from-files.ts";
-import { bytesOf, isBinary, sizeOfFile, typeOfFile } from "@pim/app/app-files";
 import { memoryTools } from "./memory-tools.ts";
-import { skillTools } from "./skill-tools.ts";
 import { clipText, webTools } from "./web-tools.ts";
 import { MAX_WIDGETS, widgetNamesIn, WIDGET_FENCE } from "@pim/shared/widgets";
 import { plainReply, widgetMarkdown } from "./shared-chat.ts";
@@ -156,7 +149,7 @@ export function stoppable(tool: ToolRegistration, timeoutMs = 600_000): ToolRegi
 }
 
 /** What a guest's agent, and a bot's visitor's chat in the host's space, may use: its own memory and the clock, and a guest's calls to the host's shared tools. */
-const GUEST_TOOLS = new Set(["current_time", "note", "recall", "zoom", "forget", "move_memory", "read_skill", "read_skill_file", "guest_tools", "guest_call"]);
+const GUEST_TOOLS = new Set(["current_time", "note", "recall", "zoom", "forget", "move_memory", "guest_tools", "guest_call"]);
 const VISIT_TOOLS = new Set(["current_time"]);
 /** What a guest's agent uses to reach the host's shared tools; no other agent has them. */
 const GUEST_CALL_TOOLS = ["guest_tools", "guest_call"];
@@ -174,7 +167,7 @@ export const ADMIN_EXTENSION = "pim-admin";
  * at any time. Everything an agent uses in most chats stays offered (memory, files and the shell, skills, `fetch_url`, delegation, connectors), as do the few tools of a guest.
  */
 const DEFERRED_PREFIXES = ["hostops_", "admin_", "ui_", "coding_", "desktop_", "browser_", "canvas_", "app_"];
-const DEFERRED_TOOLS = new Set(["pim_diagnostics", "pim_health", "trigger", "trigger_computer_grant", "generate_image", "create_agent", "update_agent", "read_chat", "write_skill", "install_skill", "move_memory", "create_memory_scope", "share_memory_scope", "find_connector", "list_connectors", "connect_connector", "manage_connectors", "add_custom_connector", "http_request"]);
+const DEFERRED_TOOLS = new Set(["pim_diagnostics", "pim_health", "trigger", "trigger_computer_grant", "generate_image", "create_agent", "update_agent", "read_chat", "move_memory", "create_memory_scope", "share_memory_scope", "find_connector", "list_connectors", "connect_connector", "manage_connectors", "add_custom_connector", "http_request"]);
 export const isDeferred = (tool: string): boolean => DEFERRED_TOOLS.has(tool) || DEFERRED_PREFIXES.some((prefix) => tool.startsWith(prefix));
 
 /** A namespace of `codemode` (the tools an extension brings), and which tools are in it. The description is what the model reads of it in the prompt, even while its tools are not offered. */
@@ -184,7 +177,7 @@ const prefixed = (...prefixes: string[]) => (tool: string) => prefixes.some((pre
 export const TOOL_GROUPS: readonly ToolGroup[] = [
 	{ name: "files", description: "The person's files and shell: read, list, find, search, write, edit and delete files, and run commands on their computer.", owns: (tool) => tool === "shell" || tool.startsWith("file_") },
 	{ name: "memory", description: "Long-term memory: keep, recall, open, forget and move memories, and make or share the scopes they are kept in.", owns: exactly("note", "recall", "zoom", "forget", "move_memory", "create_memory_scope", "share_memory_scope") },
-	{ name: "skills", description: "Skills: read one and its files, write one, or install one from GitHub or the person's files.", owns: exactly("read_skill", "read_skill_file", "write_skill", "install_skill") },
+	{ name: "skills", description: "Skills a connector publishes: read one and its files. The person's own skills are files in /workspace/skills.", owns: exactly("read_skill", "read_skill_file") },
 	{ name: "connectors", description: "The person's connectors: see the tools of the ones they have and call them, find, connect, add and manage connectors.", owns: exactly("connector_tools", "connector_call", "find_connector", "list_connectors", "connect_connector", "manage_connectors", "add_custom_connector") },
 	{ name: "web", description: "The web: fetch a page as text, and make HTTP requests that change something (asked first).", owns: exactly("fetch_url", "http_request") },
 	{ name: "coding", description: "Coding threads: start a coding agent on a Git repository, read what it did, steer it and stop it.", owns: prefixed("coding_") },
@@ -282,7 +275,6 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	const O = Type.Optional;
 	const strings = Type.Array(Type.String());
 	const anyObject = Type.Record(Type.String(), Type.Any());
-	const copied = (app: App, call: Call, list: { path: string; from_file: string }[] | undefined) => copiedFiles({ ownerId, app, relay: deps.relay }, call.p, list);
 
 	const tools: ToolRegistration[] = [
 		// Mail goes to the person's own inbox, and only there: not from a chat with someone else's agent. The chat shows the call as an email sent.
@@ -347,75 +339,16 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 			return json({ utc: now.toISOString(), timeZone: zone, local: now.toLocaleString("en-US", { timeZone: zone, dateStyle: "full", timeStyle: "long" }) });
 		}, "safe"),
 
-		// Skills.
-		read("read_skill", "Read a skill's instructions and the names of its files: one of the person's own, or one that comes with Pim, by its name alone; or one a connected connector publishes (listed under the connector in your prompt), by its name and the connector's.", Type.Object({ name: S(), connector: O(S({ description: "The connector that publishes the skill; leave out for one of your own or Pim's." })) }), async (app, call, a) => {
+		// Skills a connector publishes. The person's own, and Pim's, are folders in /workspace/skills that an agent reads with `file_read`.
+		read("read_skill", "Read the instructions of a skill a connected connector publishes (listed under the connector in your prompt), by its name and the connector's, with the names of its files. Skills in /workspace/skills are read with file_read.", Type.Object({ name: S(), connector: S({ description: "The connector that publishes the skill." }) }), async (app, call, a) => {
 			// A guest's chat, or a visit, works with none of the owner's connectors.
-			if (a.connector !== undefined && (await toolsAllowed(app, ownerId, call.chat)) !== null) return text("This chat works with none of its owner's connectors.", true);
-			if (a.connector !== undefined) return connectors.skills.read((await chatApps(runtime, ownerId, call.chat)).apps, a.connector, a.name);
-			const s = await app.agents.getSkill(call.p, a.name).catch((error) => {
-				if (builtinSkill(a.name)) return undefined;
-				throw error;
-			});
-			if (!s) return text(`${builtinSkill(a.name)!.instructions}\n\nFiles: none`);
-			return text(`Skill ${a.name}, version ${s.version}:\n${s.body}\n\nFiles: ${Object.keys(s.files ?? {}).join(", ") || "none"}`);
+			if ((await toolsAllowed(app, ownerId, call.chat)) !== null) return text("This chat works with none of its owner's connectors.", true);
+			return connectors.skills.read((await chatApps(runtime, ownerId, call.chat)).apps, a.connector, a.name);
 		}),
-		read("read_skill_file", "Read one of a skill's supporting files, by its path relative to the skill, such as references/guide.md: one of yours by the skill's name alone, or a connector's skill with the connector's name too.", Type.Object({ name: S(), path: S(), connector: O(S({ description: "The connector that publishes the skill; leave out for one of your own." })), save_to: O(S({ description: "A path in the person's files, such as /workspace/scripts/convert.py, to copy one of your own skill's files to instead of reading it, replacing any file there: a script or a template, text or not." })) }), async (app, call, a) => {
-			if (a.connector !== undefined && (await toolsAllowed(app, ownerId, call.chat)) !== null) return text("This chat works with none of its owner's connectors.", true);
-			if (a.connector !== undefined) return connectors.skills.readFile((await chatApps(runtime, ownerId, call.chat)).apps, a.connector, a.name, a.path);
-			const skill = await app.agents.getSkill(call.p, a.name);
-			const path = String(a.path).replace(/^\.\//, "");
-			const file = (skill.files ?? {})[path];
-			if (file === undefined) return text(`${a.name} has no file ${a.path}. Its files: ${Object.keys(skill.files ?? {}).join(", ") || "none"}.`, true);
-			if (a.save_to !== undefined) {
-				try {
-					const saved = await savePersonFile({ ownerId, app, relay: deps.relay }, call.p, a.save_to, bytesOf(file));
-					return text(`Copied ${path} from the ${a.name} skill, version ${skill.version}, to ${saved.path} (${saved.size} bytes).`);
-				} catch (error) {
-					return text(`Not copied: ${error instanceof Error ? error.message : String(error)}`, true);
-				}
-			}
-			return isBinary(file) ? text(`(binary file, ${sizeOfFile(file)} bytes, ${typeOfFile(path)}): copy it to the person's files with save_to to use it.`) : text(file);
+		read("read_skill_file", "Read one of the supporting files of a skill a connected connector publishes, by its path relative to the skill, such as references/guide.md, with the skill's name and the connector's.", Type.Object({ name: S(), path: S(), connector: S({ description: "The connector that publishes the skill." }) }), async (app, call, a) => {
+			if ((await toolsAllowed(app, ownerId, call.chat)) !== null) return text("This chat works with none of its owner's connectors.", true);
+			return connectors.skills.readFile((await chatApps(runtime, ownerId, call.chat)).apps, a.connector, a.name, a.path);
 		}),
-		tool("install_skill", "Install a skill someone published, as one of your skills, when the person asks for it: a folder in the Agent Skills format with a SKILL.md and any files it uses, on GitHub (https://github.com/owner/repo/tree/ref/path) or in the person's files (/workspace/skills/name). A person approves it first, with the files it holds listed; what is installed is exactly what they approved, at the commit the folder is at now. To update one of your skills from its source, give its version as base_version. Only the person's majordomo can give agent, to install it for another of their agents.", Type.Object({ source: S({ minLength: 1, description: "The skill's folder on GitHub, such as https://github.com/owner/repo/tree/main/skills/name, or in the person's files, such as /workspace/skills/name." }), name: O(S()), base_version: O(Type.Integer({ minimum: 1, description: "To update one of your skills: its version, as read_skill gave it." })), agent: O(S({ description: "The id of another of the person's agents to install it for instead, from your_agents. Only their majordomo installs skills for other agents." })) }),
-			async (args, api) => {
-				const app = deps.app;
-				if (!app) return noApp();
-				const taskId = String(api.taskId);
-				try {
-					const chat = await deps.chatOf(api.conversationId);
-					const p = await principalOf(app, chat);
-					const files = { ownerId, app, relay: deps.relay };
-					const folder = String(args.source).startsWith("/") ? await readSkillFromFiles({ list: (dir) => listPersonFolder(files, p, dir), read: (path) => readPersonFile(files, p, path, 10_000_000) }, filesPath(args.source) ?? args.source) : await readSkillFolder(deps.fetch, args.source);
-					const name = args.name ?? folder.name;
-					// Who may install it, and for whom: an agent's own skills, or any agent's for the majordomo; an agent's switch for skills, in Tool permissions, off, and it installs none.
-					const who = await resolveWriter({ ownerId, runtime }, app, { chat, p, api, agentId: null, context: undefined }, name, args.agent);
-					if ("error" in who) return who.error;
-					if (who.existing && args.base_version !== undefined && args.base_version !== who.existing.version) return text(`${name} is at version ${who.existing.version} now, not ${args.base_version}: read it again before updating it.`, true);
-					const signal = (await runtime.read<{ payload: { approved?: boolean } }>(ownerId, "SELECT payload FROM pim_runtime.durable_signals WHERE owner_id = $1 AND task_id = $2 AND kind = 'approval' ORDER BY signal_id DESC LIMIT 1", [ownerId, taskId])).rows[0];
-					if (signal && signal.payload.approved !== true) return text(`A person did not approve this skill, so it was not installed.${await noteOn(app, ownerId, signal.payload)}`, true);
-					const filed = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT id, args FROM pim_app.approvals WHERE tool = 'skill:install' AND args->>'taskId' = $1 LIMIT 1", [taskId])).rows[0])) as { id: string; args: { commit?: string; hashes?: Record<string, string> } } | undefined;
-					if (!signal && !filed) {
-						const names = Object.keys(folder.hashes);
-						const summary = `Install the skill ${name}${who.target && who.by && who.target.id !== who.by.id ? ` for ${who.target.name}` : ""} from ${folder.source}: ${names.length} file${names.length === 1 ? "" : "s"} (${names.slice(0, 12).join(", ")}${names.length > 12 ? ", …" : ""})`;
-						const gate = await app.approvals.gate(p, { action: "skill:install", tool: "install_skill", resource: { source: folder.source.replace(/\/tree\/.*$/, "") }, ...(chat ? { chatId: chat } : {}), args: { taskId, callId: api.callId, source: folder.source, commit: folder.commit, name, hashes: folder.hashes, summary }, timeoutMs: 24 * 3600_000, onTimeout: "deny", explicit: true });
-						if (gate.outcome === "waiting") return { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
-					} else if (!signal) {
-						return { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
-					}
-					// What was approved is what is installed: the folder read again must be the one the person was shown.
-					if (filed?.args.hashes && JSON.stringify(Object.entries(filed.args.hashes).sort()) !== JSON.stringify(Object.entries(folder.hashes).sort())) return text("The skill's files are not the ones that were approved, so it was not installed. Ask again to see them.", true);
-					const kept = { ...folder.files, ".source": JSON.stringify({ source: folder.source, commit: folder.commit }) };
-					const exists = who.existing !== undefined;
-					await (exists ? app.agents.updateSkill(p, name, { description: folder.description, body: folder.body, files: kept, ...(args.base_version === undefined ? {} : { baseVersion: args.base_version }) }) : app.agents.createSkill(p, { name, description: folder.description, body: folder.body, files: kept }));
-					// An installed skill is one of the agent's it is for, which is what puts it in that agent's prompt.
-					if (who.target && !who.target.skills.includes(name)) await app.agents.update(p, who.target.id, { skills: [...who.target.skills, name] });
-					const done = `${exists ? "Saved a new version of" : "Installed"} the skill ${name}${who.target ? `, one of ${who.target.name}'s skills` : ""}, from ${folder.source}.`;
-					await recordResult(app, ownerId, "skill:install", taskId, done);
-					return text(done);
-				} catch (error) {
-					return text(error instanceof Error ? error.message : String(error), true);
-				}
-			}, "safe"),
 		// The web.
 		tool("http_request", "Make an HTTP request that may change something elsewhere (POST, PUT, PATCH, DELETE). It is sent once: if its outcome cannot be known, it is not sent again.", Type.Object({ method: Type.Union(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].map((m) => Type.Literal(m))), url: S(), headers: O(Type.Record(Type.String(), Type.String())), body: O(S()) }),
 			async (args, api) => {
@@ -476,10 +409,9 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	tools.push(...chatTools({ ownerId, read }));
 	// Triggers, typed, with the person's grant for a computer source (`./trigger-tools.ts`).
 	tools.push(...triggerTools({ ownerId, runtime, read, write, now: deps.now, watch: watchOps({ ownerId, runtime, watch: () => (deps.app && deps.crypto ? { app: deps.app, crypto: deps.crypto, transport, publicUrl: process.env.PIM_PUBLIC_URL, now: deps.now } : undefined) }) }));
-	// Memory and on-demand skills. Documents and static apps use the computer shell.
+	// Memory. Documents, static apps and skills use the computer shell and file tools.
 	tools.push(...webTools({ tool, fetch: deps.fetch, publicUrl }));
 	tools.push(...memoryTools({ ownerId, runtime, read, write }));
-	tools.push(...skillTools({ ownerId, runtime, read, copy: copied }));
 
 	// Coding: Forge, with the Authorizer deciding first whether this agent may.
 	/** `pi`, which runs in a sandbox pool, unless this deployment has no pool to run it in and can run Amp, whose orbs need none. */

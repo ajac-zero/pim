@@ -43,7 +43,7 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { chatgptCredentialStore, chatgptProvider, type ChatGPTRunnerOptions, type CredentialDb } from "./chatgpt-auth.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
 import { withStablePrefix } from "./stable-prefix.ts";
-import { agentsSection, ASSISTANT_INSTRUCTIONS, delegatesSection, identity, majordomoRole, MAX_TASK_DEPTH, pimbotRole, NO_CODING_SANDBOX_LINE, repliesSection, startedBySection, type Roster } from "./agent-prompts.ts";
+import { agentsSection, ASSISTANT_INSTRUCTIONS, skillsSection, type SkillIndexEntry, delegatesSection, identity, majordomoRole, MAX_TASK_DEPTH, pimbotRole, NO_CODING_SANDBOX_LINE, repliesSection, startedBySection, type Roster } from "./agent-prompts.ts";
 import { withoutSendToUser } from "./legacy-replies.ts";
 import { compactionModelHook } from "./compaction-model.ts";
 import { createFingerprinter } from "./request-fingerprint.ts";
@@ -65,7 +65,6 @@ type ProviderRow = { id: string; kind: string; config: Record<string, any>; secr
 export type RunnerContext = {
 	username: string | null;
 	agent: { id: string; name: string; instructions: string; config: Record<string, any>; /** The person's majordomo, which reads every scope. */ majordomo?: boolean } | null;
-	skills: { name: string; description: string }[];
 	memories: { id: string; scope: string; title: string }[];
 	contacts: { id: string; name: string; about: string }[];
 	fallbacks: ModelRef[];
@@ -671,6 +670,15 @@ export function createAgentHost(options: AgentHostOptions) {
 		const registry = createRegistry();
 		const deps: ToolDeps = { ownerId, partitionId: partition.partitionId, runtime: db, app: options.app, forge: options.forge, relay: options.relay, fetch: options.fetch ?? fetch, now, toolTimeoutMs: options.stallMs?.tool, crypto: options.crypto, allowPrivateConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", images: imageSources(ownerId), imagesOf: imageSources, chatOf: (conversationId) => publicChatId(ownerId, conversationId) };
 		const ctx = (conversationId: number | string) => publicChatId(ownerId, conversationId).then((chat) => readContext(ownerId, chat));
+		/** The skills in the owner's computer's `/workspace/skills`, which it indexes and keeps (`skills_list`), or null with no computer connected, or one too old to have them: the built-in ones are then the only skills told of. */
+		const computerSkills = async (ownerId: string): Promise<SkillIndexEntry[] | null> => {
+			try {
+				const computer = await acquireRemote(options.relay ? await options.relay().catch(() => null) : null, ownerId, "skills");
+				return (await computer.call<{ skills: SkillIndexEntry[] }>("skills_list", {}, 5_000)).skills;
+			} catch {
+				return null;
+			}
+		};
 		/** The brief of a visit to someone's space, null in every other chat. */
 		const visitOf = async (conversationId: number | string): Promise<VisitBrief | null> => {
 			const chat = await publicChatId(ownerId, conversationId).catch(() => null);
@@ -702,10 +710,11 @@ export function createAgentHost(options: AgentHostOptions) {
 				return roster?.startedBy ? startedBySection(roster.startedBy) : undefined;
 			}),
 			section("your_skills", async (input) => {
+				const chat = await publicChatId(ownerId, input.conversationId);
+				// A guest's chat, or a visit, has no file tools to read a skill with, and the skills are its owner's.
+				if (options.app && (await chatToolLimits(options.app, ownerId, chat).catch(() => undefined))?.allowed) return undefined;
 				const c = await ctx(input.conversationId);
-				// The person's own skills first; a built-in one is listed unless they have written one of the same name.
-				const skills = [...c.skills, ...BUILTIN_SKILLS.filter((b) => !c.skills.some((s) => s.name === b.name)).map(({ name, description }) => ({ name, description }))];
-				return `Skills you can load with read_skill:\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}`;
+				return skillsSection((await computerSkills(ownerId)) ?? BUILTIN_SKILLS.map(({ name, description }) => ({ name, description, path: `/workspace/skills/${name}/SKILL.md` })), c.agent?.config.skills);
 			}),
 			section("memory", async (input) => {
 				const visit = await visitOf(input.conversationId);

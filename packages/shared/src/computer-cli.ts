@@ -1,7 +1,7 @@
 /** The shell control channel carries requests, never credentials or caller identities. */
 export const PIM_CLI_EXIT = 75;
 const PREFIX = "PIM-CONTROL-1:";
-export const PIM_CLI_USAGE = "pim app open PATH [--data-root PATH] | pim app list [--json] | pim app inspect PATH [--json] | pim open DOCUMENT --with APP | pim files list PATH | pim files read PATH | pim files write PATH --expected REVISION --text TEXT";
+export const PIM_CLI_USAGE = "pim app open PATH [--data-root PATH] | pim app list [--json] | pim app inspect PATH [--json] | pim open DOCUMENT --with APP | pim files list PATH | pim files read PATH | pim files write PATH --expected REVISION --text TEXT | pim skills list [--json] | pim skills sync | pim skills reset NAME";
 
 /**
  * Installed in each authorized shell invocation, including the managed guest's POSIX shell. A request ends the command; the originating tool prints its result.
@@ -32,6 +32,9 @@ export type ComputerCliRequest =
  | { operation: "file-list"; path: string }
  | { operation: "file-read"; path: string }
  | { operation: "file-write"; path: string; expectedRevision: string; text: string }
+ | { operation: "skills-list" }
+ | { operation: "skills-sync" }
+ | { operation: "skills-reset"; name: string }
  | { operation: "list" }
  | { operation: "inspect"; root: string }
  | { operation: "open"; root: string; documentRoot?: string; document?: string };
@@ -59,10 +62,13 @@ export function computerCliRequest(stdout: string, exitCode: number | null): Com
  const [cwdRaw, ...raw] = decoded.slice(0, -1).split("\0");
  const cwd = pathOf(cwdRaw, "/workspace");
  const args = raw.slice();
- if (args[0] === "app" && ["list", "inspect"].includes(args[1] ?? "") && args.at(-1) === "--json") args.pop();
+ if (((args[0] === "app" && ["list", "inspect"].includes(args[1] ?? "")) || (args[0] === "skills" && args[1] === "list")) && args.at(-1) === "--json") args.pop();
  if (args[0] === "files" && args[1] === "list" && args.length === 3) return { operation: "file-list", path: pathOf(args[2], cwd) };
  if (args[0] === "files" && args[1] === "read" && args.length === 3) return { operation: "file-read", path: pathOf(args[2], cwd) };
  if (args[0] === "files" && args[1] === "write" && args.length === 7 && args[3] === "--expected" && args[5] === "--text" && args[4]) return { operation: "file-write", path: pathOf(args[2], cwd), expectedRevision: args[4], text: args[6]! };
+ if (args[0] === "skills" && args[1] === "list" && args.length === 2) return { operation: "skills-list" };
+ if (args[0] === "skills" && args[1] === "sync" && args.length === 2) return { operation: "skills-sync" };
+ if (args[0] === "skills" && args[1] === "reset" && args.length === 3 && /^[a-z0-9][a-z0-9-]*$/.test(args[2]!)) return { operation: "skills-reset", name: args[2]! };
  if (args[0] === "app" && args[1] === "list" && args.length === 2) return { operation: "list" };
  if (args[0] === "app" && args[1] === "inspect" && args.length === 3) return { operation: "inspect", root: pathOf(args[2], cwd) };
  if (args[0] === "app" && args[1] === "open" && (args.length === 3 || (args.length === 5 && args[3] === "--data-root"))) return { operation: "open", root: pathOf(args[2], cwd), ...(args[4] ? { documentRoot: pathOf(args[4], cwd) } : {}) };

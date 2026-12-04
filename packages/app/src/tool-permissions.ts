@@ -29,8 +29,6 @@ export const OWN_TOOLS: readonly OwnTool[] = [
 	{ tool: "browser_type", action: "computer:browser_submit", default: "on", description: "Press Enter in a field that sends a form in the agent's browser window" },
 	{ tool: "browser_upload", action: "computer:browser_submit", default: "on", description: "Upload your files to a page in the agent's browser window" },
 	{ tool: "http_request", action: "http:request", default: "on", description: "Send an HTTP request that may change something, such as calling an API or a webhook" },
-	{ tool: "write_skill", action: "skill:write", default: "ask", description: "Save a skill for an agent" },
-	{ tool: "install_skill", action: "skill:install", default: "ask", explicit: true, description: "Install a skill from a folder on the internet" },
 	{ tool: "app_deploy", action: "app:deploy", default: "ask", description: "Run an app's backend on your computer" },
 	{ tool: "share_memory_scope", action: "memory:share", default: "ask", description: "Let another agent read one of your named memory scopes" },
 	{ tool: "manage_connectors", action: "connector:manage", default: "ask", explicit: true, description: "Change which connectors an agent works with" },

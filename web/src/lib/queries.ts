@@ -58,13 +58,6 @@ export const agentPermissionsQuery = (agent: string) =>
     queryFn: () => pim.agentPermissions(agent),
   });
 
-/** Whether agents may write and install skills for an agent. */
-export const agentSkillsPermissionQuery = (agent: string) =>
-  queryOptions({
-    queryKey: ["permissions", "agent", agent, "skills"],
-    queryFn: () => pim.agentSkillsPermission(agent),
-  });
-
 export const circlesQuery = () =>
   queryOptions({ queryKey: ["circles"], queryFn: pim.circles });
 
@@ -244,24 +237,6 @@ export const sharedArtifactQuery = (host: string, id: string) =>
   queryOptions({
     queryKey: ["shared-artifacts", host, id],
     queryFn: () => pim.sharedArtifact(host, id),
-    retry: false,
-  });
-
-export const skillsQuery = () =>
-  queryOptions({ queryKey: ["skills"], queryFn: pim.skills });
-
-export const skillQuery = (name: string) =>
-  queryOptions({
-    queryKey: ["skills", name],
-    queryFn: () => pim.skill(name),
-    // A deleted skill answers 404: that's the answer, not a failure to retry.
-    retry: false,
-  });
-
-export const skillVersionQuery = (name: string, version: number) =>
-  queryOptions({
-    queryKey: ["skills", name, "versions", version],
-    queryFn: () => pim.skillVersion(name, version),
     retry: false,
   });
 

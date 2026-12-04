@@ -1,5 +1,5 @@
 /**
- * The approval a gated tool waits for, in one place for the tools that only ask a person before they change something in Pim (a skill written, a memory scope shared, a connector
+ * The approval a gated tool waits for, in one place for the tools that only ask a person before they change something in Pim (a memory scope shared, a connector
  * added): no outside effect to make once afterwards, so the decision is all there is. The call files an approval, parks, and is woken by the person's decision, which arrives as a
  * signal naming the approval, so a later gated call of the same task never takes an earlier one's answer for its own.
  */

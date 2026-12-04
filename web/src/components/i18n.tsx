@@ -60,14 +60,6 @@ const translations = {
     toolsOf: "{name}'s tools",
     agentToolsHint:
       "Every tool starts off. {name} uses a tool that is On without asking you, asks you first for one set to Ask, and can't use one that is Off, which isn't even shown to its model.",
-    agentSkills: "Skills",
-    writeSkills: "Write and install skills",
-    writeSkillsHint:
-      "{name} can save how you want work done as a skill, or install one someone published. Whether you're asked first follows write_skill in Tool permissions and your approval policy. Off, no agent changes its skills, your majordomo included.",
-    writeSkillsHintMajordomo:
-      "{name} can save how you want work done as a skill, or install one someone published, for itself or for your other agents whose skills are on. Whether you're asked first follows write_skill in Tool permissions and your approval policy.",
-    writeSkillsUnavailable:
-      "Couldn't load whether {name} can write skills: {error}",
     destructiveTool: "Can delete",
     agentToolChanged:
       "The connector changed this tool since you set it to On, so it asks first until you choose again.",
@@ -1086,31 +1078,6 @@ const translations = {
     artifactUnchanged: "Nothing changed, so no new version",
     artifactAsk: "Ask Pim to change this",
     artifactEditedBy: "v{version} · yours · {date}",
-    skills: "Skills",
-    noSkills:
-      "None yet. Ask an agent to remember how you want something done, and its skill appears here.",
-    allSkills: "All skills",
-    skillHistory: "Version",
-    skillVersion: "Version {version}",
-    skillLatestVersion: "Latest",
-    skillAuthor: "Author",
-    skillAuthorYou: "You",
-    skillDate: "Date",
-    skillSource: "Source",
-    skillUsedBy: "Agents that use it",
-    skillUsedByHint:
-      "Their chats list it, and they load it before the work it describes.",
-    skillInstructions: "Instructions",
-    skillFiles: "Files",
-    skillRestore: "Restore this version",
-    skillRestored: "Version {from} restored as version {version}",
-    skillDelete: "Delete skill",
-    skillDeleteConfirm:
-      'Delete the skill "{name}" and every version of it? Agents that use it stop seeing it.',
-    skillDeleted: "This skill was deleted.",
-    skillDeletedToast: "Skill deleted",
-    skillVersionMissing: "This skill has no version {version}.",
-    skillLatest: "Open the latest, version {version}",
     loading: "Loading…",
     open: "Open",
     settingsGeneral: "General",
@@ -2265,14 +2232,6 @@ const translations = {
     toolsOf: "Herramientas de {name}",
     agentToolsHint:
       "Todas las herramientas empiezan desactivadas. {name} usa sin preguntarte una herramienta Activada, te pregunta antes en una en Preguntar, y no puede usar una Desactivada, que ni siquiera se muestra a su modelo.",
-    agentSkills: "Habilidades",
-    writeSkills: "Escribir e instalar habilidades",
-    writeSkillsHint:
-      "{name} puede guardar cómo quieres que se haga un trabajo como una habilidad, o instalar una que alguien publicó. Si te pregunta antes depende de write_skill en Permisos de herramientas y de tu política de aprobación. Desactivado, ningún agente cambia sus habilidades, ni siquiera tu mayordomo.",
-    writeSkillsHintMajordomo:
-      "{name} puede guardar cómo quieres que se haga un trabajo como una habilidad, o instalar una que alguien publicó, para sí o para tus otros agentes que tengan las habilidades activadas. Si te pregunta antes depende de write_skill en Permisos de herramientas y de tu política de aprobación.",
-    writeSkillsUnavailable:
-      "No se pudo cargar si {name} puede escribir habilidades: {error}",
     destructiveTool: "Puede borrar",
     agentToolChanged:
       "El conector cambió esta herramienta desde que elegiste Activada, así que pregunta antes hasta que elijas de nuevo.",
@@ -3260,31 +3219,6 @@ const translations = {
     artifactVersionMissing: "Esta app no tiene la versión {version}.",
     artifactLatest: "Abrir la última, versión {version}",
     artifactDeletedToast: "App borrada",
-    skills: "Habilidades",
-    noSkills:
-      "Aún no hay ninguna. Pídele a un agente que recuerde cómo quieres que haga algo y su habilidad aparecerá aquí.",
-    allSkills: "Todas las habilidades",
-    skillHistory: "Versión",
-    skillVersion: "Versión {version}",
-    skillLatestVersion: "La última",
-    skillAuthor: "Autor",
-    skillAuthorYou: "Tú",
-    skillDate: "Fecha",
-    skillSource: "Origen",
-    skillUsedBy: "Agentes que la usan",
-    skillUsedByHint:
-      "Sus chats la muestran, y la cargan antes del trabajo que describe.",
-    skillInstructions: "Instrucciones",
-    skillFiles: "Archivos",
-    skillRestore: "Restaurar esta versión",
-    skillRestored: "La versión {from} se restauró como versión {version}",
-    skillDelete: "Borrar habilidad",
-    skillDeleteConfirm:
-      '¿Borrar la habilidad "{name}" y todas sus versiones? Los agentes que la usan dejan de verla.',
-    skillDeleted: "Esta habilidad se borró.",
-    skillDeletedToast: "Habilidad borrada",
-    skillVersionMissing: "Esta habilidad no tiene la versión {version}.",
-    skillLatest: "Abrir la última, versión {version}",
     artifactNavigated:
       "Esta app intentó abrir otra página, así que Pim dejó de mostrarla. Lo que pusiera en la dirección de esa página puede haberse enviado.",
     artifactShowAgain: "Mostrarla de nuevo",

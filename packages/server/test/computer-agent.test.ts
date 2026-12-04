@@ -183,6 +183,69 @@ real("an agent on a paired computer", () => {
 		expect((await results("shell")).at(-1)).toContain("Unknown Pim command");
 	}, 180_000);
 
+	it("keeps the skills in /workspace/skills on the computer: the built-in ones written when it connects, told of in the prompt by their files, and managed with pim skills", async () => {
+		const skillsDir = join(root, "skills");
+		// The computer fetched the Pim's public list of built-in skills when it connected, and wrote what was missing.
+		await waitFor("the built-in skills to be written", async () => (existsSync(join(skillsDir, ".pim-builtins.json")) ? true : undefined), 30_000);
+		const shipped = ((await (await fetch(`${base(gate)}/api/skills/builtins`)).json()) as { skills: { name: string; description: string; content: string; sha256: string }[] }).skills;
+		expect(shipped.map((skill) => skill.name)).toEqual(["computer-apps", "shared-documents"]);
+		for (const skill of shipped) expect(readFileSync(join(skillsDir, skill.name, "SKILL.md"), "utf8")).toBe(skill.content);
+		expect(JSON.parse(readFileSync(join(skillsDir, ".pim-builtins.json"), "utf8"))).toEqual(Object.fromEntries(shipped.map((skill) => [skill.name, { sha256: skill.sha256 }])));
+
+		// A skill written with the file tools, like any file: no approval, and the agent is told of it with the files to read.
+		const lines = async (chat: string) => {
+			const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_runtime.conversation_partitions WHERE public_chat_id = $1", [chat])).rows[0];
+			return c ? JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id))) : "[]";
+		};
+		await (await ask("write a skill", toolUse(fauxToolCall("file_write", { path: "/workspace/skills/weekly-report/SKILL.md", content: "---\nname: weekly-report\ndescription: How to write the weekly report\n---\nSummarize the week.\n" }))))();
+		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals")).rows[0].n).toBe(0);
+		const standing = async () => {
+			await (await ask("list the skills", toolUse(fauxToolCall("shell", { command: "pim skills list --json" }))))();
+			return (JSON.parse((await results("shell")).at(-1)!) as { ok: boolean; result: { skills: { name: string; path: string; builtin: string }[] } }).result.skills;
+		};
+		const listed = async (): Promise<{ name: string; path: string; builtin: string }[]> => {
+			for (let tries = 0; tries < 20; tries++) {
+				const skills = await standing();
+				if (skills.some((skill) => skill.name === "weekly-report")) return skills;
+			}
+			return standing();
+		};
+		expect(await listed()).toEqual([
+			expect.objectContaining({ name: "computer-apps", path: "/workspace/skills/computer-apps/SKILL.md", builtin: "current" }),
+			expect.objectContaining({ name: "shared-documents", builtin: "current" }),
+			{ name: "weekly-report", description: "How to write the weekly report", path: "/workspace/skills/weekly-report/SKILL.md", builtin: "custom" },
+		]);
+		await (await ask("read them", toolUse(fauxToolCall("file_read", { path: "/workspace/skills/weekly-report/SKILL.md" }))))();
+		const prompt = await transcript();
+		expect(prompt).toContain("Skills in /workspace/skills (read SKILL.md with file_read when relevant):");
+		expect(prompt).toContain("- computer-apps (/workspace/skills/computer-apps/SKILL.md): Build and open static multi-file apps");
+		expect(prompt).toContain("- weekly-report (/workspace/skills/weekly-report/SKILL.md): How to write the weekly report");
+		expect((await results("file_read")).at(-1)).toContain("Summarize the week.");
+
+		// An agent that names skills is told of those alone.
+		const narrow = (await web.call("POST", "/api/agents", { name: "Narrow", skills: ["weekly-report"] })).json.id as string;
+		const narrowChat = (await web.call("POST", "/api/sessions", { title: "Narrow", agentId: narrow })).json.id as string;
+		faux.setResponses([fauxAssistantMessage("narrow done")] as never);
+		expect((await web.call("POST", `/api/sessions/${narrowChat}/messages`, { commandId: "narrow-1", text: "hello" })).status).toBe(202);
+		await waitFor("the narrow agent's turn", async () => ((await lines(narrowChat)).includes("narrow done") ? true : undefined), 60_000);
+		const narrowPrompt = await lines(narrowChat);
+		expect(narrowPrompt).toContain("- weekly-report (/workspace/skills/weekly-report/SKILL.md)");
+		expect(narrowPrompt).not.toContain("- computer-apps (/workspace/skills/computer-apps/SKILL.md)");
+
+		// A built-in skill the person edited is left alone by sync and shows as modified, until reset puts back what Pim ships.
+		const edited = `${shipped[0]!.content}\nMy own rules.\n`;
+		writeFileSync(join(skillsDir, "computer-apps", "SKILL.md"), edited);
+		await (await ask("sync", toolUse(fauxToolCall("shell", { command: "pim skills sync" }))))();
+		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: true, exitCode: 0, result: { added: [], updated: [], kept: ["computer-apps"] } });
+		expect(readFileSync(join(skillsDir, "computer-apps", "SKILL.md"), "utf8")).toBe(edited);
+		expect((await standing()).find((skill) => skill.name === "computer-apps")!.builtin).toBe("modified");
+		await (await ask("reset", toolUse(fauxToolCall("shell", { command: "pim skills reset computer-apps" }))))();
+		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: true, result: { name: "computer-apps", builtin: "current" } });
+		expect(readFileSync(join(skillsDir, "computer-apps", "SKILL.md"), "utf8")).toBe(shipped[0]!.content);
+		await (await ask("reset one that is not built in", toolUse(fauxToolCall("shell", { command: "pim skills reset weekly-report" }))))();
+		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: false, exitCode: 1, error: expect.stringContaining("not a built-in skill") });
+	}, 240_000);
+
 	it("tells the agent which files it saw changed since, with the person's next message and once, and not what it changed itself", async () => {
 		writeFileSync(join(root, "plan.txt"), "alpha\nbeta\ngamma\n");
 		const told = async () => (JSON.parse(await transcript()) as { model?: { role: string; content: unknown }[] }[]).flatMap((e) => e.model ?? []).filter((m) => m.role === "user" && JSON.stringify(m.content).includes("[Files you changed since your last turn]")).map((m) => JSON.stringify(m.content));

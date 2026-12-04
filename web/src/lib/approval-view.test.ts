@@ -96,10 +96,8 @@ describe("approvalView", () => {
   it("shows each file a request would save under its path, as code", () => {
     const view = approvalView({
       id: "a1",
-      action: "write_skill",
+      action: "save_files",
       args: {
-        by: "p_ada",
-        agent: "p_coach",
         name: "weekly-plan",
         files: [
           { path: "scripts/paces.js", content: "export const easy = 1;" },
@@ -119,9 +117,9 @@ describe("approvalView", () => {
           },
         ],
       },
-      summary: "Ada (Majordomo) saves a new skill for Coach: weekly-plan",
+      summary: "Save files for weekly-plan",
     });
-    // The summary names both agents; their ids stay out of the card.
+    // The summary names what is saved, so the card shows only the files.
     expect(view.fields).toEqual([
       {
         name: "scripts/paces.js",

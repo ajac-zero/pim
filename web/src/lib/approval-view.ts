@@ -138,14 +138,11 @@ export function approvalView(
   }
   // Pim's own actions summarize themselves; show what the summary leaves out,
   // and each file they would save as a field of its own, named by its path.
-  // A skill's summary names the agent asking and the agent it is for, whose ids are Pim's.
-  const named = action === "write_skill" ? ["by", "agent"] : [];
   const fields = isRecord(args)
     ? Object.entries(args)
         .filter(
-          ([name, value]) =>
+          ([, value]) =>
             value !== undefined &&
-            !named.includes(name) &&
             !(typeof value === "string" && summary.includes(value)),
         )
         .flatMap(([name, value]): ApprovalField[] =>

@@ -28,7 +28,6 @@ const SAVED = new Set(
     ["account"],
     ["computer"],
     ["artifacts"],
-    ["skills"],
     ["visits"],
     ["profile"],
   ].map((key) => JSON.stringify(key)),

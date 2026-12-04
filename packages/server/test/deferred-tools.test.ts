@@ -122,7 +122,7 @@ real("deferred tools and codemode", () => {
 		const second = { offered: offeredIn(two!), sections: sectionsIn(two!) };
 		// Everyday tools are there upfront, with the two that find the rest; the specialized ones are not.
 		expect(first.offered).toEqual(expect.arrayContaining(["note", "recall", "fetch_url", "shell", "file_read", "delegate", "connector_call", "tool_search", "codemode"]));
-		for (const name of ["http_request", "trigger", "coding_start", "app_deploy", "browser_open", "desktop_look", "canvas_open_file", "create_agent", "generate_image", "write_skill", "find_connector", "ui_state", "admin_read", "hostops_exec"]) expect(first.offered).not.toContain(name);
+		for (const name of ["http_request", "trigger", "coding_start", "app_deploy", "browser_open", "desktop_look", "canvas_open_file", "create_agent", "generate_image", "find_connector", "ui_state", "admin_read", "hostops_exec"]) expect(first.offered).not.toContain(name);
 		// tool_search names the match, and it is offered from the next request, after what was offered before.
 		expect((await resultsOf(admin, "tool_search")).at(-1)).toMatch(/Loaded 1 tool\.[^]*- http_request:/);
 		expect(second.offered).toEqual([...first.offered, "http_request"]);

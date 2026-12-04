@@ -124,6 +124,8 @@ export type Machine = {
 	readonly displays?: DisplayHost;
 	/** The backends of the space's apps that run here, or none where nothing supervises them (tests give their own). */
 	readonly apps?: Apps;
+	/** The skills in `/workspace/skills`: their index, and the built-in ones Pim ships (tests give their own). */
+	readonly skills?: Skills;
 	/** What each thread's commands printed, for the person to watch; none where nobody keeps it (tests give their own). */
 	readonly terminals?: Terminals;
 	readonly guestTerminals?: GuestTerminals;
@@ -945,7 +947,321 @@ async function staticReadFromPath(file: string, limit = 524_288) {
 	} finally { await handle.close(); }
 }
 
+/** Where the skills are, under `/workspace`, and the file that remembers which built-in version each one was last written from. */
+export const SKILLS_DIR = "skills";
+export const BUILTINS_FILE = ".pim-builtins.json";
+const MAX_SKILLS = 500;
+/** What is read of a SKILL.md to find its frontmatter. */
+const SKILL_HEAD_BYTES = 65_536;
+const SKILL_DESCRIPTION_CHARS = 1024;
+const BUILTIN_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+/** One skill of the index: what an agent sees of it before it reads its SKILL.md. */
+export type SkillEntry = { readonly name: string; readonly description: string; /** Where its SKILL.md is, as the space names it. */ readonly path: string };
+
+/** A built-in skill as the Pim ships it: its SKILL.md in full, and the SHA-256 of that text. */
+export type ShippedSkill = { readonly name: string; readonly description: string; readonly content: string; readonly sha256: string };
+
+/**
+ * How a skill stands against the built-in ones Pim ships: `current` is the shipped file, `outdated` is the shipped file of an earlier release that nobody changed, `modified` is a file
+ * someone changed (so it is left alone), `missing` is a built-in that is not on disk, and `custom` is a skill that is not a built-in.
+ */
+export type BuiltinStatus = "current" | "outdated" | "modified" | "missing" | "custom";
+
+/** The `name` and `description` of a SKILL.md's YAML frontmatter: plain, quoted and block scalars, which is what skills are written with. */
+export function skillFrontmatter(text: string): { name?: string; description?: string } {
+	const match = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+	if (!match) return {};
+	const lines = match[1]!.split(/\r?\n/);
+	const found: Record<string, string> = {};
+	for (let i = 0; i < lines.length; i++) {
+		const field = /^(name|description):[ \t]*(.*)$/.exec(lines[i]!);
+		if (!field) continue;
+		const key = field[1]!;
+		const raw = field[2]!.trim();
+		// What follows the key on later lines, as far as they are indented or empty.
+		const more: string[] = [];
+		while (i + 1 < lines.length && /^([ \t]+\S|[ \t]*$)/.test(lines[i + 1]!)) more.push(lines[++i]!.trim());
+		const block = /^([>|])[+-]?\d*$/.exec(raw);
+		let value: string;
+		if (block) value = more.join(block[1] === ">" ? " " : "\n");
+		else if (raw.startsWith('"')) value = (() => { try { return JSON.parse(raw) as string; } catch { return raw.replace(/^"|"$/g, ""); } })();
+		else if (raw.startsWith("'")) value = raw.replace(/^'|'$/g, "").replace(/''/g, "'");
+		else value = [raw.replace(/\s+#.*$/, ""), ...more].join(" ");
+		found[key] = value.replace(/\s+/g, " ").trim();
+	}
+	return { ...(found.name ? { name: found.name } : {}), ...(found.description ? { description: found.description } : {}) };
+}
+
+const skillStatus = (current: string | null, shipped: string | undefined, recorded: string | undefined): BuiltinStatus =>
+	shipped === undefined ? "custom" : current === null ? "missing" : current === shipped ? "current" : recorded !== undefined && current === recorded ? "outdated" : "modified";
+
+/**
+ * The skills in `/workspace/skills/<name>/SKILL.md`, which is where the Agent Skills standard keeps them: agents and the person read, write and run them there with the file tools and the
+ * shell, and this only indexes them for the prompt and keeps Pim's built-in skills in place. The index is kept in memory and goes stale only when `fs.watch` says something changed: on the
+ * folder of skills (a skill added or removed), on each skill's own folder (its SKILL.md edited), and on the workspace itself, for a `skills` folder that is made or deleted. It is read
+ * again on the next call after any of them, so a watcher that cannot be made, or one that goes quiet, costs only freshness.
+ *
+ * A built-in skill is written when it is missing, and replaced by a newer release only while the file is still the one this wrote last (`.pim-builtins.json` remembers its SHA-256):
+ * whoever edited a built-in skill keeps their version, until `reset`.
+ */
+export class Skills {
+	readonly #root: string;
+	readonly #shipped: () => Promise<readonly ShippedSkill[]>;
+	readonly #watchers = new Map<string, FSWatcher>();
+	#rootWatcher: FSWatcher | undefined;
+	#index: SkillEntry[] | undefined;
+	#dirty = true;
+	#scanning: Promise<void> | undefined;
+	#changing: Promise<unknown> = Promise.resolve();
+	#closed = false;
+
+	/** `shipped` gives the built-in skills of the Pim this computer belongs to, and fails where it can't be reached. */
+	constructor(root: string, shipped: () => Promise<readonly ShippedSkill[]>) {
+		this.#root = root;
+		this.#shipped = shipped;
+	}
+
+	get #dir(): string {
+		return path.join(this.#root, SKILLS_DIR);
+	}
+
+	/** Starts watching, and reads the index once. */
+	async start(): Promise<void> {
+		await this.list();
+	}
+
+	close(): void {
+		this.#closed = true;
+		this.#unwatch();
+		this.#rootWatcher?.close();
+		this.#rootWatcher = undefined;
+	}
+
+	/** Something may have changed in the folder of skills, which a file call of the space did. */
+	invalidate(): void {
+		this.#dirty = true;
+	}
+
+	/** The skills there are, by name. */
+	async list(): Promise<SkillEntry[]> {
+		while (this.#dirty || !this.#index) {
+			this.#scanning ??= this.#scan().finally(() => void (this.#scanning = undefined));
+			await this.#scanning;
+		}
+		return this.#index!.map((entry) => ({ ...entry }));
+	}
+
+	#watch(target: string): void {
+		if (this.#closed || this.#watchers.has(target)) return;
+		try {
+			const watcher = watch(target, { persistent: false }, () => void (this.#dirty = true));
+			// A folder that goes away ends its watcher; the next read of the index makes the ones that are still needed.
+			watcher.on("error", () => {
+				watcher.close();
+				if (this.#watchers.get(target) === watcher) this.#watchers.delete(target);
+				this.#dirty = true;
+			});
+			this.#watchers.set(target, watcher);
+		} catch {
+			// Not watched: the index is then read again by the file calls and `sync`, which is all the freshness it has.
+		}
+	}
+
+	#unwatch(): void {
+		for (const watcher of this.#watchers.values()) watcher.close();
+		this.#watchers.clear();
+	}
+
+	async #scan(): Promise<void> {
+		this.#dirty = false;
+		// The watchers are made before the folders are read, so a change in between marks the index stale again instead of being missed. The old ones watch folders that may be gone.
+		this.#unwatch();
+		if (!this.#rootWatcher && !this.#closed) {
+			try {
+				const watcher = watch(this.#root, { persistent: false }, (_event, name) => {
+					if (name === null || name === undefined || String(name) === SKILLS_DIR) this.#dirty = true;
+				});
+				watcher.on("error", () => {
+					watcher.close();
+					if (this.#rootWatcher === watcher) this.#rootWatcher = undefined;
+					this.#dirty = true;
+				});
+				this.#rootWatcher = watcher;
+			} catch {
+				// As above.
+			}
+		}
+		this.#watch(this.#dir);
+		const names = (await fs.readdir(this.#dir).catch(() => [] as string[])).filter((name) => !name.startsWith(".")).sort().slice(0, MAX_SKILLS);
+		const found: SkillEntry[] = [];
+		for (const folder of names) {
+			const home = path.join(this.#dir, folder);
+			if (!(await fs.stat(home).catch(() => null))?.isDirectory()) continue;
+			this.#watch(home);
+			const head = await readHead(path.join(home, "SKILL.md"));
+			if (head === null) continue;
+			const { name, description } = skillFrontmatter(head);
+			found.push({ name: name ?? folder, description: (description ?? "").slice(0, SKILL_DESCRIPTION_CHARS), path: `${WORKSPACE}/${SKILLS_DIR}/${folder}/SKILL.md` });
+		}
+		this.#index = found.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.path < b.path ? -1 : 1));
+	}
+
+	/** The built-in skills of this Pim, or null where it can't be asked. */
+	async #shippedOrNull(): Promise<readonly ShippedSkill[] | null> {
+		try {
+			return await this.#shipped();
+		} catch {
+			return null;
+		}
+	}
+
+	async #recorded(): Promise<Record<string, { sha256?: string }>> {
+		try {
+			const parsed = JSON.parse(await fs.readFile(path.join(this.#dir, BUILTINS_FILE), "utf8")) as unknown;
+			return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, { sha256?: string }>) : {};
+		} catch {
+			return {};
+		}
+	}
+
+	async #sha(name: string): Promise<string | null> {
+		try {
+			return sha256(await fs.readFile(path.join(this.#dir, name, "SKILL.md")));
+		} catch {
+			return null;
+		}
+	}
+
+	/** Every skill with how it stands against the built-in ones, and the built-in ones that are not on disk. Where Pim can't be asked what it ships, the ones this wrote earlier stand for it. */
+	async status(): Promise<(SkillEntry & { builtin: BuiltinStatus })[]> {
+		const recorded = await this.#recorded();
+		const shipped = await this.#shippedOrNull();
+		const known = new Map<string, string>(shipped ? shipped.map((s) => [s.name, s.sha256]) : Object.entries(recorded).flatMap(([name, entry]) => (entry.sha256 ? [[name, entry.sha256] as [string, string]] : [])));
+		const index = await this.list();
+		const folderOf = (entry: SkillEntry) => entry.path.split("/").at(-2)!;
+		const out: (SkillEntry & { builtin: BuiltinStatus })[] = [];
+		for (const entry of index) {
+			const folder = folderOf(entry);
+			out.push({ ...entry, builtin: skillStatus(await this.#sha(folder), known.get(folder), recorded[folder]?.sha256) });
+		}
+		for (const [name] of known) {
+			if (!index.some((entry) => folderOf(entry) === name)) {
+				const shipment = shipped?.find((s) => s.name === name);
+				out.push({ name, description: shipment?.description ?? "", path: `${WORKSPACE}/${SKILLS_DIR}/${name}/SKILL.md`, builtin: "missing" });
+			}
+		}
+		return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+	}
+
+	/** Runs `change` after the changes before it, so two syncs do not read and write the record of what was written at the same time. */
+	#serialized<T>(change: () => Promise<T>): Promise<T> {
+		const run = this.#changing.then(change, change);
+		this.#changing = run.catch(() => undefined);
+		return run;
+	}
+
+	async #write(skill: ShippedSkill, recorded: Record<string, { sha256?: string }>): Promise<void> {
+		if (!BUILTIN_NAME.test(skill.name)) throw new CallError(`${skill.name} is not a name a skill can have`, "EINVAL");
+		const home = path.join(this.#dir, skill.name);
+		await fs.mkdir(home, { recursive: true });
+		const bytes = Buffer.from(skill.content);
+		await replaceFile(path.join(home, "SKILL.md"), bytes);
+		recorded[skill.name] = { sha256: sha256(bytes) };
+	}
+
+	async #remember(recorded: Record<string, { sha256?: string }>): Promise<void> {
+		await fs.mkdir(this.#dir, { recursive: true });
+		await replaceFile(path.join(this.#dir, BUILTINS_FILE), Buffer.from(`${JSON.stringify(recorded, null, 2)}\n`));
+		this.#dirty = true;
+	}
+
+	/** Writes the built-in skills that are missing, and the ones whose file is still as it was written when a newer release has another; a skill someone changed is left as it is. */
+	sync(): Promise<{ added: string[]; updated: string[]; kept: string[] }> {
+		return this.#serialized(async () => {
+			const shipped = await this.#shipped();
+			const recorded = await this.#recorded();
+			const added: string[] = [];
+			const updated: string[] = [];
+			const kept: string[] = [];
+			for (const skill of shipped) {
+				if (!BUILTIN_NAME.test(skill.name)) continue;
+				const current = await this.#sha(skill.name);
+				const state = skillStatus(current, sha256(Buffer.from(skill.content)), recorded[skill.name]?.sha256);
+				if (state === "missing") {
+					await this.#write(skill, recorded);
+					added.push(skill.name);
+				} else if (state === "outdated") {
+					await this.#write(skill, recorded);
+					updated.push(skill.name);
+				} else if (state === "current") {
+					recorded[skill.name] = { sha256: current! };
+				} else kept.push(skill.name);
+			}
+			await this.#remember(recorded);
+			this.#dirty = true;
+			return { added, updated, kept };
+		});
+	}
+
+	/** Writes a built-in skill as Pim ships it, over whatever is there. */
+	reset(name: unknown): Promise<SkillEntry & { builtin: "current" }> {
+		return this.#serialized(async () => {
+			const skill = (await this.#shipped()).find((candidate) => candidate.name === name);
+			if (!skill) throw new CallError(`${String(name)} is not a built-in skill`, "EINVAL");
+			const recorded = await this.#recorded();
+			await this.#write(skill, recorded);
+			await this.#remember(recorded);
+			const entry = (await this.list()).find((candidate) => candidate.path === `${WORKSPACE}/${SKILLS_DIR}/${skill.name}/SKILL.md`);
+			return { ...(entry ?? { name: skill.name, description: skill.description, path: `${WORKSPACE}/${SKILLS_DIR}/${skill.name}/SKILL.md` }), builtin: "current" as const };
+		});
+	}
+}
+
+/** The first bytes of a file as text, or null where it is not a readable file. */
+async function readHead(file: string): Promise<string | null> {
+	let handle: fs.FileHandle | undefined;
+	try {
+		handle = await fs.open(file, "r");
+		if (!(await handle.stat()).isFile()) return null;
+		const { bytesRead, buffer } = await handle.read(Buffer.alloc(SKILL_HEAD_BYTES), 0, SKILL_HEAD_BYTES, 0);
+		return buffer.subarray(0, bytesRead).toString("utf8");
+	} catch {
+		return null;
+	} finally {
+		await handle?.close();
+	}
+}
+
+/** A file written whole or not at all: its new text is written beside it and renamed over it. */
+async function replaceFile(file: string, bytes: Buffer): Promise<void> {
+	const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+	try {
+		await fs.writeFile(temporary, bytes);
+		await fs.rename(temporary, file);
+	} catch (error) {
+		await fs.rm(temporary, { force: true });
+		throw error;
+	}
+}
+
+/** The built-in skills of the Pim at `url`, which it serves to anyone (they are the same in every space). */
+export async function fetchShippedSkills(url: string, fetcher: typeof fetch = fetch): Promise<ShippedSkill[]> {
+	const response = await fetcher(`${url.replace(/\/+$/, "")}/api/skills/builtins`, { signal: AbortSignal.timeout(30_000) });
+	if (!response.ok) throw new Error(`Pim answered ${response.status} to its built-in skills`);
+	const body = (await response.json()) as { skills?: unknown } | unknown[];
+	const list = Array.isArray(body) ? body : body.skills;
+	if (!Array.isArray(list)) throw new Error("Pim's built-in skills were not a list");
+	return list.flatMap((skill: { name?: unknown; description?: unknown; content?: unknown }) =>
+		typeof skill?.name === "string" && typeof skill.content === "string" ? [{ name: skill.name, description: typeof skill.description === "string" ? skill.description : "", content: skill.content, sha256: sha256(Buffer.from(skill.content)) }] : []);
+}
+
 type Args = Record<string, unknown>;
+
+const skillsOf = (machine: Machine): Skills => {
+	if (!machine.skills) throw new CallError("This computer doesn't keep skills. Update pim-computer.", "ENOSYS");
+	return machine.skills;
+};
 
 /** Answers one of the space's calls. */
 export async function handle(machine: Machine, op: string, args: Args): Promise<unknown> {
@@ -1004,6 +1320,14 @@ async function handleCall(machine: Machine, op: string, args: Args): Promise<unk
 				const result = await replace(virtual, file, { data }, expected, undefined, true);
 				return { ...result, revision: result.sha256 };
 			}
+			case "skills_list":
+				return { skills: await skillsOf(machine).list() };
+			case "skills_status":
+				return { skills: await skillsOf(machine).status() };
+			case "skills_sync":
+				return skillsOf(machine).sync();
+			case "skills_reset":
+				return skillsOf(machine).reset(args.name);
 			case "host_commands_list":
 			case "host_commands_add":
 			case "host_commands_remove": {
@@ -1191,7 +1515,10 @@ async function handleCall(machine: Machine, op: string, args: Args): Promise<unk
 	} catch (error) {
 		throw failure(error, at);
 	} finally {
-		if (op === "write" || op === "mkdir" || op === "rm" || op === "rename" || op === "static_write" || op === "static_mkdir") machine.workspaceChanged?.();
+		if (op === "write" || op === "mkdir" || op === "rm" || op === "rename" || op === "static_write" || op === "static_mkdir") {
+			machine.workspaceChanged?.();
+			machine.skills?.invalidate();
+		}
 	}
 }
 
@@ -3755,8 +4082,12 @@ async function main(): Promise<void> {
 	if (embedded) process.on("exit", () => embedded.stop());
 	else if (!owned) void ensureDisplayd(url, log);
 	const desktop = pimos && embedded ? primaryDesktop(displays) : undefined;
+	// The built-in skills are fetched from the Pim and written into /workspace/skills whenever this connects, and the folder is watched for the index agents read.
+	const skills = new Skills(root, () => fetchShippedSkills(url!));
+	void skills.start();
 	const machine: Machine = {
 		root,
+		skills,
 		exec: owned ? (args, cwd) => owned.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root),
 		...(managed ? {
 			backend: "unkernel" as const,
@@ -3810,6 +4141,10 @@ async function main(): Promise<void> {
 			socket.send(JSON.stringify(hello));
 			// The space answers "ping" without waking; it keeps the connection through proxies and NATs.
 			ping = setInterval(() => socket.send("ping"), 30_000);
+			void skills.sync().then(
+				({ added, updated }) => added.length + updated.length > 0 && log(`Built-in skills: ${[...added.map((name) => `added ${name}`), ...updated.map((name) => `updated ${name}`)].join(", ")}.`),
+				(error) => log(`Couldn't install the built-in skills (${(error as Error).message}); run 'pim skills sync' in a shell later.`),
+			);
 			triggers?.attach(socket);
 			pimosHooks?.relay.attach((message) => socket.readyState === WebSocket.OPEN && socket.send(message));
 		});

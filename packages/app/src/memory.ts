@@ -6,7 +6,7 @@ import type { Principal } from "@pim/contracts/identity";
 
 const MAX_NAMED_SCOPES = 20;
 
-/** Memories (scopes: agent-<id>, everyone, or a custom shared scope) and skills. */
+/** Memories (scopes: agent-<id>, everyone, or a custom shared scope). */
 export class Memories {
 	constructor(private readonly db: Db, private readonly authz = new Authorizer(db)) {}
 

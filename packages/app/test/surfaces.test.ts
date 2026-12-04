@@ -41,8 +41,8 @@ const mk = async (name: string) => {
 };
 const body = (o: unknown) => JSON.stringify(o);
 
-describe("agents and skills", () => {
-	it("keeps contacts and delegates inside the space, drops deleted agents from them, and versions skills", async () => {
+describe("agents", () => {
+	it("keeps contacts and delegates inside the space, drops deleted agents from them, and keeps the skills an agent is told of", async () => {
 		const u = await mk("agt");
 		const a = await app.agents.create(u.principal, { name: "Scout", instructions: "look around", emoji: "🔭", color: "blue" });
 		const b = await app.agents.create(u.principal, { name: "Writer" });
@@ -75,22 +75,10 @@ describe("agents and skills", () => {
 		const updated = await app.agents.update(u.principal, a.id, { contacts: [b.id], delegates: [b.id], model: { provider: "openai", id: "gpt-6.1-sol" }, emoji: null });
 		expect(updated).toMatchObject({ contacts: [b.id], delegates: [b.id], model: { provider: "openai", id: "gpt-6.1-sol" }, emoji: null, color: "blue" });
 
-		const skill = await app.agents.createSkill(u.principal, { name: "research", body: "# v1", files: { "notes/readme.md": "hi" } });
-		expect(skill.version).toBe(1);
-		await expect(app.agents.createSkill(u.principal, { name: "research" })).rejects.toMatchObject({ code: "skill_exists" });
-		await expect(app.agents.createSkill(u.principal, { name: "bad", files: { "../etc/passwd": "x" } })).rejects.toMatchObject({ status: 400 });
-		await app.agents.update(u.principal, a.id, { skills: ["research"] });
-		await expect(app.agents.update(u.principal, a.id, { skills: ["missing"] })).rejects.toMatchObject({ status: 400 });
-		await app.agents.updateSkill(u.principal, "research", { body: "# v2" });
-		expect((await app.agents.skillVersion(u.principal, "research", 1)).body).toBe("# v1");
-		const restored = await app.agents.restoreSkill(u.principal, "research", 1);
-		expect([restored.version, restored.body, restored.files]).toEqual([3, "# v1", { "notes/readme.md": "hi" }]);
-
-		// Over HTTP: the same, with the supporting file readable.
-		const res = await u.http("/api/skills/research/versions/1/file?path=notes/readme.md");
-		expect(await res.text()).toBe("hi");
-		await app.agents.deleteSkill(u.principal, "research");
-		expect((await app.agents.get(u.principal, a.id)).skills).toEqual([]);
+		// Skills are folders on the computer, so a name in an agent's list is kept as given, and only a list of names is refused.
+		expect((await app.agents.update(u.principal, a.id, { skills: ["research", "research", "not-written-yet"] })).skills).toEqual(["research", "not-written-yet"]);
+		await expect(app.agents.update(u.principal, a.id, { skills: "research" as never })).rejects.toMatchObject({ status: 400 });
+		expect((await u.http("/api/skills")).status).toBe(404);
 		await app.agents.remove(u.principal, b.id);
 		expect(await app.agents.get(u.principal, a.id)).toMatchObject({ contacts: [], delegates: [] });
 		expect((await u.http(`/api/agents/${b.id}`)).status).toBe(404);

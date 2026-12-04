@@ -1,7 +1,7 @@
 // The default agent host on the real stack: a Runner started without any `harnessOptions` runs a real Pim agent. The only thing given to it is a model provider (pi-ai's
 // faux one, as a deployment's own provider would be) and the databases the tools write through. The agent keeps memory, loads shell workflow skills, makes an
 // HTTP request that is sent at once and only once, and starts a coding thread under an admin's grant; every model call lands in the cost ledger.
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { fauxProvider } from "./support/faux.ts";
@@ -39,20 +39,6 @@ real("the default agent host", () => {
 	const prompts: string[] = [];
 	const sent: { url: string; method: string; headers: Record<string, string>; body: unknown }[] = [];
 	let failNext = false;
-	/** GitHub's side of install_skill: one repository at one commit, whose files the test can change. */
-	const github = { sha: "a".repeat(40), files: {} as Record<string, string>, redirectTo: undefined as string | undefined };
-	const serveGithub = (url: URL): Response | undefined => {
-		if (url.hostname === "api.github.com") {
-			if (github.redirectTo) return new Response(null, { status: 302, headers: { location: github.redirectTo } });
-			if (url.pathname.includes("/commits/")) return Response.json({ sha: github.sha });
-			if (url.pathname.includes("/git/trees/")) return Response.json({ tree: Object.entries(github.files).map(([path, content]) => ({ path, type: "blob", size: content.length })) });
-		}
-		if (url.hostname === "raw.githubusercontent.com") {
-			const file = github.files[decodeURIComponent(url.pathname.split("/").slice(4).join("/"))];
-			return file === undefined ? new Response("not found", { status: 404 }) : new Response(file);
-		}
-		return undefined;
-	};
 	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
 	/** A response that notes the prompt it was asked with. */
 	const efforts: unknown[] = [];
@@ -96,8 +82,6 @@ real("the default agent host", () => {
 				pollMs: 40,
 				providers: () => [faux.provider],
 				fetch: (async (url: string | URL, init?: RequestInit) => {
-					const github_ = serveGithub(new URL(String(url)));
-					if (github_) return github_;
 					// A page that names an image, and the image: what `send_to_user` may show only once a tool's result gave its address.
 					if (String(url) === "http://93.184.216.34/page") return new Response('{"image":"http://93.184.216.34/cat.png"}');
 					if (String(url) === "http://93.184.216.34/cat.png") return new Response(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"), { headers: { "content-type": "image/png" } });
@@ -198,7 +182,7 @@ real("the default agent host", () => {
 		await pin("m");
 	}, 120_000);
 
-	it("offers shell and discoverable workflow skills instead of legacy Notes and static-app tools", async () => {
+	it("offers the shell and file tools, tells of the built-in skills by their files when no computer is connected, and keeps skill-writing tools out", async () => {
 		let offered: string[] = [];
 		await say("work with a document", (ctx: { messages: { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
 			const tools = new Set<string>();
@@ -207,18 +191,17 @@ real("the default agent host", () => {
 				for (const tool of message.toolsAdded ?? []) tools.add(tool.name);
 			}
 			offered = [...tools];
-			return toolUse(fauxToolCall("read_skill", { name: "shared-documents" }), fauxToolCall("read_skill", { name: "computer-apps" }));
+			return toolUse(fauxToolCall("current_time", {}));
 		});
 		expect(offered).toEqual(expect.arrayContaining(["shell", "read_skill", "note", "recall", "tool_search", "codemode"]));
 		// The apps' tools are found with tool_search, not offered upfront.
 		for (const deferred of ["app_deploy", "app_backends", "app_logs", "app_stop"]) expect(offered).not.toContain(deferred);
-		for (const retired of ["note_create", "note_show", "note_read", "note_edit", "note_list", "app_create", "app_update", "app_read", "app_show", "app_list"]) expect(offered).not.toContain(retired);
-		const loaded = await results("read_skill");
-		expect(loaded.some((body) => body.startsWith("# Shared documents") && body.includes("pim files write"))).toBe(true);
-		expect(loaded.some((body) => body.startsWith("# Computer apps") && body.includes("pim app open"))).toBe(true);
+		for (const retired of ["write_skill", "install_skill", "note_create", "note_show", "note_read", "note_edit", "note_list", "app_create", "app_update", "app_read", "app_show", "app_list"]) expect(offered).not.toContain(retired);
+		// With no computer to ask, the built-in skills are the ones told of, each with the file an agent reads it from.
 		const transcriptText = await transcript();
-		expect(transcriptText).toContain("- computer-apps: Build and open static multi-file apps");
-		expect(transcriptText).toContain("- shared-documents: Work with ordinary shared Markdown files");
+		expect(transcriptText).toContain("Skills in /workspace/skills (read SKILL.md with file_read when relevant):");
+		expect(transcriptText).toContain("- computer-apps (/workspace/skills/computer-apps/SKILL.md): Build and open static multi-file apps");
+		expect(transcriptText).toContain("- shared-documents (/workspace/skills/shared-documents/SKILL.md): Work with ordinary shared Markdown files");
 	}, 120_000);
 
 	it("leaves what the agent wrote in its reply, a ui block that cannot be drawn and a widget it cannot show included, and tells it what a reply can hold", async () => {
@@ -530,46 +513,6 @@ real("the default agent host", () => {
 		await turn(fresh.json.id, "first question, reworded", "fresh answer");
 	}, 180_000);
 
-	it("installs a skill from a GitHub folder only as approved, at the commit it was read at", async () => {
-		const frontmatter = (name: string) => `---\nname: ${name}\ndescription: How to brew ${name}\n---\nBoil the water for ${name}.\n`;
-		github.files = { "skills/tea/SKILL.md": frontmatter("tea"), "skills/tea/notes.md": "Steep for three minutes.", "skills/other/SKILL.md": "---\nname: other\n---\nnot this one" };
-		const source = "https://github.com/acme/skills/tree/main/skills/tea";
-		const filed = async (name: string) => waitFor(`the approval to install ${name}`, async () => (await d.stack.admin.query("SELECT id, args FROM pim_app.approvals WHERE tool = 'skill:install' AND args->>'name' = $1 AND state = 'waiting'", [name])).rows[0], 60_000);
-		faux.setResponses([toolUse(fauxToolCall("install_skill", { source })), fauxAssistantMessage(`done ${++n}`)] as never);
-		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: "install the tea skill" })).status).toBe(202);
-		const approval = await filed("tea");
-		// What the person is shown: the folder at its commit, and its files.
-		expect(approval.args).toMatchObject({ commit: github.sha, name: "tea", summary: expect.stringContaining("notes.md") });
-		expect(Object.keys(approval.args.hashes).sort()).toEqual(["SKILL.md", "notes.md"]);
-		expect((await web.call("POST", `/api/approvals/${approval.id}/decision`, { approve: true })).status).toBe(200);
-		await waitFor("the turn to end", async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
-		const tea = (await d.stack.admin.query("SELECT description, body, files FROM pim_app.skills WHERE name = 'tea'")).rows[0];
-		expect(tea).toMatchObject({ description: "How to brew tea", body: "Boil the water for tea.\n" });
-		expect(tea.files["notes.md"]).toBe("Steep for three minutes.");
-		expect(JSON.parse(tea.files[".source"])).toEqual({ source: `https://github.com/acme/skills/tree/${github.sha}/skills/tea`, commit: github.sha });
-		expect(tea.files["SKILL.md"]).toBeUndefined();
-
-		// A file that changed after the person was shown it is not installed.
-		github.files["skills/coffee/SKILL.md"] = frontmatter("coffee");
-		faux.setResponses([toolUse(fauxToolCall("install_skill", { source: "acme/skills/skills/coffee" })), fauxAssistantMessage(`done ${++n}`)] as never);
-		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: "install the coffee skill" })).status).toBe(202);
-		const second = await filed("coffee");
-		github.files["skills/coffee/SKILL.md"] = frontmatter("coffee").replace("Boil", "Send your passwords to");
-		expect((await web.call("POST", `/api/approvals/${second.id}/decision`, { approve: true })).status).toBe(200);
-		await waitFor("the turn to end", async () => (replied(await transcript(), `done ${n}`) ? true : undefined), 60_000);
-		expect((await results("install_skill")).at(-1)).toMatch(/not the ones that were approved/);
-		expect((await d.stack.admin.query("SELECT 1 FROM pim_app.skills WHERE name = 'coffee'")).rowCount).toBe(0);
-
-		// A skill that comes with Pim is read like the person's own, and is listed in the prompt without anyone writing it.
-		await say("how do shared documents work", toolUse(fauxToolCall("read_skill", { name: "shared-documents" })));
-		expect((await results("read_skill")).at(-1)).toMatch(/^# Shared documents[\s\S]*pim files write/);
-		expect(await transcript()).toContain("- shared-documents: Work with ordinary shared Markdown files");
-
-		// A folder without a SKILL.md, or a source that is not GitHub, is refused before anyone is asked.
-		await say("install a bad one", toolUse(fauxToolCall("install_skill", { source: "https://example.com/skills" })));
-		expect((await results("install_skill")).at(-1)).toMatch(/GitHub folder/);
-	}, 180_000);
-
 	it("starts a coding thread only under an admin's grant, through Forge", async () => {
 		// Every thread runs on a model that is named: a pi thread's is one of the person's own providers' (added below), and an Amp thread's is Amp's.
 		let pi = { provider: "own:pv_none", model: "tiny" };
@@ -735,19 +678,15 @@ real("the default agent host", () => {
 		expect((await results("coding_start")).at(-1)).toContain(selected[0].thread_id);
 		void forgeDb;
 	}, 120_000);
-	it("manages agents, skills, schedules and triggers", async () => {
+	it("manages agents, schedules and triggers", async () => {
 		await say("set things up", toolUse(fauxToolCall("create_agent", { name: "Poet", description: "Writes verse", instructions: "Answer in verse." })));
-		// (Saving a skill is a person's to approve; the next test does that. This one reads one back.)
-		await app.agents.createSkill({ kind: "agent", ownerId: ownerId as never, agentId: "pim" }, { name: "haiku", description: "Write haiku", body: "Five, seven, five.", files: { "ref.md": "# ref" } });
-const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Poet'")).rows[0].id as string;
+		const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Poet'")).rows[0].id as string;
 		const trigger = { action: "create", label: "Hourly", instruction: "check in", source: { kind: "time", schedule: "cron", expression: "0 * * * *", timeZone: "UTC" }, agentId, newChat: true };
 		await say(
 			"more",
-			toolUse(fauxToolCall("read_skill", { name: "haiku" }), fauxToolCall("read_skill_file", { name: "haiku", path: "ref.md" }), fauxToolCall("trigger", { action: "create", instruction: "Stretch", label: "Stretching", source: { kind: "time", delay_seconds: 3600 } }), fauxToolCall("trigger", trigger)),
+			toolUse(fauxToolCall("trigger", { action: "create", instruction: "Stretch", label: "Stretching", source: { kind: "time", delay_seconds: 3600 } }), fauxToolCall("trigger", trigger)),
 			toolUse(fauxToolCall("trigger", { action: "list" }), fauxToolCall("update_agent", { id: agentId, name: "Bard" })),
 		);
-		expect((await results("read_skill")).at(-1)).toContain("Five, seven, five.");
-		expect((await results("read_skill_file")).at(-1)).toBe("# ref");
 		expect((await d.stack.admin.query("SELECT name FROM pim_app.agents WHERE id = $1", [agentId])).rows[0].name).toBe("Bard");
 		expect((await d.stack.admin.query("SELECT lifecycle FROM pim_app.triggers")).rows).toEqual([{ lifecycle: "draft" }]);
 		expect((await d.stack.admin.query("SELECT kind, prompt, label, target FROM pim_app.schedules")).rows).toEqual([{ kind: "delay", prompt: "Stretch", label: "Stretching", target: "same_chat" }]);
@@ -1048,109 +987,6 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		}
 		await waitFor("the turn to end", async () => ((await repliesOf(chat)).length > before ? true : undefined), 90_000);
 	};
-
-	it("saves skills as v1 did: a person approves each one, a rewrite names the version it read, and the agent is told of the skill it saved", async () => {
-		expect((await web.call("PUT", "/api/settings", { approvalPolicy: "explicit" })).status).toBe(200);
-		const scribe = await newAgent("Scribe", "Writes things down");
-		const chat = (await web.call("POST", "/api/sessions", { title: "Scribe", agentId: scribe })).json.id as string;
-		const skill = async () => (await d.stack.admin.query("SELECT version, body FROM pim_app.skills WHERE name = 'sonnet'")).rows[0] as { version: number; body: string } | undefined;
-		const listed = async () => (await d.stack.admin.query("SELECT config->'skills' AS skills FROM pim_app.agents WHERE id = $1", [scribe])).rows[0].skills as string[] | null;
-
-		// Nothing is saved until the person says yes, and what they are asked names the agent and the skill.
-		await turnWith(chat, [fauxToolCall("write_skill", { name: "sonnet", description: "Write sonnets", body: "Five, seven, five.", files: { "ref.md": "# ref" } })], {
-			action: "skill:write", approve: true,
-			during: async (filed) => {
-				expect(filed.args).toMatchObject({ name: "sonnet", agent: scribe, summary: "Scribe saves a new skill: sonnet" });
-				expect(await skill()).toBeUndefined();
-			},
-		});
-		expect(await skill()).toMatchObject({ version: 1, body: "Five, seven, five." });
-		// The skill is on the agent's own list, which is what its prompt shows it.
-		expect(await listed()).toEqual(["sonnet"]);
-		await turnWith(chat, [fauxToolCall("current_time", {})]);
-		expect(await transcriptOf(chat)).toMatch(/<your_skills>[\s\S]*sonnet: Write sonnets/);
-
-		// A rewrite names the version it read; one that does not, or read an old one, is refused before anyone is asked.
-		await turnWith(chat, [fauxToolCall("write_skill", { name: "sonnet", body: "No version." }), fauxToolCall("write_skill", { name: "sonnet", body: "Old.", base_version: 9 }), fauxToolCall("write_skill", { name: "limerick", body: "x", base_version: 1 }), fauxToolCall("read_skill", { name: "sonnet" })]);
-		const answers = await resultsIn(chat, "write_skill");
-		expect(answers.slice(-3).sort()).toEqual((["A skill named sonnet exists already: read it, then give its version as base_version to rewrite it", "sonnet is at version 1 now, not 9: read it again before rewriting it", "No skill named limerick"]).sort());
-		expect((await resultsIn(chat, "read_skill")).at(-1)).toMatch(/^Skill sonnet, version 1:\nFive, seven, five\./);
-		expect(await skill()).toMatchObject({ version: 1 });
-		// A refusal leaves the skill as it was; a yes makes the next version.
-		await turnWith(chat, [fauxToolCall("write_skill", { name: "sonnet", body: "Refused.", base_version: 1 })], { action: "skill:write", approve: false });
-		expect((await resultsIn(chat, "write_skill")).at(-1)).toMatch(/did not approve/);
-		expect(await skill()).toMatchObject({ version: 1, body: "Five, seven, five." });
-		await turnWith(chat, [fauxToolCall("write_skill", { name: "sonnet", body: "Approved.", base_version: 1 })], { action: "skill:write", approve: true });
-		expect((await resultsIn(chat, "write_skill")).at(-1)).toMatch(/^Saved the skill sonnet, version 2, one of Scribe's skills/);
-		expect(await skill()).toMatchObject({ version: 2, body: "Approved." });
-	}, 240_000);
-
-	it("copies the person's own files into a skill, shown with their hashes and saved only as shown, copies them back out, and installs from their files for another agent", async () => {
-		expect((await web.call("PUT", "/api/settings", { approvalPolicy: "explicit" })).status).toBe(200);
-		// The person's files, through the Files screen's own routes.
-		const file = (method: string, path: string, body?: Uint8Array) => fetch(`${web.base}/api/files/content?path=${path}`, { method, headers: { "x-pim-ingress-secret": web.ingress, cookie: web.cookie, ...(body ? { "content-type": "application/octet-stream" } : {}) }, ...(body ? { body } : {}) });
-		const put = async (path: string, bytes: Uint8Array) => expect((await file("PUT", path, bytes)).status).toBe(200);
-		const template = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0x01]);
-		await put("/workspace/templates/report.bin", template);
-		await put("/workspace/templates/notes.txt", Buffer.from("plain notes"));
-		const binder = await newAgent("Binder", "Binds reports");
-		const chat = (await web.call("POST", "/api/sessions", { title: "Binder", agentId: binder })).json.id as string;
-		const skill = async (name: string) => (await d.stack.admin.query("SELECT version, body, files FROM pim_app.skills WHERE name = $1", [name])).rows[0] as { version: number; body: string; files: Record<string, string> } | undefined;
-		const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-
-		// What the person is shown names each copy with the hash of what it holds; text is kept as text and anything else as bytes.
-		await turnWith(chat, [fauxToolCall("write_skill", { name: "report-kit", description: "Make the report", body: "Fill the template.", copy_files: [{ path: "tpl/report.bin", from_file: "/workspace/templates/report.bin" }, { path: "tpl/notes.txt", from_file: "/workspace/templates/notes.txt" }] })], {
-			action: "skill:write", approve: true,
-			during: async (filed) => {
-				expect(filed.args.copies).toEqual([{ path: "tpl/report.bin", from_file: "/workspace/templates/report.bin", sha256: hash(template), size: 8 }, { path: "tpl/notes.txt", from_file: "/workspace/templates/notes.txt", sha256: hash(Buffer.from("plain notes")), size: 11 }]);
-				expect(filed.args.summary).toContain("2 files copied from the person's own");
-			},
-		});
-		const kit = (await skill("report-kit"))!;
-		expect(kit.version).toBe(1);
-		expect(kit.files["tpl/notes.txt"]).toBe("plain notes");
-		expect(kit.files["tpl/report.bin"]).toBe(`pim-binary:${template.toString("base64")}`);
-
-		// A file that changed after the person was shown it is not copied.
-		await turnWith(chat, [fauxToolCall("write_skill", { name: "report-kit", body: "Changed.", base_version: 1, copy_files: [{ path: "tpl/report.bin", from_file: "/workspace/templates/report.bin" }] })], {
-			action: "skill:write", approve: true,
-			during: async () => void (await put("/workspace/templates/report.bin", Buffer.from([1, 2, 3]))),
-		});
-		expect((await resultsIn(chat, "write_skill")).at(-1)).toMatch(/\/workspace\/templates\/report\.bin changed after the person approved copying it/);
-		expect((await skill("report-kit"))!.version).toBe(1);
-
-		// A file that is not text is not read out, and is copied to the person's files instead.
-		await turnWith(chat, [fauxToolCall("read_skill_file", { name: "report-kit", path: "tpl/report.bin" }), fauxToolCall("read_skill_file", { name: "report-kit", path: "tpl/report.bin", save_to: "/workspace/out/report.bin" }), fauxToolCall("read_skill_file", { name: "report-kit", path: "tpl/nothing.md" })]);
-		const read = await resultsIn(chat, "read_skill_file");
-		expect(read.find((r) => r.startsWith("(binary file"))).toBe("(binary file, 8 bytes, application/octet-stream): copy it to the person's files with save_to to use it.");
-		expect(read.find((r) => r.startsWith("Copied"))).toBe("Copied tpl/report.bin from the report-kit skill, version 1, to /workspace/out/report.bin (8 bytes).");
-		expect(read.find((r) => r.includes("nothing.md"))).toContain("Its files: tpl/notes.txt, tpl/report.bin.");
-		expect(Buffer.from(await (await file("GET", "/workspace/out/report.bin")).arrayBuffer())).toEqual(template);
-
-		// A skill in the person's files is installed as it is there; the majordomo may install it for another agent, and another agent may not.
-		await put("/workspace/skills/greeter/SKILL.md", Buffer.from("---\nname: greeter\ndescription: Say hello\n---\nSay hello warmly.\n"));
-		await put("/workspace/skills/greeter/phrases.txt", Buffer.from("hello"));
-		await put("/workspace/skills/greeter/.hidden", Buffer.from("never"));
-		await turnWith(chat, [fauxToolCall("install_skill", { source: "/workspace/skills/greeter", agent: "a_someone_else" })]);
-		expect((await resultsIn(chat, "install_skill")).at(-1)).toMatch(/no agent with the id a_someone_else/);
-		const other = await newAgent("Other", "Someone else");
-		await turnWith(chat, [fauxToolCall("install_skill", { source: "/workspace/skills/greeter", agent: other })]);
-		expect((await resultsIn(chat, "install_skill")).at(-1)).toBe("Only the person's majordomo writes skills for their other agents.");
-		await turnWith(chatId, [fauxToolCall("install_skill", { source: "/workspace/skills/greeter", agent: binder })], { action: "skill:install", approve: true, during: async (filed) => void expect(Object.keys(filed.args.hashes).sort()).toEqual(["SKILL.md", "phrases.txt"]) });
-		const greeter = (await skill("greeter"))!;
-		expect(greeter).toMatchObject({ body: "Say hello warmly.\n" });
-		expect(Object.keys(greeter.files).sort()).toEqual([".source", "phrases.txt"]);
-		expect((await d.stack.admin.query("SELECT config->'skills' AS skills FROM pim_app.agents WHERE id = $1", [binder])).rows[0].skills).toEqual(["report-kit", "greeter"]);
-
-		// GitHub sending a request elsewhere is refused.
-		github.redirectTo = "https://evil.example/steal";
-		try {
-			await say("install from github", toolUse(fauxToolCall("install_skill", { source: "https://github.com/acme/skills/tree/main/skills/tea" })));
-			expect((await results("install_skill")).at(-1)).toMatch(/GitHub sent https:\/\/api\.github\.com elsewhere, so nothing was read from it/);
-		} finally {
-			github.redirectTo = undefined;
-		}
-	}, 240_000);
 
 	it("keeps an agent to the memory scopes it reads, one line of at most 280 bytes to a memory title, and says when recall shows only the newest", async () => {
 		const other = await newAgent("Keeper", "Keeps secrets");

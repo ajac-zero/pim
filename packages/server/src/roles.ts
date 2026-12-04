@@ -50,6 +50,7 @@ import { vapidFromEnv } from "./push.ts";
 import { startTaskSettler } from "./task-settler.ts";
 import { sweepApprovals, sweepErasures, sweepHeldRetries, tickSchedules, tickTriggers, trimForgeOutbox } from "./sweeps.ts";
 import { poolRoutes } from "./compat/admin.ts";
+import { probeSandbox } from "./compat/diagnostics.ts";
 import { webCompatRoutes } from "./compat/index.ts";
 import { gateBefore, limitGuestMessages } from "./limits.ts";
 import { nameChatsFromFirstMessage } from "./compat/utility.ts";
@@ -339,11 +340,22 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 }
 
 /** Forge: the coding control plane's worker. It steps threads when a compute provider is configured; without one a coding thread cannot start, and the Gate says so. */
+/** `GET /internal/diagnostics/sandbox`: the sandbox's probe, tried from this process. */
+export function sandboxDiagnosticsHandler(env: Env): Parameters<Host["handle"]>[0] {
+	return async (req, res) => {
+		if (req.method !== "GET" || (req.url ?? "").split("?")[0] !== "/internal/diagnostics/sandbox") return false;
+		res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ probe: await probeSandbox(env) }));
+		return true;
+	};
+}
+
 export async function startForge(config: ProcessConfig, env: Env, host: Host, hooks: Hooks): Promise<Role> {
 	const forgePool = instrumentPool(pool(config, "forge"), metricsOf(host), "forge", "forge");
 	monitorEventLoop(metricsOf(host), "forge");
 	const parts = assembleForge(forgePool as never, objectsOf(config, env), env, keyringFromProcessEnv(env));
 	host.readiness(async () => (await forgePool.query("SELECT 1"), true));
+	// The runner has no route to the coding sandbox, so `pim_diagnostics` asks Forge (behind the host's ingress secret) how it is.
+	host.handle(sandboxDiagnosticsHandler(env));
 	const stop = await startForgeLoops(parts, { databaseUrl: config.databaseUrl, pollMs: hooks.pollMs });
 	return {
 		name: "forge",

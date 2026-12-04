@@ -40,6 +40,8 @@ spec:
           env:
             - { name: PIM_ROLE, value: runner }
             - { name: PIM_HTTP_PORT, value: "8080" }
+            # The runner has no route to the coding sandbox: diagnostics ask Forge, which has.
+            - { name: PIM_FORGE_URL, value: "http://pim-forge:8080" }
             - { name: PIM_DATABASE_URL, valueFrom: { secretKeyRef: { name: pim-db, key: runtime-url } } }
             - { name: PIM_APP_DATABASE_URL, valueFrom: { secretKeyRef: { name: pim-db, key: gate-url } } }
             - { name: PIM_FORGE_DATABASE_URL, valueFrom: { secretKeyRef: { name: pim-db, key: forge-url } } }

@@ -55,27 +55,54 @@ export function scrubValue(value: unknown, depth = 0): unknown {
 
 /** How long a probe of a service the Pim needs may take before it counts as failed. */
 const PROBE_MS = 4000;
-type Probe = { service: string; status: "ok" | "failed" | "not_configured"; ms?: number; error?: string; /** The service of the host operations (`hostops_logs`) whose log says more. */ logs?: string; detail?: unknown };
+export type Probe = { service: string; status: "ok" | "failed" | "not_configured" | "not_checked"; ms?: number; error?: string; /** The service of the host operations (`hostops_logs`) whose log says more. */ logs?: string; detail?: unknown };
 
-/** Whether each service this Pim needs answers from here (the process the tool runs in): PostgreSQL, NATS, the object store and, when set, the OpenShell gateway. Each is tried alone with a time limit, and a failure says what the service answered. */
-async function probeServices(app: App, env: Readonly<Record<string, string | undefined>>): Promise<Probe[]> {
-	const timed = async <T>(work: Promise<T>): Promise<T> => {
-		let timer: NodeJS.Timeout | undefined;
-		try {
-			return await Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`no answer within ${PROBE_MS / 1000} s`)), PROBE_MS); })]);
-		} finally {
-			clearTimeout(timer);
-		}
-	};
-	const probe = async (service: string, logs: string, work: () => Promise<unknown>): Promise<Probe> => {
-		const began = Date.now();
-		try {
-			const detail = await timed(work());
-			return { service, status: "ok", ms: Date.now() - began, logs, ...(detail === undefined ? {} : { detail }) };
-		} catch (error) {
-			return { service, status: "failed", ms: Date.now() - began, logs, error: scrub(error instanceof Error ? `${error.name}: ${error.message}` : String(error)) };
-		}
-	};
+/** Runs `work` for a probe of `service`, with a time limit: a failure says what the service answered. */
+async function runProbe(service: string, logs: string, work: () => Promise<unknown>): Promise<Probe> {
+	const began = Date.now();
+	let timer: NodeJS.Timeout | undefined;
+	try {
+		const detail = await Promise.race([work(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`no answer within ${PROBE_MS / 1000} s`)), PROBE_MS); })]);
+		return { service, status: "ok", ms: Date.now() - began, logs, ...(detail === undefined ? {} : { detail }) };
+	} catch (error) {
+		return { service, status: "failed", ms: Date.now() - began, logs, error: scrub(error instanceof Error ? `${error.name}: ${error.message}` : String(error)) };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+/** The coding sandbox (`PIM_CODING_BOX_URL`) or the OpenShell gateway, tried from this process; `not_configured` when neither is set. Only the roles that reach the sandbox (all-in-one, gate, forge) can run it. */
+export async function probeSandbox(env: Env): Promise<Probe> {
+	if (env.PIM_CODING_BOX_URL) return runProbe("coding_box", "pim-coding-box", async () => ({ sessions: (await codingWorkspaceProvider(env)!.list()).length }));
+	if (env.PIM_OPENSHELL_GATEWAY) return runProbe("openshell", "openshell-gateway", async () => ({ workspaces: (await codingWorkspaceProvider(env)!.list()).length }));
+	return { service: "openshell", status: "not_configured", logs: "openshell-gateway", error: "Neither PIM_CODING_BOX_URL nor PIM_OPENSHELL_GATEWAY is set, so coding threads have no sandbox" };
+}
+
+/** The sandbox's probe as seen from a process with no route to it (the runner): Forge, which has one, is asked. Without PIM_FORGE_URL it is not checked, which is not a failure. */
+async function probeSandboxViaForge(env: Env): Promise<Probe> {
+	if (!env.PIM_CODING_BOX_URL && !env.PIM_OPENSHELL_GATEWAY) return probeSandbox(env);
+	const service = env.PIM_CODING_BOX_URL ? "coding_box" : "openshell";
+	const logs = env.PIM_CODING_BOX_URL ? "pim-coding-box" : "openshell-gateway";
+	if (!env.PIM_FORGE_URL) return { service, status: "not_checked", logs, error: `The ${env.PIM_ROLE} role has no route to the sandbox and PIM_FORGE_URL is not set, so it cannot ask Forge; check it from Forge or the Gate` };
+	const began = Date.now();
+	try {
+		const url = `${env.PIM_FORGE_URL.replace(/\/$/, "")}/internal/diagnostics/sandbox`;
+		const response = await fetch(url, { headers: env.PIM_INGRESS_SECRET ? { "x-pim-ingress-secret": env.PIM_INGRESS_SECRET } : {}, signal: AbortSignal.timeout(PROBE_MS) });
+		if (!response.ok) throw new Error(`Forge answered ${response.status}`);
+		const body = (await response.json()) as { probe?: Probe };
+		if (!body.probe || typeof body.probe.status !== "string") throw new Error("Forge's answer holds no probe");
+		return body.probe;
+	} catch (error) {
+		return { service, status: "failed", ms: Date.now() - began, logs: "forge", error: scrub(`Forge could not be asked for the sandbox's state: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`) };
+	}
+}
+
+/** Whether each service this Pim needs answers from here (the process the tool runs in): PostgreSQL, NATS, the object store and, when set, the sandbox (asked through Forge where this process has no route to it). Each is tried alone with a time limit, and a failure says what the service answered. */
+async function probeServices(app: App, env: Env): Promise<Probe[]> {
+	const probe = runProbe;
+	const canReachSandbox = !env.PIM_ROLE || env.PIM_ROLE === "all-in-one" || env.PIM_ROLE === "gate" || env.PIM_ROLE === "forge";
 	const absent = (service: string, logs: string, what: string): Probe => ({ service, status: "not_configured", logs, error: what });
 	const pool = app.db.pool as unknown as { totalCount?: number; idleCount?: number; waitingCount?: number };
 	return Promise.all([
@@ -97,11 +124,7 @@ async function probeServices(app: App, env: Readonly<Record<string, string | und
 			: env.PIM_S3_ENDPOINT && env.PIM_S3_BUCKET
 			? probe("object_store", "seaweedfs", async () => void (await new S3ObjectStore(env.PIM_S3_BUCKET!, { endpoint: env.PIM_S3_ENDPOINT!, region: env.PIM_S3_REGION ?? "us-east-1", ...(env.PIM_S3_ACCESS_KEY && env.PIM_S3_SECRET_KEY ? { credentials: { accessKeyId: env.PIM_S3_ACCESS_KEY, secretAccessKey: env.PIM_S3_SECRET_KEY } } : {}) }).check()))
 			: absent("object_store", "seaweedfs", "PIM_S3_ENDPOINT or PIM_S3_BUCKET is not set"),
-		env.PIM_CODING_BOX_URL
-			? probe("coding_box", "pim-coding-box", async () => ({ sessions: (await codingWorkspaceProvider(env)!.list()).length }))
-			: env.PIM_OPENSHELL_GATEWAY
-				? probe("openshell", "openshell-gateway", async () => ({ workspaces: (await codingWorkspaceProvider(env)!.list()).length }))
-				: absent("openshell", "openshell-gateway", "Neither PIM_CODING_BOX_URL nor PIM_OPENSHELL_GATEWAY is set, so coding threads have no sandbox"),
+		canReachSandbox ? probeSandbox(env) : probeSandboxViaForge(env),
 	]);
 }
 

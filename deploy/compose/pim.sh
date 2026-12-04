@@ -118,7 +118,8 @@ keep="${PIM_BACKUP_KEEP:-$(env_get PIM_BACKUP_KEEP)}"; keep="${keep:-2}"
 if [ "$keep" -gt 0 ] 2>/dev/null; then
 	ls -1d "$backups"/[0-9]*T[0-9]*Z 2>/dev/null | sort -r | tail -n +"$((keep + 1))" | while IFS= read -r old; do
 		echo "Removing old backup $old" >&2
-		rm -rf "$old"
+		# Backups made before compose-backup.sh ran as the operator hold root-owned files: those are removed from a container.
+		rm -rf "$old" 2>/dev/null || docker run --rm -v "$backups:/backups" busybox:1.36 rm -rf "/backups/$(basename "$old")"
 	done
 fi
 

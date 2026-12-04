@@ -139,6 +139,8 @@ describe("the Compose homelab profile", () => {
 		// The Runner (which runs an agent's coding_stop) is given neither, so it leaves deleting an archived thread's sandbox to the forge role (`ForgeWorker.reapArchived`) and never reaches for the gateway.
 		for (const name of ["gate", "forge"]) expect(Object.keys(compose.services[name].environment), name).toEqual(expect.arrayContaining(["PIM_OPENSHELL_CA", "PIM_OPENSHELL_CERT", "PIM_OPENSHELL_KEY"]));
 		for (const name of ["runner", "live", "maintenance"]) expect(Object.keys(compose.services[name].environment), name).not.toContain("PIM_OPENSHELL_CA");
+		// The runner asks Forge for the sandbox's state (pim_diagnostics), since it has no route to it.
+		expect(compose.services.runner.environment.PIM_FORGE_URL).toBe("http://forge:8080");
 		expect(compose.services["openshell-client"].command.join(" ")).toMatch(/\/pki\/ca\.crt \/pki\/client\/tls\.crt \/pki\/client\/tls\.key/);
 		expect(compose.services["openshell-client"].command.join(" ")).not.toMatch(/ca\.key|jwt/);
 		// No manager, agent daemon or egress proxy of Pim's is left in the stack.
@@ -243,8 +245,13 @@ describe("the Compose homelab profile", () => {
 		expect(at(backup.calls, /pim\.sh stop deploy-broker/)).toBeGreaterThan(at(backup.calls, /s3:\/\/pim-objects/));
 		expect(at(backup.calls, /pim\.sh stop celld/)).toBeGreaterThan(at(backup.calls, /pim\.sh stop deploy-broker/));
 		expect(at(backup.calls, /s3:\/\/celld-fleet/)).toBeGreaterThan(at(backup.calls, /pim\.sh stop celld/));
-		expect(at(backup.calls, /deploy-broker-state:\/data:ro .* tar -C \/data -cf \/out\/deploy-broker-state\.tar/)).toBeGreaterThan(at(backup.calls, /pim\.sh stop celld/));
+		expect(at(backup.calls, /deploy-broker-state:\/data:ro busybox:1.36 tar -C \/data -cf - \./)).toBeGreaterThan(at(backup.calls, /pim\.sh stop celld/));
 		expect(at(backup.calls, /pim\.sh start celld deploy-broker/)).toBeGreaterThan(at(backup.calls, /deploy-broker-state\.tar/));
+		// Nothing it writes is root's: the sync runs as the invoking user, and the broker's archive is streamed to a file this user makes.
+		const syncs = backup.calls.filter((c) => c.startsWith("docker run") && c.includes("aws-cli"));
+		expect(syncs).toHaveLength(2);
+		for (const c of syncs) expect(c).toMatch(/--user \d+:\d+ -e HOME=\/tmp --network pim_internal -v .*\/objects:\/objects /);
+		expect(backup.calls.some((c) => c.includes("-v") && c.includes(":/out"))).toBe(false);
 		// Pim's own identity does both bucket copies: celld's credentials go to nothing.
 		expect(backup.calls.filter((c) => c.startsWith("docker run") && c.includes("aws-cli")).every((c) => c.includes("AWS_ACCESS_KEY_ID=admin-key") && !c.includes("celld-key") && !c.includes("celld-secret"))).toBe(true);
 		const stamp = readdirSync(out)[0]!;
@@ -255,9 +262,8 @@ describe("the Compose homelab profile", () => {
 		expect(failed.calls.at(-1)).toBe("pim.sh start celld deploy-broker");
 		// Restore: celld is stopped with the rest before the database is touched, its bucket is replaced and its local state dropped, and `up` starts it.
 		const dir = join(out, stamp);
-		// The stand-in docker made no archive; the backup would have, and its checksum list would hold it.
-		writeFileSync(join(dir, "deploy-broker-state.tar"), "tar");
-		execFileSync("sh", ["-c", "sha256sum deploy-broker-state.tar >> SHA256SUMS"], { cwd: dir });
+		// The stand-in docker wrote no archive but the empty file its stdout was redirected to, which the checksum list already holds.
+		expect(readFileSync(join(dir, "deploy-broker-state.tar"), "utf8")).toBe("");
 		const restored = run("compose-restore.sh", [dir, "r1"]);
 		expect(restored.code).toBe(0);
 		expect(restored.calls[0]).toBe("pim.sh stop caddy deploy-broker celld gate live runner forge maintenance");
@@ -349,6 +355,31 @@ describe("the Compose homelab profile", () => {
 		expect(JSON.parse(failed.out.trim().split("\n").at(-1)!)).toMatchObject({ result: "rolled_back" });
 		expect(envFile()).toContain("PIM_WEB_IMAGE=ghcr.io/ajac-zero/pim-web:stable@sha256:old");
 		rmSync(directory, { recursive: true, force: true });
+	});
+
+	it("prunes old backups on update, and removes root-owned legacy ones from a container instead of aborting", () => {
+		const directory = mkdtempSync(join(tmpdir(), "pim-sh-prune-"));
+		try {
+			const compose_ = join(directory, "deploy", "compose");
+			execFileSync("mkdir", ["-p", compose_, join(directory, "bin"), join(directory, "scripts", "backup"), join(directory, "backups", "20240101T000000Z"), join(directory, "backups", "20240102T000000Z"), join(directory, "backups", "20240103T000000Z")]);
+			cpSync(join(ROOT, "deploy/compose/pim.sh"), join(compose_, "pim.sh"));
+			writeFileSync(join(compose_, "compose.yaml"), "services: {}\n");
+			writeFileSync(join(compose_, ".env"), `PIM_IMAGE=ghcr.io/ajac-zero/pim:stable@sha256:old\nPIM_PUBLIC_URL=https://pim.example.test\nPIM_BACKUP_DIR=${join(directory, "backups")}\nPIM_BACKUP_KEEP=1\n`);
+			writeFileSync(join(directory, "scripts", "backup", "compose-backup.sh"), "#!/bin/sh\nmkdir -p \"$1/20240104T000000Z\"\n");
+			chmodSync(join(directory, "scripts", "backup", "compose-backup.sh"), 0o755);
+			const log = join(directory, "log");
+			writeFileSync(log, "");
+			// An operator's rm cannot remove the oldest backup (root's files); the stand-in docker removes what it is asked to.
+			writeFileSync(join(directory, "bin", "rm"), `#!/bin/sh\ncase "$*" in *20240101T000000Z*) echo "rm: Permission denied" >&2; exit 1 ;; esac\nexec /bin/rm "$@"\n`);
+			writeFileSync(join(directory, "bin", "docker"), `#!/bin/sh\necho "$@" >> "${log}"\ncase "$1" in\n  image) echo "ghcr.io/ajac-zero/pim@sha256:new" ;;\n  run) for a; do last=$a; done; /bin/rm -rf "${join(directory, "backups")}/$(basename "$last")" ;;\nesac\n`);
+			for (const f of ["rm", "docker"]) chmodSync(join(directory, "bin", f), 0o755);
+			const out = execFileSync("sh", [join(compose_, "pim.sh"), "update"], { cwd: compose_, env: { PATH: `${join(directory, "bin")}:${process.env.PATH}` }, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+			expect(JSON.parse(out.trim().split("\n").at(-1)!)).toMatchObject({ result: "updated" });
+			expect(readFileSync(log, "utf8")).toContain(`run --rm -v ${join(directory, "backups")}:/backups busybox:1.36 rm -rf /backups/20240101T000000Z`);
+			expect(readdirSync(join(directory, "backups"))).toEqual(["20240104T000000Z"]);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
 	});
 
 	it("updates the backend and the web app together, and a web image that cannot be pulled, or a stack that does not come up, leaves or puts back both pins", () => {
@@ -780,6 +811,7 @@ describe("the Kubernetes manifests (Kustomize)", () => {
 
 	it("drains a Runner: SIGTERM and a preStop hook leave time to hand leases back, bounded below the grace period", () => {
 		const runner = kind("Deployment").find((d) => d.metadata.name === "pim-runner");
+		expect(runner.spec.template.spec.containers[0].env).toContainEqual({ name: "PIM_FORGE_URL", value: "http://pim-forge:8080" });
 		const spec = runner.spec.template.spec;
 		const container = spec.containers[0];
 		expect(container.lifecycle.preStop.exec.command.join(" ")).toContain("/drain");
@@ -801,7 +833,7 @@ describe("the Kubernetes manifests (Kustomize)", () => {
 				expect(c.securityContext.capabilities.drop, `${d.metadata.name}/${c.name}`).toEqual(["ALL"]);
 				expect(c.image, c.name).not.toMatch(/:latest$|^[^:]+$/);
 				expect(c.resources.limits.memory, c.name).toBeDefined();
-				for (const e of c.env ?? []) if (/KEY|SECRET|TOKEN|PASSWORD|URL/.test(e.name) && e.value !== undefined) expect(e.name, `${d.metadata.name} ${e.name} must come from a Secret`).toMatch(/^(PIM_KEK_DIR|PIM_ROLE|PIM_HTTP_PORT|PIM_KEK_CURRENT|PIM_DRAIN_WINDOW_SECONDS|PIM_S3_REGION)$/);
+				for (const e of c.env ?? []) if (/KEY|SECRET|TOKEN|PASSWORD|URL/.test(e.name) && e.value !== undefined) expect(e.name, `${d.metadata.name} ${e.name} must come from a Secret`).toMatch(/^(PIM_KEK_DIR|PIM_ROLE|PIM_HTTP_PORT|PIM_KEK_CURRENT|PIM_DRAIN_WINDOW_SECONDS|PIM_S3_REGION|PIM_FORGE_URL)$/);
 			}
 			if (d.kind === "Deployment" && d.metadata.name !== "pim-migrate") for (const c of pod.containers) expect(c.readinessProbe && c.livenessProbe && c.startupProbe, c.name).toBeTruthy();
 		}

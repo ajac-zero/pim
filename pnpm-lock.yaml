@@ -138,6 +138,9 @@ importers:
       '@pim/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@pim/shared':
+        specifier: workspace:*
+        version: link:../shared
       '@pim/triggers':
         specifier: workspace:*
         version: link:../triggers

@@ -1218,4 +1218,53 @@ real("the default agent host", () => {
 		expect((await web.call("POST", "/api/triggers", { ...body, label: "Other" }, { "idempotency-key": "k-1" })).status).toBe(409);
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.triggers WHERE title = 'Once'")).rows[0].n).toBe(1);
 	}, 240_000);
+
+	it("hands a task out at the reasoning effort its caller chose, for permanent and temporary agents, on the first step and on a follow-up, and uses a level its model takes", async () => {
+		const analyst = await newAgent("Analyst", "Analyses", { model: { provider: "faux", id: "thinker" } });
+		const thinker = { provider: "faux", id: "thinker" };
+		const taskOf = async (job: string) => (await d.stack.admin.query("SELECT task_id FROM pim_app.tasks WHERE body = $1", [job])).rows[0]!.task_id as string;
+		// What each task's agent thought at on the turn that answered its job: the reasoning option its model call was made with.
+		const thought: Record<string, unknown> = {};
+		const script = (ctx: { messages: { role: string; toolName?: string }[] }, options?: { reasoning?: unknown }) => {
+			const asked = JSON.stringify(ctx.messages);
+			const last = ctx.messages.at(-1);
+			const job = [...asked.matchAll(/\[From Pim\]\\n(job_\w+)/g)].at(-1)?.[1];
+			if (job) return ((thought[job] = options?.reasoning), fauxAssistantMessage(`${job} done`));
+			const lastText = JSON.stringify(last);
+			if (last?.toolName === "delegate") return fauxAssistantMessage("On it");
+			if (lastText.includes("[Task update]")) return fauxAssistantMessage("Relayed");
+			if (lastText.includes("again")) {
+				return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Analyst", task: "job_analyst2", continues: followUp.analyst }, { to: "Scout", temporary: true, task: "job_scout2", continues: followUp.scout, thinkingLevel: "medium" }] }));
+			}
+			if (lastText.includes("turbo")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Analyst", task: "job_turbo", thinkingLevel: "turbo" }] }));
+			return toolUse(fauxToolCall("delegate", { tasks: [
+				{ to: "Analyst", task: "job_analyst", thinkingLevel: "high" },
+				{ to: "Scout", temporary: true, task: "job_scout", model: thinker, thinkingLevel: "minimal" },
+				{ to: "Plain", temporary: true, task: "job_plain", model: thinker },
+				{ to: "Dull", temporary: true, task: "job_dull", thinkingLevel: "high" },
+				{ to: "Max", temporary: true, task: "job_max", model: thinker, thinkingLevel: "xhigh" },
+			] }));
+		};
+		const followUp = { analyst: "", scout: "" };
+		faux.setResponses(Array(40).fill(script) as never);
+		const chat = (await web.call("POST", "/api/sessions", { title: "Effort" })).json.id as string;
+		await message(chat, "go");
+		await waitFor("the requester to hear back", async () => ((await said(chat)).includes("Relayed") ? true : undefined), 90_000);
+		// A level the model takes is the one the task's chat thinks at from its first step; none chosen is the default, and so is one the model does not take (a model with no reasoning, or xhigh on one whose catalog maps no such level).
+		expect(thought).toEqual({ job_analyst: "high", job_scout: "minimal", job_plain: "low", job_dull: "low", job_max: "low" });
+		const chats = (await d.stack.admin.query("SELECT t.body, c.thinking_level, c.agent_id FROM pim_app.tasks t JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.started_by = $1", [chat])).rows;
+		expect(Object.fromEntries(chats.map((r) => [r.body, r.thinking_level]))).toEqual({ job_analyst: "high", job_scout: "minimal", job_plain: null, job_dull: "high", job_max: "xhigh" });
+		expect((await d.stack.admin.query("SELECT thinking_level FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0].thinking_level).toBeNull();
+		expect((await d.stack.admin.query("SELECT config FROM pim_app.agents WHERE id = $1", [analyst])).rows[0].config).toEqual({ apps: [], contacts: [], model: thinker });
+		// A follow-up that names a level changes that chat's level from then on; one that names none leaves what the chat had.
+		[followUp.analyst, followUp.scout] = [await taskOf("job_analyst"), await taskOf("job_scout")];
+		await message(chat, "again");
+		await waitFor("the follow-ups to be answered", async () => ((await updatesIn(chat)).length === 2 ? true : undefined), 90_000);
+		expect(thought).toMatchObject({ job_analyst2: "high", job_scout2: "medium" });
+		// A level that is not one of pi's is refused with the tool's own error, and no task is made for it.
+		await message(chat, "turbo");
+		await waitFor("the refusal", async () => ((await resultsIn(chat, "delegate")).length === 3 ? true : undefined), 90_000);
+		expect((await resultsIn(chat, "delegate")).at(-1)).toMatch(/thinkingLevel/);
+		expect((await d.stack.admin.query("SELECT 1 FROM pim_app.tasks WHERE body = 'job_turbo'")).rowCount).toBe(0);
+	}, 240_000);
 });

@@ -5,6 +5,7 @@ import { BadRequestError, ConflictError, NotFoundError } from "./errors.ts";
 import { CommandSubmission, type CommandKind } from "@pim/contracts/runtime-seam";
 import type { Quota } from "./quota.ts";
 import { effectivePrincipal, OwnerId, type Principal } from "@pim/contracts/identity";
+import { isThinkingLevel, THINKING_LEVELS } from "@pim/shared/thinking";
 
 /**
  * What a client can submit: the runtime's commands, and two application operations that only change metadata here: `unarchive`, which takes a chat out of Done (the ledger's name for it
@@ -466,9 +467,10 @@ const clipTitle = (text: string) => (text.replace(/\s+/g, " ").trim().slice(0, 6
  * that asked. A task is one `{ agentId, text }`, or the payload is one itself (`title`, `text`, `agentId`). A replay of the call is a replay of the command, which gives none twice.
  */
 async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-	type Handed = { agentId?: string; temporary?: TemporaryAgent; text?: string; title?: string; continues?: string };
+	type Handed = { agentId?: string; temporary?: TemporaryAgent; text?: string; title?: string; continues?: string; thinkingLevel?: unknown };
 	const handed: Handed[] = Array.isArray(payload.tasks) ? (payload.tasks as Handed[]) : [{ agentId: payload.agentId as string | undefined, text: String(payload.text ?? payload.prompt ?? payload.title ?? ""), title: payload.title as string | undefined }];
 	if (handed.length === 0 || handed.length > MAX_TASKS) throw new BadRequestError(`A call hands out 1 to ${MAX_TASKS} tasks`);
+	for (const one of handed) if (one.thinkingLevel !== undefined && !isThinkingLevel(one.thinkingLevel)) throw new BadRequestError(`thinkingLevel is one of ${THINKING_LEVELS.join(", ")}`);
 	const from = typeof payload.fromName === "string" && payload.fromName ? payload.fromName : null;
 	const seed = (i: number) => (i === 0 ? commandId : `${commandId}\n${i}`);
 	const parent = (await tx.query("SELECT task_id FROM pim_app.tasks WHERE task_chat = $1 AND status IN ('working', 'auth-required') ORDER BY created_at DESC LIMIT 1", [fromChat])).rows[0]?.task_id ?? null;
@@ -490,6 +492,9 @@ async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: 
 		} else {
 			chat = await createChat(tx, p.ownerId, { id: uuidFrom(`${p.ownerId}\ntask\n${seed(i)}`), agentId: temporary ? undefined : (agentId ?? undefined), ...(one.temporary ? { ephemeralAgent: one.temporary } : {}), title: one.title ?? clipTitle(text), kind: "task" });
 		}
+		// A level the caller chose is the task chat's own (`conversations.thinking_level`, migration 0722, which the Runner reads before every turn), set before the first message is enqueued and,
+		// for a follow-up, replacing what the chat had; a task that names none leaves the chat as it is, and the agent's own settings are never touched.
+		if (one.thinkingLevel !== undefined) await tx.query("UPDATE pim_app.conversations SET thinking_level = $2 WHERE public_chat_id = $1", [chat, one.thinkingLevel]);
 		const wakeId = i === 0 ? `${commandId}:wake` : `${commandId}:wake:${i}`;
 		// The effective principal that asked is recorded: what runs the task is bounded by it, however many agents delegate onward.
 		await tx.query(

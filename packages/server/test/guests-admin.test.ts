@@ -223,7 +223,7 @@ real("guests, circles and the admin's majordomo", () => {
 	}, 180_000);
 
 	it("gives a guest's agent only the host's shared tools: a read runs, a call that asks waits for the host, a tool it was not given does not exist", async () => {
-		await send(guest, "what can I use?", false, toolUse(fauxToolCall("guest_tools", {})), toolUse(fauxToolCall("fetch_url", { url: "https://example.com" })), toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("mark_done", {})), toolUse(fauxToolCall("guest_call", { connector, tool: "search", arguments: { q: "printer" } })), toolUse(fauxToolCall("guest_call", { connector, tool: "internal", arguments: {} })));
+		await send(guest, "what can I use?", false, toolUse(fauxToolCall("guest_tools", {})), toolUse(fauxToolCall("fetch_url", { url: "https://example.com" })), toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("mark_done", {})), toolUse(fauxToolCall("codemode", { code: `try { await tools.fetch_url({ url: "https://example.com" }); return "ran"; } catch (error) { return error.message; }` })), toolUse(fauxToolCall("guest_call", { connector, tool: "search", arguments: { q: "printer" } })), toolUse(fauxToolCall("guest_call", { connector, tool: "internal", arguments: {} })));
 		const listed = (await results(guest, "guest_tools"))[0]!;
 		expect(listed).toContain("create_ticket");
 		expect(listed).toContain('"asksFirst": true');
@@ -233,6 +233,8 @@ real("guests, circles and the admin's majordomo", () => {
 		expect((await results(guest, "connector_tools"))[0]).toMatch(/isn't available here/);
 		// Nor can it mark its chat Done: that is the person's own agent's to do in their own chats.
 		expect((await results(guest, "mark_done"))[0]).toMatch(/isn't available here/);
+		// A script is no way round that: its calls are the chat's own, and the same ones are refused.
+		expect((await results(guest, "codemode"))[0]).toMatch(/fetch_url isn't available here/);
 		expect((await results(guest, "guest_call"))[0]).toContain('search ok {"q":"printer"}');
 		expect((await results(guest, "guest_call"))[1]).toMatch(/doesn't share a tool internal/);
 		expect(mcp.calls).toEqual([{ name: "search", arguments: { q: "printer" }, authorization: `Bearer ${TOKEN}` }]);

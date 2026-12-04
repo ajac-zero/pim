@@ -20,7 +20,10 @@ const clip = (s: string, n = 60_000) => (s.length > n ? `${s.slice(0, n)}\n[… 
 /** A call waits this long for its operation to end; a deploy can take longer, and then the answer is the operation's id, which `hostops_op` follows. */
 const WAIT_MS = 100_000;
 
-export type HostOpsToolDeps = { ownerId: string; partitionId: string; app: App | undefined; chatOf(conversationId: number | string): Promise<string | null> };
+export type HostOpsToolDeps = { ownerId: string; partitionId: string; app: App | undefined; chatOf(conversationId: number | string): Promise<string | null>; /** Whether the tools are left out of the model's requests until `tool_search` loads them (`PIM_DEFERRED_TOOLS`); default true. */ deferTools?: boolean | undefined };
+
+/** The extension that holds the tools, whose namespace `codemode` lists for the admin's chats. */
+export const HOSTOPS_EXTENSION = "pim-hostops";
 
 const service = Type.Union(HOST_SERVICES.map((s) => Type.Literal(s)), { description: `One of ${HOST_SERVICES.join(", ")}.` });
 
@@ -41,7 +44,7 @@ export function hostopsTools(deps: HostOpsToolDeps): ToolRegistration[] {
 	const { ownerId, partitionId } = deps;
 	const waiting = { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
 	const tool = (name: string, description: string, parameters: any, execute: (args: any, api: any) => Promise<Result>) =>
-		defineTool({ name, description, parameters, replay: "safe", execute: async (args: any, api: any) => {
+		defineTool({ name, description, parameters, replay: "safe", ...(deps.deferTools === false ? {} : { deferred: true }), execute: async (args: any, api: any) => {
 			try {
 				return await execute(args, api);
 			} catch (error) {
@@ -132,8 +135,9 @@ export async function hostopsExtension(deps: HostOpsToolDeps) {
 	const role = await deps.app.db.owner(deps.ownerId, async (tx) => (await tx.query("SELECT role FROM pim_app.accounts WHERE owner_id = $1", [deps.ownerId])).rows[0]?.role).catch(() => null);
 	if (role !== "admin") return null;
 	return defineExtension({
-		name: "pim-hostops",
+		name: HOSTOPS_EXTENSION,
+		namespace: { name: "hostops", description: "The machine this Pim runs on (the admin's majordomo and Pimbot only): stats, logs, restart a service, update, deploy, roll back, one shell command; each change asks the admin first." },
 		tools: hostopsTools(deps),
-		sections: [section("host_operations", async () => "If you are the admin's majordomo or Pimbot, you can look after the machine this Pim runs on with the hostops_* tools: stats, logs, restarting a service, updating to the newest release, deploying a checkout and rolling back, and one shell command. Each asks the admin for approval, showing the exact operation, and only the admin's majordomo and Pimbot may use them; every request is kept in an audit log (hostops_audit).")],
+		sections: [section("host_operations", async () => "If you are the admin's majordomo or Pimbot, you can look after the machine this Pim runs on with the hostops_* tools (find them with tool_search): stats, logs, restarting a service, updating to the newest release, deploying a checkout and rolling back, and one shell command. Each asks the admin for approval, showing the exact operation, and only the admin's majordomo and Pimbot may use them; every request is kept in an audit log (hostops_audit).")],
 	});
 }

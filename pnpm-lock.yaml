@@ -412,6 +412,9 @@ importers:
       '@earendil-works/pi-ai':
         specifier: 1.8.0
         version: 1.8.0(patch_hash=362e77b440180090a1f7670904f0ae6822e2df1352a922515966a51edad97237)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)
+      '@earendil-works/pi-codemode':
+        specifier: 1.8.0
+        version: 1.8.0
       '@earendil-works/pi-durable':
         specifier: 1.8.0
         version: 1.8.0(patch_hash=934868faaccdd4b9e570c2fa3ca9830c2394568f7704e0f48b29711ccefdab75)(@modelcontextprotocol/sdk@1.30.0(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.6.5))(@smithy/signature-v4@5.7.4)(esbuild@0.28.2)(google-auth-library@10.9.1(supports-color@10.2.2))(react@19.3.0)(supports-color@10.2.2)(undici@7.29.1)(ws@8.22.0)(zod@4.6.5)

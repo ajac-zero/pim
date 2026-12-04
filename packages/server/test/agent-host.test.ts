@@ -650,7 +650,7 @@ real("the default agent host", () => {
 		await say("end it", toolUse(fauxToolCall("coding_stop", { thread: second, archive: true })));
 		expect(JSON.parse((await results("coding_stop")).at(-1)!)).toEqual({ thread_id: second, status: "archived" });
 		// A person's push, pull request and merge are their own act (the app's routes, gated by their own permissions): an agent has no tool for any of them.
-		const registered = ((await import("../src/agent-tools.ts")).pimExtension({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).tools as unknown as { name: string }[]).map((t) => t.name);
+		const registered = ((await import("../src/agent-tools.ts")).pimExtensions({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).flatMap((e) => e.tools ?? []) as unknown as { name: string }[]).map((t) => t.name);
 		expect(registered.filter((n) => /^coding_/.test(n)).sort()).toEqual(["coding_inspect", "coding_start", "coding_steer", "coding_stop"]);
 	}, 120_000);
 	it("shows a person the push, pull request or merge Forge needs them to approve when they ask for it in the app, and carries their answer back to it", async () => {

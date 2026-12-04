@@ -53,9 +53,19 @@ export type RunnerEvent =
 	/** The run watchdog stopped a chat whose run made no progress, or a stop that did not end the run recycled the partition (`recycled`). */
 	| { type: "stalled"; ownerId: string; partitionId: string; conversationId: number; recycled: boolean };
 
-export type ChatAgent = NonNullable<Parameters<Harness["createConversation"]>[0]["agent"]> & { readonly explicit?: boolean; /** Tools the model is never offered in this chat, by name: a chat's kind decides, and the tools stay registered for the chats that have them. */ readonly hideTools?: readonly string[] };
-const hidden = (names: readonly string[]) => ({ remove: names.map((name) => ({ name }) as never) });
-const withoutExplicit = ({ explicit: _explicit, hideTools, ...agent }: ChatAgent) => (hideTools && hideTools.length > 0 ? { ...agent, modelTools: hidden(hideTools) } : agent);
+export type ChatAgent = NonNullable<Parameters<Harness["createConversation"]>[0]["agent"]> & {
+	readonly explicit?: boolean;
+	/** Tools the chat does not have, by name: a chat's kind decides, and the tools stay registered for the chats that have them. The model is not offered them, `tool_search` does not find them and a `codemode` script cannot call them. */
+	readonly hideTools?: readonly string[];
+	/** Extensions the chat does not have, by name: their tools and the namespaces they declare are left out as with `hideTools`. */
+	readonly hideExtensions?: readonly string[];
+};
+const removing = (names: readonly string[]) => ({ remove: names.map((name) => ({ name }) as never) });
+const withoutExplicit = ({ explicit: _explicit, hideTools, hideExtensions, ...agent }: ChatAgent) => ({
+	...agent,
+	...(hideTools && hideTools.length > 0 ? { tools: removing(hideTools) } : {}),
+	...(hideExtensions && hideExtensions.length > 0 ? { extensions: removing(hideExtensions) } : {}),
+});
 
 export type RunnerOptions = {
 	readonly db: Db;
@@ -500,11 +510,10 @@ const refreshAgent = async (resident: ResidentPartition, conversation: Conversat
 		const chosen = await resident.runner.chatAgent(resident.ownerId, command.publicChatId);
 		const wanted = chosen.explicit === false ? undefined : chosen.model;
 		const current = await conversation.agent(context);
-		// The tools its kind of chat does not have are left out of what the model is offered, also for a chat made before they were.
-		const offered = new Set((current.tools ?? []).map((tool) => tool.name));
-		const hide = (chosen.hideTools ?? []).filter((name) => offered.has(name));
+		// The tools and extensions its kind of chat does not have are left out, also for a chat made before they were; a chat that has them again (an agent made the majordomo) gets them back.
 		const change = {
-			...(hide.length > 0 ? { modelTools: hidden(hide) } : {}),
+			...(chosen.hideTools !== undefined ? { tools: chosen.hideTools.length > 0 ? removing(chosen.hideTools) : null } : {}),
+			...(chosen.hideExtensions !== undefined ? { extensions: chosen.hideExtensions.length > 0 ? removing(chosen.hideExtensions) : null } : {}),
 			...(wanted != null && (wanted.provider !== current.model?.provider || wanted.modelId !== current.model?.modelId) ? { model: wanted } : {}),
 			...(chosen.thinkingLevel !== undefined && chosen.thinkingLevel !== current.thinkingLevel ? { thinkingLevel: chosen.thinkingLevel } : {}),
 		};

@@ -40,6 +40,8 @@ export function envFor(d: Deployment, role: "gate" | "live" | "runner" | "forge"
 		PIM_APPROVAL_POLICY: "explicit",
 		// The memory nap and the memory tree's summaries ask the model in the background, which would take the scripted answers meant for a test's turns; memory-nap.test.ts turns them on.
 		PIM_MEMORY_NAP: "off",
+		// Most tests call the tool they are about at once, as the scripted model would after finding it; deferred-tools.test.ts and codemode.test.ts run with the tools deferred, as a deployment does.
+		PIM_DEFERRED_TOOLS: "off",
 		...extra,
 	};
 }

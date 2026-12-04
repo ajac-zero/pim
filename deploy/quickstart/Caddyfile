@@ -1,0 +1,43 @@
+# TLS and routing for the quickstart stack. For a host name Caddy gets and renews the certificate itself (ports 80 and 443 reachable, DNS pointing here); `PIM_DOMAIN=:8088` is plain HTTP.
+# Two upstreams: the backend (`pim`, the one process that runs every role, WebSockets included) and the web app (`web`).
+(headers) {
+	# Caddy trusts no client's X-Forwarded-*, and sets its own.
+	# The backend answers only requests that carry the ingress secret, and reads the client address from the header Caddy sets here, replacing what a client sent.
+	header_up X-Pim-Client-IP {remote_host}
+	header_up X-Pim-Ingress-Secret {env.PIM_INGRESS_SECRET}
+	header_up -CF-Connecting-IP
+	header_up -True-Client-IP
+	header_up -X-Real-IP
+	header_up -X-Client-IP
+	header_up -Forwarded
+}
+
+{$PIM_DOMAIN} {
+	encode zstd gzip
+
+	# The live WebSocket (/api/ws) and a personal computer's outbound sockets (/api/computer/connect, ...) are under /api, which is the backend's; they get no response timeout, as a WebSocket lives long.
+	@sockets path /api/ws /api/ws/* /api/computer /api/computer/* /api/browser/live /api/browser/live/*
+	handle @sockets {
+		reverse_proxy pim:8080 {
+			import headers
+			flush_interval -1
+		}
+	}
+
+	# What the backend owns, by path prefix (services/web-host/src/routes.js is the one list; a test fails when this differs from it). Everything else is the web app.
+	@backend path /api /api/* /auth /auth/* /health /health/* /install.sh /install.sh/* /mcp /mcp/* /oauth /oauth/* /.well-known /.well-known/* /images /images/* /app-pages /app-pages/* /hosted /hosted/* /p /p/* /snapshot /snapshot/* /live /live/* /__dev /__dev/* /pim-computer.ts /pim-computer.ts/* /pim-host.ts /pim-host.ts/* /triggers-host.ts /triggers-host.ts/* /triggers-runtime.ts /triggers-runtime.ts/* /triggers-adapters /triggers-adapters/* /displayd.tar.gz /displayd.tar.gz/*
+	handle @backend {
+		reverse_proxy pim:8080 {
+			import headers
+			health_uri /healthz
+			health_interval 5s
+		}
+	}
+
+	handle {
+		reverse_proxy web:8080 {
+			health_uri /readyz
+			health_interval 5s
+		}
+	}
+}

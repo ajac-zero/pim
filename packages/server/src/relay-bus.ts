@@ -92,3 +92,61 @@ export function natsRelayBus(pulse: NatsPulse): RelayBus {
 		},
 	};
 }
+
+/**
+ * The bus inside one process, for an `all-in-one` Pim that runs without NATS: the Gate that holds a computer's socket and the Runner that calls it are in the same process, so a request is a call to the
+ * handlers `serve` registered. It behaves as `natsRelayBus` does: no handler for the owner is `RelayNobody` at once, a request that is not answered in time rejects, a handler that fails answers `500`, and
+ * every message and answer is copied through JSON, so what reaches the other side is what would have crossed the wire. It has no size limit, as there is no server to set one.
+ */
+export function localRelayBus(): RelayBus {
+	type Handlers = Parameters<RelayBus["serve"]>[1];
+	const served = new Map<string, Set<Handlers>>();
+	const listening = new Map<string, Set<(message: RelayStreamMessage) => void>>();
+	const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+	const add = <T>(map: Map<string, Set<T>>, ownerId: string, entry: T) => {
+		const entries = map.get(ownerId) ?? new Set<T>();
+		map.set(ownerId, entries);
+		entries.add(entry);
+		return () => {
+			entries.delete(entry);
+			if (entries.size === 0 && map.get(ownerId) === entries) map.delete(ownerId);
+		};
+	};
+	return {
+		serve(ownerId, handlers) {
+			return add(served, OwnerId.parse(ownerId), handlers);
+		},
+		async request(ownerId, request, timeoutMs) {
+			const handler = [...(served.get(OwnerId.parse(ownerId)) ?? [])][0];
+			if (!handler) throw new RelayNobody();
+			let timer: NodeJS.Timeout | undefined;
+			const answered = Promise.resolve()
+				.then(() => handler.rpc(copy(request)))
+				.then(
+					(reply) => copy(reply),
+					(failed: Error) => ({ ok: false, status: 500, message: failed.message }) satisfies RelayReply,
+				);
+			const late = new Promise<never>((_resolve, reject) => (timer = setTimeout(() => reject(new Error("TIMEOUT")), timeoutMs)));
+			try {
+				return await Promise.race([answered, late]);
+			} finally {
+				clearTimeout(timer);
+			}
+		},
+		publish(ownerId, message) {
+			const owner = OwnerId.parse(ownerId);
+			const hearers = [...(served.get(owner) ?? [])].map((h) => h.stream).concat([...(listening.get(owner) ?? [])]);
+			for (const hear of hearers)
+				queueMicrotask(() => {
+					try {
+						hear(copy(message));
+					} catch {
+						// A hearer that fails has lost the message, as one over NATS does.
+					}
+				});
+		},
+		subscribe(ownerId, handler) {
+			return add(listening, OwnerId.parse(ownerId), handler);
+		},
+	};
+}

@@ -11,7 +11,8 @@ import { OPENAI_ENDPOINTS } from "@pim/app/chatgpt";
 import { KeyringCrypto } from "@pim/app/crypto";
 import { connect as connectApp } from "@pim/app/db";
 import { createGate } from "@pim/app/gate";
-import { S3ObjectStore } from "@pim/app/objects";
+import { objectStoreOf } from "@pim/app/objects";
+import type { RelayBus } from "@pim/app/relay";
 import { ComputerTriggers } from "./computer-triggers.ts";
 import { servePimOsHooks } from "./pimos-hooks.ts";
 import { attachSockets, BROWSER_LIVE, COMPUTER_CONNECT, COMPUTER_SCREEN, NOTES_LIVE } from "@pim/app/sockets";
@@ -20,7 +21,7 @@ import { createPimMetrics, instrumentPool, monitorEventLoop } from "@pim/ops/obs
 import { Projector } from "@pim/live/projections/projector";
 import { LiveHub } from "@pim/live/server/hub";
 import { LogStore } from "@pim/live/server/log-store";
-import { NatsPulse } from "@pim/live/server/pulse";
+import { NatsPulse, type Pulse } from "@pim/live/server/pulse";
 import { liveEndpoint } from "@pim/live/server/ws-server";
 import { runtimePoolConfig, Db as RuntimeDb } from "@pim/runtime/db";
 import { Runner, type RunnerOptions } from "@pim/runtime/runner";
@@ -96,36 +97,39 @@ const metricsOf = (host: Host) => {
 	return m;
 };
 
-const s3Of = (config: ProcessConfig, env: Env) =>
-	new S3ObjectStore(config.s3.bucket, { endpoint: config.s3.endpoint, region: config.s3.region, ...(env.PIM_S3_ACCESS_KEY && env.PIM_S3_SECRET_KEY ? { credentials: { accessKeyId: env.PIM_S3_ACCESS_KEY, secretAccessKey: env.PIM_S3_SECRET_KEY } } : {}) });
+/** Where objects are kept: files in `PIM_OBJECT_STORE_DIR`, else the S3 service (`PIM_S3_ENDPOINT`, with the credentials in `PIM_S3_ACCESS_KEY` and `PIM_S3_SECRET_KEY`). */
+const objectsOf = (config: ProcessConfig, env: Env) => objectStoreOf(config, env.PIM_S3_ACCESS_KEY && env.PIM_S3_SECRET_KEY ? { accessKeyId: env.PIM_S3_ACCESS_KEY, secretAccessKey: env.PIM_S3_SECRET_KEY } : undefined);
 
 const pool = (config: ProcessConfig, name: keyof ProcessConfig["pools"]) => {
 	const b = config.pools[name];
 	return new pg.Pool({ connectionString: config.databaseUrl, max: b.max, idleTimeoutMillis: b.idleTimeoutMs, statement_timeout: b.statementTimeoutMs }).on("error", () => {});
 };
 
-/** The Gate: the application's HTTP API and sockets, the projections' snapshots, Forge's coding API. It also runs the Relay sockets; `relay` and the legacy `canvas` process alias serve the same code. */
-export async function startGate(config: ProcessConfig, env: Env, host: Host, nats?: NatsPulse): Promise<Role> {
+/**
+ * The Gate: the application's HTTP API and sockets, the projections' snapshots, Forge's coding API. It also runs the Relay sockets; `relay` and the legacy `canvas` process alias serve the same code.
+ * `pulse` tells Live and the person's open apps what happened, and `bus` reaches a computer another process holds: NATS in a deployment of several processes, in-process ones for an `all-in-one` without NATS.
+ */
+export async function startGate(config: ProcessConfig, env: Env, host: Host, pulse?: Pulse, bus?: RelayBus): Promise<Role> {
 	const metrics = metricsOf(host);
 	const db = connectApp(config.databaseUrl, config.pools.foreground.max, config.pools.foreground.statementTimeoutMs);
 	db.pool.on("error", () => {});
 	instrumentPool(db.pool, metrics, "gate");
-	const objects = s3Of(config, env);
+	const objects = objectsOf(config, env);
 	const crypto = keyringFromProcessEnv(env);
 	const app = new App(db, objects, { fetchTools: mcpFetchTools({ fetch, allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }), ...(crypto ? { crypto } : {}), ...(env.PIM_APP_SECRET_KEY ? { appKey: env.PIM_APP_SECRET_KEY } : {}), transcripts: projectedTranscripts(db.pool), ...(chatgptFromEnv(env) ? { chatgpt: chatgptFromEnv(env)! } : {}), allowHttpConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", env, ...(mailerFrom(env) ? { mailer: mailerFrom(env)! } : {}) }).limitSpaces();
 	// Whether a chat is working a turn is what Live's projection of the sidebar says: it is how a trigger knows its last run is over before it hands on the next.
 	app.triggers.chatBusy = chatBusyOf(app);
-	if (nats) publishRevocations(app, nats);
-	// A computer paired to another process (the `relay` container, another Gate) is reached over NATS.
-	if (nats) app.relay.useBus(natsRelayBus(nats));
+	if (pulse) publishRevocations(app, pulse);
+	// A computer paired to another process (the `relay` container, another Gate, or the Runner that calls it) is reached over the bus.
+	if (bus) app.relay.useBus(bus);
 	// What happens in a person's space that their open apps should hear of at once reaches them through Pulse and Live: the rows' changes (`notice-bridge.ts`), their computer coming
 	// and going, and what the apps ask of the server over their sockets, such as watching a file (`live-says.ts`).
 	const stopNotices: (() => void)[] = [];
-	if (nats) {
-		app.relay.changed = (owner) => void nats.publishNotice(owner, { kind: "computer" }).catch(() => undefined);
-		app.notices.connect((owner, notice) => void nats.publishNotice(owner, notice).catch(() => undefined), (heard) => nats.onSay(heard));
-		const stopBridge = startNoticeBridge(app, nats, config.databaseUrl);
-		stopNotices.push(() => void stopBridge(), serveSays(app, nats), () => app.notices.close());
+	if (pulse) {
+		app.relay.changed = (owner) => void pulse.publishNotice(owner, { kind: "computer" }).catch(() => undefined);
+		app.notices.connect((owner, notice) => void pulse.publishNotice(owner, notice).catch(() => undefined), (heard) => pulse.onSay(heard));
+		const stopBridge = startNoticeBridge(app, pulse, config.databaseUrl);
+		stopNotices.push(() => void stopBridge(), serveSays(app, pulse), () => app.notices.close());
 	}
 	deliverApprovalDecisions(app);
 	limitGuestMessages(app);
@@ -201,7 +205,7 @@ function projectorLoop(projector: Projector, listenerUrl: string, pollMs: number
 }
 
 /** Live: the WebSocket at `/api/ws`, the snapshots, and the projector. Stateless: any replica serves any reconnect from a cursor. */
-export async function startLive(config: ProcessConfig, env: Env, host: Host, hooks: Hooks, pulse: NatsPulse): Promise<Role> {
+export async function startLive(config: ProcessConfig, env: Env, host: Host, hooks: Hooks, pulse: Pulse): Promise<Role> {
 	const metrics = metricsOf(host);
 	const live = instrumentPool(pool(config, "foreground"), metrics, "live");
 	const secure = config.publicUrl.startsWith("https:");
@@ -232,8 +236,11 @@ export async function startLive(config: ProcessConfig, env: Env, host: Host, hoo
 	};
 }
 
-/** A Runner may claim work only once any restore has had its safety pass: until then it is alive but not ready. */
-export async function startRunner(config: ProcessConfig, env: Env, host: Host, hooks: Hooks): Promise<Role> {
+/**
+ * A Runner may claim work only once any restore has had its safety pass: until then it is alive but not ready. `local` is the Pulse and Relay bus of the process that runs every role without NATS (`all-in-one`);
+ * with it the Runner reaches computers and the person's open apps through them, and without it over its own connection to NATS.
+ */
+export async function startRunner(config: ProcessConfig, env: Env, host: Host, hooks: Hooks, local?: { pulse: Pulse; bus: RelayBus }): Promise<Role> {
 	const metrics = metricsOf(host);
 	const runtimePool = pool(config, "runtime");
 	const db = new RuntimeDb(runtimePool);
@@ -245,26 +252,27 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 	const appDb = !hooks.harnessOptions && env.PIM_APP_DATABASE_URL ? connectApp(env.PIM_APP_DATABASE_URL, 4, config.pools.foreground.statementTimeoutMs) : undefined;
 	appDb?.pool.on("error", () => {});
 	const forgePool = !hooks.harnessOptions && env.PIM_FORGE_DATABASE_URL ? new pg.Pool({ connectionString: env.PIM_FORGE_DATABASE_URL, max: 4 }).on("error", () => {}) : undefined;
-	const objects = appDb || forgePool ? s3Of(config, env) : undefined;
+	const objects = appDb || forgePool ? objectsOf(config, env) : undefined;
 	const app = appDb && objects ? new App(appDb, objects, { ...(crypto ? { crypto } : {}), ...(env.PIM_APP_SECRET_KEY ? { appKey: env.PIM_APP_SECRET_KEY } : {}), ...(mailerFrom(env) ? { mailer: mailerFrom(env)! } : {}) }) : undefined;
 	// The Runner is not given the OpenShell gateway's client certificate (only the gate and forge roles are: deploy/compose/compose.yaml), so an archive from `coding_stop` leaves deleting the sandbox to the forge role's sweep.
 	// With the deployment's keys, so the coding tools see the vault: Amp threads start only when Forge can open the person's Amp key.
 	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}) }) : undefined;
-	// The computer's tools reach a paired computer over the Relay's bus (NATS). The connection is made when an agent first uses one, so a Runner that never does needs no NATS.
+	// The computer's tools reach a paired computer over the Relay's bus (NATS, or the process's own for an `all-in-one` without it). The connection is made when an agent first uses one, so a Runner that never does needs no NATS.
 	let relayPulse: Promise<NatsPulse> | undefined;
+	const nats = () => (relayPulse ??= NatsPulse.connect(config.natsUrl!));
 	const relayBus = async () => {
-		const bus = natsRelayBus(await (relayPulse ??= NatsPulse.connect(config.natsUrl)));
+		const bus = local?.bus ?? natsRelayBus(await nats());
 		app?.relay.useBus(bus);
 		return bus;
 	};
 	// What an agent's tools tell the person's open apps (open a file in the canvas, ask about it) goes by the same connection, made when it is first needed.
-	if (app) {
-		const bus = () => (relayPulse ??= NatsPulse.connect(config.natsUrl));
+	if (app && local) app.notices.connect((owner, notice) => void local.pulse.publishNotice(owner, notice).catch(() => undefined), (heard) => local.pulse.onSay(heard));
+	else if (app) {
 		app.notices.connect(
-			(owner, notice) => void bus().then((pulse) => pulse.publishNotice(owner, notice)).catch(() => undefined),
+			(owner, notice) => void nats().then((pulse) => pulse.publishNotice(owner, notice)).catch(() => undefined),
 			(heard) => {
 				let stop: (() => void) | undefined;
-				void bus().then((pulse) => (stop = pulse.onSay(heard))).catch(() => undefined);
+				void nats().then((pulse) => (stop = pulse.onSay(heard))).catch(() => undefined);
 				return () => stop?.();
 			},
 		);
@@ -334,7 +342,7 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 export async function startForge(config: ProcessConfig, env: Env, host: Host, hooks: Hooks): Promise<Role> {
 	const forgePool = instrumentPool(pool(config, "forge"), metricsOf(host), "forge", "forge");
 	monitorEventLoop(metricsOf(host), "forge");
-	const parts = assembleForge(forgePool as never, s3Of(config, env), env, keyringFromProcessEnv(env));
+	const parts = assembleForge(forgePool as never, objectsOf(config, env), env, keyringFromProcessEnv(env));
 	host.readiness(async () => (await forgePool.query("SELECT 1"), true));
 	const stop = await startForgeLoops(parts, { databaseUrl: config.databaseUrl, pollMs: hooks.pollMs });
 	return {
@@ -350,7 +358,7 @@ export async function startForge(config: ProcessConfig, env: Env, host: Host, ho
 export async function startMaintenance(config: ProcessConfig, env: Env, host: Host, hooks: Hooks): Promise<Role> {
 	const maint = instrumentPool(pool(config, "maintenance"), metricsOf(host), "maintenance", "maintenance");
 	monitorEventLoop(metricsOf(host), "maintenance");
-	const objects = s3Of(config, env);
+	const objects = objectsOf(config, env);
 	const parts = assembleForge(maint as never, objects, env, keyringFromProcessEnv(env));
 	const runtime = new RuntimeDb(maint);
 	const { PartitionInbox } = await import("@pim/runtime/signals");

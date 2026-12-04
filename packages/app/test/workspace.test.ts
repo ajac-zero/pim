@@ -10,7 +10,7 @@ import type { Principal } from "@pim/contracts/identity";
 import { handle, type Machine } from "../../../services/computer/pim-computer.ts";
 import { App } from "../src/app.ts";
 import { connect } from "../src/db.ts";
-import { MemoryObjectStore } from "../src/objects.ts";
+import { FileObjectStore, MemoryObjectStore } from "../src/objects.ts";
 import { ComputerError, type Computer } from "../src/relay.ts";
 import { ComputerWorkspace, globPattern, ObjectWorkspace, type SpaceWorkspace, WorkspaceConflict, workspaceOf, workspacePath } from "../src/workspace.ts";
 import { bootstrap, freshDatabase, member } from "./support/fixture.ts";
@@ -25,22 +25,30 @@ const skill = (name: string, description: string) => {
 const BUILTINS = [skill("computer-apps", "Build apps"), skill("shared-documents", "Edit shared files")];
 
 let app: App;
+/** The same database and owners with objects kept as files: what `objectsFor` uses while the tests of `files with no computer` run a second time over it. */
+let fileApp: App;
+let fileDir: string;
+let using: App;
 let ada: Principal;
 let owner: pg.Pool;
 let n = 0;
 beforeAll(async () => {
 	const urls = await freshDatabase();
-	app = new App(connect(urls.appUrl, 8), new MemoryObjectStore(), { appKey: "test" });
+	app = using = new App(connect(urls.appUrl, 8), new MemoryObjectStore(), { appKey: "test" });
+	fileDir = await fs.mkdtemp(path.join(os.tmpdir(), "pim-ws-objects-"));
+	fileApp = new App(connect(urls.appUrl, 4), new FileObjectStore(fileDir), { appKey: "test" });
 	owner = new pg.Pool({ connectionString: urls.ownerUrl, max: 2 });
 	ada = (await bootstrap(app, "ada")).principal;
 });
 afterAll(async () => {
 	await owner.end();
 	await app.db.end();
+	await fileApp.db.end();
+	await fs.rm(fileDir, { recursive: true, force: true });
 });
 
 /** A workspace of its own for each test: an owner's files are all the same space, so tests keep to a folder of their own. */
-const objectsFor = (p: Principal = ada, builtins = BUILTINS) => new ObjectWorkspace({ db: app.db, objects: app.objects, authz: app.identity.authz }, p, { builtins });
+const objectsFor = (p: Principal = ada, builtins = BUILTINS) => new ObjectWorkspace({ db: using.db, objects: using.objects, authz: using.identity.authz }, p, { builtins });
 const dir = () => `/workspace/t${++n}`;
 const put = (ws: SpaceWorkspace, file: string, text: string | Uint8Array) => ws.write(file, typeof text === "string" ? Buffer.from(text) : text);
 const failure = (work: Promise<unknown>) => work.then(() => null, (e: Error & { code?: string; status?: number }) => e);
@@ -68,7 +76,11 @@ describe("paths and globs", () => {
 	});
 });
 
-describe("files with no computer", () => {
+for (const [label, store] of [["objects in memory", () => app], ["objects as files", () => fileApp]] as const)
+describe(`files with no computer, ${label}`, () => {
+	beforeAll(() => void (using = store()));
+	afterAll(() => void (using = app));
+
 	it("stats files, folders made by the paths under them, the root, and what is not there", async () => {
 		const ws = objectsFor();
 		const base = dir();

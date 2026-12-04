@@ -11,6 +11,8 @@ import pg from "pg";
 import { createHost, type Host } from "./host.ts";
 import { migrateAll } from "./migrate.ts";
 import { markRestored, postRestoreSafetyPass, runnerMayStart } from "@pim/ops/backup/reconcile";
+import { MemoryPulse } from "@pim/live/server/pulse";
+import { localRelayBus, natsRelayBus, type RelayBus } from "./relay-bus.ts";
 import { type Env, type Hooks, NatsPulse, type Role, startForge, startGate, startLive, startMaintenance, startRunner } from "./roles.ts";
 
 export type Process = { host: Host; roles: Role[]; close(): Promise<void>; drain(): Promise<void> };
@@ -32,16 +34,20 @@ export async function startProcess(command: string, env: Env, hooks: Hooks = {})
 	const roles = rolesOf(config.role as PimProcessRole);
 	const host = await createHost({ port: Number(env.PIM_HTTP_PORT ?? 8080), metricsPort: Number(env.PIM_METRICS_PORT ?? 9464), ingressSecret: env.PIM_INGRESS_SECRET });
 	const started: Role[] = [];
-	// Gate, Live and the Forge-facing loops publish and hear on Pulse, and the Gate and relay containers reach each other's computers on it; a deployment without NATS reaches Live by polling alone.
-	const pulse = roles.includes("gate") || roles.includes("live") || roles.includes("relay") || roles.includes("canvas") ? await NatsPulse.connect(config.natsUrl) : undefined;
+	// Gate, Live and the Forge-facing loops publish and hear on Pulse, and the Gate and relay containers reach each other's computers on it. A process that runs every role and was given no NATS
+	// keeps both in memory, one Pulse and one Relay bus that its Gate, Live and Runner share.
+	const usesPulse = roles.includes("gate") || roles.includes("live") || roles.includes("relay") || roles.includes("canvas");
+	const pulse = usesPulse ? (config.natsUrl ? await NatsPulse.connect(config.natsUrl) : new MemoryPulse()) : undefined;
+	const bus: RelayBus | undefined = pulse instanceof NatsPulse ? natsRelayBus(pulse) : pulse ? localRelayBus() : undefined;
+	const local = pulse && !(pulse instanceof NatsPulse) && bus ? { pulse, bus } : undefined;
 	try {
 		for (const role of roles) {
 			if (role === "gate" || role === "canvas" || role === "relay") {
 				// The relay runs the Gate's sockets; the retired canvas process name remains a Gate alias for existing deployments.
 				if (started.some((s) => s.name === "gate")) continue;
-				started.push(await startGate(config, env, host, pulse));
+				started.push(await startGate(config, env, host, pulse, bus));
 			} else if (role === "live") started.push(await startLive(config, env, host, hooks, pulse!));
-			else if (role === "runner") started.push(await startRunner(config, env, host, hooks));
+			else if (role === "runner") started.push(await startRunner(config, env, host, hooks, local));
 			else if (role === "forge") started.push(await startForge(config, env, host, hooks));
 			else if (role === "maintenance") started.push(await startMaintenance(config, env, host, hooks));
 		}

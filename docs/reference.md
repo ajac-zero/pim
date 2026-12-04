@@ -147,7 +147,7 @@ File links in an agent's replies and generated images open in the same resizable
 
 ## Deploy
 
-Pim is self-hosted: one image, a PostgreSQL database, a NATS server and an S3-compatible object store, which the Compose stack in [`deploy/compose/`](../deploy/compose) runs on one machine and the manifests in [`deploy/k8s/`](../deploy/k8s) on Kubernetes. How to install it, update it, back it up and watch it is in [operations.md](operations.md); this section is what a person setting it up needs to know of the product. The short form:
+Pim is self-hosted: one image and a PostgreSQL database, with, for roles in several processes, a NATS server and an S3-compatible object store. The quickstart in [`deploy/quickstart/`](../deploy/quickstart) runs it all in one process with objects as files and no NATS, on a laptop or a small VPS; the Compose stack in [`deploy/compose/`](../deploy/compose) runs the roles apart on one machine and the manifests in [`deploy/k8s/`](../deploy/k8s) on Kubernetes. How to install it, update it, back it up and watch it is in [operations.md](operations.md); this section is what a person setting it up needs to know of the product. The short form:
 
 ```sh
 deploy/compose/init-env.sh https://pim.example.com     # writes deploy/compose/.env with random secrets and keys

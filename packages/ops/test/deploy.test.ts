@@ -9,7 +9,7 @@ import { parse, parseAllDocuments } from "yaml";
 import { DEFAULT_POOL_BUDGETS } from "@pim/contracts/db";
 import { loadProcessConfig } from "@pim/contracts/platform";
 import { createPimMetrics } from "../src/observability/signals.ts";
-import { BACKEND_PATHS } from "../../../services/web-host/src/routes.js";
+import { BACKEND_PATHS, isBackendPath } from "../../../services/web-host/src/routes.js";
 
 const ROOT = new URL("../../../", import.meta.url).pathname;
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
@@ -503,6 +503,188 @@ describe("the Compose homelab profile", () => {
 		for (const [name, service] of Object.entries<any>(compose.services)) if (service.image) expect(service.image, name).not.toMatch(/:latest$|^[^:]+$/);
 		expect(compose.services.postgres.ports).toBeUndefined();
 		expect(compose.services.caddy.ports).toBeDefined();
+	});
+});
+
+describe("the quickstart stack", () => {
+	const dir = "deploy/quickstart";
+	const compose = parse(read(`${dir}/compose.yaml`), { merge: true }) as any;
+	const caddy = read(`${dir}/Caddyfile`);
+	/** What `init.sh` wrote: its `.env` as a map, and what it printed. */
+	const init = (...args: string[]) => {
+		const work = mkdtempSync(join(tmpdir(), "pim-quickstart-"));
+		try {
+			for (const file of ["init.sh", "env.example"]) cpSync(join(ROOT, dir, file), join(work, file));
+			chmodSync(join(work, "init.sh"), 0o755);
+			const printed = execFileSync("sh", [join(work, "init.sh"), ...args], { cwd: work, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+			const text = readFileSync(join(work, ".env"), "utf8");
+			const env = Object.fromEntries(text.split("\n").filter((l) => /^[A-Z0-9_a-z]+=/.test(l)).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+			// A second run does not overwrite the keys that open what is stored.
+			let again: unknown;
+			try {
+				execFileSync("sh", [join(work, "init.sh"), ...args], { cwd: work, stdio: "pipe" });
+			} catch (error) {
+				again = (error as { status: number }).status;
+			}
+			return { printed, env, text, again, mode: execFileSync("stat", ["-c", "%a", join(work, ".env")], { encoding: "utf8" }).trim() };
+		} finally {
+			rmSync(work, { recursive: true, force: true });
+		}
+	};
+	/** A compose value with `${VAR}`, `${VAR:-default}` and `${VAR:?message}` filled from `.env`, as Compose does. */
+	const filled = (value: unknown, env: Record<string, string>) =>
+		String(value).replace(/\$\{([A-Za-z0-9_]+)(?::([-?])([^}]*))?\}/g, (_m, name: string, op?: string, rest?: string) => {
+			const set = env[name] !== undefined && env[name] !== "";
+			if (set) return env[name]!;
+			if (op === "?") throw new Error(`${name} is required: ${rest}`);
+			return op === "-" ? rest! : "";
+		});
+
+	it("is four small services and a one-shot migrator, with no NATS, no S3 service and no PgBouncer, and every one hardened", () => {
+		expect(Object.keys(compose.services).sort()).toEqual(["caddy", "migrator", "pim", "postgres", "web"]);
+		for (const [name, service] of Object.entries<any>(compose.services)) {
+			expect(service.profiles, name).toBeUndefined();
+			if (service.image) expect(service.image, name).not.toMatch(/:latest$|^[^:]+$/);
+		}
+		for (const name of ["pim", "migrator", "web"]) {
+			const s = compose.services[name];
+			expect([s.read_only, s.cap_drop, s.security_opt], name).toEqual([true, ["ALL"], ["no-new-privileges:true"]]);
+		}
+		expect(compose.services.postgres.ports).toBeUndefined();
+		expect(compose.services.pim.ports).toBeUndefined();
+		expect(compose.services.web.image).toBe("${PIM_WEB_IMAGE:-ghcr.io/ajac-zero/pim-web:stable}");
+		expect(JSON.stringify(compose)).not.toMatch(/nats|seaweed|pgbouncer|temporal|kubernetes|cloudflare/i);
+		// Postgres comes first, then the migration, then Pim, and Caddy waits for the two it sends requests to.
+		expect(compose.services.migrator.command).toEqual(["migrate"]);
+		expect(compose.services.migrator.restart).toBe("no");
+		expect(compose.services.migrator.depends_on.postgres.condition).toBe("service_healthy");
+		expect(compose.services.pim.depends_on).toEqual({ migrator: { condition: "service_completed_successfully" }, postgres: { condition: "service_healthy" } });
+		expect(Object.keys(compose.services.caddy.depends_on).sort()).toEqual(["pim", "web"]);
+	});
+
+	it("runs every role in one process on files in a volume, with no NATS and no S3, and a configuration Pim accepts", () => {
+		const pim = compose.services.pim;
+		expect(pim.command).toEqual(["all-in-one"]);
+		expect(pim.volumes).toEqual(["pim-objects:/data/objects"]);
+		expect(compose.volumes).toHaveProperty("pim-objects");
+		const { env } = init("http://localhost:8088");
+		const config = loadProcessConfig(Object.fromEntries(Object.entries<unknown>(pim.environment).map(([k, v]) => [k, filled(v, env)])));
+		expect(config).toMatchObject({ role: "all-in-one", objectStoreDir: "/data/objects", publicUrl: "http://localhost:8088" });
+		expect(config.natsUrl).toBeUndefined();
+		expect(config.s3).toBeUndefined();
+		// The one login is the quickstart's own, and the pools Pim opens as it fit inside its connection limit and Postgres's.
+		expect(config.databaseUrl).toMatch(/^postgres:\/\/pim_all_login:[^@]+@postgres:5432\/pim$/);
+		expect(pim.environment.PIM_APP_DATABASE_URL).toBe(pim.environment.PIM_DATABASE_URL);
+		expect(pim.environment.PIM_FORGE_DATABASE_URL).toBe(pim.environment.PIM_DATABASE_URL);
+		const pools = Object.values(config.pools).reduce((sum, p) => sum + p.max, 0);
+		const limit = Number(/CONNECTION LIMIT (\d+)/.exec(read(`${dir}/postgres-init.sh`))![1]);
+		const maxConnections = Number(/^max_connections = (\d+)/m.exec(read(`${dir}/postgres.conf`))![1]);
+		expect(pools + 20, "every pool, and what the process holds besides").toBeLessThanOrEqual(limit);
+		expect(limit).toBeLessThan(maxConnections);
+		// The migrator is the SQL runner, as a login of its own.
+		expect(compose.services.migrator.environment.PIM_ROLE).toBeUndefined();
+		expect(filled(compose.services.migrator.environment.PIM_DATABASE_URL, env)).toMatch(/^postgres:\/\/pim_migrator:[^@]+@postgres:5432\/pim$/);
+	});
+
+	it("writes where the image's non-root user can, on a read-only root: the volume's folder is made in the image and owned by that user", () => {
+		const dockerfile = read("deploy/Dockerfile.server");
+		const user = /^USER (\w+)$/m.exec(dockerfile)![1];
+		expect(user).toBe("node");
+		const folder = /^RUN mkdir -p \/data\/objects && chown -R node:node \/data$/m.exec(dockerfile);
+		expect(folder, "the folder is made and given to node before USER").not.toBeNull();
+		expect(dockerfile.indexOf(folder![0])).toBeLessThan(dockerfile.indexOf("USER node"));
+		// Nothing overrides the user, and the only writable places are the volume and /tmp.
+		expect(compose.services.pim.user).toBeUndefined();
+		expect(compose.services.pim.tmpfs).toEqual(["/tmp"]);
+	});
+
+	it("keeps row-level security: logins that are not superusers and cannot bypass it, the five process roles, and durability left on", () => {
+		const roles = read(`${dir}/postgres-init.sh`);
+		for (const login of ["pim_migrator", "pim_all_login"]) expect(roles).toMatch(new RegExp(`CREATE ROLE ${login} LOGIN PASSWORD '[^']+'[^;]* NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`));
+		expect(roles).toMatch(/CREATE ROLE pim_all_login[^;]* IN ROLE pim_gate, pim_runtime, pim_live, pim_forge, pim_maintenance /);
+		for (const role of ["pim_gate", "pim_runtime", "pim_live", "pim_forge", "pim_maintenance"]) expect(roles).toContain(`CREATE ROLE ${role} NOLOGIN;`);
+		expect(roles).not.toMatch(/SUPERUSER(?<!NOSUPERUSER)|(?<!NO)BYPASSRLS/);
+		// Every role the full stack's migrations expect exists here too.
+		const full = read("deploy/compose/postgres/init/00-roles.sh");
+		for (const [, role] of full.matchAll(/CREATE ROLE (pim_\w+) NOLOGIN/g)) expect(roles, role).toContain(`CREATE ROLE ${role} NOLOGIN;`);
+		const conf = read(`${dir}/postgres.conf`);
+		for (const flag of ["fsync", "full_page_writes", "synchronous_commit"]) expect(conf).toMatch(new RegExp(`^${flag} = on$`, "m"));
+		expect(conf).toMatch(/^shared_buffers = 128MB$/m);
+		expect(conf).not.toMatch(/^(fsync|full_page_writes|synchronous_commit)\s*=\s*(off|false|0)/m);
+		expect(read(`${dir}/compose.yaml`)).toContain("postgres-init.sh:/docker-entrypoint-initdb.d/00-roles.sh");
+	});
+
+	it("sends the backend's paths to Pim and every other path to the web app, from the same list as the full stack, Kubernetes and the preview", () => {
+		const matcher = /@backend path ([^\n]+)/.exec(caddy)![1]!.split(" ");
+		expect(matcher).toEqual(BACKEND_PATHS.flatMap((p) => [p, `${p}/*`]));
+		// The sockets are the backend's paths (so the web app never answers them), with no response timeout.
+		const sockets = /@sockets path ([^\n]+)/.exec(caddy)![1]!.split(" ");
+		for (const path of sockets) expect(isBackendPath(path.replace(/\/\*$/, "")), path).toBe(true);
+		expect(sockets).toEqual(expect.arrayContaining(["/api/ws", "/api/ws/*", "/api/computer/*"]));
+		expect(caddy).toMatch(/handle @sockets \{\s*reverse_proxy pim:8080 \{[^}]*flush_interval -1/);
+		expect(caddy).toMatch(/handle @backend \{\s*reverse_proxy pim:8080/);
+		expect(caddy).toMatch(/handle \{\s*reverse_proxy web:8080/);
+		expect([...caddy.matchAll(/reverse_proxy (\S+)/g)].map((m) => m[1]).every((upstream) => ["pim:8080", "web:8080"].includes(upstream!))).toBe(true);
+		// The backend answers only what carries the ingress secret, and Caddy replaces what a client sent as its address.
+		expect(caddy).toContain("header_up X-Pim-Ingress-Secret {env.PIM_INGRESS_SECRET}");
+		expect(caddy).toContain("header_up X-Pim-Client-IP {remote_host}");
+		// What the full stack's Caddyfile routes the same way, it routes to Pim here.
+		expect(compose.services.caddy.environment.PIM_INGRESS_SECRET).toBe("${PIM_INGRESS_SECRET:?}");
+	});
+
+	it("makes a working .env for a trial on this machine: random secrets, a 32-byte key, a VAPID pair, plain HTTP on localhost only", () => {
+		const { env, text, printed, again, mode } = init("http://localhost:8088");
+		expect(text).not.toMatch(/=CHANGE_ME$/m);
+		expect(env).toMatchObject({ PIM_PUBLIC_URL: "http://localhost:8088", PIM_DOMAIN: ":8088", PIM_HTTP_PORT_MAP: "127.0.0.1:8088:8088", PIM_IMAGE: "ghcr.io/ajac-zero/pim:stable", PIM_WEB_IMAGE: "ghcr.io/ajac-zero/pim-web:stable", PIM_KEK_CURRENT: "k1" });
+		expect(Buffer.from(env.PIM_KEK_K1!, "base64")).toHaveLength(32);
+		expect(Buffer.from(env.PIM_VAPID_PUBLIC_KEY!, "base64url")).toHaveLength(65);
+		expect(Buffer.from(env.PIM_VAPID_PRIVATE_KEY!, "base64url")).toHaveLength(32);
+		const secrets = ["POSTGRES_SUPERUSER_PASSWORD", "PIM_MIGRATOR_DB_PASSWORD", "PIM_ALL_DB_PASSWORD", "PIM_INGRESS_SECRET", "PIM_KEK_K1"].map((k) => env[k]!);
+		expect(new Set(secrets).size).toBe(secrets.length);
+		for (const secret of secrets) expect(secret.length, secret).toBeGreaterThanOrEqual(32);
+		expect(env.PIM_INGRESS_SECRET).toMatch(/^[A-Za-z0-9_-]{32,}$/);
+		// Compose can start from it: every variable it requires is there, and the .env is kept to its owner.
+		const required = new Set([...read(`${dir}/compose.yaml`).matchAll(/\$\{([A-Z0-9_]+):\?/g)].map((m) => m[1]!));
+		for (const name of required) expect(env[name], name).toBeTruthy();
+		expect(mode).toBe("600");
+		expect(printed).toContain("docker compose up -d");
+		expect(printed).toContain("http://localhost:8088/auth/setup-link");
+		expect(printed).toMatch(/ChatGPT/);
+		expect(printed).toMatch(/ANTHROPIC_API_KEY/);
+		// The same keys are never made twice: a second run refuses and leaves the file.
+		expect(again).toBe(1);
+		// Two runs make different secrets.
+		expect(init("http://localhost:8088").env.PIM_KEK_K1).not.toBe(env.PIM_KEK_K1);
+	});
+
+	it("makes a working .env for a public host name: Caddy answers as the name on ports 80 and 443, and Pim is configured at its https address", () => {
+		const { env, printed } = init("https://pim.example.com", "--image", "pim:local", "--web-image", "pim-web:local");
+		expect(env).toMatchObject({ PIM_PUBLIC_URL: "https://pim.example.com", PIM_DOMAIN: "pim.example.com", PIM_HTTP_PORT_MAP: "80:80", PIM_HTTPS_PORT_MAP: "443:443", PIM_IMAGE: "pim:local", PIM_WEB_IMAGE: "pim-web:local" });
+		const pim = compose.services.pim.environment;
+		expect(loadProcessConfig(Object.fromEntries(Object.entries<unknown>(pim).map(([k, v]) => [k, filled(v, env)])))).toMatchObject({ publicUrl: "https://pim.example.com", role: "all-in-one" });
+		expect(filled(compose.services.caddy.ports.join(" "), env)).toBe("80:80 443:443 443:443/udp");
+		expect(filled(compose.services.caddy.environment.PIM_DOMAIN, env)).toBe("pim.example.com");
+		expect(printed).toContain("https://pim.example.com/auth/setup-link");
+		expect(printed).not.toMatch(/passkeys only on https/);
+	});
+
+	it("publishes a trial on localhost only, and says what cannot work for an http address that is neither", () => {
+		const local = init("http://localhost:8088").env;
+		expect(filled(compose.services.caddy.ports.join(" "), local)).toBe("127.0.0.1:8088:8088 127.0.0.1:8443:443 127.0.0.1:8443:443/udp");
+		const lan = init("http://192.168.1.5:9000");
+		expect(lan.env).toMatchObject({ PIM_DOMAIN: ":9000", PIM_HTTP_PORT_MAP: "9000:9000" });
+		expect(lan.printed).toMatch(/passkeys only on https or localhost/);
+		for (const bad of [["https://pim.example.com:8443"], ["pim.example.com"], []]) expect(() => init(...bad), bad.join(" ")).toThrow();
+	});
+
+	it("leaves the full stack as it was: split roles, NATS, SeaweedFS and PgBouncer, with S3 and NATS configured for every role", () => {
+		const full = parse(read("deploy/compose/compose.yaml"), { merge: true }) as any;
+		for (const name of ["nats", "seaweedfs", "pgbouncer", "gate", "live", "runner", "forge", "maintenance"]) expect(full.services[name], name).toBeDefined();
+		for (const name of ["gate", "live", "runner", "forge", "maintenance"]) {
+			expect(full.services[name].environment.PIM_NATS_URL, name).toBe("nats://nats:4222");
+			expect(full.services[name].environment.PIM_S3_ENDPOINT, name).toBe("http://seaweedfs:8333");
+			expect(full.services[name].environment.PIM_OBJECT_STORE_DIR, name).toBeUndefined();
+		}
 	});
 });
 

@@ -1,0 +1,143 @@
+# Pim quickstart: the whole product in four small containers, for a laptop or a $4 VPS (about 512 MB of RAM). No VM, no NATS, no SeaweedFS, no PgBouncer.
+#
+#   ./init.sh http://localhost:8088          # a trial on this machine, plain HTTP; or `./init.sh https://pim.example.com` on a VPS whose DNS points here (Caddy gets the certificate)
+#   docker compose up -d                     # postgres, pim, web and caddy (and `migrator`, which runs once)
+#
+# `pim` is one process that runs every role (`all-in-one`): the Gate, Live, the Runner, Forge and maintenance. Because the roles share a process, their message bus (Pulse) and the Relay's
+# bus are in memory, so NATS is not needed, and objects (images, files, apps' files) are files on the `pim-objects` volume instead of S3. Row-level security is as in the full stack:
+# the one login is a member of the five process roles and is neither a superuser nor able to bypass it. What this stack does not have is the way to more than one machine: for split roles,
+# several Runners, SeaweedFS, PimOS desktops, the coding box and celld, use deploy/compose/ or deploy/k8s/ (docs/operations.md, "Quickstart" and "Compose (homelab)").
+
+name: pim-quickstart
+
+x-pim: &pim
+  image: ${PIM_IMAGE:?set PIM_IMAGE in .env (run ./init.sh)}
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  networks: [internal]
+
+services:
+  # TLS or plain HTTP, and the one place that decides which paths are the backend's. PIM_DOMAIN is the host name (Caddy gets a certificate for it) or `:8088` for plain HTTP on that port.
+  caddy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    # init.sh sets these: ports 80 and 443 for a host name, 127.0.0.1:8088 (and an unused 8443) for a trial on this machine.
+    ports: ["${PIM_HTTP_PORT_MAP:-80:80}", "${PIM_HTTPS_PORT_MAP:-443:443}", "${PIM_HTTPS_PORT_MAP:-443:443}/udp"]
+    environment:
+      PIM_DOMAIN: ${PIM_DOMAIN:?set PIM_DOMAIN in .env (run ./init.sh)}
+      PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [internal, edge]
+    depends_on:
+      pim: { condition: service_healthy }
+      web: { condition: service_healthy }
+
+  postgres:
+    image: postgres:17.2-alpine
+    restart: unless-stopped
+    # Small, and durable: fsync, full_page_writes and synchronous_commit stay on (see postgres.conf).
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?}
+      POSTGRES_DB: pim
+      PIM_MIGRATOR_DB_PASSWORD: ${PIM_MIGRATOR_DB_PASSWORD:?}
+      PIM_ALL_DB_PASSWORD: ${PIM_ALL_DB_PASSWORD:?}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/00-roles.sh:ro
+    shm_size: 64mb
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pim"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Applies the SQL migrations as the schema's owner and exits; `pim` starts after it succeeds.
+  migrator:
+    <<: *pim
+    restart: "no"
+    command: ["migrate"]
+    environment:
+      PIM_DATABASE_URL: postgres://pim_migrator:${PIM_MIGRATOR_DB_PASSWORD:?}@postgres:5432/pim
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # Every backend role in one process (docs/operations.md, "Quickstart"). The login is a member of the five process roles; the app and Forge databases are the same login.
+  pim:
+    <<: *pim
+    command: ["all-in-one"]
+    # Optional settings (a model, sign-in providers, limits...) are in .env, which env_file passes whole; they are listed in deploy/compose/env.example.
+    env_file: [.env]
+    environment:
+      PIM_ROLE: all-in-one
+      PIM_PUBLIC_URL: ${PIM_PUBLIC_URL:?set PIM_PUBLIC_URL in .env (run ./init.sh)}
+      PIM_DATABASE_URL: postgres://pim_all_login:${PIM_ALL_DB_PASSWORD:?}@postgres:5432/pim
+      PIM_APP_DATABASE_URL: postgres://pim_all_login:${PIM_ALL_DB_PASSWORD:?}@postgres:5432/pim
+      PIM_FORGE_DATABASE_URL: postgres://pim_all_login:${PIM_ALL_DB_PASSWORD:?}@postgres:5432/pim
+      # No PIM_NATS_URL and no S3: Pulse and the Relay's bus stay in this process, and objects are files on the volume below (owned by the image's `node` user).
+      PIM_OBJECT_STORE_DIR: /data/objects
+      PIM_HTTP_PORT: "8080"
+      PIM_METRICS_PORT: "9464"
+      PIM_KEK_CURRENT: ${PIM_KEK_CURRENT:-k1}
+      PIM_KEK_k1: ${PIM_KEK_K1:?}
+      # The proxy sets the client address and this secret on every request; the process answers only requests that carry it.
+      PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+      # One process holds every pool, so each is kept small: together they stay well inside the login's 70 connections.
+      PIM_POOL_FOREGROUND_MAX: "10"
+      PIM_POOL_RUNTIME_MAX: "10"
+      PIM_POOL_TOOLS_MAX: "4"
+      PIM_POOL_FORGE_MAX: "4"
+      PIM_POOL_MAINTENANCE_MAX: "2"
+    volumes:
+      - pim-objects:/data/objects
+    # A stop gives the Runner time to hand its work back before it is killed.
+    stop_grace_period: 120s
+    depends_on:
+      migrator: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    healthcheck:
+      # The image is node:*-slim, which has no wget or curl.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 30s
+
+  # The web app, on its own image (deploy/Dockerfile.web, services/web-host/): it serves the interface and nothing else, and is released separately from the backend.
+  web:
+    image: ${PIM_WEB_IMAGE:-ghcr.io/ajac-zero/pim-web:stable}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+    environment: { PIM_HTTP_PORT: "8080" }
+    volumes: [pim-web:/web-releases]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+
+networks:
+  edge: {}
+  internal: {}
+
+volumes:
+  postgres-data: {}
+  # Every object: images, people's files in /workspace, apps' files, snapshots. Back it up with the database (docs/operations.md, "Quickstart").
+  pim-objects: {}
+  pim-web: {}
+  caddy-data: {}
+  caddy-config: {}

@@ -175,6 +175,34 @@ describe("process configuration", () => {
 		expect(config.pools.tools.max).toBe(3);
 		expect(config.pools.foreground.max).toBe(20);
 	});
+	it("keeps objects in S3 or in a directory, and says so when neither, both or half of S3 is set", () => {
+		const { PIM_S3_ENDPOINT: _endpoint, PIM_S3_BUCKET: _bucket, ...noObjects } = env;
+		expect(loadProcessConfig(env)).toMatchObject({ s3: { endpoint: "http://s3.example.com", bucket: "b", region: "us-east-1" } });
+		expect(loadProcessConfig(env).objectStoreDir).toBeUndefined();
+		const dir = loadProcessConfig({ ...noObjects, PIM_OBJECT_STORE_DIR: "/data/objects" });
+		expect(dir.objectStoreDir).toBe("/data/objects");
+		expect(dir.s3).toBeUndefined();
+		// A variable Compose leaves empty is not set.
+		expect(loadProcessConfig({ ...noObjects, PIM_OBJECT_STORE_DIR: "/data/objects", PIM_S3_ENDPOINT: "", PIM_S3_BUCKET: "" }).objectStoreDir).toBe("/data/objects");
+		expect(() => loadProcessConfig(noObjects)).toThrow(/PIM_OBJECT_STORE_DIR: is required unless PIM_S3_ENDPOINT and PIM_S3_BUCKET are set/);
+		expect(() => loadProcessConfig({ ...env, PIM_OBJECT_STORE_DIR: "/data/objects" })).toThrow(/PIM_OBJECT_STORE_DIR: cannot be set together with PIM_S3_ENDPOINT/);
+		expect(() => loadProcessConfig({ ...noObjects, PIM_S3_BUCKET: "b" })).toThrow(/PIM_S3_ENDPOINT: is required/);
+		expect(() => loadProcessConfig({ ...noObjects, PIM_S3_ENDPOINT: "http://s3.example.com" })).toThrow(/PIM_S3_BUCKET: is required/);
+		expect(() => loadProcessConfig({ ...noObjects, PIM_OBJECT_STORE_DIR: "objects" })).toThrow(/PIM_OBJECT_STORE_DIR: must be an absolute path/);
+	});
+	it("needs NATS in every role but all-in-one, which keeps its bus in the process without it", () => {
+		const { PIM_NATS_URL: _nats, ...noNats } = env;
+		const config = loadProcessConfig({ ...noNats, PIM_ROLE: "all-in-one" });
+		expect(config.role).toBe("all-in-one");
+		expect(config.natsUrl).toBeUndefined();
+		expect(loadProcessConfig({ ...noNats }).role).toBe("all-in-one");
+		expect(loadProcessConfig({ ...env, PIM_ROLE: "all-in-one" }).natsUrl).toBe("nats://x");
+		expect(loadProcessConfig({ ...noNats, PIM_ROLE: "all-in-one", PIM_NATS_URL: "" }).natsUrl).toBeUndefined();
+		for (const role of ["gate", "live", "runner", "relay", "forge", "maintenance"]) {
+			expect(() => loadProcessConfig({ ...noNats, PIM_ROLE: role }), role).toThrow(new RegExp(`PIM_NATS_URL: is required: PIM_ROLE=${role}`));
+			expect(loadProcessConfig({ ...env, PIM_ROLE: role }).natsUrl, role).toBe("nats://x");
+		}
+	});
 	it("names every bad variable and rejects an unknown role", () => {
 		expect(() => loadProcessConfig({ PIM_ROLE: "durable-object" })).toThrow(/PIM_ROLE.*PIM_PUBLIC_URL|PIM_PUBLIC_URL.*PIM_ROLE/);
 		expect(rolesOf("all-in-one")).toContain("runner");

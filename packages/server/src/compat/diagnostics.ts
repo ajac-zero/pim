@@ -7,11 +7,12 @@
  * The event log is `pim_app.diagnostic_events`, which the Runners and the Gate write: a model that failed over, a provider's cooldown, a request that failed for good or was slow. A chat's turns and
  * what a chat at work waits on are read from its transcript, the ledger and its approvals (`./activity.ts`).
  */
+import { randomBytes } from "node:crypto";
 import { codingWorkspaceProvider } from "../coding-provider.ts";
 import type { App } from "@pim/app/app";
 import { BadRequestError } from "@pim/app/errors";
 import { approvalPolicyOf } from "@pim/app/operations";
-import { S3ObjectStore } from "@pim/app/objects";
+import { FileObjectStore, S3ObjectStore } from "@pim/app/objects";
 import { probeNats } from "@pim/live/server/pulse";
 import { ok, type Route, route } from "@pim/app/http";
 import { redact, redactSecrets } from "@pim/shared/redact";
@@ -84,7 +85,16 @@ async function probeServices(app: App, env: Readonly<Record<string, string | und
 			return { pool: { total: pool.totalCount ?? null, idle: pool.idleCount ?? null, waiting: pool.waitingCount ?? null } };
 		}),
 		env.PIM_NATS_URL ? probe("nats", "nats", async () => ({ round_trip_ms: await probeNats(env.PIM_NATS_URL!.split(","), PROBE_MS) })) : absent("nats", "nats", "PIM_NATS_URL is not set"),
-		env.PIM_S3_ENDPOINT && env.PIM_S3_BUCKET
+		env.PIM_OBJECT_STORE_DIR
+			? probe("object_store", "pim", async () => {
+					// What a file store needs is a directory that Pim can write and read back.
+					const key = `diagnostics/${randomBytes(6).toString("hex")}`;
+					const store = new FileObjectStore(env.PIM_OBJECT_STORE_DIR!);
+					await store.put(key, new Uint8Array([1]), { contentType: "application/octet-stream" });
+					await store.delete(key);
+					return { directory: env.PIM_OBJECT_STORE_DIR };
+				})
+			: env.PIM_S3_ENDPOINT && env.PIM_S3_BUCKET
 			? probe("object_store", "seaweedfs", async () => void (await new S3ObjectStore(env.PIM_S3_BUCKET!, { endpoint: env.PIM_S3_ENDPOINT!, region: env.PIM_S3_REGION ?? "us-east-1", ...(env.PIM_S3_ACCESS_KEY && env.PIM_S3_SECRET_KEY ? { credentials: { accessKeyId: env.PIM_S3_ACCESS_KEY, secretAccessKey: env.PIM_S3_SECRET_KEY } } : {}) }).check()))
 			: absent("object_store", "seaweedfs", "PIM_S3_ENDPOINT or PIM_S3_BUCKET is not set"),
 		env.PIM_CODING_BOX_URL

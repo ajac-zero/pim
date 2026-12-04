@@ -153,7 +153,10 @@ export type FaultOptions = {
 	random?: () => number;
 };
 
-/** An in-process Pulse that can lose hints, duplicate them, or go down entirely: for tests of what Live does without its bus. */
+/**
+ * An in-process Pulse. It is the Pulse of an `all-in-one` process started without NATS (its Gate, Live and Runner share one), where it loses nothing. It can also lose hints, duplicate them, or
+ * go down entirely, for tests of what Live does without its bus.
+ */
 export class MemoryPulse implements Pulse {
 	readonly #subs = new Map<string, Set<(hint: PulseHint) => void>>();
 	readonly #revocations = new Set<(revocation: { ownerId: string; sessionId?: string }) => void>();

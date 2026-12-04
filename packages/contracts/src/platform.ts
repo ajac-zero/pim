@@ -14,7 +14,7 @@ export interface ObjectRange {
 }
 
 /**
- * S3-compatible storage for images, MP4/WebM, app bundles and Yjs snapshots. The bytes live here;
+ * Storage for images, MP4/WebM, app bundles and Yjs snapshots. The bytes live here;
  * names, owners and access control live in PostgreSQL, which decides before a key or presigned URL is handed out.
  */
 export interface ObjectStore {
@@ -57,24 +57,41 @@ export function rolesOf(role: PimProcessRole): readonly Exclude<PimProcessRole, 
 
 const poolMax = (name: string) => z.coerce.number().int().positive().default(DEFAULT_POOL_BUDGETS[name as keyof PoolBudgets].max);
 
-const EnvSchema = z.object({
-	PIM_ROLE: PimProcessRole.default("all-in-one"),
-	PIM_PUBLIC_URL: z.url(),
-	PIM_DATABASE_URL: z.string().min(1),
-	PIM_NATS_URL: z.string().min(1),
-	PIM_S3_ENDPOINT: z.url(),
-	PIM_S3_BUCKET: z.string().min(1),
-	PIM_S3_REGION: z.string().default("us-east-1"),
-	PIM_RUNNER_HOLDER_ID: z.string().min(1).optional(),
-	...Object.fromEntries(POOL_NAMES.map((name) => [`PIM_POOL_${name.toUpperCase()}_MAX`, poolMax(name)])),
-});
+/** An optional variable: set to the empty string it is as good as absent, as a Compose `${VAR:-}` leaves it. */
+const optional = <T extends z.ZodType>(schema: T) => z.preprocess((value) => (value === "" ? undefined : value), schema.optional());
+
+const EnvSchema = z
+	.object({
+		PIM_ROLE: PimProcessRole.default("all-in-one"),
+		PIM_PUBLIC_URL: z.url(),
+		PIM_DATABASE_URL: z.string().min(1),
+		PIM_NATS_URL: optional(z.string().min(1)),
+		PIM_S3_ENDPOINT: optional(z.url()),
+		PIM_S3_BUCKET: optional(z.string().min(1)),
+		PIM_S3_REGION: z.string().default("us-east-1"),
+		PIM_OBJECT_STORE_DIR: optional(z.string().regex(/^(\/|[A-Za-z]:[\\/])/, "must be an absolute path")),
+		PIM_RUNNER_HOLDER_ID: z.string().min(1).optional(),
+		...Object.fromEntries(POOL_NAMES.map((name) => [`PIM_POOL_${name.toUpperCase()}_MAX`, poolMax(name)])),
+	})
+	.superRefine((env, ctx) => {
+		// Roles in different processes reach one another over NATS; one process that runs every role needs no bus.
+		if (env.PIM_NATS_URL === undefined && env.PIM_ROLE !== "all-in-one") ctx.addIssue({ code: "custom", path: ["PIM_NATS_URL"], message: `is required: PIM_ROLE=${env.PIM_ROLE} reaches the other roles over NATS (only all-in-one runs without it)` });
+		const s3 = env.PIM_S3_ENDPOINT !== undefined || env.PIM_S3_BUCKET !== undefined;
+		if (env.PIM_OBJECT_STORE_DIR !== undefined && s3) ctx.addIssue({ code: "custom", path: ["PIM_OBJECT_STORE_DIR"], message: "cannot be set together with PIM_S3_ENDPOINT and PIM_S3_BUCKET: objects live in one place" });
+		else if (env.PIM_OBJECT_STORE_DIR === undefined && !s3) ctx.addIssue({ code: "custom", path: ["PIM_OBJECT_STORE_DIR"], message: "is required unless PIM_S3_ENDPOINT and PIM_S3_BUCKET are set: say where objects are kept" });
+		else if (s3) for (const name of ["PIM_S3_ENDPOINT", "PIM_S3_BUCKET"] as const) if (env[name] === undefined) ctx.addIssue({ code: "custom", path: [name], message: "is required with the other S3 variable" });
+	});
 
 export interface ProcessConfig {
 	readonly role: PimProcessRole;
 	readonly publicUrl: string;
 	readonly databaseUrl: string;
-	readonly natsUrl: string;
-	readonly s3: { readonly endpoint: string; readonly bucket: string; readonly region: string };
+	/** The NATS server the roles reach one another through; absent only for `all-in-one`, which then keeps its bus in the process. */
+	readonly natsUrl?: string;
+	/** Where objects are kept when it is an S3 service; absent when `objectStoreDir` is set. */
+	readonly s3?: { readonly endpoint: string; readonly bucket: string; readonly region: string };
+	/** A directory on this machine where objects are kept as files, the alternative to S3 for a Pim on one machine. */
+	readonly objectStoreDir?: string;
 	readonly runnerHolderId?: string;
 	readonly pools: PoolBudgets;
 }
@@ -89,8 +106,8 @@ export function loadProcessConfig(env: Readonly<Record<string, string | undefine
 		role: v.PIM_ROLE as PimProcessRole,
 		publicUrl: v.PIM_PUBLIC_URL as string,
 		databaseUrl: v.PIM_DATABASE_URL as string,
-		natsUrl: v.PIM_NATS_URL as string,
-		s3: { endpoint: v.PIM_S3_ENDPOINT as string, bucket: v.PIM_S3_BUCKET as string, region: v.PIM_S3_REGION as string },
+		...(v.PIM_NATS_URL ? { natsUrl: v.PIM_NATS_URL as string } : {}),
+		...(v.PIM_OBJECT_STORE_DIR ? { objectStoreDir: v.PIM_OBJECT_STORE_DIR as string } : { s3: { endpoint: v.PIM_S3_ENDPOINT as string, bucket: v.PIM_S3_BUCKET as string, region: v.PIM_S3_REGION as string } }),
 		...(v.PIM_RUNNER_HOLDER_ID ? { runnerHolderId: v.PIM_RUNNER_HOLDER_ID as string } : {}),
 		pools,
 	};

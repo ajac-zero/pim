@@ -1,5 +1,5 @@
 # The one Pim server image. It runs one role per container, chosen by the command: `migrate`, `gate`, `live`, `runner`, `forge`,
-# `relay`, `maintenance` or `all-in-one` (deploy/compose/compose.yaml and deploy/k8s/ set `command: [<role>]` and PIM_IMAGE to this image).
+# `relay`, `maintenance` or `all-in-one` (deploy/compose/compose.yaml and deploy/k8s/ set `command: [<role>]` and PIM_IMAGE to this image; deploy/quickstart runs `all-in-one` alone).
 # The retired `canvas` process name remains a Gate alias for existing configurations.
 #
 #   docker build -f deploy/Dockerfile.server -t registry.example.test/pim:2.0.0 .
@@ -49,6 +49,8 @@ COPY services/displayd/src /app/services/displayd/src
 RUN ln -s services/computer /app/computer && ln -s services/displayd /app/displayd
 # The folder a computer's files are mounted on, owned by `node`: a new volume takes the owner this folder has in the image.
 RUN mkdir -p /workspace && chown node:node /workspace
+# Where `PIM_OBJECT_STORE_DIR=/data/objects` keeps objects when Pim runs on one machine without an S3 service (deploy/quickstart): owned by `node`, the user below, so a new volume mounted there is writable under a read-only root.
+RUN mkdir -p /data/objects && chown -R node:node /data
 # The roles listen on PIM_HTTP_PORT (8080) and PIM_METRICS_PORT (9464); the filesystem is read-only in both deployments, and /tmp is a tmpfs.
 USER node
 EXPOSE 8080 9464

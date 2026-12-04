@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { ObjectMetadata, ObjectRange, ObjectStore } from "@pim/contracts/platform";
+import { mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
+import { dirname, join, resolve, sep } from "node:path";
+import type { ObjectMetadata, ObjectRange, ObjectStore, ProcessConfig } from "@pim/contracts/platform";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { GetObjectCommand, HeadBucketCommand, HeadObjectCommand, PutObjectCommand, DeleteObjectCommand, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
 import { Authorizer } from "./authz.ts";
@@ -73,6 +75,162 @@ export class S3ObjectStore implements ObjectStore {
 		const command = options.method === "GET" ? new GetObjectCommand({ Bucket: this.bucket, Key: key }) : new PutObjectCommand({ Bucket: this.bucket, Key: key, ...(options.contentType ? { ContentType: options.contentType } : {}) });
 		return getSignedUrl(this.#s3, command, { expiresIn: options.expiresInSeconds });
 	}
+}
+
+/** A key the file store will not turn into a path: one that could leave its directory, or that no filesystem could keep. */
+export class InvalidObjectKey extends Error {
+	constructor(key: string, why: string) {
+		super(`Invalid object key ${JSON.stringify(key.length > 80 ? `${key.slice(0, 80)}…` : key)}: ${why}`);
+	}
+}
+
+const FILE_SUFFIX = ".o";
+/** The longest a path segment may be on disk (most filesystems allow 255 bytes; the temporary name and suffix need room). */
+const MAX_SEGMENT = 200;
+
+/**
+ * Where a key lives under the store's directory. Every segment is written with everything but `A-Z a-z 0-9 _ -` percent-encoded (so a segment holds no `.`, `/`, NUL or `~`), and the last gets a
+ * `.o` suffix: an object `a/b` and an object `a/b/c` are the file `a/b.o` and the file `a/b/c.o`, which never collide, and nothing a key says can name a place outside the directory. A segment that is
+ * longer than a filesystem allows is replaced by `~` and the SHA-256 of its text, which no encoded segment can equal. A key that is empty, starts with `/`, has an empty, `.` or `..` segment, or has a NUL is refused.
+ */
+function pathOf(root: string, key: string): string {
+	if (typeof key !== "string" || key === "") throw new InvalidObjectKey(String(key), "it is empty");
+	if (key.includes("\0")) throw new InvalidObjectKey(key, "it has a NUL");
+	if (key.startsWith("/")) throw new InvalidObjectKey(key, "it starts with /");
+	if (Buffer.byteLength(key) > 1024) throw new InvalidObjectKey(key, "it is longer than 1024 bytes");
+	const segments = key.split("/");
+	for (const segment of segments) if (segment === "" || segment === "." || segment === "..") throw new InvalidObjectKey(key, "it has an empty, . or .. segment");
+	const encoded = segments.map((segment) => {
+		const text = segment.replace(/[^A-Za-z0-9_-]/g, (c) => [...Buffer.from(c)].map((b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`).join(""));
+		return text.length > MAX_SEGMENT ? `~${createHash("sha256").update(segment).digest("hex")}` : text;
+	});
+	const path = join(root, ...encoded.slice(0, -1), `${encoded.at(-1)}${FILE_SUFFIX}`);
+	if (!path.startsWith(root + sep)) throw new InvalidObjectKey(key, "it leaves the store's directory");
+	return path;
+}
+
+/**
+ * Objects as files in a directory, for a Pim that runs on one machine without an S3 service (`PIM_OBJECT_STORE_DIR`). Each object is one file: a 4-byte length, a JSON header
+ * (`contentType`, `size`, `etag`) and then the bytes, so the bytes and what describes them are replaced together. A write goes to a temporary file in the same directory, is synced, and is renamed
+ * over the object, so a crash leaves the old object or the new one and never half of one. The `etag` is the quoted SHA-256 of the bytes.
+ * Presigned URLs are not supported: Pim hands objects out through the Gate, which checks who may read them, and never gives out a storage address.
+ */
+export class FileObjectStore implements ObjectStore {
+	readonly #root: string;
+	constructor(dir: string) {
+		this.#root = resolve(dir);
+	}
+
+	async put(key: string, body: Uint8Array, options: { contentType: string }): Promise<ObjectMetadata> {
+		const path = pathOf(this.#root, key);
+		const metadata = { key, size: body.length, contentType: options.contentType, etag: `"${createHash("sha256").update(body).digest("hex")}"` };
+		const header = Buffer.from(JSON.stringify({ contentType: metadata.contentType, size: metadata.size, etag: metadata.etag }));
+		const length = Buffer.alloc(4);
+		length.writeUInt32BE(header.length);
+		// A delete removes the folders it empties, which can be this one between making it and writing in it; making it again settles that.
+		for (let attempt = 0; ; attempt++) {
+			const temporary = join(dirname(path), `${randomBytes(8).toString("hex")}.tmp`);
+			try {
+				await mkdir(dirname(path), { recursive: true });
+				const file = await open(temporary, "wx", 0o600);
+				try {
+					await file.writeFile(length);
+					await file.writeFile(header);
+					await file.writeFile(body);
+					await file.sync();
+				} catch (error) {
+					await file.close();
+					await unlink(temporary).catch(() => undefined);
+					throw error;
+				}
+				await file.close();
+				try {
+					await rename(temporary, path);
+				} catch (error) {
+					await unlink(temporary).catch(() => undefined);
+					throw error;
+				}
+				break;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT" && attempt < 3) continue;
+				throw error;
+			}
+		}
+		// Makes the rename itself durable; a filesystem that cannot sync a folder keeps its guarantee without it.
+		const folder = await open(dirname(path), "r").catch(() => undefined);
+		await folder?.sync().catch(() => undefined);
+		await folder?.close().catch(() => undefined);
+		return metadata;
+	}
+
+	async #read(key: string, range?: ObjectRange): Promise<{ metadata: ObjectMetadata; body?: Uint8Array } | null> {
+		const path = pathOf(this.#root, key);
+		let file;
+		try {
+			file = await open(path, "r");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return null;
+			throw error;
+		}
+		try {
+			const length = Buffer.alloc(4);
+			await file.read(length, 0, 4, 0);
+			const header = Buffer.alloc(length.readUInt32BE());
+			await file.read(header, 0, header.length, 4);
+			const parsed = JSON.parse(header.toString("utf8")) as { contentType: string; size: number; etag: string };
+			const metadata = { key, size: parsed.size, contentType: parsed.contentType, etag: parsed.etag };
+			if (range === undefined) return { metadata };
+			const start = 4 + header.length;
+			const first = Math.max(range.start, 0);
+			const last = Math.min(range.end, parsed.size - 1);
+			const body = Buffer.alloc(Math.max(last - first + 1, 0));
+			if (body.length) await file.read(body, 0, body.length, start + first);
+			return { metadata, body };
+		} finally {
+			await file.close();
+		}
+	}
+
+	/** The whole object, or the inclusive byte range, which is cut to the object's end (a range that starts past it is empty) as `MemoryObjectStore` does. */
+	async get(key: string, range?: ObjectRange): Promise<{ body: Uint8Array; metadata: ObjectMetadata } | null> {
+		const found = await this.#read(key, range ?? { start: 0, end: Number.MAX_SAFE_INTEGER });
+		return found ? { body: found.body!, metadata: found.metadata } : null;
+	}
+
+	async head(key: string): Promise<ObjectMetadata | null> {
+		return (await this.#read(key))?.metadata ?? null;
+	}
+
+	/** Removes the object, and the folders that are left empty; an object that is not there is already deleted. */
+	async delete(key: string): Promise<void> {
+		const path = pathOf(this.#root, key);
+		try {
+			await unlink(path);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+			return;
+		}
+		for (let folder = dirname(path); folder !== this.#root && folder.startsWith(this.#root + sep); folder = dirname(folder)) {
+			try {
+				if ((await readdir(folder)).length > 0) break;
+				await rmdir(folder);
+			} catch {
+				break;
+			}
+		}
+	}
+
+	async presign(): Promise<string> {
+		throw new Error("A file object store cannot presign: objects are served through the Gate, which checks who may read them. Use an S3 object store (PIM_S3_ENDPOINT) for presigned URLs.");
+	}
+}
+
+/** The store a process is configured with: files in `PIM_OBJECT_STORE_DIR`, else the S3 service. `credentials` are the S3 ones; the AWS defaults apply without them. */
+export function objectStoreOf(config: Pick<ProcessConfig, "objectStoreDir" | "s3">, credentials?: S3ClientConfig["credentials"]): ObjectStore {
+	if (config.objectStoreDir) return new FileObjectStore(config.objectStoreDir);
+	if (!config.s3) throw new Error("No object store is configured: set PIM_OBJECT_STORE_DIR, or PIM_S3_ENDPOINT and PIM_S3_BUCKET");
+	return new S3ObjectStore(config.s3.bucket, { endpoint: config.s3.endpoint, region: config.s3.region, ...(credentials ? { credentials } : {}) });
 }
 
 const starts = (b: Uint8Array, ...sig: number[]) => sig.every((v, i) => b[i] === v);
@@ -178,8 +336,9 @@ export class Objects {
 		const mine = p && p.ownerId === meta.owner_id;
 		if (meta.acl !== "public" && !mine) throw new NotFoundError();
 		// `trusted`: the caller is the host reading its own owner's file for the agent's prompt, which is no act of the principal and leaves no audit row.
-		if (mine && !options.trusted) await this.authz.enforce(p!, "api:read");
-		else {
+		if (mine) {
+			if (!options.trusted) await this.authz.enforce(p!, "api:read");
+		} else {
 			// Serving rules for someone else's public object: a deleted author's is gone (410); a suspended author's stays served unless the instance hides it (audit U3).
 			const author = await this.authz.account(ownerId);
 			if (!author || author.status === "deleting" || author.status === "deleted") throw new GoneError("The author of this has deleted their account");

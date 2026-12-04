@@ -1,0 +1,286 @@
+// Pim in one process with no NATS and no S3, as `deploy/quickstart` runs it: `all-in-one` keeps Pulse and the Relay's bus in memory and objects as files in a directory. First the bus on its own, then the
+// whole thing against real PostgreSQL: the Gate over HTTP, Live over a real WebSocket (revocation, notices, what an app says back), a Runner's turn that writes and reads /workspace, and a real
+// pim-computer that connects out to the Gate and answers a call the Runner makes through the in-process bus.
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { App } from "@pim/app/app";
+import { connect as connectApp } from "@pim/app/db";
+import { MemoryObjectStore } from "@pim/app/objects";
+import type { RelayReply, RelayRequest, RelayStreamMessage } from "@pim/app/relay";
+import { startProcess, type Process } from "../src/main.ts";
+import { localRelayBus, RelayNobody } from "../src/relay-bus.ts";
+import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
+import { Client } from "./support/client.ts";
+import { fauxProvider } from "./support/faux.ts";
+import { base } from "./support/processes.ts";
+import { createStack, freePort, replied, type Stack } from "./support/stack.ts";
+
+const OWNER = "o_ada";
+const OTHER = "o_bob";
+const reply = (result: unknown): RelayReply => ({ ok: true, result });
+
+describe("the in-process Relay bus", () => {
+	it("answers a request with what the owner's handler says, and says at once that nobody does when no handler serves the owner", async () => {
+		const bus = localRelayBus();
+		await expect(bus.request(OWNER, { op: "info" }, 1_000)).rejects.toBeInstanceOf(RelayNobody);
+		const seen: RelayRequest[] = [];
+		const stop = bus.serve(OWNER, { rpc: async (request) => (seen.push(request), reply({ got: request.op })), stream: () => undefined });
+		expect(await bus.request(OWNER, { op: "info" }, 1_000)).toEqual(reply({ got: "info" }));
+		// Another owner's computer is another owner's.
+		await expect(bus.request(OTHER, { op: "info" }, 1_000)).rejects.toBeInstanceOf(RelayNobody);
+		// A handler that stops serving (its socket closed) leaves nobody again.
+		stop();
+		await expect(bus.request(OWNER, { op: "info" }, 1_000)).rejects.toBeInstanceOf(RelayNobody);
+		expect(seen).toHaveLength(1);
+	});
+
+	it("carries what would cross a wire: both sides get copies, a failing handler answers 500, and an answer that does not come rejects at the timeout", async () => {
+		const bus = localRelayBus();
+		const received: RelayRequest[] = [];
+		const result = { list: [1, 2], gone: undefined as unknown };
+		let mode: "ok" | "throw" | "hang" = "ok";
+		bus.serve(OWNER, {
+			rpc: async (request) => {
+				received.push(request);
+				if (mode === "throw") throw new Error("the computer broke");
+				if (mode === "hang") return new Promise<RelayReply>(() => undefined);
+				(request as { args: { mutated?: boolean } }).args.mutated = true;
+				return reply(result);
+			},
+			stream: () => undefined,
+		});
+		const asked = { op: "call" as const, name: "file_read", args: { path: "/a", missing: undefined } };
+		const answer = await bus.request(OWNER, asked, 1_000);
+		// The handler's change to its copy is not the caller's, and `undefined` does not survive JSON, as over NATS.
+		expect(Object.keys(asked.args)).toEqual(["path", "missing"]);
+		expect(Object.keys((received[0] as { args: object }).args)).toEqual(["path", "mutated"]);
+		expect(answer).toEqual(reply({ list: [1, 2] }));
+		expect(Object.keys((answer as { result: object }).result)).toEqual(["list"]);
+		result.list.push(3);
+		expect(answer).toEqual(reply({ list: [1, 2] }));
+		mode = "throw";
+		expect(await bus.request(OWNER, { op: "info" }, 1_000)).toEqual({ ok: false, status: 500, message: "the computer broke" });
+		mode = "hang";
+		const began = Date.now();
+		await expect(bus.request(OWNER, { op: "info" }, 80)).rejects.toThrow("TIMEOUT");
+		expect(Date.now() - began).toBeLessThan(1_000);
+	});
+
+	it("streams a published message to the owner's subscribers and to the handler that serves them, later and as a copy, and to no one else or once unsubscribed", async () => {
+		const bus = localRelayBus();
+		const subscribed: RelayStreamMessage[] = [];
+		const served: RelayStreamMessage[] = [];
+		const others: RelayStreamMessage[] = [];
+		const off = bus.subscribe(OWNER, (m) => subscribed.push(m));
+		bus.subscribe(OTHER, (m) => others.push(m));
+		bus.serve(OWNER, { rpc: async () => reply(null), stream: (m) => served.push(m) });
+		const message: RelayStreamMessage = { k: "data", id: "s1", dir: "up", binary: false, data: "hello" };
+		bus.publish(OWNER, message);
+		expect(subscribed).toEqual([]);
+		await Promise.resolve();
+		expect(subscribed).toEqual([message]);
+		expect(served).toEqual([message]);
+		expect(subscribed[0]).not.toBe(message);
+		expect(others).toEqual([]);
+		off();
+		bus.publish(OWNER, { k: "end", id: "s1", dir: "up" });
+		await Promise.resolve();
+		expect(subscribed).toHaveLength(1);
+		expect(served).toHaveLength(2);
+		// A hearer that throws does not stop the others hearing.
+		bus.subscribe(OWNER, () => {
+			throw new Error("a bad hearer");
+		});
+		bus.subscribe(OWNER, (m) => subscribed.push(m));
+		bus.publish(OWNER, { k: "end", id: "s2", dir: "down" });
+		await Promise.resolve();
+		expect(subscribed.at(-1)).toEqual({ k: "end", id: "s2", dir: "down" });
+		// Owner ids are validated as the NATS subjects do.
+		expect(() => bus.publish("not an owner id!", message)).toThrow();
+	});
+});
+
+const COMPUTER = fileURLToPath(new URL("../../../services/computer/pim-computer.ts", import.meta.url));
+
+/** A person's open app: a Live socket that records what it is sent. */
+class OpenApp {
+	readonly frames: any[] = [];
+	closed: number | null = null;
+	readonly ws: WebSocket;
+	constructor(port: number, cookie: string, ingress: string, onFrame: (frame: any, app: OpenApp) => void = () => undefined) {
+		this.ws = new WebSocket(`ws://127.0.0.1:${port}/api/ws`, { headers: { cookie, "x-pim-ingress-secret": ingress } });
+		this.ws.on("message", (data) => {
+			const frame = JSON.parse(data.toString());
+			this.frames.push(frame);
+			onFrame(frame, this);
+		});
+		this.ws.on("close", (code) => (this.closed = code));
+	}
+	opened = () => new Promise<void>((resolve, reject) => (this.ws.once("open", () => resolve()), this.ws.once("error", reject)));
+	send = (frame: object) => this.ws.send(JSON.stringify(frame));
+	notices = (kind: string) => this.frames.filter((f) => f.type === "notice" && f.kind === kind).map((f) => f.data);
+}
+
+describe("Pim in one process with no NATS and objects in a directory", () => {
+	let stack: Stack;
+	let proc: Process;
+	let web: Client;
+	let admin: App;
+	let ownerId: string;
+	let chatId: string;
+	let objects: string;
+	let home: string;
+	let daemon: ChildProcess | undefined;
+	let n = 0;
+	let app: OpenApp;
+	const tabs = [{ path: "/workspace/notes/a.md", dirty: true }];
+	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
+	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
+	const transcript = async () => {
+		const c = (await stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0];
+		return JSON.stringify(await readTranscript(stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
+	};
+	const results = async (tool: string) =>
+		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const turn = async (words: string, ...script: unknown[]) => {
+		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
+		const mine = n;
+		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${mine}`, text: words })).status).toBe(202);
+		await waitFor(`the turn "${words}" to end`, async () => (replied(await transcript(), `done ${mine}`) ? true : undefined), 60_000);
+	};
+	const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)).map((f) => `${e.name}/${f}`) : [e.name]));
+
+	beforeAll(async () => {
+		stack = await createStack();
+		objects = mkdtempSync(join(tmpdir(), "pim-quickstart-objects-"));
+		home = mkdtempSync(join(tmpdir(), "pim-quickstart-home-"));
+		// The quickstart's one login: a member of all five process roles, and still neither a superuser nor able to bypass row-level security.
+		await stack.admin.query("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'srv_all_login') THEN CREATE ROLE srv_all_login LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB IN ROLE pim_gate, pim_runtime, pim_live, pim_forge, pim_maintenance; END IF; END $$");
+		const login = new URL(stack.url("gate"));
+		login.username = "srv_all_login";
+		const port = await freePort();
+		// No proxy stands in front here, so no ingress secret: the computer connects straight to the Gate as it would through Caddy.
+		const ingress = "";
+		admin = new App(connectApp(stack.url("gate"), 4), new MemoryObjectStore());
+		proc = await startProcess(
+			"all-in-one",
+			{
+				PIM_PUBLIC_URL: `http://127.0.0.1:${port}`,
+				PIM_DATABASE_URL: login.toString(),
+				PIM_APP_DATABASE_URL: login.toString(),
+				PIM_FORGE_DATABASE_URL: login.toString(),
+				PIM_OBJECT_STORE_DIR: objects,
+				PIM_INGRESS_SECRET: ingress,
+				PIM_HTTP_PORT: String(port),
+				PIM_METRICS_PORT: "0",
+				PIM_DRAIN_WINDOW_SECONDS: "1",
+				PIM_RATE_API: "1000000",
+				PIM_APPROVAL_POLICY: "explicit",
+				PIM_MEMORY_NAP: "off",
+				PIM_DEFAULT_MODEL: "faux/m",
+			},
+			{ pollMs: 40, providers: () => [faux.provider] },
+		);
+		web = new Client(base(proc), ingress);
+		const claim = await admin.identity.issueClaim("bootstrap", null, 3_600_000);
+		const registered = await web.call("POST", "/auth/register", { username: "ada", bootstrap: claim, session: true });
+		expect(registered.status).toBe(201);
+		ownerId = registered.json.account.ownerId;
+		chatId = (await web.call("POST", "/api/sessions", { title: "Work" })).json.id;
+		// What an open app does: it answers a question about its canvas, as the web app does.
+		app = new OpenApp(proc.host.port, web.cookie, ingress, (frame, self) => {
+			if (frame.type === "notice" && frame.kind === "canvas_query") self.send({ type: "say", kind: "canvas_answer", data: { request: frame.data.request, tabs, active: tabs[0]?.path ?? null } });
+		});
+		await app.opened();
+		app.send({ type: "subscribe", topic: "sidebar" });
+		app.send({ type: "subscribe", topic: `chat:${chatId}` });
+	}, 180_000);
+	afterAll(async () => {
+		app?.ws.terminate();
+		daemon?.kill("SIGKILL");
+		await Promise.allSettled([proc?.close()]);
+		await admin?.db.end();
+		await stack?.drop();
+		for (const dir of [objects, home]) if (dir) rmSync(dir, { recursive: true, force: true });
+	}, 60_000);
+
+	it("runs every role in one process with nothing else to connect to, and is ready", async () => {
+		expect(proc.roles.map((r) => r.name).sort()).toEqual(["forge", "gate", "live", "maintenance", "runner"]);
+		expect((await fetch(`${base(proc)}/readyz`)).status).toBe(200);
+		expect((await web.call("GET", "/health")).status).toBe(200);
+		expect((await web.call("GET", "/api/account")).status).toBe(200);
+	});
+
+	it("runs a turn that writes and reads /workspace, whose files are files in the object directory, and tells the open app by notice and by Live", async () => {
+		const text = "alpha\nbeta\n";
+		await turn(
+			"keep notes and show me",
+			toolUse(fauxToolCall("file_write", { path: "/workspace/notes/a.md", content: text, expectedHash: "absent" })),
+			toolUse(fauxToolCall("file_read", { path: "/workspace/notes/a.md" })),
+			toolUse(fauxToolCall("tool_search", { query: "canvas_open_file", limit: 2 })),
+			toolUse(fauxToolCall("canvas_open_file", { path: "/workspace/notes/a.md", line: 2 })),
+			toolUse(fauxToolCall("canvas_list_open", {})),
+		);
+		expect((await results("file_write"))[0]).toBe("Wrote /workspace/notes/a.md (11 bytes).");
+		expect((await results("file_read"))[0]).toContain("alpha\nbeta");
+		// The object is a file in the directory, written whole (no temporary file is left), and the Gate serves it from there.
+		const stored = files(objects);
+		expect(stored.some((f) => f.endsWith("files/workspace/notes/a%2Emd.o")), stored.join(", ")).toBe(true);
+		expect(stored.filter((f) => f.endsWith(".tmp"))).toEqual([]);
+		expect((await web.call("GET", `/api/files/content?path=${encodeURIComponent("/workspace/notes/a.md")}`)).json).toBe(text);
+		// The agent's notice reached the open app through the shared Pulse, and the app's answer went back to the agent through it: the tool read the app's open tabs.
+		await waitFor("the canvas notice", () => (app.notices("canvas_open").length ? true : undefined), 10_000);
+		expect(app.notices("canvas_open")[0]).toMatchObject({ session: chatId, path: "/workspace/notes/a.md", line: 2 });
+		expect((await results("canvas_list_open"))[0]).toBe("/workspace/notes/a.md (shown) (unsaved changes)");
+		expect(app.notices("canvas_query")[0]).toMatchObject({ session: chatId, what: "tabs" });
+		// Live carried the turn's events to the app's subscriptions.
+		await waitFor("the chat's events over Live", () => (app.frames.some((f) => f.type === "event" && f.topic === `chat:${chatId}` && JSON.stringify(f.data).includes("done 1")) ? true : undefined), 15_000);
+		expect(app.frames.some((f) => f.type === "event" && f.topic === "sidebar")).toBe(true);
+		expect(app.frames.filter((f) => f.type === "error")).toEqual([]);
+	}, 120_000);
+
+	it("serves an uploaded image from the directory with ranges, and keeps a private one to its owner", async () => {
+		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==", "base64");
+		const send = (path: string, init: RequestInit = {}, cookie = web.cookie) => fetch(`${base(proc)}${path}`, { ...init, headers: { "x-pim-ingress-secret": web.ingress, ...(cookie ? { cookie } : {}), ...(init.headers as object) } });
+		const uploaded = await send("/api/images", { method: "POST", body: png, headers: { "content-type": "image/png", origin: base(proc) } });
+		expect(uploaded.status).toBeLessThan(300);
+		const { key } = (await uploaded.json()) as { key: string };
+		const part = await send(`/api/images/${key}`, { headers: { range: "bytes=0-7" } });
+		expect(part.status).toBe(206);
+		expect([...Buffer.from(await part.arrayBuffer())]).toEqual([...png.subarray(0, 8)]);
+		expect((await send(`/api/images/${key}`, {}, "")).status).toBeGreaterThanOrEqual(401);
+	});
+
+	it("is called by a real pim-computer that connects out to the Gate: the Runner's shell and file calls reach it through the in-process bus, and the open app is told it came", async () => {
+		const paired = await web.call("POST", "/api/computer", {});
+		expect(paired.status).toBe(201);
+		const root = join(home, "files");
+		daemon = spawn(process.execPath, [COMPUTER, "--url", `http://127.0.0.1:${proc.host.port}`, "--token", paired.json.token, "--root", root], { stdio: process.env.PIM_TEST_DAEMON_LOG ? "inherit" : "ignore", env: { ...process.env, HOME: home } });
+		await waitFor("the computer to be online", async () => ((await web.call("GET", "/api/computer")).json.state === "online" ? true : undefined), 30_000);
+		await waitFor("the open app to be told of the computer", () => (app.notices("computer").length || app.frames.some((f) => f.type === "notice" && f.kind === "computer") ? true : undefined), 10_000);
+		// The Runner, which holds no socket, reaches the Gate's connection over the bus the two share.
+		await turn("run a command", toolUse(fauxToolCall("shell", { command: "echo from-the-computer > made.txt; echo $((6*7))" })), toolUse(fauxToolCall("file_read", { path: "/workspace/made.txt" })));
+		expect((await results("shell"))[0]).toMatch(/Exit code 0[\s\S]*42/);
+		expect((await results("file_read")).at(-1)).toContain("from-the-computer");
+		expect(existsSync(join(root, "made.txt"))).toBe(true);
+		expect(readFileSync(join(root, "made.txt"), "utf8")).toBe("from-the-computer\n");
+		// Gone, the computer is "none is connected" at once, not a timeout.
+		daemon.kill("SIGKILL");
+		await waitFor("the computer to be offline", async () => ((await web.call("GET", "/api/computer")).json.state === "offline" ? true : undefined), 30_000);
+		await turn("run it again", toolUse(fauxToolCall("shell", { command: "ls" })));
+		expect((await results("shell")).at(-1)).toMatch(/Unavailable: shell.*none is connected/);
+	}, 180_000);
+
+	it("tells Live at once when a session is revoked, which the periodic check would take seconds to find", async () => {
+		const began = Date.now();
+		expect((await web.call("POST", "/auth/sign-out")).status).toBe(200);
+		await waitFor("the open app's socket to be closed", () => (app.closed !== null ? true : undefined), 4_000);
+		expect(Date.now() - began).toBeLessThan(4_000);
+	});
+});

@@ -18,7 +18,7 @@ The package imports `@pim/contracts` and nothing else from Pim. The Cloudflare v
 
 - **Migrations:** `src/pg/migrate.ts` runs the foundation migration `0001_foundation.sql` first, then each package's band (this package's is 0500-0599), into the ledger `public.pim_schema_migrations (number, name, checksum)`. Every directory is checked against its band with `validateMigrationFiles`; the CLI `sql-migrate --dir runtime=...` adds other packages' directories. A file edited after it was applied is refused.
 - **Roles:** 0502 grants `pim_ops` to `pim_gate`, `pim_runtime`, `pim_live`, `pim_forge` and `pim_maintenance` as 0001 defines them.
-- **Environment:** `PIM_ROLE`, `PIM_PUBLIC_URL`, `PIM_DATABASE_URL`, `PIM_APP_DATABASE_URL` and `PIM_FORGE_DATABASE_URL` (Runner only: its agent tools read the application and coding schemas through the gate and forge logins), `PIM_NATS_URL`, `PIM_S3_ENDPOINT`, `PIM_S3_BUCKET`, `PIM_S3_REGION`, `PIM_RUNNER_HOLDER_ID`, `PIM_POOL_<NAME>_MAX`, exactly as `loadProcessConfig` reads them.
+- **Environment:** `PIM_ROLE`, `PIM_PUBLIC_URL`, `PIM_DATABASE_URL`, `PIM_APP_DATABASE_URL` and `PIM_FORGE_DATABASE_URL` (Runner only: its agent tools read the application and coding schemas through the gate and forge logins), `PIM_NATS_URL` (optional only for `all-in-one`, which then keeps its bus in the process), `PIM_S3_ENDPOINT` and `PIM_S3_BUCKET` or, instead of them, `PIM_OBJECT_STORE_DIR` (an absolute directory: objects are files there, and setting both is refused), `PIM_S3_REGION`, `PIM_RUNNER_HOLDER_ID`, `PIM_POOL_<NAME>_MAX`, exactly as `loadProcessConfig` reads them.
 
 ## The role contract
 
@@ -144,6 +144,42 @@ Before this, every pull request ran the same eight jobs twice (once for the pull
 
 Three artifacts are released independently: the web app (`pim-web`), the shared backend (`pim`) and the computer (`pim-computer`). `pim.sh update-web` replaces only the web app. Every backend role still uses the same `pim` image; a backend update rebuilds that artifact and `pim.sh update` recreates its roles. Per-role backend release isolation is not implemented.
 
+## Quickstart
+
+The smallest Pim that runs everything but the optional compute: four containers on one machine, for a laptop or a small VPS with about 512 MB of RAM (1 GB is comfortable), and no VM. It is `deploy/quickstart/`, apart from `deploy/compose/` and `deploy/k8s/`, which it leaves as they are.
+
+```sh
+cd deploy/quickstart
+./init.sh http://localhost:8088        # a trial on this machine: plain HTTP on 127.0.0.1:8088 (localhost counts as secure, so passkeys work)
+./init.sh https://pim.example.com      # or a VPS whose DNS points at it and whose ports 80 and 443 are open: Caddy gets the certificate
+docker compose up -d                   # postgres, then migrator (once), then pim, with web and caddy
+curl -s -X POST -H 'origin: http://localhost:8088' http://localhost:8088/auth/setup-link
+docker compose logs pim | grep -o 'http[^ "]*#claim=[^ "]*'   # open it, make the admin's passkey, save the recovery codes
+```
+
+`init.sh` writes `.env` once (an existing one is never overwritten) from `env.example`: random passwords, the ingress secret, `PIM_KEK_K1` and the VAPID key pair, the images (`--image` and `--web-image` name ones built from this checkout) and, from the URL, what Caddy answers as and publishes: a host name gets ports 80 and 443; a trial on `localhost` is published on `127.0.0.1` only. Keep `.env` with the backups. A model is Settings → Model (sign in with a ChatGPT plan, or add a provider's API key), or `PIM_DEFAULT_MODEL` with a provider key in `.env`; every other variable of `deploy/compose/env.example` goes in the same `.env`.
+
+**What runs.** `postgres` (PostgreSQL 17, `postgres.conf`: 128 MB of shared buffers, 80 connections, durability on, and `postgres-init.sh`, which makes the five process roles, `pim_migrator` and `pim_all_login`, neither a superuser nor `BYPASSRLS`, so row-level security binds every query as in the full stack); `migrator` (`migrate`, once, as `pim_migrator`); `pim` (`all-in-one`, as `pim_all_login`, a member of all five roles, with read-only root, no capabilities and its pools capped at about 50 connections in all); `web` (the web app's own image) and `caddy` (TLS, and `Caddyfile`: the backend's paths, `/api/ws` and `/api/computer/*` to `pim:8080`, everything else to `web:8080`; its `@backend` list is `services/web-host/src/routes.js`'s, which a test checks).
+
+**What is different from the full stack.** Because every role is in one process, `PIM_NATS_URL` is not set: Pulse (the hints that tell Live something committed, and the notices that tell an open app to open a file) and the Relay's bus (what the Runner uses to call a paired computer through the Gate) are in memory, and behave as over NATS (`MemoryPulse`, `localRelayBus`). Objects are files under `PIM_OBJECT_STORE_DIR=/data/objects`, on the `pim-objects` volume, which the image makes and gives to its non-root `node` user so a read-only root can write there. `FileObjectStore` (`packages/app/src/objects.ts`) writes each object through a temporary file and a rename, so a crash leaves the old object or the new one; it percent-encodes every key's segments into one file each, so no key can name a path outside the directory; and an object's size, type and SHA-256 are kept with its bytes. A deployment's objects are in S3 or in a directory, not both: `loadProcessConfig` refuses both set, and neither. There is one Runner, one maintenance loop and no `relay` role: a person who needs more runs the full stack. A computer paired to it (`pim-computer`, which connects out) works as it does anywhere, and so does everything that needs no VM.
+
+**Updating.** `docker compose pull && docker compose up -d` moves to the newest image of the channel in `.env` (`:stable`; `:edge` follows `main`). The migrator runs before `pim` is replaced; the web image is released apart from the backend, and `docker compose pull web && docker compose up -d web` replaces only it.
+
+**Backing up.** The database and the objects must be from the same moment, so stop `pim` for the copy:
+
+```sh
+cd deploy/quickstart && docker compose stop pim
+docker compose exec -T postgres pg_dump -U postgres -Fc pim > pim.dump
+docker run --rm -v pim-quickstart_pim-objects:/objects:ro -v "$PWD":/backup alpine tar czf /backup/pim-objects.tgz -C /objects .
+docker compose start pim
+```
+
+Keep `pim.dump`, `pim-objects.tgz` and `.env` together. To restore, start only `postgres` on a new machine with the same `.env`, `docker compose exec -T postgres pg_restore -U postgres -d pim --clean --if-exists < pim.dump`, unpack the archive into the `pim-objects` volume, and `docker compose up -d`. The full stack's `scripts/backup/` and its restore fence are for the Compose stack in `deploy/compose/` and do not apply here.
+
+**Outgrowing it.** The full stack is a different deployment, not an upgrade in place: there is no tool yet that moves a quickstart's objects, which are in `FileObjectStore`'s own layout, into an S3 bucket. Start the full stack with a fresh database if you move.
+
+The path to a bigger Pim is in "Compose (homelab)" and "Kubernetes" below.
+
 ## Compose (homelab)
 
 A trial on one machine, over plain HTTP on `127.0.0.1:8088` (a browser treats `localhost` as secure, so passkeys work):
@@ -204,7 +240,7 @@ Native Chromium uses its persistent profile with mode `0700`, `--password-store=
 
 **What this is not.** A container is not a sandbox for arbitrary agent code: commands in `pim-computer` run in that container on the host's kernel, with outbound network access and whatever you mount into it. Do not mount the Docker socket, `/`, or the stack's directories. Untrusted code that should be contained belongs in the `coding` profile's sandboxes, not here. **Managed computers** (`pim-host`, a computer made for every person) and `hostopsd` host operations are not part of this deployment: `/api/admin/computer-host` reports none paired and refuses to pair one.
 
-The Runner reaches a computer over NATS (`pim.v2.relay.<owner>.rpc`), connecting when an agent first uses a computer tool, so the `runner` role needs `PIM_NATS_URL` (it already has it) and the Gate or `relay` container that holds the computer's socket must be running. `PIM_COMPUTER_SOURCE` overrides where the Gate reads `pim-computer.ts` from (default `/app/computer/pim-computer.ts` in the image).
+The Runner reaches a computer over NATS (`pim.v2.relay.<owner>.rpc`), connecting when an agent first uses a computer tool, so the `runner` role needs `PIM_NATS_URL` (it already has it) and the Gate or `relay` container that holds the computer's socket must be running. An `all-in-one` process started without `PIM_NATS_URL` (the quickstart) has no other process to reach: its Runner and its Gate share one in-memory bus (`localRelayBus`, `packages/server/src/relay-bus.ts`) and one in-memory Pulse, and the computer connects to that process as before. `PIM_COMPUTER_SOURCE` overrides where the Gate reads `pim-computer.ts` from (default `/app/computer/pim-computer.ts` in the image).
 
 ## Coding sandboxes
 

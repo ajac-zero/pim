@@ -16,6 +16,10 @@ import {
   subthreadTitle,
   useCodingByChat,
 } from "~/components/coding-subthread-row";
+import {
+  ConnectorsSection,
+  TerminalSection,
+} from "~/components/docked-sections";
 import { useI18n } from "~/components/i18n";
 import {
   AlertCircle,
@@ -25,6 +29,7 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Contact,
   CornerDownRight,
   History,
   Loader2,
@@ -37,6 +42,7 @@ import {
   PinOff,
   RotateCcw,
   Search,
+  Settings,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -47,10 +53,11 @@ import { ProfileMenu } from "~/components/profile-popover";
 import { Shortcut } from "~/components/shortcut";
 import {
   BotRequests,
+  iconButtonClass,
   SectionToggle,
-  SIDEBAR_TOOLTIP_CLASS,
+  Tip,
 } from "~/components/sidebar-panels";
-import { SidebarSplit } from "~/components/sidebar-split";
+import { SidebarSplit, type SplitSection } from "~/components/sidebar-split";
 import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
@@ -62,12 +69,7 @@ import {
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "~/components/ui/tooltip";
+import { TooltipProvider } from "~/components/ui/tooltip";
 import { agentOfChat } from "~/lib/agents";
 import {
   attentionChats,
@@ -92,7 +94,10 @@ import {
   sessionsQuery,
 } from "~/lib/queries";
 import {
+  dockDragHandle,
+  type SidebarSection,
   sectionDragHandle,
+  useDockDrop,
   useSectionDrop,
   useSectionOpen,
   useSectionOrder,
@@ -196,9 +201,10 @@ export function useNavigationState() {
 
 /**
  * The sidebar on wider screens, the one column of navigation: Pim's mark and
- * the control that hides the sidebar at the top, then your folders and chats,
- * and at the bottom your profile menu (Agents and Settings among others) beside
- * what opens over the page: Connectors, the Shell and the Computer.
+ * the control that hides the sidebar at the top, then your folders and chats
+ * (and the Connectors and Terminal you docked), and at the bottom your profile
+ * menu beside what opens over the page: Agents, Connectors, the Terminal, the
+ * Computer and Settings.
  */
 export function AppSidebar({
   onToggleCollapse,
@@ -236,14 +242,23 @@ export function AppSidebar({
             )}
           </div>
         </div>
-        <ChatsPanel awaitingApproval={awaitingApproval} filter={filter} />
+        <ChatsPanel
+          awaitingApproval={awaitingApproval}
+          filter={filter}
+          dockable
+        />
         <SidebarFooter />
       </div>
     </TooltipProvider>
   );
 }
 
-/** The sidebar's bottom: your profile menu, then what opens over the page. */
+/**
+ * The sidebar's bottom: your profile menu, then an icon for each of Agents,
+ * Connectors, the Terminal, the Computer and Settings, which open over the
+ * page. The Connectors and Terminal icons are dragged into the sidebar to
+ * dock them there, and a docked one's title is dragged back here to undock it.
+ */
 function SidebarFooter() {
   const { t } = useI18n();
   const {
@@ -254,8 +269,9 @@ function SidebarFooter() {
     withOthers,
     guestRequests,
   } = useNavigationState();
+  const undock = useDockDrop();
   const link = (
-    target: "apps" | "terminal" | "computer",
+    target: "agents" | "apps" | "terminal" | "computer" | "settings",
     icon: ReactNode,
     label: string,
   ) => (
@@ -273,13 +289,24 @@ function SidebarFooter() {
           "data-[status=active]:bg-sidebar-accent data-[status=active]:text-foreground",
         )}
         aria-label={label}
+        {...(target === "apps"
+          ? dockDragHandle("connectors")
+          : target === "terminal"
+            ? dockDragHandle("terminal")
+            : {})}
       >
         {icon}
       </Link>
     </Tip>
   );
   return (
-    <div className="mt-auto flex shrink-0 items-center gap-1 border-sidebar-border border-t px-3 py-2">
+    <div
+      className={cn(
+        "mt-auto flex shrink-0 items-center gap-0.5 border-sidebar-border border-t px-3 py-2",
+        undock.over && DROP_HIGHLIGHT,
+      )}
+      {...undock.props}
+    >
       {account && (
         <ProfileMenu
           account={account}
@@ -288,46 +315,14 @@ function SidebarFooter() {
           guestRequests={guestRequests}
         />
       )}
+      {link("agents", <Contact className="size-4.5" />, t("agents"))}
       {link("apps", <Blocks className="size-4.5" />, t("connectedApps"))}
       {hasTerminal &&
         link("terminal", <Terminal className="size-4.5" />, t("terminal"))}
       {hasDesktop &&
         link("computer", <Monitor className="size-4.5" />, t("computer"))}
+      {link("settings", <Settings className="size-4.5" />, t("settings"))}
     </div>
-  );
-}
-
-/** An icon button of the sidebar, with the muted fill while it's on. */
-function iconButtonClass(size: string, on = false) {
-  return cn(
-    "relative flex shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground",
-    on && "bg-sidebar-accent text-foreground",
-    size,
-  );
-}
-
-/** A control's label, as a tooltip. */
-function Tip({
-  label,
-  side,
-  children,
-}: {
-  label: ReactNode;
-  side: "top" | "bottom";
-  children: ReactNode;
-}) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>{children}</TooltipTrigger>
-      <TooltipContent
-        side={side}
-        sideOffset={6}
-        showArrow={false}
-        className={cn(SIDEBAR_TOOLTIP_CLASS, "flex items-center gap-2")}
-      >
-        {label}
-      </TooltipContent>
-    </Tooltip>
   );
 }
 
@@ -456,11 +451,14 @@ export function ChatsPanel({
   awaitingApproval,
   onNavigate,
   filter,
+  dockable = false,
 }: {
   awaitingApproval: ReadonlySet<string>;
   onNavigate?: () => void;
   /** The filter's state when its buttons are elsewhere, as in the sidebar's top row. */
   filter?: ChatsFilter;
+  /** Whether Connectors and Terminal can be docked here, as they are in the sidebar and not in a drawer's list. */
+  dockable?: boolean;
 }) {
   const { t } = useI18n();
   const { panel } = useSearch({ strict: false });
@@ -499,6 +497,8 @@ export function ChatsPanel({
   // Typing a search and the notifications filter list chats the person came to see, so they open the list.
   const expanded = useSectionOpen("chats", !!search || needsYou);
   const foldersOpen = useSectionOpen("folders", !!search);
+  const connectorsOpen = useSectionOpen("connectors");
+  const terminalOpen = useSectionOpen("terminal");
   const unfiled = attentionChats(
     current.filter((session) => !session.projectId),
     awaitingApproval,
@@ -670,11 +670,23 @@ export function ChatsPanel({
       </div>
     </div>
   );
-  const sections = {
-    folders: { open: foldersOpen, node: folders },
-    chats: { open: expanded, node: chats },
+  const sections: Record<SidebarSection, Omit<SplitSection, "id">> = {
+    folders: { title: "Folders", open: foldersOpen, node: folders },
+    chats: { title: t("chats"), open: expanded, node: chats },
+    connectors: {
+      title: t("connectedApps"),
+      open: connectorsOpen,
+      node: <ConnectorsSection />,
+    },
+    terminal: {
+      title: t("terminal"),
+      open: terminalOpen,
+      node: <TerminalSection />,
+    },
   };
-  const [top, bottom] = [sections[order[0]], sections[order[1]]];
+  const stack: SplitSection[] = order
+    .filter((id) => dockable || id === "folders" || id === "chats")
+    .map((id) => ({ id, ...sections[id] }));
 
   return (
     <TooltipProvider delayDuration={0}>
@@ -705,12 +717,7 @@ export function ChatsPanel({
         </div>
       )}
 
-      <SidebarSplit
-        topOpen={top.open}
-        bottomOpen={bottom.open}
-        top={top.node}
-        bottom={bottom.node}
-      />
+      <SidebarSplit sections={stack} />
     </TooltipProvider>
   );
 }

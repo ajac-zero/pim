@@ -4,7 +4,8 @@
 import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxProvider } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -223,7 +224,7 @@ real("guests, circles and the admin's majordomo", () => {
 	}, 180_000);
 
 	it("gives a guest's agent only the host's shared tools: a read runs, a call that asks waits for the host, a tool it was not given does not exist", async () => {
-		await send(guest, "what can I use?", false, toolUse(fauxToolCall("guest_tools", {})), toolUse(fauxToolCall("fetch_url", { url: "https://example.com" })), toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("mark_done", {})), toolUse(fauxToolCall("guest_call", { connector, tool: "search", arguments: { q: "printer" } })), toolUse(fauxToolCall("guest_call", { connector, tool: "internal", arguments: {} })));
+		await send(guest, "what can I use?", false, toolUse(fauxToolCall("guest_tools", {})), toolUse(fauxToolCall("fetch_url", { url: "https://example.com" })), toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("mark_done", {})), toolUse(fauxToolCall("codemode", { code: `try { await tools.fetch_url({ url: "https://example.com" }); return "ran"; } catch (error) { return error.message; }` })), toolUse(fauxToolCall("guest_call", { connector, tool: "search", arguments: { q: "printer" } })), toolUse(fauxToolCall("guest_call", { connector, tool: "internal", arguments: {} })));
 		const listed = (await results(guest, "guest_tools"))[0]!;
 		expect(listed).toContain("create_ticket");
 		expect(listed).toContain('"asksFirst": true');
@@ -233,6 +234,8 @@ real("guests, circles and the admin's majordomo", () => {
 		expect((await results(guest, "connector_tools"))[0]).toMatch(/isn't available here/);
 		// Nor can it mark its chat Done: that is the person's own agent's to do in their own chats.
 		expect((await results(guest, "mark_done"))[0]).toMatch(/isn't available here/);
+		// A script is no way round that: its calls are the chat's own, and the same ones are refused.
+		expect((await results(guest, "codemode"))[0]).toMatch(/fetch_url isn't available here/);
 		expect((await results(guest, "guest_call"))[0]).toContain('search ok {"q":"printer"}');
 		expect((await results(guest, "guest_call"))[1]).toMatch(/doesn't share a tool internal/);
 		expect(mcp.calls).toEqual([{ name: "search", arguments: { q: "printer" }, authorization: `Bearer ${TOKEN}` }]);
@@ -489,10 +492,11 @@ real("guests, circles and the admin's majordomo", () => {
 	}, 240_000);
 
 	it("offers the deployment's tools only to the admin's majordomo and Pimbot, and the guest's tools only to a guest", async () => {
+		const deployment = [...ADMIN_TOOL_NAMES, ...HOSTOPS_TOOL_NAMES];
 		// The tools a request offers are what its system messages add and remove, in order.
-		const offeredTo = async (who: Person) => {
+		const offeredNow = async (who: Person, ...before: unknown[]) => {
 			let offered: string[] = [];
-			await send(who, "what can you do?", false, ((ctx: { messages: { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
+			await send(who, "what can you do?", false, ...before, ((ctx: { messages: { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
 				const tools = new Set<string>();
 				for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsAdded ?? []) tools.add(t.name);
 				for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
@@ -501,7 +505,8 @@ real("guests, circles and the admin's majordomo", () => {
 			}) as never);
 			return offered;
 		};
-		const deployment = [...ADMIN_TOOL_NAMES, ...HOSTOPS_TOOL_NAMES];
+		// What a chat has: what it is offered, and the deployment's tools it can find with tool_search and so be offered.
+		const offeredTo = (who: Person) => offeredNow(who, toolUse(...deployment.map((name) => fauxToolCall("tool_search", { query: name, limit: 1 }))));
 		const pimbot = ((await host.web.call("GET", "/api/agents")).json.agents as { id: string; system: string | null }[]).find((a) => a.system === "pimbot")!;
 		const asPimbot: Person = { ...host, chat: (await host.web.call("POST", "/api/sessions", { title: "Tools", agentId: pimbot.id })).json.id };
 		const asHelper: Person = { ...host, chat: (await host.web.call("POST", "/api/sessions", { title: "Helper tools", agentId })).json.id };
@@ -525,7 +530,7 @@ real("guests, circles and the admin's majordomo", () => {
 		expect(await hiddenFrom(guest)).toEqual(expect.arrayContaining(deployment));
 		expect(await hiddenFrom(host)).toEqual(expect.arrayContaining(["guest_tools", "guest_call"]));
 		// The list a chat is offered does not change from one message to the next.
-		expect(await offeredTo(asHelper)).toEqual(helper);
+		expect(await offeredNow(asHelper)).toEqual(helper);
 		// The tools still decide for themselves who may call them, for a call that reaches them some other way.
 		const agentOf = (owner: string, id: string) => ({ kind: "agent", ownerId: owner, agentId: id }) as never;
 		expect(await operatorRefusal(app, host.ownerId, agentOf(host.ownerId, "pim"))).toBeNull();

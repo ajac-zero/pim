@@ -192,6 +192,8 @@ real("a chat over its life", () => {
 		const filler = Array.from({ length: 15_000 }, (_, i) => `gamma${i}`).join(" ");
 		// A chat with nothing said has nothing to summarise: the runtime has counted no context for it.
 		expect(await compact()).toMatchObject({ status: 409, json: { error: "nothing_to_compact" } });
+		// What is kept as it is takes whole messages from the end, so the big one is kept: something said before it is what there is to summarize.
+		await say(chat, "hello", reply("Hi."));
 		await say(chat, `big: ${filler}`, reply("Noted."));
 		const before = (await contextOf(chat, (tokens) => tokens > 40_000)).tokens;
 		// Not the person's chat, not signed in, and a token that may only read are refused, whatever the chat holds.
@@ -243,6 +245,7 @@ real("a chat over its life", () => {
 		await d.stack.admin.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1, 'model_compaction', $2)", [ownerId, JSON.stringify({ provider: "faux", id: "cheap" })]);
 		try {
 			const chat = (await web.call("POST", "/api/sessions", { title: "Compact on cheap" })).json.id;
+			await say(chat, "hello", reply("Hi."));
 			await say(chat, `big: ${filler}`, reply("Noted."));
 			const before = (await contextOf(chat, (tokens) => tokens > 40_000)).tokens;
 			// The chat's last call is what the web app reads the prompt cache's warmth from.

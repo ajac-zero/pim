@@ -2,10 +2,10 @@
 import { describe, expect, it } from "vitest";
 import { createCodingTools } from "@pim/coding/tools/index";
 import { ADMIN_TOOL_NAMES } from "../src/admin-tools.ts";
-import { pimExtension, WORKER_HIDDEN } from "../src/agent-tools.ts";
+import { pimExtensions, WORKER_HIDDEN } from "../src/agent-tools.ts";
 import { HOSTOPS_TOOL_NAMES, hostopsTools } from "../src/hostops/tools.ts";
 
-const tools = pimExtension({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).tools as unknown as { name: string; description: string }[];
+const tools = pimExtensions({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).flatMap((e) => e.tools ?? []) as unknown as { name: string; description: string }[];
 const registered = tools.map((t) => t.name);
 
 describe("the tools of a Pim agent", () => {

@@ -3,13 +3,15 @@
 // HTTP request that is sent at once and only once, and starts a coding thread under an admin's grant; every model call lands in the cost ledger.
 import { createHash, randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxProvider } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
 import type { Db as ForgeDb } from "@pim/forge/db";
 import { ForgeScheduler } from "@pim/forge/scheduler";
 import { closedUiSources, uiBlockIds } from "@pim/ui-lang";
+import { chatToolLimits, WORKER_HIDDEN } from "../src/agent-tools.ts";
 import { imageCopyId } from "../src/reply-blocks.ts";
 import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
@@ -207,7 +209,9 @@ real("the default agent host", () => {
 			offered = [...tools];
 			return toolUse(fauxToolCall("read_skill", { name: "shared-documents" }), fauxToolCall("read_skill", { name: "computer-apps" }));
 		});
-		expect(offered).toEqual(expect.arrayContaining(["shell", "read_skill", "app_deploy", "app_backends", "app_logs", "app_stop", "note", "recall"]));
+		expect(offered).toEqual(expect.arrayContaining(["shell", "read_skill", "note", "recall", "tool_search", "codemode"]));
+		// The apps' tools are found with tool_search, not offered upfront.
+		for (const deferred of ["app_deploy", "app_backends", "app_logs", "app_stop"]) expect(offered).not.toContain(deferred);
 		for (const retired of ["note_create", "note_show", "note_read", "note_edit", "note_list", "app_create", "app_update", "app_read", "app_show", "app_list"]) expect(offered).not.toContain(retired);
 		const loaded = await results("read_skill");
 		expect(loaded.some((body) => body.startsWith("# Shared documents") && body.includes("pim files write"))).toBe(true);
@@ -650,7 +654,7 @@ real("the default agent host", () => {
 		await say("end it", toolUse(fauxToolCall("coding_stop", { thread: second, archive: true })));
 		expect(JSON.parse((await results("coding_stop")).at(-1)!)).toEqual({ thread_id: second, status: "archived" });
 		// A person's push, pull request and merge are their own act (the app's routes, gated by their own permissions): an agent has no tool for any of them.
-		const registered = ((await import("../src/agent-tools.ts")).pimExtension({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).tools as unknown as { name: string }[]).map((t) => t.name);
+		const registered = ((await import("../src/agent-tools.ts")).pimExtensions({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).flatMap((e) => e.tools ?? []) as unknown as { name: string }[]).map((t) => t.name);
 		expect(registered.filter((n) => /^coding_/.test(n)).sort()).toEqual(["coding_inspect", "coding_start", "coding_steer", "coding_stop"]);
 	}, 120_000);
 	it("shows a person the push, pull request or merge Forge needs them to approve when they ask for it in the app, and carries their answer back to it", async () => {
@@ -834,10 +838,12 @@ const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE 
 		// A task agent is told who handed it its task, and its first message is from them.
 		const taskChat = (await d.stack.admin.query("SELECT task_chat FROM pim_app.tasks WHERE started_by = $1 ORDER BY position", [chat])).rows[0].task_chat as string;
 		expect(await said(taskChat)).toContain("[From Pim]\\nFind A");
-		// The agent that hands work out is offered the tools to; the agent handed a task is not offered triggers, delegation or agent management, but keeps the rest.
-		expect(offered.requester).toEqual(expect.arrayContaining(["trigger", "delegate", "mark_task_chats_done", "mark_done", "create_agent", "update_agent", "read_chat"]));
-		expect(offered.worker).toEqual(expect.arrayContaining(["read_chat", "note", "fetch_url"]));
-		for (const hidden of ["trigger", "trigger_computer_grant", "delegate", "mark_task_chats_done", "create_agent", "update_agent"]) expect(offered.worker).not.toContain(hidden);
+		// The agent that hands work out is offered the tools to (those it loads with tool_search, as the triggers and agent management, aside); the agent handed a task is not offered delegation, and keeps the rest.
+		expect(offered.requester).toEqual(expect.arrayContaining(["delegate", "mark_task_chats_done", "mark_done"]));
+		expect(offered.worker).toEqual(expect.arrayContaining(["note", "fetch_url"]));
+		for (const hidden of ["delegate", "mark_task_chats_done"]) expect(offered.worker).not.toContain(hidden);
+		// The tools it never has, deferred or not, are left out of what it can load and of what a script can call.
+		expect((await chatToolLimits(app, ownerId, taskChat)).hidden).toEqual(expect.arrayContaining([...WORKER_HIDDEN]));
 	}, 180_000);
 
 	it("waits for the answers of the tasks it hands out when asked to, and gets them as the call's result instead of an update", async () => {

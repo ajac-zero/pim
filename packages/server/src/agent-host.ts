@@ -21,7 +21,10 @@ import { createProvider } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { createRegistry, defineExtension, GenerationTask, hook, section, type HarnessOptions } from "@earendil-works/pi-durable";
+import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { DEFAULT_THINKING_LEVEL, isThinkingLevel } from "@pim/shared/thinking";
 import { CUT_OFF_REMINDER, DIRECT_REPLY, NOT_ANSWERED, noReply, outOfOutputTokens, REPLY_REMINDER, replyOwed } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
@@ -30,7 +33,7 @@ import { acquireRemote, type RelayBus } from "@pim/app/relay";
 import { openString, type KeyringCrypto } from "@pim/app/crypto";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { PartitionContext, RunnerOptions } from "@pim/runtime/runner";
-import { chatToolLimits, pimExtension, timeZoneOf, type ToolDeps } from "./agent-tools.ts";
+import { chatToolLimits, pimExtensions, timeZoneOf, type ToolDeps } from "./agent-tools.ts";
 import { BUILTIN_SKILLS } from "./builtin-skills.ts";
 import { CodexImagesClient } from "./codex-images.ts";
 import { imageEndpoints } from "./image-tools.ts";
@@ -365,9 +368,19 @@ function meter(models: Models, record: (message: any, model: any) => void): Mode
 	});
 }
 
+/**
+ * How much of the prompt `codemode` may spend on declarations of the tools scripts can call: none. The model already has the tools it is offered with their declarations, and finds the others with `tool_search`
+ * or a script's `describeTool()`, so the section only names the namespaces, which keeps it short and the same from one request to the next. A script's heap is limited to 128 MiB.
+ */
+const CODEMODE_INLINE_BUDGET = 0;
+const CODEMODE_MEMORY_BYTES = 128 * 1024 * 1024;
+
 export function createAgentHost(options: AgentHostOptions) {
 	const { db, env } = options;
 	const now = options.now ?? Date.now;
+	/** Where `codemode` scripts run, one QuickJS VM in a worker thread for each, started when a Runner first opens a partition. `models: false` keeps scripts to Pim's tools: the model catalog stays behind the ledger, limits and failover of `harnessOptions`. */
+	let sandbox: CodemodeSandbox | undefined;
+	const codemodeSandbox = () => (sandbox ??= new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES }));
 	/**
 	 * Each owner's catalog, in a holder. A Runner keeps a partition resident while chats in it are active, and the catalog it was opened with holds each provider's address and
 	 * key as they were then: a provider changed afterwards (or imported, then pointed elsewhere) would keep failing with "Connection error" until the partition was released.
@@ -663,7 +676,7 @@ export function createAgentHost(options: AgentHostOptions) {
 			const chat = await publicChatId(ownerId, conversationId).catch(() => null);
 			return chat ? ((await db.read<{ b: VisitBrief | null }>(ownerId, "SELECT pim_app.runner_visit_brief($1, $2, $3) AS b", [ownerId, chat, memoryLinesOf(env)]).catch(() => ({ rows: [] as { b: VisitBrief | null }[] }))).rows[0]?.b ?? null) : null;
 		};
-		registry.install(pimExtension(deps, [
+		for (const extension of pimExtensions(deps, [
 			section("user_time_zone", async (input) => ((await visitOf(input.conversationId)) ? undefined : timeZoneOf(db, ownerId))),
 			section("host_time_zone", async (input) => (await visitOf(input.conversationId))?.timeZone ?? undefined),
 			section("agent", async (input) => {
@@ -718,11 +731,14 @@ export function createAgentHost(options: AgentHostOptions) {
 				const amp = (await forge?.vault?.status(ownerId).catch(() => []))?.some((entry) => entry.harness === "amp" && entry.connected);
 				return amp ? undefined : NO_CODING_SANDBOX_LINE;
 			}),
-		]));
+		])) registry.install(extension);
 		registry.install(defineExtension({ name: "replies", hooks: [replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
 		// The admin's majordomo may ask the host daemon for operations, each after a person approves it (`./hostops/`).
 		const hostops = await hostopsExtension({ ownerId, partitionId: partition.partitionId, app: options.app, chatOf: deps.chatOf });
 		if (hostops) registry.install(hostops);
+		// The tools that are not offered upfront are found with `tool_search` and loaded for the next request; `codemode` runs a script that calls any tool the chat has, hidden ones excepted (`chatAgent`).
+		registry.install(createToolSearchExtension());
+		registry.install(createCodemodeExtension({ sandbox: codemodeSandbox(), inlineBudget: CODEMODE_INLINE_BUDGET, models: false }));
 		// A request that failed for good, with nothing left to retry or fail over to, holds the run where it stopped: the person's Try again on the error card asks the model again (`POST /api/sessions/:id/retry`), so they need not say it twice.
 		// A request the provider rejected as invalid (a 400), or an agent that would not answer after a reminder, fails the same way when asked again, so such a run ends instead: the chat is not at work, and Try again sends the message again.
 		// pi 1.5 stores a streamed answer and running tool output up to a second late; the live projector reads them from PostgreSQL, so each is stored as it is committed, as in pi 1.1.
@@ -763,8 +779,8 @@ export function createAgentHost(options: AgentHostOptions) {
 		const chosen = c?.chat_thinking_level;
 		const taken: string[] = chosen ? getSupportedThinkingLevels(((await refreshCatalog(ownerId).catch(() => undefined))?.getModel(model.provider, model.modelId) ?? { reasoning: false }) as never) : [];
 		const thinkingLevel = chosen && isThinkingLevel(chosen) && taken.includes(chosen) ? chosen : DEFAULT_THINKING_LEVEL;
-		const hideTools = options.app && chat ? (await chatToolLimits(options.app, ownerId, chat).catch(() => undefined))?.hidden : undefined;
-		return { model, thinkingLevel, explicit, ...(hideTools && hideTools.length > 0 ? { hideTools } : {}) };
+		const limits = options.app && chat ? await chatToolLimits(options.app, ownerId, chat).catch(() => undefined) : undefined;
+		return { model, thinkingLevel, explicit, ...(limits ? { hideTools: limits.hidden, hideExtensions: limits.hiddenExtensions } : {}) };
 	};
 
 	/** One model call as an owner's own models, for what is not a chat turn (an approval review): the same catalog, failover and ledger, no tools. */
@@ -799,5 +815,5 @@ export function createAgentHost(options: AgentHostOptions) {
 		return ((answer as any).content as { type: string; text?: string }[]).flatMap((c) => (c.type === "text" ? [c.text ?? ""] : [])).join("").trim();
 	}
 
-	return { harnessOptions, homeRoot, chatAgent, beforeUserMessage, ask, complete, shutdownTelemetry: async () => telemetry?.shutdown(), flushTelemetry: async () => telemetry?.flush(), context: (ownerId: string, chat: string | null) => readContext(ownerId, chat) };
+	return { harnessOptions, homeRoot, chatAgent, beforeUserMessage, ask, complete, shutdownTelemetry: async () => telemetry?.shutdown(), closeCodemode: async () => sandbox?.close(), flushTelemetry: async () => telemetry?.flush(), context: (ownerId: string, chat: string | null) => readContext(ownerId, chat) };
 }

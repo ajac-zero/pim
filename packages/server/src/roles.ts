@@ -325,6 +325,7 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 			await stopNap?.();
 			await runner.stop();
 			await host_?.shutdownTelemetry();
+			await host_?.closeCodemode();
 			await runtimePool.end();
 			await appDb?.end();
 			await forgePool?.end();

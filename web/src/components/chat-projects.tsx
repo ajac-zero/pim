@@ -27,6 +27,7 @@ import {
 } from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
 import { attentionChats } from "~/lib/chat-list";
+import { DROP_HIGHLIGHT, useDropTarget } from "~/lib/drag-drop";
 import {
   type FolderNode,
   flattenFolders,
@@ -37,8 +38,15 @@ import {
 } from "~/lib/folders";
 import { pim, type Session } from "~/lib/pim-api";
 import { projectsQuery } from "~/lib/queries";
-import { setSectionOpen, useSectionOpen } from "~/lib/sidebar-sections";
+import {
+  sectionDragHandle,
+  setSectionOpen,
+  useSectionDrop,
+  useSectionOpen,
+} from "~/lib/sidebar-sections";
 import { newChatSearch } from "~/lib/start-chat";
+import { CHAT_DRAG_TYPE } from "~/lib/tabs";
+import { cn } from "~/lib/utils";
 
 /**
  * The sidebar's Folders: a tree of folders that hold chats and other folders.
@@ -93,9 +101,20 @@ export function ChatProjects({
     sessions.filter((session) => session.projectId),
     awaitingApproval,
   );
+  const drop = useSectionDrop("folders");
   return (
-    <section aria-label="Folders" className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center justify-between px-5 py-1">
+    <section
+      aria-label="Folders"
+      className={cn(
+        "flex min-h-0 flex-1 flex-col",
+        drop.over && DROP_HIGHLIGHT,
+      )}
+      {...drop.props}
+    >
+      <div
+        className="flex shrink-0 items-center justify-between px-5 py-1"
+        {...sectionDragHandle("folders")}
+      >
         <SectionToggle
           section="folders"
           title="Folders"
@@ -269,6 +288,22 @@ function FolderGroup({
     },
     onError: (error) => toast.error(error.message),
   });
+  // A chat dropped on the folder moves into it, and the folder opens to show it.
+  const moveChat = useMutation({
+    mutationFn: (sessionId: string) => pim.moveSession(sessionId, folder.id),
+    onSuccess: async () => {
+      setFolderOpen(folder.id, true);
+      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    onError: (error) => toast.error(error.message),
+  });
+  const drop = useDropTarget(
+    (type) => type === CHAT_DRAG_TYPE,
+    (_, sessionId) => {
+      const filed = sessions.find((session) => session.id === sessionId);
+      if (filed?.projectId !== folder.id) moveChat.mutate(sessionId);
+    },
+  );
   const own = chatsIn(node, sessions);
   const count = flattenFolders([node]).reduce(
     (total, n) => total + chatsIn(n, sessions).length,
@@ -282,7 +317,11 @@ function FolderGroup({
   return (
     <section
       aria-label={folder.name}
-      className={node.depth === 0 ? "mb-2" : "mt-px"}
+      className={cn(
+        node.depth === 0 ? "mb-2" : "mt-px",
+        drop.over && DROP_HIGHLIGHT,
+      )}
+      {...drop.props}
     >
       <div
         className="flex items-center"

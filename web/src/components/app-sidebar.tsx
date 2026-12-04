@@ -77,6 +77,7 @@ import {
   nestChats,
 } from "~/lib/chat-list";
 import { type CodingThreadSummary, codingThreadsQuery } from "~/lib/coding";
+import { DROP_HIGHLIGHT, useDropTarget } from "~/lib/drag-drop";
 import { flattenFolders, folderTree } from "~/lib/folders";
 import { pim, type Session } from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
@@ -90,7 +91,12 @@ import {
   projectsQuery,
   sessionsQuery,
 } from "~/lib/queries";
-import { useSectionOpen } from "~/lib/sidebar-sections";
+import {
+  sectionDragHandle,
+  useSectionDrop,
+  useSectionOpen,
+  useSectionOrder,
+} from "~/lib/sidebar-sections";
 import { newChatSearch } from "~/lib/start-chat";
 import { CHAT_DRAG_TYPE, pinTab, unpinTab, useTabs } from "~/lib/tabs";
 import { cn } from "~/lib/utils";
@@ -490,8 +496,8 @@ export function ChatsPanel({
       !session.projectId && !session.done && !inactive.includes(session),
   );
   const listId = useId();
-  // Searching and the notifications filter list chats the person came to see, so they open the list.
-  const expanded = useSectionOpen("chats", searching || needsYou);
+  // Typing a search and the notifications filter list chats the person came to see, so they open the list.
+  const expanded = useSectionOpen("chats", !!search || needsYou);
   const foldersOpen = useSectionOpen("folders", !!search);
   const unfiled = attentionChats(
     current.filter((session) => !session.projectId),
@@ -508,161 +514,202 @@ export function ChatsPanel({
     />
   );
 
+  const order = useSectionOrder();
+  const queryClient = useQueryClient();
+  // A chat dropped on Chats, header or list, leaves its folder.
+  const unfile = useMutation({
+    mutationFn: (sessionId: string) => pim.moveSession(sessionId, null),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+    onError: (error) => toast.error(error.message),
+  });
+  const chatsDrop = useDropTarget(
+    (type) => type === CHAT_DRAG_TYPE,
+    (_, sessionId) => {
+      if (sessions?.find((session) => session.id === sessionId)?.projectId) {
+        unfile.mutate(sessionId);
+      }
+    },
+  );
+  const sectionDrop = useSectionDrop("chats");
+
+  const folders = (
+    <ChatProjects
+      sessions={current}
+      searching={!!search}
+      awaitingApproval={awaitingApproval}
+      onNavigate={onNavigate}
+      renderChat={flatRow}
+    />
+  );
+  const chats = (
+    <div
+      className={cn(
+        "flex min-h-0 flex-1 flex-col",
+        sectionDrop.over && DROP_HIGHLIGHT,
+      )}
+      {...sectionDrop.props}
+    >
+      <div
+        className={cn(
+          "flex min-h-0 flex-1 flex-col",
+          chatsDrop.over && DROP_HIGHLIGHT,
+        )}
+        {...chatsDrop.props}
+      >
+        <div
+          className="flex shrink-0 items-center justify-between py-1 pr-3 pl-5"
+          {...sectionDragHandle("chats")}
+        >
+          <SectionToggle
+            section="chats"
+            title={t("chats")}
+            expanded={expanded}
+            controls={listId}
+            attention={
+              unfiled.some((session) => awaitingApproval.has(session.id))
+                ? "approval"
+                : unfiled.length > 0
+                  ? "unread"
+                  : null
+            }
+          />
+          <div className="flex items-center gap-0.5">
+            {!external && (
+              <ChatsFilterButtons
+                state={state}
+                awaitingApproval={awaitingApproval}
+              />
+            )}
+            <SidebarButton
+              label={
+                <>
+                  {t("newChat")}
+                  <Shortcut keys="⇧O" />
+                </>
+              }
+              ariaLabel={t("newChat")}
+              onClick={newChat}
+              className="size-7"
+            >
+              <ChatNew className="size-4" />
+            </SidebarButton>
+          </div>
+        </div>
+
+        <nav
+          id={listId}
+          hidden={!expanded}
+          aria-label={t("chats")}
+          className="min-h-0 flex-1 overflow-y-auto px-3 py-1 scrollbar-thin [mask-image:linear-gradient(to_bottom,transparent,black_4px,black_calc(100%-12px),transparent)]"
+        >
+          {needsYou ? (
+            <>
+              <BotRequests />
+              {attention.length === 0 ? (
+                <p className="px-2 py-6 text-center text-muted-foreground text-sm">
+                  {t("noChatsNeedYou")}
+                </p>
+              ) : (
+                <ul className="space-y-px">{attention.map(flatRow)}</ul>
+              )}
+            </>
+          ) : (
+            <>
+              {open.length === 0 ? (
+                (doneChats.length + archivedCoding.length + inactive.length ===
+                  0 ||
+                  !search) && (
+                  <p className="px-2 py-6 text-center text-muted-foreground text-sm">
+                    {t(
+                      doneChats.length +
+                        archivedCoding.length +
+                        inactive.length >
+                        0
+                        ? "noRecentChats"
+                        : search
+                          ? "noChatsMatch"
+                          : "noChatsYet",
+                    )}
+                  </p>
+                )
+              ) : (
+                <DatedChats
+                  list={open}
+                  all={current}
+                  activeId={activeId}
+                  awaitingApproval={awaitingApproval}
+                  onNavigate={onNavigate}
+                />
+              )}
+              {inactive.length > 0 && (
+                <FoldedChats
+                  label={t("inactive")}
+                  list={inactive}
+                  all={current}
+                  activeId={activeId}
+                  searching={!!search}
+                  awaitingApproval={awaitingApproval}
+                  onNavigate={onNavigate}
+                />
+              )}
+              {doneChats.length + archivedCoding.length > 0 && (
+                <FoldedChats
+                  label={t("doneChats")}
+                  list={doneChats}
+                  coding={archivedCoding}
+                  all={current}
+                  activeId={activeId}
+                  searching={!!search}
+                  awaitingApproval={awaitingApproval}
+                  onNavigate={onNavigate}
+                />
+              )}
+            </>
+          )}
+        </nav>
+      </div>
+    </div>
+  );
+  const sections = {
+    folders: { open: foldersOpen, node: folders },
+    chats: { open: expanded, node: chats },
+  };
+  const [top, bottom] = [sections[order[0]], sections[order[1]]];
+
   return (
     <TooltipProvider delayDuration={0}>
-      <SidebarSplit
-        foldersOpen={foldersOpen}
-        chatsOpen={expanded}
-        folders={
-          <ChatProjects
-            sessions={current}
-            searching={!!search}
-            awaitingApproval={awaitingApproval}
-            onNavigate={onNavigate}
-            renderChat={flatRow}
-          />
-        }
-        chats={
-          <>
-            <div className="flex shrink-0 items-center justify-between py-1 pr-3 pl-5">
-              <SectionToggle
-                section="chats"
-                title={t("chats")}
-                expanded={expanded}
-                controls={listId}
-                attention={
-                  unfiled.some((session) => awaitingApproval.has(session.id))
-                    ? "approval"
-                    : unfiled.length > 0
-                      ? "unread"
-                      : null
-                }
-              />
-              <div className="flex items-center gap-0.5">
-                {!external && (
-                  <ChatsFilterButtons
-                    state={state}
-                    awaitingApproval={awaitingApproval}
-                  />
-                )}
-                <SidebarButton
-                  label={
-                    <>
-                      {t("newChat")}
-                      <Shortcut keys="⇧O" />
-                    </>
-                  }
-                  ariaLabel={t("newChat")}
-                  onClick={newChat}
-                  className="size-7"
-                >
-                  <ChatNew className="size-4" />
-                </SidebarButton>
-              </div>
-            </div>
-
-            {searching && (
-              <div className="shrink-0 px-3 pb-2">
-                <div className="relative">
-                  <Search className="-translate-y-1/2 absolute top-1/2 left-2.5 size-4 text-muted-foreground" />
-                  <Input
-                    autoFocus
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") closeSearch();
-                    }}
-                    placeholder={t("searchChats")}
-                    aria-label={t("searchChats")}
-                    className="h-8 truncate border-transparent bg-sidebar-accent/60 px-8 text-sm shadow-none focus-visible:border-sidebar-border focus-visible:bg-sidebar-accent/60 focus-visible:ring-0"
-                  />
-                  <button
-                    type="button"
-                    onClick={closeSearch}
-                    aria-label={t("closeSearch")}
-                    className="-translate-y-1/2 absolute top-1/2 right-1.5 rounded-md p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-                  >
-                    <X className="size-3.5" />
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <nav
-              id={listId}
-              hidden={!expanded}
-              aria-label={t("chats")}
-              className="min-h-0 flex-1 overflow-y-auto px-3 py-1 scrollbar-thin [mask-image:linear-gradient(to_bottom,transparent,black_4px,black_calc(100%-12px),transparent)]"
+      {searching && (
+        <div className="shrink-0 px-3 pb-2">
+          <div className="relative">
+            <Search className="-translate-y-1/2 absolute top-1/2 left-2.5 size-4 text-muted-foreground" />
+            <Input
+              autoFocus
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") closeSearch();
+              }}
+              placeholder={t("searchChats")}
+              aria-label={t("searchChats")}
+              className="h-8 truncate border-transparent bg-sidebar-accent/60 px-8 text-sm shadow-none focus-visible:border-sidebar-border focus-visible:bg-sidebar-accent/60 focus-visible:ring-0"
+            />
+            <button
+              type="button"
+              onClick={closeSearch}
+              aria-label={t("closeSearch")}
+              className="-translate-y-1/2 absolute top-1/2 right-1.5 rounded-md p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
             >
-              {needsYou ? (
-                <>
-                  <BotRequests />
-                  {attention.length === 0 ? (
-                    <p className="px-2 py-6 text-center text-muted-foreground text-sm">
-                      {t("noChatsNeedYou")}
-                    </p>
-                  ) : (
-                    <ul className="space-y-px">{attention.map(flatRow)}</ul>
-                  )}
-                </>
-              ) : (
-                <>
-                  {open.length === 0 ? (
-                    (doneChats.length +
-                      archivedCoding.length +
-                      inactive.length ===
-                      0 ||
-                      !search) && (
-                      <p className="px-2 py-6 text-center text-muted-foreground text-sm">
-                        {t(
-                          doneChats.length +
-                            archivedCoding.length +
-                            inactive.length >
-                            0
-                            ? "noRecentChats"
-                            : search
-                              ? "noChatsMatch"
-                              : "noChatsYet",
-                        )}
-                      </p>
-                    )
-                  ) : (
-                    <DatedChats
-                      list={open}
-                      all={current}
-                      activeId={activeId}
-                      awaitingApproval={awaitingApproval}
-                      onNavigate={onNavigate}
-                    />
-                  )}
-                  {inactive.length > 0 && (
-                    <FoldedChats
-                      label={t("inactive")}
-                      list={inactive}
-                      all={current}
-                      activeId={activeId}
-                      searching={!!search}
-                      awaitingApproval={awaitingApproval}
-                      onNavigate={onNavigate}
-                    />
-                  )}
-                  {doneChats.length + archivedCoding.length > 0 && (
-                    <FoldedChats
-                      label={t("doneChats")}
-                      list={doneChats}
-                      coding={archivedCoding}
-                      all={current}
-                      activeId={activeId}
-                      searching={!!search}
-                      awaitingApproval={awaitingApproval}
-                      onNavigate={onNavigate}
-                    />
-                  )}
-                </>
-              )}
-            </nav>
-          </>
-        }
+              <X className="size-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <SidebarSplit
+        topOpen={top.open}
+        bottomOpen={bottom.open}
+        top={top.node}
+        bottom={bottom.node}
       />
     </TooltipProvider>
   );

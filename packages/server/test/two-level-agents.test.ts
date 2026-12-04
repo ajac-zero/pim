@@ -7,6 +7,7 @@ import { App } from "@pim/app/app";
 import { connect } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
 import { OwnerId } from "@pim/contracts/identity";
+import { THINKING_LEVELS } from "@pim/shared/thinking";
 import { ADMIN_TOOL_NAMES, operatorRefusal } from "../src/admin-tools.ts";
 import { chatToolLimits, TEMPORARY_HIDDEN, WORKER_HIDDEN } from "../src/agent-tools.ts";
 import { HOSTOPS_TOOL_NAMES } from "../src/hostops/tools.ts";
@@ -142,6 +143,60 @@ describe("what the sidebar's feed and the naps make of a temporary agent's chat"
 		const candidates = (await stack.admin.query("SELECT public_chat_id FROM pim_app.nap_candidates(60, 1000)")).rows.map((r) => r.public_chat_id);
 		expect(candidates).toContain(chat);
 		expect(candidates).not.toContain(task!.chatId);
+	});
+});
+
+describe("the reasoning effort a task is handed out with", () => {
+	const levelOf = async (u: Person, chat: string) => (await u.rows("SELECT thinking_level FROM pim_app.conversations WHERE public_chat_id = $1", chat))[0]!.thinking_level;
+
+	it("sets the level on the chat of a task to a permanent agent and on a temporary agent's, before their first message is read, and touches neither the agent, nor the chat that asked", async () => {
+		const u = await person();
+		const peer = await app.agents.create(u.principal, { name: "Peer", model: { provider: "faux", id: "m" } });
+		const chat = await app.conversations.create(u.principal, {});
+		const before = await app.agents.get(u.principal, peer.id);
+		const [permanent, temporary, plain, bare] = await u.hand(chat, "levels", [
+			{ text: "a", agentId: peer.id, thinkingLevel: "high" },
+			{ text: "b", temporary: { name: "Scout", instructions: "" }, thinkingLevel: "max" },
+			{ text: "c", agentId: peer.id },
+			{ text: "d", temporary: { name: "Scout 2", instructions: "" } },
+		]);
+		// What the Runner reads before the chat's first turn is the level, and the first message is accepted in the same transaction that set it.
+		expect(await context(u, permanent!.chatId)).toMatchObject({ chat_thinking_level: "high", agent: { id: peer.id } });
+		expect(await context(u, temporary!.chatId)).toMatchObject({ chat_thinking_level: "max", ephemeral: { name: "Scout" } });
+		// A task that names none leaves its chat on the default, which is no choice at all, as every new chat.
+		expect(await levelOf(u, plain!.chatId)).toBeNull();
+		expect(await levelOf(u, bare!.chatId)).toBeNull();
+		expect(await levelOf(u, chat)).toBeNull();
+		expect(await app.agents.get(u.principal, peer.id)).toEqual(before);
+		expect((await u.rows("SELECT count(*)::int AS n FROM pim_app.command_inbox WHERE command_id LIKE 'levels%'"))[0]!.n).toBe(4);
+	});
+
+	it("replaces the level of the chat a follow-up continues when one is given, and leaves it when none is, for a permanent agent and a temporary one", async () => {
+		const u = await person();
+		const peer = await app.agents.create(u.principal, { name: "Peer" });
+		const unchanged = await app.agents.get(u.principal, peer.id);
+		const chat = await app.conversations.create(u.principal, {});
+		const [permanent, temporary] = await u.hand(chat, "first", [{ text: "a", agentId: peer.id, thinkingLevel: "high" }, { text: "b", temporary: { name: "Scout", instructions: "" }, thinkingLevel: "low" }]);
+		const again = (id: string, extra: Record<string, unknown>) => u.hand(chat, id, [{ text: "more", continues: permanent!.taskId, ...extra }, { text: "more", continues: temporary!.taskId, ...extra }]);
+		await again("second", {});
+		expect([await levelOf(u, permanent!.chatId), await levelOf(u, temporary!.chatId)]).toEqual(["high", "low"]);
+		const [p2, t2] = await again("third", { thinkingLevel: "minimal" });
+		expect([p2!.chatId, t2!.chatId]).toEqual([permanent!.chatId, temporary!.chatId]);
+		expect([await levelOf(u, permanent!.chatId), await levelOf(u, temporary!.chatId)]).toEqual(["minimal", "minimal"]);
+		// The level the person set in the chat stays through a follow-up that names none, too.
+		await u.rows("UPDATE pim_app.conversations SET thinking_level = 'xhigh' WHERE public_chat_id = $1", permanent!.chatId);
+		await again("fourth", {});
+		expect(await levelOf(u, permanent!.chatId)).toBe("xhigh");
+		expect(await app.agents.get(u.principal, peer.id)).toEqual(unchanged);
+	});
+
+	it("refuses a level that is not one of pi's, hands out none of the call's tasks, and takes every one pi names", async () => {
+		const u = await person();
+		const chat = await app.conversations.create(u.principal, {});
+		for (const bad of ["turbo", "HIGH", "", null, 3, ["high"]]) await expect(u.hand(chat, `bad-${String(bad)}`, [{ text: "ok", temporary: { name: "Scout", instructions: "" } }, { text: "x", temporary: { name: "Scout 2", instructions: "" }, thinkingLevel: bad }])).rejects.toThrow(/thinkingLevel is one of off, minimal, low, medium, high, xhigh, max/);
+		expect((await u.rows("SELECT count(*)::int AS n FROM pim_app.tasks WHERE started_by = $1", chat))[0]!.n).toBe(0);
+		const tasks = await u.hand(chat, "all", THINKING_LEVELS.map((level, i) => ({ text: String(i), temporary: { name: `Scout ${i}`, instructions: "" }, thinkingLevel: level })).slice(0, 7));
+		expect(await Promise.all(tasks.map((t) => levelOf(u, t.chatId)))).toEqual([...THINKING_LEVELS]);
 	});
 });
 

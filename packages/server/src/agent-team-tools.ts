@@ -11,6 +11,7 @@ import type { TemporaryAgent } from "@pim/app/conversations";
 import { filesPath } from "./computer-tools.ts";
 import type { Principal } from "@pim/contracts/identity";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
+import { THINKING_LEVELS } from "@pim/shared/thinking";
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
 type Call = { chat: string | null; p: Principal; api: any; agentId: string | null; context: any };
@@ -62,7 +63,7 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 	const roster_ = (call: Call) => rosterOf(runtime, ownerId, call.chat);
 	const delegate = deps.read(
 		"delegate",
-		`Hand tasks to others: each task to one of the person's other agents, as your prompt lists them, or to a temporary agent you start for it (temporary: true), all working at the same time, each in a chat of its own. Returns at once with each task's id; the answers arrive later in this conversation, in a message starting with "${TASK_UPDATE}". With wait, returns the answers instead, once the tasks are done.`,
+		`Hand tasks to others: each task to one of the person's other agents, as your prompt lists them, or to a temporary agent you start for it (temporary: true), all working at the same time, each in a chat of its own. A task can also set the reasoning effort its chat thinks at (thinkingLevel). Returns at once with each task's id; the answers arrive later in this conversation, in a message starting with "${TASK_UPDATE}". With wait, returns the answers instead, once the tasks are done.`,
 		Type.Object({
 			tasks: Type.Array(
 				Type.Object({
@@ -72,6 +73,7 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 					temporary: O(Type.Boolean({ description: "Start a temporary agent for this task, named by `to`, instead of handing it to one of the person's agents: it has no memory, keeps none, and its chat is deleted with this one." })),
 					instructions: O(S({ maxLength: 20_000, description: "temporary only: how the temporary agent should work, written as the person would write an agent's instructions." })),
 					model: O(Type.Object({ provider: S(), id: S() }, { description: "temporary only: the model it runs on; the person's default otherwise." })),
+					thinkingLevel: O(Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)), { description: "The reasoning effort its chat thinks at, for any agent: a new chat thinks at low, and more effort costs more time and tokens, so raise it only for work that needs it. It applies to this task's chat alone, from its first step, and with continues it changes that chat for the follow-up and later. A level its model does not take is not used: low is. Left out, the chat keeps the effort it has." })),
 					connectors: O(Type.Array(S({ description: "A connector's id." }), { maxItems: 10, description: "temporary only: the connectors it works with, as ids; yours, when left out." })),
 				}),
 				{ minItems: 1, maxItems: MAX_TASKS },
@@ -83,10 +85,10 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 			const roster = await roster_(call);
 			if (!roster.delegating) return text("You can't hand tasks out here: do the work yourself.", true);
 			const problems: string[] = [];
-			type Given = { name: string; agentId?: string; temporary?: TemporaryAgent; task: string; continues: string | undefined };
+			type Given = { name: string; agentId?: string; temporary?: TemporaryAgent; task: string; continues: string | undefined; thinkingLevel?: string };
 			const given: Given[] = [];
 			const mine = a.tasks.some((t: { temporary?: boolean; connectors?: string[] }) => t.temporary === true && t.connectors === undefined) ? (await app.agents.get(call.p, roster.self!).catch(() => undefined))?.apps ?? [] : [];
-			for (const { to, task, continues, temporary, instructions, model, connectors } of a.tasks as { to: string; task: string; continues?: string; temporary?: boolean; instructions?: string; model?: { provider: string; id: string }; connectors?: string[] }[]) {
+			for (const { to, task, continues, temporary, instructions, model, connectors, thinkingLevel } of a.tasks as { to: string; task: string; continues?: string; temporary?: boolean; instructions?: string; model?: { provider: string; id: string }; connectors?: string[]; thinkingLevel?: string }[]) {
 				const earlier = continues?.trim();
 				if (temporary) {
 					const name = to.trim();
@@ -104,10 +106,10 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 							problems.push(`${name} is still working on task ${earlier}: its answer will arrive here; follow up once it has.`);
 							continue;
 						}
-						given.push({ name: found.name, task, continues: earlier });
+						given.push({ name: found.name, task, continues: earlier, ...(thinkingLevel ? { thinkingLevel } : {}) });
 						continue;
 					}
-					given.push({ name, task, continues: undefined, temporary: { name, instructions: instructions ?? "", ...(model ? { model } : {}), apps: connectors ?? mine, ...(roster.self ? { parent: roster.self } : {}) } });
+					given.push({ name, task, continues: undefined, ...(thinkingLevel ? { thinkingLevel } : {}), temporary: { name, instructions: instructions ?? "", ...(model ? { model } : {}), apps: connectors ?? mine, ...(roster.self ? { parent: roster.self } : {}) } });
 					continue;
 				}
 				if (instructions !== undefined || model !== undefined || connectors !== undefined) {
@@ -130,7 +132,7 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 						continue;
 					}
 				}
-				given.push({ name: agent.name, agentId: agent.id, task, continues: earlier || undefined });
+				given.push({ name: agent.name, agentId: agent.id, task, continues: earlier || undefined, ...(thinkingLevel ? { thinkingLevel } : {}) });
 			}
 			if (problems.length > 0) return text(problems.join("\n"), true);
 			// Hashed, because a model provider's call id can be hundreds of characters (OpenAI's are) and a command id may not be longer than 128.
@@ -141,7 +143,7 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 				commandId: batch,
 				kind: "delegate",
 				chatId: call.chat,
-				payload: { tasks: given.map((g) => ({ ...(g.agentId ? { agentId: g.agentId } : {}), ...(g.temporary ? { temporary: g.temporary } : {}), text: g.task, ...(g.continues ? { continues: g.continues } : {}) })), ...(a.wait ? { waits: true, waiterTask: call.api.taskId } : {}), ...(from ? { fromName: from } : {}) },
+				payload: { tasks: given.map((g) => ({ ...(g.agentId ? { agentId: g.agentId } : {}), ...(g.temporary ? { temporary: g.temporary } : {}), text: g.task, ...(g.continues ? { continues: g.continues } : {}), ...(g.thinkingLevel ? { thinkingLevel: g.thinkingLevel } : {}) })), ...(a.wait ? { waits: true, waiterTask: call.api.taskId } : {}), ...(from ? { fromName: from } : {}) },
 			});
 			if (a.wait) {
 				const tasks = await app.conversations.batch(ownerId, batch);

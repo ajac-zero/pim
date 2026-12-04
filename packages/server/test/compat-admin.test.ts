@@ -413,7 +413,7 @@ describe("the web app's apps, gallery and admin routes", () => {
 			// A member, who has no part of the admin's computer, changes nothing and reaches no computer.
 			calls.length = 0;
 			for (const [method, at] of [["GET", path], ["POST", path], ["DELETE", `${path}/gh`]] as const) expect((await call("bob", method, at, method === "POST" ? { name: "tool", executable: "/usr/bin/tool" } : undefined)).status, method).toBe(403);
-			// The majordomo's plain writes are refused for it, as is everything unapproved; nothing reaches the computer.
+			// An agent's plain writes are refused for it, as is everything unapproved; nothing reaches the computer.
 			expect((await toolCall("admin_write", { method: "POST", path, body: { name: "tool", executable: "/usr/bin/tool" } })).output[0].text).toContain("use admin_write_approved");
 			expect((await toolCall("admin_write", { method: "DELETE", path: `${path}/gh` })).output[0].text).toContain("use admin_write_approved");
 			expect(calls).toEqual([]);

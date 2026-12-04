@@ -82,8 +82,8 @@ describe("what changed in a person's space, told to their open apps", () => {
 		expect(scheduled.data).toMatchObject({ id: "n-2", kind: "scheduled", title: "Water the plants" });
 	});
 
-	it("tells of a changed setting, but not of the model's or the majordomo's bookkeeping, and of a visit", async () => {
-		await app.db.owner(bob, (tx) => tx.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1,'majordomo_chat','\"x\"')", [bob]));
+	it("tells of a changed setting, but not of the model's or the default agent's bookkeeping, and of a visit", async () => {
+		await app.db.owner(bob, (tx) => tx.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1,'default_agent','\"a_x\"')", [bob]));
 		await app.db.owner(bob, (tx) => tx.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1,'settings.colorMode','\"dark\"')", [bob]));
 		await until("the setting", () => notices(bob, "settings").length === 1);
 		await app.db.owner(bob, (tx) => tx.query("INSERT INTO pim_app.visits (id, owner_id, visitor) VALUES ('v1',$1,$2)", [bob, ada]));

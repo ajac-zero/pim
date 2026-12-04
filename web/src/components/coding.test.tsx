@@ -2203,7 +2203,7 @@ describe("archived coding threads in the chat list", () => {
       responseAt: null,
       unread: false,
       done: true,
-      agent: { id: "majordomo", name: "Pim" },
+      agent: { id: "a_pim", name: "Pim" },
       ...overrides,
     });
     const client = new QueryClient({
@@ -2214,7 +2214,7 @@ describe("archived coding threads in the chat list", () => {
       chat("child", {
         startedBy: {
           session: "parent",
-          agent: { id: "majordomo", name: "Pim" },
+          agent: { id: "a_pim", name: "Pim" },
           task: "t",
           state: "completed",
         },

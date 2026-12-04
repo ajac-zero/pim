@@ -1,6 +1,6 @@
 // An owner's MCP connector on the real stack, against a local fake streamable-HTTP MCP server: its tools are discovered, every one off until the person sets it for an agent, the agent
 // is offered the ones that are not off, a read-only tool runs, a tool that asks first parks for approval and is called once after a person says yes, an off tool is neither offered
-// to the model nor callable, the approval policies (auto, majordomo, explicit) decide what asks, an agent's page sets Off / Ask / On, and "always approve" turns Ask into On for that agent.
+// to the model nor callable, the approval policies (auto, explicit) decide what asks, an agent's page sets Off / Ask / On, and "always approve" turns Ask into On for that agent.
 import { createServer, type Server } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -110,7 +110,7 @@ real("connector tools", () => {
 	let ownerId: string;
 	let chatId: string;
 	let connector: string;
-	let majordomo: string;
+	let defaultAgent: string;
 	let n = 0;
 	const mcp = fakeMcp();
 	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
@@ -148,6 +148,8 @@ real("connector tools", () => {
 		const registered = await web.call("POST", "/auth/register", { username: "anibal", bootstrap: claim, session: true });
 		expect(registered.status).toBe(201);
 		ownerId = registered.json.account.ownerId;
+		// The starter agent is the person's first, so the default agent that answers the chats made without choosing one.
+		defaultAgent = ((await web.call("GET", "/api/agents")).json.agents as { id: string; default: boolean }[]).find((a) => a.default)!.id;
 		chatId = (await web.call("POST", "/api/sessions", { title: "Work" })).json.id;
 		runner = await start(d, "runner", { pollMs: 40, providers: () => [faux.provider] }, { PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: stack.url("gate"), ...keys });
 		// Maintenance applies approval timeouts, as the auto policy needs.
@@ -157,9 +159,8 @@ real("connector tools", () => {
 		expect(made.status).toBe(201);
 		connector = made.json.connector.id;
 		expect((await web.call("POST", `/api/connectors/${connector}/discover`)).json.discovered).toBe(3);
-		// The majordomo answers the chats made without an agent, and works with this connector: an agent offers only the connectors it lists.
-		majordomo = (await web.call("GET", "/api/majordomo")).json.agent.id as string;
-		expect((await web.call("PUT", `/api/agents/${majordomo}`, { apps: [connector] })).status).toBe(200);
+		// The default agent answers the chats made without an agent, and works with this connector: an agent offers only the connectors it lists.
+		expect((await web.call("PUT", `/api/agents/${defaultAgent}`, { apps: [connector] })).status).toBe(200);
 	}, 180_000);
 	afterAll(async () => {
 		await Promise.allSettled([maintenance?.close(), runner?.close(), gate?.close()]);
@@ -172,7 +173,7 @@ real("connector tools", () => {
 
 	it("keeps the credential sealed, leaves every tool off for an agent until it is set, and sets nothing for the account as a whole", async () => {
 		expect((await d.stack.admin.query("SELECT credential FROM pim_app.connectors")).rows[0].credential).not.toContain(TOKEN);
-		const tools = await toolsOf(majordomo);
+		const tools = await toolsOf(defaultAgent);
 		expect(Object.fromEntries(tools.map((t) => [t.tool, t.permission]))).toEqual({ search: "off", create_ticket: "off", delete_all: "off" });
 		expect(tools.every((t) => t.default === "off" && t.chosen === null && t.choices.join() === "off,ask,on")).toBe(true);
 		expect(tools.find((t) => t.tool === "search")).toMatchObject({ readOnly: true });
@@ -180,16 +181,16 @@ real("connector tools", () => {
 		// The account's own list has Pim's tools only, and a connector's tool is not set without saying for which agent.
 		expect(((await web.call("GET", "/api/permissions")).json.tools as { app: string | null }[]).filter((t) => t.app !== null)).toEqual([]);
 		expect((await web.call("PUT", "/api/permissions", { app: connector, tool: "search", permission: "on" })).status).toBe(400);
-		expect((await setFor(majordomo, "search", "maybe")).status).toBe(400);
+		expect((await setFor(defaultAgent, "search", "maybe")).status).toBe(400);
 		// Nothing is offered or callable yet, and the model's prompt does not list the tools.
 		await send("anything yet?", false, toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("connector_call", { connector, tool: "search", arguments: { q: "x" } })));
 		expect((await results("connector_tools"))[0]).toMatch(/no connector tools/i);
 		expect((await results("connector_call"))[0]).toMatch(/switched off/);
 		expect(await transcript()).not.toContain(`Tickets (${connector}) search`);
 		expect(callNames()).toEqual([]);
-		// The person sets the majordomo's tools: the read-only one runs, the one with effects asks first, and the destructive one stays off.
-		expect((await setFor(majordomo, "search", "on")).json).toMatchObject({ permission: "on", chosen: "on", default: "off" });
-		expect((await setFor(majordomo, "create_ticket", "ask")).json).toMatchObject({ permission: "ask", chosen: "ask" });
+		// The person sets the default agent's tools: the read-only one runs, the one with effects asks first, and the destructive one stays off.
+		expect((await setFor(defaultAgent, "search", "on")).json).toMatchObject({ permission: "on", chosen: "on", default: "off" });
+		expect((await setFor(defaultAgent, "create_ticket", "ask")).json).toMatchObject({ permission: "ask", chosen: "ask" });
 	});
 
 	it("offers the tools that are not off and runs a read-only one", async () => {
@@ -262,7 +263,7 @@ real("connector tools", () => {
 		expect((await results("connector_call")).at(-1)).toContain("did not approve");
 	}, 120_000);
 
-	it("answers the approval policies: auto approves what is not answered, the majordomo decides or hands back, explicit waits for the person", async () => {
+	it("answers the approval policies: auto approves what is not answered, explicit waits for the person", async () => {
 		const ticket = (title: string) => toolUse(fauxToolCall("connector_call", { connector, tool: "create_ticket", arguments: { title } }));
 		const created = () => mcp.calls.filter((c) => c.name === "create_ticket").length;
 		const before = created();
@@ -275,29 +276,18 @@ real("connector tools", () => {
 		expect((await approvalOf("t10")).state).toBe("timed_out_approved");
 		expect(created()).toBe(before + 1);
 
-		// majordomo: the review is one model call; approve goes ahead as the majordomo's own decision.
-		expect((await web.call("PUT", "/api/settings", { approvalPolicy: "majordomo" })).status).toBe(200);
-		await send("ticket 11", true, ticket("t11"), fauxAssistantMessage('{"decision":"approve","note":"A routine ticket."}'));
+		// explicit: the person is asked and nothing goes ahead until they answer; no agent reviews it first (a policy an older release had for that is explicit now).
+		expect((await web.call("PUT", "/api/settings", { approvalPolicy: "explicit" })).status).toBe(200);
+		await send("ticket 11", true, ticket("t11"));
+		const asked = await approvalOf("t11");
+		expect(asked.state).toBe("waiting");
+		expect(created()).toBe(before + 1);
+		const listed = (await web.call("GET", "/api/approvals?status=pending")).json.approvals as { id: string }[];
+		expect(listed.some((a) => a.id === asked.id)).toBe(true);
+		expect((await web.call("POST", `/api/approvals/${asked.id}/decision`, { approve: true })).status).toBe(200);
 		await finish();
-		expect(await approvalOf("t11")).toMatchObject({ state: "approved", decided_by: "majordomo", args: { review: { status: "decided", note: "A routine ticket." } } });
 		expect(created()).toBe(before + 2);
-
-		// majordomo deny: the call does not go ahead.
-		await send("ticket 12", true, ticket("t12"), fauxAssistantMessage('{"decision":"deny","note":"Not something they asked for."}'));
-		await finish();
-		expect(await approvalOf("t12")).toMatchObject({ state: "denied", decided_by: "majordomo" });
-		expect(created()).toBe(before + 2);
-
-		// majordomo unsure, or an answer that is not a decision: handed back, and the person answers as usual.
-		await send("ticket 13", true, ticket("t13"), fauxAssistantMessage("I think so?"));
-		const handed = await waitFor("the review to hand it back", async () => ((await approvalOf("t13")).args.review?.status === "escalated" ? await approvalOf("t13") : undefined), 60_000);
-		expect(handed.state).toBe("waiting");
-		const listed = (await web.call("GET", "/api/approvals?status=pending")).json.approvals as { id: string; review: { status: string } | null }[];
-		expect(listed.find((a) => a.id === handed.id)?.review?.status).toBe("escalated");
-		expect((await web.call("POST", `/api/approvals/${handed.id}/decision`, { approve: true })).status).toBe(200);
-		await finish();
-		expect(created()).toBe(before + 3);
-		expect((await approvalOf("t13")).decided_by).not.toBe("majordomo");
+		expect(await approvalOf("t11")).toMatchObject({ state: "approved" });
 		expect((await web.call("PUT", "/api/settings", { approvalPolicy: "explicit" })).status).toBe(200);
 	}, 360_000);
 
@@ -315,7 +305,7 @@ real("connector tools", () => {
 			expect((await results("connector_call"))[0]).toContain("You don't work with Tickets");
 			expect((await results("trigger"))[0]).toContain(`No connector named ${connector} among the connectors you work with`);
 			expect(mcp.calls.length).toBe(before);
-			// Listing it makes its tools the agent's to be given, each off until its person sets it for that agent alone: the majordomo's choices are not its own.
+			// Listing it makes its tools the agent's to be given, each off until its person sets it for that agent alone: the default agent's choices are not its own.
 			expect((await web.call("PUT", `/api/agents/${narrow}`, { apps: [connector] })).status).toBe(200);
 			await send("now?", false, toolUse(fauxToolCall("connector_call", { connector, tool: "search", arguments: { q: "y" } })));
 			expect((await results("connector_call")).at(-1)).toMatch(/switched off for you/);
@@ -330,23 +320,23 @@ real("connector tools", () => {
 	}, 120_000);
 
 	it("keeps a tool its connector marks destructive off until the person switches it on for the agent, and then runs it without asking", async () => {
-		const info = async () => (await toolsOf(majordomo)).find((t) => t.tool === "delete_all")!;
+		const info = async () => (await toolsOf(defaultAgent)).find((t) => t.tool === "delete_all")!;
 		const approvals = async () => (await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals")).rows[0].n as number;
 		expect(await info()).toMatchObject({ permission: "off", default: "off" });
 		const filed = await approvals();
 		try {
-			expect((await setFor(majordomo, "delete_all", "on")).json).toMatchObject({ permission: "on", chosen: "on" });
+			expect((await setFor(defaultAgent, "delete_all", "on")).json).toMatchObject({ permission: "on", chosen: "on" });
 			const before = mcp.calls.length;
 			await send("wipe it", false, toolUse(fauxToolCall("connector_call", { connector, tool: "delete_all" })));
 			expect(callNames().slice(before)).toEqual(["delete_all"]);
 			expect(await approvals()).toBe(filed);
 		} finally {
-			await setFor(majordomo, "delete_all", null);
+			await setFor(defaultAgent, "delete_all", null);
 		}
 	}, 120_000);
 
 	it("follows the person's Off / Ask / On for the agent, and always approve turns Ask into On for that agent alone", async () => {
-		const put = (tool: string, permission: string | null) => setFor(majordomo, tool, permission);
+		const put = (tool: string, permission: string | null) => setFor(defaultAgent, tool, permission);
 		const approvals = async () => (await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals")).rows[0].n as number;
 		const filed = await approvals();
 		expect((await put("create_ticket", "on")).json).toMatchObject({ permission: "on", chosen: "on" });
@@ -371,7 +361,7 @@ real("connector tools", () => {
 		expect((await web.call("POST", `/api/approvals/${approval.id}/approve`, { always: true })).status).toBe(200);
 		await finish();
 		expect(callNames().at(-1)).toBe("create_ticket");
-		expect((await d.stack.admin.query("SELECT audience, permission FROM pim_app.tool_permissions WHERE tool = 'create_ticket'")).rows).toEqual([{ audience: `agent:${majordomo}`, permission: "on" }]);
+		expect((await d.stack.admin.query("SELECT audience, permission FROM pim_app.tool_permissions WHERE tool = 'create_ticket'")).rows).toEqual([{ audience: `agent:${defaultAgent}`, permission: "on" }]);
 		const count = mcp.calls.length;
 		await send("no asking now", false, toolUse(fauxToolCall("connector_call", { connector, tool: "create_ticket", arguments: { title: "Quiet" } })));
 		expect(mcp.calls.length).toBe(count + 1);
@@ -456,8 +446,8 @@ real("connector tools", () => {
 	}, 60_000);
 
 	it("asks again about a tool its connector changed since the person let it run, and says so", async () => {
-		const put = (tool: string, permission: string | null) => setFor(majordomo, tool, permission);
-		const info = async () => (await toolsOf(majordomo)).find((t) => t.tool === "create_ticket")!;
+		const put = (tool: string, permission: string | null) => setFor(defaultAgent, tool, permission);
+		const info = async () => (await toolsOf(defaultAgent)).find((t) => t.tool === "create_ticket")!;
 		expect((await put("create_ticket", "on")).json).toMatchObject({ permission: "on", changed: false });
 		const tool = mcp.tools.find((t) => t.name === "create_ticket")!;
 		const was = tool.description;
@@ -553,7 +543,7 @@ real("connector tools", () => {
 		const gallery = (await web.call("POST", "/api/connectors", { kind: "custom_mcp", name: "Gallery", url, credential: TOKEN })).json.connector.id as string;
 		expect((await web.call("POST", `/api/connectors/${gallery}/discover`)).json.discovered).toBe(74);
 		// The agent of this chat works with both.
-		const answering = (await d.stack.admin.query("SELECT agent_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0].agent_id ?? ((await web.call("GET", "/api/majordomo")).json.agent.id as string);
+		const answering = (await d.stack.admin.query("SELECT agent_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0].agent_id ?? defaultAgent;
 		expect((await web.call("PUT", `/api/agents/${answering}`, { apps: [connector, gallery] })).status).toBe(200);
 		for (const tool of ["shot", ...bulk]) expect((await setFor(answering, tool, "on", gallery)).status).toBe(200);
 		await setFor(answering, "search", "on");
@@ -587,7 +577,7 @@ real("connector tools", () => {
 	}, 120_000);
 
 	it("parks a call the server asks the person to approve, and sends it again with exactly what the server gave and the person chose", async () => {
-		const agent = (await d.stack.admin.query("SELECT agent_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0].agent_id ?? ((await web.call("GET", "/api/majordomo")).json.agent.id as string);
+		const agent = (await d.stack.admin.query("SELECT agent_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0].agent_id ?? defaultAgent;
 		// Pim's own permission is On, and still the server's question reaches the person: Google decides on every call, by what it touches.
 		await setFor(agent, "create_ticket", "on");
 		await setFor(agent, "search", "on");

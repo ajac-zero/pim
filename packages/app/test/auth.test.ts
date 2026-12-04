@@ -417,7 +417,7 @@ describe("MCP OAuth 2.1 server", () => {
 		const rpc = (token: string, body: object) => anon.call("POST", "/mcp", { jsonrpc: "2.0", id: 1, ...body }, { authorization: `Bearer ${token}` });
 		expect((await rpc(tokens.json.access_token, { method: "initialize", params: {} })).json.result.serverInfo.name).toBe("Pim");
 		expect((await rpc(tokens.json.access_token, { method: "tools/list" })).json.result.tools.map((t: { name: string }) => t.name)).toEqual(["pim"]);
-		const call = await rpc(tokens.json.access_token, { method: "tools/call", params: { name: "pim", arguments: { message: "hello majordomo" } } });
+		const call = await rpc(tokens.json.access_token, { method: "tools/call", params: { name: "pim", arguments: { message: "hello pim" } } });
 		const chat = call.json.result.structuredContent.conversation as string;
 		expect(call.json.result.isError).toBe(false);
 		// The message is accepted into the command inbox, with no model in the way.

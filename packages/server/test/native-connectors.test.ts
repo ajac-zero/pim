@@ -135,7 +135,7 @@ real("native and OAuth connectors", () => {
 	let app: App;
 	let ownerId: string;
 	let chatId: string;
-	let majordomo: string;
+	let defaultAgent: string;
 	let n = 0;
 	let origin = "";
 	let standOrigin = "";
@@ -162,10 +162,10 @@ real("native and OAuth connectors", () => {
 		lastReturn = back.pathname + back.search;
 		return web.call("GET", lastReturn);
 	};
-	/** What the majordomo may do with a connector's tools, as its page lists them (every tool is off until the person sets it), and sets them to `permission`. */
-	const toolsOf = async (connector: string) => ((await web.call("GET", `/api/permissions?agent=${majordomo}`)).json.tools as { app: string; tool: string; permission: string; readOnly: boolean }[]).filter((t) => t.app === connector);
+	/** What the default agent may do with a connector's tools, as its page lists them (every tool is off until the person sets it), and sets them to `permission`. */
+	const toolsOf = async (connector: string) => ((await web.call("GET", `/api/permissions?agent=${defaultAgent}`)).json.tools as { app: string; tool: string; permission: string; readOnly: boolean }[]).filter((t) => t.app === connector);
 	const allow = async (connector: string, tools: string[], permission = "on") => {
-		for (const tool of tools) expect((await web.call("PUT", "/api/permissions", { agent: majordomo, app: connector, tool, permission })).status).toBe(200);
+		for (const tool of tools) expect((await web.call("PUT", "/api/permissions", { agent: defaultAgent, app: connector, tool, permission })).status).toBe(200);
 	};
 	const directory = async () => ((await web.call("GET", "/api/app-directory")).json.apps as { ref: string; name: string; url: string | null }[]);
 	const connection = async (ref: string) => ((await web.call("GET", "/api/mcp")).json.servers as { id: string; app: string | null; state: string; error: string | null; authUrl: string | null; tools: { name: string }[] }[]).find((s) => s.app === ref);
@@ -195,10 +195,10 @@ real("native and OAuth connectors", () => {
 		ownerId = registered.json.account.ownerId;
 		origin = `http://127.0.0.1:${d.gatePort}`;
 		process.env.PIM_PUBLIC_URL = origin;
+		// The starter agent is the person's first, so the default agent that answers this chat; it works with the connectors these tests connect (google/gmail is one Pim retired: an agent that lists it can still be saved).
+		defaultAgent = ((await web.call("GET", "/api/agents")).json.agents as { id: string; default: boolean }[]).find((a) => a.default)!.id;
 		chatId = (await web.call("POST", "/api/sessions", { title: "Work" })).json.id;
-		// The majordomo answers this chat, and works with the connectors these tests connect (google/gmail is one Pim retired: an agent that lists it can still be saved).
-		majordomo = (await web.call("GET", "/api/majordomo")).json.agent.id as string;
-		expect((await web.call("PUT", `/api/agents/${majordomo}`, { apps: ["google/gmail", "spotify/spotify"] })).status).toBe(200);
+		expect((await web.call("PUT", `/api/agents/${defaultAgent}`, { apps: ["google/gmail", "spotify/spotify"] })).status).toBe(200);
 		runner = await start(d, "runner", { pollMs: 40, providers: () => [faux.provider] }, { PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: stack.url("gate"), ...keys });
 	}, 180_000);
 	afterAll(async () => {
@@ -345,7 +345,7 @@ real("native and OAuth connectors", () => {
 		await app.connectors.setCredential(ownerId, connector.id, JSON.stringify({ access_token: "old-access", refresh_token: "old-refresh", expires_at: Date.now() + 3_600_000 }));
 		const listed = (await web.call("GET", "/api/mcp")).json.servers.find((s: { id: string }) => s.id === connector.id);
 		expect(listed).toMatchObject({ app: null, error: "Gmail now connects through Google's own server: disconnect this one, then connect that." });
-		// The majordomo lists google/gmail, which still names this connection: it is neither offered nor reported unreachable.
+		// The default agent lists google/gmail, which still names this connection: it is neither offered nor reported unreachable.
 		await send("what can you reach?", toolUse(fauxToolCall("connector_tools", {})));
 		expect((await results("connector_tools")).at(-1)!).not.toMatch(/Gmail|unreachable|could not be reached/);
 		// (The credential was sealed with this test's own key, so Pim's disconnect that opens it is this service's, not the Gate's.)
@@ -357,9 +357,9 @@ real("native and OAuth connectors", () => {
 	it("signs in to a remote MCP server by itself: discovery, registration, PKCE, and a tool call with the token", async () => {
 		const started = (await web.call("POST", "/api/mcp", { url: `${standOrigin}/mcp`, name: "Lookup" })).json;
 		expect(started, JSON.stringify(started)).toMatchObject({ state: "authenticating" });
-		// A server connected by its address is not in the directory: the majordomo lists it by its connection.
-		const major = (await web.call("GET", "/api/majordomo")).json.agent as { id: string; apps: string[] };
-		expect((await web.call("PUT", `/api/agents/${major.id}`, { apps: [...major.apps, started.id] })).status).toBe(200);
+		// A server connected by its address is not in the directory: the default agent lists it by its connection.
+		const current = (await web.call("GET", `/api/agents/${defaultAgent}`)).json as { apps: string[] };
+		expect((await web.call("PUT", `/api/agents/${defaultAgent}`, { apps: [...current.apps, started.id] })).status).toBe(200);
 		const url = new URL(started.authUrl);
 		expect(url.pathname).toBe("/mcpas/authorize");
 		const registered = [...stand.clients.entries()].at(-1)!;
@@ -447,7 +447,7 @@ real("native and OAuth connectors", () => {
 	}, 240_000);
 	it("subscribes a connector-event trigger however it was made, and unsubscribes it when it is paused or deleted, so nothing is renewed for a trigger that is gone", async () => {
 		const mcpId = (await web.call("GET", "/api/mcp")).json.servers.find((x: { url: string }) => x.url === `${standOrigin}/mcp`).id as string;
-		const agent = (await web.call("POST", "/api/agents", { name: "Watcher", description: "Watches", instructions: "Watch.", apps: [], contacts: [] })).json.id as string;
+		const agent = (await web.call("POST", "/api/agents", { name: "Watcher", description: "Watches", instructions: "Watch.", apps: [] })).json.id as string;
 		const crypto = keyringFromProcessEnv({ PIM_KEK_T1: process.env.PIM_KEK_T1_TEST!, PIM_KEK_CURRENT: "t1" })!;
 		const deps = { app, crypto, transport: { fetch, allowPrivate: true, check: async (u: string) => new URL(u) }, publicUrl: origin, now: Date.now };
 		const rows = async () => (await d.stack.admin.query("SELECT trigger_id, status FROM pim_app.watch_subscriptions")).rows;
@@ -485,7 +485,7 @@ real("native and OAuth connectors", () => {
 	}, 120_000);
 	it("fires only the trigger of the watch that delivered an event and applies its condition, and shows a subscription's trouble on the trigger, backing off when the server is down", async () => {
 		const mcpId = (await web.call("GET", "/api/mcp")).json.servers.find((x: { url: string }) => x.url === `${standOrigin}/mcp`).id as string;
-		const agent = (await web.call("POST", "/api/agents", { name: "Repos", description: "Watches repos", instructions: "Watch.", apps: [], contacts: [] })).json.id as string;
+		const agent = (await web.call("POST", "/api/agents", { name: "Repos", description: "Watches repos", instructions: "Watch.", apps: [] })).json.id as string;
 		const crypto = keyringFromProcessEnv({ PIM_KEK_T1: process.env.PIM_KEK_T1_TEST!, PIM_KEK_CURRENT: "t1" })!;
 		const clock = { at: Date.now() };
 		const deps = { app, crypto, transport: { fetch, allowPrivate: true, check: async (u: string) => new URL(u) }, publicUrl: origin, now: () => clock.at };
@@ -543,11 +543,10 @@ real("native and OAuth connectors", () => {
 		expect(await health(repoB)).toMatchObject({ health: "configuration_error", health_detail: "No such project" });
 	}, 120_000);
 	it("lets an agent find, connect, add and remove connectors, asking the person before it changes anything", async () => {
-		const newAgent = async (name: string, apps: string[] = []) => (await web.call("POST", "/api/agents", { name, description: `${name} helps`, instructions: `You are ${name}.`, apps, contacts: [] })).json.id as string;
+		const newAgent = async (name: string, apps: string[] = []) => (await web.call("POST", "/api/agents", { name, description: `${name} helps`, instructions: `You are ${name}.`, apps })).json.id as string;
 		// An agent connects only the connectors it lists.
 		const listed = ["spotify/spotify"];
 		const [boss, helper] = [await newAgent("Boss"), await newAgent("Helper", listed)];
-		await d.stack.admin.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1, 'majordomo', to_jsonb($2::text)) ON CONFLICT (owner_id, key) DO UPDATE SET value = to_jsonb($2::text)", [ownerId, boss]);
 		const bossChat = (await web.call("POST", "/api/sessions", { title: "Boss", agentId: boss })).json.id as string;
 		const helperChat = (await web.call("POST", "/api/sessions", { title: "Helper", agentId: helper })).json.id as string;
 		const resultsIn = async (chat: string, tool: string) => {
@@ -601,9 +600,10 @@ real("native and OAuth connectors", () => {
 		await turn(helperChat, [fauxToolCall("manage_connectors", { remove: [lookup] })], { tool: "connector:manage", approve: true });
 		expect(await appsOf(helper)).toEqual(listed);
 
-		// Only the majordomo adds a connector to this Pim, with the person's yes, and it is then one of its connectors.
-		await turn(helperChat, [fauxToolCall("add_custom_connector", { name: "Mine", url: `${standOrigin}/mcp` })]);
-		expect((await resultsIn(helperChat, "add_custom_connector"))[0]).toBe("Only the person's majordomo does that.");
+		// Any agent of the admin adds a connector to this Pim, with the person's yes and not without it, and it is then one of its connectors.
+		await turn(helperChat, [fauxToolCall("add_custom_connector", { name: "Mine", url: `${standOrigin}/other-mcp` })], { tool: "connector:add", approve: false });
+		expect((await resultsIn(helperChat, "add_custom_connector"))[0]).toMatch(/did not approve/);
+		expect(((await d.stack.admin.query("SELECT value FROM pim_app.instance_settings WHERE key = 'custom_apps'")).rows[0].value as { name: string }[]).filter((c) => c.name === "Mine")).toEqual([]);
 		// A server this Pim has a connector for already is that connector, not a second one.
 		await turn(bossChat, [fauxToolCall("add_custom_connector", { name: "Same server", url: `${standOrigin}/mcp` })], { tool: "connector:add", approve: true });
 		expect((await resultsIn(bossChat, "add_custom_connector"))[0]).toMatch(/^Lookup two is one of this Pim's connectors \[id: custom\/lookup-two\], and one of yours\./);

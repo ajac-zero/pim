@@ -40,7 +40,7 @@ real("deferred tools and codemode", () => {
 	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
 	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
 	const sent: { url: string; method: string }[] = [];
-	/** The admin, whose majordomo answers in its chat; a second agent of the admin's; and a member. */
+	/** The admin, whose default agent answers in its chat; a second agent of the admin's; and a member. */
 	const admin = {} as Person;
 	const helper = {} as Person;
 	const member = {} as Person;
@@ -94,6 +94,8 @@ real("deferred tools and codemode", () => {
 		expect(registered.status).toBe(201);
 		admin.ownerId = helper.ownerId = registered.json.account.ownerId;
 		helper.web = admin.web;
+		// The starter agent is the admin's first, so the default agent that answers a chat made without choosing one.
+		await admin.web.call("GET", "/api/agents");
 		admin.chat = (await admin.web.call("POST", "/api/sessions", { title: "Work" })).json.id;
 		const agent = (await admin.web.call("POST", "/api/agents", { name: "Helper", instructions: "" })).json;
 		helper.chat = (await admin.web.call("POST", "/api/sessions", { title: "Helper", agentId: agent.id })).json.id;
@@ -196,19 +198,22 @@ return { year: JSON.parse(time).utc.slice(0, 2), request: await request };`;
 		expect(changes().length).toBe(before + 1);
 	}, 180_000);
 
-	it("gives a script the tools its chat has: the majordomo the host's and the deployment's, another agent of the admin and a member neither", async () => {
+	it("gives a script the tools its chat has: every agent of the admin the host's and the deployment's, a member's neither", async () => {
 		const listing = `
 const names = ALL_TOOLS.map((tool) => tool.name);
 const found = (await searchTools("restart a service on this machine and read its logs", { limit: 20 })).map((tool) => tool.name);
 return { hostops: names.filter((name) => name.startsWith("hostops_")), admin: names.filter((name) => /^(admin_|pim_|ui_(routes|read|write|audit))/.test(name)), found: found.filter((name) => /^(hostops_|admin_)/.test(name)), guest: names.filter((name) => name.startsWith("guest_")), shell: names.includes("shell") };`;
-		await say(admin, "what can a script do here?", toolUse(fauxToolCall("codemode", { code: listing })));
-		const majordomo = await returned(admin);
-		expect(majordomo.hostops).toHaveLength(10);
-		expect(majordomo.admin).toEqual(expect.arrayContaining(["admin_read", "admin_write", "pim_health", "ui_write"]));
-		expect(majordomo.found).toEqual(expect.arrayContaining(["hostops_restart"]));
-		// A guest's tools belong to a guest alone.
-		expect(majordomo.guest).toEqual([]);
-		expect(majordomo.shell).toBe(true);
+		// The default agent and another agent of the admin's have the same tools: no agent is told apart.
+		for (const who of [admin, helper]) {
+			await say(who, "what can a script do here?", toolUse(fauxToolCall("codemode", { code: listing })));
+			const offered = await returned(who);
+			expect(offered.hostops).toHaveLength(10);
+			expect(offered.admin).toEqual(expect.arrayContaining(["admin_read", "admin_write", "pim_health", "ui_write"]));
+			expect(offered.found).toEqual(expect.arrayContaining(["hostops_restart"]));
+			// A guest's tools belong to a guest alone.
+			expect(offered.guest).toEqual([]);
+			expect(offered.shell).toBe(true);
+		}
 		// Without the tools in the chat, a script finds none of them, lists none, and a call to one is not a function.
 		const calling = `
 const failures = [];
@@ -216,14 +221,12 @@ for (const name of ["hostops_stats", "admin_read"]) {
 	try { await tools[name]({ path: "/api/admin/stats" }); failures.push(name + " ran"); } catch (error) { failures.push(error.message.slice(0, 60)); }
 }
 return failures;`;
-		for (const who of [helper, member]) {
-			await say(who, "what can a script do here?", toolUse(fauxToolCall("codemode", { code: listing })));
-			expect(await returned(who)).toEqual({ hostops: [], admin: [], found: [], guest: [], shell: true });
-			await say(who, "try them anyway", toolUse(fauxToolCall("codemode", { code: calling })));
-			expect(await returned(who)).toEqual([expect.stringContaining("tools.hostops_stats does not exist"), expect.stringContaining("tools.admin_read does not exist")]);
-			// Nor does the model hear of their namespaces.
-			expect(await transcriptOf(who)).not.toMatch(/## hostops|## admin/);
-		}
+		await say(member, "what can a script do here?", toolUse(fauxToolCall("codemode", { code: listing })));
+		expect(await returned(member)).toEqual({ hostops: [], admin: [], found: [], guest: [], shell: true });
+		await say(member, "try them anyway", toolUse(fauxToolCall("codemode", { code: calling })));
+		expect(await returned(member)).toEqual([expect.stringContaining("tools.hostops_stats does not exist"), expect.stringContaining("tools.admin_read does not exist")]);
+		// Nor does the model hear of their namespaces.
+		expect(await transcriptOf(member)).not.toMatch(/## hostops|## admin/);
 		expect((await d.stack.admin.query("SELECT 1 FROM pim_app.hostops_ops")).rowCount).toBe(0);
 	}, 180_000);
 });

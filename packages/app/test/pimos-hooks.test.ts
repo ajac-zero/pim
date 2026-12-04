@@ -83,11 +83,12 @@ describe("send, attach and ask", () => {
 		const row = await f.db.owner(ada.account.ownerId, async (tx) => (await tx.query("SELECT agent_id, title FROM pim_app.conversations WHERE public_chat_id = $1", [result.chatId])).rows[0]);
 		expect(row).toEqual({ agent_id: reviewer.id, title: "look at this diff" });
 		expect((await commands(ada, result.chatId as string))[0]).toMatchObject({ kind: "user_message", payload: { text: "look at this diff\n\n[From the terminal]\nDirectory: /workspace" } });
-		// A chat with no agent of its own (the majordomo's) is asked as itself; naming an agent there starts a chat with that agent.
+		// A chat with no agent of its own is the default agent's (the person's oldest, Coder, until they choose another): asked as itself, or by naming the default agent; naming another starts a chat with that one.
 		const plain = await f.app.conversations.create(ada.principal, { title: "No agent of its own" });
-		const named = await hook(ada, { action: "ask", chatId: plain, targetAgent: "Coder", prompt: "hi", cwd: "/workspace" });
+		const named = await hook(ada, { action: "ask", chatId: plain, targetAgent: "Reviewer", prompt: "hi", cwd: "/workspace" });
 		expect(named.chatId).not.toBe(plain);
 		expect((await commands(ada, plain)).length).toBe(0);
+		expect((await hook(ada, { action: "ask", chatId: plain, targetAgent: "Coder", prompt: "hi", cwd: "/workspace" })).chatId).toBe(plain);
 		expect((await hook(ada, { action: "ask", chatId: plain, prompt: "hi", cwd: "/workspace" })).chatId).toBe(plain);
 	});
 

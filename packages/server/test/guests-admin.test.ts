@@ -1,6 +1,6 @@
-// Guests and the admin's majordomo on the real stack, against a local fake MCP server: a guest joins through a bot's link and reaches only what the bot
+// Guests and the admin's agents on the real stack, against a local fake MCP server: a guest joins through a bot's link and reaches only what the bot
 // shares (a tool that asks first is the host's to approve, the day's calls are counted, the link going off stops it), a circle member's visit reaches what the host
-// granted that circle, and the admin's majordomo runs the deployment through the admin API (a change that cannot be undone asks the admin each time).
+// granted that circle, and the admin's agents run the deployment through the admin API (a change that cannot be undone asks the admin each time).
 import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -50,7 +50,7 @@ function fakeMcp() {
 	return { server, calls };
 }
 
-real("guests, circles and the admin's majordomo", () => {
+real("guests, circles and the admin's agents", () => {
 	let d: Deployment;
 	let gate: Process;
 	let runner: Process;
@@ -71,7 +71,7 @@ real("guests, circles and the admin's majordomo", () => {
 	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
 	let n = 0;
 
-	type Person = { web: Client; ownerId: string; chat: string };
+	type Person = { web: Client; ownerId: string; chat: string; defaultAgent?: string };
 	const host = {} as Person;
 	const guest = {} as Person;
 	const bob = {} as Person;
@@ -114,6 +114,8 @@ real("guests, circles and the admin's majordomo", () => {
 		const registered = await host.web.call("POST", "/auth/register", { username: "anibal", bootstrap: claim, session: true });
 		expect(registered.status).toBe(201);
 		host.ownerId = registered.json.account.ownerId;
+		// The first agent the host has is the starter, which is also the default agent: it answers the chats made without choosing one.
+		host.defaultAgent = ((await host.web.call("GET", "/api/agents")).json.agents as { id: string; default: boolean }[]).find((a) => a.default)!.id;
 		host.chat = (await host.web.call("POST", "/api/sessions", { title: "Home" })).json.id;
 		// The host connects a server and switches three of its tools on; `internal` stays off, and is shared with no one.
 		const made = await host.web.call("POST", "/api/connectors", { kind: "custom_mcp", name: "Tickets", url, credential: TOKEN });
@@ -151,7 +153,7 @@ real("guests, circles and the admin's majordomo", () => {
 		const mine = (await guest.web.call("GET", "/api/bot")).json;
 		expect(mine.bot).toMatchObject({ id: botId, author: "anibal", dailyMessages: 5, dailyToolCalls: 4 });
 		const agents = (await guest.web.call("GET", "/api/agents")).json.agents as { id: string; name: string; instructions: string }[];
-		// Their own copy of the agent (the majordomo is the app's own entry), not the host's.
+		// Their own copy of the agent, not the host's.
 		expect(agents.find((a) => a.id === mine.agent)).toMatchObject({ name: "Helper", instructions: "Help with tickets." });
 		expect(mine.agent).not.toBe(agentId);
 		// On the model the bot was given.
@@ -318,8 +320,7 @@ real("guests, circles and the admin's majordomo", () => {
 		expect((await results(visitor, "guest_call")).at(-1)).toMatch(/doesn't share a tool create_ticket/);
 		expect(mcp.calls.length).toBe(before + 1);
 		// The host's own agents never see a circle's choices.
-		const majordomo = (await host.web.call("GET", "/api/majordomo")).json.agent.id as string;
-		const own = (await host.web.call("GET", `/api/permissions?agent=${majordomo}`)).json.tools as { tool: string; permission: string }[];
+		const own = (await host.web.call("GET", `/api/permissions?agent=${host.defaultAgent}`)).json.tools as { tool: string; permission: string }[];
 		expect(own.find((t) => t.tool === "search")!.permission).toBe("off");
 		expect(own.find((t) => t.tool === "create_ticket")!.permission).toBe("off");
 
@@ -358,7 +359,7 @@ real("guests, circles and the admin's majordomo", () => {
 		expect((await bob.web.call("POST", "/api/visits/anibal")).status).toBe(403);
 	}, 240_000);
 
-	it("gives the admin's majordomo the admin API as three tools, and no one else", async () => {
+	it("gives the admin's agents the admin API as three tools, and no one else", async () => {
 		await send(host, "how is the deployment?", false, toolUse(fauxToolCall("admin_read", { path: "/api/admin/stats" })), toolUse(fauxToolCall("admin_read", { path: "/api/admin/deployment" })), toolUse(fauxToolCall("admin_read", { path: "/api/other" })));
 		const read = await results(host, "admin_read");
 		expect(JSON.parse(read[0]!)).toMatchObject({ status: 200, body: { accounts: { active: 4, admins: 1, guests: 2 }, registrationsLastDay: expect.any(Number), invitesUnused: 0, cleanups: { queued: 0, failing: 0 } } });
@@ -397,14 +398,16 @@ real("guests, circles and the admin's majordomo", () => {
 		await host.web.call("POST", `/api/approvals/${denied.id}/deny`, {});
 		await finish(host);
 		expect((await results(host, "admin_write_approved")).at(-1)).toMatch(/did not approve/);
-		expect((await d.stack.admin.query("SELECT action, decision FROM pim_app.audit_log WHERE actor = 'agent:majordomo' AND action = 'admin_write_approved' ORDER BY id")).rows.map((r) => r.decision)).toEqual(["approval_required", "allowed", "approval_required", "denied"]);
+		expect((await d.stack.admin.query("SELECT action, decision FROM pim_app.audit_log WHERE actor = $1 AND action = 'admin_write_approved' ORDER BY id", [`agent:${host.defaultAgent}`])).rows.map((r) => r.decision)).toEqual(["approval_required", "allowed", "approval_required", "denied"]);
 
-		// Neither a member's majordomo nor another agent of the admin's has them, and the last admin cannot be suspended through them.
+		// A member's agent has none of them, and another agent of the admin's has them as the default agent does: every agent is a peer, and the audit log names the one that acted.
 		await send(bob, "run the pim", false, toolUse(fauxToolCall("admin_read", { path: "/api/admin/stats" })));
 		expect((await results(bob, "admin_read")).at(-1)).toMatch(/Tool admin_read is not available/);
 		const other: Person = { ...host, chat: (await host.web.call("POST", "/api/sessions", { title: "Helper", agentId })).json.id };
 		await send(other, "run the pim", false, toolUse(fauxToolCall("admin_read", { path: "/api/admin/stats" })));
-		expect((await results(other, "admin_read")).at(-1)).toMatch(/Tool admin_read is not available/);
+		expect(JSON.parse((await results(other, "admin_read")).at(-1)!)).toMatchObject({ status: 200 });
+		expect((await d.stack.admin.query("SELECT action, decision FROM pim_app.audit_log WHERE actor = $1", [`agent:${agentId}`])).rows).toEqual([{ action: "admin_read", decision: "allowed" }]);
+		// The last admin cannot be suspended through them.
 		await send(host, "suspend me", true, toolUse(fauxToolCall("admin_write_approved", { method: "POST", path: "/api/admin/accounts/anibal/suspend" })));
 		const self = await waitFor("an approval to suspend", async () => (await d.stack.admin.query("SELECT id FROM pim_app.approvals WHERE tool = 'admin:write' AND state = 'waiting'")).rows[0], 60_000);
 		await host.web.call("POST", `/api/approvals/${self.id}/approve`, {});
@@ -413,21 +416,20 @@ real("guests, circles and the admin's majordomo", () => {
 		expect((await d.stack.admin.query("SELECT status FROM pim_app.accounts WHERE username = 'anibal'")).rows[0].status).toBe("active");
 	}, 300_000);
 
-	it("gives the admin a Pimbot that is kept as it is and may run the deployment, and gives no one else one", async () => {
-		const listed = async (person: Person) => (await person.web.call("GET", "/api/agents")).json.agents as { id: string; name: string; role: string; system: string | null; majordomo: boolean }[];
-		const pimbot = (await listed(host)).find((a) => a.system === "pimbot")!;
-		expect(pimbot).toMatchObject({ name: "Pimbot", role: "Pimbot", majordomo: false });
-		expect((await listed(host)).filter((a) => a.system).length).toBe(1);
-		expect((await listed(bob)).some((a) => a.system)).toBe(false);
+	it("makes no agent of the admin's special: none is told apart in the list, and any of them may read how the deployment runs", async () => {
+		const listed = async (person: Person) => (await person.web.call("GET", "/api/agents")).json.agents as { id: string; name: string; role: string; default: boolean }[];
+		expect((await listed(host)).filter((a) => a.default).map((a) => a.id)).toEqual([host.defaultAgent]);
+		for (const agent of [...(await listed(host)), ...(await listed(bob))]) {
+			expect(agent).not.toHaveProperty("system");
+			expect(agent).not.toHaveProperty("majordomo");
+		}
+		// An agent named Pimbot is an ordinary agent: renamed, shared and deleted like the others.
+		const botty = (await host.web.call("POST", "/api/agents", { name: "Pimbot", role: "Pimbot", instructions: "Look after this Pim." })).json.id as string;
+		expect((await host.web.call("PUT", `/api/agents/${botty}`, { name: "Botty", role: "Helper" })).json).toMatchObject({ name: "Botty", role: "Helper", default: false });
+		expect((await host.web.call("PUT", `/api/agents/${botty}/bot`, { model: { provider: "faux", id: "m" }, tools: [] })).status).toBe(200);
 
-		// The admin may rename it, but its role stays, and it is neither deleted nor shared.
-		expect((await host.web.call("PUT", `/api/agents/${pimbot.id}`, { name: "Botty", role: "Helper" })).json).toMatchObject({ name: "Botty", role: "Pimbot" });
-		expect((await host.web.call("DELETE", `/api/agents/${pimbot.id}`)).status).toBe(400);
-		expect((await host.web.call("PUT", `/api/agents/${pimbot.id}/bot`, { model: { provider: "faux", id: "m" }, tools: [] })).status).toBe(400);
-		expect((await listed(host)).some((a) => a.id === pimbot.id)).toBe(true);
-
-		// It reads the deployment as the majordomo does, with `since` as an ISO time too.
-		const chat = (await host.web.call("POST", "/api/sessions", { title: "Why?", agentId: pimbot.id })).json.id;
+		// It reads the deployment as the default agent does, with `since` as an ISO time too.
+		const chat = (await host.web.call("POST", "/api/sessions", { title: "Why?", agentId: botty })).json.id;
 		const asPimbot: Person = { ...host, chat };
 		await send(asPimbot, "why is it slow?", false, toolUse(fauxToolCall("admin_read", { path: "/api/admin/stats" })), toolUse(fauxToolCall("pim_diagnostics", { kind: "approvals", since: new Date(Date.now() - 3_600_000).toISOString() })), toolUse(fauxToolCall("pim_diagnostics", { since: "yesterday" })));
 		expect(JSON.parse((await results(asPimbot, "admin_read")).at(-1)!)).toMatchObject({ status: 200 });
@@ -450,9 +452,10 @@ real("guests, circles and the admin's majordomo", () => {
 		expect(up.failing).toEqual([]);
 		expect(down.failing).toEqual(["nats"]);
 		expect(down.services[1]).toMatchObject({ status: "failed", logs: "nats", error: expect.any(String) });
+		expect((await host.web.call("DELETE", `/api/agents/${botty}`)).status).toBeLessThan(300);
 	}, 300_000);
 
-	it("lets the admin's majordomo read its own audit, diagnostics and health, and do in the app what the person does, with deletes asking first", async () => {
+	it("lets an admin's agent read its own audit, diagnostics and health, and do in the app what the person does, with deletes asking first", async () => {
 		await send(host, "audit what you did", false, toolUse(fauxToolCall("admin_audit", { limit: 3 })), toolUse(fauxToolCall("pim_health", {})), toolUse(fauxToolCall("pim_diagnostics", { kind: "approvals" })));
 		const audit = JSON.parse((await results(host, "admin_audit")).at(-1)!);
 		expect(audit.writes.length).toBe(3);
@@ -485,13 +488,13 @@ real("guests, circles and the admin's majordomo", () => {
 		const kept = JSON.parse((await results(host, "ui_audit")).at(-1)!).writes as { tool: string; decision: string; keys: string[]; status: number }[];
 		expect(kept.map((w) => [w.tool, w.decision])).toEqual([["ui_write_destructive", "allowed"], ["ui_write_destructive", "approval_required"], ["ui_write", "allowed"]]);
 		expect(kept[2]).toMatchObject({ keys: ["scope"], status: 200 });
-		// A member's majordomo has none of them.
+		// A member's agent has none of them.
 		await send(bob, "use the app routes", false, toolUse(fauxToolCall("ui_read", { path: "/api/memory/log" })));
 		// The model is not offered the tool, and the harness refuses a call to one it was not.
 		expect((await results(bob, "ui_read")).at(-1)).toMatch(/Tool ui_read is not available/);
 	}, 240_000);
 
-	it("offers the deployment's tools only to the admin's majordomo and Pimbot, and the guest's tools only to a guest", async () => {
+	it("offers the deployment's tools only to the admin's agents, and the guest's tools only to a guest", async () => {
 		const deployment = [...ADMIN_TOOL_NAMES, ...HOSTOPS_TOOL_NAMES];
 		// The tools a request offers are what its system messages add and remove, in order.
 		const offeredNow = async (who: Person, ...before: unknown[]) => {
@@ -507,24 +510,22 @@ real("guests, circles and the admin's majordomo", () => {
 		};
 		// What a chat has: what it is offered, and the deployment's tools it can find with tool_search and so be offered.
 		const offeredTo = (who: Person) => offeredNow(who, toolUse(...deployment.map((name) => fauxToolCall("tool_search", { query: name, limit: 1 }))));
-		const pimbot = ((await host.web.call("GET", "/api/agents")).json.agents as { id: string; system: string | null }[]).find((a) => a.system === "pimbot")!;
-		const asPimbot: Person = { ...host, chat: (await host.web.call("POST", "/api/sessions", { title: "Tools", agentId: pimbot.id })).json.id };
 		const asHelper: Person = { ...host, chat: (await host.web.call("POST", "/api/sessions", { title: "Helper tools", agentId })).json.id };
-		const majordomo = await offeredTo(host);
-		const bots = await offeredTo(asPimbot);
+		const first = await offeredTo(host);
 		const helper = await offeredTo(asHelper);
 		const member = await offeredTo(bob);
-		for (const kept of [majordomo, bots]) expect(kept).toEqual(expect.arrayContaining(["note", "mark_done", ...deployment]));
-		// Another agent of the same admin, and a member's majordomo, keep everything else and none of the deployment's.
+		// Every agent of the admin's is offered the deployment's tools, the default one and any other.
+		for (const kept of [first, helper]) expect(kept).toEqual(expect.arrayContaining(["note", "mark_done", ...deployment]));
+		// A member's agent keeps everything else and none of the deployment's.
 		for (const other of [helper, member]) {
 			expect(other).toEqual(expect.arrayContaining(["note", "fetch_url", "mark_done"]));
 			// Agents speak in plain text: no tool to say anything, and no tool to email without a mail server to send with.
 			expect(other).not.toContain("send_to_user");
 			expect(other).not.toContain("email_me");
-			for (const name of deployment) expect(other).not.toContain(name);
 		}
+		for (const name of deployment) expect(member).not.toContain(name);
 		// The guest's tools belong to a guest alone, and a guest's own agent has them as before.
-		for (const other of [majordomo, bots, helper, member]) for (const name of ["guest_tools", "guest_call"]) expect(other).not.toContain(name);
+		for (const other of [first, helper, member]) for (const name of ["guest_tools", "guest_call"]) expect(other).not.toContain(name);
 		const hiddenFrom = async (who: Person) => (await chatToolLimits(app, who.ownerId, who.chat)).hidden;
 		expect(await hiddenFrom(guest)).not.toEqual(expect.arrayContaining(["guest_tools"]));
 		expect(await hiddenFrom(guest)).toEqual(expect.arrayContaining(deployment));
@@ -534,12 +535,12 @@ real("guests, circles and the admin's majordomo", () => {
 		// The tools still decide for themselves who may call them, for a call that reaches them some other way.
 		const agentOf = (owner: string, id: string) => ({ kind: "agent", ownerId: owner, agentId: id }) as never;
 		expect(await operatorRefusal(app, host.ownerId, agentOf(host.ownerId, "pim"))).toBeNull();
-		expect(await operatorRefusal(app, host.ownerId, agentOf(host.ownerId, pimbot.id))).toBeNull();
-		expect(await operatorRefusal(app, host.ownerId, agentOf(host.ownerId, agentId))).toMatch(/Only your majordomo or Pimbot/);
+		expect(await operatorRefusal(app, host.ownerId, agentOf(host.ownerId, agentId))).toBeNull();
+		expect(await operatorRefusal(app, host.ownerId, agentOf(host.ownerId, "a_not_an_agent"))).toMatch(/Only one of your agents/);
 		expect(await operatorRefusal(app, bob.ownerId, agentOf(bob.ownerId, "pim"))).toMatch(/Only the admin/);
 		// A call to a tool it was not offered is refused.
-		await send(asHelper, "try it anyway", false, toolUse(fauxToolCall("pim_health", {})));
-		expect((await results(asHelper, "pim_health")).at(-1)).toMatch(/Tool pim_health is not available/);
+		await send(bob, "try it anyway", false, toolUse(fauxToolCall("pim_health", {})));
+		expect((await results(bob, "pim_health")).at(-1)).toMatch(/Tool pim_health is not available/);
 	}, 240_000);
 
 	it("has a development sign-in only where PIM_DEV_SIGN_IN is on, which makes the account, gives it the default agent and joins a bot's guests", async () => {

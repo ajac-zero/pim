@@ -42,7 +42,7 @@ describe("the tools of a Pim agent", () => {
 		for (const name of WORKER_HIDDEN) expect(registered).toContain(name);
 	});
 
-	it("names every deployment tool an agent that is not the admin's majordomo or Pimbot is not offered", () => {
+	it("names every deployment tool an agent that is not an admin's is not offered", () => {
 		expect([...ADMIN_TOOL_NAMES].sort()).toEqual(registered.filter((n) => /^(admin_|ui_(routes|read|write|audit)|pim_(diagnostics|health))/.test(n)).sort());
 		expect([...HOSTOPS_TOOL_NAMES].sort()).toEqual(hostopsTools({ ownerId: "o_", partitionId: "", app: undefined, chatOf: async () => null }).map((t) => (t as unknown as { name: string }).name).sort());
 		expect(HOSTOPS_TOOL_NAMES).toHaveLength(10);

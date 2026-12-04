@@ -1,6 +1,6 @@
-// The admin's majordomo on host operations, end to end: a Gate and a Runner (separate process roles) over a real PostgreSQL and NATS, the real `services/hostopsd` daemon dialling out to the
+// The admin's agents on host operations, end to end: a Gate and a Runner (separate process roles) over a real PostgreSQL and NATS, the real `services/hostopsd` daemon dialling out to the
 // Gate with its own credential, and the model scripted. A command waits in Approvals and runs on the host only after the person approves exactly it, as the daemon's unprivileged user; a declined one
-// never reaches the queue; another agent of the admin is not offered the tools; and a member's partition is not offered the tools at all.
+// never reaches the queue; every agent of the admin is offered the tools, the default one and any other; and a member's partition is not offered the tools at all.
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
@@ -22,7 +22,7 @@ const real = describeWith(hasNats());
 const HOSTOPSD = fileURLToPath(new URL("../../../services/hostopsd/hostopsd.js", import.meta.url));
 const CHECKOUT = fileURLToPath(new URL("../../..", import.meta.url));
 
-real("host operations through the admin's majordomo", () => {
+real("host operations through the admin's agents", () => {
 	let d: Deployment;
 	let gate: Process;
 	let runner: Process;
@@ -64,6 +64,8 @@ real("host operations through the admin's majordomo", () => {
 		const registered = await web.call("POST", "/auth/register", { username: "anibal", bootstrap: await app.identity.issueClaim("bootstrap", null, 3_600_000), session: true });
 		expect(registered.status).toBe(201);
 		ownerId = registered.json.account.ownerId;
+		// The starter agent is the admin's first, so the default agent that answers a chat made without choosing one.
+		await web.call("GET", "/api/agents");
 		chatId = (await web.call("POST", "/api/sessions", { title: "Host" })).json.id;
 		await web.call("POST", "/api/admin/registration", { open: true });
 		bobWeb = new Client(base(gate), d.ingressSecret);
@@ -124,7 +126,7 @@ real("host operations through the admin's majordomo", () => {
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals WHERE tool LIKE 'hostops_%'")).rows[0].n).toBe(before);
 	}, 180_000);
 
-	it("queues nothing when the person declines, and does not offer another agent of the admin the tools", async () => {
+	it("queues nothing when the person declines, whichever of the admin's agents asked", async () => {
 		const queued = async () => (await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.hostops_ops")).rows[0].n as number;
 		const before = await queued();
 		const end = await ask(web, chatId, ownerId, "restart the gate", toolUse(fauxToolCall("hostops_restart", { service: "gate" })));
@@ -135,13 +137,17 @@ real("host operations through the admin's majordomo", () => {
 		expect((await resultsOf(chatId, ownerId, "hostops_restart"))[0]).toMatch(/did not approve/);
 		expect(await queued()).toBe(before);
 
-		// Another agent of the admin's has the tools in its partition but is not offered them, so a call to one is answered by the harness and reaches nothing (the service would refuse it too, and keep the refusal).
+		// Another agent of the admin's is no different: it is offered the tools, and what it asks waits for the person in the same way.
 		const agent = (await web.call("POST", "/api/agents", { name: "Helper", instructions: "" })).json;
 		const other = (await web.call("POST", "/api/sessions", { title: "Other", agentId: agent.id })).json.id;
-		const end2 = await ask(web, other, ownerId, "look at the host", toolUse(fauxToolCall("hostops_stats", {})));
+		const end2 = await ask(web, other, ownerId, "restart the gate too", toolUse(fauxToolCall("hostops_restart", { service: "gate" })));
+		const approval2 = await waiting();
+		expect(approval2.args.summary).toBe("Restart gate on this machine");
+		expect((await web.call("POST", `/api/approvals/${approval2.id}/decision`, { approve: false })).status).toBe(200);
 		await end2();
-		expect((await resultsOf(other, ownerId, "hostops_stats"))[0]).toMatch(/Tool hostops_stats is not available/);
-		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals WHERE state = 'waiting'")).rows[0].n).toBe(0);
+		expect((await resultsOf(other, ownerId, "hostops_restart"))[0]).toMatch(/did not approve/);
+		expect(await queued()).toBe(before);
+		expect((await audit()).some((a) => a.actorKind === "agent" && a.outcome === "rejected")).toBe(false);
 	}, 180_000);
 
 	it("does not offer a member's agents the tools at all", async () => {

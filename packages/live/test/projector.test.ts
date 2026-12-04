@@ -36,7 +36,7 @@ live("projections over PostgreSQL", () => {
 		await outbox.entry(P1, ADA, C1, entry(12, "pi.message", { role: "toolResult", toolCallId: "call-1", toolName: "say", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 1012 }));
 		await outbox.entry(P1, ADA, C1, entry(13, "pi.compaction", { role: "user", content: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nThey said hello.\n</summary>", timestamp: 1013 }));
 		await outbox.commit(P1, ADA, C1, "chat.ui_state", { entryId: "11", block: "form", state: { picked: 2 } });
-		await outbox.commit(P1, ADA, C1, "chat.meta", { busy: false, stalled: false, updatedAt: 9, summary: { agent: "Majordomo" } });
+		await outbox.commit(P1, ADA, C1, "chat.meta", { busy: false, stalled: false, updatedAt: 9, summary: { agent: "Pim" } });
 		await outbox.entry(P2, ADA, C2, user(20, "other chat"));
 		await outbox.commit(P2, ADA, C2, "chat.meta", { title: "Second", updatedAt: 7 });
 		await outbox.commit(P2, ADA, C2, "coding.thread", { threadId: "k1", title: "Fix bug", harness: "pi", state: "working", running: true, updatedAt: 8 });

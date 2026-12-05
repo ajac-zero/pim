@@ -10,7 +10,8 @@ import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
 import { toolDefinition } from "@pim/app/tool-permissions";
-import { discoverTokenEndpoint, type Transport } from "../src/connector-tools.ts";
+import { connectorGrants } from "../src/agent-team-tools.ts";
+import { allowsTool, discoverTokenEndpoint, type Transport } from "../src/connector-tools.ts";
 import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
@@ -670,6 +671,85 @@ real("connector tools", () => {
 		expect(await operations()).toHaveLength(before);
 		await setFor(agent, "create_ticket", "ask");
 	}, 240_000);
+
+	it("holds a temporary agent to the tools it was given, never past what its maker may use", async () => {
+		const maker = (await web.call("POST", "/api/agents", { name: "Maker", apps: [connector] })).json.id as string;
+		await setFor(maker, "search", "on");
+		await setFor(maker, "create_ticket", "ask");
+		// delete_all is left off for the maker.
+		const parent = chatId;
+		/** A chat of a temporary agent made by Maker, given `appTools`, as `delegate` stores it. */
+		const temporary = async (appTools?: Record<string, string[]>) => {
+			const id = (await web.call("POST", "/api/sessions", { title: "Scout" })).json.id as string;
+			await d.stack.admin.query("UPDATE pim_app.conversations SET agent_id = NULL, kind = 'task', ephemeral_agent = $2 WHERE public_chat_id = $1", [id, JSON.stringify({ name: "Scout", instructions: "", apps: [connector], parent: maker, ...(appTools ? { appTools } : {}) })]);
+			return id;
+		};
+		const names = async () => ((JSON.parse((await results("connector_tools")).at(-1)!) as { tools: { tool: string; asksFirst: boolean }[] }).tools);
+		const before = mcp.calls.length;
+		try {
+			// Listing search and delete_all: search is offered; delete_all stays off because it is off for Maker, and create_ticket is not listed.
+			chatId = await temporary({ [connector]: ["search", "delete_all"] });
+			await send("what can you use?", false, toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("connector_call", { connector, tool: "create_ticket", arguments: { title: "x" } })), toolUse(fauxToolCall("connector_call", { connector, tool: "delete_all" })), toolUse(fauxToolCall("connector_call", { connector, tool: "search", arguments: { q: "ok" } })));
+			expect((await names()).map((t) => t.tool)).toEqual(["search"]);
+			const called = await results("connector_call");
+			expect(called[0]).toMatch(/not one of the tools you were given/);
+			expect(called[1]).toMatch(/switched off for you/);
+			expect(called[2]).toContain('search ok {"q":"ok"}');
+			expect(callNames().slice(before)).toEqual(["search"]);
+			// A tool that asks Maker first asks for the temporary agent too.
+			chatId = await temporary({ [connector]: ["create_ticket"] });
+			await send("open one", true, toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("connector_call", { connector, tool: "create_ticket", arguments: { title: "Scoped" } })));
+			const approval = await waiting();
+			expect(approval).toMatchObject({ tool: "connector:call", args: { connector, tool: "create_ticket", agentId: maker } });
+			expect((await names()).map((t) => [t.tool, t.asksFirst])).toEqual([["create_ticket", true]]);
+			expect((await web.call("POST", `/api/approvals/${approval.id}/deny`, {})).status).toBe(200);
+			await finish();
+			expect(callNames().slice(before)).toEqual(["search"]);
+			// An empty list gives it none of the connector's tools.
+			chatId = await temporary({ [connector]: [] });
+			await send("anything?", false, toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("connector_call", { connector, tool: "search", arguments: { q: "no" } })));
+			expect((await results("connector_tools")).at(-1)).toMatch(/no connector tools/i);
+			expect((await results("connector_call")).at(-1)).toMatch(/not one of the tools you were given/);
+			// With no list, or a list for another connector, it has every tool Maker may use.
+			for (const appTools of [undefined, { elsewhere: ["search"] }]) {
+				chatId = await temporary(appTools);
+				await send("everything?", false, toolUse(fauxToolCall("connector_tools", {})));
+				expect((await names()).map((t) => t.tool)).toEqual(["create_ticket", "search"]);
+			}
+			expect(callNames().slice(before)).toEqual(["search"]);
+		} finally {
+			chatId = parent;
+		}
+	}, 240_000);
+});
+
+describe("the tools a temporary agent is given", () => {
+	const tickets = { id: "c1", name: "Tickets", appRef: "acme/tickets" };
+	it("allows every tool of a connector with no list, and only the listed ones of one with a list, found by its id, directory entry or name", () => {
+		expect(allowsTool({}, tickets, "search")).toBe(true);
+		expect(allowsTool({ other: ["x"] }, tickets, "search")).toBe(true);
+		for (const key of ["c1", "acme/tickets", "Tickets"]) {
+			expect(allowsTool({ [key]: ["search"] }, tickets, "search")).toBe(true);
+			expect(allowsTool({ [key]: ["search"] }, tickets, "create_ticket")).toBe(false);
+			expect(allowsTool({ [key]: [] }, tickets, "search")).toBe(false);
+		}
+		// A connector with no directory entry is matched by its id and name alone, and a key that happens to be an Object property is not a list.
+		expect(allowsTool({ c1: ["search"] }, { id: "c1", name: "Tickets", appRef: null }, "search")).toBe(true);
+		expect(allowsTool({}, { id: "toString", name: "constructor", appRef: null }, "search")).toBe(true);
+		// Two lists that name one connector both hold.
+		expect(allowsTool({ c1: ["a", "b"], Tickets: ["b", "c"] }, tickets, "a")).toBe(false);
+		expect(allowsTool({ c1: ["a", "b"], Tickets: ["b", "c"] }, tickets, "b")).toBe(true);
+	});
+
+	it("keeps ids as the connectors, and the tools of the ones given with tools, once each", () => {
+		expect(connectorGrants(["gmail", { id: "tickets" }, { id: "wiki", tools: ["read", "read", " search "] }, { id: "none", tools: [] }])).toEqual({ apps: ["gmail", "tickets", "wiki", "none"], appTools: { wiki: ["read", "search"], none: [] } });
+		expect(connectorGrants(["gmail", "gmail", { id: "gmail" }])).toEqual({ apps: ["gmail"], appTools: {} });
+		expect(connectorGrants([])).toEqual({ apps: [], appTools: {} });
+	});
+
+	it("refuses an empty id or tool name, and a connector narrowed in one entry and listed in another", () => {
+		for (const bad of [[""], [" "], [{ id: "" }], [{ id: "a", tools: [""] }], [{ id: "a", tools: ["x", "  "] }], [{ id: "a", tools: ["x"] }, "a"], [{ id: "a", tools: ["x"] }, { id: "a", tools: ["y"] }]]) expect(connectorGrants(bad as never)).toHaveProperty("error");
+	});
 });
 
 describe("finding a server's token endpoint", () => {

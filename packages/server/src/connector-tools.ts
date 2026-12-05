@@ -32,12 +32,20 @@ export type PermissionRow = { audience: string; app: string; tool: string; permi
 export const agentAudience = (agentId: string) => `agent:${agentId}`;
 
 /** The connectors an agent works with: the list on the agent that answers a chat (the default agent when the chat has none of its own, the agent a task was handed to in a task's chat, and for a temporary agent's the connectors it was given, under the permissions of the agent that started it). */
-export async function chatApps(runtime: RuntimeDb, ownerId: string, chat: string | null): Promise<{ agent: string | null; apps: string[] }> {
-	return (await runtime.read<{ r: { agent: string | null; apps: string[] } }>(ownerId, "SELECT pim_app.runner_chat_apps($1, $2) AS r", [ownerId, chat])).rows[0]!.r;
+export async function chatApps(runtime: RuntimeDb, ownerId: string, chat: string | null): Promise<{ agent: string | null; apps: string[]; appTools: Record<string, string[]> }> {
+	const r = (await runtime.read<{ r: { agent: string | null; apps: string[]; appTools?: Record<string, string[]> } }>(ownerId, "SELECT pim_app.runner_chat_apps($1, $2) AS r", [ownerId, chat])).rows[0]!.r;
+	return { ...r, appTools: r.appTools ?? {} };
 }
 
 /** Whether an agent lists a connector: by its id, by the directory entry it connects (`spotify/spotify`), or by its name, as the Connectors screen shows which agents have it. */
 export const listsConnector = (apps: readonly string[], c: Pick<ConnectorRow, "id" | "name" | "appRef">): boolean => apps.includes(c.id) || (c.appRef != null && apps.includes(c.appRef)) || apps.includes(c.name);
+
+/**
+ * Whether a temporary agent given only some of a connector's tools (`appTools`: connector, as `listsConnector` names it, to the tools it may use) may use this one. A connector with no entry
+ * allows every tool. This only narrows: what the agent may do with a tool is still its parent's permission (`resolvePermission`), which a tool listed here does not widen.
+ */
+export const allowsTool = (appTools: Readonly<Record<string, readonly string[]>>, c: Pick<ConnectorRow, "id" | "name" | "appRef">, tool: string): boolean =>
+	[c.id, c.appRef, c.name].every((key) => key == null || !Object.hasOwn(appTools, key) || appTools[key]!.includes(tool));
 
 /**
  * A tool's permission for one agent: what the person chose for that agent, or else Off, as every tool of a connector is until they set it. There is nothing account-wide to
@@ -358,7 +366,7 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 
 	type Offered = { connector: ConnectorRow; tool: McpTool; permission: Permission };
 	/** Every tool of the connectors the agent lists that the person has not left off for it. A server that cannot be reached offers nothing this time. */
-	async function offered(agentId: string | undefined, apps: readonly string[]): Promise<{ offered: Offered[]; unreachable: string[] }> {
+	async function offered(agentId: string | undefined, apps: readonly string[], appTools: Readonly<Record<string, readonly string[]>> = {}): Promise<{ offered: Offered[]; unreachable: string[] }> {
 		const [cs, perms] = await Promise.all([connectors().then((all) => all.filter((c) => listsConnector(apps, c))), permissions()]);
 		const unreachable: string[] = [];
 		const out: Offered[] = [];
@@ -366,7 +374,7 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 			try {
 				for (const tool of await toolsOf(c)) {
 					const { permission } = resolvePermission(c.id, tool, perms, agentId);
-					if (permission !== "off") out.push({ connector: c, tool, permission });
+					if (permission !== "off" && allowsTool(appTools, c, tool.name)) out.push({ connector: c, tool, permission });
 				}
 			} catch {
 				unreachable.push(c.name);
@@ -377,8 +385,8 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 	}
 	/** The agent that answers the chat (the default agent when it has none of its own) and the connectors it lists: its permissions are the ones that count. */
 	const scopeOf = async (conversationId: number | string) => {
-		const { agent, apps } = await chatApps(runtime, ownerId, await deps.chatOf(conversationId));
-		return { agentId: agent ?? undefined, apps };
+		const { agent, apps, appTools } = await chatApps(runtime, ownerId, await deps.chatOf(conversationId));
+		return { agentId: agent ?? undefined, apps, appTools };
 	};
 
 	const PAGE = 25;
@@ -388,8 +396,8 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 		parameters: Type.Object({ connector: Type.Optional(Type.String()), query: Type.Optional(Type.String()), offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })) }),
 		replay: "safe",
 		async execute(args: { connector?: string; query?: string; offset?: number; limit?: number }, api: any) {
-			const { agentId, apps } = await scopeOf(api.conversationId);
-			const { offered: all, unreachable } = await offered(agentId, apps);
+			const { agentId, apps, appTools } = await scopeOf(api.conversationId);
+			const { offered: all, unreachable } = await offered(agentId, apps, appTools);
 			if (all.length === 0) return text(unreachable.length ? `No tools are available: ${unreachable.join(", ")} could not be reached.` : "You have no connector tools. The person can connect a service and switch its tools on for you on your page in Agents, or you can find one with find_connector.");
 			const wanted = (args.query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
 			const tools = all.filter((o) => (!args.connector || o.connector.id === args.connector || o.connector.name.toLowerCase() === args.connector.toLowerCase()) && wanted.every((w) => `${o.connector.name} ${o.tool.name} ${o.tool.description ?? ""}`.toLowerCase().includes(w)));
@@ -410,12 +418,13 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 		replay: "safe",
 		async execute(args: { connector: string; tool: string; arguments?: Record<string, unknown> }, api: any) {
 			try {
-				const [cs, perms, { agentId, apps }] = await Promise.all([connectors(), permissions(), scopeOf(api.conversationId)]);
+				const [cs, perms, { agentId, apps, appTools }] = await Promise.all([connectors(), permissions(), scopeOf(api.conversationId)]);
 				const c = cs.find((x) => x.id === args.connector);
 				if (!c) return text(`There is no connected service ${args.connector}.`, true);
 				if (!listsConnector(apps, c)) return text(`You don't work with ${c.name}: it is not one of your connectors.`, true);
 				const tool = (await toolsOf(c)).find((t) => t.name === args.tool);
 				if (!tool) return text(`${c.name} has no tool ${args.tool}.`, true);
+				if (!allowsTool(appTools, c, tool.name)) return text(`The tool ${args.tool} of ${c.name} is not one of the tools you were given for it, so it was not called.`, true);
 				const { permission, changed } = resolvePermission(c.id, tool, perms, agentId);
 				if (permission === "off") return text(`The tool ${args.tool} of ${c.name} is switched off for you, so it was not called.`, true);
 				const readOnly = tool.annotations?.readOnlyHint === true;
@@ -529,8 +538,8 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 	const section = {
 		key: "connectors",
 		async render(input: { conversationId: number | string }) {
-			const { agentId, apps } = await scopeOf(input.conversationId).catch(() => ({ agentId: undefined, apps: [] as string[] }));
-			const { offered: tools } = await offered(agentId, apps).catch(() => ({ offered: [] as Offered[] }));
+			const { agentId, apps, appTools } = await scopeOf(input.conversationId).catch(() => ({ agentId: undefined, apps: [] as string[], appTools: {} as Record<string, string[]> }));
+			const { offered: tools } = await offered(agentId, apps, appTools).catch(() => ({ offered: [] as Offered[] }));
 			// Skills a connector publishes are listed under it, untrusted like its instructions, and loaded with read_skill.
 			const skills = (await Promise.all((await connectors().catch(() => [] as ConnectorRow[])).filter((c) => listsConnector(apps, c)).map(async (c) => skillLines(c.name, await skillsOf(c).catch(() => []))))).flat();
 			const skillsPart = skills.join("\n");

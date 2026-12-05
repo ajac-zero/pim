@@ -5,6 +5,7 @@ export * from "./common";
 export { codingRest, type RestDeps } from "./rest";
 export { gitBroker, type GitBrokerDeps, type GitUpstream } from "./git-broker";
 export { modelGateway, type GatewayDeps } from "./gateway";
+export { mcpBroker, McpUnavailable, permittedTools, type McpBrokerDeps, type McpCallResult, type McpConnectors, type McpLiveTool, type McpPermission } from "./mcp-broker";
 export { codingVault, codingGitea, type LoginFlows } from "./vault";
 
 /** The first handler that answers. */

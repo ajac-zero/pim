@@ -1,5 +1,7 @@
+import { HARNESS_HOME } from "../vault/inject";
+import { mcpDir, turnServers } from "./mcp";
 import { StreamJsonParser } from "./stream-json";
-import type { CliHarness, HarnessTurn } from "./types";
+import type { CliHarness, HarnessTurn, McpServer } from "./types";
 
 /**
  * Claude Code (`claude-code`): Anthropic's `claude` CLI, unmodified, run
@@ -19,7 +21,12 @@ import type { CliHarness, HarnessTurn } from "./types";
  * - `--settings '{"disableAllHooks":true}'`: no hooks at all, the person's
  *   own included, since nobody watches them run;
  * - `--strict-mcp-config` with no `--mcp-config`, and `--disallowedTools
- *   mcp__*`: no MCP server and no MCP tool.
+ *   mcp__*`: no MCP server and no MCP tool. A turn whose thread was granted
+ *   connectors (`HarnessTurn.mcp`) gets exactly those servers, the broker's
+ *   (./mcp.ts), in a generated config under the home, outside the checkout
+ *   (`--mcp-config`, still `--strict-mcp-config`, so `.mcp.json` and the
+ *   person's own servers stay out), and `--allowedTools` names only
+ *   `mcp__<server>__*` for them instead of `--disallowedTools mcp__*`.
  *
  * Permissions: the workspace is a gVisor sandbox of the thread's own, with
  * an egress allowlist and no credentials but the CLI's login, and the work
@@ -32,8 +39,8 @@ import type { CliHarness, HarnessTurn } from "./types";
  * checks that no mode skips.
  */
 
-/** The CLI's flags that are the same every turn: stream-json output and the trust settings above. */
-export const CLAUDE_CODE_FLAGS: readonly string[] = [
+/** The CLI's flags that are the same every turn for a thread with the MCP servers `mcp`: stream-json output and the trust settings above. */
+export const claudeCodeFlags = (mcp: readonly McpServer[] = []): readonly string[] => [
 	"--output-format",
 	"stream-json",
 	"--verbose",
@@ -42,8 +49,9 @@ export const CLAUDE_CODE_FLAGS: readonly string[] = [
 	"acceptEdits",
 	"--allowedTools",
 	"Bash",
-	"--disallowedTools",
-	"mcp__*",
+	// Only the injected servers' tools, with no one asked: the tools they offer are the broker's to limit.
+	...mcp.map((server) => `mcp__${server.name}__*`),
+	...(mcp.length === 0 ? ["--disallowedTools", "mcp__*"] : []),
 	"--permission-prompts",
 	"none",
 	"--setting-sources",
@@ -53,6 +61,12 @@ export const CLAUDE_CODE_FLAGS: readonly string[] = [
 	"--strict-mcp-config",
 ];
 
+/** The flags of a thread with no connectors. */
+export const CLAUDE_CODE_FLAGS: readonly string[] = claudeCodeFlags();
+
+/** Where the turn's generated MCP config is: under the home, never in the checkout. */
+export const claudeMcpConfig = (sessionId: string, home = HARNESS_HOME) => `${mcpDir(sessionId, home)}/claude.json`;
+
 export const claudeCode: CliHarness = {
 	id: "claude-code",
 	name: "Claude Code",
@@ -60,7 +74,8 @@ export const claudeCode: CliHarness = {
 		return [
 			"claude",
 			"-p",
-			...CLAUDE_CODE_FLAGS,
+			...claudeCodeFlags(turnServers(turn)),
+			...(turnServers(turn).length > 0 ? ["--mcp-config", claudeMcpConfig(turn.sessionId, turn.home)] : []),
 			...(turn.resume ? ["--resume", turn.sessionId] : ["--session-id", turn.sessionId]),
 			...(turn.maxBudgetUsd === null ? [] : ["--max-budget-usd", (Math.floor(Math.max(0, turn.maxBudgetUsd) * 100) / 100).toFixed(2)]),
 			...(turn.model ? ["--model", turn.model] : []),
@@ -72,6 +87,10 @@ export const claudeCode: CliHarness = {
 		];
 	},
 	parser: () => new ClaudeStreamParser(),
+	mcp: {
+		// The token is in the file, which only the turn's user reads and which is removed when the turn ends.
+		files: (turn) => [{ path: claudeMcpConfig(turn.sessionId, turn.home), content: JSON.stringify({ mcpServers: Object.fromEntries(turnServers(turn).map((server) => [server.name, { type: "http", url: server.url, headers: { Authorization: `Bearer ${server.bearerToken}` } }])) }) }],
+	},
 	reportsCost: true,
 	shellTool: "Bash",
 	// Only what the CLI needs to talk to the model and sign in: no telemetry, error reports, surveys or self-updates.

@@ -33,7 +33,7 @@ Everything below was checked against Vibe 3.1.0 (`mistral-vibe` on PyPI, Apache-
 | Variable | Why |
 | --- | --- |
 | `VIBE_SESSION_LOGGING__SAVE_DIR=/workspace/.vibe-sessions` | Sessions are kept apart from the new home each run gets, on the workspace's volume, so `--resume` finds them. |
-| `VIBE_ENABLE_MCP=false`, `VIBE_ENABLE_CONNECTORS=false` | No MCP servers and none of Mistral's connectors (Vibe asked `/v1/connectors/bootstrap` without it). |
+| `VIBE_ENABLE_MCP=false`, `VIBE_ENABLE_CONNECTORS=false` | No MCP servers and none of Mistral's connectors (Vibe asked `/v1/connectors/bootstrap` without it). A thread whose agent attached connectors runs with `VIBE_ENABLE_MCP=true` for that turn: the broker's servers are the `[[mcp_servers]]` of that run's new `config.toml` (`api_key_env` names the variable that holds the thread's token), and the checkout is still untrusted, so `.vibe/` adds none. |
 | `VIBE_ENABLE_SUBAGENTS=false` | No subagents: the export doesn't count their cost in the run's (below). |
 | `VIBE_DISABLED_SKILLS=["*"]` | No skills of the person's own, such as `~/.agents/skills` (`/workspace/.agents`), which the agent could have written in an earlier turn. Vibe's built-in skills stay. |
 | `VIBE_ENABLE_TELEMETRY=false`, `VIBE_EXPERIMENTS__ENABLE=false`, `VIBE_ENABLE_UPDATE_CHECKS=false`, `VIBE_ENABLE_AUTO_UPDATE=false`, `VIBE_SHOW_GREETING=false`, `VIBE_ENABLE_NOTIFICATIONS=false` | No telemetry, experiments, update checks or greeting, so the workspace needs no host for them. |

@@ -31,6 +31,16 @@ export type HarnessTurn = {
 	readonly sessionBefore: { readonly costUsd: number; readonly usage: HarnessUsage | null };
 	/** The home the CLI runs with, which is the workspace's root (`workspaceRoot`); the checkout is `${home}/repo`. `/workspace` when absent. */
 	readonly home?: string;
+	/** The MCP servers Pim gives this turn, and no others: a thread's granted connectors, reached through Pim's broker (./mcp.ts). None when absent or empty, and then the CLI has no MCP server at all. */
+	readonly mcp?: readonly McpServer[];
+};
+
+/** One MCP server Pim injects into a turn: the broker's address for one connector and the thread's token for it. The token is a secret of the turn: it goes to the CLI by file or environment, never into the repository, and is taken out of what the CLI prints. */
+export type McpServer = {
+	/** A short name the CLI knows the server by (`[a-z0-9_-]`): the prefix of its tools. */
+	readonly name: string;
+	readonly url: string;
+	readonly bearerToken: string;
 };
 
 /** How a CLI's usage is counted: tokens of one model response. */
@@ -149,6 +159,15 @@ export interface CliHarness {
 	homeEnv?(home: string): Record<string, string>;
 	/** The hosts a workspace running it must reach, besides the git broker and package registries. */
 	readonly egress: readonly string[];
+	/**
+	 * How the CLI is given a turn's `mcp` servers, for a CLI that can have them; a turn with servers fails for one that can't. `buildCommand` adds the flags; `files` are
+	 * written in the workspace before the CLI starts, outside the checkout, and removed after it ends; `env` is added to the CLI's environment. Neither may put a secret anywhere
+	 * the vault keeps (a CLI's login directory) or the repository holds.
+	 */
+	readonly mcp?: {
+		files?(turn: HarnessTurn): readonly { readonly path: string; readonly content: string }[];
+		env?(turn: HarnessTurn): Record<string, string>;
+	};
 	/**
 	 * The command that sends `signal` to the turn's CLI process, found by its
 	 * session id on its command line: SIGINT ends the turn the way a person

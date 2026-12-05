@@ -6,12 +6,14 @@ import { AssistantEntry, createRegistry, defineExtension, Harness, section, Tool
 import { workspaceGitAuthDir } from "@pim/coding/git-broker/workspace-credential";
 import { describeModelFailure } from "@pim/coding/model-error";
 import { WORKSPACE_ROOT, workspaceRoot } from "@pim/coding/workspace/types";
-import { createCodingTools, type JournalEntry, type ToolJournal } from "@pim/coding/tools/index";
+import { createCodingTools, createMcpTools, type JournalEntry, type ToolJournal } from "@pim/coding/tools/index";
 import { type Db } from "./db";
 import { type ComputeProvider } from "./compute";
+import { mcpBrief, type McpDispatch } from "./mcp";
 import { PgPiStorage } from "./pi-storage";
 import type { TurnPort, TurnRequest, TurnResult } from "./ports";
 import { type ForgeStore, type ThreadRow } from "./store";
+import { type Credentials } from "./tokens";
 import { environmentBrief } from "@pim/coding/repo-environment";
 import { NO_ENVIRONMENT, type CodingEnvironment } from "@pim/coding/environment-cache";
 import { thinkingLevelOf } from "./profile";
@@ -50,6 +52,8 @@ export type PiPortDeps = {
 	preferred?: (thread: ThreadRow) => Promise<{ provider: string; modelId: string }[]>;
 	/** How often a running turn is looked at for its spend and for steers, in ms. */
 	lookMs?: number;
+	/** How the thread's connectors are reached: the broker's own endpoint (`httpMcpDispatch`), with a token signed afresh for each turn; the thread's tools run in Forge, so nothing here needs the sandbox's egress. Without it a thread's connectors are not offered. */
+	mcp?: { credentials: Credentials; dispatch: McpDispatch };
 };
 
 const costOf = (usage: { models: Record<string, any> }) => Object.values(usage.models).reduce((sum: number, u: any) => sum + Number(u?.cost?.total ?? 0), 0);
@@ -110,15 +114,28 @@ export class PiTurnPort implements TurnPort {
 		const prompt = piCodingPrompt(workspaceRoot(await this.d.compute.workspace(handle)));
 		const storage = await PgPiStorage.open(store, turn.threadId, turn.epoch);
 		const registry = createRegistry();
+		// The connectors the agent that started the thread attached: tools that ask the MCP broker with the thread's own token, so they have exactly the reach a vendor CLI's MCP client has.
+		const grants = thread.mcpGrants;
+		const mcp = this.d.mcp;
+		const brief = grants ? (mcp ? mcpBrief(grants, "pi-tools") : "This thread has MCP connectors, but this deployment has no public address for Pim's MCP broker (PIM_PUBLIC_URL), so they are not available.") : null;
 		registry.install(
 			defineExtension({
 				name: "coding",
-				sections: [section("coding_agent", () => [prompt, environmentBrief(environmentOf(thread))].filter(Boolean).join("\n\n"), { tag: false })],
-				tools: createCodingTools({
-					workspace: () => this.d.compute.workspace!(handle),
-					journal: new PgToolJournal(store.db, turn.threadId),
-					onTestRun: (r) => void turn.recordTest({ command: r.command, exitCode: r.exitCode, output: r.output }).catch(() => {}),
-				}),
+				sections: [section("coding_agent", () => [prompt, environmentBrief(environmentOf(thread)), brief].filter(Boolean).join("\n\n"), { tag: false })],
+				tools: [
+					...createCodingTools({
+						workspace: () => this.d.compute.workspace!(handle),
+						journal: new PgToolJournal(store.db, turn.threadId),
+						onTestRun: (r) => void turn.recordTest({ command: r.command, exitCode: r.exitCode, output: r.output }).catch(() => {}),
+					}),
+					...(grants && mcp
+						? createMcpTools({
+								journal: new PgToolJournal(store.db, turn.threadId),
+								servers: grants.connectors,
+								request: (slug, method, params) => mcp.dispatch(grants.connectors.find((c) => c.slug === slug)!.connectorId, mcp.credentials.mcpToken(thread), method, params),
+							})
+						: []),
+				],
 			}),
 		);
 		const models = await this.d.models(thread);

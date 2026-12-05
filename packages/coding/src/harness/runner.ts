@@ -262,11 +262,15 @@ export class HarnessRunner {
 		// The CLI's home, and its checkout under it, are the workspace's root.
 		const home = workspaceRoot(workspace);
 		const turn: HarnessTurn = { ...given, home };
+		const mcp = turn.mcp ?? [];
+		if (mcp.length > 0 && !harness.mcp) return { status: "unanswered", reason: "harness_error", detail: `${harness.name} can't be given MCP servers`, sessionId: null, sessionCostUsd: null, usage: NO_USAGE, sessionUsage: null, model: null, lines: record.lines };
 		const parser = harness.parser(turn);
 		this.#refused = false;
 		this.#progressed = false;
-		// A key the CLI was given never goes further than its process: what it prints is read without it.
-		const secrets = auth.mode === "env" ? (auth.secrets ?? []).filter((secret) => secret.length > 0) : [];
+		// A key the CLI was given never goes further than its process: what it prints is read without it. The turn's MCP tokens are no different.
+		const secrets = [...(auth.mode === "env" ? (auth.secrets ?? []) : []), ...mcp.map((server) => server.bearerToken)].filter((secret) => secret.length > 0);
+		// Written before the CLI starts and removed when it ends, outside the checkout (the harness's `mcp.files`).
+		const mcpFiles = mcp.length > 0 ? (harness.mcp?.files?.(turn) ?? []) : [];
 		const scrub = (text: string) => secrets.reduce((clean, secret) => clean.replaceAll(secret, REDACTED), text);
 		const lines = new LineBuffer();
 		const usage = new Map<string, HarnessUsage>();
@@ -354,7 +358,7 @@ export class HarnessRunner {
 
 		const startedAt = Date.now();
 		if (!this.#aborted) {
-			const env = { HOME: home, ...harnessEnv(harness.id, home), ...harness.env, ...harness.homeEnv?.(home), ...(auth.mode === "env" ? auth.env : {}) };
+			const env = { HOME: home, ...harnessEnv(harness.id, home), ...harness.env, ...harness.homeEnv?.(home), ...(mcp.length > 0 ? harness.mcp?.env?.(turn) : {}), ...(auth.mode === "env" ? auth.env : {}) };
 			const grace = this.#deps.graceMs ?? INTERRUPT_GRACE_MS;
 			// The turn's own time limit, only when the thread has one.
 			const timer =
@@ -395,6 +399,7 @@ export class HarnessRunner {
 			};
 			const sync = harness.concurrentLogin ? setInterval(step, this.#deps.syncMs ?? LOGIN_SYNC_MS) : undefined;
 			try {
+				for (const file of mcpFiles) await workspace.writeFile(file.path, new TextEncoder().encode(file.content), 0o600);
 				// The workspace's own timeout is the last resort, past the grace the CLI gets after SIGINT.
 				const execMs = timeoutMs === null ? UNLIMITED_EXEC_MS : timeoutMs + 2 * grace;
 				for await (const event of workspace.exec(harness.buildCommand(turn), { cwd: `${home}/repo`, env, timeoutMs: execMs, signal: this.#controller.signal })) {
@@ -421,6 +426,7 @@ export class HarnessRunner {
 				clearInterval(sync);
 				// The login is written back after the last step, never alongside it.
 				await stepping;
+				for (const file of mcpFiles) await files.remove(file.path).catch(() => {});
 			}
 		}
 
@@ -514,6 +520,8 @@ export class HarnessRunner {
  */
 export async function recoverRun(deps: Pick<RunnerDeps, "harness" | "workspace" | "credentials" | "lock" | "journal">, record: RunRecord): Promise<RunResult> {
 	await signal(deps, record.sessionId, "KILL");
+	// A killed turn leaves its MCP token behind: the files of every turn are under one directory (./mcp.ts), which no turn of a restarted thread needs.
+	await deps.workspace.remove(`${workspaceRoot(deps.workspace)}/.pim-mcp`).catch(() => {});
 	await cleanUp(deps, record);
 	return {
 		status: "unanswered",

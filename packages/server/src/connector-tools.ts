@@ -14,10 +14,11 @@ import type { App } from "@pim/app/app";
 import type { Tool as DiscoveredTool, ToolFetcher } from "@pim/app/connectors";
 import { choiceChanged, toolDefinition } from "@pim/app/tool-permissions";
 import { PartitionId, type Principal } from "@pim/contracts/identity";
+import { type McpGrant, type McpGrants, mcpSlug } from "@pim/forge/mcp";
 import type { EnvelopeCrypto } from "@pim/contracts/platform";
 import type { ExternalOperations } from "@pim/runtime/external";
 import { AuthRefused } from "./native/http.ts";
-import { CredentialRenewals, type OAuthBundle, parseCredential, runtimeStore, SignInLost } from "./connector-credential.ts";
+import { type CredentialStore, CredentialRenewals, type OAuthBundle, parseCredential, runtimeStore, SignInLost } from "./connector-credential.ts";
 import { type Decision, type Elicitation, ELICITATION_META, inputRequired, inputResponses, parseElicitation, refusalGuidance } from "./connector-elicitation.ts";
 import { recordResult, WAITING } from "./tool-approval.ts";
 import { clip, type ConnectorSkill, DEFAULT_TTL_MS, fileUri, frontmatterName, listSkills, readSkillResource, skillLines, skillRoot, VerificationError } from "./connector-skills.ts";
@@ -77,6 +78,36 @@ export async function discoverTokenEndpoint(serverUrl: string, transport: Transp
 	}
 	return null;
 }
+
+/** How a connector's credential is opened and renewed: one renewal at a time (`connector-credential.ts`), where `store` keeps it. */
+export function connectorRenewals(o: { crypto: EnvelopeCrypto | undefined; store: CredentialStore; transport: Transport; now: () => number }): CredentialRenewals {
+	return new CredentialRenewals({
+		crypto: o.crypto,
+		store: o.store,
+		fetch: o.transport.fetch,
+		now: o.now,
+		// A credential brought from another Pim holds no token endpoint: find it from the server's address (checked like any address the server names).
+		endpoint: async (url, bundle) => {
+			if (!bundle.refresh_token) return null;
+			const found = await discoverTokenEndpoint(url, o.transport).catch(() => null);
+			return found && !o.transport.allowPrivate ? await o.transport.check(found).then(() => found, () => null) : found;
+		},
+	});
+}
+
+/** Runs with the credential `c` holds, opened and renewed if it has expired; a service that refuses it gets the renewed one once. A sign-in the service revoked ends the call, and the person must connect again. */
+export async function withRenewedCredential<T>(renewals: CredentialRenewals, ownerId: string, c: ConnectorRow, run: (credential: { bearer: string | null; bundle: OAuthBundle | null }) => Promise<T>): Promise<T> {
+	const first = await renewals.open(ownerId, c);
+	try {
+		return await run(first);
+	} catch (error) {
+		if (!(error instanceof AuthRefused)) throw error;
+		return run(await renewals.open(ownerId, { ...c, credential: first.sealed }, true));
+	}
+}
+
+/** The connectors an agent can reach: native ones Pim implements, and those connected (or that need no sign-in). */
+export const usable = (c: ConnectorRow): boolean => (c.kind !== "native" || nativeApp(c.appRef ?? "") !== undefined) && (c.status === "connected" || (c.credential === null && c.kind !== "native" && c.status !== "auth_required"));
 
 // ---- the MCP client (streamable HTTP) ----
 
@@ -239,35 +270,19 @@ const LISTED_FOR_MS = 30_000;
 /** How many times in a row a server may ask for approval of one call: a chain of more is a server that does not stop asking. */
 const MAX_ELICITATIONS = 4;
 
-export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistration[]; sections: PromptSection[]; /** What an agent reads of a connector's skills; `apps` are the connectors it works with. */ skills: { read(apps: readonly string[], connector: string, skill: string): Promise<Result>; readFile(apps: readonly string[], connector: string, skill: string, path: string): Promise<Result> } } {
+export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistration[]; sections: PromptSection[]; /** What an agent reads of a connector's skills; `apps` are the connectors it works with. */ skills: { read(apps: readonly string[], connector: string, skill: string): Promise<Result>; readFile(apps: readonly string[], connector: string, skill: string, path: string): Promise<Result> };
+	/** The connectors a coding thread started in a chat may be given: `requested` checked against what the chat's agent works with and has On (`coding_start`). Throws what is wrong in words for the agent. */
+	codingGrants(conversationId: number | string, requested: readonly { id: string; tools?: readonly string[] }[]): Promise<McpGrants>;
+} {
 	const { ownerId, runtime, crypto } = deps;
 	const listed = new Map<string, { at: number; tools: Promise<McpTool[]> }>();
 
-	const renewals = new CredentialRenewals({
-		crypto,
-		store: runtimeStore(runtime),
-		fetch: deps.transport.fetch,
-		now: deps.now,
-		// A credential brought from another Pim holds no token endpoint: find it from the server's address (checked like any address the server names).
-		endpoint: async (url, bundle) => {
-			if (!bundle.refresh_token) return null;
-			const found = await discoverTokenEndpoint(url, deps.transport).catch(() => null);
-			return found && !deps.transport.allowPrivate ? await deps.transport.check(found).then(() => found, () => null) : found;
-		},
-	});
+	const renewals = connectorRenewals({ crypto, store: runtimeStore(runtime), transport: deps.transport, now: deps.now });
 	/** Runs with the credential, opened and renewed if it has expired; a service that refuses it gets the renewed one once. A sign-in the service revoked ends the call, and the person must connect again. */
-	async function withCredential<T>(c: ConnectorRow, run: (credential: { bearer: string | null; bundle: OAuthBundle | null }) => Promise<T>): Promise<T> {
-		const first = await renewals.open(ownerId, c);
-		try {
-			return await run(first);
-		} catch (error) {
-			if (!(error instanceof AuthRefused)) throw error;
-			return run(await renewals.open(ownerId, { ...c, credential: first.sealed }, true));
-		}
-	}
+	const withCredential = <T>(c: ConnectorRow, run: (credential: { bearer: string | null; bundle: OAuthBundle | null }) => Promise<T>): Promise<T> => withRenewedCredential(renewals, ownerId, c, run);
 	const withBearer = <T>(c: ConnectorRow, run: (bearer: string | null) => Promise<T>): Promise<T> => withCredential(c, (credential) => run(credential.bearer));
 
-	const connectors = async (): Promise<ConnectorRow[]> => (await runtime.read<{ c: ConnectorRow[] }>(ownerId, "SELECT pim_app.runner_connectors($1) AS c", [ownerId])).rows[0]!.c.filter((c) => (c.kind !== "native" || nativeApp(c.appRef ?? "")) && (c.status === "connected" || (c.credential === null && c.kind !== "native" && c.status !== "auth_required")));
+	const connectors = async (): Promise<ConnectorRow[]> => (await runtime.read<{ c: ConnectorRow[] }>(ownerId, "SELECT pim_app.runner_connectors($1) AS c", [ownerId])).rows[0]!.c.filter(usable);
 	const permissions = async (): Promise<PermissionRow[]> => (await runtime.read<{ p: PermissionRow[] }>(ownerId, "SELECT pim_app.runner_tool_permissions($1) AS p", [ownerId])).rows[0]!.p;
 	const toolsOf = (c: ConnectorRow): Promise<McpTool[]> => {
 		// A native connector's tools are Pim's own: nothing to ask a server.
@@ -380,6 +395,33 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 		const { agent, apps } = await chatApps(runtime, ownerId, await deps.chatOf(conversationId));
 		return { agentId: agent ?? undefined, apps };
 	};
+
+	/** Checks what a `coding_start` asks to attach: each connector exists, is connected and is one the answering agent works with, and every tool that is attached (the ones asked for, else all that are On) is On for that agent. v1 attaches On tools only: a coding thread has no one to ask. */
+	async function codingGrants(conversationId: number | string, requested: readonly { id: string; tools?: readonly string[] }[]): Promise<McpGrants> {
+		const { agentId, apps } = await scopeOf(conversationId);
+		if (!agentId) throw new Error("You have no agent whose tool permissions could hold these connectors for a coding thread.");
+		const [cs, perms] = await Promise.all([connectors(), permissions()]);
+		const taken = new Set<string>();
+		const granted: McpGrant[] = [];
+		for (const r of requested) {
+			const c = cs.find((x) => x.id === r.id);
+			if (!c) throw new Error(`There is no connected service ${r.id}.`);
+			if (!listsConnector(apps, c)) throw new Error(`You don't work with ${c.name}: it is not one of your connectors.`);
+			const tools = await toolsOf(c).catch(() => {
+				throw new Error(`${c.name} could not be reached just now, so its tools could not be checked.`);
+			});
+			const on = tools.filter((t) => resolvePermission(c.id, t, perms, agentId).permission === "on").map((t) => t.name);
+			const missing = (r.tools ?? []).filter((name) => !tools.some((t) => t.name === name));
+			if (missing.length > 0) throw new Error(`${c.name} has no tool ${missing.join(", ")}.`);
+			const notOn = (r.tools ?? []).filter((name) => !on.includes(name));
+			if (notOn.length > 0) throw new Error(`${notOn.join(", ")} of ${c.name} ${notOn.length === 1 ? "is" : "are"} not switched On for you, and a coding thread has no one to ask, so only tools that are On can be attached. Nothing was started.`);
+			if (!r.tools && on.length === 0) throw new Error(`No tool of ${c.name} is switched On for you, and a coding thread has no one to ask, so there is nothing to attach. Nothing was started.`);
+			const slug = mcpSlug(c.name, taken);
+			taken.add(slug);
+			granted.push({ connectorId: c.id, slug, name: c.name, ...(r.tools ? { tools: [...new Set(r.tools)] } : {}) });
+		}
+		return { agentId, connectors: granted };
+	}
 
 	const PAGE = 25;
 	const list = defineTool({
@@ -540,5 +582,5 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 			return skillsPart ? `${toolsPart}\n\n${skillsPart}` : toolsPart;
 		},
 	} as unknown as PromptSection;
-	return { tools: [list, call], sections: [section], skills: { read: readSkill, readFile: readSkillFile } };
+	return { tools: [list, call], sections: [section], skills: { read: readSkill, readFile: readSkillFile }, codingGrants };
 }

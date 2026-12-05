@@ -32,6 +32,7 @@ import { createAgentHost, type AgentHostOptions } from "./agent-host.ts";
 import { CommandRelay } from "./command-relay.ts";
 import { deliverCosts } from "./deliveries.ts";
 import { assembleForge, type ForgeParts, forgeHttp, startForgeLoops } from "./forge-assembly.ts";
+import { connectorMcp } from "./coding-mcp.ts";
 import { chatFeedSource } from "./chat-feed-source.ts";
 import { combineSources, forgeOutboxSource } from "./forge-source.ts";
 import { deliverForgeWakes } from "./forge-wakes.ts";
@@ -147,7 +148,7 @@ export async function startGate(config: ProcessConfig, env: Env, host: Host, pul
 	deliverForgeDecisions(app, forge.forge);
 	const authenticate = forgeAuthenticator(app, secure);
 	// Forge's whole HTTP surface (the coding API, harness logins, the git broker, Gitea, the model gateway), each request under its owner's row-level security scope.
-	const coding = forgeHttp(forge, { authenticate, crypto: app.crypto, pageApproval: pageApproval(app) });
+	const coding = forgeHttp(forge, { authenticate, crypto: app.crypto, pageApproval: pageApproval(app), mcp: connectorMcp(app, env, { fetch, allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }) });
 	const options = { publicUrl: config.publicUrl, ...(env.PIM_APPS_ORIGIN ? { appsOrigin: env.PIM_APPS_ORIGIN } : {}), routes: [...snapshotRoutes(db.pool), ...codingAdminRoutes(forge), ...poolRoutes(coding), ...forgeRoutes(coding), ...deployRoutes()],
 		// The web app's v1 API over v2's services (packages/server/src/compat/), tried before the built-in routes so its shapes win.
 		first: [...webCompatRoutes], before: gateBefore(app, env) };

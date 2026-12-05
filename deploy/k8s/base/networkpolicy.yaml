@@ -24,7 +24,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: allow-sandboxes-to-gate }
 spec:
-  # Coding workspaces reach the git broker (/api/coding/git) and the model gateway (/api/coding/gateway), both served by the Gate: nothing else.
+  # Coding workspaces reach the git broker (/api/coding/git), the model gateway (/api/coding/gateway) and the MCP broker (/api/coding/mcp), all served by the Gate: nothing else.
   podSelector:
     matchLabels: { app.kubernetes.io/component: gate }
   policyTypes: [Ingress]

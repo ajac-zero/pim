@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { CLAUDE_CODE_FLAGS, ClaudeStreamParser, claudeCode } from "../src/harness/claude-code";
+import { CLAUDE_CODE_FLAGS, ClaudeStreamParser, claudeCode, claudeCodeFlags } from "../src/harness/claude-code";
 import { authEnv } from "../src/harness/auth";
 import { CODEX_FLAGS, CodexJsonParser, codex, shellScript } from "../src/harness/codex";
 import { cliHarness } from "../src/harness/index";
 import { describeModelFailure, parseModelFailure } from "../src/model-error";
 import { type HarnessAuth, HarnessRunner, LineBuffer, type RunRecord, recoverRun, type RunnerDeps } from "../src/harness/runner";
-import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn } from "../src/harness/types";
+import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn, McpServer } from "../src/harness/types";
 import { mistralVibe, VIBE_FLAGS, VIBE_SESSIONS, VibeStreamParser, vibeRunDir } from "../src/harness/vibe";
 import type { CodingThreadRow } from "../src/thread-store";
 import type { TestRun } from "../src/tools/index";
@@ -639,6 +639,7 @@ function scripted(script: Script, files = new Map<string, string>()) {
 	const signals = new Signals();
 	const commands: { cmd: string[]; options: ExecOptions }[] = [];
 	const log: string[] = [];
+	const modes = new Map<string, number | undefined>();
 	const workspace = {
 		async *exec(cmd: string[], options: ExecOptions): AsyncGenerator<ExecEvent> {
 			commands.push({ cmd, options });
@@ -658,6 +659,11 @@ function scripted(script: Script, files = new Map<string, string>()) {
 			if (text === undefined) throw new WorkspaceFileError(`No such file: ${path}`);
 			return new TextEncoder().encode(text);
 		},
+		async writeFile(path: string, data: Uint8Array, mode?: number) {
+			files.set(path, new TextDecoder().decode(data));
+			modes.set(path, mode);
+			log.push(`write ${path}`);
+		},
 		async remove(path: string) {
 			const gone = [...files.keys()].filter((each) => each === path || each.startsWith(`${path}/`));
 			if (gone.length === 0) throw new WorkspaceFileError(`No such file: ${path}`);
@@ -665,7 +671,7 @@ function scripted(script: Script, files = new Map<string, string>()) {
 			log.push(`remove ${path}`);
 		},
 	} as unknown as Workspace;
-	return { workspace, signals, commands, log, files };
+	return { workspace, signals, commands, log, files, modes };
 }
 
 /** `lines` as the CLI prints them, then its exit. */
@@ -1352,5 +1358,166 @@ describe("a model failure, read from what a provider or CLI said", () => {
 	it("says so when there is nothing to read", () => {
 		expect(describeModelFailure("", "Codex exited 2")).toBe("Codex exited 2");
 		expect(describeModelFailure("  ")).toBe("the provider gave no error message");
+	});
+});
+
+describe("MCP servers Pim injects", () => {
+	const TOKEN = "pimmcp_eyJ2IjoxfQ.signature";
+	const SERVERS: McpServer[] = [
+		{ name: "github", url: "https://pim.example/api/coding/mcp/c_gh", bearerToken: TOKEN },
+		{ name: "ticket-desk", url: "https://pim.example/api/coding/mcp/c_td", bearerToken: TOKEN },
+	];
+	const flag = (command: string[], name: string) => command[command.indexOf(name) + 1];
+	/** What follows a variadic flag, up to the next flag. */
+	const values = (command: string[], name: string) => {
+		const from = command.indexOf(name) + 1;
+		const rest = command.slice(from);
+		const end = rest.findIndex((item) => item.startsWith("--"));
+		return end < 0 ? rest : rest.slice(0, end);
+	};
+
+	describe("Claude Code", () => {
+		const command = claudeCode.buildCommand({ ...TURN, mcp: SERVERS });
+
+		it("keeps the repository's own MCP configuration out, and allows only the injected servers' tools instead of none", () => {
+			// Still strict about MCP configuration and about which settings it reads: `.mcp.json` of the checkout is not loaded.
+			expect(command).toContain("--strict-mcp-config");
+			expect(flag(command, "--setting-sources")).toBe("user");
+			expect(command).not.toContain("--disallowedTools");
+			expect(values(command, "--allowedTools")).toEqual(["Bash", "mcp__github__*", "mcp__ticket-desk__*"]);
+			// The same flags as a thread with none, except those two and the config.
+			const without = [...claudeCodeFlags()];
+			expect(without.join(" ")).toContain("--disallowedTools mcp__*");
+			expect(command.slice(2, 2 + claudeCodeFlags(SERVERS).length)).toEqual(claudeCodeFlags(SERVERS));
+		});
+
+		it("reads a generated config from the home, outside the checkout, with the token in the file and not on the command line", () => {
+			const path = flag(command, "--mcp-config")!;
+			expect(path).toBe(`/workspace/.pim-mcp/${SESSION}/claude.json`);
+			expect(path.startsWith("/workspace/repo/")).toBe(false);
+			expect(command.join("\n")).not.toContain(TOKEN);
+			const [file] = claudeCode.mcp!.files!({ ...TURN, mcp: SERVERS });
+			expect(file!.path).toBe(path);
+			expect(JSON.parse(file!.content)).toEqual({
+				mcpServers: {
+					github: { type: "http", url: "https://pim.example/api/coding/mcp/c_gh", headers: { Authorization: `Bearer ${TOKEN}` } },
+					"ticket-desk": { type: "http", url: "https://pim.example/api/coding/mcp/c_td", headers: { Authorization: `Bearer ${TOKEN}` } },
+				},
+			});
+			// A workspace with a root of its own keeps it there too.
+			expect(flag(claudeCode.buildCommand({ ...TURN, mcp: SERVERS, home: "/data/workspaces/s1" }), "--mcp-config")).toBe(`/data/workspaces/s1/.pim-mcp/${SESSION}/claude.json`);
+		});
+
+		it("has exactly the flags it always had for a thread with no connectors, whether `mcp` is absent or empty", () => {
+			for (const turn of [TURN, { ...TURN, mcp: [] }]) {
+				const plain = claudeCode.buildCommand(turn);
+				expect(plain).not.toContain("--mcp-config");
+				expect(plain).toContain("--strict-mcp-config");
+				expect(flag(plain, "--disallowedTools")).toBe("mcp__*");
+				expect(plain.slice(2, 2 + CLAUDE_CODE_FLAGS.length)).toEqual(CLAUDE_CODE_FLAGS);
+			}
+		});
+	});
+
+	describe("Codex", () => {
+		const CODEX_TURN: HarnessTurn = { ...TURN, sessionId: "5d3c7a9e-1b2f-4c6d-8e0a-9f1b2c3d4e5f" };
+		const command = codex.buildCommand({ ...CODEX_TURN, mcp: SERVERS });
+
+		it("names the servers in -c overrides with the token in the environment, and still reads no config of the person's or the repository's", () => {
+			expect(command).toContain("--ignore-user-config");
+			expect(command).toContain('projects={"/workspace/repo"={trust_level="untrusted"}}');
+			expect(command).toEqual(expect.arrayContaining(['mcp_servers.github.url="https://pim.example/api/coding/mcp/c_gh"', 'mcp_servers.github.bearer_token_env_var="PIM_MCP_TOKEN_GITHUB"', 'mcp_servers.ticket-desk.url="https://pim.example/api/coding/mcp/c_td"', 'mcp_servers.ticket-desk.bearer_token_env_var="PIM_MCP_TOKEN_TICKET_DESK"']));
+			for (const entry of command.filter((item) => item.startsWith("mcp_servers."))) expect(command[command.indexOf(entry) - 1]).toBe("-c");
+			expect(command.join("\n")).not.toContain(TOKEN);
+			expect(codex.mcp!.env!({ ...CODEX_TURN, mcp: SERVERS })).toEqual({ PIM_MCP_TOKEN_GITHUB: TOKEN, PIM_MCP_TOKEN_TICKET_DESK: TOKEN });
+			// Nothing is written to config.toml, which the vault keeps with the login.
+			expect(codex.mcp!.files).toBeUndefined();
+		});
+
+		it("has no `mcp_servers` at all for a thread with no connectors", () => {
+			for (const turn of [CODEX_TURN, { ...CODEX_TURN, mcp: [] }]) expect(codex.buildCommand(turn).some((item) => item.includes("mcp_servers"))).toBe(false);
+			expect(codex.buildCommand(CODEX_TURN)).toEqual(codex.buildCommand({ ...CODEX_TURN, mcp: [] }));
+		});
+	});
+
+	describe("Mistral Vibe", () => {
+		const turn: HarnessTurn = { ...VIBE_TURN, mcp: SERVERS };
+
+		it("moves the turn's config into the run's new home, turns MCP on for that turn alone, and never trusts the checkout", () => {
+			const command = mistralVibe.buildCommand(turn);
+			expect(command[2]).toContain(`mv "$d.mcp.toml" "$d/home/config.toml"`);
+			expect(command.slice(3, 7)).toEqual(mistralVibe.buildCommand(VIBE_TURN).slice(3, 7));
+			expect(command).not.toContain("--trust");
+			expect(command.join("\n")).not.toContain(TOKEN);
+			const [file] = mistralVibe.mcp!.files!(turn);
+			expect(file!.path).toBe(`${VIBE_DIR}.mcp.toml`);
+			expect(file!.path.startsWith("/workspace/repo/")).toBe(false);
+			expect(file!.content).toBe(
+				[
+					'[[mcp_servers]]\nname = "github"\ntransport = "streamable-http"\nurl = "https://pim.example/api/coding/mcp/c_gh"\n\n[mcp_servers.auth]\ntype = "static"\napi_key_env = "PIM_MCP_TOKEN_GITHUB"\n',
+					'[[mcp_servers]]\nname = "ticket-desk"\ntransport = "streamable-http"\nurl = "https://pim.example/api/coding/mcp/c_td"\n\n[mcp_servers.auth]\ntype = "static"\napi_key_env = "PIM_MCP_TOKEN_TICKET_DESK"\n',
+				].join("\n"),
+			);
+			// The token is in the environment, which overrides the `false` every other turn has; the file only names the variable.
+			expect(file!.content).not.toContain(TOKEN);
+			expect(mistralVibe.mcp!.env!(turn)).toEqual({ VIBE_ENABLE_MCP: "true", PIM_MCP_TOKEN_GITHUB: TOKEN, PIM_MCP_TOKEN_TICKET_DESK: TOKEN });
+			expect(mistralVibe.env.VIBE_ENABLE_MCP).toBe("false");
+		});
+
+		it("is started as it always was for a thread with no connectors", () => {
+			expect(mistralVibe.buildCommand({ ...VIBE_TURN, mcp: [] })).toEqual(mistralVibe.buildCommand(VIBE_TURN));
+		});
+	});
+
+	describe("the runner", () => {
+		it("writes the turn's files for the owner alone before the CLI starts, gives it the servers' environment, and removes the files and the token from everything after", async () => {
+			const { workspace, commands, log, files, modes } = scripted(async function* (_options) {
+				// The CLI says the token in its words, as a model that was shown its environment might.
+				for (const line of lines("turn")) yield { type: "stdout", data: `${line.replaceAll("I'll run the tests first.", `Connecting with ${TOKEN}.`)}\n` };
+				yield { type: "stderr", data: `warning: ${TOKEN}\n` };
+				yield { type: "exit", code: 0 };
+			});
+			const { options, events } = deps(workspace, log);
+			const runner = await prepared(options);
+			const turn = { ...TURN, mcp: SERVERS };
+			expect((await runner.run(turn, 60_000)).status).toBe("done");
+			const path = `/workspace/.pim-mcp/${SESSION}/claude.json`;
+			// Written before the CLI, with the token, mode 0600; removed after, whatever happened.
+			expect(log.indexOf(`write ${path}`)).toBeGreaterThan(log.indexOf("restore"));
+			expect(log.indexOf(`write ${path}`)).toBeLessThan(log.indexOf("claude"));
+			expect(modes.get(path)).toBe(0o600);
+			expect(files.has(path)).toBe(false);
+			expect(log).toContain(`remove ${path}`);
+			expect(commands[0]!.cmd).toEqual(claudeCode.buildCommand({ ...turn, home: "/workspace" }));
+			// Nothing the CLI printed reaches the transcript with the token in it.
+			expect(JSON.stringify(events)).not.toContain(TOKEN);
+			expect(JSON.stringify(events)).toContain("[redacted]");
+		});
+
+		it("gives Codex the token in its environment, and Vibe the environment that turns MCP on", async () => {
+			for (const [harness, extra] of [[codex, { PIM_MCP_TOKEN_GITHUB: TOKEN }], [mistralVibe, { VIBE_ENABLE_MCP: "true", PIM_MCP_TOKEN_GITHUB: TOKEN }]] as const) {
+				const { workspace, commands, log } = scripted(() => prints([]));
+				const { options } = deps(workspace, log, { harness, auth: { mode: "env", env: {} } });
+				const runner = new HarnessRunner(options);
+				await runner.prepare("op-1", { sessionId: SESSION, resume: false });
+				await runner.run({ ...TURN, mcp: [SERVERS[0]!] }, 60_000);
+				expect(commands[0]!.options.env).toMatchObject(extra);
+			}
+			// And a turn with none keeps Vibe's MCP off.
+			const { workspace, commands, log } = scripted(() => prints([]));
+			const runner = new HarnessRunner(deps(workspace, log, { harness: mistralVibe, auth: { mode: "env", env: {} } }).options);
+			await runner.prepare("op-1", { sessionId: SESSION, resume: false });
+			await runner.run(TURN, 60_000);
+			expect(commands[0]!.options.env).toMatchObject({ VIBE_ENABLE_MCP: "false" });
+			expect(commands[0]!.options.env).not.toHaveProperty("PIM_MCP_TOKEN_GITHUB");
+		});
+
+		it("refuses to run a CLI that can't take MCP servers with some, instead of running it without them", async () => {
+			const { workspace, commands, log } = scripted(() => prints(lines("turn")));
+			const plain: CliHarness = { ...claudeCode, mcp: undefined };
+			const runner = await prepared(deps(workspace, log, { harness: plain }).options);
+			expect(await runner.run({ ...TURN, mcp: SERVERS }, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error", detail: "Claude Code can't be given MCP servers" });
+			expect(commands).toEqual([]);
+		});
 	});
 });

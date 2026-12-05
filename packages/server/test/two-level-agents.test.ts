@@ -63,7 +63,9 @@ describe("what the Runner reads of a chat", () => {
 		expect((await context(u, await app.conversations.create(u.principal, { agentId: first.id }))).agent).toMatchObject({ id: first.id });
 		// With no agent at all the chat is nobody's, and still has its context.
 		const nobody = await person();
-		expect((await context(nobody, await app.conversations.create(nobody.principal, {}))).agent).toBeNull();
+		const bareChat = await app.conversations.create(nobody.principal, {});
+		expect((await context(nobody, bareChat)).agent).toBeNull();
+		expect(await nobody.rpc("runner_chat_apps($1, $2)", nobody.owner, bareChat)).toEqual({ agent: null, apps: [], appTools: {} });
 	});
 
 	it("gives an agent its own scope, the named scopes it was given and everyone's, and never another agent's own, a migrated agent's private scope included", async () => {
@@ -89,13 +91,15 @@ describe("what the Runner reads of a chat", () => {
 		await app.memories.remember(u.principal, "everyone", "Tea", "black");
 		await app.memories.remember(u.principal, `agent-${maker.id}`, "Secret", "x");
 		const chat = await app.conversations.create(u.principal, { agentId: maker.id });
-		const [task] = await u.hand(chat, "t1", [{ text: "find flights", temporary: { name: "Flight researcher", instructions: "Find flights", apps: ["gmail"], parent: maker.id } }]);
+		const [task, hotels] = await u.hand(chat, "t1", [{ text: "find flights", temporary: { name: "Flight researcher", instructions: "Find flights", apps: ["gmail"], parent: maker.id } }, { text: "find hotels", temporary: { name: "Hotel researcher", instructions: "", apps: ["gmail", "calendar"], appTools: { gmail: ["search"], calendar: [] }, parent: maker.id } }]);
 		expect(await context(u, task!.chatId)).toMatchObject({ agent: null, ephemeral: { name: "Flight researcher", instructions: "Find flights" }, memories: [] });
 		expect(await roster(u, task!.chatId)).toEqual({ self: null, temporary: true, delegating: false, agents: [], delegates: [], startedBy: "Maker" });
-		expect(await u.rpc("runner_chat_apps($1, $2)", u.owner, task!.chatId)).toEqual({ agent: maker.id, apps: ["gmail"] });
+		expect(await u.rpc("runner_chat_apps($1, $2)", u.owner, task!.chatId)).toEqual({ agent: maker.id, apps: ["gmail"], appTools: {} });
+		// The tools a temporary agent was given are said as they were stored, and a permanent agent's chat has none.
+		expect(await u.rpc("runner_chat_apps($1, $2)", u.owner, hotels!.chatId)).toEqual({ agent: maker.id, apps: ["gmail", "calendar"], appTools: { gmail: ["search"], calendar: [] } });
 		// The default agent's own chat, beside it, reads the memories and has its own connectors.
 		expect((await context(u, chat)).memories.map((m: { title: string }) => m.title).sort()).toEqual(["Secret", "Tea"]);
-		expect(await u.rpc("runner_chat_apps($1, $2)", u.owner, chat)).toEqual({ agent: maker.id, apps: ["calendar"] });
+		expect(await u.rpc("runner_chat_apps($1, $2)", u.owner, chat)).toEqual({ agent: maker.id, apps: ["calendar"], appTools: {} });
 	});
 
 	it("lists every other agent as one to hand a task to, but those the chain of tasks already went through, and a visit's, a temporary agent's and a chain's end hand none", async () => {

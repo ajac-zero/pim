@@ -10,9 +10,11 @@ import { workspaceGitAuthDir } from "@pim/coding/git-broker/workspace-credential
 import { WORKSPACE_ROOT, workspaceRoot } from "@pim/coding/workspace/types";
 import { isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
 import { computeTag, type ComputeProvider } from "./compute";
+import { mcpBrief, mcpServers } from "./mcp";
 import { type Row } from "./db";
 import { type ForgeScheduler } from "./scheduler";
 import { type ForgeStore } from "./store";
+import { type Credentials } from "./tokens";
 import { type ForgeVault } from "./vault";
 import type { TurnPort, TurnRequest, TurnResult } from "./ports";
 
@@ -30,6 +32,8 @@ export type CliPortDeps = {
 	scheduler: ForgeScheduler;
 	vault: ForgeVault;
 	instructions?: string;
+	/** How a thread's connectors are reached: the broker's address where the workspace reaches Pim, and the credentials that sign its token. Without it a thread with connectors fails its turn. */
+	mcp?: { credentials: Credentials; baseUrl: string };
 	graceMs?: number;
 	stallMs?: number;
 	/** How often a run keeps a login it shares with the person's other runs in step with the vault, and how long it waits for another run's refresh after its own was refused. */
@@ -111,6 +115,9 @@ export class CliTurnPort implements TurnPort {
 		const workspace = await this.workspace(turn);
 		const sess = (await store.db.query<Row>("select session_id, cost_usd, usage from pim_forge.forge_harness_sessions where thread_id = $1 and harness = $2", [turn.threadId, thread.harness])).rows[0];
 		const sessionId = turn.sessionId ?? randomUUID();
+		// The connectors the agent that started the thread attached, as the broker's servers; the thread's token is signed afresh for each turn.
+		if (thread.mcpGrants && !this.d.mcp) return { outcome: "failed", detail: "This thread has MCP connectors, but this deployment has no public address for Pim's MCP broker (PIM_PUBLIC_URL)" };
+		const mcp = this.d.mcp ? mcpServers(thread.mcpGrants, this.d.mcp.credentials.mcpToken(thread), this.d.mcp.baseUrl) : [];
 		const auth = await authEnv({} as never, cli, (h) => vault.loadApiKey(thread.ownerId, h));
 		const runner = new HarnessRunner(this.deps(turn.threadId, thread.ownerId, computeTag(thread), turn.operationId, workspace, auth, turn));
 		const onAbort = () => void runner.abort();
@@ -120,7 +127,7 @@ export class CliTurnPort implements TurnPort {
 			if (prepared.status === "busy") return { outcome: "busy", detail: `Another of your coding threads is running ${cli.name}; this one starts when it ends` };
 			if (prepared.status === "login_required") return { outcome: "login_required", detail: `Connect ${cli.name} with ${cli.apiKeyEnv ? "your API key" : "your subscription"}, then continue the thread` };
 			const before = { costUsd: sess ? Number(sess.cost_usd) : 0, usage: sess?.usage ?? null };
-			const r = await runner.run({ prompt: turn.prompt, sessionId, resume: turn.resume, maxBudgetUsd: cli.reportsCost ? turn.maxBudgetUsd : null, model: cliModel(thread.profile), instructions: [this.d.instructions ?? forgeInstructions(workspaceRoot(workspace)), (() => { const e = (thread.provisioning as { environment?: CodingEnvironment } | null)?.environment; return e && Array.isArray(e.toolchains) ? environmentBrief(e) : null; })()].filter(Boolean).join("\n\n"), sessionBefore: before }, null).catch((error): RunResult => ({ status: "unanswered", reason: "harness_error", detail: String(error instanceof Error ? error.message : error).slice(0, 500), sessionId: null, sessionCostUsd: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessionUsage: null, model: null, lines: 0 }));
+			const r = await runner.run({ prompt: turn.prompt, sessionId, resume: turn.resume, maxBudgetUsd: cli.reportsCost ? turn.maxBudgetUsd : null, model: cliModel(thread.profile), instructions: [this.d.instructions ?? forgeInstructions(workspaceRoot(workspace)), (() => { const e = (thread.provisioning as { environment?: CodingEnvironment } | null)?.environment; return e && Array.isArray(e.toolchains) ? environmentBrief(e) : null; })(), mcpBrief(thread.mcpGrants, "mcp-servers")].filter(Boolean).join("\n\n"), sessionBefore: before, ...(mcp.length > 0 ? { mcp } : {}) }, null).catch((error): RunResult => ({ status: "unanswered", reason: "harness_error", detail: String(error instanceof Error ? error.message : error).slice(0, 500), sessionId: null, sessionCostUsd: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessionUsage: null, model: null, lines: 0 }));
 			return this.map(r, sess && sess.session_id === r.sessionId ? before : { costUsd: 0, usage: null });
 		} finally {
 			turn.signal.removeEventListener("abort", onAbort);

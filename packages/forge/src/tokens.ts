@@ -1,4 +1,4 @@
-// Short-lived, job-scoped credentials a sandbox may hold: pimgit_ (git broker) and pimgw_ (model gateway).
+// Short-lived, job-scoped credentials a sandbox may hold: pimgit_ (git broker), pimgw_ (model gateway) and pimmcp_ (MCP broker).
 // The HMAC proves who minted a token; whether it still works is read from PostgreSQL on every use, so archiving, aborting or suspending cuts it off at once.
 // Nothing here is a PostgreSQL or runtime credential: a sandbox only ever sees one of these.
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -6,6 +6,7 @@ import { type Db, type Row, scopedDb } from "./db";
 import { ForbiddenError, ForgeError } from "./errors";
 import { assertPushBranch, repoName } from "./authz";
 import { ownBranch } from "./store";
+import { type McpGrant } from "./mcp";
 
 export const MAX_TOKEN_TTL_MS = 12 * 3_600_000;
 export const DEFAULT_TOKEN_TTL_MS = 3_600_000;
@@ -15,7 +16,7 @@ type Claims = { v: 1; t: string; thread: string; owner: string; nonce: string; e
 const b64 = (b: Buffer | string) => Buffer.from(b).toString("base64url");
 const sign = (key: string, body: string) => createHmac("sha256", key).update(body).digest();
 
-function mint(prefix: "pimgit_" | "pimgw_", key: string, claims: Claims): string {
+function mint(prefix: "pimgit_" | "pimgw_" | "pimmcp_", key: string, claims: Claims): string {
 	const body = b64(JSON.stringify(claims));
 	return `${prefix}${body}.${b64(sign(key, `${prefix}${body}`))}`;
 }
@@ -52,6 +53,12 @@ export class Credentials {
 	gatewayToken(thread: { threadId: string; ownerId: string; gatewayNonce: string }, o: { families: string[]; ttlMs?: number }): string {
 		const ttl = Math.min(o.ttlMs ?? DEFAULT_TOKEN_TTL_MS, MAX_TOKEN_TTL_MS);
 		return mint("pimgw_", this.key, { v: 1, t: "gw", thread: thread.threadId, owner: thread.ownerId, nonce: thread.gatewayNonce, exp: this.clock() + ttl, families: o.families });
+	}
+
+	/** The MCP broker's token for the thread, good for the longest a token lives: a CLI cannot trade it for a fresh one while a turn runs. What it reaches is read from the thread's grants on every call, not from the token. */
+	mcpToken(thread: { threadId: string; ownerId: string; gatewayNonce: string }, o: { ttlMs?: number } = {}): string {
+		const ttl = Math.min(o.ttlMs ?? MAX_TOKEN_TTL_MS, MAX_TOKEN_TTL_MS);
+		return mint("pimmcp_", this.key, { v: 1, t: "mcp", thread: thread.threadId, owner: thread.ownerId, nonce: thread.gatewayNonce, exp: this.clock() + ttl });
 	}
 
 	/** The thread must still be live, with the same nonce, and its owner not suspended. */
@@ -97,5 +104,15 @@ export class Credentials {
 		if (!c.families?.includes(family)) throw new ForbiddenError("credential", "this credential doesn't cover that model family");
 		await this.live(c);
 		return { threadId: c.thread, ownerId: c.owner };
+	}
+
+	/** The token's thread, while it is live and holds a grant for `connectorId`: its owner, the agent whose permissions count, and the grant (its tools, when it narrows them). */
+	async verifyMcp(token: string, connectorId: string): Promise<{ threadId: string; ownerId: string; agentId: string; grant: McpGrant }> {
+		const c = open("pimmcp_", this.key, token, this.clock());
+		const row = await this.live(c);
+		const grants = row.mcp_grants as { agentId?: string; connectors?: McpGrant[] } | null;
+		const grant = grants?.connectors?.find((g) => g.connectorId === connectorId);
+		if (!grants?.agentId || !grant) throw new ForbiddenError("credential", "this thread has no grant for that connector");
+		return { threadId: c.thread, ownerId: c.owner, agentId: grants.agentId, grant };
 	}
 }

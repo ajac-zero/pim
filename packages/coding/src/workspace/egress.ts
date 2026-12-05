@@ -89,6 +89,12 @@ export const egressAllows = (policy: EgressPolicy, host: string): boolean => egr
 /** A rule that gives requests to Pim's git broker, whose routes start at `pathPrefix`, a bearer token. */
 export const gitBrokerInjection = (origin: string, pathPrefix: string, token: string): EgressInjection => ({ host: new URL(origin).hostname, pathPrefix, headers: { authorization: `Bearer ${token}` } });
 
+/** Where Pim's MCP broker is served: a thread's connectors, reached as MCP servers, at `<this>/<connector id>`. */
+export const MCP_BROKER_PATH = "/api/coding/mcp";
+
+/** A rule that gives requests to Pim's MCP broker, which starts at `/api/coding/mcp`, the thread's token: a sandbox then holds the placeholder (`INJECTED_PLACEHOLDER`) where its MCP client sends one. Only that path gets it, so the git broker's and the gateway's tokens are never sent there or the other way round. */
+export const mcpBrokerInjection = (origin: string, token: string, pathPrefix: string = MCP_BROKER_PATH): EgressInjection => gitBrokerInjection(origin, pathPrefix, token);
+
 /** A rule that gives requests to Pim's model gateway, whose routes start at `pathPrefix`, the thread's token, as the family's clients send it: `x-api-key` for Anthropic, a bearer token for OpenAI. */
 export const gatewayInjection = (origin: string, pathPrefix: string, family: "anthropic" | "openai", token: string): EgressInjection => ({
 	host: new URL(origin).hostname,

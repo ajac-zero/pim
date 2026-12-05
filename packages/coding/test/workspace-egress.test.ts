@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { egressAllows, egressPolicy, gatewayInjection, gitBrokerInjection, INJECTED_PLACEHOLDER, injectedHeaders, normalizePath, placeSecret } from "../src/workspace/egress";
+import { egressAllows, egressPolicy, gatewayInjection, gitBrokerInjection, INJECTED_PLACEHOLDER, injectedHeaders, mcpBrokerInjection, normalizePath, placeSecret } from "../src/workspace/egress";
 import { FakeWorkspaceProvider } from "../src/workspace/fake";
 import type { WorkspaceSpec } from "../src/workspace/types";
 
@@ -144,5 +144,28 @@ describe("the fake provider's egress", () => {
 
 	it("fails closed for a trailing-dot host", async () => {
 		expect((await curl("https://pim.example.test./api/coding/git/a")).code).toBe(7);
+	});
+});
+
+describe("the MCP broker's injection", () => {
+	const policy = { allow: [], inject: [gitBrokerInjection(ORIGIN, "/api/coding/git", "git-token"), mcpBrokerInjection(ORIGIN, "mcp-token")] };
+	const headers = (path: string, host = "pim.example.test") => injectedHeaders(policy, host, path);
+
+	it("gives the thread's token to the broker's routes, one connector at a time, and to nothing else on the host", () => {
+		expect(mcpBrokerInjection(ORIGIN, "t")).toEqual({ host: "pim.example.test", pathPrefix: "/api/coding/mcp", headers: { authorization: "Bearer t" } });
+		expect(headers("/api/coding/mcp/c_1")).toEqual({ authorization: "Bearer mcp-token" });
+		expect(headers("/api/coding/mcp/c%5F1")).toEqual({ authorization: "Bearer mcp-token" });
+		// The git broker's token goes to git's routes only, and this one never goes there, nor to a look-alike path or a dot-dotted one.
+		expect(headers("/api/coding/git/acme/demo.git")).toEqual({ authorization: "Bearer git-token" });
+		for (const path of ["/api/coding/mcpx/c_1", "/api/coding/mcp/../git/acme/demo.git", "/api/coding/gateway/openai/v1/responses", "/api/other"]) expect(headers(path).authorization, path).not.toBe("Bearer mcp-token");
+		expect(headers("/api/coding/mcp/../x")).toEqual({});
+		expect(headers("/api/coding/mcp/c_1", "evil.test")).toEqual({});
+	});
+
+	it("lets the workspace reach the broker's host without listing it, and stands in a placeholder where the backend injects", () => {
+		expect(egressAllows(policy, "pim.example.test")).toBe(true);
+		const rule = mcpBrokerInjection(ORIGIN, "secret");
+		expect(placeSecret({ capabilities: { egressInjection: true } } as never, rule, "secret")).toEqual({ env: INJECTED_PLACEHOLDER, rule });
+		expect(placeSecret({ capabilities: { egressInjection: false } } as never, rule, "secret")).toEqual({ env: "secret" });
 	});
 });

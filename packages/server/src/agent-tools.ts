@@ -14,7 +14,9 @@ import { OwnerId, PartitionId, type Principal } from "@pim/contracts/identity";
 import { ExternalOperations } from "@pim/runtime/external";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { Actor } from "@pim/forge/authz";
-import { BRANCH_OR_COMMIT, COMMIT, MAX_DIFF_CHARS, MAX_TEST_RUNS, brief, diffText, latestTests, listing, testRun, threadArg } from "./coding-tools.ts";
+import { CAPABILITIES } from "@pim/forge/harnesses";
+import { AMP_MCP_UNSUPPORTED, MAX_MCP_CONNECTORS } from "@pim/forge/mcp";
+import { BRANCH_OR_COMMIT, COMMIT, MAX_DIFF_CHARS, MAX_TEST_RUNS, brief, connectorRequests, diffText, latestTests, listing, testRun, threadArg } from "./coding-tools.ts";
 import type { RelayBus } from "@pim/app/relay";
 import { computerTools } from "./computer-tools.ts";
 import { type ImageSources, imageTools } from "./image-tools.ts";
@@ -466,6 +468,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 			pool: O(S({ description: "Pin the thread to one sandbox pool by id: it is placed only there and queues if that pool is full. An unknown or disabled pool is refused. Leave it out to take the first pool with room." })),
 			provider: O(S({ description: "Same as pool." })),
 			rebuildEnvironment: O(Type.Boolean({ description: "Accepted and ignored: this deployment keeps no environment snapshots, so every workspace is set up fresh." })),
+			connectors: O(Type.Array(Type.Union([S({ description: "A connector's id." }), Type.Object({ id: S({ minLength: 1, description: "A connector's id." }), tools: O(Type.Array(S({ minLength: 1 }), { maxItems: 200, description: "Only these tools of it." })) })]), { maxItems: MAX_MCP_CONNECTORS, description: "Connectors of yours to give the thread, by id, each optionally narrowed to some of its tools: { id, tools }. The thread reaches them as MCP servers through Pim, which keeps their credentials; it can call only tools you have switched On (not Off, and not Ask first: nobody can approve a call in a coding thread), and an attached connector with no tools named has every tool that is On. Not available with harness amp." })),
 		}), "coding:start", async (f, actor, c, a) => {
 			const budget = a.budget ?? a.budget_usd;
 			// Never a thread on whatever model a harness or the deployment would pick: the model is named, with a provider and an id.
@@ -477,7 +480,11 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 				if (available && !available.some((m) => m.provider === provider)) throw new Error(`This Pim has no model provider ${a.profile.provider} for you`);
 				if (available && !available.some((m) => m.provider === provider && m.id === a.profile.model)) throw new Error(`${a.profile.provider} has no model ${a.profile.model}`);
 			}
-			const started = await f.forge.start(actor, { operationId: `coding:${ownerId}:${c.api.taskId}:${c.api.callId}`, task: a.task, repo: a.repo, ref: a.ref, harness: a.harness, pool: a.pool, provider: a.provider, ...(c.chat ? { chatId: c.chat } : {}), ...(budget !== undefined ? { budgetUsd: budget } : {}), profile: { providerId: a.profile.provider.trim(), model: a.profile.model.trim(), ...(a.profile.effort !== undefined ? { effort: a.profile.effort } : {}) }, ...(a.parent ? { parent: a.parent } : {}) });
+			// Connectors, checked against the agent that answers this chat before anything is started. Amp can't have any, and says so instead of starting without them.
+			const requested = connectorRequests(a.connectors);
+			if (requested.length > 0 && (CAPABILITIES as Record<string, { mcpConnectors: boolean } | undefined>)[a.harness ?? "pi"]?.mcpConnectors === false) throw new Error(AMP_MCP_UNSUPPORTED);
+			const mcpGrants = requested.length > 0 ? await connectors.codingGrants(c.api.conversationId, requested) : undefined;
+			const started = await f.forge.start(actor, { operationId: `coding:${ownerId}:${c.api.taskId}:${c.api.callId}`, task: a.task, ...(mcpGrants ? { mcpGrants } : {}), repo: a.repo, ref: a.ref, harness: a.harness, pool: a.pool, provider: a.provider, ...(c.chat ? { chatId: c.chat } : {}), ...(budget !== undefined ? { budgetUsd: budget } : {}), profile: { providerId: a.profile.provider.trim(), model: a.profile.model.trim(), ...(a.profile.effort !== undefined ? { effort: a.profile.effort } : {}) }, ...(a.parent ? { parent: a.parent } : {}) });
 			const t = await about(f, actor, started.threadId);
 			return { thread_id: t.thread_id, url: t.url, status: t.status, ...(t.position ? { position: t.position, waiting_for: t.waiting_for } : {}), branch: t.branch, provider: t.provider, pool: t.pool };
 		}),

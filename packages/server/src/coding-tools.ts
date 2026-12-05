@@ -19,6 +19,23 @@ export const threadArg = (a: { thread_id?: string; thread?: string }): string =>
 	return given;
 };
 
+/** The connectors a `coding_start` asks to attach, each as { id, tools? }, whichever way the agent wrote it: an id, or { id, tools } to narrow it to some of its tools. */
+export function connectorRequests(value: unknown): { id: string; tools?: string[] }[] {
+	if (value === undefined || value === null) return [];
+	if (!Array.isArray(value)) throw new Error("connectors must be a list of connector ids, or { id, tools }");
+	const seen = new Set<string>();
+	return value.map((item) => {
+		const id = typeof item === "string" ? item.trim() : typeof item?.id === "string" ? item.id.trim() : "";
+		if (!id) throw new Error("A connector is given as its id, or as { id, tools }");
+		if (seen.has(id)) throw new Error(`The connector ${id} is listed twice`);
+		seen.add(id);
+		const tools = typeof item === "string" ? undefined : item.tools;
+		if (tools === undefined) return { id };
+		if (!Array.isArray(tools) || tools.length === 0 || tools.some((t) => typeof t !== "string" || !t.trim())) throw new Error(`The tools of ${id} must be a list of tool names; leave tools out for every tool that is On`);
+		return { id, tools: [...new Set(tools.map((t: string) => t.trim()))] };
+	});
+}
+
 type Queue = { position: number | null };
 type Checkpoint = { sha: string; message: string } | null;
 

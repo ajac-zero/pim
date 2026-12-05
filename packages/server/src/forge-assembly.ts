@@ -36,6 +36,8 @@ import { prepareCheckout, refreshGitCredentials } from "@pim/forge/git-checkout"
 import type { Authenticate, Handler } from "@pim/forge/http/common";
 import { gitBroker, type GitUpstream } from "@pim/forge/http/git-broker";
 import { modelGateway } from "@pim/forge/http/gateway";
+import { mcpBroker, type McpConnectors } from "@pim/forge/http/mcp-broker";
+import { httpMcpDispatch } from "@pim/forge/mcp";
 import { compose } from "@pim/forge/http/index";
 import { codingRest } from "@pim/forge/http/rest";
 import { codingGitea, codingVault } from "@pim/forge/http/vault";
@@ -163,8 +165,10 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 	if (compute) {
 		// What a thread that names no model runs on: the person's own choice (Settings), then the deployment's coding default, then its default for every agent, then Claude; and when the person cannot run any of those, the best model they can.
 		const [provider, ...rest] = (env.PIM_CODING_DEFAULT_MODEL || env.PIM_DEFAULT_MODEL || "anthropic/claude-sonnet-5").split("/");
-		turns.pi = new PiTurnPort({ store, compute, models, preferred: ownerChosenModel(db), defaultModel: { provider: provider!, modelId: rest.join("/") } });
-		if (vault) for (const cli of [claudeCode, codex, mistralVibe]) turns[cli.id as Harness] = new CliTurnPort({ cli, compute, store, scheduler, vault });
+		// A thread's connectors are the MCP broker's, which the Gate serves (`forgeHttp`): a vendor CLI reaches it from its sandbox at the broker's address, and Pi, which runs here, at Pim's own.
+		const piBroker = publicUrl || brokerUrl;
+		turns.pi = new PiTurnPort({ store, compute, models, preferred: ownerChosenModel(db), defaultModel: { provider: provider!, modelId: rest.join("/") }, ...(piBroker ? { mcp: { credentials, dispatch: httpMcpDispatch(piBroker, overrides.fetch) } } : {}) });
+		if (vault) for (const cli of [claudeCode, codex, mistralVibe]) turns[cli.id as Harness] = new CliTurnPort({ cli, compute, store, scheduler, vault, ...(brokerUrl ? { mcp: { credentials, baseUrl: brokerUrl } } : {}) });
 	}
 	const wiring = vault ? { db, vault, baseUrl: env.PIM_AMP_BASE_URL ?? "https://ampcode.com", ...(overrides.fetch ? { fetch: overrides.fetch } : {}) } : null;
 	const worker = new ForgeWorker({
@@ -199,7 +203,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 }
 
 /** Forge's HTTP surface for the Gate, whose database role is subject to row-level security: each request runs under its owner's scope. The git broker and the Gitea connection are mounted when there is a git host for them. */
-export function forgeHttp(parts: ForgeParts, o: { authenticate: Authenticate; crypto: EnvelopeCrypto; pageApproval: PageApproval }): Handler {
+export function forgeHttp(parts: ForgeParts, o: { authenticate: Authenticate; crypto: EnvelopeCrypto; pageApproval: PageApproval; /** The person's connectors, for the MCP broker (`./coding-mcp.ts`); without it no thread reaches a connector. */ mcp?: McpConnectors }): Handler {
 	const { db } = parts;
 	const scope = (owner: string) => new ForgeStore(scopedDb(db, owner));
 	const gatewayKeys: Record<string, string | undefined> = { anthropic: parts.env.PIM_CODING_ANTHROPIC_API_KEY, openai: parts.env.PIM_CODING_OPENAI_API_KEY };
@@ -219,6 +223,7 @@ export function forgeHttp(parts: ForgeParts, o: { authenticate: Authenticate; cr
 		codingRest({ forge: parts.forge, scheduler: parts.scheduler, store: parts.store, db, authenticate: o.authenticate, scoped: true }),
 		codingVault({ vault, authenticate: o.authenticate, login, connected: resume }),
 		gitBroker({ credentials: parts.credentials, store: parts.store, scope, git: parts.git, upstream: parts.gitUpstream }),
+		o.mcp ? mcpBroker({ credentials: parts.credentials, connectors: o.mcp }) : null,
 		codingGitea({ gitea: parts.gitea, authenticate: o.authenticate }),
 		gatewayKeys.anthropic || gatewayKeys.openai ? modelGateway({ credentials: parts.credentials, store: parts.store, scope, key: async (_thread, family) => (gatewayKeys[family] ? { apiKey: gatewayKeys[family]! } : null) }) : null,
 	);

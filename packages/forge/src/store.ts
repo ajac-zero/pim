@@ -5,6 +5,7 @@ import { type Db, type Queryable, type Row, tx } from "./db";
 import { ForgeError, LeaseLostError } from "./errors";
 import { codingThreadId, threadRef } from "./identity";
 import { type Harness } from "./harnesses";
+import { type McpGrants } from "./mcp";
 import { completionWake } from "./wakes";
 
 export type ThreadState = "provisioning" | "queued" | "idle" | "running" | "waiting_input" | "failed" | "archived";
@@ -21,6 +22,8 @@ export type StartInput = {
 	budgetUsd?: number | null;
 	limits?: object | null;
 	profile?: object | null;
+	/** The MCP connectors the thread may use through the broker (`./mcp.ts`); none when absent. */
+	mcpGrants?: McpGrants | null;
 };
 
 export type ThreadRow = {
@@ -40,6 +43,8 @@ export type ThreadRow = {
 	pullRequest: { url: string; number: number } | null;
 	/** Authority for one existing PR head in this exact repository, separate from the generated branch. */
 	pullRequestGrant: { repo: string; number: number; branch: string; grantedBy: string } | null;
+	/** The MCP connectors an agent attached when it started the thread, or null for a thread with none. */
+	mcpGrants: McpGrants | null;
 	chatId: string | null;
 	createdBy: string;
 	workspaceRef: any;
@@ -82,6 +87,7 @@ export const toThread = (r: Row): ThreadRow => ({
 	lastPushedSha: r.last_pushed_sha,
 	pullRequest: r.pull_request,
 	pullRequestGrant: r.pull_request_grant ?? null,
+	mcpGrants: r.mcp_grants ?? null,
 	chatId: r.chat_id,
 	createdBy: r.created_by,
 	workspaceRef: r.workspace_ref,
@@ -150,10 +156,10 @@ export class ForgeStore {
 	async start(input: StartInput): Promise<{ thread: ThreadRow; created: boolean }> {
 		const threadId = codingThreadId(input.ownerId, input.operationId);
 		const r = await this.db.query<Row>(
-			`insert into pim_forge.forge_threads (thread_id, owner_id, start_operation, harness, state, task, repo, ref, branch, chat_id, created_by, budget_usd, limits, profile, gateway_nonce)
-			 values ($1,$2,$3,$4,'provisioning',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			`insert into pim_forge.forge_threads (thread_id, owner_id, start_operation, harness, state, task, repo, ref, branch, chat_id, created_by, budget_usd, limits, profile, gateway_nonce, mcp_grants)
+			 values ($1,$2,$3,$4,'provisioning',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 			 on conflict (owner_id, start_operation) do nothing returning *`,
-			[threadId, input.ownerId, input.operationId, input.harness, input.task, input.repo, input.ref ?? null, input.harness === "amp" ? null : branchFor(input.task, threadId), input.chatId ?? null, input.createdBy, input.budgetUsd ?? null, input.limits ?? null, input.profile ?? null, randomUUID()],
+			[threadId, input.ownerId, input.operationId, input.harness, input.task, input.repo, input.ref ?? null, input.harness === "amp" ? null : branchFor(input.task, threadId), input.chatId ?? null, input.createdBy, input.budgetUsd ?? null, input.limits ?? null, input.profile ?? null, randomUUID(), input.mcpGrants ?? null],
 		);
 		if (r.rows[0]) return { thread: toThread(r.rows[0]), created: true };
 		return { thread: (await this.get(threadId))!, created: false };

@@ -1,5 +1,6 @@
 import type { AssistantMessage, ImageContent, JsonObject, TextContent, ThinkingContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { HARNESS_HOME } from "../vault/inject";
+import { mcpTokenEnv, turnServers } from "./mcp";
 import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage } from "./types";
 
 /**
@@ -24,6 +25,14 @@ import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage
  *   run or a sign-in, adds MCP servers, hooks, a provider or trust;
  * - `--ignore-rules`: no execpolicy `.rules` files, the person's or the
  *   project's.
+ *
+ * A turn whose thread was granted connectors (`HarnessTurn.mcp`) is given the
+ * broker's servers (./mcp.ts) as `-c mcp_servers.<name>.…` overrides, with
+ * the token in an environment variable the server entry names
+ * (`bearer_token_env_var`), not in a file: `config.toml` is one of the
+ * files the vault keeps with the login, so nothing written there stays in the
+ * workspace, and `--ignore-user-config` never reads it. Those are the only
+ * MCP servers a turn has.
  *
  * Permissions: the workspace is a gVisor sandbox of the thread's own with an
  * egress allowlist, holding no credential but the CLI's login, and the work
@@ -69,6 +78,7 @@ export const codex: CliHarness = {
 			"codex",
 			"exec",
 			...codexFlags(turn.home ?? HARNESS_HOME),
+			...turnServers(turn).flatMap((server) => ["-c", `mcp_servers.${server.name}.url=${JSON.stringify(server.url)}`, "-c", `mcp_servers.${server.name}.bearer_token_env_var=${JSON.stringify(mcpTokenEnv(server))}`]),
 			// Codex names a new session itself, after it starts; this puts the id Pim gave the turn on its command line, so
 			// `signalCommand` finds a first turn's process too.
 			"-o",
@@ -84,6 +94,7 @@ export const codex: CliHarness = {
 		];
 	},
 	parser: (turn) => new CodexJsonParser(turn),
+	mcp: { env: (turn) => Object.fromEntries(turnServers(turn).map((server) => [mcpTokenEnv(server), server.bearerToken])) },
 	reportsCost: false,
 	// Codex reloads auth.json before it refreshes, and saves only over the login it refreshed (codex-rs/login/src/auth/manager.rs: `refresh_token_with_reason`, `persist_tokens`).
 	concurrentLogin: true,

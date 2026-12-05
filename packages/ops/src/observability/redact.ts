@@ -10,7 +10,7 @@ const SECRET_KEYS = /(^|[._\-])(authorization|cookie|set[._-]?cookie|password|pa
 
 /** Credential shapes found inside free text. Each pattern names what it removes. */
 const TOKEN_PATTERNS: readonly RegExp[] = [
-	/\bpim(?:git|gw|hostops|c|h)?_[A-Za-z0-9_\-]{8,}/g, // pim_<owner>_<secret>, pimgit_, pimgw_, pimhostops_, pimc_, pimh_
+	/\bpim(?:git|gw|mcp|hostops|c|h)?_[A-Za-z0-9_\-]{8,}/g, // pim_<owner>_<secret>, pimgit_, pimgw_, pimmcp_, pimhostops_, pimc_, pimh_
 	/\bsgamp_[A-Za-z0-9_\-]{8,}/g, // sgamp_ tokens
 	/\bBearer\s+[A-Za-z0-9._~+/=\-]{8,}/gi,
 	/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi,

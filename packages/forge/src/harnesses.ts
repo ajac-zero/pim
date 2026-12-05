@@ -31,14 +31,16 @@ export type HarnessCapabilityDescriptor = {
 	readonly onWorkerRestart: "adopt" | "interrupt-and-resume";
 	/** Whether this harness may share the normal agents' runner pool: never. */
 	readonly sharesNormalAgentRunners: false;
+	/** Whether a thread can be given MCP connectors through Pim's broker (`./mcp.ts`): every harness Pim runs in a sandbox can. Amp's orb API takes no MCP servers for a thread. */
+	readonly mcpConnectors: boolean;
 };
 
 export const CAPABILITIES: Readonly<Record<Harness, HarnessCapabilityDescriptor>> = {
-	pi: { harness: "pi", family: "sandbox-pi", needsWorkspace: true, resume: "pi-durable-state", cost: "per-call", budgetEnforced: true, checkpoints: true, forgePush: true, diff: "workspace", steer: "mid-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false },
-	"claude-code": { harness: "claude-code", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "usd-delta", budgetEnforced: true, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false },
-	codex: { harness: "codex", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "tokens-only", budgetEnforced: false, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false },
-	"mistral-vibe": { harness: "mistral-vibe", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "reported-total", budgetEnforced: true, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false },
-	amp: { harness: "amp", family: "remote-orb", needsWorkspace: false, resume: "remote-thread", cost: "orb-reported-usd", budgetEnforced: false, checkpoints: false, forgePush: false, diff: "remote-git-host", steer: "queued-at-remote", onWorkerRestart: "adopt", sharesNormalAgentRunners: false },
+	pi: { harness: "pi", family: "sandbox-pi", needsWorkspace: true, resume: "pi-durable-state", cost: "per-call", budgetEnforced: true, checkpoints: true, forgePush: true, diff: "workspace", steer: "mid-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false, mcpConnectors: true },
+	"claude-code": { harness: "claude-code", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "usd-delta", budgetEnforced: true, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false, mcpConnectors: true },
+	codex: { harness: "codex", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "tokens-only", budgetEnforced: false, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false, mcpConnectors: true },
+	"mistral-vibe": { harness: "mistral-vibe", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "reported-total", budgetEnforced: true, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false, mcpConnectors: true },
+	amp: { harness: "amp", family: "remote-orb", needsWorkspace: false, resume: "remote-thread", cost: "orb-reported-usd", budgetEnforced: false, checkpoints: false, forgePush: false, diff: "remote-git-host", steer: "queued-at-remote", onWorkerRestart: "adopt", sharesNormalAgentRunners: false, mcpConnectors: false },
 };
 
 /** The shape `@pim/contracts` shares, computed from the honest descriptor. Forge widens `supportsCheckpoints` (it owns a sandbox checkout and autosaves it for every sandbox harness) and cost reporting for claude-code, mistral-vibe and, when exposed, amp; see `CONTRACT_DIVERGENCES`. */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BRANCH_OR_COMMIT, MAX_DIFF_CHARS, MAX_LISTED, MAX_TEST_OUTPUT_CHARS, MAX_TEST_RUNS, brief, diffText, latestTests, listing, threadArg } from "../src/coding-tools.ts";
+import { BRANCH_OR_COMMIT, MAX_DIFF_CHARS, MAX_LISTED, MAX_TEST_OUTPUT_CHARS, MAX_TEST_RUNS, brief, connectorRequests, diffText, latestTests, listing, threadArg } from "../src/coding-tools.ts";
 
 const thread = { threadId: "t1", ownerId: "ada", harness: "pi", state: "idle", stateReason: null, stateDetail: null, task: "x".repeat(400), repo: "https://github.com/acme/app", branch: "pim/x-t1", placement: { pool: "default" }, workspaceRef: { provider: "compose" }, orb: null, provisioning: { environment: { state: "ready" } }, spentUsd: 1.23456789, budgetUsd: 5, capabilities: { cost: "per-call" } } as never;
 
@@ -54,5 +54,17 @@ describe("what an agent reads of a coding thread", () => {
 	it("names a branch or a commit as git does", () => {
 		expect(BRANCH_OR_COMMIT.test("pim/x-1")).toBe(true);
 		expect(BRANCH_OR_COMMIT.test("a b")).toBe(false);
+	});
+
+	it("reads the connectors a thread is asked to have, as ids or { id, tools }, and refuses what is not one", () => {
+		expect(connectorRequests(undefined)).toEqual([]);
+		expect(connectorRequests([" c1 ", { id: "c2" }, { id: "c3", tools: ["a", " b ", "a"] }])).toEqual([{ id: "c1" }, { id: "c2" }, { id: "c3", tools: ["a", "b"] }]);
+		expect(() => connectorRequests("c1")).toThrow(/list/);
+		expect(() => connectorRequests([""])).toThrow(/id/);
+		expect(() => connectorRequests([{ tools: ["a"] }])).toThrow(/id/);
+		expect(() => connectorRequests(["c1", { id: "c1" }])).toThrow(/twice/);
+		// Narrowed to nothing is not a narrowing: it would attach a connector with no tool.
+		expect(() => connectorRequests([{ id: "c1", tools: [] }])).toThrow(/leave tools out/);
+		expect(() => connectorRequests([{ id: "c1", tools: [3] }])).toThrow(/tool names/);
 	});
 });

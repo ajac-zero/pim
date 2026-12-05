@@ -6,10 +6,11 @@ Forge is Pim's coding control plane on PostgreSQL (`pim_forge`, migrations `0400
 
 - `store.ts`: threads, inbox, events, outbox. A thread is stepped under a lease; every write names the lease epoch, so a worker that lost the thread is refused (`fenced`).
 - `scheduler.ts`: pools and slots as advisory-locked transactions: FIFO queue with a 30-minute deadline and one requeue, a 2-minute idle slot grace, the 3-failure/5-minute half-open breaker (`@pim/coding/pool-breaker`), per-person login locks (for a harness whose runs can't share a login: not Codex), environment-build deduplication, and separate concurrency, compute-minute and USD quotas.
+- `mcp.ts`: the MCP connectors an agent attached to a thread (`mcp_grants`: the agent, and each connector with its CLI name and optional tool list), how a harness reaches them, and the note the coding agent is told.
 - `harnesses.ts`: one capability descriptor per harness. The five do not share resume, cost, checkpoint or push semantics.
 - `worker.ts`: family A/B turns (`pi`, `claude-code`, `codex`, `mistral-vibe`: a lost run settles `interrupted` and resumes at most `MAX_RESUMES` times, with no premature `turn_ended`) and family C (`amp`: records the orb handle before anything else, adopts a live orb after a restart without a second start or a re-sent prompt, mirrors messages by cursor, syncs turns started in Amp, mirrors attachments to Objects).
 - `authz.ts`: coding grants (`coding:start|steer|abort|push|pr|merge`) per user, tenant or agent, scoped by repository and pool, re-checked before every privileged action. A permission is not an approval (`requiresApproval`); an agent cannot approve its own request. No pool or Amp credential is `CapabilityUnavailableError` (503), a missing grant is `ForbiddenError` (403).
-- `tokens.ts`: `pimgit_` and `pimgw_` HMAC tokens (at most 12 hours, one repository). Whether they still work is read from PostgreSQL on each use, so abort, archive and account suspension cut them off at once.
+- `tokens.ts`: `pimgit_`, `pimgw_` and `pimmcp_` HMAC tokens (at most 12 hours; a git token for one repository, an MCP token for the thread's granted connectors, which are read from its row on every use). Whether they still work is read from PostgreSQL on each use, so abort, archive and account suspension cut them off at once.
 - `compute.ts`: the provisioning intent is committed before a provider is called; an ambiguous create is reconciled by tag and never repeated inside the settle window.
 - `forge.ts`: the facade REST routes and agent tools both call. `archive`, compute teardown, artifact deletion and remote branch deletion are separate operations; cancellation is `requested`, `cancelled` or `uncertain`.
 - `stall.ts`: evidence-based two-stage stall wakes, deduplicated as `stall:<source>:<stage>:<progress>`.
@@ -29,7 +30,7 @@ Forge depends on `@pim/contracts`: `codingThreadId`, the `ForgeCompletionWake` /
 
 ## HTTP (`src/http/`)
 
-Portable `(req: Request) => Promise<Response | null>` handlers, composed with `compose`; the host supplies `authenticate` (Gate owns sessions and tokens). `rest.ts` (`/api/coding/threads*`, repo settings, `/api/admin/coding/pools`), `git-broker.ts` (smart HTTP in front of the git host), `gateway.ts` (`pimgw_` model gateway with budget, caps and usage charging), `vault.ts` (`/api/coding/vault/*`, `/api/coding/gitea/*`).
+Portable `(req: Request) => Promise<Response | null>` handlers, composed with `compose`; the host supplies `authenticate` (Gate owns sessions and tokens). `rest.ts` (`/api/coding/threads*`, repo settings, `/api/admin/coding/pools`), `git-broker.ts` (smart HTTP in front of the git host), `gateway.ts` (`pimgw_` model gateway with budget, caps and usage charging), `mcp-broker.ts` (`/api/coding/mcp/:connectorId`: an MCP server in front of one granted connector, which lets through only tools that are in the grant and On for the thread's agent; the Gate supplies the connectors, `packages/server/src/coding-mcp.ts`), `vault.ts` (`/api/coding/vault/*`, `/api/coding/gitea/*`).
 
 ## The worker, row-level security and the force-push rule
 

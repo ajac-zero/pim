@@ -1,5 +1,6 @@
 import type { AssistantMessage, JsonObject, TextContent, ThinkingContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { HARNESS_HOME } from "../vault/inject";
+import { mcpTokenEnv, turnServers } from "./mcp";
 import type { CliHarness, HarnessEvent, HarnessFiles, HarnessParser, HarnessTurn, HarnessUsage } from "./types";
 
 /**
@@ -18,7 +19,11 @@ import type { CliHarness, HarnessEvent, HarnessFiles, HarnessParser, HarnessTurn
  * agent could leave outside the checkout for a later turn is kept out too:
  * every run gets a new `VIBE_HOME`, holding only Pim's instructions, and
  * MCP servers, Mistral's connectors, subagents and skills of the person's
- * own are off, by environment variables that override any config file.
+ * own are off, by environment variables that override any config file. A turn
+ * whose thread was granted connectors (`HarnessTurn.mcp`) has exactly the
+ * broker's servers (./mcp.ts), in the config.toml of that new home, with
+ * `VIBE_ENABLE_MCP=true` for that turn alone; the token is in an environment
+ * variable the entry names (`api_key_env`), not in the file.
  * Sessions are kept apart from that home (`session_logging.save_dir`), so
  * a later turn resumes them.
  *
@@ -48,9 +53,20 @@ export const vibeRunDir = (sessionId: string, home = HARNESS_HOME) => `${home}/.
  * directory, `$2` Pim's instructions, which go in the new home's AGENTS.md
  * (Vibe's "user-level instructions", added to its own system prompt), and
  * `$3` the prompt, read from a file so no prompt is ever read as a flag.
- * `exec`, so the process signalled is Vibe's own.
+ * `exec`, so the process signalled is Vibe's own. A turn's MCP servers, which
+ * the runner wrote beside the directory (`vibeMcpFile`), become the new home's
+ * config.toml.
  */
-const START = 'd=$1 && rm -rf "$d" && mkdir -p "$d/home" && printf \'%s\\n\' "$2" > "$d/home/AGENTS.md" && printf \'%s\' "$3" > "$d/prompt.md" && shift 3 && VIBE_HOME="$d/home" exec "$@"';
+const START = 'd=$1 && rm -rf "$d" && mkdir -p "$d/home" && printf \'%s\\n\' "$2" > "$d/home/AGENTS.md" && printf \'%s\' "$3" > "$d/prompt.md" && { [ ! -f "$d.mcp.toml" ] || mv "$d.mcp.toml" "$d/home/config.toml"; } && shift 3 && VIBE_HOME="$d/home" exec "$@"';
+
+/** Where the runner leaves the turn's MCP servers for `START` to move into Vibe's new home: beside the run's directory, which `START` clears. */
+export const vibeMcpFile = (sessionId: string, home = HARNESS_HOME) => `${vibeRunDir(sessionId, home)}.mcp.toml`;
+
+/** Vibe's config.toml for a turn's servers: streamable HTTP, signed in with the token its environment variable holds. */
+const vibeMcpConfig = (turn: HarnessTurn) =>
+	turnServers(turn)
+		.map((server) => `[[mcp_servers]]\nname = ${JSON.stringify(server.name)}\ntransport = "streamable-http"\nurl = ${JSON.stringify(server.url)}\n\n[mcp_servers.auth]\ntype = "static"\napi_key_env = ${JSON.stringify(mcpTokenEnv(server))}\n`)
+		.join("\n");
 
 /** What Vibe is told besides Pim's instructions: the checkout isn't trusted, so it hasn't read the repository's AGENTS.md itself. */
 const UNTRUSTED =
@@ -87,6 +103,10 @@ export const mistralVibe: CliHarness = {
 		];
 	},
 	parser: (turn) => new VibeStreamParser(turn),
+	mcp: {
+		files: (turn) => [{ path: vibeMcpFile(turn.sessionId, turn.home), content: vibeMcpConfig(turn) }],
+		env: (turn) => ({ VIBE_ENABLE_MCP: "true", ...Object.fromEntries(turnServers(turn).map((server) => [mcpTokenEnv(server), server.bearerToken])) }),
+	},
 	reportsCost: true,
 	shellTool: "file_system.bash",
 	// Only what a run needs: the model's API. These override any config file, the person's or one the agent wrote.

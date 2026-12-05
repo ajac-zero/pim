@@ -667,3 +667,70 @@ export function createCodingTools(deps: CodingToolsDeps): ToolRegistration[] {
 
 	return [bash, read, write, edit, grep, glob, git, test] as ToolRegistration<TSchema>[];
 }
+
+/** What the connectors a Pi thread was given need of its host: their names, and a way to ask one, which is Pim's MCP broker (`@pim/forge`), the same one a vendor CLI's MCP client asks. */
+export type McpToolsDeps = {
+	journal: ToolJournal;
+	/** The connectors the thread may use, by the name its agent calls them (`slug`) and the name people know them by. */
+	servers: readonly { slug: string; name: string }[];
+	/** One JSON-RPC request to a connector's endpoint; gives the result, and throws with the broker's words when it refuses. */
+	request: (slug: string, method: string, params?: unknown) => Promise<unknown>;
+};
+
+const mcpToolsParameters = Type.Object({ connector: Type.Optional(Type.String({ description: "Only this connector's tools, by the name `mcp_tools` gave it." })) });
+const mcpCallParameters = Type.Object({
+	connector: Type.String({ minLength: 1, description: "The connector, by the name `mcp_tools` gave it." }),
+	tool: Type.String({ minLength: 1, description: "The tool's name." }),
+	arguments: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "The tool's own arguments, as `mcp_tools` shows what it takes." })),
+});
+
+/**
+ * `mcp_tools` and `mcp_call`: a Pi thread's way to the connectors its agent attached. They ask the MCP broker, not the connector: it opens the credential, which this thread never holds, and lets through only the
+ * tools the person switched On for the agent that started the thread (and that were attached), so Pi has no reach a vendor CLI would not have. A call is made once, as `bash` is: a rerun after an interruption says so instead of calling again.
+ */
+export function createMcpTools(deps: McpToolsDeps): ToolRegistration[] {
+	const named = () => deps.servers.map((s) => s.slug).join(", ");
+	const mcpTools = defineTool({
+		name: "mcp_tools",
+		description: `The tools of the connectors attached to this thread (${named()}), with what each takes, as the connectors offer them now. Call one with mcp_call. A connector's tool that isn't listed isn't available to this thread.`,
+		parameters: mcpToolsParameters,
+		replay: "safe",
+		outputLimits: OUTPUT_LIMITS,
+		execute: async (args, _api, context) => {
+			const wanted = args.connector === undefined ? deps.servers : deps.servers.filter((s) => s.slug === args.connector);
+			if (wanted.length === 0) return text(`This thread has no connector ${args.connector}; it has ${named()}.`, true);
+			const listed = await Promise.all(
+				wanted.map(async (s) => {
+					try {
+						const r = (await deps.request(s.slug, "tools/list")) as { tools?: { name: string; description?: string; inputSchema?: unknown }[] };
+						return (r?.tools ?? []).map((t) => ({ connector: s.slug, tool: t.name, description: t.description ?? null, inputSchema: t.inputSchema }));
+					} catch (error) {
+						throwIfAborted(context);
+						return [{ connector: s.slug, error: redact(error instanceof Error ? error.message : String(error)) }];
+					}
+				}),
+			);
+			return text(bounded(JSON.stringify(listed.flat(), null, 1)));
+		},
+	});
+	const mcpCall = defineTool({
+		name: "mcp_call",
+		description: "Call a tool of a connector attached to this thread (see mcp_tools for what is available and what each takes). The call is made once: if it was interrupted, inspect what it may have done before calling again.",
+		parameters: mcpCallParameters,
+		replay: "safe",
+		outputLimits: OUTPUT_LIMITS,
+		execute: (args, api, context) =>
+			once(deps.journal, api, "mcp_call", async () => {
+				if (!deps.servers.some((s) => s.slug === args.connector)) return text(`This thread has no connector ${args.connector}; it has ${named()}.`, true);
+				try {
+					const result = (await deps.request(args.connector, "tools/call", { name: args.tool, arguments: args.arguments ?? {} })) as { content?: { type?: string; text?: string; mimeType?: string }[]; isError?: boolean };
+					const body = (result?.content ?? []).map((c) => (c?.type === "text" && typeof c.text === "string" ? c.text : c?.type === "image" ? `[image ${c.mimeType ?? ""}]` : JSON.stringify(c))).join("\n");
+					return text(bounded(body === "" ? "(no output)" : body), result?.isError === true);
+				} catch (error) {
+					throwIfAborted(context);
+					return text(redact(error instanceof Error ? error.message : String(error)), true);
+				}
+			}),
+	});
+	return [mcpTools, mcpCall] as ToolRegistration<TSchema>[];
+}

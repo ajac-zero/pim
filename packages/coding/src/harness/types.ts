@@ -20,6 +20,8 @@ export type HarnessTurn = {
 	readonly maxBudgetUsd: number | null;
 	/** The model to ask for, or null for the CLI's own default. */
 	readonly model: string | null;
+	/** The reasoning effort to ask for (`low` to `max`), or null for the model's own. Only a CLI that takes one as a flag (Antigravity) reads it. */
+	readonly effort?: string | null;
 	/** Text appended to the CLI's own system prompt: what Pim tells every coding agent. */
 	readonly instructions: string;
 	/**

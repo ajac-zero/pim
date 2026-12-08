@@ -1,8 +1,10 @@
 // The other two vendor CLIs through the same real runner: Codex (a subscription login, tokens but no dollars) and Mistral Vibe (an API key, a run's cost from its export.json).
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { antigravity } from "@pim/coding/harness/antigravity";
 import { codex } from "@pim/coding/harness/codex";
 import { mistralVibe } from "@pim/coding/harness/vibe";
+import { ANTIGRAVITY_SESSION, antigravityFixture } from "@pim/coding/support/antigravity";
 import { codexFixture, CODEX_SESSION } from "@pim/coding/support/codex";
 import { vibeExport, vibeOutput, VIBE_SESSION } from "@pim/coding/support/vibe";
 import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
@@ -87,6 +89,69 @@ describe("codex and mistral-vibe turns", () => {
 		void VIBE_SESSION;
 		// An API key harness takes no login lock and leaves nothing locked.
 		expect(await s.scheduler.acquireLogin("ada", "mistral-vibe", "other")).toBe(true);
+	});
+});
+
+describe("antigravity turns", () => {
+	const TOKEN = "/workspace/.gemini/antigravity-cli/antigravity-oauth-token";
+	let s: Awaited<ReturnType<typeof stack>>;
+	let agent: Seeded;
+	let vault: ForgeVault;
+	/** What each `agy` run was given and found: its command line, environment, and the login files it saw when it started. */
+	const runs: { argv: string[]; env: Record<string, string>; token: string | null; settings: string | null }[] = [];
+
+	beforeAll(async () => {
+		s = await stack();
+		await s.grantAll("ada");
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 5 });
+		backing.register("agy", async (ctx) => {
+			const read = async (path: string) => new TextDecoder().decode(await ctx.workspace.readFile(path)).trim();
+			runs.push({ argv: ctx.argv, env: ctx.env, token: await read(TOKEN).catch(() => null), settings: await read("/workspace/.gemini/antigravity-cli/settings.json").catch(() => null) });
+			// As agy does when it refreshes: the token file is written again.
+			await ctx.workspace.writeFile(TOKEN, new TextEncoder().encode(`{"token":"refreshed-${runs.length}"}`), 0o600);
+			return { stdout: antigravityFixture("turn"), code: 0 };
+		});
+		agent = new Seeded(backing);
+		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
+	});
+	afterAll(async () => s.close());
+
+	it("signs in from files in a subdirectory of the vault's, runs with the thread's model and effort, keeps the refreshed token, and resumes its conversation with --conversation", async () => {
+		const { threadId } = await s.forge.start(ada, startReq("agy-1", { harness: "antigravity", profile: { providerId: "antigravity", model: "gemini-4-neon", effort: "high" } }));
+		const w = s.worker({ compute: agent, turns: { antigravity: new CliTurnPort({ cli: antigravity, compute: agent, store: s.store, scheduler: s.scheduler, vault }) } });
+		// No login: the thread waits for the person.
+		await w.step(threadId);
+		expect(await s.store.get(threadId)).toMatchObject({ state: "waiting_input", stateReason: "login_required" });
+		const file = (path: string, text: string) => ({ path, mode: 0o600, data: new TextEncoder().encode(text) });
+		await vault.save("ada", "antigravity", [file("antigravity-cli/antigravity-oauth-token", '{"token":"secret-agy"}'), file("antigravity-cli/settings.json", '{"theme":"dark"}')], 0);
+		await s.forge.continueThread(ada, threadId, "agy-go");
+		await w.step(threadId);
+		const t = (await s.store.get(threadId))!;
+		expect(t).toMatchObject({ state: "idle", spentUsd: 0 });
+		// The files were where agy looks for them under HOME, with no variable pointing elsewhere.
+		expect(runs[0]).toMatchObject({ token: '{"token":"secret-agy"}', settings: '{"theme":"dark"}', env: { HOME: "/workspace", SSH_CONNECTION: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" } });
+		const first = runs[0]!.argv;
+		expect(first.slice(0, 2)).toEqual(["agy", "-p"]);
+		expect(first.slice(first.indexOf("--model"))).toEqual(["--model", "gemini-4-neon", "--effort", "high"]);
+		expect(first).not.toContain("--conversation");
+		// The token agy refreshed is in the vault, and nothing of the login stays in the workspace.
+		const kept = (await vault.load("ada", "antigravity")).files!;
+		expect(kept.map((f) => [f.path, new TextDecoder().decode(f.data)])).toEqual([["antigravity-cli/antigravity-oauth-token", '{"token":"refreshed-1"}'], ["antigravity-cli/settings.json", '{"theme":"dark"}']]);
+		const ws = await agent.workspace(t.workspaceRef);
+		await expect(ws.readFile(TOKEN)).rejects.toThrow();
+		await expect(ws.readFile("/workspace/.gemini/antigravity-cli/settings.json")).rejects.toThrow();
+		// The conversation agy named is the thread's session; its tokens, with no dollars.
+		expect((await s.pool.query("select session_id from pim_forge.forge_harness_sessions where thread_id = $1", [threadId])).rows[0].session_id).toBe(ANTIGRAVITY_SESSION);
+		const call = (await s.store.events(threadId, { kind: "model_call" }))[0]!;
+		expect(Number(call.tokens_in) + Number(call.tokens_out)).toBeGreaterThan(0);
+		// A later turn resumes it, with the token the last one left, and its tokens count once more, not the sum again.
+		await s.forge.steer(ada, threadId, "more", "agy-2");
+		await w.step(threadId);
+		const second = runs[1]!;
+		expect(second.token).toBe('{"token":"refreshed-1"}');
+		expect(second.argv.slice(second.argv.indexOf("--conversation"), second.argv.indexOf("--conversation") + 2)).toEqual(["--conversation", ANTIGRAVITY_SESSION]);
+		expect(second.argv[2]).toBe("more");
+		expect(await s.scheduler.acquireLogin("ada", "antigravity", "other")).toBe(true);
 	});
 });
 

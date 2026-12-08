@@ -150,7 +150,11 @@ function spendText(
 ) {
   if (thread.providerKind === "agent-hosted")
     return thread.cost == null ? t("codingSpentUnmetered") : money(thread.cost);
-  if (thread.harness === "amp" || thread.harness === "codex")
+  if (
+    thread.harness === "amp" ||
+    thread.harness === "codex" ||
+    thread.harness === "antigravity"
+  )
     return t("codingSpentUnmetered");
   if (thread.budgetUsd === null)
     return t("codingSpentNoBudget", { spent: money(thread.spentUsd) });
@@ -190,6 +194,7 @@ function problemText(error: unknown): string {
 const CONNECTABLE_HARNESSES: ConnectableHarness[] = [
   "claude-code",
   "codex",
+  "antigravity",
   "amp",
   "mistral-vibe",
 ];
@@ -523,6 +528,7 @@ const MODEL_TEXT: Record<
 > = {
   "claude-code": { placeholder: "sonnet", hint: "codingModelCliHint" },
   codex: { placeholder: "gpt-5-codex", hint: "codingModelCliHint" },
+  antigravity: { placeholder: "gemini-4-neon", hint: "codingModelCliHint" },
   "mistral-vibe": {
     placeholder: "mistral-medium-3.5",
     hint: "codingModelVibeHint",

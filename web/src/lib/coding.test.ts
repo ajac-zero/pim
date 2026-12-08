@@ -370,7 +370,12 @@ describe("the start form", () => {
     );
     // A CLI's is typed, with no provider to choose.
     const { modelProvider: _, ...typed } = form;
-    for (const harness of ["claude-code", "codex", "mistral-vibe"] as const) {
+    for (const harness of [
+      "claude-code",
+      "codex",
+      "antigravity",
+      "mistral-vibe",
+    ] as const) {
       expect(startProblems({ ...typed, harness, model: "" }).model).toBe(
         "codingModelMissing",
       );
@@ -400,6 +405,9 @@ describe("the start form", () => {
     expect(
       startProfile({ ...form, harness: "claude-code", model: " sonnet " }),
     ).toEqual({ providerId: "claude-code", model: "sonnet" });
+    expect(
+      startProfile({ ...form, harness: "antigravity", model: "gemini-4-neon" }),
+    ).toEqual({ providerId: "antigravity", model: "gemini-4-neon" });
     expect(
       startProfile({ ...form, harness: "amp", model: "openai/gpt-6.1-sol" }),
     ).toEqual({ providerId: "openai", model: "gpt-6.1-sol" });

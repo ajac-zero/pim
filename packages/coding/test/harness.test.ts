@@ -1,4 +1,6 @@
+import { spawn, spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
+import { AntigravityStreamParser, antigravity } from "../src/harness/antigravity";
 import { CLAUDE_CODE_FLAGS, ClaudeStreamParser, claudeCode } from "../src/harness/claude-code";
 import { authEnv } from "../src/harness/auth";
 import { CODEX_FLAGS, CodexJsonParser, codex, shellScript } from "../src/harness/codex";
@@ -11,6 +13,7 @@ import type { CodingThreadRow } from "../src/thread-store";
 import type { TestRun } from "../src/tools/index";
 import type { Restored } from "../src/vault/inject";
 import { type ExecEvent, type ExecOptions, type Workspace, WorkspaceFileError } from "../src/workspace/types";
+import { ANTIGRAVITY_SESSION, antigravityFixture, antigravityLines } from "./support/antigravity";
 import { CLAUDE_SESSION, claudeFixture, claudeLines } from "./support/claude-code";
 import { CODEX_SESSION, codexFixture, codexLines } from "./support/codex";
 import { VIBE_META, VIBE_SESSION, vibeExport, vibeLines, vibeOutput } from "./support/vibe";
@@ -361,6 +364,201 @@ describe("Codex's command line", () => {
 	});
 });
 
+describe("Antigravity's stream-json", () => {
+	const AGY_TURN: HarnessTurn = { ...TURN, sessionId: "5d3c7a9e-1b2f-4c6d-8e0a-9f1b2c3d4e5f", model: "gemini-4-neon" };
+	const read = (lines: readonly string[], turn: HarnessTurn = AGY_TURN) => {
+		const parser = new AntigravityStreamParser(turn);
+		return lines.flatMap((line) => parser.parseLine(line));
+	};
+
+	it("is read into the conversation, the text as it is written, one message for each step with its tokens, tool calls with their results, and the result", () => {
+		const events = read(antigravityLines("turn"));
+		expect(events.filter((event) => event.type === "unparsed")).toEqual([]);
+		expect(events[0]).toEqual({ type: "session", sessionId: ANTIGRAVITY_SESSION, model: "gemini-4-neon" });
+		expect(events.filter((event) => event.type === "delta")).toEqual([
+			{ type: "delta", kind: "text", text: "I'll run the " },
+			{ type: "delta", kind: "text", text: "tests first." },
+			{ type: "delta", kind: "text", text: " \n" },
+			{ type: "delta", kind: "text", text: "Fixed `greet` to include the name; the tests pass now." },
+		]);
+		const messages = events.flatMap((event) => (event.type === "assistant" || event.type === "tool_result" ? [event.message] : []));
+		// The step that only reasoned, the user's own step and the checkpoint say nothing; a tool step is its call, then its result.
+		expect(messages.map((message) => (message.role === "assistant" ? message.content.map((part) => part.type === "toolCall" ? `call:${part.name}` : part.type) : [`result:${message.toolName}`]))).toEqual([
+			["text"],
+			["call:run_command"],
+			["result:run_command"],
+			["call:write_to_file"],
+			["result:write_to_file"],
+			["call:run_command"],
+			["result:run_command"],
+			["call:run_command"],
+			["result:run_command"],
+			["text"],
+		]);
+		const assistants = events.filter((event): event is Extract<HarnessEvent, { type: "assistant" }> => event.type === "assistant");
+		expect(assistants.map((event) => event.messageId)).toEqual(["step-1", "step-2", "step-4", "step-5", "step-6", "step-7"]);
+		// The step's words, with Google's input tokens counted without the cached ones, which are counted apart.
+		expect(assistants[0]!.message).toMatchObject({ provider: "antigravity", model: "gemini-4-neon", stopReason: "stop", content: [{ type: "text", text: "I'll run the tests first." }], usage: { input: 10302 - 8113, output: 182, cacheRead: 8113, cacheWrite: 0, totalTokens: 10484 } });
+		// `run_command`'s CommandLine is the command, where the runner looks for test runs; the rest of its parameters stay.
+		expect(assistants[1]!.message).toMatchObject({ stopReason: "toolUse", content: [{ type: "toolCall", id: "tool-2", name: "run_command", arguments: { command: "npm test", Cwd: "/workspace/repo" } }] });
+		expect(assistants[1]!.message.content[0]).not.toHaveProperty("arguments.CommandLine");
+		expect(assistants[2]!.message.content[0]).toMatchObject({ name: "write_to_file", arguments: { TargetFile: "/workspace/repo/src/greet.ts" } });
+		const results = events.filter((event): event is Extract<HarnessEvent, { type: "tool_result" }> => event.type === "tool_result");
+		expect(results[0]!.message).toMatchObject({ toolCallId: "tool-2", toolName: "run_command", isError: false, content: [{ type: "text", text: expect.stringContaining("Tests  1 failed | 3 passed (4)") }] });
+		// A tool that reports an error is an error result with what it said.
+		expect(results[3]!.message).toMatchObject({ toolCallId: "tool-6", isError: true, content: [{ type: "text", text: "The command timed out" }] });
+		expect(events.some((event) => event.type === "auth_failed")).toBe(false);
+		// The run's tokens, from the result (the sum of its steps'), with the cached ones apart.
+		expect(events.at(-2)).toEqual({ type: "usage", usage: { input: 32918 - 29295, output: 349, cacheRead: 29295, cacheWrite: 0 } });
+		expect(events.at(-1)).toEqual({ type: "result", ok: true, reason: null, sessionId: ANTIGRAVITY_SESSION, sessionCostUsd: null, text: "Fixed `greet` to include the name; the tests pass now.", errors: [] });
+	});
+
+	it("adds the run's tokens to the conversation's earlier ones, since the result counts the run only", () => {
+		const before = { input: 1000, output: 100, cacheRead: 5000, cacheWrite: 0 };
+		const events = read(antigravityLines("turn"), { ...AGY_TURN, sessionId: ANTIGRAVITY_SESSION, resume: true, sessionBefore: { costUsd: 0, usage: before } });
+		expect(events.find((event) => event.type === "usage")).toEqual({ type: "usage", usage: { input: 1000 + 3623, output: 100 + 349, cacheRead: 5000 + 29295, cacheWrite: 0 } });
+	});
+
+	it("reports a failed run's error, and says the login is gone when that is what it printed", () => {
+		expect(read(antigravityLines("failed")).at(-1)).toEqual({ type: "result", ok: false, reason: "error", sessionId: ANTIGRAVITY_SESSION, sessionCostUsd: null, text: null, errors: ["model gemini-4-neon is not available on your plan"] });
+		expect(read(antigravityLines("failed")).some((event) => event.type === "auth_failed")).toBe(false);
+		// What agy 1.5.26 printed with no login: a result with no conversation, whose error is the login's.
+		const unauth = read(antigravityLines("unauth"));
+		expect(unauth.map((event) => event.type)).toEqual(["usage", "auth_failed", "result"]);
+		expect(unauth[1]).toEqual({ type: "auth_failed", message: "authentication failed or timed out" });
+		expect(unauth[2]).toMatchObject({ type: "result", ok: false, reason: "error", sessionId: null });
+		// A conversation it resumes is the result's when the result names none.
+		expect(read([antigravityLines("unauth")[0]!], { ...AGY_TURN, sessionId: ANTIGRAVITY_SESSION, resume: true }).at(-1)).toMatchObject({ sessionId: ANTIGRAVITY_SESSION });
+	});
+
+	it("is not ok for a canceled or interrupted run, with a reason when the CLI gave none", () => {
+		for (const status of ["CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"]) {
+			const line = JSON.stringify({ event: "result", result: { conversation_id: ANTIGRAVITY_SESSION, status, response: "" } });
+			expect(read([line]).at(-1)).toEqual({ type: "result", ok: false, reason: "error", sessionId: ANTIGRAVITY_SESSION, sessionCostUsd: null, text: null, errors: [`Antigravity stopped: ${status.toLowerCase()}`] });
+		}
+	});
+
+	it("skips what the transcript has no use for, and keeps a line it can't read for the operator", () => {
+		const skipped = [
+			'{"event":"step_update","step_update":{"conversation_id":"c","step_index":0,"state":"DONE","step_type":"user_input"}}',
+			'{"event":"step_update","step_update":{"conversation_id":"c","step_index":4,"state":"DONE","step_type":"checkpoint","usage":{"input_tokens":1}}}',
+			'{"event":"step_update","step_update":{"conversation_id":"c","step_index":5,"state":"DONE","step_type":"subagent","subagent_info":{"subagents":[]}}}',
+			'{"event":"step_update","step_update":{"conversation_id":"c","step_index":6,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}',
+			'{"event":"progress"}',
+			"",
+		];
+		expect(read(skipped)).toEqual([]);
+		expect(read(["Authentication required.", "[1,2]"])).toEqual([
+			{ type: "unparsed", line: "Authentication required." },
+			{ type: "unparsed", line: "[1,2]" },
+		]);
+	});
+
+	it("shows a tool step once however often it is reported done, and reads other tools' parameters as they are", () => {
+		const line = (index: number) => JSON.stringify({ event: "step_update", step_update: { step_index: index, state: "DONE", step_type: "tool", tool_name: "view_file", tool_info: { parameters: { AbsolutePath: "/workspace/repo/a.ts" }, output: { lines: 3 } } } });
+		const events = read([line(9), line(9), line(10)]);
+		expect(events.map((event) => event.type)).toEqual(["assistant", "tool_result", "assistant", "tool_result"]);
+		expect(events[0]).toMatchObject({ message: { content: [{ type: "toolCall", id: "tool-9", name: "view_file", arguments: { AbsolutePath: "/workspace/repo/a.ts" } }] } });
+		// An output that isn't text is kept as JSON.
+		expect(events[1]).toMatchObject({ message: { isError: false, content: [{ type: "text", text: '{"lines":3}' }] } });
+	});
+});
+
+describe("Antigravity's command line", () => {
+	const AGY_TURN: HarnessTurn = { ...TURN, sessionId: "5d3c7a9e-1b2f-4c6d-8e0a-9f1b2c3d4e5f" };
+	const LOG = `/tmp/pim-agy-${AGY_TURN.sessionId}.log`;
+
+	it("runs `agy -p` with stream-json, every tool call approved and a log file named by the turn, Pim's instructions ahead of the first prompt", () => {
+		expect(antigravity.buildCommand(AGY_TURN)).toEqual(["agy", "-p", "Don't push.\n\nFix the greeting test", "--output-format", "stream-json", "--dangerously-skip-permissions", "--log-file", LOG]);
+	});
+
+	it("resumes the conversation with the prompt alone, since the conversation already holds the instructions, and asks for the model", () => {
+		const command = antigravity.buildCommand({ ...AGY_TURN, sessionId: ANTIGRAVITY_SESSION, resume: true, model: "gemini-4-hydrogen", prompt: "--now fix it too" });
+		expect(command).toEqual(["agy", "-p", "--now fix it too", "--output-format", "stream-json", "--dangerously-skip-permissions", "--log-file", `/tmp/pim-agy-${ANTIGRAVITY_SESSION}.log`, "--conversation", ANTIGRAVITY_SESSION, "--model", "gemini-4-hydrogen"]);
+	});
+
+	it("asks for an effort only where the CLI takes one: not with a model that names its effort, not with an Orchestrator, and `minimal` is `low`", () => {
+		const effortOf = (model: string | null, effort: string | null | undefined) => {
+			const command = antigravity.buildCommand({ ...AGY_TURN, model, effort });
+			return command.includes("--effort") ? command[command.indexOf("--effort") + 1] : null;
+		};
+		expect(effortOf("gemini-4-neon", "high")).toBe("high");
+		expect(effortOf(null, "xhigh")).toBe("xhigh");
+		expect(effortOf("gemini-4-carbon", " Max ")).toBe("max");
+		expect(effortOf("gemini-4-neon", "minimal")).toBe("low");
+		expect(effortOf("gemini-4-neon-high", "low")).toBeNull();
+		expect(effortOf("gemini-pro-orchestrator-neon", "high")).toBeNull();
+		expect(effortOf("gemini-4-neon", "turbo")).toBeNull();
+		expect(effortOf("gemini-4-neon", "")).toBeNull();
+		expect(effortOf("gemini-4-neon", null)).toBeNull();
+		expect(effortOf("gemini-4-neon", undefined)).toBeNull();
+		// The effort is a flag's value, never glued to the model.
+		expect(antigravity.buildCommand({ ...AGY_TURN, model: "gemini-4-neon", effort: "high" }).slice(-4)).toEqual(["--model", "gemini-4-neon", "--effort", "high"]);
+	});
+
+	it("is a subscription harness whose runs one lock serializes, with its own environment and no cost", () => {
+		expect(antigravity).toMatchObject({ id: "antigravity", reportsCost: false, shellTool: "run_command", env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true", SSH_CONNECTION: "1" } });
+		expect(antigravity.concurrentLogin).toBeFalsy();
+		expect(antigravity.apiKeyEnv).toBeUndefined();
+		expect(antigravity.egress).toEqual(["accounts.google.com", "oauth2.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com", "generativelanguage.googleapis.com", "businessaicode.googleapis.com", "aiplatform.googleapis.com", "antigravity.google"]);
+		expect(cliHarness("antigravity")).toBe(antigravity);
+	});
+
+	it("finds the sign-in page in what `agy acp --login` prints, whole, and not before it is all there", () => {
+		expect(antigravity.login!.mode).toBe("paste_code");
+		expect(antigravity.login!.command).toEqual(["agy", "acp", "--login", "--disable-telemetry"]);
+		// What agy 1.5.26 printed.
+		const printed = antigravityFixture("login");
+		const url = antigravity.login!.authorizationUrl(printed)!;
+		expect(url).toMatch(/^https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?access_type=offline&client_id=/);
+		expect(url).toContain("redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback");
+		expect(url).toContain("&state=");
+		expect(url).not.toMatch(/\s/);
+		expect(antigravity.login!.authorizationUrl("Open this link in a browser to log in with Google:\n\n")).toBeNull();
+		expect(antigravity.login!.authorizationUrl("  \u001b[94mhttps://accounts.google.com/o/oauth2/auth?x=1\u001b[0m.\n")).toBe("https://accounts.google.com/o/oauth2/auth?x=1");
+		expect(antigravity.login!.authorizationUrl("Visit https://evil.example/accounts.google.com/o")).toBeNull();
+	});
+
+	it("tells a lost login from what it prints on its error output, and not a model's refusal", () => {
+		const failure = antigravity.loginFailure!;
+		expect(failure.test("Authentication required. Please visit the URL to log in:")).toBe(true);
+		expect(failure.test("error: authentication failed or timed out")).toBe(true);
+		expect(failure.test("Error: not authenticated, please sign in")).toBe(true);
+		expect(failure.test("model gemini-4-neon is not available on your plan")).toBe(false);
+	});
+
+	it("signals the turn's process and what it started, by the log file on its command line", () => {
+		expect(antigravity.signalCommand(ANTIGRAVITY_SESSION, "INT").slice(0, 2)).toEqual(["sh", "-c"]);
+		expect(antigravity.signalCommand(ANTIGRAVITY_SESSION, "KILL").slice(4)).toEqual([`/tmp/pim-agy-${ANTIGRAVITY_SESSION}.log`, "KILL"]);
+	});
+
+	// Real processes: a stand-in for agy that started a command, and an unrelated process with another session's log file.
+	const hasPgrep = spawnSync("pgrep", ["-V"]).status === 0;
+	it.skipIf(!hasPgrep)("ends the CLI and the command it started with SIGINT, and leaves another session's alone", async () => {
+		const id = `test-${process.pid}-${Date.now()}`;
+		const standIn = (session: string) => spawn("sh", ["-c", "sleep 60 & wait", "agy", "--log-file", `/tmp/pim-agy-${session}.log`], { stdio: "ignore", detached: false });
+		const mine = standIn(id);
+		const other = standIn(`${id}-other`);
+		const exited = (child: ReturnType<typeof spawn>) => new Promise<string | null>((resolve) => child.once("exit", (_code, signal) => resolve(signal)));
+		const [mineExit, otherExit] = [exited(mine), exited(other)];
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			const [cmd, ...args] = antigravity.signalCommand(id, "INT");
+			expect(spawnSync(cmd!, args).status).toBe(0);
+			expect(await mineExit).toBe("SIGINT");
+			// Its command went with it: nothing of this session's is left.
+			expect(spawnSync("pgrep", ["-f", `pim-agy-${id}.log`]).status).toBe(1);
+			expect(other.exitCode).toBeNull();
+			expect(spawnSync("pgrep", ["-f", `pim-agy-${id}-other.log`]).status).toBe(0);
+		} finally {
+			mine.kill("SIGKILL");
+			other.kill("SIGKILL");
+			await otherExit;
+			spawnSync("pkill", ["-KILL", "-f", `pim-agy-${id}`]);
+		}
+	});
+});
+
 /** The turn the Vibe fixtures were captured with: a new session, so Pim's id names its run directory. */
 const VIBE_TURN: HarnessTurn = { ...TURN, sessionId: "5d3c7a9e-1b2f-4c6d-8e0a-9f1b2c3d4e5f" };
 const VIBE_DIR = vibeRunDir(VIBE_TURN.sessionId);
@@ -649,7 +847,7 @@ function scripted(script: Script, files = new Map<string, string>()) {
 				return;
 			}
 			const name = cmd[0] === "/bin/sh" ? cmd[7] : cmd[0] === "sh" ? cmd[4] : cmd[0];
-			if (name !== "claude" && name !== "codex" && name !== "vibe") throw new Error(`no ${cmd[0]}`);
+			if (name !== "claude" && name !== "codex" && name !== "vibe" && name !== "agy") throw new Error(`no ${cmd[0]}`);
 			log.push(name);
 			yield* script(options, signals);
 		},
@@ -1148,6 +1346,56 @@ describe("a Codex run", () => {
 		expect(await new HarnessRunner(options).prepare("op-1", { sessionId: CODEX_TURN.sessionId, resume: false })).toEqual({ status: "login_required" });
 		expect(commands).toEqual([]);
 		expect(log).toEqual(["restore", "write back"]);
+	});
+});
+
+describe("an Antigravity run", () => {
+	const AGY_TURN: HarnessTurn = { ...TURN, sessionId: "5d3c7a9e-1b2f-4c6d-8e0a-9f1b2c3d4e5f", model: "gemini-4-neon" };
+	const agyDeps = (workspace: Workspace, log: string[], overrides: Partial<RunnerDeps> & { connected?: boolean } = {}) =>
+		deps(workspace, log, { harness: antigravity, credentials: { restore: async () => (log.push("restore"), { ...RESTORED, harness: "antigravity", connected: overrides.connected ?? true }), writeBack: async () => void log.push("write back") }, ...overrides });
+
+	it("restores the login under the home, runs agy in the checkout with its environment and no config variable, takes the person's lock, and reads the run's tokens and test runs", async () => {
+		const { workspace, commands, log } = scripted(() => prints(antigravityLines("turn")));
+		const { options, tests, events } = agyDeps(workspace, log);
+		const runner = new HarnessRunner(options);
+		expect(await runner.prepare("op-1", { sessionId: AGY_TURN.sessionId, resume: false })).toEqual({ status: "ready" });
+		const result = await runner.run(AGY_TURN, 60_000);
+		expect(result).toMatchObject({ status: "done", sessionId: ANTIGRAVITY_SESSION, sessionCostUsd: null, model: "gemini-4-neon", lines: antigravityLines("turn").length });
+		expect(result.sessionUsage).toEqual({ input: 32918 - 29295, output: 349, cacheRead: 29295, cacheWrite: 0 });
+		// Two refreshes at once can spoil its token file, so a run takes the person's lock, as Claude Code's does.
+		expect(log).toEqual(["lock", "restore", "agy", "write back", "unlock"]);
+		expect(commands[0]!.cmd).toEqual(antigravity.buildCommand(AGY_TURN));
+		expect(commands[0]!.options).toMatchObject({ cwd: "/workspace/repo", env: { HOME: "/workspace", AGY_CLI_DISABLE_AUTO_UPDATE: "true", SSH_CONNECTION: "1" } });
+		// It finds its directory under HOME: nothing points it elsewhere.
+		expect(Object.keys(commands[0]!.options.env!).sort()).toEqual(["AGY_CLI_DISABLE_AUTO_UPDATE", "HOME", "SSH_CONNECTION"]);
+		expect(events.some((event) => event.type === "tool_result")).toBe(true);
+		// `run_command` is its shell tool: both runs of `npm test` are test runs, the failing one by vitest's summary, the passing one by its output.
+		expect(tests).toEqual([
+			expect.objectContaining({ command: "npm test", summary: { format: "vitest", passed: 3, failed: 1, skipped: 0, total: 4 } }),
+			expect.objectContaining({ command: "npm test", exitCode: 0, summary: { format: "vitest", passed: 4, failed: 0, skipped: 0, total: 4 } }),
+		]);
+	});
+
+	it("ends a turn with no login as login_required, from its result and from its error output alone", async () => {
+		for (const script of [
+			() => prints(antigravityLines("unauth"), 1),
+			async function* () {
+				yield { type: "stderr", data: "Authentication required. Please visit the URL to log in:\n" } as ExecEvent;
+				yield { type: "exit", code: 1 } as ExecEvent;
+			},
+		] as Script[]) {
+			const { workspace, log } = scripted(script);
+			const { options } = agyDeps(workspace, log);
+			expect(await (await prepared(options)).run(AGY_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "login_required" });
+		}
+	});
+
+	it("never reports a turn as done without a successful result", async () => {
+		const { workspace, log } = scripted(() => prints(antigravityLines("failed"), 1));
+		const { options } = agyDeps(workspace, log);
+		expect(await (await prepared(options)).run(AGY_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error", detail: expect.stringContaining("model gemini-4-neon is not available on your plan") });
+		const crashed = scripted(() => prints(antigravityLines("turn").slice(0, -1), 0));
+		expect(await (await prepared(agyDeps(crashed.workspace, crashed.log).options)).run(AGY_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error" });
 	});
 });
 

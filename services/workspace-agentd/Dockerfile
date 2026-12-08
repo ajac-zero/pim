@@ -53,6 +53,28 @@ RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
 	&& npm cache clean --force \
 	&& codex --version
 
+# Google's Antigravity CLI (`agy`), unmodified, for coding threads whose harness is `antigravity` (packages/coding/src/harness/antigravity.ts).
+# Pinned the same way: bump the version and both checksums on purpose, after checking its flags and `-p --output-format stream-json`
+# against that file. Its release is a tarball holding one binary, `antigravity`, which is installed as `agy`; the build fails
+# if either architecture's download is not the checksummed one.
+ARG ANTIGRAVITY_VERSION=1.5.26
+ARG ANTIGRAVITY_BUILD=${ANTIGRAVITY_VERSION}-5842117080252416
+ARG ANTIGRAVITY_SHA512_AMD64=329e6075826b130477140cc53d19c51dc92336d417283902d33414a0bef4e3fbc9c504c93d8c3174ed5e2449d9378edffefbaeaca0c0a1c40a4b2fb74fb7fe81
+ARG ANTIGRAVITY_SHA512_ARM64=e4c21ab9f2d4e201f987eac13a57a984874d5ac5baea8f8aed7a976bd218f1a691c6cb6ac67aa9316f1653c4da83bc1df2d44748d00b4748cfe507ee5f0c7f4a
+ARG TARGETARCH
+RUN set -eu; \
+	case "${TARGETARCH:-amd64}" in \
+		amd64) path=linux-x64/cli_linux_x64.tar.gz; sha512="${ANTIGRAVITY_SHA512_AMD64}" ;; \
+		arm64) path=linux-arm/cli_linux_arm64.tar.gz; sha512="${ANTIGRAVITY_SHA512_ARM64}" ;; \
+		*) echo "no Antigravity CLI for ${TARGETARCH}" >&2; exit 1 ;; \
+	esac; \
+	curl -fsSL -o /tmp/antigravity.tar.gz "https://storage.googleapis.com/antigravity-public/antigravity-cli/${ANTIGRAVITY_BUILD}/${path}"; \
+	echo "${sha512}  /tmp/antigravity.tar.gz" | sha512sum -c -; \
+	tar -xzf /tmp/antigravity.tar.gz -C /tmp antigravity; \
+	install -m 755 /tmp/antigravity /usr/local/bin/agy; \
+	rm -f /tmp/antigravity /tmp/antigravity.tar.gz; \
+	agy --version
+
 # Mistral Vibe, from its stage above, at the same path: its scripts name their Python by it.
 COPY --from=vibe /opt/vibe /opt/vibe
 RUN ln -s /opt/vibe/bin/vibe /usr/local/bin/vibe \

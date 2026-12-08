@@ -126,6 +126,9 @@ it("puts the thinking level picker beside the model picker, only for a model tha
     expect(html.indexOf('aria-label="Thinking: Medium"')).toBeLessThan(
       html.indexOf('aria-label="Model: Draft Model"'),
     );
+    // The trigger shows the level as a meter, not as text.
+    expect(html).toContain('data-thinking-level="medium"');
+    expect(html).not.toContain(">Medium<");
     expect(render(undefined)).not.toMatch(/aria-label="Thinking:/);
   } finally {
     vi.unstubAllGlobals();

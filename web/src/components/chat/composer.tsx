@@ -10,16 +10,16 @@ import {
   type ThinkingChoice,
   useSessionModel,
 } from "~/components/chat/model-menu";
+import { ThinkingMeter } from "~/components/chat/thinking-meter";
 import { FileKindIcon } from "~/components/file-kind-icon";
 import { type TranslationKey, useI18n } from "~/components/i18n";
 import {
   AlertCircle,
   ArrowUp,
-  Brain,
+  AudioLines,
   Camera,
   Check,
   Loader2,
-  Mic,
   Paperclip,
   Plus,
   Sparkles,
@@ -985,7 +985,7 @@ function ComposerInner({
                 {voice.listening ? (
                   <Square className="size-4 fill-current" />
                 ) : (
-                  <Mic className="size-4.5" />
+                  <AudioLines className="size-5" />
                 )}
               </Button>
             ) : (
@@ -1114,25 +1114,36 @@ const THINKING_NAMES: Record<ThinkingChoice["level"], TranslationKey> = {
  */
 function ThinkingPicker({ thinking }: { thinking: ThinkingChoice }) {
   const { t } = useI18n();
-  const name = t(THINKING_NAMES[thinking.level]);
+  const label = t("chooseThinking", {
+    level: t(THINKING_NAMES[thinking.level]),
+  });
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          aria-label={t("chooseThinking", { level: name })}
-          disabled={thinking.choose.isPending}
-          className="h-9 shrink-0 gap-1.5 px-2.5 text-[13px] text-muted-foreground max-sm:w-9 max-sm:px-0"
-        >
-          {thinking.choose.isPending ? (
-            <Loader2 className="size-4 animate-spin" />
-          ) : (
-            <Brain className="size-4" />
-          )}
-          <span className="max-sm:hidden">{name}</span>
-        </Button>
-      </DropdownMenuTrigger>
+      <TooltipProvider>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-label={label}
+                disabled={thinking.choose.isPending}
+                className="size-9 shrink-0 rounded-full text-muted-foreground"
+              >
+                {thinking.choose.isPending ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <ThinkingMeter level={thinking.level} className="size-4.5" />
+                )}
+              </Button>
+            </DropdownMenuTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="top" sideOffset={6} showArrow={false}>
+            {label}
+          </TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
       <DropdownMenuContent
         align="end"
         side="top"
@@ -1149,6 +1160,7 @@ function ThinkingPicker({ thinking }: { thinking: ThinkingChoice }) {
             }}
             className="min-h-11 gap-3"
           >
+            <ThinkingMeter level={level} className="size-5 text-foreground" />
             <span className="min-w-0 flex-1 truncate">
               {t(THINKING_NAMES[level])}
             </span>

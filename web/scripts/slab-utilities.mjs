@@ -25,6 +25,8 @@ const links = (deg, half, r) => {
 
 export const utilities = {
   Activity: { bodies: [], solid: "M2.4 11.5h4.2l3.2-8.8 4.2 17.1 3-8.3h4.6", strokes: "" },
+  // A sound wave of five bars, tallest in the middle: the voice button.
+  AudioLines: line("M3 9v4m4.5-7v10M12 3v16m4.5-13v10M21 9v4"),
   AlertCircle: body(circle(12, 10.5, 8), "M12 6.5v5m0 3h.01"),
   AppWindow: body(window, "M3.5 8h17M7 6h.01m3 0h.01"),
   Archive: { bodies: [box(3, 3.5, 18, 4, 1), box(5, 7.5, 14, 11, 1)], strokes: "M10 11.5h4" },

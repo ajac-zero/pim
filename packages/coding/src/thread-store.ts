@@ -18,9 +18,9 @@ import type { WorkspaceRef } from "./workspace/types";
 export type CodingThreadState = "provisioning" | "queued" | "idle" | "running" | "waiting_input" | "failed" | "archived";
 
 /** Which coding agent runs a thread: pi, the one Pim has built in, or one of the other harnesses. */
-export type CodingHarness = "pi" | "claude-code" | "codex" | "mistral-vibe" | "amp";
+export type CodingHarness = "pi" | "claude-code" | "codex" | "antigravity" | "mistral-vibe" | "amp";
 
-export const CODING_HARNESSES: readonly CodingHarness[] = ["pi", "claude-code", "codex", "mistral-vibe", "amp"];
+export const CODING_HARNESSES: readonly CodingHarness[] = ["pi", "claude-code", "codex", "antigravity", "mistral-vibe", "amp"];
 
 /**
  * What kind of provider runs a thread's agent: a workspace Pim made for it,

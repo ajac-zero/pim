@@ -31,6 +31,7 @@ export type CodingHarness =
   | "pi"
   | "claude-code"
   | "codex"
+  | "antigravity"
   | "mistral-vibe"
   | "amp";
 
@@ -38,6 +39,7 @@ export const HARNESS_NAMES: Record<CodingHarness, string> = {
   pi: "Pi",
   "claude-code": "Claude Code",
   codex: "Codex",
+  antigravity: "Antigravity",
   "mistral-vibe": "Mistral Vibe",
   amp: "Amp",
 };
@@ -691,6 +693,7 @@ export const START_HARNESSES: readonly CodingHarness[] = [
   "pi",
   "claude-code",
   "codex",
+  "antigravity",
   "mistral-vibe",
   "amp",
 ];
@@ -704,6 +707,7 @@ export const MAX_TASK = 2000;
 const CLI_PROVIDERS: Partial<Record<CodingHarness, string>> = {
   "claude-code": "claude-code",
   codex: "codex",
+  antigravity: "antigravity",
   "mistral-vibe": "mistral-vibe",
 };
 

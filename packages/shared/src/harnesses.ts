@@ -4,7 +4,7 @@
  * in as that person in one of two ways.
  *
  * - With a subscription, through the CLI's own login flow (Claude Code,
- *   Codex). Pim never reads what the CLI writes; it keeps the files below
+ *   Codex, Antigravity). Pim never reads what the CLI writes; it keeps the files below
  *   as one encrypted, opaque archive per person and harness, and puts them
  *   back only in that person's later workspaces.
  * - With an API key the person gives Pim (Mistral Vibe, Amp). The vault
@@ -16,7 +16,7 @@
  */
 
 /** The harnesses, by the id the vault and its API use. */
-export const HARNESSES = ["claude-code", "codex", "mistral-vibe", "amp"] as const;
+export const HARNESSES = ["claude-code", "codex", "antigravity", "mistral-vibe", "amp"] as const;
 
 export type Harness = (typeof HARNESSES)[number];
 
@@ -47,16 +47,19 @@ export function isLoginHarness(value: unknown): value is LoginHarness {
  * Where each harness keeps its login, and the only files of it the vault
  * keeps. `dir` is the CLI's config directory, relative to the workspace's
  * home, and `env` the variable that points the CLI at it, which a harness
- * run sets so the CLI finds it wherever the backend puts `HOME`. `files` are
- * paths relative to `dir`: the login and the CLI's own settings, never its
- * caches, session logs, project history or shell snapshots.
+ * run sets so the CLI finds it wherever the backend puts `HOME`; a CLI that
+ * finds its directory under `HOME` has none. `files` are paths relative to
+ * `dir`, possibly in a subdirectory: the login and the CLI's own settings,
+ * never its caches, session logs, project history or shell snapshots.
  */
-export const HARNESS_FILES: { readonly [H in LoginHarness]: { readonly dir: string; readonly env: string; readonly files: readonly string[] } } = {
+export const HARNESS_FILES: { readonly [H in LoginHarness]: { readonly dir: string; readonly env?: string; readonly files: readonly string[] } } = {
 	// Claude Code keeps its login in `.credentials.json` on Linux; with CLAUDE_CONFIG_DIR set, its
 	// global config `.claude.json` (account and onboarding state) lives in the same directory.
 	"claude-code": { dir: ".claude", env: "CLAUDE_CONFIG_DIR", files: [".credentials.json", ".claude.json", "settings.json"] },
 	// Codex keeps its login in `auth.json` and its settings in `config.toml` under CODEX_HOME.
 	codex: { dir: ".codex", env: "CODEX_HOME", files: ["auth.json", "config.toml"] },
+	// Antigravity (`agy`) keeps its login and settings in `$HOME/.gemini/antigravity-cli/` (the OAuth token as a 0600 JSON file where it has no desktop keyring), beside Gemini CLI's own `.gemini` files, which stay out.
+	antigravity: { dir: ".gemini", files: ["antigravity-cli/antigravity-oauth-token", "antigravity-cli/settings.json"] },
 };
 
 /**
@@ -131,6 +134,16 @@ export const HARNESS_DISCLOSURES: { readonly [H in Harness]: HarnessDisclosure }
 			"Pim keeps the CLI's configuration, including its login (auth.json), as an encrypted file it does not open, and puts it back only into your own coding sessions. Disconnect at any time to delete it.",
 			"One person per login: don't share your login with anyone or pool it with other people's.",
 			"OpenAI says to treat auth.json like a password, and not to use a ChatGPT login with public or open-source repositories. You can use an OpenAI API key instead.",
+		],
+	},
+	antigravity: {
+		title: "Use your Google AI plan with Antigravity",
+		paragraphs: [
+			"You sign in to the real, unmodified Antigravity CLI (agy), with its own login, inside your own sandbox, with your Google account. Pim never sees your password and never uses your login itself.",
+			"Pim keeps the CLI's OAuth token and settings as an encrypted file it does not open, and puts it back only into your own coding sessions. Disconnect at any time to delete it.",
+			"One person per login: don't share your login with anyone or pool it with other people's.",
+			"Gemini 4 Neon, Gemini 4 Carbon and the Orchestrator models need a paid Google AI Pro or Ultra plan, not a free or trial one; those get Gemini 4 Hydrogen.",
+			"Antigravity's headless mode currently loads the hooks and MCP servers that a repository configures in its .agents folder. Use it only on repositories you trust.",
 		],
 	},
 	"mistral-vibe": {

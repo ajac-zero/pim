@@ -1531,7 +1531,13 @@ describe("the settings tab", () => {
       connected: harness === "codex",
     }));
     renderWith(api, CodingConnectionsSection);
-    for (const name of ["Claude Code", "Codex", "Amp", "Mistral Vibe"]) {
+    for (const name of [
+      "Claude Code",
+      "Codex",
+      "Antigravity",
+      "Amp",
+      "Mistral Vibe",
+    ]) {
       expect(
         await screen.findByRole("region", { name: `Connect ${name}` }),
       ).toBeTruthy();
@@ -1927,6 +1933,69 @@ describe("connecting Claude Code", () => {
     expect(
       await panel.findByRole("button", { name: "Connect Claude Code" }),
     ).toBeTruthy();
+  });
+});
+
+describe("connecting Antigravity", () => {
+  const openPanel = async (api: CodingApi) => {
+    renderWith(api, CodingPage, "/coding");
+    fireEvent.click(await screen.findByRole("radio", { name: "Antigravity" }));
+    return screen.findByRole("region", { name: "Connect Antigravity" });
+  };
+
+  it("says what connecting means, with its logo, then relays the sign-in page and takes the pasted code", async () => {
+    const { api } = fakeApi();
+    const region = await openPanel(api);
+    expect(region.querySelector("[data-harness='antigravity']")).toBeTruthy();
+    const panel = within(region);
+    expect(await panel.findByText("Not connected")).toBeTruthy();
+    const disclosure = HARNESS_DISCLOSURES.antigravity;
+    expect(panel.getByText(disclosure.title)).toBeTruthy();
+    for (const paragraph of disclosure.paragraphs) {
+      expect(panel.getByText(paragraph)).toBeTruthy();
+    }
+    fireEvent.click(panel.getByRole("button", { name: "Connect Antigravity" }));
+    const link = (await panel.findByRole("link", {
+      name: /Sign in to Antigravity/,
+    })) as HTMLAnchorElement;
+    expect(link.href).toBe(SIGN_IN_URL);
+    fireEvent.change(panel.getByRole("textbox", { name: "Code" }), {
+      target: { value: " 4/0Aabc " },
+    });
+    fireEvent.click(panel.getByRole("button", { name: "Connect" }));
+    await waitFor(() =>
+      expect(api.vault.sendCode).toHaveBeenCalledWith("antigravity", "4/0Aabc"),
+    );
+  });
+
+  it("starts a thread on the model typed for it, whose spend is not metered", async () => {
+    const { api } = fakeApi();
+    await openPanel(api);
+    fireEvent.change(screen.getByRole("textbox", { name: /Repository/ }), {
+      target: { value: "https://github.com/acme/widgets" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: /Task/ }), {
+      target: { value: "Fix it" },
+    });
+    expect(
+      (screen.getByRole("textbox", { name: /Model/ }) as HTMLInputElement)
+        .placeholder,
+    ).toBe("gemini-4-neon");
+    typeModel("gemini-4-neon");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+    expect(api.start.mock.calls[0]?.[0]).toMatchObject({
+      harness: "antigravity",
+      profile: { providerId: "antigravity", model: "gemini-4-neon" },
+    });
+  });
+
+  it("shows a thread's spend as not metered, as Codex's is", async () => {
+    const { api } = fakeApi(
+      view({ harness: "antigravity", spentUsd: 0, budgetUsd: null }),
+    );
+    threadPage(api);
+    expect(await screen.findByText("Spend not metered")).toBeTruthy();
   });
 });
 

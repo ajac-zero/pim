@@ -83,7 +83,7 @@ describe("coding REST routes", () => {
 	it("never starts a thread without the model it runs on: 400 for a missing or half-named profile, for every harness, and nothing is made", async () => {
 		const before = (await call("ada", "GET", "/api/coding/threads")).body.threads.length;
 		const bare = (harness: string | undefined, over: object = {}) => call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", ...(harness ? { harness } : {}), operationId: `bare-${Math.random()}`, ...over });
-		for (const harness of [undefined, "pi", "claude-code", "codex", "mistral-vibe", "amp"]) {
+		for (const harness of [undefined, "pi", "claude-code", "codex", "antigravity", "mistral-vibe", "amp"]) {
 			const missing = await bare(harness);
 			expect(missing, String(harness)).toMatchObject({ status: 400, body: { code: "invalid" } });
 			expect(missing.body.error).toMatch(/needs a model: profile is required/);

@@ -26,10 +26,11 @@ export function harnessConfigDir(harness: LoginHarness, home = HARNESS_HOME): st
 	return `${home}/${HARNESS_FILES[harness].dir}`;
 }
 
-/** The environment a harness run sets, so the CLI finds its config directory; none for an API-key harness, which keeps no files. */
+/** The environment a harness run sets, so the CLI finds its config directory; none for an API-key harness, which keeps no files, nor for a CLI that finds its directory under `HOME`. */
 export function harnessEnv(harness: Harness, home = HARNESS_HOME): Record<string, string> {
 	if (!isLoginHarness(harness)) return {};
-	return { [HARNESS_FILES[harness].env]: harnessConfigDir(harness, home) };
+	const { env } = HARNESS_FILES[harness];
+	return env ? { [env]: harnessConfigDir(harness, home) } : {};
 }
 
 /** A workspace, and the person it is being used for. */

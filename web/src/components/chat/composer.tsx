@@ -10,9 +10,9 @@ import {
   type ThinkingChoice,
   useSessionModel,
 } from "~/components/chat/model-menu";
-import { ThinkingMeter } from "~/components/chat/thinking-meter";
+import { ThinkingPicker } from "~/components/chat/thinking-picker";
 import { FileKindIcon } from "~/components/file-kind-icon";
-import { type TranslationKey, useI18n } from "~/components/i18n";
+import { useI18n } from "~/components/i18n";
 import {
   AlertCircle,
   ArrowUp,
@@ -30,7 +30,6 @@ import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
@@ -721,7 +720,11 @@ function ComposerInner({
         // The whole field is the input: a click on its empty space, such as
         // the controls row, focuses the text.
         onClick={(event) => {
-          if (!(event.target as Element).closest("button, a, textarea"))
+          if (
+            !(event.target as Element).closest(
+              "button, a, textarea, [role=slider]",
+            )
+          )
             textareaRef.current?.focus();
         }}
         accept={saves ? undefined : IMAGE_TYPES.join(",")}
@@ -1092,83 +1095,6 @@ function ModelPicker({
           fallback={fallback}
           choose={choose.mutate}
         />
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
-
-const THINKING_NAMES: Record<ThinkingChoice["level"], TranslationKey> = {
-  off: "thinkingOff",
-  minimal: "thinkingMinimal",
-  low: "thinkingLow",
-  medium: "thinkingMedium",
-  high: "thinkingHigh",
-  xhigh: "thinkingXhigh",
-  max: "thinkingMax",
-};
-
-/**
- * The chat's thinking level (reasoning effort), beside the model picker: the
- * levels its model takes natively, with the one it thinks at now marked.
- * The choice holds for every turn of this chat until it is changed.
- */
-function ThinkingPicker({ thinking }: { thinking: ThinkingChoice }) {
-  const { t } = useI18n();
-  const label = t("chooseThinking", {
-    level: t(THINKING_NAMES[thinking.level]),
-  });
-  return (
-    <DropdownMenu>
-      <TooltipProvider>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                aria-label={label}
-                disabled={thinking.choose.isPending}
-                className="size-9 shrink-0 rounded-full text-muted-foreground"
-              >
-                {thinking.choose.isPending ? (
-                  <Loader2 className="size-4 animate-spin" />
-                ) : (
-                  <ThinkingMeter level={thinking.level} className="size-4.5" />
-                )}
-              </Button>
-            </DropdownMenuTrigger>
-          </TooltipTrigger>
-          <TooltipContent side="top" sideOffset={6} showArrow={false}>
-            {label}
-          </TooltipContent>
-        </Tooltip>
-      </TooltipProvider>
-      <DropdownMenuContent
-        align="end"
-        side="top"
-        className="w-56 max-w-[calc(100vw-2rem)]"
-      >
-        <DropdownMenuLabel className="font-normal text-muted-foreground text-xs">
-          {t("thinkingForChat")}
-        </DropdownMenuLabel>
-        {thinking.levels.map((level) => (
-          <DropdownMenuItem
-            key={level}
-            onSelect={() => {
-              if (level !== thinking.level) thinking.choose.mutate(level);
-            }}
-            className="min-h-11 gap-3"
-          >
-            <ThinkingMeter level={level} className="size-5 text-foreground" />
-            <span className="min-w-0 flex-1 truncate">
-              {t(THINKING_NAMES[level])}
-            </span>
-            {level === thinking.level && (
-              <Check className="size-4 text-primary" />
-            )}
-          </DropdownMenuItem>
-        ))}
       </DropdownMenuContent>
     </DropdownMenu>
   );

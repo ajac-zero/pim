@@ -9,7 +9,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ThinkingPicker } from "~/components/chat/thinking-picker";
+import { barSize, ThinkingPicker } from "~/components/chat/thinking-picker";
 
 const wide = (matches: boolean) =>
   vi.stubGlobal("matchMedia", () => ({
@@ -162,4 +162,126 @@ it("shows a menu of the levels instead on a narrow screen", () => {
   expect(screen.queryByRole("slider")).toBeNull();
   fireEvent.click(screen.getByRole("menuitem", { name: "High" }));
   expect(mutate).toHaveBeenCalledExactlyOnceWith("high");
+});
+
+// A composer row 0 to 600px wide, in px, whose picker ends at 600: what sits
+// before it is given its right edge in `data-right`.
+function inRow(
+  right: number | null,
+  levels: ThinkingLevel[] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+  ],
+) {
+  const mutate = vi.fn();
+  const element = (rightEdge: number | null) => (
+    <div data-composer-row data-right="600" data-left="0">
+      <div data-left="0" data-right="40" />
+      {rightEdge !== null && (
+        <div data-left={rightEdge - 36} data-right={rightEdge} />
+      )}
+      <ThinkingPicker
+        thinking={{
+          levels,
+          level: "medium",
+          choose: { mutate, isPending: false },
+        }}
+      />
+    </div>
+  );
+  const view = render(element(right));
+  return { view, element, mutate };
+}
+
+const stubBoxes = () =>
+  vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      const picker = this.dataset.slot === "thinking-picker";
+      const right = picker ? 600 : Number(this.dataset.right ?? 0);
+      const left = picker ? 564 : Number(this.dataset.left ?? 0);
+      return { left, right, width: right - left } as DOMRect;
+    });
+
+it("sizes the bar to the room it has, and has none for it below what a bar needs", () => {
+  // 7 levels: the brain, a slot of at least 1rem each, and the name.
+  expect(barSize(16.25, 7)).toEqual({ slot: 1.25, width: 16.25 });
+  expect(barSize(100, 7)?.width).toBe(16.25);
+  expect(barSize(15, 7)).toEqual({ slot: (15 - 7.5) / 7, width: 15 });
+  expect(barSize(14.5, 7)?.slot).toBe(1);
+  expect(barSize(14.4, 7)).toBeNull();
+  expect(barSize(9.5, 2)?.slot).toBe(1);
+  expect(barSize(9.4, 2)).toBeNull();
+});
+
+it("never covers another control: the bar fits the free space left of it, or the levels open as a menu", () => {
+  stubBoxes();
+  // A control ends at 354, so the free room is 600 - 354 - 6 = 240px = 15rem:
+  // the bar compresses its segments to fit.
+  const tight = inRow(354);
+  fireEvent.click(trigger());
+  settle();
+  expect(slider().style.width).toBe("15rem");
+  const slot = slider().querySelector<HTMLElement>("[data-level]")?.style.width;
+  expect(Number.parseFloat(slot ?? "")).toBeCloseTo((15 - 7.5) / 7, 5);
+  // Escape, then the control moves to 363: 231px is under the 232px a 7-level bar needs.
+  fireEvent.keyDown(window, { key: "Escape" });
+  settle();
+  tight.view.rerender(tight.element(363));
+  fireEvent.pointerDown(trigger(), { button: 0, ctrlKey: false });
+  expect(screen.queryByRole("slider")).toBeNull();
+  expect(screen.getByRole("menuitem", { name: "High" })).toBeTruthy();
+});
+
+it("opens the full bar with the row empty, and a short bar where fewer levels fit", () => {
+  stubBoxes();
+  const { view } = inRow(null);
+  fireEvent.click(trigger());
+  settle();
+  expect(slider().style.width).toBe("16.25rem");
+  view.unmount();
+
+  // 7 levels do not fit before a control ending at 400, but 2 do.
+  const two = inRow(400, ["minimal", "high"]);
+  fireEvent.click(trigger());
+  settle();
+  expect(slider().style.width).toBe("10rem");
+  two.view.unmount();
+  inRow(400);
+  fireEvent.click(trigger());
+  expect(screen.queryByRole("slider")).toBeNull();
+});
+
+it("does not count a control that steps aside while the bar is open, and says when it is open", () => {
+  stubBoxes();
+  const onOpenChange = vi.fn();
+  // A control ends right against the picker, at 560, but yields.
+  render(
+    <div data-composer-row data-left="0" data-right="600">
+      <div data-left="0" data-right="40" />
+      <div data-yields-to-thinking data-left="524" data-right="560" />
+      <ThinkingPicker
+        onOpenChange={onOpenChange}
+        thinking={{
+          levels: ["low", "medium", "high"],
+          level: "medium",
+          choose: { mutate: () => {}, isPending: false },
+        }}
+      />
+    </div>,
+  );
+  expect(onOpenChange).not.toHaveBeenCalled();
+  open();
+  expect(slider()).toBeTruthy();
+  expect(onOpenChange).toHaveBeenLastCalledWith(true);
+  // It steps back in only once the bar has shrunk away.
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(onOpenChange).toHaveBeenLastCalledWith(true);
+  settle();
+  expect(onOpenChange).toHaveBeenLastCalledWith(false);
 });

@@ -512,6 +512,9 @@ function ComposerInner({
         : undefined,
     [session],
   );
+  // The improve button steps aside while the thinking level bar is open, which
+  // grows left into the room it leaves.
+  const [thinkingOpen, setThinkingOpen] = useState(false);
   // The utility model rewrites the draft in place.
   const improve = useMutation({
     mutationFn: (draft: string) => pim.improvePrompt(draft),
@@ -907,7 +910,7 @@ function ComposerInner({
             autoFocus={autoFocus && !touchInput}
           />
         </div>
-        <div className="flex items-center gap-1.5 p-2.5 pt-1">
+        <div data-composer-row className="flex items-center gap-1.5 p-2.5 pt-1">
           {!hideAttach && (
             <>
               <Button
@@ -935,8 +938,9 @@ function ComposerInner({
           )}
           {controls}
           <div className="ml-auto flex items-center gap-1.5">
-            {(hasText || improve.isPending) && (
+            {(hasText || improve.isPending) && !thinkingOpen && (
               <Button
+                data-yields-to-thinking
                 type="button"
                 size="icon"
                 variant="ghost"
@@ -959,7 +963,12 @@ function ComposerInner({
               agent &&
               (session || draftModel) && (
                 <>
-                  {thinking && <ThinkingPicker thinking={thinking} />}
+                  {thinking && (
+                    <ThinkingPicker
+                      thinking={thinking}
+                      onOpenChange={setThinkingOpen}
+                    />
+                  )}
                   <ModelPicker
                     settings={settings}
                     current={current}

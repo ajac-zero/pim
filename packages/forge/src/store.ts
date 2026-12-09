@@ -23,6 +23,28 @@ export type StartInput = {
 	profile?: object | null;
 };
 
+/** Immutable two-phase destroy intent recorded atomically when transitioning `quiescing -> destroying`, tying idempotent deletion strictly to one exact workspace handle, provider instance, freeze token, and generation. */
+export type DestroyIntent = {
+	workspaceId: string;
+	tag: string;
+	instanceId: string | null;
+	quiesceToken: string;
+	generation: number;
+	reason: string;
+	headSha?: string | null;
+	objectKey?: string | null;
+	sha256?: string | null;
+	clean?: string | null;
+};
+
+/** Operation-lifetime pin preventing any reaper or teardown from quiescing or deleting a workspace while an active non-harness command (`runTests`, `push`, `merge`, `diff`) or turn holds it. */
+export type WorkspacePin = {
+	pinId: string;
+	threadId: string;
+	workspaceId: string;
+	release: () => Promise<void>;
+};
+
 export type ThreadRow = {
 	threadId: string;
 	ownerId: string;
@@ -58,6 +80,12 @@ export type ThreadRow = {
 	leaseHolder: string | null;
 	leaseEpoch: number;
 	cancelState: "none" | "requested" | "cancelled" | "uncertain";
+	/** Monotonically bumped on every workspace-touching operation (steer, continue, turn start, quiesce) to coordinate teardown atomicity. */
+	workspaceGeneration: number;
+	/** Coordinated teardown barrier: `quiescing` during final pre-destroy backup, `destroying` once committed to irreversible deletion with a verified backup. */
+	teardownState: "none" | "quiescing" | "destroying";
+	/** Immutable committed destroy intent owned across crash/lease retries when `teardownState === "destroying"`. */
+	destroyIntent: DestroyIntent | null;
 	archivedAt: Date | null;
 	computeTornDownAt: Date | null;
 	/** Epoch milliseconds. */
@@ -98,6 +126,9 @@ export const toThread = (r: Row): ThreadRow => ({
 	leaseHolder: r.lease_holder,
 	leaseEpoch: Number(r.lease_epoch),
 	cancelState: r.cancel_state,
+	workspaceGeneration: Number(r.workspace_generation ?? 0),
+	teardownState: (r.teardown_state as "none" | "quiescing" | "destroying") ?? "none",
+	destroyIntent: (r.destroy_intent as DestroyIntent | null) ?? null,
 	archivedAt: r.archived_at,
 	computeTornDownAt: r.compute_torn_down_at,
 	createdAt: new Date(r.created_at).getTime(),
@@ -113,8 +144,16 @@ function ledgerDetail(data: object | undefined): { model?: string; cacheReadToke
 
 export type EventInput = { kind: string; role?: string | null; data?: object; costUsd?: number; tokensIn?: number; tokensOut?: number; sourceCursor?: string | null };
 
-/** An inbox row is due unless it asks to wait (a turn's retry names the time, in ms since the epoch, in `notBefore`). */
-export const DUE = "coalesce((payload ->> 'notBefore')::bigint, 0) <= (extract(epoch from now()) * 1000)::bigint";
+/**
+ * An inbox row is due unless it asks to wait (a turn's retry names the time, in ms since the epoch, in `notBefore`).
+ * Accepts integer and legacy fractional numeric timestamps without crashing on `::bigint`; malformed, negative, scientific-notation, extreme, or non-finite values fail closed (`false`, quarantined rather than crashing global dispatch or triggering early).
+ */
+export const DUE = `(case
+	when (payload -> 'notBefore') is null or jsonb_typeof(payload -> 'notBefore') = 'null' then true
+	when jsonb_typeof(payload -> 'notBefore') in ('number', 'string') and (payload ->> 'notBefore') ~ '^[0-9]{1,18}(\\.[0-9]+)?$'
+		then (payload ->> 'notBefore')::numeric <= (extract(epoch from now()) * 1000)
+	else false
+end)`;
 
 export type OutboxTopic = "projection" | "wake" | "cost_ledger";
 
@@ -190,17 +229,84 @@ export class ForgeStore {
 		return r.rows[0] ? Number(r.rows[0].lease_epoch) : null;
 	}
 
+	/** Extends an already-held lease ONLY if `holder` and `epoch` still match AND the lease has not expired in DB time (`lease_expires_at > now()`). Returns false when lost or expired. */
+	async renewLease(threadId: string, holder: string, epoch: number, ttlMs: number): Promise<boolean> {
+		const r = await this.db.query(
+			`update pim_forge.forge_threads set lease_expires_at = now() + ($4 || ' milliseconds')::interval
+			 where thread_id = $1 and lease_holder = $2 and lease_epoch = $3 and lease_expires_at > now()`,
+			[threadId, holder, epoch, String(ttlMs)],
+		);
+		return (r.rowCount ?? 0) > 0;
+	}
+
 	async releaseLease(threadId: string, holder: string, epoch: number): Promise<void> {
 		await this.db.query("update pim_forge.forge_threads set lease_holder = null, lease_expires_at = null where thread_id = $1 and lease_holder = $2 and lease_epoch = $3", [threadId, holder, epoch]);
 	}
 
-	/** Runs `fn` in a transaction holding the thread's row, after checking the epoch is still this worker's. */
-	async fenced<T>(threadId: string, epoch: number, fn: (q: Queryable, thread: ThreadRow) => Promise<T>): Promise<T> {
+	/**
+	 * Runs `fn` in a transaction holding the thread's row, after checking the epoch matches, the lease has not expired in DB time (`lease_expires_at > now()`), and (when provided) `holder` still owns it.
+	 */
+	async fenced<T>(threadId: string, epoch: number, fn: (q: Queryable, thread: ThreadRow) => Promise<T>, holder?: string): Promise<T> {
 		return tx(this.db, async (q) => {
-			const row = (await q.query<Row>("select * from pim_forge.forge_threads where thread_id = $1 for update", [threadId])).rows[0];
-			if (!row || Number(row.lease_epoch) !== epoch) throw new LeaseLostError(threadId);
+			const row = (await q.query<Row>("select *, (lease_expires_at is not null and lease_expires_at > now()) as _lease_valid from pim_forge.forge_threads where thread_id = $1 for update", [threadId])).rows[0];
+			if (!row || Number(row.lease_epoch) !== epoch || !row.lease_holder || row._lease_valid !== true || (holder !== undefined && row.lease_holder !== holder)) {
+				throw new LeaseLostError(threadId);
+			}
 			return fn(q, toThread(row));
 		});
+	}
+
+	/**
+	 * Registers a durable operation-lifetime pin on `threadId`'s live workspace, bumping `workspace_generation` and cancelling any `quiescing` teardown.
+	 * Renews its expiry heartbeat automatically while held and expires cleanly if the process crashes. Refuses if the workspace is missing, torn down, or already `destroying`.
+	 */
+	async acquireWorkspacePin(threadId: string, purpose: string, holder: string, ttlMs = 30_000, expectedWorkspaceId?: string): Promise<{ pin: WorkspacePin; thread: ThreadRow }> {
+		const pinId = `pin-${randomUUID()}`;
+		const thread = await this.locked(threadId, async (q, cur) => {
+			if (!cur.workspaceRef || cur.computeTornDownAt || cur.teardownState === "destroying") {
+				throw new ForgeError("workspace_not_running", "This thread has no running workspace");
+			}
+			if (expectedWorkspaceId && cur.workspaceRef.id !== expectedWorkspaceId) {
+				throw new ForgeError("workspace_not_running", "This thread's workspace changed before operation started");
+			}
+			const nextGen = cur.workspaceGeneration + 1;
+			await q.query(
+				`update pim_forge.forge_threads
+				 set workspace_generation = $2,
+				     teardown_state = case when teardown_state = 'quiescing' then 'none' else teardown_state end,
+				     updated_at = now()
+				 where thread_id = $1`,
+				[threadId, nextGen],
+			);
+			await q.query(
+				`insert into pim_forge.forge_workspace_pins (pin_id, thread_id, workspace_id, purpose, holder, expires_at)
+				 values ($1, $2, $3, $4, $5, now() + ($6 || ' milliseconds')::interval)`,
+				[pinId, threadId, String(cur.workspaceRef.id), purpose, holder, String(ttlMs)],
+			);
+			return { ...cur, workspaceGeneration: nextGen, teardownState: cur.teardownState === "quiescing" ? ("none" as const) : cur.teardownState };
+		});
+		let released = false;
+		const timer = setInterval(() => {
+			if (released) return;
+			void this.db
+				.query("update pim_forge.forge_workspace_pins set expires_at = now() + ($2 || ' milliseconds')::interval where pin_id = $1", [pinId, String(ttlMs)])
+				.catch(() => {});
+		}, Math.max(500, Math.floor(ttlMs / 3)));
+		timer.unref?.();
+		const release = async () => {
+			if (released) return;
+			released = true;
+			clearInterval(timer);
+			await this.db.query("delete from pim_forge.forge_workspace_pins where pin_id = $1", [pinId]).catch(() => {});
+		};
+		return { pin: { pinId, threadId, workspaceId: String(thread.workspaceRef.id), release }, thread };
+	}
+
+	/** Whether any unexpired operation-lifetime workspace pin currently protects `threadId`. */
+	async hasActiveWorkspacePin(q: Queryable, threadId: string): Promise<boolean> {
+		// Clean up expired pins for this thread opportunistically, then check live ones.
+		await q.query("delete from pim_forge.forge_workspace_pins where thread_id = $1 and expires_at <= now()", [threadId]);
+		return (await q.query<Row>("select 1 from pim_forge.forge_workspace_pins where thread_id = $1 and expires_at > now() limit 1", [threadId])).rows.length > 0;
 	}
 
 	/** Runs `fn` with the thread's row locked and no lease check, for API calls (steer, abort, archive) that are not a worker's step. */
@@ -220,7 +326,7 @@ export class ForgeStore {
 	async patch(q: Queryable, threadId: string, fields: Record<string, unknown>): Promise<void> {
 		const keys = Object.keys(fields);
 		if (!keys.length) return;
-		const cols = new Set(["workspace_ref", "placement", "orb", "provisioning", "branch", "base_sha", "last_pushed_sha", "pull_request", "pull_request_grant", "consecutive_interrupts", "last_seen_at", "resolved_profile", "cancel_state", "compute_torn_down_at", "gateway_nonce"]);
+		const cols = new Set(["workspace_ref", "placement", "orb", "provisioning", "branch", "base_sha", "last_pushed_sha", "pull_request", "pull_request_grant", "consecutive_interrupts", "last_seen_at", "resolved_profile", "cancel_state", "compute_torn_down_at", "gateway_nonce", "workspace_generation", "teardown_state", "destroy_intent"]);
 		for (const k of keys) if (!cols.has(k)) throw new Error(`patch: unsupported column ${k}`);
 		await q.query(`update pim_forge.forge_threads set ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")}, updated_at = now() where thread_id = $1`, [threadId, ...keys.map((k) => (fields[k] !== null && typeof fields[k] === "object" ? JSON.stringify(fields[k]) : fields[k]))]);
 	}
@@ -264,9 +370,16 @@ export class ForgeStore {
 		return (r.rowCount ?? 0) > 0;
 	}
 
-	/** Queues an input for the thread; the same operation id again is the same input. */
+	/** Queues an input for the thread; the same operation id again is the same input. Normalizes finite numeric `notBefore` delays to integer ms so fractional timestamps are never newly written. */
 	async enqueueInbox(q: Queryable, threadId: string, operationId: string, kind: string, payload: object = {}): Promise<boolean> {
-		const r = await q.query("insert into pim_forge.forge_inbox (thread_id, operation_id, kind, payload) values ($1,$2,$3,$4) on conflict (thread_id, operation_id) do nothing", [threadId, operationId, kind, payload]);
+		let stored: object = payload;
+		if (payload && typeof payload === "object" && Object.prototype.hasOwnProperty.call(payload, "notBefore")) {
+			const raw = (payload as Record<string, unknown>).notBefore;
+			if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= Number.MAX_SAFE_INTEGER) {
+				stored = { ...(payload as Record<string, unknown>), notBefore: Math.ceil(raw) };
+			}
+		}
+		const r = await q.query("insert into pim_forge.forge_inbox (thread_id, operation_id, kind, payload) values ($1,$2,$3,$4) on conflict (thread_id, operation_id) do nothing", [threadId, operationId, kind, stored]);
 		return (r.rowCount ?? 0) > 0;
 	}
 

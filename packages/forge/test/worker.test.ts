@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AmbiguousCreateError, type ComputeHandle, type ComputeProvider } from "../src/compute";
 import { CAPABILITIES, HARNESSES, MAX_RESUMES, MAX_SESSION_RESTARTS } from "../src/harnesses";
+import { retryPlan } from "../src/retry";
 import { SETTLE_MS } from "../src/compute";
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach } from "vitest";
@@ -211,7 +212,17 @@ describe("sandbox harness turns", () => {
 		const port = new ScriptedPort([{ outcome: "completed", text: "done" }]);
 		const real = s.sandboxes;
 		let refuse = true;
-		const flaky: ComputeProvider = { id: "local", find: (tag) => real.find(tag), exec: (h, c, o) => real.exec(h, c, o), create: (tag, spec) => real.create(tag, spec), destroy: async (h) => (refuse ? Promise.reject(new Error("PIM_OPENSHELL_CA is not set")) : real.destroy(h)) };
+		const flaky: ComputeProvider = {
+			id: "local",
+			find: (tag) => real.find(tag),
+			exec: (h, c, o) => real.exec(h, c, o),
+			workspace: (h, o) => real.workspace(h, o),
+			create: (tag, spec) => real.create(tag, spec),
+			quiesce: (h) => real.quiesce(h),
+			unfreeze: (h, q) => real.unfreeze(h, q),
+			destroySafe: async (h, q) => (refuse ? Promise.reject(new Error("PIM_OPENSHELL_CA is not set")) : real.destroySafe(h, q)),
+			destroy: async (h) => (refuse ? Promise.reject(new Error("PIM_OPENSHELL_CA is not set")) : real.destroy(h)),
+		};
 		const w = s.worker({ turns: { codex: port }, compute: flaky });
 		const { threadId } = await s.forge.start(ada, startReq("leak-1", { harness: "codex" }));
 		await w.step(threadId);
@@ -237,7 +248,17 @@ describe("sandbox harness turns", () => {
 		const cap = { ownerId: "cap", role: "member" as const };
 		const real = s.sandboxes;
 		const specs: { wallClockMin?: number | null }[] = [];
-		const spy: ComputeProvider = { id: "local", find: (tag) => real.find(tag), exec: (h, c, o) => real.exec(h, c, o), destroy: (h) => real.destroy(h), create: (tag, spec) => (specs.push(spec), real.create(tag, spec)) };
+		const spy: ComputeProvider = {
+			id: "local",
+			find: (tag) => real.find(tag),
+			exec: (h, c, o) => real.exec(h, c, o),
+			workspace: (h, o) => real.workspace(h, o),
+			quiesce: (h) => real.quiesce(h),
+			unfreeze: (h, q) => real.unfreeze(h, q),
+			destroySafe: (h, q) => real.destroySafe(h, q),
+			destroy: (h) => real.destroy(h),
+			create: (tag, spec) => (specs.push(spec), real.create(tag, spec)),
+		};
 		const w = s.worker({ turns: { codex: new ScriptedPort([{ outcome: "completed", text: "done" }]) }, compute: spy });
 		const { threadId } = await s.forge.start(cap, startReq("cap-1", { harness: "codex" }));
 		await w.step(threadId);
@@ -347,7 +368,10 @@ describe("stopping, keeping and retrying turns", () => {
 		expect(host("show", `${t.branch}:one.txt`)).toBe("one.txt");
 		await s.sandboxes.exec(t.workspaceRef, ["sh", "-c", "echo three > three.txt"]);
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		const bundled = (await s.pool.query("select head_sha from pim_forge.forge_autosaves where thread_id = $1", [threadId])).rows[0]!.head_sha;
 		expect(bundled).not.toBe((pushed as any).sha);
 		// The sandbox is gone; the diff is what was kept, and one that was never kept needs a workspace.
@@ -429,6 +453,81 @@ describe("stopping, keeping and retrying turns", () => {
 		expect(await s.store.get(dead.threadId)).toMatchObject({ state: "idle", stateReason: null });
 	});
 
+	it("normalizes default retryPlan jitter to integer notBefore, handles legacy fractional rows, and quarantines malformed/extreme notBefore without crashing global dispatch", async () => {
+		const rand = vi.spyOn(Math, "random").mockReturnValue(0.1934123456);
+		try {
+			// 1. Default retryPlan WITHOUT baseMs override (both normal transient error and rate-limit with extreme Retry-After) MUST return finite non-negative integers.
+			const normalPlan = retryPlan("op-1", "503 service unavailable");
+			expect(normalPlan).not.toBeNull();
+			expect(Number.isInteger(normalPlan!.delayMs)).toBe(true);
+			expect(normalPlan!.delayMs).toBeGreaterThanOrEqual(30_000);
+
+			const rlPlan = retryPlan("op-2", "429 rate limit Retry-After: 999999999999999999999999999999");
+			expect(rlPlan).not.toBeNull();
+			expect(Number.isSafeInteger(rlPlan!.delayMs)).toBe(true);
+			expect(rlPlan!.delayMs).toBeLessThanOrEqual(24 * 60 * 60 * 1000);
+
+			// 2. End-to-end worker retry WITHOUT retryDelayMs override through real PostgreSQL enqueue + sweep + dispatch + takeInbox!
+			const retried = await s.forge.start(ada, startReq(`default-retry-${++n}`, { harness: "claude-code" }));
+			const retryPort = new ScriptedPort([{ outcome: "failed", detail: "503 service unavailable" }, { outcome: "completed", text: "recovered" }]);
+			const wDefault = s.worker({ turns: { "claude-code": retryPort } });
+			await wDefault.step(retried.threadId);
+			expect(await s.store.get(retried.threadId)).toMatchObject({ state: "idle", stateReason: "retrying" });
+
+			const inboxRow = (await s.pool.query("select payload ->> 'notBefore' as nb from pim_forge.forge_inbox where thread_id = $1 and kind = 'retry'", [retried.threadId])).rows[0];
+			expect(inboxRow?.nb).toMatch(/^\d+$/);
+			expect(Number.isSafeInteger(Number(inboxRow.nb))).toBe(true);
+			// Global sweep & dispatch MUST succeed cleanly and leave the future retry pending.
+			expect(await wDefault.sweep()).toEqual([]);
+			await wDefault.dispatch();
+			await wDefault.drain();
+			expect(retryPort.calls).toHaveLength(1);
+
+			// 3. Legacy fractional `notBefore` rows in PostgreSQL (as produced before this fix):
+			//    Future fractional timestamp MUST NOT crash or trigger early; past fractional timestamp IS due and taken!
+			const futureFrac = `${Date.now() + 60_000}.1934`;
+			await s.pool.query(`update pim_forge.forge_inbox set payload = jsonb_set(payload, '{notBefore}', $2::jsonb) where thread_id = $1 and kind = 'retry'`, [retried.threadId, futureFrac]);
+			expect(await wDefault.sweep()).toEqual([]);
+			const takenFuture = await s.store.locked(retried.threadId, (q) => s.store.takeInbox(q, retried.threadId));
+			expect(takenFuture).toEqual([]);
+
+			const pastFrac = `${Date.now() - 1_000}.1934`;
+			await s.pool.query(`update pim_forge.forge_inbox set payload = jsonb_set(payload, '{notBefore}', $2::jsonb) where thread_id = $1 and kind = 'retry'`, [retried.threadId, pastFrac]);
+			await wDefault.dispatch();
+			await wDefault.drain();
+			expect(retryPort.calls).toHaveLength(2);
+			expect(await s.store.get(retried.threadId)).toMatchObject({ state: "idle", stateReason: null });
+
+			// 4. Malformed, negative, extreme, scientific-notation, and non-finite `notBefore` rows in PostgreSQL:
+			//    MUST fail closed (stay pending / quarantined, never trigger early) AND NEVER crash global dispatch for healthy sibling threads!
+			const poisoned = await s.forge.start(ada, startReq(`poison-nb-${++n}`, { harness: "claude-code" }));
+			const poisonPort = new ScriptedPort([{ outcome: "completed", text: "init" }]);
+			await s.worker({ turns: { "claude-code": poisonPort } }).step(poisoned.threadId);
+			const badValues = ['"NaN"', '"Infinity"', '"-Infinity"', '"1e500"', "-5", '"-10"', '"garbage"', '""', "true", "{}", "[]", '"99999999999999999999999999999"'];
+			for (let i = 0; i < badValues.length; i++) {
+				await s.pool.query(
+					`insert into pim_forge.forge_inbox (thread_id, operation_id, kind, status, payload) values ($1, $2, 'retry', 'pending', jsonb_build_object('prompt', 'bad', 'notBefore', $3::jsonb))`,
+					[poisoned.threadId, `bad-nb-${i}`, badValues[i]],
+				);
+			}
+			// Healthy sibling thread in the exact same DB MUST still dispatch and complete via global sweep/dispatch!
+			const healthy = await s.forge.start(ada, startReq(`healthy-sibling-${++n}`, { harness: "claude-code" }));
+			const healthyPort = new ScriptedPort([{ outcome: "completed", text: "healthy ok" }]);
+			const wGlobal = s.worker({ turns: { "claude-code": healthyPort } });
+			await wGlobal.dispatch();
+			await wGlobal.drain();
+			expect(await s.store.get(healthy.threadId)).toMatchObject({ state: "idle" });
+			expect(healthyPort.calls).toHaveLength(1);
+			// Every malformed row stays quarantined (`pending`), never taken or triggered early.
+			const takenPoison = await s.store.locked(poisoned.threadId, (q) => s.store.takeInbox(q, poisoned.threadId));
+			expect(takenPoison).toEqual([]);
+			const remaining = await s.pool.query("select count(*)::int as c from pim_forge.forge_inbox where thread_id = $1 and status = 'pending'", [poisoned.threadId]);
+			expect(remaining.rows[0].c).toBe(badValues.length);
+		} finally {
+			rand.mockRestore();
+		}
+	});
+
 	it("a steer that interrupts stops the turn under way and the next turn is the steer's", async () => {
 		const { threadId } = await s.forge.start(ada, startReq(`int-${++n}`, { harness: "claude-code" }));
 		const port = new ScriptedPort([untilStopped, { outcome: "completed", text: "redone" }]);
@@ -474,6 +573,8 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 	const prepare = async (t: { threadId: string; branch: string | null }, handle: ComputeHandle) => {
 		await s.sandboxes.exec(handle, ["git", "clone", s.bare, "."]);
 		await s.sandboxes.exec(handle, ["git", "checkout", "-b", t.branch!]);
+		// Match prepareCheckout: drop the unused clone-created local `main` (keeping `origin/main`) so reprovisioning after remote `main` advances does not leave a stray local branch distinct from `t.baseSha`.
+		await s.sandboxes.exec(handle, ["git", "branch", "-D", "main"]);
 		const save = (await s.pool.query("select head_sha, object_key from pim_forge.forge_autosaves where thread_id = $1", [t.threadId])).rows[0];
 		const got = save ? await s.objects.get(save.object_key) : null;
 		if (got) {
@@ -499,7 +600,10 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		expect(first).toMatchObject({ state: "failed", stateReason: "error" });
 		expect(await s.scheduler.slots("default")).toContain(threadId);
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		// It is still failed, with what it said; the slot, the sandbox and the compute stretch are given back.
 		expect(await s.store.get(threadId)).toMatchObject({ state: "failed", stateReason: "error", workspaceRef: null });
 		expect(await s.scheduler.slots("default")).not.toContain(threadId);
@@ -641,7 +745,10 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		const t = (await s.store.get(threadId))!;
 		expect(host("show", `${t.branch}:kept.txt`)).toBe("kept.txt");
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		const made = s.sandboxes.created.length;
 		// The branch on the host is the thread's work: nothing is brought back to push or merge it.
 		expect(await s.forge.push(ada, threadId)).toMatchObject({ status: "done", outcome: "unchanged", sha: host("rev-parse", `refs/heads/${t.branch}`) });
@@ -657,7 +764,10 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		await s.store.locked(threadId, (q) => s.store.patch(q, threadId, { last_pushed_sha: null }));
 		await s.sandboxes.exec(h.workspaceRef, ["sh", "-c", "echo three > three.txt"]);
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		expect((await s.store.get(threadId))!.workspaceRef).toBeNull();
 		const sweeping = setInterval(() => void w.dispatch().catch(() => {}), 50);
 		try {
@@ -677,7 +787,10 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		const { threadId } = await s.forge.start(ada, startReq(`failed-ship-${++n}`, { harness: "claude-code" }));
 		await w.step(threadId);
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		expect(await s.store.get(threadId)).toMatchObject({ state: "failed", workspaceRef: null });
 		const sweeping = setInterval(() => void w.dispatch().catch(() => {}), 50);
 		try {

@@ -103,6 +103,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends tini
       - run: |
           globs=""
           for daemon in $(printf '%s' "$SCOPE" | jq -r '.daemons[]'); do
@@ -115,7 +116,7 @@ jobs:
               *) echo "no tests known for $daemon" >&2; exit 1 ;;
             esac
           done
-          node --test $globs
+          scripts/with-pid-ns.sh node --test $globs
         env:
           SCOPE: ${{ needs.changes.outputs.scope }}
 
@@ -163,12 +164,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      # The packages' tests run against a real PostgreSQL and NATS; a missing binary fails them rather than skipping them.
+      # The packages' tests run against a real PostgreSQL and NATS, and Forge/agentd quiescence requires tini subreaper support; a missing binary fails them rather than skipping them.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends tini
       - run: packages/runtime/scripts/ensure-postgres.sh
       - run: packages/server/scripts/ensure-nats.sh
       - run: |
           filters="$(printf '%s' "$SCOPE" | jq -r '.packages.rest | map("--filter @pim/" + .) | join(" ")')"
-          pnpm $filters --no-sort --workspace-concurrency=16 test
+          scripts/with-pid-ns.sh pnpm $filters --no-sort --workspace-concurrency=16 test
         env:
           SCOPE: ${{ needs.changes.outputs.scope }}
           PIM_V2_REQUIRE_INFRA: "1"
@@ -183,9 +185,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends tini
       - run: packages/runtime/scripts/ensure-postgres.sh
       - run: packages/server/scripts/ensure-nats.sh
-      - run: pnpm test:packages:server
+      - run: scripts/with-pid-ns.sh pnpm test:packages:server
         env:
           PIM_V2_REQUIRE_INFRA: "1"
           PIM_NATS_BIN: /usr/local/bin/nats-server

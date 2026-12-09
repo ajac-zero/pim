@@ -132,16 +132,28 @@ export interface LegacyWorkspace extends Workspace {
 	start(): Promise<void>;
 }
 
+/** Handle returned by a provider that supports freezing a workspace before verified backup and safe deletion. */
+export type WorkspaceQuiesceHandle = {
+	readonly token: string;
+	readonly instanceId?: string;
+};
+
 /** A way of making workspaces: what Forge and the harness sign-ins use of one. */
 export interface WorkspaceProvider {
 	/** A stable name for the backend, such as "openshell" or "fake". */
 	id: string;
 	/** Makes a workspace, or returns the one that already exists for `spec.sessionId`. Throws `WorkspaceCapacityError` when the backend is full. */
 	create(spec: WorkspaceSpec): Promise<WorkspaceRef>;
-	/** Opens a workspace, or returns null when it does not exist. */
-	get(ref: WorkspaceRef): Promise<Workspace | null>;
+	/** Opens a workspace, or returns null when it does not exist. When `quiesceToken` is passed, authorizes inspection/backup calls while the workspace is frozen for teardown. */
+	get(ref: WorkspaceRef, o?: { quiesceToken?: string }): Promise<Workspace | null>;
 	/** Deletes a workspace and its files; destroying one that is already gone does nothing. */
 	destroy(ref: WorkspaceRef): Promise<void>;
+	/** Atomically freezes writers on an idle workspace and rejects with `WorkspaceBusyError` if any command, write, or background process is active. */
+	quiesce?(ref: WorkspaceRef): Promise<WorkspaceQuiesceHandle>;
+	/** Releases a freeze obtained from `quiesce` if teardown is aborted or backup fails. */
+	unfreeze?(ref: WorkspaceRef, quiesce: WorkspaceQuiesceHandle): Promise<void>;
+	/** Deletes a workspace ONLY when frozen under `quiesce.token` with zero active commands/writes/background processes and matching `instanceId`. */
+	destroySafe?(ref: WorkspaceRef, quiesce: WorkspaceQuiesceHandle): Promise<void>;
 	/** Lists the workspaces that exist, optionally narrowed. */
 	list(filter?: WorkspaceFilter): Promise<WorkspaceInfo[]>;
 }
@@ -255,5 +267,16 @@ export class WorkspaceLimitError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "WorkspaceLimitError";
+	}
+}
+
+/** A workspace has active commands, file writes, or background processes, is frozen for teardown, its instance identity changed, or process quiescence cannot be verified. */
+export class WorkspaceBusyError extends Error {
+	constructor(
+		readonly code: "session_busy" | "session_frozen" | "session_not_frozen" | "session_instance_mismatch" | "session_freeze_mismatch" | "quiesce_unverifiable",
+		message: string,
+	) {
+		super(message);
+		this.name = "WorkspaceBusyError";
 	}
 }

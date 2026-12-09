@@ -33,6 +33,8 @@ const reasonOf = (reason: string | null) => {
 		case "provision_failed":
 		case "checkout_failed":
 			return "workspace";
+		case "restore_failed":
+			return "restore_failed";
 		case "lost":
 		case "resuming":
 			return "interrupted";

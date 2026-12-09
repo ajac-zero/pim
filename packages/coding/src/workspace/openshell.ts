@@ -235,20 +235,16 @@ export class OpenShellWorkspaceProvider implements WorkspaceProvider {
 		if (existing) {
 			if (existing.labels[SESSION] !== sessionId || existing.labels[MANAGED] !== "true") throw new Error(`A sandbox named ${name} exists that Pim did not make for session ${sessionId}`);
 			if (state(existing.phase) === "stopped") {
-				// One stopped (a restart that stopped it and could not start it again, or an operator's stop) is started again, its files kept; only one that will not start is replaced.
-				try {
-					const sandboxes = await this.#sandboxes();
-					await sandboxes.start(name);
-					const ready = await sandboxes.waitReady(name, this.#readySeconds);
-					this.#verified.delete(ready.id);
-					this.#leases.delete(ready.id);
-					await this.#verify(ready.id, name);
-					return ref;
-				} catch {
-					// Replaced below.
-				}
+				// A stopped sandbox keeps its files: start it again, and if starting fails, fail closed instead of destroying and replacing it with an empty workspace.
+				const sandboxes = await this.#sandboxes();
+				await sandboxes.start(name);
+				const ready = await sandboxes.waitReady(name, this.#readySeconds);
+				this.#verified.delete(ready.id);
+				this.#leases.delete(ready.id);
+				await this.#verify(ready.id, name);
+				return ref;
 			} else if (state(existing.phase) !== "gone") return ref;
-			// One that failed to start (or is going) is replaced.
+			// Only one whose phase is already gone is replaced.
 			await this.destroy(ref);
 		}
 		const environment: Record<string, string> = WORKSPACE_ENV;

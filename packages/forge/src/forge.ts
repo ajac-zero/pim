@@ -5,20 +5,21 @@ import { type OrbClient } from "@pim/coding/orb/types";
 import { pageTranscript, transcriptOutput } from "@pim/coding/transcript";
 import type { TranscriptMessage } from "@pim/shared/transcript";
 import { type Actor, Authz, assertCapability, assertPushBranch, repoName, type Permission } from "./authz";
-import { type ComputeHandle, type ComputeProvider } from "./compute";
-import { type Db, type Row, scopedDb, tx } from "./db";
-import { ForbiddenError, ForgeError } from "./errors";
+import { type ComputeHandle, type ComputeProvider, type QuiesceHandle } from "./compute";
+import { WorkspaceBusyError } from "@pim/coding/workspace/types";
+import { type Db, type Queryable, type Row, scopedDb, tx } from "./db";
+import { ForbiddenError, ForgeError, LeaseLostError } from "./errors";
 import { HARNESSES, capabilitiesOf, type Harness } from "./harnesses";
 import { type GitHost, type Objects, type OrbClients } from "./ports";
 import { ForgeScheduler } from "./scheduler";
-import { ForgeStore, type OutboxTopic, ownBranch, type ThreadRow } from "./store";
+import { type DestroyIntent, ForgeStore, type OutboxTopic, ownBranch, type ThreadRow, type WorkspacePin } from "./store";
 import { type Credentials } from "./tokens";
 import { threadRef } from "./identity";
 import { codingProfile } from "./profile";
 import { refuseFollowedBranch, refuseOrbBranch } from "./orb-branch";
 import { StallSupervisor } from "./stall";
 import { eventMessages } from "./event-messages";
-import { MAX_DIFF_CHARS, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn, keepDiff, latestCheckpoint, makeDiff } from "./checkpoint";
+import { AutosaveError, MAX_DIFF_CHARS, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn, inspectWorkspaceState, keepDiff, latestCheckpoint, makeDiff } from "./checkpoint";
 import { repoDirOf } from "./git-checkout";
 import { type TestSummary, parseTestSummary } from "@pim/coding/tools/test-results";
 import { grantedPullRequest } from "./pull-request-grant";
@@ -52,7 +53,7 @@ export type ForgeConfig = {
 export type ThreadView = Omit<ThreadRow, "gatewayNonce" | "leaseHolder"> & { capabilities: ReturnType<typeof capabilitiesOf> };
 
 export type StartRequest = { operationId: string; harness?: Harness; task: string; repo: string; ref?: string; chatId?: string; budgetUsd?: number | null; pool?: string; /** Pins to this sandbox provider's first usable pool instead of naming one. */ provider?: string; /** The model it runs on; required, as { providerId, model } (`provider` is accepted for `providerId`). */ profile?: object; /** A thread of the same person that this one continues from. */ parent?: string };
-export type ThreadDiff = { source: "workspace" | "orb"; diff: string; unpushedOrb: boolean; since: string | null; head: string | null; truncated: boolean };
+export type ThreadDiff = { source: "workspace" | "orb"; diff: string; unpushedOrb: boolean; since: string | null; head: string | null; truncated: boolean; /** Set when the live checkout lacked the requested commit and a capped DB diff fallback was returned instead (partial forensic record, not full recovery). */ fallback?: "stored_diff" };
 export type Gated<T> = ({ status: "done" } & T) | { status: "approval_required"; approvalId: string };
 
 /**
@@ -203,6 +204,18 @@ export class Forge {
 		return (await this.c.db.query<Row>("select seq, kind, role, data, cost_usd, at from pim_forge.forge_events where thread_id = $1 and seq > $2 order by seq limit $3", [t.threadId, after, Math.min(limit, 500)])).rows;
 	}
 
+	/** Signals active intent to use the workspace: bumps `workspace_generation` and cancels any in-flight `quiescing` teardown (leaving `destroying` intact so an irreversible destroy finishes first). */
+	private async markWorkspaceActive(q: Queryable, threadId: string): Promise<void> {
+		await q.query(
+			`update pim_forge.forge_threads
+			 set workspace_generation = workspace_generation + 1,
+			     teardown_state = case when teardown_state = 'quiescing' then 'none' else teardown_state end,
+			     updated_at = now()
+			 where thread_id = $1`,
+			[threadId],
+		);
+	}
+
 	/** Goes on after a stop (a failure, a budget raised): a steer that carries no new words. */
 	async continueThread(actor: Actor, ref: string, operationId: string, budgetUsd?: number): Promise<{ queued: boolean }> {
 		const t = await this.own(actor, ref);
@@ -212,7 +225,9 @@ export class Forge {
 		return this.c.store.locked(t.threadId, async (q) => {
 			if (budgetUsd !== undefined) await q.query("update pim_forge.forge_threads set budget_usd = $2 where thread_id = $1", [t.threadId, budgetUsd]);
 			if (t.state === "failed" || t.state === "waiting_input") await this.c.store.setState(q, t.threadId, "idle");
-			return { queued: await this.c.store.enqueueInbox(q, t.threadId, operationId, "continue", { prompt: "Continue." }) };
+			const queued = await this.c.store.enqueueInbox(q, t.threadId, operationId, "continue", { prompt: "Continue." });
+			await this.markWorkspaceActive(q, t.threadId);
+			return { queued };
 		});
 	}
 
@@ -230,6 +245,7 @@ export class Forge {
 			const queued = await this.c.store.enqueueInbox(q, t.threadId, `environment-${randomUUID()}`, "environment");
 			await this.c.store.patch(q, t.threadId, { provisioning: { ...(cur.provisioning ?? {}), environment: { ...NO_ENVIRONMENT, ...(cur.provisioning?.environment ?? {}), state: "building", rebuildRequested: true, error: undefined } } });
 			if (cur.state === "failed" && cur.stateReason !== "budget") await this.c.store.setState(q, t.threadId, "idle");
+			await this.markWorkspaceActive(q, t.threadId);
 			return { queued };
 		});
 	}
@@ -242,18 +258,22 @@ export class Forge {
 			await this.c.store.locked(thread_id, async (q, t) => {
 				if (t.state !== "waiting_input" || t.stateReason !== "login_required") return;
 				await this.c.store.setState(q, thread_id, "idle");
-				if (await this.c.store.enqueueInbox(q, thread_id, `login-${harness}-${Date.now()}`, "continue", { prompt: "Continue." })) resumed++;
+				if (await this.c.store.enqueueInbox(q, thread_id, `login-${harness}-${Date.now()}`, "continue", { prompt: "Continue." })) {
+					await this.markWorkspaceActive(q, thread_id);
+					resumed++;
+				}
 			});
 		}
 		return resumed;
 	}
 
-	/** Cancels a thread that hasn't started: queued or provisioning. A running turn is stopped with `abort`. */
+	/** Cancels a thread that hasn't started: queued or provisioning without a live workspace. A running turn or a thread that already holds a workspace is stopped with `abort`. */
 	async cancelQueued(actor: Actor, ref: string): Promise<void> {
 		const t = await this.own(actor, ref);
 		await this.allow(actor, "coding:abort", t);
 		if (t.state !== "queued" && t.state !== "provisioning") throw new ForgeError("not_cancellable", "Only a thread that hasn't started can be cancelled; abort stops a running one");
-		await this.c.store.locked(t.threadId, async (q) => {
+		await this.c.store.locked(t.threadId, async (q, cur) => {
+			if (cur.workspaceRef && !cur.computeTornDownAt) throw new ForgeError("not_cancellable", "This thread already has a provisioned workspace; use abort or archive instead of cancel");
 			await this.c.store.revokeCredentials(q, t.threadId);
 			await q.query("delete from pim_forge.forge_inbox where thread_id = $1 and status = 'pending'", [t.threadId]);
 			await this.c.store.patch(q, t.threadId, { cancel_state: "cancelled" });
@@ -292,6 +312,7 @@ export class Forge {
 		const out = await this.c.store.locked(t.threadId, async (q, cur) => {
 			const queued = await this.c.store.enqueueInbox(q, t.threadId, operationId, "steer", { prompt: text, ...(interrupt && cur.state === "running" ? { interrupt: true } : {}) });
 			if (queued && cur.state === "failed") await this.c.store.setState(q, t.threadId, "idle");
+			await this.markWorkspaceActive(q, t.threadId);
 			return { queued };
 		});
 		if (interrupt) await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
@@ -335,6 +356,7 @@ export class Forge {
 			const next = `retry-${operationId}-1`;
 			await q.query("update pim_forge.forge_inbox set status = 'done', payload = payload || '{\"superseded\": true}' where thread_id = $1 and operation_id = $2", [t.threadId, operationId]);
 			await this.c.store.enqueueInbox(q, t.threadId, next, "steer", { prompt: row.payload.prompt });
+			await this.markWorkspaceActive(q, t.threadId);
 			return { operationId: next };
 		});
 	}
@@ -459,19 +481,54 @@ export class Forge {
 			await keepDiff(this.c.db, t.threadId, { ...out, source: "orb" });
 			return out;
 		}
-		if (t.workspaceRef && this.c.compute && !t.computeTornDownAt) {
-			const running = t.state === "running" || t.state === "provisioning";
-			t = await ensureBase(this.dep, this.c.store, t);
-			if (!running) await checkpointWorkspace(this.dep, t, null).catch(() => null);
-			const handle = t.workspaceRef;
-			const from = o.since ?? t.baseSha;
-			const sha = async (x: string) => (await gitIn(this.dep, handle, ["rev-parse", "--verify", "--quiet", `${x}^{commit}`])).stdout.trim() || null;
-			const head = o.head ? await sha(o.head) : running ? null : await sha("HEAD");
-			if (o.head && !head) throw new ForgeError("invalid", `${o.head} isn't a commit of this thread's checkout`);
-			// Without a recorded start the diff is of the work tree against HEAD, as it always was.
-			const made = from === head ? { diff: "", truncated: false } : await makeDiff(this.dep, handle, from ?? "HEAD", from ? head : null);
-			if (!made) throw new ForgeError("invalid", `${from} isn't a commit of this thread's checkout`);
-			return { source: "workspace", diff: made.diff, unpushedOrb: false, since: from, head, truncated: made.truncated };
+		const storedFallback = async (since: string | null, head: string | null): Promise<ThreadDiff | null> => {
+			const kept = (await this.c.db.query<Row>("select source, diff, unpushed_orb, files from pim_forge.forge_diffs where thread_id = $1 and ($2::text is null or files ->> 'since' = $2) and ($3::text is null or files ->> 'head' = $3) order by seq desc limit 1", [t.threadId, since, head])).rows[0];
+			if (!kept) return null;
+			const meta = (kept.files ?? {}) as { since?: string | null; head?: string | null; truncated?: boolean };
+			return { source: kept.source ?? "workspace", diff: kept.diff ?? "", unpushedOrb: kept.unpushed_orb ?? false, since: meta.since ?? null, head: meta.head ?? null, truncated: meta.truncated ?? false, fallback: "stored_diff" };
+		};
+		if (t.workspaceRef && this.c.compute && !t.computeTornDownAt && t.teardownState !== "destroying") {
+			let pinned: { pin: WorkspacePin; thread: ThreadRow } | null = null;
+			try {
+				pinned = await this.c.store.acquireWorkspacePin(t.threadId, "diff", `diff:${actor.ownerId}`);
+			} catch {
+				pinned = null;
+			}
+			if (pinned) {
+				try {
+					t = pinned.thread;
+					const running = t.state === "running" || t.state === "provisioning";
+					t = await ensureBase(this.dep, this.c.store, t);
+					if (!running) await checkpointWorkspace(this.dep, t, null).catch(() => null);
+					const handle = t.workspaceRef;
+					const from = o.since ?? t.baseSha;
+					const sha = async (x: string) => (await gitIn(this.dep, handle, ["rev-parse", "--verify", "--quiet", `${x}^{commit}`])).stdout.trim() || null;
+					const head = o.head ? await sha(o.head) : running ? null : await sha("HEAD");
+					if (o.head && !head) {
+						const fallback = await storedFallback(o.since ?? null, o.head);
+						if (fallback) return fallback;
+						throw new ForgeError("invalid", `${o.head} isn't a commit of this thread's checkout`);
+					}
+					// If the live checkout is at base while a newer checkpoint exists with a stored DB diff, prefer the stored forensic diff rather than reporting an empty diff.
+					if (!o.since && !o.head && from && head === from) {
+						const cp = await latestCheckpoint(this.c.db, t.threadId);
+						if (cp && cp.sha !== from) {
+							const fallback = await storedFallback(null, cp.sha);
+							if (fallback) return fallback;
+						}
+					}
+					// Without a recorded start the diff is of the work tree against HEAD, as it always was.
+					const made = from === head ? { diff: "", truncated: false } : await makeDiff(this.dep, handle, from ?? "HEAD", from ? head : null);
+					if (!made) {
+						const fallback = await storedFallback(o.since ?? null, o.head ?? null);
+						if (fallback) return fallback;
+						throw new ForgeError("invalid", `${from} isn't a commit of this thread's checkout`);
+					}
+					return { source: "workspace", diff: made.diff, unpushedOrb: false, since: from, head, truncated: made.truncated };
+				} finally {
+					await pinned.pin.release();
+				}
+			}
 		}
 		const kept = (await this.c.db.query<Row>("select source, diff, unpushed_orb, files from pim_forge.forge_diffs where thread_id = $1 and ($2::text is null or files ->> 'since' = $2) and ($3::text is null or files ->> 'head' = $3) order by seq desc limit 1", [t.threadId, o.since ?? null, o.head ?? null])).rows[0];
 		if (!kept && (o.since || o.head)) throw new ForgeError("workspace_not_running", "That diff isn't kept and this thread has no running workspace");
@@ -479,15 +536,21 @@ export class Forge {
 		return { source: kept?.source ?? "workspace", diff: kept?.diff ?? "", unpushedOrb: kept?.unpushed_orb ?? false, since: meta.since ?? null, head: meta.head ?? null, truncated: meta.truncated ?? false };
 	}
 
-	/** Runs a command in the thread's checkout (its tests, say) and keeps the run among the thread's test runs. */
+	/** Runs a command in the thread's checkout (its tests, say) while holding a durable operation-lifetime workspace pin so no reaper or teardown can quiesce or destroy the workspace mid-command. */
 	async runTests(actor: Actor, ref: string, command: string[]) {
 		const t = await this.own(actor, ref);
 		await this.allow(actor, "coding:steer", t);
-		if (!t.workspaceRef || !this.c.compute || t.computeTornDownAt) throw new ForgeError("workspace_not_running", "This thread has no running workspace");
-		const r = await this.c.compute.exec(t.workspaceRef, command, { cwd: await repoDirOf(this.c.compute, t.workspaceRef, this.c.repoDir), timeoutMs: 15 * 60_000 });
-		const output = (r.stdout + r.stderr).slice(-20_000);
-		await this.c.db.query("insert into pim_forge.forge_test_runs (thread_id, seq, command, exit_code, output) select $1, coalesce(max(seq), 0) + 1, $2, $3, $4 from pim_forge.forge_test_runs where thread_id = $1", [t.threadId, command.join(" "), r.code, output]);
-		return { exitCode: r.code, timedOut: r.timedOut === true, summary: parseTestSummary(output) ?? null, output };
+		if (!this.c.compute) throw new ForgeError("workspace_not_running", "This thread has no running workspace");
+		const { pin, thread } = await this.c.store.acquireWorkspacePin(t.threadId, "run_tests", `runTests:${actor.ownerId}`);
+		try {
+			const handle = thread.workspaceRef as ComputeHandle;
+			const r = await this.c.compute.exec(handle, command, { cwd: await repoDirOf(this.c.compute, handle, this.c.repoDir), timeoutMs: 15 * 60_000 });
+			const output = (r.stdout + r.stderr).slice(-20_000);
+			await this.c.db.query("insert into pim_forge.forge_test_runs (thread_id, seq, command, exit_code, output) select $1, coalesce(max(seq), 0) + 1, $2, $3, $4 from pim_forge.forge_test_runs where thread_id = $1", [t.threadId, command.join(" "), r.code, output]);
+			return { exitCode: r.code, timedOut: r.timedOut === true, summary: parseTestSummary(output) ?? null, output };
+		} finally {
+			await pin.release();
+		}
 	}
 
 	/** The thread's test runs, oldest first, each with the counts its runner printed when they can be read. */
@@ -521,27 +584,40 @@ export class Forge {
 
 	/** Whether the thread's sandbox is there to run commands in. */
 	private hasWorkspace(t: ThreadRow): boolean {
-		return !!t.workspaceRef && !!this.c.compute && !t.computeTornDownAt;
+		return !!t.workspaceRef && !!this.c.compute && !t.computeTornDownAt && t.teardownState !== "destroying";
 	}
 
 	/**
-	 * The thread's sandbox for a push or a merge. One given back (idle past the grace, or the thread failed or waited for a login) or lost is asked for again: the worker makes it and restores the checkout from the thread's last
-	 * autosave, without a turn, and the thread stays as it was. Waits for it, at most `reviveWaitMs`.
+	 * Acquires and pins the thread's sandbox for the full lifetime of a `push` or `merge` operation, returning `{ handle, pin }` so callers release the pin in `finally`.
+	 * One given back (idle past the grace, or the thread failed or waited for a login) or lost is asked for again: the worker makes it and restores the checkout from the thread's last autosave, without a turn.
 	 */
-	private async workspaceOf(t: ThreadRow) {
+	private async workspaceOf(t: ThreadRow, purpose: "push" | "merge"): Promise<{ handle: ComputeHandle; pin: WorkspacePin }> {
 		if (!capabilitiesOf(t.harness).forgePush) throw new ForgeError("unsupported", "Pim can't push or merge an Amp thread: Amp pushes with its own credentials");
 		if (!this.c.compute || t.state === "archived") throw new ForgeError("workspace_not_running", "This thread has no running workspace");
-		if (this.hasWorkspace(t) && (await this.c.compute.find(t.workspaceRef.tag ?? t.threadId).then((h) => h !== null, () => true))) return t.workspaceRef;
+		if (this.hasWorkspace(t)) {
+			try {
+				const pinned = await this.c.store.acquireWorkspacePin(t.threadId, purpose, `${purpose}:${t.ownerId}`);
+				const exists = await this.c.compute.find(pinned.thread.workspaceRef.tag ?? t.threadId).then((h) => h !== null, () => true);
+				if (exists) return { handle: pinned.thread.workspaceRef as ComputeHandle, pin: pinned.pin };
+				await pinned.pin.release();
+			} catch {
+				// Workspace disappeared or entered destroying; fall through to revive.
+			}
+		}
 		const operationId = `revive-${randomUUID()}`;
 		await this.c.store.locked(t.threadId, async (q, cur) => {
 			const restore = cur.state === "failed" || cur.state === "waiting_input" ? { state: cur.state, reason: cur.stateReason, detail: cur.stateDetail } : null;
 			await this.c.store.enqueueInbox(q, t.threadId, operationId, "revive", { restore });
+			await this.markWorkspaceActive(q, t.threadId);
 		});
 		const until = Date.now() + (this.c.reviveWaitMs ?? 3 * 60_000);
 		for (;;) {
 			const r = (await this.c.db.query<Row>("select t.workspace_ref, t.state, t.state_reason, i.status from pim_forge.forge_threads t join pim_forge.forge_inbox i on i.thread_id = t.thread_id and i.operation_id = $2 where t.thread_id = $1", [t.threadId, operationId])).rows[0];
-			if (r?.status === "done" && r.workspace_ref) return r.workspace_ref as ComputeHandle;
-			if (r?.state === "failed" && r.state_reason && ["provision_failed", "checkout_failed", "compute_quota", "queue_timeout", "no_backend"].includes(r.state_reason) && r.status !== "done") throw new ForgeError("workspace_not_running", `This thread's workspace couldn't be made again: ${r.state_reason}`);
+			if (r?.status === "done" && r.workspace_ref) {
+				const pinned = await this.c.store.acquireWorkspacePin(t.threadId, purpose, `${purpose}:${t.ownerId}`, 30_000, String(r.workspace_ref.id));
+				return { handle: pinned.thread.workspaceRef as ComputeHandle, pin: pinned.pin };
+			}
+			if (r?.state === "failed" && r.state_reason && ["provision_failed", "checkout_failed", "restore_failed", "compute_quota", "queue_timeout", "no_backend"].includes(r.state_reason) && r.status !== "done") throw new ForgeError("workspace_not_running", `This thread's workspace couldn't be made again: ${r.state_reason}`);
 			if (Date.now() > until) throw new ForgeError("workspace_not_running", "This thread's workspace is being made again; try again in a moment");
 			await new Promise((resolve) => setTimeout(resolve, 200));
 		}
@@ -553,9 +629,11 @@ export class Forge {
 		return (await latestCheckpoint(this.c.db, t.threadId))?.sha ?? (a?.head_sha as string | undefined) ?? null;
 	}
 
-	/** Whether the branch the thread pushed already holds all its work, so a push or a merge needs no sandbox: the host has it. */
+	/** Whether the branch the thread pushed already holds all its work, so a push or a merge needs no sandbox: the host has it (and the autosave holds no uncommitted worktree edits). */
 	private async onHost(t: ThreadRow): Promise<boolean> {
 		if (!t.lastPushedSha || !t.branch) return false;
+		const a = (await this.c.db.query<Row>("select head_sha, manifest from pim_forge.forge_autosaves where thread_id = $1", [t.threadId])).rows[0];
+		if (a?.manifest?.worktreeSha) return false;
 		const saved = await this.savedHead(t);
 		return (saved === null || saved === t.lastPushedSha) && (await this.c.git.hasBranch(t.repo, t.branch));
 	}
@@ -573,12 +651,16 @@ export class Forge {
 			await this.c.authz.consumeApproval(t.threadId, "push");
 			return { status: "done", outcome: "unchanged", sha: t.lastPushedSha!, branch };
 		}
-		const ws = await this.workspaceOf(t);
-		await this.commitWork((await this.c.store.get(t.threadId)) ?? t);
-		const r = await this.c.git.push(ws, t.repo, branch);
-		if (branch === t.branch) await this.c.store.locked(t.threadId, (q) => this.c.store.patch(q, t.threadId, { last_pushed_sha: r.sha }));
-		await this.c.authz.consumeApproval(t.threadId, "push");
-		return { status: "done", ...r, branch };
+		const { handle: ws, pin } = await this.workspaceOf(t, "push");
+		try {
+			await this.commitWork((await this.c.store.get(t.threadId)) ?? t);
+			const r = await this.c.git.push(ws, t.repo, branch);
+			if (branch === t.branch) await this.c.store.locked(t.threadId, (q) => this.c.store.patch(q, t.threadId, { last_pushed_sha: r.sha }));
+			await this.c.authz.consumeApproval(t.threadId, "push");
+			return { status: "done", ...r, branch };
+		} finally {
+			await pin.release();
+		}
 	}
 
 	async openPullRequest(actor: Actor, ref: string, title?: string, body?: string): Promise<Gated<{ url: string; number: number; title: string; base: string; head: string }>> {
@@ -602,42 +684,57 @@ export class Forge {
 		const pending = await this.gate(actor, "coding:merge", "merge", t);
 		if (pending) return { status: "approval_required", ...pending };
 		const base = await this.c.git.defaultBranch(t.repo);
-		// A sandbox thread whose branch already holds all its work is merged from the host; otherwise its sandbox is brought back to push it first.
-		const ws = remote || (!this.hasWorkspace(t) && (await this.onHost(t))) ? null : await this.workspaceOf(t);
-		if (!ws && (!branch || !(await this.c.git.hasBranch(t.repo, branch)))) throw new ForgeError("not_pushed", remote ? "The Amp thread's branch isn't on the git host yet" : "The thread's branch isn't on the git host yet");
-		if (branch === base) throw new ForgeError("push_refused", `${base} is the default branch`);
-		assertPushBranch(branch!, base, remote ? branch : ownBranch(t));
-		// A branch an Amp thread follows was chosen by the agent and recorded earlier: it is checked again, not trusted from the row.
-		if (remote) {
-			const refused = await refuseFollowedBranch({ db: this.c.db, git: this.c.git }, t, branch!);
-			if (refused !== null) throw new ForgeError("push_refused", refused);
+		// A sandbox thread whose branch already holds all its work is merged from the host; otherwise its sandbox is brought back and pinned to push it first.
+		const pinned = remote || (!this.hasWorkspace(t) && (await this.onHost(t))) ? null : await this.workspaceOf(t, "merge");
+		try {
+			const ws = pinned?.handle ?? null;
+			if (!ws && (!branch || !(await this.c.git.hasBranch(t.repo, branch)))) throw new ForgeError("not_pushed", remote ? "The Amp thread's branch isn't on the git host yet" : "The thread's branch isn't on the git host yet");
+			if (branch === base) throw new ForgeError("push_refused", `${base} is the default branch`);
+			assertPushBranch(branch!, base, remote ? branch : ownBranch(t));
+			// A branch an Amp thread follows was chosen by the agent and recorded earlier: it is checked again, not trusted from the row.
+			if (remote) {
+				const refused = await refuseFollowedBranch({ db: this.c.db, git: this.c.git }, t, branch!);
+				if (refused !== null) throw new ForgeError("push_refused", refused);
+			}
+			if (ws) {
+				await this.commitWork((await this.c.store.get(t.threadId)) ?? t);
+				const pushed = await this.c.git.push(ws, t.repo, branch!);
+				await this.c.store.locked(t.threadId, (q) => this.c.store.patch(q, t.threadId, { last_pushed_sha: pushed.sha }));
+			}
+			const r = await this.c.git.mergeBranch(t.repo, branch!);
+			if (r.outcome === "merged") await this.c.authz.consumeApproval(t.threadId, "merge");
+			return { status: "done", ...r, base };
+		} finally {
+			await pinned?.pin.release();
 		}
-		if (ws) {
-			await this.commitWork((await this.c.store.get(t.threadId)) ?? t);
-			const pushed = await this.c.git.push(ws, t.repo, branch!);
-			await this.c.store.locked(t.threadId, (q) => this.c.store.patch(q, t.threadId, { last_pushed_sha: pushed.sha }));
-		}
-		const r = await this.c.git.mergeBranch(t.repo, branch!);
-		if (r.outcome === "merged") await this.c.authz.consumeApproval(t.threadId, "merge");
-		return { status: "done", ...r, base };
 	}
 
-	/** Archive stops the turn, cuts credentials, frees the slot and tears down the workspace; transcript, diffs, tests and checkpoints stay readable. */
-	async archive(actor: Actor, ref: string): Promise<void> {
+	/**
+	 * Archive stops the turn, cuts credentials, frees the slot and tears down the workspace after backing up any unsaved work fail-closed; transcript, diffs, tests and checkpoints stay readable.
+	 * Pass `{ discardUnsaved: true }` only for an explicit, deliberate user discard of unsaved workspace state (never default).
+	 */
+	async archive(actor: Actor, ref: string, o: { discardUnsaved?: boolean } = {}): Promise<void> {
 		const t = await this.own(actor, ref);
+		const discardUnsaved = o.discardUnsaved === true;
 		await this.c.store.locked(t.threadId, async (q, cur) => {
-			if (cur.state === "archived") return;
+			if (cur.state === "archived") {
+				if (discardUnsaved && !cur.provisioning?.discardUnsaved) {
+					await this.c.store.patch(q, t.threadId, { provisioning: { ...(cur.provisioning ?? {}), discardUnsaved: true } });
+				}
+				return;
+			}
 			if (cur.state === "running") await this.c.store.patch(q, t.threadId, { cancel_state: "requested" });
 			await this.c.store.revokeCredentials(q, t.threadId);
 			await q.query("delete from pim_forge.forge_inbox where thread_id = $1 and status = 'pending'", [t.threadId]);
+			if (discardUnsaved) await this.c.store.patch(q, t.threadId, { provisioning: { ...(cur.provisioning ?? {}), discardUnsaved: true } });
 			await q.query("update pim_forge.forge_threads set state = 'archived', archived_at = now(), updated_at = now() where thread_id = $1", [t.threadId]);
 			await this.c.store.emit(q, "projection", `archived:${t.threadId}`, t.threadId, { type: "coding.archived", threadId: t.threadId });
 		});
 		await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
 		await this.c.scheduler.release(t.threadId, "archived", { promote: this.c.promoteOnRelease !== false });
-		// The thread is archived whether or not its sandbox could be deleted now: one that is still there is found again, and deleted, by `ForgeWorker.reapArchived`.
+		// The thread is archived whether or not its sandbox could be backed up and deleted now: one that is still there is backed up and deleted by `ForgeWorker.reapArchived` (fail-closed unless explicitly discarded).
 		if (this.c.deferTeardown) return;
-		await this.teardownCompute(actor, ref).catch((error) => console.error(JSON.stringify({ event: "pim.forge.teardown_failed", thread: t.threadId, error: String(error?.message ?? error).slice(0, 300) })));
+		await this.teardownCompute(actor, ref, { discardUnsaved }).catch((error) => console.error(JSON.stringify({ event: "pim.forge.teardown_failed", thread: t.threadId, error: String(error?.message ?? error).slice(0, 300) })));
 	}
 
 	/**
@@ -653,12 +750,209 @@ export class Forge {
 		return true;
 	}
 
-	/** Deletes the workspace compute only. */
-	async teardownCompute(actor: Actor, ref: string): Promise<void> {
-		const t = await this.own(actor, ref);
-		if (t.workspaceRef && this.c.compute && !t.computeTornDownAt) {
-			await this.c.compute.destroy(t.workspaceRef);
-			await this.c.store.locked(t.threadId, (q) => this.c.store.patch(q, t.threadId, { compute_torn_down_at: new Date() }));
+	/**
+	 * Deletes the workspace compute under a strict DB-expiry fenced thread lease, operation-pin check, provider freeze (`quiesce`), and immutable two-phase `destroy_intent`, verifying or creating a self-contained durable backup fail-closed unless `discardUnsaved` is explicitly true.
+	 * Refuses destruction if a turn, worker, active workspace pin, or live OS writer holds the workspace, if the provider cannot safely quiesce, if lease expires or is taken over, or if non-regenerable local files remain unbacked.
+	 */
+	async teardownCompute(actor: Actor, ref: string, o: { discardUnsaved?: boolean } = {}): Promise<void> {
+		const initial = await this.own(actor, ref);
+		if (!initial.workspaceRef || !this.c.compute || initial.computeTornDownAt) return;
+		const compute = this.c.compute;
+
+		const holder = `teardown-${randomUUID()}`;
+		const epoch = await this.c.store.acquireLease(initial.threadId, holder, 60_000);
+		if (epoch === null) {
+			throw new AutosaveError("teardown_aborted", "Thread lease is held by an active turn or worker; retaining workspace", true);
+		}
+		let leaseAlive = true;
+		let leaseError: string | null = null;
+		const renewTimer = setInterval(() => {
+			void this.c.store
+				.renewLease(initial.threadId, holder, epoch, 60_000)
+				.then((ok: boolean) => {
+					if (!ok) {
+						leaseAlive = false;
+						leaseError = "teardown lease lost or expired";
+					}
+				})
+				.catch((error: unknown) => {
+					leaseAlive = false;
+					leaseError = `teardown lease renewal failed: ${error instanceof Error ? error.message : String(error)}`;
+				});
+		}, 15_000);
+		renewTimer.unref?.();
+		const assertLease = () => {
+			if (!leaseAlive) throw new LeaseLostError(leaseError ?? "teardown lease lost");
+		};
+
+		let enteredQuiescing = false;
+		let quiesceGen: number | null = null;
+		let quiesce: QuiesceHandle | null = null;
+		let quiesceHandle: ComputeHandle | null = null;
+		let committedDestroy = false;
+		try {
+			const gate = await this.c.store.fenced(
+				initial.threadId,
+				epoch,
+				async (q, cur) => {
+					if (!cur.workspaceRef || cur.computeTornDownAt) return { skip: true as const };
+					if (cur.state === "running") {
+						throw new AutosaveError("teardown_aborted", "Thread is actively running; refusing to destroy workspace", true);
+					}
+					const activeRuns = Number((await q.query<Row>("select count(*) as n from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [cur.threadId])).rows[0]!.n);
+					if (activeRuns > 0) {
+						throw new AutosaveError("teardown_aborted", "A harness turn is still running; refusing to destroy workspace", true);
+					}
+					if (await this.c.store.hasActiveWorkspacePin(q, cur.threadId)) {
+						throw new AutosaveError("teardown_aborted", "An active workspace operation pin is held; refusing to destroy workspace", true);
+					}
+					const discard = o.discardUnsaved === true || cur.provisioning?.discardUnsaved === true;
+					if (cur.teardownState === "destroying" && cur.destroyIntent && cur.workspaceRef.id === cur.destroyIntent.workspaceId) {
+						return { skip: false as const, alreadyDestroying: true as const, thread: cur, discard, quiesceGen: cur.destroyIntent.generation, intent: cur.destroyIntent };
+					}
+					const nextGen = cur.workspaceGeneration + 1;
+					await q.query("update pim_forge.forge_threads set teardown_state = 'quiescing', workspace_generation = $2, updated_at = now() where thread_id = $1", [cur.threadId, nextGen]);
+					enteredQuiescing = true;
+					quiesceGen = nextGen;
+					return { skip: false as const, alreadyDestroying: false as const, thread: { ...cur, workspaceGeneration: nextGen, teardownState: "quiescing" as const }, discard, quiesceGen: nextGen, intent: null as DestroyIntent | null };
+				},
+				holder,
+			);
+			if (gate.skip) return;
+
+			const handle = gate.thread.workspaceRef as ComputeHandle;
+			let intent: DestroyIntent;
+			if (gate.alreadyDestroying && gate.intent) {
+				intent = gate.intent;
+				committedDestroy = true;
+			} else {
+				if (!gate.discard) {
+					assertLease();
+					if (!compute.quiesce || !compute.destroySafe) {
+						throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining workspace", false);
+					}
+					try {
+						quiesce = await compute.quiesce(handle);
+						quiesceHandle = handle;
+					} catch (error) {
+						if (error instanceof WorkspaceBusyError) {
+							const reason = error.code === "quiesce_unverifiable" ? "quiesce_unsupported" : "workspace_busy";
+							throw new AutosaveError(reason, error.message, reason === "workspace_busy");
+						}
+						throw error;
+					}
+					const frozenDep = { ...this.dep, quiesceToken: quiesce.token };
+					assertLease();
+					const outcome = await autosaveWorkspace({ ...frozenDep, objects: this.c.objects }, gate.thread, { forDestroy: true });
+					assertLease();
+					const after = await inspectWorkspaceState(frozenDep, handle, gate.thread);
+					if (after.fingerprint !== outcome.fingerprint) {
+						throw new AutosaveError("workspace_mutated", "Workspace changed between backup and teardown; retaining workspace", true);
+					}
+					if (after.unbackedLocalRefs.length > 0) {
+						throw new AutosaveError("unbacked_local_refs", `Retaining workspace: ${after.unbackedLocalRefs.length} unbacked local ref(s) remain`, false);
+					}
+					if (after.retainedLocalPaths.length > 0) {
+						throw new AutosaveError("unbacked_local_files", `Retaining workspace: ${after.retainedLocalPaths.length} unbacked local path(s) remain`, false);
+					}
+				}
+
+				intent = {
+					workspaceId: String(handle.id),
+					tag: String(handle.tag),
+					instanceId: quiesce?.instanceId ?? null,
+					quiesceToken: quiesce?.token ?? `discard-${randomUUID()}`,
+					generation: gate.quiesceGen,
+					reason: gate.thread.state === "archived" ? "archived" : "teardown",
+				};
+
+				assertLease();
+				const canDestroy = await this.c.store.fenced(
+					initial.threadId,
+					epoch,
+					async (q, cur) => {
+						if (!cur.workspaceRef || cur.computeTornDownAt || String(cur.workspaceRef.id) !== intent.workspaceId) return false;
+						if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== gate.quiesceGen) {
+							throw new AutosaveError("teardown_aborted", "Workspace received concurrent activity before teardown; aborting destruction", true);
+						}
+						if (cur.state === "running") {
+							throw new AutosaveError("teardown_aborted", "Thread started running before teardown; aborting destruction", true);
+						}
+						const activeRuns = Number((await q.query<Row>("select count(*) as n from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [cur.threadId])).rows[0]!.n);
+						if (activeRuns > 0) {
+							throw new AutosaveError("teardown_aborted", "A harness run became active before teardown; aborting destruction", true);
+						}
+						if (await this.c.store.hasActiveWorkspacePin(q, cur.threadId)) {
+							throw new AutosaveError("teardown_aborted", "An active workspace pin was acquired before teardown; aborting destruction", true);
+						}
+						if (cur.state !== "archived") {
+							const pendingInbox = Number((await q.query<Row>("select count(*) as n from pim_forge.forge_inbox where thread_id = $1 and status in ('pending', 'sending')", [cur.threadId])).rows[0]!.n);
+							if (pendingInbox > 0) {
+								throw new AutosaveError("teardown_aborted", "Thread received new input before teardown; aborting destruction", true);
+							}
+						}
+						await q.query(
+							"update pim_forge.forge_threads set teardown_state = 'destroying', destroy_intent = $2, lease_expires_at = now() + interval '120 seconds', updated_at = now() where thread_id = $1",
+							[cur.threadId, JSON.stringify(intent)],
+						);
+						return true;
+					},
+					holder,
+				);
+				if (!canDestroy) return;
+				enteredQuiescing = false;
+				committedDestroy = true;
+			}
+
+			if (gate.discard) {
+				await compute.destroy(handle);
+			} else {
+				try {
+					await compute.destroySafe!(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
+				} catch (error) {
+					if (error instanceof WorkspaceBusyError && error.code === "session_not_frozen") {
+						await this.c.store.locked(initial.threadId, async (q, cur) => {
+							if (cur.teardownState === "destroying" && cur.workspaceGeneration === intent.generation && cur.destroyIntent?.quiesceToken === intent.quiesceToken) {
+								await this.c.store.patch(q, cur.threadId, { teardown_state: "none", destroy_intent: null });
+							}
+						});
+					}
+					throw error;
+				}
+			}
+			// Finalize strictly matching the exact committed destroy intent (unique quiesceToken + workspaceId + instanceId; never clobbering another workspace).
+			await this.c.store.locked(initial.threadId, async (q, cur) => {
+				if (
+					cur.teardownState !== "destroying" ||
+					!cur.workspaceRef ||
+					String(cur.workspaceRef.id) !== intent.workspaceId ||
+					cur.destroyIntent?.quiesceToken !== intent.quiesceToken ||
+					(cur.destroyIntent?.instanceId ?? null) !== (intent.instanceId ?? null)
+				) {
+					return;
+				}
+				await q.query("update pim_forge.forge_threads set compute_torn_down_at = now(), teardown_state = 'none', destroy_intent = null, updated_at = now() where thread_id = $1", [initial.threadId]);
+			});
+		} finally {
+			clearInterval(renewTimer);
+			if (quiesce && quiesceHandle && !committedDestroy) {
+				await compute.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
+			}
+			if (enteredQuiescing && quiesceGen !== null) {
+				await this.c.store
+					.fenced(
+						initial.threadId,
+						epoch,
+						async (q, cur) => {
+							if (cur.teardownState === "quiescing" && cur.workspaceGeneration === quiesceGen) {
+								await q.query("update pim_forge.forge_threads set teardown_state = 'none', updated_at = now() where thread_id = $1", [initial.threadId]);
+							}
+						},
+						holder,
+					)
+					.catch(() => {});
+			}
+			await this.c.store.releaseLease(initial.threadId, holder, epoch).catch(() => {});
 		}
 	}
 
@@ -686,12 +980,13 @@ export class Forge {
 		await this.c.git.deleteBranch(t.repo, t.branch);
 	}
 
-	/** The checkout's work is committed (a checkpoint) and bundled to Objects; PostgreSQL keeps only the row that finds the bundle. */
+	/** The checkout's work is checkpointed (when clean to commit) and durably backed up to Objects via binary transfer with integrity verification; throws on any failure. */
 	async autosave(threadId: string): Promise<void> {
 		const t = await this.c.store.get(threadId);
 		if (!t?.workspaceRef || !this.c.compute || t.computeTornDownAt) return;
 		await this.commitWork(t);
-		await autosaveWorkspace({ ...this.dep, objects: this.c.objects }, t);
+		const latest = (await this.c.store.get(threadId)) ?? t;
+		await autosaveWorkspace({ ...this.dep, objects: this.c.objects }, latest);
 	}
 
 	/** Hands undelivered outbox rows to `deliver` (the originating chat's inbox, the cost ledger), exactly one consumer per row. A consumer names the `topics` it handles; Live reads projections from the outbox without consuming them (see `@pim/server`). */

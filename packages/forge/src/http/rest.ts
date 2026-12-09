@@ -115,9 +115,12 @@ export function codingRest(d: RestDeps): Handler {
 					case "POST cancel":
 						await forge.cancelQueued(actor, id);
 						return json(200, { ok: true });
-					case "POST archive":
-						await forge.archive(actor, id);
+					case "POST archive": {
+						const b = await readJson(req);
+						if (b.discardUnsaved !== undefined && typeof b.discardUnsaved !== "boolean") throw new ForgeError("invalid", "discardUnsaved must be true or false");
+						await forge.archive(actor, id, { discardUnsaved: b.discardUnsaved === true });
 						return json(200, { ok: true });
+					}
 					case "POST push": {
 						const b = await readJson(req);
 						const r = await forge.push(actor, id, { branch: typeof b.branch === "string" ? b.branch : undefined });

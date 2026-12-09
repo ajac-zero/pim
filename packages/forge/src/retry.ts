@@ -8,6 +8,13 @@ const RATE_LIMIT_RETRY_BASE_MS = 60_000;
 const RATE_LIMIT_RETRY_GROWTH = 1.5;
 const RATE_LIMIT_RETRY_MAX_MS = 5 * 60_000;
 const RATE_LIMIT_RETRY_JITTER_MS = 10_000;
+const MAX_RETRY_DELAY_MS = 24 * 60 * 60 * 1000;
+
+/** Clamps a retry delay to a finite non-negative integer number of milliseconds so `notBefore` timestamps are never fractional, NaN, negative, or overflowing. */
+export const normalizeDelayMs = (value: number): number => {
+	if (!Number.isFinite(value) || value <= 0) return 0;
+	return Math.min(Math.ceil(value), MAX_RETRY_DELAY_MS);
+};
 
 /** What an error says when a provider's per-minute cap stopped a turn: a limit the whole account shares, so one thread's backoff outlasts it. */
 export const RATE_LIMIT_ERROR = /rate.?limit|\b429\b|too many requests|per min/i;
@@ -29,7 +36,9 @@ export const retryCount = (operation: string): number => (operation.startsWith(R
 /** A provider's `retry-after` as an error's words give it, in ms; null when it names no plain count of seconds. */
 export const retryAfterMs = (error: string): number | null => {
 	const seconds = /retry[ _-]?after["':= ]*["']?(\d+)/i.exec(error)?.[1];
-	return seconds ? Number(seconds) * 1000 : null;
+	if (!seconds) return null;
+	const parsed = Number(seconds) * 1000;
+	return Number.isFinite(parsed) ? normalizeDelayMs(parsed) : MAX_RETRY_DELAY_MS;
 };
 
 /** The retry a failed turn gets: how many times in a row it may be retried, and how long the next one waits (a rate limit waits longer and is retried more often). Null when it is not retried. */
@@ -39,7 +48,7 @@ export function retryPlan(operation: string, detail: string | null | undefined, 
 	const rateLimited = RATE_LIMIT_ERROR.test(error);
 	const attempt = retryCount(operation) + 1;
 	if (attempt > (rateLimited ? RATE_LIMIT_RETRIES : 1)) return null;
-	if (baseMs !== undefined) return { attempt, delayMs: baseMs };
+	if (baseMs !== undefined) return { attempt, delayMs: normalizeDelayMs(baseMs) };
 	const backoff = rateLimited ? Math.min(RATE_LIMIT_RETRY_BASE_MS * RATE_LIMIT_RETRY_GROWTH ** (attempt - 1), RATE_LIMIT_RETRY_MAX_MS) + Math.random() * RATE_LIMIT_RETRY_JITTER_MS : RETRY_BASE_MS + Math.random() * RETRY_JITTER_MS;
-	return { attempt, delayMs: Math.max(backoff, rateLimited ? (retryAfterMs(error) ?? 0) : 0) };
+	return { attempt, delayMs: normalizeDelayMs(Math.max(backoff, rateLimited ? (retryAfterMs(error) ?? 0) : 0)) };
 }

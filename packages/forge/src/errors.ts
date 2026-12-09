@@ -15,7 +15,9 @@ export type ForgeErrorCode =
 	| "not_pushed"
 	| "approval_required"
 	| "conflict"
-	| "lease_lost";
+	| "lease_lost"
+	| "autosave_failed"
+	| "restore_failed";
 
 const STATUS: Record<ForgeErrorCode, number> = {
 	invalid: 400,
@@ -33,6 +35,8 @@ const STATUS: Record<ForgeErrorCode, number> = {
 	approval_required: 202,
 	conflict: 409,
 	lease_lost: 409,
+	autosave_failed: 503,
+	restore_failed: 409,
 };
 
 export class ForgeError extends Error {

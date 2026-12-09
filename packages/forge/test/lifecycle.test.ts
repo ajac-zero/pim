@@ -252,6 +252,10 @@ describe("credentials, archive and cancellation", () => {
 				calls.push("destroy");
 				throw new Error("PIM_OPENSHELL_CA is not set: the OpenShell gateway is reached with mutual TLS");
 			},
+			destroySafe: async () => {
+				calls.push("destroy");
+				throw new Error("PIM_OPENSHELL_CA is not set: the OpenShell gateway is reached with mutual TLS");
+			},
 		});
 
 	it("an archive from a process that cannot reach the sandbox backend is recorded, and the forge role's sweep deletes the sandbox", async () => {

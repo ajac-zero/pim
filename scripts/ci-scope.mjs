@@ -37,8 +37,8 @@ const PROSE = [/^README\.md$/, /^LICENSE$/, /^AGENTS\.md$/, /^docs\/.+/, /\.md$/
  * (scripts/ci-scope.test.ts) fails when a test of a package names a path of the repository that is neither imported nor declared here.
  */
 export const DECLARED_INPUTS = {
-	// The deployment checks read the Compose and Kubernetes files, the Caddyfile and the Dockerfiles (all of deploy/), the development preview and the backup scripts; the Langfuse checks run the smoke script.
-	"packages/ops": ["deploy", "scripts/dev/preview.mjs", "scripts/backup", "scripts/langfuse-smoke.mjs", "scripts/langfuse-qualify.sh"],
+	// The deployment checks read the Compose and Kubernetes files, the Caddyfile and the Dockerfiles (all of deploy/), the workspace image's Dockerfile, the development preview and the backup scripts; the Langfuse checks run the smoke script.
+	"packages/ops": ["deploy", "services/workspace-agentd/Dockerfile", "scripts/dev/preview.mjs", "scripts/backup", "scripts/langfuse-smoke.mjs", "scripts/langfuse-qualify.sh"],
 	// The deploy-agent end-to-end test spawns services/deploy-broker/src/main.js from the repository root rather than via a relative import.
 	"packages/server": ["services/deploy-broker"],
 };

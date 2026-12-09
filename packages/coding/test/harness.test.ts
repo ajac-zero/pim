@@ -1,10 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { AntigravityStreamParser, antigravity } from "../src/harness/antigravity";
 import { CLAUDE_CODE_FLAGS, ClaudeStreamParser, claudeCode } from "../src/harness/claude-code";
 import { authEnv } from "../src/harness/auth";
 import { CODEX_FLAGS, CodexJsonParser, codex, shellScript } from "../src/harness/codex";
 import { cliHarness } from "../src/harness/index";
+import { HarnessLoginFlow, LOGIN_SCRIPT, redactLoginOutput } from "../src/harness/login";
 import { describeModelFailure, parseModelFailure } from "../src/model-error";
 import { type HarnessAuth, HarnessRunner, LineBuffer, type RunRecord, recoverRun, type RunnerDeps } from "../src/harness/runner";
 import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn } from "../src/harness/types";
@@ -12,6 +16,8 @@ import { mistralVibe, VIBE_FLAGS, VIBE_SESSIONS, VibeStreamParser, vibeRunDir } 
 import type { CodingThreadRow } from "../src/thread-store";
 import type { TestRun } from "../src/tools/index";
 import type { Restored } from "../src/vault/inject";
+import type { CodingVault } from "../src/vault/vault";
+import { FakeWorkspaceProvider } from "../src/workspace/fake";
 import { type ExecEvent, type ExecOptions, type Workspace, WorkspaceFileError } from "../src/workspace/types";
 import { ANTIGRAVITY_SESSION, antigravityFixture, antigravityLines } from "./support/antigravity";
 import { CLAUDE_SESSION, claudeFixture, claudeLines } from "./support/claude-code";
@@ -517,6 +523,10 @@ describe("Antigravity's command line", () => {
 		expect(antigravity.login!.authorizationUrl("Open this link in a browser to log in with Google:\n\n")).toBeNull();
 		expect(antigravity.login!.authorizationUrl("  \u001b[94mhttps://accounts.google.com/o/oauth2/auth?x=1\u001b[0m.\n")).toBe("https://accounts.google.com/o/oauth2/auth?x=1");
 		expect(antigravity.login!.authorizationUrl("Visit https://evil.example/accounts.google.com/o")).toBeNull();
+		// Output arrives in pieces: half a URL is not the URL, which is the same once the rest has come.
+		const half = printed.slice(0, printed.indexOf("&code_challenge") + 20);
+		expect(antigravity.login!.authorizationUrl(half)).toBeNull();
+		expect(antigravity.login!.authorizationUrl(printed.slice(0, printed.indexOf(url) + url.length) + "\n\nThen")).toBe(url);
 	});
 
 	it("tells a lost login from what it prints on its error output, and not a model's refusal", () => {
@@ -1396,6 +1406,63 @@ describe("an Antigravity run", () => {
 		expect(await (await prepared(options)).run(AGY_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error", detail: expect.stringContaining("model gemini-4-neon is not available on your plan") });
 		const crashed = scripted(() => prints(antigravityLines("turn").slice(0, -1), 0));
 		expect(await (await prepared(agyDeps(crashed.workspace, crashed.log).options)).run(AGY_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error" });
+	});
+});
+
+describe("an Antigravity sign-in", () => {
+	const CODE = "4/0AeaYSHDabcdefghijklmnopqrstuvwxyz0123456789";
+	/** The sign-in, with `sh` (what runs the CLI) answering as given; the vault is never reached before a URL is printed. */
+	const signIn = async (answer: { stdout?: string; stderr?: string; code?: number }) => {
+		const provider = new FakeWorkspaceProvider();
+		provider.register("sh", async () => answer);
+		const flow = new HarnessLoginFlow({ harness: antigravity, userId: "ada", provider, image: "pim-workspace:local", vault: {} as CodingVault, urlTimeoutMs: 2000 });
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const status = await flow.start();
+			return { flow, status, logged: warn.mock.calls.map((call) => String(call[0])).join("\n") };
+		} finally {
+			warn.mockRestore();
+		}
+	};
+
+	it("relays the URL agy printed, whichever stream it is on", async () => {
+		for (const stream of ["stdout", "stderr"] as const) {
+			const { flow, status } = await signIn({ [stream]: antigravityFixture("login"), code: 1 });
+			expect(status).toMatchObject({ state: "waiting_code", url: expect.stringMatching(/^https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?/), error: null });
+			await flow.cancel();
+		}
+	});
+
+	it("says the workspace image lacks agy when the shell cannot find it, which is what an image built before it was added gives", async () => {
+		const { status, logged } = await signIn({ stderr: "sh: 1: agy: not found\n", code: 127 });
+		expect(status).toMatchObject({ state: "failed", url: null, error: "Antigravity didn't print a sign-in URL: `agy` isn't in this deployment's workspace image, which needs rebuilding" });
+		expect(JSON.parse(logged)).toMatchObject({ event: "pim.coding.harness_login_nothing_printed", harness: "antigravity", exit: 127, output: "sh: 1: agy: not found" });
+	});
+
+	it("says how a CLI that exited, or printed nothing, ended, and logs only what is safe of what it printed", async () => {
+		const { status, logged } = await signIn({ stdout: `Open https://example.test/x?state=SECRETSTATE&code=${CODE}\ncouldn't log in: code=${CODE} refused\n`, code: 1 });
+		expect(status.error).toBe("Antigravity didn't print a sign-in URL: it exited 1 first");
+		expect(logged).toContain("couldn't log in");
+		expect(logged).not.toMatch(/SECRETSTATE|4\/0AeaY|abcdefghijklmnop/);
+		expect(JSON.parse(logged)).toMatchObject({ exit: 1, output: "Open <url> couldn't log in: code=<redacted> refused" });
+	});
+
+	it("ends at once with 127 when the shell script that runs the sign-in cannot find the program, and still feeds the code to one it finds", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pim-login-"));
+		const codeFile = join(dir, "code");
+		const run = (program: string) => spawnSync("sh", ["-c", LOGIN_SCRIPT, "pim-login", program], { encoding: "utf8", timeout: 10_000, env: { PATH: process.env.PATH!, PIM_LOGIN_CODE: codeFile } });
+		expect(run("pim-no-such-cli")).toMatchObject({ status: 127, stderr: "pim-login: pim-no-such-cli: not found\n" });
+		// `cat` stands for the CLI: it prints what the script pipes in, and the script removes the code file once it has.
+		writeFileSync(codeFile, "pasted-code\n");
+		expect(run("cat")).toMatchObject({ status: 0, stdout: "pasted-code\n" });
+		expect(existsSync(codeFile)).toBe(false);
+	});
+
+	it("redacts URLs, codes and long tokens, and cuts what is left", () => {
+		const out = redactLoginOutput(`\u001b[31mError\u001b[0m \u001b]8;;https://a.test/x\u0007link\u001b]8;;\u0007 token: abc, Bearer ${CODE}, ${"word ".repeat(100)}`, 80);
+		expect(out).toMatch(/^Error link token: <redacted> Bearer <redacted>, word word/);
+		expect(out).not.toMatch(/\u001b|a\.test|4\/0Aea/);
+		expect(out.length).toBeLessThanOrEqual(81);
 	});
 });
 

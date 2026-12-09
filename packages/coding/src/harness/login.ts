@@ -19,8 +19,9 @@ import type { CliHarness, HarnessLoginFlow as CliLogin } from "./types";
  *
  * The CLI saves its login, and Pim keeps the CLI's files in the person's
  * vault (../vault/), never opening them. Pim reads what the CLI prints only
- * to find the URL and the code, and neither logs nor keeps the codes or
- * anything the CLI prints.
+ * to find the URL and the code, and keeps none of it, except that a CLI which
+ * printed no URL has what it printed logged once, redacted
+ * (`redactLoginOutput`), so an operator can tell why.
  *
  * The workspace's commands take their standard input when they start, so
  * with `paste_code` the CLI reads it from a pipe that a loop in `sh` fills
@@ -63,11 +64,32 @@ const loginCodeFile = (root: string) => `${root}/.pim-login-code`;
 /**
  * Waits for the code file, gives it to the command's standard input with a
  * newline and removes it, while the command (the CLI's sign-in, `"$@"`)
- * runs from the start, so it prints its URL at once.
+ * runs from the start, so it prints its URL at once. A command that is not
+ * there ends it at once with 127: otherwise the pipeline would wait on the
+ * loop for a code that is never coming, and the person for a URL that is
+ * never printed.
  */
-const LOGIN_SCRIPT = `(while [ ! -s "$PIM_LOGIN_CODE" ]; do sleep 1; done; cat "$PIM_LOGIN_CODE"; rm -f "$PIM_LOGIN_CODE") | "$@"`;
+export const LOGIN_SCRIPT = `command -v "$1" >/dev/null 2>&1 || { echo "pim-login: $1: not found" >&2; exit 127; }; (while [ ! -s "$PIM_LOGIN_CODE" ]; do sleep 1; done; cat "$PIM_LOGIN_CODE"; rm -f "$PIM_LOGIN_CODE") | "$@"`;
 
 const MAX_OUTPUT = 64 * 1024;
+
+/**
+ * What a sign-in printed, made safe to log and to tell the person: control sequences gone, every URL, `code=`-style value and long token-like
+ * run replaced, whitespace collapsed, and cut to `max` characters. The sign-in's URL carries a `state` and the code the person pastes is a secret,
+ * so nothing but short plain words (an error such as `sh: 1: agy: not found`) gets through.
+ */
+export function redactLoginOutput(text: string, max = 300): string {
+	const plain = text
+		.replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+		.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+		.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ")
+		.replace(/\bhttps?:\/\/\S+/gi, "<url>")
+		.replace(/\b(code|token|state|secret|key|password|verifier|challenge)(\s*[=:]\s*)\S+/gi, "$1$2<redacted>")
+		.replace(/[A-Za-z0-9_\-./+=~%]{24,}/g, "<redacted>")
+		.replace(/\s+/g, " ")
+		.trim();
+	return plain.length > max ? `${plain.slice(0, max)}…` : plain;
+}
 
 /** What a code the person pastes may be: one line of printable characters. */
 export function validLoginCode(code: unknown): code is string {
@@ -85,6 +107,8 @@ export class HarnessLoginFlow {
 	#controller = new AbortController();
 	#output = "";
 	#exit: Promise<number | null> | null = null;
+	/** How the command ended, for telling why it printed no URL: undefined while it runs. */
+	#exitCode: number | null | undefined;
 	#urlFound: (() => void) | null = null;
 
 	constructor(deps: LoginDeps) {
@@ -138,8 +162,11 @@ export class HarnessLoginFlow {
 			return this.status();
 		}
 		const missing = this.#url ? "code" : "URL";
+		const why = this.#whyNothingPrinted(login);
+		// What it printed goes to the log redacted (`redactLoginOutput`), so an operator can tell a missing program from a CLI that refused to start.
+		console.warn(JSON.stringify({ event: "pim.coding.harness_login_nothing_printed", harness: harness.id, missing, exit: this.#exitCode === undefined ? "running" : this.#exitCode, printedBytes: this.#output.length, output: redactLoginOutput(this.#output) }));
 		await this.cancel();
-		return this.#fail(`${harness.name} didn't print a sign-in ${missing}`);
+		return this.#fail(`${harness.name} didn't print a sign-in ${missing}: ${why}`);
 	}
 
 	/** Hands the code the person pasted to the CLI, waits for it to finish, and keeps the login it saved. A `device_code` sign-in takes none. */
@@ -212,6 +239,14 @@ export class HarnessLoginFlow {
 		return this.#url !== null && (this.#deps.harness.login?.mode !== "device_code" || this.#userCode !== null);
 	}
 
+	/** Why the command printed no URL or code, in words for the person: a missing program is what a workspace image built before the CLI was added gives (exit 127). */
+	#whyNothingPrinted(login: CliLogin): string {
+		const exit = this.#exitCode;
+		if (exit === undefined) return `it printed ${this.#output.trim() ? "no URL" : "nothing"} within ${Math.round((this.#deps.urlTimeoutMs ?? 60_000) / 1000)} seconds`;
+		if (exit === 127) return `\`${login.command[0]}\` isn't in this deployment's workspace image, which needs rebuilding`;
+		return exit === null ? "it stopped without an exit status" : `it exited ${exit} first`;
+	}
+
 	/** Runs the sign-in, reading what it prints only for the URL and the code; resolves with its exit code. */
 	async #run(login: CliLogin): Promise<number | null> {
 		const { harness } = this.#deps;
@@ -241,6 +276,7 @@ export class HarnessLoginFlow {
 		} catch (error) {
 			console.warn(JSON.stringify({ event: "pim.coding.harness_login_exec_failed", harness: harness.id, error: error instanceof Error ? error.name : "error" }));
 		}
+		this.#exitCode = code;
 		return code;
 	}
 

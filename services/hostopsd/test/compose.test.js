@@ -53,6 +53,21 @@ describe('the stack on Docker Compose', () => {
 		assert.ok(!up.env.includes('HOSTOPS_TOKEN'))
 	})
 
+	test('rebuilds the workspace image of a coding stack before bringing it up', async () => {
+		const d = await start({}, 'PIM_IMAGE=pim:test\nPIM_WEB_IMAGE=pim-web:test\nCOMPOSE_PROFILES=coding\n')
+		const r = await op(d, 'deploy', { ref: h.repo.c3 })
+		assert.equal(r.state, 'succeeded', r.summary)
+		const steps = ran('pimsh').map((c) => c.args.slice(0, 2).join(' '))
+		assert.deepEqual(steps.filter((a) => a.startsWith('build') || a.startsWith('up')), ['build workspace-image', 'up -d'])
+	})
+
+	test('does not build the workspace image for a stack without the coding profile', async () => {
+		const d = await start({}, 'PIM_IMAGE=pim:test\nPIM_WEB_IMAGE=pim-web:test\nCOMPOSE_PROFILES=local-computer\n')
+		const r = await op(d, 'deploy', { ref: h.repo.c3 })
+		assert.equal(r.state, 'succeeded', r.summary)
+		assert.deepEqual(ran('pimsh', (a) => a[0] === 'build'), [])
+	})
+
 	test('updates through pim.sh and reports its result line, whatever else it printed', async () => {
 		const d = await start()
 		h.setFake({ update: { from: 'sha256:aaa', to: 'sha256:bbb', result: 'updated' } })

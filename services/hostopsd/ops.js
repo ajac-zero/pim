@@ -142,6 +142,12 @@ export function createOps(cfg, { state, save, log = () => {} }) {
 		if (build.code !== 0) return { ok: false, step: 'build', error: failText('docker build', build) }
 		const web = await run('docker', ['build', '-f', 'deploy/Dockerfile.web', '--build-arg', `PIM_REVISION=${sha}`, '-t', webImage, '.'], { cwd: checkout, env: baseEnv, timeoutMs: t.up })
 		if (web.code !== 0) return { ok: false, step: 'build', error: failText('docker build (web app)', web) }
+		// A coding stack starts its sandboxes from `pim-workspace:local`, built on this host from services/workspace-agentd/ (the coding CLIs are in it). `up` builds an image only when there is none, so without this a
+		// deploy that adds a CLI, as Antigravity's, runs on the image before it and its sign-in finds no program. Layers already built are reused, so an image that did not change takes seconds.
+		if ((cfg.composeEnv.COMPOSE_PROFILES ?? '').split(',').some((profile) => profile.trim() === 'coding')) {
+			const workspace = await pimSh(['build', 'workspace-image'], t.up)
+			if (workspace.code !== 0) return { ok: false, step: 'build', error: failText('docker compose build workspace-image', workspace) }
+		}
 		const up = await pimSh(['up', '-d', '--wait', '--wait-timeout', String(Math.ceil(cfg.healthTimeoutMs / 1000))], t.up)
 		if (up.code !== 0) return { ok: false, step: 'up', error: failText('docker compose up', up) }
 		const ps = await pimSh(['ps', '--format', '{{json .}}'], t.compose)

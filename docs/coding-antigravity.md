@@ -34,6 +34,8 @@ Connecting runs `agy acp --login --disable-telemetry` in a short-lived workspace
 
 Two refreshes of the token at once can leave the file as a null token on headless Linux (antigravity-cli#2098). So `agy` does not share its login between runs (`concurrentLogin` is unset): a person's Antigravity turns take the per-person lock and run one at a time, as Claude Code's do.
 
+If the sign-in's command prints no URL, the person is told why: `agy` missing (exit 127, which is what a workspace image built before Antigravity was added gives) says the image needs rebuilding, and any other end says how the command ended. Forge logs the same once as `pim.coding.harness_login_nothing_printed`, with the exit status and what the command printed, redacted: URLs, `code=` and `token:` values and long token-like runs are replaced, so no sign-in code or `state` reaches the log.
+
 A run with no login prints "Authentication required" on its error output, and its result's error is "authentication failed or timed out". Both end the turn `login_required`, and the thread waits for the person.
 
 ## Its events
@@ -55,3 +57,14 @@ A run with no login prints "Authentication required" on its error output, and it
 ## Egress
 
 The workspace may reach `accounts.google.com`, `oauth2.googleapis.com`, `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.sandbox.googleapis.com`, `generativelanguage.googleapis.com`, `businessaicode.googleapis.com`, `aiplatform.googleapis.com` and `antigravity.google`, besides what every workspace may reach.
+
+## The workspace image
+
+`services/workspace-agentd/Dockerfile` installs `agy` 1.5.26 from Google's release tarball and checks its SHA-512 for both architectures; the build runs `agy --version`. Sign-ins and threads run in sandboxes made from `pim-workspace:local`, which a deploy has to rebuild for `agy` to be in it (hostopsd does that for a stack with `COMPOSE_PROFILES=coding`). By hand, from the checkout:
+
+```sh
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from services/workspace-agentd/
+docker run --rm --entrypoint agy pim-workspace:local --version        # 1.5.26
+```
+
+The gateway starts new sandboxes from that image, so nothing else is restarted.

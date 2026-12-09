@@ -101,7 +101,8 @@ export const antigravity: CliHarness = {
 		// Prints the sign-in URL, then reads the authorization code (or the whole URL of the page the person lands on) from standard input, saves the login and exits 0.
 		command: ["agy", "acp", "--login", "--disable-telemetry"],
 		authorizationUrl(output: string): string | null {
-			const match = /https:\/\/accounts\.google\.com\/\S+/.exec(output.replace(ANSI, ""));
+			// Followed by whitespace, so a URL that has only half arrived (the output comes in pieces) is not taken for the whole.
+			const match = /https:\/\/accounts\.google\.com\/\S+(?=\s)/.exec(output.replace(ANSI, ""));
 			return match ? match[0].replace(/[.,;:)\]}>"']+$/, "") : null;
 		},
 	},

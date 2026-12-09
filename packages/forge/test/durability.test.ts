@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodingBoxWorkspaceProvider } from "@pim/coding/workspace/coding-box";
-import { workspaceRoot } from "@pim/coding/workspace/types";
+import { WorkspaceBusyError, workspaceRoot } from "@pim/coding/workspace/types";
+import { LeaseLostError } from "../src/errors";
 import { autosaveWorkspace, checkpointWorkspace, resolveAutosaveRestore } from "../src/checkpoint";
 import { CHECKOUT_READY_FILE, RESTORE_IN_PROGRESS_FILE, prepareCheckout, refreshGitCredentials, restoreBundleIntoCheckout } from "../src/git-checkout";
 import { gitBroker } from "../src/http/git-broker";
@@ -280,17 +281,53 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 		await prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t));
 		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/new-user-edit.ts`))).toBe("export const keepMe = true;\n");
 
-		// 3. Interrupted mid-restore (pim-restore-in-progress.json present + partial stray files left on disk).
+		// 3a. Interrupted mid-restore WITH new/unknown user files written afterward (`new-user-edit.ts`, `fresh-config.json`):
+		//     Marker alone does NOT authorize wiping live bytes! Retry MUST FAIL CLOSED and preserve EVERY unknown file untouched!
 		await ws1.remove(`${repo1}/.git/${CHECKOUT_READY_FILE}`);
-		await ws1.writeFile(`${repo1}/.git/${RESTORE_IN_PROGRESS_FILE}`, new TextEncoder().encode(JSON.stringify({ threadId, startedAt: Date.now() })));
-		await ws1.writeFile(`${repo1}/partial-garbage.tmp`, new TextEncoder().encode("half-written"));
+		await ws1.writeFile(`${repo1}/.git/${RESTORE_IN_PROGRESS_FILE}`, new TextEncoder().encode(JSON.stringify({ threadId, head: savedHead, baselineHead: t.baseSha, startedAt: Date.now() })));
+		await ws1.writeFile(`${repo1}/fresh-config.json`, new TextEncoder().encode('{"unique":true}\n'));
+		await expect(prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t))).rejects.toMatchObject({
+			code: "restore_failed",
+			reason: "backup_inconsistent",
+		});
+		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/new-user-edit.ts`))).toBe("export const keepMe = true;\n");
+		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/fresh-config.json`))).toBe('{"unique":true}\n');
+
+		// 3b. Genuine partial interrupted restore containing ONLY proven snapshot-owned files (no unknown bytes):
+		//     After removing the two unknown user files, leaving snapshot-owned `staged-wip.ts` and `untracked-wip.ts` on disk at baseSha with inProgressMarker,
+		//     retry proves every file matches snapshot blobs, completes restore, removes inProgressMarker, and writes readyMarker!
+		await ws1.remove(`${repo1}/new-user-edit.ts`);
+		await ws1.remove(`${repo1}/fresh-config.json`);
 		await compute.exec(hCloneInterrupt, ["git", "reset", "--hard", t.baseSha!], { cwd: repo1 });
-		// Retry MUST recover cleanly from the interrupted restore and prove HEAD + index + worktree!
+		// Leave snapshot-owned `untracked-wip.ts` on disk as partial output from interrupted worktree application.
+		await ws1.writeFile(`${repo1}/untracked-wip.ts`, new TextEncoder().encode("export const untracked = 2;\n"));
 		await prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t));
 		expect((await compute.exec(hCloneInterrupt, ["git", "rev-parse", "HEAD"], { cwd: repo1 })).stdout.trim()).toBe(savedHead);
-		expect(existsSync(`${repo1}/partial-garbage.tmp`)).toBe(false);
+		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/staged-wip.ts`))).toBe("export const staged = 1;\n");
+		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/untracked-wip.ts`))).toBe("export const untracked = 2;\n");
 		expect(existsSync(`${repo1}/.git/${RESTORE_IN_PROGRESS_FILE}`)).toBe(false);
 		expect(existsSync(`${repo1}/.git/${CHECKOUT_READY_FILE}`)).toBe(true);
+
+		// 3c. Colliding gitignored file at base clone: an ignored file whose path collides with an incoming tracked/worktree snapshot file (`restored-commit.ts`)
+		//     MUST FAIL CLOSED rather than letting checkout/read-tree overwrite the unique local ignored file!
+		await ws1.remove(`${repo1}/.git/${CHECKOUT_READY_FILE}`);
+		await compute.exec(hCloneInterrupt, ["git", "reset", "--hard", t.baseSha!], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "clean", "-fd"], { cwd: repo1 });
+		await ws1.writeFile(`${repo1}/.git/info/exclude`, new TextEncoder().encode("restored-commit.ts\nlocal-notes.txt\n"));
+		await ws1.writeFile(`${repo1}/restored-commit.ts`, new TextEncoder().encode("unique-ignored-local-copy\n"));
+		await ws1.writeFile(`${repo1}/local-notes.txt`, new TextEncoder().encode("non-colliding-notes\n"));
+		await expect(prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t))).rejects.toMatchObject({
+			code: "restore_failed",
+			reason: "backup_inconsistent",
+		});
+		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/restored-commit.ts`))).toBe("unique-ignored-local-copy\n");
+		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/local-notes.txt`))).toBe("non-colliding-notes\n");
+
+		// 3d. Removing only the colliding ignored file leaves non-colliding ignored `local-notes.txt`: restore now succeeds AND `local-notes.txt` survives untouched!
+		await ws1.remove(`${repo1}/restored-commit.ts`);
+		await prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t));
+		expect((await compute.exec(hCloneInterrupt, ["git", "rev-parse", "HEAD"], { cwd: repo1 })).stdout.trim()).toBe(savedHead);
+		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/local-notes.txt`))).toBe("non-colliding-notes\n");
 
 		// 4. Retained failed workspace after restore_failed (missing backup + unmarked base clone) MUST continue failing on retry, never silently returning base.
 		await ws1.remove(`${repo1}/.git/${CHECKOUT_READY_FILE}`);
@@ -1425,10 +1462,10 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 			const destroyEntered = new Promise<void>((r) => (enteredDestroy = r));
 			const destroyGate = new Promise<void>((r) => (releaseDestroy = r));
 			const gatedDestroyCompute = Object.assign(Object.create(s.sandboxes), {
-				destroy: async (handle: any) => {
+				destroySafe: async (handle: any, quiesce: any) => {
 					enteredDestroy();
 					await destroyGate;
-					return s.sandboxes.destroy(handle);
+					return s.sandboxes.destroySafe(handle, quiesce);
 				},
 			});
 			const portDest = new ScriptedPort([
@@ -1502,6 +1539,297 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 			await prepareStrict((await s.store.get(tRaceArch))!, hVerifyArch);
 			expect(readFileSync(join(s.sandboxes.workdir(hVerifyArch), "active-turn-work.ts"), "utf8")).toBe("export const active = true;\n");
 			await s.sandboxes.destroy(hVerifyArch);
+		} finally {
+			errLog.mockRestore();
+		}
+	});
+
+	it("pins active non-harness commands (runTests) for their full lifetime, blocks deletion on detached background OS writers and raw frozen writes, recovers from crashed pins, and refuses providers without quiesce", async () => {
+		const errLog = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			// B1. Thread is ALREADY past idle grace; runTests starts BEFORE quiesce and edits a file after reap tries to destroy it -> pin + provider busy block reap & teardownCompute until runTests completes!
+			const { threadId: tRun } = await s.forge.start(ada, startReq(`pin-runtests-${++n}`, { harness: "claude-code" }));
+			const wRun = s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) }, prepareWorkspace: prepareStrict, backupBackoffMs: 100 });
+			await wRun.step(tRun);
+			const hRun = await s.checkout(tRun);
+			const wdRun = s.sandboxes.workdir(hRun);
+			s.advance(121_000);
+
+			const runPromise = s.forge.runTests(ada, tRun, ["sh", "-c", "echo started > run.flag; sleep 0.5; echo unique-from-runtests > from-tests.ts"]);
+			// Wait until the command is actually executing inside the workspace.
+			const flagDeadline = Date.now() + 3000;
+			while (!existsSync(join(wdRun, "run.flag")) && Date.now() < flagDeadline) await new Promise((r) => setTimeout(r, 20));
+			expect(existsSync(join(wdRun, "run.flag"))).toBe(true);
+			// Both reap() and teardownCompute() MUST refuse while runTests holds its operation-lifetime pin!
+			expect(await wRun.reap()).not.toContain(tRun);
+			await expect(s.forge.teardownCompute(ada, tRun)).rejects.toMatchObject({ code: "autosave_failed", reason: "teardown_aborted" });
+			expect((await s.store.get(tRun))!.workspaceRef).toEqual(hRun);
+
+			const testRes = await runPromise;
+			expect(testRes.exitCode).toBe(0);
+			expect(readFileSync(join(wdRun, "from-tests.ts"), "utf8")).toBe("unique-from-runtests\n");
+			// After runTests completes and releases its pin, reap succeeds and backs up `from-tests.ts`!
+			s.advance(1000);
+			expect(await wRun.reap()).toContain(tRun);
+			const hCheckRun = await s.sandboxes.create(`${tRun}-check`, {});
+			await prepareStrict((await s.store.get(tRun))!, hCheckRun);
+			expect(readFileSync(join(s.sandboxes.workdir(hCheckRun), "from-tests.ts"), "utf8")).toBe("unique-from-runtests\n");
+			await s.sandboxes.destroy(hCheckRun);
+
+			// B2. Detached daemonized background OS process (zero DB pins, zero foreground execs!) blocks quiesce/reap until it finishes writing & exits!
+			if (process.platform === "linux") {
+				const { threadId: tBg } = await s.forge.start(ada, startReq(`bg-proc-${++n}`, { harness: "claude-code" }));
+				const wBg = s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) }, prepareWorkspace: prepareStrict, backupBackoffMs: 100 });
+				await wBg.step(tBg);
+				const hBg = await s.checkout(tBg);
+				const wdBg = s.sandboxes.workdir(hBg);
+				await s.sandboxes.exec(hBg, [
+					"node",
+					"-e",
+					'const c = require("node:child_process").spawn("sh", ["-c", "echo $$ > bg.pid; sleep 0.6; echo bg-data > bg-file.ts"], { detached: true, stdio: "ignore" }); c.unref();',
+				]);
+				const pidDeadline = Date.now() + 2000;
+				while (!existsSync(join(wdBg, "bg.pid")) && Date.now() < pidDeadline) await new Promise((r) => setTimeout(r, 20));
+				expect(existsSync(join(wdBg, "bg.pid"))).toBe(true);
+				s.advance(121_000);
+				// Reap MUST fail closed with `workspace_busy` via provider /proc scan!
+				expect(await wBg.reap()).not.toContain(tBg);
+				expect((await s.store.get(tBg))!.provisioning.autosaveFailure.code).toBe("workspace_busy");
+				expect((await s.store.get(tBg))!.workspaceRef).toEqual(hBg);
+				// Wait for background process to finish writing `bg-file.ts` and exit, then reap backs up `bg-file.ts` cleanly!
+				const bgPid = Number(readFileSync(join(wdBg, "bg.pid"), "utf8").trim());
+				const bgDeadline = Date.now() + 3000;
+				while (Date.now() < bgDeadline) {
+					let alive = true;
+					try {
+						process.kill(bgPid, 0);
+					} catch {
+						alive = false;
+					}
+					if (!alive && existsSync(join(wdBg, "bg-file.ts"))) break;
+					await new Promise((r) => setTimeout(r, 30));
+				}
+				s.advance(1000);
+				expect(await wBg.reap()).toContain(tBg);
+				const hCheckBg = await s.sandboxes.create(`${tBg}-check`, {});
+				await prepareStrict((await s.store.get(tBg))!, hCheckBg);
+				expect(readFileSync(join(s.sandboxes.workdir(hCheckBg), "bg-file.ts"), "utf8")).toBe("bg-data\n");
+				await s.sandboxes.destroy(hCheckBg);
+			}
+
+			// B3. Raw handle write/exec attempted AFTER provider quiesce is rejected with WorkspaceBusyError('session_frozen') — zero lost late writes!
+			const { threadId: tFreeze } = await s.forge.start(ada, startReq(`freeze-raw-${++n}`, { harness: "claude-code" }));
+			const wFreeze = s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) }, backupBackoffMs: 100 });
+			await wFreeze.step(tFreeze);
+			const hFreeze = await s.checkout(tFreeze);
+			const qh = await s.sandboxes.quiesce(hFreeze);
+			const rawWs = await s.sandboxes.workspace(hFreeze);
+			await expect(rawWs.writeFile("late-raw.ts", new TextEncoder().encode("nope"))).rejects.toMatchObject({ name: "WorkspaceBusyError", code: "session_frozen" });
+			await expect(s.sandboxes.exec(hFreeze, ["sh", "-c", "echo nope > late-exec.ts"])).rejects.toMatchObject({ name: "WorkspaceBusyError", code: "session_frozen" });
+			await s.sandboxes.unfreeze(hFreeze, qh);
+
+			// B4. Server crash leaving an expired pin in forge_workspace_pins does NOT wedge cleanup forever, AND a provider without quiesce fails closed!
+			await s.pool.query(
+				"insert into pim_forge.forge_workspace_pins (pin_id, thread_id, workspace_id, purpose, holder, expires_at) values ($1, $2, $3, 'run_tests', 'crashed-proc', now() - interval '5 seconds')",
+				[`pin-crashed-${n}`, tFreeze, String(hFreeze.id)],
+			);
+			const noQuiesceCompute = {
+				id: "local",
+				find: (tag: string) => s.sandboxes.find(tag),
+				create: (tag: string, spec: any) => s.sandboxes.create(tag, spec),
+				exec: (h: any, cmd: readonly string[], opts?: any) => s.sandboxes.exec(h, cmd, opts),
+				workspace: (h: any) => s.sandboxes.workspace(h),
+				destroy: (h: any) => s.sandboxes.destroy(h),
+			};
+			const wNoQuiesce = s.worker({ compute: noQuiesceCompute, backupBackoffMs: 100 });
+			s.advance(121_000);
+			expect(await wNoQuiesce.reap()).not.toContain(tFreeze);
+			expect((await s.store.get(tFreeze))!.provisioning.autosaveFailure.code).toBe("quiesce_unsupported");
+			await expect(s.forgeWith({ compute: noQuiesceCompute }).teardownCompute(ada, tFreeze)).rejects.toMatchObject({ code: "autosave_failed", reason: "quiesce_unsupported" });
+			// With real quiesceable provider, expired crash pin is cleaned up and reap succeeds!
+			s.advance(1000);
+			expect(await wFreeze.reap()).toContain(tFreeze);
+		} finally {
+			errLog.mockRestore();
+		}
+	});
+
+	it("requires self-contained backups for destruction (refusing incremental-only backups even if already saved) and restores full backups even after remote history is replaced", async () => {
+		const errLog = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			// C1. Full backup survives complete remote history replacement/force-push (zero reliance on remote keeping baseSha)!
+			const { threadId: tSelf } = await s.forge.start(ada, startReq(`self-contained-${++n}`, { harness: "claude-code" }));
+			const wSelf = s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) }, prepareWorkspace: prepareStrict, backupBackoffMs: 100 });
+			await wSelf.step(tSelf);
+			const hSelf = await s.checkout(tSelf);
+			await s.commit(tSelf, "unique-work.ts", "export const survivedForcePush = true;\n");
+			writeFileSync(join(s.sandboxes.workdir(hSelf), "dirty-after-commit.ts"), "export const dirty = 1;\n");
+			const expectedHead = (await s.sandboxes.exec(hSelf, ["git", "rev-parse", "HEAD"])).stdout.trim();
+			s.advance(121_000);
+			expect(await wSelf.reap()).toContain(tSelf);
+			expect((await s.store.get(tSelf))!.workspaceRef).toBeNull();
+
+			// Completely replace remote bare repo with an unrelated root commit so the original baseSha no longer exists on origin!
+			const unrelatedBare = mkdtempSync(join(tmpdir(), "force-pushed-bare-"));
+			try {
+				runGit(unrelatedBare, "init", "-q", "--bare", "-b", "main", ".");
+				const seed = mkdtempSync(join(tmpdir(), "force-pushed-seed-"));
+				runGit(seed, "init", "-q", "-b", "main", ".");
+				writeFileSync(join(seed, "rewritten.txt"), "history-wiped\n");
+				runGit(seed, "add", ".");
+				runGit(seed, "commit", "-qm", "rewritten root");
+				runGit(seed, "push", "-q", unrelatedBare, "main");
+				rmSync(seed, { recursive: true, force: true });
+
+				// Restore into a fresh clone of the unrelated remote: self-contained full bundle STILL restores 100% of unique commits + dirty work!
+				const hRest = await s.sandboxes.create(`${tSelf}-restored`, {});
+				await s.sandboxes.exec(hRest, ["git", "clone", unrelatedBare, "."]);
+				const tRest = (await s.store.get(tSelf))!;
+				const plan = (await resolveAutosaveRestore(s.db, s.objects, tRest))!;
+				await restoreBundleIntoCheckout({ compute: s.sandboxes }, await s.sandboxes.workspace(hRest), tRest, hRest, s.sandboxes.workdir(hRest), s.sandboxes.workdir(hRest), plan);
+				expect((await s.sandboxes.exec(hRest, ["git", "rev-parse", "HEAD"])).stdout.trim()).toBe(expectedHead);
+				expect(readFileSync(join(s.sandboxes.workdir(hRest), "unique-work.ts"), "utf8")).toBe("export const survivedForcePush = true;\n");
+				expect(readFileSync(join(s.sandboxes.workdir(hRest), "dirty-after-commit.ts"), "utf8")).toBe("export const dirty = 1;\n");
+				await s.sandboxes.destroy(hRest);
+			} finally {
+				rmSync(unrelatedBare, { recursive: true, force: true });
+			}
+
+			// C2. Incremental-only backup (when full bundle exceeds cap) is REFUSED for destruction across forDestroy, reap, and teardownCompute — even when an incremental row already exists in DB!
+			const { threadId: tInc } = await s.forge.start(ada, startReq(`inc-refuse-destroy-${++n}`, { harness: "claude-code" }));
+			const wInc = s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) }, backupBackoffMs: 100 });
+			await wInc.step(tInc);
+			const hInc = await s.checkout(tInc);
+			// Seed a large base commit in the workspace's repo so full bundle > 120 KiB while incremental delta is < 5 KiB.
+			const seedBig = mkdtempSync(join(tmpdir(), "seed-inc-cap-"));
+			runGit(seedBig, "clone", s.bare, ".");
+			writeFileSync(join(seedBig, "base-blob.bin"), randomBytes(150_000));
+			runGit(seedBig, "add", ".");
+			runGit(seedBig, "commit", "-qm", "large base");
+			runGit(seedBig, "push", "-q", "origin", "main");
+			rmSync(seedBig, { recursive: true, force: true });
+			await s.sandboxes.exec(hInc, ["git", "pull", "--ff-only", "origin", "main"]);
+			const bigBase = (await s.sandboxes.exec(hInc, ["git", "rev-parse", "HEAD"])).stdout.trim();
+			await s.store.locked(tInc, (q) => s.store.patch(q, tInc, { base_sha: bigBase }));
+			await s.commit(tInc, "tiny-delta.ts", "export const delta = 1;\n");
+			await s.pool.query("delete from pim_forge.forge_autosaves where thread_id = $1", [tInc]);
+
+			// Non-destructive autosave (forDestroy: false) succeeds in incremental mode under 50 KiB cap.
+			const nonDestructive = await autosaveWorkspace({ db: s.db, compute: s.sandboxes, objects: s.objects, repoDir: ".", maxBundleBytes: 50_000 }, (await s.store.get(tInc))!, { forDestroy: false });
+			expect(nonDestructive.status).toBe("saved");
+			if (nonDestructive.status !== "saved") throw new Error("expected saved");
+			expect(nonDestructive.manifest.bundleMode).toBe("incremental");
+
+			// Destructive autosave (forDestroy: true) MUST refuse to reuse the incremental row and fail closed with incremental_not_self_contained!
+			await expect(
+				autosaveWorkspace({ db: s.db, compute: s.sandboxes, objects: s.objects, repoDir: ".", maxBundleBytes: 50_000 }, (await s.store.get(tInc))!, { forDestroy: true }),
+			).rejects.toMatchObject({ code: "autosave_failed", reason: "incremental_not_self_contained" });
+			// Original checkout remains completely intact!
+			expect(readFileSync(join(s.sandboxes.workdir(hInc), "tiny-delta.ts"), "utf8")).toBe("export const delta = 1;\n");
+			await s.forge.archive(ada, tInc, { discardUnsaved: true });
+		} finally {
+			errLog.mockRestore();
+		}
+	});
+
+	it("enforces DB lease expiry even with no takeover, prevents stale teardownCompute from deleting a replaced handle, and ties destroying intent to exact instanceId so a new workspace with the same tag cannot be deleted", async () => {
+		const errLog = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			// D1. DB lease time expiry with NO takeover by any other worker: renewLease returns false, fenced throws LeaseLostError, and worker aborts before destroySafe!
+			const { threadId: tExp } = await s.forge.start(ada, startReq(`lease-expiry-no-takeover-${++n}`, { harness: "claude-code" }));
+			const wExpSetup = s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) } });
+			await wExpSetup.step(tExp);
+			const hExp = await s.checkout(tExp);
+			await s.commit(tExp, "exp.ts", "export const exp = 1;\n");
+
+			const holder = "holder-exp-check";
+			const epoch = (await s.store.acquireLease(tExp, holder, 60_000))!;
+			expect(epoch).toBeGreaterThan(0);
+			// Expire lease in DB time WITHOUT any second worker taking over (lease_holder and lease_epoch remain unchanged!).
+			await s.pool.query("update pim_forge.forge_threads set lease_expires_at = now() - interval '2 seconds' where thread_id = $1", [tExp]);
+			expect(await s.store.renewLease(tExp, holder, epoch, 60_000)).toBe(false);
+			await expect(s.store.fenced(tExp, epoch, async () => "should-fail", holder)).rejects.toBeInstanceOf(LeaseLostError);
+			await s.store.releaseLease(tExp, holder, epoch);
+
+			// Worker whose lease expires in DB time (no takeover!) during final inspection MUST abort cleanly and NEVER call destroySafe!
+			await autosaveWorkspace({ db: s.db, compute: s.sandboxes, objects: s.objects, repoDir: "." }, (await s.store.get(tExp))!);
+			let expiredMidReap = false;
+			let destroySafeCalledExp = false;
+			let expInspectCount = 0;
+			const expiryCompute = Object.assign(Object.create(s.sandboxes), {
+				exec: async (handle: any, cmd: readonly string[], opts?: any) => {
+					const res = await s.sandboxes.exec(handle, cmd, opts);
+					if (cmd[0] === "git" && cmd.includes("--is-inside-work-tree")) {
+						expInspectCount++;
+						if (expInspectCount === 2 && !expiredMidReap) {
+							expiredMidReap = true;
+							// Expire the lease in DB time with NO takeover.
+							await s.pool.query("update pim_forge.forge_threads set lease_expires_at = now() - interval '2 seconds' where thread_id = $1", [tExp]);
+						}
+					}
+					return res;
+				},
+				destroySafe: async (handle: any, q: any) => {
+					destroySafeCalledExp = true;
+					return s.sandboxes.destroySafe(handle, q);
+				},
+			});
+			const wExp = s.worker({ compute: expiryCompute });
+			s.advance(121_000);
+			expect(await wExp.reap()).not.toContain(tExp);
+			expect(expiredMidReap).toBe(true);
+			expect(destroySafeCalledExp).toBe(false);
+			expect((await s.store.get(tExp))!.workspaceRef).toEqual(hExp);
+			expect(existsSync(join(s.sandboxes.workdir(hExp), "exp.ts"))).toBe(true);
+
+			// D2. Stale teardownCompute whose workspace is already torn down/cleared before Phase 4 sees canDestroy === false and NEVER calls destroySafe on stale handle!
+			const { threadId: tStale } = await s.forge.start(ada, startReq(`stale-teardown-${++n}`, { harness: "claude-code" }));
+			const wStaleSetup = s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) } });
+			await wStaleSetup.step(tStale);
+			const hStale = await s.checkout(tStale);
+			await s.commit(tStale, "stale.ts", "export const s = 1;\n");
+			await autosaveWorkspace({ db: s.db, compute: s.sandboxes, objects: s.objects, repoDir: "." }, (await s.store.get(tStale))!);
+			let clearedBeforePhase4 = false;
+			let destroyCalledStale = false;
+			let staleInspects = 0;
+			const staleTeardownCompute = Object.assign(Object.create(s.sandboxes), {
+				exec: async (handle: any, cmd: readonly string[], opts?: any) => {
+					const res = await s.sandboxes.exec(handle, cmd, opts);
+					if (cmd[0] === "git" && cmd.includes("--is-inside-work-tree")) {
+						staleInspects++;
+						if (staleInspects === 2 && !clearedBeforePhase4) {
+							clearedBeforePhase4 = true;
+							// Simulate workspace already torn down concurrently before Phase 4 commit.
+							await s.pool.query("update pim_forge.forge_threads set compute_torn_down_at = now() where thread_id = $1", [tStale]);
+						}
+					}
+					return res;
+				},
+				destroySafe: async (handle: any, q: any) => {
+					destroyCalledStale = true;
+					return s.sandboxes.destroySafe(handle, q);
+				},
+			});
+			await s.forgeWith({ compute: staleTeardownCompute }).teardownCompute(ada, tStale);
+			expect(clearedBeforePhase4).toBe(true);
+			expect(destroyCalledStale).toBe(false);
+			expect(existsSync(join(s.sandboxes.workdir(hStale), "stale.ts"))).toBe(true);
+
+			// D3. Same-tag new workspace protection: immutable destroy_intent carries exact provider instanceId; stale destroySafe can NEVER delete a newly created workspace with the exact same tag, and old worker cannot finalize a newer generation!
+			const { threadId: tSameTag } = await s.forge.start(ada, startReq(`same-tag-new-${++n}`, { harness: "claude-code" }));
+			const wSame = s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) } });
+			await wSame.step(tSameTag);
+			const hOld = (await s.store.get(tSameTag))!.workspaceRef;
+			const qOld = await s.sandboxes.quiesce(hOld);
+			expect(qOld.instanceId).toBeTruthy();
+			// Destroy old workspace instance and immediately create a brand-new workspace with the EXACT SAME tag (`tSameTag`) holding new user work!
+			await s.sandboxes.destroySafe(hOld, qOld);
+			const hNew = await s.sandboxes.create(hOld.tag, {});
+			writeFileSync(join(s.sandboxes.workdir(hNew), "brand-new-gen.ts"), "export const freshGen = true;\n");
+			// Stale destroySafe using the old quiesce handle (old token + old instanceId) MUST be rejected with session_instance_mismatch and leave brand-new-gen.ts intact!
+			await expect(s.sandboxes.destroySafe(hOld, qOld)).rejects.toMatchObject({ name: "WorkspaceBusyError", code: "session_instance_mismatch" });
+			expect(readFileSync(join(s.sandboxes.workdir(hNew), "brand-new-gen.ts"), "utf8")).toBe("export const freshGen = true;\n");
+			await s.sandboxes.destroy(hNew);
 		} finally {
 			errLog.mockRestore();
 		}

@@ -261,4 +261,87 @@ describe('sessions', () => {
 			plain.close()
 		}
 	})
+
+	test('quiesce refuses active execs and background OS processes, freezes non-token writers, and safe delete enforces matching token and instanceId', async () => {
+		const created = await create('quiesce-test')
+		await put('quiesce-test', 'keep.txt', 'v1')
+
+		// 1. Active foreground exec blocks quiesce with 409 session_busy.
+		const fg = api('/sessions/quiesce-test/exec', {
+			method: 'POST',
+			body: JSON.stringify({ cmd: ['sh', '-c', 'echo ready > fg.flag; sleep 0.5'], timeoutMs: 5000 }),
+		})
+		assert.ok(await until(async () => (await get('quiesce-test', 'fg.flag')).status === 200))
+		const busyFg = await api('/sessions/quiesce-test/quiesce', { method: 'POST' })
+		assert.equal(busyFg.status, 409)
+		assert.equal((await busyFg.json()).error, 'session_busy')
+		await (await fg).text()
+
+		// 2. Daemonized background process outliving its parent exec blocks quiesce via /proc scan on Linux.
+		if (process.platform === 'linux') {
+			const spawnBg = await api('/sessions/quiesce-test/exec', {
+				method: 'POST',
+				body: JSON.stringify({
+					cmd: [
+						'node',
+						'-e',
+						'const c = require("node:child_process").spawn("sh", ["-c", "echo $$ > bg.pid; sleep 0.6; echo bg > bg.txt"], { detached: true, stdio: "ignore" }); c.unref();',
+					],
+					timeoutMs: 5000,
+				}),
+			})
+			assert.equal(spawnBg.status, 200)
+			await spawnBg.text()
+			assert.ok(await until(async () => (await get('quiesce-test', 'bg.pid')).status === 200, 2000))
+			const bgPid = Number((await (await get('quiesce-test', 'bg.pid')).text()).trim())
+			assert.ok(alive(bgPid), 'detached background process must be alive after parent exec exited')
+			const busyBg = await api('/sessions/quiesce-test/quiesce', { method: 'POST' })
+			assert.equal(busyBg.status, 409)
+			assert.equal((await busyBg.json()).error, 'session_busy')
+			assert.ok(await until(async () => (await get('quiesce-test', 'bg.txt')).status === 200 && !alive(bgPid), 3000))
+		}
+
+		// 3. Quiesce on idle session freezes non-token writes/execs while allowing matching x-pim-quiesce-token.
+		const qRes = await api('/sessions/quiesce-test/quiesce', { method: 'POST' })
+		assert.equal(qRes.status, 200)
+		const q = await qRes.json()
+		assert.ok(q.token)
+		assert.equal(q.instanceId, created.instanceId)
+
+		const blockedWrite = await put('quiesce-test', 'late.txt', 'nope')
+		assert.equal(blockedWrite.status, 409)
+		assert.equal((await blockedWrite.json()).error, 'session_frozen')
+
+		const blockedExec = await api('/sessions/quiesce-test/exec', {
+			method: 'POST',
+			body: JSON.stringify({ cmd: ['echo', 'nope'], timeoutMs: 5000 }),
+		})
+		assert.equal(blockedExec.status, 409)
+		assert.equal((await blockedExec.json()).error, 'session_frozen')
+
+		const allowedExec = await api('/sessions/quiesce-test/exec', {
+			method: 'POST',
+			headers: { 'x-pim-quiesce-token': q.token },
+			body: JSON.stringify({ cmd: ['echo', 'ok'], timeoutMs: 5000 }),
+		})
+		assert.equal(allowedExec.status, 200)
+		await allowedExec.text()
+
+		// 4. Safe delete refuses wrong/missing token, succeeds with matching token+instanceId, and stale instanceId can never delete a recreated session with the same id.
+		const wrongDel = await api('/sessions/quiesce-test?safe=1&quiesceToken=wrong', { method: 'DELETE' })
+		assert.equal(wrongDel.status, 409)
+		assert.equal((await wrongDel.json()).error, 'session_not_frozen')
+
+		const okDel = await api(`/sessions/quiesce-test?safe=1&quiesceToken=${encodeURIComponent(q.token)}&instanceId=${encodeURIComponent(q.instanceId)}`, { method: 'DELETE' })
+		assert.equal(okDel.status, 200)
+
+		const recreated = await create('quiesce-test')
+		assert.notEqual(recreated.instanceId, q.instanceId)
+		await put('quiesce-test', 'new-gen.txt', 'keep')
+		const staleDel = await api(`/sessions/quiesce-test?safe=1&quiesceToken=${encodeURIComponent(q.token)}&instanceId=${encodeURIComponent(q.instanceId)}`, { method: 'DELETE' })
+		assert.equal(staleDel.status, 409)
+		assert.equal((await staleDel.json()).error, 'session_instance_mismatch')
+		assert.equal(await (await get('quiesce-test', 'new-gen.txt')).text(), 'keep')
+		await api('/sessions/quiesce-test', { method: 'DELETE' })
+	})
 })

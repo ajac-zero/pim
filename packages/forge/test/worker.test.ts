@@ -211,7 +211,17 @@ describe("sandbox harness turns", () => {
 		const port = new ScriptedPort([{ outcome: "completed", text: "done" }]);
 		const real = s.sandboxes;
 		let refuse = true;
-		const flaky: ComputeProvider = { id: "local", find: (tag) => real.find(tag), exec: (h, c, o) => real.exec(h, c, o), create: (tag, spec) => real.create(tag, spec), destroy: async (h) => (refuse ? Promise.reject(new Error("PIM_OPENSHELL_CA is not set")) : real.destroy(h)) };
+		const flaky: ComputeProvider = {
+			id: "local",
+			find: (tag) => real.find(tag),
+			exec: (h, c, o) => real.exec(h, c, o),
+			workspace: (h, o) => real.workspace(h, o),
+			create: (tag, spec) => real.create(tag, spec),
+			quiesce: (h) => real.quiesce(h),
+			unfreeze: (h, q) => real.unfreeze(h, q),
+			destroySafe: async (h, q) => (refuse ? Promise.reject(new Error("PIM_OPENSHELL_CA is not set")) : real.destroySafe(h, q)),
+			destroy: async (h) => (refuse ? Promise.reject(new Error("PIM_OPENSHELL_CA is not set")) : real.destroy(h)),
+		};
 		const w = s.worker({ turns: { codex: port }, compute: flaky });
 		const { threadId } = await s.forge.start(ada, startReq("leak-1", { harness: "codex" }));
 		await w.step(threadId);
@@ -237,7 +247,17 @@ describe("sandbox harness turns", () => {
 		const cap = { ownerId: "cap", role: "member" as const };
 		const real = s.sandboxes;
 		const specs: { wallClockMin?: number | null }[] = [];
-		const spy: ComputeProvider = { id: "local", find: (tag) => real.find(tag), exec: (h, c, o) => real.exec(h, c, o), destroy: (h) => real.destroy(h), create: (tag, spec) => (specs.push(spec), real.create(tag, spec)) };
+		const spy: ComputeProvider = {
+			id: "local",
+			find: (tag) => real.find(tag),
+			exec: (h, c, o) => real.exec(h, c, o),
+			workspace: (h, o) => real.workspace(h, o),
+			quiesce: (h) => real.quiesce(h),
+			unfreeze: (h, q) => real.unfreeze(h, q),
+			destroySafe: (h, q) => real.destroySafe(h, q),
+			destroy: (h) => real.destroy(h),
+			create: (tag, spec) => (specs.push(spec), real.create(tag, spec)),
+		};
 		const w = s.worker({ turns: { codex: new ScriptedPort([{ outcome: "completed", text: "done" }]) }, compute: spy });
 		const { threadId } = await s.forge.start(cap, startReq("cap-1", { harness: "codex" }));
 		await w.step(threadId);

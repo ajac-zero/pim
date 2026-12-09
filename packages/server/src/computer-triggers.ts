@@ -14,7 +14,7 @@ import { evaluate } from "@pim/triggers/condition";
 import { type FiringEvidence, firingText } from "@pim/triggers/firing-text";
 import type { JsonValue } from "@pim/triggers/validate";
 import type { Principal } from "@pim/contracts/identity";
-import { BadRequestError, NotFoundError } from "@pim/app/errors";
+import { BadRequestError, ConflictError, NotFoundError } from "@pim/app/errors";
 import { CapabilityUnavailableError } from "@pim/contracts/authz";
 import { newId } from "@pim/app/ids";
 
@@ -223,7 +223,33 @@ class Link {
 }
 
 /**
- * Lets one trigger use the person's computer, for exactly the source it has now: the grant keeps the digest of that source's configuration, so any change of what
+ * Resolves which active Outpost receives a computer trigger grant. When `target` (computerId or outpost name) is given,
+ * resolves strictly to that Outpost. When omitted, resolves the sole active Outpost or single deterministic default
+ * (`is_legacy_default = true` or `machine IS NOT NULL`) and refuses ambiguous multi-Outpost spaces with 409 `ambiguous_outpost`.
+ */
+export async function resolveTriggerComputer(app: App, ownerId: string, target = ""): Promise<{ id: string; name: string }> {
+	return app.db.owner(ownerId, async (tx) => {
+		const wanted = target.trim();
+		const rows = (
+			await tx.query("SELECT id, name, is_legacy_default, machine FROM pim_app.computers WHERE revoked_at IS NULL ORDER BY id")
+		).rows as { id: string; name: string; is_legacy_default: boolean; machine: string | null }[];
+		if (wanted) {
+			const byId = rows.find((r) => r.id === wanted);
+			const match = byId ?? rows.find((r) => r.name.toLowerCase() === wanted.toLowerCase());
+			if (!match) throw new CapabilityUnavailableError("computer", `outpost "${wanted}" is not paired`);
+			return { id: match.id, name: match.name };
+		}
+		if (rows.length === 0) throw new CapabilityUnavailableError("computer", "that computer is not paired");
+		if (rows.length === 1) return { id: rows[0]!.id, name: rows[0]!.name };
+		const defaults = rows.filter((r) => (r.is_legacy_default && r.machine === null) || r.machine !== null);
+		if (defaults.length === 1) return { id: defaults[0]!.id, name: defaults[0]!.name };
+		const names = rows.map((r) => r.name).join(", ");
+		throw new ConflictError(`Multiple outposts are paired (${names}); specify computerId or outpost when granting a computer trigger.`, "ambiguous_outpost");
+	});
+}
+
+/**
+ * Lets one trigger use an Outpost, for exactly the source it has now: the grant keeps the digest of that source's configuration, so any change of what
  * runs or how often needs a grant again. It is the person's own act (`trigger:computer`); an agent can't make it. A `file` source can be granted, but nothing on a
  * computer observes files yet, so it is never sent to one.
  */
@@ -234,14 +260,12 @@ export async function grantComputerTrigger(app: App, p: Principal, triggerId: st
 
 /** Records the grant a person's own act gave: their request through the API, or their approval of an agent's `trigger_computer_grant`. */
 export async function recordComputerGrant(app: App, ownerId: string, triggerId: string, grantedBy: string, computerId = ""): Promise<void> {
+	const computer = await resolveTriggerComputer(app, ownerId, computerId);
 	await app.db.owner(ownerId, async (tx) => {
 		const r = (await tx.query("SELECT spec FROM pim_app.triggers WHERE id = $1 AND lifecycle <> 'deleted'", [triggerId])).rows[0];
 		if (!r) throw new NotFoundError("No such trigger");
 		const source = (r.spec as TriggerSpec).source;
 		if (!runsOnComputer(source)) throw new BadRequestError("Only a trigger that runs on a computer needs a grant");
-		// A person has one computer, so the grant needs no id for it.
-		const computer = (await tx.query("SELECT id FROM pim_app.computers WHERE revoked_at IS NULL AND ($1 = '' OR id = $1) ORDER BY id LIMIT 1", [computerId])).rows[0];
-		if (!computer) throw new CapabilityUnavailableError("computer", "that computer is not paired");
 		await tx.query("INSERT INTO pim_app.trigger_computer_grants (owner_id, trigger_id, computer_id, granted_by, config_hash, grant_ref) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (owner_id, trigger_id, computer_id) DO UPDATE SET revoked_at = NULL, granted_at = now(), granted_by = $4, config_hash = $5, grant_ref = $6", [ownerId, triggerId, computer.id, grantedBy, sourceConfigHash(source), newId("tgr")]);
 	});
 }

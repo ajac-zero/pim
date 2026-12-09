@@ -625,3 +625,185 @@ describe("PimOS hooks over the computer's connection", () => {
 		expect(c.frames.find((f) => f.type === "pimos_reply")).toMatchObject({ id: "h1", ok: false, error: { status: 501 } });
 	});
 });
+
+describe("multi-device Outpost safety, uniqueness, and legacy compatibility", () => {
+	const connectToken = async (ownerId: string, token: string, computerId: string) => {
+		const c = new FakeComputer(token, 2);
+		await c.connect();
+		await until(async () => {
+			try {
+				return (await app.relay.acquire(ownerId, "status", { computerId })).info !== null;
+			} catch {
+				return false;
+			}
+		});
+		return c;
+	};
+
+	it("enforces transaction-safe active Outpost name uniqueness under concurrent pair and rename", async () => {
+		const u = await mk("rl-unique");
+		const results = await Promise.allSettled([
+			app.relay.pairOutpost(u.principal, "Studio", 2),
+			app.relay.pairOutpost(u.principal, "  studio  ", 2),
+		]);
+		const ok = results.filter((r): r is PromiseFulfilledResult<{ computerId: string; name: string; token: string }> => r.status === "fulfilled");
+		const err = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+		expect(ok).toHaveLength(1);
+		expect(err).toHaveLength(1);
+		expect(err[0]!.reason).toMatchObject({ status: 409 });
+		// Only one active computer consumer exists; the failed attempt's consumer was revoked cleanly.
+		const activeConsumers = await app.db.owner(u.account.ownerId, async (tx) => (await tx.query("SELECT id FROM pim_app.token_consumers WHERE kind = 'computer' AND revoked_at IS NULL")).rowCount);
+		expect(activeConsumers).toBe(1);
+
+		const second = await app.relay.pairOutpost(u.principal, "Laptop", 2);
+		const third = await app.relay.pairOutpost(u.principal, "Workstation", 2);
+		const renames = await Promise.allSettled([
+			app.relay.renameOutpost(u.principal, second.computerId, "SharedName"),
+			app.relay.renameOutpost(u.principal, third.computerId, " sharedname "),
+		]);
+		expect(renames.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+		expect(renames.filter((r) => r.status === "rejected")).toHaveLength(1);
+		expect((renames.find((r) => r.status === "rejected") as PromiseRejectedResult).reason).toMatchObject({ status: 409 });
+	});
+
+	it("preserves additional Outposts across legacy pair/unpair and refuses ambiguous untargeted unpair/acquire", async () => {
+		const u = await mk("rl-legacy-safe");
+		const alpha = await app.relay.pairOutpost(u.principal, "Alpha", 2);
+		const beta = await app.relay.pairOutpost(u.principal, "Beta", 2);
+		const cAlpha = await connectToken(u.account.ownerId, alpha.token, alpha.computerId);
+		const cBeta = await connectToken(u.account.ownerId, beta.token, beta.computerId);
+		cAlpha.handlers.set("shell", () => ({ stdout: "from-alpha", code: 0 }));
+		cBeta.handlers.set("shell", () => ({ stdout: "from-beta", code: 0 }));
+		try {
+			// With two Outposts and no legacy default, untargeted acquire and legacy unpair refuse with 409 instead of picking or revoking arbitrarily.
+			await expect(app.relay.acquire(u.account.ownerId, "shell")).rejects.toMatchObject({ status: 409, code: "ambiguous_outpost" });
+			expect(await app.relay.status(u.principal)).toMatchObject({ state: "none", computer: null, ambiguous: true });
+			await expect(app.relay.unpair(u.principal)).rejects.toMatchObject({ status: 409, code: "ambiguous_outpost" });
+			expect(cAlpha.closed).toBeNull();
+			expect(cBeta.closed).toBeNull();
+
+			// Legacy pair creates a deterministic legacy default without revoking Alpha or Beta.
+			const legacy1 = await app.relay.pair(u.principal, "Legacy Default", 2);
+			const cLegacy1 = await connectToken(u.account.ownerId, legacy1.token, legacy1.computerId);
+			cLegacy1.handlers.set("shell", () => ({ stdout: "from-legacy1", code: 0 }));
+			expect(cAlpha.closed).toBeNull();
+			expect(cBeta.closed).toBeNull();
+			expect((await app.relay.listOutposts(u.principal)).map((o) => o.name).sort()).toEqual(["Alpha", "Beta", "Legacy Default"]);
+
+			// Untargeted acquire deterministically picks Legacy Default (never Alpha/Beta), and fails offline if Legacy Default drops rather than switching.
+			expect(await (await app.relay.acquire(u.account.ownerId, "shell")).call("shell", {})).toEqual({ stdout: "from-legacy1", code: 0 });
+			cLegacy1.ws.close();
+			await until(() => cLegacy1.closed !== null);
+			await expect(app.relay.acquire(u.account.ownerId, "shell")).rejects.toMatchObject({ name: "CapabilityUnavailableError" });
+			expect(await (await app.relay.acquireTarget(u.principal, { computerId: alpha.computerId }, "shell")).call("shell", {})).toEqual({ stdout: "from-alpha", code: 0 });
+			expect(await (await app.relay.acquireTarget(u.principal, { computerId: beta.computerId }, "shell")).call("shell", {})).toEqual({ stdout: "from-beta", code: 0 });
+
+			// Name collision on legacy pair rolls back cleanly without revoking Legacy Default, Alpha, or Beta.
+			await expect(app.relay.pair(u.principal, "Alpha", 2)).rejects.toMatchObject({ status: 409 });
+			expect((await app.relay.listOutposts(u.principal)).map((o) => o.id).sort()).toEqual([alpha.computerId, beta.computerId, legacy1.computerId].sort());
+
+			// Re-pairing legacy replaces ONLY Legacy Default; Alpha and Beta remain active and connected.
+			const legacy2 = await app.relay.pair(u.principal, "Legacy Default 2", 2);
+			const cLegacy2 = await connectToken(u.account.ownerId, legacy2.token, legacy2.computerId);
+			expect(cAlpha.closed).toBeNull();
+			expect(cBeta.closed).toBeNull();
+			expect((await app.relay.listOutposts(u.principal)).map((o) => o.name).sort()).toEqual(["Alpha", "Beta", "Legacy Default 2"]);
+
+			// Legacy unpair revokes ONLY Legacy Default 2; Alpha and Beta remain active and connected.
+			await app.relay.unpair(u.principal);
+			await until(() => cLegacy2.closed !== null);
+			expect(cAlpha.closed).toBeNull();
+			expect(cBeta.closed).toBeNull();
+			expect((await app.relay.listOutposts(u.principal)).map((o) => o.name).sort()).toEqual(["Alpha", "Beta"]);
+			expect(await (await app.relay.acquireTarget(u.principal, { computerId: alpha.computerId }, "shell")).call("shell", {})).toEqual({ stdout: "from-alpha", code: 0 });
+			expect(await (await app.relay.acquireTarget(u.principal, { computerId: beta.computerId }, "shell")).call("shell", {})).toEqual({ stdout: "from-beta", code: 0 });
+		} finally {
+			cAlpha.ws.terminate();
+			cBeta.ws.terminate();
+		}
+	});
+
+	it("pins a hosted backend app to its deployed Outpost and never silently switches to another online Outpost", async () => {
+		const u = await mk("rl-backend-pin");
+		const alpha = await app.relay.pairOutpost(u.principal, "Alpha", 2);
+		const beta = await app.relay.pairOutpost(u.principal, "Beta", 2);
+		const cAlpha = await connectToken(u.account.ownerId, alpha.token, alpha.computerId);
+		const cBeta = await connectToken(u.account.ownerId, beta.token, beta.computerId);
+		cAlpha.handlers.set("app_http", () => ({ status: 200, headers: {}, body: Buffer.from("served-by-alpha").toString("base64") }));
+		cBeta.handlers.set("app_http", () => ({ status: 200, headers: {}, body: Buffer.from("served-by-beta").toString("base64") }));
+		try {
+			const ref = await app.apps.create(u.principal, backend());
+			await app.apps.backendRan(u.principal, ref.id, 1, "owner", alpha.computerId);
+			const { path } = await app.apps.openHosted(u.principal, ref.id);
+			const first = await call("127.0.0.1", path);
+			expect(first.status).toBe(200);
+			expect(first.body).toBe("served-by-alpha");
+
+			// When Alpha drops while Beta stays online, hosted traffic fails offline (501) and NEVER silently switches to Beta.
+			cAlpha.ws.close();
+			await until(() => cAlpha.closed !== null);
+			const offline = await call("127.0.0.1", path);
+			expect(offline.status).toBe(501);
+			expect(cBeta.calls.filter((c) => c.op === "app_http")).toHaveLength(0);
+		} finally {
+			cAlpha.ws.terminate();
+			cBeta.ws.terminate();
+		}
+	});
+
+	it("serializes concurrent legacy pair() calls (empty and existing default) with one final default and zero orphan consumers", async () => {
+		const u = await mk("rl-concurrent-legacy");
+		const alpha = await app.relay.pairOutpost(u.principal, "Alpha", 2);
+		const beta = await app.relay.pairOutpost(u.principal, "Beta", 2);
+		const cAlpha = await connectToken(u.account.ownerId, alpha.token, alpha.computerId);
+		const cBeta = await connectToken(u.account.ownerId, beta.token, beta.computerId);
+		const activeState = async () =>
+			app.db.owner(u.account.ownerId, async (tx) => {
+				const computers = (await tx.query("SELECT id, name, consumer_id, is_legacy_default FROM pim_app.computers WHERE revoked_at IS NULL ORDER BY id")).rows as {
+					id: string;
+					name: string;
+					consumer_id: string;
+					is_legacy_default: boolean;
+				}[];
+				const consumers = (await tx.query("SELECT id FROM pim_app.token_consumers WHERE kind = 'computer' AND revoked_at IS NULL ORDER BY id")).rows as { id: string }[];
+				return { computers, consumers };
+			});
+		try {
+			// Case 1: no existing legacy default — two concurrent legacy pair() calls with distinct names serialize cleanly.
+			const firstPair = await Promise.all([
+				app.relay.pair(u.principal, "Legacy-A", 2),
+				app.relay.pair(u.principal, "Legacy-B", 2),
+			]);
+			const afterFirst = await activeState();
+			const legacyAfterFirst = afterFirst.computers.filter((c) => c.is_legacy_default);
+			expect(legacyAfterFirst).toHaveLength(1);
+			expect(["Legacy-A", "Legacy-B"]).toContain(legacyAfterFirst[0]!.name);
+			expect(afterFirst.computers.filter((c) => !c.is_legacy_default).map((c) => c.name).sort()).toEqual(["Alpha", "Beta"]);
+			expect(afterFirst.consumers.map((c) => c.id).sort()).toEqual(afterFirst.computers.map((c) => c.consumer_id).sort());
+			expect(cAlpha.closed).toBeNull();
+			expect(cBeta.closed).toBeNull();
+
+			// Connect the winning first default so we also verify disconnect on concurrent replacement.
+			const winner1 = firstPair.find((p) => p.computerId === legacyAfterFirst[0]!.id)!;
+			const cLegacy1 = await connectToken(u.account.ownerId, winner1.token, winner1.computerId);
+
+			// Case 2: existing legacy default — two more concurrent legacy pair() calls replace the old default cleanly with zero orphan consumers.
+			await Promise.all([
+				app.relay.pair(u.principal, "Legacy-C", 2),
+				app.relay.pair(u.principal, "Legacy-D", 2),
+			]);
+			await until(() => cLegacy1.closed !== null);
+			const afterSecond = await activeState();
+			const legacyAfterSecond = afterSecond.computers.filter((c) => c.is_legacy_default);
+			expect(legacyAfterSecond).toHaveLength(1);
+			expect(["Legacy-C", "Legacy-D"]).toContain(legacyAfterSecond[0]!.name);
+			expect(afterSecond.computers.filter((c) => !c.is_legacy_default).map((c) => c.name).sort()).toEqual(["Alpha", "Beta"]);
+			expect(afterSecond.consumers.map((c) => c.id).sort()).toEqual(afterSecond.computers.map((c) => c.consumer_id).sort());
+			expect(cAlpha.closed).toBeNull();
+			expect(cBeta.closed).toBeNull();
+		} finally {
+			cAlpha.ws.terminate();
+			cBeta.ws.terminate();
+		}
+	});
+});

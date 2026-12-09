@@ -22,14 +22,15 @@ export type OwnTool = {
 };
 
 export const OWN_TOOLS: readonly OwnTool[] = [
-	{ tool: "shell", action: "computer:shell", default: "on", description: "Run a command on your computer" },
-	{ tool: "file_delete", action: "computer:file_delete", default: "on", description: "Delete a file or folder on your computer" },
-	{ tool: "desktop_act", action: "computer:desktop", default: "on", description: "Act in the apps on your computer's desktop: open, click, type, press keys, scroll" },
-	{ tool: "browser_click", action: "computer:browser_submit", default: "on", description: "Click a button that sends a form in the agent's browser window" },
-	{ tool: "browser_type", action: "computer:browser_submit", default: "on", description: "Press Enter in a field that sends a form in the agent's browser window" },
-	{ tool: "browser_upload", action: "computer:browser_submit", default: "on", description: "Upload your files to a page in the agent's browser window" },
+	{ tool: "outpost_shell", action: "computer:shell", default: "on", description: "Run a command on a paired Outpost" },
+	{ tool: "outpost_file_delete", action: "computer:file_delete", default: "on", description: "Delete a file or folder on a paired Outpost" },
+	{ tool: "file_delete", action: "computer:file_delete", default: "on", description: "Delete a file or folder in Pim files" },
+	{ tool: "outpost_desktop_act", action: "computer:desktop", default: "on", description: "Act in the apps on a paired Outpost's desktop: open, click, type, press keys, scroll" },
+	{ tool: "outpost_browser_click", action: "computer:browser_submit", default: "on", description: "Click a button that sends a form in an Outpost's browser window" },
+	{ tool: "outpost_browser_type", action: "computer:browser_submit", default: "on", description: "Press Enter in a field that sends a form in an Outpost's browser window" },
+	{ tool: "outpost_browser_upload", action: "computer:browser_submit", default: "on", description: "Upload files to a page in an Outpost's browser window" },
 	{ tool: "http_request", action: "http:request", default: "on", description: "Send an HTTP request that may change something, such as calling an API or a webhook" },
-	{ tool: "app_deploy", action: "app:deploy", default: "ask", description: "Run an app's backend on your computer" },
+	{ tool: "outpost_app_deploy", action: "app:deploy", default: "ask", description: "Run an app's backend on a paired Outpost" },
 	{ tool: "share_memory_scope", action: "memory:share", default: "ask", description: "Let another agent read one of your named memory scopes" },
 	{ tool: "manage_connectors", action: "connector:manage", default: "ask", explicit: true, description: "Change which connectors an agent works with" },
 	{ tool: "add_custom_connector", action: "connector:add", default: "ask", explicit: true, description: "Add a connector for everyone on this Pim" },
@@ -38,10 +39,33 @@ export const OWN_TOOLS: readonly OwnTool[] = [
 	...["stats", "logs", "restart", "deploy", "update", "rollback", "exec"].map((op): OwnTool => ({ tool: `hostops_${op}`, action: `hostops_${op}`, default: "ask", explicit: true, description: `Ask the host machine for its ${op.replace(/_/g, " ")}` })),
 ];
 
+const LEGACY_TOOL_ALIASES: Readonly<Record<string, string>> = {
+	shell: "outpost_shell",
+	desktop_act: "outpost_desktop_act",
+	browser_click: "outpost_browser_click",
+	browser_type: "outpost_browser_type",
+	browser_upload: "outpost_browser_upload",
+	app_deploy: "outpost_app_deploy",
+};
+
+/** Normalizes legacy single-computer tool names to their current Outpost tool names for permission lookups. */
+export function canonicalOwnToolName(tool: string): string {
+	return LEGACY_TOOL_ALIASES[tool] ?? tool;
+}
+
+/** Canonical name plus any legacy aliases stored by earlier releases, for backwards-compatible permission reads. */
+export function ownToolLookupNames(canonical: string): string[] {
+	const aliases = Object.entries(LEGACY_TOOL_ALIASES)
+		.filter(([, target]) => target === canonical)
+		.map(([legacy]) => legacy);
+	return [canonical, ...aliases];
+}
+
 /** The own tool a gated call is for: by its name when the action has several, else the action's one. */
 export function ownToolOf(action: string, tool?: string): OwnTool | undefined {
+	const canonical = tool ? canonicalOwnToolName(tool) : undefined;
 	const of = OWN_TOOLS.filter((t) => t.action === action);
-	return of.find((t) => t.tool === tool) ?? (of.length === 1 || tool === undefined ? of[0] : undefined);
+	return of.find((t) => t.tool === canonical) ?? (of.length === 1 || canonical === undefined ? of[0] : undefined);
 }
 
 const canonical = (value: unknown): string => {

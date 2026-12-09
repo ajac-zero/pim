@@ -37,6 +37,8 @@ function filesOverBoth(computer: Route[], objects: Route[]): Route[] {
 		if (!o) return c;
 		const key = `${c.method} ${c.pattern.source}`;
 		const run: Route["run"] = async (ctx) => {
+			// When `?outpost=<idOrName>` is explicitly specified, stay strictly on that Outpost with zero cloud fallback.
+			if (ctx.url.searchParams.get("outpost")) return c.run(ctx);
 			if (key.startsWith("GET") || key.startsWith("HEAD")) {
 				if (c.pattern.source.includes("content")) return o.run(ctx).catch((error) => (error instanceof NotFoundError ? c.run(ctx).catch((inner) => Promise.reject(none(inner) ? error : inner)) : Promise.reject(error)));
 				const [fromObjects, fromComputer] = [await o.run(ctx), await c.run(ctx).catch((error) => (none(error) ? undefined : Promise.reject(error)))];

@@ -30,7 +30,12 @@ const held = new WeakMap<App, Services>();
 export function hostServices(app: App, env: Readonly<Record<string, string | undefined>> = process.env): Services {
 	let s = held.get(app);
 	if (!s) {
-		s = { host: new ComputerHost(app.db, app.identity, (ownerId) => app.relay.disconnect(ownerId, 4003, "A new computer was set up")), hostops: new HostOps(app.db, { enrollSecret: env.PIM_HOSTOPS_ENROLL_TOKEN || env.PIM_CODING_MANAGER_TOKEN }) };
+		s = {
+			host: new ComputerHost(app.db, app.identity, (ownerId, replacedIds) => {
+				for (const id of replacedIds) app.relay.disconnect(ownerId, 4003, "A new computer was set up", id);
+			}),
+			hostops: new HostOps(app.db, { enrollSecret: env.PIM_HOSTOPS_ENROLL_TOKEN || env.PIM_CODING_MANAGER_TOKEN }),
+		};
 		held.set(app, s);
 	}
 	return s;
@@ -77,7 +82,8 @@ export function hostRoutes(options: { hostSource?: string; env?: Readonly<Record
 	 */
 	const adminComputer = async (ctx: Ctx) => {
 		const p = await admin(ctx);
-		return ctx.app.relay.acquire(p.ownerId, "host_commands");
+		const managedId = await ctx.app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT id FROM pim_app.computers WHERE revoked_at IS NULL AND machine IS NOT NULL LIMIT 1")).rows[0]?.id as string | undefined);
+		return ctx.app.relay.acquire(p.ownerId, "host_commands", managedId ? { computerId: managedId } : undefined);
 	};
 	/** What runs, what the last check found, whether a daemon is there to update the stack, and the newest update (while it runs, and for an hour after). */
 	const releaseOf = async (ctx: Ctx) => {

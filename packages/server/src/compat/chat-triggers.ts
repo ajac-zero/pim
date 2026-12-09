@@ -169,7 +169,9 @@ export function triggerRoutes(): Route[] {
 	return [
 		// The person's consent to run one trigger's source, as it is now, on their computer; the grant is bound to that source's configuration (../computer-triggers.ts).
 		route("POST", "/api/triggers/:id/computer-grant", async ({ app, principal, params, json }) => {
-			await grantComputerTrigger(app, await principal(), params[0]!, String(((await json()) as { computerId?: unknown }).computerId ?? ""));
+			const body = (await json()) as { computerId?: unknown; outpost?: unknown };
+			const target = String(body.computerId ?? body.outpost ?? "");
+			await grantComputerTrigger(app, await principal(), params[0]!, target);
 			return ok({ ok: true });
 		}),
 		route("GET", "/api/triggers", async ({ app, principal, url }) => {

@@ -18,7 +18,7 @@ import { rosterOf } from "./agent-team-tools.ts";
 import { contextOf, instants, load, sourcesOf, viewOf } from "./compat/chat-triggers.ts";
 import { askFirst, recordResult } from "./tool-approval.ts";
 import type { WatchOps } from "./watch-tools.ts";
-import { recordComputerGrant, sourceConfigHash } from "./computer-triggers.ts";
+import { recordComputerGrant, resolveTriggerComputer, sourceConfigHash } from "./computer-triggers.ts";
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
 type Call = { chat: string | null; p: Principal; api: any; agentId: string | null; context: any };
@@ -108,17 +108,18 @@ function every(ms: number): string {
 }
 
 /** What the person reads to decide: what runs, how often, and that it runs as them, with their access. */
-function grantSummary(label: string, source: TriggerSpec["source"]): string {
-	const as = "It runs as your own user on the computer, with everything that user can reach, until you revoke it or the trigger stops.";
+function grantSummary(label: string, source: TriggerSpec["source"], outpostName?: string): string {
+	const where = outpostName ? `on "${outpostName}"` : "on your computer";
+	const as = `It runs as your own user ${where}, with everything that user can reach, until you revoke it or the trigger stops.`;
 	switch (source.kind) {
 		case "poll":
-			return `Let the trigger "${label}" run \`${source.command}\`${source.cwd ? ` in ${source.cwd}` : ""} on your computer ${every(source.intervalMs)}. ${as}`;
+			return `Let the trigger "${label}" run \`${source.command}\`${source.cwd ? ` in ${source.cwd}` : ""} ${where} ${every(source.intervalMs)}. ${as}`;
 		case "stream":
-			return `Let the trigger "${label}" keep \`${source.command}\`${source.cwd ? ` in ${source.cwd}` : ""} running on your computer and read what it prints. ${as}`;
+			return `Let the trigger "${label}" keep \`${source.command}\`${source.cwd ? ` in ${source.cwd}` : ""} running ${where} and read what it prints. ${as}`;
 		case "process":
-			return `Let the trigger "${label}" watch on your computer for the process ${source.handle} to exit, until ${new Date(source.expiresAt).toISOString()}.`;
+			return `Let the trigger "${label}" watch ${where} for the process ${source.handle} to exit, until ${new Date(source.expiresAt).toISOString()}.`;
 		default:
-			return `Let the trigger "${label}" run on your computer.`;
+			return `Let the trigger "${label}" run ${where}.`;
 	}
 }
 
@@ -379,25 +380,37 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 		// Replay-safe: it parks until the person decides and runs again, and recording the grant twice is recording it once.
 		read(
 			"trigger_computer_grant",
-			"Asks the person to let a trigger's source (a poll, a stream or a process watch) run on their computer, exactly as the trigger has it now. It runs as their own user, with that user's access. A changed source needs asking again. Only the person can answer: no standing approval does. Then trigger with action resume enables it.",
-			Type.Object({ triggerId: S({ description: "The trigger's id." }) }),
+			"Asks the person to let a trigger's source (a poll, a stream or a process watch) run on a paired Outpost, exactly as the trigger has it now. It runs as their own user, with that user's access. A changed source needs asking again. Only the person can answer: no standing approval does. Then trigger with action resume enables it.",
+			Type.Object({
+				triggerId: S({ description: "The trigger's id." }),
+				outpost: O(S({ description: "The Outpost name or id when multiple Outposts are paired." })),
+				computerId: O(S({ description: "Alias for outpost: the target Outpost id." })),
+			}),
 			(app, call, a) =>
 				guarded(async () => {
-					const actor = await actorOf(call.chat);
+					await actorOf(call.chat);
 					const { row } = await load(app, call.p, a.triggerId);
 					const spec = row.spec;
 					if (!runsOnComputer(spec.source)) return text(`The trigger "${spec.label}" doesn't run on the computer, so it needs no grant.`, true);
 					if (spec.source.kind === "file") return text("Nothing on the computer watches files yet, so a file source can't be granted.", true);
 					if (row.lifecycle === "ended") return text(`The trigger "${spec.label}" has ended.`, true);
-					if (!(await app.db.owner(call.p.ownerId, async (tx) => (await tx.query("SELECT 1 FROM pim_app.computers WHERE revoked_at IS NULL LIMIT 1")).rowCount))) return text("No computer is paired, so there is nothing to grant this on. The person can pair one in Settings → Computer.", true);
+					const target = await resolveTriggerComputer(app, call.p.ownerId, String(a.computerId ?? a.outpost ?? ""));
 					const hash = sourceConfigHash(spec.source);
-					const refused = await askFirst({ app, runtime, ownerId }, call, { action: "trigger:computer_grant", tool: "trigger_computer_grant", resource: { trigger: row.id, source: hash }, summary: grantSummary(spec.label, spec.source), args: { trigger: row.id, configHash: hash }, explicit: true, denied: "The person did not approve running it on their computer, so nothing was granted." });
+					const refused = await askFirst({ app, runtime, ownerId }, call, {
+						action: "trigger:computer_grant",
+						tool: "trigger_computer_grant",
+						resource: { trigger: row.id, source: hash, outpost: target.id },
+						summary: grantSummary(spec.label, spec.source, target.name),
+						args: { trigger: row.id, configHash: hash, outpost: target.name, outpostId: target.id },
+						explicit: true,
+						denied: "The person did not approve running it on their computer, so nothing was granted.",
+					});
 					if (refused) return refused;
-					// The person approved exactly this source: the grant is that approval, recorded. A source changed since is not what they read.
+					// The person approved exactly this source on this bound Outpost: re-verify the source hash and bind strictly to target.id.
 					const now = (await load(app, call.p, row.id)).row;
 					if (sourceConfigHash(now.spec.source) !== hash) return text("The person approved, but the trigger has changed since, so the grant covers nothing it runs now. Ask again for what it is now.", true);
-					await recordComputerGrant(app, call.p.ownerId, row.id, "approval");
-					const done = `Granted: the trigger "${spec.label}" may run its source on the person's computer${row.lifecycle === "enabled" ? "" : " once it is enabled (trigger action resume)"}. The person can revoke this at any time.`;
+					await recordComputerGrant(app, call.p.ownerId, row.id, "approval", target.id);
+					const done = `Granted: the trigger "${spec.label}" may run its source on "${target.name}"${row.lifecycle === "enabled" ? "" : " once it is enabled (trigger action resume)"}. The person can revoke this at any time.`;
 					await recordResult(app, ownerId, "trigger:computer_grant", String(call.api.taskId), done);
 					return text(done);
 				}),

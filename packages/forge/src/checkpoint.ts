@@ -1,5 +1,5 @@
-// What a thread's checkout holds that nothing else does: its commits, and the work its agent left uncommitted.
-// Checkpoints commit finished work on the thread's branch and keep its diff from the base; durable autosaves capture both commits and any dirty tracked/untracked user source work using binary file transfer and verified object storage so no workspace is ever destroyed without a verified recoverable backup.
+// What a thread's checkout holds that nothing else does: its commits, its staged index, and the work its agent left uncommitted.
+// Checkpoints commit finished work on the thread's branch and keep its diff from the base; durable autosaves capture commits, staged index state, and eligible dirty tracked/untracked source work using binary file transfer, full read-back cryptographic verification, and fail-closed retention of unbacked local files.
 import { createHash, randomBytes } from "node:crypto";
 import { type ComputeHandle, type ComputeProvider } from "./compute";
 import { type Queryable, type Row } from "./db";
@@ -7,6 +7,7 @@ import { type ForgeStore, type ThreadRow } from "./store";
 import { repoDirOf } from "./git-checkout";
 import {
 	AutosaveError,
+	type AutosaveBundleRefs,
 	type AutosaveErrorCode,
 	type AutosaveManifest,
 	type AutosaveRestorePlan,
@@ -18,13 +19,15 @@ import {
 	RestoreError,
 	type RestoreErrorCode,
 	type RestoreForensics,
+	classifyIgnoredPath,
 	classifyUntrackedPath,
 	isGitBundleBytes,
 	normalizeRepoPath,
+	verifyGitBundleBytes,
 } from "./autosave-policy";
 
 export { AutosaveError, RestoreError };
-export type { AutosaveErrorCode, AutosaveManifest, AutosaveRestorePlan, RestoreErrorCode, RestoreForensics };
+export type { AutosaveBundleRefs, AutosaveErrorCode, AutosaveManifest, AutosaveRestorePlan, RestoreErrorCode, RestoreForensics };
 
 /** The most of a diff that is kept and shown: 256 KiB, as v1 kept. */
 export const MAX_DIFF_CHARS = 256 * 1024;
@@ -56,6 +59,8 @@ export type AutosaveDeps = CheckpointDeps & {
 };
 
 export type AutosaveOptions = {
+	/** When true (pre-destroy gates such as reap/archive/teardown), fails closed if any non-regenerable local file is excluded/ignored and not durably covered. */
+	forDestroy?: boolean;
 	/** Run the final DB metadata upsert inside the caller's fenced transaction (so a worker that lost its lease cannot persist stale metadata). */
 	persist?: (write: (q: Queryable) => Promise<void>) => Promise<void>;
 	/** Optional hook invoked after staging/uploading and before the final fingerprint check (used in tests to inject concurrent mutation races). */
@@ -63,7 +68,7 @@ export type AutosaveOptions = {
 };
 
 export type AutosaveOutcome =
-	| { status: "empty" | "clean_at_base"; fingerprint: string }
+	| { status: "empty" | "clean_at_base"; fingerprint: string; retainedLocalPaths: string[] }
 	| {
 			status: "saved" | "already_saved";
 			objectKey: string;
@@ -71,19 +76,17 @@ export type AutosaveOutcome =
 			worktreeSha: string | null;
 			worktreeTree: string | null;
 			indexSha: string | null;
+			indexTree: string | null;
 			bytes: number;
 			sha256: string;
 			fingerprint: string;
 			manifest: AutosaveManifest;
+			retainedLocalPaths: string[];
 	  };
 
 const IDENTITY = ["-c", "user.name=Pim", "-c", "user.email=coding@pim.invalid"];
 const SHA40 = /^[0-9a-f]{40}$/i;
 const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-const REF_HEAD = "refs/pim-autosave/head";
-const REF_WORKTREE = "refs/pim-autosave/worktree";
-const REF_INDEX = "refs/pim-autosave/index";
 
 /** Directory guaranteed to exist inside the workspace even before `repoDir` is created. */
 const parentCwd = (repoDir: string) => (repoDir === "." || !repoDir.includes("/") ? "." : repoDir.slice(0, repoDir.lastIndexOf("/")) || "/");
@@ -132,17 +135,19 @@ type ParsedStatus = {
 	unstagedTrackedPaths: string[];
 	untrackedIncluded: string[];
 	excludedSensitivePaths: string[];
-	excludedDependencyPaths: string[];
+	regenerableCachePaths: string[];
+	retainedIgnoredPaths: string[];
 	unmergedPaths: string[];
 };
 
-/** Parses `git status --porcelain=v1 -z --untracked-files=all` into tracked, staged, untracked, unmerged, and excluded lists. */
+/** Parses `git status --porcelain=v1 -z --untracked-files=all --ignored=matching` into tracked, staged, untracked, ignored, unmerged, and excluded lists. */
 export function parsePorcelainZ(stdout: string): ParsedStatus {
 	const staged = new Set<string>();
 	const unstaged = new Set<string>();
 	const untrackedIncluded: string[] = [];
 	const excludedSensitivePaths: string[] = [];
-	const excludedDependencyPaths: string[] = [];
+	const regenerableCachePaths: string[] = [];
+	const retainedIgnoredPaths: string[] = [];
 	const unmergedPaths: string[] = [];
 	const tokens = stdout.split("\0");
 	for (let i = 0; i < tokens.length; i++) {
@@ -164,10 +169,16 @@ export function parsePorcelainZ(stdout: string): ParsedStatus {
 			const kind = classifyUntrackedPath(path);
 			if (kind === "include") untrackedIncluded.push(path);
 			else if (kind === "exclude_sensitive") excludedSensitivePaths.push(normalizeRepoPath(path));
-			else if (kind === "exclude_dependency") excludedDependencyPaths.push(normalizeRepoPath(path));
+			else if (kind === "exclude_cache") regenerableCachePaths.push(normalizeRepoPath(path));
 			continue;
 		}
-		if (x === "!" && y === "!") continue;
+		if (x === "!" && y === "!") {
+			const norm = normalizeRepoPath(path);
+			if (!norm || norm === ".git" || norm.startsWith(".git/")) continue;
+			if (classifyIgnoredPath(norm) === "regenerable_cache") regenerableCachePaths.push(norm);
+			else retainedIgnoredPaths.push(norm);
+			continue;
+		}
 		if (x !== " ") staged.add(path);
 		if (y !== " ") unstaged.add(path);
 	}
@@ -176,24 +187,27 @@ export function parsePorcelainZ(stdout: string): ParsedStatus {
 		unstagedTrackedPaths: [...unstaged].sort(),
 		untrackedIncluded: untrackedIncluded.sort(),
 		excludedSensitivePaths: [...new Set(excludedSensitivePaths)].sort(),
-		excludedDependencyPaths: [...new Set(excludedDependencyPaths)].sort(),
+		regenerableCachePaths: [...new Set(regenerableCachePaths)].sort(),
+		retainedIgnoredPaths: [...new Set(retainedIgnoredPaths)].sort(),
 		unmergedPaths: [...new Set(unmergedPaths)].sort(),
 	};
 }
 
 /**
- * Node helper run inside the repository to validate dirty and untracked files without dumping file contents over stdout.
- * Reads JSON `{ tracked, untracked, maxFileBytes, maxTotalBytes, tokenPattern }` from stdin and outputs compact JSON metadata and a SHA-256 fingerprint.
+ * Node helper run inside the repository to compute full-content SHA-256 hashes (immune to mtime preservation or stat-cache staleness) and full-file streaming Pim-token scans (no 1 MiB truncation) across tracked, staged, and untracked files.
+ * Reads JSON from stdin and writes compact metadata JSON to stdout.
  */
 const INSPECT_FILES_NODE = `
 const fs = require("node:fs");
 const crypto = require("node:crypto");
+const { execFileSync } = require("node:child_process");
 let raw = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => { raw += c; });
 process.stdin.on("end", () => {
   const input = JSON.parse(raw || "{}");
   const tracked = Array.isArray(input.tracked) ? input.tracked : [];
+  const staged = Array.isArray(input.staged) ? input.staged : [];
   const untracked = Array.isArray(input.untracked) ? input.untracked : [];
   const maxFile = Number(input.maxFileBytes || 20 * 1024 * 1024);
   const maxTotal = Number(input.maxTotalBytes || 40 * 1024 * 1024);
@@ -201,22 +215,34 @@ process.stdin.on("end", () => {
   const h = crypto.createHash("sha256");
   const safeUntracked = [];
   const tokenSensitive = [];
+  const trackedTokenSensitive = [];
   let totalBytes = 0;
   const finish = (problem) => {
-    process.stdout.write(JSON.stringify({ fingerprint: h.digest("hex"), safeUntracked, tokenSensitive, totalBytes, problem: problem || null }));
+    process.stdout.write(JSON.stringify({ fingerprint: h.digest("hex"), safeUntracked, tokenSensitive, trackedTokenSensitive, totalBytes, problem: problem || null }));
     process.exit(0);
   };
-  const scanForToken = (p, size) => {
-    const len = Math.min(size, 1024 * 1024);
-    if (len <= 0) return false;
+  const hashAndScanFile = (p) => {
+    const fh = crypto.createHash("sha256");
     const fd = fs.openSync(p, "r");
+    let hasToken = false;
+    let tail = "";
+    const buf = Buffer.allocUnsafe(256 * 1024);
     try {
-      const buf = Buffer.allocUnsafe(len);
-      const n = fs.readSync(fd, buf, 0, len, 0);
-      return tokenRe.test(buf.subarray(0, n).toString("utf8"));
+      for (;;) {
+        const n = fs.readSync(fd, buf, 0, buf.length, null);
+        if (n <= 0) break;
+        const slice = buf.subarray(0, n);
+        fh.update(slice);
+        if (!hasToken) {
+          const text = tail + slice.toString("latin1");
+          if (tokenRe.test(text)) hasToken = true;
+          else tail = text.length > 256 ? text.slice(-256) : text;
+        }
+      }
     } finally {
       fs.closeSync(fd);
     }
+    return { sha256: fh.digest("hex"), hasToken };
   };
   for (const p of tracked) {
     let st;
@@ -230,9 +256,25 @@ process.stdin.on("end", () => {
     if (st.isSymbolicLink()) {
       h.update("T:" + p + ":link:" + fs.readlinkSync(p) + "\\0");
     } else if (st.isFile()) {
-      h.update("T:" + p + ":file:" + st.size + ":" + (st.mode & 0o7777) + ":" + st.mtimeMs + "\\0");
+      let info;
+      try { info = hashAndScanFile(p); } catch (e) {
+        return finish({ kind: "unreadable", path: p, detail: String(e.message || e) });
+      }
+      if (info.hasToken) trackedTokenSensitive.push(p);
+      h.update("T:" + p + ":file:" + st.size + ":" + (st.mode & 0o7777) + ":" + info.sha256 + "\\0");
     } else if (st.isDirectory()) {
       h.update("T:" + p + ":dir\\0");
+    }
+  }
+  // Also scan staged blobs in the index (catches a live Pim token staged in the index even if edited out of the working tree).
+  for (const p of staged) {
+    try {
+      const blob = execFileSync("git", ["cat-file", "blob", ":" + p], { maxBuffer: 50 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+      const blobHash = crypto.createHash("sha256").update(blob).digest("hex");
+      h.update("S:" + p + ":" + blob.length + ":" + blobHash + "\\0");
+      if (tokenRe.test(blob.toString("latin1"))) trackedTokenSensitive.push(p);
+    } catch {
+      h.update("S:" + p + ":absent\\0");
     }
   }
   for (const p of untracked) {
@@ -258,11 +300,11 @@ process.stdin.on("end", () => {
     if (st.size > maxFile) {
       return finish({ kind: "untracked_too_large", path: p, detail: "untracked file is " + st.size + " bytes (limit " + maxFile + ")" });
     }
-    let hasToken = false;
-    try { hasToken = scanForToken(p, st.size); } catch (e) {
+    let info;
+    try { info = hashAndScanFile(p); } catch (e) {
       return finish({ kind: "unreadable", path: p, detail: String(e.message || e) });
     }
-    if (hasToken) {
+    if (info.hasToken) {
       tokenSensitive.push(p);
       continue;
     }
@@ -270,7 +312,7 @@ process.stdin.on("end", () => {
     if (totalBytes > maxTotal) {
       return finish({ kind: "untracked_too_large", path: p, detail: "total untracked size " + totalBytes + " bytes exceeds limit " + maxTotal });
     }
-    h.update("U:" + p + ":file:" + st.size + ":" + (st.mode & 0o7777) + ":" + st.mtimeMs + "\\0");
+    h.update("U:" + p + ":file:" + st.size + ":" + (st.mode & 0o7777) + ":" + info.sha256 + "\\0");
     safeUntracked.push(p);
   }
   finish(null);
@@ -307,20 +349,26 @@ async function probeRepoDir(d: CheckpointDeps, handle: ComputeHandle, repoDir: s
 	throw new AutosaveError("workspace_unavailable", `Unexpected workspace probe output: ${state.slice(0, 100)}`);
 }
 
-type GitWorkspaceInspection =
-	| { kind: "empty"; fingerprint: string }
+export type GitWorkspaceInspection =
+	| { kind: "empty"; fingerprint: string; retainedLocalPaths: string[] }
 	| {
 			kind: "git";
 			repoDir: string;
 			gitDir: string;
 			headSha: string;
+			headTree: string;
+			realIndexTree: string;
+			worktreeTree: string | null;
 			branch: string | null;
 			baseSha: string | null;
 			stagedPaths: string[];
 			unstagedTrackedPaths: string[];
 			safeUntracked: string[];
 			excludedSensitivePaths: string[];
-			excludedDependencyPaths: string[];
+			regenerableCachePaths: string[];
+			retainedIgnoredPaths: string[];
+			retainedLocalPaths: string[];
+			trackedTokenSensitive: string[];
 			hasDirtyWork: boolean;
 			fingerprint: string;
 	  };
@@ -361,8 +409,34 @@ async function checkGitSafety(d: CheckpointDeps, handle: ComputeHandle, repoDir:
 }
 
 /**
- * Inspects a workspace checkout thoroughly without mutating git history or working tree.
- * Throws `AutosaveError` (fail-closed) for any non-empty non-git workspace, locked index, in-progress merge/rebase, linked worktrees, dirty submodules, oversized untracked files, or unreadable/special files.
+ * Computes the exact working-tree git tree hash using a fresh temporary `GIT_INDEX_FILE` inside `stageDir`.
+ * Because a fresh index has zero stat-cache entries, `git add -u` hashes actual file bytes from disk (catching same-size / preserved-mtime edits that `.git/index` stat caches could hide).
+ */
+async function computeFreshWorktreeTree(
+	d: CheckpointDeps,
+	handle: ComputeHandle,
+	baseTree: string,
+	safeUntracked: readonly string[],
+	tmpIndexPath: string,
+): Promise<string> {
+	const env = { GIT_INDEX_FILE: tmpIndexPath };
+	const readBase = await gitIn(d, handle, ["read-tree", baseTree], 60_000, { env });
+	if (readBase.code !== 0) throw new AutosaveError("git_failed", `Couldn't seed temporary snapshot index: ${(readBase.stderr || readBase.stdout).trim().slice(0, 200)}`);
+	const addTracked = await gitIn(d, handle, ["add", "-u"], 120_000, { env });
+	if (addTracked.code !== 0) throw new AutosaveError("git_failed", `Couldn't stage tracked edits into snapshot index: ${(addTracked.stderr || addTracked.stdout).trim().slice(0, 200)}`);
+	if (safeUntracked.length > 0) {
+		const addUntracked = await gitIn(d, handle, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"], 120_000, { env, stdin: `${safeUntracked.join("\0")}\0` });
+		if (addUntracked.code !== 0) throw new AutosaveError("git_failed", `Couldn't stage untracked files into snapshot index: ${(addUntracked.stderr || addUntracked.stdout).trim().slice(0, 200)}`);
+	}
+	const wt = await gitIn(d, handle, ["write-tree"], 60_000, { env });
+	const tree = wt.code === 0 ? wt.stdout.trim() : "";
+	if (!SHA40.test(tree)) throw new AutosaveError("git_failed", `Couldn't write snapshot tree: ${(wt.stderr || wt.stdout).trim().slice(0, 200)}`);
+	return tree;
+}
+
+/**
+ * Inspects a workspace checkout thoroughly without mutating git history, `.git/index`, or working tree.
+ * Hashes actual file contents, exact index tree, and fresh content-derived working tree (immune to mtime preservation or stat-cache staleness), and discovers both untracked sensitive files and non-regenerable gitignored files.
  */
 export async function inspectWorkspaceState(
 	d: CheckpointDeps & { maxSnapshotFileBytes?: number; maxSnapshotUntrackedBytes?: number },
@@ -372,7 +446,7 @@ export async function inspectWorkspaceState(
 	const repoDir = await repoDirOf(d.compute, handle, d.repoDir);
 	const dirState = await probeRepoDir(d, handle, repoDir);
 	if (dirState === "missing" || dirState === "empty") {
-		return { kind: "empty", fingerprint: `empty:${dirState}` };
+		return { kind: "empty", fingerprint: `empty:${dirState}`, retainedLocalPaths: [] };
 	}
 	const inside = await gitIn(d, handle, ["rev-parse", "--is-inside-work-tree"], 30_000);
 	if (inside.code !== 0 || inside.stdout.trim() !== "true") {
@@ -388,10 +462,19 @@ export async function inspectWorkspaceState(
 	const headSha = headRes.code === 0 ? headRes.stdout.trim() : "";
 	if (!SHA40.test(headSha)) throw new AutosaveError("git_failed", `Couldn't resolve HEAD commit: ${(headRes.stderr || headRes.stdout).trim().slice(0, 200)}`);
 
+	const headTreeRes = await gitIn(d, handle, ["rev-parse", "--verify", "HEAD^{tree}"], 30_000);
+	const headTree = headTreeRes.code === 0 ? headTreeRes.stdout.trim() : "";
+	if (!SHA40.test(headTree)) throw new AutosaveError("git_failed", `Couldn't resolve HEAD tree: ${(headTreeRes.stderr || headTreeRes.stdout).trim().slice(0, 200)}`);
+
 	const branchRes = await gitIn(d, handle, ["symbolic-ref", "--short", "-q", "HEAD"], 30_000);
 	const branch = branchRes.code === 0 ? branchRes.stdout.trim() || null : null;
 
-	const statusRes = await gitIn(d, handle, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], 60_000);
+	// Read exact cryptographic tree of the real `.git/index` (catches staged content changes even with identical XY status letters).
+	const realIndexRes = await gitIn(d, handle, ["write-tree"], 60_000);
+	const realIndexTree = realIndexRes.code === 0 ? realIndexRes.stdout.trim() : "";
+	if (!SHA40.test(realIndexTree)) throw new AutosaveError("git_failed", `Couldn't read git index tree: ${(realIndexRes.stderr || realIndexRes.stdout).trim().slice(0, 200)}`);
+
+	const statusRes = await gitIn(d, handle, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], 60_000);
 	if (statusRes.code !== 0) throw new AutosaveError("git_failed", `git status failed: ${(statusRes.stderr || statusRes.stdout).trim().slice(0, 200)}`);
 	const parsed = parsePorcelainZ(statusRes.stdout);
 	if (parsed.unmergedPaths.length > 0) {
@@ -401,18 +484,20 @@ export async function inspectWorkspaceState(
 	const trackedDirty = [...new Set([...parsed.stagedPaths, ...parsed.unstagedTrackedPaths])].sort();
 	let safeUntracked: string[] = [];
 	const excludedSensitivePaths = [...parsed.excludedSensitivePaths];
+	let trackedTokenSensitive: string[] = [];
 	let filesFingerprint = "clean";
 	if (trackedDirty.length > 0 || parsed.untrackedIncluded.length > 0) {
 		const payload = JSON.stringify({
 			tracked: trackedDirty,
+			staged: parsed.stagedPaths,
 			untracked: parsed.untrackedIncluded,
 			maxFileBytes: d.maxSnapshotFileBytes ?? MAX_SNAPSHOT_FILE_BYTES,
 			maxTotalBytes: d.maxSnapshotUntrackedBytes ?? MAX_SNAPSHOT_UNTRACKED_BYTES,
 			tokenPattern: PIM_TOKEN_PATTERN.source,
 		});
-		const inspected = await d.compute.exec(handle, ["node", "-e", INSPECT_FILES_NODE], { cwd: repoDir, timeoutMs: 60_000, stdin: payload });
+		const inspected = await d.compute.exec(handle, ["node", "-e", INSPECT_FILES_NODE], { cwd: repoDir, timeoutMs: 120_000, stdin: payload });
 		if (inspected.code !== 0) throw new AutosaveError("git_failed", `Couldn't inspect workspace files: ${(inspected.stderr || inspected.stdout).trim().slice(0, 200)}`);
-		let result: { fingerprint: string; safeUntracked: string[]; tokenSensitive: string[]; totalBytes: number; problem: { kind: string; path: string; detail: string } | null };
+		let result: { fingerprint: string; safeUntracked: string[]; tokenSensitive: string[]; trackedTokenSensitive: string[]; totalBytes: number; problem: { kind: string; path: string; detail: string } | null };
 		try {
 			result = JSON.parse(inspected.stdout);
 		} catch {
@@ -431,7 +516,39 @@ export async function inspectWorkspaceState(
 		}
 		safeUntracked = result.safeUntracked;
 		for (const p of result.tokenSensitive) excludedSensitivePaths.push(normalizeRepoPath(p));
+		trackedTokenSensitive = [...new Set(result.trackedTokenSensitive.map(normalizeRepoPath))].sort();
 		filesFingerprint = result.fingerprint;
+	}
+
+	// Compute a fresh content-hashed working tree via a temp index (immune to `.git/index` stat-cache blindness for same-size/same-mtime edits).
+	const fpStageDir = `${gitDir}/pim-fp-${randomBytes(6).toString("hex")}`;
+	let freshWorktreeTree: string;
+	const mkFp = await d.compute.exec(handle, ["mkdir", "-p", fpStageDir], { cwd: repoDir, timeoutMs: 30_000 });
+	if (mkFp.code !== 0) throw new AutosaveError("git_failed", `Couldn't create fingerprint staging dir: ${(mkFp.stderr || mkFp.stdout).trim().slice(0, 200)}`);
+	try {
+		freshWorktreeTree = await computeFreshWorktreeTree(d, handle, realIndexTree, safeUntracked, `${fpStageDir}/fp.index`);
+	} finally {
+		await d.compute.exec(handle, ["rm", "-rf", fpStageDir], { cwd: repoDir, timeoutMs: 30_000 }).catch(() => {});
+	}
+
+	// If freshWorktreeTree differs from headTree even though `git status` thought the tree was clean (stat-cache hidden same-size/same-mtime edit!), detect those hidden dirty files too.
+	const hiddenDirty = freshWorktreeTree !== headTree && trackedDirty.length === 0 && safeUntracked.length === 0;
+	if (hiddenDirty) {
+		// Re-run token scan on tracked files differing from HEAD^{tree}.
+		const diffNames = await gitIn(d, handle, ["diff-tree", "-r", "--name-only", "-z", headTree, freshWorktreeTree], 30_000);
+		const changedTracked = diffNames.code === 0 ? diffNames.stdout.split("\0").filter(Boolean) : [];
+		if (changedTracked.length > 0) {
+			const rescan = await d.compute.exec(handle, ["node", "-e", INSPECT_FILES_NODE], {
+				cwd: repoDir,
+				timeoutMs: 120_000,
+				stdin: JSON.stringify({ tracked: changedTracked, staged: [], untracked: [], maxFileBytes: MAX_SNAPSHOT_FILE_BYTES, maxTotalBytes: MAX_SNAPSHOT_UNTRACKED_BYTES, tokenPattern: PIM_TOKEN_PATTERN.source }),
+			});
+			if (rescan.code === 0) {
+				const parsedRescan = JSON.parse(rescan.stdout) as { fingerprint: string; trackedTokenSensitive: string[] };
+				filesFingerprint = parsedRescan.fingerprint;
+				trackedTokenSensitive = [...new Set([...trackedTokenSensitive, ...parsedRescan.trackedTokenSensitive.map(normalizeRepoPath)])].sort();
+			}
+		}
 	}
 
 	let baseSha = t.baseSha;
@@ -440,9 +557,13 @@ export async function inspectWorkspaceState(
 		if (mb.code === 0 && SHA40.test(mb.stdout.trim())) baseSha = mb.stdout.trim();
 	}
 
-	const hasDirtyWork = parsed.stagedPaths.length > 0 || parsed.unstagedTrackedPaths.length > 0 || safeUntracked.length > 0;
+	const uniqueSensitive = [...new Set(excludedSensitivePaths)].sort();
+	const retainedLocalPaths = [...new Set([...uniqueSensitive, ...parsed.retainedIgnoredPaths])].sort();
+	const hasDirtyWork = realIndexTree !== headTree || freshWorktreeTree !== headTree || parsed.stagedPaths.length > 0 || parsed.unstagedTrackedPaths.length > 0 || safeUntracked.length > 0;
+	const worktreeTree = hasDirtyWork ? freshWorktreeTree : null;
+
 	const fingerprint = createHash("sha256")
-		.update(`${headSha}\0${branch ?? ""}\0${statusRes.stdout}\0${filesFingerprint}`)
+		.update(`${headSha}\0${branch ?? ""}\0${realIndexTree}\0${freshWorktreeTree}\0${filesFingerprint}\0${retainedLocalPaths.join("\0")}`)
 		.digest("hex");
 
 	return {
@@ -450,13 +571,19 @@ export async function inspectWorkspaceState(
 		repoDir,
 		gitDir,
 		headSha,
+		headTree,
+		realIndexTree,
+		worktreeTree,
 		branch,
 		baseSha,
 		stagedPaths: parsed.stagedPaths,
 		unstagedTrackedPaths: parsed.unstagedTrackedPaths,
 		safeUntracked,
-		excludedSensitivePaths: [...new Set(excludedSensitivePaths)].sort(),
-		excludedDependencyPaths: parsed.excludedDependencyPaths,
+		excludedSensitivePaths: uniqueSensitive,
+		regenerableCachePaths: parsed.regenerableCachePaths,
+		retainedIgnoredPaths: parsed.retainedIgnoredPaths,
+		retainedLocalPaths,
+		trackedTokenSensitive,
 		hasDirtyWork,
 		fingerprint,
 	};
@@ -464,8 +591,8 @@ export async function inspectWorkspaceState(
 
 /**
  * Commits whatever changed in the thread's workspace as a checkpoint and keeps its diff from the base.
- * Null when nothing changed or there is no repository to look at.
- * Excludes sensitive credential files and dependency directories when staging untracked files, and refuses to overwrite a newer checkpoint pointer with `baseSha` when the tree is clean at base.
+ * Null when nothing changed, there is no repository to look at, or a modified/staged file contains a live Pim token (refuses to commit live sandbox tokens into git history).
+ * Excludes sensitive untracked filenames and regenerable caches when staging untracked files, and refuses to overwrite a newer checkpoint pointer with `baseSha` when the tree is clean at base.
  */
 export async function checkpointWorkspace(d: CheckpointDeps, t: ThreadRow, operation: string | null): Promise<Checkpoint | null> {
 	const handle = t.workspaceRef as ComputeHandle | null;
@@ -478,15 +605,17 @@ export async function checkpointWorkspace(d: CheckpointDeps, t: ThreadRow, opera
 	const head = headResult.stdout.trim();
 	if (headResult.code !== 0 || !SHA40.test(head)) return null;
 
-	// Filter untracked files through our explicit safety policy so secrets and live sandbox tokens are never committed.
+	// Scan tracked dirty, staged, and untracked files so live `pimgit_`/`pimgw_` tokens are never accidentally committed by `git add -u` / checkpoint.
+	const trackedDirty = [...new Set([...parsed.stagedPaths, ...parsed.unstagedTrackedPaths])].sort();
 	let safeUntracked: string[] = [];
-	if (parsed.untrackedIncluded.length > 0) {
+	if (trackedDirty.length > 0 || parsed.untrackedIncluded.length > 0) {
 		const repoDir = await repoDirOf(d.compute, handle, d.repoDir);
 		const inspected = await d.compute.exec(handle, ["node", "-e", INSPECT_FILES_NODE], {
 			cwd: repoDir,
-			timeoutMs: 60_000,
+			timeoutMs: 120_000,
 			stdin: JSON.stringify({
-				tracked: [],
+				tracked: trackedDirty,
+				staged: parsed.stagedPaths,
 				untracked: parsed.untrackedIncluded,
 				maxFileBytes: MAX_SNAPSHOT_FILE_BYTES,
 				maxTotalBytes: MAX_SNAPSHOT_UNTRACKED_BYTES,
@@ -494,8 +623,9 @@ export async function checkpointWorkspace(d: CheckpointDeps, t: ThreadRow, opera
 			}),
 		});
 		if (inspected.code !== 0) return null;
-		const res = JSON.parse(inspected.stdout) as { safeUntracked: string[]; problem: unknown };
+		const res = JSON.parse(inspected.stdout) as { safeUntracked: string[]; trackedTokenSensitive: string[]; problem: unknown };
 		if (res.problem) return null;
+		if (res.trackedTokenSensitive.length > 0) return null;
 		safeUntracked = res.safeUntracked;
 	}
 
@@ -535,57 +665,66 @@ export async function checkpointWorkspace(d: CheckpointDeps, t: ThreadRow, opera
 	return { seq, sha, message };
 }
 
-/** Verifies that `key` exists in object storage with exact expected byte length. */
-async function verifyStoredObject(objects: AutosaveObjects, key: string, expectedBytes: number): Promise<boolean> {
-	if (typeof objects.head === "function") {
-		const meta = await objects.head(key);
-		return meta !== null && meta.size === expectedBytes;
-	}
-	if (typeof objects.get === "function") {
-		const got = await objects.get(key);
-		return got !== null && got.body.length === expectedBytes;
-	}
-	throw new AutosaveError("object_verification_failed", "Object store does not support head or get verification", false);
-}
-
 /**
- * Computes the staged index tree and working-tree snapshot tree using a temporary `GIT_INDEX_FILE` inside `stageDir`, without modifying `HEAD`, `.git/index`, or the working tree.
+ * Full durable read-back verification of a stored autosave object: reads the actual bytes back from object storage, verifies exact byte length, verifies SHA-256 (when recorded), and verifies the git bundle header, packfile SHA-1/SHA-256 checksum, required snapshot refs, and prerequisites.
+ * Never trusts `head().size` alone, catching same-length corruption on both fresh uploads and reused/legacy objects.
  */
-async function buildDirtyTrees(
-	d: CheckpointDeps,
-	handle: ComputeHandle,
-	info: Extract<GitWorkspaceInspection, { kind: "git" }>,
-	stageDir: string,
-): Promise<{ worktreeTree: string; indexTree: string | null }> {
-	let indexTree: string | null = null;
-	if (info.stagedPaths.length > 0) {
-		const idx = await gitIn(d, handle, ["write-tree"], 60_000);
-		if (idx.code !== 0 || !SHA40.test(idx.stdout.trim())) throw new AutosaveError("git_failed", `Couldn't snapshot staged index: ${(idx.stderr || idx.stdout).trim().slice(0, 200)}`);
-		const headTree = (await gitIn(d, handle, ["rev-parse", "HEAD^{tree}"], 30_000)).stdout.trim();
-		const candidate = idx.stdout.trim();
-		if (candidate !== headTree) indexTree = candidate;
+async function verifyStoredBundleReadBack(
+	objects: AutosaveObjects,
+	key: string,
+	expectedBytes: number,
+	expectedSha256: string | null,
+	bundleExpect?: Parameters<typeof verifyGitBundleBytes>[1],
+): Promise<{ ok: true; bytes: Uint8Array; sha256: string } | { ok: false; error: string }> {
+	if (typeof objects.get !== "function") {
+		return { ok: false, error: "Object store does not support durable read-back (get) verification" };
 	}
-
-	const tmpIndex = `${stageDir}/snapshot.index`;
-	const env = { GIT_INDEX_FILE: tmpIndex };
-	// Seed the temporary index from the staged index tree (so newly staged `A` files are included) or HEAD, then overlay working-tree edits/deletions and allowed untracked files.
-	const readBase = await gitIn(d, handle, ["read-tree", indexTree ?? "HEAD"], 60_000, { env });
-	if (readBase.code !== 0) throw new AutosaveError("git_failed", `Couldn't seed temporary snapshot index: ${(readBase.stderr || readBase.stdout).trim().slice(0, 200)}`);
-	const addTracked = await gitIn(d, handle, ["add", "-u"], 120_000, { env });
-	if (addTracked.code !== 0) throw new AutosaveError("git_failed", `Couldn't stage tracked edits into snapshot index: ${(addTracked.stderr || addTracked.stdout).trim().slice(0, 200)}`);
-	if (info.safeUntracked.length > 0) {
-		const addUntracked = await gitIn(d, handle, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"], 120_000, { env, stdin: `${info.safeUntracked.join("\0")}\0` });
-		if (addUntracked.code !== 0) throw new AutosaveError("git_failed", `Couldn't stage untracked files into snapshot index: ${(addUntracked.stderr || addUntracked.stdout).trim().slice(0, 200)}`);
+	let got: { body: Uint8Array } | null;
+	try {
+		got = await objects.get(key);
+	} catch (error) {
+		return { ok: false, error: `Failed to read back stored object ${key}: ${error instanceof Error ? error.message : String(error)}` };
 	}
-	const wt = await gitIn(d, handle, ["write-tree"], 60_000, { env });
-	const worktreeTree = wt.code === 0 ? wt.stdout.trim() : "";
-	if (!SHA40.test(worktreeTree)) throw new AutosaveError("git_failed", `Couldn't write snapshot tree: ${(wt.stderr || wt.stdout).trim().slice(0, 200)}`);
-	return { worktreeTree, indexTree: indexTree && indexTree !== worktreeTree ? indexTree : null };
+	if (!got) return { ok: false, error: `Stored object ${key} is missing on read-back` };
+	if (expectedBytes > 0 && got.body.length !== expectedBytes) {
+		return { ok: false, error: `Stored object ${key} size mismatch: expected ${expectedBytes}, got ${got.body.length}` };
+	}
+	const actualSha256 = createHash("sha256").update(got.body).digest("hex");
+	if (expectedSha256 && actualSha256 !== expectedSha256) {
+		return { ok: false, error: `Stored object ${key} SHA-256 mismatch: expected ${expectedSha256.slice(0, 16)}, got ${actualSha256.slice(0, 16)}` };
+	}
+	const bundleCheck = verifyGitBundleBytes(got.body, bundleExpect);
+	if (!bundleCheck.ok) {
+		return { ok: false, error: `Stored bundle ${key} integrity check failed: ${bundleCheck.error}` };
+	}
+	return { ok: true, bytes: got.body, sha256: actualSha256 };
 }
 
 /**
- * Creates a verified, binary-transferred git bundle covering both commits (`HEAD`) and any dirty tracked/untracked user source work, uploads it to Objects under a content-addressed key, verifies object presence and size, re-checks workspace consistency against concurrent edits, and only then persists metadata to PostgreSQL.
- * Throws `AutosaveError` on ANY failure — callers MUST treat failure as fail-closed and preserve the workspace and previous known-good backup.
+ * Proves that `baseSha` is currently reachable from an advertised ref on `origin` before allowing an incremental bundle (`^baseSha`) to be trusted for workspace destruction.
+ * Prevents deleting a workspace when `baseSha` was only local or was force-pushed/pruned on the remote.
+ */
+async function verifyRemoteHasPrerequisite(d: CheckpointDeps, handle: ComputeHandle, baseSha: string): Promise<boolean> {
+	const remote = await gitIn(d, handle, ["ls-remote", "--heads", "--tags", "origin"], 60_000);
+	if (remote.code !== 0) return false;
+	const tips = remote.stdout
+		.split("\n")
+		.map((l) => l.trim().split(/\s+/)[0] ?? "")
+		.filter((sha) => SHA40.test(sha));
+	if (tips.length === 0) return false;
+	if (tips.includes(baseSha)) return true;
+	// Check whether any currently advertised remote tip is a known descendant of `baseSha` locally.
+	for (const tip of tips) {
+		const isAnc = await gitIn(d, handle, ["merge-base", "--is-ancestor", baseSha, tip], 15_000);
+		if (isAnc.code === 0) return true;
+	}
+	return false;
+}
+
+/**
+ * Creates a verified, binary-transferred git bundle covering commits (`HEAD`), exact staged index state (even when equal to the working tree), and dirty tracked/untracked user source work, uploads it to Objects under a content-addressed key, performs full read-back SHA-256 + bundle header + packfile checksum verification, re-checks content fingerprint against concurrent mutations, and only then persists metadata to PostgreSQL.
+ *
+ * When `opts.forDestroy` is true, fails closed (`unbacked_local_files`) if any non-regenerable excluded sensitive or gitignored local file exists in the repository, retaining the workspace rather than silently deleting the user's sole copy (while still saving eligible source work).
  */
 export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: AutosaveOptions = {}): Promise<AutosaveOutcome> {
 	const handle = t.workspaceRef as ComputeHandle | null;
@@ -597,42 +736,119 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 
 	if (inspected.kind === "empty") {
 		if (expectedCheckpointPastBase) {
-			// A thread with prior checkpoints has an empty workspace: only safe if a verified backup already covers that checkpoint.
-			const existing = (await d.db.query<Row>("select head_sha, object_key, bytes from pim_forge.forge_autosaves where thread_id = $1", [t.threadId])).rows[0];
-			const ok = existing && existing.head_sha === expectedCheckpointPastBase.sha && Number(existing.bytes) > 0 && (await verifyStoredObject(d.objects, existing.object_key as string, Number(existing.bytes)).catch(() => false));
-			if (!ok) {
+			const existing = (await d.db.query<Row>("select head_sha, object_key, bytes, sha256, manifest from pim_forge.forge_autosaves where thread_id = $1", [t.threadId])).rows[0];
+			const prevManifest = (existing?.manifest ?? null) as AutosaveManifest | null;
+			const check = existing
+				? await verifyStoredBundleReadBack(d.objects, existing.object_key as string, Number(existing.bytes), (existing.sha256 as string | null) ?? null, {
+						headSha: expectedCheckpointPastBase.sha,
+						headRef: prevManifest?.refs?.head ?? "HEAD",
+						prerequisites: prevManifest?.prerequisites,
+					})
+				: { ok: false as const, error: "no autosave row" };
+			if (!existing || existing.head_sha !== expectedCheckpointPastBase.sha || !check.ok) {
 				throw new AutosaveError("missing_expected_backup", `Workspace directory is empty while prior checkpoint ${expectedCheckpointPastBase.sha.slice(0, 12)} has no verified backup`, false);
 			}
 		}
-		return { status: "empty", fingerprint: inspected.fingerprint };
+		return { status: "empty", fingerprint: inspected.fingerprint, retainedLocalPaths: [] };
 	}
 
-	const { headSha, baseSha, branch, hasDirtyWork, gitDir } = inspected;
+	const { headSha, headTree, realIndexTree, worktreeTree, baseSha, branch, hasDirtyWork, gitDir, retainedLocalPaths, trackedTokenSensitive } = inspected;
 
-	// Clean at baseSha with no prior checkpoint past base: genuinely nothing unique to back up.
+	// Never upload live Pim tokens present in tracked/staged files, and never delete the user's file either.
+	if (trackedTokenSensitive.length > 0) {
+		throw new AutosaveError(
+			"live_token_in_tracked_files",
+			`Refusing to archive or discard workspace containing live Pim token in tracked/staged path(s): ${trackedTokenSensitive.slice(0, 5).join(", ")}`,
+			false,
+		);
+	}
+
+	const assertNoUnbackedLocalForDestroy = () => {
+		if (opts.forDestroy && retainedLocalPaths.length > 0) {
+			throw new AutosaveError(
+				"unbacked_local_files",
+				`Retaining workspace: ${retainedLocalPaths.length} non-regenerable local/sensitive/ignored path(s) cannot be archived to object storage (${retainedLocalPaths.slice(0, 5).join(", ")}); pass explicit discardUnsaved to delete`,
+				false,
+			);
+		}
+	};
+
+	// Clean at baseSha with no prior checkpoint past base: only safe to destroy if there are NO unbacked sensitive/ignored local files!
 	if (!hasDirtyWork && baseSha !== null && headSha === baseSha) {
 		if (expectedCheckpointPastBase) {
-			const existing = (await d.db.query<Row>("select head_sha, object_key, bytes from pim_forge.forge_autosaves where thread_id = $1", [t.threadId])).rows[0];
-			const ok = existing && existing.head_sha === expectedCheckpointPastBase.sha && Number(existing.bytes) > 0 && (await verifyStoredObject(d.objects, existing.object_key as string, Number(existing.bytes)).catch(() => false));
-			if (!ok) {
+			const existing = (await d.db.query<Row>("select head_sha, object_key, bytes, sha256, manifest from pim_forge.forge_autosaves where thread_id = $1", [t.threadId])).rows[0];
+			const prevManifest = (existing?.manifest ?? null) as AutosaveManifest | null;
+			const check = existing
+				? await verifyStoredBundleReadBack(d.objects, existing.object_key as string, Number(existing.bytes), (existing.sha256 as string | null) ?? null, {
+						headSha: expectedCheckpointPastBase.sha,
+						headRef: prevManifest?.refs?.head ?? "HEAD",
+						prerequisites: prevManifest?.prerequisites,
+					})
+				: { ok: false as const, error: "no autosave row" };
+			if (!existing || existing.head_sha !== expectedCheckpointPastBase.sha || !check.ok) {
 				throw new AutosaveError("missing_expected_backup", `Checkout is at base ${baseSha.slice(0, 12)} while checkpoint ${expectedCheckpointPastBase.sha.slice(0, 12)} has no verified backup`, false);
 			}
 		}
-		return { status: "clean_at_base", fingerprint: inspected.fingerprint };
+		assertNoUnbackedLocalForDestroy();
+		return { status: "clean_at_base", fingerprint: inspected.fingerprint, retainedLocalPaths };
 	}
 
 	if (!d.compute.workspace) {
 		throw new AutosaveError("workspace_transfer_unavailable", "Compute provider does not expose binary workspace file transfer APIs", false);
 	}
+
+	// Preserve exact staged index tree whenever it differs from HEAD^{tree} — INCLUDING when indexTree === worktreeTree (only-staged changes) or worktreeTree === headTree (staged-then-reverted)!
+	const indexTree = realIndexTree !== headTree ? realIndexTree : null;
+
+	// If an existing bundle-v2 autosave ALREADY covers exact (headSha, worktreeTree, indexTree), verify full read-back SHA-256 + bundle header/pack checksum + remote prerequisite (if incremental) before reusing.
+	const existing = (await d.db.query<Row>("select head_sha, object_key, bytes, sha256, format, manifest from pim_forge.forge_autosaves where thread_id = $1", [t.threadId])).rows[0];
+	if (existing && existing.head_sha === headSha && existing.format === "bundle-v2" && typeof existing.sha256 === "string" && existing.sha256 && existing.manifest) {
+		const prev = existing.manifest as AutosaveManifest;
+		const sameState = prev.headSha === headSha && (prev.worktreeTree ?? null) === worktreeTree && (prev.indexTree ?? null) === indexTree;
+		if (sameState) {
+			const prereqOk = prev.bundleMode !== "incremental" || (prev.prerequisites.length > 0 && (await Promise.all(prev.prerequisites.map((p) => verifyRemoteHasPrerequisite(d, handle, p)))).every(Boolean));
+			if (prereqOk) {
+				const check = await verifyStoredBundleReadBack(d.objects, existing.object_key as string, Number(existing.bytes), existing.sha256, {
+					headSha,
+					worktreeSha: prev.worktreeSha ?? null,
+					indexSha: prev.indexSha ?? null,
+					headRef: prev.refs?.head ?? "HEAD",
+					worktreeRef: prev.refs?.worktree ?? "refs/pim-autosave/worktree",
+					indexRef: prev.refs?.index ?? "refs/pim-autosave/index",
+					prerequisites: prev.prerequisites,
+				});
+				if (check.ok) {
+					assertNoUnbackedLocalForDestroy();
+					return {
+						status: "already_saved",
+						objectKey: existing.object_key as string,
+						headSha,
+						worktreeSha: prev.worktreeSha ?? null,
+						worktreeTree,
+						indexSha: prev.indexSha ?? null,
+						indexTree,
+						bytes: Number(existing.bytes),
+						sha256: existing.sha256,
+						fingerprint: inspected.fingerprint,
+						manifest: prev,
+						retainedLocalPaths,
+					};
+				}
+			}
+		}
+	}
+
 	const ws = await d.compute.workspace(handle);
-	const stageDir = `${gitDir}/pim-autosave-${randomBytes(8).toString("hex")}`;
-	const cleanupRefs = async () => {
-		for (const ref of [REF_HEAD, REF_WORKTREE, REF_INDEX]) {
+	const opId = randomBytes(8).toString("hex");
+	const headRef = `refs/pim-autosave/${opId}/head`;
+	const worktreeRef = `refs/pim-autosave/${opId}/worktree`;
+	const indexRef = `refs/pim-autosave/${opId}/index`;
+	const stageDir = `${gitDir}/pim-autosave-${opId}`;
+
+	const cleanupStage = async () => {
+		for (const ref of [headRef, worktreeRef, indexRef]) {
 			await gitIn(d, handle, ["update-ref", "-d", ref], 15_000).catch(() => {});
 		}
-	};
-	const cleanupStage = async () => {
-		await cleanupRefs();
 		if (typeof ws.remove === "function") await ws.remove(stageDir).catch(() => {});
 		else await d.compute.exec(handle, ["rm", "-rf", stageDir], { cwd: inspected.repoDir, timeoutMs: 30_000 }).catch(() => {});
 	};
@@ -641,64 +857,29 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 	if (mkStage.code !== 0) throw new AutosaveError("git_failed", `Couldn't create autosave staging directory: ${(mkStage.stderr || mkStage.stdout).trim().slice(0, 200)}`);
 
 	try {
-		let worktreeTree: string | null = null;
-		let indexTree: string | null = null;
-		if (hasDirtyWork) {
-			({ worktreeTree, indexTree } = await buildDirtyTrees(d, handle, inspected, stageDir));
-		}
-
-		// If an existing DB autosave already covers this exact HEAD and working tree AND its object is still verified in S3, reuse it without redundant upload.
-		const existing = (await d.db.query<Row>("select head_sha, object_key, bytes, sha256, format, manifest from pim_forge.forge_autosaves where thread_id = $1", [t.threadId])).rows[0];
-		if (existing && existing.head_sha === headSha && existing.format === "bundle-v2" && existing.sha256 && existing.manifest) {
-			const prev = existing.manifest as AutosaveManifest;
-			const sameState = prev.headSha === headSha && (prev.worktreeTree ?? null) === worktreeTree && (prev.indexTree ?? null) === indexTree;
-			if (sameState) {
-				let verified = false;
-				try {
-					verified = await verifyStoredObject(d.objects, existing.object_key as string, Number(existing.bytes));
-				} catch (error) {
-					throw new AutosaveError("object_verification_failed", `Couldn't verify existing autosave object: ${error instanceof Error ? error.message : String(error)}`);
-				}
-				if (verified) {
-					return {
-						status: "already_saved",
-						objectKey: existing.object_key as string,
-						headSha,
-						worktreeSha: prev.worktreeSha ?? null,
-						worktreeTree,
-						indexSha: prev.indexSha ?? null,
-						bytes: Number(existing.bytes),
-						sha256: existing.sha256 as string,
-						fingerprint: inspected.fingerprint,
-						manifest: prev,
-					};
-				}
-			}
-		}
-
-		// Create synthetic snapshot commits for dirty worktree/index without touching HEAD or user branches.
+		// Create synthetic snapshot commits on operation-unique refs without touching HEAD, user branches, or `.git/index`.
 		let worktreeSha: string | null = null;
 		let indexSha: string | null = null;
 		const bundleRefs: string[] = [];
 
-		const setHeadRef = await gitIn(d, handle, ["update-ref", REF_HEAD, headSha], 30_000);
+		const setHeadRef = await gitIn(d, handle, ["update-ref", headRef, headSha], 30_000);
 		if (setHeadRef.code !== 0) throw new AutosaveError("git_failed", `Couldn't set autosave HEAD ref: ${(setHeadRef.stderr || setHeadRef.stdout).trim().slice(0, 200)}`);
 
 		if (worktreeTree) {
 			const wtCommit = await gitIn(d, handle, ["commit-tree", worktreeTree, "-p", headSha, "-m", "pim-autosave-worktree"], 30_000);
 			worktreeSha = wtCommit.code === 0 ? wtCommit.stdout.trim() : "";
 			if (!SHA40.test(worktreeSha)) throw new AutosaveError("git_failed", `Couldn't create worktree snapshot commit: ${(wtCommit.stderr || wtCommit.stdout).trim().slice(0, 200)}`);
-			const r = await gitIn(d, handle, ["update-ref", REF_WORKTREE, worktreeSha], 30_000);
+			const r = await gitIn(d, handle, ["update-ref", worktreeRef, worktreeSha], 30_000);
 			if (r.code !== 0) throw new AutosaveError("git_failed", `Couldn't set worktree snapshot ref: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
-			bundleRefs.push(REF_WORKTREE);
+			bundleRefs.push(worktreeRef);
 		}
 		if (indexTree) {
 			const idxCommit = await gitIn(d, handle, ["commit-tree", indexTree, "-p", headSha, "-m", "pim-autosave-index"], 30_000);
 			indexSha = idxCommit.code === 0 ? idxCommit.stdout.trim() : "";
 			if (!SHA40.test(indexSha)) throw new AutosaveError("git_failed", `Couldn't create index snapshot commit: ${(idxCommit.stderr || idxCommit.stdout).trim().slice(0, 200)}`);
-			const r = await gitIn(d, handle, ["update-ref", REF_INDEX, indexSha], 30_000);
+			const r = await gitIn(d, handle, ["update-ref", indexRef, indexSha], 30_000);
 			if (r.code !== 0) throw new AutosaveError("git_failed", `Couldn't set index snapshot ref: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
-			bundleRefs.push(REF_INDEX);
+			bundleRefs.push(indexRef);
 		}
 
 		const bundlePath = `${stageDir}/autosave.bundle`;
@@ -711,17 +892,25 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 			return Number(st.stdout.trim());
 		};
 
-		// Prefer a self-contained full bundle (zero prerequisite fragility); fall back to an incremental bundle with explicit prerequisites only when full exceeds the binary transfer cap.
+		// Prefer a self-contained full bundle; fall back to incremental ONLY when full exceeds transfer cap AND baseSha is proven reachable on `origin`.
 		let bundleMode: "full" | "incremental" = "full";
 		let prerequisites: string[] = [];
-		const makeFull = await gitIn(d, handle, ["bundle", "create", bundlePath, "HEAD", REF_HEAD, ...bundleRefs], 5 * 60_000);
+		const makeFull = await gitIn(d, handle, ["bundle", "create", bundlePath, "HEAD", headRef, ...bundleRefs], 5 * 60_000);
 		if (makeFull.code !== 0) throw new AutosaveError("git_failed", `git bundle create failed: ${(makeFull.stderr || makeFull.stdout).trim().slice(0, 300)}`);
 		let bundleSize = await statBundle();
 
 		if (bundleSize > maxBundleBytes && baseSha && SHA40.test(baseSha)) {
 			const isAnc = await gitIn(d, handle, ["merge-base", "--is-ancestor", baseSha, headSha], 30_000);
 			if (isAnc.code === 0) {
-				const incTargets = headSha === baseSha ? [...bundleRefs] : ["HEAD", REF_HEAD, ...bundleRefs];
+				const remoteHasBase = await verifyRemoteHasPrerequisite(d, handle, baseSha);
+				if (!remoteHasBase) {
+					throw new AutosaveError(
+						"incremental_prerequisite_unverified",
+						`Full bundle (${bundleSize} bytes) exceeds ${maxBundleBytes}-byte transfer limit and base prerequisite ${baseSha.slice(0, 12)} cannot be verified on origin; retaining workspace`,
+						false,
+					);
+				}
+				const incTargets = headSha === baseSha ? [...bundleRefs] : ["HEAD", headRef, ...bundleRefs];
 				if (incTargets.length > 0) {
 					const makeInc = await gitIn(d, handle, ["bundle", "create", bundlePath, `^${baseSha}`, ...incTargets], 5 * 60_000);
 					if (makeInc.code === 0) {
@@ -751,12 +940,22 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 		if (bytes.length !== bundleSize) {
 			throw new AutosaveError("transfer_failed", `Transferred bundle size ${bytes.length} does not match staged file size ${bundleSize}`);
 		}
-		if (!isGitBundleBytes(bytes)) {
-			throw new AutosaveError("bundle_invalid", "Transferred file is not a valid git bundle");
+		const refsSpec: AutosaveBundleRefs = { head: headRef, worktree: worktreeSha ? worktreeRef : null, index: indexSha ? indexRef : null };
+		const localBundleCheck = verifyGitBundleBytes(bytes, {
+			headSha,
+			worktreeSha,
+			indexSha,
+			headRef: refsSpec.head,
+			worktreeRef: refsSpec.worktree,
+			indexRef: refsSpec.index,
+			prerequisites,
+		});
+		if (!localBundleCheck.ok) {
+			throw new AutosaveError("bundle_invalid", `Transferred bundle failed integrity check: ${localBundleCheck.error}`);
 		}
 
 		const sha256 = createHash("sha256").update(bytes).digest("hex");
-		// Content-addressed key preserves any prior known-good object if upload or DB persistence fails.
+		// Content-addressed key preserves any prior known-good object if upload, verification, or DB persistence fails.
 		const objectKey = `forge/${t.threadId}/autosave/${headSha}-${sha256.slice(0, 16)}.bundle`;
 
 		try {
@@ -765,19 +964,23 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 			throw new AutosaveError("object_upload_failed", `Object store upload failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 
-		let objectPresent = false;
-		try {
-			objectPresent = await verifyStoredObject(d.objects, objectKey, bytes.length);
-		} catch (error) {
-			throw new AutosaveError("object_verification_failed", `Object store verification failed: ${error instanceof Error ? error.message : String(error)}`);
-		}
-		if (!objectPresent) {
-			throw new AutosaveError("object_verification_failed", `Uploaded autosave object ${objectKey} could not be verified with expected size ${bytes.length}`);
+		// Full durable read-back verification (SHA-256 + bundle header + embedded packfile checksum + required refs/prerequisites).
+		const readBack = await verifyStoredBundleReadBack(d.objects, objectKey, bytes.length, sha256, {
+			headSha,
+			worktreeSha,
+			indexSha,
+			headRef: refsSpec.head,
+			worktreeRef: refsSpec.worktree,
+			indexRef: refsSpec.index,
+			prerequisites,
+		});
+		if (!readBack.ok) {
+			throw new AutosaveError("object_verification_failed", readBack.error);
 		}
 
 		if (opts.beforeFinalize) await opts.beforeFinalize();
 
-		// Re-check workspace state after upload so concurrent edits during snapshot/upload are never silently lost.
+		// Re-check full content fingerprint after upload so concurrent edits (including same-size/same-mtime edits or index changes) are never silently lost.
 		const after = await inspectWorkspaceState(d, handle, t);
 		if (after.fingerprint !== inspected.fingerprint) {
 			throw new AutosaveError("workspace_mutated", "Workspace changed while autosave backup was in progress; retaining workspace so final state can be backed up", true);
@@ -793,6 +996,7 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 			worktreeTree,
 			indexSha,
 			indexTree,
+			refs: refsSpec,
 			bundleMode,
 			prerequisites,
 			sha256,
@@ -801,8 +1005,10 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 			stagedCount: inspected.stagedPaths.length,
 			untrackedCount: inspected.safeUntracked.length,
 			excludedSensitivePaths: inspected.excludedSensitivePaths.slice(0, 100),
-			excludedDependencyPaths: inspected.excludedDependencyPaths.slice(0, 100),
-			ignoredPolicy: "excluded_by_gitignore",
+			excludedDependencyPaths: inspected.regenerableCachePaths.slice(0, 100),
+			retainedLocalPaths: retainedLocalPaths.slice(0, 100),
+			regenerableCachePaths: inspected.regenerableCachePaths.slice(0, 100),
+			ignoredPolicy: "retain_non_regenerable_exclude_caches",
 			capturedAt: (d.clock ?? Date.now)(),
 		};
 
@@ -828,6 +1034,9 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 			throw new AutosaveError("db_persist_failed", `Failed to persist autosave metadata: ${error instanceof Error ? error.message : String(error)}`);
 		}
 
+		// Eligible source work is now safely persisted in Objects + PostgreSQL; if this call is a pre-destroy gate and unbacked local files remain, STILL refuse destruction!
+		assertNoUnbackedLocalForDestroy();
+
 		return {
 			status: "saved",
 			objectKey,
@@ -835,10 +1044,12 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 			worktreeSha,
 			worktreeTree,
 			indexSha,
+			indexTree,
 			bytes: bytes.length,
 			sha256,
 			fingerprint: inspected.fingerprint,
 			manifest,
+			retainedLocalPaths,
 		};
 	} finally {
 		await cleanupStage();
@@ -846,9 +1057,9 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 }
 
 /**
- * Resolves the required restore plan for a freshly provisioned workspace.
+ * Resolves the required restore plan for a freshly provisioned or incomplete workspace.
  * Returns `null` ONLY for a truly pristine thread with no recorded prior saved work, checkpoints past base, pushes, or non-empty diffs.
- * Throws `RestoreError` with preserved forensic details whenever expected saved work exists but its backup is missing, unreadable, corrupt, or inconsistent — never silently falling back to base.
+ * Throws `RestoreError` with preserved forensic details whenever expected saved work exists but its backup is missing, unreadable, corrupt (including same-length pack corruption on legacy rows), or inconsistent — never silently falling back to base.
  */
 export async function resolveAutosaveRestore(
 	db: Queryable,
@@ -933,10 +1144,6 @@ export async function resolveAutosaveRestore(
 		}
 	}
 
-	if (!isGitBundleBytes(got.body)) {
-		throw new RestoreError("backup_corrupt", `Autosave object ${key} is not a valid git bundle`, forensic("backup_corrupt"));
-	}
-
 	const manifest = (saveRow.manifest ?? null) as AutosaveManifest | null;
 	if (manifest) {
 		if (manifest.headSha !== head) {
@@ -945,6 +1152,20 @@ export async function resolveAutosaveRestore(
 		if (recordedSha256 && manifest.sha256 && manifest.sha256 !== recordedSha256) {
 			throw new RestoreError("backup_inconsistent", "Autosave manifest checksum does not match row checksum", forensic("backup_inconsistent"));
 		}
+	}
+
+	// Verify git bundle header, packfile checksum, required refs, and prerequisites (catches same-length corruption even on legacy rows without a DB SHA-256).
+	const bundleCheck = verifyGitBundleBytes(got.body, {
+		headSha: head,
+		worktreeSha: manifest?.worktreeSha ?? null,
+		indexSha: manifest?.indexSha ?? null,
+		headRef: manifest?.refs?.head ?? "HEAD",
+		worktreeRef: manifest?.refs?.worktree ?? "refs/pim-autosave/worktree",
+		indexRef: manifest?.refs?.index ?? "refs/pim-autosave/index",
+		prerequisites: manifest?.prerequisites,
+	});
+	if (!bundleCheck.ok) {
+		throw new RestoreError("backup_corrupt", `Autosave object ${key} failed bundle verification: ${bundleCheck.error}`, forensic("backup_corrupt"));
 	}
 
 	return {
@@ -959,4 +1180,4 @@ export async function resolveAutosaveRestore(
 	};
 }
 
-export { EMPTY_TREE_SHA, REF_HEAD, REF_INDEX, REF_WORKTREE };
+export { EMPTY_TREE_SHA, isGitBundleBytes };

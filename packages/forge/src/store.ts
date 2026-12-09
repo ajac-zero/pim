@@ -58,6 +58,10 @@ export type ThreadRow = {
 	leaseHolder: string | null;
 	leaseEpoch: number;
 	cancelState: "none" | "requested" | "cancelled" | "uncertain";
+	/** Monotonically bumped on every workspace-touching operation (steer, continue, turn start, quiesce) to coordinate teardown atomicity. */
+	workspaceGeneration: number;
+	/** Coordinated teardown barrier: `quiescing` during final pre-destroy backup, `destroying` once committed to irreversible deletion with a verified backup. */
+	teardownState: "none" | "quiescing" | "destroying";
 	archivedAt: Date | null;
 	computeTornDownAt: Date | null;
 	/** Epoch milliseconds. */
@@ -98,6 +102,8 @@ export const toThread = (r: Row): ThreadRow => ({
 	leaseHolder: r.lease_holder,
 	leaseEpoch: Number(r.lease_epoch),
 	cancelState: r.cancel_state,
+	workspaceGeneration: Number(r.workspace_generation ?? 0),
+	teardownState: (r.teardown_state as "none" | "quiescing" | "destroying") ?? "none",
 	archivedAt: r.archived_at,
 	computeTornDownAt: r.compute_torn_down_at,
 	createdAt: new Date(r.created_at).getTime(),
@@ -190,6 +196,16 @@ export class ForgeStore {
 		return r.rows[0] ? Number(r.rows[0].lease_epoch) : null;
 	}
 
+	/** Extends an already-held lease ONLY if `holder` and `epoch` still match. Returns false when the lease was lost or superseded. */
+	async renewLease(threadId: string, holder: string, epoch: number, ttlMs: number): Promise<boolean> {
+		const r = await this.db.query(
+			`update pim_forge.forge_threads set lease_expires_at = now() + ($4 || ' milliseconds')::interval
+			 where thread_id = $1 and lease_holder = $2 and lease_epoch = $3`,
+			[threadId, holder, epoch, String(ttlMs)],
+		);
+		return (r.rowCount ?? 0) > 0;
+	}
+
 	async releaseLease(threadId: string, holder: string, epoch: number): Promise<void> {
 		await this.db.query("update pim_forge.forge_threads set lease_holder = null, lease_expires_at = null where thread_id = $1 and lease_holder = $2 and lease_epoch = $3", [threadId, holder, epoch]);
 	}
@@ -220,7 +236,7 @@ export class ForgeStore {
 	async patch(q: Queryable, threadId: string, fields: Record<string, unknown>): Promise<void> {
 		const keys = Object.keys(fields);
 		if (!keys.length) return;
-		const cols = new Set(["workspace_ref", "placement", "orb", "provisioning", "branch", "base_sha", "last_pushed_sha", "pull_request", "pull_request_grant", "consecutive_interrupts", "last_seen_at", "resolved_profile", "cancel_state", "compute_torn_down_at", "gateway_nonce"]);
+		const cols = new Set(["workspace_ref", "placement", "orb", "provisioning", "branch", "base_sha", "last_pushed_sha", "pull_request", "pull_request_grant", "consecutive_interrupts", "last_seen_at", "resolved_profile", "cancel_state", "compute_torn_down_at", "gateway_nonce", "workspace_generation", "teardown_state"]);
 		for (const k of keys) if (!cols.has(k)) throw new Error(`patch: unsupported column ${k}`);
 		await q.query(`update pim_forge.forge_threads set ${keys.map((k, i) => `${k} = $${i + 2}`).join(", ")}, updated_at = now() where thread_id = $1`, [threadId, ...keys.map((k) => (fields[k] !== null && typeof fields[k] === "object" ? JSON.stringify(fields[k]) : fields[k]))]);
 	}

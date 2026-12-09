@@ -361,15 +361,13 @@ export async function prepareCheckout(
 		// Existing `.git` with NO marker while an autosave plan is expected:
 		const stRes = await d.compute.exec(handle, ["git", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: root });
 		const isClean = stRes.code === 0 && stRes.stdout === "";
-		const originHeadRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--verify", "origin/HEAD"], { cwd: root });
-		const originHead = originHeadRes.code === 0 ? originHeadRes.stdout.trim() : "";
 
 		// If the existing checkout already matches or advances past the expected restore head (e.g., pre-upgrade live workspace with ongoing work), preserve it without overwriting!
 		if (currentHead === plan.head && !plan.manifest?.worktreeSha && !plan.manifest?.indexSha) {
 			await writeReadyMarker(gitDir, plan);
 			return;
 		}
-		if (currentHead !== thread.baseSha && currentHead !== originHead) {
+		if (currentHead !== thread.baseSha) {
 			const isDescendant = (await d.compute.exec(handle, ["git", "-C", repoDir, "merge-base", "--is-ancestor", plan.head, currentHead], { cwd: root })).code === 0;
 			if (isDescendant && !plan.manifest?.worktreeSha && !plan.manifest?.indexSha) {
 				await writeReadyMarker(gitDir, plan);
@@ -377,8 +375,8 @@ export async function prepareCheckout(
 			}
 		}
 
-		// If the partial checkout is a clean clone sitting at base/origin/HEAD (interrupted right after `git clone` before restore ran), complete the restore now!
-		const atBaseClone = isClean && (currentHead === thread.baseSha || (originHead !== "" && currentHead === originHead));
+		// Only an unmarked clean checkout sitting at the immutable recorded `thread.baseSha` (never trusting mutable `refs/remotes/origin/HEAD`) may complete a pending restore directly.
+		const atBaseClone = isClean && Boolean(thread.baseSha && currentHead === thread.baseSha);
 		if (atBaseClone) {
 			await restoreBundleIntoCheckout(d, ws, thread, handle, root, repoDir, plan);
 			await writeReadyMarker(gitDir, plan);
@@ -403,11 +401,24 @@ export async function prepareCheckout(
 	const mirror = (await d.compute.exec(handle, ["sh", "-c", MIRROR_SCRIPT, "pim-mirror", createHash("sha256").update(repoName(thread.repo)!).digest("hex"), url], { cwd: root, timeoutMs: 10 * 60_000 }).catch(() => null)) ?? null;
 	const mirrorPath = mirror?.code === 0 ? mirror.stdout.trim() : "";
 	await run(["git", "clone", "--quiet", ...(mirrorPath ? ["--reference-if-able", mirrorPath] : []), url, repoDir]);
+	const clonedDefaultRes = await d.compute.exec(handle, ["git", "-C", repoDir, "symbolic-ref", "--short", "-q", "HEAD"], { cwd: root });
+	const clonedDefaultBranch = clonedDefaultRes.code === 0 ? clonedDefaultRes.stdout.trim() || null : null;
 	if (thread.ref) await run(["git", "-C", repoDir, "checkout", "--quiet", thread.ref]);
-	if (thread.branch) await run(["git", "-C", repoDir, "checkout", "--quiet", "-B", thread.branch]);
+	if (thread.branch) {
+		await run(["git", "-C", repoDir, "checkout", "--quiet", "-B", thread.branch]);
+		// Remove unused clone-created local branches (e.g. `main`) while keeping `refs/remotes/origin/*` intact, so a fresh clone after remote `main` advances never leaves a stray local `main` that looks like unbacked local user work — while any local `main` explicitly created later by the user is still retained fail-closed.
+		for (const staleLocal of new Set([clonedDefaultBranch, thread.ref].filter((b): b is string => Boolean(b && b !== thread.branch)))) {
+			const exists = await d.compute.exec(handle, ["git", "-C", repoDir, "show-ref", "--verify", "--quiet", `refs/heads/${staleLocal}`], { cwd: root });
+			if (exists.code === 0) {
+				await d.compute.exec(handle, ["git", "-C", repoDir, "branch", "-D", staleLocal], { cwd: root });
+			}
+		}
+	}
 
+	const freshHeadRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--verify", "HEAD"], { cwd: root });
+	const freshCloneHead = freshHeadRes.code === 0 && SHA40.test(freshHeadRes.stdout.trim()) ? freshHeadRes.stdout.trim() : null;
 	if (plan) {
-		await restoreBundleIntoCheckout(d, ws, thread, handle, root, repoDir, plan);
+		await restoreBundleIntoCheckout(d, ws, thread, handle, root, repoDir, plan, null, { freshCloneHead });
 	}
 
 	const gitDirRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--absolute-git-dir"], { cwd: root });
@@ -433,6 +444,7 @@ export async function restoreBundleIntoCheckout(
 	repoDir: string,
 	plan: AutosaveRestorePlan,
 	priorInProgress?: RestoreInProgressMarker | null,
+	opts?: { freshCloneHead?: string | null },
 ): Promise<void> {
 	const exec = (cmd: string[], opts: { cwd?: string; env?: Record<string, string>; stdin?: string } = {}) =>
 		d.compute.exec(handle, cmd, { cwd: opts.cwd ?? stageRoot, timeoutMs: 10 * 60_000, ...(opts.env ? { env: opts.env } : {}), ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}) });
@@ -519,21 +531,20 @@ export async function restoreBundleIntoCheckout(
 
 		const curHeadRes = await exec(["git", "-C", repoDir, "rev-parse", "--verify", "HEAD"]);
 		const currentHead = curHeadRes.code === 0 ? curHeadRes.stdout.trim() : "";
-		const originHeadRes = await exec(["git", "-C", repoDir, "rev-parse", "--verify", "origin/HEAD"]);
-		const originHead = originHeadRes.code === 0 ? originHeadRes.stdout.trim() : "";
+		const freshCloneHead = opts?.freshCloneHead && SHA40.test(opts.freshCloneHead) ? opts.freshCloneHead : null;
 		const worktreeSha = plan.manifest?.worktreeSha ?? null;
 		const indexSha = plan.manifest?.indexSha ?? null;
 
-		// Helper: proves whether a commit SHA is durably covered by the backup plan (`plan.head` or its ancestry), recorded `baseSha`, or the freshly cloned `origin/HEAD` — NEVER trusting arbitrary cached `refs/remotes/*` pointers or uncovered local commits!
+		// Helper: proves whether a commit SHA is durably covered by the backup plan (`plan.head` or its ancestry), immutable recorded `baseSha`, or an explicit `freshCloneHead` passed directly from a fresh `git clone` — NEVER trusting mutable cached `refs/remotes/origin/*` pointers!
 		const isCommitDurablyCovered = async (sha: string): Promise<boolean> => {
 			if (!SHA40.test(sha)) return false;
-			if (sha === plan.head || (thread.baseSha && sha === thread.baseSha) || (originHead && sha === originHead)) return true;
+			if (sha === plan.head || (thread.baseSha && sha === thread.baseSha) || (freshCloneHead && sha === freshCloneHead)) return true;
 			const anc = await exec(["git", "-C", repoDir, "merge-base", "--is-ancestor", sha, plan.head]);
 			if (anc.code === 0) return true;
 			return false;
 		};
 
-		// 0a. Refuse to rewind a checkout whose HEAD is a new commit not durably covered by the restore snapshot or clone baseline!
+		// 0a. Refuse to rewind a checkout whose HEAD is a new commit not durably covered by the restore snapshot or recorded base!
 		if (currentHead && !(await isCommitDurablyCovered(currentHead))) {
 			throw new RestoreError(
 				"backup_inconsistent",
@@ -566,7 +577,7 @@ export async function restoreBundleIntoCheckout(
 				if (ref.startsWith("refs/heads/")) {
 					const name = ref.slice("refs/heads/".length);
 					if (name === activeBranch && (await isCommitDurablyCovered(sha))) continue;
-					const matchesBaseline = (thread.baseSha && sha === thread.baseSha) || (originHead && sha === originHead);
+					const matchesBaseline = (thread.baseSha && sha === thread.baseSha) || (freshCloneHead && sha === freshCloneHead);
 					if (matchesBaseline && ((originDefaultBranch !== null && name === originDefaultBranch) || (thread.ref && name === thread.ref))) continue;
 					throw new RestoreError(
 						"backup_inconsistent",
@@ -587,12 +598,12 @@ export async function restoreBundleIntoCheckout(
 			const r = await exec(["git", "-C", repoDir, "ls-tree", "-r", "-z", commitSha]);
 			return r.code === 0 ? parseLsTreeZ(r.stdout) : new Map();
 		};
-		const [headBlobs, wtBlobs, idxBlobs, baseBlobs, originBlobs] = await Promise.all([
+		const [headBlobs, wtBlobs, idxBlobs, baseBlobs, freshBlobs] = await Promise.all([
 			listBlobs(plan.head),
 			listBlobs(worktreeSha),
 			listBlobs(indexSha),
 			listBlobs(durableBaselineHead),
-			originHead && originHead !== durableBaselineHead ? listBlobs(originHead) : Promise.resolve(new Map<string, string>()),
+			freshCloneHead && freshCloneHead !== durableBaselineHead ? listBlobs(freshCloneHead) : Promise.resolve(new Map<string, string>()),
 		]);
 		const finalWorktreePaths = new Set<string>(worktreeSha ? wtBlobs.keys() : headBlobs.keys());
 		const incomingPaths = new Set<string>([...headBlobs.keys(), ...wtBlobs.keys()]);
@@ -614,7 +625,7 @@ export async function restoreBundleIntoCheckout(
 		addKnown(wtBlobs);
 		addKnown(idxBlobs);
 		addKnown(baseBlobs);
-		addKnown(originBlobs);
+		addKnown(freshBlobs);
 
 		// Inspect current working tree BEFORE mutating a single file.
 		const stBefore = await exec(["git", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"]);

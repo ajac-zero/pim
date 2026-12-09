@@ -388,6 +388,29 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 		expect((await compute.exec(hCloneInterrupt, ["git", "cat-file", "-p", "refs/tags/v-annotated-base"], { cwd: repo1 })).stdout).toContain("unique release notes on base");
 		await compute.exec(hCloneInterrupt, ["git", "tag", "-d", "v-annotated-base"], { cwd: repo1 });
 
+		// 3i. Unmarked checkout where BOTH `HEAD` (and `refs/heads/main`) AND mutable `refs/remotes/origin/HEAD` + `refs/remotes/origin/main` are moved to an unpublished commit:
+		//     `prepareCheckout` MUST NOT trust mutable `origin/HEAD` as an `atBaseClone` or durable baseline, MUST fail closed (`backup_inconsistent`), and MUST preserve the unpublished commit!
+		await ws1.remove(`${repo1}/.git/${RESTORE_IN_PROGRESS_FILE}`);
+		await compute.exec(hCloneInterrupt, ["git", "reset", "--hard", t.baseSha!], { cwd: repo1 });
+		await ws1.writeFile(`${repo1}/spoofed-origin-head.ts`, new TextEncoder().encode("export const spoofed = true;\n"));
+		await compute.exec(hCloneInterrupt, ["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid", "add", "spoofed-origin-head.ts"], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid", "commit", "-qm", "unpublished spoofed origin head"], { cwd: repo1 });
+		const spoofedSha = (await compute.exec(hCloneInterrupt, ["git", "rev-parse", "HEAD"], { cwd: repo1 })).stdout.trim();
+		await compute.exec(hCloneInterrupt, ["git", "branch", "-f", "main", spoofedSha], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "update-ref", "refs/remotes/origin/main", spoofedSha], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "update-ref", "--no-deref", "refs/remotes/origin/HEAD", spoofedSha], { cwd: repo1 });
+		await expect(prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t))).rejects.toMatchObject({
+			code: "restore_failed",
+			reason: "backup_inconsistent",
+		});
+		expect((await compute.exec(hCloneInterrupt, ["git", "rev-parse", "HEAD"], { cwd: repo1 })).stdout.trim()).toBe(spoofedSha);
+		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/spoofed-origin-head.ts`))).toBe("export const spoofed = true;\n");
+		// Clean up spoofed refs for step 4.
+		await compute.exec(hCloneInterrupt, ["git", "branch", "-D", "main"], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "update-ref", "refs/remotes/origin/main", t.baseSha!], { cwd: repo1 });
+		await ws1.writeFile(`${repo1}/.git/${RESTORE_IN_PROGRESS_FILE}`, new TextEncoder().encode(JSON.stringify({ threadId, head: savedHead, baselineHead: t.baseSha, startedAt: Date.now() })));
+
 		// 4. Retained failed workspace after restore_failed (missing backup + unmarked base clone) MUST continue failing on retry, never silently returning base.
 		await ws1.remove(`${repo1}/.git/${RESTORE_IN_PROGRESS_FILE}`);
 		await compute.exec(hCloneInterrupt, ["git", "reset", "--hard", t.baseSha!], { cwd: repo1 });
@@ -590,10 +613,12 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 		if (present) return;
 		const plan = await resolveAutosaveRestore(s.db, s.objects, t);
 		await s.sandboxes.exec(handle, ["git", "clone", s.bare, "."]);
+		const freshHead = (await s.sandboxes.exec(handle, ["git", "rev-parse", "HEAD"])).stdout.trim();
 		await s.sandboxes.exec(handle, ["git", "checkout", "-b", t.branch!]);
+		await s.sandboxes.exec(handle, ["git", "branch", "-D", "main"]);
 		if (plan) {
 			const ws = await s.sandboxes.workspace(handle);
-			await restoreBundleIntoCheckout({ compute: s.sandboxes }, ws, t as any, handle, s.sandboxes.workdir(handle), s.sandboxes.workdir(handle), plan);
+			await restoreBundleIntoCheckout({ compute: s.sandboxes }, ws, t as any, handle, s.sandboxes.workdir(handle), s.sandboxes.workdir(handle), plan, null, { freshCloneHead: freshHead });
 		}
 	};
 
@@ -1815,9 +1840,10 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 				// Restore into a fresh clone of the unrelated remote: self-contained full bundle STILL restores 100% of unique commits + dirty work!
 				const hRest = await s.sandboxes.create(`${tSelf}-restored`, {});
 				await s.sandboxes.exec(hRest, ["git", "clone", unrelatedBare, "."]);
+				const freshHead = (await s.sandboxes.exec(hRest, ["git", "rev-parse", "HEAD"])).stdout.trim();
 				const tRest = (await s.store.get(tSelf))!;
 				const plan = (await resolveAutosaveRestore(s.db, s.objects, tRest))!;
-				await restoreBundleIntoCheckout({ compute: s.sandboxes }, await s.sandboxes.workspace(hRest), tRest, hRest, s.sandboxes.workdir(hRest), s.sandboxes.workdir(hRest), plan);
+				await restoreBundleIntoCheckout({ compute: s.sandboxes }, await s.sandboxes.workspace(hRest), tRest, hRest, s.sandboxes.workdir(hRest), s.sandboxes.workdir(hRest), plan, null, { freshCloneHead: freshHead });
 				expect((await s.sandboxes.exec(hRest, ["git", "rev-parse", "HEAD"])).stdout.trim()).toBe(expectedHead);
 				expect(readFileSync(join(s.sandboxes.workdir(hRest), "unique-work.ts"), "utf8")).toBe("export const survivedForcePush = true;\n");
 				expect(readFileSync(join(s.sandboxes.workdir(hRest), "dirty-after-commit.ts"), "utf8")).toBe("export const dirty = 1;\n");
@@ -2034,6 +2060,23 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 			expect(runGit(dirBranch, "rev-parse", "refs/heads/cached-only")).toBe(baseHead);
 			runGit(dirBranch, "branch", "-D", "cached-only");
 			runGit(dirBranch, "update-ref", "-d", "refs/remotes/origin/cached-only");
+
+			// 3d. Local `refs/heads/main` with a unique commit past `baseSha` MUST NOT be whitelisted even if BOTH mutable `refs/remotes/origin/main` AND `refs/remotes/origin/HEAD` are moved to the unpublished commit!
+			runGit(dirBranch, "checkout", "-q", "main");
+			writeFileSync(join(dirBranch, "local-main-only.ts"), "export const localMain = true;\n");
+			runGit(dirBranch, "add", "local-main-only.ts");
+			runGit(dirBranch, "commit", "-qm", "unique local commit on main");
+			const localMainSha = runGit(dirBranch, "rev-parse", "HEAD");
+			runGit(dirBranch, "update-ref", "refs/remotes/origin/main", localMainSha);
+			runGit(dirBranch, "update-ref", "--no-deref", "refs/remotes/origin/HEAD", localMainSha);
+			runGit(dirBranch, "checkout", "-q", origBranch);
+			s.advance(10_000);
+			expect(await w.reap()).not.toContain(tBranch);
+			expect((await s.store.get(tBranch))!.provisioning.autosaveFailure.code).toBe("unbacked_local_refs");
+			expect(runGit(dirBranch, "rev-parse", "refs/heads/main")).toBe(localMainSha);
+			runGit(dirBranch, "branch", "-f", "main", baseHead);
+			runGit(dirBranch, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+			runGit(dirBranch, "update-ref", "refs/remotes/origin/main", baseHead);
 
 			// 4. Unreadable `/proc` (simulating EACCES / permission failure during quiescence): MUST fail closed (`quiesce_unsupported`), NEVER return "0 processes" and delete!
 			if (process.platform === "linux" && process.getuid?.() !== 0) {

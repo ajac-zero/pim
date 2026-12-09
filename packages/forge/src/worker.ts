@@ -1276,7 +1276,7 @@ export class ForgeWorker {
 			// Provider trouble, a rate limit, a dropped connection: the turn is tried again after a wait (once; a rate limit more often) before it counts as failed.
 			const plan = r.outcome === "failed" && !(t.budgetUsd !== null && t.spentUsd + (r.costUsd ?? 0) >= t.budgetUsd) ? retryPlan(operationId, r.detail, this.d.retryDelayMs) : null;
 			if (plan) {
-				const retryAt = Date.now() + plan.delayMs;
+				const retryAt = Math.ceil(Date.now() + Math.max(0, Math.trunc(plan.delayMs)));
 				await store.enqueueInbox(q, t.threadId, `retry-${root}-${plan.attempt}`, "retry", { prompt: "Continue where you left off.", notBefore: retryAt });
 				await store.appendEvent(q, t.threadId, { kind: "thread.retrying", data: { operationId, error: (r.detail ?? "error").slice(0, 500), retryAt, attempt: plan.attempt } });
 				await store.setState(q, t.threadId, "idle", "retrying", (r.detail ?? "error").slice(0, 500));

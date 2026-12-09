@@ -144,8 +144,16 @@ function ledgerDetail(data: object | undefined): { model?: string; cacheReadToke
 
 export type EventInput = { kind: string; role?: string | null; data?: object; costUsd?: number; tokensIn?: number; tokensOut?: number; sourceCursor?: string | null };
 
-/** An inbox row is due unless it asks to wait (a turn's retry names the time, in ms since the epoch, in `notBefore`). */
-export const DUE = "coalesce((payload ->> 'notBefore')::bigint, 0) <= (extract(epoch from now()) * 1000)::bigint";
+/**
+ * An inbox row is due unless it asks to wait (a turn's retry names the time, in ms since the epoch, in `notBefore`).
+ * Accepts integer and legacy fractional numeric timestamps without crashing on `::bigint`; malformed, negative, scientific-notation, extreme, or non-finite values fail closed (`false`, quarantined rather than crashing global dispatch or triggering early).
+ */
+export const DUE = `(case
+	when (payload -> 'notBefore') is null or jsonb_typeof(payload -> 'notBefore') = 'null' then true
+	when jsonb_typeof(payload -> 'notBefore') in ('number', 'string') and (payload ->> 'notBefore') ~ '^[0-9]{1,18}(\\.[0-9]+)?$'
+		then (payload ->> 'notBefore')::numeric <= (extract(epoch from now()) * 1000)
+	else false
+end)`;
 
 export type OutboxTopic = "projection" | "wake" | "cost_ledger";
 
@@ -362,9 +370,16 @@ export class ForgeStore {
 		return (r.rowCount ?? 0) > 0;
 	}
 
-	/** Queues an input for the thread; the same operation id again is the same input. */
+	/** Queues an input for the thread; the same operation id again is the same input. Normalizes finite numeric `notBefore` delays to integer ms so fractional timestamps are never newly written. */
 	async enqueueInbox(q: Queryable, threadId: string, operationId: string, kind: string, payload: object = {}): Promise<boolean> {
-		const r = await q.query("insert into pim_forge.forge_inbox (thread_id, operation_id, kind, payload) values ($1,$2,$3,$4) on conflict (thread_id, operation_id) do nothing", [threadId, operationId, kind, payload]);
+		let stored: object = payload;
+		if (payload && typeof payload === "object" && Object.prototype.hasOwnProperty.call(payload, "notBefore")) {
+			const raw = (payload as Record<string, unknown>).notBefore;
+			if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= Number.MAX_SAFE_INTEGER) {
+				stored = { ...(payload as Record<string, unknown>), notBefore: Math.ceil(raw) };
+			}
+		}
+		const r = await q.query("insert into pim_forge.forge_inbox (thread_id, operation_id, kind, payload) values ($1,$2,$3,$4) on conflict (thread_id, operation_id) do nothing", [threadId, operationId, kind, stored]);
 		return (r.rowCount ?? 0) > 0;
 	}
 

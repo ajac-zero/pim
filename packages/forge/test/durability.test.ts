@@ -1,7 +1,7 @@
 // End-to-end durability and credential-lifetime regressions through the composed Forge, ForgeWorker, prepareCheckout, gitBroker, CodingBoxWorkspaceProvider, and real workspace-agentd stack.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -377,6 +377,16 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 		});
 		expect((await compute.exec(hCloneInterrupt, ["git", "rev-parse", "refs/heads/side-after-interrupt"], { cwd: repo1 })).stdout.trim()).toBe(sideSha);
 		await compute.exec(hCloneInterrupt, ["git", "branch", "-D", "side-after-interrupt"], { cwd: repo1 });
+
+		// 3h. Interrupted restore with a NEW annotated local tag on `baseSha` (target commit is on origin, but the tag object/message/ref is unique local state):
+		//     MUST FAIL CLOSED and preserve the annotated tag object + message!
+		await compute.exec(hCloneInterrupt, ["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid", "tag", "-a", "v-annotated-base", "-m", "unique release notes on base", t.baseSha!], { cwd: repo1 });
+		await expect(prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t))).rejects.toMatchObject({
+			code: "restore_failed",
+			reason: "backup_inconsistent",
+		});
+		expect((await compute.exec(hCloneInterrupt, ["git", "cat-file", "-p", "refs/tags/v-annotated-base"], { cwd: repo1 })).stdout).toContain("unique release notes on base");
+		await compute.exec(hCloneInterrupt, ["git", "tag", "-d", "v-annotated-base"], { cwd: repo1 });
 
 		// 4. Retained failed workspace after restore_failed (missing backup + unmarked base clone) MUST continue failing on retry, never silently returning base.
 		await ws1.remove(`${repo1}/.git/${RESTORE_IN_PROGRESS_FILE}`);
@@ -1714,6 +1724,7 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 				// Wait for background process to finish writing `bg-file.ts` and exit, then reap backs up `bg-file.ts` cleanly!
 				const bgPid = Number(readFileSync(join(wdBg, "bg.pid"), "utf8").trim());
 				const bgDeadline = Date.now() + 3000;
+				let reapedBg = false;
 				while (Date.now() < bgDeadline) {
 					let alive = true;
 					try {
@@ -1721,11 +1732,16 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 					} catch {
 						alive = false;
 					}
-					if (!alive && existsSync(join(wdBg, "bg-file.ts"))) break;
-					await new Promise((r) => setTimeout(r, 30));
+					if (!alive && existsSync(join(wdBg, "bg-file.ts"))) {
+						s.advance(1000);
+						if ((await wBg.reap()).includes(tBg)) {
+							reapedBg = true;
+							break;
+						}
+					}
+					await new Promise((r) => setTimeout(r, 40));
 				}
-				s.advance(1000);
-				expect(await wBg.reap()).toContain(tBg);
+				expect(reapedBg).toBe(true);
 				const hCheckBg = await s.sandboxes.create(`${tBg}-check`, {});
 				await prepareStrict((await s.store.get(tBg))!, hCheckBg);
 				expect(readFileSync(join(s.sandboxes.workdir(hCheckBg), "bg-file.ts"), "utf8")).toBe("bg-data\n");
@@ -1996,6 +2012,29 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 			expect((await s.store.get(tBranch))!.provisioning.autosaveFailure.code).toBe("unbacked_local_refs");
 			expect(runGit(dirBranch, "rev-parse", "refs/tags/local-unique-tag")).toBe(taggedSha);
 
+			// 3b. NEW annotated local tag pointing directly at `baseSha` (an existing remote commit, so `rev-list --not --remotes` is 0, yet the tag object/message/ref is unique local work!):
+			//     MUST retain (`unbacked_local_refs`) rather than silently dropping the annotated tag object!
+			runGit(dirBranch, "tag", "-d", "local-unique-tag");
+			const baseHead = runGit(dirBranch, "rev-parse", "HEAD");
+			runGit(dirBranch, "tag", "-a", "annotated-on-base", "-m", "unique tag message on base commit", baseHead);
+			const tagObjSha = runGit(dirBranch, "rev-parse", "refs/tags/annotated-on-base");
+			expect(tagObjSha).not.toBe(baseHead);
+			s.advance(10_000);
+			expect(await w.reap()).not.toContain(tBranch);
+			expect((await s.store.get(tBranch))!.provisioning.autosaveFailure.code).toBe("unbacked_local_refs");
+			expect(runGit(dirBranch, "cat-file", "-p", "refs/tags/annotated-on-base")).toContain("unique tag message on base commit");
+
+			// 3c. A distinct local branch matching a cached `refs/remotes/origin/*` pointer MUST NOT be treated as durably backed up: reap retains (`unbacked_local_refs`)!
+			runGit(dirBranch, "tag", "-d", "annotated-on-base");
+			runGit(dirBranch, "update-ref", "refs/remotes/origin/cached-only", baseHead);
+			runGit(dirBranch, "branch", "cached-only", baseHead);
+			s.advance(10_000);
+			expect(await w.reap()).not.toContain(tBranch);
+			expect((await s.store.get(tBranch))!.provisioning.autosaveFailure.code).toBe("unbacked_local_refs");
+			expect(runGit(dirBranch, "rev-parse", "refs/heads/cached-only")).toBe(baseHead);
+			runGit(dirBranch, "branch", "-D", "cached-only");
+			runGit(dirBranch, "update-ref", "-d", "refs/remotes/origin/cached-only");
+
 			// 4. Unreadable `/proc` (simulating EACCES / permission failure during quiescence): MUST fail closed (`quiesce_unsupported`), NEVER return "0 processes" and delete!
 			if (process.platform === "linux" && process.getuid?.() !== 0) {
 				const badProc = join(s.dir, `bad-proc-${++n}`);
@@ -2014,6 +2053,70 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 					expect(existsSync(join(restrictedSandboxes.workdir(hProc), "must-survive.ts"))).toBe(true);
 				} finally {
 					chmodSync(badProc, 0o700);
+				}
+
+				// 5. Transient injected `/proc` failure during LocalSandboxProvider subreaper sibling poll + later recovery:
+				//    Supervisor MUST NOT exit on unknown `/proc` errors; stealth writer (`env: {}`, `cwd: '/'`) stays tracked across recovery and its output is backed up after exit!
+				const transBlocked = join(s.dir, `trans-blocked-proc-${++n}`);
+				const transLink = join(s.dir, `trans-proc-link-${n}`);
+				const releaseFile = join(s.dir, `trans-release-${n}`);
+				mkdirSync(transBlocked, { recursive: true });
+				chmodSync(transBlocked, 0o000);
+				symlinkSync("/proc", transLink);
+				const swapProc = (target: string) => {
+					const tmpLink = `${transLink}.tmp.${Math.random().toString(16).slice(2)}`;
+					symlinkSync(target, tmpLink);
+					renameSync(tmpLink, transLink);
+				};
+				try {
+					const transSandboxes = new LocalSandboxProvider(join(s.dir, `sb-trans-proc-${n}`), { procRoot: transLink });
+					const { threadId: tTrans } = await s.forge.start(ada, startReq(`trans-proc-${++n}`, { harness: "claude-code" }));
+					const wTrans = s.worker({ compute: transSandboxes, turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) }, backupBackoffMs: 100 });
+					await wTrans.step(tTrans);
+					const hTrans = (await s.store.get(tTrans))!.workspaceRef;
+					const workTrans = transSandboxes.workdir(hTrans);
+					runGit(workTrans, "clone", s.bare, ".");
+					const tRow = (await s.store.get(tTrans))!;
+					runGit(workTrans, "checkout", "-q", "-b", tRow.branch!);
+					const absOut = join(workTrans, "after-transient-local-proc.ts");
+					const spawnRes = await transSandboxes.exec(hTrans, [
+						"node",
+						"-e",
+						`const c = require("node:child_process").spawn("/bin/sh", ["-c", "while [ ! -f '${releaseFile}' ]; do sleep 0.05; done; printf 'export const survived = 1;\\n' > '${absOut}'"], { cwd: "/", env: {}, detached: true, stdio: "ignore" }); c.unref();`,
+					]);
+					expect(spawnRes.code).toBe(0);
+
+					// Inject transient `/proc` EACCES during multiple 40ms sibling-poll ticks, then recover while stealth writer is STILL alive!
+					swapProc(transBlocked);
+					await new Promise((r) => setTimeout(r, 250));
+					swapProc("/proc");
+					await new Promise((r) => setTimeout(r, 80));
+
+					s.advance(121_000);
+					// Reap MUST STILL fail closed (`workspace_busy`) because `tini` stayed alive across the transient `/proc` error!
+					expect(await wTrans.reap()).not.toContain(tTrans);
+					expect((await s.store.get(tTrans))!.provisioning.autosaveFailure.code).toBe("workspace_busy");
+					expect((await s.store.get(tTrans))!.workspaceRef).toBeTruthy();
+
+					// Release stealth writer -> writes `after-transient-local-proc.ts` and exits -> reap backs it up and destroys cleanly!
+					writeFileSync(releaseFile, "go\n");
+					const deadline = Date.now() + 6000;
+					while (Date.now() < deadline) {
+						if (existsSync(absOut)) {
+							s.advance(5000);
+							if ((await wTrans.reap()).includes(tTrans)) break;
+						}
+						await new Promise((r) => setTimeout(r, 80));
+					}
+					expect((await s.store.get(tTrans))!.workspaceRef).toBeNull();
+					const savedTrans = (await s.pool.query("select head_sha, manifest from pim_forge.forge_autosaves where thread_id = $1", [tTrans])).rows[0];
+					expect(savedTrans).toBeTruthy();
+					expect(savedTrans.manifest.untrackedCount).toBeGreaterThanOrEqual(1);
+				} finally {
+					chmodSync(transBlocked, 0o700);
+					try {
+						unlinkSync(releaseFile);
+					} catch {}
 				}
 			}
 		} finally {

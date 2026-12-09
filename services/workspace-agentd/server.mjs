@@ -198,18 +198,18 @@ export async function createAgentd(config) {
 		if (process.platform !== 'linux' || !tiniPath) {
 			throw new HttpError(409, 'quiesce_unverifiable', 'Safe workspace quiescence requires Linux with tini subreaper support; retaining workspace')
 		}
-		const liveReapers = sessionReapers.get(id)?.size ?? 0
-		if (liveReapers > 0) return liveReapers
-		const prefix = `${rootDir}${path.sep}`
-		const homeMarker = `HOME=${rootDir}\0`
-		const tmpMarker = `TMPDIR=${path.join(rootDir, '.tmp')}\0`
-		const myUid = typeof process.getuid === 'function' ? process.getuid() : null
 		let entries
 		try {
 			entries = await fs.readdir(procRoot)
 		} catch (err) {
 			throw new HttpError(409, 'quiesce_unverifiable', `Cannot read ${procRoot} to verify process quiescence (${err?.code ?? err?.message}); retaining workspace`)
 		}
+		const liveReapers = sessionReapers.get(id)?.size ?? 0
+		if (liveReapers > 0) return liveReapers
+		const prefix = `${rootDir}${path.sep}`
+		const homeMarker = `HOME=${rootDir}\0`
+		const tmpMarker = `TMPDIR=${path.join(rootDir, '.tmp')}\0`
+		const myUid = typeof process.getuid === 'function' ? process.getuid() : null
 		const isGone = (err) => err?.code === 'ENOENT' || err?.code === 'ESRCH'
 		let count = 0
 		for (const name of entries) {
@@ -534,6 +534,12 @@ export async function createAgentd(config) {
 		}
 	})
 	server.requestTimeout = 0
+	server.on('close', () => {
+		for (const set of sessionReapers.values()) {
+			for (const r of set) r.killAll?.()
+		}
+		sessionReapers.clear()
+	})
 	return server
 }
 

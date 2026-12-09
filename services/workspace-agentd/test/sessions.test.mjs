@@ -353,7 +353,11 @@ describe('sessions', () => {
 		for (const c of createdAll) assert.equal(c.instanceId, firstId)
 
 		// 2. Strict unfreeze requires exact matching token + instanceId; raw DELETE without force=1 cannot bypass an active freeze!
-		const q1 = await (await api('/sessions/first-race/quiesce', { method: 'POST' })).json()
+		const q1Res = await api('/sessions/first-race/quiesce', { method: 'POST' })
+		assert.equal(q1Res.status, 200)
+		const q1 = await q1Res.json()
+		assert.ok(q1.token)
+		assert.equal(q1.instanceId, firstId)
 		assert.equal((await api('/sessions/first-race/unfreeze', { method: 'POST' })).status, 400)
 		assert.equal((await api('/sessions/first-race/unfreeze?token=wrong', { method: 'POST' })).status, 409)
 		assert.equal((await api(`/sessions/first-race/unfreeze?token=${encodeURIComponent(q1.token)}&instanceId=wrong`, { method: 'POST' })).status, 409)
@@ -384,8 +388,14 @@ describe('sessions', () => {
 		const raceBase = `http://127.0.0.1:${raceSrv.address().port}`
 		const raceApi = (p, init = {}) => fetch(`${raceBase}${p}`, { ...init, headers: { authorization: `Bearer ${TOKEN}`, ...init.headers } })
 		try {
-			const s1 = await (await raceApi('/sessions/same-id', { method: 'POST' })).json()
-			const q = await (await raceApi('/sessions/same-id/quiesce', { method: 'POST' })).json()
+			const s1Res = await raceApi('/sessions/same-id', { method: 'POST' })
+			assert.equal(s1Res.status, 200)
+			const s1 = await s1Res.json()
+			const qRes = await raceApi('/sessions/same-id/quiesce', { method: 'POST' })
+			assert.equal(qRes.status, 200)
+			const q = await qRes.json()
+			assert.ok(q.token)
+			assert.equal(q.instanceId, s1.instanceId)
 			// Start safe DELETE (pauses right before fs.rm inside per-session lock).
 			const delP = raceApi(`/sessions/same-id?safe=1&quiesceToken=${encodeURIComponent(q.token)}&instanceId=${encodeURIComponent(q.instanceId)}`, { method: 'DELETE' })
 			await pausedPromise
@@ -478,6 +488,75 @@ describe('sessions', () => {
 		} finally {
 			await new Promise((r) => noTiniSrv.close(r))
 			await fs.rm(noTiniTmp, { recursive: true, force: true })
+		}
+
+		// 4. Transient /proc failure during subreaper sibling poll MUST keep tini alive (tri-state unknown != none) so stealth child containment survives recovery!
+		if (process.platform === 'linux' && process.getuid?.() !== 0) {
+			const transTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'agentd-proc-transient-'))
+			const blockedProc = path.join(transTmp, 'blocked-proc')
+			const procLink = path.join(transTmp, 'proc-link')
+			const releaseFile = path.join(transTmp, 'release')
+			await fs.mkdir(blockedProc, { mode: 0o000 })
+			await fs.symlink('/proc', procLink)
+			const swapLink = async (target) => {
+				const tmpLink = `${procLink}.tmp.${Math.random().toString(16).slice(2)}`
+				await fs.symlink(target, tmpLink)
+				await fs.rename(tmpLink, procLink)
+			}
+			const transSrv = await createAgentd({ token: TOKEN, root: transTmp, sessionsRoot: path.join(transTmp, 'sessions'), procRoot: procLink })
+			await new Promise((r) => transSrv.listen(0, '127.0.0.1', r))
+			const transBase = `http://127.0.0.1:${transSrv.address().port}`
+			const transApi = (p, init = {}) => fetch(`${transBase}${p}`, { ...init, headers: { authorization: `Bearer ${TOKEN}`, ...init.headers } })
+			try {
+				const sRes = await transApi('/sessions/trans-bg', { method: 'POST' })
+				assert.equal(sRes.status, 200)
+				const s = await sRes.json()
+				const targetAbs = path.join(s.root, 'after-transient-proc.txt')
+				const spawnRes = await transApi('/sessions/trans-bg/exec', {
+					method: 'POST',
+					body: JSON.stringify({
+						cmd: [
+							'node',
+							'-e',
+							`const c = require("node:child_process").spawn("/bin/sh", ["-c", "while [ ! -f '${releaseFile}' ]; do sleep 0.05; done; printf 'survived-proc-glitch\\n' > '${targetAbs}'"], { cwd: "/", env: {}, detached: true, stdio: "ignore" }); c.unref();`,
+						],
+						timeoutMs: 5000,
+					}),
+				})
+				assert.equal(spawnRes.status, 200)
+				await spawnRes.text()
+
+				// Inject transient /proc EACCES spanning multiple 40ms sibling-poll ticks while stealth writer is still alive!
+				await swapLink(blockedProc)
+				await new Promise((r) => setTimeout(r, 250))
+				// Recover /proc while stealth writer is STILL alive: tini must still be alive and holding subreaper ownership!
+				await swapLink('/proc')
+				await new Promise((r) => setTimeout(r, 80))
+
+				const qBusyAfterRecovery = await transApi('/sessions/trans-bg/quiesce', { method: 'POST' })
+				assert.equal(qBusyAfterRecovery.status, 409)
+				assert.equal((await qBusyAfterRecovery.json()).error, 'session_busy')
+
+				// Release stealth writer -> writes unique file and exits -> subreaper proves zero children -> quiesce now succeeds!
+				await fs.writeFile(releaseFile, 'go\n')
+				assert.ok(await until(async () => (await transApi('/sessions/trans-bg/file?path=after-transient-proc.txt')).status === 200, 3000))
+				assert.equal((await (await transApi('/sessions/trans-bg/file?path=after-transient-proc.txt')).text()).trim(), 'survived-proc-glitch')
+				assert.ok(
+					await until(async () => {
+						const r = await transApi('/sessions/trans-bg/quiesce', { method: 'POST' })
+						if (r.status === 200) {
+							const q = await r.json()
+							await transApi(`/sessions/trans-bg/unfreeze?token=${encodeURIComponent(q.token)}&instanceId=${encodeURIComponent(q.instanceId)}`, { method: 'POST' })
+							return true
+						}
+						return false
+					}, 3000),
+				)
+			} finally {
+				await fs.chmod(blockedProc, 0o700).catch(() => {})
+				await new Promise((r) => transSrv.close(r))
+				await fs.rm(transTmp, { recursive: true, force: true })
+			}
 		}
 	})
 })

@@ -18,23 +18,32 @@ const send = (o) => { if (!ctrlOut.writableEnded && !ctrlOut.destroyed) ctrlOut.
 const procRoot = spec.procRoot || "/proc";
 const tiniPid = process.ppid;
 const myPid = process.pid;
-const hasSiblings = () => {
-  if (tiniPid <= 1) return false;
+const checkSiblings = () => {
+  if (tiniPid <= 1) return "unknown";
   let entries;
-  try { entries = fs.readdirSync(procRoot); } catch { return false; }
+  try { entries = fs.readdirSync(procRoot); } catch { return "unknown"; }
+  let sawUnknown = false;
   for (const name of entries) {
     if (!/^\\d+$/.test(name)) continue;
     const pid = Number(name);
     if (pid === myPid || pid === tiniPid) continue;
+    let stat;
     try {
-      const stat = fs.readFileSync(procRoot + "/" + name + "/stat", "utf8");
-      const rp = stat.lastIndexOf(")");
-      if (rp < 0) continue;
-      const fields = stat.slice(rp + 2).split(" ");
-      if (Number(fields[1]) === tiniPid && fields[0] !== "Z") return true;
-    } catch {}
+      stat = fs.readFileSync(procRoot + "/" + name + "/stat", "utf8");
+    } catch (err) {
+      if (err && (err.code === "ENOENT" || err.code === "ESRCH")) continue;
+      sawUnknown = true;
+      continue;
+    }
+    const rp = stat.lastIndexOf(")");
+    if (rp < 0) { sawUnknown = true; continue; }
+    const fields = stat.slice(rp + 2).split(" ");
+    const state = fields[0];
+    const ppid = Number(fields[1]);
+    if (!state || !Number.isFinite(ppid)) { sawUnknown = true; continue; }
+    if (ppid === tiniPid && state !== "Z") return "present";
   }
-  return false;
+  return sawUnknown ? "unknown" : "none";
 };
 const child = spawn(spec.cmd[0], spec.cmd.slice(1), { cwd: spec.cwd, env: spec.env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
 child.once("error", (e) => { send({ type: "error", message: String(e) }); ctrlOut.end(() => process.exit(1)); });
@@ -46,12 +55,13 @@ child.once("spawn", () => {
 child.stdout.on("data", (d) => send({ type: "stdout", data: d.toString("utf8") }));
 child.stderr.on("data", (d) => send({ type: "stderr", data: d.toString("utf8") }));
 child.once("close", (code) => {
-  const hasBackground = hasSiblings();
+  const status = checkSiblings();
+  const hasBackground = status !== "none";
   send({ type: "close", code: code ?? null, hasBackground });
   ctrlOut.end(() => {
     try { fs.closeSync(4); } catch {}
-    if (!hasBackground) process.exit(0);
-    const t = setInterval(() => { if (!hasSiblings()) { clearInterval(t); process.exit(0); } }, 40);
+    if (status === "none") process.exit(0);
+    const t = setInterval(() => { if (checkSiblings() === "none") { clearInterval(t); process.exit(0); } }, 40);
   });
 });
 `;
@@ -252,6 +262,14 @@ export class LocalSandboxProvider implements ComputeProvider {
 		return this.withTagLock(handle.tag, async () => {
 			const tag = handle.tag;
 			if (this.frozen.has(tag)) throw new WorkspaceBusyError("session_frozen", `Local sandbox ${tag} is already frozen`);
+			if (process.platform !== "linux" || !this.tiniPath) {
+				throw new WorkspaceBusyError("quiesce_unverifiable", "Safe workspace quiescence requires Linux with tini subreaper support; retaining workspace");
+			}
+			try {
+				await fsp.readdir(this.procRoot);
+			} catch (err: any) {
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot read ${this.procRoot} to verify process quiescence (${err?.code ?? err?.message}); retaining workspace`);
+			}
 			if ((this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0 || (this.activeReapers.get(tag)?.size ?? 0) > 0) {
 				throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has active commands, file writes, or background processes`);
 			}

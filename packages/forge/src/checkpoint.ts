@@ -450,7 +450,7 @@ async function computeFreshWorktreeTree(
 export async function inspectWorkspaceState(
 	d: CheckpointDeps & { maxSnapshotFileBytes?: number; maxSnapshotUntrackedBytes?: number },
 	handle: ComputeHandle,
-	t: Pick<ThreadRow, "threadId" | "baseSha">,
+	t: Pick<ThreadRow, "threadId" | "baseSha"> & { ref?: string | null },
 ): Promise<GitWorkspaceInspection> {
 	const repoDir = await repoDirOf(d.compute, handle, d.repoDir);
 	const dirState = await probeRepoDir(d, handle, repoDir);
@@ -567,41 +567,40 @@ export async function inspectWorkspaceState(
 		if (mb.code === 0 && SHA40.test(mb.stdout.trim())) baseSha = mb.stdout.trim();
 	}
 
-	// Inspect ALL local branches, tags, and stash entries so named local work not covered by HEAD or origin is never silently dropped on destruction.
-	const refsRes = await gitIn(d, handle, ["for-each-ref", "--format=%(objectname)\t%(refname)", "refs/heads", "refs/tags", "refs/stash", "refs/remotes"], 30_000);
+	// Inspect ALL local branches, tags, and stash entries so named local work (including annotated or lightweight tags on baseSha and non-baseline side branches) is never silently dropped by a HEAD-only backup.
+	// Never equate arbitrary cached `refs/remotes/*` pointers with durable backup of distinct local objects/refs.
+	const originHeadSym = await gitIn(d, handle, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"], 15_000);
+	const originDefaultBranch = originHeadSym.code === 0 && originHeadSym.stdout.trim().startsWith("origin/") ? originHeadSym.stdout.trim().slice("origin/".length) : null;
+	const refsRes = await gitIn(d, handle, ["for-each-ref", "--format=%(objecttype)\t%(objectname)\t%(refname)", "refs/heads", "refs/tags", "refs/stash"], 30_000);
 	if (refsRes.code !== 0) throw new AutosaveError("git_failed", `Couldn't inspect repository refs: ${(refsRes.stderr || refsRes.stdout).trim().slice(0, 200)}`);
-	const remoteOriginHeads = new Map<string, string>();
-	const localRefEntries: { ref: string; sha: string }[] = [];
+	const localRefEntries: { type: string; ref: string; sha: string }[] = [];
 	for (const line of refsRes.stdout.split("\n")) {
 		if (!line.trim()) continue;
-		const [sha, ref] = line.split("\t");
-		if (!sha || !ref) continue;
-		if (ref.startsWith("refs/remotes/origin/")) {
-			remoteOriginHeads.set(ref.slice("refs/remotes/origin/".length), sha);
-		} else if (ref.startsWith("refs/heads/") || ref.startsWith("refs/tags/") || ref === "refs/stash") {
-			localRefEntries.push({ ref, sha });
-		}
+		const [type, sha, ref] = line.split("\t");
+		if (!type || !sha || !ref) continue;
+		localRefEntries.push({ type, ref, sha });
 	}
 	const unbackedLocalRefs: string[] = [];
 	const localRefsSnapshot: string[] = [];
-	for (const { ref, sha } of localRefEntries.sort((a, b) => a.ref.localeCompare(b.ref))) {
-		localRefsSnapshot.push(`${ref}=${sha}`);
+	for (const { type, ref, sha } of localRefEntries.sort((a, b) => a.ref.localeCompare(b.ref))) {
+		localRefsSnapshot.push(`${ref}=${type}:${sha}`);
 		if (ref === "refs/stash") {
+			unbackedLocalRefs.push(ref);
+			continue;
+		}
+		if (ref.startsWith("refs/tags/")) {
+			// HEAD-only bundles do not archive or restore local tag refs or annotated tag objects (tagger/message/signature), even when pointing at baseSha; conservatively retain all unsupported tags.
 			unbackedLocalRefs.push(ref);
 			continue;
 		}
 		if (ref.startsWith("refs/heads/")) {
 			const name = ref.slice("refs/heads/".length);
-			// The active branch at HEAD is backed up by HEAD + manifest.branch; a local branch matching origin/<name> is already on the remote.
+			// The active branch at HEAD is backed up by HEAD + manifest.branch.
 			if (name === branch && sha === headSha) continue;
-			if (remoteOriginHeads.get(name) === sha) continue;
+			// The unmodified clone default branch (or thread starting ref) still sitting at the recorded baseSha carries no distinct local user state.
+			if (baseSha !== null && sha === baseSha && ((originDefaultBranch !== null && name === originDefaultBranch) || (t.ref && name === t.ref))) continue;
 			unbackedLocalRefs.push(ref);
 			continue;
-		}
-		if (ref.startsWith("refs/tags/")) {
-			// A tag whose target commit is not reachable from any remote ref is unique local state not captured by HEAD-only bundles.
-			const unique = await gitIn(d, handle, ["rev-list", "--count", `${ref}^{commit}`, "--not", "--remotes"], 15_000);
-			if (unique.code !== 0 || Number(unique.stdout.trim()) > 0) unbackedLocalRefs.push(ref);
 		}
 	}
 

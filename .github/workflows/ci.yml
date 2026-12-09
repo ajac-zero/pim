@@ -103,6 +103,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends tini
       - run: |
           globs=""
           for daemon in $(printf '%s' "$SCOPE" | jq -r '.daemons[]'); do
@@ -163,7 +164,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      # The packages' tests run against a real PostgreSQL and NATS; a missing binary fails them rather than skipping them.
+      # The packages' tests run against a real PostgreSQL and NATS, and Forge/agentd quiescence requires tini subreaper support; a missing binary fails them rather than skipping them.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends tini
       - run: packages/runtime/scripts/ensure-postgres.sh
       - run: packages/server/scripts/ensure-nats.sh
       - run: |
@@ -183,6 +185,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends tini
       - run: packages/runtime/scripts/ensure-postgres.sh
       - run: packages/server/scripts/ensure-nats.sh
       - run: pnpm test:packages:server

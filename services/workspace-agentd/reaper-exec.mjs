@@ -19,29 +19,44 @@ const procRoot = spec.procRoot || '/proc'
 const tiniPid = process.ppid
 const myPid = process.pid
 
-const hasReparentedSiblings = () => {
-	if (tiniPid <= 1) return false
+// Tri-state sibling check: `'present'` (proven live reparented descendant), `'none'` (positively proven zero reparented descendants), or `'unknown'` (unreadable /proc or stat permission/parse error).
+// NEVER returns `'none'` on error: on `'unknown'` the subreaper stays alive so kernel PR_SET_CHILD_SUBREAPER containment is never discarded during a transient /proc failure.
+const checkReparentedSiblings = () => {
+	if (tiniPid <= 1) return 'unknown'
 	let entries
 	try {
 		entries = fs.readdirSync(procRoot)
 	} catch {
-		return false
+		return 'unknown'
 	}
+	let sawUnknown = false
 	for (const name of entries) {
 		if (!/^\d+$/.test(name)) continue
 		const pid = Number(name)
 		if (pid === myPid || pid === tiniPid) continue
+		let stat
 		try {
-			const stat = fs.readFileSync(`${procRoot}/${name}/stat`, 'utf8')
-			const rp = stat.lastIndexOf(')')
-			if (rp < 0) continue
-			const fields = stat.slice(rp + 2).split(' ')
-			const state = fields[0]
-			const ppid = Number(fields[1])
-			if (ppid === tiniPid && state !== 'Z') return true
-		} catch {}
+			stat = fs.readFileSync(`${procRoot}/${name}/stat`, 'utf8')
+		} catch (err) {
+			if (err?.code === 'ENOENT' || err?.code === 'ESRCH') continue
+			sawUnknown = true
+			continue
+		}
+		const rp = stat.lastIndexOf(')')
+		if (rp < 0) {
+			sawUnknown = true
+			continue
+		}
+		const fields = stat.slice(rp + 2).split(' ')
+		const state = fields[0]
+		const ppid = Number(fields[1])
+		if (!state || !Number.isFinite(ppid)) {
+			sawUnknown = true
+			continue
+		}
+		if (ppid === tiniPid && state !== 'Z') return 'present'
 	}
-	return false
+	return sawUnknown ? 'unknown' : 'none'
 }
 
 const child = spawn(spec.cmd[0], spec.cmd.slice(1), {
@@ -107,15 +122,16 @@ child.once('exit', () => {
 })
 
 child.once('close', (code, signal) => {
-	const hasBackground = hasReparentedSiblings()
+	const status = checkReparentedSiblings()
+	const hasBackground = status !== 'none'
 	send({ type: 'close', code: code ?? null, signal: signal ?? null, hasBackground })
 	ctrlOut.end(() => {
 		try {
 			fs.closeSync(4)
 		} catch {}
-		if (!hasBackground) process.exit(0)
+		if (status === 'none') process.exit(0)
 		const timer = setInterval(() => {
-			if (!hasReparentedSiblings()) {
+			if (checkReparentedSiblings() === 'none') {
 				clearInterval(timer)
 				process.exit(0)
 			}

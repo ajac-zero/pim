@@ -421,7 +421,7 @@ export async function prepareCheckout(
  * Fail-closed preservation guarantees (even when retrying after an interrupted restore):
  * - Fetches bundle objects read-only into temporary refs BEFORE mutating HEAD, index, or any working-tree file.
  * - Refuses to overwrite ANY non-regenerable gitignored file whose path collides with an incoming restored path.
- * - Never runs blanket `git clean -fd` or destructive `git checkout -f` over unknown bytes: every modified or untracked file currently on disk must be cryptographically proven (`blob sha1`) to match `{ currentHead, baselineHead, plan.head, worktreeSha, indexSha }`, otherwise fails closed leaving all live bytes untouched.
+ * - Never runs blanket `git clean -fd` or destructive `git checkout -f` over unknown bytes: every modified or untracked file currently on disk (and the full live `.git/index`) must be cryptographically proven (`blob sha1`) to match durably backed `{ baselineHead, plan.head, worktreeSha, indexSha }` trees, otherwise fails closed leaving all live bytes untouched.
  * - Writes `.git/pim-restore-in-progress.json` before mutating the checkout and removes it only after all proofs pass.
  */
 export async function restoreBundleIntoCheckout(
@@ -524,27 +524,29 @@ export async function restoreBundleIntoCheckout(
 		const worktreeSha = plan.manifest?.worktreeSha ?? null;
 		const indexSha = plan.manifest?.indexSha ?? null;
 
-		// Helper: proves whether a commit SHA is durably covered by the backup plan (`plan.head` or its ancestry) or by base/origin remotes — NEVER trusting an arbitrary new local commit!
+		// Helper: proves whether a commit SHA is durably covered by the backup plan (`plan.head` or its ancestry), recorded `baseSha`, or the freshly cloned `origin/HEAD` — NEVER trusting arbitrary cached `refs/remotes/*` pointers or uncovered local commits!
 		const isCommitDurablyCovered = async (sha: string): Promise<boolean> => {
 			if (!SHA40.test(sha)) return false;
 			if (sha === plan.head || (thread.baseSha && sha === thread.baseSha) || (originHead && sha === originHead)) return true;
 			const anc = await exec(["git", "-C", repoDir, "merge-base", "--is-ancestor", sha, plan.head]);
 			if (anc.code === 0) return true;
-			const onRemote = await exec(["git", "-C", repoDir, "rev-list", "--count", sha, "--not", "--remotes"]);
-			if (onRemote.code === 0 && onRemote.stdout.trim() === "0") return true;
 			return false;
 		};
 
-		// 0a. Refuse to rewind a checkout whose HEAD is a new commit not durably covered by the restore snapshot or remote/base!
+		// 0a. Refuse to rewind a checkout whose HEAD is a new commit not durably covered by the restore snapshot or clone baseline!
 		if (currentHead && !(await isCommitDurablyCovered(currentHead))) {
 			throw new RestoreError(
 				"backup_inconsistent",
-				`Existing checkout HEAD ${currentHead.slice(0, 12)} is a new commit not covered by restore snapshot ${plan.head.slice(0, 12)} or origin; refusing to rewind live work`,
+				`Existing checkout HEAD ${currentHead.slice(0, 12)} is a new commit not covered by restore snapshot ${plan.head.slice(0, 12)} or base; refusing to rewind live work`,
 				restoreForensic(thread, plan, "backup_inconsistent"),
 			);
 		}
 
-		// 0b. Refuse to restore over a checkout containing unbacked side branches, unique local tags, or git stashes!
+		// 0b. Refuse to restore over a checkout containing unbacked side branches, any local tags (including annotated tags on baseSha), or git stashes!
+		const activeBranchRes = await exec(["git", "-C", repoDir, "symbolic-ref", "--short", "-q", "HEAD"]);
+		const activeBranch = activeBranchRes.code === 0 ? activeBranchRes.stdout.trim() || null : null;
+		const originHeadSym = await exec(["git", "-C", repoDir, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
+		const originDefaultBranch = originHeadSym.code === 0 && originHeadSym.stdout.trim().startsWith("origin/") ? originHeadSym.stdout.trim().slice("origin/".length) : null;
 		const allLocalRefs = await exec(["git", "-C", repoDir, "for-each-ref", "--format=%(objectname)\t%(refname)", "refs/heads", "refs/tags", "refs/stash"]);
 		if (allLocalRefs.code === 0) {
 			for (const line of allLocalRefs.stdout.split("\n")) {
@@ -554,10 +556,21 @@ export async function restoreBundleIntoCheckout(
 				if (ref === "refs/stash") {
 					throw new RestoreError("backup_inconsistent", "Existing checkout contains local git stash (refs/stash); refusing to overwrite workspace", restoreForensic(thread, plan, "backup_inconsistent"));
 				}
-				if (!(await isCommitDurablyCovered(sha))) {
+				if (ref.startsWith("refs/tags/")) {
 					throw new RestoreError(
 						"backup_inconsistent",
-						`Existing checkout has unbacked local ref ${ref} (${sha.slice(0, 12)}) not covered by restore snapshot or origin; refusing to overwrite workspace`,
+						`Existing checkout contains local tag ${ref} (${sha.slice(0, 12)}) not covered by HEAD restore snapshot; refusing to overwrite workspace`,
+						restoreForensic(thread, plan, "backup_inconsistent"),
+					);
+				}
+				if (ref.startsWith("refs/heads/")) {
+					const name = ref.slice("refs/heads/".length);
+					if (name === activeBranch && (await isCommitDurablyCovered(sha))) continue;
+					const matchesBaseline = (thread.baseSha && sha === thread.baseSha) || (originHead && sha === originHead);
+					if (matchesBaseline && ((originDefaultBranch !== null && name === originDefaultBranch) || (thread.ref && name === thread.ref))) continue;
+					throw new RestoreError(
+						"backup_inconsistent",
+						`Existing checkout has unbacked local branch ${ref} (${sha.slice(0, 12)}) not covered by restore snapshot; refusing to overwrite workspace`,
 						restoreForensic(thread, plan, "backup_inconsistent"),
 					);
 				}

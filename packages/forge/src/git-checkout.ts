@@ -2,7 +2,7 @@
 // When restoring a reprovisioned sandbox from a durable autosave bundle, proves bundle integrity, prerequisites, requested HEAD, checkpoint coverage, and dirty/untracked worktree fidelity before reporting success.
 import { workspaceCredentialHelper, workspaceGitAuthDir } from "@pim/coding/git-broker/workspace-credential";
 import { WORKSPACE_ROOT, workspaceRoot } from "@pim/coding/workspace/types";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	type AutosaveRestorePlan,
 	RestoreError,
@@ -187,8 +187,6 @@ export async function restoreBundleIntoCheckout(
 	repoDir: string,
 	plan: AutosaveRestorePlan,
 ): Promise<void> {
-	const bundle = `${stageRoot}/.pim-restore.bundle`;
-	const verifyIndex = `${stageRoot}/.pim-restore-verify.index`;
 	const exec = (cmd: string[], opts: { env?: Record<string, string>; stdin?: string } = {}) =>
 		d.compute.exec(handle, cmd, { cwd: stageRoot, timeoutMs: 10 * 60_000, ...(opts.env ? { env: opts.env } : {}), ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}) });
 	const fail = (reason: RestoreErrorCode, message: string): never => {
@@ -208,6 +206,14 @@ export async function restoreBundleIntoCheckout(
 			fail("prerequisite_missing", `Incremental autosave prerequisite commit ${prereq} is missing from cloned repository`);
 		}
 	}
+
+	// Stage restore bundle and verification index inside `.git/` so they never appear as untracked files in the working tree (even when `stageRoot === repoDir`).
+	const gitDirRes = await exec(["git", "-C", repoDir, "rev-parse", "--absolute-git-dir"]);
+	const gitDir = gitDirRes.code === 0 ? gitDirRes.stdout.trim() : "";
+	const restoreStageDir = gitDir ? `${gitDir}/pim-restore-${randomBytes(6).toString("hex")}` : stageRoot;
+	const bundle = `${restoreStageDir}/.pim-restore.bundle`;
+	const verifyIndex = `${restoreStageDir}/.pim-restore-verify.index`;
+	if (gitDir) await exec(["mkdir", "-p", restoreStageDir]);
 
 	await ws.writeFile(bundle, plan.bundle, 0o600);
 	try {
@@ -280,11 +286,11 @@ export async function restoreBundleIntoCheckout(
 
 			if (plan.manifest?.worktreeTree) {
 				const env = { GIT_INDEX_FILE: verifyIndex };
-				const seed = await exec(["git", "-C", repoDir, "read-tree", "HEAD"], { env });
+				const seed = await exec(["git", "-C", repoDir, "read-tree", indexSha ?? plan.head], { env });
 				if (seed.code !== 0) fail("worktree_mismatch", "Couldn't verify restored worktree (read-tree failed)");
 				const addTracked = await exec(["git", "-C", repoDir, "add", "-u"], { env });
 				if (addTracked.code !== 0) fail("worktree_mismatch", "Couldn't verify restored worktree (add -u failed)");
-				const st = await exec(["git", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+				const st = await exec(["git", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { env });
 				if (st.code !== 0) fail("worktree_mismatch", "Couldn't verify restored worktree (git status failed)");
 				const untracked = parseUntrackedIncluded(st.stdout);
 				if (untracked.length > 0) {
@@ -301,6 +307,7 @@ export async function restoreBundleIntoCheckout(
 		for (const ref of ["refs/pim-autosave/head", "refs/pim-autosave/worktree", "refs/pim-autosave/index"]) {
 			await exec(["git", "-C", repoDir, "update-ref", "-d", ref]).catch(() => {});
 		}
-		await exec(["rm", "-f", bundle, verifyIndex]).catch(() => {});
+		if (gitDir) await exec(["rm", "-rf", restoreStageDir]).catch(() => {});
+		else await exec(["rm", "-f", bundle, verifyIndex]).catch(() => {});
 	}
 }

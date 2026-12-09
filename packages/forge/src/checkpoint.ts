@@ -568,9 +568,9 @@ async function buildDirtyTrees(
 
 	const tmpIndex = `${stageDir}/snapshot.index`;
 	const env = { GIT_INDEX_FILE: tmpIndex };
-	// Seed the temporary index from HEAD, then overlay tracked edits/deletions and allowed untracked files.
-	const readHead = await gitIn(d, handle, ["read-tree", "HEAD"], 60_000, { env });
-	if (readHead.code !== 0) throw new AutosaveError("git_failed", `Couldn't seed temporary snapshot index: ${(readHead.stderr || readHead.stdout).trim().slice(0, 200)}`);
+	// Seed the temporary index from the staged index tree (so newly staged `A` files are included) or HEAD, then overlay working-tree edits/deletions and allowed untracked files.
+	const readBase = await gitIn(d, handle, ["read-tree", indexTree ?? "HEAD"], 60_000, { env });
+	if (readBase.code !== 0) throw new AutosaveError("git_failed", `Couldn't seed temporary snapshot index: ${(readBase.stderr || readBase.stdout).trim().slice(0, 200)}`);
 	const addTracked = await gitIn(d, handle, ["add", "-u"], 120_000, { env });
 	if (addTracked.code !== 0) throw new AutosaveError("git_failed", `Couldn't stage tracked edits into snapshot index: ${(addTracked.stderr || addTracked.stdout).trim().slice(0, 200)}`);
 	if (info.safeUntracked.length > 0) {

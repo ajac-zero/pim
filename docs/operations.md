@@ -109,7 +109,7 @@ deploy/compose/pim.sh update                # the backend and the interface, on 
 4. `deploy/compose/pim.sh update` (backup, pull both images, switch both pins, recreate the stack, roll both pins back if it does not come up healthy). Caddy, which mounts the changed Caddyfile, and every Pim role are recreated by this one update; interface releases after it are `pim.sh update-web`. If it rolls back, the old pair is running and `.env` names it again.
 5. Nothing to migrate in data: the web host's volume starts empty and is filled by the first start. A page open from before the cutover finds its scripts only if the new web image's release has them (the first release has no earlier releases to draw on); a reload is enough otherwise.
 
-**The host daemon (`hostopsd`).** Its `update` operation runs `pim.sh update`, so it moves both images. Its `deploy` and `rollback` operations of a stack built from source build the backend and the web app from the checked-out commit (`PIM_IMAGE` and `PIM_WEB_IMAGE`, both tags, in `.env`) and bring the stack up: a deploy never runs one commit's backend with another's interface. With `COMPOSE_PROFILES=coding` in `.env` it also rebuilds `pim-workspace:local` from the checkout first (`pim.sh build workspace-image`, which reuses the layers that did not change), because `up` never rebuilds an image that exists; `pim.sh update`, which only pulls images, does not, so after it rebuild the workspace image yourself when `services/workspace-agentd/` changed. It refuses, before building or touching anything, when `PIM_WEB_IMAGE` is missing or is a digest, and it goes back to the previous commit when either build or the health wait fails. Its `restart` and `logs` take the `web` service. After the first cutover, set `PIM_WEB_IMAGE` before the host daemon's next `deploy`.
+**The host daemon (`hostopsd`).** Its `update` operation runs `pim.sh update`, so it moves both images. Its `deploy` and `rollback` operations of a stack built from source build the backend and the web app from the checked-out commit (`PIM_IMAGE` and `PIM_WEB_IMAGE`, both tags, in `.env`) and bring the stack up: a deploy never runs one commit's backend with another's interface. It refuses, before building or touching anything, when `PIM_WEB_IMAGE` is missing or is a digest, and it goes back to the previous commit when either build or the health wait fails. Its `restart` and `logs` take the `web` service. After the first cutover, set `PIM_WEB_IMAGE` before the host daemon's next `deploy`.
 
 A stack built from source: build both images (`docker build -f deploy/Dockerfile.server -t pim:v2 .`, `docker build -f deploy/Dockerfile.web -t pim-web:v2 .`) and set `PIM_IMAGE` and `PIM_WEB_IMAGE`. Kubernetes needs a ReadWriteMany volume for the web Deployment (`deploy/k8s/base/web.yaml`, `storageClassName` there), the new `pim-web` image in the kustomization, and the ingress and network policy of this repository, which route by the same list. Anything else in front of Pim (a proxy of your own) must route the paths in `BACKEND_PATHS` to the backend and everything else to the web host.
 
@@ -273,6 +273,22 @@ It is on a network of its own, `coding-box`, shared only with the gate and forge
 
 1. `init-env.sh` makes `PIM_CODING_BOX_TOKEN` (`pim.sh` adds one to an `.env` that has none; the box refuses to start without it). In `.env` set `PIM_CODING_BOX_URL=http://pim-coding-box:8787`; left empty, the gate and forge roles start as before and use the gateway when it is set.
 2. `COMPOSE_PROFILES=coding-box deploy/compose/pim.sh up -d --build pim-coding-box`, then restart the gate and forge roles. Settings → Coding access, grants and the git broker work as they do with the gateway; Diagnostics shows the box as `coding_box`.
+A deploy rebuilds the box's image (and the gateway's `workspace-image`) from the checkout on every `up` (`pull_policy: build` in `compose.yaml`; Docker's cache makes an unchanged one take seconds) and recreates `pim-coding-box` when its image changed, so a CLI added to `services/workspace-agentd/Dockerfile` reaches the box with the next `pim.sh update` or `deploy`, once the checkout has the commit (the nightly timer pulls it first). Recreating the box ends the commands running in it, which Forge reports as a lost workspace; the session directories, caches and mirrors are on the `pim-coding-box-data` volume and stay. To roll it out by hand at a quiet moment, without touching any other service or the volume:
+
+```sh
+cd <checkout>/deploy/compose && git pull --ff-only
+grep -c ANTIGRAVITY_VERSION ../../services/workspace-agentd/Dockerfile   # must print 1 or more: this checkout has the commit that installs agy
+export COMPOSE_PROFILES=coding-box
+# 1. Commands running in the box now (wait for 0 to keep every turn):
+docker exec pim-pim-coding-box-1 node -e "fetch('http://127.0.0.1:8787/status',{headers:{authorization:'Bearer '+process.env.AGENTD_TOKEN}}).then(r=>r.json()).then(j=>console.log(j.activeExecs))"
+# 2. Build the new image; the running box is not touched. Check it before swapping:
+./pim.sh build pim-coding-box
+docker run --rm --entrypoint agy "$(docker inspect -f '{{.Config.Image}}' pim-pim-coding-box-1)" --version   # 1.5.26
+# 3. Replace only the box (never `down`, `-v` or `--renew-anon-volumes`: they would touch the volume):
+./pim.sh up -d --no-deps --wait pim-coding-box
+docker exec pim-pim-coding-box-1 sh -c 'command -v agy && agy --version'
+```
+
 3. A thread's slot is kept after its turn for `PIM_CODING_IDLE_GRACE_MS` milliseconds (15 minutes with the box, 2 otherwise), so a follow-up turn finds its worktree warm.
 
 ## Deploying apps to celld

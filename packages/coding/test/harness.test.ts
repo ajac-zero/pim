@@ -1433,9 +1433,9 @@ describe("an Antigravity sign-in", () => {
 		}
 	});
 
-	it("says the workspace image lacks agy when the shell cannot find it, which is what an image built before it was added gives", async () => {
+	it("says the coding image lacks agy when the shell cannot find it, which is what an image built before it was added gives", async () => {
 		const { status, logged } = await signIn({ stderr: "sh: 1: agy: not found\n", code: 127 });
-		expect(status).toMatchObject({ state: "failed", url: null, error: "Antigravity didn't print a sign-in URL: `agy` isn't in this deployment's workspace image, which needs rebuilding" });
+		expect(status).toMatchObject({ state: "failed", url: null, error: "Antigravity didn't print a sign-in URL: `agy` isn't installed in the image this deployment runs coding in, which needs rebuilding" });
 		expect(JSON.parse(logged)).toMatchObject({ event: "pim.coding.harness_login_nothing_printed", harness: "antigravity", exit: 127, output: "sh: 1: agy: not found" });
 	});
 

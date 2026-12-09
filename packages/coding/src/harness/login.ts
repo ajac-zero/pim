@@ -239,11 +239,11 @@ export class HarnessLoginFlow {
 		return this.#url !== null && (this.#deps.harness.login?.mode !== "device_code" || this.#userCode !== null);
 	}
 
-	/** Why the command printed no URL or code, in words for the person: a missing program is what a workspace image built before the CLI was added gives (exit 127). */
+	/** Why the command printed no URL or code, in words for the person: a missing program is what a coding image (the workspace image, or pim-coding-box's) built before the CLI was added gives (exit 127). */
 	#whyNothingPrinted(login: CliLogin): string {
 		const exit = this.#exitCode;
 		if (exit === undefined) return `it printed ${this.#output.trim() ? "no URL" : "nothing"} within ${Math.round((this.#deps.urlTimeoutMs ?? 60_000) / 1000)} seconds`;
-		if (exit === 127) return `\`${login.command[0]}\` isn't in this deployment's workspace image, which needs rebuilding`;
+		if (exit === 127) return `\`${login.command[0]}\` isn't installed in the image this deployment runs coding in, which needs rebuilding`;
 		return exit === null ? "it stopped without an exit status" : `it exited ${exit} first`;
 	}
 

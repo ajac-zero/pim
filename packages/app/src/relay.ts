@@ -39,7 +39,23 @@ export class ComputerError extends PimError {
 	}
 }
 
-export type ComputerInfo = { agent: string; hostname: string; platform: string; arch: string; user: string; root: string; browser: string | null; screen: boolean; desktop: boolean; protocol: number; connectedAt: number };
+export type ComputerCapabilityEntry = { status: string; reason?: string };
+export type ComputerInfo = {
+	agent: string;
+	hostname: string;
+	platform: string;
+	arch: string;
+	user: string;
+	root: string;
+	browser: string | null;
+	screen: boolean;
+	desktop: boolean;
+	protocol: number;
+	connectedAt: number;
+	headless?: boolean;
+	availability?: string;
+	capabilities?: Record<string, ComputerCapabilityEntry>;
+};
 export type BrowserLink = { channel?: number; send(data: string): void; close(): void; context?: string; note?: string };
 export type FileEvent = { event: "file_changed"; path: string; [key: string]: unknown } | { event: "watch_error"; path: string; code: string | null };
 
@@ -183,14 +199,26 @@ export class ComputerConnection implements Computer {
 		}
 		if (m.type === "hello") {
 			const h = m as Record<string, unknown>;
+			const capabilities = parseCapabilities(h.capabilities);
 			this.info = {
 				agent: String(h.agent ?? ""), hostname: String(h.hostname ?? ""), platform: String(h.platform ?? ""), arch: String(h.arch ?? ""), user: String(h.user ?? ""), root: String(h.root ?? ""),
 				browser: typeof h.browser === "string" ? h.browser : null, screen: h.screen === true, desktop: h.desktop === true,
 				protocol: typeof h.version === "number" && Number.isInteger(h.version) && h.version > 0 ? h.version : 1, connectedAt: Date.now(),
+				...(typeof h.headless === "boolean" ? { headless: h.headless } : {}),
+				...(typeof h.availability === "string" ? { availability: h.availability } : {}),
+				...(capabilities ? { capabilities } : {}),
 			};
 			this.onHello(this);
 			// The Relay's watches are asked for again; a computer that asks to update reconnects and says hello again.
 			void this.#rewatch();
+		} else if (m.type === "capabilities_update" && this.info) {
+			const u = m as Record<string, unknown>;
+			const capabilities = parseCapabilities(u.capabilities);
+			this.info = {
+				...this.info,
+				...(typeof u.availability === "string" ? { availability: u.availability } : {}),
+				...(capabilities ? { capabilities } : {}),
+			};
 		} else if (m.type === "event") {
 			if ((m.event !== "file_changed" && m.event !== "watch_error") || typeof m.path !== "string") return; // a newer computer's event
 			if (m.event === "watch_error") this.#watching.delete(m.path);
@@ -440,6 +468,18 @@ export class ComputerConnection implements Computer {
 }
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64");
+
+function parseCapabilities(raw: unknown): Record<string, ComputerCapabilityEntry> | undefined {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+	const out: Record<string, ComputerCapabilityEntry> = {};
+	for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+		const entry = value as Record<string, unknown>;
+		if (typeof entry.status !== "string") continue;
+		out[key] = typeof entry.reason === "string" ? { status: entry.status, reason: entry.reason } : { status: entry.status };
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
 
 /** A reply that says no: its failure, as the caller of a local connection would have seen it. */
 function failure(reply: Extract<RelayReply, { ok: false }>, capability: string): Error {

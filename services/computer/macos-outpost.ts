@@ -3,14 +3,20 @@
  *
  * Delegates macOS-only native operations (descriptor-relative no-follow scoped file access via
  * POSIX `openat`/`O_NOFOLLOW`/`fstatat`/`renameat`, Keychain secret lookup, authenticated local
- * IPC with the SwiftUI menu-bar app, permissions, and ScreenCaptureKit/AXUIElement/CGEvent desktop
- * control) to the compiled Swift `pim-outpost-helper`. Never falls back to `realpath`-only checks
- * for scoped files on macOS.
+ * IPC with the SwiftUI menu-bar app, TCC permission inspection, interactive macOS PTY terminals,
+ * agent-owned Chrome discovery, and ScreenCaptureKit/AXUIElement/CGEvent desktop control) to the
+ * compiled Swift `pim-outpost-helper`. Never falls back to `realpath`-only checks for scoped files
+ * on macOS, and never depends on Linux `displayd` or `/proc`.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
+import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { type GuestPty, GuestTerminals } from "./guest-terminal.ts";
+import type { OutpostPermissions } from "./outpost-control.ts";
 
 export type NativeFileConflict = {
 	readonly error: "conflict";
@@ -40,8 +46,16 @@ export type NativeFileOpRequest = {
 	readonly limit?: number;
 };
 
+export type IPCResponse<T = unknown> = {
+	readonly id: string;
+	readonly ok: boolean;
+	readonly result?: T;
+	readonly error?: { readonly code: string; readonly message: string };
+};
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HELPER_TIMEOUT_MS = 30_000;
+const MAX_IPC_BYTES = 4 * 1024 * 1024;
 
 /**
  * Resolves the native `pim-outpost-helper` executable path on macOS:
@@ -64,6 +78,78 @@ export async function resolveMacOSHelperBin(env: NodeJS.ProcessEnv = process.env
 		if (await fs.access(candidate, fs.constants.X_OK).then(() => true, () => false)) return candidate;
 	}
 	return null;
+}
+
+/**
+ * Verifies that a local IPC socket's parent directory is owned by the current user, is not a
+ * symlink, and has strict `0700` permissions (no group/other bits).
+ */
+export async function verifySecureIPCDir(socketPath: string): Promise<void> {
+	const dir = path.dirname(socketPath);
+	const st = await fs.lstat(dir);
+	if (!st.isDirectory()) throw new Error(`IPC directory is not a directory: ${dir}`);
+	if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+		throw new Error(`IPC directory is not owned by the current user: ${dir}`);
+	}
+	if ((st.mode & 0o077) !== 0) {
+		throw new Error(`IPC directory permissions must be 0700: ${dir}`);
+	}
+}
+
+/**
+ * Sends a single authenticated JSON-line RPC call over the local Unix domain socket.
+ * Enforces `0700` parent directory verification and strict `MAX_IPC_BYTES` framing bounds.
+ */
+export async function callMacOSIPC<T = unknown>(
+	socketPath: string,
+	method: string,
+	params?: Record<string, unknown>,
+	timeoutMs = 15_000,
+): Promise<IPCResponse<T>> {
+	await verifySecureIPCDir(socketPath);
+	const id = `node-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+	const payload = `${JSON.stringify({ id, method, ...(params ? { params } : {}) })}\n`;
+	if (Buffer.byteLength(payload) > MAX_IPC_BYTES) {
+		throw new Error(`IPC request exceeds ${MAX_IPC_BYTES} byte limit`);
+	}
+
+	return new Promise((resolve, reject) => {
+		const socket = net.createConnection({ path: socketPath });
+		let buffer = Buffer.alloc(0);
+		let settled = false;
+		const finish = (err: Error | null, res?: IPCResponse<T>) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			socket.destroy();
+			if (err) reject(err);
+			else resolve(res!);
+		};
+		const timer = setTimeout(() => finish(new Error(`Local IPC call ${method} timed out`)), timeoutMs);
+		socket.on("error", (err) => finish(err));
+		socket.on("connect", () => {
+			socket.write(payload);
+		});
+		socket.on("data", (chunk: Buffer) => {
+			buffer = Buffer.concat([buffer, chunk]);
+			if (buffer.length > MAX_IPC_BYTES + 1) {
+				finish(new Error(`IPC response exceeds ${MAX_IPC_BYTES} byte limit`));
+				return;
+			}
+			const newline = buffer.indexOf(0x0a);
+			if (newline >= 0) {
+				const line = buffer.subarray(0, newline).toString("utf8");
+				try {
+					finish(null, JSON.parse(line) as IPCResponse<T>);
+				} catch {
+					finish(new Error("Malformed JSON response from local IPC server"));
+				}
+			}
+		});
+		socket.on("end", () => {
+			if (!settled) finish(new Error("Local IPC server closed before answering"));
+		});
+	});
 }
 
 /**
@@ -110,5 +196,129 @@ export async function runMacOSFileOp<T = unknown>(
 			},
 		);
 		child.stdin?.end(JSON.stringify(request));
+	});
+}
+
+/** Reads the per-device `pimc_` credential from macOS Keychain via `pim-outpost-helper` (never argv/env/files). */
+export async function readMacOSKeychainSecret(
+	account: string,
+	options: { service?: string; helperBin?: string | null; env?: NodeJS.ProcessEnv } = {},
+): Promise<string | null> {
+	const helperBin = options.helperBin !== undefined ? options.helperBin : await resolveMacOSHelperBin(options.env);
+	if (!helperBin) return null;
+	const args = ["keychain", "get", "--account", account];
+	if (options.service) args.push("--service", options.service);
+	return new Promise((resolve) => {
+		execFile(helperBin, args, { timeout: 10_000, maxBuffer: 64 * 1024 }, (error, stdout) => {
+			if (error) return resolve(null);
+			const secret = stdout.trim();
+			resolve(secret || null);
+		});
+	});
+}
+
+/** Queries real macOS Screen Recording, Accessibility, and Chrome availability via `pim-outpost-helper`. */
+export async function inspectMacOSPermissions(
+	options: { helperBin?: string | null; env?: NodeJS.ProcessEnv } = {},
+): Promise<OutpostPermissions> {
+	const chromeFallback = (await findMacOSChrome()) ?? null;
+	const helperBin = options.helperBin !== undefined ? options.helperBin : await resolveMacOSHelperBin(options.env);
+	if (!helperBin) {
+		return { screenRecording: false, accessibility: false, chromePath: chromeFallback };
+	}
+	return new Promise((resolve) => {
+		execFile(helperBin, ["permissions"], { timeout: 10_000, maxBuffer: 256 * 1024 }, (error, stdout) => {
+			if (error) return resolve({ screenRecording: false, accessibility: false, chromePath: chromeFallback });
+			try {
+				const parsed = JSON.parse(stdout.trim()) as Partial<OutpostPermissions>;
+				resolve({
+					screenRecording: parsed.screenRecording === true,
+					accessibility: parsed.accessibility === true,
+					chromePath: typeof parsed.chromePath === "string" ? parsed.chromePath : chromeFallback,
+				});
+			} catch {
+				resolve({ screenRecording: false, accessibility: false, chromePath: chromeFallback });
+			}
+		});
+	});
+}
+
+/**
+ * Finds Google Chrome or Chromium on macOS for the explicitly agent-owned browser profile.
+ * Safari is desktop-control only and is never returned for CDP/DOM automation.
+ */
+export async function findMacOSChrome(homeDir: string = os.homedir()): Promise<string | undefined> {
+	const candidates = [
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		path.join(homeDir, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		path.join(homeDir, "Applications/Chromium.app/Contents/MacOS/Chromium"),
+		"/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+	];
+	for (const candidate of candidates) {
+		if (await fs.access(candidate, fs.constants.X_OK).then(() => true, () => false)) return candidate;
+	}
+	return undefined;
+}
+
+/** Reads the macOS clipboard via `pbpaste` (never Linux `xclip`/`xsel`/`wl-paste`). */
+export async function readMacOSClipboard(): Promise<string> {
+	return new Promise((resolve) => {
+		execFile("/usr/bin/pbpaste", [], { timeout: 5_000, maxBuffer: 2 * 1024 * 1024 }, (error, stdout) => {
+			if (error) return resolve("");
+			resolve(stdout);
+		});
+	});
+}
+
+/**
+ * Creates POSIX PTY interactive terminals on macOS using `services/computer/pty-helper.py`.
+ * Strips `PIM_COMPUTER_TOKEN` from child environments so terminal sessions never read Outpost secrets.
+ */
+export function createMacOSTerminals(root: string, baseEnv: NodeJS.ProcessEnv = process.env): GuestTerminals {
+	const helperScript = path.join(HERE, "pty-helper.py");
+	return new GuestTerminals(async (cols, rows): Promise<GuestPty> => {
+		const shell = baseEnv.SHELL || "/bin/zsh";
+		const env: NodeJS.ProcessEnv = { ...baseEnv, TERM: "xterm-256color", PIM_WORKSPACE: root };
+		delete env.PIM_COMPUTER_TOKEN;
+		delete env.PIM_COMPUTER_TOKEN_FILE;
+		const shellArgs = path.basename(shell) === "sh" ? [shell] : [shell, "-l"];
+		const child = spawn("python3", [helperScript, String(cols), String(rows), ...shellArgs], {
+			cwd: root,
+			env,
+			stdio: ["pipe", "pipe", "pipe", "pipe"],
+		});
+		const control = child.stdio[3] as import("node:stream").Writable | null;
+		child.stdin?.on("error", () => {});
+		control?.on("error", () => {});
+		await new Promise<void>((resolve, reject) => {
+			child.once("spawn", () => resolve());
+			child.once("error", (err) => reject(err));
+		});
+		const ended = new Promise<number | null>((resolve) => {
+			child.once("exit", (code) => resolve(code));
+			child.once("error", () => resolve(null));
+		});
+		const output = Readable.toWeb(child.stdout!) as ReadableStream<Uint8Array>;
+		return {
+			output,
+			write: (data) =>
+				new Promise<void>((resolve) => {
+					if (!child.stdin || child.stdin.destroyed) return resolve();
+					child.stdin.write(data, () => resolve());
+				}),
+			resize: (nextCols, nextRows) => {
+				if (control && !control.destroyed) control.write(`${nextCols} ${nextRows}\n`, () => {});
+			},
+			close: async () => {
+				child.stdin?.end();
+				control?.end();
+				try {
+					child.kill("SIGTERM");
+				} catch {}
+				await Promise.race([ended, new Promise((r) => setTimeout(r, 1_500))]);
+			},
+			ended,
+		};
 	});
 }

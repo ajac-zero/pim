@@ -1,4 +1,5 @@
 import type { GuestTerminals } from "./guest-terminal.ts";
+import type { OutpostControl } from "./outpost-control.ts";
 /**
  * pim-computer: connects a machine of the person's (a server, a VM, a box at
  * home) to their space on a Pim, so their agents can use it: run commands
@@ -129,6 +130,8 @@ export type Machine = {
 	/** What each thread's commands printed, for the person to watch; none where nobody keeps it (tests give their own). */
 	readonly terminals?: Terminals;
 	readonly guestTerminals?: GuestTerminals;
+	/** Local Outpost control plane (pause, local revocation, permissions, epoch fencing, task process-group tracking). */
+	readonly control?: OutpostControl;
 	/** Called after this computer changes a file of `/workspace` for the space (files, and the browser, which saves downloads there): a guest that caches the folder then looks again. */
 	workspaceChanged?(): void;
 	/** The programs of this machine the guest runs by name, which only the admin's calls change (a managed unkernel computer). */
@@ -317,6 +320,8 @@ export class Link {
 	}
 
 	async #call(op: string, args: Args): Promise<unknown> {
+		const denial = this.#machine.control?.checkCall(op, args);
+		if (denial) throw new CallError(denial.message, denial.code);
 		if (this.#machine.backend === "unkernel" && (op === "driver" || op.startsWith("desktop_") || op.startsWith("screen_") || op.startsWith("displays_") || ["display_control", "clipboard"].includes(op))) throw new CallError("Desktop tools are unsupported by the managed unkernel computer: this runtime has no desktop. Use shell, file, or browser tools.", "ENOSYS");
 		if (op === "driver" && typeof args.thread === "string" && args.thread !== "") {
 			if (!this.#machine.displays) throw new CallError(NO_DISPLAY, "ENOSYS");
@@ -1539,8 +1544,8 @@ async function handleCall(machine: Machine, op: string, args: Args): Promise<unk
 			case "pty_close":
 			case "pty_sessions":
 			case "pty_kill": {
-				const terminals = machine.backend === "unkernel" || machine.backend === "pimos" ? machine.guestTerminals : undefined;
-				if (!terminals) throw new CallError("Interactive terminals require a managed unkernel or PimOS computer", "ENOSYS");
+				const terminals = machine.guestTerminals;
+				if (!terminals) throw new CallError("Interactive terminals require a managed unkernel, PimOS, or Outpost computer with PTY support", "ENOSYS");
 				if (op === "pty_sessions") return terminals.sessions();
 				if (args.session !== undefined && (typeof args.session !== "string" || !TERMINAL_SESSION.test(args.session))) throw new CallError("session must be 1 to 32 letters, digits, - or _", "EINVAL");
 				if (op === "pty_kill") {
@@ -1678,13 +1683,32 @@ export class Terminals {
 const DISPLAY_VARIABLES = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"] as const;
 
 /** Runs a command in a login shell, in its own process group, killed with it at the timeout. `$PIM_WORKSPACE` is the root. */
-export async function runCommand({ command, timeoutMs = 120_000, maxBytes = 64_000, env, unset, onOutput }: ExecArgs, cwd: string, root: string): Promise<ExecResult> {
+export async function runCommand(
+	{ command, timeoutMs = 120_000, maxBytes = 64_000, env, unset, onOutput, agent }: ExecArgs,
+	cwd: string,
+	root: string,
+	control?: OutpostControl,
+): Promise<ExecResult> {
 	const { spawn } = await import("node:child_process");
 	const { StringDecoder } = await import("node:string_decoder");
-	const shell = process.env.SHELL || "/bin/bash";
+	const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
 	const base = { ...process.env };
+	delete base.PIM_COMPUTER_TOKEN;
+	delete base.PIM_COMPUTER_TOKEN_FILE;
 	for (const name of unset ?? []) delete base[name];
 	const child = spawn(shell, ["-lc", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...base, ...env, PIM_WORKSPACE: root } });
+	const taskId = `exec-${randomUUID()}`;
+	const abort = new AbortController();
+	if (control && child.pid) {
+		control.registerTask({
+			taskId,
+			description: command.slice(0, 120),
+			...(agent ? { agent } : {}),
+			pgid: child.pid,
+			abort,
+			startedAt: Date.now(),
+		});
+	}
 	const stdout = new Output(maxBytes);
 	const stderr = new Output(maxBytes);
 	// A decoder for each stream, so a character split across chunks is shown whole.
@@ -1703,10 +1727,12 @@ export async function runCommand({ command, timeoutMs = 120_000, maxBytes = 64_0
 	return new Promise((resolve) => {
 		child.on("error", (error) => {
 			clearTimeout(timer);
+			control?.clearTask(taskId);
 			resolve({ exitCode: null, signal: null, stdout: "", stderr: error.message, timedOut: false, truncated: false });
 		});
 		child.on("close", (exitCode, signal) => {
 			clearTimeout(timer);
+			control?.clearTask(taskId);
 			resolve({ exitCode, signal, stdout: stdout.text(), stderr: stderr.text(), timedOut, truncated: stdout.dropped || stderr.dropped });
 		});
 	});
@@ -2070,9 +2096,16 @@ const BROWSER_IDLE_MS = 30 * 60_000;
 
 /** Chrome or Chromium on this computer, where it's in the usual places or on the PATH. */
 async function findChrome(): Promise<string | undefined> {
+	const os = await import("node:os");
 	const candidates =
 		process.platform === "darwin"
-			? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"]
+			? [
+					"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+					path.join(os.homedir(), "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+					"/Applications/Chromium.app/Contents/MacOS/Chromium",
+					path.join(os.homedir(), "Applications/Chromium.app/Contents/MacOS/Chromium"),
+					"/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+				]
 			: (process.env.PATH ?? "")
 					.split(path.delimiter)
 					.filter(Boolean)
@@ -4024,6 +4057,9 @@ async function main(): Promise<void> {
 			headful: { type: "boolean" },
 			spacesd: { type: "string" },
 			desktop: { type: "boolean" },
+			"ipc-socket": { type: "string" },
+			"keychain-account": { type: "string" },
+			headless: { type: "boolean" },
 			help: { type: "boolean" },
 		},
 	});
@@ -4052,47 +4088,91 @@ async function main(): Promise<void> {
 		return;
 	}
 	const env = process.env;
+	const isDarwin = process.platform === "darwin";
+	const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
+	const ipcSocket = values["ipc-socket"] ?? env.PIM_OUTPOST_IPC_SOCKET;
+	const keychainAccount = values["keychain-account"] ?? env.PIM_KEYCHAIN_ACCOUNT;
+	let url = values.url ?? env.PIM_URL;
 	const tokenFile = env.PIM_COMPUTER_TOKEN_FILE;
-	const url = values.url ?? env.PIM_URL;
-	const token = values.token ?? env.PIM_COMPUTER_TOKEN ?? (tokenFile ? (await fs.readFile(tokenFile, "utf8")).trim() : undefined);
+	let token = values.token ?? env.PIM_COMPUTER_TOKEN ?? (tokenFile ? (await fs.readFile(tokenFile, "utf8")).trim() : undefined);
+	let ipcOutpostId: string | undefined;
+	let ipcGrantedRoots: string[] = [];
+	const macosModule = isDarwin ? await import("./macos-outpost.ts").catch(() => null) : null;
+	if (isDarwin && ipcSocket && macosModule) {
+		try {
+			const cred = await macosModule.callMacOSIPC<{ outpostId: string; origin: string; token: string; grantedRoots?: string[] }>(ipcSocket, "get_credential");
+			if (cred.ok && cred.result) {
+				url ??= cred.result.origin;
+				token ??= cred.result.token;
+				ipcOutpostId = cred.result.outpostId;
+				ipcGrantedRoots = Array.isArray(cred.result.grantedRoots) ? cred.result.grantedRoots : [];
+			}
+		} catch (error) {
+			log(`Couldn't load credentials from local Outpost IPC (${(error as Error).message}).`);
+		}
+	}
+	if (isDarwin && !token && keychainAccount && macosModule) {
+		token = (await macosModule.readMacOSKeychainSecret(keychainAccount)) ?? undefined;
+	}
 	if (values.help || !url || !token) {
 		console.log(USAGE);
 		process.exit(values.help ? 0 : 1);
 	}
+	// Keep the device credential out of child shells, terminals, and apps.
+	delete process.env.PIM_COMPUTER_TOKEN;
+	delete process.env.PIM_COMPUTER_TOKEN_FILE;
 	if (env.PIM_COMPUTER_BACKEND && !["host", "unkernel", "pimos"].includes(env.PIM_COMPUTER_BACKEND)) throw new Error("PIM_COMPUTER_BACKEND must be host, unkernel or pimos");
 	const backend = env.PIM_COMPUTER_BACKEND === "unkernel" || env.PIM_COMPUTER_BACKEND === "pimos" ? env.PIM_COMPUTER_BACKEND : undefined;
-	const folder = path.resolve(values.root ?? (backend ? env.PIM_WORKSPACE : undefined) ?? env.PIM_COMPUTER_ROOT ?? path.join(os.homedir(), "pim"));
-	await fs.mkdir(folder, { recursive: true });
+	const controlModule = await import("./outpost-control.ts").catch(() => null);
+	const explicitRoot = values.root ?? ipcGrantedRoots[0] ?? (backend ? env.PIM_WORKSPACE : undefined) ?? env.PIM_COMPUTER_ROOT;
+	const grantedRoots: string[] = [];
+	if (isDarwin) {
+		for (const candidate of values.root ? [values.root, ...ipcGrantedRoots] : ipcGrantedRoots.length > 0 ? ipcGrantedRoots : explicitRoot ? [explicitRoot] : []) {
+			const resolvedCandidate = path.resolve(candidate);
+			if (controlModule?.isDisallowedAutoRoot(resolvedCandidate)) {
+				log(`Refused to export ${resolvedCandidate} automatically; select a specific subfolder in Outpost settings.`);
+				continue;
+			}
+			if (!grantedRoots.includes(resolvedCandidate)) grantedRoots.push(resolvedCandidate);
+		}
+	} else {
+		grantedRoots.push(path.resolve(explicitRoot ?? path.join(os.homedir(), "pim")));
+	}
+	const folder = grantedRoots[0] ?? path.join(os.tmpdir(), `pim-outpost-empty-${process.pid}`);
+	await fs.mkdir(folder, { recursive: true, ...(grantedRoots.length === 0 ? { mode: 0o700 } : {}) });
 	const root = await fs.realpath(folder);
-	const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
 	const managedModule = backend ? await import("./managed-computer.ts") : undefined;
 	const managed = backend === "unkernel" ? await managedModule!.managedComputer(root, env, log) : undefined;
 	const pimos = backend === "pimos" ? await managedModule!.pimosComputer(root, env, log) : undefined;
 	// Either kind of managed computer owns its browser storage and runs no desktop, triggers or computer-wide displays.
 	const owned = managed ?? pimos;
-	// A PimOS computer's apps and commands run natively beside this process, so it keeps its token to itself.
-	if (pimos) { delete process.env.PIM_COMPUTER_TOKEN; delete process.env.PIM_COMPUTER_TOKEN_FILE; }
+	const headless = values.headless === true || env.PIM_OUTPOST_HEADLESS === "1";
 	const browserRoot = env.PIM_BROWSER_DATA_DIR ?? path.join(os.homedir(), ".pim-computer");
 	const chrome = values.chrome ?? env.PIM_CHROME ?? (await findChrome());
-	const headful = !owned && (values.headful === true || env.PIM_BROWSER_HEADFUL === "1");
-	const browser = chrome ? localBrowser(chrome, path.join(browserRoot, "browser"), headful, log) : undefined;
+	const headful = !owned && !isDarwin && (values.headful === true || env.PIM_BROWSER_HEADFUL === "1");
+	// On macOS, always use an explicitly agent-owned Chrome profile over pipe CDP (never personal cookies/profiles or an exposed debugging port; Safari is desktop-control only).
+	const browser = chrome
+		? isDarwin
+			? pipeBrowser(chrome, path.join(browserRoot, "agent-browser"), false, true)
+			: localBrowser(chrome, path.join(browserRoot, "browser"), headful, log)
+		: undefined;
 	if (!chrome) log("No Chrome or Chromium found, so your agents have no browser here. Install one, or name it with --chrome.");
-	// The desktop streams where cua-spacesd runs, as it does on the computers a Pim's host keeps: its token is the sign.
-	// Cua's containers keep it readable by the desktop's user at /run/cua/env-token; its VMs keep that one root's
-	// own and a copy for the desktop's user at /run/cua-env/env-token, which appears a moment after cua-spacesd starts.
-	const readable = (file: string) => fs.access(file, fs.constants.R_OK).then(() => true, () => false);
-	const tokenFiles = env.PIM_SPACESD_TOKEN_FILE ? [env.PIM_SPACESD_TOKEN_FILE] : ["/run/cua-env/env-token", "/run/cua/env-token"];
-	const cuaImage = !owned && await readable("/usr/local/bin/cua-spacesd");
+	// Linux desktop via cua-spacesd and displayd: NEVER probed or started on macOS (darwin uses native ScreenCaptureKit/AX/CGEvent).
 	let spacesdTokenFile: string | undefined;
-	for (let waited = 0; ; waited += 1_000) {
-		for (const file of tokenFiles) if (!spacesdTokenFile && (await readable(file))) spacesdTokenFile = file;
-		if (spacesdTokenFile || !cuaImage || waited >= 60_000) break;
-		await new Promise((resolve) => setTimeout(resolve, 1_000));
+	if (!isDarwin) {
+		const readable = (file: string) => fs.access(file, fs.constants.R_OK).then(() => true, () => false);
+		const tokenFiles = env.PIM_SPACESD_TOKEN_FILE ? [env.PIM_SPACESD_TOKEN_FILE] : ["/run/cua-env/env-token", "/run/cua/env-token"];
+		const cuaImage = !owned && await readable("/usr/local/bin/cua-spacesd");
+		for (let waited = 0; ; waited += 1_000) {
+			for (const file of tokenFiles) if (!spacesdTokenFile && (await readable(file))) spacesdTokenFile = file;
+			if (spacesdTokenFile || !cuaImage || waited >= 60_000) break;
+			await new Promise((resolve) => setTimeout(resolve, 1_000));
+		}
+		if (cuaImage && !spacesdTokenFile) log(`cua-spacesd is here, but none of ${tokenFiles.join(", ")} is readable: the desktop won't stream, and the agents can't use its apps.`);
 	}
-	if (cuaImage && !spacesdTokenFile) log(`cua-spacesd is here, but none of ${tokenFiles.join(", ")} is readable: the desktop won't stream, and the agents can't use its apps.`);
 	const spacesd = values.spacesd ?? env.PIM_SPACESD_URL ?? "http://127.0.0.1:3211";
-	const screen = !owned && spacesdTokenFile ? spacesdScreen(spacesd, spacesdTokenFile) : undefined;
-	const driver = !owned && spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
+	const screen = !isDarwin && !owned && spacesdTokenFile ? spacesdScreen(spacesd, spacesdTokenFile) : undefined;
+	const driver = !isDarwin && !owned && spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
 	// Triggers' observers, like apps, outlast a dropped connection until the space's lease ends, and end with this process.
 	const triggers = owned ? null : await loadTriggers({ url, token: token!, stateDir: path.join(os.homedir(), ".pim-computer"), root, log });
 	const pimosHooks = await startPimOs(env, root, log);
@@ -4100,21 +4180,24 @@ async function main(): Promise<void> {
 	const apps = new Apps();
 	process.on("exit", () => apps.killAll());
 	if (triggers) process.on("exit", () => triggers.killOwned());
+	const macosTerminals = isDarwin && !owned && macosModule ? macosModule.createMacOSTerminals(root, env) : undefined;
 	// Set once the agents' browser exists: saves their sign-ins and quits it before the program exits.
 	let endBrowsers: () => Promise<unknown> = async () => {};
-	const stop = () => Promise.allSettled([apps.stopAll(), endBrowsers(), ...(triggers ? [triggers.close()] : []), ...(pimosHooks ? [pimosHooks.hooks.close()] : [])]).then(() => owned?.close()).finally(() => process.exit(0));
+	const stop = () => Promise.allSettled([apps.stopAll(), endBrowsers(), ...(macosTerminals ? [macosTerminals.closeAll()] : []), ...(triggers ? [triggers.close()] : []), ...(pimosHooks ? [pimosHooks.hooks.close()] : [])]).then(() => owned?.close()).finally(() => process.exit(0));
 	for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => void stop());
-	const displays = new DisplayClient({
-		url: env.DISPLAYD_URL ?? "http://127.0.0.1:9900",
-		...(env.DISPLAYD_TOKEN
-			? { token: env.DISPLAYD_TOKEN }
-			: env.DISPLAYD_TOKEN_FILE
-				? { tokenFile: env.DISPLAYD_TOKEN_FILE }
-				: {}),
-	});
-	// The agents browse in one headless Chrome of their own, each agent in a context with its own sign-ins and the person's copied in.
+	const displays = !isDarwin
+		? new DisplayClient({
+				url: env.DISPLAYD_URL ?? "http://127.0.0.1:9900",
+				...(env.DISPLAYD_TOKEN
+					? { token: env.DISPLAYD_TOKEN }
+					: env.DISPLAYD_TOKEN_FILE
+						? { tokenFile: env.DISPLAYD_TOKEN_FILE }
+						: {}),
+			})
+		: undefined;
+	// Linux multi-agent browsers with displayd storage origins; on macOS agents use the single explicitly agent-owned Chrome profile directly without copying personal profiles.
 	const agentBrowsers =
-		chrome && browser
+		!isDarwin && chrome && browser && displays
 			? new AgentBrowsers({
 					shared: localBrowser(chrome, path.join(browserRoot, "agents-browser"), false, log, false),
 					root: path.join(browserRoot, "agents"),
@@ -4126,19 +4209,34 @@ async function main(): Promise<void> {
 				})
 			: undefined;
 	if (agentBrowsers) endBrowsers = async () => { await agentBrowsers.endAll(); if (owned) await browser?.stop(); };
-	// An update of pim-computer is how an older computer gets displayd, which runs on in the background and never stops this.
-	// A PimOS computer runs it itself where it is asked to (`PIM_DISPLAYD_EMBEDDED=1`), and then its primary desktop is a display of its own, not cua-spacesd's.
-	const embedded = managed ? null : await startEmbeddedDisplayd({ say: log });
+	else if (isDarwin && browser) endBrowsers = async () => { await browser.stop(); };
+	// Linux displayd supervision is skipped entirely on macOS.
+	const embedded = isDarwin || managed ? null : await startEmbeddedDisplayd({ say: log });
 	if (embedded) process.on("exit", () => embedded.stop());
-	else if (!owned) void ensureDisplayd(url, log);
-	const desktop = pimos && embedded ? primaryDesktop(displays) : undefined;
+	else if (!isDarwin && !owned) void ensureDisplayd(url, log);
+	const desktop = pimos && embedded && displays ? primaryDesktop(displays) : undefined;
+	const macPermissions = isDarwin && macosModule ? await macosModule.inspectMacOSPermissions() : { screenRecording: true, accessibility: true, chromePath: chrome ?? null };
+	const control = controlModule
+		? new controlModule.OutpostControl({
+				...(ipcOutpostId ? { outpostId: ipcOutpostId } : {}),
+				platform: process.platform,
+				headless,
+				grantedRoots,
+				permissions: { ...macPermissions, chromePath: chrome ?? macPermissions.chromePath },
+				desktopSupported: !headless && (isDarwin ? Boolean(ipcSocket) : Boolean(screen || driver || desktop || displays)),
+				terminalSupported: Boolean(managed?.terminals || pimos?.terminals || macosTerminals),
+				appsSupported: !managed,
+				triggersSupported: triggers !== null,
+			})
+		: undefined;
 	// The built-in skills are fetched from the Pim and written into /workspace/skills whenever this connects, and the folder is watched for the index agents read.
 	const skills = new Skills(root, () => fetchShippedSkills(url!));
-	void skills.start();
+	if (grantedRoots.length > 0) void skills.start();
 	const machine: Machine = {
 		root,
 		skills,
-		exec: owned ? (args, cwd) => owned.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root),
+		...(control ? { control } : {}),
+		exec: owned ? (args, cwd) => owned.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root, control),
 		...(managed ? {
 			backend: "unkernel" as const,
 			guestTerminals: managed.terminals,
@@ -4146,16 +4244,17 @@ async function main(): Promise<void> {
 			hostCommands: { list: () => managed.runtime.listHostCommands(), add: (request: Record<string, unknown>) => managed.runtime.addHostCommand(request as never), remove: (name: string) => managed.runtime.removeHostCommand(name) },
 		} : {}),
 		...(pimos ? { backend: "pimos" as const, guestTerminals: pimos.terminals } : {}),
+		...(macosTerminals ? { guestTerminals: macosTerminals } : {}),
 		...(browser ? { browser } : {}),
 		...(agentBrowsers ? { agentBrowsers } : {}),
 		...(screen ? { screen } : {}),
 		...(driver ? { driver } : {}),
 		...(!managed ? { apps } : {}),
-		...(!owned || desktop ? { displays } : {}),
+		...((!owned || desktop) && displays ? { displays } : {}),
 		...(desktop ?? {}),
 		terminals: new Terminals(),
 	};
-	const hello = {
+	const buildHello = () => ({
 		type: "hello",
 		version: PROTOCOL_VERSION,
 		agent: `pim-computer/${VERSION}`,
@@ -4164,12 +4263,20 @@ async function main(): Promise<void> {
 		arch: os.arch(),
 		release: os.release(),
 		user: os.userInfo().username,
-		root: machine.root,
-		shell: managed ? "/bin/sh (unkernel)" : env.SHELL || "/bin/bash",
+		root: grantedRoots.length > 0 ? machine.root : "",
+		shell: managed ? "/bin/sh (unkernel)" : env.SHELL || (isDarwin ? "/bin/zsh" : "/bin/bash"),
 		browser: chrome ?? null,
 		screen: machine.screen !== undefined,
 		desktop: machine.driver !== undefined,
-	};
+		...(control
+			? {
+					headless: control.headless,
+					availability: control.availability(),
+					epoch: control.epoch,
+					capabilities: control.capabilities(),
+				}
+			: {}),
+	});
 	const logRun = (message: string) => {
 		if (message.startsWith('{"type":"call"') && message.includes('"op":"exec"')) {
 			const call = JSON.parse(message) as { args?: { command?: unknown } };
@@ -4188,13 +4295,18 @@ async function main(): Promise<void> {
 		socket.addEventListener("open", () => {
 			wait = 1_000;
 			log(`Connected to ${url}, with ${machine.root} as ${WORKSPACE}.`);
-			socket.send(JSON.stringify(hello));
+			socket.send(JSON.stringify(buildHello()));
+			if (isDarwin && ipcSocket && macosModule) {
+				void macosModule.callMacOSIPC(ipcSocket, "engine_state", { connected: true, connecting: false }).catch(() => undefined);
+			}
 			// The space answers "ping" without waking; it keeps the connection through proxies and NATs.
 			ping = setInterval(() => socket.send("ping"), 30_000);
-			void skills.sync().then(
-				({ added, updated }) => added.length + updated.length > 0 && log(`Built-in skills: ${[...added.map((name) => `added ${name}`), ...updated.map((name) => `updated ${name}`)].join(", ")}.`),
-				(error) => log(`Couldn't install the built-in skills (${(error as Error).message}); run 'pim skills sync' in a shell later.`),
-			);
+			if (grantedRoots.length > 0) {
+				void skills.sync().then(
+					({ added, updated }) => added.length + updated.length > 0 && log(`Built-in skills: ${[...added.map((name) => `added ${name}`), ...updated.map((name) => `updated ${name}`)].join(", ")}.`),
+					(error) => log(`Couldn't install the built-in skills (${(error as Error).message}); run 'pim skills sync' in a shell later.`),
+				);
+			}
 			triggers?.attach(socket);
 			pimosHooks?.relay.attach((message) => socket.readyState === WebSocket.OPEN && socket.send(message));
 		});

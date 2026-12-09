@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -53,8 +54,7 @@ real("an agent publishing a Worker through the deploy broker", () => {
 		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0];
 		return JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
 	};
-	const results = async (tool: string) =>
-		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const results = async (tool: string) => toolResultsFrom(await transcript(), tool);
 	const ask = async (words: string, ...script: unknown[]) => {
 		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
@@ -231,9 +231,9 @@ esac
 			const end = await ask("publish with approval", toolUse(pimDeploy("deploy .")));
 			const approval = await waitFor("the command to wait for the person", async () => (await d.stack.admin.query("SELECT id, tool, args FROM pim_app.approvals WHERE state = 'waiting'")).rows[0], 60_000);
 			expect(approval.tool).toBe("computer:shell");
-			expect(approval.args.summary).toBe("Run a command");
+			expect(approval.args.summary).toBe("Run a command on My computer");
 			expect(approval.args.command).toContain("pim-deploy.ts");
-			expect(approval.args.resource).toEqual({});
+			expect(approval.args.resource).toEqual({ outpost: expect.stringMatching(/^pc_/) });
 			expect(puts().length).toBe(calls);
 			expect((await web.call("POST", `/api/approvals/${approval.id}/decision`, { approve: false })).status).toBe(200);
 			await end();

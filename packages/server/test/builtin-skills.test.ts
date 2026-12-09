@@ -35,7 +35,7 @@ describe("the skills in the prompt", () => {
 	];
 
 	it("lists each skill with the file to read, all of them when the agent names none", () => {
-		const expected = "Skills in /workspace/skills (read SKILL.md with file_read when relevant):\n- computer-apps (/workspace/skills/computer-apps/SKILL.md): Build apps\n- tea (/workspace/skills/tea/SKILL.md)\n- weekly-report (/workspace/skills/weekly-report/SKILL.md): Write the report";
+		const expected = "Skills in /workspace/skills (read SKILL.md via codemode tools.file_read when relevant):\n- computer-apps (/workspace/skills/computer-apps/SKILL.md): Build apps\n- tea (/workspace/skills/tea/SKILL.md)\n- weekly-report (/workspace/skills/weekly-report/SKILL.md): Write the report";
 		expect(skillsSection(index)).toBe(expected);
 		expect(skillsSection(index, [])).toBe(expected);
 		expect(skillsSection(index, undefined)).toBe(expected);
@@ -43,7 +43,7 @@ describe("the skills in the prompt", () => {
 	});
 
 	it("narrows to the skills an agent names, and says nothing when none is left", () => {
-		expect(skillsSection(index, ["weekly-report", "not-written-yet"])).toBe("Skills in /workspace/skills (read SKILL.md with file_read when relevant):\n- weekly-report (/workspace/skills/weekly-report/SKILL.md): Write the report");
+		expect(skillsSection(index, ["weekly-report", "not-written-yet"])).toBe("Skills in /workspace/skills (read SKILL.md via codemode tools.file_read when relevant):\n- weekly-report (/workspace/skills/weekly-report/SKILL.md): Write the report");
 		expect(skillsSection(index, ["not-written-yet"])).toBeUndefined();
 		expect(skillsSection([])).toBeUndefined();
 	});

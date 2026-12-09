@@ -4,7 +4,7 @@
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -56,8 +56,7 @@ real("the default agent host", () => {
 		}, 60_000);
 	};
 	/** What a tool answered, as the model read it. */
-	const results = async (tool: string) =>
-		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const results = async (tool: string) => toolResultsFrom(await transcript(), tool);
 	const transcript = async () => {
 		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0];
 		return JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
@@ -139,7 +138,7 @@ real("the default agent host", () => {
 		const shown = await transcript();
 		expect(shown).toContain("<agent>");
 		// Every agent is told that its reply is what the person reads, that text between tool calls is a progress note, and what to do when something else wakes it and there is nothing for the person: mark the chat Done.
-		expect(shown).toMatch(/<agent>[\s\S]*They read your reply[\s\S]*progress note[\s\S]*`mark_done`[\s\S]*`pim done`/);
+		expect(shown).toMatch(/<agent>[\s\S]*They read your reply[\s\S]*progress note[\s\S]*tools\.mark_done\(\)/);
 		expect(shown).not.toContain("send_to_user");
 		expect(shown).toContain("anibal");
 		expect(shown).not.toContain("<active_goals>");
@@ -197,13 +196,13 @@ real("the default agent host", () => {
 			offered = [...tools];
 			return toolUse(fauxToolCall("current_time", {}));
 		});
-		expect(offered).toEqual(expect.arrayContaining(["shell", "read_skill", "note", "recall", "tool_search", "codemode"]));
-		// The apps' tools are found with tool_search, not offered upfront.
-		for (const deferred of ["app_deploy", "app_backends", "app_logs", "app_stop"]) expect(offered).not.toContain(deferred);
+		expect(offered).toEqual(["codemode"]);
+		// The apps' tools and retired tools are never offered directly to the model.
+		for (const deferred of ["app_deploy", "app_backends", "app_logs", "app_stop", "outpost_app_deploy"]) expect(offered).not.toContain(deferred);
 		for (const retired of ["write_skill", "install_skill", "note_create", "note_show", "note_read", "note_edit", "note_list", "app_create", "app_update", "app_read", "app_show", "app_list"]) expect(offered).not.toContain(retired);
 		// With no computer to ask, the built-in skills are the ones told of, each with the file an agent reads it from.
 		const transcriptText = await transcript();
-		expect(transcriptText).toContain("Skills in /workspace/skills (read SKILL.md with file_read when relevant):");
+		expect(transcriptText).toContain("Skills in /workspace/skills (read SKILL.md via codemode tools.file_read when relevant):");
 		expect(transcriptText).toContain("- computer-apps (/workspace/skills/computer-apps/SKILL.md): Build and open static multi-file apps");
 		expect(transcriptText).toContain("- shared-documents (/workspace/skills/shared-documents/SKILL.md): Work with ordinary shared Markdown files");
 	}, 120_000);
@@ -578,19 +577,26 @@ real("the default agent host", () => {
 		const grantedPr = { repo: REPO, number: 57, branch: "existing-layout", grantedBy: ownerId };
 		await d.stack.admin.query("UPDATE pim_forge.forge_threads SET pull_request_grant = $2 WHERE thread_id = $1", [threads[0].thread_id, grantedPr]);
 		expect(JSON.parse(await inspect({ thread: threads[0].thread_id }))).toMatchObject({ update_pull_request: grantedPr });
-		let offeredSteer: unknown;
-		await say("revoke the existing PR target", (ctx: { messages: { role: string; toolsAdded?: { name: string; parameters: unknown }[]; toolsRemoved?: { name: string }[] }[] }) => {
-			// Inspect the schema actually offered to the model in this existing conversation, not only the handler's registration.
-			const tools = new Map<string, unknown>();
+		let offeredTools: string[] = [];
+		await say("revoke the existing PR target", (ctx: { messages: { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
+			// Inspect the tool surface actually offered to the model and the codemode schema of coding_steer in this existing conversation.
+			const tools = new Set<string>();
 			for (const m of ctx.messages) if (m.role === "system") {
 				for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
-				for (const t of m.toolsAdded ?? []) tools.set(t.name, t.parameters);
+				for (const t of m.toolsAdded ?? []) tools.add(t.name);
 			}
-			offeredSteer = tools.get("coding_steer");
-			return toolUse(fauxToolCall("coding_steer", { thread: threads[0].thread_id, update_pull_request: null }));
+			offeredTools = [...tools];
+			return toolUse(
+				fauxToolCall("codemode", {
+					code: `const desc = await describeTool("coding_steer"); const res = await tools.coding_steer(${JSON.stringify({ thread: threads[0].thread_id, update_pull_request: null })}); return { desc, res };`,
+				}),
+			);
 		});
-		expect(offeredSteer).toMatchObject({ properties: { update_pull_request: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] } } });
-		expect(JSON.parse((await results("coding_steer")).at(-1)!)).toEqual({ status: "done", pullRequestGrant: null });
+		expect(offeredTools).toEqual(["codemode"]);
+		const revokeOut = JSON.parse((await results("coding_steer")).at(-1)!) as { desc: string; res: string };
+		expect(revokeOut.desc).toContain("coding_steer");
+		expect(revokeOut.desc).toMatch(/update_pull_request\?:\s*(?:number\s*\|\s*null|null\s*\|\s*number)/);
+		expect(JSON.parse(revokeOut.res)).toEqual({ status: "done", pullRequestGrant: null });
 		expect((await d.stack.admin.query("SELECT pull_request_grant FROM pim_forge.forge_threads WHERE thread_id = $1", [threads[0].thread_id])).rows[0].pull_request_grant).toBeNull();
 		// Stopping keeps the thread and its work; archiving ends it for good. Both need the right to steer, which this grant holds.
 		const id = threads[0].thread_id;
@@ -733,8 +739,12 @@ real("the default agent host", () => {
 	const repliesOf = async (chat: string) => repliesIn(await transcriptOf(chat));
 	/** Waits until a chat has `count` replies, so that what it was scripted is all used before the next test scripts the model again. */
 	const sentIn = (chat: string, count: number) => waitFor(`${count} replies in the chat`, async () => ((await repliesOf(chat)).length >= count ? true : undefined), 90_000);
-	const resultsIn = async (chat: string, tool: string) =>
-		(JSON.parse(await transcriptOf(chat)) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const resultsIn = async (chat: string, tool: string) => toolResultsFrom(await transcriptOf(chat), tool);
+	const calledNested = (msg: { role?: string; toolName?: string; details?: { calls?: { name?: string }[] }; content?: { text?: string }[] } | undefined, name: string) =>
+		msg?.role === "toolResult" &&
+		(msg.toolName === name ||
+			(msg.toolName === "codemode" &&
+				((msg.details?.calls ?? []).some((c) => c.name === name) || (msg.content ?? []).some((p) => (p.text ?? "").includes(`tools.${name} does not exist`)))));
 	const said = async (id: string) => JSON.stringify((await d.stack.admin.query("SELECT message FROM pim_projection.chat_transcript_projection WHERE chat_id = $1 AND NOT partial ORDER BY position", [id])).rows);
 	const newAgent = async (name: string, description: string, extra: Record<string, unknown> = {}) => (await web.call("POST", "/api/agents", { name, description, instructions: `You are ${name}.`, apps: [], contacts: [], ...extra })).json.id as string;
 	const message = (chat: string, text: string) => web.call("POST", `/api/sessions/${chat}/messages`, { commandId: `m-${chat}-${++n}`, text });
@@ -752,7 +762,7 @@ real("the default agent host", () => {
 		if (given) offered.worker = [...tools];
 		else offered.requester ??= [...tools];
 		if (given) return fauxAssistantMessage({ "Find A": "A found", "Write B": "B written", "Find C": "C found", "Find D": "" }[given]!);
-		if (last?.toolName === "delegate") return fauxAssistantMessage(options.wait ? "Waited" : "On it");
+		if (calledNested(last as never, "delegate")) return fauxAssistantMessage(options.wait ? "Waited" : "On it");
 		if (JSON.stringify(last).includes("[Task update]")) return fauxAssistantMessage("Relayed both");
 		return toolUse(...calls);
 	};
@@ -783,11 +793,10 @@ real("the default agent host", () => {
 		// A task agent is told who handed it its task, and its first message is from them.
 		const taskChat = (await d.stack.admin.query("SELECT task_chat FROM pim_app.tasks WHERE started_by = $1 ORDER BY position", [chat])).rows[0].task_chat as string;
 		expect(await said(taskChat)).toContain("[From Pim]\\nFind A");
-		// The agent that hands work out is offered the tools to (those it loads with tool_search, as the triggers and agent management, aside); the agent handed a task is not offered delegation, and keeps the rest.
-		expect(offered.requester).toEqual(expect.arrayContaining(["delegate", "mark_task_chats_done", "mark_done"]));
-		expect(offered.worker).toEqual(expect.arrayContaining(["note", "fetch_url"]));
-		for (const hidden of ["delegate", "mark_task_chats_done"]) expect(offered.worker).not.toContain(hidden);
-		// The tools it never has, deferred or not, are left out of what it can load and of what a script can call.
+		// Both requester and worker see only `codemode` as the model-facing gateway; hidden tools are enforced in chatToolLimits and inside codemode.
+		expect(offered.requester).toEqual(["codemode"]);
+		expect(offered.worker).toEqual(["codemode"]);
+		// The tools it never has are left out of what a script can call.
 		expect((await chatToolLimits(app, ownerId, taskChat)).hidden).toEqual(expect.arrayContaining([...WORKER_HIDDEN]));
 	}, 180_000);
 
@@ -809,10 +818,10 @@ real("the default agent host", () => {
 				const job = /Scout job (\d)/.exec(lastText)?.[1];
 				if (job === "2" && last.role === "user") return toolUse(fauxToolCall("note", { title: "Scout's note", body: "should not be kept" }));
 				if (job) worker.tasks.push(job);
-				return fauxAssistantMessage(job === "2" || last.toolName === "note" ? "Scouted again" : "Scouted");
+				return fauxAssistantMessage(job === "2" || calledNested(last as never, "note") ? "Scouted again" : "Scouted");
 			}
-			if (last.toolName === "delegate") return fauxAssistantMessage("On it");
-			if (last.toolName === "mark_task_chats_done") return fauxAssistantMessage("Cleaned");
+			if (calledNested(last as never, "delegate")) return fauxAssistantMessage("On it");
+			if (calledNested(last as never, "mark_task_chats_done")) return fauxAssistantMessage("Cleaned");
 			if (lastText.includes("[Task update]")) return fauxAssistantMessage("Relayed");
 			if (lastText.includes("follow up")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "scout", temporary: true, task: "Scout job 2", continues: first }] }));
 			if (lastText.includes("clean up")) return toolUse(fauxToolCall("mark_task_chats_done", {}));
@@ -833,8 +842,9 @@ real("the default agent host", () => {
 		expect(prompt).toContain("You are Scout, a temporary agent");
 		expect(prompt).toContain("Be quick.");
 		for (const section of ['"memory":', '"your_agents":', '"delegates":']) expect(prompt).not.toContain(section);
-		expect([...worker.tools]).toEqual(expect.arrayContaining(["shell", "file_read", "fetch_url", "connector_call"]));
-		for (const hidden of ["note", "recall", "zoom", "forget", "move_memory", "create_memory_scope", "share_memory_scope", "delegate", "create_agent", "update_agent", "trigger", "mark_task_chats_done", "manage_connectors", "add_custom_connector"]) expect(worker.tools).not.toContain(hidden);
+		expect([...worker.tools]).toEqual(["codemode"]);
+		const hiddenForScout = (await chatToolLimits(app, ownerId, task.task_chat as string)).hidden;
+		for (const hidden of ["note", "recall", "zoom", "forget", "move_memory", "create_memory_scope", "share_memory_scope", "delegate", "create_agent", "update_agent", "trigger", "mark_task_chats_done", "manage_connectors", "add_custom_connector"]) expect(hiddenForScout).toContain(hidden);
 		expect(await updatesIn(chat)).toEqual([expect.stringContaining("Scout answered")]);
 		expect(await said(task.task_chat as string)).toContain("Scouted");
 		// A follow-up carries on in the same chat, where its earlier work is; what it tries to keep in memory is kept nowhere.
@@ -877,7 +887,7 @@ real("the default agent host", () => {
 			const asked = JSON.stringify(ctx.messages);
 			const last = ctx.messages.at(-1);
 			if (asked.includes("[From Pim]")) return fauxAssistantMessage([], { stopReason: "error", errorMessage: "400 invalid request body" });
-			if (last?.toolName === "delegate") return fauxAssistantMessage("On it");
+			if (calledNested(last as never, "delegate")) return fauxAssistantMessage("On it");
 			if (JSON.stringify(last).includes("[Task update]")) return fauxAssistantMessage("It failed");
 			return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Researcher", task: "Find D" }] }));
 		};
@@ -901,7 +911,7 @@ real("the default agent host", () => {
 			const asked = JSON.stringify(ctx.messages);
 			const last = ctx.messages.at(-1);
 			if (asked.includes("[From Researcher]")) return fauxAssistantMessage("Written");
-			if (last?.toolName === "delegate") return fauxAssistantMessage("On it");
+			if (calledNested(last as never, "delegate")) return fauxAssistantMessage("On it");
 			if (JSON.stringify(last).includes("[Task update]")) return fauxAssistantMessage("Relayed");
 			return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Researcher", task: "x" }] }), fauxToolCall("delegate", { tasks: [{ to: "Writer", task: "x" }] }));
 		};
@@ -1231,7 +1241,7 @@ real("the default agent host", () => {
 			const job = [...asked.matchAll(/\[From Pim\]\\n(job_\w+)/g)].at(-1)?.[1];
 			if (job) return ((thought[job] = options?.reasoning), fauxAssistantMessage(`${job} done`));
 			const lastText = JSON.stringify(last);
-			if (last?.toolName === "delegate") return fauxAssistantMessage("On it");
+			if (calledNested(last as never, "delegate")) return fauxAssistantMessage("On it");
 			if (lastText.includes("[Task update]")) return fauxAssistantMessage("Relayed");
 			if (lastText.includes("again")) {
 				return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Analyst", task: "job_analyst2", continues: followUp.analyst }, { to: "Scout", temporary: true, task: "job_scout2", continues: followUp.scout, thinkingLevel: "medium" }] }));

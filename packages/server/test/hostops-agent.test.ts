@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -43,8 +43,7 @@ real("host operations through the admin's agents", () => {
 		const inside = (await d.stack.admin.query("SELECT min(conversation_id) AS id FROM pim_runtime.entries WHERE owner_id = $1 AND partition_id = $2", [owner, c.partition_id])).rows[0]?.id;
 		return JSON.stringify(await readTranscript(d.stack.runtime, owner, c.partition_id, Number(inside ?? c.conversation_id)));
 	};
-	const resultsOf = async (chat: string, owner: string, tool: string) =>
-		(JSON.parse(await transcriptOf(chat, owner)) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const resultsOf = async (chat: string, owner: string, tool: string) => toolResultsFrom(await transcriptOf(chat, owner), tool);
 	const ask = async (client: Client, chat: string, owner: string, words: string, ...script: unknown[]) => {
 		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await client.call("POST", `/api/sessions/${chat}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
@@ -155,7 +154,7 @@ real("host operations through the admin's agents", () => {
 		await ask(bobWeb, bobChat, bobId, "stats please", toolUse(fauxToolCall("hostops_stats", {})));
 		// The harness answers a call to a tool that is not registered; nothing reaches the host service or Approvals.
 		const result = await waitFor("the harness to answer", async () => (await resultsOf(bobChat, bobId, "hostops_stats"))[0], 60_000);
-		expect(result).toMatch(/Tool hostops_stats is not available/);
+		expect(result).toMatch(/Tool hostops_stats is not available|tools\.hostops_stats does not exist/);
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals WHERE owner_id = $1", [bobId])).rows[0].n).toBe(0);
 	}, 180_000);
 });

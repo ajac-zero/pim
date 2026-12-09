@@ -5,7 +5,7 @@ import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { KeyringCrypto, openString } from "@pim/app/crypto";
 import { connect as connectApp } from "@pim/app/db";
@@ -85,7 +85,7 @@ real("generate_image", () => {
 		faux.setResponses([toolUse(fauxToolCall("generate_image", { prompt, ...extra })), fauxAssistantMessage(`done ${id}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${id}`, text: prompt })).status).toBe(202);
 		await waitFor(`turn ${id} to end`, async () => (replied(await transcript(), `done ${id}`) ? true : undefined), 60_000);
-		const results = (JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === "generate_image").map((m) => m.content.map((c) => c.text ?? "").join("")));
+		const results = toolResultsFrom(await transcript(), "generate_image");
 		return results[results.length - 1]!;
 	};
 	const file = async (path: string) => {

@@ -244,7 +244,7 @@ The Runner reaches a computer over NATS (`pim.v2.relay.<owner>.rpc`), connecting
 
 ## Coding sandboxes
 
-The `coding` profile runs what coding threads and harness sign-ins need: an [OpenShell](https://github.com/ai-openshell/openshell) gateway (`openshell-gateway`, release 0.1.10, pinned by digest with its runtime and supervisor images), its one-shot `openshell-pki` and `openshell-client` services, and `workspace-image` (builds `pim-workspace:local` from `services/workspace-agentd/`, which carries the Claude Code, Codex and Mistral Vibe CLIs). Each workspace is one OpenShell sandbox: a runc container with no capabilities and no network, confined by Landlock (it may write `/workspace`, `/tmp` and the npm prefix, and read the system) and seccomp, whose outbound connections all go through OpenShell's supervisor and only to the hosts the workspace's egress policy lists, loopback and link-local addresses and private ranges excluded. Commands and files go through the gateway; Pim has no manager, agent daemon or egress proxy of its own. The gateway holds the Docker socket and refuses every call that is not authorized by a client certificate from its own CA, which only the gate and forge roles are given, or by a sandbox's own token (OpenShell 0.1.10 accepts the TLS handshake of a client without a certificate and refuses its calls; the live check asserts that); the sandboxes cannot reach it.
+The `coding` profile runs what coding threads and harness sign-ins need: an [OpenShell](https://github.com/ai-openshell/openshell) gateway (`openshell-gateway`, release 0.1.10, pinned by digest with its runtime and supervisor images), its one-shot `openshell-pki` and `openshell-client` services, and `workspace-image` (builds `pim-workspace:local` from `services/workspace-agentd/`, which carries the Claude Code, Codex, Antigravity and Mistral Vibe CLIs). Each workspace is one OpenShell sandbox: a runc container with no capabilities and no network, confined by Landlock (it may write `/workspace`, `/tmp` and the npm prefix, and read the system) and seccomp, whose outbound connections all go through OpenShell's supervisor and only to the hosts the workspace's egress policy lists, loopback and link-local addresses and private ranges excluded. Commands and files go through the gateway; Pim has no manager, agent daemon or egress proxy of its own. The gateway holds the Docker socket and refuses every call that is not authorized by a client certificate from its own CA, which only the gate and forge roles are given, or by a sandbox's own token (OpenShell 0.1.10 accepts the TLS handshake of a client without a certificate and refuses its calls; the live check asserts that); the sandboxes cannot reach it.
 
 **What the host must provide**, none of which Pim sets up or changes:
 
@@ -273,6 +273,22 @@ It is on a network of its own, `coding-box`, shared only with the gate and forge
 
 1. `init-env.sh` makes `PIM_CODING_BOX_TOKEN` (`pim.sh` adds one to an `.env` that has none; the box refuses to start without it). In `.env` set `PIM_CODING_BOX_URL=http://pim-coding-box:8787`; left empty, the gate and forge roles start as before and use the gateway when it is set.
 2. `COMPOSE_PROFILES=coding-box deploy/compose/pim.sh up -d --build pim-coding-box`, then restart the gate and forge roles. Settings → Coding access, grants and the git broker work as they do with the gateway; Diagnostics shows the box as `coding_box`.
+A deploy rebuilds the box's image (and the gateway's `workspace-image`) from the checkout on every `up` (`pull_policy: build` in `compose.yaml`; Docker's cache makes an unchanged one take seconds) and recreates `pim-coding-box` when its image changed, so a CLI added to `services/workspace-agentd/Dockerfile` reaches the box with the next `pim.sh update` or `deploy`, once the checkout has the commit (the nightly timer pulls it first). Recreating the box ends the commands running in it, which Forge reports as a lost workspace; the session directories, caches and mirrors are on the `pim-coding-box-data` volume and stay. To roll it out by hand at a quiet moment, without touching any other service or the volume:
+
+```sh
+cd <checkout>/deploy/compose && git pull --ff-only
+grep -c ANTIGRAVITY_VERSION ../../services/workspace-agentd/Dockerfile   # must print 1 or more: this checkout has the commit that installs agy
+export COMPOSE_PROFILES=coding-box
+# 1. Commands running in the box now (wait for 0 to keep every turn):
+docker exec pim-pim-coding-box-1 node -e "fetch('http://127.0.0.1:8787/status',{headers:{authorization:'Bearer '+process.env.AGENTD_TOKEN}}).then(r=>r.json()).then(j=>console.log(j.activeExecs))"
+# 2. Build the new image; the running box is not touched. Check it before swapping:
+./pim.sh build pim-coding-box
+docker run --rm --entrypoint agy "$(docker inspect -f '{{.Config.Image}}' pim-pim-coding-box-1)" --version   # 1.5.26
+# 3. Replace only the box (never `down`, `-v` or `--renew-anon-volumes`: they would touch the volume):
+./pim.sh up -d --no-deps --wait pim-coding-box
+docker exec pim-pim-coding-box-1 sh -c 'command -v agy && agy --version'
+```
+
 3. A thread's slot is kept after its turn for `PIM_CODING_IDLE_GRACE_MS` milliseconds (15 minutes with the box, 2 otherwise), so a follow-up turn finds its worktree warm.
 
 ## Deploying apps to celld

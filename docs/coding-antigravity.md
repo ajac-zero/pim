@@ -34,6 +34,8 @@ Connecting runs `agy acp --login --disable-telemetry` in a short-lived workspace
 
 Two refreshes of the token at once can leave the file as a null token on headless Linux (antigravity-cli#2098). So `agy` does not share its login between runs (`concurrentLogin` is unset): a person's Antigravity turns take the per-person lock and run one at a time, as Claude Code's do.
 
+If the sign-in's command prints no URL, the person is told why: `agy` missing (exit 127, which is what an image built before Antigravity was added gives) says the image needs rebuilding, and any other end says how the command ended. Forge logs the same once as `pim.coding.harness_login_nothing_printed`, with the exit status and what the command printed, redacted: URLs, `code=` and `token:` values and long token-like runs are replaced, so no sign-in code or `state` reaches the log.
+
 A run with no login prints "Authentication required" on its error output, and its result's error is "authentication failed or timed out". Both end the turn `login_required`, and the thread waits for the person.
 
 ## Its events
@@ -55,3 +57,19 @@ A run with no login prints "Authentication required" on its error output, and it
 ## Egress
 
 The workspace may reach `accounts.google.com`, `oauth2.googleapis.com`, `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.sandbox.googleapis.com`, `generativelanguage.googleapis.com`, `businessaicode.googleapis.com`, `aiplatform.googleapis.com` and `antigravity.google`, besides what every workspace may reach.
+
+## The image it runs in
+
+`services/workspace-agentd/Dockerfile` installs `agy` 1.5.26 from Google's release tarball in its `compose` stage and checks its SHA-512 for both architectures; the build runs `agy --version`. Both places coding runs get it from that stage: the OpenShell gateway's `pim-workspace:local` (profile `coding`) and `pim-coding-box` (profile `coding-box`, the `coding-box` target, which is `FROM compose`). Both are built on the Docker host, so `agy` is in a deployment only once its image has been rebuilt from a checkout that has it; a deployment that uses the box and rebuilt only `pim-workspace:local` has no `agy` where its sign-ins and threads run (that was the first report of "didn't print a sign-in URL"). A deploy now rebuilds both on every `up` (`pull_policy: build`). By hand, see "pim-coding-box" in [operations.md](operations.md), or for the gateway:
+
+```sh
+COMPOSE_PROFILES=coding deploy/compose/pim.sh build workspace-image   # rebuilds pim-workspace:local from services/workspace-agentd/
+docker run --rm --entrypoint agy pim-workspace:local --version        # 1.5.26
+```
+
+To check the running box without signing in (nothing it prints holds a credential):
+
+```sh
+docker exec pim-pim-coding-box-1 sh -c 'd=$(mktemp -d /tmp/agycheck.XXXX); HOME=$d SSH_CONNECTION=1 timeout 5 agy acp --login --disable-telemetry </dev/null 2>/dev/null | head -n 1; rm -rf "$d"'
+# Open this link in a browser to log in with Google:
+```

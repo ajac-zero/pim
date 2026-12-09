@@ -545,6 +545,8 @@ services:
   pim-coding-box:
     build: { context: ../../services/workspace-agentd, target: coding-box }
     image: ${PIM_CODING_BOX_IMAGE:-pim-coding-box:local}
+    # As `workspace-image`: built on this host, so every `up` rebuilds it (the Docker cache makes that seconds when nothing changed) and recreates the box when its image did change. Its /data volume is kept.
+    pull_policy: build
     profiles: [coding-box]
     restart: unless-stopped
     read_only: true
@@ -583,6 +585,8 @@ services:
   workspace-image:
     build: { context: ../../services/workspace-agentd, target: compose }
     image: pim-workspace:local
+    # Built on this host, and `up` builds an image only when there is none: without this a deploy that adds a CLI to the Dockerfile keeps running the image before it. An unchanged one is all cache.
+    pull_policy: build
     profiles: [coding]
     entrypoint: ["true"]
     network_mode: none

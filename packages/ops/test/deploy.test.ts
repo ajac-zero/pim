@@ -117,6 +117,19 @@ describe("the Compose homelab profile", () => {
 		expect(Object.keys(compose.services.runner.depends_on)).toEqual(expect.arrayContaining(["migrator", "pgbouncer", "nats", "objects-init"]));
 	});
 
+	it("rebuilds the coding images it builds on every up, so a deploy cannot leave a coding CLI out of the image threads and sign-ins run in", () => {
+		for (const name of ["workspace-image", "pim-coding-box"]) expect(compose.services[name].pull_policy, name).toBe("build");
+		expect(compose.services["workspace-image"].build.target).toBe("compose");
+		expect(compose.services["pim-coding-box"].build.target).toBe("coding-box");
+		// The box's image is the workspace image plus agentd, so the CLIs installed in the `compose` stage are in both; and the box's PATH keeps /usr/local/bin, where they are.
+		const dockerfile = read("services/workspace-agentd/Dockerfile");
+		const stage = (name: string) => dockerfile.split(/^(?=FROM )/m).find((part) => new RegExp(`^FROM .* AS ${name}\\b`).test(part)) ?? "";
+		expect(stage("coding-box")).toMatch(/^FROM compose AS coding-box/);
+		for (const cli of ["claude", "codex", "agy", "vibe"]) expect(stage("compose"), cli).toContain(`${cli} --version`);
+		expect(stage("compose")).toContain("install -m 755 /tmp/antigravity /usr/local/bin/agy");
+		expect(stage("coding-box")).toMatch(/PATH=[^\n]*:\/usr\/local\/bin:/);
+	});
+
 	it("runs coding sandboxes on a pinned OpenShell gateway that only the gate and forge roles can authenticate to, and that no sandbox can reach", () => {
 		const gateway = compose.services["openshell-gateway"];
 		const toml = read("deploy/compose/openshell/gateway.toml");

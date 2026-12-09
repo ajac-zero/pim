@@ -271,7 +271,7 @@ export async function runExec(spec, cwd, res, { baseEnv, maxOutputBytes, onStart
 		clearTimeout(drainTimer)
 		clearTimeout(run.detachTimer)
 		killGroup(pid, 'SIGKILL')
-		if (!hasBackground) await Promise.race([tiniExitedPromise, new Promise((r) => setTimeout(r, 200))])
+		if (!hasBackground) await Promise.race([tiniExitedPromise, new Promise((r) => setTimeout(r, 2000))])
 		send({ type: 'exit', code, signal, timedOut })
 		run.res?.end()
 		if (kept) setTimeout(() => execs.get(spec.id) === run && execs.delete(spec.id), detachMs).unref()

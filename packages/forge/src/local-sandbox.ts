@@ -173,7 +173,27 @@ export class LocalSandboxProvider implements ComputeProvider {
 		}
 	}
 
-	/** Fail-closed process quiescence verification: requires Linux + tini subreaper + current-boot ownership + readable /proc (checking cwd, environ, and open fds). Never returns 0 on platform/restart/permission failure! */
+	private async inspectProcState(pidName: string): Promise<{ gone: boolean; state: string }> {
+		try {
+			const stat = await fsp.readFile(`${this.procRoot}/${pidName}/stat`, "utf8");
+			const rp = stat.lastIndexOf(")");
+			if (rp < 0) return { gone: false, state: "?" };
+			const state = stat.slice(rp + 2).split(" ")[0] || "?";
+			return { gone: state === "Z" || state === "X", state };
+		} catch (err: any) {
+			if (err?.code === "ENOENT" || err?.code === "ESRCH") return { gone: true, state: "gone" };
+			return { gone: false, state: `err:${err?.code ?? "unknown"}` };
+		}
+	}
+
+	private async isExitingOrZombie(pidName: string): Promise<{ gone: boolean; state: string }> {
+		const first = await this.inspectProcState(pidName);
+		if (first.gone) return first;
+		await new Promise((r) => setTimeout(r, 15));
+		return this.inspectProcState(pidName);
+	}
+
+	/** Fail-closed process quiescence verification: requires Linux + tini subreaper + current-boot ownership + readable /proc (checking cwd, environ, and open fds). Never returns 0 on platform/restart/live permission failure! */
 	private async verifyNoBackgroundProcesses(tag: string): Promise<number> {
 		if (process.platform !== "linux" || !this.tiniPath) {
 			throw new WorkspaceBusyError("quiesce_unverifiable", "Safe workspace quiescence requires Linux with tini subreaper support");
@@ -211,12 +231,21 @@ export class LocalSandboxProvider implements ComputeProvider {
 				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot stat ${this.procRoot}/${name}${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
 			}
 			if (myUid !== null && myUid !== 0 && st.uid !== myUid) continue;
+			const initial = await this.inspectProcState(name);
+			if (initial.gone) continue;
 			let matched = false;
+			let skipPid = false;
 			try {
 				const cwd = await fsp.readlink(`${this.procRoot}/${name}/cwd`);
 				if (cwd === workDir || cwd.startsWith(prefix)) matched = true;
 			} catch (err: any) {
 				if (isGone(err)) continue;
+				if (err?.code === "EACCES") {
+					const check = await this.isExitingOrZombie(name);
+					if (check.gone) continue;
+					const comm = await this.readProcComm(name);
+					throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/cwd${comm ? ` (${comm})` : ""} state=${check.state} (${err.code}); refusing to assume quiescence`);
+				}
 				const comm = await this.readProcComm(name);
 				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/cwd${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
 			}
@@ -229,6 +258,12 @@ export class LocalSandboxProvider implements ComputeProvider {
 				if (envText.includes(homeMarker)) matched = true;
 			} catch (err: any) {
 				if (isGone(err)) continue;
+				if (err?.code === "EACCES") {
+					const check = await this.isExitingOrZombie(name);
+					if (check.gone) continue;
+					const comm = await this.readProcComm(name);
+					throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/environ${comm ? ` (${comm})` : ""} state=${check.state} (${err.code}); refusing to assume quiescence`);
+				}
 				const comm = await this.readProcComm(name);
 				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/environ${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
 			}
@@ -247,6 +282,15 @@ export class LocalSandboxProvider implements ComputeProvider {
 						}
 					} catch (fdErr: any) {
 						if (isGone(fdErr)) continue;
+						if (fdErr?.code === "EACCES") {
+							const check = await this.isExitingOrZombie(name);
+							if (check.gone) {
+								skipPid = true;
+								break;
+							}
+							const comm = await this.readProcComm(name);
+							throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd/${fd}${comm ? ` (${comm})` : ""} state=${check.state} (${fdErr.code}); refusing to assume quiescence`);
+						}
 						const comm = await this.readProcComm(name);
 						throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd/${fd}${comm ? ` (${comm})` : ""} (${fdErr?.code ?? fdErr?.message}); refusing to assume quiescence`);
 					}
@@ -254,9 +298,16 @@ export class LocalSandboxProvider implements ComputeProvider {
 			} catch (err: any) {
 				if (err instanceof WorkspaceBusyError) throw err;
 				if (isGone(err)) continue;
+				if (err?.code === "EACCES") {
+					const check = await this.isExitingOrZombie(name);
+					if (check.gone) continue;
+					const comm = await this.readProcComm(name);
+					throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd${comm ? ` (${comm})` : ""} state=${check.state} (${err.code}); refusing to assume quiescence`);
+				}
 				const comm = await this.readProcComm(name);
 				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
 			}
+			if (skipPid) continue;
 			if (matched) count++;
 		}
 		return count;
@@ -412,7 +463,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 					if (settled) return;
 					settled = true;
 					if (timer) clearTimeout(timer);
-					if (!hasBackground && !tiniExited) await Promise.race([tiniClosed, new Promise((r) => setTimeout(r, 200))]);
+					if (!hasBackground && !tiniExited) await Promise.race([tiniClosed, new Promise((r) => setTimeout(r, 2000))]);
 					release();
 					done({ code, stdout, stderr, ...(timedOut ? { timedOut } : {}) });
 				};

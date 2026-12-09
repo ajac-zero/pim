@@ -367,7 +367,10 @@ describe("stopping, keeping and retrying turns", () => {
 		expect(host("show", `${t.branch}:one.txt`)).toBe("one.txt");
 		await s.sandboxes.exec(t.workspaceRef, ["sh", "-c", "echo three > three.txt"]);
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		const bundled = (await s.pool.query("select head_sha from pim_forge.forge_autosaves where thread_id = $1", [threadId])).rows[0]!.head_sha;
 		expect(bundled).not.toBe((pushed as any).sha);
 		// The sandbox is gone; the diff is what was kept, and one that was never kept needs a workspace.
@@ -519,7 +522,10 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		expect(first).toMatchObject({ state: "failed", stateReason: "error" });
 		expect(await s.scheduler.slots("default")).toContain(threadId);
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		// It is still failed, with what it said; the slot, the sandbox and the compute stretch are given back.
 		expect(await s.store.get(threadId)).toMatchObject({ state: "failed", stateReason: "error", workspaceRef: null });
 		expect(await s.scheduler.slots("default")).not.toContain(threadId);
@@ -661,7 +667,10 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		const t = (await s.store.get(threadId))!;
 		expect(host("show", `${t.branch}:kept.txt`)).toBe("kept.txt");
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		const made = s.sandboxes.created.length;
 		// The branch on the host is the thread's work: nothing is brought back to push or merge it.
 		expect(await s.forge.push(ada, threadId)).toMatchObject({ status: "done", outcome: "unchanged", sha: host("rev-parse", `refs/heads/${t.branch}`) });
@@ -677,7 +686,10 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		await s.store.locked(threadId, (q) => s.store.patch(q, threadId, { last_pushed_sha: null }));
 		await s.sandboxes.exec(h.workspaceRef, ["sh", "-c", "echo three > three.txt"]);
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		expect((await s.store.get(threadId))!.workspaceRef).toBeNull();
 		const sweeping = setInterval(() => void w.dispatch().catch(() => {}), 50);
 		try {
@@ -697,7 +709,10 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		const { threadId } = await s.forge.start(ada, startReq(`failed-ship-${++n}`, { harness: "claude-code" }));
 		await w.step(threadId);
 		s.advance(121_000);
-		expect(await w.reap((id) => s.forge.autosave(id))).toContain(threadId);
+		{
+			const reaped = await w.reap((id) => s.forge.autosave(id));
+			expect(reaped, JSON.stringify((await s.store.get(threadId))?.provisioning?.autosaveFailure)).toContain(threadId);
+		}
 		expect(await s.store.get(threadId)).toMatchObject({ state: "failed", workspaceRef: null });
 		const sweeping = setInterval(() => void w.dispatch().catch(() => {}), 50);
 		try {

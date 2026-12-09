@@ -210,8 +210,29 @@ export async function createAgentd(config) {
 			return ''
 		}
 	}
+	const inspectProcState = async (pidName) => {
+		try {
+			const stat = await fs.readFile(`${procRoot}/${pidName}/stat`, 'utf8')
+			const rp = stat.lastIndexOf(')')
+			if (rp < 0) return { gone: false, state: '?' }
+			const state = stat.slice(rp + 2).split(' ')[0] || '?'
+			return { gone: state === 'Z' || state === 'X', state }
+		} catch (err) {
+			if (err?.code === 'ENOENT' || err?.code === 'ESRCH') return { gone: true, state: 'gone' }
+			return { gone: false, state: `err:${err?.code ?? 'unknown'}` }
+		}
+	}
+	// Positively proves whether an EACCES on /proc/<pid>/{cwd,environ,fd} came from a process exiting
+	// through Linux do_exit() (exit_mm clears task->mm microseconds before EXIT_ZOMBIE, causing EACCES).
+	// Never excuses a live PR_SET_DUMPABLE=0 process: live processes stay non-zombie and fail closed.
+	const isExitingOrZombie = async (pidName) => {
+		const first = await inspectProcState(pidName)
+		if (first.gone) return first
+		await new Promise((r) => setTimeout(r, 15))
+		return inspectProcState(pidName)
+	}
 	// Fail-closed verification that ZERO live OS processes hold cwd, env, or open file descriptors rooted in `rootDir`.
-	// Never returns 0 on non-Linux, missing subreaper, preexisting/post-restart sessions, /proc readdir failure, or same-UID permission failures: throws 409 `quiesce_unverifiable` so callers retain the workspace.
+	// Never returns 0 on non-Linux, missing subreaper, preexisting/post-restart sessions, /proc readdir failure, or live same-UID permission failures: throws 409 `quiesce_unverifiable` so callers retain the workspace.
 	const verifyNoSessionProcesses = async (id, rootDir) => {
 		if (process.platform !== 'linux' || !tiniPath) {
 			throw new HttpError(409, 'quiesce_unverifiable', 'Safe workspace quiescence requires Linux with tini subreaper support; retaining workspace')
@@ -252,12 +273,22 @@ export async function createAgentd(config) {
 			}
 			// Only processes owned by our own UID (or all when running as root) could be spawned by this agentd user.
 			if (myUid !== null && myUid !== 0 && st.uid !== myUid) continue
+			// Already-zombie/dead processes have destroyed mm/fs/files in kernel do_exit() and cannot execute or write.
+			const initial = await inspectProcState(name)
+			if (initial.gone) continue
 			let matched = false
+			let skipPid = false
 			try {
 				const cwd = await fs.readlink(`${procRoot}/${name}/cwd`)
 				if (cwd === rootDir || cwd.startsWith(prefix)) matched = true
 			} catch (err) {
 				if (isGone(err)) continue
+				if (err?.code === 'EACCES') {
+					const check = await isExitingOrZombie(name)
+					if (check.gone) continue
+					const comm = await readProcComm(name)
+					throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/cwd${comm ? ` (${comm})` : ''} state=${check.state} (${err.code}); refusing to assume quiescence`)
+				}
 				const comm = await readProcComm(name)
 				throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/cwd${comm ? ` (${comm})` : ''} (${err?.code ?? err?.message}); refusing to assume quiescence`)
 			}
@@ -270,6 +301,12 @@ export async function createAgentd(config) {
 				if (envBuf.includes(homeMarker) || envBuf.includes(tmpMarker)) matched = true
 			} catch (err) {
 				if (isGone(err)) continue
+				if (err?.code === 'EACCES') {
+					const check = await isExitingOrZombie(name)
+					if (check.gone) continue
+					const comm = await readProcComm(name)
+					throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/environ${comm ? ` (${comm})` : ''} state=${check.state} (${err.code}); refusing to assume quiescence`)
+				}
 				const comm = await readProcComm(name)
 				throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/environ${comm ? ` (${comm})` : ''} (${err?.code ?? err?.message}); refusing to assume quiescence`)
 			}
@@ -288,6 +325,15 @@ export async function createAgentd(config) {
 						}
 					} catch (fdErr) {
 						if (isGone(fdErr)) continue
+						if (fdErr?.code === 'EACCES') {
+							const check = await isExitingOrZombie(name)
+							if (check.gone) {
+								skipPid = true
+								break
+							}
+							const comm = await readProcComm(name)
+							throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/fd/${fd}${comm ? ` (${comm})` : ''} state=${check.state} (${fdErr.code}); refusing to assume quiescence`)
+						}
 						const comm = await readProcComm(name)
 						throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/fd/${fd}${comm ? ` (${comm})` : ''} (${fdErr?.code ?? fdErr?.message}); refusing to assume quiescence`)
 					}
@@ -295,9 +341,16 @@ export async function createAgentd(config) {
 			} catch (err) {
 				if (err instanceof HttpError) throw err
 				if (isGone(err)) continue
+				if (err?.code === 'EACCES') {
+					const check = await isExitingOrZombie(name)
+					if (check.gone) continue
+					const comm = await readProcComm(name)
+					throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/fd${comm ? ` (${comm})` : ''} state=${check.state} (${err.code}); refusing to assume quiescence`)
+				}
 				const comm = await readProcComm(name)
 				throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/fd${comm ? ` (${comm})` : ''} (${err?.code ?? err?.message}); refusing to assume quiescence`)
 			}
+			if (skipPid) continue
 			if (matched) count++
 		}
 		return count

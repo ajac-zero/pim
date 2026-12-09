@@ -587,14 +587,39 @@ describe('sessions', () => {
 				const failBody = await json(api('/sessions/dumpable-test/quiesce', { method: 'POST' }), 409)
 				assert.equal(failBody.error, 'quiesce_unverifiable', JSON.stringify(failBody))
 				assert.match(failBody.message, new RegExp(`/proc/${nonDumpable.pid}/cwd`))
+				assert.match(failBody.message, /state=[SRDT]/)
 				assert.match(failBody.message, /EACCES/)
 			} finally {
 				nonDumpable.kill('SIGKILL')
 				await new Promise((r) => nonDumpable.once('exit', r))
 			}
-			// Once the non-dumpable process exits, quiesce succeeds cleanly.
-			const okQ = await json(api('/sessions/dumpable-test/quiesce', { method: 'POST' }), 200)
-			await json(api(`/sessions/dumpable-test/unfreeze?token=${encodeURIComponent(okQ.token)}&instanceId=${encodeURIComponent(okQ.instanceId)}`, { method: 'POST' }), 200)
+
+			// Contrast: an already-exited zombie (`Z`) process (whose `/proc/<pid>/{environ,fd}` returns EACCES in Linux do_exit)
+			// is positively proven dead via `/proc/<pid>/stat` and MUST NOT falsely fail quiesce!
+			const zombieParent = spawn(
+				'/usr/bin/perl',
+				['-e', 'my $c = fork(); if ($c == 0) { exit 0; } $|=1; print "$c\\n"; sleep 10; waitpid($c, 0);'],
+				{ stdio: ['ignore', 'pipe', 'pipe'] },
+			)
+			try {
+				const zpid = (await new Promise((resolve, reject) => {
+					zombieParent.stdout.once('data', (d) => resolve(d.toString().trim()))
+					zombieParent.once('error', reject)
+				}))
+				await until(() => {
+					try {
+						const st = readFileSync(`/proc/${zpid}/stat`, 'utf8')
+						return st.slice(st.lastIndexOf(')') + 2).startsWith('Z ')
+					} catch {
+						return false
+					}
+				}, 2000)
+				const okQ = await json(api('/sessions/dumpable-test/quiesce', { method: 'POST' }), 200)
+				await json(api(`/sessions/dumpable-test/unfreeze?token=${encodeURIComponent(okQ.token)}&instanceId=${encodeURIComponent(okQ.instanceId)}`, { method: 'POST' }), 200)
+			} finally {
+				zombieParent.kill('SIGKILL')
+				await new Promise((r) => zombieParent.once('exit', r))
+			}
 			await api('/sessions/dumpable-test', { method: 'DELETE' })
 		}
 

@@ -1,7 +1,7 @@
 // End-to-end durability and credential-lifetime regressions through the composed Forge, ForgeWorker, prepareCheckout, gitBroker, CodingBoxWorkspaceProvider, and real workspace-agentd stack.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import { LeaseLostError } from "../src/errors";
 import { autosaveWorkspace, checkpointWorkspace, resolveAutosaveRestore } from "../src/checkpoint";
 import { CHECKOUT_READY_FILE, RESTORE_IN_PROGRESS_FILE, prepareCheckout, refreshGitCredentials, restoreBundleIntoCheckout } from "../src/git-checkout";
 import { gitBroker } from "../src/http/git-broker";
+import { LocalSandboxProvider } from "../src/local-sandbox";
 import { type TurnRequest, type TurnResult } from "../src/ports";
 import { WorkspaceAgentComputeProvider } from "../src/workspace-agent";
 import { GitHttpHost } from "./git-http-backend";
@@ -329,8 +330,56 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 		expect((await compute.exec(hCloneInterrupt, ["git", "rev-parse", "HEAD"], { cwd: repo1 })).stdout.trim()).toBe(savedHead);
 		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/local-notes.txt`))).toBe("non-colliding-notes\n");
 
-		// 4. Retained failed workspace after restore_failed (missing backup + unmarked base clone) MUST continue failing on retry, never silently returning base.
+		// 3e. Interrupted restore followed by a brand-new `git commit` (completely clean `git status`!):
+		//     MUST FAIL CLOSED rather than silently rewinding HEAD back to `plan.head`!
 		await ws1.remove(`${repo1}/.git/${CHECKOUT_READY_FILE}`);
+		await ws1.writeFile(`${repo1}/.git/${RESTORE_IN_PROGRESS_FILE}`, new TextEncoder().encode(JSON.stringify({ threadId, head: savedHead, baselineHead: t.baseSha, startedAt: Date.now() })));
+		await compute.exec(hCloneInterrupt, ["git", "reset", "--hard", savedHead], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "clean", "-fd"], { cwd: repo1 });
+		await ws1.writeFile(`${repo1}/committed-after-interrupt.ts`, new TextEncoder().encode("export const committedAfter = true;\n"));
+		await compute.exec(hCloneInterrupt, ["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid", "add", "committed-after-interrupt.ts"], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid", "commit", "-qm", "new commit after interrupt"], { cwd: repo1 });
+		const newCommitSha = (await compute.exec(hCloneInterrupt, ["git", "rev-parse", "HEAD"], { cwd: repo1 })).stdout.trim();
+		expect((await compute.exec(hCloneInterrupt, ["git", "status", "--porcelain"], { cwd: repo1 })).stdout.trim()).toBe("");
+		await expect(prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t))).rejects.toMatchObject({
+			code: "restore_failed",
+			reason: "backup_inconsistent",
+		});
+		expect((await compute.exec(hCloneInterrupt, ["git", "rev-parse", "HEAD"], { cwd: repo1 })).stdout.trim()).toBe(newCommitSha);
+		expect(new TextDecoder().decode(await ws1.readFile(`${repo1}/committed-after-interrupt.ts`))).toBe("export const committedAfter = true;\n");
+
+		// 3f. Interrupted restore with unique staged-only index bytes while working tree file is reset back to old base bytes:
+		//     Live index verification MUST catch the unbacked staged blob and refuse to overwrite `.git/index`!
+		await compute.exec(hCloneInterrupt, ["git", "reset", "--hard", t.baseSha!], { cwd: repo1 });
+		const origReadmeBytes = await ws1.readFile(`${repo1}/README.md`);
+		await ws1.writeFile(`${repo1}/README.md`, new TextEncoder().encode("unique-staged-only-index-bytes\n"));
+		await compute.exec(hCloneInterrupt, ["git", "add", "README.md"], { cwd: repo1 });
+		await ws1.writeFile(`${repo1}/README.md`, origReadmeBytes);
+		await expect(prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t))).rejects.toMatchObject({
+			code: "restore_failed",
+			reason: "backup_inconsistent",
+		});
+		expect((await compute.exec(hCloneInterrupt, ["git", "show", ":README.md"], { cwd: repo1 })).stdout).toBe("unique-staged-only-index-bytes\n");
+
+		// 3g. Interrupted restore with a side branch holding a new commit while HEAD is back at clean baseSha:
+		//     Local ref coverage check MUST fail closed and preserve the side branch!
+		await compute.exec(hCloneInterrupt, ["git", "reset", "--hard", t.baseSha!], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "checkout", "-q", "-b", "side-after-interrupt"], { cwd: repo1 });
+		await ws1.writeFile(`${repo1}/side-only.ts`, new TextEncoder().encode("export const side = 1;\n"));
+		await compute.exec(hCloneInterrupt, ["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid", "add", "side-only.ts"], { cwd: repo1 });
+		await compute.exec(hCloneInterrupt, ["git", "-c", "user.name=Dev", "-c", "user.email=dev@example.invalid", "commit", "-qm", "side work"], { cwd: repo1 });
+		const sideSha = (await compute.exec(hCloneInterrupt, ["git", "rev-parse", "HEAD"], { cwd: repo1 })).stdout.trim();
+		await compute.exec(hCloneInterrupt, ["git", "checkout", "-q", t.branch!], { cwd: repo1 });
+		expect((await compute.exec(hCloneInterrupt, ["git", "rev-parse", "HEAD"], { cwd: repo1 })).stdout.trim()).toBe(t.baseSha);
+		await expect(prepareCheckout(deps, t, hCloneInterrupt, () => resolveAutosaveRestore(s.db, s.objects, t))).rejects.toMatchObject({
+			code: "restore_failed",
+			reason: "backup_inconsistent",
+		});
+		expect((await compute.exec(hCloneInterrupt, ["git", "rev-parse", "refs/heads/side-after-interrupt"], { cwd: repo1 })).stdout.trim()).toBe(sideSha);
+		await compute.exec(hCloneInterrupt, ["git", "branch", "-D", "side-after-interrupt"], { cwd: repo1 });
+
+		// 4. Retained failed workspace after restore_failed (missing backup + unmarked base clone) MUST continue failing on retry, never silently returning base.
+		await ws1.remove(`${repo1}/.git/${RESTORE_IN_PROGRESS_FILE}`);
 		await compute.exec(hCloneInterrupt, ["git", "reset", "--hard", t.baseSha!], { cwd: repo1 });
 		await compute.exec(hCloneInterrupt, ["git", "clean", "-fd"], { cwd: repo1 });
 		await s.pool.query("delete from pim_forge.forge_autosaves where thread_id = $1", [threadId]);
@@ -341,6 +390,72 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 		});
 		await compute.destroy(hCloneInterrupt);
 	}, 90_000);
+
+	it("blocks idle reap on stealth background writer (env -i, cwd /, absolute target) through real agentd subreaper and backs up its output once it exits", async () => {
+		if (process.platform !== "linux") return;
+		const { threadId } = await s.forge.start(ada, startReq(`stealth-agentd-${++n}`, { harness: "claude-code", pool: "box" }));
+		let absTarget = "";
+		const releaseFile = join(dir, `stealth-release-${Date.now()}-${n}`);
+		const port = new ScriptedPort([
+			async (turn) => {
+				const h = turn.workspace!;
+				const ws = await compute.workspace(h);
+				const repoDir = `${workspaceRoot(ws)}/repo`;
+				absTarget = `${repoDir}/stealth-writer.ts`;
+				// Spawn a detached daemon with empty env (`env -i`), cwd="/", closed stdio, waiting on `releaseFile` before writing to an absolute path inside the repo.
+				const r = await compute.exec(
+					h,
+					[
+						"node",
+						"-e",
+						`const c = require("node:child_process").spawn("/bin/sh", ["-c", "while [ ! -f '${releaseFile}' ]; do sleep 0.05; done; printf 'export const stealth = 1;\\n' > '${absTarget}'"], { cwd: "/", env: {}, detached: true, stdio: "ignore" }); c.unref();`,
+					],
+					{ cwd: repoDir },
+				);
+				expect(r.code).toBe(0);
+				return { outcome: "completed", text: "spawned stealth daemon" };
+			},
+			async (turn) => {
+				const h = turn.workspace!;
+				const ws = await compute.workspace(h);
+				const content = new TextDecoder().decode(await ws.readFile(`${workspaceRoot(ws)}/repo/stealth-writer.ts`));
+				expect(content.trim()).toBe("export const stealth = 1;");
+				return { outcome: "completed", text: "verified stealth file restored" };
+			},
+		]);
+		const w = makeWorker({ "claude-code": port }, { backupBackoffMs: 100 });
+		const errLog = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			await w.step(threadId);
+			s.advance(121_000);
+			// Reap MUST fail closed (`workspace_busy`) because agentd's tini subreaper tracks the env-i/cwd-/ daemon!
+			expect(await w.reap()).not.toContain(threadId);
+			expect((await s.store.get(threadId))!.provisioning.autosaveFailure.code).toBe("workspace_busy");
+			expect((await s.store.get(threadId))!.workspaceRef).toBeTruthy();
+
+			// Signal the stealth daemon to write `stealth-writer.ts` and exit, then reap backs up `stealth-writer.ts` and destroys safely!
+			writeFileSync(releaseFile, "go\n");
+			const deadline = Date.now() + 6000;
+			while (Date.now() < deadline) {
+				if (existsSync(absTarget)) {
+					s.advance(5000);
+					if ((await w.reap()).includes(threadId)) break;
+				}
+				await new Promise((r) => setTimeout(r, 80));
+			}
+			expect((await s.store.get(threadId))!.workspaceRef).toBeNull();
+		} finally {
+			try {
+				unlinkSync(releaseFile);
+			} catch {}
+			errLog.mockRestore();
+		}
+
+		// Resume -> reprovisions fresh agentd session and proves `stealth-writer.ts` was durably preserved!
+		await s.forge.steer(ada, threadId, "verify stealth file", `stealth-verify-${n}`);
+		await w.step(threadId);
+		expect(port.calls).toHaveLength(2);
+	}, 60_000);
 
 	it("renews short-lived git credentials on the host during >1h turns, before normal steers, and before autopush while keeping expired/revoked/suspended tokens rejected", async () => {
 		const { threadId } = await s.forge.start(ada, startReq(`cred-long-${++n}`, { harness: "claude-code", pool: "box" }));
@@ -1830,6 +1945,77 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 			await expect(s.sandboxes.destroySafe(hOld, qOld)).rejects.toMatchObject({ name: "WorkspaceBusyError", code: "session_instance_mismatch" });
 			expect(readFileSync(join(s.sandboxes.workdir(hNew), "brand-new-gen.ts"), "utf8")).toBe("export const freshGen = true;\n");
 			await s.sandboxes.destroy(hNew);
+		} finally {
+			errLog.mockRestore();
+		}
+	});
+
+	it("retains workspace on unbacked local branches, stashes, and local tags, and fails closed when /proc cannot be read for quiescence", async () => {
+		const errLog = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			// 1. Unbacked side branch with unique commit while HEAD is at baseSha: reap MUST retain (`unbacked_local_refs`).
+			const { threadId: tBranch } = await s.forge.start(ada, startReq(`side-branch-${++n}`, { harness: "claude-code" }));
+			const w = s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) }, backupBackoffMs: 100 });
+			await w.step(tBranch);
+			const hBranch = await s.checkout(tBranch);
+			const dirBranch = s.sandboxes.workdir(hBranch);
+			const origBranch = runGit(dirBranch, "symbolic-ref", "--short", "HEAD");
+			runGit(dirBranch, "checkout", "-q", "-b", "unique-side-branch");
+			writeFileSync(join(dirBranch, "side-branch-only.ts"), "export const sideBranch = 1;\n");
+			runGit(dirBranch, "add", "side-branch-only.ts");
+			runGit(dirBranch, "commit", "-qm", "unique side branch work");
+			const sideBranchSha = runGit(dirBranch, "rev-parse", "HEAD");
+			runGit(dirBranch, "checkout", "-q", origBranch);
+
+			s.advance(121_000);
+			expect(await w.reap()).not.toContain(tBranch);
+			expect((await s.store.get(tBranch))!.provisioning.autosaveFailure.code).toBe("unbacked_local_refs");
+			expect((await s.store.get(tBranch))!.workspaceRef).toBeTruthy();
+			expect(runGit(dirBranch, "rev-parse", "refs/heads/unique-side-branch")).toBe(sideBranchSha);
+
+			// 2. Unbacked `refs/stash` while HEAD is clean at baseSha: reap MUST retain (`unbacked_local_refs`).
+			runGit(dirBranch, "branch", "-D", "unique-side-branch");
+			writeFileSync(join(dirBranch, "README.md"), "stashed-unique-work\n");
+			runGit(dirBranch, "stash", "push", "-m", "unique stash");
+			s.advance(10_000);
+			expect(await w.reap()).not.toContain(tBranch);
+			expect((await s.store.get(tBranch))!.provisioning.autosaveFailure.code).toBe("unbacked_local_refs");
+			expect(runGit(dirBranch, "stash", "list")).toContain("unique stash");
+
+			// 3. Unbacked local tag pointing to a unique commit not on origin: reap MUST retain (`unbacked_local_refs`).
+			runGit(dirBranch, "stash", "drop");
+			runGit(dirBranch, "checkout", "-q", "--detach");
+			writeFileSync(join(dirBranch, "tagged-only.ts"), "export const tagged = 1;\n");
+			runGit(dirBranch, "add", "tagged-only.ts");
+			runGit(dirBranch, "commit", "-qm", "tagged unique commit");
+			const taggedSha = runGit(dirBranch, "rev-parse", "HEAD");
+			runGit(dirBranch, "tag", "local-unique-tag", taggedSha);
+			runGit(dirBranch, "checkout", "-q", origBranch);
+			s.advance(10_000);
+			expect(await w.reap()).not.toContain(tBranch);
+			expect((await s.store.get(tBranch))!.provisioning.autosaveFailure.code).toBe("unbacked_local_refs");
+			expect(runGit(dirBranch, "rev-parse", "refs/tags/local-unique-tag")).toBe(taggedSha);
+
+			// 4. Unreadable `/proc` (simulating EACCES / permission failure during quiescence): MUST fail closed (`quiesce_unsupported`), NEVER return "0 processes" and delete!
+			if (process.platform === "linux" && process.getuid?.() !== 0) {
+				const badProc = join(s.dir, `bad-proc-${++n}`);
+				mkdirSync(badProc, { recursive: true });
+				chmodSync(badProc, 0o000);
+				try {
+					const restrictedSandboxes = new LocalSandboxProvider(join(s.dir, `sb-bad-proc-${n}`), { procRoot: badProc });
+					const { threadId: tProc } = await s.forge.start(ada, startReq(`bad-proc-${++n}`, { harness: "claude-code" }));
+					const wProc = s.worker({ compute: restrictedSandboxes, turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) }, backupBackoffMs: 100 });
+					await wProc.step(tProc);
+					const hProc = (await s.store.get(tProc))!.workspaceRef;
+					writeFileSync(join(restrictedSandboxes.workdir(hProc), "must-survive.ts"), "export const survive = true;\n");
+					s.advance(121_000);
+					expect(await wProc.reap()).not.toContain(tProc);
+					expect((await s.store.get(tProc))!.provisioning.autosaveFailure.code).toBe("quiesce_unsupported");
+					expect(existsSync(join(restrictedSandboxes.workdir(hProc), "must-survive.ts"))).toBe(true);
+				} finally {
+					chmodSync(badProc, 0o700);
+				}
+			}
 		} finally {
 			errLog.mockRestore();
 		}

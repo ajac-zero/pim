@@ -344,4 +344,140 @@ describe('sessions', () => {
 		assert.equal(await (await get('quiesce-test', 'new-gen.txt')).text(), 'keep')
 		await api('/sessions/quiesce-test', { method: 'DELETE' })
 	})
+
+	test('serializes concurrent same-id create/delete, enforces exclusive instanceId, strict unfreeze, and blocks raw delete while frozen', async () => {
+		// 1. Concurrent first-creates all observe the exact same exclusive instanceId.
+		const createdAll = await Promise.all([1, 2, 3, 4, 5].map(() => create('first-race')))
+		const firstId = createdAll[0].instanceId
+		assert.ok(firstId)
+		for (const c of createdAll) assert.equal(c.instanceId, firstId)
+
+		// 2. Strict unfreeze requires exact matching token + instanceId; raw DELETE without force=1 cannot bypass an active freeze!
+		const q1 = await (await api('/sessions/first-race/quiesce', { method: 'POST' })).json()
+		assert.equal((await api('/sessions/first-race/unfreeze', { method: 'POST' })).status, 400)
+		assert.equal((await api('/sessions/first-race/unfreeze?token=wrong', { method: 'POST' })).status, 409)
+		assert.equal((await api(`/sessions/first-race/unfreeze?token=${encodeURIComponent(q1.token)}&instanceId=wrong`, { method: 'POST' })).status, 409)
+		const rawDelFrozen = await api('/sessions/first-race', { method: 'DELETE' })
+		assert.equal(rawDelFrozen.status, 409)
+		assert.equal((await rawDelFrozen.json()).error, 'session_frozen')
+		assert.equal((await api(`/sessions/first-race/unfreeze?token=${encodeURIComponent(q1.token)}&instanceId=${encodeURIComponent(q1.instanceId)}`, { method: 'POST' })).status, 200)
+		await api('/sessions/first-race', { method: 'DELETE' })
+
+		// 3. True concurrent same-id POST create racing a paused safe DELETE: old DELETE can never delete the recreated session!
+		let releaseDelete
+		let deletePaused
+		const pausedPromise = new Promise((r) => (deletePaused = r))
+		const resumeDelete = new Promise((r) => (releaseDelete = r))
+		const raceTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'agentd-race-'))
+		const raceSrv = await createAgentd({
+			token: TOKEN,
+			root: raceTmp,
+			sessionsRoot: path.join(raceTmp, 'sessions'),
+			_testHooks: {
+				beforeSafeDeleteRm: async () => {
+					deletePaused()
+					await resumeDelete
+				},
+			},
+		})
+		await new Promise((r) => raceSrv.listen(0, '127.0.0.1', r))
+		const raceBase = `http://127.0.0.1:${raceSrv.address().port}`
+		const raceApi = (p, init = {}) => fetch(`${raceBase}${p}`, { ...init, headers: { authorization: `Bearer ${TOKEN}`, ...init.headers } })
+		try {
+			const s1 = await (await raceApi('/sessions/same-id', { method: 'POST' })).json()
+			const q = await (await raceApi('/sessions/same-id/quiesce', { method: 'POST' })).json()
+			// Start safe DELETE (pauses right before fs.rm inside per-session lock).
+			const delP = raceApi(`/sessions/same-id?safe=1&quiesceToken=${encodeURIComponent(q.token)}&instanceId=${encodeURIComponent(q.instanceId)}`, { method: 'DELETE' })
+			await pausedPromise
+			// Fire concurrent POST for the exact same session id while old DELETE is mid-flight!
+			const recreateP = raceApi('/sessions/same-id', { method: 'POST' }).then((r) => r.json())
+			await new Promise((r) => setTimeout(r, 50))
+			releaseDelete()
+			const [delRes, s2] = await Promise.all([delP, recreateP])
+			assert.equal(delRes.status, 200)
+			assert.notEqual(s2.instanceId, s1.instanceId)
+			// New session must exist cleanly and accept writes!
+			const putRes = await raceApi('/sessions/same-id/file?path=survived.txt', { method: 'PUT', body: 'new-instance-data' })
+			assert.equal(putRes.status, 200)
+			const getRes = await raceApi('/sessions/same-id/file?path=survived.txt')
+			assert.equal(await getRes.text(), 'new-instance-data')
+		} finally {
+			await new Promise((r) => raceSrv.close(r))
+			await fs.rm(raceTmp, { recursive: true, force: true })
+		}
+	})
+
+	test('catches stealth background writer (env -i, cwd /, absolute session target) via subreaper and fails closed on /proc permission failure or missing tini', async () => {
+		// 1. Stealth daemon with empty env, cwd='/', closed stdio, writing to absolute path inside session root.
+		if (process.platform === 'linux') {
+			const s = await create('stealth-bg')
+			const targetAbs = path.join(s.root, 'stealth-late.txt')
+			const spawnRes = await api('/sessions/stealth-bg/exec', {
+				method: 'POST',
+				body: JSON.stringify({
+					cmd: [
+						'node',
+						'-e',
+						`const c = require("node:child_process").spawn("/bin/sh", ["-c", "sleep 0.6; echo stealth > ${targetAbs}"], { cwd: "/", env: {}, detached: true, stdio: "ignore" }); c.unref();`,
+					],
+					timeoutMs: 5000,
+				}),
+			})
+			assert.equal(spawnRes.status, 200)
+			await spawnRes.text()
+			// Parent exec exited cleanly; stealth daemon has cwd=/, env={}, stdio=ignore — subreaper MUST still catch it!
+			const qBusy = await api('/sessions/stealth-bg/quiesce', { method: 'POST' })
+			assert.equal(qBusy.status, 409)
+			assert.equal((await qBusy.json()).error, 'session_busy')
+			assert.ok(await until(async () => (await get('stealth-bg', 'stealth-late.txt')).status === 200, 3000))
+			assert.equal((await (await get('stealth-bg', 'stealth-late.txt')).text()).trim(), 'stealth')
+			assert.ok(
+				await until(async () => {
+					const r = await api('/sessions/stealth-bg/quiesce', { method: 'POST' })
+					if (r.status === 200) {
+						const q = await r.json()
+						await api(`/sessions/stealth-bg/unfreeze?token=${encodeURIComponent(q.token)}&instanceId=${encodeURIComponent(q.instanceId)}`, { method: 'POST' })
+						return true
+					}
+					return false
+				}, 3000),
+			)
+			await api('/sessions/stealth-bg', { method: 'DELETE' })
+		}
+
+		// 2. /proc permission failure MUST fail closed with 409 quiesce_unverifiable (NEVER return 200 assuming 0 processes!).
+		const permTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'agentd-proc-perm-'))
+		const blockedProc = path.join(permTmp, 'blocked-proc')
+		await fs.mkdir(blockedProc, { mode: 0o000 })
+		const permSrv = await createAgentd({ token: TOKEN, root: permTmp, sessionsRoot: path.join(permTmp, 'sessions'), procRoot: blockedProc })
+		await new Promise((r) => permSrv.listen(0, '127.0.0.1', r))
+		const permBase = `http://127.0.0.1:${permSrv.address().port}`
+		const permApi = (p, init = {}) => fetch(`${permBase}${p}`, { ...init, headers: { authorization: `Bearer ${TOKEN}`, ...init.headers } })
+		try {
+			await permApi('/sessions/perm-test', { method: 'POST' })
+			const qFail = await permApi('/sessions/perm-test/quiesce', { method: 'POST' })
+			assert.equal(qFail.status, 409)
+			assert.equal((await qFail.json()).error, 'quiesce_unverifiable')
+		} finally {
+			await fs.chmod(blockedProc, 0o700).catch(() => {})
+			await new Promise((r) => permSrv.close(r))
+			await fs.rm(permTmp, { recursive: true, force: true })
+		}
+
+		// 3. Missing tini subreaper MUST fail closed with 409 quiesce_unverifiable!
+		const noTiniTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'agentd-notini-'))
+		const noTiniSrv = await createAgentd({ token: TOKEN, root: noTiniTmp, sessionsRoot: path.join(noTiniTmp, 'sessions'), tiniPath: false })
+		await new Promise((r) => noTiniSrv.listen(0, '127.0.0.1', r))
+		const noTiniBase = `http://127.0.0.1:${noTiniSrv.address().port}`
+		const noTiniApi = (p, init = {}) => fetch(`${noTiniBase}${p}`, { ...init, headers: { authorization: `Bearer ${TOKEN}`, ...init.headers } })
+		try {
+			await noTiniApi('/sessions/notini-test', { method: 'POST' })
+			const qFail = await noTiniApi('/sessions/notini-test/quiesce', { method: 'POST' })
+			assert.equal(qFail.status, 409)
+			assert.equal((await qFail.json()).error, 'quiesce_unverifiable')
+		} finally {
+			await new Promise((r) => noTiniSrv.close(r))
+			await fs.rm(noTiniTmp, { recursive: true, force: true })
+		}
+	})
 })

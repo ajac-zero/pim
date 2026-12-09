@@ -188,7 +188,7 @@ jobs:
           OPENSHELL_LIVE_REPORT: ${{ runner.temp }}/openshell-live-report.json
         run: |
           pnpm exec vitest run --config vitest.live.config.ts --reporter=verbose
-          pnpm --filter @pim/forge exec vitest run test/git-broker.test.ts --reporter=verbose
+          "${{ github.workspace }}/scripts/with-pid-ns.sh" pnpm --filter @pim/forge exec vitest run test/git-broker.test.ts --reporter=verbose
 
       # The way back, with the script: the old backend's data was never touched, so the original container, image and volume come back.
       - name: Roll back to the containerd image store

@@ -159,44 +159,70 @@ export async function createAgentd(config) {
 		if (!SESSION_ID.test(id)) throw new HttpError(400, 'bad_session_id', 'a session id is 1 to 63 lowercase letters, digits or -, starting and ending with a letter or digit')
 		return path.join(sessionsRoot, id)
 	}
+	const bootId = randomUUID()
 	const sessionMetaFile = (id) => path.join(sessionsMetaRoot, `${id}.json`)
-	const readSessionInstanceId = async (id) => {
+	const readSessionMeta = async (id) => {
 		try {
 			const meta = JSON.parse(await fs.readFile(sessionMetaFile(id), 'utf8'))
-			return typeof meta?.instanceId === 'string' ? meta.instanceId : null
+			if (typeof meta?.instanceId !== 'string') return null
+			return {
+				instanceId: meta.instanceId,
+				bootId: typeof meta.bootId === 'string' ? meta.bootId : null,
+				createdAt: Number(meta.createdAt ?? 0),
+			}
 		} catch {
 			return null
 		}
 	}
-	const ensureSessionInstanceId = async (id) => {
-		const existing = await readSessionInstanceId(id)
-		if (existing) return existing
+	const ensureSessionInstanceId = async (id, ownedByCurrentBoot = false) => {
+		const existing = await readSessionMeta(id)
+		if (existing) return existing.instanceId
 		const instanceId = randomUUID()
 		await fs.mkdir(sessionsMetaRoot, { recursive: true })
 		try {
 			// Exclusive creation (O_CREAT | O_EXCL) guarantees concurrent callers never observe two different instanceIds.
-			await fs.writeFile(sessionMetaFile(id), JSON.stringify({ instanceId, createdAt: Date.now() }), { mode: 0o600, flag: 'wx' })
+			// Only brand-new session directories created by this running agentd process receive `bootId`; preexisting directories get `bootId: null` so quiesce fails closed after restarts.
+			await fs.writeFile(
+				sessionMetaFile(id),
+				JSON.stringify({ instanceId, bootId: ownedByCurrentBoot ? bootId : null, createdAt: Date.now() }),
+				{ mode: 0o600, flag: 'wx' },
+			)
 			return instanceId
 		} catch (err) {
 			if (err?.code === 'EEXIST') {
-				const winner = await readSessionInstanceId(id)
-				if (winner) return winner
+				const winner = await readSessionMeta(id)
+				if (winner) return winner.instanceId
 			}
 			throw err
 		}
 	}
-	const sessionRecord = async (id) => {
+	const sessionRecord = async (id, ownedByCurrentBoot = false) => {
 		const root = sessionDir(id)
 		const st = await fs.lstat(root).catch(() => null)
 		if (!st?.isDirectory()) return null
-		const instanceId = await ensureSessionInstanceId(id)
+		const instanceId = await ensureSessionInstanceId(id, ownedByCurrentBoot)
 		return { sessionId: id, root, createdAt: Math.round(st.birthtimeMs || st.ctimeMs), instanceId }
 	}
+	const readProcComm = async (pidName) => {
+		try {
+			return (await fs.readFile(`${procRoot}/${pidName}/comm`, 'utf8')).trim().replace(/[^\w.-]/g, '_').slice(0, 32)
+		} catch {
+			return ''
+		}
+	}
 	// Fail-closed verification that ZERO live OS processes hold cwd, env, or open file descriptors rooted in `rootDir`.
-	// Never returns 0 on non-Linux, missing subreaper, /proc readdir failure, or same-UID permission failures: throws 409 `quiesce_unverifiable` so callers retain the workspace.
+	// Never returns 0 on non-Linux, missing subreaper, preexisting/post-restart sessions, /proc readdir failure, or same-UID permission failures: throws 409 `quiesce_unverifiable` so callers retain the workspace.
 	const verifyNoSessionProcesses = async (id, rootDir) => {
 		if (process.platform !== 'linux' || !tiniPath) {
 			throw new HttpError(409, 'quiesce_unverifiable', 'Safe workspace quiescence requires Linux with tini subreaper support; retaining workspace')
+		}
+		const meta = await readSessionMeta(id)
+		if (!meta || meta.bootId !== bootId) {
+			throw new HttpError(
+				409,
+				'quiesce_unverifiable',
+				`Session ${id} predates current agentd process; cannot prove no untracked background writers survived restart; retaining workspace`,
+			)
 		}
 		let entries
 		try {
@@ -221,7 +247,8 @@ export async function createAgentd(config) {
 				st = await fs.lstat(`${procRoot}/${name}`)
 			} catch (err) {
 				if (isGone(err)) continue
-				throw new HttpError(409, 'quiesce_unverifiable', `Cannot stat ${procRoot}/${name} (${err?.code ?? err?.message}); refusing to assume quiescence`)
+				const comm = await readProcComm(name)
+				throw new HttpError(409, 'quiesce_unverifiable', `Cannot stat ${procRoot}/${name}${comm ? ` (${comm})` : ''} (${err?.code ?? err?.message}); refusing to assume quiescence`)
 			}
 			// Only processes owned by our own UID (or all when running as root) could be spawned by this agentd user.
 			if (myUid !== null && myUid !== 0 && st.uid !== myUid) continue
@@ -231,7 +258,8 @@ export async function createAgentd(config) {
 				if (cwd === rootDir || cwd.startsWith(prefix)) matched = true
 			} catch (err) {
 				if (isGone(err)) continue
-				throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/cwd (${err?.code ?? err?.message}); refusing to assume quiescence`)
+				const comm = await readProcComm(name)
+				throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/cwd${comm ? ` (${comm})` : ''} (${err?.code ?? err?.message}); refusing to assume quiescence`)
 			}
 			if (matched) {
 				count++
@@ -242,7 +270,8 @@ export async function createAgentd(config) {
 				if (envBuf.includes(homeMarker) || envBuf.includes(tmpMarker)) matched = true
 			} catch (err) {
 				if (isGone(err)) continue
-				throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/environ (${err?.code ?? err?.message}); refusing to assume quiescence`)
+				const comm = await readProcComm(name)
+				throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/environ${comm ? ` (${comm})` : ''} (${err?.code ?? err?.message}); refusing to assume quiescence`)
 			}
 			if (matched) {
 				count++
@@ -259,13 +288,15 @@ export async function createAgentd(config) {
 						}
 					} catch (fdErr) {
 						if (isGone(fdErr)) continue
-						throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/fd/${fd} (${fdErr?.code ?? fdErr?.message}); refusing to assume quiescence`)
+						const comm = await readProcComm(name)
+						throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/fd/${fd}${comm ? ` (${comm})` : ''} (${fdErr?.code ?? fdErr?.message}); refusing to assume quiescence`)
 					}
 				}
 			} catch (err) {
 				if (err instanceof HttpError) throw err
 				if (isGone(err)) continue
-				throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/fd (${err?.code ?? err?.message}); refusing to assume quiescence`)
+				const comm = await readProcComm(name)
+				throw new HttpError(409, 'quiesce_unverifiable', `Cannot inspect ${procRoot}/${name}/fd${comm ? ` (${comm})` : ''} (${err?.code ?? err?.message}); refusing to assume quiescence`)
 			}
 			if (matched) count++
 		}
@@ -297,10 +328,10 @@ export async function createAgentd(config) {
 					const existed = await fs.lstat(dir).then((st) => st.isDirectory(), () => false)
 					await fs.mkdir(path.join(dir, '.tmp'), { recursive: true })
 					if (!existed) {
-						// Brand-new session gets a fresh unique instanceId so a stale teardown handle from a prior workspace with the same tag can never delete it.
+						// Brand-new session gets a fresh unique instanceId owned by this running agentd bootId so stale teardown handles or post-restart sessions cannot bypass quiescence.
 						await fs.rm(sessionMetaFile(id), { force: true }).catch(() => {})
 					}
-					return sessionRecord(id)
+					return sessionRecord(id, !existed)
 				})
 				return sendJson(res, 200, record)
 			}

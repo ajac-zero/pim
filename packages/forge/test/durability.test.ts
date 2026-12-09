@@ -2118,6 +2118,22 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 						unlinkSync(releaseFile);
 					} catch {}
 				}
+
+				// 6. Restarted LocalSandboxProvider on a preexisting sandbox directory MUST fail closed (`quiesce_unsupported`) rather than deleting a workspace whose prior subreaper history was lost!
+				const restartRoot = join(s.dir, `sb-restart-${++n}`);
+				const sbBefore = new LocalSandboxProvider(restartRoot);
+				const { threadId: tRestart } = await s.forge.start(ada, startReq(`restart-sb-${++n}`, { harness: "claude-code" }));
+				const wBefore = s.worker({ compute: sbBefore, turns: { "claude-code": new ScriptedPort([{ outcome: "completed" }]) }, backupBackoffMs: 100 });
+				await wBefore.step(tRestart);
+				const hRestart = (await s.store.get(tRestart))!.workspaceRef;
+				writeFileSync(join(sbBefore.workdir(hRestart), "survives-restart.ts"), "export const survivedRestart = true;\n");
+				// Simulate provider restart: brand-new LocalSandboxProvider instance over the same root directory (empty in-memory activeReapers).
+				const sbAfter = new LocalSandboxProvider(restartRoot);
+				const wAfter = s.worker({ compute: sbAfter, turns: { "claude-code": new ScriptedPort([]) }, backupBackoffMs: 100 });
+				s.advance(121_000);
+				expect(await wAfter.reap()).not.toContain(tRestart);
+				expect((await s.store.get(tRestart))!.provisioning.autosaveFailure.code).toBe("quiesce_unsupported");
+				expect(readFileSync(join(sbAfter.workdir(hRestart), "survives-restart.ts"), "utf8")).toBe("export const survivedRestart = true;\n");
 			}
 		} finally {
 			errLog.mockRestore();

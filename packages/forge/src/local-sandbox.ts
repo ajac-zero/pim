@@ -89,6 +89,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 	private readonly activeWrites = new Map<string, number>();
 	private readonly frozen = new Map<string, { token: string; instanceId: string }>();
 	private readonly locks = new Map<string, Promise<void>>();
+	private readonly bootId = randomUUID();
 	private readonly procRoot: string;
 	private readonly tiniPath: string | null;
 
@@ -124,34 +125,68 @@ export class LocalSandboxProvider implements ComputeProvider {
 		return join(this.dir(tag), "instance-id");
 	}
 
-	private readInstanceId(tag: string): string | null {
+	private readInstanceMeta(tag: string): { instanceId: string; bootId: string | null } | null {
 		try {
-			return readFileSync(this.instanceFile(tag), "utf8").trim() || null;
+			const raw = readFileSync(this.instanceFile(tag), "utf8").trim();
+			if (!raw) return null;
+			if (raw.startsWith("{")) {
+				const parsed = JSON.parse(raw) as { instanceId?: unknown; bootId?: unknown };
+				if (typeof parsed.instanceId !== "string" || !parsed.instanceId) return null;
+				return { instanceId: parsed.instanceId, bootId: typeof parsed.bootId === "string" ? parsed.bootId : null };
+			}
+			// Legacy plain-UUID file predates bootId tracking.
+			return { instanceId: raw, bootId: null };
 		} catch {
 			return null;
 		}
 	}
 
-	private ensureInstanceId(tag: string): string {
-		const existing = this.readInstanceId(tag);
-		if (existing) return existing;
+	private readInstanceId(tag: string): string | null {
+		return this.readInstanceMeta(tag)?.instanceId ?? null;
+	}
+
+	private ensureInstanceId(tag: string, ownedByCurrentBoot = false): string {
+		const existing = this.readInstanceMeta(tag);
+		if (existing) return existing.instanceId;
 		const instanceId = randomUUID();
 		try {
-			writeFileSync(this.instanceFile(tag), instanceId, { flag: "wx", mode: 0o600 });
+			writeFileSync(
+				this.instanceFile(tag),
+				JSON.stringify({ instanceId, bootId: ownedByCurrentBoot ? this.bootId : null, createdAt: Date.now() }),
+				{ flag: "wx", mode: 0o600 },
+			);
 			return instanceId;
 		} catch (err: any) {
 			if (err?.code === "EEXIST") {
-				const winner = this.readInstanceId(tag);
-				if (winner) return winner;
+				const winner = this.readInstanceMeta(tag);
+				if (winner) return winner.instanceId;
 			}
 			throw err;
 		}
 	}
 
-	/** Fail-closed process quiescence verification: requires Linux + tini subreaper + readable /proc (checking cwd, environ, and open fds). Never returns 0 on platform/permission failure! */
+	private async readProcComm(pidName: string): Promise<string> {
+		try {
+			return (await fsp.readFile(`${this.procRoot}/${pidName}/comm`, "utf8")).trim().replace(/[^\w.-]/g, "_").slice(0, 32);
+		} catch {
+			return "";
+		}
+	}
+
+	/** Fail-closed process quiescence verification: requires Linux + tini subreaper + current-boot ownership + readable /proc (checking cwd, environ, and open fds). Never returns 0 on platform/restart/permission failure! */
 	private async verifyNoBackgroundProcesses(tag: string): Promise<number> {
 		if (process.platform !== "linux" || !this.tiniPath) {
 			throw new WorkspaceBusyError("quiesce_unverifiable", "Safe workspace quiescence requires Linux with tini subreaper support");
+		}
+		const meta = this.readInstanceMeta(tag);
+		if (!meta || meta.bootId !== this.bootId) {
+			throw new WorkspaceBusyError("quiesce_unverifiable", `Local sandbox ${tag} predates current provider process; cannot prove no untracked background writers survived restart`);
+		}
+		let entries: string[];
+		try {
+			entries = await fsp.readdir(this.procRoot);
+		} catch (err: any) {
+			throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot read ${this.procRoot} to verify quiescence (${err?.code ?? err?.message})`);
 		}
 		const liveReapers = this.activeReapers.get(tag)?.size ?? 0;
 		if (liveReapers > 0) return liveReapers;
@@ -162,12 +197,6 @@ export class LocalSandboxProvider implements ComputeProvider {
 		const prefix = `${workDir}${sep}`;
 		const homeMarker = `HOME=${homeDir}\0`;
 		const myUid = typeof process.getuid === "function" ? process.getuid() : null;
-		let entries: string[];
-		try {
-			entries = await fsp.readdir(this.procRoot);
-		} catch (err: any) {
-			throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot read ${this.procRoot} to verify quiescence (${err?.code ?? err?.message})`);
-		}
 		const isGone = (err: any) => err?.code === "ENOENT" || err?.code === "ESRCH";
 		let count = 0;
 		for (const name of entries) {
@@ -176,18 +205,20 @@ export class LocalSandboxProvider implements ComputeProvider {
 			let st;
 			try {
 				st = await fsp.lstat(`${this.procRoot}/${name}`);
-			} catch (err) {
+			} catch (err: any) {
 				if (isGone(err)) continue;
-				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot stat ${this.procRoot}/${name}; refusing to assume quiescence`);
+				const comm = await this.readProcComm(name);
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot stat ${this.procRoot}/${name}${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
 			}
 			if (myUid !== null && myUid !== 0 && st.uid !== myUid) continue;
 			let matched = false;
 			try {
 				const cwd = await fsp.readlink(`${this.procRoot}/${name}/cwd`);
 				if (cwd === workDir || cwd.startsWith(prefix)) matched = true;
-			} catch (err) {
+			} catch (err: any) {
 				if (isGone(err)) continue;
-				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/cwd; refusing to assume quiescence`);
+				const comm = await this.readProcComm(name);
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/cwd${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
 			}
 			if (matched) {
 				count++;
@@ -196,9 +227,10 @@ export class LocalSandboxProvider implements ComputeProvider {
 			try {
 				const envText = await fsp.readFile(`${this.procRoot}/${name}/environ`, "utf8");
 				if (envText.includes(homeMarker)) matched = true;
-			} catch (err) {
+			} catch (err: any) {
 				if (isGone(err)) continue;
-				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/environ; refusing to assume quiescence`);
+				const comm = await this.readProcComm(name);
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/environ${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
 			}
 			if (matched) {
 				count++;
@@ -213,15 +245,17 @@ export class LocalSandboxProvider implements ComputeProvider {
 							matched = true;
 							break;
 						}
-					} catch (fdErr) {
+					} catch (fdErr: any) {
 						if (isGone(fdErr)) continue;
-						throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd/${fd}; refusing to assume quiescence`);
+						const comm = await this.readProcComm(name);
+						throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd/${fd}${comm ? ` (${comm})` : ""} (${fdErr?.code ?? fdErr?.message}); refusing to assume quiescence`);
 					}
 				}
-			} catch (err) {
+			} catch (err: any) {
 				if (err instanceof WorkspaceBusyError) throw err;
 				if (isGone(err)) continue;
-				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd; refusing to assume quiescence`);
+				const comm = await this.readProcComm(name);
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd${comm ? ` (${comm})` : ""} (${err?.code ?? err?.message}); refusing to assume quiescence`);
 			}
 			if (matched) count++;
 		}
@@ -246,7 +280,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 			mkdirSync(join(d, "home"), { recursive: true });
 			writeFileSync(join(d, "tag"), tag);
 			if (!existed) rmSync(this.instanceFile(tag), { force: true });
-			this.ensureInstanceId(tag);
+			this.ensureInstanceId(tag, !existed);
 			return { id: d, provider: this.id, tag };
 		});
 	}
@@ -265,6 +299,10 @@ export class LocalSandboxProvider implements ComputeProvider {
 			if (process.platform !== "linux" || !this.tiniPath) {
 				throw new WorkspaceBusyError("quiesce_unverifiable", "Safe workspace quiescence requires Linux with tini subreaper support; retaining workspace");
 			}
+			const meta = this.readInstanceMeta(tag);
+			if (!meta || meta.bootId !== this.bootId) {
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Local sandbox ${tag} predates current provider process; cannot prove no untracked background writers survived restart`);
+			}
 			try {
 				await fsp.readdir(this.procRoot);
 			} catch (err: any) {
@@ -273,7 +311,7 @@ export class LocalSandboxProvider implements ComputeProvider {
 			if ((this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0 || (this.activeReapers.get(tag)?.size ?? 0) > 0) {
 				throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has active commands, file writes, or background processes`);
 			}
-			const instanceId = this.ensureInstanceId(tag);
+			const instanceId = meta.instanceId;
 			const token = randomUUID();
 			this.frozen.set(tag, { token, instanceId });
 			try {

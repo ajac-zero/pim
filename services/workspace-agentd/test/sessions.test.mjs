@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { promises as fs, readFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { existsSync, promises as fs, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -295,16 +296,27 @@ describe('sessions', () => {
 			assert.ok(await until(async () => (await get('quiesce-test', 'bg.pid')).status === 200, 2000))
 			const bgPid = Number((await (await get('quiesce-test', 'bg.pid')).text()).trim())
 			assert.ok(alive(bgPid), 'detached background process must be alive after parent exec exited')
-			const busyBg = await api('/sessions/quiesce-test/quiesce', { method: 'POST' })
-			assert.equal(busyBg.status, 409)
-			assert.equal((await busyBg.json()).error, 'session_busy')
+			const busyBgBody = await json(api('/sessions/quiesce-test/quiesce', { method: 'POST' }), 409)
+			assert.equal(busyBgBody.error, 'session_busy', JSON.stringify(busyBgBody))
 			assert.ok(await until(async () => (await get('quiesce-test', 'bg.txt')).status === 200 && !alive(bgPid), 3000))
 		}
 
 		// 3. Quiesce on idle session freezes non-token writes/execs while allowing matching x-pim-quiesce-token.
-		const qRes = await api('/sessions/quiesce-test/quiesce', { method: 'POST' })
-		assert.equal(qRes.status, 200)
-		const q = await qRes.json()
+		// Wait briefly for subreaper 40ms poll to exit after bgPid exited, capturing the last error body if quiesce never succeeds.
+		let lastQuiesceBody = ''
+		let q = null
+		assert.ok(
+			await until(async () => {
+				const r = await api('/sessions/quiesce-test/quiesce', { method: 'POST' })
+				lastQuiesceBody = `${r.status} ${await r.clone().text()}`
+				if (r.status === 200) {
+					q = await r.json()
+					return true
+				}
+				return false
+			}, 3000),
+			`expected quiesce 200 after background exit, last response: ${lastQuiesceBody}`,
+		)
 		assert.ok(q.token)
 		assert.equal(q.instanceId, created.instanceId)
 
@@ -353,18 +365,15 @@ describe('sessions', () => {
 		for (const c of createdAll) assert.equal(c.instanceId, firstId)
 
 		// 2. Strict unfreeze requires exact matching token + instanceId; raw DELETE without force=1 cannot bypass an active freeze!
-		const q1Res = await api('/sessions/first-race/quiesce', { method: 'POST' })
-		assert.equal(q1Res.status, 200)
-		const q1 = await q1Res.json()
+		const q1 = await json(api('/sessions/first-race/quiesce', { method: 'POST' }), 200)
 		assert.ok(q1.token)
 		assert.equal(q1.instanceId, firstId)
 		assert.equal((await api('/sessions/first-race/unfreeze', { method: 'POST' })).status, 400)
-		assert.equal((await api('/sessions/first-race/unfreeze?token=wrong', { method: 'POST' })).status, 409)
-		assert.equal((await api(`/sessions/first-race/unfreeze?token=${encodeURIComponent(q1.token)}&instanceId=wrong`, { method: 'POST' })).status, 409)
-		const rawDelFrozen = await api('/sessions/first-race', { method: 'DELETE' })
-		assert.equal(rawDelFrozen.status, 409)
-		assert.equal((await rawDelFrozen.json()).error, 'session_frozen')
-		assert.equal((await api(`/sessions/first-race/unfreeze?token=${encodeURIComponent(q1.token)}&instanceId=${encodeURIComponent(q1.instanceId)}`, { method: 'POST' })).status, 200)
+		await json(api('/sessions/first-race/unfreeze?token=wrong', { method: 'POST' }), 409)
+		await json(api(`/sessions/first-race/unfreeze?token=${encodeURIComponent(q1.token)}&instanceId=wrong`, { method: 'POST' }), 409)
+		const rawDelFrozen = await json(api('/sessions/first-race', { method: 'DELETE' }), 409)
+		assert.equal(rawDelFrozen.error, 'session_frozen', JSON.stringify(rawDelFrozen))
+		await json(api(`/sessions/first-race/unfreeze?token=${encodeURIComponent(q1.token)}&instanceId=${encodeURIComponent(q1.instanceId)}`, { method: 'POST' }), 200)
 		await api('/sessions/first-race', { method: 'DELETE' })
 
 		// 3. True concurrent same-id POST create racing a paused safe DELETE: old DELETE can never delete the recreated session!
@@ -388,12 +397,8 @@ describe('sessions', () => {
 		const raceBase = `http://127.0.0.1:${raceSrv.address().port}`
 		const raceApi = (p, init = {}) => fetch(`${raceBase}${p}`, { ...init, headers: { authorization: `Bearer ${TOKEN}`, ...init.headers } })
 		try {
-			const s1Res = await raceApi('/sessions/same-id', { method: 'POST' })
-			assert.equal(s1Res.status, 200)
-			const s1 = await s1Res.json()
-			const qRes = await raceApi('/sessions/same-id/quiesce', { method: 'POST' })
-			assert.equal(qRes.status, 200)
-			const q = await qRes.json()
+			const s1 = await json(raceApi('/sessions/same-id', { method: 'POST' }), 200)
+			const q = await json(raceApi('/sessions/same-id/quiesce', { method: 'POST' }), 200)
 			assert.ok(q.token)
 			assert.equal(q.instanceId, s1.instanceId)
 			// Start safe DELETE (pauses right before fs.rm inside per-session lock).
@@ -436,14 +441,15 @@ describe('sessions', () => {
 			assert.equal(spawnRes.status, 200)
 			await spawnRes.text()
 			// Parent exec exited cleanly; stealth daemon has cwd=/, env={}, stdio=ignore — subreaper MUST still catch it!
-			const qBusy = await api('/sessions/stealth-bg/quiesce', { method: 'POST' })
-			assert.equal(qBusy.status, 409)
-			assert.equal((await qBusy.json()).error, 'session_busy')
+			const qBusy = await json(api('/sessions/stealth-bg/quiesce', { method: 'POST' }), 409)
+			assert.equal(qBusy.error, 'session_busy', JSON.stringify(qBusy))
 			assert.ok(await until(async () => (await get('stealth-bg', 'stealth-late.txt')).status === 200, 3000))
 			assert.equal((await (await get('stealth-bg', 'stealth-late.txt')).text()).trim(), 'stealth')
+			let lastStealthQuiesce = ''
 			assert.ok(
 				await until(async () => {
 					const r = await api('/sessions/stealth-bg/quiesce', { method: 'POST' })
+					lastStealthQuiesce = `${r.status} ${await r.clone().text()}`
 					if (r.status === 200) {
 						const q = await r.json()
 						await api(`/sessions/stealth-bg/unfreeze?token=${encodeURIComponent(q.token)}&instanceId=${encodeURIComponent(q.instanceId)}`, { method: 'POST' })
@@ -451,6 +457,7 @@ describe('sessions', () => {
 					}
 					return false
 				}, 3000),
+				`expected stealth-bg quiesce 200 after exit, last response: ${lastStealthQuiesce}`,
 			)
 			await api('/sessions/stealth-bg', { method: 'DELETE' })
 		}
@@ -541,9 +548,11 @@ describe('sessions', () => {
 				await fs.writeFile(releaseFile, 'go\n')
 				assert.ok(await until(async () => (await transApi('/sessions/trans-bg/file?path=after-transient-proc.txt')).status === 200, 3000))
 				assert.equal((await (await transApi('/sessions/trans-bg/file?path=after-transient-proc.txt')).text()).trim(), 'survived-proc-glitch')
+				let lastTransQuiesce = ''
 				assert.ok(
 					await until(async () => {
 						const r = await transApi('/sessions/trans-bg/quiesce', { method: 'POST' })
+						lastTransQuiesce = `${r.status} ${await r.clone().text()}`
 						if (r.status === 200) {
 							const q = await r.json()
 							await transApi(`/sessions/trans-bg/unfreeze?token=${encodeURIComponent(q.token)}&instanceId=${encodeURIComponent(q.instanceId)}`, { method: 'POST' })
@@ -551,12 +560,82 @@ describe('sessions', () => {
 						}
 						return false
 					}, 3000),
+					`expected trans-bg quiesce 200 after recovery+exit, last response: ${lastTransQuiesce}`,
 				)
 			} finally {
 				await fs.chmod(blockedProc, 0o700).catch(() => {})
 				await new Promise((r) => transSrv.close(r))
 				await fs.rm(transTmp, { recursive: true, force: true })
 			}
+		}
+
+		// 5. Same-UID PR_SET_DUMPABLE=0 process (unreadable /proc/<pid>/cwd with EACCES): MUST fail closed with 409 quiesce_unverifiable naming exact PID, comm, file, and EACCES!
+		if (process.platform === 'linux' && process.getuid?.() !== 0 && existsSync('/usr/bin/perl')) {
+			await create('dumpable-test')
+			const sysPrctl = process.arch === 'arm64' ? 167 : 157
+			const nonDumpable = spawn(
+				'/usr/bin/perl',
+				['-e', `syscall(${sysPrctl}, 4, 0, 0, 0, 0) == 0 or die $!; $|=1; print "READY\\n"; sleep 10;`],
+				{ stdio: ['ignore', 'pipe', 'pipe'] },
+			)
+			try {
+				await new Promise((resolve, reject) => {
+					nonDumpable.stdout.once('data', resolve)
+					nonDumpable.once('error', reject)
+					nonDumpable.once('exit', (code) => reject(new Error(`perl exited early: ${code}`)))
+				})
+				const failBody = await json(api('/sessions/dumpable-test/quiesce', { method: 'POST' }), 409)
+				assert.equal(failBody.error, 'quiesce_unverifiable', JSON.stringify(failBody))
+				assert.match(failBody.message, new RegExp(`/proc/${nonDumpable.pid}/cwd`))
+				assert.match(failBody.message, /EACCES/)
+			} finally {
+				nonDumpable.kill('SIGKILL')
+				await new Promise((r) => nonDumpable.once('exit', r))
+			}
+			// Once the non-dumpable process exits, quiesce succeeds cleanly.
+			const okQ = await json(api('/sessions/dumpable-test/quiesce', { method: 'POST' }), 200)
+			await json(api(`/sessions/dumpable-test/unfreeze?token=${encodeURIComponent(okQ.token)}&instanceId=${encodeURIComponent(okQ.instanceId)}`, { method: 'POST' }), 200)
+			await api('/sessions/dumpable-test', { method: 'DELETE' })
+		}
+
+		// 6. Preexisting / post-restart sessions MUST fail closed with 409 quiesce_unverifiable so writers surviving an agentd restart can never be silently dropped!
+		const restartTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'agentd-restart-'))
+		const restartSessions = path.join(restartTmp, 'sessions')
+		const srv1 = await createAgentd({ token: TOKEN, root: restartTmp, sessionsRoot: restartSessions })
+		await new Promise((r) => srv1.listen(0, '127.0.0.1', r))
+		const base1 = `http://127.0.0.1:${srv1.address().port}`
+		const api1 = (p, init = {}) => fetch(`${base1}${p}`, { ...init, headers: { authorization: `Bearer ${TOKEN}`, ...init.headers } })
+		let srv2
+		try {
+			// Create a session under agentd #1, write unique data, plus create a preexisting legacy directory without metadata.
+			await json(api1('/sessions/restarted-session', { method: 'POST' }), 200)
+			const w1 = await api1('/sessions/restarted-session/file?path=keep.txt', { method: 'PUT', body: 'must-survive-restart' })
+			assert.equal(w1.status, 200)
+			await fs.mkdir(path.join(restartSessions, 'preexisting-legacy', '.tmp'), { recursive: true })
+			await fs.writeFile(path.join(restartSessions, 'preexisting-legacy', 'legacy.txt'), 'legacy-data')
+
+			// Start agentd #2 against the same sessionsRoot (simulating restart with empty in-memory subreaper state).
+			srv2 = await createAgentd({ token: TOKEN, root: restartTmp, sessionsRoot: restartSessions })
+			await new Promise((r) => srv2.listen(0, '127.0.0.1', r))
+			const base2 = `http://127.0.0.1:${srv2.address().port}`
+			const api2 = (p, init = {}) => fetch(`${base2}${p}`, { ...init, headers: { authorization: `Bearer ${TOKEN}`, ...init.headers } })
+
+			// Both the restarted session AND the preexisting legacy session MUST fail closed on quiesce!
+			const qRestart = await json(api2('/sessions/restarted-session/quiesce', { method: 'POST' }), 409)
+			assert.equal(qRestart.error, 'quiesce_unverifiable', JSON.stringify(qRestart))
+			assert.match(qRestart.message, /predates current agentd process/)
+
+			await json(api2('/sessions/preexisting-legacy', { method: 'POST' }), 200)
+			const qLegacy = await json(api2('/sessions/preexisting-legacy/quiesce', { method: 'POST' }), 409)
+			assert.equal(qLegacy.error, 'quiesce_unverifiable', JSON.stringify(qLegacy))
+
+			// Files in both sessions remain untouched.
+			assert.equal(await (await api2('/sessions/restarted-session/file?path=keep.txt')).text(), 'must-survive-restart')
+			assert.equal(await (await api2('/sessions/preexisting-legacy/file?path=legacy.txt')).text(), 'legacy-data')
+		} finally {
+			if (srv2) await new Promise((r) => srv2.close(r))
+			await new Promise((r) => srv1.close(r))
+			await fs.rm(restartTmp, { recursive: true, force: true })
 		}
 	})
 })

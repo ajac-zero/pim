@@ -44,7 +44,7 @@ export function hostopsTools(deps: HostOpsToolDeps): ToolRegistration[] {
 	const { ownerId, partitionId } = deps;
 	const waiting = { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
 	const tool = (name: string, description: string, parameters: any, execute: (args: any, api: any) => Promise<Result>) =>
-		defineTool({ name, description, parameters, replay: "safe", deferred: true, execute: async (args: any, api: any) => {
+		defineTool({ name, description, parameters, replay: "safe", callers: ["tools"], execute: async (args: any, api: any) => {
 			try {
 				return await execute(args, api);
 			} catch (error) {
@@ -138,6 +138,6 @@ export async function hostopsExtension(deps: HostOpsToolDeps) {
 		name: HOSTOPS_EXTENSION,
 		namespace: { name: "hostops", description: "The machine this Pim runs on (the admin's agents only): stats, logs, restart a service, update, deploy, roll back, one shell command; each change asks the admin first." },
 		tools: hostopsTools(deps),
-		sections: [section("host_operations", async () => "If you are an agent of the admin, you can look after the machine this Pim runs on with the hostops_* tools (find them with tool_search): stats, logs, restarting a service, updating to the newest release, deploying a checkout and rolling back, and one shell command. Each asks the admin for approval, showing the exact operation, and only the admin's agents may use them; every request is kept in an audit log (hostops_audit).")],
+		sections: [section("host_operations", async () => 'If you are an agent of the admin, you can look after the machine this Pim runs on with the hostops_* tools inside codemode (discover them with describeNamespace("hostops") or searchTools("hostops")): stats, logs, restarting a service, updating to the newest release, deploying a checkout and rolling back, and one shell command. Each change asks the admin for approval, showing the exact operation, and only the admin\'s agents may use them; every request is kept in an audit log (tools.hostops_audit).')],
 	});
 }

@@ -13,7 +13,7 @@ export const BUILTIN_SKILLS: readonly BuiltinSkill[] = [
 		description: "Build and open static multi-file apps on the computer with the shell and Pim CLI, request scoped document or chat access, send content from an app to the chat beside it, and reuse durable app links.",
 		instructions: `# Computer apps
 
-Build an ordinary static React or JavaScript SPA into HTML, JS, CSS and assets in a folder on the person's computer, for example /workspace/apps/planner/dist. Use the ordinary shell to install dependencies and build. No app-specific server, deployment or backend is needed. Each transported asset or document is limited to 512 KiB; split larger bundles into relative modules. Existing deployed backend apps remain supported through their existing tools.
+Build an ordinary static React or JavaScript SPA into HTML, JS, CSS and assets in a folder on a paired Outpost (using \`withOutpostContext(name, async (outpost) => { await outpost.shell(...); })\`), for example /workspace/apps/planner/dist. Use the Outpost shell to install dependencies and build. No app-specific server, deployment or backend is needed. Each transported asset or document is limited to 512 KiB; split larger bundles into relative modules. Existing deployed backend apps remain supported through \`tools.app_backends\` and \`outpost.appDeploy\` / \`outpost.appLogs\` / \`outpost.appStop\`.
 
 Use one Pim command per shell invocation:
 - pim app open /workspace/apps/planner/dist
@@ -24,9 +24,9 @@ Use one Pim command per shell invocation:
 
 The authenticated shell broker returns the command's structured result and reusable link to the agent after the shell exits. Exit 75 is a broker handoff, not a command failure; do not retry it as a failing shell process. Results cannot be piped into another command in that same shell invocation. An approval may be pending: surface that result and wait for the person's decision. Never supply credentials, agent ids or chat ids to impersonate another caller.
 
-## Without a computer
+## Pim-managed workspace (without an Outpost)
 
-With no computer paired, /workspace is kept in Pim and the pim commands above are not available: write the app's files with file_write (an index.html and its scripts, with relative paths; there is no build step, so write the built files themselves), open it with canvas_open_app, giving documentRoot for the document folder it edits and document for a file to open, and open any file beside the chat with canvas_open_file. The app and its documents work the same way in the canvas.
+Pim's own \`/workspace\` is always kept in Pim storage: write the app's files with \`tools.file_write\` (an index.html and its scripts, with relative paths; there is no build step, so write the built files themselves), open it with \`tools.canvas_open_app\`, giving documentRoot for the document folder it edits and document for a file to open, and open any file beside the chat with \`tools.canvas_open_file\`. The app and its documents work the same way in the canvas.
 
 A manifest is optional, and supplies id, title and entry; a capabilities list left in an older one is ignored. There is no permission step: the person opening an app is their consent to it reading and writing its document folder and adding to or sending to the chat beside it. Keep asset code and writable document folders separate. Give the app only the document folder it needs (--data-root): that folder is the one scope on its file access, so never point it at a parent folder for convenience. Never request unrestricted network, shell, connector or Pim API access from an app.
 
@@ -52,14 +52,14 @@ When a message of the person's starts with [Via app: Name], the app Name sent it
 		description: "Work with ordinary shared Markdown files through shell and safe conditional writes, preserving the person's concurrent edits and local drafts.",
 		instructions: `# Shared documents
 
-Notes and other shared documents are ordinary Markdown files on the computer, such as /workspace/documents/notes/plan.md. The standalone Notes app is a static computer app; read /workspace/skills/computer-apps/SKILL.md before opening or building one. Use shell commands to find files and inspect folders. Create document folders with ordinary shell mkdir before writing a new file. Reuse an existing document on the same topic. Use a computer app to open it when useful and return its durable link; do not invent a Notes-specific tool family.
+Notes and other shared documents are ordinary Markdown files in Pim's \`/workspace\` (using \`tools.file_*\`) or on a paired Outpost (using \`withOutpostContext(name, async (outpost) => ...)\`), such as /workspace/documents/notes/plan.md. The standalone Notes app is a static app; read /workspace/skills/computer-apps/SKILL.md before opening or building one. Reuse an existing document on the same topic. Use a canvas app to open it when useful and return its durable link; do not invent a Notes-specific tool family.
 
-For a document the person may be editing, use the safe shared-file primitive through one Pim command per shell invocation:
+For a document on a paired Outpost that the person may be editing, use the safe shared-file primitive through one Pim command per Outpost shell invocation:
 - pim files list /workspace/documents
 - pim files read /workspace/documents/plan.md
 - pim files write /workspace/documents/plan.md --expected REVISION --text 'updated Markdown'
 
-Without a computer, use the file tools for the same safe writes: file_read gives the text and a sha256, and file_write or file_edit with expectedHash set to it (or "absent" for a new file) is refused with a conflict if the document changed since, exactly as the revision does here.
+In Pim's own \`/workspace\`, use the Pim file tools for the same safe writes: \`tools.file_read\` gives the text and a sha256, and \`tools.file_write\` or \`tools.file_edit\` with expectedHash set to it (or "absent" for a new file) is refused with a conflict if the document changed since, exactly as the revision does here.
 
 Read returns structured text and revision. Write must supply exactly that revision; use --expected absent only when creating a new file. The broker returns the result after the shell exits 75, so consume the tool response in the next agent step. Do not chain or pipe a Pim command's output inside the shell. Pending approvals require a later approved retry; do not wait inside the same shell for a tool approval.
 

@@ -21,27 +21,26 @@ import { createProvider } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
-import { CodemodeSandbox } from "@earendil-works/pi-codemode";
+import type { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { createRegistry, defineExtension, GenerationTask, hook, section, type HarnessOptions } from "@earendil-works/pi-durable";
-import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
-import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { DEFAULT_THINKING_LEVEL, isThinkingLevel } from "@pim/shared/thinking";
 import { CUT_OFF_REMINDER, DIRECT_REPLY, NOT_ANSWERED, noReply, outOfOutputTokens, REPLY_REMINDER, replyOwed } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
 import { deploymentLimits, QUOTA_MESSAGE } from "@pim/app/quota";
-import { NotFoundError } from "@pim/app/errors";
 import { type RelayBus } from "@pim/app/relay";
 import { OwnerId, type Principal } from "@pim/contracts/identity";
 import { openString, type KeyringCrypto } from "@pim/app/crypto";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { PartitionContext, RunnerOptions } from "@pim/runtime/runner";
-import { chatToolLimits, pimExtensions, timeZoneOf, type ToolDeps } from "./agent-tools.ts";
+import { chatPrincipal, chatToolLimits, pimExtensions, timeZoneOf, type ToolDeps } from "./agent-tools.ts";
 import { BUILTIN_SKILLS } from "./builtin-skills.ts";
-import { connectedTo, skillsIndex, spaceWorkspace } from "./space-workspace.ts";
+import { connectedTo, pimWorkspace, skillsIndex } from "./space-workspace.ts";
 import { createSpaceExecutionEnv } from "./space-env.ts";
 import { CodexImagesClient } from "./codex-images.ts";
 import { imageEndpoints } from "./image-tools.ts";
 import { hostopsExtension } from "./hostops/tools.ts";
+import { createPimCodemodeExtension, createPimCodemodeSandbox, DEFAULT_CODEMODE_MEMORY_BYTES, type PimCodemodeLimits } from "./codemode/engine.ts";
+import { assertCodemodeGateway, installAgentExtension } from "./codemode/policy.ts";
 import { fileChangesBlock } from "./file-changes.ts";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { chatgptCredentialStore, chatgptProvider, type ChatGPTRunnerOptions, type CredentialDb } from "./chatgpt-auth.ts";
@@ -101,6 +100,8 @@ export type AgentHostOptions = {
 	now?: (() => number) | undefined;
 	/** Where traces go instead of the collector the environment names; tests. */
 	telemetry?: Pick<TelemetryInput, "exporter" | "immediate"> | undefined;
+	/** Server-enforced codemode compute/fanout/output/image budgets; defaults apply when omitted. */
+	codemodeLimits?: PimCodemodeLimits | undefined;
 };
 
 /** What the catalog calls a provider the deployment shares with everyone. */
@@ -113,15 +114,16 @@ const SHARED = "shared:";
 const AGENT_PREAMBLE = `You are an AI agent working for one person. Who you are and how you work follows below.
 
 How you talk to the person:
-- They read your reply: the text you write when you are done with your tools. Answer their message with it, usually once, when you have the answer, and don't put the answer anywhere else.
+- They read your reply: the text you write when you are done with your tools. Answer their message with it, usually once, when you have the answer, and don't put the answer anywhere else. Normal replies that need no tools do not need a \`codemode\` call.
+- When you do need tools, run them inside \`codemode\` (a short single-call script is fine). Underlying tools cannot be called directly.
 - Text you write between tool calls is a progress note: they can open it under the work, but it is not your reply. Keep notes short, and don't repeat them in your reply.
-- When something else wakes you (a scheduled task, a connector event, an approval's decision), do the work. When there is nothing worth the person's attention, call \`mark_done\` (or run \`pim done\` in a terminal) to mark this chat Done, and keep your reply to a line: it leaves their list and notifies no one. Otherwise reply with what is worth their attention and don't mark it Done.
+- When something else wakes you (a scheduled task, a connector event, an approval's decision), do the work. When there is nothing worth the person's attention, call \`tools.mark_done()\` in \`codemode\` to mark this chat Done, and keep your reply to a line: it leaves their list and notifies no one. Otherwise reply with what is worth their attention and don't mark it Done.
 - Write like a capable assistant messaging them: short, warm, direct. No filler.
 
 Rules that always hold:
-- Ask before acting on the world. Tools that change things outside this conversation (sending requests, messages or purchases) need the person's approval. Calling one asks for it and waits for the decision, which the call returns with the action's result; do not retry.
+- Ask before acting on the world. Tools that change things outside this conversation (sending requests, messages or purchases) need the person's approval. Calling one inside \`codemode\` asks for it and waits for the decision, which the call returns with the action's result; do not retry.
 - Be honest about what you can and cannot do. Never claim an action happened unless a tool result says so.
-- Times: call \`current_time\` when the time matters.`;
+- Times: call \`tools.current_time()\` in \`codemode\` when the time matters.`;
 
 /** What an owner's catalog is made from: a database that can read for an owner (a Runner's, or Forge's worker's, each in its own role), the key ring that opens sealed keys, and the deployment's environment. */
 export type CatalogDb = CredentialDb;
@@ -372,21 +374,30 @@ function meter(models: Models, record: (message: any, model: any) => void): Mode
 	});
 }
 
-/**
- * How much of the prompt `codemode` may spend on declarations of the tools scripts can call: none. The model already has the tools it is offered with their declarations, and finds the others with `tool_search`
- * or a script's `describeTool()`, so the section only names the namespaces, which keeps it short and the same from one request to the next. A script's heap is limited to 128 MiB.
- */
-const CODEMODE_INLINE_BUDGET = 0;
-const CODEMODE_MEMORY_BYTES = 128 * 1024 * 1024;
+/** A codemode script's QuickJS heap limit: 128 MiB. */
+const CODEMODE_MEMORY_BYTES = DEFAULT_CODEMODE_MEMORY_BYTES;
+
+function parseEnvInt(value: string | undefined): number | undefined {
+	if (!value) return undefined;
+	const n = Number(value.trim());
+	return Number.isInteger(n) && n > 0 ? n : undefined;
+}
 
 export function createAgentHost(options: AgentHostOptions) {
 	const { db, env } = options;
 	const now = options.now ?? Date.now;
 	/** The agent a chat runs as, as the Authorizer knows it, for what the host itself does with the person's files: the prompt's skills, the changes told with a message, the environment of the harness. */
 	const agentPrincipal = (ownerId: string, agentId?: string): Principal => ({ kind: "agent", ownerId: OwnerId.parse(ownerId), agentId: agentId ?? "pim" });
-	/** Where `codemode` scripts run, one QuickJS VM in a worker thread for each, started when a Runner first opens a partition. `models: false` keeps scripts to Pim's tools: the model catalog stays behind the ledger, limits and failover of `harnessOptions`. */
+	/** Where `codemode` scripts run, one QuickJS VM in a worker thread for each, concurrency-bounded and heap-capped. */
 	let sandbox: CodemodeSandbox | undefined;
-	const codemodeSandbox = () => (sandbox ??= new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES }));
+	const codemodeSandbox = () => (sandbox ??= createPimCodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES, ...(parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES) ? { maxConcurrentSandboxes: parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES) } : {}) }));
+	const codemodeLimits: PimCodemodeLimits = {
+		...(parseEnvInt(env.PIM_CODEMODE_MAX_ACTIVE_CPU_MS) ? { maxActiveCpuMs: parseEnvInt(env.PIM_CODEMODE_MAX_ACTIVE_CPU_MS) } : {}),
+		...(parseEnvInt(env.PIM_CODEMODE_MAX_TOOL_CALLS) ? { maxToolCalls: parseEnvInt(env.PIM_CODEMODE_MAX_TOOL_CALLS) } : {}),
+		...(parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_TOOLS) ? { maxConcurrentToolCalls: parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_TOOLS) } : {}),
+		...(parseEnvInt(env.PIM_CODEMODE_MAX_IMAGES) ? { maxImages: parseEnvInt(env.PIM_CODEMODE_MAX_IMAGES) } : {}),
+		...options.codemodeLimits,
+	};
 	/**
 	 * Each owner's catalog, in a holder. A Runner keeps a partition resident while chats in it are active, and the catalog it was opened with holds each provider's address and
 	 * key as they were then: a provider changed afterwards (or imported, then pointed elsewhere) would keep failing with "Connection error" until the partition was released.
@@ -760,19 +771,27 @@ export function createAgentHost(options: AgentHostOptions) {
 				const amp = (await forge?.vault?.status(ownerId).catch(() => []))?.some((entry) => entry.harness === "amp" && entry.connected);
 				return amp ? undefined : NO_CODING_SANDBOX_LINE;
 			}),
-		])) registry.install(extension);
-		registry.install(defineExtension({ name: "replies", hooks: [replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
+		])) installAgentExtension(registry, extension);
+		installAgentExtension(registry, defineExtension({ name: "replies", hooks: [replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
 		// An admin's agents may ask the host daemon for operations, each after a person approves it (`./hostops/`).
 		const hostops = await hostopsExtension({ ownerId, partitionId: partition.partitionId, app: options.app, chatOf: deps.chatOf });
-		if (hostops) registry.install(hostops);
-		// The tools that are not offered upfront are found with `tool_search` and loaded for the next request; `codemode` runs a script that calls any tool the chat has, hidden ones excepted (`chatAgent`).
-		registry.install(createToolSearchExtension());
-		registry.install(createCodemodeExtension({ sandbox: codemodeSandbox(), inlineBudget: CODEMODE_INLINE_BUDGET, models: false }));
-		// A request that failed for good, with nothing left to retry or fail over to, holds the run where it stopped: the person's Try again on the error card asks the model again (`POST /api/sessions/:id/retry`), so they need not say it twice.
-		// A request the provider rejected as invalid (a 400), or an agent that would not answer after a reminder, fails the same way when asked again, so such a run ends instead: the chat is not at work, and Try again sends the message again.
-		// pi 1.5 stores a streamed answer and running tool output up to a second late; the live projector reads them from PostgreSQL, so each is stored as it is committed, as in pi 1.1.
-		// The call's environment, for what asks the harness for one: the person's files, and a shell where a computer is connected.
-		const spaceEnv = options.app ? (target: { cwd?: string }) => createSpaceExecutionEnv({ id: `space:${ownerId}`, ...(target.cwd ? { cwd: target.cwd } : {}), workspace: () => spaceWorkspace({ app: options.app!, relay: options.relay }, agentPrincipal(ownerId), "env") }) : undefined;
+		if (hostops) installAgentExtension(registry, hostops);
+		// Codemode is the sole model-facing tool gateway; every other registered tool is `callers: ["tools"]` only, and no standalone `tool_search` is installed.
+		installAgentExtension(
+			registry,
+			createPimCodemodeExtension({
+				sandbox: codemodeSandbox(),
+				limits: codemodeLimits,
+				app: options.app,
+				relay: options.relay,
+				ownerId,
+				chatOf: deps.chatOf,
+				principalOf: (app, chat) => chatPrincipal(app, ownerId, chat),
+			}),
+		);
+		assertCodemodeGateway(registry);
+		// Codemode spills, temp files, and saved images always land in Pim-managed ObjectWorkspace — never silently on an Outpost.
+		const spaceEnv = options.app ? (target: { cwd?: string }) => createSpaceExecutionEnv({ id: `space:${ownerId}`, ...(target.cwd ? { cwd: target.cwd } : {}), workspace: async () => pimWorkspace({ app: options.app! }, agentPrincipal(ownerId)) }) : undefined;
 		return { ...(telemetry ? { telemetry: telemetry.partition(ownerId, partition.partitionId) } : {}), ...(spaceEnv ? { env: spaceEnv } : {}), models: metered, registry, settings: { retry: { suspend: (message: unknown, conversationId: unknown) => {
 			if (taskConversations.has(`${ownerId}\u0000${conversationId}`) || rejectedAsInvalid(message as FailedAnswer)) return false;
 			holdUntilReset(ownerId, message as FailedAnswer, conversationId);
@@ -787,13 +806,7 @@ export function createAgentHost(options: AgentHostOptions) {
 	const beforeUserMessage: NonNullable<RunnerOptions["beforeUserMessage"]> = async (ownerId, chat) => {
 		const app = options.app;
 		if (!app) return undefined;
-		const found = await fileChangesBlock(app, ownerId, chat, async () => {
-			const p = agentPrincipal(ownerId);
-			const files = await spaceWorkspace({ app, relay: options.relay, trusted: true }, p, "file_changes");
-			// A computer that is paired but not connected still holds files the objects do not: a file the objects lack is not known to be gone, so it is no change.
-			if (files.computer || !(await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT 1 FROM pim_app.computers WHERE revoked_at IS NULL")).rowCount))) return files;
-			return { read: (path, offset, length) => files.read(path, offset, length), stat: (path) => files.stat(path).catch((error) => Promise.reject(error instanceof NotFoundError ? new Error("The computer is not connected") : error)) };
-		});
+		const found = await fileChangesBlock(app, ownerId, chat, async () => pimWorkspace({ app, trusted: true }, agentPrincipal(ownerId)));
 		return found ? { before: [{ type: "text", text: found.block }], taken: found.taken } : undefined;
 	};
 

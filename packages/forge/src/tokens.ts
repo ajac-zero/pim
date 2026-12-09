@@ -85,6 +85,29 @@ export class Credentials {
 		return { threadId: c.thread, ownerId: c.owner };
 	}
 
+	/**
+	 * Host-side authorized grant minting: verifies the thread is live in PostgreSQL (not archived, not aborted/cancelled, owner not suspended, repository unchanged) before issuing a fresh short-lived `pimgit_` token.
+	 * Used before turns, periodically during long-running turns, and before autopush without ever accepting an expired client token.
+	 */
+	async mintLiveGitToken(threadId: string, o: { repo: string; scope: "read" | "push"; ttlMs?: number; ownerId?: string }): Promise<string> {
+		const name = repoName(o.repo);
+		if (!name) throw new ForgeError("invalid", `Not a repository: ${o.repo}`);
+		const q = this.scoped && o.ownerId ? scopedDb(this.db, o.ownerId) : this.db;
+		const row = (
+			await q.query<Row>(
+				`select t.*, o.suspended_at from pim_forge.forge_threads t left join pim_forge.forge_owners o on o.owner_id = t.owner_id where t.thread_id = $1`,
+				[threadId],
+			)
+		).rows[0];
+		if (!row) throw new ForbiddenError("credential", "this thread does not exist");
+		if (repoName(row.repo) !== name) throw new ForbiddenError("credential", "the thread's repository has changed");
+		if (row.state === "archived" || row.archived_at || row.cancel_state === "requested" || row.cancel_state === "cancelled" || row.cancel_state === "uncertain") {
+			throw new ForbiddenError("credential", "this thread no longer holds credentials");
+		}
+		if (row.suspended_at) throw new ForbiddenError("credential", "this account is suspended");
+		return this.gitToken({ threadId: row.thread_id as string, ownerId: row.owner_id as string, gatewayNonce: row.gateway_nonce as string }, { repo: name, scope: o.scope, ttlMs: o.ttlMs });
+	}
+
 	/** The workspace's credential helper trades its grant for a fresh one of the same repository and scope, while the thread is live. */
 	async refreshGit(token: string): Promise<string> {
 		const c = open("pimgit_", this.key, token, this.clock());

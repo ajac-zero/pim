@@ -33,6 +33,7 @@ import { type Db as ForgeDb, type Queryable, scopedDb, tx } from "@pim/forge/db"
 import { CapabilityUnavailableError } from "@pim/forge/errors";
 import { Forge } from "@pim/forge/forge";
 import { GiteaConnection } from "@pim/forge/gitea";
+import { resolveAutosaveRestore } from "@pim/forge/checkpoint";
 import { prepareCheckout, refreshGitCredentials } from "@pim/forge/git-checkout";
 import type { Authenticate, Handler } from "@pim/forge/http/common";
 import { gitBroker, type GitUpstream } from "@pim/forge/http/git-broker";
@@ -183,14 +184,12 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 		...(env.PIM_FORGE_ORB_POLL_MS ? { orbPollMs: Number(env.PIM_FORGE_ORB_POLL_MS) } : {}),
 		...(env.PIM_FORGE_LEASE_MS ? { leaseMs: Number(env.PIM_FORGE_LEASE_MS) } : {}),
 		computeSpec: (t) => ({ repo: { url: `${brokerUrl.replace(/\/$/, "")}/api/coding/git/${t.repo}.git`, ref: t.ref ?? "HEAD", branch: t.branch ?? "" }, egressAllow: harnessEgress(t.harness) }),
-		// A sandbox that exists gets a fresh git grant before a turn of a thread that was aborted; a pushed branch outlives the sandbox unless `PIM_CODING_AUTOPUSH=0`.
+		// A sandbox that exists gets a fresh host-authorized git grant before every turn, periodically during long turns, and before autopush; a pushed branch outlives the sandbox unless `PIM_CODING_AUTOPUSH=0`.
 		refreshCredentials: compute ? async (thread, handle) => void (await refreshGitCredentials({ compute, credentials, publicUrl: brokerUrl }, thread, handle)) : undefined,
 		autopush: env.PIM_CODING_AUTOPUSH !== "0",
 		prepareWorkspace: compute
 			? async (thread, handle) => {
-					const save = (await db.query("select head_sha, object_key from pim_forge.forge_autosaves where thread_id = $1", [thread.threadId])).rows[0];
-					const got = save ? await objects.get(save.object_key as string) : null;
-					await prepareCheckout({ compute, credentials, publicUrl: brokerUrl }, thread, handle, got && save ? { bundle: got.body, head: save.head_sha as string } : null);
+					await prepareCheckout({ compute, credentials, publicUrl: brokerUrl }, thread, handle, () => resolveAutosaveRestore(db, objects as never, thread));
 				}
 			: undefined,
 	});

@@ -12,7 +12,7 @@ import { computeTag, Provisioner, type ComputeHandle, type ComputeProvider, type
 import { EnvironmentStopped, prepareEnvironment } from "./environment";
 import { WAITING_SLOT_GRACE_MS, type ForgeScheduler } from "./scheduler";
 import { DUE, rootOperation, type ForgeStore, type ThreadRow } from "./store";
-import { type CheckpointDeps, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn } from "./checkpoint";
+import { type CheckpointDeps, AutosaveError, RestoreError, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn, inspectWorkspaceState } from "./checkpoint";
 import { repoDirOf } from "./git-checkout";
 import { retryPlan } from "./retry";
 import { orbMessageText, pushedByAgent, refuseOrbBranch } from "./orb-branch";
@@ -36,8 +36,12 @@ export type WorkerDeps = {
 	git?: GitHost;
 	objects: Objects;
 	attachments?: AttachmentFetcher;
-	/** Brings the git grant in a sandbox that already exists up to date (see `refreshGitCredentials`): before a turn of a thread that was aborted, whose grant was cut off. */
+	/** Brings the git grant in a sandbox that already exists up to date (see `refreshGitCredentials`): before turns, periodically during long turns, and before autopush. */
 	refreshCredentials?: (thread: ThreadRow, handle: ComputeHandle) => Promise<void>;
+	/** How often a long-running turn renews its sandbox's short-lived git grant on the host side, in ms; 30 minutes (half the 1-hour default TTL) unless given. */
+	credentialRefreshMs?: number;
+	/** Base backoff delay in ms after a failed autosave before reap retries it (exponentially doubled up to 15 minutes); 15 seconds unless given. */
+	backupBackoffMs?: number;
 	/** Where the checkout is in a sandbox. */
 	repoDir?: string;
 	/** Pushes a thread's own branch from its sandbox when a turn ends (through the git broker, never forced), so its commits outlive the sandbox. Off unless asked for. */
@@ -61,6 +65,18 @@ export { rootOperation };
 
 /** How long a host that has no room (a full manager, a low disk) is left alone before it is asked again. */
 const WAIT_FOR_ROOM_MS = 30_000;
+/** Base and maximum backoff delays after a failed autosave so reap never busy-loops on a persistent backup failure. */
+const DEFAULT_BACKUP_BACKOFF_MS = 15_000;
+const MAX_BACKUP_BACKOFF_MS = 15 * 60_000;
+/** How often a long-running turn receives a fresh host-authorized git grant (half the 1-hour default token TTL). */
+const DEFAULT_CREDENTIAL_REFRESH_MS = 30 * 60_000;
+
+const redactError = (error: unknown): string =>
+	String(error instanceof Error ? error.message : error)
+		.replace(/pimgit_[\w.~+/=-]+/g, "[redacted]")
+		.replace(/pimgw_[\w.~+/=-]+/g, "[redacted]")
+		.replace(/(Bearer\s+)\S+/gi, "$1[redacted]")
+		.slice(0, 300);
 
 export type StepResult = "busy" | "done" | "queued" | "retry" | "skipped";
 
@@ -102,60 +118,152 @@ export class ForgeWorker {
 	}
 
 	/**
-	 * Gives back the sandboxes of threads that have been idle past the grace (a thread that failed, or waits for a login, is idle in this sense: it keeps its state and is provisioned again when continued): the checkout is bundled to Objects, the sandbox deleted, its slot freed, and the thread keeps its transcript and branch.
-	 * The next turn is provisioned again and restored from that bundle; a CLI's vendor session lived in the sandbox and starts anew (the first turn after tells it what it was asked and what it last said, as v1 did for a lost session).
+	 * Gives back the sandboxes of threads that have been idle past the grace (or past their session cap): fail-closed durability requires a verified backup covering the exact workspace state before any destruction.
+	 * On any backup, verification, DB, object, transport, or concurrent-edit race failure, the workspace, its handle, and its slot are preserved with a visible error event and exponential backoff.
 	 */
 	async reap(autosave?: (threadId: string) => Promise<void>): Promise<string[]> {
-		const { store, scheduler } = this.d;
+		const { scheduler } = this.d;
 		const reaped: string[] = [];
 		for (const id of await scheduler.idleCandidates()) {
-			const epoch = await store.acquireLease(id, this.holder, this.d.leaseMs ?? 60_000);
-			if (epoch === null) continue;
-			try {
-				const t = await store.get(id);
+			if (await this.reapOne(id, "idle", autosave)) reaped.push(id);
+		}
+		// A workspace past the end its quota gave it (the session limit, or the month's minutes left) is still backed up fail-closed before destruction once no turn of this worker is in it.
+		for (const id of await scheduler.overCap()) {
+			if (await this.reapOne(id, "session_limit", autosave)) reaped.push(id);
+		}
+		return reaped;
+	}
+
+	private async reapOne(id: string, kind: "idle" | "session_limit", autosave?: (threadId: string) => Promise<void>): Promise<boolean> {
+		const { store, scheduler } = this.d;
+		if (this.stepping.has(id) || this.turns.has(id)) return false;
+		const ttl = this.d.leaseMs ?? 60_000;
+		const epoch = await store.acquireLease(id, this.holder, ttl);
+		if (epoch === null) return false;
+		const renew = setInterval(() => void store.acquireLease(id, this.holder, ttl).catch(() => {}), Math.max(1000, ttl / 3));
+		try {
+			const t = await store.get(id);
+			if (kind === "idle") {
 				const pending = (await store.db.query<Row>("select 1 from pim_forge.forge_inbox where thread_id = $1 and status in ('pending', 'sending')", [id])).rows.length > 0;
 				if (!t || !["idle", "failed", "waiting_input"].includes(t.state) || pending || !t.workspaceRef) {
 					await scheduler.markBusy(id);
-					continue;
+					return false;
 				}
-				await autosave?.(id).catch(() => {});
-				// A sandbox that could not be deleted is not forgotten: the thread keeps its handle and its slot, and the next sweep tries again.
-				if (!(await this.destroyed(id, t.workspaceRef))) continue;
-				await store.fenced(id, epoch, async (q) => {
-					await store.patch(q, id, { workspace_ref: null, provisioning: null });
-					await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
-					await store.appendEvent(q, id, { kind: "workspace.released", data: { reason: t.state === "idle" ? "idle" : t.state } });
-				});
-				await scheduler.release(id, "idle");
-				reaped.push(id);
-			} finally {
-				await store.releaseLease(id, this.holder, epoch);
+			} else {
+				if (!t) return false;
+				if (!t.workspaceRef) {
+					await scheduler.release(id, "session_limit");
+					return true;
+				}
+				if (t.state === "running") return false;
 			}
-		}
-		// A workspace past the end its quota gave it (the session limit, or the month's minutes left) is given back whatever it is doing, once no turn of this worker is in it: the host's own wall
-		// clock normally stopped it first, and what is left here is a sandbox that kept running or a slot that kept counting. The next turn is provisioned again, and checked against the quota afresh.
-		for (const id of await scheduler.overCap()) {
-			if (this.turns.has(id)) continue;
-			const epoch = await store.acquireLease(id, this.holder, this.d.leaseMs ?? 60_000);
-			if (epoch === null) continue;
+			const backoff = t.provisioning?.autosaveFailure as { nextRetryAt?: number } | undefined;
+			if (backoff && Number(backoff.nextRetryAt ?? 0) > this.clock()) return false;
+
+			// Fail closed: back up and verify exact state before any workspace destruction.
+			let outcome;
 			try {
-				const t = await store.get(id);
-				if (t?.workspaceRef) {
-					await autosave?.(id).catch(() => {});
-					if (!(await this.destroyed(id, t.workspaceRef))) continue;
-					await store.fenced(id, epoch, async (q) => {
-						await store.patch(q, id, { workspace_ref: null, provisioning: null });
-						await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
-						await store.appendEvent(q, id, { kind: "workspace.released", data: { reason: "session_limit" } });
-					});
-				}
-				await scheduler.release(id, "session_limit");
-				reaped.push(id);
-			} finally {
-				await store.releaseLease(id, this.holder, epoch);
+				if (autosave) await autosave(id);
+				const current = (await store.get(id)) ?? t;
+				if (!current.workspaceRef) return false;
+				outcome = await autosaveWorkspace({ ...this.dep, objects: this.d.objects, clock: this.clock }, current, {
+					persist: (write) => store.fenced(id, epoch, async (q) => write(q)),
+				});
+			} catch (error) {
+				if (error instanceof LeaseLostError) return false;
+				await this.recordAutosaveFailure(id, epoch, kind, error);
+				return false;
 			}
+
+			// Re-check under the fenced lease that no concurrent steer, continue, revive, or turn arrived while backing up.
+			let stillEligible = true;
+			try {
+				stillEligible = await store.fenced(id, epoch, async (q, cur) => {
+					if (!cur.workspaceRef || cur.workspaceRef.id !== t.workspaceRef.id) return false;
+					if (this.stepping.has(id) || this.turns.has(id)) return false;
+					if (kind === "idle") {
+						const pendingNow = (await q.query<Row>("select 1 from pim_forge.forge_inbox where thread_id = $1 and status in ('pending', 'sending')", [id])).rows.length > 0;
+						const slotIdle = (await q.query<Row>("select idle_since from pim_forge.forge_slots where thread_id = $1", [id])).rows[0]?.idle_since != null;
+						if (!["idle", "failed", "waiting_input"].includes(cur.state) || pendingNow || !slotIdle) return false;
+					} else if (cur.state === "running") {
+						return false;
+					}
+					return true;
+				});
+			} catch (error) {
+				if (error instanceof LeaseLostError) return false;
+				throw error;
+			}
+			if (!stillEligible) {
+				await this.clearAutosaveFailure(id, epoch).catch(() => {});
+				return false;
+			}
+
+			// Re-verify the live workspace matches the exact backed-up state right before destruction so concurrent edits are never lost.
+			try {
+				const cur = (await store.get(id)) ?? t;
+				const live = await inspectWorkspaceState(this.dep, t.workspaceRef, cur);
+				if (live.fingerprint !== outcome.fingerprint) {
+					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("workspace_mutated", "Workspace changed after autosave completed and before destruction; retaining workspace", true));
+					return false;
+				}
+			} catch (error) {
+				if (error instanceof LeaseLostError) return false;
+				await this.recordAutosaveFailure(id, epoch, kind, error);
+				return false;
+			}
+
+			// A sandbox that could not be deleted is not forgotten: the thread keeps its handle and its slot, and the next sweep tries again.
+			if (!(await this.destroyed(id, t.workspaceRef))) return false;
+			await store.fenced(id, epoch, async (q) => {
+				await store.patch(q, id, { workspace_ref: null, provisioning: null });
+				await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
+				await store.appendEvent(q, id, {
+					kind: "workspace.released",
+					data: {
+						reason: kind === "session_limit" ? "session_limit" : t.state === "idle" ? "idle" : t.state,
+						...(outcome.status === "saved" || outcome.status === "already_saved" ? { headSha: outcome.headSha, objectKey: outcome.objectKey, sha256: outcome.sha256 } : { clean: outcome.status }),
+					},
+				});
+			});
+			await scheduler.release(id, kind === "session_limit" ? "session_limit" : "idle");
+			return true;
+		} finally {
+			clearInterval(renew);
+			await store.releaseLease(id, this.holder, epoch);
 		}
-		return reaped;
+	}
+
+	/** Records a visible structured autosave failure with exponential backoff while preserving the workspace and its bookkeeping. */
+	private async recordAutosaveFailure(threadId: string, epoch: number, phase: string, error: unknown): Promise<void> {
+		const code = error instanceof AutosaveError ? error.reason : "autosave_failed";
+		const message = redactError(error);
+		const now = this.clock();
+		const baseDelay = this.d.backupBackoffMs ?? DEFAULT_BACKUP_BACKOFF_MS;
+		try {
+			const recorded = await this.d.store.fenced(threadId, epoch, async (q, cur) => {
+				const prev = cur.provisioning?.autosaveFailure as { attempts?: number; firstFailedAt?: number } | undefined;
+				const attempts = Number(prev?.attempts ?? 0) + 1;
+				const delay = Math.min(baseDelay * 2 ** Math.min(attempts - 1, 10), MAX_BACKUP_BACKOFF_MS);
+				const nextRetryAt = now + delay;
+				const failure = { attempts, firstFailedAt: Number(prev?.firstFailedAt ?? now), lastFailedAt: now, nextRetryAt, code, error: message };
+				await this.d.store.patch(q, threadId, { provisioning: { ...(cur.provisioning ?? {}), autosaveFailure: failure } });
+				await this.d.store.appendEvent(q, threadId, { kind: "workspace.autosave_failed", data: { phase, code, error: message, attempts, nextRetryAt, workspacePreserved: true } });
+				return failure;
+			});
+			console.error(JSON.stringify({ event: "pim.forge.autosave_failed", thread: threadId, phase, code, attempts: recorded.attempts, nextRetryAt: recorded.nextRetryAt, error: message }));
+		} catch (recordError) {
+			if (recordError instanceof LeaseLostError) return;
+			console.error(JSON.stringify({ event: "pim.forge.autosave_failed", thread: threadId, phase, code, error: message, recordError: redactError(recordError) }));
+		}
+	}
+
+	private async clearAutosaveFailure(threadId: string, epoch: number): Promise<void> {
+		await this.d.store.fenced(threadId, epoch, async (q, cur) => {
+			if (!cur.provisioning?.autosaveFailure) return;
+			const { autosaveFailure: _cleared, ...rest } = cur.provisioning;
+			await this.d.store.patch(q, threadId, { provisioning: Object.keys(rest).length ? rest : null });
+		});
 	}
 
 	/** Deletes a thread's sandbox, and says whether it is gone. A failure is logged, not thrown: the caller keeps the handle so that it is deleted on a later sweep instead of leaking. */
@@ -164,26 +272,53 @@ export class ForgeWorker {
 			await this.d.compute?.destroy(handle);
 			return true;
 		} catch (error) {
-			console.error(JSON.stringify({ event: "pim.forge.destroy_failed", thread: threadId, error: String((error as Error)?.message ?? error).slice(0, 300) }));
+			console.error(JSON.stringify({ event: "pim.forge.destroy_failed", thread: threadId, error: redactError(error) }));
 			return false;
 		}
 	}
 
 	/**
-	 * Deletes the sandboxes of archived threads that still have one: an archive made by a process that cannot reach the compute backend (the Runner's `coding_stop`), or one whose deletion failed. Returns the threads
-	 * whose sandbox is gone now. Run by the process that holds the backend's credentials (the forge role), on every sweep.
+	 * Deletes the sandboxes of archived threads that still have one, backing up any unsaved work fail-closed first unless the archive explicitly requested `discardUnsaved`.
+	 * Run by the process that holds the backend's credentials (the forge role), on every sweep.
 	 */
 	async reapArchived(): Promise<string[]> {
 		const { store } = this.d;
 		if (!this.d.compute) return [];
 		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null order by archived_at limit 50")).rows;
 		const gone: string[] = [];
+		const ttl = this.d.leaseMs ?? 60_000;
 		for (const { thread_id: id } of rows) {
-			const t = await store.get(id);
-			if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
-			if (!(await this.destroyed(id, t.workspaceRef))) continue;
-			await store.locked(id, (q) => store.patch(q, id, { compute_torn_down_at: new Date() }));
-			gone.push(id);
+			if (this.stepping.has(id) || this.turns.has(id)) continue;
+			const epoch = await store.acquireLease(id, this.holder, ttl);
+			if (epoch === null) continue;
+			const renew = setInterval(() => void store.acquireLease(id, this.holder, ttl).catch(() => {}), Math.max(1000, ttl / 3));
+			try {
+				const t = await store.get(id);
+				if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
+				const backoff = t.provisioning?.autosaveFailure as { nextRetryAt?: number } | undefined;
+				if (backoff && Number(backoff.nextRetryAt ?? 0) > this.clock()) continue;
+				const discard = t.provisioning?.discardUnsaved === true;
+				if (!discard) {
+					try {
+						await autosaveWorkspace({ ...this.dep, objects: this.d.objects, clock: this.clock }, t, {
+							persist: (write) => store.fenced(id, epoch, async (q) => write(q)),
+						});
+					} catch (error) {
+						if (error instanceof LeaseLostError) continue;
+						await this.recordAutosaveFailure(id, epoch, "archive", error);
+						continue;
+					}
+				}
+				if (!(await this.destroyed(id, t.workspaceRef))) continue;
+				await store.fenced(id, epoch, async (q, cur) => {
+					const { autosaveFailure: _cleared, ...rest } = (cur.provisioning ?? {}) as Record<string, unknown>;
+					await store.patch(q, id, { compute_torn_down_at: new Date(), provisioning: Object.keys(rest).length ? rest : null });
+				});
+				gone.push(id);
+			} finally {
+				clearInterval(renew);
+				await store.releaseLease(id, this.holder, epoch);
+			}
 		}
 		return gone;
 	}
@@ -430,14 +565,30 @@ export class ForgeWorker {
 			try {
 				await this.d.prepareWorkspace(fresh, fresh.workspaceRef);
 			} catch (error) {
-				// The checkout didn't come: the sandbox goes, so that continuing the thread makes a new one instead of failing in this one for good.
-				const gone = await this.destroyed(thread.threadId, fresh.workspaceRef);
+				const restoreFailed = error instanceof RestoreError;
+				// Only tear down the sandbox if it holds no unsaved unique user work (e.g. a freshly created empty or clean-base sandbox). A reconciled workspace with unsaved work is preserved.
+				let safeToDestroy = true;
+				try {
+					const state = await inspectWorkspaceState(this.dep, fresh.workspaceRef, fresh);
+					safeToDestroy = state.kind === "empty" || (!state.hasDirtyWork && state.baseSha !== null && state.headSha === state.baseSha);
+				} catch {
+					// If prepareWorkspace failed before cloning and repoDir doesn't exist, inspectWorkspaceState returns empty; any non-git/dirty/unsafe state stays preserved.
+					safeToDestroy = false;
+				}
+				const gone = safeToDestroy ? await this.destroyed(thread.threadId, fresh.workspaceRef) : false;
+				const reason = restoreFailed ? "restore_failed" : "checkout_failed";
+				const detail = redactError(error).slice(0, 500);
+				if (restoreFailed) {
+					console.error(JSON.stringify({ event: "pim.forge.restore_failed", thread: thread.threadId, reason: error.reason, forensic: error.forensic, error: detail }));
+				}
 				await store.fenced(thread.threadId, epoch, async (q) => {
 					await store.patch(q, thread.threadId, gone ? { workspace_ref: null, provisioning: null } : { provisioning: null });
-					await store.failEarly(q, thread.threadId, "checkout_failed", String(error instanceof Error ? error.message : error).slice(0, 500));
+					if (restoreFailed) {
+						await store.appendEvent(q, thread.threadId, { kind: "workspace.restore_failed", data: { ...error.forensic, error: detail } });
+					}
+					await store.failEarly(q, thread.threadId, reason, detail);
 				});
-				// A sandbox that could not be deleted keeps its handle and its slot, idle: `reap` deletes it again (and frees the slot) instead of leaving it running unaccounted.
-				if (gone) await scheduler.release(thread.threadId, "checkout_failed");
+				if (gone) await scheduler.release(thread.threadId, reason);
 				else await scheduler.markIdle(thread.threadId, 0);
 				return "done";
 			}
@@ -457,10 +608,16 @@ export class ForgeWorker {
 		return null;
 	}
 
-	/** Gives a sandbox that exists a fresh git grant, for a thread whose grant was cut off by an abort. */
+	/** Gives a live sandbox a fresh host-authorized git grant (before turns, periodically during long turns, and before autopush). Refuses archived or cancelled threads and never prints secrets. */
 	private async refresh(threadId: string): Promise<void> {
+		if (!this.d.refreshCredentials) return;
 		const t = await this.d.store.get(threadId);
-		if (t?.workspaceRef && this.d.refreshCredentials) await this.d.refreshCredentials(t, t.workspaceRef).catch(() => {});
+		if (!t?.workspaceRef || t.state === "archived" || t.archivedAt || t.cancelState !== "none") return;
+		try {
+			await this.d.refreshCredentials(t, t.workspaceRef);
+		} catch (error) {
+			console.warn(JSON.stringify({ event: "pim.forge.credential_refresh_failed", thread: threadId, error: redactError(error) }));
+		}
 	}
 
 	/**
@@ -556,12 +713,22 @@ export class ForgeWorker {
 		});
 		if (!prep) return true;
 		await this.d.scheduler.markBusy(threadId);
+		// Refresh the sandbox's short-lived git grant before every normal turn (not only post-abort), so a workspace reused past the 1-hour token TTL starts with a valid grant.
+		await this.refresh(threadId);
 		const port = this.d.turns[prep.thread.harness];
 		const abort = new AbortController();
 		const live = { controller: abort, interrupted: false };
 		this.turns.set(threadId, live);
 		// A person's abort or archive, and a steer that interrupts, are written by another process: they are looked for while the turn runs (and `cancel` is told at once when it is this worker's).
 		const watch = setInterval(() => void this.watch(threadId, live).catch(() => {}), this.d.watchMs ?? 1000);
+		// Periodically renew the sandbox's short-lived git grant on the host side during long-running turns so pushes past 1 hour stay authorized while keeping short expiry and immediate revocation intact.
+		const refreshMs = this.d.credentialRefreshMs ?? DEFAULT_CREDENTIAL_REFRESH_MS;
+		const credRefresh =
+			this.d.refreshCredentials && refreshMs > 0
+				? setInterval(() => {
+						if (!abort.signal.aborted) void this.refresh(threadId);
+					}, refreshMs)
+				: null;
 		let result: TurnResult;
 		try {
 			if (!port) throw new CapabilityUnavailableError("coding:runner", `no turn runner for ${prep.thread.harness}`);
@@ -571,6 +738,7 @@ export class ForgeWorker {
 			result = { outcome: "failed", detail: String(error instanceof Error ? error.message : error).slice(0, 500) };
 		} finally {
 			clearInterval(watch);
+			if (credRefresh) clearInterval(credRefresh);
 			this.turns.delete(threadId);
 		}
 		if (result.outcome === "busy") {
@@ -623,25 +791,43 @@ export class ForgeWorker {
 		return [prompt, "Your earlier session was lost with the workspace, so this is a new one; the repository holds your work as it was last saved.", "The task you were given:", t.task, "What you last said:", said.length > 2000 ? `${said.slice(0, 1200)}\n…\n${said.slice(-700)}` : said].join("\n\n");
 	}
 
-	/** Commits what a turn left as a checkpoint, bundles it for the next sandbox, and pushes the thread's branch. None of it can fail the turn. */
+	/** Commits finished turn work as a checkpoint, durably backs up the checkout (including dirty/untracked work even when a turn fails or is interrupted), and pushes the thread's branch. Backup failures are recorded visibly (never silently swallowed) so reap will refuse to destroy the workspace. */
 	private async keepWork(threadId: string, epoch: number, operationId: string, result: TurnResult): Promise<void> {
 		const { store } = this.d;
-		if (!this.d.compute || result.outcome === "interrupted") return;
+		if (!this.d.compute) return;
+		const t = await store.get(threadId);
+		if (!t?.workspaceRef) return;
+		let now = t;
+		if (result.outcome !== "interrupted") {
+			try {
+				const made = await checkpointWorkspace(this.dep, await ensureBase(this.dep, store, t), operationId);
+				if (made) await store.fenced(threadId, epoch, (q) => store.appendEvent(q, threadId, { kind: "thread.checkpoint", data: { operationId, seq: made.seq, sha: made.sha, message: made.message } }));
+				now = (await store.get(threadId)) ?? t;
+			} catch (error) {
+				if (error instanceof LeaseLostError) return;
+				console.warn(JSON.stringify({ event: "pim.forge.checkpoint_failed", thread: threadId, error: redactError(error) }));
+			}
+		}
 		try {
-			const t = (await store.get(threadId))!;
-			if (!t.workspaceRef) return;
-			const made = await checkpointWorkspace(this.dep, await ensureBase(this.dep, store, t), operationId);
-			if (made) await store.fenced(threadId, epoch, (q) => store.appendEvent(q, threadId, { kind: "thread.checkpoint", data: { operationId, seq: made.seq, sha: made.sha, message: made.message } }));
-			const now = (await store.get(threadId)) ?? t;
-			// What the thread has done is kept outside the sandbox too, so a sandbox that is lost is made again with it.
-			await autosaveWorkspace({ ...this.dep, objects: this.d.objects }, now).catch(() => {});
-			if (this.d.autopush && result.outcome !== "login_required" && now.cancelState === "none") await this.autopush(now, epoch);
+			await autosaveWorkspace({ ...this.dep, objects: this.d.objects, clock: this.clock }, now, {
+				persist: (write) => store.fenced(threadId, epoch, async (q) => write(q)),
+			});
+			await this.clearAutosaveFailure(threadId, epoch).catch(() => {});
 		} catch (error) {
-			console.warn(JSON.stringify({ event: "pim.forge.checkpoint_failed", thread: threadId, error: String(error instanceof Error ? error.message : error).slice(0, 300) }));
+			if (error instanceof LeaseLostError) return;
+			await this.recordAutosaveFailure(threadId, epoch, "turn_end", error);
+		}
+		if (this.d.autopush && result.outcome !== "interrupted" && result.outcome !== "login_required" && now.cancelState === "none") {
+			try {
+				await this.autopush(now, epoch);
+			} catch (error) {
+				if (error instanceof LeaseLostError) return;
+				console.warn(JSON.stringify({ event: "pim.forge.autopush_error", thread: threadId, error: redactError(error) }));
+			}
 		}
 	}
 
-	/** `git push origin HEAD:refs/heads/<branch>` in the sandbox, through the git broker (which allows only the thread's own branch and never a force), when HEAD is on that branch past its base and not yet pushed. A failure is recorded and never fails the turn. */
+	/** `git push origin HEAD:refs/heads/<branch>` in the sandbox, through the git broker (which allows only the thread's own branch and never a force), when HEAD is on that branch past its base and not yet pushed. Refreshes the host-authorized git grant first; a failure is surfaced and never substitutes for durable backup. */
 	private async autopush(t: ThreadRow, epoch: number): Promise<void> {
 		const { store } = this.d;
 		if (!t.workspaceRef || !t.branch || !capabilitiesOf(t.harness).forgePush) return;
@@ -650,13 +836,15 @@ export class ForgeWorker {
 		if (branch !== t.branch) return;
 		const head = (await gitIn(this.dep, handle, ["rev-parse", "HEAD"])).stdout.trim();
 		if (!head || head === t.lastPushedSha || head === t.baseSha) return;
+		// Ensure a fresh short-lived git token before autopush, even after a >1-hour turn.
+		await this.refresh(t.threadId);
 		const pushed = await gitIn(this.dep, handle, ["push", "origin", `HEAD:refs/heads/${t.branch}`], 5 * 60_000);
 		await store.fenced(t.threadId, epoch, async (q) => {
 			if (pushed.code === 0) {
 				await store.patch(q, t.threadId, { last_pushed_sha: head });
 				await store.appendEvent(q, t.threadId, { kind: "thread.pushed", data: { branch: t.branch, sha: head, automatic: true } });
 			} else {
-				const error = `${pushed.stderr}${pushed.stdout}`.replace(/pimgit_[\w.~+/=-]+/g, "[redacted]").replace(/(Bearer\s+)\S+/gi, "$1[redacted]").trim().slice(-300);
+				const error = redactError(`${pushed.stderr}${pushed.stdout}`).trim();
 				await store.appendEvent(q, t.threadId, { kind: "thread.autopush_failed", data: { branch: t.branch, sha: head, error } });
 			}
 		});

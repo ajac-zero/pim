@@ -2,8 +2,8 @@
 // What it does enforce is what Forge promises of every provider: one checkout per thread, a cleared environment (no PostgreSQL or runtime credentials), and paths kept inside the sandbox.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { type ComputeHandle, type ComputeProvider, type ExecOptions, type ExecResult } from "./compute";
 
 export class LocalSandboxProvider implements ComputeProvider {
@@ -60,9 +60,24 @@ export class LocalSandboxProvider implements ComputeProvider {
 		});
 	}
 
-	/** Just enough of a Workspace for readers of staged files: absolute paths on this machine. */
-	async workspace(_handle: ComputeHandle): Promise<import("@pim/coding/workspace/types").Workspace> {
-		return { readFile: async (p: string) => new Uint8Array(readFileSync(p)), writeFile: async (p: string, d: Uint8Array) => writeFileSync(p, d) } as never;
+	/** Workspace file access for local sandboxes: relative paths resolve under `workdir`; absolute paths work directly (matching `ProviderGitHost`'s `scratchDir`). */
+	async workspace(handle: ComputeHandle): Promise<import("@pim/coding/workspace/types").Workspace> {
+		const workdir = resolve(this.workdir(handle));
+		const target = (p: string) => (isAbsolute(p) ? resolve(p) : resolve(workdir, p));
+		return {
+			readFile: async (p: string) => new Uint8Array(readFileSync(target(p))),
+			writeFile: async (p: string, d: Uint8Array) => {
+				const full = target(p);
+				mkdirSync(dirname(full), { recursive: true });
+				writeFileSync(full, d);
+			},
+			stat: async (p: string) => {
+				const full = target(p);
+				const st = lstatSync(full);
+				return { name: full.split(sep).pop() ?? "", type: st.isSymbolicLink() ? "symlink" : st.isDirectory() ? "dir" : "file", size: st.size, mode: st.mode & 0o7777, mtimeMs: st.mtimeMs };
+			},
+			remove: async (p: string) => rmSync(target(p), { recursive: true, force: true }),
+		} as never;
 	}
 
 	async destroy(handle: ComputeHandle): Promise<void> {

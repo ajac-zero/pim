@@ -225,7 +225,7 @@ describe("OpenShellWorkspaceProvider", () => {
 		expect((await provider.list({ state: "running" })).map((w) => w.ref.sessionId)).toEqual(["broken"]);
 	});
 
-	it("starts a stopped sandbox again when it is asked to make it, keeping it, and replaces one that will not start", async () => {
+	it("starts a stopped sandbox again when it is asked to make it, keeping it, and fails closed instead of destroying one that will not start", async () => {
 		const ref = await provider.create(spec("halted"));
 		gateway.sandboxes.get(sandboxName("halted"))!.phase = "stopped";
 		expect(await provider.get(ref)).toBeNull();
@@ -233,16 +233,20 @@ describe("OpenShellWorkspaceProvider", () => {
 		expect(gateway.created).toHaveLength(1);
 		expect(gateway.deleted).toEqual([]);
 		expect(await provider.get(ref)).not.toBeNull();
-		// One that will not start is replaced by a new one.
+		// One that will not start is preserved (fail closed), never silently destroyed and replaced with an empty sandbox.
 		gateway.sandboxes.get(sandboxName("halted"))!.phase = "stopped";
 		const start = gateway.start.bind(gateway);
 		gateway.start = async () => {
 			throw new Error("start refused");
 		};
-		await provider.create(spec("halted"));
+		await expect(provider.create(spec("halted"))).rejects.toThrow("start refused");
 		gateway.start = start;
-		expect(gateway.created).toHaveLength(2);
-		expect(gateway.deleted).toEqual([sandboxName("halted")]);
+		expect(gateway.created).toHaveLength(1);
+		expect(gateway.deleted).toEqual([]);
+		// Once the gateway recovers, the preserved stopped sandbox starts again intact.
+		expect(await provider.create(spec("halted"))).toEqual(ref);
+		expect(gateway.created).toHaveLength(1);
+		expect(gateway.deleted).toEqual([]);
 	});
 
 	it("deletes a sandbox whose disk is not bounded to the stated cap, and fails closed", async () => {

@@ -225,7 +225,8 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 						const filed = await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT id FROM pim_app.approvals WHERE tool = 'admin:write' AND args->>'taskId' = $1 LIMIT 1", [taskId])).rows[0]?.id as string | undefined);
 						if (filed) return waiting;
 						// Every time, by the admin: a standing approval does not stand in for it, so the approval is filed directly and not through the gate.
-						await app.db.owner(ownerId, (tx) => tx.query("INSERT INTO pim_app.approvals (id, owner_id, public_chat_id, tool, args, timeout_policy, expires_at) VALUES ($1,$2,$3,'admin:write',$4,'deny',$5)", [`ap_${taskId}_${api.callId}`.slice(0, 64), ownerId, chat, JSON.stringify({ taskId, callId: String(api.callId), method: args.method, path: url.pathname, summary: `${args.method} ${url.pathname}`, body: stripSecrets(args.body ?? {}), resource: {} }), new Date(Date.now() + 24 * 3600_000)]));
+						const safeCallId = String(api.callId).replace(/[^A-Za-z0-9_-]/g, "_");
+						await app.db.owner(ownerId, (tx) => tx.query("INSERT INTO pim_app.approvals (id, owner_id, public_chat_id, tool, args, timeout_policy, expires_at) VALUES ($1,$2,$3,'admin:write',$4,'deny',$5)", [`ap_${taskId}_${safeCallId}`.slice(0, 64), ownerId, chat, JSON.stringify({ taskId, callId: String(api.callId), method: args.method, path: url.pathname, summary: `${args.method} ${url.pathname}`, body: stripSecrets(args.body ?? {}), resource: {} }), new Date(Date.now() + 24 * 3600_000)]));
 						await audit(app, actor, name, args.method, url.pathname, "approval_required");
 						return waiting;
 					}

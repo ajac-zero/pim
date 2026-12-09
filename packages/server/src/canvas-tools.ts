@@ -11,7 +11,7 @@ import { PIMOS_OPEN } from "@pim/app/pimos-hooks";
 import type { RelayBus } from "@pim/app/relay";
 import type { Principal } from "@pim/contracts/identity";
 import { FILES_ROOT, filesPath } from "./computer-tools.ts";
-import { spaceWorkspace } from "./space-workspace.ts";
+import { pimWorkspace } from "./space-workspace.ts";
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
 type Call = { chat: string | null; p: Principal; api: any; agentId: string | null; context: any };
@@ -40,7 +40,7 @@ export function canvasTools(deps: { ownerId: string; read: Define; relay?: (() =
 			const resolved = filesPath(a.path);
 			if (resolved === null) return text(`${a.path} is not one of the person's files. Use an absolute path under ${FILES_ROOT}.`, true);
 			try {
-				const stat = await (await spaceWorkspace({ app, relay: deps.relay }, call.p, "canvas")).stat(resolved);
+				const stat = await pimWorkspace({ app }, call.p).stat(resolved);
 				if (stat.isDirectory) return text(`${resolved} is not a file.`, true);
 			} catch (error) {
 				return text(error instanceof Error ? error.message : String(error), true);

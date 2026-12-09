@@ -18,12 +18,13 @@ import { Type } from "typebox";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { App } from "@pim/app/app";
 import { openString, type KeyringCrypto } from "@pim/app/crypto";
-import { acquireRemote, type RelayBus } from "@pim/app/relay";
+import type { RelayBus } from "@pim/app/relay";
 import { sniffImage } from "@pim/app/objects";
 import { OwnerId, PartitionId, type Principal } from "@pim/contracts/identity";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { ExternalOperations } from "@pim/runtime/external";
 import { type CodexImagesClient, CODEX_IMAGE_MODEL, type Shape } from "./codex-images.ts";
+import { ImageArtifactRefSchema, storeImageArtifact } from "./image-artifacts.ts";
 
 const FILES_ROOT = "/workspace";
 const SIZES: Record<Shape, string> = { square: "1024x1024", landscape: "1536x1024", portrait: "1024x1536" };
@@ -41,8 +42,20 @@ export type ImageSources = {
 };
 
 type Part = { type: "text"; text: string };
-type Result = { output: Part[]; isError?: boolean };
+type Result = { output: Part[]; structuredOutput?: unknown; isError?: boolean };
 const text = (s: string, isError = false): Result => ({ output: [{ type: "text", text: s }], ...(isError ? { isError } : {}) });
+
+const GeneratedImageOutputSchema = Type.Object({
+	image: Type.Object({
+		path: Type.String(),
+		model: Type.String(),
+		type: Type.String(),
+		bytes: Type.Integer(),
+		artifact: ImageArtifactRefSchema,
+	}),
+	artifact: ImageArtifactRefSchema,
+	note: Type.String(),
+});
 
 /** The endpoints an owner's providers and the deployment's environment make available, with their keys opened. */
 export async function imageEndpoints(db: RuntimeDb, crypto: KeyringCrypto | undefined, env: Record<string, string | undefined>, ownerId: string): Promise<ImageEndpoint[]> {
@@ -129,29 +142,15 @@ export function imageTools(deps: ImageToolDeps, kit: ImageToolKit): ToolRegistra
 
 	const pick = () => pickImageModel(sources, deps.fetch);
 
-	/** Writes the image onto the person's computer when one is connected and this agent may use it; false when there is none or it could not be written. */
-	async function saveOnComputer(app: App, p: Principal, path: string, bytes: Uint8Array): Promise<boolean> {
-		try {
-			const bus = deps.relay ? await deps.relay() : null;
-			if (!bus) return false;
-			await app.identity.authz.enforce(p, "computer:use");
-			const computer = await acquireRemote(bus, deps.ownerId, "file_write");
-			await computer.call("mkdir", { path: posix.dirname(path), recursive: true });
-			await computer.call("write", { path, data: Buffer.from(bytes).toString("base64") });
-			return true;
-		} catch {
-			return false;
-		}
-	}
-
 	const generate = defineTool({
 		name: "generate_image",
-		description: `Make an image from a description, and save it to the person's files; the chat shows it to them as soon as it's made, so don't link or describe it again. ${describe}`,
+		description: `Make an image from a description, and save it to Pim-managed files under ${FILES_ROOT}; the chat shows it to the person as soon as it's made. Returns metadata plus an authorized artifact handle (pass res.artifact to image() only if you need to inspect pixels yourself). ${describe}`,
 		parameters: Type.Object({
 			prompt: Type.String({ minLength: 1, maxLength: 2_000, description: "What to draw, in detail." }),
 			shape: Type.Optional(Type.Union([Type.Literal("square"), Type.Literal("landscape"), Type.Literal("portrait")], { description: "The image's shape; square by default." })),
-			path: Type.Optional(Type.String({ description: `Where to save it, under ${FILES_ROOT}, such as ${FILES_ROOT}/images/birthday-card.png. Defaults to ${FILES_ROOT}/images/, named by the time.` })),
+			path: Type.Optional(Type.String({ description: `Where to save it in Pim files, under ${FILES_ROOT}, such as ${FILES_ROOT}/images/birthday-card.png. Defaults to ${FILES_ROOT}/images/, named by the time.` })),
 		}),
+		structuredOutputSchema: GeneratedImageOutputSchema,
 		replay: "safe",
 		async execute(args: { prompt: string; shape?: Shape; path?: string }, api: any, context: any): Promise<Result> {
 			const app = deps.app;
@@ -165,7 +164,11 @@ export function imageTools(deps: ImageToolDeps, kit: ImageToolKit): ToolRegistra
 				const taskId = String(api.taskId);
 				const operationId = `image:${deps.partitionId}:${taskId}:${api.callId}`;
 				const op = await kit.ops.begin({ operationId, ownerId: owner, partitionId: PartitionId.parse(deps.partitionId), taskId, toolName: "generate_image", capability: "images", idempotencyKey: `pim-image-${deps.ownerId}-${deps.partitionId}-${taskId}-${api.callId}` });
-				if (op.state === "completed") return text(String((op.receipt as any)?.summary ?? "Done."));
+				if (op.state === "completed") {
+					const summary = String((op.receipt as any)?.summary ?? "Done.");
+					const structuredOutput = (op.receipt as any)?.structuredOutput;
+					return { output: [{ type: "text", text: summary }], ...(structuredOutput !== undefined ? { structuredOutput } : {}) };
+				}
 				if (op.state === "failed" || op.state === "cancelled") return text(`The image wasn't made: ${String((op.receipt as any)?.error ?? op.state)}`, true);
 				if (op.state !== "pending") return text(`The image was being made, but what became of it is not known (${op.state}). It was not drawn again; look in the person's files before asking again.`, true);
 				await kit.ops.transition(deps.ownerId, operationId, "running");
@@ -176,13 +179,17 @@ export function imageTools(deps: ImageToolDeps, kit: ImageToolKit): ToolRegistra
 					const stamp = new Date(deps.now()).toISOString().replace(/[:.]/g, "-");
 					const named = args.path !== undefined ? args.path : `${FILES_ROOT}/images/${stamp}`;
 					const path = /\.(png|jpe?g|webp|gif)$/i.test(named) ? named : `${named}.${EXTENSIONS[type]}`;
-					await app.objects.put(p, { bytes, contentType: type, purpose: "file", key: `${deps.ownerId}/files${path}` });
-					// With a computer paired, the person's files are on it, as in v1: the image is written there too, for the agent to file_read or use in a shell. The chat shows the stored copy either way.
-					const onComputer = await saveOnComputer(app, p, path, bytes);
-					const summary = JSON.stringify({ image: { path, model: who.id, type, bytes: bytes.length }, note: `The person sees it in the chat now, and in Files.${onComputer ? " To look at it yourself, file_read it." : ""}` });
-					await kit.ops.transition(deps.ownerId, operationId, "completed", { summary, path });
+					// Pim-managed files stay strictly in Pim object storage (never implicitly written to a paired Outpost).
+					const artifact = await storeImageArtifact(app, p, { bytes, sourceTool: "generate_image", path });
+					const structuredOutput = {
+						image: { path, model: who.id, type, bytes: bytes.length, artifact },
+						artifact,
+						note: "The person sees it in the chat now, and in Pim Files. To inspect the pixels yourself, pass res.artifact to image().",
+					};
+					const summary = JSON.stringify(structuredOutput);
+					await kit.ops.transition(deps.ownerId, operationId, "completed", { summary, path, structuredOutput });
 					await deps.runtime.read(deps.ownerId, "SELECT pim_app.record_model_call($1, $2, 'chat', NULL, $3, $4, 0, 0, 0)", [deps.ownerId, `mc_img_${operationId}`.slice(0, 120), "images", who.id]).catch(() => undefined);
-					return text(summary);
+					return { output: [{ type: "text", text: summary }], structuredOutput };
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					await kit.ops.transition(deps.ownerId, operationId, "failed", { error: message });

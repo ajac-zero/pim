@@ -22,6 +22,7 @@ import { type Decision, type Elicitation, ELICITATION_META, inputRequired, input
 import { recordResult, WAITING } from "./tool-approval.ts";
 import { clip, type ConnectorSkill, DEFAULT_TTL_MS, fileUri, frontmatterName, listSkills, readSkillResource, skillLines, skillRoot, VerificationError } from "./connector-skills.ts";
 import { endpointsOf, type Env, nativeApp } from "./native/native.ts";
+import { type ImageArtifactRef, ImageArtifactRefSchema, storeImageArtifact } from "./image-artifacts.ts";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 
 export type McpTool = { name: string; description?: string; inputSchema?: Record<string, unknown>; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; title?: string }; /** A digest of the tool as the server describes it (`toolDefinition`), kept when the Gate discovers it. */ definition?: string };
@@ -216,8 +217,17 @@ export function checkArguments(tool: McpTool, id: string, args: Record<string, u
 
 // ---- the agent's tools ----
 
-type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
+type Result = { output: { type: "text"; text: string }[]; structuredOutput?: unknown; isError?: boolean };
 const text = (s: string, isError = false): Result => ({ output: [{ type: "text", text: s }], ...(isError ? { isError } : {}) });
+
+const ConnectorCallOutputSchema = Type.Union([
+	Type.String(),
+	Type.Object({
+		text: Type.String(),
+		images: Type.Array(ImageArtifactRefSchema),
+		image: Type.Optional(ImageArtifactRefSchema),
+	}),
+]);
 
 export type ConnectorToolsDeps = {
 	ownerId: string;
@@ -404,8 +414,9 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 
 	const call = defineTool({
 		name: "connector_call",
-		description: "Call a tool of a connected service (see connector_tools for what is available). Arguments are the tool's own. A tool with effects may wait for the person's approval first, and is sent once. The service may also ask the person to approve a call itself; that waits too.",
+		description: "Call a tool of a connected service (see connector_tools for what is available). Arguments are the tool's own. A tool with effects may wait for the person's approval first, and is sent once. The service may also ask the person to approve a call itself; that waits too. Images returned by a service are stored as authorized artifact handles in res.images (pass a handle to image() to inspect pixels).",
 		parameters: Type.Object({ connector: Type.String({ minLength: 1 }), tool: Type.String({ minLength: 1 }), arguments: Type.Optional(Type.Record(Type.String(), Type.Any())) }),
+		structuredOutputSchema: ConnectorCallOutputSchema,
 		// Safe to replay because a call with effects is made once through its external operation, and a parked call must be replay-safe.
 		replay: "safe",
 		async execute(args: { connector: string; tool: string; arguments?: Record<string, unknown> }, api: any) {
@@ -447,16 +458,51 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 						? withCredential(c, async (credential) => ({ content: [{ type: "text", text: await nativeTool.execute(args.arguments ?? {}, { bearer: credential.bearer ?? "", endpoints, fetch: deps.transport.fetch }) }] }))
 						: withBearer(c, (bearer) => withSession(deps.transport, c.url ?? "", bearer, (rpc) => rpc("tools/call", { name: tool.name, arguments: args.arguments ?? {}, ...again, _meta: ELICITATION_META }), 30_000));
 				/** What a finished call says to the model: its content, and for a refusal the server reports, what to do about it. */
-				const answer = (result: any, summary: string) => {
+				const answer = async (result: any, summary: string) => {
 					const guidance = result?.isError === true ? refusalGuidance(result) : undefined;
-					return { content: [...resultContent(result), ...(guidance ? [{ type: "text", text: guidance } as Part] : [])], isError: result?.isError === true, summary: guidance ? `${summary}\n${guidance}` : summary };
+					const parts = resultContent(result);
+					const textJoined = [
+						...parts.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+						...(guidance ? [guidance] : []),
+					].join("\n");
+					const imageParts = parts.filter((part): part is { type: "image"; data: string; mimeType: string } => part.type === "image");
+					const refs: ImageArtifactRef[] = [];
+					if (imageParts.length > 0 && deps.app) {
+						const chat = await deps.chatOf(api.conversationId);
+						const p = await deps.principalOf(deps.app, chat);
+						for (const img of imageParts) {
+							try {
+								const bytes = new Uint8Array(Buffer.from(img.data, "base64"));
+								refs.push(await storeImageArtifact(deps.app, p, { bytes, sourceTool: `connector:${c.id}:${tool.name}` }));
+							} catch {
+								// Skip malformed image bytes; text metadata remains available.
+							}
+						}
+					}
+					const fullSummary = guidance ? `${summary}\n${guidance}` : summary;
+					if (refs.length > 0) {
+						const structuredOutput = { text: textJoined, images: refs, image: refs[0] };
+						const note = `${textJoined ? `${textJoined}\n` : ""}[${refs.length} image artifact${refs.length === 1 ? "" : "s"} captured; pass res.image or res.images[i] to image() to inspect pixels]`;
+						return {
+							content: [{ type: "text", text: note } as Part],
+							structuredOutput,
+							isError: result?.isError === true,
+							summary: fullSummary,
+						};
+					}
+					return {
+						content: [...parts, ...(guidance ? [{ type: "text", text: guidance } as Part] : [])],
+						structuredOutput: textJoined || fullSummary,
+						isError: result?.isError === true,
+						summary: fullSummary,
+					};
 				};
 				/** One round of the call: it is finished, or the server asks the person something first. Each round of a call with effects is its own operation, so a replay finds what became of it and does not send it again. */
 				type Round = { done: Result } | { ask: Elicitation };
 				const step = async (round: number, again?: { requestState?: unknown; inputResponses: Record<string, unknown> }): Promise<Round> => {
-					const finished = (result: any): Round => {
-						const a = answer(result, resultText(result));
-						return { done: { output: a.content as never, ...(a.isError ? { isError: true } : {}) } };
+					const finished = async (result: any): Promise<Round> => {
+						const a = await answer(result, resultText(result));
+						return { done: { output: a.content as never, structuredOutput: a.structuredOutput, ...(a.isError ? { isError: true } : {}) } };
 					};
 					if (readOnly) {
 						const result = await run(again);
@@ -468,7 +514,16 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 					const operationId = `connector:${deps.partitionId}:${taskId}${round ? `:r${round}` : ""}`;
 					const op = await deps.ops.begin({ operationId, ownerId: deps.owner, partitionId: PartitionId.parse(deps.partitionId), taskId, toolName: "connector_call", capability: `connector:${c.id}`, idempotencyKey: `pim-${ownerId}-${deps.partitionId}-${taskId}${round ? `-r${round}` : ""}` } as never);
 					const receipt = op.receipt as any;
-					if (op.state === "completed") return receipt?.elicitation ? { ask: receipt.elicitation as Elicitation } : { done: Array.isArray(receipt?.content) ? { output: receipt.content } : text(String(receipt?.summary ?? "Done.")) };
+					if (op.state === "completed") {
+						if (receipt?.elicitation) return { ask: receipt.elicitation as Elicitation };
+						const summary = String(receipt?.summary ?? "Done.");
+						return {
+							done: {
+								output: Array.isArray(receipt?.content) ? receipt.content : [{ type: "text", text: summary }],
+								structuredOutput: receipt?.structuredOutput !== undefined ? receipt.structuredOutput : summary,
+							},
+						};
+					}
 					if (op.state === "failed" || op.state === "cancelled") return { done: text(`The call did not go through: ${String(receipt?.error ?? op.state)}`, true) };
 					if (op.state !== "pending") return { done: text(`The call was started, but what became of it is not known (${op.state}). It was not made again; check with ${c.name} before asking again.`, true) };
 					await deps.ops.transition(ownerId, operationId, "running");
@@ -480,11 +535,16 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 							await (typeof asked === "string" ? deps.ops.transition(ownerId, operationId, "failed", { error: asked }) : deps.ops.transition(ownerId, operationId, "completed", { summary: "Waiting for the person's approval.", elicitation: asked }));
 							return typeof asked === "string" ? { done: text(asked, true) } : { ask: asked };
 						}
-						const a = answer(result, resultText(result));
-						// What the model was shown is kept on the operation, pictures included, so a replay shows the same.
-						await deps.ops.transition(ownerId, operationId, a.isError ? "failed" : "completed", a.isError ? { error: a.summary } : { summary: a.summary, ...(a.content.some((part) => part.type === "image") ? { content: a.content } : {}) });
+						const a = await answer(result, resultText(result));
+						// Keep compact metadata & authorized image artifact refs on the receipt so replay restores the same structured result.
+						await deps.ops.transition(
+							ownerId,
+							operationId,
+							a.isError ? "failed" : "completed",
+							a.isError ? { error: a.summary } : { summary: a.summary, structuredOutput: a.structuredOutput, ...(a.content.some((part) => part.type === "image") ? { content: a.content } : {}) },
+						);
 						if (deps.app) await recordResult(deps.app, ownerId, "connector:call", taskId, a.summary);
-						return { done: { output: a.content as never, ...(a.isError ? { isError: true } : {}) } };
+						return { done: { output: a.content as never, structuredOutput: a.structuredOutput, ...(a.isError ? { isError: true } : {}) } };
 					} catch (error) {
 						const message = error instanceof Error ? error.message : String(error);
 						await deps.ops.transition(ownerId, operationId, "needs_reconciliation", { error: message });

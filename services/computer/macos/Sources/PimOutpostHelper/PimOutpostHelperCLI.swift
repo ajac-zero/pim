@@ -40,9 +40,62 @@ struct PimOutpostHelperCLI {
 			print("pim-outpost-helper \(PimOutpostInfo.version)")
 		case "file-op":
 			runFileOp()
+		case "permissions":
+			writeJSON(PermissionInspector.snapshot())
+		case "keychain":
+			runKeychain(Array(args.dropFirst()))
 		default:
 			fputs("Unknown command: \(command)\n", stderr)
 			exit(2)
+		}
+	}
+
+	private static func runKeychain(_ args: [String]) {
+		guard let action = args.first else {
+			fputs("usage: pim-outpost-helper keychain <get|set|delete> --account <id> [--service <svc>]\n", stderr)
+			exit(2)
+		}
+		var account: String?
+		var service = "dev.pim.outpost"
+		var i = 1
+		while i < args.count {
+			if args[i] == "--account", i + 1 < args.count {
+				account = args[i + 1]
+				i += 2
+			} else if args[i] == "--service", i + 1 < args.count {
+				service = args[i + 1]
+				i += 2
+			} else {
+				i += 1
+			}
+		}
+		guard let account, !account.isEmpty else {
+			fputs("keychain requires --account <id>\n", stderr)
+			exit(2)
+		}
+		let store = MacOSKeychainStore(service: service)
+		do {
+			switch action {
+			case "get":
+				if let secret = try store.load(account: account) {
+					FileHandle.standardOutput.write(Data(secret.utf8))
+				} else {
+					exit(1)
+				}
+			case "set":
+				// Secret is read from stdin only — never argv or environment variables.
+				let data = FileHandle.standardInput.readDataToEndOfFile()
+				let secret = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+				try store.save(account: account, secret: secret)
+			case "delete":
+				try store.delete(account: account)
+			default:
+				fputs("Unknown keychain action: \(action)\n", stderr)
+				exit(2)
+			}
+		} catch {
+			fputs("keychain \(action) failed: \(SecretRedactor.redact(error.localizedDescription))\n", stderr)
+			exit(1)
 		}
 	}
 

@@ -1,0 +1,469 @@
+import AppKit
+import Darwin
+import Foundation
+import PimOutpostCore
+
+/// Main-actor controller coordinating the SwiftUI menu-bar app, Keychain secrets,
+/// non-secret config, TCC permission state, OS session lifecycle (lock/sleep/wake/logout),
+/// authenticated local IPC, and the TypeScript Outpost engine child process.
+@MainActor
+final class OutpostAppController: ObservableObject {
+	@Published private(set) var config: OutpostConfiguration?
+	@Published private(set) var status: OutpostStatus = .unpaired
+	@Published private(set) var permissions: PermissionSnapshot = PermissionInspector.snapshot()
+	@Published private(set) var capabilities: [String: CapabilityEntry] = [:]
+	@Published private(set) var activeTask: ActiveTaskSummary?
+	@Published private(set) var recentReceipts: [ReceiptEntry] = []
+	@Published private(set) var isPaused = false
+	@Published private(set) var lastError: String?
+	@Published private(set) var engineRunning = false
+
+	private let appSupportDir: String
+	private let runDir: String
+	private let socketPath: String
+	private let configStore: OutpostConfigStore
+	private let secretStore: MacOSKeychainStore
+	private let pairingClient: PairingClient
+	private let stateMachine: OutpostStateMachine
+	private let receiptJournal: ReceiptJournal?
+	private var ipcServer: LocalIPCServer?
+	private var engineProcess: Process?
+	private var permissionTimer: Timer?
+	private var workspaceObservers: [NSObjectProtocol] = []
+	private var distributedObservers: [NSObjectProtocol] = []
+
+	init() {
+		let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+			.appendingPathComponent("PimOutpost", isDirectory: true).path
+		self.appSupportDir = base
+		self.runDir = (base as NSString).appendingPathComponent("run")
+		self.socketPath = (runDir as NSString).appendingPathComponent("outpost.sock")
+		self.configStore = OutpostConfigStore(filePath: (base as NSString).appendingPathComponent("config.json"))
+		self.secretStore = MacOSKeychainStore()
+		self.pairingClient = PairingClient(secretStore: secretStore)
+
+		let loadedConfig = (try? configStore.load()) ?? nil
+		let initialPerms = PermissionInspector.snapshot()
+		self.config = loadedConfig
+		self.permissions = initialPerms
+		self.stateMachine = OutpostStateMachine(config: loadedConfig, permissions: initialPerms)
+		self.receiptJournal = try? ReceiptJournal(filePath: (base as NSString).appendingPathComponent("receipts.jsonl"))
+
+		setupDirectories()
+		startIPCServer()
+		installSystemObservers()
+		refreshPublishedState()
+
+		if loadedConfig != nil {
+			startEngineIfConfigured()
+		}
+
+		permissionTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+			Task { @MainActor [weak self] in
+				self?.refreshPermissions()
+			}
+		}
+	}
+
+	deinit {
+		permissionTimer?.invalidate()
+		ipcServer?.stop()
+		engineProcess?.terminate()
+	}
+
+	// MARK: - Pairing & Lifecycle
+
+	func pair(origin: String, name: String, userBearerToken: String, grantedRoots: [String]) async {
+		lastError = nil
+		do {
+			let newConfig = try await pairingClient.pairNewOutpost(
+				origin: origin,
+				name: name,
+				userBearerToken: userBearerToken,
+				grantedRoots: grantedRoots
+			)
+			try configStore.save(newConfig)
+			config = newConfig
+			stateMachine.setConfig(newConfig)
+			refreshPublishedState()
+			startEngineIfConfigured()
+		} catch {
+			lastError = SecretRedactor.redact("Pairing failed: \(error.localizedDescription)")
+		}
+	}
+
+	func pairWithDeviceToken(origin: String, outpostId: String, name: String, deviceToken: String, grantedRoots: [String]) {
+		lastError = nil
+		do {
+			let newConfig = try pairingClient.pairWithExistingToken(
+				origin: origin,
+				outpostId: outpostId,
+				name: name,
+				deviceToken: deviceToken,
+				grantedRoots: grantedRoots
+			)
+			try configStore.save(newConfig)
+			config = newConfig
+			stateMachine.setConfig(newConfig)
+			refreshPublishedState()
+			startEngineIfConfigured()
+		} catch {
+			lastError = SecretRedactor.redact("Pairing failed: \(error.localizedDescription)")
+		}
+	}
+
+	func disconnect(userBearerToken: String? = nil) async {
+		lastError = nil
+		stopEngine()
+		if let current = config {
+			do {
+				try await pairingClient.unpairOutpost(
+					origin: current.pimOrigin,
+					outpostId: current.outpostId,
+					userBearerToken: userBearerToken
+				)
+			} catch {
+				lastError = SecretRedactor.redact("Disconnect warning: \(error.localizedDescription)")
+			}
+			try? configStore.delete()
+		}
+		config = nil
+		isPaused = false
+		stateMachine.setPaused(false)
+		stateMachine.setConfig(nil)
+		refreshPublishedState()
+	}
+
+	// MARK: - Control Actions
+
+	func togglePause() {
+		isPaused.toggle()
+		stateMachine.setPaused(isPaused)
+		refreshPublishedState()
+	}
+
+	func stopCurrentTask() {
+		// Record stop event and bump session epoch immediately so stale actions are fenced.
+		stateMachine.setPaused(true)
+		stateMachine.setPaused(isPaused)
+		if let task = stateMachine.currentTask {
+			try? receiptJournal?.finish(
+				operationId: task.taskId,
+				state: .failed,
+				outcome: "Stopped by user from menu bar"
+			)
+			stateMachine.setActiveTask(nil)
+		}
+		refreshPublishedState()
+	}
+
+	func addGrantedFolder() {
+		guard var current = config else { return }
+		let panel = NSOpenPanel()
+		panel.canChooseDirectories = true
+		panel.canChooseFiles = false
+		panel.allowsMultipleSelection = false
+		panel.prompt = "Grant Folder"
+		panel.message = "Choose a folder that Pim agents may access on this Mac. Your home directory is never exported automatically."
+		if panel.runModal() == .OK, let url = panel.url {
+			let chosen = url.standardizedFileURL.path
+			if OutpostConfiguration.isDisallowedAutoRoot(chosen) {
+				lastError = "Refused to export the entire home directory or filesystem root. Choose a specific subfolder instead."
+				return
+			}
+			if !current.grantedRoots.contains(chosen) {
+				current.grantedRoots.append(chosen)
+				saveUpdatedConfig(current)
+			}
+		}
+	}
+
+	func removeGrantedFolder(_ folder: String) {
+		guard var current = config else { return }
+		current.grantedRoots.removeAll { $0 == folder }
+		saveUpdatedConfig(current)
+	}
+
+	func setCapability(_ capability: OutpostCapability, enabled: Bool) {
+		guard var current = config else { return }
+		if enabled {
+			current.enabledCapabilities.insert(capability)
+			stateMachine.restoreLocalGrant(capability)
+		} else {
+			current.enabledCapabilities.remove(capability)
+			stateMachine.revokeLocally(capability)
+		}
+		saveUpdatedConfig(current)
+	}
+
+	func setHeadless(_ headless: Bool) {
+		guard var current = config else { return }
+		current.headless = headless
+		saveUpdatedConfig(current)
+	}
+
+	func refreshPermissions() {
+		let snap = PermissionInspector.snapshot()
+		permissions = snap
+		stateMachine.updatePermissions(snap)
+		refreshPublishedState()
+	}
+
+	func requestScreenRecordingPermission() {
+		PermissionInspector.requestScreenRecordingAccess()
+		refreshPermissions()
+	}
+
+	func requestAccessibilityPermission() {
+		_ = PermissionInspector.hasAccessibilityAccess(prompt: true)
+		refreshPermissions()
+	}
+
+	func openSystemSettings(_ url: URL) {
+		NSWorkspace.shared.open(url)
+	}
+
+	func openPimInBrowser() {
+		guard let origin = config?.pimOrigin, let url = URL(string: origin) else { return }
+		NSWorkspace.shared.open(url)
+	}
+
+	func quit() {
+		stopEngine()
+		ipcServer?.stop()
+		NSApplication.shared.terminate(nil)
+	}
+
+	// MARK: - Internal Supervision & IPC
+
+	private func saveUpdatedConfig(_ updated: OutpostConfiguration) {
+		do {
+			try configStore.save(updated)
+			config = updated
+			stateMachine.setConfig(updated)
+			refreshPublishedState()
+		} catch {
+			lastError = "Could not save settings: \(error.localizedDescription)"
+		}
+	}
+
+	private func refreshPublishedState() {
+		status = stateMachine.status()
+		capabilities = stateMachine.capabilityAdvertisement()
+		activeTask = stateMachine.currentTask
+		recentReceipts = receiptJournal?.recent(limit: 50) ?? []
+	}
+
+	private func setupDirectories() {
+		let fm = FileManager.default
+		try? fm.createDirectory(atPath: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+		try? fm.createDirectory(atPath: runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+		_ = Darwin.chmod(appSupportDir, 0o700)
+		_ = Darwin.chmod(runDir, 0o700)
+	}
+
+	private func startIPCServer() {
+		let stateMachine = self.stateMachine
+		let secretStore = self.secretStore
+		let server = LocalIPCServer(socketPath: socketPath) { [weak self] request, _ in
+			switch request.method {
+			case "status":
+				let caps = stateMachine.capabilityAdvertisement()
+				let capsObj = Dictionary(uniqueKeysWithValues: caps.map { key, val in
+					var fields: [String: IPCJSONValue] = ["status": .string(val.status.rawValue)]
+					if let reason = val.reason { fields["reason"] = .string(reason) }
+					return (key, IPCJSONValue.object(fields))
+				})
+				return IPCResponse(
+					id: request.id,
+					ok: true,
+					result: .object([
+						"status": .string(stateMachine.status().rawValue),
+						"epoch": .int(Int64(stateMachine.currentEpoch)),
+						"capabilities": .object(capsObj),
+					])
+				)
+			case "get_credential":
+				guard let cfg = stateMachine.currentConfig,
+					let token = try? secretStore.load(account: cfg.outpostId)
+				else {
+					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: "ENOENT", message: "No outpost credential stored in Keychain"))
+				}
+				return IPCResponse(
+					id: request.id,
+					ok: true,
+					result: .object([
+						"outpostId": .string(cfg.outpostId),
+						"origin": .string(cfg.pimOrigin),
+						"name": .string(cfg.name),
+						"token": .string(token),
+						"grantedRoots": .array(cfg.grantedRoots.map { .string($0) }),
+					])
+				)
+			case "engine_state":
+				let connected = request.params?["connected"]?.boolValue ?? false
+				let connecting = request.params?["connecting"]?.boolValue ?? false
+				stateMachine.setConnecting(connecting)
+				stateMachine.setConnected(connected)
+				Task { @MainActor [weak self] in
+					self?.refreshPublishedState()
+				}
+				return IPCResponse(id: request.id, ok: true, result: .object(["epoch": .int(Int64(stateMachine.currentEpoch))]))
+			case "pause":
+				stateMachine.setPaused(true)
+				Task { @MainActor [weak self] in
+					self?.isPaused = true
+					self?.refreshPublishedState()
+				}
+				return IPCResponse(id: request.id, ok: true, result: .object(["paused": .bool(true), "epoch": .int(Int64(stateMachine.currentEpoch))]))
+			case "resume":
+				stateMachine.setPaused(false)
+				Task { @MainActor [weak self] in
+					self?.isPaused = false
+					self?.refreshPublishedState()
+				}
+				return IPCResponse(id: request.id, ok: true, result: .object(["paused": .bool(false), "epoch": .int(Int64(stateMachine.currentEpoch))]))
+			case "stop_task":
+				stateMachine.setActiveTask(nil)
+				Task { @MainActor [weak self] in
+					self?.stopCurrentTask()
+				}
+				return IPCResponse(id: request.id, ok: true, result: .object(["stopped": .bool(true), "epoch": .int(Int64(stateMachine.currentEpoch))]))
+			default:
+				return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: "ENOSYS", message: "Unknown IPC method: \(request.method)"))
+			}
+		}
+		do {
+			try server.start()
+			self.ipcServer = server
+		} catch {
+			lastError = "Local IPC failed to start: \(error.localizedDescription)"
+		}
+	}
+
+	private func installSystemObservers() {
+		let ws = NSWorkspace.shared.notificationCenter
+		workspaceObservers.append(ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+			Task { @MainActor [weak self] in
+				self?.stateMachine.setSleeping(true)
+				self?.refreshPublishedState()
+			}
+		})
+		workspaceObservers.append(ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+			Task { @MainActor [weak self] in
+				self?.stateMachine.setSleeping(false)
+				self?.refreshPublishedState()
+			}
+		})
+		workspaceObservers.append(ws.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+			Task { @MainActor [weak self] in
+				self?.stateMachine.setLoggedOut(true)
+				self?.refreshPublishedState()
+			}
+		})
+		workspaceObservers.append(ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+			Task { @MainActor [weak self] in
+				self?.stateMachine.setLoggedOut(false)
+				self?.refreshPublishedState()
+			}
+		})
+
+		let dist = DistributedNotificationCenter.default()
+		distributedObservers.append(dist.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+			Task { @MainActor [weak self] in
+				self?.stateMachine.setScreenLocked(true)
+				self?.refreshPublishedState()
+			}
+		})
+		distributedObservers.append(dist.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+			Task { @MainActor [weak self] in
+				self?.stateMachine.setScreenLocked(false)
+				self?.refreshPublishedState()
+			}
+		})
+	}
+
+	private func startEngineIfConfigured() {
+		guard let cfg = config else { return }
+		stopEngine()
+
+		guard let nodePath = resolveNodeBinary(), let engineScript = resolveEngineScript() else {
+			lastError = "Node.js 22.18+ or bundled Outpost engine script was not found. See packaging documentation."
+			return
+		}
+
+		let process = Process()
+		process.executableURL = URL(fileURLWithPath: nodePath)
+		// Never pass the device token on argv or in env; the engine retrieves it over authenticated local IPC.
+		var args = [engineScript, "--url", cfg.pimOrigin, "--ipc-socket", socketPath]
+		if let primaryRoot = cfg.grantedRoots.first {
+			args += ["--root", primaryRoot]
+		}
+		process.arguments = args
+
+		var env = ProcessInfo.processInfo.environment
+		env.removeValue(forKey: "PIM_COMPUTER_TOKEN")
+		if let helperBin = resolveHelperBinary() {
+			env["PIM_MACOS_HELPER_BIN"] = helperBin
+		}
+		process.environment = env
+		process.terminationHandler = { [weak self] _ in
+			Task { @MainActor [weak self] in
+				self?.engineRunning = false
+				self?.stateMachine.setConnected(false)
+				self?.refreshPublishedState()
+			}
+		}
+
+		do {
+			stateMachine.setConnecting(true)
+			try process.run()
+			engineProcess = process
+			engineRunning = true
+			refreshPublishedState()
+		} catch {
+			lastError = "Failed to start Outpost engine: \(error.localizedDescription)"
+		}
+	}
+
+	private func stopEngine() {
+		if let proc = engineProcess, proc.isRunning {
+			proc.terminate()
+		}
+		engineProcess = nil
+		engineRunning = false
+	}
+
+	private func resolveNodeBinary() -> String? {
+		let fm = FileManager.default
+		if let resourceURL = Bundle.main.resourceURL {
+			let bundled = resourceURL.appendingPathComponent("node/bin/node").path
+			if fm.isExecutableFile(atPath: bundled) { return bundled }
+		}
+		for candidate in ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"] {
+			if fm.isExecutableFile(atPath: candidate) { return candidate }
+		}
+		return nil
+	}
+
+	private func resolveEngineScript() -> String? {
+		let fm = FileManager.default
+		if let resourceURL = Bundle.main.resourceURL {
+			let bundled = resourceURL.appendingPathComponent("engine/pim-computer.ts").path
+			if fm.fileExists(atPath: bundled) { return bundled }
+		}
+		if let envPath = ProcessInfo.processInfo.environment["PIM_ENGINE_SCRIPT"], fm.fileExists(atPath: envPath) {
+			return envPath
+		}
+		return nil
+	}
+
+	private func resolveHelperBinary() -> String? {
+		let fm = FileManager.default
+		if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+			let sibling = execDir.appendingPathComponent("pim-outpost-helper").path
+			if fm.isExecutableFile(atPath: sibling) { return sibling }
+		}
+		return nil
+	}
+}

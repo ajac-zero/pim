@@ -8,7 +8,9 @@ import {
 	RestoreError,
 	type RestoreErrorCode,
 	type RestoreForensics,
+	classifyIgnoredPath,
 	classifyUntrackedPath,
+	normalizeRepoPath,
 	verifyGitBundleBytes,
 } from "./autosave-policy";
 import { type ComputeProvider, type ComputeHandle } from "./compute";
@@ -135,6 +137,94 @@ const parseUntrackedIncluded = (porcelainZ: string): string[] => {
 	return out.sort();
 };
 
+export type RestoreInProgressMarker = {
+	threadId: string;
+	head: string;
+	baselineHead?: string | null;
+	objectKey?: string | null;
+	startedAt: number;
+};
+
+const parseRestoreStatus = (porcelainZ: string) => {
+	const dirtyTracked: string[] = [];
+	const untracked: string[] = [];
+	const ignoredNonCache: string[] = [];
+	const tokens = porcelainZ.split("\0");
+	for (let i = 0; i < tokens.length; i++) {
+		const entry = tokens[i]!;
+		if (entry.length < 4) continue;
+		const x = entry[0]!;
+		const y = entry[1]!;
+		const rawPath = entry.slice(3);
+		const norm = normalizeRepoPath(rawPath);
+		if (x === "R" || x === "C" || y === "R" || y === "C") {
+			const orig = tokens[++i];
+			if (orig) dirtyTracked.push(normalizeRepoPath(orig));
+		}
+		if (!norm || norm === ".git" || norm.startsWith(".git/")) continue;
+		if (x === "?" && y === "?") {
+			untracked.push(norm);
+		} else if (x === "!" && y === "!") {
+			if (classifyIgnoredPath(norm) !== "regenerable_cache") ignoredNonCache.push(norm);
+		} else {
+			dirtyTracked.push(norm);
+		}
+	}
+	return {
+		dirtyTracked: [...new Set(dirtyTracked)].sort(),
+		untracked: [...new Set(untracked)].sort(),
+		ignoredNonCache: [...new Set(ignoredNonCache)].sort(),
+	};
+};
+
+const pathsCollide = (a: string, b: string): boolean => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+
+/** Computes git blob SHA-1 for each path on disk without following symlinks (so symlinks hash their target link text just like git). */
+const HASH_DISK_PATHS_NODE = `
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+let raw = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { raw += c; });
+process.stdin.on("end", () => {
+  const paths = JSON.parse(raw || "[]");
+  const out = {};
+  const gitBlob = (buf) => crypto.createHash("sha1").update("blob " + buf.length + "\\0").update(buf).digest("hex");
+  for (const p of paths) {
+    let st;
+    try { st = fs.lstatSync(p); } catch (e) {
+      if (e && e.code === "ENOENT") { out[p] = { kind: "missing" }; continue; }
+      out[p] = { kind: "error", detail: String(e.message || e) };
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      out[p] = { kind: "blob", sha: gitBlob(Buffer.from(fs.readlinkSync(p), "utf8")) };
+    } else if (st.isFile()) {
+      out[p] = { kind: "blob", sha: gitBlob(fs.readFileSync(p)) };
+    } else if (st.isDirectory()) {
+      out[p] = { kind: "dir" };
+    } else {
+      out[p] = { kind: "special" };
+    }
+  }
+  process.stdout.write(JSON.stringify(out));
+});
+`;
+
+const parseLsTreeZ = (out: string): Map<string, string> => {
+	const blobs = new Map<string, string>();
+	for (const rec of out.split("\0")) {
+		if (!rec) continue;
+		const tab = rec.indexOf("\t");
+		if (tab < 0) continue;
+		const meta = rec.slice(0, tab).split(" ");
+		const sha = meta[2]?.toLowerCase();
+		const p = normalizeRepoPath(rec.slice(tab + 1));
+		if (sha && p) blobs.set(p, sha);
+	}
+	return blobs;
+};
+
 type WorkspaceHandle = Awaited<ReturnType<NonNullable<ComputeProvider["workspace"]>>>;
 
 async function readMarkerJson<T>(ws: WorkspaceHandle, path: string): Promise<T | null> {
@@ -222,7 +312,7 @@ export async function prepareCheckout(
 		const gitDirRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--absolute-git-dir"], { cwd: root });
 		const gitDir = gitDirRes.code === 0 && gitDirRes.stdout.trim() ? gitDirRes.stdout.trim() : `${repoDir}/.git`;
 		const readyMarker = await readMarkerJson<CheckoutReadyMarker>(ws, `${gitDir}/${CHECKOUT_READY_FILE}`);
-		const inProgressMarker = await readMarkerJson<{ threadId?: string }>(ws, `${gitDir}/${RESTORE_IN_PROGRESS_FILE}`);
+		const inProgressMarker = await readMarkerJson<RestoreInProgressMarker>(ws, `${gitDir}/${RESTORE_IN_PROGRESS_FILE}`);
 
 		// 1. A completed checkout marker proves this checkout finished clone+restore previously; never overwrite new user edits.
 		if (readyMarker?.completed === true && readyMarker.threadId === thread.threadId && !inProgressMarker) {
@@ -253,11 +343,11 @@ export async function prepareCheckout(
 		}
 
 		if (inProgressMarker) {
-			// A previous `restoreBundleIntoCheckout` was interrupted mid-flight: finish restoring from the verified plan.
+			// A previous `restoreBundleIntoCheckout` was interrupted mid-flight: verify every current file on disk is snapshot-owned (failing closed on ANY unknown/new local edit or colliding ignored file) before completing restore!
 			if (!plan) {
 				throw new RestoreError("backup_missing", "Interrupted restore marker is present but no valid autosave plan exists; refusing to continue on partial state", restoreForensic(thread, null, "backup_missing"));
 			}
-			await restoreBundleIntoCheckout(d, ws, thread, handle, root, repoDir, plan);
+			await restoreBundleIntoCheckout(d, ws, thread, handle, root, repoDir, plan, inProgressMarker);
 			await writeReadyMarker(gitDir, plan);
 			return;
 		}
@@ -327,7 +417,12 @@ export async function prepareCheckout(
 
 /**
  * Verifies and applies an autosave bundle into a repository at `repoDir`, proving prerequisites, exact requested HEAD, checkpoint coverage, exact staged index tree, and exact working tree fidelity before returning.
- * Writes `.git/pim-restore-in-progress.json` before mutating the checkout and removes it only after all proofs pass.
+ *
+ * Fail-closed preservation guarantees (even when retrying after an interrupted restore):
+ * - Fetches bundle objects read-only into temporary refs BEFORE mutating HEAD, index, or any working-tree file.
+ * - Refuses to overwrite ANY non-regenerable gitignored file whose path collides with an incoming restored path.
+ * - Never runs blanket `git clean -fd` or destructive `git checkout -f` over unknown bytes: every modified or untracked file currently on disk must be cryptographically proven (`blob sha1`) to match `{ currentHead, baselineHead, plan.head, worktreeSha, indexSha }`, otherwise fails closed leaving all live bytes untouched.
+ * - Writes `.git/pim-restore-in-progress.json` before mutating the checkout and removes it only after all proofs pass.
  */
 export async function restoreBundleIntoCheckout(
 	d: Pick<CheckoutDeps, "compute">,
@@ -337,9 +432,10 @@ export async function restoreBundleIntoCheckout(
 	stageRoot: string,
 	repoDir: string,
 	plan: AutosaveRestorePlan,
+	priorInProgress?: RestoreInProgressMarker | null,
 ): Promise<void> {
-	const exec = (cmd: string[], opts: { env?: Record<string, string>; stdin?: string } = {}) =>
-		d.compute.exec(handle, cmd, { cwd: stageRoot, timeoutMs: 10 * 60_000, ...(opts.env ? { env: opts.env } : {}), ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}) });
+	const exec = (cmd: string[], opts: { cwd?: string; env?: Record<string, string>; stdin?: string } = {}) =>
+		d.compute.exec(handle, cmd, { cwd: opts.cwd ?? stageRoot, timeoutMs: 10 * 60_000, ...(opts.env ? { env: opts.env } : {}), ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}) });
 	const fail = (reason: RestoreErrorCode, message: string): never => {
 		throw new RestoreError(reason, message, restoreForensic(thread, plan, reason));
 	};
@@ -379,13 +475,9 @@ export async function restoreBundleIntoCheckout(
 	const inProgressPath = gitDir ? `${gitDir}/${RESTORE_IN_PROGRESS_FILE}` : null;
 	if (gitDir) await exec(["mkdir", "-p", restoreStageDir]);
 
-	// Mark restore in progress BEFORE mutating refs or working tree so an interrupted restore is unambiguously detected on retry.
-	if (inProgressPath) {
-		await writeMarkerJson(ws, inProgressPath, { threadId: thread.threadId, head: plan.head, objectKey: plan.objectKey ?? null, startedAt: Date.now() });
-	}
-
 	const localFetchedRefs: string[] = [];
 	let completed = false;
+	let wroteInProgress = false;
 	await ws.writeFile(bundle, plan.bundle, 0o600);
 	try {
 		const verified = await exec(["git", "-C", repoDir, "bundle", "verify", bundle]);
@@ -419,17 +511,122 @@ export async function restoreBundleIntoCheckout(
 		}
 		if (fetchSpecs.length === 0) fail("backup_corrupt", "Autosave bundle contains no restorable refs");
 
+		// Fetch bundle objects into `.git/objects` FIRST (strictly read-only wrt HEAD, index, and working tree) so we can cryptographically verify every existing file on disk before mutating anything!
 		const fetched = await exec(["git", "-C", repoDir, "fetch", "--quiet", bundle, ...fetchSpecs]);
 		if (fetched.code !== 0) {
 			fail("backup_corrupt", `Failed to fetch autosave bundle: ${(fetched.stderr || fetched.stdout).trim().slice(0, 300)}`);
 		}
 
-		// Force checkout (`-f`) and clean non-ignored untracked files safely reset any partial interrupted restore state while placing HEAD on the exact restored commit.
-		const checkedOut = await exec(["git", "-C", repoDir, "checkout", "--quiet", "-f", "-B", thread.branch ?? "restored", plan.head]);
+		const curHeadRes = await exec(["git", "-C", repoDir, "rev-parse", "--verify", "HEAD"]);
+		const currentHead = curHeadRes.code === 0 ? curHeadRes.stdout.trim() : "";
+		const baselineHead = priorInProgress?.baselineHead && SHA40.test(priorInProgress.baselineHead) ? priorInProgress.baselineHead : currentHead;
+		const worktreeSha = plan.manifest?.worktreeSha ?? null;
+		const indexSha = plan.manifest?.indexSha ?? null;
+
+		// Build exact path & blob sets for incoming target trees and all proven snapshot-owned trees.
+		const listBlobs = async (commitSha: string | null | undefined): Promise<Map<string, string>> => {
+			if (!commitSha || !SHA40.test(commitSha)) return new Map();
+			const r = await exec(["git", "-C", repoDir, "ls-tree", "-r", "-z", commitSha]);
+			return r.code === 0 ? parseLsTreeZ(r.stdout) : new Map();
+		};
+		const [headBlobs, wtBlobs, idxBlobs, curBlobs, baseBlobs] = await Promise.all([
+			listBlobs(plan.head),
+			listBlobs(worktreeSha),
+			listBlobs(indexSha),
+			listBlobs(currentHead),
+			baselineHead && baselineHead !== currentHead ? listBlobs(baselineHead) : Promise.resolve(new Map<string, string>()),
+		]);
+		const finalWorktreePaths = new Set<string>(worktreeSha ? wtBlobs.keys() : headBlobs.keys());
+		const incomingPaths = new Set<string>([...headBlobs.keys(), ...wtBlobs.keys()]);
+		const knownBlobs = new Map<string, Set<string>>();
+		const addKnown = (m: Map<string, string>) => {
+			for (const [p, sha] of m) {
+				let s = knownBlobs.get(p);
+				if (!s) {
+					s = new Set();
+					knownBlobs.set(p, s);
+				}
+				s.add(sha);
+			}
+		};
+		addKnown(headBlobs);
+		addKnown(wtBlobs);
+		addKnown(idxBlobs);
+		addKnown(curBlobs);
+		addKnown(baseBlobs);
+
+		// Inspect current working tree BEFORE mutating a single file.
+		const stBefore = await exec(["git", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"]);
+		if (stBefore.code !== 0) {
+			fail("backup_inconsistent", `Couldn't inspect existing checkout before restore: ${(stBefore.stderr || stBefore.stdout).trim().slice(0, 200)}`);
+		}
+		const { dirtyTracked, untracked, ignoredNonCache } = parseRestoreStatus(stBefore.stdout);
+
+		// 1. Refuse to overwrite ANY non-regenerable gitignored path that collides with an incoming restored file/directory!
+		for (const ignPath of ignoredNonCache) {
+			for (const targetPath of incomingPaths) {
+				if (pathsCollide(ignPath, targetPath)) {
+					fail("backup_inconsistent", `Existing gitignored path "${ignPath}" collides with incoming restored snapshot path "${targetPath}"; refusing to overwrite local file`);
+				}
+			}
+		}
+
+		// 2. Prove EVERY dirty tracked or untracked file currently on disk is cryptographically covered by `{ currentHead, baselineHead, plan.head, worktreeSha, indexSha }` (ZERO unknown/new bytes!).
+		const candidatePaths = [...new Set([...dirtyTracked, ...untracked])];
+		const provenStrayUntracked: string[] = [];
+		if (candidatePaths.length > 0) {
+			const hashed = await exec(["node", "-e", HASH_DISK_PATHS_NODE], { cwd: repoDir, stdin: JSON.stringify(candidatePaths) });
+			if (hashed.code !== 0) {
+				fail("backup_inconsistent", `Couldn't verify existing checkout files before restore: ${(hashed.stderr || hashed.stdout).trim().slice(0, 200)}`);
+			}
+			let diskMap: Record<string, { kind: string; sha?: string; detail?: string }>;
+			try {
+				diskMap = JSON.parse(hashed.stdout);
+			} catch {
+				throw new RestoreError("backup_inconsistent", "Malformed disk verification output during restore", restoreForensic(thread, plan, "backup_inconsistent"));
+			}
+			for (const p of candidatePaths) {
+				const info = diskMap[p];
+				if (!info) throw new RestoreError("backup_inconsistent", `Unverified local path "${p}" present during restore; refusing to overwrite`, restoreForensic(thread, plan, "backup_inconsistent"));
+				if (info.kind === "missing") {
+					// A deletion is only snapshot-owned if at least one snapshot/baseline tree also omits this path.
+					const absentInKnown = (headBlobs.size > 0 && !headBlobs.has(p)) || (wtBlobs.size > 0 && !wtBlobs.has(p)) || (idxBlobs.size > 0 && !idxBlobs.has(p));
+					if (!absentInKnown) {
+						fail("backup_inconsistent", `Existing checkout has unbacked local deletion of "${p}"; refusing to overwrite live state`);
+					}
+					continue;
+				}
+				if (info.kind !== "blob" || !info.sha || !knownBlobs.get(p)?.has(info.sha)) {
+					fail("backup_inconsistent", `Existing checkout contains unbacked/unknown local file or edit "${p}" not covered by restore snapshot; refusing to overwrite or delete live bytes`);
+				}
+			}
+			for (const u of untracked) {
+				if (!finalWorktreePaths.has(u)) provenStrayUntracked.push(u);
+			}
+		}
+
+		// Mark restore in progress right before mutating refs or working tree (recording baselineHead so retries keep the exact provenance set).
+		if (inProgressPath) {
+			await writeMarkerJson(ws, inProgressPath, {
+				threadId: thread.threadId,
+				head: plan.head,
+				baselineHead: SHA40.test(baselineHead) ? baselineHead : null,
+				objectKey: plan.objectKey ?? null,
+				startedAt: priorInProgress?.startedAt ?? Date.now(),
+			} satisfies RestoreInProgressMarker);
+			wroteInProgress = true;
+		}
+
+		// Remove ONLY proven snapshot-owned stray untracked files (never blanket `git clean -fd`).
+		for (const stray of provenStrayUntracked) {
+			await exec(["rm", "-f", "--", stray], { cwd: repoDir });
+		}
+
+		// Safe to check out plan.head now: Check 1 proved zero colliding ignored files and Check 2 proved zero unknown/unbacked bytes.
+		const checkedOut = await exec(["git", "-C", repoDir, "checkout", "--quiet", ...(candidatePaths.length > 0 ? ["-f"] : []), "-B", thread.branch ?? "restored", plan.head]);
 		if (checkedOut.code !== 0) {
 			fail("head_mismatch", `Failed to check out restored commit ${plan.head}: ${(checkedOut.stderr || checkedOut.stdout).trim().slice(0, 300)}`);
 		}
-		await exec(["git", "-C", repoDir, "clean", "-fd", "-q"]);
 
 		const headRes = await exec(["git", "-C", repoDir, "rev-parse", "HEAD"]);
 		const actualHead = headRes.code === 0 ? headRes.stdout.trim() : "";
@@ -446,8 +643,6 @@ export async function restoreBundleIntoCheckout(
 		}
 
 		const headTree = (await exec(["git", "-C", repoDir, "rev-parse", "HEAD^{tree}"])).stdout.trim();
-		const worktreeSha = plan.manifest?.worktreeSha ?? null;
-		const indexSha = plan.manifest?.indexSha ?? null;
 
 		if (worktreeSha || indexSha) {
 			// 1. Restore working tree (tracked edits, deletions, staged files, and untracked source files).
@@ -487,9 +682,9 @@ export async function restoreBundleIntoCheckout(
 				if (addTracked.code !== 0) fail("worktree_mismatch", "Couldn't verify restored worktree (add -u failed)");
 				const st = await exec(["git", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { env });
 				if (st.code !== 0) fail("worktree_mismatch", "Couldn't verify restored worktree (git status failed)");
-				const untracked = parseUntrackedIncluded(st.stdout);
-				if (untracked.length > 0) {
-					const addUntracked = await exec(["git", "-C", repoDir, "add", "--pathspec-from-file=-", "--pathspec-file-nul"], { env, stdin: `${untracked.join("\0")}\0` });
+				const untrackedNow = parseUntrackedIncluded(st.stdout);
+				if (untrackedNow.length > 0) {
+					const addUntracked = await exec(["git", "-C", repoDir, "add", "--pathspec-from-file=-", "--pathspec-file-nul"], { env, stdin: `${untrackedNow.join("\0")}\0` });
 					if (addUntracked.code !== 0) fail("worktree_mismatch", "Couldn't verify restored worktree (add untracked failed)");
 				}
 				const actualTree = (await exec(["git", "-C", repoDir, "write-tree"], { env })).stdout.trim();
@@ -504,7 +699,7 @@ export async function restoreBundleIntoCheckout(
 		for (const ref of localFetchedRefs) {
 			await exec(["git", "-C", repoDir, "update-ref", "-d", ref]).catch(() => {});
 		}
-		if (completed && inProgressPath) {
+		if (completed && inProgressPath && (wroteInProgress || priorInProgress)) {
 			if (typeof ws.remove === "function") await ws.remove(inProgressPath).catch(() => {});
 			else await exec(["rm", "-f", inProgressPath]).catch(() => {});
 		}

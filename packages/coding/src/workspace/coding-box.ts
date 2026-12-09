@@ -11,6 +11,7 @@ import {
 	type ExecOptions,
 	type FileStat,
 	type Workspace,
+	WorkspaceBusyError,
 	WorkspaceFileError,
 	type WorkspaceFilter,
 	type WorkspaceInfo,
@@ -19,6 +20,7 @@ import {
 	WorkspaceNotFoundError,
 	WorkspacePathError,
 	type WorkspaceProvider,
+	type WorkspaceQuiesceHandle,
 	type WorkspaceRef,
 	type WorkspaceSpec,
 } from "./types";
@@ -57,6 +59,11 @@ function failure(status: number, body: AgentdError, path: string): Error {
 		case "disk_full":
 		case "body_too_large":
 			return new WorkspaceLimitError(message);
+		case "session_busy":
+		case "session_frozen":
+		case "session_not_frozen":
+		case "session_instance_mismatch":
+			return new WorkspaceBusyError(body.error, message);
 		case "unauthorized":
 			return new Error("pim-coding-box refused the token: PIM_CODING_BOX_TOKEN is not the one it was started with");
 		default:
@@ -79,10 +86,10 @@ class CodingBox {
 	}
 
 	/** One request; the answer when it succeeds. A network failure is thrown as it is, for the caller to say what it means. */
-	async send(method: string, path: string, o: { query?: Record<string, string>; body?: BodyInit; json?: unknown; signal?: AbortSignal; shown?: string } = {}): Promise<Response> {
+	async send(method: string, path: string, o: { query?: Record<string, string>; body?: BodyInit; json?: unknown; headers?: Record<string, string>; signal?: AbortSignal; shown?: string } = {}): Promise<Response> {
 		const response = await fetch(this.url(path.replace(/^\//, ""), o.query), {
 			method,
-			headers: { authorization: `Bearer ${this.options.token}`, ...(o.json === undefined ? {} : { "content-type": "application/json" }) },
+			headers: { authorization: `Bearer ${this.options.token}`, ...(o.json === undefined ? {} : { "content-type": "application/json" }), ...(o.headers ?? {}) },
 			body: o.json === undefined ? o.body : JSON.stringify(o.json),
 			signal: o.signal,
 		});
@@ -96,12 +103,17 @@ class CodingBoxWorkspace implements Workspace {
 		private readonly box: CodingBox,
 		private readonly id: string,
 		readonly root: string,
+		private readonly quiesceToken?: string,
 	) {}
+
+	private get authHeaders(): Record<string, string> | undefined {
+		return this.quiesceToken ? { "x-pim-quiesce-token": this.quiesceToken } : undefined;
+	}
 
 	/** A file operation: network failures mean the box is gone. */
 	private async file(method: string, action: "file" | "list" | "stat", path: string, o: { query?: Record<string, string>; body?: BodyInit } = {}): Promise<Response> {
 		try {
-			return await this.box.send(method, `sessions/${this.id}/${action}`, { query: { path, ...o.query }, body: o.body, shown: path });
+			return await this.box.send(method, `sessions/${this.id}/${action}`, { query: { path, ...o.query }, body: o.body, headers: this.authHeaders, shown: path });
 		} catch (error) {
 			if (error instanceof TypeError) throw lost(error);
 			throw error;
@@ -117,6 +129,7 @@ class CodingBoxWorkspace implements Workspace {
 		try {
 			const response = await this.box.send("POST", `sessions/${this.id}/exec`, {
 				json: { cmd, timeoutMs: o.timeoutMs, ...(o.cwd === undefined ? {} : { cwd: o.cwd }), ...(o.env === undefined ? {} : { env: o.env }), ...(o.stdin === undefined ? {} : { stdin: o.stdin }) },
+				headers: this.authHeaders,
 				signal: o.signal ? AbortSignal.any([o.signal, stop.signal]) : stop.signal,
 				shown: o.cwd,
 			});
@@ -194,17 +207,41 @@ export class CodingBoxWorkspaceProvider implements WorkspaceProvider {
 		return this.#ref(session, spec.sessionId);
 	}
 
-	async get(ref: WorkspaceRef): Promise<Workspace | null> {
+	async get(ref: WorkspaceRef, o?: { quiesceToken?: string }): Promise<Workspace | null> {
 		const session = boxSession(ref.sessionId);
 		// The id is only a name: it must be the session made for this one.
 		if (ref.id !== session) return null;
 		try {
 			const status = (await (await this.#box.send("GET", `sessions/${session}/status`, { query: { quick: "1" } })).json()) as { root: string };
-			return new CodingBoxWorkspace(this.#box, session, status.root);
+			return new CodingBoxWorkspace(this.#box, session, status.root, o?.quiesceToken);
 		} catch (error) {
 			if (error instanceof WorkspaceNotFoundError) return null;
 			throw error;
 		}
+	}
+
+	async quiesce(ref: WorkspaceRef): Promise<WorkspaceQuiesceHandle> {
+		const session = boxSession(ref.sessionId);
+		if (ref.id !== session) throw new WorkspaceNotFoundError(`No such workspace ${ref.id}`);
+		const res = (await (await this.#box.send("POST", `sessions/${session}/quiesce`)).json()) as { token: string; instanceId?: string };
+		return { token: res.token, ...(res.instanceId ? { instanceId: res.instanceId } : {}) };
+	}
+
+	async unfreeze(ref: WorkspaceRef, quiesce: WorkspaceQuiesceHandle): Promise<void> {
+		const session = boxSession(ref.sessionId);
+		try {
+			await this.#box.send("POST", `sessions/${session}/unfreeze`, { query: { token: quiesce.token } });
+		} catch (error) {
+			if (error instanceof WorkspaceNotFoundError) return;
+			throw error;
+		}
+	}
+
+	async destroySafe(ref: WorkspaceRef, quiesce: WorkspaceQuiesceHandle): Promise<void> {
+		const session = boxSession(ref.sessionId);
+		const query: Record<string, string> = { safe: "1", quiesceToken: quiesce.token };
+		if (quiesce.instanceId) query.instanceId = quiesce.instanceId;
+		await this.#box.send("DELETE", `sessions/${session}`, { query });
 	}
 
 	async destroy(ref: WorkspaceRef): Promise<void> {

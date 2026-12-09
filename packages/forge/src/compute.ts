@@ -9,7 +9,10 @@ export type ComputeSpec = { image?: string; repo?: { url: string; ref: string; b
 	/** How long the sandbox may run from its creation, in minutes, which the host enforces: the person's session limit, or the minutes the month has left. It replaces the limits' own. */
 	wallClockMin?: number | null };
 export type ExecResult = { code: number | null; stdout: string; stderr: string; timedOut?: boolean };
-export type ExecOptions = { cwd?: string; env?: Record<string, string>; timeoutMs?: number; stdin?: string };
+export type ExecOptions = { cwd?: string; env?: Record<string, string>; timeoutMs?: number; stdin?: string; /** Authorizes inspection/backup commands while the workspace is frozen by `quiesce`. */ quiesceToken?: string };
+
+/** Provider-side freeze handle tying safe teardown strictly to one idle workspace instance. */
+export type QuiesceHandle = { readonly token: string; readonly instanceId?: string };
 
 /** Thrown by a provider whose create call may or may not have taken effect (a timeout after the request left). */
 export class AmbiguousCreateError extends Error {
@@ -25,9 +28,16 @@ export interface ComputeProvider {
 	find(tag: string): Promise<ComputeHandle | null>;
 	create(tag: string, spec: ComputeSpec): Promise<ComputeHandle>;
 	/** The sandbox as a `@pim/coding` Workspace (streaming exec, files), for the vendor CLI runner and the pi coding tools. */
-	workspace?(handle: ComputeHandle): Promise<import("@pim/coding/workspace/types").Workspace>;
+	workspace?(handle: ComputeHandle, options?: { quiesceToken?: string }): Promise<import("@pim/coding/workspace/types").Workspace>;
 	exec(handle: ComputeHandle, command: readonly string[], options?: ExecOptions): Promise<ExecResult>;
-	destroy(handle: ComputeHandle): Promise<void>;}
+	/** Atomically freezes writers on an idle workspace and rejects if any command, write, or background process is active. */
+	quiesce?(handle: ComputeHandle): Promise<QuiesceHandle>;
+	/** Releases a freeze obtained from `quiesce` when teardown is aborted or backup fails. */
+	unfreeze?(handle: ComputeHandle, quiesce: QuiesceHandle): Promise<void>;
+	/** Deletes a workspace ONLY when frozen under `quiesce` with zero active writers and matching instance identity. */
+	destroySafe?(handle: ComputeHandle, quiesce: QuiesceHandle): Promise<void>;
+	destroy(handle: ComputeHandle): Promise<void>;
+}
 
 /** How long after an ambiguous create Forge waits before trusting that "not found" means "not created". */
 export const SETTLE_MS = 30_000;

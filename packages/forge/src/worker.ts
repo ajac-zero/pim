@@ -8,10 +8,11 @@ import { type Row, type Queryable } from "./db";
 import { CapabilityUnavailableError, ForgeError, LeaseLostError } from "./errors";
 import { capabilitiesOf, LEGACY_AMP_WORKSPACE_MESSAGE, MAX_RESUMES, MAX_SESSION_RESTARTS, type Harness } from "./harnesses";
 import { type AttachmentFetcher, type GitHost, type Objects, type OrbClients, type TurnPort, type TurnRequest, type TurnResult } from "./ports";
-import { computeTag, Provisioner, type ComputeHandle, type ComputeProvider, type ComputeSpec } from "./compute";
+import { WorkspaceBusyError } from "@pim/coding/workspace/types";
+import { computeTag, Provisioner, type ComputeHandle, type ComputeProvider, type ComputeSpec, type QuiesceHandle } from "./compute";
 import { EnvironmentStopped, prepareEnvironment } from "./environment";
 import { WAITING_SLOT_GRACE_MS, type ForgeScheduler } from "./scheduler";
-import { DUE, rootOperation, type ForgeStore, type ThreadRow } from "./store";
+import { DUE, rootOperation, type DestroyIntent, type ForgeStore, type ThreadRow } from "./store";
 import { type CheckpointDeps, AutosaveError, RestoreError, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn, inspectWorkspaceState } from "./checkpoint";
 import { repoDirOf } from "./git-checkout";
 import { retryPlan } from "./retry";
@@ -169,37 +170,39 @@ export class ForgeWorker {
 	}
 
 	private async reapOne(id: string, kind: "idle" | "session_limit", autosave?: (threadId: string) => Promise<void>): Promise<boolean> {
-		const { store, scheduler } = this.d;
-		if (this.stepping.has(id) || this.turns.has(id)) return false;
+		const { store, scheduler, compute } = this.d;
+		if (!compute || this.stepping.has(id) || this.turns.has(id)) return false;
 		const ttl = this.d.leaseMs ?? 60_000;
 		const epoch = await store.acquireLease(id, this.holder, ttl);
 		if (epoch === null) return false;
 		const lease = this.startLeaseRenewal(id, epoch, ttl);
 		let quiesceGen: number | null = null;
+		let quiesce: QuiesceHandle | null = null;
+		let quiesceHandle: ComputeHandle | null = null;
 		let committedDestroy = false;
 		try {
 			const t = await store.get(id);
 			if (!t) return false;
 
-			// If a prior teardown already committed `destroying` (backup verified, writers frozen) and only `compute.destroy` failed transiently, finish destroying without re-exposing the half-deleted workspace.
-			if (t.teardownState === "destroying" && t.workspaceRef) {
-				lease.assertLease();
-				const stillDestroying = await store.fenced(id, epoch, async (q, cur) => {
-					if (cur.teardownState !== "destroying" || cur.workspaceRef?.id !== t.workspaceRef.id) return false;
-					await q.query("update pim_forge.forge_threads set lease_expires_at = now() + ($2 || ' milliseconds')::interval where thread_id = $1", [id, String(ttl)]);
-					return true;
-				});
-				if (!stillDestroying) return false;
+			// If a prior teardown already committed an immutable `destroying` intent (backup verified, workspace frozen under exact instanceId/token) and only `destroySafe` failed transiently, finish deleting that exact instance idempotently.
+			if (t.teardownState === "destroying" && t.workspaceRef && t.destroyIntent && t.workspaceRef.id === t.destroyIntent.workspaceId) {
+				const intent = t.destroyIntent;
 				committedDestroy = true;
 				lease.assertLease();
-				if (!(await this.destroyed(id, t.workspaceRef))) return false;
-				await store.fenced(id, epoch, async (q) => {
-					await store.patch(q, id, { workspace_ref: null, provisioning: null, teardown_state: "none" });
-					await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
-					await store.appendEvent(q, id, { kind: "workspace.released", data: { reason: kind === "session_limit" ? "session_limit" : t.state === "idle" ? "idle" : t.state } });
-				});
-				await scheduler.release(id, kind === "session_limit" ? "session_limit" : "idle");
-				return true;
+				const outcome = await this.destroyWithIntent(id, t.workspaceRef, intent, false);
+				if (outcome === "not_frozen") {
+					// Provider restarted and lost freeze state: clear stale destroying intent so next sweep re-quiesces and re-verifies before deleting.
+					await store.locked(id, async (q, cur) => {
+						if (cur.teardownState === "destroying" && cur.workspaceGeneration === intent.generation && cur.destroyIntent?.quiesceToken === intent.quiesceToken) {
+							await store.patch(q, id, { teardown_state: "none", destroy_intent: null });
+						}
+					});
+					return false;
+				}
+				if (outcome !== "ok") return false;
+				const finalized = await this.finalizeReapedIntent(id, intent);
+				if (finalized) await scheduler.release(id, kind === "session_limit" ? "session_limit" : "idle");
+				return finalized;
 			}
 
 			if (kind === "idle") {
@@ -218,46 +221,103 @@ export class ForgeWorker {
 			const backoff = t.provisioning?.autosaveFailure as { nextRetryAt?: number } | undefined;
 			if (backoff && Number(backoff.nextRetryAt ?? 0) > this.clock()) return false;
 
-			// Phase 1: Atomically enter `quiescing` with a bumped generation under the fenced lease, rejecting if any active run or pending input exists.
-			quiesceGen = await store.fenced(id, epoch, async (q, cur) => {
-				if (!cur.workspaceRef || cur.workspaceRef.id !== t.workspaceRef.id) return null;
-				if (cur.teardownState === "destroying") return null;
-				const activeRun = (await q.query<Row>("select 1 from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [id])).rows.length > 0;
-				if (activeRun) return null;
-				if (kind === "idle") {
-					const pendingNow = (await q.query<Row>("select 1 from pim_forge.forge_inbox where thread_id = $1 and status in ('pending', 'sending')", [id])).rows.length > 0;
-					const slotIdle = (await q.query<Row>("select idle_since from pim_forge.forge_slots where thread_id = $1", [id])).rows[0]?.idle_since != null;
-					if (!["idle", "failed", "waiting_input"].includes(cur.state) || pendingNow || !slotIdle) return null;
-				} else if (cur.state === "running") {
-					return null;
-				}
-				const nextGen = cur.workspaceGeneration + 1;
-				await store.patch(q, id, { workspace_generation: nextGen, teardown_state: "quiescing" });
-				return nextGen;
-			});
+			// Phase 1: Atomically enter `quiescing` with a bumped generation under the strict fenced lease (holder + epoch + unexpired DB time), rejecting if any active harness run, active workspace pin, or pending input exists.
+			let keepIdleSlot = false;
+			quiesceGen = await store.fenced(
+				id,
+				epoch,
+				async (q, cur) => {
+					if (!cur.workspaceRef || cur.workspaceRef.id !== t.workspaceRef.id) return null;
+					if (cur.teardownState === "destroying") {
+						keepIdleSlot = true;
+						return null;
+					}
+					const activeRun = (await q.query<Row>("select 1 from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [id])).rows.length > 0;
+					if (activeRun) {
+						keepIdleSlot = true;
+						return null;
+					}
+					if (await store.hasActiveWorkspacePin(q, id)) {
+						keepIdleSlot = true;
+						return null;
+					}
+					if (kind === "idle") {
+						const pendingNow = (await q.query<Row>("select 1 from pim_forge.forge_inbox where thread_id = $1 and status in ('pending', 'sending')", [id])).rows.length > 0;
+						const slotIdle = (await q.query<Row>("select idle_since from pim_forge.forge_slots where thread_id = $1", [id])).rows[0]?.idle_since != null;
+						if (!["idle", "failed", "waiting_input"].includes(cur.state) || pendingNow || !slotIdle) return null;
+					} else if (cur.state === "running") {
+						return null;
+					}
+					const nextGen = cur.workspaceGeneration + 1;
+					await store.patch(q, id, { workspace_generation: nextGen, teardown_state: "quiescing" });
+					return nextGen;
+				},
+				this.holder,
+			);
 			if (quiesceGen === null) {
-				if (kind === "idle") await scheduler.markBusy(id);
+				if (kind === "idle" && !keepIdleSlot) await scheduler.markBusy(id);
 				return false;
 			}
 
-			// Phase 2: Fail-closed durable backup with full read-back verification (`forDestroy: true` retains workspace on any unbacked sensitive/ignored local files).
+			// Optional caller pre-autosave hook runs before provider freeze (e.g. `s.forge.autosave`).
+			if (autosave) {
+				try {
+					lease.assertLease();
+					await autosave(id);
+				} catch (error) {
+					if (error instanceof LeaseLostError) return false;
+					await this.recordAutosaveFailure(id, epoch, kind, error);
+					return false;
+				}
+			}
+
+			// Phase 2: Provider-boundary freeze! Refuses immediately if the provider cannot guarantee safe quiescence, or if any OS command, file write, or background process is active.
+			try {
+				lease.assertLease();
+				if (!compute.quiesce || !compute.destroySafe) {
+					throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining workspace", false);
+				}
+				const preFreeze = (await store.get(id)) ?? t;
+				if (!preFreeze.workspaceRef || preFreeze.workspaceRef.id !== t.workspaceRef.id || preFreeze.teardownState !== "quiescing" || preFreeze.workspaceGeneration !== quiesceGen) return false;
+				quiesce = await compute.quiesce(t.workspaceRef);
+				quiesceHandle = t.workspaceRef;
+			} catch (error) {
+				if (error instanceof LeaseLostError) return false;
+				if (error instanceof WorkspaceBusyError) {
+					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("workspace_busy", error.message, true));
+					return false;
+				}
+				await this.recordAutosaveFailure(id, epoch, kind, error);
+				return false;
+			}
+
+			// Phase 3: Fail-closed self-contained durable backup and full content fingerprint verification UNDER THE PROVIDER FREEZE (`quiesce.token`).
 			let outcome;
 			try {
 				lease.assertLease();
-				if (autosave) await autosave(id);
-				lease.assertLease();
 				const current = (await store.get(id)) ?? t;
 				if (!current.workspaceRef || current.teardownState !== "quiescing" || current.workspaceGeneration !== quiesceGen) return false;
-				outcome = await autosaveWorkspace({ ...this.dep, objects: this.d.objects, clock: this.clock }, current, {
+				const frozenDep: CheckpointDeps = { ...this.dep, quiesceToken: quiesce.token };
+				outcome = await autosaveWorkspace({ ...frozenDep, objects: this.d.objects, clock: this.clock }, current, {
 					forDestroy: true,
 					persist: (write) =>
-						store.fenced(id, epoch, async (q, cur) => {
-							if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== quiesceGen) {
-								throw new AutosaveError("teardown_aborted", "Concurrent activity superseded quiesced teardown", true);
-							}
-							await write(q);
-						}),
+						store.fenced(
+							id,
+							epoch,
+							async (q, cur) => {
+								if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== quiesceGen) {
+									throw new AutosaveError("teardown_aborted", "Concurrent activity superseded quiesced teardown", true);
+								}
+								await write(q);
+							},
+							this.holder,
+						),
 				});
+				lease.assertLease();
+				const live = await inspectWorkspaceState(frozenDep, t.workspaceRef, (await store.get(id)) ?? current);
+				if (live.fingerprint !== outcome.fingerprint) {
+					throw new AutosaveError("workspace_mutated", "Workspace changed after autosave completed and before destruction; retaining workspace", true);
+				}
 			} catch (error) {
 				if (error instanceof LeaseLostError) return false;
 				if (error instanceof AutosaveError && error.reason === "teardown_aborted") return false;
@@ -265,42 +325,44 @@ export class ForgeWorker {
 				return false;
 			}
 
-			// Phase 3: Re-verify full content fingerprint right before atomic commit to `destroying`.
-			try {
-				lease.assertLease();
-				const cur = (await store.get(id)) ?? t;
-				if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== quiesceGen) return false;
-				const live = await inspectWorkspaceState(this.dep, t.workspaceRef, cur);
-				if (live.fingerprint !== outcome.fingerprint) {
-					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("workspace_mutated", "Workspace changed after autosave completed and before destruction; retaining workspace", true));
-					return false;
-				}
-			} catch (error) {
-				if (error instanceof LeaseLostError) return false;
-				await this.recordAutosaveFailure(id, epoch, kind, error);
-				return false;
-			}
-
-			// Phase 4: Atomic fenced transition `quiescing -> destroying` revalidating lease ownership, generation, active runs, and late steers, and extending lease TTL across destruction.
+			// Phase 4: Atomic fenced transition `quiescing -> destroying` recording immutable `destroy_intent` tied to exact workspace handle, provider instanceId, freeze token, and generation.
+			const intent: DestroyIntent = {
+				workspaceId: String(t.workspaceRef.id),
+				tag: String(t.workspaceRef.tag),
+				instanceId: quiesce.instanceId ?? null,
+				quiesceToken: quiesce.token,
+				generation: quiesceGen,
+				reason: kind === "session_limit" ? "session_limit" : t.state === "idle" ? "idle" : t.state,
+				...(outcome.status === "saved" || outcome.status === "already_saved" ? { headSha: outcome.headSha, objectKey: outcome.objectKey, sha256: outcome.sha256 } : { clean: outcome.status }),
+			};
 			let canDestroy = false;
 			try {
 				lease.assertLease();
-				canDestroy = await store.fenced(id, epoch, async (q, cur) => {
-					if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== quiesceGen) return false;
-					if (!cur.workspaceRef || cur.workspaceRef.id !== t.workspaceRef.id) return false;
-					if (this.stepping.has(id) || this.turns.has(id)) return false;
-					const activeRun = (await q.query<Row>("select 1 from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [id])).rows.length > 0;
-					if (activeRun) return false;
-					if (kind === "idle") {
-						const pendingNow = (await q.query<Row>("select 1 from pim_forge.forge_inbox where thread_id = $1 and status in ('pending', 'sending')", [id])).rows.length > 0;
-						const slotIdle = (await q.query<Row>("select idle_since from pim_forge.forge_slots where thread_id = $1", [id])).rows[0]?.idle_since != null;
-						if (!["idle", "failed", "waiting_input"].includes(cur.state) || pendingNow || !slotIdle) return false;
-					} else if (cur.state === "running") {
-						return false;
-					}
-					await q.query("update pim_forge.forge_threads set teardown_state = 'destroying', lease_expires_at = now() + ($2 || ' milliseconds')::interval, updated_at = now() where thread_id = $1", [id, String(ttl)]);
-					return true;
-				});
+				canDestroy = await store.fenced(
+					id,
+					epoch,
+					async (q, cur) => {
+						if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== quiesceGen) return false;
+						if (!cur.workspaceRef || cur.workspaceRef.id !== t.workspaceRef.id) return false;
+						if (this.stepping.has(id) || this.turns.has(id)) return false;
+						const activeRun = (await q.query<Row>("select 1 from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [id])).rows.length > 0;
+						if (activeRun) return false;
+						if (await store.hasActiveWorkspacePin(q, id)) return false;
+						if (kind === "idle") {
+							const pendingNow = (await q.query<Row>("select 1 from pim_forge.forge_inbox where thread_id = $1 and status in ('pending', 'sending')", [id])).rows.length > 0;
+							const slotIdle = (await q.query<Row>("select idle_since from pim_forge.forge_slots where thread_id = $1", [id])).rows[0]?.idle_since != null;
+							if (!["idle", "failed", "waiting_input"].includes(cur.state) || pendingNow || !slotIdle) return false;
+						} else if (cur.state === "running") {
+							return false;
+						}
+						await q.query(
+							"update pim_forge.forge_threads set teardown_state = 'destroying', destroy_intent = $2, lease_expires_at = now() + ($3 || ' milliseconds')::interval, updated_at = now() where thread_id = $1",
+							[id, JSON.stringify(intent), String(ttl)],
+						);
+						return true;
+					},
+					this.holder,
+				);
 			} catch (error) {
 				if (error instanceof LeaseLostError) return false;
 				throw error;
@@ -311,38 +373,62 @@ export class ForgeWorker {
 			}
 			committedDestroy = true;
 
-			// Phase 5: Irreversible destruction (any concurrent steer arriving now queues safely without touching the dying workspace and triggers reprovision from the verified backup).
-			lease.assertLease();
-			if (!(await this.destroyed(id, t.workspaceRef))) return false;
-			await store.fenced(id, epoch, async (q) => {
-				await store.patch(q, id, { workspace_ref: null, provisioning: null, teardown_state: "none" });
-				await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
-				await store.appendEvent(q, id, {
-					kind: "workspace.released",
-					data: {
-						reason: kind === "session_limit" ? "session_limit" : t.state === "idle" ? "idle" : t.state,
-						...(outcome.status === "saved" || outcome.status === "already_saved" ? { headSha: outcome.headSha, objectKey: outcome.objectKey, sha256: outcome.sha256 } : { clean: outcome.status }),
-					},
-				});
-			});
-			await scheduler.release(id, kind === "session_limit" ? "session_limit" : "idle");
-			return true;
+			// Phase 5: Irreversible safe deletion pinned to `quiesce.token` + `quiesce.instanceId`, then finalize DB strictly matching the committed `destroy_intent`.
+			const destroyOutcome = await this.destroyWithIntent(id, t.workspaceRef, intent, false);
+			if (destroyOutcome !== "ok") return false;
+			const finalized = await this.finalizeReapedIntent(id, intent);
+			if (finalized) await scheduler.release(id, kind === "session_limit" ? "session_limit" : "idle");
+			return finalized;
 		} catch (error) {
 			if (error instanceof LeaseLostError) return false;
 			throw error;
 		} finally {
+			if (quiesce && quiesceHandle && !committedDestroy) {
+				await compute.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
+			}
 			if (quiesceGen !== null && !committedDestroy) {
 				await store
-					.fenced(id, epoch, async (q, cur) => {
-						if (cur.teardownState === "quiescing" && cur.workspaceGeneration === quiesceGen) {
-							await store.patch(q, id, { teardown_state: "none" });
-						}
-					})
+					.fenced(
+						id,
+						epoch,
+						async (q, cur) => {
+							if (cur.teardownState === "quiescing" && cur.workspaceGeneration === quiesceGen) {
+								await store.patch(q, id, { teardown_state: "none" });
+							}
+						},
+						this.holder,
+					)
 					.catch(() => {});
 			}
 			lease.stop();
 			await store.releaseLease(id, this.holder, epoch);
 		}
+	}
+
+	/** Finalizes a committed `destroying` intent idempotently ONLY if the thread still holds that exact workspace handle, provider instanceId, and unique quiesce token (never clobbering a newer workspace, while allowing steers queued during `destroying` to bump `workspace_generation`). */
+	private async finalizeReapedIntent(id: string, intent: DestroyIntent): Promise<boolean> {
+		const { store } = this.d;
+		return store.locked(id, async (q, cur) => {
+			if (
+				cur.teardownState !== "destroying" ||
+				!cur.workspaceRef ||
+				String(cur.workspaceRef.id) !== intent.workspaceId ||
+				cur.destroyIntent?.quiesceToken !== intent.quiesceToken ||
+				(cur.destroyIntent?.instanceId ?? null) !== (intent.instanceId ?? null)
+			) {
+				return false;
+			}
+			await store.patch(q, id, { workspace_ref: null, provisioning: null, teardown_state: "none", destroy_intent: null });
+			await q.query("delete from pim_forge.forge_harness_sessions where thread_id = $1", [id]);
+			await store.appendEvent(q, id, {
+				kind: "workspace.released",
+				data: {
+					reason: intent.reason,
+					...(intent.headSha ? { headSha: intent.headSha, objectKey: intent.objectKey, sha256: intent.sha256 } : { clean: intent.clean ?? "empty" }),
+				},
+			});
+			return true;
+		});
 	}
 
 	/** Records a visible structured autosave failure with exponential backoff while preserving the workspace and its bookkeeping. */
@@ -352,16 +438,21 @@ export class ForgeWorker {
 		const now = this.clock();
 		const baseDelay = this.d.backupBackoffMs ?? DEFAULT_BACKUP_BACKOFF_MS;
 		try {
-			const recorded = await this.d.store.fenced(threadId, epoch, async (q, cur) => {
-				const prev = cur.provisioning?.autosaveFailure as { attempts?: number; firstFailedAt?: number } | undefined;
-				const attempts = Number(prev?.attempts ?? 0) + 1;
-				const delay = Math.min(baseDelay * 2 ** Math.min(attempts - 1, 10), MAX_BACKUP_BACKOFF_MS);
-				const nextRetryAt = now + delay;
-				const failure = { attempts, firstFailedAt: Number(prev?.firstFailedAt ?? now), lastFailedAt: now, nextRetryAt, code, error: message };
-				await this.d.store.patch(q, threadId, { provisioning: { ...(cur.provisioning ?? {}), autosaveFailure: failure } });
-				await this.d.store.appendEvent(q, threadId, { kind: "workspace.autosave_failed", data: { phase, code, error: message, attempts, nextRetryAt, workspacePreserved: true } });
-				return failure;
-			});
+			const recorded = await this.d.store.fenced(
+				threadId,
+				epoch,
+				async (q, cur) => {
+					const prev = cur.provisioning?.autosaveFailure as { attempts?: number; firstFailedAt?: number } | undefined;
+					const attempts = Number(prev?.attempts ?? 0) + 1;
+					const delay = Math.min(baseDelay * 2 ** Math.min(attempts - 1, 10), MAX_BACKUP_BACKOFF_MS);
+					const nextRetryAt = now + delay;
+					const failure = { attempts, firstFailedAt: Number(prev?.firstFailedAt ?? now), lastFailedAt: now, nextRetryAt, code, error: message };
+					await this.d.store.patch(q, threadId, { provisioning: { ...(cur.provisioning ?? {}), autosaveFailure: failure } });
+					await this.d.store.appendEvent(q, threadId, { kind: "workspace.autosave_failed", data: { phase, code, error: message, attempts, nextRetryAt, workspacePreserved: true } });
+					return failure;
+				},
+				this.holder,
+			);
 			console.error(JSON.stringify({ event: "pim.forge.autosave_failed", thread: threadId, phase, code, attempts: recorded.attempts, nextRetryAt: recorded.nextRetryAt, error: message }));
 		} catch (recordError) {
 			if (recordError instanceof LeaseLostError) return;
@@ -370,31 +461,47 @@ export class ForgeWorker {
 	}
 
 	private async clearAutosaveFailure(threadId: string, epoch: number): Promise<void> {
-		await this.d.store.fenced(threadId, epoch, async (q, cur) => {
-			if (!cur.provisioning?.autosaveFailure) return;
-			const { autosaveFailure: _cleared, ...rest } = cur.provisioning;
-			await this.d.store.patch(q, threadId, { provisioning: Object.keys(rest).length ? rest : null });
-		});
+		await this.d.store.fenced(
+			threadId,
+			epoch,
+			async (q, cur) => {
+				if (!cur.provisioning?.autosaveFailure) return;
+				const { autosaveFailure: _cleared, ...rest } = cur.provisioning;
+				await this.d.store.patch(q, threadId, { provisioning: Object.keys(rest).length ? rest : null });
+			},
+			this.holder,
+		);
 	}
 
-	/** Deletes a thread's sandbox, and says whether it is gone. A failure is logged, not thrown: the caller keeps the handle so that it is deleted on a later sweep instead of leaking. */
-	private async destroyed(threadId: string, handle: ComputeHandle): Promise<boolean> {
+	/** Executes provider destruction bound to `intent` (using `destroySafe` with exact `quiesceToken` and `instanceId` unless explicit `discard` was requested). */
+	private async destroyWithIntent(threadId: string, handle: ComputeHandle, intent: DestroyIntent, discard: boolean): Promise<"ok" | "retry" | "stale" | "not_frozen"> {
 		try {
-			await this.d.compute?.destroy(handle);
-			return true;
+			if (discard) {
+				await this.d.compute?.destroy(handle);
+			} else {
+				if (!this.d.compute?.destroySafe) return "retry";
+				await this.d.compute.destroySafe(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
+			}
+			return "ok";
 		} catch (error) {
+			if (error instanceof WorkspaceBusyError) {
+				console.error(JSON.stringify({ event: "pim.forge.destroy_refused", thread: threadId, code: error.code, error: redactError(error) }));
+				if (error.code === "session_instance_mismatch") return "stale";
+				if (error.code === "session_not_frozen") return "not_frozen";
+				return "retry";
+			}
 			console.error(JSON.stringify({ event: "pim.forge.destroy_failed", thread: threadId, error: redactError(error) }));
-			return false;
+			return "retry";
 		}
 	}
 
 	/**
-	 * Deletes the sandboxes of archived threads that still have one, backing up any unsaved work fail-closed under the quiescing -> destroying gate first unless the archive explicitly requested `discardUnsaved`.
+	 * Deletes the sandboxes of archived threads that still have one, backing up any unsaved work fail-closed under the provider-frozen `quiescing -> destroying` gate first unless the archive explicitly requested `discardUnsaved`.
 	 * Run by the process that holds the backend's credentials (the forge role), on every sweep.
 	 */
 	async reapArchived(): Promise<string[]> {
-		const { store } = this.d;
-		if (!this.d.compute) return [];
+		const { store, compute } = this.d;
+		if (!compute) return [];
 		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null order by archived_at limit 50")).rows;
 		const gone: string[] = [];
 		const ttl = this.d.leaseMs ?? 60_000;
@@ -404,6 +511,8 @@ export class ForgeWorker {
 			if (epoch === null) continue;
 			const lease = this.startLeaseRenewal(id, epoch, ttl);
 			let quiesceGen: number | null = null;
+			let quiesce: QuiesceHandle | null = null;
+			let quiesceHandle: ComputeHandle | null = null;
 			let committedDestroy = false;
 			try {
 				const t = await store.get(id);
@@ -412,77 +521,140 @@ export class ForgeWorker {
 				if (backoff && Number(backoff.nextRetryAt ?? 0) > this.clock()) continue;
 				const discard = t.provisioning?.discardUnsaved === true;
 
-				if (t.teardownState === "destroying") {
+				let intent: DestroyIntent;
+				if (t.teardownState === "destroying" && t.destroyIntent && t.workspaceRef.id === t.destroyIntent.workspaceId) {
+					intent = t.destroyIntent;
 					committedDestroy = true;
 				} else {
-					quiesceGen = await store.fenced(id, epoch, async (q, cur) => {
-						if (!cur.workspaceRef || cur.state !== "archived" || cur.computeTornDownAt) return null;
-						const activeRun = (await q.query<Row>("select 1 from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [id])).rows.length > 0;
-						if (activeRun) return null;
-						const nextGen = cur.workspaceGeneration + 1;
-						await store.patch(q, id, { workspace_generation: nextGen, teardown_state: "quiescing" });
-						return nextGen;
-					});
+					quiesceGen = await store.fenced(
+						id,
+						epoch,
+						async (q, cur) => {
+							if (!cur.workspaceRef || cur.state !== "archived" || cur.computeTornDownAt) return null;
+							const activeRun = (await q.query<Row>("select 1 from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [id])).rows.length > 0;
+							if (activeRun) return null;
+							if (await store.hasActiveWorkspacePin(q, id)) return null;
+							const nextGen = cur.workspaceGeneration + 1;
+							await store.patch(q, id, { workspace_generation: nextGen, teardown_state: "quiescing" });
+							return nextGen;
+						},
+						this.holder,
+					);
 					if (quiesceGen === null) continue;
 
 					if (!discard) {
-						let outcome;
 						try {
 							lease.assertLease();
-							outcome = await autosaveWorkspace({ ...this.dep, objects: this.d.objects, clock: this.clock }, t, {
+							if (!compute.quiesce || !compute.destroySafe) {
+								throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining archived workspace", false);
+							}
+							quiesce = await compute.quiesce(t.workspaceRef);
+							quiesceHandle = t.workspaceRef;
+							const frozenDep: CheckpointDeps = { ...this.dep, quiesceToken: quiesce.token };
+							lease.assertLease();
+							const outcome = await autosaveWorkspace({ ...frozenDep, objects: this.d.objects, clock: this.clock }, t, {
 								forDestroy: true,
 								persist: (write) =>
-									store.fenced(id, epoch, async (q, cur) => {
-										if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== quiesceGen) {
-											throw new AutosaveError("teardown_aborted", "Thread changed during archive backup", true);
-										}
-										await write(q);
-									}),
+									store.fenced(
+										id,
+										epoch,
+										async (q, cur) => {
+											if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== quiesceGen) {
+												throw new AutosaveError("teardown_aborted", "Thread changed during archive backup", true);
+											}
+											await write(q);
+										},
+										this.holder,
+									),
 							});
 							lease.assertLease();
-							const live = await inspectWorkspaceState(this.dep, t.workspaceRef, (await store.get(id)) ?? t);
+							const live = await inspectWorkspaceState(frozenDep, t.workspaceRef, (await store.get(id)) ?? t);
 							if (live.fingerprint !== outcome.fingerprint) {
 								throw new AutosaveError("workspace_mutated", "Workspace mutated during archived teardown backup; retaining workspace", true);
 							}
 						} catch (error) {
 							if (error instanceof LeaseLostError) continue;
 							if (error instanceof AutosaveError && error.reason === "teardown_aborted") continue;
-							await this.recordAutosaveFailure(id, epoch, "archive", error);
+							const wrapped = error instanceof WorkspaceBusyError ? new AutosaveError("workspace_busy", error.message, true) : error;
+							await this.recordAutosaveFailure(id, epoch, "archive", wrapped);
 							continue;
 						}
 					}
 
+					intent = {
+						workspaceId: String(t.workspaceRef.id),
+						tag: String(t.workspaceRef.tag),
+						instanceId: quiesce?.instanceId ?? null,
+						quiesceToken: quiesce?.token ?? `discard-${randomUUID()}`,
+						generation: quiesceGen,
+						reason: "archived",
+					};
 					lease.assertLease();
-					const ok = await store.fenced(id, epoch, async (q, cur) => {
-						if (cur.state !== "archived" || cur.computeTornDownAt || cur.workspaceRef?.id !== t.workspaceRef.id) return false;
-						if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== quiesceGen) return false;
-						const activeRun = (await q.query<Row>("select 1 from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [id])).rows.length > 0;
-						if (activeRun) return false;
-						await q.query("update pim_forge.forge_threads set teardown_state = 'destroying', lease_expires_at = now() + ($2 || ' milliseconds')::interval, updated_at = now() where thread_id = $1", [id, String(ttl)]);
-						return true;
-					});
+					const ok = await store.fenced(
+						id,
+						epoch,
+						async (q, cur) => {
+							if (cur.state !== "archived" || cur.computeTornDownAt || cur.workspaceRef?.id !== t.workspaceRef.id) return false;
+							if (cur.teardownState !== "quiescing" || cur.workspaceGeneration !== quiesceGen) return false;
+							const activeRun = (await q.query<Row>("select 1 from pim_forge.forge_harness_runs where thread_id = $1 and status = 'running'", [id])).rows.length > 0;
+							if (activeRun) return false;
+							if (await store.hasActiveWorkspacePin(q, id)) return false;
+							await q.query(
+								"update pim_forge.forge_threads set teardown_state = 'destroying', destroy_intent = $2, lease_expires_at = now() + ($3 || ' milliseconds')::interval, updated_at = now() where thread_id = $1",
+								[id, JSON.stringify(intent), String(ttl)],
+							);
+							return true;
+						},
+						this.holder,
+					);
 					if (!ok) continue;
 					committedDestroy = true;
 				}
 
-				lease.assertLease();
-				if (!(await this.destroyed(id, t.workspaceRef))) continue;
-				await store.fenced(id, epoch, async (q, cur) => {
+				const destroyOutcome = await this.destroyWithIntent(id, t.workspaceRef, intent, discard);
+				if (destroyOutcome === "not_frozen") {
+					await store.locked(id, async (q, cur) => {
+						if (cur.teardownState === "destroying" && cur.workspaceGeneration === intent.generation && cur.destroyIntent?.quiesceToken === intent.quiesceToken) {
+							await store.patch(q, id, { teardown_state: "none", destroy_intent: null });
+						}
+					});
+					continue;
+				}
+				if (destroyOutcome !== "ok") continue;
+				const finalized = await store.locked(id, async (q, cur) => {
+					if (
+						cur.teardownState !== "destroying" ||
+						!cur.workspaceRef ||
+						String(cur.workspaceRef.id) !== intent.workspaceId ||
+						cur.destroyIntent?.quiesceToken !== intent.quiesceToken ||
+						(cur.destroyIntent?.instanceId ?? null) !== (intent.instanceId ?? null)
+					) {
+						return false;
+					}
 					const { autosaveFailure: _cleared, ...rest } = (cur.provisioning ?? {}) as Record<string, unknown>;
-					await store.patch(q, id, { compute_torn_down_at: new Date(), teardown_state: "none", provisioning: Object.keys(rest).length ? rest : null });
+					await store.patch(q, id, { compute_torn_down_at: new Date(), teardown_state: "none", destroy_intent: null, provisioning: Object.keys(rest).length ? rest : null });
+					return true;
 				});
-				gone.push(id);
+				if (finalized) gone.push(id);
 			} catch (error) {
 				if (error instanceof LeaseLostError) continue;
 				throw error;
 			} finally {
+				if (quiesce && quiesceHandle && !committedDestroy) {
+					await compute.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
+				}
 				if (quiesceGen !== null && !committedDestroy) {
 					await store
-						.fenced(id, epoch, async (q, cur) => {
-							if (cur.teardownState === "quiescing" && cur.workspaceGeneration === quiesceGen) {
-								await store.patch(q, id, { teardown_state: "none" });
-							}
-						})
+						.fenced(
+							id,
+							epoch,
+							async (q, cur) => {
+								if (cur.teardownState === "quiescing" && cur.workspaceGeneration === quiesceGen) {
+									await store.patch(q, id, { teardown_state: "none" });
+								}
+							},
+							this.holder,
+						)
 						.catch(() => {});
 				}
 				lease.stop();
@@ -740,17 +912,27 @@ export class ForgeWorker {
 				await this.d.prepareWorkspace(fresh, fresh.workspaceRef);
 			} catch (error) {
 				const restoreFailed = error instanceof RestoreError;
-				// Only tear down the sandbox if it holds no unsaved unique user work AND no unbacked sensitive/ignored local files.
-				let safeToDestroy = true;
-				try {
-					const state = await inspectWorkspaceState(this.dep, fresh.workspaceRef, fresh);
-					safeToDestroy =
-						state.kind === "empty" ||
-						(!state.hasDirtyWork && state.retainedLocalPaths.length === 0 && state.baseSha !== null && state.headSha === state.baseSha);
-				} catch {
-					safeToDestroy = false;
+				// Only tear down the sandbox if the provider supports safe quiescence AND the frozen workspace holds no unsaved user work and no unbacked sensitive/ignored local files.
+				let gone = false;
+				if (this.d.compute?.quiesce && this.d.compute?.destroySafe) {
+					let quiesce: QuiesceHandle | null = null;
+					try {
+						quiesce = await this.d.compute.quiesce(fresh.workspaceRef);
+						const state = await inspectWorkspaceState({ ...this.dep, quiesceToken: quiesce.token }, fresh.workspaceRef, fresh);
+						const safeToDestroy =
+							state.kind === "empty" ||
+							(!state.hasDirtyWork && state.retainedLocalPaths.length === 0 && state.baseSha !== null && state.headSha === state.baseSha);
+						if (safeToDestroy) {
+							await this.d.compute.destroySafe(fresh.workspaceRef, quiesce);
+							gone = true;
+							quiesce = null;
+						}
+					} catch {
+						gone = false;
+					} finally {
+						if (quiesce) await this.d.compute.unfreeze?.(fresh.workspaceRef, quiesce).catch(() => {});
+					}
 				}
-				const gone = safeToDestroy ? await this.destroyed(thread.threadId, fresh.workspaceRef) : false;
 				const reason = restoreFailed ? "restore_failed" : "checkout_failed";
 				const detail = redactError(error).slice(0, 500);
 				if (restoreFailed) {

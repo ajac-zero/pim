@@ -37,6 +37,8 @@ export type CheckpointDeps = {
 	compute: ComputeProvider;
 	/** Where the checkout is in the sandbox; `repo` under the workspace's root (`/workspace/repo` unless a provider gives it another root) unless given. */
 	repoDir?: string;
+	/** Authorizes inspection and backup operations on a workspace frozen via `compute.quiesce`. */
+	quiesceToken?: string;
 };
 export type Checkpoint = { seq: number; sha: string; message: string };
 
@@ -92,7 +94,13 @@ const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const parentCwd = (repoDir: string) => (repoDir === "." || !repoDir.includes("/") ? "." : repoDir.slice(0, repoDir.lastIndexOf("/")) || "/");
 
 export const gitIn = async (d: CheckpointDeps, handle: ComputeHandle, args: readonly string[], timeoutMs = 120_000, extra?: { env?: Record<string, string>; stdin?: string }) =>
-	d.compute.exec(handle, ["git", ...IDENTITY, ...args], { cwd: await repoDirOf(d.compute, handle, d.repoDir), timeoutMs, ...(extra?.env ? { env: extra.env } : {}), ...(extra?.stdin !== undefined ? { stdin: extra.stdin } : {}) });
+	d.compute.exec(handle, ["git", ...IDENTITY, ...args], {
+		cwd: await repoDirOf(d.compute, handle, d.repoDir),
+		timeoutMs,
+		...(extra?.env ? { env: extra.env } : {}),
+		...(extra?.stdin !== undefined ? { stdin: extra.stdin } : {}),
+		...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}),
+	});
 
 /** The diff of `from` to `to` (or to the work tree when `to` is null), cut at the limit. */
 export async function makeDiff(d: CheckpointDeps, handle: ComputeHandle, from: string, to: string | null): Promise<{ diff: string; truncated: boolean } | null> {
@@ -323,7 +331,7 @@ process.stdin.on("end", () => {
 async function probeRepoDir(d: CheckpointDeps, handle: ComputeHandle, repoDir: string): Promise<"missing" | "empty" | "non_empty"> {
 	if (d.compute.workspace) {
 		try {
-			const ws = await d.compute.workspace(handle);
+			const ws = await d.compute.workspace(handle, d.quiesceToken ? { quiesceToken: d.quiesceToken } : undefined);
 			if (typeof ws.list === "function") {
 				try {
 					const entries = await ws.list(repoDir);
@@ -341,7 +349,7 @@ async function probeRepoDir(d: CheckpointDeps, handle: ComputeHandle, repoDir: s
 	const r = await d.compute.exec(
 		handle,
 		["sh", "-c", 'if [ ! -e "$1" ]; then printf missing; elif [ -d "$1" ] && [ -z "$(ls -A "$1" 2>/dev/null)" ]; then printf empty; else printf non_empty; fi', "pim-probe", repoDir],
-		{ cwd: parentCwd(repoDir), timeoutMs: 30_000 },
+		{ cwd: parentCwd(repoDir), timeoutMs: 30_000, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) },
 	);
 	if (r.code !== 0) throw new AutosaveError("workspace_unavailable", `Couldn't inspect workspace directory ${repoDir}: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
 	const state = r.stdout.trim();
@@ -384,7 +392,7 @@ async function checkGitSafety(d: CheckpointDeps, handle: ComputeHandle, repoDir:
 			"pim-git-check",
 			gitDir,
 		],
-		{ cwd: repoDir, timeoutMs: 30_000 },
+		{ cwd: repoDir, timeoutMs: 30_000, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) },
 	);
 	if (check.code !== 0) throw new AutosaveError("git_failed", `Couldn't inspect git state: ${(check.stderr || check.stdout).trim().slice(0, 200)}`);
 	const marker = check.stdout.trim();
@@ -396,7 +404,7 @@ async function checkGitSafety(d: CheckpointDeps, handle: ComputeHandle, repoDir:
 	const worktreeCount = wt.stdout.split("\n").filter((l) => l.startsWith("worktree ")).length;
 	if (worktreeCount > 1) throw new AutosaveError("linked_worktrees_present", `Repository has ${worktreeCount} linked git worktrees; retaining workspace rather than discarding secondary worktrees`, false);
 
-	const subCheck = await d.compute.exec(handle, ["test", "-f", ".gitmodules"], { cwd: repoDir, timeoutMs: 15_000 });
+	const subCheck = await d.compute.exec(handle, ["test", "-f", ".gitmodules"], { cwd: repoDir, timeoutMs: 15_000, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) });
 	if (subCheck.code === 0) {
 		const sub = await gitIn(d, handle, ["submodule", "status", "--recursive"], 60_000);
 		if (sub.code !== 0) throw new AutosaveError("dirty_submodules_present", `Couldn't verify git submodules: ${(sub.stderr || sub.stdout).trim().slice(0, 200)}`);
@@ -495,7 +503,7 @@ export async function inspectWorkspaceState(
 			maxTotalBytes: d.maxSnapshotUntrackedBytes ?? MAX_SNAPSHOT_UNTRACKED_BYTES,
 			tokenPattern: PIM_TOKEN_PATTERN.source,
 		});
-		const inspected = await d.compute.exec(handle, ["node", "-e", INSPECT_FILES_NODE], { cwd: repoDir, timeoutMs: 120_000, stdin: payload });
+		const inspected = await d.compute.exec(handle, ["node", "-e", INSPECT_FILES_NODE], { cwd: repoDir, timeoutMs: 120_000, stdin: payload, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) });
 		if (inspected.code !== 0) throw new AutosaveError("git_failed", `Couldn't inspect workspace files: ${(inspected.stderr || inspected.stdout).trim().slice(0, 200)}`);
 		let result: { fingerprint: string; safeUntracked: string[]; tokenSensitive: string[]; trackedTokenSensitive: string[]; totalBytes: number; problem: { kind: string; path: string; detail: string } | null };
 		try {
@@ -523,12 +531,12 @@ export async function inspectWorkspaceState(
 	// Compute a fresh content-hashed working tree via a temp index (immune to `.git/index` stat-cache blindness for same-size/same-mtime edits).
 	const fpStageDir = `${gitDir}/pim-fp-${randomBytes(6).toString("hex")}`;
 	let freshWorktreeTree: string;
-	const mkFp = await d.compute.exec(handle, ["mkdir", "-p", fpStageDir], { cwd: repoDir, timeoutMs: 30_000 });
+	const mkFp = await d.compute.exec(handle, ["mkdir", "-p", fpStageDir], { cwd: repoDir, timeoutMs: 30_000, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) });
 	if (mkFp.code !== 0) throw new AutosaveError("git_failed", `Couldn't create fingerprint staging dir: ${(mkFp.stderr || mkFp.stdout).trim().slice(0, 200)}`);
 	try {
 		freshWorktreeTree = await computeFreshWorktreeTree(d, handle, realIndexTree, safeUntracked, `${fpStageDir}/fp.index`);
 	} finally {
-		await d.compute.exec(handle, ["rm", "-rf", fpStageDir], { cwd: repoDir, timeoutMs: 30_000 }).catch(() => {});
+		await d.compute.exec(handle, ["rm", "-rf", fpStageDir], { cwd: repoDir, timeoutMs: 30_000, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) }).catch(() => {});
 	}
 
 	// If freshWorktreeTree differs from headTree even though `git status` thought the tree was clean (stat-cache hidden same-size/same-mtime edit!), detect those hidden dirty files too.
@@ -542,6 +550,7 @@ export async function inspectWorkspaceState(
 				cwd: repoDir,
 				timeoutMs: 120_000,
 				stdin: JSON.stringify({ tracked: changedTracked, staged: [], untracked: [], maxFileBytes: MAX_SNAPSHOT_FILE_BYTES, maxTotalBytes: MAX_SNAPSHOT_UNTRACKED_BYTES, tokenPattern: PIM_TOKEN_PATTERN.source }),
+				...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}),
 			});
 			if (rescan.code === 0) {
 				const parsedRescan = JSON.parse(rescan.stdout) as { fingerprint: string; trackedTokenSensitive: string[] };
@@ -800,12 +809,14 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 	// Preserve exact staged index tree whenever it differs from HEAD^{tree} — INCLUDING when indexTree === worktreeTree (only-staged changes) or worktreeTree === headTree (staged-then-reverted)!
 	const indexTree = realIndexTree !== headTree ? realIndexTree : null;
 
-	// If an existing bundle-v2 autosave ALREADY covers exact (headSha, worktreeTree, indexTree), verify full read-back SHA-256 + bundle header/pack checksum + remote prerequisite (if incremental) before reusing.
+	// If an existing bundle-v2 autosave ALREADY covers exact (headSha, worktreeTree, indexTree), verify full read-back SHA-256 + bundle header/pack checksum before reusing.
+	// For destructive paths (`forDestroy: true`), NEVER reuse an incremental bundle that depends on external remote history: a self-contained full bundle is required before deletion.
 	const existing = (await d.db.query<Row>("select head_sha, object_key, bytes, sha256, format, manifest from pim_forge.forge_autosaves where thread_id = $1", [t.threadId])).rows[0];
 	if (existing && existing.head_sha === headSha && existing.format === "bundle-v2" && typeof existing.sha256 === "string" && existing.sha256 && existing.manifest) {
 		const prev = existing.manifest as AutosaveManifest;
 		const sameState = prev.headSha === headSha && (prev.worktreeTree ?? null) === worktreeTree && (prev.indexTree ?? null) === indexTree;
-		if (sameState) {
+		const selfContainedOk = !opts.forDestroy || (prev.bundleMode === "full" && (prev.prerequisites?.length ?? 0) === 0);
+		if (sameState && selfContainedOk) {
 			const prereqOk = prev.bundleMode !== "incremental" || (prev.prerequisites.length > 0 && (await Promise.all(prev.prerequisites.map((p) => verifyRemoteHasPrerequisite(d, handle, p)))).every(Boolean));
 			if (prereqOk) {
 				const check = await verifyStoredBundleReadBack(d.objects, existing.object_key as string, Number(existing.bytes), existing.sha256, {
@@ -838,7 +849,7 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 		}
 	}
 
-	const ws = await d.compute.workspace(handle);
+	const ws = await d.compute.workspace(handle, d.quiesceToken ? { quiesceToken: d.quiesceToken } : undefined);
 	const opId = randomBytes(8).toString("hex");
 	const headRef = `refs/pim-autosave/${opId}/head`;
 	const worktreeRef = `refs/pim-autosave/${opId}/worktree`;
@@ -850,10 +861,10 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 			await gitIn(d, handle, ["update-ref", "-d", ref], 15_000).catch(() => {});
 		}
 		if (typeof ws.remove === "function") await ws.remove(stageDir).catch(() => {});
-		else await d.compute.exec(handle, ["rm", "-rf", stageDir], { cwd: inspected.repoDir, timeoutMs: 30_000 }).catch(() => {});
+		else await d.compute.exec(handle, ["rm", "-rf", stageDir], { cwd: inspected.repoDir, timeoutMs: 30_000, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) }).catch(() => {});
 	};
 
-	const mkStage = await d.compute.exec(handle, ["mkdir", "-p", stageDir], { cwd: inspected.repoDir, timeoutMs: 30_000 });
+	const mkStage = await d.compute.exec(handle, ["mkdir", "-p", stageDir], { cwd: inspected.repoDir, timeoutMs: 30_000, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) });
 	if (mkStage.code !== 0) throw new AutosaveError("git_failed", `Couldn't create autosave staging directory: ${(mkStage.stderr || mkStage.stdout).trim().slice(0, 200)}`);
 
 	try {
@@ -887,36 +898,45 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 
 		const statBundle = async (): Promise<number> => {
 			if (typeof ws.stat === "function") return (await ws.stat(bundlePath)).size;
-			const st = await d.compute.exec(handle, ["node", "-e", 'process.stdout.write(String(require("node:fs").statSync(process.argv[1]).size))', bundlePath], { cwd: inspected.repoDir, timeoutMs: 15_000 });
+			const st = await d.compute.exec(handle, ["node", "-e", 'process.stdout.write(String(require("node:fs").statSync(process.argv[1]).size))', bundlePath], { cwd: inspected.repoDir, timeoutMs: 15_000, ...(d.quiesceToken ? { quiesceToken: d.quiesceToken } : {}) });
 			if (st.code !== 0) throw new AutosaveError("transfer_failed", `Couldn't stat staged bundle: ${(st.stderr || st.stdout).trim().slice(0, 200)}`);
 			return Number(st.stdout.trim());
 		};
 
-		// Prefer a self-contained full bundle; fall back to incremental ONLY when full exceeds transfer cap AND baseSha is proven reachable on `origin`.
+		// Prefer a self-contained full bundle. For destructive paths (`forDestroy: true`), a self-contained bundle is REQUIRED — an incremental bundle depending on external remote history (which could be force-pushed or pruned after workspace deletion) is never accepted for destruction.
 		let bundleMode: "full" | "incremental" = "full";
 		let prerequisites: string[] = [];
 		const makeFull = await gitIn(d, handle, ["bundle", "create", bundlePath, "HEAD", headRef, ...bundleRefs], 5 * 60_000);
 		if (makeFull.code !== 0) throw new AutosaveError("git_failed", `git bundle create failed: ${(makeFull.stderr || makeFull.stdout).trim().slice(0, 300)}`);
 		let bundleSize = await statBundle();
 
-		if (bundleSize > maxBundleBytes && baseSha && SHA40.test(baseSha)) {
-			const isAnc = await gitIn(d, handle, ["merge-base", "--is-ancestor", baseSha, headSha], 30_000);
-			if (isAnc.code === 0) {
-				const remoteHasBase = await verifyRemoteHasPrerequisite(d, handle, baseSha);
-				if (!remoteHasBase) {
-					throw new AutosaveError(
-						"incremental_prerequisite_unverified",
-						`Full bundle (${bundleSize} bytes) exceeds ${maxBundleBytes}-byte transfer limit and base prerequisite ${baseSha.slice(0, 12)} cannot be verified on origin; retaining workspace`,
-						false,
-					);
-				}
-				const incTargets = headSha === baseSha ? [...bundleRefs] : ["HEAD", headRef, ...bundleRefs];
-				if (incTargets.length > 0) {
-					const makeInc = await gitIn(d, handle, ["bundle", "create", bundlePath, `^${baseSha}`, ...incTargets], 5 * 60_000);
-					if (makeInc.code === 0) {
-						bundleMode = "incremental";
-						prerequisites = [baseSha];
-						bundleSize = await statBundle();
+		if (bundleSize > maxBundleBytes) {
+			if (opts.forDestroy) {
+				throw new AutosaveError(
+					"incremental_not_self_contained",
+					`Self-contained full bundle (${bundleSize} bytes) exceeds ${maxBundleBytes}-byte binary transfer limit; refusing incremental backup that depends on external remote history and retaining workspace`,
+					false,
+				);
+			}
+			if (baseSha && SHA40.test(baseSha)) {
+				const isAnc = await gitIn(d, handle, ["merge-base", "--is-ancestor", baseSha, headSha], 30_000);
+				if (isAnc.code === 0) {
+					const remoteHasBase = await verifyRemoteHasPrerequisite(d, handle, baseSha);
+					if (!remoteHasBase) {
+						throw new AutosaveError(
+							"incremental_prerequisite_unverified",
+							`Full bundle (${bundleSize} bytes) exceeds ${maxBundleBytes}-byte transfer limit and base prerequisite ${baseSha.slice(0, 12)} cannot be verified on origin; retaining workspace`,
+							false,
+						);
+					}
+					const incTargets = headSha === baseSha ? [...bundleRefs] : ["HEAD", headRef, ...bundleRefs];
+					if (incTargets.length > 0) {
+						const makeInc = await gitIn(d, handle, ["bundle", "create", bundlePath, `^${baseSha}`, ...incTargets], 5 * 60_000);
+						if (makeInc.code === 0) {
+							bundleMode = "incremental";
+							prerequisites = [baseSha];
+							bundleSize = await statBundle();
+						}
 					}
 				}
 			}

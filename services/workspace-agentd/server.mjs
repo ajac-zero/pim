@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { timingSafeEqual, createHash } from 'node:crypto'
+import { timingSafeEqual, createHash, randomUUID } from 'node:crypto'
 import { createReadStream, mkdirSync, promises as fs } from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
@@ -50,13 +50,18 @@ function parseMode(value) {
 export async function createAgentd(config) {
 	if (!config.token) throw new Error('AGENTD_TOKEN is required')
 	let sessionsRoot = null
+	let sessionsMetaRoot = null
 	if (config.sessionsRoot) {
 		await fs.mkdir(config.sessionsRoot, { recursive: true })
 		sessionsRoot = await fs.realpath(config.sessionsRoot)
+		sessionsMetaRoot = path.join(sessionsRoot, '.pim-session-meta')
+		await fs.mkdir(sessionsMetaRoot, { recursive: true })
 	}
 	const resolver = await makeResolver(config.root ?? '/workspace')
-	// The running execs of each session, by session id, so deleting a session ends only its own.
+	// The running execs, in-flight file writes, and active quiesce freezes of each session, by session id.
 	const sessionRuns = new Map()
+	const sessionWrites = new Map()
+	const sessionFrozen = new Map()
 	const deleting = new Set()
 	const maxOutputBytes = config.maxOutputBytes ?? 4 * MiB
 	const maxBodyBytes = config.maxBodyBytes ?? 64 * MiB
@@ -125,11 +130,62 @@ export async function createAgentd(config) {
 		if (!SESSION_ID.test(id)) throw new HttpError(400, 'bad_session_id', 'a session id is 1 to 63 lowercase letters, digits or -, starting and ending with a letter or digit')
 		return path.join(sessionsRoot, id)
 	}
+	const sessionMetaFile = (id) => path.join(sessionsMetaRoot, `${id}.json`)
+	const readSessionInstanceId = async (id) => {
+		try {
+			const meta = JSON.parse(await fs.readFile(sessionMetaFile(id), 'utf8'))
+			return typeof meta?.instanceId === 'string' ? meta.instanceId : null
+		} catch {
+			return null
+		}
+	}
+	const ensureSessionInstanceId = async (id) => {
+		const existing = await readSessionInstanceId(id)
+		if (existing) return existing
+		const instanceId = randomUUID()
+		await fs.mkdir(sessionsMetaRoot, { recursive: true })
+		await fs.writeFile(sessionMetaFile(id), JSON.stringify({ instanceId, createdAt: Date.now() }), { mode: 0o600 })
+		return instanceId
+	}
 	const sessionRecord = async (id) => {
 		const root = sessionDir(id)
 		const st = await fs.lstat(root).catch(() => null)
 		if (!st?.isDirectory()) return null
-		return { sessionId: id, root, createdAt: Math.round(st.birthtimeMs || st.ctimeMs) }
+		const instanceId = await ensureSessionInstanceId(id)
+		return { sessionId: id, root, createdAt: Math.round(st.birthtimeMs || st.ctimeMs), instanceId }
+	}
+	// Scans /proc on Linux for any live OS process (including daemonized background tasks that survived their parent exec) rooted in or holding HOME inside `rootDir`.
+	const findSessionProcesses = async (rootDir) => {
+		if (process.platform !== 'linux') return 0
+		const prefix = `${rootDir}${path.sep}`
+		const homeMarker = `HOME=${rootDir}\0`
+		const tmpMarker = `TMPDIR=${path.join(rootDir, '.tmp')}\0`
+		let entries
+		try {
+			entries = await fs.readdir('/proc')
+		} catch {
+			return 0
+		}
+		let count = 0
+		for (const name of entries) {
+			if (!/^\d+$/.test(name)) continue
+			const pid = Number(name)
+			if (pid === process.pid) continue
+			try {
+				const cwd = await fs.readlink(`/proc/${name}/cwd`)
+				if (cwd === rootDir || cwd.startsWith(prefix)) {
+					count++
+					continue
+				}
+			} catch {}
+			try {
+				const envBuf = await fs.readFile(`/proc/${name}/environ`, 'utf8')
+				if (envBuf.includes(homeMarker) || envBuf.includes(tmpMarker)) {
+					count++
+				}
+			} catch {}
+		}
+		return count
 	}
 
 	// What an exec in a session starts with: its own home and temporary directory, over the container's shared caches.
@@ -143,23 +199,51 @@ export async function createAgentd(config) {
 			for (const entry of await fs.readdir(sessionsRoot, { withFileTypes: true })) {
 				if (!entry.isDirectory() || !SESSION_ID.test(entry.name)) continue
 				const record = await sessionRecord(entry.name)
-				if (record) out.push(record)
+				if (record) out.push({ sessionId: record.sessionId, root: record.root, createdAt: record.createdAt })
 			}
 			return sendJson(res, 200, out.sort((a, b) => a.sessionId.localeCompare(b.sessionId)))
 		}
 		const dir = sessionDir(id)
 		if (action === undefined) {
 			if (method === 'POST') {
+				const existed = await fs.lstat(dir).then((st) => st.isDirectory(), () => false)
 				await fs.mkdir(path.join(dir, '.tmp'), { recursive: true })
+				if (!existed) {
+					// Brand-new session gets a fresh unique instanceId so a stale teardown handle from a prior workspace with the same tag can never delete it.
+					await fs.rm(sessionMetaFile(id), { force: true }).catch(() => {})
+				}
 				return sendJson(res, 200, await sessionRecord(id))
 			}
 			if (method === 'DELETE') {
+				const safe = url.searchParams.get('safe') === '1'
+				const quiesceToken = url.searchParams.get('quiesceToken')
+				const wantedInstance = url.searchParams.get('instanceId')
+				const existing = await sessionRecord(id)
+				if (wantedInstance && existing && existing.instanceId !== wantedInstance) {
+					throw new HttpError(409, 'session_instance_mismatch', `session ${id} belongs to a newer workspace instance`)
+				}
+				if (safe) {
+					if (!existing) return sendJson(res, 200, { ok: true })
+					const frozen = sessionFrozen.get(id)
+					if (!frozen || !quiesceToken || frozen.token !== quiesceToken) {
+						throw new HttpError(409, 'session_not_frozen', `safe deletion of session ${id} requires an active matching quiesce token`)
+					}
+					if ((sessionRuns.get(id)?.size ?? 0) > 0 || (sessionWrites.get(id) ?? 0) > 0) {
+						throw new HttpError(409, 'session_busy', `session ${id} has active commands or file writes; refusing safe delete`)
+					}
+					const bg = await findSessionProcesses(existing.root)
+					if (bg > 0 || (sessionRuns.get(id)?.size ?? 0) > 0 || (sessionWrites.get(id) ?? 0) > 0 || sessionFrozen.get(id)?.token !== quiesceToken) {
+						throw new HttpError(409, 'session_busy', `session ${id} has ${bg} active background process(es) or lost freeze; refusing safe delete`)
+					}
+				}
 				deleting.add(id)
 				try {
 					const runs = [...(sessionRuns.get(id) ?? [])]
 					for (const run of runs) run.killNow()
 					await Promise.race([Promise.all(runs.map((run) => run.exited)), new Promise((resolve) => setTimeout(resolve, 5000))])
 					await fs.rm(dir, { recursive: true, force: true })
+					await fs.rm(sessionMetaFile(id), { force: true }).catch(() => {})
+					sessionFrozen.delete(id)
 				} finally {
 					deleting.delete(id)
 				}
@@ -171,7 +255,50 @@ export async function createAgentd(config) {
 		if (!record) throw new HttpError(404, 'session_not_found', `no such session: ${id}`)
 		const session = await makeResolver(dir, { virtualRoot: VIRTUAL_ROOT })
 		const route = `${method} /${action}`
-		if (route === 'GET /status') return status(res, session.root, url.searchParams.get('quick') === '1', { sessionId: id, root: session.root })
+		if (route === 'GET /status') {
+			return status(res, session.root, url.searchParams.get('quick') === '1', {
+				sessionId: id,
+				root: session.root,
+				instanceId: record.instanceId,
+				frozen: sessionFrozen.has(id),
+				sessionActiveExecs: sessionRuns.get(id)?.size ?? 0,
+				sessionActiveWrites: sessionWrites.get(id) ?? 0,
+			})
+		}
+		if (route === 'POST /quiesce') {
+			// Freeze synchronously FIRST so no new exec/write can race into the session while scanning /proc for background processes.
+			if (sessionFrozen.has(id)) throw new HttpError(409, 'session_frozen', `session ${id} is already frozen`)
+			if ((sessionRuns.get(id)?.size ?? 0) > 0 || (sessionWrites.get(id) ?? 0) > 0) {
+				throw new HttpError(409, 'session_busy', `session ${id} has active commands or file writes`)
+			}
+			const token = randomUUID()
+			sessionFrozen.set(id, { token, frozenAt: Date.now() })
+			try {
+				const bg = await findSessionProcesses(session.root)
+				if (bg > 0 || (sessionRuns.get(id)?.size ?? 0) > 0 || (sessionWrites.get(id) ?? 0) > 0) {
+					sessionFrozen.delete(id)
+					throw new HttpError(409, 'session_busy', `session ${id} has ${bg} active background OS process(es)`)
+				}
+			} catch (err) {
+				if (sessionFrozen.get(id)?.token === token) sessionFrozen.delete(id)
+				throw err
+			}
+			return sendJson(res, 200, { ok: true, token, instanceId: record.instanceId })
+		}
+		if (route === 'POST /unfreeze') {
+			const token = url.searchParams.get('token') ?? req.headers['x-pim-quiesce-token'] ?? null
+			const frozen = sessionFrozen.get(id)
+			if (frozen && (!token || frozen.token === token)) sessionFrozen.delete(id)
+			return sendJson(res, 200, { ok: true })
+		}
+		const quiesceHeader = typeof req.headers['x-pim-quiesce-token'] === 'string' ? req.headers['x-pim-quiesce-token'] : null
+		const isMutatingRoute = route === 'POST /exec' || route === 'PUT /file' || route === 'DELETE /file'
+		if (isMutatingRoute) {
+			const frozen = sessionFrozen.get(id)
+			if (frozen && quiesceHeader !== frozen.token) {
+				throw new HttpError(409, 'session_frozen', `session ${id} is frozen for teardown`)
+			}
+		}
 		if (route === 'POST /exec') {
 			const spec = parseExec(await readJson(req, maxBodyBytes))
 			const cwd = await files.guard(spec.cwd ?? '.', async () => {
@@ -179,6 +306,11 @@ export async function createAgentd(config) {
 				if (!(await fs.stat(real)).isDirectory()) throw new HttpError(400, 'not_a_directory', 'cwd is not a directory')
 				return real
 			})
+			// Re-check freeze after async body/path resolution so a freeze acquired mid-request still blocks non-token execs.
+			const frozenNow = sessionFrozen.get(id)
+			if (frozenNow && quiesceHeader !== frozenNow.token) {
+				throw new HttpError(409, 'session_frozen', `session ${id} is frozen for teardown`)
+			}
 			const runs = sessionRuns.get(id) ?? sessionRuns.set(id, new Set()).get(id)
 			return runExec(spec, cwd, res, {
 				baseEnv: { ...baseEnv, ...sessionEnv(session.root) },
@@ -196,7 +328,17 @@ export async function createAgentd(config) {
 				detachMs,
 			})
 		}
-		if (await fileRoute(route, session, req, res, url)) return
+		const isWriteFile = route === 'PUT /file' || route === 'DELETE /file'
+		if (isWriteFile) sessionWrites.set(id, (sessionWrites.get(id) ?? 0) + 1)
+		try {
+			if (await fileRoute(route, session, req, res, url)) return
+		} finally {
+			if (isWriteFile) {
+				const next = (sessionWrites.get(id) ?? 1) - 1
+				if (next <= 0) sessionWrites.delete(id)
+				else sessionWrites.set(id, next)
+			}
+		}
 		throw new HttpError(404, 'not_found', `no route ${route}`)
 	}
 
@@ -219,7 +361,7 @@ export async function createAgentd(config) {
 			throw new HttpError(405, 'method_not_allowed', `no route ${route}`)
 		}
 
-		const sm = sessionsRoot && /^\/sessions(?:\/([^/]+)(?:\/(status|exec|file|list|stat))?)?$/.exec(url.pathname)
+		const sm = sessionsRoot && /^\/sessions(?:\/([^/]+)(?:\/(status|exec|file|list|stat|quiesce|unfreeze))?)?$/.exec(url.pathname)
 		if (sm) return handleSessions(req, res, url, sm[1], sm[2])
 
 		switch (route) {

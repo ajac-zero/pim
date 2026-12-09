@@ -45,6 +45,31 @@ export function agentCalled<A extends Pick<RosterAgent, "id" | "name" | "role">>
 	return agents.find((a) => a.id === wanted.trim()) ?? agents.find((a) => a.role.toLowerCase() === key) ?? (named.length === 1 ? named[0] : undefined);
 }
 
+/** A connector a temporary agent is given: its id alone, or with `tools`, the only ones of that connector it may use. */
+type ConnectorGrant = string | { id: string; tools?: string[] };
+
+/**
+ * The connectors a temporary agent works with, as `TemporaryAgent` keeps them: `apps` are the connectors' ids and `appTools` the allowlist of each one given with `tools` (a connector without
+ * one gets every tool its maker may use). A connector listed twice is one, unless one of its entries narrows it: which entry wins is then not clear, so it is refused.
+ */
+export function connectorGrants(grants: readonly ConnectorGrant[]): { apps: string[]; appTools: Record<string, string[]> } | { error: string } {
+	const apps: string[] = [];
+	const appTools: Record<string, string[]> = {};
+	const counts = new Map<string, number>();
+	for (const grant of grants) {
+		const id = (typeof grant === "string" ? grant : grant?.id)?.trim();
+		if (!id) return { error: "Each connector needs an id." };
+		counts.set(id, (counts.get(id) ?? 0) + 1);
+		if (!apps.includes(id)) apps.push(id);
+		if (typeof grant === "string" || grant.tools === undefined) continue;
+		const tools = grant.tools.map((t) => (typeof t === "string" ? t.trim() : ""));
+		if (tools.some((t) => !t)) return { error: `The tools of the connector ${id} are names of its tools, none of them empty.` };
+		appTools[id] = [...new Set(tools)];
+	}
+	const twice = [...counts].find(([id, n]) => n > 1 && id in appTools);
+	return twice ? { error: `The connector ${twice[0]} is listed more than once: list it once, with the tools it may use.` } : { apps, appTools };
+}
+
 /** What a `delegate` call that waited returns for one of its tasks, once it is done. */
 function waitedAnswer(t: { id: string; status: string; result: string | null; by: string }): string {
 	if (t.status === "completed") return `Task ${t.id}: ${t.by} answered:\n${t.result}`;
@@ -74,7 +99,7 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 					instructions: O(S({ maxLength: 20_000, description: "temporary only: how the temporary agent should work, written as the person would write an agent's instructions." })),
 					model: O(Type.Object({ provider: S(), id: S() }, { description: "temporary only: the model it runs on; the person's default otherwise." })),
 					thinkingLevel: O(Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)), { description: "The reasoning effort its chat thinks at, for any agent: a new chat thinks at low, and more effort costs more time and tokens, so raise it only for work that needs it. It applies to this task's chat alone, from its first step, and with continues it changes that chat for the follow-up and later. A level its model does not take is not used: low is. Left out, the chat keeps the effort it has." })),
-					connectors: O(Type.Array(S({ description: "A connector's id." }), { maxItems: 10, description: "temporary only: the connectors it works with, as ids; yours, when left out." })),
+					connectors: O(Type.Array(Type.Union([S({ description: "A connector's id." }), Type.Object({ id: S({ minLength: 1, description: "A connector's id." }), tools: O(Type.Array(S({ minLength: 1 }), { maxItems: 200, description: "The only tools of this connector it may use, by name (see connector_tools). Never more than you may use yourself: a tool that is off for you stays off, and one that asks first still asks. Empty, none; left out, every tool you may use." })) })]), { maxItems: 10, description: "temporary only: the connectors it works with, each as an id or as { id, tools } to narrow it to some of that connector's tools; yours, all with every tool, when left out." })),
 				}),
 				{ minItems: 1, maxItems: MAX_TASKS },
 			),
@@ -87,8 +112,8 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 			const problems: string[] = [];
 			type Given = { name: string; agentId?: string; temporary?: TemporaryAgent; task: string; continues: string | undefined; thinkingLevel?: string };
 			const given: Given[] = [];
-			const mine = a.tasks.some((t: { temporary?: boolean; connectors?: string[] }) => t.temporary === true && t.connectors === undefined) ? (await app.agents.get(call.p, roster.self!).catch(() => undefined))?.apps ?? [] : [];
-			for (const { to, task, continues, temporary, instructions, model, connectors, thinkingLevel } of a.tasks as { to: string; task: string; continues?: string; temporary?: boolean; instructions?: string; model?: { provider: string; id: string }; connectors?: string[]; thinkingLevel?: string }[]) {
+			const mine = a.tasks.some((t: { temporary?: boolean; connectors?: ConnectorGrant[] }) => t.temporary === true && t.connectors === undefined) ? (await app.agents.get(call.p, roster.self!).catch(() => undefined))?.apps ?? [] : [];
+			for (const { to, task, continues, temporary, instructions, model, connectors, thinkingLevel } of a.tasks as { to: string; task: string; continues?: string; temporary?: boolean; instructions?: string; model?: { provider: string; id: string }; connectors?: ConnectorGrant[]; thinkingLevel?: string }[]) {
 				const earlier = continues?.trim();
 				if (temporary) {
 					const name = to.trim();
@@ -109,7 +134,12 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 						given.push({ name: found.name, task, continues: earlier, ...(thinkingLevel ? { thinkingLevel } : {}) });
 						continue;
 					}
-					given.push({ name, task, continues: undefined, ...(thinkingLevel ? { thinkingLevel } : {}), temporary: { name, instructions: instructions ?? "", ...(model ? { model } : {}), apps: connectors ?? mine, ...(roster.self ? { parent: roster.self } : {}) } });
+					const granted = connectors === undefined ? { apps: mine, appTools: {} } : connectorGrants(connectors);
+					if ("error" in granted) {
+						problems.push(`${name}: ${granted.error}`);
+						continue;
+					}
+					given.push({ name, task, continues: undefined, ...(thinkingLevel ? { thinkingLevel } : {}), temporary: { name, instructions: instructions ?? "", ...(model ? { model } : {}), apps: granted.apps, ...(Object.keys(granted.appTools).length > 0 ? { appTools: granted.appTools } : {}), ...(roster.self ? { parent: roster.self } : {}) } });
 					continue;
 				}
 				if (instructions !== undefined || model !== undefined || connectors !== undefined) {

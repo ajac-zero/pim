@@ -454,7 +454,7 @@ async function resume(tx: Tx, chatId: string): Promise<void> {
 }
 
 /** What a temporary agent is: made by a permanent agent for one task and kept on the task's chat (`conversations.ephemeral_agent`), not among the person's agents; it has no memory. */
-export type TemporaryAgent = { name: string; instructions: string; model?: { provider: string; id: string }; apps?: string[]; /** The agent that started it, whose tool permissions it works under. */ parent?: string };
+export type TemporaryAgent = { name: string; instructions: string; model?: { provider: string; id: string }; apps?: string[]; /** For a connector in `apps`, the only tools of it the temporary agent may use, by name; a connector with none here has every tool its parent may use. Never more than the parent's permissions. */ appTools?: Record<string, string[]>; /** The agent that started it, whose tool permissions it works under. */ parent?: string };
 
 /** The most tasks one `delegate` call hands out, and how deep a chain of tasks goes (v1's limits). */
 export const MAX_TASKS = 8;

@@ -816,7 +816,7 @@ real("the default agent host", () => {
 			if (lastText.includes("[Task update]")) return fauxAssistantMessage("Relayed");
 			if (lastText.includes("follow up")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "scout", temporary: true, task: "Scout job 2", continues: first }] }));
 			if (lastText.includes("clean up")) return toolUse(fauxToolCall("mark_task_chats_done", {}));
-			return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Scout", temporary: true, task: "Scout job 1", instructions: "Be quick.", connectors: [] }] }));
+			return toolUse(fauxToolCall("delegate", { tasks: [{ to: "Scout", temporary: true, task: "Scout job 1", instructions: "Be quick.", connectors: ["calendar", { id: "tickets", tools: ["search", "search"] }, { id: "wiki" }] }] }));
 		};
 		faux.setResponses(Array(40).fill(script) as never);
 		const chat = (await web.call("POST", "/api/sessions", { title: "Spawner" })).json.id as string;
@@ -826,7 +826,7 @@ real("the default agent host", () => {
 		const [task] = await row();
 		first = task.task_id as string;
 		// The temporary agent is the task chat's own: no agent row, no agent id, and not among the person's agents.
-		expect(task).toMatchObject({ status: "completed", agent_id: null, chat_agent: null, deleted_at: null, ephemeral_agent: { name: "Scout", instructions: "Be quick.", apps: [] } });
+		expect(task).toMatchObject({ status: "completed", agent_id: null, chat_agent: null, deleted_at: null, ephemeral_agent: { name: "Scout", instructions: "Be quick.", apps: ["calendar", "tickets", "wiki"], appTools: { tickets: ["search"] } } });
 		expect((await web.call("GET", "/api/agents")).json.agents.map((a: { name: string }) => a.name)).not.toContain("Scout");
 		// Its prompt says who it is and holds no memory, other agents or delegation; its tools are for doing work.
 		const prompt = await transcriptOf(task.task_chat as string);

@@ -83,6 +83,11 @@ describe("what a change reaches", () => {
 		expect(scope("services/web-host/src/assets.js").daemons).toEqual(["web-host"]);
 		expect(scope("services/web-host/src/assets.js").images).toEqual({ backend: false, web: true, computer: false });
 		expect(scope("services/displayd/src/main.js").packages.server).toBe(true);
+		// Native macOS Outpost sources trigger the macOS CI job; unrelated changes do not.
+		expect(scope("services/computer/macos/Package.swift").jobs.macos).toBe(true);
+		expect(scope("services/computer/pim-computer.ts").jobs.macos).toBe(true);
+		expect(scope("web/src/components/chat/thread.tsx").jobs.macos).toBe(false);
+		expect(scope("packages/app/src/apps.ts").jobs.macos).toBe(false);
 	});
 
 	it("reads data files by the path, not the directory: a document reaches what reads it, and no other", () => {

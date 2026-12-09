@@ -276,11 +276,26 @@ jobs:
           cache-from: type=gha,scope=pim-computer
           cache-to: type=gha,mode=max,scope=pim-computer
 
+  # Native macOS Outpost Swift package (Apple Silicon) and platform-specific tests.
+  macos:
+    needs: changes
+    if: fromJSON(needs.changes.outputs.scope).jobs.macos
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test Swift package
+        working-directory: services/computer/macos
+        run: |
+          swift --version
+          swift build
+          swift test
+
   # The one required check. It always runs, and fails if `changes` failed or if any job fails, is cancelled, or was selected and did not succeed.
   ci:
     name: CI result
     if: always()
-    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, image-backend, image-web, registry, langfuse, image-computer]
+    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, image-backend, image-web, registry, langfuse, image-computer, macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

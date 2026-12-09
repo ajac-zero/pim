@@ -185,7 +185,10 @@ it("pins every asset revision in the content identity for validation after a rac
 	expect(before.files["index.html"]).not.toBe(raced.revision);
 });
 
-it.each(["static_read", "static_write", "static_list", "static_identity", "static_mkdir"])("pins ancestors when an attacker substitutes a symlink during %s", async (op) => {
+const isLinux = process.platform === "linux";
+const isMacOS = process.platform === "darwin";
+
+it.runIf(isLinux).each(["static_read", "static_write", "static_list", "static_identity", "static_mkdir"])("pins ancestors when an attacker substitutes a symlink during %s", async (op) => {
 	const outside = await fs.mkdtemp(path.join(os.tmpdir(), "pim-outside-"));
 	await fs.mkdir(path.join(root, "docs"));
 	await fs.writeFile(path.join(root, "docs", "file"), "inside");
@@ -235,7 +238,7 @@ it("shares conditional write locks between scoped apps and the shared-file primi
 	expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "conflict" } });
 });
 
-it("fails closed when descriptor-relative procfs access is unavailable", async () => {
+it.runIf(isLinux)("fails closed when descriptor-relative procfs access is unavailable", async () => {
 	const original = fs.stat;
 	const spy = vi.spyOn(fs, "stat").mockImplementation((...args: Parameters<typeof fs.stat>) => {
 		if (String(args[0]).startsWith("/proc/self/fd/")) return Promise.reject(Object.assign(new Error("unavailable"), { code: "ENOENT" }));
@@ -246,7 +249,18 @@ it("fails closed when descriptor-relative procfs access is unavailable", async (
 	} finally { spy.mockRestore(); }
 });
 
-it("keeps temporary-file metadata operations on the open file after a malicious leaf replacement", async () => {
+it.runIf(isMacOS)("fails closed on macOS when the native descriptor-relative helper is unavailable", async () => {
+	const previous = process.env.PIM_MACOS_HELPER_BIN;
+	process.env.PIM_MACOS_HELPER_BIN = "";
+	try {
+		await expect(handle(machine, "static_list", { root: "/workspace", path: "" })).rejects.toMatchObject({ code: "ENOTSUP" });
+	} finally {
+		if (previous === undefined) delete process.env.PIM_MACOS_HELPER_BIN;
+		else process.env.PIM_MACOS_HELPER_BIN = previous;
+	}
+});
+
+it.runIf(isLinux)("keeps temporary-file metadata operations on the open file after a malicious leaf replacement", async () => {
 	await fs.mkdir(path.join(root, "docs"));
 	await fs.writeFile(path.join(root, "docs", "file"), "original");
 	await fs.chmod(path.join(root, "docs", "file"), 0o640);

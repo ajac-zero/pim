@@ -13,7 +13,13 @@ let package = Package(
 	],
 	targets: [
 		.target(
+			name: "CPosixAt",
+			path: "Sources/CPosixAt",
+			publicHeadersPath: "include"
+		),
+		.target(
 			name: "PimOutpostCore",
+			dependencies: ["CPosixAt"],
 			path: "Sources/PimOutpostCore"
 		),
 		.executableTarget(
@@ -28,7 +34,7 @@ let package = Package(
 		),
 		.testTarget(
 			name: "PimOutpostCoreTests",
-			dependencies: ["PimOutpostCore"],
+			dependencies: ["PimOutpostCore", "CPosixAt"],
 			path: "Tests/PimOutpostCoreTests"
 		),
 	]

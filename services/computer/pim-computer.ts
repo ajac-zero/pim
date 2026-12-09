@@ -904,6 +904,53 @@ async function grepFile(file: string, matcher: RegExp, context: number): Promise
 
 /** Keep no-follow directory descriptors alive through the operation. Procfs paths must never be realpathed. */
 const scopedHandles = new AsyncLocalStorage<fs.FileHandle[]>();
+async function handleMacOSStaticOp(machine: Machine, op: "static_read" | "static_list" | "static_identity" | "static_mkdir" | "static_write", args: Args): Promise<unknown> {
+	let macos: typeof import("./macos-outpost.ts");
+	try {
+		macos = await import("./macos-outpost.ts");
+	} catch {
+		throw new CallError("Scoped app files on macOS require the native pim-outpost-helper descriptor-relative adapter", "ENOTSUP");
+	}
+	const scope = args.root;
+	const rootRelative = relative(scope);
+	const child = typeof args.path === "string" ? args.path : "";
+	if (op === "static_write") {
+		const expected = args.expectedRevision ?? args.expectedHash;
+		if (typeof expected !== "string" || !/^(absent|[a-f0-9]{64})$/.test(expected)) throw new CallError("A conditional revision is required for app writes", "EINVAL");
+		if (typeof args.text !== "string" && typeof args.data !== "string") throw new CallError("App write requires text or base64 data", "EINVAL");
+		const data = typeof args.text === "string" ? Buffer.from(args.text) : Buffer.from(String(args.data), "base64");
+		if (data.length > 524_288) throw new CallError("App file exceeds the 512 KiB transport limit", "EFBIG");
+		const runWrite = async () => {
+			const reply = await macos.runMacOSFileOp<WriteResult & { revision?: string | null }>({
+				op: "static_write",
+				baseRoot: machine.root,
+				root: String(scope),
+				path: child,
+				data: data.toString("base64"),
+				expectedRevision: expected,
+			});
+			if (!reply.ok) throw new CallError(reply.error.message, reply.error.code, reply.error.conflict);
+			return reply.result!;
+		};
+		const parts = [...rootRelative.split("/"), ...child.split("/")].filter(Boolean);
+		const safeForLock = !child.includes("\0") && !child.includes("\\") && !child.startsWith("/") && !child.split("/").some((part) => part === ".." || part === ".") && parts.length > 0;
+		if (safeForLock) {
+			const candidate = path.join(machine.root, ...parts);
+			const parentStat = await fs.lstat(path.dirname(candidate)).catch(() => null);
+			if (parentStat?.isDirectory()) return withWriteLock(candidate, runWrite);
+		}
+		return runWrite();
+	}
+	const reply = await macos.runMacOSFileOp({
+		op,
+		baseRoot: machine.root,
+		root: String(scope),
+		path: child,
+	});
+	if (!reply.ok) throw new CallError(reply.error.message, reply.error.code, reply.error.conflict);
+	return reply.result ?? null;
+}
+
 async function scopedLocal(machine: Machine, scope: unknown, child: unknown, directories = false, create = false): Promise<{ file: string; virtual: string }> {
 	if (process.platform !== "linux") throw new CallError("Scoped app files require Linux descriptor-relative procfs access", "ENOTSUP");
 	const rootRelative = relative(scope);
@@ -1276,6 +1323,9 @@ export async function handle(machine: Machine, op: string, args: Args): Promise<
 async function handleCall(machine: Machine, op: string, args: Args): Promise<unknown> {
 	const at = String(args.path ?? WORKSPACE);
 	try {
+		if (process.platform === "darwin" && (op === "static_read" || op === "static_list" || op === "static_identity" || op === "static_mkdir" || op === "static_write")) {
+			return await handleMacOSStaticOp(machine, op, args);
+		}
 		switch (op) {
 			case "static_read": return await staticRead(machine, args.root, args.path);
 			case "static_list": {

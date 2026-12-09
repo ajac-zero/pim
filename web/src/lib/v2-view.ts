@@ -37,8 +37,9 @@ function piMessage(m: V2Message): Message | null {
       toolName: result.name,
       content: result.content as never,
       isError: result.error,
+      ...(result.details === undefined ? {} : { details: result.details }),
       timestamp: m.timestamp,
-    };
+    } as Message;
   }
   return null;
 }

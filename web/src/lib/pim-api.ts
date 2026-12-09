@@ -2025,6 +2025,38 @@ export const pim = {
       method: "DELETE",
     }),
   computer: () => call<ComputerStatus>("/computer"),
+  /** Lists all paired Outposts for this space with live online state. */
+  outposts: () =>
+    call<{
+      outposts: {
+        id: string;
+        name: string;
+        protocol: number;
+        machine: string | null;
+        lastSeenAt: number | null;
+        createdAt: number | null;
+        online: boolean;
+        incarnation: string | null;
+        info: ComputerStatus["computer"] | null;
+      }[];
+    }>("/outposts"),
+  /** Pairs a new Outpost without replacing existing Outposts; its token is returned only now. */
+  pairOutpost: (name: string) =>
+    call<{ id: string; name: string; token: string }>("/outposts", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  /** Renames a paired Outpost without changing its stable ID. */
+  renameOutpost: (id: string, name: string) =>
+    call<{ id: string; name: string }>(`/outposts/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
+  /** Revokes one paired Outpost while leaving others connected. */
+  unpairOutpost: (id: string) =>
+    call<{ ok: boolean }>(`/outposts/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
   /** Pairs a computer in place of any other; its token is shown only now. */
   pairComputer: () =>
     call<ComputerStatus & { token: string }>("/computer", { method: "POST" }),

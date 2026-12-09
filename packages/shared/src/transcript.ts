@@ -173,6 +173,8 @@ export type MessagePart =
 			readonly name: string;
 			readonly content: readonly (TextContent | ImageContent)[];
 			readonly error: boolean;
+			/** Structured tool details (for example codemode's nested calls and Outpost labels). */
+			readonly details?: JsonValue;
 	  };
 
 /**
@@ -383,7 +385,8 @@ function projectMessage(message: Message, id: string): TranscriptMessage | undef
 				...(notices.length === 0 ? {} : { notices }),
 				...((message as unknown as Record<string, unknown>)[DIRECT_REPLY] === true ? { directReply: true as const } : {}),
 			};
-		case "toolResult":
+		case "toolResult": {
+			const details = (message as unknown as { details?: unknown }).details;
 			return {
 				id,
 				role: "tool",
@@ -394,10 +397,12 @@ function projectMessage(message: Message, id: string): TranscriptMessage | undef
 						name: message.toolName,
 						content: message.content,
 						error: message.isError,
+						...(details === undefined ? {} : { details: details as JsonValue }),
 					},
 				],
 				timestamp: message.timestamp,
 			};
+		}
 		default:
 			// System prompt changes are bookkeeping, not conversation.
 			return undefined;

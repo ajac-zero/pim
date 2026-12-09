@@ -578,7 +578,14 @@ export function projectMessage(message: Message, key: string): ThreadEntry[] {
       });
       return [...told, ...blocks];
     }
-    case "toolResult":
+    case "toolResult": {
+      const rawDetails = (message as unknown as { details?: unknown }).details;
+      const details =
+        typeof rawDetails === "object" &&
+        rawDetails !== null &&
+        !Array.isArray(rawDetails)
+          ? (rawDetails as Record<string, unknown>)
+          : undefined;
       return [
         {
           key,
@@ -590,10 +597,12 @@ export function projectMessage(message: Message, key: string): ThreadEntry[] {
             call_id: message.toolCallId,
             output: textOf(message.content),
             status: message.isError ? "incomplete" : "completed",
+            ...(details ? { details } : {}),
           } satisfies FunctionCallOutputItem,
           at: message.timestamp,
         },
       ];
+    }
     default:
       // System prompt changes are bookkeeping.
       return [];
@@ -994,6 +1003,16 @@ export function emailOf(
  * the utility model's line for the call as `text` when there is one; the
  * app names the others. A gated tool also has its approval's `status`.
  */
+/** One nested capability call made inside a `codemode` script, with its Outpost label when device-bound. */
+export type NestedWorkStep = {
+  tool: string;
+  args?: string;
+  status: "running" | "ok" | "error" | "cancelled";
+  ms?: number;
+  error?: string;
+  outpost?: string;
+};
+
 export type WorkStep = {
   tool: string | null;
   text: string | null;
@@ -1006,6 +1025,10 @@ export type WorkStep = {
   ms?: number | null;
   /** How long of that it waited for its approval to be decided. */
   waitedMs?: number;
+  /** Nested tool calls recorded by a `codemode` execution, preserving inspectable actions and Outpost labels. */
+  nested?: NestedWorkStep[];
+  /** Human-readable Outpost label when this step (or its nested calls) targeted a single Outpost. */
+  outpost?: string;
 };
 
 /** An approval as the work reads it: how it stands, and when it was asked and decided. */
@@ -1070,6 +1093,59 @@ export function thinkingSince(entries: readonly ThreadEntry[]): number | null {
  * The steps an assistant block shows: its reasoning's headings, or a tool it
  * called other than to send, as the utility model's line for it if there is one.
  */
+/** Finds the approval(s) matching a call ID directly or via a nested codemode call ID (`<callId>/...`). */
+function approvalsForCall(
+  callId: string,
+  approvals: Readonly<Record<string, WorkApproval>>,
+): WorkApproval[] {
+  const direct = approvals[callId];
+  const nested = Object.entries(approvals)
+    .filter(([key]) => key.startsWith(`${callId}/`))
+    .map(([, value]) => value);
+  return direct ? [direct, ...nested] : nested;
+}
+
+/** Extracts inspectable nested calls from a `codemode` tool result's `details.calls`. */
+function nestedStepsOf(
+  details: Record<string, unknown> | undefined,
+): NestedWorkStep[] {
+  const raw = details?.calls;
+  if (!Array.isArray(raw)) return [];
+  const out: NestedWorkStep[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item))
+      continue;
+    const r = item as Record<string, unknown>;
+    if (typeof r.name !== "string" || !r.name) continue;
+    const status =
+      r.status === "ok" ||
+      r.status === "error" ||
+      r.status === "cancelled" ||
+      r.status === "running"
+        ? r.status
+        : "ok";
+    const outpostObj =
+      typeof r.outpost === "object" &&
+      r.outpost !== null &&
+      !Array.isArray(r.outpost)
+        ? (r.outpost as Record<string, unknown>)
+        : undefined;
+    const outpost =
+      typeof outpostObj?.label === "string" && outpostObj.label
+        ? outpostObj.label
+        : undefined;
+    out.push({
+      tool: r.name,
+      ...(typeof r.args === "string" && r.args ? { args: r.args } : {}),
+      status,
+      ...(typeof r.durationMs === "number" ? { ms: r.durationMs } : {}),
+      ...(typeof r.error === "string" && r.error ? { error: r.error } : {}),
+      ...(outpost ? { outpost } : {}),
+    });
+  }
+  return out;
+}
+
 function stepsOf(
   item: ORItem,
   lines: Readonly<Record<string, string>>,
@@ -1085,12 +1161,19 @@ function stepsOf(
   if (item.type === "function_call") {
     const call = item as FunctionCallItem;
     if (call.name === SEND_TO_USER) return [];
-    const approval = approvals[call.call_id];
+    const matched = approvalsForCall(call.call_id, approvals);
+    const status = matched.some((a) => a.status === "pending")
+      ? ("pending" as const)
+      : matched.some((a) => a.status === "denied")
+        ? ("denied" as const)
+        : matched.length > 0
+          ? ("approved" as const)
+          : undefined;
     return [
       {
         tool: call.name,
         text: lines[call.call_id] ?? null,
-        ...(approval && { approval: approval.status }),
+        ...(status && { approval: status }),
       },
     ];
   }
@@ -1319,18 +1402,32 @@ export function layoutThread(
         // Shown with its call; the step it ends lasted until it came.
         const output = item as FunctionCallOutputItem;
         const step = calls.get(output.call_id);
+        if (step) {
+          const nested = nestedStepsOf(output.details);
+          if (nested.length > 0) {
+            step.nested = nested;
+            const outposts = [
+              ...new Set(nested.map((n) => n.outpost).filter(Boolean)),
+            ] as string[];
+            if (outposts.length === 1) step.outpost = outposts[0];
+          }
+        }
         if (step?.at !== undefined) {
           step.ms = Math.max(0, entry.at - step.at);
           rounds.set(
             step.at,
             Math.max(rounds.get(step.at) ?? step.at, entry.at),
           );
-          const approval = approvals[output.call_id];
-          if (approval?.decidedAt != null) {
-            step.waitedMs = Math.max(
-              0,
-              approval.decidedAt - approval.createdAt,
-            );
+          const matched = approvalsForCall(output.call_id, approvals);
+          const totalWaited = matched.reduce(
+            (sum, approval) =>
+              approval.decidedAt != null
+                ? sum + Math.max(0, approval.decidedAt - approval.createdAt)
+                : sum,
+            0,
+          );
+          if (totalWaited > 0) {
+            step.waitedMs = totalWaited;
             waited += step.waitedMs;
           }
         }

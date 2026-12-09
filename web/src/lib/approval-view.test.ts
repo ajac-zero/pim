@@ -145,4 +145,40 @@ describe("approvalView", () => {
       },
     ]);
   });
+
+  it("hides internal Outpost routing IDs while keeping human-readable Outpost labels and arguments", () => {
+    const view = approvalView({
+      id: "ap_1",
+      action: "computer:shell",
+      args: {
+        taskId: "t_1",
+        callId: "c1/c0",
+        outpost: "MacBook",
+        outpostId: "pc_abc123",
+        outpostIncarnation: "inc_xyz789",
+        command: "ls -la",
+      },
+      summary: "Run a command on MacBook",
+    });
+    expect(view.title).toBe("Run a command on MacBook");
+    expect(view.fields).toEqual([
+      { name: "command", kind: "text", text: "ls -la" },
+    ]);
+    // When summary does not mention the Outpost name, the human label stays visible while internal IDs stay hidden.
+    const viewWithOutpostField = approvalView({
+      id: "ap_2",
+      action: "computer:shell",
+      args: {
+        outpost: "GPU-Box",
+        outpostId: "pc_gpu",
+        outpostIncarnation: "inc_9",
+        command: "nvidia-smi",
+      },
+      summary: "Run a command",
+    });
+    expect(viewWithOutpostField.fields).toEqual([
+      { name: "outpost", kind: "text", text: "GPU-Box" },
+      { name: "command", kind: "text", text: "nvidia-smi" },
+    ]);
+  });
 });

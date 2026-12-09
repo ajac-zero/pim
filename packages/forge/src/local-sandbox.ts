@@ -1,5 +1,5 @@
 // A ComputeProvider that runs each sandbox as a directory and child processes on this machine: for tests and local development, not a security boundary.
-// What it does enforce is what Forge promises of every provider: one checkout per thread, a cleared environment (no PostgreSQL or runtime credentials), and paths kept inside the sandbox.
+// Enforces the same durability invariants as `agentd`: per-tag lifecycle serialization, exclusive `instanceId` creation, kernel `tini -s` subreaper containment (catching even `env -i` / `cd /` detached daemons), and fail-closed `/proc` verification.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, promises as fsp, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -7,16 +7,103 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
 import { type ComputeHandle, type ComputeProvider, type ExecOptions, type ExecResult, type QuiesceHandle } from "./compute";
 
+const LOCAL_REAPER_SCRIPT = `
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const raw = fs.readFileSync(3, "utf8");
+try { fs.closeSync(3); } catch {}
+const spec = JSON.parse(raw);
+const ctrlOut = fs.createWriteStream(null, { fd: 4, autoClose: false });
+const send = (o) => { if (!ctrlOut.writableEnded && !ctrlOut.destroyed) ctrlOut.write(JSON.stringify(o) + "\\n"); };
+const procRoot = spec.procRoot || "/proc";
+const tiniPid = process.ppid;
+const myPid = process.pid;
+const hasSiblings = () => {
+  if (tiniPid <= 1) return false;
+  let entries;
+  try { entries = fs.readdirSync(procRoot); } catch { return false; }
+  for (const name of entries) {
+    if (!/^\\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid === myPid || pid === tiniPid) continue;
+    try {
+      const stat = fs.readFileSync(procRoot + "/" + name + "/stat", "utf8");
+      const rp = stat.lastIndexOf(")");
+      if (rp < 0) continue;
+      const fields = stat.slice(rp + 2).split(" ");
+      if (Number(fields[1]) === tiniPid && fields[0] !== "Z") return true;
+    } catch {}
+  }
+  return false;
+};
+const child = spawn(spec.cmd[0], spec.cmd.slice(1), { cwd: spec.cwd, env: spec.env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+child.once("error", (e) => { send({ type: "error", message: String(e) }); ctrlOut.end(() => process.exit(1)); });
+child.once("spawn", () => {
+  send({ type: "spawned", pid: child.pid });
+  child.stdin.on("error", () => {});
+  child.stdin.end(spec.stdin || "");
+});
+child.stdout.on("data", (d) => send({ type: "stdout", data: d.toString("utf8") }));
+child.stderr.on("data", (d) => send({ type: "stderr", data: d.toString("utf8") }));
+child.once("close", (code) => {
+  const hasBackground = hasSiblings();
+  send({ type: "close", code: code ?? null, hasBackground });
+  ctrlOut.end(() => {
+    try { fs.closeSync(4); } catch {}
+    if (!hasBackground) process.exit(0);
+    const t = setInterval(() => { if (!hasSiblings()) { clearInterval(t); process.exit(0); } }, 40);
+  });
+});
+`;
+
+function detectTini(override?: string | false): string | null {
+	if (override === false || process.platform !== "linux") return null;
+	if (typeof override === "string") return existsSync(override) ? override : null;
+	for (const candidate of ["/usr/bin/tini", "/bin/tini", "/usr/local/bin/tini"]) {
+		if (existsSync(candidate)) return candidate;
+	}
+	return null;
+}
+
+export type LocalSandboxOptions = {
+	procRoot?: string;
+	tiniPath?: string | false;
+};
+
 export class LocalSandboxProvider implements ComputeProvider {
 	readonly id = "local";
 	/** Every create call, including ones whose answer a test dropped. */
 	created: string[] = [];
 	private readonly activeExecs = new Map<string, number>();
+	private readonly activeReapers = new Map<string, Set<{ pid: number; killAll: () => void }>>();
 	private readonly activeWrites = new Map<string, number>();
 	private readonly frozen = new Map<string, { token: string; instanceId: string }>();
+	private readonly locks = new Map<string, Promise<void>>();
+	private readonly procRoot: string;
+	private readonly tiniPath: string | null;
 
-	constructor(private readonly root: string) {
+	constructor(
+		private readonly root: string,
+		options: LocalSandboxOptions = {},
+	) {
 		mkdirSync(root, { recursive: true });
+		this.procRoot = options.procRoot ?? "/proc";
+		this.tiniPath = detectTini(options.tiniPath);
+	}
+
+	private async withTagLock<T>(tag: string, fn: () => Promise<T>): Promise<T> {
+		const prev = this.locks.get(tag) ?? Promise.resolve();
+		let release!: () => void;
+		const next = new Promise<void>((r) => (release = r));
+		const tail = prev.then(() => next);
+		this.locks.set(tag, tail);
+		await prev;
+		try {
+			return await fn();
+		} finally {
+			release();
+			if (this.locks.get(tag) === tail) this.locks.delete(tag);
+		}
 	}
 
 	private dir(tag: string) {
@@ -35,34 +122,98 @@ export class LocalSandboxProvider implements ComputeProvider {
 		}
 	}
 
-	private async findBackgroundProcesses(tag: string): Promise<number> {
-		if (process.platform !== "linux") return 0;
+	private ensureInstanceId(tag: string): string {
+		const existing = this.readInstanceId(tag);
+		if (existing) return existing;
+		const instanceId = randomUUID();
+		try {
+			writeFileSync(this.instanceFile(tag), instanceId, { flag: "wx", mode: 0o600 });
+			return instanceId;
+		} catch (err: any) {
+			if (err?.code === "EEXIST") {
+				const winner = this.readInstanceId(tag);
+				if (winner) return winner;
+			}
+			throw err;
+		}
+	}
+
+	/** Fail-closed process quiescence verification: requires Linux + tini subreaper + readable /proc (checking cwd, environ, and open fds). Never returns 0 on platform/permission failure! */
+	private async verifyNoBackgroundProcesses(tag: string): Promise<number> {
+		if (process.platform !== "linux" || !this.tiniPath) {
+			throw new WorkspaceBusyError("quiesce_unverifiable", "Safe workspace quiescence requires Linux with tini subreaper support");
+		}
+		const liveReapers = this.activeReapers.get(tag)?.size ?? 0;
+		if (liveReapers > 0) return liveReapers;
+
 		const rootDir = resolve(this.dir(tag));
 		const workDir = resolve(this.workdir({ id: rootDir, provider: this.id, tag }));
 		const homeDir = resolve(join(rootDir, "home"));
 		const prefix = `${workDir}${sep}`;
 		const homeMarker = `HOME=${homeDir}\0`;
+		const myUid = typeof process.getuid === "function" ? process.getuid() : null;
 		let entries: string[];
 		try {
-			entries = await fsp.readdir("/proc");
-		} catch {
-			return 0;
+			entries = await fsp.readdir(this.procRoot);
+		} catch (err: any) {
+			throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot read ${this.procRoot} to verify quiescence (${err?.code ?? err?.message})`);
 		}
+		const isGone = (err: any) => err?.code === "ENOENT" || err?.code === "ESRCH";
 		let count = 0;
 		for (const name of entries) {
 			if (!/^\d+$/.test(name)) continue;
 			if (Number(name) === process.pid) continue;
+			let st;
 			try {
-				const cwd = await fsp.readlink(`/proc/${name}/cwd`);
-				if (cwd === workDir || cwd.startsWith(prefix)) {
-					count++;
-					continue;
+				st = await fsp.lstat(`${this.procRoot}/${name}`);
+			} catch (err) {
+				if (isGone(err)) continue;
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot stat ${this.procRoot}/${name}; refusing to assume quiescence`);
+			}
+			if (myUid !== null && myUid !== 0 && st.uid !== myUid) continue;
+			let matched = false;
+			try {
+				const cwd = await fsp.readlink(`${this.procRoot}/${name}/cwd`);
+				if (cwd === workDir || cwd.startsWith(prefix)) matched = true;
+			} catch (err) {
+				if (isGone(err)) continue;
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/cwd; refusing to assume quiescence`);
+			}
+			if (matched) {
+				count++;
+				continue;
+			}
+			try {
+				const envText = await fsp.readFile(`${this.procRoot}/${name}/environ`, "utf8");
+				if (envText.includes(homeMarker)) matched = true;
+			} catch (err) {
+				if (isGone(err)) continue;
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/environ; refusing to assume quiescence`);
+			}
+			if (matched) {
+				count++;
+				continue;
+			}
+			try {
+				const fds = await fsp.readdir(`${this.procRoot}/${name}/fd`);
+				for (const fd of fds) {
+					try {
+						const target = await fsp.readlink(`${this.procRoot}/${name}/fd/${fd}`);
+						if (target === workDir || target.startsWith(prefix)) {
+							matched = true;
+							break;
+						}
+					} catch (fdErr) {
+						if (isGone(fdErr)) continue;
+						throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd/${fd}; refusing to assume quiescence`);
+					}
 				}
-			} catch {}
-			try {
-				const envText = await fsp.readFile(`/proc/${name}/environ`, "utf8");
-				if (envText.includes(homeMarker)) count++;
-			} catch {}
+			} catch (err) {
+				if (err instanceof WorkspaceBusyError) throw err;
+				if (isGone(err)) continue;
+				throw new WorkspaceBusyError("quiesce_unverifiable", `Cannot inspect ${this.procRoot}/${name}/fd; refusing to assume quiescence`);
+			}
+			if (matched) count++;
 		}
 		return count;
 	}
@@ -76,16 +227,18 @@ export class LocalSandboxProvider implements ComputeProvider {
 	}
 
 	async create(tag: string, _spec: { image?: string } = {}): Promise<ComputeHandle> {
-		this.created.push(tag);
-		const d = this.dir(tag);
-		const existed = existsSync(join(d, "tag"));
-		mkdirSync(join(d, "workspace"), { recursive: true });
-		mkdirSync(join(d, "home"), { recursive: true });
-		writeFileSync(join(d, "tag"), tag);
-		if (!existed || !existsSync(this.instanceFile(tag))) {
-			writeFileSync(this.instanceFile(tag), randomUUID());
-		}
-		return { id: d, provider: this.id, tag };
+		return this.withTagLock(tag, async () => {
+			if (this.frozen.has(tag)) throw new WorkspaceBusyError("session_frozen", `Local sandbox ${tag} is frozen for teardown`);
+			this.created.push(tag);
+			const d = this.dir(tag);
+			const existed = existsSync(join(d, "tag"));
+			mkdirSync(join(d, "workspace"), { recursive: true });
+			mkdirSync(join(d, "home"), { recursive: true });
+			writeFileSync(join(d, "tag"), tag);
+			if (!existed) rmSync(this.instanceFile(tag), { force: true });
+			this.ensureInstanceId(tag);
+			return { id: d, provider: this.id, tag };
+		});
 	}
 
 	private assertNotFrozen(tag: string, quiesceToken?: string): void {
@@ -96,29 +249,41 @@ export class LocalSandboxProvider implements ComputeProvider {
 	}
 
 	async quiesce(handle: ComputeHandle): Promise<QuiesceHandle> {
-		const tag = handle.tag;
-		if (this.frozen.has(tag)) throw new WorkspaceBusyError("session_frozen", `Local sandbox ${tag} is already frozen`);
-		if ((this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0) {
-			throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has active commands or file writes`);
-		}
-		const instanceId = this.readInstanceId(tag) ?? randomUUID();
-		const token = randomUUID();
-		this.frozen.set(tag, { token, instanceId });
-		try {
-			const bg = await this.findBackgroundProcesses(tag);
-			if (bg > 0 || (this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0) {
-				this.frozen.delete(tag);
-				throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has ${bg} active background process(es)`);
+		return this.withTagLock(handle.tag, async () => {
+			const tag = handle.tag;
+			if (this.frozen.has(tag)) throw new WorkspaceBusyError("session_frozen", `Local sandbox ${tag} is already frozen`);
+			if ((this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0 || (this.activeReapers.get(tag)?.size ?? 0) > 0) {
+				throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has active commands, file writes, or background processes`);
 			}
-		} catch (err) {
-			if (this.frozen.get(tag)?.token === token) this.frozen.delete(tag);
-			throw err;
-		}
-		return { token, instanceId };
+			const instanceId = this.ensureInstanceId(tag);
+			const token = randomUUID();
+			this.frozen.set(tag, { token, instanceId });
+			try {
+				const bg = await this.verifyNoBackgroundProcesses(tag);
+				if (bg > 0 || (this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0 || (this.activeReapers.get(tag)?.size ?? 0) > 0) {
+					this.frozen.delete(tag);
+					throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has ${bg} active background process(es)`);
+				}
+			} catch (err) {
+				if (this.frozen.get(tag)?.token === token) this.frozen.delete(tag);
+				throw err;
+			}
+			return { token, instanceId };
+		});
 	}
 
 	async unfreeze(handle: ComputeHandle, quiesce: QuiesceHandle): Promise<void> {
-		if (this.frozen.get(handle.tag)?.token === quiesce.token) this.frozen.delete(handle.tag);
+		return this.withTagLock(handle.tag, async () => {
+			const f = this.frozen.get(handle.tag);
+			if (!f) return;
+			if (!quiesce.token || f.token !== quiesce.token) {
+				throw new WorkspaceBusyError("session_freeze_mismatch", `Unfreeze token does not match active freeze on ${handle.tag}`);
+			}
+			if (quiesce.instanceId && f.instanceId !== quiesce.instanceId) {
+				throw new WorkspaceBusyError("session_instance_mismatch", `Unfreeze instanceId does not match active freeze on ${handle.tag}`);
+			}
+			this.frozen.delete(handle.tag);
+		});
 	}
 
 	async exec(handle: ComputeHandle, command: readonly string[], options: ExecOptions = {}): Promise<ExecResult> {
@@ -136,6 +301,102 @@ export class LocalSandboxProvider implements ComputeProvider {
 			if (next <= 0) this.activeExecs.delete(handle.tag);
 			else this.activeExecs.set(handle.tag, next);
 		};
+
+		// On Linux with `tini`, run non-internal commands beneath `tini -s` (PR_SET_CHILD_SUBREAPER) so even `env -i` / `cd /` detached daemons are kernel-tracked!
+		if (this.tiniPath && !options.quiesceToken) {
+			return new Promise((done) => {
+				const tiniProc = spawn(this.tiniPath!, ["-s", "--", process.execPath, "-e", LOCAL_REAPER_SCRIPT], {
+					cwd,
+					env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+					stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+				});
+				const reapers = this.activeReapers.get(handle.tag) ?? this.activeReapers.set(handle.tag, new Set()).get(handle.tag)!;
+				let childPid: number | null = null;
+				const reaperEntry = {
+					pid: tiniProc.pid ?? 0,
+					killAll: () => {
+						if (childPid) {
+							try {
+								process.kill(-childPid, "SIGKILL");
+							} catch {}
+						}
+						try {
+							tiniProc.kill("SIGKILL");
+						} catch {}
+					},
+				};
+				reapers.add(reaperEntry);
+				let tiniExited = false;
+				const tiniClosed = new Promise<void>((r) =>
+					tiniProc.once("close", () => {
+						tiniExited = true;
+						reapers.delete(reaperEntry);
+						if (reapers.size === 0 && this.activeReapers.get(handle.tag) === reapers) this.activeReapers.delete(handle.tag);
+						r();
+					}),
+				);
+				const ctrlIn = tiniProc.stdio[3] as NodeJS.WritableStream;
+				const ctrlOut = tiniProc.stdio[4] as NodeJS.ReadableStream;
+				ctrlIn.on("error", () => {});
+				ctrlIn.end(JSON.stringify({ cmd: [...command], cwd, env, stdin: options.stdin ?? "", procRoot: this.procRoot }));
+
+				let stdout = "";
+				let stderr = "";
+				let timedOut = false;
+				let settled = false;
+				let buf = "";
+				const timer = options.timeoutMs
+					? setTimeout(() => {
+							timedOut = true;
+							reaperEntry.killAll();
+						}, options.timeoutMs)
+					: null;
+
+				const finish = async (code: number | null, hasBackground: boolean) => {
+					if (settled) return;
+					settled = true;
+					if (timer) clearTimeout(timer);
+					if (!hasBackground && !tiniExited) await Promise.race([tiniClosed, new Promise((r) => setTimeout(r, 200))]);
+					release();
+					done({ code, stdout, stderr, ...(timedOut ? { timedOut } : {}) });
+				};
+
+				const onLine = (line: string) => {
+					if (!line.trim()) return;
+					let ev: any;
+					try {
+						ev = JSON.parse(line);
+					} catch {
+						return;
+					}
+					if (ev.type === "spawned") childPid = ev.pid;
+					else if (ev.type === "stdout") stdout += ev.data;
+					else if (ev.type === "stderr") stderr += ev.data;
+					else if (ev.type === "error") {
+						stderr += ev.message;
+						void finish(null, false);
+					} else if (ev.type === "close") {
+						void finish(ev.code ?? null, ev.hasBackground === true);
+					}
+				};
+				ctrlOut.setEncoding("utf8");
+				ctrlOut.on("data", (chunk: string) => {
+					buf += chunk;
+					const lines = buf.split("\n");
+					buf = lines.pop() ?? "";
+					for (const l of lines) onLine(l);
+				});
+				ctrlOut.on("end", () => {
+					if (buf.trim()) onLine(buf);
+					if (!settled) void finish(null, false);
+				});
+				tiniProc.once("error", (e) => {
+					stderr += String(e);
+					void finish(null, false);
+				});
+			});
+		}
+
 		return new Promise((done) => {
 			const child = spawn(command[0]!, command.slice(1), { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
 			let stdout = "";
@@ -154,7 +415,6 @@ export class LocalSandboxProvider implements ComputeProvider {
 				release();
 				done({ code, stdout, stderr, ...(timedOut ? { timedOut } : {}) });
 			});
-			// A command that exits without reading its input is not an error of ours.
 			child.stdin.on("error", () => {});
 			child.stdin.end(options.stdin ?? "");
 		});
@@ -201,34 +461,42 @@ export class LocalSandboxProvider implements ComputeProvider {
 	}
 
 	async destroySafe(handle: ComputeHandle, quiesce: QuiesceHandle): Promise<void> {
-		const tag = handle.tag;
-		const d = this.dir(tag);
-		if (!existsSync(d)) {
+		return this.withTagLock(handle.tag, async () => {
+			const tag = handle.tag;
+			const d = this.dir(tag);
+			if (!existsSync(d)) {
+				this.frozen.delete(tag);
+				return;
+			}
+			const currentInstance = this.readInstanceId(tag);
+			if (quiesce.instanceId && currentInstance && currentInstance !== quiesce.instanceId) {
+				throw new WorkspaceBusyError("session_instance_mismatch", `Local sandbox ${tag} belongs to a newer workspace instance`);
+			}
+			const f = this.frozen.get(tag);
+			if (!f || f.token !== quiesce.token) {
+				throw new WorkspaceBusyError("session_not_frozen", `Safe deletion of local sandbox ${tag} requires an active matching quiesce token`);
+			}
+			if (quiesce.instanceId && f.instanceId !== quiesce.instanceId) {
+				throw new WorkspaceBusyError("session_instance_mismatch", `Freeze instanceId on ${tag} does not match requested instanceId`);
+			}
+			if ((this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0 || (this.activeReapers.get(tag)?.size ?? 0) > 0) {
+				throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has active commands, writes, or background processes`);
+			}
+			const bg = await this.verifyNoBackgroundProcesses(tag);
+			if (bg > 0 || (this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0 || (this.activeReapers.get(tag)?.size ?? 0) > 0 || this.frozen.get(tag)?.token !== quiesce.token) {
+				throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has ${bg} active background process(es)`);
+			}
+			rmSync(d, { recursive: true, force: true });
 			this.frozen.delete(tag);
-			return;
-		}
-		const currentInstance = this.readInstanceId(tag);
-		if (quiesce.instanceId && currentInstance && currentInstance !== quiesce.instanceId) {
-			throw new WorkspaceBusyError("session_instance_mismatch", `Local sandbox ${tag} belongs to a newer workspace instance`);
-		}
-		const f = this.frozen.get(tag);
-		if (!f || f.token !== quiesce.token) {
-			throw new WorkspaceBusyError("session_not_frozen", `Safe deletion of local sandbox ${tag} requires an active matching quiesce token`);
-		}
-		if ((this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0) {
-			throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has active commands or file writes`);
-		}
-		const bg = await this.findBackgroundProcesses(tag);
-		if (bg > 0 || (this.activeExecs.get(tag) ?? 0) > 0 || (this.activeWrites.get(tag) ?? 0) > 0 || this.frozen.get(tag)?.token !== quiesce.token) {
-			throw new WorkspaceBusyError("session_busy", `Local sandbox ${tag} has ${bg} active background process(es)`);
-		}
-		rmSync(d, { recursive: true, force: true });
-		this.frozen.delete(tag);
+		});
 	}
 
 	async destroy(handle: ComputeHandle): Promise<void> {
-		rmSync(this.dir(handle.tag), { recursive: true, force: true });
-		this.frozen.delete(handle.tag);
+		return this.withTagLock(handle.tag, async () => {
+			for (const r of [...(this.activeReapers.get(handle.tag) ?? [])]) r.killAll();
+			rmSync(this.dir(handle.tag), { recursive: true, force: true });
+			this.frozen.delete(handle.tag);
+		});
 	}
 
 	/** Tags of the sandboxes that exist. */

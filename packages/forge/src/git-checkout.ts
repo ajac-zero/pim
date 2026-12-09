@@ -519,27 +519,75 @@ export async function restoreBundleIntoCheckout(
 
 		const curHeadRes = await exec(["git", "-C", repoDir, "rev-parse", "--verify", "HEAD"]);
 		const currentHead = curHeadRes.code === 0 ? curHeadRes.stdout.trim() : "";
-		const baselineHead = priorInProgress?.baselineHead && SHA40.test(priorInProgress.baselineHead) ? priorInProgress.baselineHead : currentHead;
+		const originHeadRes = await exec(["git", "-C", repoDir, "rev-parse", "--verify", "origin/HEAD"]);
+		const originHead = originHeadRes.code === 0 ? originHeadRes.stdout.trim() : "";
 		const worktreeSha = plan.manifest?.worktreeSha ?? null;
 		const indexSha = plan.manifest?.indexSha ?? null;
 
-		// Build exact path & blob sets for incoming target trees and all proven snapshot-owned trees.
+		// Helper: proves whether a commit SHA is durably covered by the backup plan (`plan.head` or its ancestry) or by base/origin remotes — NEVER trusting an arbitrary new local commit!
+		const isCommitDurablyCovered = async (sha: string): Promise<boolean> => {
+			if (!SHA40.test(sha)) return false;
+			if (sha === plan.head || (thread.baseSha && sha === thread.baseSha) || (originHead && sha === originHead)) return true;
+			const anc = await exec(["git", "-C", repoDir, "merge-base", "--is-ancestor", sha, plan.head]);
+			if (anc.code === 0) return true;
+			const onRemote = await exec(["git", "-C", repoDir, "rev-list", "--count", sha, "--not", "--remotes"]);
+			if (onRemote.code === 0 && onRemote.stdout.trim() === "0") return true;
+			return false;
+		};
+
+		// 0a. Refuse to rewind a checkout whose HEAD is a new commit not durably covered by the restore snapshot or remote/base!
+		if (currentHead && !(await isCommitDurablyCovered(currentHead))) {
+			throw new RestoreError(
+				"backup_inconsistent",
+				`Existing checkout HEAD ${currentHead.slice(0, 12)} is a new commit not covered by restore snapshot ${plan.head.slice(0, 12)} or origin; refusing to rewind live work`,
+				restoreForensic(thread, plan, "backup_inconsistent"),
+			);
+		}
+
+		// 0b. Refuse to restore over a checkout containing unbacked side branches, unique local tags, or git stashes!
+		const allLocalRefs = await exec(["git", "-C", repoDir, "for-each-ref", "--format=%(objectname)\t%(refname)", "refs/heads", "refs/tags", "refs/stash"]);
+		if (allLocalRefs.code === 0) {
+			for (const line of allLocalRefs.stdout.split("\n")) {
+				if (!line.trim()) continue;
+				const [sha, ref] = line.split("\t");
+				if (!sha || !ref) continue;
+				if (ref === "refs/stash") {
+					throw new RestoreError("backup_inconsistent", "Existing checkout contains local git stash (refs/stash); refusing to overwrite workspace", restoreForensic(thread, plan, "backup_inconsistent"));
+				}
+				if (!(await isCommitDurablyCovered(sha))) {
+					throw new RestoreError(
+						"backup_inconsistent",
+						`Existing checkout has unbacked local ref ${ref} (${sha.slice(0, 12)}) not covered by restore snapshot or origin; refusing to overwrite workspace`,
+						restoreForensic(thread, plan, "backup_inconsistent"),
+					);
+				}
+			}
+		}
+
+		// Only include a baseline tree if that baseline commit is ITSELF durably covered (never include an ephemeral uncovered `currentHead`!).
+		const rawBaseline = priorInProgress?.baselineHead && SHA40.test(priorInProgress.baselineHead) ? priorInProgress.baselineHead : currentHead;
+		const durableBaselineHead = rawBaseline && (await isCommitDurablyCovered(rawBaseline)) ? rawBaseline : null;
+
+		// Build exact path & blob sets for incoming target trees and all DURABLY proven snapshot/baseline trees.
 		const listBlobs = async (commitSha: string | null | undefined): Promise<Map<string, string>> => {
 			if (!commitSha || !SHA40.test(commitSha)) return new Map();
 			const r = await exec(["git", "-C", repoDir, "ls-tree", "-r", "-z", commitSha]);
 			return r.code === 0 ? parseLsTreeZ(r.stdout) : new Map();
 		};
-		const [headBlobs, wtBlobs, idxBlobs, curBlobs, baseBlobs] = await Promise.all([
+		const [headBlobs, wtBlobs, idxBlobs, baseBlobs, originBlobs] = await Promise.all([
 			listBlobs(plan.head),
 			listBlobs(worktreeSha),
 			listBlobs(indexSha),
-			listBlobs(currentHead),
-			baselineHead && baselineHead !== currentHead ? listBlobs(baselineHead) : Promise.resolve(new Map<string, string>()),
+			listBlobs(durableBaselineHead),
+			originHead && originHead !== durableBaselineHead ? listBlobs(originHead) : Promise.resolve(new Map<string, string>()),
 		]);
 		const finalWorktreePaths = new Set<string>(worktreeSha ? wtBlobs.keys() : headBlobs.keys());
 		const incomingPaths = new Set<string>([...headBlobs.keys(), ...wtBlobs.keys()]);
 		const knownBlobs = new Map<string, Set<string>>();
+		const durableTrees: Map<string, string>[] = [];
 		const addKnown = (m: Map<string, string>) => {
+			if (m.size === 0) return;
+			durableTrees.push(m);
 			for (const [p, sha] of m) {
 				let s = knownBlobs.get(p);
 				if (!s) {
@@ -552,8 +600,8 @@ export async function restoreBundleIntoCheckout(
 		addKnown(headBlobs);
 		addKnown(wtBlobs);
 		addKnown(idxBlobs);
-		addKnown(curBlobs);
 		addKnown(baseBlobs);
+		addKnown(originBlobs);
 
 		// Inspect current working tree BEFORE mutating a single file.
 		const stBefore = await exec(["git", "-C", repoDir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"]);
@@ -571,7 +619,33 @@ export async function restoreBundleIntoCheckout(
 			}
 		}
 
-		// 2. Prove EVERY dirty tracked or untracked file currently on disk is cryptographically covered by `{ currentHead, baselineHead, plan.head, worktreeSha, indexSha }` (ZERO unknown/new bytes!).
+		// 2a. Verify ENTIRE live `.git/index` against durable snapshot/baseline blobs (catches staged-only unique bytes even when working-tree files match HEAD!).
+		const liveIndexTreeRes = await exec(["git", "-C", repoDir, "write-tree"]);
+		if (liveIndexTreeRes.code !== 0 || !SHA40.test(liveIndexTreeRes.stdout.trim())) {
+			fail("backup_inconsistent", `Couldn't verify live git index before restore: ${(liveIndexTreeRes.stderr || liveIndexTreeRes.stdout).trim().slice(0, 200)}`);
+		}
+		const liveIndexBlobs = await listBlobs(liveIndexTreeRes.stdout.trim());
+		for (const [p, blobSha] of liveIndexBlobs) {
+			if (!knownBlobs.get(p)?.has(blobSha)) {
+				throw new RestoreError(
+					"backup_inconsistent",
+					`Existing checkout staged index contains unbacked bytes for "${p}" not covered by restore snapshot; refusing to overwrite live index`,
+					restoreForensic(thread, plan, "backup_inconsistent"),
+				);
+			}
+		}
+		// Also refuse if an unbacked staged deletion removed a file present in every durable tree.
+		for (const p of knownBlobs.keys()) {
+			if (!liveIndexBlobs.has(p) && durableTrees.length > 0 && durableTrees.every((m) => m.has(p))) {
+				throw new RestoreError(
+					"backup_inconsistent",
+					`Existing checkout staged index has unbacked deletion of "${p}"; refusing to overwrite live index`,
+					restoreForensic(thread, plan, "backup_inconsistent"),
+				);
+			}
+		}
+
+		// 2b. Prove EVERY dirty tracked or untracked file currently on disk is cryptographically covered by durable snapshot/baseline trees (ZERO unknown/new bytes!).
 		const candidatePaths = [...new Set([...dirtyTracked, ...untracked])];
 		const provenStrayUntracked: string[] = [];
 		if (candidatePaths.length > 0) {
@@ -589,9 +663,9 @@ export async function restoreBundleIntoCheckout(
 				const info = diskMap[p];
 				if (!info) throw new RestoreError("backup_inconsistent", `Unverified local path "${p}" present during restore; refusing to overwrite`, restoreForensic(thread, plan, "backup_inconsistent"));
 				if (info.kind === "missing") {
-					// A deletion is only snapshot-owned if at least one snapshot/baseline tree also omits this path.
-					const absentInKnown = (headBlobs.size > 0 && !headBlobs.has(p)) || (wtBlobs.size > 0 && !wtBlobs.has(p)) || (idxBlobs.size > 0 && !idxBlobs.has(p));
-					if (!absentInKnown) {
+					// A deletion is only snapshot-owned if at least one durable tree also omits this path.
+					const absentInDurable = durableTrees.some((m) => !m.has(p));
+					if (!absentInDurable) {
 						fail("backup_inconsistent", `Existing checkout has unbacked local deletion of "${p}"; refusing to overwrite live state`);
 					}
 					continue;
@@ -605,12 +679,12 @@ export async function restoreBundleIntoCheckout(
 			}
 		}
 
-		// Mark restore in progress right before mutating refs or working tree (recording baselineHead so retries keep the exact provenance set).
+		// Mark restore in progress right before mutating refs or working tree (recording durableBaselineHead so retries keep the exact provenance set).
 		if (inProgressPath) {
 			await writeMarkerJson(ws, inProgressPath, {
 				threadId: thread.threadId,
 				head: plan.head,
-				baselineHead: SHA40.test(baselineHead) ? baselineHead : null,
+				baselineHead: durableBaselineHead,
 				objectKey: plan.objectKey ?? null,
 				startedAt: priorInProgress?.startedAt ?? Date.now(),
 			} satisfies RestoreInProgressMarker);

@@ -270,10 +270,10 @@ export class WorkspaceLimitError extends Error {
 	}
 }
 
-/** A workspace has active commands, file writes, or background processes, is frozen for teardown, or its instance identity changed. */
+/** A workspace has active commands, file writes, or background processes, is frozen for teardown, its instance identity changed, or process quiescence cannot be verified. */
 export class WorkspaceBusyError extends Error {
 	constructor(
-		readonly code: "session_busy" | "session_frozen" | "session_not_frozen" | "session_instance_mismatch",
+		readonly code: "session_busy" | "session_frozen" | "session_not_frozen" | "session_instance_mismatch" | "session_freeze_mismatch" | "quiesce_unverifiable",
 		message: string,
 	) {
 		super(message);

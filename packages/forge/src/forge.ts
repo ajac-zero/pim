@@ -835,7 +835,10 @@ export class Forge {
 						quiesce = await compute.quiesce(handle);
 						quiesceHandle = handle;
 					} catch (error) {
-						if (error instanceof WorkspaceBusyError) throw new AutosaveError("workspace_busy", error.message, true);
+						if (error instanceof WorkspaceBusyError) {
+							const reason = error.code === "quiesce_unverifiable" ? "quiesce_unsupported" : "workspace_busy";
+							throw new AutosaveError(reason, error.message, reason === "workspace_busy");
+						}
 						throw error;
 					}
 					const frozenDep = { ...this.dep, quiesceToken: quiesce.token };
@@ -845,6 +848,9 @@ export class Forge {
 					const after = await inspectWorkspaceState(frozenDep, handle, gate.thread);
 					if (after.fingerprint !== outcome.fingerprint) {
 						throw new AutosaveError("workspace_mutated", "Workspace changed between backup and teardown; retaining workspace", true);
+					}
+					if (after.unbackedLocalRefs.length > 0) {
+						throw new AutosaveError("unbacked_local_refs", `Retaining workspace: ${after.unbackedLocalRefs.length} unbacked local ref(s) remain`, false);
 					}
 					if (after.retainedLocalPaths.length > 0) {
 						throw new AutosaveError("unbacked_local_files", `Retaining workspace: ${after.retainedLocalPaths.length} unbacked local path(s) remain`, false);

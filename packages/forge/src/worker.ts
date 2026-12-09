@@ -284,7 +284,8 @@ export class ForgeWorker {
 			} catch (error) {
 				if (error instanceof LeaseLostError) return false;
 				if (error instanceof WorkspaceBusyError) {
-					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("workspace_busy", error.message, true));
+					const reason = error.code === "quiesce_unverifiable" ? "quiesce_unsupported" : "workspace_busy";
+					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError(reason, error.message, reason === "workspace_busy"));
 					return false;
 				}
 				await this.recordAutosaveFailure(id, epoch, kind, error);
@@ -575,7 +576,10 @@ export class ForgeWorker {
 						} catch (error) {
 							if (error instanceof LeaseLostError) continue;
 							if (error instanceof AutosaveError && error.reason === "teardown_aborted") continue;
-							const wrapped = error instanceof WorkspaceBusyError ? new AutosaveError("workspace_busy", error.message, true) : error;
+							const wrapped =
+								error instanceof WorkspaceBusyError
+									? new AutosaveError(error.code === "quiesce_unverifiable" ? "quiesce_unsupported" : "workspace_busy", error.message, error.code !== "quiesce_unverifiable")
+									: error;
 							await this.recordAutosaveFailure(id, epoch, "archive", wrapped);
 							continue;
 						}
@@ -921,7 +925,7 @@ export class ForgeWorker {
 						const state = await inspectWorkspaceState({ ...this.dep, quiesceToken: quiesce.token }, fresh.workspaceRef, fresh);
 						const safeToDestroy =
 							state.kind === "empty" ||
-							(!state.hasDirtyWork && state.retainedLocalPaths.length === 0 && state.baseSha !== null && state.headSha === state.baseSha);
+							(!state.hasDirtyWork && state.retainedLocalPaths.length === 0 && state.unbackedLocalRefs.length === 0 && state.baseSha !== null && state.headSha === state.baseSha);
 						if (safeToDestroy) {
 							await this.d.compute.destroySafe(fresh.workspaceRef, quiesce);
 							gone = true;

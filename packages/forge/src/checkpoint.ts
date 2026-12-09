@@ -358,7 +358,7 @@ async function probeRepoDir(d: CheckpointDeps, handle: ComputeHandle, repoDir: s
 }
 
 export type GitWorkspaceInspection =
-	| { kind: "empty"; fingerprint: string; retainedLocalPaths: string[] }
+	| { kind: "empty"; fingerprint: string; retainedLocalPaths: string[]; unbackedLocalRefs: string[] }
 	| {
 			kind: "git";
 			repoDir: string;
@@ -376,6 +376,7 @@ export type GitWorkspaceInspection =
 			regenerableCachePaths: string[];
 			retainedIgnoredPaths: string[];
 			retainedLocalPaths: string[];
+			unbackedLocalRefs: string[];
 			trackedTokenSensitive: string[];
 			hasDirtyWork: boolean;
 			fingerprint: string;
@@ -454,7 +455,7 @@ export async function inspectWorkspaceState(
 	const repoDir = await repoDirOf(d.compute, handle, d.repoDir);
 	const dirState = await probeRepoDir(d, handle, repoDir);
 	if (dirState === "missing" || dirState === "empty") {
-		return { kind: "empty", fingerprint: `empty:${dirState}`, retainedLocalPaths: [] };
+		return { kind: "empty", fingerprint: `empty:${dirState}`, retainedLocalPaths: [], unbackedLocalRefs: [] };
 	}
 	const inside = await gitIn(d, handle, ["rev-parse", "--is-inside-work-tree"], 30_000);
 	if (inside.code !== 0 || inside.stdout.trim() !== "true") {
@@ -566,13 +567,51 @@ export async function inspectWorkspaceState(
 		if (mb.code === 0 && SHA40.test(mb.stdout.trim())) baseSha = mb.stdout.trim();
 	}
 
+	// Inspect ALL local branches, tags, and stash entries so named local work not covered by HEAD or origin is never silently dropped on destruction.
+	const refsRes = await gitIn(d, handle, ["for-each-ref", "--format=%(objectname)\t%(refname)", "refs/heads", "refs/tags", "refs/stash", "refs/remotes"], 30_000);
+	if (refsRes.code !== 0) throw new AutosaveError("git_failed", `Couldn't inspect repository refs: ${(refsRes.stderr || refsRes.stdout).trim().slice(0, 200)}`);
+	const remoteOriginHeads = new Map<string, string>();
+	const localRefEntries: { ref: string; sha: string }[] = [];
+	for (const line of refsRes.stdout.split("\n")) {
+		if (!line.trim()) continue;
+		const [sha, ref] = line.split("\t");
+		if (!sha || !ref) continue;
+		if (ref.startsWith("refs/remotes/origin/")) {
+			remoteOriginHeads.set(ref.slice("refs/remotes/origin/".length), sha);
+		} else if (ref.startsWith("refs/heads/") || ref.startsWith("refs/tags/") || ref === "refs/stash") {
+			localRefEntries.push({ ref, sha });
+		}
+	}
+	const unbackedLocalRefs: string[] = [];
+	const localRefsSnapshot: string[] = [];
+	for (const { ref, sha } of localRefEntries.sort((a, b) => a.ref.localeCompare(b.ref))) {
+		localRefsSnapshot.push(`${ref}=${sha}`);
+		if (ref === "refs/stash") {
+			unbackedLocalRefs.push(ref);
+			continue;
+		}
+		if (ref.startsWith("refs/heads/")) {
+			const name = ref.slice("refs/heads/".length);
+			// The active branch at HEAD is backed up by HEAD + manifest.branch; a local branch matching origin/<name> is already on the remote.
+			if (name === branch && sha === headSha) continue;
+			if (remoteOriginHeads.get(name) === sha) continue;
+			unbackedLocalRefs.push(ref);
+			continue;
+		}
+		if (ref.startsWith("refs/tags/")) {
+			// A tag whose target commit is not reachable from any remote ref is unique local state not captured by HEAD-only bundles.
+			const unique = await gitIn(d, handle, ["rev-list", "--count", `${ref}^{commit}`, "--not", "--remotes"], 15_000);
+			if (unique.code !== 0 || Number(unique.stdout.trim()) > 0) unbackedLocalRefs.push(ref);
+		}
+	}
+
 	const uniqueSensitive = [...new Set(excludedSensitivePaths)].sort();
 	const retainedLocalPaths = [...new Set([...uniqueSensitive, ...parsed.retainedIgnoredPaths])].sort();
 	const hasDirtyWork = realIndexTree !== headTree || freshWorktreeTree !== headTree || parsed.stagedPaths.length > 0 || parsed.unstagedTrackedPaths.length > 0 || safeUntracked.length > 0;
 	const worktreeTree = hasDirtyWork ? freshWorktreeTree : null;
 
 	const fingerprint = createHash("sha256")
-		.update(`${headSha}\0${branch ?? ""}\0${realIndexTree}\0${freshWorktreeTree}\0${filesFingerprint}\0${retainedLocalPaths.join("\0")}`)
+		.update(`${headSha}\0${branch ?? ""}\0${realIndexTree}\0${freshWorktreeTree}\0${filesFingerprint}\0${retainedLocalPaths.join("\0")}\0${localRefsSnapshot.join("\0")}`)
 		.digest("hex");
 
 	return {
@@ -592,6 +631,7 @@ export async function inspectWorkspaceState(
 		regenerableCachePaths: parsed.regenerableCachePaths,
 		retainedIgnoredPaths: parsed.retainedIgnoredPaths,
 		retainedLocalPaths,
+		unbackedLocalRefs,
 		trackedTokenSensitive,
 		hasDirtyWork,
 		fingerprint,
@@ -761,7 +801,7 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 		return { status: "empty", fingerprint: inspected.fingerprint, retainedLocalPaths: [] };
 	}
 
-	const { headSha, headTree, realIndexTree, worktreeTree, baseSha, branch, hasDirtyWork, gitDir, retainedLocalPaths, trackedTokenSensitive } = inspected;
+	const { headSha, headTree, realIndexTree, worktreeTree, baseSha, branch, hasDirtyWork, gitDir, retainedLocalPaths, unbackedLocalRefs, trackedTokenSensitive } = inspected;
 
 	// Never upload live Pim tokens present in tracked/staged files, and never delete the user's file either.
 	if (trackedTokenSensitive.length > 0) {
@@ -773,6 +813,13 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 	}
 
 	const assertNoUnbackedLocalForDestroy = () => {
+		if (opts.forDestroy && unbackedLocalRefs.length > 0) {
+			throw new AutosaveError(
+				"unbacked_local_refs",
+				`Retaining workspace: ${unbackedLocalRefs.length} local branch/tag/stash ref(s) are not covered by HEAD backup (${unbackedLocalRefs.slice(0, 5).join(", ")}); pass explicit discardUnsaved to delete`,
+				false,
+			);
+		}
 		if (opts.forDestroy && retainedLocalPaths.length > 0) {
 			throw new AutosaveError(
 				"unbacked_local_files",

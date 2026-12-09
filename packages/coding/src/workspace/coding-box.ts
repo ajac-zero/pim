@@ -63,6 +63,8 @@ function failure(status: number, body: AgentdError, path: string): Error {
 		case "session_frozen":
 		case "session_not_frozen":
 		case "session_instance_mismatch":
+		case "session_freeze_mismatch":
+		case "quiesce_unverifiable":
 			return new WorkspaceBusyError(body.error, message);
 		case "unauthorized":
 			return new Error("pim-coding-box refused the token: PIM_CODING_BOX_TOKEN is not the one it was started with");
@@ -229,8 +231,10 @@ export class CodingBoxWorkspaceProvider implements WorkspaceProvider {
 
 	async unfreeze(ref: WorkspaceRef, quiesce: WorkspaceQuiesceHandle): Promise<void> {
 		const session = boxSession(ref.sessionId);
+		const query: Record<string, string> = { token: quiesce.token };
+		if (quiesce.instanceId) query.instanceId = quiesce.instanceId;
 		try {
-			await this.#box.send("POST", `sessions/${session}/unfreeze`, { query: { token: quiesce.token } });
+			await this.#box.send("POST", `sessions/${session}/unfreeze`, { query });
 		} catch (error) {
 			if (error instanceof WorkspaceNotFoundError) return;
 			throw error;
@@ -245,7 +249,7 @@ export class CodingBoxWorkspaceProvider implements WorkspaceProvider {
 	}
 
 	async destroy(ref: WorkspaceRef): Promise<void> {
-		await this.#box.send("DELETE", `sessions/${boxSession(ref.sessionId)}`);
+		await this.#box.send("DELETE", `sessions/${boxSession(ref.sessionId)}`, { query: { force: "1" } });
 	}
 
 	async list(filter: WorkspaceFilter = {}): Promise<WorkspaceInfo[]> {

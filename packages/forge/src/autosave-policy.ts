@@ -23,6 +23,7 @@ export type AutosaveErrorCode =
 	| "incremental_prerequisite_unverified"
 	| "incremental_not_self_contained"
 	| "unbacked_local_files"
+	| "unbacked_local_refs"
 	| "live_token_in_tracked_files"
 	| "workspace_busy"
 	| "quiesce_unsupported"

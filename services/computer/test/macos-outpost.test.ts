@@ -1138,10 +1138,70 @@ describe("Defect 2 & 3: Task registration, Stop current task cancellation, and s
 			command: "API_KEY=sk-live-secret123 curl -H 'Bearer mybearer999999' -H 'pimc_tok123' https://x.test",
 		});
 		expect(shellWithSecret?.capability).toBe("exec");
-		expect(shellWithSecret?.summary).not.toContain("sk-live-secret12345");
+		expect(shellWithSecret?.summary).not.toContain("sk-live-secret123");
 		expect(shellWithSecret?.summary).not.toContain("mybearer999999");
 		expect(shellWithSecret?.summary).not.toContain("pimc_tok123");
 		expect(shellWithSecret?.summary).toContain("pimc_[REDACTED]");
+
+		// Expanded inline secret shapes: Authorization/--header, -u/--user, --password/--token/--api-key, URLs with user:pass@.
+		const examples: Array<{ cmd: string; secrets: string[]; kept?: string[] }> = [
+			{
+				cmd: "curl -H 'Authorization: Basic dXNlcjpzZWNyZXQ=' https://api.example.com",
+				secrets: ["dXNlcjpzZWNyZXQ="],
+				kept: ["https://api.example.com"],
+			},
+			{
+				cmd: 'curl --header="X-Api-Key: sk_live_abcdef0123456789" https://api.example.com',
+				secrets: ["sk_live_abcdef0123456789"],
+			},
+			{
+				cmd: "curl --header=X-Auth-Token:deadbeef0123456789abcdef https://api.example.com",
+				secrets: ["deadbeef0123456789abcdef"],
+			},
+			{
+				cmd: "curl -u alice:s3cr3tpass https://api.example.com",
+				secrets: ["alice:s3cr3tpass", "s3cr3tpass"],
+			},
+			{
+				cmd: "curl --user=bob:hunter2 https://api.example.com",
+				secrets: ["bob:hunter2", "hunter2"],
+			},
+			{
+				cmd: "mycli --password topsecret --token 0123456789abcdef0123456789abcdef01234567",
+				secrets: ["topsecret", "0123456789abcdef0123456789abcdef01234567"],
+			},
+			{
+				cmd: "mycli --api-key=YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=",
+				secrets: ["YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo="],
+			},
+			{
+				cmd: "psql postgres://admin:superpass123@db.internal:5432/app",
+				secrets: ["admin:superpass123", "superpass123"],
+				kept: ["db.internal:5432/app"],
+			},
+			{
+				cmd: "git clone https://bot:ghp_9988776655443322@github.com/org/repo.git",
+				secrets: ["ghp_9988776655443322"],
+				kept: ["github.com/org/repo.git"],
+			},
+			{
+				cmd: "git push -u origin main",
+				secrets: [],
+				kept: ["git push -u origin main"],
+			},
+		];
+		for (const example of examples) {
+			const redacted = redactSecrets(example.cmd);
+			const task = describeAgentTask("exec", { command: example.cmd });
+			for (const secret of example.secrets) {
+				expect(redacted).not.toContain(secret);
+				expect(task?.summary).not.toContain(secret);
+			}
+			for (const keep of example.kept ?? []) {
+				expect(redacted).toContain(keep);
+				expect(task?.summary).toContain(keep);
+			}
+		}
 
 		expect(describeAgentTask("ping", {})).toBeNull();
 		expect(describeAgentTask("terminal_read", { thread: "t1" })).toBeNull();
@@ -1202,9 +1262,19 @@ describe("Defect 5: Aborted, cancelled, disconnected, and shutdown shell calls k
 		}
 	});
 
-	it("kills backgrounded children of in-flight shell calls on WebSocket close (Link.close) and on engine shutdown", async () => {
-		const link = new Link(
-			{ root, exec: (args, cwd) => runCommand({ ...args, killGraceMs: 100 }, cwd, root) },
+	it("keeps in-flight exec running on non-darwin Link.close(), while killing backgrounded children on macOS Outpost Link.close() and engine shutdown", async () => {
+		// 1. Non-darwin / Linux Link (no cancelOnDisconnect): transient WebSocket close MUST NOT kill in-flight exec.
+		const linuxControl = new OutpostControl({ outpostId: "linux-1", platform: "linux", grantedRoots: [root] });
+		const linuxLink = new Link(
+			{ root, backend: "pimos", control: linuxControl, exec: (args, cwd) => runCommand({ ...args, killGraceMs: 100 }, cwd, root, linuxControl, "linux") },
+			() => {},
+		);
+		const linuxPidFile = path.join(root, "linux-ws-close.pid");
+		let linuxChildPid: number | null = null;
+
+		// 2. macOS Outpost Link (cancelOnDisconnect: true): WebSocket close kills the entire process group.
+		const macosLink = new Link(
+			{ root, backend: "macos", cancelOnDisconnect: true, exec: (args, cwd) => runCommand({ ...args, killGraceMs: 100 }, cwd, root) },
 			() => {},
 		);
 		const wsPidFile = path.join(root, "ws-close-bg.pid");
@@ -1213,7 +1283,34 @@ describe("Defect 5: Aborted, cancelled, disconnected, and shutdown shell calls k
 		let shutdownChildPid: number | null = null;
 
 		try {
-			link.receive(
+			linuxLink.receive(
+				JSON.stringify({
+					type: "call",
+					id: "linux-ws-1",
+					op: "exec",
+					args: {
+						command: `sleep 600 >/dev/null 2>&1 & echo $! > ${JSON.stringify(linuxPidFile)}; wait`,
+						timeoutMs: 30_000,
+					},
+				}),
+			);
+			await waitForCondition(async () => {
+				const pid = await fs.readFile(linuxPidFile, "utf8").then((s) => Number(s.trim()), () => 0);
+				if (pid > 0 && pidAlive(pid)) {
+					linuxChildPid = pid;
+					return true;
+				}
+				return false;
+			});
+			// Closing the Linux Link leaves the foreground shell and its child alive.
+			linuxLink.close();
+			await new Promise((r) => setTimeout(r, 150));
+			expect(pidAlive(linuxChildPid!)).toBe(true);
+			// Clean up the Linux test command via explicit stopCurrentTasks.
+			linuxControl.stopCurrentTasks(100);
+			await waitForCondition(() => !pidAlive(linuxChildPid!));
+
+			macosLink.receive(
 				JSON.stringify({
 					type: "call",
 					id: "ws-close-1",
@@ -1233,8 +1330,8 @@ describe("Defect 5: Aborted, cancelled, disconnected, and shutdown shell calls k
 				return false;
 			});
 
-			// Closing the WebSocket Link kills the entire process group of its in-flight shell call.
-			link.close();
+			// Closing the macOS Outpost Link kills the entire process group of its in-flight shell call.
+			macosLink.close();
 			await waitForCondition(() => !pidAlive(wsChildPid!));
 			expect(pidAlive(wsChildPid!)).toBe(false);
 
@@ -1261,14 +1358,117 @@ describe("Defect 5: Aborted, cancelled, disconnected, and shutdown shell calls k
 			await running;
 			expect(pidAlive(shutdownChildPid!)).toBe(false);
 		} finally {
-			for (const pid of [wsChildPid, shutdownChildPid]) {
+			for (const pid of [linuxChildPid, wsChildPid, shutdownChildPid]) {
 				if (pid) {
 					try {
 						process.kill(pid, "SIGKILL");
 					} catch {}
 				}
 			}
+			linuxLink.close();
+			macosLink.close();
+		}
+	});
+
+	it("preserves exact Linux exec result shape across success, failure, timeout, and taskId-less owned runtimes", async () => {
+		const expectedKeys = ["cwd", "exitCode", "signal", "stderr", "stdout", "timedOut", "truncated"];
+		const control = new OutpostControl({ outpostId: "linux-shape", platform: "linux", grantedRoots: [root] });
+		const replies: Array<{ id: string; result?: Record<string, unknown>; error?: unknown }> = [];
+		const link = new Link(
+			{ root, control, exec: (args, cwd) => runCommand(args, cwd, root, control, "linux") },
+			(msg) => {
+				if (typeof msg === "string") replies.push(JSON.parse(msg));
+			},
+		);
+
+		const callExec = async (id: string, args: Record<string, unknown>) => {
+			const before = replies.length;
+			link.receive(JSON.stringify({ type: "call", id, op: "exec", args }));
+			await waitForCondition(() => replies.length > before);
+			return replies[before]!;
+		};
+
+		try {
+			const ok = await callExec("ok-1", { command: "printf hello" });
+			expect(ok.error).toBeUndefined();
+			expect(Object.keys(ok.result!).sort()).toEqual(expectedKeys);
+			expect(ok.result).toEqual({
+				exitCode: 0,
+				signal: null,
+				stdout: "hello",
+				stderr: "",
+				timedOut: false,
+				truncated: false,
+				cwd: root,
+			});
+
+			const fail = await callExec("fail-1", { command: "echo oops >&2; exit 7" });
+			expect(fail.error).toBeUndefined();
+			expect(Object.keys(fail.result!).sort()).toEqual(expectedKeys);
+			expect(fail.result).toMatchObject({
+				exitCode: 7,
+				signal: null,
+				stderr: "oops\n",
+				timedOut: false,
+				truncated: false,
+				cwd: root,
+			});
+
+			const timed = await callExec("timeout-1", { command: "sleep 30", timeoutMs: 120 });
+			expect(timed.error).toBeUndefined();
+			expect(Object.keys(timed.result!).sort()).toEqual(expectedKeys);
+			expect(timed.result).toMatchObject({
+				exitCode: null,
+				signal: "SIGKILL",
+				timedOut: true,
+				truncated: false,
+				cwd: root,
+			});
+
+			// Task tracking on Linux without macosBridge must never leave lingering tasks.
+			expect(control.activeTasks()).toHaveLength(0);
+		} finally {
 			link.close();
+		}
+
+		// Owned / unkernel-style runtime that ignores taskId and signal returns the exact same shape.
+		const ownedReplies: Array<{ id: string; result?: Record<string, unknown>; error?: unknown }> = [];
+		const ownedControl = new OutpostControl({ outpostId: "owned-1", platform: "linux", grantedRoots: [root] });
+		const ownedLink = new Link(
+			{
+				root,
+				backend: "unkernel",
+				control: ownedControl,
+				exec: async (args) => ({
+					exitCode: 0,
+					signal: null,
+					stdout: `owned:${args.command}`,
+					stderr: "",
+					timedOut: false,
+					truncated: false,
+				}),
+			},
+			(msg) => {
+				if (typeof msg === "string") ownedReplies.push(JSON.parse(msg));
+			},
+		);
+		try {
+			ownedLink.receive(JSON.stringify({ type: "call", id: "owned-exec", op: "exec", args: { command: "echo hi" } }));
+			await waitForCondition(() => ownedReplies.length === 1);
+			expect(ownedReplies[0]?.error).toBeUndefined();
+			expect(Object.keys(ownedReplies[0]!.result!).sort()).toEqual(expectedKeys);
+			expect(ownedReplies[0]!.result).toEqual({
+				exitCode: 0,
+				signal: null,
+				stdout: "owned:echo hi",
+				stderr: "",
+				timedOut: false,
+				truncated: false,
+				cwd: root,
+			});
+			expect(ownedControl.activeTasks()).toHaveLength(0);
+		} finally {
+			ownedLink.close();
 		}
 	});
 });

@@ -139,6 +139,8 @@ export type Machine = {
 	readonly control?: OutpostControl;
 	/** Optional lifecycle observer reporting active agent tasks and outcomes to a native Outpost host (e.g. PimOutpost.app). */
 	readonly taskObserver?: TaskObserver;
+	/** When true (macOS Outpost with native app IPC), closing the WebSocket cancels in-flight calls and kills their shell process groups. Off on Linux so transient disconnects do not kill foreground commands. */
+	readonly cancelOnDisconnect?: boolean;
 	/** Called after this computer changes a file of `/workspace` for the space (files, and the browser, which saves downloads there): a guest that caches the folder then looks again. */
 	workspaceChanged?(): void;
 	/** The programs of this machine the guest runs by name, which only the admin's calls change (a managed unkernel computer). */
@@ -192,12 +194,41 @@ export type BrowserHost = {
 /** A DevTools connection to a browser; the note, when there is one, is what the agent should read first (as that no sign-ins were copied in). */
 export type BrowserChannel = { send(data: string): void; close(): void; readonly note?: string };
 
-/** Redacts tokens and inline credentials so summaries and receipts never leak secrets. */
+/** Redacts tokens and common inline credentials so summaries, receipts, and logs never leak secrets. */
 function redactSummarySecrets(input: string): string {
 	let out = input.replace(/pimc_[A-Za-z0-9_.-]+/g, "pimc_[REDACTED]");
-	out = out.replace(/\b(Bearer\s+)(?!pimc_\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]");
+	out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s/@'"]+:[^\s/@'"]+)@/gi, "$1[REDACTED]@");
 	out = out.replace(
-		/\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY)[A-Za-z0-9_]*)=(?!pimc_\[REDACTED\])("[^"]*"|'[^']*'|\S+)/gi,
+		/((?:--header|-H)(?:=|\s+)')((?:proxy-)?authorization|x-api-key|x-auth-token|api-key|private-token|cookie)\s*:\s*(?!(?:bearer\s+)?pimc_\[REDACTED\])[^']*(')/gi,
+		"$1$2: [REDACTED]$3",
+	);
+	out = out.replace(
+		/((?:--header|-H)(?:=|\s+)")((?:proxy-)?authorization|x-api-key|x-auth-token|api-key|private-token|cookie)\s*:\s*(?!(?:bearer\s+)?pimc_\[REDACTED\])[^"]*(")/gi,
+		"$1$2: [REDACTED]$3",
+	);
+	out = out.replace(
+		/((?:--header|-H)(?:=|\s+))((?:proxy-)?authorization|x-api-key|x-auth-token|api-key|private-token|cookie)\s*:\s*(?!pimc_\[REDACTED\])\S+/gi,
+		"$1$2: [REDACTED]",
+	);
+	out = out.replace(
+		/\b(Authorization\s*:\s*(?:(?:Bearer|Basic|Token|Digest|ApiKey|OAuth)\s+)?)(?!pimc_\[REDACTED\])(?!\[REDACTED\])[^\s'"]+/gi,
+		"$1[REDACTED]",
+	);
+	out = out.replace(
+		/((?:^|\s)-u\s+)(?:'[^'\s]*:[^']*'|"[^"\s]*:[^"]*"|[^\s'"]+:[^\s'"]+)/g,
+		"$1[REDACTED]",
+	);
+	out = out.replace(
+		/((?:^|\s)--user(?:=|\s+))(?:'[^']*'|"[^"]*"|\S+)/gi,
+		"$1[REDACTED]",
+	);
+	out = out.replace(
+		/((?:^|\s)--(?:(?:access|auth|bearer|refresh|client|api|private|master|session|user|app|bot|device|personal)[-_])?(?:password|passwd|pass|token|api[-_]?key|apikey|secret)(?:=|\s+))(?!pimc_\[REDACTED\])(?!\[REDACTED\])(?:'[^']*'|"[^"]*"|\S+)/gi,
+		"$1[REDACTED]",
+	);
+	out = out.replace(/\b(Bearer\s+)(?!pimc_\[REDACTED\])(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]");
+	out = out.replace(
+		/\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|AUTH_KEY|PRIVATE_KEY)[A-Za-z0-9_]*)=(?!pimc_\[REDACTED\])(?!\[REDACTED\])("[^"]*"|'[^']*'|\S+)/gi,
 		"$1=[REDACTED]",
 	);
 	return out;
@@ -419,9 +450,9 @@ export class Link {
 		return count;
 	}
 
-	/** The space went away: in-flight calls are aborted (killing their shell process groups), DevTools and desktop streams close, and supervised apps keep running. */
+	/** The space went away: DevTools and desktop streams close, supervised apps keep running, and on macOS Outposts in-flight calls are also aborted so shell process groups are cleaned up. */
 	close(): void {
-		this.cancelActiveCalls("Connection closed");
+		if (this.#machine.cancelOnDisconnect) this.cancelActiveCalls("Connection closed");
 		for (const key of [...this.#channels.keys()]) this.#closeChannel(key);
 		for (const screen of this.#screens.values()) screen.close();
 		this.#screens.clear();
@@ -4748,6 +4779,7 @@ async function main(): Promise<void> {
 		...(control ? { control } : {}),
 		...(macosBridge
 			? {
+					cancelOnDisconnect: true,
 					taskObserver: {
 						begin: (task) => macosBridge!.reportTaskBegin(task),
 						end: (task) => macosBridge!.reportTaskEnd(task),
@@ -4798,7 +4830,7 @@ async function main(): Promise<void> {
 	const logRun = (message: string) => {
 		if (message.startsWith('{"type":"call"') && message.includes('"op":"exec"')) {
 			const call = JSON.parse(message) as { args?: { command?: unknown } };
-			log(`Running: ${String(call.args?.command)}`);
+			log(`Running: ${formatSummaryLine(String(call.args?.command ?? ""), 88)}`);
 		}
 	};
 	const address = new URL("/api/computer/connect", url!.replace(/^http/, "ws"));

@@ -15,6 +15,20 @@ final class OutpostCoreTests: XCTestCase {
 		let redacted = SecretRedactor.redact("Authorization: Bearer pimc_abc123.def_456 failed")
 		XCTAssertFalse(redacted.contains("abc123"))
 		XCTAssertTrue(redacted.contains("pimc_[REDACTED]"))
+
+		let headerRedacted = SecretRedactor.redact("curl -H 'Authorization: Basic dXNlcjpzZWNyZXQ=' --header=\"X-Api-Key: sk_live_abcdef\" https://api.test")
+		XCTAssertFalse(headerRedacted.contains("dXNlcjpzZWNyZXQ="))
+		XCTAssertFalse(headerRedacted.contains("sk_live_abcdef"))
+
+		let flagsRedacted = SecretRedactor.redact("cli -u alice:s3cr3t --password mypass --token 0123456789abcdef0123456789abcdef --api-key=YWJjZGVmZ2hpamts https://bot:ghp_12345678@github.com/org/repo")
+		XCTAssertFalse(flagsRedacted.contains("s3cr3t"))
+		XCTAssertFalse(flagsRedacted.contains("mypass"))
+		XCTAssertFalse(flagsRedacted.contains("0123456789abcdef0123456789abcdef"))
+		XCTAssertFalse(flagsRedacted.contains("YWJjZGVmZ2hpamts"))
+		XCTAssertFalse(flagsRedacted.contains("ghp_12345678"))
+		XCTAssertTrue(flagsRedacted.contains("github.com/org/repo"))
+
+		XCTAssertEqual(SecretRedactor.redact("git push -u origin main"), "git push -u origin main")
 	}
 
 	func testAuthenticatedLocalIPCAndDirectoryPermissions() throws {

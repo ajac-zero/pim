@@ -39,8 +39,8 @@ describe("codingThreadId", () => {
 		expect(ForgeCompletionWake.safeParse({ wakeId: completionWakeId(threadId, "op-1"), threadId, operationId: "op-1", outcome: "completed" }).success).toBe(true);
 		expect(ForgeCompletionWake.safeParse({ wakeId: "nope", threadId, operationId: "op-1", outcome: "completed" }).success).toBe(false);
 	});
-	it("describes exactly the six harnesses, and only amp needs no workspace pool", () => {
-		expect([...HARNESS_IDS]).toEqual(["pi", "claude-code", "codex", "antigravity", "mistral-vibe", "amp"]);
+	it("describes exactly the seven harnesses, and only amp needs no workspace pool", () => {
+		expect([...HARNESS_IDS]).toEqual(["pi", "claude-code", "codex", "antigravity", "muse", "mistral-vibe", "amp"]);
 		expect(HARNESS_IDS.filter((id) => !HARNESS_CAPABILITIES[id].requiresWorkspacePool)).toEqual(["amp"]);
 	});
 });

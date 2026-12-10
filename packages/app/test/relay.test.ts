@@ -806,4 +806,68 @@ describe("multi-device Outpost safety, uniqueness, and legacy compatibility", ()
 			cBeta.ws.terminate();
 		}
 	});
+
+	it("preserves Outpost capabilities, headless mode, and availability from hello and updates them on capabilities_update", async () => {
+		const u = await mk("rl-caps");
+		const mac = await app.relay.pairOutpost(u.principal, "Anibal MacBook", 2);
+		const ws = await wsOpen("/api/computer/connect", { Authorization: `Bearer ${mac.token}` });
+		try {
+			ws.send(
+				JSON.stringify({
+					type: "hello",
+					agent: "pim-computer",
+					hostname: "anibals-macbook",
+					platform: "darwin",
+					arch: "arm64",
+					user: "anibal",
+					root: "/Users/anibal/Projects",
+					browser: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+					screen: true,
+					desktop: true,
+					version: 2,
+					headless: false,
+					availability: "permission_blocked",
+					capabilities: {
+						files: { status: "enabled" },
+						desktop_read: { status: "permission_blocked", reason: "Screen Recording permission required" },
+						desktop_control: { status: "enabled" },
+					},
+				}),
+			);
+			const findMac = async () => (await app.relay.listOutposts(u.principal)).find((o) => o.id === mac.computerId);
+			await until(async () => Boolean((await findMac())?.info));
+			const initial = await findMac();
+			expect(initial?.info).toMatchObject({
+				platform: "darwin",
+				arch: "arm64",
+				headless: false,
+				availability: "permission_blocked",
+				capabilities: {
+					files: { status: "enabled" },
+					desktop_read: { status: "permission_blocked", reason: "Screen Recording permission required" },
+					desktop_control: { status: "enabled" },
+				},
+			});
+
+			// Live capability update when permission is granted or user pauses locally.
+			ws.send(
+				JSON.stringify({
+					type: "capabilities_update",
+					availability: "paused",
+					capabilities: {
+						files: { status: "temporarily_unavailable", reason: "Outpost access is paused locally" },
+						desktop_read: { status: "temporarily_unavailable", reason: "Outpost access is paused locally" },
+					},
+				}),
+			);
+			await until(async () => (await findMac())?.info?.availability === "paused");
+			const paused = await findMac();
+			expect(paused?.info?.capabilities?.files).toEqual({
+				status: "temporarily_unavailable",
+				reason: "Outpost access is paused locally",
+			});
+		} finally {
+			ws.terminate();
+		}
+	});
 });

@@ -27,6 +27,7 @@ final class OutpostAppController: ObservableObject {
 	private let stateMachine: OutpostStateMachine
 	private let desktopBridge: MacOSDesktopBridge
 	private let desktopDriver: MacOSDesktopDriver
+	private let streamHub: MacOSLiveStreamHub
 	private let receiptJournal: ReceiptJournal?
 	private var ipcServer: LocalIPCServer?
 	private var engineProcess: Process?
@@ -52,6 +53,7 @@ final class OutpostAppController: ObservableObject {
 		self.receiptJournal = try? ReceiptJournal(filePath: (base as NSString).appendingPathComponent("receipts.jsonl"))
 		self.desktopBridge = MacOSDesktopBridge()
 		self.desktopDriver = MacOSDesktopDriver(bridge: desktopBridge, stateMachine: stateMachine, journal: receiptJournal)
+		self.streamHub = MacOSLiveStreamHub(bridge: desktopBridge)
 
 		setupDirectories()
 		startIPCServer()
@@ -118,6 +120,9 @@ final class OutpostAppController: ObservableObject {
 
 	func disconnect(userBearerToken: String? = nil) async {
 		lastError = nil
+		let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: true)
+		desktopBridge.applyReleasePlan(plan)
+		await streamHub.stopAll()
 		stopEngine()
 		if let current = config {
 			do {
@@ -146,6 +151,8 @@ final class OutpostAppController: ObservableObject {
 		if isPaused {
 			let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: true)
 			desktopBridge.applyReleasePlan(plan)
+			let hub = self.streamHub
+			Task { await hub.stopAll() }
 		} else {
 			_ = desktopBridge.leaseManager.resumeFromPause()
 		}
@@ -158,6 +165,10 @@ final class OutpostAppController: ObservableObject {
 		desktopBridge.applyReleasePlan(plan)
 		stateMachine.setPaused(true)
 		stateMachine.setPaused(isPaused)
+		if isPaused {
+			let hub = self.streamHub
+			Task { await hub.stopAll() }
+		}
 		if let task = stateMachine.currentTask {
 			try? receiptJournal?.finish(
 				operationId: task.taskId,
@@ -241,6 +252,8 @@ final class OutpostAppController: ObservableObject {
 	}
 
 	func quit() {
+		let hub = self.streamHub
+		Task { await hub.stopAll() }
 		stopEngine()
 		ipcServer?.stop()
 		NSApplication.shared.terminate(nil)
@@ -279,8 +292,75 @@ final class OutpostAppController: ObservableObject {
 		let secretStore = self.secretStore
 		let desktopDriver = self.desktopDriver
 		let desktopBridge = self.desktopBridge
+		let streamHub = self.streamHub
 		let server = LocalIPCServer(socketPath: socketPath) { [weak self] request, _ in
 			switch request.method {
+			case "screen_open":
+				let check = stateMachine.checkExecution(
+					outpostId: stateMachine.currentConfig?.outpostId ?? "",
+					capability: .desktopStream,
+					expectedEpoch: nil
+				)
+				if case .denied(let code, let message) = check {
+					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: code, message: message))
+				}
+				let semaphore = DispatchSemaphore(value: 0)
+				var openedId: String?
+				var openErr: Error?
+				Task {
+					do {
+						openedId = try await streamHub.openSession()
+					} catch {
+						openErr = error
+					}
+					semaphore.signal()
+				}
+				semaphore.wait()
+				if let openErr {
+					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: "EACCES", message: openErr.localizedDescription))
+				}
+				return IPCResponse(id: request.id, ok: true, result: .object(["sessionId": .string(openedId ?? "")]))
+			case "screen_poll":
+				let sid = request.params?["sessionId"]?.stringValue ?? ""
+				let timeoutMs = Int(request.params?["timeoutMs"]?.intValue ?? 250)
+				let polled = streamHub.poll(sessionId: sid, timeoutMs: timeoutMs)
+				let frameObjs: [IPCJSONValue] = polled.frames.map { frame in
+					if frame.isBinary, let bin = frame.binary {
+						return .object(["kind": .string("binary"), "data": .string(bin.base64EncodedString())])
+					}
+					return .object(["kind": .string("text"), "data": .string(frame.text ?? "")])
+				}
+				return IPCResponse(
+					id: request.id,
+					ok: true,
+					result: .object([
+						"closed": .bool(polled.closed),
+						"frames": .array(frameObjs),
+					])
+				)
+			case "screen_input":
+				let sid = request.params?["sessionId"]?.stringValue ?? ""
+				let data = request.params?["data"]?.stringValue ?? ""
+				let accepted = streamHub.sendInput(sessionId: sid, json: data)
+				return IPCResponse(id: request.id, ok: true, result: .object(["accepted": .bool(accepted)]))
+			case "screen_close":
+				let sid = request.params?["sessionId"]?.stringValue ?? ""
+				let semaphore = DispatchSemaphore(value: 0)
+				Task {
+					await streamHub.closeSession(sessionId: sid)
+					semaphore.signal()
+				}
+				semaphore.wait()
+				return IPCResponse(id: request.id, ok: true, result: .object(["closed": .bool(true)]))
+			case "screen_clipboard":
+				let semaphore = DispatchSemaphore(value: 0)
+				var clip = ""
+				DispatchQueue.main.async {
+					clip = NSPasteboard.general.string(forType: .string) ?? ""
+					semaphore.signal()
+				}
+				semaphore.wait()
+				return IPCResponse(id: request.id, ok: true, result: .object(["text": .string(clip)]))
 			case "desktop_driver_call":
 				guard let cfg = stateMachine.currentConfig else {
 					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: "EACCES", message: "Outpost is not paired"))
@@ -365,6 +445,9 @@ final class OutpostAppController: ObservableObject {
 				return IPCResponse(id: request.id, ok: true, result: .object(["epoch": .int(Int64(stateMachine.currentEpoch))]))
 			case "pause":
 				stateMachine.setPaused(true)
+				let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: true)
+				desktopBridge.applyReleasePlan(plan)
+				Task { await streamHub.stopAll() }
 				Task { @MainActor [weak self] in
 					self?.isPaused = true
 					self?.refreshPublishedState()
@@ -401,6 +484,7 @@ final class OutpostAppController: ObservableObject {
 			Task { @MainActor [weak self] in
 				guard let self else { return }
 				self.desktopBridge.applyReleasePlan(self.desktopBridge.leaseManager.userTakeoverOrPause(pause: self.isPaused))
+				await self.streamHub.stopAll()
 				self.stateMachine.setSleeping(true)
 				self.refreshPublishedState()
 			}
@@ -415,6 +499,7 @@ final class OutpostAppController: ObservableObject {
 			Task { @MainActor [weak self] in
 				guard let self else { return }
 				self.desktopBridge.applyReleasePlan(self.desktopBridge.leaseManager.userTakeoverOrPause(pause: self.isPaused))
+				await self.streamHub.stopAll()
 				self.stateMachine.setLoggedOut(true)
 				self.refreshPublishedState()
 			}
@@ -431,6 +516,7 @@ final class OutpostAppController: ObservableObject {
 			Task { @MainActor [weak self] in
 				guard let self else { return }
 				self.desktopBridge.applyReleasePlan(self.desktopBridge.leaseManager.userTakeoverOrPause(pause: self.isPaused))
+				await self.streamHub.stopAll()
 				self.stateMachine.setScreenLocked(true)
 				self.refreshPublishedState()
 			}
@@ -456,6 +542,9 @@ final class OutpostAppController: ObservableObject {
 		process.executableURL = URL(fileURLWithPath: nodePath)
 		// Never pass the device token on argv or in env; the engine retrieves it over authenticated local IPC.
 		var args = [engineScript, "--url", cfg.pimOrigin, "--ipc-socket", socketPath]
+		if cfg.headless {
+			args.append("--headless")
+		}
 		if let primaryRoot = cfg.grantedRoots.first {
 			args += ["--root", primaryRoot]
 		}
@@ -463,6 +552,7 @@ final class OutpostAppController: ObservableObject {
 
 		var env = ProcessInfo.processInfo.environment
 		env.removeValue(forKey: "PIM_COMPUTER_TOKEN")
+		env.removeValue(forKey: "PIM_COMPUTER_TOKEN_FILE")
 		if let helperBin = resolveHelperBinary() {
 			env["PIM_MACOS_HELPER_BIN"] = helperBin
 		}

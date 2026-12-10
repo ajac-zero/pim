@@ -377,6 +377,78 @@ public final class MacOSDesktopBridge: @unchecked Sendable {
 		event.post(tap: .cghidEventTap)
 	}
 
+	/// Preempts any active agent desktop control lease when the signed-in owner interacts via the live viewer.
+	public func preemptAgentForViewerInput() {
+		if leaseManager.currentLease != nil {
+			let plan = leaseManager.userTakeoverOrPause(pause: false)
+			applyReleasePlan(plan)
+		}
+	}
+
+	/// Posts an owner interactive viewer pointer event (move, down, up, wheel) in Quartz coordinates.
+	public func postViewerPointerEvent(
+		phase: String,
+		button: MouseButtonKind,
+		quartzPoint: CGPoint,
+		deltaX: Int32 = 0,
+		deltaY: Int32 = 0
+	) {
+		guard PermissionInspector.hasAccessibilityAccess(prompt: false) else { return }
+		preemptAgentForViewerInput()
+		if phase == "wheel" {
+			if let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) {
+				event.post(tap: .cghidEventTap)
+			}
+			return
+		}
+		let cgButton: CGMouseButton = {
+			switch button {
+			case .left: return .left
+			case .right: return .right
+			case .middle: return .center
+			}
+		}()
+		let eventType: CGEventType = {
+			switch (phase, button) {
+			case ("down", .left): return .leftMouseDown
+			case ("up", .left): return .leftMouseUp
+			case ("down", .right): return .rightMouseDown
+			case ("up", .right): return .rightMouseUp
+			case ("down", .middle): return .otherMouseDown
+			case ("up", .middle): return .otherMouseUp
+			default: return .mouseMoved
+			}
+		}()
+		if let event = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: quartzPoint, mouseButton: cgButton) {
+			event.post(tap: .cghidEventTap)
+		}
+	}
+
+	/// Posts an owner interactive viewer keyboard event.
+	public func postViewerKeyEvent(keyCode: UInt16, down: Bool, flags: CGEventFlags = []) {
+		guard PermissionInspector.hasAccessibilityAccess(prompt: false) else { return }
+		preemptAgentForViewerInput()
+		if let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down) {
+			event.flags = flags
+			event.post(tap: .cghidEventTap)
+		}
+	}
+
+	/// Posts owner interactive viewer Unicode text input.
+	public func postViewerUnicodeText(_ text: String) {
+		guard PermissionInspector.hasAccessibilityAccess(prompt: false), !text.isEmpty else { return }
+		preemptAgentForViewerInput()
+		let utf16 = Array(text.utf16)
+		if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+			let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+		{
+			down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+			up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+			down.post(tap: .cghidEventTap)
+			up.post(tap: .cghidEventTap)
+		}
+	}
+
 	/// Immediately posts synthetic key-up and mouse-up events for everything in a takeover release plan.
 	public func applyReleasePlan(_ plan: TakeoverReleasePlan) {
 		guard PermissionInspector.hasAccessibilityAccess(prompt: false) else { return }

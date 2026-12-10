@@ -318,6 +318,7 @@ public final class MacOSLiveStreamSession: NSObject, SCStreamOutput, @unchecked 
 	private var codecEpoch: Int = 1
 	private var widthPx: Int = 0
 	private var heightPx: Int = 0
+	private var activeDisplay: DisplayDescriptor?
 	private var running = false
 
 	public init(
@@ -345,6 +346,7 @@ public final class MacOSLiveStreamSession: NSObject, SCStreamOutput, @unchecked 
 		let geometry = bridge.currentGeometry()
 		let desc = geometry.displays.first(where: { $0.id == scDisplay.displayID })
 			?? DisplayDescriptor(id: scDisplay.displayID, bounds: CGRect(x: 0, y: 0, width: scDisplay.width, height: scDisplay.height), backingScaleFactor: 1.0, isMain: true)
+		self.activeDisplay = desc
 		// Cap live stream encoding resolution to 2560×1600 matching web/src/lib/computer-screen.ts MAX_DESKTOP_PX.
 		let rawW = desc.backingPixelWidth
 		let rawH = desc.backingPixelHeight
@@ -421,6 +423,34 @@ public final class MacOSLiveStreamSession: NSObject, SCStreamOutput, @unchecked 
 			}
 		case "request_keyframe":
 			scheduler.requestKeyframe()
+		case "interactive_input":
+			guard let events = payload["events"] as? [[String: Any]] else { return }
+			let geometry = bridge.currentGeometry()
+			let display = activeDisplay ?? geometry.mainDisplay()
+			for ev in events {
+				let kind = ev["kind"] as? String ?? ""
+				if kind == "pointer", let display {
+					let phase = ev["phase"] as? String ?? "move"
+					let xNorm = (ev["x"] as? NSNumber)?.doubleValue ?? 0
+					let yNorm = (ev["y"] as? NSNumber)?.doubleValue ?? 0
+					let quartz = geometry.normalizedToQuartzPoint(xNormalized: xNorm, yNormalized: yNorm, display: display)
+					let btnStr = (ev["button"] as? String ?? "left").lowercased()
+					let button: MouseButtonKind = btnStr == "right" ? .right : (btnStr == "middle" ? .middle : .left)
+					let dx = Int32((ev["delta_x"] as? NSNumber)?.intValue ?? 0)
+					let dy = Int32((ev["delta_y"] as? NSNumber)?.intValue ?? 0)
+					bridge.postViewerPointerEvent(phase: phase, button: button, quartzPoint: quartz, deltaX: dx, deltaY: dy)
+				} else if kind == "key" {
+					let state = (ev["state"] as? String ?? "down").lowercased()
+					let keyName = (ev["key"] as? String) ?? (ev["code"] as? String) ?? ""
+					var parts = (ev["modifiers"] as? [String]) ?? []
+					if !keyName.isEmpty { parts.append(keyName) }
+					if let chord = MacOSKeyMap.parseChord(parts) {
+						bridge.postViewerKeyEvent(keyCode: chord.keyCode, down: state == "down", flags: chord.flags)
+					}
+				} else if kind == "text", let text = ev["text"] as? String {
+					bridge.postViewerUnicodeText(text)
+				}
+			}
 		default:
 			break
 		}
@@ -436,6 +466,128 @@ public final class MacOSLiveStreamSession: NSObject, SCStreamOutput, @unchecked 
 	private func drainOutbound() {
 		while let next = scheduler.dequeueNext() {
 			onOutbound(next)
+		}
+	}
+}
+
+/// Manages active on-demand macOS live stream sessions for local IPC polling with strict control priority
+/// and bounded video buffering (never continuous surveillance when idle).
+public final class MacOSLiveStreamHub: @unchecked Sendable {
+	private final class SessionBox {
+		let session: MacOSLiveStreamSession
+		var controlQueue: [String] = []
+		var videoQueue: [Data] = []
+		var closed = false
+
+		init(session: MacOSLiveStreamSession) {
+			self.session = session
+		}
+	}
+
+	private let bridge: MacOSDesktopBridge
+	private let maxBufferedVideoFrames: Int
+	private let condition = NSCondition()
+	private var sessions: [String: SessionBox] = [:]
+
+	public init(bridge: MacOSDesktopBridge, maxBufferedVideoFrames: Int = 6) {
+		self.bridge = bridge
+		self.maxBufferedVideoFrames = max(1, maxBufferedVideoFrames)
+	}
+
+	public func openSession(displayId: CGDirectDisplayID? = nil) async throws -> String {
+		let sessionId = UUID().uuidString
+		let session = MacOSLiveStreamSession(sessionId: sessionId, bridge: bridge) { [weak self] message in
+			self?.enqueue(sessionId: sessionId, message: message)
+		}
+		condition.lock()
+		sessions[sessionId] = SessionBox(session: session)
+		condition.unlock()
+		do {
+			try await session.start(displayId: displayId)
+			return sessionId
+		} catch {
+			condition.lock()
+			sessions.removeValue(forKey: sessionId)
+			condition.broadcast()
+			condition.unlock()
+			throw error
+		}
+	}
+
+	public func enqueue(sessionId: String, message: OutboundStreamMessage) {
+		condition.lock()
+		defer {
+			condition.broadcast()
+			condition.unlock()
+		}
+		guard let box = sessions[sessionId], !box.closed else { return }
+		switch message {
+		case .control(let text):
+			box.controlQueue.append(text)
+		case .video(_, _, let packet):
+			if box.videoQueue.count >= maxBufferedVideoFrames {
+				box.videoQueue.removeFirst(box.videoQueue.count - maxBufferedVideoFrames + 1)
+			}
+			box.videoQueue.append(packet)
+		}
+	}
+
+	public func poll(sessionId: String, timeoutMs: Int = 250) -> (closed: Bool, frames: [(isBinary: Bool, text: String?, binary: Data?)]) {
+		let deadline = Date().addingTimeInterval(Double(max(10, min(timeoutMs, 2000))) / 1000.0)
+		condition.lock()
+		defer { condition.unlock() }
+		while let box = sessions[sessionId], !box.closed, box.controlQueue.isEmpty, box.videoQueue.isEmpty {
+			if !condition.wait(until: deadline) {
+				break
+			}
+		}
+		guard let box = sessions[sessionId] else {
+			return (true, [])
+		}
+		var out: [(isBinary: Bool, text: String?, binary: Data?)] = []
+		// Control messages ALWAYS drain before video frames.
+		for text in box.controlQueue {
+			out.append((false, text, nil))
+		}
+		box.controlQueue.removeAll(keepingCapacity: true)
+		for packet in box.videoQueue {
+			out.append((true, nil, packet))
+		}
+		box.videoQueue.removeAll(keepingCapacity: true)
+		return (box.closed, out)
+	}
+
+	public func sendInput(sessionId: String, json: String) -> Bool {
+		condition.lock()
+		let box = sessions[sessionId]
+		condition.unlock()
+		guard let box, !box.closed else { return false }
+		box.session.handleViewerControl(json)
+		return true
+	}
+
+	public func closeSession(sessionId: String) async {
+		condition.lock()
+		let box = sessions.removeValue(forKey: sessionId)
+		box?.closed = true
+		condition.broadcast()
+		condition.unlock()
+		if let box {
+			await box.session.stop()
+		}
+	}
+
+	public func stopAll() async {
+		condition.lock()
+		let all = Array(sessions.values)
+		sessions.removeAll()
+		for box in all {
+			box.closed = true
+		}
+		condition.broadcast()
+		condition.unlock()
+		for box in all {
+			await box.session.stop()
 		}
 	}
 }

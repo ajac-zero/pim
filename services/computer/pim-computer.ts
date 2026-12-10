@@ -1693,8 +1693,10 @@ export async function runCommand(
 	const { StringDecoder } = await import("node:string_decoder");
 	const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
 	const base = { ...process.env };
-	delete base.PIM_COMPUTER_TOKEN;
-	delete base.PIM_COMPUTER_TOKEN_FILE;
+	if (process.platform === "darwin" || process.env.PIM_COMPUTER_BACKEND === "pimos") {
+		delete base.PIM_COMPUTER_TOKEN;
+		delete base.PIM_COMPUTER_TOKEN_FILE;
+	}
 	for (const name of unset ?? []) delete base[name];
 	const child = spawn(shell, ["-lc", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...base, ...env, PIM_WORKSPACE: root } });
 	const taskId = `exec-${randomUUID()}`;
@@ -4118,10 +4120,13 @@ async function main(): Promise<void> {
 		console.log(USAGE);
 		process.exit(values.help ? 0 : 1);
 	}
-	// Keep the raw device credential out of child shells, terminals, and apps; preserve token-file marker for service supervision.
+	// Keep the raw device credential out of child shells, terminals, and apps on PimOS and macOS Outposts
+	// (Linux host computers still allow `pim-deploy` to inherit PIM_COMPUTER_TOKEN for broker deploys).
 	const hadTokenFile = Boolean(tokenFile);
-	delete process.env.PIM_COMPUTER_TOKEN;
-	if (env.PIM_COMPUTER_BACKEND === "pimos" || isDarwin) delete process.env.PIM_COMPUTER_TOKEN_FILE;
+	if (env.PIM_COMPUTER_BACKEND === "pimos" || isDarwin) {
+		delete process.env.PIM_COMPUTER_TOKEN;
+		delete process.env.PIM_COMPUTER_TOKEN_FILE;
+	}
 	if (env.PIM_COMPUTER_BACKEND && !["host", "unkernel", "pimos"].includes(env.PIM_COMPUTER_BACKEND)) throw new Error("PIM_COMPUTER_BACKEND must be host, unkernel or pimos");
 	const backend = env.PIM_COMPUTER_BACKEND === "unkernel" || env.PIM_COMPUTER_BACKEND === "pimos" ? env.PIM_COMPUTER_BACKEND : undefined;
 	const controlModule = await import("./outpost-control.ts").catch(() => null);
@@ -4172,7 +4177,7 @@ async function main(): Promise<void> {
 		if (cuaImage && !spacesdTokenFile) log(`cua-spacesd is here, but none of ${tokenFiles.join(", ")} is readable: the desktop won't stream, and the agents can't use its apps.`);
 	}
 	const spacesd = values.spacesd ?? env.PIM_SPACESD_URL ?? "http://127.0.0.1:3211";
-	const screen = !isDarwin && !owned && spacesdTokenFile ? spacesdScreen(spacesd, spacesdTokenFile) : undefined;
+	const linuxScreen = !isDarwin && !owned && spacesdTokenFile ? spacesdScreen(spacesd, spacesdTokenFile) : undefined;
 	const linuxDriver = !isDarwin && !owned && spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
 	// Triggers' observers, like apps, outlast a dropped connection until the space's lease ends, and end with this process.
 	const triggers = owned ? null : await loadTriggers({ url, token: token!, stateDir: path.join(os.homedir(), ".pim-computer"), root, log });
@@ -4224,12 +4229,15 @@ async function main(): Promise<void> {
 				headless,
 				grantedRoots,
 				permissions: { ...macPermissions, chromePath: chrome ?? macPermissions.chromePath },
-				desktopSupported: !headless && (isDarwin ? Boolean(ipcSocket) : Boolean(screen || linuxDriver || desktop || displays)),
+				desktopSupported: !headless && (isDarwin ? Boolean(ipcSocket) : Boolean(linuxScreen || linuxDriver || desktop || displays)),
 				terminalSupported: Boolean(managed?.terminals || pimos?.terminals || macosTerminals),
 				appsSupported: !managed,
 				triggersSupported: triggers !== null,
 			})
 		: undefined;
+	const screen = isDarwin && !owned && !headless && ipcSocket && macosModule
+		? macosModule.createMacOSScreenHost(ipcSocket, control)
+		: linuxScreen;
 	const driver = isDarwin && !owned && !headless && ipcSocket && macosModule
 		? macosModule.createMacOSDesktopDriver(ipcSocket, control)
 		: linuxDriver;

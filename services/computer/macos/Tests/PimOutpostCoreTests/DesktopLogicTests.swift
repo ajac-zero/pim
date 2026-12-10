@@ -229,4 +229,24 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertTrue(paused.isError)
 		XCTAssertTrue(paused.content.first?.text?.contains("outpost_paused") == true)
 	}
+
+	func testLiveStreamSessionControlAndHubUnknownSessionHandling() async {
+		let bridge = MacOSDesktopBridge()
+		let scheduler = MediaStreamScheduler(maxInFlightFrames: 2, maxMessageBytes: 1024)
+		let session = MacOSLiveStreamSession(sessionId: "s-ctl", bridge: bridge, scheduler: scheduler) { _ in }
+		XCTAssertEqual(scheduler.enqueueVideo(sequence: 1, keyframe: true, packet: Data([1, 2])), .queued)
+		_ = scheduler.dequeueNext()
+		session.handleViewerControl("{\"type\":\"request_keyframe\",\"payload\":{\"session_id\":\"s-ctl\"}}")
+		XCTAssertTrue(scheduler.needsKeyframe)
+		session.handleViewerControl("{\"type\":\"frame_ack\",\"payload\":{\"sequence\":1}}")
+		XCTAssertEqual(scheduler.enqueueVideo(sequence: 2, keyframe: true, packet: Data([3, 4])), .queued)
+		XCTAssertFalse(scheduler.needsKeyframe)
+
+		let hub = MacOSLiveStreamHub(bridge: bridge, maxBufferedVideoFrames: 2)
+		let unknownPoll = hub.poll(sessionId: "does-not-exist", timeoutMs: 20)
+		XCTAssertTrue(unknownPoll.closed)
+		XCTAssertTrue(unknownPoll.frames.isEmpty)
+		XCTAssertFalse(hub.sendInput(sessionId: "does-not-exist", json: "{}"))
+		await hub.stopAll()
+	}
 }

@@ -4,7 +4,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { callMacOSIPC, createMacOSDesktopDriver, createMacOSTerminals, verifySecureIPCDir } from "../macos-outpost.ts";
+import { callMacOSIPC, createMacOSDesktopDriver, createMacOSScreenHost, createMacOSTerminals, verifySecureIPCDir } from "../macos-outpost.ts";
 import { isDisallowedAutoRoot, LocalReceiptJournal, OutpostControl, redactSecrets } from "../outpost-control.ts";
 import { Link, type Machine, runCommand } from "../pim-computer.ts";
 
@@ -245,6 +245,118 @@ describe("Authenticated local Unix domain socket IPC client", () => {
 			}
 		} finally {
 			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+
+	it("streams rcdp.v2 text and binary frames over createMacOSScreenHost, forwards viewer input, and enforces pause", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "pim-scr-"));
+		const sockPath = path.join(base, "outpost.sock");
+		try {
+			await fs.chmod(base, 0o700);
+			const receivedInputs: string[] = [];
+			let closedOnServer = false;
+			let pollCount = 0;
+			const binaryPayload = Buffer.from([0x72, 0x63, 0x64, 0x70, 0x02, 0x01, 0x02, 0x03]);
+			const server = net.createServer((socket) => {
+				let buf = "";
+				socket.on("data", (chunk) => {
+					buf += chunk.toString("utf8");
+					const nl = buf.indexOf("\n");
+					if (nl < 0) return;
+					const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string; params?: Record<string, unknown> };
+					if (req.method === "screen_open") {
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { sessionId: "sess-1" } })}\n`);
+					} else if (req.method === "screen_poll") {
+						pollCount += 1;
+						if (pollCount === 1) {
+							socket.end(
+								`${JSON.stringify({
+									id: req.id,
+									ok: true,
+									result: {
+										closed: false,
+										frames: [
+											{ kind: "text", data: JSON.stringify({ type: "hello", payload: { protocol: "rcdp.v2" } }) },
+											{ kind: "binary", data: binaryPayload.toString("base64") },
+										],
+									},
+								})}\n`,
+							);
+						} else {
+							socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { closed: true, frames: [] } })}\n`);
+						}
+					} else if (req.method === "screen_input") {
+						receivedInputs.push(String(req.params?.data ?? ""));
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { accepted: true } })}\n`);
+					} else if (req.method === "screen_close") {
+						closedOnServer = true;
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { closed: true } })}\n`);
+					} else if (req.method === "screen_clipboard") {
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { text: "from-mac-clipboard" } })}\n`);
+					}
+				});
+			});
+			await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+			try {
+				const control = new OutpostControl({
+					outpostId: "pc_mac1",
+					platform: "darwin",
+					grantedRoots: [root],
+					permissions: { screenRecording: true, accessibility: true, chromePath: null },
+					desktopSupported: true,
+				});
+				const screen = createMacOSScreenHost(sockPath, control);
+				const messages: (string | Uint8Array)[] = [];
+				let closedCount = 0;
+				const ch = await screen.open(
+					(msg) => messages.push(msg),
+					() => {
+						closedCount += 1;
+					},
+				);
+				ch.send(JSON.stringify({ type: "frame_ack", payload: { sequence: 1 } }));
+				await new Promise((r) => setTimeout(r, 150));
+				expect(messages.length).toBe(2);
+				expect(typeof messages[0]).toBe("string");
+				expect(JSON.parse(messages[0] as string).type).toBe("hello");
+				expect(messages[1]).toBeInstanceOf(Uint8Array);
+				expect(Buffer.from(messages[1] as Uint8Array).equals(binaryPayload)).toBe(true);
+				expect(receivedInputs).toEqual([JSON.stringify({ type: "frame_ack", payload: { sequence: 1 } })]);
+				expect(closedCount).toBe(1);
+				expect(await screen.clipboard()).toBe("from-mac-clipboard");
+				ch.close();
+				expect(closedOnServer).toBe(false);
+
+				// Paused Outpost refuses new live stream sessions immediately.
+				control.setPaused(true);
+				await expect(screen.open(() => {}, () => {})).rejects.toThrow(/paused/i);
+			} finally {
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+			}
+		} finally {
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("Credential isolation across Linux host vs macOS/PimOS", () => {
+	it.runIf(process.platform === "linux")("preserves PIM_COMPUTER_TOKEN for Linux host pim-deploy while stripping it under PIM_COMPUTER_BACKEND=pimos", async () => {
+		const prevToken = process.env.PIM_COMPUTER_TOKEN;
+		const prevBackend = process.env.PIM_COMPUTER_BACKEND;
+		try {
+			process.env.PIM_COMPUTER_TOKEN = "pimc_linux_host_deploy";
+			delete process.env.PIM_COMPUTER_BACKEND;
+			const hostRes = await runCommand({ command: 'printf "%s" "${PIM_COMPUTER_TOKEN:-unset}"' }, root, root);
+			expect(hostRes.stdout).toBe("pimc_linux_host_deploy");
+
+			process.env.PIM_COMPUTER_BACKEND = "pimos";
+			const pimosRes = await runCommand({ command: 'printf "%s" "${PIM_COMPUTER_TOKEN:-unset}"' }, root, root);
+			expect(pimosRes.stdout).toBe("unset");
+		} finally {
+			if (prevToken === undefined) delete process.env.PIM_COMPUTER_TOKEN;
+			else process.env.PIM_COMPUTER_TOKEN = prevToken;
+			if (prevBackend === undefined) delete process.env.PIM_COMPUTER_BACKEND;
+			else process.env.PIM_COMPUTER_BACKEND = prevBackend;
 		}
 	});
 });

@@ -17,7 +17,7 @@ import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { type GuestPty, GuestTerminals } from "./guest-terminal.ts";
 import type { OutpostControl, OutpostPermissions } from "./outpost-control.ts";
-import type { DriverHost, DriverResult } from "./pim-computer.ts";
+import type { DriverHost, DriverResult, ScreenChannel, ScreenHost } from "./pim-computer.ts";
 
 export type NativeFileConflict = {
 	readonly error: "conflict";
@@ -303,6 +303,87 @@ export function createMacOSDesktopDriver(ipcSocketPath: string, control?: Outpos
 				content: Array.isArray(reply.result.content) ? reply.result.content : [],
 				...(reply.result.isError === true ? { isError: true } : {}),
 			};
+		},
+	};
+}
+
+type PolledScreenFrame = { readonly kind?: string; readonly data?: string };
+
+/**
+ * Live desktop stream host backed by the native macOS Swift app's ScreenCaptureKit + VideoToolbox
+ * H.264 `MacOSLiveStreamHub` over the authenticated `0700` Unix domain socket. Produces the exact
+ * `rcdp.v2` text/binary frames expected by `web/src/lib/computer-screen.ts`, stops capture
+ * immediately on close or pause, and never depends on Linux `displayd` or `cua-spacesd`.
+ */
+export function createMacOSScreenHost(ipcSocketPath: string, control?: OutpostControl): ScreenHost {
+	return {
+		async open(onMessage: (data: string | Uint8Array) => void, onClose: () => void): Promise<ScreenChannel> {
+			const denial = control?.checkCall("screen_open", {});
+			if (denial) {
+				throw Object.assign(new Error(denial.message), { code: denial.code });
+			}
+			const opened = await callMacOSIPC<{ sessionId?: string }>(ipcSocketPath, "screen_open", {}, 15_000);
+			if (!opened.ok || !opened.result?.sessionId) {
+				throw Object.assign(
+					new Error(opened.error?.message ?? "Native macOS live stream could not open"),
+					{ code: opened.error?.code ?? "EACCES" },
+				);
+			}
+			const sessionId = opened.result.sessionId;
+			let closed = false;
+			const finish = () => {
+				if (closed) return;
+				closed = true;
+				onClose();
+			};
+			void (async () => {
+				while (!closed) {
+					try {
+						const polled = await callMacOSIPC<{ closed?: boolean; frames?: PolledScreenFrame[] }>(
+							ipcSocketPath,
+							"screen_poll",
+							{ sessionId, timeoutMs: 250 },
+							10_000,
+						);
+						if (!polled.ok || !polled.result) {
+							finish();
+							return;
+						}
+						for (const frame of polled.result.frames ?? []) {
+							if (closed) return;
+							if (frame.kind === "binary" && typeof frame.data === "string") {
+								onMessage(new Uint8Array(Buffer.from(frame.data, "base64")));
+							} else if (frame.kind === "text" && typeof frame.data === "string") {
+								onMessage(frame.data);
+							}
+						}
+						if (polled.result.closed) {
+							finish();
+							return;
+						}
+					} catch {
+						finish();
+						return;
+					}
+				}
+			})();
+			return {
+				send(data: string) {
+					if (closed) return;
+					void callMacOSIPC(ipcSocketPath, "screen_input", { sessionId, data }, 5_000).catch(() => undefined);
+				},
+				close() {
+					if (closed) return;
+					closed = true;
+					void callMacOSIPC(ipcSocketPath, "screen_close", { sessionId }, 5_000).catch(() => undefined);
+					onClose();
+				},
+			};
+		},
+		async clipboard(): Promise<string> {
+			const reply = await callMacOSIPC<{ text?: string }>(ipcSocketPath, "screen_clipboard", {}, 5_000).catch(() => null);
+			if (reply?.ok && typeof reply.result?.text === "string") return reply.result.text;
+			return process.platform === "darwin" ? readMacOSClipboard() : "";
 		},
 	};
 }

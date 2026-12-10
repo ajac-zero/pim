@@ -628,6 +628,25 @@ describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 
 const hasPython3 = spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0;
 
+async function waitForPtyMatch(
+	terminals: ReturnType<typeof createMacOSTerminals>,
+	id: string,
+	pattern: RegExp,
+	timeoutMs = 5_000,
+): Promise<string> {
+	let output = "";
+	let offset = 0;
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const page = await terminals.read(id, offset);
+		output += Buffer.from(page.data, "base64").toString("utf8");
+		offset = page.offset;
+		if (pattern.test(output)) break;
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	return output;
+}
+
 describe("Interactive PTY terminal support via createMacOSTerminals", () => {
 	it.runIf(hasPython3)("opens, writes, reads, and closes a real POSIX PTY session without leaking credentials or helper paths", async () => {
 		const terminals = createMacOSTerminals(root, {
@@ -642,19 +661,12 @@ describe("Interactive PTY terminal support via createMacOSTerminals", () => {
 			await terminals.input(
 				id,
 				1,
-				'printf "OUTPOST_PTY_%s:%s:%s:%s\\n" "RES" "${PIM_COMPUTER_TOKEN:-unset}" "${PIM_MACOS_HELPER_BIN:-unset}" "${PIM_OUTPOST_IPC_SOCKET:-unset}"\n',
+				'printf "OUTPOST_PTY_%s:%s:%s:%s:%s\\n" "RES" "${PIM_COMPUTER_TOKEN:-unset}" "${PIM_MACOS_HELPER_BIN:-unset}" "${PIM_OUTPOST_IPC_SOCKET:-unset}" "END"\n',
 				80,
 				24,
 			);
-			let output = "";
-			let offset = 0;
-			for (let i = 0; i < 40 && !output.includes("OUTPOST_PTY_RES:"); i++) {
-				const page = await terminals.read(id, offset);
-				output += Buffer.from(page.data, "base64").toString("utf8");
-				offset = page.offset;
-				if (!output.includes("OUTPOST_PTY_RES:")) await new Promise((r) => setTimeout(r, 50));
-			}
-			expect(output).toContain("OUTPOST_PTY_RES:unset:unset:unset");
+			const output = await waitForPtyMatch(terminals, id, /OUTPOST_PTY_RES:[^\r\n]*:END/);
+			expect(output).toContain("OUTPOST_PTY_RES:unset:unset:unset:END");
 			expect(output).not.toContain("pimc_must_not_leak");
 			expect(output).not.toContain("must-not-leak-helper");
 			expect(output).not.toContain("must-not-leak.sock");
@@ -680,19 +692,13 @@ describe("Interactive PTY terminal support via createMacOSTerminals", () => {
 			await terminals.input(
 				id,
 				1,
-				'case foo in foo) printf "PTY_FISH_OK:%s\\n" "${PIM_COMPUTER_TOKEN:-unset}" ;; esac\n',
+				'case foo in foo) printf "PTY_%s:%s:%s\\n" "FISH_OK" "${PIM_COMPUTER_TOKEN:-unset}" "DONE" ;; esac\n',
 				80,
 				24,
 			);
-			let output = "";
-			let offset = 0;
-			for (let i = 0; i < 40 && !output.includes("PTY_FISH_OK:"); i++) {
-				const page = await terminals.read(id, offset);
-				output += Buffer.from(page.data, "base64").toString("utf8");
-				offset = page.offset;
-				if (!output.includes("PTY_FISH_OK:")) await new Promise((r) => setTimeout(r, 50));
-			}
-			expect(output).toContain("PTY_FISH_OK:unset");
+			const output = await waitForPtyMatch(terminals, id, /PTY_FISH_OK:[^\r\n]*:DONE/);
+			expect(output).toContain("PTY_FISH_OK:unset:DONE");
+			expect(output).not.toContain("fish: Unexpected");
 			expect(output).not.toContain("pimc_must_not_leak_pty_fish");
 		} finally {
 			await terminals.closeAll();

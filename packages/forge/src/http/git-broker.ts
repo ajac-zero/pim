@@ -2,7 +2,7 @@
 // A sandbox holds only a `pimgit_` token. Every request is checked against PostgreSQL (the thread's nonce and state, the owner not suspended). A push targets its generated branch or an explicitly authorized existing PR head, never the default branch or a deletion, and is recorded on the thread.
 import { createHash, randomUUID } from "node:crypto";
 import { MAX_FETCH_RESPONSE_BYTES, MAX_UPLOAD_REQUEST_BYTES, askWithRetries } from "@pim/coding/git-broker/routes";
-import { parseReceivePackRequest } from "@pim/coding/git-broker/broker";
+import { GitBrokerError, isReceivePackAuthProbe, parseReceivePackRequest, readRequestBytesCapped } from "@pim/coding/git-broker/broker";
 import { type Row } from "../db";
 import { type ForgeStore, ownBranch } from "../store";
 import { ForgeError } from "../errors";
@@ -81,8 +81,16 @@ export function gitBroker(d: GitBrokerDeps): Handler {
 				op = "write";
 				return await receive(d, doFetch, req, repo, token);
 			} else return json(404, { error: "No such git route", code: "not_found" });
-			const sent = req.method === "POST" ? new Uint8Array(await req.arrayBuffer()) : undefined;
-			if (sent && sent.length > (d.maxRequestBytes ?? MAX_UPLOAD_REQUEST_BYTES)) return json(413, { error: "The request is too big", code: "push_refused" });
+			// A fetch's negotiation body is read capped while it arrives, never whole first.
+			let sent: Uint8Array | undefined;
+			if (req.method === "POST") {
+				try {
+					sent = await readRequestBytesCapped(req, d.maxRequestBytes ?? MAX_UPLOAD_REQUEST_BYTES);
+				} catch (e) {
+					if (e instanceof GitBrokerError && e.status === 413) return json(413, { error: "The request is too big", code: "push_refused" });
+					throw e;
+				}
+			}
 			return await proxy(d, doFetch, req, (await storeOf(d, who.ownerId).get(who.threadId))!.repo, op, target, sent);
 		} catch (e) {
 			// A refusal from git's side reads best as a plain status: the sandbox's git prints it.
@@ -142,8 +150,23 @@ async function receive(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, re
 	if (req.headers.get("content-type") !== "application/x-git-receive-pack-request" || req.headers.has("content-encoding")) throw new ForgeError("invalid", "The broker takes uncompressed git receive-pack requests only");
 	const max = d.maxPushBytes ?? MAX_PUSH_BYTES;
 	if (Number(req.headers.get("content-length") ?? 0) > max) return json(413, { error: "The push is too big", code: "push_refused" });
-	const body = new Uint8Array(await req.arrayBuffer());
-	if (body.length > max) return json(413, { error: "The push is too big", code: "push_refused" });
+	// Authenticate against the live thread before any costly body is consumed: this checks the
+	// credential is a push credential for this repository (live, unrevoked, unsuspended).
+	await d.credentials.verifyGit(token, { repo, op: "advertise-push" });
+	// The body is read capped while it arrives, so a chunked push past the limit is refused
+	// without ever being held whole.
+	let body: Uint8Array;
+	try {
+		body = await readRequestBytesCapped(req, max);
+	} catch (e) {
+		if (e instanceof GitBrokerError && e.status === 413) return json(413, { error: "The push is too big", code: "push_refused" });
+		throw e;
+	}
+	// git's exact 4-byte authentication probe (see isReceivePackAuthProbe): the caller is already
+	// admitted above, and the probe asks for no ref change, so it is answered empty here: nothing
+	// forwarded upstream and no push recorded. A flush plus trailing data is not a probe and falls
+	// through to be refused as a malformed push below.
+	if (isReceivePackAuthProbe(body)) return new Response(new Uint8Array(0), { status: 200, headers: { "content-type": "application/x-git-receive-pack-result" } });
 	const commands = pushCommands(body);
 	// One branch at a time: create or update the generated branch, or update an authorized existing PR head.
 	if (commands.length !== 1) throw new ForgeError("push_refused", "A push updates exactly one branch");

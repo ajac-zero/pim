@@ -1,7 +1,7 @@
 import { type RepoRef, GitBrokerError, listBranchesOverGit, readCapped } from "./broker";
 import { GiteaConnection } from "./gitea-connection";
 import type { Fetch } from "./github-app";
-import { MAX_COMPARE_CHARS, type GitAccess, type GitCredential, type GitProvider, type ProviderInstance, type PullRequestInput } from "./provider";
+import { MAX_COMPARE_CHARS, type GitAccess, type GitCredential, type GitProvider, type ProviderInstance, providerGitError, type PullRequestInput } from "./provider";
 
 /**
  * A Gitea instance, through the one account Pim is connected as
@@ -136,15 +136,19 @@ export class GiteaProvider implements GitProvider {
 	async createPullRequest({ repo, head, base, title, body }: PullRequestInput): Promise<{ url: string; number: number }> {
 		const response = await this.#api(repo, "/pulls", { method: "POST", body: JSON.stringify({ head, base, title, body }) });
 		if (response.ok) return pullRequestOf(await response.json());
+		// Read the refusal once, capped, and classify it before any recovery: if no verified
+		// duplicate is found, this (sanitized) refusal is what the caller sees.
+		const refusal = providerGitError({ operation: `opening a pull request on ${repo.fullName}`, provider: this.instance.label, status: response.status, bodyText: await readCapped(response, 16_384).catch(() => null), headers: response.headers });
 		if (response.status === 409 || response.status === 422) {
 			const listed = await this.#api(repo, "/pulls?state=open&limit=50");
 			if (listed.ok) {
-				const open = (await listed.json()) as { head?: { ref?: unknown }; base?: { ref?: unknown }; html_url?: unknown; number?: unknown }[];
-				const existing = Array.isArray(open) ? open.find((pull) => pull.head?.ref === head && pull.base?.ref === base) : undefined;
+				const open = (await listed.json()) as { state?: unknown; head?: { ref?: unknown }; base?: { ref?: unknown }; html_url?: unknown; number?: unknown }[];
+				// Adopt only an open one verified from this head into this base, at its own URL.
+				const existing = Array.isArray(open) ? open.find((pull) => pull.head?.ref === head && pull.base?.ref === base && (pull.state === undefined || pull.state === "open") && pull.html_url === `${this.repoUrl(repo)}/pull/${pull.number}`) : undefined;
 				if (existing) return pullRequestOf(existing);
 			}
 		}
-		throw new GitBrokerError(502, `Gitea answered HTTP ${response.status} when opening a pull request on ${repo.fullName}`);
+		throw refusal;
 	}
 }
 

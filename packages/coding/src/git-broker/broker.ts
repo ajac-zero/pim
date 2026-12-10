@@ -41,11 +41,130 @@ export type RepoRef = { readonly owner: string; readonly name: string; readonly 
 
 /** A request the broker refuses, with the HTTP status it answers with; the message holds no secret. */
 export class GitBrokerError extends HttpError {
-	override readonly name = "GitBrokerError";
+	override readonly name: string = "GitBrokerError";
 }
 
 /** A push GitHub refused because the branch has commits the push doesn't: it moved while the push was made. */
 export class BranchMovedError extends GitBrokerError {}
+
+/**
+ * What a git host's refusal means, in the few kinds a caller can act on:
+ * `validation` (the request itself, e.g. GitHub's 422), `permission`
+ * (credentials, installation or setup), `rate_limit` (try again later),
+ * `transient` (the host or the way to it failed for now) and `internal`
+ * (anything else the host answered).
+ */
+export type ProviderErrorCategory = "validation" | "permission" | "rate_limit" | "transient" | "internal";
+
+/** The safe, bounded facts about a git host's refusal that an API may show. No raw upstream body, header or credential is ever carried here. */
+export type ProviderErrorInfo = {
+	/** What was being attempted, in the caller's words, such as `opening a pull request on acme/demo`. */
+	readonly operation: string;
+	/** The host's display label, such as `GitHub`. */
+	readonly provider: string;
+	/** The HTTP status the host answered, or null when it couldn't be reached at all. */
+	readonly upstreamStatus: number | null;
+	readonly category: ProviderErrorCategory;
+	/** Short, sanitized validation messages the host sent in its structured error fields; secret-bearing text is dropped, never shown. */
+	readonly details: readonly string[];
+	/** How long the host asked the caller to wait before trying again, in ms, when it said. */
+	readonly retryAfterMs: number | null;
+	/** The host's request identifier for its logs, when it sent a plain one. */
+	readonly requestId: string | null;
+};
+
+const providerStatus: Record<ProviderErrorCategory, number> = { validation: 422, permission: 403, rate_limit: 429, transient: 502, internal: 502 };
+
+/**
+ * A git host's refusal, classified once where the answer is read. The
+ * message is built only from the operation, the host's label, its status
+ * and sanitized structured details, so it is safe to show a caller; callers
+ * that need the kind read `providerError`. Token minting failures are not
+ * this: they keep their own sanitized error and never reach here.
+ */
+export class ProviderGitError extends GitBrokerError {
+	override readonly name = "ProviderGitError";
+	readonly providerError: ProviderErrorInfo;
+	constructor(info: ProviderErrorInfo, message: string) {
+		super(providerStatus[info.category], message);
+		this.providerError = info;
+	}
+}
+
+const SECRET_BEARING = /ghs_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|Bearer\s+\S+|Authorization|PRIVATE KEY|access[_-]?token|token\s*[:=]|client[_-]?secret/i;
+
+/** One upstream message made safe to show: printable, single-spaced, bounded, and dropped whole when it bears a secret. */
+function cleanDetail(text: string): string | null {
+	if (SECRET_BEARING.test(text)) return null;
+	const cleaned = text.replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim().slice(0, 240);
+	return cleaned === "" ? null : cleaned;
+}
+
+/** The structured messages in a host's error body (GitHub's `message` and `errors[].message`, Gitea's `message`), each made safe; anything unparseable yields none. */
+function errorDetails(bodyText: string | null | undefined): string[] {
+	if (!bodyText) return [];
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(bodyText.slice(0, 16_384));
+	} catch {
+		return [];
+	}
+	if (!parsed || typeof parsed !== "object") return [];
+	const out: string[] = [];
+	const take = (value: unknown) => {
+		if (typeof value !== "string" || out.length >= 5) return;
+		const cleaned = cleanDetail(value);
+		if (cleaned && !out.includes(cleaned)) out.push(cleaned);
+	};
+	const record = parsed as { message?: unknown; errors?: unknown };
+	take(record.message);
+	if (Array.isArray(record.errors)) for (const entry of record.errors) take((entry as { message?: unknown } | null)?.message);
+	return out;
+}
+
+/** `response`'s Retry-After (seconds or a date), or the wait until its rate limit resets, in ms; null when it didn't say either. */
+function retryAfterMsOf(headers: Headers, now: number): number | null {
+	const after = headers.get("Retry-After");
+	if (after) {
+		const seconds = Number(after);
+		if (Number.isFinite(seconds)) return Math.max(0, Math.min(seconds * 1000, 3_600_000));
+		const date = Date.parse(after);
+		if (!Number.isNaN(date)) return Math.max(0, Math.min(date - now, 3_600_000));
+	}
+	const reset = Number(headers.get("x-ratelimit-reset"));
+	if (headers.get("x-ratelimit-remaining") === "0" && Number.isFinite(reset) && reset > 0) return Math.max(0, Math.min(reset * 1000 - now, 3_600_000));
+	return null;
+}
+
+function categoryOf(status: number | null, details: readonly string[], retryAfterMs: number | null): ProviderErrorCategory {
+	if (status === null) return "transient";
+	if (status === 429) return "rate_limit";
+	if (status === 403 && (retryAfterMs !== null || details.some((detail) => /rate limit|secondary limit|abuse detection/i.test(detail)))) return "rate_limit";
+	if (status === 400 || status === 409 || status === 422) return "validation";
+	if (status === 401 || status === 403 || status === 404) return "permission";
+	if (status === 408 || status >= 500) return "transient";
+	return "internal";
+}
+
+/**
+ * The `ProviderGitError` for a host's refusal of `operation`: classified
+ * from its status (and, for a 403, whether it is really rate limiting),
+ * with only sanitized structured details, its retry guidance and its
+ * request id carried. `bodyText` is the caller-read, already-capped body;
+ * it is parsed for its message fields only and never shown raw.
+ */
+export function providerGitError(input: { operation: string; provider: string; status: number | null; bodyText?: string | null; headers?: Headers; now?: number }): ProviderGitError {
+	const details = errorDetails(input.bodyText);
+	const retryAfterMs = input.headers ? retryAfterMsOf(input.headers, input.now ?? Date.now()) : null;
+	const category = categoryOf(input.status, details, retryAfterMs);
+	const rawId = input.headers?.get("x-request-id") ?? input.headers?.get("x-github-request-id") ?? null;
+	const requestId = rawId && /^[A-Za-z0-9_-]{1,64}$/.test(rawId) ? rawId : null;
+	const info: ProviderErrorInfo = { operation: input.operation, provider: input.provider, upstreamStatus: input.status, category, details, retryAfterMs, requestId };
+	const lead = input.status === null ? `${input.provider} couldn't be reached when ${input.operation}` : `${input.provider} answered HTTP ${input.status} when ${input.operation}`;
+	const first = details[0] && details[0] !== input.operation ? `: ${details[0]}` : "";
+	return new ProviderGitError(info, `${lead}${first}`);
+}
+
 
 const encoder = new TextEncoder();
 const latin1 = (bytes: Uint8Array) => String.fromCharCode(...bytes);
@@ -239,6 +358,35 @@ export async function listBranchesOverGit(fetchIt: Fetch, git: string, credentia
 	return branches;
 }
 
+/**
+ * A request body as bytes, refused past `max` while it is still arriving (never held whole first), whatever its length says.
+ */
+export async function readRequestBytesCapped(request: Request, max: number): Promise<Uint8Array> {
+	const tooLarge = () => new GitBrokerError(413, `git's request is larger than the ${max} bytes the broker takes`);
+	if (Number(request.headers.get("Content-Length") ?? 0) > max) throw tooLarge();
+	if (!request.body) return new Uint8Array(0);
+	const reader = request.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.byteLength;
+		if (total > max) {
+			await reader.cancel().catch(() => {});
+			throw tooLarge();
+		}
+		chunks.push(value);
+	}
+	const body = new Uint8Array(total);
+	let at = 0;
+	for (const chunk of chunks) {
+		body.set(chunk, at);
+		at += chunk.byteLength;
+	}
+	return body;
+}
+
 /** Reads at most `max` characters of a response's body, so a huge diff can't exhaust memory. */
 export async function readCapped(response: Response, max: number): Promise<string> {
 	const reader = response.body?.getReader();
@@ -258,6 +406,20 @@ export async function readCapped(response: Response, max: number): Promise<strin
 
 /** The most ref updates one receive-pack request may list before the broker stops reading. */
 const MAX_PUSH_COMMANDS = 100;
+
+/**
+ * Whether `bytes` is git remote-curl's authentication probe: one flush
+ * pkt-line (`0000`) and nothing else. When a push exceeds
+ * `http.postBuffer`, git sends this alone first to learn whether the
+ * credentials are accepted, then sends the real pack as a second request.
+ * It asks for no ref change, so a broker that has already authenticated the
+ * caller answers it with an empty result and forwards nothing. A flush
+ * followed by anything else is not a probe and is parsed (and refused) as
+ * the push it claims to be.
+ */
+export function isReceivePackAuthProbe(bytes: Uint8Array): boolean {
+	return bytes.length === 4 && bytes[0] === 0x30 && bytes[1] === 0x30 && bytes[2] === 0x30 && bytes[3] === 0x30;
+}
 
 export type PushCommand = { readonly old: string; readonly new: string; readonly ref: string };
 

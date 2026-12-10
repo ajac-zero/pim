@@ -1,4 +1,5 @@
 // The shared parts of Forge's portable HTTP handlers: each is `(req: Request) => Promise<Response | null>`, `null` meaning "not mine", so a host composes them and falls through to its own routes.
+import { ProviderGitError } from "@pim/coding/git-broker/provider";
 import { type Actor } from "../authz";
 import { ForgeError, httpStatus } from "../errors";
 
@@ -13,6 +14,14 @@ export const json = (status: number, body: unknown, headers: Record<string, stri
 export function errorResponse(error: unknown): Response {
 	const status = httpStatus(error);
 	if (error instanceof ForgeError) return json(status, { error: error.message, code: error.code });
+	// A git host's classified refusal (ProviderGitError) is shown deliberately: its status is the
+	// category's (422 validation, 403 permission, 429 rate limit, 502 transient/internal), and the
+	// body carries only its bounded, sanitized facts. Anything else stays the generic 500 below.
+	if (error instanceof ProviderGitError) {
+		const p = error.providerError;
+		const retry: Record<string, string> = p.category === "rate_limit" && p.retryAfterMs !== null ? { "Retry-After": String(Math.max(1, Math.ceil(p.retryAfterMs / 1000))) } : {};
+		return json(error.status, { error: error.message, code: "provider_error", category: p.category, operation: p.operation, provider: p.provider, upstreamStatus: p.upstreamStatus, details: [...p.details], retryAfterMs: p.retryAfterMs, requestId: p.requestId }, retry);
+	}
 	const code = (error as { code?: string } | null)?.code;
 	if (code === "forbidden") return json(403, { error: (error as Error).message, code: "forbidden" });
 	if (code === "capability_unavailable") return json(503, { error: (error as Error).message, code: "unavailable" });

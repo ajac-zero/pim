@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { GitHubApp, GitHubAppError, TOKEN_MARGIN_MS, type Fetch } from "../src/git-broker/github-app";
 import { GitHubProvider } from "../src/git-broker/github-provider";
+import { ProviderGitError } from "../src/git-broker/provider";
 
 const NOW = Date.parse("2026-01-01T00:00:00Z");
 const base64 = (bytes: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
@@ -229,7 +230,7 @@ it("opens a pull request with a pull-request token, not the push token", async (
 
 it("finds the open pull request with the pull-request token when GitHub answers 422", async () => {
 	const { github, app, repo, provider } = await setup((call) =>
-		call.method === "POST" ? new Response("{}", { status: 422 }) : Response.json([{ html_url: "https://github.com/acme/demo/pull/3", number: 3 }]),
+		call.method === "POST" ? new Response("{}", { status: 422 }) : Response.json([{ number: 3, state: "open", html_url: "https://github.com/acme/demo/pull/3", head: { ref: "feature", repo: { full_name: "acme/demo" } }, base: { ref: "main", repo: { full_name: "acme/demo" } } }]),
 	);
 	expect(await provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" })).toEqual({ url: "https://github.com/acme/demo/pull/3", number: 3 });
 	const authorization = `Bearer ${(await app.installationToken(repo, "pull_request")).token}`;
@@ -237,4 +238,68 @@ it("finds the open pull request with the pull-request token when GitHub answers 
 	expect(lookup.path).toBe("/repos/acme/demo/pulls?state=open&head=acme%3Afeature&base=main");
 	expect(lookup.authorization).toBe(authorization);
 	expect(github.calls.find((call) => call.method === "POST" && call.path === "/repos/acme/demo/pulls")!.authorization).toBe(authorization);
+});
+
+it("shows a genuine 422 with no existing pull request as a safe validation error", async () => {
+	const { provider, repo } = await setup((call) =>
+		call.method === "POST"
+			? Response.json({ message: "Validation Failed", errors: [{ resource: "PullRequest", code: "custom", message: "No commits between main and feature" }], documentation_url: "https://docs.github.com/x" }, { status: 422, headers: { "x-request-id": "req-422-1" } })
+			: Response.json([]),
+	);
+	const error = await provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
+	expect(error).toBeInstanceOf(ProviderGitError);
+	expect(error).toMatchObject({ status: 422, providerError: { operation: "opening a pull request on acme/demo", provider: "GitHub", upstreamStatus: 422, category: "validation", details: ["Validation Failed", "No commits between main and feature"], retryAfterMs: null, requestId: "req-422-1" } });
+	expect((error as Error).message).toContain("Validation Failed");
+	expect((error as ProviderGitError).providerError.details.join(" ")).toContain("No commits between main and feature");
+	expect(String(error)).not.toContain("docs.github.com");
+});
+
+it("does not adopt a listed pull request that is not verified as this repo's open head into base", async () => {
+	for (const listed of [
+		Response.json([{ number: 9, state: "open", html_url: "https://github.com/acme/demo/pull/9", head: { ref: "other", repo: { full_name: "acme/demo" } }, base: { ref: "main", repo: { full_name: "acme/demo" } } }]),
+		Response.json([{ number: 9, state: "closed", html_url: "https://github.com/acme/demo/pull/9", head: { ref: "feature", repo: { full_name: "acme/demo" } }, base: { ref: "main", repo: { full_name: "acme/demo" } } }]),
+		Response.json([{ number: 9, state: "open", html_url: "https://github.com/evil/demo/pull/9", head: { ref: "feature", repo: { full_name: "evil/demo" } }, base: { ref: "main", repo: { full_name: "evil/demo" } } }]),
+		Response.json([{ html_url: "https://github.com/acme/demo/pull/9", number: 9 }]),
+	]) {
+		let served = listed;
+		const { provider, repo } = await setup((call) => (call.method === "POST" ? Response.json({ message: "A pull request already exists", errors: [{ message: "already exists" }] }, { status: 422 }) : served));
+		const error = await provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
+		expect(error, "the unverified listed pull request must not be adopted").toBeInstanceOf(ProviderGitError);
+		expect(error).toMatchObject({ status: 422, providerError: { category: "validation", upstreamStatus: 422 } });
+		served = listed;
+	}
+});
+
+it("redacts secret-bearing and noisy upstream error text", async () => {
+	const { provider, repo } = await setup((call) =>
+		call.method === "POST"
+			? new Response(JSON.stringify({ message: "failed with ghs_0123456789abcdefsecret", errors: [{ message: "header Authorization: Bearer abcdefghij" }, { message: "look at token=supersecretvalue here" }, { message: "ordinary validation detail" }] }), { status: 422 })
+			: Response.json([]),
+	);
+	const error = await provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
+	expect(error).toBeInstanceOf(ProviderGitError);
+	expect((error as ProviderGitError).providerError.details).toEqual(["ordinary validation detail"]);
+	const shown = JSON.stringify((error as ProviderGitError).providerError) + (error as Error).message;
+	expect(shown).not.toMatch(/ghs_|supersecret|Bearer abcdef|Authorization/);
+});
+
+it.each([
+	{ status: 403, body: { message: "Resource not accessible by integration" }, category: "permission", http: 403 },
+	{ status: 404, body: { message: "Not Found" }, category: "permission", http: 403 },
+	{ status: 429, body: { message: "API rate limit exceeded" }, category: "rate_limit", http: 429 },
+	{ status: 403, body: { message: "You have exceeded a secondary rate limit" }, category: "rate_limit", http: 429 },
+	{ status: 503, body: { message: "Service unavailable" }, category: "transient", http: 502 },
+])("classifies a $status opening refusal as $category", async ({ status, body, category, http }) => {
+	const { provider, repo } = await setup((call) => (call.method === "POST" ? Response.json(body, { status, headers: status === 429 ? { "retry-after": "17" } : {} }) : Response.json([])));
+	const error = await provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
+	expect(error).toBeInstanceOf(ProviderGitError);
+	expect(error).toMatchObject({ status: http, providerError: { category, upstreamStatus: status, ...(status === 429 ? { retryAfterMs: 17_000 } : {}) } });
+});
+
+it("keeps a token mint failure its own sanitized error, never a provider refusal", async () => {
+	const { provider, repo } = await setup(() => new Response("ghs_secret", { status: 403 }), { mint: () => new Response("ghs_secretbody", { status: 403 }) });
+	const error = await provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
+	expect(error).toBeInstanceOf(GitHubAppError);
+	expect(error).not.toBeInstanceOf(ProviderGitError);
+	expect(String(error)).not.toContain("ghs_secret");
 });

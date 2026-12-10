@@ -86,6 +86,9 @@ export interface GitProvider {
 /** The most of a comparison's diff a provider reads. */
 export const MAX_COMPARE_CHARS = 512 * 1024;
 
+/** The classified git-host refusal contract, defined with `GitBrokerError` in ./broker.ts and re-exported here with the provider types. */
+export { ProviderGitError, providerGitError, type ProviderErrorCategory, type ProviderErrorInfo } from "./broker";
+
 /** The `Authorization` header value for git over HTTP. */
 export const basicAuth = (credential: GitCredential) => `Basic ${btoa(`${credential.username}:${credential.token}`)}`;
 

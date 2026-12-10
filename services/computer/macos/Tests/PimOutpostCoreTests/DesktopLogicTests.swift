@@ -230,6 +230,47 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertTrue(paused.content.first?.text?.contains("outpost_paused") == true)
 	}
 
+	func testDesktopDriverAcceptsCurrentEpochAfterRestartAndReconnect() async {
+		// Simulate app restart (new incarnation): OutpostStateMachine starts at epoch 1 and
+		// setConnected(true) advances it to epoch 2, while DesktopLeaseManager starts at epoch 1.
+		let cfg = OutpostConfiguration(outpostId: "pc_mac", name: "Mac", pimOrigin: "https://pim.example.test", grantedRoots: ["/tmp"])
+		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: true, accessibility: true, chromePath: nil))
+		let bridge = MacOSDesktopBridge()
+		let driver = MacOSDesktopDriver(bridge: bridge, stateMachine: sm)
+
+		XCTAssertEqual(sm.currentEpoch, 1)
+		sm.setConnected(true)
+		XCTAssertEqual(sm.currentEpoch, 2)
+
+		// Prior epoch 1 is fenced as stale_epoch.
+		let staleRead = await driver.call(tool: "list_apps", args: [:], outpostId: "pc_mac", expectedEpoch: 1)
+		XCTAssertTrue(staleRead.isError)
+		XCTAssertTrue(staleRead.content.first?.text?.contains("stale_epoch") == true)
+
+		// Current epoch 2 succeeds for read calls (no persistent stale_epoch).
+		let okRead = await driver.call(tool: "list_apps", args: [:], outpostId: "pc_mac", expectedEpoch: sm.currentEpoch)
+		XCTAssertFalse(okRead.isError)
+
+		// Current epoch 2 also acquires the desktop mutation lease instead of failing with DesktopLeaseError.staleEpoch
+		// due to DesktopLeaseManager having an independent epoch counter still at 1.
+		let mutationCheck = await driver.call(tool: "click", args: [:], outpostId: "pc_mac", expectedEpoch: sm.currentEpoch)
+		XCTAssertTrue(mutationCheck.isError)
+		XCTAssertTrue(mutationCheck.content.first?.text?.contains("click requires numeric x and y") == true)
+		XCTAssertFalse(mutationCheck.content.first?.text?.contains("staleEpoch") == true)
+
+		// Simulate disconnect + reconnect (new incarnation): epoch advances to 4; old epoch 2 is fenced, epoch 4 succeeds.
+		sm.setConnected(false)
+		sm.setConnected(true)
+		XCTAssertEqual(sm.currentEpoch, 4)
+
+		let staleAfterReconnect = await driver.call(tool: "list_apps", args: [:], outpostId: "pc_mac", expectedEpoch: 2)
+		XCTAssertTrue(staleAfterReconnect.isError)
+		XCTAssertTrue(staleAfterReconnect.content.first?.text?.contains("stale_epoch") == true)
+
+		let okAfterReconnect = await driver.call(tool: "list_apps", args: [:], outpostId: "pc_mac", expectedEpoch: sm.currentEpoch)
+		XCTAssertFalse(okAfterReconnect.isError)
+	}
+
 	func testLiveStreamSessionControlAndHubUnknownSessionHandling() async {
 		let bridge = MacOSDesktopBridge()
 		let scheduler = MediaStreamScheduler(maxInFlightFrames: 2, maxMessageBytes: 1024)

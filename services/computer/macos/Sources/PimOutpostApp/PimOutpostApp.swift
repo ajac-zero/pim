@@ -47,6 +47,19 @@ struct PimOutpostApp: App {
 	}
 }
 
+private func statusLabel(_ status: OutpostStatus) -> String {
+	switch status {
+	case .online: return "Online"
+	case .connecting: return "Connecting"
+	case .paused: return "Paused"
+	case .permissionBlocked: return "Permission Blocked"
+	case .locked: return "Screen Locked"
+	case .sleeping: return "Asleep"
+	case .offline: return "Offline"
+	case .unpaired: return "Not Paired"
+	}
+}
+
 private struct MenuBarContentView: View {
 	@ObservedObject var controller: OutpostAppController
 	@Environment(\.openWindow) private var openWindow
@@ -105,23 +118,12 @@ private struct MenuBarContentView: View {
 		}
 		.keyboardShortcut("q")
 	}
-
-	private func statusLabel(_ status: OutpostStatus) -> String {
-		switch status {
-		case .online: return "Online"
-		case .connecting: return "Connecting"
-		case .paused: return "Paused"
-		case .permissionBlocked: return "Permission Blocked"
-		case .locked: return "Screen Locked"
-		case .sleeping: return "Asleep"
-		case .offline: return "Offline"
-		case .unpaired: return "Not Paired"
-		}
-	}
 }
 
 private struct OnboardingWindowView: View {
 	@ObservedObject var controller: OutpostAppController
+	@Environment(\.dismiss) private var dismiss
+	@FocusState private var focusedField: PairingField?
 	@State private var pimOrigin = "https://"
 	@State private var computerName = ProcessInfo.processInfo.hostName
 	@State private var mode = 0
@@ -131,80 +133,165 @@ private struct OnboardingWindowView: View {
 	@State private var selectedFolders: [String] = []
 
 	var body: some View {
-		Form {
-			Section("Connect This Mac as a Pim Outpost") {
-				TextField("Pim Origin URL", text: $pimOrigin)
-				TextField("Outpost Name", text: $computerName)
-				Picker("Pairing Method", selection: $mode) {
-					Text("Pair via /api/outposts").tag(0)
-					Text("Existing pimc_ Token").tag(1)
-				}
-				.pickerStyle(.segmented)
-
-				if mode == 0 {
-					SecureField("Pim Personal API Token", text: $userBearerToken)
-					Text("Creates a new Outpost alongside any existing devices and stores its credential in macOS Keychain.")
-						.font(.caption)
-						.foregroundStyle(.secondary)
-				} else {
-					TextField("Outpost ID (optional)", text: $outpostId)
-					SecureField("Device Token (pimc_…)", text: $deviceToken)
-				}
-			}
-
-			Section("Granted Folders (User-Selected Only)") {
-				if selectedFolders.isEmpty {
-					Text("No folders selected yet. Your home directory is never exported automatically.")
-						.font(.caption)
-						.foregroundStyle(.secondary)
-				} else {
-					ForEach(selectedFolders, id: \.self) { folder in
-						Text(folder)
-							.font(.caption.monospaced())
+		if let cfg = controller.config {
+			VStack(alignment: .leading, spacing: 12) {
+				Label("This Mac is Paired", systemImage: "checkmark.circle.fill")
+					.font(.title2.bold())
+					.foregroundStyle(.green)
+				Form {
+					Section("Connected Outpost") {
+						LabeledContent("Name", value: cfg.name)
+						LabeledContent("Origin", value: cfg.pimOrigin)
+						LabeledContent("Device ID", value: cfg.outpostId)
+						LabeledContent("Status", value: statusLabel(controller.status))
 					}
 				}
-				Button("Choose Folder…") {
-					let panel = NSOpenPanel()
-					panel.canChooseDirectories = true
-					panel.canChooseFiles = false
-					if panel.runModal() == .OK, let path = panel.url?.standardizedFileURL.path {
-						if !OutpostConfiguration.isDisallowedAutoRoot(path), !selectedFolders.contains(path) {
-							selectedFolders.append(path)
+				HStack {
+					Spacer()
+					Button("Done") {
+						dismiss()
+					}
+					.buttonStyle(.borderedProminent)
+				}
+			}
+			.padding()
+		} else {
+			Form {
+				Section("Connect This Mac as a Pim Outpost") {
+					TextField("Pim Origin URL", text: $pimOrigin)
+						.focused($focusedField, equals: .origin)
+						.overlay(
+							RoundedRectangle(cornerRadius: 5)
+								.stroke(controller.errorField == .origin ? Color.red : Color.clear, lineWidth: 1.5)
+						)
+						.onChange(of: pimOrigin) { _ in
+							if controller.errorField == .origin { controller.clearError() }
+						}
+
+					TextField("Outpost Name", text: $computerName)
+						.focused($focusedField, equals: .name)
+						.overlay(
+							RoundedRectangle(cornerRadius: 5)
+								.stroke(controller.errorField == .name ? Color.red : Color.clear, lineWidth: 1.5)
+						)
+						.onChange(of: computerName) { _ in
+							if controller.errorField == .name { controller.clearError() }
+						}
+
+					Picker("Pairing Method", selection: $mode) {
+						Text("Pair via /api/outposts").tag(0)
+						Text("Existing pimc_ Token").tag(1)
+					}
+					.pickerStyle(.segmented)
+
+					if mode == 0 {
+						SecureField("Pim Personal API Token", text: $userBearerToken)
+							.focused($focusedField, equals: .token)
+							.overlay(
+								RoundedRectangle(cornerRadius: 5)
+									.stroke(controller.errorField == .token ? Color.red : Color.clear, lineWidth: 1.5)
+							)
+							.onChange(of: userBearerToken) { _ in
+								if controller.errorField == .token { controller.clearError() }
+							}
+						Text("Creates a new Outpost alongside any existing devices and stores its credential in macOS Keychain.")
+							.font(.caption)
+							.foregroundStyle(.secondary)
+					} else {
+						TextField("Outpost ID (optional)", text: $outpostId)
+						SecureField("Device Token (pimc_…)", text: $deviceToken)
+							.focused($focusedField, equals: .token)
+							.overlay(
+								RoundedRectangle(cornerRadius: 5)
+									.stroke(controller.errorField == .token ? Color.red : Color.clear, lineWidth: 1.5)
+							)
+							.onChange(of: deviceToken) { _ in
+								if controller.errorField == .token { controller.clearError() }
+							}
+					}
+				}
+				.disabled(controller.isPairing)
+
+				Section("Granted Folders (User-Selected Only)") {
+					if selectedFolders.isEmpty {
+						Text("No folders selected yet. Your home directory is never exported automatically.")
+							.font(.caption)
+							.foregroundStyle(.secondary)
+					} else {
+						ForEach(selectedFolders, id: \.self) { folder in
+							Text(folder)
+								.font(.caption.monospaced())
+						}
+					}
+					Button("Choose Folder…") {
+						let panel = NSOpenPanel()
+						panel.canChooseDirectories = true
+						panel.canChooseFiles = false
+						if panel.runModal() == .OK, let path = panel.url?.standardizedFileURL.path {
+							if !OutpostConfiguration.isDisallowedAutoRoot(path), !selectedFolders.contains(path) {
+								selectedFolders.append(path)
+							}
 						}
 					}
 				}
-			}
+				.disabled(controller.isPairing)
 
-			if let error = controller.lastError {
-				Text(error).foregroundStyle(.red).font(.caption)
-			}
+				if let error = controller.lastError {
+					Text(error)
+						.foregroundStyle(.red)
+						.font(.caption)
+						.fixedSize(horizontal: false, vertical: true)
+				}
 
-			HStack {
-				Spacer()
-				Button("Pair Outpost") {
-					if mode == 0 {
-						Task {
-							await controller.pair(
+				HStack {
+					if controller.isPairing {
+						ProgressView()
+							.controlSize(.small)
+						Text("Pairing…")
+							.font(.caption)
+							.foregroundStyle(.secondary)
+					}
+					Spacer()
+					Button("Pair Outpost") {
+						if mode == 0 {
+							Task {
+								let paired = await controller.pair(
+									origin: pimOrigin,
+									name: computerName,
+									userBearerToken: userBearerToken,
+									grantedRoots: selectedFolders
+								)
+								if paired {
+									dismiss()
+								}
+							}
+						} else {
+							let paired = controller.pairWithDeviceToken(
 								origin: pimOrigin,
+								outpostId: outpostId,
 								name: computerName,
-								userBearerToken: userBearerToken,
+								deviceToken: deviceToken,
 								grantedRoots: selectedFolders
 							)
+							if paired {
+								dismiss()
+							}
 						}
-					} else {
-						controller.pairWithDeviceToken(
-							origin: pimOrigin,
-							outpostId: outpostId,
-							name: computerName,
-							deviceToken: deviceToken,
-							grantedRoots: selectedFolders
-						)
 					}
+					.buttonStyle(.borderedProminent)
+					.disabled(controller.isPairing)
 				}
-				.buttonStyle(.borderedProminent)
+			}
+			.padding()
+			.onAppear {
+				controller.clearError()
+			}
+			.onChange(of: controller.errorField) { field in
+				if let field {
+					focusedField = field
+				}
 			}
 		}
-		.padding()
 	}
 }
 

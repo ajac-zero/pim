@@ -36,7 +36,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Buffer } from "node:buffer";
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { constants, type FSWatcher, realpathSync, statSync, watch } from "node:fs";
+import { constants, existsSync, type FSWatcher, realpathSync, statSync, watch } from "node:fs";
 import fs from "node:fs/promises";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -1729,6 +1729,15 @@ const DARWIN_BLOCKED_ENV_KEYS = new Set<string>([
 ]);
 
 /**
+ * Resolves an explicit POSIX shell (`/bin/bash` when present, otherwise `/bin/sh`) for executing
+ * agent commands and background app scripts. Never reads `$SHELL`, because non-POSIX login shells
+ * such as `fish` reject the POSIX control prelude (`PIM_CLI_SHELL`) and standard shell syntax.
+ */
+export function resolvePosixShell(): string {
+	return existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
+}
+
+/**
  * Builds the environment for an agent-spawned shell, background app process, or browser.
  * On macOS (`darwin`), starts from an explicit allowlist and strips every outpost-internal or
  * credential-adjacent variable (`PIM_MACOS_HELPER_BIN`, `PIM_OUTPOST_IPC_SOCKET`, `PIM_COMPUTER_TOKEN`, etc.).
@@ -1750,7 +1759,7 @@ export function buildSpawnEnv(
 			const value = sourceEnv[key];
 			if (typeof value === "string") out[key] = value;
 		}
-		out.PATH ??= "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+		out.PATH ??= "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 		for (const name of options.unset ?? []) delete out[name];
 		if (options.extra) {
 			for (const [key, value] of Object.entries(options.extra)) {
@@ -1774,7 +1783,7 @@ export function buildSpawnEnv(
 	return base;
 }
 
-/** Runs a command in a login shell, in its own process group, killed with it at the timeout. `$PIM_WORKSPACE` is the root. */
+/** Runs a command in an explicit POSIX shell, in its own process group, killed with it at the timeout. `$PIM_WORKSPACE` is the root. */
 export async function runCommand(
 	{ command, timeoutMs = 120_000, maxBytes = 64_000, env, unset, onOutput, agent }: ExecArgs,
 	cwd: string,
@@ -1784,9 +1793,9 @@ export async function runCommand(
 ): Promise<ExecResult> {
 	const { spawn } = await import("node:child_process");
 	const { StringDecoder } = await import("node:string_decoder");
-	const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
+	const shell = resolvePosixShell();
 	const childEnv = buildSpawnEnv(process.env, { platform, extra: { ...env, PIM_WORKSPACE: root }, unset });
-	const child = spawn(shell, ["-lc", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: childEnv });
+	const child = spawn(shell, ["-c", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: childEnv });
 	const taskId = `exec-${randomUUID()}`;
 	const abort = new AbortController();
 	if (control && child.pid) {
@@ -1985,11 +1994,11 @@ export class Apps {
 	async #launch(app: App): Promise<void> {
 		const { spawn } = await import("node:child_process");
 		const { spec } = app;
-		const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
+		const shell = resolvePosixShell();
 		const env = buildSpawnEnv(process.env, {
 			extra: { PIM_WORKSPACE: spec.root, ...spec.env, PORT: String(spec.port), PIM_APP_ID: spec.id, PIM_APP_DATA: spec.data },
 		});
-		const child = spawn(shell, ["-lc", spec.command], { cwd: spec.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env });
+		const child = spawn(shell, ["-c", spec.command], { cwd: spec.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env });
 		const run: AppRun = { pid: child.pid, child, exited: false };
 		app.run = run;
 		app.startedAt = Date.now();
@@ -4374,7 +4383,7 @@ async function main(): Promise<void> {
 		release: os.release(),
 		user: os.userInfo().username,
 		root: grantedRoots.length > 0 ? machine.root : "",
-		shell: managed ? "/bin/sh (unkernel)" : env.SHELL || (isDarwin ? "/bin/zsh" : "/bin/bash"),
+		shell: managed ? "/bin/sh (unkernel)" : resolvePosixShell(),
 		browser: chrome ?? null,
 		screen: machine.screen !== undefined,
 		desktop: machine.driver !== undefined,
@@ -4405,20 +4414,23 @@ async function main(): Promise<void> {
 		socket.addEventListener("open", () => {
 			wait = 1_000;
 			log(`Connected to ${url}, with ${machine.root} as ${WORKSPACE}.`);
-			socket.send(JSON.stringify(buildHello()));
-			if (isDarwin && ipcSocket && macosModule) {
-				void macosModule.callMacOSIPC(ipcSocket, "engine_state", { connected: true, connecting: false }).catch(() => undefined);
-			}
-			// The space answers "ping" without waking; it keeps the connection through proxies and NATs.
-			ping = setInterval(() => socket.send("ping"), 30_000);
-			if (grantedRoots.length > 0) {
-				void skills.sync().then(
-					({ added, updated }) => added.length + updated.length > 0 && log(`Built-in skills: ${[...added.map((name) => `added ${name}`), ...updated.map((name) => `updated ${name}`)].join(", ")}.`),
-					(error) => log(`Couldn't install the built-in skills (${(error as Error).message}); run 'pim skills sync' in a shell later.`),
-				);
-			}
-			triggers?.attach(socket);
-			pimosHooks?.relay.attach((message) => socket.readyState === WebSocket.OPEN && socket.send(message));
+			void (async () => {
+				if (isDarwin && ipcSocket && macosModule) {
+					await macosModule.syncMacOSEngineState(ipcSocket, control, { connected: true, connecting: false }).catch(() => undefined);
+				}
+				if (socket.readyState !== WebSocket.OPEN) return;
+				socket.send(JSON.stringify(buildHello()));
+				// The space answers "ping" without waking; it keeps the connection through proxies and NATs.
+				ping = setInterval(() => socket.send("ping"), 30_000);
+				if (grantedRoots.length > 0) {
+					void skills.sync().then(
+						({ added, updated }) => added.length + updated.length > 0 && log(`Built-in skills: ${[...added.map((name) => `added ${name}`), ...updated.map((name) => `updated ${name}`)].join(", ")}.`),
+						(error) => log(`Couldn't install the built-in skills (${(error as Error).message}); run 'pim skills sync' in a shell later.`),
+					);
+				}
+				triggers?.attach(socket);
+				pimosHooks?.relay.attach((message) => socket.readyState === WebSocket.OPEN && socket.send(message));
+			})();
 		});
 		socket.addEventListener("message", (event) => {
 			if (typeof event.data !== "string" || event.data === "pong") return;
@@ -4432,6 +4444,9 @@ async function main(): Promise<void> {
 			link.close();
 			triggers?.detach(socket);
 			pimosHooks?.relay.detach();
+			if (isDarwin && ipcSocket && macosModule) {
+				void macosModule.syncMacOSEngineState(ipcSocket, control, { connected: false, connecting: event.code !== REPLACED }).catch(() => undefined);
+			}
 			if (event.code === REPLACED) {
 				log("Another computer connected with this token, so this one stops.");
 				if (!triggers) process.exit(1);

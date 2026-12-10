@@ -149,6 +149,12 @@ public final class OutpostStateMachine: @unchecked Sendable {
 		return activeTask
 	}
 
+	public var isPaused: Bool {
+		lock.lock()
+		defer { lock.unlock() }
+		return paused
+	}
+
 	public func setConfig(_ newConfig: OutpostConfiguration?) {
 		lock.lock()
 		config = newConfig

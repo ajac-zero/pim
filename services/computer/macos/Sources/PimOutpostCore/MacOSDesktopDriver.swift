@@ -138,7 +138,7 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 		if isReadOnly {
 			return await runReadTool(tool: tool, args: args)
 		}
-		return await runMutationTool(tool: tool, args: args, holderId: holderId, expectedEpoch: expectedEpoch)
+		return await runMutationTool(tool: tool, args: args, holderId: holderId)
 	}
 
 	private func runReadTool(tool: String, args: [String: IPCJSONValue]) async -> DriverToolResponse {
@@ -198,12 +198,13 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 	private func runMutationTool(
 		tool: String,
 		args: [String: IPCJSONValue],
-		holderId: String,
-		expectedEpoch: UInt64?
+		holderId: String
 	) async -> DriverToolResponse {
 		let lease: DesktopLease
 		do {
-			lease = try bridge.leaseManager.acquireMutationLease(holderId: holderId, expectedEpoch: expectedEpoch)
+			// `stateMachine.authorizeExecution` already fenced `expectedEpoch` against the Outpost
+			// session epoch; `leaseManager` maintains its own exclusive-lease and takeover epoch.
+			lease = try bridge.leaseManager.acquireMutationLease(holderId: holderId, expectedEpoch: nil)
 		} catch let leaseError as DesktopLeaseError {
 			return DriverToolResponse(content: [.text("Desktop control lease denied: \(leaseError)")], isError: true)
 		} catch {

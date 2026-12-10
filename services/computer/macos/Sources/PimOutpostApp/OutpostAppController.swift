@@ -15,7 +15,9 @@ final class OutpostAppController: ObservableObject {
 	@Published private(set) var activeTask: ActiveTaskSummary?
 	@Published private(set) var recentReceipts: [ReceiptEntry] = []
 	@Published private(set) var isPaused = false
+	@Published private(set) var isPairing = false
 	@Published private(set) var lastError: String?
+	@Published private(set) var errorField: PairingField?
 	@Published private(set) var engineRunning = false
 
 	private let appSupportDir: String
@@ -79,8 +81,24 @@ final class OutpostAppController: ObservableObject {
 
 	// MARK: - Pairing & Lifecycle
 
-	func pair(origin: String, name: String, userBearerToken: String, grantedRoots: [String]) async {
+	func clearError() {
 		lastError = nil
+		errorField = nil
+	}
+
+	@discardableResult
+	func pair(origin: String, name: String, userBearerToken: String, grantedRoots: [String]) async -> Bool {
+		guard !isPairing else { return false }
+		if let existing = config {
+			let err = PairingError.alreadyPairedLocally(name: existing.name)
+			lastError = err.localizedDescription
+			errorField = err.highlightedField
+			return false
+		}
+		isPairing = true
+		lastError = nil
+		errorField = nil
+		defer { isPairing = false }
 		do {
 			let newConfig = try await pairingClient.pairNewOutpost(
 				origin: origin,
@@ -93,13 +111,31 @@ final class OutpostAppController: ObservableObject {
 			stateMachine.setConfig(newConfig)
 			refreshPublishedState()
 			startEngineIfConfigured()
+			return true
+		} catch let pairingError as PairingError {
+			lastError = SecretRedactor.redact(pairingError.localizedDescription)
+			errorField = pairingError.highlightedField
+			return false
 		} catch {
 			lastError = SecretRedactor.redact("Pairing failed: \(error.localizedDescription)")
+			errorField = nil
+			return false
 		}
 	}
 
-	func pairWithDeviceToken(origin: String, outpostId: String, name: String, deviceToken: String, grantedRoots: [String]) {
+	@discardableResult
+	func pairWithDeviceToken(origin: String, outpostId: String, name: String, deviceToken: String, grantedRoots: [String]) -> Bool {
+		guard !isPairing else { return false }
+		if let existing = config {
+			let err = PairingError.alreadyPairedLocally(name: existing.name)
+			lastError = err.localizedDescription
+			errorField = err.highlightedField
+			return false
+		}
+		isPairing = true
 		lastError = nil
+		errorField = nil
+		defer { isPairing = false }
 		do {
 			let newConfig = try pairingClient.pairWithExistingToken(
 				origin: origin,
@@ -113,8 +149,15 @@ final class OutpostAppController: ObservableObject {
 			stateMachine.setConfig(newConfig)
 			refreshPublishedState()
 			startEngineIfConfigured()
+			return true
+		} catch let pairingError as PairingError {
+			lastError = SecretRedactor.redact(pairingError.localizedDescription)
+			errorField = pairingError.highlightedField
+			return false
 		} catch {
 			lastError = SecretRedactor.redact("Pairing failed: \(error.localizedDescription)")
+			errorField = nil
+			return false
 		}
 	}
 
@@ -393,6 +436,7 @@ final class OutpostAppController: ObservableObject {
 					result: .object([
 						"content": .array(parts),
 						"isError": .bool(driverReply.isError),
+						"epoch": .int(Int64(stateMachine.currentEpoch)),
 					])
 				)
 			case "desktop_takeover":
@@ -418,6 +462,8 @@ final class OutpostAppController: ObservableObject {
 			case "engine_state":
 				let connected = request.params?["connected"]?.boolValue ?? false
 				let connecting = request.params?["connecting"]?.boolValue ?? false
+				let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: stateMachine.isPaused)
+				desktopBridge.applyReleasePlan(plan)
 				stateMachine.setConnecting(connecting)
 				stateMachine.setConnected(connected)
 				Task { @MainActor [weak self] in
@@ -436,6 +482,7 @@ final class OutpostAppController: ObservableObject {
 				return IPCResponse(id: request.id, ok: true, result: .object(["paused": .bool(true), "epoch": .int(Int64(stateMachine.currentEpoch))]))
 			case "resume":
 				stateMachine.setPaused(false)
+				_ = desktopBridge.leaseManager.resumeFromPause()
 				Task { @MainActor [weak self] in
 					self?.isPaused = false
 					self?.refreshPublishedState()

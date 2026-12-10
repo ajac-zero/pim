@@ -16,7 +16,7 @@ import * as path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { type GuestPty, GuestTerminals } from "./guest-terminal.ts";
-import { buildDarwinChildEnv, type OutpostControl, type OutpostPermissions } from "./outpost-control.ts";
+import { buildDarwinChildEnv, type OutpostControl, type OutpostPermissions, resolvePosixShell } from "./outpost-control.ts";
 import type { DriverHost, DriverResult, ScreenChannel, ScreenHost } from "./pim-computer.ts";
 
 export type NativeFileConflict = {
@@ -343,6 +343,46 @@ export async function readMacOSClipboard(): Promise<string> {
 }
 
 /**
+ * Notifies the native macOS Outpost host of an engine connection transition and synchronizes
+ * `OutpostControl.epoch` with the authoritative session epoch returned by `PimOutpostApp`.
+ */
+export async function syncMacOSEngineState(
+	ipcSocketPath: string,
+	control: OutpostControl | undefined,
+	state: { readonly connected: boolean; readonly connecting: boolean },
+	timeoutMs = 5_000,
+): Promise<number | null> {
+	const reply = await callMacOSIPC<{ epoch?: number }>(ipcSocketPath, "engine_state", state, timeoutMs);
+	const epoch = reply.ok && typeof reply.result?.epoch === "number" ? reply.result.epoch : null;
+	if (epoch !== null) control?.syncEpoch(epoch);
+	return epoch;
+}
+
+function isStaleEpochDriverResult(result: { content?: unknown[]; isError?: boolean } | undefined): boolean {
+	if (!result?.isError || !Array.isArray(result.content)) return false;
+	return result.content.some(
+		(part) =>
+			typeof part === "object" &&
+			part !== null &&
+			typeof (part as { text?: unknown }).text === "string" &&
+			(part as { text: string }).text.startsWith("stale_epoch:"),
+	);
+}
+
+function parseCurrentEpochFromDriverResult(result: { epoch?: unknown; content?: unknown[] } | undefined): number | null {
+	if (typeof result?.epoch === "number" && Number.isInteger(result.epoch)) return result.epoch;
+	if (!Array.isArray(result?.content)) return null;
+	for (const part of result.content) {
+		const text = typeof part === "object" && part !== null ? (part as { text?: unknown }).text : undefined;
+		if (typeof text === "string") {
+			const match = /current epoch is (\d+)/.exec(text);
+			if (match) return Number(match[1]);
+		}
+	}
+	return null;
+}
+
+/**
  * Desktop driver backed by the native macOS Swift app/helper over the authenticated `0700` Unix
  * domain socket. Never depends on Linux `displayd`, X11, Wayland, or `cua-spacesd`.
  */
@@ -353,16 +393,39 @@ export function createMacOSDesktopDriver(ipcSocketPath: string, control?: Outpos
 			if (denial) {
 				return { content: [{ type: "text", text: `${denial.code}: ${denial.message}` }], isError: true };
 			}
-			const reply = await callMacOSIPC<{ content?: unknown[]; isError?: boolean }>(
-				ipcSocketPath,
-				"desktop_driver_call",
-				{
-					tool,
-					arguments: args,
-					...(control ? { expectedEpoch: control.epoch } : {}),
-				},
-				60_000,
-			);
+			const explicitEpoch = typeof args.expectedEpoch === "number" ? args.expectedEpoch : undefined;
+			const invoke = (epoch: number | undefined) =>
+				callMacOSIPC<{ content?: unknown[]; isError?: boolean; epoch?: number }>(
+					ipcSocketPath,
+					"desktop_driver_call",
+					{
+						tool,
+						arguments: args,
+						...(epoch !== undefined ? { expectedEpoch: epoch } : {}),
+					},
+					60_000,
+				);
+
+			let reply = await invoke(explicitEpoch ?? control?.epoch);
+
+			// When the caller did not pin an explicit epoch and the native host advanced its session
+			// epoch (for example after restart, reconnect, pause/resume, or screen unlock), learn the
+			// authoritative epoch and retry once. Because stale_epoch rejects before any desktop action
+			// executes, retrying once cannot duplicate side effects.
+			if (explicitEpoch === undefined && control && reply.ok && isStaleEpochDriverResult(reply.result)) {
+				let freshEpoch = parseCurrentEpochFromDriverResult(reply.result);
+				if (freshEpoch === null || freshEpoch <= control.epoch) {
+					const statusReply = await callMacOSIPC<{ epoch?: number }>(ipcSocketPath, "status", {}, 5_000).catch(() => null);
+					if (statusReply?.ok && typeof statusReply.result?.epoch === "number") {
+						freshEpoch = statusReply.result.epoch;
+					}
+				}
+				if (freshEpoch !== null && freshEpoch > control.epoch) {
+					control.syncEpoch(freshEpoch);
+					reply = await invoke(control.epoch);
+				}
+			}
+
 			if (!reply.ok || !reply.result) {
 				return {
 					content: [{ type: "text", text: reply.error?.message ?? "Native macOS desktop driver failed" }],
@@ -466,10 +529,13 @@ export function createMacOSScreenHost(ipcSocketPath: string, control?: OutpostCo
 export function createMacOSTerminals(root: string, baseEnv: NodeJS.ProcessEnv = process.env): GuestTerminals {
 	const helperScript = path.join(HERE, "pty-helper.py");
 	return new GuestTerminals(async (cols, rows): Promise<GuestPty> => {
-		const shell = baseEnv.SHELL || "/bin/zsh";
-		const env: NodeJS.ProcessEnv = buildDarwinChildEnv(baseEnv, { TERM: "xterm-256color", PIM_WORKSPACE: root });
-		const shellArgs = path.basename(shell) === "sh" ? [shell] : [shell, "-l"];
-		const child = spawn("python3", [helperScript, String(cols), String(rows), ...shellArgs], {
+		const shell = resolvePosixShell();
+		const env: NodeJS.ProcessEnv = buildDarwinChildEnv(baseEnv, {
+			TERM: "xterm-256color",
+			PIM_WORKSPACE: root,
+			BASH_SILENCE_DEPRECATION_WARNING: "1",
+		});
+		const child = spawn("python3", [helperScript, String(cols), String(rows), shell], {
 			cwd: root,
 			env,
 			stdio: ["pipe", "pipe", "pipe", "pipe"],

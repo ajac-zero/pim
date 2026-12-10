@@ -144,6 +144,15 @@ export const OUTPOST_INTERNAL_ENV_KEYS = new Set<string>([
 ]);
 
 /**
+ * Resolves an explicit POSIX shell (`/bin/bash` when present, otherwise `/bin/sh`) for executing
+ * agent commands, app scripts, and interactive PTY terminals. Never reads the user's login `$SHELL`,
+ * because non-POSIX shells such as `fish` reject POSIX shell syntax and the `pim()` control prelude.
+ */
+export function resolvePosixShell(): string {
+	return fsSync.existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
+}
+
+/**
  * Builds an allowlist-based environment for every agent-spawned shell, background process,
  * interactive PTY terminal, and browser on macOS (`darwin`).
  */
@@ -157,7 +166,7 @@ export function buildDarwinChildEnv(
 		const value = sourceEnv[key];
 		if (typeof value === "string") out[key] = value;
 	}
-	out.PATH ??= "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+	out.PATH ??= "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 	if (unset) {
 		for (const key of unset) delete out[key];
 	}
@@ -360,6 +369,15 @@ export class OutpostControl {
 	bumpEpoch(): number {
 		this.#epoch += 1;
 		this.#onStateChange?.();
+		return this.#epoch;
+	}
+
+	/** Advances the local session epoch monotonically to match the authoritative native host. */
+	syncEpoch(epoch: number): number {
+		if (Number.isInteger(epoch) && epoch > this.#epoch) {
+			this.#epoch = epoch;
+			this.#onStateChange?.();
+		}
 		return this.#epoch;
 	}
 

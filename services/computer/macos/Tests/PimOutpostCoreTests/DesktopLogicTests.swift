@@ -449,7 +449,7 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertFalse((entries[0].outcome ?? "").contains("top-secret-passphrase"))
 
 		var st = Darwin.stat()
-		XCTAssertEqual(Darwin.stat(journalPath, &st), 0)
+		XCTAssertEqual(Darwin.lstat(journalPath, &st), 0)
 		XCTAssertEqual(st.st_mode & 0o777, 0o600)
 	}
 }

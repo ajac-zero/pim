@@ -364,11 +364,11 @@ final class OutpostCoreTests: XCTestCase {
 		XCTAssertTrue(fm.fileExists(atPath: journalPath))
 
 		var dirStat = Darwin.stat()
-		XCTAssertEqual(Darwin.stat(stateDir.path, &dirStat), 0)
+		XCTAssertEqual(Darwin.lstat(stateDir.path, &dirStat), 0)
 		XCTAssertEqual(dirStat.st_mode & 0o777, 0o700)
 
 		var fileStat = Darwin.stat()
-		XCTAssertEqual(Darwin.stat(journalPath, &fileStat), 0)
+		XCTAssertEqual(Darwin.lstat(journalPath, &fileStat), 0)
 		XCTAssertEqual(fileStat.st_mode & 0o777, 0o600)
 
 		// Recording a task writes JSONL with secrets redacted and populates recent().
@@ -386,7 +386,7 @@ final class OutpostCoreTests: XCTestCase {
 		XCTAssertTrue(recent[0].summary.contains("pimc_[REDACTED]"))
 
 		var afterWriteStat = Darwin.stat()
-		XCTAssertEqual(Darwin.stat(journalPath, &afterWriteStat), 0)
+		XCTAssertEqual(Darwin.lstat(journalPath, &afterWriteStat), 0)
 		XCTAssertEqual(afterWriteStat.st_mode & 0o777, 0o600)
 
 		// An impossible path (parent is a regular file) must throw instead of failing silently.
@@ -524,7 +524,7 @@ final class OutpostCoreTests: XCTestCase {
 
 		// Verify receipts.jsonl was written on disk with 0600 permissions and holds both entries.
 		var st = Darwin.stat()
-		XCTAssertEqual(Darwin.stat(journalPath, &st), 0)
+		XCTAssertEqual(Darwin.lstat(journalPath, &st), 0)
 		XCTAssertEqual(st.st_mode & 0o777, 0o600)
 		XCTAssertEqual(journal.recent(limit: 10).count, 2)
 	}

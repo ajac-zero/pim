@@ -3,6 +3,7 @@ import antigravity from "~/assets/harness/antigravity.svg";
 import claudeCode from "~/assets/harness/claude-code.svg";
 import codex from "~/assets/harness/codex.svg";
 import mistralVibe from "~/assets/harness/mistral-vibe.svg";
+import muse from "~/assets/harness/muse.svg";
 import pi from "~/assets/harness/pi.svg";
 import { type CodingHarness, HARNESS_NAMES } from "~/lib/coding";
 import { cn } from "~/lib/utils";
@@ -13,6 +14,7 @@ const LOGOS: Record<CodingHarness, string> = {
   "claude-code": claudeCode,
   codex,
   antigravity,
+  muse,
   "mistral-vibe": mistralVibe,
   amp,
 };

@@ -22,6 +22,28 @@ COPY --from=uv /uv /usr/local/bin/uv
 RUN UV_PYTHON_INSTALL_DIR=/opt/vibe/python UV_TOOL_DIR=/opt/vibe/tools UV_TOOL_BIN_DIR=/opt/vibe/bin \
 	uv tool install --no-cache --compile-bytecode --managed-python --python 3.12 "mistral-vibe==${VIBE_VERSION}"
 
+# Meta's Muse Code CLI (`muse`), unmodified, for coding threads whose harness is `muse` (packages/coding/src/harness/muse.ts), in a stage of its own: the image keeps /usr/local/bin/muse.
+# Pinned the same way: bump the version and both checksums on purpose, after checking `muse exec --help` and `muse exec --json` against that file; the checksums
+# are the ones in the release's manifest (the channel manifest at https://api.meta.ai/muse-code/channels/muse-stable names it, and it lists every platform's file with its sha256). The installer
+# (https://dev.meta.ai/install.sh) only fetches a launcher that downloads this same binary and keeps itself updated, which a pinned image doesn't want. The build fails if either
+# architecture's download is not the checksummed one.
+FROM node:22-bookworm-slim AS muse
+ARG MUSE_VERSION=1.4.28-R10562.1
+ARG MUSE_SHA256_AMD64=987080744b3928c3dd9b6ad1165632991b089c044609af7daec1efcd303d4202
+ARG MUSE_SHA256_ARM64=393b3b966506ea0d6576ac3e7dc0327873d1c1fb2845561033061a631b708246
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+	case "${TARGETARCH:-amd64}" in \
+		amd64) file=muse-x86-linux; sha256="${MUSE_SHA256_AMD64}" ;; \
+		arm64) file=muse-aarch64-linux; sha256="${MUSE_SHA256_ARM64}" ;; \
+		*) echo "no Muse Code CLI for ${TARGETARCH}" >&2; exit 1 ;; \
+	esac; \
+	curl -fsSL -o /usr/local/bin/muse "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=${file}"; \
+	echo "${sha256}  /usr/local/bin/muse" | sha256sum -c -; \
+	chmod 755 /usr/local/bin/muse; \
+	muse --version
+
 FROM node:22-bookworm-slim AS compose
 
 RUN apt-get update \
@@ -79,6 +101,10 @@ RUN set -eu; \
 COPY --from=vibe /opt/vibe /opt/vibe
 RUN ln -s /opt/vibe/bin/vibe /usr/local/bin/vibe \
 	&& vibe --version
+
+# Muse Code, from its stage above. Its own sandbox needs user namespaces, which the workspace's container can't make, so a run turns it off (docs/coding-muse.md).
+COPY --from=muse /usr/local/bin/muse /usr/local/bin/muse
+RUN muse --version
 
 # Node's image already has a uid 1000 user; the workspace runs as uid 10001 (the policy Pim creates sandboxes with names it).
 RUN groupadd --gid 10001 workspace \

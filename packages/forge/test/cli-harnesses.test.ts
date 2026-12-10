@@ -5,9 +5,9 @@ import { antigravity } from "@pim/coding/harness/antigravity";
 import { codex } from "@pim/coding/harness/codex";
 import { muse } from "@pim/coding/harness/muse";
 import { mistralVibe } from "@pim/coding/harness/vibe";
-import { ANTIGRAVITY_SESSION, antigravityFixture } from "@pim/coding/support/antigravity";
+import { ANTIGRAVITY_SESSION, antigravityFixture, antigravityToken } from "@pim/coding/support/antigravity";
 import { codexFixture, CODEX_SESSION } from "@pim/coding/support/codex";
-import { museFixture } from "@pim/coding/support/muse";
+import { museAuth, museFixture } from "@pim/coding/support/muse";
 import { vibeExport, vibeOutput, VIBE_SESSION } from "@pim/coding/support/vibe";
 import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
 import { CliTurnPort } from "../src/cli-port";
@@ -110,7 +110,7 @@ describe("antigravity turns", () => {
 			const read = async (path: string) => new TextDecoder().decode(await ctx.workspace.readFile(path)).trim();
 			runs.push({ argv: ctx.argv, env: ctx.env, token: await read(TOKEN).catch(() => null), settings: await read("/workspace/.gemini/antigravity-cli/settings.json").catch(() => null) });
 			// As agy does when it refreshes: the token file is written again.
-			await ctx.workspace.writeFile(TOKEN, new TextEncoder().encode(`{"token":"refreshed-${runs.length}"}`), 0o600);
+			await ctx.workspace.writeFile(TOKEN, new TextEncoder().encode(antigravityToken({ access: `refreshed-${runs.length}`, expiry: "2026-12-11T00:00:00.000000000Z" })), 0o600);
 			return { stdout: antigravityFixture("turn"), code: 0 };
 		});
 		agent = new Seeded(backing);
@@ -125,20 +125,20 @@ describe("antigravity turns", () => {
 		await w.step(threadId);
 		expect(await s.store.get(threadId)).toMatchObject({ state: "waiting_input", stateReason: "login_required" });
 		const file = (path: string, text: string) => ({ path, mode: 0o600, data: new TextEncoder().encode(text) });
-		await vault.save("ada", "antigravity", [file("antigravity-cli/antigravity-oauth-token", '{"token":"secret-agy"}'), file("antigravity-cli/settings.json", '{"theme":"dark"}')], 0);
+		await vault.save("ada", "antigravity", [file("antigravity-cli/antigravity-oauth-token", antigravityToken({ access: "secret-agy" })), file("antigravity-cli/settings.json", '{"theme":"dark"}')], 0);
 		await s.forge.continueThread(ada, threadId, "agy-go");
 		await w.step(threadId);
 		const t = (await s.store.get(threadId))!;
 		expect(t).toMatchObject({ state: "idle", spentUsd: 0 });
 		// The files were where agy looks for them under HOME, with no variable pointing elsewhere.
-		expect(runs[0]).toMatchObject({ token: '{"token":"secret-agy"}', settings: '{"theme":"dark"}', env: { HOME: "/workspace", SSH_CONNECTION: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" } });
+		expect(runs[0]).toMatchObject({ token: antigravityToken({ access: "secret-agy" }), settings: '{"theme":"dark"}', env: { HOME: "/workspace", SSH_CONNECTION: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" } });
 		const first = runs[0]!.argv;
 		expect(first.slice(0, 2)).toEqual(["agy", "-p"]);
 		expect(first.slice(first.indexOf("--model"))).toEqual(["--model", "gemini-4-neon", "--effort", "high"]);
 		expect(first).not.toContain("--conversation");
 		// The token agy refreshed is in the vault, and nothing of the login stays in the workspace.
 		const kept = (await vault.load("ada", "antigravity")).files!;
-		expect(kept.map((f) => [f.path, new TextDecoder().decode(f.data)])).toEqual([["antigravity-cli/antigravity-oauth-token", '{"token":"refreshed-1"}'], ["antigravity-cli/settings.json", '{"theme":"dark"}']]);
+		expect(kept.map((f) => [f.path, new TextDecoder().decode(f.data)])).toEqual([["antigravity-cli/antigravity-oauth-token", antigravityToken({ access: "refreshed-1", expiry: "2026-12-11T00:00:00.000000000Z" })], ["antigravity-cli/settings.json", '{"theme":"dark"}']]);
 		const ws = await agent.workspace(t.workspaceRef);
 		await expect(ws.readFile(TOKEN)).rejects.toThrow();
 		await expect(ws.readFile("/workspace/.gemini/antigravity-cli/settings.json")).rejects.toThrow();
@@ -150,9 +150,10 @@ describe("antigravity turns", () => {
 		await s.forge.steer(ada, threadId, "more", "agy-2");
 		await w.step(threadId);
 		const second = runs[1]!;
-		expect(second.token).toBe('{"token":"refreshed-1"}');
+		expect(second.token).toBe(antigravityToken({ access: "refreshed-1", expiry: "2026-12-11T00:00:00.000000000Z" }));
 		expect(second.argv.slice(second.argv.indexOf("--conversation"), second.argv.indexOf("--conversation") + 2)).toEqual(["--conversation", ANTIGRAVITY_SESSION]);
 		expect(second.argv[2]).toBe("more");
+		// Its runs take no lock.
 		expect(await s.scheduler.acquireLogin("ada", "antigravity", "other")).toBe(true);
 	});
 });
@@ -173,8 +174,8 @@ describe("muse threads", () => {
 		backing.register("muse", async (ctx) => {
 			const login = await ctx.workspace.readFile(AUTH).then((data) => new TextDecoder().decode(data), () => null);
 			runs.push({ argv: ctx.argv, env: ctx.env, login });
-			// As muse does when it refreshes a session: the file is written again.
-			if (login !== null) await ctx.workspace.writeFile(AUTH, new TextEncoder().encode(`{"refreshed":${runs.length}}`), 0o600);
+			// As muse does when the Model API refuses its key: it mints another and writes the file again.
+			if (login !== null) await ctx.workspace.writeFile(AUTH, new TextEncoder().encode(museAuth({ key: `LLM_1_key${runs.length + 1}` })), 0o600);
 			// The model's words are the key too, as a tool's output could be.
 			return { stdout: museFixture("turn").replace("The tests ran.", `The key is ${KEY}`), code: 0 };
 		});
@@ -226,21 +227,21 @@ describe("muse threads", () => {
 		const { threadId } = await s.forge.start(ada, startReq("muse-2", { harness: "muse", profile: { providerId: "meta", model: "default" } }));
 		const w = s.worker({ compute: agent, turns: { muse: new CliTurnPort({ cli: muse, compute: agent, store: s.store, scheduler: s.scheduler, vault }) } });
 		await vault.saveApiKey("ada", "muse", KEY);
-		await vault.save("ada", "muse", [{ path: "muse/auth.json", mode: 0o600, data: new TextEncoder().encode('{"providers":{"meta":{"mechanism":"oauth"}}}') }], (await vault.load("ada", "muse")).version);
+		await vault.save("ada", "muse", [{ path: "muse/auth.json", mode: 0o600, data: new TextEncoder().encode(museAuth()) }], (await vault.load("ada", "muse")).version);
 		const before = runs.length;
 		await w.step(threadId);
 		const t = (await s.store.get(threadId))!;
 		expect(t.state).toBe("idle");
 		const run = runs[before]!;
 		// Both are connected: the login runs, and the key is not handed over, since the CLI would use it first.
-		expect(run.login).toBe('{"providers":{"meta":{"mechanism":"oauth"}}}');
+		expect(run.login).toBe(museAuth());
 		expect(run.env).not.toHaveProperty("META_API_KEY");
 		// `default` is no model for the CLI to choose: Pim names its own.
 		expect(run.argv[run.argv.indexOf("--model") + 1]).toBe("muse-spark-1.2");
 		const kept = (await vault.load("ada", "muse")).files!;
-		expect(kept.map((f) => [f.path, new TextDecoder().decode(f.data)])).toEqual([["muse/auth.json", `{"refreshed":${runs.length}}`]]);
+		expect(kept.map((f) => [f.path, new TextDecoder().decode(f.data)])).toEqual([["muse/auth.json", museAuth({ key: `LLM_1_key${runs.length + 1}` })]]);
 		await expect((await agent.workspace(t.workspaceRef)).readFile(AUTH)).rejects.toThrow();
-		// A login is one run at a time: the lock is free again.
+		// A login's runs take no lock either.
 		expect(await s.scheduler.acquireLogin("ada", "muse", "other")).toBe(true);
 		await s.scheduler.releaseLogin("ada", "muse", "other");
 		expect(await vault.loadApiKey("ada", "muse")).toBe(KEY);
@@ -426,5 +427,351 @@ describe("codex threads of one person at once", () => {
 		await t.step();
 		expect(await s.store.get(t.threadId)).toMatchObject({ state: "waiting_input", stateReason: "login_required" });
 		expect(runs).toBe(1);
+	});
+});
+
+// A person's Muse Code threads share one subscription login. The fake `muse` below does what the real 1.4.28 was seen to do with `auth.json` (docs/coding-muse.md, "Several threads at once"):
+// it reads the file once, uses `api_key`, and when the Model API refuses that key mints another from `access_token` and writes the file again; it never refreshes the token. If the access token
+// isn't accepted either, the run ends with the message of a login that is no longer valid.
+describe("muse threads of one person at once", () => {
+	const AUTH = "/workspace/.config/muse/auth.json";
+	let s: Awaited<ReturnType<typeof stack>>;
+	let agent: Seeded;
+	let vault: ForgeVault;
+	/** What the Meta account accepts now: one access token, and the API keys it has minted (a mint doesn't revoke the others). */
+	const meta = { access: "A1", keys: new Set<string>(), minted: 0, mints: 0, refused: 0 };
+	let work: { ms: number; during?: () => Promise<void> } = { ms: 0 };
+	let running = 0;
+	let peak = 0;
+	let runs = 0;
+	const calls: { argv: string[]; env: Record<string, string> }[] = [];
+	const enc = (text: string) => new TextEncoder().encode(text);
+	type Meta = { access_token: string; refresh_token: string; api_key: string; expires_at: number };
+	const parse = (text: string): Meta => (JSON.parse(text) as { providers: { meta: Meta } }).providers.meta;
+
+	/** The person's login in the vault, replaced whatever it was. */
+	const setLogin = async (text: string) => void (await vault.save("ada", "muse", [{ path: "muse/auth.json", mode: 0o600, data: enc(text) }], (await vault.load("ada", "muse")).version));
+	const vaulted = async () => {
+		const entry = await vault.load("ada", "muse");
+		return { version: entry.version, text: new TextDecoder().decode(entry.files!.find((f) => f.path === "muse/auth.json")!.data) };
+	};
+	const workspaceLogin = async (threadId: string) => new TextDecoder().decode(await (await agent.workspace((await s.store.get(threadId))!.workspaceRef)).readFile(AUTH));
+
+	beforeAll(async () => {
+		s = await stack();
+		await s.grantAll("ada");
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 20 });
+		backing.register("muse", async (ctx) => {
+			runs++;
+			running++;
+			peak = Math.max(peak, running);
+			calls.push({ argv: ctx.argv, env: ctx.env });
+			try {
+				const have = parse(new TextDecoder().decode(await ctx.workspace.readFile(AUTH)));
+				if (!meta.keys.has(have.api_key)) {
+					if (have.access_token !== meta.access) {
+						meta.refused++;
+						return { stderr: museFixture("expired"), code: 1 };
+					}
+					const key = `LLM_1_key${++meta.minted}`;
+					meta.keys.add(key);
+					meta.mints++;
+					await ctx.workspace.writeFile(AUTH, enc(museAuth({ access: have.access_token, refresh: have.refresh_token, expiresAt: have.expires_at, key })), 0o600);
+				}
+				await work.during?.();
+				await new Promise((resolve) => setTimeout(resolve, work.ms));
+				return { stdout: museFixture("turn"), code: 0 };
+			} finally {
+				running--;
+			}
+		});
+		agent = new Seeded(backing);
+		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
+	});
+	afterAll(async () => s.close());
+
+	const port = (renew = { waitMs: 3000, pollMs: 20 }) => new CliTurnPort({ cli: muse, compute: agent, store: s.store, scheduler: s.scheduler, vault, syncMs: 10, renew });
+	const start = async (name: string, p = port()) => {
+		const { threadId } = await s.forge.start(ada, startReq(name, { harness: "muse", profile: { providerId: "meta", model: "default" } }));
+		return { threadId, step: () => s.worker({ compute: agent, turns: { muse: p } }, name).step(threadId) };
+	};
+	/** Meta accepts the access token `access` and the keys listed; the vault holds a login with `access` and the first of them. */
+	const reset = async (o: { access?: string; keys?: string[]; vault?: { access?: string; key?: string; expiresAt?: number } } = {}) => {
+		Object.assign(meta, { access: o.access ?? "A1", keys: new Set(o.keys ?? ["LLM_1_key1"]), minted: 1, mints: 0, refused: 0 });
+		running = peak = runs = 0;
+		calls.length = 0;
+		work = { ms: 0 };
+		await setLogin(museAuth({ access: o.vault?.access ?? "A1", key: o.vault?.key ?? "LLM_1_key1", expiresAt: o.vault?.expiresAt }));
+	};
+
+	it("runs two threads of one person together, with no lock and no waiting, on the unmodified CLI with contributor mode off, and leaves the login as it was", async () => {
+		await reset();
+		const before = await vaulted();
+		work = { ms: 150 };
+		const [a, b] = await Promise.all([start("par-a"), start("par-b")]);
+		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
+		expect(peak).toBe(2);
+		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
+		// Each run has the person's own login and no key of anyone's, and Contributor mode is off on both.
+		expect(calls).toHaveLength(2);
+		for (const call of calls) {
+			expect(call.argv.slice(call.argv.indexOf("--contributor-mode"), call.argv.indexOf("--contributor-mode") + 2)).toEqual(["--contributor-mode", "off"]);
+			expect(call.env).toMatchObject({ MUSE_CONTRIBUTOR_MODE: "0" });
+			expect(call.env).not.toHaveProperty("META_API_KEY");
+		}
+		// Nothing was refreshed, so nothing was written; no lock was taken; no workspace keeps a copy.
+		expect(await vaulted()).toEqual(before);
+		expect(await s.scheduler.acquireLogin("ada", "muse", "probe")).toBe(true);
+		await s.scheduler.releaseLogin("ada", "muse", "probe");
+		for (const { threadId } of [a, b]) await expect((await agent.workspace((await s.store.get(threadId))!.workspaceRef)).readFile(AUTH)).rejects.toThrow();
+	});
+
+	it("lets two runs that both have their key refused each mint another, keeps one login in the vault, and gives the other run that copy", async () => {
+		// The vault's key is one Meta no longer accepts; both runs mint, together.
+		await reset({ keys: [] });
+		work = { ms: 250 };
+		const [a, b] = await Promise.all([start("mint-a"), start("mint-b")]);
+		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
+		expect(meta).toMatchObject({ mints: 2, refused: 0 });
+		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
+		// One of the two minted keys is kept, over the same sign-in: the token the person signed in with is untouched.
+		const kept = parse((await vaulted()).text);
+		expect(["LLM_1_key2", "LLM_1_key3"]).toContain(kept.api_key);
+		expect(kept).toMatchObject({ access_token: "A1", refresh_token: "R1" });
+		expect(meta.keys.has(kept.api_key)).toBe(true);
+	});
+
+	it("puts a sign-in the person made meanwhile into a running workspace, and doesn't write it back as the run's own", async () => {
+		await reset();
+		const t = await start("pull");
+		const before = (await vaulted()).version;
+		const again = museAuth({ access: "A2", refresh: "R2", key: "LLM_1_key9", expiresAt: 1799999999 });
+		let seen = "";
+		work = {
+			ms: 0,
+			during: async () => {
+				await setLogin(again);
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				seen = await workspaceLogin(t.threadId);
+			},
+		};
+		expect(await t.step()).toBe("done");
+		expect(seen).toBe(again);
+		expect(await vaulted()).toEqual({ version: before + 1, text: again });
+	});
+
+	it("goes on with the sign-in a person made again when its own was refused, instead of failing the turn", async () => {
+		// Meta accepts only the new sign-in (A2); the vault still holds the old one, which the run is given.
+		await reset({ access: "A2", keys: [] });
+		const t = await start("renew");
+		const again = museAuth({ access: "A2", refresh: "R2", key: "LLM_1_key0", expiresAt: 1799999999 });
+		// The person signs in again while the first try is refused and the runner waits for a newer login.
+		setTimeout(() => void setLogin(again), 100);
+		expect(await t.step()).toBe("done");
+		// The first run was refused, the second minted a key from the new token.
+		expect(meta).toMatchObject({ refused: 1, mints: 1 });
+		expect(runs).toBe(2);
+		expect(await s.store.get(t.threadId)).toMatchObject({ state: "idle", stateReason: null });
+		expect(parse((await vaulted()).text)).toMatchObject({ access_token: "A2", refresh_token: "R2", api_key: "LLM_1_key2" });
+	});
+
+	it("still ends the turn login_required when the sign-in really is gone: nothing newer in the vault, nothing run again", async () => {
+		await reset({ access: "A2", keys: [] });
+		const t = await start("dead", port({ waitMs: 150, pollMs: 20 }));
+		await t.step();
+		expect(await s.store.get(t.threadId)).toMatchObject({ state: "waiting_input", stateReason: "login_required" });
+		expect(runs).toBe(1);
+		// The login the person has is left as it was.
+		expect(parse((await vaulted()).text)).toMatchObject({ access_token: "A1" });
+	});
+});
+
+// A person's Antigravity threads share one Google login. `agy` rewrites its token file in place and two processes that refresh together have left it as `{"token":null}` (antigravity-cli#2098), so each run has
+// a copy of its own and the vault keeps the copies in step. The fake `agy` below does what the real 1.5.26 was seen to do (docs/coding-antigravity.md, "Several threads at once"): it reads the token file
+// once, refreshes an expired token with its refresh token and writes the result over the file in place, and with a refresh token Google refuses it ends the turn as signed out.
+describe("antigravity threads of one person at once", () => {
+	const TOKEN = "/workspace/.gemini/antigravity-cli/antigravity-oauth-token";
+	const PATH = "antigravity-cli/antigravity-oauth-token";
+	const NOW = Date.parse("2026-12-10T21:00:00Z");
+	/** The expiry of the `n`th access token Google issued: an hour after the refresh, so later refreshes expire later. */
+	const expiryOf = (n: number) => new Date(NOW + 3_600_000 + n * 60_000).toISOString().replace("Z", "000000Z");
+	const STALE = "2026-12-10T20:00:00.000000000Z";
+	let s: Awaited<ReturnType<typeof stack>>;
+	let agent: Seeded;
+	let vault: ForgeVault;
+	/** The refresh token Google accepts now, whether it rotates, and how many refreshes it has served and refused. */
+	const google = { refresh: "gr-1", rotate: false, issued: 0, served: 0, refused: 0 };
+	let work: { ms: number; during?: (write: (text: string) => Promise<void>) => Promise<void> } = { ms: 0 };
+	let running = 0;
+	let peak = 0;
+	let runs = 0;
+	const enc = (text: string) => new TextEncoder().encode(text);
+	const parse = (text: string) => (JSON.parse(text) as { token: { access_token: string; refresh_token: string; expiry: string } }).token;
+
+	/** The person's login in the vault, replaced whatever it was (its settings stay). */
+	const setLogin = async (text: string) => void (await vault.save("ada", "antigravity", [{ path: PATH, mode: 0o600, data: enc(text) }], (await vault.load("ada", "antigravity")).version));
+	const vaulted = async () => {
+		const entry = await vault.load("ada", "antigravity");
+		return { version: entry.version, text: new TextDecoder().decode(entry.files!.find((f) => f.path === PATH)!.data) };
+	};
+	const workspaceLogin = async (threadId: string) => new TextDecoder().decode(await (await agent.workspace((await s.store.get(threadId))!.workspaceRef)).readFile(TOKEN));
+
+	beforeAll(async () => {
+		s = await stack();
+		await s.grantAll("ada");
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 20 });
+		backing.register("agy", async (ctx) => {
+			runs++;
+			running++;
+			peak = Math.max(peak, running);
+			try {
+				const have = parse(new TextDecoder().decode(await ctx.workspace.readFile(TOKEN)));
+				if (Date.parse(have.expiry) <= NOW) {
+					if (have.refresh_token !== google.refresh) {
+						google.refused++;
+						return { stdout: antigravityFixture("unauth"), code: 1 };
+					}
+					google.served++;
+					const n = ++google.issued;
+					if (google.rotate) google.refresh = `gr-${n + 1}`;
+					await ctx.workspace.writeFile(TOKEN, enc(antigravityToken({ access: `ga-${n + 1}`, refresh: google.rotate ? google.refresh : have.refresh_token, expiry: expiryOf(n) })), 0o600);
+				}
+				await work.during?.((text) => ctx.workspace.writeFile(TOKEN, enc(text), 0o600));
+				await new Promise((resolve) => setTimeout(resolve, work.ms));
+				return { stdout: antigravityFixture("turn"), code: 0 };
+			} finally {
+				running--;
+			}
+		});
+		agent = new Seeded(backing);
+		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
+	});
+	afterAll(async () => s.close());
+
+	const port = (o: { syncMs?: number; renew?: { waitMs: number; pollMs: number } } = {}) => new CliTurnPort({ cli: antigravity, compute: agent, store: s.store, scheduler: s.scheduler, vault, syncMs: o.syncMs ?? 10, renew: o.renew ?? { waitMs: 3000, pollMs: 20 } });
+	const start = async (name: string, p = port()) => {
+		const { threadId } = await s.forge.start(ada, startReq(name, { harness: "antigravity", profile: { providerId: "antigravity", model: "default" } }));
+		return { threadId, step: () => s.worker({ compute: agent, turns: { antigravity: p } }, name).step(threadId) };
+	};
+	const reset = async (token: string, o: { rotate?: boolean } = {}) => {
+		Object.assign(google, { refresh: "gr-1", rotate: o.rotate ?? false, issued: 0, served: 0, refused: 0 });
+		running = peak = runs = 0;
+		work = { ms: 0 };
+		await setLogin(token);
+	};
+
+	it("runs two threads of one person together, with no lock and no waiting, and leaves the login as it was", async () => {
+		await reset(antigravityToken({ expiry: expiryOf(0) }));
+		const before = await vaulted();
+		work = { ms: 150 };
+		const [a, b] = await Promise.all([start("agy-par-a"), start("agy-par-b")]);
+		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
+		expect(peak).toBe(2);
+		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
+		expect(await vaulted()).toEqual(before);
+		expect(await s.scheduler.acquireLogin("ada", "antigravity", "probe")).toBe(true);
+		await s.scheduler.releaseLogin("ada", "antigravity", "probe");
+		for (const { threadId } of [a, b]) await expect((await agent.workspace((await s.store.get(threadId))!.workspaceRef)).readFile(TOKEN)).rejects.toThrow();
+	});
+
+	it("lets two runs refresh the same expired token together, each in its own file, and keeps the refresh that expires later", async () => {
+		await reset(antigravityToken({ expiry: STALE }));
+		work = { ms: 250 };
+		const [a, b] = await Promise.all([start("agy-both-a"), start("agy-both-b")]);
+		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
+		expect(google).toMatchObject({ served: 2, refused: 0 });
+		// Google issued two access tokens; the one that lasts longer is the one that stays, whichever run saved first, and the refresh token is as it was.
+		expect(parse((await vaulted()).text)).toEqual({ access_token: "ga-3", token_type: "Bearer", refresh_token: "gr-1", expiry: expiryOf(2), expires_in: 3600 });
+	});
+
+	it("goes on with the vault's login when a rotated refresh token was spent by the other run, and Google never sees a spent token twice", async () => {
+		await reset(antigravityToken({ expiry: STALE }), { rotate: true });
+		// Both runs start from the same stale login; Google rotates the refresh token, so whichever is second is refused, and has to find the other's login.
+		work = { ms: 250 };
+		const [a, b] = await Promise.all([start("agy-rot-a"), start("agy-rot-b")]);
+		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
+		expect(google).toMatchObject({ served: 1, refused: 1, refresh: "gr-2" });
+		// One refresh, one refusal, and the refused run run again with the login that refresh made.
+		expect(runs).toBe(3);
+		expect(parse((await vaulted()).text)).toMatchObject({ access_token: "ga-2", refresh_token: "gr-2" });
+	});
+
+	it("never keeps a null or cut-off token: one the CLI left in the workspace is put right from the vault while it runs, and the vault's login stays", async () => {
+		const good = antigravityToken({ expiry: expiryOf(0) });
+		await reset(good);
+		const before = await vaulted();
+		const t = await start("agy-null");
+		let seen = "";
+		work = {
+			ms: 0,
+			during: async (write) => {
+				// What #2098 leaves, written in place; the run goes on, and the next sync finds it still so a moment later.
+				await write('{"token":null}');
+				await new Promise((resolve) => setTimeout(resolve, 700));
+				seen = await workspaceLogin(t.threadId);
+			},
+		};
+		expect(await t.step()).toBe("done");
+		expect(seen).toBe(good);
+		expect(await vaulted()).toEqual(before);
+	});
+
+	it("refuses to write back a token the CLI left null or cut off, and leaves the last good one in the vault", async () => {
+		const good = antigravityToken({ expiry: expiryOf(0) });
+		const whole = antigravityToken({ access: "ga-9", expiry: expiryOf(9) });
+		for (const [name, bad] of [["null", '{"token":null}'], ["empty", ""], ["cut off", whole.slice(0, 60)], ["no method", '{"token":{"access_token":"x"}}']] as const) {
+			await reset(good);
+			const before = await vaulted();
+			// No sync step before the end: only the write-back at the turn's end sees what the run left.
+			const t = await start(`agy-bad-${name}`, port({ syncMs: 3_600_000 }));
+			work = { ms: 0, during: (write) => write(bad) };
+			expect(await t.step()).toBe("done");
+			expect(await vaulted(), name).toEqual(before);
+		}
+	});
+
+	it("doesn't take a token being written in place for a broken one: it is read again a moment later, and the whole one is saved", async () => {
+		await reset(antigravityToken({ expiry: expiryOf(0) }));
+		const t = await start("agy-inplace");
+		const next = antigravityToken({ access: "ga-7", expiry: expiryOf(7) });
+		let midWrite = "";
+		work = {
+			ms: 0,
+			during: async (write) => {
+				// Truncated first, written a moment after, as `agy` does.
+				await write("");
+				await new Promise((resolve) => setTimeout(resolve, 40));
+				// Several sync steps have gone by, and none has put anything over what the CLI is writing.
+				midWrite = await workspaceLogin(t.threadId);
+				await new Promise((resolve) => setTimeout(resolve, 40));
+				await write(next);
+				await new Promise((resolve) => setTimeout(resolve, 500));
+			},
+		};
+		expect(await t.step()).toBe("done");
+		expect(midWrite).toBe("");
+		expect((await vaulted()).text).toBe(next);
+	});
+
+	it("refuses a stale write-back: a login another run refreshed later stays in the vault, and one refreshed later than it replaces it", async () => {
+		const other = antigravityToken({ access: "ga-other", refresh: "gr-other", expiry: expiryOf(5) });
+		const settle = async (name: string, expiry: string) => {
+			await reset(antigravityToken({ expiry: STALE }));
+			// No sync step: only what the run writes back, from the version it restored, which another run has moved on from.
+			const t = await start(name, port({ syncMs: 3_600_000 }));
+			work = {
+				ms: 0,
+				during: async (write) => {
+					await write(antigravityToken({ access: "ga-mine", expiry }));
+					await setLogin(other);
+				},
+			};
+			expect(await t.step()).toBe("done");
+			return parse((await vaulted()).text);
+		};
+		// Mine expires before the other's: refused.
+		expect(await settle("agy-stale", expiryOf(3))).toMatchObject({ access_token: "ga-other" });
+		// Mine expires after it: it goes over the other's.
+		expect(await settle("agy-newer", expiryOf(8))).toMatchObject({ access_token: "ga-mine" });
 	});
 });

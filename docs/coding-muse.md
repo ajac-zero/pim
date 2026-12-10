@@ -41,9 +41,22 @@ Muse Code takes either, and a person connects one on the coding page (Settings �
 
 If a person has both, **the login is used**: the CLI itself uses `META_API_KEY` ahead of a stored login, so setting it would silently move a subscription's runs onto a pay-as-you-go key. The status the API gives says which one (`method: "subscription" | "api_key"`), and disconnecting takes both.
 
-The login's refresh can't be shared by two runs at once as far as is known (`concurrentLogin` is unset), so a person's subscription turns take the per-person lock and run one at a time, as Claude Code's do. A key takes no lock.
+A person's subscription turns run together, with no lock ([Several threads at once](#several-threads-at-once)). A key takes no lock either.
 
 A run with no usable login prints `missing meta credentials: run `muse login` or set META_API_KEY …` or `your saved login is no longer valid. Log in again …` on its error output and exits 1, or fails with `your API key from META_API_KEY was rejected — update or unset it`. All end the turn `login_required`, and the thread waits for the person.
+
+## Several threads at once
+
+A person's Muse Code threads, on a subscription login, run at the same time with no lock (`concurrentLogin`, as Codex's do), whatever machines they are on. Each run has a copy of the login in its own workspace, so no two processes ever write one file, and the vault keeps the copies in step (`syncHarnessCredentials`, `renewHarnessCredentials`: [coding-codex.md](coding-codex.md), "Several threads at once"). This is how the CLI behaves, as found by running the real binary (1.4.28-R10562.1) against a stand-in for `auth.meta.com` and `api.meta.ai` of our own, in a network namespace with no route out, with no Meta credential involved:
+
+- **It never refreshes its OAuth token.** `muse login` saves `access_token`, `refresh_token`, `expires_at` and a minted `api_key` (with `api_base_url`) under `providers.meta` in `auth.json`. A run uses the `api_key`. When the Model API refuses it (401), the CLI mints another with `POST api.meta.ai/muse-code/key`, sent the access token, and writes it into the file. It was never seen to call a token endpoint with the refresh token, not with the key and the access token both refused, and not with `expires_at` in the past (`refreshes: 0` at the stand-in in every run; the one `refresh_token` grant string in the binary sits among its MCP server sign-in code). So there is no rotating token to spend twice: copies of one sign-in differ only in the key, and the access token and refresh token never change until the person signs in again.
+- **It writes the file whole**, to a temporary file in the same directory and then a rename (`.auth.json.tmp-<pid>-<n>`, seen with inotify). A reader never sees half of it.
+- **It doesn't re-read the file while it runs**, neither before a re-mint nor on the next request: a newer key written into the file mid-run was ignored, the old key refused, a key minted and written over it. A login pulled into a running workspace therefore takes effect at the next turn; it does no harm to the run.
+- **A refused sign-in ends the run, exit 1,** with `your saved login is no longer valid. Log in again or use a different account.` on its output and `run ended with Failed: …` as the result: `loginFailure` and `refreshFailure` match it, so the turn waits up to 15 s for a newer login in the vault (a person who signed in again meanwhile), runs once more with it, and otherwise ends `login_required`. It left `auth.json` untouched.
+
+What the vault does with the copies: a run's re-minted key is saved when the vault is still at the version the run restored; when another run saved first, the two copies are of one sign-in, so the first stays and the other run is given it (`loginFreshness` reads `expires_at`, so a copy of an older sign-in never replaces a newer one). A copy that holds no credential is never saved (`loginProblem`).
+
+What this does not settle: whether Meta's server revokes the older key when it mints a new one. If it does, two runs that re-mint at the same time would each refuse the other's key and mint again, which costs requests, not the login; the stand-in doesn't revoke on a mint. Nor was a real login's lifetime seen.
 
 ## Its events
 
@@ -77,7 +90,7 @@ Making Muse Code's own sandbox work would need a container that allows unprivile
 - **A key is not shared or transferred (3.1), and nothing may be resold or offered through a gateway or proxy (10.1).** A login or key here is one person's, in that person's own vault entry, given only to their own sessions. For the same reason, the Meta Model API must not be added as a provider the admin shares with everyone, and a subscription credential must not be pasted into a model provider: the subscription is for the Muse Code CLI alone (3.2). A person's own key is stored by whoever runs this Pim, which Meta's terms don't speak to; a person who doesn't want that should connect the subscription, which Pim stores only as the CLI's own file.
 - **Content a person must keep confidential, or personal information, must not go to Contributor Services (6.2),** and some places are excluded from them. Standard mode for every run, and a refusal of Contributor models, is how Pim keeps to this; the account setting is the person's.
 - **Users must be 18 or older and not under sanctions (10.1);** this is the deployment's and the person's to see to, as with every connector.
-- **No training of competing models on outputs, and no circumventing usage limits (10.1).** A person's subscription turns run one at a time, and a usage limit ends a turn as a limit, not as something to retry around.
+- **No training of competing models on outputs, and no circumventing usage limits (10.1).** Several of a person's threads share their one subscription login, which is still that person's own, and a usage limit ends a turn as a limit, not as something to retry around.
 - **AI use stays labeled.** Nothing here changes how a coding thread's commits and pull requests say an agent made them, which is the same for every harness.
 
 ## Egress
@@ -91,4 +104,4 @@ The tests run the real parser, command and runner against what the real binary p
 - that `muse login` finishes in a workspace under OpenShell with its egress policy (the output was captured, and the login was never approved), and what `auth.json` holds after one (the file's fields were read from Meta's launcher, which reads `providers.meta.access_token`);
 - that Contributor mode is off for a subscription's run (there is nothing in the log to see it by; check the account's settings, or the model id the run reports, after the first run);
 - what a real model's output carries that the stand-in's didn't (reasoning, subagents, parallel calls), and what a subscription's usage limit says;
-- whether `muse` re-reads `auth.json` before it refreshes it, which decides whether a subscription's turns could run together.
+- whether a real Meta account's re-minted API key invalidates the key it replaces (see [Several threads at once](#several-threads-at-once)), and how long its access token lives.

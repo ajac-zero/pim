@@ -72,7 +72,11 @@ export const antigravity: CliHarness = {
 	reportsCost: false,
 	shellTool: "run_command",
 	// No self-update. `SSH_CONNECTION` makes it keep its login in the file under its home even where a desktop keyring exists, as in the workspace.
-	// A login's runs aren't shared (`concurrentLogin` is unset): two refreshes at once can leave the token file as a null token on headless Linux (antigravity-cli#2098), so the person's lock serializes turns.
+	// A person's runs share the login without a lock, each on a copy of its own that the vault keeps in step (docs/coding-antigravity.md, "Several threads at once"). `agy` rewrites its token file in place and
+	// two processes refreshing together can leave it null or cut off (antigravity-cli#2098, #2111), so no two processes ever share a file, and a copy that is no token is never kept (`loginProblem`).
+	// A refresh the vendor refuses makes `agy` offer a browser sign-in and, in a headless run, fail after a minute with the message below: the vault's newest login is then tried (`refreshFailure`).
+	concurrentLogin: true,
+	refreshFailure: /authentication (?:failed|required)|URL to log in/i,
 	env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true", SSH_CONNECTION: "1" },
 	// Google's sign-in and token endpoints, the Cloud Code backends the models are served from, and the Gemini and Vertex APIs.
 	egress: [

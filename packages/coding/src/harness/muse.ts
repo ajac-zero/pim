@@ -100,7 +100,11 @@ export const muse: CliHarness = {
 	],
 	// What a run with no usable login prints on its error output, and no result: "missing meta credentials: run `muse login` or set META_API_KEY …" and "your saved login is no longer valid. Log in again …".
 	loginFailure: /missing meta credentials|saved login is no longer valid|run `muse login`|log in again|credentials (?:are invalid|were not found)/i,
-	// The same login is not shared between a person's runs (`concurrentLogin` is unset): whether `muse` re-reads its session before it refreshes one is not known, so the person's lock serializes the turns of a subscription.
+	// A person's runs share the login without a lock, each on a copy of its own that the vault keeps in step (docs/coding-muse.md, "Several threads at once"). `muse` never refreshes its OAuth token: it
+	// signs in once, keeps a minted API key beside it in `auth.json`, and when that key is refused mints another from the token, writing the file whole by rename. Copies of one sign-in differ only in the key,
+	// so there is nothing to race over. It does not re-read the file while it runs, and a sign-in the account no longer accepts ends the run with the message below, which is recovered from the vault's newest login (`refreshFailure`).
+	concurrentLogin: true,
+	refreshFailure: /saved login is no longer valid/i,
 	login: {
 		mode: "device_code",
 		// Prints the sign-in page, with the code already in its address, and the code to confirm there; waits for the approval and exits 0 with its login saved.

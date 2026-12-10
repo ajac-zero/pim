@@ -28,3 +28,17 @@ export const museLines = (name: Name) => museFixture(name).trimEnd().split("\n")
 
 /** The session the thread named on the command line: the fixtures' own ids are the ones their runs made up, which the parser doesn't use. */
 export const MUSE_SESSION = "7c1f0e52-3b8a-4d6e-9a40-5e2d81c7b3f9";
+
+/**
+ * `muse/auth.json` as `muse login` leaves it: the fields are the real binary's (1.4.28, run against a stand-in for Meta's sign-in and Model API servers, with no Meta credential), the values are made up.
+ * `muse` uses `api_key` until the Model API refuses it, then mints another from `access_token` and writes the file again; it never uses `refresh_token`.
+ */
+export const museAuth = (o: { access?: string; refresh?: string; key?: string; expiresAt?: number } = {}) =>
+	JSON.stringify(
+		{
+			schema_version: 1,
+			providers: { meta: { access_token: o.access ?? "A1", api_base_url: "https://api.meta.ai/v1", api_key: o.key ?? "LLM_1_key1", expires_at: o.expiresAt ?? 1796941992, mechanism: "oauth", obtained_via: "device_code", refresh_token: o.refresh ?? "R1", subs_active: false } },
+		},
+		null,
+		2,
+	);

@@ -4738,7 +4738,7 @@ async function main(): Promise<void> {
 	if (embedded) process.on("exit", () => embedded.stop());
 	else if (!isDarwin && !owned) void ensureDisplayd(url, log);
 	const desktop = pimos && embedded && displays ? primaryDesktop(displays) : undefined;
-	const macPermissions = isDarwin && macosModule ? await macosModule.inspectMacOSPermissions() : { screenRecording: true, accessibility: true, chromePath: chrome ?? null };
+	const macPermissions = isDarwin && macosModule ? await macosModule.inspectMacOSPermissions() : { screenRecording: true, accessibility: true, appManagement: true, chromePath: chrome ?? null };
 	const control = controlModule
 		? new controlModule.OutpostControl({
 				...(ipcOutpostId ? { outpostId: ipcOutpostId } : {}),

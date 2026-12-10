@@ -96,7 +96,7 @@ describe("OutpostControl capability advertisement, local revocation, and fencing
 			outpostId: "pc_mac1",
 			platform: "darwin",
 			grantedRoots: [root],
-			permissions: { screenRecording: true, accessibility: true, chromePath: null },
+			permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 			desktopSupported: true,
 		});
 		const replies: Record<string, unknown>[] = [];
@@ -243,7 +243,7 @@ describe("Authenticated local Unix domain socket IPC client", () => {
 					outpostId: "pc_mac1",
 					platform: "darwin",
 					grantedRoots: [root],
-					permissions: { screenRecording: true, accessibility: true, chromePath: null },
+					permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 					desktopSupported: true,
 				});
 				const driver = createMacOSDesktopDriver(sockPath, control);
@@ -315,7 +315,7 @@ describe("Authenticated local Unix domain socket IPC client", () => {
 					outpostId: "pc_mac1",
 					platform: "darwin",
 					grantedRoots: [root],
-					permissions: { screenRecording: true, accessibility: true, chromePath: null },
+					permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 					desktopSupported: true,
 				});
 				const screen = createMacOSScreenHost(sockPath, control);
@@ -433,7 +433,7 @@ describe("Desktop session epoch synchronization across restart and reconnect", (
 					outpostId: "pc_mac1",
 					platform: "darwin",
 					grantedRoots: [root],
-					permissions: { screenRecording: true, accessibility: true, chromePath: null },
+					permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 					desktopSupported: true,
 				});
 				const driver = createMacOSDesktopDriver(sockPath, control);
@@ -834,7 +834,7 @@ describe("Defect 1: Resilient macOS engine_state sync across socket startup race
 			outpostId: "pc_mac1",
 			platform: "darwin",
 			grantedRoots: [root],
-			permissions: { screenRecording: true, accessibility: true, chromePath: null },
+			permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 			desktopSupported: true,
 		});
 		const bridge = new MacOSOutpostBridgeClient({

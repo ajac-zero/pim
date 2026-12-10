@@ -15,8 +15,8 @@ export interface LoginFlows {
 	submitCode(ownerId: string, harness: string, code: string): Promise<unknown>;
 }
 
-/** Only what the API may say of an entry: not its version, and not even an API key's length. */
-const publicStatus = ({ harness, connected, updatedAt, byteLength }: VaultStatus) => ({ harness, connected, updatedAt, byteLength: isApiKeyHarness(harness) ? null : byteLength });
+/** Only what the API may say of an entry: not its version, and not even an API key's length; for a harness with a login and a key, which of them is connected. */
+const publicStatus = ({ harness, connected, updatedAt, byteLength, method }: VaultStatus) => ({ harness, connected, updatedAt, byteLength: isApiKeyHarness(harness) ? null : byteLength, ...(method ? { method } : {}) });
 
 /** `vault` may be a function of the owner, for a process that reads under row-level security (the vault's table is owner-scoped). */
 export function codingVault(d: {

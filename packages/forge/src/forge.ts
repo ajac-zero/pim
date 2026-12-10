@@ -4,6 +4,7 @@ import { NO_ENVIRONMENT } from "@pim/coding/environment-cache";
 import { type OrbClient } from "@pim/coding/orb/types";
 import { pageTranscript, transcriptOutput } from "@pim/coding/transcript";
 import type { TranscriptMessage } from "@pim/shared/transcript";
+import { museModelProblem } from "@pim/shared/harnesses";
 import { type Actor, Authz, assertCapability, assertPushBranch, repoName, type Permission } from "./authz";
 import { type ComputeHandle, type ComputeProvider, type QuiesceHandle } from "./compute";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
@@ -172,6 +173,9 @@ export class Forge {
 		await this.c.authz.check(actor, "coding:start", { repo: req.repo, pool: harness === "amp" ? null : (pool ?? null) });
 		// The model is always named: a thread never starts on whatever its harness or the deployment would pick.
 		const profile = codingProfile(req.profile);
+		// Muse Code is asked for its model by name, and a Contributor model (which Meta may train on) is never one.
+		const museProblem = harness === "muse" ? museModelProblem(profile.model) : null;
+		if (museProblem) throw new ForgeError("invalid", museProblem);
 		await assertCapability(this.c.db, harness, this.c.ampConfigured, pool);
 		await tx(this.c.db, (q) => this.c.scheduler.checkQuota(q, actor.ownerId, actor.tenantId ?? null, { startingWorkspaceThread: false }));
 		const parent = req.parent ? (await this.own(actor, req.parent)).threadId : null;

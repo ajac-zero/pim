@@ -1,4 +1,4 @@
-// A real TurnPort for the vendor CLIs (claude-code, codex, antigravity, mistral-vibe): `@pim/coding`'s HarnessRunner and command builders/parsers, run through the sandbox's Workspace.
+// A real TurnPort for the vendor CLIs (claude-code, codex, antigravity, muse, mistral-vibe): `@pim/coding`'s HarnessRunner and command builders/parsers, run through the sandbox's Workspace.
 import { environmentBrief } from "@pim/coding/repo-environment";
 import type { CodingEnvironment } from "@pim/coding/environment-cache";
 import { randomUUID } from "node:crypto";
@@ -117,14 +117,14 @@ export class CliTurnPort implements TurnPort {
 		const workspace = await this.workspace(turn);
 		const sess = (await store.db.query<Row>("select session_id, cost_usd, usage from pim_forge.forge_harness_sessions where thread_id = $1 and harness = $2", [turn.threadId, thread.harness])).rows[0];
 		const sessionId = turn.sessionId ?? randomUUID();
-		const auth = await authEnv({} as never, cli, (h) => vault.loadApiKey(thread.ownerId, h));
+		const auth = await authEnv({} as never, cli, (h) => vault.loadApiKey(thread.ownerId, h), async (h) => (await vault.status(thread.ownerId)).find((status) => status.harness === h)?.method === "subscription");
 		const runner = new HarnessRunner(this.deps(turn.threadId, thread.ownerId, computeTag(thread), turn.operationId, workspace, auth, turn));
 		const onAbort = () => void runner.abort();
 		turn.signal.addEventListener("abort", onAbort);
 		try {
 			const prepared = await runner.prepare(turn.operationId, { sessionId, resume: turn.resume });
 			if (prepared.status === "busy") return { outcome: "busy", detail: `Another of your coding threads is running ${cli.name}; this one starts when it ends` };
-			if (prepared.status === "login_required") return { outcome: "login_required", detail: `Connect ${cli.name} with ${cli.apiKeyEnv ? "your API key" : "your subscription"}, then continue the thread` };
+			if (prepared.status === "login_required") return { outcome: "login_required", detail: `Connect ${cli.name} with ${cli.login && cli.apiKeyEnv ? "your subscription or API key" : cli.apiKeyEnv ? "your API key" : "your subscription"}, then continue the thread` };
 			const before = { costUsd: sess ? Number(sess.cost_usd) : 0, usage: sess?.usage ?? null };
 			const r = await runner.run({ prompt: turn.prompt, sessionId, resume: turn.resume, maxBudgetUsd: cli.reportsCost ? turn.maxBudgetUsd : null, model: cliModel(thread.profile), effort: cliEffort(thread.profile), instructions: [this.d.instructions ?? forgeInstructions(workspaceRoot(workspace)), (() => { const e = (thread.provisioning as { environment?: CodingEnvironment } | null)?.environment; return e && Array.isArray(e.toolchains) ? environmentBrief(e) : null; })()].filter(Boolean).join("\n\n"), sessionBefore: before }, null).catch((error): RunResult => ({ status: "unanswered", reason: "harness_error", detail: String(error instanceof Error ? error.message : error).slice(0, 500), sessionId: null, sessionCostUsd: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessionUsage: null, model: null, lines: 0 }));
 			return this.map(r, sess && sess.session_id === r.sessionId ? before : { costUsd: 0, usage: null });

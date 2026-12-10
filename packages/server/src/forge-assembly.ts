@@ -22,6 +22,7 @@ import { ProviderRegistry, type GitProvider } from "@pim/coding/git-broker/provi
 import { antigravity } from "@pim/coding/harness/antigravity";
 import { claudeCode } from "@pim/coding/harness/claude-code";
 import { codex } from "@pim/coding/harness/codex";
+import { muse } from "@pim/coding/harness/muse";
 import { mistralVibe } from "@pim/coding/harness/vibe";
 import type { WorkspaceProvider } from "@pim/coding/workspace/types";
 import type { EnvelopeCrypto, ObjectStore } from "@pim/contracts/platform";
@@ -159,14 +160,14 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 	const git: GitHost = overrides.git ?? (hostConfigured ? new ProviderGitHost(providerDeps) : unavailable("configure the GitHub App or Gitea"));
 	const gitUpstream: GitUpstream = overrides.gitUpstream ?? providerUpstream(providerDeps);
 
-	// Turns: pi on pi-durable and PostgreSQL, and the four vendor CLIs, in the sandbox OpenShell makes. Amp needs no sandbox, only the person's key.
+	// Turns: pi on pi-durable and PostgreSQL, and the five vendor CLIs, in the sandbox OpenShell makes. Amp needs no sandbox, only the person's key.
 	const turns: Partial<Record<Harness, TurnPort>> = {};
 	const models = overrides.models ?? ownerModels(db, crypto, env);
 	if (compute) {
 		// What a thread that names no model runs on: the person's own choice (Settings), then the deployment's coding default, then its default for every agent, then Claude; and when the person cannot run any of those, the best model they can.
 		const [provider, ...rest] = (env.PIM_CODING_DEFAULT_MODEL || env.PIM_DEFAULT_MODEL || "anthropic/claude-sonnet-5").split("/");
 		turns.pi = new PiTurnPort({ store, compute, models, preferred: ownerChosenModel(db), defaultModel: { provider: provider!, modelId: rest.join("/") } });
-		if (vault) for (const cli of [claudeCode, codex, antigravity, mistralVibe]) turns[cli.id as Harness] = new CliTurnPort({ cli, compute, store, scheduler, vault });
+		if (vault) for (const cli of [claudeCode, codex, antigravity, muse, mistralVibe]) turns[cli.id as Harness] = new CliTurnPort({ cli, compute, store, scheduler, vault });
 	}
 	const wiring = vault ? { db, vault, baseUrl: env.PIM_AMP_BASE_URL ?? "https://ampcode.com", ...(overrides.fetch ? { fetch: overrides.fetch } : {}) } : null;
 	const worker = new ForgeWorker({

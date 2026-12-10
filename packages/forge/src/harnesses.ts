@@ -1,8 +1,8 @@
-// What each coding harness honestly can and cannot do. The six do not share resume, cost or checkpoint semantics, and callers must read this instead of assuming.
+// What each coding harness honestly can and cannot do. The seven do not share resume, cost or checkpoint semantics, and callers must read this instead of assuming.
 
 import { type HarnessCapabilityDescriptor as ContractDescriptor } from "@pim/contracts/forge-seam";
 
-export const HARNESSES = ["pi", "claude-code", "codex", "antigravity", "mistral-vibe", "amp"] as const;
+export const HARNESSES = ["pi", "claude-code", "codex", "antigravity", "muse", "mistral-vibe", "amp"] as const;
 export type Harness = (typeof HARNESSES)[number];
 
 /** A: pi-durable in Forge, tools in the sandbox. B: one vendor CLI process per turn in the sandbox. C: a remote agent-hosted orb. */
@@ -38,6 +38,7 @@ export const CAPABILITIES: Readonly<Record<Harness, HarnessCapabilityDescriptor>
 	"claude-code": { harness: "claude-code", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "usd-delta", budgetEnforced: true, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false },
 	codex: { harness: "codex", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "tokens-only", budgetEnforced: false, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false },
 	antigravity: { harness: "antigravity", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "tokens-only", budgetEnforced: false, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false },
+	muse: { harness: "muse", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "tokens-only", budgetEnforced: false, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false },
 	"mistral-vibe": { harness: "mistral-vibe", family: "sandbox-cli", needsWorkspace: true, resume: "vendor-session-id", cost: "reported-total", budgetEnforced: true, checkpoints: true, forgePush: true, diff: "workspace", steer: "next-turn", onWorkerRestart: "interrupt-and-resume", sharesNormalAgentRunners: false },
 	amp: { harness: "amp", family: "remote-orb", needsWorkspace: false, resume: "remote-thread", cost: "orb-reported-usd", budgetEnforced: false, checkpoints: false, forgePush: false, diff: "remote-git-host", steer: "queued-at-remote", onWorkerRestart: "adopt", sharesNormalAgentRunners: false },
 };
@@ -48,7 +49,7 @@ export function toContractDescriptor(h: Harness): ContractDescriptor {
 	return { id: h, executionClass: d.family, supportsResume: true, supportsCostReporting: d.cost !== "tokens-only", supportsCheckpoints: d.checkpoints, requiresWorkspacePool: d.needsWorkspace };
 }
 
-export const CONTRACT_DIVERGENCES = ["claude-code.supportsCostReporting", "mistral-vibe.supportsCostReporting", "amp.supportsCostReporting", "claude-code.supportsCheckpoints", "codex.supportsCheckpoints", "antigravity.supportsCheckpoints", "mistral-vibe.supportsCheckpoints"] as const;
+export const CONTRACT_DIVERGENCES = ["claude-code.supportsCostReporting", "mistral-vibe.supportsCostReporting", "amp.supportsCostReporting", "claude-code.supportsCheckpoints", "codex.supportsCheckpoints", "antigravity.supportsCheckpoints", "muse.supportsCheckpoints", "mistral-vibe.supportsCheckpoints"] as const;
 
 export const capabilitiesOf = (harness: Harness): HarnessCapabilityDescriptor => CAPABILITIES[harness];
 

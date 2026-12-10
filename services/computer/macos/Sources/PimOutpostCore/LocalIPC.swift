@@ -314,7 +314,11 @@ public final class LocalIPCServer: @unchecked Sendable {
 	}
 
 	private func handleClient(fd: Int32, peer: IPCPeer) {
-		defer { Darwin.close(fd) }
+		let inflight = DispatchGroup()
+		defer {
+			inflight.wait()
+			Darwin.close(fd)
+		}
 		let writeLock = NSLock()
 		var buffer = Data()
 		var chunk = [UInt8](repeating: 0, count: 16_384)
@@ -370,7 +374,9 @@ public final class LocalIPCServer: @unchecked Sendable {
 
 				let targetQueue = Self.priorityMethods.contains(request.method) ? controlQueue : workerQueue
 				let handler = self.handler
+				inflight.enter()
 				targetQueue.async {
+					defer { inflight.leave() }
 					let response = handler(request, peer)
 					sendResponse(response)
 				}

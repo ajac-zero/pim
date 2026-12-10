@@ -15,14 +15,35 @@ public protocol SecretStore: Sendable {
 	func delete(account: String) throws
 }
 
-/// Redacts Pim computer/outpost tokens (`pimc_...`) before text enters logs, UI, or error messages.
+/// Redacts Pim computer/outpost tokens (`pimc_...`) and common inline credentials before text enters logs, UI, receipts, or error messages.
 public enum SecretRedactor {
-	private static let tokenRegex = try? NSRegularExpression(pattern: "pimc_[A-Za-z0-9_.-]+", options: [])
+	private static let rules: [(NSRegularExpression, String)] = {
+		let specs: [(String, NSRegularExpression.Options, String)] = [
+			("pimc_[A-Za-z0-9_.-]+", [], "pimc_[REDACTED]"),
+			("([a-z][a-z0-9+.-]*://)([^\\s/@'\"]+:[^\\s/@'\"]+)@", [.caseInsensitive], "$1[REDACTED]@"),
+			("((?:--header|-H)(?:=|\\s+)')((?:proxy-)?authorization|x-api-key|x-auth-token|api-key|private-token|cookie)\\s*:\\s*(?!(?:bearer\\s+)?pimc_\\[REDACTED\\])[^']*(')", [.caseInsensitive], "$1$2: [REDACTED]$3"),
+			("((?:--header|-H)(?:=|\\s+)\")((?:proxy-)?authorization|x-api-key|x-auth-token|api-key|private-token|cookie)\\s*:\\s*(?!(?:bearer\\s+)?pimc_\\[REDACTED\\])[^\"]*(\")", [.caseInsensitive], "$1$2: [REDACTED]$3"),
+			("((?:--header|-H)(?:=|\\s+))((?:proxy-)?authorization|x-api-key|x-auth-token|api-key|private-token|cookie)\\s*:\\s*(?!pimc_\\[REDACTED\\])\\S+", [.caseInsensitive], "$1$2: [REDACTED]"),
+			("\\b(Authorization\\s*:\\s*(?:(?:Bearer|Basic|Token|Digest|ApiKey|OAuth)\\s+)?)(?!pimc_\\[REDACTED\\])(?!\\[REDACTED\\])[^\\s'\"]+", [.caseInsensitive], "$1[REDACTED]"),
+			("((?:^|\\s)-u\\s+)(?:'[^'\\s]*:[^']*'|\"[^\"\\s]*:[^\"]*\"|[^\\s'\"]+:[^\\s'\"]+)", [], "$1[REDACTED]"),
+			("((?:^|\\s)--user(?:=|\\s+))(?:'[^']*'|\"[^\"]*\"|\\S+)", [.caseInsensitive], "$1[REDACTED]"),
+			("((?:^|\\s)--(?:(?:access|auth|bearer|refresh|client|api|private|master|session|user|app|bot|device|personal)[-_])?(?:password|passwd|pass|token|api[-_]?key|apikey|secret)(?:=|\\s+))(?!pimc_\\[REDACTED\\])(?!\\[REDACTED\\])(?:'[^']*'|\"[^\"]*\"|\\S+)", [.caseInsensitive], "$1[REDACTED]"),
+			("\\b(Bearer\\s+)(?!pimc_\\[REDACTED\\])(?!\\[REDACTED\\])[A-Za-z0-9._~+/=-]{8,}", [.caseInsensitive], "$1[REDACTED]"),
+			("\\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|AUTH_KEY|PRIVATE_KEY)[A-Za-z0-9_]*)=(?!pimc_\\[REDACTED\\])(?!\\[REDACTED\\])(\"[^\"]*\"|'[^']*'|\\S+)", [.caseInsensitive], "$1=[REDACTED]"),
+		]
+		return specs.compactMap { pattern, options, template in
+			guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+			return (regex, template)
+		}
+	}()
 
 	public static func redact(_ input: String) -> String {
-		guard let regex = tokenRegex else { return input }
-		let range = NSRange(input.startIndex..<input.endIndex, in: input)
-		return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: "pimc_[REDACTED]")
+		var out = input
+		for (regex, template) in rules {
+			let range = NSRange(out.startIndex..<out.endIndex, in: out)
+			out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: template)
+		}
+		return out
 	}
 }
 

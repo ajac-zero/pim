@@ -16,7 +16,7 @@ import * as path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { type GuestPty, GuestTerminals } from "./guest-terminal.ts";
-import { buildDarwinChildEnv, type OutpostControl, type OutpostPermissions, resolvePosixShell } from "./outpost-control.ts";
+import { buildDarwinChildEnv, type OutpostControl, type OutpostPermissions, redactSecrets, resolvePosixShell } from "./outpost-control.ts";
 import type { DriverHost, DriverResult, ScreenChannel, ScreenHost } from "./pim-computer.ts";
 
 export type NativeFileConflict = {
@@ -194,8 +194,15 @@ export async function callMacOSIPC<T = unknown>(
 	method: string,
 	params?: Record<string, unknown>,
 	timeoutMs = 15_000,
+	signal?: AbortSignal,
 ): Promise<IPCResponse<T>> {
+	if (signal?.aborted) {
+		throw Object.assign(new Error(`Local IPC call ${method} was cancelled`), { code: "ECANCELED" });
+	}
 	await verifySecureIPCDir(socketPath);
+	if (signal?.aborted) {
+		throw Object.assign(new Error(`Local IPC call ${method} was cancelled`), { code: "ECANCELED" });
+	}
 	const id = `node-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
 	const payload = `${JSON.stringify({ id, method, ...(params ? { params } : {}) })}\n`;
 	if (Buffer.byteLength(payload) > MAX_IPC_BYTES) {
@@ -206,15 +213,26 @@ export async function callMacOSIPC<T = unknown>(
 		const socket = net.createConnection({ path: socketPath });
 		let buffer = Buffer.alloc(0);
 		let settled = false;
+		const onAbort = () => {
+			finish(Object.assign(new Error(`Local IPC call ${method} was cancelled`), { code: "ECANCELED" }));
+		};
 		const finish = (err: Error | null, res?: IPCResponse<T>) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
 			socket.destroy();
 			if (err) reject(err);
 			else resolve(res!);
 		};
 		const timer = setTimeout(() => finish(new Error(`Local IPC call ${method} timed out`)), timeoutMs);
+		if (signal) {
+			if (signal.aborted) {
+				onAbort();
+				return;
+			}
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
 		socket.on("error", (err) => finish(err));
 		socket.on("connect", () => {
 			socket.write(payload);
@@ -342,6 +360,59 @@ export async function readMacOSClipboard(): Promise<string> {
 	});
 }
 
+export type MacOSEngineStatePayload = {
+	readonly connected: boolean;
+	readonly connecting: boolean;
+	readonly connectionId?: string;
+};
+
+export type MacOSEngineStateReply = {
+	readonly epoch: number | null;
+	readonly status?: string;
+	readonly paused?: boolean;
+	readonly stopSequence?: number;
+};
+
+/**
+ * Notifies the native macOS Outpost host of an engine connection state and synchronizes
+ * `OutpostControl.epoch` and `paused` with the authoritative values returned by `PimOutpostApp`.
+ * Throws if the local IPC server rejects the call or cannot be reached.
+ */
+export async function syncMacOSEngineStateDetailed(
+	ipcSocketPath: string,
+	control: OutpostControl | undefined,
+	state: MacOSEngineStatePayload,
+	timeoutMs = 5_000,
+	signal?: AbortSignal,
+): Promise<MacOSEngineStateReply> {
+	const params: Record<string, unknown> = {
+		connected: state.connected,
+		connecting: state.connecting,
+		...(state.connectionId ? { connectionId: state.connectionId } : {}),
+	};
+	const reply = await callMacOSIPC<{
+		epoch?: number;
+		status?: string;
+		paused?: boolean;
+		stopSequence?: number;
+	}>(ipcSocketPath, "engine_state", params, timeoutMs, signal);
+	if (!reply.ok) {
+		throw new Error(reply.error?.message ?? "Native macOS app rejected engine_state");
+	}
+	const epoch = typeof reply.result?.epoch === "number" ? reply.result.epoch : null;
+	if (epoch !== null) control?.syncEpoch(epoch);
+	if (typeof reply.result?.paused === "boolean" && control && control.paused !== reply.result.paused) {
+		control.setPaused(reply.result.paused);
+		if (epoch !== null) control.syncEpoch(epoch);
+	}
+	return {
+		epoch,
+		...(typeof reply.result?.status === "string" ? { status: reply.result.status } : {}),
+		...(typeof reply.result?.paused === "boolean" ? { paused: reply.result.paused } : {}),
+		...(typeof reply.result?.stopSequence === "number" ? { stopSequence: reply.result.stopSequence } : {}),
+	};
+}
+
 /**
  * Notifies the native macOS Outpost host of an engine connection transition and synchronizes
  * `OutpostControl.epoch` with the authoritative session epoch returned by `PimOutpostApp`.
@@ -349,13 +420,318 @@ export async function readMacOSClipboard(): Promise<string> {
 export async function syncMacOSEngineState(
 	ipcSocketPath: string,
 	control: OutpostControl | undefined,
-	state: { readonly connected: boolean; readonly connecting: boolean },
+	state: MacOSEngineStatePayload,
 	timeoutMs = 5_000,
+	signal?: AbortSignal,
 ): Promise<number | null> {
-	const reply = await callMacOSIPC<{ epoch?: number }>(ipcSocketPath, "engine_state", state, timeoutMs);
-	const epoch = reply.ok && typeof reply.result?.epoch === "number" ? reply.result.epoch : null;
-	if (epoch !== null) control?.syncEpoch(epoch);
-	return epoch;
+	const detailed = await syncMacOSEngineStateDetailed(ipcSocketPath, control, state, timeoutMs, signal);
+	return detailed.epoch;
+}
+
+export type MacOSOutpostBridgeOptions = {
+	readonly ipcSocketPath: string;
+	readonly control?: OutpostControl;
+	readonly log?: (line: string) => void;
+	readonly initialBackoffMs?: number;
+	readonly maxBackoffMs?: number;
+	readonly resyncIntervalMs?: number;
+	readonly controlPollTimeoutMs?: number;
+	readonly ipcTimeoutMs?: number;
+	readonly onStopRequested?: () => void;
+};
+
+/**
+ * Maintains reliable bidirectional coordination between `pim-computer.ts` and `PimOutpostApp`
+ * over the authenticated local Unix domain socket:
+ * - Retries `engine_state` updates with exponential backoff until acknowledged, logs failures,
+ *   and periodically resyncs so app status cannot drift to `offline` after startup races or restarts.
+ * - Long-polls `control_poll` so Stop and Pause clicks in the menu bar cancel running engine
+ *   tasks immediately.
+ * - Reports `task_begin` and `task_end` for active tasks and durable local receipts.
+ */
+export class MacOSOutpostBridgeClient {
+	readonly #socketPath: string;
+	readonly #control?: OutpostControl;
+	readonly #log: (line: string) => void;
+	readonly #initialBackoffMs: number;
+	readonly #maxBackoffMs: number;
+	readonly #resyncIntervalMs: number;
+	readonly #controlPollTimeoutMs: number;
+	readonly #ipcTimeoutMs: number;
+	readonly #onStopRequested?: () => void;
+
+	#desiredState: MacOSEngineStatePayload = { connected: false, connecting: true };
+	#desiredVersion = 0;
+	#ackedVersion = -1;
+	#backoffMs: number;
+	#retryTimer: ReturnType<typeof setTimeout> | undefined;
+	#resyncTimer: ReturnType<typeof setInterval> | undefined;
+	#syncInFlight: Promise<number | null> | null = null;
+	#closed = false;
+	#controlAbort = new AbortController();
+	#controlLoopRunning = false;
+	#lastSeenStopSequence: number | null = null;
+	#lastLoggedSyncError = "";
+
+	constructor(options: MacOSOutpostBridgeOptions) {
+		this.#socketPath = options.ipcSocketPath;
+		this.#control = options.control;
+		this.#log = options.log ?? (() => undefined);
+		this.#initialBackoffMs = options.initialBackoffMs ?? 250;
+		this.#maxBackoffMs = options.maxBackoffMs ?? 5_000;
+		this.#resyncIntervalMs = options.resyncIntervalMs ?? 15_000;
+		this.#controlPollTimeoutMs = options.controlPollTimeoutMs ?? 2_000;
+		this.#ipcTimeoutMs = options.ipcTimeoutMs ?? 3_000;
+		this.#onStopRequested = options.onStopRequested;
+		this.#backoffMs = this.#initialBackoffMs;
+	}
+
+	/** Starts periodic state resynchronization and the menu-bar Stop/Pause control watcher. */
+	start(): void {
+		if (this.#closed) return;
+		if (!this.#resyncTimer && this.#resyncIntervalMs > 0) {
+			this.#resyncTimer = setInterval(() => {
+				if (!this.#closed && !this.#retryTimer) {
+					void this.resyncNow();
+				}
+			}, this.#resyncIntervalMs);
+			this.#resyncTimer.unref();
+		}
+		if (!this.#controlLoopRunning) {
+			this.#controlLoopRunning = true;
+			void this.#runControlLoop();
+		}
+	}
+
+	/** Updates the desired connection state, sends it immediately, and retries with backoff until acknowledged. */
+	setState(state: MacOSEngineStatePayload): Promise<number | null> {
+		if (this.#closed) return Promise.resolve(null);
+		this.#desiredState = { ...state };
+		this.#desiredVersion += 1;
+		this.#backoffMs = this.#initialBackoffMs;
+		if (this.#retryTimer) {
+			clearTimeout(this.#retryTimer);
+			this.#retryTimer = undefined;
+		}
+		return this.#attemptSync();
+	}
+
+	/** Re-sends the latest desired state immediately (for example on WebSocket ping or periodic timer). */
+	resyncNow(): Promise<number | null> {
+		if (this.#closed) return Promise.resolve(null);
+		return this.#attemptSync();
+	}
+
+	/** Whether the latest desired connection state has been acknowledged by the native app. */
+	get acknowledged(): boolean {
+		return this.#ackedVersion >= this.#desiredVersion;
+	}
+
+	#attemptSync(): Promise<number | null> {
+		if (this.#closed) return Promise.resolve(null);
+		if (this.#syncInFlight) return this.#syncInFlight;
+		const run = (async (): Promise<number | null> => {
+			const version = this.#desiredVersion;
+			const snapshot = { ...this.#desiredState };
+			try {
+				const reply = await syncMacOSEngineStateDetailed(
+					this.#socketPath,
+					this.#control,
+					snapshot,
+					this.#ipcTimeoutMs,
+					this.#controlAbort.signal,
+				);
+				this.#ackedVersion = Math.max(this.#ackedVersion, version);
+				this.#backoffMs = this.#initialBackoffMs;
+				this.#lastLoggedSyncError = "";
+				if (typeof reply.stopSequence === "number") {
+					this.#handleStopSequence(reply.stopSequence);
+				}
+				return reply.epoch;
+			} catch (error) {
+				if (!this.#closed) {
+					const reason = redactSecrets(error instanceof Error ? error.message : String(error));
+					if (reason !== this.#lastLoggedSyncError) {
+						this.#lastLoggedSyncError = reason;
+						this.#log(`Couldn't sync Outpost state with PimOutpost.app (${reason}); retrying.`);
+					}
+					this.#scheduleRetry();
+				}
+				return null;
+			} finally {
+				this.#syncInFlight = null;
+				if (!this.#closed && this.#desiredVersion > version && !this.#retryTimer) {
+					void this.#attemptSync();
+				}
+			}
+		})();
+		this.#syncInFlight = run;
+		return run;
+	}
+
+	#scheduleRetry(): void {
+		if (this.#closed || this.#retryTimer) return;
+		const delay = this.#backoffMs;
+		this.#backoffMs = Math.min(this.#backoffMs * 2, this.#maxBackoffMs);
+		this.#retryTimer = setTimeout(() => {
+			this.#retryTimer = undefined;
+			void this.#attemptSync();
+		}, delay);
+		this.#retryTimer.unref();
+	}
+
+	#handleStopSequence(stopSequence: number): void {
+		if (this.#lastSeenStopSequence === null) {
+			this.#lastSeenStopSequence = stopSequence;
+			return;
+		}
+		if (stopSequence > this.#lastSeenStopSequence) {
+			this.#lastSeenStopSequence = stopSequence;
+			this.#log("Stop current task requested from PimOutpost.app.");
+			this.#control?.stopCurrentTasks();
+			this.#onStopRequested?.();
+		}
+	}
+
+	async #runControlLoop(): Promise<void> {
+		let pollBackoff = this.#initialBackoffMs;
+		while (!this.#closed) {
+			try {
+				const params: Record<string, unknown> = {
+					timeoutMs: this.#controlPollTimeoutMs,
+					...(this.#lastSeenStopSequence !== null ? { sinceStopSequence: this.#lastSeenStopSequence } : {}),
+					...(this.#control ? { knownPaused: this.#control.paused } : {}),
+				};
+				const reply = await callMacOSIPC<{
+					stopSequence?: number;
+					paused?: boolean;
+					epoch?: number;
+				}>(
+					this.#socketPath,
+					"control_poll",
+					params,
+					this.#controlPollTimeoutMs + 5_000,
+					this.#controlAbort.signal,
+				);
+				if (this.#closed) break;
+				if (!reply.ok) {
+					const delay = reply.error?.code === "ENOSYS" ? 15_000 : pollBackoff;
+					pollBackoff = Math.min(pollBackoff * 2, this.#maxBackoffMs);
+					await this.#sleep(delay);
+					continue;
+				}
+				pollBackoff = this.#initialBackoffMs;
+				const epoch = typeof reply.result?.epoch === "number" ? reply.result.epoch : null;
+				if (epoch !== null) this.#control?.syncEpoch(epoch);
+				if (typeof reply.result?.paused === "boolean" && this.#control && this.#control.paused !== reply.result.paused) {
+					this.#control.setPaused(reply.result.paused);
+					if (epoch !== null) this.#control.syncEpoch(epoch);
+				}
+				if (typeof reply.result?.stopSequence === "number") {
+					this.#handleStopSequence(reply.result.stopSequence);
+				}
+			} catch {
+				if (this.#closed) break;
+				const delay = pollBackoff;
+				pollBackoff = Math.min(pollBackoff * 2, this.#maxBackoffMs);
+				await this.#sleep(delay);
+			}
+		}
+		this.#controlLoopRunning = false;
+	}
+
+	#sleep(ms: number): Promise<void> {
+		return new Promise((resolve) => {
+			if (this.#closed) return resolve();
+			const onAbort = () => {
+				clearTimeout(timer);
+				resolve();
+			};
+			const timer = setTimeout(() => {
+				this.#controlAbort.signal.removeEventListener("abort", onAbort);
+				resolve();
+			}, ms);
+			timer.unref();
+			this.#controlAbort.signal.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+
+	/** Reports the start of an agent-driven task to `PimOutpostApp` so the menu bar enables Stop and logs a receipt. */
+	async reportTaskBegin(task: {
+		readonly id: string;
+		readonly capability: string;
+		readonly summary: string;
+		readonly agent?: string;
+	}): Promise<boolean> {
+		if (this.#closed) return false;
+		try {
+			const reply = await callMacOSIPC<{ epoch?: number; stopSequence?: number }>(
+				this.#socketPath,
+				"task_begin",
+				{
+					id: task.id,
+					capability: task.capability,
+					summary: task.summary,
+					...(task.agent ? { agent: task.agent } : {}),
+				},
+				this.#ipcTimeoutMs,
+			);
+			if (reply.ok && typeof reply.result?.epoch === "number") {
+				this.#control?.syncEpoch(reply.result.epoch);
+			}
+			return reply.ok;
+		} catch (error) {
+			this.#log(`Couldn't register task ${task.id} with PimOutpost.app (${redactSecrets(error instanceof Error ? error.message : String(error))}).`);
+			return false;
+		}
+	}
+
+	/** Reports task completion, error, cancellation, or timeout to `PimOutpostApp`. */
+	async reportTaskEnd(task: {
+		readonly id: string;
+		readonly capability: string;
+		readonly summary: string;
+		readonly state: "completed" | "failed" | "unknown";
+		readonly outcome?: string;
+	}): Promise<boolean> {
+		if (this.#closed) return false;
+		try {
+			const reply = await callMacOSIPC<{ epoch?: number }>(
+				this.#socketPath,
+				"task_end",
+				{
+					id: task.id,
+					capability: task.capability,
+					summary: task.summary,
+					state: task.state,
+					...(task.outcome !== undefined ? { outcome: task.outcome } : {}),
+				},
+				this.#ipcTimeoutMs,
+			);
+			if (reply.ok && typeof reply.result?.epoch === "number") {
+				this.#control?.syncEpoch(reply.result.epoch);
+			}
+			return reply.ok;
+		} catch (error) {
+			this.#log(`Couldn't end task ${task.id} with PimOutpost.app (${redactSecrets(error instanceof Error ? error.message : String(error))}).`);
+			return false;
+		}
+	}
+
+	/** Stops all timers and background IPC polling cleanly. */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		if (this.#retryTimer) {
+			clearTimeout(this.#retryTimer);
+			this.#retryTimer = undefined;
+		}
+		if (this.#resyncTimer) {
+			clearInterval(this.#resyncTimer);
+			this.#resyncTimer = undefined;
+		}
+		this.#controlAbort.abort();
+	}
 }
 
 function isStaleEpochDriverResult(result: { content?: unknown[]; isError?: boolean } | undefined): boolean {
@@ -386,9 +762,13 @@ function parseCurrentEpochFromDriverResult(result: { epoch?: unknown; content?: 
  * Desktop driver backed by the native macOS Swift app/helper over the authenticated `0700` Unix
  * domain socket. Never depends on Linux `displayd`, X11, Wayland, or `cua-spacesd`.
  */
-export function createMacOSDesktopDriver(ipcSocketPath: string, control?: OutpostControl): DriverHost {
+export function createMacOSDesktopDriver(
+	ipcSocketPath: string,
+	control?: OutpostControl,
+	options: { readonly trackedByTask?: boolean } = {},
+): DriverHost {
 	return {
-		async call(tool: string, args: Record<string, unknown>): Promise<DriverResult> {
+		async call(tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<DriverResult> {
 			const denial = control?.checkCall("driver", { tool, ...args });
 			if (denial) {
 				return { content: [{ type: "text", text: `${denial.code}: ${denial.message}` }], isError: true };
@@ -402,8 +782,10 @@ export function createMacOSDesktopDriver(ipcSocketPath: string, control?: Outpos
 						tool,
 						arguments: args,
 						...(epoch !== undefined ? { expectedEpoch: epoch } : {}),
+						...(options.trackedByTask ? { trackedByTask: true } : {}),
 					},
 					60_000,
+					signal,
 				);
 
 			let reply = await invoke(explicitEpoch ?? control?.epoch);
@@ -415,7 +797,7 @@ export function createMacOSDesktopDriver(ipcSocketPath: string, control?: Outpos
 			if (explicitEpoch === undefined && control && reply.ok && isStaleEpochDriverResult(reply.result)) {
 				let freshEpoch = parseCurrentEpochFromDriverResult(reply.result);
 				if (freshEpoch === null || freshEpoch <= control.epoch) {
-					const statusReply = await callMacOSIPC<{ epoch?: number }>(ipcSocketPath, "status", {}, 5_000).catch(() => null);
+					const statusReply = await callMacOSIPC<{ epoch?: number }>(ipcSocketPath, "status", {}, 5_000, signal).catch(() => null);
 					if (statusReply?.ok && typeof statusReply.result?.epoch === "number") {
 						freshEpoch = statusReply.result.epoch;
 					}

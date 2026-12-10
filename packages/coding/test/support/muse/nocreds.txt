@@ -1,0 +1,1 @@
+missing meta credentials: run `muse login` or set META_API_KEY, or save credentials at /workspace/.config/muse/auth.json

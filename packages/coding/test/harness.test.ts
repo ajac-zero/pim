@@ -1,10 +1,12 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { AntigravityStreamParser, antigravity } from "../src/harness/antigravity";
 import { CLAUDE_CODE_FLAGS, ClaudeStreamParser, claudeCode } from "../src/harness/claude-code";
 import { authEnv } from "../src/harness/auth";
 import { CODEX_FLAGS, CodexJsonParser, codex, shellScript } from "../src/harness/codex";
 import { cliHarness } from "../src/harness/index";
+import { MuseExecParser, muse } from "../src/harness/muse";
 import { describeModelFailure, parseModelFailure } from "../src/model-error";
 import { type HarnessAuth, HarnessRunner, LineBuffer, type RunRecord, recoverRun, type RunnerDeps } from "../src/harness/runner";
 import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn } from "../src/harness/types";
@@ -16,6 +18,7 @@ import { type ExecEvent, type ExecOptions, type Workspace, WorkspaceFileError } 
 import { ANTIGRAVITY_SESSION, antigravityFixture, antigravityLines } from "./support/antigravity";
 import { CLAUDE_SESSION, claudeFixture, claudeLines } from "./support/claude-code";
 import { CODEX_SESSION, codexFixture, codexLines } from "./support/codex";
+import { MUSE_SESSION, museFixture, museLines } from "./support/muse";
 import { VIBE_META, VIBE_SESSION, vibeExport, vibeLines, vibeOutput } from "./support/vibe";
 
 // The CLI harness framework (src/coding/harness/) on its own: Claude Code's command line and stream-json parser against
@@ -846,8 +849,15 @@ function scripted(script: Script, files = new Map<string, string>()) {
 				yield { type: "exit", code: 0 };
 				return;
 			}
+			// Muse Code's signal is a script that takes the session and the signal as its arguments.
+			if (cmd[0] === "sh" && cmd[3] === "pim-signal" && cmd[5] !== undefined) {
+				log.push(`signal -${cmd[5]}`);
+				signals.send(cmd[5]);
+				yield { type: "exit", code: 0 };
+				return;
+			}
 			const name = cmd[0] === "/bin/sh" ? cmd[7] : cmd[0] === "sh" ? cmd[4] : cmd[0];
-			if (name !== "claude" && name !== "codex" && name !== "vibe" && name !== "agy") throw new Error(`no ${cmd[0]}`);
+			if (name !== "claude" && name !== "codex" && name !== "vibe" && name !== "agy" && name !== "muse") throw new Error(`no ${cmd[0]}`);
 			log.push(name);
 			yield* script(options, signals);
 		},
@@ -1396,6 +1406,341 @@ describe("an Antigravity run", () => {
 		expect(await (await prepared(options)).run(AGY_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error", detail: expect.stringContaining("model gemini-4-neon is not available on your plan") });
 		const crashed = scripted(() => prints(antigravityLines("turn").slice(0, -1), 0));
 		expect(await (await prepared(agyDeps(crashed.workspace, crashed.log).options)).run(AGY_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error" });
+	});
+});
+
+describe("Muse Code's exec --json", () => {
+	const MUSE_TURN: HarnessTurn = { ...TURN, sessionId: MUSE_SESSION, model: "muse-ember-1.1" };
+	const read = (lines: readonly string[], turn: HarnessTurn = MUSE_TURN) => {
+		const parser = new MuseExecParser(turn);
+		return lines.flatMap((line) => parser.parseLine(line));
+	};
+	type Of<T extends HarnessEvent["type"]> = Extract<HarnessEvent, { type: T }>;
+	const of = <T extends HarnessEvent["type"]>(events: HarnessEvent[], type: T) => events.filter((event): event is Of<T> => event.type === type);
+	const shape = (events: HarnessEvent[]) =>
+		events.flatMap((event) => (event.type === "assistant" ? [event.message.content.map((part) => (part.type === "toolCall" ? `call:${part.name}` : part.type)).join(",")] : event.type === "tool_result" ? [`result:${event.message.toolName}`] : []));
+
+	it("is read into the session, the text as it is written, messages in the order the model made them, tool calls with their results, the run's tokens and the result", () => {
+		const events = read(museLines("turn"));
+		expect(events.filter((event) => event.type === "unparsed")).toEqual([]);
+		// The session is the one the command named, and the model the one the CLI ran.
+		expect(events[0]).toEqual({ type: "session", sessionId: MUSE_SESSION, model: "muse-ember-1.1" });
+		expect(of(events, "delta")).toEqual([
+			{ type: "delta", kind: "text", text: "I'll check the repository first." },
+			{ type: "delta", kind: "text", text: "The tests ran." },
+		]);
+		// The words before a tool call are a message of their own, then the call, then its result; the last words wait for the end.
+		expect(shape(events)).toEqual(["text", "call:bash", "result:bash", "call:bash", "result:bash", "text"]);
+		const assistants = of(events, "assistant");
+		expect(assistants.map((event) => event.messageId)).toEqual(["response-1", "response-1", "response-2", "response-3"]);
+		expect(assistants[0]!.message).toMatchObject({ provider: "meta", model: "muse-ember-1.1", stopReason: "stop", content: [{ type: "text", text: "I'll check the repository first." }] });
+		// The log carries no tool arguments: a shell command's own are in its result, which is where `command` comes from for the runner's test runs.
+		expect(assistants[1]!.message).toMatchObject({ stopReason: "toolUse", content: [{ type: "toolCall", id: "call_r1", name: "bash", arguments: { command: "echo hi && git status --short | head -3" } }] });
+		const results = of(events, "tool_result");
+		expect(results[0]).toMatchObject({ exitCode: 0, message: { toolCallId: "call_r1", toolName: "bash", isError: false, content: [{ type: "text", text: "hi\n" }] } });
+		expect(results[1]).toMatchObject({ exitCode: 1, message: { toolCallId: "call_r2", isError: true, content: [{ type: "text", text: expect.stringContaining("ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND") }] } });
+		// The Model API counts the cached tokens in the input; Pim counts them apart. The run's tokens come once, before the end.
+		expect(events.at(-3)).toEqual({ type: "usage", usage: { input: 1900, output: 100, cacheRead: 3200, cacheWrite: 0 } });
+		expect(events.at(-1)).toEqual({ type: "result", ok: true, reason: null, sessionId: MUSE_SESSION, sessionCostUsd: null, text: "I'll check the repository first.The tests ran.", errors: [] });
+		expect(events.some((event) => event.type === "auth_failed")).toBe(false);
+	});
+
+	it("adds the run's tokens to the session's earlier ones, since the log counts the run only", () => {
+		const before = { input: 1000, output: 100, cacheRead: 5000, cacheWrite: 0 };
+		const events = read(museLines("turn"), { ...MUSE_TURN, resume: true, sessionBefore: { costUsd: 0, usage: before } });
+		expect(of(events, "usage")).toEqual([{ type: "usage", usage: { input: 1000 + 1900, output: 100 + 100, cacheRead: 5000 + 3200, cacheWrite: 0 } }]);
+	});
+
+	it("reads a reply with no tools into its one message, and edits' paths and failures from their results", () => {
+		const text = read(museLines("text"));
+		expect(shape(text)).toEqual(["text"]);
+		expect(text.at(-1)).toMatchObject({ type: "result", ok: true, text: "Hello! Nothing to change." });
+		const files = read(museLines("files"));
+		expect(shape(files)).toEqual(["call:write_file", "result:write_file", "call:edit_file", "result:edit_file", "call:read_file", "result:read_file", "call:search", "result:search", "call:edit_file", "result:edit_file", "text"]);
+		const calls = of(files, "assistant").flatMap((event) => event.message.content.flatMap((part) => (part.type === "toolCall" ? [part.arguments] : [])));
+		// An edit says its path; a tool whose result doesn't has none to show.
+		expect(calls).toEqual([{ path: "greeting.txt" }, { path: "greeting.txt" }, {}, {}, { path: "nope.txt" }]);
+		const errors = of(files, "tool_result").map((event) => event.message.isError);
+		expect(errors).toEqual([false, false, false, false, true]);
+		expect(of(files, "tool_result")[0]).not.toHaveProperty("exitCode");
+	});
+
+	it("ends a run the Model API refused as failed, says the key was rejected as a lost login, and keeps a usage limit's own words", () => {
+		const unauth = read(museLines("unauth"));
+		expect(unauth.map((event) => event.type)).toEqual(["session", "usage", "auth_failed", "result"]);
+		expect(unauth[2]).toEqual({ type: "auth_failed", message: "your API key from META_API_KEY was rejected — update or unset it" });
+		expect(unauth[3]).toMatchObject({ type: "result", ok: false, reason: "error", errors: ["your API key from META_API_KEY was rejected — update or unset it"] });
+		// A request that is retried says so, and a usage limit is a failure that isn't the login's.
+		const limit = read(museLines("limit"));
+		expect(of(limit, "retry")).toEqual([{ type: "retry", attempt: 2, maxRetries: 2, delayMs: 10, error: "rate_limited", status: 429 }]);
+		expect(limit.some((event) => event.type === "auth_failed")).toBe(false);
+		expect(limit.at(-1)).toMatchObject({ type: "result", ok: false, errors: [expect.stringContaining("Usage limit reached. Your subscription allowance resets at 2026-12-11")] });
+		expect(read(museLines("model")).some((event) => event.type === "auth_failed")).toBe(false);
+	});
+
+	it("has no result for a run that was interrupted: the log just ends after what it had written", () => {
+		const events = read(museLines("cancelled"));
+		expect(events.some((event) => event.type === "result")).toBe(false);
+		// What the model said before the shell command started is kept.
+		expect(shape(events)).toEqual(["text"]);
+	});
+
+	it("does not take a child run's end for the turn's, and skips what the transcript has no use for", () => {
+		const lines = museLines("text");
+		const child = JSON.stringify({ stream: { kind: "session", id: "child" }, sequence: 1, payload_type: "run.terminal.failed", payload: { kind: "run_terminal", terminal: "failed", reason: "child", run_stream: { id: "another-run", kind: "run" } } });
+		const at = lines.findIndex((line) => line.includes('"run.terminal.completed"'));
+		const events = read([...lines.slice(0, at), child, ...lines.slice(at)]);
+		expect(events.filter((event) => event.type === "result")).toEqual([expect.objectContaining({ ok: true })]);
+		const skipped = [
+			'{"payload_type":"task.lifecycle.proposed","payload":{"event":{"kind":"proposed"}}}',
+			'{"payload_type":"session.workspace_branch.observed","payload":{}}',
+			'{"payload_type":"run.output.delta","payload":{"text":""}}',
+			"",
+		];
+		expect(read(skipped)).toEqual([]);
+		expect(read(["muse: warning: something", "[1,2]", '{"no":"payload type"}'])).toEqual([
+			{ type: "unparsed", line: "muse: warning: something" },
+			{ type: "unparsed", line: "[1,2]" },
+			{ type: "unparsed", line: '{"no":"payload type"}' },
+		]);
+	});
+});
+
+describe("Muse Code's command line", () => {
+	const MUSE_TURN: HarnessTurn = { ...TURN, sessionId: MUSE_SESSION, model: "muse-ember-1.1" };
+	const GUIDANCE = "Muse Code does not load this repository's own rules, skills, hooks or MCP servers. Read its AGENTS.md or similar guidance file yourself before you start.";
+	const flag = (command: readonly string[], name: string) => command[command.indexOf(name) + 1];
+
+	it("runs `muse exec --json` with Contributor mode off, the model named, no approval prompts, no inner sandbox and no telemetry, and Pim's instructions ahead of the first prompt", () => {
+		expect(muse.buildCommand(MUSE_TURN)).toEqual([
+			"muse",
+			"exec",
+			"--json",
+			"--contributor-mode",
+			"off",
+			"--model",
+			"muse-ember-1.1",
+			"--disable-approval",
+			"--disable-sandbox",
+			"--disable-request-user-input",
+			"--no-foreign-personal-context",
+			"-c",
+			"telemetry.enabled=false",
+			"--session-id",
+			MUSE_SESSION,
+			"--",
+			`Don't push.\n\n${GUIDANCE}\n\nFix the greeting test`,
+		]);
+	});
+
+	it("never leaves Contributor mode or the model to the CLI, and never trusts the workspace, lifts the guardrails altogether or points the CLI at another endpoint", () => {
+		for (const turn of [MUSE_TURN, { ...MUSE_TURN, model: null }, { ...MUSE_TURN, resume: true }, { ...MUSE_TURN, effort: "max" }]) {
+			const command = muse.buildCommand(turn);
+			expect(flag(command, "--contributor-mode")).toBe("off");
+			expect(flag(command, "--model")).toMatch(/^muse-/);
+			for (const absent of ["--yolo", "--trust-workspace", "--base-url", "--provider", "--contributor-mode=on", "--allow-workspace-switch", "--api-key-stdin"]) expect(command).not.toContain(absent);
+		}
+		// The CLI's own default model is a choice the thread didn't make: without one, Pim's is named.
+		expect(flag(muse.buildCommand({ ...MUSE_TURN, model: null }), "--model")).toBe("muse-spark-1.2");
+		// Subagents the CLI starts take the setting from the environment.
+		expect(muse.env.MUSE_CONTRIBUTOR_MODE).toBe("0");
+	});
+
+	it("resumes the session by the same id with the prompt alone, and keeps a prompt that looks like a flag after `--`", () => {
+		const command = muse.buildCommand({ ...MUSE_TURN, resume: true, prompt: "--yolo and fix it too" });
+		expect(flag(command, "--session-id")).toBe(MUSE_SESSION);
+		expect(command.slice(-2)).toEqual(["--", "--yolo and fix it too"]);
+		expect(command.slice(0, -2)).not.toContain("--yolo and fix it too");
+	});
+
+	it("asks for an effort the Model API takes, and for none otherwise: not `none`, which it refuses for these models", () => {
+		const effortOf = (effort: string | null | undefined) => {
+			const command = muse.buildCommand({ ...MUSE_TURN, effort });
+			return command.includes("--reasoning-effort") ? flag(command, "--reasoning-effort") : null;
+		};
+		for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"]) expect(effortOf(level)).toBe(level);
+		expect(effortOf(" High ")).toBe("high");
+		for (const other of ["none", "ultra", "turbo", "", null, undefined]) expect(effortOf(other)).toBeNull();
+	});
+
+	it("is a harness that takes a subscription login or a key, whose login's runs one lock serializes, with its own environment and no cost", () => {
+		expect(muse).toMatchObject({ id: "muse", name: "Muse Code", reportsCost: false, shellTool: "bash", apiKeyEnv: "META_API_KEY", egress: ["api.meta.ai", "auth.meta.com"] });
+		expect(muse.concurrentLogin).toBeFalsy();
+		// Its login and sessions are under the home, wherever the backend puts it.
+		expect(muse.env).toEqual({ MUSE_CONTRIBUTOR_MODE: "0", XDG_CONFIG_HOME: "/workspace/.config", XDG_DATA_HOME: "/workspace/.local/share", XDG_STATE_HOME: "/workspace/.local/state" });
+		expect(muse.homeEnv!("/data/workspaces/t1")).toEqual({ XDG_CONFIG_HOME: "/data/workspaces/t1/.config", XDG_DATA_HOME: "/data/workspaces/t1/.local/share", XDG_STATE_HOME: "/data/workspaces/t1/.local/state" });
+		expect(cliHarness("muse")).toBe(muse);
+	});
+
+	it("finds the page and the code in what `muse login` prints, and only a page on Meta's sign-in host", () => {
+		expect(muse.login!.mode).toBe("device_code");
+		expect(muse.login!.command).toEqual(["muse", "login"]);
+		const printed = museFixture("login");
+		expect(muse.login!.authorizationUrl(printed)).toBe("https://auth.meta.com/oauth/device/?code=NFQD-SWST");
+		expect(muse.login!.userCode!(printed)).toBe("NFQD-SWST");
+		// Not before it is all there, and not a link to anywhere else.
+		expect(muse.login!.userCode!("Open this page to sign in:\n  https://auth.meta.com/oauth/device/?code=NFQD-SWST\n")).toBeNull();
+		expect(muse.login!.authorizationUrl("Open this page to sign in:\n")).toBeNull();
+		expect(muse.login!.authorizationUrl("Open https://evil.example/auth.meta.com/oauth/device/?code=A-B")).toBeNull();
+		expect(muse.login!.authorizationUrl("  \u001b[94mhttps://auth.meta.com/oauth/device/?code=AB12-CD34\u001b[0m\n")).toBe("https://auth.meta.com/oauth/device/?code=AB12-CD34");
+	});
+
+	it("tells a lost login from what a run prints on its error output, and not a model's refusal", () => {
+		const failure = muse.loginFailure!;
+		expect(failure.test(museFixture("nocreds"))).toBe(true);
+		expect(failure.test(museFixture("expired"))).toBe(true);
+		expect(failure.test("model `muse-ember-1.1` does not exist or you lack access")).toBe(false);
+		expect(failure.test("API error 429: Usage limit reached.")).toBe(false);
+	});
+
+	// Real processes: stand-ins for muse that started a command, and one of another session.
+	const hasPgrep = spawnSync("pgrep", ["-V"]).status === 0;
+	const standIn = (session: string, sleep: string) => spawn("sh", ["-c", `sleep ${sleep} & wait`, "muse", "exec", "--session-id", session], { stdio: "ignore", detached: false });
+	const exited = (child: ReturnType<typeof spawn>) => new Promise<string | null>((resolve) => child.once("exit", (_code, signal) => resolve(signal)));
+	const run = (signal: "INT" | "KILL", session: string) => {
+		const [cmd, ...args] = muse.signalCommand(session, signal);
+		return spawnSync(cmd!, args).status;
+	};
+
+	it.skipIf(!hasPgrep)("sends SIGINT to the CLI alone, which stops what it started itself, and not to another session's", async () => {
+		const [id, otherId] = [randomUUID(), randomUUID()];
+		const [mine, other] = [standIn(id, `60.${process.pid}`), standIn(otherId, `61.${process.pid}`)];
+		const [mineExit] = [exited(mine), exited(other)];
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			expect(run("INT", id)).toBe(0);
+			expect(await mineExit).toBe("SIGINT");
+			// The other session's CLI and its command are still there.
+			expect(other.signalCode).toBeNull();
+			expect(spawnSync("pgrep", ["-f", `sleep 61\\.${process.pid}`]).status).toBe(0);
+		} finally {
+			mine.kill("SIGKILL");
+			other.kill("SIGKILL");
+			spawnSync("pkill", ["-KILL", "-f", `sleep 6[01]\\.${process.pid}`]);
+		}
+	});
+
+	it.skipIf(!hasPgrep)("kills the CLI's whole tree on SIGKILL, so no command it started outlives it, and leaves another session's alone", async () => {
+		const [id, otherId] = [randomUUID(), randomUUID()];
+		const [mine, other] = [standIn(id, `62.${process.pid}`), standIn(otherId, `63.${process.pid}`)];
+		const [mineExit] = [exited(mine), exited(other)];
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			expect(spawnSync("pgrep", ["-f", `sleep 62\\.${process.pid}`]).status).toBe(0);
+			expect(run("KILL", id)).toBe(0);
+			expect(await mineExit).toBe("SIGKILL");
+			// Its command went with it, not left running with no parent.
+			expect(spawnSync("pgrep", ["-f", `sleep 62\\.${process.pid}`]).status).toBe(1);
+			expect(other.signalCode).toBeNull();
+			expect(spawnSync("pgrep", ["-f", `sleep 63\\.${process.pid}`]).status).toBe(0);
+		} finally {
+			mine.kill("SIGKILL");
+			other.kill("SIGKILL");
+			spawnSync("pkill", ["-KILL", "-f", `sleep 6[23]\\.${process.pid}`]);
+		}
+	});
+});
+
+describe("a Muse Code run", () => {
+	const MUSE_TURN: HarnessTurn = { ...TURN, sessionId: MUSE_SESSION, model: "muse-ember-1.1" };
+	const KEY = "LLM_1607358788850350_TESTMUSEKEY0123456789";
+	const museDeps = (workspace: Workspace, log: string[], overrides: Partial<RunnerDeps> & { connected?: boolean } = {}) =>
+		deps(workspace, log, { harness: muse, credentials: { restore: async () => (log.push("restore"), { ...RESTORED, harness: "muse", connected: overrides.connected ?? true }), writeBack: async () => void log.push("write back") }, ...overrides });
+
+	it("signs in with the person's login: restored under the home, one run at a time, with the CLI's variables and no key, and kept after", async () => {
+		const { workspace, commands, log } = scripted(() => prints(museLines("turn")));
+		const { options, tests, events } = museDeps(workspace, log);
+		const runner = new HarnessRunner(options);
+		expect(await runner.prepare("op-1", { sessionId: MUSE_TURN.sessionId, resume: false })).toEqual({ status: "ready" });
+		const result = await runner.run(MUSE_TURN, 60_000);
+		expect(result).toMatchObject({ status: "done", sessionId: MUSE_SESSION, sessionCostUsd: null, model: "muse-ember-1.1", lines: museLines("turn").length });
+		expect(result.sessionUsage).toEqual({ input: 1900, output: 100, cacheRead: 3200, cacheWrite: 0 });
+		expect(log).toEqual(["lock", "restore", "muse", "write back", "unlock"]);
+		expect(commands[0]!.cmd).toEqual(muse.buildCommand(MUSE_TURN));
+		expect(commands[0]!.options).toMatchObject({ cwd: "/workspace/repo", env: { HOME: "/workspace", MUSE_CONTRIBUTOR_MODE: "0", XDG_CONFIG_HOME: "/workspace/.config", XDG_DATA_HOME: "/workspace/.local/share" } });
+		expect(commands[0]!.options.env).not.toHaveProperty("META_API_KEY");
+		expect(events.some((event) => event.type === "tool_result")).toBe(true);
+		// `bash` is its shell tool, whose command the result says: `pnpm test` is a test run, and failed.
+		expect(tests).toEqual([expect.objectContaining({ command: "pnpm test", exitCode: 1 })]);
+	});
+
+	it("runs on the person's key alone when it has no login: no restore, no lock, the key only in the environment, and never in what it printed", async () => {
+		const key = museLines("text").flatMap((line) => (line.includes('"run.output.delta"') ? [line, line.replace("Hello! ", `The key is ${KEY}: `)] : [line]));
+		const { workspace, commands, log } = scripted(() => prints(key));
+		const { options, events } = deps(workspace, log, { harness: muse, auth: { mode: "env", env: { META_API_KEY: KEY }, secrets: [KEY] } });
+		const runner = new HarnessRunner(options);
+		expect(await runner.prepare("op-1", { sessionId: MUSE_TURN.sessionId, resume: false })).toEqual({ status: "ready" });
+		expect(await runner.run(MUSE_TURN, 60_000)).toMatchObject({ status: "done" });
+		expect(log).toEqual(["muse"]);
+		expect(commands[0]!.options.env).toMatchObject({ META_API_KEY: KEY, MUSE_CONTRIBUTOR_MODE: "0" });
+		expect(JSON.stringify(commands.map((command) => command.cmd))).not.toContain(KEY);
+		expect(JSON.stringify(events)).not.toContain(KEY);
+		expect(JSON.stringify(events)).toContain("[redacted]");
+	});
+
+	it("waits for the person's login when there is none, without running muse", async () => {
+		const { workspace, commands, log } = scripted(() => prints([]));
+		const { options } = museDeps(workspace, log, { connected: false });
+		expect(await new HarnessRunner(options).prepare("op-1", { sessionId: MUSE_TURN.sessionId, resume: false })).toEqual({ status: "login_required" });
+		expect(commands).toEqual([]);
+		expect(log).toEqual(["lock", "restore", "write back", "unlock"]);
+	});
+
+	it("ends a turn whose login or key was refused as login_required: from the error output alone, and from the result", async () => {
+		const stderr = (text: string): Script =>
+			async function* () {
+				yield { type: "stderr", data: text } as ExecEvent;
+				yield { type: "exit", code: 1 } as ExecEvent;
+			};
+		for (const script of [stderr(museFixture("nocreds")), stderr(museFixture("expired")), () => prints(museLines("unauth"), 1)] as Script[]) {
+			const { workspace, log } = scripted(script);
+			const { options } = museDeps(workspace, log);
+			expect(await (await prepared(options)).run(MUSE_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "login_required" });
+		}
+		// An exit with no output at all is no login failure: it is a crash, which says so.
+		const crashed = scripted(() => prints([], 1));
+		expect(await (await prepared(museDeps(crashed.workspace, crashed.log).options)).run(MUSE_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error" });
+	});
+
+	it("never reports a turn as done without a successful result, and says a usage limit as one", async () => {
+		const limited = scripted(() => prints(museLines("limit"), 1));
+		expect(await (await prepared(museDeps(limited.workspace, limited.log).options)).run(MUSE_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error", detail: expect.stringContaining("usage limit reached") });
+		const crashed = scripted(() => prints(museLines("turn").slice(0, -1), 0));
+		expect(await (await prepared(museDeps(crashed.workspace, crashed.log).options)).run(MUSE_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error" });
+		const gone = scripted(() => prints(museLines("model"), 1));
+		expect(await (await prepared(museDeps(gone.workspace, gone.log).options)).run(MUSE_TURN, 60_000)).toMatchObject({ status: "unanswered", reason: "harness_error", detail: expect.stringContaining("does not exist or you lack access") });
+	});
+
+	it("stops with SIGINT, which is how it is cancelled, and ends the turn aborted with the login kept", async () => {
+		const { workspace, log, signals } = scripted(async function* (options, signals) {
+			for (const line of museLines("cancelled")) yield { type: "stdout", data: `${line}\n` } as ExecEvent;
+			await signals.wait("INT", options.signal);
+			// Exit 130, and no result: what `muse exec` did when it was sent SIGINT.
+			yield { type: "stderr", data: "received SIGINT; flushed session logs\n" } as ExecEvent;
+			yield { type: "exit", code: 130 } as ExecEvent;
+		});
+		const { options } = museDeps(workspace, log);
+		const runner = await prepared(options);
+		const running = runner.run(MUSE_TURN, 60_000);
+		await vi.waitFor(() => expect(log).toContain("muse"));
+		await runner.abort();
+		expect(await running).toMatchObject({ status: "unanswered", reason: "aborted" });
+		expect(signals.sent).toEqual(["INT"]);
+		expect(log.filter((entry) => !entry.startsWith("signal"))).toEqual(["lock", "restore", "muse", "write back", "unlock"]);
+	});
+
+	it("is how `authEnv` signs Muse Code in: with its login when there is one, else with the key, else not at all", async () => {
+		const thread = {} as CodingThreadRow;
+		const asked: string[] = [];
+		const key = async (id: string) => (asked.push(id), id === "muse" ? KEY : null);
+		const login = (connected: boolean) => async () => connected;
+		// A key in the environment takes precedence over a login in the CLI, so with both, the key is not handed over.
+		expect(await authEnv(thread, muse, key, login(true))).toEqual({ mode: "subscription" });
+		expect(asked).toEqual([]);
+		expect(await authEnv(thread, muse, key, login(false))).toEqual({ mode: "env", env: { META_API_KEY: KEY }, secrets: [KEY] });
+		expect(await authEnv(thread, muse, async () => null, login(false))).toEqual({ mode: "signed_out" });
+		// A harness with a key and no login of its own never asks about one.
+		expect(await authEnv(thread, mistralVibe, async () => KEY, login(true))).toMatchObject({ mode: "env" });
 	});
 });
 

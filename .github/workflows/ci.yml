@@ -290,6 +290,8 @@ jobs:
           swift --version
           swift build
           swift test
+      - name: Assemble ad-hoc macOS app bundle
+        run: ./services/computer/macos/scripts/build-app.sh
       - uses: ./.github/actions/setup
       - name: Run macOS platform-specific TypeScript tests
         run: |

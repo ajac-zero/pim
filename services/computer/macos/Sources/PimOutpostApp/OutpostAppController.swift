@@ -25,6 +25,8 @@ final class OutpostAppController: ObservableObject {
 	private let secretStore: MacOSKeychainStore
 	private let pairingClient: PairingClient
 	private let stateMachine: OutpostStateMachine
+	private let desktopBridge: MacOSDesktopBridge
+	private let desktopDriver: MacOSDesktopDriver
 	private let receiptJournal: ReceiptJournal?
 	private var ipcServer: LocalIPCServer?
 	private var engineProcess: Process?
@@ -48,6 +50,8 @@ final class OutpostAppController: ObservableObject {
 		self.permissions = initialPerms
 		self.stateMachine = OutpostStateMachine(config: loadedConfig, permissions: initialPerms)
 		self.receiptJournal = try? ReceiptJournal(filePath: (base as NSString).appendingPathComponent("receipts.jsonl"))
+		self.desktopBridge = MacOSDesktopBridge()
+		self.desktopDriver = MacOSDesktopDriver(bridge: desktopBridge, stateMachine: stateMachine, journal: receiptJournal)
 
 		setupDirectories()
 		startIPCServer()
@@ -139,11 +143,19 @@ final class OutpostAppController: ObservableObject {
 	func togglePause() {
 		isPaused.toggle()
 		stateMachine.setPaused(isPaused)
+		if isPaused {
+			let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: true)
+			desktopBridge.applyReleasePlan(plan)
+		} else {
+			_ = desktopBridge.leaseManager.resumeFromPause()
+		}
 		refreshPublishedState()
 	}
 
 	func stopCurrentTask() {
-		// Record stop event and bump session epoch immediately so stale actions are fenced.
+		// Immediately invalidate desktop lease, release held keys/buttons, and bump epoch.
+		let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: isPaused)
+		desktopBridge.applyReleasePlan(plan)
 		stateMachine.setPaused(true)
 		stateMachine.setPaused(isPaused)
 		if let task = stateMachine.currentTask {
@@ -265,8 +277,50 @@ final class OutpostAppController: ObservableObject {
 	private func startIPCServer() {
 		let stateMachine = self.stateMachine
 		let secretStore = self.secretStore
+		let desktopDriver = self.desktopDriver
+		let desktopBridge = self.desktopBridge
 		let server = LocalIPCServer(socketPath: socketPath) { [weak self] request, _ in
 			switch request.method {
+			case "desktop_driver_call":
+				guard let cfg = stateMachine.currentConfig else {
+					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: "EACCES", message: "Outpost is not paired"))
+				}
+				let tool = request.params?["tool"]?.stringValue ?? ""
+				let toolArgs = request.params?["arguments"]?.objectValue ?? [:]
+				let holder = request.params?["holderId"]?.stringValue ?? "agent"
+				let expectedEpoch = request.params?["expectedEpoch"]?.intValue.map { UInt64($0) }
+				let semaphore = DispatchSemaphore(value: 0)
+				var driverReply = DriverToolResponse(content: [.text("Desktop driver did not answer")], isError: true)
+				Task {
+					driverReply = await desktopDriver.call(
+						tool: tool,
+						args: toolArgs,
+						outpostId: cfg.outpostId,
+						holderId: holder,
+						expectedEpoch: expectedEpoch
+					)
+					semaphore.signal()
+				}
+				semaphore.wait()
+				let parts: [IPCJSONValue] = driverReply.content.map { part in
+					var obj: [String: IPCJSONValue] = ["type": .string(part.type)]
+					if let t = part.text { obj["text"] = .string(t) }
+					if let d = part.data { obj["data"] = .string(d) }
+					if let m = part.mimeType { obj["mimeType"] = .string(m) }
+					return .object(obj)
+				}
+				return IPCResponse(
+					id: request.id,
+					ok: true,
+					result: .object([
+						"content": .array(parts),
+						"isError": .bool(driverReply.isError),
+					])
+				)
+			case "desktop_takeover":
+				let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: request.params?["pause"]?.boolValue ?? true)
+				desktopBridge.applyReleasePlan(plan)
+				return IPCResponse(id: request.id, ok: true, result: .object(["epoch": .int(Int64(plan.newEpoch))]))
 			case "status":
 				let caps = stateMachine.capabilityAdvertisement()
 				let capsObj = Dictionary(uniqueKeysWithValues: caps.map { key, val in
@@ -345,8 +399,10 @@ final class OutpostAppController: ObservableObject {
 		let ws = NSWorkspace.shared.notificationCenter
 		workspaceObservers.append(ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
 			Task { @MainActor [weak self] in
-				self?.stateMachine.setSleeping(true)
-				self?.refreshPublishedState()
+				guard let self else { return }
+				self.desktopBridge.applyReleasePlan(self.desktopBridge.leaseManager.userTakeoverOrPause(pause: self.isPaused))
+				self.stateMachine.setSleeping(true)
+				self.refreshPublishedState()
 			}
 		})
 		workspaceObservers.append(ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -357,8 +413,10 @@ final class OutpostAppController: ObservableObject {
 		})
 		workspaceObservers.append(ws.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
 			Task { @MainActor [weak self] in
-				self?.stateMachine.setLoggedOut(true)
-				self?.refreshPublishedState()
+				guard let self else { return }
+				self.desktopBridge.applyReleasePlan(self.desktopBridge.leaseManager.userTakeoverOrPause(pause: self.isPaused))
+				self.stateMachine.setLoggedOut(true)
+				self.refreshPublishedState()
 			}
 		})
 		workspaceObservers.append(ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -371,8 +429,10 @@ final class OutpostAppController: ObservableObject {
 		let dist = DistributedNotificationCenter.default()
 		distributedObservers.append(dist.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
 			Task { @MainActor [weak self] in
-				self?.stateMachine.setScreenLocked(true)
-				self?.refreshPublishedState()
+				guard let self else { return }
+				self.desktopBridge.applyReleasePlan(self.desktopBridge.leaseManager.userTakeoverOrPause(pause: self.isPaused))
+				self.stateMachine.setScreenLocked(true)
+				self.refreshPublishedState()
 			}
 		})
 		distributedObservers.append(dist.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in

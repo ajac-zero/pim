@@ -16,7 +16,8 @@ import * as path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { type GuestPty, GuestTerminals } from "./guest-terminal.ts";
-import type { OutpostPermissions } from "./outpost-control.ts";
+import type { OutpostControl, OutpostPermissions } from "./outpost-control.ts";
+import type { DriverHost, DriverResult } from "./pim-computer.ts";
 
 export type NativeFileConflict = {
 	readonly error: "conflict";
@@ -269,6 +270,41 @@ export async function readMacOSClipboard(): Promise<string> {
 			resolve(stdout);
 		});
 	});
+}
+
+/**
+ * Desktop driver backed by the native macOS Swift app/helper over the authenticated `0700` Unix
+ * domain socket. Never depends on Linux `displayd`, X11, Wayland, or `cua-spacesd`.
+ */
+export function createMacOSDesktopDriver(ipcSocketPath: string, control?: OutpostControl): DriverHost {
+	return {
+		async call(tool: string, args: Record<string, unknown>): Promise<DriverResult> {
+			const denial = control?.checkCall("driver", { tool, ...args });
+			if (denial) {
+				return { content: [{ type: "text", text: `${denial.code}: ${denial.message}` }], isError: true };
+			}
+			const reply = await callMacOSIPC<{ content?: unknown[]; isError?: boolean }>(
+				ipcSocketPath,
+				"desktop_driver_call",
+				{
+					tool,
+					arguments: args,
+					...(control ? { expectedEpoch: control.epoch } : {}),
+				},
+				60_000,
+			);
+			if (!reply.ok || !reply.result) {
+				return {
+					content: [{ type: "text", text: reply.error?.message ?? "Native macOS desktop driver failed" }],
+					isError: true,
+				};
+			}
+			return {
+				content: Array.isArray(reply.result.content) ? reply.result.content : [],
+				...(reply.result.isError === true ? { isError: true } : {}),
+			};
+		},
+	};
 }
 
 /**

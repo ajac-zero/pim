@@ -4,7 +4,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { callMacOSIPC, createMacOSTerminals, verifySecureIPCDir } from "../macos-outpost.ts";
+import { callMacOSIPC, createMacOSDesktopDriver, createMacOSTerminals, verifySecureIPCDir } from "../macos-outpost.ts";
 import { isDisallowedAutoRoot, LocalReceiptJournal, OutpostControl, redactSecrets } from "../outpost-control.ts";
 import { Link, type Machine, runCommand } from "../pim-computer.ts";
 
@@ -224,6 +224,22 @@ describe("Authenticated local Unix domain socket IPC client", () => {
 				const reply = await callMacOSIPC<{ method: string }>(sockPath, "status");
 				expect(reply.ok).toBe(true);
 				expect(reply.result?.method).toBe("status");
+
+				// Desktop driver routes through the authenticated 0700 IPC socket and respects local OutpostControl fencing.
+				const control = new OutpostControl({
+					outpostId: "pc_mac1",
+					platform: "darwin",
+					grantedRoots: [root],
+					permissions: { screenRecording: true, accessibility: true, chromePath: null },
+					desktopSupported: true,
+				});
+				const driver = createMacOSDesktopDriver(sockPath, control);
+				const okResult = await driver.call("list_apps", {});
+				expect(okResult.isError).toBeUndefined();
+				control.setPaused(true);
+				const pausedResult = await driver.call("click", { x: 10, y: 20 });
+				expect(pausedResult.isError).toBe(true);
+				expect(String((pausedResult.content[0] as { text?: string })?.text)).toContain("EPAUSED");
 			} finally {
 				await new Promise<void>((resolve) => server.close(() => resolve()));
 			}

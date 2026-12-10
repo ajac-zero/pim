@@ -109,7 +109,7 @@ export type ExecArgs = { readonly command: string; readonly cwd?: string; readon
 
 /** Where this computer keeps the space's files, how it runs commands, and its browser (tests give their own). */
 export type Machine = {
-	readonly backend?: "host" | "unkernel" | "pimos";
+	readonly backend?: "host" | "unkernel" | "pimos" | "macos";
 	/** The real path of the folder `/workspace` stands for. */
 	readonly root: string;
 	exec(args: ExecArgs, cwd: string): Promise<ExecResult>;
@@ -1544,8 +1544,8 @@ async function handleCall(machine: Machine, op: string, args: Args): Promise<unk
 			case "pty_close":
 			case "pty_sessions":
 			case "pty_kill": {
-				const terminals = machine.guestTerminals;
-				if (!terminals) throw new CallError("Interactive terminals require a managed unkernel, PimOS, or Outpost computer with PTY support", "ENOSYS");
+				const terminals = machine.backend === "unkernel" || machine.backend === "pimos" || machine.backend === "macos" ? machine.guestTerminals : undefined;
+				if (!terminals) throw new CallError("Interactive terminals require a managed unkernel, PimOS, or macOS Outpost computer", "ENOSYS");
 				if (op === "pty_sessions") return terminals.sessions();
 				if (args.session !== undefined && (typeof args.session !== "string" || !TERMINAL_SESSION.test(args.session))) throw new CallError("session must be 1 to 32 letters, digits, - or _", "EINVAL");
 				if (op === "pty_kill") {
@@ -4118,9 +4118,10 @@ async function main(): Promise<void> {
 		console.log(USAGE);
 		process.exit(values.help ? 0 : 1);
 	}
-	// Keep the device credential out of child shells, terminals, and apps.
+	// Keep the raw device credential out of child shells, terminals, and apps; preserve token-file marker for service supervision.
+	const hadTokenFile = Boolean(tokenFile);
 	delete process.env.PIM_COMPUTER_TOKEN;
-	delete process.env.PIM_COMPUTER_TOKEN_FILE;
+	if (env.PIM_COMPUTER_BACKEND === "pimos" || isDarwin) delete process.env.PIM_COMPUTER_TOKEN_FILE;
 	if (env.PIM_COMPUTER_BACKEND && !["host", "unkernel", "pimos"].includes(env.PIM_COMPUTER_BACKEND)) throw new Error("PIM_COMPUTER_BACKEND must be host, unkernel or pimos");
 	const backend = env.PIM_COMPUTER_BACKEND === "unkernel" || env.PIM_COMPUTER_BACKEND === "pimos" ? env.PIM_COMPUTER_BACKEND : undefined;
 	const controlModule = await import("./outpost-control.ts").catch(() => null);
@@ -4172,7 +4173,7 @@ async function main(): Promise<void> {
 	}
 	const spacesd = values.spacesd ?? env.PIM_SPACESD_URL ?? "http://127.0.0.1:3211";
 	const screen = !isDarwin && !owned && spacesdTokenFile ? spacesdScreen(spacesd, spacesdTokenFile) : undefined;
-	const driver = !isDarwin && !owned && spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
+	const linuxDriver = !isDarwin && !owned && spacesdTokenFile ? spacesdDriver(spacesd, spacesdTokenFile) : undefined;
 	// Triggers' observers, like apps, outlast a dropped connection until the space's lease ends, and end with this process.
 	const triggers = owned ? null : await loadTriggers({ url, token: token!, stateDir: path.join(os.homedir(), ".pim-computer"), root, log });
 	const pimosHooks = await startPimOs(env, root, log);
@@ -4223,12 +4224,15 @@ async function main(): Promise<void> {
 				headless,
 				grantedRoots,
 				permissions: { ...macPermissions, chromePath: chrome ?? macPermissions.chromePath },
-				desktopSupported: !headless && (isDarwin ? Boolean(ipcSocket) : Boolean(screen || driver || desktop || displays)),
+				desktopSupported: !headless && (isDarwin ? Boolean(ipcSocket) : Boolean(screen || linuxDriver || desktop || displays)),
 				terminalSupported: Boolean(managed?.terminals || pimos?.terminals || macosTerminals),
 				appsSupported: !managed,
 				triggersSupported: triggers !== null,
 			})
 		: undefined;
+	const driver = isDarwin && !owned && !headless && ipcSocket && macosModule
+		? macosModule.createMacOSDesktopDriver(ipcSocket, control)
+		: linuxDriver;
 	// The built-in skills are fetched from the Pim and written into /workspace/skills whenever this connects, and the folder is watched for the index agents read.
 	const skills = new Skills(root, () => fetchShippedSkills(url!));
 	if (grantedRoots.length > 0) void skills.start();
@@ -4244,7 +4248,7 @@ async function main(): Promise<void> {
 			hostCommands: { list: () => managed.runtime.listHostCommands(), add: (request: Record<string, unknown>) => managed.runtime.addHostCommand(request as never), remove: (name: string) => managed.runtime.removeHostCommand(name) },
 		} : {}),
 		...(pimos ? { backend: "pimos" as const, guestTerminals: pimos.terminals } : {}),
-		...(macosTerminals ? { guestTerminals: macosTerminals } : {}),
+		...(isDarwin && !owned ? { backend: "macos" as const, ...(macosTerminals ? { guestTerminals: macosTerminals } : {}) } : {}),
 		...(browser ? { browser } : {}),
 		...(agentBrowsers ? { agentBrowsers } : {}),
 		...(screen ? { screen } : {}),
@@ -4337,7 +4341,7 @@ async function main(): Promise<void> {
 				// Where something restarts this process (the installed service, whose `run` fetches the newest program at each start, or a container), exiting is the update, when there is a newer one; in a terminal it isn't. The space asks once in a while: a computer that can't update goes on, and works as an older one does.
 				void (async () => {
 					const running = realpathSync(process.argv[1]!);
-					const how = supervision(env, process.pid, await fs.access("/.dockerenv").then(() => true, () => false));
+					const how = supervision(hadTokenFile ? { ...env, PIM_COMPUTER_TOKEN_FILE: tokenFile } : env, process.pid, await fs.access("/.dockerenv").then(() => true, () => false));
 					const next = how ? await newerProgram(url, running) : null;
 					if (next === null) {
 						log("Your Pim has a newer pim-computer; run 'pim-computer update' to update.");

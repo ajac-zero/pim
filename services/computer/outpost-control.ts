@@ -395,12 +395,13 @@ export class OutpostControl {
 		}
 		const state = this.#evaluate(cap);
 		if (state.status !== "enabled") {
+			// Unsupported capabilities fall through to pim-computer's canonical ENOSYS/status handlers
+			// so existing Linux, headless, and browser_status contracts stay unchanged.
+			if (state.status === "unsupported") return null;
 			const code =
 				state.status === "permission_blocked" || state.status === "disabled"
 					? "EACCES"
-					: state.status === "unsupported"
-						? "ENOSYS"
-						: "EAGAIN";
+					: "EAGAIN";
 			return { code, message: state.reason ?? `Capability ${cap} is ${state.status}` };
 		}
 		return null;

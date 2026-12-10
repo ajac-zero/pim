@@ -197,4 +197,36 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertEqual(scheduler.enqueueVideo(sequence: 6, keyframe: true, packet: Data(repeating: 0, count: 2048)), .rejectedTooLarge)
 		XCTAssertFalse(scheduler.enqueueControl(String(repeating: "x", count: 2048)))
 	}
+
+	func testMacOSKeyMapAndDriverFailClosedEnforcement() async {
+		let cmdC = MacOSKeyMap.parseChord(["cmd", "c"])
+		XCTAssertEqual(cmdC?.keyCode, 8)
+		XCTAssertEqual(cmdC?.flags, .maskCommand)
+
+		let ctrlShiftTab = MacOSKeyMap.parseKeyString("ctrl+shift+tab")
+		XCTAssertEqual(ctrlShiftTab?.keyCode, 48)
+		XCTAssertTrue(ctrlShiftTab?.flags.contains(.maskControl) == true)
+		XCTAssertTrue(ctrlShiftTab?.flags.contains(.maskShift) == true)
+		XCTAssertNil(MacOSKeyMap.parseChord(["cmd"])) // modifier alone without primary key
+
+		// Driver refuses desktop_act when paused, permission-blocked, or wrong outpost.
+		let cfg = OutpostConfiguration(outpostId: "pc_mac", name: "Mac", pimOrigin: "https://pim.example.test", grantedRoots: ["/tmp"])
+		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: false, accessibility: false, chromePath: nil))
+		sm.setConnected(true)
+		let driver = MacOSDesktopDriver(bridge: MacOSDesktopBridge(), stateMachine: sm)
+
+		let noPerm = await driver.call(tool: "get_desktop_state", args: [:], outpostId: "pc_mac")
+		XCTAssertTrue(noPerm.isError)
+		XCTAssertTrue(noPerm.content.first?.text?.contains("permission_blocked") == true)
+
+		let wrongDevice = await driver.call(tool: "click", args: ["x": .int(10), "y": .int(20)], outpostId: "pc_other")
+		XCTAssertTrue(wrongDevice.isError)
+		XCTAssertTrue(wrongDevice.content.first?.text?.contains("wrong_outpost") == true)
+
+		sm.updatePermissions(PermissionSnapshot(screenRecording: true, accessibility: true, chromePath: nil))
+		sm.setPaused(true)
+		let paused = await driver.call(tool: "click", args: ["x": .int(10), "y": .int(20)], outpostId: "pc_mac")
+		XCTAssertTrue(paused.isError)
+		XCTAssertTrue(paused.content.first?.text?.contains("outpost_paused") == true)
+	}
 }

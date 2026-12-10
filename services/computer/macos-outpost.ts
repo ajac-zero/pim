@@ -306,27 +306,28 @@ export async function runMacOSFileOp<T = unknown>(
 	});
 }
 
-/** Queries real macOS Screen Recording, Accessibility, and Chrome availability via `pim-outpost-helper`. */
+/** Queries real macOS Screen Recording, Accessibility, App Management, and Chrome availability via `pim-outpost-helper`. */
 export async function inspectMacOSPermissions(
 	options: { helperBin?: string | null; env?: NodeJS.ProcessEnv } = {},
 ): Promise<OutpostPermissions> {
 	const chromeFallback = (await findMacOSChrome()) ?? null;
 	const helperBin = options.helperBin !== undefined ? options.helperBin : await resolveMacOSHelperBin(options.env);
 	if (!helperBin) {
-		return { screenRecording: false, accessibility: false, chromePath: chromeFallback };
+		return { screenRecording: false, accessibility: false, appManagement: false, chromePath: chromeFallback };
 	}
 	return new Promise((resolve) => {
 		execFile(helperBin, ["permissions"], { timeout: 10_000, maxBuffer: 256 * 1024 }, (error, stdout) => {
-			if (error) return resolve({ screenRecording: false, accessibility: false, chromePath: chromeFallback });
+			if (error) return resolve({ screenRecording: false, accessibility: false, appManagement: false, chromePath: chromeFallback });
 			try {
 				const parsed = JSON.parse(stdout.trim()) as Partial<OutpostPermissions>;
 				resolve({
 					screenRecording: parsed.screenRecording === true,
 					accessibility: parsed.accessibility === true,
+					appManagement: parsed.appManagement === true,
 					chromePath: typeof parsed.chromePath === "string" ? parsed.chromePath : chromeFallback,
 				});
 			} catch {
-				resolve({ screenRecording: false, accessibility: false, chromePath: chromeFallback });
+				resolve({ screenRecording: false, accessibility: false, appManagement: false, chromePath: chromeFallback });
 			}
 		});
 	});
@@ -400,10 +401,9 @@ export async function syncMacOSEngineStateDetailed(
 		throw new Error(reply.error?.message ?? "Native macOS app rejected engine_state");
 	}
 	const epoch = typeof reply.result?.epoch === "number" ? reply.result.epoch : null;
-	if (epoch !== null) control?.syncEpoch(epoch);
-	if (typeof reply.result?.paused === "boolean" && control && control.paused !== reply.result.paused) {
-		control.setPaused(reply.result.paused);
-		if (epoch !== null) control.syncEpoch(epoch);
+	const paused = typeof reply.result?.paused === "boolean" ? reply.result.paused : undefined;
+	if (control) {
+		control.syncHostState(paused, epoch);
 	}
 	return {
 		epoch,
@@ -545,7 +545,7 @@ export class MacOSOutpostBridgeClient {
 				this.#backoffMs = this.#initialBackoffMs;
 				this.#lastLoggedSyncError = "";
 				if (typeof reply.stopSequence === "number") {
-					this.#handleStopSequence(reply.stopSequence);
+					this.#handleStopSequence(reply.stopSequence, reply.epoch);
 				}
 				return reply.epoch;
 			} catch (error) {
@@ -580,7 +580,7 @@ export class MacOSOutpostBridgeClient {
 		this.#retryTimer.unref();
 	}
 
-	#handleStopSequence(stopSequence: number): void {
+	#handleStopSequence(stopSequence: number, hostEpoch?: number | null): void {
 		if (this.#lastSeenStopSequence === null) {
 			this.#lastSeenStopSequence = stopSequence;
 			return;
@@ -589,6 +589,9 @@ export class MacOSOutpostBridgeClient {
 			this.#lastSeenStopSequence = stopSequence;
 			this.#log("Stop current task requested from PimOutpost.app.");
 			this.#control?.stopCurrentTasks();
+			if (hostEpoch !== null && hostEpoch !== undefined) {
+				this.#control?.adoptEpoch(hostEpoch);
+			}
 			this.#onStopRequested?.();
 		}
 	}
@@ -622,13 +625,12 @@ export class MacOSOutpostBridgeClient {
 				}
 				pollBackoff = this.#initialBackoffMs;
 				const epoch = typeof reply.result?.epoch === "number" ? reply.result.epoch : null;
-				if (epoch !== null) this.#control?.syncEpoch(epoch);
-				if (typeof reply.result?.paused === "boolean" && this.#control && this.#control.paused !== reply.result.paused) {
-					this.#control.setPaused(reply.result.paused);
-					if (epoch !== null) this.#control.syncEpoch(epoch);
+				const paused = typeof reply.result?.paused === "boolean" ? reply.result.paused : undefined;
+				if (this.#control) {
+					this.#control.syncHostState(paused, epoch);
 				}
 				if (typeof reply.result?.stopSequence === "number") {
-					this.#handleStopSequence(reply.result.stopSequence);
+					this.#handleStopSequence(reply.result.stopSequence, epoch);
 				}
 			} catch {
 				if (this.#closed) break;
@@ -677,7 +679,7 @@ export class MacOSOutpostBridgeClient {
 				this.#ipcTimeoutMs,
 			);
 			if (reply.ok && typeof reply.result?.epoch === "number") {
-				this.#control?.syncEpoch(reply.result.epoch);
+				this.#control?.adoptEpoch(reply.result.epoch);
 			}
 			return reply.ok;
 		} catch (error) {
@@ -709,7 +711,7 @@ export class MacOSOutpostBridgeClient {
 				this.#ipcTimeoutMs,
 			);
 			if (reply.ok && typeof reply.result?.epoch === "number") {
-				this.#control?.syncEpoch(reply.result.epoch);
+				this.#control?.adoptEpoch(reply.result.epoch);
 			}
 			return reply.ok;
 		} catch (error) {
@@ -796,14 +798,14 @@ export function createMacOSDesktopDriver(
 			// executes, retrying once cannot duplicate side effects.
 			if (explicitEpoch === undefined && control && reply.ok && isStaleEpochDriverResult(reply.result)) {
 				let freshEpoch = parseCurrentEpochFromDriverResult(reply.result);
-				if (freshEpoch === null || freshEpoch <= control.epoch) {
+				if (freshEpoch === null || freshEpoch === control.epoch) {
 					const statusReply = await callMacOSIPC<{ epoch?: number }>(ipcSocketPath, "status", {}, 5_000, signal).catch(() => null);
 					if (statusReply?.ok && typeof statusReply.result?.epoch === "number") {
 						freshEpoch = statusReply.result.epoch;
 					}
 				}
-				if (freshEpoch !== null && freshEpoch > control.epoch) {
-					control.syncEpoch(freshEpoch);
+				if (freshEpoch !== null && freshEpoch !== control.epoch) {
+					control.adoptEpoch(freshEpoch);
 					reply = await invoke(control.epoch);
 				}
 			}

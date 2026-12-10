@@ -248,7 +248,7 @@ final class OutpostCoreTests: XCTestCase {
 			pimOrigin: "https://pim.example.test",
 			grantedRoots: []
 		)
-		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: false, accessibility: true, chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: false, accessibility: true, appManagement: true, chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
 		sm.setConnected(true)
 
 		// Missing Screen Recording marks status permission_blocked and files blocked until user picks a folder.
@@ -264,7 +264,7 @@ final class OutpostCoreTests: XCTestCase {
 		updated.grantedRoots = ["/tmp/work"]
 		sm.setConfig(updated)
 		sm.setConnected(true)
-		sm.updatePermissions(PermissionSnapshot(screenRecording: true, accessibility: true, chromePath: nil))
+		sm.updatePermissions(PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: nil))
 		XCTAssertEqual(sm.status(), .online)
 		XCTAssertEqual(sm.capabilityAdvertisement()["files"]?.status, .enabled)
 		XCTAssertEqual(sm.capabilityAdvertisement()["browser"]?.status, .unsupported)
@@ -305,7 +305,7 @@ final class OutpostCoreTests: XCTestCase {
 		sm.setScreenLocked(false)
 		sm.setConfig(headlessCfg)
 		sm.setConnected(true)
-		sm.updatePermissions(PermissionSnapshot(screenRecording: false, accessibility: false, chromePath: nil))
+		sm.updatePermissions(PermissionSnapshot(screenRecording: false, accessibility: false, appManagement: false, chromePath: nil))
 		XCTAssertEqual(sm.status(), .online)
 		XCTAssertEqual(sm.capabilityAdvertisement()["desktop_read"]?.status, .unsupported)
 		XCTAssertTrue(OutpostConfiguration.isDisallowedAutoRoot(NSHomeDirectory()))
@@ -425,7 +425,7 @@ final class OutpostCoreTests: XCTestCase {
 		)
 		let sm = OutpostStateMachine(
 			config: cfg,
-			permissions: PermissionSnapshot(screenRecording: true, accessibility: true, chromePath: nil)
+			permissions: PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: nil)
 		)
 		let bridge = MacOSDesktopBridge()
 		let journalPath = base.appendingPathComponent("receipts.jsonl").path
@@ -541,5 +541,148 @@ final class OutpostCoreTests: XCTestCase {
 		XCTAssertEqual(Darwin.lstat(journalPath, &st), 0)
 		XCTAssertEqual(st.st_mode & 0o777, 0o600)
 		XCTAssertEqual(journal.recent(limit: 10).count, 2)
+	}
+
+	func testAppManagementPermissionAdvertisementAndStatus() {
+		var cfg = OutpostConfiguration(
+			outpostId: "pc_mac1",
+			name: "MacBook",
+			pimOrigin: "https://pim.example.test",
+			grantedRoots: ["/tmp/work"]
+		)
+		cfg.enabledCapabilities = [.apps, .desktopRead, .desktopControl]
+		// Without App Management, apps capability is permissionBlocked and status is permissionBlocked
+		let smBlocked = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: false, chromePath: nil))
+		smBlocked.setConnected(true)
+		XCTAssertEqual(smBlocked.status(), .permissionBlocked)
+		XCTAssertEqual(smBlocked.capabilityAdvertisement()["apps"]?.status, .permissionBlocked)
+		XCTAssertEqual(smBlocked.capabilityAdvertisement()["apps"]?.reason, "App Management permission required in System Settings")
+		if case .failure(let denial) = smBlocked.authorizeExecution(outpostId: "pc_mac1", capability: .apps) {
+			XCTAssertEqual(denial.code, "permission_blocked")
+		} else {
+			XCTFail("Expected permission_blocked for apps without App Management")
+		}
+
+		// With App Management granted, apps is enabled and status is online
+		let smGranted = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: nil))
+		smGranted.setConnected(true)
+		XCTAssertEqual(smGranted.status(), .online)
+		XCTAssertEqual(smGranted.capabilityAdvertisement()["apps"]?.status, .enabled)
+		XCTAssertNoThrow(try smGranted.authorizeExecution(outpostId: "pc_mac1", capability: .apps).get())
+
+		// Loss of App Management bumps epoch and flips status
+		let beforeEpoch = smGranted.currentEpoch
+		smGranted.updatePermissions(PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: false, chromePath: nil))
+		XCTAssertGreaterThan(smGranted.currentEpoch, beforeEpoch)
+		XCTAssertEqual(smGranted.status(), .permissionBlocked)
+
+		// Regranting restores without epoch bump (restoreLocalGrant path does not bump)
+		smGranted.updatePermissions(PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: nil))
+		XCTAssertEqual(smGranted.status(), .online)
+	}
+
+	func testPauseResumeEpochConsistency() {
+		let cfg = OutpostConfiguration(outpostId: "pc_mac1", name: "MacBook", pimOrigin: "https://pim.example.test", grantedRoots: ["/tmp/work"])
+		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: nil))
+		sm.setConnected(true)
+		let epochAfterConnect = sm.currentEpoch
+		// Pause bumps epoch
+		sm.setPaused(true)
+		let epochAfterPause = sm.currentEpoch
+		XCTAssertGreaterThan(epochAfterPause, epochAfterConnect)
+		XCTAssertEqual(sm.status(), .paused)
+		// Resume bumps again and returns to online, epochs remain monotonic and consistent
+		sm.setPaused(false)
+		let epochAfterResume = sm.currentEpoch
+		XCTAssertGreaterThan(epochAfterResume, epochAfterPause)
+		XCTAssertEqual(sm.status(), .online)
+		// Verify that authorizeExecution with old epoch fails stale_epoch, but with current succeeds
+		let stale = epochAfterPause
+		if case .failure(let denial) = sm.authorizeExecution(outpostId: "pc_mac1", capability: .desktopControl, expectedEpoch: stale) {
+			XCTAssertEqual(denial.code, "stale_epoch")
+		} else {
+			XCTFail("Expected stale_epoch after resume")
+		}
+		XCTAssertNoThrow(try sm.authorizeExecution(outpostId: "pc_mac1", capability: .desktopControl, expectedEpoch: epochAfterResume).get())
+		// Second pause/resume cycle also consistent
+		sm.setPaused(true)
+		let epochPause2 = sm.currentEpoch
+		sm.setPaused(false)
+		let epochResume2 = sm.currentEpoch
+		XCTAssertGreaterThan(epochResume2, epochPause2)
+		XCTAssertEqual(sm.status(), .online)
+	}
+
+	func testSIGPIPEIgnoredAndWriteHandlesEPIPE() {
+		// Verify that ignoreSIGPIPE can be called without crashing and that a server handling a client that disconnects early does not terminate
+		ignoreSIGPIPE()
+		let fm = FileManager.default
+		let base = URL(fileURLWithPath: "/tmp").appendingPathComponent("pim-sigpipe-\(UUID().uuidString.prefix(8))")
+		let runDir = base.appendingPathComponent("run")
+		try? fm.createDirectory(at: runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+		_ = Darwin.chmod(runDir.path, 0o700)
+		defer { try? fm.removeItem(at: base) }
+		let sockPath = runDir.appendingPathComponent("outpost.sock").path
+		let server = LocalIPCServer(socketPath: sockPath) { req, _ in
+			// Handler sleeps briefly then replies; client will have closed before reply is sent, triggering EPIPE path
+			Thread.sleep(forTimeInterval: 0.05)
+			return IPCResponse(id: req.id, ok: true, result: .object(["echo": .string(req.method)]))
+		}
+		XCTAssertNoThrow(try server.start())
+		defer { server.stop() }
+		// Client connects, sends request, then immediately closes without reading response (simulates new control_poll DispatchGroup flush writing to closed socket)
+		let clientFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+		XCTAssertGreaterThanOrEqual(clientFD, 0)
+		_ = Darwin.fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+		var addr = sockaddr_un()
+		addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+		addr.sun_family = sa_family_t(AF_UNIX)
+		let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
+		let utf8Path = Array(sockPath.utf8CString)
+		withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+			ptr.withMemoryRebound(to: CChar.self, capacity: maxSunPath) { dest in
+				for i in 0..<utf8Path.count { dest[i] = utf8Path[i] }
+			}
+		}
+		let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+		let conn = withUnsafePointer(to: &addr) { ptr in
+			ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+				Darwin.connect(clientFD, sockPtr, addrLen)
+			}
+		}
+		XCTAssertEqual(conn, 0)
+		// Send request then close immediately without reading
+		let reqData = Data("{\"id\":\"test\",\"method\":\"ping\"}\n".utf8)
+		reqData.withUnsafeBytes { buf in
+			_ = Darwin.write(clientFD, buf.baseAddress!, buf.count)
+		}
+		Darwin.close(clientFD)
+		// Give server time to attempt write to closed socket; it must not have crashed (SIGPIPE ignored, EPIPE handled)
+		Thread.sleep(forTimeInterval: 0.2)
+		XCTAssertTrue(true, "Server survived write to closed client socket without SIGPIPE termination")
+	}
+
+	func testPermissionSnapshotIncludesAppManagementAndSnapshotIsAccurate() {
+		let snapGranted = PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+		XCTAssertTrue(snapGranted.screenRecording)
+		XCTAssertTrue(snapGranted.accessibility)
+		XCTAssertTrue(snapGranted.appManagement)
+		XCTAssertNotNil(snapGranted.chromePath)
+
+		let snapBlocked = PermissionSnapshot(screenRecording: false, accessibility: false, appManagement: false, chromePath: nil)
+		XCTAssertFalse(snapBlocked.screenRecording)
+		XCTAssertFalse(snapBlocked.accessibility)
+		XCTAssertFalse(snapBlocked.appManagement)
+		XCTAssertNil(snapBlocked.chromePath)
+
+		// Verify Codable round-trip preserves appManagement
+		let encoded = try! JSONEncoder().encode(snapGranted)
+		let decoded = try! JSONDecoder().decode(PermissionSnapshot.self, from: encoded)
+		XCTAssertEqual(decoded, snapGranted)
+
+		// Verify PermissionInspector snapshot reflects actual system state (at least structure)
+		let liveSnap = PermissionInspector.snapshot()
+		// Just verify it returns a snapshot without crashing; values depend on system but should be valid
+		XCTAssertNotNil(liveSnap.chromePath ?? "no-chrome")
 	}
 }

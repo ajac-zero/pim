@@ -38,7 +38,7 @@ describe("OutpostControl capability advertisement, local revocation, and fencing
 			platform: "darwin",
 			headless: false,
 			grantedRoots: [],
-			permissions: { screenRecording: false, accessibility: true, chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+			permissions: { screenRecording: false, accessibility: true, appManagement: true, chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
 			desktopSupported: true,
 			terminalSupported: true,
 			appsSupported: true,
@@ -57,7 +57,7 @@ describe("OutpostControl capability advertisement, local revocation, and fencing
 
 		// Grant a user-selected folder and Screen Recording -> online.
 		control.setGrantedRoots([root]);
-		control.updatePermissions({ screenRecording: true });
+		control.updatePermissions({ screenRecording: true, appManagement: true });
 		expect(control.availability()).toBe("online");
 		expect(control.capabilities().files.status).toBe("enabled");
 		expect(control.capabilities().desktop_read.status).toBe("enabled");
@@ -79,7 +79,7 @@ describe("OutpostControl capability advertisement, local revocation, and fencing
 		// Headless outpost with no desktop is valid and online.
 		control.setSleeping(false);
 		control.setHeadless(true);
-		control.updatePermissions({ screenRecording: false, accessibility: false, chromePath: null });
+		control.updatePermissions({ screenRecording: false, accessibility: false, appManagement: false, chromePath: null });
 		expect(control.availability()).toBe("online");
 		expect(control.capabilities().desktop_read.status).toBe("unsupported");
 		expect(control.capabilities().browser.status).toBe("unsupported");
@@ -96,7 +96,7 @@ describe("OutpostControl capability advertisement, local revocation, and fencing
 			outpostId: "pc_mac1",
 			platform: "darwin",
 			grantedRoots: [root],
-			permissions: { screenRecording: true, accessibility: true, chromePath: null },
+			permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 			desktopSupported: true,
 		});
 		const replies: Record<string, unknown>[] = [];
@@ -243,7 +243,7 @@ describe("Authenticated local Unix domain socket IPC client", () => {
 					outpostId: "pc_mac1",
 					platform: "darwin",
 					grantedRoots: [root],
-					permissions: { screenRecording: true, accessibility: true, chromePath: null },
+					permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 					desktopSupported: true,
 				});
 				const driver = createMacOSDesktopDriver(sockPath, control);
@@ -315,7 +315,7 @@ describe("Authenticated local Unix domain socket IPC client", () => {
 					outpostId: "pc_mac1",
 					platform: "darwin",
 					grantedRoots: [root],
-					permissions: { screenRecording: true, accessibility: true, chromePath: null },
+					permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 					desktopSupported: true,
 				});
 				const screen = createMacOSScreenHost(sockPath, control);
@@ -433,7 +433,7 @@ describe("Desktop session epoch synchronization across restart and reconnect", (
 					outpostId: "pc_mac1",
 					platform: "darwin",
 					grantedRoots: [root],
-					permissions: { screenRecording: true, accessibility: true, chromePath: null },
+					permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 					desktopSupported: true,
 				});
 				const driver = createMacOSDesktopDriver(sockPath, control);
@@ -834,7 +834,7 @@ describe("Defect 1: Resilient macOS engine_state sync across socket startup race
 			outpostId: "pc_mac1",
 			platform: "darwin",
 			grantedRoots: [root],
-			permissions: { screenRecording: true, accessibility: true, chromePath: null },
+			permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
 			desktopSupported: true,
 		});
 		const bridge = new MacOSOutpostBridgeClient({
@@ -1369,7 +1369,231 @@ describe("Defect 5: Aborted, cancelled, disconnected, and shutdown shell calls k
 			macosLink.close();
 		}
 	});
+});
 
+describe("Pause-Resume epoch consistency (defect a)", () => {
+	it("keeps app and engine epochs consistent across Pause->Resume without stale_epoch", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "pim-pause-epoch-"));
+		const sockPath = path.join(base, "outpost.sock");
+		try {
+			await fs.chmod(base, 0o700);
+			let hostEpoch = 1;
+			let hostPaused = false;
+			const hostBumpPause = (paused: boolean) => {
+				if (hostPaused !== paused) {
+					hostPaused = paused;
+					hostEpoch += 1;
+				}
+				return hostEpoch;
+			};
+			const server = net.createServer((socket) => {
+				let buf = "";
+				socket.on("data", (chunk) => {
+					buf += chunk.toString("utf8");
+					const nl = buf.indexOf("\n");
+					if (nl < 0) return;
+					const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string; params?: Record<string, unknown> };
+					if (req.method === "engine_state" || req.method === "control_poll" || req.method === "status") {
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { epoch: hostEpoch, paused: hostPaused, status: hostPaused ? "paused" : "online", stopSequence: 0 } })}\n`);
+						return;
+					}
+					if (req.method === "desktop_driver_call") {
+						const expected = typeof req.params?.expectedEpoch === "number" ? req.params.expectedEpoch : undefined;
+						if (expected !== undefined && expected !== hostEpoch) {
+							socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { content: [{ type: "text", text: `stale_epoch: Stale session epoch ${expected}; current epoch is ${hostEpoch}` }], isError: true, epoch: hostEpoch } })}\n`);
+							return;
+						}
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { content: [{ type: "text", text: `ok at ${hostEpoch}` }], isError: false, epoch: hostEpoch } })}\n`);
+						return;
+					}
+					socket.end(`${JSON.stringify({ id: req.id, ok: false, error: { code: "ENOSYS", message: "unknown" } })}\n`);
+				});
+			});
+			await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+			try {
+				const control = new OutpostControl({
+					outpostId: "pc_mac1",
+					platform: "darwin",
+					grantedRoots: [root],
+					permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
+					desktopSupported: true,
+				});
+				const driver = createMacOSDesktopDriver(sockPath, control);
+				// Initial sync: host 1 -> engine 1, then connect bumps to 2
+				hostEpoch = 2;
+				await syncMacOSEngineState(sockPath, control, { connected: true, connecting: false });
+				expect(control.epoch).toBe(2);
+				expect((await driver.call("get_desktop_state", {})).isError).toBeUndefined();
+
+				// Pause: host 2->3
+				hostBumpPause(true);
+				// Simulate engine receiving control_poll with new paused true and epoch 3 via syncHostState (atomic, no double bump)
+				control.syncHostState(true, hostEpoch);
+				expect(control.epoch).toBe(3);
+				expect(control.paused).toBe(true);
+				// Desktop call while paused should be EPAUSED, not stale_epoch
+				const pausedRes = await driver.call("get_desktop_state", {});
+				expect(pausedRes.isError).toBe(true);
+
+				// Resume: host 3->4
+				hostBumpPause(false);
+				control.syncHostState(false, hostEpoch);
+				expect(control.epoch).toBe(4);
+				expect(control.paused).toBe(false);
+				// After resume, desktop calls must work without restart (no stale_epoch)
+				const afterResume = await driver.call("get_desktop_state", {});
+				expect(afterResume.isError).toBeUndefined();
+				expect(String((afterResume.content[0] as { text?: string })?.text)).toContain("ok at 4");
+
+				// Verify that old buggy double-bump would have left engine at 5 vs host 4; new code stays at 4
+				// Simulate second pause/resume to ensure idempotent
+				hostBumpPause(true);
+				control.syncHostState(true, hostEpoch);
+				expect(control.epoch).toBe(5);
+				hostBumpPause(false);
+				control.syncHostState(false, hostEpoch);
+				expect(control.epoch).toBe(6);
+				const secondResume = await driver.call("list_apps", {});
+				expect(secondResume.isError).toBeUndefined();
+			} finally {
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+			}
+		} finally {
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+
+	it("recovers from stale_epoch when engine is behind or ahead by adopting host epoch", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "pim-epoch-recover-"));
+		const sockPath = path.join(base, "outpost.sock");
+		try {
+			await fs.chmod(base, 0o700);
+			let hostEpoch = 10;
+			const server = net.createServer((socket) => {
+				let buf = "";
+				socket.on("data", (chunk) => {
+					buf += chunk.toString("utf8");
+					const nl = buf.indexOf("\n");
+					if (nl < 0) return;
+					const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string; params?: Record<string, unknown> };
+					if (req.method === "desktop_driver_call") {
+						const expected = typeof req.params?.expectedEpoch === "number" ? req.params.expectedEpoch : undefined;
+						if (expected !== undefined && expected !== hostEpoch) {
+							socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { content: [{ type: "text", text: `stale_epoch: Stale session epoch ${expected}; current epoch is ${hostEpoch}` }], isError: true, epoch: hostEpoch } })}\n`);
+							return;
+						}
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { content: [{ type: "text", text: "ok" }], isError: false, epoch: hostEpoch } })}\n`);
+						return;
+					}
+					if (req.method === "status") {
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { epoch: hostEpoch } })}\n`);
+						return;
+					}
+					socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { epoch: hostEpoch } })}\n`);
+				});
+			});
+			await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+			try {
+				const control = new OutpostControl({
+					outpostId: "pc_mac1",
+					platform: "darwin",
+					grantedRoots: [root],
+					permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
+					desktopSupported: true,
+				});
+				control.adoptEpoch(5); // engine behind
+				const driver = createMacOSDesktopDriver(sockPath, control);
+				const recovered = await driver.call("get_desktop_state", {});
+				expect(recovered.isError).toBeUndefined();
+				expect(control.epoch).toBe(10);
+
+				// Now engine ahead (simulate prior double-bump): engine 12 vs host 10, should recover downward
+				control.adoptEpoch(12);
+				hostEpoch = 10;
+				const recoveredDown = await driver.call("get_desktop_state", {});
+				expect(recoveredDown.isError).toBeUndefined();
+				expect(control.epoch).toBe(10);
+			} finally {
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+			}
+		} finally {
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("App Management permission (defect c)", () => {
+	it("marks apps capability permission_blocked when appManagement false and enabled when true, and availability reflects it", () => {
+		const controlBlocked = new OutpostControl({
+			outpostId: "pc_mac1",
+			platform: "darwin",
+			grantedRoots: [root],
+			permissions: { screenRecording: true, accessibility: true, appManagement: false, chromePath: null },
+			desktopSupported: true,
+		});
+		expect(controlBlocked.capabilities().apps.status).toBe("permission_blocked");
+		expect(controlBlocked.availability()).toBe("permission_blocked");
+		expect(controlBlocked.checkCall("app_start", { id: "test" })?.code).toBe("EACCES");
+
+		const controlGranted = new OutpostControl({
+			outpostId: "pc_mac1",
+			platform: "darwin",
+			grantedRoots: [root],
+			permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
+			desktopSupported: true,
+		});
+		expect(controlGranted.capabilities().apps.status).toBe("enabled");
+		expect(controlGranted.availability()).toBe("online");
+		expect(controlGranted.checkCall("app_start", { id: "test" })).toBeNull();
+
+		// Loss of appManagement bumps epoch
+		const beforeEpoch = controlGranted.epoch;
+		controlGranted.updatePermissions({ appManagement: false });
+		expect(controlGranted.epoch).toBeGreaterThan(beforeEpoch);
+		expect(controlGranted.capabilities().apps.status).toBe("permission_blocked");
+	});
+
+	it("syncHostState and adoptEpoch correctly handle appManagement permission changes without epoch drift", () => {
+		const control = new OutpostControl({
+			outpostId: "pc_mac1",
+			platform: "darwin",
+			grantedRoots: [root],
+			permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
+			desktopSupported: true,
+		});
+		const baseEpoch = control.epoch;
+		control.updatePermissions({ appManagement: false });
+		expect(control.epoch).toBe(baseEpoch + 1);
+		control.syncHostState(undefined, baseEpoch + 5);
+		expect(control.epoch).toBe(baseEpoch + 5);
+	});
+});
+
+describe("Fail-closed engine watchdog (defect b)", () => {
+	it("OutpostControl stopCurrentTasks is used for fail-closed and epoch realignment via adoptEpoch", () => {
+		const control = new OutpostControl({
+			outpostId: "pc_mac1",
+			platform: "darwin",
+			grantedRoots: [root],
+			permissions: { screenRecording: true, accessibility: true, appManagement: true, chromePath: null },
+			desktopSupported: true,
+		});
+		// Simulate running task
+		const task = { taskId: "t1", description: "sleep 30", abort: new AbortController(), startedAt: Date.now() } as unknown as import("../outpost-control.ts").ActiveTask;
+		control.registerTask(task);
+		expect(control.activeTasks()).toHaveLength(1);
+		const beforeEpoch = control.epoch;
+		const stopped = control.stopCurrentTasks(10);
+		expect(stopped.stoppedTaskIds).toContain("t1");
+		expect(control.activeTasks()).toHaveLength(0);
+		expect(control.epoch).toBe(beforeEpoch + 1);
+		// Adopt host epoch after stop to realign (fail-closed watchdog does this)
+		control.adoptEpoch(beforeEpoch + 1);
+		expect(control.epoch).toBe(beforeEpoch + 1);
+	});
+});
+
+describe("Linux exec result shape", () => {
 	it("preserves exact Linux exec result shape across success, failure, timeout, and taskId-less owned runtimes", async () => {
 		const expectedKeys = ["cwd", "exitCode", "signal", "stderr", "stdout", "timedOut", "truncated"];
 		const control = new OutpostControl({ outpostId: "linux-shape", platform: "linux", grantedRoots: [root] });

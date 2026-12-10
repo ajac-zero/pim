@@ -238,6 +238,55 @@ private struct OnboardingWindowView: View {
 				}
 				.disabled(controller.isPairing)
 
+				Section("Permissions") {
+					HStack {
+						Text("Screen Recording: \(controller.permissions.screenRecording ? "Granted" : "Not Granted")")
+							.font(.caption)
+							.foregroundStyle(controller.permissions.screenRecording ? .green : .orange)
+						Spacer()
+						Button("Request") { controller.requestScreenRecordingPermission() }
+							.controlSize(.small)
+						Button("Open Settings") { controller.openSystemSettings(PermissionInspector.screenRecordingSettingsURL) }
+							.controlSize(.small)
+					}
+					HStack {
+						Text("Accessibility: \(controller.permissions.accessibility ? "Granted" : "Not Granted")")
+							.font(.caption)
+							.foregroundStyle(controller.permissions.accessibility ? .green : .orange)
+						Spacer()
+						Button("Request") { controller.requestAccessibilityPermission() }
+							.controlSize(.small)
+						Button("Open Settings") { controller.openSystemSettings(PermissionInspector.accessibilitySettingsURL) }
+							.controlSize(.small)
+					}
+					HStack {
+						Text("App Management: \(controller.permissions.appManagement ? "Granted" : "Not Granted")")
+							.font(.caption)
+							.foregroundStyle(controller.permissions.appManagement ? .green : .orange)
+						Spacer()
+						Button("Request") { controller.requestAppManagementPermission() }
+							.controlSize(.small)
+						Button("Open Settings") { controller.openSystemSettings(PermissionInspector.appManagementSettingsURL) }
+							.controlSize(.small)
+					}
+					HStack {
+						if let chrome = controller.permissions.chromePath {
+							Text("Chrome: Found")
+								.font(.caption)
+								.foregroundStyle(.green)
+							Text(chrome).font(.caption2.monospaced()).lineLimit(1).truncationMode(.middle)
+						} else {
+							Text("Chrome/Chromium not found")
+								.font(.caption)
+								.foregroundStyle(.secondary)
+						}
+						Spacer()
+					}
+					Button("Refresh Permissions") { controller.refreshPermissions() }
+						.controlSize(.small)
+				}
+				.disabled(controller.isPairing)
+
 				if let error = controller.lastError {
 					Text(error)
 						.foregroundStyle(.red)
@@ -326,6 +375,17 @@ private struct PermissionsWindowView: View {
 					Spacer()
 					Button("Request") { controller.requestAccessibilityPermission() }
 					Button("Open Settings") { controller.openSystemSettings(PermissionInspector.accessibilitySettingsURL) }
+				}
+				.padding(4)
+			}
+
+			GroupBox("App Management (Launch & Manage Apps)") {
+				HStack {
+					Text(controller.permissions.appManagement ? "Granted" : "Required for app management")
+						.foregroundStyle(controller.permissions.appManagement ? .green : .orange)
+					Spacer()
+					Button("Request") { controller.requestAppManagementPermission() }
+					Button("Open Settings") { controller.openSystemSettings(PermissionInspector.appManagementSettingsURL) }
 				}
 				.padding(4)
 			}

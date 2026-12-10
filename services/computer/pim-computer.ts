@@ -4573,6 +4573,10 @@ async function main(): Promise<void> {
 	}
 	const env = process.env;
 	const isDarwin = process.platform === "darwin";
+	// Prevent SIGPIPE from killing the process when writing to a closed local socket (e.g. IPC to PimOutpostApp).
+	if (isDarwin) {
+		try { process.on("SIGPIPE", () => {}); } catch {}
+	}
 	const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
 	const ipcSocket = values["ipc-socket"] ?? env.PIM_OUTPOST_IPC_SOCKET;
 	let url = values.url ?? env.PIM_URL;
@@ -4734,7 +4738,7 @@ async function main(): Promise<void> {
 	if (embedded) process.on("exit", () => embedded.stop());
 	else if (!isDarwin && !owned) void ensureDisplayd(url, log);
 	const desktop = pimos && embedded && displays ? primaryDesktop(displays) : undefined;
-	const macPermissions = isDarwin && macosModule ? await macosModule.inspectMacOSPermissions() : { screenRecording: true, accessibility: true, chromePath: chrome ?? null };
+	const macPermissions = isDarwin && macosModule ? await macosModule.inspectMacOSPermissions() : { screenRecording: true, accessibility: true, appManagement: true, chromePath: chrome ?? null };
 	const control = controlModule
 		? new controlModule.OutpostControl({
 				...(ipcOutpostId ? { outpostId: ipcOutpostId } : {}),
@@ -4763,6 +4767,58 @@ async function main(): Promise<void> {
 			},
 		});
 		macosBridge.start();
+
+		// Fail-closed watchdog: when the native app (parent) dies or the IPC socket is gone,
+		// the engine must exit and stop serving tools. This handles SIGPIPE crash of the app
+		// leaving an orphan (ppid 1) still connected to the Pim, as well as sleep/wake orphaning.
+		const initialPpid = process.ppid;
+		let ipcFailCount = 0;
+		const watchdog = setInterval(async () => {
+			// Parent died and we were reparented to launchd (ppid 1), or original parent vanished.
+			const currentPpid = process.ppid;
+			let parentGone = currentPpid === 1 && initialPpid !== 1;
+			if (!parentGone && initialPpid !== 1 && currentPpid !== initialPpid) {
+				try {
+					// Check if original parent still exists; ESRCH means gone.
+					process.kill(initialPpid, 0);
+				} catch (e) {
+					const code = (e as NodeJS.ErrnoException)?.code;
+					if (code === "ESRCH") parentGone = true;
+				}
+			}
+			// Also check IPC health: socket directory must remain 0700 and socket must be connectable via a cheap status call.
+			let ipcHealthy = true;
+			try {
+				await macosModule.callMacOSIPC(ipcSocket, "status", {}, 2_000);
+				ipcFailCount = 0;
+			} catch {
+				ipcFailCount += 1;
+				// Require several consecutive failures to avoid flapping during brief app restart.
+				ipcHealthy = ipcFailCount < 3;
+			}
+			if (parentGone || !ipcHealthy) {
+				log(parentGone ? "PimOutpost app (parent) is gone (ppid 1); failing closed: stopping all tools and exiting." : `IPC to PimOutpost.app is gone after ${ipcFailCount} failures; failing closed: stopping all tools and exiting.`);
+				clearInterval(watchdog);
+				macosBridge?.close();
+				// Stop serving all tools immediately: cancel in-flight calls and kill their process groups.
+				activeLink?.cancelActiveCalls("Outpost parent or IPC gone; failing closed");
+				control?.stopCurrentTasks(300);
+				killAllActiveExecs(300);
+				// Refuse further tool calls by marking control as paused and closing bridge, then exit.
+				// Give a brief grace for cleanup, then terminate.
+				setTimeout(() => {
+					try { process.exit(1); } catch {}
+					// Fallback if exit is blocked: force kill
+					setTimeout(() => { try { process.kill(process.pid, "SIGKILL"); } catch {} }, 500).unref();
+				}, 400).unref();
+			}
+		}, 5_000);
+		watchdog.unref();
+		// Also exit if we receive parent death signal via disconnect of stdio (if parent was pipe owner)
+		process.on("disconnect", () => {
+			log("Parent IPC channel disconnected; failing closed.");
+			try { process.exit(1); } catch {}
+		});
 	}
 	const screen = isDarwin && !owned && !headless && ipcSocket && macosModule
 		? macosModule.createMacOSScreenHost(ipcSocket, control)

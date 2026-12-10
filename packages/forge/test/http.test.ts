@@ -112,7 +112,7 @@ describe("coding REST routes", () => {
 
 	it("starts a Muse Code thread only on a Muse model of Standard mode: a Contributor model, another maker's and one shaped like a flag are refused, and nothing is made", async () => {
 		const before = (await call("ada", "GET", "/api/coding/threads")).body.threads.length;
-		const start = (model: string, id = Math.random()) => call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "muse", profile: { providerId: "meta", model }, operationId: `muse-model-${id}` });
+		const start = (model: string, id: string | number = Math.random()) => call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "muse", profile: { providerId: "meta", model }, operationId: `muse-model-${id}` });
 		for (const [model, said] of [
 			["muse-spark-1.2Contributor", /Contributor model/],
 			["muse-ember-1.1-contributor", /Contributor model/],

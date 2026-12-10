@@ -153,14 +153,18 @@ public enum MacOSAppResolver {
 		let dirs = searchDirectories ?? defaultSearchDirectories(homeDirectory: homeDirectory)
 
 		// 3. Exact (case-insensitive) bundle filename match across all search directories.
+		// Always enumerate directory entries so case-insensitive APFS returns the canonical on-disk casing.
 		for dir in dirs {
-			let exactPath = (dir as NSString).appendingPathComponent("\(baseName).app")
-			var isDir: ObjCBool = false
-			if fileManager.fileExists(atPath: exactPath, isDirectory: &isDir), isDir.boolValue {
-				return URL(fileURLWithPath: exactPath)
-			}
 			guard let entries = try? fileManager.contentsOfDirectory(atPath: dir).sorted() else {
 				continue
+			}
+			let exactTarget = "\(baseName).app"
+			if let exactEntry = entries.first(where: { $0 == exactTarget }) {
+				let fullPath = (dir as NSString).appendingPathComponent(exactEntry)
+				var entryIsDir: ObjCBool = false
+				if fileManager.fileExists(atPath: fullPath, isDirectory: &entryIsDir), entryIsDir.boolValue {
+					return URL(fileURLWithPath: fullPath)
+				}
 			}
 			for entry in entries where entry.lowercased() == targetBundleLower {
 				let fullPath = (dir as NSString).appendingPathComponent(entry)

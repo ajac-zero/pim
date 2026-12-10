@@ -519,8 +519,9 @@ final class OutpostAppController: ObservableObject {
 		let credPipe = Pipe()
 		process.standardInput = credPipe
 		process.terminationHandler = { [weak self] terminated in
+			let terminatedPid = terminated.processIdentifier
 			Task { @MainActor [weak self] in
-				guard let self, self.engineProcess === terminated else { return }
+				guard let self, self.engineProcess?.processIdentifier == terminatedPid else { return }
 				self.engineProcess = nil
 				self.engineRunning = false
 				self.stateMachine.setConnected(false)

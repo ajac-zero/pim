@@ -38,7 +38,7 @@ describe("OutpostControl capability advertisement, local revocation, and fencing
 			platform: "darwin",
 			headless: false,
 			grantedRoots: [],
-			permissions: { screenRecording: false, accessibility: true, chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+			permissions: { screenRecording: false, accessibility: true, appManagement: true, chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
 			desktopSupported: true,
 			terminalSupported: true,
 			appsSupported: true,
@@ -57,7 +57,7 @@ describe("OutpostControl capability advertisement, local revocation, and fencing
 
 		// Grant a user-selected folder and Screen Recording -> online.
 		control.setGrantedRoots([root]);
-		control.updatePermissions({ screenRecording: true });
+		control.updatePermissions({ screenRecording: true, appManagement: true });
 		expect(control.availability()).toBe("online");
 		expect(control.capabilities().files.status).toBe("enabled");
 		expect(control.capabilities().desktop_read.status).toBe("enabled");
@@ -79,7 +79,7 @@ describe("OutpostControl capability advertisement, local revocation, and fencing
 		// Headless outpost with no desktop is valid and online.
 		control.setSleeping(false);
 		control.setHeadless(true);
-		control.updatePermissions({ screenRecording: false, accessibility: false, chromePath: null });
+		control.updatePermissions({ screenRecording: false, accessibility: false, appManagement: false, chromePath: null });
 		expect(control.availability()).toBe("online");
 		expect(control.capabilities().desktop_read.status).toBe("unsupported");
 		expect(control.capabilities().browser.status).toBe("unsupported");
@@ -1423,7 +1423,7 @@ describe("Pause-Resume epoch consistency (defect a)", () => {
 				hostEpoch = 2;
 				await syncMacOSEngineState(sockPath, control, { connected: true, connecting: false });
 				expect(control.epoch).toBe(2);
-				expect(await driver.call("get_desktop_state", {})).toMatchObject({ isError: undefined });
+				expect((await driver.call("get_desktop_state", {})).isError).toBeUndefined();
 
 				// Pause: host 2->3
 				hostBumpPause(true);

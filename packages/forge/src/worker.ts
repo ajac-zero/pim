@@ -23,7 +23,7 @@ import { NO_ENVIRONMENT, SETUP_ENV, SETUP_TIMEOUT_MS, type CodingEnvironment } f
 export type WorkerDeps = {
 	store: ForgeStore;
 	scheduler: ForgeScheduler;
-	/** Sandbox harnesses: one port each for pi, claude-code, codex, antigravity, mistral-vibe. */
+	/** Sandbox harnesses: one port each for pi, claude-code, codex, antigravity, muse, mistral-vibe. */
 	turns: Partial<Record<Harness, TurnPort>>;
 	compute: ComputeProvider | null;
 	/** What a thread's sandbox is made from: its repository (through the git broker) and egress. */

@@ -1,0 +1,6 @@
+Open this page to sign in:
+  https://auth.meta.com/oauth/device/?code=NFQD-SWST
+confirm this code matches:
+  NFQD-SWST
+
+Waiting for approval…

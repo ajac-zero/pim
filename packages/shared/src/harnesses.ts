@@ -4,10 +4,11 @@
  * in as that person in one of two ways.
  *
  * - With a subscription, through the CLI's own login flow (Claude Code,
- *   Codex, Antigravity). Pim never reads what the CLI writes; it keeps the files below
+ *   Codex, Antigravity, Muse Code). Pim never reads what the CLI writes; it keeps the files below
  *   as one encrypted, opaque archive per person and harness, and puts them
  *   back only in that person's later workspaces.
- * - With an API key the person gives Pim (Mistral Vibe, Amp). The vault
+ * - With an API key the person gives Pim (Mistral Vibe, Amp, and Muse Code, which
+ *   takes either way). The vault
  *   keeps the key, encrypted the same way, and a run hands it to the CLI in
  *   its environment, only in that person's own workspaces. No route ever
  *   returns it.
@@ -16,31 +17,36 @@
  */
 
 /** The harnesses, by the id the vault and its API use. */
-export const HARNESSES = ["claude-code", "codex", "antigravity", "mistral-vibe", "amp"] as const;
+export const HARNESSES = ["claude-code", "codex", "antigravity", "muse", "mistral-vibe", "amp"] as const;
 
 export type Harness = (typeof HARNESSES)[number];
 
-/** Internal vault entry for optional Amp HTTP usage; not a Connect field. */
-export type CodingVaultKey = Harness | "amp-http-m2m";
+/** Every entry the vault keeps: a harness's own, Amp's optional HTTP usage credential (not a Connect field), and Muse Code's API key, which sits beside its login. */
+export type CodingVaultKey = Harness | "amp-http-m2m" | "muse-api-key";
 
 export function isHarness(value: unknown): value is Harness {
 	return typeof value === "string" && (HARNESSES as readonly string[]).includes(value);
 }
 
-/** The harnesses that sign in with an API key the person gives Pim, rather than the CLI's own login. */
-export const API_KEY_HARNESSES = ["mistral-vibe", "amp"] as const;
+/** The harnesses that take an API key the person gives Pim. Muse Code takes one as well as its own login. */
+export const API_KEY_HARNESSES = ["mistral-vibe", "amp", "muse"] as const;
 
 export type ApiKeyHarness = (typeof API_KEY_HARNESSES)[number];
 
 /** The harnesses that sign in through the CLI's own login, whose files the vault keeps. */
-export type LoginHarness = Exclude<Harness, ApiKeyHarness>;
+export const LOGIN_HARNESSES = ["claude-code", "codex", "antigravity", "muse"] as const;
+
+export type LoginHarness = (typeof LOGIN_HARNESSES)[number];
+
+/** The vault entry that keeps a harness's API key: its own, except Muse Code's, whose own entry keeps its login. */
+export const apiKeyEntry = (harness: ApiKeyHarness): CodingVaultKey => (harness === "muse" ? "muse-api-key" : harness);
 
 export function isApiKeyHarness(value: unknown): value is ApiKeyHarness {
 	return typeof value === "string" && (API_KEY_HARNESSES as readonly string[]).includes(value);
 }
 
 export function isLoginHarness(value: unknown): value is LoginHarness {
-	return isHarness(value) && !isApiKeyHarness(value);
+	return typeof value === "string" && (LOGIN_HARNESSES as readonly string[]).includes(value);
 }
 
 /**
@@ -60,6 +66,8 @@ export const HARNESS_FILES: { readonly [H in LoginHarness]: { readonly dir: stri
 	codex: { dir: ".codex", env: "CODEX_HOME", files: ["auth.json", "config.toml"] },
 	// Antigravity (`agy`) keeps its login and settings in `$HOME/.gemini/antigravity-cli/` (the OAuth token as a 0600 JSON file where it has no desktop keyring), beside Gemini CLI's own `.gemini` files, which stay out.
 	antigravity: { dir: ".gemini", files: ["antigravity-cli/antigravity-oauth-token", "antigravity-cli/settings.json"] },
+	// Muse Code keeps its login, an OAuth session from `muse login`, in `auth.json` under `$XDG_CONFIG_HOME/muse`, which a run points at `$HOME/.config`. Its settings.json stays out: every run says its settings on the command line.
+	muse: { dir: ".config", files: ["muse/auth.json"] },
 };
 
 /**
@@ -71,6 +79,8 @@ export const HARNESS_API_KEYS: { readonly [H in ApiKeyHarness]: { readonly prefi
 	"mistral-vibe": { prefix: "", url: "https://console.mistral.ai/api-keys" },
 	// Amp's access tokens are made in its settings and start with `sgamp_`; the CLI reads one from AMP_API_KEY.
 	amp: { prefix: "sgamp_", url: "https://ampcode.com/settings" },
+	// Meta's Model API keys start with `LLM_`, then a numeric id and the secret, and are made under API keys in the Model API dashboard; Muse Code reads one from META_API_KEY.
+	muse: { prefix: "LLM_", url: "https://dev.meta.ai/" },
 };
 
 /** The shortest and longest API key the vault takes. */
@@ -92,6 +102,21 @@ export function apiKeyProblem(harness: ApiKeyHarness, apiKey: unknown): string |
 	if (!API_KEY_CHARACTERS.test(apiKey)) return "An API key has only letters, digits and . _ ~ + / = -, with no spaces";
 	const { prefix } = HARNESS_API_KEYS[harness];
 	if (!apiKey.startsWith(prefix)) return `This key should start with ${prefix}`;
+	return null;
+}
+
+/** The models Muse Code is asked for when a thread names none, and the Standard-mode ones Meta lists for it. Standard mode keeps content out of Meta's training; Contributor models are refused. */
+export const MUSE_DEFAULT_MODEL = "muse-spark-1.2";
+export const MUSE_MODELS = ["muse-spark-1.3", "muse-spark-1.2", "muse-spark-1.1", "muse-ember-1.1", "muse-ember-1.0"] as const;
+
+/**
+ * What is wrong with `model` as the model of a Muse Code thread, or null when it is fine. A Muse model id of Meta's, such as one released after this list, is accepted; a Contributor
+ * model (its id says so) is not, since those train on what they are given.
+ */
+export function museModelProblem(model: string): string | null {
+	if (model.toLowerCase() === "default") return null;
+	if (/contributor/i.test(model)) return `${model} is a Contributor model, which Meta may train on what it is given. Use a Standard model such as ${MUSE_MODELS.join(", ")}`;
+	if (!/^muse-[a-z0-9]+(?:[.-][a-z0-9]+)*$/.test(model)) return `Muse Code runs Meta's Muse models, such as ${MUSE_MODELS.join(", ")}`;
 	return null;
 }
 
@@ -144,6 +169,17 @@ export const HARNESS_DISCLOSURES: { readonly [H in Harness]: HarnessDisclosure }
 			"One person per login: don't share your login with anyone or pool it with other people's.",
 			"Gemini 4 Neon, Gemini 4 Carbon and the Orchestrator models need a paid Google AI Pro or Ultra plan, not a free or trial one; those get Gemini 4 Hydrogen.",
 			"Antigravity's headless mode currently loads the hooks and MCP servers that a repository configures in its .agents folder. Use it only on repositories you trust.",
+		],
+	},
+	muse: {
+		title: "Use your Meta account or API key with Muse Code",
+		paragraphs: [
+			"The real, unmodified Muse Code CLI (muse) runs inside your own sandbox, signed in as you: with your Meta account, which is what a Muse Code subscription belongs to, or with a Model API key of yours, which is billed pay-as-you-go. Pim never sees your password and never uses your login or key itself.",
+			"Pim keeps the CLI's login, or your key, encrypted, and puts it back only into your own coding sessions. A key is never shown again, not even to you. Disconnect at any time to delete it. If you connect both, the subscription is used.",
+			"A Muse Code subscription works only through the Muse Code CLI, and Pim runs nothing else with it. Meta's subscriptions default to Contributor mode, where Meta may train on your content. Pim turns it off on every run and refuses Contributor models, but Meta's terms say your account's own setting decides, so set it to Standard in your Meta account too.",
+			"One person per login or key: don't share it with anyone or pool it with other people's.",
+			"Muse Code's own sandbox and approval prompts are off inside Pim's sandbox, which is the boundary; every change is reviewed as a diff before it is pushed. Muse Code doesn't load a repository's own hooks, rules or MCP servers.",
+			"Muse Code reports tokens but not what they cost, so a thread's spend is not metered and a budget is not enforced.",
 		],
 	},
 	"mistral-vibe": {

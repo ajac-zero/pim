@@ -1,6 +1,9 @@
 // The Runner keeps a partition resident while chats in it are active. A provider whose address changes in the meantime (an imported one pointed at a reachable host, a
 // key rotated) must be what the next message runs on, not what the partition was opened with: a stale address failed every call with "Connection error" and never
 // reached the server.
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createModels } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
@@ -36,6 +39,47 @@ describe("the agent host's model catalog", () => {
 		expect(model("anthropic/claude-sonnet-5-5").cost).toEqual({ input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 });
 		expect(model("paid").cost).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 });
 		expect(compatibleProvider("own", "Mine", "http://x/v1", [{ id: "unlisted" }], () => "k").getModels()[0]).toMatchObject({ contextWindow: 128_000, maxTokens: 32_000 });
+	});
+
+	it("calls the Meta Model API as Chat Completions takes it: the bearer key, Ember's limits, and none of the parameters it refuses", async () => {
+		const seen: { url: string; authorization: string | undefined; body: Record<string, unknown> }[] = [];
+		const server = createServer((req, res) => {
+			const chunks: Buffer[] = [];
+			req.on("data", (chunk) => chunks.push(chunk));
+			req.on("end", () => {
+				seen.push({ url: req.url ?? "", authorization: req.headers.authorization, body: JSON.parse(Buffer.concat(chunks).toString()) });
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.write(`data: ${JSON.stringify({ id: "1", model: "muse-ember-1.1", choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] })}\n\n`);
+				res.write(`data: ${JSON.stringify({ id: "1", model: "muse-ember-1.1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\n`);
+				res.end("data: [DONE]\n\n");
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		try {
+			const models = createModels();
+			// As a person adds it: the address, their key, and Muse Ember's window and longest answer, which the API's model list doesn't give.
+			models.setProvider(compatibleProvider("own", "Meta Model API", `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, [{ id: "muse-ember-1.1", contextWindow: 1_048_576, maxTokens: 524_288, images: true }], () => "LLM_1607358788850350_abcdefghijklmnop") as never);
+			const tools = [{ name: "read_file", description: "Reads a file", parameters: Type.Object({ path: Type.String() }) }];
+			for (const reasoning of [undefined, "high"]) {
+				const context = { systemPrompt: "You are an agent.", messages: [{ role: "user", content: "hi", timestamp: 1 }], tools } as never;
+				const answer: any = await models.completeSimple(models.getModel("own", "muse-ember-1.1")!, context, { ...(reasoning ? { reasoning } : {}) } as never);
+				expect(answer.content[0].text).toBe("ok");
+			}
+			expect(seen.map((request) => [request.url, request.authorization])).toEqual(Array(2).fill(["/v1/chat/completions", "Bearer LLM_1607358788850350_abcdefghijklmnop"]));
+			for (const { body } of seen) {
+				expect(body).toMatchObject({ model: "muse-ember-1.1", stream: true, max_completion_tokens: 524_288 });
+				// Meta's Chat Completions answers 400 to these (https://dev.meta.ai/docs/protocols/chat-completions, "OpenAI compatibility notes"): they are never sent, nor the Responses API's own.
+				for (const refused of ["stop", "n", "logit_bias", "prediction", "web_search_options", "modalities", "audio", "logprobs", "top_logprobs", "frequency_penalty", "presence_penalty", "verbosity", "seed", "max_output_tokens", "text", "max_tokens"]) expect(body, refused).not.toHaveProperty(refused);
+				// A reasoning model can't be told `none`, and the instructions go as the one role the API takes at the highest precedence's level.
+				expect(body.reasoning_effort).not.toBe("none");
+				expect((body.messages as { role: string }[]).map((message) => message.role)).toEqual(["system", "user"]);
+			}
+			// A model that isn't flagged as reasoning gets no effort at all, so Ember answers at its own default, "max": a custom endpoint's models can't be marked as reasoning.
+			expect(seen[1]!.body).not.toHaveProperty("reasoning_effort");
+		} finally {
+			server.close();
+			server.closeAllConnections();
+		}
 	});
 
 	it("sends a failed tool's result to a gateway's non-Claude model as text, and to Claude as an error", async () => {

@@ -3,9 +3,11 @@ import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { antigravity } from "@pim/coding/harness/antigravity";
 import { codex } from "@pim/coding/harness/codex";
+import { muse } from "@pim/coding/harness/muse";
 import { mistralVibe } from "@pim/coding/harness/vibe";
 import { ANTIGRAVITY_SESSION, antigravityFixture } from "@pim/coding/support/antigravity";
 import { codexFixture, CODEX_SESSION } from "@pim/coding/support/codex";
+import { museFixture } from "@pim/coding/support/muse";
 import { vibeExport, vibeOutput, VIBE_SESSION } from "@pim/coding/support/vibe";
 import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
 import { CliTurnPort } from "../src/cli-port";
@@ -152,6 +154,96 @@ describe("antigravity turns", () => {
 		expect(second.argv.slice(second.argv.indexOf("--conversation"), second.argv.indexOf("--conversation") + 2)).toEqual(["--conversation", ANTIGRAVITY_SESSION]);
 		expect(second.argv[2]).toBe("more");
 		expect(await s.scheduler.acquireLogin("ada", "antigravity", "other")).toBe(true);
+	});
+});
+
+describe("muse threads", () => {
+	const AUTH = "/workspace/.config/muse/auth.json";
+	const KEY = "LLM_1607358788850350_TESTMUSEKEY0123456789";
+	let s: Awaited<ReturnType<typeof stack>>;
+	let agent: Seeded;
+	let vault: ForgeVault;
+	/** What each `muse` run was given and found: its command line, environment, and the login file it saw when it started. */
+	const runs: { argv: string[]; env: Record<string, string>; login: string | null }[] = [];
+
+	beforeAll(async () => {
+		s = await stack();
+		await s.grantAll("ada");
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 5 });
+		backing.register("muse", async (ctx) => {
+			const login = await ctx.workspace.readFile(AUTH).then((data) => new TextDecoder().decode(data), () => null);
+			runs.push({ argv: ctx.argv, env: ctx.env, login });
+			// As muse does when it refreshes a session: the file is written again.
+			if (login !== null) await ctx.workspace.writeFile(AUTH, new TextEncoder().encode(`{"refreshed":${runs.length}}`), 0o600);
+			// The model's words are the key too, as a tool's output could be.
+			return { stdout: museFixture("turn").replace("The tests ran.", `The key is ${KEY}`), code: 0 };
+		});
+		agent = new Seeded(backing);
+		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
+	});
+	afterAll(async () => s.close());
+
+	it("waits for a login or a key, then runs on the key without a restore or the lock, and never lets it reach the transcript", async () => {
+		const { threadId } = await s.forge.start(ada, startReq("muse-1", { harness: "muse", profile: { providerId: "meta", model: "muse-ember-1.1", effort: "high" } }));
+		const w = s.worker({ compute: agent, turns: { muse: new CliTurnPort({ cli: muse, compute: agent, store: s.store, scheduler: s.scheduler, vault }) } });
+		await w.step(threadId);
+		expect(await s.store.get(threadId)).toMatchObject({ state: "waiting_input", stateReason: "login_required" });
+		expect(runs).toHaveLength(0);
+		await vault.saveApiKey("ada", "muse", KEY);
+		await s.forge.continueThread(ada, threadId, "muse-go");
+		await w.step(threadId);
+		const t = (await s.store.get(threadId))!;
+		expect(t).toMatchObject({ state: "idle", spentUsd: 0 });
+		const first = runs[0]!;
+		expect(first.env).toMatchObject({ META_API_KEY: KEY, MUSE_CONTRIBUTOR_MODE: "0", HOME: "/workspace", XDG_CONFIG_HOME: "/workspace/.config" });
+		expect(first.login).toBeNull();
+		// Contributor mode off and the model named on every run, and the key never on the command line.
+		expect(first.argv.slice(0, 2)).toEqual(["muse", "exec"]);
+		expect(first.argv.slice(first.argv.indexOf("--contributor-mode"), first.argv.indexOf("--contributor-mode") + 2)).toEqual(["--contributor-mode", "off"]);
+		expect(first.argv.slice(first.argv.indexOf("--model"), first.argv.indexOf("--model") + 4)).toEqual(["--model", "muse-ember-1.1", "--reasoning-effort", "high"]);
+		expect(JSON.stringify(first.argv)).not.toContain(KEY);
+		const everything = JSON.stringify([...(await s.store.events(threadId)), t, (await s.forge.transcript(ada, threadId)).events]);
+		expect(everything).not.toContain(KEY);
+		expect(everything).toContain("[redacted]");
+		// The session is the one named on the command line, and its tokens are counted with no dollars.
+		const sid = first.argv[first.argv.indexOf("--session-id") + 1]!;
+		expect((await s.pool.query("select session_id from pim_forge.forge_harness_sessions where thread_id = $1", [threadId])).rows[0].session_id).toBe(sid);
+		const call = (await s.store.events(threadId, { kind: "model_call" }))[0]!;
+		expect(Number(call.tokens_in) + Number(call.tokens_out)).toBeGreaterThan(0);
+		// A key harness takes no login lock.
+		expect(await s.scheduler.acquireLogin("ada", "muse", "other")).toBe(true);
+		await s.scheduler.releaseLogin("ada", "muse", "other");
+		// The next turn resumes that session with the prompt alone.
+		await s.forge.steer(ada, threadId, "more", "muse-2");
+		await w.step(threadId);
+		const second = runs[1]!;
+		expect(second.argv.at(-1)).toBe("more");
+		expect(second.argv[second.argv.indexOf("--session-id") + 1]).toBe(sid);
+	});
+
+	it("runs a thread on the person's login when they have one, in the key's place: restored under $HOME/.config, kept refreshed, and gone from the workspace after", async () => {
+		await vault.delete("ada", "muse");
+		const { threadId } = await s.forge.start(ada, startReq("muse-2", { harness: "muse", profile: { providerId: "meta", model: "default" } }));
+		const w = s.worker({ compute: agent, turns: { muse: new CliTurnPort({ cli: muse, compute: agent, store: s.store, scheduler: s.scheduler, vault }) } });
+		await vault.saveApiKey("ada", "muse", KEY);
+		await vault.save("ada", "muse", [{ path: "muse/auth.json", mode: 0o600, data: new TextEncoder().encode('{"providers":{"meta":{"mechanism":"oauth"}}}') }], (await vault.load("ada", "muse")).version);
+		const before = runs.length;
+		await w.step(threadId);
+		const t = (await s.store.get(threadId))!;
+		expect(t.state).toBe("idle");
+		const run = runs[before]!;
+		// Both are connected: the login runs, and the key is not handed over, since the CLI would use it first.
+		expect(run.login).toBe('{"providers":{"meta":{"mechanism":"oauth"}}}');
+		expect(run.env).not.toHaveProperty("META_API_KEY");
+		// `default` is no model for the CLI to choose: Pim names its own.
+		expect(run.argv[run.argv.indexOf("--model") + 1]).toBe("muse-spark-1.2");
+		const kept = (await vault.load("ada", "muse")).files!;
+		expect(kept.map((f) => [f.path, new TextDecoder().decode(f.data)])).toEqual([["muse/auth.json", `{"refreshed":${runs.length}}`]]);
+		await expect((await agent.workspace(t.workspaceRef)).readFile(AUTH)).rejects.toThrow();
+		// A login is one run at a time: the lock is free again.
+		expect(await s.scheduler.acquireLogin("ada", "muse", "other")).toBe(true);
+		await s.scheduler.releaseLogin("ada", "muse", "other");
+		expect(await vault.loadApiKey("ada", "muse")).toBe(KEY);
 	});
 });
 

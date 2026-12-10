@@ -1,4 +1,4 @@
-import { type ApiKeyHarness, isApiKeyHarness } from "@pim/shared/harnesses";
+import { type ApiKeyHarness, isApiKeyHarness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
 import type { CodingThreadRow } from "../thread-store";
 import type { HarnessAuth } from "./runner";
 import type { CliHarness } from "./types";
@@ -14,6 +14,11 @@ import type { CliHarness } from "./types";
  * the thread waits for the person to give one. Every other harness runs
  * with the person's subscription login, from the vault.
  *
+ * Muse Code takes either, and a login wins when the person has both: its
+ * CLI uses `META_API_KEY` ahead of a login, so setting it would silently
+ * move a subscription's runs onto a pay-as-you-go key. Without a login
+ * it is a key harness.
+ *
  * The gateway mode, where a subscription harness is given a key for Pim's
  * model gateway instead of a login (such as `ANTHROPIC_BASE_URL` and
  * `ANTHROPIC_AUTH_TOKEN`), is a separate task: it returns `{ mode: "env",
@@ -24,8 +29,9 @@ import type { CliHarness } from "./types";
  * directory made first, which a restored login otherwise makes
  * (../../../docs/coding-codex.md).
  */
-export async function authEnv(_thread: CodingThreadRow, harness: CliHarness, apiKey: (harness: ApiKeyHarness) => Promise<string | null>): Promise<HarnessAuth> {
+export async function authEnv(_thread: CodingThreadRow, harness: CliHarness, apiKey: (harness: ApiKeyHarness) => Promise<string | null>, hasLogin: (harness: LoginHarness) => Promise<boolean> = async () => false): Promise<HarnessAuth> {
 	if (!harness.apiKeyEnv) return { mode: "subscription" };
+	if (harness.login && isLoginHarness(harness.id) && (await hasLogin(harness.id))) return { mode: "subscription" };
 	// A harness whose key the vault doesn't keep never runs signed in.
 	const key = isApiKeyHarness(harness.id) ? await apiKey(harness.id) : null;
 	if (key === null) return { mode: "signed_out" };

@@ -1999,6 +1999,195 @@ describe("connecting Antigravity", () => {
   });
 });
 
+describe("connecting Muse Code", () => {
+  const MUSE_KEY = "LLM_1607358788850350_SECRETSECRET0123";
+  const MUSE_URL = "https://auth.meta.com/oauth/device/?code=NFQD-SWST";
+  /** Muse Code's device-code sign-in, as the API says it. */
+  const museSignIn = (state: HarnessSignIn["state"]): HarnessSignIn => ({
+    harness: "muse",
+    state,
+    url: state === "waiting_code" ? MUSE_URL : null,
+    userCode: state === "waiting_code" ? "NFQD-SWST" : null,
+    error: null,
+  });
+  const museApi = (
+    status: Partial<HarnessLoginStatus> = {},
+    thread?: CodingThreadView,
+  ) => {
+    const { api } = fakeApi(thread);
+    vi.mocked(api.vault.status).mockResolvedValue({
+      ...notConnected(),
+      harness: "muse",
+      ...status,
+    });
+    vi.mocked(api.vault.signIn).mockResolvedValue(museSignIn("waiting_code"));
+    vi.mocked(api.vault.signInStatus).mockResolvedValue(
+      museSignIn("waiting_code"),
+    );
+    return api;
+  };
+  const openPanel = async (api: CodingApi) => {
+    renderWith(api, CodingPage, "/coding");
+    fireEvent.click(await screen.findByRole("radio", { name: "Muse Code" }));
+    return screen.findByRole("region", { name: "Connect Muse Code" });
+  };
+
+  it("offers the Meta account sign-in first and a key as the other way, saves the key from a masked field, and never shows it again", async () => {
+    const api = museApi();
+    const region = await openPanel(api);
+    const panel = within(region);
+    expect(await panel.findByText("Not connected")).toBeTruthy();
+    expect(region.querySelector("[data-harness='muse']")).toBeTruthy();
+    const disclosure = HARNESS_DISCLOSURES.muse;
+    expect(panel.getByText(disclosure.title)).toBeTruthy();
+    for (const paragraph of disclosure.paragraphs) {
+      expect(panel.getByText(paragraph)).toBeTruthy();
+    }
+    expect(
+      panel.getByRole("button", { name: "Connect Muse Code" }),
+    ).toBeTruthy();
+    expect(
+      panel.getByText(
+        "Or connect a Model API key of yours, which is billed pay-as-you-go.",
+      ),
+    ).toBeTruthy();
+    // Where to make a key, opening apart from Pim.
+    const link = panel.getByRole("link", {
+      name: /dev\.meta\.ai/,
+    }) as HTMLAnchorElement;
+    expect(link.href).toBe("https://dev.meta.ai/");
+    expect(link.rel).toBe("noopener noreferrer");
+    const field = panel.getByLabelText("API key") as HTMLInputElement;
+    expect(field.type).toBe("password");
+    const save = panel.getByRole("button", {
+      name: "Save",
+    }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    // The server's answer says which way Muse Code is connected.
+    vi.mocked(api.vault.saveApiKey).mockResolvedValue({
+      harness: "muse",
+      connected: true,
+      updatedAt: 1,
+      byteLength: null,
+      method: "api_key",
+    });
+    fireEvent.change(field, { target: { value: `  ${MUSE_KEY}  ` } });
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(api.vault.saveApiKey).toHaveBeenCalledWith("muse", MUSE_KEY),
+    );
+    // Connected from the answer alone, with the key's own note and no sign-in left to start.
+    vi.mocked(api.vault.saveApiKey).mockClear();
+    expect(await panel.findByText("Connected")).toBeTruthy();
+    expect(
+      panel.getByText(
+        "Coding threads that use Muse Code run with your key. Pim won't show it again.",
+      ),
+    ).toBeTruthy();
+    expect(panel.queryByLabelText("API key")).toBeNull();
+    expect(
+      panel.queryByRole("button", { name: "Connect Muse Code" }),
+    ).toBeNull();
+    expect(document.body.textContent).not.toContain(MUSE_KEY);
+  });
+
+  it("shows the page and the code to confirm there, with nothing to paste, and polls until Muse Code is connected with the account's note", async () => {
+    const api = museApi();
+    const panel = within(await openPanel(api));
+    fireEvent.click(
+      await panel.findByRole("button", { name: "Connect Muse Code" }),
+    );
+    const link = (await panel.findByRole("link", {
+      name: /Sign in to Muse Code/,
+    })) as HTMLAnchorElement;
+    expect(link.href).toBe(MUSE_URL);
+    expect(link.target).toBe("_blank");
+    expect(panel.getByText("NFQD-SWST")).toBeTruthy();
+    expect(panel.queryByRole("textbox")).toBeNull();
+    expect(api.vault.sendCode).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(api.vault.signInStatus).toHaveBeenCalledWith("muse"),
+    );
+    vi.mocked(api.vault.status).mockResolvedValue({
+      ...notConnected(),
+      harness: "muse",
+      connected: true,
+      updatedAt: 1,
+      method: "subscription",
+    });
+    vi.mocked(api.vault.signInStatus).mockResolvedValue(
+      museSignIn("connected"),
+    );
+    expect(
+      await panel.findByText("Connected", undefined, {
+        timeout: SIGN_IN_POLL_MS * 2,
+      }),
+    ).toBeTruthy();
+    expect(
+      panel.getByText(
+        "Coding threads that use Muse Code run with your account.",
+      ),
+    ).toBeTruthy();
+    expect(panel.queryByLabelText("API key")).toBeNull();
+    fireEvent.click(panel.getByRole("button", { name: "Disconnect" }));
+    await waitFor(() =>
+      expect(api.vault.disconnect).toHaveBeenCalledWith("muse"),
+    );
+  });
+
+  it("says a connected key is a key, and offers to disconnect it", async () => {
+    const api = museApi({ connected: true, updatedAt: 1, method: "api_key" });
+    const panel = within(await openPanel(api));
+    expect(
+      await panel.findByText(
+        "Coding threads that use Muse Code run with your key. Pim won't show it again.",
+      ),
+    ).toBeTruthy();
+    expect(panel.getByRole("button", { name: "Disconnect" })).toBeTruthy();
+  });
+
+  it("starts a thread on the model typed for it, named for Meta, whose spend is not metered", async () => {
+    const api = museApi();
+    await openPanel(api);
+    fireEvent.change(screen.getByRole("textbox", { name: /Repository/ }), {
+      target: { value: "https://github.com/acme/widgets" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: /Task/ }), {
+      target: { value: "Fix it" },
+    });
+    expect(
+      (screen.getByRole("textbox", { name: /Model/ }) as HTMLInputElement)
+        .placeholder,
+    ).toBe("muse-spark-1.2");
+    typeModel("muse-ember-1.1");
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+    expect(api.start.mock.calls[0]?.[0]).toMatchObject({
+      harness: "muse",
+      profile: { providerId: "meta", model: "muse-ember-1.1" },
+    });
+  });
+
+  it("shows a thread's spend as not metered, and asks a thread waiting for a login to connect", async () => {
+    threadPage(
+      museApi(
+        {},
+        view({
+          harness: "muse",
+          spentUsd: 0,
+          budgetUsd: null,
+          state: "waiting_input",
+          stateReason: "login_required",
+        }),
+      ),
+    );
+    expect(await screen.findByText("Spend not metered")).toBeTruthy();
+    expect(
+      await screen.findByText("Muse Code needs you to connect your account."),
+    ).toBeTruthy();
+  });
+});
+
 describe("connecting Codex", () => {
   const openPanel = async (api: CodingApi) => {
     renderWith(api, CodingPage, "/coding");

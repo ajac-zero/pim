@@ -6,7 +6,7 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { describe, expect, it } from "vitest";
 import { codingWakeText } from "../src/coding-wake";
 import { base64UrlDecode, base64UrlEncode } from "../src/encoding";
-import { apiKeyProblem, HARNESS_API_KEYS } from "../src/harnesses";
+import { API_KEY_HARNESSES, apiKeyEntry, apiKeyProblem, HARNESS_API_KEYS, HARNESS_DISCLOSURES, HARNESS_FILES, HARNESSES, isApiKeyHarness, isLoginHarness, LOGIN_HARNESSES, museModelProblem } from "../src/harnesses";
 import { dispatch, HttpError, match, type Route, routeOf } from "../src/http";
 import { maskCode } from "../src/markdown-code";
 import { redact, redactSecrets } from "../src/redact";
@@ -68,6 +68,34 @@ describe("harness API keys", () => {
 		const prefix = HARNESS_API_KEYS.amp.prefix;
 		expect(apiKeyProblem("amp", `${prefix}${"x".repeat(20)}`)).toBeNull();
 		expect(apiKeyProblem("amp", "short")).not.toBeNull();
+	});
+});
+
+describe("Muse Code's sign-in", () => {
+	it("takes a login and a key, the key in an entry of its own, and every other harness one or the other with its own entry", () => {
+		expect(isLoginHarness("muse") && isApiKeyHarness("muse")).toBe(true);
+		expect(apiKeyEntry("muse")).toBe("muse-api-key");
+		expect(apiKeyEntry("amp")).toBe("amp");
+		expect(apiKeyEntry("mistral-vibe")).toBe("mistral-vibe");
+		// Only Muse Code is both, and every harness is one of the two.
+		expect(LOGIN_HARNESSES.filter((h) => (API_KEY_HARNESSES as readonly string[]).includes(h))).toEqual(["muse"]);
+		for (const harness of HARNESSES) expect(isLoginHarness(harness) || isApiKeyHarness(harness), harness).toBe(true);
+		// Its login is one file under $HOME/.config, and has its disclosure.
+		expect(HARNESS_FILES.muse).toEqual({ dir: ".config", files: ["muse/auth.json"] });
+		expect(HARNESS_DISCLOSURES.muse.paragraphs.join(" ")).toMatch(/Contributor/);
+	});
+
+	it("takes Meta's keys, which start with LLM_, and no other maker's", () => {
+		expect(HARNESS_API_KEYS.muse.prefix).toBe("LLM_");
+		expect(apiKeyProblem("muse", "LLM_1607358788850350_nx9abcdefghijklmnopLJY")).toBeNull();
+		expect(apiKeyProblem("muse", "sgamp_abcdefghijklmnop1234567890")).toBe("This key should start with LLM_");
+		expect(apiKeyProblem("muse", "LLM_ has spaces and is long enough")).not.toBeNull();
+	});
+
+	it("takes a Standard Muse model, `default`, and a Muse model it hasn't heard of, and refuses Contributor models, other makers' and anything shaped like a flag", () => {
+		for (const model of ["muse-ember-1.1", "muse-ember-1.0", "muse-spark-1.1", "muse-spark-1.2", "muse-spark-1.3", "default", "Default", "muse-spark-2.0", "muse-wonder-1"]) expect(museModelProblem(model), model).toBeNull();
+		for (const model of ["muse-spark-1.2Contributor", "muse-spark-1.2-contributor", "muse-ember-1.1-CONTRIBUTOR", "Contributor"]) expect(museModelProblem(model), model).toMatch(/Contributor model/);
+		for (const model of ["", "llama-4", "gpt-6", "--yolo", "-c", "muse-spark-1.2 --yolo", "muse-", "muse--x", "muse-spark-1.2\n--yolo", "MUSE-SPARK-1.2", "muse_spark"]) expect(museModelProblem(model), JSON.stringify(model)).toMatch(/Muse models/);
 	});
 });
 

@@ -1,4 +1,4 @@
-import type { CodingVaultKey, Harness } from "@pim/shared/harnesses";
+import { apiKeyEntry, type CodingVaultKey, type Harness, isApiKeyHarness } from "@pim/shared/harnesses";
 import type { VaultBackend } from "./vault";
 import type { VaultRecord } from "./store";
 
@@ -80,11 +80,12 @@ export class CachingVaultBackend implements VaultBackend {
 	}
 
 	async delete(userId: string, harness: Harness) {
-		this.invalidate(userId, harness);
+		const entries: CodingVaultKey[] = isApiKeyHarness(harness) ? [harness, apiKeyEntry(harness)] : [harness];
+		for (const entry of entries) this.invalidate(userId, entry);
 		try {
 			return await this.inner.delete(userId, harness);
 		} finally {
-			this.invalidate(userId, harness);
+			for (const entry of entries) this.invalidate(userId, entry);
 		}
 	}
 

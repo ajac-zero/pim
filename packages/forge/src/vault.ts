@@ -5,7 +5,7 @@ import { type ArchiveFile, packArchive, unpackArchive, ArchiveError } from "@pim
 import { CachingVaultBackend } from "@pim/coding/vault/read-cache";
 import type { VaultRecord, VaultStatus, VaultWriteResult } from "@pim/coding/vault/store";
 import { ApiKeyError, CodingVault, type VaultBackend, type VaultEntry } from "@pim/coding/vault/vault";
-import { apiKeyProblem, type ApiKeyHarness, type CodingVaultKey, HARNESS_FILES, HARNESSES, type Harness, isApiKeyHarness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
+import { apiKeyEntry, apiKeyProblem, type ApiKeyHarness, type CodingVaultKey, HARNESS_FILES, HARNESSES, type Harness, isApiKeyHarness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
 import type { EnvelopeCrypto, KeySource, Sealed } from "@pim/contracts/platform";
 import { type Db, type Row } from "./db";
 
@@ -27,7 +27,14 @@ export class PgVaultBackend implements VaultBackend {
 
 	async status(userId: string): Promise<VaultStatus[]> {
 		const rows = (await this.db.query<Row>("select * from pim_forge.forge_vault where owner_id = $1", [userId])).rows;
-		return HARNESSES.map((h) => PgVaultBackend.status(h, rows.find((r) => r.harness === h)));
+		return HARNESSES.map((h) => {
+			const login = PgVaultBackend.status(h, rows.find((r) => r.harness === h));
+			if (!isLoginHarness(h) || !isApiKeyHarness(h)) return login;
+			// A harness that takes a login and a key is connected with either, and the login is the one it runs with.
+			const key = PgVaultBackend.status(h, rows.find((r) => r.harness === apiKeyEntry(h)));
+			if (login.connected) return { ...login, method: "subscription" as const };
+			return key.connected ? { ...login, connected: true, updatedAt: key.updatedAt, byteLength: null, method: "api_key" as const } : login;
+		});
 	}
 
 	async read(userId: string, harness: CodingVaultKey): Promise<VaultRecord> {
@@ -46,9 +53,10 @@ export class PgVaultBackend implements VaultBackend {
 		return { ok: false, version: (await this.read(userId, harness)).version };
 	}
 
-	/** Disconnecting keeps the row without its blob and moves the version on, so a write based on the deleted login is refused too. */
+	/** Disconnecting keeps the row without its blob and moves the version on, so a write based on the deleted login is refused too. A harness with a login and a key loses both. */
 	async delete(userId: string, harness: Harness): Promise<VaultStatus> {
-		await this.db.query("update pim_forge.forge_vault set sealed = null, byte_length = null, version = version + 1, updated_at = now() where owner_id = $1 and harness = $2 and sealed is not null", [userId, harness]);
+		const entries = isLoginHarness(harness) && isApiKeyHarness(harness) ? [harness, apiKeyEntry(harness)] : [harness];
+		await this.db.query("update pim_forge.forge_vault set sealed = null, byte_length = null, version = version + 1, updated_at = now() where owner_id = $1 and harness = any($2) and sealed is not null", [userId, entries]);
 		return (await this.status(userId)).find((s) => s.harness === harness)!;
 	}
 }
@@ -147,7 +155,7 @@ export class ForgeVault extends CodingVault {
 
 	override async loadApiKey(userId: string, harness: ApiKeyHarness): Promise<string | null> {
 		if (!isApiKeyHarness(harness)) throw new Error("No such coding harness API key");
-		const o = await this.openRaw(userId, harness);
+		const o = await this.openRaw(userId, apiKeyEntry(harness));
 		if (!o.plaintext) return null;
 		const key = new TextDecoder().decode(o.plaintext);
 		return apiKeyProblem(harness, key) === null ? key : null;
@@ -157,9 +165,10 @@ export class ForgeVault extends CodingVault {
 		if (!isApiKeyHarness(harness)) throw new Error("No such coding harness API key");
 		const problem = apiKeyProblem(harness, apiKey);
 		if (problem) throw new ApiKeyError(problem);
-		let { version } = await this.backend.read(userId, harness, { fresh: true });
+		const entry = apiKeyEntry(harness);
+		let { version } = await this.backend.read(userId, entry, { fresh: true });
 		for (let attempt = 0; attempt < 3; attempt++) {
-			const w = await this.sealRaw(userId, harness, new TextEncoder().encode(apiKey), version);
+			const w = await this.sealRaw(userId, entry, new TextEncoder().encode(apiKey), version);
 			if (w.ok) return (await this.backend.status(userId)).find((s) => s.harness === harness)!;
 			version = w.version;
 		}

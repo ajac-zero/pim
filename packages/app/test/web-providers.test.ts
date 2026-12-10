@@ -28,6 +28,24 @@ describe("a provider's form", () => {
 		}
 	});
 
+	it("takes the Meta Model API as a custom endpoint: Meta's key as a bearer token, its model list as it answers, and the limits a person sets for Muse Ember", async () => {
+		const seen: { url: string; authorization: string | undefined }[] = [];
+		// What `GET /v1/models` answers (https://dev.meta.ai/docs/api-reference/models/list-models): no window, no limits, no pricing.
+		const meta = (async (url: unknown, init?: RequestInit) => (seen.push({ url: String(url), authorization: (init?.headers as Record<string, string>).authorization }), new Response(JSON.stringify({ object: "list", data: ["muse-ember-1.1", "muse-ember-1.0", "muse-spark-1.3"].map((id) => ({ id, object: "model", created: 1_796_000_000, owned_by: "meta" })) }), { status: 200 }))) as unknown as typeof fetch;
+		const base = { name: "Meta Model API", url: "https://api.meta.ai/v1", key: "LLM_1607358788850350_abcdefghijklmnop" };
+		const input = await toServiceInput({ ...base, models: ["muse-ember-1.1"], overrides: { "muse-ember-1.1": { contextWindow: 1_048_576, maxTokens: 524_288, images: true } } }, undefined, { fetcher: meta });
+		expect(seen[0]).toEqual({ url: "https://api.meta.ai/v1/models", authorization: `Bearer ${base.key}` });
+		expect(input).toMatchObject({ kind: "openai_compatible", apiKey: base.key, config: { baseUrl: "https://api.meta.ai/v1", chosen: ["muse-ember-1.1"] } });
+		expect((input.config.models as unknown[])[0]).toEqual({ id: "muse-ember-1.1", contextWindow: 1_048_576, maxTokens: 524_288, images: true });
+		// Without a limit set, a card says what Pim assumes for a model its server doesn't describe, not Ember's real window.
+		const bare = await toServiceInput({ ...base }, undefined, { fetcher: meta });
+		expect((bare.config.models as { id: string }[]).map((m) => m.id)).toEqual(["muse-ember-1.1", "muse-ember-1.0", "muse-spark-1.3"]);
+		const card = toWebProvider({ id: "pv_m", kind: "openai_compatible", name: "Meta Model API", config: bare.config, hasKey: true, fallbackOrder: null }).models[0]!;
+		expect(card).toMatchObject({ id: "muse-ember-1.1", contextWindow: 128_000, maxTokens: 32_000, images: false, reasoning: false });
+		// A model the API doesn't list is refused.
+		expect(await rejected({ ...base, models: ["muse-ember-9"] }, undefined, { fetcher: meta })).toBe("https://api.meta.ai/v1 doesn't list a model muse-ember-9");
+	});
+
 	it("tells a bad key, an unreadable server and an unlisted model from each other, and asks for models when there are too many", async () => {
 		const many = Array.from({ length: 60 }, (_, i) => ({ id: `m${i}` }));
 		expect(await rejected({ name: "Cloud", url: "https://models.test/v1" }, undefined, { fetcher: answer(401) })).toContain("it answered 401");

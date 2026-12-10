@@ -32,6 +32,7 @@ export type CodingHarness =
   | "claude-code"
   | "codex"
   | "antigravity"
+  | "muse"
   | "mistral-vibe"
   | "amp";
 
@@ -40,6 +41,7 @@ export const HARNESS_NAMES: Record<CodingHarness, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   antigravity: "Antigravity",
+  muse: "Muse Code",
   "mistral-vibe": "Mistral Vibe",
   amp: "Amp",
 };
@@ -311,24 +313,28 @@ export type CodingStreamMessage =
   | { type: "output"; tool: "bash" | "test"; callId: string; data: string }
   | { type: "partial"; kind: "text" | "thinking"; text: string };
 
-/** Which harness logins the person has, as `GET /api/coding/vault/:harness` says it; never what one holds. */
+/**
+ * Which harness logins the person has, as `GET /api/coding/vault/:harness` says it; never what one holds.
+ * Muse Code takes a login or an API key, and says which one it is connected with.
+ */
 export type HarnessLoginStatus = {
   harness: ConnectableHarness;
   connected: boolean;
   updatedAt: number | null;
   byteLength: number | null;
+  method?: "subscription" | "api_key";
 };
 
 /** The harnesses a person connects with their own account: every one but Pi. */
 export type ConnectableHarness = Exclude<CodingHarness, "pi">;
 
-/** The harnesses a person connects with an API key they give Pim, rather than a subscription sign-in. */
-export type ApiKeyHarness = "mistral-vibe" | "amp";
+/** The harnesses a person connects with an API key they give Pim: Mistral Vibe and Amp only that way, Muse Code also with a subscription sign-in. */
+export type ApiKeyHarness = "mistral-vibe" | "amp" | "muse";
 
 export function isApiKeyHarness(
   harness: CodingHarness,
 ): harness is ApiKeyHarness {
-  return harness === "mistral-vibe" || harness === "amp";
+  return harness === "mistral-vibe" || harness === "amp" || harness === "muse";
 }
 
 /**
@@ -694,6 +700,7 @@ export const START_HARNESSES: readonly CodingHarness[] = [
   "claude-code",
   "codex",
   "antigravity",
+  "muse",
   "mistral-vibe",
   "amp",
 ];
@@ -708,6 +715,7 @@ const CLI_PROVIDERS: Partial<Record<CodingHarness, string>> = {
   "claude-code": "claude-code",
   codex: "codex",
   antigravity: "antigravity",
+  muse: "meta",
   "mistral-vibe": "mistral-vibe",
 };
 

@@ -23,6 +23,8 @@ function backend() {
 		},
 		delete: async (user, harness) => {
 			sealed.delete(`${user}/${harness}`);
+			// Muse Code's key is an entry of its own that a disconnect takes with its login.
+			if (harness === "muse") sealed.delete(`${user}/muse-api-key`);
 			return { harness: harness as "amp", connected: false, updatedAt: null, byteLength: null, version: 0 };
 		},
 	};
@@ -90,6 +92,21 @@ describe("CachingVaultBackend", () => {
 		await slow;
 		b.sealed.set("u/amp", 7);
 		expect((await cache.read("u", "amp")).version).toBe(7);
+	});
+
+	it("forgets Muse Code's key with its login when the harness is deleted, and leaves another harness's entries cached", async () => {
+		const b = backend();
+		for (const entry of ["muse", "muse-api-key", "amp"]) b.sealed.set(`u/${entry}`, 1);
+		const cache = new CachingVaultBackend(b.inner);
+		for (const entry of ["muse", "muse-api-key", "amp"]) await cache.read("u", entry as never);
+		expect(cache.size).toBe(3);
+		await cache.delete("u", "muse");
+		expect(cache.size).toBe(1);
+		const reads = b.reads.length;
+		// The key is read again, and is gone; the other harness's is served as it was.
+		expect((await cache.read("u", "muse-api-key")).sealed).toBeNull();
+		expect((await cache.read("u", "amp")).version).toBe(1);
+		expect(b.reads.length).toBe(reads + 1);
 	});
 
 	it("never keeps an entry that holds nothing, so connecting is seen at once", async () => {

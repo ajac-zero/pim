@@ -1936,7 +1936,7 @@ const translations = {
     codingRefHint: "Where it starts from; main if empty.",
     codingBudget: "Budget (USD)",
     codingBudgetHint:
-      "The most it spends on its model; no limit if empty. Codex, Antigravity and Amp report no cost, so it isn't enforced for them.",
+      "The most it spends on its model; no limit if empty. Codex, Antigravity, Muse Code and Amp report no cost, so it isn't enforced for them.",
     codingBudgetInvalid: "Enter an amount above zero.",
     codingTask: "Task",
     codingTaskPlaceholder: "Fix the flaky date test",
@@ -2011,7 +2011,7 @@ const translations = {
     codingReasonStalled:
       "It made no progress for a long while, so it was stopped. Continue to go on.",
     codingHarnessHint:
-      "Pi uses this space's models. Claude Code, Codex and Antigravity use your own Claude, ChatGPT or Google AI subscription; Mistral Vibe and Amp use an API key of yours.",
+      "Pi uses this space's models. Claude Code, Codex and Antigravity use your own Claude, ChatGPT or Google AI subscription; Muse Code uses your Meta account or an API key; Mistral Vibe and Amp use an API key of yours.",
     codingConnectTitle: "Connect {harness}",
     codingConnectionsDescription:
       "The coding agents you have signed in to. Pi runs on your space's own models and needs no sign-in.",
@@ -2049,6 +2049,10 @@ const translations = {
     codingAccessTokenLabel: "Access token",
     codingApiKeyWhereMistral: "Create an API key under API Keys at",
     codingApiKeyWhereAmp: "Create an access token in your Amp settings at",
+    codingApiKeyWhereMeta:
+      "Create an API key under API keys in the Model API dashboard at",
+    codingConnectOrKey:
+      "Or connect a Model API key of yours, which is billed pay-as-you-go.",
     codingApiKeySave: "Save",
     codingApiKeySaving: "Saving…",
     codingApiKeyConnectedNote:
@@ -2136,6 +2140,8 @@ const translations = {
       "The model the coding agent is asked for, such as the one its subscription offers. Type default for its own.",
     codingModelVibeHint:
       "One of Vibe's model aliases, such as mistral-medium-3.5, which its configuration names.",
+    codingModelMuseHint:
+      "A Standard-mode Muse model: muse-spark-1.2, muse-spark-1.3, muse-ember-1.1 and so on. Contributor models are refused. Type default for muse-spark-1.2.",
     codingModelAmpHint: "The Amp model, as provider/model.",
     codingModelMissing: "Choose the model the thread runs on.",
     codingAmpModelInvalid: "Write the model as provider/model.",
@@ -4105,7 +4111,7 @@ const translations = {
     codingRefHint: "Desde dónde empieza; main si está vacío.",
     codingBudget: "Presupuesto (USD)",
     codingBudgetHint:
-      "Lo máximo que gasta en su modelo; sin límite si está vacío. Codex, Antigravity y Amp no informan de su coste, así que no se aplica a ellos.",
+      "Lo máximo que gasta en su modelo; sin límite si está vacío. Codex, Antigravity, Muse Code y Amp no informan de su coste, así que no se aplica a ellos.",
     codingBudgetInvalid: "Escribe una cantidad mayor que cero.",
     codingTask: "Tarea",
     codingTaskPlaceholder: "Arregla la prueba de fechas inestable",
@@ -4181,7 +4187,7 @@ const translations = {
     codingReasonStalled:
       "No avanzó durante un buen rato, así que se detuvo. Continúa para seguir.",
     codingHarnessHint:
-      "Pi usa los modelos de este espacio. Claude Code, Codex y Antigravity usan tu propia suscripción de Claude, ChatGPT o Google AI; Mistral Vibe y Amp usan una clave de API tuya.",
+      "Pi usa los modelos de este espacio. Claude Code, Codex y Antigravity usan tu propia suscripción de Claude, ChatGPT o Google AI; Muse Code usa tu cuenta de Meta o una clave de API; Mistral Vibe y Amp usan una clave de API tuya.",
     codingConnectTitle: "Conectar {harness}",
     codingConnectionsDescription:
       "Los agentes de código en los que has iniciado sesión. Pi usa los modelos de tu espacio y no necesita iniciar sesión.",
@@ -4222,6 +4228,10 @@ const translations = {
     codingApiKeyWhereMistral: "Crea una clave de API en API Keys de",
     codingApiKeyWhereAmp:
       "Crea un token de acceso en tu configuración de Amp en",
+    codingApiKeyWhereMeta:
+      "Crea una clave de API en API keys del panel de Model API en",
+    codingConnectOrKey:
+      "O conecta una clave de Model API tuya, que se factura por uso.",
     codingApiKeySave: "Guardar",
     codingApiKeySaving: "Guardando…",
     codingApiKeyConnectedNote:
@@ -4313,6 +4323,8 @@ const translations = {
       "El modelo que se le pide al agente de código, como el que ofrece su suscripción. Escribe default para el suyo.",
     codingModelVibeHint:
       "Uno de los alias de modelo de Vibe, como mistral-medium-3.5, que su configuración nombra.",
+    codingModelMuseHint:
+      "Un modelo Muse de modo Standard: muse-spark-1.2, muse-spark-1.3, muse-ember-1.1, etc. Se rechazan los modelos Contributor. Escribe default para muse-spark-1.2.",
     codingModelAmpHint: "El modelo de Amp, como proveedor/modelo.",
     codingModelMissing: "Elige el modelo en el que se ejecuta el hilo.",
     codingAmpModelInvalid: "Escribe el modelo como proveedor/modelo.",

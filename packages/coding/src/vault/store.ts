@@ -26,13 +26,17 @@ CREATE TABLE IF NOT EXISTS pim_coding_vault (
 /** The most a sealed blob may be. */
 export const MAX_SEALED_BYTES = MAX_ARCHIVE_BYTES + SEAL_OVERHEAD;
 
-/** What may be said of an entry without opening it. `byteLength` is the archive's size. */
+/**
+ * What may be said of an entry without opening it. `byteLength` is the archive's size. A harness that takes a login and an API key (Muse Code) is connected when
+ * either is, and says `method`: the login, when it has one, else the key. `version` is the login's, which is what a sign-in writes over.
+ */
 export type VaultStatus = {
 	readonly harness: Harness;
 	readonly connected: boolean;
 	readonly updatedAt: number | null;
 	readonly byteLength: number | null;
 	readonly version: number;
+	readonly method?: "subscription" | "api_key";
 };
 
 /** An entry as a workspace reads it: its version, and its sealed blob unless disconnected. */

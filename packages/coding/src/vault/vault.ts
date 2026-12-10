@@ -1,6 +1,6 @@
 import { ArchiveError, type ArchiveFile, packArchive, unpackArchive } from "./archive";
 import { openBlob, sealBlob, VaultUnreadableError } from "./crypto";
-import { type CodingVaultKey, type ApiKeyHarness, apiKeyProblem, HARNESS_FILES, type Harness, isApiKeyHarness, isHarness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
+import { apiKeyEntry, type CodingVaultKey, type ApiKeyHarness, apiKeyProblem, HARNESS_FILES, type Harness, isApiKeyHarness, isHarness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
 import type { VaultRecord, VaultStatus, VaultWriteResult } from "./store";
 
 /**
@@ -95,10 +95,11 @@ export class CodingVault {
 	 */
 	async loadApiKey(userId: string, harness: ApiKeyHarness): Promise<string | null> {
 		if (!isApiKeyHarness(harness)) throw new Error("No such coding harness API key");
-		const record = await this.backend.read(userId, harness);
+		const entry = apiKeyEntry(harness);
+		const record = await this.backend.read(userId, entry);
 		if (record.sealed === null) return null;
 		try {
-			const key = new TextDecoder().decode(await openBlob(await this.key(), { userId, harness }, record.sealed));
+			const key = new TextDecoder().decode(await openBlob(await this.key(), { userId, harness: entry }, record.sealed));
 			return apiKeyProblem(harness, key) === null ? key : null;
 		} catch (error) {
 			if (!(error instanceof VaultUnreadableError)) throw error;
@@ -116,12 +117,13 @@ export class CodingVault {
 		if (!isApiKeyHarness(harness)) throw new Error("No such coding harness API key");
 		const problem = apiKeyProblem(harness, apiKey);
 		if (problem) throw new ApiKeyError(problem);
+		const entry = apiKeyEntry(harness);
 		const plaintext = new TextEncoder().encode(apiKey);
-		const sealed = await sealBlob(await this.key(), { userId, harness }, plaintext);
+		const sealed = await sealBlob(await this.key(), { userId, harness: entry }, plaintext);
 		// The newest key wins: a write that lost to another is tried again on the version it lost to.
-		let { version } = await this.backend.read(userId, harness, { fresh: true });
+		let { version } = await this.backend.read(userId, entry, { fresh: true });
 		for (let attempt = 0; attempt < 3; attempt++) {
-			const written = await this.backend.write(userId, harness, sealed, plaintext.byteLength, version);
+			const written = await this.backend.write(userId, entry, sealed, plaintext.byteLength, version);
 			if (written.ok) return (await this.backend.status(userId)).find((status) => status.harness === harness)!;
 			version = written.version;
 		}

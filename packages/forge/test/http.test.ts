@@ -83,7 +83,7 @@ describe("coding REST routes", () => {
 	it("never starts a thread without the model it runs on: 400 for a missing or half-named profile, for every harness, and nothing is made", async () => {
 		const before = (await call("ada", "GET", "/api/coding/threads")).body.threads.length;
 		const bare = (harness: string | undefined, over: object = {}) => call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", ...(harness ? { harness } : {}), operationId: `bare-${Math.random()}`, ...over });
-		for (const harness of [undefined, "pi", "claude-code", "codex", "antigravity", "mistral-vibe", "amp"]) {
+		for (const harness of [undefined, "pi", "claude-code", "codex", "antigravity", "muse", "mistral-vibe", "amp"]) {
 			const missing = await bare(harness);
 			expect(missing, String(harness)).toMatchObject({ status: 400, body: { code: "invalid" } });
 			expect(missing.body.error).toMatch(/needs a model: profile is required/);
@@ -108,6 +108,27 @@ describe("coding REST routes", () => {
 		const ok = await bare("pi", { profile: { providerId: "own:pv_1", model: "local", thinking: "high" } });
 		expect(ok.status).toBe(201);
 		expect((await s.store.get(ok.body.threadId))!.profile).toEqual({ providerId: "own:pv_1", model: "local", thinking: "high" });
+	});
+
+	it("starts a Muse Code thread only on a Muse model of Standard mode: a Contributor model, another maker's and one shaped like a flag are refused, and nothing is made", async () => {
+		const before = (await call("ada", "GET", "/api/coding/threads")).body.threads.length;
+		const start = (model: string, id: string | number = Math.random()) => call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "muse", profile: { providerId: "meta", model }, operationId: `muse-model-${id}` });
+		for (const [model, said] of [
+			["muse-spark-1.2Contributor", /Contributor model/],
+			["muse-ember-1.1-contributor", /Contributor model/],
+			["MUSE-SPARK-1.2-CONTRIBUTOR", /Contributor model/],
+			["llama-4-maverick", /Muse models/],
+			["--yolo", /Muse models/],
+			["muse-spark-1.2 --yolo", /Muse models/],
+		] as const) {
+			expect(await start(model), model).toMatchObject({ status: 400, body: { code: "invalid", error: expect.stringMatching(said) } });
+		}
+		expect((await call("ada", "GET", "/api/coding/threads")).body.threads).toHaveLength(before);
+		// The CLI's own default is `default`, and a Muse model Meta released after the list is taken too.
+		for (const model of ["muse-ember-1.1", "muse-spark-1.2", "default", "muse-spark-2.0"]) expect((await start(model)).status, model).toBe(201);
+		expect((await start("muse-ember-1.1", "again")).body.harness).toBe("muse");
+		// Another harness's model is its own business: the check is Muse Code's.
+		expect((await call("ada", "POST", "/api/coding/threads", { repo: "https://github.com/acme/app", task: "Fix it", harness: "codex", profile: { providerId: "openai", model: "llama-4-maverick" }, operationId: "not-muse" })).status).toBe(201);
 	});
 
 	it("starts a thread (201), the same operation again is the same thread (200), and lists, reads, steers and archives it", async () => {
@@ -242,6 +263,48 @@ describe("coding vault and Gitea routes", () => {
 		expect((await call("ada", "PUT", "/api/coding/vault/claude-code/api-key", { apiKey: key })).status).toBe(404);
 		expect((await call("ada", "PUT", "/api/coding/vault/nonsense/api-key", { apiKey: key })).status).toBe(404);
 		expect((await call("guest", "GET", "/api/coding/vault")).status).toBe(403);
+	});
+
+	it("keeps Muse Code's login and key as two entries of one connection: connected with either, the login first, and disconnecting takes both", async () => {
+		const key = "LLM_1607358788850350_abcdefghijklmnop12345";
+		const login = [{ path: "muse/auth.json", mode: 0o600, data: new TextEncoder().encode('{"providers":{"meta":{"mechanism":"oauth"}}}') }];
+		const statusOf = async () => jsonOf(await call("ada", "GET", "/api/coding/vault/muse"));
+		expect(await statusOf()).toMatchObject({ harness: "muse", connected: false });
+		// A key: sealed under its own entry, never said back, and Meta's prefix is required.
+		const bad = await call("ada", "PUT", "/api/coding/vault/muse/api-key", { apiKey: "sgamp_abcdefghijklmnop1234567890" });
+		expect(bad.status).toBe(400);
+		expect(bad.text).toContain("LLM_");
+		const put = await call("ada", "PUT", "/api/coding/vault/muse/api-key", { apiKey: key });
+		expect(put.status).toBe(200);
+		expect(put.text).not.toContain("abcdefghij");
+		expect(await statusOf()).toMatchObject({ connected: true, method: "api_key", byteLength: null });
+		expect(connected).toContain("ada:muse");
+		expect(await vault.loadApiKey("ada", "muse")).toBe(key);
+		expect((await s.pool.query("select harness from pim_forge.forge_vault where owner_id = 'ada' and harness like 'muse%' order by harness")).rows.map((r) => r.harness)).toEqual(["muse-api-key"]);
+		// Neither entry opens as the other, though both are the person's.
+		await s.pool.query("insert into pim_forge.forge_vault (owner_id, harness, version, sealed, byte_length) select owner_id, 'muse', 1, sealed, byte_length from pim_forge.forge_vault where harness = 'muse-api-key'");
+		vault.cache.clear();
+		expect((await vault.load("ada", "muse")).files).toBeNull();
+		await s.pool.query("delete from pim_forge.forge_vault where harness = 'muse'");
+		vault.cache.clear();
+		// A login beside it wins, and the key is still there.
+		expect((await vault.save("ada", "muse", login, 0)).ok).toBe(true);
+		expect(await statusOf()).toMatchObject({ connected: true, method: "subscription", byteLength: null });
+		expect(jsonOf(await call("ada", "GET", "/api/coding/vault")).harnesses.find((h: any) => h.harness === "muse")).toMatchObject({ method: "subscription" });
+		expect(await vault.loadApiKey("ada", "muse")).toBe(key);
+		expect((await vault.load("ada", "muse")).files!.map((f) => f.path)).toEqual(["muse/auth.json"]);
+		// Its sign-in is the CLI's, like the other logins'.
+		expect(jsonOf(await call("ada", "POST", "/api/coding/vault/muse/login"))).toMatchObject({ started: "muse" });
+		// Disconnecting is for both; the other harnesses' entries stay.
+		expect(jsonOf(await call("ada", "DELETE", "/api/coding/vault/muse"))).toMatchObject({ connected: false });
+		expect(await vault.loadApiKey("ada", "muse")).toBeNull();
+		expect((await vault.load("ada", "muse")).files).toBeNull();
+		expect(await statusOf()).toMatchObject({ connected: false });
+		expect(await vault.loadApiKey("ada", "amp")).toBeTruthy();
+		// Another person's Muse Code is theirs.
+		expect(jsonOf(await call("eve", "GET", "/api/coding/vault/muse"))).toMatchObject({ connected: false });
+		await s.pool.query("delete from pim_forge.forge_vault where owner_id = 'ada' and harness like 'muse%'");
+		vault.cache.clear();
 	});
 
 	it("a tampered entry reads as none, and disconnecting takes effect at once despite the read cache", async () => {

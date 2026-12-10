@@ -153,7 +153,8 @@ function spendText(
   if (
     thread.harness === "amp" ||
     thread.harness === "codex" ||
-    thread.harness === "antigravity"
+    thread.harness === "antigravity" ||
+    thread.harness === "muse"
   )
     return t("codingSpentUnmetered");
   if (thread.budgetUsd === null)
@@ -195,6 +196,7 @@ const CONNECTABLE_HARNESSES: ConnectableHarness[] = [
   "claude-code",
   "codex",
   "antigravity",
+  "muse",
   "amp",
   "mistral-vibe",
 ];
@@ -529,6 +531,7 @@ const MODEL_TEXT: Record<
   "claude-code": { placeholder: "sonnet", hint: "codingModelCliHint" },
   codex: { placeholder: "gpt-5-codex", hint: "codingModelCliHint" },
   antigravity: { placeholder: "gemini-4-neon", hint: "codingModelCliHint" },
+  muse: { placeholder: "muse-spark-1.2", hint: "codingModelMuseHint" },
   "mistral-vibe": {
     placeholder: "mistral-medium-3.5",
     hint: "codingModelVibeHint",
@@ -802,6 +805,8 @@ export function HarnessConnectPanel({
 }: {
   harness: ConnectableHarness;
 }) {
+  // Muse Code takes either: its sign-in, with a key as the other way.
+  if (harness === "muse") return <SubscriptionConnectPanel harness={harness} />;
   return isApiKeyHarness(harness) ? (
     <ApiKeyConnectPanel harness={harness} />
   ) : (
@@ -861,6 +866,11 @@ const API_KEY_TEXT: Record<
     label: "codingAccessTokenLabel",
     site: "ampcode.com/settings",
   },
+  muse: {
+    where: "codingApiKeyWhereMeta",
+    label: "codingApiKeyLabel",
+    site: "dev.meta.ai",
+  },
 };
 
 /**
@@ -874,37 +884,18 @@ function ApiKeyConnectPanel({ harness }: { harness: ApiKeyHarness }) {
   const api = useCodingApi();
   const queryClient = useQueryClient();
   const titleId = useId();
-  const keyId = useId();
   const name = HARNESS_NAMES[harness];
   const disclosure = HARNESS_DISCLOSURES[harness];
-  const text = API_KEY_TEXT[harness];
   const GITEA_STATUS_KEY = ["coding", "vault", harness];
   const status = useQuery({
     queryKey: GITEA_STATUS_KEY,
     queryFn: () => api.vault.status(harness),
   });
-  const [apiKey, setApiKey] = useState("");
-  const save = useMutation({
-    mutationFn: () => api.vault.saveApiKey(harness, apiKey.trim()),
-    onSuccess: (next) => {
-      // The key leaves the page as soon as it is saved.
-      setApiKey("");
-      // The answer is the vault's own status: the panel says connected at once.
-      queryClient.setQueryData(GITEA_STATUS_KEY, next);
-      // Threads that waited for the key go on.
-      queryClient.invalidateQueries({ queryKey: ["coding", "thread"] });
-      queryClient.invalidateQueries({ queryKey: ["coding", "threads"] });
-    },
-  });
   const disconnect = useMutation({
     mutationFn: () => api.vault.disconnect(harness),
-    onSuccess: (next) => {
-      save.reset();
-      queryClient.setQueryData(GITEA_STATUS_KEY, next);
-    },
+    onSuccess: (next) => queryClient.setQueryData(GITEA_STATUS_KEY, next),
   });
   const isConnected = status.data?.connected === true;
-  const failed = save.error ?? disconnect.error;
   return (
     <section
       aria-labelledby={titleId}
@@ -938,64 +929,91 @@ function ApiKeyConnectPanel({ harness }: { harness: ApiKeyHarness }) {
               <p key={paragraph}>{paragraph}</p>
             ))}
           </div>
-          <div className="flex flex-col gap-3">
-            <div className="flex flex-col gap-1.5">
-              <label
-                htmlFor={keyId}
-                className="text-[13px] text-muted-foreground"
-              >
-                {t(text.label)}
-              </label>
-              <Input
-                id={keyId}
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                value={apiKey}
-                onChange={(event) => setApiKey(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key !== "Enter") return;
-                  event.preventDefault();
-                  if (apiKey.trim() && !save.isPending) save.mutate();
-                }}
-              />
-              <p className="text-[13px] text-muted-foreground">
-                {t(text.where)}{" "}
-                <a
-                  href={HARNESS_API_KEYS[harness].url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={cn(
-                    "inline-flex items-center gap-1 text-link underline-offset-2 hover:underline",
-                    LINK_RING,
-                  )}
-                >
-                  {text.site}
-                  <ExternalLink className="size-3" />
-                </a>
-              </p>
-            </div>
-            <div>
-              <Button
-                type="button"
-                size="sm"
-                disabled={save.isPending || !apiKey.trim()}
-                onClick={() => save.mutate()}
-              >
-                {save.isPending
-                  ? t("codingApiKeySaving")
-                  : t("codingApiKeySave")}
-              </Button>
-            </div>
-          </div>
+          <ApiKeyEntry harness={harness} />
         </>
       )}
-      {failed && (
+      {disconnect.error && (
         <p role="alert" className="text-destructive text-sm">
-          {problemText(failed)}
+          {problemText(disconnect.error)}
         </p>
       )}
     </section>
+  );
+}
+
+/** The field a key is typed in, with where to make one, and the button that saves it. */
+function ApiKeyEntry({ harness }: { harness: ApiKeyHarness }) {
+  const { t } = useI18n();
+  const api = useCodingApi();
+  const queryClient = useQueryClient();
+  const keyId = useId();
+  const text = API_KEY_TEXT[harness];
+  const [apiKey, setApiKey] = useState("");
+  const save = useMutation({
+    mutationFn: () => api.vault.saveApiKey(harness, apiKey.trim()),
+    onSuccess: (next) => {
+      // The key leaves the page as soon as it is saved.
+      setApiKey("");
+      // The answer is the vault's own status: the panel says connected at once.
+      queryClient.setQueryData(["coding", "vault", harness], next);
+      // Threads that waited for the key go on.
+      queryClient.invalidateQueries({ queryKey: ["coding", "thread"] });
+      queryClient.invalidateQueries({ queryKey: ["coding", "threads"] });
+    },
+  });
+  return (
+    <>
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={keyId} className="text-[13px] text-muted-foreground">
+            {t(text.label)}
+          </label>
+          <Input
+            id={keyId}
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            value={apiKey}
+            onChange={(event) => setApiKey(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter") return;
+              event.preventDefault();
+              if (apiKey.trim() && !save.isPending) save.mutate();
+            }}
+          />
+          <p className="text-[13px] text-muted-foreground">
+            {t(text.where)}{" "}
+            <a
+              href={HARNESS_API_KEYS[harness].url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={cn(
+                "inline-flex items-center gap-1 text-link underline-offset-2 hover:underline",
+                LINK_RING,
+              )}
+            >
+              {text.site}
+              <ExternalLink className="size-3" />
+            </a>
+          </p>
+        </div>
+        <div>
+          <Button
+            type="button"
+            size="sm"
+            disabled={save.isPending || !apiKey.trim()}
+            onClick={() => save.mutate()}
+          >
+            {save.isPending ? t("codingApiKeySaving") : t("codingApiKeySave")}
+          </Button>
+        </div>
+      </div>
+      {save.error && (
+        <p role="alert" className="text-destructive text-sm">
+          {problemText(save.error)}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -1009,7 +1027,7 @@ function ApiKeyConnectPanel({ harness }: { harness: ApiKeyHarness }) {
 function SubscriptionConnectPanel({
   harness,
 }: {
-  harness: Exclude<ConnectableHarness, ApiKeyHarness>;
+  harness: Exclude<ConnectableHarness, "mistral-vibe" | "amp">;
 }) {
   const { t } = useI18n();
   const api = useCodingApi();
@@ -1098,7 +1116,9 @@ function SubscriptionConnectPanel({
       {isConnected ? (
         <div className="flex flex-wrap items-center gap-3">
           <p className="min-w-0 flex-1 text-muted-foreground text-sm">
-            {t("codingConnectedNote", { harness: name })}
+            {status.data?.method === "api_key"
+              ? t("codingApiKeyConnectedNote", { harness: name })
+              : t("codingConnectedNote", { harness: name })}
           </p>
           <Button
             type="button"
@@ -1233,6 +1253,14 @@ function SubscriptionConnectPanel({
                 : t("codingConnect", { harness: name })}
             </Button>
           </div>
+          {harness === "muse" && (
+            <>
+              <p className="text-muted-foreground text-sm">
+                {t("codingConnectOrKey")}
+              </p>
+              <ApiKeyEntry harness={harness} />
+            </>
+          )}
         </>
       )}
       {error && (

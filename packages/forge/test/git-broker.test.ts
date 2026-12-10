@@ -1,5 +1,6 @@
 // The git broker, end to end: the real git client in a "sandbox" directory talks to the broker, which talks to `git http-backend` standing in for the git host.
 import { execFile, execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import { BUILD_EGRESS } from "@pim/coding/workspace/egress";
 import { OpenShellWorkspaceProvider } from "@pim/coding/workspace/openshell";
 import { GitHubApp } from "@pim/coding/git-broker/github-app";
 import { GitHubProvider } from "@pim/coding/git-broker/github-provider";
-import { ProviderRegistry } from "@pim/coding/git-broker/provider";
+import { ProviderRegistry, providerGitError } from "@pim/coding/git-broker/provider";
 import { workspaceCredentialHelper } from "@pim/coding/git-broker/workspace-credential";
 import { gitBroker, pushCommands } from "../src/http/git-broker";
 import { codingRest } from "../src/http/rest";
@@ -554,6 +555,169 @@ describe("git broker over smart HTTP", () => {
 			await expect((async () => (await fetch(`${small.url}/api/coding/git/acme/app.git/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${read}` } })).arrayBuffer())()).rejects.toThrow();
 		} finally {
 			await small.stop();
+		}
+	});
+
+	it("answers git's exact auth probe empty with 200 after admission, with no mutation or push event, and refuses bad credentials", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		const read = s.credentials.gitToken(t, { repo: "acme/app", scope: "read" });
+		const probe = (token: string | null, body: BodyInit = "0000") => fetch(`${url()}/git-receive-pack`, { method: "POST", headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "content-type": "application/x-git-receive-pack-request" }, body });
+		const before = host.requests.length;
+		const events = (await s.forge.eventsAfter(ada, t.threadId)).filter((e) => e.kind === "git.push").length;
+		const main = hostRef("main");
+		const ok = await probe(push);
+		expect(ok.status).toBe(200);
+		expect(ok.headers.get("content-type")).toBe("application/x-git-receive-pack-result");
+		expect((await ok.arrayBuffer()).byteLength).toBe(0);
+		expect(host.requests.length).toBe(before);
+		expect(hostRef("main")).toBe(main);
+		expect((await s.forge.eventsAfter(ada, t.threadId)).filter((e) => e.kind === "git.push").length).toBe(events);
+		// Read-only, wrong-repository, expired and missing credentials are refused, never probed through.
+		expect((await probe(read)).status).toBe(403);
+		expect((await probe(s.credentials.gitToken(t, { repo: "acme/other", scope: "push" }))).status).toBe(403);
+		expect((await probe(s.credentials.gitToken(t, { repo: "acme/app", scope: "push", ttlMs: -1 }))).status).toBe(403);
+		expect((await probe(null)).status).toBe(401);
+		expect((await probe("pimgit_forged.token"))).toMatchObject({ status: 403 });
+		// A flush plus trailing data is malformed, not a probe.
+		const trailing = await probe(push, new Uint8Array([...new TextEncoder().encode("0000"), 1, 2, 3]));
+		expect([400, 403]).toContain(trailing.status);
+		expect(host.requests.length).toBe(before);
+		expect(hostRef("main")).toBe(main);
+	});
+
+	it("caps an oversized chunked push while reading, without reaching upstream", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		let upstreamCalls = 0;
+		const small = await serve(gitBroker({ credentials: s.credentials, store: s.store, git: s.git, maxPushBytes: 1024, upstream: async () => { upstreamCalls++; return { url: `${host.url}/app.git`, authorization: UPSTREAM_AUTH }; } }));
+		try {
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					for (let i = 0; i < 8; i++) controller.enqueue(new Uint8Array(512).fill(65));
+					controller.close();
+				},
+			});
+			const res = await fetch(`${small.url}/api/coding/git/acme/app.git/git-receive-pack`, { method: "POST", headers: { authorization: `Bearer ${push}`, "content-type": "application/x-git-receive-pack-request" }, body: stream, duplex: "half" } as RequestInit);
+			expect(res.status).toBe(413);
+			expect(upstreamCalls).toBe(0);
+		} finally {
+			await small.stop();
+		}
+	});
+
+	it("pushes an incompressible pack over 1 MiB on the default postBuffer, first and fast-forward, after its probe", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		const lengths: number[] = [];
+		const reads: Promise<void>[] = [];
+		const inner = gitBroker({ credentials: s.credentials, store: s.store, git: s.git, upstream: async () => ({ url: `${host.url}/app.git`, authorization: UPSTREAM_AUTH }) });
+		const exposed = await serve(async (req) => {
+			if (req.method === "POST" && new URL(req.url).pathname.endsWith("/git-receive-pack")) reads.push(req.clone().arrayBuffer().then((b) => void lengths.push(b.byteLength)));
+			return inner(req);
+		});
+		try {
+			const dir = sandbox();
+			const base = `${exposed.url}/api/coding/git/acme/app.git`;
+			expect((await git(dir, push, "clone", base, "w")).status).toBe(0);
+			const w = join(dir, "w");
+			await git(w, null, "checkout", "-b", t.branch!);
+			writeFileSync(join(w, "blob.bin"), randomBytes(1_500_000));
+			await git(w, null, "add", ".");
+			await git(w, null, "commit", "-m", "big one");
+			const first = await git(w, push, "push", "origin", `HEAD:refs/heads/${t.branch}`);
+			expect(first.status, first.stderr).toBe(0);
+			await Promise.all(reads);
+			expect(lengths).toContain(4);
+			expect(hostRef(`refs/heads/${t.branch}`)).toBe((await git(w, null, "rev-parse", "HEAD")).stdout.trim());
+			writeFileSync(join(w, "blob2.bin"), randomBytes(1_500_000));
+			await git(w, null, "add", ".");
+			await git(w, null, "commit", "-m", "big two");
+			const seen = lengths.length;
+			const second = await git(w, push, "push", "origin", `HEAD:refs/heads/${t.branch}`);
+			expect(second.status, second.stderr).toBe(0);
+			await Promise.all(reads);
+			expect(lengths.slice(seen)).toContain(4);
+			expect(hostRef(`refs/heads/${t.branch}`)).toBe((await git(w, null, "rev-parse", "HEAD")).stdout.trim());
+			expect((await s.store.get(t.threadId))!.lastPushedSha).toBe(hostRef(`refs/heads/${t.branch}`));
+		} finally {
+			await exposed.stop();
+		}
+	});
+
+	it("shows a git host's validation refusal through the pull-request endpoint, safely and classified", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		await pushed(t, push);
+		const original = s.git.openPullRequest.bind(s.git);
+		const refusing = async () => {
+			throw providerGitError({ operation: `opening a pull request on ${t.repo}`, provider: "GitHub", status: 422, bodyText: JSON.stringify({ message: "Validation Failed", errors: [{ message: "No commits between main and x" }, { message: "leaked ghs_0123456789secret" }] }), headers: new Headers({ "x-request-id": "req-forge-1" }) });
+		};
+		s.git.openPullRequest = refusing as typeof s.git.openPullRequest;
+		try {
+			const res = await openPr(push, { title: "T" });
+			expect(res.status).toBe(422);
+			const body = (await res.json()) as { error: string; code: string; category: string; upstreamStatus: number; details: string[]; requestId: string };
+			expect(body).toMatchObject({ code: "provider_error", category: "validation", upstreamStatus: 422, provider: "GitHub", requestId: "req-forge-1" });
+			expect(body.error).toContain("Validation Failed");
+			expect(body.details.join(" ")).toContain("No commits between");
+			expect(body.details).toEqual(["Validation Failed", "No commits between the head and base branches"]);
+			expect(JSON.stringify(body)).not.toContain("ghs_0123");
+		} finally {
+			s.git.openPullRequest = original;
+		}
+		// An unknown error stays generic.
+		s.git.openPullRequest = (async () => { throw new Error("ghs_hiddensecret boom"); }) as typeof s.git.openPullRequest;
+		try {
+			const res = await openPr(push, { title: "T" });
+			expect(res.status).toBe(502);
+			const body = (await res.json()) as { error: string; code: string };
+			expect(body).toMatchObject({ error: "Something went wrong", code: "internal" });
+			expect(JSON.stringify(body)).not.toContain("hiddensecret");
+		} finally {
+			s.git.openPullRequest = original;
+		}
+	});
+
+	it("omits synthetic credentials from a host refusal through Forge HTTP, keeping useful validation", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		await pushed(t, push);
+		const canaries = ["CANARYghpFORGE", "CANARYpimgitFORGE", "CANARYbasicFORGE", "CANARYurlFORGE", "CANARYctrlFORGE"];
+		const original = s.git.openPullRequest.bind(s.git);
+		s.git.openPullRequest = (async () => {
+			throw providerGitError({
+				operation: `opening a pull request on ${t.repo}`,
+				provider: "GitHub",
+				status: 422,
+				bodyText: JSON.stringify({
+					message: "Validation Failed",
+					errors: [
+						{ message: `ghp_${canaries[0]} pimgit_${canaries[1]}.sig` },
+						{ message: `Basic ${canaries[2]}` },
+						{ message: `https://user:${canaries[3]}@github.com/acme/app` },
+						{ message: `Bearer\u0000${canaries[4]}` },
+						{ resource: "PullRequest", field: "head", code: "invalid", message: "No commits between main and feature" },
+						{ resource: "PullRequest", field: "base", code: "missing_field" },
+						{ message: "A pull request already exists for acme:feature" },
+					],
+				}),
+			});
+		}) as typeof s.git.openPullRequest;
+		try {
+			const res = await openPr(push, { title: "T" });
+			expect(res.status).toBe(422);
+			const text = await res.text();
+			for (const canary of canaries) expect(text, canary).not.toContain(canary);
+			expect(text).not.toMatch(/ghp_|pimgit_|Basic |Bearer |https:\/\/user:/);
+			const body = JSON.parse(text) as { details: string[]; category: string };
+			expect(body.category).toBe("validation");
+			expect(body.details).toContain("No commits between the head and base branches");
+			expect(body.details).toContain("PullRequest.head: invalid");
+			expect(body.details).toContain("PullRequest.base: missing_field");
+			expect(body.details).toContain("A pull request already exists for this head and base");
+		} finally {
+			s.git.openPullRequest = original;
 		}
 	});
 

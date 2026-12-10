@@ -1,5 +1,6 @@
 import { base64UrlDecode, base64UrlEncode } from "@pim/shared/encoding";
 import { HttpError } from "@pim/shared/http";
+import { redactSecrets } from "@pim/shared/redact";
 import { GitBrokerNotConfiguredError } from "./config";
 import { apiHeaders, type Fetch, GITHUB_API, type GitHubApp } from "./github-app";
 import { GITHUB_INSTANCE, type GitCredential, type GitProvider, type ProviderInstance, type ProviderRegistry, basicAuth } from "./provider";
@@ -41,11 +42,182 @@ export type RepoRef = { readonly owner: string; readonly name: string; readonly 
 
 /** A request the broker refuses, with the HTTP status it answers with; the message holds no secret. */
 export class GitBrokerError extends HttpError {
-	override readonly name = "GitBrokerError";
+	override readonly name: string = "GitBrokerError";
 }
 
 /** A push GitHub refused because the branch has commits the push doesn't: it moved while the push was made. */
 export class BranchMovedError extends GitBrokerError {}
+
+/**
+ * What a git host's refusal means, in the few kinds a caller can act on:
+ * `validation` (the request itself, e.g. GitHub's 422), `permission`
+ * (credentials, installation or setup), `rate_limit` (try again later),
+ * `transient` (the host or the way to it failed for now) and `internal`
+ * (anything else the host answered).
+ */
+export type ProviderErrorCategory = "validation" | "permission" | "rate_limit" | "transient" | "internal";
+
+/** The safe, bounded facts about a git host's refusal that an API may show. No raw upstream body, header or credential is ever carried here. */
+export type ProviderErrorInfo = {
+	/** What was being attempted, in the caller's words, such as `opening a pull request on acme/demo`. */
+	readonly operation: string;
+	/** The host's display label, such as `GitHub`. */
+	readonly provider: string;
+	/** The HTTP status the host answered, or null when it couldn't be reached at all. */
+	readonly upstreamStatus: number | null;
+	readonly category: ProviderErrorCategory;
+	/** Locally worded validation details: canonical phrases the host's error matched, and validated `Resource.field: code` renderings. Arbitrary upstream text is never echoed. */
+	readonly details: readonly string[];
+	/** How long the host asked the caller to wait before trying again, in ms, when it said. */
+	readonly retryAfterMs: number | null;
+	/** The host's request identifier for its logs, when it sent a plain one. */
+	readonly requestId: string | null;
+};
+
+const providerStatus: Record<ProviderErrorCategory, number> = { validation: 422, permission: 403, rate_limit: 429, transient: 502, internal: 502 };
+
+/**
+ * A git host's refusal, classified once where the answer is read. The
+ * message is built only from the operation, the host's label, its status
+ * and sanitized structured details, so it is safe to show a caller; callers
+ * that need the kind read `providerError`. Token minting failures are not
+ * this: they keep their own sanitized error and never reach here.
+ */
+export class ProviderGitError extends GitBrokerError {
+	override readonly name = "ProviderGitError";
+	readonly providerError: ProviderErrorInfo;
+	constructor(info: ProviderErrorInfo, message: string) {
+		super(providerStatus[info.category], message);
+		this.providerError = info;
+	}
+}
+
+/**
+ * The only upstream phrases ever shown, matched after normalization and
+ * then emitted in our own canonical wording: arbitrary upstream text is
+ * never echoed, because no denylist can prove freeform text secret-free
+ * (token shapes multiply, and embedded credentials need not look like any
+ * one of them). Anything that is not one of these documented shapes is
+ * omitted entirely.
+ */
+const CANONICAL_DETAILS: readonly (readonly [RegExp, string])[] = [
+	[/^validation failed\.?$/i, "Validation Failed"],
+	[/^bad credentials\.?$/i, "Bad credentials"],
+	[/^not found\.?$/i, "Not Found"],
+	[/^forbidden\.?$/i, "Forbidden"],
+	[/^resource not accessible by integration\.?$/i, "Resource not accessible by integration"],
+	[/^api rate limit exceeded\.?$/i, "API rate limit exceeded"],
+	[/^you have exceeded a secondary rate limit\b.*$/i, "You have exceeded a secondary rate limit"],
+	[/^no commits between \S+ and \S+\.?$/i, "No commits between the head and base branches"],
+	[/^a pull request already exists\b.*$/i, "A pull request already exists for this head and base"],
+	[/^already exists\.?$/i, "Already exists"],
+	[/^invalid argument\.?$/i, "Invalid argument"],
+	[/^invalid target.*$/i, "Invalid target branch"],
+	[/^invalid head.*$/i, "Invalid head branch"],
+	[/^invalid base.*$/i, "Invalid base branch"],
+];
+
+/** Error codes a host may name (GitHub's documented set); rendered only as `Resource.field: code` after identifier validation. */
+const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set(["missing_field", "invalid", "already_exists", "custom", "unprocessable_entity", "missing", "not_found", "missing_field"]);
+
+/** One identifier (`resource`, `field` or `code`) safe to render: short, identifier-shaped, and not shaped like a credential. */
+function cleanIdent(value: unknown): string | null {
+	if (typeof value !== "string" || value.length > 32 || !/^[A-Za-z][A-Za-z0-9_.-]*$/.test(value)) return null;
+	if (/^(gh[pousr]_|github_pat_|pimgit_|sk-)/i.test(value)) return null;
+	if (value.length >= 20 && /[0-9]/.test(value) && /[A-Z]/.test(value) && /[a-z]/.test(value)) return null;
+	return value;
+}
+
+/** The canonical detail for an upstream message, or null when it is not a documented phrase. Normalization (controls out, single spaces) happens before matching, so split labels cannot smuggle text past it, and only our wording is ever returned. */
+function canonicalDetail(text: unknown): string | null {
+	if (typeof text !== "string") return null;
+	const normalized = text.replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim();
+	for (const [pattern, wording] of CANONICAL_DETAILS) if (pattern.test(normalized)) return wording;
+	return null;
+}
+
+/**
+ * The details shown for a host's error body: canonical phrases from its
+ * `message` fields and `Resource.field: code` renderings of its validated
+ * structured error entries (GitHub's `errors[]`). Unknown text is omitted.
+ * `redactSecrets` runs over the result as defense in depth only; safety
+ * comes from the allowlist, never from the redactor.
+ */
+function errorDetails(bodyText: string | null | undefined): string[] {
+	if (!bodyText) return [];
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(bodyText.slice(0, 16_384));
+	} catch {
+		return [];
+	}
+	if (!parsed || typeof parsed !== "object") return [];
+	const out: string[] = [];
+	const take = (detail: string | null) => {
+		if (detail === null || out.length >= 5) return;
+		const cleaned = redactSecrets(detail).replace(/\s+/g, " ").trim().slice(0, 240);
+		if (cleaned !== "" && !out.includes(cleaned)) out.push(cleaned);
+	};
+	const record = parsed as { message?: unknown; errors?: unknown };
+	take(canonicalDetail(record.message));
+	if (Array.isArray(record.errors)) {
+		for (const entry of record.errors) {
+			const item = entry as { resource?: unknown; field?: unknown; code?: unknown; message?: unknown } | null;
+			const code = cleanIdent(item?.code);
+			if (code !== null && KNOWN_ERROR_CODES.has(code)) {
+				const resource = cleanIdent(item?.resource) ?? "Pull request";
+				const field = cleanIdent(item?.field);
+				take(field ? `${resource}.${field}: ${code}` : `${resource}: ${code}`);
+			}
+			take(canonicalDetail(item?.message));
+		}
+	}
+	return out;
+}
+
+/** `response`'s Retry-After (seconds or a date), or the wait until its rate limit resets, in ms; null when it didn't say either. */
+function retryAfterMsOf(headers: Headers, now: number): number | null {
+	const after = headers.get("Retry-After");
+	if (after) {
+		const seconds = Number(after);
+		if (Number.isFinite(seconds)) return Math.max(0, Math.min(seconds * 1000, 3_600_000));
+		const date = Date.parse(after);
+		if (!Number.isNaN(date)) return Math.max(0, Math.min(date - now, 3_600_000));
+	}
+	const reset = Number(headers.get("x-ratelimit-reset"));
+	if (headers.get("x-ratelimit-remaining") === "0" && Number.isFinite(reset) && reset > 0) return Math.max(0, Math.min(reset * 1000 - now, 3_600_000));
+	return null;
+}
+
+function categoryOf(status: number | null, details: readonly string[], retryAfterMs: number | null): ProviderErrorCategory {
+	if (status === null) return "transient";
+	if (status === 429) return "rate_limit";
+	if (status === 403 && (retryAfterMs !== null || details.some((detail) => /rate limit|secondary limit|abuse detection/i.test(detail)))) return "rate_limit";
+	if (status === 400 || status === 409 || status === 422) return "validation";
+	if (status === 401 || status === 403 || status === 404) return "permission";
+	if (status === 408 || status >= 500) return "transient";
+	return "internal";
+}
+
+/**
+ * The `ProviderGitError` for a host's refusal of `operation`: classified
+ * from its status (and, for a 403, whether it is really rate limiting),
+ * with only sanitized structured details, its retry guidance and its
+ * request id carried. `bodyText` is the caller-read, already-capped body;
+ * it is parsed for its message fields only and never shown raw.
+ */
+export function providerGitError(input: { operation: string; provider: string; status: number | null; bodyText?: string | null; headers?: Headers; now?: number }): ProviderGitError {
+	const details = errorDetails(input.bodyText);
+	const retryAfterMs = input.headers ? retryAfterMsOf(input.headers, input.now ?? Date.now()) : null;
+	const category = categoryOf(input.status, details, retryAfterMs);
+	const rawId = input.headers?.get("x-request-id") ?? input.headers?.get("x-github-request-id") ?? null;
+	const requestId = rawId && /^[A-Za-z0-9_-]{1,64}$/.test(rawId) ? rawId : null;
+	const info: ProviderErrorInfo = { operation: input.operation, provider: input.provider, upstreamStatus: input.status, category, details, retryAfterMs, requestId };
+	const lead = input.status === null ? `${input.provider} couldn't be reached when ${input.operation}` : `${input.provider} answered HTTP ${input.status} when ${input.operation}`;
+	const first = details[0] && details[0] !== input.operation ? `: ${details[0]}` : "";
+	return new ProviderGitError(info, `${lead}${first}`);
+}
+
 
 const encoder = new TextEncoder();
 const latin1 = (bytes: Uint8Array) => String.fromCharCode(...bytes);
@@ -239,6 +411,35 @@ export async function listBranchesOverGit(fetchIt: Fetch, git: string, credentia
 	return branches;
 }
 
+/**
+ * A request body as bytes, refused past `max` while it is still arriving (never held whole first), whatever its length says.
+ */
+export async function readRequestBytesCapped(request: Request, max: number): Promise<Uint8Array> {
+	const tooLarge = () => new GitBrokerError(413, `git's request is larger than the ${max} bytes the broker takes`);
+	if (Number(request.headers.get("Content-Length") ?? 0) > max) throw tooLarge();
+	if (!request.body) return new Uint8Array(0);
+	const reader = request.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.byteLength;
+		if (total > max) {
+			await reader.cancel().catch(() => {});
+			throw tooLarge();
+		}
+		chunks.push(value);
+	}
+	const body = new Uint8Array(total);
+	let at = 0;
+	for (const chunk of chunks) {
+		body.set(chunk, at);
+		at += chunk.byteLength;
+	}
+	return body;
+}
+
 /** Reads at most `max` characters of a response's body, so a huge diff can't exhaust memory. */
 export async function readCapped(response: Response, max: number): Promise<string> {
 	const reader = response.body?.getReader();
@@ -258,6 +459,20 @@ export async function readCapped(response: Response, max: number): Promise<strin
 
 /** The most ref updates one receive-pack request may list before the broker stops reading. */
 const MAX_PUSH_COMMANDS = 100;
+
+/**
+ * Whether `bytes` is git remote-curl's authentication probe: one flush
+ * pkt-line (`0000`) and nothing else. When a push exceeds
+ * `http.postBuffer`, git sends this alone first to learn whether the
+ * credentials are accepted, then sends the real pack as a second request.
+ * It asks for no ref change, so a broker that has already authenticated the
+ * caller answers it with an empty result and forwards nothing. A flush
+ * followed by anything else is not a probe and is parsed (and refused) as
+ * the push it claims to be.
+ */
+export function isReceivePackAuthProbe(bytes: Uint8Array): boolean {
+	return bytes.length === 4 && bytes[0] === 0x30 && bytes[1] === 0x30 && bytes[2] === 0x30 && bytes[3] === 0x30;
+}
 
 export type PushCommand = { readonly old: string; readonly new: string; readonly ref: string };
 

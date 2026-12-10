@@ -1,7 +1,7 @@
 import { apiHeaders, GITHUB_API, type Fetch, type GitHubApp, RepoNotInstalledError } from "./github-app";
 import { checkBranch, GitBrokerError, listBranchesOverGit, readCapped, type RepoRef, parseRepoUrl, repoDefaultBranch } from "./broker";
 import { GitBrokerNotConfiguredError } from "./config";
-import { type GitAccess, type GitCredential, type GitProvider, GITHUB_INSTANCE, MAX_COMPARE_CHARS, type ProviderInstance, type PullRequestInput } from "./provider";
+import { type GitAccess, type GitCredential, type GitProvider, GITHUB_INSTANCE, MAX_COMPARE_CHARS, type ProviderInstance, providerGitError, type PullRequestInput } from "./provider";
 
 /**
  * github.com, through the deployment's GitHub App (./github-app.ts): every
@@ -140,8 +140,10 @@ export class GitHubProvider implements GitProvider {
 
 	async createPullRequest({ repo, head, base, title, body }: PullRequestInput): Promise<{ url: string; number: number }> {
 		// Opening a pull request needs `pull_requests: write`, which the push token doesn't have.
+		// Minting keeps its own sanitized error: it is never folded into the host-refusal contract below.
 		if (!this.#app) throw new GitBrokerNotConfiguredError();
 		const credential = { token: (await this.#app.installationToken(repo, "pull_request")).token };
+		const operation = `opening a pull request on ${repo.fullName}`;
 		let response: Response;
 		try {
 			response = await this.#fetch(`${GITHUB_API}/repos/${repo.owner}/${repo.name}/pulls`, {
@@ -152,11 +154,14 @@ export class GitHubProvider implements GitProvider {
 				signal: AbortSignal.timeout(30_000),
 			});
 		} catch {
-			throw new GitBrokerError(502, "GitHub couldn't be reached");
+			throw providerGitError({ operation, provider: this.instance.label, status: null });
 		}
 		let made: unknown;
 		if (response.ok) made = await response.json();
 		else {
+			// Read the refusal once, capped, and classify it before any recovery: if no verified
+			// duplicate is found, this (sanitized) refusal is what the caller sees.
+			const refusal = providerGitError({ operation, provider: this.instance.label, status: response.status, bodyText: await readCapped(response, 16_384).catch(() => null), headers: response.headers });
 			// 422 is also GitHub's answer when a pull request from the branch is open already: find it, so asking again is the same pull request.
 			if (response.status === 422) {
 				try {
@@ -165,13 +170,25 @@ export class GitHubProvider implements GitProvider {
 						redirect: "manual",
 						signal: AbortSignal.timeout(30_000),
 					});
-					if (listed.ok) made = ((await listed.json()) as unknown[])[0];
+					if (listed.ok) {
+						const open = (await listed.json()) as unknown[];
+						// Adopt only a pull request verified to be this repository's open one, from this head into this base.
+						made = Array.isArray(open) ? open.find((pull) => isOpenPullRequest(pull, repo, head, base, this.repoUrl(repo))) : undefined;
+					}
 				} catch {}
 			}
-			if (!made) throw new GitBrokerError(502, `GitHub answered HTTP ${response.status} when opening a pull request on ${repo.fullName}`);
+			if (!made) throw refusal;
 		}
 		const { html_url: url, number } = made as { html_url?: unknown; number?: unknown };
-		if (typeof url !== "string" || typeof number !== "number") throw new GitBrokerError(502, "GitHub's pull request answer was malformed");
+		if (typeof url !== "string" || url === "" || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) throw new GitBrokerError(502, "GitHub's pull request answer was malformed");
 		return { url, number };
 	}
+}
+
+/** Whether `pull` is verifiably `repo`'s open pull request from `head` into `base`: same-repository head and base, open, and its own URL. */
+function isOpenPullRequest(pull: unknown, repo: RepoRef, head: string, base: string, repoUrl: string): boolean {
+	const record = pull as { number?: unknown; state?: unknown; html_url?: unknown; head?: { ref?: unknown; repo?: { full_name?: unknown } }; base?: { ref?: unknown; repo?: { full_name?: unknown } } } | null;
+	if (!record || typeof record.number !== "number" || !Number.isSafeInteger(record.number) || record.number < 1 || record.state !== "open") return false;
+	const sameRepo = (name: unknown) => typeof name === "string" && name.toLowerCase() === repo.fullName.toLowerCase();
+	return sameRepo(record.head?.repo?.full_name) && sameRepo(record.base?.repo?.full_name) && record.head?.ref === head && record.base?.ref === base && record.html_url === `${repoUrl}/pull/${record.number}`;
 }

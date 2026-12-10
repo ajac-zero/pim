@@ -1,5 +1,5 @@
 import { dispatch, type Route } from "@pim/shared/http";
-import { type BrokerClaims, brokerKey, checkPushScope, GitBrokerError, MAX_PUSH_BYTES, parseAdvertisement, parseReceivePackRequest, type RepoRef, repoRef, issueBrokerToken, verifyBrokerToken, ZERO } from "./broker";
+import { type BrokerClaims, brokerKey, checkPushScope, GitBrokerError, isReceivePackAuthProbe, MAX_PUSH_BYTES, parseAdvertisement, parseReceivePackRequest, readRequestBytesCapped, type RepoRef, repoRef, issueBrokerToken, verifyBrokerToken, ZERO } from "./broker";
 import { GiteaNotConnectedError } from "./gitea-connection";
 import { type Fetch, GitHubApp } from "./github-app";
 import { GitHubProvider } from "./github-provider";
@@ -149,31 +149,9 @@ async function credentials(provider: GitProvider, repo: RepoRef, access: "read" 
 	}
 }
 
-/** `request`'s body, refused past `max` bytes, whatever its length says. */
+/** `request`'s body, refused past `max` bytes while it arrives, whatever its length says. */
 async function readCapped(request: Request, max: number): Promise<Uint8Array> {
-	const tooLarge = () => new GitBrokerError(413, `git's request is larger than the ${max} bytes the broker takes`);
-	if (Number(request.headers.get("Content-Length") ?? 0) > max) throw tooLarge();
-	if (!request.body) return new Uint8Array(0);
-	const reader = request.body.getReader();
-	const chunks: Uint8Array[] = [];
-	let total = 0;
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		total += value.byteLength;
-		if (total > max) {
-			await reader.cancel();
-			throw tooLarge();
-		}
-		chunks.push(value);
-	}
-	const body = new Uint8Array(total);
-	let at = 0;
-	for (const chunk of chunks) {
-		body.set(chunk, at);
-		at += chunk.byteLength;
-	}
-	return body;
+	return readRequestBytesCapped(request, max);
 }
 
 /** Asks GitHub for `path` of `repo`'s smart HTTP service and passes the answer on, up to the size cap. */
@@ -279,6 +257,10 @@ async function receivePack(deps: GitBrokerDeps, admitted: { repo: RepoRef; claim
 		if (error instanceof GitBrokerError && error.status === 413) throw new GitBrokerError(413, `The push is larger than the ${max} bytes the broker takes from a workspace`);
 		throw error;
 	}
+	// git's exact 4-byte authentication probe (see isReceivePackAuthProbe): the caller is already
+	// admitted above (a live push token for this repository), and the probe asks for no ref change,
+	// so it is answered empty here: nothing forwarded upstream and no push recorded.
+	if (isReceivePackAuthProbe(body)) return new Response(new Uint8Array(0), { status: 200, headers: { "Content-Type": "application/x-git-receive-pack-result" } });
 	const { commands, capabilities } = parseReceivePackRequest(body);
 	const branch = claims.pushBranch!;
 	const ref = `refs/heads/${branch}`;

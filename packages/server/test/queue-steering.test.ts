@@ -2,7 +2,8 @@
 // shows what is queued, the sessions' summary counts it, and the person can edit, cancel or steer a queued message until the agent has read it. A long tool call (a fetch
 // the test holds) keeps the agent busy on the real stack: Gate, Runner, Live and the faux model.
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxProvider } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";

@@ -16,7 +16,7 @@ import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { Actor } from "@pim/forge/authz";
 import { BRANCH_OR_COMMIT, COMMIT, MAX_DIFF_CHARS, MAX_TEST_RUNS, brief, diffText, latestTests, listing, testRun, threadArg } from "./coding-tools.ts";
 import type { RelayBus } from "@pim/app/relay";
-import { computerTools } from "./computer-tools.ts";
+import { computerTools, isOutpostToolName } from "./computer-tools.ts";
 import { type ImageSources, imageTools } from "./image-tools.ts";
 import { diffViaForge, runTestsViaForge, viaForge } from "./runner-forge-proxy.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
@@ -169,37 +169,37 @@ export const TEMPORARY_HIDDEN: readonly string[] = ["note", "recall", "zoom", "f
 export const ADMIN_EXTENSION = "pim-admin";
 
 /**
- * The tools the model is not offered upfront: those of a group a chat seldom needs. They are found with `tool_search`, which offers them from the next request on, and `codemode` scripts call them
- * at any time. Everything an agent uses in most chats stays offered (memory, files and the shell, skills, `fetch_url`, delegation, connectors), as do the few tools of a guest.
+ * @deprecated Kept for backwards compatibility with callers that check which tools were historically specialized.
+ * All Pim agent tools now run behind the `codemode` gateway (`callers: ["tools"]`) rather than direct model schemas.
  */
-const DEFERRED_PREFIXES = ["hostops_", "admin_", "ui_", "coding_", "desktop_", "browser_", "canvas_", "app_"];
+const DEFERRED_PREFIXES = ["hostops_", "admin_", "ui_", "coding_", "desktop_", "browser_", "outpost_", "canvas_", "app_"];
 const DEFERRED_TOOLS = new Set(["pim_diagnostics", "pim_health", "trigger", "trigger_computer_grant", "generate_image", "create_agent", "update_agent", "read_chat", "move_memory", "create_memory_scope", "share_memory_scope", "find_connector", "list_connectors", "connect_connector", "manage_connectors", "add_custom_connector", "http_request"]);
 export const isDeferred = (tool: string): boolean => DEFERRED_TOOLS.has(tool) || DEFERRED_PREFIXES.some((prefix) => tool.startsWith(prefix));
 
-/** A namespace of `codemode` (the tools an extension brings), and which tools are in it. The description is what the model reads of it in the prompt, even while its tools are not offered. */
+/** A namespace of `codemode` (the tools an extension brings), and which tools are in it. The description is what the model reads of it in the prompt. */
 type ToolGroup = { name: string; description: string; owns: (tool: string) => boolean };
 const exactly = (...names: string[]) => (tool: string) => names.includes(tool);
 const prefixed = (...prefixes: string[]) => (tool: string) => prefixes.some((prefix) => tool.startsWith(prefix));
 export const TOOL_GROUPS: readonly ToolGroup[] = [
-	{ name: "files", description: "The person's files and shell: read, list, find, search, write, edit and delete files, and run commands on their computer.", owns: (tool) => tool === "shell" || tool.startsWith("file_") },
+	{ name: "files", description: "Pim-managed files under /workspace: read, list, find, search, write, edit and delete files (always available in Pim, never silently routed to an Outpost).", owns: prefixed("file_") },
+	{ name: "outpost", description: "Paired Outpost devices (accessed exclusively via withOutpostContext(name, async (outpost) => ...) and listOutposts()): device-bound files, shell, desktop, browser, and backend apps. Fails offline with no cloud fallback.", owns: isOutpostToolName },
 	{ name: "memory", description: "Long-term memory: keep, recall, open, forget and move memories, and make or share the scopes they are kept in.", owns: exactly("note", "recall", "zoom", "forget", "move_memory", "create_memory_scope", "share_memory_scope") },
 	{ name: "skills", description: "Skills a connector publishes: read one and its files. The person's own skills are files in /workspace/skills.", owns: exactly("read_skill", "read_skill_file") },
 	{ name: "connectors", description: "The person's connectors: see the tools of the ones they have and call them, find, connect, add and manage connectors.", owns: exactly("connector_tools", "connector_call", "find_connector", "list_connectors", "connect_connector", "manage_connectors", "add_custom_connector") },
 	{ name: "web", description: "The web: fetch a page as text, and make HTTP requests that change something (asked first).", owns: exactly("fetch_url", "http_request") },
 	{ name: "coding", description: "Coding threads: start a coding agent on a Git repository, read what it did, steer it and stop it.", owns: prefixed("coding_") },
-	{ name: "browser", description: "A browser on the person's computer: open pages, read them, click, type, upload, take screenshots.", owns: prefixed("browser_") },
-	{ name: "desktop", description: "The person's desktop: look at the screen, read what is on it, act on it.", owns: prefixed("desktop_") },
-	{ name: "apps", description: "Apps the person uses and the canvas beside the chat: deploy, inspect and stop an app; open files and apps in the canvas and read what is selected.", owns: prefixed("app_", "canvas_") },
-	{ name: "triggers", description: "Triggers: run an agent on a schedule, when a connector reports something, or when something happens on the person's computer.", owns: exactly("trigger", "trigger_computer_grant") },
+	{ name: "apps", description: "Apps the person uses and the canvas beside the chat: list backend apps; open Pim files and static apps in the canvas and read what is selected.", owns: (tool) => tool === "app_backends" || tool.startsWith("canvas_") },
+	{ name: "triggers", description: "Triggers: run an agent on a schedule, when a connector reports something, or when something happens on an Outpost.", owns: exactly("trigger", "trigger_computer_grant") },
 	{ name: "agents", description: "The person's other agents: hand one a task, make an agent, change an agent.", owns: exactly("delegate", "create_agent", "update_agent") },
 	{ name: "chat", description: "This chat and others: read another chat, mark this one Done, draw an image, read what the person set in a ui block of your reply, email the person.", owns: exactly("read_chat", "mark_done", "mark_task_chats_done", "generate_image", "ui_state", "email_me") },
 	{ name: "admin", description: "Running this Pim (the admin's agents only): its admin API, its app's own routes, diagnostics and health.", owns: (tool) => (ADMIN_TOOL_NAMES as readonly string[]).includes(tool) },
 ];
 const groupOf = (tool: string) => TOOL_GROUPS.find((group) => group.owns(tool));
 const nameOf = (tool: ToolRegistration) => (tool as unknown as { name: string }).name;
+const ALL_GROUP_EXTENSIONS = TOOL_GROUPS.map((g) => `pim-${g.name}`);
 
 const kinds = new Map<string, { at: number; limits: ToolLimits }>();
-type ToolLimits = { /** The only tools the chat has, or null when it has all of its owner's. */ allowed: Set<string> | null; /** Tools this chat does not have: they are left out of what the model is offered, of what `tool_search` finds and of what `codemode` scripts call, and a call that gets here anyway is refused. */ hidden: readonly string[]; /** Extensions the chat does not have at all, so their namespaces are not listed to the model either. */ hiddenExtensions: readonly string[] };
+type ToolLimits = { /** The only tools the chat has, or null when it has all of its owner's. */ allowed: Set<string> | null; /** Tools this chat does not have: they are left out of `codemode` discovery and execution, and a call that gets here anyway is refused. */ hidden: readonly string[]; /** Extensions the chat does not have at all, so their namespaces are not listed to the model either. */ hiddenExtensions: readonly string[] };
 
 /** The tools a chat is limited to, or has none of. Read fresh each half minute, so a role change or a deleted chat takes effect soon. */
 export async function chatToolLimits(app: App, ownerId: string, chat: string | null): Promise<ToolLimits> {
@@ -211,13 +211,42 @@ export async function chatToolLimits(app: App, ownerId: string, chat: string | n
 		chat: chat ? (await tx.query("SELECT kind, agent_id, ephemeral_agent IS NOT NULL AS temporary, EXISTS (SELECT 1 FROM pim_app.tasks WHERE task_chat = $1) AS task, EXISTS (SELECT 1 FROM pim_app.visit_links WHERE chat = $1) AS visiting FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0] as { kind: string; agent_id: string | null; temporary: boolean; task: boolean; visiting: boolean } | undefined : undefined,
 	}));
 	const kind = row.chat?.kind;
+	const isGuest = row.role === "guest";
+	const isVisit = kind === "visit";
 	// The deployment's tools are offered to the agents of an admin alone, in chats of their own (`operatorRefusal`, which also refuses the calls of anyone else), and the guest's tools to a guest and to a chat that is a visit to someone's space.
-	const operator = !row.chat?.task && (await operatorRefusal(app, ownerId, { kind: "agent", ownerId: OwnerId.parse(ownerId), agentId: row.chat?.agent_id ?? "pim" })) === null;
-	const hidden = [...(kind === "task" ? WORKER_HIDDEN : []), ...(row.chat?.temporary ? TEMPORARY_HIDDEN : []), ...(operator ? [] : [...ADMIN_TOOL_NAMES, ...HOSTOPS_TOOL_NAMES]), ...(row.role === "guest" || kind === "visit" || row.chat?.visiting ? [] : GUEST_CALL_TOOLS)];
-	const limits: ToolLimits = { allowed: row.role === "guest" ? GUEST_TOOLS : kind === "visit" ? VISIT_TOOLS : null, hidden, hiddenExtensions: operator ? [] : [ADMIN_EXTENSION, HOSTOPS_EXTENSION] };
+	const operator = !isGuest && !isVisit && !row.chat?.task && (await operatorRefusal(app, ownerId, { kind: "agent", ownerId: OwnerId.parse(ownerId), agentId: row.chat?.agent_id ?? "pim" })) === null;
+	const hiddenSet = new Set<string>([
+		...(kind === "task" ? WORKER_HIDDEN : []),
+		...(row.chat?.temporary ? TEMPORARY_HIDDEN : []),
+		...(operator ? [] : [...ADMIN_TOOL_NAMES, ...HOSTOPS_TOOL_NAMES]),
+		...(isGuest || isVisit || row.chat?.visiting ? [] : GUEST_CALL_TOOLS),
+	]);
+	const hiddenExtSet = new Set<string>(operator ? [] : [ADMIN_EXTENSION, HOSTOPS_EXTENSION]);
+	if (isGuest) {
+		// Guests only have memory + clock + guest_tools/guest_call: hide every other namespace and non-allowed memory scope tools.
+		for (const ext of ALL_GROUP_EXTENSIONS) if (ext !== "pim-memory") hiddenExtSet.add(ext);
+		hiddenSet.add("create_memory_scope");
+		hiddenSet.add("share_memory_scope");
+	} else if (isVisit) {
+		// Visits only have current_time: hide every tool namespace and guest_tools/guest_call.
+		for (const ext of ALL_GROUP_EXTENSIONS) hiddenExtSet.add(ext);
+		for (const t of GUEST_CALL_TOOLS) hiddenSet.add(t);
+	}
+	const limits: ToolLimits = { allowed: isGuest ? GUEST_TOOLS : isVisit ? VISIT_TOOLS : null, hidden: [...hiddenSet], hiddenExtensions: [...hiddenExtSet] };
 	if (kinds.size > 5000) kinds.clear();
 	kinds.set(key, { at: Date.now(), limits });
 	return limits;
+}
+
+/** Resolves the effective principal of a chat (the agent answering in it, or the delegated task principal). */
+export async function chatPrincipal(app: App, ownerId: string, chat: string | null): Promise<Principal> {
+	const owner = OwnerId.parse(ownerId);
+	if (!chat) return { kind: "agent", ownerId: owner, agentId: "pim" };
+	const row = await app.db.owner(ownerId, async (tx) => ({
+		task: (await tx.query("SELECT task_id FROM pim_app.tasks WHERE task_chat = $1", [chat])).rows[0]?.task_id as string | undefined,
+		agent: (await tx.query("SELECT agent_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0]?.agent_id as string | null | undefined,
+	}));
+	return row.task ? app.conversations.taskPrincipal(ownerId, row.task) : { kind: "agent", ownerId: owner, agentId: row.agent ?? "pim" };
 }
 
 const toolsAllowed = async (app: App, ownerId: string, chat: string | null) => (await chatToolLimits(app, ownerId, chat)).allowed;
@@ -584,10 +613,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 			return run(args, api, context);
 		} };
 	}) as unknown as ToolRegistration[];
-	const registered = guarded.map((t) => {
-		const tool = stoppable(t, deps.toolTimeoutMs);
-		return isDeferred(nameOf(tool)) ? ({ ...tool, deferred: true } as ToolRegistration) : tool;
-	});
+	const registered = guarded.map((t) => stoppable(t, deps.toolTimeoutMs));
 	// One extension for each group of tools, so `codemode` lists them by namespace; the first holds the tools of no group, the prompt's sections and the reply hook.
 	return [
 		defineExtension({ name: "pim", tools: registered.filter((t) => !groupOf(nameOf(t))), sections: [...sections, ...connectors.sections], hooks: [replyHook({ ownerId, runtime, app: deps.app, fetch: deps.fetch, publicUrl, chatOf: deps.chatOf, principalOf })] }),

@@ -95,6 +95,7 @@ export interface FunctionCallOutputItem {
   call_id: string;
   output: string | ContentPart[];
   status?: ItemStatus;
+  details?: Record<string, unknown>;
 }
 
 export interface ReasoningItem {

@@ -263,21 +263,29 @@ export class Apps {
 		});
 	}
 
-	/** A version's backend is running: it is the version the app's address opens from now on, and who may open it is what its manifest says. */
-	async backendRan(p: Principal, id: string, version: number, access: Access): Promise<void> {
+	/** A version's backend is running on `computerId` (when given): it is the version and Outpost the app's address opens from now on. */
+	async backendRan(p: Principal, id: string, version: number, access: Access, computerId?: string | null): Promise<void> {
 		await this.db.owner(p.ownerId, async (tx) => {
-			await tx.query("UPDATE pim_app.artifacts SET backend_version = $2, access = $3, circles = CASE WHEN $3 = 'shared' THEN circles ELSE '{}' END, updated_at = now() WHERE id = $1", [id, version, access === "owner" ? "private" : access === "circles" ? "shared" : "public"]);
+			await tx.query(
+				"UPDATE pim_app.artifacts SET backend_version = $2, access = $3, circles = CASE WHEN $3 = 'shared' THEN circles ELSE '{}' END, backend_computer_id = coalesce($4, backend_computer_id), updated_at = now() WHERE id = $1",
+				[id, version, access === "owner" ? "private" : access === "circles" ? "shared" : "public", computerId ?? null],
+			);
 		});
 	}
 
-	/** The version whose backend was run last (null for one never run) and who may open it. */
-	async backendOf(p: Principal, id: string): Promise<{ version: number | null; access: Access; label: string | null }> {
+	/** The version whose backend was run last (null for one never run), who may open it, and which Outpost it is bound to (if recorded). */
+	async backendOf(p: Principal, id: string): Promise<{ version: number | null; access: Access; label: string | null; computerId: string | null }> {
 		await this.authz.enforce(p, "api:read");
 		return this.db.owner(p.ownerId, async (tx) => {
-			const a = (await tx.query("SELECT kind, backend_version, access, label FROM pim_app.artifacts WHERE id = $1", [id])).rows[0];
+			const a = (await tx.query("SELECT kind, backend_version, access, label, backend_computer_id FROM pim_app.artifacts WHERE id = $1", [id])).rows[0];
 			if (!a) throw new NotFoundError("No such app");
 			if (a.kind !== "backend") throw new BadRequestError(`${id} is not an app with a backend.`);
-			return { version: a.backend_version as number | null, access: a.access === "public" ? "public" : a.access === "shared" ? "circles" : "owner", label: a.label as string | null };
+			return {
+				version: a.backend_version as number | null,
+				access: a.access === "public" ? "public" : a.access === "shared" ? "circles" : "owner",
+				label: a.label as string | null,
+				computerId: (a.backend_computer_id as string | null | undefined) ?? null,
+			};
 		});
 	}
 
@@ -291,7 +299,7 @@ export class Apps {
 	}
 
 	/** Checks a hosted token and the owner's account: a suspended owner's app does not run (403), a deleted one's is gone (410). */
-	async authorizeHosted(ownerId: string, id: string, token: string, now = new Date()): Promise<{ manifest: { backend: { command: string }; access: Access } }> {
+	async authorizeHosted(ownerId: string, id: string, token: string, now = new Date()): Promise<{ manifest: { backend: { command: string }; access: Access }; computerId: string | null }> {
 		const flow = await this.signin.flow<{ owner: string; app: string }>(token, "hosted", { now });
 		if (!flow || flow.owner !== ownerId || flow.app !== id) throw new NotFoundError();
 		return this.#runnable(ownerId, id);
@@ -302,15 +310,18 @@ export class Apps {
 		return this.db.owner(ownerId, async (tx) => {
 			const ref = await this.#ref(tx, id);
 			if (ref.kind !== "backend") throw new NotFoundError();
-			return { manifest: parseManifest(ref.files[MANIFEST_FILE]!) };
+			const row = (await tx.query("SELECT backend_computer_id FROM pim_app.artifacts WHERE id = $1", [id])).rows[0] as { backend_computer_id?: string | null } | undefined;
+			return { manifest: parseManifest(ref.files[MANIFEST_FILE]!), computerId: row?.backend_computer_id ?? null };
 		});
 	}
 
-	/** An app by its own label (`<label>.<apps-origin>`): who owns it and how it is shared. */
+	/** An app by its own label (`<label>.<apps-origin>`): who owns it, how it is shared, and which Outpost runs its backend. */
 	async byLabel(label: string) {
 		return this.db.lookup(label, async (tx) => {
-			const a = (await tx.query("SELECT id, owner_id, access, circles FROM pim_app.artifacts WHERE label = $1", [label])).rows[0];
-			return a ? { id: a.id as string, ownerId: a.owner_id as string, access: a.access as string, circles: a.circles as string[] } : null;
+			const a = (await tx.query("SELECT id, owner_id, access, circles, backend_computer_id FROM pim_app.artifacts WHERE label = $1", [label])).rows[0];
+			return a
+				? { id: a.id as string, ownerId: a.owner_id as string, access: a.access as string, circles: a.circles as string[], computerId: (a.backend_computer_id as string | null | undefined) ?? null }
+				: null;
 		});
 	}
 

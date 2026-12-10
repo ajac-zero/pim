@@ -101,6 +101,14 @@ function languageOf(path: string): CodeLanguage {
   return "text";
 }
 
+/** Internal routing/durable-task metadata hidden from raw approval argument fields. */
+const INTERNAL_APPROVAL_KEYS = new Set([
+  "outpostId",
+  "outpostIncarnation",
+  "taskId",
+  "callId",
+]);
+
 export function approvalView(
   approval: Pick<Approval, "id" | "action" | "args" | "summary">,
 ): ApprovalView {
@@ -141,8 +149,9 @@ export function approvalView(
   const fields = isRecord(args)
     ? Object.entries(args)
         .filter(
-          ([, value]) =>
+          ([name, value]) =>
             value !== undefined &&
+            !INTERNAL_APPROVAL_KEYS.has(name) &&
             !(typeof value === "string" && summary.includes(value)),
         )
         .flatMap(([name, value]): ApprovalField[] =>

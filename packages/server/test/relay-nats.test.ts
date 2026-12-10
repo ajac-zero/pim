@@ -277,4 +277,127 @@ real("the Relay across processes, over NATS", () => {
 		expect((await http(hostedPath)).status).toBe(501);
 		await expect(files.call("file_read", { path: "/a" })).rejects.toMatchObject({ name: "CapabilityUnavailableError" });
 	});
+
+	it("routes two active Outposts on distinct holder replicas over target-addressed NATS subjects without cross-kicking or ambiguous fallback", async () => {
+		const session = await admin.identity.createSession(ownerId);
+		const api = (path: string, init: RequestInit = {}) =>
+			http(path, { ...init, headers: { authorization: `Bearer ${session}`, ...(init.body ? { "content-type": "application/json" } : {}), ...(init.headers as object) } });
+
+		// Unpair legacy default first so only the two explicitly paired Outposts exist.
+		await admin.relay.unpair(principal);
+		const alpha = await admin.relay.pairOutpost(principal, "Alpha", 2);
+		const beta = await admin.relay.pairOutpost(principal, "Beta", 2);
+		expect(relaySubjects.rpc(ownerId, alpha.computerId)).toBe(`pim.v2.relay.${ownerId}.${alpha.computerId}.rpc`);
+
+		const alphaConn = await new FakeComputer(relay.host.port, alpha.token, "alpha-host").connect();
+		const betaConn = await new FakeComputer(gate.host.port, beta.token, "beta-host").connect();
+		computers.push(alphaConn, betaConn);
+		alphaConn.handlers.set("shell", () => ({ stdout: "from-alpha", code: 0 }));
+		alphaConn.handlers.set("pty_open", () => ({ id: "pty-alpha" }));
+		betaConn.handlers.set("shell", () => ({ stdout: "from-beta", code: 0 }));
+		betaConn.handlers.set("pty_open", () => ({ id: "pty-beta" }));
+
+		const remoteAlpha = await until("Alpha reachable via NATS", () => acquireRemote(bus(), ownerId, "shell", { computerId: alpha.computerId }).catch(() => undefined));
+		const remoteBeta = await until("Beta reachable via NATS", () => acquireRemote(bus(), ownerId, "shell", { computerId: beta.computerId }).catch(() => undefined));
+		expect(await remoteAlpha.call("shell", { command: "id" })).toEqual({ stdout: "from-alpha", code: 0 });
+		expect(await remoteBeta.call("shell", { command: "id" })).toEqual({ stdout: "from-beta", code: 0 });
+		expect(alphaConn.closed).toBeNull();
+		expect(betaConn.closed).toBeNull();
+
+		// Stale incarnation fails closed with 409 on target-addressed RPC.
+		await expect(acquireRemote(bus(), ownerId, "shell", { computerId: alpha.computerId, incarnation: "inc_stale" })).rejects.toMatchObject({ status: 409 });
+
+		// Untargeted terminal/browser routes refuse ambiguous multi-Outpost spaces with 409; explicit ?outpost= binds strictly.
+		const ambigTerm = await api("/api/computer/terminal", { method: "POST", body: JSON.stringify({ cols: 80, rows: 24 }) });
+		expect(ambigTerm.status).toBe(409);
+		expect(((await ambigTerm.json()) as { error?: string }).error).toBe("ambiguous_outpost");
+		const targetedTerm = await api(`/api/computer/terminal?outpost=${encodeURIComponent("Alpha")}`, { method: "POST", body: JSON.stringify({ cols: 80, rows: 24 }) });
+		expect(targetedTerm.status).toBe(200);
+		expect(await targetedTerm.json()).toEqual({ id: "pty-alpha" });
+		const ambigBrowser = await api("/api/browser");
+		expect(ambigBrowser.status).toBe(409);
+		expect(((await ambigBrowser.json()) as { error?: string }).error).toBe("ambiguous_outpost");
+		const targetedBrowser = await api(`/api/browser?outpost=${encodeURIComponent(beta.computerId)}`);
+		expect(targetedBrowser.status).toBe(200);
+
+		// Computer trigger grant refuses ambiguous untargeted requests and binds cleanly when outpost is named.
+		const trig = await admin.triggers.create(principal, {
+			spec: {
+				version: 1,
+				owningAgentId: "main",
+				originChatId: "c_1",
+				label: "Poll check",
+				instruction: "Report",
+				source: { kind: "poll", command: "echo ok", intervalMs: 60_000 },
+				condition: { when: { op: "exists", path: ["ok"] } },
+				destination: { type: "new_chat" },
+			},
+		});
+		const ambigGrant = await api(`/api/triggers/${trig.id}/computer-grant`, { method: "POST", body: JSON.stringify({}) });
+		expect(ambigGrant.status).toBe(409);
+		expect(((await ambigGrant.json()) as { error?: string }).error).toBe("ambiguous_outpost");
+		const okGrant = await api(`/api/triggers/${trig.id}/computer-grant`, { method: "POST", body: JSON.stringify({ outpost: "Beta" }) });
+		expect(okGrant.status).toBe(200);
+
+		// Legacy pair/unpair manages only the legacy slot and leaves Alpha, Beta, and outpost_shell permission intact.
+		const permPut = await api("/api/permissions", { method: "PUT", body: JSON.stringify({ tool: "outpost_shell", permission: "ask" }) });
+		expect(permPut.status).toBe(200);
+		const legacyPair = await api("/api/computer", { method: "POST", body: JSON.stringify({ name: "LegacySlot" }) });
+		expect(legacyPair.status).toBe(201);
+		const legacyUnpair = await api("/api/computer", { method: "DELETE" });
+		expect(legacyUnpair.status).toBe(200);
+		expect(alphaConn.closed).toBeNull();
+		expect(betaConn.closed).toBeNull();
+		expect(await remoteAlpha.call("shell", { command: "still-up" })).toEqual({ stdout: "from-alpha", code: 0 });
+		expect(await remoteBeta.call("shell", { command: "still-up" })).toEqual({ stdout: "from-beta", code: 0 });
+		const permsAfter = ((await (await api("/api/permissions")).json()) as { tools: { tool: string; permission: string }[] }).tools;
+		expect(permsAfter.find((t) => t.tool === "outpost_shell")?.permission).toBe("ask");
+
+		// Reconnecting Alpha replaces ONLY Alpha's older socket (4409); Beta is untouched.
+		const alphaReconnect = await new FakeComputer(gate.host.port, alpha.token, "alpha-reconnected").connect();
+		computers.push(alphaReconnect);
+		await until("Alpha old connection replaced", () => MESSAGE(4409)(alphaConn));
+		expect(betaConn.closed).toBeNull();
+
+		// Revoking Alpha leaves Beta online and usable.
+		await admin.relay.unpairOutpost(principal, alpha.computerId);
+		expect(await remoteBeta.call("shell", { command: "after-alpha-revoked" })).toEqual({ stdout: "from-beta", code: 0 });
+		alphaReconnect.ws.close();
+		betaConn.ws.close();
+	});
+
+	it("preserves a pre-upgrade managed PimOS computer across 0276/0727 upgrade SQL and legacy pair/unpair alongside remote-holder Outposts", async () => {
+		// Simulate a pre-upgrade managed PimOS row (`machine IS NOT NULL` backfilled with `is_legacy_default = true`).
+		const managedId = "pc_managed_upgrade";
+		const consumer = await admin.identity.issueConsumer(ownerId, "computer", { label: "pimos-ada", scopes: ["computer:connect"], metadata: { computerId: managedId, machine: "pimos-ada" } });
+		await admin.db.owner(ownerId, async (tx) => {
+			await tx.query("INSERT INTO pim_app.computers (id, owner_id, name, protocol, consumer_id, machine, is_legacy_default) VALUES ($1,$2,$3,2,$4,$5,true)", [managedId, ownerId, "pimos-ada", consumer.id, "pimos-ada"]);
+		});
+		const managedConn = await new FakeComputer(relay.host.port, consumer.token, "pimos-ada").connect();
+		computers.push(managedConn);
+		managedConn.handlers.set("shell", () => ({ stdout: "pimos-alive", code: 0 }));
+
+		// Run the 0727 upgrade SQL (idempotent) to flip managed rows to is_legacy_default = false.
+		await d.stack.admin.query("UPDATE pim_app.computers SET is_legacy_default = false WHERE machine IS NOT NULL AND is_legacy_default = true");
+
+		// Also pair an additional Outpost on gate.
+		const extra = await admin.relay.pairOutpost(principal, "MacBook", 2);
+		const extraConn = await new FakeComputer(gate.host.port, extra.token, "macbook").connect();
+		computers.push(extraConn);
+
+		// Legacy pair() and unpair() must NEVER revoke the upgraded managed PimOS row, its consumer, or its live remote socket.
+		await admin.relay.pair(principal, "TempLegacy", 2);
+		await admin.relay.unpair(principal);
+
+		const managedRow = (await d.stack.admin.query("SELECT id, revoked_at, is_legacy_default FROM pim_app.computers WHERE id = $1", [managedId])).rows[0];
+		expect(managedRow).toMatchObject({ id: managedId, revoked_at: null, is_legacy_default: false });
+		const managedConsumer = (await d.stack.admin.query("SELECT revoked_at FROM pim_app.token_consumers WHERE id = $1", [consumer.id])).rows[0];
+		expect(managedConsumer.revoked_at).toBeNull();
+		expect(managedConn.closed).toBeNull();
+
+		const remoteManaged = await acquireRemote(bus(), ownerId, "shell", { computerId: managedId });
+		expect(await remoteManaged.call("shell", { command: "uname" })).toEqual({ stdout: "pimos-alive", code: 0 });
+		managedConn.ws.close();
+		extraConn.ws.close();
+	});
 });

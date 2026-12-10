@@ -56,8 +56,9 @@ export function attachSockets(server: Server, app: App, options: GateOptions = {
 				const host = (req.headers.host ?? "").split(":")[0] ?? "";
 				if (hostedPath || (appsHost && host.endsWith(`.${appsHost}`))) {
 					const target = await authorizeAppSocket(app, req, url, hostedPath, appsHost ? host.slice(0, -(appsHost.length + 1)) : null);
-					await app.relay.acquire(target.ownerId, "hosted app backend");
-					wss.handleUpgrade(req, socket, head, (ws) => void proxyAppSocket(app, target, ws));
+					const link = await app.relay.acquire(target.ownerId, "hosted app backend", target.computerId ? { computerId: target.computerId } : undefined);
+					const pinned: AppTarget = { ...target, ...(link.computerId ? { computerId: link.computerId } : {}) };
+					wss.handleUpgrade(req, socket, head, (ws) => void proxyAppSocket(app, pinned, ws));
 					return;
 				}
 				if (url.pathname === NOTES_LIVE) return refuse(socket, 410, "migration_needed: Open the retained note read-only and migrate it to computer files");
@@ -68,12 +69,16 @@ export function attachSockets(server: Server, app: App, options: GateOptions = {
 				await app.identity.authz.enforce(p, "api:read");
 				// The desktop takes input as if at the computer itself: only the person, signed in in their browser, uses it.
 				if (url.pathname === COMPUTER_SCREEN) await app.identity.authz.enforce(p, "computer:screen");
-				// Before upgrading: no computer, in this process or any other, is a clean refusal.
-				if (url.pathname === COMPUTER_SCREEN) await app.relay.acquire(p.ownerId, "desktop_screen");
-				if (url.pathname === BROWSER_LIVE) await app.relay.acquire(p.ownerId, "browser_live");
+				// Before upgrading: bind to explicit `?outpost=` when provided, or deterministic default; ambiguous multi-device Outposts are refused with 409.
+				const capability = url.pathname === COMPUTER_SCREEN ? "desktop_screen" : "browser_live";
+				const outpostParam = url.searchParams.get("outpost");
+				const acquired = outpostParam
+					? (await app.relay.resolveOutpost(p, outpostParam, capability)).computer
+					: await app.relay.acquire(p.ownerId, capability);
+				const pinnedTarget = { ...(acquired.computerId ? { computerId: acquired.computerId } : {}), ...(acquired.incarnation ? { incarnation: acquired.incarnation } : {}) };
 				wss.handleUpgrade(req, socket, head, (ws) => {
-					if (url.pathname === COMPUTER_SCREEN) void viewScreen(app, p, ws, url);
-					else if (url.pathname === BROWSER_LIVE) void viewBrowser(app, p, ws, url);
+					if (url.pathname === COMPUTER_SCREEN) void viewScreen(app, p, ws, url, pinnedTarget);
+					else if (url.pathname === BROWSER_LIVE) void viewBrowser(app, p, ws, url, pinnedTarget);
 				});
 			} catch (error) {
 				const known = httpStatus(error);
@@ -84,7 +89,7 @@ export function attachSockets(server: Server, app: App, options: GateOptions = {
 	return { close: () => (clearInterval(sweeper), [...wss.clients].forEach((c) => c.terminate()), wss.close()) };
 }
 
-type AppTarget = { ownerId: string; appId: string; path: string; headers: Record<string, string> };
+type AppTarget = { ownerId: string; appId: string; path: string; headers: Record<string, string>; computerId: string | null };
 
 /** Who may open an app's socket is who may open its page: a token path, or the cookie at its own address. Never `?token=`: published and app paths are strict. */
 async function authorizeAppSocket(app: App, req: IncomingMessage, url: URL, byToken: RegExpExecArray | null, label: string | null): Promise<AppTarget> {
@@ -92,19 +97,19 @@ async function authorizeAppSocket(app: App, req: IncomingMessage, url: URL, byTo
 	for (const name of ["sec-websocket-protocol", "user-agent", "accept-language"]) if (typeof req.headers[name] === "string") headers[name] = req.headers[name] as string;
 	if (byToken) {
 		const [, owner, id, token, rest] = byToken as unknown as [string, string, string, string, string | undefined];
-		await app.apps.authorizeHosted(decodeURIComponent(owner), decodeURIComponent(id), decodeURIComponent(token));
-		return { ownerId: decodeURIComponent(owner), appId: decodeURIComponent(id), path: (rest ?? "/") + url.search, headers: { ...headers, "x-forwarded-prefix": `/hosted/${owner}/${id}/${token}` } };
+		const auth = await app.apps.authorizeHosted(decodeURIComponent(owner), decodeURIComponent(id), decodeURIComponent(token));
+		return { ownerId: decodeURIComponent(owner), appId: decodeURIComponent(id), path: (rest ?? "/") + url.search, headers: { ...headers, "x-forwarded-prefix": `/hosted/${owner}/${id}/${token}` }, computerId: auth.computerId };
 	}
 	const found = await app.apps.byLabel(label ?? "");
 	if (!found) throw new NotFoundError();
 	const cookie = /(?:^|;\s*)pim_app=([^;]+)/.exec(req.headers.cookie ?? "")?.[1];
 	if (!(await app.apps.mayOpen(found, await app.apps.cookieVisitor(label!, cookie)))) throw new NotFoundError();
-	return { ownerId: found.ownerId, appId: found.id, path: url.pathname + url.search, headers };
+	return { ownerId: found.ownerId, appId: found.id, path: url.pathname + url.search, headers, computerId: found.computerId };
 }
 
 async function proxyAppSocket(app: App, target: AppTarget, ws: WebSocket): Promise<void> {
 	try {
-		const backend = await (await app.relay.acquire(target.ownerId, "hosted app backend")).openAppSocket(computerAppId(target.appId), target.path, target.headers, (data) => {
+		const backend = await (await app.relay.acquire(target.ownerId, "hosted app backend", target.computerId ? { computerId: target.computerId } : undefined)).openAppSocket(computerAppId(target.appId), target.path, target.headers, (data) => {
 			if (data === null) return ws.close(1001, "The app closed the connection");
 			if (ws.readyState === WebSocket.OPEN) ws.send(data, { binary: typeof data !== "string" });
 		});
@@ -140,8 +145,8 @@ async function attachComputer(app: App, token: string, ws: WebSocket): Promise<v
 }
 
 /** The app showing the computer's desktop: a stream opens on a channel of its own, what it says goes to the viewer as it is, and what the viewer sends goes to the stream. */
-async function viewScreen(app: App, p: Principal, ws: WebSocket, url: URL): Promise<void> {
-	const conn = await app.relay.acquire(p.ownerId, "desktop_screen");
+async function viewScreen(app: App, p: Principal, ws: WebSocket, url: URL, target?: { computerId?: string; incarnation?: string }): Promise<void> {
+	const conn = await app.relay.acquire(p.ownerId, "desktop_screen", target);
 	const channel = (Math.floor(Math.random() * 0xfffffffe) + 1) >>> 0;
 	const display = url.searchParams.get("display") || undefined;
 	try {
@@ -196,8 +201,8 @@ export const BROWSER_SELECTION_EXPRESSION = `(() => {
  * Taking the agent's browser over: the page as JPEG frames (`{type:"frame"}`), the page's address and title (`{type:"page"}`), and the viewer's mouse
  * and keyboard as DevTools input. The Relay speaks DevTools itself over the computer's `cdp` channel, so no Runner or Harness is in this path.
  */
-async function viewBrowser(app: App, p: Principal, ws: WebSocket, url: URL): Promise<void> {
-	const conn = await app.relay.acquire(p.ownerId, "browser_live");
+async function viewBrowser(app: App, p: Principal, ws: WebSocket, url: URL, target?: { computerId?: string; incarnation?: string }): Promise<void> {
+	const conn = await app.relay.acquire(p.ownerId, "browser_live", target);
 	const thread = url.searchParams.get("session") || undefined;
 	let nextId = 0;
 	let sessionId: string | undefined;

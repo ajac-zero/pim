@@ -1288,13 +1288,18 @@ const TOOL_STEPS: ReadonlyArray<[RegExp, TranslationKey, PimIcon]> = [
   [/^web_search$/, "stepSearchingWeb", Search],
   [/^fetch_url$/, "stepReadingPage", Globe],
   [/^http_request$/, "stepWebRequest", Globe],
-  [/^browser_/, "stepUsingBrowser", Monitor],
-  [/^(app|artifact)_/, "stepArtifact", Shapes],
+  [/^(?:outpost_)?browser_/, "stepUsingBrowser", Monitor],
+  [/^(?:outpost_)?desktop_/, "stepUsingBrowser", Monitor],
+  [/^(?:outpost_)?(app|artifact)_/, "stepArtifact", Shapes],
   [/^generate_image$/, "stepImage", ImageIcon],
   [/^(note|recall|zoom|forget|optmem)$/, "stepMemory", Brain],
   [/scheduled?_task/, "stepSchedule", CalendarClock],
-  [/^(mcp_call|(list|connect|find)_(connectors?|apps?))$/, "stepApps", Blocks],
-  [/^file_/, "stepFiles", Folder],
+  [
+    /^(connector_call|connector_tools|mcp_call|(list|connect|find)_(connectors?|apps?))$/,
+    "stepApps",
+    Blocks,
+  ],
+  [/^(?:outpost_)?file_/, "stepFiles", Folder],
   [/^delegate$/, "stepDelegating", Contact],
 ];
 
@@ -1330,7 +1335,11 @@ export function stepView(
       icon: <Lightbulb className={iconClass} />,
     };
   }
-  const app = apps.get(step.tool);
+  const effectiveTool =
+    (step.tool === "codemode" && step.nested?.length === 1
+      ? step.nested[0]?.tool
+      : undefined) ?? step.tool;
+  const app = apps.get(effectiveTool);
   if (app) {
     return {
       text: step.text ?? t("stepUsing", { tool: app.name }),
@@ -1338,14 +1347,25 @@ export function stepView(
       icon: <AppIcon name={app.name} icon={app.icon} className={iconClass} />,
     };
   }
-  const known = TOOL_STEPS.find(([pattern]) => pattern.test(step.tool ?? ""));
+  const known = TOOL_STEPS.find(([pattern]) => pattern.test(effectiveTool));
   const Icon = known?.[2] ?? Wrench;
+  const nestedLabel =
+    step.tool === "codemode" && step.nested && step.nested.length > 0
+      ? step.nested
+          .map((call) =>
+            call.outpost
+              ? `${call.tool.replaceAll("_", " ")} (${call.outpost})`
+              : call.tool.replaceAll("_", " "),
+          )
+          .join(", ")
+      : null;
   return {
     text:
       step.text ??
+      nestedLabel ??
       (known
         ? t(known[1])
-        : t("stepUsing", { tool: step.tool.replaceAll("_", " ") })),
+        : t("stepUsing", { tool: effectiveTool.replaceAll("_", " ") })),
     mark: known?.[1] ?? "tool",
     icon: <Icon className={iconClass} />,
   };
@@ -1495,6 +1515,8 @@ export const WorkedSteps = memo(function WorkedSteps({
   // A tool used again and again is one step, with how many times and how long in all.
   const views: (ReturnType<typeof stepView> & {
     approval?: WorkStep["approval"];
+    outpost?: string;
+    nested?: WorkStep["nested"];
     count: number;
     at?: number;
     ms?: number | null;
@@ -1505,8 +1527,11 @@ export const WorkedSteps = memo(function WorkedSteps({
     const last = views.at(-1);
     if (
       last &&
+      !step.nested?.length &&
+      !last.nested?.length &&
       last.text === view.text &&
       last.mark === view.mark &&
+      last.outpost === step.outpost &&
       last.approval === step.approval
     ) {
       last.count++;
@@ -1524,6 +1549,8 @@ export const WorkedSteps = memo(function WorkedSteps({
     views.push({
       ...view,
       approval: step.approval,
+      outpost: step.outpost,
+      nested: step.nested,
       count: 1,
       at: step.at,
       ms: step.ms,
@@ -1550,6 +1577,11 @@ export const WorkedSteps = memo(function WorkedSteps({
             title={view.text}
           >
             {view.text}
+            {view.outpost && !view.text.includes(view.outpost) && (
+              <span className="ml-1.5 inline-flex items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                {view.outpost}
+              </span>
+            )}
             <StepTime
               count={view.count}
               ms={view.ms}

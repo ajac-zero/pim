@@ -41,7 +41,7 @@ export function readSync(body: unknown): HostSync {
 }
 
 export class ComputerHost {
-	constructor(private readonly db: Db, private readonly identity: Identity, private readonly onProvided: (ownerId: string) => void = () => undefined) {}
+	constructor(private readonly db: Db, private readonly identity: Identity, private readonly onProvided: (ownerId: string, replacedComputerIds: readonly string[]) => void = () => undefined) {}
 
 	async has(): Promise<boolean> {
 		return this.db.anonymous(async (tx) => !!(await tx.query("SELECT 1 FROM pim_app.computer_hosts")).rowCount);
@@ -97,21 +97,23 @@ export class ComputerHost {
 
 	/** What a person's computer is where the host keeps it: whether theirs is a machine of the host's, and the request for it, with why it failed, while it is not yet up. */
 	async managedState(ownerId: string): Promise<{ machine: string | null; request: { requestedAt: number; error: string | null } | null }> {
-		const machine = await this.db.owner(ownerId, async (tx) => ((await tx.query("SELECT machine FROM pim_app.computers WHERE revoked_at IS NULL")).rows[0]?.machine as string | null | undefined) ?? null);
+		const machine = await this.db.owner(ownerId, async (tx) => ((await tx.query("SELECT machine FROM pim_app.computers WHERE revoked_at IS NULL AND machine IS NOT NULL LIMIT 1")).rows[0]?.machine as string | null | undefined) ?? null);
 		const r = await this.db.anonymous(async (tx) => (await tx.query("SELECT requested_at, error FROM pim_app.computer_requests WHERE owner_id = $1 AND op = 'create'", [ownerId])).rows[0]);
 		return { machine, request: r ? { requestedAt: r.requested_at.getTime(), error: r.error } : null };
 	}
 
-	/** Makes the person's computer a machine of the host's: a new `pimc_` token for it, in place of any computer they had. It is returned only here, to go to the host. */
+	/** Makes the person's managed PimOS computer: replaces ONLY prior managed machines (`machine IS NOT NULL`), preserving any separately paired Outposts. */
 	async #provide(ownerId: string, name: string): Promise<string> {
 		const computerId = newId("pc");
 		const consumer = await this.identity.issueConsumer(ownerId, "computer", { label: name, scopes: ["computer:connect"], metadata: { computerId, machine: name } });
-		await this.db.owner(ownerId, async (tx) => {
-			await tx.query("UPDATE pim_app.computers SET revoked_at = now() WHERE revoked_at IS NULL");
-			await tx.query("UPDATE pim_app.token_consumers SET revoked_at = coalesce(revoked_at, now()) WHERE kind = 'computer' AND id <> $1", [consumer.id]);
-			await tx.query("INSERT INTO pim_app.computers (id, owner_id, name, protocol, consumer_id, machine) VALUES ($1,$2,$3,2,$4,$5)", [computerId, ownerId, name, consumer.id, name]);
+		const replacedIds = await this.db.owner(ownerId, async (tx) => {
+			const replaced = (await tx.query("UPDATE pim_app.computers SET revoked_at = now() WHERE revoked_at IS NULL AND machine IS NOT NULL RETURNING id, consumer_id")).rows as { id: string; consumer_id: string | null }[];
+			const oldConsumers = replaced.map((r) => r.consumer_id).filter((id): id is string => typeof id === "string" && id !== consumer.id);
+			if (oldConsumers.length > 0) await tx.query("UPDATE pim_app.token_consumers SET revoked_at = coalesce(revoked_at, now()) WHERE id = ANY($1)", [oldConsumers]);
+			await tx.query("INSERT INTO pim_app.computers (id, owner_id, name, protocol, consumer_id, machine, is_legacy_default) VALUES ($1,$2,$3,2,$4,$5,false)", [computerId, ownerId, name, consumer.id, name]);
+			return replaced.map((r) => r.id);
 		});
-		this.onProvided(ownerId);
+		this.onProvided(ownerId, replacedIds);
 		return consumer.token;
 	}
 

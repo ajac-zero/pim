@@ -9,3 +9,5 @@ deploy/compose/backups/
 deploy/compose/.env
 deploy/compose/.env.tmp
 deploy/quickstart/.env
+services/computer/macos/.build/
+services/computer/macos/.swiftpm/

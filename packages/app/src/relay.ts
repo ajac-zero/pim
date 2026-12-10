@@ -3,7 +3,7 @@ import { ApprovalRequiredError, CapabilityUnavailableError } from "@pim/contract
 import type { Principal } from "@pim/contracts/identity";
 import { Authorizer } from "./authz.ts";
 import type { Db } from "./db.ts";
-import { httpStatus, NotFoundError, PimError } from "./errors.ts";
+import { BadRequestError, ConflictError, httpStatus, NotFoundError, PimError } from "./errors.ts";
 import { Identity } from "./identity.ts";
 import { computerAppId, runBackend } from "./hosted-run.ts";
 import { newId, secret } from "./ids.ts";
@@ -39,12 +39,30 @@ export class ComputerError extends PimError {
 	}
 }
 
-export type ComputerInfo = { agent: string; hostname: string; platform: string; arch: string; user: string; root: string; browser: string | null; screen: boolean; desktop: boolean; protocol: number; connectedAt: number };
+export type ComputerCapabilityEntry = { status: string; reason?: string };
+export type ComputerInfo = {
+	agent: string;
+	hostname: string;
+	platform: string;
+	arch: string;
+	user: string;
+	root: string;
+	browser: string | null;
+	screen: boolean;
+	desktop: boolean;
+	protocol: number;
+	connectedAt: number;
+	headless?: boolean;
+	availability?: string;
+	capabilities?: Record<string, ComputerCapabilityEntry>;
+};
 export type BrowserLink = { channel?: number; send(data: string): void; close(): void; context?: string; note?: string };
 export type FileEvent = { event: "file_changed"; path: string; [key: string]: unknown } | { event: "watch_error"; path: string; code: string | null };
 
-/** What a caller needs of a paired computer, wherever its socket is held: in this process (`ComputerConnection`) or in another one, over the bus (`RemoteComputer`). */
+/** What a caller needs of a paired computer/outpost, wherever its socket is held: in this process (`ComputerConnection`) or in another one, over the bus (`RemoteComputer`). */
 export interface Computer {
+	readonly computerId?: string;
+	readonly incarnation?: string;
 	readonly info: ComputerInfo | null;
 	readonly protocol: number;
 	call<T = unknown>(op: string, args?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
@@ -60,22 +78,38 @@ export interface Computer {
 	ping(): Promise<number | null>;
 }
 
+/** Optional device identity and session incarnation pinning a Relay lookup or call to one exact outpost session. */
+export type OutpostTarget = { readonly computerId?: string; readonly incarnation?: string };
+
+/** One paired outpost of an owner, with its live connection state and current incarnation when online. */
+export type OutpostRecord = {
+	readonly id: string;
+	readonly name: string;
+	readonly protocol: number;
+	readonly machine: string | null;
+	readonly lastSeenAt: number | null;
+	readonly createdAt: number | null;
+	readonly online: boolean;
+	readonly incarnation: string | null;
+	readonly info: ComputerInfo | null;
+};
+
 /**
- * The calls one process makes of another that holds a computer's socket. `pim.v2.relay.<owner>.rpc` is request/reply; `pim.v2.relay.<owner>.stream`
- * carries the frames of open streams and the notices of the owner's relay. Only a process that holds the owner's live socket answers, so no answer is
- * "no computer is connected".
+ * The calls one process makes of another that holds a computer's socket. `pim.v2.relay.<owner>.<computerId>.rpc` is request/reply for one outpost (and the legacy
+ * `pim.v2.relay.<owner>.rpc` serves single-device callers). Only a process that holds the target's live socket answers, so no answer is "no computer is connected".
  */
-export type RelayRequest =
+export type RelayRequest = (
 	| { op: "info" }
 	| { op: "call"; name: string; args: Record<string, unknown>; timeoutMs?: number }
 	| { op: "watch" | "unwatch"; path: string }
 	| { op: "screen_open"; id: string; channel: number; display?: string }
 	| { op: "browser_open"; id: string; thread?: string; agent?: string }
-	| { op: "appws_open"; id: string; appId: string; path: string; headers: Record<string, string> };
-export type RelayReply = { ok: true; result?: unknown } | { ok: false; unavailable?: boolean; status?: number; message: string; remote?: { code?: string; [key: string]: unknown } };
+	| { op: "appws_open"; id: string; appId: string; path: string; headers: Record<string, string> }
+) & { incarnation?: string };
+export type RelayReply = { ok: true; result?: unknown } | { ok: false; unavailable?: boolean; staleIncarnation?: boolean; status?: number; message: string; remote?: { code?: string; [key: string]: unknown } };
 export type RelayStreamMessage =
-	/** A replica accepted the owner's computer: any older connection held elsewhere is closed (REPLACED). */
-	| { k: "connected"; holder: string; at: number }
+	/** A replica accepted the outpost's socket: any older connection held elsewhere for the same computerId is closed (REPLACED). */
+	| { k: "connected"; holder: string; at: number; computerId?: string }
 	| { k: "file_event"; event: FileEvent }
 	/** A frame of stream `id`: `down` from the computer to the viewer, `up` the other way. Binary frames are base64. */
 	| { k: "data"; id: string; dir: "up" | "down"; binary: boolean; data: string }
@@ -83,12 +117,12 @@ export type RelayStreamMessage =
 
 /** The bus between processes. `@pim/server`'s `relay-bus.ts` is the NATS implementation; this package knows nothing of NATS. */
 export interface RelayBus {
-	/** Answers the owner's rpc and hears its stream, for as long as the caller holds the owner's live computer socket. */
-	serve(ownerId: string, handlers: { rpc(request: RelayRequest): Promise<RelayReply>; stream(message: RelayStreamMessage): void }): () => void;
-	/** Asks whichever process serves the owner. Rejects with `RelayNobody` when none does. */
-	request(ownerId: string, request: RelayRequest, timeoutMs: number): Promise<RelayReply>;
-	publish(ownerId: string, message: RelayStreamMessage): void;
-	subscribe(ownerId: string, handler: (message: RelayStreamMessage) => void): () => void;
+	/** Answers the owner's (or specific outpost's) rpc and hears its stream, for as long as the caller holds its live computer socket. */
+	serve(ownerId: string, handlers: { rpc(request: RelayRequest): Promise<RelayReply>; stream(message: RelayStreamMessage): void }, target?: string): () => void;
+	/** Asks whichever process serves the owner (or specific outpost). Rejects with `RelayNobody` when none does. */
+	request(ownerId: string, request: RelayRequest, timeoutMs: number, target?: string): Promise<RelayReply>;
+	publish(ownerId: string, message: RelayStreamMessage, target?: string): void;
+	subscribe(ownerId: string, handler: (message: RelayStreamMessage) => void, target?: string): () => void;
 }
 
 /** No process holds a live computer socket for the owner. */
@@ -106,6 +140,8 @@ export class RelayNobody extends Error {
 export class ComputerConnection implements Computer {
 	info: ComputerInfo | null = null;
 	readonly connectedAt = Date.now();
+	/** Unique identifier of this live connection session; changes on every reconnect so stale actions never replay. */
+	readonly incarnation = newId("inc");
 	readonly #pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 	readonly #screens = new Map<number, (data: string | Uint8Array | null) => void>();
 	readonly #browserOwners = new Map<string, number>();
@@ -163,14 +199,26 @@ export class ComputerConnection implements Computer {
 		}
 		if (m.type === "hello") {
 			const h = m as Record<string, unknown>;
+			const capabilities = parseCapabilities(h.capabilities);
 			this.info = {
 				agent: String(h.agent ?? ""), hostname: String(h.hostname ?? ""), platform: String(h.platform ?? ""), arch: String(h.arch ?? ""), user: String(h.user ?? ""), root: String(h.root ?? ""),
 				browser: typeof h.browser === "string" ? h.browser : null, screen: h.screen === true, desktop: h.desktop === true,
 				protocol: typeof h.version === "number" && Number.isInteger(h.version) && h.version > 0 ? h.version : 1, connectedAt: Date.now(),
+				...(typeof h.headless === "boolean" ? { headless: h.headless } : {}),
+				...(typeof h.availability === "string" ? { availability: h.availability } : {}),
+				...(capabilities ? { capabilities } : {}),
 			};
 			this.onHello(this);
 			// The Relay's watches are asked for again; a computer that asks to update reconnects and says hello again.
 			void this.#rewatch();
+		} else if (m.type === "capabilities_update" && this.info) {
+			const u = m as Record<string, unknown>;
+			const capabilities = parseCapabilities(u.capabilities);
+			this.info = {
+				...this.info,
+				...(typeof u.availability === "string" ? { availability: u.availability } : {}),
+				...(capabilities ? { capabilities } : {}),
+			};
 		} else if (m.type === "event") {
 			if ((m.event !== "file_changed" && m.event !== "watch_error") || typeof m.path !== "string") return; // a newer computer's event
 			if (m.event === "watch_error") this.#watching.delete(m.path);
@@ -421,15 +469,29 @@ export class ComputerConnection implements Computer {
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64");
 
+function parseCapabilities(raw: unknown): Record<string, ComputerCapabilityEntry> | undefined {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+	const out: Record<string, ComputerCapabilityEntry> = {};
+	for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+		const entry = value as Record<string, unknown>;
+		if (typeof entry.status !== "string") continue;
+		out[key] = typeof entry.reason === "string" ? { status: entry.status, reason: entry.reason } : { status: entry.status };
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** A reply that says no: its failure, as the caller of a local connection would have seen it. */
 function failure(reply: Extract<RelayReply, { ok: false }>, capability: string): Error {
+	if (reply.staleIncarnation) return new ComputerError(reply.status ?? 409, reply.message, { code: "stale_incarnation", ...reply.remote });
 	return reply.unavailable ? new CapabilityUnavailableError(capability, "it needs a paired personal computer, and none is connected") : new ComputerError(reply.status ?? 502, reply.message, reply.remote);
 }
 
 /**
  * A computer whose socket another process holds: every call is a request on the bus, and every stream is frames on it. It looks like a local
  * connection to its caller. What the owning process cannot do for it (the socket went away between the check and the call) comes back as
- * `CapabilityUnavailableError`, the same as no computer at all.
+ * `CapabilityUnavailableError`, the same as no computer at all. When constructed with a `computerId` and `incarnation`, every operation is
+ * pinned strictly to that device and live session.
  */
 export class RemoteComputer implements Computer {
 	readonly protocol: number;
@@ -443,17 +505,19 @@ export class RemoteComputer implements Computer {
 		readonly ownerId: string,
 		readonly info: ComputerInfo | null,
 		private readonly capability: string,
+		readonly computerId?: string,
+		readonly incarnation?: string,
 	) {
 		this.protocol = info?.protocol ?? PROTOCOL_VERSION;
 	}
 
-	/** One subscription to the owner's stream subject serves every stream and file listener this object has. */
+	/** One subscription to the target's stream subject serves every stream and file listener this object has. */
 	#listen(): void {
 		if (this.#listening) return;
 		this.#listening = this.bus.subscribe(this.ownerId, (m) => {
 			if (m.k === "file_event") for (const l of [...this.#files]) l(m.event);
 			else if (m.k === "data" || m.k === "end") if (m.dir === "down") this.#streams.get(m.id)?.(m);
-		});
+		}, this.computerId);
 	}
 
 	#maybeUnlisten(): void {
@@ -465,10 +529,11 @@ export class RemoteComputer implements Computer {
 
 	async #ask(request: RelayRequest, timeoutMs: number): Promise<RelayReply & { ok: true }> {
 		let reply: RelayReply;
+		const pinned: RelayRequest = this.incarnation ? { ...request, incarnation: this.incarnation } : request;
 		try {
-			reply = await this.bus.request(this.ownerId, request, timeoutMs);
+			reply = await this.bus.request(this.ownerId, pinned, timeoutMs, this.computerId);
 		} catch (error) {
-			if (error instanceof RelayNobody) throw new CapabilityUnavailableError(this.capability, "it needs a paired personal computer, and none is connected");
+			if (error instanceof RelayNobody) throw new CapabilityUnavailableError(this.capability, this.computerId ? `outpost ${this.computerId} is not connected` : "it needs a paired personal computer, and none is connected");
 			throw new ComputerError(504, `The computer didn't answer within ${Math.round(timeoutMs / 1000)} seconds.`);
 		}
 		if (!reply.ok) throw failure(reply, this.capability);
@@ -512,7 +577,7 @@ export class RemoteComputer implements Computer {
 
 	#end(id: string): void {
 		if (!this.#streams.delete(id)) return;
-		this.bus.publish(this.ownerId, { k: "end", id, dir: "up" });
+		this.bus.publish(this.ownerId, { k: "end", id, dir: "up" }, this.computerId);
 		this.#maybeUnlisten();
 	}
 
@@ -524,7 +589,7 @@ export class RemoteComputer implements Computer {
 
 	screenInput(channel: number, data: string): void {
 		const id = this.#channels.get(channel);
-		if (id) this.bus.publish(this.ownerId, { k: "data", id, dir: "up", binary: false, data });
+		if (id) this.bus.publish(this.ownerId, { k: "data", id, dir: "up", binary: false, data }, this.computerId);
 	}
 
 	closeScreen(channel: number): void {
@@ -544,14 +609,14 @@ export class RemoteComputer implements Computer {
 	async openBrowser(handler: (data: string | null) => void, thread?: string, agent?: string): Promise<BrowserLink> {
 		const id = newId("rb");
 		const opened = ((await this.#open(id, { op: "browser_open", id, ...(thread ? { thread } : {}), ...(agent ? { agent } : {}) }, (m) => this.#down(id, m, (d) => handler(d === null ? null : String(d))), 120_000 + 3_000)) ?? {}) as { channel?: number; context?: string; note?: string };
-		return { ...opened, send: (data) => this.#streams.has(id) && this.bus.publish(this.ownerId, { k: "data", id, dir: "up", binary: false, data }), close: () => this.#end(id) };
+		return { ...opened, send: (data) => this.#streams.has(id) && this.bus.publish(this.ownerId, { k: "data", id, dir: "up", binary: false, data }, this.computerId), close: () => this.#end(id) };
 	}
 
 	async openAppSocket(appId: string, path: string, headers: Record<string, string>, handler: (data: Uint8Array | string | null) => void): Promise<{ send(data: Uint8Array | string): void; close(): void }> {
 		const id = newId("ra");
 		await this.#open(id, { op: "appws_open", id, appId, path, headers }, (m) => this.#down(id, m, handler), FILE_CALL_MS + 3_000);
 		return {
-			send: (data) => this.#streams.has(id) && this.bus.publish(this.ownerId, { k: "data", id, dir: "up", binary: typeof data !== "string", data: typeof data === "string" ? data : b64(data) }),
+			send: (data) => this.#streams.has(id) && this.bus.publish(this.ownerId, { k: "data", id, dir: "up", binary: typeof data !== "string", data: typeof data === "string" ? data : b64(data) }, this.computerId),
 			close: () => this.#end(id),
 		};
 	}
@@ -567,36 +632,76 @@ export class RemoteComputer implements Computer {
 	}
 }
 
+type InfoReplyPayload = { info?: ComputerInfo | null; computerId?: string; incarnation?: string } & Partial<ComputerInfo>;
+
+function unpackInfo(result: unknown, fallbackId?: string): { info: ComputerInfo | null; computerId?: string; incarnation?: string } {
+	if (result && typeof result === "object" && "info" in (result as Record<string, unknown>)) {
+		const r = result as InfoReplyPayload;
+		return {
+			info: (r.info as ComputerInfo | null) ?? null,
+			...(typeof r.computerId === "string" ? { computerId: r.computerId } : fallbackId ? { computerId: fallbackId } : {}),
+			...(typeof r.incarnation === "string" ? { incarnation: r.incarnation } : {}),
+		};
+	}
+	return { info: (result as ComputerInfo | null) ?? null, ...(fallbackId ? { computerId: fallbackId } : {}) };
+}
+
 /**
- * The owner's computer as seen from a process that may not hold its socket (a Runner calling `file_*` or `shell`, a Gate relaying a hosted app): asks
- * the bus who does. No process holding a live `pimc_` connection is `CapabilityUnavailableError`, cleanly, as is a bus that is not configured.
+ * A computer/outpost as seen from a process that may not hold its socket (a Runner calling outpost tools, a Gate relaying a hosted app): asks
+ * the bus who does. When `target.computerId` is given, routes strictly to that device (and checks `target.incarnation` when provided).
+ * No process holding a live `pimc_` connection is `CapabilityUnavailableError`, cleanly, as is a bus that is not configured.
  */
-export async function acquireRemote(bus: RelayBus | null, ownerId: string, capability: string): Promise<RemoteComputer> {
-	if (!bus) throw new CapabilityUnavailableError(capability, "it needs a paired personal computer, and none is connected");
+export async function acquireRemote(bus: RelayBus | null, ownerId: string, capability: string, target?: OutpostTarget): Promise<RemoteComputer> {
+	if (!bus) throw new CapabilityUnavailableError(capability, target?.computerId ? `outpost ${target.computerId} is not connected` : "it needs a paired personal computer, and none is connected");
 	let reply: RelayReply;
 	try {
-		reply = await bus.request(ownerId, { op: "info" }, 2_000);
+		reply = await bus.request(ownerId, { op: "info", ...(target?.incarnation ? { incarnation: target.incarnation } : {}) }, 2_000, target?.computerId);
 	} catch {
-		throw new CapabilityUnavailableError(capability, "it needs a paired personal computer, and none is connected");
+		throw new CapabilityUnavailableError(capability, target?.computerId ? `outpost ${target.computerId} is not connected` : "it needs a paired personal computer, and none is connected");
 	}
 	if (!reply.ok) throw failure(reply, capability);
-	return new RemoteComputer(bus, ownerId, (reply.result as ComputerInfo | null) ?? null, capability);
+	const unpacked = unpackInfo(reply.result, target?.computerId);
+	return new RemoteComputer(bus, ownerId, unpacked.info, capability, unpacked.computerId ?? target?.computerId, target?.incarnation ?? unpacked.incarnation);
 }
 
 export type AppHttpRequest = { method: string; path: string; headers: Record<string, string>; body?: Uint8Array };
 export type AppHttpResponse = { status: number; headers: Record<string, string | string[]>; body: Uint8Array };
 
+const linkKey = (ownerId: string, computerId: string) => `${ownerId}\u0000${computerId}`;
+
+function normalizeOutpostName(raw: string): string {
+	const name = raw.trim().slice(0, 80);
+	if (!name) throw new BadRequestError("Outpost name must not be empty");
+	return name;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+	return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23505";
+}
+
+type ActiveComputerRow = {
+	id: string;
+	name: string;
+	protocol: number;
+	lastSeenAt: Date | null;
+	machine: string | null;
+	createdAt: Date | null;
+	isLegacyDefault: boolean;
+};
+
 /**
- * Relay: the personal computers paired with this Pim, and what runs through them. Pairing issues a `pimc_` token; the computer connects out with it
- * (so it needs no open port), and everything a space does on a computer, its files, commands, browser, desktop and the backends of its apps,
- * is a call on that connection. Screen and media never pass through the Runner or the chat bus. With no computer paired or connected, `require`
- * says so with `CapabilityUnavailableError`, and nothing that does not need one is affected.
+ * Relay: the personal computers / outposts paired with this Pim, and what runs through them. Pairing issues a `pimc_` token; each outpost connects
+ * out with its own token (so it needs no open port), and everything a space does on an outpost — its files, commands, browser, desktop and app
+ * backends — is routed by `(ownerId, computerId)` and checked against its live `incarnation`. Screen and media never pass through the Runner or the
+ * chat bus. With no outpost connected, `acquire` / `acquireTarget` says so with `CapabilityUnavailableError`, and nothing that does not need one is affected.
  */
 export class Relay {
+	/** Live sockets keyed by `${ownerId}\0${computerId}`, supporting multiple simultaneous outposts per owner. */
 	readonly #links = new Map<string, ComputerConnection>();
 	readonly #askedToUpdate = new Map<string, number>();
 	readonly #states = new Map<string, { watching: Map<string, number>; listeners: Set<(event: FileEvent) => void> }>();
 	#bus: RelayBus | null = null;
+	#optionalColumns: Promise<{ machine: boolean; createdAt: boolean; isLegacyDefault: boolean }> | null = null;
 	/** Set by the Gate, so a computer's triggers frames have somewhere to go. */
 	computerTriggers: ComputerTriggersHost | null = null;
 	/** Set by the Gate, so the hooks a terminal on a computer sends have somewhere to go (`servePimOsHooks`). */
@@ -605,15 +710,87 @@ export class Relay {
 	changed: ((ownerId: string) => void) | null = null;
 	/** Names this process on the bus, so it hears its own notices as its own. */
 	#holder = newId("relay");
-	/** The owners whose computer this process holds, with what it does on the bus for them while it does. */
+	/** Target-scoped bus subscriptions (`${ownerId}\0${computerId}`). */
 	readonly #serving = new Map<string, { stop: () => void; unfile: () => void }>();
+	/** Legacy owner-scoped bus subscriptions (`ownerId`), served ONLY by a deterministic legacy/managed computer, never by additional outposts. */
+	readonly #servingOwner = new Map<string, { computerId: string; stop: () => void; unfile: () => void }>();
 	/** The streams other processes opened on computers this process holds: frames from the viewer go to `up`, and `close` ends them. */
 	readonly #hosted = new Map<string, { up(data: string | Uint8Array): void; close(): void }>();
 
-	#state(ownerId: string) {
-		let s = this.#states.get(ownerId);
-		if (!s) this.#states.set(ownerId, (s = { watching: new Map(), listeners: new Set() }));
+	#state(ownerId: string, computerId: string) {
+		const key = linkKey(ownerId, computerId);
+		let s = this.#states.get(key);
+		if (!s) this.#states.set(key, (s = { watching: new Map(), listeners: new Set() }));
 		return s;
+	}
+
+	/** All live connections held in this process for `ownerId`, newest first. */
+	#ownerLinks(ownerId: string): ComputerConnection[] {
+		const out: ComputerConnection[] = [];
+		for (const conn of this.#links.values()) if (conn.ownerId === ownerId) out.push(conn);
+		return out.sort((a, b) => b.connectedAt - a.connectedAt);
+	}
+
+	#columns(): Promise<{ machine: boolean; createdAt: boolean; isLegacyDefault: boolean }> {
+		if (!this.#optionalColumns) {
+			this.#optionalColumns = this.db
+				.anonymous(async (tx) => {
+					// `machine` and `created_at` are added by server migrations 0630/0631; tolerate schemas that only ran foundation+app migrations.
+					const cols = new Set((await tx.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = 'pim_app' AND table_name = 'computers'")).rows.map((r) => r.column_name));
+					return { machine: cols.has("machine"), createdAt: cols.has("created_at"), isLegacyDefault: cols.has("is_legacy_default") };
+				})
+				.catch((error) => {
+					this.#optionalColumns = null;
+					throw error;
+				});
+		}
+		return this.#optionalColumns;
+	}
+
+	async #activeComputers(ownerId: string): Promise<ActiveComputerRow[]> {
+		const cols = await this.#columns();
+		return this.db.owner(ownerId, async (tx) => {
+			const rows = (
+				await tx.query(
+					`SELECT id, name, protocol, last_seen_at${cols.machine ? ", machine" : ""}${cols.createdAt ? ", created_at" : ""}${cols.isLegacyDefault ? ", is_legacy_default" : ""} FROM pim_app.computers WHERE revoked_at IS NULL ORDER BY ${cols.createdAt ? "created_at, " : ""}id`,
+				)
+			).rows as { id: string; name: string; protocol: number; last_seen_at: Date | null; machine?: string | null; created_at?: Date | null; is_legacy_default?: boolean }[];
+			return rows.map((row) => {
+				const machine = row.machine ?? null;
+				return {
+					id: row.id,
+					name: row.name,
+					protocol: row.protocol,
+					lastSeenAt: row.last_seen_at,
+					machine,
+					createdAt: row.created_at ?? null,
+					// Managed PimOS rows (`machine IS NOT NULL`) are never legacy single-computer slots, even if backfilled before upgrade.
+					isLegacyDefault: Boolean(row.is_legacy_default) && machine === null,
+				};
+			});
+		});
+	}
+
+	/**
+	 * Resolves the single deterministic computer for an untargeted legacy operation:
+	 * - 0 active computers -> `CapabilityUnavailableError`
+	 * - 1 active computer -> that exact computer
+	 * - >1 active computers -> ONLY if there is a single deterministic managed/legacy-default computer; otherwise refuses with 409 `ambiguous_outpost`.
+	 */
+	async #resolveDefault(ownerId: string, capability: string): Promise<ActiveComputerRow> {
+		const rows = await this.#activeComputers(ownerId);
+		if (rows.length === 0) throw new CapabilityUnavailableError(capability, "it needs a paired personal computer, and none is connected");
+		if (rows.length === 1) return rows[0]!;
+		const defaults = rows.filter((r) => r.isLegacyDefault || r.machine !== null);
+		if (defaults.length === 1) return defaults[0]!;
+		const names = rows.map((r) => r.name).join(", ");
+		throw new ConflictError(`Multiple outposts are paired (${names}); specify which outpost to target.`, "ambiguous_outpost");
+	}
+
+	async #revokeOrphanConsumer(ownerId: string, consumerId: string): Promise<void> {
+		await this.db.owner(ownerId, async (tx) => {
+			await tx.query("UPDATE pim_app.token_consumers SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1", [consumerId]);
+		}).catch(() => undefined);
 	}
 
 	constructor(
@@ -624,63 +801,227 @@ export class Relay {
 		private readonly appKey: string = secret(),
 	) {}
 
-	async pair(p: Principal, name: string, protocol: 1 | 2): Promise<{ computerId: string; token: string }> {
+	/**
+	 * Pairs a new outpost for `p` without revoking any other active outposts of the owner. Each outpost gets its own `computerId` and `pimc_`
+	 * token, and active outposts of one owner have transaction-safe unique names (case-insensitively) enforced by `computers_active_owner_name_idx`.
+	 */
+	async pairOutpost(p: Principal, rawName: string, protocol: 1 | 2 = 2): Promise<{ computerId: string; name: string; token: string }> {
 		await this.authz.enforce(p, "computer:use");
+		const name = normalizeOutpostName(rawName);
 		const computerId = newId("pc");
+		const cols = await this.#columns();
 		const consumer = await this.identity.issueConsumer(p.ownerId, "computer", { label: name, scopes: ["computer:connect"], metadata: { computerId } });
-		await this.db.owner(p.ownerId, async (tx) => {
-			// A space has at most one computer: pairing another replaces the one before.
-			await tx.query("UPDATE pim_app.computers SET revoked_at = now() WHERE revoked_at IS NULL");
-			await tx.query("UPDATE pim_app.token_consumers SET revoked_at = coalesce(revoked_at, now()) WHERE kind = 'computer' AND id <> $1", [consumer.id]);
-			await tx.query("INSERT INTO pim_app.computers (id, owner_id, name, protocol, consumer_id) VALUES ($1,$2,$3,$4,$5)", [computerId, p.ownerId, name, protocol, consumer.id]);
+		try {
+			await this.db.owner(p.ownerId, async (tx) => {
+				if (cols.isLegacyDefault) {
+					await tx.query("INSERT INTO pim_app.computers (id, owner_id, name, protocol, consumer_id, is_legacy_default) VALUES ($1,$2,$3,$4,$5,false)", [computerId, p.ownerId, name, protocol, consumer.id]);
+				} else {
+					await tx.query("INSERT INTO pim_app.computers (id, owner_id, name, protocol, consumer_id) VALUES ($1,$2,$3,$4,$5)", [computerId, p.ownerId, name, protocol, consumer.id]);
+				}
+			});
+		} catch (error) {
+			await this.#revokeOrphanConsumer(p.ownerId, consumer.id);
+			if (isUniqueViolation(error)) throw new ConflictError(`An outpost named "${name}" is already paired`);
+			throw error;
+		}
+		this.changed?.(p.ownerId);
+		return { computerId, name, token: consumer.token };
+	}
+
+	/** Renames a paired outpost without changing its stable `computerId` or live `incarnation`; concurrent name collisions fail with 409. */
+	async renameOutpost(p: Principal, computerId: string, rawName: string): Promise<{ id: string; name: string }> {
+		await this.authz.enforce(p, "computer:use");
+		const name = normalizeOutpostName(rawName);
+		try {
+			const updated = await this.db.owner(p.ownerId, async (tx) =>
+				(await tx.query("UPDATE pim_app.computers SET name = $2 WHERE id = $1 AND revoked_at IS NULL RETURNING id", [computerId, name])).rowCount,
+			);
+			if (!updated) throw new NotFoundError("Outpost not found");
+		} catch (error) {
+			if (isUniqueViolation(error)) throw new ConflictError(`An outpost named "${name}" is already paired`);
+			throw error;
+		}
+		this.changed?.(p.ownerId);
+		return { id: computerId, name };
+	}
+
+	/** Revokes one paired outpost: only its token and live socket are ended; other outposts of the owner keep running. */
+	async unpairOutpost(p: Principal, computerId: string): Promise<void> {
+		await this.authz.enforce(p, "computer:use");
+		const revoked = await this.db.owner(p.ownerId, async (tx) => {
+			const row = (await tx.query("UPDATE pim_app.computers SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL RETURNING consumer_id", [computerId])).rows[0] as { consumer_id: string | null } | undefined;
+			if (!row) throw new NotFoundError("Outpost not found");
+			if (row.consumer_id) await tx.query("UPDATE pim_app.token_consumers SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1", [row.consumer_id]);
+			return true;
 		});
-		this.disconnect(p.ownerId);
+		if (revoked) {
+			this.disconnect(p.ownerId, 1000, "Unpaired", computerId);
+			this.changed?.(p.ownerId);
+		}
+	}
+
+	/** Every active (non-revoked) outpost paired by `p`'s owner, with live online status and current incarnation. */
+	async listOutposts(p: Principal): Promise<OutpostRecord[]> {
+		await this.authz.enforce(p, "api:read");
+		const rows = await this.#activeComputers(p.ownerId);
+		return Promise.all(
+			rows.map(async (row): Promise<OutpostRecord> => {
+				const link = this.#links.get(linkKey(p.ownerId, row.id)) ?? (await acquireRemote(this.#bus, p.ownerId, "status", { computerId: row.id }).catch(() => null));
+				return {
+					id: row.id,
+					name: row.name,
+					protocol: row.protocol,
+					machine: row.machine,
+					lastSeenAt: row.lastSeenAt ? row.lastSeenAt.getTime() : null,
+					createdAt: row.createdAt ? row.createdAt.getTime() : null,
+					online: link !== null,
+					incarnation: link?.incarnation ?? null,
+					info: link?.info ?? null,
+				};
+			}),
+		);
+	}
+
+	/**
+	 * Legacy single-computer pair (`POST /api/computer`): serializes per owner under a transaction-scoped advisory lock and manages ONLY
+	 * the single deterministic legacy default slot (`is_legacy_default = true AND machine IS NULL`), replacing any prior legacy default while
+	 * NEVER revoking managed PimOS machines (`machine IS NOT NULL`) or separately paired Outposts (`is_legacy_default = false`).
+	 * Name collisions with active Outposts roll back cleanly with 409 without revoking any existing row or leaking an active consumer.
+	 */
+	async pair(p: Principal, rawName: string, protocol: 1 | 2): Promise<{ computerId: string; token: string }> {
+		await this.authz.enforce(p, "computer:use");
+		const name = normalizeOutpostName(rawName);
+		const computerId = newId("pc");
+		const cols = await this.#columns();
+		const consumer = await this.identity.issueConsumer(p.ownerId, "computer", { label: name, scopes: ["computer:connect"], metadata: { computerId } });
+		let replacedIds: string[] = [];
+		try {
+			replacedIds = await this.db.owner(p.ownerId, async (tx) => {
+				// Serialize legacy slot mutations per owner so concurrent legacy pair()/unpair() never produce duplicate defaults or orphan consumers.
+				await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`pim_app.computers.legacy:${p.ownerId}`]);
+				if (!cols.isLegacyDefault) {
+					const active = (
+						await tx.query(`SELECT id, name, consumer_id${cols.machine ? ", machine" : ""} FROM pim_app.computers WHERE revoked_at IS NULL ORDER BY id`)
+					).rows as { id: string; name: string; consumer_id: string | null; machine?: string | null }[];
+					if (active.length > 1) {
+						throw new ConflictError(`Multiple outposts are paired (${active.map((r) => r.name).join(", ")}); use POST /api/outposts to pair an additional outpost.`, "ambiguous_outpost");
+					}
+					if (active.length === 1 && (active[0]!.machine ?? null) !== null) {
+						throw new ConflictError("Managed computer cannot be replaced through legacy pair; use POST /api/outposts instead.", "managed_computer");
+					}
+					const ids = active.map((r) => r.id);
+					const oldConsumers = active.map((r) => r.consumer_id).filter((id): id is string => typeof id === "string" && id !== consumer.id);
+					if (ids.length > 0) await tx.query("UPDATE pim_app.computers SET revoked_at = now() WHERE id = ANY($1) AND revoked_at IS NULL", [ids]);
+					if (oldConsumers.length > 0) await tx.query("UPDATE pim_app.token_consumers SET revoked_at = coalesce(revoked_at, now()) WHERE id = ANY($1)", [oldConsumers]);
+					await tx.query("INSERT INTO pim_app.computers (id, owner_id, name, protocol, consumer_id) VALUES ($1,$2,$3,$4,$5)", [computerId, p.ownerId, name, protocol, consumer.id]);
+					return ids;
+				}
+				const replaced = (
+					await tx.query(
+						`UPDATE pim_app.computers SET revoked_at = now() WHERE revoked_at IS NULL AND is_legacy_default = true${cols.machine ? " AND machine IS NULL" : ""} RETURNING id, consumer_id`,
+					)
+				).rows as { id: string; consumer_id: string | null }[];
+				const oldConsumers = replaced.map((r) => r.consumer_id).filter((id): id is string => typeof id === "string" && id !== consumer.id);
+				if (oldConsumers.length > 0) await tx.query("UPDATE pim_app.token_consumers SET revoked_at = coalesce(revoked_at, now()) WHERE id = ANY($1)", [oldConsumers]);
+				await tx.query("INSERT INTO pim_app.computers (id, owner_id, name, protocol, consumer_id, is_legacy_default) VALUES ($1,$2,$3,$4,$5,true)", [computerId, p.ownerId, name, protocol, consumer.id]);
+				return replaced.map((r) => r.id);
+			});
+		} catch (error) {
+			await this.#revokeOrphanConsumer(p.ownerId, consumer.id);
+			if (isUniqueViolation(error)) throw new ConflictError(`An outpost named "${name}" is already paired`);
+			throw error;
+		}
+		for (const oldId of replacedIds) this.disconnect(p.ownerId, 1000, "Replaced", oldId);
 		this.changed?.(p.ownerId);
 		return { computerId, token: consumer.token };
 	}
 
-	/** Forgets the computer: its token stops working and its socket closes. */
+	/**
+	 * Legacy single-computer unpair (`DELETE /api/computer`): revokes ONLY the legacy default computer (`is_legacy_default = true AND machine IS NULL`),
+	 * or the sole unmanaged computer when only one exists. Never revokes managed PimOS machines (`machine IS NOT NULL`) or additional Outposts, and
+	 * refuses with 409 when multiple Outposts exist with no legacy default.
+	 */
 	async unpair(p: Principal): Promise<void> {
 		await this.authz.enforce(p, "computer:use");
-		await this.db.owner(p.ownerId, async (tx) => {
-			await tx.query("UPDATE pim_app.computers SET revoked_at = now() WHERE revoked_at IS NULL");
-			await tx.query("UPDATE pim_app.token_consumers SET revoked_at = coalesce(revoked_at, now()) WHERE kind = 'computer'");
+		const cols = await this.#columns();
+		const revokedIds = await this.db.owner(p.ownerId, async (tx) => {
+			await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`pim_app.computers.legacy:${p.ownerId}`]);
+			const rows = (
+				await tx.query(
+					`SELECT id, name, consumer_id${cols.isLegacyDefault ? ", is_legacy_default" : ""}${cols.machine ? ", machine" : ""} FROM pim_app.computers WHERE revoked_at IS NULL ORDER BY id`,
+				)
+			).rows as { id: string; name: string; consumer_id: string | null; is_legacy_default?: boolean; machine?: string | null }[];
+			if (rows.length === 0) return [];
+			const legacy = cols.isLegacyDefault
+				? rows.filter((r) => r.is_legacy_default === true && (r.machine ?? null) === null)
+				: rows.length === 1 && (rows[0]!.machine ?? null) === null
+					? rows
+					: [];
+			const target = legacy.length > 0 ? legacy : rows.length === 1 && (rows[0]!.machine ?? null) === null ? rows : null;
+			if (!target) {
+				if (rows.length === 1 && (rows[0]!.machine ?? null) !== null) {
+					throw new ConflictError("Managed computer cannot be removed through legacy unpair.", "managed_computer");
+				}
+				const names = rows.map((r) => r.name).join(", ");
+				throw new ConflictError(`Multiple outposts are paired (${names}); unpair a specific outpost with DELETE /api/outposts/:id.`, "ambiguous_outpost");
+			}
+			const ids = target.map((r) => r.id);
+			const consumers = target.map((r) => r.consumer_id).filter((id): id is string => typeof id === "string");
+			await tx.query("UPDATE pim_app.computers SET revoked_at = now() WHERE id = ANY($1) AND revoked_at IS NULL", [ids]);
+			if (consumers.length > 0) await tx.query("UPDATE pim_app.token_consumers SET revoked_at = coalesce(revoked_at, now()) WHERE id = ANY($1)", [consumers]);
+			return ids;
 		});
-		this.disconnect(p.ownerId);
-		this.changed?.(p.ownerId);
+		for (const id of revokedIds) this.disconnect(p.ownerId, 1000, "Unpaired", id);
+		if (revokedIds.length > 0) this.changed?.(p.ownerId);
 	}
 
 	async status(p: Principal) {
 		await this.authz.enforce(p, "api:read");
-		const row = await this.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT id, name, protocol, last_seen_at FROM pim_app.computers WHERE revoked_at IS NULL")).rows[0]);
-		const link: Computer | null = !row ? null : (this.#links.get(p.ownerId) ?? (await this.acquire(p.ownerId, "status").catch(() => null)));
-		return { state: !row ? ("none" as const) : link ? ("online" as const) : ("offline" as const), computer: row ? { id: row.id as string, name: row.name as string, lastSeenAt: row.last_seen_at as Date | null, info: link?.info ?? null } : null };
+		const rows = await this.#activeComputers(p.ownerId);
+		if (rows.length === 0) return { state: "none" as const, computer: null, ambiguous: false };
+		const defaults = rows.filter((r) => r.isLegacyDefault || r.machine !== null);
+		const row = rows.length === 1 ? rows[0]! : defaults.length === 1 ? defaults[0]! : null;
+		if (!row) return { state: "none" as const, computer: null, ambiguous: true };
+		const link: Computer | null = this.#links.get(linkKey(p.ownerId, row.id)) ?? (await acquireRemote(this.#bus, p.ownerId, "status", { computerId: row.id }).catch(() => null));
+		return {
+			state: link ? ("online" as const) : ("offline" as const),
+			ambiguous: false,
+			computer: { id: row.id, name: row.name, lastSeenAt: row.lastSeenAt, info: link?.info ?? null, incarnation: link?.incarnation ?? null },
+		};
 	}
 
 	/**
-	 * A computer connects with its `pimc_` token. A revoked token, an owner who is suspended (403) or deleted (410), and a token that is not a computer's
-	 * are refused before anything is kept. A second connection with the same token replaces the first, which is closed with REPLACED.
+	 * A computer/outpost connects with its `pimc_` token. A revoked token, an owner who is suspended (403) or deleted (410), and a token that is not a computer's
+	 * are refused before anything is kept. A second connection with the same `computerId` replaces only the earlier connection of that same outpost (REPLACED);
+	 * other paired outposts of the same owner stay connected.
 	 */
 	async connect(token: string, socket: ComputerSocket): Promise<ComputerConnection> {
 		const p = await this.identity.authenticate(token);
 		if (p.kind !== "token" || !p.scopes.includes("computer:connect")) throw new NotFoundError("Not a computer token");
 		await this.authz.enforce(p, "computer:connect");
-		const computerId = await this.db.owner(p.ownerId, async (tx) => {
-			const c = (await tx.query("SELECT id FROM pim_app.computers WHERE consumer_id = $1 AND revoked_at IS NULL", [p.tokenId])).rows[0];
+		const cols = await this.#columns();
+		const { computerId, serveLegacyOwner } = await this.db.owner(p.ownerId, async (tx) => {
+			const c = (
+				await tx.query(
+					`SELECT id${cols.isLegacyDefault ? ", is_legacy_default" : ""}${cols.machine ? ", machine" : ""} FROM pim_app.computers WHERE consumer_id = $1 AND revoked_at IS NULL`,
+					[p.tokenId],
+				)
+			).rows[0] as { id: string; is_legacy_default?: boolean; machine?: string | null } | undefined;
 			if (!c) throw new NotFoundError("This computer is no longer paired");
 			await tx.query("UPDATE pim_app.computers SET last_seen_at = now() WHERE id = $1", [c.id]);
-			return c.id as string;
+			return { computerId: c.id, serveLegacyOwner: (c.is_legacy_default ?? false) || (c.machine ?? null) !== null };
 		});
-		const conn = new ComputerConnection(p.ownerId, computerId, p.tokenId, socket, this.#state(p.ownerId), (c) => {
+		const conn = new ComputerConnection(p.ownerId, computerId, p.tokenId, socket, this.#state(p.ownerId, computerId), (c) => {
 			this.#maybeAskUpdate(c);
 			void this.db.owner(p.ownerId, (tx) => tx.query("UPDATE pim_app.computers SET protocol = $2, last_seen_at = now() WHERE id = $1", [computerId, Math.min(c.protocol, 2)])).catch(() => undefined);
 		});
 		conn.triggers = this.computerTriggers?.open(conn, token) ?? null;
 		conn.pimos = this.pimosHook ? (hook, signal) => this.pimosHook!(p.ownerId, hook, signal) : null;
-		const previous = this.#links.get(p.ownerId);
-		this.#links.set(p.ownerId, conn);
+		const key = linkKey(p.ownerId, computerId);
+		const previous = this.#links.get(key);
+		this.#links.set(key, conn);
 		previous?.close(REPLACED, "Another computer connected with this token");
-		this.#serve(p.ownerId, conn);
+		this.#serve(p.ownerId, computerId, conn, serveLegacyOwner);
 		this.changed?.(p.ownerId);
 		return conn;
 	}
@@ -688,56 +1029,94 @@ export class Relay {
 	/** The socket closed. A replaced connection does not remove its successor. */
 	disconnected(conn: ComputerConnection): void {
 		conn.closed();
-		if (this.#links.get(conn.ownerId) === conn) {
-			this.#unlink(conn.ownerId);
+		const key = linkKey(conn.ownerId, conn.computerId);
+		if (this.#links.get(key) === conn) {
+			this.#unlink(conn.ownerId, conn.computerId);
 			this.changed?.(conn.ownerId);
 		}
 	}
 
-	disconnect(ownerId: string, code = 1000, reason = "Unpaired"): void {
-		const link = this.#links.get(ownerId);
-		this.#unlink(ownerId);
-		link?.close(code, reason);
+	/** Closes one outpost's socket when `computerId` is given, or all sockets of `ownerId` otherwise. */
+	disconnect(ownerId: string, code = 1000, reason = "Unpaired", computerId?: string): void {
+		if (computerId) {
+			const link = this.#links.get(linkKey(ownerId, computerId));
+			this.#unlink(ownerId, computerId);
+			link?.close(code, reason);
+			return;
+		}
+		for (const link of this.#ownerLinks(ownerId)) {
+			this.#unlink(ownerId, link.computerId);
+			link.close(code, reason);
+		}
 	}
 
-	#unlink(ownerId: string): void {
-		this.#links.delete(ownerId);
-		const serving = this.#serving.get(ownerId);
-		this.#serving.delete(ownerId);
+	#unlink(ownerId: string, computerId: string): void {
+		const key = linkKey(ownerId, computerId);
+		this.#links.delete(key);
+		const serving = this.#serving.get(key);
+		this.#serving.delete(key);
 		serving?.stop();
 		serving?.unfile();
+		const ownerServing = this.#servingOwner.get(ownerId);
+		if (ownerServing?.computerId === computerId) {
+			this.#servingOwner.delete(ownerId);
+			ownerServing.stop();
+			ownerServing.unfile();
+		}
 	}
 
 	// ---- across processes ----
 
 	/**
-	 * Lets other processes reach computers this one holds: the Gate serving `/hosted/*` or a Runner calling `file_*` and `shell` asks on the bus,
-	 * and the one process that holds the owner's socket answers. Without a bus, a computer is reachable only from the process that holds it.
+	 * Lets other processes reach computers this one holds: the Gate serving `/hosted/*` or a Runner calling outpost tools asks on the bus,
+	 * and the process holding that outpost's socket answers. Without a bus, an outpost is reachable only from the process that holds it.
 	 */
 	useBus(bus: RelayBus): void {
 		this.#bus = bus;
 	}
 
-	/** This process holds the owner's computer: it answers for it on the bus until it does not, and tells the others, so a connection one of them holds for the owner is closed. */
-	#serve(ownerId: string, conn: ComputerConnection): void {
+	/** This process holds `(ownerId, computerId)`: serve its target-scoped subject (and legacy owner subject ONLY for the deterministic legacy/managed computer). */
+	#serve(ownerId: string, computerId: string, conn: ComputerConnection, serveLegacyOwner: boolean): void {
 		const bus = this.#bus;
 		if (!bus) return;
-		if (!this.#serving.has(ownerId)) {
-			const forward = (event: FileEvent) => bus.publish(ownerId, { k: "file_event", event });
-			this.#state(ownerId).listeners.add(forward);
-			const stop = bus.serve(ownerId, { rpc: (request) => this.#answer(ownerId, request), stream: (message) => this.#heard(ownerId, message) });
-			this.#serving.set(ownerId, { stop, unfile: () => this.#state(ownerId).listeners.delete(forward) });
+		const key = linkKey(ownerId, computerId);
+		if (!this.#serving.has(key)) {
+			const forward = (event: FileEvent) => bus.publish(ownerId, { k: "file_event", event }, computerId);
+			this.#state(ownerId, computerId).listeners.add(forward);
+			const stop = bus.serve(ownerId, { rpc: (request) => this.#answer(ownerId, computerId, request), stream: (message) => this.#heard(ownerId, computerId, message) }, computerId);
+			this.#serving.set(key, { stop, unfile: () => this.#state(ownerId, computerId).listeners.delete(forward) });
 		}
-		bus.publish(ownerId, { k: "connected", holder: this.#holder, at: conn.connectedAt });
+		bus.publish(ownerId, { k: "connected", holder: this.#holder, at: conn.connectedAt, computerId }, computerId);
+		if (serveLegacyOwner) this.#serveOwnerFallback(ownerId, conn);
 	}
 
-	/** Another process accepted the owner's computer: the older of the two connections is the stale one, and closes. */
-	#heard(ownerId: string, m: RelayStreamMessage): void {
+	#serveOwnerFallback(ownerId: string, conn: ComputerConnection): void {
+		const bus = this.#bus;
+		if (!bus) return;
+		const previous = this.#servingOwner.get(ownerId);
+		if (previous) {
+			previous.stop();
+			previous.unfile();
+		}
+		const computerId = conn.computerId;
+		const forward = (event: FileEvent) => bus.publish(ownerId, { k: "file_event", event });
+		this.#state(ownerId, computerId).listeners.add(forward);
+		const stop = bus.serve(ownerId, {
+			rpc: (request) => this.#answer(ownerId, computerId, request, false),
+			stream: (message) => this.#heard(ownerId, computerId, message),
+		});
+		this.#servingOwner.set(ownerId, { computerId, stop, unfile: () => this.#state(ownerId, computerId).listeners.delete(forward) });
+		bus.publish(ownerId, { k: "connected", holder: this.#holder, at: conn.connectedAt, computerId });
+	}
+
+	/** Another process accepted the same outpost: the older of the two connections for that `computerId` is the stale one, and closes. */
+	#heard(ownerId: string, computerId: string, m: RelayStreamMessage): void {
 		if (m.k === "connected") {
-			const link = this.#links.get(ownerId);
+			if (m.computerId !== undefined && m.computerId !== computerId) return;
+			const link = this.#links.get(linkKey(ownerId, computerId));
 			if (m.holder === this.#holder || !link) return;
 			if (link.connectedAt < m.at || (link.connectedAt === m.at && this.#holder < m.holder)) {
-				this.#unlink(ownerId);
+				this.#unlink(ownerId, computerId);
 				link.close(REPLACED, "Another computer connected with this token");
 			}
 			return;
@@ -746,21 +1125,25 @@ export class Relay {
 		else if (m.k === "end" && m.dir === "up") this.#hosted.get(m.id)?.close();
 	}
 
-	/** One request from another process, run on the computer this one holds. */
-	async #answer(ownerId: string, request: RelayRequest): Promise<RelayReply> {
-		const link = this.#links.get(ownerId);
+	/** One request from another process, run on the specific outpost `(ownerId, computerId)` this process holds. */
+	async #answer(ownerId: string, computerId: string, request: RelayRequest, targetScoped = true): Promise<RelayReply> {
+		const link = this.#links.get(linkKey(ownerId, computerId));
 		if (!link) return { ok: false, unavailable: true, message: "No computer is connected here" };
+		if (request.incarnation && link.incarnation !== request.incarnation) {
+			return { ok: false, status: 409, staleIncarnation: true, message: `Outpost ${computerId} reconnected with a new session incarnation; stale operation refused.` };
+		}
 		const bus = this.#bus!;
+		const target = targetScoped ? computerId : undefined;
 		const down = (id: string, data: string | Uint8Array | null) => {
 			if (data === null) {
 				this.#hosted.delete(id);
-				bus.publish(ownerId, { k: "end", id, dir: "down" });
-			} else bus.publish(ownerId, { k: "data", id, dir: "down", binary: typeof data !== "string", data: typeof data === "string" ? data : b64(data) });
+				bus.publish(ownerId, { k: "end", id, dir: "down" }, target);
+			} else bus.publish(ownerId, { k: "data", id, dir: "down", binary: typeof data !== "string", data: typeof data === "string" ? data : b64(data) }, target);
 		};
 		try {
 			switch (request.op) {
 				case "info":
-					return { ok: true, result: link.info };
+					return { ok: true, result: { info: link.info, computerId: link.computerId, incarnation: link.incarnation } };
 				case "call":
 					return { ok: true, result: await link.call(request.name, request.args, request.timeoutMs) };
 				case "watch":
@@ -789,13 +1172,63 @@ export class Relay {
 	}
 
 	/**
-	 * The owner's computer for a tool that needs one, wherever its socket is: this process's own, else the process that holds it, over the bus.
-	 * `CapabilityUnavailableError` when no process holds a live connection.
+	 * Acquires an outpost for `ownerId`. When `target.computerId` is given, routes strictly to that device (and checks `target.incarnation` when provided).
+	 * Without `target`, resolves the single deterministic computer (sole paired computer, or single managed/legacy-default computer) and routes strictly to
+	 * its `computerId`; refuses with 409 `ambiguous_outpost` when multiple separately paired Outposts exist with no deterministic default.
 	 */
-	async acquire(ownerId: string, capability: string): Promise<Computer> {
-		const link = this.#links.get(ownerId);
-		if (link) return link;
-		return acquireRemote(this.#bus, ownerId, capability);
+	async acquire(ownerId: string, capability: string, target?: OutpostTarget): Promise<Computer> {
+		const resolvedTarget: OutpostTarget = target?.computerId
+			? target
+			: { computerId: (await this.#resolveDefault(ownerId, capability)).id, ...(target?.incarnation ? { incarnation: target.incarnation } : {}) };
+		const computerId = resolvedTarget.computerId!;
+		const link = this.#links.get(linkKey(ownerId, computerId));
+		if (link) {
+			if (resolvedTarget.incarnation && link.incarnation !== resolvedTarget.incarnation) {
+				throw new ComputerError(409, `Outpost ${computerId} reconnected with a new session incarnation; stale operation refused.`, { code: "stale_incarnation" });
+			}
+			return link;
+		}
+		return acquireRemote(this.#bus, ownerId, capability, resolvedTarget);
+	}
+
+	/**
+	 * Authorizes `p` for `computer:use`, verifies `(p.ownerId, target.computerId)` is an active (non-revoked) outpost of that owner,
+	 * and acquires its live connection pinned to `target.incarnation` when given. Device IDs are never bearer capabilities.
+	 */
+	async acquireTarget(p: Principal, target: { computerId: string; incarnation?: string }, capability: string, busOverride?: RelayBus | null): Promise<Computer> {
+		await this.authz.enforce(p, "computer:use");
+		const row = await this.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT id, name FROM pim_app.computers WHERE id = $1 AND revoked_at IS NULL", [target.computerId])).rows[0] as { id: string; name: string } | undefined);
+		if (!row) throw new CapabilityUnavailableError(capability, `outpost ${target.computerId} is not paired or has been revoked`);
+		const local = this.#links.get(linkKey(p.ownerId, row.id));
+		if (local) {
+			if (target.incarnation && local.incarnation !== target.incarnation) {
+				throw new ComputerError(409, `Outpost "${row.name}" (${row.id}) reconnected with a new session incarnation; stale operation refused.`, { code: "stale_incarnation" });
+			}
+			return local;
+		}
+		return acquireRemote(busOverride ?? this.#bus, p.ownerId, capability, { computerId: row.id, ...(target.incarnation ? { incarnation: target.incarnation } : {}) });
+	}
+
+	/**
+	 * Resolves a human outpost name (or stable ID) for `p` to its active `(outpostId, incarnation, name)` and live connection.
+	 * Fails cleanly if unauthorized, not found, ambiguous, or offline — never falls back to cloud or another device.
+	 */
+	async resolveOutpost(p: Principal, nameOrId: string, capability: string, busOverride?: RelayBus | null): Promise<{ outpostId: string; name: string; incarnation: string; computer: Computer }> {
+		await this.authz.enforce(p, "computer:use");
+		const wanted = nameOrId.trim();
+		if (!wanted) throw new BadRequestError("Outpost name must not be empty");
+		const rows = await this.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT id, name FROM pim_app.computers WHERE revoked_at IS NULL ORDER BY id")).rows as { id: string; name: string }[]);
+		const byId = rows.find((r) => r.id === wanted);
+		const matches = byId ? [byId] : rows.filter((r) => r.name.toLowerCase() === wanted.toLowerCase());
+		if (matches.length === 0) {
+			const known = rows.map((r) => r.name).join(", ");
+			throw new CapabilityUnavailableError(capability, known ? `no paired outpost named "${wanted}" (paired: ${known})` : `no paired outpost named "${wanted}"`);
+		}
+		if (matches.length > 1) throw new BadRequestError(`Multiple paired outposts match "${wanted}"; specify the outpost ID instead.`);
+		const chosen = matches[0]!;
+		const computer = await this.acquireTarget(p, { computerId: chosen.id }, capability, busOverride);
+		if (!computer.incarnation) throw new CapabilityUnavailableError(capability, `outpost "${chosen.name}" (${chosen.id}) has no active session incarnation`);
+		return { outpostId: chosen.id, name: chosen.name, incarnation: computer.incarnation, computer };
 	}
 
 	/** A computer that speaks an older protocol is asked to update itself (once in ten minutes), when it is idle; one that cannot stays connected on the older protocol. */
@@ -803,7 +1236,7 @@ export class Relay {
 		if (conn.protocol >= PROTOCOL_VERSION) return;
 		setTimeout(() => {
 			const last = this.#askedToUpdate.get(conn.computerId) ?? 0;
-			if (!conn.idle || Date.now() - last < OUTDATED_RETRY_MS || this.#links.get(conn.ownerId) !== conn) return;
+			if (!conn.idle || Date.now() - last < OUTDATED_RETRY_MS || this.#links.get(linkKey(conn.ownerId, conn.computerId)) !== conn) return;
 			this.#askedToUpdate.set(conn.computerId, Date.now());
 			conn.close(OUTDATED, "Update pim-computer");
 		}, 1_000).unref();
@@ -812,46 +1245,52 @@ export class Relay {
 	/** Closes the sockets of owners who are no longer live (suspended or deleted) or whose token was revoked, so nothing keeps running for them. */
 	async sweep(): Promise<number> {
 		let closed = 0;
-		for (const [ownerId, conn] of [...this.#links]) {
-			const live = await this.authz.requireLive(ownerId).then(() => true, () => false);
-			const paired = live && (await this.db.owner(ownerId, async (tx) => !!(await tx.query("SELECT 1 FROM pim_app.token_consumers WHERE id = $1 AND revoked_at IS NULL", [conn.consumerId])).rowCount));
+		for (const conn of [...this.#links.values()]) {
+			const live = await this.authz.requireLive(conn.ownerId).then(() => true, () => false);
+			const paired = live && (await this.db.owner(conn.ownerId, async (tx) => !!(await tx.query("SELECT 1 FROM pim_app.token_consumers WHERE id = $1 AND revoked_at IS NULL", [conn.consumerId])).rowCount));
 			if (!paired) {
-				this.disconnect(ownerId, 4003, "Not allowed");
+				this.disconnect(conn.ownerId, 4003, "Not allowed", conn.computerId);
 				closed++;
 			}
 		}
 		return closed;
 	}
 
-	/** The owner's connected computer for a tool that needs one. */
-	require(ownerId: string, capability: string): ComputerConnection {
-		const link = this.#links.get(ownerId);
-		if (!link) throw new CapabilityUnavailableError(capability, "it needs a paired personal computer, and none is connected");
-		return link;
+	/** The owner's connected computer for a tool that needs one (or a specific outpost when `computerId` is given). Refuses ambiguous multi-device use. */
+	require(ownerId: string, capability: string, computerId?: string): ComputerConnection {
+		if (computerId) {
+			const link = this.#links.get(linkKey(ownerId, computerId));
+			if (!link) throw new CapabilityUnavailableError(capability, `outpost ${computerId} is not connected`);
+			return link;
+		}
+		const links = this.#ownerLinks(ownerId);
+		if (links.length === 0) throw new CapabilityUnavailableError(capability, "it needs a paired personal computer, and none is connected");
+		if (links.length > 1) throw new ConflictError("Multiple outposts are connected; specify computerId.", "ambiguous_outpost");
+		return links[0]!;
 	}
 
 	/** A call on the computer for `p`, after the owner is checked alive. */
-	async call<T = unknown>(p: Principal, capability: string, op: string, args: Record<string, unknown> = {}, timeoutMs?: number): Promise<T> {
+	async call<T = unknown>(p: Principal, capability: string, op: string, args: Record<string, unknown> = {}, timeoutMs?: number, target?: OutpostTarget): Promise<T> {
 		await this.authz.enforce(p, "computer:use");
-		return (await this.acquire(p.ownerId, capability)).call<T>(op, args, timeoutMs);
+		return (await this.acquire(p.ownerId, capability, target)).call<T>(op, args, timeoutMs);
 	}
 
 	/** Scoped computer-source operations; authorization of the root belongs to the caller. */
-	async staticRead(ownerId: string, root: string, path: string): Promise<{ data: string; revision: string; size: number }> {
-		const result = await (await this.acquire(ownerId, "static app files")).call<{ data: string; sha256: string; size: number }>("static_read", { root, path });
+	async staticRead(ownerId: string, root: string, path: string, target?: OutpostTarget): Promise<{ data: string; revision: string; size: number }> {
+		const result = await (await this.acquire(ownerId, "static app files", target)).call<{ data: string; sha256: string; size: number }>("static_read", { root, path });
 		return { data: result.data, revision: result.sha256, size: result.size };
 	}
 
-	async staticList(ownerId: string, root: string, path: string): Promise<{ entries: { path: string; name: string; type: "file" | "directory" }[] }> {
-		return (await this.acquire(ownerId, "static app files")).call("static_list", { root, path });
+	async staticList(ownerId: string, root: string, path: string, target?: OutpostTarget): Promise<{ entries: { path: string; name: string; type: "file" | "directory" }[] }> {
+		return (await this.acquire(ownerId, "static app files", target)).call("static_list", { root, path });
 	}
 
-	async staticIdentity(ownerId: string, root: string): Promise<{ identity: string }> {
-		return (await this.acquire(ownerId, "static app identity")).call("static_identity", { root });
+	async staticIdentity(ownerId: string, root: string, target?: OutpostTarget): Promise<{ identity: string }> {
+		return (await this.acquire(ownerId, "static app identity", target)).call("static_identity", { root });
 	}
 
-	async staticWrite(ownerId: string, root: string, path: string, text: string, expectedRevision: string): Promise<{ revision: string }> {
-		const result = await (await this.acquire(ownerId, "static app files")).call<{ sha256: string }>("static_write", { root, path, text, expectedHash: expectedRevision });
+	async staticWrite(ownerId: string, root: string, path: string, text: string, expectedRevision: string, target?: OutpostTarget): Promise<{ revision: string }> {
+		const result = await (await this.acquire(ownerId, "static app files", target)).call<{ sha256: string }>("static_write", { root, path, text, expectedHash: expectedRevision });
 		return { revision: result.sha256 };
 	}
 
@@ -866,17 +1305,19 @@ export class Relay {
 	 * `app_deploy`: puts a version's files on the computer and runs the backend there. A gated action: a person at their own keyboard is the approval,
 	 * anyone else (an agent, a token) needs a standing approval or gets `ApprovalRequiredError`. Without a computer: `CapabilityUnavailableError`.
 	 */
-	async deployApp(p: Principal, app: { id: string; version: number; files: Record<string, string>; manifest: { backend: { command: string; install?: string }; access: string }; port: number }): Promise<unknown> {
+	async deployApp(p: Principal, app: { id: string; version: number; files: Record<string, string>; manifest: { backend: { command: string; install?: string }; access: string }; port: number }, target?: OutpostTarget): Promise<unknown> {
 		const decision = await this.authz.authorize({ principal: p, ownerId: p.ownerId, action: "app:deploy", resource: { app: app.id, access: app.manifest.access } });
 		if (decision.outcome === "approval_required" && p.kind !== "user") throw new ApprovalRequiredError("app:deploy", decision.approvalKey);
-		const link = await this.acquire(p.ownerId, "app_deploy");
+		const link = target?.computerId
+			? await this.acquireTarget(p, { computerId: target.computerId, ...(target.incarnation ? { incarnation: target.incarnation } : {}) }, "app_deploy")
+			: await this.acquire(p.ownerId, "app_deploy");
 		return runBackend(link, { id: app.id, version: app.version, files: app.files, backend: app.manifest.backend, port: app.port, secret: this.appSecret(p.ownerId, app.id) });
 	}
 
 	/** What the computer says of an app's backend, or null while it cannot say (offline, or never run). */
-	async appStatus(ownerId: string, appId: string): Promise<{ state: string; restarts: number; since: number | null } | null> {
+	async appStatus(ownerId: string, appId: string, target?: OutpostTarget): Promise<{ state: string; restarts: number; since: number | null } | null> {
 		try {
-			const { apps } = await (await this.acquire(ownerId, "app_status")).call<{ apps: { id: string; state: string; restarts: number; since: number }[] }>("app_status", { id: computerAppId(appId) });
+			const { apps } = await (await this.acquire(ownerId, "app_status", target)).call<{ apps: { id: string; state: string; restarts: number; since: number }[] }>("app_status", { id: computerAppId(appId) });
 			const mine = apps.find((a) => a.id === computerAppId(appId));
 			return mine ? { state: mine.state, restarts: mine.restarts, since: mine.since } : { state: "stopped", restarts: 0, since: null };
 		} catch {
@@ -884,22 +1325,22 @@ export class Relay {
 		}
 	}
 
-	async appLogs(p: Principal, appId: string, bytes?: number): Promise<{ text: string }> {
-		return this.call(p, "app_logs", "app_logs", { id: computerAppId(appId), ...(bytes ? { bytes } : {}) });
+	async appLogs(p: Principal, appId: string, bytes?: number, target?: OutpostTarget): Promise<{ text: string }> {
+		return this.call(p, "app_logs", "app_logs", { id: computerAppId(appId), ...(bytes ? { bytes } : {}) }, undefined, target);
 	}
 
-	async stopApp(p: Principal, appId: string) {
-		return this.call(p, "app_stop", "app_stop", { id: computerAppId(appId) });
+	async stopApp(p: Principal, appId: string, target?: OutpostTarget) {
+		return this.call(p, "app_stop", "app_stop", { id: computerAppId(appId) }, undefined, target);
 	}
 
 	/**
 	 * Relays one HTTP request to an app's backend on the computer's loopback (`app_http`), so the computer needs no open port. At most 1 MiB in and
 	 * 4 MiB out, within 60 seconds. The owner must be live: a suspended owner's apps do not run (403), a deleted one's are gone (410). Offline: 503.
 	 */
-	async appHttp(ownerId: string, appId: string, request: AppHttpRequest): Promise<AppHttpResponse> {
+	async appHttp(ownerId: string, appId: string, request: AppHttpRequest, target?: OutpostTarget): Promise<AppHttpResponse> {
 		await this.authz.requireLive(ownerId, "hosted:run");
 		if ((request.body?.length ?? 0) > 1_048_576) throw new PimError(413, "too_large", "A request to an app is at most 1 MiB");
-		const link = await this.acquire(ownerId, "hosted app backend");
+		const link = await this.acquire(ownerId, "hosted app backend", target);
 		// The computer takes and gives headers as [name, value] pairs, so a header that repeats (set-cookie) keeps each of its values.
 		const r = await link.call<{ status: number; headers: [string, string][] | Record<string, string | string[]>; body: string }>("app_http", { id: computerAppId(appId), method: request.method, path: request.path, headers: Object.entries(request.headers), ...(request.body ? { body: Buffer.from(request.body).toString("base64") } : {}) }, 60_000);
 		const body = new Uint8Array(Buffer.from(r.body ?? "", "base64"));

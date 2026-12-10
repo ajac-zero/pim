@@ -20,6 +20,7 @@ import { parseRange } from "@pim/app/objects";
 import { type Computer, ComputerError } from "@pim/app/relay";
 import { BadRequestError, ConflictError, NotFoundError } from "@pim/app/errors";
 import { ok, type Reply, type Route, route } from "@pim/app/http";
+import { CapabilityUnavailableError } from "@pim/contracts/authz";
 import { filesPath, FILES_ROOT } from "../computer-tools.ts";
 import { shippedSkills } from "../builtin-skills.ts";
 import { installScript } from "../computer-install-script.ts";
@@ -110,11 +111,25 @@ const TRIGGERS_MODULES = ["triggers-host.ts", "triggers-runtime.ts", "triggers-a
 
 export function computerRoutes(options: { source?: string } = {}): Route[] {
 	const source = options.source ?? process.env.PIM_COMPUTER_SOURCE ?? fileURLToPath(new URL("../../../../services/computer/pim-computer.ts", import.meta.url));
-	/** The signed-in person's computer, for a route that calls it: the owner is checked alive and allowed. */
+	/**
+	 * The signed-in person's computer for a route that calls it: accepts explicit `?outpost=<idOrName>` to bind strictly to one Outpost,
+	 * or uses the deterministic single/default computer (refusing with 409 `ambiguous_outpost` when multiple Outposts exist).
+	 */
 	const withComputer = async (ctx: Parameters<Route["run"]>[0], capability: string) => {
 		const p = await ctx.principal();
 		await ctx.app.identity.authz.enforce(p, "computer:use");
+		const outpost = ctx.url.searchParams.get("outpost");
+		if (outpost) return { p, computer: (await ctx.app.relay.resolveOutpost(p, outpost, capability)).computer };
 		return { p, computer: await ctx.app.relay.acquire(p.ownerId, capability) };
+	};
+	const optionalComputer = async (ctx: Parameters<Route["run"]>[0], capability: string) => {
+		try {
+			return (await withComputer(ctx, capability)).computer;
+		} catch (error) {
+			// Offline/unpaired returns null for passive status views, while ambiguous multi-device Outposts (409) are surfaced explicitly.
+			if (error instanceof CapabilityUnavailableError) return null;
+			throw error;
+		}
 	};
 	const status = async (ctx: Parameters<Route["run"]>[0]) => {
 		const p = await ctx.principal();
@@ -124,6 +139,7 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 		return {
 			state: s.state,
 			managed: false,
+			...(s.ambiguous ? { ambiguous: true } : {}),
 			pairedAt,
 			error: null,
 			computer: info ? { agent: info.agent, hostname: info.hostname, platform: info.platform, arch: info.arch, user: info.user, root: info.root, browser: info.browser, screen: info.screen, desktop: info.desktop, connectedAt: info.connectedAt } : null,
@@ -151,12 +167,30 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 			await ctx.app.relay.unpair(await ctx.principal());
 			return ok(await status(ctx), 200, noStore);
 		}),
+		// Multi-device Outposts: list, pair an additional outpost, rename, and revoke one outpost without affecting others.
+		route("GET", "/api/outposts", async (ctx) => ok({ outposts: await ctx.app.relay.listOutposts(await ctx.principal()) }, 200, noStore)),
+		route("POST", "/api/outposts", async (ctx) => {
+			const p = await ctx.principal();
+			const body = await ctx.json();
+			const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 80) : "Outpost";
+			const paired = await ctx.app.relay.pairOutpost(p, name, 2);
+			return ok({ id: paired.computerId, name: paired.name, token: paired.token }, 201, noStore);
+		}),
+		route("PATCH", "/api/outposts/:id", async (ctx) => {
+			const p = await ctx.principal();
+			const body = await ctx.json();
+			if (typeof body.name !== "string" || !body.name.trim()) throw new BadRequestError("name is required");
+			return ok(await ctx.app.relay.renameOutpost(p, ctx.params[0]!, body.name), 200, noStore);
+		}),
+		route("DELETE", "/api/outposts/:id", async (ctx) => {
+			await ctx.app.relay.unpairOutpost(await ctx.principal(), ctx.params[0]!);
+			return ok({ ok: true }, 200, noStore);
+		}),
 		route("GET", "/api/computer/displays", async (ctx) => {
 			const p = await ctx.principal();
 			// The displays show the chats' titles, and taking one over pauses its agent: the person's browser only, like the desktop itself.
 			await ctx.app.identity.authz.enforce(p, "computer:screen");
-			await ctx.app.identity.authz.enforce(p, "computer:use");
-			const computer = await ctx.app.relay.acquire(p.ownerId, "displays").catch(() => null);
+			const computer = await optionalComputer(ctx, "displays");
 			const shown = await computer?.call<{ displays: unknown[]; queue: unknown[] }>("displays_list", {}).catch(() => null);
 			const label = (d: any) => ({ ...d, threadId: d.threadId, title: null });
 			return ok({ displays: (shown?.displays ?? []).map(label), queue: (shown?.queue ?? []).map(label) }, 200, noStore);
@@ -170,9 +204,7 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 			return ok(await computer.call("display_control", { thread: b.thread, mode: b.mode }), 200, noStore);
 		}),
 		route("GET", "/api/browser", async (ctx) => {
-			const p = await ctx.principal();
-			await ctx.app.identity.authz.enforce(p, "computer:use");
-			const computer = await ctx.app.relay.acquire(p.ownerId, "browser").catch(() => null);
+			const computer = await optionalComputer(ctx, "browser");
 			const shown = computer ? await withBrowser(computer, ctx.url.searchParams.get("session"), pageOf).catch(() => null) : null;
 			return ok({ available: computer?.info?.browser != null, page: shown ? { url: shown.url, title: shown.title } : null }, 200, noStore);
 		}),
@@ -217,12 +249,10 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 		}),
 		// The commands a chat's agents ran in the shell, with what they printed as they run; `version` the reader has seen gets no copy again.
 		route("GET", "/api/terminal", async (ctx) => {
-			const p = await ctx.principal();
-			await ctx.app.identity.authz.enforce(p, "computer:use");
 			const session = ctx.url.searchParams.get("session");
 			if (!session) throw new BadRequestError("session must name the chat whose commands to read");
 			const seen = Number(ctx.url.searchParams.get("version"));
-			const computer = await ctx.app.relay.acquire(p.ownerId, "shell").catch(() => null);
+			const computer = await optionalComputer(ctx, "shell");
 			// An older computer doesn't keep its commands: it has nothing to show.
 			const read = computer ? await computer.call<{ version: number; commands?: unknown[] }>("terminal_read", { thread: session, ...(Number.isInteger(seen) && seen > 0 ? { version: seen } : {}) }).catch(() => null) : null;
 			return ok({ available: read !== null, version: read?.version ?? 0, ...(read?.commands || !read ? { commands: read?.commands ?? [] } : {}) }, 200, noStore);

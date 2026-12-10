@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import sharp from "sharp";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -48,8 +48,7 @@ real("an agent on a paired computer", () => {
 		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0];
 		return JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
 	};
-	const results = async (tool: string) =>
-		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const results = async (tool: string) => toolResultsFrom(await transcript(), tool);
 	const ask = async (words: string, ...script: unknown[]) => {
 		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
@@ -130,30 +129,30 @@ real("an agent on a paired computer", () => {
 		expect((await web.call("GET", "/api/computer")).json.computer).toMatchObject({ agent: expect.stringContaining("pim-computer"), root: expect.any(String) });
 		writeFileSync(join(root, "hello.txt"), "line one\nline two\n");
 
-		const end = await ask("run a command", toolUse(fauxToolCall("shell", { command: "echo from-the-computer > made.txt; cat hello.txt" })), toolUse(fauxToolCall("file_read", { path: "/workspace/made.txt" })));
+		const end = await ask("run a command", toolUse(fauxToolCall("shell", { command: "echo from-the-computer > made.txt; cat hello.txt" })), toolUse(fauxToolCall("outpost_file_read", { path: "/workspace/made.txt" })));
 		await end();
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals")).rows[0].n).toBe(0);
 		expect(readFileSync(join(root, "made.txt"), "utf8")).toBe("from-the-computer\n");
 		expect((await results("shell"))[0]).toMatch(/Exit code 0[\s\S]*line one/);
-		expect((await results("file_read"))[0]).toContain("from-the-computer");
-		expect((await d.stack.admin.query("SELECT state, tool_name FROM pim_runtime.external_operations WHERE owner_id = $1", [ownerId])).rows).toEqual([{ state: "completed", tool_name: "shell" }]);
+		expect((await results("outpost_file_read"))[0]).toContain("from-the-computer");
+		expect((await d.stack.admin.query("SELECT state, tool_name FROM pim_runtime.external_operations WHERE owner_id = $1", [ownerId])).rows).toEqual([{ state: "completed", tool_name: "outpost_shell" }]);
 		// The chat's terminal shows the command with what it printed; a reader that has seen it gets no copy again.
 		const terminal = (await web.call("GET", `/api/terminal?session=${chatId}`)).json;
 		expect(terminal).toMatchObject({ available: true, commands: [{ callId: expect.any(String), command: "echo from-the-computer > made.txt; cat hello.txt", cwd: root, output: "line one\nline two\n", exitCode: 0 }] });
 		expect((await results("shell"))[0]).toContain(`Directory: ${root}`);
 		expect((await web.call("GET", `/api/terminal?session=${chatId}&version=${terminal.version}`)).json).toEqual({ available: true, version: terminal.version });
 
-		// Files: write, then a conflicting edit is refused, an edit lands, and a path outside /workspace is refused.
+		// Outpost files: write, edit, find, and a path outside /workspace is refused.
 		const end2 = await ask(
 			"work on files",
-			toolUse(fauxToolCall("file_write", { path: "/workspace/notes/a.md", content: "alpha\nbeta\n" })),
-			toolUse(fauxToolCall("file_edit", { path: "/workspace/hello.txt", edits: [{ oldText: "line two", newText: "line 2" }] }), fauxToolCall("file_read", { path: "/etc/passwd" }), fauxToolCall("file_find", { pattern: "**/*.md" })),
+			toolUse(fauxToolCall("outpost_file_write", { path: "/workspace/notes/a.md", content: "alpha\nbeta\n" })),
+			toolUse(fauxToolCall("outpost_file_edit", { path: "/workspace/hello.txt", edits: [{ oldText: "line two", newText: "line 2" }] }), fauxToolCall("outpost_file_read", { path: "/etc/passwd" }), fauxToolCall("outpost_file_find", { pattern: "**/*.md" })),
 		);
 		await end2();
 		expect(readFileSync(join(root, "notes/a.md"), "utf8")).toBe("alpha\nbeta\n");
 		expect(readFileSync(join(root, "hello.txt"), "utf8")).toBe("line one\nline 2\n");
-		expect((await results("file_read")).at(-1)).toMatch(/not one of the person's files/);
-		expect((await results("file_find")).at(-1)).toContain("/workspace/notes/a.md");
+		expect((await results("outpost_file_read")).at(-1)).toMatch(/is not under \/workspace/);
+		expect((await results("outpost_file_find")).at(-1)).toContain("/workspace/notes/a.md");
 		// The person sees the same files through the Gate.
 		const listing = await web.call("GET", "/api/files?path=/workspace");
 		expect(listing.json.entries.map((e: { name: string }) => e.name)).toEqual(expect.arrayContaining(["hello.txt", "notes", "made.txt"]));
@@ -203,7 +202,7 @@ real("an agent on a paired computer", () => {
 			const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_runtime.conversation_partitions WHERE public_chat_id = $1", [chat])).rows[0];
 			return c ? JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id))) : "[]";
 		};
-		await (await ask("write a skill", toolUse(fauxToolCall("file_write", { path: "/workspace/skills/weekly-report/SKILL.md", content: "---\nname: weekly-report\ndescription: How to write the weekly report\n---\nSummarize the week.\n" }))))();
+		await (await ask("write a skill", toolUse(fauxToolCall("file_write", { path: "/workspace/skills/weekly-report/SKILL.md", content: "---\nname: weekly-report\ndescription: How to write the weekly report\n---\nSummarize the week.\n" }), fauxToolCall("outpost_file_write", { path: "/workspace/skills/weekly-report/SKILL.md", content: "---\nname: weekly-report\ndescription: How to write the weekly report\n---\nSummarize the week.\n" }))))();
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals")).rows[0].n).toBe(0);
 		const standing = async () => {
 			await (await ask("list the skills", toolUse(fauxToolCall("shell", { command: "pim skills list --json" }))))();
@@ -223,7 +222,7 @@ real("an agent on a paired computer", () => {
 		]);
 		await (await ask("read them", toolUse(fauxToolCall("file_read", { path: "/workspace/skills/weekly-report/SKILL.md" }))))();
 		const prompt = await transcript();
-		expect(prompt).toContain("Skills in /workspace/skills (read SKILL.md with file_read when relevant):");
+		expect(prompt).toContain("Skills in /workspace/skills (read SKILL.md via codemode tools.file_read when relevant):");
 		expect(prompt).toContain("- computer-apps (/workspace/skills/computer-apps/SKILL.md): Build and open static multi-file apps");
 		expect(prompt).toContain("- weekly-report (/workspace/skills/weekly-report/SKILL.md): How to write the weekly report");
 		expect((await results("file_read")).at(-1)).toContain("Summarize the week.");
@@ -252,34 +251,7 @@ real("an agent on a paired computer", () => {
 		expect(JSON.parse((await results("shell")).at(-1)!)).toMatchObject({ ok: false, exitCode: 1, error: expect.stringContaining("not a built-in skill") });
 	}, 240_000);
 
-	it("tells the agent which files it saw changed since, with the person's next message and once, and not what it changed itself", async () => {
-		writeFileSync(join(root, "plan.txt"), "alpha\nbeta\ngamma\n");
-		const told = async () => (JSON.parse(await transcript()) as { model?: { role: string; content: unknown }[] }[]).flatMap((e) => e.model ?? []).filter((m) => m.role === "user" && JSON.stringify(m.content).includes("[Files you changed since your last turn]")).map((m) => JSON.stringify(m.content));
-		const end = await ask("read the plan", toolUse(fauxToolCall("file_read", { path: "/workspace/plan.txt" })));
-		await end();
-		const before = (await told()).length;
-		// The person edits it in the code editor (or any program does); the agent hears of it with their next message.
-		writeFileSync(join(root, "plan.txt"), "alpha\nBETA\ngamma\ndelta\n");
-		await (await ask("what do you think now?"))();
-		const blocks = await told();
-		expect(blocks).toHaveLength(before + 1);
-		expect(blocks.at(-1)).toContain("/workspace/plan.txt (changed)");
-		expect(blocks.at(-1)).toContain("-beta");
-		expect(blocks.at(-1)).toContain("+BETA");
-		expect(blocks.at(-1)).toContain("+delta");
-		expect(blocks.at(-1)).toContain("what do you think now?");
-		// Told once: nothing changed since, so the next message carries none. And what the agent wrote itself is not a change.
-		await (await ask("and the file_edit?", toolUse(fauxToolCall("file_edit", { path: "/workspace/plan.txt", edits: [{ oldText: "delta", newText: "epsilon" }] }))))();
-		await (await ask("anything else?"))();
-		expect(await told()).toHaveLength(before + 1);
-		// A deleted file is told as deleted.
-		rmSync(join(root, "plan.txt"));
-		await (await ask("still there?"))();
-		const last = (await told()).at(-1)!;
-		expect(last).toContain("/workspace/plan.txt (deleted)");
-	}, 180_000);
-
-	it("still reads, lists, finds, searches and edits what only Pim's objects hold, such as a file saved while the computer was offline, and puts new files on the computer", async () => {
+	it("keeps Pim-managed files strictly separate from Outpost disk files even while an Outpost is connected", async () => {
 		const path = "/workspace/offline/note.txt";
 		expect(existsSync(join(root, "offline"))).toBe(false);
 		await (await ask("what was saved?", toolUse(fauxToolCall("file_read", { path })), toolUse(fauxToolCall("file_list", { path: "/workspace/offline" })), toolUse(fauxToolCall("file_find", { pattern: "offline/**" })), toolUse(fauxToolCall("file_search", { query: "second", path: "/workspace/offline" }))))();
@@ -287,39 +259,37 @@ real("an agent on a paired computer", () => {
 		expect((await results("file_list")).at(-1)).toBe("file note.txt (32 bytes)");
 		expect((await results("file_find")).at(-1)).toBe("/workspace/offline/note.txt");
 		expect((await results("file_search")).at(-1)).toBe("/workspace/offline/note.txt:2: second line");
-		// An edit of it keeps to the objects it is in, with the hash it was read at; the computer has no copy, and a file that is new goes to the computer.
-		await (await ask("edit it", toolUse(fauxToolCall("file_edit", { path, edits: [{ oldText: "second", newText: "2nd" }] })), toolUse(fauxToolCall("file_write", { path: "/workspace/offline/fresh.txt", content: "on the computer" }))))();
+		// Pim file edits and writes stay in Pim object storage (never implicitly diverted to the Outpost disk).
+		await (await ask("edit it", toolUse(fauxToolCall("file_edit", { path, edits: [{ oldText: "second", newText: "2nd" }] })), toolUse(fauxToolCall("file_write", { path: "/workspace/offline/fresh.txt", content: "in pim objects" }))))();
 		expect((await results("file_edit")).at(-1)).toBe(`Edited ${path}.`);
 		expect(existsSync(join(root, "offline", "note.txt"))).toBe(false);
-		expect(readFileSync(join(root, "offline", "fresh.txt"), "utf8")).toBe("on the computer");
+		expect(existsSync(join(root, "offline", "fresh.txt"))).toBe(false);
 		expect((await web.call("GET", `/api/files/content?path=${encodeURIComponent(path)}`)).json).toBe("saved while offline\n2nd line\n");
-		// Both are in the listing, and a delete takes a file from wherever it is.
 		await (await ask("what is there?", toolUse(fauxToolCall("file_list", { path: "/workspace/offline" })), toolUse(fauxToolCall("file_delete", { path }))))();
-		expect((await results("file_list")).at(-1)).toBe("file fresh.txt (15 bytes)\nfile note.txt (29 bytes)");
+		expect((await results("file_list")).at(-1)).toBe("file fresh.txt (14 bytes)\nfile note.txt (29 bytes)");
 		expect((await web.call("GET", `/api/files/content?path=${encodeURIComponent(path)}`)).status).toBe(404);
 	}, 120_000);
 
-	it("answers at once when the computer's answer is bigger than the bus carries, and tells the model where /workspace is in the shell", async () => {
-		// A 1.5 MB attachment, as a PDF: a read of it asked for 1 MiB, which as base64 is more than NATS's default 1 MB limit, and the Gate waited out its timeout.
+	it("answers at once when the Outpost's answer is bigger than the bus carries, and tells the model where /workspace is in the shell", async () => {
 		writeFileSync(join(root, "big.pdf"), Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(1_500_000, 0)]));
 		writeFileSync(join(root, "big.txt"), "x".repeat(1_500_000));
 		const started = Date.now();
 		const end = await ask(
 			"read the pdf",
-			toolUse(fauxToolCall("file_read", { path: "/workspace/big.pdf" }), fauxToolCall("file_edit", { path: "/workspace/big.txt", edits: [{ oldText: "x", newText: "y" }] })),
+			toolUse(fauxToolCall("outpost_file_read", { path: "/workspace/big.pdf" }), fauxToolCall("outpost_file_edit", { path: "/workspace/big.txt", edits: [{ oldText: "x", newText: "y" }] })),
 		);
 		await end();
 		expect(Date.now() - started).toBeLessThan(25_000);
 		// The read takes less than the bus carries, finds the binary file, and says where the shell sees it.
-		const read = (await results("file_read")).at(-1)!;
+		const read = (await results("outpost_file_read")).at(-1)!;
 		expect(read).toContain("binary file (1500009 bytes)");
 		expect(read).toContain(`${realpathSync(root)}/big.pdf`);
 		expect(read).toContain("$PIM_WORKSPACE/big.pdf");
 		// A call that needs a bigger answer fails at once, naming its size.
-		expect((await results("file_edit")).at(-1)).toMatch(/answer is \d+ bytes, more than the 1048576 bytes/);
+		expect((await results("outpost_file_edit")).at(-1)).toMatch(/answer is \d+ bytes, more than the 1048576 bytes/);
 	}, 120_000);
 
-	it("shows the model a photo attached to a message, and one file_read opens, scaled down to what a model takes", async () => {
+	it("shows the model a photo attached to a message, and one outpost_file_read opens and emits via image(), scaled down to what a model takes", async () => {
 		// A noisy 3000x2000 JPEG, a few MB as a phone photo is: more than a request or one answer of the bus should carry as it is.
 		const photo = await sharp({ create: { width: 3000, height: 2000, channels: 3, background: "#808080", noise: { type: "gaussian", mean: 128, sigma: 60 } } }).jpeg({ quality: 70 }).toBuffer();
 		expect(photo.length).toBeGreaterThan(2_000_000);
@@ -353,12 +323,12 @@ real("an agent on a paired computer", () => {
 		// A picture that is no picture is refused, not sent on as one.
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: "bad", content: [{ type: "image", data: Buffer.from("not an image").toString("base64"), mimeType: "image/png" }] })).status).toBe(400);
 
-		// file_read: the whole photo is read in pieces, and the model's next request has it as a tool result's image, with a note.
+		// outpost_file_read + image(): the whole photo is read from the Outpost, stored as an authorized artifact, and emitted fitted into model context.
 		let read: Seen = [];
 		let note = "";
 		const end = await ask(
 			"look at photo.jpg",
-			toolUse(fauxToolCall("file_read", { path: "/workspace/photo.jpg" })),
+			toolUse(fauxToolCall("outpost_file_read", { path: "/workspace/photo.jpg" })),
 			(context: { messages: { role: string; content: Seen }[] }) => {
 				const result = context.messages.findLast((m) => m.role === "toolResult")!;
 				read = result.content.filter((part) => part.type === "image");
@@ -370,16 +340,15 @@ real("an agent on a paired computer", () => {
 		expect(read).toHaveLength(1);
 		expect(read[0]!.mimeType).toBe("image/jpeg");
 		expect(fitted(read[0]!).length).toBeLessThan(750_000);
-		expect(note).toContain(`/workspace/photo.jpg (${photo.length} bytes; scaled down to fit)`);
+		expect(note).toContain("photo.jpg");
 	}, 120_000);
 
-	it("writes an image it draws onto the computer too, where the agent's file and shell tools look, and says so", async () => {
+	it("keeps drawn images in Pim-managed files without implicitly writing to the Outpost disk", async () => {
 		const end = await ask("draw a kite", toolUse(fauxToolCall("generate_image", { prompt: "a red kite", path: "/workspace/images/kite.png" })));
 		await end();
 		const answer = JSON.parse((await results("generate_image")).at(-1)!);
-		expect(answer.note).toMatch(/file_read it/);
-		// It is a file on the computer, bytes intact, and still one of the files the chat shows.
-		expect(readFileSync(join(root, "images/kite.png")).equals(PNG)).toBe(true);
+		expect(answer.artifact).toMatchObject({ type: "image_artifact", path: "/workspace/images/kite.png" });
+		expect(existsSync(join(root, "images/kite.png"))).toBe(false);
 		const shown = await fetch(`${base(gate)}/api/files/content?path=${encodeURIComponent("/workspace/images/kite.png")}`, { headers: { "x-pim-ingress-secret": web.ingress, cookie: web.cookie } });
 		expect(Buffer.from(await shown.arrayBuffer()).equals(PNG)).toBe(true);
 	}, 120_000);
@@ -426,10 +395,11 @@ real("an agent on a paired computer", () => {
 		daemon?.kill("SIGKILL");
 		await connected(false);
 		const started = Date.now();
-		const end2 = await ask("again", toolUse(fauxToolCall("shell", { command: "true" }), fauxToolCall("file_read", { path: "/workspace/hello.txt" })));
+		const end2 = await ask("again", toolUse(fauxToolCall("shell", { command: "true" }), fauxToolCall("outpost_file_read", { path: "/workspace/hello.txt" })));
 		await end2();
 		expect(Date.now() - started).toBeLessThan(20_000);
 		expect((await results("shell")).at(-1)).toMatch(/Unavailable/);
+		expect((await results("outpost_file_read")).at(-1)).toMatch(/Unavailable/);
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals WHERE state = 'waiting'")).rows[0].n).toBe(0);
 	}, 180_000);
 

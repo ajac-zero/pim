@@ -66,9 +66,13 @@ describe("admin tool route selection", () => {
 		const asked: RelayRequest[] = [];
 		const bus = { request: async (_owner: string, request: RelayRequest) => {
 			asked.push(request);
-			return request.op === "info" ? { ok: true, result: { protocol: 2 } } : { ok: true, result: { commands: ["ffmpeg"] } };
+			return request.op === "info" ? { ok: true, result: { info: { protocol: 2 }, computerId: "pc_admin", incarnation: "inc-1" } } : { ok: true, result: { commands: ["ffmpeg"] } };
 		} } as unknown as RelayBus;
-		const relay = new Relay({} as never);
+		const relayDb = {
+			anonymous: async (work: any) => work({ query: async () => ({ rows: [{ column_name: "is_legacy_default" }, { column_name: "machine" }] }) }),
+			owner: async (_owner: string, work: any) => work({ query: async () => ({ rows: [{ id: "pc_admin", name: "My computer", last_seen_at: null, is_legacy_default: true, machine: "m1" }] }) }),
+		};
+		const relay = new Relay(relayDb as never);
 		expect(await toolJson("admin_read", { path: "/api/admin/computer/host-commands" }, {}, relay)).toMatchObject({ status: 501 });
 		expect(await toolJson("admin_read", { path: "/api/admin/computer/host-commands" }, { relay: async () => bus }, relay)).toMatchObject({ status: 200, body: { commands: ["ffmpeg"] } });
 		expect(asked.map((r) => r.op)).toEqual(["info", "call"]);

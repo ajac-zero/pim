@@ -161,6 +161,21 @@ describe("the computer host", () => {
 		expect((await stack.admin.query("SELECT 1 FROM pim_app.computer_requests WHERE owner_id = $1", [people.bob!.ownerId])).rowCount).toBe(0);
 	});
 
+	it("preserves separately paired Outposts when provisioning or re-provisioning a managed PimOS computer", async () => {
+		const pairedOutpost = await as("dee", "POST", "/api/outposts", { name: "Dee-Mac" });
+		expect(pairedOutpost.status).toBe(201);
+		const outpostLink = await connectsWith(pairedOutpost.json.token);
+		// Re-requesting dee's managed computer must NOT revoke or disconnect Dee-Mac.
+		const reReq = await as("dee", "POST", "/api/computer", { managed: true });
+		expect(reReq.status).toBe(201);
+		const [r] = (await sync(hostToken)).json.requests;
+		expect(r).toMatchObject({ op: "create", name: `pim-${people.dee!.ownerId.replace("_", "-")}` });
+		const active = (await stack.admin.query("SELECT id, name, machine, is_legacy_default FROM pim_app.computers WHERE owner_id = $1 AND revoked_at IS NULL ORDER BY name", [people.dee!.ownerId])).rows;
+		expect(active.map((row) => row.name)).toContain("Dee-Mac");
+		expect(active.find((row) => row.machine !== null)?.is_legacy_default).toBe(false);
+		expect(await app.relay.acquire(people.dee!.ownerId, "shell", { computerId: pairedOutpost.json.id })).toBe(outpostLink);
+	});
+
 	it("stops working when the admin forgets it, and the computers it made go on", async () => {
 		expect((await as("ada", "DELETE", "/api/admin/computer-host")).json).toMatchObject({ paired: false });
 		expect((await sync(hostToken)).status).toBe(401);

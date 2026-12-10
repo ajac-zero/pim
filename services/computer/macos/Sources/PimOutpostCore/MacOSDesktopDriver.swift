@@ -1,0 +1,593 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CoreMedia
+import Foundation
+import ScreenCaptureKit
+
+/// Maps Pim / Cua Driver key names and modifier names to macOS Carbon virtual key codes and `CGEventFlags`.
+public enum MacOSKeyMap {
+	public struct KeyChord: Equatable, Sendable {
+		public let keyCode: UInt16
+		public let flags: CGEventFlags
+
+		public init(keyCode: UInt16, flags: CGEventFlags) {
+			self.keyCode = keyCode
+			self.flags = flags
+		}
+	}
+
+	private static let specialKeys: [String: UInt16] = [
+		"return": 36, "enter": 36,
+		"tab": 48,
+		"space": 49, " ": 49,
+		"backspace": 51, "delete": 117, "del": 117,
+		"escape": 53, "esc": 53,
+		"left": 123, "arrowleft": 123,
+		"right": 124, "arrowright": 124,
+		"down": 125, "arrowdown": 125,
+		"up": 126, "arrowup": 126,
+		"home": 115, "end": 119,
+		"pageup": 116, "page_up": 116,
+		"pagedown": 121, "page_down": 121,
+		"f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+		"f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+		"a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+		"b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+		"1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29,
+		"]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35,
+		"l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
+	]
+
+	private static let modifierFlags: [String: CGEventFlags] = [
+		"cmd": .maskCommand, "command": .maskCommand, "meta": .maskCommand, "super": .maskCommand,
+		"ctrl": .maskControl, "control": .maskControl,
+		"alt": .maskAlternate, "option": .maskAlternate,
+		"shift": .maskShift,
+	]
+
+	/// Parses a key combination like `["cmd", "shift", "p"]` or `"ctrl+c"` into a virtual key code and modifier flags.
+	public static func parseChord(_ keys: [String]) -> KeyChord? {
+		var flags: CGEventFlags = []
+		var primaryKeyCode: UInt16?
+		for raw in keys {
+			let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+			if normalized.isEmpty { continue }
+			if let mod = modifierFlags[normalized] {
+				flags.insert(mod)
+			} else if let code = specialKeys[normalized] {
+				primaryKeyCode = code
+			} else {
+				return nil
+			}
+		}
+		guard let keyCode = primaryKeyCode else { return nil }
+		return KeyChord(keyCode: keyCode, flags: flags)
+	}
+
+	public static func parseKeyString(_ raw: String) -> KeyChord? {
+		let parts = raw.split(separator: "+").map(String.init)
+		return parseChord(parts)
+	}
+}
+
+public struct DriverContentPart: Codable, Equatable, Sendable {
+	public let type: String
+	public let text: String?
+	public let data: String?
+	public let mimeType: String?
+
+	public static func text(_ value: String) -> DriverContentPart {
+		DriverContentPart(type: "text", text: value, data: nil, mimeType: nil)
+	}
+
+	public static func image(base64: String, mimeType: String) -> DriverContentPart {
+		DriverContentPart(type: "image", text: nil, data: base64, mimeType: mimeType)
+	}
+}
+
+public struct DriverToolResponse: Codable, Equatable, Sendable {
+	public let content: [DriverContentPart]
+	public let isError: Bool
+
+	public init(content: [DriverContentPart], isError: Bool = false) {
+		self.content = content
+		self.isError = isError
+	}
+}
+
+/// High-level macOS desktop tool dispatcher answering Pim's `desktop_look`, `desktop_read`, and
+/// `desktop_act` calls through `MacOSDesktopBridge`, guarded by `OutpostStateMachine`,
+/// `DesktopLeaseManager`, and `ReceiptJournal`.
+public final class MacOSDesktopDriver: @unchecked Sendable {
+	public let bridge: MacOSDesktopBridge
+	public let stateMachine: OutpostStateMachine
+	public let journal: ReceiptJournal?
+
+	public init(
+		bridge: MacOSDesktopBridge,
+		stateMachine: OutpostStateMachine,
+		journal: ReceiptJournal? = nil
+	) {
+		self.bridge = bridge
+		self.stateMachine = stateMachine
+		self.journal = journal
+	}
+
+	/// Executes one Cua/Pim desktop tool name (`get_desktop_state`, `list_apps`, `get_window_state`,
+	/// `click`, `double_click`, `right_click`, `type_text`, `press_key`, `hotkey`, `scroll`,
+	/// `set_value`, `launch_app`, `kill_app`), enforcing permissions, exclusive mutation lease,
+	/// and session epoch fencing.
+	public func call(
+		tool: String,
+		args: [String: IPCJSONValue],
+		outpostId: String,
+		holderId: String = "agent",
+		expectedEpoch: UInt64? = nil
+	) async -> DriverToolResponse {
+		let isReadOnly = tool == "get_desktop_state" || tool == "list_apps" || tool == "get_window_state"
+		let requiredCapability: OutpostCapability = isReadOnly ? .desktopRead : .desktopControl
+
+		switch stateMachine.authorizeExecution(outpostId: outpostId, capability: requiredCapability, expectedEpoch: expectedEpoch) {
+		case .failure(let denial):
+			return DriverToolResponse(content: [.text("\(denial.code): \(denial.message)")], isError: true)
+		case .success:
+			break
+		}
+
+		if isReadOnly {
+			return await runReadTool(tool: tool, args: args)
+		}
+		return await runMutationTool(tool: tool, args: args, holderId: holderId, expectedEpoch: expectedEpoch)
+	}
+
+	private func runReadTool(tool: String, args: [String: IPCJSONValue]) async -> DriverToolResponse {
+		do {
+			switch tool {
+			case "get_desktop_state":
+				let shot = try await bridge.captureDesktopPNG()
+				let windows = bridge.listWindows()
+				let listing = windows.isEmpty
+					? "- none"
+					: windows.map { w in
+						"- window_id \(w.id), pid \(w.pid): \"\(w.title)\" (\(w.appName)) at (\(w.x), \(w.y)), \(w.w)×\(w.h)\(w.active ? " (active)" : "")"
+					}.joined(separator: "\n")
+				return DriverToolResponse(content: [
+					.image(base64: shot.png.base64EncodedString(), mimeType: "image/png"),
+					.text("The macOS desktop, \(shot.widthPx)×\(shot.heightPx) (scale \(shot.display.backingScaleFactor)x); x and y in desktop_act are this screenshot's pixels.\nWindows:\n\(listing)"),
+				])
+			case "list_apps":
+				let windows = bridge.listWindows()
+				let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+				let lines = apps.map { app -> String in
+					let name = app.localizedName ?? "(unnamed)"
+					let appWins = windows.filter { $0.pid == app.processIdentifier }.map { "\"\($0.title)\"" }
+					return "- \(name), pid \(app.processIdentifier): \(appWins.isEmpty ? "no visible windows" : appWins.joined(separator: ", "))"
+				}
+				return DriverToolResponse(content: [.text(lines.isEmpty ? "No GUI apps are open." : "Apps:\n\(lines.joined(separator: "\n"))")])
+			case "get_window_state":
+				guard let pid = args["pid"]?.intValue else {
+					return DriverToolResponse(content: [.text("pid names the app: list_apps or desktop_look shows it.")], isError: true)
+				}
+				let title = args["title"]?.stringValue
+				let query = args["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+				let tree = try bridge.readWindowAccessibilityTree(pid: Int32(pid), windowTitle: title)
+				let lines = tree.elements.compactMap { el -> String? in
+					if let q = query, !q.isEmpty {
+						let hay = [el.role, el.name, el.value ?? ""].joined(separator: " ").lowercased()
+						if !hay.contains(q) { return nil }
+					}
+					let val = (el.value != nil && el.value != el.name) ? " = \"\(String(el.value!.prefix(200)))\"" : ""
+					var states: [String] = []
+					if !el.enabled { states.append("disabled") }
+					if el.focused { states.append("focused") }
+					let stateStr = states.isEmpty ? "" : " (\(states.joined(separator: ", ")))"
+					return "[\(el.index)] \(el.role) \"\(el.name)\"\(val)\(stateStr) at (\(el.x), \(el.y)) \(el.w)×\(el.h)"
+				}
+				let head = "Snapshot \(tree.snapshotId): \"\(tree.windowTitle)\", pid \(pid). An element's token is \(tree.snapshotId):N."
+				let tail = tree.truncated ? "\n(Truncated to first 400 elements; pass a query to filter.)" : ""
+				return DriverToolResponse(content: [.text("\(head)\n\(lines.isEmpty ? "No matching elements." : lines.joined(separator: "\n"))\(tail)")])
+			default:
+				return DriverToolResponse(content: [.text("Unknown read tool: \(tool)")], isError: true)
+			}
+		} catch {
+			return DriverToolResponse(content: [.text(error.localizedDescription)], isError: true)
+		}
+	}
+
+	private func runMutationTool(
+		tool: String,
+		args: [String: IPCJSONValue],
+		holderId: String,
+		expectedEpoch: UInt64?
+	) async -> DriverToolResponse {
+		let lease: DesktopLease
+		do {
+			lease = try bridge.leaseManager.acquireMutationLease(holderId: holderId, expectedEpoch: expectedEpoch)
+		} catch let leaseError as DesktopLeaseError {
+			return DriverToolResponse(content: [.text("Desktop control lease denied: \(leaseError)")], isError: true)
+		} catch {
+			return DriverToolResponse(content: [.text(error.localizedDescription)], isError: true)
+		}
+
+		let geometry = bridge.currentGeometry()
+		let mainDisplay = geometry.mainDisplay ?? DisplayDescriptor(id: 0, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900), backingScaleFactor: 1.0, isMain: true)
+
+		do {
+			switch tool {
+			case "click", "double_click", "right_click":
+				guard let px = args["x"]?.doubleValue, let py = args["y"]?.doubleValue else {
+					return DriverToolResponse(content: [.text("click requires numeric x and y screenshot pixels.")], isError: true)
+				}
+				let pt = geometry.capturePixelToQuartzPoint(
+					pixelX: px,
+					pixelY: py,
+					display: mainDisplay,
+					captureWidthPx: mainDisplay.backingPixelWidth,
+					captureHeightPx: mainDisplay.backingPixelHeight
+				)
+				let button: MouseButtonKind = tool == "right_click" ? .right : .left
+				let count = tool == "double_click" ? 2 : 1
+				try bridge.postMouseClick(leaseToken: lease.token, epoch: lease.epoch, quartzPoint: pt, button: button, clickCount: count)
+				return DriverToolResponse(content: [.text("\(tool) at (\(Int(px)), \(Int(py))).")])
+
+			case "type_text":
+				guard let text = args["text"]?.stringValue, !text.isEmpty else {
+					return DriverToolResponse(content: [.text("type_text requires non-empty text.")], isError: true)
+				}
+				try bridge.postUnicodeText(leaseToken: lease.token, epoch: lease.epoch, text: text)
+				return DriverToolResponse(content: [.text("Typed \(text.count) characters.")])
+
+			case "press_key":
+				guard let key = args["key"]?.stringValue, let chord = MacOSKeyMap.parseKeyString(key) else {
+					return DriverToolResponse(content: [.text("Unsupported or missing key name.")], isError: true)
+				}
+				try bridge.postKey(leaseToken: lease.token, epoch: lease.epoch, keyCode: chord.keyCode, flags: chord.flags)
+				return DriverToolResponse(content: [.text("Pressed \(key).")])
+
+			case "hotkey":
+				let rawKeys = args["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []
+				guard let chord = MacOSKeyMap.parseChord(rawKeys) else {
+					return DriverToolResponse(content: [.text("Invalid hotkey combination.")], isError: true)
+				}
+				try bridge.postKey(leaseToken: lease.token, epoch: lease.epoch, keyCode: chord.keyCode, flags: chord.flags)
+				return DriverToolResponse(content: [.text("Pressed \(rawKeys.joined(separator: "+")).")])
+
+			case "scroll":
+				let dir = args["direction"]?.stringValue ?? "down"
+				let amount = Int32(min(50, max(1, args["amount"]?.intValue ?? 3)) * 40)
+				let dx: Int32 = dir == "left" ? amount : dir == "right" ? -amount : 0
+				let dy: Int32 = dir == "up" ? amount : dir == "down" ? -amount : 0
+				try bridge.postScroll(leaseToken: lease.token, epoch: lease.epoch, deltaX: dx, deltaY: dy)
+				return DriverToolResponse(content: [.text("Scrolled \(dir).")])
+
+			case "launch_app":
+				let urls = (args["urls"]?.arrayValue?.compactMap(\.stringValue) ?? []).compactMap(URL.init(string:))
+				if let name = args["name"]?.stringValue, !name.isEmpty {
+					let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: name)
+						?? URL(fileURLWithPath: "/Applications/\(name).app")
+					if FileManager.default.fileExists(atPath: appURL.path) {
+						let config = NSWorkspace.OpenConfiguration()
+						let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+						if !urls.isEmpty {
+							for url in urls { NSWorkspace.shared.open(url) }
+						}
+						return DriverToolResponse(content: [.text("Opened \(app.localizedName ?? name), pid \(app.processIdentifier).")])
+					}
+				}
+				if !urls.isEmpty {
+					for url in urls { NSWorkspace.shared.open(url) }
+					return DriverToolResponse(content: [.text("Opened \(urls.count) URL(s).")])
+				}
+				return DriverToolResponse(content: [.text("App not found and no URLs provided.")], isError: true)
+
+			case "kill_app":
+				guard let pid = args["pid"]?.intValue else {
+					return DriverToolResponse(content: [.text("kill_app requires pid.")], isError: true)
+				}
+				// Restrict kill_app to regular GUI applications; never terminate system/background processes.
+				guard let app = NSWorkspace.shared.runningApplications.first(where: {
+					$0.processIdentifier == Int32(pid) && $0.activationPolicy == .regular
+				}) else {
+					return DriverToolResponse(content: [.text("pid \(pid) is not a regular GUI app on this desktop.")], isError: true)
+				}
+				app.terminate()
+				return DriverToolResponse(content: [.text("Requested termination for \(app.localizedName ?? String(pid)) (pid \(pid)).")])
+
+			default:
+				return DriverToolResponse(content: [.text("Unsupported macOS desktop tool: \(tool)")], isError: true)
+			}
+		} catch {
+			return DriverToolResponse(content: [.text(error.localizedDescription)], isError: true)
+		}
+	}
+}
+
+/// On-demand ScreenCaptureKit + VideoToolbox H.264 live stream session producing `rcdp.v2` frames
+/// via `MediaStreamScheduler` (control priority + `frame_ack` backpressure).
+public final class MacOSLiveStreamSession: NSObject, SCStreamOutput, @unchecked Sendable {
+	public let sessionId: String
+	public let scheduler: MediaStreamScheduler
+	private let bridge: MacOSDesktopBridge
+	private let captureQueue = DispatchQueue(label: "dev.pim.outpost.stream.capture", qos: .userInteractive)
+	private let onOutbound: @Sendable (OutboundStreamMessage) -> Void
+
+	private var stream: SCStream?
+	private var encoder: MacOSH264Encoder?
+	private var sequence: UInt64 = 0
+	private var codecEpoch: Int = 1
+	private var widthPx: Int = 0
+	private var heightPx: Int = 0
+	private var activeDisplay: DisplayDescriptor?
+	private var running = false
+
+	public init(
+		sessionId: String = UUID().uuidString,
+		bridge: MacOSDesktopBridge,
+		scheduler: MediaStreamScheduler = MediaStreamScheduler(),
+		onOutbound: @escaping @Sendable (OutboundStreamMessage) -> Void
+	) {
+		self.sessionId = sessionId
+		self.bridge = bridge
+		self.scheduler = scheduler
+		self.onOutbound = onOutbound
+	}
+
+	public func start(displayId: CGDirectDisplayID? = nil) async throws {
+		guard PermissionInspector.hasScreenRecordingAccess() else {
+			throw DesktopBridgeError.permissionBlocked("Screen Recording permission required in System Settings")
+		}
+		let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+		let targetId = displayId ?? CGMainDisplayID()
+		guard let scDisplay = content.displays.first(where: { $0.displayID == targetId }) ?? content.displays.first else {
+			throw DesktopBridgeError.displayUnavailable("No active display found")
+		}
+
+		let geometry = bridge.currentGeometry()
+		let desc = geometry.displays.first(where: { $0.id == scDisplay.displayID })
+			?? DisplayDescriptor(id: scDisplay.displayID, bounds: CGRect(x: 0, y: 0, width: scDisplay.width, height: scDisplay.height), backingScaleFactor: 1.0, isMain: true)
+		self.activeDisplay = desc
+		// Cap live stream encoding resolution to 2560×1600 matching web/src/lib/computer-screen.ts MAX_DESKTOP_PX.
+		let rawW = desc.backingPixelWidth
+		let rawH = desc.backingPixelHeight
+		let fit = min(1.0, 2560.0 / Double(max(1, rawW)), 1600.0 / Double(max(1, rawH)))
+		self.widthPx = max(2, Int((Double(rawW) * fit).rounded()) & ~1)
+		self.heightPx = max(2, Int((Double(rawH) * fit).rounded()) & ~1)
+
+		scheduler.enqueueControl(MediaPlaneFraming.helloJSON())
+		scheduler.enqueueControl(MediaPlaneFraming.sessionOpenedJSON(sessionId: sessionId, widthPx: widthPx, heightPx: heightPx))
+		drainOutbound()
+
+		let sid = self.sessionId
+		let w = self.widthPx
+		let h = self.heightPx
+		let epoch = self.codecEpoch
+		self.encoder = try MacOSH264Encoder(width: w, height: h) { [weak self] annexB, isKeyframe, tsUs in
+			guard let self else { return }
+			self.sequence &+= 1
+			let header = VideoFrameHeader(
+				session_id: sid,
+				sequence: self.sequence,
+				codec_epoch: epoch,
+				width_px: w,
+				height_px: h,
+				capture_timestamp_us: tsUs,
+				codec: "h264",
+				keyframe: isKeyframe
+			)
+			guard let packet = try? MediaPlaneFraming.encodeVideoPacket(frame: header, payload: annexB) else { return }
+			_ = self.scheduler.enqueueVideo(sequence: self.sequence, keyframe: isKeyframe, packet: packet)
+			self.drainOutbound()
+		}
+
+		let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+		let config = SCStreamConfiguration()
+		config.width = widthPx
+		config.height = heightPx
+		config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+		config.pixelFormat = kCVPixelFormatType_32BGRA
+		config.showsCursor = true
+
+		let scStream = SCStream(filter: filter, configuration: config, delegate: nil)
+		try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+		try await scStream.startCapture()
+		self.stream = scStream
+		self.running = true
+		bridge.leaseManager.attachViewer(sessionId)
+	}
+
+	public func stop() async {
+		running = false
+		bridge.leaseManager.detachViewer(sessionId)
+		scheduler.dropAllVideo()
+		if let scStream = stream {
+			try? await scStream.stopCapture()
+		}
+		stream = nil
+		encoder?.invalidate()
+		encoder = nil
+	}
+
+	public func handleViewerControl(_ json: String) {
+		guard let data = json.data(using: .utf8),
+			let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+			let type = obj["type"] as? String
+		else { return }
+		let payload = obj["payload"] as? [String: Any] ?? [:]
+		switch type {
+		case "frame_ack":
+			if let seq = payload["sequence"] as? UInt64 {
+				scheduler.recordFrameAck(sequence: seq)
+			} else if let seqInt = payload["sequence"] as? Int, seqInt >= 0 {
+				scheduler.recordFrameAck(sequence: UInt64(seqInt))
+			}
+		case "request_keyframe":
+			scheduler.requestKeyframe()
+		case "interactive_input":
+			guard let events = payload["events"] as? [[String: Any]] else { return }
+			let geometry = bridge.currentGeometry()
+			let display = activeDisplay ?? geometry.displays.first(where: { $0.isMain }) ?? geometry.displays.first
+			for ev in events {
+				let kind = ev["kind"] as? String ?? ""
+				if kind == "pointer", let display {
+					let phase = ev["phase"] as? String ?? "move"
+					let xNorm = (ev["x"] as? NSNumber)?.doubleValue ?? 0
+					let yNorm = (ev["y"] as? NSNumber)?.doubleValue ?? 0
+					let quartz = geometry.normalizedToQuartzPoint(xNormalized: xNorm, yNormalized: yNorm, display: display)
+					let btnStr = (ev["button"] as? String ?? "left").lowercased()
+					let button: MouseButtonKind = btnStr == "right" ? .right : (btnStr == "middle" ? .middle : .left)
+					let dx = Int32((ev["delta_x"] as? NSNumber)?.intValue ?? 0)
+					let dy = Int32((ev["delta_y"] as? NSNumber)?.intValue ?? 0)
+					bridge.postViewerPointerEvent(phase: phase, button: button, quartzPoint: quartz, deltaX: dx, deltaY: dy)
+				} else if kind == "key" {
+					let state = (ev["state"] as? String ?? "down").lowercased()
+					let keyName = (ev["key"] as? String) ?? (ev["code"] as? String) ?? ""
+					var parts = (ev["modifiers"] as? [String]) ?? []
+					if !keyName.isEmpty { parts.append(keyName) }
+					if let chord = MacOSKeyMap.parseChord(parts) {
+						bridge.postViewerKeyEvent(keyCode: chord.keyCode, down: state == "down", flags: chord.flags)
+					}
+				} else if kind == "text", let text = ev["text"] as? String {
+					bridge.postViewerUnicodeText(text)
+				}
+			}
+		default:
+			break
+		}
+	}
+
+	public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+		guard running, type == .screen, let pixelBuffer = sampleBuffer.imageBuffer else { return }
+		let tsUs = Int64(Date().timeIntervalSince1970 * 1_000_000.0)
+		let forceKey = scheduler.needsKeyframe || sequence == 0
+		encoder?.encode(pixelBuffer: pixelBuffer, timestampUs: tsUs, forceKeyframe: forceKey)
+	}
+
+	private func drainOutbound() {
+		while let next = scheduler.dequeueNext() {
+			onOutbound(next)
+		}
+	}
+}
+
+/// Manages active on-demand macOS live stream sessions for local IPC polling with strict control priority
+/// and bounded video buffering (never continuous surveillance when idle).
+public final class MacOSLiveStreamHub: @unchecked Sendable {
+	private final class SessionBox {
+		let session: MacOSLiveStreamSession
+		var controlQueue: [String] = []
+		var videoQueue: [Data] = []
+		var closed = false
+
+		init(session: MacOSLiveStreamSession) {
+			self.session = session
+		}
+	}
+
+	private let bridge: MacOSDesktopBridge
+	private let maxBufferedVideoFrames: Int
+	private let condition = NSCondition()
+	private var sessions: [String: SessionBox] = [:]
+
+	public init(bridge: MacOSDesktopBridge, maxBufferedVideoFrames: Int = 6) {
+		self.bridge = bridge
+		self.maxBufferedVideoFrames = max(1, maxBufferedVideoFrames)
+	}
+
+	public func openSession(displayId: CGDirectDisplayID? = nil) async throws -> String {
+		let sessionId = UUID().uuidString
+		let session = MacOSLiveStreamSession(sessionId: sessionId, bridge: bridge) { [weak self] message in
+			self?.enqueue(sessionId: sessionId, message: message)
+		}
+		condition.lock()
+		sessions[sessionId] = SessionBox(session: session)
+		condition.unlock()
+		do {
+			try await session.start(displayId: displayId)
+			return sessionId
+		} catch {
+			condition.lock()
+			sessions.removeValue(forKey: sessionId)
+			condition.broadcast()
+			condition.unlock()
+			throw error
+		}
+	}
+
+	public func enqueue(sessionId: String, message: OutboundStreamMessage) {
+		condition.lock()
+		defer {
+			condition.broadcast()
+			condition.unlock()
+		}
+		guard let box = sessions[sessionId], !box.closed else { return }
+		switch message {
+		case .control(let text):
+			box.controlQueue.append(text)
+		case .video(_, _, let packet):
+			if box.videoQueue.count >= maxBufferedVideoFrames {
+				box.videoQueue.removeFirst(box.videoQueue.count - maxBufferedVideoFrames + 1)
+			}
+			box.videoQueue.append(packet)
+		}
+	}
+
+	public func poll(sessionId: String, timeoutMs: Int = 250) -> (closed: Bool, frames: [(isBinary: Bool, text: String?, binary: Data?)]) {
+		let deadline = Date().addingTimeInterval(Double(max(10, min(timeoutMs, 2000))) / 1000.0)
+		condition.lock()
+		defer { condition.unlock() }
+		while let box = sessions[sessionId], !box.closed, box.controlQueue.isEmpty, box.videoQueue.isEmpty {
+			if !condition.wait(until: deadline) {
+				break
+			}
+		}
+		guard let box = sessions[sessionId] else {
+			return (true, [])
+		}
+		var out: [(isBinary: Bool, text: String?, binary: Data?)] = []
+		// Control messages ALWAYS drain before video frames.
+		for text in box.controlQueue {
+			out.append((false, text, nil))
+		}
+		box.controlQueue.removeAll(keepingCapacity: true)
+		for packet in box.videoQueue {
+			out.append((true, nil, packet))
+		}
+		box.videoQueue.removeAll(keepingCapacity: true)
+		return (box.closed, out)
+	}
+
+	public func sendInput(sessionId: String, json: String) -> Bool {
+		condition.lock()
+		let box = sessions[sessionId]
+		condition.unlock()
+		guard let box, !box.closed else { return false }
+		box.session.handleViewerControl(json)
+		return true
+	}
+
+	public func closeSession(sessionId: String) async {
+		condition.lock()
+		let box = sessions.removeValue(forKey: sessionId)
+		box?.closed = true
+		condition.broadcast()
+		condition.unlock()
+		if let box {
+			await box.session.stop()
+		}
+	}
+
+	public func stopAll() async {
+		condition.lock()
+		let all = Array(sessions.values)
+		sessions.removeAll()
+		for box in all {
+			box.closed = true
+		}
+		condition.broadcast()
+		condition.unlock()
+		for box in all {
+			await box.session.stop()
+		}
+	}
+}

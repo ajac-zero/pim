@@ -2,7 +2,7 @@ import type { Principal } from "@pim/contracts/identity";
 import { type ExternalOperationRecord, type ExternalOperationState, operationSettled } from "@pim/contracts/runtime-seam";
 import { BadRequestError, ConflictError, NotFoundError, RefusedError } from "./errors.ts";
 import { Authorizer } from "./authz.ts";
-import { ownToolOf, type Permission } from "./tool-permissions.ts";
+import { ownToolLookupNames, ownToolOf, type Permission } from "./tool-permissions.ts";
 import type { Db, Tx } from "./db.ts";
 import { newId } from "./ids.ts";
 
@@ -104,7 +104,11 @@ export class Approvals {
 	async permission(ownerId: string, action: string, tool?: string): Promise<{ tool: string; permission: Permission; explicit: boolean } | null> {
 		const own = ownToolOf(action, tool);
 		if (!own) return null;
-		const chosen = await this.db.owner(ownerId, async (tx) => (await tx.query("SELECT permission FROM pim_app.tool_permissions WHERE audience = 'owner' AND app = '' AND tool = $1", [own.tool])).rows[0]?.permission as Permission | undefined);
+		const names = ownToolLookupNames(own.tool);
+		const chosen = await this.db.owner(ownerId, async (tx) => {
+			const found = (await tx.query("SELECT tool, permission FROM pim_app.tool_permissions WHERE audience = 'owner' AND app = '' AND tool = ANY($1::text[])", [names])).rows as { tool: string; permission: Permission }[];
+			return (found.find((r) => r.tool === own.tool) ?? found[0])?.permission;
+		});
 		return { tool: own.tool, permission: chosen ?? own.default, explicit: own.explicit === true };
 	}
 

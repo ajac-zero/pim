@@ -1,0 +1,258 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import PimOutpostCore
+
+final class OutpostCoreTests: XCTestCase {
+	func testSecretStoreAndRedactor() throws {
+		let store = InMemorySecretStore()
+		XCTAssertNil(try store.load(account: "pc_123"))
+		try store.save(account: "pc_123", secret: "pimc_supersecretvalue12345")
+		XCTAssertEqual(try store.load(account: "pc_123"), "pimc_supersecretvalue12345")
+		try store.delete(account: "pc_123")
+		XCTAssertNil(try store.load(account: "pc_123"))
+
+		let redacted = SecretRedactor.redact("Authorization: Bearer pimc_abc123.def_456 failed")
+		XCTAssertFalse(redacted.contains("abc123"))
+		XCTAssertTrue(redacted.contains("pimc_[REDACTED]"))
+	}
+
+	func testAuthenticatedLocalIPCAndDirectoryPermissions() throws {
+		let fm = FileManager.default
+		// Keep Unix socket path short (< 104 byte BSD sun_path limit on macOS).
+		let base = URL(fileURLWithPath: "/tmp").appendingPathComponent("pim-ipc-\(UUID().uuidString.prefix(8))")
+		try fm.createDirectory(at: base, withIntermediateDirectories: true)
+		defer { try? fm.removeItem(at: base) }
+
+		// World-readable/group-readable directory MUST be rejected.
+		let insecureDir = base.appendingPathComponent("insecure")
+		try fm.createDirectory(at: insecureDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+		_ = Darwin.chmod(insecureDir.path, 0o755)
+		let badServer = LocalIPCServer(socketPath: insecureDir.appendingPathComponent("test.sock").path) { req, _ in
+			IPCResponse(id: req.id, ok: true)
+		}
+		XCTAssertThrowsError(try badServer.start()) { error in
+			guard case LocalIPCError.invalidDirectoryPermissions = error else {
+				return XCTFail("Expected invalidDirectoryPermissions, got \(error)")
+			}
+		}
+
+		// Strict 0700 directory succeeds and authenticates same-UID peer.
+		let secureDir = base.appendingPathComponent("run")
+		try fm.createDirectory(at: secureDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+		_ = Darwin.chmod(secureDir.path, 0o700)
+		let sockPath = secureDir.appendingPathComponent("outpost.sock").path
+
+		let server = LocalIPCServer(socketPath: sockPath, maxMessageBytes: 1024) { req, peer in
+			XCTAssertEqual(peer.uid, Darwin.getuid())
+			if req.method == "ping" {
+				return IPCResponse(id: req.id, ok: true, result: .object(["pong": .bool(true), "pid": .int(Int64(peer.pid))]))
+			}
+			return IPCResponse(id: req.id, ok: false, error: IPCErrorBody(code: "ENOSYS", message: "unknown"))
+		}
+		try server.start()
+		defer { server.stop() }
+
+		let client = LocalIPCClient(socketPath: sockPath, maxMessageBytes: 4096)
+		let reply = try client.call(method: "ping")
+		XCTAssertTrue(reply.ok)
+		XCTAssertEqual(reply.result?.objectValue?["pong"]?.boolValue, true)
+
+		// Oversize message rejected cleanly by server.
+		let huge = String(repeating: "a", count: 2048)
+		let oversizedReply = try client.call(method: "ping", params: ["blob": .string(huge)])
+		XCTAssertFalse(oversizedReply.ok)
+		XCTAssertEqual(oversizedReply.error?.code, "EMSGSIZE")
+	}
+
+	func testPairingUsesOutpostsAPIAndKeepsTokenOutOfConfig() async throws {
+		final class MockURLProtocol: URLProtocol {
+			nonisolated(unsafe) static var lastRequest: URLRequest?
+			nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+			override class func canInit(with request: URLRequest) -> Bool { true }
+			override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+			override func startLoading() {
+				Self.lastRequest = request
+				guard let handler = Self.handler else { return }
+				do {
+					let (resp, data) = try handler(request)
+					client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+					client?.urlProtocol(self, didLoad: data)
+					client?.urlProtocolDidFinishLoading(self)
+				} catch {
+					client?.urlProtocol(self, didFailWithError: error)
+				}
+			}
+
+			override func stopLoading() {}
+		}
+
+		let urlConfig = URLSessionConfiguration.ephemeral
+		urlConfig.protocolClasses = [MockURLProtocol.self]
+		let session = URLSession(configuration: urlConfig)
+		let secrets = InMemorySecretStore()
+		let pairing = PairingClient(session: session, secretStore: secrets)
+
+		MockURLProtocol.handler = { req in
+			if req.httpMethod == "POST" {
+				XCTAssertEqual(req.url?.path, "/api/outposts")
+				let resp = HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
+				let body = Data("{\"id\":\"pc_mac1\",\"name\":\"Anibal MacBook\",\"token\":\"pimc_secret_mac_token_123\"}".utf8)
+				return (resp, body)
+			}
+			XCTAssertEqual(req.httpMethod, "DELETE")
+			XCTAssertEqual(req.url?.path, "/api/outposts/pc_mac1")
+			let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+			return (resp, Data("{\"ok\":true}".utf8))
+		}
+
+		let cfg = try await pairing.pairNewOutpost(
+			origin: "https://pim.example.test",
+			name: "Anibal MacBook",
+			userBearerToken: "user_tok",
+			grantedRoots: ["/Users/example/Projects"]
+		)
+		XCTAssertEqual(cfg.outpostId, "pc_mac1")
+		XCTAssertEqual(try secrets.load(account: "pc_mac1"), "pimc_secret_mac_token_123")
+
+		// Persisted config file must NEVER contain the token.
+		let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pim-cfg-\(UUID().uuidString)")
+		defer { try? FileManager.default.removeItem(at: tmpDir) }
+		let cfgPath = tmpDir.appendingPathComponent("config.json").path
+		let store = OutpostConfigStore(filePath: cfgPath)
+		try store.save(cfg)
+		let rawText = try String(contentsOfFile: cfgPath, encoding: .utf8)
+		XCTAssertFalse(rawText.contains("pimc_"))
+
+		// Unpair revokes only pc_mac1 and deletes Keychain secret.
+		try await pairing.unpairOutpost(origin: "https://pim.example.test", outpostId: "pc_mac1", userBearerToken: "user_tok")
+		XCTAssertNil(try secrets.load(account: "pc_mac1"))
+	}
+
+	func testStateMachineCapabilitiesLocalRevocationAndEpochFencing() {
+		let cfg = OutpostConfiguration(
+			outpostId: "pc_mac1",
+			name: "MacBook",
+			pimOrigin: "https://pim.example.test",
+			grantedRoots: []
+		)
+		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: false, accessibility: true, chromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+		sm.setConnected(true)
+
+		// Missing Screen Recording marks status permission_blocked and files blocked until user picks a folder.
+		XCTAssertEqual(sm.status(), .permissionBlocked)
+		let caps1 = sm.capabilityAdvertisement()
+		XCTAssertEqual(caps1["files"]?.status, .permissionBlocked)
+		XCTAssertEqual(caps1["desktop_read"]?.status, .permissionBlocked)
+		XCTAssertEqual(caps1["desktop_control"]?.status, .enabled)
+		XCTAssertEqual(caps1["browser"]?.status, .enabled)
+
+		// Grant folder + Screen Recording -> online.
+		var updated = cfg
+		updated.grantedRoots = ["/tmp/work"]
+		sm.setConfig(updated)
+		sm.setConnected(true)
+		sm.updatePermissions(PermissionSnapshot(screenRecording: true, accessibility: true, chromePath: nil))
+		XCTAssertEqual(sm.status(), .online)
+		XCTAssertEqual(sm.capabilityAdvertisement()["files"]?.status, .enabled)
+		XCTAssertEqual(sm.capabilityAdvertisement()["browser"]?.status, .unsupported)
+
+		// Execution bound to immutable outpostId + epoch.
+		let epochBefore = sm.currentEpoch
+		XCTAssertEqual(try? sm.authorizeExecution(outpostId: "pc_mac1", capability: .desktopControl, expectedEpoch: epochBefore).get(), epochBefore)
+		if case .failure(let denial) = sm.authorizeExecution(outpostId: "pc_other", capability: .desktopControl, expectedEpoch: epochBefore) {
+			XCTAssertEqual(denial.code, "wrong_outpost")
+		} else {
+			XCTFail("Expected wrong_outpost denial")
+		}
+
+		// Local revocation wins over cached server approval and increments epoch.
+		sm.revokeLocally(.desktopControl)
+		XCTAssertGreaterThan(sm.currentEpoch, epochBefore)
+		if case .failure(let denial) = sm.authorizeExecution(outpostId: "pc_mac1", capability: .desktopControl) {
+			XCTAssertEqual(denial.code, "permission_revoked")
+		} else {
+			XCTFail("Expected permission_revoked denial")
+		}
+
+		// Screen lock marks desktop temporarily unavailable and fences stale epochs.
+		sm.restoreLocalGrant(.desktopControl)
+		let preLockEpoch = sm.currentEpoch
+		sm.setScreenLocked(true)
+		XCTAssertEqual(sm.status(), .locked)
+		XCTAssertEqual(sm.capabilityAdvertisement()["desktop_control"]?.status, .temporarilyUnavailable)
+		if case .failure(let denial) = sm.authorizeExecution(outpostId: "pc_mac1", capability: .desktopControl, expectedEpoch: preLockEpoch) {
+			XCTAssertEqual(denial.code, "stale_epoch")
+		} else {
+			XCTFail("Expected stale_epoch denial")
+		}
+
+		// Headless outpost is valid with no desktop permissions.
+		var headlessCfg = updated
+		headlessCfg.headless = true
+		sm.setScreenLocked(false)
+		sm.setConfig(headlessCfg)
+		sm.setConnected(true)
+		sm.updatePermissions(PermissionSnapshot(screenRecording: false, accessibility: false, chromePath: nil))
+		XCTAssertEqual(sm.status(), .online)
+		XCTAssertEqual(sm.capabilityAdvertisement()["desktop_read"]?.status, .unsupported)
+		XCTAssertTrue(OutpostConfiguration.isDisallowedAutoRoot(NSHomeDirectory()))
+		XCTAssertTrue(OutpostConfiguration.isDisallowedAutoRoot("/"))
+	}
+
+	func testReceiptJournalPreventsDuplicatesAndPreservesUnknownOnRestart() throws {
+		let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pim-journal-\(UUID().uuidString)")
+		defer { try? FileManager.default.removeItem(at: tmpDir) }
+		let journalPath = tmpDir.appendingPathComponent("receipts.jsonl").path
+
+		let journal1 = try ReceiptJournal(filePath: journalPath)
+		XCTAssertEqual(try journal1.begin(operationId: "op_1", outpostId: "pc_1", capability: "exec", summary: "run ls"), .proceed)
+		try journal1.finish(operationId: "op_1", state: .completed, outcome: "exit 0")
+
+		// Duplicate completed op returns duplicateCompleted instead of re-executing.
+		if case .duplicateCompleted(let entry) = try journal1.begin(operationId: "op_1", outpostId: "pc_1", capability: "exec", summary: "run ls") {
+			XCTAssertEqual(entry.outcome, "exit 0")
+		} else {
+			XCTFail("Expected duplicateCompleted")
+		}
+
+		// Start op_2 and simulate crash/restart before finish.
+		XCTAssertEqual(try journal1.begin(operationId: "op_2", outpostId: "pc_1", capability: "desktop_control", summary: "click button"), .proceed)
+
+		let journal2 = try ReceiptJournal(filePath: journalPath)
+		XCTAssertEqual(journal2.entry(for: "op_2")?.state, .unknown)
+		if case .unknownPriorOutcome(let entry) = try journal2.begin(operationId: "op_2", outpostId: "pc_1", capability: "desktop_control", summary: "click button") {
+			XCTAssertEqual(entry.state, .unknown)
+		} else {
+			XCTFail("Expected unknownPriorOutcome after restart")
+		}
+	}
+
+	func testHelperCLIDoesNotExposeKeychainGet() throws {
+		// SwiftPM places built executables alongside the test bundle in `.build/<arch>/debug/`.
+		let buildDir = Bundle(for: OutpostCoreTests.self).bundleURL.deletingLastPathComponent()
+		let helperURL = buildDir.appendingPathComponent("pim-outpost-helper")
+		XCTAssertTrue(
+			FileManager.default.isExecutableFile(atPath: helperURL.path),
+			"Expected pim-outpost-helper to be built at \(helperURL.path)"
+		)
+
+		let process = Process()
+		process.executableURL = helperURL
+		process.arguments = ["keychain", "get", "--account", "pc_test"]
+		let stdoutPipe = Pipe()
+		let stderrPipe = Pipe()
+		process.standardOutput = stdoutPipe
+		process.standardError = stderrPipe
+		try process.run()
+		process.waitUntilExit()
+
+		let stdoutText = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+		let stderrText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+		XCTAssertNotEqual(process.terminationStatus, 0, "Helper CLI must reject keychain get")
+		XCTAssertTrue(stdoutText.isEmpty, "Helper CLI must not print anything to stdout for keychain get")
+		XCTAssertTrue(stderrText.contains("Unknown command"), "Expected Unknown command error on stderr, got: \(stderrText)")
+	}
+}

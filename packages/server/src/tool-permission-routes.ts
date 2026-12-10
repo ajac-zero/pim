@@ -11,7 +11,7 @@ import type { Tx } from "@pim/app/db";
 import { BadRequestError, NotFoundError } from "@pim/app/errors";
 import { ok, route, type Route } from "@pim/app/http";
 import { choiceDenies } from "@pim/app/operations";
-import { OWN_TOOLS, ownToolOf, choiceChanged, type OwnTool } from "@pim/app/tool-permissions";
+import { canonicalOwnToolName, choiceChanged, OWN_TOOLS, ownToolLookupNames, ownToolOf, type OwnTool } from "@pim/app/tool-permissions";
 import { approvalsOf } from "./compat/boot.ts";
 import { type ConnectorRow, type McpTool, type Permission, type PermissionRow, resolvePermission } from "./connector-tools.ts";
 
@@ -52,7 +52,9 @@ export function permissionRoutes(): Route[] {
 	};
 	/** One of Pim's own tools as the permissions screen lists it: for the person (`ownerRow`), with no connector. */
 	const ownInfo = (t: OwnTool, permissions: PermissionRow[]) => {
-		const chosen = permissions.find((x) => x.audience === "owner" && x.app === "" && x.tool === t.tool)?.permission ?? null;
+		const names = ownToolLookupNames(t.tool);
+		const found = permissions.filter((x) => x.audience === "owner" && x.app === "" && names.includes(x.tool));
+		const chosen = (found.find((x) => x.tool === t.tool) ?? found[0])?.permission ?? null;
 		return { app: null, appName: null, tool: t.tool, name: t.tool, description: t.description, readOnly: false, destructive: false, permission: chosen ?? t.default, default: t.default, chosen, changed: false, choices: t.explicit ? ["off", "ask"] : CHOICES };
 	};
 	const ownCircle = async (app: App, ownerId: string, id: string) => {
@@ -93,10 +95,20 @@ export function permissionRoutes(): Route[] {
 				if (app_ === "") {
 					// Pim's own tools are the person's: an agent has no switch among them.
 					if (agent) throw new NotFoundError(`That agent has no switch for ${b.tool}`);
-					const own = circle ? undefined : OWN_TOOLS.find((t) => t.tool === b.tool);
+					const canonicalTool = canonicalOwnToolName(b.tool);
+					const own = circle ? undefined : OWN_TOOLS.find((t) => t.tool === canonicalTool);
 					if (!own) throw new NotFoundError(`No tool ${b.tool}`);
 					if (own.explicit && b.permission === "on") throw new BadRequestError("This tool can only be off or ask: every change requires explicit approval");
-					await app.db.owner(p.ownerId, (tx) => store(tx, null));
+					const names = ownToolLookupNames(own.tool);
+					await app.db.owner(p.ownerId, async (tx) => {
+						if (b.permission === null) {
+							await tx.query("DELETE FROM pim_app.tool_permissions WHERE audience = $1 AND app = $2 AND tool = ANY($3::text[])", [audience, app_, names]);
+						} else {
+							await tx.query("INSERT INTO pim_app.tool_permissions (owner_id, audience, app, tool, permission, definition) VALUES ($1,$2,$3,$4,$5,NULL) ON CONFLICT (owner_id, audience, app, tool) DO UPDATE SET permission = excluded.permission, definition = NULL, updated_at = now()", [p.ownerId, audience, app_, own.tool, b.permission]);
+							const aliases = names.filter((n) => n !== own.tool);
+							if (aliases.length > 0) await tx.query("DELETE FROM pim_app.tool_permissions WHERE audience = $1 AND app = $2 AND tool = ANY($3::text[])", [audience, app_, aliases]);
+						}
+					});
 					return ok(ownInfo(own, (await rows(app, p.ownerId)).permissions));
 				}
 				// What is stored is tied to the tool as the server describes it now, so ask it first; a server that cannot answer leaves what was discovered.

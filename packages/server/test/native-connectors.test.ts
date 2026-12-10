@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { signWebhook } from "@pim/shared/webhook";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
@@ -146,8 +146,7 @@ real("native and OAuth connectors", () => {
 		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0];
 		return JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
 	};
-	const results = async (tool: string) =>
-		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const results = async (tool: string) => toolResultsFrom(await transcript(), tool);
 	const send = async (words: string, ...script: unknown[]) => {
 		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
@@ -552,7 +551,7 @@ real("native and OAuth connectors", () => {
 		const resultsIn = async (chat: string, tool: string) => {
 			const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_runtime.conversation_partitions WHERE public_chat_id = $1", [chat])).rows[0];
 			if (!c) return [];
-			return (await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+			return toolResultsFrom(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)), tool);
 		};
 		/** A turn in `chat`; a call that asks first is answered as `decide` says, and the turn is waited for. */
 		const repliesOf = async (chat: string) => {

@@ -93,14 +93,13 @@ describe("the canvas tools", () => {
 		for (const name of ["canvas_list_open", "canvas_get_selection"]) expect((await silent.use(name, {}, null)).text).toMatch(/^No app has this chat open right now/);
 	});
 
-	it("opens a file that is on a connected computer, or only in Pim's objects, and not one that is nowhere", async () => {
+	it("reads strictly from Pim-managed files without falling back to a connected computer", async () => {
 		await save("/workspace/only-in-pim.md", "# here\n");
 		const { use, published } = rig({ computer: { "/workspace/on-computer.md": "file", "/workspace/folder": "dir" } });
-		expect((await use("canvas_open_file", { path: "/workspace/on-computer.md" })).isError).toBe(false);
 		expect((await use("canvas_open_file", { path: "/workspace/only-in-pim.md" })).isError).toBe(false);
-		expect(await use("canvas_open_file", { path: "/workspace/folder" })).toMatchObject({ isError: true, text: "/workspace/folder is not a file." });
+		expect(await use("canvas_open_file", { path: "/workspace/on-computer.md" })).toMatchObject({ isError: true, text: expect.stringContaining("ENOENT") });
 		expect(await use("canvas_open_file", { path: "/workspace/nowhere.md" })).toMatchObject({ isError: true, text: expect.stringContaining("ENOENT") });
-		expect(published.map((n) => n.data.path)).toEqual(["/workspace/on-computer.md", "/workspace/only-in-pim.md"]);
+		expect(published.map((n) => n.data.path)).toEqual(["/workspace/only-in-pim.md"]);
 	});
 
 	it("opens a static app from Pim's files in the canvas, with the folder of documents it edits, and makes its link reusable", async () => {

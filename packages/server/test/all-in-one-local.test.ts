@@ -17,7 +17,7 @@ import { startProcess, type Process } from "../src/main.ts";
 import { localRelayBus, RelayNobody } from "../src/relay-bus.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { base } from "./support/processes.ts";
 import { createStack, freePort, replied, type Stack } from "./support/stack.ts";
 
@@ -146,8 +146,7 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 		const c = (await stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0];
 		return JSON.stringify(await readTranscript(stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
 	};
-	const results = async (tool: string) =>
-		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const results = async (tool: string) => toolResultsFrom(await transcript(), tool);
 	const turn = async (words: string, ...script: unknown[]) => {
 		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		const mine = n;
@@ -265,16 +264,16 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 		await waitFor("the computer to be online", async () => ((await web.call("GET", "/api/computer")).json.state === "online" ? true : undefined), 30_000);
 		await waitFor("the open app to be told of the computer", () => (app.notices("computer").length || app.frames.some((f) => f.type === "notice" && f.kind === "computer") ? true : undefined), 10_000);
 		// The Runner, which holds no socket, reaches the Gate's connection over the bus the two share.
-		await turn("run a command", toolUse(fauxToolCall("shell", { command: "echo from-the-computer > made.txt; echo $((6*7))" })), toolUse(fauxToolCall("file_read", { path: "/workspace/made.txt" })));
+		await turn("run a command", toolUse(fauxToolCall("shell", { command: "echo from-the-computer > made.txt; echo $((6*7))" })), toolUse(fauxToolCall("outpost_file_read", { path: "/workspace/made.txt" })));
 		expect((await results("shell"))[0]).toMatch(/Exit code 0[\s\S]*42/);
-		expect((await results("file_read")).at(-1)).toContain("from-the-computer");
+		expect((await results("outpost_file_read")).at(-1)).toContain("from-the-computer");
 		expect(existsSync(join(root, "made.txt"))).toBe(true);
 		expect(readFileSync(join(root, "made.txt"), "utf8")).toBe("from-the-computer\n");
-		// Gone, the computer is "none is connected" at once, not a timeout.
+		// Gone, the computer fails offline at once, not a timeout.
 		daemon.kill("SIGKILL");
 		await waitFor("the computer to be offline", async () => ((await web.call("GET", "/api/computer")).json.state === "offline" ? true : undefined), 30_000);
 		await turn("run it again", toolUse(fauxToolCall("shell", { command: "ls" })));
-		expect((await results("shell")).at(-1)).toMatch(/Unavailable: shell.*none is connected/);
+		expect((await results("shell")).at(-1)).toMatch(/(?:Unavailable: (?:shell|outpost).*(?:none is connected|not connected)|is offline)/);
 	}, 180_000);
 
 	it("tells Live at once when a session is revoked, which the periodic check would take seconds to find", async () => {

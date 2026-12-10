@@ -115,37 +115,48 @@ real("deferred tools and codemode", () => {
 		await d?.stack.drop();
 	}, 60_000);
 
-	it("leaves the specialized tools out of the first request, finds one with tool_search, and offers it from the next request on", async () => {
+	it("offers only codemode to the model, keeps namespaces stable, and lets scripts discover tools with searchTools/describeTool/describeNamespace", async () => {
 		const requests: Request[] = [];
 		const seen = (message: ReturnType<typeof fauxAssistantMessage>) => (ctx: Request) => (requests.push(structuredClone(ctx)), message);
-		await say(admin, "what can you do with the web?", seen(toolUse(fauxToolCall("tool_search", { query: "http_request", limit: 1 }))), closing((ctx) => requests.push(structuredClone(ctx))));
+		await say(
+			admin,
+			"what can you do with the web?",
+			seen(
+				toolUse(
+					fauxToolCall("codemode", {
+						code: `
+const found = await searchTools("http_request", { limit: 3 });
+const desc = await describeTool("http_request");
+const ns = await describeNamespace("web");
+return { found: found.map((t) => t.name), desc, ns: ns?.tools ?? [] };`,
+					}),
+				),
+			),
+			closing((ctx) => requests.push(structuredClone(ctx))),
+		);
 		const [one, two] = requests;
 		const first = { offered: offeredIn(one!), sections: sectionsIn(one!) };
 		const second = { offered: offeredIn(two!), sections: sectionsIn(two!) };
-		// Everyday tools are there upfront, with the two that find the rest; the specialized ones are not.
-		expect(first.offered).toEqual(expect.arrayContaining(["note", "recall", "fetch_url", "shell", "file_read", "delegate", "connector_call", "tool_search", "codemode"]));
-		for (const name of ["http_request", "trigger", "coding_start", "app_deploy", "browser_open", "desktop_look", "canvas_open_file", "create_agent", "generate_image", "find_connector", "ui_state", "admin_read", "hostops_exec"]) expect(first.offered).not.toContain(name);
-		// tool_search names the match, and it is offered from the next request, after what was offered before.
-		expect((await resultsOf(admin, "tool_search")).at(-1)).toMatch(/Loaded 1 tool\.[^]*- http_request:/);
-		expect(second.offered).toEqual([...first.offered, "http_request"]);
-		// The prompt does not change when a tool is loaded: tool_search has one fixed description, and codemode lists its namespaces, which the deferred tools are in, without counts.
+		// Only codemode is offered directly to the model; raw tools and tool_search are NOT offered.
+		expect(first.offered).toEqual(["codemode"]);
+		expect(second.offered).toEqual(["codemode"]);
 		expect(second.sections).toEqual(first.sections);
-		expect(declaredIn(two!, "tool_search")).toEqual(declaredIn(one!, "tool_search"));
+		const discovered = await returned(admin);
+		expect(discovered.found).toContain("http_request");
+		expect(discovered.desc).toContain("http_request");
+		expect(discovered.ns).toContain("http_request");
 		const codemode = first.sections.codemode!;
-		for (const name of ["files", "memory", "skills", "connectors", "web", "coding", "browser", "desktop", "apps", "triggers", "agents", "chat", "admin", "hostops"]) expect(codemode).toMatch(new RegExp(`^## ${name}$`, "m"));
+		for (const name of ["files", "memory", "skills", "connectors", "web", "coding", "outpost", "apps", "triggers", "agents", "chat", "admin", "hostops"]) expect(codemode).toMatch(new RegExp(`^## ${name}$`, "m"));
 		expect(codemode).not.toMatch(/^## \w+ \(\d+/m);
 	}, 120_000);
 
-	it("keeps a loaded tool for the rest of the chat and runs it, and does not run a deferred tool that was never loaded", async () => {
-		// In a chat of its own: the first test loaded http_request in the other.
+	it("rejects raw direct model calls to underlying tools while allowing them inside codemode", async () => {
 		const fresh: Person = { ...admin, chat: (await admin.web.call("POST", "/api/sessions", { title: "Orders" })).json.id };
-		const offered: string[][] = [];
-		const seen = (message: ReturnType<typeof fauxAssistantMessage>) => (ctx: Request) => (offered.push(offeredIn(ctx)), message);
-		await say(fresh, "ping the orders API", seen(toolUse(fauxToolCall("tool_search", { query: "http_request", limit: 1 }))), seen(toolUse(fauxToolCall("http_request", { method: "GET", url: ORDERS }))), closing((ctx) => offered.push(offeredIn(ctx))));
-		expect(offered.map((tools) => tools.includes("http_request"))).toEqual([false, true, true]);
+		await say(fresh, "try calling http_request directly", toolUse(fauxToolCall("http_request", { method: "GET", url: ORDERS })));
+		expect((await resultsOf(fresh, "http_request")).at(-1)).toMatch(/not available|cannot be called directly|not found/i);
+		expect(sent).toEqual([]);
+		await say(fresh, "ping the orders API via codemode", toolUse(fauxToolCall("codemode", { code: `return await tools.http_request({ method: "GET", url: ${JSON.stringify(ORDERS)} });` })));
 		expect(sent).toEqual([{ url: ORDERS, method: "GET" }]);
-		await say(fresh, "open a page", toolUse(fauxToolCall("browser_open", { url: "https://example.com" })));
-		expect((await resultsOf(fresh, "browser_open")).at(-1)).toMatch(/Tool browser_open is not available/);
 	}, 120_000);
 
 	it("runs a script that calls several tools at once", async () => {
@@ -202,7 +213,8 @@ return { year: JSON.parse(time).utc.slice(0, 2), request: await request };`;
 		const listing = `
 const names = ALL_TOOLS.map((tool) => tool.name);
 const found = (await searchTools("restart a service on this machine and read its logs", { limit: 20 })).map((tool) => tool.name);
-return { hostops: names.filter((name) => name.startsWith("hostops_")), admin: names.filter((name) => /^(admin_|pim_|ui_(routes|read|write|audit))/.test(name)), found: found.filter((name) => /^(hostops_|admin_)/.test(name)), guest: names.filter((name) => name.startsWith("guest_")), shell: names.includes("shell") };`;
+const outpostDesc = await describeTool("outpost.shell");
+return { hostops: names.filter((name) => name.startsWith("hostops_")), admin: names.filter((name) => /^(admin_|pim_|ui_(routes|read|write|audit))/.test(name)), found: found.filter((name) => /^(hostops_|admin_)/.test(name)), guest: names.filter((name) => name.startsWith("guest_")), outpostShell: typeof outpostDesc === "string" && outpostDesc.includes("outpost.shell") };`;
 		// The default agent and another agent of the admin's have the same tools: no agent is told apart.
 		for (const who of [admin, helper]) {
 			await say(who, "what can a script do here?", toolUse(fauxToolCall("codemode", { code: listing })));
@@ -212,7 +224,7 @@ return { hostops: names.filter((name) => name.startsWith("hostops_")), admin: na
 			expect(offered.found).toEqual(expect.arrayContaining(["hostops_restart"]));
 			// A guest's tools belong to a guest alone.
 			expect(offered.guest).toEqual([]);
-			expect(offered.shell).toBe(true);
+			expect(offered.outpostShell).toBe(true);
 		}
 		// Without the tools in the chat, a script finds none of them, lists none, and a call to one is not a function.
 		const calling = `
@@ -222,7 +234,7 @@ for (const name of ["hostops_stats", "admin_read"]) {
 }
 return failures;`;
 		await say(member, "what can a script do here?", toolUse(fauxToolCall("codemode", { code: listing })));
-		expect(await returned(member)).toEqual({ hostops: [], admin: [], found: [], guest: [], shell: true });
+		expect(await returned(member)).toEqual({ hostops: [], admin: [], found: [], guest: [], outpostShell: true });
 		await say(member, "try them anyway", toolUse(fauxToolCall("codemode", { code: calling })));
 		expect(await returned(member)).toEqual([expect.stringContaining("tools.hostops_stats does not exist"), expect.stringContaining("tools.admin_read does not exist")]);
 		// Nor does the model hear of their namespaces.

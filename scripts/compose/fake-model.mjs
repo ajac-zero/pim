@@ -37,8 +37,15 @@ createServer(async (req, res) => {
 		send({ choices: [{ index: 0, delta: { role: "assistant", content: `Calling ${name}.`, tool_calls: [{ index: 0, id: "call_" + Date.now(), type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] });
 		send({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
 	};
-	if (m && !lastTool) call(m[1], JSON.parse(m[2]));
-	else if (lastTool) answer(`Tool result: ${textOf(lastTool).slice(0, 400)}`);
+	const offered = new Set((request.tools ?? []).map((t) => t?.function?.name ?? t?.name).filter(Boolean));
+	const toCodemodeCall = (name, args) => {
+		if (name === "codemode" || offered.has(name) || !offered.has("codemode")) return { name, args };
+		return { name: "codemode", args: { code: `const r = await tools[${JSON.stringify(name)}](${JSON.stringify(args)}); text(typeof r === "string" ? r : JSON.stringify(r));` } };
+	};
+	if (m && !lastTool) {
+		const target = toCodemodeCall(m[1], JSON.parse(m[2]));
+		call(target.name, target.args);
+	} else if (lastTool) answer(`Tool result: ${textOf(lastTool).slice(0, 400)}`);
 	else if (say) answer(say[1]);
 	else answer(`Echo: ${text}`);
 	res.end("data: [DONE]\n\n");

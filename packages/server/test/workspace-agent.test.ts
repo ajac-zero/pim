@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -31,8 +31,7 @@ real("an agent in a space with no computer", () => {
 		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0];
 		return JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
 	};
-	const results = async (tool: string) =>
-		(JSON.parse(await entries()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const results = async (tool: string) => toolResultsFrom(await entries(), tool);
 	/** A turn that runs the calls one after another, and ends with its reply. The first approval it files is decided as `decide` says. */
 	const turn = async (words: string, calls: ReturnType<typeof fauxToolCall>[], decide?: { approve: boolean }) => {
 		faux.setResponses([...calls.map((call) => toolUse(call)), fauxAssistantMessage(`done ${++n}`)] as never);
@@ -104,12 +103,12 @@ real("an agent in a space with no computer", () => {
 		const [stale, exists] = (await results("file_write")).slice(-3);
 		expect(JSON.parse(stale!)).toMatchObject({ error: "conflict", code: "hash_mismatch", path: "/workspace/notes/a.md", currentHash: sha("alpha\nBETA\n") });
 		expect(JSON.parse(exists!)).toMatchObject({ code: "exists" });
-		expect((await results("file_write")).at(-1)).toMatch(/not one of the person's files/);
+		expect((await results("file_write")).at(-1)).toMatch(/is not under \/workspace/);
 		expect((await results("file_edit")).at(-1)).toContain("the text to replace was not found");
-		expect((await results("file_read"))[1]).toBe("/workspace/notes is a folder: list it with file_list.");
+		expect((await results("file_read"))[1]).toBe("/workspace/notes is a folder: list it instead.");
 		expect((await results("file_read"))[2]).toContain("ENOENT");
 		// What needs a computer says so, and the chat goes on.
-		expect((await results("shell"))[0]).toMatch(/Unavailable: shell.*none is connected/);
+		expect((await results("shell"))[0]).toMatch(/Unavailable: shell.*(?:none|no paired outpost) is connected/);
 		expect((await results("browser_open"))[0]).toMatch(/Unavailable: browser/);
 		expect(await content("/workspace/notes/a.md")).toBe("alpha\nBETA\n");
 	}, 240_000);
@@ -135,10 +134,10 @@ real("an agent in a space with no computer", () => {
 
 	it("reads the built-in skills as files, and lists a skill it writes from its next turn, a changed one, and one that replaces a built-in", async () => {
 		const prompt = await entries();
-		expect(prompt).toContain("Skills in /workspace/skills (read SKILL.md with file_read when relevant):");
+		expect(prompt).toContain("Skills in /workspace/skills (read SKILL.md via codemode tools.file_read when relevant):");
 		expect(prompt).toContain("- computer-apps (/workspace/skills/computer-apps/SKILL.md): Build and open static multi-file apps");
 		// What it is told of its files: /workspace is where they are kept, and what the shell would be used for goes through the file and canvas tools.
-		expect(prompt).toContain("`/workspace` is their durable file workspace, kept in Pim");
+		expect(prompt).toContain("Pim files in `/workspace` are the person's durable Pim-managed workspace");
 		expect(prompt).toContain("canvas_open_app");
 		expect(prompt).not.toContain("pim skills list");
 		await turn("read the skills", [fauxToolCall("file_read", { path: "/workspace/skills/computer-apps/SKILL.md" }), fauxToolCall("file_list", { path: "/workspace/skills" })]);

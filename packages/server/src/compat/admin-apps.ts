@@ -318,16 +318,21 @@ export function artifactRoutes(): Route[] {
 		}),
 		route("DELETE", "/api/artifacts/:id/publish", async ({ app, principal, params }) => (await app.apps.unpublish(await principal(), params[0]!), deleted())),
 
-		// The backend of an app that has one: how it is doing on the person's computer, what it printed, and the person's own choice to stop it or run a version.
+		// The backend of an app that has one: how it is doing on the person's computer (bound to the Outpost where it was deployed), what it printed, and the person's own choice to stop it or run a version.
 		route("GET", "/api/artifacts/:id/backend", async ({ app, principal, params, appsOrigin }) => {
 			const p = await principal();
 			await readable(app, p);
 			const info = await app.apps.backendOf(p, params[0]!);
 			const base = appsOrigin ? new URL(appsOrigin) : null;
+			const target = info.computerId ? { computerId: info.computerId } : undefined;
+			const computerState = info.computerId
+				? (await app.relay.acquireTarget(p, { computerId: info.computerId }, "app_status").then(() => "online" as const, () => "offline" as const))
+				: (await app.relay.status(p)).state;
 			return ok({
 				version: info.version,
-				status: info.version === null ? null : await app.relay.appStatus(p.ownerId, params[0]!),
-				computer: (await app.relay.status(p)).state,
+				status: info.version === null ? null : await app.relay.appStatus(p.ownerId, params[0]!, target),
+				computer: computerState,
+				computerId: info.computerId,
 				access: info.access,
 				// Where the app is at an address of its own, when this Pim has one for apps.
 				address: base && info.label ? `${base.protocol}//${info.label}.${base.host}/` : null,
@@ -336,26 +341,37 @@ export function artifactRoutes(): Route[] {
 		route("GET", "/api/artifacts/:id/backend/logs", async ({ app, principal, params }) => {
 			const p = await principal();
 			await readable(app, p);
-			await app.apps.backendOf(p, params[0]!);
+			const info = await app.apps.backendOf(p, params[0]!);
+			const target = info.computerId ? { computerId: info.computerId } : undefined;
 			// A backend that has never run has printed nothing.
-			const { text } = await app.relay.appLogs(p, params[0]!, 16_000).catch((error: { remote?: { code?: string } }) => (error.remote?.code === "ENOENT" ? { text: "" } : Promise.reject(error)));
+			const { text } = await app.relay.appLogs(p, params[0]!, 16_000, target).catch((error: { remote?: { code?: string } }) => (error.remote?.code === "ENOENT" ? { text: "" } : Promise.reject(error)));
 			return ok({ text });
 		}),
 		route("POST", "/api/artifacts/:id/backend/stop", async ({ app, principal, params }) => {
 			const p = await principal();
-			await app.apps.backendOf(p, params[0]!);
-			await app.relay.stopApp(p, params[0]!);
+			const info = await app.apps.backendOf(p, params[0]!);
+			const target = info.computerId ? { computerId: info.computerId } : undefined;
+			await app.relay.stopApp(p, params[0]!, target);
 			return ok({ stopped: true });
 		}),
 		route("POST", "/api/artifacts/:id/backend/run", async ({ app, principal, params, json }) => {
 			const p = await principal();
 			// Running a version starts its program on the computer: only the person, in their browser, chooses that without an approval.
 			if (p.kind !== "user") throw new RefusedError("Only the person, signed in to Pim in their browser, can run an app's backend", "session-only");
-			const wanted = Number((await json()).version);
+			const body = await json();
+			const wanted = Number(body.version);
 			if (!Number.isInteger(wanted)) throw new BadRequestError("version must be the version to run");
 			const run = await app.apps.backendToRun(p, params[0]!, wanted);
-			await app.relay.deployApp(p, run);
-			await app.apps.backendRan(p, run.id, run.version, run.manifest.access);
+			const existing = await app.apps.backendOf(p, params[0]!);
+			const requestedOutpost = typeof body.outpost === "string" && body.outpost.trim() ? body.outpost.trim() : typeof body.computerId === "string" && body.computerId.trim() ? body.computerId.trim() : null;
+			const target = requestedOutpost
+				? { computerId: (await app.relay.resolveOutpost(p, requestedOutpost, "app_deploy")).outpostId }
+				: existing.computerId
+					? { computerId: existing.computerId }
+					: undefined;
+			const link = target ? await app.relay.acquireTarget(p, target, "app_deploy") : await app.relay.acquire(p.ownerId, "app_deploy");
+			await app.relay.deployApp(p, run, link.computerId ? { computerId: link.computerId } : target);
+			await app.apps.backendRan(p, run.id, run.version, run.manifest.access, link.computerId ?? target?.computerId ?? null);
 			return ok({ running: run.version });
 		}),
 

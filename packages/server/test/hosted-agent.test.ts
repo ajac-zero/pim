@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { computerAppId } from "@pim/app/hosted-run";
 import { connect as connectApp } from "@pim/app/db";
@@ -42,8 +42,7 @@ real("an app with a backend, deployed by an agent", () => {
 		const c = (await d.stack.admin.query("SELECT partition_id, conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0];
 		return JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
 	};
-	const results = async (tool: string) =>
-		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const results = async (tool: string) => toolResultsFrom(await transcript(), tool);
 	const ask = async (words: string, ...script: unknown[]) => {
 		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
 		expect((await web.call("POST", `/api/sessions/${chatId}/messages`, { commandId: `m-${n}`, text: words })).status).toBe(202);
@@ -92,7 +91,7 @@ real("an app with a backend, deployed by an agent", () => {
 	it("runs the folder's backend only after the person approves, and the address reaches it", async () => {
 		const end = await ask("deploy the site", toolUse(fauxToolCall("app_deploy", { path: "/workspace/site", title: "Site" })));
 		const approval = await waitFor("the deploy to wait for the person", async () => (await d.stack.admin.query("SELECT id, tool, args FROM pim_app.approvals WHERE state = 'waiting'")).rows[0], 60_000);
-		expect(approval.args.summary).toBe("Deploy /workspace/site as the app Site, and run its backend on your computer");
+		expect(approval.args.summary).toBe("Deploy /workspace/site as the app Site, and run its backend on My computer");
 		// Nothing has run: no app, no release on the computer.
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.artifacts")).rows[0].n).toBe(0);
 		expect(existsSync(join(root, ".pim/apps"))).toBe(false);
@@ -129,11 +128,11 @@ real("an app with a backend, deployed by an agent", () => {
 		expect(JSON.parse((await results("app_backends")).at(-1)!)).toMatchObject({ apps: [{ id: appId, kind: "backend", link: `/artifacts/${appId}` }] });
 		const end = await ask("how is it", toolUse(fauxToolCall("app_logs", { id: appId })));
 		await end();
-		expect((await results("app_logs"))[0]).toMatch(/^running, restarted 0 times, version 1\./);
+		expect((await results("app_logs"))[0]).toMatch(/^running, restarted 0 times, version 1 \(on My computer\)\./);
 		expect((await web.call("GET", `/api/artifacts/${appId}/backend/logs`)).json).toHaveProperty("text");
 
 		await (await ask("stop it", toolUse(fauxToolCall("app_stop", { id: appId }))))();
-		expect((await results("app_stop"))[0]).toBe("Stopped.");
+		expect((await results("app_stop"))[0]).toBe("Stopped on My computer.");
 		await settled("stopped");
 		const { path } = (await web.call("POST", `/api/apps/${appId}/open`, {})).json;
 		expect((await web.call("GET", path)).status).toBeGreaterThanOrEqual(500);

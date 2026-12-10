@@ -5,7 +5,7 @@ import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -86,8 +86,7 @@ real("guests, circles and the admin's agents", () => {
 		if (!c) return "[]";
 		return JSON.stringify(await readTranscript(d.stack.runtime, who.ownerId, c.partition_id, Number(c.conversation_id)));
 	};
-	const results = async (who: Person, tool: string) =>
-		(JSON.parse(await transcript(who)) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const results = async (who: Person, tool: string) => toolResultsFrom(await transcript(who), tool);
 	const finish = (who: Person) => waitFor("the turn to end", async () => (replied(await transcript(who), `done ${n}`) ? true : undefined), 60_000);
 	const send = async (who: Person, words: string, park: boolean, ...script: unknown[]) => {
 		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
@@ -232,12 +231,12 @@ real("guests, circles and the admin's agents", () => {
 		expect(listed).toContain('"asksFirst": true');
 		expect(listed).not.toContain("internal");
 		// Nothing of the host's own tools, the web or the host's connectors outside the bot's list.
-		expect((await results(guest, "fetch_url"))[0]).toMatch(/isn't available here/);
-		expect((await results(guest, "connector_tools"))[0]).toMatch(/isn't available here/);
+		expect((await results(guest, "fetch_url"))[0]).toMatch(/does not exist|isn't available here/);
+		expect((await results(guest, "connector_tools"))[0]).toMatch(/does not exist|isn't available here/);
 		// Nor can it mark its chat Done: that is the person's own agent's to do in their own chats.
-		expect((await results(guest, "mark_done"))[0]).toMatch(/isn't available here/);
+		expect((await results(guest, "mark_done"))[0]).toMatch(/does not exist|isn't available here/);
 		// A script is no way round that: its calls are the chat's own, and the same ones are refused.
-		expect((await results(guest, "codemode"))[0]).toMatch(/fetch_url isn't available here/);
+		expect((await results(guest, "codemode"))[4]).toMatch(/tools\.fetch_url does not exist|fetch_url isn't available here/);
 		expect((await results(guest, "guest_call"))[0]).toContain('search ok {"q":"printer"}');
 		expect((await results(guest, "guest_call"))[1]).toMatch(/doesn't share a tool internal/);
 		expect(mcp.calls).toEqual([{ name: "search", arguments: { q: "printer" }, authorization: `Bearer ${TOKEN}` }]);
@@ -402,7 +401,7 @@ real("guests, circles and the admin's agents", () => {
 
 		// A member's agent has none of them, and another agent of the admin's has them as the default agent does: every agent is a peer, and the audit log names the one that acted.
 		await send(bob, "run the pim", false, toolUse(fauxToolCall("admin_read", { path: "/api/admin/stats" })));
-		expect((await results(bob, "admin_read")).at(-1)).toMatch(/Tool admin_read is not available/);
+		expect((await results(bob, "admin_read")).at(-1)).toMatch(/tools\.admin_read does not exist|Tool admin_read is not available/);
 		const other: Person = { ...host, chat: (await host.web.call("POST", "/api/sessions", { title: "Helper", agentId })).json.id };
 		await send(other, "run the pim", false, toolUse(fauxToolCall("admin_read", { path: "/api/admin/stats" })));
 		expect(JSON.parse((await results(other, "admin_read")).at(-1)!)).toMatchObject({ status: 200 });
@@ -491,30 +490,31 @@ real("guests, circles and the admin's agents", () => {
 		// A member's agent has none of them.
 		await send(bob, "use the app routes", false, toolUse(fauxToolCall("ui_read", { path: "/api/memory/log" })));
 		// The model is not offered the tool, and the harness refuses a call to one it was not.
-		expect((await results(bob, "ui_read")).at(-1)).toMatch(/Tool ui_read is not available/);
+		expect((await results(bob, "ui_read")).at(-1)).toMatch(/tools\.ui_read does not exist|Tool ui_read is not available/);
 	}, 240_000);
 
 	it("offers the deployment's tools only to the admin's agents, and the guest's tools only to a guest", async () => {
 		const deployment = [...ADMIN_TOOL_NAMES, ...HOSTOPS_TOOL_NAMES];
-		// The tools a request offers are what its system messages add and remove, in order.
-		const offeredNow = async (who: Person, ...before: unknown[]) => {
+		// Inside codemode, every chat discovers only its authorized tools via ALL_TOOLS (while the model itself is offered only `codemode`).
+		const callableIn = async (who: Person) => {
 			let offered: string[] = [];
-			await send(who, "what can you do?", false, ...before, ((ctx: { messages: { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
+			await send(who, "what can you do?", false, ((ctx: { messages: { role: string; toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] }[] }) => {
 				const tools = new Set<string>();
 				for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsAdded ?? []) tools.add(t.name);
 				for (const m of ctx.messages) if (m.role === "system") for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
 				offered = [...tools];
-				return toolUse(fauxToolCall("current_time", {}));
+				return toolUse(fauxToolCall("codemode", { code: "return ALL_TOOLS.map((t) => t.name);" }));
 			}) as never);
-			return offered;
+			expect(offered).toEqual(["codemode"]);
+			const raw = (await results(who, "codemode")).at(-1) ?? "";
+			const idx = raw.indexOf("Output:\n");
+			return JSON.parse(idx >= 0 ? raw.slice(idx + "Output:\n".length) : raw) as string[];
 		};
-		// What a chat has: what it is offered, and the deployment's tools it can find with tool_search and so be offered.
-		const offeredTo = (who: Person) => offeredNow(who, toolUse(...deployment.map((name) => fauxToolCall("tool_search", { query: name, limit: 1 }))));
 		const asHelper: Person = { ...host, chat: (await host.web.call("POST", "/api/sessions", { title: "Helper tools", agentId })).json.id };
-		const first = await offeredTo(host);
-		const helper = await offeredTo(asHelper);
-		const member = await offeredTo(bob);
-		// Every agent of the admin's is offered the deployment's tools, the default one and any other.
+		const first = await callableIn(host);
+		const helper = await callableIn(asHelper);
+		const member = await callableIn(bob);
+		// Every agent of the admin's has the deployment's tools inside codemode, the default one and any other.
 		for (const kept of [first, helper]) expect(kept).toEqual(expect.arrayContaining(["note", "mark_done", ...deployment]));
 		// A member's agent keeps everything else and none of the deployment's.
 		for (const other of [helper, member]) {
@@ -531,7 +531,7 @@ real("guests, circles and the admin's agents", () => {
 		expect(await hiddenFrom(guest)).toEqual(expect.arrayContaining(deployment));
 		expect(await hiddenFrom(host)).toEqual(expect.arrayContaining(["guest_tools", "guest_call"]));
 		// The list a chat is offered does not change from one message to the next.
-		expect(await offeredNow(asHelper)).toEqual(helper);
+		expect(await callableIn(asHelper)).toEqual(helper);
 		// The tools still decide for themselves who may call them, for a call that reaches them some other way.
 		const agentOf = (owner: string, id: string) => ({ kind: "agent", ownerId: owner, agentId: id }) as never;
 		expect(await operatorRefusal(app, host.ownerId, agentOf(host.ownerId, "pim"))).toBeNull();
@@ -540,7 +540,7 @@ real("guests, circles and the admin's agents", () => {
 		expect(await operatorRefusal(app, bob.ownerId, agentOf(bob.ownerId, "pim"))).toMatch(/Only the admin/);
 		// A call to a tool it was not offered is refused.
 		await send(bob, "try it anyway", false, toolUse(fauxToolCall("pim_health", {})));
-		expect((await results(bob, "pim_health")).at(-1)).toMatch(/Tool pim_health is not available/);
+		expect((await results(bob, "pim_health")).at(-1)).toMatch(/tools\.pim_health does not exist|Tool pim_health is not available/);
 	}, 240_000);
 
 	it("has a development sign-in only where PIM_DEV_SIGN_IN is on, which makes the account, gives it the default agent and joins a bot's guests", async () => {

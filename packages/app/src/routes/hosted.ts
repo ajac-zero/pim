@@ -92,10 +92,10 @@ export const hostedRoutes: Route[] = [
 ];
 
 async function hosted(app: App, req: IncomingMessage, [owner, id, token]: [string, string, string, string?], path: string, search: string): Promise<Reply> {
-	if (path === "" ) path = "/";
-	await app.apps.authorizeHosted(owner, id, token);
+	if (path === "") path = "/";
+	const { computerId } = await app.apps.authorizeHosted(owner, id, token);
 	const body = ["GET", "HEAD"].includes(req.method ?? "GET") ? undefined : await readBody(req, 1_048_576);
-	const r = await app.relay.appHttp(owner, id, toRequest(req, path + search, body, { "x-forwarded-prefix": `/hosted/${owner}/${id}/${token}` }));
+	const r = await app.relay.appHttp(owner, id, toRequest(req, path + search, body, { "x-forwarded-prefix": `/hosted/${owner}/${id}/${token}` }), computerId ? { computerId } : undefined);
 	return toReply(r, { cookies: false, csp: true });
 }
 
@@ -129,7 +129,7 @@ export async function serveAppOrigin(app: App, req: IncomingMessage, url: URL, l
 		extra["x-pim-time"] = time;
 		extra["x-pim-signature"] = createHmac("sha256", app.relay.appSecret(found.ownerId, found.id)).update(`${visitor}.${time}`).digest("base64url");
 	}
-	const r = await app.relay.appHttp(found.ownerId, found.id, toRequest(req, url.pathname + url.search, body, extra, true));
+	const r = await app.relay.appHttp(found.ownerId, found.id, toRequest(req, url.pathname + url.search, body, extra, true), found.computerId ? { computerId: found.computerId } : undefined);
 	return toReply(r, { cookies: true, csp: false });
 }
 

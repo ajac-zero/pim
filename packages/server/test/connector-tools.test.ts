@@ -5,7 +5,7 @@ import { createServer, type Server } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { fauxProvider } from "./support/faux.ts";
+import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -120,8 +120,7 @@ real("connector tools", () => {
 		if (!c) return "[]";
 		return JSON.stringify(await readTranscript(d.stack.runtime, ownerId, c.partition_id, Number(c.conversation_id)));
 	};
-	const results = async (tool: string) =>
-		(JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { text?: string }[] }[] }[]).flatMap((e) => (e.model ?? []).filter((m) => m.role === "toolResult" && m.toolName === tool).map((m) => m.content.map((c) => c.text ?? "").join("")));
+	const results = async (tool: string) => toolResultsFrom(await transcript(), tool);
 	/** Sends a message, scripting the model; resolves once the turn ended unless it parks. */
 	const send = async (words: string, park: boolean, ...script: unknown[]) => {
 		faux.setResponses([...script, fauxAssistantMessage(`done ${++n}`)] as never);
@@ -374,9 +373,9 @@ real("connector tools", () => {
 		const approvals = async () => (await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals WHERE tool = 'memory:share'")).rows[0].n as number;
 		// What an agent does on the computer and its HTTP requests run without asking, everything else asks first; a tool that always needs a person's own decision is only Off or Ask.
 		const listed = await own();
-		expect(Object.fromEntries(listed.map((t) => [t.tool, t.permission]))).toMatchObject({ shell: "on", file_delete: "on", desktop_act: "on", browser_click: "on", browser_type: "on", browser_upload: "on", http_request: "on", app_deploy: "ask", share_memory_scope: "ask", manage_connectors: "ask" });
+		expect(Object.fromEntries(listed.map((t) => [t.tool, t.permission]))).toMatchObject({ outpost_shell: "on", file_delete: "on", outpost_file_delete: "on", outpost_desktop_act: "on", outpost_browser_click: "on", outpost_browser_type: "on", outpost_browser_upload: "on", http_request: "on", outpost_app_deploy: "ask", share_memory_scope: "ask", manage_connectors: "ask" });
 		expect(listed.find((t) => t.tool === "manage_connectors")!.choices).toEqual(["off", "ask"]);
-		expect(listed.find((t) => t.tool === "shell")!.choices).toEqual(["off", "ask", "on"]);
+		expect(listed.find((t) => t.tool === "outpost_shell")!.choices).toEqual(["off", "ask", "on"]);
 		expect((await put("manage_connectors", "on")).status).toBe(400);
 		expect((await put("write_skill", "on")).status).toBe(404);
 		expect((await put("no_such_tool", "on")).status).toBe(404);
@@ -561,10 +560,11 @@ real("connector tools", () => {
 		expect(answers.slice(-2).find((r) => r.includes("Validation failed"))).toMatch(/Validation failed[\s\S]*title[\s\S]*The tool takes: \{.*"required":\["title"\]/);
 		expect(mcp.calls.slice(before).map((c) => c.name)).toEqual(["shot"]);
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals")).rows[0].n).toBe(filed);
-		// A tool's picture reaches the model as an image, not as "[image image/png]".
-		const model = (JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { type: string; data?: string; text?: string }[] }[] }[]).flatMap((e) => e.model ?? []);
-		const shot = model.filter((m) => m.role === "toolResult" && m.toolName === "connector_call" && m.content.some((part) => part.type === "image")).at(-1)!;
-		expect(shot.content).toEqual([{ type: "text", text: "here it is" }, { type: "image", data: PNG, mimeType: "image/png" }]);
+		// A tool's picture reaches the model as an image when explicitly emitted via image().
+		const model = (JSON.parse(await transcript()) as { model?: { role: string; toolName?: string; content: { type: string; data?: string; text?: string; mimeType?: string }[]; details?: { calls?: { name?: string }[] } }[] }[]).flatMap((e) => e.model ?? []);
+		const shot = model.filter((m) => m.role === "toolResult" && (m.toolName === "connector_call" || (m.toolName === "codemode" && m.details?.calls?.some((c) => c.name === "connector_call"))) && m.content.some((part) => part.type === "image")).at(-1)!;
+		expect(shot.content.some((part) => part.type === "text" && part.text?.includes("here it is"))).toBe(true);
+		expect(shot.content.find((part) => part.type === "image")).toEqual({ type: "image", data: PNG, mimeType: "image/png" });
 		// The tools past the first page are listed on request, and a search that finds nothing says how many there are.
 		const pages = (await results("connector_tools")).slice(-2);
 		const page = JSON.parse(pages.find((r) => r.startsWith("{"))!);

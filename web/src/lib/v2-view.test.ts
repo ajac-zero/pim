@@ -596,3 +596,98 @@ describe("a model that was asked again or replaced", () => {
     );
   });
 });
+
+describe("codemode nested calls and Outpost labels", () => {
+  it("projects tool-result details.calls into inspectable WorkStep nested actions and Outpost badges", () => {
+    const callMsg: V2Message = {
+      id: "2",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-call",
+          id: "cm_1",
+          name: "codemode",
+          arguments: {
+            code: 'await withOutpostContext("MacBook", async (o) => text(await o.shell({ command: "uptime" })))',
+          },
+        },
+      ],
+      timestamp: 2_000,
+      stopReason: "toolUse",
+      directReply: true,
+    };
+    const resultMsg: V2Message = {
+      id: "3",
+      role: "tool",
+      parts: [
+        {
+          type: "tool-result",
+          id: "cm_1",
+          name: "codemode",
+          content: [{ type: "text", text: "Script completed\nOutput:\nup 2d" }],
+          error: false,
+          details: {
+            calls: [
+              {
+                id: 1,
+                name: "outpost_shell",
+                args: '{"command":"uptime"}',
+                status: "ok",
+                durationMs: 42,
+                outpost: { id: "pc_1", label: "MacBook" },
+              },
+            ],
+          },
+        },
+      ],
+      timestamp: 4_500,
+    };
+    const replyMsg: V2Message = {
+      id: "4",
+      role: "assistant",
+      parts: [{ type: "text", text: "Up for 2 days." }],
+      timestamp: 5_000,
+      stopReason: "stop",
+      directReply: true,
+    };
+    const stream = streamOf([
+      user(1, "check uptime"),
+      callMsg,
+      resultMsg,
+      replyMsg,
+    ]);
+    const rows = layoutThread(stream.view.entries, {
+      shown: () => false,
+      work: {
+        running: false,
+        approvals: {
+          "cm_1/c1": {
+            status: "approved",
+            createdAt: 2_200,
+            decidedAt: 3_700,
+          },
+        },
+      },
+    });
+    const work = rows.find((row) => row.kind === "work");
+    expect(work?.kind).toBe("work");
+    if (work?.kind === "work") {
+      expect(work.steps).toHaveLength(1);
+      expect(work.steps[0]).toMatchObject({
+        tool: "codemode",
+        outpost: "MacBook",
+        approval: "approved",
+        waitedMs: 1_500,
+        nested: [
+          {
+            tool: "outpost_shell",
+            args: '{"command":"uptime"}',
+            status: "ok",
+            ms: 42,
+            outpost: "MacBook",
+          },
+        ],
+      });
+    }
+  });
+});

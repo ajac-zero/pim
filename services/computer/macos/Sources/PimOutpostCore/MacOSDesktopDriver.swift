@@ -426,7 +426,7 @@ public final class MacOSLiveStreamSession: NSObject, SCStreamOutput, @unchecked 
 		case "interactive_input":
 			guard let events = payload["events"] as? [[String: Any]] else { return }
 			let geometry = bridge.currentGeometry()
-			let display = activeDisplay ?? geometry.mainDisplay()
+			let display = activeDisplay ?? geometry.displays.first(where: { $0.isMain }) ?? geometry.displays.first
 			for ev in events {
 				let kind = ev["kind"] as? String ?? ""
 				if kind == "pointer", let display {

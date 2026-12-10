@@ -296,13 +296,12 @@ final class OutpostAppController: ObservableObject {
 		let server = LocalIPCServer(socketPath: socketPath) { [weak self] request, _ in
 			switch request.method {
 			case "screen_open":
-				let check = stateMachine.checkExecution(
+				if case .failure(let denial) = stateMachine.authorizeExecution(
 					outpostId: stateMachine.currentConfig?.outpostId ?? "",
 					capability: .desktopStream,
 					expectedEpoch: nil
-				)
-				if case .denied(let code, let message) = check {
-					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: code, message: message))
+				) {
+					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: denial.code, message: denial.message))
 				}
 				let semaphore = DispatchSemaphore(value: 0)
 				var openedId: String?

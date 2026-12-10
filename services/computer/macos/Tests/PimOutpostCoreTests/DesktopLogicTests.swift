@@ -212,7 +212,7 @@ final class DesktopLogicTests: XCTestCase {
 
 		// Driver refuses desktop_act when paused, permission-blocked, or wrong outpost.
 		let cfg = OutpostConfiguration(outpostId: "pc_mac", name: "Mac", pimOrigin: "https://pim.example.test", grantedRoots: ["/tmp"])
-		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: false, accessibility: false, chromePath: nil))
+		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: false, accessibility: false, appManagement: false, chromePath: nil))
 		sm.setConnected(true)
 		let driver = MacOSDesktopDriver(bridge: MacOSDesktopBridge(), stateMachine: sm)
 
@@ -224,7 +224,7 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertTrue(wrongDevice.isError)
 		XCTAssertTrue(wrongDevice.content.first?.text?.contains("wrong_outpost") == true)
 
-		sm.updatePermissions(PermissionSnapshot(screenRecording: true, accessibility: true, chromePath: nil))
+		sm.updatePermissions(PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: nil))
 		sm.setPaused(true)
 		let paused = await driver.call(tool: "click", args: ["x": .int(10), "y": .int(20)], outpostId: "pc_mac")
 		XCTAssertTrue(paused.isError)
@@ -235,7 +235,7 @@ final class DesktopLogicTests: XCTestCase {
 		// Simulate app restart (new incarnation): OutpostStateMachine starts at epoch 1 and
 		// setConnected(true) advances it to epoch 2, while DesktopLeaseManager starts at epoch 1.
 		let cfg = OutpostConfiguration(outpostId: "pc_mac", name: "Mac", pimOrigin: "https://pim.example.test", grantedRoots: ["/tmp"])
-		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: true, accessibility: true, chromePath: nil))
+		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: nil))
 		let bridge = MacOSDesktopBridge()
 		let driver = MacOSDesktopDriver(bridge: bridge, stateMachine: sm)
 
@@ -434,7 +434,7 @@ final class DesktopLogicTests: XCTestCase {
 		let journal = try ReceiptJournal(filePath: journalPath)
 
 		let cfg = OutpostConfiguration(outpostId: "pc_mac", name: "Mac", pimOrigin: "https://pim.example.test", grantedRoots: [tmp.path])
-		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: true, accessibility: false, chromePath: nil))
+		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: true, accessibility: false, appManagement: true, chromePath: nil))
 		sm.setConnected(true)
 		let driver = MacOSDesktopDriver(bridge: MacOSDesktopBridge(), stateMachine: sm, journal: journal)
 

@@ -50,6 +50,7 @@ export type OutpostAvailability =
 export type OutpostPermissions = {
 	screenRecording: boolean;
 	accessibility: boolean;
+	appManagement: boolean;
 	chromePath: string | null;
 };
 
@@ -319,6 +320,7 @@ export class OutpostControl {
 		this.#permissions = {
 			screenRecording: options.permissions?.screenRecording ?? (this.#platform !== "darwin"),
 			accessibility: options.permissions?.accessibility ?? (this.#platform !== "darwin"),
+			appManagement: options.permissions?.appManagement ?? (this.#platform !== "darwin"),
 			chromePath: options.permissions?.chromePath ?? null,
 		};
 		this.#desktopSupported = options.desktopSupported ?? !this.#headless;
@@ -401,7 +403,8 @@ export class OutpostControl {
 	updatePermissions(permissions: Partial<OutpostPermissions>): void {
 		const lost =
 			(this.#permissions.screenRecording && permissions.screenRecording === false) ||
-			(this.#permissions.accessibility && permissions.accessibility === false);
+			(this.#permissions.accessibility && permissions.accessibility === false) ||
+			(this.#permissions.appManagement && permissions.appManagement === false);
 		this.#permissions = { ...this.#permissions, ...permissions };
 		if (lost) this.#epoch += 1;
 		this.#onStateChange?.();
@@ -435,6 +438,32 @@ export class OutpostControl {
 		return this.#epoch;
 	}
 
+	/** Atomically synchronizes `paused` and `epoch` from the authoritative native host without double-bumping. */
+	syncHostState(paused: boolean | undefined, epoch: number | null): number {
+		let changed = false;
+		if (typeof paused === "boolean" && this.#paused !== paused) {
+			this.#paused = paused;
+			changed = true;
+		}
+		if (epoch !== null && Number.isInteger(epoch) && epoch !== this.#epoch) {
+			this.#epoch = epoch;
+			changed = true;
+		}
+		if (changed) this.#onStateChange?.();
+		return this.#epoch;
+	}
+
+	/** Directly adopts the host epoch to realign after a stale-epoch mismatch (host is authoritative). */
+	adoptEpoch(epoch: number): number {
+		if (Number.isInteger(epoch)) {
+			if (this.#epoch !== epoch) {
+				this.#epoch = epoch;
+				this.#onStateChange?.();
+			}
+		}
+		return this.#epoch;
+	}
+
 	availability(): OutpostAvailability {
 		if (this.#paused) return "paused";
 		if (this.#sleeping) return "sleeping";
@@ -442,7 +471,12 @@ export class OutpostControl {
 		if (!this.#headless && this.#desktopSupported && this.#platform === "darwin") {
 			const wantsScreen = this.#enabled.has("desktop_read") || this.#enabled.has("desktop_stream");
 			const wantsControl = this.#enabled.has("desktop_control");
-			if ((wantsScreen && !this.#permissions.screenRecording) || (wantsControl && !this.#permissions.accessibility)) {
+			const wantsApps = this.#enabled.has("apps");
+			if (
+				(wantsScreen && !this.#permissions.screenRecording) ||
+				(wantsControl && !this.#permissions.accessibility) ||
+				(wantsApps && !this.#permissions.appManagement)
+			) {
 				return "permission_blocked";
 			}
 		}
@@ -511,9 +545,13 @@ export class OutpostControl {
 				}
 				return { status: "enabled" };
 			case "apps":
-				return this.#appsSupported
-					? { status: "enabled" }
-					: { status: "unsupported", reason: "App supervision is not enabled on this outpost" };
+				if (this.#appsSupported) {
+					if (this.#platform === "darwin" && !this.#permissions.appManagement) {
+						return { status: "permission_blocked", reason: "App Management permission required in System Settings" };
+					}
+					return { status: "enabled" };
+				}
+				return { status: "unsupported", reason: "App supervision is not enabled on this outpost" };
 			case "triggers":
 				return this.#triggersSupported
 					? { status: "enabled" }

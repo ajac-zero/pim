@@ -147,6 +147,17 @@ public enum IPCJSONValue: Codable, Equatable, Sendable {
 	}
 }
 
+/// Prevents `SIGPIPE` from terminating the process when writing to a closed local socket.
+/// Call once early on the main thread before any IPC sockets are created.
+public func ignoreSIGPIPE() {
+	_ = Darwin.signal(SIGPIPE, SIG_IGN)
+}
+
+private func setNoSigPipe(_ fd: Int32) {
+	var opt: Int32 = 1
+	_ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &opt, socklen_t(MemoryLayout<Int32>.size))
+}
+
 /// Validates that a Unix socket directory is owned by the current user and has strict `0700` permissions
 /// (no group or world bits set, and not a symlink).
 public func verifySecureSocketDirectory(_ directoryPath: String) throws {
@@ -227,6 +238,8 @@ public final class LocalIPCServer: @unchecked Sendable {
 		let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
 		guard fd >= 0 else { throw LocalIPCError.socketFailed(errno) }
 		_ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
+		setNoSigPipe(fd)
+		ignoreSIGPIPE()
 
 		withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
 			ptr.withMemoryRebound(to: CChar.self, capacity: maxSunPath) { dest in
@@ -297,6 +310,7 @@ public final class LocalIPCServer: @unchecked Sendable {
 				continue
 			}
 			_ = Darwin.fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+			setNoSigPipe(clientFD)
 
 			var euid: uid_t = 0
 			var egid: gid_t = 0
@@ -411,6 +425,8 @@ public final class LocalIPCClient: @unchecked Sendable {
 		let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
 		guard fd >= 0 else { throw LocalIPCError.socketFailed(errno) }
 		_ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
+		setNoSigPipe(fd)
+		ignoreSIGPIPE()
 		defer { Darwin.close(fd) }
 
 		withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
@@ -485,6 +501,11 @@ private func writeAllBytes(fd: Int32, data: Data) -> Bool {
 				sent += n
 			} else if n < 0 {
 				if errno == EINTR { continue }
+				// With SO_NOSIGPIPE / SIG_IGN, EPIPE is returned instead of raising SIGPIPE.
+				if errno == EPIPE { return false }
+				return false
+			} else {
+				// write returned 0; treat as failure to avoid infinite loop
 				return false
 			}
 		}

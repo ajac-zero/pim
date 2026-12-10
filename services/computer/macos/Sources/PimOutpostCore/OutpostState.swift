@@ -49,11 +49,13 @@ public struct CapabilityEntry: Codable, Equatable, Sendable {
 public struct PermissionSnapshot: Codable, Equatable, Sendable {
 	public var screenRecording: Bool
 	public var accessibility: Bool
+	public var appManagement: Bool
 	public var chromePath: String?
 
-	public init(screenRecording: Bool = false, accessibility: Bool = false, chromePath: String? = nil) {
+	public init(screenRecording: Bool = false, accessibility: Bool = false, appManagement: Bool = false, chromePath: String? = nil) {
 		self.screenRecording = screenRecording
 		self.accessibility = accessibility
+		self.appManagement = appManagement
 		self.chromePath = chromePath
 	}
 }
@@ -301,8 +303,9 @@ public final class OutpostStateMachine: @unchecked Sendable {
 		lock.lock()
 		let lostDesktopPermission = (permissions.screenRecording && !snapshot.screenRecording)
 			|| (permissions.accessibility && !snapshot.accessibility)
+		let lostAppManagement = permissions.appManagement && !snapshot.appManagement
 		permissions = snapshot
-		if lostDesktopPermission {
+		if lostDesktopPermission || lostAppManagement {
 			sessionEpoch &+= 1
 		}
 		lock.unlock()
@@ -428,7 +431,8 @@ public final class OutpostStateMachine: @unchecked Sendable {
 		if !cfg.headless {
 			let wantsDesktopRead = cfg.enabledCapabilities.contains(.desktopRead) || cfg.enabledCapabilities.contains(.desktopStream)
 			let wantsDesktopControl = cfg.enabledCapabilities.contains(.desktopControl)
-			if (wantsDesktopRead && !permissions.screenRecording) || (wantsDesktopControl && !permissions.accessibility) {
+			let wantsApps = cfg.enabledCapabilities.contains(.apps)
+			if (wantsDesktopRead && !permissions.screenRecording) || (wantsDesktopControl && !permissions.accessibility) || (wantsApps && !permissions.appManagement) {
 				return .permissionBlocked
 			}
 		}
@@ -506,7 +510,12 @@ public final class OutpostStateMachine: @unchecked Sendable {
 				return CapabilityEntry(status: .permissionBlocked, reason: "No folders granted; select folders in Outpost settings")
 			}
 			return CapabilityEntry(status: .enabled)
-		case .exec, .terminal, .apps, .triggers:
+		case .exec, .terminal, .triggers:
+			return CapabilityEntry(status: .enabled)
+		case .apps:
+			if !permissions.appManagement {
+				return CapabilityEntry(status: .permissionBlocked, reason: "App Management permission required in System Settings")
+			}
 			return CapabilityEntry(status: .enabled)
 		case .browser:
 			guard permissions.chromePath != nil else {

@@ -333,6 +333,11 @@ final class OutpostAppController: ObservableObject {
 		refreshPermissions()
 	}
 
+	func requestAppManagementPermission() {
+		_ = PermissionInspector.requestAppManagementAccess()
+		refreshPermissions()
+	}
+
 	func openSystemSettings(_ url: URL) {
 		NSWorkspace.shared.open(url)
 	}

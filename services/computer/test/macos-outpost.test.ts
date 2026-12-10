@@ -3,10 +3,20 @@ import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { callMacOSIPC, createMacOSDesktopDriver, createMacOSScreenHost, createMacOSTerminals, verifySecureIPCDir } from "../macos-outpost.ts";
-import { isDisallowedAutoRoot, LocalReceiptJournal, OutpostControl, redactSecrets } from "../outpost-control.ts";
-import { Link, type Machine, runCommand } from "../pim-computer.ts";
+import {
+	callMacOSIPC,
+	createMacOSDesktopDriver,
+	createMacOSScreenHost,
+	createMacOSTerminals,
+	readOneShotCredentialFromStream,
+	resolveMacOSHelperBin,
+	setMacOSHelperBin,
+	verifySecureIPCDir,
+} from "../macos-outpost.ts";
+import { buildDarwinChildEnv, isDisallowedAutoRoot, LocalReceiptJournal, OutpostControl, redactSecrets } from "../outpost-control.ts";
+import { buildSpawnEnv, Link, type Machine, runCommand } from "../pim-computer.ts";
 
 let root: string;
 
@@ -340,6 +350,120 @@ describe("Authenticated local Unix domain socket IPC client", () => {
 });
 
 describe("Credential isolation across Linux host vs macOS/PimOS", () => {
+	it("uses an allowlist-based child env on darwin that strips PIM_MACOS_HELPER_BIN, IPC socket, credentials, and unrelated secrets", () => {
+		const polluted: NodeJS.ProcessEnv = {
+			HOME: "/Users/anibal",
+			PATH: "/usr/bin:/bin",
+			LANG: "en_US.UTF-8",
+			PIM_COMPUTER_TOKEN: "pimc_secret_token",
+			PIM_COMPUTER_TOKEN_FILE: "/tmp/token",
+			PIM_MACOS_HELPER_BIN: "/Applications/PimOutpost.app/Contents/MacOS/pim-outpost-helper",
+			PIM_OUTPOST_IPC_SOCKET: "/Users/anibal/Library/Application Support/PimOutpost/run/outpost.sock",
+			PIM_KEYCHAIN_ACCOUNT: "pc_mac1",
+			PIM_URL: "https://pim.example.test",
+			AWS_SECRET_ACCESS_KEY: "aws_should_not_leak",
+		};
+		const darwinEnv = buildDarwinChildEnv(polluted, {
+			PIM_WORKSPACE: "/Users/anibal/Projects",
+			PIM_MACOS_HELPER_BIN: "/should/still/be/blocked",
+			PIM_COMPUTER_TOKEN: "pimc_blocked_extra",
+		});
+		expect(darwinEnv.HOME).toBe("/Users/anibal");
+		expect(darwinEnv.PATH).toBe("/usr/bin:/bin");
+		expect(darwinEnv.LANG).toBe("en_US.UTF-8");
+		expect(darwinEnv.PIM_WORKSPACE).toBe("/Users/anibal/Projects");
+		expect(darwinEnv.PIM_COMPUTER_TOKEN).toBeUndefined();
+		expect(darwinEnv.PIM_COMPUTER_TOKEN_FILE).toBeUndefined();
+		expect(darwinEnv.PIM_MACOS_HELPER_BIN).toBeUndefined();
+		expect(darwinEnv.PIM_OUTPOST_IPC_SOCKET).toBeUndefined();
+		expect(darwinEnv.PIM_KEYCHAIN_ACCOUNT).toBeUndefined();
+		expect(darwinEnv.PIM_URL).toBeUndefined();
+		expect(darwinEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+
+		const spawnEnv = buildSpawnEnv(polluted, {
+			platform: "darwin",
+			extra: { PIM_WORKSPACE: "/Users/anibal/Projects", PIM_MACOS_HELPER_BIN: "/blocked" },
+		});
+		expect(spawnEnv.PIM_WORKSPACE).toBe("/Users/anibal/Projects");
+		expect(spawnEnv.PIM_MACOS_HELPER_BIN).toBeUndefined();
+		expect(spawnEnv.PIM_OUTPOST_IPC_SOCKET).toBeUndefined();
+		expect(spawnEnv.PIM_COMPUTER_TOKEN).toBeUndefined();
+		expect(spawnEnv.PIM_KEYCHAIN_ACCOUNT).toBeUndefined();
+	});
+
+	it("ensures a real spawned shell on the darwin path cannot see helper path, IPC socket, or credential variables", async () => {
+		const saved: Record<string, string | undefined> = {};
+		const injected: Record<string, string> = {
+			PIM_COMPUTER_TOKEN: "pimc_must_not_reach_shell",
+			PIM_COMPUTER_TOKEN_FILE: "/tmp/secret-token-file",
+			PIM_MACOS_HELPER_BIN: "/tmp/fake-pim-outpost-helper",
+			PIM_OUTPOST_IPC_SOCKET: "/tmp/fake-outpost.sock",
+			PIM_KEYCHAIN_ACCOUNT: "pc_mac1",
+			PIM_URL: "https://pim.example.test",
+		};
+		for (const [k, v] of Object.entries(injected)) {
+			saved[k] = process.env[k];
+			process.env[k] = v;
+		}
+		try {
+			const res = await runCommand(
+				{
+					command:
+						'printf "%s|%s|%s|%s|%s|%s|%s" "${PIM_COMPUTER_TOKEN:-unset}" "${PIM_COMPUTER_TOKEN_FILE:-unset}" "${PIM_MACOS_HELPER_BIN:-unset}" "${PIM_OUTPOST_IPC_SOCKET:-unset}" "${PIM_KEYCHAIN_ACCOUNT:-unset}" "${PIM_URL:-unset}" "${PIM_WORKSPACE:-unset}"',
+				},
+				root,
+				root,
+				undefined,
+				"darwin",
+			);
+			expect(res.exitCode).toBe(0);
+			expect(res.stdout).toBe(`unset|unset|unset|unset|unset|unset|${root}`);
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
+
+	it("reads one-shot Outpost credentials from an inherited pipe stream and caches helperBin in memory", async () => {
+		const payload = JSON.stringify({
+			outpostId: "pc_mac1",
+			origin: "https://pim.example.test",
+			token: "pimc_stdin_secret_123",
+			grantedRoots: [root],
+			helperBin: process.execPath,
+		});
+		const parsed = await readOneShotCredentialFromStream(Readable.from([`${payload}\n`]));
+		expect(parsed).toEqual({
+			outpostId: "pc_mac1",
+			origin: "https://pim.example.test",
+			token: "pimc_stdin_secret_123",
+			grantedRoots: [root],
+			helperBin: process.execPath,
+		});
+		expect(await readOneShotCredentialFromStream(Readable.from([""]))).toBeNull();
+		await expect(readOneShotCredentialFromStream(Readable.from(["not-json"]))).rejects.toThrow(/valid JSON/);
+		await expect(readOneShotCredentialFromStream(Readable.from(["x".repeat(70_000)]))).rejects.toThrow(/size limit/);
+
+		// In-memory cached helper path resolves even when PIM_MACOS_HELPER_BIN is absent from env.
+		setMacOSHelperBin(process.execPath);
+		try {
+			expect(await resolveMacOSHelperBin({})).toBe(process.execPath);
+		} finally {
+			setMacOSHelperBin(undefined);
+		}
+	});
+
+	it.runIf(process.platform === "darwin")("rejects `pim-outpost-helper keychain get` with non-zero status and empty stdout", async () => {
+		const helperBin = await resolveMacOSHelperBin();
+		expect(helperBin).toBeTruthy();
+		const res = spawnSync(helperBin!, ["keychain", "get", "--account", "pc_test"], { encoding: "utf8" });
+		expect(res.status).not.toBe(0);
+		expect(res.stdout).toBe("");
+		expect(res.stderr).toContain("Unknown command");
+	});
+
 	it.runIf(process.platform === "linux")("preserves PIM_COMPUTER_TOKEN for Linux host pim-deploy while stripping it under PIM_COMPUTER_BACKEND=pimos", async () => {
 		const prevToken = process.env.PIM_COMPUTER_TOKEN;
 		const prevBackend = process.env.PIM_COMPUTER_BACKEND;
@@ -364,11 +488,23 @@ describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 const hasPython3 = spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0;
 
 describe("Interactive PTY terminal support via createMacOSTerminals", () => {
-	it.runIf(hasPython3)("opens, writes, reads, and closes a real POSIX PTY session without leaking PIM_COMPUTER_TOKEN", async () => {
-		const terminals = createMacOSTerminals(root, { ...process.env, SHELL: "/bin/sh", PIM_COMPUTER_TOKEN: "pimc_must_not_leak" });
+	it.runIf(hasPython3)("opens, writes, reads, and closes a real POSIX PTY session without leaking credentials or helper paths", async () => {
+		const terminals = createMacOSTerminals(root, {
+			...process.env,
+			SHELL: "/bin/sh",
+			PIM_COMPUTER_TOKEN: "pimc_must_not_leak",
+			PIM_MACOS_HELPER_BIN: "/tmp/must-not-leak-helper",
+			PIM_OUTPOST_IPC_SOCKET: "/tmp/must-not-leak.sock",
+		});
 		const { id } = await terminals.open(80, 24);
 		try {
-			await terminals.input(id, 1, "echo OUTPOST_PTY_OK:$PIM_COMPUTER_TOKEN\n", 80, 24);
+			await terminals.input(
+				id,
+				1,
+				'echo "OUTPOST_PTY_OK:${PIM_COMPUTER_TOKEN:-unset}:${PIM_MACOS_HELPER_BIN:-unset}:${PIM_OUTPOST_IPC_SOCKET:-unset}"\n',
+				80,
+				24,
+			);
 			let output = "";
 			let offset = 0;
 			for (let i = 0; i < 20 && !output.includes("OUTPOST_PTY_OK:"); i++) {
@@ -377,8 +513,10 @@ describe("Interactive PTY terminal support via createMacOSTerminals", () => {
 				offset = page.offset;
 				if (!output.includes("OUTPOST_PTY_OK:")) await new Promise((r) => setTimeout(r, 50));
 			}
-			expect(output).toContain("OUTPOST_PTY_OK:");
+			expect(output).toContain("OUTPOST_PTY_OK:unset:unset:unset");
 			expect(output).not.toContain("pimc_must_not_leak");
+			expect(output).not.toContain("must-not-leak-helper");
+			expect(output).not.toContain("must-not-leak.sock");
 		} finally {
 			await terminals.closeAll();
 		}

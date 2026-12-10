@@ -229,4 +229,30 @@ final class OutpostCoreTests: XCTestCase {
 			XCTFail("Expected unknownPriorOutcome after restart")
 		}
 	}
+
+	func testHelperCLIDoesNotExposeKeychainGet() throws {
+		// SwiftPM places built executables alongside the test bundle in `.build/<arch>/debug/`.
+		let buildDir = Bundle(for: OutpostCoreTests.self).bundleURL.deletingLastPathComponent()
+		let helperURL = buildDir.appendingPathComponent("pim-outpost-helper")
+		XCTAssertTrue(
+			FileManager.default.isExecutableFile(atPath: helperURL.path),
+			"Expected pim-outpost-helper to be built at \(helperURL.path)"
+		)
+
+		let process = Process()
+		process.executableURL = helperURL
+		process.arguments = ["keychain", "get", "--account", "pc_test"]
+		let stdoutPipe = Pipe()
+		let stderrPipe = Pipe()
+		process.standardOutput = stdoutPipe
+		process.standardError = stderrPipe
+		try process.run()
+		process.waitUntilExit()
+
+		let stdoutText = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+		let stderrText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+		XCTAssertNotEqual(process.terminationStatus, 0, "Helper CLI must reject keychain get")
+		XCTAssertTrue(stdoutText.isEmpty, "Helper CLI must not print anything to stdout for keychain get")
+		XCTAssertTrue(stderrText.contains("Unknown command"), "Expected Unknown command error on stderr, got: \(stderrText)")
+	}
 }

@@ -91,6 +91,85 @@ export function redactSecrets(input: string): string {
 	return input.replace(/pimc_[A-Za-z0-9_.-]+/g, "pimc_[REDACTED]");
 }
 
+/**
+ * Explicit allowlist of safe user-session variables inherited by agent-spawned shells,
+ * background app processes, PTY terminals, and browsers on macOS (`darwin`).
+ * Nothing outside this list (including `PIM_MACOS_HELPER_BIN`, `PIM_OUTPOST_IPC_SOCKET`,
+ * `PIM_COMPUTER_TOKEN`, `PIM_COMPUTER_TOKEN_FILE`, `PIM_KEYCHAIN_ACCOUNT`, or any other
+ * outpost-internal or credential-adjacent variable) is ever inherited by default.
+ */
+export const DARWIN_CHILD_ENV_ALLOWLIST = [
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"PATH",
+	"TMPDIR",
+	"LANG",
+	"LC_ALL",
+	"LC_CTYPE",
+	"LC_MESSAGES",
+	"TERM",
+	"COLORTERM",
+	"NO_COLOR",
+	"TZ",
+	"SSH_AUTH_SOCK",
+	"XDG_CONFIG_HOME",
+	"XDG_CACHE_HOME",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
+	"EDITOR",
+	"VISUAL",
+	"PAGER",
+	"__CF_USER_TEXT_ENCODING",
+] as const;
+
+/** Outpost-internal and credential-adjacent variables scrubbed as defense in depth on darwin. */
+export const OUTPOST_INTERNAL_ENV_KEYS = new Set<string>([
+	"PIM_COMPUTER_TOKEN",
+	"PIM_COMPUTER_TOKEN_FILE",
+	"PIM_MACOS_HELPER_BIN",
+	"PIM_OUTPOST_IPC_SOCKET",
+	"PIM_KEYCHAIN_ACCOUNT",
+	"PIM_OUTPOST_HEADLESS",
+	"PIM_URL",
+	"PIM_COMPUTER_ROOT",
+	"PIM_BROWSER_DATA_DIR",
+	"PIM_CHROME",
+	"PIM_SPACESD_URL",
+	"PIM_SPACESD_TOKEN_FILE",
+	"DISPLAYD_URL",
+	"DISPLAYD_TOKEN",
+	"DISPLAYD_TOKEN_FILE",
+]);
+
+/**
+ * Builds an allowlist-based environment for every agent-spawned shell, background process,
+ * interactive PTY terminal, and browser on macOS (`darwin`).
+ */
+export function buildDarwinChildEnv(
+	sourceEnv: NodeJS.ProcessEnv = process.env,
+	extra?: Record<string, string | undefined>,
+	unset?: readonly string[],
+): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const key of DARWIN_CHILD_ENV_ALLOWLIST) {
+		const value = sourceEnv[key];
+		if (typeof value === "string") out[key] = value;
+	}
+	out.PATH ??= "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+	if (unset) {
+		for (const key of unset) delete out[key];
+	}
+	if (extra) {
+		for (const [key, value] of Object.entries(extra)) {
+			if (OUTPOST_INTERNAL_ENV_KEYS.has(key)) continue;
+			if (typeof value === "string") out[key] = value;
+		}
+	}
+	return out;
+}
+
 /** Whether a candidate folder path is the bare home directory or filesystem root, which must never be auto-exported. */
 export function isDisallowedAutoRoot(folderPath: string, homeDir: string = os.homedir()): boolean {
 	const normalized = path.resolve(folderPath);

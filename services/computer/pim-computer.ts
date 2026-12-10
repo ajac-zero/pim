@@ -1682,23 +1682,111 @@ export class Terminals {
 /** What points a program at the primary display. */
 const DISPLAY_VARIABLES = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"] as const;
 
+/** Safe user-session environment variables allowed into agent-spawned children on macOS (`darwin`). */
+const DARWIN_SPAWN_ENV_ALLOWLIST = [
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"PATH",
+	"TMPDIR",
+	"LANG",
+	"LC_ALL",
+	"LC_CTYPE",
+	"LC_MESSAGES",
+	"TERM",
+	"COLORTERM",
+	"NO_COLOR",
+	"TZ",
+	"SSH_AUTH_SOCK",
+	"XDG_CONFIG_HOME",
+	"XDG_CACHE_HOME",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
+	"EDITOR",
+	"VISUAL",
+	"PAGER",
+	"__CF_USER_TEXT_ENCODING",
+] as const;
+
+/** Outpost-internal and credential-adjacent variables never exposed to agent-spawned children on macOS. */
+const DARWIN_BLOCKED_ENV_KEYS = new Set<string>([
+	"PIM_COMPUTER_TOKEN",
+	"PIM_COMPUTER_TOKEN_FILE",
+	"PIM_MACOS_HELPER_BIN",
+	"PIM_OUTPOST_IPC_SOCKET",
+	"PIM_KEYCHAIN_ACCOUNT",
+	"PIM_OUTPOST_HEADLESS",
+	"PIM_URL",
+	"PIM_COMPUTER_ROOT",
+	"PIM_BROWSER_DATA_DIR",
+	"PIM_CHROME",
+	"PIM_SPACESD_URL",
+	"PIM_SPACESD_TOKEN_FILE",
+	"DISPLAYD_URL",
+	"DISPLAYD_TOKEN",
+	"DISPLAYD_TOKEN_FILE",
+]);
+
+/**
+ * Builds the environment for an agent-spawned shell, background app process, or browser.
+ * On macOS (`darwin`), starts from an explicit allowlist and strips every outpost-internal or
+ * credential-adjacent variable (`PIM_MACOS_HELPER_BIN`, `PIM_OUTPOST_IPC_SOCKET`, `PIM_COMPUTER_TOKEN`, etc.).
+ * On PimOS, strips `PIM_COMPUTER_TOKEN` and `PIM_COMPUTER_TOKEN_FILE`.
+ * On Linux host computers, preserves existing inheritance (including `PIM_COMPUTER_TOKEN` for `pim-deploy`).
+ */
+export function buildSpawnEnv(
+	sourceEnv: NodeJS.ProcessEnv = process.env,
+	options: {
+		readonly platform?: NodeJS.Platform;
+		readonly extra?: Record<string, string | undefined>;
+		readonly unset?: readonly string[];
+	} = {},
+): NodeJS.ProcessEnv {
+	const platform = options.platform ?? process.platform;
+	if (platform === "darwin") {
+		const out: NodeJS.ProcessEnv = {};
+		for (const key of DARWIN_SPAWN_ENV_ALLOWLIST) {
+			const value = sourceEnv[key];
+			if (typeof value === "string") out[key] = value;
+		}
+		out.PATH ??= "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+		for (const name of options.unset ?? []) delete out[name];
+		if (options.extra) {
+			for (const [key, value] of Object.entries(options.extra)) {
+				if (DARWIN_BLOCKED_ENV_KEYS.has(key)) continue;
+				if (typeof value === "string") out[key] = value;
+			}
+		}
+		return out;
+	}
+	const base: NodeJS.ProcessEnv = { ...sourceEnv };
+	if (sourceEnv.PIM_COMPUTER_BACKEND === "pimos") {
+		delete base.PIM_COMPUTER_TOKEN;
+		delete base.PIM_COMPUTER_TOKEN_FILE;
+	}
+	for (const name of options.unset ?? []) delete base[name];
+	if (options.extra) {
+		for (const [key, value] of Object.entries(options.extra)) {
+			if (typeof value === "string") base[key] = value;
+		}
+	}
+	return base;
+}
+
 /** Runs a command in a login shell, in its own process group, killed with it at the timeout. `$PIM_WORKSPACE` is the root. */
 export async function runCommand(
 	{ command, timeoutMs = 120_000, maxBytes = 64_000, env, unset, onOutput, agent }: ExecArgs,
 	cwd: string,
 	root: string,
 	control?: OutpostControl,
+	platform: NodeJS.Platform = process.platform,
 ): Promise<ExecResult> {
 	const { spawn } = await import("node:child_process");
 	const { StringDecoder } = await import("node:string_decoder");
 	const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
-	const base = { ...process.env };
-	if (process.platform === "darwin" || process.env.PIM_COMPUTER_BACKEND === "pimos") {
-		delete base.PIM_COMPUTER_TOKEN;
-		delete base.PIM_COMPUTER_TOKEN_FILE;
-	}
-	for (const name of unset ?? []) delete base[name];
-	const child = spawn(shell, ["-lc", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...base, ...env, PIM_WORKSPACE: root } });
+	const childEnv = buildSpawnEnv(process.env, { platform, extra: { ...env, PIM_WORKSPACE: root }, unset });
+	const child = spawn(shell, ["-lc", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: childEnv });
 	const taskId = `exec-${randomUUID()}`;
 	const abort = new AbortController();
 	if (control && child.pid) {
@@ -1897,8 +1985,10 @@ export class Apps {
 	async #launch(app: App): Promise<void> {
 		const { spawn } = await import("node:child_process");
 		const { spec } = app;
-		const shell = process.env.SHELL || "/bin/bash";
-		const env = { ...process.env, PIM_WORKSPACE: spec.root, ...spec.env, PORT: String(spec.port), PIM_APP_ID: spec.id, PIM_APP_DATA: spec.data };
+		const shell = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
+		const env = buildSpawnEnv(process.env, {
+			extra: { PIM_WORKSPACE: spec.root, ...spec.env, PORT: String(spec.port), PIM_APP_ID: spec.id, PIM_APP_DATA: spec.data },
+		});
 		const child = spawn(shell, ["-lc", spec.command], { cwd: spec.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env });
 		const run: AppRun = { pid: child.pid, child, exited: false };
 		app.run = run;
@@ -2178,7 +2268,8 @@ export function pipeBrowser(executable: string, profile: string, headful: boolea
 		await prepareBrowserProfile(profile);
 		if (restore) await keepSessions(profile);
 		const { spawn } = await import("node:child_process");
-		const proc = spawn(executable, chromiumLaunchOptions(profile, headful, true), { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+		const browserEnv = process.platform === "darwin" ? buildSpawnEnv(process.env) : process.env;
+		const proc = spawn(executable, chromiumLaunchOptions(profile, headful, true), { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], env: browserEnv });
 		child = proc;
 		let buffer = "";
 		const decoder = new StringDecoder("utf8");
@@ -2298,7 +2389,8 @@ function localBrowser(executable: string, profile: string, headful: boolean, log
 		if (restore) await keepSessions(profile);
 		const args = chromiumLaunchOptions(profile, headful);
 		log(`Starting the browser: ${executable}`);
-		const started = spawn(executable, args, { stdio: ["ignore", "ignore", "pipe"] });
+		const browserEnv = process.platform === "darwin" ? buildSpawnEnv(process.env) : process.env;
+		const started = spawn(executable, args, { stdio: ["ignore", "ignore", "pipe"], env: browserEnv });
 		child = started;
 		let errors = "";
 		started.stderr!.on("data", (chunk: Buffer) => {
@@ -4060,7 +4152,7 @@ async function main(): Promise<void> {
 			spacesd: { type: "string" },
 			desktop: { type: "boolean" },
 			"ipc-socket": { type: "string" },
-			"keychain-account": { type: "string" },
+			"credential-stdin": { type: "boolean" },
 			headless: { type: "boolean" },
 			help: { type: "boolean" },
 		},
@@ -4093,39 +4185,45 @@ async function main(): Promise<void> {
 	const isDarwin = process.platform === "darwin";
 	const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
 	const ipcSocket = values["ipc-socket"] ?? env.PIM_OUTPOST_IPC_SOCKET;
-	const keychainAccount = values["keychain-account"] ?? env.PIM_KEYCHAIN_ACCOUNT;
 	let url = values.url ?? env.PIM_URL;
 	const tokenFile = env.PIM_COMPUTER_TOKEN_FILE;
 	let token = values.token ?? env.PIM_COMPUTER_TOKEN ?? (tokenFile ? (await fs.readFile(tokenFile, "utf8")).trim() : undefined);
 	let ipcOutpostId: string | undefined;
 	let ipcGrantedRoots: string[] = [];
 	const macosModule = isDarwin ? await import("./macos-outpost.ts").catch(() => null) : null;
-	if (isDarwin && ipcSocket && macosModule) {
+	if (values["credential-stdin"] === true && macosModule) {
 		try {
-			const cred = await macosModule.callMacOSIPC<{ outpostId: string; origin: string; token: string; grantedRoots?: string[] }>(ipcSocket, "get_credential");
-			if (cred.ok && cred.result) {
-				url ??= cred.result.origin;
-				token ??= cred.result.token;
-				ipcOutpostId = cred.result.outpostId;
-				ipcGrantedRoots = Array.isArray(cred.result.grantedRoots) ? cred.result.grantedRoots : [];
+			const bootstrap = await macosModule.readOneShotCredentialFromStream(process.stdin);
+			if (bootstrap) {
+				url ??= bootstrap.origin;
+				token ??= bootstrap.token;
+				ipcOutpostId = bootstrap.outpostId;
+				ipcGrantedRoots = bootstrap.grantedRoots ?? [];
+				if (bootstrap.helperBin) macosModule.setMacOSHelperBin(bootstrap.helperBin);
 			}
 		} catch (error) {
-			log(`Couldn't load credentials from local Outpost IPC (${(error as Error).message}).`);
+			log(`Couldn't load one-shot Outpost credential from stdin pipe (${(error as Error).message}).`);
 		}
 	}
-	if (isDarwin && !token && keychainAccount && macosModule) {
-		token = (await macosModule.readMacOSKeychainSecret(keychainAccount)) ?? undefined;
+	if (isDarwin && macosModule && env.PIM_MACOS_HELPER_BIN) {
+		macosModule.setMacOSHelperBin(env.PIM_MACOS_HELPER_BIN);
 	}
 	if (values.help || !url || !token) {
 		console.log(USAGE);
 		process.exit(values.help ? 0 : 1);
 	}
-	// Keep the raw device credential out of child shells, terminals, and apps on PimOS and macOS Outposts
-	// (Linux host computers still allow `pim-deploy` to inherit PIM_COMPUTER_TOKEN for broker deploys).
+	// Keep the raw device credential and Outpost-internal paths out of child shells, terminals,
+	// apps, and browsers on PimOS and macOS Outposts (Linux host computers still allow `pim-deploy`
+	// to inherit PIM_COMPUTER_TOKEN for broker deploys).
 	const hadTokenFile = Boolean(tokenFile);
 	if (env.PIM_COMPUTER_BACKEND === "pimos" || isDarwin) {
 		delete process.env.PIM_COMPUTER_TOKEN;
 		delete process.env.PIM_COMPUTER_TOKEN_FILE;
+	}
+	if (isDarwin) {
+		delete process.env.PIM_MACOS_HELPER_BIN;
+		delete process.env.PIM_OUTPOST_IPC_SOCKET;
+		delete process.env.PIM_KEYCHAIN_ACCOUNT;
 	}
 	if (env.PIM_COMPUTER_BACKEND && !["host", "unkernel", "pimos"].includes(env.PIM_COMPUTER_BACKEND)) throw new Error("PIM_COMPUTER_BACKEND must be host, unkernel or pimos");
 	const backend = env.PIM_COMPUTER_BACKEND === "unkernel" || env.PIM_COMPUTER_BACKEND === "pimos" ? env.PIM_COMPUTER_BACKEND : undefined;

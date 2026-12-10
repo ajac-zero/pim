@@ -16,7 +16,7 @@ import * as path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { type GuestPty, GuestTerminals } from "./guest-terminal.ts";
-import type { OutpostControl, OutpostPermissions } from "./outpost-control.ts";
+import { buildDarwinChildEnv, type OutpostControl, type OutpostPermissions } from "./outpost-control.ts";
 import type { DriverHost, DriverResult, ScreenChannel, ScreenHost } from "./pim-computer.ts";
 
 export type NativeFileConflict = {
@@ -57,18 +57,106 @@ export type IPCResponse<T = unknown> = {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HELPER_TIMEOUT_MS = 30_000;
 const MAX_IPC_BYTES = 4 * 1024 * 1024;
+const MAX_BOOTSTRAP_BYTES = 64 * 1024;
+
+let cachedHelperBin: string | undefined;
+
+/** Caches the resolved `pim-outpost-helper` path in process memory so `PIM_MACOS_HELPER_BIN` does not stay in `process.env`. */
+export function setMacOSHelperBin(binPath: string | undefined): void {
+	const trimmed = binPath?.trim();
+	cachedHelperBin = trimmed ? trimmed : undefined;
+}
+
+export type OneShotBootstrapPayload = {
+	readonly outpostId?: string;
+	readonly origin?: string;
+	readonly token?: string;
+	readonly grantedRoots?: string[];
+	readonly helperBin?: string;
+};
+
+/**
+ * Reads a bounded, one-shot JSON bootstrap payload from an inherited pipe (such as `process.stdin`
+ * opened by `PimOutpostApp` and closed immediately after writing). Never reads from argv, env,
+ * files, or the helper CLI.
+ */
+export async function readOneShotCredentialFromStream(
+	stream: NodeJS.ReadableStream,
+	timeoutMs = 5_000,
+): Promise<OneShotBootstrapPayload | null> {
+	return new Promise((resolve, reject) => {
+		const chunks: Buffer[] = [];
+		let total = 0;
+		let done = false;
+		const finish = (fn: () => void) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			stream.removeListener("data", onData);
+			stream.removeListener("end", onEnd);
+			stream.removeListener("error", onError);
+			fn();
+		};
+		const timer = setTimeout(() => {
+			finish(() => reject(new Error("Timed out reading one-shot Outpost credential from stdin pipe")));
+		}, timeoutMs);
+		const onData = (chunk: Buffer | string) => {
+			const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+			total += buf.byteLength;
+			if (total > MAX_BOOTSTRAP_BYTES) {
+				finish(() => reject(new Error("One-shot Outpost credential payload exceeded size limit")));
+				return;
+			}
+			chunks.push(buf);
+		};
+		const onError = (err: Error) => {
+			finish(() => reject(err));
+		};
+		const onEnd = () => {
+			finish(() => {
+				const raw = Buffer.concat(chunks).toString("utf8").trim();
+				if (!raw) return resolve(null);
+				try {
+					const parsed = JSON.parse(raw) as Record<string, unknown>;
+					if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+						return reject(new Error("One-shot Outpost credential payload must be a JSON object"));
+					}
+					const roots = Array.isArray(parsed.grantedRoots)
+						? parsed.grantedRoots.filter((item): item is string => typeof item === "string")
+						: undefined;
+					resolve({
+						...(typeof parsed.outpostId === "string" ? { outpostId: parsed.outpostId } : {}),
+						...(typeof parsed.origin === "string" ? { origin: parsed.origin } : {}),
+						...(typeof parsed.token === "string" ? { token: parsed.token } : {}),
+						...(roots ? { grantedRoots: roots } : {}),
+						...(typeof parsed.helperBin === "string" ? { helperBin: parsed.helperBin } : {}),
+					});
+				} catch {
+					reject(new Error("One-shot Outpost credential payload is not valid JSON"));
+				}
+			});
+		};
+		stream.on("data", onData);
+		stream.on("end", onEnd);
+		stream.on("error", onError);
+	});
+}
 
 /**
  * Resolves the native `pim-outpost-helper` executable path on macOS:
- * 1. Explicit `PIM_MACOS_HELPER_BIN` environment variable (used by the `.app` bundle and CI).
- * 2. Sibling `pim-outpost-helper` next to the bundled engine inside `PimOutpost.app/Contents/MacOS/`.
- * 3. Local SwiftPM build outputs under `services/computer/macos/.build/{release,debug}/pim-outpost-helper`.
+ * 1. Explicit `PIM_MACOS_HELPER_BIN` environment variable (used in CI/tests; scrubbed from `process.env` at startup).
+ * 2. In-memory path supplied by `PimOutpostApp` over the one-shot stdin bootstrap pipe.
+ * 3. Sibling `pim-outpost-helper` next to the bundled engine inside `PimOutpost.app/Contents/MacOS/`.
+ * 4. Local SwiftPM build outputs under `services/computer/macos/.build/{release,debug}/pim-outpost-helper`.
  */
 export async function resolveMacOSHelperBin(env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
 	if (env.PIM_MACOS_HELPER_BIN !== undefined) {
 		const explicit = env.PIM_MACOS_HELPER_BIN.trim();
 		if (!explicit) return null;
 		return (await fs.access(explicit, fs.constants.X_OK).then(() => true, () => false)) ? explicit : null;
+	}
+	if (cachedHelperBin) {
+		return (await fs.access(cachedHelperBin, fs.constants.X_OK).then(() => true, () => false)) ? cachedHelperBin : null;
 	}
 	const candidates = [
 		path.resolve(HERE, "..", "..", "MacOS", "pim-outpost-helper"),
@@ -197,24 +285,6 @@ export async function runMacOSFileOp<T = unknown>(
 			},
 		);
 		child.stdin?.end(JSON.stringify(request));
-	});
-}
-
-/** Reads the per-device `pimc_` credential from macOS Keychain via `pim-outpost-helper` (never argv/env/files). */
-export async function readMacOSKeychainSecret(
-	account: string,
-	options: { service?: string; helperBin?: string | null; env?: NodeJS.ProcessEnv } = {},
-): Promise<string | null> {
-	const helperBin = options.helperBin !== undefined ? options.helperBin : await resolveMacOSHelperBin(options.env);
-	if (!helperBin) return null;
-	const args = ["keychain", "get", "--account", account];
-	if (options.service) args.push("--service", options.service);
-	return new Promise((resolve) => {
-		execFile(helperBin, args, { timeout: 10_000, maxBuffer: 64 * 1024 }, (error, stdout) => {
-			if (error) return resolve(null);
-			const secret = stdout.trim();
-			resolve(secret || null);
-		});
 	});
 }
 
@@ -390,15 +460,14 @@ export function createMacOSScreenHost(ipcSocketPath: string, control?: OutpostCo
 
 /**
  * Creates POSIX PTY interactive terminals on macOS using `services/computer/pty-helper.py`.
- * Strips `PIM_COMPUTER_TOKEN` from child environments so terminal sessions never read Outpost secrets.
+ * Uses the allowlist-based darwin child environment so terminal sessions never inherit Outpost
+ * credentials, helper paths, or internal socket variables.
  */
 export function createMacOSTerminals(root: string, baseEnv: NodeJS.ProcessEnv = process.env): GuestTerminals {
 	const helperScript = path.join(HERE, "pty-helper.py");
 	return new GuestTerminals(async (cols, rows): Promise<GuestPty> => {
 		const shell = baseEnv.SHELL || "/bin/zsh";
-		const env: NodeJS.ProcessEnv = { ...baseEnv, TERM: "xterm-256color", PIM_WORKSPACE: root };
-		delete env.PIM_COMPUTER_TOKEN;
-		delete env.PIM_COMPUTER_TOKEN_FILE;
+		const env: NodeJS.ProcessEnv = buildDarwinChildEnv(baseEnv, { TERM: "xterm-256color", PIM_WORKSPACE: root });
 		const shellArgs = path.basename(shell) === "sh" ? [shell] : [shell, "-l"];
 		const child = spawn("python3", [helperScript, String(cols), String(rows), ...shellArgs], {
 			cwd: root,

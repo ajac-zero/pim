@@ -289,7 +289,6 @@ final class OutpostAppController: ObservableObject {
 
 	private func startIPCServer() {
 		let stateMachine = self.stateMachine
-		let secretStore = self.secretStore
 		let desktopDriver = self.desktopDriver
 		let desktopBridge = self.desktopBridge
 		let streamHub = self.streamHub
@@ -416,23 +415,6 @@ final class OutpostAppController: ObservableObject {
 						"capabilities": .object(capsObj),
 					])
 				)
-			case "get_credential":
-				guard let cfg = stateMachine.currentConfig,
-					let token = try? secretStore.load(account: cfg.outpostId)
-				else {
-					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: "ENOENT", message: "No outpost credential stored in Keychain"))
-				}
-				return IPCResponse(
-					id: request.id,
-					ok: true,
-					result: .object([
-						"outpostId": .string(cfg.outpostId),
-						"origin": .string(cfg.pimOrigin),
-						"name": .string(cfg.name),
-						"token": .string(token),
-						"grantedRoots": .array(cfg.grantedRoots.map { .string($0) }),
-					])
-				)
 			case "engine_state":
 				let connected = request.params?["connected"]?.boolValue ?? false
 				let connecting = request.params?["connecting"]?.boolValue ?? false
@@ -537,10 +519,37 @@ final class OutpostAppController: ObservableObject {
 			return
 		}
 
+		// Read the device credential strictly in-process from Keychain and pass it once over an
+		// inherited stdin pipe (never argv, never env, never a file, never local IPC or helper CLI).
+		let token: String
+		do {
+			guard let loaded = try secretStore.load(account: cfg.outpostId), !loaded.isEmpty else {
+				lastError = "No outpost credential stored in Keychain."
+				return
+			}
+			token = loaded
+		} catch {
+			lastError = SecretRedactor.redact("Could not load credential from Keychain: \(error.localizedDescription)")
+			return
+		}
+
+		var bootstrapPayload: [String: Any] = [
+			"outpostId": cfg.outpostId,
+			"origin": cfg.pimOrigin,
+			"token": token,
+			"grantedRoots": cfg.grantedRoots,
+		]
+		if let helperBin = resolveHelperBinary() {
+			bootstrapPayload["helperBin"] = helperBin
+		}
+		guard let bootstrapData = try? JSONSerialization.data(withJSONObject: bootstrapPayload) else {
+			lastError = "Could not serialize Outpost bootstrap payload."
+			return
+		}
+
 		let process = Process()
 		process.executableURL = URL(fileURLWithPath: nodePath)
-		// Never pass the device token on argv or in env; the engine retrieves it over authenticated local IPC.
-		var args = [engineScript, "--url", cfg.pimOrigin, "--ipc-socket", socketPath]
+		var args = [engineScript, "--url", cfg.pimOrigin, "--ipc-socket", socketPath, "--credential-stdin"]
 		if cfg.headless {
 			args.append("--headless")
 		}
@@ -550,12 +559,19 @@ final class OutpostAppController: ObservableObject {
 		process.arguments = args
 
 		var env = ProcessInfo.processInfo.environment
-		env.removeValue(forKey: "PIM_COMPUTER_TOKEN")
-		env.removeValue(forKey: "PIM_COMPUTER_TOKEN_FILE")
-		if let helperBin = resolveHelperBinary() {
-			env["PIM_MACOS_HELPER_BIN"] = helperBin
+		for key in [
+			"PIM_COMPUTER_TOKEN",
+			"PIM_COMPUTER_TOKEN_FILE",
+			"PIM_MACOS_HELPER_BIN",
+			"PIM_OUTPOST_IPC_SOCKET",
+			"PIM_KEYCHAIN_ACCOUNT",
+		] {
+			env.removeValue(forKey: key)
 		}
 		process.environment = env
+
+		let credPipe = Pipe()
+		process.standardInput = credPipe
 		process.terminationHandler = { [weak self] _ in
 			Task { @MainActor [weak self] in
 				self?.engineRunning = false
@@ -567,11 +583,16 @@ final class OutpostAppController: ObservableObject {
 		do {
 			stateMachine.setConnecting(true)
 			try process.run()
+			var payloadWithNewline = bootstrapData
+			payloadWithNewline.append(0x0A)
+			credPipe.fileHandleForWriting.write(payloadWithNewline)
+			try? credPipe.fileHandleForWriting.close()
 			engineProcess = process
 			engineRunning = true
 			refreshPublishedState()
 		} catch {
-			lastError = "Failed to start Outpost engine: \(error.localizedDescription)"
+			try? credPipe.fileHandleForWriting.close()
+			lastError = SecretRedactor.redact("Failed to start Outpost engine: \(error.localizedDescription)")
 		}
 	}
 

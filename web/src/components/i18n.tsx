@@ -2049,9 +2049,10 @@ const translations = {
     codingAccessTokenLabel: "Access token",
     codingApiKeyWhereMistral: "Create an API key under API Keys at",
     codingApiKeyWhereAmp: "Create an access token in your Amp settings at",
-    codingApiKeyWhereMeta: "Create an API key under API keys in the Model API dashboard at",
+    codingApiKeyWhereMeta:
+      "Create an API key under API keys in the Model API dashboard at",
     codingConnectOrKey:
-      "Or connect a Model API key of yours, which is billed pay-as-you-go. If you connect both, the subscription is used.",
+      "Or connect a Model API key of yours, which is billed pay-as-you-go.",
     codingApiKeySave: "Save",
     codingApiKeySaving: "Saving…",
     codingApiKeyConnectedNote:
@@ -4230,7 +4231,7 @@ const translations = {
     codingApiKeyWhereMeta:
       "Crea una clave de API en API keys del panel de Model API en",
     codingConnectOrKey:
-      "O conecta una clave de Model API tuya, que se factura por uso. Si conectas ambas, se usa la suscripción.",
+      "O conecta una clave de Model API tuya, que se factura por uso.",
     codingApiKeySave: "Guardar",
     codingApiKeySaving: "Guardando…",
     codingApiKeyConnectedNote:

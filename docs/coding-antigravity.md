@@ -32,9 +32,19 @@ Connecting runs `agy acp --login --disable-telemetry` in a short-lived workspace
 
 `agy` keeps its login in `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and its settings in `settings.json` beside it. The vault keeps exactly those two files (`HARNESS_FILES.antigravity`, directory `.gemini`, which `HOME` already points at, so no variable is set), restores them before each turn and writes back what `agy` changed, as for the other harnesses.
 
-Two refreshes of the token at once can leave the file as a null token on headless Linux (antigravity-cli#2098). So `agy` does not share its login between runs (`concurrentLogin` is unset): a person's Antigravity turns take the per-person lock and run one at a time, as Claude Code's do.
+A person's Antigravity threads on a subscription login run together, with no lock ([Several threads at once](#several-threads-at-once)).
 
 A run with no login prints "Authentication required" on its error output, and its result's error is "authentication failed or timed out". Both end the turn `login_required`, and the thread waits for the person.
+
+## Several threads at once
+
+Antigravity's token file is rewritten in place, so two `agy` processes that refresh together can leave it as `{"token":null}` or cut off ([antigravity-cli#2098](https://github.com/google-antigravity/antigravity-cli/issues/2098), opened against 1.5.20, with #2111 for a stray trailing byte; it concerns processes sharing one file; 1.5.26, the version pinned here, still writes in place, as below). Pim's runs never share a file: each has a copy of the login in its own workspace, so a person's threads run together, with no lock (`concurrentLogin`, as Codex's do), and the vault keeps the copies in step ([coding-codex.md](coding-codex.md), "Several threads at once"). Found by running the real `agy` 1.5.26 against a stand-in for `oauth2.googleapis.com` of our own, in a network namespace with no route out, with no Google credential involved:
+
+- **It reads the token file once, when it starts, and never before it refreshes or saves.** A newer token put in the file while its refresh was under way was written over by the refresh's result. Copies therefore can't help each other mid-run, and a run that has refreshed owns the newest token.
+- **It writes the file in place**, not by rename: truncate, then write (two `MODIFY`s, no `CREATE` or `MOVED_TO`). A reader polling the file saw it empty in two of twelve races of eight processes on one home. So the vault never trusts a copy that is no token without looking again (`syncHarnessCredentials` reads it a second time, a quarter of a second later), and never saves one (`loginProblem`: the token file must be a whole JSON document with a token and `auth_method`, as `{"token":null}` is not).
+- **The refresh token is kept, and stored again when the server rotates it**: a response without one left the old in the file, one with a new one replaced it. Google's own installed-app tokens don't rotate, so concurrent refreshes from copies of one login all succeed; the later expiry is the later refresh (`loginFreshness` reads `token.expiry`), so of two saves the later refresh stays in the vault.
+- **A refused refresh leaves the file alone** and `agy` falls back to a browser sign-in, which a headless run can't finish: it prints the URL and `Waiting for authentication (timeout 60s)...`, and after a minute exits 1 with the result error `authentication failed or timed out`. `refreshFailure` matches it, so the turn then tries the vault's newest login once (as `loginFailure` already ended it `login_required`).
+- **Not reproduced: `{"token":null}`.** Sixteen races of eight processes sharing one home, with the file store Pim selects (`SSH_CONNECTION`), and six more with the keyring tried first, left a valid file every time. The null file comes from the keyring-save fallback path the issue describes; what Pim guarantees does not depend on seeing it, since no two processes share a file and a null token is never saved.
 
 ## Its events
 

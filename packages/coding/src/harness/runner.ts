@@ -19,12 +19,12 @@ import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn, HarnessUsage 
  * changed of it is kept afterwards (`credentials.writeBack`, which also
  * removes it from the workspace), whatever happened in between. Only one
  * such run per person and harness goes on at a time (`lock`), since two
- * CLIs refreshing one login would race, unless the CLI re-reads the login
- * before it refreshes (`concurrentLogin`, Codex): its runs then share the
- * login, and while one goes on its copy is kept in step with the vault
- * (`credentials.sync`). A turn that ends because its refresh was refused
- * (another run spent the token first) is tried once more with the vault's
- * newest login (`credentials.renew`).
+ * CLIs refreshing one login would race, unless the harness's runs can share
+ * the login (`concurrentLogin`: Codex, Muse Code and Antigravity): each run
+ * then has a copy of its own, and while it goes on the copy is kept in step
+ * with the vault (`credentials.sync`). A turn that ends because its refresh
+ * was refused (another run spent the token first) is tried once more with
+ * the vault's newest login (`credentials.renew`).
  *
  * What the thread keeps of the run while it goes on (`RunRecord`, in its
  * `journal`) is enough for a thread that restarted mid-run to finish it off

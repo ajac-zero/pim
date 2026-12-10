@@ -13,12 +13,12 @@ import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn } from "../src
 import { mistralVibe, VIBE_FLAGS, VIBE_SESSIONS, VibeStreamParser, vibeRunDir } from "../src/harness/vibe";
 import type { CodingThreadRow } from "../src/thread-store";
 import type { TestRun } from "../src/tools/index";
-import type { Restored } from "../src/vault/inject";
+import { type Restored, loginFreshness, loginProblem } from "../src/vault/inject";
 import { type ExecEvent, type ExecOptions, type Workspace, WorkspaceFileError } from "../src/workspace/types";
-import { ANTIGRAVITY_SESSION, antigravityFixture, antigravityLines } from "./support/antigravity";
+import { ANTIGRAVITY_SESSION, antigravityFixture, antigravityLines, antigravityToken } from "./support/antigravity";
 import { CLAUDE_SESSION, claudeFixture, claudeLines } from "./support/claude-code";
 import { CODEX_SESSION, codexFixture, codexLines } from "./support/codex";
-import { MUSE_SESSION, museFixture, museLines } from "./support/muse";
+import { MUSE_SESSION, museAuth, museFixture, museLines } from "./support/muse";
 import { VIBE_META, VIBE_SESSION, vibeExport, vibeLines, vibeOutput } from "./support/vibe";
 
 // The CLI harness framework (src/coding/harness/) on its own: Claude Code's command line and stream-json parser against
@@ -499,9 +499,10 @@ describe("Antigravity's command line", () => {
 		expect(antigravity.buildCommand({ ...AGY_TURN, model: "gemini-4-neon", effort: "high" }).slice(-4)).toEqual(["--model", "gemini-4-neon", "--effort", "high"]);
 	});
 
-	it("is a subscription harness whose runs one lock serializes, with its own environment and no cost", () => {
-		expect(antigravity).toMatchObject({ id: "antigravity", reportsCost: false, shellTool: "run_command", env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true", SSH_CONNECTION: "1" } });
-		expect(antigravity.concurrentLogin).toBeFalsy();
+	it("is a subscription harness whose runs share the login without a lock, with its own environment and no cost", () => {
+		expect(antigravity).toMatchObject({ id: "antigravity", reportsCost: false, shellTool: "run_command", env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true", SSH_CONNECTION: "1" }, concurrentLogin: true });
+		// What agy printed when its refresh was refused (a headless run can't finish the browser sign-in it falls back to): the vault's newest login is tried.
+		expect(JSON.parse(antigravityLines("unauth")[0]!).result.error).toMatch(antigravity.refreshFailure!);
 		expect(antigravity.apiKeyEnv).toBeUndefined();
 		expect(antigravity.egress).toEqual(["accounts.google.com", "oauth2.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com", "generativelanguage.googleapis.com", "businessaicode.googleapis.com", "aiplatform.googleapis.com", "antigravity.google"]);
 		expect(cliHarness("antigravity")).toBe(antigravity);
@@ -1364,7 +1365,7 @@ describe("an Antigravity run", () => {
 	const agyDeps = (workspace: Workspace, log: string[], overrides: Partial<RunnerDeps> & { connected?: boolean } = {}) =>
 		deps(workspace, log, { harness: antigravity, credentials: { restore: async () => (log.push("restore"), { ...RESTORED, harness: "antigravity", connected: overrides.connected ?? true }), writeBack: async () => void log.push("write back") }, ...overrides });
 
-	it("restores the login under the home, runs agy in the checkout with its environment and no config variable, takes the person's lock, and reads the run's tokens and test runs", async () => {
+	it("restores the login under the home, runs agy in the checkout with its environment and no config variable, takes no lock, and reads the run's tokens and test runs", async () => {
 		const { workspace, commands, log } = scripted(() => prints(antigravityLines("turn")));
 		const { options, tests, events } = agyDeps(workspace, log);
 		const runner = new HarnessRunner(options);
@@ -1372,8 +1373,8 @@ describe("an Antigravity run", () => {
 		const result = await runner.run(AGY_TURN, 60_000);
 		expect(result).toMatchObject({ status: "done", sessionId: ANTIGRAVITY_SESSION, sessionCostUsd: null, model: "gemini-4-neon", lines: antigravityLines("turn").length });
 		expect(result.sessionUsage).toEqual({ input: 32918 - 29295, output: 349, cacheRead: 29295, cacheWrite: 0 });
-		// Two refreshes at once can spoil its token file, so a run takes the person's lock, as Claude Code's does.
-		expect(log).toEqual(["lock", "restore", "agy", "write back", "unlock"]);
+		// Each run has a login file of its own, so nothing is locked.
+		expect(log).toEqual(["restore", "agy", "write back"]);
 		expect(commands[0]!.cmd).toEqual(antigravity.buildCommand(AGY_TURN));
 		expect(commands[0]!.options).toMatchObject({ cwd: "/workspace/repo", env: { HOME: "/workspace", AGY_CLI_DISABLE_AUTO_UPDATE: "true", SSH_CONNECTION: "1" } });
 		// It finds its directory under HOME: nothing points it elsewhere.
@@ -1575,9 +1576,11 @@ describe("Muse Code's command line", () => {
 		for (const other of ["none", "ultra", "turbo", "", null, undefined]) expect(effortOf(other)).toBeNull();
 	});
 
-	it("is a harness that takes a subscription login or a key, whose login's runs one lock serializes, with its own environment and no cost", () => {
-		expect(muse).toMatchObject({ id: "muse", name: "Muse Code", reportsCost: false, shellTool: "bash", apiKeyEnv: "META_API_KEY", egress: ["api.meta.ai", "auth.meta.com"] });
-		expect(muse.concurrentLogin).toBeFalsy();
+	it("is a harness that takes a subscription login or a key, whose login's runs share it without a lock, with its own environment and no cost", () => {
+		expect(muse).toMatchObject({ id: "muse", name: "Muse Code", reportsCost: false, shellTool: "bash", apiKeyEnv: "META_API_KEY", egress: ["api.meta.ai", "auth.meta.com"], concurrentLogin: true });
+		// A sign-in the account no longer accepts: the vault's newest login is tried. Having no login at all is another thing.
+		expect(museFixture("expired")).toMatch(muse.refreshFailure!);
+		expect(museFixture("nocreds")).not.toMatch(muse.refreshFailure!);
 		// Its login and sessions are under the home, wherever the backend puts it.
 		expect(muse.env).toEqual({ MUSE_CONTRIBUTOR_MODE: "0", XDG_CONFIG_HOME: "/workspace/.config", XDG_DATA_HOME: "/workspace/.local/share", XDG_STATE_HOME: "/workspace/.local/state" });
 		expect(muse.homeEnv!("/data/workspaces/t1")).toEqual({ XDG_CONFIG_HOME: "/data/workspaces/t1/.config", XDG_DATA_HOME: "/data/workspaces/t1/.local/share", XDG_STATE_HOME: "/data/workspaces/t1/.local/state" });
@@ -1659,7 +1662,7 @@ describe("a Muse Code run", () => {
 	const museDeps = (workspace: Workspace, log: string[], overrides: Partial<RunnerDeps> & { connected?: boolean } = {}) =>
 		deps(workspace, log, { harness: muse, credentials: { restore: async () => (log.push("restore"), { ...RESTORED, harness: "muse", connected: overrides.connected ?? true }), writeBack: async () => void log.push("write back") }, ...overrides });
 
-	it("signs in with the person's login: restored under the home, one run at a time, with the CLI's variables and no key, and kept after", async () => {
+	it("signs in with the person's login: restored under the home, with no lock, with the CLI's variables and no key, and kept after", async () => {
 		const { workspace, commands, log } = scripted(() => prints(museLines("turn")));
 		const { options, tests, events } = museDeps(workspace, log);
 		const runner = new HarnessRunner(options);
@@ -1667,7 +1670,7 @@ describe("a Muse Code run", () => {
 		const result = await runner.run(MUSE_TURN, 60_000);
 		expect(result).toMatchObject({ status: "done", sessionId: MUSE_SESSION, sessionCostUsd: null, model: "muse-ember-1.1", lines: museLines("turn").length });
 		expect(result.sessionUsage).toEqual({ input: 1900, output: 100, cacheRead: 3200, cacheWrite: 0 });
-		expect(log).toEqual(["lock", "restore", "muse", "write back", "unlock"]);
+		expect(log).toEqual(["restore", "muse", "write back"]);
 		expect(commands[0]!.cmd).toEqual(muse.buildCommand(MUSE_TURN));
 		expect(commands[0]!.options).toMatchObject({ cwd: "/workspace/repo", env: { HOME: "/workspace", MUSE_CONTRIBUTOR_MODE: "0", XDG_CONFIG_HOME: "/workspace/.config", XDG_DATA_HOME: "/workspace/.local/share" } });
 		expect(commands[0]!.options.env).not.toHaveProperty("META_API_KEY");
@@ -1695,7 +1698,7 @@ describe("a Muse Code run", () => {
 		const { options } = museDeps(workspace, log, { connected: false });
 		expect(await new HarnessRunner(options).prepare("op-1", { sessionId: MUSE_TURN.sessionId, resume: false })).toEqual({ status: "login_required" });
 		expect(commands).toEqual([]);
-		expect(log).toEqual(["lock", "restore", "write back", "unlock"]);
+		expect(log).toEqual(["restore", "write back"]);
 	});
 
 	it("ends a turn whose login or key was refused as login_required: from the error output alone, and from the result", async () => {
@@ -1738,7 +1741,7 @@ describe("a Muse Code run", () => {
 		await runner.abort();
 		expect(await running).toMatchObject({ status: "unanswered", reason: "aborted" });
 		expect(signals.sent).toEqual(["INT"]);
-		expect(log.filter((entry) => !entry.startsWith("signal"))).toEqual(["lock", "restore", "muse", "write back", "unlock"]);
+		expect(log.filter((entry) => !entry.startsWith("signal"))).toEqual(["restore", "muse", "write back"]);
 	});
 
 	it("is how `authEnv` signs Muse Code in: with its login when there is one, else with the key, else not at all", async () => {
@@ -1957,5 +1960,45 @@ describe("a model failure, read from what a provider or CLI said", () => {
 	it("says so when there is nothing to read", () => {
 		expect(describeModelFailure("", "Codex exited 2")).toBe("Codex exited 2");
 		expect(describeModelFailure("  ")).toBe("the provider gave no error message");
+	});
+});
+
+
+describe("the login files Muse Code and Antigravity keep", () => {
+	const file = (path: string, text: string) => [{ path, mode: 0o600, data: new TextEncoder().encode(text) }];
+	const MUSE = "muse/auth.json";
+	const AGY = "antigravity-cli/antigravity-oauth-token";
+
+	it("takes whole logins as logins, and never a null, empty, cut-off or missing one", () => {
+		expect(loginProblem("muse", file(MUSE, museAuth()))).toBeNull();
+		expect(loginProblem("antigravity", file(AGY, antigravityToken()))).toBeNull();
+		// A token without a refresh token is still a login until it expires; a settings file beside the login changes nothing.
+		expect(loginProblem("antigravity", [...file(AGY, antigravityToken({ refresh: "" })), ...file("antigravity-cli/settings.json", "{}")])).toBeNull();
+		const whole = antigravityToken();
+		for (const text of ['{"token":null}', "", "null", "[]", whole.slice(0, 40), `${whole}}`, '{"token":{},"auth_method":"consumer"}', '{"token":{"access_token":"x"}}', '{"token":{"access_token":" "},"auth_method":"consumer"}']) {
+			expect(loginProblem("antigravity", file(AGY, text)), text).not.toBeNull();
+		}
+		for (const text of ["", museAuth().slice(0, 50), '{"providers":{}}', '{"providers":{"meta":{"mechanism":"oauth"}}}', '{"providers":{"meta":{"access_token":"","api_key":null}}}', '{"providers":{"meta":null}}']) {
+			expect(loginProblem("muse", file(MUSE, text)), text).not.toBeNull();
+		}
+		// Only settings, or nothing, is no login either: it must not replace the one the vault has.
+		expect(loginProblem("antigravity", file("antigravity-cli/settings.json", "{}"))).not.toBeNull();
+		expect(loginProblem("muse", [])).not.toBeNull();
+		// Harnesses this doesn't check are left to their own rules.
+		expect(loginProblem("codex", file("auth.json", "{}"))).toBeNull();
+	});
+
+	it("says which of two copies of a login was refreshed later, and nothing for what has no stamp", () => {
+		// Antigravity: the access token's expiry, an hour after its refresh.
+		const at = (expiry: string) => loginFreshness("antigravity", file(AGY, antigravityToken({ expiry })));
+		expect(at("2026-12-10T22:00:00.000000000Z")).toBe(Date.parse("2026-12-10T22:00:00Z"));
+		expect(at("2026-12-10T22:00:01.5Z")! > at("2026-12-10T22:00:00.999999999Z")!).toBe(true);
+		expect(at("soon")).toBeNull();
+		expect(loginFreshness("antigravity", file(AGY, '{"token":null}'))).toBeNull();
+		// Muse Code: when the sign-in ends, which a re-mint of its API key doesn't change, so two copies of one sign-in tie.
+		expect(loginFreshness("muse", file(MUSE, museAuth({ expiresAt: 1800000000 })))).toBe(1800000000_000);
+		expect(loginFreshness("muse", file(MUSE, museAuth({ expiresAt: 1800000000, key: "LLM_1_other" })))).toBe(loginFreshness("muse", file(MUSE, museAuth({ expiresAt: 1800000000 }))));
+		expect(loginFreshness("muse", file(MUSE, "{}"))).toBeNull();
+		expect(loginFreshness("claude-code", file(".credentials.json", "{}"))).toBeNull();
 	});
 });

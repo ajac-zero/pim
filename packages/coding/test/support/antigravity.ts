@@ -23,3 +23,10 @@ export const antigravityLines = (name: Name) => antigravityFixture(name).trimEnd
 
 /** The conversation `turn` and `failed` are of. */
 export const ANTIGRAVITY_SESSION = "c3b66b04-872b-4fbe-a3a4-058a026ef20a";
+
+/**
+ * `antigravity-cli/antigravity-oauth-token` as `agy acp --login` leaves it: the fields are the real binary's (1.5.26, run against a stand-in for Google's token endpoint, with no Google credential),
+ * the values are made up. `expiry` is when the access token ends, an hour after the refresh that issued it. `agy` writes the file in place.
+ */
+export const antigravityToken = (o: { access?: string; refresh?: string; expiry?: string } = {}) =>
+	JSON.stringify({ token: { access_token: o.access ?? "ga-1", token_type: "Bearer", refresh_token: o.refresh ?? "gr-1", expiry: o.expiry ?? "2026-12-10T22:00:00.000000000Z", expires_in: 3600 }, auth_method: "consumer" });

@@ -909,8 +909,8 @@ describe("Defect 1: Resilient macOS engine_state sync across socket startup race
 			appEpoch = 5;
 			const callsBefore = engineStateCalls;
 
-			// Periodic resync heals app state back to online without needing a WebSocket reconnect.
-			await waitForCondition(() => appStatus === "online" && engineStateCalls > callsBefore);
+			// Periodic resync heals app state back to online without needing a WebSocket reconnect, and client learns the new epoch.
+			await waitForCondition(() => appStatus === "online" && engineStateCalls > callsBefore && control.epoch === 6);
 			expect(appStatus).toBe("online");
 			expect(control.epoch).toBe(6);
 		} finally {

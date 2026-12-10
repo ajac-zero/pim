@@ -22,6 +22,6 @@ Start with [reference.md](reference.md), which explains how Pim works and what i
 
 ## Coding threads
 
-[coding-api.md](coding-api.md) is the API. Each harness has its page: [Claude Code](coding-claude-code.md), [Codex](coding-codex.md), [Antigravity](coding-antigravity.md), [Mistral Vibe](coding-vibe.md), [Amp](coding-amp.md) and [agent-hosted orbs](coding-orbs.md). Around them: [environments](coding-environment.md), [pools](coding-pools.md) and [sessions and egress](coding-sessions.md).
+[coding-api.md](coding-api.md) is the API. Each harness has its page: [Claude Code](coding-claude-code.md), [Codex](coding-codex.md), [Antigravity](coding-antigravity.md), [Muse Code](coding-muse.md), [Mistral Vibe](coding-vibe.md), [Amp](coding-amp.md) and [agent-hosted orbs](coding-orbs.md). Around them: [environments](coding-environment.md), [pools](coding-pools.md) and [sessions and egress](coding-sessions.md).
 
 Plans, proposals and design history are kept in the Pim Notion design page, not here. The package READMEs under `packages/` and `services/` describe each part's own contract.

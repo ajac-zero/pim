@@ -1511,7 +1511,7 @@ describe("Muse Code's command line", () => {
 	const GUIDANCE = "Muse Code does not load this repository's own rules, skills, hooks or MCP servers. Read its AGENTS.md or similar guidance file yourself before you start.";
 	const flag = (command: readonly string[], name: string) => command[command.indexOf(name) + 1];
 
-	it("runs `muse exec --json` with Contributor mode off, the model named, no approval prompts, no inner sandbox and no telemetry, and Pim's instructions ahead of the first prompt", () => {
+	it("runs `muse exec --json` with Contributor mode off, the model named, no approval prompts, no inner sandbox and no telemetry, and Pim's instructions added to its system prompt", () => {
 		expect(muse.buildCommand(MUSE_TURN)).toEqual([
 			"muse",
 			"exec",
@@ -1526,10 +1526,12 @@ describe("Muse Code's command line", () => {
 			"--no-foreign-personal-context",
 			"-c",
 			"telemetry.enabled=false",
+			"-c",
+			`run.system_prompt_append=${JSON.stringify(`Don't push.\n\n${GUIDANCE}`)}`,
 			"--session-id",
 			MUSE_SESSION,
 			"--",
-			`Don't push.\n\n${GUIDANCE}\n\nFix the greeting test`,
+			"Fix the greeting test",
 		]);
 	});
 
@@ -1546,11 +1548,21 @@ describe("Muse Code's command line", () => {
 		expect(muse.env.MUSE_CONTRIBUTOR_MODE).toBe("0");
 	});
 
-	it("resumes the session by the same id with the prompt alone, and keeps a prompt that looks like a flag after `--`", () => {
+	it("resumes the session by the same id, with the instructions again and the prompt alone, and keeps a prompt that looks like a flag after `--`", () => {
 		const command = muse.buildCommand({ ...MUSE_TURN, resume: true, prompt: "--yolo and fix it too" });
 		expect(flag(command, "--session-id")).toBe(MUSE_SESSION);
 		expect(command.slice(-2)).toEqual(["--", "--yolo and fix it too"]);
 		expect(command.slice(0, -2)).not.toContain("--yolo and fix it too");
+		expect(command.some((part) => part.startsWith("run.system_prompt_append=") && part.includes("Don't push."))).toBe(true);
+	});
+
+	it("takes Pim's instructions as one JSON string, whatever they hold, and keeps them out of the prompt", () => {
+		const instructions = 'Push with `git push origin HEAD:refs/heads/<branch>`; say "done".\nUse ${HOME} and $PATH.\n--yolo';
+		const command = muse.buildCommand({ ...MUSE_TURN, instructions });
+		const setting = command.find((part) => part.startsWith("run.system_prompt_append="))!;
+		expect(JSON.parse(setting.slice("run.system_prompt_append=".length))).toBe(`${instructions}\n\n${GUIDANCE}`);
+		expect(command.at(-1)).toBe("Fix the greeting test");
+		expect(command[command.indexOf(setting) - 1]).toBe("-c");
 	});
 
 	it("asks for an effort the Model API takes, and for none otherwise: not `none`, which it refuses for these models", () => {

@@ -69,12 +69,15 @@ export const muse: CliHarness = {
 			"--no-foreign-personal-context",
 			"-c",
 			"telemetry.enabled=false",
+			// Pim's instructions are added to the CLI's own system prompt on every turn, as the other CLIs' are. The value is JSON, and a `${…}` in it is not read as a secret's reference.
+			"-c",
+			`run.system_prompt_append=${JSON.stringify(`${turn.instructions}\n\n${GUIDANCE}`)}`,
 			// The first turn names the session; later turns find it by the same id, which is also on the command line, where `signalCommand` finds the process.
 			"--session-id",
 			turn.sessionId,
-			// The prompt last, after `--`, so a prompt that starts with a dash is never read as a flag. A resumed session already holds Pim's instructions.
+			// The prompt last, after `--`, so a prompt that starts with a dash is never read as a flag.
 			"--",
-			turn.resume ? turn.prompt : `${turn.instructions}\n\n${GUIDANCE}\n\n${turn.prompt}`,
+			turn.prompt,
 		];
 	},
 	parser: (turn) => new MuseExecParser(turn),

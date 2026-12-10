@@ -131,6 +131,102 @@ final class OutpostCoreTests: XCTestCase {
 		XCTAssertNil(try secrets.load(account: "pc_mac1"))
 	}
 
+	func testPairingErrorLocalizedDescriptionsAndHTTPErrorMapping() async throws {
+		final class ErrorMockURLProtocol: URLProtocol {
+			nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+			override class func canInit(with request: URLRequest) -> Bool { true }
+			override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+			override func startLoading() {
+				guard let handler = Self.handler else { return }
+				do {
+					let (resp, data) = try handler(request)
+					client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+					client?.urlProtocol(self, didLoad: data)
+					client?.urlProtocolDidFinishLoading(self)
+				} catch {
+					client?.urlProtocol(self, didFailWithError: error)
+				}
+			}
+
+			override func stopLoading() {}
+		}
+
+		// Every PairingError case has a human-readable localizedDescription (never raw Swift enum error text).
+		let samples: [(PairingError, PairingField?)] = [
+			(.invalidOrigin, .origin),
+			(.invalidName, .name),
+			(.invalidToken, .token),
+			(.alreadyPairedLocally(name: "Anibal MacBook"), nil),
+			(.duplicateOutpostName(name: "Anibal MacBook"), .name),
+			(.malformedResponse, nil),
+			(.httpError(401, "Invalid token"), .token),
+			(.httpError(403, "Forbidden"), .token),
+			(.httpError(500, ""), nil),
+		]
+		for (err, expectedField) in samples {
+			XCTAssertFalse(err.localizedDescription.isEmpty)
+			XCTAssertFalse(err.localizedDescription.contains("PairingError error"))
+			XCTAssertEqual(err.highlightedField, expectedField)
+		}
+
+		// Map 409 JSON conflict returned by POST /api/outposts (migration 0276_outpost_unique_name).
+		let conflictBody = Data("{\"error\":\"conflict\",\"message\":\"An outpost named \\\"Anibal MacBook\\\" is already paired\"}".utf8)
+		let mappedConflict = PairingClient.mapHTTPError(statusCode: 409, data: conflictBody, requestedName: "Anibal MacBook")
+		XCTAssertEqual(mappedConflict, .duplicateOutpostName(name: "Anibal MacBook"))
+		XCTAssertEqual(mappedConflict.highlightedField, .name)
+		XCTAssertTrue(mappedConflict.localizedDescription.contains("An Outpost named \"Anibal MacBook\" already exists"))
+		XCTAssertTrue(mappedConflict.localizedDescription.contains("Choose another name or disconnect it first"))
+
+		// When requestedName is omitted, extract quoted name from the server conflict message.
+		let extractedConflict = PairingClient.mapHTTPError(statusCode: 409, data: conflictBody)
+		XCTAssertEqual(extractedConflict, .duplicateOutpostName(name: "Anibal MacBook"))
+
+		// 401 JSON body parses message cleanly and redacts any pimc_ tokens.
+		let unauthBody = Data("{\"error\":\"unauthorized\",\"message\":\"Token pimc_secret123 rejected\"}".utf8)
+		let mappedUnauth = PairingClient.mapHTTPError(statusCode: 401, data: unauthBody)
+		XCTAssertEqual(mappedUnauth.highlightedField, .token)
+		XCTAssertTrue(mappedUnauth.localizedDescription.contains("Authentication failed"))
+		XCTAssertFalse(mappedUnauth.localizedDescription.contains("pimc_secret123"))
+
+		// HTML 502 error page falls back cleanly without dumping raw markup.
+		let htmlError = PairingClient.mapHTTPError(statusCode: 502, data: Data("<html><body>502 Bad Gateway</body></html>".utf8))
+		XCTAssertEqual(htmlError, .httpError(502, ""))
+		XCTAssertEqual(htmlError.localizedDescription, "Server rejected pairing (HTTP 502).")
+
+		// End-to-end pairNewOutpost surfaces duplicateOutpostName on 409 and invalidToken on empty token.
+		let urlConfig = URLSessionConfiguration.ephemeral
+		urlConfig.protocolClasses = [ErrorMockURLProtocol.self]
+		let session = URLSession(configuration: urlConfig)
+		let secrets = InMemorySecretStore()
+		let pairing = PairingClient(session: session, secretStore: secrets)
+
+		do {
+			_ = try await pairing.pairNewOutpost(origin: "https://pim.example.test", name: "Mac", userBearerToken: "   ")
+			XCTFail("Expected invalidToken")
+		} catch let err as PairingError {
+			XCTAssertEqual(err, .invalidToken)
+			XCTAssertEqual(err.highlightedField, .token)
+		}
+
+		ErrorMockURLProtocol.handler = { req in
+			let resp = HTTPURLResponse(url: req.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!
+			return (resp, conflictBody)
+		}
+		do {
+			_ = try await pairing.pairNewOutpost(
+				origin: "https://pim.example.test",
+				name: "Anibal MacBook",
+				userBearerToken: "user_tok"
+			)
+			XCTFail("Expected duplicateOutpostName")
+		} catch let err as PairingError {
+			XCTAssertEqual(err, .duplicateOutpostName(name: "Anibal MacBook"))
+			XCTAssertEqual(err.highlightedField, .name)
+		}
+	}
+
 	func testStateMachineCapabilitiesLocalRevocationAndEpochFencing() {
 		let cfg = OutpostConfiguration(
 			outpostId: "pc_mac1",

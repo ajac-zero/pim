@@ -4,6 +4,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Readable } from "node:stream";
+import { PIM_CLI_EXIT, PIM_CLI_SHELL } from "../../../packages/shared/src/computer-cli.ts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	callMacOSIPC,
@@ -13,10 +14,11 @@ import {
 	readOneShotCredentialFromStream,
 	resolveMacOSHelperBin,
 	setMacOSHelperBin,
+	syncMacOSEngineState,
 	verifySecureIPCDir,
 } from "../macos-outpost.ts";
 import { buildDarwinChildEnv, isDisallowedAutoRoot, LocalReceiptJournal, OutpostControl, redactSecrets } from "../outpost-control.ts";
-import { buildSpawnEnv, Link, type Machine, runCommand } from "../pim-computer.ts";
+import { Apps, buildSpawnEnv, Link, type Machine, runCommand } from "../pim-computer.ts";
 
 let root: string;
 
@@ -349,6 +351,145 @@ describe("Authenticated local Unix domain socket IPC client", () => {
 	});
 });
 
+describe("Desktop session epoch synchronization across restart and reconnect", () => {
+	it("learns the host epoch on engine_state connect/reconnect and recovers from host epoch drift without breaking explicit epoch fencing", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "pim-epoch-"));
+		const sockPath = path.join(base, "outpost.sock");
+		try {
+			await fs.chmod(base, 0o700);
+			let hostEpoch = 1;
+			let hostPaused = false;
+			const observedExpectedEpochs: (number | undefined)[] = [];
+
+			const server = net.createServer((socket) => {
+				let buf = "";
+				socket.on("data", (chunk) => {
+					buf += chunk.toString("utf8");
+					const nl = buf.indexOf("\n");
+					if (nl < 0) return;
+					const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string; params?: Record<string, unknown> };
+					if (req.method === "engine_state") {
+						// Mirrors Swift OutpostStateMachine.setConnected(_:), which bumps sessionEpoch on every transition.
+						hostEpoch += 1;
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { epoch: hostEpoch } })}\n`);
+						return;
+					}
+					if (req.method === "status") {
+						socket.end(`${JSON.stringify({ id: req.id, ok: true, result: { status: hostPaused ? "paused" : "online", epoch: hostEpoch } })}\n`);
+						return;
+					}
+					if (req.method === "desktop_driver_call") {
+						const expected = typeof req.params?.expectedEpoch === "number" ? req.params.expectedEpoch : undefined;
+						observedExpectedEpochs.push(expected);
+						if (expected !== undefined && expected !== hostEpoch) {
+							socket.end(
+								`${JSON.stringify({
+									id: req.id,
+									ok: true,
+									result: {
+										content: [{ type: "text", text: `stale_epoch: Stale session epoch ${expected}; current epoch is ${hostEpoch}` }],
+										isError: true,
+										epoch: hostEpoch,
+									},
+								})}\n`,
+							);
+							return;
+						}
+						if (hostPaused) {
+							socket.end(
+								`${JSON.stringify({
+									id: req.id,
+									ok: true,
+									result: {
+										content: [{ type: "text", text: "outpost_paused: Outpost access is paused locally" }],
+										isError: true,
+										epoch: hostEpoch,
+									},
+								})}\n`,
+							);
+							return;
+						}
+						socket.end(
+							`${JSON.stringify({
+								id: req.id,
+								ok: true,
+								result: {
+									content: [{ type: "text", text: `desktop ok at epoch ${hostEpoch}` }],
+									isError: false,
+									epoch: hostEpoch,
+								},
+							})}\n`,
+						);
+						return;
+					}
+					socket.end(`${JSON.stringify({ id: req.id, ok: false, error: { code: "ENOSYS", message: "unknown" } })}\n`);
+				});
+			});
+			await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+
+			try {
+				const control = new OutpostControl({
+					outpostId: "pc_mac1",
+					platform: "darwin",
+					grantedRoots: [root],
+					permissions: { screenRecording: true, accessibility: true, chromePath: null },
+					desktopSupported: true,
+				});
+				const driver = createMacOSDesktopDriver(sockPath, control);
+
+				// 1. Fresh app startup / restart (new incarnation): engine_state bumps host epoch 1 -> 2 and syncs control.epoch.
+				expect(control.epoch).toBe(1);
+				const syncedEpoch = await syncMacOSEngineState(sockPath, control, { connected: true, connecting: false });
+				expect(syncedEpoch).toBe(2);
+				expect(control.epoch).toBe(2);
+
+				const firstLook = await driver.call("get_desktop_state", {});
+				expect(firstLook.isError).toBeUndefined();
+				expect(String((firstLook.content[0] as { text?: string })?.text)).toContain("epoch 2");
+
+				// 2. Reconnect (new incarnation): disconnect -> 3, reconnect -> 4, desktopLook succeeds at epoch 4.
+				await syncMacOSEngineState(sockPath, control, { connected: false, connecting: true });
+				await syncMacOSEngineState(sockPath, control, { connected: true, connecting: false });
+				expect(control.epoch).toBe(4);
+				const afterReconnect = await driver.call("get_desktop_state", {});
+				expect(afterReconnect.isError).toBeUndefined();
+				expect(String((afterReconnect.content[0] as { text?: string })?.text)).toContain("epoch 4");
+
+				// 3. Host epoch advances independently (e.g. screen lock/unlock or restart before engine synced):
+				// driver learns new epoch, retries once, and recovers permanently instead of failing persistently with stale_epoch.
+				hostEpoch = 6;
+				const recovered = await driver.call("get_desktop_state", {});
+				expect(recovered.isError).toBeUndefined();
+				expect(String((recovered.content[0] as { text?: string })?.text)).toContain("epoch 6");
+				expect(control.epoch).toBe(6);
+
+				// 4. Subsequent call sends epoch 6 immediately on the first try.
+				const beforeCount = observedExpectedEpochs.length;
+				const nextLook = await driver.call("get_desktop_state", {});
+				expect(nextLook.isError).toBeUndefined();
+				expect(observedExpectedEpochs.slice(beforeCount)).toEqual([6]);
+
+				// 5. Explicit expectedEpoch fencing MUST still fail closed and never auto-retry.
+				const fenced = await driver.call("click", { x: 10, y: 20, expectedEpoch: 1 });
+				expect(fenced.isError).toBe(true);
+				expect(String((fenced.content[0] as { text?: string })?.text)).toContain("ESTALE");
+
+				// 6. If the host was paused when its epoch advanced, syncing + retrying once still fails closed with outpost_paused.
+				hostEpoch = 7;
+				hostPaused = true;
+				const pausedRes = await driver.call("get_desktop_state", {});
+				expect(pausedRes.isError).toBe(true);
+				expect(String((pausedRes.content[0] as { text?: string })?.text)).toContain("outpost_paused");
+				expect(control.epoch).toBe(7);
+			} finally {
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+			}
+		} finally {
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 	it("uses an allowlist-based child env on darwin that strips PIM_MACOS_HELPER_BIN, IPC socket, credentials, and unrelated secrets", () => {
 		const polluted: NodeJS.ProcessEnv = {
@@ -487,6 +628,25 @@ describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 
 const hasPython3 = spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0;
 
+async function waitForPtyMatch(
+	terminals: ReturnType<typeof createMacOSTerminals>,
+	id: string,
+	pattern: RegExp,
+	timeoutMs = 5_000,
+): Promise<string> {
+	let output = "";
+	let offset = 0;
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const page = await terminals.read(id, offset);
+		output += Buffer.from(page.data, "base64").toString("utf8");
+		offset = page.offset;
+		if (pattern.test(output)) break;
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	return output;
+}
+
 describe("Interactive PTY terminal support via createMacOSTerminals", () => {
 	it.runIf(hasPython3)("opens, writes, reads, and closes a real POSIX PTY session without leaking credentials or helper paths", async () => {
 		const terminals = createMacOSTerminals(root, {
@@ -501,24 +661,145 @@ describe("Interactive PTY terminal support via createMacOSTerminals", () => {
 			await terminals.input(
 				id,
 				1,
-				'printf "OUTPOST_PTY_%s:%s:%s:%s\\n" "RES" "${PIM_COMPUTER_TOKEN:-unset}" "${PIM_MACOS_HELPER_BIN:-unset}" "${PIM_OUTPOST_IPC_SOCKET:-unset}"\n',
+				'printf "OUTPOST_PTY_%s:%s:%s:%s:%s\\n" "RES" "${PIM_COMPUTER_TOKEN:-unset}" "${PIM_MACOS_HELPER_BIN:-unset}" "${PIM_OUTPOST_IPC_SOCKET:-unset}" "END"\n',
 				80,
 				24,
 			);
-			let output = "";
-			let offset = 0;
-			for (let i = 0; i < 40 && !output.includes("OUTPOST_PTY_RES:"); i++) {
-				const page = await terminals.read(id, offset);
-				output += Buffer.from(page.data, "base64").toString("utf8");
-				offset = page.offset;
-				if (!output.includes("OUTPOST_PTY_RES:")) await new Promise((r) => setTimeout(r, 50));
-			}
-			expect(output).toContain("OUTPOST_PTY_RES:unset:unset:unset");
+			const output = await waitForPtyMatch(terminals, id, /OUTPOST_PTY_RES:[^\r\n]*:END/);
+			expect(output).toContain("OUTPOST_PTY_RES:unset:unset:unset:END");
 			expect(output).not.toContain("pimc_must_not_leak");
 			expect(output).not.toContain("must-not-leak-helper");
 			expect(output).not.toContain("must-not-leak.sock");
 		} finally {
 			await terminals.closeAll();
+		}
+	});
+
+	it.runIf(hasPython3)("ignores non-POSIX login shells like fish in createMacOSTerminals and still runs POSIX commands", async () => {
+		const fakeFish = path.join(root, "fake-fish-pty");
+		await fs.writeFile(
+			fakeFish,
+			`#!/bin/sh\necho "fish: Unexpected ')' found, expecting '}'" >&2\nexit 127\n`,
+			{ mode: 0o755 },
+		);
+		const terminals = createMacOSTerminals(root, {
+			...process.env,
+			SHELL: fakeFish,
+			PIM_COMPUTER_TOKEN: "pimc_must_not_leak_pty_fish",
+		});
+		const { id } = await terminals.open(80, 24);
+		try {
+			await terminals.input(
+				id,
+				1,
+				'case foo in foo) printf "PTY_%s:%s:%s\\n" "FISH_OK" "${PIM_COMPUTER_TOKEN:-unset}" "DONE" ;; esac\n',
+				80,
+				24,
+			);
+			const output = await waitForPtyMatch(terminals, id, /PTY_FISH_OK:[^\r\n]*:DONE/);
+			expect(output).toContain("PTY_FISH_OK:unset:DONE");
+			expect(output).not.toContain("fish: Unexpected");
+			expect(output).not.toContain("pimc_must_not_leak_pty_fish");
+		} finally {
+			await terminals.closeAll();
+		}
+	});
+});
+
+describe("POSIX shell execution independent of user login $SHELL (fish compatibility)", () => {
+	it("runs exec commands with PIM_CLI_SHELL prelude and darwin allowlist env even when SHELL is fish or a stub fish shell", async () => {
+		const fakeFish = path.join(root, "fake-fish");
+		await fs.writeFile(
+			fakeFish,
+			`#!/bin/sh\necho "fish: Unexpected ')' found, expecting '}'  send|attach|ask|approve|worktree|sessions|event) pim_hooks=1 ;;" >&2\nexit 127\n`,
+			{ mode: 0o755 },
+		);
+		const prevShell = process.env.SHELL;
+		const prevToken = process.env.PIM_COMPUTER_TOKEN;
+		const prevHelper = process.env.PIM_MACOS_HELPER_BIN;
+		try {
+			process.env.PIM_COMPUTER_TOKEN = "pimc_must_not_leak_under_fish";
+			process.env.PIM_MACOS_HELPER_BIN = "/tmp/fake-helper-fish";
+
+			for (const shellPath of [fakeFish, "/opt/homebrew/bin/fish"]) {
+				process.env.SHELL = shellPath;
+
+				// Direct runCommand with the POSIX PIM_CLI_SHELL prelude on the darwin allowlist path.
+				const res = await runCommand(
+					{
+						command: `${PIM_CLI_SHELL}\nprintf "%s|%s|%s" "fish-proof" "\${PIM_COMPUTER_TOKEN:-unset}" "\${PIM_MACOS_HELPER_BIN:-unset}"`,
+					},
+					root,
+					root,
+					undefined,
+					"darwin",
+				);
+				expect(res.exitCode).toBe(0);
+				expect(res.stderr).toBe("");
+				expect(res.stdout).toBe("fish-proof|unset|unset");
+
+				// Full Link exec call with controlPrelude: PIM_CLI_SHELL invoking the pim() shell function.
+				const replies: Record<string, unknown>[] = [];
+				const link = new Link({ root, exec: (args, cwd) => runCommand(args, cwd, root, undefined, "darwin") }, (msg) => {
+					if (typeof msg === "string") replies.push(JSON.parse(msg));
+				});
+				link.receive(
+					JSON.stringify({
+						type: "call",
+						id: "exec-fish",
+						op: "exec",
+						args: { command: "pim app list", controlPrelude: PIM_CLI_SHELL },
+					}),
+				);
+				for (let i = 0; i < 100 && replies.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+				link.close();
+				const reply = replies[0] as { result?: { exitCode: number; stdout: string; stderr: string }; error?: unknown };
+				expect(reply.error).toBeUndefined();
+				expect(reply.result?.exitCode).toBe(PIM_CLI_EXIT);
+				expect(reply.result?.stdout).toMatch(/^PIM-CONTROL-1:/);
+				expect(reply.result?.stderr).toBe("");
+			}
+		} finally {
+			if (prevShell === undefined) delete process.env.SHELL;
+			else process.env.SHELL = prevShell;
+			if (prevToken === undefined) delete process.env.PIM_COMPUTER_TOKEN;
+			else process.env.PIM_COMPUTER_TOKEN = prevToken;
+			if (prevHelper === undefined) delete process.env.PIM_MACOS_HELPER_BIN;
+			else process.env.PIM_MACOS_HELPER_BIN = prevHelper;
+		}
+	});
+
+	it("starts background apps through an explicit POSIX shell even when SHELL is a fish-like stub", async () => {
+		const fakeFish = path.join(root, "fake-fish-apps");
+		await fs.writeFile(
+			fakeFish,
+			`#!/bin/sh\necho "fish: Unexpected ')' found, expecting '}'" >&2\nexit 127\n`,
+			{ mode: 0o755 },
+		);
+		const port = await new Promise<number>((resolve) => {
+			const s = net.createServer().listen(0, "127.0.0.1", () => {
+				const addr = s.address() as net.AddressInfo;
+				s.close(() => resolve(addr.port));
+			});
+		});
+		const prevShell = process.env.SHELL;
+		const apps = new Apps({ readyMs: 10_000, pollMs: 50, killMs: 500 });
+		try {
+			process.env.SHELL = fakeFish;
+			const started = await apps.start({
+				id: "fish-app",
+				cwd: root,
+				root,
+				data: root,
+				port,
+				env: {},
+				command: `case ok in ok) exec ${JSON.stringify(process.execPath)} -e "require('node:http').createServer((_, r) => r.end('ok')).listen(Number(process.env.PORT), '127.0.0.1')" ;; esac`,
+			});
+			expect(started.state).toBe("running");
+		} finally {
+			await apps.stopAll();
+			if (prevShell === undefined) delete process.env.SHELL;
+			else process.env.SHELL = prevShell;
 		}
 	});
 });

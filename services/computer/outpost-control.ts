@@ -55,9 +55,10 @@ export type OutpostPermissions = {
 
 export type ActiveTask = {
 	readonly taskId: string;
+	readonly capability?: OutpostCapabilityName;
 	readonly description: string;
 	readonly agent?: string;
-	readonly pgid?: number;
+	pgid?: number;
 	readonly abort: AbortController;
 	readonly startedAt: number;
 };
@@ -86,9 +87,26 @@ const ALL_CAPABILITIES: readonly OutpostCapabilityName[] = [
 	"triggers",
 ];
 
-/** Masks Pim computer tokens before writing to receipts or logs. */
+/** Masks Pim computer tokens and common inline credentials before writing to receipts or logs. */
 export function redactSecrets(input: string): string {
-	return input.replace(/pimc_[A-Za-z0-9_.-]+/g, "pimc_[REDACTED]");
+	let out = input.replace(/pimc_[A-Za-z0-9_.-]+/g, "pimc_[REDACTED]");
+	out = out.replace(/\b(Bearer\s+)(?!pimc_\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]");
+	out = out.replace(
+		/\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY)[A-Za-z0-9_]*)=(?!pimc_\[REDACTED\])("[^"]*"|'[^']*'|\S+)/gi,
+		"$1=[REDACTED]",
+	);
+	return out;
+}
+
+/** Produces a short, single-line, redacted summary suitable for menu-bar status and receipt journals. */
+export function sanitizeTaskSummary(input: string, maxLength = 100): string {
+	const firstLine = input
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.find((line) => line.length > 0) ?? "";
+	const collapsed = redactSecrets(firstLine).replace(/\s+/g, " ").trim();
+	if (collapsed.length <= maxLength) return collapsed;
+	return `${collapsed.slice(0, Math.max(1, maxLength - 1))}…`;
 }
 
 /**
@@ -507,6 +525,14 @@ export class OutpostControl {
 	registerTask(task: ActiveTask): void {
 		this.#tasks.set(task.taskId, task);
 		this.#onStateChange?.();
+	}
+
+	/** Attaches a spawned process group ID to an already-registered task; returns false if the task was already cancelled/cleared. */
+	attachTaskPgid(taskId: string, pgid: number): boolean {
+		const task = this.#tasks.get(taskId);
+		if (!task) return false;
+		task.pgid = pgid;
+		return true;
 	}
 
 	clearTask(taskId: string): void {

@@ -13,6 +13,7 @@ final class OutpostAppController: ObservableObject {
 	@Published private(set) var permissions: PermissionSnapshot = PermissionInspector.snapshot()
 	@Published private(set) var capabilities: [String: CapabilityEntry] = [:]
 	@Published private(set) var activeTask: ActiveTaskSummary?
+	@Published private(set) var activeTasks: [ActiveTaskSummary] = []
 	@Published private(set) var recentReceipts: [ReceiptEntry] = []
 	@Published private(set) var isPaused = false
 	@Published private(set) var isPairing = false
@@ -31,6 +32,7 @@ final class OutpostAppController: ObservableObject {
 	private let desktopDriver: MacOSDesktopDriver
 	private let streamHub: MacOSLiveStreamHub
 	private let receiptJournal: ReceiptJournal?
+	private var ipcRouter: OutpostControlRouter?
 	private var ipcServer: LocalIPCServer?
 	private var engineProcess: Process?
 	private var permissionTimer: Timer?
@@ -52,12 +54,56 @@ final class OutpostAppController: ObservableObject {
 		self.config = loadedConfig
 		self.permissions = initialPerms
 		self.stateMachine = OutpostStateMachine(config: loadedConfig, permissions: initialPerms)
-		self.receiptJournal = try? ReceiptJournal(filePath: (base as NSString).appendingPathComponent("receipts.jsonl"))
 		self.desktopBridge = MacOSDesktopBridge()
-		self.desktopDriver = MacOSDesktopDriver(bridge: desktopBridge, stateMachine: stateMachine, journal: receiptJournal)
 		self.streamHub = MacOSLiveStreamHub(bridge: desktopBridge)
 
-		setupDirectories()
+		var initError: String? = Self.ensureDirectories(appSupportDir: base, runDir: (base as NSString).appendingPathComponent("run"))
+		let journalPath = (base as NSString).appendingPathComponent("receipts.jsonl")
+		let journal: ReceiptJournal?
+		do {
+			journal = try ReceiptJournal(filePath: journalPath)
+		} catch {
+			journal = nil
+			initError = SecretRedactor.redact("Could not initialize receipt journal: \(error.localizedDescription)")
+		}
+		self.receiptJournal = journal
+		self.desktopDriver = MacOSDesktopDriver(bridge: desktopBridge, stateMachine: stateMachine, journal: receiptJournal)
+
+		if let initError {
+			self.lastError = initError
+		}
+		self.ipcRouter = OutpostControlRouter(
+			stateMachine: stateMachine,
+			desktopBridge: desktopBridge,
+			desktopDriver: desktopDriver,
+			streamHub: streamHub,
+			receiptJournal: receiptJournal,
+			onStateChanged: { [weak self] in
+				Task { @MainActor [weak self] in
+					self?.refreshPublishedState()
+				}
+			},
+			onPauseChanged: { [weak self] paused in
+				Task { @MainActor [weak self] in
+					self?.isPaused = paused
+					self?.refreshPublishedState()
+				}
+			},
+			onError: { [weak self] message in
+				Task { @MainActor [weak self] in
+					self?.lastError = message
+				}
+			},
+			readClipboard: {
+				if Thread.isMainThread {
+					return NSPasteboard.general.string(forType: .string) ?? ""
+				}
+				return DispatchQueue.main.sync {
+					NSPasteboard.general.string(forType: .string) ?? ""
+				}
+			}
+		)
+
 		startIPCServer()
 		installSystemObservers()
 		refreshPublishedState()
@@ -75,6 +121,7 @@ final class OutpostAppController: ObservableObject {
 
 	deinit {
 		permissionTimer?.invalidate()
+		stateMachine.wakeControlWaiters()
 		ipcServer?.stop()
 		engineProcess?.terminate()
 	}
@@ -203,22 +250,23 @@ final class OutpostAppController: ObservableObject {
 	}
 
 	func stopCurrentTask() {
-		// Immediately invalidate desktop lease, release held keys/buttons, and bump epoch.
-		let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: isPaused)
-		desktopBridge.applyReleasePlan(plan)
-		stateMachine.setPaused(true)
-		stateMachine.setPaused(isPaused)
-		if isPaused {
-			let hub = self.streamHub
-			Task { await hub.stopAll() }
-		}
-		if let task = stateMachine.currentTask {
-			try? receiptJournal?.finish(
-				operationId: task.taskId,
-				state: .failed,
-				outcome: "Stopped by user from menu bar"
-			)
-			stateMachine.setActiveTask(nil)
+		if let router = ipcRouter {
+			_ = router.stopCurrentTasks(reason: "Stopped by user from menu bar")
+		} else {
+			let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: isPaused)
+			desktopBridge.applyReleasePlan(plan)
+			let result = stateMachine.requestStopAllTasks()
+			for task in result.stoppedTasks {
+				do {
+					try receiptJournal?.finish(
+						operationId: task.taskId,
+						state: .failed,
+						outcome: "Stopped by user from menu bar"
+					)
+				} catch {
+					lastError = SecretRedactor.redact("Could not update receipt journal: \(error.localizedDescription)")
+				}
+			}
 		}
 		refreshPublishedState()
 	}
@@ -298,6 +346,7 @@ final class OutpostAppController: ObservableObject {
 		let hub = self.streamHub
 		Task { await hub.stopAll() }
 		stopEngine()
+		stateMachine.wakeControlWaiters()
 		ipcServer?.stop()
 		NSApplication.shared.terminate(nil)
 	}
@@ -318,185 +367,35 @@ final class OutpostAppController: ObservableObject {
 	private func refreshPublishedState() {
 		status = stateMachine.status()
 		capabilities = stateMachine.capabilityAdvertisement()
-		activeTask = stateMachine.currentTask
+		activeTasks = stateMachine.activeTasks
+		activeTask = activeTasks.last
 		recentReceipts = receiptJournal?.recent(limit: 50) ?? []
 	}
 
-	private func setupDirectories() {
+	private static func ensureDirectories(appSupportDir: String, runDir: String) -> String? {
 		let fm = FileManager.default
-		try? fm.createDirectory(atPath: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-		try? fm.createDirectory(atPath: runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-		_ = Darwin.chmod(appSupportDir, 0o700)
-		_ = Darwin.chmod(runDir, 0o700)
+		do {
+			try fm.createDirectory(atPath: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+			try fm.createDirectory(atPath: runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+		} catch {
+			return SecretRedactor.redact("Could not create Outpost state directory: \(error.localizedDescription)")
+		}
+		if Darwin.chmod(appSupportDir, 0o700) != 0 {
+			return "Could not secure Outpost state directory permissions (errno \(errno))."
+		}
+		if Darwin.chmod(runDir, 0o700) != 0 {
+			return "Could not secure Outpost run directory permissions (errno \(errno))."
+		}
+		return nil
 	}
 
 	private func startIPCServer() {
-		let stateMachine = self.stateMachine
-		let desktopDriver = self.desktopDriver
-		let desktopBridge = self.desktopBridge
-		let streamHub = self.streamHub
-		let server = LocalIPCServer(socketPath: socketPath) { [weak self] request, _ in
-			switch request.method {
-			case "screen_open":
-				if case .failure(let denial) = stateMachine.authorizeExecution(
-					outpostId: stateMachine.currentConfig?.outpostId ?? "",
-					capability: .desktopStream,
-					expectedEpoch: nil
-				) {
-					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: denial.code, message: denial.message))
-				}
-				let semaphore = DispatchSemaphore(value: 0)
-				var openedId: String?
-				var openErr: Error?
-				Task {
-					do {
-						openedId = try await streamHub.openSession()
-					} catch {
-						openErr = error
-					}
-					semaphore.signal()
-				}
-				semaphore.wait()
-				if let openErr {
-					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: "EACCES", message: openErr.localizedDescription))
-				}
-				return IPCResponse(id: request.id, ok: true, result: .object(["sessionId": .string(openedId ?? "")]))
-			case "screen_poll":
-				let sid = request.params?["sessionId"]?.stringValue ?? ""
-				let timeoutMs = Int(request.params?["timeoutMs"]?.intValue ?? 250)
-				let polled = streamHub.poll(sessionId: sid, timeoutMs: timeoutMs)
-				let frameObjs: [IPCJSONValue] = polled.frames.map { frame in
-					if frame.isBinary, let bin = frame.binary {
-						return .object(["kind": .string("binary"), "data": .string(bin.base64EncodedString())])
-					}
-					return .object(["kind": .string("text"), "data": .string(frame.text ?? "")])
-				}
-				return IPCResponse(
-					id: request.id,
-					ok: true,
-					result: .object([
-						"closed": .bool(polled.closed),
-						"frames": .array(frameObjs),
-					])
-				)
-			case "screen_input":
-				let sid = request.params?["sessionId"]?.stringValue ?? ""
-				let data = request.params?["data"]?.stringValue ?? ""
-				let accepted = streamHub.sendInput(sessionId: sid, json: data)
-				return IPCResponse(id: request.id, ok: true, result: .object(["accepted": .bool(accepted)]))
-			case "screen_close":
-				let sid = request.params?["sessionId"]?.stringValue ?? ""
-				let semaphore = DispatchSemaphore(value: 0)
-				Task {
-					await streamHub.closeSession(sessionId: sid)
-					semaphore.signal()
-				}
-				semaphore.wait()
-				return IPCResponse(id: request.id, ok: true, result: .object(["closed": .bool(true)]))
-			case "screen_clipboard":
-				let semaphore = DispatchSemaphore(value: 0)
-				var clip = ""
-				DispatchQueue.main.async {
-					clip = NSPasteboard.general.string(forType: .string) ?? ""
-					semaphore.signal()
-				}
-				semaphore.wait()
-				return IPCResponse(id: request.id, ok: true, result: .object(["text": .string(clip)]))
-			case "desktop_driver_call":
-				guard let cfg = stateMachine.currentConfig else {
-					return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: "EACCES", message: "Outpost is not paired"))
-				}
-				let tool = request.params?["tool"]?.stringValue ?? ""
-				let toolArgs = request.params?["arguments"]?.objectValue ?? [:]
-				let holder = request.params?["holderId"]?.stringValue ?? "agent"
-				let expectedEpoch = request.params?["expectedEpoch"]?.intValue.map { UInt64($0) }
-				let semaphore = DispatchSemaphore(value: 0)
-				var driverReply = DriverToolResponse(content: [.text("Desktop driver did not answer")], isError: true)
-				Task {
-					driverReply = await desktopDriver.call(
-						tool: tool,
-						args: toolArgs,
-						outpostId: cfg.outpostId,
-						holderId: holder,
-						expectedEpoch: expectedEpoch
-					)
-					semaphore.signal()
-				}
-				semaphore.wait()
-				let parts: [IPCJSONValue] = driverReply.content.map { part in
-					var obj: [String: IPCJSONValue] = ["type": .string(part.type)]
-					if let t = part.text { obj["text"] = .string(t) }
-					if let d = part.data { obj["data"] = .string(d) }
-					if let m = part.mimeType { obj["mimeType"] = .string(m) }
-					return .object(obj)
-				}
-				return IPCResponse(
-					id: request.id,
-					ok: true,
-					result: .object([
-						"content": .array(parts),
-						"isError": .bool(driverReply.isError),
-						"epoch": .int(Int64(stateMachine.currentEpoch)),
-					])
-				)
-			case "desktop_takeover":
-				let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: request.params?["pause"]?.boolValue ?? true)
-				desktopBridge.applyReleasePlan(plan)
-				return IPCResponse(id: request.id, ok: true, result: .object(["epoch": .int(Int64(plan.newEpoch))]))
-			case "status":
-				let caps = stateMachine.capabilityAdvertisement()
-				let capsObj = Dictionary(uniqueKeysWithValues: caps.map { key, val in
-					var fields: [String: IPCJSONValue] = ["status": .string(val.status.rawValue)]
-					if let reason = val.reason { fields["reason"] = .string(reason) }
-					return (key, IPCJSONValue.object(fields))
-				})
-				return IPCResponse(
-					id: request.id,
-					ok: true,
-					result: .object([
-						"status": .string(stateMachine.status().rawValue),
-						"epoch": .int(Int64(stateMachine.currentEpoch)),
-						"capabilities": .object(capsObj),
-					])
-				)
-			case "engine_state":
-				let connected = request.params?["connected"]?.boolValue ?? false
-				let connecting = request.params?["connecting"]?.boolValue ?? false
-				let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: stateMachine.isPaused)
-				desktopBridge.applyReleasePlan(plan)
-				stateMachine.setConnecting(connecting)
-				stateMachine.setConnected(connected)
-				Task { @MainActor [weak self] in
-					self?.refreshPublishedState()
-				}
-				return IPCResponse(id: request.id, ok: true, result: .object(["epoch": .int(Int64(stateMachine.currentEpoch))]))
-			case "pause":
-				stateMachine.setPaused(true)
-				let plan = desktopBridge.leaseManager.userTakeoverOrPause(pause: true)
-				desktopBridge.applyReleasePlan(plan)
-				Task { await streamHub.stopAll() }
-				Task { @MainActor [weak self] in
-					self?.isPaused = true
-					self?.refreshPublishedState()
-				}
-				return IPCResponse(id: request.id, ok: true, result: .object(["paused": .bool(true), "epoch": .int(Int64(stateMachine.currentEpoch))]))
-			case "resume":
-				stateMachine.setPaused(false)
-				_ = desktopBridge.leaseManager.resumeFromPause()
-				Task { @MainActor [weak self] in
-					self?.isPaused = false
-					self?.refreshPublishedState()
-				}
-				return IPCResponse(id: request.id, ok: true, result: .object(["paused": .bool(false), "epoch": .int(Int64(stateMachine.currentEpoch))]))
-			case "stop_task":
-				stateMachine.setActiveTask(nil)
-				Task { @MainActor [weak self] in
-					self?.stopCurrentTask()
-				}
-				return IPCResponse(id: request.id, ok: true, result: .object(["stopped": .bool(true), "epoch": .int(Int64(stateMachine.currentEpoch))]))
-			default:
-				return IPCResponse(id: request.id, ok: false, error: IPCErrorBody(code: "ENOSYS", message: "Unknown IPC method: \(request.method)"))
-			}
+		guard let router = self.ipcRouter else { return }
+		if let dirErr = Self.ensureDirectories(appSupportDir: appSupportDir, runDir: runDir) {
+			lastError = dirErr
+		}
+		let server = LocalIPCServer(socketPath: socketPath) { request, peer in
+			router.handle(request, peer: peer)
 		}
 		do {
 			try server.start()
@@ -619,11 +518,14 @@ final class OutpostAppController: ObservableObject {
 
 		let credPipe = Pipe()
 		process.standardInput = credPipe
-		process.terminationHandler = { [weak self] _ in
+		process.terminationHandler = { [weak self] terminated in
 			Task { @MainActor [weak self] in
-				self?.engineRunning = false
-				self?.stateMachine.setConnected(false)
-				self?.refreshPublishedState()
+				guard let self, self.engineProcess === terminated else { return }
+				self.engineProcess = nil
+				self.engineRunning = false
+				self.stateMachine.setConnected(false)
+				self.ipcRouter?.clearTasksAfterDisconnect(outcome: "Outpost engine exited before completion; outcome unknown")
+				self.refreshPublishedState()
 			}
 		}
 
@@ -644,11 +546,12 @@ final class OutpostAppController: ObservableObject {
 	}
 
 	private func stopEngine() {
-		if let proc = engineProcess, proc.isRunning {
-			proc.terminate()
-		}
+		let proc = engineProcess
 		engineProcess = nil
 		engineRunning = false
+		if let proc, proc.isRunning {
+			proc.terminate()
+		}
 	}
 
 	private func resolveNodeBinary() -> String? {

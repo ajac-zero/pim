@@ -58,14 +58,23 @@ public struct PermissionSnapshot: Codable, Equatable, Sendable {
 	}
 }
 
-public struct ActiveTaskSummary: Codable, Equatable, Sendable {
+public struct ActiveTaskSummary: Codable, Equatable, Sendable, Identifiable {
+	public var id: String { taskId }
 	public let taskId: String
+	public let capability: String
 	public let agentName: String
 	public let description: String
 	public let startedAtMs: Int64
 
-	public init(taskId: String, agentName: String, description: String, startedAtMs: Int64) {
+	public init(
+		taskId: String,
+		capability: String = "exec",
+		agentName: String = "Agent",
+		description: String,
+		startedAtMs: Int64
+	) {
 		self.taskId = taskId
+		self.capability = capability
 		self.agentName = agentName
 		self.description = description
 		self.startedAtMs = startedAtMs
@@ -112,19 +121,23 @@ public struct OutpostConfiguration: Codable, Equatable, Sendable {
 /// Authoritative local state machine for an Outpost: tracks connection, user pause, screen lock,
 /// sleep/wake, logout, permissions, local revocations, and monotonic session epoch.
 public final class OutpostStateMachine: @unchecked Sendable {
-	private let lock = NSLock()
+	private let lock = NSCondition()
 
 	private var config: OutpostConfiguration?
 	private var connected = false
 	private var connecting = false
+	private var lastConnectionId: String?
 	private var paused = false
 	private var screenLocked = false
 	private var sleeping = false
 	private var loggedOut = false
 	private var permissions: PermissionSnapshot
 	private var localRevocations = Set<OutpostCapability>()
-	private var activeTask: ActiveTaskSummary?
+	private var activeTasksList: [ActiveTaskSummary] = []
+	private var recentlyEndedTaskIds: [String] = []
 	private var sessionEpoch: UInt64 = 1
+	private var stopSequence: UInt64 = 0
+	private var controlWaitersClosed = false
 
 	public init(config: OutpostConfiguration? = nil, permissions: PermissionSnapshot = PermissionSnapshot()) {
 		self.config = config
@@ -137,6 +150,12 @@ public final class OutpostStateMachine: @unchecked Sendable {
 		return sessionEpoch
 	}
 
+	public var currentStopSequence: UInt64 {
+		lock.lock()
+		defer { lock.unlock() }
+		return stopSequence
+	}
+
 	public var currentConfig: OutpostConfiguration? {
 		lock.lock()
 		defer { lock.unlock() }
@@ -146,13 +165,25 @@ public final class OutpostStateMachine: @unchecked Sendable {
 	public var currentTask: ActiveTaskSummary? {
 		lock.lock()
 		defer { lock.unlock() }
-		return activeTask
+		return activeTasksList.last
+	}
+
+	public var activeTasks: [ActiveTaskSummary] {
+		lock.lock()
+		defer { lock.unlock() }
+		return activeTasksList
 	}
 
 	public var isPaused: Bool {
 		lock.lock()
 		defer { lock.unlock() }
 		return paused
+	}
+
+	public var isConnected: Bool {
+		lock.lock()
+		defer { lock.unlock() }
+		return connected
 	}
 
 	public func setConfig(_ newConfig: OutpostConfiguration?) {
@@ -162,7 +193,8 @@ public final class OutpostStateMachine: @unchecked Sendable {
 		if newConfig == nil {
 			connected = false
 			connecting = false
-			activeTask = nil
+			lastConnectionId = nil
+			activeTasksList.removeAll()
 		}
 		lock.unlock()
 	}
@@ -170,17 +202,62 @@ public final class OutpostStateMachine: @unchecked Sendable {
 	public func setConnecting(_ value: Bool) {
 		lock.lock()
 		connecting = value
-		if value { connected = false }
+		if value {
+			connected = false
+			lastConnectionId = nil
+		}
 		lock.unlock()
 	}
 
 	public func setConnected(_ value: Bool) {
 		lock.lock()
 		connected = value
-		if value { connecting = false }
+		if value {
+			connecting = false
+		} else {
+			lastConnectionId = nil
+			activeTasksList.removeAll()
+		}
 		// Reconnecting starts a new session epoch so stale in-flight desktop/input commands cannot replay.
 		sessionEpoch &+= 1
 		lock.unlock()
+	}
+
+	/// Atomically updates engine connection state from local IPC.
+	/// Periodic resyncs with the same connected state and `connectionId` are idempotent and do not
+	/// bump the session epoch or revoke active desktop leases; real connect/disconnect/reconnect
+	/// transitions bump `sessionEpoch` and return `transitioned == true`.
+	@discardableResult
+	public func updateEngineState(
+		connected: Bool,
+		connecting: Bool,
+		connectionId: String? = nil
+	) -> (transitioned: Bool, epoch: UInt64, clearedTasks: [ActiveTaskSummary]) {
+		lock.lock()
+		defer { lock.unlock() }
+		let isNewConnection = connected && connectionId != nil && connectionId != lastConnectionId
+		let transitioned = (self.connected != connected) || isNewConnection
+		self.connected = connected
+		self.connecting = connected ? false : connecting
+		var clearedTasks: [ActiveTaskSummary] = []
+		if connected {
+			if let connectionId {
+				self.lastConnectionId = connectionId
+			}
+		} else {
+			self.lastConnectionId = nil
+			if !activeTasksList.isEmpty {
+				clearedTasks = activeTasksList
+				for task in clearedTasks {
+					recordEndedTaskIdLocked(task.taskId)
+				}
+				activeTasksList.removeAll()
+			}
+		}
+		if transitioned {
+			sessionEpoch &+= 1
+		}
+		return (transitioned, sessionEpoch, clearedTasks)
 	}
 
 	public func setPaused(_ value: Bool) {
@@ -188,6 +265,7 @@ public final class OutpostStateMachine: @unchecked Sendable {
 		if paused != value {
 			paused = value
 			sessionEpoch &+= 1
+			lock.broadcast()
 		}
 		lock.unlock()
 	}
@@ -244,15 +322,103 @@ public final class OutpostStateMachine: @unchecked Sendable {
 		lock.unlock()
 	}
 
-	public func setActiveTask(_ task: ActiveTaskSummary?) {
+	public func beginTask(_ task: ActiveTaskSummary) {
 		lock.lock()
-		activeTask = task
+		defer { lock.unlock() }
+		if recentlyEndedTaskIds.contains(task.taskId) {
+			return
+		}
+		activeTasksList.removeAll { $0.taskId == task.taskId }
+		activeTasksList.append(task)
+	}
+
+	@discardableResult
+	public func endTask(taskId: String) -> ActiveTaskSummary? {
+		lock.lock()
+		defer { lock.unlock() }
+		recordEndedTaskIdLocked(taskId)
+		guard let idx = activeTasksList.firstIndex(where: { $0.taskId == taskId }) else {
+			return nil
+		}
+		return activeTasksList.remove(at: idx)
+	}
+
+	@discardableResult
+	public func clearAllTasks() -> [ActiveTaskSummary] {
+		lock.lock()
+		defer { lock.unlock() }
+		let cleared = activeTasksList
+		for task in cleared {
+			recordEndedTaskIdLocked(task.taskId)
+		}
+		activeTasksList.removeAll()
+		return cleared
+	}
+
+	/// Clears all active tasks, advances `stopSequence` and `sessionEpoch`, and wakes control-poll waiters immediately.
+	public func requestStopAllTasks() -> (stoppedTasks: [ActiveTaskSummary], stopSequence: UInt64, epoch: UInt64) {
+		lock.lock()
+		defer { lock.unlock() }
+		let stopped = activeTasksList
+		for task in stopped {
+			recordEndedTaskIdLocked(task.taskId)
+		}
+		activeTasksList.removeAll()
+		stopSequence &+= 1
+		sessionEpoch &+= 1
+		lock.broadcast()
+		return (stopped, stopSequence, sessionEpoch)
+	}
+
+	/// Blocks until `stopSequence` advances, `paused` diverges from `knownPaused`, waiters are shut down, or `timeoutMs` elapses.
+	public func waitForControlUpdate(
+		sinceStopSequence: UInt64?,
+		knownPaused: Bool?,
+		timeoutMs: Int = 2_000
+	) -> (stopSequence: UInt64, paused: Bool, epoch: UInt64, status: OutpostStatus) {
+		let clampedMs = max(10, min(timeoutMs, 5_000))
+		let deadline = Date().addingTimeInterval(Double(clampedMs) / 1000.0)
+		lock.lock()
+		defer { lock.unlock() }
+		let baselineStop = sinceStopSequence ?? stopSequence
+		while !controlWaitersClosed && stopSequence <= baselineStop && (knownPaused == nil || paused == knownPaused!) {
+			if !lock.wait(until: deadline) {
+				break
+			}
+		}
+		return (stopSequence, paused, sessionEpoch, statusLocked())
+	}
+
+	/// Wakes all pending `waitForControlUpdate` callers during app shutdown.
+	public func wakeControlWaiters() {
+		lock.lock()
+		controlWaitersClosed = true
+		lock.broadcast()
 		lock.unlock()
+	}
+
+	public func setActiveTask(_ task: ActiveTaskSummary?) {
+		if let task {
+			beginTask(task)
+		} else {
+			_ = clearAllTasks()
+		}
+	}
+
+	private func recordEndedTaskIdLocked(_ taskId: String) {
+		recentlyEndedTaskIds.append(taskId)
+		if recentlyEndedTaskIds.count > 200 {
+			recentlyEndedTaskIds.removeFirst(recentlyEndedTaskIds.count - 200)
+		}
 	}
 
 	public func status() -> OutpostStatus {
 		lock.lock()
 		defer { lock.unlock() }
+		return statusLocked()
+	}
+
+	private func statusLocked() -> OutpostStatus {
 		guard let cfg = config else { return .unpaired }
 		if paused { return .paused }
 		if sleeping { return .sleeping }

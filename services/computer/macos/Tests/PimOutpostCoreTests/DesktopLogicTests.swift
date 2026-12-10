@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import XCTest
 @testable import PimOutpostCore
@@ -289,5 +290,166 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertTrue(unknownPoll.frames.isEmpty)
 		XCTAssertFalse(hub.sendInput(sessionId: "does-not-exist", json: "{}"))
 		await hub.stopAll()
+	}
+
+	func testMacOSAppResolverSearchesSystemUtilitiesCryptexAndFallbacks() throws {
+		let fm = FileManager.default
+		let tmp = fm.temporaryDirectory.appendingPathComponent("pim-app-resolver-\(UUID().uuidString)")
+		defer { try? fm.removeItem(at: tmp) }
+
+		let appsDir = tmp.appendingPathComponent("Applications")
+		let appsUtilsDir = appsDir.appendingPathComponent("Utilities")
+		let homeAppsDir = tmp.appendingPathComponent("Home/Applications")
+		let sysAppsDir = tmp.appendingPathComponent("System/Applications")
+		let sysUtilsDir = sysAppsDir.appendingPathComponent("Utilities")
+		let cryptexAppsDir = tmp.appendingPathComponent("System/Cryptexes/App/System/Applications")
+
+		let chromeApp = appsDir.appendingPathComponent("Google Chrome.app")
+		let customUtilApp = appsUtilsDir.appendingPathComponent("Disk Helper.app")
+		let userApp = homeAppsDir.appendingPathComponent("My Tool.app")
+		let textEditApp = sysAppsDir.appendingPathComponent("TextEdit.app")
+		let calculatorApp = sysAppsDir.appendingPathComponent("Calculator.app")
+		let terminalApp = sysUtilsDir.appendingPathComponent("Terminal.app")
+		let safariApp = cryptexAppsDir.appendingPathComponent("Safari.app")
+		let plistNamedApp = appsDir.appendingPathComponent("InternalCodeName.app")
+		let plistContentsDir = plistNamedApp.appendingPathComponent("Contents")
+
+		for dir in [chromeApp, customUtilApp, userApp, textEditApp, calculatorApp, terminalApp, safariApp, plistContentsDir] {
+			try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+		}
+		let plistData = try PropertyListSerialization.data(
+			fromPropertyList: ["CFBundleDisplayName": "Friendly Editor"],
+			format: .xml,
+			options: 0
+		)
+		try plistData.write(to: plistContentsDir.appendingPathComponent("Info.plist"))
+
+		let searchDirs = [
+			appsDir.path,
+			appsUtilsDir.path,
+			homeAppsDir.path,
+			sysAppsDir.path,
+			sysUtilsDir.path,
+			cryptexAppsDir.path,
+		]
+		let noBundleId: (String) -> URL? = { _ in nil }
+		let noRunning: (String) -> URL? = { _ in nil }
+		let noWorkspace: (String) -> String? = { _ in nil }
+
+		// /System/Applications display names (case-insensitive, with or without .app).
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(name: "TextEdit", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)?.path,
+			textEditApp.path
+		)
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(name: "textedit", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)?.path,
+			textEditApp.path
+		)
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(name: "TextEdit.app", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)?.path,
+			textEditApp.path
+		)
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(name: "CALCULATOR", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)?.path,
+			calculatorApp.path
+		)
+
+		// /System/Applications/Utilities, /Applications/Utilities, ~/Applications, /System/Cryptexes/App/System/Applications.
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(name: "Terminal", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)?.path,
+			terminalApp.path
+		)
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(name: "Disk Helper", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)?.path,
+			customUtilApp.path
+		)
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(name: "My Tool.app", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)?.path,
+			userApp.path
+		)
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(name: "Safari", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)?.path,
+			safariApp.path
+		)
+
+		// Info.plist CFBundleDisplayName match.
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(name: "friendly editor", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)?.path,
+			plistNamedApp.path
+		)
+
+		// Bundle identifier lookup and NSWorkspace fallback.
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(
+				name: "com.apple.TextEdit",
+				searchDirectories: searchDirs,
+				bundleIdLookup: { $0 == "com.apple.TextEdit" ? textEditApp : nil },
+				runningAppLookup: noRunning,
+				workspacePathLookup: noWorkspace
+			)?.path,
+			textEditApp.path
+		)
+		XCTAssertEqual(
+			MacOSAppResolver.resolve(
+				name: "FallbackApp",
+				searchDirectories: searchDirs,
+				bundleIdLookup: noBundleId,
+				runningAppLookup: noRunning,
+				workspacePathLookup: { $0 == "FallbackApp" ? chromeApp.path : nil }
+			)?.path,
+			chromeApp.path
+		)
+
+		// Unknown app returns nil.
+		XCTAssertNil(
+			MacOSAppResolver.resolve(name: "DefinitelyNotInstalledApp", searchDirectories: searchDirs, bundleIdLookup: noBundleId, runningAppLookup: noRunning, workspacePathLookup: noWorkspace)
+		)
+
+		// Verify defaultSearchDirectories includes all required macOS app locations.
+		let defaults = MacOSAppResolver.defaultSearchDirectories(homeDirectory: "/Users/tester")
+		XCTAssertTrue(defaults.contains("/System/Applications"))
+		XCTAssertTrue(defaults.contains("/System/Applications/Utilities"))
+		XCTAssertTrue(defaults.contains("/Applications"))
+		XCTAssertTrue(defaults.contains("/Applications/Utilities"))
+		XCTAssertTrue(defaults.contains("/Users/tester/Applications"))
+		XCTAssertTrue(defaults.contains("/System/Cryptexes/App/System/Applications"))
+
+		// On real macOS runners, verify built-in /System/Applications apps resolve by name and bundle id.
+		if fm.fileExists(atPath: "/System/Applications/TextEdit.app") {
+			XCTAssertEqual(MacOSAppResolver.resolve(name: "TextEdit")?.path, "/System/Applications/TextEdit.app")
+			XCTAssertEqual(MacOSAppResolver.resolve(name: "textedit")?.path, "/System/Applications/TextEdit.app")
+			XCTAssertEqual(MacOSAppResolver.resolve(name: "TextEdit.app")?.path, "/System/Applications/TextEdit.app")
+			XCTAssertEqual(MacOSAppResolver.resolve(name: "com.apple.TextEdit")?.path, "/System/Applications/TextEdit.app")
+		}
+		if fm.fileExists(atPath: "/System/Applications/Calculator.app") {
+			XCTAssertEqual(MacOSAppResolver.resolve(name: "Calculator")?.path, "/System/Applications/Calculator.app")
+		}
+	}
+
+	func testDesktopDriverRecordsReceiptsWithoutTypedText() async throws {
+		let fm = FileManager.default
+		let tmp = fm.temporaryDirectory.appendingPathComponent("pim-drv-rcpt-\(UUID().uuidString)")
+		defer { try? fm.removeItem(at: tmp) }
+		let journalPath = tmp.appendingPathComponent("receipts.jsonl").path
+		let journal = try ReceiptJournal(filePath: journalPath)
+
+		let cfg = OutpostConfiguration(outpostId: "pc_mac", name: "Mac", pimOrigin: "https://pim.example.test", grantedRoots: [tmp.path])
+		let sm = OutpostStateMachine(config: cfg, permissions: PermissionSnapshot(screenRecording: true, accessibility: false, chromePath: nil))
+		sm.setConnected(true)
+		let driver = MacOSDesktopDriver(bridge: MacOSDesktopBridge(), stateMachine: sm, journal: journal)
+
+		// Even when denied (accessibility false), a receipt is recorded and NEVER contains the typed secret text.
+		let reply = await driver.call(tool: "type_text", args: ["text": .string("top-secret-passphrase")], outpostId: "pc_mac")
+		XCTAssertTrue(reply.isError)
+		let entries = journal.recent(limit: 10)
+		XCTAssertEqual(entries.count, 1)
+		XCTAssertEqual(entries[0].capability, "desktop_control")
+		XCTAssertEqual(entries[0].summary, "desktop: type_text")
+		XCTAssertFalse(entries[0].summary.contains("top-secret-passphrase"))
+		XCTAssertFalse((entries[0].outcome ?? "").contains("top-secret-passphrase"))
+
+		var st = Darwin.stat()
+		XCTAssertEqual(Darwin.stat(journalPath, &st), 0)
+		XCTAssertEqual(st.st_mode & 0o777, 0o600)
 	}
 }

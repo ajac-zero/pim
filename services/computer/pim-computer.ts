@@ -1,5 +1,5 @@
 import type { GuestTerminals } from "./guest-terminal.ts";
-import type { OutpostControl } from "./outpost-control.ts";
+import type { OutpostCapabilityName, OutpostControl } from "./outpost-control.ts";
 /**
  * pim-computer: connects a machine of the person's (a server, a VM, a box at
  * home) to their space on a Pim, so their agents can use it: run commands
@@ -105,7 +105,12 @@ export type ExecResult = {
 	readonly truncated: boolean;
 };
 
-export type ExecArgs = { readonly command: string; readonly cwd?: string; readonly timeoutMs?: number; readonly maxBytes?: number; readonly thread?: string; /** The agent the command is for, which a PimOS computer tells the `pim` command it runs. */ readonly agent?: string; readonly env?: Readonly<Record<string, string>>; /** Variables taken out of the process environment before `env` is added. */ readonly unset?: readonly string[]; /** Hears the output as it comes, stdout and stderr together. */ readonly onOutput?: (text: string) => void };
+export type ExecArgs = { readonly command: string; readonly cwd?: string; readonly timeoutMs?: number; readonly maxBytes?: number; readonly thread?: string; /** The agent the command is for, which a PimOS computer tells the `pim` command it runs. */ readonly agent?: string; readonly env?: Readonly<Record<string, string>>; /** Variables taken out of the process environment before `env` is added. */ readonly unset?: readonly string[]; /** Hears the output as it comes, stdout and stderr together. */ readonly onOutput?: (text: string) => void; /** Cancels the running command and its entire process group (SIGTERM then SIGKILL). */ readonly signal?: AbortSignal; /** Pre-registered OutpostControl task id so runCommand attaches its pgid instead of duplicating the task. */ readonly taskId?: string; /** Grace period in ms between SIGTERM and SIGKILL when cancelling a process group. */ readonly killGraceMs?: number };
+
+export type TaskObserver = {
+	begin(task: { readonly id: string; readonly capability: OutpostCapabilityName; readonly summary: string; readonly agent?: string }): Promise<boolean>;
+	end(task: { readonly id: string; readonly capability: OutpostCapabilityName; readonly summary: string; readonly state: "completed" | "failed" | "unknown"; readonly outcome?: string }): Promise<boolean>;
+};
 
 /** Where this computer keeps the space's files, how it runs commands, and its browser (tests give their own). */
 export type Machine = {
@@ -132,6 +137,8 @@ export type Machine = {
 	readonly guestTerminals?: GuestTerminals;
 	/** Local Outpost control plane (pause, local revocation, permissions, epoch fencing, task process-group tracking). */
 	readonly control?: OutpostControl;
+	/** Optional lifecycle observer reporting active agent tasks and outcomes to a native Outpost host (e.g. PimOutpost.app). */
+	readonly taskObserver?: TaskObserver;
 	/** Called after this computer changes a file of `/workspace` for the space (files, and the browser, which saves downloads there): a guest that caches the folder then looks again. */
 	workspaceChanged?(): void;
 	/** The programs of this machine the guest runs by name, which only the admin's calls change (a managed unkernel computer). */
@@ -149,7 +156,7 @@ export type Machine = {
  * A call names one of its tools; the answer is the tool's MCP result.
  */
 export type DriverHost = {
-	call(tool: string, args: Record<string, unknown>): Promise<DriverResult>;
+	call(tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<DriverResult>;
 };
 
 export type DriverResult = { readonly content: readonly unknown[]; readonly structuredContent?: unknown; readonly isError?: boolean };
@@ -185,6 +192,142 @@ export type BrowserHost = {
 /** A DevTools connection to a browser; the note, when there is one, is what the agent should read first (as that no sign-ins were copied in). */
 export type BrowserChannel = { send(data: string): void; close(): void; readonly note?: string };
 
+/** Redacts tokens and inline credentials so summaries and receipts never leak secrets. */
+function redactSummarySecrets(input: string): string {
+	let out = input.replace(/pimc_[A-Za-z0-9_.-]+/g, "pimc_[REDACTED]");
+	out = out.replace(/\b(Bearer\s+)(?!pimc_\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]");
+	out = out.replace(
+		/\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY)[A-Za-z0-9_]*)=(?!pimc_\[REDACTED\])("[^"]*"|'[^']*'|\S+)/gi,
+		"$1=[REDACTED]",
+	);
+	return out;
+}
+
+function formatSummaryLine(input: string, maxLength = 100): string {
+	const firstLine = input
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.find((line) => line.length > 0) ?? "";
+	const collapsed = redactSummarySecrets(firstLine).replace(/\s+/g, " ").trim();
+	if (collapsed.length <= maxLength) return collapsed;
+	return `${collapsed.slice(0, Math.max(1, maxLength - 1))}…`;
+}
+
+/**
+ * Classifies an incoming RPC call into a user-visible agent task (capability + safe summary)
+ * for menu-bar status, Stop cancellation, and durable receipts. Returns `null` for heartbeats
+ * and UI/status polling operations. Never includes typed text, file contents, or secrets.
+ */
+export function describeAgentTask(
+	op: string,
+	args: Record<string, unknown>,
+): { readonly capability: OutpostCapabilityName; readonly summary: string; readonly agent?: string } | null {
+	const agent = typeof args.agent === "string" && args.agent.trim() ? args.agent.trim() : undefined;
+	const withAgent = (capability: OutpostCapabilityName, summary: string) => ({
+		capability,
+		summary: formatSummaryLine(summary),
+		...(agent ? { agent } : {}),
+	});
+
+	if (op === "exec") {
+		const cmd = typeof args.command === "string" ? formatSummaryLine(args.command, 88) : "";
+		return withAgent("exec", cmd ? `shell: ${cmd}` : "shell command");
+	}
+	if (op === "driver") {
+		const tool = typeof args.tool === "string" && args.tool.trim() ? args.tool.trim() : "action";
+		const isRead = tool === "get_desktop_state" || tool === "list_apps" || tool === "get_window_state";
+		const cap: OutpostCapabilityName = isRead ? "desktop_read" : "desktop_control";
+		if (tool === "launch_app") {
+			const toolArgs = typeof args.arguments === "object" && args.arguments !== null ? (args.arguments as Record<string, unknown>) : undefined;
+			const appName = typeof toolArgs?.name === "string" && toolArgs.name.trim() ? formatSummaryLine(toolArgs.name, 60) : "";
+			return withAgent(cap, appName ? `desktop: launch ${appName}` : "desktop: launch_app");
+		}
+		// Never include typed text or sensitive input arguments in summaries or receipts.
+		return withAgent(cap, `desktop: ${tool}`);
+	}
+	if (op === "browser_connect" || op === "browser_disconnect" || op === "browser_stop" || op === "browser_path") {
+		return withAgent("browser", `browser: ${op.slice("browser_".length)}`);
+	}
+	if (op === "app_start" || op === "app_stop" || op === "app_restart" || op === "app_request") {
+		const appId = typeof args.id === "string" && args.id.trim() ? ` ${formatSummaryLine(args.id, 48)}` : "";
+		return withAgent("apps", `apps: ${op.slice("app_".length)}${appId}`);
+	}
+	if (op === "pty_open" || op === "pty_close" || op === "pty_kill") {
+		return withAgent("terminal", `terminal: ${op.slice("pty_".length)}`);
+	}
+	if (
+		op === "stat" ||
+		op === "read" ||
+		op === "write" ||
+		op === "mkdir" ||
+		op === "rm" ||
+		op === "rename" ||
+		op === "readdir" ||
+		op === "find" ||
+		op === "grep" ||
+		op === "static_read" ||
+		op === "static_write" ||
+		op === "static_list" ||
+		op === "static_mkdir" ||
+		op === "static_identity" ||
+		op === "skills_status" ||
+		op === "skills_sync" ||
+		op === "skills_reset"
+	) {
+		const target = typeof args.path === "string" && args.path.trim()
+			? ` ${formatSummaryLine(args.path, 70)}`
+			: typeof args.root === "string" && args.root.trim()
+				? ` ${formatSummaryLine(args.root, 70)}`
+				: "";
+		return withAgent("files", `files: ${op}${target}`);
+	}
+	return null;
+}
+
+function summarizeTaskOutcome(op: string, result: unknown): { readonly state: "completed" | "failed"; readonly outcome: string } {
+	if (op === "exec" && typeof result === "object" && result !== null) {
+		const execRes = result as { exitCode?: unknown; signal?: unknown; timedOut?: unknown };
+		if (execRes.timedOut === true) return { state: "failed", outcome: "Timed out" };
+		if (typeof execRes.exitCode === "number") {
+			return { state: execRes.exitCode === 0 ? "completed" : "failed", outcome: `Exit code ${execRes.exitCode}` };
+		}
+		if (typeof execRes.signal === "string") return { state: "failed", outcome: `Ended by ${execRes.signal}` };
+	}
+	if (op === "driver" && typeof result === "object" && result !== null) {
+		const drv = result as { isError?: unknown };
+		if (drv.isError === true) return { state: "failed", outcome: "Desktop action returned error" };
+	}
+	return { state: "completed", outcome: "Completed" };
+}
+
+function raceWithAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		const reason = signal.reason instanceof CallError
+			? signal.reason
+			: new CallError(signal.reason instanceof Error ? signal.reason.message : "Task was cancelled", "ECANCELED");
+		return Promise.reject(reason);
+	}
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => {
+			const reason = signal.reason instanceof CallError
+				? signal.reason
+				: new CallError(signal.reason instanceof Error ? signal.reason.message : "Task was cancelled", "ECANCELED");
+			reject(reason);
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		work.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
 /**
  * One connection to the space: answers its calls, and carries DevTools
  * messages between it and the browsers, and the desktop's stream between it
@@ -203,6 +346,8 @@ export class Link {
 	readonly #channels = new Map<string, { id: number; browser: BrowserChannel; scope?: string; viewer?: boolean }>();
 	#next = 1;
 	readonly #screens = new Map<number, ScreenChannel>();
+	/** Active in-flight calls on this connection, keyed by call id, so cancel/abort/close can stop them immediately. */
+	readonly #inFlight = new Map<string, { readonly controller: AbortController; readonly op: string }>();
 	/** The files the space watches, whose changes go to it as `event` messages. */
 	readonly #watches: Watches;
 
@@ -218,6 +363,14 @@ export class Link {
 		try {
 			message = JSON.parse(raw);
 		} catch {
+			return;
+		}
+		if (message.type === "cancel" || message.type === "abort") {
+			if (typeof message.id === "string") {
+				this.cancelCall(message.id, "The call was cancelled.");
+			} else {
+				this.cancelActiveCalls("The call was cancelled.");
+			}
 			return;
 		}
 		if (message.type === "cdp") {
@@ -239,14 +392,36 @@ export class Link {
 		}
 		if (message.type !== "call" || typeof message.id !== "string" || typeof message.op !== "string") return;
 		const { id } = message;
-		this.#call(message.op, (message.args ?? {}) as Args).then(
+		this.#call(id, message.op, (message.args ?? {}) as Args).then(
 			(result) => this.#send(JSON.stringify({ type: "reply", id, result })),
 			(error: CallError) => this.#send(JSON.stringify({ type: "reply", id, error: { message: error.message, code: error.code, ...(error.conflict ? { conflict: error.conflict } : {}) } })),
 		);
 	}
 
-	/** The space went away: its DevTools connection and the desktop's streams close, and the browser goes on running. */
+	/** Cancels a single in-flight call by id, aborting its signal and killing its process group if any. */
+	cancelCall(id: string, reason = "Task was cancelled"): boolean {
+		const active = this.#inFlight.get(id);
+		if (!active) return false;
+		active.controller.abort(new CallError(reason, "ECANCELED"));
+		return true;
+	}
+
+	/** Cancels all in-flight calls and closes active agent browser channels on this connection. */
+	cancelActiveCalls(reason = "Stopped by user"): number {
+		let count = 0;
+		for (const active of [...this.#inFlight.values()]) {
+			active.controller.abort(new CallError(reason, "ECANCELED"));
+			count += 1;
+		}
+		for (const [key, channel] of [...this.#channels.entries()]) {
+			if (!channel.viewer) this.#closeChannel(key);
+		}
+		return count;
+	}
+
+	/** The space went away: in-flight calls are aborted (killing their shell process groups), DevTools and desktop streams close, and supervised apps keep running. */
 	close(): void {
+		this.cancelActiveCalls("Connection closed");
 		for (const key of [...this.#channels.keys()]) this.#closeChannel(key);
 		for (const screen of this.#screens.values()) screen.close();
 		this.#screens.clear();
@@ -319,9 +494,86 @@ export class Link {
 		return displays.screenOf(display);
 	}
 
-	async #call(op: string, args: Args): Promise<unknown> {
+	async #call(callId: string, op: string, args: Args): Promise<unknown> {
 		const denial = this.#machine.control?.checkCall(op, args);
 		if (denial) throw new CallError(denial.message, denial.code);
+
+		const taskInfo = describeAgentTask(op, args);
+		const controller = new AbortController();
+		const taskId = taskInfo ? `task-${callId}-${randomUUID().slice(0, 8)}` : undefined;
+		this.#inFlight.set(callId, { controller, op });
+
+		let beginPromise: Promise<boolean> | undefined;
+		if (taskInfo && taskId) {
+			this.#machine.control?.registerTask({
+				taskId,
+				capability: taskInfo.capability,
+				description: taskInfo.summary,
+				...(taskInfo.agent ? { agent: taskInfo.agent } : {}),
+				abort: controller,
+				startedAt: Date.now(),
+			});
+			if (this.#machine.taskObserver) {
+				beginPromise = this.#machine.taskObserver
+					.begin({
+						id: taskId,
+						capability: taskInfo.capability,
+						summary: taskInfo.summary,
+						...(taskInfo.agent ? { agent: taskInfo.agent } : {}),
+					})
+					.catch(() => false);
+			}
+		}
+
+		let finalState: "completed" | "failed" = "completed";
+		let finalOutcome = "Completed";
+		try {
+			const result = await raceWithAbort(
+				this.#executeCall(op, args, controller.signal, taskId),
+				controller.signal,
+			);
+			if (controller.signal.aborted) {
+				const reason = controller.signal.reason;
+				throw reason instanceof CallError
+					? reason
+					: new CallError(reason instanceof Error ? reason.message : "Task was cancelled", "ECANCELED");
+			}
+			const summary = summarizeTaskOutcome(op, result);
+			finalState = summary.state;
+			finalOutcome = summary.outcome;
+			return result;
+		} catch (error) {
+			finalState = "failed";
+			if (controller.signal.aborted) {
+				const reason = controller.signal.reason;
+				const err = reason instanceof CallError
+					? reason
+					: new CallError(reason instanceof Error ? reason.message : "Task was cancelled", "ECANCELED");
+				finalOutcome = redactSummarySecrets(err.message);
+				throw err;
+			}
+			finalOutcome = redactSummarySecrets(error instanceof Error ? error.message : String(error)).slice(0, 120);
+			throw error;
+		} finally {
+			this.#inFlight.delete(callId);
+			if (taskId) this.#machine.control?.clearTask(taskId);
+			if (taskInfo && taskId && this.#machine.taskObserver) {
+				// Wait for task_begin to complete before sending task_end so the native app never sees out-of-order events.
+				await beginPromise;
+				await this.#machine.taskObserver
+					.end({
+						id: taskId,
+						capability: taskInfo.capability,
+						summary: taskInfo.summary,
+						state: finalState,
+						outcome: finalOutcome,
+					})
+					.catch(() => false);
+			}
+		}
+	}
+
+	async #executeCall(op: string, args: Args, signal: AbortSignal, taskId?: string): Promise<unknown> {
 		if (this.#machine.backend === "unkernel" && (op === "driver" || op.startsWith("desktop_") || op.startsWith("screen_") || op.startsWith("displays_") || ["display_control", "clipboard"].includes(op))) throw new CallError("Desktop tools are unsupported by the managed unkernel computer: this runtime has no desktop. Use shell, file, or browser tools.", "ENOSYS");
 		if (op === "driver" && typeof args.thread === "string" && args.thread !== "") {
 			if (!this.#machine.displays) throw new CallError(NO_DISPLAY, "ENOSYS");
@@ -332,7 +584,7 @@ export class Link {
 			const driver = this.#machine.driver;
 			if (!driver) throw new CallError("This computer has no desktop tools: they need Cua's cua-spacesd.", "ENOSYS");
 			if (typeof args.tool !== "string") throw new CallError("tool must name one of Cua Driver's tools", "EINVAL");
-			return driver.call(args.tool, (args.arguments ?? {}) as Args);
+			return driver.call(args.tool, (args.arguments ?? {}) as Args, signal);
 		}
 		if (this.#machine.backend === "unkernel" && op.startsWith("app_")) throw new CallError("App backends are unsupported by the managed unkernel computer; use shell tools inside the guest.", "ENOSYS");
 		if (op.startsWith("app_")) return appCall(this.#machine, op, args);
@@ -342,7 +594,7 @@ export class Link {
 		if (op === "unwatch") return this.#watches.unwatch(args.path);
 		if (op === "unwatch_all") return this.#watches.reset();
 		if (op === "write") {
-			const written = await handle(this.#machine, op, args);
+			const written = await handle(this.#machine, op, args, signal, taskId);
 			if (written) await this.#watches.noteWrite((written as WriteResult).path, written as WriteResult);
 			return written;
 		}
@@ -369,7 +621,7 @@ export class Link {
 			screen?.close();
 			return null;
 		}
-		if (op === "browser_path" || !op.startsWith("browser_")) return handle(this.#machine, op, args);
+		if (op === "browser_path" || !op.startsWith("browser_")) return handle(this.#machine, op, args, signal, taskId);
 		const browser = this.#machine.browser;
 		// A call that names a thread is for the browser of the agent it names (or, from a viewer, of the agent the thread browses as); never the primary one.
 		const thread = typeof args.thread === "string" && args.thread !== "" ? args.thread : undefined;
@@ -1316,16 +1568,16 @@ const skillsOf = (machine: Machine): Skills => {
 };
 
 /** Answers one of the space's calls. */
-export async function handle(machine: Machine, op: string, args: Args): Promise<unknown> {
-	if (!op.startsWith("static_")) return handleCall(machine, op, args);
+export async function handle(machine: Machine, op: string, args: Args, signal?: AbortSignal, taskId?: string): Promise<unknown> {
+	if (!op.startsWith("static_")) return handleCall(machine, op, args, signal, taskId);
 	const handles: fs.FileHandle[] = [];
 	return scopedHandles.run(handles, async () => {
-		try { return await handleCall(machine, op, args); }
+		try { return await handleCall(machine, op, args, signal, taskId); }
 		finally { for (const handle of handles.reverse()) await handle.close(); }
 	});
 }
 
-async function handleCall(machine: Machine, op: string, args: Args): Promise<unknown> {
+async function handleCall(machine: Machine, op: string, args: Args, signal?: AbortSignal, taskId?: string): Promise<unknown> {
 	const at = String(args.path ?? WORKSPACE);
 	try {
 		if (process.platform === "darwin" && (op === "static_read" || op === "static_list" || op === "static_identity" || op === "static_mkdir" || op === "static_write")) {
@@ -1530,7 +1782,7 @@ async function handleCall(machine: Machine, op: string, args: Args): Promise<unk
 				// The person watches a thread's commands as they run (`terminal_read`).
 				const shown = typeof args.thread === "string" ? machine.terminals?.start(args.thread, args.command, cwd, typeof args.callId === "string" ? args.callId : undefined) : undefined;
 				try {
-					const result = await machine.exec({ ...(args as ExecArgs), command: typeof args.controlPrelude === "string" ? `${args.controlPrelude}\n${args.command}` : args.command, ...(env ? { env } : {}), ...(unset ? { unset } : {}), ...(shown ? { onOutput: shown.write } : {}) }, cwd);
+					const result = await machine.exec({ ...(args as ExecArgs), command: typeof args.controlPrelude === "string" ? `${args.controlPrelude}\n${args.command}` : args.command, ...(env ? { env } : {}), ...(unset ? { unset } : {}), ...(shown ? { onOutput: shown.write } : {}), ...(signal ? { signal } : {}), ...(taskId ? { taskId } : {}) }, cwd);
 					shown?.end(result);
 					return { ...result, cwd };
 				} catch (error) {
@@ -1783,9 +2035,62 @@ export function buildSpawnEnv(
 	return base;
 }
 
-/** Runs a command in an explicit POSIX shell, in its own process group, killed with it at the timeout. `$PIM_WORKSPACE` is the root. */
+/** Process group IDs of currently running `runCommand` shell executions so shutdown/exit never orphans children. */
+const activeExecPgids = new Set<number>();
+
+/** Kills an entire POSIX process group: SIGTERM immediately, escalating to SIGKILL after `graceMs` if any member survives. */
+export function killProcessGroup(
+	pgid: number,
+	graceMs = 300,
+	fallbackKill?: (signal: NodeJS.Signals) => void,
+): void {
+	if (!Number.isInteger(pgid) || pgid <= 0) return;
+	try {
+		process.kill(-pgid, "SIGTERM");
+	} catch {
+		try {
+			fallbackKill?.("SIGTERM");
+		} catch {}
+	}
+	if (!groupAlive(pgid)) {
+		activeExecPgids.delete(pgid);
+		return;
+	}
+	const timer = setTimeout(() => {
+		if (groupAlive(pgid)) {
+			try {
+				process.kill(-pgid, "SIGKILL");
+			} catch {
+				try {
+					fallbackKill?.("SIGKILL");
+				} catch {}
+			}
+		}
+		activeExecPgids.delete(pgid);
+	}, graceMs);
+	timer.unref();
+}
+
+/** Kills all active `runCommand` process groups immediately (SIGTERM then SIGKILL, or SIGKILL synchronously on exit). */
+export function killAllActiveExecs(graceMs = 300): void {
+	const pgids = [...activeExecPgids];
+	if (graceMs <= 0) {
+		for (const pgid of pgids) {
+			try {
+				process.kill(-pgid, "SIGKILL");
+			} catch {}
+			activeExecPgids.delete(pgid);
+		}
+		return;
+	}
+	for (const pgid of pgids) {
+		killProcessGroup(pgid, graceMs);
+	}
+}
+
+/** Runs a command in an explicit POSIX shell, in its own process group/session, killing the whole group on timeout, abort, cancel, or shutdown. `$PIM_WORKSPACE` is the root. */
 export async function runCommand(
-	{ command, timeoutMs = 120_000, maxBytes = 64_000, env, unset, onOutput, agent }: ExecArgs,
+	{ command, timeoutMs = 120_000, maxBytes = 64_000, env, unset, onOutput, agent, signal, taskId, killGraceMs = 300 }: ExecArgs,
 	cwd: string,
 	root: string,
 	control?: OutpostControl,
@@ -1796,43 +2101,88 @@ export async function runCommand(
 	const shell = resolvePosixShell();
 	const childEnv = buildSpawnEnv(process.env, { platform, extra: { ...env, PIM_WORKSPACE: root }, unset });
 	const child = spawn(shell, ["-c", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: childEnv });
-	const taskId = `exec-${randomUUID()}`;
-	const abort = new AbortController();
-	if (control && child.pid) {
-		control.registerTask({
-			taskId,
-			description: command.slice(0, 120),
-			...(agent ? { agent } : {}),
-			pgid: child.pid,
-			abort,
-			startedAt: Date.now(),
-		});
+	const pgid = child.pid;
+	if (pgid) activeExecPgids.add(pgid);
+
+	let ownedTaskId: string | undefined;
+	const localAbort = new AbortController();
+	let alreadyCancelled = signal?.aborted === true;
+
+	if (control && pgid) {
+		if (taskId) {
+			if (!control.attachTaskPgid(taskId, pgid)) {
+				alreadyCancelled = true;
+			}
+		} else {
+			ownedTaskId = `exec-${randomUUID()}`;
+			control.registerTask({
+				taskId: ownedTaskId,
+				capability: "exec",
+				description: command.slice(0, 120),
+				...(agent ? { agent } : {}),
+				pgid,
+				abort: localAbort,
+				startedAt: Date.now(),
+			});
+		}
 	}
+
 	const stdout = new Output(maxBytes);
 	const stderr = new Output(maxBytes);
 	// A decoder for each stream, so a character split across chunks is shown whole.
 	const decoders = [new StringDecoder("utf8"), new StringDecoder("utf8")];
 	child.stdout!.on("data", (chunk: Buffer) => (stdout.add(chunk), onOutput?.(decoders[0]!.write(chunk))));
 	child.stderr!.on("data", (chunk: Buffer) => (stderr.add(chunk), onOutput?.(decoders[1]!.write(chunk))));
+
 	let timedOut = false;
+	let killingGroup = false;
+	const terminateGroup = () => {
+		if (killingGroup) return;
+		killingGroup = true;
+		clearTimeout(timer);
+		if (pgid) {
+			killProcessGroup(pgid, killGraceMs, (sig) => child.kill(sig));
+		} else {
+			try {
+				child.kill("SIGTERM");
+			} catch {}
+		}
+	};
+
 	const timer = setTimeout(() => {
 		timedOut = true;
+		killingGroup = true;
 		try {
-			process.kill(-child.pid!, "SIGKILL");
+			if (pgid) process.kill(-pgid, "SIGKILL");
+			else child.kill("SIGKILL");
 		} catch {
-			child.kill("SIGKILL");
+			try {
+				child.kill("SIGKILL");
+			} catch {}
 		}
 	}, timeoutMs);
+
+	const onAbort = () => terminateGroup();
+	signal?.addEventListener("abort", onAbort, { once: true });
+	localAbort.signal.addEventListener("abort", onAbort, { once: true });
+	if (alreadyCancelled) terminateGroup();
+
 	return new Promise((resolve) => {
-		child.on("error", (error) => {
+		const cleanup = () => {
 			clearTimeout(timer);
-			control?.clearTask(taskId);
+			signal?.removeEventListener("abort", onAbort);
+			localAbort.signal.removeEventListener("abort", onAbort);
+			if (ownedTaskId) control?.clearTask(ownedTaskId);
+			if (pgid && !killingGroup) activeExecPgids.delete(pgid);
+			else if (pgid && !groupAlive(pgid)) activeExecPgids.delete(pgid);
+		};
+		child.on("error", (error) => {
+			cleanup();
 			resolve({ exitCode: null, signal: null, stdout: "", stderr: error.message, timedOut: false, truncated: false });
 		});
-		child.on("close", (exitCode, signal) => {
-			clearTimeout(timer);
-			control?.clearTask(taskId);
-			resolve({ exitCode, signal, stdout: stdout.text(), stderr: stderr.text(), timedOut, truncated: stdout.dropped || stderr.dropped });
+		child.on("close", (exitCode, exitSignal) => {
+			cleanup();
+			resolve({ exitCode, signal: exitSignal, stdout: stdout.text(), stderr: stderr.text(), timedOut, truncated: stdout.dropped || stderr.dropped });
 		});
 	});
 }
@@ -4291,12 +4641,37 @@ async function main(): Promise<void> {
 	const pimosHooks = await startPimOs(env, root, log);
 	// Apps keep running when the connection to the space drops; they end with this process.
 	const apps = new Apps();
-	process.on("exit", () => apps.killAll());
+	process.on("exit", () => {
+		killAllActiveExecs(0);
+		apps.killAll();
+	});
 	if (triggers) process.on("exit", () => triggers.killOwned());
 	const macosTerminals = isDarwin && !owned && macosModule ? macosModule.createMacOSTerminals(root, env) : undefined;
 	// Set once the agents' browser exists: saves their sign-ins and quits it before the program exits.
 	let endBrowsers: () => Promise<unknown> = async () => {};
-	const stop = () => Promise.allSettled([apps.stopAll(), endBrowsers(), ...(macosTerminals ? [macosTerminals.closeAll()] : []), ...(triggers ? [triggers.close()] : []), ...(pimosHooks ? [pimosHooks.hooks.close()] : [])]).then(() => owned?.close()).finally(() => process.exit(0));
+	let activeLink: Link | undefined;
+	let macosBridge: InstanceType<typeof import("./macos-outpost.ts").MacOSOutpostBridgeClient> | undefined;
+	let stopTasksOnExit: () => void = () => {
+		activeLink?.cancelActiveCalls("Engine shutting down");
+		killAllActiveExecs(300);
+	};
+	const stop = () => {
+		macosBridge?.close();
+		stopTasksOnExit();
+		return Promise.allSettled([
+			apps.stopAll(),
+			endBrowsers(),
+			...(macosTerminals ? [macosTerminals.closeAll()] : []),
+			...(triggers ? [triggers.close()] : []),
+			...(pimosHooks ? [pimosHooks.hooks.close()] : []),
+			new Promise((r) => setTimeout(r, activeExecPgids.size > 0 ? 350 : 0)),
+		])
+			.then(() => owned?.close())
+			.finally(() => {
+				killAllActiveExecs(0);
+				process.exit(0);
+			});
+	};
 	for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => void stop());
 	const displays = !isDarwin
 		? new DisplayClient({
@@ -4342,11 +4717,27 @@ async function main(): Promise<void> {
 				triggersSupported: triggers !== null,
 			})
 		: undefined;
+	stopTasksOnExit = () => {
+		activeLink?.cancelActiveCalls("Engine shutting down");
+		control?.stopCurrentTasks(300);
+		killAllActiveExecs(300);
+	};
+	if (isDarwin && ipcSocket && macosModule) {
+		macosBridge = new macosModule.MacOSOutpostBridgeClient({
+			ipcSocketPath: ipcSocket,
+			control,
+			log,
+			onStopRequested: () => {
+				activeLink?.cancelActiveCalls("Stopped by user from Pim Outpost menu bar");
+			},
+		});
+		macosBridge.start();
+	}
 	const screen = isDarwin && !owned && !headless && ipcSocket && macosModule
 		? macosModule.createMacOSScreenHost(ipcSocket, control)
 		: linuxScreen;
 	const driver = isDarwin && !owned && !headless && ipcSocket && macosModule
-		? macosModule.createMacOSDesktopDriver(ipcSocket, control)
+		? macosModule.createMacOSDesktopDriver(ipcSocket, control, { trackedByTask: Boolean(macosBridge) })
 		: linuxDriver;
 	// The built-in skills are fetched from the Pim and written into /workspace/skills whenever this connects, and the folder is watched for the index agents read.
 	const skills = new Skills(root, () => fetchShippedSkills(url!));
@@ -4355,6 +4746,14 @@ async function main(): Promise<void> {
 		root,
 		skills,
 		...(control ? { control } : {}),
+		...(macosBridge
+			? {
+					taskObserver: {
+						begin: (task) => macosBridge!.reportTaskBegin(task),
+						end: (task) => macosBridge!.reportTaskEnd(task),
+					},
+				}
+			: {}),
 		exec: owned ? (args, cwd) => owned.runtime.exec(args, cwd) : (args, cwd) => runCommand(args, cwd, root, control),
 		...(managed ? {
 			backend: "unkernel" as const,
@@ -4404,24 +4803,32 @@ async function main(): Promise<void> {
 	};
 	const address = new URL("/api/computer/connect", url!.replace(/^http/, "ws"));
 	let wait = 1_000;
+	let connectionSeq = 0;
 	const connect = () => {
+		void macosBridge?.setState({ connected: false, connecting: true });
 		// Node's WebSocket (undici) takes headers, so the token stays out of the address.
 		const socket = new (WebSocket as unknown as new (url: URL, init: unknown) => WebSocket)(address, { headers: { Authorization: `Bearer ${token}` } });
 		let ping: ReturnType<typeof setInterval> | undefined;
 		const link = new Link(machine, (message) => {
 			if (socket.readyState === WebSocket.OPEN) socket.send(message);
 		});
+		activeLink = link;
 		socket.addEventListener("open", () => {
 			wait = 1_000;
+			connectionSeq += 1;
+			const connectionId = `ws-${connectionSeq}`;
 			log(`Connected to ${url}, with ${machine.root} as ${WORKSPACE}.`);
 			void (async () => {
-				if (isDarwin && ipcSocket && macosModule) {
-					await macosModule.syncMacOSEngineState(ipcSocket, control, { connected: true, connecting: false }).catch(() => undefined);
+				if (macosBridge) {
+					await macosBridge.setState({ connected: true, connecting: false, connectionId });
 				}
 				if (socket.readyState !== WebSocket.OPEN) return;
 				socket.send(JSON.stringify(buildHello()));
 				// The space answers "ping" without waking; it keeps the connection through proxies and NATs.
-				ping = setInterval(() => socket.send("ping"), 30_000);
+				ping = setInterval(() => {
+					socket.send("ping");
+					void macosBridge?.resyncNow();
+				}, 30_000);
 				if (grantedRoots.length > 0) {
 					void skills.sync().then(
 						({ added, updated }) => added.length + updated.length > 0 && log(`Built-in skills: ${[...added.map((name) => `added ${name}`), ...updated.map((name) => `updated ${name}`)].join(", ")}.`),
@@ -4442,13 +4849,16 @@ async function main(): Promise<void> {
 		socket.addEventListener("close", (event) => {
 			clearInterval(ping);
 			link.close();
+			if (activeLink === link) activeLink = undefined;
 			triggers?.detach(socket);
 			pimosHooks?.relay.detach();
-			if (isDarwin && ipcSocket && macosModule) {
-				void macosModule.syncMacOSEngineState(ipcSocket, control, { connected: false, connecting: event.code !== REPLACED }).catch(() => undefined);
+			if (macosBridge) {
+				void macosBridge.setState({ connected: false, connecting: event.code !== REPLACED });
 			}
 			if (event.code === REPLACED) {
 				log("Another computer connected with this token, so this one stops.");
+				macosBridge?.close();
+				killAllActiveExecs(0);
 				if (!triggers) process.exit(1);
 				void triggers.close().finally(() => process.exit(1));
 				return;

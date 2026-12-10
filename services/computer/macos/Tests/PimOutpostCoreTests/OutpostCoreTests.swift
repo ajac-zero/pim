@@ -351,4 +351,181 @@ final class OutpostCoreTests: XCTestCase {
 		XCTAssertTrue(stdoutText.isEmpty, "Helper CLI must not print anything to stdout for keychain get")
 		XCTAssertTrue(stderrText.contains("Unknown command"), "Expected Unknown command error on stderr, got: \(stderrText)")
 	}
+
+	func testReceiptJournalCreates0600FileOnInitAndThrowsOnInvalidPath() throws {
+		let fm = FileManager.default
+		let tmpDir = fm.temporaryDirectory.appendingPathComponent("pim-journal-init-\(UUID().uuidString)")
+		defer { try? fm.removeItem(at: tmpDir) }
+		let stateDir = tmpDir.appendingPathComponent("state")
+		let journalPath = stateDir.appendingPathComponent("receipts.jsonl").path
+
+		// Initializing ReceiptJournal creates the 0700 parent dir and 0600 file immediately before any operation runs.
+		let journal = try ReceiptJournal(filePath: journalPath)
+		XCTAssertTrue(fm.fileExists(atPath: journalPath))
+
+		var dirStat = Darwin.stat()
+		XCTAssertEqual(Darwin.stat(stateDir.path, &dirStat), 0)
+		XCTAssertEqual(dirStat.st_mode & 0o777, 0o700)
+
+		var fileStat = Darwin.stat()
+		XCTAssertEqual(Darwin.stat(journalPath, &fileStat), 0)
+		XCTAssertEqual(fileStat.st_mode & 0o777, 0o600)
+
+		// Recording a task writes JSONL with secrets redacted and populates recent().
+		XCTAssertEqual(
+			try journal.begin(operationId: "op-secret", outpostId: "pc_1", capability: "exec", summary: "API_KEY=supersecret Bearer tok12345678 pimc_xyz987"),
+			.proceed
+		)
+		try journal.finish(operationId: "op-secret", state: .completed, outcome: "Exit code 0")
+		let recent = journal.recent(limit: 10)
+		XCTAssertEqual(recent.count, 1)
+		XCTAssertEqual(recent[0].state, .completed)
+		XCTAssertFalse(recent[0].summary.contains("supersecret"))
+		XCTAssertFalse(recent[0].summary.contains("tok12345678"))
+		XCTAssertFalse(recent[0].summary.contains("pimc_xyz987"))
+		XCTAssertTrue(recent[0].summary.contains("pimc_[REDACTED]"))
+
+		var afterWriteStat = Darwin.stat()
+		XCTAssertEqual(Darwin.stat(journalPath, &afterWriteStat), 0)
+		XCTAssertEqual(afterWriteStat.st_mode & 0o777, 0o600)
+
+		// An impossible path (parent is a regular file) must throw instead of failing silently.
+		let blockingFile = tmpDir.appendingPathComponent("not-a-dir").path
+		try Data("x".utf8).write(to: URL(fileURLWithPath: blockingFile))
+		XCTAssertThrowsError(try ReceiptJournal(filePath: (blockingFile as NSString).appendingPathComponent("receipts.jsonl")))
+	}
+
+	func testIPCRouterEngineStateTaskLifecycleStopAndControlPoll() throws {
+		let fm = FileManager.default
+		let base = URL(fileURLWithPath: "/tmp").appendingPathComponent("pim-rtr-\(UUID().uuidString.prefix(8))")
+		let runDir = base.appendingPathComponent("run")
+		try fm.createDirectory(at: runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+		_ = Darwin.chmod(runDir.path, 0o700)
+		defer { try? fm.removeItem(at: base) }
+
+		let cfg = OutpostConfiguration(
+			outpostId: "pc_mac_ipc",
+			name: "M1 Mac",
+			pimOrigin: "https://pim.example.test",
+			grantedRoots: [base.path]
+		)
+		let sm = OutpostStateMachine(
+			config: cfg,
+			permissions: PermissionSnapshot(screenRecording: true, accessibility: true, chromePath: nil)
+		)
+		let bridge = MacOSDesktopBridge()
+		let journalPath = base.appendingPathComponent("receipts.jsonl").path
+		let journal = try ReceiptJournal(filePath: journalPath)
+		let driver = MacOSDesktopDriver(bridge: bridge, stateMachine: sm, journal: journal)
+		let hub = MacOSLiveStreamHub(bridge: bridge)
+		let router = OutpostControlRouter(
+			stateMachine: sm,
+			desktopBridge: bridge,
+			desktopDriver: driver,
+			streamHub: hub,
+			receiptJournal: journal
+		)
+
+		let sockPath = runDir.appendingPathComponent("outpost.sock").path
+		let server = LocalIPCServer(socketPath: sockPath) { req, peer in
+			router.handle(req, peer: peer)
+		}
+		try server.start()
+		defer {
+			sm.wakeControlWaiters()
+			server.stop()
+		}
+
+		let client = LocalIPCClient(socketPath: sockPath)
+
+		// Initially offline.
+		let initialStatus = try client.call(method: "status")
+		XCTAssertTrue(initialStatus.ok)
+		XCTAssertEqual(initialStatus.result?.objectValue?["status"]?.stringValue, "offline")
+
+		// Connect via engine_state -> flips to online and bumps epoch.
+		let connectReply = try client.call(
+			method: "engine_state",
+			params: ["connected": .bool(true), "connecting": .bool(false), "connectionId": .string("ws-1")]
+		)
+		XCTAssertTrue(connectReply.ok)
+		XCTAssertEqual(connectReply.result?.objectValue?["status"]?.stringValue, "online")
+		let connectedEpoch = connectReply.result?.objectValue?["epoch"]?.intValue ?? 0
+		XCTAssertGreaterThan(connectedEpoch, 1)
+
+		// Periodic idempotent resync with same connectionId does NOT bump epoch or revoke an active desktop lease.
+		let lease = try bridge.leaseManager.acquireMutationLease(holderId: "agent-1")
+		let resyncReply = try client.call(
+			method: "engine_state",
+			params: ["connected": .bool(true), "connecting": .bool(false), "connectionId": .string("ws-1")]
+		)
+		XCTAssertTrue(resyncReply.ok)
+		XCTAssertEqual(resyncReply.result?.objectValue?["epoch"]?.intValue, connectedEpoch)
+		XCTAssertEqual(bridge.leaseManager.currentLease?.token, lease.token)
+
+		// Register two concurrent tasks via task_begin.
+		let begin1 = try client.call(
+			method: "task_begin",
+			params: ["id": .string("t-1"), "capability": .string("exec"), "summary": .string("shell: sleep 30")]
+		)
+		XCTAssertTrue(begin1.ok)
+		XCTAssertEqual(begin1.result?.objectValue?["activeCount"]?.intValue, 1)
+		XCTAssertNotNil(sm.currentTask)
+
+		let begin2 = try client.call(
+			method: "task_begin",
+			params: ["id": .string("t-2"), "capability": .string("files"), "summary": .string("files: read /workspace/a.txt")]
+		)
+		XCTAssertTrue(begin2.ok)
+		XCTAssertEqual(begin2.result?.objectValue?["activeCount"]?.intValue, 2)
+
+		let statusWithTasks = try client.call(method: "status")
+		XCTAssertEqual(statusWithTasks.result?.objectValue?["activeTasks"]?.arrayValue?.count, 2)
+
+		// Complete t-2 cleanly via task_end.
+		let end2 = try client.call(
+			method: "task_end",
+			params: ["id": .string("t-2"), "state": .string("completed"), "outcome": .string("Completed")]
+		)
+		XCTAssertTrue(end2.ok)
+		XCTAssertEqual(end2.result?.objectValue?["activeCount"]?.intValue, 1)
+		XCTAssertEqual(journal.entry(for: "t-2")?.state, .completed)
+
+		// Start a background control_poll waiting for a stop signal, then trigger stop_task.
+		final class StopSeqBox: @unchecked Sendable {
+			var value: Int?
+		}
+		let baselineStop = sm.currentStopSequence
+		let pollDone = expectation(description: "control_poll wakes on stop_task")
+		let pollClient = LocalIPCClient(socketPath: sockPath)
+		let observedStopSeq = StopSeqBox()
+		DispatchQueue.global().async {
+			if let reply = try? pollClient.call(
+				method: "control_poll",
+				params: ["sinceStopSequence": .int(Int64(baselineStop)), "knownPaused": .bool(false), "timeoutMs": .int(3000)]
+			), let seq = reply.result?.objectValue?["stopSequence"]?.intValue {
+				observedStopSeq.value = seq
+			}
+			pollDone.fulfill()
+		}
+
+		// Give control_poll a brief moment to enter wait, then stop_task.
+		Thread.sleep(forTimeInterval: 0.05)
+		let stopReply = try client.call(method: "stop_task")
+		XCTAssertTrue(stopReply.ok)
+		XCTAssertEqual(stopReply.result?.objectValue?["stoppedCount"]?.intValue, 1)
+		XCTAssertTrue(sm.activeTasks.isEmpty)
+		XCTAssertNil(sm.currentTask)
+		XCTAssertNil(bridge.leaseManager.currentLease)
+		XCTAssertEqual(journal.entry(for: "t-1")?.state, .failed)
+
+		wait(for: [pollDone], timeout: 2.0)
+		XCTAssertEqual(observedStopSeq.value, Int(baselineStop + 1))
+
+		// Verify receipts.jsonl was written on disk with 0600 permissions and holds both entries.
+		var st = Darwin.stat()
+		XCTAssertEqual(Darwin.stat(journalPath, &st), 0)
+		XCTAssertEqual(st.st_mode & 0o777, 0o600)
+		XCTAssertEqual(journal.recent(limit: 10).count, 2)
+	}
 }

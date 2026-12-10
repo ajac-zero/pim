@@ -69,8 +69,10 @@ private struct MenuBarContentView: View {
 			Text("\(config.name) — \(statusLabel(controller.status))")
 			Text(config.pimOrigin)
 				.font(.caption)
-			if let task = controller.activeTask {
-				Text("Active: \(task.agentName) — \(task.description)")
+			if controller.activeTasks.count > 1, let latest = controller.activeTasks.last {
+				Text("Running (\(controller.activeTasks.count)): \(latest.description)")
+			} else if let task = controller.activeTask {
+				Text("Running: \(task.description)")
 			} else {
 				Text("Idle")
 			}
@@ -78,7 +80,7 @@ private struct MenuBarContentView: View {
 			Button("Stop current task") {
 				controller.stopCurrentTask()
 			}
-			.disabled(controller.activeTask == nil)
+			.disabled(controller.activeTasks.isEmpty)
 
 			Button(controller.isPaused ? "Resume all access" : "Pause all access") {
 				controller.togglePause()
@@ -356,8 +358,49 @@ private struct ActivityWindowView: View {
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 10) {
+			HStack {
+				Text("Outpost Activity")
+					.font(.title2.bold())
+				Spacer()
+				if !controller.activeTasks.isEmpty {
+					Button("Stop current task") {
+						controller.stopCurrentTask()
+					}
+					.buttonStyle(.borderedProminent)
+					.tint(.red)
+				}
+			}
+
+			if let error = controller.lastError {
+				Text(error)
+					.foregroundStyle(.red)
+					.font(.caption)
+					.fixedSize(horizontal: false, vertical: true)
+			}
+
+			if !controller.activeTasks.isEmpty {
+				GroupBox("Running Tasks (\(controller.activeTasks.count))") {
+					VStack(alignment: .leading, spacing: 6) {
+						ForEach(controller.activeTasks) { task in
+							HStack(alignment: .firstTextBaseline) {
+								Text(task.capability)
+									.font(.caption.bold())
+								Text(task.description)
+									.font(.body)
+									.lineLimit(1)
+								Spacer()
+								Text(Date(timeIntervalSince1970: Double(task.startedAtMs) / 1000.0), style: .time)
+									.font(.caption.monospaced())
+									.foregroundStyle(.secondary)
+							}
+						}
+					}
+					.padding(4)
+				}
+			}
+
 			Text("Local Receipt Journal")
-				.font(.title2.bold())
+				.font(.headline)
 			if controller.recentReceipts.isEmpty {
 				Text("No operations recorded yet.")
 					.foregroundStyle(.secondary)
@@ -368,10 +411,13 @@ private struct ActivityWindowView: View {
 						HStack {
 							Text(entry.capability)
 								.font(.caption.bold())
+							Text(Date(timeIntervalSince1970: Double(entry.timestampMs) / 1000.0), style: .time)
+								.font(.caption.monospaced())
+								.foregroundStyle(.secondary)
 							Spacer()
 							Text(entry.state.rawValue)
 								.font(.caption.monospaced())
-								.foregroundStyle(entry.state == .completed ? .green : entry.state == .unknown ? .orange : .secondary)
+								.foregroundStyle(entry.state == .completed ? .green : entry.state == .unknown ? .orange : entry.state == .failed ? .red : .secondary)
 						}
 						Text(entry.summary)
 							.font(.body)

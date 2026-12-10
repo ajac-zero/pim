@@ -96,6 +96,116 @@ public struct DriverToolResponse: Codable, Equatable, Sendable {
 	}
 }
 
+/// Resolves macOS application display names and bundle identifiers across standard, system,
+/// utilities, user, and Cryptex application directories.
+public enum MacOSAppResolver {
+	public static func defaultSearchDirectories(homeDirectory: String = NSHomeDirectory()) -> [String] {
+		[
+			"/Applications",
+			"/Applications/Utilities",
+			(homeDirectory as NSString).appendingPathComponent("Applications"),
+			"/System/Applications",
+			"/System/Applications/Utilities",
+			"/System/Cryptexes/App/System/Applications",
+		]
+	}
+
+	public static func resolve(
+		name: String,
+		searchDirectories: [String]? = nil,
+		homeDirectory: String = NSHomeDirectory(),
+		fileManager: FileManager = .default,
+		bundleIdLookup: (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
+		runningAppLookup: (String) -> URL? = { target in
+			NSWorkspace.shared.runningApplications.first(where: {
+				$0.activationPolicy == .regular && ($0.localizedName?.caseInsensitiveCompare(target) == .orderedSame)
+			})?.bundleURL
+		},
+		workspacePathLookup: (String) -> String? = { NSWorkspace.shared.fullPath(forApplication: $0) }
+	) -> URL? {
+		let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !trimmed.isEmpty else { return nil }
+
+		// 1. Explicit filesystem path to an .app bundle.
+		if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
+			let expanded = (trimmed as NSString).expandingTildeInPath
+			var isDir: ObjCBool = false
+			if fileManager.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
+				return URL(fileURLWithPath: expanded)
+			}
+		}
+
+		// 2. Bundle identifier lookup (e.g. com.apple.TextEdit, com.apple.calculator).
+		if let byBundleId = bundleIdLookup(trimmed), fileManager.fileExists(atPath: byBundleId.path) {
+			return byBundleId
+		}
+
+		let baseName: String
+		if trimmed.lowercased().hasSuffix(".app") {
+			baseName = String(trimmed.dropLast(4))
+		} else {
+			baseName = trimmed
+		}
+		guard !baseName.isEmpty else { return nil }
+		let targetBaseLower = baseName.lowercased()
+		let targetBundleLower = "\(targetBaseLower).app"
+
+		let dirs = searchDirectories ?? defaultSearchDirectories(homeDirectory: homeDirectory)
+
+		// 3. Exact (case-insensitive) bundle filename match across all search directories.
+		for dir in dirs {
+			let exactPath = (dir as NSString).appendingPathComponent("\(baseName).app")
+			var isDir: ObjCBool = false
+			if fileManager.fileExists(atPath: exactPath, isDirectory: &isDir), isDir.boolValue {
+				return URL(fileURLWithPath: exactPath)
+			}
+			guard let entries = try? fileManager.contentsOfDirectory(atPath: dir).sorted() else {
+				continue
+			}
+			for entry in entries where entry.lowercased() == targetBundleLower {
+				let fullPath = (dir as NSString).appendingPathComponent(entry)
+				var entryIsDir: ObjCBool = false
+				if fileManager.fileExists(atPath: fullPath, isDirectory: &entryIsDir), entryIsDir.boolValue {
+					return URL(fileURLWithPath: fullPath)
+				}
+			}
+		}
+
+		// 4. Info.plist CFBundleDisplayName / CFBundleName exact case-insensitive match.
+		for dir in dirs {
+			guard let entries = try? fileManager.contentsOfDirectory(atPath: dir).sorted() else {
+				continue
+			}
+			for entry in entries where entry.lowercased().hasSuffix(".app") {
+				let bundlePath = (dir as NSString).appendingPathComponent(entry)
+				let plistPath = (bundlePath as NSString).appendingPathComponent("Contents/Info.plist")
+				guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+					let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
+				else {
+					continue
+				}
+				let displayName = (dict["CFBundleDisplayName"] as? String)?.lowercased()
+				let bundleName = (dict["CFBundleName"] as? String)?.lowercased()
+				if displayName == targetBaseLower || bundleName == targetBaseLower {
+					return URL(fileURLWithPath: bundlePath)
+				}
+			}
+		}
+
+		// 5. Fallback: running regular application localizedName or NSWorkspace / LaunchServices lookup.
+		if let runningURL = runningAppLookup(baseName), fileManager.fileExists(atPath: runningURL.path) {
+			return runningURL
+		}
+		for candidate in [trimmed, baseName] {
+			if let wsPath = workspacePathLookup(candidate), !wsPath.isEmpty, fileManager.fileExists(atPath: wsPath) {
+				return URL(fileURLWithPath: wsPath)
+			}
+		}
+
+		return nil
+	}
+}
+
 /// High-level macOS desktop tool dispatcher answering Pim's `desktop_look`, `desktop_read`, and
 /// `desktop_act` calls through `MacOSDesktopBridge`, guarded by `OutpostStateMachine`,
 /// `DesktopLeaseManager`, and `ReceiptJournal`.
@@ -123,22 +233,56 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 		args: [String: IPCJSONValue],
 		outpostId: String,
 		holderId: String = "agent",
-		expectedEpoch: UInt64? = nil
+		expectedEpoch: UInt64? = nil,
+		recordReceipt: Bool = true
 	) async -> DriverToolResponse {
 		let isReadOnly = tool == "get_desktop_state" || tool == "list_apps" || tool == "get_window_state"
 		let requiredCapability: OutpostCapability = isReadOnly ? .desktopRead : .desktopControl
 
-		switch stateMachine.authorizeExecution(outpostId: outpostId, capability: requiredCapability, expectedEpoch: expectedEpoch) {
-		case .failure(let denial):
-			return DriverToolResponse(content: [.text("\(denial.code): \(denial.message)")], isError: true)
-		case .success:
-			break
+		let receiptOpId: String?
+		if recordReceipt, let journal {
+			let opId = "desktop-\(UUID().uuidString)"
+			let summary = Self.safeReceiptSummary(tool: tool, args: args)
+			_ = try? journal.begin(operationId: opId, outpostId: outpostId, capability: requiredCapability.rawValue, summary: summary)
+			receiptOpId = opId
+		} else {
+			receiptOpId = nil
 		}
 
-		if isReadOnly {
-			return await runReadTool(tool: tool, args: args)
+		let response: DriverToolResponse
+		switch stateMachine.authorizeExecution(outpostId: outpostId, capability: requiredCapability, expectedEpoch: expectedEpoch) {
+		case .failure(let denial):
+			response = DriverToolResponse(content: [.text("\(denial.code): \(denial.message)")], isError: true)
+		case .success:
+			if isReadOnly {
+				response = await runReadTool(tool: tool, args: args)
+			} else {
+				response = await runMutationTool(tool: tool, args: args, holderId: holderId)
+			}
 		}
-		return await runMutationTool(tool: tool, args: args, holderId: holderId)
+
+		if let receiptOpId, let journal {
+			let outcome: String
+			if response.isError {
+				let errText = response.content.first?.text ?? "Desktop action failed"
+				outcome = String(errText.prefix(120))
+			} else {
+				outcome = "Completed"
+			}
+			try? journal.finish(operationId: receiptOpId, state: response.isError ? .failed : .completed, outcome: outcome)
+		}
+		return response
+	}
+
+	private static func safeReceiptSummary(tool: String, args: [String: IPCJSONValue]) -> String {
+		// Never include typed text or sensitive input payloads in receipts.
+		if tool == "launch_app", let rawName = args["name"]?.stringValue {
+			let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+			if !trimmed.isEmpty {
+				return SecretRedactor.redact("desktop: launch \(String(trimmed.prefix(60)))")
+			}
+		}
+		return "desktop: \(tool)"
 	}
 
 	private func runReadTool(tool: String, args: [String: IPCJSONValue]) async -> DriverToolResponse {
@@ -265,9 +409,7 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 			case "launch_app":
 				let urls = (args["urls"]?.arrayValue?.compactMap(\.stringValue) ?? []).compactMap(URL.init(string:))
 				if let name = args["name"]?.stringValue, !name.isEmpty {
-					let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: name)
-						?? URL(fileURLWithPath: "/Applications/\(name).app")
-					if FileManager.default.fileExists(atPath: appURL.path) {
+					if let appURL = MacOSAppResolver.resolve(name: name) {
 						let config = NSWorkspace.OpenConfiguration()
 						let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
 						if !urls.isEmpty {

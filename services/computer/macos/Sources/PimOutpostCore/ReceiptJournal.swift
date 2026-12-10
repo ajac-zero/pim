@@ -57,6 +57,7 @@ public final class ReceiptJournal: @unchecked Sendable {
 	public init(filePath: String, maxInMemoryEntries: Int = 500) throws {
 		self.filePath = filePath
 		self.maxInMemoryEntries = maxInMemoryEntries
+		try ensureStorageLocked()
 		try loadExisting()
 	}
 
@@ -144,6 +145,44 @@ public final class ReceiptJournal: @unchecked Sendable {
 		try recordLocked(updated)
 	}
 
+	/// Finishes a `.started` receipt, or records a standalone receipt when `begin` was missed.
+	/// Leaves already-finalized receipts intact (for example a task already marked stopped by the user).
+	public func finishOrRecord(
+		operationId: String,
+		outpostId: String,
+		capability: String,
+		summary: String,
+		state: ReceiptState,
+		outcome: String? = nil
+	) throws {
+		lock.lock()
+		defer { lock.unlock() }
+		if let existing = entriesById[operationId] {
+			guard existing.state == .started else { return }
+			let updated = ReceiptEntry(
+				operationId: existing.operationId,
+				outpostId: existing.outpostId,
+				capability: existing.capability,
+				summary: existing.summary,
+				state: state,
+				timestampMs: Self.nowMs(),
+				outcome: outcome.map(SecretRedactor.redact)
+			)
+			try recordLocked(updated)
+			return
+		}
+		let entry = ReceiptEntry(
+			operationId: operationId,
+			outpostId: outpostId,
+			capability: capability,
+			summary: SecretRedactor.redact(summary),
+			state: state,
+			timestampMs: Self.nowMs(),
+			outcome: outcome.map(SecretRedactor.redact)
+		)
+		try recordLocked(entry)
+	}
+
 	public func entry(for operationId: String) -> ReceiptEntry? {
 		lock.lock()
 		defer { lock.unlock() }
@@ -171,6 +210,19 @@ public final class ReceiptJournal: @unchecked Sendable {
 			let oldest = orderedIds.removeFirst()
 			entriesById.removeValue(forKey: oldest)
 		}
+	}
+
+	private func ensureStorageLocked() throws {
+		let dir = (filePath as NSString).deletingLastPathComponent
+		try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+		_ = Darwin.chmod(dir, 0o700)
+
+		let fd = Darwin.open(filePath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+		guard fd >= 0 else {
+			throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+		}
+		defer { Darwin.close(fd) }
+		_ = Darwin.fchmod(fd, 0o600)
 	}
 
 	private func appendRecordLocked(_ entry: ReceiptEntry) throws {

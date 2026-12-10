@@ -501,19 +501,19 @@ describe("Interactive PTY terminal support via createMacOSTerminals", () => {
 			await terminals.input(
 				id,
 				1,
-				'echo "OUTPOST_PTY_OK:${PIM_COMPUTER_TOKEN:-unset}:${PIM_MACOS_HELPER_BIN:-unset}:${PIM_OUTPOST_IPC_SOCKET:-unset}"\n',
+				'printf "OUTPOST_PTY_%s:%s:%s:%s\\n" "RES" "${PIM_COMPUTER_TOKEN:-unset}" "${PIM_MACOS_HELPER_BIN:-unset}" "${PIM_OUTPOST_IPC_SOCKET:-unset}"\n',
 				80,
 				24,
 			);
 			let output = "";
 			let offset = 0;
-			for (let i = 0; i < 20 && !output.includes("OUTPOST_PTY_OK:"); i++) {
+			for (let i = 0; i < 40 && !output.includes("OUTPOST_PTY_RES:"); i++) {
 				const page = await terminals.read(id, offset);
 				output += Buffer.from(page.data, "base64").toString("utf8");
 				offset = page.offset;
-				if (!output.includes("OUTPOST_PTY_OK:")) await new Promise((r) => setTimeout(r, 50));
+				if (!output.includes("OUTPOST_PTY_RES:")) await new Promise((r) => setTimeout(r, 50));
 			}
-			expect(output).toContain("OUTPOST_PTY_OK:unset:unset:unset");
+			expect(output).toContain("OUTPOST_PTY_RES:unset:unset:unset");
 			expect(output).not.toContain("pimc_must_not_leak");
 			expect(output).not.toContain("must-not-leak-helper");
 			expect(output).not.toContain("must-not-leak.sock");

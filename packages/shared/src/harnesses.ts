@@ -176,7 +176,7 @@ export const HARNESS_DISCLOSURES: { readonly [H in Harness]: HarnessDisclosure }
 		paragraphs: [
 			"The real, unmodified Muse Code CLI (muse) runs inside your own sandbox, signed in as you: with your Meta account, which is what a Muse Code subscription belongs to, or with a Model API key of yours, which is billed pay-as-you-go. Pim never sees your password and never uses your login or key itself.",
 			"Pim keeps the CLI's login, or your key, encrypted, and puts it back only into your own coding sessions. A key is never shown again, not even to you. Disconnect at any time to delete it. If you connect both, the subscription is used.",
-			"A Muse Code subscription works only through the Muse Code CLI, and Pim runs nothing else with it. Meta's subscriptions default to Contributor mode, where Meta may train on your content. Pim turns it off on every run and refuses Contributor models.",
+			"A Muse Code subscription works only through the Muse Code CLI, and Pim runs nothing else with it. Meta's subscriptions default to Contributor mode, where Meta may train on your content. Pim turns it off on every run and refuses Contributor models, but Meta's terms say your account's own setting decides, so set it to Standard in your Meta account too.",
 			"One person per login or key: don't share it with anyone or pool it with other people's.",
 			"Muse Code's own sandbox and approval prompts are off inside Pim's sandbox, which is the boundary; every change is reviewed as a diff before it is pushed. Muse Code doesn't load a repository's own hooks, rules or MCP servers.",
 			"Muse Code reports tokens but not what they cost, so a thread's spend is not metered and a budget is not enforced.",

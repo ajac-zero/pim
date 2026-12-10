@@ -1,5 +1,6 @@
 import { base64UrlDecode, base64UrlEncode } from "@pim/shared/encoding";
 import { HttpError } from "@pim/shared/http";
+import { redactSecrets } from "@pim/shared/redact";
 import { GitBrokerNotConfiguredError } from "./config";
 import { apiHeaders, type Fetch, GITHUB_API, type GitHubApp } from "./github-app";
 import { GITHUB_INSTANCE, type GitCredential, type GitProvider, type ProviderInstance, type ProviderRegistry, basicAuth } from "./provider";
@@ -65,7 +66,7 @@ export type ProviderErrorInfo = {
 	/** The HTTP status the host answered, or null when it couldn't be reached at all. */
 	readonly upstreamStatus: number | null;
 	readonly category: ProviderErrorCategory;
-	/** Short, sanitized validation messages the host sent in its structured error fields; secret-bearing text is dropped, never shown. */
+	/** Locally worded validation details: canonical phrases the host's error matched, and validated `Resource.field: code` renderings. Arbitrary upstream text is never echoed. */
 	readonly details: readonly string[];
 	/** How long the host asked the caller to wait before trying again, in ms, when it said. */
 	readonly retryAfterMs: number | null;
@@ -91,16 +92,57 @@ export class ProviderGitError extends GitBrokerError {
 	}
 }
 
-const SECRET_BEARING = /ghs_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|Bearer\s+\S+|Authorization|PRIVATE KEY|access[_-]?token|token\s*[:=]|client[_-]?secret/i;
+/**
+ * The only upstream phrases ever shown, matched after normalization and
+ * then emitted in our own canonical wording: arbitrary upstream text is
+ * never echoed, because no denylist can prove freeform text secret-free
+ * (token shapes multiply, and embedded credentials need not look like any
+ * one of them). Anything that is not one of these documented shapes is
+ * omitted entirely.
+ */
+const CANONICAL_DETAILS: readonly (readonly [RegExp, string])[] = [
+	[/^validation failed\.?$/i, "Validation Failed"],
+	[/^bad credentials\.?$/i, "Bad credentials"],
+	[/^not found\.?$/i, "Not Found"],
+	[/^forbidden\.?$/i, "Forbidden"],
+	[/^resource not accessible by integration\.?$/i, "Resource not accessible by integration"],
+	[/^api rate limit exceeded\.?$/i, "API rate limit exceeded"],
+	[/^you have exceeded a secondary rate limit\b.*$/i, "You have exceeded a secondary rate limit"],
+	[/^no commits between \S+ and \S+\.?$/i, "No commits between the head and base branches"],
+	[/^a pull request already exists\b.*$/i, "A pull request already exists for this head and base"],
+	[/^already exists\.?$/i, "Already exists"],
+	[/^invalid argument\.?$/i, "Invalid argument"],
+	[/^invalid target.*$/i, "Invalid target branch"],
+	[/^invalid head.*$/i, "Invalid head branch"],
+	[/^invalid base.*$/i, "Invalid base branch"],
+];
 
-/** One upstream message made safe to show: printable, single-spaced, bounded, and dropped whole when it bears a secret. */
-function cleanDetail(text: string): string | null {
-	if (SECRET_BEARING.test(text)) return null;
-	const cleaned = text.replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim().slice(0, 240);
-	return cleaned === "" ? null : cleaned;
+/** Error codes a host may name (GitHub's documented set); rendered only as `Resource.field: code` after identifier validation. */
+const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set(["missing_field", "invalid", "already_exists", "custom", "unprocessable_entity", "missing", "not_found", "missing_field"]);
+
+/** One identifier (`resource`, `field` or `code`) safe to render: short, identifier-shaped, and not shaped like a credential. */
+function cleanIdent(value: unknown): string | null {
+	if (typeof value !== "string" || value.length > 32 || !/^[A-Za-z][A-Za-z0-9_.-]*$/.test(value)) return null;
+	if (/^(gh[pousr]_|github_pat_|pimgit_|sk-)/i.test(value)) return null;
+	if (value.length >= 20 && /[0-9]/.test(value) && /[A-Z]/.test(value) && /[a-z]/.test(value)) return null;
+	return value;
 }
 
-/** The structured messages in a host's error body (GitHub's `message` and `errors[].message`, Gitea's `message`), each made safe; anything unparseable yields none. */
+/** The canonical detail for an upstream message, or null when it is not a documented phrase. Normalization (controls out, single spaces) happens before matching, so split labels cannot smuggle text past it, and only our wording is ever returned. */
+function canonicalDetail(text: unknown): string | null {
+	if (typeof text !== "string") return null;
+	const normalized = text.replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim();
+	for (const [pattern, wording] of CANONICAL_DETAILS) if (pattern.test(normalized)) return wording;
+	return null;
+}
+
+/**
+ * The details shown for a host's error body: canonical phrases from its
+ * `message` fields and `Resource.field: code` renderings of its validated
+ * structured error entries (GitHub's `errors[]`). Unknown text is omitted.
+ * `redactSecrets` runs over the result as defense in depth only; safety
+ * comes from the allowlist, never from the redactor.
+ */
 function errorDetails(bodyText: string | null | undefined): string[] {
 	if (!bodyText) return [];
 	let parsed: unknown;
@@ -111,14 +153,25 @@ function errorDetails(bodyText: string | null | undefined): string[] {
 	}
 	if (!parsed || typeof parsed !== "object") return [];
 	const out: string[] = [];
-	const take = (value: unknown) => {
-		if (typeof value !== "string" || out.length >= 5) return;
-		const cleaned = cleanDetail(value);
-		if (cleaned && !out.includes(cleaned)) out.push(cleaned);
+	const take = (detail: string | null) => {
+		if (detail === null || out.length >= 5) return;
+		const cleaned = redactSecrets(detail).replace(/\s+/g, " ").trim().slice(0, 240);
+		if (cleaned !== "" && !out.includes(cleaned)) out.push(cleaned);
 	};
 	const record = parsed as { message?: unknown; errors?: unknown };
-	take(record.message);
-	if (Array.isArray(record.errors)) for (const entry of record.errors) take((entry as { message?: unknown } | null)?.message);
+	take(canonicalDetail(record.message));
+	if (Array.isArray(record.errors)) {
+		for (const entry of record.errors) {
+			const item = entry as { resource?: unknown; field?: unknown; code?: unknown; message?: unknown } | null;
+			const code = cleanIdent(item?.code);
+			if (code !== null && KNOWN_ERROR_CODES.has(code)) {
+				const resource = cleanIdent(item?.resource) ?? "Pull request";
+				const field = cleanIdent(item?.field);
+				take(field ? `${resource}.${field}: ${code}` : `${resource}: ${code}`);
+			}
+			take(canonicalDetail(item?.message));
+		}
+	}
 	return out;
 }
 

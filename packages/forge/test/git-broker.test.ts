@@ -661,7 +661,7 @@ describe("git broker over smart HTTP", () => {
 			expect(body).toMatchObject({ code: "provider_error", category: "validation", upstreamStatus: 422, provider: "GitHub", requestId: "req-forge-1" });
 			expect(body.error).toContain("Validation Failed");
 			expect(body.details.join(" ")).toContain("No commits between");
-			expect(body.details).toEqual(["Validation Failed", "No commits between main and x"]);
+			expect(body.details).toEqual(["Validation Failed", "No commits between the head and base branches"]);
 			expect(JSON.stringify(body)).not.toContain("ghs_0123");
 		} finally {
 			s.git.openPullRequest = original;
@@ -674,6 +674,48 @@ describe("git broker over smart HTTP", () => {
 			const body = (await res.json()) as { error: string; code: string };
 			expect(body).toMatchObject({ error: "Something went wrong", code: "internal" });
 			expect(JSON.stringify(body)).not.toContain("hiddensecret");
+		} finally {
+			s.git.openPullRequest = original;
+		}
+	});
+
+	it("omits synthetic credentials from a host refusal through Forge HTTP, keeping useful validation", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		await pushed(t, push);
+		const canaries = ["CANARYghpFORGE", "CANARYpimgitFORGE", "CANARYbasicFORGE", "CANARYurlFORGE", "CANARYctrlFORGE"];
+		const original = s.git.openPullRequest.bind(s.git);
+		s.git.openPullRequest = (async () => {
+			throw providerGitError({
+				operation: `opening a pull request on ${t.repo}`,
+				provider: "GitHub",
+				status: 422,
+				bodyText: JSON.stringify({
+					message: "Validation Failed",
+					errors: [
+						{ message: `ghp_${canaries[0]} pimgit_${canaries[1]}.sig` },
+						{ message: `Basic ${canaries[2]}` },
+						{ message: `https://user:${canaries[3]}@github.com/acme/app` },
+						{ message: `Bearer\u0000${canaries[4]}` },
+						{ resource: "PullRequest", field: "head", code: "invalid", message: "No commits between main and feature" },
+						{ resource: "PullRequest", field: "base", code: "missing_field" },
+						{ message: "A pull request already exists for acme:feature" },
+					],
+				}),
+			});
+		}) as typeof s.git.openPullRequest;
+		try {
+			const res = await openPr(push, { title: "T" });
+			expect(res.status).toBe(422);
+			const text = await res.text();
+			for (const canary of canaries) expect(text, canary).not.toContain(canary);
+			expect(text).not.toMatch(/ghp_|pimgit_|Basic |Bearer |https:\/\/user:/);
+			const body = JSON.parse(text) as { details: string[]; category: string };
+			expect(body.category).toBe("validation");
+			expect(body.details).toContain("No commits between the head and base branches");
+			expect(body.details).toContain("PullRequest.head: invalid");
+			expect(body.details).toContain("PullRequest.base: missing_field");
+			expect(body.details).toContain("A pull request already exists for this head and base");
 		} finally {
 			s.git.openPullRequest = original;
 		}

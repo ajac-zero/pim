@@ -180,7 +180,7 @@ export class GitHubProvider implements GitProvider {
 			if (!made) throw refusal;
 		}
 		const { html_url: url, number } = made as { html_url?: unknown; number?: unknown };
-		if (typeof url !== "string" || typeof number !== "number") throw new GitBrokerError(502, "GitHub's pull request answer was malformed");
+		if (typeof url !== "string" || url === "" || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) throw new GitBrokerError(502, "GitHub's pull request answer was malformed");
 		return { url, number };
 	}
 }
@@ -188,7 +188,7 @@ export class GitHubProvider implements GitProvider {
 /** Whether `pull` is verifiably `repo`'s open pull request from `head` into `base`: same-repository head and base, open, and its own URL. */
 function isOpenPullRequest(pull: unknown, repo: RepoRef, head: string, base: string, repoUrl: string): boolean {
 	const record = pull as { number?: unknown; state?: unknown; html_url?: unknown; head?: { ref?: unknown; repo?: { full_name?: unknown } }; base?: { ref?: unknown; repo?: { full_name?: unknown } } } | null;
-	if (!record || typeof record.number !== "number" || record.state !== "open") return false;
+	if (!record || typeof record.number !== "number" || !Number.isSafeInteger(record.number) || record.number < 1 || record.state !== "open") return false;
 	const sameRepo = (name: unknown) => typeof name === "string" && name.toLowerCase() === repo.fullName.toLowerCase();
 	return sameRepo(record.head?.repo?.full_name) && sameRepo(record.base?.repo?.full_name) && record.head?.ref === head && record.base?.ref === base && record.html_url === `${repoUrl}/pull/${record.number}`;
 }

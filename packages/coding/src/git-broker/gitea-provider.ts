@@ -1,5 +1,5 @@
 import { type RepoRef, GitBrokerError, listBranchesOverGit, readCapped } from "./broker";
-import { GiteaConnection } from "./gitea-connection";
+import { GiteaConnection, GiteaNotConnectedError } from "./gitea-connection";
 import type { Fetch } from "./github-app";
 import { MAX_COMPARE_CHARS, type GitAccess, type GitCredential, type GitProvider, type ProviderInstance, providerGitError, type PullRequestInput } from "./provider";
 
@@ -134,18 +134,29 @@ export class GiteaProvider implements GitProvider {
 	 * again for the same branch answers with the same pull request.
 	 */
 	async createPullRequest({ repo, head, base, title, body }: PullRequestInput): Promise<{ url: string; number: number }> {
-		const response = await this.#api(repo, "/pulls", { method: "POST", body: JSON.stringify({ head, base, title, body }) });
+		const operation = `opening a pull request on ${repo.fullName}`;
+		let response: Response;
+		try {
+			response = await this.#api(repo, "/pulls", { method: "POST", body: JSON.stringify({ head, base, title, body }) });
+		} catch (error) {
+			if (error instanceof GiteaNotConnectedError) throw error;
+			throw providerGitError({ operation, provider: this.instance.label, status: null });
+		}
 		if (response.ok) return pullRequestOf(await response.json());
 		// Read the refusal once, capped, and classify it before any recovery: if no verified
-		// duplicate is found, this (sanitized) refusal is what the caller sees.
-		const refusal = providerGitError({ operation: `opening a pull request on ${repo.fullName}`, provider: this.instance.label, status: response.status, bodyText: await readCapped(response, 16_384).catch(() => null), headers: response.headers });
+		// duplicate is found, this refusal is what the caller sees, whatever recovery does.
+		const refusal = providerGitError({ operation, provider: this.instance.label, status: response.status, bodyText: await readCapped(response, 16_384).catch(() => null), headers: response.headers });
 		if (response.status === 409 || response.status === 422) {
-			const listed = await this.#api(repo, "/pulls?state=open&limit=50");
-			if (listed.ok) {
-				const open = (await listed.json()) as { state?: unknown; head?: { ref?: unknown }; base?: { ref?: unknown }; html_url?: unknown; number?: unknown }[];
-				// Adopt only an open one verified from this head into this base, at its own URL.
-				const existing = Array.isArray(open) ? open.find((pull) => pull.head?.ref === head && pull.base?.ref === base && (pull.state === undefined || pull.state === "open") && pull.html_url === `${this.repoUrl(repo)}/pull/${pull.number}`) : undefined;
-				if (existing) return pullRequestOf(existing);
+			try {
+				const listed = await this.#api(repo, "/pulls?state=open&limit=50");
+				if (listed.ok) {
+					const open = (await listed.json()) as unknown;
+					// Adopt only an open pull request verified as this repository's own, from this head into this base, at its own URL.
+					const existing = Array.isArray(open) ? open.find((pull) => isVerifiedGiteaPull(pull, repo, head, base, this.repoUrl(repo))) : undefined;
+					if (existing) return pullRequestOf(existing);
+				}
+			} catch {
+				// Recovery is best-effort: a failed lookup never replaces the original refusal.
 			}
 		}
 		throw refusal;
@@ -154,6 +165,35 @@ export class GiteaProvider implements GitProvider {
 
 function pullRequestOf(made: unknown): { url: string; number: number } {
 	const { html_url: url, number } = (made ?? {}) as { html_url?: unknown; number?: unknown };
-	if (typeof url !== "string" || typeof number !== "number") throw new GitBrokerError(502, "Gitea's pull request answer was malformed");
+	if (typeof url !== "string" || url === "" || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) throw new GitBrokerError(502, "Gitea's pull request answer was malformed");
 	return { url, number };
+}
+
+type GiteaBranchInfo = { name?: unknown; ref?: unknown; repo_id?: unknown; repository?: { id?: unknown; full_name?: unknown }; repo?: { id?: unknown; full_name?: unknown } };
+
+/**
+ * Whether `pull` is verifiably this repository's open pull request from
+ * `head` into `base`, in Gitea's pull-request shape: an explicitly open
+ * state, a positive number at its own URL, and both sides naming this
+ * repository (by `full_name`, and by equal repository id when both give
+ * one). A fork pull request with the same head branch name fails the
+ * repository identity check, as does one missing it.
+ */
+function isVerifiedGiteaPull(pull: unknown, repo: RepoRef, head: string, base: string, repoUrl: string): boolean {
+	const record = pull as { number?: unknown; state?: unknown; html_url?: unknown; head?: GiteaBranchInfo; base?: GiteaBranchInfo } | null;
+	if (!record || typeof record !== "object") return false;
+	if (typeof record.number !== "number" || !Number.isSafeInteger(record.number) || record.number < 1 || record.state !== "open") return false;
+	if (record.html_url !== `${repoUrl}/pull/${record.number}`) return false;
+	const side = (info: GiteaBranchInfo | undefined, branch: string): { id: unknown } | null => {
+		if (!info || typeof info !== "object") return null;
+		const identity = info.repository ?? info.repo;
+		if (!identity || typeof identity.full_name !== "string" || identity.full_name.toLowerCase() !== repo.fullName.toLowerCase()) return null;
+		if ((info.ref ?? info.name) !== branch) return null;
+		return { id: identity.id ?? info.repo_id };
+	};
+	const headSide = side(record.head, head);
+	const baseSide = side(record.base, base);
+	if (!headSide || !baseSide) return false;
+	const bothIds = typeof headSide.id === "number" && typeof baseSide.id === "number";
+	return !bothIds || headSide.id === baseSide.id;
 }

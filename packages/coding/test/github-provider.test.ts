@@ -1,7 +1,9 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { GitHubApp, GitHubAppError, TOKEN_MARGIN_MS, type Fetch } from "../src/git-broker/github-app";
 import { GitHubProvider } from "../src/git-broker/github-provider";
 import { ProviderGitError } from "../src/git-broker/provider";
+import { GiteaProvider, giteaInstance } from "../src/git-broker/gitea-provider";
+import type { GiteaConnection } from "../src/git-broker/gitea-connection";
 
 const NOW = Date.parse("2026-01-01T00:00:00Z");
 const base64 = (bytes: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
@@ -248,9 +250,9 @@ it("shows a genuine 422 with no existing pull request as a safe validation error
 	);
 	const error = await provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
 	expect(error).toBeInstanceOf(ProviderGitError);
-	expect(error).toMatchObject({ status: 422, providerError: { operation: "opening a pull request on acme/demo", provider: "GitHub", upstreamStatus: 422, category: "validation", details: ["Validation Failed", "No commits between main and feature"], retryAfterMs: null, requestId: "req-422-1" } });
+	expect(error).toMatchObject({ status: 422, providerError: { operation: "opening a pull request on acme/demo", provider: "GitHub", upstreamStatus: 422, category: "validation", details: ["Validation Failed", "PullRequest: custom", "No commits between the head and base branches"], retryAfterMs: null, requestId: "req-422-1" } });
 	expect((error as Error).message).toContain("Validation Failed");
-	expect((error as ProviderGitError).providerError.details.join(" ")).toContain("No commits between main and feature");
+	expect((error as ProviderGitError).providerError.details.join(" ")).toContain("No commits between the head and base branches");
 	expect(String(error)).not.toContain("docs.github.com");
 });
 
@@ -270,17 +272,33 @@ it("does not adopt a listed pull request that is not verified as this repo's ope
 	}
 });
 
-it("redacts secret-bearing and noisy upstream error text", async () => {
+it("omits arbitrary upstream text incl. synthetic credentials, keeping only canonical and structured validation", async () => {
+	const canaries = ["CANARYghp", "CANARYgho", "CANARYpimgit", "CANARYbasicsecret", "CANARYurlsecret", "CANARYcontrolsplit", "CANARYbearersplit", "CANARYfieldsecret000"];
 	const { provider, repo } = await setup((call) =>
 		call.method === "POST"
-			? new Response(JSON.stringify({ message: "failed with ghs_0123456789abcdefsecret", errors: [{ message: "header Authorization: Bearer abcdefghij" }, { message: "look at token=supersecretvalue here" }, { message: "ordinary validation detail" }] }), { status: 422 })
+			? new Response(JSON.stringify({
+					message: `failed ghp_${canaries[0]}1234567890 gho_${canaries[1]}1234567890 pimgit_${canaries[2]}.sig`,
+					errors: [
+						{ message: `Authorization: Basic ${canaries[3]}` },
+						{ message: `see https://user:${canaries[4]}@github.com/acme/demo` },
+						{ message: `ghp_${canaries[5]}\u0001split` },
+						{ message: `Bearer\u0000${canaries[6]}` },
+						{ resource: "PullRequest", field: canaries[7], code: "invalid", message: "No commits between main and feature" },
+						{ resource: "PullRequest", field: "head", code: "invalid" },
+						{ resource: "PullRequest", field: "base", code: "missing_field" },
+					],
+				}), { status: 422 })
 			: Response.json([]),
 	);
 	const error = await provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
 	expect(error).toBeInstanceOf(ProviderGitError);
-	expect((error as ProviderGitError).providerError.details).toEqual(["ordinary validation detail"]);
-	const shown = JSON.stringify((error as ProviderGitError).providerError) + (error as Error).message;
-	expect(shown).not.toMatch(/ghs_|supersecret|Bearer abcdef|Authorization/);
+	const info = (error as ProviderGitError).providerError;
+	expect(info.details).toContain("No commits between the head and base branches");
+	expect(info.details).toContain("PullRequest.head: invalid");
+	expect(info.details).toContain("PullRequest.base: missing_field");
+	const shown = JSON.stringify(info) + (error as Error).message;
+	for (const canary of canaries) expect(shown, canary).not.toContain(canary);
+	expect(shown).not.toMatch(/ghp_|gho_|pimgit_|Basic |Bearer |https:\/\/user:/);
 });
 
 it.each([
@@ -302,4 +320,74 @@ it("keeps a token mint failure its own sanitized error, never a provider refusal
 	expect(error).toBeInstanceOf(GitHubAppError);
 	expect(error).not.toBeInstanceOf(ProviderGitError);
 	expect(String(error)).not.toContain("ghs_secret");
+});
+
+describe("Gitea pull-request duplicate recovery", () => {
+	const instance = giteaInstance("gitea-test", "https://gitea.example.test");
+	const side = (ref: string, fullName: string, id = 7) => ({ ref, repository: { id, full_name: fullName } });
+	const giteaPull = (over: Record<string, unknown> = {}) => ({
+		number: 4,
+		state: "open",
+		html_url: "https://gitea.example.test/acme/demo/pull/4",
+		head: side("feature", "acme/demo"),
+		base: side("main", "acme/demo"),
+		...over,
+	});
+	const setupGitea = (listed: () => Response) => {
+		const fetchIt: Fetch = async (input, init) => {
+			const url = new URL(String(input));
+			if ((init?.method ?? "GET") === "POST") return Response.json({ message: "already exists" }, { status: 409 });
+			expect(url.search).toContain("state=open");
+			return listed();
+		};
+		const provider = new GiteaProvider(instance, { accessToken: async () => "tok" } as unknown as GiteaConnection, { fetch: fetchIt });
+		return { provider, repo: provider.parseRepoUrl("https://gitea.example.test/acme/demo") };
+	};
+	const attempt = async (listed: () => Response) => {
+		const { provider, repo } = setupGitea(listed);
+		return provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
+	};
+
+	it("adopts only a verified same-repository open pull request", async () => {
+		expect(await attempt(() => Response.json([giteaPull()]))).toEqual({ url: "https://gitea.example.test/acme/demo/pull/4", number: 4 });
+	});
+
+	it.each([
+		["fork head with the same branch name", () => Response.json([giteaPull({ head: side("feature", "evil/demo") })])],
+		["missing head repository identity", () => Response.json([giteaPull({ head: { ref: "feature" } })])],
+		["missing base repository identity", () => Response.json([giteaPull({ base: { ref: "main" } })])],
+		["closed pull request", () => Response.json([giteaPull({ state: "closed" })])],
+		["missing state", () => Response.json([giteaPull({ state: undefined })])],
+		["wrong base", () => Response.json([giteaPull({ base: side("release", "acme/demo") })])],
+		["wrong head", () => Response.json([giteaPull({ head: side("other", "acme/demo") })])],
+		["different repository ids", () => Response.json([giteaPull({ head: side("feature", "acme/demo", 8) })])],
+		["zero number", () => Response.json([giteaPull({ number: 0, html_url: "https://gitea.example.test/acme/demo/pull/0" })])],
+	])("keeps the original refusal for %s", async (_name, listed) => {
+		const error = await attempt(listed);
+		expect(error).toBeInstanceOf(ProviderGitError);
+		expect(error).toMatchObject({ providerError: { upstreamStatus: 409, category: "validation" } });
+	});
+
+	it("keeps the original refusal when recovery is malformed or the host is down", async () => {
+		for (const listed of [
+			() => new Response("not json", { status: 200 }),
+			() => Response.json({ nope: true }),
+			() => new Response("down", { status: 503 }),
+			() => { throw new Error("network down"); },
+		]) {
+			const error = await attempt(listed);
+			expect(error).toBeInstanceOf(ProviderGitError);
+			expect(error).toMatchObject({ providerError: { upstreamStatus: 409, category: "validation" } });
+		}
+	});
+});
+
+it("refuses a GitHub pull-request answer whose number is not a positive safe integer", async () => {
+	for (const number of [0, -1, 1.5]) {
+		const { provider, repo } = await setup(() => Response.json({ html_url: "https://github.com/acme/demo/pull/0", number }, { status: 201 }));
+		await expect(provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" })).rejects.toThrow("malformed");
+	}
+	const unverified = await setup((call) => (call.method === "POST" ? Response.json({ message: "Validation Failed" }, { status: 422 }) : Response.json([{ number: 0, state: "open", html_url: "https://github.com/acme/demo/pull/0", head: { ref: "feature", repo: { full_name: "acme/demo" } }, base: { ref: "main", repo: { full_name: "acme/demo" } } }])));
+	const error = await unverified.provider.createPullRequest({ repo: unverified.repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
+	expect(error).toBeInstanceOf(ProviderGitError);
 });

@@ -44,6 +44,22 @@ describe("stackSeries", () => {
     expect(series).toEqual(["a"]);
   });
 
+  it("splits by the background job each call was for, when the day carries it", () => {
+    const withTasks = {
+      ...day("2026-11-01", []),
+      costUsd: 3,
+      byTask: [
+        { key: "nameChat", costUsd: 1 },
+        { key: "memoryNap", costUsd: 2 },
+      ],
+    };
+    const { series, days } = stackSeries([withTasks], "task");
+    expect(series).toEqual(["memoryNap", "nameChat"]);
+    expect(days[0]?.parts).toEqual({ memoryNap: 2, nameChat: 1 });
+    // A report from before jobs were named splits to nothing, not an error.
+    expect(stackSeries([day("2026-11-01", [])], "task").series).toEqual([]);
+  });
+
   it("names a null key as untagged, apart from other", () => {
     const { series, days } = stackSeries(
       [

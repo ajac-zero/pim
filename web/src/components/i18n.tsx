@@ -659,6 +659,41 @@ const translations = {
       "Summarizes the older part of a long chat when it is compacted. Choose a cheaper model with a long context to save money; the chat's own model is used when none is chosen.",
     compactionModelChanged: "{model} now compacts your chats",
     compactionModelOwn: "The chat's own model",
+    backgroundTasksTitle: "Background jobs",
+    backgroundTasksBody:
+      "Small jobs that run on a model beside your chats. Turn one off and it makes no model calls; what falls back is said under each switch. Memory and compaction switches change how much is spent, never whether your chats keep working.",
+    taskNameChat: "Name chats",
+    taskNameChatHint: "Off keeps the first words you said as the title.",
+    taskProgressLabel: "Progress lines",
+    taskProgressLabelHint:
+      "Off shows the names of the tools being called instead.",
+    taskImprovePrompt: "Improve prompts",
+    taskImprovePromptHint: "Off sends your message as you wrote it.",
+    taskSummarizeChat: "Chat summaries",
+    taskSummarizeChatHint:
+      "Off keeps the last summary (none, until one is written).",
+    taskSuggestPrompts: "Suggested messages",
+    taskSuggestPromptsHint: "Off offers no suggestions.",
+    taskMemoryNap: "Remember from chats",
+    taskMemoryNapHint:
+      "Not cosmetic: off stops new memories being kept from chats. What is remembered stays remembered.",
+    taskMemoryTree: "Summarize memories",
+    taskMemoryTreeHint:
+      "Off stops memory summaries being refreshed. The summaries already kept stay in use.",
+    taskCompactionModel: "Use the compaction model",
+    taskCompactionModelHint:
+      "Off does not stop compaction: long chats are summarized on their own model instead, as when no compaction model is chosen.",
+    thinkingCacheWarning:
+      "Changing this rewrites the chat's cached prefix once at full input price; the next message after that reads it from cache again.",
+    cacheRetentionLabel: "Cache retention",
+    cacheRetentionAuto: "Auto",
+    cacheRetentionShort: "5 minutes",
+    cacheRetentionLong: "1 hour",
+    cacheRetentionHint:
+      "How long the provider keeps this chat's prompt cache. Auto keeps main chats for an hour and delegated talks for five minutes.",
+    usageByTask: "Job",
+    usageCacheWrite5m: "Cache writes (5 min)",
+    usageCacheWrite1h: "Cache writes (1 hour)",
     regenerate: "Regenerate",
     doneChat: "Mark as done",
     reopenChat: "Reopen",
@@ -2813,6 +2848,41 @@ const translations = {
       "Resume la parte antigua de un chat largo al compactarlo. Elige un modelo más barato con contexto largo para ahorrar; si no eliges ninguno, se usa el modelo del propio chat.",
     compactionModelChanged: "{model} ahora compacta tus chats",
     compactionModelOwn: "El modelo del propio chat",
+    backgroundTasksTitle: "Tareas en segundo plano",
+    backgroundTasksBody:
+      "Tareas pequeñas que se ejecutan en un modelo junto a tus chats. Al apagar una no hace llamadas al modelo; lo que se usa en su lugar se indica bajo cada interruptor. Memoria y compactación cambian cuánto se gasta, nunca si tus chats siguen funcionando.",
+    taskNameChat: "Nombrar chats",
+    taskNameChatHint: "Apagado mantiene las primeras palabras como título.",
+    taskProgressLabel: "Líneas de progreso",
+    taskProgressLabelHint:
+      "Apagado muestra los nombres de las herramientas llamadas.",
+    taskImprovePrompt: "Mejorar mensajes",
+    taskImprovePromptHint: "Apagado envía tu mensaje tal como lo escribiste.",
+    taskSummarizeChat: "Resúmenes de chats",
+    taskSummarizeChatHint:
+      "Apagado conserva el último resumen (ninguno hasta que se escriba uno).",
+    taskSuggestPrompts: "Mensajes sugeridos",
+    taskSuggestPromptsHint: "Apagado no ofrece sugerencias.",
+    taskMemoryNap: "Recordar desde los chats",
+    taskMemoryNapHint:
+      "No es cosmético: apagado deja de guardar recuerdos nuevos de los chats. Lo recordado sigue recordado.",
+    taskMemoryTree: "Resumir memorias",
+    taskMemoryTreeHint:
+      "Apagado deja de actualizar los resúmenes de memoria. Los resúmenes guardados siguen en uso.",
+    taskCompactionModel: "Usar el modelo de compactación",
+    taskCompactionModelHint:
+      "Apagado no detiene la compactación: los chats largos se resumen con su propio modelo, como cuando no hay modelo de compactación elegido.",
+    thinkingCacheWarning:
+      "Cambiar esto reescribe una vez el prefijo en caché del chat a precio completo de entrada; el siguiente mensaje lo lee de la caché.",
+    cacheRetentionLabel: "Retención de caché",
+    cacheRetentionAuto: "Automático",
+    cacheRetentionShort: "5 minutos",
+    cacheRetentionLong: "1 hora",
+    cacheRetentionHint:
+      "Cuánto tiempo conserva el proveedor la caché de este chat. Automático conserva los chats principales una hora y las conversaciones delegadas cinco minutos.",
+    usageByTask: "Tarea",
+    usageCacheWrite5m: "Escrituras de caché (5 min)",
+    usageCacheWrite1h: "Escrituras de caché (1 hora)",
     regenerate: "Regenerar",
     doneChat: "Marcar como terminado",
     reopenChat: "Reabrir",

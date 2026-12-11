@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { AppIcon } from "~/components/app-icon";
 import { ArtifactIcon } from "~/components/artifact-icon";
 import {
+  type CacheRetentionChoice,
   ModelMark,
   ModelMenuItems,
   type ThinkingChoice,
@@ -32,6 +33,7 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import {
@@ -331,6 +333,7 @@ function ComposerInner({
   const sessionModel = useSessionModel(session ?? "", agent?.id);
   const { settings, current, pinned, fallback, choose, thinking } =
     draftModel ?? sessionModel;
+  const cacheRetention = draftModel ? undefined : sessionModel.cacheRetention;
   const model = current;
   const seesImages = model?.images ?? false;
   const { data: computer } = useQuery({ ...computerQuery(), enabled: uploads });
@@ -956,7 +959,12 @@ function ComposerInner({
               agent &&
               (session || draftModel) && (
                 <>
-                  {thinking && <ThinkingPicker thinking={thinking} />}
+                  {thinking && (
+                    <ThinkingPicker
+                      thinking={thinking}
+                      cacheRetention={cacheRetention}
+                    />
+                  )}
                   <ModelPicker
                     settings={settings}
                     current={current}
@@ -1107,12 +1115,28 @@ const THINKING_NAMES: Record<ThinkingChoice["level"], TranslationKey> = {
   max: "thinkingMax",
 };
 
+const CACHE_RETENTION_NAMES: Record<"auto" | "short" | "long", TranslationKey> =
+  {
+    auto: "cacheRetentionAuto",
+    short: "cacheRetentionShort",
+    long: "cacheRetentionLong",
+  };
+
 /**
  * The chat's thinking level (reasoning effort), beside the model picker: the
  * levels its model takes natively, with the one it thinks at now marked.
- * The choice holds for every turn of this chat until it is changed.
+ * The choice holds for every turn of this chat until it is changed, and the
+ * menu says what changing it costs the prompt cache before the person does.
+ * Under the levels, an existing chat also chooses how long the provider keeps
+ * its cached prefix (auto by workload, or 5 minutes / 1 hour).
  */
-function ThinkingPicker({ thinking }: { thinking: ThinkingChoice }) {
+function ThinkingPicker({
+  thinking,
+  cacheRetention,
+}: {
+  thinking: ThinkingChoice;
+  cacheRetention?: CacheRetentionChoice;
+}) {
   const { t } = useI18n();
   const label = t("chooseThinking", {
     level: t(THINKING_NAMES[thinking.level]),
@@ -1169,6 +1193,44 @@ function ThinkingPicker({ thinking }: { thinking: ThinkingChoice }) {
             )}
           </DropdownMenuItem>
         ))}
+        <p className="px-2 pt-2 text-muted-foreground text-xs">
+          {t("thinkingCacheWarning")}
+        </p>
+        {cacheRetention && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel className="font-normal text-muted-foreground text-xs">
+              {t("cacheRetentionLabel")}
+            </DropdownMenuLabel>
+            {(
+              Object.keys(CACHE_RETENTION_NAMES) as (
+                | "auto"
+                | "short"
+                | "long"
+              )[]
+            ).map((choice) => (
+              <DropdownMenuItem
+                key={choice}
+                disabled={cacheRetention.choose.isPending}
+                onSelect={() => {
+                  if (choice !== cacheRetention.choice)
+                    cacheRetention.choose.mutate(choice);
+                }}
+                className="min-h-11 gap-3"
+              >
+                <span className="min-w-0 flex-1 truncate">
+                  {t(CACHE_RETENTION_NAMES[choice])}
+                </span>
+                {choice === cacheRetention.choice && (
+                  <Check className="size-4 text-primary" />
+                )}
+              </DropdownMenuItem>
+            ))}
+            <p className="px-2 pt-1 pb-1 text-muted-foreground text-xs">
+              {t("cacheRetentionHint")}
+            </p>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

@@ -191,7 +191,7 @@ export type CompressOptions = {
 	/** The runtime's pool, for the one read across owners. */
 	pool: Pool;
 	app: App;
-	complete(ownerId: string, system: string, prompt: string, maxTokens?: number): Promise<string | undefined>;
+	complete(ownerId: string, system: string, prompt: string, maxTokens?: number, task?: "memoryNap" | "memoryTree"): Promise<string | undefined>;
 	onError?: (error: unknown) => void;
 };
 
@@ -212,7 +212,7 @@ export async function compressPass(options: CompressOptions, failed = new Map<st
 				else if (block[1] - block[0] > RAW_MAX && input.length === 1) line = input[0]!;
 				else {
 					const what = block[1] - block[0] > RAW_MAX ? "the summaries of its two halves" : "its memories, each with the day it was kept";
-					line = summaryLine((await options.complete(owner, SYSTEM, `Compress memories #${blockName(block)} of the scope ${scope} into one line. Here are ${what}:\n${input.join("\n")}`, 200)) ?? "");
+					line = summaryLine((await options.complete(owner, SYSTEM, `Compress memories #${blockName(block)} of the scope ${scope} into one line. Here are ${what}:\n${input.join("\n")}`, 200, "memoryTree")) ?? "");
 					if (line === "") {
 						failed.set(owner, now + RETRY_AFTER_MS);
 						break;

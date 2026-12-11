@@ -28,6 +28,8 @@ export type Session = {
   model?: { model: ModelInfo; override: boolean };
   /** The thinking level chosen for this chat alone; null follows the default. */
   thinkingLevel?: ThinkingLevel | null;
+  /** The prompt-cache retention chosen for this chat alone; null is auto, by workload. */
+  cacheRetention?: string | null;
   /** Marked Done (by the person or by the agent), or two weeks without activity with nothing unread or running: listed apart until it is active again. */
   done?: boolean;
   /** How many tokens the chat's context holds, as of its last answer; the sidebar's rows carry it so a meter follows the chat live. */
@@ -1147,7 +1149,13 @@ export type CostReport = {
     byAgent: Spend[];
     byModel: Spend[];
     byRunKind: Spend[];
+    byTask?: Spend[];
   }[];
+  /** Cache writes by retention; missing on reports from before they were kept. */
+  cacheWrite5mTokens?: number;
+  cacheWrite1hTokens?: number;
+  /** Spend by the background job each call was for, over the whole period. */
+  byTask?: Spend[];
   topChats: TopSpender[];
   topCodingThreads: TopSpender[];
 };
@@ -1554,11 +1562,25 @@ export type ModelSettings = {
     default: ModelInfo | null;
     choices: ModelInfo[];
   };
+  /** Which background and utility jobs are on; missing on settings from before the switches. */
+  backgroundTasks?: BackgroundTasks;
   chatgpt: ChatGPTStatus & { error: string | null };
   /** Whether the plan is connected for images, which is a sign-in of its own. */
   chatgptImages: ChatGPTStatus;
   /** Providers besides Workers AI and the ChatGPT plan: the admin's for everyone, then the person's own. */
   providers: ModelProvider[];
+};
+
+/** The background and utility jobs a person can turn off in Settings → Model, with what each one costs when it runs. */
+export type BackgroundTasks = {
+  nameChat: boolean;
+  progressLabel: boolean;
+  improvePrompt: boolean;
+  summarizeChat: boolean;
+  suggestPrompts: boolean;
+  memoryNap: boolean;
+  memoryTree: boolean;
+  compactionModel: boolean;
 };
 
 /** A model's price in dollars per million tokens. */
@@ -2527,9 +2549,9 @@ export const pim = {
         body: JSON.stringify(model ?? { provider: null, id: null }),
       },
     ),
-  /** Chooses the thinking level (reasoning effort) of one chat, for its next turns; null goes back to the default. */
+  /** Chooses the thinking level (reasoning effort) of one chat, for its next turns; null goes back to the default. The answer warns when the change rewrites the chat's cached prefix. */
   chooseSessionThinking: (session: string, level: ThinkingLevel | null) =>
-    call<{ level: ThinkingLevel | null }>(
+    call<{ level: ThinkingLevel | null; cacheWarning?: string | null }>(
       `/sessions/${encodeURIComponent(session)}/thinking`,
       { method: "PUT", body: JSON.stringify({ level }) },
     ),
@@ -2553,6 +2575,21 @@ export const pim = {
       method: "PUT",
       body: JSON.stringify(model),
     }),
+  /** Turns background and utility jobs on or off; each switch is merged over the choices already stored. */
+  putBackgroundTasks: (tasks: Partial<BackgroundTasks>) =>
+    call<{ tasks: BackgroundTasks }>("/model/background-tasks", {
+      method: "PUT",
+      body: JSON.stringify({ tasks }),
+    }),
+  /** Chooses one chat's prompt-cache retention: auto (by workload), short (5 minutes) or long (1 hour). */
+  setSessionCacheRetention: (
+    session: string,
+    retention: "auto" | "short" | "long",
+  ) =>
+    call<{ retention: string }>(
+      `/sessions/${encodeURIComponent(session)}/cache-retention`,
+      { method: "PUT", body: JSON.stringify({ retention }) },
+    ),
   /** Chooses the model that summarizes long chats; null goes back to each chat's own. */
   chooseCompactionModel: (model: Pick<ModelInfo, "provider" | "id"> | null) =>
     call<{ model: ModelInfo | null }>("/model/compaction", {

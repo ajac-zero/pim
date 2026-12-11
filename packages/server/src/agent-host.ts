@@ -51,7 +51,7 @@ import { withoutSendToUser } from "./legacy-replies.ts";
 import { compactionModelHook } from "./compaction-model.ts";
 import { createFingerprinter } from "./request-fingerprint.ts";
 import { createFailover, failureKind, failureMessage } from "./provider-failover.ts";
-import { DESCRIBE_WORK, runUtility } from "./compat/utility.ts";
+import { cacheWriteSplit, DESCRIBE_WORK, parseBackgroundTasks, runUtility, type BackgroundTaskId } from "./compat/utility.ts";
 import { Progress } from "./progress.ts";
 import { priceOf } from "./model-prices.ts";
 import { withTypedTools } from "./typed-schemas.ts";
@@ -270,8 +270,11 @@ function messagesProvider(id: string, name: string, baseUrl: string, models: Con
 		}),
 		api: { "anthropic-messages": anthropicMessagesApi() },
 	} as never) as any;
-	// Requests are the ones v1 sent such an endpoint: no thinking asked for in the middle of a tool round that began without it (empty answers are left out of every provider's history).
-	const wrap = (stream: (model: any, context: any, options?: any) => any) => (model: any, context: any, options?: any) => stream(model, withTypedTools(withoutToolErrorFlag(context, model), model), withoutThinkingMidToolRound(context, options));
+	// Requests are the ones v1 sent such an endpoint: the chosen thinking settings are kept through a tool round (`withoutThinkingMidToolRound`), and empty answers are left out of every provider's history.
+	const wrap = (stream: (model: any, context: any, options?: any) => any) => (model: any, context: any, options?: any) => {
+		const consistent = withConsistentThinking(withoutToolErrorFlag(context, model), options);
+		return stream(model, withTypedTools(consistent.context, model), consistent.options);
+	};
 	return { ...configured, stream: wrap(configured.stream), streamSimple: wrap(configured.streamSimple) } as Provider;
 }
 
@@ -339,23 +342,78 @@ export function withoutToolErrorFlag<C extends { messages: any[] }>(context: C, 
 	return { ...context, messages: context.messages.map(marked) };
 }
 
-function withoutThinkingMidToolRound(context: { messages: any[] }, options: any) {
+/**
+ * The thinking options of a request that continues a tool round, as the round began them. A starter with signed or redacted thinking (sent back exactly
+ * as it came), or with no thinking block at all once `withConsistentThinking` has left any unsigned block out, keeps the person's chosen settings
+ * unchanged: hiding them here and restoring them on the next turn is what
+ * flipped `thinking` and `output_config` off and on between two requests of one chat and threw away a whole cached prefix for a tool round's tail. Only a
+ * starter whose unsigned thinking block is somehow still present cannot be sent back as it stands, and only then are the thinking options taken off.
+ */
+/**
+ * A history and its options made consistent for an Anthropic-shaped endpoint: an assistant message's unsigned thinking block (one a restored history or a
+ * model switch can carry) cannot be sent back, so it is left out — signed and redacted blocks stay exactly as they are — and the request then keeps the
+ * thinking settings it began with, instead of the settings being hidden for one round and restored on the next turn.
+ */
+export function withConsistentThinking<C extends { messages: any[] }>(context: C, options: any): { context: C; options: any } {
+	let changed = false;
+	const messages = context.messages.map((m: any) => {
+		if (m.role !== "assistant" || !Array.isArray(m.content)) return m;
+		const content = m.content.filter((b: any) => !(b.type === "thinking" && !b.redacted && !b.thinkingSignature?.trim() && typeof b.thinking === "string" && b.thinking.trim() !== ""));
+		if (content.length === m.content.length) return m;
+		changed = true;
+		return { ...m, content };
+	});
+	const cleaned = changed ? ({ ...context, messages } as C) : context;
+	return { context: cleaned, options: withoutThinkingMidToolRound(cleaned, options) };
+}
+
+export function withoutThinkingMidToolRound(context: { messages: any[] }, options: any) {
 	if (!options) return options;
 	const messages = context.messages.filter((m: any) => m.role === "toolResult" || m.role === "user" || (m.role === "assistant" && m.stopReason !== "error" && m.stopReason !== "aborted"));
 	let last = messages.length - 1;
 	while (last >= 0 && messages[last]?.role === "toolResult") last--;
 	const starter = messages[last];
 	if (last === messages.length - 1 || starter?.role !== "assistant") return options;
-	if (starter.content.some((b: any) => b.type === "thinking" && (b.redacted || !!b.thinkingSignature) && starter.api === "anthropic-messages")) return options;
+	const unsigned = starter.content.some((b: any) => b.type === "thinking" && !b.redacted && !b.thinkingSignature?.trim() && typeof b.thinking === "string" && b.thinking.trim() !== "");
+	if (!unsigned) return options;
 	const { reasoning: _r, thinkingEnabled: _t, ...rest } = options;
 	return rest;
+}
+
+/**
+ * The prompt-cache retention a conversation runs with: the person's choice for the chat when they made one, else the workload's — an hour for a person's
+ * main chats, whose prefix is still there when they come back to them, and five minutes for the rapid work of delegated tasks, temporary agents and
+ * visits, whose next request follows within seconds or never comes. This is Anthropic's choice only; other providers are sent no retention at all by the
+ * hook below, and a 1-hour marker does not upgrade a prefix an earlier request already wrote at 5 minutes.
+ */
+export function cacheRetentionFor(choice: string | null | undefined, rapid: boolean): "short" | "long" {
+	if (choice === "long" || choice === "short") return choice;
+	return rapid ? "short" : "long";
+}
+
+/** An Anthropic-shaped request body with every cache marker at 1-hour retention, so the whole prefix is written and read at the one retention. Short leaves the body's 5-minute defaults as they are. */
+export function applyCacheTtl(payload: any, retention: "short" | "long"): any {
+	if (retention !== "long" || payload === null || typeof payload !== "object") return payload;
+	const walk = (value: unknown): void => {
+		if (Array.isArray(value)) {
+			for (const item of value) walk(item);
+			return;
+		}
+		if (value === null || typeof value !== "object") return;
+		const record = value as Record<string, unknown>;
+		const marker = record.cache_control;
+		if (marker && typeof marker === "object" && (marker as { type?: unknown }).type === "ephemeral") record.cache_control = { ...(marker as Record<string, unknown>), ttl: "1h" };
+		for (const item of Object.values(record)) walk(item);
+	};
+	walk(payload);
+	return payload;
 }
 
 /**
  * Counts the model calls of an owner that are not a chat's own requests into the ledger: a compaction's summary. A chat's requests are recorded when each settles, with the chat and
  * the agent it ran as (`ledgerHook`), which the stream does not know.
  */
-function meter(models: Models, record: (message: any, model: any) => void): Models {
+function meter(models: Models, record: (message: any, model: any, task?: string) => void): Models {
 	const CALLS = new Set(["complete", "completeSimple"]);
 	return new Proxy(models, {
 		get(target, property, receiver) {
@@ -365,7 +423,9 @@ function meter(models: Models, record: (message: any, model: any) => void): Mode
 			if (typeof property === "string" && CALLS.has(property)) {
 				return async (model: unknown, ...rest: unknown[]) => {
 					const message = await call(model, ...rest);
-					record(message, model);
+					// A background caller (compaction) names its job in its options, so the ledger says what the call was for; a chat's own requests name nothing.
+					const options = rest[rest.length - 1] as { task?: unknown } | undefined;
+					record(message, model, typeof options?.task === "string" ? options.task : undefined);
 					return message;
 				};
 			}
@@ -574,7 +634,7 @@ export function createAgentHost(options: AgentHostOptions) {
 			const [ownerId, , chat] = key.split("\u0000") as [string, string, string];
 			const app = options.app;
 			if (!app || !chat) return null;
-			return runUtility(app, env, { kind: "user", ownerId: ownerId as never, role: "member", sessionId: "progress" }, DESCRIBE_WORK, input);
+			return runUtility(app, env, { kind: "user", ownerId: ownerId as never, role: "member", sessionId: "progress" }, DESCRIBE_WORK, input, chat);
 		},
 		show: (key, line, calls) => {
 			const [ownerId, , chat] = key.split("\u0000") as [string, string, string];
@@ -615,22 +675,55 @@ export function createAgentHost(options: AgentHostOptions) {
 	};
 
 	/**
+	 * Prompt-cache retention by workload, on Anthropic-shaped requests only: a person's main chats write their prefix for an hour, delegated, temporary and
+	 * visit conversations for five minutes, unless the person chose this chat's retention in the composer. The classification is the conversation's, not
+	 * the agent's permanent kind — a permanent agent's delegated task chat is rapid work in a main chat's space — and it is read at most once a minute per
+	 * conversation, so a choice takes effect within the minute. Other providers' bodies carry no retention marker here.
+	 */
+	const cacheKinds = new Map<string, { at: number; retention: "short" | "long" }>();
+	const cacheHook = (ownerId: string) =>
+		hook(GenerationTask, {
+			async beforeProviderRequest({ model, payload }: { model: any; payload: any }, api: any) {
+				if (model?.api !== "anthropic-messages") return undefined;
+				const key = `${ownerId}\u0000${api.conversationId}`;
+				let known = cacheKinds.get(key);
+				if (!known || now() - known.at >= 60_000) {
+					const chat = await publicChatId(ownerId, api.conversationId).catch(() => null);
+					const [policy, context, roster] = await Promise.all([
+						chat ? db.read<{ p: { choice?: string | null; kind?: string | null } | null }>(ownerId, "SELECT pim_app.runner_cache_policy($1, $2) AS p", [ownerId, chat]).then((r) => r.rows[0]?.p ?? null, () => null) : Promise.resolve(null),
+						chat ? readContext(ownerId, chat).catch(() => undefined) : Promise.resolve(undefined),
+						chat ? readRoster(ownerId, chat).catch(() => undefined) : Promise.resolve(undefined),
+					]);
+					const kind = policy?.kind ?? null;
+					const rapid = Boolean(context?.ephemeral) || Boolean(roster?.startedBy) || kind === "task" || kind === "trigger" || kind === "review" || kind === "visit";
+					if (cacheKinds.size > 5000) cacheKinds.clear();
+					known = { at: now(), retention: cacheRetentionFor(policy?.choice, rapid) };
+					cacheKinds.set(key, known);
+				}
+				return known.retention === "long" ? { payload: applyCacheTtl(payload, "long") } : undefined;
+			},
+		} as never);
+
+	/**
 	 * One model call into the owner's ledger, with what it was for: its tokens by tier, its price, the chat and the agent it ran as, and what the failover saw of it (how long it took, how it
 	 * ended, the provider's error, where its time went, and how large it was). A call that used nothing is not a row, unless it failed: a failed call is one too.
 	 */
-	const recordCall = async (ownerId: string, kind: "chat" | "background", chat: string | null, agent: string | null, id: string, message: any, model: any, seen?: KeptCall): Promise<void> => {
+	const recordCall = async (ownerId: string, kind: "chat" | "background", chat: string | null, agent: string | null, id: string, message: any, model: any, seen?: KeptCall, task?: string): Promise<void> => {
 		const usage = message?.usage;
 		const failed = message?.stopReason === "error" || message?.stopReason === "aborted";
 		const used = !!usage && (usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 || usage.cacheWrite > 0);
 		if (!used && !failed) return;
 		const whole = (n: unknown) => Math.round(typeof n === "number" && Number.isFinite(n) ? n : 0);
+		// What the call was for, and its cache writes by retention, ride in the detail the ledger function reads (`task`, `cacheWrite5m`, `cacheWrite1h`): pi-ai prices a 1-hour write at twice the base input rate in the total it reports, and the split is kept apart so it is never reported as a 5-minute write.
+		const split = cacheWriteSplit({ cacheWrite: whole(usage?.cacheWrite), cacheWrite1h: whole(usage?.cacheWrite1h) });
+		const named = (detail: Record<string, unknown> | null, parts: { cacheWrite5m: number; cacheWrite1h: number } = split) => ({ ...(detail ?? {}), ...(task ? { task } : {}), cacheWrite5m: parts.cacheWrite5m, cacheWrite1h: parts.cacheWrite1h });
 		const write = (rowId: string, provider: string | null, name: string | null, tokens: any, detail: Record<string, unknown> | null) =>
 			db
 				.read(ownerId, "SELECT pim_app.record_model_call($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)", [ownerId, rowId, detail?.runKind && kind === "chat" ? detail.runKind : kind, chat, provider, name, whole(tokens?.input), whole(tokens?.output), whole((tokens?.cost?.total ?? 0) * 1_000_000), whole(tokens?.cacheRead), whole(tokens?.cacheWrite), agent, detail ? JSON.stringify(detail) : null])
 				.catch(() => {});
-		await write(id, message?.provider ?? model?.provider ?? null, message?.model ?? model?.id ?? null, usage, seen ? { ...seen, failures: undefined } : failed ? { stopReason: message.stopReason, error: String(message.errorMessage ?? "").slice(0, 4000) } : null);
+		await write(id, message?.provider ?? model?.provider ?? null, message?.model ?? model?.id ?? null, usage, named(seen ? { ...seen, failures: undefined } : failed ? { stopReason: message.stopReason, error: String(message.errorMessage ?? "").slice(0, 4000) } : null));
 		// The attempts that failed before this request went to the next model are calls too.
-		for (const [n, attempt] of (seen?.failures ?? []).entries()) await write(`${id}_f${n}`, attempt.provider, attempt.model, undefined, { ...attempt.detail, runKind: seen!.runKind });
+		for (const [n, attempt] of (seen?.failures ?? []).entries()) await write(`${id}_f${n}`, attempt.provider, attempt.model, undefined, named({ ...attempt.detail, runKind: seen!.runKind }, { cacheWrite5m: 0, cacheWrite1h: 0 }));
 	};
 
 	/** Each model request of a chat is recorded when it settles, with the chat and the agent it ran as; the id is the request's own, so a replayed hook records it once. */
@@ -684,7 +777,7 @@ export function createAgentHost(options: AgentHostOptions) {
 	const harnessOptions = async (partition: PartitionContext): Promise<HarnessOptions> => {
 		const ownerId = partition.ownerId;
 		const models = await refreshCatalog(ownerId);
-		const metered = meter(limited(failover.wrap(models, ownerId), ownerId), (message, model) => void recordCall(ownerId, "background", null, null, `mc_${randomUUID()}`, message, model));
+		const metered = meter(limited(failover.wrap(models, ownerId), ownerId), (message, model, task) => void recordCall(ownerId, "background", null, null, `mc_${randomUUID()}`, message, model, undefined, task));
 		const registry = createRegistry();
 		const deps: ToolDeps = { ownerId, partitionId: partition.partitionId, runtime: db, app: options.app, forge: options.forge, relay: options.relay, fetch: options.fetch ?? fetch, now, toolTimeoutMs: options.stallMs?.tool, crypto: options.crypto, allowPrivateConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", images: imageSources(ownerId), imagesOf: imageSources, chatOf: (conversationId) => publicChatId(ownerId, conversationId) };
 		const ctx = (conversationId: number | string) => publicChatId(ownerId, conversationId).then((chat) => readContext(ownerId, chat));
@@ -772,7 +865,7 @@ export function createAgentHost(options: AgentHostOptions) {
 				return amp ? undefined : NO_CODING_SANDBOX_LINE;
 			}),
 		])) installAgentExtension(registry, extension);
-		installAgentExtension(registry, defineExtension({ name: "replies", hooks: [replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
+		installAgentExtension(registry, defineExtension({ name: "replies", hooks: [replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), cacheHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
 		// An admin's agents may ask the host daemon for operations, each after a person approves it (`./hostops/`).
 		const hostops = await hostopsExtension({ ownerId, partitionId: partition.partitionId, app: options.app, chatOf: deps.chatOf });
 		if (hostops) installAgentExtension(registry, hostops);
@@ -813,8 +906,15 @@ export function createAgentHost(options: AgentHostOptions) {
 	/** The model the owner chose in Settings for agents with none of their own (migration 0611). */
 	const chosenModel = async (ownerId: string) => asModelRef((await db.read<{ m: unknown }>(ownerId, "SELECT pim_app.runner_model($1) AS m", [ownerId]).catch(() => ({ rows: [] as { m: unknown }[] }))).rows[0]?.m);
 
-	/** The model the owner chose in Settings to summarize long chats, or null: compaction then runs on the chat's own model (migration 0606). */
-	const compactionModel = async (ownerId: string) => asModelRef((await db.read<{ m: unknown }>(ownerId, "SELECT pim_app.runner_compaction_model($1) AS m", [ownerId])).rows[0]?.m);
+	/** The model the owner chose in Settings to summarize long chats, or null: compaction then runs on the chat's own model (migration 0606). Turning the dedicated compaction model off in Settings is that same null — compaction itself is never turned off this way, so no chat loses its context management. */
+	const compactionModel = async (ownerId: string) => {
+		if (!(await backgroundTasksOfOwner(ownerId)).compactionModel) return null;
+		return asModelRef((await db.read<{ m: unknown }>(ownerId, "SELECT pim_app.runner_compaction_model($1) AS m", [ownerId])).rows[0]?.m);
+	};
+
+	/** The owner's background-task choices as the Runner reads them (migration 0728); a read that fails counts as the defaults, so work is never silently stopped by a missing function. */
+	const backgroundTasksOfOwner = async (ownerId: string) =>
+		parseBackgroundTasks((await db.read<{ t: unknown }>(ownerId, "SELECT pim_app.runner_background_tasks($1) AS t", [ownerId]).catch(() => ({ rows: [] as { t: unknown }[] }))).rows[0]?.t);
 
 	const homeRoot: NonNullable<RunnerOptions["homeRoot"]> = async (ownerId) => {
 		const c = await readContext(ownerId, null).catch(() => undefined);
@@ -835,19 +935,22 @@ export function createAgentHost(options: AgentHostOptions) {
 
 	/**
 	 * One answer from a model for work no chat asked for, such as the memory nap: the deployment's `PIM_MEMORY_MODEL` (`provider/model`), else the utility model the person chose
-	 * in Settings, else the model they chose for agents, else the deployment's default. It is metered into the owner's ledger as background work. Undefined when no model can answer.
+	 * in Settings, else the model they chose for agents, else the deployment's default. It is metered into the owner's ledger as background work under the job's own name
+	 * (`memoryNap` or `memoryTree`), and not at all — no model is even chosen — when the person turned that job off in Settings: memory work then simply does not
+	 * happen, and what is already remembered stays. One-shot work asks for short cache retention. Undefined when the job is off or no model can answer.
 	 */
-	async function complete(ownerId: string, system: string, prompt: string, maxTokens = 1024): Promise<string | undefined> {
+	async function complete(ownerId: string, system: string, prompt: string, maxTokens = 1024, task: BackgroundTaskId = "memoryNap"): Promise<string | undefined> {
+		if (!(await backgroundTasksOfOwner(ownerId))[task]) return undefined;
 		const models = await refreshCatalog(ownerId);
 		const available = await models.getAvailable().catch(() => []);
 		const utility = asModelRef((await db.read<{ m: unknown }>(ownerId, "SELECT pim_app.runner_utility_model($1) AS m", [ownerId]).catch(() => ({ rows: [] as { m: unknown }[] }))).rows[0]?.m);
 		const wanted = [asModelRef(env.PIM_MEMORY_MODEL), utility, await chosenModel(ownerId), asModelRef(env.PIM_DEFAULT_MODEL)].filter((m): m is ModelRef => m !== null);
 		const model = wanted.map((w) => available.find((a) => a.provider === w.provider && a.id === w.id)).find((m) => m !== undefined);
 		if (!model) return undefined;
-		const call = (span?: TelemetrySpan) => models.completeSimple(model as never, { systemPrompt: system, messages: [{ role: "user", content: prompt, timestamp: now() }] } as never, { maxTokens, ...(span ? { telemetry: span } : {}) } as never);
+		const call = (span?: TelemetrySpan) => models.completeSimple(model as never, { systemPrompt: system, messages: [{ role: "user", content: prompt, timestamp: now() }] } as never, { maxTokens, cacheRetention: "short", ...(span ? { telemetry: span } : {}) } as never);
 		const answer = await (telemetry ? telemetry.background(ownerId, "background", call) : call());
 		const usage = (answer as any)?.usage;
-		await recordCall(ownerId, "background", null, null, `mc_${randomUUID()}`, answer, model);
+		await recordCall(ownerId, "background", null, null, `mc_${randomUUID()}`, answer, model, undefined, task);
 		if ((answer as any)?.stopReason === "error") throw new Error(String((answer as any).errorMessage ?? "The model failed"));
 		return ((answer as any).content as { type: string; text?: string }[]).flatMap((c) => (c.type === "text" ? [c.text ?? ""] : [])).join("").trim();
 	}

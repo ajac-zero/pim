@@ -15,6 +15,7 @@ import { CodexImagesSignIn } from "../codex-images.ts";
 import { compatibleProvider } from "../agent-host.ts";
 import { offeredModels } from "../deployment.ts";
 import { priceOf } from "../model-prices.ts";
+import { BACKGROUND_TASKS, backgroundTasksOf, parseBackgroundTasks, type BackgroundTaskId } from "./utility.ts";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 
 type Env = Record<string, string | undefined>;
@@ -136,6 +137,7 @@ export async function modelSettings(env: Env, app: any, p: any) {
 		workersAi: false,
 		utility: { model: info(utility), default: null, choices },
 		compaction: { model: info(compaction), default: null, choices },
+		backgroundTasks: await backgroundTasksOf(app, p.ownerId),
 		chatgpt: { ...chatgpt, error: null },
 		chatgptImages: await new CodexImagesSignIn(app, env).status(p),
 		providers: [...providers.map((row: any) => ({ ...toWebProvider(row), provider: `${OWN}${row.id}` })), ...shared.map((row: any) => ({ ...toWebProvider(row), shared: true, provider: `${SHARED}${row.id}` }))],
@@ -215,6 +217,31 @@ export function modelRoutes(env: Env): Route[] {
 			if (!changed) throw new NotFoundError("No such chat");
 			return ok({ model: found ?? now.model, override: found });
 		}),
+		// The person's background-task switches (Settings → Model): which side jobs run at all. Each is merged over the choices already stored, so sending one switch leaves the rest as they are; the Gate and the Runner both read the stored choices before a job's first model call.
+		route("PUT", "/api/model/background-tasks", async ({ app, principal, json }) => {
+			const p = await principal();
+			await app.identity.authz.enforce(p, "api:write");
+			const { tasks } = await json();
+			if (tasks === null || typeof tasks !== "object" || Array.isArray(tasks)) throw new BadRequestError("tasks must be an object of switches by name");
+			for (const [name, on] of Object.entries(tasks as Record<string, unknown>)) {
+				if (!(BACKGROUND_TASKS as readonly string[]).includes(name)) throw new BadRequestError(`Unknown background task ${name}`);
+				if (typeof on !== "boolean") throw new BadRequestError(`${name} must be true or false`);
+			}
+			const merged = { ...(await backgroundTasksOf(app, p.ownerId)), ...(tasks as Partial<Record<BackgroundTaskId, boolean>>) };
+			const stored = parseBackgroundTasks(merged);
+			await app.db.owner(p.ownerId, (tx: any) => tx.query("INSERT INTO pim_app.owner_settings (owner_id, key, value) VALUES ($1,'background_tasks',$2) ON CONFLICT (owner_id, key) DO UPDATE SET value = $2", [p.ownerId, JSON.stringify(stored)]));
+			return ok({ tasks: stored });
+		}),
+		// One chat's prompt-cache retention: auto (the workload's, migration 0277), short (5 minutes) or long (1 hour, Anthropic routes); null is auto again. The Runner reads it before the chat's next request.
+		route("PUT", "/api/sessions/:id/cache-retention", async ({ app, principal, params, json }) => {
+			const p = await principal();
+			await app.identity.authz.enforce(p, "api:write");
+			const { retention = null } = await json();
+			if (retention !== null && retention !== "auto" && retention !== "short" && retention !== "long") throw new BadRequestError("retention is auto, short, long, or null for auto");
+			const changed = await app.db.owner(p.ownerId, async (tx: any) => (await tx.query("UPDATE pim_app.conversations SET cache_retention = $2 WHERE public_chat_id::text = $1 AND deleted_at IS NULL", [params[0]!, retention])).rowCount);
+			if (!changed) throw new NotFoundError("No such chat");
+			return ok({ retention: retention ?? "auto" });
+		}),
 		// One chat's thinking level (reasoning effort), for its next turns until it is changed; null goes back to the default. The Runner reads it before the chat's next turn (migration 0722).
 		// A level the chat's model does not take is not refused here, since the model may be its agent's or the default, which only the Runner's catalog settles: it is not used, and the default is.
 		route("PUT", "/api/sessions/:id/thinking", async ({ app, principal, params, json }) => {
@@ -222,9 +249,11 @@ export function modelRoutes(env: Env): Route[] {
 			await app.identity.authz.enforce(p, "api:write");
 			const { level = null } = await json();
 			if (level !== null && !isThinkingLevel(level)) throw new BadRequestError(`level is one of ${THINKING_LEVELS.join(", ")}, or null for the default`);
+			const before = await app.db.owner(p.ownerId, async (tx: any) => (await tx.query("SELECT thinking_level FROM pim_app.conversations WHERE public_chat_id::text = $1 AND deleted_at IS NULL", [params[0]!])).rows[0]?.thinking_level ?? null);
 			const changed = await app.db.owner(p.ownerId, async (tx: any) => (await tx.query("UPDATE pim_app.conversations SET thinking_level = $2 WHERE public_chat_id::text = $1 AND deleted_at IS NULL", [params[0]!, level])).rowCount);
 			if (!changed) throw new NotFoundError("No such chat");
-			return ok({ level });
+			// A changed level changes the request's settings, so the cached prefix the provider already wrote cannot be read back: the next message rewrites it once at full input price. No dollar figure is promised here, because the size of that prefix is the provider's to report.
+			return ok({ level, cacheWarning: before === level ? null : "Changing the thinking level changes this chat's request settings, so its cached prefix cannot be reused: the next message rewrites it once at full input price, then it is warm again." });
 		}),
 		// The saved fallbacks are bare `{ provider, id }` (the cutover carries them so); the web app lists them by name.
 		route("GET", "/api/model/fallbacks", async ({ app, principal }) => {

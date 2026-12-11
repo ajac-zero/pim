@@ -18,10 +18,10 @@ export function cacheHitRatio({ input, cacheRead, cacheWrite }: CallTokens): num
 /** The most turns the history lists. */
 export const MAX_TURN_HISTORY = 50;
 
-export type TurnUsage = { id: string; at: string; model: string; input: number; cacheRead: number; cacheWrite: number; output: number; hitRatio: number | null; cost: number };
+export type TurnUsage = { id: string; at: string; model: string; input: number; cacheRead: number; cacheWrite: number; cacheWrite5m: number; cacheWrite1h: number; output: number; hitRatio: number | null; cost: number };
 
 /** What the ledger returns for a call; the cache columns are null or missing on rows from before they were kept. */
-export type CallRow = { id: string; at: Date | string; model?: string | null; input_tokens?: unknown; output_tokens?: unknown; cache_read_tokens?: unknown; cache_write_tokens?: unknown; cost_microusd?: unknown };
+export type CallRow = { id: string; at: Date | string; model?: string | null; input_tokens?: unknown; output_tokens?: unknown; cache_read_tokens?: unknown; cache_write_tokens?: unknown; cache_write_5m_tokens?: unknown; cache_write_1h_tokens?: unknown; cost_microusd?: unknown };
 
 const count = (value: unknown) => {
 	const n = Number(value ?? 0);
@@ -33,7 +33,8 @@ export function turnHistory(rows: readonly CallRow[], limit = MAX_TURN_HISTORY):
 	return rows
 		.map((r) => {
 			const tokens = { input: count(r.input_tokens), cacheRead: count(r.cache_read_tokens), cacheWrite: count(r.cache_write_tokens) };
-			return { id: r.id, at: new Date(r.at).toISOString(), model: r.model ?? "", ...tokens, output: count(r.output_tokens), hitRatio: cacheHitRatio(tokens), cost: count(r.cost_microusd) / 1e6 };
+			// Rows from before the split was kept carry neither part; the total above still holds.
+			return { id: r.id, at: new Date(r.at).toISOString(), model: r.model ?? "", ...tokens, cacheWrite5m: count(r.cache_write_5m_tokens), cacheWrite1h: count(r.cache_write_1h_tokens), output: count(r.output_tokens), hitRatio: cacheHitRatio(tokens), cost: count(r.cost_microusd) / 1e6 };
 		})
 		.filter((t) => t.input + t.cacheRead + t.cacheWrite + t.output > 0)
 		.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : -1))

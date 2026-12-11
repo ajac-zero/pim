@@ -63,7 +63,7 @@ export type NapOptions = {
 	db: RuntimeDb;
 	/** The application's services, which write the memory. */
 	app: App;
-	complete(ownerId: string, system: string, prompt: string, maxTokens?: number): Promise<string | undefined>;
+	complete(ownerId: string, system: string, prompt: string, maxTokens?: number, task?: "memoryNap" | "memoryTree"): Promise<string | undefined>;
 	env: Record<string, string | undefined>;
 	onError?: (error: unknown) => void;
 };
@@ -87,7 +87,7 @@ export async function napPass(options: NapOptions, failed = new Map<string, numb
 			}
 			let answer: string | undefined = "NOTHING";
 			if (text.length >= MIN_TEXT) {
-				answer = await options.complete(chat.owner_id, SYSTEM, `Chat: ${chat.title ?? "untitled"}\n\n${text}`);
+				answer = await options.complete(chat.owner_id, SYSTEM, `Chat: ${chat.title ?? "untitled"}\n\n${text}`, undefined, "memoryNap");
 				if (!answer) {
 					failed.set(chat.public_chat_id, now + RETRY_AFTER_MS);
 					continue;

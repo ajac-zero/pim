@@ -88,32 +88,47 @@ export class RoutingComputeProvider implements ComputeProvider {
 		throw new ForgeError("invalid", "A routed thread is created by its own provider, never by routing a tag to whichever provider answers");
 	}
 
-	async workspace(handle: ComputeHandle, options?: { quiesceToken?: string }): Promise<Workspace> {
-		const provider = this.providerFor(handle);
-		if (!provider.workspace) throw new ForgeError("workspace_not_running", `Provider ${handle.provider} offers no workspace`);
-		return provider.workspace(handle, options);
-	}
-
 	async exec(handle: ComputeHandle, command: readonly string[], options?: ExecOptions): Promise<ExecResult> {
 		return this.providerFor(handle).exec(handle, command, options);
 	}
 
-	async quiesce(handle: ComputeHandle): Promise<QuiesceHandle> {
-		const provider = this.providerFor(handle);
-		if (!provider.quiesce) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot prove this workspace is idle`);
-		return provider.quiesce(handle);
+	// Optional operations are present only when every registered provider offers them, so callers'
+	// presence checks keep their old meaning for the deployment backend; a handle whose provider
+	// cannot freeze then fails closed inside the delegating call, never silently elsewhere.
+	get workspace(): ComputeProvider["workspace"] {
+		return this.#providers.size > 0 && [...this.#providers.values()].every((p) => p.workspace)
+			? (handle, options) => this.providerFor(handle).workspace!(handle, options)
+			: undefined;
 	}
 
-	async unfreeze(handle: ComputeHandle, quiesce: QuiesceHandle): Promise<void> {
-		const provider = this.resolve(handle.provider);
-		if (!provider?.unfreeze) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot release a freeze`);
-		await provider.unfreeze(handle, quiesce);
+	get quiesce(): ComputeProvider["quiesce"] {
+		return this.#providers.size > 0 && [...this.#providers.values()].every((p) => p.quiesce)
+			? (handle) => {
+					const provider = this.providerFor(handle);
+					if (!provider.quiesce) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot prove this workspace is idle`);
+					return provider.quiesce(handle);
+				}
+			: undefined;
 	}
 
-	async destroySafe(handle: ComputeHandle, quiesce: QuiesceHandle): Promise<void> {
-		const provider = this.resolve(handle.provider);
-		if (!provider?.destroySafe) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot prove this workspace is safe to delete`);
-		await provider.destroySafe(handle, quiesce);
+	get unfreeze(): ComputeProvider["unfreeze"] {
+		return this.#providers.size > 0 && [...this.#providers.values()].every((p) => p.unfreeze)
+			? async (handle, quiesce) => {
+					const provider = this.resolve(handle.provider);
+					if (!provider?.unfreeze) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot release a freeze`);
+					await provider.unfreeze(handle, quiesce);
+				}
+			: undefined;
+	}
+
+	get destroySafe(): ComputeProvider["destroySafe"] {
+		return this.#providers.size > 0 && [...this.#providers.values()].every((p) => p.destroySafe)
+			? async (handle, quiesce) => {
+					const provider = this.resolve(handle.provider);
+					if (!provider?.destroySafe) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot prove this workspace is safe to delete`);
+					await provider.destroySafe(handle, quiesce);
+				}
+			: undefined;
 	}
 
 	async destroy(handle: ComputeHandle): Promise<void> {

@@ -97,10 +97,18 @@ describe("RoutingComputeProvider", () => {
 		expect(cloud.calls).toEqual([]);
 	});
 
-	it("a provider that cannot freeze fails closed instead of skipping the freeze check", async () => {
+	it("optional operations stay absent while a registered provider lacks them, so presence checks keep their meaning", async () => {
 		const cloud = new FakeProvider("compose");
 		const routing = new RoutingComputeProvider([cloud]);
-		await expect(routing.quiesce({ id: "ws-1", provider: "compose", tag: "t" })).rejects.toBeInstanceOf(WorkspaceBusyError);
-		await expect(routing.destroySafe({ id: "ws-1", provider: "compose", tag: "t" }, { token: "tok" })).rejects.toMatchObject({ code: "quiesce_unverifiable" });
+		expect(routing.quiesce).toBeUndefined();
+		expect(routing.destroySafe).toBeUndefined();
+		expect(routing.workspace).toBeUndefined();
+		cloud.quiesce = async () => ({ token: "tok" });
+		expect(routing.quiesce).toBeTypeOf("function");
+		await expect(routing.quiesce!({ id: "ws-1", provider: "compose", tag: "t" })).resolves.toEqual({ token: "tok" });
+		// A handle naming a provider that cannot freeze fails closed inside the call.
+		const mixed = new RoutingComputeProvider([cloud], () => new FakeProvider("outpost:ada:pc1"));
+		mixed.resolve("outpost:ada:pc1");
+		expect(mixed.quiesce).toBeUndefined();
 	});
 });

@@ -10,7 +10,7 @@ export type ComputeSpec = { image?: string; repo?: { url: string; ref: string; b
 	/** How long the sandbox may run from its creation, in minutes, which the host enforces: the person's session limit, or the minutes the month has left. It replaces the limits' own. */
 	wallClockMin?: number | null };
 export type ExecResult = { code: number | null; stdout: string; stderr: string; timedOut?: boolean };
-export type ExecOptions = { cwd?: string; env?: Record<string, string>; timeoutMs?: number; stdin?: string; /** Authorizes inspection/backup commands while the workspace is frozen by `quiesce`. */ quiesceToken?: string };
+export type ExecOptions = { cwd?: string; env?: Record<string, string>; timeoutMs?: number; stdin?: string; /** Authorizes inspection/backup commands while the workspace is frozen by `quiesce`. */ quiesceToken?: string; /** Aborting this kills the command and its whole process tree, promptly; the exec then settles with what it printed. */ signal?: AbortSignal };
 
 /** Provider-side freeze handle tying safe teardown strictly to one idle workspace instance. */
 export type QuiesceHandle = { readonly token: string; readonly instanceId?: string };

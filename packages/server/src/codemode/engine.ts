@@ -297,11 +297,23 @@ function describeCall(call: { target: string; name: string; args?: unknown }): s
 	return `${call.target === "tool" ? "tools." : ""}${call.name}(${JSON.stringify(call.args) ?? ""})`;
 }
 
-/** Translates `__pim_outpost_call(method, target, args)` into a real durable nested `outpost_*` tool call with captured target. */
+/** `mac.coding.<method>` host methods and the `coding_*` tools they become, with the scope's captured device identity attached like any outpost call. */
+const CODING_HOST_METHOD_TO_TOOL: Readonly<Record<string, string>> = {
+	codingStart: "coding_start",
+	codingSteer: "coding_steer",
+	codingInterrupt: "coding_interrupt",
+	codingRunCheck: "coding_run_check",
+	codingCommands: "coding_commands",
+	codingStatus: "coding_inspect",
+	codingStop: "coding_stop",
+	codingDiscardWorkspace: "coding_discard_workspace",
+};
+
+/** Translates `__pim_outpost_call(method, target, args)` into a real durable nested tool call with captured target: an `outpost_*` tool for device methods, a `coding_*` tool for `mac.coding.*`. */
 function normalizeHostCall(made: CodemodeHostCall): CodemodeHostCall {
 	if (made.target !== "global" || made.name !== INTERNAL_OUTPOST_CALL) return made;
 	const [method, target, rawArgs] = Array.isArray(made.args) ? made.args : [];
-	const toolName = typeof method === "string" ? OUTPOST_METHOD_TO_TOOL[method] : undefined;
+	const toolName = typeof method === "string" ? (OUTPOST_METHOD_TO_TOOL[method] ?? CODING_HOST_METHOD_TO_TOOL[method]) : undefined;
 	if (!toolName) return made; // Let callGlobal reject cleanly with an error.
 	const argsObj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
 	return {
@@ -1233,7 +1245,8 @@ class PimCodemodeCall {
 			const [raw] = args;
 			if (typeof raw !== "string") throw new Error("describeTool() expects a tool name");
 			const stripped = raw.startsWith("outpost.") ? raw.slice("outpost.".length) : raw;
-			const mapped = OUTPOST_METHOD_TO_TOOL[stripped] ?? raw;
+			const codingMethod = stripped.startsWith("coding.") ? stripped.slice("coding.".length) : null;
+			const mapped = OUTPOST_METHOD_TO_TOOL[stripped] ?? (codingMethod ? CODING_HOST_METHOD_TO_TOOL[`coding${codingMethod[0]?.toUpperCase() ?? ""}${codingMethod.slice(1)}`] : undefined) ?? raw;
 			return tools.find((tool) => tool.name === mapped || tool.jsName === mapped || tool.name === raw || tool.jsName === raw)?.description;
 		}
 		if (call.name === "describeNamespace") {

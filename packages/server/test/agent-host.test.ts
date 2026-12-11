@@ -573,6 +573,22 @@ real("the default agent host", () => {
 		expect(output).toBeDefined();
 		expect(tests).toBe("It hasn't run any tests.");
 		expect(nameless).toMatch(/Say which coding thread/);
+		// Inspection never executes: a command with the tests view is refused with the explicit check tool named,
+		// and nothing is recorded as run.
+		const runsBefore = (await d.stack.admin.query("SELECT count(*) c FROM pim_forge.forge_test_runs WHERE thread_id = $1", [threads[0].thread_id])).rows[0].c;
+		const withCommand = await inspect({ thread: threads[0].thread_id, view: "tests", command: ["pnpm", "test"] });
+		expect(withCommand).toMatch(/coding_inspect never runs commands/);
+		expect(withCommand).toContain("coding_run_check");
+		expect((await d.stack.admin.query("SELECT count(*) c FROM pim_forge.forge_test_runs WHERE thread_id = $1", [threads[0].thread_id])).rows[0].c).toBe(runsBefore);
+		// The structured command record reads back (empty here: this thread has run nothing), and an explicit check
+		// is refused where no workspace runs, recording nothing.
+		await say("which commands?", toolUse(fauxToolCall("coding_commands", { thread: threads[0].thread_id })));
+		expect(JSON.parse((await results("coding_commands")).at(-1)!)).toMatchObject({ thread_id: threads[0].thread_id, commands: [], total: 0 });
+		await say("run the tests", toolUse(fauxToolCall("coding_run_check", { thread: threads[0].thread_id, command: ["pnpm", "test"] })));
+		expect((await results("coding_run_check")).at(-1)).toMatch(/workspace/);
+		expect((await d.stack.admin.query("SELECT count(*) c FROM pim_forge.forge_test_runs WHERE thread_id = $1", [threads[0].thread_id])).rows[0].c).toBe(runsBefore);
+		await say("interrupt it", toolUse(fauxToolCall("coding_interrupt", { thread: threads[0].thread_id })));
+		expect(JSON.parse((await results("coding_interrupt")).at(-1)!)).toMatchObject({ thread_id: threads[0].thread_id, interrupted: true });
 		// The supported steer surface can revoke an existing PR grant without starting a turn or replacing the workspace.
 		const grantedPr = { repo: REPO, number: 57, branch: "existing-layout", grantedBy: ownerId };
 		await d.stack.admin.query("UPDATE pim_forge.forge_threads SET pull_request_grant = $2 WHERE thread_id = $1", [threads[0].thread_id, grantedPr]);
@@ -605,10 +621,29 @@ real("the default agent host", () => {
 		await say("start another", toolUse(fauxToolCall("coding_start", { task: "A second one", repo: REPO, profile: pi })));
 		const second = (await d.stack.admin.query("SELECT thread_id FROM pim_forge.forge_threads WHERE owner_id = $1 AND task = 'A second one'", [ownerId])).rows[0].thread_id as string;
 		await say("end it", toolUse(fauxToolCall("coding_stop", { thread: second, archive: true })));
-		expect(JSON.parse((await results("coding_stop")).at(-1)!)).toEqual({ thread_id: second, status: "archived" });
+		expect(JSON.parse((await results("coding_stop")).at(-1)!)).toEqual({ thread_id: second, status: "archived", workspace_retained: true });
+		// A scoped call (bound to one outpost) against this cloud thread is refused at the tool boundary on the
+		// canonical ref — thread_id alone included — before anything runs or mutates; execution tools fail
+		// closed on the unconnected fabricated device first, and equally mutate nothing.
+		const fakeScope = { outpostId: "pc-fake-mac", incarnation: "inc-fake-1", label: "Fake Mac" };
+		const inboxCount = async (t: string) => Number((await d.stack.admin.query("SELECT count(*) c FROM pim_forge.forge_inbox WHERE thread_id = $1", [t])).rows[0].c);
+		await say("scoped inspect by thread_id", toolUse(fauxToolCall("coding_inspect", { thread_id: id, __outpost: fakeScope })));
+		expect((await results("coding_inspect")).at(-1)).toMatch(/placed in the cloud, not on the outpost this scope is bound to/);
+		await say("scoped commands with disagreeing spellings", toolUse(fauxToolCall("coding_commands", { thread_id: id, thread: second, __outpost: fakeScope })));
+		expect((await results("coding_commands")).at(-1)).toMatch(/name different coding threads/);
+		const inboxBefore = await inboxCount(id);
+		await say("scoped steer by thread_id", toolUse(fauxToolCall("coding_steer", { thread_id: id, text: "scoped steer must not land", __outpost: fakeScope })));
+		expect((await results("coding_steer")).at(-1)).toMatch(/no longer connected as it was when this was asked/);
+		expect(await inboxCount(id)).toBe(inboxBefore);
+		await say("scoped pull request grant", toolUse(fauxToolCall("coding_steer", { thread_id: id, update_pull_request: 57, __outpost: fakeScope })));
+		expect((await results("coding_steer")).at(-1)).toMatch(/no longer connected as it was when this was asked/);
+		expect((await d.stack.admin.query("SELECT pull_request_grant FROM pim_forge.forge_threads WHERE thread_id = $1", [id])).rows[0].pull_request_grant).toBeNull();
+		await say("scoped steer with disagreeing spellings", toolUse(fauxToolCall("coding_steer", { thread_id: id, thread: second, text: "must not land either", __outpost: fakeScope })));
+		expect((await results("coding_steer")).at(-1)).toMatch(/no longer connected as it was when this was asked|name different coding threads/);
+		expect(await inboxCount(id)).toBe(inboxBefore);
 		// A person's push, pull request and merge are their own act (the app's routes, gated by their own permissions): an agent has no tool for any of them.
 		const registered = ((await import("../src/agent-tools.ts")).pimExtensions({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).flatMap((e) => e.tools ?? []) as unknown as { name: string }[]).map((t) => t.name);
-		expect(registered.filter((n) => /^coding_/.test(n)).sort()).toEqual(["coding_inspect", "coding_start", "coding_steer", "coding_stop"]);
+		expect(registered.filter((n) => /^coding_/.test(n)).sort()).toEqual(["coding_commands", "coding_discard_workspace", "coding_inspect", "coding_interrupt", "coding_run_check", "coding_start", "coding_steer", "coding_stop"]);
 	}, 120_000);
 	it("shows a person the push, pull request or merge Forge needs them to approve when they ask for it in the app, and carries their answer back to it", async () => {
 		const id = (await d.stack.admin.query("SELECT thread_id FROM pim_forge.forge_threads WHERE owner_id = $1", [ownerId])).rows[0].thread_id as string;

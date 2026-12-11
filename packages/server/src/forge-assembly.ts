@@ -225,7 +225,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 			: undefined,
 	});
 	const ampConfigured = opts.ampConfigured ?? vault !== null;
-	const forge = new Forge({ db, store, authz, scheduler, credentials, git, objects: objects as never, orbs: wiring ? ampOrbClients(wiring) : () => null, compute, ampConfigured, promoteOnRelease: !opts.scoped, ...(opts.deferTeardown ? { deferTeardown: true } : {}) });
+	const forge = new Forge({ db, store, authz, scheduler, credentials, git, objects: objects as never, orbs: wiring ? ampOrbClients(wiring) : () => null, compute, ampConfigured, promoteOnRelease: !opts.scoped, ...(opts.deferTeardown ? { deferTeardown: true } : {}), ...(opts.outposts ? { outposts: opts.outposts } : {}) });
 	return { forge, store, authz, scheduler, credentials, db, worker, stalls: new StallSupervisor(db, store, clock), compute, defaultProvider: defaultCompute?.id ?? null, outpostWorkspaceFor, outposts: opts.outposts ?? null, models, workspaces, git, gitUpstream, gitea, vault, ampConfigured, env };
 }
 

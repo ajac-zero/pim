@@ -10,7 +10,7 @@ const registered = tools.map((t) => t.name);
 
 describe("the tools of a Pim agent", () => {
 	it("has one tool to read a coding thread, one to stop it, and none to push, open a pull request or merge", () => {
-		expect(registered.filter((n) => n.startsWith("coding_")).sort()).toEqual(["coding_inspect", "coding_start", "coding_steer", "coding_stop"]);
+		expect(registered.filter((n) => n.startsWith("coding_")).sort()).toEqual(["coding_commands", "coding_discard_workspace", "coding_inspect", "coding_interrupt", "coding_run_check", "coding_start", "coding_steer", "coding_stop"]);
 		const description = tools.find((t) => t.name === "coding_start")!.description;
 		expect(description).toContain("it pushes its own branch and opens its own pull request");
 		expect(description).toContain("You may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.");
@@ -52,6 +52,6 @@ describe("the tools of a Pim agent", () => {
 	it("gives a coding thread's own agent, in its workspace, no trigger, delegation or agent-management tool", () => {
 		const names = createCodingTools({} as never).map((t) => (t as unknown as { name: string }).name);
 		expect(names.length).toBeGreaterThan(0);
-		for (const hidden of [...WORKER_HIDDEN, "coding_start", "coding_steer", "coding_inspect", "coding_stop"]) expect(names).not.toContain(hidden);
+		for (const hidden of [...WORKER_HIDDEN, "coding_start", "coding_steer", "coding_inspect", "coding_stop", "coding_commands", "coding_discard_workspace", "coding_interrupt", "coding_run_check"]) expect(names).not.toContain(hidden);
 	});
 });

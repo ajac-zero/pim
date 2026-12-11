@@ -50,8 +50,19 @@ export type HarnessEvent =
 	| { readonly type: "delta"; readonly kind: "text" | "thinking"; readonly text: string }
 	/** A complete assistant message, with its usage when the CLI reports one; `messageId` names the model response it is part of. */
 	| { readonly type: "assistant"; readonly message: AssistantMessage; readonly messageId: string | null }
-	/** Results of tool calls the assistant made; `exitCode` when the CLI reports a shell command's own. */
-	| { readonly type: "tool_result"; readonly message: ToolResultMessage; readonly exitCode?: number | null }
+	/**
+	 * Results of tool calls the assistant made; `exitCode` when the CLI reports a shell command's own.
+	 * `command` and `cwd` are the shell command's, when the CLI's result says them. `startedAt`, `endedAt` and
+	 * `durationMs` are the CLI's own event timestamps and their difference, when it emits them (Muse Code's
+	 * session log does); a harness that doesn't leaves them null — unknown, never a guessed zero.
+	 */
+	| { readonly type: "tool_result"; readonly message: ToolResultMessage; readonly exitCode?: number | null; readonly command?: string | null; readonly cwd?: string | null; readonly startedAt?: number | null; readonly endedAt?: number | null; readonly durationMs?: number | null }
+	/**
+	 * A tool call started, before its result exists: `at` is the harness log's own time for the start event
+	 * when it carries one (Muse Code does), else null. Carries the call id so durable command telemetry can
+	 * open the command's record at its true start and an interrupt can finalize it while it runs.
+	 */
+	| { readonly type: "tool_started"; readonly callId: string; readonly at: number | null }
 	/**
 	 * The tokens of the CLI's whole session so far, from a CLI that doesn't
 	 * report each model response's: Codex reports the session's, Mistral Vibe

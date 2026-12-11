@@ -1,5 +1,6 @@
 // The Forge facade: one authorized surface for REST (`/api/coding/**`) and agent tools (`coding_*`). Both call these methods with an Actor, so a route and a tool can't disagree about who may do what.
-import { randomUUID } from "node:crypto";
+import { redact } from "@pim/shared/redact";
+import { createHash, randomUUID } from "node:crypto";
 import { NO_ENVIRONMENT } from "@pim/coding/environment-cache";
 import { type OrbClient } from "@pim/coding/orb/types";
 import { pageTranscript, transcriptOutput } from "@pim/coding/transcript";
@@ -37,6 +38,8 @@ export type ForgeConfig = {
 	compute: ComputeProvider | null;
 	/** Whether this deployment holds an Amp credential at all. */
 	ampConfigured: boolean;
+	/** The actor's paired outposts with live coding readiness, from the process that holds their connections (the Gate, or the Runner over its bus); absent where this process cannot list them, in which case an already-registered destination pool row is the authority. */
+	outposts?: (actor: { ownerId: string; role: string }) => Promise<OutpostDestinationInfo[]>;
 	/** Whether freeing a slot also admits the next waiters. False for a Forge scoped to one owner (the Gate's), which can't see theirs; the worker's sweep does it. */
 	promoteOnRelease?: boolean;
 	/** Where the checkout is in a sandbox; `repo` under the workspace's root (`/workspace/repo`), where `prepareCheckout` makes it, unless given. */
@@ -50,10 +53,19 @@ export type ForgeConfig = {
 	deferTeardown?: boolean;
 };
 
-/** A thread as a person or an agent reads it: the row without what signs its credentials or says who steps it. */
-export type ThreadView = Omit<ThreadRow, "gatewayNonce" | "leaseHolder"> & { capabilities: ReturnType<typeof capabilitiesOf> };
+/** One paired outpost as destinations read it: live state and why it cannot run a thread yet, when it cannot. */
+export type OutpostDestinationInfo = { computerId: string; name: string; online: boolean; platform: string; supportsCoding: boolean; blockedReason: string | null };
 
-export type StartRequest = { operationId: string; harness?: Harness; task: string; repo: string; ref?: string; chatId?: string; budgetUsd?: number | null; pool?: string; /** Pins to this sandbox provider's first usable pool instead of naming one. */ provider?: string; /** The model it runs on; required, as { providerId, model } (`provider` is accepted for `providerId`). */ profile?: object; /** A thread of the same person that this one continues from. */ parent?: string };
+/** The pool id an outpost registers under: deterministic, so registering the same computer twice is the same pool. */
+export const outpostPoolId = (computerId: string): string => `outpost-${createHash("sha256").update(computerId).digest("hex").slice(0, 16)}`;
+
+/** What a thread is waiting on, as far as anyone honestly knows: capacity (its pool is full), provisioning (its workspace is being made), model or command (a turn is under way; which of the two a harness that does not say leaves `unknown`, never a guess), input (it waits for the person, a login included), or none. */
+export type ThreadWaiting = { kind: "capacity" | "provisioning" | "model" | "command" | "input" | "unknown" | "none" };
+
+/** A thread as a person or an agent reads it: the row without what signs its credentials or says who steps it. */
+export type ThreadView = Omit<ThreadRow, "gatewayNonce" | "leaseHolder"> & { capabilities: ReturnType<typeof capabilitiesOf>; waiting: ThreadWaiting };
+
+export type StartRequest = { operationId: string; harness?: Harness; task: string; repo: string; ref?: string; chatId?: string; budgetUsd?: number | null; pool?: string; /** Pins to this sandbox provider's first usable pool instead of naming one. */ provider?: string; /** The model it runs on; required, as { providerId, model } (`provider` is accepted for `providerId`). */ profile?: object; /** A thread of the same person that this one continues from. */ parent?: string; /** Runs on this paired outpost of the actor's (by computer id): the destination is registered idempotently and the placement persisted, so the thread stays on that machine. Never falls back to a hosted pool. */ computerId?: string; /** The outpost connection incarnation captured when the caller scoped to the device; persisted with the placement for the record. Liveness is revalidated by the caller before execution. */ outpostIncarnation?: string };
 export type ThreadDiff = { source: "workspace" | "orb"; diff: string; unpushedOrb: boolean; since: string | null; head: string | null; truncated: boolean; /** Set when the live checkout lacked the requested commit and a capped DB diff fallback was returned instead (partial forensic record, not full recovery). */ fallback?: "stored_diff" };
 export type Gated<T> = ({ status: "done" } & T) | { status: "approval_required"; approvalId: string };
 
@@ -88,7 +100,50 @@ export async function openThreadPullRequest(c: { git: GitHost; store: ForgeStore
 }
 
 export class Forge {
+	/** Bounded operations (checks) this process is running, by execution operation id: an abort signals theirs, stopping the command process group in this process; the durable poll in runCheck covers another process. */
+	readonly boundedAborts = new Map<string, { threadId: string; controller: AbortController; done: Promise<void> }>();
+
+	/** Stamps a fresh durable cancel generation on the thread: what a bounded operation in any process polls to learn it must stop. One stamp, used by abort, archive and discard alike. */
+	private async stampCancel(q: { query(text: string, params?: unknown[]): Promise<unknown> }, threadId: string): Promise<void> {
+		await q.query("update pim_forge.forge_threads set provisioning = coalesce(provisioning, '{}'::jsonb) || jsonb_build_object('cancelRequestedAt', $2::text) where thread_id = $1", [threadId, `${this.c.scheduler.clock()}:${randomUUID()}`]);
+	}
+
+	/** Signals and stamps cancellation for a thread's bounded operations: in-process ones stop at once, others see the stamp. */
+	private signalCancel(threadId: string): void {
+		for (const op of this.boundedAborts.values()) if (op.threadId === threadId) op.controller.abort();
+	}
+
+	/**
+	 * Waits (bounded) until no bounded operation of the thread still owns execution: this process's checks via
+	 * their done promises, other processes' via their durable operation rows disappearing as they release. On
+	 * timeout the operations keep their ownership and the slot — releasing underneath a live command is never
+	 * the fallback; the sweep reconciles what is genuinely dead.
+	 */
+	private async drainBoundedOps(threadId: string): Promise<void> {
+		const local = [...this.boundedAborts.values()].filter((op) => op.threadId === threadId).map((op) => op.done);
+		if (local.length) await Promise.race([Promise.allSettled(local), new Promise((r) => setTimeout(r, 30_000))]);
+		const deadline = Date.now() + 30_000;
+		for (;;) {
+			const remaining = Number((await this.c.db.query<Row>("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1 and kind <> 'admit'", [threadId])).rows[0]!.c);
+			if (remaining === 0 || Date.now() >= deadline) return;
+			await new Promise((r) => setTimeout(r, 100));
+		}
+	}
+
 	constructor(private readonly c: ForgeConfig) {}
+
+	/** A scoped call bound to one outpost may only touch a thread placed on that very computer. A cloud-placed thread mismatches any outpost scope, and an outpost thread mismatches any other computer. Checked before any effect. */
+	private assertPlacement(t: Pick<ThreadRow, "placement">, expectedComputerId?: string): void {
+		if (!expectedComputerId) return;
+		const actual = t.placement?.computerId;
+		if (actual === expectedComputerId) return;
+		throw new ForgeError("invalid", actual ? `This thread is placed on a different outpost (${actual}), not the one this scope is bound to; nothing was done` : "This thread is placed in the cloud, not on the outpost this scope is bound to; nothing was done");
+	}
+
+	/** This Forge with a live outpost listing for destination registration, for a surface (the REST handler) that holds the listing itself rather than the assembly. */
+	withOutposts(outposts: NonNullable<ForgeConfig["outposts"]>): Forge {
+		return new Forge({ ...this.c, outposts });
+	}
 
 	/** This Forge as one owner's requests see it: every query runs under that owner's row-level security scope (see `scopedDb`). */
 	scopedTo(ownerId: string): Forge {
@@ -159,6 +214,31 @@ export class Forge {
 		return this.c.authz.check(actor, permission, { repo: t.repo, pool: t.placement?.pool ?? null });
 	}
 
+	/**
+	 * Registers one of the actor's paired outposts as a coding destination, idempotently: the same computer always
+	 * lands on the same pool row, owned by them. This is the one registration path the web picker and an agent's
+	 * scoped start share. Validated here, every time: the outpost is theirs, online, and offers coding workspaces
+	 * now. Where this process cannot list outposts, an already-registered pool row owned by the actor is the
+	 * authority, and anything else is refused rather than trusted.
+	 */
+	async registerDestination(actor: Actor, computerId: string): Promise<{ poolId: string; computerId: string; name: string }> {
+		if (actor.role === "guest") throw new ForbiddenError("coding", "guests can't use coding threads");
+		const poolId = outpostPoolId(computerId);
+		if (this.c.outposts) {
+			const found = (await this.c.outposts({ ownerId: actor.ownerId, role: actor.role })).find((o) => o.computerId === computerId);
+			if (!found) throw new ForgeError("not_found", "No paired outpost of yours has that id");
+			if (!found.online) throw new ForgeError("invalid", `${found.name} is offline, so no coding thread can start there now`);
+			if (!found.supportsCoding) throw new ForgeError("invalid", found.blockedReason ?? `${found.name} cannot run coding threads yet`);
+			await this.c.scheduler.upsertPool({ poolId, provider: "outpost", size: 4, priority: 100, enabled: true, ownerId: actor.ownerId, computerId });
+			return { poolId, computerId, name: found.name };
+		}
+		const dest = await this.c.scheduler.poolDestination(poolId);
+		if (!dest || dest.ownerId !== actor.ownerId || dest.computerId !== computerId || dest.provider !== "outpost" || !dest.enabled) {
+			throw new ForgeError("not_found", "No paired outpost of yours has that id");
+		}
+		return { poolId, computerId, name: computerId };
+	}
+
 	async start(actor: Actor, req: StartRequest): Promise<{ threadId: string; created: boolean; harness: Harness }> {
 		const harness = req.harness ?? "pi";
 		if (!(HARNESSES as readonly string[]).includes(harness)) throw new ForgeError("invalid", `Unknown harness ${harness}`);
@@ -166,6 +246,15 @@ export class Forge {
 		if (typeof req.operationId !== "string" || !req.operationId || req.operationId.length > 200) throw new ForgeError("invalid", "A coding thread needs an operationId");
 		if (!repoName(req.repo)) throw new ForgeError("invalid", `Not a repository: ${req.repo}`);
 		if (harness === "amp" && ((req.pool && req.pool !== "orbs") || (req.provider && !["orbs", "amp-http"].includes(req.provider)))) throw new ForgeError("invalid", "Amp threads run in orbs, not in a pool");
+		// A scoped start on the person's own outpost: validated and registered here, never falling back to a hosted
+		// pool. Vendor-cloud harnesses (Amp Orbs) have no workspace of their own to run in, so they are refused with
+		// the way out named instead of silently landing in the cloud.
+		if (req.computerId) {
+			if (req.pool || req.provider) throw new ForgeError("invalid", "A thread started on your outpost cannot also name a pool or provider");
+			if (!capabilitiesOf(harness).needsWorkspace) throw new ForgeError("invalid", `${harness} runs in its vendor's cloud (Amp Orbs) and cannot run on your outpost; start it explicitly in the cloud, or choose a harness that runs in a workspace (pi, claude-code, codex, antigravity, muse, mistral-vibe)`);
+			await this.registerDestination(actor, req.computerId);
+			req = { ...req, pool: outpostPoolId(req.computerId) };
+		}
 		// Pinned to a pool by id, or to a provider's first usable pool. An outpost pool belongs to its owner: another person's pool is refused here, before any placement is persisted.
 		const pool = harness === "amp" ? undefined : (req.pool ?? (req.provider ? ((await this.c.scheduler.choosePool({ provider: req.provider, ownerId: actor.ownerId, allowOutpost: req.provider === "outpost" })) ?? undefined) : undefined));
 		if (harness !== "amp" && !req.pool && req.provider && !pool) throw new ForgeError("invalid", `No usable sandbox pool of provider ${req.provider}`);
@@ -187,7 +276,7 @@ export class Forge {
 		if (created) {
 			await this.c.store.locked(thread.threadId, async (q) => {
 				// The destination (pool, provider and, on an outpost, which paired computer) is persisted before the start input is queued, so every later step runs where the thread was placed.
-				if (pool) await this.c.store.patch(q, thread.threadId, { placement: { pool, provider: destination?.provider ?? req.provider ?? "", ...(destination?.computerId ? { computerId: destination.computerId } : {}) } });
+				if (pool) await this.c.store.patch(q, thread.threadId, { placement: { pool, provider: destination?.provider ?? req.provider ?? "", ...(destination?.computerId ? { computerId: destination.computerId } : {}), ...(req.computerId && req.outpostIncarnation ? { incarnation: req.outpostIncarnation } : {}) } });
 				if (harness !== "amp") await this.c.store.enqueueInbox(q, thread.threadId, req.operationId, "start", { prompt: req.task });
 				await this.c.store.emit(q, "projection", `created:${thread.threadId}`, thread.threadId, { type: "coding.created", threadId: thread.threadId, harness });
 			});
@@ -244,8 +333,9 @@ export class Forge {
 	 * Readies the thread's environment again in its own sandbox, between turns: the repository's setup runs once more (the page's Retry, `coding_steer` with `retry_environment`). A thread on Amp has no sandbox of
 	 * Pim's, so no environment.
 	 */
-	async rebuildEnvironment(actor: Actor, ref: string): Promise<{ queued: boolean }> {
+	async rebuildEnvironment(actor: Actor, ref: string, o: { expectedComputerId?: string } = {}): Promise<{ queued: boolean }> {
 		const t = await this.own(actor, ref);
+		this.assertPlacement(t, o.expectedComputerId);
 		await this.allow(actor, "coding:steer", t);
 		if (t.state === "archived") throw new ForgeError("archived", "This thread is archived");
 		if (capabilitiesOf(t.harness).family === "remote-orb") throw new ForgeError("conflict", "This thread runs on Amp, which keeps no environment of Pim's to rebuild");
@@ -303,17 +393,24 @@ export class Forge {
 		return { repo: name, setupScript: r?.setup_script ?? "", updatedAt: r ? new Date(r.updated_at).getTime() : null };
 	}
 
-	async status(actor: Actor, ref: string): Promise<ThreadView> {
+	async status(actor: Actor, ref: string, o: { expectedComputerId?: string } = {}): Promise<ThreadView> {
 		const { gatewayNonce: _nonce, leaseHolder: _holder, ...t } = await this.own(actor, ref);
-		return { ...t, capabilities: capabilitiesOf(t.harness) };
+		this.assertPlacement(t, o.expectedComputerId);
+		// What it waits on, only as far as its state honestly says: a running turn may be waiting on its model or on
+		// a command, and a harness that does not say which leaves it `unknown` rather than guessing.
+		const waiting: ThreadWaiting = {
+			kind: t.state === "queued" ? "capacity" : t.state === "provisioning" ? "provisioning" : t.state === "waiting_input" ? "input" : t.state === "running" ? "unknown" : "none",
+		};
+		return { ...t, capabilities: capabilitiesOf(t.harness), waiting };
 	}
 
 	/**
 	 * Sends the thread something to do. A thread between turns starts a new turn with it; one that failed, or waits for the person, goes on with it. During a turn it is read after the current step (pi) or is the next turn (a vendor CLI),
 	 * and with `interrupt` it stops the turn and starts on it at once. An Amp thread can't be cut short: its steer is queued at the remote.
 	 */
-	async steer(actor: Actor, ref: string, text: string, operationId: string, o: { interrupt?: boolean } = {}): Promise<{ queued: boolean }> {
+	async steer(actor: Actor, ref: string, text: string, operationId: string, o: { interrupt?: boolean; expectedComputerId?: string } = {}): Promise<{ queued: boolean }> {
 		const t = await this.own(actor, ref);
+		this.assertPlacement(t, o.expectedComputerId);
 		await this.allow(actor, "coding:steer", t);
 		if (t.state === "archived") throw new ForgeError("archived", "This thread is archived");
 		if (t.state === "failed" && t.stateReason === "budget" ) throw new ForgeError("budget_spent", "The thread's budget is spent");
@@ -329,8 +426,9 @@ export class Forge {
 	}
 
 	/** Grants or revokes one existing PR head without touching the sandbox, checkout, original branch or credential nonce. */
-	async authorizePullRequest(actor: Actor, ref: string, number: number | null): Promise<Gated<{ pullRequestGrant: ThreadRow["pullRequestGrant"] }>> {
+	async authorizePullRequest(actor: Actor, ref: string, number: number | null, o: { expectedComputerId?: string } = {}): Promise<Gated<{ pullRequestGrant: ThreadRow["pullRequestGrant"] }>> {
 		const t = await this.own(actor, ref);
+		this.assertPlacement(t, o.expectedComputerId);
 		await this.allow(actor, "coding:steer", t);
 		if (t.state === "archived") throw new ForgeError("archived", "This thread is archived");
 		if (t.harness === "amp") throw new ForgeError("unsupported", "Amp pushes with its own credentials, not this broker");
@@ -371,13 +469,19 @@ export class Forge {
 	}
 
 	/** Stops the turn: `requested` at once, `cancelled` once the work has really stopped, `cancel_uncertain` when the remote can't say. Credentials die immediately. */
-	async abort(actor: Actor, ref: string): Promise<{ cancelState: ThreadRow["cancelState"] }> {
+	async abort(actor: Actor, ref: string, o: { expectedComputerId?: string } = {}): Promise<{ cancelState: ThreadRow["cancelState"] }> {
 		const t = await this.own(actor, ref);
+		this.assertPlacement(t, o.expectedComputerId);
 		await this.allow(actor, "coding:abort", t);
+		// Bounded operations this process runs (checks) stop with the thread: their signals kill the command tree.
+		this.signalCancel(t.threadId);
 		await this.c.store.locked(t.threadId, async (q) => {
 			await this.c.store.patch(q, t.threadId, { cancel_state: "requested" });
+			await this.stampCancel(q, t.threadId);
 			await this.c.store.revokeCredentials(q, t.threadId);
 			await q.query("delete from pim_forge.forge_inbox where thread_id = $1 and status = 'pending'", [t.threadId]);
+			// In-flight command records end here, cancelled, so the telemetry never leaves a command running forever.
+			await this.c.store.cancelRunningCommands(q, t.threadId);
 		});
 		// A worker stepping the thread stops its turn at once; one that isn't told finds out on its next look at the thread.
 		await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
@@ -391,6 +495,74 @@ export class Forge {
 			if (state === "cancelled" && cur.state === "running") await this.c.store.setState(q, t.threadId, "idle", "aborted");
 		});
 		return { cancelState: state };
+	}
+
+	/**
+	 * Interrupts the thread: stops the turn under way (and every command it runs, descendants included — the
+	 * harness's own signal goes to its whole process tree) and drops what was waiting to run next, keeping the
+	 * workspace, branch and session so the thread goes on from exactly where it was placed. This is not archive
+	 * and not deletion: `steer` or `continueThread` resumes it on the same device. With `text`, the interruption
+	 * and the new instruction land together, as `steer` with `interrupt` does.
+	 */
+	async interrupt(actor: Actor, ref: string, o: { text?: string; operationId?: string; expectedComputerId?: string } = {}): Promise<{ cancelState: ThreadRow["cancelState"]; queued: boolean }> {
+		const t = await this.own(actor, ref);
+		this.assertPlacement(t, o.expectedComputerId);
+		await this.allow(actor, "coding:abort", t);
+		if (t.state === "archived") throw new ForgeError("archived", "This thread is archived");
+		const { cancelState } = await this.abort(actor, ref, { expectedComputerId: o.expectedComputerId });
+		if (!o.text) return { cancelState, queued: false };
+		if (!o.operationId) throw new ForgeError("invalid", "Interrupting with text needs an operationId");
+		const { queued } = await this.steer(actor, ref, o.text, o.operationId, { interrupt: true, expectedComputerId: o.expectedComputerId });
+		return { cancelState, queued };
+	}
+
+	/**
+	 * Explicitly discards a thread's workspace files: archive first (transcript, diffs and recorded checks stay
+	 * readable), then delete the workspace. Separate from archive, which retains the source, and never implied by
+	 * it: on an outpost this deletes the person's own files, so it needs the abort grant like stopping a thread.
+	 */
+	async discardWorkspace(actor: Actor, ref: string, o: { expectedComputerId?: string } = {}): Promise<{ threadId: string; status: ThreadRow["state"]; workspace: "discarded" | "pending" | "retained" }> {
+		const t = await this.own(actor, ref);
+		this.assertPlacement(t, o.expectedComputerId);
+		await this.allow(actor, "coding:abort", t);
+		if (t.state !== "archived") await this.archive(actor, ref, { discardUnsaved: true });
+		else if (t.workspaceRef && !t.computeTornDownAt) await this.archive(actor, ref, { discardUnsaved: true });
+		const after = await this.c.store.get(t.threadId);
+		if (!after) throw new ForgeError("not_found", "This thread is archived");
+		// Report the workspace's actual state, never success before deletion happened: discarded only once it is
+		// gone, pending while a deferred discard is flagged for the sweep, retained if teardown was refused.
+		const workspace = !after.workspaceRef || after.computeTornDownAt ? "discarded" : after.provisioning?.discardUnsaved ? "pending" : "retained";
+		return { threadId: after.threadId, status: after.state, workspace };
+	}
+
+	/** A thread's recorded commands, one page at a time (oldest first; `after` is the last seq read), newest status filters included. Structured values throughout: unknown timings stay null. */
+	async commands(actor: Actor, ref: string, o: { after?: number; limit?: number; status?: string; expectedComputerId?: string } = {}) {
+		const t = await this.own(actor, ref);
+		this.assertPlacement(t, o.expectedComputerId);
+		const page = await this.c.store.commands(t.threadId, o);
+		return {
+			thread_id: t.threadId,
+			commands: page.commands.map((c) => ({
+				command_id: c.commandId,
+				turn: c.turnOperation,
+				kind: c.kind,
+				command: c.command || null,
+				cwd: c.cwd,
+				destination: c.destination,
+				workspace_id: c.workspaceId,
+				status: c.status,
+				exit_code: c.exitCode,
+				started_at: c.startedAt ? new Date(c.startedAt).toISOString() : null,
+				ended_at: c.endedAt ? new Date(c.endedAt).toISOString() : null,
+				duration_ms: c.durationMs,
+				output_ref: c.outputRef,
+				output: c.output,
+				meta: c.meta,
+				seq: c.seq,
+			})),
+			total: page.total,
+			next_after: page.commands.length ? page.commands.at(-1)!.seq : (o.after ?? 0),
+		};
 	}
 
 	private async cancelOrb(client: OrbClient | null, orbId: string): Promise<ThreadRow["cancelState"]> {
@@ -545,21 +717,124 @@ export class Forge {
 		return { source: kept?.source ?? "workspace", diff: kept?.diff ?? "", unpushedOrb: kept?.unpushed_orb ?? false, since: meta.since ?? null, head: meta.head ?? null, truncated: meta.truncated ?? false };
 	}
 
-	/** Runs a command in the thread's checkout (its tests, say) while holding a durable operation-lifetime workspace pin so no reaper or teardown can quiesce or destroy the workspace mid-command. */
-	async runTests(actor: Actor, ref: string, command: string[]) {
+	/**
+	 * Runs a check explicitly in the thread's checkout (its tests, say) while holding a durable operation-lifetime
+	 * workspace pin so no reaper or teardown can quiesce or destroy the workspace mid-command. This is the only
+	 * execution a check makes: reading recorded checks never runs anything. The run is recorded as a command with
+	 * its real start, end and duration, on the thread's own placement (an outpost thread's check runs on that
+	 * outpost or not at all, through the routed compute its workspace handle names).
+	 */
+	/**
+	 * Takes execution admission for one bounded operation (a check, a push or merge) on a retained workspace whose
+	 * slot was released when its last turn ended: atomically, on its persisted placement, never by queueing or
+	 * moving it. True when this call took the slot (the caller releases it when the operation ends); false when
+	 * the slot was already held (a turn is under way) or the pool is the owner's outpost, where no hosted
+	 * admission exists. A full pool refuses the operation with its workspace untouched.
+	 */
+	private async acquireExecution(t: ThreadRow, kind: string, genAtEntry?: string | null): Promise<{ operationId: string | null; cancelGen: string | null }> {
+		const poolId = t.placement?.pool as string | undefined;
+		if (!poolId) return { operationId: null, cancelGen: genAtEntry ?? null };
+		const r = await this.c.scheduler.tryAcquireExecution(t.threadId, poolId, t.ownerId, null, kind);
+		if (!r.held) throw new ForgeError("quota", `No execution slot is free on pool ${poolId} right now, so nothing ran; the thread's workspace is retained untouched on it and the operation can be tried again when a slot frees`);
+		if (r.operationId) await this.c.store.clearRetainedSince(this.c.db, t.threadId).catch(() => {});
+		// A cancel stamped while this operation was being prepared (before admission) must not become its
+		// baseline: the generation moved, so nothing runs. The operation hands its ownership straight back.
+		if (genAtEntry !== undefined && r.cancelGen !== genAtEntry) {
+			if (r.operationId) await this.c.scheduler.releaseOperation(r.operationId, { promote: this.c.promoteOnRelease !== false });
+			throw new ForgeError("conflict", "This thread was cancelled while the operation was being prepared; nothing ran");
+		}
+		return { operationId: r.operationId, cancelGen: r.cancelGen };
+	}
+
+	/** The thread's current cancel generation, read before preparation begins so a cancel during it is detectable at admission. */
+	private async cancelGenOf(threadId: string): Promise<string | null> {
+		return ((await this.c.store.get(threadId))?.provisioning?.cancelRequestedAt as string | undefined) ?? null;
+	}
+
+	/** Hands back exactly this operation's durable ownership; the slot frees only when its last operation releases. Retention restamps so storage grace runs from the last operation's end. */
+	private async releaseExecution(t: ThreadRow, operationId: string | null): Promise<void> {
+		if (!operationId) return;
+		await this.c.scheduler.releaseOperation(operationId, { promote: this.c.promoteOnRelease !== false });
+		await this.c.store.setRetainedSince(this.c.db, t.threadId, this.c.scheduler.clock()).catch(() => {});
+	}
+
+	async runCheck(actor: Actor, ref: string, command: string[], o: { expectedComputerId?: string } = {}) {
 		const t = await this.own(actor, ref);
+		this.assertPlacement(t, o.expectedComputerId);
 		await this.allow(actor, "coding:steer", t);
 		if (!this.c.compute) throw new ForgeError("workspace_not_running", "This thread has no running workspace");
-		const { pin, thread } = await this.c.store.acquireWorkspacePin(t.threadId, "run_tests", `runTests:${actor.ownerId}`);
+		if (!command.length || command.some((c) => typeof c !== "string" || !c)) throw new ForgeError("invalid", "A check needs a command");
+		const genAtEntry = await this.cancelGenOf(t.threadId);
+		const { pin, thread } = await this.c.store.acquireWorkspacePin(t.threadId, "run_check", `runCheck:${actor.ownerId}`);
+		// A check is execution: it takes admission on the thread's own placement (or uses the turn's), and hands
+		// back only what it took.
+		let execution: string | null = null;
+		let admissionGen = genAtEntry;
+		try {
+			const acquired = await this.acquireExecution(thread, "check", genAtEntry);
+			execution = acquired.operationId;
+			admissionGen = acquired.cancelGen;
+		} catch (error) {
+			await pin.release();
+			throw error;
+		}
+		// Cancellation: this process aborts the signal (killing the command tree in the compute provider); another
+		// process aborting the thread is seen by polling the durable cancel state this check started from.
+		const controller = new AbortController();
+		const abortKey = randomUUID();
+		let settleDone!: () => void;
+		const done = new Promise<void>((r) => (settleDone = r));
+		this.boundedAborts.set(abortKey, { threadId: t.threadId, controller, done });
+		const cancelAtStart = admissionGen;
+		const poll = setInterval(() => {
+			void this.c.store.get(t.threadId).then((cur) => {
+				const mark = cur?.provisioning?.cancelRequestedAt ?? null;
+				if (mark !== null && mark !== cancelAtStart) controller.abort();
+			}).catch(() => {});
+		}, 200);
+		poll.unref?.();
+		const commandId = `check:${randomUUID()}`;
+		const startedAt = Date.now();
+		const cwd = await repoDirOf(this.c.compute, thread.workspaceRef as ComputeHandle, this.c.repoDir).catch(() => null);
+		const destination = [thread.placement?.provider, thread.placement?.pool, thread.placement?.computerId ? `computer:${thread.placement.computerId}` : null].filter(Boolean).join("/");
+		try {
+			await this.c.store.locked(t.threadId, (q) => this.c.store.commandStarted(q, { commandId, threadId: t.threadId, ownerId: t.ownerId, kind: "check", command: command.join(" "), cwd, destination, workspaceId: thread.workspaceRef?.id ? String(thread.workspaceRef.id) : null, startedAt, meta: { via: "run_check" } }));
+		} catch {}
 		try {
 			const handle = thread.workspaceRef as ComputeHandle;
-			const r = await this.c.compute.exec(handle, command, { cwd: await repoDirOf(this.c.compute, handle, this.c.repoDir), timeoutMs: 15 * 60_000 });
-			const output = (r.stdout + r.stderr).slice(-20_000);
-			await this.c.db.query("insert into pim_forge.forge_test_runs (thread_id, seq, command, exit_code, output) select $1, coalesce(max(seq), 0) + 1, $2, $3, $4 from pim_forge.forge_test_runs where thread_id = $1", [t.threadId, command.join(" "), r.code, output]);
-			return { exitCode: r.code, timedOut: r.timedOut === true, summary: parseTestSummary(output) ?? null, output };
+			const r = await this.c.compute.exec(handle, command, { cwd: cwd ?? undefined, timeoutMs: 15 * 60_000, signal: controller.signal });
+			const endedAt = Date.now();
+			const output = redact((r.stdout + r.stderr).slice(-20_000));
+			const seq = Number((await this.c.db.query<Row>("insert into pim_forge.forge_test_runs (thread_id, seq, command, exit_code, output) select $1, coalesce(max(seq), 0) + 1, $2, $3, $4 from pim_forge.forge_test_runs where thread_id = $1 returning seq", [t.threadId, command.join(" "), r.code, output])).rows[0]!.seq);
+			if (controller.signal.aborted) {
+				await this.c.store.commandFinished(this.c.db, commandId, { status: "cancelled", startedAt, endedAt, durationMs: endedAt - startedAt }).catch(() => {});
+				return { commandId, exitCode: null, timedOut: false, status: "cancelled", durationMs: endedAt - startedAt, startedAt, endedAt, cwd, destination, outputRef: null, summary: null, output: "" };
+			}
+			const status = r.timedOut === true ? "timed_out" : r.code === 0 ? "completed" : "failed";
+			await this.c.store.commandFinished(this.c.db, commandId, { status: status as never, exitCode: r.code, startedAt, endedAt, durationMs: endedAt - startedAt, outputRef: `test_run:${seq}`, output }).catch(() => {});
+			return { commandId, exitCode: r.code, timedOut: r.timedOut === true, status, durationMs: endedAt - startedAt, startedAt, endedAt, cwd, destination, outputRef: `test_run:${seq}`, summary: parseTestSummary(output) ?? null, output };
+		} catch (error) {
+			const endedAt = Date.now();
+			if (controller.signal.aborted) {
+				// Terminal cancellation wins: the command row was already finalized cancelled by the abort (and the
+				// finish below is fenced to still-running rows), so a late exit can never overwrite it.
+				await this.c.store.commandFinished(this.c.db, commandId, { status: "cancelled", startedAt, endedAt, durationMs: endedAt - startedAt }).catch(() => {});
+				return { commandId, exitCode: null, timedOut: false, status: "cancelled", durationMs: endedAt - startedAt, startedAt, endedAt, cwd, destination, outputRef: null, summary: null, output: "" };
+			}
+			await this.c.store.commandFinished(this.c.db, commandId, { status: "failed", startedAt, endedAt, durationMs: endedAt - startedAt, output: error instanceof Error ? error.message : String(error) }).catch(() => {});
+			throw error;
 		} finally {
+			clearInterval(poll);
+			this.boundedAborts.delete(abortKey);
+			settleDone();
+			await this.releaseExecution(thread, execution);
 			await pin.release();
 		}
+	}
+
+	/** The check runner's earlier name, for the internal route a split-role runner asks Forge through. */
+	async runTests(actor: Actor, ref: string, command: string[], o: { expectedComputerId?: string } = {}) {
+		return this.runCheck(actor, ref, command, o);
 	}
 
 	/** The thread's test runs, oldest first, each with the counts its runner printed when they can be read. */
@@ -600,16 +875,26 @@ export class Forge {
 	 * Acquires and pins the thread's sandbox for the full lifetime of a `push` or `merge` operation, returning `{ handle, pin }` so callers release the pin in `finally`.
 	 * One given back (idle past the grace, or the thread failed or waited for a login) or lost is asked for again: the worker makes it and restores the checkout from the thread's last autosave, without a turn.
 	 */
-	private async workspaceOf(t: ThreadRow, purpose: "push" | "merge"): Promise<{ handle: ComputeHandle; pin: WorkspacePin }> {
+	private async workspaceOf(t: ThreadRow, purpose: "push" | "merge"): Promise<{ handle: ComputeHandle; pin: WorkspacePin; execution: string | null }> {
+		const genAtEntry = await this.cancelGenOf(t.threadId);
 		if (!capabilitiesOf(t.harness).forgePush) throw new ForgeError("unsupported", "Pim can't push or merge an Amp thread: Amp pushes with its own credentials");
 		if (!this.c.compute || t.state === "archived") throw new ForgeError("workspace_not_running", "This thread has no running workspace");
 		if (this.hasWorkspace(t)) {
 			try {
 				const pinned = await this.c.store.acquireWorkspacePin(t.threadId, purpose, `${purpose}:${t.ownerId}`);
 				const exists = await this.c.compute.find(pinned.thread.workspaceRef.tag ?? t.threadId).then((h) => h !== null, () => true);
-				if (exists) return { handle: pinned.thread.workspaceRef as ComputeHandle, pin: pinned.pin };
+				if (exists) {
+					// Execution admission for the push or merge, taken under the pin on the thread's placement.
+					try {
+						return { handle: pinned.thread.workspaceRef as ComputeHandle, pin: pinned.pin, execution: (await this.acquireExecution(pinned.thread, purpose, genAtEntry)).operationId };
+					} catch (error) {
+						await pinned.pin.release();
+						throw error;
+					}
+				}
 				await pinned.pin.release();
-			} catch {
+			} catch (error) {
+				if (error instanceof ForgeError && error.code === "quota") throw error;
 				// Workspace disappeared or entered destroying; fall through to revive.
 			}
 		}
@@ -624,7 +909,12 @@ export class Forge {
 			const r = (await this.c.db.query<Row>("select t.workspace_ref, t.state, t.state_reason, i.status from pim_forge.forge_threads t join pim_forge.forge_inbox i on i.thread_id = t.thread_id and i.operation_id = $2 where t.thread_id = $1", [t.threadId, operationId])).rows[0];
 			if (r?.status === "done" && r.workspace_ref) {
 				const pinned = await this.c.store.acquireWorkspacePin(t.threadId, purpose, `${purpose}:${t.ownerId}`, 30_000, String(r.workspace_ref.id));
-				return { handle: pinned.thread.workspaceRef as ComputeHandle, pin: pinned.pin };
+				try {
+					return { handle: pinned.thread.workspaceRef as ComputeHandle, pin: pinned.pin, execution: (await this.acquireExecution(pinned.thread, purpose, genAtEntry)).operationId };
+				} catch (error) {
+					await pinned.pin.release();
+					throw error;
+				}
 			}
 			if (r?.state === "failed" && r.state_reason && ["provision_failed", "checkout_failed", "restore_failed", "compute_quota", "queue_timeout", "no_backend"].includes(r.state_reason) && r.status !== "done") throw new ForgeError("workspace_not_running", `This thread's workspace couldn't be made again: ${r.state_reason}`);
 			if (Date.now() > until) throw new ForgeError("workspace_not_running", "This thread's workspace is being made again; try again in a moment");
@@ -660,7 +950,7 @@ export class Forge {
 			await this.c.authz.consumeApproval(t.threadId, "push");
 			return { status: "done", outcome: "unchanged", sha: t.lastPushedSha!, branch };
 		}
-		const { handle: ws, pin } = await this.workspaceOf(t, "push");
+		const { handle: ws, pin, execution } = await this.workspaceOf(t, "push");
 		try {
 			await this.commitWork((await this.c.store.get(t.threadId)) ?? t);
 			const r = await this.c.git.push(ws, t.repo, branch);
@@ -668,6 +958,7 @@ export class Forge {
 			await this.c.authz.consumeApproval(t.threadId, "push");
 			return { status: "done", ...r, branch };
 		} finally {
+			await this.releaseExecution(t, execution);
 			await pin.release();
 		}
 	}
@@ -714,34 +1005,49 @@ export class Forge {
 			if (r.outcome === "merged") await this.c.authz.consumeApproval(t.threadId, "merge");
 			return { status: "done", ...r, base };
 		} finally {
+			if (pinned) await this.releaseExecution(t, pinned.execution);
 			await pinned?.pin.release();
 		}
 	}
 
 	/**
-	 * Archive stops the turn, cuts credentials, frees the slot and tears down the workspace after backing up any unsaved work fail-closed; transcript, diffs, tests and checkpoints stay readable.
-	 * Pass `{ discardUnsaved: true }` only for an explicit, deliberate user discard of unsaved workspace state (never default).
+	 * Archive stops the turn, cuts credentials and frees execution admission, and retains the workspace exactly
+	 * as it is — files and harness session included, on an outpost and in the cloud alike — with transcript,
+	 * diffs, tests and checkpoints readable. Archiving never deletes workspace files; a capped backup is not a
+	 * retained workspace, so nothing is torn down here. Deletion is the separate explicit discard
+	 * (`discardUnsaved: true`, via `discardWorkspace`), which backs up fail-closed first unless discarding.
 	 */
-	async archive(actor: Actor, ref: string, o: { discardUnsaved?: boolean } = {}): Promise<void> {
+	async archive(actor: Actor, ref: string, o: { discardUnsaved?: boolean; expectedComputerId?: string } = {}): Promise<void> {
 		const t = await this.own(actor, ref);
+		this.assertPlacement(t, o.expectedComputerId);
 		const discardUnsaved = o.discardUnsaved === true;
+		// Bounded operations stop first and are acknowledged: signal this process's checks, stamp the shared
+		// cancel generation for every other process's poll. Admission is released only after they settle (or the
+		// bounded wait expires, leaving their ownership — and the slot — intact until they do).
+		this.signalCancel(t.threadId);
 		await this.c.store.locked(t.threadId, async (q, cur) => {
+			await this.stampCancel(q, t.threadId);
 			if (cur.state === "archived") {
 				if (discardUnsaved && !cur.provisioning?.discardUnsaved) {
-					await this.c.store.patch(q, t.threadId, { provisioning: { ...(cur.provisioning ?? {}), discardUnsaved: true } });
+					await q.query("update pim_forge.forge_threads set provisioning = coalesce(provisioning, '{}'::jsonb) || jsonb_build_object('discardUnsaved', true) where thread_id = $1", [t.threadId]);
 				}
 				return;
 			}
 			if (cur.state === "running") await this.c.store.patch(q, t.threadId, { cancel_state: "requested" });
 			await this.c.store.revokeCredentials(q, t.threadId);
 			await q.query("delete from pim_forge.forge_inbox where thread_id = $1 and status = 'pending'", [t.threadId]);
-			if (discardUnsaved) await this.c.store.patch(q, t.threadId, { provisioning: { ...(cur.provisioning ?? {}), discardUnsaved: true } });
+			await this.c.store.cancelRunningCommands(q, t.threadId);
+			if (discardUnsaved) await q.query("update pim_forge.forge_threads set provisioning = coalesce(provisioning, '{}'::jsonb) || jsonb_build_object('discardUnsaved', true) where thread_id = $1", [t.threadId]);
 			await q.query("update pim_forge.forge_threads set state = 'archived', archived_at = now(), updated_at = now() where thread_id = $1", [t.threadId]);
 			await this.c.store.emit(q, "projection", `archived:${t.threadId}`, t.threadId, { type: "coding.archived", threadId: t.threadId });
 		});
 		await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
+		await this.drainBoundedOps(t.threadId);
 		await this.c.scheduler.release(t.threadId, "archived", { promote: this.c.promoteOnRelease !== false });
-		// The thread is archived whether or not its sandbox could be backed up and deleted now: one that is still there is backed up and deleted by `ForgeWorker.reapArchived` (fail-closed unless explicitly discarded).
+		// Retain the workspace: no teardown, no backup-as-substitute. Only an explicit discard deletes files.
+		if (!discardUnsaved) return;
+		// A deferred discard is flagged above (provisioning.discardUnsaved) for the forge role's sweep to
+		// execute; it is reported pending by discardWorkspace until the workspace is actually gone.
 		if (this.c.deferTeardown) return;
 		await this.teardownCompute(actor, ref, { discardUnsaved }).catch((error) => console.error(JSON.stringify({ event: "pim.forge.teardown_failed", thread: t.threadId, error: String(error?.message ?? error).slice(0, 300) })));
 	}

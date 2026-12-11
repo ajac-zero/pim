@@ -208,7 +208,7 @@ describe("credentials, archive and cancellation", () => {
 		await expect(s.credentials.verifyGit(git, { repo: REPO, op: "fetch" })).rejects.toBeInstanceOf(ForbiddenError);
 	});
 
-	it("archive stops the turn and deletes compute, but transcript, diff and tests stay readable; teardown, artifacts and the remote branch are separate operations", async () => {
+	it("archive stops the turn and retains compute and its files, but transcript, diff and tests stay readable; discard, artifacts and the remote branch are separate operations", async () => {
 		const t = await ready();
 		await s.commit(t.threadId, "keep.txt", "keep");
 		const live = await s.forge.diff(ada, t.threadId);
@@ -229,13 +229,19 @@ describe("credentials, archive and cancellation", () => {
 		await s.forge.archive(ada, t.threadId);
 		const after = (await s.store.get(t.threadId))!;
 		expect(after).toMatchObject({ state: "archived" });
-		expect(after.computeTornDownAt).toBeTruthy();
-		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(false);
+		// Archive retains the workspace itself — sandbox, uncommitted files and all; nothing is torn down.
+		expect(after.computeTornDownAt).toBeNull();
+		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(true);
+		expect((await s.sandboxes.exec(after.workspaceRef!, ["cat", "wip.txt"])).stdout).toContain("wip");
 		expect(await s.scheduler.slots("default")).not.toContain(t.threadId);
 		expect((await s.forge.transcript(ada, t.threadId)).events.length).toBeGreaterThan(0);
 		expect((await s.forge.diff(ada, t.threadId)).diff).toContain("+wip");
 		expect(await s.forge.tests(ada, t.threadId)).toHaveLength(1);
 		await expect(s.forge.steer(ada, t.threadId, "again", "arch-steer")).rejects.toMatchObject({ code: "archived" });
+		// Only the separate explicit discard deletes the workspace.
+		expect(await s.forge.discardWorkspace(ada, t.threadId)).toMatchObject({ workspace: "discarded" });
+		expect((await s.store.get(t.threadId))!.computeTornDownAt).toBeTruthy();
+		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(false);
 		// Archiving never touched the remote branch or the stored bundle.
 		expect(host(s, "rev-parse", `refs/heads/${branch}`)).toBeTruthy();
 		expect(s.objects.map.has(auto.object_key)).toBe(true);
@@ -258,16 +264,20 @@ describe("credentials, archive and cancellation", () => {
 			},
 		});
 
-	it("an archive from a process that cannot reach the sandbox backend is recorded, and the forge role's sweep deletes the sandbox", async () => {
+	it("an archive from a process that cannot reach the sandbox backend is recorded and retains the sandbox; a deferred discard is swept by the forge role", async () => {
 		const t = await ready();
 		const calls: string[] = [];
 		const runner = s.forgeWith({ deferTeardown: true, compute: unauthenticated(s, calls) as never });
 		await runner.archive(ada, t.threadId);
-		// Archived at once, and the Runner never tried the gateway; the sandbox is still there for the forge role.
+		// Archived at once, and the Runner never tried the gateway; the sandbox is retained for the forge role.
 		expect(calls).toEqual([]);
 		expect(await s.store.get(t.threadId)).toMatchObject({ state: "archived", computeTornDownAt: null });
 		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(true);
 		expect(await s.scheduler.slots("default")).not.toContain(t.threadId);
+		// The sweep leaves a merely-archived workspace alone; only an explicit discard is swept.
+		expect(await s.worker().reapArchived()).not.toContain(t.threadId);
+		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(true);
+		expect(await runner.discardWorkspace(ada, t.threadId)).toMatchObject({ workspace: "pending" });
 		expect(await s.worker().reapArchived()).toContain(t.threadId);
 		const after = (await s.store.get(t.threadId))!;
 		expect(after.computeTornDownAt).toBeTruthy();
@@ -276,14 +286,20 @@ describe("credentials, archive and cancellation", () => {
 		expect(await s.worker().reapArchived()).not.toContain(t.threadId);
 	});
 
-	it("an archive whose sandbox deletion fails still archives the thread and is retried by the sweep until the sandbox is gone", async () => {
+	it("a discard whose sandbox deletion fails is reported pending, retained, and retried by the sweep until the sandbox is gone", async () => {
 		const t = await ready();
 		const calls: string[] = [];
 		const failing = s.forgeWith({ compute: unauthenticated(s, calls) as never });
+		// Archive alone attempts no deletion at all: the workspace is retained.
+		await failing.archive(ada, t.threadId);
+		expect(calls).toEqual([]);
+		expect(await s.store.get(t.threadId)).toMatchObject({ state: "archived", computeTornDownAt: null });
 		const log = vi.spyOn(console, "error").mockImplementation(() => {});
 		try {
-			await expect(failing.archive(ada, t.threadId)).resolves.toBeUndefined();
+			const discarded = await failing.discardWorkspace(ada, t.threadId);
 			expect(log).toHaveBeenCalledWith(expect.stringContaining("pim.forge.teardown_failed"));
+			// Honest state: deletion was refused, so the workspace is still there and the discard pending.
+			expect(discarded.workspace).toBe("pending");
 		} finally {
 			log.mockRestore();
 		}
@@ -300,6 +316,7 @@ describe("credentials, archive and cancellation", () => {
 		expect((await s.store.get(t.threadId))!.computeTornDownAt).toBeNull();
 		expect(await s.worker().reapArchived()).toContain(t.threadId);
 		expect(s.sandboxes.list().some((tag) => tag.includes(t.threadId))).toBe(false);
+		expect((await s.forge.discardWorkspace(ada, t.threadId)).workspace).toBe("discarded");
 	});
 
 	it("a running turn cancelled on another worker settles cancelled, not completed", async () => {

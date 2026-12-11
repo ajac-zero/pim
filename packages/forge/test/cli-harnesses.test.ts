@@ -70,6 +70,13 @@ describe("codex and mistral-vibe turns", () => {
 		await w.step(threadId);
 		expect(argv.codex!.at(-1)).toContain("resume");
 		expect((await s.forge.transcript(ada, threadId)).events.some((e) => e.role === "assistant")).toBe(true);
+		// The shell command the assistant actually sent is preserved in telemetry, never overwritten by the
+		// bare tool name when the result carries no command text of its own.
+		const codexCmds = await s.forge.commands(ada, threadId, { limit: 10 });
+		const codexShells = codexCmds.commands.filter((c) => c.kind === "shell");
+		expect(codexShells.length).toBeGreaterThan(0);
+		expect(codexShells.every((c) => c.command !== "bash")).toBe(true);
+		expect(codexShells.map((c) => c.command).join(" ")).toContain("npm test");
 	});
 
 	it("mistral-vibe: runs on the person's API key, which never reaches the transcript, and charges the run's cost from export.json", async () => {
@@ -195,6 +202,18 @@ describe("muse threads", () => {
 		await w.step(threadId);
 		const t = (await s.store.get(threadId))!;
 		expect(t).toMatchObject({ state: "idle", spentUsd: 0 });
+		// Command telemetry: live at each call's true start, finished with the log's real times, and its output
+		// reference resolves to the transcript event the result was recorded as.
+		const cmds = await s.forge.commands(ada, threadId, { limit: 10 });
+		const shells = cmds.commands.filter((c) => c.kind === "shell");
+		expect(shells.map((c) => c.command)).toEqual(["echo hi && git status --short | head -3", "pnpm test"]);
+		expect(shells.map((c) => c.status)).toEqual(["completed", "failed"]);
+		for (const c of shells) {
+			expect(c.duration_ms).toBeGreaterThan(0);
+			expect(c.output_ref).toMatch(/^event:\d+$/);
+			const seq = Number(c.output_ref!.slice("event:".length));
+			expect(((await s.store.events(threadId)) as unknown as { seq: number }[]).some((e) => Number(e.seq) === seq)).toBe(true);
+		}
 		const first = runs[0]!;
 		expect(first.env).toMatchObject({ META_API_KEY: KEY, MUSE_CONTRIBUTOR_MODE: "0", HOME: "/workspace", XDG_CONFIG_HOME: "/workspace/.config" });
 		expect(first.login).toBeNull();
@@ -565,8 +584,14 @@ describe("muse threads of one person at once", () => {
 		await reset({ access: "A2", keys: [] });
 		const t = await start("renew");
 		const again = museAuth({ access: "A2", refresh: "R2", key: "LLM_1_key0", expiresAt: 1799999999 });
-		// The person signs in again while the first try is refused and the runner waits for a newer login.
-		setTimeout(() => void setLogin(again), 100);
+		// The person signs in again while the first try is refused and the runner waits for a newer login. Wait
+		// for the first run to have started (it reads the old login then), not a fixed delay a slower machine
+		// could miss by provisioning past it.
+		void (async () => {
+			for (let i = 0; i < 400 && runs < 1; i++) await new Promise((r) => setTimeout(r, 5));
+			await new Promise((r) => setTimeout(r, 50));
+			await setLogin(again);
+		})();
 		expect(await t.step()).toBe("done");
 		// The first run was refused, the second minted a key from the new token.
 		expect(meta).toMatchObject({ refused: 1, mints: 1 });

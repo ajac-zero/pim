@@ -14,6 +14,9 @@ export const BRANCH_OR_COMMIT = /^[\w./-]{1,200}$/;
 
 /** The thread an agent names, by either spelling of the argument: v1's `thread_id` or the `thread` v2's first tools took. */
 export const threadArg = (a: { thread_id?: string; thread?: string }): string => {
+	// Both spellings may be given, but they must name the same thread: a scope must never act on one
+	// thread while the caller named another.
+	if (typeof a.thread_id === "string" && a.thread_id && typeof a.thread === "string" && a.thread && a.thread_id !== a.thread) throw new Error("thread_id and thread name different coding threads; say which one");
 	const given = a.thread_id ?? a.thread;
 	if (typeof given !== "string" || !given.trim()) throw new Error("Say which coding thread: thread_id is required");
 	return given;
@@ -34,6 +37,7 @@ export function brief(t: Omit<ThreadView, "capabilities"> & { capabilities?: Thr
 		status: t.state,
 		harness: t.harness,
 		...(t.orb ? { orb: { ...(t.orb.threadId ? { thread_id: t.orb.threadId } : {}), url: t.orb.url } } : {}),
+		waiting: t.waiting?.kind ?? "unknown",
 		...(t.stateReason ? { reason: t.stateReason } : {}),
 		...(t.stateDetail ? { detail: t.stateDetail } : {}),
 		...(o.queue.position !== null ? { position: o.queue.position, waiting_for: "slots_full" } : {}),

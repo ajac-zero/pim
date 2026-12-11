@@ -163,7 +163,8 @@ describe("an executed Outpost thread's retained workspace", () => {
 		expect(unpinnedRow.placement, unpinnedRow.stateDetail ?? "").toMatchObject({ pool: "default", provider: "local" });
 		expect(unpinnedRow.placement.computerId).toBeUndefined();
 		expect(String(unpinnedRow.workspaceRef?.provider ?? "")).not.toMatch(/^outpost:/);
-		expect(await s.scheduler.slots("default")).toContain(unpinned.threadId);
+		// Admission ended with its turn; the hosted workspace is retained, the slot is free.
+		expect(await s.scheduler.slots("default")).not.toContain(unpinned.threadId);
 		expect(await engine.listSessions()).toHaveLength(sessionsBeforeUnpinned);
 		await f.archive(ada, unpinned.threadId);
 		expect(await s.scheduler.slots("default")).not.toContain(unpinned.threadId);
@@ -175,8 +176,9 @@ describe("an executed Outpost thread's retained workspace", () => {
 		const spoofRow = (await s.store.get(spoof.threadId))!;
 		expect(spoofRow.placement).toMatchObject({ pool: "default", provider: "local" });
 		expect(spoofRow.placement.computerId).toBeUndefined();
-		expect(await s.scheduler.slots("default")).toContain(spoof.threadId);
-		expect(await openStretch(spoof.threadId)).toBe(1);
+		expect(await s.scheduler.slots("default")).not.toContain(spoof.threadId);
+		// Hosted admission applied during execution and handed back at turn end: no stretch stays open.
+		expect(await openStretch(spoof.threadId)).toBe(0);
 		await f.archive(ada, spoof.threadId);
 		expect(await s.scheduler.slots("default")).not.toContain(spoof.threadId);
 

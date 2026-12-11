@@ -173,7 +173,10 @@ export class ForgeWorker {
 	async reap(autosave?: (threadId: string) => Promise<void>): Promise<string[]> {
 		const { scheduler } = this.d;
 		const reaped: string[] = [];
-		for (const id of await scheduler.idleCandidates()) {
+		// Storage reclaim only: retained workspaces past their grace (and legacy slot-idle rows) are torn down
+		// here. None of them holds execution admission, so a failure below delays reclaim, never a start.
+		const candidates = [...new Set([...(await scheduler.retainedCandidates()), ...(await scheduler.idleCandidates())])];
+		for (const id of candidates) {
 			if (await this.reapOne(id, "idle", autosave)) reaped.push(id);
 		}
 		// A workspace past the end its quota gave it (the session limit, or the month's minutes left) is still backed up fail-closed before destruction once no turn of this worker is in it.
@@ -299,8 +302,13 @@ export class ForgeWorker {
 					}
 					if (kind === "idle") {
 						const pendingNow = (await q.query<Row>("select 1 from pim_forge.forge_inbox where thread_id = $1 and status in ('pending', 'sending')", [id])).rows.length > 0;
+						// Storage reclaim is due when execution was released at least a grace ago (the retained
+						// marker), or on a legacy slot-idle row from before admission was decoupled from retention.
+						const retainedSince = Number((cur.provisioning as { retainedSince?: unknown } | null)?.retainedSince ?? NaN);
+						const grace = cur.state === "waiting_input" ? WAITING_SLOT_GRACE_MS : scheduler.idleGraceMs;
+						const retainedDue = Number.isFinite(retainedSince) && retainedSince <= this.clock() - grace;
 						const slotIdle = (await q.query<Row>("select idle_since from pim_forge.forge_slots where thread_id = $1", [id])).rows[0]?.idle_since != null;
-						if (!["idle", "failed", "waiting_input"].includes(cur.state) || pendingNow || !slotIdle) return null;
+						if (!["idle", "failed", "waiting_input"].includes(cur.state) || pendingNow || !(retainedDue || slotIdle)) return null;
 					} else if (cur.state === "running") {
 						return null;
 					}
@@ -415,8 +423,11 @@ export class ForgeWorker {
 						if (await store.hasActiveWorkspacePin(q, id)) return false;
 						if (kind === "idle") {
 							const pendingNow = (await q.query<Row>("select 1 from pim_forge.forge_inbox where thread_id = $1 and status in ('pending', 'sending')", [id])).rows.length > 0;
+							const retainedSince = Number((cur.provisioning as { retainedSince?: unknown } | null)?.retainedSince ?? NaN);
+							const grace = cur.state === "waiting_input" ? WAITING_SLOT_GRACE_MS : scheduler.idleGraceMs;
+							const retainedDue = Number.isFinite(retainedSince) && retainedSince <= this.clock() - grace;
 							const slotIdle = (await q.query<Row>("select idle_since from pim_forge.forge_slots where thread_id = $1", [id])).rows[0]?.idle_since != null;
-							if (!["idle", "failed", "waiting_input"].includes(cur.state) || pendingNow || !slotIdle) return false;
+							if (!["idle", "failed", "waiting_input"].includes(cur.state) || pendingNow || !(retainedDue || slotIdle)) return false;
 						} else if (cur.state === "running") {
 							return false;
 						}
@@ -568,8 +579,9 @@ export class ForgeWorker {
 	async reapArchived(): Promise<string[]> {
 		const { store, compute } = this.d;
 		if (!compute) return [];
-		// Archived outpost workspaces are left where they are unless the person discarded them: archiving never requires deleting files from their own machine.
-		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads t where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null and (t.provisioning ->> 'discardUnsaved' = 'true' or not exists (select 1 from pim_forge.forge_pools p where p.pool_id = t.placement ->> 'pool' and p.provider = 'outpost' and p.computer_id is not null)) order by archived_at limit 50")).rows;
+		// Archived workspaces are retained (files and session) until an explicit discard: only a flagged discard,
+		// or an already-committed destroy from one, is swept here. Archiving alone never deletes anything.
+		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads t where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null and (t.provisioning ->> 'discardUnsaved' = 'true' or (t.teardown_state = 'destroying' and t.destroy_intent is not null)) order by archived_at limit 50")).rows;
 		const gone: string[] = [];
 		const ttl = this.d.leaseMs ?? 60_000;
 		for (const { thread_id: id } of rows) {
@@ -586,6 +598,8 @@ export class ForgeWorker {
 				const t = await store.get(id);
 				if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
 				const discard = t.provisioning?.discardUnsaved === true;
+				const committedIntent = t.teardownState === "destroying" && t.destroyIntent !== null && t.workspaceRef.id === t.destroyIntent.workspaceId;
+				if (!discard && !committedIntent) continue;
 				const outpostThread = await this.threadIsOutpost(t);
 				// Archived outpost files stay until an explicit discard; there is no teardown loop for them.
 				if (!discard && outpostThread) continue;
@@ -819,6 +833,21 @@ export class ForgeWorker {
 
 	// ---------------------------------------------------------------- Families A and B
 
+	/**
+	 * Execution ended between turns: release the admission slot at once (promoting whoever waits) and stamp the
+	 * retained-since marker the storage sweep reads. The workspace, its files and the harness session stay
+	 * exactly where they are; the next turn, check or push reacquires admission atomically on the same placement
+	 * (see `ready` and Forge's bounded operations). Storage is reclaimed separately, after the grace, by `reap`.
+	 */
+	private async releaseExecution(threadId: string): Promise<void> {
+		const { store, scheduler } = this.d;
+		const t = await store.get(threadId);
+		if (t?.workspaceRef && !t.computeTornDownAt && !(t.placement?.pool && (await scheduler.isOutpostPool(t.placement.pool, t.ownerId, t.placement.computerId)))) {
+			await store.setRetainedSince(store.db, threadId, this.clock()).catch(() => {});
+		}
+		await scheduler.release(threadId, "idle");
+	}
+
 	private async stepSandbox(thread: ThreadRow, epoch: number): Promise<StepResult> {
 		const { store, scheduler } = this.d;
 		// Never run turns on a workspace that is committed to teardown; wait for teardown to finish clearing `workspace_ref`, then the next step provisions cleanly from the verified backup.
@@ -838,9 +867,10 @@ export class ForgeWorker {
 		if (early) return early;
 		const ready = (await store.get(thread.threadId))!;
 		if (ready.state === "failed") {
-			// Brought back for a push or a merge only: the thread stays as it failed, and the sandbox goes again after the grace.
+			// Brought back for a push or a merge only: the thread stays as it failed. The push itself reacquires
+			// execution admission under its workspace pin; here the revive's admission is handed back at once.
 			await store.fenced(thread.threadId, epoch, (q) => q.query("update pim_forge.forge_inbox set status = 'done' where thread_id = $1 and kind = 'revive' and status in ('pending', 'taken')", [thread.threadId]));
-			await scheduler.markIdle(thread.threadId);
+			await this.releaseExecution(thread.threadId);
 			return "done";
 		}
 		let checked = true;
@@ -895,10 +925,10 @@ export class ForgeWorker {
 			if (!(await this.runTurn(thread.threadId, epoch, next))) return "retry";
 			checked = false;
 		}
-		// What has nothing more to do gives its sandbox back after a grace: a thread between turns, one that failed (it keeps what it needs to be continued), and one that waits for a login.
+		// Execution is over between turns: release admission now (the next waiter takes it), keep the workspace,
+		// files and session retained for the next turn, check or push to reacquire against.
 		const after = await store.get(thread.threadId);
-		if (after?.state === "idle" || after?.state === "failed") await scheduler.markIdle(thread.threadId);
-		else if (after?.state === "waiting_input") await scheduler.markIdle(thread.threadId, WAITING_SLOT_GRACE_MS);
+		if (after && (after.state === "idle" || after.state === "failed" || after.state === "waiting_input")) await this.releaseExecution(thread.threadId);
 		return "done";
 	}
 
@@ -912,10 +942,36 @@ export class ForgeWorker {
 	 * when the step must end here (queued, retry, failed); null when the sandbox is there.
 	 */
 	private async ready(threadId: string, epoch: number): Promise<StepResult | null> {
-		const { store } = this.d;
+		const { store, scheduler } = this.d;
 		let thread = (await store.get(threadId))!;
 		if (thread.workspaceRef && (await this.forgetLostWorkspace(thread, epoch))) thread = (await store.get(threadId))!;
-		return thread.workspaceRef ? null : this.provisionWorkspace(thread, epoch);
+		if (!thread.workspaceRef) return this.provisionWorkspace(thread, epoch);
+		// The workspace is retained; execution admission is not. Reacquire it atomically on the persisted
+		// placement before anything executes in it: full pool queues the thread (workspace untouched, placement
+		// unchanged), and a destination that no longer matches its pool row refuses to run anywhere else.
+		const poolId = thread.placement?.pool ?? this.d.defaultPool ?? "default";
+		const dest = await scheduler.poolDestination(poolId);
+		const claimedComputer = (thread.placement?.computerId as string | undefined) ?? null;
+		if (dest?.provider === "outpost" && dest.computerId && (dest.ownerId !== thread.ownerId || (claimedComputer !== null && claimedComputer !== dest.computerId))) {
+			await store.fenced(thread.threadId, epoch, (q) => store.failEarly(q, thread.threadId, "provision_failed", `Destination ${poolId} does not match this thread's owner and paired computer; refusing to run anywhere`));
+			return "done";
+		}
+		let admitted;
+		try {
+			admitted = await scheduler.admit(thread.threadId, poolId, thread.ownerId);
+		} catch (error) {
+			if (!(error instanceof ForgeError && error.code === "quota")) throw error;
+			await store.fenced(thread.threadId, epoch, (q) => store.failEarly(q, thread.threadId, /^\w+/.exec(error.message)?.[0] ?? "compute_quota", error.message));
+			return "done";
+		}
+		if (admitted.kind === "queued") return "queued";
+		if (admitted.kind === "unhealthy") {
+			await store.fenced(thread.threadId, epoch, (q) => store.setState(q, thread.threadId, "queued", "pool_unhealthy", null));
+			return "queued";
+		}
+		this.wallClock.set(thread.threadId, admitted.wallClockMin);
+		await store.clearRetainedSince(store.db, threadId).catch(() => {});
+		return null;
 	}
 
 	/** Forgets the thread's sandbox when the host no longer has it, and what only lived in it (a CLI's session). True when it was gone. */
@@ -1044,7 +1100,7 @@ export class ForgeWorker {
 					await store.failEarly(q, thread.threadId, reason, detail);
 				});
 				if (gone) await scheduler.release(thread.threadId, reason);
-				else await scheduler.markIdle(thread.threadId, 0);
+				else await this.releaseExecution(thread.threadId);
 				return "done";
 			}
 			// What the thread started from, and the repository's environment, built once per workspace.

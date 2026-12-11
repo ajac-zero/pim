@@ -458,11 +458,35 @@ export class LocalSandboxProvider implements ComputeProvider {
 							reaperEntry.killAll();
 						}, options.timeoutMs)
 					: null;
+				// An abort that lands before the reaper has spawned the command has no child pid to kill yet, and
+				// killing tini alone would orphan the reaper (which then spawns the command anyway): wait for the
+				// pid, then kill the whole group. The retry stops when the exec settles.
+				let abortRetry: NodeJS.Timeout | null = null;
+				const onAbort = () => {
+					if (childPid) {
+						reaperEntry.killAll();
+						return;
+					}
+					abortRetry ??= setInterval(() => {
+						if (settled || childPid) {
+							if (abortRetry) clearInterval(abortRetry);
+							abortRetry = null;
+							if (!settled) reaperEntry.killAll();
+						}
+					}, 10);
+					abortRetry.unref?.();
+				};
+				if (options.signal) {
+					if (options.signal.aborted) onAbort();
+					else options.signal.addEventListener("abort", onAbort, { once: true });
+				}
 
 				const finish = async (code: number | null, hasBackground: boolean) => {
 					if (settled) return;
 					settled = true;
 					if (timer) clearTimeout(timer);
+					options.signal?.removeEventListener("abort", onAbort);
+					if (abortRetry) clearInterval(abortRetry);
 					if (!hasBackground && !tiniExited) await Promise.race([tiniClosed, new Promise((r) => setTimeout(r, 2000))]);
 					release();
 					done({ code, stdout, stderr, ...(timedOut ? { timedOut } : {}) });
@@ -505,20 +529,35 @@ export class LocalSandboxProvider implements ComputeProvider {
 		}
 
 		return new Promise((done) => {
-			const child = spawn(command[0]!, command.slice(1), { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+			const child = spawn(command[0]!, command.slice(1), { cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: true });
 			let stdout = "";
 			let stderr = "";
 			let timedOut = false;
-			const timer = options.timeoutMs ? setTimeout(() => ((timedOut = true), child.kill("SIGKILL")), options.timeoutMs) : null;
+			const killTree = () => {
+				try {
+					if (child.pid) process.kill(-child.pid, "SIGKILL");
+					else child.kill("SIGKILL");
+				} catch {
+					child.kill("SIGKILL");
+				}
+			};
+			const timer = options.timeoutMs ? setTimeout(() => ((timedOut = true), killTree()), options.timeoutMs) : null;
+			const onAbort = () => killTree();
+			if (options.signal) {
+				if (options.signal.aborted) killTree();
+				else options.signal.addEventListener("abort", onAbort, { once: true });
+			}
 			child.stdout.on("data", (d) => (stdout += d));
 			child.stderr.on("data", (d) => (stderr += d));
 			child.on("error", (e) => {
 				if (timer) clearTimeout(timer);
+				options.signal?.removeEventListener("abort", onAbort);
 				release();
 				done({ code: null, stdout, stderr: String(e) });
 			});
 			child.on("close", (code) => {
 				if (timer) clearTimeout(timer);
+				options.signal?.removeEventListener("abort", onAbort);
 				release();
 				done({ code, stdout, stderr, ...(timedOut ? { timedOut } : {}) });
 			});

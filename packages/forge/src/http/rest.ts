@@ -1,17 +1,14 @@
 // `/api/coding/threads*`, `/api/coding/destinations`, `/api/coding/repos/:owner/:name/settings` and `/api/admin/coding/pools`, as a portable Fetch handler over the Forge facade.
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { ForbiddenError, ForgeError } from "../errors";
-import { type Forge } from "../forge";
+import { type Forge, type OutpostDestinationInfo, outpostPoolId } from "../forge";
 import { type ForgeScheduler } from "../scheduler";
 import { type Db, type Row } from "../db";
 import { type ForgeStore } from "../store";
 import { type Authenticate, type Handler, guarded, json, match, notGuest, readJson } from "./common";
 
-/** One paired outpost as the destinations picker shows it: live state and why it cannot run a thread yet, when it cannot. */
-export type OutpostDestinationInfo = { computerId: string; name: string; online: boolean; platform: string; supportsCoding: boolean; blockedReason: string | null };
-
-/** The pool id an outpost registers under: deterministic, so registering the same computer twice is the same pool. */
-export const outpostPoolId = (computerId: string): string => `outpost-${createHash("sha256").update(computerId).digest("hex").slice(0, 16)}`;
+export type { OutpostDestinationInfo };
+export { outpostPoolId };
 
 export type RestDeps = {
 	forge: Forge;
@@ -46,7 +43,9 @@ export function codingRest(d: RestDeps): Handler {
 				return pools(d, req, m.id, caller.actor.ownerId);
 			}
 			const { actor } = notGuest(caller);
-			const forge = d.scoped ? d.forge.scopedTo(actor.ownerId) : d.forge;
+			// Destination registration reads the live outposts this handler was given, through Forge's one service.
+			const withOutposts = d.outposts ? d.forge.withOutposts(d.outposts) : d.forge;
+			const forge = d.scoped ? withOutposts.scopedTo(actor.ownerId) : withOutposts;
 			const get = req.method === "GET";
 			const post = req.method === "POST";
 			if (attachment && get) {
@@ -64,13 +63,11 @@ export function codingRest(d: RestDeps): Handler {
 				const outposts = d.outposts ? await d.outposts(actor).catch(() => [] as OutpostDestinationInfo[]) : [];
 				if (get) return json(200, { pools, outposts: outposts.map((o) => ({ ...o, poolId: registered.has(o.computerId) ? outpostPoolId(o.computerId) : null })) });
 				if (post) {
+					// Registration is Forge's shared destination service, the same one an agent's scoped start uses.
 					const b = await readJson(req);
 					const computerId = str(b.computerId, "computerId");
-					const found = outposts.find((o) => o.computerId === computerId);
-					if (!found) throw new ForgeError("not_found", "No paired outpost of yours has that id");
-					const poolId = outpostPoolId(computerId);
-					await d.scheduler.upsertPool({ poolId, provider: "outpost", size: 4, priority: 100, enabled: true, ownerId: actor.ownerId, computerId });
-					return json(200, { poolId, computerId, name: found.name });
+					const registered = await forge.registerDestination(actor, computerId);
+					return json(200, registered);
 				}
 			}
 			if ((m = match("/api/coding/threads", path))) {
@@ -112,6 +109,10 @@ export function codingRest(d: RestDeps): Handler {
 					}
 					case "GET tests":
 						return json(200, { runs: await forge.tests(actor, id) });
+					case "GET commands": {
+						const q = url.searchParams;
+						return json(200, await forge.commands(actor, id, { after: num(q.get("after")), limit: num(q.get("limit")), status: q.get("status") ?? undefined }));
+					}
 					case "GET log":
 					case "GET events":
 						return json(200, { events: await forge.eventsAfter(actor, id, num(url.searchParams.get("after")) ?? 0) });
@@ -135,6 +136,17 @@ export function codingRest(d: RestDeps): Handler {
 						const b = await readJson(req);
 						return json(202, await forge.continueThread(actor, id, typeof b.operationId === "string" ? b.operationId : randomUUID(), b.budgetUsd));
 					}
+					case "POST run-check": {
+						const b = await readJson(req);
+						if (!Array.isArray(b.command) || b.command.some((c: unknown) => typeof c !== "string" || !c)) throw new ForgeError("invalid", "command must be an array of strings");
+						return json(200, await forge.runCheck(actor, id, b.command));
+					}
+					case "POST interrupt": {
+						const b = await readJson(req).catch(() => ({} as Record<string, unknown>));
+						return json(200, await forge.interrupt(actor, id, { text: typeof b.text === "string" ? b.text : undefined, operationId: typeof b.operationId === "string" ? b.operationId : randomUUID() }));
+					}
+					case "POST discard-workspace":
+						return json(200, await forge.discardWorkspace(actor, id));
 					case "POST abort":
 						return json(200, await forge.abort(actor, id));
 					case "POST cancel":

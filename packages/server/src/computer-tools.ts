@@ -101,7 +101,7 @@ export function isOutpostToolName(name: string): boolean {
 	return name.startsWith("outpost_");
 }
 
-function parseOutpostTarget(raw: unknown): OutpostTargetArg {
+export function parseOutpostTarget(raw: unknown): OutpostTargetArg {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
 		throw new Error("Outpost tools must be called inside withOutpostContext(name, async (outpost) => ...).");
 	}

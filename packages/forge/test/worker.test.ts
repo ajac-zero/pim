@@ -48,7 +48,8 @@ describe("sandbox harness turns", () => {
 		let t = await s.store.get(threadId);
 		expect(t).toMatchObject({ state: "idle", harness, spentUsd: harness === "codex" ? 0 : 0.25 });
 		expect(t!.workspaceRef.tag).toContain(threadId);
-		expect(await s.scheduler.slots("default")).toContain(threadId);
+		// Execution admission ends with the turn; the workspace is retained for the steer.
+		expect(await s.scheduler.slots("default")).not.toContain(threadId);
 		const first = (await s.forge.transcript(ada, threadId, { role: "assistant" })).events;
 		expect(first[0]?.data).toMatchObject({ text: "First answer", suggestedReplies: ["Ship it", "Add tests"] });
 
@@ -155,7 +156,7 @@ describe("sandbox harness turns", () => {
 		const { threadId } = await s.forge.start(ada, startReq("reap-1", { harness: "codex" }));
 		await w.step(threadId);
 		const first = (await s.store.get(threadId))!.workspaceRef;
-		expect(await s.scheduler.slots("default")).toContain(threadId);
+		expect(await s.scheduler.slots("default")).not.toContain(threadId);
 		s.advance(60_000);
 		expect(await w.reap()).not.toContain(threadId);
 		s.advance(61_000);
@@ -208,7 +209,7 @@ describe("sandbox harness turns", () => {
 		expect(await sent()).toHaveLength(1);
 	});
 
-	it("keeps a sandbox it could not delete, and its slot, for the next sweep instead of forgetting it", async () => {
+	it("keeps a sandbox it could not delete for the next sweep instead of forgetting it, without holding admission", async () => {
 		const port = new ScriptedPort([{ outcome: "completed", text: "done" }]);
 		const real = s.sandboxes;
 		let refuse = true;
@@ -235,14 +236,15 @@ describe("sandbox harness turns", () => {
 			quiet.mockRestore();
 		}
 		expect((await s.store.get(threadId))!.workspaceRef).toEqual(handle);
-		expect(await s.scheduler.slots("default")).toContain(threadId);
+		// Storage that cannot be reclaimed no longer holds the pool hostage.
+		expect(await s.scheduler.slots("default")).not.toContain(threadId);
 		refuse = false;
 		expect(await w.reap()).toContain(threadId);
 		expect(await s.store.get(threadId)).toMatchObject({ workspaceRef: null });
 		expect(s.sandboxes.list().some((tag) => tag === handle.tag)).toBe(false);
 	});
 
-	it("makes a sandbox with the minutes its quota leaves, and gives it back once it has run past them, though it never went idle", async () => {
+	it("makes a sandbox with the minutes its quota leaves, and gives it back after the grace once its turn ends", async () => {
 		await s.pool.query("insert into pim_forge.forge_quotas (subject_type, subject_id, max_session_minutes) values ('user', 'cap', 5)");
 		await s.grantAll("cap");
 		const cap = { ownerId: "cap", role: "member" as const };
@@ -263,14 +265,16 @@ describe("sandbox harness turns", () => {
 		const { threadId } = await s.forge.start(cap, startReq("cap-1", { harness: "codex" }));
 		await w.step(threadId);
 		expect(specs).toMatchObject([{ wallClockMin: 5 }]);
-		await s.scheduler.markBusy(threadId);
-		s.advance(5 * 60_000 + 30_000);
-		expect(await w.reap()).not.toContain(threadId);
+		// The turn ended: admission and its compute stretch are already handed back; the sandbox is storage
+		// retained until the grace runs out, then reclaimed.
+		expect(await s.scheduler.slots("default")).not.toContain(threadId);
 		s.advance(60_000);
+		expect(await w.reap()).not.toContain(threadId);
+		s.advance(61_000);
 		expect(await w.reap()).toContain(threadId);
 		expect(await s.store.get(threadId)).toMatchObject({ workspaceRef: null });
 		expect(await s.scheduler.slots("default")).not.toContain(threadId);
-		expect((await s.pool.query("select reason from pim_forge.forge_compute_usage where thread_id = $1", [threadId])).rows[0]).toEqual({ reason: "session_limit" });
+		expect((await s.pool.query("select reason from pim_forge.forge_compute_usage where thread_id = $1", [threadId])).rows[0]).toEqual({ reason: "idle" });
 	});
 
 	it("an ambiguous sandbox creation is reconciled by tag, never launched twice", async () => {
@@ -551,8 +555,10 @@ describe("stopping, keeping and retrying turns", () => {
 			const { threadId } = await s.forge.start(ada, startReq(op, { harness: "claude-code" }));
 			await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "ok" }]) } }).step(threadId);
 			placed.push((await s.store.get(threadId))!.placement.pool);
+			// Still executing for placement purposes: hold its admission so the next start sees the pool fuller.
+			if (placed.length < 3) await s.scheduler.admit(threadId, placed.at(-1)!, "ada");
 		}
-		// "fast" holds one, "spare" one, and the rest overflow to the pool with room (default).
+		// While fast and spare hold executing threads, the rest overflow to the pool with room (default).
 		expect(placed).toEqual(["fast", "spare", "default"]);
 		const pinned = await s.forge.start(ada, startReq("place-4", { harness: "claude-code", provider: "local" } as never));
 		// The persisted placement carries the destination (pool and its provider), recorded before any side effect.
@@ -599,7 +605,8 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		await w.step(threadId);
 		const first = (await s.store.get(threadId))!;
 		expect(first).toMatchObject({ state: "failed", stateReason: "error" });
-		expect(await s.scheduler.slots("default")).toContain(threadId);
+		// Admission ended with the failed turn; only the sandbox waits out the grace.
+		expect(await s.scheduler.slots("default")).not.toContain(threadId);
 		s.advance(121_000);
 		{
 			const reaped = await w.reap((id) => s.forge.autosave(id));
@@ -652,8 +659,8 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		expect(await s.sandboxes.exec((await s.store.get(threadId))!.workspaceRef, ["cat", "one.txt"])).toMatchObject({ stdout: "one.txt\n" });
 		expect((await s.pool.query("select 1 from pim_forge.forge_events where thread_id = $1 and kind = 'workspace.lost'", [threadId])).rows).toHaveLength(1);
 		expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
-		// It kept its slot throughout: one slot, not two.
-		expect((await s.scheduler.slots("default")).filter((id) => id === threadId)).toHaveLength(1);
+		// It holds no slot at idle (admission was reacquired for the turn, then handed back), and never two.
+		expect((await s.scheduler.slots("default")).filter((id) => id === threadId)).toHaveLength(0);
 	});
 
 	it("tells the chat that started a thread when it fails before any turn: no sandbox backend, a checkout that failed, a provider that refused, a queue that never moved", async () => {
@@ -681,7 +688,8 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		// A queue that never moves: the thread waits behind a full pool, is requeued once, and fails with its chat told.
 		await s.scheduler.upsertPool({ poolId: "tiny", provider: "local", size: 1 });
 		const holder = await s.forge.start(ada, startReq(`early-${++n}`, { harness: "codex", pool: "tiny" }));
-		await s.worker({ turns: { codex: new ScriptedPort([]) } }).step(holder.threadId);
+		// The holder is executing (its admission held), so tiny is full for the waiter.
+		await s.scheduler.admit(holder.threadId, "tiny", "ada");
 		const waiting = await s.forge.start(ada, startReq(`early-${++n}`, { harness: "codex", pool: "tiny" }));
 		expect(await s.worker().step(waiting.threadId)).toBe("queued");
 		s.advance(31 * 60_000);
@@ -702,7 +710,9 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		expect(await s.store.get(threadId)).toMatchObject({ state: "failed", stateReason: "budget" });
 		expect((await wakesOf(threadId)).map((r) => r.dedupe_key)).toEqual([`coding:${threadId}:budget-${n}`, `coding:${threadId}:budget-more-${n}`]);
 
-		await s.pool.query("insert into pim_forge.forge_quotas values ('user', 'ada', 1, null, null) on conflict (subject_type, subject_id) do update set max_concurrent = 1");
+		// Concurrent quota now counts active execution only (an idle retained thread's stretch has ended), so a
+		// quota of zero concurrent executions is what refuses this start's admission.
+		await s.pool.query("insert into pim_forge.forge_quotas values ('user', 'ada', 0, null, null) on conflict (subject_type, subject_id) do update set max_concurrent = 0");
 		const over = await s.forge.start(ada, startReq(`quota-${++n}`, { harness: "claude-code" }));
 		await s.worker({ turns: { "claude-code": new ScriptedPort([]) } }).step(over.threadId);
 		expect(await s.store.get(over.threadId)).toMatchObject({ state: "failed", stateReason: "compute_quota" });

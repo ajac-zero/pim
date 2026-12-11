@@ -68,7 +68,7 @@ export class WorkspaceAgentComputeProvider implements ComputeProvider {
 		const ws = await this.workspace(handle, options.quiesceToken ? { quiesceToken: options.quiesceToken } : undefined);
 		let stdout = "";
 		let stderr = "";
-		for await (const e of ws.exec([...command], { cwd: options.cwd, env: options.env, timeoutMs: options.timeoutMs ?? 120_000, stdin: options.stdin })) {
+		for await (const e of ws.exec([...command], { cwd: options.cwd, env: options.env, timeoutMs: options.timeoutMs ?? 120_000, stdin: options.stdin, signal: options.signal })) {
 			if (e.type === "stdout") stdout += e.data;
 			else if (e.type === "stderr") stderr += e.data;
 			else if (e.type === "exit") return { code: e.code, stdout, stderr, ...(e.timedOut ? { timedOut: true } : {}) };

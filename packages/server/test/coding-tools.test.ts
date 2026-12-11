@@ -10,6 +10,11 @@ describe("what an agent reads of a coding thread", () => {
 		expect(() => threadArg({})).toThrow(/thread_id is required/);
 	});
 
+	it("refuses both spellings when they name different threads, and accepts them when they agree", () => {
+		expect(threadArg({ thread_id: "a", thread: "a" })).toBe("a");
+		expect(() => threadArg({ thread_id: "a", thread: "b" })).toThrow(/name different coding threads/);
+	});
+
 	it("briefs a thread without what only Forge may hold, and keeps what the agent decides by", () => {
 		const b = brief({ ...(thread as object), gatewayNonce: "secret", leaseHolder: "w1" } as never, { link: (id) => `/coding/${id}`, queue: { position: 2 }, checkpoint: { sha: "abc", message: "Checkpoint 1" } });
 		expect(JSON.stringify(b)).not.toMatch(/secret|w1|gatewayNonce|leaseHolder/);

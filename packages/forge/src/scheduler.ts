@@ -137,8 +137,8 @@ export class ForgeScheduler {
 	 * The pool a thread that names none is placed on: the first by priority that is enabled, healthy and has room, else the first healthy one (where it waits its turn). Null when no pool is usable, and the caller names its default.
 	 * With `provider`, only that provider's pools count. With `ownerId`, another person's outpost pool never counts: auto-placement has no fallback onto a private machine.
 	 */
-	async choosePool(o: { provider?: string; ownerId?: string } = {}): Promise<string | null> {
-		const pools = (await this.db.query<Row>("select p.pool_id, p.size, (select count(*) from pim_forge.forge_slots s where s.pool_id = p.pool_id) as held, (select count(*) from pim_forge.forge_queue w where w.pool_id = p.pool_id) as waiting from pim_forge.forge_pools p where p.enabled and ($1::text is null or p.provider = $1) and ($2::text is null or p.owner_id is null or p.owner_id = $2) order by p.priority desc, p.pool_id", [o.provider ?? null, o.ownerId ?? null])).rows;
+	async choosePool(o: { provider?: string; ownerId?: string; /** Personal outpost pools join automatic choice only when the caller explicitly asked for the outpost provider; a default hosted start never lands on someone's own machine by surprise. */ allowOutpost?: boolean } = {}): Promise<string | null> {
+		const pools = (await this.db.query<Row>("select p.pool_id, p.size, (select count(*) from pim_forge.forge_slots s where s.pool_id = p.pool_id) as held, (select count(*) from pim_forge.forge_queue w where w.pool_id = p.pool_id) as waiting from pim_forge.forge_pools p where p.enabled and ($1::text is null or p.provider = $1) and ($2::text is null or p.owner_id is null or p.owner_id = $2) and ($3::boolean or p.computer_id is null) order by p.priority desc, p.pool_id", [o.provider ?? null, o.ownerId ?? null, o.allowOutpost === true])).rows;
 		const now = this.clock();
 		const healthy: Row[] = [];
 		for (const p of pools) if (poolAvailable(await this.breaker(this.db, p.pool_id), now)) healthy.push(p);
@@ -154,7 +154,9 @@ export class ForgeScheduler {
 			// Admission re-checks the destination binding: a slot in another person's outpost pool is never given, whatever placed the thread here.
 			if (pool.owner_id && pool.owner_id !== ownerId) return { kind: "unhealthy", poolId } as Admission;
 			// A thread on the person's own outpost runs on their machine: no hosted slot, queue, breaker or compute stretch is ever taken for it.
+			// Exact owner equality is required: an outpost row with no owner, or another person's, never bypasses hosted admission.
 			if (pool.provider === "outpost" && pool.computer_id) {
+				if (pool.owner_id !== ownerId) return { kind: "unhealthy", poolId } as Admission;
 				await q.query("delete from pim_forge.forge_queue where thread_id = $1 and pool_id = $2", [threadId, poolId]);
 				return { kind: "slot", poolId, probe: false, wallClockMin: null } as Admission;
 			}
@@ -220,14 +222,18 @@ export class ForgeScheduler {
 			await lockPool(q, poolId);
 			const now = this.clock();
 			// An outpost pool has no hosted queue: any entries a thread still carries there from before the bypass are legacy, and go straight to provisioning.
-			const outpostPool = (await q.query<Row>("select provider, computer_id from pim_forge.forge_pools where pool_id = $1", [poolId])).rows[0];
+			const outpostPool = (await q.query<Row>("select provider, computer_id, owner_id from pim_forge.forge_pools where pool_id = $1", [poolId])).rows[0];
 			if (outpostPool?.provider === "outpost" && outpostPool.computer_id) {
-				const waiting = (await q.query<Row>("select thread_id from pim_forge.forge_queue where pool_id = $1 order by seq for update", [poolId])).rows;
+				const waiting = (await q.query<Row>("select thread_id, owner_id from pim_forge.forge_queue where pool_id = $1 order by seq for update", [poolId])).rows;
+				const converted: string[] = [];
 				for (const e of waiting) {
+					// Only the pool owner's own legacy entries convert; anything else stays queued rather than provisioning anywhere.
+					if (!outpostPool.owner_id || e.owner_id !== outpostPool.owner_id) continue;
 					await q.query("delete from pim_forge.forge_queue where thread_id = $1", [e.thread_id]);
 					await this.store.setState(q, e.thread_id, "provisioning", null, null);
+					converted.push(e.thread_id as string);
 				}
-				return waiting.map((e) => e.thread_id as string);
+				return converted;
 			}
 			const overdue = (await q.query<Row>("select * from pim_forge.forge_queue where pool_id = $1 and deadline_at <= $2 order by seq for update", [poolId, this.at(now)])).rows;
 			for (const e of overdue) {

@@ -167,7 +167,7 @@ export class Forge {
 		if (!repoName(req.repo)) throw new ForgeError("invalid", `Not a repository: ${req.repo}`);
 		if (harness === "amp" && ((req.pool && req.pool !== "orbs") || (req.provider && !["orbs", "amp-http"].includes(req.provider)))) throw new ForgeError("invalid", "Amp threads run in orbs, not in a pool");
 		// Pinned to a pool by id, or to a provider's first usable pool. An outpost pool belongs to its owner: another person's pool is refused here, before any placement is persisted.
-		const pool = harness === "amp" ? undefined : (req.pool ?? (req.provider ? ((await this.c.scheduler.choosePool({ provider: req.provider, ownerId: actor.ownerId })) ?? undefined) : undefined));
+		const pool = harness === "amp" ? undefined : (req.pool ?? (req.provider ? ((await this.c.scheduler.choosePool({ provider: req.provider, ownerId: actor.ownerId, allowOutpost: req.provider === "outpost" })) ?? undefined) : undefined));
 		if (harness !== "amp" && !req.pool && req.provider && !pool) throw new ForgeError("invalid", `No usable sandbox pool of provider ${req.provider}`);
 		const destination = pool ? await this.c.scheduler.poolDestination(pool) : null;
 		if (destination?.ownerId && destination.ownerId !== actor.ownerId) throw new ForgeError("invalid", `Pool ${pool} is another person's outpost and cannot run your thread`);

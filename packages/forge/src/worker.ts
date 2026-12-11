@@ -930,8 +930,20 @@ export class ForgeWorker {
 		const provisioner = this.provisioner!;
 		// A thread that names no pool takes the first with room by priority, as v1 placed it; one pinned at its start stays on that pool.
 		const poolId = thread.placement?.pool ?? (await scheduler.choosePool({ ownerId: thread.ownerId })) ?? this.d.defaultPool ?? "default";
+		// The destination is rechecked against the persisted pool row and persisted before any provisioning, credential, git or environment effect,
+		// so the provisioner (which routes by placement) can only ever run where admission said this thread belongs.
+		const dest = await scheduler.poolDestination(poolId);
+		const claimedComputer = (thread.placement?.computerId as string | undefined) ?? null;
+		if (dest?.provider === "outpost" && dest.computerId && (dest.ownerId !== thread.ownerId || (claimedComputer !== null && claimedComputer !== dest.computerId))) {
+			await store.fenced(thread.threadId, epoch, (q) => store.failEarly(q, thread.threadId, "provision_failed", `Destination ${poolId} does not match this thread's owner and paired computer; refusing to provision anywhere`));
+			return "done";
+		}
+		if (dest) {
+			await store.fenced(thread.threadId, epoch, (q, t) => store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId, provider: dest.provider, computerId: dest.computerId ?? undefined } }));
+			thread = (await store.get(thread.threadId))!;
+		}
 		// On the person's own outpost there is no hosted admission at all: drop any legacy slot/stretch this thread still carries, then admit() returns without taking one.
-		const outpost = await scheduler.isOutpostPool(poolId, thread.ownerId, thread.placement?.computerId);
+		const outpost = !!dest?.enabled && dest.provider === "outpost" && dest.computerId !== null && dest.ownerId === thread.ownerId;
 		if (outpost) await scheduler.reconcileOutpost(thread.threadId, poolId, thread.ownerId);
 		let admitted;
 		try {
@@ -1031,7 +1043,7 @@ export class ForgeWorker {
 		}
 		const destination = await scheduler.poolDestination(poolId);
 		await store.fenced(thread.threadId, epoch, async (q, t) => {
-			await store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId, ...(destination ? { provider: destination.provider, ...(destination.computerId ? { computerId: destination.computerId } : {}) } : {}) }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(environment ? { environment } : {}) } });
+			await store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId, ...(destination ? { provider: destination.provider, computerId: destination.computerId ?? undefined } : {}) }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(environment ? { environment } : {}) } });
 			// A thread brought back only for a push or a merge goes back to the state it was in, unless the person has sent it something since.
 			const back = await q.query<Row>("select payload -> 'restore' as restore from pim_forge.forge_inbox r where thread_id = $1 and kind = 'revive' and status in ('pending', 'taken') and not exists (select 1 from pim_forge.forge_inbox o where o.thread_id = r.thread_id and o.kind <> 'revive' and o.status = 'pending') order by seq limit 1", [thread.threadId]);
 			const restore = back.rows[0]?.restore as { state: "failed" | "waiting_input"; reason: string | null; detail: string | null } | null | undefined;

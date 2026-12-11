@@ -192,10 +192,17 @@ describe("ForgeScheduler on PostgreSQL", () => {
 		// A fresh owner: "ada" is already at her concurrency quota from the tests above, in this shared database.
 		await s.scheduler.upsertPool({ poolId: "outpost-cy-pc", provider: "outpost", size: 1, ownerId: "cy", computerId: "pc-cy" });
 		expect(await s.scheduler.poolDestination("outpost-cy-pc")).toMatchObject({ provider: "outpost", ownerId: "cy", computerId: "pc-cy" });
-		// Auto-placement by provider finds it for its owner and never for anyone else.
-		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "cy" })).toBe("outpost-cy-pc");
-		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "bo" })).toBeNull();
+		// Auto-placement by provider finds it for its owner and never for anyone else, but only when outposts are explicitly allowed: a default hosted choice never lands on a personal machine.
+		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "cy", allowOutpost: true })).toBe("outpost-cy-pc");
+		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "cy" })).toBeNull();
+		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "bo", allowOutpost: true })).toBeNull();
 		expect(await s.scheduler.choosePool({ ownerId: "bo" })).not.toBe("outpost-cy-pc");
+		expect(await s.scheduler.choosePool({ ownerId: "cy" })).not.toBe("outpost-cy-pc");
+		// A null-owned outpost row never bypasses: not busy admission, not the outpost predicate.
+		await s.scheduler.upsertPool({ poolId: "outpost-null", provider: "outpost", size: 1, ownerId: null, computerId: "pc-null" });
+		expect(await s.scheduler.isOutpostPool("outpost-null", "cy")).toBe(false);
+		expect(await s.scheduler.admit(await thread("cy"), "outpost-null", "cy")).toMatchObject({ kind: "unhealthy" });
+		expect(await s.scheduler.slots("outpost-null")).toEqual([]);
 		// Admission re-checks the binding even when a thread was aimed at the pool directly.
 		const b = await thread("bo");
 		expect(await s.scheduler.admit(b, "outpost-cy-pc", "bo")).toMatchObject({ kind: "unhealthy" });

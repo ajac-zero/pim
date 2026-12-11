@@ -153,15 +153,45 @@ describe("an executed Outpost thread's retained workspace", () => {
 		expect(await w.reap()).not.toContain(threadId);
 		expect(await engine.listSessions()).toHaveLength(1);
 
-		// A spoofed placement cannot borrow the bypass: a hosted-pool thread claiming outpost placement still takes a hosted slot and stretch.
+		// An unpinned default start never lands on the person's outpost, however high its priority: it takes the hosted pool, with the validated destination persisted before provisioning.
+		await s.scheduler.upsertPool({ poolId: "outpost-ada-pc", provider: "outpost", size: 1, priority: 100, ownerId: "ada", computerId: "pc1" });
+		const unpinned = await f.start(ada, startReq("oop-unpinned", { harness: "claude-code" }));
+		expect((await s.store.get(unpinned.threadId))!.placement).toBeFalsy();
+		const sessionsBeforeUnpinned = (await engine.listSessions()).length;
+		await w.step(unpinned.threadId);
+		const unpinnedRow = (await s.store.get(unpinned.threadId))!;
+		expect(unpinnedRow.placement, unpinnedRow.stateDetail ?? "").toMatchObject({ pool: "default", provider: "local" });
+		expect(unpinnedRow.placement.computerId).toBeUndefined();
+		expect(String(unpinnedRow.workspaceRef?.provider ?? "")).not.toMatch(/^outpost:/);
+		expect(await s.scheduler.slots("default")).toContain(unpinned.threadId);
+		expect(await engine.listSessions()).toHaveLength(sessionsBeforeUnpinned);
+		await f.archive(ada, unpinned.threadId);
+		expect(await s.scheduler.slots("default")).not.toContain(unpinned.threadId);
+
+		// A spoofed placement cannot borrow the bypass or route execution: on a hosted pool the forged computer claim is cleared by the validated destination before provisioning, and hosted admission applies.
 		const spoof = await f.start(ada, startReq("oop-spoof", { harness: "claude-code", pool: "default" }));
 		await s.store.locked(spoof.threadId, (q) => s.store.patch(q, spoof.threadId, { placement: { pool: "default", provider: "outpost", computerId: "pc1" } }));
 		await w.step(spoof.threadId);
-		expect((await s.store.get(spoof.threadId))!.state).toBe("idle");
+		const spoofRow = (await s.store.get(spoof.threadId))!;
+		expect(spoofRow.placement).toMatchObject({ pool: "default", provider: "local" });
+		expect(spoofRow.placement.computerId).toBeUndefined();
 		expect(await s.scheduler.slots("default")).toContain(spoof.threadId);
 		expect(await openStretch(spoof.threadId)).toBe(1);
 		await f.archive(ada, spoof.threadId);
 		expect(await s.scheduler.slots("default")).not.toContain(spoof.threadId);
+
+		// A forged computer claim on a real outpost pool is refused before anything provisions: no slotless admission, no workspace anywhere.
+		const forged = await f.start(ada, startReq("oop-forged", { harness: "claude-code", pool: "outpost-ada-pc" }));
+		await s.store.locked(forged.threadId, (q) => s.store.patch(q, forged.threadId, { placement: { pool: "outpost-ada-pc", provider: "outpost", computerId: "pc-other" } }));
+		const sessionsBeforeForged = (await engine.listSessions()).length;
+		await w.step(forged.threadId);
+		const forgedRow = (await s.store.get(forged.threadId))!;
+		expect(forgedRow.state).toBe("failed");
+		expect(forgedRow.stateReason).toBe("provision_failed");
+		expect(forgedRow.workspaceRef).toBeFalsy();
+		expect(await s.scheduler.slots("outpost-ada-pc")).toEqual([]);
+		expect(await usageRows(forged.threadId)).toEqual([]);
+		expect(await engine.listSessions()).toHaveLength(sessionsBeforeForged);
 
 		// Hosted quotas now exhausted: a hosted thread cannot start, an outpost thread still can.
 		await s.pool.query("insert into pim_forge.forge_quotas (subject_type, subject_id, compute_minutes, max_concurrent, max_session_minutes) values ('user', 'ada', 0, 0, 0) on conflict (subject_type, subject_id) do update set compute_minutes = 0, max_concurrent = 0, max_session_minutes = 0");
@@ -177,7 +207,7 @@ describe("an executed Outpost thread's retained workspace", () => {
 		expect(await s.scheduler.slots("outpost-ada-pc")).toEqual([]);
 		expect(await usageRows(second.threadId)).toEqual([]);
 		expect(await sessionIds()).toContain(sessionId);
-		expect(await engine.listSessions()).toHaveLength(3);
+		expect(await engine.listSessions()).toHaveLength(2);
 
 		// Legacy reconciliation: a slot and open stretch recorded before the bypass are ended idempotently, files untouched, hosted rows elsewhere untouched.
 		const legacyAt = new Date(s.clock() - 600_000);

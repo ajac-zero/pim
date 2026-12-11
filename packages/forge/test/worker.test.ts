@@ -555,7 +555,8 @@ describe("stopping, keeping and retrying turns", () => {
 		// "fast" holds one, "spare" one, and the rest overflow to the pool with room (default).
 		expect(placed).toEqual(["fast", "spare", "default"]);
 		const pinned = await s.forge.start(ada, startReq("place-4", { harness: "claude-code", provider: "local" } as never));
-		expect((await s.store.get(pinned.threadId))!.placement).toEqual({ pool: "default" });
+		// The persisted placement carries the destination (pool and its provider), recorded before any side effect.
+		expect((await s.store.get(pinned.threadId))!.placement).toEqual({ pool: "default", provider: "local" });
 		await expect(s.forge.start(ada, startReq("place-5", { harness: "claude-code", provider: "nowhere" } as never))).rejects.toMatchObject({ code: "invalid" });
 	});
 });

@@ -1250,6 +1250,9 @@ export class Link {
 			}
 		} catch (error) {
 			if (error instanceof CodingWorkspaceError) throw new CallError(error.message, error.code);
+			// A raw filesystem failure already carries its code; say it as a CallError so the reply's code is structured on every path, not only when the recipient happens to read `.code` off a raw error.
+			const code = (error as { code?: unknown })?.code;
+			if (typeof code === "string" && code !== "") throw new CallError(error instanceof Error ? error.message : String(error), code);
 			throw error;
 		}
 	}
@@ -1292,6 +1295,8 @@ export class Link {
 		} catch (error) {
 			this.#machine.control?.clearTask(taskId);
 			if (error instanceof CodingWorkspaceError) throw new CallError(error.message, error.code);
+			const code = (error as { code?: unknown })?.code;
+			if (typeof code === "string" && code !== "") throw new CallError(error instanceof Error ? error.message : String(error), code);
 			throw error;
 		}
 		controller.signal.addEventListener("abort", onAbort, { once: true });

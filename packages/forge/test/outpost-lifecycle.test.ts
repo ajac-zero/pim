@@ -3,7 +3,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { OutpostWorkspaceProvider, type OutpostTransport } from "@pim/coding/workspace/outpost";
-import { CodingWorkspaceEngine, CodingWorkspaceError } from "../../../services/computer/pim-computer.ts";
+import { CodingWorkspaceEngine, CodingWorkspaceError, Link, type Machine } from "../../../services/computer/pim-computer.ts";
+import { restoreHarnessCredentials } from "@pim/coding/vault/inject";
+import { WorkspaceFileError, WorkspacePathError } from "@pim/coding/workspace/types";
 import { RoutingComputeProvider, type ComputeProvider } from "../src/compute";
 import { WorkspaceAgentComputeProvider } from "../src/workspace-agent";
 import { execFileSync } from "node:child_process";
@@ -249,5 +251,166 @@ describe("an executed Outpost thread's retained workspace", () => {
 		expect(await sessionIds()).not.toContain(sessionId);
 		expect((await engine.listSessions()).length).toBeGreaterThan(0);
 		expect(await usageRows(threadId)).toEqual([]);
+	});
+
+	it("prepares a retained workspace whose checkout never landed before its retry turn runs", async () => {
+		let prepares = 0;
+		const port = new ScriptedPort([
+			{ outcome: "completed", text: "retried after preparation" },
+			{ outcome: "completed", text: "resumed with edits" },
+		]);
+		const w = s.worker({
+			repoDir: undefined,
+			turns: { "claude-code": port },
+			prepareWorkspace: async (_thread, handle) => {
+				prepares += 1;
+				if (prepares === 1) {
+					// A command ran before the failure, so the workspace cannot be proven quiescent and is retained, as a failed clone leaves it.
+					await routing.exec(handle, ["true"], { cwd: "/workspace", timeoutMs: 60_000 });
+					throw new Error("clone failed (simulated)");
+				}
+				const r = await routing.exec(handle, ["git", "clone", "-q", bareRepo, "repo"], { cwd: "/workspace", timeoutMs: 60_000 });
+				if (r.code !== 0) throw new Error(`clone failed: ${r.stderr.slice(-300)}`);
+			},
+			compute: routing,
+			computeForThread: (t) => {
+				const placed = t.placement?.computerId ? routing.resolve(`outpost:${t.ownerId}:${String(t.placement.computerId)}`) : null;
+				if (t.placement?.computerId && !placed) throw new Error("no outpost compute for this thread");
+				return placed ?? (s.sandboxes as unknown as ComputeProvider);
+			},
+			computeForHandle: (h) => routing.resolve(h.provider),
+		});
+		const f = forge();
+		const { threadId } = await f.start(ada, startReq("oop-retained-retry", { harness: "claude-code", pool: "outpost-ada-pc" }));
+		await w.step(threadId);
+		const failed = (await s.store.get(threadId))!;
+		expect(failed.state, failed.stateDetail ?? "").toBe("failed");
+		expect(failed.stateReason).toBe("checkout_failed");
+		expect(failed.workspaceRef?.provider).toBe("outpost:ada:pc1");
+		expect(prepares).toBe(1);
+		const sessionId = failed.workspaceRef!.id;
+		await expect(engine.stat(sessionId, "repo")).rejects.toThrow();
+		// The person's retry: preparation runs again here, before the turn, because the retained workspace has no checkout.
+		await f.steer(ada, threadId, "try again", "oop-retained-retry-1");
+		await w.step(threadId);
+		const retried = (await s.store.get(threadId))!;
+		expect(retried.state, retried.stateDetail ?? "").toBe("idle");
+		expect(prepares).toBe(2);
+		expect(Buffer.from((await engine.read(sessionId, "repo/README.md", 0, 16)).data, "base64").toString()).toBe("hello\n");
+		// The first preparation never completed, so base and environment are initialized on this retry, not skipped.
+		expect(retried.baseSha).toBeTruthy();
+		expect(retried.provisioning?.environment).toBeTruthy();
+		expect(retried.provisioning?.checkoutReady).toBe(true);
+		// Work made in the prepared checkout survives the next resume untouched, and preparation does not run again.
+		await engine.write(sessionId, "repo/edit.txt", 0, Buffer.from("keep").toString("base64"), { truncate: true });
+		await f.steer(ada, threadId, "again", "oop-retained-retry-2");
+		await w.step(threadId);
+		const resumed = (await s.store.get(threadId))!;
+		expect(resumed.state, resumed.stateDetail ?? "").toBe("idle");
+		expect(prepares).toBe(2);
+		expect(Buffer.from((await engine.read(sessionId, "repo/edit.txt", 0, 4)).data, "base64").toString()).toBe("keep");
+	});
+
+	it("does not run a turn on a retained workspace whose repository dir is a partial checkout with no valid HEAD", async () => {
+		let prepares = 0;
+		const port = new ScriptedPort([{ outcome: "completed", text: "must not run" }]);
+		const w = s.worker({
+			repoDir: undefined,
+			turns: { "claude-code": port },
+			prepareWorkspace: async (_thread, handle) => {
+				prepares += 1;
+				if (prepares === 1) {
+					// A command ran and a partial `.git` was left, so the workspace is retained with neither HEAD nor a ready marker.
+					await routing.exec(handle, ["sh", "-c", "mkdir -p repo/.git"], { cwd: "/workspace", timeoutMs: 60_000 });
+					throw new Error("clone failed (simulated)");
+				}
+				// What the canonical preparation proves here: `.git` present, no valid HEAD, no ready marker — an incomplete checkout it must refuse, not a repository to run in.
+				throw new Error("backup_inconsistent: existing checkout is incomplete");
+			},
+			compute: routing,
+			computeForThread: (t) => {
+				const placed = t.placement?.computerId ? routing.resolve(`outpost:${t.ownerId}:${String(t.placement.computerId)}`) : null;
+				if (t.placement?.computerId && !placed) throw new Error("no outpost compute for this thread");
+				return placed ?? (s.sandboxes as unknown as ComputeProvider);
+			},
+			computeForHandle: (h) => routing.resolve(h.provider),
+		});
+		const f = forge();
+		const { threadId } = await f.start(ada, startReq("oop-retained-partial", { harness: "claude-code", pool: "outpost-ada-pc" }));
+		await w.step(threadId);
+		const failed = (await s.store.get(threadId))!;
+		expect(failed.stateReason).toBe("checkout_failed");
+		expect(failed.workspaceRef?.provider).toBe("outpost:ada:pc1");
+		await f.steer(ada, threadId, "try again", "oop-retained-partial-1");
+		await w.step(threadId);
+		const retried = (await s.store.get(threadId))!;
+		expect(retried.state, retried.stateDetail ?? "").toBe("failed");
+		expect(retried.stateReason).toBe("checkout_failed");
+		expect(retried.stateDetail ?? "").toContain("backup_inconsistent");
+		expect(prepares).toBe(2);
+	});
+
+	it("treats a missing harness auth file as absence through the real wire, provider and vault, on first use and on retry, and refuses an escaping symlink", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pim-outpost-auth-"));
+		try {
+			const localEngine = new CodingWorkspaceEngine({ baseDir: dir });
+			const sent: string[] = [];
+			const machine: Machine = {
+				root: dir,
+				codingWorkspaces: localEngine,
+				exec: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, truncated: false }),
+			};
+			const link = new Link(machine, (m) => sent.push(String(m)));
+			try {
+				let nextId = 0;
+				// The transport a server process actually gets: the device's reply frame, reshaped as the Relay reshapes it (a ComputerError whose own code is generic and whose `remote` carries the device's code).
+				const call = async <T>(op: string, args: Record<string, unknown>): Promise<T> => {
+					const id = `vault-${++nextId}`;
+					link.receive(JSON.stringify({ type: "call", id, op, args }));
+					const deadline = Date.now() + 10_000;
+					for (;;) {
+						const frame = sent.map((s) => {
+							try {
+								return JSON.parse(s) as { type?: string; id?: string; error?: { message?: unknown; code?: unknown }; result?: unknown };
+							} catch {
+								return null;
+							}
+						}).find((m) => m?.type === "reply" && m.id === id);
+						if (frame) {
+							if (frame.error) throw Object.assign(new Error(String(frame.error.message ?? "The computer failed")), { code: "computer_error", remote: { code: frame.error.code } });
+							return frame.result as T;
+						}
+						if (Date.now() > deadline) throw new Error(`no reply for ${op}`);
+						await new Promise((r) => setTimeout(r, 5));
+					}
+				};
+				const transport: OutpostTransport = { call, openExec: (input, onEvent) => localEngine.openExec(input, onEvent) };
+				const provider = new OutpostWorkspaceProvider({ transport, id: "outpost:ada:pc1" });
+				const ref = await provider.create({ sessionId: "thread-auth", image: "unused", repo: { url: "https://example.invalid/repo.git", ref: "HEAD", branch: "main" }, limits: { cpu: 1, memMiB: 512, diskMiB: 512, pids: 64, wallClockMin: null }, egress: { allow: [] }, gitAuth: { mode: "none" } });
+				const ws = await provider.get(ref);
+				expect(ws).not.toBeNull();
+				// The git helper's directory, as a first provisioning leaves it: `.config` exists, the harness's auth file does not.
+				await ws!.writeFile("/workspace/.config/other.txt", new TextEncoder().encode("x"));
+				const vault = { load: async () => ({ version: 0, files: null }) } as never;
+				const owns = async () => true;
+				const target = { userId: "ada", ref: { id: ref.id, providerId: ref.providerId, sessionId: ref.sessionId }, workspace: ws! };
+				// First use and retry alike: clearing the absent auth file is absence, not a failure, and no auth file is invented.
+				expect(await restoreHarnessCredentials(vault, owns, target, "muse")).toMatchObject({ connected: false });
+				expect(await restoreHarnessCredentials(vault, owns, target, "muse")).toMatchObject({ connected: false });
+				await expect(ws!.stat("/workspace/.config/muse/auth.json")).rejects.toBeInstanceOf(WorkspaceFileError);
+				await expect(ws!.remove("/workspace/.config/muse/auth.json")).rejects.toBeInstanceOf(WorkspaceFileError);
+				// A symlink out of the workspace is a path violation: it fails closed and the outside file is untouched.
+				const outside = path.join(dir, "outside");
+				await fs.mkdir(outside);
+				await fs.writeFile(path.join(outside, "auth.json"), "secret");
+				await fs.symlink(outside, path.join(dir, "thread-auth", "work", ".config", "muse"));
+				await expect(restoreHarnessCredentials(vault, owns, target, "muse")).rejects.toBeInstanceOf(WorkspacePathError);
+				expect(await fs.readFile(path.join(outside, "auth.json"), "utf8")).toBe("secret");
+			} finally {
+				link.close();
+			}
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 });

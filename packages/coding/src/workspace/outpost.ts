@@ -92,8 +92,9 @@ type DeviceErrorShape = { code?: unknown; message?: unknown; remote?: { code?: u
 const errorCode = (error: unknown): string | undefined => {
 	if (typeof error !== "object" || error === null) return undefined;
 	const e = error as DeviceErrorShape;
-	if (typeof e.code === "string") return e.code;
+	// A Relay failure's own code is generic ("computer_error"); the device's structured code rides in `remote`, so it wins when both are present.
 	if (typeof e.remote?.code === "string") return e.remote.code;
+	if (typeof e.code === "string") return e.code;
 	const message = typeof e.message === "string" ? e.message : "";
 	const known = /^(ENOENT|ENOTDIR|EISDIR|EACCES|EPERM|EINVAL|ENOSYS|EPAUSED|EAGAIN|ESTALE|ECANCELED|session_busy|session_frozen|session_not_frozen|session_instance_mismatch|session_freeze_mismatch|quiesce_unverifiable)\b/.exec(message);
 	return known?.[1];

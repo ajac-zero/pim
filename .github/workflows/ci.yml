@@ -296,7 +296,7 @@ jobs:
       - name: Run macOS platform-specific TypeScript tests
         run: |
           HELPER_BIN="$(swift build --package-path services/computer/macos --show-bin-path)/pim-outpost-helper"
-          PIM_MACOS_HELPER_BIN="$HELPER_BIN" pnpm exec vitest run services/computer/test/computer-files.test.ts services/computer/test/macos-outpost.test.ts services/computer/test/strip-only.test.ts
+          PIM_MACOS_HELPER_BIN="$HELPER_BIN" pnpm exec vitest run services/computer/test/computer-files.test.ts services/computer/test/coding-workspace.test.ts services/computer/test/macos-outpost.test.ts services/computer/test/strip-only.test.ts
 
   # The one required check. It always runs, and fails if `changes` failed or if any job fails, is cancelled, or was selected and did not succeed.
   ci:

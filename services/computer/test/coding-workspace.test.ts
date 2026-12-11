@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Link, type Machine } from "../pim-computer.ts";
+import { OutpostWorkspaceProvider, type OutpostTransport } from "../../../packages/coding/src/workspace/outpost.ts";
 import { CodingWorkspaceEngine, CodingWorkspaceError, type CodingExecEvent } from "../coding-workspace.ts";
 
 const dirs: string[] = [];
@@ -15,9 +16,9 @@ afterEach(async () => {
 	await Promise.all(dirs.splice(0).map((d) => fs.rm(d, { recursive: true, force: true })));
 });
 
-const collect = (engine: CodingWorkspaceEngine, input: Parameters<CodingWorkspaceEngine["openExec"]>[0]) => {
+const collect = async (engine: CodingWorkspaceEngine, input: Parameters<CodingWorkspaceEngine["openExec"]>[0]) => {
 	const events: CodingExecEvent[] = [];
-	const handle = engine.openExec(input, (e) => events.push(e));
+	const handle = await engine.openExec(input, (e) => events.push(e));
 	return { events, handle, done: new Promise<void>((resolve) => {
 		const check = () => (events.some((e) => e.type === "exit") ? resolve() : setTimeout(check, 5));
 		check();
@@ -56,7 +57,7 @@ describe("CodingWorkspaceEngine", () => {
 	it("streams stdout and stderr in order, feeds stdin, and puts HOME inside the session", async () => {
 		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
 		await engine.create("thread-one");
-		const run = collect(engine, { sessionId: "thread-one", cmd: ["sh", "-c", "cat; echo out; echo err >&2; printf %s \"$HOME\""], stdin: "hi\n", timeoutMs: 10_000 });
+		const run = await collect(engine, { sessionId: "thread-one", cmd: ["sh", "-c", "cat; echo out; echo err >&2; printf %s \"$HOME\""], stdin: "hi\n", timeoutMs: 10_000 });
 		await run.done;
 		expect(text(run.events, "stdout")).toContain("hi\nout");
 		expect(text(run.events, "stdout")).toContain(path.join("thread-one", "home"));
@@ -65,15 +66,24 @@ describe("CodingWorkspaceEngine", () => {
 		expect(run.events.filter((e) => e.type === "exit")).toHaveLength(1);
 	});
 
+	it("decodes stdout across pipe chunk boundaries without splitting a character", async () => {
+		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
+		await engine.create("thread-one");
+		const run = await collect(engine, { sessionId: "thread-one", cmd: ["node", "-e", "process.stdout.write('é'.repeat(50000))"], timeoutMs: 10_000 });
+		await run.done;
+		expect(text(run.events, "stdout")).toBe("é".repeat(50_000));
+		expect(run.events.filter((e) => e.type === "stdout").every((e) => (e as { data: string }).data.length <= 32_768)).toBe(true);
+	});
+
 	it("kills the process group on abort and on timeout, each with one exit", async () => {
 		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
 		await engine.create("thread-one");
-		const aborted = collect(engine, { sessionId: "thread-one", cmd: ["sh", "-c", "sleep 30 & wait"], timeoutMs: 60_000 });
+		const aborted = await collect(engine, { sessionId: "thread-one", cmd: ["sh", "-c", "sleep 30 & wait"], timeoutMs: 60_000 });
 		await new Promise((r) => setTimeout(r, 150));
 		aborted.handle.abort();
 		await aborted.done;
 		expect(aborted.events.at(-1)).toMatchObject({ type: "exit", code: null });
-		const timed = collect(engine, { sessionId: "thread-one", cmd: ["sleep", "30"], timeoutMs: 200 });
+		const timed = await collect(engine, { sessionId: "thread-one", cmd: ["sleep", "30"], timeoutMs: 200 });
 		await timed.done;
 		expect(timed.events.at(-1)).toMatchObject({ type: "exit", code: null, timedOut: true });
 	});
@@ -81,7 +91,7 @@ describe("CodingWorkspaceEngine", () => {
 	it("holds output while paused and releases it in order", async () => {
 		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
 		await engine.create("thread-one");
-		const run = collect(engine, { sessionId: "thread-one", cmd: ["sh", "-c", "printf a; sleep 0.2; printf b"], timeoutMs: 10_000 });
+		const run = await collect(engine, { sessionId: "thread-one", cmd: ["sh", "-c", "printf a; sleep 0.2; printf b"], timeoutMs: 10_000 });
 		run.handle.setPaused(true);
 		await new Promise((r) => setTimeout(r, 350));
 		const held = run.events.filter((e) => e.type === "stdout").map((e) => (e as { data: string }).data).join("");
@@ -90,28 +100,90 @@ describe("CodingWorkspaceEngine", () => {
 		expect(text(run.events, "stdout")).toBe("ab");
 	});
 
-	it("quiesce is busy while a command runs, frozen writes refuse, and only the matching safe destroy deletes", async () => {
+	it("the root itself stats and lists (the provider's get depends on it)", async () => {
+		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
+		await engine.create("thread-one");
+		expect(await engine.stat("thread-one", "")).toMatchObject({ type: "dir" });
+		expect(await engine.stat("thread-one", "/workspace")).toMatchObject({ type: "dir" });
+		expect(await engine.list("thread-one", "")).toEqual([]);
+	});
+
+	it("a session nothing ran in freezes and safe-destroys; frozen exec spends the freeze, so nothing is deleted after it", async () => {
+		const dir = await base();
+		const engine = new CodingWorkspaceEngine({ baseDir: dir });
+		await engine.create("thread-clean");
+		await engine.write("thread-clean", "keep.txt", 0, Buffer.from("work").toString("base64"), { truncate: true });
+		const frozen = await engine.quiesce("thread-clean");
+		await expect(engine.write("thread-clean", "keep.txt", 0, "eA==", {})).rejects.toMatchObject({ code: "session_frozen" });
+		await expect(engine.openExec({ sessionId: "thread-clean", cmd: ["true"], timeoutMs: 5_000 }, () => {})).rejects.toMatchObject({ code: "session_frozen" });
+		const allowed = await collect(engine, { sessionId: "thread-clean", cmd: ["true"], timeoutMs: 5_000, quiesceToken: frozen.token });
+		await allowed.done;
+		expect(allowed.events.at(-1)).toEqual({ type: "exit", code: 0 });
+		// The frozen command spent the freeze: the old token proves nothing any more, and the files stay.
+		await expect(engine.destroy("thread-clean", { safe: true, token: frozen.token, instanceId: frozen.instanceId })).rejects.toMatchObject({ code: "session_not_frozen" });
+		expect(await engine.read("thread-clean", "keep.txt", 0, 4)).toEqual({ data: Buffer.from("work").toString("base64") });
+	});
+
+	it("a session that ran commands is busy while they run, then unverifiable forever: retained, never deleted", async () => {
+		const dir = await base();
+		const engine = new CodingWorkspaceEngine({ baseDir: dir });
+		await engine.create("thread-ran");
+		await engine.write("thread-ran", "keep.txt", 0, Buffer.from("work").toString("base64"), { truncate: true });
+		const running = await collect(engine, { sessionId: "thread-ran", cmd: ["sleep", "30"], timeoutMs: 60_000 });
+		await expect(engine.quiesce("thread-ran")).rejects.toMatchObject({ code: "session_busy" });
+		// Reconciling create during the command must not lose track of it.
+		await engine.create("thread-ran");
+		await expect(engine.quiesce("thread-ran")).rejects.toMatchObject({ code: "session_busy" });
+		running.handle.abort();
+		await running.done;
+		await expect(engine.quiesce("thread-ran")).rejects.toMatchObject({ code: "quiesce_unverifiable" });
+		await expect(engine.destroy("thread-ran", { safe: true, token: "any", instanceId: engine.instanceId })).rejects.toMatchObject({ code: "session_not_frozen" });
+		expect(await engine.read("thread-ran", "keep.txt", 0, 4)).toEqual({ data: Buffer.from("work").toString("base64") });
+	});
+
+	it("a daemonized escapee and a TERM-ignoring command never make quiesce pass, and abort still kills the stubborn one", async () => {
 		const dir = await base();
 		const engine = new CodingWorkspaceEngine({ baseDir: dir });
 		await engine.create("thread-one");
 		await engine.write("thread-one", "keep.txt", 0, Buffer.from("work").toString("base64"), { truncate: true });
-		const running = collect(engine, { sessionId: "thread-one", cmd: ["sleep", "30"], timeoutMs: 60_000 });
-		await new Promise((r) => setTimeout(r, 150));
-		await expect(engine.quiesce("thread-one")).rejects.toMatchObject({ code: "session_busy" });
-		running.handle.abort();
-		await running.done;
-		const frozen = await engine.quiesce("thread-one");
-		await expect(engine.write("thread-one", "keep.txt", 0, "eA==", {})).rejects.toMatchObject({ code: "session_frozen" });
-		const denied = collect(engine, { sessionId: "thread-one", cmd: ["true"], timeoutMs: 5_000 });
-		await denied.done;
-		expect(denied.events.at(-1)).toMatchObject({ type: "exit", code: null, signal: "session_frozen" });
-		const allowed = collect(engine, { sessionId: "thread-one", cmd: ["true"], timeoutMs: 5_000, quiesceToken: frozen.token });
-		await allowed.done;
-		expect(allowed.events.at(-1)).toEqual({ type: "exit", code: 0 });
-		await expect(engine.destroy("thread-one", { safe: true, token: "wrong", instanceId: frozen.instanceId })).rejects.toMatchObject({ code: "session_freeze_mismatch" });
-		expect(await engine.read("thread-one", "keep.txt", 0, 4, frozen.token)).toEqual({ data: Buffer.from("work").toString("base64") });
-		await engine.destroy("thread-one", { safe: true, token: frozen.token, instanceId: frozen.instanceId });
-		await expect(engine.stat("thread-one", "")).rejects.toBeInstanceOf(CodingWorkspaceError);
+		const daemon = await collect(engine, { sessionId: "thread-one", cmd: ["sh", "-c", "setsid sleep 37 >/dev/null 2>&1 & echo $! > daemon.pid; echo started"], timeoutMs: 10_000 });
+		await daemon.done;
+		expect(daemon.events.at(-1)).toEqual({ type: "exit", code: 0 });
+		await expect(engine.quiesce("thread-one")).rejects.toMatchObject({ code: "quiesce_unverifiable" });
+		const pidText = await engine.read("thread-one", "daemon.pid", 0, 64).then((r) => Buffer.from(r.data, "base64").toString("utf8").trim()).catch(() => "");
+		const stubborn = await collect(engine, { sessionId: "thread-one", cmd: ["sh", "-c", "trap \"\" TERM; echo ready; sleep 5"], timeoutMs: 60_000 });
+		await new Promise((r) => setTimeout(r, 200));
+		stubborn.handle.abort();
+		await stubborn.done;
+		expect(stubborn.events.at(-1)).toMatchObject({ type: "exit", code: null, signal: "SIGKILL" });
+		expect(await engine.read("thread-one", "keep.txt", 0, 4)).toEqual({ data: Buffer.from("work").toString("base64") });
+		if (/^\d+$/.test(pidText)) {
+			try {
+				process.kill(Number(pidText), "SIGKILL");
+			} catch {}
+		}
+	});
+
+	it("quiesce and a write serialize in call order, in both directions", async () => {
+		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
+		await engine.create("thread-a");
+		const written = engine.write("thread-a", "a.txt", 0, Buffer.from("one").toString("base64"), { truncate: true });
+		const frozenA = engine.quiesce("thread-a");
+		await written;
+		const tokenA = await frozenA;
+		expect(await engine.read("thread-a", "a.txt", 0, 3, tokenA.token)).toEqual({ data: Buffer.from("one").toString("base64") });
+		await engine.destroy("thread-a", { safe: true, token: tokenA.token, instanceId: tokenA.instanceId });
+		await engine.create("thread-b");
+		const frozenB = engine.quiesce("thread-b");
+		const late = engine.write("thread-b", "b.txt", 0, Buffer.from("two").toString("base64"), { truncate: true });
+		await frozenB;
+		await expect(late).rejects.toMatchObject({ code: "session_frozen" });
+	});
+
+	it("stdin in the open request is refused whole; frames carry it instead", async () => {
+		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
+		await engine.create("thread-one");
+		await expect(engine.openExec({ sessionId: "thread-one", cmd: ["cat"], stdin: "x".repeat(70_000), timeoutMs: 5_000 }, () => {})).rejects.toMatchObject({ code: "EINVAL" });
 	});
 
 	it("a freeze from a previous engine boot cannot destroy, and unfreezing it is the way back", async () => {
@@ -126,6 +198,21 @@ describe("CodingWorkspaceEngine", () => {
 		const refrozen = await second.quiesce("thread-one");
 		expect(refrozen.instanceId).toBe(second.instanceId);
 		await second.destroy("thread-one", { safe: true, token: refrozen.token, instanceId: refrozen.instanceId });
+	});
+
+	it("a session active in the dead boot is uncertain in the new one: no freeze, no safe destroy, files retained", async () => {
+		const dir = await base();
+		const first = new CodingWorkspaceEngine({ baseDir: dir });
+		await first.create("thread-one");
+		await first.write("thread-one", "keep.txt", 0, Buffer.from("work").toString("base64"), { truncate: true });
+		const running = await collect(first, { sessionId: "thread-one", cmd: ["sleep", "30"], timeoutMs: 60_000 });
+		const second = new CodingWorkspaceEngine({ baseDir: dir });
+		await expect(second.quiesce("thread-one")).rejects.toMatchObject({ code: "quiesce_unverifiable" });
+		await expect(second.destroy("thread-one", { safe: true, token: "any", instanceId: first.instanceId })).rejects.toMatchObject({ code: "session_not_frozen" });
+		running.handle.abort();
+		await running.done;
+		await expect(second.quiesce("thread-one")).rejects.toMatchObject({ code: "quiesce_unverifiable" });
+		expect(await second.read("thread-one", "keep.txt", 0, 4)).toEqual({ data: Buffer.from("work").toString("base64") });
 	});
 });
 
@@ -157,6 +244,28 @@ describe("Link coding_ws frames", () => {
 		link.close();
 	});
 
+	it("drops an oversize stdin frame instead of writing it whole", async () => {
+		const dir = await base();
+		const engine = new CodingWorkspaceEngine({ baseDir: dir });
+		const sent: string[] = [];
+		const link = new Link(
+			{ root: dir, codingWorkspaces: engine, exec: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, truncated: false }) },
+			(m) => sent.push(String(m)),
+		);
+		const call = (id: string, op: string, args: Record<string, unknown>) => link.receive(JSON.stringify({ type: "call", id, op, args }));
+		call("c1", "coding_ws_create", { sessionId: "thread-one" });
+		await new Promise((r) => setTimeout(r, 50));
+		call("c2", "coding_ws_exec_open", { channel: 9, sessionId: "thread-one", cmd: ["cat"], timeoutMs: 10_000 });
+		await new Promise((r) => setTimeout(r, 50));
+		link.receive(JSON.stringify({ type: "ws_exec_in", channel: 9, data: "x".repeat(300_000) }));
+		link.receive(JSON.stringify({ type: "ws_exec_in", channel: 9, data: "ok" }));
+		link.receive(JSON.stringify({ type: "ws_exec_in", channel: 9, end: true }));
+		await new Promise((r) => setTimeout(r, 250));
+		const out = sent.filter((s) => s.includes('"ws_exec"')).map((s) => JSON.parse(s)).filter((f) => f.event.type === "stdout").map((f) => f.event.data).join("");
+		expect(out).toBe("ok");
+		link.close();
+	});
+
 	it("refuses coding calls on a machine with no coding engine, asking for an update", async () => {
 		const dir = await base();
 		const sent: string[] = [];
@@ -165,5 +274,89 @@ describe("Link coding_ws frames", () => {
 		await new Promise((r) => setTimeout(r, 50));
 		expect(sent.join("\n")).toContain("ENOSYS");
 		expect(sent.join("\n")).toContain("Update pim-computer");
+	});
+});
+
+/** The engine behind the provider's transport, in-process: the same calls the Link answers, without the wire. */
+const engineTransport = (engine: CodingWorkspaceEngine): OutpostTransport => ({
+	call: async <T>(op: string, args: Record<string, unknown>): Promise<T> => {
+		const result = (await (async (): Promise<unknown> => {
+		const sessionId = String(args.sessionId ?? "");
+		const rel = String(args.path ?? "");
+		const token = typeof args.quiesceToken === "string" ? args.quiesceToken : undefined;
+		const instanceId = typeof args.instanceId === "string" ? args.instanceId : undefined;
+		switch (op) {
+			case "coding_ws_create":
+				return engine.create(sessionId);
+			case "coding_ws_list_sessions":
+				return engine.listSessions();
+			case "coding_ws_stat":
+				return engine.stat(sessionId, rel, token);
+			case "coding_ws_list":
+				return engine.list(sessionId, rel, token);
+			case "coding_ws_read":
+				return engine.read(sessionId, rel, Number(args.offset ?? 0), Number(args.length ?? 0), token);
+			case "coding_ws_write":
+				return engine.write(sessionId, rel, Number(args.offset ?? 0), String(args.data ?? ""), { truncate: args.truncate === true, ...(typeof args.mode === "number" ? { mode: args.mode } : {}), token });
+			case "coding_ws_remove":
+				return engine.remove(sessionId, rel, token);
+			case "coding_ws_quiesce":
+				return engine.quiesce(sessionId);
+			case "coding_ws_unfreeze":
+				return engine.unfreeze(sessionId, String(args.quiesceToken ?? ""), instanceId);
+			case "coding_ws_destroy":
+				return engine.destroy(sessionId, { force: args.force === true, safe: args.safe === true, token, instanceId });
+			default:
+				throw new CodingWorkspaceError("ENOSYS", "Update pim-computer");
+			}
+		})()) as T;
+		return result;
+	},
+	openExec: (input, onEvent) => engine.openExec(input, onEvent),
+});
+
+const spec = (sessionId: string) => ({
+	sessionId,
+	image: "unused-by-an-outpost",
+	repo: { url: "https://example.invalid/repo.git", ref: "HEAD", branch: "main" },
+	limits: { cpu: 1, memMiB: 512, diskMiB: 512, pids: 64, wallClockMin: null },
+	egress: { allow: [] },
+	gitAuth: { mode: "none" as const },
+});
+
+describe("OutpostWorkspaceProvider over the real engine", () => {
+	it("create, get (root stat), chunked files and exec all agree with the device side", async () => {
+		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
+		const provider = new OutpostWorkspaceProvider({ transport: engineTransport(engine), id: "outpost:owner:pc1" });
+		const ref = await provider.create(spec("thread-one"));
+		const ws = await provider.get(ref);
+		expect(ws).not.toBeNull();
+		expect(await ws!.stat("/workspace")).toMatchObject({ type: "dir" });
+		const data = new Uint8Array(300_000).map((_, i) => i % 251);
+		await ws!.writeFile("notes/big.txt", data);
+		expect(await ws!.readFile("notes/big.txt")).toEqual(data);
+		const events: CodingExecEvent[] = [];
+		for await (const event of ws!.exec(["sh", "-c", "cat notes/big.txt | wc -c"], { timeoutMs: 10_000 })) events.push(event);
+		expect(events.filter((e) => e.type === "stdout").map((e) => (e as { data: string }).data).join("").trim()).toBe("300000");
+		expect(events.at(-1)).toEqual({ type: "exit", code: 0 });
+		// It ran commands, so a freeze cannot prove it still: retained, with its files.
+		await expect(provider.quiesce(ref)).rejects.toMatchObject({ code: "quiesce_unverifiable" });
+		expect(await ws!.readFile("notes/big.txt")).toEqual(data);
+	});
+
+	it("a never-run session freezes, takes a checkpoint-style exec under the token, and is then retained (freeze spent)", async () => {
+		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
+		const provider = new OutpostWorkspaceProvider({ transport: engineTransport(engine), id: "outpost:owner:pc1" });
+		const ref = await provider.create(spec("thread-clean"));
+		const ws = await provider.get(ref);
+		await ws!.writeFile("keep.txt", new TextEncoder().encode("work"));
+		const quiesce = await provider.quiesce(ref);
+		const frozen = await provider.get(ref, { quiesceToken: quiesce.token });
+		expect(frozen).not.toBeNull();
+		const events: CodingExecEvent[] = [];
+		for await (const event of frozen!.exec(["git", "status", "--porcelain"], { timeoutMs: 10_000 })) events.push(event);
+		expect(events.at(-1)?.type).toBe("exit");
+		await expect(provider.destroySafe(ref, quiesce)).rejects.toMatchObject({ code: "session_not_frozen" });
+		expect((await provider.list({ sessionId: "thread-clean" })).length).toBe(1);
 	});
 });

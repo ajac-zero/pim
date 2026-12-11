@@ -1,5 +1,5 @@
 // Coding workspaces on a paired Outpost: a session directory on the person's own Linux or native macOS machine, reached over the Relay
-// connection (`coding_ws_*` calls and streamed exec frames; services/computer/coding-workspace.ts is the device side). Per-session HOME and
+// connection (`coding_ws_*` calls and streamed exec frames; the engine in services/computer/pim-computer.ts is the device side). Per-session HOME and
 // TMPDIR are hygiene, not security isolation: every session runs as the machine's user, who owns the machine. That is the honest
 // trusted-owner model, and the UI says so. Files move in 256 KiB chunks (base64), so a file over the bus's 1 MiB message limit still fits;
 // exec output streams with pause-based backpressure, stdin frames go up as they are written, and abort kills the command's process group
@@ -59,6 +59,28 @@ export type OutpostProviderOptions = {
 const CHUNK_BYTES = 256 * 1024;
 /** Events buffered for a consumer that has not read yet; past this the device is paused until the consumer catches up. */
 const MAX_QUEUED_EVENTS = 256;
+/** Bytes buffered for a consumer that has not read yet; past either bound the device is paused. One event can be large, so the count alone is not a bound. */
+const MAX_QUEUED_BYTES = 1024 * 1024;
+/** Stdin frames are at most this many bytes, code point by code point, so no frame ever nears the bus limit. */
+const STDIN_FRAME_BYTES = 16 * 1024;
+/** Splits stdin into bounded frames on code-point boundaries (a surrogate pair never straddles two writes). */
+const chunkExecStdin = (text: string): string[] => {
+	const pieces: string[] = [];
+	let current = "";
+	let bytes = 0;
+	for (const ch of text) {
+		const size = Buffer.byteLength(ch);
+		if (bytes + size > STDIN_FRAME_BYTES && current !== "") {
+			pieces.push(current);
+			current = "";
+			bytes = 0;
+		}
+		current += ch;
+		bytes += size;
+	}
+	if (current !== "") pieces.push(current);
+	return pieces;
+};
 /** The session id a thread's workspace carries on the device: its own when the device accepts it (1 to 63 of `[a-z0-9-]`), else a hash of it. */
 const SESSION_ID = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 const deviceSession = (sessionId: string): string =>
@@ -145,6 +167,7 @@ class OutpostWorkspace implements Workspace {
 		const killed: ExecEvent = { type: "exit", code: null, signal: "SIGKILL" };
 		if (o.signal?.aborted) return yield killed;
 		const queue: ExecEvent[] = [];
+		let queuedBytes = 0;
 		let notify: (() => void) | undefined;
 		let failure_: Error | undefined;
 		let handle: OutpostExecHandle | undefined;
@@ -153,34 +176,58 @@ class OutpostWorkspace implements Workspace {
 			notify?.();
 			notify = undefined;
 		};
+		// Abort always ends the stream itself, exactly once: transports delete their registration on abort without an exit frame, so waiting for one would hang.
+		const finishKilled = () => {
+			if (exited) return;
+			exited = true;
+			queue.push(killed);
+			wake();
+		};
+		let abortResolve!: () => void;
+		const abortedWhileOpening = new Promise<"aborted">((resolve) => (abortResolve = () => resolve("aborted")));
+		const onAbort = () => {
+			handle?.abort();
+			finishKilled();
+			abortResolve();
+		};
+		o.signal?.addEventListener("abort", onAbort, { once: true });
+		// Stdin never rides in the open request (it would cross the bus whole); it follows in bounded frames once the exec is open.
 		const input: OutpostExecInput = {
 			sessionId: this.sessionId,
 			cmd,
 			timeoutMs: o.timeoutMs,
 			...(o.cwd === undefined ? {} : { cwd: o.cwd }),
 			...(o.env === undefined ? {} : { env: o.env }),
-			...(o.stdin === undefined ? {} : { stdin: o.stdin }),
 			...(this.quiesceToken ? { quiesceToken: this.quiesceToken } : {}),
 		};
-		const onAbort = () => {
-			handle?.abort();
-			wake();
-		};
-		o.signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			handle = await this.transport.openExec(input, (event) => {
+			const opening = this.transport.openExec(input, (event) => {
 				if (exited) return;
 				if (event.type === "exit") exited = true;
 				queue.push(event);
-				if (queue.length >= MAX_QUEUED_EVENTS && event.type !== "exit") handle?.setPaused?.(true);
+				queuedBytes += event.type === "exit" ? 0 : Buffer.byteLength(event.data);
+				if (event.type !== "exit" && (queue.length >= MAX_QUEUED_EVENTS || queuedBytes >= MAX_QUEUED_BYTES)) handle?.setPaused?.(true);
 				wake();
 			});
-			if (o.stdin !== undefined) handle.endStdin();
+			const opened = await Promise.race([opening, abortedWhileOpening]);
+			if (opened === "aborted") {
+				// The open may still land; abort its handle whenever it does so nothing runs unowned.
+				void opening
+					.then((late) => late.abort())
+					.catch(() => {});
+				return yield killed;
+			}
+			handle = opened;
+			if (o.stdin !== undefined) {
+				for (const piece of chunkExecStdin(o.stdin)) handle.write(piece);
+				handle.endStdin();
+			}
 			if (o.signal?.aborted) handle.abort();
 			for (;;) {
 				while (queue.length > 0) {
 					const event = queue.shift()!;
-					if (queue.length < MAX_QUEUED_EVENTS / 2) handle?.setPaused?.(false);
+					queuedBytes -= event.type === "exit" ? 0 : Buffer.byteLength(event.data);
+					if (queue.length < MAX_QUEUED_EVENTS / 2 && queuedBytes < MAX_QUEUED_BYTES / 2) handle?.setPaused?.(false);
 					yield event;
 					if (event.type === "exit") return;
 				}
@@ -280,7 +327,7 @@ export class OutpostWorkspaceProvider implements WorkspaceProvider {
 		const sessionId = deviceSession(ref.sessionId);
 		if (ref.id !== sessionId) return null;
 		try {
-			await this.call("coding_ws_stat", { sessionId, path: "" });
+			await this.call("coding_ws_stat", { sessionId, path: "", ...(o?.quiesceToken ? { quiesceToken: o.quiesceToken } : {}) });
 		} catch (error) {
 			if (error instanceof WorkspaceNotFoundError) return null;
 			throw error;
@@ -335,4 +382,4 @@ export class OutpostWorkspaceProvider implements WorkspaceProvider {
 	}
 }
 
-export { CHUNK_BYTES as OUTPOST_CHUNK_BYTES, MAX_QUEUED_EVENTS as OUTPOST_MAX_QUEUED_EVENTS };
+export { CHUNK_BYTES as OUTPOST_CHUNK_BYTES, MAX_QUEUED_BYTES as OUTPOST_MAX_QUEUED_BYTES, MAX_QUEUED_EVENTS as OUTPOST_MAX_QUEUED_EVENTS };

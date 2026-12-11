@@ -12,8 +12,11 @@ class FakeTransport implements OutpostTransport {
 	readonly files = new Map<string, Uint8Array>();
 	execInput: OutpostExecInput | undefined;
 	onEvent: ((event: ExecEvent) => void) | undefined;
+	stdinData = "";
 	readonly handle: OutpostExecHandle = {
-		write: () => {},
+		write: (data: string) => {
+			this.stdinData += data;
+		},
 		endStdin: () => {
 			this.stdinEnded = true;
 		},
@@ -158,6 +161,84 @@ describe("OutpostWorkspaceProvider", () => {
 		t.emit({ type: "exit", code: null, signal: "SIGKILL" });
 		await consume;
 		expect(events.at(-1)).toEqual({ type: "exit", code: null, signal: "SIGKILL" });
+	});
+
+	it("aborting ends a pending iterator even when the transport never sends an exit (its registration is gone)", async () => {
+		const t = new FakeTransport();
+		const p = provider(t);
+		const ws = (await p.get(await p.create(spec("thread-one"))))!;
+		const ac = new AbortController();
+		const iterator = ws.exec(["sleep", "9"], { timeoutMs: 5_000, signal: ac.signal })[Symbol.asyncIterator]();
+		const pending = iterator.next();
+		await new Promise((r) => setTimeout(r, 10));
+		ac.abort();
+		const first = await Promise.race([pending, new Promise<string>((r) => setTimeout(() => r("hung"), 2_000))]);
+		expect(first).toEqual({ done: false, value: { type: "exit", code: null, signal: "SIGKILL" } });
+		expect(await iterator.next()).toEqual({ done: true, value: undefined });
+		expect(t.aborted).toBe(true);
+	});
+
+	it("aborting while the exec is still opening ends the stream, and the late handle is aborted", async () => {
+		const t = new FakeTransport();
+		let release!: () => void;
+		let lateAborted = false;
+		t.openExec = async (_input, onEvent) => {
+			t.onEvent = onEvent;
+			await new Promise<void>((r) => (release = r));
+			return { write: () => {}, endStdin: () => { t.stdinEnded = true; }, abort: () => { lateAborted = true; } };
+		};
+		const p = provider(t);
+		const ws = (await p.get(await p.create(spec("thread-one"))))!;
+		const ac = new AbortController();
+		const iterator = ws.exec(["sleep", "9"], { timeoutMs: 5_000, signal: ac.signal })[Symbol.asyncIterator]();
+		const pending = iterator.next();
+		await new Promise((r) => setTimeout(r, 10));
+		ac.abort();
+		const first = await Promise.race([pending, new Promise<string>((r) => setTimeout(() => r("hung"), 2_000))]);
+		expect(first).toEqual({ done: false, value: { type: "exit", code: null, signal: "SIGKILL" } });
+		release();
+		await new Promise((r) => setTimeout(r, 20));
+		expect(lateAborted).toBe(true);
+	});
+
+	it("stdin rides in bounded frames after the open, never whole in the request", async () => {
+		const t = new FakeTransport();
+		const sizes: number[] = [];
+		const original = t.handle.write.bind(t.handle);
+		t.handle.write = (d: string) => {
+			sizes.push(Buffer.byteLength(d));
+			original(d);
+		};
+		const p = provider(t);
+		const ws = (await p.get(await p.create(spec("thread-one"))))!;
+		const stdin = `${"x".repeat(600_000)}é${"y".repeat(600_000)}`;
+		const consume = (async () => {
+			for await (const _e of ws.exec(["cat"], { timeoutMs: 5_000, stdin })) {}
+		})();
+		await new Promise((r) => setTimeout(r, 10));
+		t.emit({ type: "exit", code: 0 });
+		await consume;
+		expect(t.execInput?.stdin).toBeUndefined();
+		expect(sizes.length).toBeGreaterThan(1);
+		expect(Math.max(...sizes)).toBeLessThanOrEqual(16 * 1024);
+		expect(t.stdinData).toBe(stdin);
+		expect(t.stdinEnded).toBe(true);
+	});
+
+	it("pauses on queued bytes, not only on queued events", async () => {
+		const t = new FakeTransport();
+		const p = provider(t);
+		const ws = (await p.get(await p.create(spec("thread-one"))))!;
+		const events: ExecEvent[] = [];
+		const consume = (async () => {
+			for await (const e of ws.exec(["big"], { timeoutMs: 5_000 })) events.push(e);
+		})();
+		await new Promise((r) => setTimeout(r, 10));
+		for (let i = 0; i < 40; i++) t.emit({ type: "stdout", data: "z".repeat(32 * 1024) });
+		expect(t.pauses).toContain(true);
+		t.emit({ type: "exit", code: 0 });
+		await consume;
+		expect(events.filter((e) => e.type === "stdout").length).toBe(40);
 	});
 
 	it("refuses paths that escape the session without asking the device", async () => {

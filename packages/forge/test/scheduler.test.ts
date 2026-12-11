@@ -189,16 +189,17 @@ describe("ForgeScheduler on PostgreSQL", () => {
 	});
 
 	it("keeps an owner's outpost pool theirs: choice and admission refuse another person", async () => {
-		await s.scheduler.upsertPool({ poolId: "outpost-ada-pc", provider: "outpost", size: 1, ownerId: "ada", computerId: "pc-ada" });
-		expect(await s.scheduler.poolDestination("outpost-ada-pc")).toMatchObject({ provider: "outpost", ownerId: "ada", computerId: "pc-ada" });
+		// A fresh owner: "ada" is already at her concurrency quota from the tests above, in this shared database.
+		await s.scheduler.upsertPool({ poolId: "outpost-cy-pc", provider: "outpost", size: 1, ownerId: "cy", computerId: "pc-cy" });
+		expect(await s.scheduler.poolDestination("outpost-cy-pc")).toMatchObject({ provider: "outpost", ownerId: "cy", computerId: "pc-cy" });
 		// Auto-placement by provider finds it for its owner and never for anyone else.
-		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "ada" })).toBe("outpost-ada-pc");
+		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "cy" })).toBe("outpost-cy-pc");
 		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "bo" })).toBeNull();
-		expect(await s.scheduler.choosePool({ ownerId: "bo" })).not.toBe("outpost-ada-pc");
+		expect(await s.scheduler.choosePool({ ownerId: "bo" })).not.toBe("outpost-cy-pc");
 		// Admission re-checks the binding even when a thread was aimed at the pool directly.
 		const b = await thread("bo");
-		expect(await s.scheduler.admit(b, "outpost-ada-pc", "bo")).toMatchObject({ kind: "unhealthy" });
-		const a = await thread("ada");
-		expect((await s.scheduler.admit(a, "outpost-ada-pc", "ada")).kind).toBe("slot");
+		expect(await s.scheduler.admit(b, "outpost-cy-pc", "bo")).toMatchObject({ kind: "unhealthy" });
+		const c = await thread("cy");
+		expect((await s.scheduler.admit(c, "outpost-cy-pc", "cy")).kind).toBe("slot");
 	});
 });

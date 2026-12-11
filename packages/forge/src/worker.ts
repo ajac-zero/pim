@@ -227,6 +227,11 @@ export class ForgeWorker {
 		try {
 			const t = await store.get(id);
 			if (!t) return false;
+			// An outpost workspace is never reaped for hosted capacity: it holds no slot, so the only candidates reaching here are legacy rows, which reconcile away.
+			if (t.placement?.pool && (await scheduler.isOutpostPool(t.placement.pool, t.ownerId, t.placement.computerId))) {
+				await scheduler.reconcileOutpost(id, t.placement.pool, t.ownerId);
+				return false;
+			}
 			// Retained: this workspace already proved unquiesceable once. Do not loop autosave attempts against it; it stays until the thread runs again (which re-evaluates it once) or the person discards it.
 			if (this.retainedOf(t)) return false;
 
@@ -556,7 +561,8 @@ export class ForgeWorker {
 	async reapArchived(): Promise<string[]> {
 		const { store, compute } = this.d;
 		if (!compute) return [];
-		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null order by archived_at limit 50")).rows;
+		// Archived outpost workspaces are left where they are unless the person discarded them: archiving never requires deleting files from their own machine.
+		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads t where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null and (t.provisioning ->> 'discardUnsaved' = 'true' or not exists (select 1 from pim_forge.forge_pools p where p.pool_id = t.placement ->> 'pool' and p.provider = 'outpost' and p.computer_id is not null)) order by archived_at limit 50")).rows;
 		const gone: string[] = [];
 		const ttl = this.d.leaseMs ?? 60_000;
 		for (const { thread_id: id } of rows) {
@@ -573,6 +579,8 @@ export class ForgeWorker {
 				const t = await store.get(id);
 				if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
 				const discard = t.provisioning?.discardUnsaved === true;
+				// Archived outpost files stay until an explicit discard; there is no teardown loop for them.
+				if (!discard && t.placement?.pool && (await this.d.scheduler.isOutpostPool(t.placement.pool, t.ownerId, t.placement.computerId))) continue;
 				// Retained archived workspaces wait for the person's discard; they are not re-attempted every sweep.
 				if (!discard && this.retainedOf(t) && t.teardownState !== "destroying") continue;
 				const backoff = t.provisioning?.autosaveFailure as { nextRetryAt?: number } | undefined;
@@ -922,6 +930,9 @@ export class ForgeWorker {
 		const provisioner = this.provisioner!;
 		// A thread that names no pool takes the first with room by priority, as v1 placed it; one pinned at its start stays on that pool.
 		const poolId = thread.placement?.pool ?? (await scheduler.choosePool({ ownerId: thread.ownerId })) ?? this.d.defaultPool ?? "default";
+		// On the person's own outpost there is no hosted admission at all: drop any legacy slot/stretch this thread still carries, then admit() returns without taking one.
+		const outpost = await scheduler.isOutpostPool(poolId, thread.ownerId, thread.placement?.computerId);
+		if (outpost) await scheduler.reconcileOutpost(thread.threadId, poolId, thread.ownerId);
 		let admitted;
 		try {
 			admitted = await scheduler.admit(thread.threadId, poolId, thread.ownerId);
@@ -945,11 +956,11 @@ export class ForgeWorker {
 		}
 		try {
 			await provisioner.provision(thread.threadId, epoch);
-			await scheduler.report(poolId, thread.threadId, "success");
+			if (!outpost) await scheduler.report(poolId, thread.threadId, "success");
 		} catch (error) {
 			if (error instanceof LeaseLostError) throw error;
 			const ambiguous = error instanceof Error && error.name === "AmbiguousCreateError";
-			await scheduler.report(poolId, thread.threadId, ambiguous ? "failure" : error instanceof ForgeError ? "ignored" : "failure");
+			if (!outpost) await scheduler.report(poolId, thread.threadId, ambiguous ? "failure" : error instanceof ForgeError ? "ignored" : "failure");
 			// An ambiguous create leaves the thread provisioning: the next step reconciles by tag instead of failing it or creating a second sandbox.
 			if (ambiguous) return "retry";
 			if (error instanceof ForgeError && error.code === "conflict") {
@@ -1018,8 +1029,9 @@ export class ForgeWorker {
 			const based = await ensureBase(this.dep, store, fresh).catch(() => fresh);
 			environment = await this.environment(based, epoch, poolId, false);
 		}
+		const destination = await scheduler.poolDestination(poolId);
 		await store.fenced(thread.threadId, epoch, async (q, t) => {
-			await store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(environment ? { environment } : {}) } });
+			await store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId, ...(destination ? { provider: destination.provider, ...(destination.computerId ? { computerId: destination.computerId } : {}) } : {}) }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(environment ? { environment } : {}) } });
 			// A thread brought back only for a push or a merge goes back to the state it was in, unless the person has sent it something since.
 			const back = await q.query<Row>("select payload -> 'restore' as restore from pim_forge.forge_inbox r where thread_id = $1 and kind = 'revive' and status in ('pending', 'taken') and not exists (select 1 from pim_forge.forge_inbox o where o.thread_id = r.thread_id and o.kind <> 'revive' and o.status = 'pending') order by seq limit 1", [thread.threadId]);
 			const restore = back.rows[0]?.restore as { state: "failed" | "waiting_input"; reason: string | null; detail: string | null } | null | undefined;

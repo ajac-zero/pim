@@ -179,7 +179,9 @@ export class Forge {
 		const museProblem = harness === "muse" ? museModelProblem(profile.model) : null;
 		if (museProblem) throw new ForgeError("invalid", museProblem);
 		await assertCapability(this.c.db, harness, this.c.ampConfigured, pool);
-		await tx(this.c.db, (q) => this.c.scheduler.checkQuota(q, actor.ownerId, actor.tenantId ?? null, { startingWorkspaceThread: false }));
+		// Hosted compute-time quotas do not apply on the person's own outpost (its pool row is the authority); spend limits still do.
+		const onOutpost = !!destination?.enabled && destination.provider === "outpost" && destination.computerId !== null && destination.ownerId === actor.ownerId;
+		await tx(this.c.db, (q) => this.c.scheduler.checkQuota(q, actor.ownerId, actor.tenantId ?? null, { startingWorkspaceThread: false, compute: !onOutpost }));
 		const parent = req.parent ? (await this.own(actor, req.parent)).threadId : null;
 		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: req.repo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile, limits: parent ? { parent } : null });
 		if (created) {
@@ -764,6 +766,9 @@ export class Forge {
 	async teardownCompute(actor: Actor, ref: string, o: { discardUnsaved?: boolean } = {}): Promise<void> {
 		const initial = await this.own(actor, ref);
 		if (!initial.workspaceRef || !this.c.compute || initial.computeTornDownAt) return;
+		// An outpost workspace is the person's own persistent files: without an explicit discard, teardown leaves them exactly where they are.
+		const discardWanted = o.discardUnsaved === true || initial.provisioning?.discardUnsaved === true;
+		if (!discardWanted && initial.placement?.pool && (await this.c.scheduler.isOutpostPool(initial.placement.pool, initial.ownerId, initial.placement.computerId))) return;
 		const compute = this.c.compute;
 
 		const holder = `teardown-${randomUUID()}`;

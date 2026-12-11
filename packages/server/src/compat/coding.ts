@@ -104,7 +104,9 @@ function view(t: Thread, progress: Progress, unpushed: { commits: number; sha: s
 		providerKind: t.harness === "amp" ? "agent-hosted" : "workspace",
 		orb: t.orb ?? null,
 		cost: t.spentUsd,
-		slot: t.workspaceRef && !t.computeTornDownAt ? "held" : t.state === "queued" ? "queued" : "none",
+		// An outpost thread holds no hosted slot: its workspace persisting is not capacity held. `workspacePresent` says whether files are there to discard.
+		slot: provider.startsWith("outpost:") ? (t.state === "queued" ? "queued" : "none") : t.workspaceRef && !t.computeTornDownAt ? "held" : t.state === "queued" ? "queued" : "none",
+		workspacePresent: !!t.workspaceRef && !t.computeTornDownAt,
 		currentOperation: t.state === "running" ? t.startOperation : null,
 		inbox: 0,
 		// What the page's Push button is for: the newest commit the git host doesn't have. Forge keeps no checkpoints of its own, so `seq` counts the commits waiting.

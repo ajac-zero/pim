@@ -50,6 +50,34 @@ export class ForgeScheduler {
 		return row ? { poolId: row.pool_id, provider: row.provider, ownerId: row.owner_id ?? null, computerId: row.computer_id ?? null, enabled: row.enabled } : null;
 	}
 
+	/**
+	 * Whether `poolId` is this owner's paired outpost, judged on the persisted pool row alone (never on a caller-supplied provider string):
+	 * provider `outpost`, a paired computer, enabled, and owned by `ownerId`. When `claimedComputerId` is given (a placement's claim) it must
+	 * name that same computer, so a spoofed placement on a hosted pool cannot borrow the outpost bypass.
+	 */
+	async isOutpostPool(poolId: string | null | undefined, ownerId: string, claimedComputerId?: string | null): Promise<boolean> {
+		if (!poolId) return false;
+		const d = await this.poolDestination(poolId);
+		return !!d?.enabled && d.provider === "outpost" && d.computerId !== null && d.ownerId === ownerId && (claimedComputerId == null || claimedComputerId === d.computerId);
+	}
+
+	/**
+	 * Drops any hosted-style slot, queue entry and open compute stretch a thread on an outpost pool still carries from before outposts bypassed
+	 * hosted admission. Scoped to that one thread and verified against the pool row inside the transaction; hosted records are never touched.
+	 * Idempotent: a thread that never held one reconciles to nothing. Returns whether the thread's pool is the owner's outpost.
+	 */
+	async reconcileOutpost(threadId: string, poolId: string, ownerId: string): Promise<boolean> {
+		return tx(this.db, async (q) => {
+			const pool = (await q.query<Row>("select provider, owner_id, computer_id from pim_forge.forge_pools where pool_id = $1", [poolId])).rows[0];
+			if (!pool || pool.provider !== "outpost" || !pool.computer_id || pool.owner_id !== ownerId) return false;
+			await lockPool(q, poolId);
+			await q.query("delete from pim_forge.forge_slots where thread_id = $1 and pool_id = $2", [threadId, poolId]);
+			await q.query("delete from pim_forge.forge_queue where thread_id = $1 and pool_id = $2", [threadId, poolId]);
+			await q.query("update pim_forge.forge_compute_usage set ended_at = $2, reason = 'outpost' where thread_id = $1 and ended_at is null and provider = 'outpost'", [threadId, this.at(this.clock())]);
+			return true;
+		});
+	}
+
 	private async breaker(q: Queryable, poolId: string): Promise<PoolBreaker> {
 		const r = (await q.query<Row>("select * from pim_forge.forge_pool_breakers where pool_id = $1 for update", [poolId])).rows[0];
 		return r ? { failures: r.failures, retryAt: r.retry_at ? new Date(r.retry_at).getTime() : null, probe: r.probe } : closedPool();
@@ -69,7 +97,8 @@ export class ForgeScheduler {
 	 * Quotas: the most specific of user, tenant, deployment that sets a number applies to that number. Thrown as `quota` so a second thread fails with compute_quota.
 	 * Answers how long the workspace may then run (v1's `capAt`): the session limit, or the month's minutes that are left, whichever is less, and null for no limit.
 	 */
-	async checkQuota(q: Queryable, ownerId: string, tenantId: string | null, opts: { startingWorkspaceThread: boolean }): Promise<{ wallClockMin: number | null }> {
+	async checkQuota(q: Queryable, ownerId: string, tenantId: string | null, opts: { startingWorkspaceThread: boolean; /** False for a thread on the person's own outpost: hosted compute-time limits do not apply to their machine. Spend (usd) still applies. */ compute?: boolean }): Promise<{ wallClockMin: number | null }> {
+		const compute = opts.compute !== false;
 		const rows = (
 			await q.query<Row>("select * from pim_forge.forge_quotas where (subject_type, subject_id) in (('user', $1), ('tenant', $2), ('deployment', '*'))", [ownerId, tenantId ?? ""])
 		).rows;
@@ -81,15 +110,15 @@ export class ForgeScheduler {
 			return null;
 		};
 		const maxConcurrent = pick("max_concurrent");
-		if (opts.startingWorkspaceThread && maxConcurrent !== null) {
+		if (compute && opts.startingWorkspaceThread && maxConcurrent !== null) {
 			// What counts is the stretches running, which a sign-in's workspace has as a thread's slot does.
 			const held = Number((await q.query<Row>("select count(*) c from pim_forge.forge_compute_usage where owner_id = $1 and ended_at is null", [ownerId])).rows[0]!.c);
 			if (held >= maxConcurrent) throw new ForgeError("quota", `compute_quota: ${maxConcurrent} concurrent coding workspaces are allowed`);
 		}
-		const session = pick("max_session_minutes");
+		const session = compute ? pick("max_session_minutes") : null;
 		if (session !== null && session <= 0) throw new ForgeError("quota", "compute_quota: your session length limit is 0 minutes, so no sandbox workspaces run");
 		let remaining: number | null = null;
-		const minutes = pick("compute_minutes");
+		const minutes = compute ? pick("compute_minutes") : null;
 		if (minutes !== null) {
 			const now = new Date(this.clock());
 			const used = await this.minutesIn(q, ownerId, new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)));
@@ -124,6 +153,11 @@ export class ForgeScheduler {
 			if (!pool || !pool.enabled) return { kind: "unhealthy", poolId } as Admission;
 			// Admission re-checks the destination binding: a slot in another person's outpost pool is never given, whatever placed the thread here.
 			if (pool.owner_id && pool.owner_id !== ownerId) return { kind: "unhealthy", poolId } as Admission;
+			// A thread on the person's own outpost runs on their machine: no hosted slot, queue, breaker or compute stretch is ever taken for it.
+			if (pool.provider === "outpost" && pool.computer_id) {
+				await q.query("delete from pim_forge.forge_queue where thread_id = $1 and pool_id = $2", [threadId, poolId]);
+				return { kind: "slot", poolId, probe: false, wallClockMin: null } as Admission;
+			}
 			const existing = (await q.query("select 1 from pim_forge.forge_slots where thread_id = $1", [threadId])).rows.length;
 			if (existing) {
 				// A slot already held keeps the end its stretch was given.
@@ -185,6 +219,16 @@ export class ForgeScheduler {
 		return tx(this.db, async (q) => {
 			await lockPool(q, poolId);
 			const now = this.clock();
+			// An outpost pool has no hosted queue: any entries a thread still carries there from before the bypass are legacy, and go straight to provisioning.
+			const outpostPool = (await q.query<Row>("select provider, computer_id from pim_forge.forge_pools where pool_id = $1", [poolId])).rows[0];
+			if (outpostPool?.provider === "outpost" && outpostPool.computer_id) {
+				const waiting = (await q.query<Row>("select thread_id from pim_forge.forge_queue where pool_id = $1 order by seq for update", [poolId])).rows;
+				for (const e of waiting) {
+					await q.query("delete from pim_forge.forge_queue where thread_id = $1", [e.thread_id]);
+					await this.store.setState(q, e.thread_id, "provisioning", null, null);
+				}
+				return waiting.map((e) => e.thread_id as string);
+			}
 			const overdue = (await q.query<Row>("select * from pim_forge.forge_queue where pool_id = $1 and deadline_at <= $2 order by seq for update", [poolId, this.at(now)])).rows;
 			for (const e of overdue) {
 				if (!e.requeued) {

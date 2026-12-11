@@ -1002,6 +1002,30 @@ describe("a thread's page", () => {
     expect(screen.queryByRole("button", { name: "Archive" })).toBeNull();
   });
 
+  it("an archived outpost thread whose files remain can discard its workspace", async () => {
+    const { api } = fakeApi(
+      view({
+        state: "archived",
+        workspaceProvider: "outpost:ada:pc1",
+        workspacePresent: true,
+      }),
+    );
+    threadPage(api);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Discard workspace" }),
+    );
+    expect(api.archive).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("group");
+    fireEvent.click(
+      within(confirm).getByRole("button", { name: "Discard workspace" }),
+    );
+    await waitFor(() =>
+      expect(api.archive).toHaveBeenCalledWith("t1", {
+        discardUnsaved: true,
+      }),
+    );
+  });
+
   it("shows an Amp thread's tool steps, its own tool names and failures included, and a call still running without a result", async () => {
     // As the server maps an Amp thread: the call on the assistant's message, each result a message of its own, no empty user message for them.
     const { api } = fakeApi(view({ harness: "amp" }), [

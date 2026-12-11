@@ -107,15 +107,18 @@ describe("an executed Outpost thread's retained workspace", () => {
 	const forge = () => s.forgeWith({ compute: routing, repoDir: undefined });
 	const autosaves = async (threadId: string) => Number((await s.pool.query("select count(*) c from pim_forge.forge_autosaves where thread_id = $1", [threadId])).rows[0]!.c);
 	const openStretch = async (threadId: string) => Number((await s.pool.query("select count(*) c from pim_forge.forge_compute_usage where thread_id = $1 and ended_at is null", [threadId])).rows[0]!.c);
+	const usageRows = async (threadId: string) => (await s.pool.query("select reason, ended_at is not null as ended from pim_forge.forge_compute_usage where thread_id = $1 order by id", [threadId])).rows;
+	const sessionIds = async () => (await engine.listSessions()).map((x) => x.sessionId);
 
-	it("keeps its slot and quota, stays backed up and resumable, stops trying to destroy, and frees everything only on discard", async () => {
+	it("runs on the person's outpost with no hosted slot or compute quota, stays backed up and resumable, and deletes files only on discard", async () => {
 		const port = new ScriptedPort([
 			async (turn) => {
 				await routing.exec(turn.workspace!, ["sh", "-c", "printf work > work.txt"], { cwd: "/workspace/repo" });
 				return { outcome: "completed", text: "did work" };
 			},
-			{ outcome: "completed", text: "again" },
+			{ outcome: "completed", text: "spoof thread" },
 			{ outcome: "completed", text: "second thread" },
+			{ outcome: "completed", text: "again" },
 		]);
 		const w = workerWith(port);
 		const f = forge();
@@ -133,54 +136,86 @@ describe("an executed Outpost thread's retained workspace", () => {
 		const sessionId = (await engine.listSessions())[0]!.sessionId;
 		expect(Buffer.from((await engine.read(sessionId, "repo/work.txt", 0, 4)).data, "base64").toString()).toBe("work");
 
-		// Idle reap: phase 2 refuses before any backup-under-freeze or destroy. The workspace, slot and quota stretch are all retained, with the reason on the thread.
+		// No hosted capacity was ever taken: the outpost pool row in forge_slots and forge_compute_usage stays empty for this thread.
+		expect(await s.scheduler.slots("outpost-ada-pc")).not.toContain(threadId);
+		expect(await usageRows(threadId)).toEqual([]);
+
+		// Idle reap never touches it: there is no slot to give back and no teardown is attempted against the person's files.
 		s.advance(121_000);
 		expect(await w.reap((id) => f.autosave(id))).not.toContain(threadId);
-		const retained = (await s.store.get(threadId))!;
-		expect(retained.workspaceRef).toEqual(afterTurn.workspaceRef);
-		expect(retained.stateReason).toBe("workspace_retained");
-		expect(retained.provisioning?.retainedWorkspace).toMatchObject({ workspaceId: String(afterTurn.workspaceRef!.id), reason: "quiesce_unverifiable" });
-		expect(retained.provisioning?.autosaveFailure).toBeUndefined();
-		expect(await s.scheduler.slots("outpost-ada-pc")).toContain(threadId);
-		expect(await openStretch(threadId)).toBe(1);
+		const afterReap = (await s.store.get(threadId))!;
+		expect(afterReap.workspaceRef).toEqual(afterTurn.workspaceRef);
+		expect(afterReap.stateReason).toBeNull();
+		expect(afterReap.provisioning?.retainedWorkspace).toBeUndefined();
+		expect(afterReap.provisioning?.autosaveFailure).toBeUndefined();
 		expect(await engine.listSessions()).toHaveLength(1);
-
-		// No backoff loop: reaping again attempts nothing, so the record does not move.
-		const retainedAt = (retained.provisioning!.retainedWorkspace as { at: number }).at;
 		s.advance(3_600_000);
 		expect(await w.reap()).not.toContain(threadId);
-		expect(((await s.store.get(threadId))!.provisioning!.retainedWorkspace as { at: number }).at).toBe(retainedAt);
+		expect(await engine.listSessions()).toHaveLength(1);
 
-		// The retained slot is real capacity: a second thread on this one-person pool cannot start.
+		// A spoofed placement cannot borrow the bypass: a hosted-pool thread claiming outpost placement still takes a hosted slot and stretch.
+		const spoof = await f.start(ada, startReq("oop-spoof", { harness: "claude-code", pool: "default" }));
+		await s.store.locked(spoof.threadId, (q) => s.store.patch(q, spoof.threadId, { placement: { pool: "default", provider: "outpost", computerId: "pc1" } }));
+		await w.step(spoof.threadId);
+		expect((await s.store.get(spoof.threadId))!.state).toBe("idle");
+		expect(await s.scheduler.slots("default")).toContain(spoof.threadId);
+		expect(await openStretch(spoof.threadId)).toBe(1);
+		await f.archive(ada, spoof.threadId);
+		expect(await s.scheduler.slots("default")).not.toContain(spoof.threadId);
+
+		// Hosted quotas now exhausted: a hosted thread cannot start, an outpost thread still can.
+		await s.pool.query("insert into pim_forge.forge_quotas (subject_type, subject_id, compute_minutes, max_concurrent, max_session_minutes) values ('user', 'ada', 0, 0, 0) on conflict (subject_type, subject_id) do update set compute_minutes = 0, max_concurrent = 0, max_session_minutes = 0");
+		await expect(f.start(ada, startReq("oop-hosted-blocked", { harness: "claude-code", pool: "default" }))).rejects.toThrow(/compute_quota/);
+
+		// A second independent outpost thread runs at once, beside the first thread's persisted workspace, with the hosted quota still exhausted.
 		const second = await f.start(ada, startReq("oop-2", { harness: "claude-code", pool: "outpost-ada-pc" }));
 		await w.step(second.threadId);
-		const queued = (await s.store.get(second.threadId))!;
-		expect(queued.workspaceRef).toBeNull();
-		expect(queued.state).toBe("queued");
+		await s.pool.query("delete from pim_forge.forge_quotas where subject_type = 'user' and subject_id = 'ada'");
+		const secondRow = (await s.store.get(second.threadId))!;
+		expect(secondRow.state, secondRow.stateDetail ?? "").toBe("idle");
+		expect(secondRow.workspaceRef?.provider).toBe("outpost:ada:pc1");
+		expect(await s.scheduler.slots("outpost-ada-pc")).toEqual([]);
+		expect(await usageRows(second.threadId)).toEqual([]);
+		expect(await sessionIds()).toContain(sessionId);
+		expect(await engine.listSessions()).toHaveLength(3);
 
-		// Resumable on the same retained workspace: the turn runs there again, the retained record clears, and the next reap records it afresh, once.
+		// Legacy reconciliation: a slot and open stretch recorded before the bypass are ended idempotently, files untouched, hosted rows elsewhere untouched.
+		const legacyAt = new Date(s.clock() - 600_000);
+		await s.pool.query("insert into pim_forge.forge_slots (thread_id, pool_id, owner_id, acquired_at, idle_since) values ($1, 'outpost-ada-pc', 'ada', $2, $3)", [second.threadId, new Date(s.clock() - 3_600_000), legacyAt]);
+		await s.pool.query("insert into pim_forge.forge_compute_usage (owner_id, thread_id, provider, began_at, reason) values ('ada', $1, 'outpost', $2, 'slot')", [second.threadId, new Date(s.clock() - 3_600_000)]);
+		s.advance(121_000);
+		expect(await w.reap()).not.toContain(second.threadId);
+		expect(await s.scheduler.slots("outpost-ada-pc")).toEqual([]);
+		expect(await usageRows(second.threadId)).toEqual([{ reason: "outpost", ended: true }]);
+		expect((await s.store.get(second.threadId))!.state).toBe("idle");
+		expect(await sessionIds()).toContain(sessionId);
+		// Reaping again is a no-op.
+		expect(await w.reap()).not.toContain(second.threadId);
+		expect(await usageRows(second.threadId)).toEqual([{ reason: "outpost", ended: true }]);
+
+		// Resumable on the same persisted workspace, still with no hosted accounting rows.
 		await f.steer(ada, threadId, "again", "oop-1-resume");
 		await w.step(threadId);
 		const resumed = (await s.store.get(threadId))!;
 		expect(resumed.workspaceRef).toEqual(afterTurn.workspaceRef);
-		expect(resumed.provisioning?.retainedWorkspace).toBeUndefined();
+		expect(resumed.state).toBe("idle");
 		expect(await autosaves(threadId)).toBeGreaterThan(0);
-		s.advance(121_000);
-		expect(await w.reap()).not.toContain(threadId);
-		expect((await s.store.get(threadId))!.provisioning?.retainedWorkspace).toMatchObject({ reason: "quiesce_unverifiable" });
+		expect(await usageRows(threadId)).toEqual([]);
+		expect(Buffer.from((await engine.read(sessionId, "repo/work.txt", 0, 4)).data, "base64").toString()).toBe("work");
 
-		// The safe cleanup is the person's explicit discard: archive frees the slot at once and destroys the retained files now (the archived sweep is the fallback if that destroy fails).
-		await f.archive(ada, threadId, { discardUnsaved: true });
-		expect(await s.scheduler.slots("outpost-ada-pc")).not.toContain(threadId);
-		expect(await openStretch(threadId)).toBe(0);
-		expect(await engine.listSessions()).toHaveLength(0);
+		// Archiving is logical only: files stay, no slot or stretch exists to free, and the archived sweep leaves them alone.
+		await f.archive(ada, threadId);
+		expect((await s.store.get(threadId))!.state).toBe("archived");
+		expect(await usageRows(threadId)).toEqual([]);
+		expect(await sessionIds()).toContain(sessionId);
 		await w.reapArchived();
-		expect(await engine.listSessions()).toHaveLength(0);
+		expect(await sessionIds()).toContain(sessionId);
+		expect(Buffer.from((await engine.read(sessionId, "repo/work.txt", 0, 4)).data, "base64").toString()).toBe("work");
 
-		// Capacity is genuinely free again: the queued second thread now provisions and runs.
-		await w.step(second.threadId);
-		const admitted = (await s.store.get(second.threadId))!;
-		expect(admitted.workspaceRef?.provider).toBe("outpost:ada:pc1");
-		expect(admitted.state).toBe("idle");
+		// Explicit discard is the only deletion: it removes this thread's files and nothing else.
+		await f.archive(ada, threadId, { discardUnsaved: true });
+		expect(await sessionIds()).not.toContain(sessionId);
+		expect((await engine.listSessions()).length).toBeGreaterThan(0);
+		expect(await usageRows(threadId)).toEqual([]);
 	});
 });

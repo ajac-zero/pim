@@ -257,6 +257,8 @@ export type CodingThreadView = {
   cost?: number | null;
   costNote?: string | null;
   slot: "none" | "queued" | "held";
+  /** Whether the thread's workspace files are still there (an outpost thread's persist whether or not it holds anything). */
+  workspacePresent?: boolean;
   queue: QueuePlace | null;
   budgetUsd: number | null;
   spentUsd: number;

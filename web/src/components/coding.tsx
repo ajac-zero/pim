@@ -1792,7 +1792,14 @@ function ThreadActions({
     setContinuing,
   } = controls;
   const [discarding, setDiscarding] = useState(false);
-  const retained = thread.stateReason === "workspace_retained";
+  // Retained either because teardown could not prove the workspace idle, or because it is an outpost workspace still on the person's machine: either way its files stay until the thread runs there again or the person discards them. An outpost thread holds no hosted slot either way.
+  const retained =
+    thread.stateReason === "workspace_retained" ||
+    (thread.workspaceProvider.startsWith("outpost:") &&
+      thread.workspacePresent === true &&
+      thread.state !== "running" &&
+      thread.state !== "provisioning" &&
+      thread.state !== "queued");
   if (thread.state === "archived" && !retained) return null;
   const error = abort.error ?? archive.error;
   // Nothing to say most of the time: an empty block would still take room above the transcript.

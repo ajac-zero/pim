@@ -1715,7 +1715,8 @@ function useThreadControls(thread: CodingThreadView) {
     onSuccess: update,
   });
   const archive = useMutation({
-    mutationFn: () => api.archive(thread.id),
+    mutationFn: (opts?: { discardUnsaved?: boolean }) =>
+      opts ? api.archive(thread.id, opts) : api.archive(thread.id),
     onSuccess: (next) => {
       setConfirming(false);
       update(next);
@@ -1790,10 +1791,19 @@ function ThreadActions({
     continuing,
     setContinuing,
   } = controls;
-  if (thread.state === "archived") return null;
+  const [discarding, setDiscarding] = useState(false);
+  const retained = thread.stateReason === "workspace_retained";
+  if (thread.state === "archived" && !retained) return null;
   const error = abort.error ?? archive.error;
   // Nothing to say most of the time: an empty block would still take room above the transcript.
-  if (!continuing && !error && !push.data && !push.error && !confirming)
+  if (
+    !retained &&
+    !continuing &&
+    !error &&
+    !push.data &&
+    !push.error &&
+    !confirming
+  )
     return null;
   return (
     <div className="flex flex-col gap-2">
@@ -1804,6 +1814,29 @@ function ThreadActions({
         <p role="alert" className="text-destructive text-sm">
           {problemText(error)}
         </p>
+      )}
+      {retained && !discarding && (
+        <div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={archive.isPending}
+            onClick={() => setDiscarding(true)}
+          >
+            {t("codingDiscardWorkspace")}
+          </Button>
+        </div>
+      )}
+      {retained && discarding && (
+        <Confirm
+          text={t("codingDiscardConfirm")}
+          action={t("codingDiscardWorkspace")}
+          destructive
+          pending={archive.isPending}
+          onConfirm={() => archive.mutate({ discardUnsaved: true })}
+          onCancel={() => setDiscarding(false)}
+        />
       )}
       <PushStatus push={push} />
       {confirming && (

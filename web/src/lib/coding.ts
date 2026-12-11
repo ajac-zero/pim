@@ -438,7 +438,10 @@ export type CodingApi = {
     body: { budgetUsd?: number; operationId?: string },
   ) => Promise<CodingThreadView>;
   cancel: (id: string) => Promise<CodingThreadView>;
-  archive: (id: string) => Promise<CodingThreadView>;
+  archive: (
+    id: string,
+    opts?: { discardUnsaved?: boolean },
+  ) => Promise<CodingThreadView>;
   /** Says the person has viewed the thread, so it is no longer unread. */
   seen: (id: string) => Promise<{ seen: true }>;
   push: (
@@ -489,7 +492,11 @@ export const codingApi: CodingApi = {
   abort: (id) => call(path(id, "/abort"), post()),
   continue: (id, body) => call(path(id, "/continue"), post(body)),
   cancel: (id) => call(path(id, "/cancel"), post()),
-  archive: (id) => call(path(id, "/archive"), post()),
+  archive: (id, opts) =>
+    call(
+      path(id, "/archive"),
+      post(opts?.discardUnsaved ? { discardUnsaved: true } : {}),
+    ),
   seen: (id) => call(path(id, "/seen"), post()),
   push: (id, body) => call(path(id, "/push"), post(body)),
   rebuildEnvironment: (id) => call(path(id, "/environment/rebuild"), post()),
@@ -706,6 +713,8 @@ export function stateReasonKey(
       return { key: "codingReasonTimeout" };
     case "stalled":
       return { key: "codingReasonStalled" };
+    case "workspace_retained":
+      return { key: "codingReasonWorkspaceRetained" };
     default:
       return { key: "codingReasonOther", reason };
   }

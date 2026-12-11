@@ -1,7 +1,7 @@
 // The real GitHost: `@pim/coding`'s GitProvider (the GitHub App or Gitea) behind Forge's port, and the broker's upstream resolver over the same providers.
 import { basicAuth, type GitProvider, type ProviderRegistry } from "@pim/coding/git-broker/provider";
 import { workspaceRoot } from "@pim/coding/workspace/types";
-import { type ComputeHandle, type ComputeProvider } from "./compute";
+import { resolveComputeForHandle, type ComputeHandle, type ComputeProvider } from "./compute";
 import { repoDirOf } from "./git-checkout";
 import { deleteBranch, mergeBranch, pushBundle, type Remote } from "./gitops";
 import { ForgeError } from "./errors";
@@ -89,23 +89,25 @@ export class ProviderGitHost implements GitHost {
 	/** Pim pushes for the sandbox: the checkout's HEAD is bundled, brought here and pushed with the deployment's credential. */
 	async push(h: ComputeHandle, repoUrl: string, branch: string): Promise<PushOutcome> {
 		const { compute } = this.d;
-		if (!compute?.workspace) throw new ForgeError("workspace_not_running", "No sandbox to push from");
-		const repoDir = await repoDirOf(compute, h, this.d.repoDir);
-		const bundlePath = `${this.d.scratchDir ?? workspaceRoot(await compute.workspace(h))}/.pim-push.bundle`;
-		const head = (await compute.exec(h, ["git", "-C", repoDir, "rev-parse", "HEAD"])).stdout.trim();
+		// Judged on the handle's own provider, not on an unrelated backend sharing the routed compute.
+		const exact = compute ? resolveComputeForHandle(compute, h) : null;
+		if (!exact?.workspace) throw new ForgeError("workspace_not_running", "No sandbox to push from");
+		const repoDir = await repoDirOf(exact, h, this.d.repoDir);
+		const bundlePath = `${this.d.scratchDir ?? workspaceRoot(await exact.workspace(h))}/.pim-push.bundle`;
+		const head = (await exact.exec(h, ["git", "-C", repoDir, "rev-parse", "HEAD"])).stdout.trim();
 		if (!head) throw new ForgeError("nothing_to_push", "The workspace has no commits");
 		const { provider, repo } = this.resolve(repoUrl);
 		if ((await provider.listBranches(repo)).get(branch) === head) return { outcome: "unchanged", sha: head };
-		const made = await compute.exec(h, ["git", "-C", repoDir, "bundle", "create", bundlePath, "HEAD"]);
+		const made = await exact.exec(h, ["git", "-C", repoDir, "bundle", "create", bundlePath, "HEAD"]);
 		if (made.code !== 0) throw new ForgeError("nothing_to_push", "The workspace has nothing to push");
 		try {
-			const ws = await compute.workspace(h);
+			const ws = await exact.workspace(h);
 			const bundle = await ws.readFile(bundlePath);
 			if (bundle.length > 64 * 1024 * 1024) throw new ForgeError("push_refused", "The push is too big");
 			const { sha } = await pushBundle(await remoteOf(provider, repo, "write"), bundle, branch);
 			return { outcome: "pushed", sha };
 		} finally {
-			await compute.exec(h, ["rm", "-f", bundlePath]).catch(() => {});
+			await exact.exec(h, ["rm", "-f", bundlePath]).catch(() => {});
 		}
 	}
 

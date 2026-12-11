@@ -8,7 +8,7 @@ import { describeModelFailure } from "@pim/coding/model-error";
 import { WORKSPACE_ROOT, workspaceRoot } from "@pim/coding/workspace/types";
 import { createCodingTools, type JournalEntry, type ToolJournal } from "@pim/coding/tools/index";
 import { type Db } from "./db";
-import { type ComputeProvider } from "./compute";
+import { resolveComputeForHandle, type ComputeProvider } from "./compute";
 import { PgPiStorage } from "./pi-storage";
 import type { TurnPort, TurnRequest, TurnResult } from "./ports";
 import { type ForgeStore, type ThreadRow } from "./store";
@@ -105,9 +105,10 @@ export class PiTurnPort implements TurnPort {
 	async run(turn: TurnRequest): Promise<TurnResult> {
 		const { store } = this.d;
 		const thread = (await store.get(turn.threadId))!;
-		if (!turn.workspace || !this.d.compute.workspace) return { outcome: "failed", detail: "The thread has no workspace" };
+		const exact = turn.workspace ? resolveComputeForHandle(this.d.compute, turn.workspace) : null;
+		if (!turn.workspace || !exact?.workspace) return { outcome: "failed", detail: "The thread has no workspace" };
 		const handle = turn.workspace;
-		const prompt = piCodingPrompt(workspaceRoot(await this.d.compute.workspace(handle)));
+		const prompt = piCodingPrompt(workspaceRoot(await exact.workspace(handle)));
 		const storage = await PgPiStorage.open(store, turn.threadId, turn.epoch);
 		const registry = createRegistry();
 		registry.install(
@@ -115,7 +116,7 @@ export class PiTurnPort implements TurnPort {
 				name: "coding",
 				sections: [section("coding_agent", () => [prompt, environmentBrief(environmentOf(thread))].filter(Boolean).join("\n\n"), { tag: false })],
 				tools: createCodingTools({
-					workspace: () => this.d.compute.workspace!(handle),
+					workspace: () => exact.workspace!(handle),
 					journal: new PgToolJournal(store.db, turn.threadId),
 					onTestRun: (r) => void turn.recordTest({ command: r.command, exitCode: r.exitCode, output: r.output }).catch(() => {}),
 				}),

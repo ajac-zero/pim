@@ -830,7 +830,15 @@ export class CodingWorkspaceEngine {
 		const scrubbed = Object.fromEntries(Object.entries(process.env).filter(([k, v]) => v !== undefined && !CODING_INTERNAL_ENV.has(k)));
 		const base = process.platform === "darwin" && this.#darwinChildEnv ? this.#darwinChildEnv(process.env) : scrubbed;
 		const clean: Record<string, string> = {};
-		for (const [key, value] of Object.entries(extra ?? {})) if (typeof value === "string" && !CODING_INTERNAL_ENV.has(key)) clean[key] = value;
+		// Env values name the workspace too (checkpoint's GIT_INDEX_FILE); each `:`-separated part maps like argv.
+		const work = this.#work(sessionId);
+		const hostValue = (value: string) =>
+			value
+				.split(":")
+				.map((part) => (part === "/workspace" ? work : part.startsWith("/workspace/") ? work + part.slice("/workspace".length) : part))
+				.join(":");
+		for (const [key, value] of Object.entries(extra ?? {}))
+			if (typeof value === "string" && !CODING_INTERNAL_ENV.has(key)) clean[key] = hostValue(value);
 		return { ...base, ...clean, HOME: path.join(dir, "home"), TMPDIR: path.join(dir, "tmp") };
 	}
 
@@ -876,7 +884,10 @@ export class CodingWorkspaceEngine {
 			this.#checkFrozen(session, input.quiesceToken);
 			const cwd = await this.#resolve(sessionId, input.cwd ?? "", true);
 			if (!(await fs.stat(cwd)).isDirectory()) codingFail("ENOTDIR", "cwd is not a directory");
-			const child = spawn(input.cmd[0]!, input.cmd.slice(1), { cwd, env: this.#childEnv(sessionId, input.env), detached: true, stdio: ["pipe", "pipe", "pipe"] });
+			// argv paths name the workspace (`/workspace/...`), like cwd does; the host process needs its own root.
+			const work = this.#work(sessionId);
+			const hostArgv = input.cmd.map((a) => (a === "/workspace" ? work : a.startsWith("/workspace/") ? work + a.slice("/workspace".length) : a));
+			const child = spawn(hostArgv[0]!, hostArgv.slice(1), { cwd, env: this.#childEnv(sessionId, input.env), detached: true, stdio: ["pipe", "pipe", "pipe"] });
 			const entry: CodingLedgerEntry = { pid: child.pid, pgid: child.pid, startedAt: Date.now(), endedAt: null, descendants: [] };
 			const running: CodingRunningExec = {
 				child,

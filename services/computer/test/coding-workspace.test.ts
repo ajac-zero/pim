@@ -108,6 +108,26 @@ describe("CodingWorkspaceEngine", () => {
 		expect(await engine.list("thread-one", "")).toEqual([]);
 	});
 
+	it("maps /workspace argv paths onto the session folder, as it maps cwd", async () => {
+		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
+		await engine.create("thread-one");
+		const made = await collect(engine, { sessionId: "thread-one", cmd: ["mkdir", "-p", "/workspace/repo/.git/pim-stage"], timeoutMs: 10_000 });
+		await made.done;
+		expect(made.events.at(-1)).toEqual({ type: "exit", code: 0 });
+		expect(await engine.stat("thread-one", "repo/.git/pim-stage")).toMatchObject({ type: "dir" });
+		const listed = await collect(engine, { sessionId: "thread-one", cmd: ["ls", "-a", "/workspace/repo"], timeoutMs: 10_000 });
+		await listed.done;
+		expect(text(listed.events, "stdout")).toContain(".git");
+		const envRun = await collect(engine, {
+			sessionId: "thread-one",
+			cmd: ["sh", "-c", "printf %s \"$GIT_INDEX_FILE\""],
+			env: { GIT_INDEX_FILE: "/workspace/repo/.git/fp.index" },
+			timeoutMs: 10_000,
+		});
+		await envRun.done;
+		expect(text(envRun.events, "stdout")).toContain(path.join("thread-one", "work", "repo", ".git", "fp.index"));
+	});
+
 	it("a session nothing ran in freezes and safe-destroys; frozen exec spends the freeze, so nothing is deleted after it", async () => {
 		const dir = await base();
 		const engine = new CodingWorkspaceEngine({ baseDir: dir });

@@ -92,49 +92,45 @@ export class RoutingComputeProvider implements ComputeProvider {
 		return this.providerFor(handle).exec(handle, command, options);
 	}
 
-	// Optional operations are present only when every registered provider offers them, so callers'
-	// presence checks keep their old meaning for the deployment backend; a handle whose provider
-	// cannot freeze then fails closed inside the delegating call, never silently elsewhere.
-	get workspace(): ComputeProvider["workspace"] {
-		return this.#providers.size > 0 && [...this.#providers.values()].every((p) => p.workspace)
-			? (handle, options) => this.providerFor(handle).workspace!(handle, options)
-			: undefined;
+	// Optional operations delegate to the handle's own provider and fail closed there when it
+	// cannot do them. Presence checks on a routed compute are therefore meaningless: callers that
+	// branch on support resolve the exact provider with `resolveComputeForHandle` instead, which
+	// keeps an unrelated backend's limits from disabling an outpost destination (and vice versa).
+	async workspace(handle: ComputeHandle, options?: { quiesceToken?: string }): Promise<Workspace> {
+		const provider = this.providerFor(handle);
+		if (!provider.workspace) throw new ForgeError("workspace_not_running", `Provider ${handle.provider} offers no workspace`);
+		return provider.workspace(handle, options);
 	}
 
-	get quiesce(): ComputeProvider["quiesce"] {
-		return this.#providers.size > 0 && [...this.#providers.values()].every((p) => p.quiesce)
-			? (handle) => {
-					const provider = this.providerFor(handle);
-					if (!provider.quiesce) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot prove this workspace is idle`);
-					return provider.quiesce(handle);
-				}
-			: undefined;
+	async quiesce(handle: ComputeHandle): Promise<QuiesceHandle> {
+		const provider = this.providerFor(handle);
+		if (!provider.quiesce) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot prove this workspace is idle`);
+		return provider.quiesce(handle);
 	}
 
-	get unfreeze(): ComputeProvider["unfreeze"] {
-		return this.#providers.size > 0 && [...this.#providers.values()].every((p) => p.unfreeze)
-			? async (handle, quiesce) => {
-					const provider = this.resolve(handle.provider);
-					if (!provider?.unfreeze) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot release a freeze`);
-					await provider.unfreeze(handle, quiesce);
-				}
-			: undefined;
+	async unfreeze(handle: ComputeHandle, quiesce: QuiesceHandle): Promise<void> {
+		const provider = this.resolve(handle.provider);
+		if (!provider?.unfreeze) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot release a freeze`);
+		await provider.unfreeze(handle, quiesce);
 	}
 
-	get destroySafe(): ComputeProvider["destroySafe"] {
-		return this.#providers.size > 0 && [...this.#providers.values()].every((p) => p.destroySafe)
-			? async (handle, quiesce) => {
-					const provider = this.resolve(handle.provider);
-					if (!provider?.destroySafe) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot prove this workspace is safe to delete`);
-					await provider.destroySafe(handle, quiesce);
-				}
-			: undefined;
+	async destroySafe(handle: ComputeHandle, quiesce: QuiesceHandle): Promise<void> {
+		const provider = this.resolve(handle.provider);
+		if (!provider?.destroySafe) throw new WorkspaceBusyError("quiesce_unverifiable", `Provider ${handle.provider} cannot prove this workspace is safe to delete`);
+		await provider.destroySafe(handle, quiesce);
 	}
 
 	async destroy(handle: ComputeHandle): Promise<void> {
 		await this.providerFor(handle).destroy(handle);
 	}
 }
+
+/** The exact provider that owns `handle`: a routing compute's own destination for it, else the compute itself. Null where a routed handle's provider is not configured here. */
+export const resolveComputeForHandle = (compute: ComputeProvider | null | undefined, handle: ComputeHandle): ComputeProvider | null => {
+	if (!compute) return null;
+	const routing = compute as { resolve?: (providerId: string) => ComputeProvider | null };
+	return typeof routing.resolve === "function" ? routing.resolve(handle.provider) : compute;
+};
 
 /** How long after an ambiguous create Forge waits before trusting that "not found" means "not created". */
 export const SETTLE_MS = 30_000;

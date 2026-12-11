@@ -9,7 +9,7 @@ import { renewHarnessCredentials, restoreHarnessCredentials, syncHarnessCredenti
 import { workspaceGitAuthDir } from "@pim/coding/git-broker/workspace-credential";
 import { WORKSPACE_ROOT, workspaceRoot } from "@pim/coding/workspace/types";
 import { isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
-import { computeTag, type ComputeProvider } from "./compute";
+import { computeTag, resolveComputeForHandle, type ComputeProvider } from "./compute";
 import { type Row } from "./db";
 import { type ForgeScheduler } from "./scheduler";
 import { type ForgeStore } from "./store";
@@ -58,8 +58,9 @@ export class CliTurnPort implements TurnPort {
 	constructor(private readonly d: CliPortDeps) {}
 
 	private async workspace(turn: { workspace: TurnRequest["workspace"] }) {
-		if (!turn.workspace || !this.d.compute.workspace) throw new Error("The thread has no workspace");
-		return this.d.compute.workspace(turn.workspace);
+		const exact = turn.workspace ? resolveComputeForHandle(this.d.compute, turn.workspace) : null;
+		if (!turn.workspace || !exact?.workspace) throw new Error("The thread has no workspace");
+		return exact.workspace(turn.workspace);
 	}
 
 	/** What a CLI run needs of the thread: how it signs in, the person's login (kept in step with the vault while it runs, for a harness whose runs share it) and lock, and where its record goes. */

@@ -6,7 +6,7 @@ import { pageTranscript, transcriptOutput } from "@pim/coding/transcript";
 import type { TranscriptMessage } from "@pim/shared/transcript";
 import { museModelProblem } from "@pim/shared/harnesses";
 import { type Actor, Authz, assertCapability, assertPushBranch, repoName, type Permission } from "./authz";
-import { type ComputeHandle, type ComputeProvider, type QuiesceHandle } from "./compute";
+import { resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type QuiesceHandle } from "./compute";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
 import { type Db, type Queryable, type Row, scopedDb, tx } from "./db";
 import { ForbiddenError, ForgeError, LeaseLostError } from "./errors";
@@ -835,11 +835,13 @@ export class Forge {
 			} else {
 				if (!gate.discard) {
 					assertLease();
-					if (!compute.quiesce || !compute.destroySafe) {
+					// Judged on this workspace's own provider, not on an unrelated backend sharing the routed compute.
+					const exact = resolveComputeForHandle(compute, handle);
+					if (!exact?.quiesce || !exact.destroySafe) {
 						throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining workspace", false);
 					}
 					try {
-						quiesce = await compute.quiesce(handle);
+						quiesce = await exact.quiesce(handle);
 						quiesceHandle = handle;
 					} catch (error) {
 						if (error instanceof WorkspaceBusyError) {
@@ -915,7 +917,9 @@ export class Forge {
 				await compute.destroy(handle);
 			} else {
 				try {
-					await compute.destroySafe!(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
+					const exact = resolveComputeForHandle(compute, handle);
+					if (!exact?.destroySafe) throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace destruction; retaining workspace", false);
+					await exact.destroySafe(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
 				} catch (error) {
 					if (error instanceof WorkspaceBusyError && error.code === "session_not_frozen") {
 						await this.c.store.locked(initial.threadId, async (q, cur) => {
@@ -943,7 +947,7 @@ export class Forge {
 		} finally {
 			clearInterval(renewTimer);
 			if (quiesce && quiesceHandle && !committedDestroy) {
-				await compute.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
+				await resolveComputeForHandle(compute, quiesceHandle)?.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
 			}
 			if (enteredQuiescing && quiesceGen !== null) {
 				await this.c.store

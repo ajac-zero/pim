@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AmbiguousCreateError, Provisioner, RoutingComputeProvider, type ComputeHandle, type ComputeProvider } from "../src/compute";
-import { WorkspaceBusyError } from "@pim/coding/workspace/types";
+import { AmbiguousCreateError, Provisioner, RoutingComputeProvider, resolveComputeForHandle, type ComputeHandle, type ComputeProvider } from "../src/compute";
 
 class FakeProvider implements ComputeProvider {
 	readonly calls: string[] = [];
@@ -97,18 +96,29 @@ describe("RoutingComputeProvider", () => {
 		expect(cloud.calls).toEqual([]);
 	});
 
-	it("optional operations stay absent while a registered provider lacks them, so presence checks keep their meaning", async () => {
+	it("support is judged on the handle's own provider: mixed and outpost-only deployments keep each destination's meaning", async () => {
+		// The deployment backend cannot freeze (like OpenShell); the outpost provider can.
 		const cloud = new FakeProvider("compose");
-		const routing = new RoutingComputeProvider([cloud]);
-		expect(routing.quiesce).toBeUndefined();
-		expect(routing.destroySafe).toBeUndefined();
-		expect(routing.workspace).toBeUndefined();
-		cloud.quiesce = async () => ({ token: "tok" });
-		expect(routing.quiesce).toBeTypeOf("function");
-		await expect(routing.quiesce!({ id: "ws-1", provider: "compose", tag: "t" })).resolves.toEqual({ token: "tok" });
-		// A handle naming a provider that cannot freeze fails closed inside the call.
-		const mixed = new RoutingComputeProvider([cloud], () => new FakeProvider("outpost:ada:pc1"));
-		mixed.resolve("outpost:ada:pc1");
-		expect(mixed.quiesce).toBeUndefined();
+		const outpost = new FakeProvider("outpost:ada:pc1");
+		outpost.quiesce = async () => ({ token: "tok" });
+		const cloudHandle: ComputeHandle = { id: "ws-c", provider: "compose", tag: "t" };
+		const outpostHandle: ComputeHandle = { id: "ws-o", provider: outpost.id, tag: "t" };
+
+		const mixed = new RoutingComputeProvider([cloud], (providerId) => (providerId === outpost.id ? outpost : null));
+		// Presence on the routed compute says nothing; the resolved exact provider says everything.
+		expect(resolveComputeForHandle(mixed, cloudHandle)?.quiesce).toBeUndefined();
+		expect(resolveComputeForHandle(mixed, outpostHandle)?.quiesce).toBeTypeOf("function");
+		await expect(mixed.quiesce(outpostHandle)).resolves.toEqual({ token: "tok" });
+		await expect(mixed.quiesce(cloudHandle)).rejects.toMatchObject({ code: "quiesce_unverifiable" });
+
+		// Outpost-only deployment: no cloud provider registered at all, and the outpost destination still resolves.
+		const only = new RoutingComputeProvider([], (providerId) => (providerId === outpost.id ? outpost : null));
+		expect(resolveComputeForHandle(only, outpostHandle)?.quiesce).toBeTypeOf("function");
+		expect(resolveComputeForHandle(only, cloudHandle)).toBeNull();
+		await expect(only.quiesce(cloudHandle)).rejects.toThrow(/not run elsewhere/);
+
+		// Unrouted compute resolves to itself, as before.
+		expect(resolveComputeForHandle(cloud, cloudHandle)).toBe(cloud);
+		expect(resolveComputeForHandle(null, cloudHandle)).toBeNull();
 	});
 });

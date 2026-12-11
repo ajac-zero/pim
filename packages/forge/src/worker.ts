@@ -9,7 +9,7 @@ import { CapabilityUnavailableError, ForgeError, LeaseLostError } from "./errors
 import { capabilitiesOf, LEGACY_AMP_WORKSPACE_MESSAGE, MAX_RESUMES, MAX_SESSION_RESTARTS, type Harness } from "./harnesses";
 import { type AttachmentFetcher, type GitHost, type Objects, type OrbClients, type TurnPort, type TurnRequest, type TurnResult } from "./ports";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
-import { computeTag, Provisioner, type ComputeHandle, type ComputeProvider, type ComputeSpec, type QuiesceHandle } from "./compute";
+import { computeTag, Provisioner, resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type ComputeSpec, type QuiesceHandle } from "./compute";
 import { EnvironmentStopped, prepareEnvironment } from "./environment";
 import { WAITING_SLOT_GRACE_MS, type ForgeScheduler } from "./scheduler";
 import { DUE, rootOperation, type DestroyIntent, type ForgeStore, type ThreadRow } from "./store";
@@ -113,13 +113,37 @@ export class ForgeWorker {
 		return this.d.compute!;
 	}
 
-	/** The provider that owns `handle`: the assembly's resolver, a routing compute's own map, else the one compute. */
+	/** The provider that owns `handle`: the assembly's resolver, a routing compute's own destination for it, else the one compute. */
 	private handleCompute(handle: ComputeHandle): ComputeProvider | null {
 		if (!this.d.compute) return null;
-		const resolved = this.d.computeForHandle?.(handle);
-		if (resolved) return resolved;
-		const routing = this.d.compute as { resolve?: (providerId: string) => ComputeProvider | null };
-		return typeof routing.resolve === "function" ? routing.resolve(handle.provider) : this.d.compute;
+		return this.d.computeForHandle?.(handle) ?? resolveComputeForHandle(this.d.compute, handle);
+	}
+
+	/** The retained-workspace record on a thread, when it names the workspace it still holds. */
+	private retainedOf(t: { provisioning?: { retainedWorkspace?: { workspaceId?: unknown; reason?: unknown } | null } | null; workspaceRef?: { id?: unknown } | null }): { reason: string } | null {
+		const retained = t.provisioning?.retainedWorkspace;
+		if (!retained || t.workspaceRef?.id === undefined || String(retained.workspaceId ?? "") !== String(t.workspaceRef.id)) return null;
+		return { reason: typeof retained.reason === "string" ? retained.reason : "quiesce_unverifiable" };
+	}
+
+	/** Records that this workspace is retained rather than destroyed: its provider cannot prove it idle, so no slot is freed and no further teardown is attempted until the thread runs again or the person discards it. */
+	private async recordRetained(threadId: string, epoch: number, reason: string, message: string): Promise<void> {
+		try {
+			await this.d.store.fenced(
+				threadId,
+				epoch,
+				async (q, cur) => {
+					if (!cur.workspaceRef) return;
+					const { autosaveFailure: _cleared, ...rest } = (cur.provisioning ?? {}) as Record<string, unknown>;
+					await this.d.store.patch(q, threadId, { provisioning: { ...rest, retainedWorkspace: { workspaceId: String(cur.workspaceRef.id), reason, at: this.clock() } } });
+					await this.d.store.setState(q, threadId, cur.state, "workspace_retained", message);
+					await this.d.store.appendEvent(q, threadId, { kind: "workspace.retained", data: { reason, error: message, workspacePreserved: true } });
+				},
+				this.holder,
+			);
+		} catch (error) {
+			if (!(error instanceof LeaseLostError)) console.error(JSON.stringify({ event: "pim.forge.retained_failed", thread: threadId, reason, error: redactError(error) }));
+		}
 	}
 
 	/** Threads that need a step: provisioning, queued and promoted, running (after a crash), with pending input, or with an orb to poll. */
@@ -198,10 +222,13 @@ export class ForgeWorker {
 		let quiesceGen: number | null = null;
 		let quiesce: QuiesceHandle | null = null;
 		let quiesceHandle: ComputeHandle | null = null;
+		let exactCompute: ComputeProvider | null = null;
 		let committedDestroy = false;
 		try {
 			const t = await store.get(id);
 			if (!t) return false;
+			// Retained: this workspace already proved unquiesceable once. Do not loop autosave attempts against it; it stays until the thread runs again (which re-evaluates it once) or the person discards it.
+			if (this.retainedOf(t)) return false;
 
 			// If a prior teardown already committed an immutable `destroying` intent (backup verified, workspace frozen under exact instanceId/token) and only `destroySafe` failed transiently, finish deleting that exact instance idempotently.
 			if (t.teardownState === "destroying" && t.workspaceRef && t.destroyIntent && t.workspaceRef.id === t.destroyIntent.workspaceId) {
@@ -293,18 +320,24 @@ export class ForgeWorker {
 			// Phase 2: Provider-boundary freeze! Refuses immediately if the provider cannot guarantee safe quiescence, or if any OS command, file write, or background process is active.
 			try {
 				lease.assertLease();
-				if (!compute.quiesce || !compute.destroySafe) {
-					throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining workspace", false);
+				// Support is judged on this workspace's own provider, never on an unrelated backend sharing the routed compute.
+				exactCompute = this.handleCompute(t.workspaceRef);
+				if (!exactCompute?.quiesce || !exactCompute.destroySafe) {
+					await this.recordRetained(id, epoch, "quiesce_unsupported", "This workspace's provider cannot prove it idle before deletion, so Pim keeps it instead of destroying it");
+					return false;
 				}
 				const preFreeze = (await store.get(id)) ?? t;
 				if (!preFreeze.workspaceRef || preFreeze.workspaceRef.id !== t.workspaceRef.id || preFreeze.teardownState !== "quiescing" || preFreeze.workspaceGeneration !== quiesceGen) return false;
-				quiesce = await compute.quiesce(t.workspaceRef);
+				quiesce = await exactCompute.quiesce(t.workspaceRef);
 				quiesceHandle = t.workspaceRef;
 			} catch (error) {
 				if (error instanceof LeaseLostError) return false;
 				if (error instanceof WorkspaceBusyError) {
-					const reason = error.code === "quiesce_unverifiable" ? "quiesce_unsupported" : "workspace_busy";
-					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError(reason, error.message, reason === "workspace_busy"));
+					if (error.code === "quiesce_unverifiable") {
+						await this.recordRetained(id, epoch, "quiesce_unverifiable", error.message);
+						return false;
+					}
+					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("workspace_busy", error.message, true));
 					return false;
 				}
 				await this.recordAutosaveFailure(id, epoch, kind, error);
@@ -404,7 +437,7 @@ export class ForgeWorker {
 			throw error;
 		} finally {
 			if (quiesce && quiesceHandle && !committedDestroy) {
-				await compute.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
+				await exactCompute?.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
 			}
 			if (quiesceGen !== null && !committedDestroy) {
 				await store
@@ -485,8 +518,8 @@ export class ForgeWorker {
 			threadId,
 			epoch,
 			async (q, cur) => {
-				if (!cur.provisioning?.autosaveFailure) return;
-				const { autosaveFailure: _cleared, ...rest } = cur.provisioning;
+				if (!cur.provisioning?.autosaveFailure && !cur.provisioning?.retainedWorkspace) return;
+				const { autosaveFailure: _cleared, retainedWorkspace: _retained, ...rest } = cur.provisioning as Record<string, unknown>;
 				await this.d.store.patch(q, threadId, { provisioning: Object.keys(rest).length ? rest : null });
 			},
 			this.holder,
@@ -496,11 +529,12 @@ export class ForgeWorker {
 	/** Executes provider destruction bound to `intent` (using `destroySafe` with exact `quiesceToken` and `instanceId` unless explicit `discard` was requested). */
 	private async destroyWithIntent(threadId: string, handle: ComputeHandle, intent: DestroyIntent, discard: boolean): Promise<"ok" | "retry" | "stale" | "not_frozen"> {
 		try {
+			const exact = this.handleCompute(handle);
 			if (discard) {
-				await this.d.compute?.destroy(handle);
+				await (exact ?? this.d.compute)?.destroy(handle);
 			} else {
-				if (!this.d.compute?.destroySafe) return "retry";
-				await this.d.compute.destroySafe(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
+				if (!exact?.destroySafe) return "retry";
+				await exact.destroySafe(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
 			}
 			return "ok";
 		} catch (error) {
@@ -533,13 +567,16 @@ export class ForgeWorker {
 			let quiesceGen: number | null = null;
 			let quiesce: QuiesceHandle | null = null;
 			let quiesceHandle: ComputeHandle | null = null;
+			let exactCompute: ComputeProvider | null = null;
 			let committedDestroy = false;
 			try {
 				const t = await store.get(id);
 				if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
+				const discard = t.provisioning?.discardUnsaved === true;
+				// Retained archived workspaces wait for the person's discard; they are not re-attempted every sweep.
+				if (!discard && this.retainedOf(t) && t.teardownState !== "destroying") continue;
 				const backoff = t.provisioning?.autosaveFailure as { nextRetryAt?: number } | undefined;
 				if (backoff && Number(backoff.nextRetryAt ?? 0) > this.clock()) continue;
-				const discard = t.provisioning?.discardUnsaved === true;
 
 				let intent: DestroyIntent;
 				if (t.teardownState === "destroying" && t.destroyIntent && t.workspaceRef.id === t.destroyIntent.workspaceId) {
@@ -565,10 +602,12 @@ export class ForgeWorker {
 					if (!discard) {
 						try {
 							lease.assertLease();
-							if (!compute.quiesce || !compute.destroySafe) {
-								throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining archived workspace", false);
+							exactCompute = this.handleCompute(t.workspaceRef);
+							if (!exactCompute?.quiesce || !exactCompute.destroySafe) {
+								await this.recordRetained(id, epoch, "quiesce_unsupported", "This workspace's provider cannot prove it idle before deletion, so Pim keeps it instead of destroying it");
+								continue;
 							}
-							quiesce = await compute.quiesce(t.workspaceRef);
+							quiesce = await exactCompute.quiesce(t.workspaceRef);
 							quiesceHandle = t.workspaceRef;
 							const frozenDep: CheckpointDeps = { ...this.dep, quiesceToken: quiesce.token };
 							lease.assertLease();
@@ -595,10 +634,11 @@ export class ForgeWorker {
 						} catch (error) {
 							if (error instanceof LeaseLostError) continue;
 							if (error instanceof AutosaveError && error.reason === "teardown_aborted") continue;
-							const wrapped =
-								error instanceof WorkspaceBusyError
-									? new AutosaveError(error.code === "quiesce_unverifiable" ? "quiesce_unsupported" : "workspace_busy", error.message, error.code !== "quiesce_unverifiable")
-									: error;
+							if (error instanceof WorkspaceBusyError && error.code === "quiesce_unverifiable") {
+								await this.recordRetained(id, epoch, "quiesce_unverifiable", error.message);
+								continue;
+							}
+							const wrapped = error instanceof WorkspaceBusyError ? new AutosaveError("workspace_busy", error.message, true) : error;
 							await this.recordAutosaveFailure(id, epoch, "archive", wrapped);
 							continue;
 						}
@@ -664,7 +704,7 @@ export class ForgeWorker {
 				throw error;
 			} finally {
 				if (quiesce && quiesceHandle && !committedDestroy) {
-					await compute.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
+					await exactCompute?.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
 				}
 				if (quiesceGen !== null && !committedDestroy) {
 					await store
@@ -938,23 +978,24 @@ export class ForgeWorker {
 				const restoreFailed = error instanceof RestoreError;
 				// Only tear down the sandbox if the provider supports safe quiescence AND the frozen workspace holds no unsaved user work and no unbacked sensitive/ignored local files.
 				let gone = false;
-				if (this.d.compute?.quiesce && this.d.compute?.destroySafe) {
+				const exactCompute = fresh.workspaceRef ? this.handleCompute(fresh.workspaceRef) : null;
+				if (exactCompute?.quiesce && exactCompute.destroySafe) {
 					let quiesce: QuiesceHandle | null = null;
 					try {
-						quiesce = await this.d.compute.quiesce(fresh.workspaceRef);
+						quiesce = await exactCompute.quiesce(fresh.workspaceRef);
 						const state = await inspectWorkspaceState({ ...this.dep, quiesceToken: quiesce.token }, fresh.workspaceRef, fresh);
 						const safeToDestroy =
 							state.kind === "empty" ||
 							(!state.hasDirtyWork && state.retainedLocalPaths.length === 0 && state.unbackedLocalRefs.length === 0 && state.baseSha !== null && state.headSha === state.baseSha);
 						if (safeToDestroy) {
-							await this.d.compute.destroySafe(fresh.workspaceRef, quiesce);
+							await exactCompute.destroySafe(fresh.workspaceRef, quiesce);
 							gone = true;
 							quiesce = null;
 						}
 					} catch {
 						gone = false;
 					} finally {
-						if (quiesce) await this.d.compute.unfreeze?.(fresh.workspaceRef, quiesce).catch(() => {});
+						if (quiesce) await exactCompute.unfreeze?.(fresh.workspaceRef, quiesce).catch(() => {});
 					}
 				}
 				const reason = restoreFailed ? "restore_failed" : "checkout_failed";

@@ -200,8 +200,10 @@ export class MuseExecParser implements HarnessParser {
 		}
 		if (!isObject(value) || typeof value.payload_type !== "string" || !isObject(value.payload)) return [{ type: "unparsed", line: text.slice(0, 500) }];
 		const payload = value.payload;
+		// This envelope's own time only: a line without one must not inherit the previous line's, which would
+		// fabricate an end time (and duration) for its tool result.
 		const at = recordedAtMs(value);
-		if (at !== null) this.#nowMs = at;
+		this.#nowMs = at;
 		switch (value.payload_type) {
 			case "run.model.configured":
 				return this.#configured(payload);
@@ -216,11 +218,13 @@ export class MuseExecParser implements HarnessParser {
 			}
 			case "task.lifecycle.started": {
 				// A tool task's start names its call and carries the log's time for it: the command's real start.
+				// Emitted live so telemetry opens the command record now, not when its result lands.
 				const event = isObject(payload.event) ? payload.event : {};
 				const target = isObject(event.background_target) ? event.background_target : null;
 				const callId = target ? str(target.tool_call_id) : null;
-				if (callId && at !== null) this.#toolStarted.set(callId, at);
-				return [];
+				if (!callId) return [];
+				if (at !== null) this.#toolStarted.set(callId, at);
+				return [{ type: "tool_started", callId, at }];
 			}
 			case "task.lifecycle.side_effect_intent":
 				return this.#intent(payload);

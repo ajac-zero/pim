@@ -146,8 +146,7 @@ export function codingRest(d: RestDeps): Handler {
 						return json(200, await forge.interrupt(actor, id, { text: typeof b.text === "string" ? b.text : undefined, operationId: typeof b.operationId === "string" ? b.operationId : randomUUID() }));
 					}
 					case "POST discard-workspace":
-						await forge.discardWorkspace(actor, id);
-						return json(200, { ok: true });
+						return json(200, await forge.discardWorkspace(actor, id));
 					case "POST abort":
 						return json(200, await forge.abort(actor, id));
 					case "POST cancel":

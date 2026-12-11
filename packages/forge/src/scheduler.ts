@@ -1,4 +1,5 @@
 // ForgeScheduler: the pool and slot scheduler CodingSchedulerDO ran as one DO per space, as transaction- and advisory-locked PostgreSQL scheduling, deployment-wide.
+import { randomUUID } from "node:crypto";
 import { POOL_COOLDOWN_MS, type PoolBreaker, closedPool, poolAvailable, poolResult, reservePool } from "@pim/coding/pool-breaker";
 import { type Db, type Queryable, type Row, tx } from "./db";
 import { ForgeError } from "./errors";
@@ -26,7 +27,7 @@ const MINUTE_MS = 60_000;
 /** Where a sandbox that belongs to no thread (a harness sign-in's) is counted: a name no thread has. */
 export const loginKey = (ownerId: string, harness: string) => `login:${ownerId}:${harness}`;
 
-export type Admission = { kind: "slot"; poolId: string; probe: boolean; /** The longest this workspace may run from its start, in minutes; null for no limit. */ wallClockMin: number | null } | { kind: "queued"; poolId: string; position: number } | { kind: "unhealthy"; poolId: string };
+export type Admission = { kind: "slot"; poolId: string; probe: boolean; /** The longest this workspace may run from its start, in minutes; null for no limit. */ wallClockMin: number | null; /** The durable execution operation this admission recorded (null on an outpost, which takes no slot); released when the executing turn ends. */ operationId: string | null } | { kind: "queued"; poolId: string; position: number } | { kind: "unhealthy"; poolId: string };
 
 const lockPool = (q: Queryable, poolId: string) => q.query("select pg_advisory_xact_lock(hashtext($1))", [`forge_pool:${poolId}`]);
 
@@ -152,6 +153,11 @@ export class ForgeScheduler {
 		return (healthy.find((p) => Number(p.held) < Number(p.size) && Number(p.waiting) === 0) ?? healthy[0])?.pool_id ?? null;
 	}
 
+	/** Records one durable execution operation on a thread's placement. The slot it rides on is freed only when the last operation releases. */
+	private async insertOp(q: Queryable, operationId: string, threadId: string, poolId: string, ownerId: string, kind: string): Promise<void> {
+		await q.query("insert into pim_forge.forge_execution_ops (operation_id, thread_id, pool_id, owner_id, kind, created_ms) values ($1,$2,$3,$4,$5,$6) on conflict (operation_id) do nothing", [operationId, threadId, poolId, ownerId, kind, this.clock()]);
+	}
+
 	/** Gives the thread a slot in the pool, or queues it behind those already waiting (FIFO). Amp threads never come here. */
 	async admit(threadId: string, poolId: string, ownerId: string, tenantId: string | null = null): Promise<Admission> {
 		return tx(this.db, async (q) => {
@@ -165,13 +171,14 @@ export class ForgeScheduler {
 			if (pool.provider === "outpost" && pool.computer_id) {
 				if (pool.owner_id !== ownerId) return { kind: "unhealthy", poolId } as Admission;
 				await q.query("delete from pim_forge.forge_queue where thread_id = $1 and pool_id = $2", [threadId, poolId]);
-				return { kind: "slot", poolId, probe: false, wallClockMin: null } as Admission;
+				return { kind: "slot", poolId, probe: false, wallClockMin: null, operationId: null } as Admission;
 			}
 			const existing = (await q.query("select 1 from pim_forge.forge_slots where thread_id = $1", [threadId])).rows.length;
 			if (existing) {
 				// A slot already held keeps the end its stretch was given.
+				await this.insertOp(q, `admit:${threadId}`, threadId, poolId, ownerId, "admit");
 				const cap = (await q.query<Row>("select cap_at from pim_forge.forge_compute_usage where thread_id = $1 and ended_at is null order by id desc limit 1", [threadId])).rows[0]?.cap_at;
-				return { kind: "slot", poolId, probe: false, wallClockMin: cap ? Math.max(1, Math.ceil((new Date(cap).getTime() - this.clock()) / MINUTE_MS)) : null } as Admission;
+				return { kind: "slot", poolId, probe: false, wallClockMin: cap ? Math.max(1, Math.ceil((new Date(cap).getTime() - this.clock()) / MINUTE_MS)) : null, operationId: `admit:${threadId}` } as Admission;
 			}
 			const { wallClockMin } = await this.checkQuota(q, ownerId, tenantId, { startingWorkspaceThread: true });
 			const now = this.clock();
@@ -181,9 +188,10 @@ export class ForgeScheduler {
 			const waiting = Number((await q.query<Row>("select count(*) c from pim_forge.forge_queue where pool_id = $1 and thread_id <> $2", [poolId, threadId])).rows[0]!.c);
 			if (held < pool.size && waiting === 0) {
 				await this.takeSlot(q, threadId, poolId, ownerId, wallClockMin);
+				await this.insertOp(q, `admit:${threadId}`, threadId, poolId, ownerId, "admit");
 				const reserved = reservePool(b, threadId);
 				await this.saveBreaker(q, poolId, reserved);
-				return { kind: "slot", poolId, probe: b.retryAt !== null, wallClockMin } as Admission;
+				return { kind: "slot", poolId, probe: b.retryAt !== null, wallClockMin, operationId: `admit:${threadId}` } as Admission;
 			}
 			await q.query(
 				"insert into pim_forge.forge_queue (thread_id, pool_id, owner_id, deadline_at) values ($1,$2,$3,$4) on conflict (thread_id) do nothing",
@@ -210,26 +218,56 @@ export class ForgeScheduler {
 	 * the pool is an outpost (no hosted admission exists there). A full or unhealthy pool takes nothing and
 	 * queues nothing: the caller refuses the operation instead of running it unadmitted.
 	 */
-	async tryAcquireExecution(threadId: string, poolId: string, ownerId: string, tenantId: string | null = null): Promise<{ acquired: boolean; held: boolean; outpost: boolean }> {
+	async tryAcquireExecution(threadId: string, poolId: string, ownerId: string, tenantId: string | null = null, kind = "bounded"): Promise<{ operationId: string | null; acquiredSlot: boolean; held: boolean; outpost: boolean }> {
+		const operationId = randomUUID();
 		return tx(this.db, async (q) => {
 			await lockPool(q, poolId);
 			const pool = (await q.query<Row>("select * from pim_forge.forge_pools where pool_id = $1", [poolId])).rows[0];
-			if (!pool || !pool.enabled || (pool.owner_id && pool.owner_id !== ownerId)) return { acquired: false, held: false, outpost: false };
+			if (!pool || !pool.enabled || (pool.owner_id && pool.owner_id !== ownerId)) return { operationId: null, acquiredSlot: false, held: false, outpost: false };
 			if (pool.provider === "outpost" && pool.computer_id) {
-				if (pool.owner_id !== ownerId) return { acquired: false, held: false, outpost: false };
-				return { acquired: false, held: true, outpost: true };
+				if (pool.owner_id !== ownerId) return { operationId: null, acquiredSlot: false, held: false, outpost: false };
+				await this.insertOp(q, operationId, threadId, poolId, ownerId, kind);
+				return { operationId, acquiredSlot: false, held: true, outpost: true };
 			}
-			if ((await q.query("select 1 from pim_forge.forge_slots where thread_id = $1", [threadId])).rows.length) return { acquired: false, held: true, outpost: false };
+			if ((await q.query("select 1 from pim_forge.forge_slots where thread_id = $1", [threadId])).rows.length) {
+				// The slot is already held by another operation of this thread (a turn, an earlier check): this
+				// operation records its own durable ownership, so the first finisher cannot free the slot under it.
+				await this.insertOp(q, operationId, threadId, poolId, ownerId, kind);
+				return { operationId, acquiredSlot: false, held: true, outpost: false };
+			}
 			const { wallClockMin } = await this.checkQuota(q, ownerId, tenantId, { startingWorkspaceThread: true });
 			const b = await this.breaker(q, poolId);
-			if (!poolAvailable(b, this.clock())) return { acquired: false, held: false, outpost: false };
+			if (!poolAvailable(b, this.clock())) return { operationId: null, acquiredSlot: false, held: false, outpost: false };
 			const held = Number((await q.query<Row>("select count(*) c from pim_forge.forge_slots where pool_id = $1", [poolId])).rows[0]!.c);
 			const waiting = Number((await q.query<Row>("select count(*) c from pim_forge.forge_queue where pool_id = $1", [poolId])).rows[0]!.c);
-			if (held >= pool.size || waiting > 0) return { acquired: false, held: false, outpost: false };
+			if (held >= pool.size || waiting > 0) return { operationId: null, acquiredSlot: false, held: false, outpost: false };
 			await this.takeSlot(q, threadId, poolId, ownerId, wallClockMin);
+			await this.insertOp(q, operationId, threadId, poolId, ownerId, kind);
 			await this.saveBreaker(q, poolId, reservePool(b, threadId));
-			return { acquired: true, held: true, outpost: false };
+			return { operationId, acquiredSlot: true, held: true, outpost: false };
 		});
+	}
+
+	/**
+	 * Releases one durable execution operation. The thread's slot (and its compute stretch) is freed only when
+	 * the last operation releases, so overlapping operations on one thread each keep admission until they all
+	 * finish; promotion then admits the next waiter. Answers whether this release freed the slot.
+	 */
+	async releaseOperation(operationId: string | null, o: { promote?: boolean } = {}): Promise<boolean> {
+		if (!operationId) return false;
+		const freed = await tx(this.db, async (q) => {
+			const op = (await q.query<Row>("delete from pim_forge.forge_execution_ops where operation_id = $1 returning thread_id, pool_id", [operationId])).rows[0];
+			if (!op) return null;
+			const remaining = Number((await q.query<Row>("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [op.thread_id])).rows[0]!.c);
+			if (remaining > 0) return null;
+			const slot = (await q.query<Row>("delete from pim_forge.forge_slots where thread_id = $1 returning pool_id", [op.thread_id])).rows[0];
+			if (!slot) return null;
+			await q.query("delete from pim_forge.forge_queue where thread_id = $1", [op.thread_id]);
+			await q.query("update pim_forge.forge_compute_usage set ended_at = $2, reason = 'idle' where thread_id = $1 and ended_at is null", [op.thread_id, this.at(this.clock())]);
+			return slot.pool_id as string;
+		});
+		if (freed && o.promote !== false) await this.promote(freed);
+		return freed !== null;
 	}
 
 	/**
@@ -246,6 +284,9 @@ export class ForgeScheduler {
 		for (const poolId of pools) {
 			await tx(this.db, async (q) => {
 				await lockPool(q, poolId);
+				// A live bounded operation (a long check or push) holds an unexpired workspace pin for its whole
+				// lifetime, so a pin excludes the thread outright however old its operations are; a genuinely
+				// dead operation's pin has expired and its operation row is past the grace.
 				const stale = (
 					await q.query<Row>(
 						`select s.thread_id from pim_forge.forge_slots s join pim_forge.forge_threads t on t.thread_id = s.thread_id
@@ -254,11 +295,15 @@ export class ForgeScheduler {
 						   and (t.lease_expires_at is null or t.lease_expires_at <= now())
 						   and not exists (select 1 from pim_forge.forge_inbox i where i.thread_id = s.thread_id and i.status in ('pending', 'sending'))
 						   and not exists (select 1 from pim_forge.forge_harness_runs r where r.thread_id = s.thread_id and r.status = 'running')
+						   and not exists (select 1 from pim_forge.forge_workspace_pins p where p.thread_id = s.thread_id and p.expires_at > now())
 						 for update of s`,
 						[poolId, now - this.idleGraceMs],
 					)
 				).rows;
 				for (const row of stale) {
+					await q.query("delete from pim_forge.forge_execution_ops where thread_id = $1 and created_ms <= $2", [row.thread_id, now - this.idleGraceMs]);
+					const remaining = Number((await q.query<Row>("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [row.thread_id])).rows[0]!.c);
+					if (remaining > 0) continue;
 					await q.query("delete from pim_forge.forge_slots where thread_id = $1", [row.thread_id]);
 					await q.query("update pim_forge.forge_compute_usage set ended_at = $2, reason = 'idle' where thread_id = $1 and ended_at is null", [row.thread_id, this.at(now)]);
 					await q.query("update pim_forge.forge_threads set provisioning = coalesce(provisioning, '{}'::jsonb) || jsonb_build_object('retainedSince', $2::bigint) where thread_id = $1", [row.thread_id, now]);
@@ -301,9 +346,19 @@ export class ForgeScheduler {
 		return out;
 	}
 
-	/** Frees the thread's slot, ends its compute stretch and admits the next waiting threads. */
-	async release(threadId: string, reason = "released", o: { promote?: boolean } = {}): Promise<string[]> {
+	/**
+	 * Frees the thread's slot, ends its compute stretch and admits the next waiting threads. By default this
+	 * releases the thread's admission operation (its turn's), never another operation's: while a check or push
+	 * of the same thread still runs, the slot stays. `all` (an archive, whose operations are cancelled first)
+	 * releases every operation; `operationId` releases exactly that one, through `releaseOperation`'s rule.
+	 */
+	async release(threadId: string, reason = "released", o: { promote?: boolean; all?: boolean; operationId?: string } = {}): Promise<string[]> {
 		const poolId = await tx(this.db, async (q) => {
+			if (o.operationId) await q.query("delete from pim_forge.forge_execution_ops where operation_id = $1", [o.operationId]);
+			else if (o.all) await q.query("delete from pim_forge.forge_execution_ops where thread_id = $1", [threadId]);
+			else await q.query("delete from pim_forge.forge_execution_ops where thread_id = $1 and kind = 'admit'", [threadId]);
+			const remaining = Number((await q.query<Row>("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [threadId])).rows[0]!.c);
+			if (remaining > 0) return undefined;
 			const slot = (await q.query<Row>("delete from pim_forge.forge_slots where thread_id = $1 returning pool_id", [threadId])).rows[0];
 			await q.query("delete from pim_forge.forge_queue where thread_id = $1", [threadId]);
 			await q.query("update pim_forge.forge_compute_usage set ended_at = $2, reason = $3 where thread_id = $1 and ended_at is null", [threadId, this.at(this.clock()), reason]);
@@ -361,6 +416,7 @@ export class ForgeScheduler {
 					continue;
 				}
 				await this.takeSlot(q, next.thread_id, poolId, next.owner_id, wallClockMin);
+				await this.insertOp(q, `admit:${next.thread_id}`, next.thread_id, poolId, next.owner_id, "admit");
 				b = reservePool(b, next.thread_id);
 				// A promoted thread that already has its retained workspace goes back to idle to execute in it;
 				// only a thread with none is provisioning.

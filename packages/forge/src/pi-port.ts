@@ -161,8 +161,8 @@ export class PiTurnPort implements TurnPort {
 					} else if (ToolResultEntry.is(e) && m) {
 						const started = callTimes.get(m.toolCallId);
 						const endedAt = typeof m.timestamp === "number" ? m.timestamp : null;
-						await store.commandFinished(store.db, `harness:${turn.operationId}:${m.toolCallId}`, { status: m.isError ? "failed" : "completed", startedAt: started?.at ?? null, endedAt, durationMs: started?.at != null && endedAt !== null ? endedAt - started.at : null, output: textOf(m.content).slice(-20_000), outputRef: `tool:${m.toolCallId}` }).catch(() => {});
-						await turn.emit({ kind: "message", role: "tool", sourceCursor: `pi:${e.id}`, data: { toolCallId: m.toolCallId, name: m.toolName, text: textOf(m.content), isError: !!m.isError, operationId: turn.operationId } });
+						const seq = await turn.emit({ kind: "message", role: "tool", sourceCursor: `pi:${e.id}`, data: { toolCallId: m.toolCallId, name: m.toolName, text: textOf(m.content), isError: !!m.isError, operationId: turn.operationId } });
+						await store.commandFinished(store.db, `harness:${turn.operationId}:${m.toolCallId}`, { status: m.isError ? "failed" : "completed", startedAt: started?.at ?? null, endedAt, durationMs: started?.at != null && endedAt !== null ? endedAt - started.at : null, output: textOf(m.content).slice(-20_000), outputRef: `event:${seq}` }).catch(() => {});
 					}
 				}
 			};

@@ -1679,10 +1679,14 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 			await s.forge.archive(ada, tRaceArch);
 			expect((await s.store.get(tRaceArch))!.computeTornDownAt).toBeNull();
 			expect(existsSync(join(s.sandboxes.workdir(hRaceArch), "active-turn-work.ts"))).toBe(true);
-			// Once the turn finishes and releases the lease, reapArchived backs up active-turn-work.ts and tears down cleanly!
+			// Once the turn finishes and releases the lease, the archived workspace is retained (files and all)
+			// until an explicit teardown backs it up and destroys it cleanly.
 			finishTurn();
 			await stepPromise;
-			expect(await wRaceArch.reapArchived()).toContain(tRaceArch);
+			expect(await wRaceArch.reapArchived()).not.toContain(tRaceArch);
+			expect((await s.store.get(tRaceArch))!.computeTornDownAt).toBeNull();
+			expect(existsSync(join(s.sandboxes.workdir(hRaceArch), "active-turn-work.ts"))).toBe(true);
+			await s.forge.teardownCompute(ada, tRaceArch);
 			expect((await s.store.get(tRaceArch))!.computeTornDownAt).toBeTruthy();
 			expect(existsSync(s.sandboxes.workdir(hRaceArch))).toBe(false);
 			// Verify the active turn's work was durably backed up before destruction!

@@ -166,6 +166,158 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 		expect((await s.store.get(a.threadId))!.provisioning?.retainedSince).toBeTruthy();
 	});
 
+	it("keeps admission until every overlapping operation ends, the sweep leaves a live long check alone, and a dead operation is swept", async () => {
+		await s.scheduler.upsertPool({ poolId: "ops-pool", provider: "local", size: 1 });
+		const port = new ScriptedPort([
+			{ outcome: "completed", text: "a1", sessionId: "sess-ops" },
+			{ outcome: "completed", text: "b1", sessionId: "sess-b" },
+			{ outcome: "completed", text: "a2", sessionId: "sess-ops" },
+		]);
+		const w = s.worker({ turns: { "claude-code": port } });
+		const a = await s.forge.start(ada, startReq(`ops-a-${++n}`, { harness: "claude-code", pool: "ops-pool" }));
+		await w.step(a.threadId);
+		expect(await s.scheduler.slots("ops-pool")).toEqual([]);
+		const running = async (threadId: string) => (await s.forge.commands(ada, threadId, { status: "running", limit: 10 })).total;
+		const untilRunning = async (threadId: string, want: number) => {
+			for (let i = 0; i < 100 && (await running(threadId)) < want; i++) await new Promise((r) => setTimeout(r, 20));
+			expect(await running(threadId)).toBe(want);
+		};
+
+		// Two overlapping checks on A: the first finishing must not free the only slot while the second runs.
+		const first = s.forge.runCheck(ada, a.threadId, ["sh", "-c", "sleep 0.35; printf one > one.txt"]);
+		const second = s.forge.runCheck(ada, a.threadId, ["sh", "-c", "sleep 0.8; printf two > two.txt"]);
+		await untilRunning(a.threadId, 2);
+		expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
+		expect(await first).toMatchObject({ status: "completed" });
+		expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
+		const b = await s.forge.start(ada, startReq(`ops-b-${++n}`, { harness: "claude-code", pool: "ops-pool" }));
+		expect(await w.step(b.threadId)).toBe("queued");
+		expect(await second).toMatchObject({ status: "completed" });
+		// Last operation released: B is promoted into the freed slot.
+		expect(await s.scheduler.slots("ops-pool")).toEqual([b.threadId]);
+		await w.step(b.threadId);
+		expect(await s.scheduler.slots("ops-pool")).toEqual([]);
+
+		// A turn ending while its thread's check still runs must not free the slot either.
+		await s.forge.steer(ada, a.threadId, "again", `ops-a-steer-${++n}`);
+		const longCheck = s.forge.runCheck(ada, a.threadId, ["sh", "-c", "sleep 0.7; printf three > three.txt"]);
+		await untilRunning(a.threadId, 1);
+		await w.step(a.threadId);
+		expect((await s.store.get(a.threadId))!.state).toBe("idle");
+		expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
+		expect(await longCheck).toMatchObject({ status: "completed" });
+		expect(await s.scheduler.slots("ops-pool")).toEqual([]);
+
+		// The orphan sweep must not free a live long check (its workspace pin is unexpired), however old it looks.
+		const live = s.forge.runCheck(ada, a.threadId, ["sh", "-c", "sleep 0.5; printf four > four.txt"]);
+		await untilRunning(a.threadId, 1);
+		s.advance(10 * 60_000);
+		await s.scheduler.releaseStaleExecutions();
+		expect(await s.scheduler.slots("ops-pool")).toEqual([a.threadId]);
+		expect(await live).toMatchObject({ status: "completed" });
+
+		// A genuinely dead operation (old, no pin, nothing pending, no lease) is swept and its slot freed.
+		await s.scheduler.admit(a.threadId, "ops-pool", "ada");
+		await s.pool.query("insert into pim_forge.forge_execution_ops (operation_id, thread_id, pool_id, owner_id, kind, created_ms) values ('dead-op', $1, 'ops-pool', 'ada', 'check', $2)", [a.threadId, s.clock() - 600_000]);
+		await s.pool.query("update pim_forge.forge_execution_ops set created_ms = $2 where thread_id = $1", [a.threadId, s.clock() - 600_000]);
+		await s.pool.query("update pim_forge.forge_threads set lease_expires_at = now() - interval '1 second' where thread_id = $1", [a.threadId]);
+		await s.pool.query("update pim_forge.forge_slots set acquired_at = $2 where thread_id = $1", [a.threadId, new Date(s.clock() - 600_000)]);
+		await s.scheduler.releaseStaleExecutions();
+		expect(await s.scheduler.slots("ops-pool")).toEqual([]);
+	});
+
+	it("stops an explicit check on interrupt: the process tree dies, cancellation is terminal, pin and admission are released", async () => {
+		const { threadId } = await s.forge.start(ada, startReq(`cancel-check-${++n}`, { harness: "claude-code" }));
+		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "ok" }]) } }).step(threadId);
+		const ws = (await s.store.get(threadId))!.workspaceRef;
+		const untilRunning = async () => {
+			for (let i = 0; i < 100 && (await s.forge.commands(ada, threadId, { status: "running" })).total < 1; i++) await new Promise((r) => setTimeout(r, 20));
+		};
+		const check = s.forge.runCheck(ada, threadId, ["sh", "-c", "sleep 0.5; printf late > late.txt"]);
+		await untilRunning();
+		await s.forge.interrupt(ada, threadId);
+		expect(await check).toMatchObject({ status: "cancelled", exitCode: null });
+		// Give the would-be printf its moment: the killed tree never writes it, and the cancelled row is not overwritten.
+		await new Promise((r) => setTimeout(r, 700));
+		expect((await s.sandboxes.exec(ws, ["test", "-e", "late.txt"])).code).not.toBe(0);
+		const cancelled = await s.forge.commands(ada, threadId, { status: "cancelled" });
+		expect(cancelled.total).toBe(1);
+		expect(cancelled.commands[0]).toMatchObject({ kind: "check", exit_code: null });
+		expect((await s.forge.commands(ada, threadId, { status: "completed" })).total).toBe(0);
+		expect((await s.pool.query("select count(*) c from pim_forge.forge_workspace_pins where thread_id = $1 and expires_at > now()", [threadId])).rows[0].c).toBe("0");
+		expect(await s.scheduler.slots("default")).not.toContain(threadId);
+
+		// Another Forge instance (a different process in production): its in-process signal cannot arrive, so the
+		// durable cancel-state poll is what stops its check.
+		const other = s.forgeWith({});
+		const check2 = other.runCheck(ada, threadId, ["sh", "-c", "sleep 0.5; printf late2 > late2.txt"]);
+		await untilRunning();
+		await s.forge.interrupt(ada, threadId);
+		expect(await check2).toMatchObject({ status: "cancelled", exitCode: null });
+		await new Promise((r) => setTimeout(r, 700));
+		expect((await s.sandboxes.exec(ws, ["test", "-e", "late2.txt"])).code).not.toBe(0);
+		expect((await s.forge.commands(ada, threadId, { status: "cancelled" })).total).toBe(2);
+	});
+
+	it("refuses a scoped operation whose bound outpost does not match the thread's placement, with no mutation", async () => {
+		const f = forge();
+		const onMac = await f.start(ada, { ...startReq(`place-mac-${++n}`, { harness: "claude-code" }), computerId: "pc-m1", outpostIncarnation: "inc-1" });
+		const cloud = await s.forge.start(ada, startReq(`place-cloud-${++n}`, { harness: "claude-code" }));
+		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "ok" }]) } }).step(cloud.threadId);
+		expect((await s.store.get(cloud.threadId))!.placement?.computerId).toBeUndefined();
+		const inboxCount = async (id: string) => Number((await s.pool.query("select count(*) c from pim_forge.forge_inbox where thread_id = $1", [id])).rows[0].c);
+		const macInbox = await inboxCount(onMac.threadId);
+
+		await expect(f.steer(ada, onMac.threadId, "x", `place-steer-${++n}`, { expectedComputerId: "pc-other" })).rejects.toThrow(/different outpost/);
+		await expect(f.steer(ada, cloud.threadId, "x", `place-steer-${++n}`, { expectedComputerId: "pc-m1" })).rejects.toThrow(/placed in the cloud/);
+		await expect(f.interrupt(ada, cloud.threadId, { expectedComputerId: "pc-m1" })).rejects.toThrow(/placed in the cloud/);
+		await expect(f.status(ada, onMac.threadId, { expectedComputerId: "pc-other" })).rejects.toThrow(/different outpost/);
+		await expect(f.runCheck(ada, cloud.threadId, ["sh", "-c", "printf nope > nope.txt"], { expectedComputerId: "pc-m1" })).rejects.toThrow(/placed in the cloud/);
+		await expect(f.discardWorkspace(ada, cloud.threadId, { expectedComputerId: "pc-m1" })).rejects.toThrow(/placed in the cloud/);
+		expect(await inboxCount(onMac.threadId)).toBe(macInbox);
+		expect(await s.forge.tests(ada, cloud.threadId)).toEqual([]);
+		expect((await s.store.get(cloud.threadId))!.state).toBe("idle");
+		// The matching scope still works.
+		await expect(f.steer(ada, onMac.threadId, "x", `place-steer-ok-${++n}`, { expectedComputerId: "pc-m1" })).resolves.toMatchObject({ queued: true });
+	});
+
+	it("retains a cloud workspace on archive (files and session) and reports discard as discarded, pending, or retained honestly", async () => {
+		const port = new ScriptedPort([
+			async (turn) => {
+				await s.sandboxes.exec(turn.workspace!, ["sh", "-c", "printf precious > precious.txt"]);
+				return { outcome: "completed" as const, text: "ok", sessionId: "sess-keep" };
+			},
+			{ outcome: "completed", text: "ok2", sessionId: "sess-keep2" },
+		]);
+		const w = s.worker({ turns: { "claude-code": port } });
+		const { threadId } = await s.forge.start(ada, startReq(`archive-keep-${++n}`, { harness: "claude-code" }));
+		await w.step(threadId);
+		const before = (await s.store.get(threadId))!;
+		await s.forge.archive(ada, threadId);
+		const archived = (await s.store.get(threadId))!;
+		expect(archived.state).toBe("archived");
+		expect(archived.workspaceRef).toEqual(before.workspaceRef);
+		expect((await s.sandboxes.exec(archived.workspaceRef, ["cat", "precious.txt"])).stdout).toBe("precious");
+		expect((await s.pool.query("select session_id from pim_forge.forge_harness_sessions where thread_id = $1", [threadId])).rows[0]?.session_id).toBe("sess-keep");
+		expect(await w.reapArchived()).not.toContain(threadId);
+		expect((await s.sandboxes.exec(archived.workspaceRef, ["cat", "precious.txt"])).stdout).toBe("precious");
+
+		const discarded = await s.forge.discardWorkspace(ada, threadId);
+		expect(discarded).toMatchObject({ threadId, workspace: "discarded" });
+		// Torn down: the handle record remains as history, the sandbox itself is gone.
+		expect((await s.store.get(threadId))!.computeTornDownAt).toBeTruthy();
+		expect(s.sandboxes.list()).not.toContain(before.workspaceRef.tag);
+
+		const second = await s.forge.start(ada, startReq(`archive-keep2-${++n}`, { harness: "claude-code" }));
+		await w.step(second.threadId);
+		await s.forge.archive(ada, second.threadId);
+		const deferred = await s.forgeWith({ deferTeardown: true }).discardWorkspace(ada, second.threadId);
+		expect(deferred.workspace).toBe("pending");
+		expect((await s.store.get(second.threadId))!.workspaceRef).toBeTruthy();
+		expect(await w.reapArchived()).toContain(second.threadId);
+		expect((await s.forge.discardWorkspace(ada, second.threadId)).workspace).toBe("discarded");
+	});
+
 	it("says what a thread waits on without guessing: queued is capacity, provisioning is provisioning, a running turn is unknown", async () => {
 		const { threadId } = await s.forge.start(ada, startReq(`scoped-wait-${++n}`, { harness: "pi" }));
 		expect((await s.forge.status(ada, threadId)).waiting).toEqual({ kind: "provisioning" });

@@ -579,8 +579,9 @@ export class ForgeWorker {
 	async reapArchived(): Promise<string[]> {
 		const { store, compute } = this.d;
 		if (!compute) return [];
-		// Archived outpost workspaces are left where they are unless the person discarded them: archiving never requires deleting files from their own machine.
-		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads t where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null and (t.provisioning ->> 'discardUnsaved' = 'true' or not exists (select 1 from pim_forge.forge_pools p where p.pool_id = t.placement ->> 'pool' and p.provider = 'outpost' and p.computer_id is not null)) order by archived_at limit 50")).rows;
+		// Archived workspaces are retained (files and session) until an explicit discard: only a flagged discard,
+		// or an already-committed destroy from one, is swept here. Archiving alone never deletes anything.
+		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads t where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null and (t.provisioning ->> 'discardUnsaved' = 'true' or (t.teardown_state = 'destroying' and t.destroy_intent is not null)) order by archived_at limit 50")).rows;
 		const gone: string[] = [];
 		const ttl = this.d.leaseMs ?? 60_000;
 		for (const { thread_id: id } of rows) {
@@ -597,6 +598,8 @@ export class ForgeWorker {
 				const t = await store.get(id);
 				if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
 				const discard = t.provisioning?.discardUnsaved === true;
+				const committedIntent = t.teardownState === "destroying" && t.destroyIntent !== null && t.workspaceRef.id === t.destroyIntent.workspaceId;
+				if (!discard && !committedIntent) continue;
 				const outpostThread = await this.threadIsOutpost(t);
 				// Archived outpost files stay until an explicit discard; there is no teardown loop for them.
 				if (!discard && outpostThread) continue;

@@ -1,6 +1,7 @@
 // Forge's thread store: fenced PostgreSQL rows in place of CodingThreadDO's SQLite.
 // Every write that steps a thread goes through `fenced`, which names the lease epoch it was granted, so two workers never step one thread.
 import { randomUUID } from "node:crypto";
+import { redact } from "@pim/shared/redact";
 import { type Db, type Queryable, type Row, tx } from "./db";
 import { ForgeError, LeaseLostError } from "./errors";
 import { codingThreadId, threadRef } from "./identity";
@@ -447,17 +448,18 @@ export class ForgeStore {
 			   cwd = coalesce(excluded.cwd, forge_commands.cwd),
 			   started_at = coalesce(forge_commands.started_at, excluded.started_at),
 			   meta = forge_commands.meta || excluded.meta`,
-			[c.commandId, c.threadId, c.ownerId, c.turnOperation ?? null, c.kind ?? "shell", c.command, c.cwd ?? null, c.destination ?? "", c.workspaceId ?? null, c.startedAt ? new Date(c.startedAt) : null, JSON.stringify(c.meta ?? {})],
+			[c.commandId, c.threadId, c.ownerId, c.turnOperation ?? null, c.kind ?? "shell", redact(c.command), c.cwd ?? null, c.destination ?? "", c.workspaceId ?? null, c.startedAt ? new Date(c.startedAt) : null, JSON.stringify(c.meta ?? {})],
 		);
 	}
 
 	/** Finalizes a command: its status, exit code, real start and end (null stays unknown; a duration is computed only when both real timestamps exist), and where its output is read. */
-	async commandFinished(q: Queryable, commandId: string, f: { status: CommandRow["status"]; exitCode?: number | null; startedAt?: number | null; endedAt?: number | null; durationMs?: number | null; outputRef?: string | null; output?: string; cwd?: string | null; command?: string; meta?: Record<string, unknown> }): Promise<void> {
+	async commandFinished(q: Queryable, commandId: string, f: { status: CommandRow["status"]; exitCode?: number | null; startedAt?: number | null; endedAt?: number | null; durationMs?: number | null; outputRef?: string | null; output?: string; cwd?: string | null; command?: string; kind?: string; meta?: Record<string, unknown> }): Promise<void> {
 		await q.query(
 			`update pim_forge.forge_commands set
 			   status = $2,
 			   exit_code = coalesce($3, exit_code),
 			   cwd = coalesce($9, cwd),
+			   kind = case when $12 <> '' then $12 else kind end,
 			   command = case when $10 <> '' then $10 else command end,
 			   started_at = coalesce($4, started_at),
 			   ended_at = coalesce($5, ended_at),
@@ -465,8 +467,8 @@ export class ForgeStore {
 			   output_ref = coalesce($7, output_ref),
 			   output = case when $8 <> '' then $8 else output end,
 			   meta = meta || $11
-			 where command_id = $1`,
-			[commandId, f.status, f.exitCode ?? null, f.startedAt ? new Date(f.startedAt) : null, f.endedAt ? new Date(f.endedAt) : null, f.durationMs ?? null, f.outputRef ?? null, f.output ?? "", f.cwd ?? null, f.command ?? "", JSON.stringify(f.meta ?? {})],
+			 where command_id = $1 and status = 'running'`,
+			[commandId, f.status, f.exitCode ?? null, f.startedAt ? new Date(f.startedAt) : null, f.endedAt ? new Date(f.endedAt) : null, f.durationMs ?? null, f.outputRef ?? null, redact(f.output ?? ""), f.cwd ?? null, f.command ? redact(f.command) : "", JSON.stringify(f.meta ?? {}), f.kind ?? ""],
 		);
 	}
 

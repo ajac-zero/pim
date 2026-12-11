@@ -71,6 +71,7 @@ export class CliTurnPort implements TurnPort {
 		const owns = async (userId: string, sessionId: string) => userId === owner && sessionId === tag;
 		let queue: Promise<unknown> = Promise.resolve();
 		const blocks = new Map<string, number>();
+		const calls = new Map<string, { name: string | null; command: string | null; cwd: string | null; startedAt: number | null }>();
 		const journal: RunJournal = {
 			save: (record: RunRecord) => void (queue = queue.then(() => store.db.query("update pim_forge.forge_harness_runs set record = $3 where thread_id = $1 and operation_id = $2", [threadId, operationId, record]).catch(() => {}))),
 			clear: () => void (queue = queue.then(() => store.db.query("update pim_forge.forge_harness_runs set record = null where thread_id = $1 and operation_id = $2", [threadId, operationId]).catch(() => {}))),
@@ -87,7 +88,7 @@ export class CliTurnPort implements TurnPort {
 			},
 			lock: { acquire: () => scheduler.acquireLogin(owner, cli.id, threadId, HARNESS_LOCK_LEASE_MS), release: () => scheduler.releaseLogin(owner, cli.id, threadId) },
 			journal,
-			onEvent: turn ? (event) => this.onEvent(turn, blocks, event) : undefined,
+			onEvent: turn ? (event) => this.onEvent(turn, blocks, calls, event) : undefined,
 			onTestRun: turn ? (run) => void turn.recordTest({ command: run.command, exitCode: run.exitCode, output: run.output }).catch(() => {}) : undefined,
 			now: this.d.now,
 			graceMs: this.d.graceMs,
@@ -97,33 +98,51 @@ export class CliTurnPort implements TurnPort {
 	}
 
 	/** Records one harness tool call's start, from what its call/result says: the command text when the CLI reports it, and its own event times when it emits them (Muse Code does; others leave times unknown rather than guessed). */
-	private async commandTelemetry(turn: TurnRequest, callId: string, name: string, args: Record<string, unknown>, f: { startedAt?: number | null; endedAt?: number | null; durationMs?: number | null; exitCode?: number | null; isError?: boolean; output?: string; done?: boolean }) {
+	private async commandTelemetry(turn: TurnRequest, tracked: Map<string, { name: string | null; command: string | null; cwd: string | null; startedAt: number | null }>, callId: string, f: { name?: string | null; command?: string | null; cwd?: string | null; startedAt?: number | null; endedAt?: number | null; durationMs?: number | null; exitCode?: number | null; isError?: boolean; output?: string; outputRef?: string | null; done?: boolean }) {
 		try {
 			const thread = await this.d.store.get(turn.threadId);
 			if (!thread) return;
+			const seen = tracked.get(callId);
+			const name = f.name ?? seen?.name ?? "tool";
 			const commandId = `harness:${turn.operationId}:${callId}`;
 			const shell = name === this.d.cli.shellTool || name === "bash";
-			const command = typeof args.command === "string" ? args.command : name;
-			await this.d.store.commandStarted(this.d.store.db, { commandId, threadId: turn.threadId, ownerId: thread.ownerId, turnOperation: turn.operationId, kind: shell ? "shell" : "tool", command, destination: destinationOf(thread), workspaceId: thread.workspaceRef?.id ? String(thread.workspaceRef.id) : null, startedAt: f.startedAt ?? null, meta: { tool: name, harness: this.d.cli.id } });
+			// The original call's command text wins over a fallback: a result without one (non-Muse adapters)
+			// must never overwrite the shell text the assistant actually sent with the bare tool name.
+			const command = f.command ?? seen?.command ?? "";
+			const cwd = f.cwd ?? seen?.cwd ?? null;
+			await this.d.store.commandStarted(this.d.store.db, { commandId, threadId: turn.threadId, ownerId: thread.ownerId, turnOperation: turn.operationId, kind: shell ? "shell" : "tool", command, cwd, destination: destinationOf(thread), workspaceId: thread.workspaceRef?.id ? String(thread.workspaceRef.id) : null, startedAt: f.startedAt ?? seen?.startedAt ?? null, meta: { tool: name, harness: this.d.cli.id } });
 			if (f.done) {
-				await this.d.store.commandFinished(this.d.store.db, commandId, { status: f.isError ? "failed" : "completed", exitCode: f.exitCode ?? null, startedAt: f.startedAt ?? null, endedAt: f.endedAt ?? null, durationMs: f.durationMs ?? null, output: (f.output ?? "").slice(-20_000), outputRef: `tool:${callId}` });
+				await this.d.store.commandFinished(this.d.store.db, commandId, { status: f.isError ? "failed" : "completed", kind: shell ? "shell" : "tool", exitCode: f.exitCode ?? null, command, cwd, startedAt: f.startedAt ?? seen?.startedAt ?? null, endedAt: f.endedAt ?? null, durationMs: f.durationMs ?? null, output: (f.output ?? "").slice(-20_000), outputRef: f.outputRef ?? null });
+				tracked.delete(callId);
 			}
 		} catch {}
 	}
 
 	/** `blocks` counts the messages of each model response recorded so far in this run: a CLI prints one message for each content block of a response, all with the response's id. */
-	private async onEvent(turn: TurnRequest, blocks: Map<string, number>, event: Parameters<NonNullable<RunnerDeps["onEvent"]>>[0]) {
+	private async onEvent(turn: TurnRequest, blocks: Map<string, number>, tracked: Map<string, { name: string | null; command: string | null; cwd: string | null; startedAt: number | null }>, event: Parameters<NonNullable<RunnerDeps["onEvent"]>>[0]) {
 		if (event.type === "assistant") {
 			const calls = event.message.content.flatMap((c) => (c.type === "toolCall" ? [{ id: c.id, name: c.name, arguments: c.arguments }] : []));
 			const thought = thinking(event.message.content as never);
 			// The response's id says which response it is; a counter tells its blocks (its reasoning, its words, each call) apart, or all but the first would be dropped as replays.
 			const block = blocks.get(event.messageId ?? "") ?? 0;
 			if (event.messageId) blocks.set(event.messageId, block + 1);
-			for (const call of calls) await this.commandTelemetry(turn, call.id, call.name, (call.arguments ?? {}) as Record<string, unknown>, {});
+			for (const call of calls) {
+				const args = (call.arguments ?? {}) as Record<string, unknown>;
+				tracked.set(call.id, { name: call.name, command: typeof args.command === "string" ? args.command : null, cwd: typeof args.cwd === "string" ? args.cwd : null, startedAt: event.message.timestamp ?? null });
+				await this.commandTelemetry(turn, tracked, call.id, { name: call.name, command: typeof args.command === "string" ? args.command : null, cwd: typeof args.cwd === "string" ? args.cwd : null, startedAt: event.message.timestamp ?? null });
+			}
 			await turn.emit({ kind: "message", role: "assistant", sourceCursor: event.messageId ? `msg:${turn.operationId}:${event.messageId}:${block}` : null, data: { text: text(event.message.content as never), ...(thought ? { thinking: thought } : {}), operationId: turn.operationId, ...(calls.length ? { toolCalls: calls } : {}) } });
+		} else if (event.type === "tool_started") {
+			// Live from the call's true start: the record exists (running) before any result, so an interrupt
+			// finalizes it and a reader sees the command under way. Command text hydrates when the result names it.
+			if (!tracked.has(event.callId)) tracked.set(event.callId, { name: null, command: null, cwd: null, startedAt: event.at });
+			await this.commandTelemetry(turn, tracked, event.callId, { startedAt: event.at });
 		} else if (event.type === "tool_result") {
-			await this.commandTelemetry(turn, event.message.toolCallId, event.message.toolName, { command: event.command ?? undefined }, { startedAt: event.startedAt ?? null, endedAt: event.endedAt ?? null, durationMs: event.durationMs ?? null, exitCode: event.exitCode ?? null, isError: event.message.isError, output: text(event.message.content as never), done: true });
-			await turn.emit({ kind: "message", role: "tool", data: { toolCallId: event.message.toolCallId, name: event.message.toolName, text: text(event.message.content as never), isError: event.message.isError, operationId: turn.operationId } });
+			const seq = await turn.emit({ kind: "message", role: "tool", data: { toolCallId: event.message.toolCallId, name: event.message.toolName, text: text(event.message.content as never), isError: event.message.isError, operationId: turn.operationId } });
+			const trackedCall = tracked.get(event.message.toolCallId);
+			const startedAt = event.startedAt ?? trackedCall?.startedAt ?? null;
+			const endedAt = event.endedAt ?? null;
+			await this.commandTelemetry(turn, tracked, event.message.toolCallId, { name: event.message.toolName, command: event.command ?? null, cwd: event.cwd ?? null, startedAt, endedAt, durationMs: event.durationMs ?? (startedAt !== null && endedAt !== null ? endedAt - startedAt : null), exitCode: event.exitCode ?? null, isError: event.message.isError, output: text(event.message.content as never), outputRef: `event:${seq}`, done: true });
 		} else if (event.type === "notice") {
 			await turn.emit({ kind: "message", role: "notice", data: { text: event.message, operationId: turn.operationId } });
 		}

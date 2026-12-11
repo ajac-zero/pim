@@ -58,6 +58,12 @@ export type HarnessEvent =
 	 */
 	| { readonly type: "tool_result"; readonly message: ToolResultMessage; readonly exitCode?: number | null; readonly command?: string | null; readonly cwd?: string | null; readonly startedAt?: number | null; readonly endedAt?: number | null; readonly durationMs?: number | null }
 	/**
+	 * A tool call started, before its result exists: `at` is the harness log's own time for the start event
+	 * when it carries one (Muse Code does), else null. Carries the call id so durable command telemetry can
+	 * open the command's record at its true start and an interrupt can finalize it while it runs.
+	 */
+	| { readonly type: "tool_started"; readonly callId: string; readonly at: number | null }
+	/**
 	 * The tokens of the CLI's whole session so far, from a CLI that doesn't
 	 * report each model response's: Codex reports the session's, Mistral Vibe
 	 * the run's, which its parser adds to `sessionBefore`. A turn's usage is

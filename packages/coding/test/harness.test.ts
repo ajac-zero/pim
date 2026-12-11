@@ -1446,6 +1446,18 @@ describe("Muse Code's exec --json", () => {
 		expect(events.some((event) => event.type === "auth_failed")).toBe(false);
 	});
 
+	it("emits a live tool_started at the call's true start, and a timestamp-less result invents no end time from a neighbour", () => {
+		const started = '{"payload_type":"task.lifecycle.started","recorded_at":1796890501117603,"payload":{"event":{"background_target":{"tool_call_id":"c1"}}}}';
+		const unrelated = '{"payload_type":"run.output.delta","recorded_at":1796890502000000,"payload":{"text":"hi"}}';
+		const result = '{"payload_type":"tool.result","payload":{"call_id":"c1","correlation_facts":{"tool_name":"bash","outcome":"success"},"text":"{\\"command\\":\\"true\\",\\"exit_code\\":0,\\"output\\":\\"\\"}"}}';
+		const events = read(['{"payload_type":"run.model.configured","payload":{"model_id":"muse-ember-1.1"}}', started, unrelated, result]);
+		const starts = of(events, "tool_started");
+		expect(starts).toEqual([{ type: "tool_started", callId: "c1", at: 1796890501118 }]);
+		expect(events.indexOf(starts[0]!)).toBeLessThan(events.indexOf(of(events, "tool_result")[0]!));
+		// The result envelope carries no recorded_at: its end and duration stay unknown, never the delta's time.
+		expect(of(events, "tool_result")[0]).toMatchObject({ command: "true", startedAt: 1796890501118, endedAt: null, durationMs: null });
+	});
+
 	it("carries each shell command's real start, end and duration from the log's own recorded times, and messages take the log's time not the reader's clock", () => {
 		const lines = museLines("turn");
 		const at = (type: string, callId?: string) =>

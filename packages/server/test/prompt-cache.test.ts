@@ -8,7 +8,7 @@ import type { Db as RuntimeDb } from "@pim/runtime/db";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { takeCall, trackAttempt } from "../src/call-details.ts";
 import { createFailover, failureMessage } from "../src/provider-failover.ts";
-import { createAgentHost } from "../src/agent-host.ts";
+import { applyCacheTtl, cacheRetentionFor, createAgentHost, supportsLongCacheTtl, withConsistentThinking, withoutThinkingMidToolRound } from "../src/agent-host.ts";
 import { compareTraces, createFingerprinter } from "../src/request-fingerprint.ts";
 
 const tool = { name: "say", description: "Say something.", parameters: { type: "object", properties: { text: { type: "string" } } } };
@@ -385,5 +385,130 @@ describe("the cache across the tool rounds of one chat", () => {
 		const two = await r.send(chat(3), { effort: "high" });
 		expect(cache(two.body).read).toBe(first.marked);
 		expect(two.trace.settings).toBe(one.trace.settings);
+	});
+});
+
+describe("thinking settings through a tool round", () => {
+	const options = { reasoning: "high", thinkingEnabled: true, maxTokens: 1000 };
+	const toolRound = (blocks: unknown[]) => ({
+		messages: [person, { role: "assistant", content: blocks, api: "anthropic-messages", provider: "neon", model: "claude-sonnet-5-5", usage, stopReason: "toolUse", timestamp: 5 }, { role: "toolResult", toolCallId: "t1", toolName: "say", content: [{ type: "text", text: "sent 1" }], isError: false, timestamp: 6 }],
+	});
+	const call = { type: "toolCall", id: "t1", name: "say", arguments: { text: "round 1" } };
+
+	it("keeps the chosen settings when the round's answer has no thinking block, or a signed one", () => {
+		expect(withoutThinkingMidToolRound(toolRound([call]), options)).toBe(options);
+		expect(withoutThinkingMidToolRound(toolRound([{ type: "thinking", thinking: "a thought", thinkingSignature: "sig" }, call]), options)).toBe(options);
+		expect(withoutThinkingMidToolRound(toolRound([{ type: "thinking", thinking: "a thought", redacted: true }, call]), options)).toBe(options);
+		// A blank thinking block is left out of every history, so it changes nothing either.
+		expect(withoutThinkingMidToolRound(toolRound([{ type: "thinking", thinking: "  " }, call]), options)).toBe(options);
+	});
+
+	it("leaves an unsigned thinking block out of the history and keeps the settings with it", () => {
+		const consistent = withConsistentThinking(toolRound([{ type: "thinking", thinking: "a thought" }, call]), options);
+		expect(consistent.options).toBe(options);
+		expect(JSON.stringify(consistent.context)).not.toContain("a thought");
+		const signed = withConsistentThinking(toolRound([{ type: "thinking", thinking: "a thought", thinkingSignature: "sig" }, call]), options);
+		expect(signed.context).toBe(signed.context);
+		expect(JSON.stringify(signed.context)).toContain("a thought");
+	});
+
+	it("takes the thinking options off only for a starter whose unsigned thinking is still there to be sent back", () => {
+		const stripped = withoutThinkingMidToolRound(toolRound([{ type: "thinking", thinking: "a thought" }, call]), options);
+		expect(stripped).toEqual({ maxTokens: 1000 });
+	});
+
+	it("leaves a request that is not continuing a tool round alone", () => {
+		expect(withoutThinkingMidToolRound({ messages: [person] }, options)).toBe(options);
+		expect(withoutThinkingMidToolRound(toolRound([call]).messages.length === 3 ? { messages: [person, { role: "assistant", content: [call], stopReason: "stop", timestamp: 5 }] } : toolRound([call]), options)).toBe(options);
+	});
+
+	it("sends the same thinking on the wire after an unsigned-thinking round, so the warm prefix stays readable", async () => {
+		const r = await rig("neon", "claude-sonnet-5-5");
+		const cache = cacheModel();
+		const sendSimple = async (messages: any[]) => {
+			const fetcher = async (_url: unknown, init?: RequestInit) => (r.bodies.push(JSON.parse(String(init?.body))), answer(`msg_${r.bodies.length}`));
+			const message = await r.models.streamSimple(r.model, { messages }, { apiKey: "k", maxRetries: 0, reasoning: "high", fetch: fetcher }).result();
+			await new Promise((resolve) => setImmediate(resolve));
+			return { body: r.bodies[r.bodies.length - 1], message };
+		};
+		const base = [first, person, ...round(1)];
+		const one = await sendSimple(base);
+		const firstMarked = cache(one.body).marked;
+		expect(one.body.thinking).toBeDefined();
+		// The same round, except its answer carried a thinking block with no signature (as a restored or switched-model history can).
+		const unsigned = [first, person, { ...round(1)[0]!, content: [{ type: "thinking", thinking: "secret thought" }, ...round(1)[0]!.content] }, ...round(1).slice(1)];
+		const two = await sendSimple(unsigned);
+		// The settings did not flip: thinking is still asked for, and the unsigned block itself is not sent back.
+		expect(two.body.thinking).toEqual(one.body.thinking);
+		expect(two.body.output_config).toEqual(one.body.output_config);
+		expect(JSON.stringify(two.body.messages)).not.toContain("secret thought");
+		// The unchanged warm prefix is read whole, with only the tail written: a tool round's tail, not a full rewrite.
+		expect(cache(two.body).read).toBe(firstMarked);
+	});
+});
+
+describe("cache retention by workload", () => {
+	it("is an hour for a person's main chats and five minutes for rapid work, unless the person chose", () => {
+		expect(cacheRetentionFor(null, false)).toBe("long");
+		expect(cacheRetentionFor("auto", false)).toBe("long");
+		expect(cacheRetentionFor(null, true)).toBe("short");
+		expect(cacheRetentionFor("auto", true)).toBe("short");
+		expect(cacheRetentionFor("long", true)).toBe("long");
+		expect(cacheRetentionFor("short", false)).toBe("short");
+	});
+
+	it("marks only the documented breakpoints, leaving tool and user data byte-identical", () => {
+		const body: any = {
+			tools: [{ name: "say", cache_control: { type: "ephemeral" }, input_schema: { type: "object", properties: { example: { cache_control: { type: "ephemeral" } } }, default: { cache_control: { type: "ephemeral" } } } }],
+			system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }],
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "{\"cache_control\":{\"type\":\"ephemeral\"}}", cache_control: { type: "ephemeral" } }] },
+				{ role: "assistant", content: [{ type: "tool_use", id: "t1", name: "say", cache_control: { type: "ephemeral" }, input: { cache_control: { type: "ephemeral" }, note: "keep" } }] },
+				{ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", cache_control: { type: "ephemeral" }, content: [{ type: "text", text: "ok", cache_control: { type: "ephemeral" } }] }] },
+			],
+		};
+		const before = structuredClone(body);
+		applyCacheTtl(body, "long");
+		// The breakpoints themselves now carry the hour.
+		expect(body.tools[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+		expect(body.system[0].cache_control.ttl).toBe("1h");
+		expect(body.messages[0].content[0].cache_control.ttl).toBe("1h");
+		expect(body.messages[1].content[0].cache_control.ttl).toBe("1h");
+		expect(body.messages[2].content[0].cache_control.ttl).toBe("1h");
+		// Everything inside a breakpoint is somebody else's data and is untouched, byte for byte.
+		expect(JSON.stringify(body.tools[0].input_schema)).toBe(JSON.stringify(before.tools[0].input_schema));
+		expect(body.messages[0].content[0].text).toBe(before.messages[0].content[0].text);
+		expect(JSON.stringify(body.messages[1].content[0].input)).toBe(JSON.stringify(before.messages[1].content[0].input));
+		expect(JSON.stringify(body.messages[2].content[0].content)).toBe(JSON.stringify(before.messages[2].content[0].content));
+	});
+
+	it("takes 1-hour retention only on routes known to support it, never from the transport shape alone", () => {
+		const route = (extra: Record<string, unknown>) => ({ api: "anthropic-messages", id: "claude-sonnet-5-5", ...extra });
+		// Anthropic's own route, by its provider or its endpoint.
+		expect(supportsLongCacheTtl(route({ provider: "anthropic", baseUrl: "https://api.anthropic.com" }))).toBe(true);
+		expect(supportsLongCacheTtl(route({ provider: "own:gw", baseUrl: "https://api.anthropic.com" }))).toBe(true);
+		// An explicit declaration on the model, as pi-ai's compat flag carries one.
+		expect(supportsLongCacheTtl(route({ provider: "gateway", baseUrl: "https://gw.test", compat: { supportsLongCacheRetention: true } }))).toBe(true);
+		// An explicit refusal wins over every other signal.
+		expect(supportsLongCacheTtl(route({ provider: "anthropic", baseUrl: "https://api.anthropic.com", compat: { supportsLongCacheRetention: false } }))).toBe(false);
+		// A gateway or custom endpoint speaking the Anthropic shape, with a Claude model and no declaration: unknown, so nothing new is sent.
+		expect(supportsLongCacheTtl(route({ provider: "gateway", baseUrl: "https://gw.test" }))).toBe(false);
+		expect(supportsLongCacheTtl(route({ provider: "own:gemini-gw", baseUrl: "https://gw.test/v1" }))).toBe(false);
+		// Another transport altogether, and no model at all.
+		expect(supportsLongCacheTtl({ api: "openai-completions", provider: "anthropic", compat: { supportsLongCacheRetention: true } })).toBe(false);
+		expect(supportsLongCacheTtl({ api: "anthropic-messages" })).toBe(false);
+		expect(supportsLongCacheTtl(null)).toBe(false);
+	});
+
+	it("marks every breakpoint of an Anthropic body at 1 hour, and leaves a short body as it was", () => {
+		const body = {
+			tools: [{ name: "say", cache_control: { type: "ephemeral" } }],
+			system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }],
+			messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] }],
+		};
+		const long = applyCacheTtl(structuredClone(body), "long");
+		expect(JSON.stringify(long).match(/"ttl":"1h"/g)).toHaveLength(3);
+		expect(applyCacheTtl(structuredClone(body), "short")).toEqual(body);
+		expect(applyCacheTtl(null, "long")).toBeNull();
 	});
 });

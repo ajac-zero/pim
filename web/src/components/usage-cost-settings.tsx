@@ -17,12 +17,35 @@ import { cn } from "~/lib/utils";
 const RANGES = [7, 30, 90] as const;
 const DIMENSIONS: [
   Dimension,
-  "usageByAgent" | "usageByModel" | "usageByRunKind",
+  "usageByAgent" | "usageByModel" | "usageByRunKind" | "usageByTask",
 ][] = [
   ["agent", "usageByAgent"],
   ["model", "usageByModel"],
   ["runKind", "usageByRunKind"],
+  ["task", "usageByTask"],
 ];
+
+/** The ledger's job names, as the switches in Settings are named. */
+const TASK_LABELS: Record<
+  string,
+  | "taskNameChat"
+  | "taskProgressLabel"
+  | "taskImprovePrompt"
+  | "taskSummarizeChat"
+  | "taskSuggestPrompts"
+  | "taskMemoryNap"
+  | "taskMemoryTree"
+  | "taskCompactionModel"
+> = {
+  nameChat: "taskNameChat",
+  progressLabel: "taskProgressLabel",
+  improvePrompt: "taskImprovePrompt",
+  summarizeChat: "taskSummarizeChat",
+  suggestPrompts: "taskSuggestPrompts",
+  memoryNap: "taskMemoryNap",
+  memoryTree: "taskMemoryTree",
+  compaction: "taskCompactionModel",
+};
 
 const colorOf = (series: string, index: number) =>
   series === OTHER
@@ -126,6 +149,18 @@ export function CostReportView({ report }: { report: CostReport }) {
           label={t("usageCacheHit")}
           value={percent(report.cacheHitRatio, formatNumber)}
         />
+        {(report.cacheWrite5mTokens ?? 0) > 0 && (
+          <Stat
+            label={t("usageCacheWrite5m")}
+            value={formatNumber(report.cacheWrite5mTokens ?? 0)}
+          />
+        )}
+        {(report.cacheWrite1hTokens ?? 0) > 0 && (
+          <Stat
+            label={t("usageCacheWrite1h")}
+            value={formatNumber(report.cacheWrite1hTokens ?? 0)}
+          />
+        )}
       </dl>
       <CostChart report={report} />
       <CacheChart report={report} />
@@ -175,7 +210,9 @@ function CostChart({ report }: { report: CostReport }) {
         ? t("usageOther")
         : dimension === "agent"
           ? (agents?.find((agent) => agent.id === key)?.name ?? key)
-          : key;
+          : dimension === "task" && TASK_LABELS[key]
+            ? t(TASK_LABELS[key])
+            : key;
   const max = Math.max(...days.map((day) => day.total), 0);
   return (
     <div className="space-y-3">

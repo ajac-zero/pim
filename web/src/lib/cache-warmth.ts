@@ -1,6 +1,6 @@
 /**
  * Whether a chat's prompt cache is probably still warm, and what a cold one costs. Providers don't say whether a prefix is still cached, so this estimates from the time since the
- * chat's model last answered and how long that provider keeps a prefix: a request after that reads the whole context at the full input price again.
+ * chat's model last answered and how long that provider keeps a prefix: a request after that misses the cache and pays cache-write rates for the prefix it writes again.
  */
 
 export type CacheFamily = "anthropic" | "gemini" | "openai" | "other";

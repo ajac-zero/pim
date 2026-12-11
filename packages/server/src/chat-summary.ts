@@ -18,6 +18,8 @@ export type ChatColumns = {
 	model: { provider: string; id: string } | null;
 	/** The reasoning effort the person chose for this chat alone (migration 0722); null until they choose. */
 	thinking_level?: string | null;
+	/** The prompt-cache retention the person chose for this chat alone (migration 0277); null is auto, by workload. */
+	cache_retention?: string | null;
 	/** The chat, agent, task and task state that started a chat made for a task (`pim_app.task_started_by`, migration 0713); null for a chat no task made. */
 	started_by: { session: string; agent: { id: string; name: string }; task: string; state: string } | null;
 };
@@ -37,6 +39,7 @@ export function chatSummary(r: ChatColumns) {
 		agent: r.ephemeral_agent ? { id: "temporary", name: r.ephemeral_agent.name, temporary: true } : r.agent_id ? { id: r.agent_id, name: r.agent_name } : null,
 		model: r.model ? chosenModel(r.model) : null,
 		thinkingLevel: r.thinking_level ?? null,
+		cacheRetention: r.cache_retention ?? null,
 		startedBy: r.started_by,
 	};
 }

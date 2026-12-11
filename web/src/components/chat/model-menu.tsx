@@ -51,6 +51,15 @@ export type ThinkingChoice = {
   };
 };
 
+/** One chat's prompt-cache retention picker: auto by workload, or a chosen 5 minutes / 1 hour (Anthropic routes). */
+export type CacheRetentionChoice = {
+  choice: "auto" | "short" | "long";
+  choose: {
+    mutate: (retention: "auto" | "short" | "long") => void;
+    isPending: boolean;
+  };
+};
+
 function thinkingChoice(
   model: ModelInfo | undefined,
   chosen: string | null | undefined,
@@ -124,6 +133,16 @@ export function useSessionModel(
   const chooseThinking = useMutation({
     mutationFn: (level: ThinkingLevel) =>
       pim.chooseSessionThinking(sessionId, level),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      // The server says what the change costs the cache; no dollar figure is shown, because the prefix's size is the provider's to report.
+      if (data.cacheWarning) toast.info(data.cacheWarning);
+    },
+    onError: (error) => toast.error(error.message),
+  });
+  const chooseCacheRetention = useMutation({
+    mutationFn: (retention: "auto" | "short" | "long") =>
+      pim.setSessionCacheRetention(sessionId, retention),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["sessions"] }),
     onError: (error) => toast.error(error.message),
   });
@@ -142,6 +161,10 @@ export function useSessionModel(
         : session?.thinkingLevel,
       chooseThinking,
     ),
+    cacheRetention: {
+      choice: (session?.cacheRetention ?? "auto") as "auto" | "short" | "long",
+      choose: chooseCacheRetention,
+    },
   };
 }
 
@@ -202,6 +225,8 @@ export function useDraftModel(agentId: string | undefined) {
       isPending: false,
     },
     thinking,
+    // A chat that does not exist yet has no retention to choose.
+    cacheRetention: undefined,
     model: chosen ? { provider: chosen.provider, id: chosen.id } : null,
     // Only a level the chat's model takes is given to it.
     thinkingLevel:

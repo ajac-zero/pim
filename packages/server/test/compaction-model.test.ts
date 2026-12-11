@@ -32,8 +32,8 @@ describe("the compaction model hook", () => {
 		const { context, options } = requests[0]!;
 		expect(context.messages[0]).toMatchObject({ role: "system", content: expect.stringContaining("context summarization assistant"), timestamp: 42 });
 		expect(context.messages[1].content[0].text).toMatch(/^<conversation>\n\[User\]: hello\n<\/conversation>\n\nThe messages above are a conversation to summarize\..*\n\nAdditional focus: focus on tests$/s);
-		// No prompt cache for a one-off summary, a reply sized as pi-durable sizes it, and low reasoning only for a model that reasons.
-		expect(options).toMatchObject({ cacheRetention: "none", maxTokens: 8000, reasoning: "low" });
+		// No prompt cache for a one-off summary, a reply sized as pi-durable sizes it, low reasoning only for a model that reasons, and the call named compaction for the ledger (its only meter records it once, under that name).
+		expect(options).toMatchObject({ cacheRetention: "none", maxTokens: 8000, reasoning: "low", task: "compaction" });
 	});
 
 	it("declines, so pi-durable summarizes on the chat's own model, when none is chosen or the chosen one is not in the catalog", async () => {

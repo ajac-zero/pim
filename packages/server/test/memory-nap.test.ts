@@ -103,8 +103,9 @@ real("the memory nap", () => {
 		await waitFor("the memory to be rewritten", async () => ((await memory(chat))?.title === "Preferences, health and running" ? true : undefined), 30_000);
 		expect((await memory(chat)).body).toContain("almond milk");
 		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.memories WHERE id LIKE 'm_nap_%'")).rows[0].n).toBe(1);
-		// Each nap is a model call in the ledger, as background work.
+		// Each nap is a model call in the ledger, as background work under the memory nap's own name.
 		expect(await background()).toBe(calls + 1);
+		expect((await d.stack.admin.query("SELECT task FROM pim_app.model_calls WHERE run_kind = 'background' ORDER BY at DESC LIMIT 1")).rows[0].task).toBe("memoryNap");
 	}, 180_000);
 
 	it("marks a chat with nothing to say without asking a model, and forgets a memory the chat no longer deserves", async () => {
@@ -140,6 +141,8 @@ real("the memory nap", () => {
 		faux.setResponses(Array.from({ length: 38 }, () => summarize) as never);
 		await waitFor("the tree to be built", async () => ((await summaries()).length === 38 ? true : undefined), 60_000);
 		expect(faux.getPendingResponseCount()).toBe(0);
+		// The tree's calls are background work under the tree's own name, not the nap's.
+		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.model_calls WHERE task = 'memoryTree'")).rows[0].n).toBeGreaterThan(0);
 		expect(asked[0]).toMatch(/#0-1 of the scope everyone into one line\. Here are its memories, each with the day it was kept:\n\d{4}-\d\d-\d\d fact 01$/);
 		expect(asked.at(-1)).toMatch(/#0-31 of the scope everyone into one line\. Here are the summaries of its two halves:\nSum 0-15\nSum 16-31$/);
 

@@ -1,6 +1,6 @@
 import type { CostReport, Spend } from "~/lib/pim-api";
 
-export type Dimension = "agent" | "model" | "runKind";
+export type Dimension = "agent" | "model" | "runKind" | "task";
 
 /** Series keys for the calls with no tag and for the series beyond the top ones. */
 export const UNTAGGED = "\0untagged";
@@ -21,10 +21,12 @@ const spendOf = (
     ? day.byAgent
     : dimension === "model"
       ? day.byModel
-      : day.byRunKind;
+      : dimension === "task"
+        ? (day.byTask ?? [])
+        : day.byRunKind;
 
 /**
- * The days' cost split by agent, model or run kind: the `max` series that cost
+ * The days' cost split by agent, model, run kind or background job: the `max` series that cost
  * the most over the whole period, biggest first, and everything else as one
  * "other" series. A null key becomes UNTAGGED.
  */

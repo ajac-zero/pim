@@ -106,6 +106,8 @@ export const compactionModelHook = (chosen: () => Promise<ModelRef | null>, now:
 			];
 			try {
 				const message = await (api.models as unknown as Models).completeSimple(model, { messages }, {
+					// Named for the ledger (`meter` in agent-host.ts reads it): this call is compaction, and no other meter records it again.
+					task: "compaction",
 					cacheRetention: "none",
 					maxTokens: Math.min(Math.floor(0.8 * DEFAULT_COMPACTION_POLICY.reserveTokens), model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY),
 					signal: context.abortSignal,

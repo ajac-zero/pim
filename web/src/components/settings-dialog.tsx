@@ -68,6 +68,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "~/components/ui/select";
+import { Switch } from "~/components/ui/switch";
 import { UsageCostSection } from "~/components/usage-cost-settings";
 import {
   auth,
@@ -82,6 +83,7 @@ import {
   passkeysQuery,
 } from "~/lib/auth";
 import {
+  type BackgroundTasks,
   CHATGPT_PROVIDER,
   type EmailState,
   type ModelInfo,
@@ -231,6 +233,7 @@ function SettingsTabs({ initial }: { initial: SettingsTab }) {
               <ModelChoices settings={model} />
               <SideModelSelect kind="utility" settings={model} />
               <SideModelSelect kind="compaction" settings={model} />
+              <BackgroundTasksSection settings={model} />
               <WorkspaceFallbacks settings={model} />
             </section>
             <ProvidersSection
@@ -443,6 +446,81 @@ function SideModelSelect({
         {t(kind === "utility" ? "utilityModelHint" : "compactionModelHint")}
       </span>
     </label>
+  );
+}
+
+const BACKGROUND_TASK_ROWS: [
+  keyof BackgroundTasks,
+  TranslationKey,
+  TranslationKey,
+][] = [
+  ["nameChat", "taskNameChat", "taskNameChatHint"],
+  ["progressLabel", "taskProgressLabel", "taskProgressLabelHint"],
+  ["improvePrompt", "taskImprovePrompt", "taskImprovePromptHint"],
+  ["summarizeChat", "taskSummarizeChat", "taskSummarizeChatHint"],
+  ["suggestPrompts", "taskSuggestPrompts", "taskSuggestPromptsHint"],
+  ["memoryNap", "taskMemoryNap", "taskMemoryNapHint"],
+  ["memoryTree", "taskMemoryTree", "taskMemoryTreeHint"],
+  ["compactionModel", "taskCompactionModel", "taskCompactionModelHint"],
+];
+
+/**
+ * Which background jobs run at all: each switch is a real control the Gate and the Runner read before a job's first model call, so turning one off
+ * spends nothing on it (the fallback under its name is what happens instead). The memory and compaction switches are spelled out where they are,
+ * because they are not cosmetic: off stops memory work without forgetting, and the compaction model's switch hands compaction back to each chat's own
+ * model rather than stopping it.
+ */
+function BackgroundTasksSection({ settings }: { settings: ModelSettings }) {
+  const { t } = useI18n();
+  const queryClient = useQueryClient();
+  const tasks: BackgroundTasks = {
+    nameChat: true,
+    progressLabel: true,
+    improvePrompt: true,
+    summarizeChat: true,
+    suggestPrompts: true,
+    memoryNap: true,
+    memoryTree: true,
+    compactionModel: true,
+    ...settings.backgroundTasks,
+  };
+  const save = useMutation({
+    mutationFn: (patch: Partial<BackgroundTasks>) =>
+      pim.putBackgroundTasks(patch),
+    onSuccess: ({ tasks: saved }) =>
+      queryClient.setQueryData<ModelSettings>(modelQuery().queryKey, (old) =>
+        old ? { ...old, backgroundTasks: saved } : old,
+      ),
+    onError: (error) => toast.error(error.message),
+  });
+  return (
+    <div className="space-y-1 pt-3">
+      <span className="font-medium text-sm">{t("backgroundTasksTitle")}</span>
+      <span className="block text-muted-foreground text-xs">
+        {t("backgroundTasksBody")}
+      </span>
+      {BACKGROUND_TASK_ROWS.map(([id, label, hint]) => (
+        <label
+          key={id}
+          className="flex items-start justify-between gap-3 pt-3 text-sm"
+        >
+          <span>
+            {t(label)}
+            <span className="block text-muted-foreground text-xs">
+              {t(hint)}
+            </span>
+          </span>
+          <Switch
+            checked={tasks[id]}
+            disabled={save.isPending}
+            aria-label={t(label)}
+            onCheckedChange={(on) =>
+              save.mutate({ [id]: on } as Partial<BackgroundTasks>)
+            }
+          />
+        </label>
+      ))}
+    </div>
   );
 }
 

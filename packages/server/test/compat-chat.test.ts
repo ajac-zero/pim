@@ -647,6 +647,8 @@ describe("the utility model", () => {
 		await say(owner, chat, 1, "user", "Help me plan my garden");
 		await say(owner, chat, 2, "assistant", "Start with the beds by the fence.");
 		expect((await call(ada, "POST", `/api/sessions/${chat}/title`)).body).toMatchObject({ id: chat, title: "Fresh Garden Plan" });
+		// The naming call is in the ledger as background work under its own job's name, once.
+		expect(Number((await stack.admin.query("SELECT count(*) FROM pim_app.model_calls WHERE task = 'nameChat' AND owner_id = $1", [owner])).rows[0].count)).toBeGreaterThan(0);
 		expect(asked.at(-1)).toMatchObject({ model: "u2", stream: false });
 		expect(JSON.stringify(asked.at(-1).messages[1].content)).toBe('"Person: Help me plan my garden\\n\\nAssistant: Start with the beds by the fence."');
 		expect((await call(ada, "POST", "/api/prompts/improve", { text: "plan" })).body).toEqual({ text: "Plan my week in detail" });
@@ -693,7 +695,7 @@ describe("a utility model on a person's own Anthropic Messages endpoint", () => 
 				const request = seen.at(-1)!;
 				expect(request.url).toBe(path);
 				expect(request.headers).toMatchObject({ "x-api-key": "sk-gateway", "anthropic-version": "2023-06-01", authorization: "Bearer sk-gateway" });
-				expect(request.body).toEqual({ model: "claude-haiku", max_tokens: 1024, system: expect.stringContaining("improve messages"), messages: [{ role: "user", content: "plan" }] });
+				expect(request.body).toEqual({ model: "claude-haiku", max_tokens: 1024, thinking: { type: "disabled" }, system: expect.stringContaining("improve messages"), messages: [{ role: "user", content: "plan" }] });
 			}
 			// A model that is chosen but answers an error is not "no utility model": the person is told what it said.
 			broken = true;
@@ -888,7 +890,9 @@ describe("a chat's thinking level", () => {
 		expect((await sidebar()).thinkingLevel).toBeNull();
 		expect((await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: "extreme" })).status).toBe(400);
 		expect((await call(bob, "PUT", `/api/sessions/${chat}/thinking`, { level: "high" })).status).toBe(404);
-		expect((await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: "xhigh" })).body).toEqual({ level: "xhigh" });
+		expect((await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: "xhigh" })).body).toMatchObject({ level: "xhigh", cacheWarning: expect.stringContaining("cached prefix") });
+		// Choosing the same level again changes nothing, so it warns about nothing.
+		expect((await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: "xhigh" })).body.cacheWarning).toBeNull();
 		expect((await context()).chat_thinking_level).toBe("xhigh");
 		expect((await sidebar()).thinkingLevel).toBe("xhigh");
 
@@ -905,8 +909,47 @@ describe("a chat's thinking level", () => {
 		expect((await context()).chat_thinking_level).toBeNull();
 		expect((await sidebar()).thinkingLevel).toBeNull();
 		await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: "low" });
-		expect((await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: null })).body).toEqual({ level: null });
+		expect((await asAda("PUT", `/api/sessions/${chat}/thinking`, { level: null })).body).toMatchObject({ level: null, cacheWarning: expect.stringContaining("cached prefix") });
 		expect((await context()).chat_thinking_level).toBeNull();
+	});
+});
+
+describe("background task switches and a chat's cache retention", () => {
+	it("stores each person's switches apart, refuses an unknown job, and keeps a chat's retention choice for the Runner", async () => {
+		const owner = await ownerOf(ada);
+		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Switches" })).body.id as string;
+		try {
+			expect((await call(ada, "PUT", "/api/model/background-tasks", { tasks: { nameChat: false } })).body).toMatchObject({ tasks: { nameChat: false, progressLabel: true, memoryNap: true, compactionModel: true } });
+			expect((await call(ada, "GET", "/api/model")).body.backgroundTasks).toMatchObject({ nameChat: false });
+			// Another person's switches are their own defaults.
+			expect((await call(bob, "GET", "/api/model")).body.backgroundTasks.nameChat).not.toBe(false);
+			expect((await call(ada, "PUT", "/api/model/background-tasks", { tasks: { nonsense: true } })).status).toBe(400);
+			expect((await call(ada, "PUT", "/api/model/background-tasks", { tasks: { nameChat: "off" } })).status).toBe(400);
+			// With naming off, no utility call is made for a title: the title route says no model did it, and the ledger gains no naming row.
+			expect((await call(ada, "PUT", "/api/model/utility", { provider: "gateway", id: "u2" })).status).toBe(200);
+			await stack.admin.query("INSERT INTO pim_projection.chat_transcript_projection (owner_id, stream_kind, chat_id, entry_id, position, message, partition_id, commit_seq, projection_version) VALUES ($1,'chat',$2,$3,$4,$5,'00000000-0000-0000-0000-000000000001',$4,1)", [owner, chat, `m1-${chat}`, 1, JSON.stringify({ id: `m1-${chat}`, role: "user", timestamp: 1, parts: [{ type: "text", text: "Help me plan my garden" }] })]);
+			const before = Number((await stack.admin.query("SELECT count(*) FROM pim_app.model_calls WHERE task = 'nameChat' AND owner_id = $1", [owner])).rows[0].count);
+			const askedBefore = asked.length;
+			expect((await call(ada, "POST", `/api/sessions/${chat}/title`)).status).toBe(501);
+			expect(asked.length).toBe(askedBefore);
+			expect(Number((await stack.admin.query("SELECT count(*) FROM pim_app.model_calls WHERE task = 'nameChat' AND owner_id = $1", [owner])).rows[0].count)).toBe(before);
+			// Back on, the same route names it and meters the call.
+			await call(ada, "PUT", "/api/model/background-tasks", { tasks: { nameChat: true } });
+			expect((await call(ada, "POST", `/api/sessions/${chat}/title`)).body).toMatchObject({ id: chat, title: "Fresh Garden Plan" });
+			expect(Number((await stack.admin.query("SELECT count(*) FROM pim_app.model_calls WHERE task = 'nameChat' AND owner_id = $1 AND public_chat_id = $2", [owner, chat])).rows[0].count)).toBeGreaterThan(0);
+
+			// Cache retention is this chat's own choice, read by the Runner's policy function, and another person's chat is not reachable.
+			expect((await call(ada, "PUT", `/api/sessions/${chat}/cache-retention`, { retention: "long" })).body).toEqual({ retention: "long" });
+			expect((await stack.admin.query("SELECT pim_app.runner_cache_policy($1, $2) AS p", [owner, chat])).rows[0].p).toMatchObject({ choice: "long", kind: "normal" });
+			const sidebar = ((await call(ada, "GET", "/api/snapshot/sidebar")).body.sessions as { chatId: string; summary: any }[]).find((s) => s.chatId === chat)?.summary;
+			expect(sidebar.cacheRetention).toBe("long");
+			expect((await call(ada, "PUT", `/api/sessions/${chat}/cache-retention`, { retention: "forever" })).status).toBe(400);
+			expect((await call(bob, "PUT", `/api/sessions/${chat}/cache-retention`, { retention: "short" })).status).toBe(404);
+			expect((await call(ada, "PUT", `/api/sessions/${chat}/cache-retention`, { retention: null })).body).toEqual({ retention: "auto" });
+			expect((await stack.admin.query("SELECT pim_app.runner_cache_policy($1, $2) AS p", [owner, chat])).rows[0].p.choice).toBeNull();
+		} finally {
+			await stack.admin.query("DELETE FROM pim_app.owner_settings WHERE key = 'background_tasks' AND owner_id = $1", [owner]);
+		}
 	});
 });
 

@@ -84,13 +84,14 @@ async function costs(app: App, p: Principal, days: number) {
 	return app.db.owner(p.ownerId, async (tx) => {
 		const since = `(now() AT TIME ZONE 'UTC')::date - ${days - 1}`;
 		const rows = (await tx.query(
-			`SELECT to_char(m.at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, m.run_kind, m.provider || '/' || m.model AS model, c.agent_id,
+			`SELECT to_char(m.at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, m.run_kind, coalesce(m.task, m.run_kind) AS task, m.provider || '/' || m.model AS model, c.agent_id,
 			        count(*)::int AS calls, sum(m.input_tokens)::bigint AS input, sum(m.output_tokens)::bigint AS output, sum(m.cache_read_tokens)::bigint AS cache_read, sum(m.cache_write_tokens)::bigint AS cache_write,
+			        sum(m.cache_write_5m_tokens)::bigint AS cache_write_5m, sum(m.cache_write_1h_tokens)::bigint AS cache_write_1h,
 			        sum(m.cost_microusd)::bigint AS cost, count(*) FILTER (WHERE m.cost_microusd = 0 AND m.input_tokens + m.output_tokens > 0)::int AS unpriced,
 			        count(*) FILTER (WHERE m.stop_reason IN ('error', 'aborted'))::int AS errors
 			 FROM pim_app.model_calls m LEFT JOIN pim_app.conversations c ON c.public_chat_id = m.public_chat_id
-			 WHERE m.at >= ${since} GROUP BY 1, 2, 3, 4 ORDER BY 1`)).rows;
-		const spend = (list: typeof rows, key: "agent_id" | "model" | "run_kind"): Spend[] => {
+			 WHERE m.at >= ${since} GROUP BY 1, 2, 3, 4, 5 ORDER BY 1`)).rows;
+		const spend = (list: typeof rows, key: "agent_id" | "model" | "run_kind" | "task"): Spend[] => {
 			const sums = new Map<string | null, number>();
 			for (const r of list) sums.set(r[key] ?? null, (sums.get(r[key] ?? null) ?? 0) + dollars(r.cost));
 			return [...sums].map(([k, costUsd]) => ({ key: k, costUsd })).sort((a, b) => b.costUsd - a.costUsd);
@@ -104,7 +105,7 @@ async function costs(app: App, p: Principal, days: number) {
 		};
 		const byDay = [...Map.groupBy(rows, (r) => r.day as string)].map(([day, list]) => ({
 			day, costUsd: sum(list, (r) => dollars(r.cost)), calls: sum(list, (r) => r.calls), cacheHitRatio: ratio(list),
-			byAgent: spend(list, "agent_id"), byModel: spend(list, "model"), byRunKind: spend(list, "run_kind"),
+			byAgent: spend(list, "agent_id"), byModel: spend(list, "model"), byRunKind: spend(list, "run_kind"), byTask: spend(list, "task"),
 		}));
 		const output = sum(rows, (r) => Number(r.output));
 		/** The dearest chats or coding threads: their calls, how deep the longest turn went and how large a request was on average. */
@@ -118,6 +119,8 @@ async function costs(app: App, p: Principal, days: number) {
 			days, since: new Date(Date.now() - (days - 1) * 86_400_000).toISOString().slice(0, 10), priceVersion: "ledger", totalCostUsd,
 			unpricedCalls: sum(rows, (r) => r.unpriced), calls: sum(rows, (r) => r.calls), errors: sum(rows, (r) => r.errors),
 			costPer1kOutputTokens: output > 0 ? (totalCostUsd / output) * 1000 : null, cacheHitRatio: ratio(rows), byDay,
+			// Cache writes by retention (rows from before the split was kept read as 5-minute writes in their total only, with both parts 0), and spend by the job each call was for.
+			cacheWrite5mTokens: sum(rows, (r) => Number(r.cache_write_5m)), cacheWrite1hTokens: sum(rows, (r) => Number(r.cache_write_1h)), byTask: spend(rows, "task"),
 			topChats: await top("chat"), topCodingThreads: await top("coding_thread"),
 		};
 	});

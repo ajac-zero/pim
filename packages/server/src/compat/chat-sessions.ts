@@ -200,7 +200,7 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			const id = chatId(params[0]!);
 			await sessionView(app, p, id);
 			const rows = await app.db.owner(p.ownerId, async (tx) => (await tx.query(
-				`${FAMILY} SELECT id, at, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_microusd
+				`${FAMILY} SELECT id, at, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cost_microusd
 				 FROM pim_app.model_calls WHERE public_chat_id IN (SELECT chat FROM family) AND input_tokens + output_tokens + cache_read_tokens + cache_write_tokens > 0
 				 ORDER BY at DESC, id DESC LIMIT ${MAX_TURN_HISTORY}`,
 				[id],
@@ -233,7 +233,7 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			if (row.summary_of) return ok({ summary: (row.summary as string | null) ?? null });
 			const conversation = await chatConversation(app, p, id, 12000);
 			if (conversation === "" || summarized.get(id) === conversation.length) return ok({ summary: (row.summary as string | null) ?? null });
-			const written = await runUtility(app, env, p, SUMMARIZE_CHAT, conversation).catch((error) => (console.warn("the chat's summary failed", error), null));
+			const written = await runUtility(app, env, p, SUMMARIZE_CHAT, conversation, id).catch((error) => (console.warn("the chat's summary failed", error), null));
 			if (written === null) return ok({ summary: (row.summary as string | null) ?? null });
 			summarized.set(id, conversation.length);
 			await app.db.owner(p.ownerId, (tx) => tx.query("UPDATE pim_app.conversations SET summary = $2 WHERE public_chat_id = $1", [id, written]));
@@ -265,7 +265,7 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 			if (kept?.of === of) return ok({ suggestions: kept.items });
 			let writing = suggesting.get(key);
 			if (!writing || writing.of !== of) {
-				const promise = runUtility(app, env, p, SUGGEST_PROMPTS, input).then((answer) => {
+				const promise = runUtility(app, env, p, SUGGEST_PROMPTS, input, id).then((answer) => {
 					if (answer === null) throw new Error("no utility model");
 					const items = suggestionsIn(answer);
 					suggested.set(key, { of, items });

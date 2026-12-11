@@ -252,8 +252,8 @@ export function modelRoutes(env: Env): Route[] {
 			const before = await app.db.owner(p.ownerId, async (tx: any) => (await tx.query("SELECT thinking_level FROM pim_app.conversations WHERE public_chat_id::text = $1 AND deleted_at IS NULL", [params[0]!])).rows[0]?.thinking_level ?? null);
 			const changed = await app.db.owner(p.ownerId, async (tx: any) => (await tx.query("UPDATE pim_app.conversations SET thinking_level = $2 WHERE public_chat_id::text = $1 AND deleted_at IS NULL", [params[0]!, level])).rowCount);
 			if (!changed) throw new NotFoundError("No such chat");
-			// A changed level changes the request's settings, so the cached prefix the provider already wrote cannot be read back: the next message rewrites it once at full input price. No dollar figure is promised here, because the size of that prefix is the provider's to report.
-			return ok({ level, cacheWarning: before === level ? null : "Changing the thinking level changes this chat's request settings, so its cached prefix cannot be reused: the next message rewrites it once at full input price, then it is warm again." });
+			// A changed level changes the request's settings, so the cached prefix the provider already wrote may not be read back: the next message may have to write fresh cache entries at cache-write rates, which are above cache-read rates by a provider-dependent amount. No dollar figure is promised here, because the size of that prefix is the provider's to report.
+			return ok({ level, cacheWarning: before === level ? null : "Changing the thinking level changes this chat's request settings, so its cached prefix may not be reusable: the next message may write fresh cache entries at cache-write rates (more than reading them back; the exact charge depends on the provider), after which it is warm again." });
 		}),
 		// The saved fallbacks are bare `{ provider, id }` (the cutover carries them so); the web app lists them by name.
 		route("GET", "/api/model/fallbacks", async ({ app, principal }) => {

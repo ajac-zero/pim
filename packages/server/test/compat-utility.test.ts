@@ -51,6 +51,23 @@ describe("what a utility response reports used", () => {
 
 	it("reads an OpenAI-compatible response's cached prompt tokens out of its prompt count", () => {
 		expect(utilityUsageOf("chat", { usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 40 } } })).toEqual({ input: 60, output: 5, cacheRead: 40, cacheWrite: 0, cacheWrite1h: 0 });
+		// A gateway that names one read (and one write) two ways at once counts once, by pi-ai's precedence, and the uncached input excludes both.
+		expect(
+			utilityUsageOf("chat", {
+				usage: {
+					prompt_tokens: 1000,
+					completion_tokens: 5,
+					prompt_tokens_details: { cached_tokens: 40, cache_write_tokens: 300 },
+					prompt_cache_hit_tokens: 999,
+					cached_tokens: 888,
+					cache_read_input_tokens: 777,
+					cache_creation_input_tokens: 555,
+					cache_write_input_tokens: 444,
+				},
+			}),
+		).toEqual({ input: 660, output: 5, cacheRead: 40, cacheWrite: 300, cacheWrite1h: 0 });
+		// An Anthropic-shaped gateway's own names, with its 1-hour part kept apart.
+		expect(utilityUsageOf("chat", { usage: { prompt_tokens: 1000, completion_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 200, cache_creation: { ephemeral_1h_input_tokens: 50 } } })).toEqual({ input: 700, output: 5, cacheRead: 100, cacheWrite: 200, cacheWrite1h: 50 });
 		expect(utilityUsageOf("google", { usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 7, cachedContentTokenCount: 30 } })).toEqual({ input: 70, output: 7, cacheRead: 30, cacheWrite: 0, cacheWrite1h: 0 });
 		expect(utilityUsageOf("chat", null)).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0 });
 	});

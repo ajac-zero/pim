@@ -684,13 +684,13 @@ const translations = {
     taskCompactionModelHint:
       "Off does not stop compaction: long chats are summarized on their own model instead, as when no compaction model is chosen.",
     thinkingCacheWarning:
-      "Changing this rewrites the chat's cached prefix once at full input price; the next message after that reads it from cache again.",
+      "Changing this may make the provider write this chat's cached prefix again at cache-write rates (more than reading it back; the exact charge depends on the provider). The next message after that reads it from cache again.",
     cacheRetentionLabel: "Cache retention",
     cacheRetentionAuto: "Auto",
     cacheRetentionShort: "5 minutes",
     cacheRetentionLong: "1 hour",
     cacheRetentionHint:
-      "How long the provider keeps this chat's prompt cache. Auto keeps main chats for an hour and delegated talks for five minutes.",
+      "How long the provider keeps this chat's prompt cache. Auto keeps main chats for an hour and delegated talks for five minutes, on routes that declare 1-hour support (Anthropic's own route, or an endpoint whose model declares it); elsewhere the provider's default applies.",
     usageByTask: "Job",
     usageCacheWrite5m: "Cache writes (5 min)",
     usageCacheWrite1h: "Cache writes (1 hour)",
@@ -2873,13 +2873,13 @@ const translations = {
     taskCompactionModelHint:
       "Apagado no detiene la compactación: los chats largos se resumen con su propio modelo, como cuando no hay modelo de compactación elegido.",
     thinkingCacheWarning:
-      "Cambiar esto reescribe una vez el prefijo en caché del chat a precio completo de entrada; el siguiente mensaje lo lee de la caché.",
+      "Cambiar esto puede hacer que el proveedor vuelva a escribir el prefijo en caché de este chat a tarifas de escritura (más que leerlo; el cargo exacto depende del proveedor). El siguiente mensaje lo lee de la caché.",
     cacheRetentionLabel: "Retención de caché",
     cacheRetentionAuto: "Automático",
     cacheRetentionShort: "5 minutos",
     cacheRetentionLong: "1 hora",
     cacheRetentionHint:
-      "Cuánto tiempo conserva el proveedor la caché de este chat. Automático conserva los chats principales una hora y las conversaciones delegadas cinco minutos.",
+      "Cuánto tiempo conserva el proveedor la caché de este chat. Automático conserva los chats principales una hora y las conversaciones delegadas cinco minutos, en rutas que declaran soporte de 1 hora (la ruta propia de Anthropic, o un endpoint cuyo modelo lo declara); en otros casos se aplica el valor predeterminado del proveedor.",
     usageByTask: "Tarea",
     usageCacheWrite5m: "Escrituras de caché (5 min)",
     usageCacheWrite1h: "Escrituras de caché (1 hora)",

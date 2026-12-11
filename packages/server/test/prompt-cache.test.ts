@@ -8,7 +8,7 @@ import type { Db as RuntimeDb } from "@pim/runtime/db";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { takeCall, trackAttempt } from "../src/call-details.ts";
 import { createFailover, failureMessage } from "../src/provider-failover.ts";
-import { applyCacheTtl, cacheRetentionFor, createAgentHost, withConsistentThinking, withoutThinkingMidToolRound } from "../src/agent-host.ts";
+import { applyCacheTtl, cacheRetentionFor, createAgentHost, supportsLongCacheTtl, withConsistentThinking, withoutThinkingMidToolRound } from "../src/agent-host.ts";
 import { compareTraces, createFingerprinter } from "../src/request-fingerprint.ts";
 
 const tool = { name: "say", description: "Say something.", parameters: { type: "object", properties: { text: { type: "string" } } } };
@@ -455,6 +455,49 @@ describe("cache retention by workload", () => {
 		expect(cacheRetentionFor("auto", true)).toBe("short");
 		expect(cacheRetentionFor("long", true)).toBe("long");
 		expect(cacheRetentionFor("short", false)).toBe("short");
+	});
+
+	it("marks only the documented breakpoints, leaving tool and user data byte-identical", () => {
+		const body: any = {
+			tools: [{ name: "say", cache_control: { type: "ephemeral" }, input_schema: { type: "object", properties: { example: { cache_control: { type: "ephemeral" } } }, default: { cache_control: { type: "ephemeral" } } } }],
+			system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }],
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "{\"cache_control\":{\"type\":\"ephemeral\"}}", cache_control: { type: "ephemeral" } }] },
+				{ role: "assistant", content: [{ type: "tool_use", id: "t1", name: "say", cache_control: { type: "ephemeral" }, input: { cache_control: { type: "ephemeral" }, note: "keep" } }] },
+				{ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", cache_control: { type: "ephemeral" }, content: [{ type: "text", text: "ok", cache_control: { type: "ephemeral" } }] }] },
+			],
+		};
+		const before = structuredClone(body);
+		applyCacheTtl(body, "long");
+		// The breakpoints themselves now carry the hour.
+		expect(body.tools[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+		expect(body.system[0].cache_control.ttl).toBe("1h");
+		expect(body.messages[0].content[0].cache_control.ttl).toBe("1h");
+		expect(body.messages[1].content[0].cache_control.ttl).toBe("1h");
+		expect(body.messages[2].content[0].cache_control.ttl).toBe("1h");
+		// Everything inside a breakpoint is somebody else's data and is untouched, byte for byte.
+		expect(JSON.stringify(body.tools[0].input_schema)).toBe(JSON.stringify(before.tools[0].input_schema));
+		expect(body.messages[0].content[0].text).toBe(before.messages[0].content[0].text);
+		expect(JSON.stringify(body.messages[1].content[0].input)).toBe(JSON.stringify(before.messages[1].content[0].input));
+		expect(JSON.stringify(body.messages[2].content[0].content)).toBe(JSON.stringify(before.messages[2].content[0].content));
+	});
+
+	it("takes 1-hour retention only on routes known to support it, never from the transport shape alone", () => {
+		const route = (extra: Record<string, unknown>) => ({ api: "anthropic-messages", id: "claude-sonnet-5-5", ...extra });
+		// Anthropic's own route, by its provider or its endpoint.
+		expect(supportsLongCacheTtl(route({ provider: "anthropic", baseUrl: "https://api.anthropic.com" }))).toBe(true);
+		expect(supportsLongCacheTtl(route({ provider: "own:gw", baseUrl: "https://api.anthropic.com" }))).toBe(true);
+		// An explicit declaration on the model, as pi-ai's compat flag carries one.
+		expect(supportsLongCacheTtl(route({ provider: "gateway", baseUrl: "https://gw.test", compat: { supportsLongCacheRetention: true } }))).toBe(true);
+		// An explicit refusal wins over every other signal.
+		expect(supportsLongCacheTtl(route({ provider: "anthropic", baseUrl: "https://api.anthropic.com", compat: { supportsLongCacheRetention: false } }))).toBe(false);
+		// A gateway or custom endpoint speaking the Anthropic shape, with a Claude model and no declaration: unknown, so nothing new is sent.
+		expect(supportsLongCacheTtl(route({ provider: "gateway", baseUrl: "https://gw.test" }))).toBe(false);
+		expect(supportsLongCacheTtl(route({ provider: "own:gemini-gw", baseUrl: "https://gw.test/v1" }))).toBe(false);
+		// Another transport altogether, and no model at all.
+		expect(supportsLongCacheTtl({ api: "openai-completions", provider: "anthropic", compat: { supportsLongCacheRetention: true } })).toBe(false);
+		expect(supportsLongCacheTtl({ api: "anthropic-messages" })).toBe(false);
+		expect(supportsLongCacheTtl(null)).toBe(false);
 	});
 
 	it("marks every breakpoint of an Anthropic body at 1 hour, and leaves a short body as it was", () => {

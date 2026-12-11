@@ -172,10 +172,15 @@ export function utilityUsageOf(api: Endpoint["api"], body: any): UtilityUsage {
 	}
 	if (api === "chat") {
 		const u = body.usage ?? {};
-		const read = countOf(u.prompt_tokens_details?.cached_tokens) + countOf(u.cache_read_input_tokens);
-		const write = countOf(u.cache_creation_input_tokens) + countOf(u.cache_write_input_tokens);
+		// One count, whichever name the endpoint gives it: pi-ai's own precedence for the same response shapes (OpenAI's `prompt_tokens_details.cached_tokens`, DeepSeek's `prompt_cache_hit_tokens`, Kimi's top-level `cached_tokens`, then an Anthropic-shaped gateway's `cache_read_input_tokens`), summed aliases would count one read twice when a gateway emits two names for it. The same for writes: the detail count, then Anthropic's creation count, then the write alias. Uncached input excludes both, as pi-ai computes it.
+		const firstOf = (...values: unknown[]): number => {
+			for (const v of values) if (typeof v === "number" && Number.isFinite(v)) return countOf(v);
+			return 0;
+		};
+		const read = firstOf(u.prompt_tokens_details?.cached_tokens, u.prompt_cache_hit_tokens, u.cached_tokens, u.cache_read_input_tokens);
+		const write = firstOf(u.prompt_tokens_details?.cache_write_tokens, u.cache_creation_input_tokens, u.cache_write_input_tokens);
 		const oneHour = countOf(u.cache_creation?.ephemeral_1h_input_tokens);
-		return { input: Math.max(countOf(u.prompt_tokens) - read, 0), output: countOf(u.completion_tokens), cacheRead: read, cacheWrite: write, cacheWrite1h: oneHour };
+		return { input: Math.max(countOf(u.prompt_tokens) - read - write, 0), output: countOf(u.completion_tokens), cacheRead: read, cacheWrite: write, cacheWrite1h: oneHour };
 	}
 	return { ...ZERO_USAGE };
 }

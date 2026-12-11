@@ -391,21 +391,43 @@ export function cacheRetentionFor(choice: string | null | undefined, rapid: bool
 	return rapid ? "short" : "long";
 }
 
-/** An Anthropic-shaped request body with every cache marker at 1-hour retention, so the whole prefix is written and read at the one retention. Short leaves the body's 5-minute defaults as they are. */
+/**
+ * Whether a model route is known to take 1-hour cache retention, from evidence rather than from its transport alone: pi-ai's Anthropic adapter declares
+ * the capability as `compat.supportsLongCacheRetention` (auto-detected from provider and URL, or set on the endpoint's model), and Anthropic's own route
+ * takes `cache_control.ttl: "1h"` by its published API. A custom or gateway endpoint whose model declares neither is an unknown route — speaking the
+ * Anthropic shape is not evidence it forwards the parameter — so it keeps the provider's default retention and is sent nothing new.
+ */
+export function supportsLongCacheTtl(model: any): boolean {
+	if (model?.api !== "anthropic-messages") return false;
+	if (model.compat?.supportsLongCacheRetention === false) return false;
+	if (model.compat?.supportsLongCacheRetention === true) return true;
+	if (model.provider === "anthropic") return true;
+	try {
+		return new URL(model.baseUrl).hostname === "api.anthropic.com";
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * An Anthropic-shaped request body with its cache breakpoints at 1-hour retention, so the whole prefix is written and read at the one retention. Only
+ * the documented breakpoint locations are touched — the body's own marker, each tool's, each system block's, and each message content block's — and
+ * nothing inside them: a tool call's input, a tool schema's examples, and a tool result's content are the person's and the tools' data, and a
+ * `cache_control` key there is data, never a breakpoint to rewrite. Short leaves the body's 5-minute defaults as they are.
+ */
 export function applyCacheTtl(payload: any, retention: "short" | "long"): any {
 	if (retention !== "long" || payload === null || typeof payload !== "object") return payload;
-	const walk = (value: unknown): void => {
-		if (Array.isArray(value)) {
-			for (const item of value) walk(item);
-			return;
-		}
-		if (value === null || typeof value !== "object") return;
-		const record = value as Record<string, unknown>;
-		const marker = record.cache_control;
-		if (marker && typeof marker === "object" && (marker as { type?: unknown }).type === "ephemeral") record.cache_control = { ...(marker as Record<string, unknown>), ttl: "1h" };
-		for (const item of Object.values(record)) walk(item);
+	const mark = (holder: any): void => {
+		if (holder === null || typeof holder !== "object") return;
+		const marker = holder.cache_control;
+		if (marker && typeof marker === "object" && marker.type === "ephemeral") holder.cache_control = { ...marker, ttl: "1h" };
 	};
-	walk(payload);
+	mark(payload);
+	if (Array.isArray(payload.tools)) for (const tool of payload.tools) mark(tool);
+	if (Array.isArray(payload.system)) for (const block of payload.system) mark(block);
+	if (Array.isArray(payload.messages))
+		for (const message of payload.messages)
+			if (message && typeof message === "object" && Array.isArray(message.content)) for (const block of message.content) mark(block);
 	return payload;
 }
 
@@ -684,7 +706,8 @@ export function createAgentHost(options: AgentHostOptions) {
 	const cacheHook = (ownerId: string) =>
 		hook(GenerationTask, {
 			async beforeProviderRequest({ model, payload }: { model: any; payload: any }, api: any) {
-				if (model?.api !== "anthropic-messages") return undefined;
+				// Only a route known to take 1-hour retention is sent it (`supportsLongCacheTtl`); every other route keeps its provider's default, and no classification is even read for it.
+				if (!supportsLongCacheTtl(model)) return undefined;
 				const key = `${ownerId}\u0000${api.conversationId}`;
 				let known = cacheKinds.get(key);
 				if (!known || now() - known.at >= 60_000) {

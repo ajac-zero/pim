@@ -9,7 +9,7 @@ import { CapabilityUnavailableError, ForgeError, LeaseLostError } from "./errors
 import { capabilitiesOf, LEGACY_AMP_WORKSPACE_MESSAGE, MAX_RESUMES, MAX_SESSION_RESTARTS, type Harness } from "./harnesses";
 import { type AttachmentFetcher, type GitHost, type Objects, type OrbClients, type TurnPort, type TurnRequest, type TurnResult } from "./ports";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
-import { computeTag, Provisioner, type ComputeHandle, type ComputeProvider, type ComputeSpec, type QuiesceHandle } from "./compute";
+import { computeTag, Provisioner, resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type ComputeSpec, type QuiesceHandle } from "./compute";
 import { EnvironmentStopped, prepareEnvironment } from "./environment";
 import { WAITING_SLOT_GRACE_MS, type ForgeScheduler } from "./scheduler";
 import { DUE, rootOperation, type DestroyIntent, type ForgeStore, type ThreadRow } from "./store";
@@ -26,6 +26,10 @@ export type WorkerDeps = {
 	/** Sandbox harnesses: one port each for pi, claude-code, codex, antigravity, muse, mistral-vibe. */
 	turns: Partial<Record<Harness, TurnPort>>;
 	compute: ComputeProvider | null;
+	/** The provider a thread is provisioned on, from its persisted placement: a thread pinned to an outpost is made there or not at all. Defaults to `compute`. */
+	computeForThread?: (thread: ThreadRow) => ComputeProvider;
+	/** The provider that owns an existing handle, where `compute` routes by handle itself this only resolves lookups like `find`. */
+	computeForHandle?: (handle: ComputeHandle) => ComputeProvider | null;
 	/** What a thread's sandbox is made from: its repository (through the git broker) and egress. */
 	computeSpec?: (thread: ThreadRow) => ComputeSpec;
 	/** Makes the checkout in a new sandbox (see git-checkout.ts); runs once, after the sandbox exists. */
@@ -97,11 +101,55 @@ export class ForgeWorker {
 	constructor(private readonly d: WorkerDeps) {
 		this.holder = d.holder ?? `worker-${randomUUID()}`;
 		this.clock = d.clock ?? Date.now;
-		this.provisioner = d.compute ? new Provisioner(d.store, d.compute, this.clock, undefined, (t) => ({ ...(d.computeSpec?.(t) ?? {}), ...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}) })) : null;
+		this.provisioner = d.compute ? new Provisioner(d.store, (t) => d.computeForThread?.(t) ?? this.threadCompute(t), this.clock, undefined, (t) => ({ ...(d.computeSpec?.(t) ?? {}), ...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}) })) : null;
 	}
 
 	/** How long the sandbox of a thread being provisioned may run, as its admission gave it (the session limit, or the month's minutes left); the sandbox host stops it then. */
 	private readonly wallClock = new Map<string, number | null>();
+
+	/** A thread's provider without an assembly resolver: its pinned outpost refuses rather than silently running on the default backend. */
+	private threadCompute(thread: ThreadRow): ComputeProvider {
+		if (thread.placement?.computerId) throw new ForgeError("invalid", "This thread is pinned to an outpost this process cannot reach; refusing to run it elsewhere");
+		return this.d.compute!;
+	}
+
+	/** The provider that owns `handle`: the assembly's resolver, a routing compute's own destination for it, else the one compute. */
+	private handleCompute(handle: ComputeHandle): ComputeProvider | null {
+		if (!this.d.compute) return null;
+		return this.d.computeForHandle?.(handle) ?? resolveComputeForHandle(this.d.compute, handle);
+	}
+
+	/** Whether this thread's placement is the owner's paired outpost, judged on the persisted pool row. Only outpost workspaces get the permanent retained policy; hosted threads keep the original failure-and-backoff semantics. */
+	private async threadIsOutpost(t: { ownerId: string; placement?: { pool?: string; computerId?: string } | null }): Promise<boolean> {
+		return !!t.placement?.pool && (await this.d.scheduler.isOutpostPool(t.placement.pool, t.ownerId, t.placement.computerId));
+	}
+
+	/** The retained-workspace record on a thread, when it names the workspace it still holds. */
+	private retainedOf(t: { provisioning?: { retainedWorkspace?: { workspaceId?: unknown; reason?: unknown } | null } | null; workspaceRef?: { id?: unknown } | null }): { reason: string } | null {
+		const retained = t.provisioning?.retainedWorkspace;
+		if (!retained || t.workspaceRef?.id === undefined || String(retained.workspaceId ?? "") !== String(t.workspaceRef.id)) return null;
+		return { reason: typeof retained.reason === "string" ? retained.reason : "quiesce_unverifiable" };
+	}
+
+	/** Records that this workspace is retained rather than destroyed: its provider cannot prove it idle, so no slot is freed and no further teardown is attempted until the thread runs again or the person discards it. */
+	private async recordRetained(threadId: string, epoch: number, reason: string, message: string): Promise<void> {
+		try {
+			await this.d.store.fenced(
+				threadId,
+				epoch,
+				async (q, cur) => {
+					if (!cur.workspaceRef) return;
+					const { autosaveFailure: _cleared, ...rest } = (cur.provisioning ?? {}) as Record<string, unknown>;
+					await this.d.store.patch(q, threadId, { provisioning: { ...rest, retainedWorkspace: { workspaceId: String(cur.workspaceRef.id), reason, at: this.clock() } } });
+					await this.d.store.setState(q, threadId, cur.state, "workspace_retained", message);
+					await this.d.store.appendEvent(q, threadId, { kind: "workspace.retained", data: { reason, error: message, workspacePreserved: true } });
+				},
+				this.holder,
+			);
+		} catch (error) {
+			if (!(error instanceof LeaseLostError)) console.error(JSON.stringify({ event: "pim.forge.retained_failed", thread: threadId, reason, error: redactError(error) }));
+		}
+	}
 
 	/** Threads that need a step: provisioning, queued and promoted, running (after a crash), with pending input, or with an orb to poll. */
 	async sweep(): Promise<StepResult[]> {
@@ -179,10 +227,18 @@ export class ForgeWorker {
 		let quiesceGen: number | null = null;
 		let quiesce: QuiesceHandle | null = null;
 		let quiesceHandle: ComputeHandle | null = null;
+		let exactCompute: ComputeProvider | null = null;
 		let committedDestroy = false;
 		try {
 			const t = await store.get(id);
 			if (!t) return false;
+			// An outpost workspace is never reaped for hosted capacity: it holds no slot, so the only candidates reaching here are legacy rows, which reconcile away.
+			if (t.placement?.pool && (await scheduler.isOutpostPool(t.placement.pool, t.ownerId, t.placement.computerId))) {
+				await scheduler.reconcileOutpost(id, t.placement.pool, t.ownerId);
+				return false;
+			}
+			// Retained: this workspace already proved unquiesceable once. Do not loop autosave attempts against it; it stays until the thread runs again (which re-evaluates it once) or the person discards it.
+			if (this.retainedOf(t) && (await this.threadIsOutpost(t))) return false;
 
 			// If a prior teardown already committed an immutable `destroying` intent (backup verified, workspace frozen under exact instanceId/token) and only `destroySafe` failed transiently, finish deleting that exact instance idempotently.
 			if (t.teardownState === "destroying" && t.workspaceRef && t.destroyIntent && t.workspaceRef.id === t.destroyIntent.workspaceId) {
@@ -274,18 +330,26 @@ export class ForgeWorker {
 			// Phase 2: Provider-boundary freeze! Refuses immediately if the provider cannot guarantee safe quiescence, or if any OS command, file write, or background process is active.
 			try {
 				lease.assertLease();
-				if (!compute.quiesce || !compute.destroySafe) {
-					throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining workspace", false);
+				// Support is judged on this workspace's own provider, never on an unrelated backend sharing the routed compute.
+				exactCompute = this.handleCompute(t.workspaceRef);
+				if (!exactCompute?.quiesce || !exactCompute.destroySafe) {
+					if (await this.threadIsOutpost(t)) await this.recordRetained(id, epoch, "quiesce_unsupported", "This workspace's provider cannot prove it idle before deletion, so Pim keeps it instead of destroying it");
+					else await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining workspace", false));
+					return false;
 				}
 				const preFreeze = (await store.get(id)) ?? t;
 				if (!preFreeze.workspaceRef || preFreeze.workspaceRef.id !== t.workspaceRef.id || preFreeze.teardownState !== "quiescing" || preFreeze.workspaceGeneration !== quiesceGen) return false;
-				quiesce = await compute.quiesce(t.workspaceRef);
+				quiesce = await exactCompute.quiesce(t.workspaceRef);
 				quiesceHandle = t.workspaceRef;
 			} catch (error) {
 				if (error instanceof LeaseLostError) return false;
 				if (error instanceof WorkspaceBusyError) {
-					const reason = error.code === "quiesce_unverifiable" ? "quiesce_unsupported" : "workspace_busy";
-					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError(reason, error.message, reason === "workspace_busy"));
+					if (error.code === "quiesce_unverifiable") {
+						if (await this.threadIsOutpost(t)) await this.recordRetained(id, epoch, "quiesce_unverifiable", error.message);
+						else await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("quiesce_unsupported", error.message, false));
+						return false;
+					}
+					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("workspace_busy", error.message, true));
 					return false;
 				}
 				await this.recordAutosaveFailure(id, epoch, kind, error);
@@ -385,7 +449,7 @@ export class ForgeWorker {
 			throw error;
 		} finally {
 			if (quiesce && quiesceHandle && !committedDestroy) {
-				await compute.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
+				await exactCompute?.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
 			}
 			if (quiesceGen !== null && !committedDestroy) {
 				await store
@@ -466,8 +530,8 @@ export class ForgeWorker {
 			threadId,
 			epoch,
 			async (q, cur) => {
-				if (!cur.provisioning?.autosaveFailure) return;
-				const { autosaveFailure: _cleared, ...rest } = cur.provisioning;
+				if (!cur.provisioning?.autosaveFailure && !cur.provisioning?.retainedWorkspace) return;
+				const { autosaveFailure: _cleared, retainedWorkspace: _retained, ...rest } = cur.provisioning as Record<string, unknown>;
 				await this.d.store.patch(q, threadId, { provisioning: Object.keys(rest).length ? rest : null });
 			},
 			this.holder,
@@ -477,11 +541,12 @@ export class ForgeWorker {
 	/** Executes provider destruction bound to `intent` (using `destroySafe` with exact `quiesceToken` and `instanceId` unless explicit `discard` was requested). */
 	private async destroyWithIntent(threadId: string, handle: ComputeHandle, intent: DestroyIntent, discard: boolean): Promise<"ok" | "retry" | "stale" | "not_frozen"> {
 		try {
+			const exact = this.handleCompute(handle);
 			if (discard) {
-				await this.d.compute?.destroy(handle);
+				await (exact ?? this.d.compute)?.destroy(handle);
 			} else {
-				if (!this.d.compute?.destroySafe) return "retry";
-				await this.d.compute.destroySafe(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
+				if (!exact?.destroySafe) return "retry";
+				await exact.destroySafe(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
 			}
 			return "ok";
 		} catch (error) {
@@ -503,7 +568,8 @@ export class ForgeWorker {
 	async reapArchived(): Promise<string[]> {
 		const { store, compute } = this.d;
 		if (!compute) return [];
-		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null order by archived_at limit 50")).rows;
+		// Archived outpost workspaces are left where they are unless the person discarded them: archiving never requires deleting files from their own machine.
+		const rows = (await store.db.query<Row>("select thread_id from pim_forge.forge_threads t where state = 'archived' and workspace_ref is not null and compute_torn_down_at is null and (t.provisioning ->> 'discardUnsaved' = 'true' or not exists (select 1 from pim_forge.forge_pools p where p.pool_id = t.placement ->> 'pool' and p.provider = 'outpost' and p.computer_id is not null)) order by archived_at limit 50")).rows;
 		const gone: string[] = [];
 		const ttl = this.d.leaseMs ?? 60_000;
 		for (const { thread_id: id } of rows) {
@@ -514,13 +580,19 @@ export class ForgeWorker {
 			let quiesceGen: number | null = null;
 			let quiesce: QuiesceHandle | null = null;
 			let quiesceHandle: ComputeHandle | null = null;
+			let exactCompute: ComputeProvider | null = null;
 			let committedDestroy = false;
 			try {
 				const t = await store.get(id);
 				if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
+				const discard = t.provisioning?.discardUnsaved === true;
+				const outpostThread = await this.threadIsOutpost(t);
+				// Archived outpost files stay until an explicit discard; there is no teardown loop for them.
+				if (!discard && outpostThread) continue;
+				// Retained archived outpost workspaces wait for the person's discard; they are not re-attempted every sweep. Hosted workspaces retry through the normal failure backoff below.
+				if (!discard && outpostThread && this.retainedOf(t) && t.teardownState !== "destroying") continue;
 				const backoff = t.provisioning?.autosaveFailure as { nextRetryAt?: number } | undefined;
 				if (backoff && Number(backoff.nextRetryAt ?? 0) > this.clock()) continue;
-				const discard = t.provisioning?.discardUnsaved === true;
 
 				let intent: DestroyIntent;
 				if (t.teardownState === "destroying" && t.destroyIntent && t.workspaceRef.id === t.destroyIntent.workspaceId) {
@@ -546,10 +618,13 @@ export class ForgeWorker {
 					if (!discard) {
 						try {
 							lease.assertLease();
-							if (!compute.quiesce || !compute.destroySafe) {
-								throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining archived workspace", false);
+							exactCompute = this.handleCompute(t.workspaceRef);
+							if (!exactCompute?.quiesce || !exactCompute.destroySafe) {
+								if (outpostThread) await this.recordRetained(id, epoch, "quiesce_unsupported", "This workspace's provider cannot prove it idle before deletion, so Pim keeps it instead of destroying it");
+								else await this.recordAutosaveFailure(id, epoch, "archive", new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining archived workspace", false));
+								continue;
 							}
-							quiesce = await compute.quiesce(t.workspaceRef);
+							quiesce = await exactCompute.quiesce(t.workspaceRef);
 							quiesceHandle = t.workspaceRef;
 							const frozenDep: CheckpointDeps = { ...this.dep, quiesceToken: quiesce.token };
 							lease.assertLease();
@@ -576,10 +651,12 @@ export class ForgeWorker {
 						} catch (error) {
 							if (error instanceof LeaseLostError) continue;
 							if (error instanceof AutosaveError && error.reason === "teardown_aborted") continue;
-							const wrapped =
-								error instanceof WorkspaceBusyError
-									? new AutosaveError(error.code === "quiesce_unverifiable" ? "quiesce_unsupported" : "workspace_busy", error.message, error.code !== "quiesce_unverifiable")
-									: error;
+							if (error instanceof WorkspaceBusyError && error.code === "quiesce_unverifiable") {
+								if (outpostThread) await this.recordRetained(id, epoch, "quiesce_unverifiable", error.message);
+								else await this.recordAutosaveFailure(id, epoch, "archive", new AutosaveError("quiesce_unsupported", error.message, false));
+								continue;
+							}
+							const wrapped = error instanceof WorkspaceBusyError ? new AutosaveError("workspace_busy", error.message, true) : error;
 							await this.recordAutosaveFailure(id, epoch, "archive", wrapped);
 							continue;
 						}
@@ -645,7 +722,7 @@ export class ForgeWorker {
 				throw error;
 			} finally {
 				if (quiesce && quiesceHandle && !committedDestroy) {
-					await compute.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
+					await exactCompute?.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
 				}
 				if (quiesceGen !== null && !committedDestroy) {
 					await store
@@ -845,7 +922,8 @@ export class ForgeWorker {
 	private async forgetLostWorkspace(thread: ThreadRow, epoch: number): Promise<boolean> {
 		const handle = thread.workspaceRef as ComputeHandle;
 		// A host that can't be asked is not a sandbox that is gone: the turn finds out, and is retried.
-		const found = await this.d.compute!.find(handle.tag ?? computeTag(thread)).catch(() => undefined);
+		const owner = this.handleCompute(handle);
+		const found = owner ? await owner.find(handle.tag ?? computeTag(thread)).catch(() => undefined) : undefined;
 		if (found !== null) return false;
 		const { store } = this.d;
 		await store.fenced(thread.threadId, epoch, async (q) => {
@@ -861,7 +939,22 @@ export class ForgeWorker {
 		const { store, scheduler } = this.d;
 		const provisioner = this.provisioner!;
 		// A thread that names no pool takes the first with room by priority, as v1 placed it; one pinned at its start stays on that pool.
-		const poolId = thread.placement?.pool ?? (await scheduler.choosePool()) ?? this.d.defaultPool ?? "default";
+		const poolId = thread.placement?.pool ?? (await scheduler.choosePool({ ownerId: thread.ownerId })) ?? this.d.defaultPool ?? "default";
+		// The destination is rechecked against the persisted pool row and persisted before any provisioning, credential, git or environment effect,
+		// so the provisioner (which routes by placement) can only ever run where admission said this thread belongs.
+		const dest = await scheduler.poolDestination(poolId);
+		const claimedComputer = (thread.placement?.computerId as string | undefined) ?? null;
+		if (dest?.provider === "outpost" && dest.computerId && (dest.ownerId !== thread.ownerId || (claimedComputer !== null && claimedComputer !== dest.computerId))) {
+			await store.fenced(thread.threadId, epoch, (q) => store.failEarly(q, thread.threadId, "provision_failed", `Destination ${poolId} does not match this thread's owner and paired computer; refusing to provision anywhere`));
+			return "done";
+		}
+		if (dest) {
+			await store.fenced(thread.threadId, epoch, (q, t) => store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId, provider: dest.provider, computerId: dest.computerId ?? undefined } }));
+			thread = (await store.get(thread.threadId))!;
+		}
+		// On the person's own outpost there is no hosted admission at all: drop any legacy slot/stretch this thread still carries, then admit() returns without taking one.
+		const outpost = !!dest?.enabled && dest.provider === "outpost" && dest.computerId !== null && dest.ownerId === thread.ownerId;
+		if (outpost) await scheduler.reconcileOutpost(thread.threadId, poolId, thread.ownerId);
 		let admitted;
 		try {
 			admitted = await scheduler.admit(thread.threadId, poolId, thread.ownerId);
@@ -878,18 +971,18 @@ export class ForgeWorker {
 		}
 		if (admitted.kind === "unhealthy") {
 			await store.fenced(thread.threadId, epoch, async (q) => {
-				await store.patch(q, thread.threadId, { placement: { pool: poolId } });
+				await store.patch(q, thread.threadId, { placement: { ...(thread.placement ?? {}), pool: poolId } });
 				await store.setState(q, thread.threadId, "queued", "pool_unhealthy", null);
 			});
 			return "queued";
 		}
 		try {
 			await provisioner.provision(thread.threadId, epoch);
-			await scheduler.report(poolId, thread.threadId, "success");
+			if (!outpost) await scheduler.report(poolId, thread.threadId, "success");
 		} catch (error) {
 			if (error instanceof LeaseLostError) throw error;
 			const ambiguous = error instanceof Error && error.name === "AmbiguousCreateError";
-			await scheduler.report(poolId, thread.threadId, ambiguous ? "failure" : error instanceof ForgeError ? "ignored" : "failure");
+			if (!outpost) await scheduler.report(poolId, thread.threadId, ambiguous ? "failure" : error instanceof ForgeError ? "ignored" : "failure");
 			// An ambiguous create leaves the thread provisioning: the next step reconciles by tag instead of failing it or creating a second sandbox.
 			if (ambiguous) return "retry";
 			if (error instanceof ForgeError && error.code === "conflict") {
@@ -918,23 +1011,24 @@ export class ForgeWorker {
 				const restoreFailed = error instanceof RestoreError;
 				// Only tear down the sandbox if the provider supports safe quiescence AND the frozen workspace holds no unsaved user work and no unbacked sensitive/ignored local files.
 				let gone = false;
-				if (this.d.compute?.quiesce && this.d.compute?.destroySafe) {
+				const exactCompute = fresh.workspaceRef ? this.handleCompute(fresh.workspaceRef) : null;
+				if (exactCompute?.quiesce && exactCompute.destroySafe) {
 					let quiesce: QuiesceHandle | null = null;
 					try {
-						quiesce = await this.d.compute.quiesce(fresh.workspaceRef);
+						quiesce = await exactCompute.quiesce(fresh.workspaceRef);
 						const state = await inspectWorkspaceState({ ...this.dep, quiesceToken: quiesce.token }, fresh.workspaceRef, fresh);
 						const safeToDestroy =
 							state.kind === "empty" ||
 							(!state.hasDirtyWork && state.retainedLocalPaths.length === 0 && state.unbackedLocalRefs.length === 0 && state.baseSha !== null && state.headSha === state.baseSha);
 						if (safeToDestroy) {
-							await this.d.compute.destroySafe(fresh.workspaceRef, quiesce);
+							await exactCompute.destroySafe(fresh.workspaceRef, quiesce);
 							gone = true;
 							quiesce = null;
 						}
 					} catch {
 						gone = false;
 					} finally {
-						if (quiesce) await this.d.compute.unfreeze?.(fresh.workspaceRef, quiesce).catch(() => {});
+						if (quiesce) await exactCompute.unfreeze?.(fresh.workspaceRef, quiesce).catch(() => {});
 					}
 				}
 				const reason = restoreFailed ? "restore_failed" : "checkout_failed";
@@ -957,8 +1051,9 @@ export class ForgeWorker {
 			const based = await ensureBase(this.dep, store, fresh).catch(() => fresh);
 			environment = await this.environment(based, epoch, poolId, false);
 		}
+		const destination = await scheduler.poolDestination(poolId);
 		await store.fenced(thread.threadId, epoch, async (q, t) => {
-			await store.patch(q, thread.threadId, { placement: { pool: poolId }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(environment ? { environment } : {}) } });
+			await store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId, ...(destination ? { provider: destination.provider, computerId: destination.computerId ?? undefined } : {}) }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(environment ? { environment } : {}) } });
 			// A thread brought back only for a push or a merge goes back to the state it was in, unless the person has sent it something since.
 			const back = await q.query<Row>("select payload -> 'restore' as restore from pim_forge.forge_inbox r where thread_id = $1 and kind = 'revive' and status in ('pending', 'taken') and not exists (select 1 from pim_forge.forge_inbox o where o.thread_id = r.thread_id and o.kind <> 'revive' and o.status = 'pending') order by seq limit 1", [thread.threadId]);
 			const restore = back.rows[0]?.restore as { state: "failed" | "waiting_input"; reason: string | null; detail: string | null } | null | undefined;

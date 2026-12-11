@@ -214,7 +214,7 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 				// The self-hosted Langfuse recipe against real Docker: what it renders, pins and starts, and the exporter that feeds it. Not on every full run: the images are heavy.
 				langfuse: changed.some((f) => inside(f, "deploy/langfuse") || inside(f, "deploy/compose") || inside(f, "packages/ops/src/observability") || f === "packages/server/src/telemetry.ts" || f === "scripts/langfuse-smoke.mjs" || f === "scripts/langfuse-qualify.sh"),
 				// The native macOS Outpost Swift package and macOS-specific computer tests on Apple Silicon. Path-filtered so unrelated PRs do not wait on macOS runners.
-				macos: changed.some((f) => inside(f, "services/computer/macos") || /^services\/computer\/(?:macos|outpost)-/.test(f) || /^services\/computer\/test\/(?:macos|outpost)-/.test(f) || f === "services/computer/pim-computer.ts" || f === "services/computer/test/computer-files.test.ts"),
+				macos: changed.some((f) => inside(f, "services/computer/macos") || /^services\/computer\/(?:macos|outpost)-/.test(f) || /^services\/computer\/test\/(?:macos|outpost)-/.test(f) || f === "services/computer/pim-computer.ts" || f === "services/computer/coding-workspace.ts" || f === "services/computer/test/computer-files.test.ts" || f === "services/computer/test/coding-workspace.test.ts"),
 				registry: full || changed.some((f) => /^scripts\/(registry|edge-|release-|ci-status|fake-docker)/.test(f)),
 			},
 			// What each job runs. Biome covers the web app only; the root's TypeScript project is the computer's and the scripts'.

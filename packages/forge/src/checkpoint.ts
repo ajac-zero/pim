@@ -1,10 +1,10 @@
 // What a thread's checkout holds that nothing else does: its commits, its staged index, and the work its agent left uncommitted.
 // Checkpoints commit finished work on the thread's branch and keep its diff from the base; durable autosaves capture commits, staged index state, and eligible dirty tracked/untracked source work using binary file transfer, full read-back cryptographic verification, and fail-closed retention of unbacked local files.
 import { createHash, randomBytes } from "node:crypto";
-import { type ComputeHandle, type ComputeProvider } from "./compute";
+import { resolveComputeForHandle, type ComputeHandle, type ComputeProvider } from "./compute";
 import { type Queryable, type Row } from "./db";
 import { type ForgeStore, type ThreadRow } from "./store";
-import { repoDirOf } from "./git-checkout";
+import { repoDirOf, workspaceGitDir } from "./git-checkout";
 import {
 	AutosaveError,
 	type AutosaveBundleRefs,
@@ -329,9 +329,10 @@ process.stdin.on("end", () => {
 
 /** Checks if `repoDir` exists and has any user entries (returns `"missing" | "empty" | "non_empty"`). Uses `Workspace.list` when available and falls back to POSIX `sh`. */
 async function probeRepoDir(d: CheckpointDeps, handle: ComputeHandle, repoDir: string): Promise<"missing" | "empty" | "non_empty"> {
-	if (d.compute.workspace) {
+	const exact = resolveComputeForHandle(d.compute, handle);
+	if (exact?.workspace) {
 		try {
-			const ws = await d.compute.workspace(handle, d.quiesceToken ? { quiesceToken: d.quiesceToken } : undefined);
+			const ws = await exact.workspace(handle, d.quiesceToken ? { quiesceToken: d.quiesceToken } : undefined);
 			if (typeof ws.list === "function") {
 				try {
 					const entries = await ws.list(repoDir);
@@ -461,8 +462,8 @@ export async function inspectWorkspaceState(
 	if (inside.code !== 0 || inside.stdout.trim() !== "true") {
 		throw new AutosaveError("non_git_workspace", `Workspace directory ${repoDir} has files without a valid git repository; retaining workspace rather than deleting unsnapshottable files`, false);
 	}
-	const gitDirRes = await gitIn(d, handle, ["rev-parse", "--absolute-git-dir"], 30_000);
-	const gitDir = gitDirRes.code === 0 ? gitDirRes.stdout.trim() : "";
+	const gitDirRes = await gitIn(d, handle, ["rev-parse", "--git-dir"], 30_000);
+	const gitDir = gitDirRes.code === 0 ? workspaceGitDir(repoDir, gitDirRes.stdout) : "";
 	if (!gitDir) throw new AutosaveError("git_failed", `Couldn't locate git directory: ${(gitDirRes.stderr || gitDirRes.stdout).trim().slice(0, 200)}`);
 
 	await checkGitSafety(d, handle, repoDir, gitDir);
@@ -848,7 +849,9 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 		return { status: "clean_at_base", fingerprint: inspected.fingerprint, retainedLocalPaths };
 	}
 
-	if (!d.compute.workspace) {
+	// Judged on this workspace's own provider: an unrelated backend sharing the routed compute must not disable transfer here.
+	const exact = resolveComputeForHandle(d.compute, handle);
+	if (!exact?.workspace) {
 		throw new AutosaveError("workspace_transfer_unavailable", "Compute provider does not expose binary workspace file transfer APIs", false);
 	}
 
@@ -895,7 +898,7 @@ export async function autosaveWorkspace(d: AutosaveDeps, t: ThreadRow, opts: Aut
 		}
 	}
 
-	const ws = await d.compute.workspace(handle, d.quiesceToken ? { quiesceToken: d.quiesceToken } : undefined);
+	const ws = await exact.workspace(handle, d.quiesceToken ? { quiesceToken: d.quiesceToken } : undefined);
 	const opId = randomBytes(8).toString("hex");
 	const headRef = `refs/pim-autosave/${opId}/head`;
 	const worktreeRef = `refs/pim-autosave/${opId}/worktree`;

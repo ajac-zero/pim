@@ -53,7 +53,8 @@ export const WORKSPACE_PROVIDER_NAMES: Record<string, string> = {
 };
 
 export const workspaceProviderName = (id: string): string =>
-  WORKSPACE_PROVIDER_NAMES[id] ?? id;
+  WORKSPACE_PROVIDER_NAMES[id] ??
+  (id.startsWith("outpost:") ? "Your Outpost" : id);
 
 export type CodingCreator =
   | { type: "person" }
@@ -256,6 +257,8 @@ export type CodingThreadView = {
   cost?: number | null;
   costNote?: string | null;
   slot: "none" | "queued" | "held";
+  /** Whether the thread's workspace files are still there (an outpost thread's persist whether or not it holds anything). */
+  workspacePresent?: boolean;
   queue: QueuePlace | null;
   budgetUsd: number | null;
   spentUsd: number;
@@ -269,8 +272,34 @@ export type CodingThreadView = {
   updatedAt: number;
 };
 
+/** A pool a thread may be pinned to, from `/coding/destinations`: the deployment's pools and the person's own outpost pools. */
+export type CodingDestinationPool = {
+  id: string;
+  provider: string;
+  ownerId: string | null;
+  computerId: string | null;
+  size: number;
+  priority: number;
+  enabled: boolean;
+  held: number;
+  waiting: number;
+};
+
+/** One paired outpost from `/coding/destinations`, with why it cannot run a thread yet when it cannot. */
+export type CodingDestinationOutpost = {
+  computerId: string;
+  name: string;
+  online: boolean;
+  platform: string;
+  supportsCoding: boolean;
+  blockedReason: string | null;
+  poolId: string | null;
+};
+
 export type StartCodingThread = {
   provider?: string;
+  /** The pool to pin the thread to (a deployment pool, or the person's registered outpost pool). */
+  pool?: string;
   repo: string;
   ref?: string;
   task: string;
@@ -389,6 +418,15 @@ export type { MessagePart, TranscriptMessage };
 /** Every route of the coding threads API the web app uses. Tests give the pages a fake. */
 export type CodingApi = {
   list: () => Promise<{ threads: CodingThreadSummary[] }>;
+  /** Where a thread may run, and the person's paired outposts with their live state; absent in older fakes. */
+  destinations?: () => Promise<{
+    pools: CodingDestinationPool[];
+    outposts: CodingDestinationOutpost[];
+  }>;
+  /** Registers one paired outpost as the person's own pool, answering its pool id. */
+  registerOutpost?: (
+    computerId: string,
+  ) => Promise<{ poolId: string; computerId: string; name: string }>;
   start: (input: StartCodingThread) => Promise<CodingThreadView>;
   thread: (id: string) => Promise<CodingThreadView>;
   transcript: (id: string) => Promise<{ messages: TranscriptMessage[] }>;
@@ -402,7 +440,10 @@ export type CodingApi = {
     body: { budgetUsd?: number; operationId?: string },
   ) => Promise<CodingThreadView>;
   cancel: (id: string) => Promise<CodingThreadView>;
-  archive: (id: string) => Promise<CodingThreadView>;
+  archive: (
+    id: string,
+    opts?: { discardUnsaved?: boolean },
+  ) => Promise<CodingThreadView>;
   /** Says the person has viewed the thread, so it is no longer unread. */
   seen: (id: string) => Promise<{ seen: true }>;
   push: (
@@ -443,6 +484,9 @@ const post = (body?: unknown): RequestInit => ({
 
 export const codingApi: CodingApi = {
   list: () => call("/coding/threads"),
+  destinations: () => call("/coding/destinations"),
+  registerOutpost: (computerId) =>
+    call("/coding/destinations", post({ computerId })),
   start: (input) => call("/coding/threads", post(input)),
   thread: (id) => call(path(id)),
   transcript: (id) => call(path(id, "/transcript")),
@@ -450,7 +494,11 @@ export const codingApi: CodingApi = {
   abort: (id) => call(path(id, "/abort"), post()),
   continue: (id, body) => call(path(id, "/continue"), post(body)),
   cancel: (id) => call(path(id, "/cancel"), post()),
-  archive: (id) => call(path(id, "/archive"), post()),
+  archive: (id, opts) =>
+    call(
+      path(id, "/archive"),
+      post(opts?.discardUnsaved ? { discardUnsaved: true } : {}),
+    ),
   seen: (id) => call(path(id, "/seen"), post()),
   push: (id, body) => call(path(id, "/push"), post(body)),
   rebuildEnvironment: (id) => call(path(id, "/environment/rebuild"), post()),
@@ -667,6 +715,8 @@ export function stateReasonKey(
       return { key: "codingReasonTimeout" };
     case "stalled":
       return { key: "codingReasonStalled" };
+    case "workspace_retained":
+      return { key: "codingReasonWorkspaceRetained" };
     default:
       return { key: "codingReasonOther", reason };
   }
@@ -692,6 +742,8 @@ export type StartForm = {
   modelProvider?: string;
   /** The model it runs on, which has to be chosen or typed: Pi's is one of the space's models, another harness's is its CLI's model (`default` for the CLI's own), and Amp's is `provider/model`. */
   model?: string;
+  /** Where it runs: empty for automatic placement, a pool id, or `computer:<id>` for a paired outpost not yet registered as a pool. */
+  destination?: string;
 };
 
 /** The harnesses a thread can be started on. */
@@ -760,10 +812,11 @@ export function startProblems(form: StartForm): StartProblems {
   return problems;
 }
 
-/** The start form as the API takes it. */
+/** The start form as the API takes it; `pool` is the destination already resolved to a pool id, when the form named one that needed registering first. */
 export function startInput(
   form: StartForm,
   operationId: string,
+  pool?: string,
 ): StartCodingThread {
   const ref = form.ref.trim();
   const budget = form.budget.trim();
@@ -778,6 +831,13 @@ export function startInput(
     ...(budget ? { budgetUsd: Number(budget) } : {}),
     ...(form.harness && form.harness !== "pi" ? { harness: form.harness } : {}),
     ...(form.harness === "amp" ? { provider: "orbs" } : {}),
+    ...(form.harness === "amp"
+      ? {}
+      : pool
+        ? { pool }
+        : form.destination && !form.destination.startsWith("computer:")
+          ? { pool: form.destination }
+          : {}),
     operationId,
   };
 }

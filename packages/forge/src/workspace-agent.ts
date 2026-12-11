@@ -1,7 +1,7 @@
 // The real ComputeProvider: a `@pim/coding` WorkspaceProvider (OpenShell's, whose sandboxes run commands through its gateway) behind Forge's tag-based contract.
 // The tag is the workspace's session id, and creating is idempotent per session, so `find` by tag is how an ambiguous create is settled.
 import { WorkspaceCapacityError, type Workspace, type WorkspaceProvider, type WorkspaceRef, type WorkspaceSpec } from "@pim/coding/workspace/types";
-import { AmbiguousCreateError, type ComputeHandle, type ComputeProvider, type ComputeSpec, type ExecOptions, type ExecResult, type QuiesceHandle } from "./compute";
+import { AmbiguousCreateError, isAmbiguousCreateError, type ComputeHandle, type ComputeProvider, type ComputeSpec, type ExecOptions, type ExecResult, type QuiesceHandle } from "./compute";
 import { ForgeError } from "./errors";
 
 const DEFAULT_LIMITS = { cpu: 2, memMiB: 4096, diskMiB: 10_240, pids: 1024, wallClockMin: null };
@@ -52,8 +52,8 @@ export class WorkspaceAgentComputeProvider implements ComputeProvider {
 			return { id: ref.id, provider: this.id, tag };
 		} catch (error) {
 			if (error instanceof WorkspaceCapacityError) throw new ForgeError("conflict", "The sandbox host is at capacity");
-			// A gateway that went quiet after receiving the request may have made the sandbox: the caller reconciles by tag.
-			if (error instanceof Error && /fetch failed|timed out|timeout|ETIMEDOUT|ECONNRESET|socket hang up|502|503|504/i.test(error.message)) throw new AmbiguousCreateError(error.message);
+			// A gateway that went quiet after receiving the request may have made the sandbox, and an outpost that is only unreachable may have made it too: the caller reconciles by tag.
+			if (isAmbiguousCreateError(error)) throw new AmbiguousCreateError(error instanceof Error ? error.message : String(error));
 			throw error;
 		}
 	}

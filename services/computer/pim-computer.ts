@@ -34,7 +34,7 @@ import type { OutpostCapabilityName, OutpostControl } from "./outpost-control.ts
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Buffer } from "node:buffer";
-import type { ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync, type FSWatcher, realpathSync, statSync, watch } from "node:fs";
 import fs from "node:fs/promises";
@@ -137,6 +137,8 @@ export type Machine = {
 	readonly guestTerminals?: GuestTerminals;
 	/** Local Outpost control plane (pause, local revocation, permissions, epoch fencing, task process-group tracking). */
 	readonly control?: OutpostControl;
+	/** Coding workspaces for Forge threads on this machine, where this computer can supervise them (`coding_ws_*` calls); absent on a managed guest, whose exec runs elsewhere. */
+	readonly codingWorkspaces?: CodingWorkspaceEngine;
 	/** Optional lifecycle observer reporting active agent tasks and outcomes to a native Outpost host (e.g. PimOutpost.app). */
 	readonly taskObserver?: TaskObserver;
 	/** When true (macOS Outpost with native app IPC), closing the WebSocket cancels in-flight calls and kills their shell process groups. Off on Linux so transient disconnects do not kill foreground commands. */
@@ -360,6 +362,665 @@ function raceWithAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 /**
+ * Coding workspaces on this machine, for Forge threads pinned to this Outpost: one directory per
+ * session (`work/`, `home/`, `tmp/`) served over `coding_ws_*` calls and streamed exec frames.
+ * Inlined here because pim-computer is installed as this one file alone. Every session runs as this
+ * machine's user. Admission, file mutation, quiesce and destroy for one session are serialized, and
+ * every spawned command is recorded in the session's persisted ledger: a session whose ledger is
+ * unclosed after a restart, or that ever spawned, can never be proven process-free on a host with no
+ * namespace, so its quiesce fails closed (`quiesce_unverifiable`) and its files are retained.
+ */
+export class CodingWorkspaceError extends Error {
+	readonly code: string;
+	constructor(code: string, message: string) {
+		super(message);
+		this.name = "CodingWorkspaceError";
+		this.code = code;
+	}
+}
+
+export type CodingExecEvent = { type: "stdout" | "stderr"; data: string } | { type: "exit"; code: number | null; signal?: string; timedOut?: boolean };
+export type CodingExecInput = {
+	readonly sessionId: string;
+	readonly cmd: readonly string[];
+	readonly cwd?: string;
+	readonly env?: Record<string, string>;
+	readonly stdin?: string;
+	readonly timeoutMs: number;
+	readonly quiesceToken?: string;
+};
+export interface CodingExecHandle {
+	write(data: string): void;
+	endStdin(): void;
+	abort(): void;
+	setPaused(paused: boolean): void;
+}
+export type CodingSessionInfo = { sessionId: string; createdAt: number };
+export type CodingDeviceStat = { name: string; type: "file" | "dir" | "symlink"; size: number; mode: number; mtimeMs: number };
+
+type CodingFrozen = { token: string; instanceId: string; at: number };
+type CodingLedgerEntry = { pid: number | undefined; pgid: number | undefined; startedAt: number; endedAt: number | null; descendants: number[] };
+type CodingMeta = { createdAt: number; frozen: CodingFrozen | null; executions: CodingLedgerEntry[]; everSpawned: boolean; uncertain: boolean };
+type CodingSessionState = { meta: CodingMeta; execs: Set<CodingRunningExec>; writes: number };
+type CodingRunningExec = {
+	child: ChildProcess;
+	entry: CodingLedgerEntry;
+	frozenToken?: string;
+	paused: boolean;
+	pending: { type: "stdout" | "stderr"; data: string }[];
+	pendingBytes: number;
+	finished: boolean;
+	timedOut: boolean;
+	decOut: StringDecoder;
+	decErr: StringDecoder;
+	timer: ReturnType<typeof setTimeout> | undefined;
+	killTimer: ReturnType<typeof setTimeout> | undefined;
+	pollTimer: ReturnType<typeof setInterval> | undefined;
+	onEvent: (event: CodingExecEvent) => void;
+};
+
+const CODING_SESSION_ID = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+const CODING_KILL_GRACE_MS = 300;
+const CODING_MAX_STDIN_FRAME = 64 * 1024;
+const CODING_MAX_PENDING_BYTES = 4 * 1024 * 1024;
+const CODING_FRAME_CHARS = 32 * 1024;
+/** Pim-internal environment names no coding command inherits (mirrors outpost-control's scrub list). */
+const CODING_INTERNAL_ENV = new Set(["PIM_COMPUTER_TOKEN", "PIM_COMPUTER_TOKEN_FILE", "PIM_MACOS_HELPER_BIN", "PIM_OUTPOST_IPC_SOCKET", "PIM_KEYCHAIN_ACCOUNT", "PIM_OUTPOST_HEADLESS", "PIM_URL", "PIM_COMPUTER_ROOT", "PIM_BROWSER_DATA_DIR", "PIM_CHROME", "PIM_SPACESD_URL", "PIM_SPACESD_TOKEN_FILE", "DISPLAYD_URL", "DISPLAYD_TOKEN", "DISPLAYD_TOKEN_FILE"]);
+
+function codingFail(code: string, message: string): never {
+	throw new CodingWorkspaceError(code, message);
+}
+const codingCodeOf = (error: unknown): string => (error as { code?: string })?.code ?? "EIO";
+
+/** The process table as pid to (parent, process group), or null where the platform cannot say. */
+async function codingProcessTable(): Promise<Map<number, { ppid: number; pgid: number }> | null> {
+	try {
+		if (process.platform === "linux") {
+			const table = new Map<number, { ppid: number; pgid: number }>();
+			for (const name of await fs.readdir("/proc")) {
+				if (!/^\d+$/.test(name)) continue;
+				try {
+					const stat = await fs.readFile(`/proc/${name}/stat`, "utf8");
+					const close = stat.lastIndexOf(")");
+					const fields = stat.slice(close + 2).split(" ");
+					table.set(Number(name), { ppid: Number(fields[1]), pgid: Number(fields[2]) });
+				} catch {}
+			}
+			return table;
+		}
+		const stdout = await new Promise<string>((resolve, reject) => execFile("ps", ["-eo", "pid=,ppid=,pgid="], { timeout: 10_000 }, (error, out) => (error ? reject(error) : resolve(out))));
+		const table = new Map<number, { ppid: number; pgid: number }>();
+		for (const line of stdout.split("\n")) {
+			const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
+			if (m) table.set(Number(m[1]), { ppid: Number(m[2]), pgid: Number(m[3]) });
+		}
+		return table;
+	} catch {
+		return null;
+	}
+}
+
+const codingAlive = (pid: number): boolean => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return codingCodeOf(error) === "EPERM";
+	}
+};
+const codingGroupAlive = (pgid: number): boolean => {
+	try {
+		process.kill(-pgid, 0);
+		return true;
+	} catch (error) {
+		return codingCodeOf(error) === "EPERM";
+	}
+};
+
+/** Pids whose working directory is inside `workReal`, where the platform can say; null where it cannot. */
+async function codingProcessesInDir(workReal: string): Promise<Set<number> | null> {
+	try {
+		if (process.platform === "linux") {
+			const found = new Set<number>();
+			for (const name of await fs.readdir("/proc")) {
+				if (!/^\d+$/.test(name)) continue;
+				try {
+					const cwd = await fs.readlink(`/proc/${name}/cwd`);
+					if (cwd === workReal || cwd.startsWith(`${workReal}/`)) found.add(Number(name));
+				} catch {}
+			}
+			return found;
+		}
+		const stdout = await new Promise<string>((resolve, reject) => execFile("lsof", ["-n", "-a", "-d", "cwd", "-Fn"], { timeout: 10_000 }, (error, out) => (error ? reject(error) : resolve(out))));
+		const found = new Set<number>();
+		let pid = 0;
+		for (const line of stdout.split("\n")) {
+			if (line.startsWith("p")) pid = Number(line.slice(1));
+			else if (line.startsWith("n") && pid > 0) {
+				const cwd = line.slice(1);
+				if (cwd === workReal || cwd.startsWith(`${workReal}/`)) found.add(pid);
+			}
+		}
+		return found;
+	} catch {
+		return null;
+	}
+}
+
+export class CodingWorkspaceEngine {
+	/** This boot's identity: a freeze taken by an earlier boot can never destroy here. */
+	readonly instanceId = randomUUID();
+	readonly #baseDir: string;
+	readonly #darwinChildEnv?: (source: Record<string, string | undefined>) => Record<string, string>;
+	readonly #sessions = new Map<string, { meta: CodingMeta; execs: Set<CodingRunningExec>; writes: number }>();
+	readonly #locks = new Map<string, Promise<void>>();
+
+	constructor(options: { baseDir: string; darwinChildEnv?: (source: Record<string, string | undefined>) => Record<string, string> }) {
+		this.#baseDir = path.resolve(options.baseDir);
+		this.#darwinChildEnv = options.darwinChildEnv;
+	}
+
+	/** Runs `fn` alone for this session: admission, mutation, quiesce and destroy can never overlap. */
+	async #withSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+		const previous = this.#locks.get(sessionId) ?? Promise.resolve();
+		let release!: () => void;
+		const mine = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const chain = previous.then(() => mine);
+		this.#locks.set(sessionId, chain);
+		await previous;
+		try {
+			return await fn();
+		} finally {
+			release();
+			if (this.#locks.get(sessionId) === chain) this.#locks.delete(sessionId);
+		}
+	}
+
+	#dir(sessionId: string): string {
+		if (!CODING_SESSION_ID.test(sessionId)) codingFail("EINVAL", `session id ${sessionId} is not a name a coding session may have`);
+		return path.join(this.#baseDir, sessionId);
+	}
+
+	#work(sessionId: string): string {
+		return path.join(this.#dir(sessionId), "work");
+	}
+
+	/** The cached session, loaded from its meta under the session lock; an unclosed ledger from a dead boot marks it uncertain. */
+	async #load(sessionId: string): Promise<CodingSessionState> {
+		this.#dir(sessionId);
+		const cached = this.#sessions.get(sessionId);
+		if (cached) return cached;
+		const metaFile = path.join(this.#dir(sessionId), "meta.json");
+		if (!existsSync(metaFile)) codingFail("session_not_found", `no such coding session ${sessionId}`);
+		const raw = JSON.parse(await fs.readFile(metaFile, "utf8")) as Partial<CodingMeta>;
+		const executions = Array.isArray(raw.executions) ? raw.executions : [];
+		const meta: CodingMeta = {
+			createdAt: typeof raw.createdAt === "number" ? raw.createdAt : Date.now(),
+			frozen: raw.frozen ?? null,
+			executions,
+			everSpawned: raw.everSpawned === true || executions.length > 0,
+			uncertain: raw.uncertain === true || executions.some((e) => e.endedAt === null),
+		};
+		const fresh = { meta, execs: new Set<CodingRunningExec>(), writes: 0 };
+		this.#sessions.set(sessionId, fresh);
+		return fresh;
+	}
+
+	async #save(sessionId: string, meta: CodingMeta): Promise<void> {
+		const dir = this.#dir(sessionId);
+		const tmp = path.join(dir, `meta-${randomUUID()}.tmp`);
+		await fs.writeFile(tmp, JSON.stringify(meta));
+		await fs.rename(tmp, path.join(dir, "meta.json"));
+	}
+
+	#checkFrozen(session: { meta: CodingMeta }, token?: string, writable = false): void {
+		const frozen = session.meta.frozen;
+		if (!frozen) return;
+		if (writable) codingFail("session_frozen", "the coding session is frozen for verified teardown");
+		if (!token || token !== frozen.token) codingFail("session_frozen", "the coding session is frozen for verified teardown");
+	}
+
+	async create(sessionId: string): Promise<CodingSessionInfo> {
+		return this.#withSession(sessionId, async () => {
+			const dir = this.#dir(sessionId);
+			await fs.mkdir(path.join(dir, "work"), { recursive: true });
+			await fs.mkdir(path.join(dir, "home"), { recursive: true });
+			await fs.mkdir(path.join(dir, "tmp"), { recursive: true });
+			if (!existsSync(path.join(dir, "meta.json"))) {
+				const meta: CodingMeta = { createdAt: Date.now(), frozen: null, executions: [], everSpawned: false, uncertain: false };
+				await this.#save(sessionId, meta);
+				this.#sessions.set(sessionId, { meta, execs: new Set(), writes: 0 });
+			} else {
+				// Idempotent reconciliation keeps the live session object: its running commands stay tracked.
+				await this.#load(sessionId);
+			}
+			const session = this.#sessions.get(sessionId)!;
+			return { sessionId, createdAt: session.meta.createdAt };
+		});
+	}
+
+	async listSessions(): Promise<CodingSessionInfo[]> {
+		await fs.mkdir(this.#baseDir, { recursive: true, mode: 0o700 });
+		const out: CodingSessionInfo[] = [];
+		for (const name of (await fs.readdir(this.#baseDir)).sort()) {
+			if (!CODING_SESSION_ID.test(name)) continue;
+			try {
+				const meta = JSON.parse(await fs.readFile(path.join(this.#baseDir, name, "meta.json"), "utf8")) as Partial<CodingMeta>;
+				if (typeof meta.createdAt === "number") out.push({ sessionId: name, createdAt: meta.createdAt });
+			} catch {
+				// A half-made session directory is not a session.
+			}
+		}
+		return out;
+	}
+
+	/** The real folder a relative path names, refusing anything that leaves the session through a symlink. The root itself is inside. */
+	async #resolve(sessionId: string, rel: string, followFinal: boolean): Promise<string> {
+		if (typeof rel !== "string" || rel.includes("\0")) codingFail("EINVAL", "invalid path");
+		let r = rel;
+		if (r === "/workspace") r = "";
+		else if (r.startsWith("/workspace/")) r = r.slice("/workspace/".length);
+		else if (r.startsWith("/")) codingFail("EACCES", `${rel} is outside the coding workspace`);
+		const parts = r.split("/").filter((p) => p !== "" && p !== ".");
+		const work = this.#work(sessionId);
+		const candidate = path.resolve(work, ...parts);
+		if (candidate !== work && !candidate.startsWith(`${work}${path.sep}`)) codingFail("EACCES", `${rel} is outside the coding workspace`);
+		const workReal = await fs.realpath(work).catch(() => work);
+		if (candidate === work) return candidate;
+		let existing = candidate;
+		for (;;) {
+			try {
+				const real = followFinal || existing !== candidate ? await fs.realpath(existing) : await fs.realpath(path.dirname(existing));
+				if (real !== workReal && !real.startsWith(`${workReal}${path.sep}`)) codingFail("EACCES", `${rel} escapes the coding workspace through a symlink`);
+				return candidate;
+			} catch (error) {
+				if (error instanceof CodingWorkspaceError) throw error;
+				if (codingCodeOf(error) !== "ENOENT") throw error;
+				const parent = path.dirname(existing);
+				if (parent === existing) return candidate;
+				existing = parent;
+			}
+		}
+	}
+
+	async #statOf(file: string): Promise<CodingDeviceStat> {
+		const link = await fs.lstat(file);
+		return { name: path.basename(file), type: link.isSymbolicLink() ? "symlink" : link.isDirectory() ? "dir" : "file", size: link.size, mode: link.mode, mtimeMs: link.mtimeMs };
+	}
+
+	stat(sessionId: string, rel: string, token?: string): Promise<CodingDeviceStat> {
+		return this.#withSession(sessionId, async () => {
+			const session = await this.#load(sessionId);
+			this.#checkFrozen(session, token);
+			return this.#statOf(await this.#resolve(sessionId, rel, false));
+		});
+	}
+
+	list(sessionId: string, rel: string, token?: string): Promise<CodingDeviceStat[]> {
+		return this.#withSession(sessionId, async () => {
+			const session = await this.#load(sessionId);
+			this.#checkFrozen(session, token);
+			const dir = await this.#resolve(sessionId, rel, true);
+			if (!(await fs.stat(dir)).isDirectory()) codingFail("ENOTDIR", `${rel} is not a directory`);
+			const out: CodingDeviceStat[] = [];
+			for (const name of (await fs.readdir(dir)).sort()) out.push(await this.#statOf(path.join(dir, name)));
+			return out;
+		});
+	}
+
+	read(sessionId: string, rel: string, offset: number, length: number, token?: string): Promise<{ data: string }> {
+		return this.#withSession(sessionId, async () => {
+			const session = await this.#load(sessionId);
+			this.#checkFrozen(session, token);
+			const file = await this.#resolve(sessionId, rel, true);
+			const handle = await fs.open(file, "r");
+			try {
+				if (!(await handle.stat()).isFile()) codingFail("EISDIR", `${rel} is not a file`);
+				const at = Math.max(0, Math.floor(offset) || 0);
+				const want = Math.max(0, Math.min(Math.floor(length) || 0, 1024 * 1024));
+				const buffer = Buffer.alloc(want);
+				const { bytesRead } = want === 0 ? { bytesRead: 0 } : await handle.read(buffer, 0, want, at);
+				return { data: buffer.subarray(0, bytesRead).toString("base64") };
+			} finally {
+				await handle.close();
+			}
+		});
+	}
+
+	write(sessionId: string, rel: string, offset: number, dataB64: string, options: { truncate?: boolean; mode?: number; token?: string }): Promise<void> {
+		return this.#withSession(sessionId, async () => {
+			const session = await this.#load(sessionId);
+			this.#checkFrozen(session, options.token, true);
+			if (rel === "" || rel === "/workspace") codingFail("EISDIR", `${rel} is the workspace directory`);
+			session.writes += 1;
+			try {
+				const file = await this.#resolve(sessionId, rel, true);
+				const data = Buffer.from(dataB64, "base64");
+				await fs.mkdir(path.dirname(file), { recursive: true });
+				const mode = options.mode === undefined ? undefined : options.mode & 0o777;
+				const handle = await fs.open(file, "r+", 0o644).catch(async (error) => {
+					if (codingCodeOf(error) !== "ENOENT") throw error;
+					return fs.open(file, "w", mode ?? 0o644);
+				});
+				try {
+					if (options.truncate === true) await handle.truncate(0);
+					const at = Math.max(0, Math.floor(offset) || 0);
+					if (data.length > 0) await handle.write(data, 0, data.length, at);
+					if (mode !== undefined) await handle.chmod(mode);
+				} finally {
+					await handle.close();
+				}
+			} finally {
+				session.writes -= 1;
+			}
+		});
+	}
+
+	remove(sessionId: string, rel: string, token?: string): Promise<void> {
+		return this.#withSession(sessionId, async () => {
+			const session = await this.#load(sessionId);
+			this.#checkFrozen(session, token, true);
+			if (rel === "" || rel === "/workspace") codingFail("EPERM", "the workspace root itself cannot be removed");
+			session.writes += 1;
+			try {
+				const file = await this.#resolve(sessionId, rel, false);
+				await fs.rm(file, { recursive: true });
+			} finally {
+				session.writes -= 1;
+			}
+		});
+	}
+
+	/** Alive processes the ledger and a directory scan can still see; `scanned` false means the platform could not say. */
+	async #scanAlive(sessionId: string, meta: CodingMeta): Promise<{ alive: number; scanned: boolean }> {
+		let alive = 0;
+		for (const entry of meta.executions) {
+			if (entry.pgid !== undefined && codingGroupAlive(entry.pgid)) alive += 1;
+			else if (entry.pid !== undefined && codingAlive(entry.pid)) alive += 1;
+			for (const pid of entry.descendants) if (codingAlive(pid)) alive += 1;
+		}
+		const workReal = await fs.realpath(this.#work(sessionId)).catch(() => this.#work(sessionId));
+		const inside = await codingProcessesInDir(workReal);
+		if (!inside) return { alive, scanned: false };
+		for (const pid of inside) if (pid !== process.pid) alive += 1;
+		return { alive, scanned: true };
+	}
+
+	async quiesce(sessionId: string): Promise<{ token: string; instanceId: string }> {
+		return this.#withSession(sessionId, async () => {
+			const session = await this.#load(sessionId);
+			if (session.meta.frozen) {
+				if (session.meta.frozen.instanceId === this.instanceId) return { token: session.meta.frozen.token, instanceId: this.instanceId };
+				codingFail("session_freeze_mismatch", "the coding session was frozen by another engine instance");
+			}
+			if (session.execs.size > 0 || session.writes > 0) codingFail("session_busy", "the coding session still has running commands or writes");
+			// Process groups going quiet is not proof on a host: a daemonized child keeps neither the group nor, within one poll gap, the process tree. Only a session nothing ever ran in, with clean scans, can be proven still.
+			const scan = await this.#scanAlive(sessionId, session.meta);
+			if (session.meta.uncertain || session.meta.everSpawned || !scan.scanned || scan.alive > 0) codingFail("quiesce_unverifiable", "this coding session cannot be proven free of running commands, so it is retained instead of being backed up and deleted");
+			const frozen: CodingFrozen = { token: randomUUID(), instanceId: this.instanceId, at: Date.now() };
+			session.meta = { ...session.meta, frozen };
+			await this.#save(sessionId, session.meta);
+			return { token: frozen.token, instanceId: frozen.instanceId };
+		});
+	}
+
+	async unfreeze(sessionId: string, token: string, instanceId?: string): Promise<void> {
+		return this.#withSession(sessionId, async () => {
+			let session: CodingSessionState;
+			try {
+				session = await this.#load(sessionId);
+			} catch (error) {
+				if (error instanceof CodingWorkspaceError && error.code === "session_not_found") return;
+				throw error;
+			}
+			const frozen = session.meta.frozen;
+			if (!frozen) codingFail("session_not_frozen", "the coding session is not frozen");
+			if (frozen.token !== token) codingFail("session_freeze_mismatch", "the freeze token does not match this coding session");
+			if (instanceId !== undefined && instanceId !== frozen.instanceId) codingFail("session_instance_mismatch", "the coding session belongs to another engine instance");
+			session.meta = { ...session.meta, frozen: null };
+			await this.#save(sessionId, session.meta);
+		});
+	}
+
+	async destroy(sessionId: string, options: { force?: boolean; safe?: boolean; token?: string; instanceId?: string } = {}): Promise<void> {
+		return this.#withSession(sessionId, async () => {
+			this.#dir(sessionId);
+			const dir = this.#dir(sessionId);
+			if (!existsSync(path.join(dir, "meta.json"))) return;
+			const session = await this.#load(sessionId);
+			if (options.safe === true) {
+				const frozen = session.meta.frozen;
+				if (!frozen) codingFail("session_not_frozen", "a safe destroy needs a freeze first");
+				if (!options.token || options.token !== frozen.token) codingFail("session_freeze_mismatch", "the freeze token does not match this coding session");
+				if (options.instanceId !== undefined && options.instanceId !== frozen.instanceId) codingFail("session_instance_mismatch", "the coding session belongs to another engine instance");
+				if (frozen.instanceId !== this.instanceId) codingFail("session_instance_mismatch", "the coding session was frozen by another engine instance; refusing to delete it");
+				if (session.meta.uncertain || session.meta.everSpawned) codingFail("quiesce_unverifiable", "this coding session cannot be proven free of running commands; refusing to delete it");
+				if (session.execs.size > 0 || session.writes > 0) codingFail("session_busy", "the coding session still has running commands or writes");
+				const scan = await this.#scanAlive(sessionId, session.meta);
+				if (!scan.scanned || scan.alive > 0) codingFail("quiesce_unverifiable", "this coding session cannot be proven free of running commands; refusing to delete it");
+			} else {
+				for (const exec of [...session.execs]) this.#kill(exec, "SIGTERM");
+				const deadline = Date.now() + 500;
+				while (session.execs.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+				for (const exec of [...session.execs]) this.#kill(exec, "SIGKILL");
+				const deadline2 = Date.now() + 300;
+				while (session.execs.size > 0 && Date.now() < deadline2) await new Promise((r) => setTimeout(r, 20));
+			}
+			await fs.rm(dir, { recursive: true, force: true });
+			this.#sessions.delete(sessionId);
+		});
+	}
+
+	#kill(exec: CodingRunningExec, signal: string): void {
+		const pid = exec.child.pid;
+		if (pid === undefined) return;
+		try {
+			process.kill(-pid, signal as NodeJS.Signals);
+		} catch {
+			try {
+				exec.child.kill(signal as NodeJS.Signals);
+			} catch {}
+		}
+	}
+
+	#childEnv(sessionId: string, extra?: Record<string, string>): Record<string, string> {
+		const dir = this.#dir(sessionId);
+		const scrubbed = Object.fromEntries(Object.entries(process.env).filter(([k, v]) => v !== undefined && !CODING_INTERNAL_ENV.has(k)));
+		const base = process.platform === "darwin" && this.#darwinChildEnv ? this.#darwinChildEnv(process.env) : scrubbed;
+		const clean: Record<string, string> = {};
+		// Env values name the workspace too (checkpoint's GIT_INDEX_FILE); each `:`-separated part maps like argv.
+		const work = this.#work(sessionId);
+		const hostValue = (value: string) =>
+			value
+				.split(":")
+				.map((part) => (part === "/workspace" ? work : part.startsWith("/workspace/") ? work + part.slice("/workspace".length) : part))
+				.join(":");
+		for (const [key, value] of Object.entries(extra ?? {}))
+			if (typeof value === "string" && !CODING_INTERNAL_ENV.has(key)) clean[key] = hostValue(value);
+		return { ...base, ...clean, HOME: path.join(dir, "home"), TMPDIR: path.join(dir, "tmp") };
+	}
+
+	#finish(sessionId: string, exec: CodingRunningExec, code: number | null, signal?: string): void {
+		if (exec.finished) return;
+		exec.finished = true;
+		if (exec.timer) clearTimeout(exec.timer);
+		if (exec.killTimer) clearTimeout(exec.killTimer);
+		if (exec.pollTimer) clearInterval(exec.pollTimer);
+		const session = this.#sessions.get(sessionId);
+		if (session) {
+			session.execs.delete(exec);
+			exec.entry.endedAt = Date.now();
+			// A command that ran under a freeze spends it: whatever it spawned cannot be proven gone, so the freeze no longer proves anything.
+			if (exec.frozenToken && session.meta.frozen?.token === exec.frozenToken) {
+				session.meta = { ...session.meta, frozen: null, uncertain: true };
+			}
+		}
+		for (const pending of exec.pending.splice(0)) exec.onEvent(pending);
+		const flush = (type: "stdout" | "stderr", text: string) => {
+			if (text) exec.onEvent({ type, data: text });
+		};
+		flush("stdout", exec.decOut.end());
+		flush("stderr", exec.decErr.end());
+		exec.onEvent({ type: "exit", code, ...(signal ? { signal } : {}), ...(exec.timedOut ? { timedOut: true } : {}) });
+		if (session) {
+			void this.#withSession(sessionId, async () => {
+				if (!existsSync(path.join(this.#dir(sessionId), "meta.json"))) return;
+				await this.#save(sessionId, session.meta);
+			}).catch(() => {});
+		}
+	}
+
+	/** Admits and spawns one command under the session lock, then streams it outside the lock until its one exit. */
+	async openExec(input: CodingExecInput, onEvent: (event: CodingExecEvent) => void): Promise<CodingExecHandle> {
+		if (!CODING_SESSION_ID.test(input.sessionId)) codingFail("EINVAL", `session id ${input.sessionId} is not a name a coding session may have`);
+		if (!Array.isArray(input.cmd) || input.cmd.length === 0 || input.cmd.some((c) => typeof c !== "string" || c === "")) codingFail("EINVAL", "cmd must be a non-empty argv");
+		if (input.stdin !== undefined && Buffer.byteLength(input.stdin) > CODING_MAX_STDIN_FRAME) codingFail("EINVAL", "stdin must arrive in frames, not in the exec request");
+		if (process.platform === "win32") codingFail("ENOSYS", "coding exec needs a POSIX host");
+		const sessionId = input.sessionId;
+		const exec = await this.#withSession(sessionId, async (): Promise<CodingRunningExec> => {
+			const session = await this.#load(sessionId);
+			this.#checkFrozen(session, input.quiesceToken);
+			const cwd = await this.#resolve(sessionId, input.cwd ?? "", true);
+			if (!(await fs.stat(cwd)).isDirectory()) codingFail("ENOTDIR", "cwd is not a directory");
+			// argv paths name the workspace (`/workspace/...`), like cwd does; the host process needs its own root.
+			const work = this.#work(sessionId);
+			const hostArgv = input.cmd.map((a) => (a === "/workspace" ? work : a.startsWith("/workspace/") ? work + a.slice("/workspace".length) : a));
+			const child = spawn(hostArgv[0]!, hostArgv.slice(1), { cwd, env: this.#childEnv(sessionId, input.env), detached: true, stdio: ["pipe", "pipe", "pipe"] });
+			const entry: CodingLedgerEntry = { pid: child.pid, pgid: child.pid, startedAt: Date.now(), endedAt: null, descendants: [] };
+			const running: CodingRunningExec = {
+				child,
+				entry,
+				...(session.meta.frozen && input.quiesceToken ? { frozenToken: input.quiesceToken } : {}),
+				paused: false,
+				pending: [],
+				pendingBytes: 0,
+				finished: false,
+				timedOut: false,
+				decOut: new StringDecoder("utf8"),
+				decErr: new StringDecoder("utf8"),
+				timer: undefined,
+				killTimer: undefined,
+				pollTimer: undefined,
+				onEvent,
+			};
+			session.execs.add(running);
+			const emit = (type: "stdout" | "stderr", text: string) => {
+				let rest = text;
+				while (rest.length > 0) {
+					let cut = Math.min(CODING_FRAME_CHARS, rest.length);
+					if (cut < rest.length) {
+						const code = rest.charCodeAt(cut - 1);
+						if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+					}
+					const piece = rest.slice(0, cut);
+					rest = rest.slice(cut);
+					if (running.paused || running.pending.length > 0) {
+						running.pending.push({ type, data: piece });
+						running.pendingBytes += Buffer.byteLength(piece);
+						if (running.pendingBytes > CODING_MAX_PENDING_BYTES) this.#kill(running, "SIGTERM");
+					} else onEvent({ type, data: piece });
+				}
+			};
+			const offer = (type: "stdout" | "stderr", chunk: Buffer) => emit(type, (type === "stdout" ? running.decOut : running.decErr).write(chunk));
+			child.stdout?.on("data", (chunk: Buffer) => offer("stdout", chunk));
+			child.stderr?.on("data", (chunk: Buffer) => offer("stderr", chunk));
+			child.on("error", (error) => {
+				onEvent({ type: "stderr", data: `failed to start ${input.cmd[0]}: ${error.message}\n` });
+				this.#finish(sessionId, running, null, codingCodeOf(error) === "ENOENT" ? "ENOENT" : "SIGKILL");
+			});
+			child.on("close", (code, signal) => this.#finish(sessionId, running, code, signal ?? undefined));
+			child.stdin?.on("error", () => {});
+			if (input.stdin !== undefined) child.stdin?.end(input.stdin);
+			const timeoutMs = Math.max(1, Math.floor(input.timeoutMs) || 120_000);
+			running.timer = setTimeout(() => {
+				running.timedOut = true;
+				this.#kill(running, "SIGTERM");
+				running.killTimer = setTimeout(() => this.#kill(running, "SIGKILL"), CODING_KILL_GRACE_MS);
+			}, timeoutMs);
+			running.timer.unref?.();
+			// Remember every descendant seen while the command runs, so a later scan can ask after each of them by pid.
+			running.pollTimer = setInterval(() => {
+				void (async () => {
+					if (running.finished || child.pid === undefined) return;
+					const table = await codingProcessTable();
+					if (!table) {
+						session.meta = { ...session.meta, uncertain: true };
+						return;
+					}
+					const children = new Map<number, number[]>();
+					for (const [pid, info] of table) {
+						const list = children.get(info.ppid) ?? [];
+						list.push(pid);
+						children.set(info.ppid, list);
+					}
+					const seen = new Set<number>([child.pid, ...entry.descendants]);
+					const stack = [child.pid, ...entry.descendants];
+					while (stack.length > 0) {
+						for (const kid of children.get(stack.pop()!) ?? []) {
+							if (!seen.has(kid)) {
+								seen.add(kid);
+								entry.descendants.push(kid);
+								stack.push(kid);
+							}
+						}
+					}
+				})().catch(() => {});
+			}, 25);
+			running.pollTimer.unref?.();
+			// Handlers are wired before this save: a command that exits at once must not lose its exit to the await.
+			session.meta = { ...session.meta, everSpawned: true, executions: [...session.meta.executions.slice(-64), entry] };
+			await this.#save(sessionId, session.meta);
+			return running;
+		});
+		return {
+			write: (data) => {
+				try {
+					exec.child.stdin?.write(data);
+				} catch {}
+			},
+			endStdin: () => {
+				try {
+					exec.child.stdin?.end();
+				} catch {}
+			},
+			setPaused: (paused) => {
+				if (exec.finished) return;
+				exec.paused = paused;
+				if (paused) {
+					exec.child.stdout?.pause();
+					exec.child.stderr?.pause();
+				} else {
+					for (const pending of exec.pending.splice(0)) exec.onEvent(pending);
+					exec.pendingBytes = 0;
+					exec.child.stdout?.resume();
+					exec.child.stderr?.resume();
+				}
+			},
+			abort: () => {
+				if (exec.finished) return;
+				this.#kill(exec, "SIGTERM");
+				if (!exec.killTimer) exec.killTimer = setTimeout(() => this.#kill(exec, "SIGKILL"), CODING_KILL_GRACE_MS);
+				try {
+					exec.child.stdin?.end();
+				} catch {}
+			},
+		};
+	}
+
+	/** Kills every running coding exec with escalation (the connection or the engine is going away); sessions and their files stay. */
+	close(): void {
+		for (const session of this.#sessions.values()) {
+			for (const exec of [...session.execs]) {
+				this.#kill(exec, "SIGTERM");
+				if (!exec.killTimer) exec.killTimer = setTimeout(() => this.#kill(exec, "SIGKILL"), CODING_KILL_GRACE_MS);
+			}
+		}
+	}
+}
+
+/**
  * One connection to the space: answers its calls, and carries DevTools
  * messages between it and the browsers, and the desktop's stream between it
  * and the person's app. The space has one DevTools connection for each
@@ -377,6 +1038,8 @@ export class Link {
 	readonly #channels = new Map<string, { id: number; browser: BrowserChannel; scope?: string; viewer?: boolean }>();
 	#next = 1;
 	readonly #screens = new Map<number, ScreenChannel>();
+	/** Open streamed coding execs by their channel, until each sends its one exit. */
+	readonly #codingExecs = new Map<number, CodingExecHandle>();
 	/** Active in-flight calls on this connection, keyed by call id, so cancel/abort/close can stop them immediately. */
 	readonly #inFlight = new Map<string, { readonly controller: AbortController; readonly op: string }>();
 	/** The files the space watches, whose changes go to it as `event` messages. */
@@ -390,7 +1053,7 @@ export class Link {
 
 	/** A message from the space: a call, which gets a reply, a DevTools message for the browser, or the person's input to the desktop. */
 	receive(raw: string): void {
-		let message: { type?: unknown; id?: unknown; op?: unknown; args?: unknown; channel?: unknown; data?: unknown };
+		let message: { type?: unknown; id?: unknown; op?: unknown; args?: unknown; channel?: unknown; data?: unknown; end?: unknown; paused?: unknown };
 		try {
 			message = JSON.parse(raw);
 		} catch {
@@ -421,6 +1084,21 @@ export class Link {
 			if (typeof message.data === "string") this.#screens.get(Number(message.channel))?.send(message.data);
 			return;
 		}
+		if (message.type === "ws_exec_in" || message.type === "ws_exec_pause" || message.type === "ws_exec_close") {
+			const handle = this.#codingExecs.get(Number(message.channel));
+			if (handle) {
+				if (message.type === "ws_exec_in") {
+					// Stdin arrives in bounded frames; an oversize frame is a protocol violation and is dropped, never written whole.
+					if (typeof message.data === "string" && Buffer.byteLength(message.data) <= 256 * 1024) handle.write(message.data);
+					if (message.end === true) handle.endStdin();
+				} else if (message.type === "ws_exec_pause") handle.setPaused(message.paused === true);
+				else {
+					this.#codingExecs.delete(Number(message.channel));
+					handle.abort();
+				}
+			}
+			return;
+		}
 		if (message.type !== "call" || typeof message.id !== "string" || typeof message.op !== "string") return;
 		const { id } = message;
 		this.#call(id, message.op, (message.args ?? {}) as Args).then(
@@ -439,6 +1117,8 @@ export class Link {
 
 	/** Cancels all in-flight calls and closes active agent browser channels on this connection. */
 	cancelActiveCalls(reason = "Stopped by user"): number {
+		for (const handle of this.#codingExecs.values()) handle.abort();
+		this.#codingExecs.clear();
 		let count = 0;
 		for (const active of [...this.#inFlight.values()]) {
 			active.controller.abort(new CallError(reason, "ECANCELED"));
@@ -452,6 +1132,8 @@ export class Link {
 
 	/** The space went away: DevTools and desktop streams close, supervised apps keep running, and on macOS Outposts in-flight calls are also aborted so shell process groups are cleaned up. */
 	close(): void {
+		for (const handle of this.#codingExecs.values()) handle.abort();
+		this.#codingExecs.clear();
 		if (this.#machine.cancelOnDisconnect) this.cancelActiveCalls("Connection closed");
 		for (const key of [...this.#channels.keys()]) this.#closeChannel(key);
 		for (const screen of this.#screens.values()) screen.close();
@@ -523,6 +1205,96 @@ export class Link {
 		const displays = this.#machine.displays;
 		if (!displays?.screenOf) throw new CallError(NO_DISPLAY, "ENOSYS");
 		return displays.screenOf(display);
+	}
+
+	/** One `coding_ws_*` file or lifecycle call on the coding engine; a computer without one refuses it as an older one would. */
+	async #codingCall(op: string, args: Args): Promise<unknown> {
+		const engine = this.#machine.codingWorkspaces;
+		if (!engine) throw new CallError(`This computer doesn't offer coding workspaces (${op}). Update pim-computer.`, "ENOSYS");
+		const sessionId = typeof args.sessionId === "string" ? args.sessionId : "";
+		const rel = typeof args.path === "string" ? args.path : "";
+		const token = typeof args.quiesceToken === "string" ? args.quiesceToken : undefined;
+		const instanceId = typeof args.instanceId === "string" ? args.instanceId : undefined;
+		try {
+			switch (op) {
+				case "coding_ws_create":
+					return await engine.create(sessionId);
+				case "coding_ws_list_sessions":
+					return await engine.listSessions();
+				case "coding_ws_stat":
+					return await engine.stat(sessionId, rel, token);
+				case "coding_ws_list":
+					return await engine.list(sessionId, rel, token);
+				case "coding_ws_read":
+					return await engine.read(sessionId, rel, Number(args.offset ?? 0), Number(args.length ?? 0), token);
+				case "coding_ws_write":
+					await engine.write(sessionId, rel, Number(args.offset ?? 0), typeof args.data === "string" ? args.data : "", { truncate: args.truncate === true, ...(typeof args.mode === "number" ? { mode: args.mode } : {}), token });
+					return null;
+				case "coding_ws_remove":
+					await engine.remove(sessionId, rel, token);
+					return null;
+				case "coding_ws_quiesce":
+					return await engine.quiesce(sessionId);
+				case "coding_ws_unfreeze":
+					if (!token) throw new CallError("quiesceToken must name the freeze to release", "EINVAL");
+					await engine.unfreeze(sessionId, token, instanceId);
+					return null;
+				case "coding_ws_destroy":
+					await engine.destroy(sessionId, { force: args.force === true, safe: args.safe === true, token, instanceId });
+					return null;
+				default:
+					throw new CallError(`This computer doesn't know the call ${op}. Update pim-computer.`, "ENOSYS");
+			}
+		} catch (error) {
+			if (error instanceof CodingWorkspaceError) throw new CallError(error.message, error.code);
+			throw error;
+		}
+	}
+
+	/**
+	 * Opens one streamed coding exec on the channel the space numbered and answers at once; output then
+	 * arrives as `ws_exec` frames until its one exit. The exec is registered with the local control plane
+	 * for as long as it runs, so the person's Stop kills its process group and nothing else.
+	 */
+	async #openCodingExec(args: Args): Promise<null> {
+		const engine = this.#machine.codingWorkspaces;
+		if (!engine) throw new CallError("This computer doesn't offer coding exec streams. Update pim-computer.", "ENOSYS");
+		const channel = Number(args.channel);
+		if (!Number.isInteger(channel) || channel < 1 || channel > 0xffffffff || this.#codingExecs.has(channel)) throw new CallError(`${String(args.channel)} isn't a channel for a new coding exec`, "EINVAL");
+		const cmd = Array.isArray(args.cmd) ? args.cmd.filter((c): c is string => typeof c === "string") : [];
+		if (cmd.length === 0) throw new CallError("cmd must be a non-empty argv", "EINVAL");
+		const input: CodingExecInput = {
+			sessionId: typeof args.sessionId === "string" ? args.sessionId : "",
+			cmd,
+			timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : 120_000,
+			...(typeof args.cwd === "string" ? { cwd: args.cwd } : {}),
+			...(args.env && typeof args.env === "object" && !Array.isArray(args.env) ? { env: args.env as Record<string, string> } : {}),
+			...(typeof args.stdin === "string" ? { stdin: args.stdin } : {}),
+			...(typeof args.quiesceToken === "string" ? { quiesceToken: args.quiesceToken } : {}),
+		};
+		const controller = new AbortController();
+		const taskId = `coding-exec-${channel}-${randomUUID().slice(0, 8)}`;
+		this.#machine.control?.registerTask({ taskId, capability: "exec", description: formatSummaryLine(`coding: ${cmd.join(" ")}`, 88), abort: controller, startedAt: Date.now() });
+		let handle: CodingExecHandle | undefined;
+		const onAbort = () => handle?.abort();
+		try {
+			handle = await engine.openExec(input, (event) => {
+				this.#send(JSON.stringify({ type: "ws_exec", channel, event }));
+				if (event.type === "exit") {
+					this.#codingExecs.delete(channel);
+					controller.signal.removeEventListener("abort", onAbort);
+					this.#machine.control?.clearTask(taskId);
+				}
+			});
+		} catch (error) {
+			this.#machine.control?.clearTask(taskId);
+			if (error instanceof CodingWorkspaceError) throw new CallError(error.message, error.code);
+			throw error;
+		}
+		controller.signal.addEventListener("abort", onAbort, { once: true });
+		if (controller.signal.aborted) handle.abort();
+		this.#codingExecs.set(channel, handle);
+		return null;
 	}
 
 	async #call(callId: string, op: string, args: Args): Promise<unknown> {
@@ -618,6 +1390,8 @@ export class Link {
 			return driver.call(args.tool, (args.arguments ?? {}) as Args, signal);
 		}
 		if (this.#machine.backend === "unkernel" && op.startsWith("app_")) throw new CallError("App backends are unsupported by the managed unkernel computer; use shell tools inside the guest.", "ENOSYS");
+		if (op === "coding_ws_exec_open") return this.#openCodingExec(args);
+		if (op.startsWith("coding_ws_")) return this.#codingCall(op, args);
 		if (op.startsWith("app_")) return appCall(this.#machine, op, args);
 		// The space times its round trip to here, for the Computer dialog.
 		if (op === "ping") return null;
@@ -4756,7 +5530,11 @@ async function main(): Promise<void> {
 		activeLink?.cancelActiveCalls("Engine shutting down");
 		control?.stopCurrentTasks(300);
 		killAllActiveExecs(300);
+		// The coding engine is made with the machine below; closing it here needs the variable it later fills, declared by then.
+		codingWorkspacesOnExit?.close();
 	};
+	const codingWorkspacesOnExitHolder: { current?: CodingWorkspaceEngine } = {};
+	const codingWorkspacesOnExit = { close: () => codingWorkspacesOnExitHolder.current?.close() };
 	if (isDarwin && ipcSocket && macosModule) {
 		macosBridge = new macosModule.MacOSOutpostBridgeClient({
 			ipcSocketPath: ipcSocket,
@@ -4829,10 +5607,14 @@ async function main(): Promise<void> {
 	// The built-in skills are fetched from the Pim and written into /workspace/skills whenever this connects, and the folder is watched for the index agents read.
 	const skills = new Skills(root, () => fetchShippedSkills(url!));
 	if (grantedRoots.length > 0) void skills.start();
+	// Coding sessions live beside this user (never inside a guest a managed computer delegates exec to), under a folder only this engine writes.
+	const codingWorkspaces = managed ? undefined : new CodingWorkspaceEngine({ baseDir: process.env.PIM_CODING_WORKSPACE_DIR ?? path.join(os.homedir(), ".pim", "coding-workspaces"), ...(controlModule ? { darwinChildEnv: (source: Record<string, string | undefined>) => controlModule.buildDarwinChildEnv(source) } : {}) });
+	codingWorkspacesOnExitHolder.current = codingWorkspaces;
 	const machine: Machine = {
 		root,
 		skills,
 		...(control ? { control } : {}),
+		...(codingWorkspaces ? { codingWorkspaces } : {}),
 		...(macosBridge
 			? {
 					cancelOnDisconnect: true,
@@ -4879,9 +5661,12 @@ async function main(): Promise<void> {
 					headless: control.headless,
 					availability: control.availability(),
 					epoch: control.epoch,
-					capabilities: control.capabilities(),
 				}
 			: {}),
+		capabilities: {
+			...(control ? control.capabilities() : {}),
+			coding_ws: codingWorkspaces ? { status: "enabled" } : { status: "unsupported", reason: "Coding workspaces run in the host pim-computer, not in a managed guest" },
+		},
 	});
 	const logRun = (message: string) => {
 		if (message.startsWith('{"type":"call"') && message.includes('"op":"exec"')) {

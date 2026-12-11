@@ -6,7 +6,7 @@ import { pageTranscript, transcriptOutput } from "@pim/coding/transcript";
 import type { TranscriptMessage } from "@pim/shared/transcript";
 import { museModelProblem } from "@pim/shared/harnesses";
 import { type Actor, Authz, assertCapability, assertPushBranch, repoName, type Permission } from "./authz";
-import { type ComputeHandle, type ComputeProvider, type QuiesceHandle } from "./compute";
+import { resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type QuiesceHandle } from "./compute";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
 import { type Db, type Queryable, type Row, scopedDb, tx } from "./db";
 import { ForbiddenError, ForgeError, LeaseLostError } from "./errors";
@@ -166,9 +166,11 @@ export class Forge {
 		if (typeof req.operationId !== "string" || !req.operationId || req.operationId.length > 200) throw new ForgeError("invalid", "A coding thread needs an operationId");
 		if (!repoName(req.repo)) throw new ForgeError("invalid", `Not a repository: ${req.repo}`);
 		if (harness === "amp" && ((req.pool && req.pool !== "orbs") || (req.provider && !["orbs", "amp-http"].includes(req.provider)))) throw new ForgeError("invalid", "Amp threads run in orbs, not in a pool");
-		// Pinned to a pool by id, or to a provider's first usable pool.
-		const pool = harness === "amp" ? undefined : (req.pool ?? (req.provider ? ((await this.c.scheduler.choosePool({ provider: req.provider })) ?? undefined) : undefined));
+		// Pinned to a pool by id, or to a provider's first usable pool. An outpost pool belongs to its owner: another person's pool is refused here, before any placement is persisted.
+		const pool = harness === "amp" ? undefined : (req.pool ?? (req.provider ? ((await this.c.scheduler.choosePool({ provider: req.provider, ownerId: actor.ownerId, allowOutpost: req.provider === "outpost" })) ?? undefined) : undefined));
 		if (harness !== "amp" && !req.pool && req.provider && !pool) throw new ForgeError("invalid", `No usable sandbox pool of provider ${req.provider}`);
+		const destination = pool ? await this.c.scheduler.poolDestination(pool) : null;
+		if (destination?.ownerId && destination.ownerId !== actor.ownerId) throw new ForgeError("invalid", `Pool ${pool} is another person's outpost and cannot run your thread`);
 		// Permission first (a person without a grant learns that, not what the deployment lacks), then whether the deployment can run it at all.
 		await this.c.authz.check(actor, "coding:start", { repo: req.repo, pool: harness === "amp" ? null : (pool ?? null) });
 		// The model is always named: a thread never starts on whatever its harness or the deployment would pick.
@@ -177,12 +179,15 @@ export class Forge {
 		const museProblem = harness === "muse" ? museModelProblem(profile.model) : null;
 		if (museProblem) throw new ForgeError("invalid", museProblem);
 		await assertCapability(this.c.db, harness, this.c.ampConfigured, pool);
-		await tx(this.c.db, (q) => this.c.scheduler.checkQuota(q, actor.ownerId, actor.tenantId ?? null, { startingWorkspaceThread: false }));
+		// Hosted compute-time quotas do not apply on the person's own outpost (its pool row is the authority); spend limits still do.
+		const onOutpost = !!destination?.enabled && destination.provider === "outpost" && destination.computerId !== null && destination.ownerId === actor.ownerId;
+		await tx(this.c.db, (q) => this.c.scheduler.checkQuota(q, actor.ownerId, actor.tenantId ?? null, { startingWorkspaceThread: false, compute: !onOutpost }));
 		const parent = req.parent ? (await this.own(actor, req.parent)).threadId : null;
 		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: req.repo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile, limits: parent ? { parent } : null });
 		if (created) {
 			await this.c.store.locked(thread.threadId, async (q) => {
-				if (pool) await this.c.store.patch(q, thread.threadId, { placement: { pool } });
+				// The destination (pool, provider and, on an outpost, which paired computer) is persisted before the start input is queued, so every later step runs where the thread was placed.
+				if (pool) await this.c.store.patch(q, thread.threadId, { placement: { pool, provider: destination?.provider ?? req.provider ?? "", ...(destination?.computerId ? { computerId: destination.computerId } : {}) } });
 				if (harness !== "amp") await this.c.store.enqueueInbox(q, thread.threadId, req.operationId, "start", { prompt: req.task });
 				await this.c.store.emit(q, "projection", `created:${thread.threadId}`, thread.threadId, { type: "coding.created", threadId: thread.threadId, harness });
 			});
@@ -761,6 +766,9 @@ export class Forge {
 	async teardownCompute(actor: Actor, ref: string, o: { discardUnsaved?: boolean } = {}): Promise<void> {
 		const initial = await this.own(actor, ref);
 		if (!initial.workspaceRef || !this.c.compute || initial.computeTornDownAt) return;
+		// An outpost workspace is the person's own persistent files: without an explicit discard, teardown leaves them exactly where they are.
+		const discardWanted = o.discardUnsaved === true || initial.provisioning?.discardUnsaved === true;
+		if (!discardWanted && initial.placement?.pool && (await this.c.scheduler.isOutpostPool(initial.placement.pool, initial.ownerId, initial.placement.computerId))) return;
 		const compute = this.c.compute;
 
 		const holder = `teardown-${randomUUID()}`;
@@ -832,11 +840,13 @@ export class Forge {
 			} else {
 				if (!gate.discard) {
 					assertLease();
-					if (!compute.quiesce || !compute.destroySafe) {
+					// Judged on this workspace's own provider, not on an unrelated backend sharing the routed compute.
+					const exact = resolveComputeForHandle(compute, handle);
+					if (!exact?.quiesce || !exact.destroySafe) {
 						throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining workspace", false);
 					}
 					try {
-						quiesce = await compute.quiesce(handle);
+						quiesce = await exact.quiesce(handle);
 						quiesceHandle = handle;
 					} catch (error) {
 						if (error instanceof WorkspaceBusyError) {
@@ -912,7 +922,9 @@ export class Forge {
 				await compute.destroy(handle);
 			} else {
 				try {
-					await compute.destroySafe!(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
+					const exact = resolveComputeForHandle(compute, handle);
+					if (!exact?.destroySafe) throw new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace destruction; retaining workspace", false);
+					await exact.destroySafe(handle, { token: intent.quiesceToken, ...(intent.instanceId ? { instanceId: intent.instanceId } : {}) });
 				} catch (error) {
 					if (error instanceof WorkspaceBusyError && error.code === "session_not_frozen") {
 						await this.c.store.locked(initial.threadId, async (q, cur) => {
@@ -940,7 +952,7 @@ export class Forge {
 		} finally {
 			clearInterval(renewTimer);
 			if (quiesce && quiesceHandle && !committedDestroy) {
-				await compute.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
+				await resolveComputeForHandle(compute, quiesceHandle)?.unfreeze?.(quiesceHandle, quiesce).catch(() => {});
 			}
 			if (enteredQuiescing && quiesceGen !== null) {
 				await this.c.store

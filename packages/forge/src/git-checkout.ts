@@ -13,7 +13,7 @@ import {
 	normalizeRepoPath,
 	verifyGitBundleBytes,
 } from "./autosave-policy";
-import { type ComputeProvider, type ComputeHandle } from "./compute";
+import { resolveComputeForHandle, type ComputeProvider, type ComputeHandle } from "./compute";
 import { repoName } from "./authz";
 import { ForgeError } from "./errors";
 import { type ThreadRow } from "./store";
@@ -38,9 +38,25 @@ export type CheckoutReadyMarker = {
 	completedAt: number;
 };
 
+/**
+ * A `rev-parse --git-dir` answer as a workspace path. Relative answers resolve under `repoDir`;
+ * absolute answers are kept only when they already live under it (the cloud backends, whose paths
+ * are the workspace's own). An outpost answers with its host's absolute path, which no workspace
+ * API may use, so a plain clone's `<repoDir>/.git` stands in instead.
+ */
+export const workspaceGitDir = (repoDir: string, out: string): string => {
+	const trimmed = out.trim();
+	if (!trimmed) return "";
+	if (!trimmed.startsWith("/")) return `${repoDir.replace(/\/$/, "")}/${trimmed.replace(/^\.\//, "")}`;
+	return trimmed.startsWith(`${repoDir.replace(/\/$/, "")}/`) ? trimmed : `${repoDir.replace(/\/$/, "")}/.git`;
+};
+
 /** Where the checkout is in the sandbox of `handle`: `repoDir` when one is given, else `repo` under the workspace's own root (`workspaceRoot`). */
 export async function repoDirOf(compute: ComputeProvider, handle: ComputeHandle, repoDir?: string): Promise<string> {
-	return repoDir ?? `${workspaceRoot(await compute.workspace?.(handle))}/repo`;
+	if (repoDir) return repoDir;
+	// The handle's own provider names the root; a provider without a workspace keeps the default root.
+	const exact = resolveComputeForHandle(compute, handle);
+	return `${workspaceRoot(exact?.workspace ? await exact.workspace(handle) : undefined)}/repo`;
 }
 
 /**
@@ -93,8 +109,9 @@ const SHA40 = /^[0-9a-f]{40}$/i;
  */
 export async function refreshGitCredentials(d: CheckoutDeps, thread: ThreadRow, handle: ComputeHandle): Promise<string> {
 	const name = repoName(thread.repo);
-	if (!name || !d.compute.workspace) throw new ForgeError("invalid", `Not a repository: ${thread.repo}`);
-	const ws = await d.compute.workspace(handle);
+	const exact = resolveComputeForHandle(d.compute, handle);
+	if (!name || !exact?.workspace) throw new ForgeError("invalid", `Not a repository: ${thread.repo}`);
+	const ws = await exact.workspace(handle);
 	const url = `${d.publicUrl.replace(/\/$/, "")}/api/coding/git/${name}.git`;
 	const token =
 		typeof d.credentials.mintLiveGitToken === "function"
@@ -254,7 +271,7 @@ export async function prepareCheckout(
 	restore?: AutosaveRestorePlan | (() => Promise<AutosaveRestorePlan | null>) | null,
 ): Promise<void> {
 	const url = await refreshGitCredentials(d, thread, handle);
-	const ws = await d.compute.workspace!(handle);
+	const ws = await resolveComputeForHandle(d.compute, handle)!.workspace!(handle);
 	const root = workspaceRoot(ws);
 	const repoDir = `${root}/repo`;
 	const delays = d.retryDelaysMs ?? GIT_RETRY_DELAYS_MS;
@@ -421,8 +438,8 @@ export async function prepareCheckout(
 		await restoreBundleIntoCheckout(d, ws, thread, handle, root, repoDir, plan, null, { freshCloneHead });
 	}
 
-	const gitDirRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--absolute-git-dir"], { cwd: root });
-	const gitDir = gitDirRes.code === 0 && gitDirRes.stdout.trim() ? gitDirRes.stdout.trim() : `${repoDir}/.git`;
+	const gitDirRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--git-dir"], { cwd: root });
+	const gitDir = gitDirRes.code === 0 && gitDirRes.stdout.trim() ? workspaceGitDir(repoDir, gitDirRes.stdout) : `${repoDir}/.git`;
 	await writeReadyMarker(gitDir, plan);
 }
 
@@ -478,8 +495,8 @@ export async function restoreBundleIntoCheckout(
 	}
 
 	// Stage restore bundle and verification index inside `.git/` so they never appear as untracked files in the working tree (even when `stageRoot === repoDir`).
-	const gitDirRes = await exec(["git", "-C", repoDir, "rev-parse", "--absolute-git-dir"]);
-	const gitDir = gitDirRes.code === 0 ? gitDirRes.stdout.trim() : "";
+	const gitDirRes = await exec(["git", "-C", repoDir, "rev-parse", "--git-dir"]);
+	const gitDir = gitDirRes.code === 0 ? workspaceGitDir(repoDir, gitDirRes.stdout) : "";
 	const restoreOpId = randomBytes(6).toString("hex");
 	const restoreStageDir = gitDir ? `${gitDir}/pim-restore-${restoreOpId}` : stageRoot;
 	const bundle = `${restoreStageDir}/.pim-restore.bundle`;

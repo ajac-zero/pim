@@ -187,4 +187,26 @@ describe("ForgeScheduler on PostgreSQL", () => {
 		expect((await s.pool.query("select ended_at is not null as ended, reason from pim_forge.forge_compute_usage where thread_id = $1", [loginKey("ned", "claude-code")])).rows[0]).toEqual({ ended: true, reason: "session_limit" });
 		expect(SESSION_CAP_GRACE_MS).toBeGreaterThan(0);
 	});
+
+	it("keeps an owner's outpost pool theirs: choice and admission refuse another person", async () => {
+		// A fresh owner: "ada" is already at her concurrency quota from the tests above, in this shared database.
+		await s.scheduler.upsertPool({ poolId: "outpost-cy-pc", provider: "outpost", size: 1, ownerId: "cy", computerId: "pc-cy" });
+		expect(await s.scheduler.poolDestination("outpost-cy-pc")).toMatchObject({ provider: "outpost", ownerId: "cy", computerId: "pc-cy" });
+		// Auto-placement by provider finds it for its owner and never for anyone else, but only when outposts are explicitly allowed: a default hosted choice never lands on a personal machine.
+		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "cy", allowOutpost: true })).toBe("outpost-cy-pc");
+		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "cy" })).toBeNull();
+		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "bo", allowOutpost: true })).toBeNull();
+		expect(await s.scheduler.choosePool({ ownerId: "bo" })).not.toBe("outpost-cy-pc");
+		expect(await s.scheduler.choosePool({ ownerId: "cy" })).not.toBe("outpost-cy-pc");
+		// A null-owned outpost row never bypasses: not busy admission, not the outpost predicate.
+		await s.scheduler.upsertPool({ poolId: "outpost-null", provider: "outpost", size: 1, ownerId: null, computerId: "pc-null" });
+		expect(await s.scheduler.isOutpostPool("outpost-null", "cy")).toBe(false);
+		expect(await s.scheduler.admit(await thread("cy"), "outpost-null", "cy")).toMatchObject({ kind: "unhealthy" });
+		expect(await s.scheduler.slots("outpost-null")).toEqual([]);
+		// Admission re-checks the binding even when a thread was aimed at the pool directly.
+		const b = await thread("bo");
+		expect(await s.scheduler.admit(b, "outpost-cy-pc", "bo")).toMatchObject({ kind: "unhealthy" });
+		const c = await thread("cy");
+		expect((await s.scheduler.admit(c, "outpost-cy-pc", "cy")).kind).toBe("slot");
+	});
 });

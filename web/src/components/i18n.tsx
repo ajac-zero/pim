@@ -1973,6 +1973,12 @@ const translations = {
     codingBudgetHint:
       "The most it spends on its model; no limit if empty. Codex, Antigravity, Muse Code and Amp report no cost, so it isn't enforced for them.",
     codingBudgetInvalid: "Enter an amount above zero.",
+    codingDestination: "Runs on",
+    codingDestinationHint: "Pim's own coding machines, or your paired Outpost.",
+    codingDestinationAutomatic: "Automatic (first available)",
+    codingOutpostReady: "ready",
+    codingOutpostTrustedHint:
+      "On {name} the thread runs as your user, in a folder of its own. That folder keeps sessions apart; it is not isolation from your account.",
     codingTask: "Task",
     codingTaskPlaceholder: "Fix the flaky date test",
     codingTaskMissing: "Say what the thread should do.",
@@ -2045,6 +2051,11 @@ const translations = {
     codingReasonTimeout: "It ran past its time limit.",
     codingReasonStalled:
       "It made no progress for a long while, so it was stopped. Continue to go on.",
+    codingReasonWorkspaceRetained:
+      "This thread's workspace is retained where it ran: backed up, but not deleted, because Pim cannot prove nothing is still running there. Continue the thread to run there again, or discard the workspace below.",
+    codingDiscardWorkspace: "Discard workspace",
+    codingDiscardConfirm:
+      "Archive this thread and delete its workspace where it ran? Anything in it that was not backed up is lost for good. Its backups stay.",
     codingHarnessHint:
       "Pi uses this space's models. Claude Code, Codex and Antigravity use your own Claude, ChatGPT or Google AI subscription; Muse Code uses your Meta account or an API key; Mistral Vibe and Amp use an API key of yours.",
     codingConnectTitle: "Connect {harness}",
@@ -4183,6 +4194,13 @@ const translations = {
     codingBudgetHint:
       "Lo máximo que gasta en su modelo; sin límite si está vacío. Codex, Antigravity, Muse Code y Amp no informan de su coste, así que no se aplica a ellos.",
     codingBudgetInvalid: "Escribe una cantidad mayor que cero.",
+    codingDestination: "Se ejecuta en",
+    codingDestinationHint:
+      "Las máquinas de código de Pim, o tu Outpost emparejado.",
+    codingDestinationAutomatic: "Automático (la primera disponible)",
+    codingOutpostReady: "listo",
+    codingOutpostTrustedHint:
+      "En {name} el hilo se ejecuta como tu usuario, en su propia carpeta. Esa carpeta separa las sesiones; no es aislamiento de tu cuenta.",
     codingTask: "Tarea",
     codingTaskPlaceholder: "Arregla la prueba de fechas inestable",
     codingTaskMissing: "Di qué debe hacer el hilo.",
@@ -4256,6 +4274,11 @@ const translations = {
     codingReasonTimeout: "Superó su tiempo límite.",
     codingReasonStalled:
       "No avanzó durante un buen rato, así que se detuvo. Continúa para seguir.",
+    codingReasonWorkspaceRetained:
+      "El espacio de trabajo de este hilo se conserva donde se ejecutó: con copia de seguridad, pero sin borrar, porque Pim no puede probar que no siga corriendo nada ahí. Continúa el hilo para seguir ahí, o descarta el espacio de trabajo abajo.",
+    codingDiscardWorkspace: "Descartar espacio de trabajo",
+    codingDiscardConfirm:
+      "¿Archivar este hilo y borrar su espacio de trabajo donde se ejecutó? Todo lo que no tenga copia se pierde para siempre. Sus copias se quedan.",
     codingHarnessHint:
       "Pi usa los modelos de este espacio. Claude Code, Codex y Antigravity usan tu propia suscripción de Claude, ChatGPT o Google AI; Muse Code usa tu cuenta de Meta o una clave de API; Mistral Vibe y Amp usan una clave de API tuya.",
     codingConnectTitle: "Conectar {harness}",

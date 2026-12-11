@@ -622,6 +622,25 @@ real("the default agent host", () => {
 		const second = (await d.stack.admin.query("SELECT thread_id FROM pim_forge.forge_threads WHERE owner_id = $1 AND task = 'A second one'", [ownerId])).rows[0].thread_id as string;
 		await say("end it", toolUse(fauxToolCall("coding_stop", { thread: second, archive: true })));
 		expect(JSON.parse((await results("coding_stop")).at(-1)!)).toEqual({ thread_id: second, status: "archived", workspace_retained: true });
+		// A scoped call (bound to one outpost) against this cloud thread is refused at the tool boundary on the
+		// canonical ref — thread_id alone included — before anything runs or mutates; execution tools fail
+		// closed on the unconnected fabricated device first, and equally mutate nothing.
+		const fakeScope = { outpostId: "pc-fake-mac", incarnation: "inc-fake-1", label: "Fake Mac" };
+		const inboxCount = async (t: string) => Number((await d.stack.admin.query("SELECT count(*) c FROM pim_forge.forge_inbox WHERE thread_id = $1", [t])).rows[0].c);
+		await say("scoped inspect by thread_id", toolUse(fauxToolCall("coding_inspect", { thread_id: id, __outpost: fakeScope })));
+		expect((await results("coding_inspect")).at(-1)).toMatch(/placed in the cloud, not on the outpost this scope is bound to/);
+		await say("scoped commands with disagreeing spellings", toolUse(fauxToolCall("coding_commands", { thread_id: id, thread: second, __outpost: fakeScope })));
+		expect((await results("coding_commands")).at(-1)).toMatch(/name different coding threads/);
+		const inboxBefore = await inboxCount(id);
+		await say("scoped steer by thread_id", toolUse(fauxToolCall("coding_steer", { thread_id: id, text: "scoped steer must not land", __outpost: fakeScope })));
+		expect((await results("coding_steer")).at(-1)).toMatch(/no longer connected as it was when this was asked/);
+		expect(await inboxCount(id)).toBe(inboxBefore);
+		await say("scoped pull request grant", toolUse(fauxToolCall("coding_steer", { thread_id: id, update_pull_request: 57, __outpost: fakeScope })));
+		expect((await results("coding_steer")).at(-1)).toMatch(/no longer connected as it was when this was asked/);
+		expect((await d.stack.admin.query("SELECT pull_request_grant FROM pim_forge.forge_threads WHERE thread_id = $1", [id])).rows[0].pull_request_grant).toBeNull();
+		await say("scoped steer with disagreeing spellings", toolUse(fauxToolCall("coding_steer", { thread_id: id, thread: second, text: "must not land either", __outpost: fakeScope })));
+		expect((await results("coding_steer")).at(-1)).toMatch(/no longer connected as it was when this was asked|name different coding threads/);
+		expect(await inboxCount(id)).toBe(inboxBefore);
 		// A person's push, pull request and merge are their own act (the app's routes, gated by their own permissions): an agent has no tool for any of them.
 		const registered = ((await import("../src/agent-tools.ts")).pimExtensions({ ownerId: "o_".padEnd(28, "0"), partitionId: "", runtime: {} } as never, []).flatMap((e) => e.tools ?? []) as unknown as { name: string }[]).map((t) => t.name);
 		expect(registered.filter((n) => /^coding_/.test(n)).sort()).toEqual(["coding_commands", "coding_discard_workspace", "coding_inspect", "coding_interrupt", "coding_run_check", "coding_start", "coding_steer", "coding_stop"]);

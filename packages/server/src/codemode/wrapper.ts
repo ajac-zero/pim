@@ -26,7 +26,7 @@ export const PUBLIC_LIST_OUTPOSTS = "listOutposts";
 const OUTPOST_METHODS = Object.keys(OUTPOST_METHOD_TO_TOOL);
 
 /** `mac.coding.<method>` names, as host methods: each becomes the matching `coding_*` tool call with the scope's captured device identity attached. */
-const CODING_METHODS = ["start", "steer", "interrupt", "runCheck", "commands", "status"];
+const CODING_METHODS = ["start", "steer", "interrupt", "runCheck", "commands", "status", "stop", "discardWorkspace"];
 
 /** Host method name for a coding handle method (`codingStart`, …), shared with the engine's translation. */
 export const codingHostMethod = (method: string): string => `coding${method[0]!.toUpperCase()}${method.slice(1)}`;
@@ -85,7 +85,7 @@ function buildHeader(): string {
 		`  const proxy = new Proxy(handle, {`,
 		`    get(obj, prop, receiver) {`,
 		`      if (typeof prop !== "string" || prop in obj || prop in Object.prototype || prop === "then" || prop === "toJSON") return Reflect.get(obj, prop, receiver);`,
-		`      throw new TypeError("outpost." + prop + " does not exist. Available methods: " + __pimMethods.join(", ") + ", coding.start, coding.steer, coding.interrupt, coding.runCheck, coding.commands, coding.status.");`,
+		`      throw new TypeError("outpost." + prop + " does not exist. Available methods: " + __pimMethods.join(", ") + ", coding.start, coding.steer, coding.interrupt, coding.runCheck, coding.commands, coding.status, coding.stop, coding.discardWorkspace.");`,
 		`    }`,
 		`  });`,
 		`  return await fn(proxy);`,

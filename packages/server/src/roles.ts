@@ -389,7 +389,8 @@ export function internalForgeCodingHandler(parts: Pick<ForgeParts, "forge">): Pa
 				send(res, 200, { diff: await scoped.diff(who, ref, { since: body.since, head: body.head }) });
 			} else {
 				if (!Array.isArray(body.command) || !body.command.length || body.command.some((c: unknown) => typeof c !== "string")) throw new ForgeError("invalid", "command must be a non-empty array of strings");
-				send(res, 200, { run: await scoped.runTests(who, ref, body.command) });
+				if (body.expectedComputerId !== undefined && typeof body.expectedComputerId !== "string") throw new ForgeError("invalid", "expectedComputerId must be a string");
+				send(res, 200, { run: await scoped.runTests(who, ref, body.command, body.expectedComputerId ? { expectedComputerId: body.expectedComputerId } : {}) });
 			}
 		} catch (error) {
 			const status = httpStatus(error);

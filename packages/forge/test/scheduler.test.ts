@@ -209,4 +209,51 @@ describe("ForgeScheduler on PostgreSQL", () => {
 		const c = await thread("cy");
 		expect((await s.scheduler.admit(c, "outpost-cy-pc", "cy")).kind).toBe("slot");
 	});
+
+	it("serializes release against acquire on the pool lock: a held operation is never left slotless, and twin releases neither strand nor free a live slot", async () => {
+		await s.scheduler.upsertPool({ poolId: "p-lock", provider: "local", size: 1 });
+		const a = await thread("locky");
+		const first = await s.scheduler.tryAcquireExecution(a, "p-lock", "locky", null, "check");
+		expect(first).toMatchObject({ held: true, acquiredSlot: true });
+		expect(await s.scheduler.slots("p-lock")).toEqual([a]);
+
+		// Deterministic barrier: an outside transaction holds the pool's advisory lock. Every admission change
+		// (release included) must wait behind it; an unlocked release would complete here and could strand the
+		// racing acquire as a held operation with no slot.
+		const client = await s.pool.connect();
+		try {
+			await client.query("begin");
+			await client.query("select pg_advisory_xact_lock(hashtext($1))", ["forge_pool:p-lock"]);
+			const release = s.scheduler.releaseOperation(first.operationId);
+			const acquire = s.scheduler.tryAcquireExecution(a, "p-lock", "locky", null, "check");
+			const settled = await Promise.race([
+				Promise.allSettled([release, acquire]).then(() => "settled"),
+				new Promise<string>((r) => setTimeout(() => r("pending"), 500)),
+			]);
+			expect(settled).toBe("pending");
+			await client.query("commit");
+			const [, second] = await Promise.all([release, acquire]);
+			// Whichever Pg ran first, the surviving held operation owns the slot: never held-without-slot.
+			expect(second.held).toBe(true);
+			expect(await s.scheduler.slots("p-lock")).toEqual([a]);
+			expect(Number((await s.pool.query("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [a])).rows[0].c)).toBe(1);
+
+			// Two overlapping operations, released at the same moment behind the same barrier: the slot frees
+			// exactly when the last one lands, whichever order the lock grants.
+			const third = await s.scheduler.tryAcquireExecution(a, "p-lock", "locky", null, "check");
+			expect(third).toMatchObject({ held: true, acquiredSlot: false });
+			await client.query("begin");
+			await client.query("select pg_advisory_xact_lock(hashtext($1))", ["forge_pool:p-lock"]);
+			const both = Promise.all([s.scheduler.releaseOperation(second.operationId), s.scheduler.releaseOperation(third.operationId)]);
+			const settled2 = await Promise.race([both.then(() => "settled"), new Promise<string>((r) => setTimeout(() => r("pending"), 500))]);
+			expect(settled2).toBe("pending");
+			await client.query("commit");
+			await both;
+			expect(await s.scheduler.slots("p-lock")).toEqual([]);
+			expect(Number((await s.pool.query("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [a])).rows[0].c)).toBe(0);
+		} finally {
+			await client.query("rollback").catch(() => {});
+			client.release();
+		}
+	});
 });

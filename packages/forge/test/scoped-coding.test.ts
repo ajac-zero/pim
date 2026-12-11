@@ -318,6 +318,73 @@ describe("scoped coding destinations, placement and command telemetry", () => {
 		expect((await s.forge.discardWorkspace(ada, second.threadId)).workspace).toBe("discarded");
 	});
 
+	it("archive from another Forge instance during a long check stops the process before freeing admission, and retains the workspace", async () => {
+		const { threadId } = await s.forge.start(ada, startReq(`archive-during-check-${++n}`, { harness: "claude-code" }));
+		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "ok" }]) } }).step(threadId);
+		const row = (await s.store.get(threadId))!;
+		await s.sandboxes.exec(row.workspaceRef, ["sh", "-c", "printf precious > keep.txt"]);
+
+		// The check runs on one Forge instance; a different instance archives. Only the durable cancel
+		// generation connects them (the archiver cannot abort the checker's signal directly).
+		const checker = s.forgeWith({});
+		const archiver = s.forgeWith({});
+		const check = checker.runCheck(ada, threadId, ["sh", "-c", "sleep 3 && printf done > marker.txt"]);
+		const running = async () => (await checker.commands(ada, threadId, { status: "running" })).commands.some((c) => c.kind === "check");
+		const deadline = Date.now() + 10_000;
+		while (!(await running())) {
+			if (Date.now() > deadline) throw new Error("check never started running");
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		await archiver.archive(ada, threadId);
+		// Archive returned only after the check actually stopped: its ownership and the slot are gone, the
+		// process is dead (the marker it would write at t+3s never appears), and the record says cancelled.
+		expect((await s.pool.query("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [threadId])).rows[0].c).toBe("0");
+		expect((await s.pool.query("select count(*) c from pim_forge.forge_slots where thread_id = $1", [threadId])).rows[0].c).toBe("0");
+		expect((await checker.commands(ada, threadId, { status: "cancelled" })).commands.some((c) => c.kind === "check")).toBe(true);
+		await check.catch(() => {});
+		await new Promise((r) => setTimeout(r, 3_200));
+		expect((await s.sandboxes.exec(row.workspaceRef, ["test", "-f", "marker.txt"])).code).not.toBe(0);
+		// The workspace itself is retained untouched, source and all.
+		expect((await s.sandboxes.exec(row.workspaceRef, ["cat", "keep.txt"])).stdout).toBe("precious");
+		expect((await s.store.get(threadId))!.state).toBe("archived");
+	});
+
+	it("a cancel stamped while a check is being prepared rejects it at admission: the command never runs", async () => {
+		const { threadId } = await s.forge.start(ada, startReq(`prep-cancel-${++n}`, { harness: "claude-code" }));
+		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "ok" }]) } }).step(threadId);
+		const row = (await s.store.get(threadId))!;
+		const poolId = row.placement!.pool as string;
+		// Barrier: hold the pool lock so the check's admission waits after its preparation (pin taken).
+		const client = await s.pool.connect();
+		try {
+			await client.query("begin");
+			await client.query("select pg_advisory_xact_lock(hashtext($1))", [`forge_pool:${poolId}`]);
+			const check = s.forge.runCheck(ada, threadId, ["sh", "-c", "printf ran > ran.txt"]);
+			const verdict = expect(check).rejects.toThrow(/cancelled while the operation was being prepared/);
+			await new Promise((r) => setTimeout(r, 400));
+			// The same durable stamp abort/archive write, landed mid-preparation.
+			await s.db.query("update pim_forge.forge_threads set provisioning = coalesce(provisioning, '{}'::jsonb) || jsonb_build_object('cancelRequestedAt', $2::text) where thread_id = $1", [threadId, "prep-test-stamp"]);
+			await client.query("commit");
+			await verdict;
+		} finally {
+			await client.query("rollback").catch(() => {});
+			client.release();
+		}
+		expect((await s.sandboxes.exec(row.workspaceRef, ["test", "-f", "ran.txt"])).code).not.toBe(0);
+		expect((await s.forge.commands(ada, threadId)).commands.filter((c) => c.kind === "check")).toEqual([]);
+		expect((await s.pool.query("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [threadId])).rows[0].c).toBe("0");
+	});
+
+	it("placement is checked before a pull-request grant or an environment rebuild can mutate anything", async () => {
+		const { threadId } = await s.forge.start(ada, startReq(`place-mutate-${++n}`, { harness: "claude-code" }));
+		await s.worker({ turns: { "claude-code": new ScriptedPort([{ outcome: "completed", text: "ok" }]) } }).step(threadId);
+		await expect(s.forge.authorizePullRequest(ada, threadId, null, { expectedComputerId: "pc-m1" })).rejects.toThrow(/placed in the cloud/);
+		await expect(s.forge.rebuildEnvironment(ada, threadId, { expectedComputerId: "pc-m1" })).rejects.toThrow(/placed in the cloud/);
+		const after = (await s.store.get(threadId))!;
+		expect(after.pullRequestGrant).toBeFalsy();
+		expect(after.provisioning?.environment?.rebuildRequested).not.toBe(true);
+	});
+
 	it("says what a thread waits on without guessing: queued is capacity, provisioning is provisioning, a running turn is unknown", async () => {
 		const { threadId } = await s.forge.start(ada, startReq(`scoped-wait-${++n}`, { harness: "pi" }));
 		expect((await s.forge.status(ada, threadId)).waiting).toEqual({ kind: "provisioning" });

@@ -305,6 +305,8 @@ const CODING_HOST_METHOD_TO_TOOL: Readonly<Record<string, string>> = {
 	codingRunCheck: "coding_run_check",
 	codingCommands: "coding_commands",
 	codingStatus: "coding_inspect",
+	codingStop: "coding_stop",
+	codingDiscardWorkspace: "coding_discard_workspace",
 };
 
 /** Translates `__pim_outpost_call(method, target, args)` into a real durable nested tool call with captured target: an `outpost_*` tool for device methods, a `coding_*` tool for `mac.coding.*`. */

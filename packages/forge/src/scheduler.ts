@@ -218,33 +218,34 @@ export class ForgeScheduler {
 	 * the pool is an outpost (no hosted admission exists there). A full or unhealthy pool takes nothing and
 	 * queues nothing: the caller refuses the operation instead of running it unadmitted.
 	 */
-	async tryAcquireExecution(threadId: string, poolId: string, ownerId: string, tenantId: string | null = null, kind = "bounded"): Promise<{ operationId: string | null; acquiredSlot: boolean; held: boolean; outpost: boolean }> {
+	async tryAcquireExecution(threadId: string, poolId: string, ownerId: string, tenantId: string | null = null, kind = "bounded"): Promise<{ operationId: string | null; acquiredSlot: boolean; held: boolean; outpost: boolean; cancelGen: string | null }> {
 		const operationId = randomUUID();
 		return tx(this.db, async (q) => {
 			await lockPool(q, poolId);
+			const cancelGen = ((await q.query<Row>("select provisioning ->> 'cancelRequestedAt' as gen from pim_forge.forge_threads where thread_id = $1", [threadId])).rows[0]?.gen as string | undefined) ?? null;
 			const pool = (await q.query<Row>("select * from pim_forge.forge_pools where pool_id = $1", [poolId])).rows[0];
-			if (!pool || !pool.enabled || (pool.owner_id && pool.owner_id !== ownerId)) return { operationId: null, acquiredSlot: false, held: false, outpost: false };
+			if (!pool || !pool.enabled || (pool.owner_id && pool.owner_id !== ownerId)) return { operationId: null, acquiredSlot: false, held: false, outpost: false, cancelGen };
 			if (pool.provider === "outpost" && pool.computer_id) {
-				if (pool.owner_id !== ownerId) return { operationId: null, acquiredSlot: false, held: false, outpost: false };
+				if (pool.owner_id !== ownerId) return { operationId: null, acquiredSlot: false, held: false, outpost: false, cancelGen };
 				await this.insertOp(q, operationId, threadId, poolId, ownerId, kind);
-				return { operationId, acquiredSlot: false, held: true, outpost: true };
+				return { operationId, acquiredSlot: false, held: true, outpost: true, cancelGen };
 			}
 			if ((await q.query("select 1 from pim_forge.forge_slots where thread_id = $1", [threadId])).rows.length) {
 				// The slot is already held by another operation of this thread (a turn, an earlier check): this
 				// operation records its own durable ownership, so the first finisher cannot free the slot under it.
 				await this.insertOp(q, operationId, threadId, poolId, ownerId, kind);
-				return { operationId, acquiredSlot: false, held: true, outpost: false };
+				return { operationId, acquiredSlot: false, held: true, outpost: false, cancelGen };
 			}
 			const { wallClockMin } = await this.checkQuota(q, ownerId, tenantId, { startingWorkspaceThread: true });
 			const b = await this.breaker(q, poolId);
-			if (!poolAvailable(b, this.clock())) return { operationId: null, acquiredSlot: false, held: false, outpost: false };
+			if (!poolAvailable(b, this.clock())) return { operationId: null, acquiredSlot: false, held: false, outpost: false, cancelGen };
 			const held = Number((await q.query<Row>("select count(*) c from pim_forge.forge_slots where pool_id = $1", [poolId])).rows[0]!.c);
 			const waiting = Number((await q.query<Row>("select count(*) c from pim_forge.forge_queue where pool_id = $1", [poolId])).rows[0]!.c);
-			if (held >= pool.size || waiting > 0) return { operationId: null, acquiredSlot: false, held: false, outpost: false };
+			if (held >= pool.size || waiting > 0) return { operationId: null, acquiredSlot: false, held: false, outpost: false, cancelGen };
 			await this.takeSlot(q, threadId, poolId, ownerId, wallClockMin);
 			await this.insertOp(q, operationId, threadId, poolId, ownerId, kind);
 			await this.saveBreaker(q, poolId, reservePool(b, threadId));
-			return { operationId, acquiredSlot: true, held: true, outpost: false };
+			return { operationId, acquiredSlot: true, held: true, outpost: false, cancelGen };
 		});
 	}
 
@@ -255,7 +256,14 @@ export class ForgeScheduler {
 	 */
 	async releaseOperation(operationId: string | null, o: { promote?: boolean } = {}): Promise<boolean> {
 		if (!operationId) return false;
+		// Lock order, everywhere admission changes: the pool's advisory lock first, then ops/slot rows. The op's
+		// pool is read before locking only to name the lock; everything that decides is re-read under it, so a
+		// racing acquire either lands its operation first (this release then sees it and keeps the slot) or waits
+		// and re-evaluates against the freed slot — never an active operation left slotless.
+		const named = (await this.db.query<Row>("select thread_id, pool_id from pim_forge.forge_execution_ops where operation_id = $1", [operationId])).rows[0];
+		if (!named) return false;
 		const freed = await tx(this.db, async (q) => {
+			await lockPool(q, named.pool_id);
 			const op = (await q.query<Row>("delete from pim_forge.forge_execution_ops where operation_id = $1 returning thread_id, pool_id", [operationId])).rows[0];
 			if (!op) return null;
 			const remaining = Number((await q.query<Row>("select count(*) c from pim_forge.forge_execution_ops where thread_id = $1", [op.thread_id])).rows[0]!.c);
@@ -353,7 +361,16 @@ export class ForgeScheduler {
 	 * releases every operation; `operationId` releases exactly that one, through `releaseOperation`'s rule.
 	 */
 	async release(threadId: string, reason = "released", o: { promote?: boolean; all?: boolean; operationId?: string } = {}): Promise<string[]> {
+		// Same lock order as every admission change (pool lock, then ops/slot rows): name the pool from the slot,
+		// queue or ops first, then re-read and decide under the lock.
+		const namedPool = (
+			await this.db.query<Row>(
+				"select pool_id from pim_forge.forge_slots where thread_id = $1 union all select pool_id from pim_forge.forge_queue where thread_id = $1 union all select pool_id from pim_forge.forge_execution_ops where thread_id = $1 limit 1",
+				[threadId],
+			)
+		).rows[0]?.pool_id as string | undefined;
 		const poolId = await tx(this.db, async (q) => {
+			if (namedPool) await lockPool(q, namedPool);
 			if (o.operationId) await q.query("delete from pim_forge.forge_execution_ops where operation_id = $1", [o.operationId]);
 			else if (o.all) await q.query("delete from pim_forge.forge_execution_ops where thread_id = $1", [threadId]);
 			else await q.query("delete from pim_forge.forge_execution_ops where thread_id = $1 and kind = 'admit'", [threadId]);

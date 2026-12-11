@@ -472,7 +472,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 					args = { ...args };
 					delete args[OUTPOST_TARGET_KEY];
 					args.__outpostTarget = scopedTarget;
-					if (["coding_start", "coding_steer", "coding_interrupt", "coding_run_check", "coding_discard_workspace"].includes(name)) {
+					if (["coding_start", "coding_steer", "coding_stop", "coding_interrupt", "coding_run_check", "coding_discard_workspace"].includes(name)) {
 						const bus = deps.relay ? await deps.relay().catch(() => null) : null;
 						if (bus) app.relay.useBus(bus);
 						const live = await app.relay.resolveOutpost(p, scopedTarget.label, "outpost", bus).catch(() => null);
@@ -491,11 +491,18 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 				// A scope bound to one outpost may only touch threads placed on that computer: a cloud thread or
 				// another device's thread is refused here, before the tool runs anything. Global (unscoped)
 				// thread tools stay placement-bound by Forge's own persisted placement.
-				if (scopedTarget && name !== "coding_start" && typeof args.thread === "string" && args.thread) {
-					try {
-						await forge.forge.status(actor, args.thread, { expectedComputerId: scopedTarget.outpostId });
-					} catch (error) {
-						return text(error instanceof Error ? error.message : String(error), true);
+				if (scopedTarget && name !== "coding_start") {
+					// The canonical ref (threadArg: thread_id preferred, conflicting spellings refused) is what
+					// every handler acts on, so it is what placement is checked against — before any mutation,
+					// including a steer that only grants a pull request or rebuilds the environment.
+					const namedRef = (typeof args.thread_id === "string" && args.thread_id) || (typeof args.thread === "string" && args.thread) ? args.thread_id ?? args.thread : null;
+					if (namedRef) {
+						try {
+							const ref = threadArg(args);
+							await forge.forge.status(actor, ref, { expectedComputerId: scopedTarget.outpostId });
+						} catch (error) {
+							return text(error instanceof Error ? error.message : String(error), true);
+						}
 					}
 				}
 				const result: any = await run(forge, actor, { chat, p, api, agentId: null, context }, args);
@@ -605,11 +612,11 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 		coding("coding_steer", "Tell a coding thread something: more to do, a correction, an answer to its question. During a turn it reads it after its current step, or with interrupt stops what it is doing and starts on it; between turns it starts a new turn; a thread that failed keeps its workspace, branch and session and resumes in place with it (a fresh thread is needed only if this reports workspace_not_running). The thread stays where it was placed: steering never moves it to another machine or the cloud.", Type.Object({ ...named, text: O(S({ minLength: 1 })), interrupt: O(Type.Boolean()), update_pull_request: O(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()], { description: "Authorize this existing sandbox thread to update one open PR's exact unprotected head in its own repository, subject to coding push permission and approval. Give its PR number, or null to revoke. No text is needed; this keeps its workspace and original branch. Then steer it to push HEAD to that PR head; unrelated branches, force pushes and deletes remain forbidden." })), retry_environment: O(Type.Boolean({ description: "Set the thread's environment up again (its setup script runs once more) between turns; no text is needed." })), [OUTPOST_TARGET_KEY]: O(OutpostTargetSchema) }), "coding:steer", async (f, actor, c, a) => {
 			const ref = threadArg(a);
 			if (a.update_pull_request !== undefined) {
-				const grant = await f.forge.authorizePullRequest(actor, ref, a.update_pull_request);
+				const grant = await f.forge.authorizePullRequest(actor, ref, a.update_pull_request, { expectedComputerId: a.__outpostTarget?.outpostId });
 				if (grant.status === "approval_required" || !a.text) return grant;
 			}
 			if (a.retry_environment === true) {
-				await f.forge.rebuildEnvironment(actor, ref);
+				await f.forge.rebuildEnvironment(actor, ref, { expectedComputerId: a.__outpostTarget?.outpostId });
 				if (!a.text) return { thread_id: (await f.forge.status(actor, ref)).threadId, environment: "rebuilding" };
 			}
 			if (!a.text) throw new Error("Say something to the thread: text is required");
@@ -617,19 +624,19 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 			const t = await f.forge.status(actor, ref);
 			return { thread_id: t.threadId, status: t.state, turn_under_way: t.state === "running" };
 		}),
-		coding("coding_stop", "Stop a coding thread: its turn and every command it runs, and what was waiting for it. It keeps its work — workspace, branch and files — and can be steered again on the same machine. With archive, end the thread for good instead: it can no longer be steered, but its source is retained (on the person's outpost the files stay where they are; in the cloud the work is backed up first), and its transcript, diff and recorded checks stay readable. Archiving never deletes the workspace files; coding_discard_workspace is the separate, explicit way to delete them.", Type.Object({ ...named, archive: O(Type.Boolean()) }), "coding:steer", async (f, actor, _c, a) => {
+		coding("coding_stop", "Stop a coding thread: its turn and every command it runs, and what was waiting for it. It keeps its work — workspace, branch and files — and can be steered again on the same machine. With archive, end the thread for good instead: it can no longer be steered, but its source is retained where it is — on the person's outpost the files stay on that machine, in the cloud the workspace stays with its thread — and its transcript, diff and recorded checks stay readable. Archiving never deletes the workspace files; coding_discard_workspace is the separate, explicit way to delete them.", Type.Object({ ...named, archive: O(Type.Boolean()), [OUTPOST_TARGET_KEY]: O(OutpostTargetSchema) }), "coding:steer", async (f, actor, _c, a) => {
 			const ref = threadArg(a);
 			if (a.archive === true) {
-				await f.forge.archive(actor, ref);
+				await f.forge.archive(actor, ref, { expectedComputerId: a.__outpostTarget?.outpostId });
 				return { thread_id: (await f.forge.status(actor, ref)).threadId, status: "archived", workspace_retained: true };
 			}
-			await f.forge.abort(actor, ref);
+			await f.forge.abort(actor, ref, { expectedComputerId: a.__outpostTarget?.outpostId });
 			return about(f, actor, ref);
 		}),
 		coding("coding_run_check", "Run a check explicitly in a coding thread's workspace (its tests, say): the command runs there, under the same permission as steering it, and its result — exit code, real duration, and the tail of its output — is recorded as one of the thread's commands and recorded checks. This is the only way to run a command in a thread through these tools; coding_inspect never runs anything. A thread on the person's outpost runs its check on that outpost or not at all.", Type.Object({ ...named, command: strings, [OUTPOST_TARGET_KEY]: O(OutpostTargetSchema) }), "coding:steer", async (f, actor, _c, a) => {
 			const ref = threadArg(a);
 			if (!Array.isArray(a.command) || !a.command.length) throw new Error("coding_run_check needs a command: an array of strings, such as [\"pnpm\", \"test\"]");
-			const run = viaForge(process.env) ? await runTestsViaForge(process.env, actor, ref, a.command) : await f.forge.runCheck(actor, ref, a.command, { expectedComputerId: a.__outpostTarget?.outpostId });
+			const run = viaForge(process.env) ? await runTestsViaForge(process.env, actor, ref, a.command, a.__outpostTarget?.outpostId) : await f.forge.runCheck(actor, ref, a.command, { expectedComputerId: a.__outpostTarget?.outpostId });
 			return { thread_id: ref, ...testRun({ command: a.command.join(" "), ...run }), status: (run as { status?: string }).status ?? null, duration_ms: (run as { durationMs?: number | null }).durationMs ?? null, command_id: (run as { commandId?: string }).commandId ?? null, output_ref: (run as { outputRef?: string }).outputRef ?? null, cwd: (run as { cwd?: string | null }).cwd ?? null, destination: (run as { destination?: string }).destination ?? null };
 		}),
 		coding("coding_commands", "Read a coding thread's recorded commands, structured and paged: each command the thread ran (its harness's shell tools and explicit checks) with its turn, command and working directory where reported, destination, status (running, completed, failed, cancelled, timed out), exit code, real start, end and duration in ms, and where its output is read. Values nobody reported are null, never zero. Oldest first; page with after (the last seq read) and limit, or filter by status. Reading never runs anything, and works while the thread's outpost is offline.", Type.Object({ ...named, after: O(Type.Integer({ minimum: 0 })), limit: O(Type.Integer({ minimum: 1, maximum: 200 })), status: O(S({ description: "Only commands of this status: running, completed, failed, cancelled or timed_out." })), [OUTPOST_TARGET_KEY]: O(OutpostTargetSchema) }), "coding:read", async (f, actor, _c, a) => {

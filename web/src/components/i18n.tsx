@@ -4190,7 +4190,8 @@ const translations = {
       "Lo máximo que gasta en su modelo; sin límite si está vacío. Codex, Antigravity, Muse Code y Amp no informan de su coste, así que no se aplica a ellos.",
     codingBudgetInvalid: "Escribe una cantidad mayor que cero.",
     codingDestination: "Se ejecuta en",
-    codingDestinationHint: "Las máquinas de código de Pim, o tu Outpost emparejado.",
+    codingDestinationHint:
+      "Las máquinas de código de Pim, o tu Outpost emparejado.",
     codingDestinationAutomatic: "Automático (la primera disponible)",
     codingOutpostReady: "listo",
     codingOutpostTrustedHint:

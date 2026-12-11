@@ -477,15 +477,31 @@ describe("the start form", () => {
       modelProvider: "openai",
       model: "gpt-5.5",
     };
-    expect(startInput({ ...base, destination: "compose-1" }, "op-6")).toMatchObject({
+    expect(
+      startInput({ ...base, destination: "compose-1" }, "op-6"),
+    ).toMatchObject({
       pool: "compose-1",
     });
-    expect(startInput({ ...base, destination: "computer:pc1" }, "op-7")).not.toHaveProperty("pool");
     expect(
-      startInput({ ...base, destination: "computer:pc1" }, "op-8", "outpost-abc"),
+      startInput({ ...base, destination: "computer:pc1" }, "op-7"),
+    ).not.toHaveProperty("pool");
+    expect(
+      startInput(
+        { ...base, destination: "computer:pc1" },
+        "op-8",
+        "outpost-abc",
+      ),
     ).toMatchObject({ pool: "outpost-abc" });
     expect(
-      startInput({ ...base, harness: "amp", destination: "compose-1" }, "op-9"),
+      startInput(
+        {
+          ...base,
+          harness: "amp",
+          model: "openai/gpt-5.5",
+          destination: "compose-1",
+        },
+        "op-9",
+      ),
     ).not.toHaveProperty("pool");
   });
 

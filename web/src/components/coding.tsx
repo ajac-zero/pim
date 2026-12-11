@@ -463,9 +463,8 @@ export function StartThreadForm() {
       // An outpost the person picked is registered as their own pool first, so the thread's placement is persisted before anything runs on it.
       const destination = form.destination ?? "";
       const pool = destination.startsWith("computer:")
-        ? (await api.registerOutpost?.(
-            destination.slice("computer:".length),
-          ))?.poolId
+        ? (await api.registerOutpost?.(destination.slice("computer:".length)))
+            ?.poolId
         : undefined;
       return api.start(startInput(form, operationId, pool));
     },

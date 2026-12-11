@@ -53,7 +53,8 @@ export const WORKSPACE_PROVIDER_NAMES: Record<string, string> = {
 };
 
 export const workspaceProviderName = (id: string): string =>
-  WORKSPACE_PROVIDER_NAMES[id] ?? (id.startsWith("outpost:") ? "Your Outpost" : id);
+  WORKSPACE_PROVIDER_NAMES[id] ??
+  (id.startsWith("outpost:") ? "Your Outpost" : id);
 
 export type CodingCreator =
   | { type: "person" }
@@ -416,9 +417,14 @@ export type { MessagePart, TranscriptMessage };
 export type CodingApi = {
   list: () => Promise<{ threads: CodingThreadSummary[] }>;
   /** Where a thread may run, and the person's paired outposts with their live state; absent in older fakes. */
-  destinations?: () => Promise<{ pools: CodingDestinationPool[]; outposts: CodingDestinationOutpost[] }>;
+  destinations?: () => Promise<{
+    pools: CodingDestinationPool[];
+    outposts: CodingDestinationOutpost[];
+  }>;
   /** Registers one paired outpost as the person's own pool, answering its pool id. */
-  registerOutpost?: (computerId: string) => Promise<{ poolId: string; computerId: string; name: string }>;
+  registerOutpost?: (
+    computerId: string,
+  ) => Promise<{ poolId: string; computerId: string; name: string }>;
   start: (input: StartCodingThread) => Promise<CodingThreadView>;
   thread: (id: string) => Promise<CodingThreadView>;
   transcript: (id: string) => Promise<{ messages: TranscriptMessage[] }>;
@@ -818,8 +824,7 @@ export function startInput(
       ? {}
       : pool
         ? { pool }
-        : form.destination &&
-            !form.destination.startsWith("computer:")
+        : form.destination && !form.destination.startsWith("computer:")
           ? { pool: form.destination }
           : {}),
     operationId,

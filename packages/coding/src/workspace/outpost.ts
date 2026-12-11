@@ -221,7 +221,7 @@ class OutpostWorkspace implements Workspace {
 			return;
 		}
 		for (let offset = 0; offset < data.byteLength; offset += CHUNK_BYTES) {
-			const chunk = data.subarray(offset, Math.min(CHUNK_BYTES, data.byteLength - offset));
+			const chunk = data.subarray(offset, Math.min(offset + CHUNK_BYTES, data.byteLength));
 			await this.call("coding_ws_write", {
 				path: rel,
 				offset,

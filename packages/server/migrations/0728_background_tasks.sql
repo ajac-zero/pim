@@ -1,7 +1,6 @@
--- What a model call was for, apart from a chat's own requests: the background job that asked for it (naming a chat, a progress line, memory work,
--- compaction…), and its cache writes split by retention, so a 1-hour write is never priced or reported as a 5-minute one. Rows from before keep the
--- defaults (no task, no split); the total they carry is unchanged, and reports read the split only where it was kept.
-ALTER TABLE pim_app.model_calls ADD COLUMN task text, ADD COLUMN cache_write_5m_tokens bigint NOT NULL DEFAULT 0, ADD COLUMN cache_write_1h_tokens bigint NOT NULL DEFAULT 0;
+-- The ledger now says what a call was for and keeps its cache writes split by retention (app migration 0277, with the table itself); this band teaches
+-- the Runner's recording function to fill those columns from the call's detail, and adds the two narrow reads the Runner needs for the switches and a
+-- chat's retention choice.
 
 CREATE OR REPLACE FUNCTION pim_app.record_model_call(p_owner text, p_id text, p_run_kind text, p_chat uuid, p_provider text, p_model text, p_input bigint, p_output bigint, p_cost bigint,
 	p_cache_read bigint DEFAULT 0, p_cache_write bigint DEFAULT 0, p_agent text DEFAULT NULL, p_detail jsonb DEFAULT NULL) RETURNS boolean

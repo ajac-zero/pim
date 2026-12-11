@@ -277,7 +277,7 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 		return bus;
 	};
 	const outpostComputer: OutpostComputerResolver = async (ownerId, computerId) => acquireRemote(config.natsUrl || local?.bus ? await relayBus() : null, ownerId, "coding workspace", { computerId });
-	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(config.role === "runner" ? { noCompute: true } : {}), ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}), outpostTransport: (ownerId, computerId) => relayOutpostTransport(outpostComputer, ownerId, computerId) }) : undefined;
+	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(config.role === "runner" ? { noCompute: true } : {}), ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}), outpostTransport: (ownerId, computerId) => relayOutpostTransport(outpostComputer, ownerId, computerId), ...(app ? { outposts: async (actor) => { const bus = await relayBus().catch(() => null); if (bus) app.relay.useBus(bus); return (await app.relay.listOutposts({ kind: "user", ownerId: actor.ownerId as never, role: actor.role === "admin" ? "admin" : "member", sessionId: "coding-destinations" })).map(outpostDestinationInfo); } } : {}) }) : undefined;
 	// What an agent's tools tell the person's open apps (open a file in the canvas, ask about it) goes by the same connection, made when it is first needed.
 	if (app && local) app.notices.connect((owner, notice) => void local.pulse.publishNotice(owner, notice).catch(() => undefined), (heard) => local.pulse.onSay(heard));
 	else if (app) {

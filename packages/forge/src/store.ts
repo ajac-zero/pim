@@ -144,6 +144,50 @@ function ledgerDetail(data: object | undefined): { model?: string; cacheReadToke
 
 export type EventInput = { kind: string; role?: string | null; data?: object; costUsd?: number; tokensIn?: number; tokensOut?: number; sourceCursor?: string | null };
 
+/** One command a thread ran, as durable telemetry reads it back: unknown timings, costs and working directories stay null, never zero. */
+export type CommandRow = {
+	commandId: string;
+	threadId: string;
+	turnOperation: string | null;
+	kind: string;
+	command: string;
+	cwd: string | null;
+	destination: string;
+	workspaceId: string | null;
+	status: "running" | "completed" | "failed" | "cancelled" | "timed_out";
+	exitCode: number | null;
+	startedAt: number | null;
+	endedAt: number | null;
+	durationMs: number | null;
+	outputRef: string | null;
+	output: string;
+	meta: Record<string, unknown>;
+	seq: number;
+};
+
+/** Where a thread's commands run, as telemetry names it: its placement's provider and pool, and its outpost when it has one. Empty before placement is persisted. */
+export const destinationOf = (t: Pick<ThreadRow, "placement">): string => [t.placement?.provider, t.placement?.pool, t.placement?.computerId ? `computer:${t.placement.computerId}` : null].filter(Boolean).join("/");
+
+export const toCommand = (r: Row): CommandRow => ({
+	commandId: r.command_id,
+	threadId: r.thread_id,
+	turnOperation: r.turn_operation ?? null,
+	kind: r.kind,
+	command: r.command,
+	cwd: r.cwd ?? null,
+	destination: r.destination ?? "",
+	workspaceId: r.workspace_id ?? null,
+	status: r.status,
+	exitCode: r.exit_code === null || r.exit_code === undefined ? null : Number(r.exit_code),
+	startedAt: r.started_at ? new Date(r.started_at).getTime() : null,
+	endedAt: r.ended_at ? new Date(r.ended_at).getTime() : null,
+	durationMs: r.duration_ms === null || r.duration_ms === undefined ? null : Number(r.duration_ms),
+	outputRef: r.output_ref ?? null,
+	output: r.output ?? "",
+	meta: (r.meta ?? {}) as Record<string, unknown>,
+	seq: Number(r.seq),
+});
+
 /**
  * An inbox row is due unless it asks to wait (a turn's retry names the time, in ms since the epoch, in `notBefore`).
  * Accepts integer and legacy fractional numeric timestamps without crashing on `::bigint`; malformed, negative, scientific-notation, extreme, or non-finite values fail closed (`false`, quarantined rather than crashing global dispatch or triggering early).
@@ -391,6 +435,70 @@ export class ForgeStore {
 	async events(threadId: string, o: { role?: string; kind?: string; tail?: number } = {}): Promise<Row[]> {
 		const rows = (await this.db.query<Row>("select * from pim_forge.forge_events where thread_id = $1 and ($2::text is null or role = $2) and ($3::text is null or kind = $3) order by seq", [threadId, o.role ?? null, o.kind ?? null])).rows;
 		return o.tail ? rows.slice(-o.tail) : rows;
+	}
+
+	/** Records a command starting, or refreshes a running row of the same id with what the harness has since said (its command, its working directory). */
+	async commandStarted(q: Queryable, c: { commandId: string; threadId: string; ownerId: string; turnOperation?: string | null; kind?: string; command: string; cwd?: string | null; destination?: string; workspaceId?: string | null; startedAt?: number | null; meta?: Record<string, unknown> }): Promise<void> {
+		await q.query(
+			`insert into pim_forge.forge_commands (command_id, thread_id, owner_id, turn_operation, kind, command, cwd, destination, workspace_id, status, started_at, meta)
+			 values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'running',$10,$11)
+			 on conflict (command_id) do update set
+			   command = case when excluded.command <> '' then excluded.command else forge_commands.command end,
+			   cwd = coalesce(excluded.cwd, forge_commands.cwd),
+			   started_at = coalesce(forge_commands.started_at, excluded.started_at),
+			   meta = forge_commands.meta || excluded.meta`,
+			[c.commandId, c.threadId, c.ownerId, c.turnOperation ?? null, c.kind ?? "shell", c.command, c.cwd ?? null, c.destination ?? "", c.workspaceId ?? null, c.startedAt ? new Date(c.startedAt) : null, JSON.stringify(c.meta ?? {})],
+		);
+	}
+
+	/** Finalizes a command: its status, exit code, real start and end (null stays unknown; a duration is computed only when both real timestamps exist), and where its output is read. */
+	async commandFinished(q: Queryable, commandId: string, f: { status: CommandRow["status"]; exitCode?: number | null; startedAt?: number | null; endedAt?: number | null; durationMs?: number | null; outputRef?: string | null; output?: string; cwd?: string | null; command?: string; meta?: Record<string, unknown> }): Promise<void> {
+		await q.query(
+			`update pim_forge.forge_commands set
+			   status = $2,
+			   exit_code = coalesce($3, exit_code),
+			   cwd = coalesce($9, cwd),
+			   command = case when $10 <> '' then $10 else command end,
+			   started_at = coalesce($4, started_at),
+			   ended_at = coalesce($5, ended_at),
+			   duration_ms = coalesce($6, case when coalesce($4, started_at) is not null and coalesce($5, ended_at) is not null then floor(extract(epoch from (coalesce($5, ended_at) - coalesce($4, started_at))) * 1000)::bigint end, duration_ms),
+			   output_ref = coalesce($7, output_ref),
+			   output = case when $8 <> '' then $8 else output end,
+			   meta = meta || $11
+			 where command_id = $1`,
+			[commandId, f.status, f.exitCode ?? null, f.startedAt ? new Date(f.startedAt) : null, f.endedAt ? new Date(f.endedAt) : null, f.durationMs ?? null, f.outputRef ?? null, f.output ?? "", f.cwd ?? null, f.command ?? "", JSON.stringify(f.meta ?? {})],
+		);
+	}
+
+	/** Finalizes every still-running command of a thread as cancelled (an interrupt or abort): the record ends, with the time it was ended known and its duration only when its start was. */
+	async cancelRunningCommands(q: Queryable, threadId: string): Promise<void> {
+		await q.query(
+			`update pim_forge.forge_commands set status = 'cancelled', ended_at = coalesce(ended_at, now()),
+			   duration_ms = case when started_at is not null then coalesce(duration_ms, floor(extract(epoch from (coalesce(ended_at, now()) - started_at)) * 1000)::bigint) end
+			 where thread_id = $1 and status = 'running'`,
+			[threadId],
+		);
+	}
+
+	/** A thread's commands, oldest first, one page of them: `seq` is the cursor (rows after it), so pages stitch without gaps or repeats. */
+	async commands(threadId: string, o: { after?: number; limit?: number; status?: string } = {}): Promise<{ commands: CommandRow[]; total: number }> {
+		const limit = Math.min(Math.max(o.limit ?? 50, 1), 200);
+		const rows = (await this.db.query<Row>(
+			"select * from pim_forge.forge_commands where thread_id = $1 and seq > $2 and ($3::text is null or status = $3) order by seq limit $4",
+			[threadId, o.after ?? 0, o.status ?? null, limit],
+		)).rows;
+		const total = Number((await this.db.query<Row>("select count(*) c from pim_forge.forge_commands where thread_id = $1 and ($2::text is null or status = $2)", [threadId, o.status ?? null])).rows[0]!.c);
+		return { commands: rows.map(toCommand), total };
+	}
+
+	/** Stamps when execution admission was released with the workspace retained: the storage sweep's grace runs from here, and only from here. */
+	async setRetainedSince(q: Queryable, threadId: string, atMs: number): Promise<void> {
+		await q.query("update pim_forge.forge_threads set provisioning = coalesce(provisioning, '{}'::jsonb) || jsonb_build_object('retainedSince', $2::bigint) where thread_id = $1", [threadId, atMs]);
+	}
+
+	/** Clears the retained-since marker when execution is admitted again: the workspace is in use, not retained-idle. */
+	async clearRetainedSince(q: Queryable, threadId: string): Promise<void> {
+		await q.query("update pim_forge.forge_threads set provisioning = coalesce(provisioning, '{}'::jsonb) - 'retainedSince' where thread_id = $1", [threadId]);
 	}
 
 	/** Rotates the nonce, which invalidates every pimgit_ and pimgw_ token issued for the thread at once. */

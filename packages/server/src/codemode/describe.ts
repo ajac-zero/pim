@@ -43,6 +43,7 @@ const TOOL_TO_OUTPOST_METHOD = new Map<string, string>(
 const DESCRIPTION_INTRO = `Run JavaScript in a QuickJS sandbox to call Pim tools. This is the only tool you call directly; single-operation scripts (e.g. \`return await tools.current_time({});\`) and multi-step workflows are both valid. The input is raw JavaScript (no code fence), run as an async function body: top-level \`await\` and \`return\` work. No Node, direct filesystem, network, or timers.
 - \`await tools.<name>({ ...args })\` calls Pim tools (files, memory, web, connectors, agents, coding, triggers, admin, etc.) and resolves to a string or structured object, rejecting with an Error on failure.
 - Outpost devices (paired computers): call \`await listOutposts()\` to see paired outposts, then \`await withOutpostContext(name, async (outpost) => { ... })\` to run device-bound operations (\`outpost.shell\`, \`outpost.fileRead\`, \`outpost.fileWrite\`, \`outpost.desktopLook\`, \`outpost.desktopAct\`, \`outpost.browserOpen\`, etc.). Device identity is captured once per scope; independent scopes can run concurrently via \`Promise.all\`.
+- Coding threads on an outpost: inside the same scope, \`await outpost.coding.start({ repo, task, harness, profile })\` starts a coding thread on that machine (its destination is registered for the person; no browser, sign-in or pool to touch, and no fallback to the cloud). \`outpost.coding.steer({ thread, text })\`, \`outpost.coding.interrupt({ thread })\`, \`outpost.coding.runCheck({ thread, command })\`, \`outpost.coding.commands({ thread })\` and \`outpost.coding.status({ thread })\` follow the same thread, which stays on that machine; reads work while it is offline. Inspect any of these with \`describeTool("coding_start")\` and friends.
 - Images are explicitly opt-in via \`image(value)\`. Capture/image tools return compact metadata and an image artifact handle without putting pixels in your context. Call \`image(result.image)\` (or \`image(result.artifact)\`, a base64 \`data:\` URL, or \`{ type: "image", data, mimeType }\`) only for the specific images you want to inspect.
 - Globals: \`text(value)\`, \`image(value)\`, \`console.log(...)\`, top-level \`return\`, \`exit()\`, \`store(key, value)\`, \`load(key)\`.
 - Discovery inside code: \`ALL_TOOLS\`, \`await searchTools(query, { limit?, namespace? })\`, \`await describeTool(name)\`, \`await describeNamespace(name)\`.
@@ -56,7 +57,7 @@ export function pimCodemodeDescription(): string {
 /** Removes internal `__outpost` target parameter from schema shown to the model / discovery helpers. */
 function cleanInputSchema(tool: ToolRegistration): Record<string, unknown> {
 	const raw = (tool as unknown as { parameters?: Record<string, unknown> }).parameters;
-	if (!raw || typeof raw !== "object" || !isOutpostToolName(tool.name)) return (raw ?? { type: "object", properties: {} }) as Record<string, unknown>;
+	if (!raw || typeof raw !== "object" || !((raw.properties as Record<string, unknown> | undefined)?.[OUTPOST_TARGET_KEY])) return (raw ?? { type: "object", properties: {} }) as Record<string, unknown>;
 	const properties = { ...((raw.properties as Record<string, unknown> | undefined) ?? {}) };
 	delete properties[OUTPOST_TARGET_KEY];
 	const required = Array.isArray(raw.required) ? raw.required.filter((k) => k !== OUTPOST_TARGET_KEY) : undefined;
@@ -168,6 +169,16 @@ export function pimCodemodeSection(callable: readonly ToolRegistration[], extens
 				"});",
 				"```",
 				"Bound `outpost` methods: `shell`, `fileRead`, `fileList`, `fileFind`, `fileSearch`, `fileWrite`, `fileEdit`, `fileDelete`, `desktopLook`, `desktopRead`, `desktopAct`, `browserOpen`, `browserRead`, `browserHover`, `browserDialog`, `browserScreenshot`, `browserClose`, `browserClick`, `browserType`, `browserUpload`, `appDeploy`, `appLogs`, `appStop`. Inspect any method's schema with `describeTool(\"outpost_shell\")` or `describeNamespace(\"outpost\")`.",
+				"",
+				"Coding threads on this machine:",
+				"```js",
+				"await withOutpostContext(\"M1 Mac\", async (mac) => {",
+				"  const t = await mac.coding.start({ repo, task, harness: \"claude-code\", profile });",
+				"  await mac.coding.steer({ thread: t.thread_id, text: \"also fix the docs\" });",
+				"  const cmds = await mac.coding.commands({ thread: t.thread_id, limit: 20 });",
+				"});",
+				"```",
+				"`mac.coding.start` registers this outpost as the person's coding destination and starts the thread there — no browser visit, sign-in (the person's central harness login is restored from the vault) or pool choice, and never a fallback to the cloud. `coding` methods: `start`, `steer`, `interrupt`, `runCheck`, `commands`, `status`; each is the matching `coding_*` tool with this device bound, so its schema is `describeTool(\"coding_start\")` and friends. The thread stays on this machine for every later call; saved reads work offline.",
 			].join("\n"),
 		);
 	}

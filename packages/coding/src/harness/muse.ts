@@ -164,6 +164,13 @@ const str = (value: unknown) => (typeof value === "string" ? value : null);
  * promise to keep (`muse serve` is the versioned protocol), so an event this
  * doesn't know is skipped and a run with no terminal event fails as one.
  */
+/** An envelope's `recorded_at`, in epoch milliseconds: the log's own time for the event, in microseconds. Null when absent or unreadable. */
+const recordedAtMs = (value: Json): number | null => {
+	const raw = value.recorded_at;
+	const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN;
+	return Number.isFinite(n) && n > 0 ? Math.round(n / 1000) : null;
+};
+
 export class MuseExecParser implements HarnessParser {
 	readonly #turn: Pick<HarnessTurn, "sessionId" | "model" | "sessionBefore">;
 	#model: string | null;
@@ -172,6 +179,10 @@ export class MuseExecParser implements HarnessParser {
 	/** The model response the next messages are part of, so the blocks of one response share an id. */
 	#response = 0;
 	#text = "";
+	/** The last envelope's recorded time, so messages carry the log's timestamps where it has them. */
+	#nowMs: number | null = null;
+	/** When each tool call started, by call id: the started task event names it (`background_target.tool_call_id`) with its own recorded time. */
+	#toolStarted = new Map<string, number>();
 
 	constructor(turn: Pick<HarnessTurn, "sessionId" | "model" | "sessionBefore">) {
 		this.#turn = turn;
@@ -189,6 +200,8 @@ export class MuseExecParser implements HarnessParser {
 		}
 		if (!isObject(value) || typeof value.payload_type !== "string" || !isObject(value.payload)) return [{ type: "unparsed", line: text.slice(0, 500) }];
 		const payload = value.payload;
+		const at = recordedAtMs(value);
+		if (at !== null) this.#nowMs = at;
 		switch (value.payload_type) {
 			case "run.model.configured":
 				return this.#configured(payload);
@@ -200,6 +213,14 @@ export class MuseExecParser implements HarnessParser {
 				if (!delta) return [];
 				this.#text += delta;
 				return [{ type: "delta", kind: "text", text: delta }];
+			}
+			case "task.lifecycle.started": {
+				// A tool task's start names its call and carries the log's time for it: the command's real start.
+				const event = isObject(payload.event) ? payload.event : {};
+				const target = isObject(event.background_target) ? event.background_target : null;
+				const callId = target ? str(target.tool_call_id) : null;
+				if (callId && at !== null) this.#toolStarted.set(callId, at);
+				return [];
 			}
 			case "task.lifecycle.side_effect_intent":
 				return this.#intent(payload);
@@ -256,7 +277,7 @@ export class MuseExecParser implements HarnessParser {
 			model: this.#model ?? "muse",
 			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 			stopReason: content.some((part) => part.type === "toolCall") ? "toolUse" : "stop",
-			timestamp: Date.now(),
+			timestamp: this.#nowMs ?? Date.now(),
 		};
 	}
 
@@ -275,9 +296,15 @@ export class MuseExecParser implements HarnessParser {
 			toolName: name,
 			content: [{ type: "text", text: shell ? shell.output : raw }],
 			isError: facts.outcome !== "success",
-			timestamp: Date.now(),
+			timestamp: this.#nowMs ?? Date.now(),
 		};
-		return [...this.#flush(), { type: "assistant", message: this.#message([call]), messageId: this.#id() }, shell?.exitCode === undefined ? { type: "tool_result", message: result } : { type: "tool_result", message: result, exitCode: shell.exitCode }];
+		// The command's own times, from the log: its task's start and this result's recorded time. Unknown when
+		// the log carries neither, and the cwd stays unknown when its result does not say one.
+		const startedAt = this.#toolStarted.get(callId) ?? null;
+		this.#toolStarted.delete(callId);
+		const endedAt = this.#nowMs;
+		const timing = { command: shell?.command ?? null, cwd: shell?.cwd ?? null, startedAt, endedAt, durationMs: startedAt !== null && endedAt !== null ? endedAt - startedAt : null };
+		return [...this.#flush(), { type: "assistant", message: this.#message([call]), messageId: this.#id() }, { type: "tool_result", message: result, ...(shell?.exitCode === undefined ? {} : { exitCode: shell.exitCode }), ...timing }];
 	}
 
 	#usage(payload: Json): HarnessEvent[] {
@@ -327,7 +354,7 @@ function retryOf(payload: Json): HarnessEvent[] {
 }
 
 /** What the shell tool's result says: the command, what it printed and its exit code, as the tool prints them as JSON. Null when the text isn't that. */
-function shellResult(text: string): { command: string; output: string; exitCode?: number } | null {
+function shellResult(text: string): { command: string; output: string; exitCode?: number; cwd?: string } | null {
 	let value: unknown;
 	try {
 		value = JSON.parse(text);
@@ -336,5 +363,5 @@ function shellResult(text: string): { command: string; output: string; exitCode?
 	}
 	if (!isObject(value) || typeof value.command !== "string") return null;
 	const output = typeof value.output === "string" ? value.output : "";
-	return { command: value.command, output, ...(typeof value.exit_code === "number" ? { exitCode: value.exit_code } : {}) };
+	return { command: value.command, output, ...(typeof value.exit_code === "number" ? { exitCode: value.exit_code } : {}), ...(typeof value.cwd === "string" ? { cwd: value.cwd } : {}) };
 }

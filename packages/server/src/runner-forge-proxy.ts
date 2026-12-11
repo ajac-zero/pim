@@ -32,7 +32,7 @@ export async function diffViaForge(env: Env, actor: Actor, ref: string, o: { sin
 	return diff;
 }
 
-export type TestRunResult = { exitCode: number | null; timedOut: boolean; summary: { passed: number; failed: number; skipped: number } | null; output: string };
+export type TestRunResult = { exitCode: number | null; timedOut: boolean; summary: { passed: number; failed: number; skipped: number } | null; output: string; commandId?: string; status?: string; durationMs?: number | null; startedAt?: number; endedAt?: number; cwd?: string | null; destination?: string; outputRef?: string };
 
 export async function runTestsViaForge(env: Env, actor: Actor, ref: string, command: string[]): Promise<TestRunResult> {
 	const { run } = await ask<{ run?: TestRunResult }>(env, "/internal/coding/run-tests", { actor, ref, command }, RUN_TESTS_MS);

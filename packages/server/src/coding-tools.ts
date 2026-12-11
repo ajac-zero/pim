@@ -34,6 +34,7 @@ export function brief(t: Omit<ThreadView, "capabilities"> & { capabilities?: Thr
 		status: t.state,
 		harness: t.harness,
 		...(t.orb ? { orb: { ...(t.orb.threadId ? { thread_id: t.orb.threadId } : {}), url: t.orb.url } } : {}),
+		waiting: t.waiting?.kind ?? "unknown",
 		...(t.stateReason ? { reason: t.stateReason } : {}),
 		...(t.stateDetail ? { detail: t.stateDetail } : {}),
 		...(o.queue.position !== null ? { position: o.queue.position, waiting_for: "slots_full" } : {}),

@@ -6,10 +6,17 @@ import { type ForgeStore } from "./store";
 
 /** A queued thread waits this long for a slot, is requeued once, and then fails. */
 export const QUEUE_DEADLINE_MS = 30 * 60_000;
-/** A held workspace with nothing to do keeps its slot this long, unless the scheduler is given another grace (`PIM_CODING_IDLE_GRACE_MS`). */
-export const IDLE_SLOT_GRACE_MS = 2 * 60_000;
-/** A thread waiting for the person (a login) keeps its slot this long, as v1 held it. */
-export const WAITING_SLOT_GRACE_MS = 5 * 60_000;
+/**
+ * How long a retained workspace with nothing to do is kept before its storage is reclaimed, unless the scheduler
+ * is given another grace (`PIM_CODING_IDLE_GRACE_MS`). This grace governs storage only: a slot is execution
+ * admission, released as soon as a turn ends, and a retained idle workspace holds none of it.
+ */
+export const IDLE_GRACE_MS = 2 * 60_000;
+/** @deprecated The grace is storage retention now, not slot holding; the name stays for callers that import it. */
+export const IDLE_SLOT_GRACE_MS = IDLE_GRACE_MS;
+/** A thread waiting for the person (a login) keeps its retained workspace this long before storage reclaim. */
+export const WAITING_GRACE_MS = 5 * 60_000;
+export const WAITING_SLOT_GRACE_MS = WAITING_GRACE_MS;
 export { POOL_COOLDOWN_MS };
 
 /** How long past its limit a workspace may run before Forge itself stops it, which leaves the sandbox host's own wall clock the first chance. */
@@ -196,8 +203,98 @@ export class ForgeScheduler {
 		await q.query("insert into pim_forge.forge_compute_usage (owner_id, thread_id, provider, began_at, reason, cap_at) values ($1,$2,$3,$4,'slot',$5)", [ownerId, threadId, provider, at, wallClockMin === null ? null : this.at(at.getTime() + wallClockMin * MINUTE_MS)]);
 	}
 
+	/**
+	 * Takes execution admission for one bounded operation (a check, a push) on a retained workspace, without
+	 * queueing: atomic under the pool lock, so two operations racing one free slot cannot both take it. Answers
+	 * whether this call took the slot (`acquired`, to be released when the operation ends), already held it, or
+	 * the pool is an outpost (no hosted admission exists there). A full or unhealthy pool takes nothing and
+	 * queues nothing: the caller refuses the operation instead of running it unadmitted.
+	 */
+	async tryAcquireExecution(threadId: string, poolId: string, ownerId: string, tenantId: string | null = null): Promise<{ acquired: boolean; held: boolean; outpost: boolean }> {
+		return tx(this.db, async (q) => {
+			await lockPool(q, poolId);
+			const pool = (await q.query<Row>("select * from pim_forge.forge_pools where pool_id = $1", [poolId])).rows[0];
+			if (!pool || !pool.enabled || (pool.owner_id && pool.owner_id !== ownerId)) return { acquired: false, held: false, outpost: false };
+			if (pool.provider === "outpost" && pool.computer_id) {
+				if (pool.owner_id !== ownerId) return { acquired: false, held: false, outpost: false };
+				return { acquired: false, held: true, outpost: true };
+			}
+			if ((await q.query("select 1 from pim_forge.forge_slots where thread_id = $1", [threadId])).rows.length) return { acquired: false, held: true, outpost: false };
+			const { wallClockMin } = await this.checkQuota(q, ownerId, tenantId, { startingWorkspaceThread: true });
+			const b = await this.breaker(q, poolId);
+			if (!poolAvailable(b, this.clock())) return { acquired: false, held: false, outpost: false };
+			const held = Number((await q.query<Row>("select count(*) c from pim_forge.forge_slots where pool_id = $1", [poolId])).rows[0]!.c);
+			const waiting = Number((await q.query<Row>("select count(*) c from pim_forge.forge_queue where pool_id = $1", [poolId])).rows[0]!.c);
+			if (held >= pool.size || waiting > 0) return { acquired: false, held: false, outpost: false };
+			await this.takeSlot(q, threadId, poolId, ownerId, wallClockMin);
+			await this.saveBreaker(q, poolId, reservePool(b, threadId));
+			return { acquired: true, held: true, outpost: false };
+		});
+	}
+
+	/**
+	 * Crash reconciliation for execution admission: a slot whose thread is between turns (idle, failed, or waiting
+	 * for the person), has nothing pending, is under no worker's live lease and no running harness turn, and took
+	 * its slot no later than the grace ago is an orphan — its execution ended but the release never landed. Frees
+	 * it (ending its stretch) and stamps the retained-since marker the storage sweep reads, so the workspace
+	 * itself is retained untouched. Returns the pools freed, for promotion.
+	 */
+	async releaseStaleExecutions(): Promise<string[]> {
+		const now = this.clock();
+		const pools = (await this.db.query<Row>("select pool_id from pim_forge.forge_pools")).rows.map((r) => r.pool_id as string);
+		const freed: string[] = [];
+		for (const poolId of pools) {
+			await tx(this.db, async (q) => {
+				await lockPool(q, poolId);
+				const stale = (
+					await q.query<Row>(
+						`select s.thread_id from pim_forge.forge_slots s join pim_forge.forge_threads t on t.thread_id = s.thread_id
+						 where s.pool_id = $1 and t.state in ('idle', 'failed', 'waiting_input')
+						   and extract(epoch from s.acquired_at) * 1000 <= $2
+						   and (t.lease_expires_at is null or t.lease_expires_at <= now())
+						   and not exists (select 1 from pim_forge.forge_inbox i where i.thread_id = s.thread_id and i.status in ('pending', 'sending'))
+						   and not exists (select 1 from pim_forge.forge_harness_runs r where r.thread_id = s.thread_id and r.status = 'running')
+						 for update of s`,
+						[poolId, now - this.idleGraceMs],
+					)
+				).rows;
+				for (const row of stale) {
+					await q.query("delete from pim_forge.forge_slots where thread_id = $1", [row.thread_id]);
+					await q.query("update pim_forge.forge_compute_usage set ended_at = $2, reason = 'idle' where thread_id = $1 and ended_at is null", [row.thread_id, this.at(now)]);
+					await q.query("update pim_forge.forge_threads set provisioning = coalesce(provisioning, '{}'::jsonb) || jsonb_build_object('retainedSince', $2::bigint) where thread_id = $1", [row.thread_id, now]);
+				}
+				if (stale.length) freed.push(poolId);
+			});
+		}
+		return freed;
+	}
+
+	/**
+	 * Retained workspaces whose storage grace has run out: a workspace exists, execution admission was released
+	 * (the retained-since marker), the thread is between turns with nothing pending, and no teardown is in flight.
+	 * The worker's storage sweep reclaims these; a failure there delays only the reclaim, never admission.
+	 */
+	async retainedCandidates(): Promise<string[]> {
+		const now = this.clock();
+		return (
+			await this.db.query<Row>(
+				`select t.thread_id from pim_forge.forge_threads t
+				 where t.workspace_ref is not null and t.compute_torn_down_at is null and (t.teardown_state = 'none' or (t.teardown_state = 'destroying' and t.destroy_intent is not null))
+				   and t.state in ('idle', 'failed', 'waiting_input')
+				   and (t.provisioning ->> 'retainedSince') is not null
+				   and (t.provisioning ->> 'retainedSince')::bigint <= $1::bigint - case when t.state = 'waiting_input' then $2::bigint else $3::bigint end
+				   and not exists (select 1 from pim_forge.forge_inbox i where i.thread_id = t.thread_id and i.status in ('pending', 'sending'))
+				 order by (t.provisioning ->> 'retainedSince')::bigint`,
+				[now, WAITING_GRACE_MS, this.idleGraceMs],
+			)
+		).rows.map((r) => r.thread_id as string);
+	}
+
 	/** Promotes in every pool: fills slots freed by a caller that couldn't, and expires overdue waiters (the 30-minute deadline). */
 	async sweep(): Promise<string[]> {
+		// Orphaned execution admission (a worker that died between a turn's end and its slot release) is freed
+		// first, so retained idle workspaces never hold a pool hostage; promotion below fills what freed.
+		await this.releaseStaleExecutions();
 		const pools = (await this.db.query<Row>("select pool_id from pim_forge.forge_pools")).rows.map((r) => r.pool_id as string);
 		const out: string[] = [];
 		for (const p of pools) out.push(...(await this.promote(p)));
@@ -265,7 +362,10 @@ export class ForgeScheduler {
 				}
 				await this.takeSlot(q, next.thread_id, poolId, next.owner_id, wallClockMin);
 				b = reservePool(b, next.thread_id);
-				await this.store.setState(q, next.thread_id, "provisioning", null, null);
+				// A promoted thread that already has its retained workspace goes back to idle to execute in it;
+				// only a thread with none is provisioning.
+				const hasWorkspace = (await q.query<Row>("select workspace_ref is not null as has from pim_forge.forge_threads where thread_id = $1", [next.thread_id])).rows[0]?.has === true;
+				await this.store.setState(q, next.thread_id, hasWorkspace ? "idle" : "provisioning", null, null);
 				promoted.push(next.thread_id);
 			}
 			await this.saveBreaker(q, poolId, b);

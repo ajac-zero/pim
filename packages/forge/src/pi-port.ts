@@ -11,7 +11,7 @@ import { type Db } from "./db";
 import { resolveComputeForHandle, type ComputeProvider } from "./compute";
 import { PgPiStorage } from "./pi-storage";
 import type { TurnPort, TurnRequest, TurnResult } from "./ports";
-import { type ForgeStore, type ThreadRow } from "./store";
+import { destinationOf, type ForgeStore, type ThreadRow } from "./store";
 import { environmentBrief } from "@pim/coding/repo-environment";
 import { NO_ENVIRONMENT, type CodingEnvironment } from "@pim/coding/environment-cache";
 import { thinkingLevelOf } from "./profile";
@@ -140,6 +140,9 @@ export class PiTurnPort implements TurnPort {
 			const onAbort = () => void root.abort(BACKGROUND_CONTEXT);
 			turn.signal.addEventListener("abort", onAbort);
 			// The transcript: every message of the log not yet recorded (a replayed cursor is dropped), written as the turn goes so the page follows it.
+			// Command telemetry: a call's start is the assistant entry's time and its end the result entry's, when
+			// the log carries them; the command text comes from the call's own arguments (bash's `command`).
+			const callTimes = new Map<string, { name: string; command: string; at: number | null }>();
 			const flush = async () => {
 				const page = await root.entries({ order: "ascending" }, 1000, undefined, BACKGROUND_CONTEXT);
 				for (const e of page.items) {
@@ -147,8 +150,18 @@ export class PiTurnPort implements TurnPort {
 					if (AssistantEntry.is(e) && m) {
 						const calls = (m.content as any[]).filter((c) => c.type === "toolCall").map((c) => ({ id: c.id, name: c.name, arguments: c.arguments }));
 						const thought = thinkingOf(m.content);
+						for (const call of calls) {
+							const commandId = `harness:${turn.operationId}:${call.id}`;
+							const command = typeof call.arguments?.command === "string" ? call.arguments.command : call.name;
+							const at = typeof m.timestamp === "number" ? m.timestamp : null;
+							callTimes.set(call.id, { name: call.name, command, at });
+							await store.commandStarted(store.db, { commandId, threadId: turn.threadId, ownerId: thread.ownerId, turnOperation: turn.operationId, kind: call.name === "bash" ? "shell" : "tool", command, cwd: typeof call.arguments?.cwd === "string" ? call.arguments.cwd : null, destination: destinationOf(thread), workspaceId: thread.workspaceRef?.id ? String(thread.workspaceRef.id) : null, startedAt: at, meta: { tool: call.name, harness: "pi" } }).catch(() => {});
+						}
 						await turn.emit({ kind: "message", role: "assistant", sourceCursor: `pi:${e.id}`, data: { text: textOf(m.content), ...(thought ? { thinking: thought } : {}), operationId: turn.operationId, ...(calls.length ? { toolCalls: calls } : {}) } });
 					} else if (ToolResultEntry.is(e) && m) {
+						const started = callTimes.get(m.toolCallId);
+						const endedAt = typeof m.timestamp === "number" ? m.timestamp : null;
+						await store.commandFinished(store.db, `harness:${turn.operationId}:${m.toolCallId}`, { status: m.isError ? "failed" : "completed", startedAt: started?.at ?? null, endedAt, durationMs: started?.at != null && endedAt !== null ? endedAt - started.at : null, output: textOf(m.content).slice(-20_000), outputRef: `tool:${m.toolCallId}` }).catch(() => {});
 						await turn.emit({ kind: "message", role: "tool", sourceCursor: `pi:${e.id}`, data: { toolCallId: m.toolCallId, name: m.toolName, text: textOf(m.content), isError: !!m.isError, operationId: turn.operationId } });
 					}
 				}

@@ -662,7 +662,8 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 			expect(putCalls).toBe(1);
 			// Workspace, handle, slot, and original checkout are completely intact.
 			expect((await s.store.get(threadId))!.workspaceRef).toEqual(handle);
-			expect(await s.scheduler.slots("default")).toContain(threadId);
+			// The workspace (and its slot-free retention) survives; admission was already handed back at turn end.
+		expect(await s.scheduler.slots("default")).not.toContain(threadId);
 			expect((await s.sandboxes.exec(handle, ["cat", "source.ts"])).stdout).toBe("v2-unsaved");
 			// Previous known-good autosave row and S3 object remain untouched!
 			const stillPrev = (await s.pool.query("select head_sha, object_key, sha256 from pim_forge.forge_autosaves where thread_id = $1", [threadId])).rows[0];
@@ -1718,8 +1719,8 @@ describe("fail-closed workspace durability, dirty/untracked restoration, races, 
 			const testRes = await runPromise;
 			expect(testRes.exitCode).toBe(0);
 			expect(readFileSync(join(wdRun, "from-tests.ts"), "utf8")).toBe("unique-from-runtests\n");
-			// After runTests completes and releases its pin, reap succeeds and backs up `from-tests.ts`!
-			s.advance(1000);
+			// After runTests completes and releases its pin, reap succeeds once the storage grace from the check end runs out, and backs up `from-tests.ts`!
+			s.advance(121_000);
 			expect(await wRun.reap()).toContain(tRun);
 			const hCheckRun = await s.sandboxes.create(`${tRun}-check`, {});
 			await prepareStrict((await s.store.get(tRun))!, hCheckRun);

@@ -119,6 +119,11 @@ export class ForgeWorker {
 		return this.d.computeForHandle?.(handle) ?? resolveComputeForHandle(this.d.compute, handle);
 	}
 
+	/** Whether this thread's placement is the owner's paired outpost, judged on the persisted pool row. Only outpost workspaces get the permanent retained policy; hosted threads keep the original failure-and-backoff semantics. */
+	private async threadIsOutpost(t: { ownerId: string; placement?: { pool?: string; computerId?: string } | null }): Promise<boolean> {
+		return !!t.placement?.pool && (await this.d.scheduler.isOutpostPool(t.placement.pool, t.ownerId, t.placement.computerId));
+	}
+
 	/** The retained-workspace record on a thread, when it names the workspace it still holds. */
 	private retainedOf(t: { provisioning?: { retainedWorkspace?: { workspaceId?: unknown; reason?: unknown } | null } | null; workspaceRef?: { id?: unknown } | null }): { reason: string } | null {
 		const retained = t.provisioning?.retainedWorkspace;
@@ -233,7 +238,7 @@ export class ForgeWorker {
 				return false;
 			}
 			// Retained: this workspace already proved unquiesceable once. Do not loop autosave attempts against it; it stays until the thread runs again (which re-evaluates it once) or the person discards it.
-			if (this.retainedOf(t)) return false;
+			if (this.retainedOf(t) && (await this.threadIsOutpost(t))) return false;
 
 			// If a prior teardown already committed an immutable `destroying` intent (backup verified, workspace frozen under exact instanceId/token) and only `destroySafe` failed transiently, finish deleting that exact instance idempotently.
 			if (t.teardownState === "destroying" && t.workspaceRef && t.destroyIntent && t.workspaceRef.id === t.destroyIntent.workspaceId) {
@@ -328,7 +333,8 @@ export class ForgeWorker {
 				// Support is judged on this workspace's own provider, never on an unrelated backend sharing the routed compute.
 				exactCompute = this.handleCompute(t.workspaceRef);
 				if (!exactCompute?.quiesce || !exactCompute.destroySafe) {
-					await this.recordRetained(id, epoch, "quiesce_unsupported", "This workspace's provider cannot prove it idle before deletion, so Pim keeps it instead of destroying it");
+					if (await this.threadIsOutpost(t)) await this.recordRetained(id, epoch, "quiesce_unsupported", "This workspace's provider cannot prove it idle before deletion, so Pim keeps it instead of destroying it");
+					else await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining workspace", false));
 					return false;
 				}
 				const preFreeze = (await store.get(id)) ?? t;
@@ -339,7 +345,8 @@ export class ForgeWorker {
 				if (error instanceof LeaseLostError) return false;
 				if (error instanceof WorkspaceBusyError) {
 					if (error.code === "quiesce_unverifiable") {
-						await this.recordRetained(id, epoch, "quiesce_unverifiable", error.message);
+						if (await this.threadIsOutpost(t)) await this.recordRetained(id, epoch, "quiesce_unverifiable", error.message);
+						else await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("quiesce_unsupported", error.message, false));
 						return false;
 					}
 					await this.recordAutosaveFailure(id, epoch, kind, new AutosaveError("workspace_busy", error.message, true));
@@ -579,10 +586,11 @@ export class ForgeWorker {
 				const t = await store.get(id);
 				if (!t?.workspaceRef || t.state !== "archived" || t.computeTornDownAt) continue;
 				const discard = t.provisioning?.discardUnsaved === true;
+				const outpostThread = await this.threadIsOutpost(t);
 				// Archived outpost files stay until an explicit discard; there is no teardown loop for them.
-				if (!discard && t.placement?.pool && (await this.d.scheduler.isOutpostPool(t.placement.pool, t.ownerId, t.placement.computerId))) continue;
-				// Retained archived workspaces wait for the person's discard; they are not re-attempted every sweep.
-				if (!discard && this.retainedOf(t) && t.teardownState !== "destroying") continue;
+				if (!discard && outpostThread) continue;
+				// Retained archived outpost workspaces wait for the person's discard; they are not re-attempted every sweep. Hosted workspaces retry through the normal failure backoff below.
+				if (!discard && outpostThread && this.retainedOf(t) && t.teardownState !== "destroying") continue;
 				const backoff = t.provisioning?.autosaveFailure as { nextRetryAt?: number } | undefined;
 				if (backoff && Number(backoff.nextRetryAt ?? 0) > this.clock()) continue;
 
@@ -612,7 +620,8 @@ export class ForgeWorker {
 							lease.assertLease();
 							exactCompute = this.handleCompute(t.workspaceRef);
 							if (!exactCompute?.quiesce || !exactCompute.destroySafe) {
-								await this.recordRetained(id, epoch, "quiesce_unsupported", "This workspace's provider cannot prove it idle before deletion, so Pim keeps it instead of destroying it");
+								if (outpostThread) await this.recordRetained(id, epoch, "quiesce_unsupported", "This workspace's provider cannot prove it idle before deletion, so Pim keeps it instead of destroying it");
+								else await this.recordAutosaveFailure(id, epoch, "archive", new AutosaveError("quiesce_unsupported", "Compute provider does not support safe workspace quiescence/freeze; retaining archived workspace", false));
 								continue;
 							}
 							quiesce = await exactCompute.quiesce(t.workspaceRef);
@@ -643,7 +652,8 @@ export class ForgeWorker {
 							if (error instanceof LeaseLostError) continue;
 							if (error instanceof AutosaveError && error.reason === "teardown_aborted") continue;
 							if (error instanceof WorkspaceBusyError && error.code === "quiesce_unverifiable") {
-								await this.recordRetained(id, epoch, "quiesce_unverifiable", error.message);
+								if (outpostThread) await this.recordRetained(id, epoch, "quiesce_unverifiable", error.message);
+								else await this.recordAutosaveFailure(id, epoch, "archive", new AutosaveError("quiesce_unsupported", error.message, false));
 								continue;
 							}
 							const wrapped = error instanceof WorkspaceBusyError ? new AutosaveError("workspace_busy", error.message, true) : error;

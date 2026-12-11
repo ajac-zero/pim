@@ -237,6 +237,15 @@ describe("CodingWorkspaceEngine", () => {
 });
 
 describe("Link coding_ws frames", () => {
+	/** Waits (bounded) for the actual reply/frame instead of sleeping a fixed guess: on a slow or loaded host the ack, not the clock, is the signal. */
+	const waitForSent = async (sent: string[], check: () => boolean, what: string): Promise<void> => {
+		const deadline = Date.now() + 10_000;
+		while (!check()) {
+			if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}; last frames: ${sent.slice(-3).join(" | ")}`);
+			await new Promise((r) => setTimeout(r, 10));
+		}
+	};
+
 	it("answers coding calls and streams exec output, stdin and abort over ws_exec frames", async () => {
 		const dir = await base();
 		const engine = new CodingWorkspaceEngine({ baseDir: dir });
@@ -247,21 +256,24 @@ describe("Link coding_ws frames", () => {
 			exec: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, truncated: false }),
 		};
 		const link = new Link(machine, (m) => sent.push(String(m)));
-		const call = (id: string, op: string, args: Record<string, unknown>) => link.receive(JSON.stringify({ type: "call", id, op, args }));
-		const replies = () => sent.filter((s) => s.includes('"reply"')).map((s) => JSON.parse(s));
-		const execFrames = () => sent.filter((s) => s.includes('"ws_exec"')).map((s) => JSON.parse(s));
-		call("c1", "coding_ws_create", { sessionId: "thread-one" });
-		await new Promise((r) => setTimeout(r, 50));
-		expect(replies().at(-1)).toMatchObject({ id: "c1", result: { sessionId: "thread-one" } });
-		call("c2", "coding_ws_exec_open", { channel: 7, sessionId: "thread-one", cmd: ["cat"], timeoutMs: 10_000 });
-		await new Promise((r) => setTimeout(r, 50));
-		expect(replies().at(-1)).toMatchObject({ id: "c2", result: null });
-		link.receive(JSON.stringify({ type: "ws_exec_in", channel: 7, data: "hello" }));
-		link.receive(JSON.stringify({ type: "ws_exec_in", channel: 7, end: true }));
-		await new Promise((r) => setTimeout(r, 200));
-		expect(execFrames().filter((f) => f.event.type === "stdout").map((f) => f.event.data).join("")).toContain("hello");
-		expect(execFrames().at(-1)?.event).toEqual({ type: "exit", code: 0 });
-		link.close();
+		try {
+			const call = (id: string, op: string, args: Record<string, unknown>) => link.receive(JSON.stringify({ type: "call", id, op, args }));
+			const replies = () => sent.filter((s) => s.includes('"reply"')).map((s) => JSON.parse(s));
+			const execFrames = () => sent.filter((s) => s.includes('"ws_exec"')).map((s) => JSON.parse(s));
+			call("c1", "coding_ws_create", { sessionId: "thread-one" });
+			await waitForSent(sent, () => replies().some((r) => r.id === "c1"), "c1 create reply");
+			expect(replies().find((r) => r.id === "c1")).toMatchObject({ id: "c1", result: { sessionId: "thread-one" } });
+			call("c2", "coding_ws_exec_open", { channel: 7, sessionId: "thread-one", cmd: ["cat"], timeoutMs: 10_000 });
+			await waitForSent(sent, () => replies().some((r) => r.id === "c2"), "c2 exec-open ack");
+			expect(replies().find((r) => r.id === "c2")).toMatchObject({ id: "c2", result: null });
+			link.receive(JSON.stringify({ type: "ws_exec_in", channel: 7, data: "hello" }));
+			link.receive(JSON.stringify({ type: "ws_exec_in", channel: 7, end: true }));
+			await waitForSent(sent, () => execFrames().some((f) => f.event?.type === "exit"), "cat exit frame");
+			expect(execFrames().filter((f) => f.event.type === "stdout").map((f) => f.event.data).join("")).toContain("hello");
+			expect(execFrames().at(-1)?.event).toEqual({ type: "exit", code: 0 });
+		} finally {
+			link.close();
+		}
 	});
 
 	it("drops an oversize stdin frame instead of writing it whole", async () => {
@@ -272,28 +284,36 @@ describe("Link coding_ws frames", () => {
 			{ root: dir, codingWorkspaces: engine, exec: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, truncated: false }) },
 			(m) => sent.push(String(m)),
 		);
-		const call = (id: string, op: string, args: Record<string, unknown>) => link.receive(JSON.stringify({ type: "call", id, op, args }));
-		call("c1", "coding_ws_create", { sessionId: "thread-one" });
-		await new Promise((r) => setTimeout(r, 50));
-		call("c2", "coding_ws_exec_open", { channel: 9, sessionId: "thread-one", cmd: ["cat"], timeoutMs: 10_000 });
-		await new Promise((r) => setTimeout(r, 50));
-		link.receive(JSON.stringify({ type: "ws_exec_in", channel: 9, data: "x".repeat(300_000) }));
-		link.receive(JSON.stringify({ type: "ws_exec_in", channel: 9, data: "ok" }));
-		link.receive(JSON.stringify({ type: "ws_exec_in", channel: 9, end: true }));
-		await new Promise((r) => setTimeout(r, 250));
-		const out = sent.filter((s) => s.includes('"ws_exec"')).map((s) => JSON.parse(s)).filter((f) => f.event.type === "stdout").map((f) => f.event.data).join("");
-		expect(out).toBe("ok");
-		link.close();
+		try {
+			const call = (id: string, op: string, args: Record<string, unknown>) => link.receive(JSON.stringify({ type: "call", id, op, args }));
+			const replies = () => sent.filter((s) => s.includes('"reply"')).map((s) => JSON.parse(s));
+			const execFrames = () => sent.filter((s) => s.includes('"ws_exec"')).map((s) => JSON.parse(s));
+			call("c1", "coding_ws_create", { sessionId: "thread-one" });
+			await waitForSent(sent, () => replies().some((r) => r.id === "c1"), "c1 create reply");
+			call("c2", "coding_ws_exec_open", { channel: 9, sessionId: "thread-one", cmd: ["cat"], timeoutMs: 10_000 });
+			await waitForSent(sent, () => replies().some((r) => r.id === "c2"), "c2 exec-open ack");
+			link.receive(JSON.stringify({ type: "ws_exec_in", channel: 9, data: "x".repeat(300_000) }));
+			link.receive(JSON.stringify({ type: "ws_exec_in", channel: 9, data: "ok" }));
+			link.receive(JSON.stringify({ type: "ws_exec_in", channel: 9, end: true }));
+			await waitForSent(sent, () => execFrames().some((f) => f.event?.type === "exit"), "cat exit frame");
+			const out = execFrames().filter((f) => f.event.type === "stdout").map((f) => f.event.data).join("");
+			expect(out).toBe("ok");
+		} finally {
+			link.close();
+		}
 	});
 
 	it("refuses coding calls on a machine with no coding engine, asking for an update", async () => {
 		const dir = await base();
 		const sent: string[] = [];
 		const link = new Link({ root: dir, exec: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, truncated: false }) }, (m) => sent.push(String(m)));
-		link.receive(JSON.stringify({ type: "call", id: "c9", op: "coding_ws_create", args: { sessionId: "thread-one" } }));
-		await new Promise((r) => setTimeout(r, 50));
-		expect(sent.join("\n")).toContain("ENOSYS");
-		expect(sent.join("\n")).toContain("Update pim-computer");
+		try {
+			link.receive(JSON.stringify({ type: "call", id: "c9", op: "coding_ws_create", args: { sessionId: "thread-one" } }));
+			await waitForSent(sent, () => sent.join("\n").includes("ENOSYS"), "ENOSYS reply");
+			expect(sent.join("\n")).toContain("Update pim-computer");
+		} finally {
+			link.close();
+		}
 	});
 });
 

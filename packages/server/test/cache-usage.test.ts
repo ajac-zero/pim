@@ -20,12 +20,13 @@ describe("turnHistory", () => {
 
 	it("lists calls newest first with the tiers, the hit rate and the cost in dollars", () => {
 		const turns = turnHistory([
-			row("old", "2026-01-01T00:00:00Z", { input_tokens: 100, cache_read_tokens: 300, cache_write_tokens: 100, output_tokens: 7, cost_microusd: 1_000_000 }),
+			row("old", "2026-01-01T00:00:00Z", { input_tokens: 100, cache_read_tokens: 300, cache_write_tokens: 100, cache_write_5m_tokens: 60, cache_write_1h_tokens: 40, output_tokens: 7, cost_microusd: 1_000_000 }),
 			row("new", "2026-01-02T00:00:00Z"),
 		]);
 		expect(turns.map((t) => t.id)).toEqual(["new", "old"]);
-		expect(turns[1]).toEqual({ id: "old", at: "2026-01-01T00:00:00.000Z", model: "m", input: 100, cacheRead: 300, cacheWrite: 100, output: 7, hitRatio: 0.6, cost: 1 });
-		expect(turns[0]).toMatchObject({ input: 10, output: 5, hitRatio: null, cost: 0.0025 });
+		expect(turns[1]).toEqual({ id: "old", at: "2026-01-01T00:00:00.000Z", model: "m", input: 100, cacheRead: 300, cacheWrite: 100, cacheWrite5m: 60, cacheWrite1h: 40, output: 7, hitRatio: 0.6, cost: 1 });
+		// A row from before the split was kept reads as no split, its total intact.
+		expect(turns[0]).toMatchObject({ input: 10, output: 5, cacheWrite5m: 0, cacheWrite1h: 0, hitRatio: null, cost: 0.0025 });
 	});
 
 	it("treats missing or null cache fields as zero and drops calls that used no tokens", () => {

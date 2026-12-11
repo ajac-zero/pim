@@ -51,6 +51,8 @@ describe("the sandbox's checkout through the broker", () => {
 		const before = cmds.length;
 		await prepareCheckout(deps, t, { id: "x", provider: "x", tag: "x" });
 		expect(cmds.slice(before).some((c) => c[1] === "clone")).toBe(false);
+		// A resumed preparation rewrites the credential config too, so a workspace carrying an old or unresolvable helper value is healed rather than kept.
+		expect(cmds.slice(before).some((c) => c[3]?.endsWith(".helper"))).toBe(true);
 	});
 
 	it("tries a clone again while the host is rate limiting or briefly down, pausing between tries, and fails at once on anything else", async () => {

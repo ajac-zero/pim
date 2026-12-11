@@ -277,7 +277,7 @@ describe("git broker over smart HTTP", () => {
 		faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("write", { path: "sum.cjs", content: "module.exports = (a, b) => a + b;\n" }), { stopReason: "toolUse" }),
 			fauxAssistantMessage(fauxToolCall("test", { command: "node -e 'const a=require(\"node:assert/strict\");a.match(process.version,/^v26\\./);a.equal(require(\"./sum.cjs\")(7, -3), 4)' && test \"$(pnpm --version)\" = 12.0.0" }), { stopReason: "toolUse" }),
-			fauxAssistantMessage(fauxToolCall("bash", { command: `git add sum.cjs && git -c user.name=Pim -c user.email=coding@pim.invalid commit -m 'Add sum' && git push origin HEAD:refs/heads/${branch} && node /workspace/.config/pim/git/helper.mjs pull-request --title 'Add sum' --body 'Tested 7 plus -3'` }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("bash", { command: `git add sum.cjs && git -c user.name=Pim -c user.email=coding@pim.invalid commit -m 'Add sum' && git push origin HEAD:refs/heads/${branch} && node ../.config/pim/git/helper.mjs pull-request --title 'Add sum' --body 'Tested 7 plus -3'` }), { stopReason: "toolUse" }),
 			fauxAssistantMessage("Committed, tested and requested review."),
 		]);
 		try {

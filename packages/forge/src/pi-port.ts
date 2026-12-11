@@ -3,9 +3,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { AssistantEntry, createRegistry, defineExtension, Harness, section, ToolResultEntry } from "@earendil-works/pi-durable";
-import { workspaceGitAuthDir } from "@pim/coding/git-broker/workspace-credential";
 import { describeModelFailure } from "@pim/coding/model-error";
-import { WORKSPACE_ROOT, workspaceRoot } from "@pim/coding/workspace/types";
 import { createCodingTools, type JournalEntry, type ToolJournal } from "@pim/coding/tools/index";
 import { type Db } from "./db";
 import { resolveComputeForHandle, type ComputeProvider } from "./compute";
@@ -17,8 +15,8 @@ import { NO_ENVIRONMENT, type CodingEnvironment } from "@pim/coding/environment-
 import { thinkingLevelOf } from "./profile";
 import { rootOperation } from "./worker";
 
-export const piCodingPrompt = (root: string = WORKSPACE_ROOT): string => `You are a coding agent working in a sandboxed checkout of the repository. Make the change the task asks for, run its tests, and commit your work on the branch you are on. When the work is ready and the tests pass, push that branch with \`git push origin HEAD:refs/heads/<branch>\` from bash (fast-forward only: never force; never push or merge main or the default branch, the broker refuses it), then open the pull request with \`node ${workspaceGitAuthDir(root)}/helper.mjs pull-request --title "<title>" --body "<what changed and how you checked it>"\`. The coordinating assistant may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.`;
-/** The default, for the `/workspace` root. */
+// The helper sits beside the checkout (`<root>/.config/pim/git/`), so from the checkout root it is one relative path on every backend, including a native Outpost whose root is a host directory no absolute workspace path names.
+export const piCodingPrompt = (): string => `You are a coding agent working in a sandboxed checkout of the repository. Make the change the task asks for, run its tests, and commit your work on the branch you are on. When the work is ready and the tests pass, push that branch with \`git push origin HEAD:refs/heads/<branch>\` from bash (fast-forward only: never force; never push or merge main or the default branch, the broker refuses it), then, from the checkout root, open the pull request with \`node ../.config/pim/git/helper.mjs pull-request --title "<title>" --body "<what changed and how you checked it>"\`. The coordinating assistant may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.`;
 export const PI_CODING_PROMPT = piCodingPrompt();
 
 /** The tool journal on `forge_tool_journal`: durable by the time `put` returns, since a command starts right after. */
@@ -108,7 +106,7 @@ export class PiTurnPort implements TurnPort {
 		const exact = turn.workspace ? resolveComputeForHandle(this.d.compute, turn.workspace) : null;
 		if (!turn.workspace || !exact?.workspace) return { outcome: "failed", detail: "The thread has no workspace" };
 		const handle = turn.workspace;
-		const prompt = piCodingPrompt(workspaceRoot(await exact.workspace(handle)));
+		const prompt = piCodingPrompt();
 		const storage = await PgPiStorage.open(store, turn.threadId, turn.epoch);
 		const registry = createRegistry();
 		registry.install(

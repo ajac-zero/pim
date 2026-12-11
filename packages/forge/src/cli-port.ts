@@ -6,8 +6,6 @@ import { type CliHarness } from "@pim/coding/harness/types";
 import { authEnv } from "@pim/coding/harness/auth";
 import { HarnessRunner, recoverRun, type RunJournal, type RunnerDeps, type RunRecord, type RunResult } from "@pim/coding/harness/runner";
 import { renewHarnessCredentials, restoreHarnessCredentials, syncHarnessCredentials, writeBackHarnessCredentials, type Restored } from "@pim/coding/vault/inject";
-import { workspaceGitAuthDir } from "@pim/coding/git-broker/workspace-credential";
-import { WORKSPACE_ROOT, workspaceRoot } from "@pim/coding/workspace/types";
 import { isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
 import { computeTag, resolveComputeForHandle, type ComputeProvider } from "./compute";
 import { type Row } from "./db";
@@ -19,8 +17,8 @@ import type { TurnPort, TurnRequest, TurnResult } from "./ports";
 /** The person's login is leased this long and renewed as a run goes on, so a dead worker can't hold it for long. */
 export const HARNESS_LOCK_LEASE_MS = 20 * 60_000;
 
-export const forgeInstructions = (root: string = WORKSPACE_ROOT): string => `You are running as a Pim coding thread. Work in the repository checkout and commit your work on the branch you are on. When the work is ready and the tests pass, push that branch with \`git push origin HEAD:refs/heads/<branch>\` (fast-forward only: never force; never push, rewrite or merge main or the default branch, the broker refuses it), then open the pull request with \`node ${workspaceGitAuthDir(root)}/helper.mjs pull-request --title "<title>" --body "<what changed and how you checked it>"\`. The coordinating assistant may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.`;
-/** The default, for the `/workspace` root. */
+// The helper sits beside the checkout (`<root>/.config/pim/git/`), so from the checkout root it is one relative path on every backend, including a native Outpost whose root is a host directory no absolute workspace path names.
+export const forgeInstructions = (): string => `You are running as a Pim coding thread. Work in the repository checkout and commit your work on the branch you are on. When the work is ready and the tests pass, push that branch with \`git push origin HEAD:refs/heads/<branch>\` (fast-forward only: never force; never push, rewrite or merge main or the default branch, the broker refuses it), then, from the checkout root, open the pull request with \`node ../.config/pim/git/helper.mjs pull-request --title "<title>" --body "<what changed and how you checked it>"\`. The coordinating assistant may push or merge only when authorized by the user, subject to applicable approvals and repository branch protection.`;
 export const FORGE_INSTRUCTIONS = forgeInstructions();
 
 export type CliPortDeps = {
@@ -163,7 +161,7 @@ export class CliTurnPort implements TurnPort {
 			if (prepared.status === "busy") return { outcome: "busy", detail: `Another of your coding threads is running ${cli.name}; this one starts when it ends` };
 			if (prepared.status === "login_required") return { outcome: "login_required", detail: `Connect ${cli.name} with ${cli.login && cli.apiKeyEnv ? "your subscription or API key" : cli.apiKeyEnv ? "your API key" : "your subscription"}, then continue the thread` };
 			const before = { costUsd: sess ? Number(sess.cost_usd) : 0, usage: sess?.usage ?? null };
-			const r = await runner.run({ prompt: turn.prompt, sessionId, resume: turn.resume, maxBudgetUsd: cli.reportsCost ? turn.maxBudgetUsd : null, model: cliModel(thread.profile), effort: cliEffort(thread.profile), instructions: [this.d.instructions ?? forgeInstructions(workspaceRoot(workspace)), (() => { const e = (thread.provisioning as { environment?: CodingEnvironment } | null)?.environment; return e && Array.isArray(e.toolchains) ? environmentBrief(e) : null; })()].filter(Boolean).join("\n\n"), sessionBefore: before }, null).catch((error): RunResult => ({ status: "unanswered", reason: "harness_error", detail: String(error instanceof Error ? error.message : error).slice(0, 500), sessionId: null, sessionCostUsd: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessionUsage: null, model: null, lines: 0 }));
+			const r = await runner.run({ prompt: turn.prompt, sessionId, resume: turn.resume, maxBudgetUsd: cli.reportsCost ? turn.maxBudgetUsd : null, model: cliModel(thread.profile), effort: cliEffort(thread.profile), instructions: [this.d.instructions ?? forgeInstructions(), (() => { const e = (thread.provisioning as { environment?: CodingEnvironment } | null)?.environment; return e && Array.isArray(e.toolchains) ? environmentBrief(e) : null; })()].filter(Boolean).join("\n\n"), sessionBefore: before }, null).catch((error): RunResult => ({ status: "unanswered", reason: "harness_error", detail: String(error instanceof Error ? error.message : error).slice(0, 500), sessionId: null, sessionCostUsd: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessionUsage: null, model: null, lines: 0 }));
 			return this.map(r, sess && sess.session_id === r.sessionId ? before : { costUsd: 0, usage: null });
 		} finally {
 			turn.signal.removeEventListener("abort", onAbort);

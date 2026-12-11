@@ -1,8 +1,12 @@
+import { execFile, spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
+import { createServer } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { Link, type Machine } from "../pim-computer.ts";
+import { workspaceCredentialHelper } from "../../../packages/coding/src/git-broker/workspace-credential.ts";
 import { OutpostWorkspaceProvider, type OutpostTransport } from "../../../packages/coding/src/workspace/outpost.ts";
 import { CodingWorkspaceEngine, CodingWorkspaceError, type CodingExecEvent } from "../coding-workspace.ts";
 
@@ -126,6 +130,93 @@ describe("CodingWorkspaceEngine", () => {
 		});
 		await envRun.done;
 		expect(text(envRun.events, "stdout")).toContain(path.join("thread-one", "work", "repo", ".git", "fp.index"));
+	});
+
+	it("resolves Forge's credential-helper command to the session's real helper, quoted for a root with spaces and a quote, and Git clones through it", async () => {
+		const execFileAsync = promisify(execFile);
+		// A native-style base directory whose name needs shell quoting, as a home folder with a space and an apostrophe would.
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pim coding ws'quote-"));
+		dirs.push(dir);
+		const hostEnv = { ...process.env, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
+		const hostGit = (cwd: string, ...args: string[]) => execFileAsync("git", args, { cwd, env: hostEnv });
+		const source = path.join(dir, "source");
+		await fs.mkdir(source);
+		await hostGit(source, "init", "-q", "-b", "main");
+		await hostGit(source, "config", "user.email", "test@example.test");
+		await hostGit(source, "config", "user.name", "Test");
+		await fs.writeFile(path.join(source, "a.txt"), "one");
+		await hostGit(source, "add", ".");
+		await hostGit(source, "commit", "-qm", "one");
+		await hostGit(dir, "clone", "--quiet", "--bare", source, path.join(dir, "demo.git"));
+		let token = "pimgit_initial.grant";
+		let renewals = 0;
+		const requests: string[] = [];
+		const server = createServer((req, res) => {
+			const requestUrl = new URL(req.url!, "http://broker.test");
+			requests.push(requestUrl.pathname);
+			const auth = req.headers.authorization;
+			if (auth !== `Bearer ${token}` && auth !== `Basic ${Buffer.from("pim:" + token).toString("base64")}`) return void res.writeHead(401, { "www-authenticate": 'Basic realm="Pim git broker"' }).end();
+			if (requestUrl.pathname === "/demo.git/credential") {
+				token = `pimgit_renewed${++renewals}.grant`;
+				return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token }));
+			}
+			if (requestUrl.pathname.includes("receive-pack")) return void res.writeHead(403).end();
+			const backend = spawn("git", ["http-backend"], { env: { ...hostEnv, GIT_PROJECT_ROOT: dir, GIT_HTTP_EXPORT_ALL: "1", PATH_INFO: requestUrl.pathname, QUERY_STRING: requestUrl.search.slice(1), REQUEST_METHOD: req.method!, CONTENT_TYPE: req.headers["content-type"] ?? "" } });
+			let buffered = Buffer.alloc(0);
+			let headersSent = false;
+			backend.stdout.on("data", (chunk: Buffer) => {
+				if (headersSent) return void res.write(chunk);
+				buffered = Buffer.concat([buffered, chunk]);
+				const end = buffered.indexOf("\r\n\r\n");
+				if (end < 0) return;
+				const headers = Object.fromEntries(buffered.subarray(0, end).toString().split("\r\n").map((line) => {
+					const at = line.indexOf(":");
+					return [line.slice(0, at), line.slice(at + 1).trim()];
+				}));
+				res.writeHead(200, headers);
+				headersSent = true;
+				res.write(buffered.subarray(end + 4));
+			});
+			backend.on("close", () => res.end());
+			req.pipe(backend.stdin);
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		try {
+			const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/demo.git`;
+			const engine = new CodingWorkspaceEngine({ baseDir: dir });
+			await engine.create("thread-one");
+			await engine.write("thread-one", ".config/pim/git/helper.mjs", 0, Buffer.from(workspaceCredentialHelper).toString("base64"), { truncate: true, mode: 0o700 });
+			await engine.write("thread-one", ".config/pim/git/credential.json", 0, Buffer.from(JSON.stringify({ url, token })).toString("base64"), { truncate: true, mode: 0o600 });
+			const env = { NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
+			const run = async (cmd: string[], cwd: string) => {
+				const done = await collect(engine, { sessionId: "thread-one", cmd, cwd, env, timeoutMs: 30_000 });
+				await done.done;
+				return done.events;
+			};
+			// The exact argv Forge's prepareCheckout issues for a `/workspace` workspace; the engine resolves the helper command it carries.
+			expect((await run(["git", "config", "--global", `credential.${url}.helper`, "!node /workspace/.config/pim/git/helper.mjs"], "/workspace")).at(-1)).toEqual({ type: "exit", code: 0 });
+			expect((await run(["git", "config", "--global", `credential.${url}.useHttpPath`, "true"], "/workspace")).at(-1)).toEqual({ type: "exit", code: 0 });
+			const gitconfig = await fs.readFile(path.join(dir, "thread-one", "home", ".gitconfig"), "utf8");
+			const hostHelper = path.join(dir, "thread-one", "work", ".config/pim/git/helper.mjs");
+			// Read back through Git itself, as Git will when it invokes the helper: one shell-quoted host path, spaces and quote intact.
+			const readBack = await run(["git", "config", "--global", "--get", `credential.${url}.helper`], "/workspace");
+			expect(text(readBack, "stdout").trim()).toBe(`!node '${hostHelper.replaceAll("'", `'"'"'`)}'`);
+			expect(gitconfig).not.toContain("!node /workspace");
+			expect(gitconfig).not.toContain("pimgit_");
+			const cloned = await run(["git", "clone", "--quiet", url, "/workspace/repo"], "/workspace");
+			expect(cloned.at(-1), `${text(cloned, "stderr")}${text(cloned, "stdout")} renewals=${renewals} requests=${requests.join(",")}`).toEqual({ type: "exit", code: 0 });
+			expect(text(cloned, "stderr")).not.toContain("pimgit_");
+			expect(Buffer.from((await engine.read("thread-one", "repo/a.txt", 0, 16)).data, "base64").toString()).toBe("one");
+			expect(renewals).toBeGreaterThanOrEqual(1);
+			expect(requests.every((p) => p.startsWith("/demo.git"))).toBe(true);
+			const credential = JSON.parse(Buffer.from((await engine.read("thread-one", ".config/pim/git/credential.json", 0, 4096)).data, "base64").toString());
+			expect(credential).toEqual({ url, token });
+			// The pull-request instruction's relative form resolves the same helper from the checkout root on this host.
+			expect((await run(["node", "../.config/pim/git/helper.mjs", "store"], "/workspace/repo")).at(-1)).toEqual({ type: "exit", code: 0 });
+		} finally {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
 	});
 
 	it("a session nothing ran in freezes and safe-destroys; frozen exec spends the freeze, so nothing is deleted after it", async () => {

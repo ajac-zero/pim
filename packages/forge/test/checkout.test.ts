@@ -51,6 +51,8 @@ describe("the sandbox's checkout through the broker", () => {
 		const before = cmds.length;
 		await prepareCheckout(deps, t, { id: "x", provider: "x", tag: "x" });
 		expect(cmds.slice(before).some((c) => c[1] === "clone")).toBe(false);
+		// A resumed preparation rewrites the credential config too, so a workspace carrying an old or unresolvable helper value is healed rather than kept.
+		expect(cmds.slice(before).some((c) => c[3]?.endsWith(".helper"))).toBe(true);
 	});
 
 	it("tries a clone again while the host is rate limiting or briefly down, pausing between tries, and fails at once on anything else", async () => {
@@ -147,6 +149,27 @@ describe("the sandbox's checkout through the broker", () => {
 			// No mirrors directory in its environment: a plain clone.
 			expect(existsSync(join(repo, ".git/objects/info/alternates"))).toBe(false);
 			expect(m.cmds.some((c) => c.includes("--reference-if-able"))).toBe(false);
+		});
+
+		it("heals a prepared existing checkout whose stored helper path is unusable, without touching its work", async () => {
+			const m = machine("resume-1");
+			const { threadId } = await s.forge.start(ada, startReq("resume-heal", { harness: "claude-code" }));
+			const thread = (await s.store.get(threadId))!;
+			const deps = { compute: m.compute, credentials: s.credentials, publicUrl: "https://pim.example.test" };
+			const handle = { id: "x", provider: "box", tag: "x" };
+			await prepareCheckout(deps, thread, handle);
+			const repo = join(m.root, "repo");
+			expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("one");
+			// Work made after the checkout, and the broken helper value a native Outpost used to store, as the failed provisioning left it.
+			writeFileSync(join(repo, "edit.txt"), "keep");
+			const broken = await m.compute.exec(handle, ["git", "config", "--global", `credential.${url}.helper`, "!node /workspace/.config/pim/git/helper.mjs"], { cwd: m.root, timeoutMs: 30_000 });
+			expect(broken.code).toBe(0);
+			expect(readFileSync(join(m.root, ".gitconfig"), "utf8")).toContain("!node /workspace/.config/pim/git/helper.mjs");
+			// Resuming the same prepared checkout rewrites the credential config and leaves the checkout and its new work alone.
+			await prepareCheckout(deps, thread, handle);
+			expect(readFileSync(join(m.root, ".gitconfig"), "utf8")).toContain(`!node ${m.root}/.config/pim/git/helper.mjs`);
+			expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("one");
+			expect(readFileSync(join(repo, "edit.txt"), "utf8")).toBe("keep");
 		});
 
 		it("keeps one bare mirror that each clone borrows from, brings it up to date for the next, and survives clones made at once", async () => {

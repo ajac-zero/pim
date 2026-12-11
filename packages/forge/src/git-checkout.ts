@@ -324,6 +324,10 @@ export async function prepareCheckout(
 		await writeMarkerJson(ws, `${gitDir}/${CHECKOUT_READY_FILE}`, marker);
 	};
 
+	// The credential config is rewritten on every preparation, not only before a fresh clone: a resumed workspace may carry a global config written before its backend could resolve the helper path, and refreshGitCredentials has just written a fresh grant beside the helper. Without useHttpPath git doesn't tell the helper which repository it is asked for, and the helper then hands out nothing.
+	await run(["git", "config", "--global", `credential.${url}.helper`, `!node ${workspaceGitAuthDir(root)}/helper.mjs`]);
+	await run(["git", "config", "--global", `credential.${url}.useHttpPath`, "true"]);
+
 	const present = (await d.compute.exec(handle, ["test", "-d", `${repoDir}/.git`], { cwd: root })).code === 0;
 	if (present) {
 		const gitDirRes = await d.compute.exec(handle, ["git", "-C", repoDir, "rev-parse", "--absolute-git-dir"], { cwd: root });
@@ -411,9 +415,6 @@ export async function prepareCheckout(
 	// Fresh sandbox: resolve and validate expected autosave BEFORE cloning base so missing/corrupt backups fail immediately.
 	const plan = await resolvePlan();
 
-	await run(["git", "config", "--global", `credential.${url}.helper`, `!node ${workspaceGitAuthDir(root)}/helper.mjs`]);
-	// Without this git doesn't tell the helper which repository it is asked for, and the helper then hands out nothing.
-	await run(["git", "config", "--global", `credential.${url}.useHttpPath`, "true"]);
 	// A clone borrows the objects of the machine's shared mirror when it keeps one; origin is still the broker's URL, whose credentials are this session's own.
 	const mirror = (await d.compute.exec(handle, ["sh", "-c", MIRROR_SCRIPT, "pim-mirror", createHash("sha256").update(repoName(thread.repo)!).digest("hex"), url], { cwd: root, timeoutMs: 10 * 60_000 }).catch(() => null)) ?? null;
 	const mirrorPath = mirror?.code === 0 ? mirror.stdout.trim() : "";

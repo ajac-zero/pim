@@ -9,7 +9,9 @@ export const workspaceCredentialHelper = `import fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import tls from "node:tls";
-const statePath = new URL("./credential.json", import.meta.url);
+import { fileURLToPath } from "node:url";
+// A real filesystem path, not a URL pathname: a workspace root with a space or quote is percent-encoded in the latter, and the renewed grant must land beside this helper.
+const statePath = fileURLToPath(new URL("./credential.json", import.meta.url));
 const mode = process.argv[2];
 if (mode !== "get" && mode !== "pull-request") process.exit(0);
 // POST to the broker, through the workspace's HTTP proxy when there is one. Node 22 fetch ignores proxy
@@ -77,7 +79,7 @@ async function post(base, path, token, payload) {
 async function renew(state) {
  const { token } = JSON.parse(await post(state.url, "/credential", state.token));
  if (typeof token !== "string" || !/^pimgit_[A-Za-z0-9_.-]+$/.test(token)) throw new Error("bad grant");
- const temporary = statePath.pathname + "." + process.pid;
+ const temporary = statePath + "." + process.pid;
  await fs.writeFile(temporary, JSON.stringify({ url: state.url, token }), { mode: 0o600 });
  await fs.rename(temporary, statePath);
  return token;

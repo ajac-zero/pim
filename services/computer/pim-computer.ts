@@ -432,6 +432,9 @@ function codingFail(code: string, message: string): never {
 }
 const codingCodeOf = (error: unknown): string => (error as { code?: string })?.code ?? "EIO";
 
+/** The one shell command Forge generates as a whole argv element: the git credential helper it stores in the workspace's global git config. Git later runs it through a shell on this host, so the virtual workspace path in it must become this session's real helper path, quoted so a path with spaces or shell metacharacters stays one word. */
+const CREDENTIAL_HELPER_COMMAND = `!node ${WORKSPACE}/.config/pim/git/helper.mjs`;
+
 /** The process table as pid to (parent, process group), or null where the platform cannot say. */
 async function codingProcessTable(): Promise<Map<number, { ppid: number; pgid: number }> | null> {
 	try {
@@ -884,9 +887,9 @@ export class CodingWorkspaceEngine {
 			this.#checkFrozen(session, input.quiesceToken);
 			const cwd = await this.#resolve(sessionId, input.cwd ?? "", true);
 			if (!(await fs.stat(cwd)).isDirectory()) codingFail("ENOTDIR", "cwd is not a directory");
-			// argv paths name the workspace (`/workspace/...`), like cwd does; the host process needs its own root.
+			// argv paths name the workspace (`/workspace/...`), like cwd does; the host process needs its own root. The credential-helper command is a whole argv element Forge generates for `git config`, not a path: it is resolved here, to the session's real helper under its real root, and quoted for the shell Git will run it through later.
 			const work = this.#work(sessionId);
-			const hostArgv = input.cmd.map((a) => (a === "/workspace" ? work : a.startsWith("/workspace/") ? work + a.slice("/workspace".length) : a));
+			const hostArgv = input.cmd.map((a) => (a === CREDENTIAL_HELPER_COMMAND ? `!node ${shellQuote(path.join(work, ".config/pim/git/helper.mjs"))}` : a === "/workspace" ? work : a.startsWith("/workspace/") ? work + a.slice("/workspace".length) : a));
 			const child = spawn(hostArgv[0]!, hostArgv.slice(1), { cwd, env: this.#childEnv(sessionId, input.env), detached: true, stdio: ["pipe", "pipe", "pipe"] });
 			const entry: CodingLedgerEntry = { pid: child.pid, pgid: child.pid, startedAt: Date.now(), endedAt: null, descendants: [] };
 			const running: CodingRunningExec = {

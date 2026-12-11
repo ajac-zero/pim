@@ -8,7 +8,7 @@ import { type Row, type Queryable } from "./db";
 import { CapabilityUnavailableError, ForgeError, LeaseLostError } from "./errors";
 import { capabilitiesOf, LEGACY_AMP_WORKSPACE_MESSAGE, MAX_RESUMES, MAX_SESSION_RESTARTS, type Harness } from "./harnesses";
 import { type AttachmentFetcher, type GitHost, type Objects, type OrbClients, type TurnPort, type TurnRequest, type TurnResult } from "./ports";
-import { WorkspaceBusyError } from "@pim/coding/workspace/types";
+import { WorkspaceBusyError, WorkspaceFileError } from "@pim/coding/workspace/types";
 import { computeTag, Provisioner, resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type ComputeSpec, type QuiesceHandle } from "./compute";
 import { EnvironmentStopped, prepareEnvironment } from "./environment";
 import { WAITING_SLOT_GRACE_MS, type ForgeScheduler } from "./scheduler";
@@ -971,6 +971,72 @@ export class ForgeWorker {
 		}
 		this.wallClock.set(thread.threadId, admitted.wallClockMin);
 		await store.clearRetainedSince(store.db, threadId).catch(() => {});
+		// A retained workspace whose checkout never landed (its first preparation failed before the clone, so no ready marker was written) is prepared here, before any turn: without this a retry goes straight to the harness with no repository to run in. A checkout that is there is left exactly as it was.
+		if (this.d.prepareWorkspace && thread.workspaceRef) {
+			const handle = thread.workspaceRef as ComputeHandle;
+			const owner = this.handleCompute(handle) ?? this.d.compute;
+			const ws = owner?.workspace ? await owner.workspace(handle).catch(() => null) : null;
+			if (ws && owner) {
+				const repoDir = await repoDirOf(owner, handle, this.d.repoDir);
+				const absent = await ws.stat(repoDir).then(
+					() => false,
+					(error: unknown) => {
+						if (error instanceof WorkspaceFileError) return true;
+						throw error;
+					},
+				);
+				if (absent && (await this.prepareCheckout(thread.threadId, epoch))) return "done";
+			}
+		}
+		return null;
+	}
+
+	/** Makes the checkout in the thread's workspace, tearing it down and failing the thread exactly as a first preparation does when that fails. Null when the checkout is ready. */
+	private async prepareCheckout(threadId: string, epoch: number): Promise<StepResult | null> {
+		const { store, scheduler } = this.d;
+		const fresh = (await store.get(threadId))!;
+		try {
+			await this.d.prepareWorkspace!(fresh, fresh.workspaceRef);
+		} catch (error) {
+			const restoreFailed = error instanceof RestoreError;
+			// Only tear down the sandbox if the provider supports safe quiescence AND the frozen workspace holds no unsaved user work and no unbacked sensitive/ignored local files.
+			let gone = false;
+			const exactCompute = fresh.workspaceRef ? this.handleCompute(fresh.workspaceRef) : null;
+			if (exactCompute?.quiesce && exactCompute.destroySafe) {
+				let quiesce: QuiesceHandle | null = null;
+				try {
+					quiesce = await exactCompute.quiesce(fresh.workspaceRef);
+					const state = await inspectWorkspaceState({ ...this.dep, quiesceToken: quiesce.token }, fresh.workspaceRef, fresh);
+					const safeToDestroy =
+						state.kind === "empty" ||
+						(!state.hasDirtyWork && state.retainedLocalPaths.length === 0 && state.unbackedLocalRefs.length === 0 && state.baseSha !== null && state.headSha === state.baseSha);
+					if (safeToDestroy) {
+						await exactCompute.destroySafe(fresh.workspaceRef, quiesce);
+						gone = true;
+						quiesce = null;
+					}
+				} catch {
+					gone = false;
+				} finally {
+					if (quiesce) await exactCompute.unfreeze?.(fresh.workspaceRef, quiesce).catch(() => {});
+				}
+			}
+			const reason = restoreFailed ? "restore_failed" : "checkout_failed";
+			const detail = redactError(error).slice(0, 500);
+			if (restoreFailed) {
+				console.error(JSON.stringify({ event: "pim.forge.restore_failed", thread: threadId, reason: error.reason, forensic: error.forensic, error: detail }));
+			}
+			await store.fenced(threadId, epoch, async (q) => {
+				await store.patch(q, threadId, gone ? { workspace_ref: null, provisioning: null } : { provisioning: null });
+				if (restoreFailed) {
+					await store.appendEvent(q, threadId, { kind: "workspace.restore_failed", data: { ...error.forensic, error: detail } });
+				}
+				await store.failEarly(q, threadId, reason, detail);
+			});
+			if (gone) await scheduler.release(threadId, reason);
+			else await this.releaseExecution(threadId);
+			return "done";
+		}
 		return null;
 	}
 
@@ -1060,49 +1126,8 @@ export class ForgeWorker {
 		}
 		let environment: CodingEnvironment | null = null;
 		if (this.d.prepareWorkspace) {
+			if (await this.prepareCheckout(thread.threadId, epoch)) return "done";
 			const fresh = (await store.get(thread.threadId))!;
-			try {
-				await this.d.prepareWorkspace(fresh, fresh.workspaceRef);
-			} catch (error) {
-				const restoreFailed = error instanceof RestoreError;
-				// Only tear down the sandbox if the provider supports safe quiescence AND the frozen workspace holds no unsaved user work and no unbacked sensitive/ignored local files.
-				let gone = false;
-				const exactCompute = fresh.workspaceRef ? this.handleCompute(fresh.workspaceRef) : null;
-				if (exactCompute?.quiesce && exactCompute.destroySafe) {
-					let quiesce: QuiesceHandle | null = null;
-					try {
-						quiesce = await exactCompute.quiesce(fresh.workspaceRef);
-						const state = await inspectWorkspaceState({ ...this.dep, quiesceToken: quiesce.token }, fresh.workspaceRef, fresh);
-						const safeToDestroy =
-							state.kind === "empty" ||
-							(!state.hasDirtyWork && state.retainedLocalPaths.length === 0 && state.unbackedLocalRefs.length === 0 && state.baseSha !== null && state.headSha === state.baseSha);
-						if (safeToDestroy) {
-							await exactCompute.destroySafe(fresh.workspaceRef, quiesce);
-							gone = true;
-							quiesce = null;
-						}
-					} catch {
-						gone = false;
-					} finally {
-						if (quiesce) await exactCompute.unfreeze?.(fresh.workspaceRef, quiesce).catch(() => {});
-					}
-				}
-				const reason = restoreFailed ? "restore_failed" : "checkout_failed";
-				const detail = redactError(error).slice(0, 500);
-				if (restoreFailed) {
-					console.error(JSON.stringify({ event: "pim.forge.restore_failed", thread: thread.threadId, reason: error.reason, forensic: error.forensic, error: detail }));
-				}
-				await store.fenced(thread.threadId, epoch, async (q) => {
-					await store.patch(q, thread.threadId, gone ? { workspace_ref: null, provisioning: null } : { provisioning: null });
-					if (restoreFailed) {
-						await store.appendEvent(q, thread.threadId, { kind: "workspace.restore_failed", data: { ...error.forensic, error: detail } });
-					}
-					await store.failEarly(q, thread.threadId, reason, detail);
-				});
-				if (gone) await scheduler.release(thread.threadId, reason);
-				else await this.releaseExecution(thread.threadId);
-				return "done";
-			}
 			// What the thread started from, and the repository's environment, built once per workspace.
 			const based = await ensureBase(this.dep, store, fresh).catch(() => fresh);
 			environment = await this.environment(based, epoch, poolId, false);

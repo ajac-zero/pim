@@ -255,7 +255,10 @@ describe("an executed Outpost thread's retained workspace", () => {
 
 	it("prepares a retained workspace whose checkout never landed before its retry turn runs", async () => {
 		let prepares = 0;
-		const port = new ScriptedPort([{ outcome: "completed", text: "retried after preparation" }]);
+		const port = new ScriptedPort([
+			{ outcome: "completed", text: "retried after preparation" },
+			{ outcome: "completed", text: "resumed with edits" },
+		]);
 		const w = s.worker({
 			repoDir: undefined,
 			turns: { "claude-code": port },
@@ -294,6 +297,57 @@ describe("an executed Outpost thread's retained workspace", () => {
 		expect(retried.state, retried.stateDetail ?? "").toBe("idle");
 		expect(prepares).toBe(2);
 		expect(Buffer.from((await engine.read(sessionId, "repo/README.md", 0, 16)).data, "base64").toString()).toBe("hello\n");
+		// The first preparation never completed, so base and environment are initialized on this retry, not skipped.
+		expect(retried.baseSha).toBeTruthy();
+		expect(retried.provisioning?.environment).toBeTruthy();
+		expect(retried.provisioning?.checkoutReady).toBe(true);
+		// Work made in the prepared checkout survives the next resume untouched, and preparation does not run again.
+		await engine.write(sessionId, "repo/edit.txt", 0, Buffer.from("keep").toString("base64"), { truncate: true });
+		await f.steer(ada, threadId, "again", "oop-retained-retry-2");
+		await w.step(threadId);
+		const resumed = (await s.store.get(threadId))!;
+		expect(resumed.state, resumed.stateDetail ?? "").toBe("idle");
+		expect(prepares).toBe(2);
+		expect(Buffer.from((await engine.read(sessionId, "repo/edit.txt", 0, 4)).data, "base64").toString()).toBe("keep");
+	});
+
+	it("does not run a turn on a retained workspace whose repository dir is a partial checkout with no valid HEAD", async () => {
+		let prepares = 0;
+		const port = new ScriptedPort([{ outcome: "completed", text: "must not run" }]);
+		const w = s.worker({
+			repoDir: undefined,
+			turns: { "claude-code": port },
+			prepareWorkspace: async (_thread, handle) => {
+				prepares += 1;
+				if (prepares === 1) {
+					// A command ran and a partial `.git` was left, so the workspace is retained with neither HEAD nor a ready marker.
+					await routing.exec(handle, ["sh", "-c", "mkdir -p repo/.git"], { cwd: "/workspace", timeoutMs: 60_000 });
+					throw new Error("clone failed (simulated)");
+				}
+				// What the canonical preparation proves here: `.git` present, no valid HEAD, no ready marker — an incomplete checkout it must refuse, not a repository to run in.
+				throw new Error("backup_inconsistent: existing checkout is incomplete");
+			},
+			compute: routing,
+			computeForThread: (t) => {
+				const placed = t.placement?.computerId ? routing.resolve(`outpost:${t.ownerId}:${String(t.placement.computerId)}`) : null;
+				if (t.placement?.computerId && !placed) throw new Error("no outpost compute for this thread");
+				return placed ?? (s.sandboxes as unknown as ComputeProvider);
+			},
+			computeForHandle: (h) => routing.resolve(h.provider),
+		});
+		const f = forge();
+		const { threadId } = await f.start(ada, startReq("oop-retained-partial", { harness: "claude-code", pool: "outpost-ada-pc" }));
+		await w.step(threadId);
+		const failed = (await s.store.get(threadId))!;
+		expect(failed.stateReason).toBe("checkout_failed");
+		expect(failed.workspaceRef?.provider).toBe("outpost:ada:pc1");
+		await f.steer(ada, threadId, "try again", "oop-retained-partial-1");
+		await w.step(threadId);
+		const retried = (await s.store.get(threadId))!;
+		expect(retried.state, retried.stateDetail ?? "").toBe("failed");
+		expect(retried.stateReason).toBe("checkout_failed");
+		expect(retried.stateDetail ?? "").toContain("backup_inconsistent");
+		expect(prepares).toBe(2);
 	});
 
 	it("treats a missing harness auth file as absence through the real wire, provider and vault, on first use and on retry, and refuses an escaping symlink", async () => {

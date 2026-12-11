@@ -8,7 +8,7 @@ import { type Row, type Queryable } from "./db";
 import { CapabilityUnavailableError, ForgeError, LeaseLostError } from "./errors";
 import { capabilitiesOf, LEGACY_AMP_WORKSPACE_MESSAGE, MAX_RESUMES, MAX_SESSION_RESTARTS, type Harness } from "./harnesses";
 import { type AttachmentFetcher, type GitHost, type Objects, type OrbClients, type TurnPort, type TurnRequest, type TurnResult } from "./ports";
-import { WorkspaceBusyError, WorkspaceFileError } from "@pim/coding/workspace/types";
+import { WorkspaceBusyError } from "@pim/coding/workspace/types";
 import { computeTag, Provisioner, resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type ComputeSpec, type QuiesceHandle } from "./compute";
 import { EnvironmentStopped, prepareEnvironment } from "./environment";
 import { WAITING_SLOT_GRACE_MS, type ForgeScheduler } from "./scheduler";
@@ -32,7 +32,7 @@ export type WorkerDeps = {
 	computeForHandle?: (handle: ComputeHandle) => ComputeProvider | null;
 	/** What a thread's sandbox is made from: its repository (through the git broker) and egress. */
 	computeSpec?: (thread: ThreadRow) => ComputeSpec;
-	/** Makes the checkout in a new sandbox (see git-checkout.ts); runs once, after the sandbox exists. */
+	/** Makes the checkout in a new sandbox (see git-checkout.ts); idempotent, and run again for a retained workspace whose first preparation never completed. */
 	prepareWorkspace?: (thread: ThreadRow, handle: ComputeHandle) => Promise<void>;
 	/** The workspace image as the manager names it: part of an environment's key. */
 	image?: string;
@@ -971,22 +971,19 @@ export class ForgeWorker {
 		}
 		this.wallClock.set(thread.threadId, admitted.wallClockMin);
 		await store.clearRetainedSince(store.db, threadId).catch(() => {});
-		// A retained workspace whose checkout never landed (its first preparation failed before the clone, so no ready marker was written) is prepared here, before any turn: without this a retry goes straight to the harness with no repository to run in. A checkout that is there is left exactly as it was.
-		if (this.d.prepareWorkspace && thread.workspaceRef) {
-			const handle = thread.workspaceRef as ComputeHandle;
-			const owner = this.handleCompute(handle) ?? this.d.compute;
-			const ws = owner?.workspace ? await owner.workspace(handle).catch(() => null) : null;
-			if (ws && owner) {
-				const repoDir = await repoDirOf(owner, handle, this.d.repoDir);
-				const absent = await ws.stat(repoDir).then(
-					() => false,
-					(error: unknown) => {
-						if (error instanceof WorkspaceFileError) return true;
-						throw error;
-					},
-				);
-				if (absent && (await this.prepareCheckout(thread.threadId, epoch))) return "done";
+		// A retained workspace whose first preparation never completed (no stamped, validated checkout: an absent, empty or partial repository must not reach a harness) is prepared here through the canonical path, which itself proves readiness from the checkout's marker and HEAD or fails closed. A workspace stamped ready at provisioning resumes exactly as before, edits included.
+		if (this.d.prepareWorkspace && thread.workspaceRef && (thread.provisioning as { checkoutReady?: unknown } | null)?.checkoutReady !== true) {
+			if (await this.prepareCheckout(thread.threadId, epoch)) return "done";
+			const fresh = (await store.get(thread.threadId))!;
+			let environment = (fresh.provisioning as { environment?: CodingEnvironment } | null)?.environment;
+			if (environment === undefined) {
+				const based = await ensureBase(this.dep, store, fresh).catch(() => fresh);
+				environment = (await this.environment(based, epoch, thread.placement?.pool ?? this.d.defaultPool ?? "default", false)) ?? undefined;
 			}
+			await store.fenced(thread.threadId, epoch, async (q, t) => {
+				await store.patch(q, thread.threadId, { provisioning: { ...(t.provisioning ?? {}), checkoutReady: true, ...(environment ? { environment } : {}) } });
+				if (environment?.state === "failed") await store.setState(q, thread.threadId, "idle", "environment_failed", environment.error ?? null);
+			});
 		}
 		return null;
 	}
@@ -1134,7 +1131,7 @@ export class ForgeWorker {
 		}
 		const destination = await scheduler.poolDestination(poolId);
 		await store.fenced(thread.threadId, epoch, async (q, t) => {
-			await store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId, ...(destination ? { provider: destination.provider, computerId: destination.computerId ?? undefined } : {}) }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(environment ? { environment } : {}) } });
+			await store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId, ...(destination ? { provider: destination.provider, computerId: destination.computerId ?? undefined } : {}) }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(this.d.prepareWorkspace ? { checkoutReady: true } : {}), ...(environment ? { environment } : {}) } });
 			// A thread brought back only for a push or a merge goes back to the state it was in, unless the person has sent it something since.
 			const back = await q.query<Row>("select payload -> 'restore' as restore from pim_forge.forge_inbox r where thread_id = $1 and kind = 'revive' and status in ('pending', 'taken') and not exists (select 1 from pim_forge.forge_inbox o where o.thread_id = r.thread_id and o.kind <> 'revive' and o.status = 'pending') order by seq limit 1", [thread.threadId]);
 			const restore = back.rows[0]?.restore as { state: "failed" | "waiting_input"; reason: string | null; detail: string | null } | null | undefined;

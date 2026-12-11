@@ -42,6 +42,7 @@ export function brief(t: Omit<ThreadView, "capabilities"> & { capabilities?: Thr
 		...(t.pullRequestGrant ? { update_pull_request: t.pullRequestGrant } : {}),
 		provider: t.workspaceRef?.provider ?? t.placement?.provider ?? "",
 		pool,
+		...(t.placement?.computerId ? { outpost: t.placement.computerId } : {}),
 		task: t.task.length > 300 ? `${t.task.slice(0, 300)}…` : t.task,
 		turn_under_way: t.state === "running",
 		checkpoint: o.checkpoint,

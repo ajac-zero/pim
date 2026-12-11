@@ -1,3 +1,4 @@
+import { CodingWorkspaceEngine, CodingWorkspaceError, type CodingExecHandle, type CodingExecInput } from "./coding-workspace.ts";
 import type { GuestTerminals } from "./guest-terminal.ts";
 import type { OutpostCapabilityName, OutpostControl } from "./outpost-control.ts";
 /**
@@ -137,6 +138,8 @@ export type Machine = {
 	readonly guestTerminals?: GuestTerminals;
 	/** Local Outpost control plane (pause, local revocation, permissions, epoch fencing, task process-group tracking). */
 	readonly control?: OutpostControl;
+	/** Coding workspaces for Forge threads on this machine, where this computer can supervise them (`coding_ws_*` calls); absent on a managed guest, whose exec runs elsewhere. */
+	readonly codingWorkspaces?: CodingWorkspaceEngine;
 	/** Optional lifecycle observer reporting active agent tasks and outcomes to a native Outpost host (e.g. PimOutpost.app). */
 	readonly taskObserver?: TaskObserver;
 	/** When true (macOS Outpost with native app IPC), closing the WebSocket cancels in-flight calls and kills their shell process groups. Off on Linux so transient disconnects do not kill foreground commands. */
@@ -377,6 +380,8 @@ export class Link {
 	readonly #channels = new Map<string, { id: number; browser: BrowserChannel; scope?: string; viewer?: boolean }>();
 	#next = 1;
 	readonly #screens = new Map<number, ScreenChannel>();
+	/** Open streamed coding execs by their channel, until each sends its one exit. */
+	readonly #codingExecs = new Map<number, CodingExecHandle>();
 	/** Active in-flight calls on this connection, keyed by call id, so cancel/abort/close can stop them immediately. */
 	readonly #inFlight = new Map<string, { readonly controller: AbortController; readonly op: string }>();
 	/** The files the space watches, whose changes go to it as `event` messages. */
@@ -390,7 +395,7 @@ export class Link {
 
 	/** A message from the space: a call, which gets a reply, a DevTools message for the browser, or the person's input to the desktop. */
 	receive(raw: string): void {
-		let message: { type?: unknown; id?: unknown; op?: unknown; args?: unknown; channel?: unknown; data?: unknown };
+		let message: { type?: unknown; id?: unknown; op?: unknown; args?: unknown; channel?: unknown; data?: unknown; end?: unknown; paused?: unknown };
 		try {
 			message = JSON.parse(raw);
 		} catch {
@@ -421,6 +426,20 @@ export class Link {
 			if (typeof message.data === "string") this.#screens.get(Number(message.channel))?.send(message.data);
 			return;
 		}
+		if (message.type === "ws_exec_in" || message.type === "ws_exec_pause" || message.type === "ws_exec_close") {
+			const handle = this.#codingExecs.get(Number(message.channel));
+			if (handle) {
+				if (message.type === "ws_exec_in") {
+					if (typeof message.data === "string") handle.write(message.data);
+					if (message.end === true) handle.endStdin();
+				} else if (message.type === "ws_exec_pause") handle.setPaused(message.paused === true);
+				else {
+					this.#codingExecs.delete(Number(message.channel));
+					handle.abort();
+				}
+			}
+			return;
+		}
 		if (message.type !== "call" || typeof message.id !== "string" || typeof message.op !== "string") return;
 		const { id } = message;
 		this.#call(id, message.op, (message.args ?? {}) as Args).then(
@@ -439,6 +458,8 @@ export class Link {
 
 	/** Cancels all in-flight calls and closes active agent browser channels on this connection. */
 	cancelActiveCalls(reason = "Stopped by user"): number {
+		for (const handle of this.#codingExecs.values()) handle.abort();
+		this.#codingExecs.clear();
 		let count = 0;
 		for (const active of [...this.#inFlight.values()]) {
 			active.controller.abort(new CallError(reason, "ECANCELED"));
@@ -452,6 +473,8 @@ export class Link {
 
 	/** The space went away: DevTools and desktop streams close, supervised apps keep running, and on macOS Outposts in-flight calls are also aborted so shell process groups are cleaned up. */
 	close(): void {
+		for (const handle of this.#codingExecs.values()) handle.abort();
+		this.#codingExecs.clear();
 		if (this.#machine.cancelOnDisconnect) this.cancelActiveCalls("Connection closed");
 		for (const key of [...this.#channels.keys()]) this.#closeChannel(key);
 		for (const screen of this.#screens.values()) screen.close();
@@ -523,6 +546,86 @@ export class Link {
 		const displays = this.#machine.displays;
 		if (!displays?.screenOf) throw new CallError(NO_DISPLAY, "ENOSYS");
 		return displays.screenOf(display);
+	}
+
+	/** One `coding_ws_*` file or lifecycle call on the coding engine; a computer without one refuses it as an older one would. */
+	async #codingCall(op: string, args: Args): Promise<unknown> {
+		const engine = this.#machine.codingWorkspaces;
+		if (!engine) throw new CallError(`This computer doesn't offer coding workspaces (${op}). Update pim-computer.`, "ENOSYS");
+		const sessionId = typeof args.sessionId === "string" ? args.sessionId : "";
+		const rel = typeof args.path === "string" ? args.path : "";
+		const token = typeof args.quiesceToken === "string" ? args.quiesceToken : undefined;
+		const instanceId = typeof args.instanceId === "string" ? args.instanceId : undefined;
+		try {
+			switch (op) {
+				case "coding_ws_create":
+					return await engine.create(sessionId);
+				case "coding_ws_list_sessions":
+					return await engine.listSessions();
+				case "coding_ws_stat":
+					return await engine.stat(sessionId, rel, token);
+				case "coding_ws_list":
+					return await engine.list(sessionId, rel, token);
+				case "coding_ws_read":
+					return await engine.read(sessionId, rel, Number(args.offset ?? 0), Number(args.length ?? 0), token);
+				case "coding_ws_write":
+					await engine.write(sessionId, rel, Number(args.offset ?? 0), typeof args.data === "string" ? args.data : "", { truncate: args.truncate === true, ...(typeof args.mode === "number" ? { mode: args.mode } : {}), token });
+					return null;
+				case "coding_ws_remove":
+					await engine.remove(sessionId, rel, token);
+					return null;
+				case "coding_ws_quiesce":
+					return await engine.quiesce(sessionId);
+				case "coding_ws_unfreeze":
+					if (!token) throw new CallError("quiesceToken must name the freeze to release", "EINVAL");
+					await engine.unfreeze(sessionId, token, instanceId);
+					return null;
+				case "coding_ws_destroy":
+					await engine.destroy(sessionId, { force: args.force === true, safe: args.safe === true, token, instanceId });
+					return null;
+				default:
+					throw new CallError(`This computer doesn't know the call ${op}. Update pim-computer.`, "ENOSYS");
+			}
+		} catch (error) {
+			if (error instanceof CodingWorkspaceError) throw new CallError(error.message, error.code);
+			throw error;
+		}
+	}
+
+	/**
+	 * Opens one streamed coding exec on the channel the space numbered and answers at once; output then
+	 * arrives as `ws_exec` frames until its one exit. The exec is registered with the local control plane
+	 * for as long as it runs, so the person's Stop kills its process group and nothing else.
+	 */
+	async #openCodingExec(args: Args): Promise<null> {
+		const engine = this.#machine.codingWorkspaces;
+		if (!engine) throw new CallError("This computer doesn't offer coding exec streams. Update pim-computer.", "ENOSYS");
+		const channel = Number(args.channel);
+		if (!Number.isInteger(channel) || channel < 1 || channel > 0xffffffff || this.#codingExecs.has(channel)) throw new CallError(`${String(args.channel)} isn't a channel for a new coding exec`, "EINVAL");
+		const cmd = Array.isArray(args.cmd) ? args.cmd.filter((c): c is string => typeof c === "string") : [];
+		if (cmd.length === 0) throw new CallError("cmd must be a non-empty argv", "EINVAL");
+		const input: CodingExecInput = {
+			sessionId: typeof args.sessionId === "string" ? args.sessionId : "",
+			cmd,
+			timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : 120_000,
+			...(typeof args.cwd === "string" ? { cwd: args.cwd } : {}),
+			...(args.env && typeof args.env === "object" && !Array.isArray(args.env) ? { env: args.env as Record<string, string> } : {}),
+			...(typeof args.stdin === "string" ? { stdin: args.stdin } : {}),
+			...(typeof args.quiesceToken === "string" ? { quiesceToken: args.quiesceToken } : {}),
+		};
+		const controller = new AbortController();
+		const taskId = `coding-exec-${channel}-${randomUUID().slice(0, 8)}`;
+		this.#machine.control?.registerTask({ taskId, capability: "exec", description: formatSummaryLine(`coding: ${cmd.join(" ")}`, 88), abort: controller, startedAt: Date.now() });
+		const handle = engine.openExec(input, (event) => {
+			this.#send(JSON.stringify({ type: "ws_exec", channel, event }));
+			if (event.type === "exit") {
+				this.#codingExecs.delete(channel);
+				this.#machine.control?.clearTask(taskId);
+			}
+		});
+		controller.signal.addEventListener("abort", () => handle.abort(), { once: true });
+		this.#codingExecs.set(channel, handle);
+		return null;
 	}
 
 	async #call(callId: string, op: string, args: Args): Promise<unknown> {
@@ -618,6 +721,8 @@ export class Link {
 			return driver.call(args.tool, (args.arguments ?? {}) as Args, signal);
 		}
 		if (this.#machine.backend === "unkernel" && op.startsWith("app_")) throw new CallError("App backends are unsupported by the managed unkernel computer; use shell tools inside the guest.", "ENOSYS");
+		if (op === "coding_ws_exec_open") return this.#openCodingExec(args);
+		if (op.startsWith("coding_ws_")) return this.#codingCall(op, args);
 		if (op.startsWith("app_")) return appCall(this.#machine, op, args);
 		// The space times its round trip to here, for the Computer dialog.
 		if (op === "ping") return null;
@@ -4756,7 +4861,11 @@ async function main(): Promise<void> {
 		activeLink?.cancelActiveCalls("Engine shutting down");
 		control?.stopCurrentTasks(300);
 		killAllActiveExecs(300);
+		// The coding engine is made with the machine below; closing it here needs the variable it later fills, declared by then.
+		codingWorkspacesOnExit?.close();
 	};
+	const codingWorkspacesOnExitHolder: { current?: CodingWorkspaceEngine } = {};
+	const codingWorkspacesOnExit = { close: () => codingWorkspacesOnExitHolder.current?.close() };
 	if (isDarwin && ipcSocket && macosModule) {
 		macosBridge = new macosModule.MacOSOutpostBridgeClient({
 			ipcSocketPath: ipcSocket,
@@ -4829,10 +4938,14 @@ async function main(): Promise<void> {
 	// The built-in skills are fetched from the Pim and written into /workspace/skills whenever this connects, and the folder is watched for the index agents read.
 	const skills = new Skills(root, () => fetchShippedSkills(url!));
 	if (grantedRoots.length > 0) void skills.start();
+	// Coding sessions live beside this user (never inside a guest a managed computer delegates exec to), under a folder only this engine writes.
+	const codingWorkspaces = managed ? undefined : new CodingWorkspaceEngine({ baseDir: process.env.PIM_CODING_WORKSPACE_DIR ?? path.join(os.homedir(), ".pim", "coding-workspaces") });
+	codingWorkspacesOnExitHolder.current = codingWorkspaces;
 	const machine: Machine = {
 		root,
 		skills,
 		...(control ? { control } : {}),
+		...(codingWorkspaces ? { codingWorkspaces } : {}),
 		...(macosBridge
 			? {
 					cancelOnDisconnect: true,
@@ -4879,9 +4992,12 @@ async function main(): Promise<void> {
 					headless: control.headless,
 					availability: control.availability(),
 					epoch: control.epoch,
-					capabilities: control.capabilities(),
 				}
 			: {}),
+		capabilities: {
+			...(control ? control.capabilities() : {}),
+			coding_ws: codingWorkspaces ? { status: "enabled" } : { status: "unsupported", reason: "Coding workspaces run in the host pim-computer, not in a managed guest" },
+		},
 	});
 	const logRun = (message: string) => {
 		if (message.startsWith('{"type":"call"') && message.includes('"op":"exec"')) {

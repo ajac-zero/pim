@@ -187,4 +187,18 @@ describe("ForgeScheduler on PostgreSQL", () => {
 		expect((await s.pool.query("select ended_at is not null as ended, reason from pim_forge.forge_compute_usage where thread_id = $1", [loginKey("ned", "claude-code")])).rows[0]).toEqual({ ended: true, reason: "session_limit" });
 		expect(SESSION_CAP_GRACE_MS).toBeGreaterThan(0);
 	});
+
+	it("keeps an owner's outpost pool theirs: choice and admission refuse another person", async () => {
+		await s.scheduler.upsertPool({ poolId: "outpost-ada-pc", provider: "outpost", size: 1, ownerId: "ada", computerId: "pc-ada" });
+		expect(await s.scheduler.poolDestination("outpost-ada-pc")).toMatchObject({ provider: "outpost", ownerId: "ada", computerId: "pc-ada" });
+		// Auto-placement by provider finds it for its owner and never for anyone else.
+		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "ada" })).toBe("outpost-ada-pc");
+		expect(await s.scheduler.choosePool({ provider: "outpost", ownerId: "bo" })).toBeNull();
+		expect(await s.scheduler.choosePool({ ownerId: "bo" })).not.toBe("outpost-ada-pc");
+		// Admission re-checks the binding even when a thread was aimed at the pool directly.
+		const b = await thread("bo");
+		expect(await s.scheduler.admit(b, "outpost-ada-pc", "bo")).toMatchObject({ kind: "unhealthy" });
+		const a = await thread("ada");
+		expect((await s.scheduler.admit(a, "outpost-ada-pc", "ada")).kind).toBe("slot");
+	});
 });

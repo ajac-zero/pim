@@ -1,5 +1,5 @@
-// `/api/coding/threads*`, `/api/coding/repos/:owner/:name/settings` and `/api/admin/coding/pools`, as a portable Fetch handler over the Forge facade.
-import { randomUUID } from "node:crypto";
+// `/api/coding/threads*`, `/api/coding/destinations`, `/api/coding/repos/:owner/:name/settings` and `/api/admin/coding/pools`, as a portable Fetch handler over the Forge facade.
+import { createHash, randomUUID } from "node:crypto";
 import { ForbiddenError, ForgeError } from "../errors";
 import { type Forge } from "../forge";
 import { type ForgeScheduler } from "../scheduler";
@@ -7,12 +7,20 @@ import { type Db, type Row } from "../db";
 import { type ForgeStore } from "../store";
 import { type Authenticate, type Handler, guarded, json, match, notGuest, readJson } from "./common";
 
+/** One paired outpost as the destinations picker shows it: live state and why it cannot run a thread yet, when it cannot. */
+export type OutpostDestinationInfo = { computerId: string; name: string; online: boolean; platform: string; supportsCoding: boolean; blockedReason: string | null };
+
+/** The pool id an outpost registers under: deterministic, so registering the same computer twice is the same pool. */
+export const outpostPoolId = (computerId: string): string => `outpost-${createHash("sha256").update(computerId).digest("hex").slice(0, 16)}`;
+
 export type RestDeps = {
 	forge: Forge;
 	scheduler: ForgeScheduler;
 	store: ForgeStore;
 	db: Db;
 	authenticate: Authenticate;
+	/** The actor's paired outposts, live from the Relay holder (the Gate); absent where this process cannot list them. */
+	outposts?: (actor: { ownerId: string; role: string }) => Promise<OutpostDestinationInfo[]>;
 	/** Run each person's requests under their own row-level security scope, as the Gate's database role requires; pool changes then leave promotion to the worker. */
 	scoped?: boolean;
 };
@@ -28,7 +36,7 @@ export function codingRest(d: RestDeps): Handler {
 		const url = new URL(req.url);
 		const path = url.pathname;
 		const attachment = /^\/api\/coding\/([^/]+)\/attachments\/([^/]+)$/.exec(path);
-		if (!path.startsWith("/api/coding/threads") && !path.startsWith("/api/coding/repos/") && !path.startsWith("/api/admin/coding/pools") && !attachment) return null;
+		if (!path.startsWith("/api/coding/threads") && !path.startsWith("/api/coding/destinations") && !path.startsWith("/api/coding/repos/") && !path.startsWith("/api/admin/coding/pools") && !attachment) return null;
 		return guarded(async () => {
 			const caller = await d.authenticate(req);
 			// Admin pools: a browser session of an admin only; an API token is refused.
@@ -47,6 +55,23 @@ export function codingRest(d: RestDeps): Handler {
 				// Only what Amp attachments are mirrored as is shown inline; whatever else is a download, and nothing is sniffed into a page.
 				const shown = /^(image\/(png|jpeg|gif|webp)|video\/(mp4|webm))$/.test(found.contentType);
 				return new Response(found.bytes as BodyInit, { status: 200, headers: { "content-type": shown ? found.contentType : "application/octet-stream", "content-disposition": shown ? "inline" : "attachment", "x-content-type-options": "nosniff", "cache-control": "private, max-age=3600", "content-security-policy": "sandbox" } });
+			}
+			if ((m = match("/api/coding/destinations", path))) {
+				// Where a thread may run: the deployment's pools, the actor's own outpost pools, and their paired outposts with live reasons. Another person's outpost pool is never listed.
+				const rows = (await d.db.query<Row>("select p.*, (select count(*) from pim_forge.forge_slots s where s.pool_id = p.pool_id) held, (select count(*) from pim_forge.forge_queue q where q.pool_id = p.pool_id) waiting from pim_forge.forge_pools p where p.owner_id is null or p.owner_id = $1 order by p.priority desc, p.pool_id", [actor.ownerId])).rows;
+				const pools = rows.map((r) => ({ id: r.pool_id as string, provider: r.provider as string, ownerId: (r.owner_id as string | null) ?? null, computerId: (r.computer_id as string | null) ?? null, size: r.size as number, priority: r.priority as number, enabled: r.enabled as boolean, held: Number(r.held), waiting: Number(r.waiting) }));
+				const registered = new Set(pools.filter((p) => p.computerId).map((p) => p.computerId as string));
+				const outposts = d.outposts ? await d.outposts(actor).catch(() => [] as OutpostDestinationInfo[]) : [];
+				if (get) return json(200, { pools, outposts: outposts.map((o) => ({ ...o, poolId: registered.has(o.computerId) ? outpostPoolId(o.computerId) : null })) });
+				if (post) {
+					const b = await readJson(req);
+					const computerId = str(b.computerId, "computerId");
+					const found = outposts.find((o) => o.computerId === computerId);
+					if (!found) throw new ForgeError("not_found", "No paired outpost of yours has that id");
+					const poolId = outpostPoolId(computerId);
+					await d.scheduler.upsertPool({ poolId, provider: "outpost", size: 4, priority: 100, enabled: true, ownerId: actor.ownerId, computerId });
+					return json(200, { poolId, computerId, name: found.name });
+				}
 			}
 			if ((m = match("/api/coding/threads", path))) {
 				if (get) return json(200, { threads: await forge.list(actor, { archived: url.searchParams.get("archived") === "1" }) });
@@ -142,7 +167,7 @@ async function pools(d: RestDeps, req: Request, id: string | undefined, admin: s
 	const audit = (type: string, poolId: string) => d.store.emit(d.db as never, "projection", `audit:${type}:${poolId}:${randomUUID()}`, null, { type, poolId, by: admin });
 	if (req.method === "GET" && !id) {
 		const rows = (await d.db.query<Row>("select p.*, b.failures, b.retry_at, (select count(*) from pim_forge.forge_slots s where s.pool_id = p.pool_id) held, (select count(*) from pim_forge.forge_queue q where q.pool_id = p.pool_id) waiting from pim_forge.forge_pools p left join pim_forge.forge_pool_breakers b using (pool_id) order by priority desc, pool_id")).rows;
-		return json(200, { pools: rows.map((r) => ({ id: r.pool_id, provider: r.provider, size: r.size, priority: r.priority, enabled: r.enabled, held: Number(r.held), waiting: Number(r.waiting), failures: r.failures ?? 0, retryAt: r.retry_at })) });
+		return json(200, { pools: rows.map((r) => ({ id: r.pool_id, provider: r.provider, size: r.size, priority: r.priority, enabled: r.enabled, ownerId: r.owner_id ?? null, computerId: r.computer_id ?? null, held: Number(r.held), waiting: Number(r.waiting), failures: r.failures ?? 0, retryAt: r.retry_at })) });
 	}
 	if (req.method === "PUT" && id) {
 		const b = await readJson(req);

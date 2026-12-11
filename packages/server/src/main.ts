@@ -48,7 +48,7 @@ export async function startProcess(command: string, env: Env, hooks: Hooks = {})
 				started.push(await startGate(config, env, host, pulse, bus));
 			} else if (role === "live") started.push(await startLive(config, env, host, hooks, pulse!));
 			else if (role === "runner") started.push(await startRunner(config, env, host, hooks, local));
-			else if (role === "forge") started.push(await startForge(config, env, host, hooks));
+			else if (role === "forge") started.push(await startForge(config, env, host, hooks, bus));
 			else if (role === "maintenance") started.push(await startMaintenance(config, env, host, hooks));
 		}
 	} catch (error) {

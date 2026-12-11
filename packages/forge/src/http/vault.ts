@@ -9,7 +9,7 @@ import type { VaultStatus } from "@pim/coding/vault/store";
 
 /** The CLI's own sign-in, run in a short-lived workspace (`@pim/coding/harness/login`). Not part of Forge's core: a deployment wires it, and without it the routes answer 503. */
 export interface LoginFlows {
-	start(ownerId: string, harness: string): Promise<unknown>;
+	start(ownerId: string, harness: string, computerId?: string): Promise<unknown>;
 	status(ownerId: string, harness: string): Promise<unknown>;
 	cancel(ownerId: string, harness: string): Promise<unknown>;
 	submitCode(ownerId: string, harness: string, code: string): Promise<unknown>;
@@ -67,8 +67,10 @@ export function codingVault(d: {
 				}
 				case "DELETE login":
 					return json(200, await flows().cancel(actor.ownerId, harness));
-				case "POST login":
-					return json(200, await flows().start(actor.ownerId, harness));
+				case "POST login": {
+					const b = await readJson(req, 4096).catch(() => ({} as Record<string, unknown>));
+					return json(200, await flows().start(actor.ownerId, harness, typeof b.computerId === "string" && b.computerId ? b.computerId : undefined));
+				}
 				case "GET login":
 					return json(200, await flows().status(actor.ownerId, harness));
 				case "POST login/code": {

@@ -26,6 +26,10 @@ export type WorkerDeps = {
 	/** Sandbox harnesses: one port each for pi, claude-code, codex, antigravity, muse, mistral-vibe. */
 	turns: Partial<Record<Harness, TurnPort>>;
 	compute: ComputeProvider | null;
+	/** The provider a thread is provisioned on, from its persisted placement: a thread pinned to an outpost is made there or not at all. Defaults to `compute`. */
+	computeForThread?: (thread: ThreadRow) => ComputeProvider;
+	/** The provider that owns an existing handle, where `compute` routes by handle itself this only resolves lookups like `find`. */
+	computeForHandle?: (handle: ComputeHandle) => ComputeProvider | null;
 	/** What a thread's sandbox is made from: its repository (through the git broker) and egress. */
 	computeSpec?: (thread: ThreadRow) => ComputeSpec;
 	/** Makes the checkout in a new sandbox (see git-checkout.ts); runs once, after the sandbox exists. */
@@ -97,11 +101,26 @@ export class ForgeWorker {
 	constructor(private readonly d: WorkerDeps) {
 		this.holder = d.holder ?? `worker-${randomUUID()}`;
 		this.clock = d.clock ?? Date.now;
-		this.provisioner = d.compute ? new Provisioner(d.store, d.compute, this.clock, undefined, (t) => ({ ...(d.computeSpec?.(t) ?? {}), ...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}) })) : null;
+		this.provisioner = d.compute ? new Provisioner(d.store, (t) => d.computeForThread?.(t) ?? this.threadCompute(t), this.clock, undefined, (t) => ({ ...(d.computeSpec?.(t) ?? {}), ...(this.wallClock.has(t.threadId) ? { wallClockMin: this.wallClock.get(t.threadId)! } : {}) })) : null;
 	}
 
 	/** How long the sandbox of a thread being provisioned may run, as its admission gave it (the session limit, or the month's minutes left); the sandbox host stops it then. */
 	private readonly wallClock = new Map<string, number | null>();
+
+	/** A thread's provider without an assembly resolver: its pinned outpost refuses rather than silently running on the default backend. */
+	private threadCompute(thread: ThreadRow): ComputeProvider {
+		if (thread.placement?.computerId) throw new ForgeError("invalid", "This thread is pinned to an outpost this process cannot reach; refusing to run it elsewhere");
+		return this.d.compute!;
+	}
+
+	/** The provider that owns `handle`: the assembly's resolver, a routing compute's own map, else the one compute. */
+	private handleCompute(handle: ComputeHandle): ComputeProvider | null {
+		if (!this.d.compute) return null;
+		const resolved = this.d.computeForHandle?.(handle);
+		if (resolved) return resolved;
+		const routing = this.d.compute as { resolve?: (providerId: string) => ComputeProvider | null };
+		return typeof routing.resolve === "function" ? routing.resolve(handle.provider) : this.d.compute;
+	}
 
 	/** Threads that need a step: provisioning, queued and promoted, running (after a crash), with pending input, or with an orb to poll. */
 	async sweep(): Promise<StepResult[]> {
@@ -845,7 +864,8 @@ export class ForgeWorker {
 	private async forgetLostWorkspace(thread: ThreadRow, epoch: number): Promise<boolean> {
 		const handle = thread.workspaceRef as ComputeHandle;
 		// A host that can't be asked is not a sandbox that is gone: the turn finds out, and is retried.
-		const found = await this.d.compute!.find(handle.tag ?? computeTag(thread)).catch(() => undefined);
+		const owner = this.handleCompute(handle);
+		const found = owner ? await owner.find(handle.tag ?? computeTag(thread)).catch(() => undefined) : undefined;
 		if (found !== null) return false;
 		const { store } = this.d;
 		await store.fenced(thread.threadId, epoch, async (q) => {
@@ -861,7 +881,7 @@ export class ForgeWorker {
 		const { store, scheduler } = this.d;
 		const provisioner = this.provisioner!;
 		// A thread that names no pool takes the first with room by priority, as v1 placed it; one pinned at its start stays on that pool.
-		const poolId = thread.placement?.pool ?? (await scheduler.choosePool()) ?? this.d.defaultPool ?? "default";
+		const poolId = thread.placement?.pool ?? (await scheduler.choosePool({ ownerId: thread.ownerId })) ?? this.d.defaultPool ?? "default";
 		let admitted;
 		try {
 			admitted = await scheduler.admit(thread.threadId, poolId, thread.ownerId);
@@ -878,7 +898,7 @@ export class ForgeWorker {
 		}
 		if (admitted.kind === "unhealthy") {
 			await store.fenced(thread.threadId, epoch, async (q) => {
-				await store.patch(q, thread.threadId, { placement: { pool: poolId } });
+				await store.patch(q, thread.threadId, { placement: { ...(thread.placement ?? {}), pool: poolId } });
 				await store.setState(q, thread.threadId, "queued", "pool_unhealthy", null);
 			});
 			return "queued";
@@ -958,7 +978,7 @@ export class ForgeWorker {
 			environment = await this.environment(based, epoch, poolId, false);
 		}
 		await store.fenced(thread.threadId, epoch, async (q, t) => {
-			await store.patch(q, thread.threadId, { placement: { pool: poolId }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(environment ? { environment } : {}) } });
+			await store.patch(q, thread.threadId, { placement: { ...(t.placement ?? {}), pool: poolId }, provisioning: { ...(t.provisioning ?? {}), waitUntil: undefined, ...(environment ? { environment } : {}) } });
 			// A thread brought back only for a push or a merge goes back to the state it was in, unless the person has sent it something since.
 			const back = await q.query<Row>("select payload -> 'restore' as restore from pim_forge.forge_inbox r where thread_id = $1 and kind = 'revive' and status in ('pending', 'taken') and not exists (select 1 from pim_forge.forge_inbox o where o.thread_id = r.thread_id and o.kind <> 'revive' and o.status = 'pending') order by seq limit 1", [thread.threadId]);
 			const restore = back.rows[0]?.restore as { state: "failed" | "waiting_input"; reason: string | null; detail: string | null } | null | undefined;

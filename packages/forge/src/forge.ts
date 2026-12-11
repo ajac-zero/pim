@@ -166,9 +166,11 @@ export class Forge {
 		if (typeof req.operationId !== "string" || !req.operationId || req.operationId.length > 200) throw new ForgeError("invalid", "A coding thread needs an operationId");
 		if (!repoName(req.repo)) throw new ForgeError("invalid", `Not a repository: ${req.repo}`);
 		if (harness === "amp" && ((req.pool && req.pool !== "orbs") || (req.provider && !["orbs", "amp-http"].includes(req.provider)))) throw new ForgeError("invalid", "Amp threads run in orbs, not in a pool");
-		// Pinned to a pool by id, or to a provider's first usable pool.
-		const pool = harness === "amp" ? undefined : (req.pool ?? (req.provider ? ((await this.c.scheduler.choosePool({ provider: req.provider })) ?? undefined) : undefined));
+		// Pinned to a pool by id, or to a provider's first usable pool. An outpost pool belongs to its owner: another person's pool is refused here, before any placement is persisted.
+		const pool = harness === "amp" ? undefined : (req.pool ?? (req.provider ? ((await this.c.scheduler.choosePool({ provider: req.provider, ownerId: actor.ownerId })) ?? undefined) : undefined));
 		if (harness !== "amp" && !req.pool && req.provider && !pool) throw new ForgeError("invalid", `No usable sandbox pool of provider ${req.provider}`);
+		const destination = pool ? await this.c.scheduler.poolDestination(pool) : null;
+		if (destination?.ownerId && destination.ownerId !== actor.ownerId) throw new ForgeError("invalid", `Pool ${pool} is another person's outpost and cannot run your thread`);
 		// Permission first (a person without a grant learns that, not what the deployment lacks), then whether the deployment can run it at all.
 		await this.c.authz.check(actor, "coding:start", { repo: req.repo, pool: harness === "amp" ? null : (pool ?? null) });
 		// The model is always named: a thread never starts on whatever its harness or the deployment would pick.
@@ -182,7 +184,8 @@ export class Forge {
 		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: req.repo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile, limits: parent ? { parent } : null });
 		if (created) {
 			await this.c.store.locked(thread.threadId, async (q) => {
-				if (pool) await this.c.store.patch(q, thread.threadId, { placement: { pool } });
+				// The destination (pool, provider and, on an outpost, which paired computer) is persisted before the start input is queued, so every later step runs where the thread was placed.
+				if (pool) await this.c.store.patch(q, thread.threadId, { placement: { pool, provider: destination?.provider ?? req.provider ?? "", ...(destination?.computerId ? { computerId: destination.computerId } : {}) } });
 				if (harness !== "amp") await this.c.store.enqueueInbox(q, thread.threadId, req.operationId, "start", { prompt: req.task });
 				await this.c.store.emit(q, "projection", `created:${thread.threadId}`, thread.threadId, { type: "coding.created", threadId: thread.threadId, harness });
 			});

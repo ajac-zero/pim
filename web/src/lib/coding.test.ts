@@ -468,6 +468,27 @@ describe("the start form", () => {
     });
   });
 
+  it("pins the pool the destination names, and leaves an unregistered outpost to registration first", () => {
+    const base = {
+      repo: "https://github.com/acme/widgets",
+      ref: "",
+      task: "Fix it",
+      budget: "",
+      modelProvider: "openai",
+      model: "gpt-5.5",
+    };
+    expect(startInput({ ...base, destination: "compose-1" }, "op-6")).toMatchObject({
+      pool: "compose-1",
+    });
+    expect(startInput({ ...base, destination: "computer:pc1" }, "op-7")).not.toHaveProperty("pool");
+    expect(
+      startInput({ ...base, destination: "computer:pc1" }, "op-8", "outpost-abc"),
+    ).toMatchObject({ pool: "outpost-abc" });
+    expect(
+      startInput({ ...base, harness: "amp", destination: "compose-1" }, "op-9"),
+    ).not.toHaveProperty("pool");
+  });
+
   it("never builds a start without a model", () => {
     const { model: _, ...without } = base();
     expect(() => startInput(without, "op-4")).toThrow(/needs a model/);

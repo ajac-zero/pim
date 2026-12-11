@@ -245,6 +245,8 @@ export function isDisallowedAutoRoot(folderPath: string, homeDir: string = os.ho
 export function capabilityForOp(op: string, args: Record<string, unknown> = {}): OutpostCapabilityName | null {
 	if (op === "ping") return null;
 	if (op === "exec" || op === "terminal_read") return "exec";
+	// Coding workspaces on this machine run commands as the machine's user, so the exec capability (and a local pause) governs them all.
+	if (op.startsWith("coding_ws_")) return "exec";
 	if (op.startsWith("pty_")) return "terminal";
 	if (op.startsWith("browser_")) return "browser";
 	if (op.startsWith("app_")) return "apps";

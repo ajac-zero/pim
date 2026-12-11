@@ -492,7 +492,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 			budget: O(Type.Number({ exclusiveMinimum: 0, description: "The most it may spend on its model, in US dollars. None by default: a thread runs until it finishes. Only Pi, Claude Code and Mistral Vibe report what they spend; for Codex, Antigravity, Muse Code and Amp the budget is ignored." })),
 			budget_usd: O(Type.Number({ exclusiveMinimum: 0, description: "Same as budget." })),
 			parent: O(S({ description: "The thread this one continues from, if any." })),
-			pool: O(S({ description: "Pin the thread to one sandbox pool by id: it is placed only there and queues if that pool is full. An unknown or disabled pool is refused. Leave it out to take the first pool with room." })),
+			pool: O(S({ description: "Pin the thread to one sandbox pool by id: it is placed only there and queues if that pool is full. An unknown or disabled pool is refused. Leave it out to take the first pool with room. A pool whose id starts outpost- is the person's own paired Outpost (see coding destinations on the coding page); only its owner can pin to it." })),
 			provider: O(S({ description: "Same as pool." })),
 			rebuildEnvironment: O(Type.Boolean({ description: "Accepted and ignored: this deployment keeps no environment snapshots, so every workspace is set up fresh." })),
 		}), "coding:start", async (f, actor, c, a) => {

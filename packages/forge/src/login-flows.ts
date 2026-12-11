@@ -11,6 +11,8 @@ import type { ForgeVault } from "./vault";
 export type HarnessLoginsOptions = {
 	/** The coding workspace provider; null when the deployment has none, and every sign-in then answers 503. */
 	provider: WorkspaceProvider | null;
+	/** The workspace provider for a sign-in the person asked to run on one of their outposts (`computerId`); it answers null for a computer it cannot reach, and the sign-in then refuses there instead of running elsewhere. */
+	providerFor?: (ownerId: string, computerId: string) => WorkspaceProvider | null;
 	image: string;
 	/** The person's vault, read and written under their own row-level security scope. */
 	vault: (ownerId: string) => ForgeVault;
@@ -36,21 +38,22 @@ export class HarnessLogins implements LoginFlows {
 		return cli;
 	}
 
-	async start(ownerId: string, harness: string): Promise<LoginStatus> {
+	async start(ownerId: string, harness: string, computerId?: string): Promise<LoginStatus> {
 		const cli = this.cli(harness);
-		if (!this.o.provider) throw new CapabilityUnavailableError("coding:login", "this deployment has no coding workspace backend to run the sign-in in");
+		const provider = computerId ? (this.o.providerFor?.(ownerId, computerId) ?? null) : this.o.provider;
+		if (!provider) throw new CapabilityUnavailableError("coding:login", computerId ? "this deployment cannot reach that outpost for the sign-in; refusing to run it elsewhere" : "this deployment has no coding workspace backend to run the sign-in in");
 		await this.cancel(ownerId, harness);
 		const key = `${ownerId}\n${harness}`;
 		let wallClockMin: number | null = null;
 		if (this.o.compute) {
 			try {
-				wallClockMin = await this.o.compute.begin(ownerId, harness, this.o.provider.id);
+				wallClockMin = await this.o.compute.begin(ownerId, harness, provider.id);
 			} catch (error) {
 				if (!(error instanceof ForgeError && error.code === "quota")) throw error;
 				return { harness: harness as never, state: "failed", url: null, userCode: null, error: error.message.replace(/^\w+: /, "") };
 			}
 		}
-		const flow = new HarnessLoginFlow({ harness: cli, userId: ownerId, provider: this.o.provider, image: this.o.image, vault: this.o.vault(ownerId), ...(wallClockMin === null ? {} : { wallClockMin }), ...(this.o.onConnected ? { onConnected: () => this.o.onConnected!(ownerId, harness) } : {}) });
+		const flow = new HarnessLoginFlow({ harness: cli, userId: ownerId, provider, image: this.o.image, vault: this.o.vault(ownerId), ...(wallClockMin === null ? {} : { wallClockMin }), ...(this.o.onConnected ? { onConnected: () => this.o.onConnected!(ownerId, harness) } : {}) });
 		this.flows.set(key, flow);
 		return this.settled(ownerId, harness, await flow.start());
 	}

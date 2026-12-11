@@ -12,7 +12,8 @@ import { KeyringCrypto } from "@pim/app/crypto";
 import { connect as connectApp } from "@pim/app/db";
 import { createGate } from "@pim/app/gate";
 import { objectStoreOf } from "@pim/app/objects";
-import type { RelayBus } from "@pim/app/relay";
+import { acquireRemote, type RelayBus } from "@pim/app/relay";
+import { outpostDestinationInfo, relayOutpostTransport, type OutpostComputerResolver } from "./outpost-coding.ts";
 import { ComputerTriggers } from "./computer-triggers.ts";
 import { servePimOsHooks } from "./pimos-hooks.ts";
 import { attachSockets, BROWSER_LIVE, COMPUTER_CONNECT, COMPUTER_SCREEN, NOTES_LIVE } from "@pim/app/sockets";
@@ -144,7 +145,13 @@ export async function startGate(config: ProcessConfig, env: Env, host: Host, pul
 	// And what a terminal on it asks of the person's chats (`pim send`, `pim ask`, `pim done`, `pim approve`, the shell hook's events).
 	servePimOsHooks(app);
 	const secure = config.publicUrl.startsWith("https:");
-	const forge = assembleForge(db.pool as never, objects, env, crypto, { scoped: true, onApprovalFiled: surfaceForgeApprovals(app) });
+	const forge = assembleForge(db.pool as never, objects, env, crypto, {
+		scoped: true,
+		onApprovalFiled: surfaceForgeApprovals(app),
+		// The Gate holds (or reaches over its bus) the person's outposts: coding threads pinned to one run there through this Relay.
+		outpostTransport: (ownerId, computerId) => relayOutpostTransport((o, c) => app.relay.acquire(o, "coding workspace", { computerId: c }), ownerId, computerId),
+		outposts: async (actor) => (await app.relay.listOutposts({ kind: "user", ownerId: actor.ownerId as never, role: actor.role === "admin" ? "admin" : "member", sessionId: "coding-destinations" })).map(outpostDestinationInfo),
+	});
 	mirrorCodingGrants(app, forge.authz as never);
 	deliverForgeDecisions(app, forge.forge);
 	const authenticate = forgeAuthenticator(app, secure);
@@ -261,7 +268,6 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 	const app = appDb && objects ? new App(appDb, objects, { ...(crypto ? { crypto } : {}), ...(env.PIM_APP_SECRET_KEY ? { appKey: env.PIM_APP_SECRET_KEY } : {}), ...(mailerFrom(env) ? { mailer: mailerFrom(env)! } : {}) }) : undefined;
 	// The Runner is not given the OpenShell gateway's client certificate (only the gate and forge roles are: deploy/compose/compose.yaml), so an archive from `coding_stop` leaves deleting the sandbox to the forge role's sweep.
 	// With the deployment's keys, so the coding tools see the vault: Amp threads start only when Forge can open the person's Amp key.
-	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(config.role === "runner" ? { noCompute: true } : {}), ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}) }) : undefined;
 	// The computer's tools reach a paired computer over the Relay's bus (NATS, or the process's own for an `all-in-one` without it). The connection is made when an agent first uses one, so a Runner that never does needs no NATS.
 	let relayPulse: Promise<NatsPulse> | undefined;
 	const nats = () => (relayPulse ??= NatsPulse.connect(config.natsUrl!));
@@ -270,6 +276,8 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 		app?.relay.useBus(bus);
 		return bus;
 	};
+	const outpostComputer: OutpostComputerResolver = async (ownerId, computerId) => acquireRemote(config.natsUrl || local?.bus ? await relayBus() : null, ownerId, "coding workspace", { computerId });
+	const forge = forgePool && objects ? assembleForge(forgePool as never, objects, env, crypto, { deferTeardown: true, ...(config.role === "runner" ? { noCompute: true } : {}), ...(app ? { onApprovalFiled: surfaceForgeApprovals(app) } : {}), outpostTransport: (ownerId, computerId) => relayOutpostTransport(outpostComputer, ownerId, computerId) }) : undefined;
 	// What an agent's tools tell the person's open apps (open a file in the canvas, ask about it) goes by the same connection, made when it is first needed.
 	if (app && local) app.notices.connect((owner, notice) => void local.pulse.publishNotice(owner, notice).catch(() => undefined), (heard) => local.pulse.onSay(heard));
 	else if (app) {
@@ -394,10 +402,16 @@ export function internalForgeCodingHandler(parts: Pick<ForgeParts, "forge">): Pa
 	};
 }
 
-export async function startForge(config: ProcessConfig, env: Env, host: Host, hooks: Hooks): Promise<Role> {
+export async function startForge(config: ProcessConfig, env: Env, host: Host, hooks: Hooks, bus?: RelayBus): Promise<Role> {
 	const forgePool = instrumentPool(pool(config, "forge"), metricsOf(host), "forge", "forge");
 	monitorEventLoop(metricsOf(host), "forge");
-	const parts = assembleForge(forgePool as never, objectsOf(config, env), env, keyringFromProcessEnv(env));
+	// Coding threads pinned to an outpost run here, through the Relay bus to whoever holds that computer's socket (made on first use, like the Runner's).
+	let relayPulse: Promise<NatsPulse> | undefined;
+	const outpostComputer: OutpostComputerResolver = async (ownerId, computerId) => {
+		const live = bus ?? (config.natsUrl ? natsRelayBus(await (relayPulse ??= NatsPulse.connect(config.natsUrl))) : null);
+		return acquireRemote(live, ownerId, "coding workspace", { computerId });
+	};
+	const parts = assembleForge(forgePool as never, objectsOf(config, env), env, keyringFromProcessEnv(env), { outpostTransport: (ownerId, computerId) => relayOutpostTransport(outpostComputer, ownerId, computerId) });
 	host.readiness(async () => (await forgePool.query("SELECT 1"), true));
 	// The runner has no route to the coding sandbox, so `pim_diagnostics` asks Forge (behind the host's ingress secret) how it is.
 	host.handle(sandboxDiagnosticsHandler(env));
@@ -408,6 +422,7 @@ export async function startForge(config: ProcessConfig, env: Env, host: Host, ho
 		async close() {
 			await stop();
 			await forgePool.end();
+			await (await relayPulse?.catch(() => undefined))?.close();
 		},
 	};
 }

@@ -24,12 +24,15 @@ import { claudeCode } from "@pim/coding/harness/claude-code";
 import { codex } from "@pim/coding/harness/codex";
 import { muse } from "@pim/coding/harness/muse";
 import { mistralVibe } from "@pim/coding/harness/vibe";
+import { OutpostWorkspaceProvider, type OutpostTransport } from "@pim/coding/workspace/outpost";
 import type { WorkspaceProvider } from "@pim/coding/workspace/types";
+import { ForgeError } from "@pim/forge/errors";
+import { outpostProviderId, parseOutpostProviderId } from "./outpost-coding.ts";
 import type { EnvelopeCrypto, ObjectStore } from "@pim/contracts/platform";
 import { type ApprovalFiled, Authz } from "@pim/forge/authz";
 import { ampAttachmentFetcher, ampOrbClients } from "@pim/forge/amp-adapter";
 import { CliTurnPort } from "@pim/forge/cli-port";
-import type { ComputeProvider } from "@pim/forge/compute";
+import { RoutingComputeProvider, type ComputeProvider } from "@pim/forge/compute";
 import { type Db as ForgeDb, type Queryable, scopedDb, tx } from "@pim/forge/db";
 import { CapabilityUnavailableError } from "@pim/forge/errors";
 import { Forge } from "@pim/forge/forge";
@@ -92,6 +95,12 @@ export type ForgeParts = {
 	worker: ForgeWorker;
 	stalls: StallSupervisor;
 	compute: ComputeProvider | null;
+	/** The deployment backend's provider id (the routing compute's own id when there is none), for the pool a deployment without pools gets. */
+	defaultProvider: string | null;
+	/** The workspace provider for one outpost destination, where this process can reach outposts; null everywhere else. */
+	outpostWorkspaceFor: ((ownerId: string, computerId: string) => WorkspaceProvider | null) | null;
+	/** The actor's paired outposts for the destinations picker, where the Gate supplies them. */
+	outposts: ((actor: { ownerId: string; role: string }) => Promise<import("@pim/forge/http/rest").OutpostDestinationInfo[]>) | null;
 	/** The pi models a person's coding threads may run on: their own catalog. */
 	models: PiPortDeps["models"];
 	/** The OpenShell gateway's workspaces, where a harness sign-in runs; null without a gateway. */
@@ -124,7 +133,7 @@ export function ownerChosenModel(db: ForgeDb): NonNullable<PiPortDeps["preferred
 	};
 }
 
-export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypto?: EnvelopeCrypto, opts: { scoped?: boolean; /** Whether this deployment can run Amp, for a process that holds no vault of its own (the Runner, which only starts threads). Default: this process has a vault. */ ampConfigured?: boolean; /** True for a process that is not given the compute backend's credentials (the Runner): its archives leave the sandbox to the forge role's sweep. */ deferTeardown?: boolean; /** True for the Runner of a split-role deployment, which has no route to the sandbox: it builds no compute client (`workspaces` is null) and reads diffs and runs tests through Forge. A test's `overrides.workspaces` still wins. */ noCompute?: boolean; /** Where a person answers what Forge asks them to approve. */ onApprovalFiled?: (filed: ApprovalFiled) => Promise<void> } = {}): ForgeParts {
+export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypto?: EnvelopeCrypto, opts: { scoped?: boolean; /** Whether this deployment can run Amp, for a process that holds no vault of its own (the Runner, which only starts threads). Default: this process has a vault. */ ampConfigured?: boolean; /** True for a process that is not given the compute backend's credentials (the Runner): its archives leave the sandbox to the forge role's sweep. */ deferTeardown?: boolean; /** True for the Runner of a split-role deployment, which has no route to the sandbox: it builds no compute client (`workspaces` is null) and reads diffs and runs tests through Forge. A test's `overrides.workspaces` still wins. */ noCompute?: boolean; /** Where a person answers what Forge asks them to approve. */ onApprovalFiled?: (filed: ApprovalFiled) => Promise<void>; /** How this process reaches a paired outpost's coding transport, by its owner and computer id; absent where it has no route (the Runner of a split deployment). */ outpostTransport?: (ownerId: string, computerId: string) => OutpostTransport; /** The actor's paired outposts for the destinations picker, live from the process that holds their sockets (the Gate). */ outposts?: (actor: { ownerId: string; role: string }) => Promise<import("@pim/forge/http/rest").OutpostDestinationInfo[]> } = {}): ForgeParts {
 	const store = new ForgeStore(db);
 	const authz = new Authz(db, opts.onApprovalFiled);
 	const clock = overrides.clock ?? Date.now;
@@ -136,12 +145,22 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 	// Where a workspace reaches the git broker: Pim's public address, or `PIM_CODING_BROKER_URL` where that isn't reachable from a workspace (a Compose stack with no public HTTPS address: `host.openshell.internal:<port>` of the published front door).
 	const brokerUrl = env.PIM_CODING_BROKER_URL || publicUrl;
 
-	const compute: ComputeProvider | null =
+	const defaultCompute: ComputeProvider | null =
 		overrides.compute !== undefined
 			? overrides.compute
 			: workspaces
 				? new WorkspaceAgentComputeProvider(workspaces, { ...(env.PIM_CODING_IMAGE ? { image: env.PIM_CODING_IMAGE } : {}), egressAllow: workspaceEgress(brokerUrl, env.PIM_CODING_EGRESS) })
 				: null;
+	// A thread pinned to an outpost is made on that outpost's provider, whose id carries the destination; every later step routes by the handle that provider made.
+	const outpostWorkspaceFor = opts.outpostTransport ? (ownerId: string, computerId: string): WorkspaceProvider | null => new OutpostWorkspaceProvider({ transport: opts.outpostTransport!(ownerId, computerId), id: outpostProviderId(ownerId, computerId) }) : null;
+	const outpostFactory = opts.outpostTransport
+		? (providerId: string): ComputeProvider | null => {
+				const destination = parseOutpostProviderId(providerId);
+				return destination ? new WorkspaceAgentComputeProvider(new OutpostWorkspaceProvider({ transport: opts.outpostTransport!(destination.ownerId, destination.computerId), id: providerId })) : null;
+			}
+		: undefined;
+	const routing = overrides.compute !== undefined ? null : new RoutingComputeProvider(defaultCompute ? [defaultCompute] : [], outpostFactory);
+	const compute: ComputeProvider | null = overrides.compute !== undefined ? overrides.compute : defaultCompute || outpostFactory ? routing : null;
 
 	const vault = crypto ? new ForgeVault(db, crypto) : null;
 
@@ -175,6 +194,17 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 		scheduler,
 		turns,
 		compute,
+		// Provisioning follows the thread's persisted placement: its pinned outpost, or the deployment backend, never the other.
+		computeForThread: (t) => {
+			if (t.placement?.computerId) {
+				const pinned = routing?.resolve(outpostProviderId(t.ownerId, String(t.placement.computerId)));
+				if (!pinned) throw new ForgeError("invalid", "This thread is pinned to an outpost this process cannot reach; refusing to run it elsewhere");
+				return pinned;
+			}
+			if (!defaultCompute) throw new ForgeError("invalid", "This deployment has no coding backend for this thread");
+			return defaultCompute;
+		},
+		computeForHandle: (h) => routing?.resolve(h.provider) ?? null,
 		orbs: wiring ? ampOrbClients(wiring) : () => null,
 		git,
 		objects: objects as never,
@@ -196,7 +226,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 	});
 	const ampConfigured = opts.ampConfigured ?? vault !== null;
 	const forge = new Forge({ db, store, authz, scheduler, credentials, git, objects: objects as never, orbs: wiring ? ampOrbClients(wiring) : () => null, compute, ampConfigured, promoteOnRelease: !opts.scoped, ...(opts.deferTeardown ? { deferTeardown: true } : {}) });
-	return { forge, store, authz, scheduler, credentials, db, worker, stalls: new StallSupervisor(db, store, clock), compute, models, workspaces, git, gitUpstream, gitea, vault, ampConfigured, env };
+	return { forge, store, authz, scheduler, credentials, db, worker, stalls: new StallSupervisor(db, store, clock), compute, defaultProvider: defaultCompute?.id ?? null, outpostWorkspaceFor, outposts: opts.outposts ?? null, models, workspaces, git, gitUpstream, gitea, vault, ampConfigured, env };
 }
 
 /** Forge's HTTP surface for the Gate, whose database role is subject to row-level security: each request runs under its owner's scope. The git broker and the Gitea connection are mounted when there is a git host for them. */
@@ -210,6 +240,7 @@ export function forgeHttp(parts: ForgeParts, o: { authenticate: Authenticate; cr
 	// Harness sign-ins run in a short-lived sandbox, so they are offered where there is a gateway.
 	const login = new HarnessLogins({
 		provider: parts.workspaces,
+		...(parts.outpostWorkspaceFor ? { providerFor: (ownerId: string, computerId: string) => parts.outpostWorkspaceFor!(ownerId, computerId) } : {}),
 		image: parts.env.PIM_CODING_IMAGE ?? "pim-workspace:local",
 		vault,
 		onConnected: resume,
@@ -217,7 +248,7 @@ export function forgeHttp(parts: ForgeParts, o: { authenticate: Authenticate; cr
 		compute: { begin: async (owner, harness, provider) => (await parts.scheduler.beginSandbox(owner, loginKey(owner, harness), provider, { maxMinutes: 20 })).wallClockMin, end: (owner, harness) => parts.scheduler.endSandbox(loginKey(owner, harness)) },
 	});
 	const inner = compose(
-		codingRest({ forge: parts.forge, scheduler: parts.scheduler, store: parts.store, db, authenticate: o.authenticate, scoped: true }),
+		codingRest({ forge: parts.forge, scheduler: parts.scheduler, store: parts.store, db, authenticate: o.authenticate, scoped: true, ...(parts.outposts ? { outposts: parts.outposts } : {}) }),
 		codingVault({ vault, authenticate: o.authenticate, login, connected: resume }),
 		gitBroker({ credentials: parts.credentials, store: parts.store, scope, git: parts.git, upstream: parts.gitUpstream }),
 		codingGitea({ gitea: parts.gitea, authenticate: o.authenticate }),
@@ -236,7 +267,7 @@ export type ForgeLoopOptions = { databaseUrl: string; pollMs?: number; stallMs?:
 export async function startForgeLoops(parts: ForgeParts, o: ForgeLoopOptions): Promise<() => Promise<void>> {
 	const fail = o.onError ?? ((what, error) => console.error(JSON.stringify({ event: "pim.forge.loop_failed", what, error: String((error as Error)?.message ?? error).slice(0, 300) })));
 	// A deployment with a gateway and no pool yet gets one, so a first thread can start.
-	if (parts.compute && !(await parts.db.query("select 1 from pim_forge.forge_pools limit 1")).rows.length) await parts.scheduler.upsertPool({ poolId: parts.env.PIM_CODING_DEFAULT_POOL ?? "default", provider: parts.compute.id, size: Number(parts.env.PIM_CODING_POOL_SIZE ?? 10) });
+	if (parts.defaultProvider && !(await parts.db.query("select 1 from pim_forge.forge_pools limit 1")).rows.length) await parts.scheduler.upsertPool({ poolId: parts.env.PIM_CODING_DEFAULT_POOL ?? "default", provider: parts.defaultProvider, size: Number(parts.env.PIM_CODING_POOL_SIZE ?? 10) });
 	let stopped = false;
 	let pending = false;
 	let active: Promise<void> | undefined;

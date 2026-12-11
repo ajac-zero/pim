@@ -1973,6 +1973,12 @@ const translations = {
     codingBudgetHint:
       "The most it spends on its model; no limit if empty. Codex, Antigravity, Muse Code and Amp report no cost, so it isn't enforced for them.",
     codingBudgetInvalid: "Enter an amount above zero.",
+    codingDestination: "Runs on",
+    codingDestinationHint: "Pim's own coding machines, or your paired Outpost.",
+    codingDestinationAutomatic: "Automatic (first available)",
+    codingOutpostReady: "ready",
+    codingOutpostTrustedHint:
+      "On {name} the thread runs as your user, in a folder of its own. That folder keeps sessions apart; it is not isolation from your account.",
     codingTask: "Task",
     codingTaskPlaceholder: "Fix the flaky date test",
     codingTaskMissing: "Say what the thread should do.",
@@ -4183,6 +4189,12 @@ const translations = {
     codingBudgetHint:
       "Lo máximo que gasta en su modelo; sin límite si está vacío. Codex, Antigravity, Muse Code y Amp no informan de su coste, así que no se aplica a ellos.",
     codingBudgetInvalid: "Escribe una cantidad mayor que cero.",
+    codingDestination: "Se ejecuta en",
+    codingDestinationHint: "Las máquinas de código de Pim, o tu Outpost emparejado.",
+    codingDestinationAutomatic: "Automático (la primera disponible)",
+    codingOutpostReady: "listo",
+    codingOutpostTrustedHint:
+      "En {name} el hilo se ejecuta como tu usuario, en su propia carpeta. Esa carpeta separa las sesiones; no es aislamiento de tu cuenta.",
     codingTask: "Tarea",
     codingTaskPlaceholder: "Arregla la prueba de fechas inestable",
     codingTaskMissing: "Di qué debe hacer el hilo.",

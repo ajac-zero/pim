@@ -34,13 +34,20 @@ export class ForgeScheduler {
 
 	private at = (ms: number) => new Date(ms);
 
-	async upsertPool(p: { poolId: string; provider: string; size: number; priority?: number; enabled?: boolean }): Promise<void> {
+	async upsertPool(p: { poolId: string; provider: string; size: number; priority?: number; enabled?: boolean; ownerId?: string | null; computerId?: string | null }): Promise<void> {
 		await this.db.query(
-			`insert into pim_forge.forge_pools (pool_id, provider, size, priority, enabled) values ($1,$2,$3,$4,$5)
-			 on conflict (pool_id) do update set provider = $2, size = $3, priority = $4, enabled = $5`,
-			[p.poolId, p.provider, p.size, p.priority ?? 0, p.enabled ?? true],
+			`insert into pim_forge.forge_pools (pool_id, provider, size, priority, enabled, owner_id, computer_id) values ($1,$2,$3,$4,$5,$6,$7)
+			 on conflict (pool_id) do update set provider = $2, size = $3, priority = $4, enabled = $5,
+			   owner_id = coalesce($6, pim_forge.forge_pools.owner_id), computer_id = coalesce($7, pim_forge.forge_pools.computer_id)`,
+			[p.poolId, p.provider, p.size, p.priority ?? 0, p.enabled ?? true, p.ownerId ?? null, p.computerId ?? null],
 		);
 		await this.db.query("insert into pim_forge.forge_pool_breakers (pool_id) values ($1) on conflict do nothing", [p.poolId]);
+	}
+
+	/** A pool's persisted destination: who it belongs to and, for an outpost pool, which paired computer it runs on. Null owner means a deployment pool. */
+	async poolDestination(poolId: string): Promise<{ poolId: string; provider: string; ownerId: string | null; computerId: string | null; enabled: boolean } | null> {
+		const row = (await this.db.query<Row>("select pool_id, provider, owner_id, computer_id, enabled from pim_forge.forge_pools where pool_id = $1", [poolId])).rows[0];
+		return row ? { poolId: row.pool_id, provider: row.provider, ownerId: row.owner_id ?? null, computerId: row.computer_id ?? null, enabled: row.enabled } : null;
 	}
 
 	private async breaker(q: Queryable, poolId: string): Promise<PoolBreaker> {
@@ -99,10 +106,10 @@ export class ForgeScheduler {
 
 	/**
 	 * The pool a thread that names none is placed on: the first by priority that is enabled, healthy and has room, else the first healthy one (where it waits its turn). Null when no pool is usable, and the caller names its default.
-	 * With `provider`, only that provider's pools count.
+	 * With `provider`, only that provider's pools count. With `ownerId`, another person's outpost pool never counts: auto-placement has no fallback onto a private machine.
 	 */
-	async choosePool(o: { provider?: string } = {}): Promise<string | null> {
-		const pools = (await this.db.query<Row>("select p.pool_id, p.size, (select count(*) from pim_forge.forge_slots s where s.pool_id = p.pool_id) as held, (select count(*) from pim_forge.forge_queue w where w.pool_id = p.pool_id) as waiting from pim_forge.forge_pools p where p.enabled and ($1::text is null or p.provider = $1) order by p.priority desc, p.pool_id", [o.provider ?? null])).rows;
+	async choosePool(o: { provider?: string; ownerId?: string } = {}): Promise<string | null> {
+		const pools = (await this.db.query<Row>("select p.pool_id, p.size, (select count(*) from pim_forge.forge_slots s where s.pool_id = p.pool_id) as held, (select count(*) from pim_forge.forge_queue w where w.pool_id = p.pool_id) as waiting from pim_forge.forge_pools p where p.enabled and ($1::text is null or p.provider = $1) and ($2::text is null or p.owner_id is null or p.owner_id = $2) order by p.priority desc, p.pool_id", [o.provider ?? null, o.ownerId ?? null])).rows;
 		const now = this.clock();
 		const healthy: Row[] = [];
 		for (const p of pools) if (poolAvailable(await this.breaker(this.db, p.pool_id), now)) healthy.push(p);
@@ -115,6 +122,8 @@ export class ForgeScheduler {
 			await lockPool(q, poolId);
 			const pool = (await q.query<Row>("select * from pim_forge.forge_pools where pool_id = $1", [poolId])).rows[0];
 			if (!pool || !pool.enabled) return { kind: "unhealthy", poolId } as Admission;
+			// Admission re-checks the destination binding: a slot in another person's outpost pool is never given, whatever placed the thread here.
+			if (pool.owner_id && pool.owner_id !== ownerId) return { kind: "unhealthy", poolId } as Admission;
 			const existing = (await q.query("select 1 from pim_forge.forge_slots where thread_id = $1", [threadId])).rows.length;
 			if (existing) {
 				// A slot already held keeps the end its stretch was given.

@@ -59,6 +59,26 @@ export type ComputerInfo = {
 export type BrowserLink = { channel?: number; send(data: string): void; close(): void; context?: string; note?: string };
 export type FileEvent = { event: "file_changed"; path: string; [key: string]: unknown } | { event: "watch_error"; path: string; code: string | null };
 
+/** One event of a coding exec stream on an outpost: output as it arrives, then exactly one exit. */
+export type CodingExecEvent = { type: "stdout" | "stderr"; data: string } | { type: "exit"; code: number | null; signal?: string; timedOut?: boolean };
+/** A coding exec to open on an outpost, inside one of its coding sessions. */
+export type CodingExecInput = {
+	readonly sessionId: string;
+	readonly cmd: readonly string[];
+	readonly cwd?: string;
+	readonly env?: Record<string, string>;
+	readonly stdin?: string;
+	readonly timeoutMs: number;
+	readonly quiesceToken?: string;
+};
+/** The live side of an open coding exec: stdin frames up, pause for backpressure, abort kills the process group. */
+export interface CodingExecHandle {
+	write(data: string): void;
+	endStdin(): void;
+	abort(): void;
+	setPaused?(paused: boolean): void;
+}
+
 /** What a caller needs of a paired computer/outpost, wherever its socket is held: in this process (`ComputerConnection`) or in another one, over the bus (`RemoteComputer`). */
 export interface Computer {
 	readonly computerId?: string;
@@ -75,6 +95,8 @@ export interface Computer {
 	/** A DevTools connection to the browser of the agent (`agent`) browsing in the thread, or, naming no agent, to that thread's as a viewer; `context` is the agent's browser context, where the computer has one. */
 	openBrowser(handler: (data: string | null) => void, thread?: string, agent?: string): Promise<BrowserLink>;
 	openAppSocket(appId: string, path: string, headers: Record<string, string>, handler: (data: Uint8Array | string | null) => void): Promise<{ send(data: Uint8Array | string): void; close(): void }>;
+	/** Opens a streamed coding exec in a coding session on this computer; an older computer without coding workspaces has no such method's support and refuses the open. */
+	openExec?(input: CodingExecInput, onEvent: (event: CodingExecEvent) => void): Promise<CodingExecHandle>;
 	ping(): Promise<number | null>;
 }
 
@@ -105,6 +127,7 @@ export type RelayRequest = (
 	| { op: "screen_open"; id: string; channel: number; display?: string }
 	| { op: "browser_open"; id: string; thread?: string; agent?: string }
 	| { op: "appws_open"; id: string; appId: string; path: string; headers: Record<string, string> }
+	| { op: "exec_open"; id: string; args: CodingExecInput }
 ) & { incarnation?: string };
 export type RelayReply = { ok: true; result?: unknown } | { ok: false; unavailable?: boolean; staleIncarnation?: boolean; status?: number; message: string; remote?: { code?: string; [key: string]: unknown } };
 export type RelayStreamMessage =
@@ -148,6 +171,8 @@ export class ComputerConnection implements Computer {
 	readonly #browserScopes = new Map<number, string>();
 	readonly #cdp = new Map<number, (data: string | null) => void>();
 	readonly #appSockets = new Map<number, (data: Uint8Array | string | null) => void>();
+	readonly #execs = new Map<number, (event: CodingExecEvent) => void>();
+	#execChannel = 0xc000_0000;
 	#serial: Promise<unknown> = Promise.resolve();
 	#closed = false;
 	/** The space's side of the triggers runtime on this computer (`ComputerTriggers`), once the Relay is given one. */
@@ -246,6 +271,17 @@ export class ComputerConnection implements Computer {
 				this.#appSockets.delete(m.channel);
 				handler?.(null);
 			} else if (typeof m.data === "string") handler?.((m as { binary?: unknown }).binary === true ? new Uint8Array(Buffer.from(m.data, "base64")) : m.data);
+		} else if (m.type === "ws_exec" && typeof m.channel === "number") {
+			const handler = this.#execs.get(m.channel);
+			const event = (m as { event?: unknown }).event as CodingExecEvent | undefined;
+			if (handler && event && (event.type === "stdout" || event.type === "stderr" || event.type === "exit")) {
+				if (event.type === "exit") this.#execs.delete(m.channel);
+				handler(event);
+			}
+		} else if (m.type === "ws_exec_closed" && typeof m.channel === "number") {
+			const handler = this.#execs.get(m.channel);
+			this.#execs.delete(m.channel);
+			handler?.({ type: "exit", code: null, signal: "SIGKILL" });
 		} else if (m.type === "pimos" && typeof m.id === "string") {
 			void this.#pimosHook(m.id, (m as { hook?: unknown }).hook);
 		} else if (m.type === "reply" && typeof m.id === "string") {
@@ -291,6 +327,32 @@ export class ComputerConnection implements Computer {
 		this.#browserOwners.clear();
 		this.#browserScopes.clear();
 		for (const [c, h] of this.#appSockets) h(null), this.#appSockets.delete(c);
+		for (const [c, h] of this.#execs) this.#execs.delete(c), h({ type: "exit", code: null, signal: "SIGKILL" });
+	}
+
+	/** Opens a streamed coding exec on a channel of its own, registered before the computer can send its first output. */
+	async openExec(input: CodingExecInput, onEvent: (event: CodingExecEvent) => void): Promise<CodingExecHandle> {
+		if (this.#closed) throw new ComputerError(503, "The computer is offline.");
+		const channel = ++this.#execChannel;
+		this.#execs.set(channel, onEvent);
+		try {
+			await this.#request("coding_ws_exec_open", { channel, ...input }, Math.min(Math.max(input.timeoutMs, 30_000), 120_000));
+		} catch (error) {
+			this.#execs.delete(channel);
+			throw error;
+		}
+		const send = (message: object) => {
+			if (!this.#closed && this.#execs.has(channel)) this.socket.send(JSON.stringify(message));
+		};
+		return {
+			write: (data) => send({ type: "ws_exec_in", channel, data }),
+			endStdin: () => send({ type: "ws_exec_in", channel, end: true }),
+			setPaused: (paused) => send({ type: "ws_exec_pause", channel, paused }),
+			abort: () => {
+				if (!this.#execs.delete(channel)) return;
+				if (!this.#closed) this.socket.send(JSON.stringify({ type: "ws_exec_close", channel }));
+			},
+		};
 	}
 
 	close(code?: number, reason?: string): void {
@@ -610,6 +672,42 @@ export class RemoteComputer implements Computer {
 		const id = newId("rb");
 		const opened = ((await this.#open(id, { op: "browser_open", id, ...(thread ? { thread } : {}), ...(agent ? { agent } : {}) }, (m) => this.#down(id, m, (d) => handler(d === null ? null : String(d))), 120_000 + 3_000)) ?? {}) as { channel?: number; context?: string; note?: string };
 		return { ...opened, send: (data) => this.#streams.has(id) && this.bus.publish(this.ownerId, { k: "data", id, dir: "up", binary: false, data }, this.computerId), close: () => this.#end(id) };
+	}
+
+	/** Opens a streamed coding exec on the device: events come down as JSON frames, stdin and pause go up as JSON controls. */
+	async openExec(input: CodingExecInput, onEvent: (event: CodingExecEvent) => void): Promise<CodingExecHandle> {
+		const id = newId("rx");
+		let ended = false;
+		await this.#open(
+			id,
+			{ op: "exec_open", id, args: input },
+			(m) => {
+				if (m.k === "end") {
+					this.#streams.delete(id);
+					this.#maybeUnlisten();
+					if (!ended) onEvent({ type: "exit", code: null, signal: "SIGKILL" });
+					return;
+				}
+				if (m.k !== "data") return;
+				try {
+					const event = JSON.parse(m.data) as CodingExecEvent;
+					if (event.type === "exit") ended = true;
+					onEvent(event);
+				} catch {
+					// A frame that is not an event: the stream stays open for the next one.
+				}
+			},
+			35_000,
+		);
+		const up = (control: object) => {
+			if (this.#streams.has(id)) this.bus.publish(this.ownerId, { k: "data", id, dir: "up", binary: false, data: JSON.stringify(control) }, this.computerId);
+		};
+		return {
+			write: (data) => up({ k: "stdin", data }),
+			endStdin: () => up({ k: "stdin_end" }),
+			setPaused: (paused) => up({ k: "pause", paused }),
+			abort: () => this.#end(id),
+		};
 	}
 
 	async openAppSocket(appId: string, path: string, headers: Record<string, string>, handler: (data: Uint8Array | string | null) => void): Promise<{ send(data: Uint8Array | string): void; close(): void }> {
@@ -1162,6 +1260,30 @@ export class Relay {
 				case "appws_open": {
 					const transport = await link.openAppSocket(request.appId, request.path, request.headers, (data) => down(request.id, data));
 					this.#hosted.set(request.id, { up: (data) => transport.send(data), close: () => (this.#hosted.delete(request.id), transport.close()) });
+					return { ok: true };
+				}
+				case "exec_open": {
+					if (!link.openExec) return { ok: false, status: 501, message: "This computer does not offer coding exec streams. Update pim-computer." };
+					const transport = await link.openExec(request.args, (event) => {
+						down(request.id, JSON.stringify(event));
+						if (event.type === "exit") {
+							this.#hosted.delete(request.id);
+							bus.publish(ownerId, { k: "end", id: request.id, dir: "down" }, target);
+						}
+					});
+					this.#hosted.set(request.id, {
+						up: (data) => {
+							try {
+								const control = JSON.parse(String(data)) as { k?: unknown; data?: unknown; paused?: unknown };
+								if (control.k === "stdin" && typeof control.data === "string") transport.write(control.data);
+								else if (control.k === "stdin_end") transport.endStdin();
+								else if (control.k === "pause") transport.setPaused?.(control.paused === true);
+							} catch {
+								// A control frame that does not parse ends nothing.
+							}
+						},
+						close: () => (this.#hosted.delete(request.id), transport.abort()),
+					});
 					return { ok: true };
 				}
 			}

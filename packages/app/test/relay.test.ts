@@ -138,6 +138,36 @@ describe("pairing and the computer's connection", () => {
 		expect((await app.conversations.create(u.principal, {})).length).toBeGreaterThan(10);
 	});
 
+	it("streams a coding exec over ws_exec frames, with stdin, pause and exactly one exit", async () => {
+		const u = await mk("rl-coding-exec");
+		const { c } = await pairAndConnect(u);
+		let channel = 0;
+		c.handlers.set("coding_ws_exec_open", (a) => {
+			channel = a.channel;
+			return null;
+		});
+		const computer = await app.relay.acquire(u.account.ownerId, "coding workspace");
+		const events: unknown[] = [];
+		const handle = await computer.openExec!({ sessionId: "thread-one", cmd: ["cat"], timeoutMs: 5_000 }, (e) => events.push(e));
+		expect(channel).toBeGreaterThan(0);
+		c.ws.send(JSON.stringify({ type: "ws_exec", channel, event: { type: "stdout", data: "hi" } }));
+		handle.write("in");
+		handle.setPaused?.(true);
+		handle.setPaused?.(false);
+		await until(() => c.frames.some((f) => f.type === "ws_exec_in" && f.data === "in"));
+		await until(() => c.frames.some((f) => f.type === "ws_exec_pause" && f.paused === true));
+		c.ws.send(JSON.stringify({ type: "ws_exec", channel, event: { type: "stderr", data: "err" } }));
+		c.ws.send(JSON.stringify({ type: "ws_exec", channel, event: { type: "exit", code: 3 } }));
+		await until(() => events.some((e) => (e as { type: string }).type === "exit"));
+		expect(events).toEqual([
+			{ type: "stdout", data: "hi" },
+			{ type: "stderr", data: "err" },
+			{ type: "exit", code: 3 },
+		]);
+		c.ws.close();
+		await until(() => { try { app.relay.require(u.account.ownerId, "x"); return false; } catch { return true; } });
+	});
+
 	it("lets an older protocol 1 computer connect and asks it, once it is idle, to update", async () => {
 		const u = await mk("rl-v1");
 		const { c } = await pairAndConnect(u, null);

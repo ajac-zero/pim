@@ -377,7 +377,75 @@ const EMPTY_FORM: StartForm = {
   harness: "pi",
   modelProvider: "",
   model: "",
+  destination: "",
 };
+
+/**
+ * Where the thread runs: Pim's own pools, or one of the person's paired Outposts, each with its live
+ * state. Nothing when destinations cannot be read: the rest of the form works without them.
+ */
+function DestinationField({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (destination: string) => void;
+}) {
+  const { t } = useI18n();
+  const api = useCodingApi();
+  const query = useQuery({
+    queryKey: ["coding", "destinations"],
+    queryFn: () => api.destinations!(),
+    enabled: api.destinations !== undefined,
+  });
+  if (!api.destinations || query.isPending || query.isError) return null;
+  const pools = (query.data?.pools ?? []).filter((p) => !p.computerId);
+  const outposts = query.data?.outposts ?? [];
+  const chosen = outposts.find(
+    (o) =>
+      value === `computer:${o.computerId}` ||
+      (o.poolId !== null && value === o.poolId),
+  );
+  return (
+    <>
+      <Field label={t("codingDestination")} hint={t("codingDestinationHint")}>
+        {(props) => (
+          <select
+            {...props}
+            className={FIELD_CLASS}
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+          >
+            <option value="">{t("codingDestinationAutomatic")}</option>
+            {pools.map((p) => (
+              <option key={p.id} value={p.id} disabled={!p.enabled}>
+                {p.id} ({p.held}/{p.size})
+              </option>
+            ))}
+            {outposts.map((o) => (
+              <option
+                key={o.computerId}
+                value={o.poolId ?? `computer:${o.computerId}`}
+              >
+                {o.name} —{" "}
+                {o.supportsCoding
+                  ? t("codingOutpostReady")
+                  : (o.blockedReason ?? "")}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      {chosen && (
+        <p className="text-[13px] text-muted-foreground">
+          {chosen.supportsCoding
+            ? t("codingOutpostTrustedHint", { name: chosen.name })
+            : (chosen.blockedReason ?? "")}
+        </p>
+      )}
+    </>
+  );
+}
 
 /** Starts a thread on a repository: where, what to do, and at most how much to spend. */
 export function StartThreadForm() {
@@ -391,7 +459,16 @@ export function StartThreadForm() {
   const [operationId, setOperationId] = useState(() => crypto.randomUUID());
   const problems: StartProblems = tried ? startProblems(form) : {};
   const start = useMutation({
-    mutationFn: () => api.start(startInput(form, operationId)),
+    mutationFn: async () => {
+      // An outpost the person picked is registered as their own pool first, so the thread's placement is persisted before anything runs on it.
+      const destination = form.destination ?? "";
+      const pool = destination.startsWith("computer:")
+        ? (await api.registerOutpost?.(
+            destination.slice("computer:".length),
+          ))?.poolId
+        : undefined;
+      return api.start(startInput(form, operationId, pool));
+    },
     onSuccess: (thread) => {
       setForm(EMPTY_FORM);
       setTried(false);
@@ -506,6 +583,14 @@ export function StartThreadForm() {
           setForm((current) => ({ ...current, model, modelProvider }))
         }
       />
+      {form.harness !== "amp" && (
+        <DestinationField
+          value={form.destination ?? ""}
+          onChange={(destination) =>
+            setForm((current) => ({ ...current, destination }))
+          }
+        />
+      )}
       {form.harness && form.harness !== "pi" && (
         <HarnessConnectPanel key={form.harness} harness={form.harness} />
       )}

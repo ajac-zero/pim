@@ -137,7 +137,10 @@ describe("CodingWorkspaceEngine", () => {
 		// A native-style base directory whose name needs shell quoting, as a home folder with a space and an apostrophe would.
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pim coding ws'quote-"));
 		dirs.push(dir);
-		const hostEnv = { ...process.env, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
+		// The spread inherits any GIT_CONFIG_* the developer's shell exported, including config injection
+		// (GIT_CONFIG_KEY_n/GIT_CONFIG_PARAMETERS can set credential.helper from the environment), so each one is
+		// deliberately overridden: no env-injected pairs, no parameters, no system file, global under the temp home.
+		const hostEnv = { ...process.env, HOME: dir, XDG_CONFIG_HOME: path.join(dir, ".config"), GIT_CONFIG_GLOBAL: path.join(dir, ".gitconfig"), GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_CONFIG_PARAMETERS: "", GIT_TERMINAL_PROMPT: "0" };
 		const hostGit = (cwd: string, ...args: string[]) => execFileAsync("git", args, { cwd, env: hostEnv });
 		const source = path.join(dir, "source");
 		await fs.mkdir(source);

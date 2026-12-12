@@ -29,7 +29,7 @@ pnpm exec vitest run services/computer/test/displays.test.ts   # one file of the
 pnpm --filter pim-web test                # the web app's tests (seconds)
 pnpm --filter @pim/ui-lang test           # a package's own tests, in seconds: also @pim/shared, @pim/triggers, @pim/coding
 pnpm test:packages                        # every package's tests
-pnpm test:packages:server               # only @pim/server, whose files run in parallel (PIM_V2_TEST_WORKERS, default 2)
+pnpm test:packages:server               # only @pim/server, whose files run in parallel (PIM_V2_TEST_WORKERS, default 2); @pim/forge likewise (PIM_FORGE_TEST_WORKERS, default 2, 4 in CI)
 pnpm typecheck                            # the root, each package and the web app
 pnpm lint                                 # Biome, for web/; `pnpm --filter pim-web format` fixes formatting
 pnpm test                                 # every test, its stages at once

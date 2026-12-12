@@ -25,7 +25,18 @@ beforeEach(async () => {
 });
 afterEach(async () => {
 	await terminals.closeAll();
-	if (hasTmux) spawnSync("tmux", ["-L", runtime.socket, "kill-server"], { stdio: "ignore" });
+	if (hasTmux) {
+		spawnSync("tmux", ["-L", runtime.socket, "kill-server"], { stdio: "ignore" });
+		// kill-server returns as soon as the command is sent; the server and its pane shells exit after it. A shell
+		// can still write its history into .home while the tree is being removed (ENOTEMPTY), and a program the
+		// test left running in a pane (a flood, say) is still being torn down. The server exits only once its
+		// panes are gone, so wait until it reports no server before removing anything.
+		const gone = await until(() => {
+			const result = spawnSync("tmux", ["-L", runtime.socket, "list-sessions"], { encoding: "utf8" });
+			return result.status !== 0 && /no server running|error connecting/.test(result.stderr ?? "");
+		}, (down) => down);
+		expect(gone).toBe(true);
+	}
 	await fs.rm(base, { recursive: true, force: true });
 });
 

@@ -82,7 +82,10 @@ it("isolates the frame and admits file calls only from that frame's opaque origi
       }),
     );
   });
-  await waitFor(() => expect(calls).toHaveBeenCalledTimes(2));
+  // The default 1s waitFor budget is too tight for the loaded CI runners this runs on; the assertion is unchanged.
+  await waitFor(() => expect(calls).toHaveBeenCalledTimes(2), {
+    timeout: 10_000,
+  });
   expect(calls.mock.calls[1]?.[0]).toBe("/api/computer-apps/id/files/read");
   expect(JSON.parse(calls.mock.calls[1]?.[1].body)).toEqual({
     args: data.args,

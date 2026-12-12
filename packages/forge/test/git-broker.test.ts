@@ -52,8 +52,11 @@ describe("git broker over smart HTTP", () => {
 	/** The git client runs as a child process, asynchronously: the broker is served from this very process. */
 	const git = (cwd: string, token: string | null, ...args: string[]) => {
 		const header = token ? ["-c", `http.extraHeader=Authorization: Bearer ${token}`] : [];
+		// Hermetic git config: no host system or global config, and a credential helper that answers nothing. With no
+		// helper configured at all, macOS Git falls back to its osxkeychain default and can prompt for the login
+		// keychain; the bearer header above is the only credential these clones and pushes use.
 		return new Promise<{ status: number; stdout: string; stderr: string }>((done) =>
-			execFile("git", [...header, "-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", env: { PATH: process.env.PATH!, HOME: cwd, GIT_TERMINAL_PROMPT: "0" } }, (err, stdout, stderr) => done({ status: err ? Number((err as { code?: number }).code ?? 1) : 0, stdout, stderr })),
+			execFile("git", [...header, "-c", "credential.helper=!true", "-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", env: { PATH: process.env.PATH!, HOME: cwd, GIT_CONFIG_GLOBAL: join(cwd, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } }, (err, stdout, stderr) => done({ status: err ? Number((err as { code?: number }).code ?? 1) : 0, stdout, stderr })),
 		);
 	};
 	const url = () => `${broker.url}/api/coding/git/acme/app.git`;

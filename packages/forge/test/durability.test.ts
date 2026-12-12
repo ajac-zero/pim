@@ -20,11 +20,14 @@ import { GitHttpHost } from "./git-http-backend";
 import { serve } from "./serve";
 import { ScriptedPort, ada, stack, startReq } from "./stack";
 
+// Hermetic: local bare repositories on disk only, never the host's git config or its credential helpers. HOME and the
+// global config file live under the caller's own private temporary directory, so nothing shared is read or written.
 const runGit = (cwd: string, ...args: string[]) =>
 	execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], {
 		cwd,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
+		env: { PATH: process.env.PATH!, HOME: cwd, GIT_CONFIG_GLOBAL: join(cwd, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
 	}).trim();
 
 // ---------------------------------------------------------------------------
@@ -41,14 +44,51 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 	let broker: Awaited<ReturnType<typeof serve>>;
 	let compute: WorkspaceAgentComputeProvider;
 	let n = 0;
+	/**
+	 * Agentd hands its own environment (captured when it is created) to every session command, overriding only HOME.
+	 * Seal it before creation: inherited GIT_CONFIG_* could otherwise inject a host credential helper into session git
+	 * — pairs via GIT_CONFIG_KEY_n/VALUE_n, command parameters via GIT_CONFIG_PARAMETERS, scopes via
+	 * GIT_CONFIG_SYSTEM/GLOBAL/GIT_CONFIG and the XDG global config. The session's own HOME/global (where the broker
+	 * helper config lives) is untouched: with GLOBAL and XDG unset, git falls back to $HOME/.gitconfig as intended.
+	 * Every changed key is snapshotted and restored in afterAll's finally, and on agentd startup failure.
+	 */
+	const AGENTD_ENV_KEYS = ["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG", "XDG_CONFIG_HOME"] as const;
+	let priorAgentdEnv: Record<string, string | undefined> | undefined;
+	const sealAgentdEnv = () => {
+		priorAgentdEnv = {};
+		for (const key of Object.keys(process.env)) if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)) priorAgentdEnv[key] = process.env[key];
+		for (const key of AGENTD_ENV_KEYS) priorAgentdEnv[key] = process.env[key];
+		process.env.GIT_CONFIG_NOSYSTEM = "1";
+		process.env.GIT_CONFIG_COUNT = "0";
+		process.env.GIT_CONFIG_PARAMETERS = "";
+		process.env.GIT_CONFIG_SYSTEM = "/dev/null";
+		delete process.env.GIT_CONFIG_GLOBAL;
+		delete process.env.GIT_CONFIG;
+		delete process.env.XDG_CONFIG_HOME;
+		for (const key of Object.keys(process.env)) if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)) delete process.env[key];
+	};
+	const restoreAgentdEnv = () => {
+		if (!priorAgentdEnv) return;
+		for (const key of new Set([...AGENTD_ENV_KEYS, ...Object.keys(priorAgentdEnv)])) {
+			const value = priorAgentdEnv[key];
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	};
 
 	beforeAll(async () => {
 		dir = realpathSync(mkdtempSync(join(tmpdir(), "forge-durability-box-")));
 		sessionsDir = join(dir, "sessions");
 		const agentdPath = pathToFileURL(join(import.meta.dirname, "../../../services/workspace-agentd/server.mjs")).href;
 		const { createAgentd } = (await import(/* @vite-ignore */ agentdPath)) as { createAgentd(config: Record<string, unknown>): Promise<Server> };
-		// Default maxOutputBytes (4 MiB) is deliberately left untouched to match production agentd.
-		agentdServer = await createAgentd({ token: AGENTD_TOKEN, root: sessionsDir, sessionsRoot: sessionsDir });
+		sealAgentdEnv();
+		try {
+			// Default maxOutputBytes (4 MiB) is deliberately left untouched to match production agentd.
+			agentdServer = await createAgentd({ token: AGENTD_TOKEN, root: sessionsDir, sessionsRoot: sessionsDir });
+		} catch (error) {
+			restoreAgentdEnv();
+			throw error;
+		}
 		await new Promise<void>((resolve) => agentdServer.listen(0, "127.0.0.1", resolve));
 		agentdUrl = `http://127.0.0.1:${(agentdServer.address() as { port: number }).port}`;
 
@@ -74,11 +114,43 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 	}, 60_000);
 
 	afterAll(async () => {
-		await broker.stop();
-		await gitHost.stop();
-		await new Promise<void>((resolve) => agentdServer.close(() => resolve()));
-		await s.close();
-		rmSync(dir, { recursive: true, force: true });
+		try {
+			await broker.stop();
+			await gitHost.stop();
+			await new Promise<void>((resolve) => agentdServer.close(() => resolve()));
+			await s.close();
+		} finally {
+			restoreAgentdEnv();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("seals inherited git config injection out of the environment agentd hands to sessions", () => {
+		// Agentd captured process.env when beforeAll created it, after sealing; a session command inherits these
+		// values beside its own HOME. If the sealing is removed, this fails before any session git command runs.
+		expect(process.env.GIT_CONFIG_NOSYSTEM).toBe("1");
+		expect(process.env.GIT_CONFIG_COUNT).toBe("0");
+		expect(process.env.GIT_CONFIG_PARAMETERS).toBe("");
+		expect("GIT_CONFIG_GLOBAL" in process.env).toBe(false);
+		expect("XDG_CONFIG_HOME" in process.env).toBe(false);
+		expect(Object.keys(process.env).filter((key) => /^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key))).toEqual([]);
+		// Config-read only (no credential helper is invoked): with the sealed env and an empty private HOME, git
+		// resolves no credential helper from system, XDG, global or local scope.
+		const home = mkdtempSync(join(tmpdir(), "forge-agentd-env-"));
+		try {
+			let status: number | undefined;
+			let stdout = "";
+			try {
+				stdout = execFileSync("git", ["config", "--get-all", "credential.helper"], { cwd: home, env: { ...process.env, HOME: home }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+			} catch (error) {
+				status = (error as { status?: number }).status;
+				stdout = String((error as { stdout?: unknown }).stdout ?? "");
+			}
+			expect(status).toBe(1);
+			expect(stdout).not.toContain("osxkeychain");
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
 	});
 
 	const makeWorker = (

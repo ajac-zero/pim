@@ -20,6 +20,8 @@ describe("row-level security for the Gate's role", () => {
 		await s.pool.query("insert into pim_forge.forge_vault (owner_id, harness, version, sealed, byte_length) values ('ada','amp',1,'\\x01',1), ('bo','amp',1,'\\x02',1)");
 		await s.pool.query("insert into pim_forge.forge_repo_settings (owner_id, repo, setup_script) values ('ada','acme/app','a'), ('bo','acme/app','b')");
 		// A login that is a member of pim_gate and nothing else, with the table grants migration 0602 gives that role.
+		// Roles are cluster-wide, not per-database: this file is the only one that creates this role, under a name no
+		// other file uses, and it never alters a shared role.
 		await s.pool.query("create role rls_gate_login login nosuperuser nobypassrls password 'x' in role pim_gate");
 		await s.pool.query("grant usage on schema pim_forge to pim_gate");
 		await s.pool.query("grant select, insert, update, delete on all tables in schema pim_forge to pim_gate");

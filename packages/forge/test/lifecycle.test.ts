@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ForbiddenError } from "../src/errors";
 import { MAX_TOKEN_TTL_MS } from "../src/tokens";
@@ -394,5 +395,30 @@ describe("stall supervision and the outbox", () => {
 		expect(new Set(seen).size).toBe(seen.length);
 		expect(seen.length).toBeGreaterThan(0);
 		expect(await s.forge.deliverOutbox(deliver)).toBe(0);
+	});
+});
+
+describe("two stacks at once", () => {
+	it("hold separate databases and directories, and closing one leaves the other working", async () => {
+		const a = await stack();
+		const b = await stack();
+		try {
+			const dbName = (x: typeof a) => new URL((x.pool as any).options.connectionString).pathname.slice(1);
+			expect(dbName(a)).not.toBe(dbName(b));
+			expect(a.dir).not.toBe(b.dir);
+			await a.grantAll("ada");
+			const { threadId } = await a.forge.start(ada, startReq("overlap-a"));
+			// The other stack's database has none of the first one's rows.
+			expect(await b.store.get(threadId)).toBeNull();
+			await a.close();
+			// close() dropped a's database and removed its directory; b is untouched and still serves.
+			expect(existsSync(a.dir)).toBe(false);
+			expect((await b.pool.query("select 1 as ok")).rows[0].ok).toBe(1);
+			await b.grantAll("ada");
+			await expect(b.forge.start(ada, startReq("overlap-b"))).resolves.toMatchObject({ created: true });
+		} finally {
+			await a.close().catch(() => undefined);
+			await b.close().catch(() => undefined);
+		}
 	});
 });

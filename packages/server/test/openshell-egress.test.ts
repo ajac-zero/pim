@@ -24,7 +24,7 @@ describe("a coding workspace's egress", () => {
 		expect(harnessEgress("codex")).toEqual(expect.arrayContaining(["api.openai.com"]));
 		expect(harnessEgress("antigravity")).toEqual(expect.arrayContaining(["accounts.google.com", "oauth2.googleapis.com", "cloudcode-pa.googleapis.com"]));
 		expect(harnessEgress("muse")).toEqual(["api.meta.ai", "auth.meta.com"]);
-		expect(harnessEgress("mistral-vibe")).toEqual(["api.mistral.ai"]);
+		expect(harnessEgress("mistral-vibe")).toEqual(["api.mistral.ai", "auth.mistral.ai"]);
 		expect(harnessEgress("pi")).toEqual([]);
 		expect(harnessEgress("amp")).toEqual([]);
 	});

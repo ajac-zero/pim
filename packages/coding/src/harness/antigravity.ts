@@ -1,4 +1,6 @@
 import type { AssistantMessage, JsonObject, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
+import { type HarnessQuotaBucket, type HarnessQuotaSnapshot, quotaPercents } from "@pim/shared/quota";
+import { isoTime, jsonObjects, windowLabel } from "./quota";
 import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage } from "./types";
 
 /**
@@ -109,7 +111,48 @@ export const antigravity: CliHarness = {
 			return match ? match[0].replace(/[.,;:)\]}>"']+$/, "") : null;
 		},
 	},
+	// `agy usage` shows the account's quota without a model turn, in the pools the plan has.
+	quota: { command: () => ["agy", "usage", "--json"], parse: (output, now) => parseAgyUsage(output, now) },
 };
+
+const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+/** The window a bucket is for, in the labels Pim uses: the CLI says `5h` and `weekly`; a length in hours or days is turned into them. */
+function agyWindow(value: unknown): string | null {
+	const text = str(value)?.trim().toLowerCase();
+	if (!text) return null;
+	if (/^(?:5h|5-?hours?|five_hour|5_hour)$/.test(text)) return "5h";
+	if (/^(?:weekly|7d|1w|week|7-?days?)$/.test(text)) return "weekly";
+	return text;
+}
+
+/**
+ * Reads `agy usage --json`: `command.data.groups[]`, each a pool of models with its own `buckets[]` (the 5-hour window and the weekly one), whose share left is
+ * `remaining_fraction` (0 to 1) and which start over at `reset_time`. The pools stay apart, since a plan's "Gemini Models" and "Claude and GPT models" run out
+ * separately. Null when it holds no bucket.
+ */
+export function parseAgyUsage(output: string, now: Date = new Date()): HarnessQuotaSnapshot | null {
+	for (const value of jsonObjects(output).reverse()) {
+		const command = isObject(value.command) ? value.command : value;
+		const data = isObject(command.data) ? command.data : null;
+		const groups = Array.isArray(data?.groups) ? data.groups : [];
+		const buckets: HarnessQuotaBucket[] = [];
+		for (const group of groups) {
+			if (!isObject(group) || !Array.isArray(group.buckets)) continue;
+			const name = str(group.name) ?? str(group.display_name) ?? str(group.title) ?? str(group.label) ?? str(group.id) ?? "Models";
+			for (const bucket of group.buckets) {
+				if (!isObject(bucket) || typeof bucket.remaining_fraction !== "number" || !Number.isFinite(bucket.remaining_fraction)) continue;
+				const window = agyWindow(bucket.window) ?? agyWindow(bucket.type) ?? agyWindow(bucket.name);
+				const used = quotaPercents((1 - Math.min(1, Math.max(0, bucket.remaining_fraction))) * 100);
+				buckets.push({ id: `${slug(name)}:${window ?? slug(str(bucket.id) ?? "usage")}`, group: name, label: windowLabel(window), window, ...used, resetsAt: isoTime(bucket.reset_time) });
+			}
+		}
+		if (buckets.length === 0) continue;
+		const plan = str(data?.plan) ?? str(data?.tier) ?? str(data?.plan_name);
+		return { harness: "antigravity", plan, capturedAt: now.toISOString(), buckets };
+	}
+	return null;
+}
 
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 

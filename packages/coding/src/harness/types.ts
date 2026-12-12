@@ -1,5 +1,6 @@
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Harness } from "@pim/shared/harnesses";
+import type { HarnessQuotaSnapshot } from "@pim/shared/quota";
 
 /**
  * The contract between a coding thread and a vendor's coding agent CLI that
@@ -136,6 +137,19 @@ export type HarnessLoginFlow = {
 	userCode?(output: string): string | null;
 };
 
+/**
+ * How a harness says how much of the person's subscription allowance is left, without a model turn: a command run in the workspace with the CLI's usual
+ * environment and the person's login in place (./quota.ts runs it, short and best-effort), and how to read what it printed.
+ */
+export type HarnessQuotaProbe = {
+	/** The command to run in the workspace; `home` is the workspace's root. */
+	command(home: string): string[];
+	/** Reads what it printed as a snapshot, or null when that isn't one. Never throws. */
+	parse(output: string, now: Date): HarnessQuotaSnapshot | null;
+	/** How long it may take, when the default (five seconds) is too little. */
+	readonly timeoutMs?: number;
+};
+
 /** One vendor CLI that can run a coding thread's turns. */
 export interface CliHarness {
 	/** The harness's id: the thread's `harness` and the vault's entry. */
@@ -206,4 +220,6 @@ export interface CliHarness {
 	 * out of everything the CLI prints (./runner.ts).
 	 */
 	readonly apiKeyEnv?: string;
+	/** How much of the allowance of the person's subscription is used and when it starts over, for a CLI that has one to read (Muse Code, Codex, Antigravity, Mistral Vibe); the dollar-metered CLIs have none. */
+	readonly quota?: HarnessQuotaProbe;
 }

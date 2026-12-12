@@ -5,7 +5,7 @@ import { type ArchiveFile, packArchive, unpackArchive, ArchiveError } from "@pim
 import { CachingVaultBackend } from "@pim/coding/vault/read-cache";
 import type { VaultRecord, VaultStatus, VaultWriteResult } from "@pim/coding/vault/store";
 import { ApiKeyError, CodingVault, type VaultBackend, type VaultEntry } from "@pim/coding/vault/vault";
-import { apiKeyEntry, apiKeyProblem, type ApiKeyHarness, type CodingVaultKey, HARNESS_FILES, HARNESSES, type Harness, isApiKeyHarness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
+import { apiKeyEntry, apiKeyProblem, type ApiKeyHarness, type CodingVaultKey, HARNESS_FILES, HARNESSES, type Harness, isApiKeyHarness, isLoginHarness, loginEntry, type LoginHarness } from "@pim/shared/harnesses";
 import type { EnvelopeCrypto, KeySource, Sealed } from "@pim/contracts/platform";
 import { type Db, type Row } from "./db";
 
@@ -28,7 +28,7 @@ export class PgVaultBackend implements VaultBackend {
 	async status(userId: string): Promise<VaultStatus[]> {
 		const rows = (await this.db.query<Row>("select * from pim_forge.forge_vault where owner_id = $1", [userId])).rows;
 		return HARNESSES.map((h) => {
-			const login = PgVaultBackend.status(h, rows.find((r) => r.harness === h));
+			const login = PgVaultBackend.status(h, rows.find((r) => r.harness === (isLoginHarness(h) ? loginEntry(h) : h)));
 			if (!isLoginHarness(h) || !isApiKeyHarness(h)) return login;
 			// A harness that takes a login and a key is connected with either, and the login is the one it runs with.
 			const key = PgVaultBackend.status(h, rows.find((r) => r.harness === apiKeyEntry(h)));
@@ -55,7 +55,7 @@ export class PgVaultBackend implements VaultBackend {
 
 	/** Disconnecting keeps the row without its blob and moves the version on, so a write based on the deleted login is refused too. A harness with a login and a key loses both. */
 	async delete(userId: string, harness: Harness): Promise<VaultStatus> {
-		const entries = isLoginHarness(harness) && isApiKeyHarness(harness) ? [harness, apiKeyEntry(harness)] : [harness];
+		const entries = isLoginHarness(harness) && isApiKeyHarness(harness) ? [loginEntry(harness), apiKeyEntry(harness)] : isLoginHarness(harness) ? [loginEntry(harness)] : [harness];
 		await this.db.query("update pim_forge.forge_vault set sealed = null, byte_length = null, version = version + 1, updated_at = now() where owner_id = $1 and harness = any($2) and sealed is not null", [userId, entries]);
 		return (await this.status(userId)).find((s) => s.harness === harness)!;
 	}
@@ -138,7 +138,7 @@ export class ForgeVault extends CodingVault {
 
 	override async load(userId: string, harness: LoginHarness): Promise<VaultEntry> {
 		if (!isLoginHarness(harness)) throw new Error("No such coding harness login");
-		const o = await this.openRaw(userId, harness, true);
+		const o = await this.openRaw(userId, loginEntry(harness), true);
 		if (!o.plaintext) return { version: o.version, files: null, unreadable: o.unreadable };
 		try {
 			return { version: o.version, files: unpackArchive(o.plaintext, HARNESS_FILES[harness].files), unreadable: false };
@@ -150,7 +150,7 @@ export class ForgeVault extends CodingVault {
 
 	override async save(userId: string, harness: LoginHarness, files: readonly ArchiveFile[], expectedVersion: number): Promise<VaultWriteResult> {
 		if (!isLoginHarness(harness)) throw new Error("No such coding harness login");
-		return this.sealRaw(userId, harness, packArchive(files, HARNESS_FILES[harness].files), expectedVersion);
+		return this.sealRaw(userId, loginEntry(harness), packArchive(files, HARNESS_FILES[harness].files), expectedVersion);
 	}
 
 	override async loadApiKey(userId: string, harness: ApiKeyHarness): Promise<string | null> {

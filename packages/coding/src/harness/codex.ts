@@ -1,5 +1,7 @@
 import type { AssistantMessage, ImageContent, JsonObject, TextContent, ThinkingContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { HARNESS_HOME } from "../vault/inject";
+import { type HarnessQuotaBucket, type HarnessQuotaSnapshot, type HarnessResetCredit, quotaPercents } from "@pim/shared/quota";
+import { isoTime, jsonObjects, windowLabel } from "./quota";
 import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage } from "./types";
 
 /**
@@ -94,6 +96,7 @@ export const codex: CliHarness = {
 	// go; and OpenAI's sign-in, where the login is made and refreshed (auth.openai.com/oauth/token).
 	egress: ["auth.openai.com", "chatgpt.com", "api.openai.com"],
 	signalCommand: (sessionId, signal) => ["pkill", `-${signal}`, "-f", sessionId],
+	quota: { command: () => ["sh", "-c", QUOTA_SH], parse: (output, now) => parseCodexRateLimits(output, now) },
 	login: {
 		mode: "device_code",
 		// Codex won't start without its config directory; the workspace is new, so it is made first.
@@ -113,6 +116,50 @@ export const codex: CliHarness = {
 		},
 	},
 };
+
+/**
+ * What the plan's allowance is, asked of `codex app-server` (the CLI's own JSON-RPC server, newline-delimited on standard input and output) in one shot: `initialize`,
+ * `initialized`, then `account/rateLimits/read`. A workspace command takes its standard input only when it starts, so the requests come from the shell that starts
+ * the server, which keeps the input open until the answer to the last has been written (or two seconds have passed) and then ends it, and the server exits.
+ */
+const QUOTA_SH = [
+	'out="$(mktemp)" || exit 1',
+	'{ printf \'%s\\n\' \'{"method":"initialize","id":1,"params":{"clientInfo":{"name":"pim","title":null,"version":"1"},"capabilities":null}}\'',
+	"printf '%s\\n' '{\"method\":\"initialized\"}'",
+	"printf '%s\\n' '{\"method\":\"account/rateLimits/read\",\"id\":2}'",
+	'i=0; while [ $i -lt 40 ] && ! grep -q \'"id":2\' "$out" 2>/dev/null; do sleep 0.1; i=$((i+1)); done; } | codex app-server > "$out" 2>/dev/null',
+	'cat "$out"; rm -f "$out"',
+].join("; ");
+
+/** The length of a window in minutes, as the label the other harnesses use for it: 300 minutes is the 5-hour window, 10080 the weekly one. */
+const windowOfMinutes = (minutes: unknown): string | null => (typeof minutes !== "number" ? null : minutes === 300 ? "5h" : minutes === 10080 ? "weekly" : minutes % 1440 === 0 ? `${minutes / 1440}d` : minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}m`);
+
+/**
+ * Reads what `QUOTA_SH` printed: the answer to `account/rateLimits/read` (the line with `id` 2). `rateLimits` has `planType` and two windows, `primary` (the 5-hour one, 300
+ * minutes) and `secondary` (the weekly one, 10080), each with `usedPercent` and `resetsAt` in epoch seconds; `rateLimitResetCredits.credits` lists what the plan may spend to
+ * start a window over early, of which the `available` ones are kept. Null for an error answer (not signed in, or a login without a plan) or no answer.
+ */
+export function parseCodexRateLimits(output: string, now: Date = new Date()): HarnessQuotaSnapshot | null {
+	const answer = jsonObjects(output).find((value) => value.id === 2);
+	const result = answer && isObject(answer.result) ? answer.result : null;
+	const limits = result && isObject(result.rateLimits) ? result.rateLimits : null;
+	if (!limits) return null;
+	const buckets: HarnessQuotaBucket[] = [];
+	for (const key of ["primary", "secondary"] as const) {
+		const window = limits[key];
+		if (!isObject(window) || typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) continue;
+		const name = windowOfMinutes(window.windowDurationMins) ?? (key === "primary" ? "5h" : "weekly");
+		buckets.push({ id: name, group: null, label: windowLabel(name), window: name, ...quotaPercents(window.usedPercent), resetsAt: isoTime(window.resetsAt, "s") });
+	}
+	if (buckets.length === 0) return null;
+	const credits = result && isObject(result.rateLimitResetCredits) && Array.isArray(result.rateLimitResetCredits.credits) ? result.rateLimitResetCredits.credits : [];
+	const resetCredits: HarnessResetCredit[] = [];
+	for (const credit of credits) {
+		if (!isObject(credit) || credit.status !== "available") continue;
+		resetCredits.push({ ...(str(credit.id) ? { id: str(credit.id)! } : {}), title: str(credit.title) ?? "Rate limit reset", expiresAt: isoTime(credit.expiresAt, "s") });
+	}
+	return { harness: "codex", plan: str(limits.planType), capturedAt: now.toISOString(), buckets, ...(resetCredits.length ? { resetCredits } : {}) };
+}
 
 /** The host Codex's device-code page is on (https://auth.openai.com/codex/device). */
 const LOGIN_HOSTS = ["auth.openai.com"];

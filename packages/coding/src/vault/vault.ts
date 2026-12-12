@@ -1,6 +1,6 @@
 import { ArchiveError, type ArchiveFile, packArchive, unpackArchive } from "./archive";
 import { openBlob, sealBlob, VaultUnreadableError } from "./crypto";
-import { apiKeyEntry, type CodingVaultKey, type ApiKeyHarness, apiKeyProblem, HARNESS_FILES, type Harness, isApiKeyHarness, isHarness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
+import { apiKeyEntry, type CodingVaultKey, loginEntry, type ApiKeyHarness, apiKeyProblem, HARNESS_FILES, type Harness, isApiKeyHarness, isHarness, isLoginHarness, type LoginHarness } from "@pim/shared/harnesses";
 import type { VaultRecord, VaultStatus, VaultWriteResult } from "./store";
 
 /**
@@ -68,10 +68,11 @@ export class CodingVault {
 	/** The person's entry, opened. */
 	async load(userId: string, harness: LoginHarness): Promise<VaultEntry> {
 		if (!isLoginHarness(harness)) throw new Error("No such coding harness login");
-		const record = await this.backend.read(userId, harness, { fresh: true });
+		const entry = loginEntry(harness);
+		const record = await this.backend.read(userId, entry, { fresh: true });
 		if (record.sealed === null) return { version: record.version, files: null, unreadable: false };
 		try {
-			const archive = await openBlob(await this.key(), { userId, harness }, record.sealed);
+			const archive = await openBlob(await this.key(), { userId, harness: entry }, record.sealed);
 			return { version: record.version, files: unpackArchive(archive, HARNESS_FILES[harness].files), unreadable: false };
 		} catch (error) {
 			if (!(error instanceof VaultUnreadableError || error instanceof ArchiveError)) throw error;
@@ -84,8 +85,9 @@ export class CodingVault {
 	async save(userId: string, harness: LoginHarness, files: readonly ArchiveFile[], expectedVersion: number): Promise<VaultWriteResult> {
 		if (!isLoginHarness(harness)) throw new Error("No such coding harness login");
 		const archive = packArchive(files, HARNESS_FILES[harness].files);
-		const sealed = await sealBlob(await this.key(), { userId, harness }, archive);
-		return this.backend.write(userId, harness, sealed, archive.byteLength, expectedVersion);
+		const entry = loginEntry(harness);
+		const sealed = await sealBlob(await this.key(), { userId, harness: entry }, archive);
+		return this.backend.write(userId, entry, sealed, archive.byteLength, expectedVersion);
 	}
 
 	/**

@@ -1,5 +1,7 @@
 import type { AssistantMessage, JsonObject, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { MUSE_DEFAULT_MODEL } from "@pim/shared/harnesses";
+import { type HarnessQuotaBucket, type HarnessQuotaSnapshot, quotaPercents } from "@pim/shared/quota";
+import { isoTime, jsonObjects, windowLabel } from "./quota";
 import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage } from "./types";
 
 /**
@@ -123,7 +125,29 @@ export const muse: CliHarness = {
 		},
 	},
 	apiKeyEnv: "META_API_KEY",
+	// `muse usage` shows the subscription's allowance without a model turn; an API key has none, and it then says it isn't logged in.
+	quota: { command: () => ["muse", "usage", "--json"], parse: (output, now) => parseMuseUsage(output, now) },
 };
+
+/**
+ * Reads `muse usage --json`: `allowance.tier` (the plan), and the 5-hour window (`allowance.window`) and the weekly one (`allowance.weekly`), each with the share used
+ * (`usedPercent`) and when it starts over (`resetsAtMs`). Null when it has neither window.
+ */
+export function parseMuseUsage(output: string, now: Date = new Date()): HarnessQuotaSnapshot | null {
+	for (const value of jsonObjects(output).reverse()) {
+		const allowance = isObject(value.allowance) ? value.allowance : null;
+		if (!allowance) continue;
+		const buckets: HarnessQuotaBucket[] = [];
+		for (const [key, window] of [["window", "5h"], ["weekly", "weekly"]] as const) {
+			const bucket = allowance[key];
+			if (!isObject(bucket) || typeof bucket.usedPercent !== "number" || !Number.isFinite(bucket.usedPercent)) continue;
+			buckets.push({ id: window, group: null, label: windowLabel(window), window, ...quotaPercents(bucket.usedPercent), resetsAt: isoTime(bucket.resetsAtMs) });
+		}
+		if (buckets.length === 0) continue;
+		return { harness: "muse", plan: str(allowance.tier), capturedAt: now.toISOString(), buckets };
+	}
+	return null;
+}
 
 /** The host the device-code page is on (https://auth.meta.com/oauth/device/). */
 const LOGIN_HOSTS = ["auth.meta.com"];

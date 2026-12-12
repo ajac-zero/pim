@@ -475,6 +475,30 @@ describe("OutpostWorkspaceProvider over the real engine", () => {
 		expect(await ws!.readFile("notes/big.txt")).toEqual(data);
 	});
 
+	it("runs the credential-config reset with its empty argument through the provider and the real engine", async () => {
+		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
+		const provider = new OutpostWorkspaceProvider({ transport: engineTransport(engine), id: "outpost:owner:pc1" });
+		const ref = await provider.create(spec("thread-reset"));
+		const ws = await provider.get(ref);
+		const run = async (cmd: string[]) => {
+			const events: CodingExecEvent[] = [];
+			for await (const event of ws!.exec(cmd, { cwd: "/workspace", timeoutMs: 10_000 })) events.push(event);
+			return events;
+		};
+		const out = (events: CodingExecEvent[]) => events.filter((e) => e.type === "stdout").map((e) => (e as { data: string }).data).join("");
+		const url = "https://broker.example.test/api/coding/git/acme/app.git";
+		// The exact commands the deployed refresh issues; the empty reset value is a real argv element the engine must admit.
+		expect((await run(["git", "config", "--global", "--replace-all", `credential.${url}.helper`, ""])).at(-1)).toEqual({ type: "exit", code: 0 });
+		expect((await run(["git", "config", "--global", "--add", `credential.${url}.helper`, "!node /workspace/.config/pim/git/helper.mjs"])).at(-1)).toEqual({ type: "exit", code: 0 });
+		const values = out(await run(["git", "config", "--global", "--get-all", `credential.${url}.helper`])).replace(/\n$/, "").split("\n");
+		// The reset landed, and the engine's own helper translation applied to the value after it (the real device boundary).
+		expect(values).toHaveLength(2);
+		expect(values[0]).toBe("");
+		expect(values[1]).toContain("/thread-reset/work/.config/pim/git/helper.mjs");
+		// And an empty argv0 is still refused.
+		await expect(engine.openExec({ sessionId: "thread-reset", cmd: ["", "x"], timeoutMs: 1_000 }, () => {})).rejects.toMatchObject({ code: "EINVAL" });
+	});
+
 	it("a never-run session freezes, takes a checkpoint-style exec under the token, and is then retained (freeze spent)", async () => {
 		const engine = new CodingWorkspaceEngine({ baseDir: await base() });
 		const provider = new OutpostWorkspaceProvider({ transport: engineTransport(engine), id: "outpost:owner:pc1" });

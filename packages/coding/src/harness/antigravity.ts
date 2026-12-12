@@ -1,4 +1,5 @@
 import type { AssistantMessage, JsonObject, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
+import { HARNESS_HOME } from "../vault/inject";
 import { isQuotaObject, quotaJson, quotaNum, quotaStr, quotaTime } from "./quota";
 import type { CliHarness, HarnessEvent, HarnessParser, HarnessQuotaSnapshot, HarnessTurn, HarnessUsage } from "./types";
 
@@ -30,6 +31,22 @@ import type { CliHarness, HarnessEvent, HarnessParser, HarnessQuotaSnapshot, Har
 /** Where a turn's CLI log goes: named by the turn's session, so the turn's process is found by it (`signalCommand`) even before the CLI says its conversation id. */
 export const antigravityLogFile = (sessionId: string) => `/tmp/pim-agy-${sessionId}.log`;
 
+/**
+ * Points `agy` at the login the vault restored, where the run's `HOME` is
+ * not the workspace's root: on a native Outpost `HOME` is the session's own
+ * `home/` (which holds the `.gitconfig` naming the broker's credential
+ * helper), while the vault restores under the workspace root in `work/`.
+ * `agy` has no config-directory variable and reads strictly under
+ * `$HOME/.gemini/antigravity-cli/`, so that path becomes a symlink to `$1`,
+ * the restored directory, passed as an argv element under the workspace
+ * root so the device maps it onto `work/`. Where `HOME` already is the
+ * root, or its `.gemini` already reaches the restored directory (`-ef`),
+ * nothing is replaced. `exec`, so the process `signalCommand` finds by its
+ * log file is `agy`'s own, with no wrapper left in front of it.
+ */
+const START =
+	'src=$1; home=${HOME%/}; target="$home/.gemini/antigravity-cli"; if [ -n "$home" ] && [ "$target" != "$src" ] && [ ! "$target" -ef "$src" ]; then mkdir -p "$home/.gemini" "$src" && rm -rf "$target" && ln -s "$src" "$target"; fi; shift; exec "$@"';
+
 /** The reasoning efforts the CLI takes (`--effort`). */
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
@@ -52,7 +69,14 @@ export const antigravity: CliHarness = {
 	name: "Antigravity",
 	buildCommand(turn: HarnessTurn): string[] {
 		const effort = effortFlag(turn);
+		// Through `sh` (START above): $1 is where the vault restored the login, then `agy`'s own command line.
+		const src = `${turn.home ?? HARNESS_HOME}/.gemini/antigravity-cli`;
 		return [
+			"/bin/sh",
+			"-c",
+			START,
+			"agy",
+			src,
 			"agy",
 			"-p",
 			// A resumed conversation already holds Pim's instructions, from its first turn.

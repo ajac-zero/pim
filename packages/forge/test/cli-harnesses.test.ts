@@ -126,15 +126,19 @@ describe("antigravity turns", () => {
 		s = await stack();
 		await s.grantAll("ada");
 		const backing = new FakeWorkspaceProvider({ maxConcurrent: 5 });
-		backing.register("agy", async (ctx) => {
+		// agy runs through `sh -c <script> agy <restored dir> agy …`: the script links $HOME at that directory, and the fake is agy itself.
+		const agy = async (ctx: { argv: string[]; env: Record<string, string>; workspace: any }) => {
+			if (!ctx.argv.includes("agy")) return { stdout: "", code: 0 };
 			// The runner's quota reading around the turn: not a turn, and no side effects.
-			if (ctx.argv[1] === "usage") return { stdout: "", code: 0 };
+			if (ctx.argv.includes("usage")) return { stdout: "", code: 0 };
 			const read = async (path: string) => new TextDecoder().decode(await ctx.workspace.readFile(path)).trim();
 			runs.push({ argv: ctx.argv, env: ctx.env, token: await read(TOKEN).catch(() => null), settings: await read("/workspace/.gemini/antigravity-cli/settings.json").catch(() => null) });
 			// As agy does when it refreshes: the token file is written again.
 			await ctx.workspace.writeFile(TOKEN, new TextEncoder().encode(antigravityToken({ access: `refreshed-${runs.length}`, expiry: "2026-12-11T00:00:00.000000000Z" })), 0o600);
 			return { stdout: antigravityFixture("turn"), code: 0 };
-		});
+		};
+		backing.register("sh", agy as never);
+		backing.register("/bin/sh", agy as never);
 		agent = new Seeded(backing);
 		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
 	});
@@ -154,10 +158,14 @@ describe("antigravity turns", () => {
 		expect(t).toMatchObject({ state: "idle", spentUsd: 0 });
 		// The files were where agy looks for them under HOME, with no variable pointing elsewhere.
 		expect(runs[0]).toMatchObject({ token: antigravityToken({ access: "secret-agy" }), settings: '{"theme":"dark"}', env: { HOME: "/workspace", SSH_CONNECTION: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true" } });
+		// Through `sh`: $0 is `agy`, then the restored directory, then agy's own command line.
 		const first = runs[0]!.argv;
-		expect(first.slice(0, 2)).toEqual(["agy", "-p"]);
-		expect(first.slice(first.indexOf("--model"))).toEqual(["--model", "gemini-4-neon", "--effort", "high"]);
-		expect(first).not.toContain("--conversation");
+		expect(first.slice(0, 3)).toEqual(["/bin/sh", "-c", expect.any(String)]);
+		expect(first.slice(3, 5)).toEqual(["agy", "/workspace/.gemini/antigravity-cli"]);
+		const agyRun = first.slice(5);
+		expect(agyRun.slice(0, 2)).toEqual(["agy", "-p"]);
+		expect(agyRun.slice(agyRun.indexOf("--model"))).toEqual(["--model", "gemini-4-neon", "--effort", "high"]);
+		expect(agyRun).not.toContain("--conversation");
 		// The token agy refreshed is in the vault, and nothing of the login stays in the workspace.
 		const kept = (await vault.load("ada", "antigravity")).files!;
 		expect(kept.map((f) => [f.path, new TextDecoder().decode(f.data)])).toEqual([["antigravity-cli/antigravity-oauth-token", antigravityToken({ access: "refreshed-1", expiry: "2026-12-11T00:00:00.000000000Z" })], ["antigravity-cli/settings.json", '{"theme":"dark"}']]);
@@ -173,8 +181,9 @@ describe("antigravity turns", () => {
 		await w.step(threadId);
 		const second = runs[1]!;
 		expect(second.token).toBe(antigravityToken({ access: "refreshed-1", expiry: "2026-12-11T00:00:00.000000000Z" }));
-		expect(second.argv.slice(second.argv.indexOf("--conversation"), second.argv.indexOf("--conversation") + 2)).toEqual(["--conversation", ANTIGRAVITY_SESSION]);
-		expect(second.argv[2]).toBe("more");
+		const resumed = second.argv.slice(5);
+		expect(resumed.slice(resumed.indexOf("--conversation"), resumed.indexOf("--conversation") + 2)).toEqual(["--conversation", ANTIGRAVITY_SESSION]);
+		expect(resumed[2]).toBe("more");
 		// Its runs take no lock.
 		expect(await s.scheduler.acquireLogin("ada", "antigravity", "other")).toBe(true);
 	});
@@ -668,8 +677,10 @@ describe("antigravity threads of one person at once", () => {
 		s = await stack();
 		await s.grantAll("ada");
 		const backing = new FakeWorkspaceProvider({ maxConcurrent: 20 });
-		backing.register("agy", async (ctx) => {
-			if (ctx.argv[1] === "usage") return { stdout: "", code: 0 };
+		// Through `sh` like the single-thread fake above: the wrapper links $HOME at the restored directory, and this fake is agy itself.
+		const agy = async (ctx: { argv: string[]; workspace: any }) => {
+			if (!ctx.argv.includes("agy")) return { stdout: "", code: 0 };
+			if (ctx.argv.includes("usage")) return { stdout: "", code: 0 };
 			runs++;
 			running++;
 			peak = Math.max(peak, running);
@@ -692,7 +703,9 @@ describe("antigravity threads of one person at once", () => {
 			} finally {
 				running--;
 			}
-		});
+		};
+		backing.register("sh", agy as never);
+		backing.register("/bin/sh", agy as never);
 		agent = new Seeded(backing);
 		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
 	});

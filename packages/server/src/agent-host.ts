@@ -46,7 +46,7 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { chatgptCredentialStore, chatgptProvider, type ChatGPTRunnerOptions, type CredentialDb } from "./chatgpt-auth.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
 import { withStablePrefix } from "./stable-prefix.ts";
-import { agentsSection, assistantInstructions, skillsSection, type SkillIndexEntry, delegatesSection, identity, MAX_TASK_DEPTH, NO_CODING_SANDBOX_LINE, repliesSection, startedBySection, temporaryAgentRole, type Roster } from "./agent-prompts.ts";
+import { agentsSection, assistantInstructions, skillsSection, type SkillIndexEntry, delegatesSection, identity, MAX_TASK_DEPTH, NO_CODING_SANDBOX_LINE, repliesSection, startedBySection, startedBySelfSection, temporaryAgentRole, type Roster } from "./agent-prompts.ts";
 import { withoutSendToUser } from "./legacy-replies.ts";
 import { compactionModelHook } from "./compaction-model.ts";
 import { createFingerprinter } from "./request-fingerprint.ts";
@@ -852,7 +852,10 @@ export function createAgentHost(options: AgentHostOptions) {
 			section("started_by", async (input) => {
 				if (await visitOf(input.conversationId)) return undefined;
 				const roster = await readRoster(ownerId, await publicChatId(ownerId, input.conversationId)).catch(() => undefined);
-				return roster?.startedBy ? startedBySection(roster.startedBy) : undefined;
+				if (!roster?.startedBy) return undefined;
+				// Agent names are unique to a person, so the chat that handed this task out being the same agent is a task to yourself.
+				const c = await ctx(input.conversationId).catch(() => undefined);
+				return c?.agent && c.agent.name === roster.startedBy ? startedBySelfSection() : startedBySection(roster.startedBy);
 			}),
 			section("your_skills", async (input) => {
 				const chat = await publicChatId(ownerId, input.conversationId);

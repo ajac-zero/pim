@@ -177,7 +177,15 @@ describe("the reasoning effort a task is handed out with", () => {
 		const unchanged = await app.agents.get(u.principal, peer.id);
 		const chat = await app.conversations.create(u.principal, {});
 		const [permanent, temporary] = await u.hand(chat, "first", [{ text: "a", agentId: peer.id, thinkingLevel: "high" }, { text: "b", temporary: { name: "Scout", instructions: "" }, thinkingLevel: "low" }]);
-		const again = (id: string, extra: Record<string, unknown>) => u.hand(chat, id, [{ text: "more", continues: permanent!.taskId, ...extra }, { text: "more", continues: temporary!.taskId, ...extra }]);
+		const finish = async (...tasks: { taskId: string }[]) => {
+			for (const t of tasks) await app.conversations.updateTask(u.principal, t.taskId, "completed", "done");
+		};
+		const again = async (id: string, extra: Record<string, unknown>) => {
+			const made = await u.hand(chat, id, [{ text: "more", continues: permanent!.taskId, ...extra }, { text: "more", continues: temporary!.taskId, ...extra }]);
+			await finish(...made);
+			return made;
+		};
+		await finish(permanent!, temporary!);
 		await again("second", {});
 		expect([await levelOf(u, permanent!.chatId), await levelOf(u, temporary!.chatId)]).toEqual(["high", "low"]);
 		const [p2, t2] = await again("third", { thinkingLevel: "minimal" });
@@ -240,6 +248,65 @@ describe("the tools of a temporary agent's chat", () => {
 		const theirs = await app.agents.create(member.principal, { name: "Theirs" });
 		for (const tool of deployment) expect(await hiddenIn(await app.conversations.create(member.principal, { agentId: theirs.id }), member.owner)).toContain(tool);
 		expect(await operatorRefusal(app, member.owner, agentPrincipal(member.owner, theirs.id))).toMatch(/Only the admin/);
+	});
+});
+
+describe("a task to yourself", () => {
+	it("reads as the same agent in a fresh task chat: same instructions, memory scopes and connectors, no temporary agent and no new agent", async () => {
+		const u = await person();
+		const solo = await app.agents.create(u.principal, { name: "Solo", instructions: "Solo instructions.", apps: ["calendar"] });
+		await app.memories.remember(u.principal, `agent-${solo.id}`, "OwnSecret", "x");
+		await app.memories.remember(u.principal, "everyone", "Tea", "black");
+		const chat = await app.conversations.create(u.principal, { agentId: solo.id });
+		const [task] = await u.hand(chat, "self1", [{ text: "do it yourself", agentId: solo.id, self: true }]);
+		const child = await context(u, task!.chatId);
+		expect(child.agent).toMatchObject({ id: solo.id, name: "Solo", instructions: "Solo instructions." });
+		expect(child.ephemeral).toBeNull();
+		expect(child.memories.map((m: { title: string }) => m.title).sort()).toEqual(["OwnSecret", "Tea"]);
+		expect(await u.rpc("runner_chat_apps($1, $2)", u.owner, task!.chatId)).toEqual({ agent: solo.id, apps: ["calendar"] });
+		expect(await context(u, chat)).toMatchObject({ agent: { id: solo.id }, memories: child.memories });
+		expect(await roster(u, task!.chatId)).toMatchObject({ self: solo.id, temporary: false, startedBy: "Solo" });
+		expect((await roster(u, task!.chatId)).delegates.map((d: { name: string }) => d.name)).not.toContain("Solo");
+		expect((await app.agents.list(u.principal)).map((a) => a.id)).toEqual([solo.id]);
+		const row = (await u.rows("SELECT kind, agent_id, ephemeral_agent, model, thinking_level FROM pim_app.conversations WHERE public_chat_id = $1", task!.chatId))[0]!;
+		expect(row).toMatchObject({ kind: "task", agent_id: solo.id, ephemeral_agent: null, model: null, thinking_level: null });
+	});
+
+	it("inherits the asking chat's model and level as runner_context reads them, takes an explicit override, keeps a continued chat's own settings, and a peer task inherits neither", async () => {
+		const u = await person();
+		const solo = await app.agents.create(u.principal, { name: "Solo" });
+		const peer = await app.agents.create(u.principal, { name: "Peer" });
+		const chat = await app.conversations.create(u.principal, { agentId: solo.id });
+		await u.rows("UPDATE pim_app.conversations SET model = $2, thinking_level = 'high' WHERE public_chat_id = $1", chat, JSON.stringify({ provider: "own:gateway", id: "chosen" }));
+		const [selfTask, overridden, peerTask] = await u.hand(chat, "levels", [
+			{ text: "a", agentId: solo.id, self: true },
+			{ text: "b", agentId: solo.id, self: true, model: { provider: "faux", id: "other" }, thinkingLevel: "minimal" },
+			{ text: "c", agentId: peer.id },
+		]);
+		expect(await context(u, selfTask!.chatId)).toMatchObject({ chat_model: { provider: "gateway", id: "chosen" }, chat_thinking_level: "high", agent: { id: solo.id } });
+		expect(await context(u, overridden!.chatId)).toMatchObject({ chat_model: { provider: "faux", id: "other" }, chat_thinking_level: "minimal", agent: { id: solo.id } });
+		expect(await context(u, peerTask!.chatId)).toMatchObject({ chat_model: null, chat_thinking_level: null, agent: { id: peer.id } });
+		// The asking chat and the agent are untouched, and a continued self chat keeps its own settings when the asking chat has moved on.
+		expect(await context(u, chat)).toMatchObject({ chat_model: { provider: "gateway", id: "chosen" }, chat_thinking_level: "high" });
+		await app.conversations.updateTask(u.principal, selfTask!.taskId, "completed", "done");
+		await u.rows("UPDATE pim_app.conversations SET model = $2, thinking_level = 'low' WHERE public_chat_id = $1", chat, JSON.stringify({ provider: "faux", id: "movedon" }));
+		const [again] = await u.hand(chat, "levels2", [{ text: "more", agentId: solo.id, self: true, continues: selfTask!.taskId }]);
+		expect(again!.chatId).toBe(selfTask!.chatId);
+		expect(await context(u, again!.chatId)).toMatchObject({ chat_model: { provider: "gateway", id: "chosen" }, chat_thinking_level: "high" });
+		await app.conversations.updateTask(u.principal, again!.taskId, "completed", "done");
+		const [third] = await u.hand(chat, "levels3", [{ text: "more", agentId: solo.id, self: true, continues: again!.taskId, model: { provider: "faux", id: "third" }, thinkingLevel: "max" }]);
+		expect(await context(u, third!.chatId)).toMatchObject({ chat_model: { provider: "faux", id: "third" }, chat_thinking_level: "max" });
+	});
+
+	it("hides what every task chat hides from a task to yourself, and keeps its memory tools", async () => {
+		const u = await person();
+		const solo = await app.agents.create(u.principal, { name: "Solo" });
+		const chat = await app.conversations.create(u.principal, { agentId: solo.id });
+		const [task] = await u.hand(chat, "self1", [{ text: "a", agentId: solo.id, self: true }]);
+		const hidden = (await chatToolLimits(app, u.owner, task!.chatId)).hidden;
+		expect(hidden).toEqual(expect.arrayContaining([...WORKER_HIDDEN]));
+		for (const tool of [...ADMIN_TOOL_NAMES, ...HOSTOPS_TOOL_NAMES]) expect(hidden).toContain(tool);
+		for (const tool of TEMPORARY_HIDDEN) expect(hidden).not.toContain(tool);
 	});
 });
 

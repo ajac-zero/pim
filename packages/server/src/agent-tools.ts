@@ -287,6 +287,10 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	};
 
 	type Call = { chat: string | null; p: Principal; api: any; agentId: string | null; context: any };
+	/** The agent answering in a chat, whether the chat is a task's or not: what a tool acts as (whose memory it keeps, whose widgets it draws), as distinct from the principal, which in a task chat stays the delegated one that bounds it. */
+	const chatAgentOf = async (app: App, chat: string | null): Promise<string | null> =>
+		chat ? ((await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT agent_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0]?.agent_id as string | null | undefined)) ?? null) : null;
+
 	/** A tool that needs the application: it gets the services and the principal of the chat it runs in. */
 	const withApp = (run: (app: App, call: Call, args: any) => Promise<Result>) =>
 		async (args: any, api: any, context: any): Promise<Result> => {
@@ -295,7 +299,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 			try {
 				const chat = await deps.chatOf(api.conversationId);
 				const p = await principalOf(app, chat);
-				const agentId = p.kind === "agent" ? (p.agentId === "pim" ? null : p.agentId) : null;
+				const agentId = p.kind === "agent" ? (p.agentId === "pim" ? null : p.agentId) : await chatAgentOf(app, chat);
 				return await run(app, { chat, p, api, agentId, context }, args);
 			} catch (error) {
 				return text(error instanceof Error ? error.message : String(error), true);
@@ -430,7 +434,10 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 			}, "safe"),
 
 		// Delegation and agents.
-		write("mark_task_chats_done", "Mark the chats of tasks that are finished Done, so they leave the list.", Type.Object({}), async (app, call) => text(`Marked ${await app.conversations.markTaskChatsDone(call.p)} task chats done.`)),
+		write("mark_task_chats_done", "Mark the chats of tasks you handed out that are finished Done, so they leave the list: only this chat's finished tasks, and never a chat still at work on a follow-up.", Type.Object({}), async (app, call) => {
+			if (!call.chat) return text("There is no chat whose task chats to mark Done here.", true);
+			return text(`Marked ${await app.conversations.markTaskChatsDone(call.p, call.chat)} task chats done.`);
+		}),
 		// The chat the agent runs in, for a run with nothing worth the person's attention (a scheduled task, a connector's event): `pim done` does the same from a terminal. A chat with someone else's agent (a visit) has no such tool: `chatToolLimits` leaves it out.
 		write("mark_done", "Mark this chat Done when there is nothing in it for the person: it leaves their list, and neither it nor this turn's reply marks it unread or notifies them. Do it when a background run found nothing worth their attention; when it did, reply as usual and leave it. A message from the person, or anything that wakes this chat later, brings it back.", Type.Object({}), async (app, call) => {
 			if (!call.chat) return text("There is no chat to mark Done here.", true);

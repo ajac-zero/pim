@@ -105,6 +105,27 @@ describe("nestChats", () => {
     expect(ids(children.get("grandchild") ?? [])).toEqual(["great-grandchild"]);
     expect(children.has("orphan")).toBe(false);
   });
+  it("nests a chat an agent started for itself under its own chat, as any task chat", () => {
+    const selfStarted = (from: string, createdAt: number) => ({
+      createdAt,
+      startedBy: {
+        session: from,
+        agent: { id: "a_pim", name: "Pim" },
+        task: `t-${createdAt}`,
+        state: "working" as const,
+      },
+    });
+    const { top, children } = nestChats([
+      chat("self task two", 30, selfStarted("trip", 3)),
+      chat("trip", 20),
+      chat("self task one", 10, selfStarted("trip", 2)),
+    ]);
+    expect(ids(top)).toEqual(["trip"]);
+    expect(ids(children.get("trip") ?? [])).toEqual([
+      "self task one",
+      "self task two",
+    ]);
+  });
   it("shows every chat even when two were started from each other", () => {
     const { top, children } = nestChats([
       chat("a", 2, started("b", 1)),

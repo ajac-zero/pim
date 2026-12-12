@@ -878,7 +878,8 @@ export class CodingWorkspaceEngine {
 	/** Admits and spawns one command under the session lock, then streams it outside the lock until its one exit. */
 	async openExec(input: CodingExecInput, onEvent: (event: CodingExecEvent) => void): Promise<CodingExecHandle> {
 		if (!CODING_SESSION_ID.test(input.sessionId)) codingFail("EINVAL", `session id ${input.sessionId} is not a name a coding session may have`);
-		if (!Array.isArray(input.cmd) || input.cmd.length === 0 || input.cmd.some((c) => typeof c !== "string" || c === "")) codingFail("EINVAL", "cmd must be a non-empty argv");
+		// An empty argument is a real POSIX argv element (git config's empty-value helper reset is the standing example); only an empty argv0 is nonsense. The other exec backends admit empty elements, so this one does too.
+		if (!Array.isArray(input.cmd) || input.cmd.length === 0 || input.cmd[0] === "" || input.cmd.some((c) => typeof c !== "string" || c.includes("\0"))) codingFail("EINVAL", "cmd must be a non-empty argv");
 		if (input.stdin !== undefined && Buffer.byteLength(input.stdin) > CODING_MAX_STDIN_FRAME) codingFail("EINVAL", "stdin must arrive in frames, not in the exec request");
 		if (process.platform === "win32") codingFail("ENOSYS", "coding exec needs a POSIX host");
 		const sessionId = input.sessionId;

@@ -131,8 +131,11 @@ const VIBE_LOGIN_SCRIPT = [
  * answers as one JSON line for the parser. The credential is the person's
  * own, already in the workspace: `MISTRAL_API_KEY` when signed in with a
  * key, else the ID token of the subscription sign-in in the file token
- * store, refreshed once through the issuer when it has expired. Nothing
- * but the two billing answers is printed.
+ * store, refreshed once through the issuer when it has expired — and
+ * because the issuer may rotate the refresh token, a refreshed sign-in is
+ * written back to that store (atomically, at 0600) before it is used, so
+ * the vault keeps the rotation rather than a spent token. Nothing but
+ * the two billing answers is printed.
  */
 const VIBE_QUOTA_SCRIPT = [
 	"const fs = require('node:fs');",
@@ -152,7 +155,22 @@ const VIBE_QUOTA_SCRIPT = [
 	"        const discovery = await (await fetch('https://auth.mistral.ai/.well-known/openid-configuration', { signal: AbortSignal.timeout(4000) })).json();",
 	"        const form = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: tokens.client_id || '829da7e7-628f-4795-829a-8cca609c76d4' });",
 	"        const refreshed = await fetch(discovery.token_endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(4000) });",
-	"        if (refreshed.ok) { const body = await refreshed.json(); token = body.id_token || body.access_token || token; }",
+	"        if (refreshed.ok) {",
+	"          const body = await refreshed.json();",
+	"          token = body.id_token || body.access_token || token;",
+	"          // The issuer may rotate the refresh token: what it issued replaces what was spent (a field it omitted stays), written back atomically at 0600 beside the store it came from, so the vault's write-back keeps the rotated sign-in instead of a burned one.",
+	"          tokens.id_token = body.id_token || tokens.id_token;",
+	"          tokens.access_token = body.access_token || tokens.access_token;",
+	"          tokens.refresh_token = body.refresh_token || tokens.refresh_token;",
+	"          if (body.expires_in) tokens.id_token_expires_at = Math.floor(Date.now() / 1000) + body.expires_in;",
+	"          try {",
+	"            const file = path.join(home, 'oidc_tokens.json');",
+	"            raw.entries['cli-oidc:v1:tokens'] = JSON.stringify(tokens);",
+	"            const tmp = file + '.tmp-' + process.pid;",
+	"            fs.writeFileSync(tmp, JSON.stringify(raw), { mode: 0o600 });",
+	"            fs.renameSync(tmp, file);",
+	"          } catch {}",
+	"        }",
 	"      } catch {}",
 	"    }",
 	"    return token;",

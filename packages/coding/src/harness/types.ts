@@ -147,8 +147,13 @@ export type HarnessLoginFlow = {
  * a CLI that changed its answers degrades to no quota, never to a wrong one.
  */
 export type HarnessQuotaProbe = {
-	/** The inspection command, as an argv run at the workspace's root. */
-	readonly command: readonly string[];
+	/**
+	 * The inspection command, as an argv run at the workspace's root, or a
+	 * function of that root for a command that must name a path under it
+	 * (Antigravity's login link, which reads the restored directory the
+	 * vault put under the root).
+	 */
+	readonly command: readonly string[] | ((home: string) => readonly string[]);
 	/** How long the inspection may take before it is stopped; about five seconds unless the reading takes longer. */
 	readonly timeoutMs?: number;
 	/** What the command printed, as a snapshot stamped `capturedAt`, or null when it isn't one. */

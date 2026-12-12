@@ -95,8 +95,8 @@ export const antigravity: CliHarness = {
 	parser: (turn) => new AntigravityStreamParser(turn),
 	// It reports tokens, not what they cost.
 	reportsCost: false,
-	// What the plan has left, per model group, asked of the CLI itself (`agy usage --json`): no model turn.
-	quota: { command: ["agy", "usage", "--json"], parse: parseAntigravityQuota },
+	// What the plan has left, per model group, asked of the CLI itself (`agy usage --json`): no model turn. Through the same `sh` wrapper as a turn (START above), so a reading taken before any turn on a native Outpost still finds the restored login.
+	quota: { command: (home) => ["/bin/sh", "-c", START, "agy", `${home}/.gemini/antigravity-cli`, "agy", "usage", "--json"], parse: parseAntigravityQuota },
 	shellTool: "run_command",
 	// No self-update. `SSH_CONNECTION` makes it keep its login in the file under its home even where a desktop keyring exists, as in the workspace.
 	// A person's runs share the login without a lock, each on a copy of its own that the vault keeps in step (docs/coding-antigravity.md, "Several threads at once"). `agy` rewrites its token file in place and

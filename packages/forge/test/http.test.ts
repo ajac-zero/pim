@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { museAuth } from "@pim/coding/support/muse";
+import type { HarnessQuotaSnapshot } from "@pim/shared/quota";
 import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
 import { GiteaConnection } from "../src/gitea";
 import { HarnessQuotaRefresh } from "../src/quota-refresh";
@@ -211,7 +212,7 @@ describe("coding vault and Gitea routes", () => {
 	let now = Date.now();
 	const grants = { refresh: 0, failRefresh: false };
 	const connected: string[] = [];
-	let quotaRefresh: { calls: string[]; refresh(o: string, h: string): Promise<{ harness: string; quota: unknown }> };
+	let quotaRefresh: { calls: string[]; refresh(o: string, h: string): Promise<{ harness: string; quota: HarnessQuotaSnapshot }> };
 	const call = async (who: string | null, method: string, path: string, body?: object) => {
 		const res = await handler(new Request(`https://pim.example.test${path}`, { method, headers: { ...(who ? { "x-user": who } : {}), "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }));
 		return { status: res!.status, text: await res!.text() };

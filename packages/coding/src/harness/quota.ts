@@ -102,9 +102,10 @@ export async function runHarnessQuotaProbe(
 	const probe = harness.quota;
 	if (!probe) return null;
 	const secrets = (options.secrets ?? []).filter((secret) => secret.length > 0);
+	const command = typeof probe.command === "function" ? probe.command(workspaceRoot(workspace)) : probe.command;
 	let output = "";
 	try {
-		for await (const event of workspace.exec([...probe.command], {
+		for await (const event of workspace.exec([...command], {
 			cwd: workspaceRoot(workspace),
 			env: { ...env },
 			timeoutMs: options.timeoutMs ?? probe.timeoutMs ?? QUOTA_PROBE_MS,

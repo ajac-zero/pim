@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { prepareCheckout } from "../src/git-checkout";
+import { prepareCheckout, refreshGitCredentials } from "../src/git-checkout";
 import type { ComputeHandle, ComputeProvider } from "../src/compute";
 import { ada, startReq, stack } from "./stack";
 
@@ -223,6 +223,37 @@ describe("the sandbox's checkout through the broker", () => {
 				expect(await fill()).toContain("password=pimgit_stub_renewed");
 				expect(calls()).toBe("");
 				expect(renewals).toBeGreaterThanOrEqual(3);
+				// Approve/store and reject/erase stay with our helper too (fake values only, never the inherited helper).
+				const approve = (protocol: string, host: string, urlPath: string) => execFileSync("git", ["credential", "approve"], { cwd: m.root, env, input: `protocol=${protocol}\nhost=${host}\npath=${urlPath}\nusername=fake-user\npassword=fake-password\n\n` });
+				const reject = (protocol: string, host: string, urlPath: string) => execFileSync("git", ["credential", "reject"], { cwd: m.root, env, input: `protocol=${protocol}\nhost=${host}\npath=${urlPath}\nusername=fake-user\n\n` });
+				approve("http", `127.0.0.1:${port}`, "api/coding/git/acme/app.git");
+				reject("http", `127.0.0.1:${port}`, "api/coding/git/acme/app.git");
+				expect(calls()).toBe("");
+				// Positive control: in the pre-fix shape, store and erase do reach the inherited helper, and the reset is what stops them.
+				execFileSync("git", ["config", "--global", "--replace-all", `credential.${stubUrl}.helper`, `!node ${join(m.root, ".config/pim/git/helper.mjs")}`], { cwd: m.root, env });
+				approve("http", `127.0.0.1:${port}`, "api/coding/git/acme/app.git");
+				reject("http", `127.0.0.1:${port}`, "api/coding/git/acme/app.git");
+				expect(calls()).toContain("store");
+				expect(calls()).toContain("erase");
+				// Refresh alone heals a stamped retained config (no preparation), idempotently.
+				rmSync(logPath, { force: true });
+				await refreshGitCredentials(deps, thread, handle);
+				await refreshGitCredentials(deps, thread, handle);
+				const healed = execFileSync("git", ["config", "--global", "--get-all", `credential.${stubUrl}.helper`], { cwd: m.root, env, encoding: "utf8" }).replace(/\n$/, "").split("\n");
+				expect(healed).toEqual(["", `!node ${join(m.root, ".config/pim/git/helper.mjs")}`]);
+				expect(await fill()).toContain("password=pimgit_stub_renewed");
+				expect(calls()).toBe("");
+				// The reset is scoped to the broker URL: an unrelated remote still gets the inherited helper, and the inherited config itself is untouched.
+				try {
+					execFileSync("git", ["credential", "fill"], { cwd: m.root, env, input: "protocol=https\nhost=example.invalid\npath=other.git\n\n", encoding: "utf8" });
+				} catch {
+					// The fake answers nothing, so fill has no credentials to give; being consulted is the point.
+				}
+				approve("https", "example.invalid", "other.git");
+				expect(calls()).toContain("get");
+				expect(calls()).toContain("store");
+				expect(execFileSync("git", ["config", "--get", "credential.helper"], { cwd: m.root, env, encoding: "utf8" }).trim()).toBe(join(dir, "fake-system-helper.sh"));
+				expect(readFileSync(join(dir, "system.gitconfig"), "utf8")).toBe(`[credential]\n\thelper = ${join(dir, "fake-system-helper.sh")}\n`);
 			} finally {
 				stub.closeAllConnections();
 				await new Promise<void>((resolve) => stub.close(() => resolve()));

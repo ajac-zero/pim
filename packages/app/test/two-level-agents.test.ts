@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import pg from "pg";
 import { approvalPolicyOf } from "../src/operations.ts";
 import { fixture, member } from "./support/fixture.ts";
 
@@ -292,4 +293,55 @@ describe("tasks to yourself", () => {
 		expect(await chatRow(u, selfTask!.chatId)).toMatchObject({ deleted_at: null });
 		expect((await f.app.agents.list(u.principal)).map((a) => a.id)).toEqual([solo.id]);
 	});
+
+	it("admits exactly one of two concurrent follow-ups to the same chat, naming different finished tasks of it or the same one", async () => {
+		const u = await person("racer");
+		const solo = await f.app.agents.create(u.principal, { name: "Solo" });
+		const chat = await f.app.conversations.create(u.principal, { agentId: solo.id });
+		const [first] = await hand(u, chat, "r1", [{ text: "a", agentId: solo.id, self: true }]);
+		await finish(u, first!);
+		const [second] = await hand(u, chat, "r2", [{ text: "more", agentId: solo.id, self: true, continues: first!.taskId }]);
+		await finish(u, second!);
+		const attempt = (commandId: string, continues: string) =>
+			f.app.conversations.admit(u.principal, { commandId, kind: "delegate", chatId: chat, payload: { tasks: [{ text: "more", agentId: solo.id, self: true, continues }], fromName: "Solo" } });
+		const winner = async (settled: PromiseSettledResult<Awaited<ReturnType<typeof attempt>>>[]) => {
+			expect(settled.filter((x) => x.status === "fulfilled")).toHaveLength(1);
+			const rejected = settled.find((x) => x.status === "rejected")!;
+			expect(rejected.status).toBe("rejected");
+			if (rejected.status === "rejected") expect(rejected.reason).toMatchObject({ status: 400 });
+			return ((settled.find((x) => x.status === "fulfilled") as PromiseFulfilledResult<Awaited<ReturnType<typeof attempt>>>).value.result!.tasks as { taskId: string }[])[0]!.taskId;
+		};
+		const taskId = await winner(await Promise.allSettled([attempt("race-a", first!.taskId), attempt("race-b", second!.taskId)]));
+		expect((await u.rows("SELECT count(*)::int AS n FROM pim_app.tasks WHERE task_chat = $1 AND status IN ('working', 'auth-required')", first!.chatId))[0]!.n).toBe(1);
+		expect((await u.rows("SELECT count(*)::int AS n FROM pim_app.tasks WHERE started_by = $1", chat))[0]!.n).toBe(3);
+		await f.app.conversations.updateTask(u.principal, taskId, "completed", "done");
+		await winner(await Promise.allSettled([attempt("race-c", first!.taskId), attempt("race-d", first!.taskId)]));
+		expect((await u.rows("SELECT count(*)::int AS n FROM pim_app.tasks WHERE task_chat = $1 AND status IN ('working', 'auth-required')", first!.chatId))[0]!.n).toBe(1);
+		expect((await u.rows("SELECT count(*)::int AS n FROM pim_app.tasks WHERE started_by = $1", chat))[0]!.n).toBe(4);
+	});
+
+	it("does not retire a temporary chat while a follow-up into it is being admitted", async () => {
+		const u = await person("cleanrace");
+		const chat = await f.app.conversations.create(u.principal, {});
+		const [temp] = await hand(u, chat, "c1", [{ text: "a", temporary: { name: "Scout", instructions: "" } }]);
+		await finish(u, temp!);
+		// An admission in flight holds the chat's row lock and has its follow-up task in the same transaction; cleanup must wait for it, then see it.
+		const client = new pg.Client({ connectionString: f.ownerUrl });
+		await client.connect();
+		await client.query("BEGIN");
+		await client.query("SELECT public_chat_id FROM pim_app.conversations WHERE public_chat_id = $1 FOR UPDATE", [temp!.chatId]);
+		const manual = "task_manual_followup";
+		await client.query("INSERT INTO pim_app.tasks (task_id, owner_id, started_by, task_chat, origin_principal, title) VALUES ($1, $2, $3, $4, '{}'::jsonb, 'follow-up')", [manual, u.owner, chat, temp!.chatId]);
+		const cleaning = f.app.conversations.markTaskChatsDone(u.principal, chat);
+		const raced = await Promise.race([cleaning.then((n) => `cleaned:${n}`), new Promise<string>((resolve) => setTimeout(() => resolve("blocked"), 500))]);
+		expect(raced).toBe("blocked");
+		await client.query("COMMIT");
+		await client.end();
+		expect(await cleaning).toBe(0);
+		expect(await chatRow(u, temp!.chatId)).toMatchObject({ deleted_at: null });
+		await f.app.conversations.updateTask(u.principal, manual, "completed", "done");
+		expect(await f.app.conversations.markTaskChatsDone(u.principal, chat)).toBe(1);
+		expect(await chatRow(u, temp!.chatId)).toMatchObject({ deleted_at: expect.any(Date) });
+	});
+
 });

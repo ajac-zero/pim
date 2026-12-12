@@ -964,6 +964,47 @@ real("the default agent host", () => {
 		expect((await updatesIn(chat))[3]).toContain("probe answered");
 	}, 240_000);
 
+	it("waits on a task to itself that continues an earlier one, and the replayed call returns its answer once instead of refusing its own follow-up", async () => {
+		const wren = await newAgent("Wren", "Waits on itself");
+		const followUp = { self: "" };
+		const script = (ctx: { messages: { role: string; toolName?: string; details?: { calls?: { name?: string }[] }; content?: { text?: string }[] }[] }) => {
+			const asked = JSON.stringify(ctx.messages);
+			const lastUserAt = ctx.messages.map((m, i) => (m.role === "user" && !JSON.stringify(m).includes("[Context update]") ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+			const lastUserText = lastUserAt >= 0 ? JSON.stringify(ctx.messages[lastUserAt]) : "";
+			const freshTurn = lastUserAt >= 0 && !ctx.messages.slice(lastUserAt + 1).some((m) => m.role === "toolResult");
+			const lastToolAt = ctx.messages.map((m, i) => (m.role === "toolResult" ? i : -1)).filter((i) => i > lastUserAt).pop() ?? -1;
+			const lastTool = lastToolAt >= 0 ? ctx.messages[lastToolAt] : undefined;
+			if (asked.includes("You started this chat yourself")) {
+				if (freshTurn && lastUserText.includes("WAITJOB2")) return toolUse(fauxToolCall("current_time", {}));
+				if (calledNested(lastTool as never, "current_time")) return fauxAssistantMessage("waitjob done");
+				if (freshTurn && lastUserText.includes("FIRSTJOB")) return fauxAssistantMessage("first done");
+				return fauxAssistantMessage("self child other");
+			}
+			if (calledNested(lastTool as never, "delegate")) return fauxAssistantMessage(JSON.stringify(lastTool).includes("waitjob done") ? "WaitedDone" : "On it");
+			if (freshTurn && lastUserText.includes("[Task update]")) return fauxAssistantMessage("RelayedFirst");
+			if (freshTurn && lastUserText.includes("again")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "self", task: "WAITJOB2", continues: followUp.self }], wait: true }));
+			if (freshTurn && lastUserText.includes("first")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "self", task: "FIRSTJOB" }] }));
+			return fauxAssistantMessage("unexpected");
+		};
+		faux.setResponses(Array(40).fill(script) as never);
+		const chat = (await web.call("POST", "/api/sessions", { title: "Waiting self", agentId: wren })).json.id as string;
+		expect((await message(chat, "first please")).status).toBe(202);
+		await waitFor("the first self task to be relayed", async () => ((await said(chat)).includes("RelayedFirst") ? true : undefined), 90_000);
+		followUp.self = (await d.stack.admin.query("SELECT task_id FROM pim_app.tasks WHERE body = 'FIRSTJOB' AND started_by = $1", [chat])).rows[0]!.task_id as string;
+		expect((await message(chat, "again please")).status).toBe(202);
+		await waitFor("the waited follow-up's answer to come back as the call's result", async () => ((await said(chat)).includes("WaitedDone") ? true : undefined), 90_000);
+		const rows = (await d.stack.admin.query("SELECT task_id, task_chat, body, status FROM pim_app.tasks WHERE started_by = $1 ORDER BY created_at, position", [chat])).rows;
+		expect(rows).toMatchObject([
+			{ body: "FIRSTJOB", status: "completed" },
+			{ body: "WAITJOB2", status: "completed" },
+		]);
+		expect(rows[1].task_chat).toBe(rows[0].task_chat);
+		const delegateResults = (await resultsIn(chat, "delegate")).join("\n");
+		expect(delegateResults).toContain("waitjob done");
+		expect(delegateResults).not.toContain("still working");
+		expect(await updatesIn(chat)).toHaveLength(1);
+	}, 240_000);
+
 	it("waits for the answers of the tasks it hands out when asked to, and gets them as the call's result instead of an update", async () => {
 		// A call id as long as OpenAI's (`call_…|fc_…`) must not make the batch's command id too long to accept.
 		const answer = team([fauxToolCall("delegate", { tasks: [{ to: "Researcher", task: "Find C" }], wait: true }, { id: `call_${"a".repeat(60)}|fc_${"b".repeat(400)}` })], { wait: true });

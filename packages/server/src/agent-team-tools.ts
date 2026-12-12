@@ -98,6 +98,10 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 				continuedInCall.add(id);
 				return false;
 			};
+			// Hashed, because a model provider's call id can be hundreds of characters (OpenAI's are) and a command id may not be longer than 128. Computed before validation: on the replay of a call that waited or was evicted, this call's own tasks are in the batch already, and its follow-up working in the continued chat is this call's doing, not a reason to refuse it again (admission then deduplicates by this id and hands out none twice).
+			const batch = `delegate:${createHash("sha256").update(`${ownerId}\n${call.api.taskId}\n${call.api.callId}`).digest("hex").slice(0, 32)}`;
+			const admittedHere = async (taskChat: string): Promise<boolean> =>
+				(await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT 1 FROM pim_app.tasks WHERE batch = $1 AND task_chat = $2 LIMIT 1", [batch, taskChat])).rows.length > 0));
 			for (const { to, task, continues, temporary, instructions, model, connectors, thinkingLevel } of a.tasks as { to: string; task: string; continues?: string; temporary?: boolean; instructions?: string; model?: { provider: string; id: string }; connectors?: string[]; thinkingLevel?: string }[]) {
 				const earlier = continues?.trim();
 				// "self" (trimmed, any case) is reserved: it is the caller itself, resolved from the roster, never a peer in `delegates` and never an agent merely named Self.
@@ -114,20 +118,27 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 					}
 					if (earlier) {
 						if (alreadyContinued(earlier)) continue;
-						const found = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT t.status, c.ephemeral_agent->>'name' AS name, c.deleted_at, EXISTS (SELECT 1 FROM pim_app.tasks active WHERE active.task_chat = t.task_chat AND active.status IN ('working', 'auth-required')) AS chat_working FROM pim_app.tasks t JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.task_id = $1 AND t.started_by = $2", [earlier, call.chat])).rows[0])) as { status: string; name: string | null; deleted_at: Date | null; chat_working: boolean } | undefined;
-						if (!found || found.name === null || found.deleted_at !== null || found.name.toLowerCase() !== name.toLowerCase()) {
+						const found = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT t.status, t.task_chat, c.ephemeral_agent->>'name' AS name, c.deleted_at, EXISTS (SELECT 1 FROM pim_app.tasks active WHERE active.task_chat = t.task_chat AND active.status IN ('working', 'auth-required')) AS chat_working FROM pim_app.tasks t JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.task_id = $1 AND t.started_by = $2", [earlier, call.chat])).rows[0])) as { status: string; task_chat: string; name: string | null; deleted_at: Date | null; chat_working: boolean } | undefined;
+						if (!found) {
 							problems.push(`No task ${earlier} you handed a temporary agent called ${name}, whose chat is still there: leave out continues to start a new temporary agent.`);
 							continue;
 						}
-						if (!TERMINAL.has(found.status)) {
-							problems.push(`${name} is still working on task ${earlier}: its answer will arrive here; follow up once it has.`);
-							continue;
+						// A replay of this very call (it waited, or was evicted) already admitted the follow-up now working in that chat: not a refusal, and admission deduplicates it.
+						if (!(await admittedHere(found.task_chat))) {
+							if (found.name === null || found.deleted_at !== null || found.name.toLowerCase() !== name.toLowerCase()) {
+								problems.push(`No task ${earlier} you handed a temporary agent called ${name}, whose chat is still there: leave out continues to start a new temporary agent.`);
+								continue;
+							}
+							if (!TERMINAL.has(found.status)) {
+								problems.push(`${name} is still working on task ${earlier}: its answer will arrive here; follow up once it has.`);
+								continue;
+							}
+							if (found.chat_working) {
+								problems.push(`${name} is still working in that chat on a follow-up: its answer will arrive here; follow up once it has.`);
+								continue;
+							}
 						}
-						if (found.chat_working) {
-							problems.push(`${name} is still working in that chat on a follow-up: its answer will arrive here; follow up once it has.`);
-							continue;
-						}
-						given.push({ name: found.name, task, continues: earlier, ...(thinkingLevel ? { thinkingLevel } : {}) });
+						given.push({ name: found.name ?? name, task, continues: earlier, ...(thinkingLevel ? { thinkingLevel } : {}) });
 						continue;
 					}
 					given.push({ name, task, continues: undefined, ...(thinkingLevel ? { thinkingLevel } : {}), temporary: { name, instructions: instructions ?? "", ...(model ? { model } : {}), apps: connectors ?? mine, ...(roster.self ? { parent: roster.self } : {}) } });
@@ -158,24 +169,29 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 				if (earlier) {
 					if (alreadyContinued(earlier)) continue;
 					const found = (await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT t.agent_id, t.status, t.task_chat, c.deleted_at, EXISTS (SELECT 1 FROM pim_app.tasks active WHERE active.task_chat = t.task_chat AND active.status IN ('working', 'auth-required')) AS chat_working FROM pim_app.tasks t LEFT JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.task_id = $1 AND t.started_by = $2", [earlier, call.chat])).rows[0])) as { agent_id: string | null; status: string; task_chat: string | null; deleted_at: Date | null; chat_working: boolean } | undefined;
-					if (!found || found.agent_id !== agent.id || !found.task_chat || found.deleted_at !== null) {
+					if (!found) {
 						problems.push(`No task ${earlier} you handed ${agent.name}: leave out continues to start afresh.`);
 						continue;
 					}
-					if (!TERMINAL.has(found.status)) {
-						problems.push(`${agent.name} is still working on task ${earlier}: its answer will arrive here; follow up once it has.`);
-						continue;
-					}
-					if (found.chat_working) {
-						problems.push(`${agent.name} is still working in that chat on a follow-up: its answer will arrive here; follow up once it has.`);
-						continue;
+					// A replay of this very call already admitted the follow-up now working in that chat: not a refusal, and admission deduplicates it.
+					if (!(found.task_chat && (await admittedHere(found.task_chat)))) {
+						if (found.agent_id !== agent.id || !found.task_chat || found.deleted_at !== null) {
+							problems.push(`No task ${earlier} you handed ${agent.name}: leave out continues to start afresh.`);
+							continue;
+						}
+						if (!TERMINAL.has(found.status)) {
+							problems.push(`${agent.name} is still working on task ${earlier}: its answer will arrive here; follow up once it has.`);
+							continue;
+						}
+						if (found.chat_working) {
+							problems.push(`${agent.name} is still working in that chat on a follow-up: its answer will arrive here; follow up once it has.`);
+							continue;
+						}
 					}
 				}
 				given.push({ name: agent.name, agentId: agent.id, task, continues: earlier || undefined, ...(thinkingLevel ? { thinkingLevel } : {}), ...(toSelf ? { self: true, ...(model ? { model } : {}) } : {}) });
 			}
 			if (problems.length > 0) return text(problems.join("\n"), true);
-			// Hashed, because a model provider's call id can be hundreds of characters (OpenAI's are) and a command id may not be longer than 128.
-			const batch = `delegate:${createHash("sha256").update(`${ownerId}\n${call.api.taskId}\n${call.api.callId}`).digest("hex").slice(0, 32)}`;
 			const from = roster.agents.find((x) => x.id === roster.self)?.name;
 			// The command is the call's: a rerun after an eviction, or the wake of a call that waited, finds the tasks it gave and gives none twice.
 			const admission = await app.conversations.admit(call.p, {

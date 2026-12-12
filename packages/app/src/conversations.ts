@@ -371,10 +371,17 @@ export class Conversations {
 	 * historical owner-wide behaviour is kept for existing callers. Either way a chat that has a task still working or waiting for the person is left alone, however many finished tasks it also holds:
 	 * a continued chat is active again, and an old finished task in it must not retire it from under the follow-up.
 	 */
-	async markTaskChatsDone(p: Principal, scope?: string | { fromChat?: string | null; chatId?: string | null; startedBy?: string | null }): Promise<number> {
+	async markTaskChatsDone(p: Principal, fromChat?: string): Promise<number> {
 		await this.authz.enforce(p, "api:write");
-		const fromChat = (typeof scope === "string" ? scope : (scope?.fromChat ?? scope?.chatId ?? scope?.startedBy)) ?? null;
 		return this.db.owner(p.ownerId, async (tx) => {
+			// Lock the candidate chats first, in a fixed order: a follow-up being admitted to one of them (which locks its chat the same way, in delegateTasks) either commits before this and is seen by the updates below, or waits and then sees the chat as this left it. Unlocked, the updates' snapshot could miss a just-committed follow-up and retire its chat.
+			await tx.query(
+				`SELECT c.public_chat_id FROM pim_app.conversations c, pim_app.tasks t
+				 WHERE t.task_chat = c.public_chat_id AND t.status IN ('completed', 'failed', 'canceled')
+				   AND ($1::uuid IS NULL OR t.started_by = $1)
+				 ORDER BY c.public_chat_id FOR UPDATE OF c`,
+				[fromChat ?? null],
+			);
 			const temporary = await tx.query(
 				`UPDATE pim_app.conversations c SET deleted_at = now(), archived_at = coalesce(c.archived_at, now()) FROM pim_app.tasks t
 				 WHERE t.task_chat = c.public_chat_id AND t.status IN ('completed', 'failed', 'canceled') AND c.ephemeral_agent IS NOT NULL AND c.deleted_at IS NULL
@@ -519,8 +526,14 @@ async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: 
 		if (one.continues) {
 			// A follow-up goes on in the chat where the earlier task worked, which is brought back if it was Done. A temporary agent's chat is deleted when its work is marked done, and with it the agent.
 			// Enforced here, not only in the tool: the earlier task must be one this chat handed out, to the agent (or temporary agent) the follow-up names, finished, in a chat that still exists and has
-			// nothing still working in it. The row is locked, and a duplicate continuation in the same call was refused above, so two follow-ups cannot queue into one chat at once; a refusal rolls the
-			// whole call back, tasks handed out earlier in it included.
+			// nothing still working in it. The child chat is the lock boundary, taken before the task row and before the check below is re-read in a fresh statement: locking only the earlier task would
+			// let two admissions continuing different finished tasks of the same chat, or the same task, both see it idle in their snapshots and both queue a follow-up. With the chat locked, the second
+			// admission waits, then re-reads and sees the first's working task (cleanup takes the same chat locks first, in markTaskChatsDone). A duplicate continuation in the same call was refused
+			// above; a refusal here rolls the whole call back, tasks handed out earlier in it included.
+			const located = (await tx.query("SELECT t.task_chat FROM pim_app.tasks t WHERE t.task_id = $1 AND t.started_by = $2 AND t.task_chat IS NOT NULL", [one.continues, fromChat])).rows[0];
+			if (!located) throw new NotFoundError(`No task ${one.continues} you handed out`);
+			const lockedChat = (await tx.query("SELECT public_chat_id FROM pim_app.conversations WHERE public_chat_id = $1 FOR UPDATE", [located.task_chat])).rows[0];
+			if (!lockedChat) throw new NotFoundError(`No task ${one.continues} you handed out`);
 			const earlier = (await tx.query("SELECT t.status, t.task_chat, t.agent_id, c.ephemeral_agent IS NOT NULL AS temporary, c.deleted_at, EXISTS (SELECT 1 FROM pim_app.tasks active WHERE active.task_chat = t.task_chat AND active.status IN ('working', 'auth-required')) AS chat_working FROM pim_app.tasks t LEFT JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.task_id = $1 AND t.started_by = $2 AND t.task_chat IS NOT NULL FOR UPDATE OF t", [one.continues, fromChat])).rows[0];
 			if (!earlier || earlier.deleted_at) throw new NotFoundError(`No task ${one.continues} you handed out`);
 			if (!["completed", "failed", "canceled"].includes(earlier.status)) throw new BadRequestError(`Task ${one.continues} has not finished yet: follow up once its answer has arrived.`);

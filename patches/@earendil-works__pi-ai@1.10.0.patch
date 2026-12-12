@@ -1,5 +1,5 @@
 diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
-index e54a4db070ccad890d530adf8fcda5e8acc31cd9..dc9687b246fc1134d94b424f9f7f5a34bac8220b 100644
+index d17cd6f..a4c4488 100644
 --- a/dist/api/anthropic-messages.js
 +++ b/dist/api/anthropic-messages.js
 @@ -85,7 +85,7 @@ const fromClaudeCodeName = (name, tools) => {
@@ -12,7 +12,7 @@ index e54a4db070ccad890d530adf8fcda5e8acc31cd9..dc9687b246fc1134d94b424f9f7f5a34
              media_type: image.mimeType,
              data: image.data,
 diff --git a/dist/api/openai-responses-shared.js b/dist/api/openai-responses-shared.js
-index 7b58756cfedf129d62d479dc894492b45824ca10..d82e7fbb319ee0b188d97d53d76b55d77663922c 100644
+index 7b58756..d82e7fb 100644
 --- a/dist/api/openai-responses-shared.js
 +++ b/dist/api/openai-responses-shared.js
 @@ -53,7 +53,7 @@ function convertToolResultOutput(model, content) {
@@ -34,10 +34,10 @@ index 7b58756cfedf129d62d479dc894492b45824ca10..d82e7fbb319ee0b188d97d53d76b55d7
                  });
                  if (content.length === 0)
 diff --git a/dist/types.d.ts b/dist/types.d.ts
-index 3d11ef451d1a88367a662ebabea20e3947f4fd61..91ec20151c97318d3e8ff0de2041a4e512bde0d9 100644
+index b09fa45..ce58df3 100644
 --- a/dist/types.d.ts
 +++ b/dist/types.d.ts
-@@ -285,6 +285,8 @@ export interface ImageContent {
+@@ -287,6 +287,8 @@ export interface ImageContent {
      type: "image";
      data: string;
      mimeType: string;

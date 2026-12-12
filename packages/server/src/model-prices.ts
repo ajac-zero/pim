@@ -11,6 +11,7 @@ const TABLE: Record<string, [input: number, output: number, cacheRead: number, c
 	"claude-haiku-5-5": [1, 5, 0.1, 1.25],
 	"claude-fable-5-1": [10, 50, 1, 12.5],
 	"gpt-6-astra": [10, 50, 1, 12.5],
+	"gpt-6.3-astra": [8, 40, 0.4, 10],
 	"gpt-6.1-sol": [2, 10, 0.1, 2.5],
 	"gpt-6-luna": [0.1, 0.5, 0.01, 0.125],
 	"gpt-5.6-terra": [2, 12, 0.2, 2.5],

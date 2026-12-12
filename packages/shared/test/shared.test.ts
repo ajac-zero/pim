@@ -3,6 +3,7 @@ import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { describe, expect, it } from "vitest";
 import { codingWakeText } from "../src/coding-wake";
 import { base64UrlDecode, base64UrlEncode } from "../src/encoding";
@@ -405,5 +406,19 @@ describe("thinkingLevelFor", () => {
 			expect(thinkingLevelFor(levels, undefined), `${model.provider}/${model.id}`).toBe(clampThinkingLevel(model, "low"));
 			expect(thinkingLevelFor(levels, "xhigh"), `${model.provider}/${model.id}`).toBe(levels.includes("xhigh") ? "xhigh" : clampThinkingLevel(model, "low"));
 		}
+	});
+
+	it("resolves GPT-6.3 Astra in the OpenAI and ChatGPT-plan catalogs, with its Responses protocol, reasoning levels and official pricing", () => {
+		const api = openaiProvider().getModels().find((m) => m.id === "gpt-6.3-astra");
+		expect(api).toMatchObject({ id: "gpt-6.3-astra", provider: "openai", api: "openai-responses", reasoning: true, maxTokens: 128_000 });
+		expect(api?.input).toContain("image");
+		expect(api?.cost).toMatchObject({ input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 });
+		expect(getSupportedThinkingLevels(api!)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+
+		const plan = openaiCodexProvider().getModels().find((m) => m.id === "gpt-6.3-astra");
+		expect(plan).toMatchObject({ id: "gpt-6.3-astra", provider: "openai-codex", api: "openai-codex-responses", reasoning: true, maxTokens: 128_000 });
+		expect(plan?.cost).toMatchObject({ input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 });
+		// The plan catalog maps `minimal` onto `low`, so it lists minimal where the API catalog does not.
+		expect(getSupportedThinkingLevels(plan!)).toEqual(["minimal", "low", "medium", "high", "xhigh", "max"]);
 	});
 });

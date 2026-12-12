@@ -20,6 +20,7 @@ import { diagnosticsRoutes } from "../src/compat/diagnostics.ts";
 import { callsOf } from "../src/compat/activity.ts";
 import { usageRoutes } from "../src/compat/usage.ts";
 import { modelRoutes } from "../src/compat/model.ts";
+import { priceOf } from "../src/model-prices.ts";
 import { snapshotRoutes } from "../src/gate-extras.ts";
 import { uiBlockIds } from "@pim/ui-lang";
 import { compareTraces, createFingerprinter } from "../src/request-fingerprint.ts";
@@ -812,6 +813,14 @@ describe("the utility model on a ChatGPT plan", () => {
 		// And the title route.
 		const asked3 = await chatWith(null);
 		expect((await call(token, "POST", `/api/sessions/${asked3}/title`)).body).toMatchObject({ id: asked3, title: "Fresh Garden Plan" });
+
+		// GPT-6.3 Astra (pi-ai 1.10.0) is a plan choice with its native levels and official pricing, and can be chosen.
+		const choices = (await call(token, "GET", "/api/model")).body.choices as { provider: string; id: string; thinkingLevels?: string[]; cost?: Record<string, number> }[];
+		const astra = choices.find((c) => c.provider === "openai" && c.id === "gpt-6.3-astra");
+		expect(astra?.thinkingLevels).toEqual(["low", "medium", "high", "xhigh", "max"]);
+		expect(astra?.cost).toMatchObject({ input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 });
+		expect(priceOf("gpt-6.3-astra")).toEqual({ input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 });
+		expect((await call(token, "PUT", "/api/model/utility", { provider: "openai", id: "gpt-6.3-astra" })).status).toBe(200);
 	});
 });
 

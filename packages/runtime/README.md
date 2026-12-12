@@ -3,7 +3,7 @@
 Pim's portable persistent runtime: pi-durable on PostgreSQL, partitioned by conversation family, with fenced ownership and
 a Runner that hosts the partitions. It imports no Cloudflare module and nothing from `src/` or `web/`.
 
-Pinned to `@earendil-works/pi-durable` 1.8.0 plus Pim's patch (`Harness.resumeTask`, `control.suspend` for held tool calls,
+Pinned to `@earendil-works/pi-durable` 1.10.0 plus Pim's patch (`Harness.resumeTask`, `control.suspend` for held tool calls,
 the `suspend` retry policy for held failed generations, and queued inputs that carry their content). Everything below is
 built on `Harness.open`, `inspect()`, `resume()`, `resumeTask()`, `observeCommits()` and `close()`; Pim does not use pi's
 `wake()` or `onWake`.

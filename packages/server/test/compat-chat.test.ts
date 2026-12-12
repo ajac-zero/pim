@@ -23,6 +23,8 @@ import { modelRoutes } from "../src/compat/model.ts";
 import { priceOf } from "../src/model-prices.ts";
 import { snapshotRoutes } from "../src/gate-extras.ts";
 import { uiBlockIds } from "@pim/ui-lang";
+import { createModels } from "@earendil-works/pi-ai";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { compareTraces, createFingerprinter } from "../src/request-fingerprint.ts";
 import { createStack, type Stack } from "./support/stack.ts";
 
@@ -839,6 +841,26 @@ describe("a plan call to OpenAI's own API", () => {
 		expect(sent[0]!.body).toMatchObject({ model: "gpt-6-luna", stream: true, store: false });
 		for (const rejected of ["max_output_tokens", "temperature", "prompt_cache_retention", "prompt_cache_options"]) expect(sent[0]!.body).not.toHaveProperty(rejected);
 		expect(JSON.stringify(sent[0]!.body.input)).toContain("Person: hi");
+	});
+
+	it("serializes GPT-6.3 Astra's model id and high and max reasoning onto the mocked Responses request, from the catalog-resolved model", async () => {
+		const sent: { url: string; body: any }[] = [];
+		const capture = (async (input: Request | string | URL, init?: RequestInit) => {
+			const request = new Request(input as never, init);
+			sent.push({ url: request.url, body: JSON.parse(await request.text()) });
+			return new Response("event: response.completed\ndata: " + JSON.stringify({ type: "response.completed", response: { id: "r", object: "response", status: "completed", output: [], usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4 } } }) + "\n\n", { headers: { "content-type": "text/event-stream" } });
+		}) as typeof fetch;
+		const credentials = { read: async () => ({ type: "api_key", key: "test-token" }), list: async () => [{ providerId: "openai", type: "api_key" }], modify: async (_id: string, fn: (c: unknown) => Promise<unknown>) => fn(undefined), delete: async () => {} };
+		const models = createModels({ credentials: credentials as never });
+		models.setProvider(openaiProvider() as never);
+		const model = models.getModel("openai", "gpt-6.3-astra");
+		expect(model).toMatchObject({ id: "gpt-6.3-astra", provider: "openai", api: "openai-responses" });
+		for (const level of ["high", "max"] as const) {
+			const answer = await models.completeSimple(model as never, { systemPrompt: "Be terse.", messages: [{ role: "user", content: "Person: hi", timestamp: Date.now() }] } as never, { reasoning: level, fetch: capture, signal: AbortSignal.timeout(10_000) } as never);
+			expect(answer.stopReason).toBe("stop");
+			expect(sent.at(-1)!.url).toBe("https://api.openai.com/v1/responses");
+			expect(sent.at(-1)!.body).toMatchObject({ model: "gpt-6.3-astra", reasoning: { effort: level } });
+		}
 	});
 });
 

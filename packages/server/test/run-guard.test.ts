@@ -1,13 +1,13 @@
 // What keeps a chat from staying busy for ever: a model stream that goes silent is cut off (and, before any output, the request goes to the next model), and a tool whose
 // work never ends is stopped by the person's stop or by its timeout. The Runner's own stop and watchdog are tested in runtime/test/runner.test.ts.
 import { describe, expect, it } from "vitest";
-import { createModels } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, createModels } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { defineTool } from "@earendil-works/pi-durable";
 import { REPLY_REMINDER } from "@pim/shared/transcript";
 import { stoppable } from "../src/agent-tools.ts";
-import { type CooldownStore, createFailover, turnOf } from "../src/provider-failover.ts";
+import { type CooldownStore, createFailover, failureMessage, isMalformedImageError, normalizeContextImages, stripContextImages, turnOf, WITHOUT_IMAGES_NOTE } from "../src/provider-failover.ts";
 
 const never = () => new Promise<never>(() => {});
 
@@ -288,5 +288,114 @@ describe("cooldowns and failover across Runners", () => {
 		expect(message.stopReason).toBe("error");
 		expect(JSON.stringify(message.content)).toContain("half an answer");
 		expect(again.faux.state.callCount).toBe(1);
+	});
+});
+
+describe("a picture a provider cannot decode", () => {
+	const MALFORMED = `400 {"error":{"message":"The provided file is malformed or corrupted and could not be decoded.","type":"INVALID_ARGUMENT"}}`;
+	// A 1x1 PNG (its signature is what this layer checks) and SVG bytes declared as a PNG.
+	const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+	const svgAsPng = { type: "image", data: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`).toString("base64"), mimeType: "image/png" };
+	const jpegBytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("rest of a jpeg")]).toString("base64");
+	const poisoned = () => ({
+		messages: [
+			{ role: "user", content: [{ type: "text", text: "look" }, svgAsPng], timestamp: 1 },
+			{ role: "toolResult", toolCallId: "t1", toolName: "shot", content: [{ type: "text", text: "taken" }, { type: "image", data: jpegBytes, mimeType: "image/png" }], isError: false, timestamp: 2 },
+			{ role: "user", content: "and this?", timestamp: 3 },
+		],
+	});
+
+	it("recognizes the refusal, and normalizes or strips a history's pictures without mutating it", () => {
+		expect(isMalformedImageError(MALFORMED)).toBe(true);
+		expect(isMalformedImageError("400 INVALID_ARGUMENT: bad request")).toBe(false);
+		expect(isMalformedImageError(undefined)).toBe(false);
+
+		const context = poisoned();
+		const normalized = normalizeContextImages(context);
+		const [user, result, plain] = normalized.messages;
+		// The SVG declared as a PNG is a placeholder; the JPEG declared as a PNG is itself, type corrected.
+		expect(user.content[1]).toMatchObject({ type: "text", text: expect.stringContaining("not a PNG, JPEG, GIF or WebP") });
+		expect(result.content[1]).toEqual({ type: "image", data: jpegBytes, mimeType: "image/jpeg" });
+		expect(plain).toBe(context.messages[2]);
+		// The history as it stands is untouched: the same bad picture is still in it, to be left out again next time.
+		expect(context.messages[0]!.content[1]).toBe(svgAsPng);
+
+		const stripped = stripContextImages(normalized);
+		for (const message of stripped.messages) {
+			if (Array.isArray(message.content)) expect(message.content.some((part: any) => part.type === "image")).toBe(false);
+		}
+		expect(stripped.messages[1].content[1]).toMatchObject({ type: "text", text: expect.stringContaining("could not be decoded by the provider") });
+
+		const bare = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+		expect(normalizeContextImages(bare)).toBe(bare);
+		expect(stripContextImages(bare)).toBe(bare);
+	});
+
+	/** A models stand-in that records the context of every call and answers from a queue: refused for its picture, or fine. */
+	const rig = (answers: ("malformed" | "ok")[]) => {
+		const seen: { model: string; context: any }[] = [];
+		const queue = [...answers];
+		const models: any = {
+			getModel: (provider: string, id: string) => ({ provider, id, api: "google-generative-ai" }),
+			getAuth: async () => ({}),
+			stream(model: any, context: any, options: any = {}) {
+				seen.push({ model: model.id, context });
+				const out = createAssistantMessageEventStream();
+				const answer = queue.shift() ?? "ok";
+				void (async () => {
+					await options.onPayload?.();
+					const message: any = failureMessage(model, MALFORMED, "error", 5);
+					if (answer === "malformed") out.push({ type: "error", reason: "error", error: message } as never);
+					else {
+						Object.assign(message, { stopReason: "stop", content: [{ type: "text", text: "ok" }], errorMessage: undefined });
+						out.push({ type: "done", reason: "stop", message } as never);
+					}
+					out.end(message);
+				})();
+				return out;
+			},
+		};
+		const events: { kind: string; detail: Record<string, unknown> }[] = [];
+		const failover = createFailover({ event: (_o, kind, detail) => void events.push({ kind, detail }) });
+		failover.setChain("o", { provider: "gw", id: "a" }, [{ provider: "gw", id: "a" }, { provider: "gw", id: "b" }]);
+		const ask = (context: any) => failover.wrap(models, "o").stream(models.getModel("gw", "a"), context, {}).result();
+		return { seen, failover, events, ask };
+	};
+	const imagesIn = (context: any) => context.messages.flatMap((m: any) => (Array.isArray(m.content) ? m.content : [])).filter((part: any) => part.type === "image");
+
+	it("leaves a bad picture out of the request before it is sent, so the chat goes on", async () => {
+		const { seen, ask } = rig(["ok"]);
+		const message: any = await ask(poisoned());
+		expect(message.stopReason).toBe("stop");
+		expect(seen).toHaveLength(1);
+		expect(imagesIn(seen[0]!.context)).toEqual([{ type: "image", data: jpegBytes, mimeType: "image/jpeg" }]);
+		expect(JSON.stringify(seen[0]!.context)).toContain("not a PNG, JPEG, GIF or WebP");
+	});
+
+	it("is made once more on the same model without its images when a provider still refuses a picture, and the model is not cooled", async () => {
+		const { seen, failover, events, ask } = rig(["malformed", "ok"]);
+		const context = { messages: [{ role: "toolResult", toolCallId: "t1", toolName: "shot", content: [{ type: "text", text: "taken" }, { type: "image", data: PNG, mimeType: "image/png" }], isError: false, timestamp: 2 }] };
+		const message: any = await ask(context);
+		expect(message.stopReason).toBe("stop");
+		expect(seen.map((s) => s.model)).toEqual(["a", "a"]);
+		expect(imagesIn(seen[0]!.context)).toHaveLength(1);
+		expect(imagesIn(seen[1]!.context)).toEqual([]);
+		expect(JSON.stringify(seen[1]!.context)).toContain("could not be decoded by the provider");
+		expect(failover.isCooling("o", { provider: "gw", id: "a" })).toBe(false);
+		expect(events).toContainEqual({ kind: "model_call_failed", detail: expect.objectContaining({ model: "a", tryingNext: false, note: WITHOUT_IMAGES_NOTE }) });
+	});
+
+	it("gives up after that one retry, and does not retry at all where the request carried no picture", async () => {
+		const refused = rig(["malformed", "malformed", "ok"]);
+		const context = { messages: [{ role: "user", content: [{ type: "image", data: PNG, mimeType: "image/png" }], timestamp: 1 }] };
+		const failed: any = await refused.ask(context);
+		expect(failed.stopReason).toBe("error");
+		expect(failed.errorMessage).toBe(MALFORMED);
+		expect(refused.seen).toHaveLength(2);
+
+		const bare = rig(["malformed", "ok"]);
+		const noPicture: any = await bare.ask({ messages: [{ role: "user", content: "hi", timestamp: 0 }] });
+		expect(noPicture.stopReason).toBe("error");
+		expect(bare.seen).toHaveLength(1);
 	});
 });

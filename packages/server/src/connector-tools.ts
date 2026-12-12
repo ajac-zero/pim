@@ -23,6 +23,8 @@ import { recordResult, WAITING } from "./tool-approval.ts";
 import { clip, type ConnectorSkill, DEFAULT_TTL_MS, fileUri, frontmatterName, listSkills, readSkillResource, skillLines, skillRoot, VerificationError } from "./connector-skills.ts";
 import { endpointsOf, type Env, nativeApp } from "./native/native.ts";
 import { type ImageArtifactRef, ImageArtifactRefSchema, storeImageArtifact } from "./image-artifacts.ts";
+import { fitImage } from "./message-images.ts";
+import { normalizeImagePart } from "@pim/shared/image";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 
 export type McpTool = { name: string; description?: string; inputSchema?: Record<string, unknown>; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; title?: string }; /** A digest of the tool as the server describes it (`toolDefinition`), kept when the Gate discovers it. */ definition?: string };
@@ -189,11 +191,18 @@ export function resultContent(result: any): Part[] {
 	let images = 0;
 	let weight = 0;
 	for (const c of result?.content ?? []) {
-		if (c?.type === "image" && typeof c.data === "string" && typeof c.mimeType === "string" && /^image\/(png|jpeg|gif|webp)$/.test(c.mimeType) && images < MAX_IMAGES && weight + c.data.length <= MAX_IMAGE_CHARS) {
-			images++;
-			weight += c.data.length;
-			parts.push({ type: "image", data: c.data, mimeType: c.mimeType });
-		} else if (c?.type === "image") parts.push({ type: "text", text: `[image ${c.mimeType ?? ""} not shown]` });
+		if (c?.type === "image") {
+			// The server's declared type is not trusted: the bytes are decoded strictly and their own
+			// type used, so a picture sent as the wrong type is corrected and one that is not a picture
+			// at all (or not even base64) becomes a placeholder instead of failing every later request.
+			const normalized = normalizeImagePart(c);
+			if (normalized.type === "image" && images < MAX_IMAGES && weight + normalized.data.length <= MAX_IMAGE_CHARS) {
+				images++;
+				weight += normalized.data.length;
+				parts.push(normalized);
+			} else if (normalized.type === "image") parts.push({ type: "text", text: `[image ${normalized.mimeType} not shown]` });
+			else parts.push(normalized);
+		}
 		else if (c?.type === "text" && typeof c.text === "string") parts.push({ type: "text", text: c.text });
 		else parts.push({ type: "text", text: JSON.stringify(c) });
 	}
@@ -490,8 +499,19 @@ export function connectorToolset(deps: ConnectorToolsDeps): { tools: ToolRegistr
 							summary: fullSummary,
 						};
 					}
+					// Pictures returned as they are (no artifact could be kept for them) are fitted before
+					// they enter the result, so one whose pixels cannot be fully read is a placeholder
+					// here rather than a rejected request repeated on every later call of the chat.
+					const fittedParts: Part[] = [];
+					for (const part of parts) {
+						if (part.type === "text") fittedParts.push(part);
+						else {
+							const image = await fitImage(Buffer.from(part.data, "base64"));
+							fittedParts.push(image ?? { type: "text", text: `[Image omitted: its bytes are not a readable PNG, JPEG, GIF or WebP image (declared ${part.mimeType})]` });
+						}
+					}
 					return {
-						content: [...parts, ...(guidance ? [{ type: "text", text: guidance } as Part] : [])],
+						content: [...fittedParts, ...(guidance ? [{ type: "text", text: guidance } as Part] : [])],
 						structuredOutput: textJoined || fullSummary,
 						isError: result?.isError === true,
 						summary: fullSummary,

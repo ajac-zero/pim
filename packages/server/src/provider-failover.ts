@@ -13,11 +13,19 @@
  * The person is told in the chat, once, when a stalled model is asked again and when a fallback takes over (`ModelNotice`). The notices are put on the answer of the request they
  * happened in (`MODEL_NOTICES`), which stores them with it: they are not a message the model reads, a later request of the turn that finds the fallback kept says nothing, and the
  * admin's diagnostics events are told as before.
+ *
+ * A picture the provider cannot decode is neither a stall nor the model's fault: it fails the whole
+ * request (a 400, "the provided file is malformed or corrupted"), and because the chat's history is
+ * resent on every request, every later call would fail the same way. So every request's pictures are
+ * normalized before they are sent (an unreadable one becomes a text placeholder here, whatever put it in
+ * the history), and a request a provider still rejects that way is made once more on the same model with
+ * its images left out, so a chat already carrying such a picture recovers instead of staying broken.
  */
 import { type Models, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { isReplyReminder, MODEL_NOTICES, type ModelNotice } from "@pim/shared/transcript";
+import { normalizeImagePart } from "@pim/shared/image";
 import { isUsageLimitError, limitCooldown, type LimitState } from "./usage-limits.ts";
 import type { Fingerprinter } from "./request-fingerprint.ts";
 import { type CallDetail, type FailedAttempt, keepCall, SLOW_CALL_MS, trackAttempt } from "./call-details.ts";
@@ -38,6 +46,60 @@ export function failureKind(message: AssistantMessage): "transient" | "auth" | n
 	return AUTH.test(message.errorMessage) ? "auth" : null;
 }
 
+/** What a provider says when it cannot decode a picture in the request: the whole request is refused (a 400), wherever the picture sits in the history. */
+export const MALFORMED_IMAGE = /malformed or corrupted/i;
+
+export function isMalformedImageError(errorMessage: string | undefined): boolean {
+	return errorMessage !== undefined && MALFORMED_IMAGE.test(errorMessage);
+}
+
+/** What a stripped picture leaves behind in its place, so the message that carried it keeps its shape and the model is told something was there. */
+const STRIPPED_IMAGE = "[Image omitted: an earlier image in this conversation could not be decoded by the provider]";
+
+/**
+ * The context with every image part mapped through `map`, copied only where a part changed: a request with
+ * no picture to change goes on as the very object it came in as. The caller's own context is never mutated.
+ */
+function mapImageParts(context: any, map: (part: any) => any): any {
+	if (!context || !Array.isArray(context.messages)) return context;
+	let changed = false;
+	const messages = context.messages.map((message: any) => {
+		if (!message || !Array.isArray(message.content)) return message;
+		let messageChanged = false;
+		const content = message.content.map((part: any) => {
+			if (!part || part.type !== "image") return part;
+			const next = map(part);
+			if (next !== part) messageChanged = true;
+			return next;
+		});
+		if (!messageChanged) return message;
+		changed = true;
+		return { ...message, content };
+	});
+	return changed ? { ...context, messages } : context;
+}
+
+/**
+ * The context as it may be sent: each picture checked the way every other entry point checks it, its type
+ * read from its bytes and its data canonical, and each unreadable one (a bad type, data that is not
+ * base64, a URL with no data) replaced by a text placeholder. This is what lets a chat whose history already carries a
+ * bad picture go on: the bad picture is left out of this request, and of every later one, at the door.
+ */
+export function normalizeContextImages(context: any): any {
+	return mapImageParts(context, (part) => {
+		const normalized = normalizeImagePart(part);
+		if (normalized.type === "text") return normalized;
+		if (part.data === normalized.data && part.mimeType === normalized.mimeType && !("url" in part)) return part;
+		const { url: _url, ...rest } = part;
+		return { ...rest, data: normalized.data, mimeType: normalized.mimeType };
+	});
+}
+
+/** The context with every picture left out, each replaced by a text placeholder: the one retry a malformed-file refusal gets. */
+export function stripContextImages(context: any): any {
+	return mapImageParts(context, () => ({ type: "text", text: STRIPPED_IMAGE }));
+}
+
 const refKey = (ownerId: string, provider: string, id: string) => `${ownerId}\u0000${provider}/${id}`;
 
 /** How long a model stream may stay silent, before its first event or between two, before the request is cut off as stalled. */
@@ -47,6 +109,8 @@ export const DEFAULT_STREAM_STALL_MS = 120_000;
 export const DEFAULT_STALL_RETRY_MS = 2_000;
 /** What the events say when a stall is tried again, so an admin reading diagnostics finds it by its words. */
 export const STALL_RETRY_NOTE = "model stalled; retrying once";
+/** What the events say when a malformed-file refusal is tried again without its images, by the same reasoning. */
+export const WITHOUT_IMAGES_NOTE = "retrying once without images";
 
 /** Turns that have a fallback kept, at most; the oldest is forgotten first. */
 const STICKY_KEPT = 1_000;
@@ -183,6 +247,9 @@ export function createFailover(options: { now?: (() => number) | undefined; cool
 	async function run(models: Models, ownerId: string, model: any, rest: any[], call: (model: unknown, ...rest: unknown[]) => AsyncIterable<AssistantMessageEvent> & { result(): Promise<AssistantMessage> }, out: ReturnType<typeof createAssistantMessageEventStream>): Promise<void> {
 		const signal = (rest[1] as { signal?: AbortSignal } | undefined)?.signal;
 		await sync(ownerId);
+		// Pictures already in the history are checked before they are sent again: one a provider cannot
+		// decode would otherwise refuse this request and every later one in the chat.
+		rest[0] = normalizeContextImages(rest[0]);
 		let list = await candidates(models, ownerId, model);
 		const requested = `${model.provider}/${model.id}`;
 		const turn = turnOf(rest[0]);
@@ -223,6 +290,8 @@ export function createFailover(options: { now?: (() => number) | undefined; cool
 		};
 		/** Whether this candidate was already asked again after a stall. */
 		let askedAgain = false;
+		/** Whether this request was already made once more with its images left out, after a malformed-file refusal. */
+		let strippedRetry = false;
 		/** The attempts that failed and went on to the next model, which the request's own record then carries. */
 		const failures: FailedAttempt[] = [];
 		for (let i = 0; i < list.length; i++) {
@@ -233,6 +302,8 @@ export function createFailover(options: { now?: (() => number) | undefined; cool
 			const held: AssistantMessageEvent[] = [];
 			let shown = false;
 			let failed: AssistantMessage | undefined;
+			/** The malformed-file refusal that sends this candidate's request once more without its images, where one did. */
+			let withoutImages: AssistantMessage | undefined;
 			// The request is cut off when the caller stops it or the stream goes silent, even if the provider's own client ignores the signal: a hung stream must not hold a chat busy.
 			const inner = new AbortController();
 			const forward = () => inner.abort(signal?.reason);
@@ -264,6 +335,20 @@ export function createFailover(options: { now?: (() => number) | undefined; cool
 					out.push(event);
 					continue;
 				}
+				// A picture the provider cannot decode refuses the whole request before anything is shown:
+				// leave every image out and ask the same model once more, so the chat carrying the picture
+				// recovers here instead of failing on this and every later request. It is not the model's
+				// fault, so it is not cooled and does not fall back.
+				if (event.type === "error" && !strippedRetry && isMalformedImageError(event.error.errorMessage)) {
+					const stripped = stripContextImages(rest[0]);
+					if (stripped !== rest[0]) {
+						strippedRetry = true;
+						rest[0] = stripped;
+						withoutImages = event.error;
+						inner.abort(new Error("Retrying the request without its images"));
+						break;
+					}
+				}
 				if (event.type === "error" && !last && failureKind(event.error)) {
 					failed = event.error;
 					break;
@@ -276,6 +361,15 @@ export function createFailover(options: { now?: (() => number) | undefined; cool
 				}
 			}
 			signal?.removeEventListener("abort", forward);
+			// The request refused for a picture is asked once more on the same model with its images left
+			// out, nothing of the refused attempt having been shown. A second refusal that way is final.
+			if (withoutImages) {
+				const detail = attempt.finish(withoutImages);
+				failures.push({ provider: current.provider, model: current.id, detail });
+				tell(ownerId, "model_call_failed", { provider: current.provider, model: current.id, latencyMs: detail.latencyMs, error: detail.error ?? "", tryingNext: false, retrying: true, note: WITHOUT_IMAGES_NOTE });
+				i--;
+				continue;
+			}
 			// A silent stream that has shown nothing is asked once more on the same model, after a pause the person's stop cuts short. The second stall, or any other failure, is as before.
 			if (stalled && !shown && !again && stalled.stopReason === "error" && !signal?.aborted) {
 				const detail = attempt.finish(stalled);
@@ -311,9 +405,23 @@ export function createFailover(options: { now?: (() => number) | undefined; cool
 				coolFor(ownerId, current, failed, failureKind(failed) === "auth" ? "auth" : "transient");
 				continue;
 			}
-			if (!shown) for (const e of held) out.push(e);
 			// A final failure of a model that was already tried still cools it for the next request.
 			const message = await events.result();
+			// The same refusal, reported only in the final message: the held events are not pushed yet, so
+			// the request can still be made once more on this model with its images left out.
+			if (!shown && !strippedRetry && message.stopReason === "error" && isMalformedImageError(message.errorMessage)) {
+				const stripped = stripContextImages(rest[0]);
+				if (stripped !== rest[0]) {
+					strippedRetry = true;
+					rest[0] = stripped;
+					const detail = attempt.finish(message);
+					failures.push({ provider: current.provider, model: current.id, detail });
+					tell(ownerId, "model_call_failed", { provider: current.provider, model: current.id, latencyMs: detail.latencyMs, error: detail.error ?? "", tryingNext: false, retrying: true, note: WITHOUT_IMAGES_NOTE });
+					i--;
+					continue;
+				}
+			}
+			if (!shown) for (const e of held) out.push(e);
 			const kind = failureKind(message);
 			if (kind && !shown) coolFor(ownerId, current, message, kind);
 			finished(ownerId, message, attempt.finish(message), failures);

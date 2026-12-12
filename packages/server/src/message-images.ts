@@ -19,18 +19,29 @@ const MAX_EDGE = 1568;
 const MAX_FITTED_BYTES = 700_000;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
-/** `bytes` as a picture a model takes: as it is when it is already small, else a JPEG scaled down until it fits. Null when the bytes are not a picture sharp can read. */
+/**
+ * `bytes` as a picture a model takes: as it is when it is already small, else a JPEG scaled down until it fits. Null when the bytes are not a picture sharp can
+ * fully read. Reading the header and size is not enough: a picture cut short part-way (a tool's clipped
+ * output, a partial download) still shows a PNG or JPEG header and size, and sharp with `failOn: "none"`
+ * happily hands it back, but a provider decoding the whole file rejects the request over it, and the
+ * history carrying it then fails on every later request. So the pixels are decoded here, where a failure
+ * costs one picture, rather than at the provider, where it costs the chat.
+ */
 export async function fitImage(bytes: Uint8Array): Promise<ImagePart | null> {
 	const type = sniffImage(bytes);
 	if (!type) return null;
 	try {
-		const source = sharp(bytes, { failOn: "none" });
+		const source = sharp(bytes, { failOn: "truncated" });
 		const { width = 0, height = 0 } = await source.metadata();
-		if (bytes.length <= MAX_FITTED_BYTES && Math.max(width, height) <= MAX_EDGE) return { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: type };
+		if (width <= 0 || height <= 0) return null;
+		if (bytes.length <= MAX_FITTED_BYTES && Math.max(width, height) <= MAX_EDGE) {
+			await sharp(bytes, { failOn: "truncated" }).raw().toBuffer();
+			return { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: type };
+		}
 		let edge = Math.min(MAX_EDGE, Math.max(width, height));
 		for (;;) {
 			// Rotated by its EXIF orientation, which a phone photo carries and the JPEG written here does not; clear pixels become white, as JPEG has no transparency.
-			const out = await sharp(bytes, { failOn: "none" }).rotate().resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true }).flatten({ background: "#fff" }).jpeg({ quality: 85 }).toBuffer();
+			const out = await sharp(bytes, { failOn: "truncated" }).rotate().resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true }).flatten({ background: "#fff" }).jpeg({ quality: 85 }).toBuffer();
 			if (out.length <= MAX_FITTED_BYTES || edge <= 64) return { type: "image", data: out.toString("base64"), mimeType: "image/jpeg" };
 			edge = Math.floor(edge * 0.75);
 		}

@@ -9,6 +9,7 @@ import { codingWakeText } from "../src/coding-wake";
 import { base64UrlDecode, base64UrlEncode } from "../src/encoding";
 import { API_KEY_HARNESSES, apiKeyEntry, apiKeyProblem, HARNESS_API_KEYS, HARNESS_DISCLOSURES, HARNESS_FILES, HARNESSES, isApiKeyHarness, isLoginHarness, LOGIN_HARNESSES, museModelProblem } from "../src/harnesses";
 import { dispatch, HttpError, match, type Route, routeOf } from "../src/http";
+import { normalizeImagePart, sniffImage } from "../src/image";
 import { maskCode } from "../src/markdown-code";
 import { redact, redactSecrets } from "../src/redact";
 import { thinkingLevelFor } from "../src/thinking";
@@ -26,6 +27,49 @@ describe("base64url", () => {
 		const text = base64UrlEncode(bytes);
 		expect(text).toBe("-_--AQI");
 		expect([...base64UrlDecode(text)]).toEqual([...bytes]);
+	});
+});
+
+describe("a picture bound for a model", () => {
+	// Only the signatures matter to this check; whether the pixels decode whole is the fitting layer's
+	// question, tested where sharp lives. Each kind's own magic bytes, and their base64.
+	const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("rest of a png")]);
+	const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("rest of a jpeg")]);
+	const gif = Buffer.from("GIF89a rest of a gif");
+	const webp = Buffer.concat([Buffer.from("RIFF"), Buffer.from([4, 0, 0, 0]), Buffer.from("WEBP rest")]);
+	const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`);
+	const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
+
+	it("reads the type from the bytes, whatever was declared, and hands back canonical base64", () => {
+		expect(sniffImage(png)).toBe("image/png");
+		expect(sniffImage(svg)).toBeNull();
+		expect(normalizeImagePart({ data: b64(png), mimeType: "image/png" })).toEqual({ type: "image", data: b64(png), mimeType: "image/png" });
+		// The wrong declared type is corrected from the bytes, as providers reject a mismatch outright.
+		expect(normalizeImagePart({ data: b64(jpeg), mimeType: "image/png" })).toEqual({ type: "image", data: b64(jpeg), mimeType: "image/jpeg" });
+		expect(normalizeImagePart({ data: b64(gif) })).toMatchObject({ type: "image", mimeType: "image/gif" });
+		expect(normalizeImagePart({ data: b64(webp) })).toMatchObject({ type: "image", mimeType: "image/webp" });
+		// Wrapped lines, missing padding and the URL-safe alphabet all read as the same picture.
+		const wrapped = `${b64(png).slice(0, 12)}\n${b64(png).slice(12).replace(/=+$/, "")}`;
+		expect(normalizeImagePart({ data: wrapped, mimeType: "image/png" })).toEqual({ type: "image", data: b64(png), mimeType: "image/png" });
+		expect(normalizeImagePart({ data: `data:image/png;base64,${b64(png)}` })).toEqual({ type: "image", data: b64(png), mimeType: "image/png" });
+		// A picture larger than one encoding piece still comes back byte for byte.
+		const large = Buffer.concat([png, Buffer.from(Array.from({ length: 70_000 }, (_, i) => i % 251))]);
+		expect(normalizeImagePart({ data: b64(large), mimeType: "image/png" })).toEqual({ type: "image", data: b64(large), mimeType: "image/png" });
+	});
+
+	it("becomes a placeholder naming what was dropped, for each way a picture can be unusable", () => {
+		// Not a picture in these bytes at all, including an SVG declared as a PNG (the harness's old default).
+		expect(normalizeImagePart({ data: b64(svg), mimeType: "image/png" })).toEqual({ type: "text", text: expect.stringContaining("(declared image/png)") });
+		expect(normalizeImagePart({ data: b64(svg), mimeType: "image/svg+xml" })).toMatchObject({ type: "text", text: expect.stringContaining("not a PNG, JPEG, GIF or WebP") });
+		// Not base64, and base64 cut so its last character carries no byte.
+		expect(normalizeImagePart({ data: "!!!not-base64!!!", mimeType: "image/png" })).toMatchObject({ type: "text", text: expect.stringContaining("not valid base64") });
+		expect(normalizeImagePart({ data: b64(jpeg).slice(0, 9), mimeType: "image/jpeg" })).toMatchObject({ type: "text", text: expect.stringContaining("not valid base64") });
+		// A URL with no bytes: providers behind a gateway cannot be counted on to fetch it, and the Google
+		// converter sends no bytes for one at all.
+		expect(normalizeImagePart({ url: "https://example.com/x.png", mimeType: "image/png" })).toMatchObject({ type: "text", text: expect.stringContaining("given as a URL") });
+		expect(normalizeImagePart({ mimeType: "image/png" })).toMatchObject({ type: "text", text: expect.stringContaining("carried no image data") });
+		// Over the caller's own limit for one picture.
+		expect(normalizeImagePart({ data: b64(png), mimeType: "image/png" }, { maxBytes: 8 })).toMatchObject({ type: "text", text: expect.stringContaining("over the 8 byte limit") });
 	});
 });
 

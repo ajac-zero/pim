@@ -240,7 +240,7 @@ export class HarnessRunner {
 			this.#keep({ ...this.#record!, restored: renewed });
 			// What the first try did stays in the session: carry on from it when it got as far as the model, else say it all again.
 			// Resuming carries the original prompt with it: a resumed session that turns out to be new must not lose the task and its restrictions to a bare continuation.
-		const again: HarnessTurn = this.#progressed && result.sessionId ? { ...turn, resume: true, sessionId: result.sessionId, prompt: `${turn.prompt}\n\nContinue where you left off from the repository state as it stands; do not redo work it already reflects.` } : turn;
+			const again: HarnessTurn = this.#progressed && result.sessionId ? { ...turn, resume: true, sessionId: result.sessionId, prompt: `${turn.prompt}\n\nContinue where you left off from the repository state as it stands; do not redo work it already reflects.` } : turn;
 			return await this.#execute(this.#record!, again, timeoutMs);
 		} finally {
 			this.#running = false;

@@ -1,6 +1,6 @@
 // A full Forge on a real PostgreSQL database of its own, a local sandbox provider, a local bare git host and a fake Amp orb client.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
@@ -20,17 +20,19 @@ import { ForgeWorker, type WorkerDeps } from "../src/worker";
 import type { Harness } from "../src/harnesses";
 
 let seq = 0;
-// Hermetic: seeding a local bare repository only, never the host's git config or its credential helpers.
-const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH!, HOME: tmpdir(), GIT_CONFIG_GLOBAL: join(tmpdir(), "pim-forge-seed-gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } }).trim();
+// Hermetic: seeding a local bare repository only, never the host's git config or its credential helpers. HOME and the
+// global config file live under the caller's own private temporary directory, so nothing shared is read or written.
+const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH!, HOME: cwd, GIT_CONFIG_GLOBAL: join(cwd, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } }).trim();
 
 export const REPO = "https://github.com/acme/app";
 export const ada: Actor = { ownerId: "ada", role: "member" };
 
 export async function stack(o: { ampConfigured?: boolean; now?: number } = {}) {
 	const pgUrl = inject("pgUrl" as never) as string;
-	// A copy of the migrated template from the global setup: no per-stack migration, and no foundation roles or advisory
-	// locks shared between workers running files side by side. Without a template (a run that bypasses the global setup)
-	// the database is blank and migrated here, as before.
+	// A copy of the migrated template from the global setup: no per-stack migration, and no per-worker rerun of the
+	// foundation's cluster-wide role creation. Tables and advisory locks are database-scoped, so copies share neither;
+	// roles remain cluster-wide. Without a template (a run that bypasses the global setup) the database is blank and
+	// migrated here, as before.
 	let template: string | undefined;
 	try {
 		template = inject("pgTemplate" as never) as string | undefined;
@@ -48,36 +50,65 @@ export async function stack(o: { ampConfigured?: boolean; now?: number } = {}) {
 	}
 	const pool = new pg.Pool({ connectionString: pgUrl.replace(/\/postgres$/, `/${name}`), max: 20 });
 	const db = pool as unknown as Db;
-	if (!template) await migrate(db);
-
-	const dir = mkdtempSync(join(tmpdir(), "forge-t-"));
-	const bare = join(dir, "app.git");
-	git(dir, "init", "--bare", "-b", "main", bare);
-	const seed = join(dir, "seed");
-	mkdirSync(seed);
-	git(seed, "init", "-b", "main");
-	writeFileSync(join(seed, "README.md"), "hello\n");
-	git(seed, "add", ".");
-	git(seed, "commit", "-m", "init");
-	git(seed, "push", bare, "main");
-
+	const drop = async () => {
+		const admin = new pg.Client(pgUrl);
+		await admin.connect();
+		try {
+			await admin.query(`drop database if exists ${name} with (force)`);
+		} finally {
+			await admin.end();
+		}
+	};
+	// The stack owns its pool, its database and its temporary directory below; anything that fails while building it
+	// releases all three before the error reaches the caller. `close()` releases them on the success path.
+	let dir = "";
+	let bare = "";
+	let sandboxes: LocalSandboxProvider;
+	let gitHost: LocalGitHost;
+	let store: ForgeStore;
+	let authz: Authz;
+	let scheduler: ForgeScheduler;
+	let credentials: Credentials;
+	let forge: Forge;
+	let forgeWith: (changes: Partial<ForgeConfig>) => Forge;
+	let objects: MemoryObjects;
+	let orb: FakeOrbClient;
+	let orbs: () => FakeOrbClient;
 	let now = o.now ?? Date.now();
 	const clock = () => now;
-	const sandboxes = new LocalSandboxProvider(join(dir, "sandboxes"));
-	const gitHost = new LocalGitHost(sandboxes, { "acme/app": bare });
-	const store = new ForgeStore(db);
-	const authz = new Authz(db);
-	const scheduler = new ForgeScheduler(db, store, clock);
-	const credentials = new Credentials(db, "test-signing-key", clock);
-	const objects = new MemoryObjects();
-	const orb = new FakeOrbClient();
-	const orbs = () => orb;
-	// The local sandbox is the checkout itself: its working directory is the repository.
-	const config: ForgeConfig = { db, store, authz, scheduler, credentials, git: gitHost, objects, orbs, compute: sandboxes, ampConfigured: o.ampConfigured ?? true, repoDir: "." };
-	const forge = new Forge(config);
-	/** Another Forge over the same database, such as the Runner's, which is not given the compute backend's credentials. */
-	const forgeWith = (changes: Partial<ForgeConfig>) => new Forge({ ...config, ...changes });
-	await scheduler.upsertPool({ poolId: "default", provider: "local", size: 50 });
+	try {
+		if (!template) await migrate(db);
+		dir = mkdtempSync(join(tmpdir(), "forge-t-"));
+		bare = join(dir, "app.git");
+		git(dir, "init", "--bare", "-b", "main", bare);
+		const seed = join(dir, "seed");
+		mkdirSync(seed);
+		git(seed, "init", "-b", "main");
+		writeFileSync(join(seed, "README.md"), "hello\n");
+		git(seed, "add", ".");
+		git(seed, "commit", "-m", "init");
+		git(seed, "push", bare, "main");
+		sandboxes = new LocalSandboxProvider(join(dir, "sandboxes"));
+		gitHost = new LocalGitHost(sandboxes, { "acme/app": bare });
+		store = new ForgeStore(db);
+		authz = new Authz(db);
+		scheduler = new ForgeScheduler(db, store, clock);
+		credentials = new Credentials(db, "test-signing-key", clock);
+		objects = new MemoryObjects();
+		orb = new FakeOrbClient();
+		orbs = () => orb;
+		// The local sandbox is the checkout itself: its working directory is the repository.
+		const config: ForgeConfig = { db, store, authz, scheduler, credentials, git: gitHost, objects, orbs, compute: sandboxes, ampConfigured: o.ampConfigured ?? true, repoDir: "." };
+		forge = new Forge(config);
+		/** Another Forge over the same database, such as the Runner's, which is not given the compute backend's credentials. */
+		forgeWith = (changes: Partial<ForgeConfig>) => new Forge({ ...config, ...changes });
+		await scheduler.upsertPool({ poolId: "default", provider: "local", size: 50 });
+	} catch (error) {
+		await pool.end().catch(() => undefined);
+		await drop().catch(() => undefined);
+		if (dir) rmSync(dir, { recursive: true, force: true });
+		throw error;
+	}
 
 	const worker = (deps: Partial<WorkerDeps> = {}, holder?: string) => new ForgeWorker({ store, scheduler, turns: {}, compute: sandboxes, orbs, objects, defaultPool: "default", clock, holder, repoDir: ".", watchMs: 25, ...deps });
 
@@ -108,16 +139,25 @@ export async function stack(o: { ampConfigured?: boolean; now?: number } = {}) {
 
 	/** Moves the clock; DB-side lease times are real, so leases are shortened with leaseMs instead. */
 	const advance = (ms: number) => (now += ms);
-	/** Ends this stack's pool and drops its database, so a run holds at most one database per open stack per worker. */
+	/**
+	 * Releases everything the stack owns: ends its pool, drops its database (so a run holds at most one database per
+	 * open stack per worker) and removes its temporary directory. A failure in one step does not skip the others; the
+	 * first failure is thrown once all three have been attempted.
+	 */
 	const close = async () => {
-		await pool.end();
-		const admin = new pg.Client(pgUrl);
-		await admin.connect();
+		let failure: unknown;
 		try {
-			await admin.query(`drop database if exists ${name} with (force)`);
-		} finally {
-			await admin.end();
+			await pool.end();
+		} catch (error) {
+			failure = error;
 		}
+		try {
+			await drop();
+		} catch (error) {
+			failure ??= error;
+		}
+		rmSync(dir, { recursive: true, force: true });
+		if (failure) throw failure;
 	};
 	return { db, pool, store, authz, scheduler, credentials, objects, orb, forge, forgeWith, worker, sandboxes, git: gitHost, bare, dir, grantAll, checkout, commit, sh, advance, clock, stall: new StallSupervisor(db, store, clock), journal: new Journal(db, clock), close };
 }

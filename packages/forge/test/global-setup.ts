@@ -1,6 +1,8 @@
 // One real PostgreSQL (the embedded binary) for the whole run. Every stack gets its own database copied from a migrated
-// template (test/stack.ts), so test files run side by side in separate workers without sharing tables, roles created by the
-// foundation migration, or advisory locks; the template is what makes copying cheap enough to do per stack.
+// template (test/stack.ts), so test files run side by side in separate workers without sharing tables or advisory locks
+// (both are database-scoped). Roles are cluster-wide and stay shared; the template's job is to run the foundation's
+// role creation once here instead of racing it from every worker. No test file mutates a shared role (rls.test.ts
+// creates one distinctly-named login of its own).
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { connect, createServer } from "node:net";
@@ -98,27 +100,37 @@ export default async function setup(project: TestProject) {
 	// The template: migrated once here, then copied per stack. Nothing may stay connected while it is copied, so it is
 	// marked a template that refuses connections once built; stacks connect to their copies, never to it.
 	const template = `tpl_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-	const root = new Client({ connectionString: pgUrl });
-	await root.connect();
 	try {
-		await root.query(`create database ${template}`);
-		const pool = new Pool({ connectionString: pgUrl.replace(/\/postgres$/, `/${template}`), max: 2 });
+		const root = new Client({ connectionString: pgUrl });
+		await root.connect();
 		try {
-			await migrate(pool as unknown as Db);
+			await root.query(`create database ${template}`);
+			const pool = new Pool({ connectionString: pgUrl.replace(/\/postgres$/, `/${template}`), max: 2 });
+			try {
+				await migrate(pool as unknown as Db);
+			} finally {
+				await pool.end().catch(() => undefined);
+			}
+			await root.query(`alter database ${template} with is_template true allow_connections false`);
 		} finally {
-			await pool.end();
+			await root.end().catch(() => undefined);
 		}
-		await root.query(`alter database ${template} with is_template true allow_connections false`);
-	} finally {
-		await root.end();
+	} catch (error) {
+		// The cluster is already running: a failed template build must stop it and remove its directory, not leak both
+		// into every later run on this machine.
+		await running.stop().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+		throw error;
 	}
 	project.provide("pgUrl" as never, pgUrl as never);
 	project.provide("pgTemplate" as never, template as never);
 	return async () => {
-		// Drop any per-stack databases a failed run never closed, then the template, before the cluster stops.
+		// Drop any per-stack databases a failed run never closed, then the template, before the cluster stops. A
+		// failure while dropping must not skip stopping the cluster or removing its directory.
+		let failure: unknown;
 		const cleanup = new Client({ connectionString: pgUrl });
-		await cleanup.connect();
 		try {
+			await cleanup.connect();
 			const { rows } = await cleanup.query<{ datname: string }>("select datname from pg_database where datname ~ '^t_[0-9]'");
 			for (const { datname } of rows) {
 				if (!/^t_\w+$/.test(datname)) throw new Error(`Refusing to drop unexpected database ${datname}`);
@@ -126,10 +138,16 @@ export default async function setup(project: TestProject) {
 			}
 			await cleanup.query(`alter database ${template} with is_template false`);
 			await cleanup.query(`drop database if exists ${template} with (force)`);
-		} finally {
-			await cleanup.end();
+		} catch (error) {
+			failure = error;
 		}
-		await running.stop();
+		await cleanup.end().catch(() => undefined);
+		try {
+			await running.stop();
+		} catch (error) {
+			failure ??= error;
+		}
 		rmSync(dir, { recursive: true, force: true });
+		if (failure) throw failure;
 	};
 }

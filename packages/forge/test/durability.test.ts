@@ -20,13 +20,14 @@ import { GitHttpHost } from "./git-http-backend";
 import { serve } from "./serve";
 import { ScriptedPort, ada, stack, startReq } from "./stack";
 
-// Hermetic: local bare repositories on disk only, never the host's git config or its credential helpers.
+// Hermetic: local bare repositories on disk only, never the host's git config or its credential helpers. HOME and the
+// global config file live under the caller's own private temporary directory, so nothing shared is read or written.
 const runGit = (cwd: string, ...args: string[]) =>
 	execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], {
 		cwd,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
-		env: { PATH: process.env.PATH!, HOME: tmpdir(), GIT_CONFIG_GLOBAL: join(tmpdir(), "pim-forge-durability-gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+		env: { PATH: process.env.PATH!, HOME: cwd, GIT_CONFIG_GLOBAL: join(cwd, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
 	}).trim();
 
 // ---------------------------------------------------------------------------
@@ -43,6 +44,12 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 	let broker: Awaited<ReturnType<typeof serve>>;
 	let compute: WorkspaceAgentComputeProvider;
 	let n = 0;
+	/** The GIT_CONFIG_NOSYSTEM value this process had before beforeAll set it, restored in afterAll (and on setup failure). */
+	let priorGitConfigNoSystem: string | undefined;
+	const restoreGitConfigNoSystem = () => {
+		if (priorGitConfigNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+		else process.env.GIT_CONFIG_NOSYSTEM = priorGitConfigNoSystem;
+	};
 
 	beforeAll(async () => {
 		dir = realpathSync(mkdtempSync(join(tmpdir(), "forge-durability-box-")));
@@ -51,10 +58,17 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 		const { createAgentd } = (await import(/* @vite-ignore */ agentdPath)) as { createAgentd(config: Record<string, unknown>): Promise<Server> };
 		// Agentd hands its own environment to session commands, so keep the host's system git config (and macOS Git's
 		// osxkeychain credential default) out of every git command a session runs; each session's own global config
-		// under its HOME is where the broker helper lives. Restored in afterAll.
+		// under its HOME is where the broker helper lives. The prior value is restored in afterAll, and here if
+		// starting agentd itself fails.
+		priorGitConfigNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
 		process.env.GIT_CONFIG_NOSYSTEM = "1";
-		// Default maxOutputBytes (4 MiB) is deliberately left untouched to match production agentd.
-		agentdServer = await createAgentd({ token: AGENTD_TOKEN, root: sessionsDir, sessionsRoot: sessionsDir });
+		try {
+			// Default maxOutputBytes (4 MiB) is deliberately left untouched to match production agentd.
+			agentdServer = await createAgentd({ token: AGENTD_TOKEN, root: sessionsDir, sessionsRoot: sessionsDir });
+		} catch (error) {
+			restoreGitConfigNoSystem();
+			throw error;
+		}
 		await new Promise<void>((resolve) => agentdServer.listen(0, "127.0.0.1", resolve));
 		agentdUrl = `http://127.0.0.1:${(agentdServer.address() as { port: number }).port}`;
 
@@ -84,7 +98,7 @@ describe("real agentd + CodingBox composed durability (>4 MiB raw bundle & git c
 		await gitHost.stop();
 		await new Promise<void>((resolve) => agentdServer.close(() => resolve()));
 		await s.close();
-		delete process.env.GIT_CONFIG_NOSYSTEM;
+		restoreGitConfigNoSystem();
 		rmSync(dir, { recursive: true, force: true });
 	});
 

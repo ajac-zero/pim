@@ -15,6 +15,18 @@ import { ForgeVault, LocalEnvelopeCrypto } from "../src/vault";
 import { Seeded } from "./seeded";
 import { ada, startReq, stack } from "./stack";
 
+/** A latch n arrivals must reach before any of them goes on, so a race test forces the overlap it means to exercise
+ * (both runs holding the same old login) instead of hoping a sleep creates it on whatever machine runs the suite. */
+const barrier = (n: number) => {
+	let arrived = 0;
+	let open!: () => void;
+	const gate = new Promise<void>((resolve) => (open = resolve));
+	return async () => {
+		if (++arrived === n) open();
+		await gate;
+	};
+};
+
 describe("codex and mistral-vibe turns", () => {
 	let s: Awaited<ReturnType<typeof stack>>;
 	let agent: Seeded;
@@ -277,7 +289,7 @@ describe("codex threads of one person at once", () => {
 	/** The refresh token OpenAI would accept now, and how many refreshes it has served and refused. */
 	const openai = { valid: "R1", issued: 1, served: 0, refused: 0 };
 	/** What each fake `codex` does after it has its login: how long it works, and anything else a test wants to happen in the middle. */
-	let work: { ms: number; during?: (login: Login) => Promise<void> } = { ms: 0 };
+	let work: { ms: number; during?: (login: Login) => Promise<void>; beforeRefresh?: () => Promise<void> } = { ms: 0 };
 	let running = 0;
 	let peak = 0;
 	let runs = 0;
@@ -304,6 +316,7 @@ describe("codex threads of one person at once", () => {
 			try {
 				let have: Login = JSON.parse(new TextDecoder().decode(await ctx.workspace.readFile(AUTH)));
 				if (have.tokens.access_token.startsWith("stale")) {
+					await work.beforeRefresh?.();
 					if (have.tokens.refresh_token !== openai.valid) {
 						openai.refused++;
 						return { stdout: codexFixture("expired"), code: 1 };
@@ -354,18 +367,15 @@ describe("codex threads of one person at once", () => {
 	it("survives a rotation race: the run that refreshed second finds the first one's login in the vault and goes on with it, and OpenAI never sees a spent token twice", async () => {
 		reset();
 		await setLogin(login("R1", "stale-R1", "2026-01-01T00:00:00.000Z"));
-		// Both runs start from the same stale login and both try to refresh it. Whichever is second is refused, and has to find the other's.
-		work = { ms: 250 };
+		// Both runs start from the same stale login and both try to refresh it. The barrier holds each run at the
+		// refresh until both have captured that login, so the collision happens on every machine, not only when a
+		// sleep lines the runs up. Whichever is second is refused, and has to find the other's login.
+		work = { ms: 250, beforeRefresh: barrier(2) };
 		const [a, b] = await Promise.all([start("race-a"), start("race-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
-		// Exactly one refresh is served and R2 becomes the token OpenAI accepts. Whether the second run also tried
-		// the spent one (refused, then run again or renewed in place) or restored after the first had saved depends
-		// on the interleaving the machine happens to give two overlapping runs, so the refusal and run counts are
-		// ranges; what must never vary is in the assertions below and the kept login at the end.
-		expect(openai.served).toBe(1);
-		expect(openai.valid).toBe("R2");
-		expect(openai.refused).toBeLessThanOrEqual(1);
-		expect(runs).toBeGreaterThanOrEqual(2);
+		expect(openai).toMatchObject({ served: 1, refused: 1, valid: "R2" });
+		// Three runs of Codex in all: one refreshed, one was refused, and was run again with the login that refresh made.
+		expect(runs).toBe(3);
 		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
 		const kept = await vaulted();
 		expect(kept.login.tokens).toEqual({ access_token: "fresh-R2", refresh_token: "R2" });
@@ -464,7 +474,7 @@ describe("muse threads of one person at once", () => {
 	let vault: ForgeVault;
 	/** What the Meta account accepts now: one access token, and the API keys it has minted (a mint doesn't revoke the others). */
 	const meta = { access: "A1", keys: new Set<string>(), minted: 0, mints: 0, refused: 0 };
-	let work: { ms: number; during?: () => Promise<void> } = { ms: 0 };
+	let work: { ms: number; during?: () => Promise<void>; beforeMint?: () => Promise<void> } = { ms: 0 };
 	let running = 0;
 	let peak = 0;
 	let runs = 0;
@@ -493,6 +503,7 @@ describe("muse threads of one person at once", () => {
 			try {
 				const have = parse(new TextDecoder().decode(await ctx.workspace.readFile(AUTH)));
 				if (!meta.keys.has(have.api_key)) {
+					await work.beforeMint?.();
 					if (have.access_token !== meta.access) {
 						meta.refused++;
 						return { stderr: museFixture("expired"), code: 1 };
@@ -551,16 +562,14 @@ describe("muse threads of one person at once", () => {
 	});
 
 	it("lets two runs that both have their key refused each mint another, keeps one login in the vault, and gives the other run that copy", async () => {
-		// The vault's key is one Meta no longer accepts; both runs mint, together.
+		// The vault's key is one Meta no longer accepts; both runs mint, together. The barrier holds each run at
+		// the mint until both have captured the refused key, so both mint on every machine, not only when a sleep
+		// lines them up.
 		await reset({ keys: [] });
-		work = { ms: 250 };
+		work = { ms: 250, beforeMint: barrier(2) };
 		const [a, b] = await Promise.all([start("mint-a"), start("mint-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
-		// Each run mints when it has to; whether both mint or the second finds the first's minted key in the vault
-		// depends on the interleaving, so the mint count is a range (1..2) and the kept login below is the exact part.
-		expect(meta.mints).toBeGreaterThanOrEqual(1);
-		expect(meta.mints).toBeLessThanOrEqual(2);
-		expect(meta.refused).toBe(0);
+		expect(meta).toMatchObject({ mints: 2, refused: 0 });
 		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
 		// One of the two minted keys is kept, over the same sign-in: the token the person signed in with is untouched.
 		const kept = parse((await vaulted()).text);
@@ -635,7 +644,7 @@ describe("antigravity threads of one person at once", () => {
 	let vault: ForgeVault;
 	/** The refresh token Google accepts now, whether it rotates, and how many refreshes it has served and refused. */
 	const google = { refresh: "gr-1", rotate: false, issued: 0, served: 0, refused: 0 };
-	let work: { ms: number; during?: (write: (text: string) => Promise<void>) => Promise<void> } = { ms: 0 };
+	let work: { ms: number; during?: (write: (text: string) => Promise<void>) => Promise<void>; beforeRefresh?: () => Promise<void> } = { ms: 0 };
 	let running = 0;
 	let peak = 0;
 	let runs = 0;
@@ -661,6 +670,7 @@ describe("antigravity threads of one person at once", () => {
 			try {
 				const have = parse(new TextDecoder().decode(await ctx.workspace.readFile(TOKEN)));
 				if (Date.parse(have.expiry) <= NOW) {
+					await work.beforeRefresh?.();
 					if (have.refresh_token !== google.refresh) {
 						google.refused++;
 						return { stdout: antigravityFixture("unauth"), code: 1 };
@@ -720,17 +730,15 @@ describe("antigravity threads of one person at once", () => {
 
 	it("goes on with the vault's login when a rotated refresh token was spent by the other run, and Google never sees a spent token twice", async () => {
 		await reset(antigravityToken({ expiry: STALE }), { rotate: true });
-		// Both runs start from the same stale login; Google rotates the refresh token, so whichever is second is refused, and has to find the other's login.
-		work = { ms: 250 };
+		// Both runs start from the same stale login; Google rotates the refresh token, so whichever is second is
+		// refused, and has to find the other's login. The barrier holds each run at the refresh until both have
+		// captured that login, so the collision happens on every machine, not only when a sleep lines them up.
+		work = { ms: 250, beforeRefresh: barrier(2) };
 		const [a, b] = await Promise.all([start("agy-rot-a"), start("agy-rot-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
-		// One refresh is served and the rotated token is gr-2. Whether the second run also spent the old one
-		// (refused, then run again or renewed in place) or restored after the first had saved is the interleaving's
-		// choice, so refusal and run counts are ranges; Google never serving the spent token is the exact part.
-		expect(google.served).toBe(1);
-		expect(google.refresh).toBe("gr-2");
-		expect(google.refused).toBeLessThanOrEqual(1);
-		expect(runs).toBeGreaterThanOrEqual(2);
+		expect(google).toMatchObject({ served: 1, refused: 1, refresh: "gr-2" });
+		// One refresh, one refusal, and the refused run run again with the login that refresh made.
+		expect(runs).toBe(3);
 		expect(parse((await vaulted()).text)).toMatchObject({ access_token: "ga-2", refresh_token: "gr-2" });
 	});
 

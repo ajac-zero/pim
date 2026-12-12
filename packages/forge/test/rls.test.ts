@@ -72,10 +72,12 @@ describe("row-level security for the Gate's role", () => {
 		// GRANT ON ALL TABLES long past, the new table created with a policy but no privilege, and 0419 not yet applied.
 		await s.pool.query("revoke all on pim_forge.forge_harness_quotas from pim_gate");
 		await s.pool.query("delete from public.pim_schema_migrations where number = 419");
+		const priv = async (what: string) => (await s.pool.query("select has_table_privilege('pim_gate', 'pim_forge.forge_harness_quotas', $1) as ok", [what])).rows[0].ok;
+		// The blanket setup grant above is revoked for this table, so nothing here passes through it.
+		for (const what of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await priv(what), what).toBe(false);
 		const gdb = gate as unknown as Db;
 		await expect(loadHarnessQuota(scopedDb(gdb, "ada"), "ada", "muse")).rejects.toThrow(/permission denied/);
 		expect(await migrate(s.db)).toEqual(["0419_forge_harness_quotas_gate_grant.sql"]);
-		const priv = async (what: string) => (await s.pool.query("select has_table_privilege('pim_gate', 'pim_forge.forge_harness_quotas', $1) as ok", [what])).rows[0].ok;
 		expect(await priv("SELECT")).toBe(true);
 		expect(await priv("INSERT")).toBe(true);
 		expect(await priv("UPDATE")).toBe(true);

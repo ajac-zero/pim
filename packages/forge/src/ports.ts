@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { type OrbClient } from "@pim/coding/orb/types";
 import { type ObjectMetadata, type ObjectStore } from "@pim/contracts/platform";
+import type { HarnessQuotaSnapshot } from "@pim/shared/quota";
 import { type ComputeHandle } from "./compute";
 import { type EventInput } from "./store";
 
@@ -33,6 +34,9 @@ export type TurnResult = {
 	sessionCostUsd?: number | null;
 	sessionUsage?: object | null;
 	sessionId?: string | null;
+	/** The subscription quota read around the turn (`quotaBefore`, `quotaAfter`), for a harness that can be asked (@pim/shared/quota): what the turn consumed is their growth, and `quotaAfter` becomes the person's cached reading. */
+	quotaBefore?: HarnessQuotaSnapshot | null;
+	quotaAfter?: HarnessQuotaSnapshot | null;
 	costUsd?: number;
 	tokensIn?: number;
 	tokensOut?: number;

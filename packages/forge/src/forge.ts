@@ -6,6 +6,7 @@ import { type OrbClient } from "@pim/coding/orb/types";
 import { pageTranscript, transcriptOutput } from "@pim/coding/transcript";
 import type { TranscriptMessage } from "@pim/shared/transcript";
 import { museModelProblem } from "@pim/shared/harnesses";
+import type { HarnessQuotaDelta, HarnessQuotaSnapshot } from "@pim/shared/quota";
 import { type Actor, Authz, assertCapability, assertPushBranch, repoName, type Permission } from "./authz";
 import { resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type QuiesceHandle } from "./compute";
 import { WorkspaceBusyError } from "@pim/coding/workspace/types";
@@ -25,6 +26,7 @@ import { AutosaveError, MAX_DIFF_CHARS, autosaveWorkspace, checkpointWorkspace, 
 import { repoDirOf } from "./git-checkout";
 import { type TestSummary, parseTestSummary } from "@pim/coding/tools/test-results";
 import { grantedPullRequest } from "./pull-request-grant";
+import { loadHarnessQuota } from "./quotas";
 
 export type ForgeConfig = {
 	db: Db;
@@ -62,8 +64,8 @@ export const outpostPoolId = (computerId: string): string => `outpost-${createHa
 /** What a thread is waiting on, as far as anyone honestly knows: capacity (its pool is full), provisioning (its workspace is being made), model or command (a turn is under way; which of the two a harness that does not say leaves `unknown`, never a guess), input (it waits for the person, a login included), or none. */
 export type ThreadWaiting = { kind: "capacity" | "provisioning" | "model" | "command" | "input" | "unknown" | "none" };
 
-/** A thread as a person or an agent reads it: the row without what signs its credentials or says who steps it. */
-export type ThreadView = Omit<ThreadRow, "gatewayNonce" | "leaseHolder"> & { capabilities: ReturnType<typeof capabilitiesOf>; waiting: ThreadWaiting };
+/** A thread as a person or an agent reads it: the row without what signs its credentials or says who steps it. `quota` is the harness's latest subscription reading for the person and `lastQuotaDelta` what its last turn consumed of it, both null for a harness with no quota to ask about. */
+export type ThreadView = Omit<ThreadRow, "gatewayNonce" | "leaseHolder"> & { capabilities: ReturnType<typeof capabilitiesOf>; waiting: ThreadWaiting; quota: HarnessQuotaSnapshot | null; lastQuotaDelta: HarnessQuotaDelta | null };
 
 export type StartRequest = { operationId: string; harness?: Harness; task: string; repo: string; ref?: string; chatId?: string; budgetUsd?: number | null; pool?: string; /** Pins to this sandbox provider's first usable pool instead of naming one. */ provider?: string; /** The model it runs on; required, as { providerId, model } (`provider` is accepted for `providerId`). */ profile?: object; /** A thread of the same person that this one continues from. */ parent?: string; /** Runs on this paired outpost of the actor's (by computer id): the destination is registered idempotently and the placement persisted, so the thread stays on that machine. Never falls back to a hosted pool. */ computerId?: string; /** The outpost connection incarnation captured when the caller scoped to the device; persisted with the placement for the record. Liveness is revalidated by the caller before execution. */ outpostIncarnation?: string };
 export type ThreadDiff = { source: "workspace" | "orb"; diff: string; unpushedOrb: boolean; since: string | null; head: string | null; truncated: boolean; /** Set when the live checkout lacked the requested commit and a capped DB diff fallback was returned instead (partial forensic record, not full recovery). */ fallback?: "stored_diff" };
@@ -401,7 +403,13 @@ export class Forge {
 		const waiting: ThreadWaiting = {
 			kind: t.state === "queued" ? "capacity" : t.state === "provisioning" ? "provisioning" : t.state === "waiting_input" ? "input" : t.state === "running" ? "unknown" : "none",
 		};
-		return { ...t, capabilities: capabilitiesOf(t.harness), waiting };
+		// The harness's subscription as last read for the person, and what this thread's last turn consumed of it.
+		const [quota, last] = await Promise.all([
+			loadHarnessQuota(this.c.db, actor.ownerId, t.harness),
+			this.c.db.query<Row>("select data -> 'quotaDelta' as delta from pim_forge.forge_events where thread_id = $1 and kind = 'model_call' and data -> 'quotaDelta' is not null order by seq desc limit 1", [t.threadId]),
+		]);
+		const lastQuotaDelta = (last.rows[0]?.delta as HarnessQuotaDelta | null | undefined) ?? null;
+		return { ...t, capabilities: capabilitiesOf(t.harness), waiting, quota, lastQuotaDelta: lastQuotaDelta && Array.isArray(lastQuotaDelta.buckets) ? lastQuotaDelta : null };
 	}
 
 	/**

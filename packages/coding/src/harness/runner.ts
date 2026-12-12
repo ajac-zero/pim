@@ -4,7 +4,8 @@ import { parseTestSummary, type TestRun } from "../tools/index";
 import type { Restored } from "../vault/inject";
 import { harnessEnv } from "../vault/inject";
 import { type Workspace, WorkspaceFileError, workspaceRoot } from "../workspace/types";
-import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn, HarnessUsage } from "./types";
+import { runHarnessQuotaProbe } from "./quota";
+import type { CliHarness, HarnessEvent, HarnessFiles, HarnessQuotaSnapshot, HarnessTurn, HarnessUsage } from "./types";
 
 /**
  * Runs one turn of a CLI harness (./types.ts) in a coding thread's
@@ -117,6 +118,10 @@ export type RunResult = {
 	readonly usage: HarnessUsage;
 	/** The session's whole usage so far, from a CLI that reports only that (`usage` events); null from one that doesn't. */
 	readonly sessionUsage: HarnessUsage | null;
+	/** The subscription quota read just before the turn, from a CLI that can be asked (./types.ts `quota`); null when it has none or the reading failed. */
+	readonly quotaBefore: HarnessQuotaSnapshot | null;
+	/** The subscription quota read just after the turn, before the login is written back and removed; null likewise. The turn's consumption is the growth from `quotaBefore` to this. */
+	readonly quotaAfter: HarnessQuotaSnapshot | null;
 	readonly model: string | null;
 	readonly lines: number;
 };
@@ -286,6 +291,9 @@ export class HarnessRunner {
 			retry: null as string | null,
 			exit: null as { code: number | null; signal?: string; timedOut?: boolean } | null,
 			lines: record.lines,
+			// The subscription allowance around the turn (see RunResult), read with the login in place.
+			quotaBefore: null as HarnessQuotaSnapshot | null,
+			quotaAfter: null as HarnessQuotaSnapshot | null,
 		};
 
 		const handle = async (events: readonly HarnessEvent[]) => {
@@ -354,8 +362,11 @@ export class HarnessRunner {
 		};
 
 		const startedAt = Date.now();
+		// The environment the CLI runs with, its login already in the workspace and its key when it signs in with one: a quota probe runs with the same (./quota.ts).
+		const env = { HOME: home, ...harnessEnv(harness.id, home), ...harness.env, ...harness.homeEnv?.(home), ...(auth.mode === "env" ? auth.env : {}) };
+		const probeQuota = () => runHarnessQuotaProbe(harness, workspace, env, { secrets, signal: this.#controller.signal });
+		if (!this.#aborted) seen.quotaBefore = await probeQuota().catch(() => null);
 		if (!this.#aborted) {
-			const env = { HOME: home, ...harnessEnv(harness.id, home), ...harness.env, ...harness.homeEnv?.(home), ...(auth.mode === "env" ? auth.env : {}) };
 			const grace = this.#deps.graceMs ?? INTERRUPT_GRACE_MS;
 			// The turn's own time limit, only when the thread has one.
 			const timer =
@@ -415,6 +426,8 @@ export class HarnessRunner {
 						}),
 					);
 				}
+				// The allowance after the turn, read while the login is still in the workspace (the write-back that removes it is in `run`'s finally): what the turn consumed is the growth from `quotaBefore`.
+				if (!this.#aborted) seen.quotaAfter = await probeQuota().catch(() => null);
 			} finally {
 				clearTimeout(timer);
 				clearTimeout(stall);
@@ -425,8 +438,8 @@ export class HarnessRunner {
 			}
 		}
 
-		const { sessionId, model, result, authFailed, stderr, exit, sessionUsage, lines: count } = seen;
-		const ended = (reason: RunFailure, detail: string): RunResult => ({ status: "unanswered", reason, detail, sessionId, sessionCostUsd: result?.sessionCostUsd ?? null, usage: sum(usage), sessionUsage, model, lines: count });
+		const { sessionId, model, result, authFailed, stderr, exit, sessionUsage, quotaBefore, quotaAfter, lines: count } = seen;
+		const ended = (reason: RunFailure, detail: string): RunResult => ({ status: "unanswered", reason, detail, sessionId, sessionCostUsd: result?.sessionCostUsd ?? null, usage: sum(usage), sessionUsage, quotaBefore, quotaAfter, model, lines: count });
 		const how = exit === null ? "ended without an exit" : exit.code === null ? "was killed" : `exited ${exit.code}`;
 		if (this.#aborted) return ended("aborted", "Stopped");
 		if (this.#timedOut) return ended("timeout", `The turn ran out of time after ${Math.round((timeoutMs ?? 0) / 60_000)} minutes`);
@@ -440,7 +453,7 @@ export class HarnessRunner {
 			return ended("login_required", `${harness.name} isn't signed in: connect it again`);
 		}
 		if (result) {
-			if (result.ok) return { status: "done", sessionId, sessionCostUsd: result.sessionCostUsd, usage: sum(usage), sessionUsage, model, lines: count };
+			if (result.ok) return { status: "done", sessionId, sessionCostUsd: result.sessionCostUsd, usage: sum(usage), sessionUsage, quotaBefore, quotaAfter, model, lines: count };
 			if (result.reason === "budget") return ended("budget", "The turn reached its budget");
 			if (result.reason === "max_turns") return ended("max_turns", "The turn reached its most steps");
 			const said = [...result.errors, result.text ?? ""].join("\n").trim();
@@ -524,6 +537,8 @@ export async function recoverRun(deps: Pick<RunnerDeps, "harness" | "workspace" 
 		sessionCostUsd: null,
 		usage: NO_USAGE,
 		sessionUsage: null,
+		quotaBefore: null,
+		quotaAfter: null,
 		model: null,
 		lines: record.lines,
 	};

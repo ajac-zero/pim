@@ -96,16 +96,20 @@ export class CodingVault {
 	async loadApiKey(userId: string, harness: ApiKeyHarness): Promise<string | null> {
 		if (!isApiKeyHarness(harness)) throw new Error("No such coding harness API key");
 		const entry = apiKeyEntry(harness);
-		const record = await this.backend.read(userId, entry);
-		if (record.sealed === null) return null;
-		try {
-			const key = new TextDecoder().decode(await openBlob(await this.key(), { userId, harness: entry }, record.sealed));
-			return apiKeyProblem(harness, key) === null ? key : null;
-		} catch (error) {
-			if (!(error instanceof VaultUnreadableError)) throw error;
-			console.warn(JSON.stringify({ event: "pim.coding.vault_unreadable", user: userId, harness, version: record.version, error: error.name }));
-			return null;
+		// A key kept before the harness took a login of its own sits in the harness's own entry, sealed under its name: it is still the person's key until a login or a new key replaces it.
+		const entries = entry === harness ? [entry] : [entry, harness];
+		for (const each of entries) {
+			const record = await this.backend.read(userId, each);
+			if (record.sealed === null) continue;
+			try {
+				const key = new TextDecoder().decode(await openBlob(await this.key(), { userId, harness: each }, record.sealed));
+				if (apiKeyProblem(harness, key) === null) return key;
+			} catch (error) {
+				if (!(error instanceof VaultUnreadableError)) throw error;
+				console.warn(JSON.stringify({ event: "pim.coding.vault_unreadable", user: userId, harness: each, version: record.version, error: error.name }));
+			}
 		}
+		return null;
 	}
 
 	/**

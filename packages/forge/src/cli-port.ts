@@ -161,7 +161,7 @@ export class CliTurnPort implements TurnPort {
 			if (prepared.status === "busy") return { outcome: "busy", detail: `Another of your coding threads is running ${cli.name}; this one starts when it ends` };
 			if (prepared.status === "login_required") return { outcome: "login_required", detail: `Connect ${cli.name} with ${cli.login && cli.apiKeyEnv ? "your subscription or API key" : cli.apiKeyEnv ? "your API key" : "your subscription"}, then continue the thread` };
 			const before = { costUsd: sess ? Number(sess.cost_usd) : 0, usage: sess?.usage ?? null };
-			const r = await runner.run({ prompt: turn.prompt, sessionId, resume: turn.resume, maxBudgetUsd: cli.reportsCost ? turn.maxBudgetUsd : null, model: cliModel(thread.profile), effort: cliEffort(thread.profile), instructions: [this.d.instructions ?? forgeInstructions(), (() => { const e = (thread.provisioning as { environment?: CodingEnvironment } | null)?.environment; return e && Array.isArray(e.toolchains) ? environmentBrief(e) : null; })()].filter(Boolean).join("\n\n"), sessionBefore: before }, null).catch((error): RunResult => ({ status: "unanswered", reason: "harness_error", detail: String(error instanceof Error ? error.message : error).slice(0, 500), sessionId: null, sessionCostUsd: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessionUsage: null, model: null, lines: 0 }));
+			const r = await runner.run({ prompt: turn.prompt, sessionId, resume: turn.resume, maxBudgetUsd: cli.reportsCost ? turn.maxBudgetUsd : null, model: cliModel(thread.profile), effort: cliEffort(thread.profile), instructions: [this.d.instructions ?? forgeInstructions(), (() => { const e = (thread.provisioning as { environment?: CodingEnvironment } | null)?.environment; return e && Array.isArray(e.toolchains) ? environmentBrief(e) : null; })()].filter(Boolean).join("\n\n"), sessionBefore: before }, null).catch((error): RunResult => ({ status: "unanswered", reason: "harness_error", detail: String(error instanceof Error ? error.message : error).slice(0, 500), sessionId: null, sessionCostUsd: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessionUsage: null, quotaBefore: null, quotaAfter: null, model: null, lines: 0 }));
 			return this.map(r, sess && sess.session_id === r.sessionId ? before : { costUsd: 0, usage: null });
 		} finally {
 			turn.signal.removeEventListener("abort", onAbort);
@@ -172,7 +172,7 @@ export class CliTurnPort implements TurnPort {
 	private map(r: RunResult, before: { costUsd: number; usage: any }): TurnResult {
 		const cost = r.sessionCostUsd === null ? 0 : Math.max(0, r.sessionCostUsd - before.costUsd);
 		const grown = r.sessionUsage ? { input: Math.max(0, r.sessionUsage.input - (before.usage?.input ?? 0)), output: Math.max(0, r.sessionUsage.output - (before.usage?.output ?? 0)) } : r.usage;
-		const base = { sessionId: r.sessionId, costUsd: cost, tokensIn: grown.input, tokensOut: grown.output, sessionCostUsd: r.sessionCostUsd, sessionUsage: r.sessionUsage, detail: r.detail ?? null };
+		const base = { sessionId: r.sessionId, costUsd: cost, tokensIn: grown.input, tokensOut: grown.output, sessionCostUsd: r.sessionCostUsd, sessionUsage: r.sessionUsage, quotaBefore: r.quotaBefore, quotaAfter: r.quotaAfter, detail: r.detail ?? null };
 		if (r.status === "done") return { ...base, outcome: "completed" };
 		switch (r.reason) {
 			case "interrupted":

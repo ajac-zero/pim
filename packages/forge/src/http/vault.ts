@@ -4,6 +4,7 @@ import { CapabilityUnavailableError, ForgeError } from "../errors";
 import { type GiteaConnection } from "../gitea";
 import { type Authenticate, type Handler, guarded, json, match, notGuest, readJson } from "./common";
 import { HARNESSES, isApiKeyHarness, isHarness, isLoginHarness } from "@pim/shared/harnesses";
+import type { HarnessQuotaSnapshot } from "@pim/shared/quota";
 import { validLoginCode } from "@pim/coding/harness/login";
 import type { VaultStatus } from "@pim/coding/vault/store";
 
@@ -15,14 +16,32 @@ export interface LoginFlows {
 	submitCode(ownerId: string, harness: string, code: string): Promise<unknown>;
 }
 
-/** Only what the API may say of an entry: not its version, and not even an API key's length; for a harness with a login and a key, which of them is connected. */
-const publicStatus = ({ harness, connected, updatedAt, byteLength, method }: VaultStatus) => ({ harness, connected, updatedAt, byteLength: isApiKeyHarness(harness) ? null : byteLength, ...(method ? { method } : {}) });
+/** Reading a harness's subscription quota on demand, in a short-lived workspace (`../quota-refresh`): the answer replaces the cached reading the vault reports. */
+export interface QuotaRefresh {
+	refresh(ownerId: string, harness: string, computerId?: string): Promise<{ harness: string; quota: HarnessQuotaSnapshot | null }>;
+}
+
+/** Only what the API may say of an entry: not its version, and not even an API key's length; for a harness with a login and a key, which of them is connected; and the subscription quota last read for it, when one was. */
+const publicStatus = ({ harness, connected, updatedAt, byteLength, method }: VaultStatus, quota?: HarnessQuotaSnapshot | null) => ({
+	harness,
+	connected,
+	updatedAt,
+	byteLength: isApiKeyHarness(harness) ? null : byteLength,
+	...(method ? { method } : {}),
+	...(quota ? { quota } : {}),
+});
 
 /** `vault` may be a function of the owner, for a process that reads under row-level security (the vault's table is owner-scoped). */
 export function codingVault(d: {
 	vault: ForgeVault | ((ownerId: string) => ForgeVault);
 	authenticate: Authenticate;
 	login?: LoginFlows;
+	/** Reading a harness's subscription quota on demand; without it the refresh route answers 503. */
+	quotaRefresh?: QuotaRefresh;
+	/** The person's cached quota readings (`forge_harness_quotas`), by harness: what the vault reports beside each harness's status. */
+	quotas?: (ownerId: string) => Promise<Record<string, HarnessQuotaSnapshot>>;
+	/** Forgets a harness's cached quota reading, as a disconnect does. */
+	clearQuota?: (ownerId: string, harness: string) => Promise<void>;
 	/** After a harness is connected (a key saved or a sign-in finished): the person's threads that waited for it go on. */
 	connected?: (ownerId: string, harness: string) => Promise<void>;
 }): Handler {
@@ -32,8 +51,12 @@ export function codingVault(d: {
 		return guarded(async () => {
 			const { actor } = notGuest(await d.authenticate(req));
 			const vault = typeof d.vault === "function" ? d.vault(actor.ownerId) : d.vault;
-			const status = async (harness: string) => publicStatus((await vault.status(actor.ownerId)).find((s) => s.harness === harness)!);
-			if (match("/api/coding/vault", path) && req.method === "GET") return json(200, { harnesses: (await vault.status(actor.ownerId)).map(publicStatus), supported: HARNESSES });
+			const quotas = async (): Promise<Record<string, HarnessQuotaSnapshot>> => (d.quotas ? await d.quotas(actor.ownerId).catch(() => ({} as Record<string, HarnessQuotaSnapshot>)) : {});
+			const status = async (harness: string) => publicStatus((await vault.status(actor.ownerId)).find((s) => s.harness === harness)!, (await quotas())[harness]);
+			if (match("/api/coding/vault", path) && req.method === "GET") {
+				const cached = await quotas();
+				return json(200, { harnesses: (await vault.status(actor.ownerId)).map((s) => publicStatus(s, cached[s.harness])), supported: HARNESSES });
+			}
 			const m = match("/api/coding/vault/:harness/:what/:more", path) ?? match("/api/coding/vault/:harness/:what", path) ?? match("/api/coding/vault/:harness", path);
 			if (!m) throw new ForgeError("not_found", "No such vault route");
 			const harness = String(m.harness);
@@ -59,11 +82,17 @@ export function codingVault(d: {
 					}
 				}
 				case "DELETE": {
-					// A running sign-in goes with it.
+					// A running sign-in goes with it, and the quota reading that described the sign-in is forgotten with it.
 					if (d.login && isLoginHarness(harness)) await d.login.cancel(actor.ownerId, harness).catch(() => {});
 					await vault.delete(actor.ownerId, harness);
+					await d.clearQuota?.(actor.ownerId, harness).catch(() => {});
 					console.info(JSON.stringify({ event: "pim.coding.vault_disconnected", user: actor.ownerId, harness }));
 					return json(200, await status(harness));
+				}
+				case "POST quota/refresh": {
+					if (!d.quotaRefresh) throw new CapabilityUnavailableError("coding:login", "this deployment has no harness quota reading workspace");
+					const b = await readJson(req, 4096).catch(() => ({} as Record<string, unknown>));
+					return json(200, await d.quotaRefresh.refresh(actor.ownerId, harness, typeof b.computerId === "string" && b.computerId ? b.computerId : undefined));
 				}
 				case "DELETE login":
 					return json(200, await flows().cancel(actor.ownerId, harness));

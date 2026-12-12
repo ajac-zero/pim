@@ -1,60 +1,176 @@
 import type { AssistantMessage, JsonObject, TextContent, ThinkingContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { HARNESS_HOME } from "../vault/inject";
-import type { CliHarness, HarnessEvent, HarnessFiles, HarnessParser, HarnessTurn, HarnessUsage } from "./types";
+import { isQuotaObject, quotaJson, quotaNum, quotaStr, quotaTime } from "./quota";
+import type { CliHarness, HarnessEvent, HarnessFiles, HarnessParser, HarnessQuotaSnapshot, HarnessTurn, HarnessUsage } from "./types";
 
 /**
  * Mistral Vibe (`mistral-vibe`): Mistral's `vibe` CLI, unmodified, run
  * headless with `--output streaming`, which prints each entry of the
  * session's history as it is completed, one JSON object a line. It signs in
- * with the person's own Mistral API key, which the runner puts in
- * `MISTRAL_API_KEY` (./auth.ts). What a run cost, and its tokens, Vibe
- * writes only to `export.json` in its `--output-dir`, which the parser reads
- * once the CLI has exited (`finish`).
+ * two ways (./auth.ts): with the person's Mistral account subscription,
+ * through its own OIDC sign-in (the login below, an RFC 8628 device flow
+ * whose tokens the file store keeps under `VIBE_HOME`), drawing on the
+ * Vibe plan's allowance; or with their own Mistral API key, which the
+ * runner puts in `MISTRAL_API_KEY` and which draws on the API budget
+ * instead. A login wins when the person has both, as Muse Code's does.
+ * What a run cost, and its tokens, Vibe writes only to `export.json` in
+ * its `--output-dir`, which the parser reads once the CLI has exited
+ * (`finish`); what the subscription has left, the quota probe reads from
+ * Mistral's billing API (./quota.ts).
  *
  * The repository is untrusted. Vibe loads a project's `.vibe/` config (its
  * MCP servers, hooks, agents, skills and prompts), its `.agents/` skills and
  * its AGENTS.md only for a trusted folder, and a headless run trusts none it
  * isn't told to (`--trust`), so the checkout is never trusted. What the
  * agent could leave outside the checkout for a later turn is kept out too:
- * every run gets a new `VIBE_HOME`, holding only Pim's instructions, and
  * MCP servers, Mistral's connectors, subagents and skills of the person's
- * own are off, by environment variables that override any config file.
- * Sessions are kept apart from that home (`session_logging.save_dir`), so
- * a later turn resumes them.
+ * own are off, by environment variables that override any config file, and
+ * the only files of the person's own that a run's home holds are the
+ * subscription tokens the vault keeps (and Pim's instructions, rewritten
+ * in it each run). Sessions are kept apart from that home
+ * (`session_logging.save_dir`), so a later turn resumes them.
  *
  * Permissions: the workspace is a gVisor sandbox of the thread's own, with
- * an egress allowlist and no credential but the API key, and the work is
+ * an egress allowlist and no credential but the sign-in, and the work is
  * reviewed as a diff before anything is pushed. So every tool call is
  * approved (`--auto-approve`), as Claude Code's and Codex's are; without
  * it, a headless run denies every call that would ask, since nobody can.
  *
- * Checked against Vibe 3.1.0 (../../../docs/coding-vibe.md).
+ * Checked against Vibe 3.2.3 (../../../docs/coding-vibe.md).
  */
 
 /** Where the repository is checked out, which Vibe works in. */
 
-/** Where Vibe keeps its sessions across turns: its home is new each run. */
+/** Where Vibe keeps its sessions across turns: apart from its home, so a later turn resumes them. */
 export const VIBE_SESSIONS = `${HARNESS_HOME}/.vibe-sessions`;
 
 /**
- * A turn's own directory: Vibe's home for the run (`home/`), the prompt, and
- * the output directory (`out/`). Named by the turn's session, so the
- * turn's process is found by it (`signalCommand`).
+ * A turn's own directory: the prompt file and the output directory (`out/`).
+ * Named by the turn's session, so the turn's process is found by it
+ * (`signalCommand`). Vibe's home itself is the vault-kept one (`VIBE_HOME`,
+ * ../vault/inject): the subscription tokens restored into it are the ones
+ * the run signs in with, and what it refreshes there is what is kept.
  */
 export const vibeRunDir = (sessionId: string, home = HARNESS_HOME) => `${home}/.pim-vibe/${sessionId.replace(/[^\w-]/g, "_")}`;
 
 /**
  * Makes the run's directory anew and starts Vibe in it: `$1` is the
- * directory, `$2` Pim's instructions, which go in the new home's AGENTS.md
- * (Vibe's "user-level instructions", added to its own system prompt), and
- * `$3` the prompt, read from a file so no prompt is ever read as a flag.
- * `exec`, so the process signalled is Vibe's own.
+ * directory, `$2` Pim's instructions, which go in the home's AGENTS.md
+ * (Vibe's "user-level instructions", added to its own system prompt; the
+ * home is `VIBE_HOME` in the environment, made here for a workspace with
+ * no sign-in restored into it yet), and `$3` the prompt, read from a file
+ * so no prompt is ever read as a flag. `exec`, so the process signalled
+ * is Vibe's own.
  */
-const START = 'd=$1 && rm -rf "$d" && mkdir -p "$d/home" && printf \'%s\\n\' "$2" > "$d/home/AGENTS.md" && printf \'%s\' "$3" > "$d/prompt.md" && shift 3 && VIBE_HOME="$d/home" exec "$@"';
+const START = 'd=$1 && rm -rf "$d" && mkdir -p "$d" "$VIBE_HOME" && printf \'%s\\n\' "$2" > "$VIBE_HOME/AGENTS.md" && printf \'%s\' "$3" > "$d/prompt.md" && shift 3 && exec "$@"';
 
 /** What Vibe is told besides Pim's instructions: the checkout isn't trusted, so it hasn't read the repository's AGENTS.md itself. */
 const UNTRUSTED =
 	"The repository's own AGENTS.md files and .vibe/ configuration aren't loaded for you, since the checkout isn't trusted. Read the AGENTS.md files that apply to your work before you change anything.";
+
+/**
+ * Runs Mistral Vibe's own OIDC device-code sign-in non-interactively: it
+ * drives `vibe-app-server` over stdio JSON-RPC (`initialize`, then
+ * `setup/oidc-start` with the device flow — `VIBE_CLI_OIDC_FLOW=device` in
+ * the environment — polling `setup/oidc-poll` until the person has signed
+ * in), prints the page and code for Pim to relay, and exits 0 once Vibe has
+ * saved the sign-in in its file token store (`VIBE_TOKEN_STORE=file`), so
+ * no OS keychain is ever asked. The interactive wizard (`vibe --setup`)
+ * draws its device screen on a terminal Pim cannot relay; the app-server's
+ * setup calls are the same flow without the drawing. Node drives it (Node
+ * is in every workspace). It prints no token: only the page and the code.
+ */
+const VIBE_LOGIN_SCRIPT = [
+	"const { spawn } = require('node:child_process');",
+	"const child = spawn('vibe-app-server', [], { stdio: ['pipe', 'pipe', 'pipe'] });",
+	"child.stdin.on('error', () => {});",
+	"let buffer = '', attemptId = null, printed = false, finished = false, deadline = Date.now() + 15 * 60 * 1000;",
+	"const finish = (code) => { if (finished) return; finished = true; try { child.kill(); } catch {} process.exit(code); };",
+	"const send = (message) => child.stdin.write(JSON.stringify(message) + '\\n');",
+	"child.stdout.setEncoding('utf8');",
+	"const poll = () => send({ jsonrpc: '2.0', id: 3, method: 'setup/oidc-poll', params: { attemptId } });",
+	"child.stdout.on('data', (chunk) => {",
+	"  buffer += chunk;",
+	"  let at;",
+	"  while ((at = buffer.indexOf('\\n')) >= 0) {",
+	"    const line = buffer.slice(0, at).trim(); buffer = buffer.slice(at + 1);",
+	"    if (!line) continue;",
+	"    let message; try { message = JSON.parse(line); } catch { continue; }",
+	"    if (message.id === 1) {",
+	"      if (message.error || !message.result) { finish(1); return; }",
+	"      send({ jsonrpc: '2.0', method: 'initialized', params: {} });",
+	"      send({ jsonrpc: '2.0', id: 2, method: 'setup/oidc-start', params: { flow: 'device' } });",
+	"    } else if (message.id === 2) {",
+	"      if (message.error || !message.result || !message.result.attemptId) { finish(1); return; }",
+	"      attemptId = message.result.attemptId;",
+	"      poll();",
+	"    } else if (message.id === 3) {",
+	"      const pollResult = message.result;",
+	"      if (message.error || !pollResult) { finish(1); return; }",
+	"      if ((pollResult.verificationUri || pollResult.verificationUriComplete) && pollResult.userCode && !printed) {",
+	"        printed = true;",
+	"        if (pollResult.expiresIn) deadline = Date.now() + Math.min(20 * 60, Math.max(60, pollResult.expiresIn) + 30) * 1000;",
+	"        process.stdout.write('Open this page to sign in: ' + (pollResult.verificationUriComplete || pollResult.verificationUri) + '\\n');",
+	"        process.stdout.write('Enter this code: ' + pollResult.userCode + '\\n');",
+	"      }",
+	"      if (pollResult.status === 'completed') { finish(0); return; }",
+	"      if (pollResult.status === 'failed') { process.stderr.write(String(pollResult.detail || 'sign-in failed') + '\\n'); finish(1); return; }",
+	"      if (Date.now() > deadline) { finish(1); return; }",
+	"      setTimeout(poll, 2000);",
+	"    }",
+	"  }",
+	"});",
+	"child.on('error', () => finish(1));",
+	"child.on('exit', () => finish(1));",
+	"send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'pim', version: '1.0.0', entrypoint: 'unknown' } } });",
+].join("\n");
+
+/**
+ * Reads what a subscription or API key has left from Mistral's billing API
+ * (`/v1/billing/budget` and `/v1/billing/subscription`) and prints both
+ * answers as one JSON line for the parser. The credential is the person's
+ * own, already in the workspace: `MISTRAL_API_KEY` when signed in with a
+ * key, else the ID token of the subscription sign-in in the file token
+ * store, refreshed once through the issuer when it has expired. Nothing
+ * but the two billing answers is printed.
+ */
+const VIBE_QUOTA_SCRIPT = [
+	"const fs = require('node:fs');",
+	"const path = require('node:path');",
+	"async function credential() {",
+	"  if (process.env.MISTRAL_API_KEY) return process.env.MISTRAL_API_KEY;",
+	"  try {",
+	"    const home = process.env.VIBE_HOME || '';",
+	"    const raw = JSON.parse(fs.readFileSync(path.join(home, 'oidc_tokens.json'), 'utf8'));",
+	"    const entry = raw.entries && raw.entries['cli-oidc:v1:tokens'];",
+	"    const tokens = entry ? JSON.parse(entry) : null;",
+	"    if (!tokens) return null;",
+	"    let token = tokens.id_token || tokens.access_token || null;",
+	"    const expired = tokens.id_token_expires_at && tokens.id_token_expires_at * 1000 < Date.now() + 60000;",
+	"    if (tokens.refresh_token && (!token || expired)) {",
+	"      try {",
+	"        const discovery = await (await fetch('https://auth.mistral.ai/.well-known/openid-configuration', { signal: AbortSignal.timeout(4000) })).json();",
+	"        const form = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: tokens.client_id || '829da7e7-628f-4795-829a-8cca609c76d4' });",
+	"        const refreshed = await fetch(discovery.token_endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(4000) });",
+	"        if (refreshed.ok) { const body = await refreshed.json(); token = body.id_token || body.access_token || token; }",
+	"      } catch {}",
+	"    }",
+	"    return token;",
+	"  } catch { return null; }",
+	"}",
+	"(async () => {",
+	"  const token = await credential();",
+	"  if (!token) process.exit(1);",
+	"  const get = async (suffix) => {",
+	"    try {",
+	"      const response = await fetch('https://api.mistral.ai/v1' + suffix, { headers: { authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(4000) });",
+	"      return response.ok ? await response.json() : null;",
+	"    } catch { return null; }",
+	"  };",
+	"  const [budget, subscription] = await Promise.all([get('/billing/budget'), get('/billing/subscription')]);",
+	"  process.stdout.write(JSON.stringify({ budget, subscription }) + '\\n');",
+	"})();",
+].join("\n");
 
 /** The CLI's flags that are the same every turn: streaming JSON, and every tool call approved. */
 export const VIBE_FLAGS: readonly string[] = ["--output", "streaming", "--auto-approve"];
@@ -88,10 +204,14 @@ export const mistralVibe: CliHarness = {
 	},
 	parser: (turn) => new VibeStreamParser(turn),
 	reportsCost: true,
+	// What the subscription (or the key's API budget) has left, from Mistral's billing API with the sign-in already in the workspace: no model turn.
+	quota: { command: ["node", "-e", VIBE_QUOTA_SCRIPT], timeoutMs: 10_000, parse: parseMistralVibeQuota },
 	shellTool: "file_system.bash",
-	// Only what a run needs: the model's API. These override any config file, the person's or one the agent wrote.
+	// Only what a run needs: the model's API, and the subscription's file-backed tokens (never an OS keychain, which a headless workspace cannot answer), signed in by device code when asked. These override any config file, the person's or one the agent wrote.
 	env: {
 		VIBE_SESSION_LOGGING__SAVE_DIR: VIBE_SESSIONS,
+		VIBE_TOKEN_STORE: "file",
+		VIBE_CLI_OIDC_FLOW: "device",
 		VIBE_ENABLE_MCP: "false",
 		VIBE_ENABLE_CONNECTORS: "false",
 		VIBE_ENABLE_SUBAGENTS: "false",
@@ -104,8 +224,26 @@ export const mistralVibe: CliHarness = {
 		VIBE_ENABLE_NOTIFICATIONS: "false",
 	},
 	homeEnv: (home) => ({ VIBE_SESSION_LOGGING__SAVE_DIR: `${home}/.vibe-sessions` }),
-	// The model's API. Vibe also asks chat.mistral.ai for an organization's managed config, which the allowlist refuses; it goes on without.
-	egress: ["api.mistral.ai"],
+	// The model's API and the subscription sign-in's issuer. Vibe also asks chat.mistral.ai for an organization's managed config, which the allowlist refuses; it goes on without.
+	egress: ["api.mistral.ai", "auth.mistral.ai"],
+	// The subscription sign-in, through Vibe's own app-server (VIBE_LOGIN_SCRIPT above): it prints the page and the code, polls until the person has signed in, and exits 0 with the tokens saved in the file store.
+	login: {
+		mode: "device_code",
+		command: ["node", "-e", VIBE_LOGIN_SCRIPT],
+		authorizationUrl(output: string): string | null {
+			const labelled = /Open this page to sign in:\s*(https:\/\/[^\s"'<>]+)/.exec(plain(output));
+			if (labelled) return labelled[1]!;
+			for (const [url] of plain(output).matchAll(/https:\/\/[^\s"'<>]+/g)) {
+				try {
+					if (new URL(url).hostname === "auth.mistral.ai") return url;
+				} catch {}
+			}
+			return null;
+		},
+		userCode(output: string): string | null {
+			return /Enter this code:\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)/.exec(plain(output))?.[1] ?? null;
+		},
+	},
 	// Each run's output directory is on Vibe's command line, named by the session the turn started with.
 	signalCommand: (sessionId, signal, home) => ["pkill", `-${signal}`, "-f", `${vibeRunDir(sessionId, home)}/out`],
 	apiKeyEnv: "MISTRAL_API_KEY",
@@ -123,8 +261,50 @@ const SETTLED = ["completed", "failed", "cancelled", "skipped"];
 /** Approval answers that refused a tool call. */
 const REFUSED = ["deny", "cancel_turn"];
 
-/** What a run that couldn't reach the model for its key says, with `config_error`: a key Mistral refused, or none. */
-const KEY_FAILURE = /invalid api key|missing mistral_api_key/i;
+/** What a run that couldn't reach the model for its sign-in says, with `config_error`: a key Mistral refused, none, or a subscription sign-in Mistral no longer accepts. */
+const KEY_FAILURE = /invalid api key|missing mistral_api_key|oidc.*(?:expired|invalid|failed)|sign[ -]?in required|not authenticated/i;
+
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const plain = (output: string) => output.replace(ANSI, "");
+
+/** One monthly budget as a quota bucket: how much of it is used, its limit and currency, and when it resets. Amounts are rounded to cents, as the API's own floats are not exact. */
+function vibeBudgetBucket(id: string, label: string, detail: unknown, currency: string | null): HarnessQuotaSnapshot["buckets"][number] | null {
+	if (!isQuotaObject(detail)) return null;
+	const usedPercent = quotaNum(detail.usage_percentage ?? detail.usagePercentage ?? detail.used_percent ?? detail.usedPercent);
+	if (usedPercent === null) return null;
+	const used = Math.max(0, usedPercent);
+	const limit = quotaNum(detail.initial_budget ?? detail.initialBudget ?? detail.limit);
+	const amount = quotaNum(detail.used) ?? (limit !== null ? Math.round(((limit * used) / 100) * 100) / 100 : null);
+	return {
+		id,
+		label,
+		window: "monthly",
+		usedPercent: used,
+		remainingPercent: Math.max(0, 100 - used),
+		resetsAt: quotaTime(detail.reset_at ?? detail.resetAt ?? detail.resets_at),
+		used: amount,
+		limit,
+		currency: quotaStr(detail.currency) ?? currency,
+	};
+}
+
+/**
+ * Reads the billing answers the probe printed: the plan's name and its two
+ * monthly budgets — the Vibe subscription's allowance and the API budget a
+ * key draws on — each with how much is used and when it resets. A budget
+ * Mistral didn't answer (a member without the usage permission, a platform
+ * that serves no billing) is simply absent. Null when neither answered.
+ */
+export function parseMistralVibeQuota(output: string, capturedAt: string): HarnessQuotaSnapshot | null {
+	const root = quotaJson(output);
+	if (!isQuotaObject(root)) return null;
+	const budget = isQuotaObject(root.budget) ? root.budget : root;
+	const subscription = isQuotaObject(root.subscription) ? root.subscription : {};
+	const currency = quotaStr(budget.currency);
+	const buckets = [vibeBudgetBucket("vibe_budget", "Vibe budget", budget.vibe_budget, currency), vibeBudgetBucket("api_budget", "API budget", budget.api_budget, currency)].filter((bucket): bucket is NonNullable<typeof bucket> => bucket !== null);
+	if (!buckets.length) return null;
+	return { harness: "mistral-vibe", plan: quotaStr(subscription.plan_name) ?? quotaStr(subscription.planName) ?? quotaStr(budget.plan_name), capturedAt, buckets };
+}
 
 /**
  * Reads Vibe's `--output streaming`, one history entry a line: `message`

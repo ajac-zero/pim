@@ -30,6 +30,32 @@ export function brief(t: Omit<ThreadView, "capabilities"> & { capabilities?: Thr
 	const pool = t.placement?.pool ?? "";
 	// Null for a harness that reports no cost (Codex, Amp): its spend is unmetered, not $0.
 	const unmetered = t.capabilities?.cost === "tokens-only" || (t.harness === "amp" && t.spentUsd === 0);
+	// What is left of the subscription (and, for Mistral Vibe, of its budgets), and what the last turn used of it: the meaningful measure for a harness whose dollars are unmetered.
+	const quota = t.quota
+		? {
+				plan: t.quota.plan ?? null,
+				captured_at: t.quota.capturedAt,
+				buckets: t.quota.buckets.map((b) => ({
+					id: b.id,
+					...(b.group ? { group: b.group } : {}),
+					label: b.label,
+					...(b.window ? { window: b.window } : {}),
+					used_percent: b.usedPercent,
+					remaining_percent: b.remainingPercent,
+					...(b.resetsAt ? { resets_at: b.resetsAt } : {}),
+					...(b.used != null ? { used: b.used } : {}),
+					...(b.limit != null ? { limit: b.limit } : {}),
+					...(b.currency ? { currency: b.currency } : {}),
+				})),
+				...(t.quota.resetCredits?.length ? { reset_credits: t.quota.resetCredits.map((c) => ({ title: c.title, ...(c.expiresAt ? { expires_at: c.expiresAt } : {}) })) } : {}),
+			}
+		: null;
+	const lastTurnQuota = t.lastQuotaDelta
+		? {
+				shared_overlap: t.lastQuotaDelta.sharedOverlap,
+				buckets: t.lastQuotaDelta.buckets.map((b) => ({ id: b.id, used_percent: b.usedPercent, ...(b.used != null ? { used: b.used } : {}), ...(b.reset ? { reset: true } : {}) })),
+			}
+		: null;
 	const environment = (t.provisioning as { environment?: object } | null)?.environment;
 	return {
 		thread_id: t.threadId,
@@ -53,6 +79,8 @@ export function brief(t: Omit<ThreadView, "capabilities"> & { capabilities?: Thr
 		...(environment ? { environment } : {}),
 		spent_usd: unmetered ? null : Number(t.spentUsd.toFixed(4)),
 		budget_usd: t.budgetUsd,
+		...(quota ? { quota } : {}),
+		...(lastTurnQuota ? { last_turn_quota: lastTurnQuota } : {}),
 	};
 }
 

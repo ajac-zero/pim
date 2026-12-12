@@ -1,5 +1,8 @@
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Harness } from "@pim/shared/harnesses";
+import type { HarnessQuotaSnapshot } from "@pim/shared/quota";
+
+export type { HarnessQuotaBucket, HarnessQuotaBucketDelta, HarnessQuotaDelta, HarnessQuotaSnapshot, HarnessResetCredit } from "@pim/shared/quota";
 
 /**
  * The contract between a coding thread and a vendor's coding agent CLI that
@@ -136,6 +139,22 @@ export type HarnessLoginFlow = {
 	userCode?(output: string): string | null;
 };
 
+/**
+ * A harness's zero-model-turn quota inspection: the command that reads the
+ * allowance (run in the workspace, with the CLI's usual environment and the
+ * person's login or key already in place) and how its output becomes a
+ * snapshot. `parse` returns null for output that isn't a quota reading, so
+ * a CLI that changed its answers degrades to no quota, never to a wrong one.
+ */
+export type HarnessQuotaProbe = {
+	/** The inspection command, as an argv run at the workspace's root. */
+	readonly command: readonly string[];
+	/** How long the inspection may take before it is stopped; about five seconds unless the reading takes longer. */
+	readonly timeoutMs?: number;
+	/** What the command printed, as a snapshot stamped `capturedAt`, or null when it isn't one. */
+	parse(output: string, capturedAt: string): HarnessQuotaSnapshot | null;
+};
+
 /** One vendor CLI that can run a coding thread's turns. */
 export interface CliHarness {
 	/** The harness's id: the thread's `harness` and the vault's entry. */
@@ -197,6 +216,16 @@ export interface CliHarness {
 	readonly concurrentLogin?: boolean;
 	/** What the CLI says when its refresh of the login was refused, as another run may have spent the token first (or the login was replaced by a new sign-in): the turn is then tried once more with the vault's newest login. */
 	readonly refreshFailure?: RegExp;
+	/**
+	 * How much of the person's subscription allowance the CLI knows is left,
+	 * read without running a turn: a zero-model-turn inspection the runner
+	 * takes before and after a turn (and the vault's refresh takes on
+	 * demand), with the CLI's login and environment already in the workspace.
+	 * Best-effort by contract: a probe that fails or times out reads as no
+	 * snapshot and never fails the turn. Absent for a harness whose allowance
+	 * Pim cannot ask about (Claude Code, Amp, Pi).
+	 */
+	readonly quota?: HarnessQuotaProbe;
 	/** The CLI's own sign-in with a subscription, where it has one Pim can relay. */
 	readonly login?: HarnessLoginFlow;
 	/**

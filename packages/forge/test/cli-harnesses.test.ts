@@ -11,6 +11,7 @@ import { museAuth, museFixture } from "@pim/coding/support/muse";
 import { vibeExport, vibeOutput, VIBE_SESSION } from "@pim/coding/support/vibe";
 import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
 import { CliTurnPort } from "../src/cli-port";
+import { loadHarnessQuota } from "../src/quotas";
 import { ForgeVault, LocalEnvelopeCrypto } from "../src/vault";
 import { Seeded } from "./seeded";
 import { ada, startReq, stack } from "./stack";
@@ -126,6 +127,8 @@ describe("antigravity turns", () => {
 		await s.grantAll("ada");
 		const backing = new FakeWorkspaceProvider({ maxConcurrent: 5 });
 		backing.register("agy", async (ctx) => {
+			// The runner's quota reading around the turn: not a turn, and no side effects.
+			if (ctx.argv[1] === "usage") return { stdout: "", code: 0 };
 			const read = async (path: string) => new TextDecoder().decode(await ctx.workspace.readFile(path)).trim();
 			runs.push({ argv: ctx.argv, env: ctx.env, token: await read(TOKEN).catch(() => null), settings: await read("/workspace/.gemini/antigravity-cli/settings.json").catch(() => null) });
 			// As agy does when it refreshes: the token file is written again.
@@ -191,6 +194,7 @@ describe("muse threads", () => {
 		await s.grantAll("ada");
 		const backing = new FakeWorkspaceProvider({ maxConcurrent: 5 });
 		backing.register("muse", async (ctx) => {
+			if (ctx.argv[1] === "usage") return { stdout: "", code: 0 };
 			const login = await ctx.workspace.readFile(AUTH).then((data) => new TextDecoder().decode(data), () => null);
 			runs.push({ argv: ctx.argv, env: ctx.env, login });
 			// As muse does when the Model API refuses its key: it mints another and writes the file again.
@@ -496,6 +500,7 @@ describe("muse threads of one person at once", () => {
 		await s.grantAll("ada");
 		const backing = new FakeWorkspaceProvider({ maxConcurrent: 20 });
 		backing.register("muse", async (ctx) => {
+			if (ctx.argv[1] === "usage") return { stdout: "", code: 0 };
 			runs++;
 			running++;
 			peak = Math.max(peak, running);
@@ -664,6 +669,7 @@ describe("antigravity threads of one person at once", () => {
 		await s.grantAll("ada");
 		const backing = new FakeWorkspaceProvider({ maxConcurrent: 20 });
 		backing.register("agy", async (ctx) => {
+			if (ctx.argv[1] === "usage") return { stdout: "", code: 0 };
 			runs++;
 			running++;
 			peak = Math.max(peak, running);
@@ -819,5 +825,75 @@ describe("antigravity threads of one person at once", () => {
 		expect(await settle("agy-stale", expiryOf(3))).toMatchObject({ access_token: "ga-other" });
 		// Mine expires after it: it goes over the other's.
 		expect(await settle("agy-newer", expiryOf(8))).toMatchObject({ access_token: "ga-mine" });
+	});
+});
+
+// The readings a subscription harness's probe takes around a turn: what the turn consumed is recorded on
+// its model_call, the last reading is the person's cached one, and a turn that ran alongside another of
+// the person's on the same harness says so.
+describe("subscription quota remembered around a turn", () => {
+	let s: Awaited<ReturnType<typeof stack>>;
+	let agent: Seeded;
+	let vault: ForgeVault;
+	/** The five-hour percentages the fake CLI answers its usage readings with, in order. */
+	let readings: number[] = [];
+	/** Set while a turn runs: a run row to leave behind, overlapping it. */
+	let overlapWith: string | null = null;
+
+	beforeAll(async () => {
+		s = await stack();
+		await s.grantAll("ada");
+		const backing = new FakeWorkspaceProvider({ maxConcurrent: 5 });
+		backing.register("muse", async (ctx) => {
+			if (ctx.argv[1] === "usage") {
+				const usedPercent = readings.shift() ?? 0;
+				return { stdout: `${JSON.stringify({ allowance: { tier: "pro", window: { usedPercent, resetsAtMs: Date.parse("2026-12-12T15:00:00.000Z") }, weekly: { usedPercent: usedPercent / 2, resetsAtMs: Date.parse("2026-12-15T00:00:00.000Z") } } })}\n`, code: 0 };
+			}
+			if (overlapWith) {
+				await s.pool.query("insert into pim_forge.forge_harness_runs (thread_id, operation_id, harness, status) values ($1, 'other', 'muse', 'running')", [overlapWith]);
+				overlapWith = null;
+			}
+			return { stdout: museFixture("turn"), code: 0 };
+		});
+		agent = new Seeded(backing);
+		vault = new ForgeVault(s.db, new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) }));
+		await vault.save("ada", "muse", [{ path: "muse/auth.json", mode: 0o600, data: new TextEncoder().encode(museAuth()) }], 0);
+	});
+	afterAll(async () => s.close());
+
+	const step = async (name: string) => {
+		const { threadId } = await s.forge.start(ada, startReq(name, { harness: "muse", profile: { providerId: "meta", model: "default" } }));
+		const w = s.worker({ compute: agent, turns: { muse: new CliTurnPort({ cli: muse, compute: agent, store: s.store, scheduler: s.scheduler, vault }) } });
+		await w.step(threadId);
+		expect((await s.store.get(threadId))!.state).toBe("idle");
+		return threadId;
+	};
+	const lastCall = async (threadId: string) => (await s.store.events(threadId, { kind: "model_call" })).at(-1)!;
+
+	it("records what the turn consumed, caches the later reading, and reports both on the thread", async () => {
+		readings = [10, 14];
+		const threadId = await step("quota-1");
+		const call = await lastCall(threadId);
+		expect(call.data).toMatchObject({
+			via: "harness",
+			sharedOverlap: false,
+			quotaBefore: { buckets: [{ id: "5h", usedPercent: 10 }, { id: "weekly", usedPercent: 5 }] },
+			quotaAfter: { buckets: [{ id: "5h", usedPercent: 14 }, { id: "weekly", usedPercent: 7 }] },
+			quotaDelta: { harness: "muse", sharedOverlap: false, buckets: [{ id: "5h", usedPercent: 4 }, { id: "weekly", usedPercent: 2 }] },
+		});
+		expect((await loadHarnessQuota(s.db, "ada", "muse"))?.buckets[0]).toMatchObject({ id: "5h", usedPercent: 14 });
+		const view = await s.forge.status(ada, threadId);
+		expect(view.quota?.buckets[0]).toMatchObject({ id: "5h", usedPercent: 14 });
+		expect(view.lastQuotaDelta?.buckets[0]).toMatchObject({ id: "5h", usedPercent: 4 });
+	});
+
+	it("marks the consumption shared when another of the person's turns on the harness overlapped it", async () => {
+		readings = [20, 30];
+		const { threadId: other } = await s.forge.start(ada, startReq("quota-other", { harness: "muse", profile: { providerId: "meta", model: "default" } }));
+		overlapWith = other;
+		const threadId = await step("quota-2");
+		const call = await lastCall(threadId);
+		expect(call.data).toMatchObject({ sharedOverlap: true, quotaDelta: { sharedOverlap: true, buckets: [{ id: "5h", usedPercent: 10 }, { id: "weekly", usedPercent: 5 }] } });
+		await s.pool.query("delete from pim_forge.forge_harness_runs where operation_id = 'other'");
 	});
 });

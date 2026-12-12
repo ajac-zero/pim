@@ -1,6 +1,7 @@
 import type { AssistantMessage, ImageContent, JsonObject, TextContent, ThinkingContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { HARNESS_HOME } from "../vault/inject";
-import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage } from "./types";
+import { isQuotaObject, quotaJson, quotaStr, quotaTime, usedPercentOf } from "./quota";
+import type { CliHarness, HarnessEvent, HarnessParser, HarnessQuotaSnapshot, HarnessTurn, HarnessUsage } from "./types";
 
 /**
  * Codex (`codex`): OpenAI's `codex` CLI, unmodified, run headless with
@@ -58,6 +59,48 @@ export const codexFlags = (home: string): readonly string[] => [
 /** The flags in the `/workspace` home. */
 export const CODEX_FLAGS: readonly string[] = codexFlags(HARNESS_HOME);
 
+/**
+ * Asks `codex app-server` for the plan's rate limits over its stdio
+ * JSON-RPC — `initialize`, the `initialized` notification, then
+ * `account/rateLimits/read` — and prints that call's result as one JSON
+ * line. The app-server needs the handshake in order, which a pipe of
+ * prewritten lines cannot promise, so a short Node program drives it
+ * (Node is in every workspace; the CLI's own config directory and login are
+ * already in its environment). It prints nothing else: its errors are exit
+ * codes, and the probe reads no snapshot from them.
+ */
+const CODEX_QUOTA_SCRIPT = [
+	"const { spawn } = require('node:child_process');",
+	"const child = spawn('codex', ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'] });",
+	"child.stdin.on('error', () => {});",
+	"let buffer = '', finished = false;",
+	"const finish = (code) => { if (finished) return; finished = true; try { child.kill(); } catch {} process.exit(code); };",
+	"setTimeout(() => finish(1), 9000);",
+	"const send = (message) => child.stdin.write(JSON.stringify(message) + '\\n');",
+	"child.stdout.setEncoding('utf8');",
+	"child.stdout.on('data', (chunk) => {",
+	"  buffer += chunk;",
+	"  let at;",
+	"  while ((at = buffer.indexOf('\\n')) >= 0) {",
+	"    const line = buffer.slice(0, at).trim(); buffer = buffer.slice(at + 1);",
+	"    if (!line) continue;",
+	"    let message; try { message = JSON.parse(line); } catch { continue; }",
+	"    if (message.id === 1) {",
+	"      if (message.error || !message.result) { finish(1); return; }",
+	"      send({ jsonrpc: '2.0', method: 'initialized' });",
+	"      send({ jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} });",
+	"    } else if (message.id === 2) {",
+	"      if (message.error || !message.result) { finish(1); return; }",
+	"      process.stdout.write(JSON.stringify(message.result) + '\\n');",
+	"      finish(0); return;",
+	"    }",
+	"  }",
+	"});",
+	"child.on('error', () => finish(1));",
+	"child.on('exit', () => finish(1));",
+	"send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'pim', version: '1.0.0' }, capabilities: { experimentalApi: true } } });",
+].join("\n");
+
 /** The file `-o` writes the turn's last message to, named by the session so the turn's process can be found by it. */
 export const lastMessageFile = (sessionId: string) => `/tmp/pim-codex-${sessionId}.txt`;
 
@@ -85,6 +128,8 @@ export const codex: CliHarness = {
 	},
 	parser: (turn) => new CodexJsonParser(turn),
 	reportsCost: false,
+	// What the plan has left, asked of the CLI's app-server over stdio (`account/rateLimits/read`): no model turn.
+	quota: { command: ["node", "-e", CODEX_QUOTA_SCRIPT], timeoutMs: 10_000, parse: parseCodexQuota },
 	// Codex reloads auth.json before it refreshes, and saves only over the login it refreshed (codex-rs/login/src/auth/manager.rs: `refresh_token_with_reason`, `persist_tokens`).
 	concurrentLogin: true,
 	refreshFailure: /could not be refreshed/i,
@@ -338,6 +383,36 @@ export function shellScript(command: string): string {
 	const words = shellWords(command);
 	if (words && words.length === 3 && /^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da)?sh$/.test(words[0]!) && /^-l?c$/.test(words[1]!)) return words[2]!;
 	return command;
+}
+
+/** One rate-limit window as a quota bucket: the five-hour primary and the weekly secondary, told by their lengths in minutes. */
+function quotaWindowOf(value: unknown, fallbackId: string, fallbackLabel: string): HarnessQuotaSnapshot["buckets"][number] | null {
+	if (!isQuotaObject(value)) return null;
+	const used = usedPercentOf(value.usedPercent ?? value.used_percent);
+	if (used === null) return null;
+	const minutes = value.windowDurationMins ?? value.windowDurationMinutes ?? value.window_duration_mins ?? value.window_duration_minutes;
+	const known = minutes === 300 ? { id: "5h", window: "5h", label: "5h" } : minutes === 10080 ? { id: "weekly", window: "weekly", label: "Weekly" } : { id: fallbackId, window: null, label: fallbackLabel };
+	return { ...known, usedPercent: used, remainingPercent: Math.max(0, 100 - used), resetsAt: quotaTime(value.resetsAt ?? value.resetAt ?? value.resets_at) };
+}
+
+/**
+ * Reads `account/rateLimits/read`'s result: the plan, its primary (five-hour)
+ * and secondary (weekly) windows with how much is used and when each resets,
+ * and the reset credits still available to spend. Null when the reading
+ * names no window Pim can show.
+ */
+export function parseCodexQuota(output: string, capturedAt: string): HarnessQuotaSnapshot | null {
+	const root = quotaJson(output);
+	if (!isQuotaObject(root)) return null;
+	const rateLimits = isQuotaObject(root.rateLimits) ? root.rateLimits : isQuotaObject(root.rate_limits) ? root.rate_limits : root;
+	const buckets = [quotaWindowOf(rateLimits.primary, "5h", "5h"), quotaWindowOf(rateLimits.secondary, "weekly", "Weekly")].filter((bucket): bucket is NonNullable<typeof bucket> => bucket !== null);
+	if (!buckets.length) return null;
+	const credits = isQuotaObject(root.rateLimitResetCredits) && Array.isArray(root.rateLimitResetCredits.credits) ? root.rateLimitResetCredits.credits : [];
+	const resetCredits = credits
+		.filter(isQuotaObject)
+		.filter((credit) => credit.status === "available")
+		.map((credit) => ({ ...(quotaStr(credit.id) ? { id: quotaStr(credit.id)! } : {}), title: quotaStr(credit.title) ?? quotaStr(credit.name) ?? "Reset credit", expiresAt: quotaTime(credit.expiresAt ?? credit.expires_at ?? credit.expiry) }));
+	return { harness: "codex", plan: quotaStr(rateLimits.planType) ?? quotaStr(rateLimits.plan_type), capturedAt, buckets, ...(resetCredits.length ? { resetCredits } : {}) };
 }
 
 /** Splits a POSIX-quoted command line into words, or null if it isn't one. */

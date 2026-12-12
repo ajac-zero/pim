@@ -19,6 +19,8 @@ import { retryPlan } from "./retry";
 import { orbMessageText, pushedByAgent, refuseOrbBranch } from "./orb-branch";
 import { repoName } from "./authz";
 import { NO_ENVIRONMENT, SETUP_ENV, SETUP_TIMEOUT_MS, type CodingEnvironment } from "@pim/coding/environment-cache";
+import { quotaDelta } from "@pim/shared/quota";
+import { upsertHarnessQuota } from "./quotas";
 
 export type WorkerDeps = {
 	store: ForgeStore;
@@ -1425,7 +1427,31 @@ export class ForgeWorker {
 		const status = cancelled || steered ? "cancelled" : r.outcome === "completed" ? "completed" : r.outcome === "interrupted" || r.outcome === "session_limit" ? "interrupted" : "failed";
 		await q.query("update pim_forge.forge_harness_runs set status = $3, ended_at = now() where thread_id = $1 and operation_id = $2", [t.threadId, operationId, status]);
 		if (r.sessionId) await q.query("insert into pim_forge.forge_harness_sessions (thread_id, harness, session_id, cost_usd, usage) values ($1,$2,$3,coalesce($4::numeric, 0),$5) on conflict (thread_id, harness) do update set session_id = $3, cost_usd = case when $4::numeric is null then pim_forge.forge_harness_sessions.cost_usd else $4 end, usage = coalesce($5, pim_forge.forge_harness_sessions.usage), updated_at = now()", [t.threadId, t.harness, r.sessionId, r.sessionCostUsd ?? null, r.sessionUsage ?? null]);
-		if (r.costUsd || r.tokensIn || r.tokensOut) await store.appendEvent(q, t.threadId, { kind: "model_call", costUsd: r.costUsd, tokensIn: r.tokensIn, tokensOut: r.tokensOut, data: { operationId, via: "harness", harness: t.harness } });
+		// What the turn consumed of the subscription, from the readings around it: another of the person's turns on the same harness whose run overlapped this one's window makes the growth shared, never wholly this turn's. The later reading becomes the person's cached one for the harness.
+		const quotaBefore = r.quotaBefore ?? null;
+		const quotaAfter = r.quotaAfter ?? null;
+		let delta = null as ReturnType<typeof quotaDelta>;
+		if (quotaAfter) {
+			const mine = (await q.query<Row>("select started_at, ended_at from pim_forge.forge_harness_runs where thread_id = $1 and operation_id = $2", [t.threadId, operationId])).rows[0];
+			const overlap = mine
+				? (
+						await q.query<Row>(
+							"select 1 from pim_forge.forge_harness_runs r join pim_forge.forge_threads th on th.thread_id = r.thread_id where th.owner_id = $1 and r.harness = $2 and r.operation_id <> $3 and r.thread_id <> $4 and r.started_at < $5 and (r.ended_at is null or r.ended_at > $6) limit 1",
+							[t.ownerId, t.harness, operationId, t.threadId, mine.ended_at ?? new Date(), mine.started_at],
+						)
+					).rows.length > 0
+				: false;
+			delta = quotaDelta(quotaBefore, quotaAfter, overlap);
+			await upsertHarnessQuota(q, t.ownerId, quotaAfter);
+		}
+		if (r.costUsd || r.tokensIn || r.tokensOut || quotaAfter)
+			await store.appendEvent(q, t.threadId, {
+				kind: "model_call",
+				costUsd: r.costUsd,
+				tokensIn: r.tokensIn,
+				tokensOut: r.tokensOut,
+				data: { operationId, via: "harness", harness: t.harness, ...(quotaBefore ? { quotaBefore } : {}), ...(quotaAfter ? { quotaAfter } : {}), ...(delta ? { quotaDelta: delta, sharedOverlap: delta.sharedOverlap } : {}) },
+			});
 		if (r.text) {
 			const { text, replies } = splitSuggestedReplies(r.text);
 			await store.appendEvent(q, t.threadId, { kind: "message", role: "assistant", data: { text, operationId, ...(replies.length ? { suggestedReplies: replies } : {}) } });

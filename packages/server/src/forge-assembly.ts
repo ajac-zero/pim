@@ -46,6 +46,8 @@ import { compose } from "@pim/forge/http/index";
 import { codingRest } from "@pim/forge/http/rest";
 import { codingGitea, codingVault } from "@pim/forge/http/vault";
 import { HarnessLogins } from "@pim/forge/login-flows";
+import { clearHarnessQuota, loadHarnessQuotas } from "@pim/forge/quotas";
+import { HarnessQuotaRefresh } from "@pim/forge/quota-refresh";
 import { PiTurnPort, type PiPortDeps } from "@pim/forge/pi-port";
 import type { GitHost, TurnPort } from "@pim/forge/ports";
 import { ProviderGitHost, providerUpstream } from "@pim/forge/provider-git";
@@ -247,9 +249,25 @@ export function forgeHttp(parts: ForgeParts, o: { authenticate: Authenticate; cr
 		// The sign-in's sandbox counts against the person's compute quota like a thread's workspace.
 		compute: { begin: async (owner, harness, provider) => (await parts.scheduler.beginSandbox(owner, loginKey(owner, harness), provider, { maxMinutes: 20 })).wallClockMin, end: (owner, harness) => parts.scheduler.endSandbox(loginKey(owner, harness)) },
 	});
+	// A quota reading runs in a short-lived sandbox like a sign-in, and replaces the cached one the vault reports.
+	const quotaRefresh = new HarnessQuotaRefresh({
+		provider: parts.workspaces,
+		...(parts.outpostWorkspaceFor ? { providerFor: (ownerId: string, computerId: string) => parts.outpostWorkspaceFor!(ownerId, computerId) } : {}),
+		image: parts.env.PIM_CODING_IMAGE ?? "pim-workspace:local",
+		vault,
+		db,
+	});
 	const inner = compose(
 		codingRest({ forge: parts.forge, scheduler: parts.scheduler, store: parts.store, db, authenticate: o.authenticate, scoped: true, ...(parts.outposts ? { outposts: parts.outposts } : {}) }),
-		codingVault({ vault, authenticate: o.authenticate, login, connected: resume }),
+		codingVault({
+			vault,
+			authenticate: o.authenticate,
+			login,
+			quotaRefresh,
+			quotas: (ownerId) => loadHarnessQuotas(scopedDb(db, ownerId), ownerId),
+			clearQuota: (ownerId, harness) => clearHarnessQuota(scopedDb(db, ownerId), ownerId, harness),
+			connected: resume,
+		}),
 		gitBroker({ credentials: parts.credentials, store: parts.store, scope, git: parts.git, upstream: parts.gitUpstream }),
 		codingGitea({ gitea: parts.gitea, authenticate: o.authenticate }),
 		gatewayKeys.anthropic || gatewayKeys.openai ? modelGateway({ credentials: parts.credentials, store: parts.store, scope, key: async (_thread, family) => (gatewayKeys[family] ? { apiKey: gatewayKeys[family]! } : null) }) : null,

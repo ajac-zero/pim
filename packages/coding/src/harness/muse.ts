@@ -84,8 +84,8 @@ export const muse: CliHarness = {
 	// It reports tokens, not what they cost.
 	reportsCost: false,
 	shellTool: "bash",
-	// Contributor mode off for the subagents too. The login and the sessions are under the home, wherever the backend puts it.
-	env: { MUSE_CONTRIBUTOR_MODE: "0", XDG_CONFIG_HOME: "/workspace/.config", XDG_DATA_HOME: "/workspace/.local/share", XDG_STATE_HOME: "/workspace/.local/state" },
+	// Contributor mode off for the subagents too. The login and the sessions are under the home, wherever the backend puts it. Since 1.4.0 the CLI keeps saved credentials in the OS keychain by default, which on macOS prompts in the GUI (or fails headless) for a workspace whose HOME is its own directory; `file` (the env Meta's SDK documents) keeps the plain auth.json store Pim's vault already syncs, on every platform.
+	env: { MUSE_CONTRIBUTOR_MODE: "0", TBH_CREDENTIAL_BACKEND: "file", XDG_CONFIG_HOME: "/workspace/.config", XDG_DATA_HOME: "/workspace/.local/share", XDG_STATE_HOME: "/workspace/.local/state" },
 	homeEnv: (home) => ({ XDG_CONFIG_HOME: `${home}/.config`, XDG_DATA_HOME: `${home}/.local/share`, XDG_STATE_HOME: `${home}/.local/state` }),
 	// The Model API, which also serves a subscription's models, and the sign-in and token endpoints of a Meta account.
 	egress: ["api.meta.ai", "auth.meta.com"],

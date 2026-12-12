@@ -181,6 +181,39 @@ describe("sandbox harness turns", () => {
 		expect(await w.reap()).not.toContain(threadId);
 	});
 
+	it("carries the task and the person's recent instructions into a resumed turn that has a stored session", async () => {
+		const port = new ScriptedPort([
+			{ outcome: "interrupted", detail: "sandbox lost", sessionId: "s1", progress: true },
+			{ outcome: "completed", text: "steered" },
+			{ outcome: "completed", text: "resumed" },
+		]);
+		const w = s.worker({ turns: { codex: port } });
+		const { threadId } = await s.forge.start(ada, startReq("cont-1", { harness: "codex" }));
+		await s.forge.steer(ada, threadId, "smoke-only: do not install dependencies", "cont-steer");
+		await w.step(threadId);
+		expect(port.calls).toHaveLength(3);
+		expect(port.calls[2]).toMatchObject({ sessionId: "s1", resume: true });
+		// The generic continuation alone would lose the restriction if this session turns out to be new.
+		expect(port.calls[2]!.prompt).toContain("Continue where you left off.");
+		expect(port.calls[2]!.prompt).toContain("Fix the login bug");
+		expect(port.calls[2]!.prompt).toContain("smoke-only: do not install dependencies");
+		expect(port.calls[2]!.prompt).toContain("do not redo work it already reflects");
+	});
+
+	it("tells a fresh session the task even when the harness never said anything", async () => {
+		const port = new ScriptedPort([{ outcome: "failed", detail: "capacity unavailable" }, { outcome: "completed", text: "retried" }]);
+		const w = s.worker({ turns: { codex: port } });
+		const { threadId } = await s.forge.start(ada, startReq("cont-2", { harness: "codex" }));
+		await w.step(threadId);
+		await s.pool.query("update pim_forge.forge_inbox set payload = payload || '{\"notBefore\": 0}' where thread_id = $1 and kind = 'retry'", [threadId]);
+		await w.step(threadId);
+		expect(port.calls).toHaveLength(2);
+		expect(port.calls[1]).toMatchObject({ sessionId: null, resume: false });
+		expect(port.calls[1]!.prompt).toContain("Your earlier session was lost");
+		expect(port.calls[1]!.prompt).toContain("Fix the login bug");
+		expect(port.calls[1]!.prompt).not.toBe("Continue where you left off.");
+	});
+
 	it("puts a steer in the transcript once, however many times it is tried again after the thread failed early or the harness was busy", async () => {
 		const port = new ScriptedPort([{ outcome: "completed", text: "first" }, { outcome: "busy", detail: "login in use" }, { outcome: "busy", detail: "login in use" }, { outcome: "busy", detail: "login in use" }, { outcome: "completed", text: "second" }]);
 		const w = s.worker({ turns: { "claude-code": port } });

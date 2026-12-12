@@ -10,6 +10,7 @@ import { base64UrlDecode, base64UrlEncode } from "../src/encoding";
 import { API_KEY_HARNESSES, apiKeyEntry, apiKeyProblem, HARNESS_API_KEYS, HARNESS_DISCLOSURES, HARNESS_FILES, HARNESSES, isApiKeyHarness, isLoginHarness, LOGIN_HARNESSES, museModelProblem } from "../src/harnesses";
 import { dispatch, HttpError, match, type Route, routeOf } from "../src/http";
 import { maskCode } from "../src/markdown-code";
+import { quotaDelta, type HarnessQuotaSnapshot } from "../src/quota";
 import { redact, redactSecrets } from "../src/redact";
 import { thinkingLevelFor } from "../src/thinking";
 import { pimThemes } from "../src/theme-data/index";
@@ -77,13 +78,20 @@ describe("Muse Code's sign-in", () => {
 		expect(isLoginHarness("muse") && isApiKeyHarness("muse")).toBe(true);
 		expect(apiKeyEntry("muse")).toBe("muse-api-key");
 		expect(apiKeyEntry("amp")).toBe("amp");
-		expect(apiKeyEntry("mistral-vibe")).toBe("mistral-vibe");
-		// Only Muse Code is both, and every harness is one of the two.
-		expect(LOGIN_HARNESSES.filter((h) => (API_KEY_HARNESSES as readonly string[]).includes(h))).toEqual(["muse"]);
+		expect(apiKeyEntry("mistral-vibe")).toBe("vibe-api-key");
+		// Muse Code and Mistral Vibe are both, and every harness is one of the two.
+		expect(LOGIN_HARNESSES.filter((h) => (API_KEY_HARNESSES as readonly string[]).includes(h))).toEqual(["muse", "mistral-vibe"]);
 		for (const harness of HARNESSES) expect(isLoginHarness(harness) || isApiKeyHarness(harness), harness).toBe(true);
 		// Its login is one file under $HOME/.config, and has its disclosure.
 		expect(HARNESS_FILES.muse).toEqual({ dir: ".config", files: ["muse/auth.json"] });
 		expect(HARNESS_DISCLOSURES.muse.paragraphs.join(" ")).toMatch(/Contributor/);
+	});
+
+	it("gives Mistral Vibe a subscription login in its file token store, beside its key", () => {
+		expect(isLoginHarness("mistral-vibe") && isApiKeyHarness("mistral-vibe")).toBe(true);
+		expect(HARNESS_FILES["mistral-vibe"]).toEqual({ dir: ".vibe", env: "VIBE_HOME", files: ["auth_mechanism.json", "oidc_tokens.json"] });
+		expect(HARNESS_DISCLOSURES["mistral-vibe"].title).toMatch(/account or API key/);
+		expect(HARNESS_DISCLOSURES["mistral-vibe"].paragraphs.join(" ")).toMatch(/subscription is used/);
 	});
 
 	it("takes Meta's keys, which start with LLM_, and no other maker's", () => {
@@ -97,6 +105,48 @@ describe("Muse Code's sign-in", () => {
 		for (const model of ["muse-ember-1.1", "muse-ember-1.0", "muse-spark-1.1", "muse-spark-1.2", "muse-spark-1.3", "default", "Default", "muse-spark-2.0", "muse-wonder-1"]) expect(museModelProblem(model), model).toBeNull();
 		for (const model of ["muse-spark-1.2Contributor", "muse-spark-1.2-contributor", "muse-ember-1.1-CONTRIBUTOR", "Contributor"]) expect(museModelProblem(model), model).toMatch(/Contributor model/);
 		for (const model of ["", "llama-4", "gpt-6", "--yolo", "-c", "muse-spark-1.2 --yolo", "muse-", "muse--x", "muse-spark-1.2\n--yolo", "MUSE-SPARK-1.2", "muse_spark"]) expect(museModelProblem(model), JSON.stringify(model)).toMatch(/Muse models/);
+	});
+});
+
+describe("subscription quota", () => {
+	const snapshot = (buckets: HarnessQuotaSnapshot["buckets"], capturedAt = "2026-12-12T10:00:00.000Z"): HarnessQuotaSnapshot => ({ harness: "muse", plan: "pro", capturedAt, buckets });
+
+	it("counts a turn's growth in each window, amounts included", () => {
+		const before = snapshot([
+			{ id: "5h", label: "5h", window: "5h", usedPercent: 10, remainingPercent: 90, resetsAt: "2026-12-12T14:00:00.000Z" },
+			{ id: "vibe_budget", label: "Vibe budget", window: "monthly", usedPercent: 25, remainingPercent: 75, used: 5, limit: 20, currency: "EUR" },
+		]);
+		const after = snapshot([
+			{ id: "5h", label: "5h", window: "5h", usedPercent: 13.5, remainingPercent: 86.5, resetsAt: "2026-12-12T14:00:00.000Z" },
+			{ id: "vibe_budget", label: "Vibe budget", window: "monthly", usedPercent: 30, remainingPercent: 70, used: 6, limit: 20, currency: "EUR" },
+		]);
+		expect(quotaDelta(before, after)).toEqual({
+			harness: "muse",
+			capturedAt: "2026-12-12T10:00:00.000Z",
+			sharedOverlap: false,
+			buckets: [
+				{ id: "5h", usedPercent: 3.5 },
+				{ id: "vibe_budget", usedPercent: 5, used: 1 },
+			],
+		});
+	});
+
+	it("marks a window that reset between the readings and counts only the new window's use", () => {
+		const before = snapshot([{ id: "5h", label: "5h", window: "5h", usedPercent: 98, remainingPercent: 2, resetsAt: "2026-12-12T10:00:00.000Z" }]);
+		const after = snapshot([{ id: "5h", label: "5h", window: "5h", usedPercent: 4, remainingPercent: 96, resetsAt: "2026-12-12T15:00:00.000Z" }]);
+		expect(quotaDelta(before, after)?.buckets).toEqual([{ id: "5h", usedPercent: 4, reset: true }]);
+	});
+
+	it("carries a shared overlap, counts a new window whole, and says nothing without both readings", () => {
+		const before = snapshot([{ id: "5h", label: "5h", window: "5h", usedPercent: 10, remainingPercent: 90 }]);
+		const after = snapshot([
+			{ id: "5h", label: "5h", window: "5h", usedPercent: 12, remainingPercent: 88 },
+			{ id: "weekly", label: "Weekly", window: "weekly", usedPercent: 40, remainingPercent: 60 },
+		]);
+		expect(quotaDelta(before, after, true)).toMatchObject({ sharedOverlap: true, buckets: [{ id: "5h", usedPercent: 2 }, { id: "weekly", usedPercent: 40 }] });
+		expect(quotaDelta(null, after)).toBeNull();
+		expect(quotaDelta(before, null)).toBeNull();
+		expect(quotaDelta(before, snapshot([]))).toBeNull();
 	});
 });
 

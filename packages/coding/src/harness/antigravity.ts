@@ -1,6 +1,7 @@
 import type { AssistantMessage, JsonObject, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { HARNESS_HOME } from "../vault/inject";
-import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage } from "./types";
+import { isQuotaObject, quotaJson, quotaNum, quotaStr, quotaTime } from "./quota";
+import type { CliHarness, HarnessEvent, HarnessParser, HarnessQuotaSnapshot, HarnessTurn, HarnessUsage } from "./types";
 
 /**
  * Antigravity (`antigravity`): Google's `agy` CLI, unmodified, run headless
@@ -94,6 +95,8 @@ export const antigravity: CliHarness = {
 	parser: (turn) => new AntigravityStreamParser(turn),
 	// It reports tokens, not what they cost.
 	reportsCost: false,
+	// What the plan has left, per model group, asked of the CLI itself (`agy usage --json`): no model turn. Through the same `sh` wrapper as a turn (START above), so a reading taken before any turn on a native Outpost still finds the restored login.
+	quota: { command: (home) => ["/bin/sh", "-c", START, "agy", `${home}/.gemini/antigravity-cli`, "agy", "usage", "--json"], parse: parseAntigravityQuota },
 	shellTool: "run_command",
 	// No self-update. `SSH_CONNECTION` makes it keep its login in the file under its home even where a desktop keyring exists, as in the workspace.
 	// A person's runs share the login without a lock, each on a copy of its own that the vault keeps in step (docs/coding-antigravity.md, "Several threads at once"). `agy` rewrites its token file in place and
@@ -295,6 +298,49 @@ export class AntigravityStreamParser implements HarnessParser {
 		});
 		return events;
 	}
+}
+
+/** A bucket id from its group and window, stable across readings so a turn's delta matches its windows up. */
+const quotaBucketId = (group: string, window: string) =>
+	`${group.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "group"}:${window.toLowerCase()}`;
+
+/**
+ * Reads `agy usage --json`: the plan's model groups ("Gemini Models", "Claude
+ * and GPT models", …), each with its five-hour and weekly windows and how
+ * much of each is left (`remaining_fraction`, with when it resets). The
+ * groups are separate allowances, so each bucket keeps its group and a
+ * snapshot never merges them. Null when the reading names no group.
+ */
+export function parseAntigravityQuota(output: string, capturedAt: string): HarnessQuotaSnapshot | null {
+	const root = quotaJson(output);
+	if (!isQuotaObject(root)) return null;
+	const command = isQuotaObject(root.command) ? root.command : root;
+	const data = isQuotaObject(command.data) ? command.data : command;
+	const groups = (Array.isArray(data.groups) ? data.groups : []).filter(isQuotaObject);
+	const buckets: HarnessQuotaSnapshot["buckets"][number][] = [];
+	for (const group of groups) {
+		const groupLabel = quotaStr(group.label) ?? quotaStr(group.name) ?? quotaStr(group.title) ?? "Models";
+		for (const each of Array.isArray(group.buckets) ? group.buckets : []) {
+			if (!isQuotaObject(each)) continue;
+			const window = quotaStr(each.window) ?? quotaStr(each.period) ?? quotaStr(each.duration) ?? "5h";
+			const remainingFraction = quotaNum(each.remaining_fraction ?? each.remainingFraction);
+			const usedFraction = quotaNum(each.used_fraction ?? each.usedFraction);
+			const remainingPercent = remainingFraction !== null ? Math.min(100, Math.max(0, remainingFraction * 100)) : null;
+			const usedPercent = usedFraction !== null ? Math.max(0, usedFraction * 100) : remainingPercent !== null ? Math.max(0, 100 - remainingPercent) : null;
+			if (usedPercent === null || remainingPercent === null) continue;
+			buckets.push({
+				id: quotaBucketId(groupLabel, window),
+				group: groupLabel,
+				label: quotaStr(each.label) ?? `${groupLabel} ${window}`,
+				window,
+				usedPercent,
+				remainingPercent,
+				resetsAt: quotaTime(each.reset_time ?? each.resetTime ?? each.resetsAt ?? each.reset_at),
+			});
+		}
+	}
+	if (!buckets.length) return null;
+	return { harness: "antigravity", plan: quotaStr(data.plan) ?? quotaStr(data.planName) ?? quotaStr(data.plan_name) ?? quotaStr(root.plan), capturedAt, buckets };
 }
 
 /** A tool call's arguments as pi's transcript has them: the parameters, with `run_command`'s `CommandLine` named `command`, which is where the runner reads a test command from. */

@@ -17,7 +17,7 @@ FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM ghcr.io/jdx/mise:${MISE_VERSION} AS mise
 
 FROM node:22-bookworm-slim AS vibe
-ARG VIBE_VERSION=3.1.0
+ARG VIBE_VERSION=3.2.3
 COPY --from=uv /uv /usr/local/bin/uv
 RUN UV_PYTHON_INSTALL_DIR=/opt/vibe/python UV_TOOL_DIR=/opt/vibe/tools UV_TOOL_BIN_DIR=/opt/vibe/bin \
 	uv tool install --no-cache --compile-bytecode --managed-python --python 3.12 "mistral-vibe==${VIBE_VERSION}"

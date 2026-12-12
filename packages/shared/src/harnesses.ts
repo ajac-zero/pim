@@ -4,11 +4,11 @@
  * in as that person in one of two ways.
  *
  * - With a subscription, through the CLI's own login flow (Claude Code,
- *   Codex, Antigravity, Muse Code). Pim never reads what the CLI writes; it keeps the files below
+ *   Codex, Antigravity, Muse Code, and Mistral Vibe). Pim never reads what the CLI writes; it keeps the files below
  *   as one encrypted, opaque archive per person and harness, and puts them
  *   back only in that person's later workspaces.
  * - With an API key the person gives Pim (Mistral Vibe, Amp, and Muse Code, which
- *   takes either way). The vault
+ *   take either way). The vault
  *   keeps the key, encrypted the same way, and a run hands it to the CLI in
  *   its environment, only in that person's own workspaces. No route ever
  *   returns it.
@@ -21,25 +21,25 @@ export const HARNESSES = ["claude-code", "codex", "antigravity", "muse", "mistra
 
 export type Harness = (typeof HARNESSES)[number];
 
-/** Every entry the vault keeps: a harness's own, Amp's optional HTTP usage credential (not a Connect field), and Muse Code's API key, which sits beside its login. */
-export type CodingVaultKey = Harness | "amp-http-m2m" | "muse-api-key";
+/** Every entry the vault keeps: a harness's own, Amp's optional HTTP usage credential (not a Connect field), and the API keys of Muse Code and Mistral Vibe, which sit beside their logins. */
+export type CodingVaultKey = Harness | "amp-http-m2m" | "muse-api-key" | "vibe-api-key";
 
 export function isHarness(value: unknown): value is Harness {
 	return typeof value === "string" && (HARNESSES as readonly string[]).includes(value);
 }
 
-/** The harnesses that take an API key the person gives Pim. Muse Code takes one as well as its own login. */
+/** The harnesses that take an API key the person gives Pim. Muse Code and Mistral Vibe take one as well as their own login. */
 export const API_KEY_HARNESSES = ["mistral-vibe", "amp", "muse"] as const;
 
 export type ApiKeyHarness = (typeof API_KEY_HARNESSES)[number];
 
 /** The harnesses that sign in through the CLI's own login, whose files the vault keeps. */
-export const LOGIN_HARNESSES = ["claude-code", "codex", "antigravity", "muse"] as const;
+export const LOGIN_HARNESSES = ["claude-code", "codex", "antigravity", "muse", "mistral-vibe"] as const;
 
 export type LoginHarness = (typeof LOGIN_HARNESSES)[number];
 
-/** The vault entry that keeps a harness's API key: its own, except Muse Code's, whose own entry keeps its login. */
-export const apiKeyEntry = (harness: ApiKeyHarness): CodingVaultKey => (harness === "muse" ? "muse-api-key" : harness);
+/** The vault entry that keeps a harness's API key: its own, except Muse Code's and Mistral Vibe's, whose own entries keep their logins. */
+export const apiKeyEntry = (harness: ApiKeyHarness): CodingVaultKey => (harness === "muse" ? "muse-api-key" : harness === "mistral-vibe" ? "vibe-api-key" : harness);
 
 export function isApiKeyHarness(value: unknown): value is ApiKeyHarness {
 	return typeof value === "string" && (API_KEY_HARNESSES as readonly string[]).includes(value);
@@ -68,6 +68,8 @@ export const HARNESS_FILES: { readonly [H in LoginHarness]: { readonly dir: stri
 	antigravity: { dir: ".gemini", files: ["antigravity-cli/antigravity-oauth-token", "antigravity-cli/settings.json"] },
 	// Muse Code keeps its login, an OAuth session from `muse login`, in `auth.json` under `$XDG_CONFIG_HOME/muse`, which a run points at `$HOME/.config`. Its settings.json stays out: every run says its settings on the command line.
 	muse: { dir: ".config", files: ["muse/auth.json"] },
+	// Mistral Vibe keeps its subscription sign-in in `oidc_tokens.json` (the file token store, `VIBE_TOKEN_STORE=file`) and which sign-in it is in `auth_mechanism.json`, under `VIBE_HOME`. Its config and sessions stay out: a run keeps its own.
+	"mistral-vibe": { dir: ".vibe", env: "VIBE_HOME", files: ["auth_mechanism.json", "oidc_tokens.json"] },
 };
 
 /**
@@ -183,12 +185,12 @@ export const HARNESS_DISCLOSURES: { readonly [H in Harness]: HarnessDisclosure }
 		],
 	},
 	"mistral-vibe": {
-		title: "Use your Mistral API key with Mistral Vibe",
+		title: "Use your Mistral account or API key with Mistral Vibe",
 		paragraphs: [
-			"The real Mistral Vibe CLI runs inside your own sandbox with an API key of yours. What it does is billed to your Mistral account.",
-			"Pim keeps the key encrypted and gives it, through the CLI's environment, only to your own coding sessions. It is never shown again, not even to you.",
-			"Disconnect at any time to delete it. To stop the key working anywhere, revoke it in the Mistral console too.",
-			"One person per key: don't share your key with anyone or pool it with other people's.",
+			"The real, unmodified Mistral Vibe CLI runs inside your own sandbox, signed in as you: with your Mistral account, whose Vibe subscription it draws on, or with an API key of yours, which is billed pay-as-you-go to the same account's API budget. Pim never sees your password and never uses your login or key itself.",
+			"Pim keeps the CLI's subscription sign-in, or your key, encrypted, and puts it back only into your own coding sessions. A key is never shown again, not even to you. Disconnect at any time to delete both. If you connect both, the subscription is used.",
+			"One person per login or key: don't share it with anyone or pool it with other people's.",
+			"To stop a key working anywhere, revoke it in the Mistral console too.",
 		],
 	},
 	amp: {

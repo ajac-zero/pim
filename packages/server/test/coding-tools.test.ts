@@ -24,6 +24,49 @@ describe("what an agent reads of a coding thread", () => {
 		expect(brief({ ...(thread as object), harness: "codex", capabilities: { cost: "tokens-only" } } as never, { link: String, queue: { position: null }, checkpoint: null }).spent_usd).toBeNull();
 	});
 
+	it("says what is left of a subscription and what the last turn used, beside an unmetered spend", () => {
+		const b = brief(
+			{
+				...(thread as object),
+				harness: "codex",
+				capabilities: { cost: "tokens-only" },
+				quota: {
+					harness: "codex",
+					plan: "plus",
+					capturedAt: "2026-12-12T10:00:00.000Z",
+					buckets: [
+						{ id: "5h", label: "5h", window: "5h", usedPercent: 18, remainingPercent: 82, resetsAt: "2026-12-12T15:00:00.000Z" },
+						{ id: "weekly", label: "Weekly", window: "weekly", usedPercent: 55, remainingPercent: 45 },
+					],
+					resetCredits: [{ title: "Weekly reset", expiresAt: "2026-12-20T00:00:00.000Z" }],
+				},
+				lastQuotaDelta: { harness: "codex", capturedAt: "2026-12-12T09:58:00.000Z", sharedOverlap: true, buckets: [{ id: "5h", usedPercent: 3 }, { id: "weekly", usedPercent: 1, reset: true }] },
+			} as never,
+			{ link: String, queue: { position: null }, checkpoint: null },
+		);
+		expect(b.spent_usd).toBeNull();
+		expect(b.quota).toEqual({
+			plan: "plus",
+			captured_at: "2026-12-12T10:00:00.000Z",
+			buckets: [
+				{ id: "5h", label: "5h", window: "5h", used_percent: 18, remaining_percent: 82, resets_at: "2026-12-12T15:00:00.000Z" },
+				{ id: "weekly", label: "Weekly", window: "weekly", used_percent: 55, remaining_percent: 45 },
+			],
+			reset_credits: [{ title: "Weekly reset", expires_at: "2026-12-20T00:00:00.000Z" }],
+		});
+		expect(b.last_turn_quota).toEqual({
+			shared_overlap: true,
+			buckets: [
+				{ id: "5h", used_percent: 3 },
+				{ id: "weekly", used_percent: 1, reset: true },
+			],
+		});
+		// Without a reading, neither is said.
+		const plain = brief(thread, { link: String, queue: { position: null }, checkpoint: null });
+		expect(plain.quota).toBeUndefined();
+		expect(plain.last_turn_quota).toBeUndefined();
+	});
+
 	it("lists at most twenty threads and says how many more there are", () => {
 		const rows = Array.from({ length: MAX_LISTED + 3 }, (_, i) => ({ threadId: `t${i}`, harness: "amp", status: "running", repo: "r", branch: "b", task: "y".repeat(200), orb: { threadId: "T-1", url: "https://ampcode.com/threads/T-1" } }));
 		const out = listing(rows);

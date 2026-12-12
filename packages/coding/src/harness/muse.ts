@@ -1,6 +1,7 @@
 import type { AssistantMessage, JsonObject, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { MUSE_DEFAULT_MODEL } from "@pim/shared/harnesses";
-import type { CliHarness, HarnessEvent, HarnessParser, HarnessTurn, HarnessUsage } from "./types";
+import { isQuotaObject, quotaJson, quotaStr, quotaTime, usedPercentOf } from "./quota";
+import type { CliHarness, HarnessEvent, HarnessParser, HarnessQuotaSnapshot, HarnessTurn, HarnessUsage } from "./types";
 
 /**
  * Muse Code (`muse`): Meta's coding agent CLI, unmodified, run headless with
@@ -83,6 +84,8 @@ export const muse: CliHarness = {
 	parser: (turn) => new MuseExecParser(turn),
 	// It reports tokens, not what they cost.
 	reportsCost: false,
+	// What the subscription has left, asked of the CLI itself (`muse usage --json`): no model turn.
+	quota: { command: ["muse", "usage", "--json"], parse: parseMuseQuota },
 	shellTool: "bash",
 	// Contributor mode off for the subagents too. The login and the sessions are under the home, wherever the backend puts it. Since 1.4.0 the CLI keeps saved credentials in the OS keychain by default, which on macOS prompts in the GUI (or fails headless) for a workspace whose HOME is its own directory; `file` (the env Meta's SDK documents) keeps the plain auth.json store Pim's vault already syncs, on every platform.
 	env: { MUSE_CONTRIBUTOR_MODE: "0", TBH_CREDENTIAL_BACKEND: "file", XDG_CONFIG_HOME: "/workspace/.config", XDG_DATA_HOME: "/workspace/.local/share", XDG_STATE_HOME: "/workspace/.local/state" },
@@ -355,6 +358,40 @@ function retryOf(payload: Json): HarnessEvent[] {
 	const attempt = details.facets.find((facet): facet is Json => isObject(facet) && facet.kind === "external_attempt");
 	if (!attempt) return [];
 	return [{ type: "retry", attempt: num(attempt.next_attempt), maxRetries: num(attempt.max_attempts), delayMs: num(attempt.retry_delay_ms), error: str(attempt.error_kind) ?? "retry", status: typeof attempt.http_status === "number" ? attempt.http_status : null }];
+}
+
+/** A percent used, under whichever name the usage reading gives it. */
+const usedPercent = (window: Json): number | null => usedPercentOf(window.usedPercent ?? window.used_percent ?? window.percentUsed ?? window.percent_used ?? window.usagePercent ?? window.usage_percent);
+
+/**
+ * Reads `muse usage --json`: the subscription's allowance, its tier and its
+ * five-hour and weekly windows, each with how much is used and when it
+ * resets (`resetsAtMs`, epoch milliseconds). Null when the reading names no
+ * window Pim can show.
+ */
+export function parseMuseQuota(output: string, capturedAt: string): HarnessQuotaSnapshot | null {
+	const root = quotaJson(output);
+	if (!isQuotaObject(root)) return null;
+	const allowance = isQuotaObject(root.allowance) ? root.allowance : root;
+	const buckets: HarnessQuotaSnapshot["buckets"][number][] = [];
+	for (const [id, window, label] of [
+		["5h", isQuotaObject(allowance.window) ? allowance.window : null, "5h"],
+		["weekly", isQuotaObject(allowance.weekly) ? allowance.weekly : null, "Weekly"],
+	] as const) {
+		if (!window) continue;
+		const used = usedPercent(window);
+		if (used === null) continue;
+		buckets.push({
+			id,
+			label,
+			window: id,
+			usedPercent: used,
+			remainingPercent: Math.max(0, 100 - used),
+			resetsAt: quotaTime(window.resetsAtMs ?? window.resets_at_ms ?? window.resetsAt ?? window.reset_at),
+		});
+	}
+	if (!buckets.length) return null;
+	return { harness: "muse", plan: quotaStr(allowance.tier), capturedAt, buckets };
 }
 
 /** What the shell tool's result says: the command, what it printed and its exit code, as the tool prints them as JSON. Null when the text isn't that. */

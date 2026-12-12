@@ -297,6 +297,9 @@ function fakeApi(thread = view(), messages: TranscriptMessage[] = []) {
         updatedAt: 1,
         byteLength: null,
       })),
+      refreshQuota: vi.fn<CodingApi["vault"]["refreshQuota"]>(
+        async (harness) => ({ harness, quota: null }),
+      ),
     },
   } satisfies CodingApi;
   return { api, connections };
@@ -2021,6 +2024,54 @@ describe("connecting Antigravity", () => {
     threadPage(api);
     expect(await screen.findByText("Spend not metered")).toBeTruthy();
   });
+
+  it("shows what is left of the subscription and the last turn's use, instead of saying the spend is not metered", async () => {
+    const { api } = fakeApi(
+      view({
+        harness: "codex",
+        spentUsd: 0,
+        budgetUsd: null,
+        quota: {
+          harness: "codex",
+          plan: "plus",
+          capturedAt: "2026-12-12T10:00:00.000Z",
+          buckets: [
+            {
+              id: "5h",
+              label: "5h",
+              window: "5h",
+              usedPercent: 18,
+              remainingPercent: 82,
+              resetsAt: "2026-12-12T15:00:00.000Z",
+            },
+            {
+              id: "weekly",
+              label: "Weekly",
+              window: "weekly",
+              usedPercent: 55,
+              remainingPercent: 45,
+              resetsAt: "2026-12-15T00:00:00.000Z",
+            },
+          ],
+        },
+        lastQuotaDelta: {
+          harness: "codex",
+          capturedAt: "2026-12-12T09:58:00.000Z",
+          sharedOverlap: true,
+          buckets: [
+            { id: "5h", usedPercent: 3 },
+            { id: "weekly", usedPercent: 1 },
+          ],
+        },
+      }),
+    );
+    threadPage(api);
+    expect(await screen.findByText(/82% left of 5h/)).toBeTruthy();
+    expect(screen.queryByText("Spend not metered")).toBeNull();
+    expect(await screen.findByText(/Last turn:/)).toBeTruthy();
+    expect(screen.getByText(/~3% \(5h\)/)).toBeTruthy();
+    expect(screen.getByText(/\(shared\)/)).toBeTruthy();
+  });
 });
 
 describe("connecting Muse Code", () => {
@@ -2209,6 +2260,104 @@ describe("connecting Muse Code", () => {
     expect(
       await screen.findByText("Muse Code needs you to connect your account."),
     ).toBeTruthy();
+  });
+
+  it("shows what is left of each subscription window and refreshes it on demand", async () => {
+    const quota = {
+      harness: "muse",
+      plan: "pro",
+      capturedAt: "2026-12-12T10:00:00.000Z",
+      buckets: [
+        {
+          id: "5h",
+          label: "5h",
+          window: "5h",
+          usedPercent: 18,
+          remainingPercent: 82,
+          resetsAt: "2026-12-12T15:00:00.000Z",
+        },
+        {
+          id: "weekly",
+          label: "Weekly",
+          window: "weekly",
+          usedPercent: 55,
+          remainingPercent: 45,
+          resetsAt: "2026-12-15T00:00:00.000Z",
+        },
+      ],
+      resetCredits: [{ title: "Reset", expiresAt: "2026-12-20T00:00:00.000Z" }],
+    };
+    const api = museApi({ connected: true, method: "subscription", quota });
+    vi.mocked(api.vault.refreshQuota).mockResolvedValue({
+      harness: "muse",
+      quota: {
+        ...quota,
+        buckets: [
+          {
+            id: "5h",
+            label: "5h",
+            window: "5h",
+            usedPercent: 30,
+            remainingPercent: 70,
+            resetsAt: "2026-12-12T15:00:00.000Z",
+          },
+        ],
+      },
+    });
+    const region = await openPanel(api);
+    const panel = within(region);
+    expect(await panel.findByText("Plan: pro")).toBeTruthy();
+    expect(panel.getByText(/82% left/)).toBeTruthy();
+    expect(panel.getByText(/45% left/)).toBeTruthy();
+    expect(panel.getByText(/1 reset credit\(s\) available/)).toBeTruthy();
+    // Refresh asks again, and the fresh reading replaces the cached one in place.
+    fireEvent.click(panel.getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect(api.vault.refreshQuota).toHaveBeenCalledWith("muse"),
+    );
+    expect(await panel.findByText(/70% left/)).toBeTruthy();
+  });
+
+  it("shows Antigravity's separate model groups as separate allowances", async () => {
+    const { api } = fakeApi();
+    vi.mocked(api.vault.status).mockResolvedValue({
+      ...notConnected(),
+      harness: "antigravity",
+      connected: true,
+      method: "subscription",
+      quota: {
+        harness: "antigravity",
+        plan: null,
+        capturedAt: "2026-12-12T10:00:00.000Z",
+        buckets: [
+          {
+            id: "gemini-models:5h",
+            group: "Gemini Models",
+            label: "5h",
+            window: "5h",
+            usedPercent: 18,
+            remainingPercent: 82,
+          },
+          {
+            id: "claude-and-gpt-models:5h",
+            group: "Claude and GPT models",
+            label: "5h",
+            window: "5h",
+            usedPercent: 40,
+            remainingPercent: 60,
+          },
+        ],
+      },
+    });
+    renderWith(api, CodingPage, "/coding");
+    fireEvent.click(await screen.findByRole("radio", { name: "Antigravity" }));
+    const panel = within(
+      await screen.findByRole("region", { name: "Connect Antigravity" }),
+    );
+    expect(await panel.findByText(/Gemini Models · 5h/)).toBeTruthy();
+    expect(panel.getByText(/Claude and GPT models · 5h/)).toBeTruthy();
+    expect(panel.getByText(/82% left/)).toBeTruthy();
+    expect(panel.getByText(/60% left/)).toBeTruthy();
   });
 });
 
@@ -2625,8 +2774,10 @@ describe("connecting with an API key", () => {
     expect(link.href).toBe("https://console.mistral.ai/api-keys");
     expect(link.target).toBe("_blank");
     expect(link.rel).toBe("noopener noreferrer");
-    // No subscription sign-in to start here.
-    expect(panel.queryByRole("button", { name: /^Connect/ })).toBeNull();
+    // Its subscription sign-in is offered first, with the key as the other way (below, as Muse Code's is).
+    expect(
+      panel.getByRole("button", { name: "Connect Mistral Vibe" }),
+    ).toBeTruthy();
 
     const field = panel.getByLabelText("API key") as HTMLInputElement;
     expect(field.type).toBe("password");
@@ -2634,6 +2785,14 @@ describe("connecting with an API key", () => {
       name: "Save",
     }) as HTMLButtonElement;
     expect(save.disabled).toBe(true);
+    // The server's answer says which way Mistral Vibe is connected.
+    vi.mocked(api.vault.saveApiKey).mockResolvedValue({
+      harness: "mistral-vibe",
+      connected: true,
+      updatedAt: 1,
+      byteLength: null,
+      method: "api_key",
+    });
     fireEvent.change(field, { target: { value: `  ${VIBE_KEY}  ` } });
     expect(save.disabled).toBe(false);
     fireEvent.click(save);

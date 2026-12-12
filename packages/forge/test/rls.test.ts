@@ -19,6 +19,7 @@ describe("row-level security for the Gate's role", () => {
 		b = (await s.forge.start({ ownerId: "bo", role: "member" }, startReq("rls-b"))).threadId;
 		await s.pool.query("insert into pim_forge.forge_vault (owner_id, harness, version, sealed, byte_length) values ('ada','amp',1,'\\x01',1), ('bo','amp',1,'\\x02',1)");
 		await s.pool.query("insert into pim_forge.forge_repo_settings (owner_id, repo, setup_script) values ('ada','acme/app','a'), ('bo','acme/app','b')");
+		await s.pool.query("insert into pim_forge.forge_harness_quotas (owner_id, harness, snapshot) values ('ada','muse','{\"harness\":\"muse\",\"buckets\":[]}'), ('bo','muse','{\"harness\":\"muse\",\"buckets\":[]}')");
 		// A login that is a member of pim_gate and nothing else, with the table grants migration 0602 gives that role.
 		// Roles are cluster-wide, not per-database: this file is the only one that creates this role, under a name no
 		// other file uses, and it never alters a shared role.
@@ -38,12 +39,13 @@ describe("row-level security for the Gate's role", () => {
 
 	it("shows the Gate's role nothing when no owner is set, and only that owner's rows when one is", async () => {
 		const gdb = gate as unknown as Db;
-		for (const table of ["forge_threads", "forge_vault", "forge_repo_settings", "forge_events", "forge_inbox"]) {
+		for (const table of ["forge_threads", "forge_vault", "forge_repo_settings", "forge_events", "forge_inbox", "forge_harness_quotas"]) {
 			expect((await gate.query(`select count(*) c from pim_forge.${table}`)).rows[0].c, table).toBe("0");
 		}
 		const mine = scopedDb(gdb, "ada");
 		expect((await mine.query("select thread_id from pim_forge.forge_threads")).rows.map((r) => r.thread_id)).toEqual([a]);
 		expect((await mine.query("select owner_id from pim_forge.forge_vault")).rows.map((r) => r.owner_id)).toEqual(["ada"]);
+		expect((await mine.query("select owner_id, harness from pim_forge.forge_harness_quotas")).rows).toEqual([{ owner_id: "ada", harness: "muse" }]);
 		expect((await mine.query("select setup_script from pim_forge.forge_repo_settings")).rows).toEqual([{ setup_script: "a" }]);
 		// What hangs off a thread follows its owner.
 		expect((await mine.query("select distinct thread_id from pim_forge.forge_inbox")).rows.map((r) => r.thread_id)).toEqual([a]);

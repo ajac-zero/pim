@@ -2,6 +2,10 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { AgentEvent, EntryRecord } from "@earendil-works/pi-durable";
 import type { Activity } from "@pim/shared/activity-types";
 import { maskCode } from "@pim/shared/markdown-code";
+import type {
+  HarnessQuotaDelta,
+  HarnessQuotaSnapshot,
+} from "@pim/shared/quota";
 import {
   type MessagePart,
   projectEntries,
@@ -240,6 +244,10 @@ export type CodingThreadView = {
     source: "explicit" | "space default" | "harness default" | null;
   } | null;
   harness: CodingHarness;
+  /** The harness's subscription quota as last read for the person, when it can be asked (Muse Code, Codex, Antigravity, Mistral Vibe). */
+  quota?: HarnessQuotaSnapshot | null;
+  /** What the thread's last turn consumed of that quota, when it was read around the turn. */
+  lastQuotaDelta?: HarnessQuotaDelta | null;
   workspaceProvider: string;
   provider: string;
   pool: string;
@@ -352,12 +360,14 @@ export type HarnessLoginStatus = {
   updatedAt: number | null;
   byteLength: number | null;
   method?: "subscription" | "api_key";
+  /** The subscription quota last read for the harness, when it can be asked and one was read. */
+  quota?: HarnessQuotaSnapshot | null;
 };
 
 /** The harnesses a person connects with their own account: every one but Pi. */
 export type ConnectableHarness = Exclude<CodingHarness, "pi">;
 
-/** The harnesses a person connects with an API key they give Pim: Mistral Vibe and Amp only that way, Muse Code also with a subscription sign-in. */
+/** The harnesses a person connects with an API key they give Pim: Amp only that way, Muse Code and Mistral Vibe also with a subscription sign-in. */
 export type ApiKeyHarness = "mistral-vibe" | "amp" | "muse";
 
 export function isApiKeyHarness(
@@ -403,6 +413,11 @@ export type CodingVaultApi = {
     harness: ApiKeyHarness,
     apiKey: string,
   ) => Promise<HarnessLoginStatus>;
+  /** Reads the harness's subscription quota now; the answer is the fresh reading, or null when none could be read. */
+  refreshQuota: (harness: ConnectableHarness) => Promise<{
+    harness: ConnectableHarness;
+    quota: HarnessQuotaSnapshot | null;
+  }>;
 };
 
 /** The deployment's Gitea connection, as `GET /api/coding/gitea/status` says it; never a token. */
@@ -548,6 +563,8 @@ export const codingApi: CodingApi = {
         method: "PUT",
         body: JSON.stringify({ apiKey }),
       }),
+    refreshQuota: (harness) =>
+      call(vaultPath(harness, "/quota/refresh"), post()),
   },
 };
 

@@ -536,8 +536,14 @@ describe("Antigravity on a native Outpost (HOME apart from the workspace root)",
 	const SETTINGS = '{"theme":"dark"}';
 	const REFRESHED = tokenOf("refreshed-by-agy", "2026-12-11T01:00:00.000000000Z");
 	const TOKEN_PATH = "/workspace/.gemini/antigravity-cli/antigravity-oauth-token";
-	/** A stand-in `agy`: records what it found under `$HOME`, refreshes its token in place there as the real one does, and ends with a successful result. */
+	/** A stand-in `agy`: records what it found under `$HOME`, refreshes its token in place there as the real one does, and ends with a successful result. Its `usage` (the runner's quota reading around a turn) only reads the token through the link and answers with a usage payload, mutating nothing. */
 	const FAKE_AGY = `#!/bin/sh
+if [ "$1" = "usage" ]; then
+  token=$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token") || exit 1
+  case "$token" in *access_token*) ;; *) exit 1 ;; esac
+  printf '%s\\n' '{"command":{"data":{"groups":[{"label":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.82,"reset_time":"2026-12-12T15:00:00Z"},{"window":"weekly","remaining_fraction":0.45,"reset_time":"2026-12-15T00:00:00Z"}]}]}}}'
+  exit 0
+fi
 cap="$HOME/../agy-capture.txt"
 {
 printf 'HOME=%s\\n' "$HOME"

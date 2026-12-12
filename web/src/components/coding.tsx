@@ -1,4 +1,8 @@
 import { HARNESS_API_KEYS, HARNESS_DISCLOSURES } from "@pim/shared/harnesses";
+import type {
+  HarnessQuotaDelta,
+  HarnessQuotaSnapshot,
+} from "@pim/shared/quota";
 import { reasoningHeadings } from "@pim/shared/transcript";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -45,6 +49,7 @@ import {
   ListChecks,
   Loader2,
   Play,
+  RefreshCw,
   Server,
   TriangleAlert,
   Upload,
@@ -139,14 +144,50 @@ const FIELD_CLASS =
 
 const isActive = (state: CodingThreadState) => ACTIVE_STATES.includes(state);
 
-/** What a thread has spent: nothing is known of what a CLI that reports no cost spends, and a thread without a budget has no "of". */
+type QuotaT = ReturnType<typeof useI18n>["t"];
+
+/** What is left of a subscription, window by window: "87% left · 5h, resets …". */
+function quotaRemainingText(
+  quota: HarnessQuotaSnapshot,
+  t: QuotaT,
+  fmtDate?: (at: number) => string,
+) {
+  return quota.buckets
+    .map((bucket) => {
+      const resets = bucket.resetsAt
+        ? `, ${t("codingQuotaResets")} ${fmtDate ? fmtDate(Date.parse(bucket.resetsAt)) : bucket.resetsAt}`
+        : "";
+      const name = bucket.group
+        ? `${bucket.group} ${bucket.label}`
+        : bucket.label;
+      return `${t("codingQuotaLeft", { percent: Math.round(bucket.remainingPercent), name })}${resets}`;
+    })
+    .join(" · ");
+}
+
+/** What a turn consumed of each window it was read around: "~3% (5h) · ~1% (Weekly)", marked shared when another turn ran alongside it. */
+function quotaDeltaText(
+  delta: HarnessQuotaDelta,
+  quota: HarnessQuotaSnapshot | null | undefined,
+  t: QuotaT,
+) {
+  const labels = new Map((quota?.buckets ?? []).map((b) => [b.id, b.label]));
+  const used = delta.buckets
+    .map((b) => `~${Math.round(b.usedPercent)}% (${labels.get(b.id) ?? b.id})`)
+    .join(" · ");
+  return delta.sharedOverlap ? `${used} ${t("codingQuotaShared")}` : used;
+}
+
+/** What a thread has spent: nothing is known of what a CLI that reports no cost spends, and a thread without a budget has no "of". A subscription CLI's unmetered spend is said as what is left of its quota instead, when a reading was taken. */
 function spendText(
   thread: Pick<CodingThreadSummary, "harness" | "spentUsd" | "budgetUsd"> & {
     providerKind?: "workspace" | "agent-hosted";
     cost?: number | null;
+    quota?: HarnessQuotaSnapshot | null;
   },
   t: ReturnType<typeof useI18n>["t"],
   money: (usd: number) => string,
+  fmtDate?: (at: number) => string,
 ) {
   if (thread.providerKind === "agent-hosted")
     return thread.cost == null ? t("codingSpentUnmetered") : money(thread.cost);
@@ -156,7 +197,9 @@ function spendText(
     thread.harness === "antigravity" ||
     thread.harness === "muse"
   )
-    return t("codingSpentUnmetered");
+    return thread.quota?.buckets?.length
+      ? quotaRemainingText(thread.quota, t, fmtDate)
+      : t("codingSpentUnmetered");
   if (thread.budgetUsd === null)
     return t("codingSpentNoBudget", { spent: money(thread.spentUsd) });
   return t("codingSpent", {
@@ -316,7 +359,7 @@ function ThreadRow({ thread }: { thread: CodingThreadSummary }) {
               {t("codingQueuePosition", { position: thread.queue.position })}
             </span>
           )}
-          <span>{spendText(thread, t, money)}</span>
+          <span>{spendText(thread, t, money, date)}</span>
           <span>{date(thread.createdAt)}</span>
         </span>
       </Link>
@@ -889,12 +932,124 @@ export function HarnessConnectPanel({
 }: {
   harness: ConnectableHarness;
 }) {
-  // Muse Code takes either: its sign-in, with a key as the other way.
-  if (harness === "muse") return <SubscriptionConnectPanel harness={harness} />;
+  // Muse Code and Mistral Vibe take either: their sign-in, with a key as the other way.
+  if (harness === "muse" || harness === "mistral-vibe")
+    return <SubscriptionConnectPanel harness={harness} />;
   return isApiKeyHarness(harness) ? (
     <ApiKeyConnectPanel harness={harness} />
   ) : (
     <SubscriptionConnectPanel harness={harness} />
+  );
+}
+
+/** The harnesses whose subscription quota Pim can read: what their panels show, and what Refresh asks for. */
+const QUOTA_HARNESSES: readonly ConnectableHarness[] = [
+  "codex",
+  "antigravity",
+  "muse",
+  "mistral-vibe",
+];
+
+/**
+ * What is left of a connected harness's subscription: a bar per window (per
+ * model group on Antigravity, whose groups are separate allowances), any
+ * reset credits still to spend, and a Refresh that reads it now. Nothing
+ * when the harness has no quota to ask about.
+ */
+function QuotaStatus({
+  harness,
+  quota,
+}: {
+  harness: ConnectableHarness;
+  quota?: HarnessQuotaSnapshot | null;
+}) {
+  const { t, formatDate } = useI18n();
+  const api = useCodingApi();
+  const queryClient = useQueryClient();
+  const fmt = (iso: string) =>
+    formatDate(new Date(Date.parse(iso)), {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  const refresh = useMutation({
+    mutationFn: () => api.vault.refreshQuota(harness),
+    onSuccess: (next) => {
+      // The answer is the fresh reading: the panel shows it at once, keeping the cached one when none could be read.
+      queryClient.setQueryData(
+        ["coding", "vault", harness],
+        (old: { quota?: HarnessQuotaSnapshot | null } | undefined) =>
+          old ? { ...old, quota: next.quota ?? old.quota } : old,
+      );
+    },
+    onError: (error) => toast.error(problemText(error)),
+  });
+  if (!QUOTA_HARNESSES.includes(harness)) return null;
+  const credits = quota?.resetCredits ?? [];
+  const expiring = credits
+    .map((credit) => credit.expiresAt)
+    .filter((at): at is string => Boolean(at))
+    .sort()[0];
+  return (
+    <div className="flex flex-col gap-2.5">
+      {quota?.plan && (
+        <p className="text-muted-foreground text-sm">
+          {t("codingQuotaPlan", { plan: quota.plan })}
+        </p>
+      )}
+      {(quota?.buckets ?? []).map((bucket) => (
+        <div key={bucket.id} className="flex flex-col gap-1">
+          <div className="flex flex-wrap items-baseline gap-x-2 text-[13px]">
+            <span className="font-medium">
+              {bucket.group
+                ? `${bucket.group} · ${bucket.label}`
+                : bucket.label}
+            </span>
+            <span className="text-muted-foreground">
+              {Math.round(bucket.remainingPercent)}% {t("codingQuotaLeftShort")}
+              {bucket.resetsAt
+                ? ` · ${t("codingQuotaResets")} ${fmt(bucket.resetsAt)}`
+                : ""}
+            </span>
+          </div>
+          <div
+            role="img"
+            aria-label={`${bucket.label}: ${Math.round(bucket.remainingPercent)}% ${t("codingQuotaLeftShort")}`}
+            className="h-1.5 overflow-hidden rounded-full bg-muted"
+          >
+            <div
+              className="h-full rounded-full bg-foreground/70"
+              style={{
+                width: `${Math.min(100, Math.max(0, bucket.remainingPercent))}%`,
+              }}
+            />
+          </div>
+        </div>
+      ))}
+      {credits.length > 0 && (
+        <p className="text-muted-foreground text-sm">
+          {t("codingQuotaResetCredits", { count: credits.length })}
+          {expiring
+            ? ` · ${t("codingQuotaCreditsExpire")} ${fmt(expiring)}`
+            : ""}
+        </p>
+      )}
+      <div>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={refresh.isPending}
+          onClick={() => refresh.mutate()}
+        >
+          <RefreshCw
+            className={refresh.isPending ? "animate-spin" : undefined}
+          />
+          {t("codingQuotaRefresh")}
+        </Button>
+      </div>
+    </div>
   );
 }
 
@@ -991,20 +1146,23 @@ function ApiKeyConnectPanel({ harness }: { harness: ApiKeyHarness }) {
         connected={status.data?.connected}
       />
       {isConnected ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <p className="min-w-0 flex-1 text-muted-foreground text-sm">
-            {t("codingApiKeyConnectedNote", { harness: name })}
-          </p>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={disconnect.isPending}
-            onClick={() => disconnect.mutate()}
-          >
-            {t("codingDisconnect")}
-          </Button>
-        </div>
+        <>
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="min-w-0 flex-1 text-muted-foreground text-sm">
+              {t("codingApiKeyConnectedNote", { harness: name })}
+            </p>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={disconnect.isPending}
+              onClick={() => disconnect.mutate()}
+            >
+              {t("codingDisconnect")}
+            </Button>
+          </div>
+          <QuotaStatus harness={harness} quota={status.data?.quota} />
+        </>
       ) : (
         <>
           <div className="flex flex-col gap-2 text-muted-foreground text-sm">
@@ -1111,7 +1269,7 @@ function ApiKeyEntry({ harness }: { harness: ApiKeyHarness }) {
 function SubscriptionConnectPanel({
   harness,
 }: {
-  harness: Exclude<ConnectableHarness, "mistral-vibe" | "amp">;
+  harness: Exclude<ConnectableHarness, "amp">;
 }) {
   const { t } = useI18n();
   const api = useCodingApi();
@@ -1198,22 +1356,25 @@ function SubscriptionConnectPanel({
         connected={status.data?.connected}
       />
       {isConnected ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <p className="min-w-0 flex-1 text-muted-foreground text-sm">
-            {status.data?.method === "api_key"
-              ? t("codingApiKeyConnectedNote", { harness: name })
-              : t("codingConnectedNote", { harness: name })}
-          </p>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={disconnect.isPending}
-            onClick={() => disconnect.mutate()}
-          >
-            {t("codingDisconnect")}
-          </Button>
-        </div>
+        <>
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="min-w-0 flex-1 text-muted-foreground text-sm">
+              {status.data?.method === "api_key"
+                ? t("codingApiKeyConnectedNote", { harness: name })
+                : t("codingConnectedNote", { harness: name })}
+            </p>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={disconnect.isPending}
+              onClick={() => disconnect.mutate()}
+            >
+              {t("codingDisconnect")}
+            </Button>
+          </div>
+          <QuotaStatus harness={harness} quota={status.data?.quota} />
+        </>
       ) : waiting && userCode ? (
         <div className="flex flex-col gap-3">
           <ol className="list-decimal space-y-2 pl-5 text-sm">
@@ -1337,7 +1498,7 @@ function SubscriptionConnectPanel({
                 : t("codingConnect", { harness: name })}
             </Button>
           </div>
-          {harness === "muse" && (
+          {(harness === "muse" || harness === "mistral-vibe") && (
             <>
               <p className="text-muted-foreground text-sm">
                 {t("codingConnectOrKey")}
@@ -1579,8 +1740,24 @@ function ThreadSummary({ thread }: { thread: CodingThreadView }) {
       <div className="inline-flex items-center gap-1">
         <dt className="sr-only">{t("codingSpend")}</dt>
         <DollarSign className="size-3.5 shrink-0" />
-        <dd>{spendText(thread, t, money)}</dd>
+        <dd>{spendText(thread, t, money, date)}</dd>
       </div>
+      {/* Mistral Vibe reports dollars and has a subscription quota: both are said, the quota beside the spend. */}
+      {thread.harness === "mistral-vibe" && thread.quota?.buckets?.length ? (
+        <div className="inline-flex items-center gap-1">
+          <dt className="sr-only">{t("codingQuota")}</dt>
+          <dd>{quotaRemainingText(thread.quota, t, date)}</dd>
+        </div>
+      ) : null}
+      {thread.lastQuotaDelta?.buckets?.length ? (
+        <div className="inline-flex items-center gap-1">
+          <dt className="sr-only">{t("codingQuotaLastTurn")}</dt>
+          <dd>
+            {t("codingQuotaLastTurn")}:{" "}
+            {quotaDeltaText(thread.lastQuotaDelta, thread.quota, t)}
+          </dd>
+        </div>
+      ) : null}
       <div
         className="inline-flex items-center gap-1"
         title={formatDate(new Date(thread.createdAt), {

@@ -155,10 +155,34 @@ export class ForgeVault extends CodingVault {
 
 	override async loadApiKey(userId: string, harness: ApiKeyHarness): Promise<string | null> {
 		if (!isApiKeyHarness(harness)) throw new Error("No such coding harness API key");
-		const o = await this.openRaw(userId, apiKeyEntry(harness));
-		if (!o.plaintext) return null;
-		const key = new TextDecoder().decode(o.plaintext);
-		return apiKeyProblem(harness, key) === null ? key : null;
+		const entry = apiKeyEntry(harness);
+		// A key kept before the harness took a login of its own sits in the harness's own entry, sealed under its name (see CodingVault.loadApiKey).
+		for (const each of entry === harness ? [entry] : [entry, harness]) {
+			const o = await this.openRaw(userId, each);
+			if (!o.plaintext) continue;
+			const key = new TextDecoder().decode(o.plaintext);
+			if (apiKeyProblem(harness, key) === null) return key;
+		}
+		return null;
+	}
+
+	/**
+	 * Each harness's entry for the person, never what it holds. One correction
+	 * over the backend's: a Mistral API key kept before Mistral Vibe took a
+	 * login sits in the login's entry sealed as a key, which the backend
+	 * cannot tell from a login archive, so a harness whose "login" opens as
+	 * no login but as the person's key is connected with its key, as it was.
+	 */
+	override async status(userId: string): Promise<VaultStatus[]> {
+		const all = await super.status(userId);
+		return Promise.all(
+			all.map(async (s) => {
+				if (s.method !== "subscription" || !isApiKeyHarness(s.harness) || apiKeyEntry(s.harness) === s.harness) return s;
+				const login = await this.load(userId, s.harness as LoginHarness);
+				if (login.files) return s;
+				return (await this.loadApiKey(userId, s.harness)) ? { ...s, byteLength: null, method: "api_key" as const } : s;
+			}),
+		);
 	}
 
 	override async saveApiKey(userId: string, harness: ApiKeyHarness, apiKey: string): Promise<VaultStatus> {

@@ -2,7 +2,12 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { museAuth } from "@pim/coding/support/muse";
+import type { HarnessQuotaSnapshot } from "@pim/shared/quota";
+import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
 import { GiteaConnection } from "../src/gitea";
+import { HarnessQuotaRefresh } from "../src/quota-refresh";
+import { clearHarnessQuota, loadHarnessQuota, loadHarnessQuotas, upsertHarnessQuota } from "../src/quotas";
 import { type Authenticate, codingGitea, codingRest, codingVault, compose } from "../src/http";
 import { ForgeVault, LocalEnvelopeCrypto } from "../src/vault";
 import { ScriptedPort, ada, startReq, stack } from "./stack";
@@ -207,6 +212,7 @@ describe("coding vault and Gitea routes", () => {
 	let now = Date.now();
 	const grants = { refresh: 0, failRefresh: false };
 	const connected: string[] = [];
+	let quotaRefresh: { calls: string[]; refresh(o: string, h: string): Promise<{ harness: string; quota: HarnessQuotaSnapshot }> };
 	const call = async (who: string | null, method: string, path: string, body?: object) => {
 		const res = await handler(new Request(`https://pim.example.test${path}`, { method, headers: { ...(who ? { "x-user": who } : {}), "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }));
 		return { status: res!.status, text: await res!.text() };
@@ -236,7 +242,27 @@ describe("coding vault and Gitea routes", () => {
 		await new Promise<void>((r) => giteaServer.listen(0, "127.0.0.1", r));
 		gitea = new GiteaConnection(s.db, crypto, { baseUrl: `http://127.0.0.1:${(giteaServer.address() as AddressInfo).port}`, clientId: "cid", clientSecret: "csecret", redirectUri: "https://pim.example.test/api/coding/gitea/callback" }, fetch, () => now);
 		const login = { start: async (o: string, h: string) => ({ started: h, o }), status: async () => ({ state: "waiting" }), cancel: async () => ({}), submitCode: async (_o: string, _h: string, c: string) => ({ got: c }) };
-		handler = compose(codingVault({ vault, authenticate, login, connected: async (o, h) => void connected.push(`${o}:${h}`) }), codingGitea({ gitea, authenticate }));
+		quotaRefresh = {
+			calls: [] as string[],
+			async refresh(o: string, h: string) {
+				this.calls.push(`${o}:${h}`);
+				const quota = { harness: h, plan: "pro", capturedAt: new Date().toISOString(), buckets: [{ id: "5h", label: "5h", window: "5h", usedPercent: 33, remainingPercent: 67 }] };
+				await upsertHarnessQuota(s.db, o, quota);
+				return { harness: h, quota };
+			},
+		};
+		handler = compose(
+			codingVault({
+				vault,
+				authenticate,
+				login,
+				quotaRefresh,
+				quotas: (o) => loadHarnessQuotas(s.db, o),
+				clearQuota: (o, h) => clearHarnessQuota(s.db, o, h),
+				connected: async (o, h) => void connected.push(`${o}:${h}`),
+			}),
+			codingGitea({ gitea, authenticate }),
+		);
 	});
 	afterAll(async () => {
 		giteaServer.closeAllConnections();
@@ -390,5 +416,38 @@ describe("coding vault and Gitea routes", () => {
 		expect(jsonOf(await call("bob", "DELETE", "/api/coding/vault/amp")).connected).toBe(false);
 		// Another person's own status is their own.
 		expect(jsonOf(await call("zed", "GET", "/api/coding/vault/amp")).connected).toBe(false);
+	});
+
+	it("reports the cached quota beside the harness, refreshes it on demand, and forgets it on disconnect", async () => {
+		const snapshot = { harness: "muse", plan: "pro", capturedAt: "2026-12-12T10:00:00.000Z", buckets: [{ id: "5h", label: "5h", window: "5h", usedPercent: 21, remainingPercent: 79, resetsAt: "2026-12-12T15:00:00.000Z" }] };
+		await upsertHarnessQuota(s.db, "bob", snapshot);
+		// The list and the single status carry it; another person's does not.
+		expect(jsonOf(await call("bob", "GET", "/api/coding/vault")).harnesses.find((h: any) => h.harness === "muse").quota).toEqual(snapshot);
+		expect(jsonOf(await call("bob", "GET", "/api/coding/vault/muse")).quota).toEqual(snapshot);
+		expect(jsonOf(await call("zed", "GET", "/api/coding/vault/muse")).quota).toBeUndefined();
+		// The refresh reads it now, caches the answer, and the vault reports the fresh one.
+		const refreshed = await call("bob", "POST", "/api/coding/vault/muse/quota/refresh", {});
+		expect(refreshed.status).toBe(200);
+		expect(jsonOf(refreshed)).toMatchObject({ harness: "muse", quota: { plan: "pro", buckets: [{ id: "5h", usedPercent: 33 }] } });
+		expect(quotaRefresh.calls).toContain("bob:muse");
+		expect((await loadHarnessQuota(s.db, "bob", "muse"))?.buckets[0]).toMatchObject({ usedPercent: 33 });
+		// Disconnecting forgets both the sign-in and the reading that described it.
+		await call("bob", "DELETE", "/api/coding/vault/muse");
+		expect(jsonOf(await call("bob", "GET", "/api/coding/vault/muse")).quota).toBeUndefined();
+		expect(await loadHarnessQuota(s.db, "bob", "muse")).toBeNull();
+	});
+
+	it("reads a harness's quota in a short-lived workspace for that person alone, and refuses a harness with none", async () => {
+		const provider = new FakeWorkspaceProvider();
+		provider.register("muse", async () => ({ stdout: `${JSON.stringify({ allowance: { tier: "pro", window: { usedPercent: 44, resetsAtMs: Date.parse("2026-12-12T15:00:00.000Z") } } })}\n`, code: 0 }));
+		const refresh = new HarnessQuotaRefresh({ provider, image: "pim-workspace:local", vault: () => vault, db: s.db });
+		await vault.save("zed", "muse", [{ path: "muse/auth.json", mode: 0o600, data: new TextEncoder().encode(museAuth()) }], 0);
+		const read = await refresh.refresh("zed", "muse");
+		expect(read.quota?.buckets[0]).toMatchObject({ id: "5h", usedPercent: 44, remainingPercent: 56 });
+		expect((await loadHarnessQuota(s.db, "zed", "muse"))?.buckets[0]).toMatchObject({ usedPercent: 44 });
+		// The reading's workspace is gone, and a harness with no quota to ask about is refused in the open.
+		expect(await provider.list({})).toEqual([]);
+		await expect(refresh.refresh("zed", "claude-code")).rejects.toThrow(/no subscription quota/);
+		await expect(refresh.refresh("zed", "nonsense")).rejects.toThrow(/No coding harness/);
 	});
 });

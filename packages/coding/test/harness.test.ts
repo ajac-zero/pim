@@ -10,6 +10,7 @@ import { authEnv } from "../src/harness/auth";
 import { CODEX_FLAGS, CodexJsonParser, codex, shellScript } from "../src/harness/codex";
 import { cliHarness } from "../src/harness/index";
 import { MuseExecParser, muse } from "../src/harness/muse";
+import { runHarnessQuotaProbe } from "../src/harness/quota";
 import { describeModelFailure, parseModelFailure } from "../src/model-error";
 import { type HarnessAuth, HarnessRunner, LineBuffer, type RunRecord, recoverRun, type RunnerDeps } from "../src/harness/runner";
 import type { CliHarness, HarnessEvent, HarnessFiles, HarnessTurn } from "../src/harness/types";
@@ -650,6 +651,23 @@ printf 'SETTINGS=%s\\n' "$(cat "$HOME/.gemini/antigravity-cli/settings.json")"
 		expect(stat.isSymbolicLink()).toBe(false);
 	});
 
+	it.skipIf(process.platform === "win32")("reads the quota through the same link, so a reading before any turn finds the restored login when HOME is not the workspace root", async () => {
+		const { home, work, bin } = await setup();
+		// A stand-in `agy` that answers usage only when it can read the restored token under $HOME, as the real one must.
+		await fs.writeFile(
+			path.join(bin, "agy"),
+			`#!/bin/sh\nif grep -q restored "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" 2>/dev/null; then printf '%s\\n' '{"command":{"data":{"groups":[{"label":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.82,"reset_time":"2026-12-12T15:00:00Z"}]}]}}}'; else echo no-login >&2; exit 1; fi\n`,
+			{ mode: 0o755 },
+		);
+		const resolve = typeof antigravity.quota?.command === "function" ? antigravity.quota.command(work) : antigravity.quota!.command;
+		const [exe, ...rest] = resolve;
+		const run = spawnSync(exe!, rest, { encoding: "utf8", env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH ?? ""}` } });
+		expect(run.status, run.stderr).toBe(0);
+		const snapshot = antigravity.quota!.parse(run.stdout, "2026-12-12T10:00:00.000Z");
+		expect(snapshot?.buckets[0]).toMatchObject({ id: "gemini-models:5h", remainingPercent: 82 });
+		expect((await fs.lstat(path.join(home, ".gemini/antigravity-cli"))).isSymbolicLink()).toBe(true);
+	});
+
 	it.skipIf(process.platform === "win32")("never replaces the restored login when $HOME/.gemini already reaches it", async () => {
 		const { home, work, bin } = await setup();
 		await fs.symlink(path.join(work, ".gemini"), path.join(home, ".gemini"));
@@ -842,13 +860,15 @@ describe("Mistral Vibe's streaming output", () => {
 describe("Mistral Vibe's command line", () => {
 	const flag = (command: string[], name: string) => command[command.indexOf(name) + 1];
 
-	it("starts Vibe through a shell that makes the run's directory anew, with Pim's instructions in its new home and the prompt in a file", () => {
+	it("starts Vibe through a shell that makes the run's directory anew, with Pim's instructions in its home and the prompt in a file", () => {
 		const command = mistralVibe.buildCommand(VIBE_TURN);
 		expect(command.slice(0, 2)).toEqual(["/bin/sh", "-c"]);
 		const script = command[2]!;
-		expect(script).toContain('rm -rf "$d" && mkdir -p "$d/home"');
-		expect(script).toContain('> "$d/home/AGENTS.md"');
-		expect(script).toContain('VIBE_HOME="$d/home" exec "$@"');
+		// The run's directory is new each turn; its home (VIBE_HOME, from the vault's files) is the person's own, so a subscription sign-in in it is the one the run uses.
+		expect(script).toContain('rm -rf "$d" && mkdir -p "$d" "$VIBE_HOME"');
+		expect(script).toContain('> "$VIBE_HOME/AGENTS.md"');
+		expect(script).toContain("exec \"$@\"");
+		expect(script).not.toContain('VIBE_HOME="$d/home"');
 		// $0, then the directory, the instructions and the prompt, then Vibe's own command line.
 		expect(command.slice(3, 5)).toEqual(["vibe", VIBE_DIR]);
 		expect(command[5]).toMatch(/^Don't push\.\n\nThe repository's own AGENTS\.md files and \.vibe\/ configuration aren't loaded for you/);
@@ -889,10 +909,13 @@ describe("Mistral Vibe's command line", () => {
 		expect(mistralVibe.signalCommand(VIBE_TURN.sessionId, "INT")).toEqual(["pkill", "-INT", "-f", `${VIBE_DIR}/out`]);
 		// Only Vibe's own command line, after the shell's `exec`, carries it.
 		expect(command.slice(7).join(" ")).toContain(`${VIBE_DIR}/out`);
-		expect(mistralVibe).toMatchObject({ id: "mistral-vibe", name: "Mistral Vibe", apiKeyEnv: "MISTRAL_API_KEY", shellTool: "file_system.bash", egress: ["api.mistral.ai"] });
-		expect(mistralVibe.login).toBeUndefined();
+		expect(mistralVibe).toMatchObject({ id: "mistral-vibe", name: "Mistral Vibe", apiKeyEnv: "MISTRAL_API_KEY", shellTool: "file_system.bash", egress: ["api.mistral.ai", "auth.mistral.ai"] });
+		// Its subscription sign-in is the device-code flow (checked below), and its tokens live in files, never a keychain.
+		expect(mistralVibe.login?.mode).toBe("device_code");
 		expect(mistralVibe.env).toEqual({
 			VIBE_SESSION_LOGGING__SAVE_DIR: VIBE_SESSIONS,
+			VIBE_TOKEN_STORE: "file",
+			VIBE_CLI_OIDC_FLOW: "device",
 			VIBE_ENABLE_MCP: "false",
 			VIBE_ENABLE_CONNECTORS: "false",
 			VIBE_ENABLE_SUBAGENTS: "false",
@@ -906,6 +929,235 @@ describe("Mistral Vibe's command line", () => {
 		});
 		expect(VIBE_SESSIONS).toBe("/workspace/.vibe-sessions");
 		expect(JSON.stringify(command)).not.toContain("MISTRAL_API_KEY");
+	});
+});
+
+describe("subscription quota probes", () => {
+	const at = "2026-12-12T10:00:00.000Z";
+
+	it("reads Muse Code's allowance: its tier and its five-hour and weekly windows", () => {
+		expect(muse.quota?.command).toEqual(["muse", "usage", "--json"]);
+		const snapshot = muse.quota!.parse(
+			JSON.stringify({ allowance: { tier: "pro", window: { usedPercent: 12.5, resetsAtMs: Date.parse("2026-12-12T15:00:00.000Z") }, weekly: { usedPercent: 40, resetsAtMs: Date.parse("2026-12-15T00:00:00.000Z") } } }),
+			at,
+		);
+		expect(snapshot).toEqual({
+			harness: "muse",
+			plan: "pro",
+			capturedAt: at,
+			buckets: [
+				{ id: "5h", label: "5h", window: "5h", usedPercent: 12.5, remainingPercent: 87.5, resetsAt: "2026-12-12T15:00:00.000Z" },
+				{ id: "weekly", label: "Weekly", window: "weekly", usedPercent: 40, remainingPercent: 60, resetsAt: "2026-12-15T00:00:00.000Z" },
+			],
+		});
+		// A preamble does not cost the reading, and no reading is no snapshot.
+		expect(muse.quota!.parse(`Checking usage\n${JSON.stringify({ allowance: { tier: "pro", window: { usedPercent: 1, resetsAtMs: 1 } } })}`, at)?.buckets).toHaveLength(1);
+		expect(muse.quota!.parse("not json", at)).toBeNull();
+		expect(muse.quota!.parse("{}", at)).toBeNull();
+	});
+
+	it("reads Antigravity's usage per model group, keeping the groups' allowances apart", () => {
+		// Through the turn's login-link wrapper (checked against a real shell below), with the restored directory under the given root.
+		const command = typeof antigravity.quota?.command === "function" ? antigravity.quota.command("/workspace") : antigravity.quota?.command;
+		expect(command?.slice(0, 2)).toEqual(["/bin/sh", "-c"]);
+		expect(command?.slice(3)).toEqual(["agy", "/workspace/.gemini/antigravity-cli", "agy", "usage", "--json"]);
+		const snapshot = antigravity.quota!.parse(
+			JSON.stringify({
+				command: {
+					data: {
+						groups: [
+							{
+								label: "Gemini Models",
+								buckets: [
+									{ window: "5h", remaining_fraction: 0.82, reset_time: "2026-12-12T15:00:00Z" },
+									{ window: "weekly", remaining_fraction: 0.45, reset_time: "2026-12-15T00:00:00Z" },
+								],
+							},
+							{ label: "Claude and GPT models", buckets: [{ window: "5h", remaining_fraction: 0.6, reset_time: "2026-12-12T16:00:00Z" }] },
+						],
+					},
+				},
+			}),
+			at,
+		);
+		expect(snapshot?.buckets).toEqual([
+			{ id: "gemini-models:5h", group: "Gemini Models", label: "Gemini Models 5h", window: "5h", usedPercent: 18, remainingPercent: 82, resetsAt: "2026-12-12T15:00:00.000Z" },
+			{ id: "gemini-models:weekly", group: "Gemini Models", label: "Gemini Models weekly", window: "weekly", usedPercent: 55, remainingPercent: 45, resetsAt: "2026-12-15T00:00:00.000Z" },
+			{ id: "claude-and-gpt-models:5h", group: "Claude and GPT models", label: "Claude and GPT models 5h", window: "5h", usedPercent: 40, remainingPercent: 60, resetsAt: "2026-12-12T16:00:00.000Z" },
+		]);
+		expect(antigravity.quota!.parse("{}", at)).toBeNull();
+	});
+
+	it("reads Codex's rate limits and its available reset credits", () => {
+		const command = codex.quota!.command as readonly string[];
+		expect(command[0]).toBe("node");
+		expect(command.join(" ")).toContain("account/rateLimits/read");
+		const snapshot = codex.quota!.parse(
+			JSON.stringify({
+				rateLimits: {
+					planType: "plus",
+					primary: { usedPercent: 18, windowDurationMins: 300, resetsAt: Date.parse("2026-12-12T15:00:00.000Z") / 1000 },
+					secondary: { usedPercent: 55, windowDurationMins: 10080, resetsAt: Date.parse("2026-12-15T00:00:00.000Z") / 1000 },
+				},
+				rateLimitResetCredits: {
+					credits: [
+						{ id: "credit-1", title: "Weekly reset", status: "available", expiresAt: Date.parse("2026-12-20T00:00:00.000Z") / 1000 },
+						{ id: "credit-2", title: "Spent", status: "redeemed" },
+					],
+				},
+			}),
+			at,
+		);
+		expect(snapshot).toEqual({
+			harness: "codex",
+			plan: "plus",
+			capturedAt: at,
+			buckets: [
+				{ id: "5h", window: "5h", label: "5h", usedPercent: 18, remainingPercent: 82, resetsAt: "2026-12-12T15:00:00.000Z" },
+				{ id: "weekly", window: "weekly", label: "Weekly", usedPercent: 55, remainingPercent: 45, resetsAt: "2026-12-15T00:00:00.000Z" },
+			],
+			resetCredits: [{ id: "credit-1", title: "Weekly reset", expiresAt: "2026-12-20T00:00:00.000Z" }],
+		});
+		expect(codex.quota!.parse("{}", at)).toBeNull();
+	});
+
+	it("reads Mistral Vibe's billing budgets and plan, with amounts", () => {
+		const command = mistralVibe.quota!.command as readonly string[];
+		expect(command[0]).toBe("node");
+		expect(command.join(" ")).toContain("/billing/budget");
+		const snapshot = mistralVibe.quota!.parse(
+			JSON.stringify({
+				budget: {
+					vibe_budget: { usage_percentage: 31.5, initial_budget: 50, reset_at: "2027-01-01T00:00:00Z" },
+					api_budget: { usage_percentage: 12, initial_budget: 100, reset_at: "2027-01-01T00:00:00Z" },
+					currency: "EUR",
+				},
+				subscription: { plan_name: "Pro" },
+			}),
+			at,
+		);
+		expect(snapshot).toEqual({
+			harness: "mistral-vibe",
+			plan: "Pro",
+			capturedAt: at,
+			buckets: [
+				{ id: "vibe_budget", label: "Vibe budget", window: "monthly", usedPercent: 31.5, remainingPercent: 68.5, resetsAt: "2027-01-01T00:00:00.000Z", used: 15.75, limit: 50, currency: "EUR" },
+				{ id: "api_budget", label: "API budget", window: "monthly", usedPercent: 12, remainingPercent: 88, resetsAt: "2027-01-01T00:00:00.000Z", used: 12, limit: 100, currency: "EUR" },
+			],
+		});
+		// A budget Mistral didn't answer is absent; neither answered is no snapshot.
+		expect(mistralVibe.quota!.parse(JSON.stringify({ budget: { vibe_budget: null, api_budget: null }, subscription: { plan_name: "Pro" } }), at)).toBeNull();
+	});
+
+	it("writes a rotated refresh token back to the file store (0600) when its quota probe refreshes an expired sign-in", async () => {
+		// The probe script against a stubbed issuer/billing API (injected fetch): rotation persisted, omission preserved.
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pim-vibe-quota-"));
+		try {
+			const home = path.join(root, "home");
+			await fs.mkdir(home, { recursive: true });
+			const stub = path.join(root, "stub-fetch.cjs");
+			await fs.writeFile(
+				stub,
+				[
+					"globalThis.fetch = async (url, init) => {",
+					"  const u = String(url);",
+					"  const json = (body, ok = true) => ({ ok, json: async () => body });",
+					"  if (u.endsWith('/.well-known/openid-configuration')) return json({ token_endpoint: 'https://auth.mistral.ai/oauth2/token' });",
+					"  if (u.includes('/oauth2/token')) {",
+					"    if (!String(init.body).includes('refresh_token=old-refresh')) return json({ error: 'bad_grant' }, false);",
+					"    const omit = process.env.STUB_OMIT_ROTATION === '1';",
+					"    return json({ id_token: 'new-id', access_token: 'new-access', expires_in: 3600, ...(omit ? {} : { refresh_token: 'new-refresh' }) });",
+					"  }",
+					"  if (u.includes('/billing/budget')) return json({ vibe_budget: { usage_percentage: 10, initial_budget: 50, reset_at: '2027-01-01T00:00:00Z' } });",
+					"  if (u.includes('/billing/subscription')) return json({ plan_name: 'Pro' });",
+					"  return json({}, false);",
+					"};",
+					"",
+				].join("\n"),
+			);
+			const script = (mistralVibe.quota!.command as readonly string[])[2]!;
+			const run = async (omitRotation: boolean) => {
+				const tokens = { subject: "s", id_token: "old-id", access_token: "old-access", refresh_token: "old-refresh", id_token_expires_at: 1, client_id: "cid" };
+				await fs.writeFile(path.join(home, "oidc_tokens.json"), JSON.stringify({ version: 1, entries: { "cli-oidc:v1:tokens": JSON.stringify(tokens), other: "keep" } }), { mode: 0o644 });
+				const env: Record<string, string | undefined> = { ...process.env, VIBE_HOME: home, NODE_OPTIONS: `--require ${stub}`, ...(omitRotation ? { STUB_OMIT_ROTATION: "1" } : {}) };
+				delete env.MISTRAL_API_KEY;
+				const { status, stdout, stderr } = spawnSync("node", ["-e", script], { encoding: "utf8", env });
+				expect(status, stderr).toBe(0);
+				const stored = JSON.parse(await fs.readFile(path.join(home, "oidc_tokens.json"), "utf8"));
+				return { tokens: JSON.parse(stored.entries["cli-oidc:v1:tokens"]), other: stored.entries.other, mode: (await fs.stat(path.join(home, "oidc_tokens.json"))).mode & 0o777, stdout };
+			};
+			// Rotated: the new refresh token is what the store holds, at 0600, the rest of the store untouched.
+			const rotated = await run(false);
+			expect(rotated.tokens).toMatchObject({ id_token: "new-id", access_token: "new-access", refresh_token: "new-refresh", client_id: "cid" });
+			expect(rotated.tokens.id_token_expires_at).toBeGreaterThan(Date.now() / 1000);
+			expect(rotated.mode).toBe(0o600);
+			expect(rotated.other).toBe("keep");
+			expect(mistralVibe.quota!.parse(rotated.stdout, at)?.plan).toBe("Pro");
+			// Omitted by the issuer: the refresh token the probe spent is kept, not erased.
+			const preserved = await run(true);
+			expect(preserved.tokens).toMatchObject({ id_token: "new-id", refresh_token: "old-refresh" });
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("finds Mistral Vibe's device-code page and code in what its sign-in prints", () => {
+		const login = mistralVibe.login!;
+		expect(login.mode).toBe("device_code");
+		expect(login.command[0]).toBe("node");
+		expect(login.command.join(" ")).toContain("setup/oidc-start");
+		expect(login.command.join(" ")).toContain("'device'");
+		const printed = "Open this page to sign in: https://auth.mistral.ai/device?user_code=ABCD-EFGH\nEnter this code: ABCD-EFGH\n";
+		expect(login.authorizationUrl(printed)).toBe("https://auth.mistral.ai/device?user_code=ABCD-EFGH");
+		expect(login.userCode!(printed)).toBe("ABCD-EFGH");
+		expect(login.userCode!("Open this page to sign in: https://auth.mistral.ai/device\n")).toBeNull();
+		expect(login.authorizationUrl("Open https://evil.example/device")).toBeNull();
+	});
+
+	it("gives a harness with no probe none, and takes a secret out of what a probe prints", async () => {
+		expect(claudeCode.quota).toBeUndefined();
+		const key = "LLM_1607358788850350_TESTMUSEKEY0123456789";
+		const workspace = {
+			root: "/workspace",
+			async *exec() {
+				yield { type: "stdout", data: `${JSON.stringify({ allowance: { tier: key, window: { usedPercent: 5, resetsAtMs: Date.parse("2026-12-12T15:00:00.000Z") } } })}\n` } as ExecEvent;
+				yield { type: "exit", code: 0 } as ExecEvent;
+			},
+		} as unknown as Workspace;
+		const snapshot = await runHarnessQuotaProbe(muse, workspace, {}, { secrets: [key] });
+		expect(snapshot?.plan).toBe("[redacted]");
+		expect(JSON.stringify(snapshot)).not.toContain(key);
+	});
+
+	it("reads the quota around a turn, before and after, with the login in place", async () => {
+		const calls: string[][] = [];
+		let readings = 0;
+		const workspace = {
+			root: "/workspace",
+			async *exec(cmd: string[]) {
+				calls.push(cmd);
+				if (cmd[1] === "usage") {
+					const usedPercent = readings++ === 0 ? 10 : 25;
+					yield { type: "stdout", data: `${JSON.stringify({ allowance: { tier: "pro", window: { usedPercent, resetsAtMs: Date.parse("2026-12-12T15:00:00.000Z") } } })}\n` };
+					yield { type: "exit", code: 0 };
+					return;
+				}
+				yield* prints(museLines("turn"));
+			},
+			async readFile() {
+				throw new WorkspaceFileError("none");
+			},
+			async remove() {},
+		} as unknown as Workspace;
+		const log: string[] = [];
+		const runner = new HarnessRunner(deps(workspace, log, { harness: muse, auth: { mode: "subscription" } }).options);
+		const turn: HarnessTurn = { ...TURN, sessionId: MUSE_SESSION, model: "muse-ember-1.1" };
+		await runner.prepare("op-1", { sessionId: turn.sessionId, resume: false });
+		const result = await runner.run(turn, 60_000);
+		expect(result.status).toBe("done");
+		expect(calls.map((cmd) => cmd.slice(0, 2).join(" "))).toEqual(["muse usage", "muse exec", "muse usage"]);
+		expect(result.quotaBefore?.buckets[0]).toMatchObject({ id: "5h", usedPercent: 10 });
+		expect(result.quotaAfter?.buckets[0]).toMatchObject({ id: "5h", usedPercent: 25 });
 	});
 });
 
@@ -943,6 +1195,11 @@ function scripted(script: Script, files = new Map<string, string>()) {
 	const log: string[] = [];
 	const workspace = {
 		async *exec(cmd: string[], options: ExecOptions): AsyncGenerator<ExecEvent> {
+			// A quota probe (the runner's before/after readings, ./quota.ts): it answers nothing here and is not one of the turn's commands. The probe's own tests drive it directly. Antigravity's probe rides its login-link wrapper, so its `usage` is an element deep in the argv.
+			if ((cmd[0] === "node" && cmd[1] === "-e") || cmd[1] === "usage" || (cmd[0] === "/bin/sh" && cmd.includes("usage"))) {
+				yield { type: "exit", code: 0 };
+				return;
+			}
 			commands.push({ cmd, options });
 			if (cmd[0] === "pkill") {
 				log.push(`signal ${cmd[1]}`);
@@ -1162,7 +1419,11 @@ describe("a CLI harness run", () => {
 			const runner = await prepared(options);
 			const started = Date.now();
 			const running = runner.run(TURN, how === "timeout" ? 30 : 60_000);
-			if (how === "abort") await runner.abort();
+			// The abort lands once the CLI is actually running (a quota reading goes first, when the harness has one).
+			if (how === "abort") {
+				await vi.waitFor(() => expect(log).toContain("claude"));
+				await runner.abort();
+			}
 			const result = await running;
 			expect(result).toMatchObject({ status: "unanswered", reason: how === "abort" ? "aborted" : "timeout" });
 			await vi.waitFor(() => expect(signals.sent).toEqual(["INT", "KILL"]));
@@ -1889,8 +2150,9 @@ describe("a Muse Code run", () => {
 		expect(asked).toEqual([]);
 		expect(await authEnv(thread, muse, key, login(false))).toEqual({ mode: "env", env: { META_API_KEY: KEY }, secrets: [KEY] });
 		expect(await authEnv(thread, muse, async () => null, login(false))).toEqual({ mode: "signed_out" });
-		// A harness with a key and no login of its own never asks about one.
-		expect(await authEnv(thread, mistralVibe, async () => KEY, login(true))).toMatchObject({ mode: "env" });
+		// Mistral Vibe takes either too, and its login wins the same way: with one, the key is not handed over; without one, the key is the sign-in.
+		expect(await authEnv(thread, mistralVibe, async () => KEY, login(true))).toEqual({ mode: "subscription" });
+		expect(await authEnv(thread, mistralVibe, async () => KEY, login(false))).toEqual({ mode: "env", env: { MISTRAL_API_KEY: KEY }, secrets: [KEY] });
 	});
 });
 
@@ -1919,6 +2181,9 @@ describe("a Mistral Vibe run", () => {
 			sessionCostUsd: 0.007125,
 			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			sessionUsage: { input: 2500, output: 200, cacheRead: 12500, cacheWrite: 0 },
+			// The quota readings around the turn: the scripted workspace answers neither.
+			quotaBefore: null,
+			quotaAfter: null,
 			model: "mistral-vibe-cli-latest",
 			lines: 8,
 		});
@@ -2068,8 +2333,9 @@ describe("a run signed in with an API key", () => {
 
 	it("lists Mistral Vibe among the CLI harnesses, with the variable and hosts it needs", () => {
 		expect(cliHarness("mistral-vibe")).toBe(mistralVibe);
-		expect(mistralVibe).toMatchObject({ name: "Mistral Vibe", apiKeyEnv: "MISTRAL_API_KEY", egress: ["api.mistral.ai"] });
-		expect(mistralVibe.login).toBeUndefined();
+		expect(mistralVibe).toMatchObject({ name: "Mistral Vibe", apiKeyEnv: "MISTRAL_API_KEY", egress: ["api.mistral.ai", "auth.mistral.ai"] });
+		expect(mistralVibe.login?.mode).toBe("device_code");
+		expect((mistralVibe.quota?.command as readonly string[])[0]).toBe("node");
 	});
 });
 

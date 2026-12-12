@@ -1,9 +1,14 @@
+import { randomBytes } from "node:crypto";
 import pg from "pg";
 import { inject } from "vitest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { museAuth } from "@pim/coding/support/muse";
+import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
 import { type Db, migrate, scopedDb } from "../src/db";
+import { HarnessQuotaRefresh } from "../src/quota-refresh";
 import { clearHarnessQuota, loadHarnessQuota, loadHarnessQuotas, upsertHarnessQuota } from "../src/quotas";
 import { ForgeStore } from "../src/store";
+import { ForgeVault, LocalEnvelopeCrypto } from "../src/vault";
 import { ada, startReq, stack } from "./stack";
 
 describe("row-level security for the Gate's role", () => {
@@ -88,12 +93,27 @@ describe("row-level security for the Gate's role", () => {
 		expect((await loadHarnessQuota(scopedDb(gdb, "ada"), "ada", "muse"))?.harness).toBe("muse");
 		expect(await loadHarnessQuota(scopedDb(gdb, "bo"), "ada", "muse")).toBeNull();
 		expect(Object.keys(await loadHarnessQuotas(scopedDb(gdb, "ada"), "ada"))).toEqual(["muse"]);
+		// With no owner set the Gate sees and changes nothing, however the statement is shaped.
+		expect((await gate.query("select owner_id from pim_forge.forge_harness_quotas")).rows).toEqual([]);
+		expect((await gate.query("update pim_forge.forge_harness_quotas set snapshot = '{}'")).rowCount).toBe(0);
+		expect((await gate.query("delete from pim_forge.forge_harness_quotas")).rowCount).toBe(0);
+		// The refresh itself, through its production code over the bare Gate db exactly as forgeHttp wires
+		// it: it stores under the refreshed person's scope, so the row-level policy admits the write.
+		const crypto = new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) });
+		await new ForgeVault(s.db, crypto).save("ada", "muse", [{ path: "muse/auth.json", mode: 0o600, data: new TextEncoder().encode(museAuth()) }], 0);
+		const provider = new FakeWorkspaceProvider();
+		provider.register("muse", async () => ({ stdout: `${JSON.stringify({ allowance: { tier: "pro", window: { usedPercent: 44, resetsAtMs: Date.parse("2026-12-12T15:00:00.000Z") } } })}\n`, code: 0 }));
+		const refresh = new HarnessQuotaRefresh({ provider, image: "pim-workspace:local", vault: (ownerId) => new ForgeVault(scopedDb(gdb, ownerId), crypto), db: gdb });
+		expect((await refresh.refresh("ada", "muse")).quota?.buckets[0]).toMatchObject({ usedPercent: 44 });
+		expect((await loadHarnessQuota(s.db, "ada", "muse"))?.buckets[0]).toMatchObject({ usedPercent: 44 });
+		expect((await loadHarnessQuota(s.db, "bo", "muse"))?.buckets).toEqual([]);
 		// A refresh stores the person's own new reading under their scope, and row-level security refuses
 		// another person's row however the statement is shaped: insert, update and delete alike.
 		await upsertHarnessQuota(scopedDb(gdb, "ada"), "ada", { harness: "codex", capturedAt: "2026-01-01T00:00:00Z", buckets: [] });
 		await expect(upsertHarnessQuota(scopedDb(gdb, "ada"), "bo", { harness: "codex", capturedAt: "2026-01-01T00:00:00Z", buckets: [] })).rejects.toThrow(/row-level security/);
 		expect((await scopedDb(gdb, "ada").query("update pim_forge.forge_harness_quotas set snapshot = '{}' where owner_id = 'bo'")).rowCount).toBe(0);
 		// Disconnecting forgets the reading: the Gate deletes its own owner's row and no other's.
+		expect((await scopedDb(gdb, "ada").query("delete from pim_forge.forge_harness_quotas where owner_id = 'bo'")).rowCount).toBe(0);
 		await clearHarnessQuota(scopedDb(gdb, "ada"), "ada", "muse");
 		expect((await s.pool.query("select owner_id, harness from pim_forge.forge_harness_quotas order by owner_id, harness")).rows).toEqual([
 			{ owner_id: "ada", harness: "codex" },

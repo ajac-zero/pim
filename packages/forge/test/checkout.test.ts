@@ -1,6 +1,7 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -52,7 +53,10 @@ describe("the sandbox's checkout through the broker", () => {
 		await prepareCheckout(deps, t, { id: "x", provider: "x", tag: "x" });
 		expect(cmds.slice(before).some((c) => c[1] === "clone")).toBe(false);
 		// A resumed preparation rewrites the credential config too, so a workspace carrying an old or unresolvable helper value is healed rather than kept.
-		expect(cmds.slice(before).some((c) => c[3]?.endsWith(".helper"))).toBe(true);
+		expect(cmds.slice(before).some((c) => c.some((x) => x.endsWith(".helper")))).toBe(true);
+		// The broker URL's helper list is reset before ours is added, so a helper inherited from a lower-priority config is never tried for it.
+		expect(cmds.slice(before).some((c) => c.includes("--replace-all") && c.some((x) => x.endsWith(".helper")))).toBe(true);
+		expect(cmds.slice(before).some((c) => c.includes("--add") && c.some((x) => x === "!node /workspace/.config/pim/git/helper.mjs"))).toBe(true);
 	});
 
 	it("tries a clone again while the host is rate limiting or briefly down, pausing between tries, and fails at once on anything else", async () => {
@@ -105,13 +109,17 @@ describe("the sandbox's checkout through the broker", () => {
 			git(seed, "commit", "-qm", "one");
 			git(seed, "push", "-q", remote, "main");
 			writeFileSync(join(dir, "gitconfig"), `[url "${remote}"]\n\tinsteadOf = ${url}\n`);
+			// A stand-in for a host system gitconfig's credential helper (osxkeychain on macOS): it records every call Git makes to it and answers nothing.
+			writeFileSync(join(dir, "fake-system-helper.sh"), `#!/bin/sh\nprintf "%s\\n" "$1" >> "${join(dir, "fake-system-helper.log")}"\nexit 0\n`);
+			chmodSync(join(dir, "fake-system-helper.sh"), 0o755);
+			writeFileSync(join(dir, "system.gitconfig"), `[credential]\n\thelper = ${join(dir, "fake-system-helper.sh")}\n`);
 		});
 		afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 		const machine = (session: string, mirrors?: string) => {
 			const root = join(dir, "sessions", session);
 			mkdirSync(root, { recursive: true });
-			const env = { PATH: process.env.PATH!, HOME: root, GIT_CONFIG_GLOBAL: join(root, ".gitconfig"), GIT_TERMINAL_PROMPT: "0", ...(mirrors ? { PIM_GIT_MIRRORS_DIR: mirrors } : {}) };
+			const env = { PATH: process.env.PATH!, HOME: root, GIT_CONFIG_GLOBAL: join(root, ".gitconfig"), GIT_CONFIG_SYSTEM: join(dir, "system.gitconfig"), GIT_TERMINAL_PROMPT: "0", ...(mirrors ? { PIM_GIT_MIRRORS_DIR: mirrors } : {}) };
 			writeFileSync(env.GIT_CONFIG_GLOBAL, readFileSync(join(dir, "gitconfig")));
 			const cmds: string[][] = [];
 			const compute = {
@@ -162,7 +170,7 @@ describe("the sandbox's checkout through the broker", () => {
 			expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("one");
 			// Work made after the checkout, and the broken helper value a native Outpost used to store, as the failed provisioning left it.
 			writeFileSync(join(repo, "edit.txt"), "keep");
-			const broken = await m.compute.exec(handle, ["git", "config", "--global", `credential.${url}.helper`, "!node /workspace/.config/pim/git/helper.mjs"], { cwd: m.root, timeoutMs: 30_000 });
+			const broken = await m.compute.exec(handle, ["git", "config", "--global", "--replace-all", `credential.${url}.helper`, "!node /workspace/.config/pim/git/helper.mjs"], { cwd: m.root, timeoutMs: 30_000 });
 			expect(broken.code).toBe(0);
 			expect(readFileSync(join(m.root, ".gitconfig"), "utf8")).toContain("!node /workspace/.config/pim/git/helper.mjs");
 			// Resuming the same prepared checkout rewrites the credential config and leaves the checkout and its new work alone.
@@ -170,6 +178,55 @@ describe("the sandbox's checkout through the broker", () => {
 			expect(readFileSync(join(m.root, ".gitconfig"), "utf8")).toContain(`!node ${m.root}/.config/pim/git/helper.mjs`);
 			expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("one");
 			expect(readFileSync(join(repo, "edit.txt"), "utf8")).toBe("keep");
+		});
+
+		it("never offers the broker grant to a credential helper inherited from system config, heals a config written without the reset, and does not accumulate on repeated preparation", async () => {
+			// A stub renew endpoint: the session's own helper trades its grant for this token, proving it (not the inherited helper) answered.
+			let renewals = 0;
+			const stub = createServer((req, res) => {
+				if (req.method === "POST" && req.url?.endsWith("/credential")) {
+					renewals++;
+					res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token: "pimgit_stub_renewed" }));
+				} else res.writeHead(404).end();
+			});
+			await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
+			try {
+				const port = (stub.address() as { port: number }).port;
+				const stubUrl = `http://127.0.0.1:${port}/api/coding/git/acme/app.git`;
+				const m = machine("syshelper-1");
+				appendFileSync(join(m.root, ".gitconfig"), `[url "${remote}"]\n\tinsteadOf = ${stubUrl}\n`);
+				const { threadId } = await s.forge.start(ada, startReq("syshelper-1", { harness: "claude-code" }));
+				const thread = (await s.store.get(threadId))!;
+				const deps = { compute: m.compute, credentials: s.credentials, publicUrl: `http://127.0.0.1:${port}` };
+				const handle = { id: "x", provider: "box", tag: "x" };
+				await prepareCheckout(deps, thread, handle);
+				expect(readFileSync(join(m.root, "repo", "a.txt"), "utf8")).toBe("one");
+				const env = { PATH: process.env.PATH!, HOME: m.root, GIT_CONFIG_GLOBAL: join(m.root, ".gitconfig"), GIT_CONFIG_SYSTEM: join(dir, "system.gitconfig"), GIT_TERMINAL_PROMPT: "0", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" };
+				const logPath = join(dir, "fake-system-helper.log");
+				// Async, so the stub renew endpoint (this process) can answer while Git runs.
+				const fill = () => new Promise<string>((resolve, reject) => execFile("git", ["credential", "fill"], { cwd: m.root, env, encoding: "utf8" }, (error, stdout) => (error ? reject(error) : resolve(stdout))).stdin!.end(`protocol=http\nhost=127.0.0.1:${port}\npath=api/coding/git/acme/app.git\n\n`));
+				const calls = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
+				// As prepared: the inherited helper is never consulted for the broker URL, and ours answers.
+				rmSync(logPath, { force: true });
+				expect(await fill()).toContain("password=pimgit_stub_renewed");
+				expect(calls()).toBe("");
+				// The pre-fix config shape (one value, no reset) does consult it — the setup can tell the difference.
+				execFileSync("git", ["config", "--global", "--replace-all", `credential.${stubUrl}.helper`, `!node ${join(m.root, ".config/pim/git/helper.mjs")}`], { cwd: m.root, env });
+				await fill();
+				expect(calls()).toContain("get");
+				// Preparation heals it, twice over without accumulating, and the inherited helper is out again.
+				rmSync(logPath, { force: true });
+				await prepareCheckout(deps, thread, handle);
+				await prepareCheckout(deps, thread, handle);
+				const values = execFileSync("git", ["config", "--global", "--get-all", `credential.${stubUrl}.helper`], { cwd: m.root, env, encoding: "utf8" }).replace(/\n$/, "").split("\n");
+				expect(values).toEqual(["", `!node ${join(m.root, ".config/pim/git/helper.mjs")}`]);
+				expect(await fill()).toContain("password=pimgit_stub_renewed");
+				expect(calls()).toBe("");
+				expect(renewals).toBeGreaterThanOrEqual(3);
+			} finally {
+				stub.closeAllConnections();
+				await new Promise<void>((resolve) => stub.close(() => resolve()));
+			}
 		});
 
 		it("keeps one bare mirror that each clone borrows from, brings it up to date for the next, and survives clones made at once", async () => {

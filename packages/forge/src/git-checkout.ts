@@ -104,6 +104,20 @@ export const gitRateLimited = (message: string): boolean => /error: (429|502|503
 const SHA40 = /^[0-9a-f]{40}$/i;
 
 /**
+ * Points this workspace's gitconfig at the session's own credential helper for the broker URL, and only there. Helpers accumulate across config scopes, so a helper set in a lower-priority file (the system gitconfig's osxkeychain on macOS, reached under the workspace's isolated HOME) would be tried for the broker URL too and offered the session's grant. The empty value resets the list for this URL only, then ours is added; --replace-all keeps repeated preparations and refreshes from accumulating either. Other remotes keep whatever helpers the host configuration gives them, and nothing outside this workspace's own gitconfig is touched.
+ */
+async function writeCredentialConfig(d: CheckoutDeps, handle: ComputeHandle, root: string, url: string): Promise<void> {
+	for (const cmd of [
+		["git", "config", "--global", "--replace-all", `credential.${url}.helper`, ""],
+		["git", "config", "--global", "--add", `credential.${url}.helper`, `!node ${workspaceGitAuthDir(root)}/helper.mjs`],
+		["git", "config", "--global", `credential.${url}.useHttpPath`, "true"],
+	]) {
+		const r = await d.compute.exec(handle, cmd, { cwd: root, timeoutMs: 10 * 60_000 });
+		if (r.code !== 0) throw new ForgeError("conflict", `git config failed: ${(r.stderr || r.stdout).replace(/pimgit_[\w.-]+/g, "[redacted]").slice(-300)}`);
+	}
+}
+
+/**
  * Writes the credential helper and a fresh host-authorized push-scoped grant into the workspace.
  * Verifies the thread is still live (not archived, aborted, or owned by a suspended user) before minting a new grant, so revoked threads never receive fresh credentials.
  */
@@ -121,6 +135,8 @@ export async function refreshGitCredentials(d: CheckoutDeps, thread: ThreadRow, 
 	const authDir = workspaceGitAuthDir(workspaceRoot(ws));
 	await ws.writeFile(`${authDir}/helper.mjs`, enc(workspaceCredentialHelper), 0o700);
 	await ws.writeFile(`${authDir}/credential.json`, enc(JSON.stringify({ url, token })), 0o600);
+	// Refresh heals the config too: a workspace stamped ready before the reset existed skips preparation on resume, but every turn after a revive refreshes first.
+	await writeCredentialConfig(d, handle, workspaceRoot(ws), url);
 	return url;
 }
 
@@ -325,8 +341,7 @@ export async function prepareCheckout(
 	};
 
 	// The credential config is rewritten on every preparation, not only before a fresh clone: a resumed workspace may carry a global config written before its backend could resolve the helper path, and refreshGitCredentials has just written a fresh grant beside the helper. Without useHttpPath git doesn't tell the helper which repository it is asked for, and the helper then hands out nothing.
-	await run(["git", "config", "--global", `credential.${url}.helper`, `!node ${workspaceGitAuthDir(root)}/helper.mjs`]);
-	await run(["git", "config", "--global", `credential.${url}.useHttpPath`, "true"]);
+	await writeCredentialConfig(d, handle, root, url);
 
 	const present = (await d.compute.exec(handle, ["test", "-d", `${repoDir}/.git`], { cwd: root })).code === 0;
 	if (present) {

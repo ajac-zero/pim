@@ -896,6 +896,74 @@ real("the default agent host", () => {
 		expect((await d.stack.admin.query("SELECT public_chat_id FROM pim_app.nap_candidates(0, 1000)")).rows.map((r) => r.public_chat_id)).not.toContain(task.task_chat);
 	}, 240_000);
 
+	it("hands tasks to itself in fresh chats of the same agent: parallel siblings, shared memory written and read back, none of the asking conversation, and no delegating from a self task chat", async () => {
+		const solace = await newAgent("Solace", "Thinks in parallel", { instructions: "Solace instructions here." });
+		const agentsBefore = (await web.call("GET", "/api/agents")).json.agents.length as number;
+		const sawSecret: { value?: boolean } = {};
+		const script = (ctx: { messages: { role: string; toolName?: string; details?: { calls?: { name?: string }[] }; content?: { text?: string }[] }[] }) => {
+			const asked = JSON.stringify(ctx.messages);
+			const last = ctx.messages.at(-1);
+			const lastText = JSON.stringify(last);
+			// The newest user message that is not a context update (one can follow it, saying a prompt section such as memory changed), whether nothing has answered it yet, and the newest tool result after it.
+			const lastUserAt = ctx.messages.map((m, i) => (m.role === "user" && !JSON.stringify(m).includes("[Context update]") ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+			const lastUserText = lastUserAt >= 0 ? JSON.stringify(ctx.messages[lastUserAt]) : "";
+			const freshTurn = lastUserAt >= 0 && !ctx.messages.slice(lastUserAt + 1).some((m) => m.role === "toolResult");
+			const lastToolAt = ctx.messages.map((m, i) => (m.role === "toolResult" ? i : -1)).filter((i) => i > lastUserAt).pop() ?? -1;
+			const lastTool = lastToolAt >= 0 ? ctx.messages[lastToolAt] : undefined;
+			const lastToolText = lastTool ? JSON.stringify(lastTool) : "";
+			if (asked.includes("You started this chat yourself")) {
+				sawSecret.value = asked.includes("PARENTSECRET");
+				if (freshTurn && lastUserText.includes("MEMWRITE")) return toolUse(fauxToolCall("note", { title: "SelfMarker", body: "shared-tea-body" }));
+				if (calledNested(lastTool as never, "note")) return fauxAssistantMessage("memwritten");
+				if (freshTurn && lastUserText.includes("MEMREAD")) return toolUse(fauxToolCall("recall", { pattern: "SelfMarker" }));
+				if (calledNested(lastTool as never, "recall")) return fauxAssistantMessage(lastToolText.includes("SelfMarker") ? "memread found" : "memread missing");
+				if (freshTurn && lastUserText.includes("PROBEDELEGATE")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "self", task: "nested self" }] }));
+				if (calledNested(lastTool as never, "delegate")) return fauxAssistantMessage("probe answered");
+				if (freshTurn && lastUserText.includes("PARA")) return fauxAssistantMessage("para done");
+				if (freshTurn && lastUserText.includes("PARB")) return fauxAssistantMessage("parb done");
+				return fauxAssistantMessage("self child other");
+			}
+			if (calledNested(lastTool as never, "delegate")) return fauxAssistantMessage("On it");
+			if (freshTurn && lastUserText.includes("[Task update]") && lastUserText.includes("memwritten")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "self", task: "MEMREAD" }] }));
+			if (freshTurn && lastUserText.includes("[Task update]")) return fauxAssistantMessage(lastUserText.includes("memread") ? "RelayedMem" : "RelayedSelf");
+			if (freshTurn && lastUserText.includes("parallel")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "self", task: "PARA" }, { to: "Self", task: "PARB" }] }));
+			if (freshTurn && lastUserText.includes("memory")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "SELF", task: "MEMWRITE" }] }));
+			if (freshTurn && lastUserText.includes("probe")) return toolUse(fauxToolCall("delegate", { tasks: [{ to: "self", task: "PROBEDELEGATE" }] }));
+			return fauxAssistantMessage("unexpected");
+		};
+		faux.setResponses(Array(60).fill(script) as never);
+		const chat = (await web.call("POST", "/api/sessions", { title: "Selfish", agentId: solace })).json.id as string;
+		expect((await message(chat, "go parallel PARENTSECRET")).status).toBe(202);
+		await waitFor("the parallel self tasks to be relayed", async () => ((await said(chat)).includes("RelayedSelf") ? true : undefined), 90_000);
+		const updates1 = await updatesIn(chat);
+		expect(updates1).toHaveLength(1);
+		expect(updates1[0]).toContain("para done");
+		expect(updates1[0]).toContain("parb done");
+		expect((await message(chat, "memory please")).status).toBe(202);
+		await waitFor("the memory written by one self task to be read back by another", async () => ((await said(chat)).includes("RelayedMem") ? true : undefined), 90_000);
+		expect((await message(chat, "probe delegation")).status).toBe(202);
+		await waitFor("the probe self task to be relayed", async () => ((await updatesIn(chat)).length === 4 ? true : undefined), 90_000);
+		const rows = (await d.stack.admin.query("SELECT t.task_id, t.status, t.agent_id, t.task_chat, t.body, c.kind, c.agent_id AS chat_agent, c.ephemeral_agent FROM pim_app.tasks t JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.started_by = $1 ORDER BY t.created_at, t.position", [chat])).rows;
+		expect(rows).toHaveLength(5);
+		expect(new Set(rows.map((r) => r.task_chat)).size).toBe(5);
+		for (const r of rows) expect(r).toMatchObject({ status: "completed", agent_id: solace, chat_agent: solace, kind: "task", ephemeral_agent: null });
+		expect((await web.call("GET", "/api/agents")).json.agents).toHaveLength(agentsBefore);
+		expect(sawSecret.value).toBe(false);
+		const para = rows.find((r) => r.body === "PARA")!;
+		const prompt = await transcriptOf(para.task_chat as string);
+		expect(prompt).toContain("You started this chat yourself");
+		expect(prompt).toContain("Solace instructions here.");
+		expect(prompt).not.toContain("PARENTSECRET");
+		expect((await d.stack.admin.query("SELECT scope FROM pim_app.memories WHERE title = 'SelfMarker'")).rows).toEqual([{ scope: `agent-${solace}` }]);
+		const memread = rows.find((r) => r.body === "MEMREAD")!;
+		expect((await resultsIn(memread.task_chat as string, "recall")).join("")).toContain("SelfMarker");
+		expect((await resultsIn(memread.task_chat as string, "recall")).join("")).toContain(`agent-${solace}`);
+		const probe = rows.find((r) => r.body === "PROBEDELEGATE")!;
+		expect((await resultsIn(probe.task_chat as string, "delegate")).join("")).toMatch(/does not exist|isn't available in a chat made for a task/);
+		expect((await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.tasks WHERE started_by = $1", [probe.task_chat])).rows[0].n).toBe(0);
+		expect((await updatesIn(chat))[3]).toContain("probe answered");
+	}, 240_000);
+
 	it("waits for the answers of the tasks it hands out when asked to, and gets them as the call's result instead of an update", async () => {
 		// A call id as long as OpenAI's (`call_…|fc_…`) must not make the batch's command id too long to accept.
 		const answer = team([fauxToolCall("delegate", { tasks: [{ to: "Researcher", task: "Find C" }], wait: true }, { id: `call_${"a".repeat(60)}|fc_${"b".repeat(400)}` })], { wait: true });
@@ -940,7 +1008,7 @@ real("the default agent host", () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Nobody" })).json.id as string;
 		expect((await message(chat, "go")).status).toBe(202);
 		await waitFor("the refusal", async () => ((await said(chat)).includes('"ok"') ? true : undefined), 90_000);
-		expect((await resultsIn(chat, "delegate"))[0]).toMatch(/^No one called Nobody to hand tasks to\. You can hand them to: .*Researcher.*Writer.*, or start a temporary agent with temporary: true\.$/);
+		expect((await resultsIn(chat, "delegate"))[0]).toMatch(/^No one called Nobody to hand tasks to\. You can hand them to: .*Researcher.*Writer.*, to yourself with to: "self", or start a temporary agent with temporary: true\.$/);
 		// An agent with no contacts hands a task to another all the same, and never to one already on its chain of tasks, itself included.
 		const handed = (ctx: { messages: { role: string; toolName?: string }[] }) => {
 			const asked = JSON.stringify(ctx.messages);

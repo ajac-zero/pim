@@ -366,17 +366,28 @@ export class Conversations {
 	/**
 	 * mark_task_chats_done: the chats of finished tasks leave the list; returns how many. A permanent agent's chat is marked Done, as a person marks one; a temporary agent's chat is deleted, since
 	 * the temporary agent is not kept (its task can no longer be continued).
+	 *
+	 * Scoped to the requesting chat when one is given (the `mark_task_chats_done` tool passes its own chat): only tasks that chat handed out are cleaned, never another chat's. Without a scope the
+	 * historical owner-wide behaviour is kept for existing callers. Either way a chat that has a task still working or waiting for the person is left alone, however many finished tasks it also holds:
+	 * a continued chat is active again, and an old finished task in it must not retire it from under the follow-up.
 	 */
-	async markTaskChatsDone(p: Principal): Promise<number> {
+	async markTaskChatsDone(p: Principal, scope?: string | { fromChat?: string | null; chatId?: string | null; startedBy?: string | null }): Promise<number> {
 		await this.authz.enforce(p, "api:write");
+		const fromChat = (typeof scope === "string" ? scope : (scope?.fromChat ?? scope?.chatId ?? scope?.startedBy)) ?? null;
 		return this.db.owner(p.ownerId, async (tx) => {
 			const temporary = await tx.query(
 				`UPDATE pim_app.conversations c SET deleted_at = now(), archived_at = coalesce(c.archived_at, now()) FROM pim_app.tasks t
-				 WHERE t.task_chat = c.public_chat_id AND t.status IN ('completed', 'failed', 'canceled') AND c.ephemeral_agent IS NOT NULL AND c.deleted_at IS NULL`,
+				 WHERE t.task_chat = c.public_chat_id AND t.status IN ('completed', 'failed', 'canceled') AND c.ephemeral_agent IS NOT NULL AND c.deleted_at IS NULL
+				   AND ($1::uuid IS NULL OR t.started_by = $1)
+				   AND NOT EXISTS (SELECT 1 FROM pim_app.tasks active WHERE active.task_chat = c.public_chat_id AND active.status IN ('working', 'auth-required'))`,
+				[fromChat],
 			);
 			const permanent = await tx.query(
 				`UPDATE pim_app.conversations c SET archived_at = now() FROM pim_app.tasks t
-				 WHERE t.task_chat = c.public_chat_id AND t.status IN ('completed', 'failed', 'canceled') AND c.ephemeral_agent IS NULL AND c.archived_at IS NULL`,
+				 WHERE t.task_chat = c.public_chat_id AND t.status IN ('completed', 'failed', 'canceled') AND c.ephemeral_agent IS NULL AND c.archived_at IS NULL
+				   AND ($1::uuid IS NULL OR t.started_by = $1)
+				   AND NOT EXISTS (SELECT 1 FROM pim_app.tasks active WHERE active.task_chat = c.public_chat_id AND active.status IN ('working', 'auth-required'))`,
+				[fromChat],
 			);
 			return (temporary.rowCount ?? 0) + (permanent.rowCount ?? 0);
 		});
@@ -467,13 +478,36 @@ const clipTitle = (text: string) => (text.replace(/\s+/g, " ").trim().slice(0, 6
  * that asked. A task is one `{ agentId, text }`, or the payload is one itself (`title`, `text`, `agentId`). A replay of the call is a replay of the command, which gives none twice.
  */
 async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-	type Handed = { agentId?: string; temporary?: TemporaryAgent; text?: string; title?: string; continues?: string; thinkingLevel?: unknown };
+	type Handed = { agentId?: string; temporary?: TemporaryAgent; text?: string; title?: string; continues?: string; thinkingLevel?: unknown; self?: boolean; model?: { provider: string; id: string } };
 	const handed: Handed[] = Array.isArray(payload.tasks) ? (payload.tasks as Handed[]) : [{ agentId: payload.agentId as string | undefined, text: String(payload.text ?? payload.prompt ?? payload.title ?? ""), title: payload.title as string | undefined }];
 	if (handed.length === 0 || handed.length > MAX_TASKS) throw new BadRequestError(`A call hands out 1 to ${MAX_TASKS} tasks`);
 	for (const one of handed) if (one.thinkingLevel !== undefined && !isThinkingLevel(one.thinkingLevel)) throw new BadRequestError(`thinkingLevel is one of ${THINKING_LEVELS.join(", ")}`);
+	// A model override is for a task to yourself alone (a temporary agent's model rides on its ephemeral agent, a peer's is its own): it must name one, and it is validated here as an agent's is.
+	for (const one of handed) {
+		if (one.self && one.temporary !== undefined) throw new BadRequestError(`A task to "self" is your own agent in a fresh chat, not a temporary agent: leave out temporary.`);
+		if (one.model !== undefined) {
+			if (!one.self) throw new BadRequestError("model is for a task to yourself or a temporary agent: leave it out here.");
+			if (!one.model || typeof one.model.provider !== "string" || !one.model.provider || typeof one.model.id !== "string" || !one.model.id) throw new BadRequestError("model is { provider, id }");
+		}
+	}
+	const continued = new Set<string>();
+	for (const one of handed) {
+		if (!one.continues) continue;
+		if (continued.has(one.continues)) throw new BadRequestError(`Task ${one.continues} is already continued in this call: hand out one follow-up at a time.`);
+		continued.add(one.continues);
+	}
 	const from = typeof payload.fromName === "string" && payload.fromName ? payload.fromName : null;
 	const seed = (i: number) => (i === 0 ? commandId : `${commandId}\n${i}`);
 	const parent = (await tx.query("SELECT task_id FROM pim_app.tasks WHERE task_chat = $1 AND status IN ('working', 'auth-required') ORDER BY created_at DESC LIMIT 1", [fromChat])).rows[0]?.task_id ?? null;
+	// The asking chat as it stands, for a task to yourself: the agent that answers it (its own, or the person's default when it has none) and the model and reasoning effort it has chosen for itself.
+	// A self child's stable effective configuration is copied from those stored choices, not from the model a turn happens to be served by: with no chat choice of its own the child resolves the same
+	// agent, owner and fallback chain the parent does, so the two agree without freezing a failover pick into the child.
+	// The model's and thinking level's columns are the server band's (migrations 0670 and 0722), so an application-only database may not have them yet: inherit from them when they are there, and still make the chat when they are not.
+	const storedCols = (await tx.query("SELECT a.attname AS column_name FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'pim_app' AND c.relname = 'conversations' AND a.attname IN ('model', 'thinking_level') AND a.attnum > 0 AND NOT a.attisdropped")).rows.map((r) => r.column_name as string);
+	const hasModelCol = storedCols.includes("model");
+	const hasThinkingCol = storedCols.includes("thinking_level");
+	const asking = (await tx.query(`SELECT c.agent_id, c.ephemeral_agent IS NOT NULL AS temporary, ${hasModelCol ? "c.model" : "NULL AS model"}, ${hasThinkingCol ? "c.thinking_level" : "NULL AS thinking_level"} FROM pim_app.conversations c WHERE c.public_chat_id = $1`, [fromChat])).rows[0] as { agent_id: string | null; temporary: boolean; model: unknown; thinking_level: string | null } | undefined;
+	const selfId: string | null = asking && !asking.temporary ? (asking.agent_id ?? ((await tx.query("SELECT pim_app.default_agent_id() AS id")).rows[0]?.id as string | null) ?? null) : null;
 	const tasks: { taskId: string; chatId: string; agentId: string | null; temporary: boolean }[] = [];
 	for (const [i, one] of handed.entries()) {
 		const text = String(one.text ?? one.title ?? "");
@@ -481,20 +515,39 @@ async function delegateTasks(tx: Tx, p: Principal, fromChat: string, commandId: 
 		let chat: string;
 		let agentId = one.agentId ?? null;
 		let temporary = one.temporary !== undefined;
+		if (one.self && (!selfId || agentId !== selfId)) throw new BadRequestError(`A task to "self" goes to the agent answering this chat${selfId ? ` (${selfId})` : ""}: this chat has no agent of its own to hand one to.`);
 		if (one.continues) {
 			// A follow-up goes on in the chat where the earlier task worked, which is brought back if it was Done. A temporary agent's chat is deleted when its work is marked done, and with it the agent.
-			const earlier = (await tx.query("SELECT t.task_chat, t.agent_id, c.ephemeral_agent IS NOT NULL AS temporary, c.deleted_at FROM pim_app.tasks t LEFT JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.task_id = $1 AND t.started_by = $2 AND t.task_chat IS NOT NULL", [one.continues, fromChat])).rows[0];
-			if (!earlier || (earlier.temporary && earlier.deleted_at)) throw new NotFoundError(`No task ${one.continues} you handed out`);
+			// Enforced here, not only in the tool: the earlier task must be one this chat handed out, to the agent (or temporary agent) the follow-up names, finished, in a chat that still exists and has
+			// nothing still working in it. The row is locked, and a duplicate continuation in the same call was refused above, so two follow-ups cannot queue into one chat at once; a refusal rolls the
+			// whole call back, tasks handed out earlier in it included.
+			const earlier = (await tx.query("SELECT t.status, t.task_chat, t.agent_id, c.ephemeral_agent IS NOT NULL AS temporary, c.deleted_at, EXISTS (SELECT 1 FROM pim_app.tasks active WHERE active.task_chat = t.task_chat AND active.status IN ('working', 'auth-required')) AS chat_working FROM pim_app.tasks t LEFT JOIN pim_app.conversations c ON c.public_chat_id = t.task_chat WHERE t.task_id = $1 AND t.started_by = $2 AND t.task_chat IS NOT NULL FOR UPDATE OF t", [one.continues, fromChat])).rows[0];
+			if (!earlier || earlier.deleted_at) throw new NotFoundError(`No task ${one.continues} you handed out`);
+			if (!["completed", "failed", "canceled"].includes(earlier.status)) throw new BadRequestError(`Task ${one.continues} has not finished yet: follow up once its answer has arrived.`);
+			if (earlier.chat_working) throw new BadRequestError(`That chat is still working on a follow-up: wait for its answer before handing out another.`);
+			if (earlier.temporary) {
+				if (one.agentId !== undefined || one.self) throw new BadRequestError(`Task ${one.continues} was handed to a temporary agent: a follow-up to it takes no agent.`);
+			} else {
+				if (one.temporary !== undefined) throw new BadRequestError(`Task ${one.continues} was handed to one of your agents: a follow-up to it starts no temporary agent.`);
+				if (agentId !== undefined && agentId !== null && agentId !== earlier.agent_id) throw new BadRequestError(`Task ${one.continues} was handed to a different agent: a follow-up to it goes to the same one.`);
+				if (one.self && earlier.agent_id !== selfId) throw new BadRequestError(`Task ${one.continues} was not handed to yourself: a task to "self" continues only a task to yourself.`);
+			}
 			chat = earlier.task_chat as string;
 			agentId = agentId ?? earlier.agent_id;
 			temporary = earlier.temporary as boolean;
 			await resume(tx, chat);
 		} else {
 			chat = await createChat(tx, p.ownerId, { id: uuidFrom(`${p.ownerId}\ntask\n${seed(i)}`), agentId: temporary ? undefined : (agentId ?? undefined), ...(one.temporary ? { ephemeralAgent: one.temporary } : {}), title: one.title ?? clipTitle(text), kind: "task" });
+			if (one.self) {
+				// A fresh chat of your own agent: it inherits this chat's stored model and reasoning level unless the task chose its own, and is never a copy of this chat's transcript.
+				if (hasModelCol && one.model === undefined && asking?.model !== null && asking?.model !== undefined) await tx.query("UPDATE pim_app.conversations SET model = $2 WHERE public_chat_id = $1", [chat, JSON.stringify(asking.model)]);
+				if (hasThinkingCol && one.thinkingLevel === undefined && asking?.thinking_level) await tx.query("UPDATE pim_app.conversations SET thinking_level = $2 WHERE public_chat_id = $1", [chat, asking.thinking_level]);
+			}
 		}
 		// A level the caller chose is the task chat's own (`conversations.thinking_level`, migration 0722, which the Runner reads before every turn), set before the first message is enqueued and,
-		// for a follow-up, replacing what the chat had; a task that names none leaves the chat as it is, and the agent's own settings are never touched.
-		if (one.thinkingLevel !== undefined) await tx.query("UPDATE pim_app.conversations SET thinking_level = $2 WHERE public_chat_id = $1", [chat, one.thinkingLevel]);
+		// for a follow-up, replacing what the chat had; a task that names none leaves the chat as it is (a continued chat keeps its own settings), and the agent's own settings are never touched.
+		if (hasThinkingCol && one.thinkingLevel !== undefined) await tx.query("UPDATE pim_app.conversations SET thinking_level = $2 WHERE public_chat_id = $1", [chat, one.thinkingLevel]);
+		if (hasModelCol && one.model !== undefined) await tx.query("UPDATE pim_app.conversations SET model = $2 WHERE public_chat_id = $1", [chat, JSON.stringify(one.model)]);
 		const wakeId = i === 0 ? `${commandId}:wake` : `${commandId}:wake:${i}`;
 		// The effective principal that asked is recorded: what runs the task is bounded by it, however many agents delegate onward.
 		await tx.query(

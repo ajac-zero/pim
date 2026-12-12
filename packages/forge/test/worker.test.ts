@@ -181,6 +181,93 @@ describe("sandbox harness turns", () => {
 		expect(await w.reap()).not.toContain(threadId);
 	});
 
+	it("carries the task and the person's recent instructions into a resumed turn that has a stored session", async () => {
+		const port = new ScriptedPort([
+			{ outcome: "interrupted", detail: "sandbox lost", sessionId: "s1", progress: true },
+			{ outcome: "completed", text: "steered" },
+			{ outcome: "completed", text: "resumed" },
+		]);
+		const w = s.worker({ turns: { codex: port } });
+		const { threadId } = await s.forge.start(ada, startReq("cont-1", { harness: "codex" }));
+		await s.forge.steer(ada, threadId, "smoke-only: do not install dependencies", "cont-steer");
+		await w.step(threadId);
+		expect(port.calls).toHaveLength(3);
+		expect(port.calls[2]).toMatchObject({ sessionId: "s1", resume: true });
+		// The generic continuation alone would lose the restriction if this session turns out to be new.
+		expect(port.calls[2]!.prompt).toContain("Continue where you left off.");
+		expect(port.calls[2]!.prompt).toContain("Fix the login bug");
+		expect(port.calls[2]!.prompt).toContain("smoke-only: do not install dependencies");
+		expect(port.calls[2]!.prompt).toContain("do not redo work it already reflects");
+	});
+
+	it("tells a fresh session the task even when the harness never said anything", async () => {
+		const port = new ScriptedPort([{ outcome: "failed", detail: "capacity unavailable" }, { outcome: "completed", text: "retried" }]);
+		const w = s.worker({ turns: { codex: port } });
+		const { threadId } = await s.forge.start(ada, startReq("cont-2", { harness: "codex" }));
+		await w.step(threadId);
+		await s.pool.query("update pim_forge.forge_inbox set payload = payload || '{\"notBefore\": 0}' where thread_id = $1 and kind = 'retry'", [threadId]);
+		await w.step(threadId);
+		expect(port.calls).toHaveLength(2);
+		expect(port.calls[1]).toMatchObject({ sessionId: null, resume: false });
+		expect(port.calls[1]!.prompt).toContain("Your earlier session was lost");
+		expect(port.calls[1]!.prompt).toContain("Fix the login bug");
+		expect(port.calls[1]!.prompt).not.toBe("Continue where you left off.");
+	});
+
+	it("puts a fresh session's new steer last, superseding an older contrary instruction", async () => {
+		const port = new ScriptedPort([
+			{ outcome: "completed", text: "first", sessionId: "s1" },
+			{ outcome: "completed", text: "installed" },
+			{ outcome: "completed", text: "smoke only" },
+		]);
+		const w = s.worker({ turns: { codex: port } });
+		const { threadId } = await s.forge.start(ada, startReq("cont-3", { harness: "codex" }));
+		await w.step(threadId);
+		await s.forge.steer(ada, threadId, "install dependencies freely", "cont-install");
+		await w.step(threadId);
+		s.advance(121_000);
+		expect(await w.reap()).toContain(threadId);
+		await s.forge.steer(ada, threadId, "smoke-only: do not install anything", "cont-supersede");
+		await w.step(threadId);
+		expect(port.calls).toHaveLength(3);
+		expect(port.calls[2]).toMatchObject({ sessionId: null, resume: false });
+		const prompt = port.calls[2]!.prompt;
+		// The current instruction is last and highest precedence: not contradicted by the older steer quoted before it.
+		expect(prompt.indexOf("smoke-only: do not install anything")).toBeGreaterThan(prompt.indexOf("install dependencies freely"));
+		expect(prompt.trimEnd().endsWith("smoke-only: do not install anything")).toBe(true);
+		expect(prompt).toContain("The person's current instruction:");
+	});
+
+	it("does not inject a steer that is still pending into an earlier continuation", async () => {
+		let tid = "";
+		const port = new ScriptedPort([
+			{ outcome: "interrupted", detail: "sandbox lost", sessionId: "s1", progress: true },
+			async () => {
+				// Arrives while the resume turn is already running: pending, not yet a transcript message.
+				await s.store.locked(tid, (q) => s.store.enqueueInbox(q, tid, "pending-steer-1", "steer", { prompt: "PENDING-STEER-TEXT" }));
+				return { outcome: "completed" as const, text: "resumed" };
+			},
+			{ outcome: "completed", text: "steered" },
+		]);
+		const w = s.worker({ turns: { codex: port } });
+		const { threadId } = await s.forge.start(ada, startReq("cont-4", { harness: "codex" }));
+		tid = threadId;
+		await w.step(threadId);
+		expect(port.calls).toHaveLength(3);
+		// The resume turn that ran while the steer was pending does not carry it early; the steer then gets its own turn.
+		expect(port.calls[1]!.prompt).not.toContain("PENDING-STEER-TEXT");
+		expect(port.calls[2]!.prompt).toBe("PENDING-STEER-TEXT");
+	});
+
+	it("leaves a thread's genuine first turn's prompt unchanged", async () => {
+		const port = new ScriptedPort([{ outcome: "completed", text: "done" }]);
+		const w = s.worker({ turns: { codex: port } });
+		const { threadId } = await s.forge.start(ada, startReq("cont-first", { harness: "codex" }));
+		await w.step(threadId);
+		const task = (await s.store.get(threadId))!.task;
+		expect(port.calls[0]!.prompt).toBe(task);
+	});
+
 	it("puts a steer in the transcript once, however many times it is tried again after the thread failed early or the harness was busy", async () => {
 		const port = new ScriptedPort([{ outcome: "completed", text: "first" }, { outcome: "busy", detail: "login in use" }, { outcome: "busy", detail: "login in use" }, { outcome: "busy", detail: "login in use" }, { outcome: "completed", text: "second" }]);
 		const w = s.worker({ turns: { "claude-code": port } });

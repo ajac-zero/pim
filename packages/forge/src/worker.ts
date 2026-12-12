@@ -1267,7 +1267,8 @@ export class ForgeWorker {
 		try {
 			if (!port) throw new CapabilityUnavailableError("coding:runner", `no turn runner for ${prep.thread.harness}`);
 			const prompt = item.payload?.prompt ?? "Continue.";
-			result = await port.run({ threadId, operationId: item.operationId, prompt: prep.sessionId === null ? await this.recap(prep.thread, prompt) : prompt, sessionId: prep.sessionId, resume: prep.sessionId !== null, maxBudgetUsd: prep.thread.budgetUsd === null ? null : Math.max(0, prep.thread.budgetUsd - prep.thread.spentUsd), workspace: prep.thread.workspaceRef, epoch, signal: abort.signal, emit: (e) => store.fenced(threadId, epoch, (q) => store.appendEvent(q, threadId, e)), recordTest: (r) => store.fenced(threadId, epoch, async (q) => void (await q.query("insert into pim_forge.forge_test_runs (thread_id, seq, command, exit_code, output) select $1, coalesce(max(seq), 0) + 1, $2, $3, $4 from pim_forge.forge_test_runs where thread_id = $1", [threadId, r.command, r.exitCode, r.output.slice(-20_000)]))), steers: this.steers(threadId, epoch) });
+			const continuation = item.kind === "resume" || item.kind === "retry";
+			result = await port.run({ threadId, operationId: item.operationId, prompt: prep.sessionId === null ? await this.recap(prep.thread, prompt) : continuation ? await this.continuation(prep.thread, prompt) : prompt, sessionId: prep.sessionId, resume: prep.sessionId !== null, maxBudgetUsd: prep.thread.budgetUsd === null ? null : Math.max(0, prep.thread.budgetUsd - prep.thread.spentUsd), workspace: prep.thread.workspaceRef, epoch, signal: abort.signal, emit: (e) => store.fenced(threadId, epoch, (q) => store.appendEvent(q, threadId, e)), recordTest: (r) => store.fenced(threadId, epoch, async (q) => void (await q.query("insert into pim_forge.forge_test_runs (thread_id, seq, command, exit_code, output) select $1, coalesce(max(seq), 0) + 1, $2, $3, $4 from pim_forge.forge_test_runs where thread_id = $1", [threadId, r.command, r.exitCode, r.output.slice(-20_000)]))), steers: this.steers(threadId, epoch) });
 		} catch (error) {
 			result = { outcome: "failed", detail: String(error instanceof Error ? error.message : error).slice(0, 500) };
 		} finally {
@@ -1315,14 +1316,44 @@ export class ForgeWorker {
 	}
 
 	/**
-	 * What a CLI that starts a session anew is told, when its earlier session went with its sandbox (a thread's sandbox is given back when it has been idle): the task it was given and what it last said, as v1 told a lost session.
+	 * The prompt a continuation turn is told, so the original request and its restrictions survive a retry, a resumed session that turns out to be new, or a lost session: the task, earlier instructions from the person and what the harness last said come first as history, and the current prompt comes last, where it wins over every earlier instruction it conflicts with (a generic "continue" is no request and carries no precedence of its own). Pending steers are not here: still in the inbox, they run as their own turns. A thread's first turn gets its prompt untouched. Every query is bounded in SQL, however long the thread's transcript is.
+	 */
+	private async continuationContext(t: ThreadRow, prompt: string, lostSession: boolean): Promise<string> {
+		const clip = (text: string, head: number, tail: number) => (text.length > head + tail ? `${text.slice(0, head)}\n…\n${text.slice(-tail)}` : text);
+		const db = this.d.store.db;
+		const recent = ((await db.query<Row>("select data ->> 'text' as text from pim_forge.forge_events where thread_id = $1 and kind = 'message' and role = 'user' and coalesce(data ->> 'text', '') <> '' order by seq desc limit 6", [t.threadId])).rows as { text: string }[])
+			.map((r) => r.text.trim())
+			.reverse()
+			.filter((text) => text !== "" && text !== t.task.trim() && text !== prompt.trim());
+		const saidText = (((await db.query<Row>("select data ->> 'text' as text from pim_forge.forge_events where thread_id = $1 and kind = 'message' and role = 'assistant' and coalesce(data ->> 'text', '') <> '' order by seq desc limit 1", [t.threadId])).rows[0] as { text?: string } | undefined)?.text ?? "").trim();
+		// A first turn has said nothing, has no instruction beyond the task itself, and is the only turn started so far.
+		const starts = Number(((await db.query<Row>("select count(*)::int as n from pim_forge.forge_events where thread_id = $1 and kind = 'thread.turn_started'", [t.threadId])).rows[0] as { n: number }).n);
+		if (!saidText && recent.length === 0 && starts < 2) return prompt;
+		const generic = prompt === "Continue where you left off." || prompt === "Continue.";
+		return [
+			...(lostSession ? ["Your earlier session was lost with the workspace, so this is a new one; the repository holds your work as it was last saved."] : []),
+			"The task you were given:",
+			clip(t.task, 2400, 1200),
+			...(recent.length ? ["Earlier instructions from the person, before the current one below, newest last; the current instruction at the end wins where it conflicts with the task or these:", ...recent.map((text) => `- ${clip(text, 900, 500)}`)] : []),
+			...(saidText ? ["What you last said:", clip(saidText, 1200, 700)] : []),
+			"Continue from the repository state as it stands; do not redo work it already reflects.",
+			...(generic ? [prompt] : ["The person's current instruction:", prompt]),
+		].join("\n\n");
+	}
+
+	/**
+	 * What a CLI that starts a session anew is told, when its earlier session went with its sandbox (a thread's sandbox is given back when it has been idle): the task, earlier instructions and what it last said, as v1 told a lost session — including when it never got to say anything, where the bare prompt alone would lose the task — with the current instruction last.
 	 * The first turn of a thread, and a harness that holds its own state (pi), get the prompt as it is.
 	 */
 	private async recap(t: ThreadRow, prompt: string): Promise<string> {
 		if (capabilitiesOf(t.harness).family !== "sandbox-cli") return prompt;
-		const said = (await this.d.store.db.query<Row>("select data ->> 'text' as text from pim_forge.forge_events where thread_id = $1 and kind = 'message' and role = 'assistant' and coalesce(data ->> 'text', '') <> '' order by seq desc limit 1", [t.threadId])).rows[0]?.text as string | undefined;
-		if (!said) return prompt;
-		return [prompt, "Your earlier session was lost with the workspace, so this is a new one; the repository holds your work as it was last saved.", "The task you were given:", t.task, "What you last said:", said.length > 2000 ? `${said.slice(0, 1200)}\n…\n${said.slice(-700)}` : said].join("\n\n");
+		return this.continuationContext(t, prompt, true);
+	}
+
+	/** What a resumed or retried turn is told when a session is stored for it: the generic continuation on its own loses every restriction that lived only in the original prompt if the resumed session turns out to be new, so the same context travels with it, current prompt last. Pi holds its own state and needs none of this. */
+	private async continuation(t: ThreadRow, prompt: string): Promise<string> {
+		if (capabilitiesOf(t.harness).family !== "sandbox-cli") return prompt;
+		return this.continuationContext(t, prompt, false);
 	}
 
 	/** Commits finished turn work as a checkpoint, durably backs up the checkout (including dirty/untracked work even when a turn fails or is interrupted), and pushes the thread's branch. Backup failures are recorded visibly (never silently swallowed) so reap will refuse to destroy the workspace. */

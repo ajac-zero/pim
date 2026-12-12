@@ -26,7 +26,7 @@ muse exec --json --contributor-mode off --model <model> [--reasoning-effort <lev
 - **`--` before the prompt**, so a prompt that starts with a dash is never read as a flag.
 - **Not used, on purpose:** `--base-url` and `--provider` (the model is Meta's), `--api-key-stdin` (the key is an environment variable, which the runner takes out of everything the CLI prints), `muse acp` (experimental, no compatibility promise), `muse serve` and the SDK (below).
 
-The environment is `MUSE_CONTRIBUTOR_MODE=0` and `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` under the workspace's home, so the login and the sessions are where the vault and the workspace expect them.
+The environment is `MUSE_CONTRIBUTOR_MODE=0`, `TBH_CREDENTIAL_BACKEND=file`, and `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` under the workspace's home, so the login and the sessions are where the vault and the workspace expect them. The credential backend matters since 1.4.0: by default the CLI keeps saved credentials in the OS keychain, which from an isolated workspace home on macOS prompts on the person's screen (or fails headless); `file` keeps the plain `auth.json` store below on every platform, so the vault file and the CLI's store stay one and the same.
 
 ### Why `exec --json` and not `muse serve` and the SDK
 

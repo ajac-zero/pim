@@ -1339,7 +1339,8 @@ describe("a Codex run", () => {
 			const runs = commands.filter((command) => command.cmd[0] === "codex");
 			expect(runs).toHaveLength(tries);
 			expect(runs.at(-1)!.cmd.includes("resume")).toBe(resumed);
-			if (resumed) expect(runs.at(-1)!.cmd.slice(-3)).toEqual([CODEX_SESSION, "--", "Continue where you left off."]);
+			// The resumed try carries the original prompt with it, so a session that turns out to be new does not lose the task.
+			if (resumed) expect(runs.at(-1)!.cmd.slice(-3)).toEqual([CODEX_SESSION, "--", `${CODEX_TURN.prompt}\n\nContinue where you left off from the repository state as it stands; do not redo work it already reflects.`]);
 			expect(renewals).toBe(asked);
 		}
 	});
@@ -1615,7 +1616,7 @@ describe("Muse Code's command line", () => {
 		expect(museFixture("expired")).toMatch(muse.refreshFailure!);
 		expect(museFixture("nocreds")).not.toMatch(muse.refreshFailure!);
 		// Its login and sessions are under the home, wherever the backend puts it.
-		expect(muse.env).toEqual({ MUSE_CONTRIBUTOR_MODE: "0", XDG_CONFIG_HOME: "/workspace/.config", XDG_DATA_HOME: "/workspace/.local/share", XDG_STATE_HOME: "/workspace/.local/state" });
+		expect(muse.env).toEqual({ MUSE_CONTRIBUTOR_MODE: "0", TBH_CREDENTIAL_BACKEND: "file", XDG_CONFIG_HOME: "/workspace/.config", XDG_DATA_HOME: "/workspace/.local/share", XDG_STATE_HOME: "/workspace/.local/state" });
 		expect(muse.homeEnv!("/data/workspaces/t1")).toEqual({ XDG_CONFIG_HOME: "/data/workspaces/t1/.config", XDG_DATA_HOME: "/data/workspaces/t1/.local/share", XDG_STATE_HOME: "/data/workspaces/t1/.local/state" });
 		expect(cliHarness("muse")).toBe(muse);
 	});

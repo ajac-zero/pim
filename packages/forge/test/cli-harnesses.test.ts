@@ -358,9 +358,14 @@ describe("codex threads of one person at once", () => {
 		work = { ms: 250 };
 		const [a, b] = await Promise.all([start("race-a"), start("race-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
-		expect(openai).toMatchObject({ served: 1, refused: 1, valid: "R2" });
-		// Three runs of Codex in all: one refreshed, one was refused, and was run again with the login that refresh made.
-		expect(runs).toBe(3);
+		// Exactly one refresh is served and R2 becomes the token OpenAI accepts. Whether the second run also tried
+		// the spent one (refused, then run again or renewed in place) or restored after the first had saved depends
+		// on the interleaving the machine happens to give two overlapping runs, so the refusal and run counts are
+		// ranges; what must never vary is in the assertions below and the kept login at the end.
+		expect(openai.served).toBe(1);
+		expect(openai.valid).toBe("R2");
+		expect(openai.refused).toBeLessThanOrEqual(1);
+		expect(runs).toBeGreaterThanOrEqual(2);
 		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
 		const kept = await vaulted();
 		expect(kept.login.tokens).toEqual({ access_token: "fresh-R2", refresh_token: "R2" });
@@ -551,7 +556,11 @@ describe("muse threads of one person at once", () => {
 		work = { ms: 250 };
 		const [a, b] = await Promise.all([start("mint-a"), start("mint-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
-		expect(meta).toMatchObject({ mints: 2, refused: 0 });
+		// Each run mints when it has to; whether both mint or the second finds the first's minted key in the vault
+		// depends on the interleaving, so the mint count is a range (1..2) and the kept login below is the exact part.
+		expect(meta.mints).toBeGreaterThanOrEqual(1);
+		expect(meta.mints).toBeLessThanOrEqual(2);
+		expect(meta.refused).toBe(0);
 		for (const { threadId } of [a, b]) expect(await s.store.get(threadId)).toMatchObject({ state: "idle", stateReason: null });
 		// One of the two minted keys is kept, over the same sign-in: the token the person signed in with is untouched.
 		const kept = parse((await vaulted()).text);
@@ -715,9 +724,13 @@ describe("antigravity threads of one person at once", () => {
 		work = { ms: 250 };
 		const [a, b] = await Promise.all([start("agy-rot-a"), start("agy-rot-b")]);
 		expect(await Promise.all([a.step(), b.step()])).toEqual(["done", "done"]);
-		expect(google).toMatchObject({ served: 1, refused: 1, refresh: "gr-2" });
-		// One refresh, one refusal, and the refused run run again with the login that refresh made.
-		expect(runs).toBe(3);
+		// One refresh is served and the rotated token is gr-2. Whether the second run also spent the old one
+		// (refused, then run again or renewed in place) or restored after the first had saved is the interleaving's
+		// choice, so refusal and run counts are ranges; Google never serving the spent token is the exact part.
+		expect(google.served).toBe(1);
+		expect(google.refresh).toBe("gr-2");
+		expect(google.refused).toBeLessThanOrEqual(1);
+		expect(runs).toBeGreaterThanOrEqual(2);
 		expect(parse((await vaulted()).text)).toMatchObject({ access_token: "ga-2", refresh_token: "gr-2" });
 	});
 

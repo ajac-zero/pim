@@ -137,7 +137,7 @@ describe("CodingWorkspaceEngine", () => {
 		// A native-style base directory whose name needs shell quoting, as a home folder with a space and an apostrophe would.
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pim coding ws'quote-"));
 		dirs.push(dir);
-		const hostEnv = { ...process.env, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
+		const hostEnv = { ...process.env, HOME: dir, GIT_CONFIG_GLOBAL: path.join(dir, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
 		const hostGit = (cwd: string, ...args: string[]) => execFileAsync("git", args, { cwd, env: hostEnv });
 		const source = path.join(dir, "source");
 		await fs.mkdir(source);

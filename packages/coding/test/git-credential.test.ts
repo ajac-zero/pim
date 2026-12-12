@@ -16,7 +16,7 @@ it.each(["http", "https"])("fetches and pulls through an %s broker and proxy, re
 	const root = await mkdtemp(join(tmpdir(), "pim-git-"));
 	const home = join(root, "home");
 	await mkdir(home);
-	const env = { ...process.env, HOME: home, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
+	const env = { ...process.env, HOME: home, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
 	const git = (cwd: string, ...args: string[]) => exec("git", args, { cwd, env });
 	const source = join(root, "source");
 	await mkdir(source);

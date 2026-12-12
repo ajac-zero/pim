@@ -175,6 +175,8 @@ jobs:
           SCOPE: ${{ needs.changes.outputs.scope }}
           PIM_V2_REQUIRE_INFRA: "1"
           PIM_NATS_BIN: /usr/local/bin/nats-server
+          # Forge's files run side by side, each stack in its own template-copied database.
+          PIM_FORGE_TEST_WORKERS: "4"
 
   # The integration tests of @pim/server, the longest package, four files at a time, each in a database copied from a template. They run when anything the server imports,
   # spawns or serves is reached; a change to the web app alone does not reach them.

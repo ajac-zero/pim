@@ -20,20 +20,35 @@ import { ForgeWorker, type WorkerDeps } from "../src/worker";
 import type { Harness } from "../src/harnesses";
 
 let seq = 0;
-const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+// Hermetic: seeding a local bare repository only, never the host's git config or its credential helpers.
+const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH!, HOME: tmpdir(), GIT_CONFIG_GLOBAL: join(tmpdir(), "pim-forge-seed-gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } }).trim();
 
 export const REPO = "https://github.com/acme/app";
 export const ada: Actor = { ownerId: "ada", role: "member" };
 
 export async function stack(o: { ampConfigured?: boolean; now?: number } = {}) {
-	const admin = new pg.Client(inject("pgUrl" as never) as string);
+	const pgUrl = inject("pgUrl" as never) as string;
+	// A copy of the migrated template from the global setup: no per-stack migration, and no foundation roles or advisory
+	// locks shared between workers running files side by side. Without a template (a run that bypasses the global setup)
+	// the database is blank and migrated here, as before.
+	let template: string | undefined;
+	try {
+		template = inject("pgTemplate" as never) as string | undefined;
+	} catch {
+		template = undefined;
+	}
+	if (template !== undefined && !/^tpl_\w+$/.test(template)) template = undefined;
+	const admin = new pg.Client(pgUrl);
 	await admin.connect();
 	const name = `t_${process.pid}_${++seq}_${Date.now()}`;
-	await admin.query(`create database ${name}`);
-	await admin.end();
-	const pool = new pg.Pool({ connectionString: (inject("pgUrl" as never) as string).replace(/\/postgres$/, `/${name}`), max: 20 });
+	try {
+		await admin.query(template ? `create database ${name} template ${template}` : `create database ${name}`);
+	} finally {
+		await admin.end();
+	}
+	const pool = new pg.Pool({ connectionString: pgUrl.replace(/\/postgres$/, `/${name}`), max: 20 });
 	const db = pool as unknown as Db;
-	await migrate(db);
+	if (!template) await migrate(db);
 
 	const dir = mkdtempSync(join(tmpdir(), "forge-t-"));
 	const bare = join(dir, "app.git");
@@ -93,8 +108,16 @@ export async function stack(o: { ampConfigured?: boolean; now?: number } = {}) {
 
 	/** Moves the clock; DB-side lease times are real, so leases are shortened with leaseMs instead. */
 	const advance = (ms: number) => (now += ms);
+	/** Ends this stack's pool and drops its database, so a run holds at most one database per open stack per worker. */
 	const close = async () => {
 		await pool.end();
+		const admin = new pg.Client(pgUrl);
+		await admin.connect();
+		try {
+			await admin.query(`drop database if exists ${name} with (force)`);
+		} finally {
+			await admin.end();
+		}
 	};
 	return { db, pool, store, authz, scheduler, credentials, objects, orb, forge, forgeWith, worker, sandboxes, git: gitHost, bare, dir, grantAll, checkout, commit, sh, advance, clock, stall: new StallSupervisor(db, store, clock), journal: new Journal(db, clock), close };
 }

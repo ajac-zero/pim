@@ -1,10 +1,15 @@
-// One real PostgreSQL (the embedded binary) for the whole run; each test file gets its own database.
+// One real PostgreSQL (the embedded binary) for the whole run. Every stack gets its own database copied from a migrated
+// template (test/stack.ts), so test files run side by side in separate workers without sharing tables, roles created by the
+// foundation migration, or advisory locks; the template is what makes copying cheap enough to do per stack.
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import EmbeddedPostgres from "embedded-postgres";
+import { Client, Pool } from "pg";
 import type { TestProject } from "vitest/node";
+import { migrate, type Db } from "../src/db";
 
 function freePort(): Promise<number> {
 	return new Promise((resolve, reject) => {
@@ -60,7 +65,10 @@ export default async function setup(project: TestProject) {
 			password: "forge",
 			port,
 			persistent: true,
-			postgresFlags: ["-c", "listen_addresses=127.0.0.1", "-c", "unix_socket_directories="],
+			// Room for every worker's pool at once (the default 100 is tight when four workers hold pools of 20), and
+			// fsync off, as the runtime's test cluster does: this cluster is thrown away with the run, and the tests
+			// check logic, not disks; with fsync on, copying the template database per stack dominates the run.
+			postgresFlags: ["-c", "listen_addresses=127.0.0.1", "-c", "unix_socket_directories=", "-c", "max_connections=200", "-c", "fsync=off"],
 			onLog: record,
 			onError: record,
 		});
@@ -86,8 +94,41 @@ export default async function setup(project: TestProject) {
 		}
 	}
 	const running = pg!;
-	project.provide("pgUrl" as never, `postgres://forge:forge@127.0.0.1:${port}/postgres` as never);
+	const pgUrl = `postgres://forge:forge@127.0.0.1:${port}/postgres`;
+	// The template: migrated once here, then copied per stack. Nothing may stay connected while it is copied, so it is
+	// marked a template that refuses connections once built; stacks connect to their copies, never to it.
+	const template = `tpl_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+	const root = new Client({ connectionString: pgUrl });
+	await root.connect();
+	try {
+		await root.query(`create database ${template}`);
+		const pool = new Pool({ connectionString: pgUrl.replace(/\/postgres$/, `/${template}`), max: 2 });
+		try {
+			await migrate(pool as unknown as Db);
+		} finally {
+			await pool.end();
+		}
+		await root.query(`alter database ${template} with is_template true allow_connections false`);
+	} finally {
+		await root.end();
+	}
+	project.provide("pgUrl" as never, pgUrl as never);
+	project.provide("pgTemplate" as never, template as never);
 	return async () => {
+		// Drop any per-stack databases a failed run never closed, then the template, before the cluster stops.
+		const cleanup = new Client({ connectionString: pgUrl });
+		await cleanup.connect();
+		try {
+			const { rows } = await cleanup.query<{ datname: string }>("select datname from pg_database where datname ~ '^t_[0-9]'");
+			for (const { datname } of rows) {
+				if (!/^t_\w+$/.test(datname)) throw new Error(`Refusing to drop unexpected database ${datname}`);
+				await cleanup.query(`drop database if exists ${datname} with (force)`);
+			}
+			await cleanup.query(`alter database ${template} with is_template false`);
+			await cleanup.query(`drop database if exists ${template} with (force)`);
+		} finally {
+			await cleanup.end();
+		}
 		await running.stop();
 		rmSync(dir, { recursive: true, force: true });
 	};

@@ -97,7 +97,9 @@ describe("the sandbox's checkout through the broker", () => {
 		const url = "https://pim.example.test/api/coding/git/acme/app.git";
 		let dir: string;
 		let remote: string;
-		const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" }).trim();
+		// Hermetic: these are local-repository operations only, and they must never read the host's git config (whose
+		// credential helper on macOS can be the login keychain) or write to the host's global config.
+		const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8", env: { PATH: process.env.PATH!, HOME: dir, GIT_CONFIG_GLOBAL: join(dir, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } }).trim();
 		beforeAll(() => {
 			dir = mkdtempSync(join(tmpdir(), "checkout-"));
 			remote = join(dir, "remote.git");

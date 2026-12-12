@@ -1,6 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityStreamParser, antigravity } from "../src/harness/antigravity";
 import { CLAUDE_CODE_FLAGS, ClaudeStreamParser, claudeCode } from "../src/harness/claude-code";
 import { authEnv } from "../src/harness/auth";
@@ -472,12 +475,23 @@ describe("Antigravity's command line", () => {
 	const LOG = `/tmp/pim-agy-${AGY_TURN.sessionId}.log`;
 
 	it("runs `agy -p` with stream-json, every tool call approved and a log file named by the turn, Pim's instructions ahead of the first prompt", () => {
-		expect(antigravity.buildCommand(AGY_TURN)).toEqual(["agy", "-p", "Don't push.\n\nFix the greeting test", "--output-format", "stream-json", "--dangerously-skip-permissions", "--log-file", LOG]);
+		const command = antigravity.buildCommand(AGY_TURN);
+		// Through `sh`, as Vibe is: $0 is `agy`, $1 the directory the vault restored the login in, then `agy`'s own command line after the shell's `exec`.
+		expect(command.slice(0, 2)).toEqual(["/bin/sh", "-c"]);
+		const script = command[2]!;
+		expect(script).toContain('target="$home/.gemini/antigravity-cli"');
+		expect(script).toContain('[ ! "$target" -ef "$src" ]');
+		expect(script).toContain('ln -s "$src" "$target"');
+		expect(script).toContain('exec "$@"');
+		expect(command.slice(3, 5)).toEqual(["agy", "/workspace/.gemini/antigravity-cli"]);
+		expect(command.slice(5)).toEqual(["agy", "-p", "Don't push.\n\nFix the greeting test", "--output-format", "stream-json", "--dangerously-skip-permissions", "--log-file", LOG]);
+		// The restored directory is named under the turn's home, so a workspace whose root is its own names its own.
+		expect(antigravity.buildCommand({ ...AGY_TURN, home: "/data/workspaces/s1" })[4]).toBe("/data/workspaces/s1/.gemini/antigravity-cli");
 	});
 
 	it("resumes the conversation with the prompt alone, since the conversation already holds the instructions, and asks for the model", () => {
 		const command = antigravity.buildCommand({ ...AGY_TURN, sessionId: ANTIGRAVITY_SESSION, resume: true, model: "gemini-4-hydrogen", prompt: "--now fix it too" });
-		expect(command).toEqual(["agy", "-p", "--now fix it too", "--output-format", "stream-json", "--dangerously-skip-permissions", "--log-file", `/tmp/pim-agy-${ANTIGRAVITY_SESSION}.log`, "--conversation", ANTIGRAVITY_SESSION, "--model", "gemini-4-hydrogen"]);
+		expect(command.slice(5)).toEqual(["agy", "-p", "--now fix it too", "--output-format", "stream-json", "--dangerously-skip-permissions", "--log-file", `/tmp/pim-agy-${ANTIGRAVITY_SESSION}.log`, "--conversation", ANTIGRAVITY_SESSION, "--model", "gemini-4-hydrogen"]);
 	});
 
 	it("asks for an effort only where the CLI takes one: not with a model that names its effort, not with an Orchestrator, and `minimal` is `low`", () => {
@@ -560,6 +574,92 @@ describe("Antigravity's command line", () => {
 			await otherExit;
 			spawnSync("pkill", ["-KILL", "-f", `pim-agy-${id}`]);
 		}
+	});
+});
+
+describe("Antigravity's login link through a real shell", () => {
+	const TOKEN = antigravityToken({ access: "restored" });
+	const SETTINGS = '{"theme":"dark"}';
+	/** A stand-in `agy` that says what it found under `$HOME/.gemini/antigravity-cli/`, where the real one reads strictly. */
+	const FAKE_AGY = `#!/bin/sh
+printf 'HOME=%s\\n' "$HOME"
+printf 'LINK=%s\\n' "$(readlink "$HOME/.gemini/antigravity-cli" 2>/dev/null || echo none)"
+printf 'TOKEN=%s\\n' "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")"
+printf 'SETTINGS=%s\\n' "$(cat "$HOME/.gemini/antigravity-cli/settings.json")"
+`;
+	const roots: string[] = [];
+	afterEach(async () => {
+		await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
+	});
+
+	/** A restored login in `work/.gemini/antigravity-cli/`, a separate `home/`, and the stand-in `agy` on `bin/`. */
+	async function setup() {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pim-agy-shell-"));
+		roots.push(root);
+		const home = path.join(root, "home");
+		const work = path.join(root, "work");
+		const bin = path.join(root, "bin");
+		await fs.mkdir(bin, { recursive: true });
+		await fs.writeFile(path.join(bin, "agy"), FAKE_AGY, { mode: 0o755 });
+		await fs.mkdir(path.join(work, ".gemini/antigravity-cli"), { recursive: true });
+		await fs.writeFile(path.join(work, ".gemini/antigravity-cli/antigravity-oauth-token"), TOKEN);
+		await fs.writeFile(path.join(work, ".gemini/antigravity-cli/settings.json"), SETTINGS);
+		await fs.mkdir(home, { recursive: true });
+		return { home, work, bin };
+	}
+
+	const runAgy = (work: string, home: string, bin: string) => {
+		const [exe, ...rest] = antigravity.buildCommand({ ...TURN, sessionId: "5d3c7a9e-1b2f-4c6d-8e0a-9f1b2c3d4e5f", home: work });
+		return spawnSync(exe!, rest, { encoding: "utf8", env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH ?? ""}` } });
+	};
+
+	it.skipIf(process.platform === "win32")("links $HOME/.gemini/antigravity-cli at the restored login when HOME is not the workspace root, leaving .gitconfig alone", async () => {
+		const { home, work, bin } = await setup();
+		const gitconfig = '[credential "https://broker.example.test"]\n\thelper =\n';
+		await fs.writeFile(path.join(home, ".gitconfig"), gitconfig);
+		// A trailing slash on HOME is normalized away by the wrapper.
+		const run = runAgy(work, `${home}/`, bin);
+		expect(run.status, run.stderr).toBe(0);
+		expect(run.stdout).toContain(`TOKEN=${TOKEN}`);
+		expect(run.stdout).toContain(`SETTINGS=${SETTINGS}`);
+		expect(run.stdout).toContain(`LINK=${path.join(work, ".gemini/antigravity-cli")}`);
+		expect((await fs.lstat(path.join(home, ".gemini/antigravity-cli"))).isSymbolicLink()).toBe(true);
+		expect(await fs.readFile(path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8")).toBe(TOKEN);
+		expect(await fs.readFile(path.join(home, ".gitconfig"), "utf8")).toBe(gitconfig);
+	});
+
+	it.skipIf(process.platform === "win32")("replaces a real directory a failed run left at the link target, without harming the restored login", async () => {
+		const { home, work, bin } = await setup();
+		await fs.mkdir(path.join(home, ".gemini/antigravity-cli"), { recursive: true });
+		await fs.writeFile(path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token"), "stale");
+		await fs.writeFile(path.join(home, ".gemini/antigravity-cli/stale.txt"), "stale");
+		const run = runAgy(work, home, bin);
+		expect(run.status, run.stderr).toBe(0);
+		expect(run.stdout).toContain(`TOKEN=${TOKEN}`);
+		expect(await fs.readFile(path.join(work, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8")).toBe(TOKEN);
+		await expect(fs.readFile(path.join(home, ".gemini/antigravity-cli/stale.txt"), "utf8")).rejects.toThrow();
+	});
+
+	it.skipIf(process.platform === "win32")("creates no link and runs as itself when HOME already is the workspace root", async () => {
+		const { work, bin } = await setup();
+		const run = runAgy(work, work, bin);
+		expect(run.status, run.stderr).toBe(0);
+		expect(run.stdout).toContain(`TOKEN=${TOKEN}`);
+		const stat = await fs.lstat(path.join(work, ".gemini/antigravity-cli"));
+		expect(stat.isDirectory()).toBe(true);
+		expect(stat.isSymbolicLink()).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")("never replaces the restored login when $HOME/.gemini already reaches it", async () => {
+		const { home, work, bin } = await setup();
+		await fs.symlink(path.join(work, ".gemini"), path.join(home, ".gemini"));
+		const run = runAgy(work, home, bin);
+		expect(run.status, run.stderr).toBe(0);
+		expect(run.stdout).toContain(`TOKEN=${TOKEN}`);
+		// The `-ef` guard left both links and the restored directory as they were.
+		expect((await fs.lstat(path.join(work, ".gemini/antigravity-cli"))).isSymbolicLink()).toBe(false);
+		expect(await fs.readlink(path.join(home, ".gemini"))).toBe(path.join(work, ".gemini"));
+		expect(await fs.readFile(path.join(work, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8")).toBe(TOKEN);
 	});
 });
 
@@ -834,7 +934,7 @@ class Signals {
 }
 
 /**
- * A workspace whose `claude`, `codex` and `vibe` (started by `/bin/sh`) run `script`, and whose `pkill` sends
+ * A workspace whose `claude`, `codex`, `agy` and `vibe` (the last two started by `/bin/sh`) run `script`, and whose `pkill` sends
  * what it is given. Its files are `files`, by path, which a script may write. Everything it runs is recorded.
  */
 function scripted(script: Script, files = new Map<string, string>()) {
@@ -857,7 +957,8 @@ function scripted(script: Script, files = new Map<string, string>()) {
 				yield { type: "exit", code: 0 };
 				return;
 			}
-			const name = cmd[0] === "/bin/sh" ? cmd[7] : cmd[0] === "sh" ? cmd[4] : cmd[0];
+			// Vibe's command follows its three wrapper arguments; Antigravity's follows the one restored directory.
+			const name = cmd[0] === "/bin/sh" ? (cmd[5] === "agy" ? "agy" : cmd[7]) : cmd[0] === "sh" ? cmd[4] : cmd[0];
 			if (name !== "claude" && name !== "codex" && name !== "vibe" && name !== "agy" && name !== "muse") throw new Error(`no ${cmd[0]}`);
 			log.push(name);
 			yield* script(options, signals);

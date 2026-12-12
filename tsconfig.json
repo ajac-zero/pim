@@ -15,5 +15,5 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["services/computer/**/*.ts", "scripts/*.ts", "vitest.config.ts"]
+  "include": ["services/computer/**/*.ts", "scripts/*.ts", "vitest.config.ts", "packages/coding/ambient.d.ts"]
 }

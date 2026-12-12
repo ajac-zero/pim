@@ -24,7 +24,7 @@ class GitHttpHost {
 		this.server = createServer((req, res) => {
 			const u = new URL(req.url!, "http://x");
 			this.requests.push({ method: req.method!, path: u.pathname });
-			const env: Record<string, string> = { PATH: process.env.PATH!, GIT_PROJECT_ROOT: this.root, GIT_HTTP_EXPORT_ALL: "1", PATH_INFO: u.pathname, REQUEST_METHOD: req.method!, QUERY_STRING: u.search.slice(1), CONTENT_TYPE: req.headers["content-type"] ?? "", REMOTE_USER: "pim", REMOTE_ADDR: "127.0.0.1" };
+			const env: Record<string, string> = { PATH: process.env.PATH!, HOME: this.root, GIT_CONFIG_NOSYSTEM: "1", GIT_PROJECT_ROOT: this.root, GIT_HTTP_EXPORT_ALL: "1", PATH_INFO: u.pathname, REQUEST_METHOD: req.method!, QUERY_STRING: u.search.slice(1), CONTENT_TYPE: req.headers["content-type"] ?? "", REMOTE_USER: "pim", REMOTE_ADDR: "127.0.0.1" };
 			const cgi = spawn("git", ["http-backend"], { env });
 			req.pipe(cgi.stdin);
 			const chunks: Buffer[] = [];
@@ -67,9 +67,13 @@ describe("legacy git broker receive-pack", () => {
 	const probeReads: Promise<void>[] = [];
 	let upstreamAtProbe = -1;
 
+	// Hermetic git config: no host system or global config, and a credential helper that answers nothing. With no
+	// helper configured at all, macOS Git falls back to its osxkeychain default (from the Command Line Tools system
+	// gitconfig, which only GIT_CONFIG_NOSYSTEM suppresses) and can prompt for the login keychain; the bearer header
+	// above is the only credential these clones and pushes use.
 	const git = (cwd: string, token: string | null, ...args: string[]) =>
 		new Promise<{ status: number; stdout: string; stderr: string }>((done) =>
-			execFile("git", [...(token ? ["-c", `http.extraHeader=Authorization: Bearer ${token}`] : []), "-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", env: { PATH: process.env.PATH!, HOME: cwd, GIT_TERMINAL_PROMPT: "0" } }, (err, stdout, stderr) => done({ status: err ? Number((err as { code?: number }).code ?? 1) : 0, stdout, stderr })),
+			execFile("git", [...(token ? ["-c", `http.extraHeader=Authorization: Bearer ${token}`] : []), "-c", "credential.helper=!true", "-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", env: { PATH: process.env.PATH!, HOME: cwd, GIT_CONFIG_GLOBAL: join(cwd, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } }, (err, stdout, stderr) => done({ status: err ? Number((err as { code?: number }).code ?? 1) : 0, stdout, stderr })),
 		);
 	const hostRef = (ref: string) => execFileSync("git", ["--git-dir", bare, "rev-parse", ref], { encoding: "utf8" }).trim();
 	const tokenFor = (branch?: string, expired = false) => issueBrokerToken(key, { sessionId: "s1", repo, branch, ttlMs: 3_600_000, ...(expired ? { now: Date.now() - 7_200_000 } : {}) });

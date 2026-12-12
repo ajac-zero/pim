@@ -12,7 +12,7 @@ export class GitHttpHost {
 		this.server = createServer((req, res) => {
 			const u = new URL(req.url!, "http://x");
 			this.requests.push({ method: req.method!, path: u.pathname, auth: req.headers.authorization ?? null });
-			const env: Record<string, string> = { PATH: process.env.PATH!, GIT_PROJECT_ROOT: this.root, GIT_HTTP_EXPORT_ALL: "1", PATH_INFO: u.pathname, REQUEST_METHOD: req.method!, QUERY_STRING: u.search.slice(1), CONTENT_TYPE: req.headers["content-type"] ?? "", REMOTE_USER: "pim", REMOTE_ADDR: "127.0.0.1" };
+			const env: Record<string, string> = { PATH: process.env.PATH!, HOME: this.root, GIT_CONFIG_NOSYSTEM: "1", GIT_PROJECT_ROOT: this.root, GIT_HTTP_EXPORT_ALL: "1", PATH_INFO: u.pathname, REQUEST_METHOD: req.method!, QUERY_STRING: u.search.slice(1), CONTENT_TYPE: req.headers["content-type"] ?? "", REMOTE_USER: "pim", REMOTE_ADDR: "127.0.0.1" };
 			if (req.headers["content-encoding"]) env.HTTP_CONTENT_ENCODING = String(req.headers["content-encoding"]);
 			if (req.headers["git-protocol"]) env.HTTP_GIT_PROTOCOL = String(req.headers["git-protocol"]);
 			const cgi = spawn("git", ["http-backend"], { env });

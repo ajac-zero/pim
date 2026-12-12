@@ -138,9 +138,13 @@ real("Forge's worker role with the Gate and Maintenance", () => {
 	}, 60_000);
 
 	const url = (path: string) => `${base(gate)}${path}`;
+	// Hermetic git config: no host system or global config, and a credential helper that answers nothing. With no
+	// helper configured at all, macOS Git falls back to its osxkeychain default (from the Command Line Tools system
+	// gitconfig, which only GIT_CONFIG_NOSYSTEM suppresses) and can prompt for the login keychain; the headers
+	// above are the only credentials these clones and pushes use.
 	const git = (cwd: string, token: string | null, ...args: string[]) =>
 		new Promise<{ status: number; stdout: string; stderr: string }>((done) =>
-			execFile("git", ["-c", `http.extraHeader=x-pim-ingress-secret: ${d.ingressSecret}`, ...(token ? ["-c", `http.extraHeader=Authorization: Bearer ${token}`] : []), "-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", env: { PATH: process.env.PATH!, HOME: cwd, GIT_TERMINAL_PROMPT: "0" } }, (err, stdout, stderr) => done({ status: err ? Number((err as { code?: number }).code ?? 1) : 0, stdout, stderr })),
+			execFile("git", ["-c", `http.extraHeader=x-pim-ingress-secret: ${d.ingressSecret}`, ...(token ? ["-c", `http.extraHeader=Authorization: Bearer ${token}`] : []), "-c", "credential.helper=!true", "-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", env: { PATH: process.env.PATH!, HOME: cwd, GIT_CONFIG_GLOBAL: join(cwd, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } }, (err, stdout, stderr) => done({ status: err ? Number((err as { code?: number }).code ?? 1) : 0, stdout, stderr })),
 		);
 	const state = async (id: string) => (await web.call("GET", `/api/coding/threads/${id}`)).json as { state: string; stateReason: string | null; spentUsd: number; workspaceRef: { id: string } | null; branch: string; orb: { threadId: string } | null; lastPushedSha: string | null };
 	const threadIs = (id: string, wanted: string, ms = 30_000) =>

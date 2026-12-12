@@ -30,7 +30,7 @@ The repository is not fully untrusted to `agy`: `-p` loads the hooks and MCP ser
 
 Connecting runs `agy acp --login --disable-telemetry` in a short-lived workspace. It prints a Google sign-in URL, then reads the authorization code (or the whole URL of the page the person lands on) from standard input, saves its token and exits 0. This is the same paste flow as Claude Code's.
 
-`agy` keeps its login in `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and its settings in `settings.json` beside it. The vault keeps exactly those two files (`HARNESS_FILES.antigravity`, directory `.gemini`, which `HOME` already points at, so no variable is set), restores them before each turn and writes back what `agy` changed, as for the other harnesses.
+`agy` keeps its login in `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and its settings in `settings.json` beside it. The vault keeps exactly those two files (`HARNESS_FILES.antigravity`, directory `.gemini`, which `HOME` already points at, so no variable is set), restores them before each turn and writes back what `agy` changed, as for the other harnesses. Where a run's `HOME` is not the workspace's root, as on a native Outpost (whose `HOME` holds the checkout's `.gitconfig`), the turn's command first links `$HOME/.gemini/antigravity-cli` at the restored directory, so `agy`'s reads and refreshes land on the vault's copy.
 
 A person's Antigravity threads on a subscription login run together, with no lock ([Several threads at once](#several-threads-at-once)).
 

@@ -7,6 +7,11 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { Link, type Machine } from "../pim-computer.ts";
 import { workspaceCredentialHelper } from "../../../packages/coding/src/git-broker/workspace-credential.ts";
+import { antigravity } from "../../../packages/coding/src/harness/antigravity.ts";
+import { HarnessRunner } from "../../../packages/coding/src/harness/runner.ts";
+import type { ArchiveFile } from "../../../packages/coding/src/vault/archive.ts";
+import { restoreHarnessCredentials, syncHarnessCredentials, writeBackHarnessCredentials } from "../../../packages/coding/src/vault/inject.ts";
+import type { CodingVault } from "../../../packages/coding/src/vault/vault.ts";
 import { OutpostWorkspaceProvider, type OutpostTransport } from "../../../packages/coding/src/workspace/outpost.ts";
 import { CodingWorkspaceEngine, CodingWorkspaceError, type CodingExecEvent } from "../coding-workspace.ts";
 
@@ -516,5 +521,158 @@ describe("OutpostWorkspaceProvider over the real engine", () => {
 		expect(events.at(-1)?.type).toBe("exit");
 		await expect(provider.destroySafe(ref, quiesce)).rejects.toMatchObject({ code: "session_not_frozen" });
 		expect((await provider.list({ sessionId: "thread-clean" })).length).toBe(1);
+	});
+});
+
+// On a native Outpost the vault restores a login under the workspace root (`work/`) while the engine runs
+// commands with `HOME` at the session's own `home/` (where prepareCheckout's `.gitconfig` lives). `agy`
+// reads strictly under `$HOME/.gemini/antigravity-cli/` and has no config-directory variable, so its
+// command line links that path at the restored directory first. These run the real engine and a real
+// shell against a stand-in `agy`, through the provider Forge's threads use.
+describe("Antigravity on a native Outpost (HOME apart from the workspace root)", () => {
+	const enc = (text: string) => new TextEncoder().encode(text);
+	const tokenOf = (access: string, expiry = "2026-12-11T00:00:00.000000000Z") =>
+		JSON.stringify({ token: { access_token: access, token_type: "Bearer", refresh_token: "gr-1", expiry, expires_in: 3600 }, auth_method: "consumer" });
+	const SETTINGS = '{"theme":"dark"}';
+	const REFRESHED = tokenOf("refreshed-by-agy", "2026-12-11T01:00:00.000000000Z");
+	const TOKEN_PATH = "/workspace/.gemini/antigravity-cli/antigravity-oauth-token";
+	/** A stand-in `agy`: records what it found under `$HOME`, refreshes its token in place there as the real one does, and ends with a successful result. */
+	const FAKE_AGY = `#!/bin/sh
+cap="$HOME/../agy-capture.txt"
+{
+printf 'HOME=%s\\n' "$HOME"
+printf 'LINK=%s\\n' "$(readlink "$HOME/.gemini/antigravity-cli")"
+printf 'TOKEN=%s\\n' "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")"
+printf 'SETTINGS=%s\\n' "$(cat "$HOME/.gemini/antigravity-cli/settings.json")"
+} > "$cap"
+printf '%s' '${REFRESHED}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+printf '{"event":"init","conversation_id":"agy-engine-conversation","init":{"model":"gemini-4-neon"}}\\n'
+printf '{"event":"result","result":{"conversation_id":"agy-engine-conversation","status":"SUCCESS","response":"done","usage":{"input_tokens":10,"cache_read_tokens":0,"output_tokens":5,"total_tokens":15}}}\\n'
+`;
+
+	/** An in-memory vault holding one Antigravity login at version 1. */
+	const memoryVault = (seed: { path: string; data: string }[]) => {
+		const entry: { version: number; files: ArchiveFile[] } = { version: 1, files: seed.map((f) => ({ path: f.path, mode: 0o600, data: new Uint8Array(enc(f.data)) })) };
+		const stub = {
+			load: async () => ({ version: entry.version, files: entry.files, unreadable: false }),
+			save: async (_user: string, _harness: string, files: readonly ArchiveFile[], expected: number) => {
+				if (expected !== entry.version) return { ok: false as const, version: entry.version };
+				entry.version += 1;
+				entry.files = [...files];
+				return { ok: true as const, version: entry.version };
+			},
+			status: async () => [{ harness: "antigravity" as const, connected: true, updatedAt: null, byteLength: 0, version: entry.version }],
+		};
+		return { vault: stub as unknown as CodingVault, entry };
+	};
+
+	/** The real engine behind the provider, a checkout for the runner's cwd, and the stand-in `agy` in `bin/`. */
+	const setup = async (sessionId: string) => {
+		const baseDir = await base();
+		const engine = new CodingWorkspaceEngine({ baseDir });
+		const provider = new OutpostWorkspaceProvider({ transport: engineTransport(engine), id: "outpost:owner:pc1" });
+		const ref = await provider.create(spec(sessionId));
+		const ws = await provider.get(ref);
+		if (!ws) throw new Error("the provider lost the workspace it just made");
+		const bin = path.join(baseDir, "bin");
+		await fs.mkdir(bin, { recursive: true });
+		await fs.writeFile(path.join(bin, "agy"), FAKE_AGY, { mode: 0o755 });
+		const sessionDir = path.join(baseDir, sessionId);
+		await fs.mkdir(path.join(sessionDir, "work", "repo"), { recursive: true });
+		return { ref, ws, bin, sessionDir, homeDir: path.join(sessionDir, "home"), workDir: path.join(sessionDir, "work") };
+	};
+
+	/** The engine's children inherit this process's PATH; put the stand-in first for `fn` only. */
+	const withFakeAgy = async (bin: string, fn: () => Promise<void>) => {
+		const original = process.env.PATH;
+		process.env.PATH = `${bin}:${original ?? ""}`;
+		try {
+			await fn();
+		} finally {
+			if (original === undefined) delete process.env.PATH;
+			else process.env.PATH = original;
+		}
+	};
+
+	it("restores into work/, links home/ at it for agy, keeps agy's refresh in the vault, and scrubs both", async () => {
+		const { ref, ws, bin, sessionDir, homeDir, workDir } = await setup("agy-thread");
+		const seeded = tokenOf("seeded");
+		const { vault, entry } = memoryVault([
+			{ path: "antigravity-cli/antigravity-oauth-token", data: seeded },
+			{ path: "antigravity-cli/settings.json", data: SETTINGS },
+		]);
+		const owns = async (userId: string, sessionId: string) => userId === "ada" && sessionId === ref.sessionId;
+		const target = { userId: "ada", ref, workspace: ws };
+		// A failed earlier run left a real directory holding a stale login where the link must go.
+		await fs.mkdir(path.join(homeDir, ".gemini/antigravity-cli"), { recursive: true });
+		await fs.writeFile(path.join(homeDir, ".gemini/antigravity-cli/antigravity-oauth-token"), "stale");
+		const gitconfig = '[credential "https://broker.example.test"]\n\thelper = !node /helper.mjs\n';
+		await fs.writeFile(path.join(homeDir, ".gitconfig"), gitconfig);
+		const restored = await restoreHarnessCredentials(vault, owns, target, "antigravity");
+		expect(restored.connected).toBe(true);
+		expect(await fs.readFile(path.join(workDir, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8")).toBe(seeded);
+		expect(await fs.readFile(path.join(workDir, ".gemini/antigravity-cli/settings.json"), "utf8")).toBe(SETTINGS);
+		await withFakeAgy(bin, async () => {
+			const runner = new HarnessRunner({
+				harness: antigravity,
+				workspace: ws,
+				auth: { mode: "subscription" },
+				credentials: {
+					restore: async () => restored,
+					writeBack: async (r) => writeBackHarnessCredentials(vault, owns, r, target),
+					sync: async (r) => syncHarnessCredentials(vault, owns, r, target),
+				},
+				lock: { acquire: async () => true, release: async () => {} },
+				journal: { save: () => {}, clear: () => {} },
+			});
+			expect(await runner.prepare("op-1", { sessionId: "agy-turn-one", resume: false })).toEqual({ status: "ready" });
+			const turn = { prompt: "Fix it", sessionId: "agy-turn-one", resume: false, maxBudgetUsd: null, model: null, instructions: "Be brief.", sessionBefore: { costUsd: 0, usage: null } };
+			expect(await runner.run(turn, 60_000)).toMatchObject({ status: "done", sessionId: "agy-engine-conversation" });
+		});
+		// What agy saw: HOME stayed the session's home, its .gemini/antigravity-cli was a link at the restored
+		// directory (the stale directory is gone), and the restored token and settings were there to read.
+		const capture = await fs.readFile(path.join(sessionDir, "agy-capture.txt"), "utf8");
+		expect(capture).toContain(`HOME=${homeDir}`);
+		expect(capture).toContain(`TOKEN=${seeded}`);
+		expect(capture).toContain(`SETTINGS=${SETTINGS}`);
+		expect(capture).toContain(`LINK=${path.join(workDir, ".gemini/antigravity-cli")}`);
+		expect(await fs.readFile(path.join(homeDir, ".gitconfig"), "utf8")).toBe(gitconfig);
+		// The refresh agy wrote under HOME is the vault's now, and no copy of the login remains in either place.
+		const kept = entry.files.find((f) => f.path === "antigravity-cli/antigravity-oauth-token")!;
+		expect(new TextDecoder().decode(kept.data)).toBe(REFRESHED);
+		await expect(ws.readFile(TOKEN_PATH)).rejects.toThrow();
+		await expect(ws.readFile("/workspace/.gemini/antigravity-cli/settings.json")).rejects.toThrow();
+		await expect(fs.readFile(path.join(homeDir, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8")).rejects.toThrow();
+		await expect(fs.readFile(path.join(homeDir, ".gemini/antigravity-cli/settings.json"), "utf8")).rejects.toThrow();
+	});
+
+	it("sync saves the refresh agy wrote under HOME, and write-back then only scrubs", async () => {
+		const { ref, ws, bin, sessionDir, homeDir } = await setup("agy-sync");
+		const seeded = tokenOf("seeded");
+		const { vault, entry } = memoryVault([
+			{ path: "antigravity-cli/antigravity-oauth-token", data: seeded },
+			{ path: "antigravity-cli/settings.json", data: SETTINGS },
+		]);
+		const owns = async (userId: string, sessionId: string) => userId === "ada" && sessionId === ref.sessionId;
+		const target = { userId: "ada", ref, workspace: ws };
+		const restored = await restoreHarnessCredentials(vault, owns, target, "antigravity");
+		expect(restored.connected).toBe(true);
+		const turn = { prompt: "Fix it", sessionId: "agy-turn-two", resume: false, maxBudgetUsd: null, model: null, instructions: "Be brief.", sessionBefore: { costUsd: 0, usage: null }, home: "/workspace" };
+		await withFakeAgy(bin, async () => {
+			const events: { type: string; data?: string; code?: number | null }[] = [];
+			for await (const event of ws.exec(antigravity.buildCommand(turn), { cwd: "/workspace/repo", env: { HOME: "/workspace", ...antigravity.env }, timeoutMs: 10_000 })) events.push(event);
+			expect(events.at(-1)).toEqual({ type: "exit", code: 0 });
+			expect(events.filter((e) => e.type === "stdout").map((e) => e.data ?? "").join("")).toContain('"SUCCESS"');
+		});
+		// The refresh written under HOME is the restored file in work/: one file, two names.
+		expect(new TextDecoder().decode(await ws.readFile(TOKEN_PATH))).toBe(REFRESHED);
+		expect(await fs.readFile(path.join(sessionDir, "agy-capture.txt"), "utf8")).toContain(`HOME=${homeDir}`);
+		const synced = await syncHarnessCredentials(vault, owns, restored, target);
+		expect(synced.version).toBe(restored.version + 1);
+		expect(new TextDecoder().decode(entry.files.find((f) => f.path === "antigravity-cli/antigravity-oauth-token")!.data)).toBe(REFRESHED);
+		expect(await writeBackHarnessCredentials(vault, owns, synced, target)).toMatchObject({ outcome: "unchanged" });
+		await expect(ws.readFile(TOKEN_PATH)).rejects.toThrow();
+		await expect(fs.readFile(path.join(homeDir, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8")).rejects.toThrow();
+		await expect(fs.readFile(path.join(homeDir, ".gemini/antigravity-cli/settings.json"), "utf8")).rejects.toThrow();
 	});
 });

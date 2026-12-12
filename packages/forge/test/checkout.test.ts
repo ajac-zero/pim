@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,6 +97,10 @@ describe("the sandbox's checkout through the broker", () => {
 		const url = "https://pim.example.test/api/coding/git/acme/app.git";
 		let dir: string;
 		let remote: string;
+		// The inherited helper below sits in the XDG base config, at a lower precedence than the session's global
+		// config, so the broker URL's scoped reset in that global config is what excludes it.
+		let inheritedHelper: string;
+		let inheritedConfig: string;
 		// Hermetic: these are local-repository operations only, and they must never read the host's git config (whose
 		// credential helper on macOS can be the login keychain) or write to the host's global config.
 		const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8", env: { PATH: process.env.PATH!, HOME: dir, GIT_CONFIG_GLOBAL: join(dir, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } }).trim();
@@ -111,18 +115,28 @@ describe("the sandbox's checkout through the broker", () => {
 			git(seed, "commit", "-qm", "one");
 			git(seed, "push", "-q", remote, "main");
 			writeFileSync(join(dir, "gitconfig"), `[url "${remote}"]\n\tinsteadOf = ${url}\n`);
-			// A stand-in for a host system gitconfig's credential helper (osxkeychain on macOS): it records every call Git makes to it and answers nothing.
-			writeFileSync(join(dir, "fake-system-helper.sh"), `#!/bin/sh\nprintf "%s\\n" "$1" >> "${join(dir, "fake-system-helper.log")}"\nexit 0\n`);
-			chmodSync(join(dir, "fake-system-helper.sh"), 0o755);
-			writeFileSync(join(dir, "system.gitconfig"), `[credential]\n\thelper = ${join(dir, "fake-system-helper.sh")}\n`);
+			// A stand-in for a credential helper inherited from a lower-precedence host config (osxkeychain in the
+			// macOS Command Line Tools system gitconfig): it records every call Git makes to it and answers nothing.
+			// It cannot live in a fake system file: Apple Git reads the Command Line Tools gitconfig even when
+			// GIT_CONFIG_SYSTEM points elsewhere, and only GIT_CONFIG_NOSYSTEM=1 suppresses it, so it lives in the
+			// XDG base config each session writes for itself, below the session's global config.
+			inheritedHelper = join(dir, "fake-inherited-helper.sh");
+			inheritedConfig = `[credential]\n\thelper = ${inheritedHelper}\n`;
+			writeFileSync(inheritedHelper, `#!/bin/sh\nprintf "%s\\n" "$1" >> "${join(dir, "fake-inherited-helper.log")}"\nexit 0\n`);
+			chmodSync(inheritedHelper, 0o755);
 		});
 		afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 		const machine = (session: string, mirrors?: string) => {
 			const root = join(dir, "sessions", session);
 			mkdirSync(root, { recursive: true });
-			const env = { PATH: process.env.PATH!, HOME: root, GIT_CONFIG_GLOBAL: join(root, ".gitconfig"), GIT_CONFIG_SYSTEM: join(dir, "system.gitconfig"), GIT_TERMINAL_PROMPT: "0", ...(mirrors ? { PIM_GIT_MIRRORS_DIR: mirrors } : {}) };
-			writeFileSync(env.GIT_CONFIG_GLOBAL, readFileSync(join(dir, "gitconfig")));
+			// No GIT_CONFIG_GLOBAL: setting it makes Git ignore the XDG base config the inherited helper lives in.
+			// The session's global config is then $HOME/.gitconfig, as in production, and GIT_CONFIG_NOSYSTEM=1
+			// keeps the host's real system config (osxkeychain on macOS) out of every spawn below.
+			const env = { PATH: process.env.PATH!, HOME: root, XDG_CONFIG_HOME: join(root, ".config"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", ...(mirrors ? { PIM_GIT_MIRRORS_DIR: mirrors } : {}) };
+			writeFileSync(join(root, ".gitconfig"), readFileSync(join(dir, "gitconfig")));
+			mkdirSync(join(root, ".config", "git"), { recursive: true });
+			writeFileSync(join(root, ".config", "git", "config"), inheritedConfig);
 			const cmds: string[][] = [];
 			const compute = {
 				id: "box",
@@ -182,7 +196,7 @@ describe("the sandbox's checkout through the broker", () => {
 			expect(readFileSync(join(repo, "edit.txt"), "utf8")).toBe("keep");
 		});
 
-		it("never offers the broker grant to a credential helper inherited from system config, heals a config written without the reset, and does not accumulate on repeated preparation", async () => {
+		it("never offers the broker grant to a credential helper inherited from a lower-precedence config, heals a config written without the reset, and does not accumulate on repeated preparation", async () => {
 			// A stub renew endpoint: the session's own helper trades its grant for this token, proving it (not the inherited helper) answered.
 			let renewals = 0;
 			const stub = createServer((req, res) => {
@@ -203,8 +217,8 @@ describe("the sandbox's checkout through the broker", () => {
 				const handle = { id: "x", provider: "box", tag: "x" };
 				await prepareCheckout(deps, thread, handle);
 				expect(readFileSync(join(m.root, "repo", "a.txt"), "utf8")).toBe("one");
-				const env = { PATH: process.env.PATH!, HOME: m.root, GIT_CONFIG_GLOBAL: join(m.root, ".gitconfig"), GIT_CONFIG_SYSTEM: join(dir, "system.gitconfig"), GIT_TERMINAL_PROMPT: "0", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" };
-				const logPath = join(dir, "fake-system-helper.log");
+				const env = { PATH: process.env.PATH!, HOME: m.root, XDG_CONFIG_HOME: join(m.root, ".config"), GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" };
+				const logPath = join(dir, "fake-inherited-helper.log");
 				// Async, so the stub renew endpoint (this process) can answer while Git runs.
 				const fill = () => new Promise<string>((resolve, reject) => execFile("git", ["credential", "fill"], { cwd: m.root, env, encoding: "utf8" }, (error, stdout) => (error ? reject(error) : resolve(stdout))).stdin!.end(`protocol=http\nhost=127.0.0.1:${port}\npath=api/coding/git/acme/app.git\n\n`));
 				const calls = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
@@ -245,6 +259,11 @@ describe("the sandbox's checkout through the broker", () => {
 				expect(healed).toEqual(["", `!node ${join(m.root, ".config/pim/git/helper.mjs")}`]);
 				expect(await fill()).toContain("password=pimgit_stub_renewed");
 				expect(calls()).toBe("");
+				// Config-read guard: under this env the host's system helper (osxkeychain on macOS) can never resolve,
+				// so no credential call above can reach the real keychain. The fake is the only inherited helper.
+				const shown = execFileSync("git", ["config", "--show-origin", "--get-all", "credential.helper"], { cwd: m.root, env, encoding: "utf8" });
+				expect(shown).not.toContain("osxkeychain");
+				expect(shown).toContain(inheritedHelper);
 				// The reset is scoped to the broker URL: an unrelated remote still gets the inherited helper, and the inherited config itself is untouched.
 				try {
 					execFileSync("git", ["credential", "fill"], { cwd: m.root, env, input: "protocol=https\nhost=example.invalid\npath=other.git\n\n", encoding: "utf8" });
@@ -254,8 +273,8 @@ describe("the sandbox's checkout through the broker", () => {
 				approve("https", "example.invalid", "other.git");
 				expect(calls()).toContain("get");
 				expect(calls()).toContain("store");
-				expect(execFileSync("git", ["config", "--get", "credential.helper"], { cwd: m.root, env, encoding: "utf8" }).trim()).toBe(join(dir, "fake-system-helper.sh"));
-				expect(readFileSync(join(dir, "system.gitconfig"), "utf8")).toBe(`[credential]\n\thelper = ${join(dir, "fake-system-helper.sh")}\n`);
+				expect(execFileSync("git", ["config", "--get", "credential.helper"], { cwd: m.root, env, encoding: "utf8" }).trim()).toBe(inheritedHelper);
+				expect(readFileSync(join(m.root, ".config/git/config"), "utf8")).toBe(inheritedConfig);
 			} finally {
 				stub.closeAllConnections();
 				await new Promise<void>((resolve) => stub.close(() => resolve()));
@@ -268,7 +287,8 @@ describe("the sandbox's checkout through the broker", () => {
 			const first = machine("mirror-1", mirrors);
 			const repo = await checkout(first, "mirror-1");
 			expect(git(mirror(mirrors), "rev-parse", "--is-bare-repository")).toBe("true");
-			expect(readFileSync(join(repo, ".git/objects/info/alternates"), "utf8").trim()).toBe(join(mirror(mirrors), "objects"));
+			// Git records the mirror's real path (/private/var/... where the test's /var/... resolves on macOS).
+			expect(realpathSync(readFileSync(join(repo, ".git/objects/info/alternates"), "utf8").trim())).toBe(realpathSync(join(mirror(mirrors), "objects")));
 			expect(git(repo, "config", "--get", "remote.origin.url")).toBe(url);
 			expect(first.cmds.find((c) => c.includes("--reference-if-able"))).toContain(mirror(mirrors));
 			// A commit made upstream reaches the next session through the mirror.

@@ -1,7 +1,8 @@
 import pg from "pg";
 import { inject } from "vitest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type Db, scopedDb } from "../src/db";
+import { type Db, migrate, scopedDb } from "../src/db";
+import { clearHarnessQuota, loadHarnessQuota, loadHarnessQuotas } from "../src/quotas";
 import { ForgeStore } from "../src/store";
 import { ada, startReq, stack } from "./stack";
 
@@ -64,5 +65,31 @@ describe("row-level security for the Gate's role", () => {
 		const store = new ForgeStore(scopedDb(gate as unknown as Db, "ada"));
 		expect((await store.get(a))!.ownerId).toBe("ada");
 		expect(await store.get(b)).toBeNull();
+	});
+
+	it("an incremental upgrade grants the Gate read and disconnect-delete on harness quotas, and nothing more", async () => {
+		// The state an installation that applied migration 0602 before 0418 existed was in: the one-time
+		// GRANT ON ALL TABLES long past, the new table created with a policy but no privilege, and 0419 not yet applied.
+		await s.pool.query("revoke all on pim_forge.forge_harness_quotas from pim_gate");
+		await s.pool.query("delete from public.pim_schema_migrations where number = 419");
+		const gdb = gate as unknown as Db;
+		await expect(loadHarnessQuota(scopedDb(gdb, "ada"), "ada", "muse")).rejects.toThrow(/permission denied/);
+		expect(await migrate(s.db)).toEqual(["0419_forge_harness_quotas_gate_grant.sql"]);
+		const priv = async (what: string) => (await s.pool.query("select has_table_privilege('pim_gate', 'pim_forge.forge_harness_quotas', $1) as ok", [what])).rows[0].ok;
+		expect(await priv("SELECT")).toBe(true);
+		expect(await priv("DELETE")).toBe(true);
+		expect(await priv("INSERT")).toBe(false);
+		expect(await priv("UPDATE")).toBe(false);
+		// The Gate's own paths, as a real pim_gate login scoped to one owner: its reading loads, the other
+		// owner's does not, and the vault's all-harness reading holds only its own.
+		expect((await loadHarnessQuota(scopedDb(gdb, "ada"), "ada", "muse"))?.harness).toBe("muse");
+		expect(await loadHarnessQuota(scopedDb(gdb, "bo"), "ada", "muse")).toBeNull();
+		expect(Object.keys(await loadHarnessQuotas(scopedDb(gdb, "ada"), "ada"))).toEqual(["muse"]);
+		// Writing a reading is the Forge worker's, as pim_forge: the Gate cannot insert or update one.
+		await expect(scopedDb(gdb, "ada").query("insert into pim_forge.forge_harness_quotas (owner_id, harness, snapshot) values ('ada','codex','{}')")).rejects.toThrow(/permission denied/);
+		await expect(scopedDb(gdb, "ada").query("update pim_forge.forge_harness_quotas set snapshot = '{}' where harness = 'muse'")).rejects.toThrow(/permission denied/);
+		// Disconnecting forgets the reading: the Gate deletes its own owner's row and no other's.
+		await clearHarnessQuota(scopedDb(gdb, "ada"), "ada", "muse");
+		expect((await s.pool.query("select owner_id from pim_forge.forge_harness_quotas order by owner_id")).rows).toEqual([{ owner_id: "bo" }]);
 	});
 });

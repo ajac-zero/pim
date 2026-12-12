@@ -131,6 +131,9 @@ export async function storeImageArtifact(
 	}
 	const mimeType = sniffImage(input.bytes);
 	if (!mimeType) throw new BadRequestError("Image artifact bytes are not a valid PNG, JPEG, WebP, or GIF image.");
+	// A header alone is not a readable picture: bytes cut short part-way pass the sniff above and would
+	// only fail later, when the handle is emitted to a model and the provider rejects the whole request.
+	if (!(await fitImage(input.bytes))) throw new BadRequestError("Image artifact bytes are not a readable PNG, JPEG, WebP, or GIF image.");
 	const artifactId = newId("img");
 	const ext = MIME_EXT[mimeType] ?? "bin";
 	const path = input.path ? canonicalWorkspaceFile(input.path) : `${CAPTURES_ROOT}/${artifactId}.${ext}`;
@@ -150,15 +153,16 @@ export async function storeImageArtifact(
 }
 
 /** Builds an `ImageArtifactRef` for an image file already stored in Pim's `ObjectWorkspace` without duplicating bytes. */
-export function artifactFromWorkspaceFile(
+export async function artifactFromWorkspaceFile(
 	p: Principal,
 	input: { path: string; bytes: Uint8Array; sourceTool: string; outpost?: ImageArtifactOutpost },
-): ImageArtifactRef {
+): Promise<ImageArtifactRef> {
 	if (input.bytes.length === 0 || input.bytes.length > MAX_IMAGE_ARTIFACT_BYTES) {
 		throw new BadRequestError(`Image artifact must be between 1 and ${MAX_IMAGE_ARTIFACT_BYTES} bytes.`);
 	}
 	const mimeType = sniffImage(input.bytes);
 	if (!mimeType) throw new BadRequestError("File bytes are not a valid PNG, JPEG, WebP, or GIF image.");
+	if (!(await fitImage(input.bytes))) throw new BadRequestError("File bytes are not a readable PNG, JPEG, WebP, or GIF image.");
 	const path = canonicalWorkspaceFile(input.path);
 	return {
 		type: "image_artifact",

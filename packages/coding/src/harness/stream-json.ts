@@ -1,4 +1,5 @@
 import type { AssistantMessage, ImageContent, JsonObject, StopReason, TextContent, ThinkingContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
+import { normalizeImagePart } from "@pim/shared/image";
 import type { HarnessEvent, HarnessParser } from "./types";
 
 /**
@@ -225,8 +226,12 @@ function resultContent(content: unknown): (TextContent | ImageContent)[] {
 	for (const block of content) {
 		if (!isObject(block)) continue;
 		if (block.type === "text" && typeof block.text === "string") parts.push({ type: "text", text: block.text });
-		else if (block.type === "image" && isObject(block.source) && typeof block.source.data === "string") {
-			parts.push({ type: "image", data: block.source.data, mimeType: str(block.source.media_type) ?? "image/png" });
+		else if (block.type === "image") {
+			// The CLI's declared media type is not trusted: the bytes are checked and their own type
+			// used, and a picture given as a URL or in bytes no provider can decode becomes a text
+			// placeholder, so it cannot poison every later request of the thread.
+			const source = isObject(block.source) ? block.source : {};
+			parts.push(normalizeImagePart({ data: source.data, mimeType: str(source.media_type) ?? source.mimeType, url: source.url }));
 		}
 	}
 	return parts;

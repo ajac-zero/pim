@@ -106,6 +106,41 @@ describe("Claude Code's stream-json", () => {
 		expect(parser.parseLine('{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"x","content":"ok"}]},"parent_tool_use_id":null}')).toMatchObject([
 			{ type: "tool_result", message: { toolName: "tool", content: [{ type: "text", text: "ok" }], isError: false } },
 		]);
+		// A picture in a tool result is checked against its bytes: the wrong declared type is corrected,
+		// and bytes no provider can decode (an SVG sent as a PNG) become a placeholder, not a picture
+		// that would refuse every later request of the thread.
+		const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("rest of a jpeg")]).toString("base64");
+		const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`).toString("base64");
+		const pictured = JSON.stringify({
+			type: "user",
+			message: {
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "x",
+						content: [
+							{ type: "text", text: "taken" },
+							{ type: "image", source: { type: "base64", media_type: "image/png", data: jpeg } },
+							{ type: "image", source: { type: "base64", media_type: "image/png", data: svg } },
+						],
+					},
+				],
+			},
+			parent_tool_use_id: null,
+		});
+		expect(parser.parseLine(pictured)).toMatchObject([
+			{
+				type: "tool_result",
+				message: {
+					content: [
+						{ type: "text", text: "taken" },
+						{ type: "image", data: jpeg, mimeType: "image/jpeg" },
+						{ type: "text", text: expect.stringContaining("not a PNG, JPEG, GIF or WebP") },
+					],
+				},
+			},
+		]);
 		expect(parser.parseLine('{"type":"system","subtype":"init","session_id":"s2","model":"claude-opus-5"}')).toEqual([{ type: "session", sessionId: "s2", model: "claude-opus-5" }]);
 	});
 
@@ -267,6 +302,37 @@ describe("Codex's JSONL", () => {
 		parser.parseLine('{"type":"item.started","item":{"id":"m","type":"mcp_tool_call","server":"s","tool":"t","arguments":{},"status":"in_progress"}}');
 		expect(parser.parseLine('{"type":"item.completed","item":{"id":"m","type":"mcp_tool_call","server":"s","tool":"t","arguments":{},"result":null,"error":{"message":"server gone"},"status":"failed"}}')).toMatchObject([
 			{ type: "tool_result", message: { toolCallId: "m", isError: true, content: [{ type: "text", text: "server gone" }] } },
+		]);
+		// An MCP picture is checked against its bytes, never taken at its declared type's word.
+		const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("rest of a jpeg")]).toString("base64");
+		const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`).toString("base64");
+		const pictured = JSON.stringify({
+			type: "item.completed",
+			item: {
+				id: "p",
+				type: "mcp_tool_call",
+				server: "s",
+				tool: "shot",
+				arguments: {},
+				status: "completed",
+				result: {
+					content: [
+						{ type: "image", data: jpeg, mimeType: "image/png" },
+						{ type: "image", data: svg, mimeType: "image/png" },
+					],
+				},
+			},
+		});
+		expect(parser.parseLine(pictured).filter((event) => event.type === "tool_result")).toMatchObject([
+			{
+				type: "tool_result",
+				message: {
+					content: [
+						{ type: "image", data: jpeg, mimeType: "image/jpeg" },
+						{ type: "text", text: expect.stringContaining("not a PNG, JPEG, GIF or WebP") },
+					],
+				},
+			},
 		]);
 		expect(parser.parseLine('{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"rm -rf /","aggregated_output":"","exit_code":null,"status":"declined"}}')).toMatchObject([
 			{ type: "assistant" },

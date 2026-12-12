@@ -1,4 +1,5 @@
 import type { AssistantMessage, ImageContent, JsonObject, TextContent, ThinkingContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
+import { normalizeImagePart } from "@pim/shared/image";
 import { HARNESS_HOME } from "../vault/inject";
 import { isQuotaObject, quotaJson, quotaStr, quotaTime, usedPercentOf } from "./quota";
 import type { CliHarness, HarnessEvent, HarnessParser, HarnessQuotaSnapshot, HarnessTurn, HarnessUsage } from "./types";
@@ -369,7 +370,11 @@ function mcpContent(content: unknown): (TextContent | ImageContent)[] {
 	for (const block of content) {
 		if (!isObject(block)) continue;
 		if (block.type === "text" && typeof block.text === "string") parts.push({ type: "text", text: block.text });
-		else if (block.type === "image" && typeof block.data === "string") parts.push({ type: "image", data: block.data, mimeType: str(block.mimeType) ?? "image/png" });
+		else if (block.type === "image") {
+			// The declared type is not trusted: the bytes are checked and their own type used, and a
+			// picture in bytes no provider can decode becomes a text placeholder instead.
+			parts.push(normalizeImagePart({ data: block.data, mimeType: str(block.mimeType) ?? str(block.media_type), url: block.url }));
+		}
 	}
 	return parts;
 }

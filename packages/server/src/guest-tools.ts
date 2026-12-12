@@ -17,6 +17,7 @@ import type { ExternalOperations } from "@pim/runtime/external";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import { CredentialRenewals, runtimeStore } from "./connector-credential.ts";
 import { type ImageSources, IMAGE_EXTENSIONS, pickImageModel } from "./image-tools.ts";
+import { fitImage } from "./message-images.ts";
 import { listTools, McpAuthError, type McpTool, resultText, type Transport, withSession } from "./connector-tools.ts";
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
@@ -88,7 +89,7 @@ export function guestToolset(deps: GuestToolsDeps): ToolRegistration[] {
 			const shape = a.shape === "landscape" || a.shape === "portrait" ? a.shape : "square";
 			const bytes = await who.draw(a.prompt, shape, context?.abortSignal);
 			const type = sniffImage(bytes);
-			if (!type || bytes.length > 25_000_000) throw new Error("The image model answered with something that isn't an image.");
+			if (!type || bytes.length > 25_000_000 || !(await fitImage(bytes))) throw new Error("The image model answered with something that isn't an image.");
 			const name = `${new Date(deps.now()).toISOString().replace(/[:.]/g, "-")}.${IMAGE_EXTENSIONS[type]}`;
 			const agent = (ownerId: string): Principal => ({ kind: "agent", ownerId: OwnerId.parse(ownerId), agentId: "pim" });
 			const kept = `/workspace/bots/${b.botId}/${b.guest}/${name}`;

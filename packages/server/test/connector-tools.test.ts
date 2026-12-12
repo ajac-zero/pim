@@ -10,7 +10,7 @@ import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
 import { toolDefinition } from "@pim/app/tool-permissions";
-import { discoverTokenEndpoint, type Transport } from "../src/connector-tools.ts";
+import { discoverTokenEndpoint, resultContent, type Transport } from "../src/connector-tools.ts";
 import type { Process } from "../src/main.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
@@ -701,5 +701,34 @@ describe("finding a server's token endpoint", () => {
 		const hostile = transportOf({ "https://mcp.example.test/.well-known/oauth-protected-resource": { authorization_servers: ["http://10.0.0.5/"] } }, asked);
 		expect(await discoverTokenEndpoint("https://mcp.example.test/mcp", hostile)).toBeNull();
 		expect(asked.some((u) => u.includes("10.0.0.5"))).toBe(false);
+	});
+});
+
+describe("a connector's pictures", () => {
+	const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`).toString("base64");
+	const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("rest of a jpeg")]).toString("base64");
+
+	it("are checked against their bytes before they enter a result: the wrong type corrected, the unusable a placeholder", () => {
+		// A whole picture, as a connector's screenshot tool returns one.
+		expect(resultContent({ content: [{ type: "text", text: "taken" }, { type: "image", data: PNG, mimeType: "image/png" }] })).toEqual([
+			{ type: "text", text: "taken" },
+			{ type: "image", data: PNG, mimeType: "image/png" },
+		]);
+		// JPEG bytes declared as a PNG go on as a JPEG; providers refuse the mismatch outright.
+		expect(resultContent({ content: [{ type: "text", text: "taken" }, { type: "image", data: jpeg, mimeType: "image/png" }] })).toEqual([
+			{ type: "text", text: "taken" },
+			{ type: "image", data: jpeg, mimeType: "image/jpeg" },
+		]);
+		// SVG bytes, whatever they are declared as, and data that is not base64, are placeholders: sent
+		// on as pictures they would refuse the request and every later one carrying them.
+		for (const image of [
+			{ type: "image", data: svg, mimeType: "image/png" },
+			{ type: "image", data: svg, mimeType: "image/svg+xml" },
+			{ type: "image", data: "!!!not-base64!!!", mimeType: "image/png" },
+		]) {
+			const parts = resultContent({ content: [{ type: "text", text: "taken" }, image] });
+			expect(parts).toHaveLength(1);
+			expect(parts[0]).toMatchObject({ type: "text", text: expect.stringContaining("[Image omitted:") });
+		}
 	});
 });

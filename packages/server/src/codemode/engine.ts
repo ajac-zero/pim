@@ -16,13 +16,15 @@ import { Type } from "typebox";
 import type { App } from "@pim/app/app";
 import type { RelayBus } from "@pim/app/relay";
 import type { Principal } from "@pim/contracts/identity";
+import { normalizeImagePart } from "@pim/shared/image";
 import { isOutpostToolName, OUTPOST_METHOD_TO_TOOL, OUTPOST_TARGET_KEY } from "../computer-tools.ts";
 import { type ImageArtifactRef, isImageArtifactRef, resolveAuthorizedImageArtifact } from "../image-artifacts.ts";
+import { fitImage } from "../message-images.ts";
 import { declaredNamespaces, DEFAULT_PIM_CODEMODE_INLINE_BUDGET, namespacesOf, pimCodemodeDescription, pimCodemodeSection, pimToolSample } from "./describe.ts";
 import { INTERNAL_EMIT_IMAGE, INTERNAL_OUTPOST_CALL, INTERNAL_RESOLVE_OUTPOST, PUBLIC_LIST_OUTPOSTS, wrapCodemodeScript, WRAPPER_HASH } from "./wrapper.ts";
 
 /** Bumped whenever start data, wrapper, or result mapping changes so pre-upgrade in-flight runs never diverge silently. */
-export const PIM_CODEMODE_VERSION = 3;
+export const PIM_CODEMODE_VERSION = 4;
 
 export const DEFAULT_CODEMODE_MEMORY_BYTES = 128 * 1024 * 1024;
 export const DEFAULT_MAX_ACTIVE_CPU_MS = 30_000;
@@ -365,6 +367,32 @@ function formatOutputItems(output: readonly { type: string; text?: string; conso
 		items.push({ type: "text", text: `<console_output>\n${consoleLines.join("\n")}\n</console_output>` });
 	}
 	return items;
+}
+
+/**
+ * Every picture a script emitted, fitted as a model may be sent it. The sandbox's own `image()` checks the
+ * base64 text and the picture's signature, but a picture cut short part-way passes both, and one emitted
+ * oversize passes both too; the provider would reject the whole request over either, and the persisted
+ * tool result would then fail every later request in the chat. So each picture is decoded strictly, its
+ * type read from its bytes, and its pixels fully read and fitted here, where an unreadable one costs only
+ * itself: it becomes a text placeholder naming what was dropped.
+ */
+export async function normalizeOutputImages(items: readonly FormattedItem[]): Promise<FormattedItem[]> {
+	const out: FormattedItem[] = [];
+	for (const item of items) {
+		if (item.type !== "image") {
+			out.push(item);
+			continue;
+		}
+		const normalized = normalizeImagePart(item);
+		if (normalized.type !== "image") {
+			out.push(normalized);
+			continue;
+		}
+		const fitted = await fitImage(Buffer.from(normalized.data, "base64"));
+		out.push(fitted ?? { type: "text", text: `[Image omitted: its bytes are not a readable PNG, JPEG, GIF or WebP image (declared ${item.mimeType})]` });
+	}
+	return out;
 }
 
 function joinAdjacentText(items: readonly FormattedItem[]): FormattedItem[] {
@@ -787,7 +815,7 @@ class PimCodemodeCall {
 			}
 		}
 
-		const items = formatOutputItems(keptRawOutput);
+		const items = await normalizeOutputImages(formatOutputItems(keptRawOutput));
 		if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatScriptError(result, details.calls)}` });
 		if (droppedImages > 0) {
 			items.push({ type: "text", text: `Note: ${droppedImages} additional image(s) exceeded the per-script limit of ${this.limits.maxImages} and were omitted.` });

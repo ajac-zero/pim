@@ -8,6 +8,9 @@ import { Authorizer } from "./authz.ts";
 import type { Db, Tx } from "./db.ts";
 import { BadRequestError, GoneError, NotFoundError, PimError } from "./errors.ts";
 import type { Principal } from "@pim/contracts/identity";
+import { sniffImage } from "@pim/shared/image";
+
+export { sniffImage } from "@pim/shared/image";
 
 export class MemoryObjectStore implements ObjectStore {
 	readonly blobs = new Map<string, { body: Uint8Array; contentType: string }>();
@@ -231,16 +234,6 @@ export function objectStoreOf(config: Pick<ProcessConfig, "objectStoreDir" | "s3
 	if (config.objectStoreDir) return new FileObjectStore(config.objectStoreDir);
 	if (!config.s3) throw new Error("No object store is configured: set PIM_OBJECT_STORE_DIR, or PIM_S3_ENDPOINT and PIM_S3_BUCKET");
 	return new S3ObjectStore(config.s3.bucket, { endpoint: config.s3.endpoint, region: config.s3.region, ...(credentials ? { credentials } : {}) });
-}
-
-const starts = (b: Uint8Array, ...sig: number[]) => sig.every((v, i) => b[i] === v);
-/** The image type a file's own bytes show, whatever its name or declared type says. */
-export function sniffImage(b: Uint8Array): "image/png" | "image/jpeg" | "image/gif" | "image/webp" | null {
-	if (starts(b, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
-	if (starts(b, 0xff, 0xd8, 0xff)) return "image/jpeg";
-	if (starts(b, 0x47, 0x49, 0x46, 0x38)) return "image/gif";
-	if (starts(b, 0x52, 0x49, 0x46, 0x46) && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return "image/webp";
-	return null;
 }
 
 /** A conditional write (`put` with `expect`) that found something else there: what the object is now, or null where there is none. */

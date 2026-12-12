@@ -15,6 +15,7 @@
  */
 import { createHash } from "node:crypto";
 import { computerCliRequest, PIM_CLI_SHELL } from "@pim/shared/computer-cli";
+import { normalizeImagePart } from "@pim/shared/image";
 import { posix } from "node:path";
 import { Type } from "typebox";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -217,8 +218,13 @@ function mcpParts(r: Mcp): { textParts: string[]; images: { data: string; mimeTy
 	const images: { data: string; mimeType: string }[] = [];
 	for (const part of r.content ?? []) {
 		if (part.type === "text" && typeof part.text === "string") textParts.push(clip(part.text));
-		else if (part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string") images.push({ data: part.data, mimeType: part.mimeType });
-		else textParts.push(clip(JSON.stringify(part)));
+		else if (part.type === "image") {
+			// Checked here, where the part enters a tool result: a driver that answers with a type its
+			// bytes are not, or with bytes cut short, must not hand those bytes on toward a model.
+			const normalized = normalizeImagePart(part);
+			if (normalized.type === "image") images.push({ data: normalized.data, mimeType: normalized.mimeType });
+			else textParts.push(normalized.text);
+		} else textParts.push(clip(JSON.stringify(part)));
 	}
 	if (textParts.length === 0 && images.length === 0) {
 		textParts.push(r.structuredContent !== undefined ? clip(JSON.stringify(r.structuredContent)) : "(no content)");
@@ -456,7 +462,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			const whole = Buffer.concat(pieces);
 			const artifact = opts.outpost
 				? await storeImageArtifact(opts.app, opts.p, { bytes: whole, sourceTool: opts.sourceTool, outpost: opts.outpost })
-				: artifactFromWorkspaceFile(opts.p, { path, bytes: whole, sourceTool: opts.sourceTool });
+				: await artifactFromWorkspaceFile(opts.p, { path, bytes: whole, sourceTool: opts.sourceTool });
 			const structuredOutput = {
 				kind: "image" as const,
 				path,

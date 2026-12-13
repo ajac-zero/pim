@@ -179,6 +179,21 @@ async function startSystemCluster(binDir, rootDir) {
 	};
 }
 
+const COMPOSE_GRANTEES = ["pim_gate_login", "pim_runtime_login", "pim_live_login", "pim_forge_login", "pim_maintenance_login", "pgbouncer_auth"];
+
+/**
+ * How many of the Compose-only grantee names already exist as logins (or with passwords), and how many memberships touch them.
+ * This is the exact catalog predicate the runbook's restore guard and the logical carrier's pre-restore check share
+ * (`pg_auth_members.member`, not `memberid` — PostgreSQL 17's column name), so the physical carrier exercises it too, against
+ * the source cluster where the answer is known: all six names are real logins there, five of them with a role membership.
+ */
+async function granteeCounts(pool) {
+	const names = COMPOSE_GRANTEES.map((name) => `'${name}'`).join(",");
+	const nonInert = Number((await pool.query(`SELECT count(*) n FROM pg_authid a WHERE a.rolname IN (${names}) AND (a.rolcanlogin OR a.rolpassword IS NOT NULL)`)).rows[0].n);
+	const memberships = Number((await pool.query(`SELECT count(*) n FROM pg_auth_members m JOIN pg_roles rr ON rr.oid = m.roleid JOIN pg_roles mr ON mr.oid = m.member WHERE rr.rolname IN (${names}) OR mr.rolname IN (${names})`)).rows[0].n);
+	return { nonInert, memberships };
+}
+
 /** Failure text safe to print: no connection strings, no object keys (which name their owner). */
 const sanitize = (text) => String(text).replace(/postgres:\/\/[^\s"']+/g, "postgres://[redacted]").replace(/o_[A-Za-z0-9_-]+\/[^\s"']*/g, "[object-key]");
 
@@ -217,6 +232,10 @@ async function main() {
 		// embedded server gives every login the password `postgres`, and the logical carrier uses trust auth. Either way the role
 		// shapes are the deployment's own, not a paraphrase.
 		await admin.query(await initSqlOf(join(repoRoot, "deploy", "compose", "postgres", "init", "00-roles.sh")));
+		if (values.carrier === "physical") {
+			const { nonInert, memberships } = await granteeCounts(admin);
+			check("grantee_catalog_query_discriminates_source_logins", nonInert === COMPOSE_GRANTEES.length && memberships >= 5, `${nonInert} login-capable, ${memberships} memberships`);
+		}
 		const migratorPool = track(new pg.Pool({ connectionString: source.url("pim", "pim_migrator"), max: 2 }));
 		migratorPool.on("error", () => undefined);
 		const applied = await migrateAll(migratorPool);
@@ -305,9 +324,7 @@ async function main() {
 			// A Compose dump's ACLs grant to its per-process logins, which a fresh Quickstart rightly does not have as logins.
 			// Provision exactly those names as inert NOLOGIN roles (no password, no memberships, cannot connect) so every grant
 			// lands on the shared roles with ownership intact, instead of ignoring whichever errors a lenient restore reports.
-			const grantees = `'pim_gate_login','pim_runtime_login','pim_live_login','pim_forge_login','pim_maintenance_login','pgbouncer_auth'`;
-			const nonInert = Number((await targetAdmin.query(`SELECT count(*) n FROM pg_authid a WHERE a.rolname IN (${grantees}) AND (a.rolcanlogin OR a.rolpassword IS NOT NULL)`)).rows[0].n);
-			const memberships = Number((await targetAdmin.query(`SELECT count(*) n FROM pg_auth_members m JOIN pg_roles rr ON rr.oid = m.roleid JOIN pg_roles mr ON mr.oid = m.memberid WHERE rr.rolname IN (${grantees}) OR mr.rolname IN (${grantees})`)).rows[0].n);
+			const { nonInert, memberships } = await granteeCounts(targetAdmin);
 			check("compose_only_grantees_not_preexisting_logins", nonInert === 0 && memberships === 0, `${nonInert} login-capable, ${memberships} memberships`);
 			await targetAdmin.query(`DO $$ DECLARE r text; BEGIN FOREACH r IN ARRAY ARRAY['pim_gate_login','pim_runtime_login','pim_live_login','pim_forge_login','pim_maintenance_login','pgbouncer_auth'] LOOP
 				IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN EXECUTE format('CREATE ROLE %I NOLOGIN', r); END IF; END LOOP; END $$;`);

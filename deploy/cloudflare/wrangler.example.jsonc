@@ -53,7 +53,13 @@
 	// "assets": {
 	// 	"directory": "../../web/dist",
 	// 	"binding": "ASSETS",
-	// 	"not_found_handling": "single-page-application"
+	// 	"not_found_handling": "single-page-application",
+	// 	"run_worker_first": [
+	// 		"/healthz", "/readyz", "/health", "/api/*", "/auth/*", "/oauth/*",
+	// 		"/mcp", "/mcp/*", "/.well-known/*", "/app-pages/*", "/p/*", "/hosted/*",
+	// 		"/snapshot/*", "/live", "/live/*", "/outpost", "/outpost/*", "/ws/*",
+	// 		"/internal/*", "/install.sh", "/pim-computer.ts", "/pim-host.ts", "/displayd.tar.gz"
+	// 	]
 	// },
 	"vars": {
 		// The public origin of this deployment. Session cookies and passkey relying

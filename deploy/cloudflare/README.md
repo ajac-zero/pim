@@ -188,7 +188,9 @@ curl https://pim.example.com/healthz   # ok
 curl https://pim.example.com/readyz    # ready (PostgreSQL answers through the Worker)
 ```
 
-Sign in, open a chat and send a message: the reply should stream over Live, and a
+On a fresh database, request the one-time admin bootstrap claim link with
+POST /auth/setup-link (logged as <origin>/#claim=<code> in wrangler tail), open it
+to register the first passkey, then sign in, open a chat and send a message: the reply should stream over Live, and a
 `RunnerDO` status read (its `/status` endpoint, with the ingress secret when one is
 set) should show the last drain with `runnerWorked: true`. Open an app or a canvas
 file to prove the object path, and check the paired Outpost (step 7). Only then move

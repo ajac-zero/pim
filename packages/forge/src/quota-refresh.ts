@@ -11,7 +11,7 @@ import type { HarnessQuotaSnapshot } from "@pim/shared/quota";
 import { CapabilityUnavailableError, ForgeError } from "./errors";
 import type { QuotaRefresh } from "./http/vault";
 import { upsertHarnessQuota } from "./quotas";
-import type { Db } from "./db";
+import { type Db, scopedDb } from "./db";
 import type { ForgeVault } from "./vault";
 
 export type QuotaRefreshOptions = {
@@ -66,7 +66,9 @@ export class HarnessQuotaRefresh implements QuotaRefresh {
 			}
 			const quota = await runHarnessQuotaProbe(cli, workspace, env, { timeoutMs: this.o.timeoutMs ?? 15_000, secrets });
 			if (restored?.connected) await writeBackHarnessCredentials(vault, async (user, session) => user === ownerId && session === ref.sessionId, restored, { userId: ownerId, ref, workspace }).catch(() => {});
-			if (quota) await upsertHarnessQuota(this.o.db, ownerId, quota);
+			// Stored under the person's own scope, as the vault reads are: in the Gate the row-level policy
+			// admits the write only for the owner the transaction acts for.
+			if (quota) await upsertHarnessQuota(scopedDb(this.o.db, ownerId), ownerId, quota);
 			return { harness, quota };
 		} finally {
 			await provider.destroy(ref).catch(() => {});

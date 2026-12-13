@@ -1,8 +1,14 @@
+import { randomBytes } from "node:crypto";
 import pg from "pg";
 import { inject } from "vitest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type Db, scopedDb } from "../src/db";
+import { museAuth } from "@pim/coding/support/muse";
+import { FakeWorkspaceProvider } from "@pim/coding/workspace/fake";
+import { type Db, migrate, scopedDb } from "../src/db";
+import { HarnessQuotaRefresh } from "../src/quota-refresh";
+import { clearHarnessQuota, loadHarnessQuota, loadHarnessQuotas, upsertHarnessQuota } from "../src/quotas";
 import { ForgeStore } from "../src/store";
+import { ForgeVault, LocalEnvelopeCrypto } from "../src/vault";
 import { ada, startReq, stack } from "./stack";
 
 describe("row-level security for the Gate's role", () => {
@@ -64,5 +70,54 @@ describe("row-level security for the Gate's role", () => {
 		const store = new ForgeStore(scopedDb(gate as unknown as Db, "ada"));
 		expect((await store.get(a))!.ownerId).toBe("ada");
 		expect(await store.get(b)).toBeNull();
+	});
+
+	it("an incremental upgrade grants the Gate exactly the quota rights its owner-scoped paths use", async () => {
+		// The state an installation that applied migration 0602 before 0418 existed was in: the one-time
+		// GRANT ON ALL TABLES long past, the new table created with a policy but no privilege, and 0419 not yet applied.
+		await s.pool.query("revoke all on pim_forge.forge_harness_quotas from pim_gate");
+		await s.pool.query("delete from public.pim_schema_migrations where number = 419");
+		const priv = async (what: string) => (await s.pool.query("select has_table_privilege('pim_gate', 'pim_forge.forge_harness_quotas', $1) as ok", [what])).rows[0].ok;
+		// The blanket setup grant above is revoked for this table, so nothing here passes through it.
+		for (const what of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await priv(what), what).toBe(false);
+		const gdb = gate as unknown as Db;
+		await expect(loadHarnessQuota(scopedDb(gdb, "ada"), "ada", "muse")).rejects.toThrow(/permission denied/);
+		expect(await migrate(s.db)).toEqual(["0419_forge_harness_quotas_gate_grant.sql"]);
+		expect(await priv("SELECT")).toBe(true);
+		expect(await priv("INSERT")).toBe(true);
+		expect(await priv("UPDATE")).toBe(true);
+		expect(await priv("DELETE")).toBe(true);
+		expect(await priv("TRUNCATE")).toBe(false);
+		// The Gate's own paths, as a real pim_gate login scoped to one owner: its reading loads, the other
+		// owner's does not, and the vault's all-harness reading holds only its own.
+		expect((await loadHarnessQuota(scopedDb(gdb, "ada"), "ada", "muse"))?.harness).toBe("muse");
+		expect(await loadHarnessQuota(scopedDb(gdb, "bo"), "ada", "muse")).toBeNull();
+		expect(Object.keys(await loadHarnessQuotas(scopedDb(gdb, "ada"), "ada"))).toEqual(["muse"]);
+		// With no owner set the Gate sees and changes nothing, however the statement is shaped.
+		expect((await gate.query("select owner_id from pim_forge.forge_harness_quotas")).rows).toEqual([]);
+		expect((await gate.query("update pim_forge.forge_harness_quotas set snapshot = '{}'")).rowCount).toBe(0);
+		expect((await gate.query("delete from pim_forge.forge_harness_quotas")).rowCount).toBe(0);
+		// The refresh itself, through its production code over the bare Gate db exactly as forgeHttp wires
+		// it: it stores under the refreshed person's scope, so the row-level policy admits the write.
+		const crypto = new LocalEnvelopeCrypto({ keyId: "k", key: randomBytes(32) });
+		await new ForgeVault(s.db, crypto).save("ada", "muse", [{ path: "muse/auth.json", mode: 0o600, data: new TextEncoder().encode(museAuth()) }], 0);
+		const provider = new FakeWorkspaceProvider();
+		provider.register("muse", async () => ({ stdout: `${JSON.stringify({ allowance: { tier: "pro", window: { usedPercent: 44, resetsAtMs: Date.parse("2026-12-12T15:00:00.000Z") } } })}\n`, code: 0 }));
+		const refresh = new HarnessQuotaRefresh({ provider, image: "pim-workspace:local", vault: (ownerId) => new ForgeVault(scopedDb(gdb, ownerId), crypto), db: gdb });
+		expect((await refresh.refresh("ada", "muse")).quota?.buckets[0]).toMatchObject({ usedPercent: 44 });
+		expect((await loadHarnessQuota(s.db, "ada", "muse"))?.buckets[0]).toMatchObject({ usedPercent: 44 });
+		expect((await loadHarnessQuota(s.db, "bo", "muse"))?.buckets).toEqual([]);
+		// A refresh stores the person's own new reading under their scope, and row-level security refuses
+		// another person's row however the statement is shaped: insert, update and delete alike.
+		await upsertHarnessQuota(scopedDb(gdb, "ada"), "ada", { harness: "codex", capturedAt: "2026-01-01T00:00:00Z", buckets: [] });
+		await expect(upsertHarnessQuota(scopedDb(gdb, "ada"), "bo", { harness: "codex", capturedAt: "2026-01-01T00:00:00Z", buckets: [] })).rejects.toThrow(/row-level security/);
+		expect((await scopedDb(gdb, "ada").query("update pim_forge.forge_harness_quotas set snapshot = '{}' where owner_id = 'bo'")).rowCount).toBe(0);
+		// Disconnecting forgets the reading: the Gate deletes its own owner's row and no other's.
+		expect((await scopedDb(gdb, "ada").query("delete from pim_forge.forge_harness_quotas where owner_id = 'bo'")).rowCount).toBe(0);
+		await clearHarnessQuota(scopedDb(gdb, "ada"), "ada", "muse");
+		expect((await s.pool.query("select owner_id, harness from pim_forge.forge_harness_quotas order by owner_id, harness")).rows).toEqual([
+			{ owner_id: "ada", harness: "codex" },
+			{ owner_id: "bo", harness: "muse" },
+		]);
 	});
 });

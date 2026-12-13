@@ -8,8 +8,10 @@ import type { GitHubAppConfig } from "./config";
  * that has a repository, and gets that installation's tokens, each for that
  * one repository and no other, with the least it needs: `contents: read` to
  * clone and fetch, `contents: write` only to push (with `workflows: write`
- * when the installation grants it), `pull_requests: write` only to open a
- * pull request. A token is kept until 5 minutes before GitHub says it expires.
+ * when the installation grants it), `pull_requests: write` (with
+ * `contents: read`, which opening a pull request on a private repository
+ * needs to read its head and base refs) only to open a pull request. A
+ * token is kept until 5 minutes before GitHub says it expires.
  * Write permissions are checked again before reusing a token. Tokens go
  * only to github.com, from Pim; never to a workspace, a log, or an error.
  */
@@ -20,12 +22,14 @@ export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Re
  * What a token may do: read or write the repository's contents, or open pull
  * requests on it. Opening one is its own access because GitHub refuses
  * `POST /pulls` to a token without `pull_requests: write`, which a token for
- * pushing doesn't (and shouldn't) have.
+ * pushing doesn't (and shouldn't) have; on a private repository it also
+ * needs `contents: read` to read the head and base refs, or GitHub refuses
+ * the request with "not all refs are readable".
  */
 export type Access = "read" | "write" | "pull_request";
 
 /** The permissions GitHub is asked for to give a token `access`, and no others. */
-const permissionsFor = (access: Access, workflows: boolean) => (access === "pull_request" ? { pull_requests: "write" } : { contents: access, ...(access === "write" && workflows ? { workflows: "write" } : {}) });
+const permissionsFor = (access: Access, workflows: boolean) => (access === "pull_request" ? { pull_requests: "write", contents: "read" } : { contents: access, ...(access === "write" && workflows ? { workflows: "write" } : {}) });
 
 export type InstallationToken = { readonly token: string; readonly expiresAt: number };
 
@@ -196,7 +200,8 @@ export class GitHubApp {
 	/**
 	 * A token for `repo` alone, with just the permission `access` needs:
 	 * `contents` at read or write, plus `workflows: write` for pushes when
-	 * granted, or `pull_requests: write` (GitHub adds `metadata: read`). Write
+	 * granted, or `pull_requests: write` with `contents: read` (GitHub adds
+	 * `metadata: read`). Write
 	 * grants are never cached: a change replaces the cached token immediately,
 	 * including with a configured installation ID. Otherwise tokens are reused
 	 * until `TOKEN_MARGIN_MS` before expiry. A failed lookup or mint is not

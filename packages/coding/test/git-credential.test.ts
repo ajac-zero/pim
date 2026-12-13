@@ -203,3 +203,50 @@ it("opens a pull request through the broker with `pull-request`, printing its UR
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+it("surfaces the broker's sanitized `details` on a 422 pull-request refusal, without a token or the raw body", async () => {
+	const root = await mkdtemp(join(tmpdir(), "pim-git-pr-422-"));
+	let token = "pimgit_initial.grant";
+	const server = createServer(async (req, res) => {
+		let body = "";
+		for await (const chunk of req) body += chunk;
+		if (req.headers.authorization !== `Bearer ${token}`) return void res.writeHead(401).end();
+		if (req.url === "/demo.git/credential") {
+			token = "pimgit_renewed.grant";
+			return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token }));
+		}
+		// A provider refusal as the broker's error body carries it: the specific
+		// detail beyond the generic first one is in `details`, beside entries that
+		// must not be shown (a non-string, the grant itself, and a raw-body field).
+		return void res.writeHead(422, { "content-type": "application/json" }).end(JSON.stringify({
+			error: "GitHub answered HTTP 422 when opening a pull request on acme/demo: Validation Failed",
+			code: "provider_error",
+			category: "validation",
+			details: ["Validation Failed", "PullRequest: custom", "Not all refs are readable", 42, null, `see ${token}`],
+			raw: "RAWBODYSECRET",
+		}));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	try {
+		const port = (server.address() as { port: number }).port;
+		const helper = join(root, "helper.mjs");
+		await writeFile(helper, workspaceCredentialHelper);
+		await writeFile(join(root, "credential.json"), JSON.stringify({ url: `http://127.0.0.1:${port}/demo.git`, token }), { mode: 0o600 });
+		const env = { ...process.env, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" };
+		const run = (...args: string[]) => exec("node", [helper, "pull-request", ...args], { env }).then((r) => ({ code: 0, ...r }), (e) => ({ code: e.code as number, stdout: e.stdout as string, stderr: e.stderr as string }));
+		const refused = await run("--title", "x");
+		expect(refused.code).toBe(1);
+		expect(refused.stdout).toBe("");
+		expect(refused.stderr).toContain("HTTP 422");
+		expect(refused.stderr).toContain("Validation Failed");
+		expect(refused.stderr).toContain("PullRequest: custom");
+		expect(refused.stderr).toContain("Not all refs are readable");
+		expect(refused.stderr).not.toContain("pimgit_");
+		expect(refused.stderr).not.toContain("RAWBODYSECRET");
+		expect(refused.stderr).not.toContain("; 42");
+	} finally {
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		await rm(root, { recursive: true, force: true });
+	}
+});

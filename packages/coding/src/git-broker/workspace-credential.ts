@@ -64,7 +64,14 @@ async function post(base, path, token, payload) {
     response.on("end", () => {
      if (response.statusCode === 200) return resolve(body);
      let why = "";
-     try { if (typeof JSON.parse(body).error === "string") why = JSON.parse(body).error; } catch {}
+     try {
+      const parsed = JSON.parse(body);
+      if (typeof parsed.error === "string") why = parsed.error;
+      if (Array.isArray(parsed.details)) for (const detail of parsed.details) {
+       if (typeof detail === "string" && detail !== "" && !why.includes(detail)) why += (why === "" ? "" : "; ") + detail;
+      }
+     } catch {}
+     why = why.replace(/pimgit_[A-Za-z0-9_.-]+/g, "").slice(0, 300);
      reject(Object.assign(new Error("HTTP " + response.statusCode), { why }));
     });
    });

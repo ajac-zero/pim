@@ -54,7 +54,7 @@ it("validates an existing PR head and updates only its title and body with the s
 	const patch = github.calls.find((c) => c.method === "PATCH")!;
 	expect(patch).toMatchObject({ path: "/repos/acme/demo/pulls/57", body: { title: "Refreshed", body: "Tested" } });
 	expect(patch.authorization).toBe(github.calls.find((c) => c.path === "/repos/acme/demo/pulls/57")!.authorization);
-	expect(github.tokenRequests()).toContainEqual({ repositories: ["demo"], permissions: { pull_requests: "write" } });
+	expect(github.tokenRequests()).toContainEqual({ repositories: ["demo"], permissions: { pull_requests: "write", contents: "read" } });
 });
 
 it.each(["fork", "closed", "merged", "default", "main", "protected", "unknown-protection", "missing-branch", "injected-ref", "redirect"])("refuses unsafe existing PR heads: %s", async (kind) => {
@@ -83,7 +83,7 @@ it("asks for the least each kind of token needs, and keeps the three apart", asy
 	expect(github.tokenRequests()).toEqual([
 		{ repositories: ["demo"], permissions: { contents: "read" } },
 		{ repositories: ["demo"], permissions: { contents: "write" } },
-		{ repositories: ["demo"], permissions: { pull_requests: "write" } },
+		{ repositories: ["demo"], permissions: { pull_requests: "write", contents: "read" } },
 	]);
 	expect(new Set([read.token, write.token, pullRequest.token]).size).toBe(3);
 	// Each is cached under its own key: asking again mints nothing.
@@ -104,7 +104,7 @@ it.each(["99", null])("requests workflow writes only for pushes, using installat
 	expect(await app.installationToken(repo, "write")).toBe(write);
 	expect(github.tokenRequests()).toEqual([
 		{ repositories: ["demo"], permissions: { contents: "read" } },
-		{ repositories: ["demo"], permissions: { pull_requests: "write" } },
+		{ repositories: ["demo"], permissions: { pull_requests: "write", contents: "read" } },
 		{ repositories: ["demo"], permissions: { contents: "write", workflows: "write" } },
 	]);
 	const lookups = github.calls.filter((call) => call.path === "/app/installations/99");
@@ -227,7 +227,7 @@ it("opens a pull request with a pull-request token, not the push token", async (
 	expect(pull.body).toEqual({ head: "feature", base: "main", title: "T", body: "B" });
 	expect(pull.authorization).toBe(`Bearer ${(await app.installationToken(repo, "pull_request")).token}`);
 	expect(pull.authorization).not.toBe(`Bearer ${push!.token}`);
-	expect(github.tokenRequests()).toContainEqual({ repositories: ["demo"], permissions: { pull_requests: "write" } });
+	expect(github.tokenRequests()).toContainEqual({ repositories: ["demo"], permissions: { pull_requests: "write", contents: "read" } });
 });
 
 it("finds the open pull request with the pull-request token when GitHub answers 422", async () => {
@@ -252,8 +252,29 @@ it("shows a genuine 422 with no existing pull request as a safe validation error
 	expect(error).toBeInstanceOf(ProviderGitError);
 	expect(error).toMatchObject({ status: 422, providerError: { operation: "opening a pull request on acme/demo", provider: "GitHub", upstreamStatus: 422, category: "validation", details: ["Validation Failed", "PullRequest: custom", "No commits between the head and base branches"], retryAfterMs: null, requestId: "req-422-1" } });
 	expect((error as Error).message).toContain("Validation Failed");
+	// The specific detail follows the generic first one in the message, not only in `details`.
+	expect((error as Error).message).toContain("No commits between the head and base branches");
 	expect((error as ProviderGitError).providerError.details.join(" ")).toContain("No commits between the head and base branches");
 	expect(String(error)).not.toContain("docs.github.com");
+});
+
+it("shows the specific detail of a 422 beyond its generic validation message, without leaking secrets", async () => {
+	const canary = "CANARYrefssecret";
+	const { provider, repo } = await setup((call) =>
+		call.method === "POST"
+			? Response.json({ message: "Validation Failed", errors: [{ resource: "PullRequest", code: "custom", message: "not all refs are readable" }, { message: `leaked ghp_${canary}1234567890` }], documentation_url: "https://docs.github.com/x" }, { status: 422, headers: { "x-request-id": "req-422-refs" } })
+			: Response.json([]),
+	);
+	const error = await provider.createPullRequest({ repo, head: "feature", base: "main", title: "T", body: "B" }).catch((e: unknown) => e);
+	expect(error).toBeInstanceOf(ProviderGitError);
+	expect(error).toMatchObject({ status: 422, providerError: { operation: "opening a pull request on acme/demo", provider: "GitHub", upstreamStatus: 422, category: "validation", details: ["Validation Failed", "PullRequest: custom", "Not all refs are readable"], retryAfterMs: null, requestId: "req-422-refs" } });
+	expect((error as Error).message).toContain("Validation Failed");
+	expect((error as Error).message).toContain("PullRequest: custom");
+	expect((error as Error).message).toContain("Not all refs are readable");
+	const shown = JSON.stringify((error as ProviderGitError).providerError) + (error as Error).message;
+	expect(shown).not.toContain(canary);
+	expect(shown).not.toContain("ghp_");
+	expect(shown).not.toContain("docs.github.com");
 });
 
 it("does not adopt a listed pull request that is not verified as this repo's open head into base", async () => {

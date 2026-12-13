@@ -102,6 +102,7 @@ export class ProviderGitError extends GitBrokerError {
  */
 const CANONICAL_DETAILS: readonly (readonly [RegExp, string])[] = [
 	[/^validation failed\.?$/i, "Validation Failed"],
+	[/^not all refs are readable\.?$/i, "Not all refs are readable"],
 	[/^bad credentials\.?$/i, "Bad credentials"],
 	[/^not found\.?$/i, "Not Found"],
 	[/^forbidden\.?$/i, "Forbidden"],
@@ -214,8 +215,12 @@ export function providerGitError(input: { operation: string; provider: string; s
 	const requestId = rawId && /^[A-Za-z0-9_-]{1,64}$/.test(rawId) ? rawId : null;
 	const info: ProviderErrorInfo = { operation: input.operation, provider: input.provider, upstreamStatus: input.status, category, details, retryAfterMs, requestId };
 	const lead = input.status === null ? `${input.provider} couldn't be reached when ${input.operation}` : `${input.provider} answered HTTP ${input.status} when ${input.operation}`;
-	const first = details[0] && details[0] !== input.operation ? `: ${details[0]}` : "";
-	return new ProviderGitError(info, `${lead}${first}`);
+	// Every bounded, allowlisted detail is shown, not only the first: for a
+	// GitHub 422 the first is always the generic "Validation Failed", and the
+	// specific refusal (such as "not all refs are readable") follows it.
+	const shown = details.filter((detail) => detail !== input.operation);
+	const suffix = shown.length > 0 ? `: ${shown.join("; ")}` : "";
+	return new ProviderGitError(info, `${lead}${suffix}`);
 }
 
 

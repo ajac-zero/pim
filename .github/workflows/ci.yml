@@ -349,7 +349,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, workerd, image-backend, image-web, registry, langfuse, image-computer, macos]
+    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, image-backend, image-web, registry, langfuse, image-computer, macos, workerd]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

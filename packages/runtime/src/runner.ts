@@ -813,6 +813,29 @@ export class Runner {
 	get residents(): readonly ResidentPartition[] {
 		return [...this.#resident.values()];
 	}
+	/**
+	 * Puts `model` (and `thinkingLevel`, when given) on a resident conversation's agent at once, in its own commit, so the next request of a run already under way reads
+	 * them: a fallback that answered is promoted to the chat's model mid-turn (see `refreshAgent`, which does the same before a message). False when no resident of
+	 * this Runner holds the conversation, or it already runs on that model and level; a failure to configure is the caller's to absorb, since the chat's saved choice
+	 * still takes hold at its next message.
+	 */
+	async configureAgentModel(ownerId: string, conversationId: number, model: { provider: string; modelId: string }, thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"): Promise<boolean> {
+		for (const resident of this.#resident.values()) {
+			if (resident.ownerId !== ownerId || !resident.ready) continue;
+			const conversation = await resident.harness.conversation(conversationId as ConversationId, resident.context).catch(() => undefined);
+			if (conversation === undefined) continue;
+			const current = await conversation.agent(resident.context);
+			const change = {
+				...(current.model?.provider !== model.provider || current.model?.modelId !== model.modelId ? { model } : {}),
+				...(thinkingLevel !== undefined && thinkingLevel !== current.thinkingLevel ? { thinkingLevel } : {}),
+			};
+			if (Object.keys(change).length === 0) return false;
+			await conversation.configure(change, resident.context);
+			return true;
+		}
+		return false;
+	}
+
 	/** The loaded partition, once it is open; one still opening is not returned. */
 	resident(ownerId: string, partitionId: string): ResidentPartition | undefined {
 		const resident = this.#resident.get(keyOf(ownerId, partitionId));

@@ -289,7 +289,7 @@ export function replyProvenance(entries: readonly EntryRecord[], edge: Provenanc
 
 /**
  * What the person is told in the chat when the model that was asked is replaced (`provider-failover.ts` in server writes it, `modelNoticesOf` reads it): a stalled model asked once
- * more, or a fallback that took over for the rest of the turn. It is kept on the assistant message of the request it happened in, which is no entry of its own, so it is never in what a
+ * more, or a fallback that took over for the rest of the chat (the host makes it the chat's selected model, and the chat runs on it from then on). It is kept on the assistant message of the request it happened in, which is no entry of its own, so it is never in what a
  * model reads, opens no work, and goes with the message when a retry leaves it out.
  */
 export type ModelNotice =

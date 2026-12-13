@@ -657,7 +657,7 @@ const NOTICE_ICONS = {
 } as const;
 
 /**
- * A model that stalled and was asked again, or was replaced by a fallback for the rest of the turn: one muted line in the chat, in the person's language. It is the app's note, not
+ * A model that stalled and was asked again, or was replaced by a fallback for the rest of the chat: one muted line in the chat, in the person's language. It is the app's note, not
  * something either side said, so it has nothing to open.
  */
 export const ModelSwitchNotice = memo(function ModelSwitchNotice({

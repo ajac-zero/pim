@@ -3,7 +3,7 @@
 // model that just failed and the rest of the turn already reads the fallback's context window.
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { AgentDoc } from "@earendil-works/pi-durable";
 import { App } from "@pim/app/app";
 import { KeyringCrypto } from "@pim/app/crypto";
@@ -178,6 +178,23 @@ describe("a fallback that answers becomes the chat's model", () => {
 		faux.setResponses([fauxAssistantMessage([], { stopReason: "error", errorMessage: "503 service unavailable" }), fauxAssistantMessage("back to m")] as never);
 		await submit("n fails now");
 		await waitFor("m answering through the chain", async () => ((await answers()).some((m) => m.model === "m" && JSON.stringify(m.content).includes("back to m")) ? true : undefined), 60_000);
+		expect(await conversation(chat)).toMatchObject({ model: { provider: "faux", id: "m" } });
+	}, 120_000);
+
+	it("a promoted fallback that fails later in the same turn still fails over along the copied chain", async () => {
+		// m fails, n answers with a tool call and is promoted mid-turn; on the tool round's request the agent already
+		// runs on n, n fails too, and the chain copied onto n at promotion carries the request onward to m, all before
+		// any next message could re-register a chain for n.
+		faux.setResponses([
+			fauxAssistantMessage([], { stopReason: "error", errorMessage: "503 service unavailable" }),
+			fauxAssistantMessage([{ type: "text", text: "working on it" }, fauxToolCall("note", { title: "Chain", body: "same-turn chain" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([], { stopReason: "error", errorMessage: "503 service unavailable" }),
+			fauxAssistantMessage("recovered by m"),
+		] as never);
+		await submit("same turn chain");
+		await waitFor("the same-turn recovery", async () => ((await answers()).some((m) => m.model === "m" && JSON.stringify(m.content).includes("recovered by m")) ? true : undefined), 60_000);
+		const toolUse = (await readTranscript(stack.runtime, ownerId, home, 1)).flatMap((e) => ((e as { model?: any[] }).model ?? [])).find((m) => m?.role === "assistant" && m.stopReason === "toolUse");
+		expect(toolUse?.model).toBe("n");
 		expect(await conversation(chat)).toMatchObject({ model: { provider: "faux", id: "m" } });
 	}, 120_000);
 });

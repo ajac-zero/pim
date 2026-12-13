@@ -130,8 +130,13 @@ const countsTowardContext = (message: any) => !(message?.role === "assistant" &&
  * marker reported as its request's size, plus estimates of what followed; without one, estimates of every active
  * message. Read afresh from the conversation's entries, so a compaction that landed after this compaction was started
  * is already counted. Undefined when the entries cannot be read.
+ *
+ * The active entries follow pi-durable's context view: a compaction entry sits at the tail with `head` naming the
+ * first kept entry (an entry id before it, whose kept entries sit earlier in the entry list), so the active context
+ * is the compaction entry first, then every entry from `firstKept` onward (the kept entries and any newer ones). A
+ * reset entry's `head` is `"self"` and everything before it is gone, so the active context is the reset entry onward.
  */
-async function activeContext(api: any, context: any): Promise<{ tokens: number } | undefined> {
+export async function activeContext(api: any, context: any): Promise<{ tokens: number } | undefined> {
 	if (typeof api?.entries !== "function") return undefined;
 	const entries: any[] = [];
 	let cursor: any;
@@ -146,7 +151,8 @@ async function activeContext(api: any, context: any): Promise<{ tokens: number }
 	entries.forEach((entry, index) => {
 		if (entry?.head !== undefined) head = index;
 	});
-	const active = head >= 0 ? entries.slice(head) : entries;
+	const headValue = head >= 0 ? entries[head]!.head : undefined;
+	const active = head < 0 || typeof headValue !== "number" ? (head >= 0 ? entries.slice(head) : entries) : [entries[head]!, ...entries.filter((entry, index) => index !== head && Number(entry?.id) >= headValue)];
 	const messages = active.flatMap((entry) => (entry?.model ?? []).filter(countsTowardContext));
 	let measured: any;
 	for (let index = entries.length - 1; index > head; index--) {

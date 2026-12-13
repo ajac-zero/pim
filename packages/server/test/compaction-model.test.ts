@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { AgentDoc, InboxDoc } from "@earendil-works/pi-durable";
-import { compactionModelHook, isPrematureThresholdCompaction, serializeConversation } from "../src/compaction-model.ts";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { activeContext, compactionModelHook, isPrematureThresholdCompaction, serializeConversation } from "../src/compaction-model.ts";
 
 type Handler = (compaction: unknown, api: unknown, context: unknown) => Promise<{ kind: "summary"; summary: string } | undefined>;
 
@@ -128,6 +129,55 @@ describe("the duplicate threshold-compaction guard", () => {
 				} else expect(decision).toBeUndefined();
 			}
 		}
+	});
+});
+
+describe("activeContext after a compaction landed", () => {
+	const usage = (input: number) => ({ input, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: input, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+	const user = (text: string, timestamp = 1) => ({ role: "user", content: [{ type: "text", text }], timestamp });
+	const answer = (text: string, tokens: number, timestamp = 2) => ({ role: "assistant", content: [{ type: "text", text }], provider: "p", model: "big", usage: usage(tokens), stopReason: "stop", timestamp });
+	const apiWith = (entries: unknown[]) => ({ entries: async () => ({ items: entries, next: undefined }) });
+
+	it("counts the entries a compaction kept (head naming an earlier firstKept), not only those after the compaction entry", async () => {
+		const keptUser = user("kept user words ".repeat(20), 3);
+		const keptAnswer = answer("kept answer words ".repeat(20), 0, 4);
+		const summary = user("the summary of everything before", 5);
+		const entries = [
+			{ id: 1, kind: "pi.user", model: [user("old words ".repeat(50), 1)] },
+			{ id: 2, kind: "pi.assistant", model: [answer("old answer", 999_999)] },
+			{ id: 3, kind: "pi.user", model: [keptUser] },
+			{ id: 4, kind: "pi.assistant", model: [keptAnswer] },
+			{ id: 5, kind: "pi.compaction", head: 3, model: [summary] },
+		];
+		// No assistant has answered since the compaction landed, so every active message is estimated: the summary
+		// and the kept entries from firstKept (3) onward. The summarized entries before it, huge usage and all, are out.
+		const expected = [summary, keptUser, keptAnswer].reduce((sum, m) => sum + estimateMessageTokens(m as never), 0);
+		expect(await activeContext(apiWith(entries), {})).toEqual({ tokens: expected });
+		expect(expected).toBeGreaterThan(estimateMessageTokens(summary as never));
+	});
+
+	it("a reset entry (head \"self\") leaves only what follows it\\u2026 and a measured answer after a compaction still measures from its own usage", async () => {
+		const afterReset = user("after the reset", 2);
+		const resetAnswer = answer("after reset answer", 0, 3);
+		const reset = [
+			{ id: 1, kind: "pi.assistant", model: [answer("before the reset", 999_999, 1)] },
+			{ id: 2, kind: "pi.reset", head: "self", model: [afterReset] },
+			{ id: 3, kind: "pi.assistant", model: [resetAnswer] },
+		];
+		expect(await activeContext(apiWith(reset), {})).toEqual({ tokens: estimateMessageTokens(afterReset as never) + estimateMessageTokens(resetAnswer as never) });
+
+		// With a measured answer after the head marker, only its usage and what followed it count, kept entries before it included in neither.
+		const keptUser = user("kept user", 3);
+		const summary = user("summary", 5);
+		const measuredAnswer = answer("measured", 1234, 6);
+		const later = user("later words", 7);
+		const compacted = [
+			{ id: 3, kind: "pi.user", model: [keptUser] },
+			{ id: 5, kind: "pi.compaction", head: 3, model: [summary] },
+			{ id: 6, kind: "pi.assistant", model: [measuredAnswer] },
+			{ id: 7, kind: "pi.user", model: [later] },
+		];
+		expect(await activeContext(apiWith(compacted), {})).toEqual({ tokens: 1234 + estimateMessageTokens(later as never) });
 	});
 });
 

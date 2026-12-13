@@ -286,6 +286,10 @@ export function createFailover(options: { now?: (() => number) | undefined; cool
 			if (kept !== name) {
 				tell(ownerId, "failover", { provider: current.provider, model: current.id, from: requested, until: "this chat" });
 				notices.push({ kind: "fallback", from: model.id, to: current.id, cause });
+				// The answering fallback is about to become the chat's model (the host's promotion), and a chat's chain is registered for the model it starts on: without
+				// one copied here, this same turn's later requests would start on the fallback with no way onward if it too failed before the next message re-registered it.
+				const remaining = (chains.get(refKey(ownerId, model.provider, model.id)) ?? []).filter((r) => !(r.provider === current.provider && r.id === current.id));
+				if (remaining.length > 0) chains.set(refKey(ownerId, current.provider, current.id), remaining);
 			}
 			sticky.set(stuckKey, { turn: turn!, model: name });
 			if (sticky.size > STICKY_KEPT) sticky.delete(sticky.keys().next().value as string);

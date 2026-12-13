@@ -98,7 +98,7 @@ async function dispatch(app: App, admin: Principal, env: Record<string, string |
 		const m = r.pattern.exec(url.pathname);
 		if (!m) continue;
 		const ctx = {
-			app, req: { headers: {}, socket: {} }, url, params: m.slice(1).map(decodeURIComponent), origin: (env.PIM_PUBLIC_URL ?? "http://localhost").replace(/\/$/, ""), appsOrigin: env.PIM_APPS_ORIGIN, secure: false,
+			app, req: { headers: {}, socket: {} }, url, params: m.slice(1).map(decodeURIComponent), origin: (env.PIM_PUBLIC_URL ?? "http://localhost").replace(/\/$/, ""), appsOrigin: env.PIM_APPS_ORIGIN, secure: false, method, headers: new Headers(), header: () => undefined, remoteAddress: undefined,
 			principal: async () => admin, maybePrincipal: async () => admin, json: async () => body, form: async () => new URLSearchParams(), bytes: async () => new Uint8Array(), cookie: () => undefined,
 		} as unknown as Ctx;
 		try {

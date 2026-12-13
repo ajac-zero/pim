@@ -140,14 +140,15 @@ export const approvalsOf = (app: App, ownerId: string, where = "", params: unkno
 export const bootRoutes: Route[] = [
 	// Registration as the app expects it (v1's `Registered`): the account and its session, and with them the recovery codes it shows once and the
 	// setup code its first passkey is made with. Without them the app would go straight in, and the account would have no way back in.
-	route("POST", "/auth/register", async ({ app, json, req, secure }) => {
-		if (fromAnotherSite(req)) throw new ForbiddenError("register", "csrf");
+	route("POST", "/auth/register", async (ctx) => {
+		const { app, json, secure, header } = ctx;
+		if (fromAnotherSite(ctx)) throw new ForbiddenError("register", "csrf");
 		const b = await json();
 		// Through a bot's link anyone may join as its guest (the bot must still be live); the address is the proxy's header when the deployment trusts one.
 		const bot = typeof b.bot === "string" && b.bot ? await app.guests.liveBot(b.bot) : null;
 		// Without a browser (`session: true`) there is no passkey to make, so the account starts active; otherwise it is pending until its first
 		// passkey, and lapses after a day without one.
-		const account = await app.identity.register({ username: String(b.username ?? ""), invite: b.invite, bootstrap: b.bootstrap ?? b.claim, address: clientAddress(req, process.env), pending: b.session !== true, ...(bot ? { guestOf: { botId: bot.id, host: bot.host } } : {}) });
+		const account = await app.identity.register({ username: String(b.username ?? ""), invite: b.invite, bootstrap: b.bootstrap ?? b.claim, address: clientAddress(ctx, process.env), pending: b.session !== true, ...(bot ? { guestOf: { botId: bot.id, host: bot.host } } : {}) });
 		let recoveryCodes: string[];
 		let setup: { code: string; expiresAt: Date };
 		try {
@@ -163,7 +164,7 @@ export const bootRoutes: Route[] = [
 			console.error(JSON.stringify({ event: "pim.registration_failed", owner: account.ownerId, username: account.username, error: String(error) }));
 			throw new PimError(500, "registration_failed", "Your account couldn't be set up. Try again in a moment.");
 		}
-		const session = () => app.identity.createSession(account.ownerId, { userAgent: req.headers["user-agent"] });
+		const session = () => app.identity.createSession(account.ownerId, { userAgent: header("user-agent") });
 		const name = typeof b.name === "string" && b.name.trim() && !/[\r\n]/.test(b.name) ? b.name.trim().slice(0, 80) : null;
 		if (name) await putSetting(app, account.ownerId, "your_name", name);
 		if (typeof b.timeZone === "string" && SETTINGS.timeZone!(b.timeZone)) await putSetting(app, account.ownerId, "settings.timeZone", b.timeZone);
@@ -211,11 +212,11 @@ export const bootRoutes: Route[] = [
 	}),
 	route("GET", "/api/themes", async () => ok(themes.list(), 200, { "cache-control": "no-cache" })),
 	// The page waits on this stylesheet before it draws, on every load: the browser asks again each time (no-cache) and a repeat gets 304 rather than the whole sheet.
-	route("GET", "/api/themes.css", async ({ req }) => {
+	route("GET", "/api/themes.css", async ({ header }) => {
 		const css = themes.stylesheet();
 		const etag = `"${createHash("sha256").update(css).digest("base64url").slice(0, 22)}"`;
 		const headers = { "content-type": "text/css; charset=utf-8", "cache-control": "no-cache", etag };
-		if ((req.headers["if-none-match"] ?? "").split(",").some((tag) => tag.trim() === etag)) return { status: 304, raw: "", headers };
+		if ((header("if-none-match") ?? "").split(",").some((tag) => tag.trim() === etag)) return { status: 304, raw: "", headers };
 		return { status: 200, raw: css, headers };
 	}),
 	// Pim's own extensions with their widgets, and the deployment's logo (`PIM_LOGO`, an https or data: image address, where v1 had `logo` in pim.config.ts).

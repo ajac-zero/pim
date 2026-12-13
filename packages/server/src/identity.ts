@@ -3,15 +3,14 @@
  * table: it asks two SECURITY DEFINER functions (migration 0602) that return a credential's owner and whether it is still valid.
  */
 import { createHash } from "node:crypto";
-import type { IncomingMessage } from "node:http";
 import { type AuthzRequest, type Authorizer, ForbiddenError } from "@pim/contracts/authz";
 import { OwnerId, type Principal } from "@pim/contracts/identity";
 import type { App } from "@pim/app/app";
 import { newId } from "@pim/app/ids";
 import { type ApprovalFiled, repoName } from "@pim/forge/authz";
 import type { Forge } from "@pim/forge/forge";
-import { bearerOf, fromAnotherSite } from "@pim/app/http";
-import type { LiveIdentity } from "@pim/live/server/identity";
+import { bearerOfPortable, fromAnotherSitePortable } from "@pim/app/http";
+import { liveHeaderOf, liveMethodOf, liveUrlOf, type LiveIdentity, type LiveRequest } from "@pim/live/server/identity";
 import type { Pulse } from "@pim/live/server/pulse";
 import type { Pool } from "pg";
 
@@ -23,11 +22,13 @@ export class AppLiveIdentity implements LiveIdentity {
 		private readonly secure: boolean,
 	) {}
 
-	async authenticate(request: IncomingMessage): Promise<Principal | null> {
-		const { bearer, viaCookie } = bearerOf(request, new URL(request.url ?? "/", "http://live"), this.secure);
+	async authenticate(request: LiveRequest): Promise<Principal | null> {
+		const source = { header: (name: string) => liveHeaderOf(request, name), method: liveMethodOf(request) };
+		const url = liveUrlOf(request);
+		const { bearer, viaCookie } = bearerOfPortable(source, url, this.secure);
 		if (!bearer) return null;
 		// A page of another site (a hosted app is one) must not ride the visitor's cookie into their sidebar and chats; a `?token=` or bearer is its own credential.
-		if (viaCookie && fromAnotherSite(request)) return null;
+		if (viaCookie && fromAnotherSitePortable({ ...source, host: url.host })) return null;
 		const kind = bearer.startsWith("pims_") ? "session" : bearer.startsWith("pim_") ? "token" : "consumer";
 		const { rows } = await this.pool.query<{ kind: string; owner_id: string; id: string; scopes: string[]; role: "admin" | "member" | "guest"; status: string }>("SELECT * FROM pim_app.live_authenticate($1, $2)", [sha256(bearer), kind]);
 		const row = rows[0];

@@ -131,10 +131,10 @@ export function galleryRoutes(env: Env): Route[] {
 			await app.identity.authz.enforce(p, "api:read");
 			return serveKey(app, await agentIcon(app, p.ownerId, params[0]!));
 		}),
-		route("PUT", "/api/agents/:id/icon", async ({ app, principal, params, bytes, req }) => {
+		route("PUT", "/api/agents/:id/icon", async ({ app, principal, params, bytes, header }) => {
 			const p = await principal();
 			const before = await agentIcon(app, p.ownerId, params[0]!);
-			const { key } = await readIcon(p, bytes, req.headers["content-type"], app);
+			const { key } = await readIcon(p, bytes, header("content-type"), app);
 			const agent = await app.agents.update(p, params[0]!, { icon: key });
 			if (before) await app.objects.delete(p, before).catch(() => undefined);
 			return ok(agent);

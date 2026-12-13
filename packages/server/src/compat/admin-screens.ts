@@ -5,12 +5,11 @@
  */
 import type { App } from "@pim/app/app";
 import { BadRequestError, NotFoundError, RefusedError } from "@pim/app/errors";
-import { route, type Reply, type Route } from "@pim/app/http";
+import { route, type Ctx, type Reply, type Route } from "@pim/app/http";
 import type { Bundle } from "@pim/app/bundles";
 import { refreshModels, toServiceInput } from "@pim/app/web-providers";
 import { configuredProviders, PROVIDER_IDS, providerName, providerSecrets } from "@pim/app/oauth";
 import type { Principal } from "@pim/contracts/identity";
-import type { IncomingMessage } from "node:http";
 import { CUSTOM_APPS_KEY, type CustomApp, customApps } from "./admin-gallery.ts";
 import { codingWorkspaceProvider } from "../coding-provider.ts";
 import { probeSandboxViaForge } from "./diagnostics.ts";
@@ -255,41 +254,41 @@ function saved(p: { id: string; name: string; hasKey: boolean; config: Record<st
 /** The coding pools Forge keeps, in the web app's shape. They go before Forge's own `/api/admin/coding` routes, which answer in Forge's. */
 export function poolRoutes(coding: ForgeHandler): Route[] {
 	/** Forge's own answer to a pools request, made as the caller (it checks for an admin's browser session itself). */
-	const forge = async (req: IncomingMessage, origin: string, method: string, path: string, body?: unknown): Promise<Response> => {
+	const forge = async (ctx: Ctx, method: string, path: string, body?: unknown): Promise<Response> => {
 		const headers = new Headers();
-		for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !["content-length", "content-type", "transfer-encoding"].includes(k)) headers.set(k, Array.isArray(v) ? v.join(", ") : v);
+		ctx.headers.forEach((v, k) => { if (!["content-length", "content-type", "transfer-encoding"].includes(k)) headers.set(k, v); });
 		if (body !== undefined) headers.set("content-type", "application/json");
-		const response = await coding(new Request(new URL(path, origin), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }));
+		const response = await coding(new Request(new URL(path, ctx.origin), { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }));
 		return response ?? new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
 	};
-	const poolsOf = async (req: IncomingMessage, origin: string) => {
-		const response = await forge(req, origin, "GET", "/api/admin/coding/pools");
+	const poolsOf = async (ctx: Ctx) => {
+		const response = await forge(ctx, "GET", "/api/admin/coding/pools");
 		if (!response.ok) throw Object.assign(new Error("pools"), { response });
 		const rows = ((await response.json()) as { pools: Record<string, any>[] }).pools;
 		return rows.map((r) => ({ id: r.id, provider: r.provider, size: r.size, priority: r.priority, enabled: r.enabled, config: {}, providerAvailable: true, slots: { held: r.held, free: Math.max(r.size - r.held, 0) }, queued: r.waiting, breaker: { state: r.retryAt ? "open" : "healthy", retryAt: ms(r.retryAt) } }));
 	};
 	const passThrough = async (response: Response): Promise<Reply> => ({ status: response.status, body: await response.json().catch(() => ({})) });
-	const upsertPool = async (req: IncomingMessage, origin: string, id: string, input: Record<string, any>): Promise<Reply> => {
-		const response = await forge(req, origin, "PUT", `/api/admin/coding/pools/${encodeURIComponent(id)}`, { provider: input.provider, size: input.size, priority: input.priority, enabled: input.enabled });
+	const upsertPool = async (ctx: Ctx, id: string, input: Record<string, any>): Promise<Reply> => {
+		const response = await forge(ctx, "PUT", `/api/admin/coding/pools/${encodeURIComponent(id)}`, { provider: input.provider, size: input.size, priority: input.priority, enabled: input.enabled });
 		if (!response.ok) return passThrough(response);
-		return ok({ pool: (await poolsOf(req, origin)).find((p) => p.id === id) });
+		return ok({ pool: (await poolsOf(ctx)).find((p) => p.id === id) });
 	};
-	const runPools = async (method: string, req: IncomingMessage, origin: string, p: Principal, app: App, id: string | undefined, body: Record<string, any>): Promise<Reply> => {
+	const runPools = async (method: string, ctx: Ctx, p: Principal, app: App, id: string | undefined, body: Record<string, any>): Promise<Reply> => {
 		await admin(app, p, "admin:pools");
 		try {
-			if (method === "GET") return ok({ pools: await poolsOf(req, origin) });
+			if (method === "GET") return ok({ pools: await poolsOf(ctx) });
 			if (method === "DELETE") {
-				const response = await forge(req, origin, "DELETE", `/api/admin/coding/pools/${encodeURIComponent(id!)}`);
+				const response = await forge(ctx, "DELETE", `/api/admin/coding/pools/${encodeURIComponent(id!)}`);
 				return response.ok ? deleted() : passThrough(response);
 			}
 			if (method === "POST") {
 				const provider = String(body.provider ?? "");
 				if (!provider) throw new BadRequestError("A pool needs a provider");
-				return upsertPool(req, origin, String(body.id ?? (slug(provider) || "pool")), { size: 10, ...body });
+				return upsertPool(ctx, String(body.id ?? (slug(provider) || "pool")), { size: 10, ...body });
 			}
-			const current = (await poolsOf(req, origin)).find((x) => x.id === id);
+			const current = (await poolsOf(ctx)).find((x) => x.id === id);
 			if (!current) throw new NotFoundError("No such pool");
-			return upsertPool(req, origin, id!, { ...current, ...body });
+			return upsertPool(ctx, id!, { ...current, ...body });
 		} catch (error) {
 			const response = (error as { response?: Response }).response;
 			if (response) return passThrough(response);
@@ -299,10 +298,10 @@ export function poolRoutes(coding: ForgeHandler): Route[] {
 
 	return [
 		// ---- coding pools: Forge's, in the web app's shape ----
-		route("GET", "/api/admin/coding/pools", async ({ app, principal, req, origin }) => runPools("GET", req, origin, await principal(), app, undefined, {})),
-		route("POST", "/api/admin/coding/pools", async ({ app, principal, req, origin, json }) => runPools("POST", req, origin, await principal(), app, undefined, await json())),
-		route("PATCH", "/api/admin/coding/pools/:id", async ({ app, principal, req, origin, json, params }) => runPools("PATCH", req, origin, await principal(), app, params[0], await json())),
-		route("DELETE", "/api/admin/coding/pools/:id", async ({ app, principal, req, origin, params }) => runPools("DELETE", req, origin, await principal(), app, params[0], {})),
+		route("GET", "/api/admin/coding/pools", async (ctx) => runPools("GET", ctx, await ctx.principal(), ctx.app, undefined, {})),
+		route("POST", "/api/admin/coding/pools", async (ctx) => runPools("POST", ctx, await ctx.principal(), ctx.app, undefined, await ctx.json())),
+		route("PATCH", "/api/admin/coding/pools/:id", async (ctx) => runPools("PATCH", ctx, await ctx.principal(), ctx.app, ctx.params[0], await ctx.json())),
+		route("DELETE", "/api/admin/coding/pools/:id", async (ctx) => runPools("DELETE", ctx, await ctx.principal(), ctx.app, ctx.params[0], {})),
 
 	];
 }

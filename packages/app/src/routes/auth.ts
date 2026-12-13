@@ -18,18 +18,20 @@ const str = (body: Record<string, any>, ...fields: string[]) => {
 export const authRoutes: Route[] = [
 	// ---- joining ----
 	route("GET", "/auth/username", async ({ app, url }) => ok(await app.signin.usernameAvailable((url.searchParams.get("name") ?? "").trim().toLowerCase()))),
-	route("POST", "/auth/register", async ({ app, json, req, secure }) => {
-		if (fromAnotherSite(req)) throw new ForbiddenError("register", "csrf");
+	route("POST", "/auth/register", async (ctx) => {
+		const { app, json, secure, header } = ctx;
+		if (fromAnotherSite(ctx)) throw new ForbiddenError("register", "csrf");
 		const b = await json();
 		const bot = typeof b.bot === "string" && b.bot ? await app.guests.liveBot(b.bot) : null;
-		const account = await app.identity.register({ username: String(b.username ?? ""), invite: b.invite, bootstrap: b.bootstrap ?? b.claim, address: req.socket.remoteAddress, ...(bot ? { guestOf: { botId: bot.id, host: bot.host } } : {}) });
+		const account = await app.identity.register({ username: String(b.username ?? ""), invite: b.invite, bootstrap: b.bootstrap ?? b.claim, address: ctx.remoteAddress ?? "", ...(bot ? { guestOf: { botId: bot.id, host: bot.host } } : {}) });
 		if (bot) await app.guests.enroll(account.ownerId, bot.id);
-		const session = await app.identity.createSession(account.ownerId, { userAgent: req.headers["user-agent"] });
+		const session = await app.identity.createSession(account.ownerId, { userAgent: header("user-agent") });
 		return ok({ account }, 201, { "set-cookie": setCookie(sessionCookieName(secure), session, SESSION_SECONDS, secure) });
 	}),
 	// Anyone may ask; only the operator reads the log the code lands in. The answer never holds the code.
-	route("POST", "/auth/setup-link", async ({ app, origin, req }) => {
-		if (fromAnotherSite(req)) throw new ForbiddenError("setup-link", "csrf");
+	route("POST", "/auth/setup-link", async (ctx) => {
+		const { app, origin } = ctx;
+		if (fromAnotherSite(ctx)) throw new ForbiddenError("setup-link", "csrf");
 		const admin = await app.db.anonymous(async (tx) => (await tx.query("SELECT owner_id, username FROM pim_app.accounts WHERE role = 'admin' AND status = 'active' ORDER BY created_at LIMIT 1")).rows[0]);
 		if (!admin) {
 			const code = await app.identity.issueClaim("bootstrap", null, 15 * 60_000);
@@ -76,10 +78,10 @@ export const authRoutes: Route[] = [
 		const { flow, options } = await app.signin.signInOptions({ rpId: new URL(origin).hostname, origin });
 		return ok(options, 200, { "set-cookie": setCookie(challengeCookieName(secure), flow, CHALLENGE_SECONDS, secure) });
 	}),
-	route("POST", "/auth/sign-in", async ({ app, origin, secure, json, cookie, req }) => {
+	route("POST", "/auth/sign-in", async ({ app, origin, secure, json, cookie, header }) => {
 		const b = await json();
 		str(b, "id", "clientDataJSON", "authenticatorData", "signature", "userHandle");
-		const { session } = await app.signin.signIn(cookie(challengeCookieName(secure)), b as never, { rpId: new URL(origin).hostname, origin }, { userAgent: req.headers["user-agent"] });
+		const { session } = await app.signin.signIn(cookie(challengeCookieName(secure)), b as never, { rpId: new URL(origin).hostname, origin }, { userAgent: header("user-agent") });
 		return ok({ ok: true }, 200, { "set-cookie": [setCookie(sessionCookieName(secure), session, SESSION_SECONDS, secure), clearCookie(challengeCookieName(secure), secure)] });
 	}),
 
@@ -88,11 +90,11 @@ export const authRoutes: Route[] = [
 		const { flow, options } = await app.signin.passkeyOptions(await maybePrincipal(), await json(), { rpId: new URL(origin).hostname, origin });
 		return ok(options, 200, { "set-cookie": setCookie(challengeCookieName(secure), flow, CHALLENGE_SECONDS, secure) });
 	}),
-	route("POST", "/auth/passkeys", async ({ app, origin, secure, json, cookie, maybePrincipal, req }) => {
+	route("POST", "/auth/passkeys", async ({ app, origin, secure, json, cookie, maybePrincipal, header }) => {
 		const b = await json();
 		str(b, "id", "clientDataJSON", "authenticatorData", "publicKey", "name");
 		if (typeof b.publicKeyAlgorithm !== "number") throw new BadRequestError("publicKeyAlgorithm is required");
-		const { passkey, session } = await app.signin.addPasskey(cookie(challengeCookieName(secure)), b as never, await maybePrincipal(), { rpId: new URL(origin).hostname, origin }, { userAgent: req.headers["user-agent"] });
+		const { passkey, session } = await app.signin.addPasskey(cookie(challengeCookieName(secure)), b as never, await maybePrincipal(), { rpId: new URL(origin).hostname, origin }, { userAgent: header("user-agent") });
 		const cookies = [clearCookie(challengeCookieName(secure), secure)];
 		if (session) cookies.push(setCookie(sessionCookieName(secure), session, SESSION_SECONDS, secure));
 		return ok(passkey, 200, { "set-cookie": cookies });
@@ -129,8 +131,9 @@ export const authRoutes: Route[] = [
 		if (result.session) cookies.push(setCookie(sessionCookieName(secure), result.session, SESSION_SECONDS, secure));
 		return { status: 302, headers: { location: result.redirect, "set-cookie": cookies } };
 	}),
-	route("POST", "/auth/oauth/:provider", async ({ app, params, origin, secure, json, maybePrincipal, req }) => {
-		if (fromAnotherSite(req)) throw new ForbiddenError("oauth", "csrf");
+	route("POST", "/auth/oauth/:provider", async (ctx) => {
+		const { app, params, origin, secure, json, maybePrincipal } = ctx;
+		if (fromAnotherSite(ctx)) throw new ForbiddenError("oauth", "csrf");
 		const session = await maybePrincipal();
 		const { url, flow } = await app.external.start(params[0]!, { rpId: new URL(origin).hostname, origin }, session?.kind === "user" ? session : null, await json());
 		// Lax, unlike the others: the provider's redirect back is a navigation from another site, and must bring it.
@@ -161,8 +164,9 @@ export const authRoutes: Route[] = [
 		await app.mcp.disconnect((await principal()).ownerId, params[0]!);
 		return ok({ ok: true });
 	}),
-	route("POST", "/mcp", async ({ app, req, url, json, secure, origin }): Promise<Reply> => {
-		const { bearer } = bearerOf(req, url, secure);
+	route("POST", "/mcp", async (ctx): Promise<Reply> => {
+		const { app, url, json, secure, origin } = ctx;
+		const { bearer } = bearerOf(ctx, url, secure);
 		if (!bearer) return { status: 401, headers: { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"` }, body: { error: "unauthorized" } };
 		const { status, body } = await app.mcp.rpc(bearer, await json());
 		return { status, ...(body === undefined ? {} : { body }) };

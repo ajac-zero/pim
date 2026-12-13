@@ -127,8 +127,7 @@ export const domainRoutes: Route[] = [
 		const { connectorId } = await app.connectors.finishAuth(params[0]!, url.searchParams.get("state"), url.searchParams.get("code"));
 		return { status: 302, headers: { location: `/?dialog=connectors&connected=${encodeURIComponent(connectorId)}` } };
 	}),
-	route("POST", "/mcp/events/:owner/:key", async ({ app, params, bytes, req }) => {
-		const header = (n: string) => (typeof req.headers[n] === "string" ? (req.headers[n] as string) : undefined);
+	route("POST", "/mcp/events/:owner/:key", async ({ app, params, bytes, header }) => {
 		const r = await app.connectors.receiveEvent(params[0]!, params[1]!, await bytes(1_000_000), header("x-pim-signature") ?? header("x-hub-signature-256"), header("x-pim-delivery") ?? header("x-github-delivery"));
 		return ok(r, 202);
 	}),

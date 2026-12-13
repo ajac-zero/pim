@@ -58,8 +58,8 @@ function hostCommandFailure(error: unknown): never {
 }
 
 const isInt = (v: unknown, min: number, max: number): v is number => Number.isInteger(v) && (v as number) >= min && (v as number) <= max;
-const bearer = (ctx: Ctx) => (ctx.req.headers.authorization?.startsWith("Bearer ") ? ctx.req.headers.authorization.slice(7).trim() : "");
-const addressOf = (ctx: Ctx) => String(ctx.req.headers["x-pim-client-ip"] ?? ctx.req.socket.remoteAddress ?? "");
+const bearer = (ctx: Ctx) => (ctx.header("authorization")?.startsWith("Bearer ") ? ctx.header("authorization")!.slice(7).trim() : "");
+const addressOf = (ctx: Ctx) => ctx.header("x-pim-client-ip") ?? ctx.remoteAddress ?? "";
 
 export function hostRoutes(options: { hostSource?: string; env?: Readonly<Record<string, string | undefined>> } = {}): Route[] {
 	const env = options.env ?? process.env;

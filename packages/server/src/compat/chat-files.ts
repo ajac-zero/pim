@@ -73,13 +73,13 @@ export function fileRoutes(): Route[] {
 			const list = [...entries.values()].sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1)).slice(0, MAX_LISTED);
 			return ok({ path: dir, entries: list.map((e) => ({ ...e, updatedAt: e.updatedAt.toISOString() })) }, 200, { "cache-control": "no-store, private" });
 		}),
-		route("GET", "/api/files/content", async ({ app, principal, url, req }): Promise<Reply> => {
+		route("GET", "/api/files/content", async ({ app, principal, url, header }): Promise<Reply> => {
 			const p = await principal();
 			const path = filesPath(url.searchParams.get("path"));
-			const served = await app.objects.serve(p, keyOf(p.ownerId, path), req.headers.range);
+			const served = await app.objects.serve(p, keyOf(p.ownerId, path), header("range"));
 			const sha = served.headers.etag?.replace(/"/g, "");
 			const headers = { ...served.headers, ...fileHeaders(baseName(path), url.searchParams.has("download")), ...(sha ? { "x-file-sha256": sha } : {}) };
-			if (sha && !req.headers.range && etags(req.headers["if-none-match"]).some((t) => t === "*" || t === sha)) return { status: 304, headers: { etag: `"${sha}"`, "x-file-sha256": sha }, raw: new Uint8Array() };
+			if (sha && !header("range") && etags(header("if-none-match")).some((t) => t === "*" || t === sha)) return { status: 304, headers: { etag: `"${sha}"`, "x-file-sha256": sha }, raw: new Uint8Array() };
 			return { status: served.status, headers, raw: served.body };
 		}),
 		// A file's validators without its bytes.
@@ -90,15 +90,15 @@ export function fileRoutes(): Route[] {
 			if (!row) throw new NotFoundError("No such file");
 			return { status: 200, headers: { etag: `"${row.sha256}"`, "x-file-sha256": row.sha256, "x-file-size": String(row.size), "x-file-mtime": String(row.created_at.getTime()), "cache-control": "no-store, private" }, raw: new Uint8Array() };
 		}),
-		route("PUT", "/api/files/content", async ({ app, principal, url, req, bytes }): Promise<Reply> => {
+		route("PUT", "/api/files/content", async ({ app, principal, url, header, bytes }): Promise<Reply> => {
 			const p = await principal();
 			const path = filesPath(url.searchParams.get("path"));
 			if (path === FILES_ROOT) throw new BadRequestError("A file needs a name");
-			if (Number(req.headers["content-length"] ?? 0) > MAX_UPLOAD_BYTES) throw new PimError(413, "too_large", `A file can be at most ${MAX_UPLOAD_BYTES} bytes`);
+			if (Number(header("content-length") ?? 0) > MAX_UPLOAD_BYTES) throw new PimError(413, "too_large", `A file can be at most ${MAX_UPLOAD_BYTES} bytes`);
 			const body = await bytes(MAX_UPLOAD_BYTES);
 			// `If-Match` writes only over a file with that hash; `If-None-Match: *` only where there is none.
-			const match = etags(req.headers["if-match"]);
-			const none = etags(req.headers["if-none-match"]);
+			const match = etags(header("if-match"));
+			const none = etags(header("if-none-match"));
 			if (match.length > 1 || (match.length === 1 && !/^[0-9a-f]{64}$/.test(match[0]!))) throw new BadRequestError("If-Match must be one file hash, as the ETag a read gave");
 			if (none.length > 0 && !(none.length === 1 && none[0] === "*")) throw new BadRequestError("If-None-Match must be * on a write");
 			if (match.length > 0 && none.length > 0) throw new BadRequestError("Send If-Match or If-None-Match, not both");

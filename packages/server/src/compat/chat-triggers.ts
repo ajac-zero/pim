@@ -201,12 +201,12 @@ export function triggerRoutes(): Route[] {
 			await app.identity.authz.enforce(p, "api:read");
 			return answer(app, p, params[0]!);
 		}),
-		route("POST", "/api/triggers", async ({ app, principal, json, req }) => {
+		route("POST", "/api/triggers", async ({ app, principal, json, header }) => {
 			const p = await principal();
 			const b = await json();
 			// A retried create with the same `Idempotency-Key` gives the trigger the first one made.
-			const header = req.headers["idempotency-key"];
-			const key = (Array.isArray(header) ? header[0] : header)?.trim() || null;
+			const idempotencyKey = header("idempotency-key");
+			const key = idempotencyKey?.trim() || null;
 			if (key !== null && key.length > 128) throw new BadRequestError("Idempotency-Key is at most 128 characters");
 			if (b.spec !== undefined) return ok(await app.triggers.create(p, { spec: b.spec, key }), 201);
 			const spec = {
@@ -218,10 +218,10 @@ export function triggerRoutes(): Route[] {
 			if (b.enabled === true) await app.triggers.setLifecycle(p, made.id, "enabled");
 			return answer(app, p, made.id, 201);
 		}),
-		route("PATCH", "/api/triggers/:id", async ({ app, principal, params, json, req }) => {
+		route("PATCH", "/api/triggers/:id", async ({ app, principal, params, json, header }) => {
 			const p = await principal();
 			const { row } = await load(app, p, params[0]!);
-			const stale = staleRevision(req.headers["if-match"], row);
+			const stale = staleRevision(header("if-match"), row);
 			if (stale) return stale;
 			const b = await json();
 			for (const key of Object.keys(b)) if (!["label", "instruction", "source", "condition", "destination", "delivery"].includes(key)) throw new BadRequestError(`${key} cannot be changed`);
@@ -231,26 +231,26 @@ export function triggerRoutes(): Route[] {
 			await app.triggers.update(p, params[0]!, { spec });
 			return answer(app, p, params[0]!);
 		}),
-		route("POST", "/api/triggers/:id/pause", async ({ app, principal, params, req }) => {
+		route("POST", "/api/triggers/:id/pause", async ({ app, principal, params, header }) => {
 			const p = await principal();
 			const { row } = await load(app, p, params[0]!);
-			const stale = staleRevision(req.headers["if-match"], row);
+			const stale = staleRevision(header("if-match"), row);
 			if (stale) return stale;
 			await app.triggers.setLifecycle(p, params[0]!, "paused");
 			return answer(app, p, params[0]!);
 		}),
-		route("POST", "/api/triggers/:id/resume", async ({ app, principal, params, req }) => {
+		route("POST", "/api/triggers/:id/resume", async ({ app, principal, params, header }) => {
 			const p = await principal();
 			const { row } = await load(app, p, params[0]!);
-			const stale = staleRevision(req.headers["if-match"], row);
+			const stale = staleRevision(header("if-match"), row);
 			if (stale) return stale;
 			await app.triggers.setLifecycle(p, params[0]!, "enabled");
 			return answer(app, p, params[0]!);
 		}),
-		route("DELETE", "/api/triggers/:id", async ({ app, principal, params, req }) => {
+		route("DELETE", "/api/triggers/:id", async ({ app, principal, params, header }) => {
 			const p = await principal();
 			const { row, ctx } = await load(app, p, params[0]!);
-			const stale = staleRevision(req.headers["if-match"], row);
+			const stale = staleRevision(header("if-match"), row);
 			if (stale) return stale;
 			const trigger = await viewOf(app, row, ctx);
 			await app.triggers.setLifecycle(p, params[0]!, "deleted");

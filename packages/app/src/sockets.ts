@@ -121,27 +121,68 @@ async function proxyAppSocket(app: App, target: AppTarget, ws: WebSocket): Promi
 	ws.on("error", () => undefined);
 }
 
-async function attachComputer(app: App, token: string, ws: WebSocket): Promise<void> {
+/** `readyState` of a socket that sends and receives, in the WebSocket numbers every transport shares. */
+export const OUTPOST_SOCKET_OPEN = 1;
+
+/**
+ * A computer socket in the few terms every WebSocket transport shares: Node's `ws` socket adapted, a
+ * Durable Object's `WebSocketPair` end, or a fake in tests. Text frames arrive as strings, binary as bytes.
+ */
+export interface OutpostSocket {
+	send(data: string | Uint8Array): void;
+	close(code?: number, reason?: string): void;
+	readonly readyState?: number;
+	onMessage(callback: (data: string | Uint8Array) => void): void;
+	onClose(callback: () => void): void;
+	onError?(callback: () => void): void;
+}
+
+/**
+ * Attaches an authenticated outpost connection to the Relay over any `OutpostSocket`: the same protocol
+ * and session handling `attachSockets` runs for a Node `ws` upgrade, with no `ws` type in the way, so a
+ * Web-standard transport (a Durable Object's socket) attaches exactly as Node's does.
+ */
+export async function attachOutpostConnection(app: App, token: string, socket: OutpostSocket): Promise<void> {
 	// A computer says hello the moment it connects, before the Relay has finished registering it: nothing it sends may be lost.
 	let conn: ComputerConnection | null = null;
 	const early: (string | Uint8Array)[] = [];
-	ws.on("message", (data, isBinary) => {
-		const bytes = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as Buffer);
-		const frame = isBinary ? new Uint8Array(bytes) : bytes.toString("utf8");
+	socket.onMessage((frame) => {
 		if (conn) conn.receive(frame);
 		else early.push(frame);
 	});
-	ws.on("error", () => undefined);
+	socket.onError?.(() => undefined);
 	try {
-		conn = await app.relay.connect(token, ws);
+		conn = await app.relay.connect(token, socket);
 	} catch (error) {
-		ws.close(4003, (error as Error).message.slice(0, 100));
+		socket.close(4003, (error as Error).message.slice(0, 100));
 		return;
 	}
 	const connected = conn;
-	ws.on("close", () => app.relay.disconnected(connected));
-	if (ws.readyState !== WebSocket.OPEN) app.relay.disconnected(connected);
+	socket.onClose(() => app.relay.disconnected(connected));
+	if (socket.readyState !== undefined && socket.readyState !== OUTPOST_SOCKET_OPEN) app.relay.disconnected(connected);
 	for (const frame of early) connected.receive(frame);
+}
+
+/** A Node `ws` socket as the portable socket above, binary frames as bytes and text as strings, as the Relay has always read them. */
+function outpostSocketOf(ws: WebSocket): OutpostSocket {
+	return {
+		send: (data) => ws.send(data),
+		close: (code, reason) => ws.close(code, reason),
+		get readyState() {
+			return ws.readyState;
+		},
+		onMessage: (callback) =>
+			ws.on("message", (data, isBinary) => {
+				const bytes = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as Buffer);
+				callback(isBinary ? new Uint8Array(bytes) : bytes.toString("utf8"));
+			}),
+		onClose: (callback) => ws.on("close", callback),
+		onError: (callback) => ws.on("error", callback),
+	};
+}
+
+async function attachComputer(app: App, token: string, ws: WebSocket): Promise<void> {
+	await attachOutpostConnection(app, token, outpostSocketOf(ws));
 }
 
 /** The app showing the computer's desktop: a stream opens on a channel of its own, what it says goes to the viewer as it is, and what the viewer sends goes to the stream. */

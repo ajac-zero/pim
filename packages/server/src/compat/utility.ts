@@ -139,7 +139,7 @@ export function conversationText(messages: readonly TranscriptMessage[], limit: 
 type Endpoint =
 	| { api: "chat"; provider: string; url: string; key: string | null; model: string }
 	| { api: "plan"; provider: string; resource: string; token: string; model: string }
-	| { api: "anthropic"; provider: string; key: string | null; model: string; url?: string }
+	| { api: "anthropic"; provider: string; key: string | null; model: string; url?: string; reasoning?: boolean }
 	| { api: "google"; provider: string; key: string; model: string };
 
 /** What one utility call used, from the provider's own response usage: never guessed from the input. `cacheWrite1h` is the subset of `cacheWrite` written with 1-hour retention. */
@@ -198,8 +198,10 @@ export function utilityCostMicroUsd(api: Endpoint["api"], model: string, usage: 
 /**
  * The request one utility job sends, by endpoint shape. The output cap is the task's own: naming a chat asks for 32 tokens, and sending 1024 for it let a
  * reasoning model spend a title's budget thinking. Reasoning is turned off or minimal only where the shape is known to take it: Anthropic's Messages API
- * takes `thinking: {type: "disabled"}` for a Claude model (an Anthropic-shaped gateway fronting another maker's model may not), and the plan's pi-ai path
- * asks for minimal. An OpenAI-compatible or Google endpoint is sent no reasoning field it might refuse.
+ * takes `thinking: {type: "disabled"}` when the endpoint's `reasoning` flag says it accepts the parameter (for an `anthropic-messages` provider, the flag
+ * recorded on the model, as `agent-host.ts` reads it), and for a Claude model id when no flag is recorded. With an explicit false, or on a non-Claude model
+ * with no flag, no `thinking` is sent, since a gateway fronting another maker's model may refuse it. The plan's pi-ai path asks for minimal. An
+ * OpenAI-compatible or Google endpoint is sent no reasoning field it might refuse.
  */
 export function buildUtilityRequest(endpoint: Exclude<Endpoint, { api: "plan" }>, task: UtilityTask, input: string): { url: string; headers: Record<string, string>; body: unknown } {
 	if (endpoint.api === "chat")
@@ -208,7 +210,7 @@ export function buildUtilityRequest(endpoint: Exclude<Endpoint, { api: "plan" }>
 		return {
 			url: endpoint.url ?? "https://api.anthropic.com/v1/messages",
 			headers: { "x-api-key": endpoint.key ?? "none", "anthropic-version": "2023-06-01", ...(endpoint.url && endpoint.key ? { authorization: `Bearer ${endpoint.key}` } : {}) },
-			body: { model: endpoint.model, max_tokens: task.maxTokens, system: task.instructions, messages: [{ role: "user", content: input }], ...(/^claude/i.test(endpoint.model) ? { thinking: { type: "disabled" } } : {}) },
+			body: { model: endpoint.model, max_tokens: task.maxTokens, system: task.instructions, messages: [{ role: "user", content: input }], ...((endpoint.reasoning ?? /^(anthropic\/)?claude/i.test(endpoint.model)) ? { thinking: { type: "disabled" } } : {}) },
 		};
 	return {
 		url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(endpoint.model)}:generateContent`,
@@ -246,7 +248,11 @@ async function endpointOf(app: App, env: Env, p: Principal): Promise<Endpoint | 
 		if (typeof url !== "string") return unreachable(p, chosen);
 		const key = await app.providers.reveal(p.ownerId, own.id);
 		// An endpoint that speaks Anthropic's Messages API, such as a gateway in front of Claude, has no /chat/completions; its URL may already end in /v1.
-		if (own.config.api === "anthropic-messages") return { api: "anthropic", provider: own.id, url: /\/v1$/.test(strip(url)) ? `${strip(url)}/messages` : `${strip(url)}/v1/messages`, key, model: chosen.id };
+		// The model's recorded `reasoning` flag rides along, so a non-Claude reasoning model is sent `thinking: {type: "disabled"}` as `agent-host.ts` reads it.
+		if (own.config.api === "anthropic-messages") {
+			const configured = Array.isArray(own.config.models) ? own.config.models.find((m: any) => m?.id === chosen.id) : undefined;
+			return { api: "anthropic", provider: own.id, url: /\/v1$/.test(strip(url)) ? `${strip(url)}/messages` : `${strip(url)}/v1/messages`, key, model: chosen.id, ...(typeof configured?.reasoning === "boolean" ? { reasoning: configured.reasoning as boolean } : {}) };
+		}
 		return { api: "chat", provider: own.id, url: `${strip(url)}/chat/completions`, key, model: chosen.id };
 	}
 	const service = rows.find((r) => ((r.config.builtin as string | undefined) ?? r.kind) === chosen.provider && r.hasKey);

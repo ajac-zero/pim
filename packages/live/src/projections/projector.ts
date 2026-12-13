@@ -83,11 +83,28 @@ export class Projector {
 		}
 	}
 
+	/**
+	 * The partitions whose newest commit is past their watermark: one query for the heads and one per owner for the watermarks,
+	 * so a pass over a database a round trip away costs a few queries when nothing is new, not several transactions for each partition ever made.
+	 * A partition with no watermark (never projected, or reset by a rebuild) counts as due at sequence zero.
+	 */
+	async #partitionsDue(): Promise<{ ownerId: string; partitionId: string }[]> {
+		const heads = await this.#source.heads(this.version);
+		const marks = new Map<string, number>();
+		for (const ownerId of new Set(heads.map((head) => head.ownerId))) {
+			await withOwner(this.#pool, ownerId, async (client) => {
+				const rows = await client.query<{ partition_id: string; projected_seq: string }>("SELECT partition_id, projected_seq FROM pim_projection.projection_watermarks WHERE projection_version = $1", [this.version]);
+				for (const row of rows.rows) marks.set(row.partition_id, num(row.projected_seq));
+			});
+		}
+		return heads.filter((head) => head.maxSeq > (marks.get(head.partitionId) ?? 0)).map(({ ownerId, partitionId }) => ({ ownerId, partitionId }));
+	}
+
 	/** Projects every partition the source has commits for. A partition that fails waits for the next pass without holding back the others, whose failures are thrown together after them. */
 	async drainAll(): Promise<number> {
 		let applied = 0;
 		const failures: unknown[] = [];
-		for (const { ownerId, partitionId } of await this.#source.partitions(this.version)) {
+		for (const { ownerId, partitionId } of await this.#partitionsDue()) {
 			try {
 				applied += await this.drain(ownerId, partitionId);
 			} catch (error) {

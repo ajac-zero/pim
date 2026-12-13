@@ -170,11 +170,12 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	}
 
 	/** Runs a claim+pump tick on the runtime Runner and waits, bounded, for its residents to drain. */
-	protected async runRunner(): Promise<boolean> {
+	protected async runRunner(relayBusy = false): Promise<boolean> {
 		const runner = await this.#timed("runner.create+start", () => this.createRunner());
 		await this.#timed("runner.tick", () => runner.tick());
 		runner.wake();
-		const deadline = Date.now() + 25_000;
+		// A resident that stays up for a long wait (a coding thread, a schedule) would hold every round for the full bound, and a command waiting on the relay (a new chat's first message needs three rounds) would crawl. While the relay has work the wait is short: residents keep running in this isolate and the next round proceeds at once.
+		const deadline = Date.now() + (relayBusy ? 1_000 : 25_000);
 		while (runner.residents.length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
 		return true;
 	}
@@ -211,7 +212,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					console.error("relay", error);
 					return { handed: 0, pending: true };
 				});
-				const worked = await this.#timed("runner", () => this.runRunner()).catch((error) => {
+				const worked = await this.#timed("runner", () => this.runRunner(relayed.handed > 0 || relayed.pending)).catch((error) => {
 					console.error("runner", error);
 					return false;
 				});

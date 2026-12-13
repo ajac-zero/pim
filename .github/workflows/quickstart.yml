@@ -37,3 +37,23 @@ jobs:
           QS_BACKEND_IMAGE: pim-qs-backend:${{ github.run_id }}
           QS_WEB_IMAGE: pim-qs-web:${{ github.run_id }}
         run: bash scripts/quickstart/smoke.sh
+
+  # The same stack on external persistence (compose.external.yaml), proven against local containers only: PostgreSQL 17
+  # owned by a non-superuser CREATEROLE login (bootstrapped twice), PgBouncer in transaction mode with strict startup
+  # parameters, and an S3-compatible store. No live Neon/R2/Azure account is contacted.
+  external-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Build the backend and web images from this checkout
+        run: |
+          docker build -f deploy/Dockerfile.server -t "pim-qs-backend:${{ github.run_id }}" .
+          docker build -f deploy/Dockerfile.web -t "pim-qs-web:${{ github.run_id }}" .
+      - name: Smoke the external-persistence stack
+        env:
+          QS_RUN_ID: ${{ github.run_id }}
+          QS_BACKEND_IMAGE: pim-qs-backend:${{ github.run_id }}
+          QS_WEB_IMAGE: pim-qs-web:${{ github.run_id }}
+        run: bash scripts/quickstart/smoke-external.sh

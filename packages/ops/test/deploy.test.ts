@@ -738,6 +738,117 @@ describe("the quickstart stack", () => {
 		for (const bad of [["https://pim.example.com:8443"], ["pim.example.com"], []]) expect(() => init(...bad), bad.join(" ")).toThrow();
 	});
 
+	it("runs on external persistence with no local database or object volume: the migrator on the direct endpoint, pim on the pooled endpoint and the bucket through runtime.env", () => {
+		const external = parse(read(`${dir}/compose.external.yaml`), { merge: true }) as any;
+		expect(Object.keys(external.services).sort()).toEqual(["caddy", "migrator", "pim", "web"]);
+		expect(external.services.postgres).toBeUndefined();
+		expect(external.volumes).toBeDefined();
+		for (const name of ["pim-objects", "postgres-data"]) expect(external.volumes[name], name).toBeUndefined();
+		// web and caddy are the local stack's, unchanged, and read no env file.
+		expect(external.services.web).toEqual(compose.services.web);
+		expect(external.services.caddy).toEqual(compose.services.caddy);
+		for (const name of ["web", "caddy"]) expect(external.services[name].env_file, name).toBeUndefined();
+		// The migrator alone holds the direct (unpooled) URL, under the name the SQL runner reads.
+		expect(external.services.migrator.command).toEqual(["migrate"]);
+		expect(external.services.migrator.restart).toBe("no");
+		expect(external.services.migrator.depends_on).toBeUndefined();
+		expect(String(external.services.migrator.environment.PIM_DATABASE_URL)).toContain("${PIM_MIGRATOR_DATABASE_URL:");
+		expect(external.services.migrator.environment.PIM_ROLE).toBeUndefined();
+		// pim reads runtime.env only; it names no local object directory and mounts no object volume.
+		const pim = external.services.pim;
+		expect(pim.env_file).toEqual(["runtime.env"]);
+		expect(pim.volumes).toBeUndefined();
+		expect(pim.environment.PIM_OBJECT_STORE_DIR).toBeUndefined();
+		expect(pim.environment.PIM_DATABASE_URL).toBeUndefined();
+		expect(pim.environment.PIM_MIGRATOR_DATABASE_URL).toBeUndefined();
+		expect(pim.depends_on).toEqual({ migrator: { condition: "service_completed_successfully" } });
+		// With the external values in .env, the configuration Pim accepts is the pooled login and S3 (region auto), and
+		// no file store: the two are refused together, so the external stack must name only the bucket.
+		const { env } = init("http://localhost:8088");
+		const externalEnv = {
+			...Object.fromEntries(Object.entries<unknown>(pim.environment).map(([k, v]) => [k, filled(v, env)])),
+			PIM_DATABASE_URL: "postgres://pim_all_login:all-secret@db.example.test-pooler:5432/pim",
+			PIM_S3_ENDPOINT: "https://acct.example.test",
+			PIM_S3_BUCKET: "pim-objects",
+			PIM_S3_REGION: "auto",
+			PIM_S3_ACCESS_KEY: "access",
+			PIM_S3_SECRET_KEY: "secret",
+		};
+		const config = loadProcessConfig(externalEnv);
+		expect(config).toMatchObject({ role: "all-in-one", databaseUrl: externalEnv.PIM_DATABASE_URL, s3: { endpoint: "https://acct.example.test", bucket: "pim-objects", region: "auto" } });
+		expect(config.objectStoreDir).toBeUndefined();
+		expect(config.natsUrl).toBeUndefined();
+	});
+
+	it("bootstraps an external database as a non-superuser owner: the seven roles with their ceilings, idempotent creation, and no superuser statement", () => {
+		const script = read(`${dir}/bootstrap-external-pg.sh`);
+		for (const role of ["pim_gate", "pim_runtime", "pim_live", "pim_forge", "pim_maintenance"]) expect(script, role).toMatch(new RegExp(`CREATE ROLE ${role} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`));
+		expect(script).toMatch(/CREATE ROLE pim_migrator LOGIN PASSWORD :'migrator_password' NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB/);
+		expect(script).toMatch(/CREATE ROLE pim_all_login LOGIN PASSWORD :'all_password' NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB CONNECTION LIMIT 70/);
+		// With every NOSUPERUSER and NOBYPASSRLS taken out, no superuser or bypass is left anywhere in the script.
+		const stripped = script.replaceAll("NOSUPERUSER", "").replaceAll("NOBYPASSRLS", "");
+		expect(stripped).not.toMatch(/SUPERUSER|BYPASSRLS/);
+		// Idempotent: every creation is guarded, membership and grants (which tolerate a re-run) are re-asserted, and the
+		// database grants follow whatever database the bootstrap was pointed at rather than a hard-coded name.
+		expect(script.match(/IF NOT EXISTS \(SELECT 1 FROM pg_roles/g)).toHaveLength(7);
+		expect(script).toContain("GRANT pim_gate, pim_runtime, pim_live, pim_forge, pim_maintenance TO pim_all_login;");
+		expect(script).toContain("current_database()");
+		expect(script).toContain("ON_ERROR_STOP=1");
+		expect(script).toContain("EXTERNAL_PG_ADMIN_URL");
+		expect(script).toContain('PIM_MIGRATOR_DB_PASSWORD:?');
+		expect(script).toContain('PIM_ALL_DB_PASSWORD:?');
+	});
+
+	it("strips the migrator's direct URL and the bootstrap admin URL from runtime.env, keeping the pooled URL and the bucket settings", () => {
+		const work = mkdtempSync(join(tmpdir(), "pim-quickstart-ext-"));
+		try {
+			for (const file of ["init.sh", "env.example"]) cpSync(join(ROOT, dir, file), join(work, file));
+			chmodSync(join(work, "init.sh"), 0o755);
+			execFileSync("sh", [join(work, "init.sh"), "http://localhost:8088"], { cwd: work, stdio: "pipe" });
+			writeFileSync(join(work, ".env"), `${readFileSync(join(work, ".env"), "utf8")}PIM_DATABASE_URL=postgres://pim_all_login:all-secret@pooler.example.test:6432/pim
+PIM_MIGRATOR_DATABASE_URL=postgres://pim_migrator:migrator-secret@db.example.test:5432/pim
+EXTERNAL_PG_ADMIN_URL=postgres://neondb_owner:owner-secret@db.example.test:5432/pim
+PIM_S3_ENDPOINT=https://acct.example.test
+PIM_S3_BUCKET=pim-objects
+PIM_S3_REGION=auto
+PIM_S3_ACCESS_KEY=access
+PIM_S3_SECRET_KEY=secret
+`);
+			let again: unknown;
+			try {
+				execFileSync("sh", [join(work, "init.sh"), "http://localhost:8088"], { cwd: work, stdio: "pipe" });
+			} catch (error) {
+				again = (error as { status: number }).status;
+			}
+			expect(again).toBe(1);
+			const runtime = readFileSync(join(work, "runtime.env"), "utf8");
+			for (const name of ["PIM_MIGRATOR_DATABASE_URL", "EXTERNAL_PG_ADMIN_URL", "PIM_MIGRATOR_DB_PASSWORD", "POSTGRES_SUPERUSER_PASSWORD"]) expect(runtime, name).not.toMatch(new RegExp(`^${name}=`, "m"));
+			expect(runtime).not.toContain("migrator-secret");
+			expect(runtime).not.toContain("owner-secret");
+			expect(runtime).toContain("PIM_DATABASE_URL=postgres://pim_all_login:all-secret@pooler.example.test:6432/pim");
+			expect(runtime).toContain("PIM_S3_ENDPOINT=https://acct.example.test");
+			expect(runtime).toContain("PIM_S3_REGION=auto");
+		} finally {
+			rmSync(work, { recursive: true, force: true });
+		}
+	});
+
+	it("proves the external stack in CI against local containers only: a strict transaction pooler, a twice-run bootstrap, and no live account", () => {
+		const workflow = parse(read(".github/workflows/quickstart.yml")) as any;
+		const job = workflow.jobs["external-smoke"];
+		expect(job, "external-smoke job").toBeDefined();
+		expect(job.steps.some((s: any) => String(s.run ?? "").includes("smoke-external.sh"))).toBe(true);
+		const smoke = read("scripts/quickstart/smoke-external.sh");
+		expect(smoke).toContain("compose.external.yaml");
+		expect(smoke).toContain("pool_mode = transaction");
+		expect(smoke).not.toMatch(/^ignore_startup_parameters\s*=/m);
+		expect(smoke).toMatch(/for run in 1 2/);
+		expect(smoke).toContain("bootstrap-external-pg.sh");
+		expect(smoke).toContain("neondb_owner");
+		expect(smoke).toContain("CREATEROLE");
+		for (const live of ["neon.tech", "cloudflarestorage.com", "azure", "amazonaws.com"]) expect(smoke, live).not.toContain(live);
+	});
+
 	it("leaves the full stack as it was: split roles, NATS, SeaweedFS and PgBouncer, with S3 and NATS configured for every role", () => {
 		const full = parse(read("deploy/compose/compose.yaml"), { merge: true }) as any;
 		for (const name of ["nats", "seaweedfs", "pgbouncer", "gate", "live", "runner", "forge", "maintenance"]) expect(full.services[name], name).toBeDefined();

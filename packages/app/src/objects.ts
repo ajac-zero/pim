@@ -56,11 +56,21 @@ export class MemoryObjectStore implements ObjectStore {
 	}
 }
 
-/** Any S3-compatible service: SeaweedFS, MinIO, R2 or S3. Path-style addressing, so a bare endpoint works. */
+/** Whether an S3 error means the object (or bucket) is not there, as opposed to an auth, network or server failure worth surfacing. */
+function isNotFound(error: unknown): boolean {
+	const e = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+	return e?.name === "NoSuchKey" || e?.name === "NotFound" || e?.$metadata?.httpStatusCode === 404;
+}
+
+/**
+ * Any S3-compatible service: SeaweedFS, MinIO, R2 or S3. Path-style addressing, so a bare endpoint works.
+ * Checksums default to `WHEN_REQUIRED`: the SDK's `WHEN_SUPPORTED` default injects CRC32 checksum headers and signed
+ * query parameters that Cloudflare R2 rejects on `PutObject` and presigned `PUT` URLs. A caller may override either.
+ */
 export class S3ObjectStore implements ObjectStore {
 	readonly #s3: S3Client;
 	constructor(private readonly bucket: string, config: S3ClientConfig) {
-		this.#s3 = new S3Client({ forcePathStyle: true, ...config });
+		this.#s3 = new S3Client({ forcePathStyle: true, requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED", ...config });
 	}
 	async put(key: string, body: Uint8Array, options: { contentType: string }) {
 		const out = await this.#s3.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentType: options.contentType }));
@@ -73,7 +83,7 @@ export class S3ObjectStore implements ObjectStore {
 			const total = out.ContentRange ? Number(out.ContentRange.split("/")[1]) : (out.ContentLength ?? body.length);
 			return { body, metadata: { key, size: total, contentType: out.ContentType ?? "application/octet-stream", etag: out.ETag ?? "" } };
 		} catch (error) {
-			if ((error as { name?: string }).name === "NoSuchKey") return null;
+			if (isNotFound(error)) return null;
 			throw error;
 		}
 	}
@@ -85,8 +95,10 @@ export class S3ObjectStore implements ObjectStore {
 		try {
 			const out = await this.#s3.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
 			return { key, size: out.ContentLength ?? 0, contentType: out.ContentType ?? "application/octet-stream", etag: out.ETag ?? "" };
-		} catch {
-			return null;
+		} catch (error) {
+			// An absent object is null; an auth, network or server failure is the caller's to see, not an absence.
+			if (isNotFound(error)) return null;
+			throw error;
 		}
 	}
 	async delete(key: string) {

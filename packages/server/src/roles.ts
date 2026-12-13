@@ -108,7 +108,9 @@ const objectsOf = (config: ProcessConfig, env: Env) => objectStoreOf(config, env
 
 const pool = (config: ProcessConfig, name: keyof ProcessConfig["pools"]) => {
 	const b = config.pools[name];
-	return new pg.Pool({ connectionString: config.databaseUrl, max: b.max, idleTimeoutMillis: b.idleTimeoutMs, statement_timeout: b.statementTimeoutMs }).on("error", () => {});
+	// Client-side `query_timeout`, never the `statement_timeout` startup parameter: PgBouncer in transaction mode (Neon's
+	// `-pooler` endpoint) rejects the latter during connection startup.
+	return new pg.Pool({ connectionString: config.databaseUrl, max: b.max, idleTimeoutMillis: b.idleTimeoutMs, query_timeout: b.statementTimeoutMs }).on("error", () => {});
 };
 
 /**

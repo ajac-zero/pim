@@ -31,6 +31,7 @@ let f: Awaited<ReturnType<typeof fixture>>;
 let u: Awaited<ReturnType<typeof member>>;
 let s3: S3rver;
 let s3Dir: string;
+let s3Port: number;
 let s3Store: S3ObjectStore;
 let fileDir: string;
 let fileStore: FileObjectStore;
@@ -40,16 +41,43 @@ beforeAll(async () => {
 	f = await fixture();
 	u = await member(f.app, f.admin.principal, "mia");
 	s3Dir = mkdtempSync(join(tmpdir(), "pim-s3-"));
-	const port = await freePort();
-	s3 = new S3rver({ port, address: "127.0.0.1", silent: true, directory: s3Dir, configureBuckets: [{ name: "pim", configs: [] }] });
+	s3Port = await freePort();
+	s3 = new S3rver({ port: s3Port, address: "127.0.0.1", silent: true, directory: s3Dir, configureBuckets: [{ name: "pim", configs: [] }] });
 	await s3.run();
-	s3Store = new S3ObjectStore("pim", { endpoint: `http://127.0.0.1:${port}`, region: "us-east-1", credentials: { accessKeyId: "S3RVER", secretAccessKey: "S3RVER" } });
+	s3Store = new S3ObjectStore("pim", { endpoint: `http://127.0.0.1:${s3Port}`, region: "us-east-1", credentials: { accessKeyId: "S3RVER", secretAccessKey: "S3RVER" } });
 });
 afterAll(async () => {
 	await s3.close();
 	rmSync(s3Dir, { recursive: true, force: true });
 	rmSync(fileDir, { recursive: true, force: true });
 	await f.close();
+});
+
+describe("S3ObjectStore against an S3 service", () => {
+	it("presigns a PUT without the CRC32 checksum parameters Cloudflare R2 rejects", async () => {
+		const url = await s3Store.presign("o_r2/upload.txt", { method: "PUT", expiresInSeconds: 600, contentType: "text/plain" });
+		expect(url).not.toContain("x-amz-checksum-crc32");
+		expect(url).not.toContain("x-amz-sdk-checksum-algorithm");
+	});
+
+	it("works with region \"auto\", as Cloudflare R2 requires", async () => {
+		const auto = new S3ObjectStore("pim", { endpoint: `http://127.0.0.1:${s3Port}`, region: "auto", credentials: { accessKeyId: "S3RVER", secretAccessKey: "S3RVER" } });
+		await auto.put("o_r2/auto.txt", new TextEncoder().encode("r2-bytes"), { contentType: "text/plain" });
+		expect((await auto.head("o_r2/auto.txt"))?.size).toBe(8);
+		expect(new TextDecoder().decode((await auto.get("o_r2/auto.txt"))!.body)).toBe("r2-bytes");
+	});
+
+	it("answers null for an absent object, from head and get alike", async () => {
+		expect(await s3Store.head("o_r2/never-written.txt")).toBeNull();
+		expect(await s3Store.get("o_r2/never-written.txt")).toBeNull();
+	});
+
+	it("rethrows a failure that is not an absence instead of reporting the object missing", async () => {
+		const closedPort = await freePort();
+		const unreachable = new S3ObjectStore("pim", { endpoint: `http://127.0.0.1:${closedPort}`, region: "auto", credentials: { accessKeyId: "S3RVER", secretAccessKey: "S3RVER" } });
+		await expect(unreachable.head("o_r2/auto.txt")).rejects.toThrow();
+		await expect(unreachable.get("o_r2/auto.txt")).rejects.toThrow();
+	});
 });
 
 describe("parseRange", () => {

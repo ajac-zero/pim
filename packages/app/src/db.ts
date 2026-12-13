@@ -10,15 +10,24 @@ import pg from "pg";
 export type Tx = pg.PoolClient;
 
 export class Db {
-	constructor(readonly pool: pg.Pool) {
+	readonly #statementTimeoutMs: number;
+	constructor(
+		readonly pool: pg.Pool,
+		statementTimeoutMs?: number,
+	) {
 		// An idle connection that drops is replaced by the pool; without a listener its error would end the process.
 		pool.on("error", () => {});
+		this.#statementTimeoutMs = statementTimeoutMs ?? pool.options.query_timeout ?? 0;
 	}
 
 	#transaction: SqlPool["transaction"] = async (fn) => {
 		const client = await this.pool.connect();
 		try {
 			await client.query("BEGIN");
+			// The timeout is set transaction-locally rather than as a connection startup parameter: PgBouncer in transaction
+			// mode (Neon's `-pooler` endpoint) rejects `statement_timeout` at startup, while `SET LOCAL` dies with the
+			// transaction and is safe there. Code inside may still narrow it further with its own `SET LOCAL`.
+			if (this.#statementTimeoutMs > 0) await client.query("SELECT set_config('statement_timeout', $1, true)", [`${this.#statementTimeoutMs}ms`]);
 			const result = await fn(client as unknown as SqlClient);
 			await client.query("COMMIT");
 			return result;
@@ -61,7 +70,11 @@ export class Db {
 	}
 }
 
-/** A pool for the `pim_gate` login. It must not be a superuser or have BYPASSRLS, which would turn row security off. */
+/**
+ * A pool for the `pim_gate` login. It must not be a superuser or have BYPASSRLS, which would turn row security off.
+ * The timeout rides as node-postgres' client-side `query_timeout` (and transaction-locally in `Db`), never as the
+ * PostgreSQL startup parameter `statement_timeout`, which PgBouncer in transaction mode rejects.
+ */
 export function connect(connectionString: string, max = 10, statementTimeoutMs = 10_000): Db {
-	return new Db(new pg.Pool({ connectionString, max, statement_timeout: statementTimeoutMs }));
+	return new Db(new pg.Pool({ connectionString, max, query_timeout: statementTimeoutMs }), statementTimeoutMs);
 }

@@ -121,14 +121,21 @@ describe("PostgreSQL pool instrumentation", () => {
 		await pool.end();
 	});
 
-	it("opens one bounded, instrumented pool per contracts pool name, with the statement timeout of its budget", async () => {
+	it("opens one bounded, instrumented pool per contracts pool name, with the statement timeout of its budget as a client-side query timeout, never a startup parameter", async () => {
 		const m = createPimMetrics();
 		const config = loadProcessConfig({ PIM_ROLE: "runner", PIM_PUBLIC_URL: "https://pim.example.test", PIM_DATABASE_URL: db.server.url(), PIM_NATS_URL: "nats://x:4222", PIM_S3_ENDPOINT: "http://s3.example.test", PIM_S3_BUCKET: "b", PIM_POOL_RUNTIME_MAX: "3" });
 		const pools = openPools(config, m, "runner");
 		expect(Object.keys(pools).sort()).toEqual(["foreground", "forge", "maintenance", "runtime", "tools"]);
 		expect((pools.runtime as unknown as { options: { max: number } }).options.max).toBe(3);
-		expect((await pools.foreground.query("SHOW statement_timeout")).rows[0].statement_timeout).toBe("10s");
-		expect((await pools.maintenance.query("SHOW statement_timeout")).rows[0].statement_timeout).toBe("10min");
+		// PgBouncer in transaction mode (Neon's `-pooler` endpoint) rejects a `statement_timeout` startup parameter, so the
+		// budget travels as node-postgres' client-side `query_timeout` and the server keeps its own (unset) default.
+		for (const [name, pool] of Object.entries(pools)) {
+			const options = (pool as unknown as { options: Record<string, unknown> }).options;
+			expect(options.statement_timeout, name).toBeUndefined();
+			expect(options.query_timeout, name).toBe(config.pools[name as keyof typeof config.pools].statementTimeoutMs);
+		}
+		expect((await pools.foreground.query("SHOW statement_timeout")).rows[0].statement_timeout).toBe("0");
+		expect((await pools.maintenance.query("SHOW statement_timeout")).rows[0].statement_timeout).toBe("0");
 		await pools.runtime.query("SELECT 1");
 		expect(m.pgQuery.count({ service: "runner", op: "show" })).toBe(2);
 		expect(m.registry.render()).toContain('pool="runtime"');

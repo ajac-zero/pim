@@ -9,10 +9,14 @@ export type Rows<R> = { rows: R[]; rowCount: number | null };
 
 const guarded = new WeakSet<pg.PoolClient>();
 
-/** Pool settings from the runtime budget in `@pim/contracts`: its size, idle timeout and statement timeout. */
+/**
+ * Pool settings from the runtime budget in `@pim/contracts`: its size, idle timeout and statement timeout. The timeout is
+ * node-postgres' client-side `query_timeout`, not the `statement_timeout` startup parameter PgBouncer in transaction mode
+ * (Neon's `-pooler` endpoint) rejects; `Db` also sets it transaction-locally.
+ */
 export function runtimePoolConfig(connectionString: string): pg.PoolConfig {
 	const budget = DEFAULT_POOL_BUDGETS.runtime;
-	return { connectionString, max: budget.max, idleTimeoutMillis: budget.idleTimeoutMs, statement_timeout: budget.statementTimeoutMs };
+	return { connectionString, max: budget.max, idleTimeoutMillis: budget.idleTimeoutMs, query_timeout: budget.statementTimeoutMs };
 }
 
 /**
@@ -74,6 +78,10 @@ export class Db {
 		let destroy: Error | undefined;
 		try {
 			await client.query("BEGIN");
+			// Transaction-local, like the client-side `query_timeout` it mirrors: a startup `statement_timeout` parameter is
+			// rejected by PgBouncer in transaction mode, while `SET LOCAL` ends with the transaction.
+			const timeoutMs = this.pool.options.query_timeout ?? 0;
+			if (timeoutMs > 0) await client.query("SELECT set_config('statement_timeout', $1, true)", [`${timeoutMs}ms`]);
 			const result = await body(client);
 			await client.query("COMMIT");
 			return result;

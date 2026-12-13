@@ -1,0 +1,36 @@
+{
+	"name": "@pim/worker",
+	"version": "0.1.0",
+	"description": "Pim on Cloudflare Workers: the Gate, Live, Outpost sockets and the idle-quiet Runner and Maintenance loops as workerd Durable Objects over PostgreSQL (Neon pooler or Hyperdrive) and R2 or S3-compatible objects.",
+	"private": true,
+	"type": "module",
+	"license": "FSL-1.1-ALv2",
+	"exports": {
+		"./*": "./src/*.ts"
+	},
+	"scripts": {
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"dev": "wrangler dev",
+		"deploy:dry-run": "wrangler deploy --dry-run --outdir dist"
+	},
+	"dependencies": {
+		"@earendil-works/pi-codemode": "1.10.0",
+		"@pim/app": "workspace:*",
+		"@pim/contracts": "workspace:*",
+		"@pim/live": "workspace:*",
+		"@pim/runtime": "workspace:*",
+		"@pim/server": "workspace:*",
+		"@pim/shared": "workspace:*",
+		"@pim/triggers": "workspace:*",
+		"pg": "^8.13.0"
+	},
+	"devDependencies": {
+		"@types/node": "^24.19.1",
+		"@types/pg": "^8.11.10",
+		"miniflare": "4.20260730.0",
+		"typescript": "^7.0.2",
+		"vitest": "^4.1.11",
+		"wrangler": "^4.173.1"
+	}
+}

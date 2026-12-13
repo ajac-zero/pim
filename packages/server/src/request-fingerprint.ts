@@ -79,13 +79,16 @@ const roleLetter = (message: unknown) => {
 	return role === "user" ? "u" : role === "assistant" || role === "model" ? "a" : role === "system" || role === "developer" ? "s" : role === "tool" || role === "toolResult" ? "t" : "o";
 };
 
-const EPHEMERAL = randomBytes(32);
+// Generated on first use, not at import: workerd forbids random generation in global
+// scope, and a bundle that imports this module for its types must still load there.
+let ephemeral: Buffer | undefined;
+const EPHEMERAL = () => (ephemeral ??= randomBytes(32));
 
 /** Makes the trace of one owner's request body; undefined when the body cannot be read. */
 export type Fingerprinter = (payload: unknown) => CacheTrace | undefined;
 
 export function createFingerprinter(env: NodeJS.ProcessEnv, ownerId: string): Fingerprinter {
-	const secret = env.PIM_INGRESS_SECRET?.trim() ? env.PIM_INGRESS_SECRET : EPHEMERAL;
+	const secret = env.PIM_INGRESS_SECRET?.trim() ? env.PIM_INGRESS_SECRET : EPHEMERAL();
 	const key = createHmac("sha256", secret).update(`pim.cache-trace:${ownerId}`).digest();
 	const mac = (data: string) => createHmac("sha256", key).update(data).digest("hex");
 	const hash = (data: string) => mac(data).slice(0, 16);

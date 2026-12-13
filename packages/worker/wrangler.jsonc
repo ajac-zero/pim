@@ -1,0 +1,56 @@
+{
+	// Pim on Cloudflare Workers (workerd). One Worker: the Gate's fetch API, plus three
+	// Durable Objects that replace the Node processes' loops and sockets:
+	// - LiveRelayDO holds the hibernating Live and Outpost WebSockets.
+	// - MaintenanceDO wakes on an exact-deadline alarm for schedules, triggers and retries.
+	// - RunnerDO drains commands, projections and task settlements when woken, then sleeps.
+	// Postgres is reached with `pg` over the Neon `-pooler` endpoint (PIM_DATABASE_URL)
+	// or a Hyperdrive connection string (the DB binding below). Objects live in R2
+	// (the OBJECTS binding) or, with PIM_S3_* set, in any S3-compatible store.
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "pim",
+	"main": "src/index.ts",
+	"compatibility_date": "2025-04-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": {
+		"bindings": [
+			{ "name": "LIVE_RELAY", "class_name": "LiveRelayDO" },
+			{ "name": "MAINTENANCE", "class_name": "MaintenanceDO" },
+			{ "name": "RUNNER", "class_name": "RunnerDO" }
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["LiveRelayDO", "MaintenanceDO", "RunnerDO"]
+		}
+	],
+	"services": [
+		{
+			// The Worker calling itself: the LiveRelayDO forwards what apps say over
+			// their Live sockets to the Gate isolate that answers them.
+			"binding": "SELF",
+			"service": "pim"
+		}
+	],
+	"r2_buckets": [
+		{
+			"binding": "OBJECTS",
+			"bucket_name": "pim-objects"
+		}
+	],
+	"hyperdrive": [
+		{
+			// Replace the id with the Hyperdrive config id (`wrangler hyperdrive create`),
+			// or remove this block and set PIM_DATABASE_URL to the Neon pooler URL instead.
+			"binding": "DB",
+			"id": "00000000000000000000000000000000"
+		}
+	],
+	"vars": {
+		// The public origin of this deployment (`https://pim.example.com`). Session
+		// cookies and passkey relying parties derive from it; the request host is used
+		// when it is unset.
+		"PIM_PUBLIC_URL": "https://pim.example.com"
+	}
+}

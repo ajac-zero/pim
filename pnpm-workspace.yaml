@@ -16,6 +16,7 @@ allowBuilds:
   esbuild: true
   node-liblzma: false
   protobufjs: false
+  workerd: true
 minimumReleaseAgeExclude:
   - '@earendil-works/chord@1.10.0'
   - '@earendil-works/pi-ai@1.10.0'

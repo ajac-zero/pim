@@ -5,7 +5,16 @@
 import { Buffer } from "node:buffer";
 import { BadRequestError } from "@pim/app/errors";
 import { sniffImage } from "@pim/app/objects";
-import sharp from "sharp";
+
+/**
+ * Sharp, loaded on first use: its native binding cannot even initialize in workerd
+ * (it resolves its `.node` file from `import.meta.url`), so a bundle that imports this
+ * module but never fits a picture — the Worker serving the Gate — must not load it.
+ * Where it cannot load, `fitImage` answers null, as it does for an unreadable picture.
+ */
+type Sharp = typeof import("sharp")["default"];
+let sharpModule: Promise<Sharp> | undefined;
+const loadSharp = (): Promise<Sharp> => (sharpModule ??= import("sharp").then((loaded) => loaded.default));
 
 export type ImagePart = { type: "image"; data: string; mimeType: string };
 type Part = { type: "text"; text: string } | ImagePart;
@@ -31,6 +40,7 @@ export async function fitImage(bytes: Uint8Array): Promise<ImagePart | null> {
 	const type = sniffImage(bytes);
 	if (!type) return null;
 	try {
+		const sharp = await loadSharp();
 		const source = sharp(bytes, { failOn: "truncated" });
 		const { width = 0, height = 0 } = await source.metadata();
 		if (width <= 0 || height <= 0) return null;

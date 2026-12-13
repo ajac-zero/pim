@@ -44,15 +44,16 @@ export type Telemetry = {
 const LIMITS = { ttlMs: 60_000, deadlineMs: 2_000, perBatch: 32, inflight: 8 };
 const MAX_OWNERS = 10_000;
 
-/** Used when the deployment has no ingress secret: random for this process, so a reference is stable only until the process restarts, and guessable by no one. */
-const EPHEMERAL_KEY = randomBytes(32);
+/** Used when the deployment has no ingress secret: random for this process, so a reference is stable only until the process restarts, and guessable by no one. Generated on first use, not at import: workerd forbids random generation in global scope. */
+let ephemeralKey: Buffer | undefined;
+const EPHEMERAL_KEY = () => (ephemeralKey ??= randomBytes(32));
 
 /**
  * The owner as a telemetry backend may see them: a keyed hash that cannot be reversed to an owner id without the key. The key is the deployment's `PIM_INGRESS_SECRET`; with none (or an
  * empty one) it is a random key made when the process started, so references from before a restart, and from other processes, do not match: a chat's session is unaffected, only the user.
  */
 export function ownerRef(env: NodeJS.ProcessEnv, ownerId: string): string {
-	const key = env.PIM_INGRESS_SECRET?.trim() ? env.PIM_INGRESS_SECRET : EPHEMERAL_KEY;
+	const key = env.PIM_INGRESS_SECRET?.trim() ? env.PIM_INGRESS_SECRET : EPHEMERAL_KEY();
 	return `o_${createHmac("sha256", key).update(`pim.telemetry.owner:${ownerId}`).digest("hex").slice(0, 16)}`;
 }
 

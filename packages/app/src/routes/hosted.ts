@@ -1,7 +1,6 @@
 import { createHmac } from "node:crypto";
-import type { IncomingMessage } from "node:http";
 import type { App } from "../app.ts";
-import { readCookie, readBody, type Reply, route, type Route, setCookie } from "../http.ts";
+import { readCookieHeader, type Ctx, type PortableRequest, type Reply, route, type Route, setCookie } from "../http.ts";
 import { NotFoundError } from "../errors.ts";
 import type { AppHttpRequest } from "../relay.ts";
 
@@ -14,15 +13,15 @@ export const HOSTED_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'
 const APP_COOKIE = "pim_app";
 const APP_COOKIE_S = 12 * 3600;
 
-function toRequest(req: IncomingMessage, path: string, body: Uint8Array | undefined, extra: Record<string, string> = {}, allowCookies = false): AppHttpRequest {
+function toRequest(req: Pick<PortableRequest, "method" | "header">, path: string, body: Uint8Array | undefined, extra: Record<string, string> = {}, allowCookies = false): AppHttpRequest {
 	const headers: Record<string, string> = {};
-	for (const [k, v] of Object.entries(req.headers)) {
-		const name = k.toLowerCase();
-		if (typeof v !== "string" || PIM_HEADERS.test(name)) continue;
-		if (FORWARD.includes(name)) headers[name] = v;
-		else if (allowCookies && (name === "authorization" || name === "cookie")) headers[name] = name === "cookie" ? v.split(";").map((c) => c.trim()).filter((c) => !c.startsWith(`${APP_COOKIE}=`)).join("; ") : v;
+	for (const name of allowCookies ? [...FORWARD, "authorization", "cookie"] : FORWARD) {
+		if (PIM_HEADERS.test(name)) continue;
+		const v = req.header(name);
+		if (v === undefined) continue;
+		headers[name] = name === "cookie" ? v.split(";").map((c) => c.trim()).filter((c) => !c.startsWith(`${APP_COOKIE}=`)).join("; ") : v;
 	}
-	return { method: req.method ?? "GET", path, headers: { ...headers, ...extra }, ...(body?.length ? { body } : {}) };
+	return { method: req.method, path, headers: { ...headers, ...extra }, ...(body?.length ? { body } : {}) };
 }
 
 /** What the backend may answer with: no cookies on Pim's own address, and none of the headers that would bind the hosts around it. */
@@ -64,9 +63,9 @@ const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] as const;
  */
 export const hostedRoutes: Route[] = [
 	...METHODS.flatMap((method) => [
-		route(method, "/hosted/:owner/:id/:token/", async (ctx) => hosted(ctx.app, ctx.req, ctx.params as [string, string, string], "/", ctx.url.search)),
-		route(method, "/hosted/:owner/:id/:token", async (ctx) => hosted(ctx.app, ctx.req, ctx.params as [string, string, string], "", ctx.url.search)),
-		route(method, "/hosted/:owner/:id/:token/*", async (ctx) => hosted(ctx.app, ctx.req, ctx.params as [string, string, string, string], `/${ctx.params[3] ?? ""}`, ctx.url.search)),
+		route(method, "/hosted/:owner/:id/:token/", async (ctx) => hosted(ctx, ctx.params as [string, string, string], "/", ctx.url.search)),
+		route(method, "/hosted/:owner/:id/:token", async (ctx) => hosted(ctx, ctx.params as [string, string, string], "", ctx.url.search)),
+		route(method, "/hosted/:owner/:id/:token/*", async (ctx) => hosted(ctx, ctx.params as [string, string, string, string], `/${ctx.params[3] ?? ""}`, ctx.url.search)),
 	]),
 	// A person asks to open an app at its own address: the answer is a minute-long code that address trades for its cookie. The session cookie is SameSite=Strict, so the
 	// visit from the app's address, another site, does not carry it: the first answer only sends the browser on to this address again (`go`), which Pim's own page does, and then it does.
@@ -91,11 +90,11 @@ export const hostedRoutes: Route[] = [
 	}),
 ];
 
-async function hosted(app: App, req: IncomingMessage, [owner, id, token]: [string, string, string, string?], path: string, search: string): Promise<Reply> {
+async function hosted(ctx: Ctx, [owner, id, token]: [string, string, string, string?], path: string, search: string): Promise<Reply> {
 	if (path === "") path = "/";
-	const { computerId } = await app.apps.authorizeHosted(owner, id, token);
-	const body = ["GET", "HEAD"].includes(req.method ?? "GET") ? undefined : await readBody(req, 1_048_576);
-	const r = await app.relay.appHttp(owner, id, toRequest(req, path + search, body, { "x-forwarded-prefix": `/hosted/${owner}/${id}/${token}` }), computerId ? { computerId } : undefined);
+	const { computerId } = await ctx.app.apps.authorizeHosted(owner, id, token);
+	const body = ["GET", "HEAD"].includes(ctx.method) ? undefined : await ctx.bytes(1_048_576);
+	const r = await ctx.app.relay.appHttp(owner, id, toRequest(ctx, path + search, body, { "x-forwarded-prefix": `/hosted/${owner}/${id}/${token}` }), computerId ? { computerId } : undefined);
 	return toReply(r, { cookies: false, csp: true });
 }
 
@@ -104,7 +103,7 @@ async function hosted(app: App, req: IncomingMessage, [owner, id, token]: [strin
  * own. Who may open it is the app's access: `public` anyone; `circles` its owner and the people in the circles it is shared with, who sign in to Pim
  * first (`/hosted/enter`) and arrive with a one-minute code that is traded for an `HttpOnly` cookie good for twelve hours, checked on every request.
  */
-export async function serveAppOrigin(app: App, req: IncomingMessage, url: URL, label: string, opts: { origin: string; appsOrigin?: string }): Promise<Reply> {
+export async function serveAppOrigin(app: App, req: PortableRequest, url: URL, label: string, opts: { origin: string; appsOrigin?: string }): Promise<Reply> {
 	const found = await app.apps.byLabel(label);
 	if (!found) throw new NotFoundError();
 	const secure = (opts.appsOrigin ?? "").startsWith("https:");
@@ -114,13 +113,13 @@ export async function serveAppOrigin(app: App, req: IncomingMessage, url: URL, l
 		url.searchParams.delete("pim_enter");
 		return { status: 302, headers: { location: url.pathname + url.search, "set-cookie": setCookie(APP_COOKIE, value, APP_COOKIE_S, secure, "Lax") } };
 	}
-	const visitor = await app.apps.cookieVisitor(label, readCookie(req, APP_COOKIE));
+	const visitor = await app.apps.cookieVisitor(label, readCookieHeader(req.header("cookie"), APP_COOKIE));
 	if (!(await app.apps.mayOpen(found, visitor))) {
 		if (visitor === null && found.access !== "public") return { status: 302, headers: { location: `${opts.origin}/hosted/enter?app=${encodeURIComponent(label)}&next=${encodeURIComponent(url.pathname + url.search)}` } };
 		throw new NotFoundError();
 	}
-	const body = ["GET", "HEAD"].includes(req.method ?? "GET") ? undefined : await readBody(req, 1_048_576);
-	const extra: Record<string, string> = { "x-forwarded-host": req.headers.host ?? "", "x-forwarded-proto": secure ? "https" : "http" };
+	const body = ["GET", "HEAD"].includes(req.method) ? undefined : await req.readBody(1_048_576);
+	const extra: Record<string, string> = { "x-forwarded-host": req.header("host") ?? "", "x-forwarded-proto": secure ? "https" : "http" };
 	if (visitor) {
 		const who = await app.identity.authz.account(visitor);
 		const time = String(Date.now());

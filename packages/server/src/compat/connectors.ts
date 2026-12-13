@@ -60,11 +60,10 @@ export function connectorScreens(env: Env = process.env): Route[] {
 		route("GET", "/mcp/client/:owner", async ({ params, origin }) => ok({ client_id: `${origin}/mcp/client/${params[0]}`, client_name: "Pim", redirect_uris: [`${origin}/mcp/callback/${params[0]}`], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" })),
 
 		// A server's delivery of an event a watch asked for (Standard Webhooks, signed with the watch's own secret). One without those headers is the generic connector webhook.
-		route("POST", "/mcp/events/:owner/:key", async ({ app, params, bytes, req }) => {
+		route("POST", "/mcp/events/:owner/:key", async ({ app, params, bytes, header, headers: requestHeaders }) => {
 			const raw = await bytes(1_000_000);
-			const header = (n: string) => (typeof req.headers[n] === "string" ? (req.headers[n] as string) : undefined);
 			if (header("webhook-signature") === undefined) return ok(await app.connectors.receiveEvent(params[0]!, params[1]!, raw, header("x-pim-signature") ?? header("x-hub-signature-256"), header("x-pim-delivery") ?? header("x-github-delivery")), 202);
-			const headers = new Headers(Object.entries(req.headers).flatMap(([k, v]) => (typeof v === "string" ? [[k, v] as [string, string]] : [])));
+			const headers = requestHeaders;
 			const r = await receiveWatchEvent({ app, crypto: app.crypto, transport: transportOf(env), publicUrl: undefined, now: Date.now }, params[0]!, params[1]!, headers, raw);
 			return r.status === 204 ? { status: 204 } : ok(r.body ?? {}, r.status);
 		}),

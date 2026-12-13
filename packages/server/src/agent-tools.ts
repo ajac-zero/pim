@@ -4,8 +4,6 @@
  * principal (or, in a delegated task's chat, for the principal that started the chain). Coding goes through Forge. A tool whose service this Runner was not given answers
  * with what is missing instead of failing the turn.
  */
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
 import { Type } from "typebox";
 import { defineExtension, defineTool, type PromptSection, type ToolRegistration } from "@earendil-works/pi-durable";
 import { QUOTA_MESSAGE } from "@pim/app/quota";
@@ -77,9 +75,26 @@ const MAX_REQUEST_MS = 20_000;
 /** How much of an HTTP response the agent is shown, as in v1. */
 const MAX_RESPONSE_CHARS = 8000;
 
+/** Whether `host` is written as an IP address rather than a name: dotted quads, and anything with a colon (an IPv6 literal, brackets already shed by the URL parser). */
+function isIpLiteral(host: string): boolean {
+	return host.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+}
+
+/** Every address a host name resolves to, by Node's DNS. Loaded on use, so a runtime without `node:dns/promises` (workerd) never pays for — or fails on — the import; the caller then fails closed (see `publicUrl`). */
+export type HostLookup = (host: string) => Promise<string[]>;
+const nodeLookup: HostLookup = async (host) => {
+	let lookup: (host: string, options: { all: true }) => Promise<{ address: string }[]>;
+	try {
+		lookup = (await import("node:dns/promises")).lookup;
+	} catch {
+		throw new Error("DNS is not available here to check that address");
+	}
+	return (await lookup(host, { all: true })).map((a) => a.address);
+};
+
 /** Whether an address is one an agent may not reach: loopback, private, link-local and the like. */
 function privateAddress(address: string): boolean {
-	if (isIP(address) === 6) {
+	if (address.includes(":")) {
 		const a = address.toLowerCase();
 		return a === "::1" || a === "::" || a.startsWith("fc") || a.startsWith("fd") || a.startsWith("fe80") || (a.startsWith("::ffff:") && privateAddress(a.slice(7)));
 	}
@@ -87,7 +102,13 @@ function privateAddress(address: string): boolean {
 	return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
 }
 
-export async function publicUrl(raw: string): Promise<URL> {
+/**
+ * The URL, if it is one an agent may fetch: http(s), no credentials, and every address it names on the
+ * public internet. An IP literal is checked where it stands, with no DNS at all, so private-range blocking
+ * holds on a runtime with no DNS (workerd) too; a name there fails closed rather than unchecked. A caller
+ * with its own resolver (a Worker's `fetch` guard) injects it as `lookupHost`.
+ */
+export async function publicUrl(raw: string, lookupHost: HostLookup = nodeLookup): Promise<URL> {
 	let url: URL;
 	try {
 		url = new URL(raw);
@@ -97,7 +118,7 @@ export async function publicUrl(raw: string): Promise<URL> {
 	if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Only http and https addresses can be fetched");
 	if (url.username || url.password) throw new Error("An address with credentials in it is refused");
 	const host = url.hostname.replace(/^\[|\]$/g, "");
-	const addresses = isIP(host) ? [host] : (await lookup(host, { all: true })).map((a) => a.address);
+	const addresses = isIpLiteral(host) ? [host] : await lookupHost(host);
 	if (addresses.length === 0 || addresses.some(privateAddress)) throw new Error("That address is not on the public internet");
 	return url;
 }

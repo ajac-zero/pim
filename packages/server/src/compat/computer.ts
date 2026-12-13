@@ -275,8 +275,9 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 			const path = checked(ctx.url.searchParams.get("path"));
 			const stat = await computer.call<{ size: number; isDirectory: boolean; sha256: string | null }>("stat", { path }).catch(answer);
 			if (stat.isDirectory) throw new BadRequestError(`${path} is a folder`);
-			const range = ctx.req.headers.range ? parseRange(ctx.req.headers.range, stat.size) : "whole";
-			if (stat.sha256 && range === "whole" && etags(ctx.req.headers["if-none-match"]).some((t) => t === "*" || t === stat.sha256)) return { status: 304, headers: { etag: etag(stat.sha256), "x-file-sha256": stat.sha256 }, raw: "" };
+			const rangeHeader = ctx.header("range");
+			const range = rangeHeader ? parseRange(rangeHeader, stat.size) : "whole";
+			if (stat.sha256 && range === "whole" && etags(ctx.header("if-none-match")).some((t) => t === "*" || t === stat.sha256)) return { status: 304, headers: { etag: etag(stat.sha256), "x-file-sha256": stat.sha256 }, raw: "" };
 			const name = posix.basename(path);
 			const headers: Record<string, string> = { "content-type": typeOf(name), "accept-ranges": "bytes", ...noStore, "content-security-policy": "default-src 'none'; sandbox", "x-content-type-options": "nosniff", "cross-origin-resource-policy": "same-origin", "referrer-policy": "no-referrer" };
 			if (stat.sha256) Object.assign(headers, { etag: etag(stat.sha256), "x-file-sha256": stat.sha256 });
@@ -308,8 +309,8 @@ export function computerRoutes(options: { source?: string } = {}): Route[] {
 			if (path === FILES_ROOT) throw new BadRequestError(`${FILES_ROOT} is a folder`);
 			const body = await ctx.bytes(MAX_UPLOAD_BYTES);
 			// `If-Match` writes only over a file with that hash; `If-None-Match: *` only where there is none. Neither: over whatever is there.
-			const match = etags(ctx.req.headers["if-match"]);
-			const none = etags(ctx.req.headers["if-none-match"]);
+			const match = etags(ctx.header("if-match"));
+			const none = etags(ctx.header("if-none-match"));
 			if (match.length > 1 || (match.length === 1 && !/^[0-9a-f]{64}$/.test(match[0]!))) throw new BadRequestError("If-Match must be one file hash, as the ETag a read gave");
 			if (none.length > 0 && !(none.length === 1 && none[0] === "*")) throw new BadRequestError("If-None-Match must be * on a write");
 			if (match.length > 0 && none.length > 0) throw new BadRequestError("Send If-Match or If-None-Match, not both");

@@ -19,9 +19,9 @@ const WINDOW_MS = 60_000;
 const limitOf = (raw: string | undefined, fallback: number) => (raw === undefined || raw.trim() === "" ? fallback : Number.isInteger(Number(raw)) && Number(raw) >= 0 ? Number(raw) : 0);
 
 /** The caller's address, IPv6 reduced to its /64 so one host cannot spread across its own range. */
-export function clientAddress(req: Ctx["req"], env: Env): string {
-	const forwarded = env.PIM_INGRESS_SECRET ? req.headers["x-pim-client-ip"] : undefined;
-	const raw = String(Array.isArray(forwarded) ? forwarded[0] : (forwarded ?? req.socket.remoteAddress ?? "unknown")).trim();
+export function clientAddress(source: Ctx, env: Env): string {
+	const forwarded = env.PIM_INGRESS_SECRET ? source.header("x-pim-client-ip") : undefined;
+	const raw = String(forwarded ?? source.remoteAddress ?? "unknown").trim();
 	const v4 = raw.replace(/^::ffff:/i, "");
 	if (/^\d+\.\d+\.\d+\.\d+$/.test(v4)) return v4;
 	if (raw.includes(":")) return raw.toLowerCase().split(":").slice(0, 4).join(":");
@@ -61,19 +61,19 @@ export function gateBefore(app: App, env: Env): (ctx: Ctx, route: Route) => Prom
 	const api = limitOf(env.PIM_RATE_API, 600);
 	const publicLimit = limitOf(env.PIM_RATE_PUBLIC, 600);
 	return async (ctx) => {
-		const { req, url } = ctx;
-		const method = req.method ?? "GET";
+		const { url } = ctx;
+		const method = ctx.method;
 		const path = url.pathname;
 		// The Pim answers at its own address only; the app's look and the health probe answer anywhere.
-		if (path !== "/health" && path !== "/api/themes" && path !== "/api/themes.css" && foreignHost(req.headers.host, env) && env.PIM_PUBLIC_URL) {
+		if (path !== "/health" && path !== "/api/themes" && path !== "/api/themes.css" && foreignHost(ctx.header("host"), env) && env.PIM_PUBLIC_URL) {
 			const at = env.PIM_PUBLIC_URL.trim().replace(/\/$/, "");
 			return { status: 421, body: { error: `This Pim is at ${at}`, url: at } };
 		}
 		if ((path.startsWith("/auth/") || path.startsWith("/oauth/")) && method !== "GET" && method !== "OPTIONS") {
-			return (await app.limits.hit("auth", clientAddress(req, env), auth, WINDOW_MS)) ? undefined : tooMany("Too many attempts. Wait a minute and try again.");
+			return (await app.limits.hit("auth", clientAddress(ctx, env), auth, WINDOW_MS)) ? undefined : tooMany("Too many attempts. Wait a minute and try again.");
 		}
 		if (PUBLIC.test(path)) {
-			return (await app.limits.hit("public", clientAddress(req, env), publicLimit, WINDOW_MS)) ? undefined : tooMany("Too many requests. Slow down a little.");
+			return (await app.limits.hit("public", clientAddress(ctx, env), publicLimit, WINDOW_MS)) ? undefined : tooMany("Too many requests. Slow down a little.");
 		}
 		// The MCP endpoint is the API for another assistant: counted per person, like the rest of it.
 		if (path === "/mcp" && method === "POST") {

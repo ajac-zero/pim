@@ -1,6 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
-import { link, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+/**
+ * The filesystem modules, loaded on first use: a bundle that never constructs a `FileObjectStore` (S3 or R2
+ * on a Worker) never imports `node:fs` or `node:path` at runtime, so the store interfaces above stay portable.
+ */
+type FsPromises = typeof import("node:fs/promises");
+type PathModule = typeof import("node:path");
+type LoadedFileStore = { fs: FsPromises; path: PathModule; root: string };
+let filesystem: Promise<{ fsp: FsPromises; path: PathModule }> | undefined;
+const loadFilesystem = () => (filesystem ??= Promise.all([import("node:fs/promises"), import("node:path")]).then(([fsp, path]) => ({ fsp, path })));
 import type { ObjectMetadata, ObjectRange, ObjectStore, ProcessConfig } from "@pim/contracts/platform";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { GetObjectCommand, HeadBucketCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, DeleteObjectCommand, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
@@ -146,7 +153,7 @@ const MAX_SEGMENT = 200;
  * `.o` suffix: an object `a/b` and an object `a/b/c` are the file `a/b.o` and the file `a/b/c.o`, which never collide, and nothing a key says can name a place outside the directory. A segment that is
  * longer than a filesystem allows is replaced by `~` and the SHA-256 of its text, which no encoded segment can equal. A key that is empty, starts with `/`, has an empty, `.` or `..` segment, or has a NUL is refused.
  */
-function pathOf(root: string, key: string): string {
+function pathOf(root: string, key: string, pm: PathModule): string {
 	if (typeof key !== "string" || key === "") throw new InvalidObjectKey(String(key), "it is empty");
 	if (key.includes("\0")) throw new InvalidObjectKey(key, "it has a NUL");
 	if (key.startsWith("/")) throw new InvalidObjectKey(key, "it starts with /");
@@ -157,8 +164,8 @@ function pathOf(root: string, key: string): string {
 		const text = segment.replace(/[^A-Za-z0-9_-]/g, (c) => [...Buffer.from(c)].map((b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`).join(""));
 		return text.length > MAX_SEGMENT ? `~${createHash("sha256").update(segment).digest("hex")}` : text;
 	});
-	const path = join(root, ...encoded.slice(0, -1), `${encoded.at(-1)}${FILE_SUFFIX}`);
-	if (!path.startsWith(root + sep)) throw new InvalidObjectKey(key, "it leaves the store's directory");
+	const path = pm.join(root, ...encoded.slice(0, -1), `${encoded.at(-1)}${FILE_SUFFIX}`);
+	if (!path.startsWith(root + pm.sep)) throw new InvalidObjectKey(key, "it leaves the store's directory");
 	return path;
 }
 
@@ -169,9 +176,18 @@ function pathOf(root: string, key: string): string {
  * Presigned URLs are not supported: Pim hands objects out through the Gate, which checks who may read them, and never gives out a storage address.
  */
 export class FileObjectStore implements ObjectStore {
-	readonly #root: string;
+	readonly #dir: string;
+	#resolved: Promise<LoadedFileStore> | undefined;
 	constructor(dir: string) {
-		this.#root = resolve(dir);
+		this.#dir = dir;
+	}
+
+	/** The filesystem modules and the resolved root, loaded once: nothing here touches `node:fs` until a store is actually used. */
+	#ready(): Promise<LoadedFileStore> {
+		return (this.#resolved ??= (async () => {
+			const { fsp, path } = await loadFilesystem();
+			return { fs: fsp, path, root: path.resolve(this.#dir) };
+		})());
 	}
 
 	async put(key: string, body: Uint8Array, options: { contentType: string }): Promise<ObjectMetadata> {
@@ -190,24 +206,25 @@ export class FileObjectStore implements ObjectStore {
 	}
 
 	/** The directory a key's file lives in must really be inside the store's directory, symlinks resolved: a planted link that points outside refuses the write. */
-	async #assertInside(key: string, dir: string): Promise<void> {
-		const [realDir, realRoot] = await Promise.all([realpath(dir), realpath(this.#root)]);
-		if (realDir !== realRoot && !realDir.startsWith(realRoot + sep)) throw new InvalidObjectKey(key, "its directory resolves outside the object store (a symlink leaves the store)");
+	async #assertInside(key: string, dir: string, fs: FsPromises, pm: PathModule, root: string): Promise<void> {
+		const [realDir, realRoot] = await Promise.all([fs.realpath(dir), fs.realpath(root)]);
+		if (realDir !== realRoot && !realDir.startsWith(realRoot + pm.sep)) throw new InvalidObjectKey(key, "its directory resolves outside the object store (a symlink leaves the store)");
 	}
 
 	async #write(key: string, body: Uint8Array, options: { contentType: string }, exclusive: boolean): Promise<ObjectMetadata | null> {
-		const path = pathOf(this.#root, key);
+		const { fs, path: pm, root } = await this.#ready();
+		const path = pathOf(root, key, pm);
 		const metadata = { key, size: body.length, contentType: options.contentType, etag: `"${createHash("sha256").update(body).digest("hex")}"` };
 		const header = Buffer.from(JSON.stringify({ contentType: metadata.contentType, size: metadata.size, etag: metadata.etag, key }));
 		const length = Buffer.alloc(4);
 		length.writeUInt32BE(header.length);
 		// A delete removes the folders it empties, which can be this one between making it and writing in it; making it again settles that.
 		for (let attempt = 0; ; attempt++) {
-			const temporary = join(dirname(path), `${randomBytes(8).toString("hex")}.tmp`);
+			const temporary = pm.join(pm.dirname(path), `${randomBytes(8).toString("hex")}.tmp`);
 			try {
-				await mkdir(dirname(path), { recursive: true });
-				await this.#assertInside(key, dirname(path));
-				const file = await open(temporary, "wx", 0o600);
+				await fs.mkdir(pm.dirname(path), { recursive: true });
+				await this.#assertInside(key, pm.dirname(path), fs, pm, root);
+				const file = await fs.open(temporary, "wx", 0o600);
 				try {
 					await file.writeFile(length);
 					await file.writeFile(header);
@@ -215,24 +232,24 @@ export class FileObjectStore implements ObjectStore {
 					await file.sync();
 				} catch (error) {
 					await file.close();
-					await unlink(temporary).catch(() => undefined);
+					await fs.unlink(temporary).catch(() => undefined);
 					throw error;
 				}
 				await file.close();
 				if (exclusive) {
 					try {
-						await link(temporary, path);
+						await fs.link(temporary, path);
 					} catch (error) {
-						await unlink(temporary).catch(() => undefined);
+						await fs.unlink(temporary).catch(() => undefined);
 						if ((error as NodeJS.ErrnoException).code === "EEXIST") return null;
 						throw error;
 					}
-					await unlink(temporary);
+					await fs.unlink(temporary);
 				} else {
 					try {
-						await rename(temporary, path);
+						await fs.rename(temporary, path);
 					} catch (error) {
-						await unlink(temporary).catch(() => undefined);
+						await fs.unlink(temporary).catch(() => undefined);
 						throw error;
 					}
 				}
@@ -243,17 +260,18 @@ export class FileObjectStore implements ObjectStore {
 			}
 		}
 		// Makes the rename itself durable; a filesystem that cannot sync a folder keeps its guarantee without it.
-		const folder = await open(dirname(path), "r").catch(() => undefined);
+		const folder = await fs.open(pm.dirname(path), "r").catch(() => undefined);
 		await folder?.sync().catch(() => undefined);
 		await folder?.close().catch(() => undefined);
 		return metadata;
 	}
 
 	async #read(key: string, range?: ObjectRange): Promise<{ metadata: ObjectMetadata; body?: Uint8Array } | null> {
-		const path = pathOf(this.#root, key);
+		const { fs, path: pm, root } = await this.#ready();
+		const path = pathOf(root, key, pm);
 		let file;
 		try {
-			file = await open(path, "r");
+			file = await fs.open(path, "r");
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return null;
 			throw error;
@@ -289,18 +307,19 @@ export class FileObjectStore implements ObjectStore {
 
 	/** Removes the object, and the folders that are left empty; an object that is not there is already deleted. */
 	async delete(key: string): Promise<void> {
-		const path = pathOf(this.#root, key);
+		const { fs, path: pm, root } = await this.#ready();
+		const path = pathOf(root, key, pm);
 		try {
-			await unlink(path);
+			await fs.unlink(path);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
 			return;
 		}
-		for (let folder = dirname(path); folder !== this.#root && folder.startsWith(this.#root + sep); folder = dirname(folder)) {
+		for (let folder = pm.dirname(path); folder !== root && folder.startsWith(root + pm.sep); folder = pm.dirname(folder)) {
 			try {
-				if ((await readdir(folder)).length > 0) break;
-				await rmdir(folder);
+				if ((await fs.readdir(folder)).length > 0) break;
+				await fs.rmdir(folder);
 			} catch {
 				break;
 			}
@@ -317,35 +336,37 @@ export class FileObjectStore implements ObjectStore {
 	 * checked to name the file it was found in, so a renamed or planted file fails the listing instead of being inventoried under a key it does not hold.
 	 */
 	async list(): Promise<ListedObject[]> {
+		const { fs, path: pm, root } = await this.#ready();
 		const out: ListedObject[] = [];
 		const walk = async (dir: string): Promise<void> => {
 			let entries;
 			try {
-				entries = await readdir(dir, { withFileTypes: true });
+				entries = await fs.readdir(dir, { withFileTypes: true });
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 				throw error;
 			}
 			for (const entry of entries) {
-				const full = join(dir, entry.name);
+				const full = pm.join(dir, entry.name);
 				if (entry.isDirectory()) await walk(full);
 				else if (entry.isFile() && entry.name.endsWith(FILE_SUFFIX)) out.push(await this.#listed(full));
 			}
 		};
-		await walk(this.#root);
+		await walk(root);
 		return out.sort((a, b) => (a.key < b.key ? -1 : 1));
 	}
 
 	async #listed(path: string): Promise<ListedObject> {
-		const file = await open(path, "r");
+		const { fs, path: pm, root } = await this.#ready();
+		const file = await fs.open(path, "r");
 		try {
 			const length = Buffer.alloc(4);
 			if ((await file.read(length, 0, 4, 0)).bytesRead !== 4) throw new Error(`Object file ${path} is too short to hold a header`);
 			const header = Buffer.alloc(headerLengthOf(length));
 			if ((await file.read(header, 0, header.length, 4)).bytesRead !== header.length) throw new Error(`Object file ${path} has a truncated header`);
 			const parsed = JSON.parse(header.toString("utf8")) as { contentType: string; size: number; etag: string; key?: string };
-			const key = parsed.key ?? this.#keyOfPath(path);
-			if (pathOf(this.#root, key) !== path) throw new Error(`Object file ${path} does not hold the object its header names (${key})`);
+			const key = parsed.key ?? this.#keyOfPath(root, pm, path);
+			if (pathOf(root, key, pm) !== path) throw new Error(`Object file ${path} does not hold the object its header names (${key})`);
 			return { key, size: parsed.size, contentType: parsed.contentType, etag: parsed.etag };
 		} finally {
 			await file.close();
@@ -353,9 +374,9 @@ export class FileObjectStore implements ObjectStore {
 	}
 
 	/** The key a path encodes, by undoing `pathOf`'s percent-encoding. A `~<sha256>` hashed segment has no original to undo to. */
-	#keyOfPath(path: string): string {
-		const rel = path.slice(this.#root.length + 1);
-		const segments = rel.split(sep);
+	#keyOfPath(root: string, pm: PathModule, path: string): string {
+		const rel = path.slice(root.length + 1);
+		const segments = rel.split(pm.sep);
 		segments[segments.length - 1] = segments.at(-1)!.slice(0, -FILE_SUFFIX.length);
 		const decoded = segments.map((segment) => {
 			if (segment.startsWith("~")) throw new Error(`Object file ${path} has a hashed long segment and its header predates listing support, so its key cannot be recovered; rewrite the object through Pim first`);

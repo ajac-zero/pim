@@ -5,7 +5,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import type { App } from "@pim/app/app";
-import { bearerOf, ok, type Reply, type Route } from "@pim/app/http";
+import { bearerOf, ok, type Ctx, type Reply, type Route } from "@pim/app/http";
 import { principalId } from "@pim/app/authz";
 import type { TranscriptSource } from "@pim/app/sharing";
 import { chatSummary } from "./chat-summary.ts";
@@ -123,8 +123,8 @@ export function forgeAuthenticator(app: App, secure: boolean): Authenticate {
 
 /** `/api/coding/**` and the admin pool routes, on whatever Forge handler the host composed. */
 export function forgeRoutes(handler: Handler): Route[] {
-	const run = async ({ req, origin }: { req: IncomingMessage; origin: string }): Promise<Reply> => {
-		const response = await handler(toRequest(req, origin));
+	const run = async (ctx: Ctx): Promise<Reply> => {
+		const response = await handler(ctx.request ?? toRequest(ctx.req!, ctx.origin));
 		return response ? sendResponse(null as never, response) : { status: 404, body: { error: "not_found" } };
 	};
 	return ["GET", "POST", "PUT", "PATCH", "DELETE"].flatMap((method) => [

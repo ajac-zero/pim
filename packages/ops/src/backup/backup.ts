@@ -42,6 +42,9 @@ const SKIP = new Set(["postmaster.pid", "postmaster.opts", "pg_wal", "pg_replslo
  */
 export async function backupPhysical(input: BackupInput): Promise<BackupManifest> {
 	const out = join(input.outDir, input.backupId);
+	// A backup never replaces one already taken: the directory is the operator's evidence that a point in time was captured, and silently
+	// re-taking it under the same id would rewrite that evidence (and, with `--clean` callers, brace for a restore of the wrong copy).
+	if (await stat(out).then(() => true, () => false)) throw new Error(`Backup output ${out} already exists: refusing to replace it; choose a new backup id`);
 	await rm(out, { recursive: true, force: true });
 	await mkdir(join(out, "pgdata"), { recursive: true });
 	const client = new pg.Client({ connectionString: input.adminUrl });
@@ -112,9 +115,18 @@ export type RestoreInput = {
 	readonly objects: ObjectStore;
 };
 
-/** Lays a base backup down, writes recovery settings that replay archived WAL to the target, and restores the objects, verifying checksums. Returns the manifest. */
+/**
+ * Lays a base backup down, writes recovery settings that replay archived WAL to the target, and restores the objects, verifying checksums. Returns the manifest.
+ * The target must be absent or empty: a restore never empties a directory that already holds a cluster, because the path that mistake
+ * takes (`rm -rf` on a mistyped target) is unrecoverable, while an empty directory is always the operator's real intent here.
+ */
 export async function restorePhysical(input: RestoreInput): Promise<BackupManifest> {
 	const manifest = JSON.parse(await readFile(join(input.backupDir, "manifest.json"), "utf8")) as BackupManifest;
+	const targetEntries = await readdir(input.targetDataDir).catch((error) => {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	});
+	if (targetEntries !== null && targetEntries.length > 0) throw new Error(`Restore target ${input.targetDataDir} is not empty (${targetEntries.length} entr${targetEntries.length === 1 ? "y" : "ies"}): refusing to delete its contents; restore into an absent or empty directory`);
 	await rm(input.targetDataDir, { recursive: true, force: true });
 	await mkdir(input.targetDataDir, { recursive: true, mode: 0o700 });
 	await cp(join(input.backupDir, "pgdata"), input.targetDataDir, { recursive: true });

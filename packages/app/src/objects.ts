@@ -3,7 +3,7 @@ import { mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import type { ObjectMetadata, ObjectRange, ObjectStore, ProcessConfig } from "@pim/contracts/platform";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { GetObjectCommand, HeadBucketCommand, HeadObjectCommand, PutObjectCommand, DeleteObjectCommand, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
+import { GetObjectCommand, HeadBucketCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, DeleteObjectCommand, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
 import { Authorizer } from "./authz.ts";
 import type { Db, Tx } from "./db.ts";
 import { BadRequestError, GoneError, NotFoundError, PimError } from "./errors.ts";
@@ -11,6 +11,15 @@ import type { Principal } from "@pim/contracts/identity";
 import { sniffImage } from "@pim/shared/image";
 
 export { sniffImage } from "@pim/shared/image";
+
+/** One object as a listing reports it: enough to inventory a store and to check a transfer against, without reading any bytes. */
+export interface ListedObject {
+	readonly key: string;
+	readonly size: number;
+	readonly contentType?: string;
+	/** The quoted SHA-256 of the bytes, where the store keeps one (`FileObjectStore`); an S3 etag may be an MD5 or a multipart value instead. */
+	readonly etag?: string;
+}
 
 export class MemoryObjectStore implements ObjectStore {
 	readonly blobs = new Map<string, { body: Uint8Array; contentType: string }>();
@@ -35,6 +44,9 @@ export class MemoryObjectStore implements ObjectStore {
 	}
 	async presign(key: string, options: { method: "GET" | "PUT"; expiresInSeconds: number }) {
 		return `memory://${key}?method=${options.method}&expires=${options.expiresInSeconds}`;
+	}
+	async list(): Promise<ListedObject[]> {
+		return [...this.blobs.entries()].map(([key, b]) => ({ key, size: b.body.length, contentType: b.contentType, etag: this.#meta(key, b.body.length, b.contentType, b.body).etag })).sort((a, b) => (a.key < b.key ? -1 : 1));
 	}
 }
 
@@ -78,6 +90,17 @@ export class S3ObjectStore implements ObjectStore {
 		const command = options.method === "GET" ? new GetObjectCommand({ Bucket: this.bucket, Key: key }) : new PutObjectCommand({ Bucket: this.bucket, Key: key, ...(options.contentType ? { ContentType: options.contentType } : {}) });
 		return getSignedUrl(this.#s3, command, { expiresIn: options.expiresInSeconds });
 	}
+	/** Every key in the bucket, page by page. The content type is not listed by S3, so it is left to each object's `head`. */
+	async list(): Promise<ListedObject[]> {
+		const out: ListedObject[] = [];
+		let token: string | undefined;
+		do {
+			const page = await this.#s3.send(new ListObjectsV2Command({ Bucket: this.bucket, ...(token ? { ContinuationToken: token } : {}) }));
+			for (const entry of page.Contents ?? []) out.push({ key: entry.Key!, size: entry.Size ?? 0, ...(entry.ETag ? { etag: entry.ETag } : {}) });
+			token = page.IsTruncated ? page.NextContinuationToken : undefined;
+		} while (token);
+		return out.sort((a, b) => (a.key < b.key ? -1 : 1));
+	}
 }
 
 /** A key the file store will not turn into a path: one that could leave its directory, or that no filesystem could keep. */
@@ -114,7 +137,7 @@ function pathOf(root: string, key: string): string {
 
 /**
  * Objects as files in a directory, for a Pim that runs on one machine without an S3 service (`PIM_OBJECT_STORE_DIR`). Each object is one file: a 4-byte length, a JSON header
- * (`contentType`, `size`, `etag`) and then the bytes, so the bytes and what describes them are replaced together. A write goes to a temporary file in the same directory, is synced, and is renamed
+ * (`contentType`, `size`, `etag`, and `key` since the migration tooling needed to list a store whose longest segments the path has replaced by a hash) and then the bytes, so the bytes and what describes them are replaced together. A write goes to a temporary file in the same directory, is synced, and is renamed
  * over the object, so a crash leaves the old object or the new one and never half of one. The `etag` is the quoted SHA-256 of the bytes.
  * Presigned URLs are not supported: Pim hands objects out through the Gate, which checks who may read them, and never gives out a storage address.
  */
@@ -127,7 +150,7 @@ export class FileObjectStore implements ObjectStore {
 	async put(key: string, body: Uint8Array, options: { contentType: string }): Promise<ObjectMetadata> {
 		const path = pathOf(this.#root, key);
 		const metadata = { key, size: body.length, contentType: options.contentType, etag: `"${createHash("sha256").update(body).digest("hex")}"` };
-		const header = Buffer.from(JSON.stringify({ contentType: metadata.contentType, size: metadata.size, etag: metadata.etag }));
+		const header = Buffer.from(JSON.stringify({ contentType: metadata.contentType, size: metadata.size, etag: metadata.etag, key }));
 		const length = Buffer.alloc(4);
 		length.writeUInt32BE(header.length);
 		// A delete removes the folders it empties, which can be this one between making it and writing in it; making it again settles that.
@@ -226,6 +249,59 @@ export class FileObjectStore implements ObjectStore {
 
 	async presign(): Promise<string> {
 		throw new Error("A file object store cannot presign: objects are served through the Gate, which checks who may read them. Use an S3 object store (PIM_S3_ENDPOINT) for presigned URLs.");
+	}
+
+	/**
+	 * Every object in the directory, as S3 would list it. A file written before headers carried the key is read back from its path, which reverses the encoding `pathOf` wrote; a hashed
+	 * long segment cannot be reversed, so such a file refuses the listing rather than report a wrong key. Temporary files of interrupted writes are not objects and are skipped. Each key is
+	 * checked to name the file it was found in, so a renamed or planted file fails the listing instead of being inventoried under a key it does not hold.
+	 */
+	async list(): Promise<ListedObject[]> {
+		const out: ListedObject[] = [];
+		const walk = async (dir: string): Promise<void> => {
+			let entries;
+			try {
+				entries = await readdir(dir, { withFileTypes: true });
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+				throw error;
+			}
+			for (const entry of entries) {
+				const full = join(dir, entry.name);
+				if (entry.isDirectory()) await walk(full);
+				else if (entry.isFile() && entry.name.endsWith(FILE_SUFFIX)) out.push(await this.#listed(full));
+			}
+		};
+		await walk(this.#root);
+		return out.sort((a, b) => (a.key < b.key ? -1 : 1));
+	}
+
+	async #listed(path: string): Promise<ListedObject> {
+		const file = await open(path, "r");
+		try {
+			const length = Buffer.alloc(4);
+			if ((await file.read(length, 0, 4, 0)).bytesRead !== 4) throw new Error(`Object file ${path} is too short to hold a header`);
+			const header = Buffer.alloc(length.readUInt32BE());
+			if ((await file.read(header, 0, header.length, 4)).bytesRead !== header.length) throw new Error(`Object file ${path} has a truncated header`);
+			const parsed = JSON.parse(header.toString("utf8")) as { contentType: string; size: number; etag: string; key?: string };
+			const key = parsed.key ?? this.#keyOfPath(path);
+			if (pathOf(this.#root, key) !== path) throw new Error(`Object file ${path} does not hold the object its header names (${key})`);
+			return { key, size: parsed.size, contentType: parsed.contentType, etag: parsed.etag };
+		} finally {
+			await file.close();
+		}
+	}
+
+	/** The key a path encodes, by undoing `pathOf`'s percent-encoding. A `~<sha256>` hashed segment has no original to undo to. */
+	#keyOfPath(path: string): string {
+		const rel = path.slice(this.#root.length + 1);
+		const segments = rel.split(sep);
+		segments[segments.length - 1] = segments.at(-1)!.slice(0, -FILE_SUFFIX.length);
+		const decoded = segments.map((segment) => {
+			if (segment.startsWith("~")) throw new Error(`Object file ${path} has a hashed long segment and its header predates listing support, so its key cannot be recovered; rewrite the object through Pim first`);
+			return Buffer.from(segment.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))), "latin1").toString("utf8");
+		});
+		return decoded.join("/");
 	}
 }
 

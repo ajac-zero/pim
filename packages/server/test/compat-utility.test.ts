@@ -31,10 +31,21 @@ describe("a utility request", () => {
 		expect(JSON.stringify(google.body)).not.toContain("thinking");
 	});
 
-	it("turns thinking off only on an Anthropic-shaped request for a Claude model", () => {
-		const other = buildUtilityRequest({ api: "anthropic", provider: "own:gw", key: "k", model: "gemini-4-hydrogen", url: "https://gw.test/v1/messages" }, NAME_CHAT, "Person: hi");
-		expect(other.body).not.toHaveProperty("thinking");
-		expect(other.body).toMatchObject({ max_tokens: 32 });
+	it("turns thinking off only where the endpoint is known to take it", () => {
+		// A non-Claude model with no reasoning flag, or with an explicit false, is sent no thinking: a gateway fronting another maker's model may refuse it.
+		for (const reasoning of [undefined, false] as const) {
+			const other = buildUtilityRequest({ api: "anthropic", provider: "own:gw", key: "k", model: "gemini-4-hydrogen", url: "https://gw.test/v1/messages", ...(reasoning === undefined ? {} : { reasoning }) }, NAME_CHAT, "Person: hi");
+			expect(other.body).not.toHaveProperty("thinking");
+			expect(other.body).toMatchObject({ max_tokens: 32 });
+		}
+		// The provider's reasoning flag says the endpoint takes Anthropic's thinking parameter for this model, so it is turned off even though it is not Claude:
+		// left on, a reasoning model spends a 32-token cap thinking and answers nothing.
+		const flagged = buildUtilityRequest({ api: "anthropic", provider: "own:gw", key: "k", model: "gemini-4-hydrogen", url: "https://gw.test/v1/messages", reasoning: true }, NAME_CHAT, "Person: hi");
+		expect(flagged.body).toMatchObject({ thinking: { type: "disabled" } });
+		// A Claude model with no flag keeps the old behavior, under either id spelling, and an explicit false turns it off.
+		expect(buildUtilityRequest({ api: "anthropic", provider: "anthropic", key: "k", model: "claude-sonnet-5-5" }, NAME_CHAT, "Person: hi").body).toMatchObject({ thinking: { type: "disabled" } });
+		expect(buildUtilityRequest({ api: "anthropic", provider: "own:gw", key: "k", model: "anthropic/claude-sonnet-5-5", url: "https://gw.test/v1/messages" }, NAME_CHAT, "Person: hi").body).toMatchObject({ thinking: { type: "disabled" } });
+		expect(buildUtilityRequest({ api: "anthropic", provider: "anthropic", key: "k", model: "claude-sonnet-5-5", reasoning: false }, NAME_CHAT, "Person: hi").body).not.toHaveProperty("thinking");
 	});
 });
 
@@ -82,8 +93,8 @@ describe("what a utility response reports used", () => {
 	});
 });
 
-/** A fake App just enough for `runUtility`: the owner's settings by key, and the ledger calls it records. */
-function fakeApp(settings: Record<string, unknown>, recorded: Record<string, unknown>[]) {
+/** A fake App just enough for `runUtility`: the owner's settings by key, the providers it lists, and the ledger calls it records. */
+function fakeApp(settings: Record<string, unknown>, recorded: Record<string, unknown>[], providers: { id: string; config: Record<string, unknown> }[] = []) {
 	return {
 		db: {
 			owner: async (_owner: string, fn: (tx: { query: (sql: string) => Promise<{ rows: { value: unknown }[] }> }) => unknown) =>
@@ -94,7 +105,7 @@ function fakeApp(settings: Record<string, unknown>, recorded: Record<string, unk
 					},
 				}),
 		},
-		providers: { list: async () => [], reveal: async () => null },
+		providers: { list: async () => providers.map((p) => ({ kind: "custom", name: p.id, hasKey: true, fallbackOrder: null, ...p })), reveal: async () => "k" },
 		chatgpt: { access: async () => null },
 		usage: {
 			record: async (_owner: string, call: Record<string, unknown>) => {
@@ -136,5 +147,23 @@ describe("runUtility with the switches", () => {
 		expect(sent?.body).toMatchObject({ model: "claude-sonnet-5-5", max_completion_tokens: 32 });
 		expect(recorded).toHaveLength(1);
 		expect(recorded[0]).toMatchObject({ runKind: "background", task: "nameChat", chatId: "chat-1", provider: "gateway", model: "claude-sonnet-5-5", inputTokens: 60, outputTokens: 5, cacheReadTokens: 40 });
+	});
+
+	it("turns thinking off for an own Anthropic-shaped provider whose model is flagged reasoning", async () => {
+		const recorded: Record<string, unknown>[] = [];
+		let sent: { url: string; body: any } | undefined;
+		vi.stubGlobal(
+			"fetch",
+			async (url: unknown, init?: RequestInit) => {
+				sent = { url: String(url), body: JSON.parse(String(init?.body)) };
+				return new Response(JSON.stringify({ content: [{ type: "thinking", thinking: "…" }, { type: "text", text: "Garden Plan" }], usage: { input_tokens: 10, output_tokens: 3 } }), { headers: { "content-type": "application/json" } });
+			},
+		);
+		const app = fakeApp({ model_utility: { provider: "own:ai-gateway", id: "gemini-4-hydrogen" } }, recorded, [
+			{ id: "own:ai-gateway", config: { api: "anthropic-messages", baseUrl: "https://gw.test", models: [{ id: "gemini-4-hydrogen", reasoning: true }] } },
+		]);
+		expect(await runUtility(app, env, principal, NAME_CHAT, "Person: hi")).toBe("Garden Plan");
+		expect(sent?.url).toBe("https://gw.test/v1/messages");
+		expect(sent?.body).toMatchObject({ model: "gemini-4-hydrogen", max_tokens: 32, thinking: { type: "disabled" } });
 	});
 });

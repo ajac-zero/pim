@@ -70,6 +70,11 @@ export const outpostPoolId = (computerId: string): string => `outpost-${createHa
 /** What a thread is waiting on, as far as anyone honestly knows: capacity (its pool is full), provisioning (its workspace is being made), model or command (a turn is under way; which of the two a harness that does not say leaves `unknown`, never a guess), input (it waits for the person, a login included), or none. */
 export type ThreadWaiting = { kind: "capacity" | "provisioning" | "model" | "command" | "input" | "unknown" | "none" };
 
+/** When a steer reaches the agent: during the turn under way (pi), only as the next turn (a vendor CLI), queued at Amp's remote, starting a new turn now (the thread is between turns), or stopping the turn under way to start now. */
+export type SteerDelivery = "mid-turn" | "next-turn" | "queued-at-remote" | "immediate-new-turn" | "interrupting";
+/** What `steer` queued: whether this call added it, how it will be delivered, and how many steers were already waiting before it. */
+export type SteerResult = { queued: boolean; delivery: SteerDelivery; pendingBefore: number };
+
 /** A thread as a person or an agent reads it: the row without what signs its credentials or says who steps it. `quota` is the harness's latest subscription reading for the person and `lastQuotaDelta` what its last turn consumed of it, both null for a harness with no quota to ask about. */
 export type ThreadView = Omit<ThreadRow, "gatewayNonce" | "leaseHolder"> & { capabilities: ReturnType<typeof capabilitiesOf>; waiting: ThreadWaiting; quota: HarnessQuotaSnapshot | null; lastQuotaDelta: HarnessQuotaDelta | null };
 
@@ -419,21 +424,28 @@ export class Forge {
 	}
 
 	/**
-	 * Sends the thread something to do. A thread between turns starts a new turn with it; one that failed, or waits for the person, goes on with it. During a turn it is read after the current step (pi) or is the next turn (a vendor CLI),
-	 * and with `interrupt` it stops the turn and starts on it at once. An Amp thread can't be cut short: its steer is queued at the remote.
+	 * Sends the thread something to do. A thread between turns starts a new turn with it at once; one that failed, or waits for the person, goes on with it. During a turn, pi reads it after its current step (`mid-turn`), a vendor CLI reads it only as its next turn, after the current turn ends (`next-turn` — a turn can run for hours, so the caller is told plainly rather than left to claim it was read), and `interrupt` stops the turn under way and starts on the steer at once (`interrupting`). An Amp thread can't be cut short: its steer is queued at the remote (`queued-at-remote`).
 	 */
-	async steer(actor: Actor, ref: string, text: string, operationId: string, o: { interrupt?: boolean; expectedComputerId?: string } = {}): Promise<{ queued: boolean }> {
+	async steer(actor: Actor, ref: string, text: string, operationId: string, o: { interrupt?: boolean; expectedComputerId?: string } = {}): Promise<SteerResult> {
 		const t = await this.own(actor, ref);
 		this.assertPlacement(t, o.expectedComputerId);
 		await this.allow(actor, "coding:steer", t);
 		if (t.state === "archived") throw new ForgeError("archived", "This thread is archived");
 		if (t.state === "failed" && t.stateReason === "budget" ) throw new ForgeError("budget_spent", "The thread's budget is spent");
-		const interrupt = o.interrupt === true && capabilitiesOf(t.harness).family !== "remote-orb";
+		const cap = capabilitiesOf(t.harness);
+		const interrupt = o.interrupt === true && cap.family !== "remote-orb";
 		const out = await this.c.store.locked(t.threadId, async (q, cur) => {
-			const queued = await this.c.store.enqueueInbox(q, t.threadId, operationId, "steer", { prompt: text, ...(interrupt && cur.state === "running" ? { interrupt: true } : {}) });
-			if (queued && cur.state === "failed") await this.c.store.setState(q, t.threadId, "idle");
+			const pendingBefore = Number((await q.query<Row>("select count(*)::int as n from pim_forge.forge_inbox where thread_id = $1 and status = 'pending' and kind = 'steer'", [t.threadId])).rows[0]!.n);
+			const running = cur.state === "running";
+			const delivery: SteerDelivery = cap.steer === "queued-at-remote" ? "queued-at-remote" : interrupt && running ? "interrupting" : !running ? "immediate-new-turn" : cap.steer === "mid-turn" ? "mid-turn" : "next-turn";
+			const queued = await this.c.store.enqueueInbox(q, t.threadId, operationId, "steer", { prompt: text, ...(interrupt && running ? { interrupt: true } : {}) });
+			if (queued) {
+				if (cur.state === "failed") await this.c.store.setState(q, t.threadId, "idle");
+				// Visible from the moment it is queued, so the transcript and the page show the person's words (marked queued) instead of nothing until the turn that reads them starts.
+				await this.c.store.appendEvent(q, t.threadId, { kind: "steer.queued", sourceCursor: `steer-queued:${operationId}`, data: { text, operationId, delivery, ...(interrupt && running ? { interrupt: true } : {}) } });
+			}
 			await this.markWorkspaceActive(q, t.threadId);
-			return { queued };
+			return { queued, delivery, pendingBefore };
 		});
 		if (interrupt) {
 			await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
@@ -479,7 +491,7 @@ export class Forge {
 			if (!row) throw new ForgeError("conflict", `Steer ${operationId} isn't uncertain`);
 			const next = `retry-${operationId}-1`;
 			await q.query("update pim_forge.forge_inbox set status = 'done', payload = payload || '{\"superseded\": true}' where thread_id = $1 and operation_id = $2", [t.threadId, operationId]);
-			await this.c.store.enqueueInbox(q, t.threadId, next, "steer", { prompt: row.payload.prompt });
+			if (await this.c.store.enqueueInbox(q, t.threadId, next, "steer", { prompt: row.payload.prompt })) await this.c.store.appendEvent(q, t.threadId, { kind: "steer.queued", sourceCursor: `steer-queued:${next}`, data: { text: row.payload.prompt, operationId: next, delivery: capabilitiesOf(t.harness).steer } });
 			await this.markWorkspaceActive(q, t.threadId);
 			return { operationId: next };
 		});
@@ -522,7 +534,7 @@ export class Forge {
 	 * and not deletion: `steer` or `continueThread` resumes it on the same device. With `text`, the interruption
 	 * and the new instruction land together, as `steer` with `interrupt` does.
 	 */
-	async interrupt(actor: Actor, ref: string, o: { text?: string; operationId?: string; expectedComputerId?: string } = {}): Promise<{ cancelState: ThreadRow["cancelState"]; queued: boolean }> {
+	async interrupt(actor: Actor, ref: string, o: { text?: string; operationId?: string; expectedComputerId?: string } = {}): Promise<{ cancelState: ThreadRow["cancelState"]; queued: boolean; delivery?: SteerDelivery; pendingBefore?: number }> {
 		const t = await this.own(actor, ref);
 		this.assertPlacement(t, o.expectedComputerId);
 		await this.allow(actor, "coding:abort", t);
@@ -530,8 +542,8 @@ export class Forge {
 		const { cancelState } = await this.abort(actor, ref, { expectedComputerId: o.expectedComputerId });
 		if (!o.text) return { cancelState, queued: false };
 		if (!o.operationId) throw new ForgeError("invalid", "Interrupting with text needs an operationId");
-		const { queued } = await this.steer(actor, ref, o.text, o.operationId, { interrupt: true, expectedComputerId: o.expectedComputerId });
-		return { cancelState, queued };
+		const { queued, delivery, pendingBefore } = await this.steer(actor, ref, o.text, o.operationId, { interrupt: true, expectedComputerId: o.expectedComputerId });
+		return { cancelState, queued, delivery, pendingBefore };
 	}
 
 	/**
@@ -655,9 +667,15 @@ export class Forge {
 		return { text: out };
 	}
 
-	/** The thread's messages as the shared transcript shape: its events' ids are their sequence numbers. */
+	/** The thread's messages as the shared transcript shape: its events' ids are their sequence numbers. A steer shows as queued from when it was sent until the turn that reads it records the real user message; from then on that message is the one shown, so the person's words appear once. */
 	private async messages(threadId: string): Promise<TranscriptMessage[]> {
-		const rows = await this.c.store.events(threadId, { kind: "message" });
+		const [messages, queued, delivered] = await Promise.all([
+			this.c.store.events(threadId, { kind: "message" }),
+			this.c.store.events(threadId, { kind: "steer.queued" }),
+			this.c.store.events(threadId, { kind: "steer.delivered" }),
+		]);
+		const read = new Set(delivered.map((e) => String((e.data as { operationId?: unknown } | undefined)?.operationId ?? "")));
+		const rows = [...messages, ...queued.filter((e) => !read.has(String((e.data as { operationId?: unknown } | undefined)?.operationId ?? "")))].sort((a, b) => Number(a.seq) - Number(b.seq));
 		return rows.flatMap((e) => eventMessages(e as never));
 	}
 

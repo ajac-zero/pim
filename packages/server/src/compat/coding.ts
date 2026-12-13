@@ -137,7 +137,7 @@ const entriesOf = (e: { seq: number | string; role: string | null; data: any; at
 					: m.role === "assistant"
 						? { role: "assistant", content: m.parts.flatMap((p): Record<string, unknown>[] => (p.type === "text" ? [{ type: "text", text: p.text }] : p.type === "thinking" ? [{ type: "thinking", thinking: p.text }] : p.type === "tool-call" ? [{ type: "toolCall", id: p.id, name: p.name, arguments: p.arguments ?? {} }] : [])), timestamp: m.timestamp, stopReason: "stop" }
 						: null;
-		return model ? [{ id: m.id === String(e.seq) ? Number(e.seq) : m.id, kind: "pi.message", model: [model] }] : [];
+		return model ? [{ id: m.id === String(e.seq) ? Number(e.seq) : m.id, kind: m.steerQueued ? "steer.queued" : "pi.message", model: [model] }] : [];
 	});
 
 /**
@@ -157,7 +157,8 @@ function follow(forge: Forge, actor: Parameters<Forge["status"]>[0], id: string,
 					const rows = await forge.eventsAfter(actor, id, after, 500);
 					for (const row of rows) {
 						after = Number(row.seq);
-						if (row.kind === "message") entries.push(...entriesOf(row as never));
+						// A queued steer and the user message its delivery writes carry the same entry id (the steer's operation), so the page's fold replaces one with the other instead of showing both.
+						if (row.kind === "message" || row.kind === "steer.queued") entries.push(...entriesOf(row as never));
 					}
 					if (rows.length < 500) return entries;
 				}

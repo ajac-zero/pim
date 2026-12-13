@@ -331,6 +331,8 @@ export type TranscriptMessage = {
 	readonly directReply?: true;
 	/** Who is behind the message's reply, when it is one: kept with it by the server (see `replyProvenance`). */
 	readonly provenance?: Provenance;
+	/** A person's steer that is queued but not yet delivered to the thread: shown as queued until the turn that reads it writes the real user message, which replaces it (never beside it). */
+	readonly steerQueued?: true;
 };
 
 /** What pi puts before a compaction's summary and after it, in the message that carries it. */

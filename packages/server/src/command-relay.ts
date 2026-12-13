@@ -52,6 +52,16 @@ export class CommandRelay {
 		this.#deps = deps;
 	}
 
+	/** Claimed commands deferred on the last pass (e.g., waiting for create_conversation to route the chat). */
+	get deferred(): number {
+		return this.#deferred;
+	}
+
+	/** Commands handed to the runtime and not yet confirmed committed back to the application ledger. */
+	get pendingConfirmations(): number {
+		return this.#handed.size;
+	}
+
 	/** One pass: confirm what pi has taken, then claim and hand over what is queued. Returns how many commands it handed over. */
 	async tick(): Promise<number> {
 		await this.#confirm();

@@ -101,3 +101,15 @@ describe("workerFetch routing", () => {
 		expect(runner.calls).toEqual([]);
 	});
 });
+
+it("serves the web app color themes through workerCompatRoutes", async () => {
+	const listRes = await workerFetch(new Request("https://pim.example/api/themes"), envWith());
+	expect(listRes.status).toBe(200);
+	const list = (await listRes.json()) as { default: string; themes: { id: string }[] };
+	expect(list.themes.length).toBeGreaterThan(0);
+
+	const cssRes = await workerFetch(new Request("https://pim.example/api/themes.css"), envWith());
+	expect(cssRes.status).toBe(200);
+	expect(cssRes.headers.get("content-type")).toContain("text/css");
+	expect((await cssRes.text()).length).toBeGreaterThan(100);
+});

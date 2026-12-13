@@ -347,7 +347,7 @@ suite("workerd end-to-end conformance", () => {
 
 		const byCookie = await call("/api/account");
 		expect(byCookie.status).toBe(200);
-		expect(((await byCookie.json()) as { account: { username: string } }).account.username).toBe("ada");
+		expect(((await byCookie.json()) as { username: string }).username).toBe("ada");
 
 		const made = await jsonCall("/api/tokens", { name: "e2e", scopes: ["api:read", "api:write"] });
 		expect(made.status).toBe(201);
@@ -356,7 +356,7 @@ suite("workerd end-to-end conformance", () => {
 
 		const byBearer = await call("/api/account", {}, "bearer");
 		expect(byBearer.status, await byBearer.clone().text()).toBe(200);
-		expect(((await byBearer.json()) as { account: { username: string } }).account.username).toBe("ada");
+		expect(((await byBearer.json()) as { username: string }).username).toBe("ada");
 	});
 
 	it("round-trips an object through the Worker's object store", async () => {

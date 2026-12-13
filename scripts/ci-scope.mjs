@@ -38,7 +38,7 @@ const PROSE = [/^README\.md$/, /^LICENSE$/, /^AGENTS\.md$/, /^docs\/.+/, /\.md$/
  */
 export const DECLARED_INPUTS = {
 	// The deployment checks read the Compose and Kubernetes files, the Caddyfile and the Dockerfiles (all of deploy/), the development preview and the backup scripts; the Langfuse checks run the smoke script.
-	"packages/ops": ["deploy", "docs/operations.md", "scripts/dev/preview.mjs", "scripts/backup", "scripts/langfuse-smoke.mjs", "scripts/langfuse-qualify.sh"],
+	"packages/ops": ["deploy", "docs/operations.md", "scripts/dev/preview.mjs", "scripts/backup", "scripts/quickstart", "scripts/langfuse-smoke.mjs", "scripts/langfuse-qualify.sh"],
 	// The deploy-agent end-to-end test spawns services/deploy-broker/src/main.js from the repository root rather than via a relative import.
 	"packages/server": ["services/deploy-broker"],
 };

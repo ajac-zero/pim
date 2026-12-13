@@ -1,9 +1,11 @@
 #!/bin/sh
 # Writes deploy/quickstart/.env from env.example with every CHANGE_ME replaced by a fresh random value, once: an existing .env is never overwritten, because its keys open what is already
 # stored (PIM_KEK_K1 above all) and every browser's push subscription is bound to the VAPID public key. Then it prints what to run.
-# It also writes runtime.env beside it: .env with the three operator database passwords (superuser, migrator, pim_all_login as a
-# standalone variable) removed. Only the pim service reads runtime.env, so a compromised app process never holds credentials for
-# logins more powerful than its own; PostgreSQL and the one-shot migrator keep their own scoped environment in compose.yaml.
+# It also writes runtime.env beside it: .env with the operator database passwords (superuser, migrator, pim_all_login as a
+# standalone variable) removed — and, for an external managed database (compose.external.yaml), PIM_MIGRATOR_DATABASE_URL and
+# EXTERNAL_PG_ADMIN_URL too, so the long-lived pim process holds only its own pooled login. Only the pim service reads
+# runtime.env, so a compromised app process never holds credentials for logins more powerful than its own; PostgreSQL and the
+# one-shot migrator keep their own scoped environment in compose.yaml / compose.external.yaml.
 #
 #   ./init.sh http://localhost:8088                 # a trial on this machine: plain HTTP on 127.0.0.1:8088 (a browser treats localhost as secure, so passkeys work)
 #   ./init.sh https://pim.example.com               # a VPS whose DNS points here and whose ports 80 and 443 are open: Caddy gets the certificate
@@ -34,7 +36,7 @@ write_runtime_env() {
 	# Write beside runtime.env, force mode 600 on the new file, then rename over it: refreshing an existing
 	# runtime.env with looser permissions would otherwise keep them, because umask only applies at creation.
 	tmp="runtime.env.tmp.$$"
-	{ echo "# Derived by init.sh from .env for the pim service only: the operator database passwords are removed (see init.sh). Do not edit; edit .env and re-run init.sh."; grep -v -E '^[[:space:]]*(export[[:space:]]+)?(POSTGRES_SUPERUSER_PASSWORD|PIM_MIGRATOR_DB_PASSWORD|PIM_ALL_DB_PASSWORD)=' .env || true; } > "$tmp"
+	{ echo "# Derived by init.sh from .env for the pim service only: the operator database passwords are removed (see init.sh). Do not edit; edit .env and re-run init.sh."; grep -v -E '^[[:space:]]*(export[[:space:]]+)?(POSTGRES_SUPERUSER_PASSWORD|PIM_MIGRATOR_DB_PASSWORD|PIM_ALL_DB_PASSWORD|PIM_MIGRATOR_DATABASE_URL|EXTERNAL_PG_ADMIN_URL)=' .env || true; } > "$tmp"
 	chmod 600 "$tmp"
 	mv "$tmp" runtime.env
 }

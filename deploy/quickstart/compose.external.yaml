@@ -1,0 +1,120 @@
+# Pim quickstart on external persistence: the same four pieces as compose.yaml (caddy, pim, web, and the one-shot
+# migrator), but PostgreSQL and the object store are managed services the operator provides — no local `postgres`
+# container and no local object volume. For a managed PostgreSQL such as Neon (through its PgBouncer transaction-pooling
+# `-pooler` endpoint for `pim`, and its direct endpoint for the migrator) and S3-compatible storage such as Cloudflare R2.
+#
+#   ./init.sh http://localhost:8088          # as for the local quickstart, then set the external values in .env (below)
+#   sh bootstrap-external-pg.sh              # once, as the database owner, to create Pim's roles (idempotent)
+#   docker compose -f compose.external.yaml up -d
+#
+# `.env` carries, beside the quickstart's own secrets (image, ingress secret, PIM_KEK_K1, ...):
+#   PIM_DATABASE_URL            the pooled endpoint (Neon: the `-pooler` host), the login `pim_all_login` uses
+#   PIM_MIGRATOR_DATABASE_URL   the direct (unpooled) endpoint, `pim_migrator` only — session-level advisory locks in
+#                               the migrations cannot run through transaction pooling, so the migrator never shares it
+#   PIM_S3_ENDPOINT             the S3-compatible endpoint (R2: https://<account-id>.r2.cloudflarestorage.com)
+#   PIM_S3_BUCKET, PIM_S3_REGION (R2: `auto`), PIM_S3_ACCESS_KEY, PIM_S3_SECRET_KEY
+# `init.sh` derives runtime.env from .env for the `pim` service alone, with PIM_MIGRATOR_DATABASE_URL (and
+# EXTERNAL_PG_ADMIN_URL, if set for the bootstrap) removed: the long-lived process holds only its own pooled login and
+# its bucket keys, never the migrator's direct URL or an admin password. Re-run `./init.sh` after editing .env to
+# refresh runtime.env, exactly as for the local stack.
+
+name: pim-quickstart
+
+x-pim: &pim
+  image: ${PIM_IMAGE:?set PIM_IMAGE in .env (run ./init.sh)}
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  networks: [internal]
+
+services:
+  # TLS or plain HTTP, and the one place that decides which paths are the backend's — identical to compose.yaml.
+  caddy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    # init.sh sets these: ports 80 and 443 for a host name, 127.0.0.1:8088 (and an unused 8443) for a trial on this machine.
+    ports: ["${PIM_HTTP_PORT_MAP:-80:80}", "${PIM_HTTPS_PORT_MAP:-443:443}", "${PIM_HTTPS_PORT_MAP:-443:443}/udp"]
+    environment:
+      PIM_DOMAIN: ${PIM_DOMAIN:?set PIM_DOMAIN in .env (run ./init.sh)}
+      PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [internal, edge]
+    depends_on:
+      pim: { condition: service_healthy }
+      web: { condition: service_healthy }
+
+  # Applies the SQL migrations as the schema's owner and exits, over the direct (unpooled) endpoint; `pim` starts after
+  # it succeeds. Only this service holds PIM_MIGRATOR_DATABASE_URL.
+  migrator:
+    <<: *pim
+    restart: "no"
+    command: ["migrate"]
+    environment:
+      PIM_DATABASE_URL: ${PIM_MIGRATOR_DATABASE_URL:?set PIM_MIGRATOR_DATABASE_URL in .env (the direct, unpooled endpoint)}
+
+  # Every backend role in one process, as in compose.yaml, against the pooled endpoint and the external bucket — both
+  # arrive through runtime.env (derived by init.sh from .env). There is no PIM_OBJECT_STORE_DIR and no object volume:
+  # `loadProcessConfig` refuses a deployment that names both a directory and S3, and objects live in the bucket.
+  pim:
+    <<: *pim
+    command: ["all-in-one"]
+    env_file: [runtime.env]
+    environment:
+      PIM_ROLE: all-in-one
+      PIM_PUBLIC_URL: ${PIM_PUBLIC_URL:?set PIM_PUBLIC_URL in .env (run ./init.sh)}
+      PIM_HTTP_PORT: "8080"
+      PIM_METRICS_PORT: "9464"
+      PIM_KEK_CURRENT: ${PIM_KEK_CURRENT:-k1}
+      PIM_KEK_k1: ${PIM_KEK_K1:?}
+      # The proxy sets the client address and this secret on every request; the process answers only requests that carry it.
+      PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+      # One process holds every pool, so each is kept small, as in compose.yaml. Behind a transaction pooler these are
+      # client-side connections to PgBouncer, not server connections.
+      PIM_POOL_FOREGROUND_MAX: "10"
+      PIM_POOL_RUNTIME_MAX: "10"
+      PIM_POOL_TOOLS_MAX: "4"
+      PIM_POOL_FORGE_MAX: "4"
+      PIM_POOL_MAINTENANCE_MAX: "2"
+    # A stop gives the Runner time to hand its work back before it is killed.
+    stop_grace_period: 120s
+    depends_on:
+      migrator: { condition: service_completed_successfully }
+    healthcheck:
+      # The image is node:*-slim, which has no wget or curl.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 30s
+
+  # The web app, on its own image — identical to compose.yaml.
+  web:
+    image: ${PIM_WEB_IMAGE:-ghcr.io/ajac-zero/pim-web:stable}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+    environment: { PIM_HTTP_PORT: "8080" }
+    volumes: [pim-web:/web-releases]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+
+networks:
+  edge: {}
+  internal: {}
+
+volumes:
+  pim-web: {}
+  caddy-data: {}
+  caddy-config: {}

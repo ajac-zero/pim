@@ -62,7 +62,7 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 
 	/** The services this object holds its sockets over. Tests substitute their own. */
 	protected createRuntime(): RelayRuntime {
-		const pool = workerPool(this.env);
+		const pool = workerPool(this.env, { name: "live-relay" });
 		const pulse = new LocalPulse();
 		const secure = publicUrlOf(this.env).startsWith("https:");
 		const hub = new LiveHub(new LogStore(pool), pulse, new AppLiveIdentity(pool, secure), new LiveAuthorizer());

@@ -23,7 +23,8 @@ import { buildWorker } from "./support/build.ts";
  * runs it against PostgreSQL 17 and MinIO services.
  */
 const adminUrl = process.env.PIM_WORKERD_E2E_DATABASE_URL ?? process.env.PIM_V2_PG_URL;
-if (!adminUrl && process.env.PIM_V2_REQUIRE_INFRA) throw new Error("a PostgreSQL URL is required here (PIM_V2_REQUIRE_INFRA is set) but neither PIM_WORKERD_E2E_DATABASE_URL nor PIM_V2_PG_URL is set");
+// The Workerd smoke job sets PIM_WORKERD_E2E_REQUIRED so a missing database fails loudly there instead of skipping; the packages job (which sets PIM_V2_REQUIRE_INFRA for other packages) simply skips this suite.
+if (!adminUrl && process.env.PIM_WORKERD_E2E_REQUIRED) throw new Error("a PostgreSQL URL is required here (PIM_WORKERD_E2E_REQUIRED is set) but neither PIM_WORKERD_E2E_DATABASE_URL nor PIM_V2_PG_URL is set");
 const s3Endpoint = process.env.PIM_S3_ENDPOINT;
 const s3Bucket = process.env.PIM_WORKERD_E2E_BUCKET ?? process.env.PIM_S3_BUCKET ?? "pim-objects-e2e";
 const ingress = "e2e-ingress-secret";

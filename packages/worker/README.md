@@ -47,12 +47,14 @@ are unchanged.
   option; on Node it keeps its worker-thread default.
 - `src/env.ts` — bindings and variables: `DB` (Hyperdrive) or `PIM_DATABASE_URL`,
   `OBJECTS` (R2) or `PIM_S3_*`, `PIM_PUBLIC_URL`, `PIM_INGRESS_SECRET`, and the
-  `PIM_KEK_*` keys. There is no connection reuse: every checkout is a fresh `pg`
-  client, ended on release, and a drained object closes any still open before it
-  sleeps. In workerd a client reused after its first transaction never answers its
-  next `BEGIN`, and checkouts queue behind a pool pulse that never comes (both proven
-  against a real PostgreSQL by the conformance test below), so the Neon pooler or
-  Hyperdrive absorbs a connection per checkout instead.
+  `PIM_KEK_*` keys. The pool is our own (`WorkerPgPool` in `env.ts`), not `pg`'s,
+  and it pools nothing: every checkout is a fresh `pg` client, ended on release
+  (with one retry when the connection itself fails). In workerd a client reused for
+  a second transaction never answers its next `BEGIN`, and `pg`'s pool additionally
+  queues checkouts behind a pulse that never comes — both proven against a real
+  PostgreSQL by the conformance test below. The Neon pooler or Hyperdrive absorbs a
+  connection per checkout. A drained object closes any still open before it sleeps,
+  so Neon can suspend.
 
 ## Running
 

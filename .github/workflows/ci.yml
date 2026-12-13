@@ -343,6 +343,7 @@ jobs:
           PIM_S3_SECRET_KEY: pimrootpassword123
           PIM_S3_BUCKET: pim-objects-e2e
           PIM_V2_REQUIRE_INFRA: "1"
+          PIM_WORKERD_E2E_REQUIRED: "1"
 
   # The one required check. It always runs, and fails if `changes` failed or if any job fails, is cancelled, or was selected and did not succeed.
   ci:

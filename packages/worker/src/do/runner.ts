@@ -63,7 +63,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	protected createRunner(): Promise<DrainableRunner> {
 		if (!this.#starting) {
 			this.#starting = (async (): Promise<DrainableRunner> => {
-				const pool = workerPool(this.env);
+				const pool = workerPool(this.env, { name: "runner" });
 				const db = new RuntimeDb(pool);
 				const { app } = runtimeOf(this.env);
 				const bus = liveRelayBusOf(this.env);
@@ -122,7 +122,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 
 	/** Projects every committed outbox row, announcing each commit to the relay object. */
 	protected async project(): Promise<number> {
-		const pool = workerPool(this.env);
+		const pool = workerPool(this.env, { name: "runner" });
 		const pulse = new LiveRelayPulse(liveRelayPost(this.env));
 		const projector = new Projector(pool, { pulse, source: combineSources(runtimeOutboxSource(pool), forgeOutboxSource(pool), chatFeedSource(pool)) });
 		return projector.drainAll();
@@ -130,7 +130,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 
 	/** Hands admitted commands to the runtime inboxes until none hand over. Returns how many were handed. */
 	protected async relayCommands(): Promise<number> {
-		const pool = workerPool(this.env);
+		const pool = workerPool(this.env, { name: "runner" });
 		const db = new RuntimeDb(pool);
 		const inbox = new PartitionInbox(db);
 		const relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: "worker-runner", onError: (e) => console.error("relay", e) });
@@ -154,7 +154,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 
 	/** Ends the tasks whose runs have settled, until none are open. */
 	protected async settle(): Promise<boolean> {
-		const pool = workerPool(this.env);
+		const pool = workerPool(this.env, { name: "runner" });
 		const { app } = runtimeOf(this.env);
 		const options = { pool, db: new RuntimeDb(pool), app, onError: (e: unknown) => console.error("task settler", e) };
 		let more = false;
@@ -203,7 +203,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			await wakeObject(this.env, this.env.MAINTENANCE, "maintenance", "/wake");
 			// Only a drained Runner is stopped: one whose residents are still running stays up for the retry alarm, never stopped mid-turn.
 			if ((this.#runner?.residents.length ?? 0) === 0) await this.#shutdownRunner().catch((error) => console.error("runner shutdown", error));
-			await closeWorkerPools().catch(() => undefined);
+			await closeWorkerPools("runner").catch(() => undefined);
 			return summary;
 		})().finally(() => {
 			this.#draining = undefined;

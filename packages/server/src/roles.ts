@@ -292,7 +292,9 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 			},
 		);
 	}
-	const host_ = hooks.harnessOptions ? undefined : createAgentHost({ db, env, crypto, app, forge, relay: relayBus, providers: hooks.providers, fetch: hooks.fetch, ...(hooks.codemodeLimits ? { codemodeLimits: hooks.codemodeLimits } : {}), ...(chatgptFromEnv(env) ? { chatgpt: { ...chatgptFromEnv(env), ...(env.PIM_CHATGPT_BASE_URL ? { baseUrl: env.PIM_CHATGPT_BASE_URL } : {}) } } : {}), ...(env.PIM_PROVIDER_COOLDOWN_MS ? { cooldowns: { transientMs: Number(env.PIM_PROVIDER_COOLDOWN_MS) } } : {}), stallMs: { ...(env.PIM_MODEL_STALL_MS ? { stream: Number(env.PIM_MODEL_STALL_MS) } : {}), ...(env.PIM_TOOL_TIMEOUT_MS ? { tool: Number(env.PIM_TOOL_TIMEOUT_MS) } : {}) } });
+	// The Runner is built after the host, but a promoted fallback is applied to a resident conversation only while a run is under way, by which time the Runner exists.
+	const runnerRef: { runner?: Runner } = {};
+	const host_ = hooks.harnessOptions ? undefined : createAgentHost({ db, env, crypto, app, forge, relay: relayBus, providers: hooks.providers, fetch: hooks.fetch, ...(hooks.codemodeLimits ? { codemodeLimits: hooks.codemodeLimits } : {}), ...(chatgptFromEnv(env) ? { chatgpt: { ...chatgptFromEnv(env), ...(env.PIM_CHATGPT_BASE_URL ? { baseUrl: env.PIM_CHATGPT_BASE_URL } : {}) } } : {}), ...(env.PIM_PROVIDER_COOLDOWN_MS ? { cooldowns: { transientMs: Number(env.PIM_PROVIDER_COOLDOWN_MS) } } : {}), stallMs: { ...(env.PIM_MODEL_STALL_MS ? { stream: Number(env.PIM_MODEL_STALL_MS) } : {}), ...(env.PIM_TOOL_TIMEOUT_MS ? { tool: Number(env.PIM_TOOL_TIMEOUT_MS) } : {}) }, applyPromotedModel: (ownerId, conversationId, model, thinkingLevel) => runnerRef.runner?.configureAgentModel(ownerId, conversationId, model, thinkingLevel).then(() => {}, () => {}) });
 	// While nobody is in a chat, what was said in it is kept as a memory (`./memory-nap.ts`); it needs the host's model catalog and the application's services.
 	const stopNap = host_ && app ? startMemoryNap({ pool: runtimePool, db, app, complete: host_.complete, env, onError: (error) => console.error("memory nap", error) }) : undefined;
 	const runner = new Runner({
@@ -313,6 +315,7 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 		},
 		onReport: (error) => console.error("runner", error),
 	});
+	runnerRef.runner = runner;
 	const relay = new CommandRelay({ pool: runtimePool, db, inbox: runner.inbox, directory: runner.directory, holder: holderId, onError: (e) => console.error("relay", e) });
 	metrics.leasesHeld.collect(() => metrics.leasesHeld.set(runner.residents.length, { service: "runner" }));
 	const settler = app ? startTaskSettler({ pool: runtimePool, db, app, onError: (e) => console.error("task settler", e) }) : undefined;

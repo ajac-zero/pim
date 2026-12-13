@@ -30,11 +30,11 @@ it("is one short line the screen reader reads as a note, with its icon left out 
 it("names both models of a fallback, and words one that was unavailable differently from one that stalled", () => {
   const { rerender } = render(<ModelSwitchNotice notice={fallback} />);
   expect(screen.getByRole("note").textContent).toBe(
-    "gemini-4-neon stalled twice; continuing with gpt-6.1-sol for the rest of this turn",
+    "gemini-4-neon stalled twice; continuing with gpt-6.1-sol for the rest of this chat",
   );
   rerender(<ModelSwitchNotice notice={{ ...fallback, cause: "failed" }} />);
   expect(screen.getByRole("note").textContent).toBe(
-    "gemini-4-neon wasn't available; continuing with gpt-6.1-sol for the rest of this turn",
+    "gemini-4-neon wasn't available; continuing with gpt-6.1-sol for the rest of this chat",
   );
 });
 
@@ -44,9 +44,9 @@ it("is worded in Spanish too, with the same models", () => {
     "a dejó de responder; se lo pide una vez más",
   );
   expect(t("modelStalledNotice", { from: "a", to: "b" })).toBe(
-    "a se detuvo dos veces; se continúa con b el resto de este turno",
+    "a se detuvo dos veces; se continúa con b el resto de este chat",
   );
   expect(t("modelFailedNotice", { from: "a", to: "b" })).toBe(
-    "a no estaba disponible; se continúa con b el resto de este turno",
+    "a no estaba disponible; se continúa con b el resto de este chat",
   );
 });

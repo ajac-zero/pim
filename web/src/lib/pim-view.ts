@@ -613,7 +613,7 @@ export function projectMessage(message: Message, key: string): ThreadEntry[] {
 function modelNoticeText(notice: ModelNotice): string {
   if (notice.kind === "retry")
     return `${notice.model} stopped responding; trying it once more`;
-  return `${notice.from} ${notice.cause === "stalled" ? "stalled twice" : "wasn't available"}; continuing with ${notice.to} for the rest of this turn`;
+  return `${notice.from} ${notice.cause === "stalled" ? "stalled twice" : "wasn't available"}; continuing with ${notice.to} for the rest of this chat`;
 }
 
 export function projectEntry(entry: EntryRecord): ThreadEntry[] {

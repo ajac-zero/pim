@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -238,6 +238,112 @@ describe("FileObjectStore", () => {
 		await expect(store.put("o/blocked", data, { contentType: "text/plain" })).rejects.toThrow();
 		expect(tree(dir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
 		expect(tree(dir).sort()).toEqual(["o/race.o"]);
+		rmSync(parent, { recursive: true });
+	});
+
+	it("lists every object with its metadata, including keys the path encoding and the long-segment hash would hide", async () => {
+		const { parent, dir, store } = fresh();
+		const keys = ["o_ada/plain", "o_ada/with space/and-dash.txt", "o_ada/a.o", `o_ada/${"x".repeat(401)}`, "o_bob/created/second"];
+		for (const [i, key] of keys.entries()) await store.put(key, new Uint8Array([i, i]), { contentType: "text/plain" });
+		// A leftover temporary file of an interrupted write is not an object.
+		writeFileSync(join(dir, "o_ada", "dead.tmp"), "partial");
+		const listed = await store.list();
+		expect(listed.map((o) => o.key)).toEqual([...keys].sort());
+		expect(listed.find((o) => o.key.startsWith("o_ada/with"))).toMatchObject({ size: 2, contentType: "text/plain" });
+		expect(listed.find((o) => o.key === keys[3])?.etag).toBe(`"${sha(new Uint8Array([3, 3]))}"`);
+		// The memory store lists the same way.
+		const memory = new MemoryObjectStore();
+		await memory.put("o/a", new Uint8Array([9]), { contentType: "text/plain" });
+		expect(await memory.list()).toMatchObject([{ key: "o/a", size: 1, contentType: "text/plain" }]);
+		rmSync(parent, { recursive: true });
+	});
+
+	it("lists an object written before headers carried the key, and refuses one whose hashed segment it cannot recover", async () => {
+		const { parent, dir, store } = fresh();
+		const rewriteWithoutKey = (key: string) => {
+			const path = join(dir, ...key.split("/").slice(0, -1).map((s) => s.replace(/[^A-Za-z0-9_-]/g, (c) => [...Buffer.from(c)].map((b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`).join(""))), `${key.split("/").at(-1)!.replace(/[^A-Za-z0-9_-]/g, (c) => [...Buffer.from(c)].map((b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`).join(""))}.o`);
+			const bytes = readFileSync(path);
+			const headerLength = bytes.readUInt32BE(0);
+			const header = JSON.parse(bytes.subarray(4, 4 + headerLength).toString("utf8")) as Record<string, unknown>;
+			delete header.key;
+			const json = Buffer.from(JSON.stringify(header));
+			const length = Buffer.alloc(4);
+			length.writeUInt32BE(json.length);
+			writeFileSync(path, Buffer.concat([length, json, bytes.subarray(4 + headerLength)]));
+			return path;
+		};
+		await store.put("o_ada/legacy.txt", new Uint8Array([1]), { contentType: "text/plain" });
+		rewriteWithoutKey("o_ada/legacy.txt");
+		expect((await store.list()).map((o) => o.key)).toEqual(["o_ada/legacy.txt"]);
+		const longKey = `o_ada/${"y".repeat(401)}`;
+		await store.put(longKey, new Uint8Array([2]), { contentType: "text/plain" });
+		// The hashed file's exact name is its segment's hash; find it rather than recompute the encoding here.
+		const hashed = readdirSync(join(dir, "o_ada")).find((n) => n.startsWith("~"));
+		expect(hashed).toBeTruthy();
+		const path = join(dir, "o_ada", hashed!);
+		const bytes = readFileSync(path);
+		const headerLength = bytes.readUInt32BE(0);
+		const header = JSON.parse(bytes.subarray(4, 4 + headerLength).toString("utf8")) as Record<string, unknown>;
+		delete header.key;
+		const json = Buffer.from(JSON.stringify(header));
+		const length = Buffer.alloc(4);
+		length.writeUInt32BE(json.length);
+		writeFileSync(path, Buffer.concat([length, json, bytes.subarray(4 + headerLength)]));
+		await expect(store.list()).rejects.toThrow(/hashed long segment/);
+		rmSync(parent, { recursive: true });
+	});
+
+	it("refuses to list a file planted under an object's name", async () => {
+		const { parent, dir, store } = fresh();
+		await store.put("o_ada/real", new Uint8Array([1]), { contentType: "text/plain" });
+		mkdirSync(join(dir, "o_bob"), { recursive: true });
+		// The same bytes under another key's name: the header says o_ada/real, the path says o_bob/planted.
+		writeFileSync(join(dir, "o_bob", "planted.o"), readFileSync(join(dir, "o_ada", "real.o")));
+		await expect(store.list()).rejects.toThrow(/does not hold the object/);
+		rmSync(parent, { recursive: true });
+	});
+
+	it("lists an S3 bucket's keys with their sizes", async () => {
+		await s3Store.put("o_listtest/a.txt", new Uint8Array([1, 2, 3]), { contentType: "text/plain" });
+		await s3Store.put("o_listtest/nested/b.txt", new Uint8Array([4]), { contentType: "text/plain" });
+		const mine = (await s3Store.list()).filter((o) => o.key.startsWith("o_listtest/"));
+		expect(mine).toMatchObject([
+			{ key: "o_listtest/a.txt", size: 3 },
+			{ key: "o_listtest/nested/b.txt", size: 1 },
+		]);
+	});
+
+	it("refuses a header that declares more than a well-formed object can carry, instead of allocating it", async () => {
+		const { parent, dir, store } = fresh();
+		await store.put("o_ada/a", new Uint8Array([1]), { contentType: "text/plain" });
+		const path = join(dir, "o_ada", "a.o");
+		const bytes = readFileSync(path);
+		bytes.writeUInt32BE(0xffffffff, 0);
+		writeFileSync(path, bytes);
+		await expect(store.get("o_ada/a")).rejects.toThrow(/refusing to allocate/);
+		await expect(store.list()).rejects.toThrow(/refusing to allocate/);
+		rmSync(parent, { recursive: true });
+	});
+
+	it("remembers an exclusive put: the first writer wins and the second changes nothing", async () => {
+		const { parent, store } = fresh();
+		expect(await store.putExclusive("o_ada/a", new Uint8Array([1]), { contentType: "text/plain" })).toBe(true);
+		expect(await store.putExclusive("o_ada/a", new Uint8Array([2]), { contentType: "text/plain" })).toBe(false);
+		expect([...(await store.get("o_ada/a"))!.body]).toEqual([1]);
+		const memory = new MemoryObjectStore();
+		expect(await memory.putExclusive("o/a", new Uint8Array([1]), { contentType: "text/plain" })).toBe(true);
+		expect(await memory.putExclusive("o/a", new Uint8Array([2]), { contentType: "text/plain" })).toBe(false);
+		rmSync(parent, { recursive: true });
+	});
+
+	it("refuses a write whose directory escapes the store through a symlink", async () => {
+		const { parent, dir, store } = fresh();
+		const outside = mkdtempSync(join(tmpdir(), "pim-file-outside-"));
+		mkdirSync(join(dir, "o_ada"), { recursive: true });
+		symlinkSync(outside, join(dir, "o_ada", "link"), "dir");
+		await expect(store.put("o_ada/link/evil.txt", new Uint8Array([1]), { contentType: "text/plain" })).rejects.toBeInstanceOf(InvalidObjectKey);
+		expect(readdirSync(outside)).toEqual([]);
+		rmSync(outside, { recursive: true, force: true });
 		rmSync(parent, { recursive: true });
 	});
 

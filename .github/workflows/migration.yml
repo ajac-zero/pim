@@ -1,0 +1,55 @@
+name: Migration rehearsal
+
+# The logical half of the Compose-to-Quickstart move (docs/operations.md, "Leaving the Compose stack for the Quickstart"):
+# a pg_dump from a Compose-shaped source restored with pg_restore into a fresh cluster holding only the Quickstart init
+# script's roles, then migrated and verified as pim_all_login. It needs real PostgreSQL server+client binaries of one
+# major version, which the embedded test packages do not ship (they carry a server only), so this job installs the
+# distro PostgreSQL the server jobs already use and runs the rehearsal's logical carrier against it. The physical
+# carrier runs in the root tests of the CI workflow. No paths filter, as everywhere in this repository: a workflow
+# that does not start leaves its check pending forever.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: migration-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  logical:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: packages/runtime/scripts/ensure-postgres.sh
+      - run: node --import tsx ../../scripts/migration/rehearse.mjs --carrier logical
+        working-directory: packages/server
+      # The negative case: one flipped byte near the end of the dump must fail the restore (zero exit required, single
+      # transaction), never report success on a half-landed database.
+      - name: logical carrier refuses a corrupt dump
+        env:
+          REHEARSE_CORRUPT_DUMP: "1"
+        run: |
+          code=0
+          node --import tsx ../../scripts/migration/rehearse.mjs --carrier logical > /tmp/corrupt-dump.json 2>/tmp/corrupt-dump.err || code=$?
+          test "$code" != "0"
+          grep -q '"failedCheck":"logical_restore_clean"' /tmp/corrupt-dump.json
+        working-directory: packages/server
+      # The exact commands the runbook gives operators must resolve from the packaged server image: built here from this
+      # checkout, run with no repository mounted, against no database (zero-argument preflight is incomplete, exit 2).
+      - name: migration CLI resolves inside the packaged server image
+        run: |
+          docker build -f deploy/Dockerfile.server -t pim-migration-packaged .
+          code=0
+          docker run --rm --entrypoint node pim-migration-packaged --import tsx /app/scripts/backup/migrate.mjs preflight > /tmp/packaged-preflight.json || code=$?
+          test "$code" = "2"
+          grep -q '"verdict": "incomplete"' /tmp/packaged-preflight.json
+          code=0
+          docker run --rm --entrypoint node pim-migration-packaged --import tsx /app/scripts/backup/migrate.mjs transfer-objects --from mirror:/tmp/in-a --to file:/tmp/out-b 2> /tmp/packaged-transfer.err || code=$?
+          test "$code" = "1"
+          grep -q '"code":"database_required"' /tmp/packaged-transfer.err

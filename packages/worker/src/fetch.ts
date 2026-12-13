@@ -59,8 +59,10 @@ export async function workerFetch(request: Request, env: WorkerEnv, ctx?: Worker
 		const body = (await request.json().catch(() => ({}))) as { ownerId?: string; said?: never };
 		if (typeof body.ownerId === "string" && body.said) runtimeOf(env).pulse.hearSay(body.ownerId, body.said);
 		response = json({ ok: true });
-	} else if (url.pathname.startsWith("/snapshot/")) {
-		response = await liveFetchSnapshot(runtimeOf(env).hub, runtimeOf(env).pool, request);
+	} else if (url.pathname.startsWith("/snapshot/") || url.pathname.startsWith("/api/snapshot/")) {
+		// The web app reads `/api/snapshot/...`; the Node deployments' ingress strips the `/api`, which a Worker has no ingress to do.
+		const snapshotRequest = url.pathname.startsWith("/api/") ? new Request(new URL(url.pathname.slice(4) + url.search, url), request) : request;
+		response = await liveFetchSnapshot(runtimeOf(env).hub, runtimeOf(env).pool, snapshotRequest);
 	} else {
 		response = await gateOf(env)(request);
 	}

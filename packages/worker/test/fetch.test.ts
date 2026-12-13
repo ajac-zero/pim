@@ -74,6 +74,14 @@ describe("workerFetch routing", () => {
 		expect(await res.json()).toEqual({ error: "Unavailable" });
 	});
 
+	it("routes /api/snapshot reads, as the web app calls them, to the live snapshot handler too", async () => {
+		for (const path of ["/api/snapshot/sidebar?limit=5", "/api/snapshot/chat/abc"]) {
+			const res = await workerFetch(new Request(`http://localhost${path}`, { headers: { cookie: "pim_session=x" } }), envWith());
+			expect(res.status, path).toBe(500);
+			expect(await res.json()).toEqual({ error: "Unavailable" });
+		}
+	});
+
 	it("wakes the Runner and Maintenance objects after a successful mutating request, through waitUntil", async () => {
 		const runner = new RecordingStub();
 		const maintenance = new RecordingStub();

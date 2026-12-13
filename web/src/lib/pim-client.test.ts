@@ -2,6 +2,10 @@ import type { AgentEvent, EntryRecord } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pim } from "~/lib/pim-api";
 import { PimClient } from "~/lib/pim-client";
+import {
+  resetServerGeneration,
+  setServerGeneration,
+} from "~/lib/server-capabilities";
 
 /** A browser WebSocket the test plays the server of. Closing it says nothing, as a half-open socket's doesn't. */
 class FakeSocket extends EventTarget {
@@ -93,6 +97,8 @@ let page: { visibilityState: string } & EventTarget;
 
 beforeEach(() => {
   vi.useFakeTimers();
+  // These tests play a v1 server; the generation is settled before any chat opens.
+  setServerGeneration("v1");
   FakeSocket.all = [];
   page = Object.assign(new EventTarget(), { visibilityState: "visible" });
   vi.stubGlobal("WebSocket", FakeSocket);
@@ -105,6 +111,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  resetServerGeneration();
 });
 
 describe("the live connection", () => {

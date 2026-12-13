@@ -54,6 +54,13 @@ export const databaseUrlOf = (env: WorkerEnv): string => {
  * Hyperdrive in front of PostgreSQL absorbs a connection per checkout, and a quiet
  * isolate holds none at all. The retry covers a connection refused or stalled while
  * a neighbouring Durable Object is starting its own drain beside this checkout.
+ *
+ * Hyperdrive MUST be configured with `--caching-disabled true` for Pim: the Worker
+ * runs tenant transactions that set transaction-local config (`pim.owner_id`,
+ * `pim.lookup`) and read their own writes; Hyperdrive query caching could serve a
+ * cached result from another tenant's transaction or one that predates a commit in
+ * the same request. The pooler absorbs the per-checkout connect cost, so caching
+ * buys nothing here.
  */
 class WorkerPgPool extends pg.Pool {
 	readonly #live = new Set<pg.Client>();

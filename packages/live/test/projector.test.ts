@@ -412,4 +412,21 @@ live("projections over PostgreSQL", () => {
 		expect(await projector.rebuild(ADA)).toBe(3);
 		expect((await transcriptPage(db.pool, ADA, C1)).messages.map((m) => m.id)).toEqual(["11", "12"]);
 	});
+
+	it("removes a deleted chat from the sidebar and transcript projections, and says so in the log", async () => {
+		await outbox.entry(P1, ADA, C1, user(10, "hello"));
+		await outbox.commit(P1, ADA, C1, "chat.meta", { title: "Greeting", updatedAt: 5 });
+		await new Projector(db.pool).drainAll();
+		expect((await views()).sidebar.map((row) => row.chat_id)).toEqual([C1]);
+		expect((await sidebarPage(db.pool, ADA)).sessions.map((s) => s.chatId)).toEqual([C1]);
+
+		await outbox.commit(P1, ADA, C1, "chat.deleted", {});
+		await new Projector(db.pool).drainAll();
+		const after = await views();
+		expect(after.sidebar).toEqual([]);
+		expect(after.transcript).toEqual([]);
+		expect((await sidebarPage(db.pool, ADA)).sessions).toEqual([]);
+		const log = (await db.admin.query("SELECT topic, event_kind, payload FROM pim_projection.live_event_log WHERE event_kind = 'sidebar.deleted'")).rows;
+		expect(log).toEqual([{ topic: "sidebar", event_kind: "sidebar.deleted", payload: { chatId: C1 } }]);
+	});
 });

@@ -152,6 +152,44 @@ describe("LiveRelayDO", () => {
 		expect(hints).toEqual([{ ownerId: "owner-1", cursor: "p:s:1" }]);
 	});
 
+	it("restores a hibernated socket's subscriptions before delivering an internal pulse", async () => {
+		const ctx = new FakeDOContext();
+		const fakes = fakesOf();
+		const id = "sock-live-subs";
+		const sealed = await sealString(
+			cryptoKey,
+			JSON.stringify({ kind: "live", principal, subscriptions: [{ topic: "sidebar", cursor: "p:1:4" }, { topic: "chat:c1" }] }),
+			`live-relay:${id}`,
+		);
+		await ctx.storage.put(`attach:${id}`, sealed);
+		const socket = new FakeWebSocket();
+		ctx.acceptWebSocket(socket, [`t-${id}`]);
+		const hints: unknown[] = [];
+		fakes.pulse.subscribe("owner-1", "sidebar", (hint) => void hints.push(hint));
+
+		// A fresh object over the same context, woken straight by a pulse post (no frame from the socket first).
+		const relay = new TestLiveRelayDO(ctx, {}, fakes);
+		const accepted = await relay.fetch(
+			new Request("http://relay/internal/pulse", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ topic: "sidebar", hint: { ownerId: "owner-1", cursor: "p:1:5" } }) }),
+		);
+		expect(accepted.status).toBe(200);
+		// The subscriptions were replayed onto the restored connection before the hint was published.
+		expect(fakes.liveFrames).toEqual([
+			JSON.stringify({ type: "subscribe", topic: "sidebar", cursor: "p:1:4" }),
+			JSON.stringify({ type: "subscribe", topic: "chat:c1" }),
+		]);
+		expect(hints).toEqual([{ ownerId: "owner-1", cursor: "p:1:5" }]);
+	});
+
+	it("refuses a v1 socket upgrade instead of accepting it as a Live connection", async () => {
+		const ctx = new FakeDOContext();
+		const fakes = fakesOf();
+		const relay = new TestLiveRelayDO(ctx, {}, fakes);
+		const refused = await relay.fetch(new Request("http://relay/api/ws?session=s1", { headers: { upgrade: "websocket" } }));
+		expect(refused.status).toBe(400);
+		expect(fakes.liveFrames).toEqual([]);
+	});
+
 	it("seals what it stores so a stored record opens only with the same key and context", async () => {
 		const sealed = await sealString(cryptoKey, "secret", "live-relay:x");
 		await expect(openString(cryptoKey, sealed, "live-relay:x")).resolves.toBe("secret");

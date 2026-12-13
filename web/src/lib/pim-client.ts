@@ -19,6 +19,7 @@ import {
 import { type PimOsOpen, parsePimOsOpen, pimOsAction } from "~/lib/pimos-links";
 import {
   onServerGeneration,
+  probeServer,
   serverGeneration,
 } from "~/lib/server-capabilities";
 import { type V2Chat, type V2Handlers, V2Link } from "~/lib/v2-link";
@@ -91,6 +92,8 @@ export type ClientHandlers = {
   loadSidebar?: V2Handlers["loadSidebar"];
   /** Pim v2: a chat's line in the sidebar changed. */
   onSidebarSummary?: V2Handlers["onSidebarSummary"];
+  /** Pim v2: a chat was deleted and leaves the sidebar. */
+  onSidebarDeleted?: V2Handlers["onSidebarDeleted"];
   onCodingSummary?: () => void;
   /** Pim v2: access ended. */
   onUnauthorized?: () => void;
@@ -214,6 +217,7 @@ export class PimClient {
             sessions: [],
           },
         onSidebarSummary: (row) => this.handlers.onSidebarSummary?.(row),
+        onSidebarDeleted: (chatId) => this.handlers.onSidebarDeleted?.(chatId),
         onCodingSummary: () => this.handlers.onCodingSummary?.(),
         onUnauthorized: () => this.handlers.onUnauthorized?.(),
         onNotice: (kind, data) => this.#notice(kind, data),
@@ -262,6 +266,9 @@ export class PimClient {
     this.#sidebarLive = on;
     if (serverGeneration() === "v2") this.#v2Link().followSidebar(on);
   }
+
+  /** The session the last `open` asked for, so a probe resolving late opens only what is still wanted. */
+  #openIntent: string | null = null;
 
   /** Pim v2: a chat's snapshot or a live update arrived: it shows at once, whatever the socket is doing. */
   #chatArrived(chat: V2Chat) {
@@ -412,7 +419,25 @@ export class PimClient {
   /** Follows `session`, dropping whatever was followed before. */
   open(session: string) {
     this.#listen();
+    this.#openIntent = session;
     if (serverGeneration() === "v2") return this.#openV2(session);
+    if (serverGeneration() === "unknown") {
+      // Not yet known whether this Pim speaks v1 or v2: opening the v1 socket now would hand a v2
+      // server a chat socket it cannot serve (it waits, times out, and reconnects). Ask first; the
+      // generation listener (or this continuation, if the probe decided nothing) opens the right way.
+      void probeServer().then(() => {
+        if (this.#openIntent !== session) return;
+        if (serverGeneration() === "v2") this.#openV2(session);
+        else if (serverGeneration() === "v1") this.#openV1(session);
+        else if (!this.#v2Following) this.#openV1(session);
+      });
+      return;
+    }
+    return this.#openV1(session);
+  }
+
+  /** The v1 path of `open`: one socket to the chat's own session. */
+  #openV1(session: string) {
     if (this.#state.session === session && this.#socket) return;
     // The chat left behind starts to age: it can be warmed again at once.
     if (this.#state.session) this.#warmed.delete(this.#state.session);
@@ -464,6 +489,7 @@ export class PimClient {
   }
 
   close() {
+    this.#openIntent = null;
     if (this.#retry) clearTimeout(this.#retry);
     this.#retry = null;
     this.#drop();

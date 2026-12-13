@@ -41,17 +41,42 @@ describe("Db statement timeout", () => {
 			await tx.query("SELECT 1");
 		});
 		expect(queries[0]?.text).toBe("BEGIN");
-		expect(queries[1]).toEqual({ text: "SELECT set_config('statement_timeout', $1, true)", values: ["7500ms"] });
+		expect(queries[1]).toEqual({
+			text: "SELECT set_config('pim.owner_id', $1, true), set_config('pim.lookup', $2, true), set_config('statement_timeout', $3, true)",
+			values: ["o_ada", "", "7500ms"],
+		});
 		expect(queries.at(-1)?.text).toBe("COMMIT");
+	});
+
+	it("folds owner, lookup and timeout into one round trip, not one per setting", async () => {
+		const { pool, queries } = fakePool();
+		const db = new Db(pool, 7_500);
+		await db.owner("o_ada", async () => undefined, "key-1");
+		const settings = queries.filter((q) => q.text.includes("set_config"));
+		expect(settings).toEqual([
+			{
+				text: "SELECT set_config('pim.owner_id', $1, true), set_config('pim.lookup', $2, true), set_config('statement_timeout', $3, true)",
+				values: ["o_ada", "key-1", "7500ms"],
+			},
+		]);
+		// BEGIN, the one settings query, COMMIT: no round trip per setting against a remote database.
+		expect(queries.map((q) => q.text)).toEqual(["BEGIN", settings[0]!.text, "COMMIT"]);
 	});
 
 	it("takes the timeout from the pool's client-side query_timeout when none is given, and sets none when it is zero", async () => {
 		const timed = fakePool(2_500);
 		await new Db(timed.pool).anonymous(async () => undefined);
-		expect(timed.queries[1]).toEqual({ text: "SELECT set_config('statement_timeout', $1, true)", values: ["2500ms"] });
+		expect(timed.queries[1]).toEqual({
+			text: "SELECT set_config('pim.owner_id', $1, true), set_config('pim.lookup', $2, true), set_config('statement_timeout', $3, true)",
+			values: ["", "", "2500ms"],
+		});
 
 		const untimed = fakePool();
 		await new Db(untimed.pool).anonymous(async () => undefined);
-		expect(untimed.queries.map((q) => q.text)).not.toContain("SELECT set_config('statement_timeout', $1, true)");
+		expect(untimed.queries.map((q) => q.text).join("\n")).not.toContain("statement_timeout");
+		expect(untimed.queries[1]).toEqual({
+			text: "SELECT set_config('pim.owner_id', $1, true), set_config('pim.lookup', $2, true)",
+			values: ["", ""],
+		});
 	});
 });

@@ -323,6 +323,11 @@ function usePimEvents() {
         queryClient.setQueryData(["sessions"], sessions);
         return { liveCursor, sessions };
       },
+      onSidebarDeleted: (chatId) => {
+        queryClient.setQueryData<Session[]>(["sessions"], (list) =>
+          (list ?? []).filter((session) => session.id !== chatId),
+        );
+      },
       onSidebarSummary: (row) => {
         queryClient.setQueryData<Session[]>(["sessions"], (list) =>
           upsertSession(list, sessionOf(row)),

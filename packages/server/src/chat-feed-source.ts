@@ -38,7 +38,7 @@ export function chatFeedSource(pool: Pool): OutboxSource {
 			const { rows } = await pool.query<FeedRow>("SELECT * FROM pim_app.live_chat_feed($1, $2, $3)", [ownerId, after, limit]);
 			return rows.map((row): CommitUnit => {
 				const commitSeq = BigInt(row.owner_seq);
-				// A chat that was deleted is no row of the sidebar: its announcement only moves the watermark.
+				// A deleted (or vanished) chat is announced as a deletion, so a projection that still holds its row removes it instead of leaving a ghost the sidebar keeps offering.
 				const listed = row.found && !row.deleted;
 				const events: RuntimeOutboxEvent[] = listed
 					? [{
@@ -52,7 +52,17 @@ export function chatFeedSource(pool: Pool): OutboxSource {
 						payload: { title: row.title, unread: row.unread, ...(row.updated_at ? { updatedAt: row.updated_at.getTime() } : {}), summary: chatSummary(row) },
 						committedAt: row.announced_at.toISOString(),
 					}]
-					: [];
+					: [{
+						partitionId: partitionId as PartitionId,
+						commitSeq,
+						projectionVersion: version,
+						ownerId: owner,
+						publicChatId: row.chat_id as PublicChatId,
+						conversationId: 0,
+						eventKind: "chat.deleted",
+						payload: {},
+						committedAt: row.announced_at.toISOString(),
+					}];
 				return { commitSeq, committedAt: row.announced_at, events };
 			});
 		},

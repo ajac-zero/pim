@@ -163,8 +163,8 @@ describe("Amp: a remote orb Forge adopts and never restarts", () => {
 		const w = s.worker({ orbs: () => orb });
 		await w.step(id);
 		const h = orb.started[0]!.threadId;
-		await s.forge.steer(ada, id, "use tabs", "st-1");
-		await s.forge.steer(ada, id, "use tabs", "st-1");
+		expect(await s.forge.steer(ada, id, "use tabs", "st-1")).toMatchObject({ queued: true, delivery: "queued-at-remote" });
+		expect(await s.forge.steer(ada, id, "use tabs", "st-1")).toMatchObject({ queued: false, delivery: "queued-at-remote" });
 		await w.step(id);
 		await w.step(id);
 		expect(orb.queued(h)).toEqual(["use tabs"]);
@@ -173,6 +173,13 @@ describe("Amp: a remote orb Forge adopts and never restarts", () => {
 		await w.step(id);
 		const external = await s.pool.query("select count(*) c from pim_forge.forge_events where thread_id = $1 and data ->> 'external' = 'true'", [id]);
 		expect(Number(external.rows[0].c)).toBe(0);
+		// Delivered: the words appear once, as an ordinary user message, no longer queued.
+		const delivered = await s.pool.query("select count(*) c from pim_forge.forge_events where thread_id = $1 and kind = 'steer.delivered' and data ->> 'operationId' = 'st-1'", [id]);
+		expect(Number(delivered.rows[0].c)).toBe(1);
+		const page = await s.forge.transcriptPage(ada, id, { role: "user", limit: 50 });
+		const shown = page.messages.filter((m) => m.text === "use tabs");
+		expect(shown).toHaveLength(1);
+		expect(shown[0]!.queued).toBeUndefined();
 	});
 
 	it("mirrors image and video attachments into Objects once", async () => {

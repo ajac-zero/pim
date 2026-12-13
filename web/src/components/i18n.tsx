@@ -2213,7 +2213,9 @@ const translations = {
     codingSteer: "Steer the thread",
     codingSteerPlaceholder: "Tell the coding agent what to do next…",
     codingSteerPlaceholderWorking:
-      "Steer the coding agent: joins after its current step…",
+      "Steer the coding agent: a harness that can't take it mid-turn reads it when this turn ends…",
+    codingSteerQueued:
+      "Queued — the agent reads this when its current turn ends.",
     codingSend: "Send",
     codingBudgetSpent:
       "It spent its budget. Continue it with a bigger budget first.",
@@ -4453,7 +4455,9 @@ const translations = {
     codingSteer: "Guiar el hilo",
     codingSteerPlaceholder: "Dile al agente de programación qué hacer ahora…",
     codingSteerPlaceholderWorking:
-      "Guía al agente de programación: se suma tras su paso actual…",
+      "Guía al agente de programación: si no puede recibirlo a mitad del turno, lo leerá al terminar…",
+    codingSteerQueued:
+      "En cola: el agente lo leerá cuando termine su turno actual.",
     codingSend: "Enviar",
     codingBudgetSpent:
       "Gastó su presupuesto. Primero continúalo con un presupuesto mayor.",

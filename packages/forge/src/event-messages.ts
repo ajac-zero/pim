@@ -2,7 +2,7 @@
 // thread's messages are recorded as Amp sends them, with their tool steps in `data.parts` (a call in the assistant's message, its result in the user message that follows).
 import type { MessagePart, TranscriptMessage } from "@pim/shared/transcript";
 
-type Row = { seq: any; role: any; data?: any; at: any };
+type Row = { seq: any; kind?: any; role: any; data?: any; at: any };
 
 const object = (value: unknown): Record<string, unknown> => (value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {});
 const args = (value: unknown): Record<string, unknown> => object(value);
@@ -38,11 +38,18 @@ function results(d: Record<string, unknown>): { id: string; name: string; text: 
 	return found;
 }
 
-/** The transcript messages of one recorded message event: the message itself, then each tool result it carries as a message of role `tool` (the result's own id after the event's). */
+/** The transcript messages of one recorded message event: the message itself, then each tool result it carries as a message of role `tool` (the result's own id after the event's). A queued steer reads as the person's message, marked queued under its operation's id; its delivery writes no message of its own, because the turn that reads it records the real user message. */
 export function eventMessages(e: Row): TranscriptMessage[] {
 	const d = object(e.data);
 	const timestamp = new Date(e.at).getTime();
-	const id = String(e.seq);
+	if (e.kind === "steer.queued") {
+		const text = typeof d.text === "string" ? d.text : "";
+		if (!text) return [];
+		return [{ id: typeof d.operationId === "string" && d.operationId ? `steer:${d.operationId}` : String(e.seq), role: "user", parts: [{ type: "text", text }], timestamp, steerQueued: true }];
+	}
+	if (e.kind === "steer.delivered") return [];
+	// A person's message is named by the operation that carried it, the same id its queued row had, so the two are one message however they arrive (the transcript route or the live stream).
+	const id = e.role === "user" && typeof d.operationId === "string" && d.operationId ? `steer:${d.operationId}` : String(e.seq);
 	if (e.role === "tool") {
 		return [{ id, role: "tool", timestamp, parts: [{ type: "tool-result", id: String(d.toolCallId ?? ""), name: String(d.name ?? "tool"), content: [{ type: "text", text: String(d.text ?? "") }], error: d.isError === true }] }];
 	}

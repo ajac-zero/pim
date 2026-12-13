@@ -2504,13 +2504,21 @@ function Transcript({
 }
 
 function Row({ row }: { row: TranscriptRow }) {
+  const { t } = useI18n();
   switch (row.kind) {
     case "task":
     case "steer":
       return (
-        <UserMessage
-          item={{ type: "message", role: "user", content: row.text }}
-        />
+        <>
+          <UserMessage
+            item={{ type: "message", role: "user", content: row.text }}
+          />
+          {row.kind === "steer" && row.queued && (
+            <p className="mt-1 text-[13px] text-muted-foreground">
+              {t("codingSteerQueued")}
+            </p>
+          )}
+        </>
       );
     case "text":
       return (

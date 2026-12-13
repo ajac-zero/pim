@@ -119,12 +119,14 @@ describe("pi on pi-durable and PostgreSQL", () => {
 		const { threadId } = await s.forge.start(ada, startReq("pi-steer", { harness: "pi" }));
 		const running = worker().step(threadId);
 		for (let i = 0; i < 200 && !ran.some((a) => a.join(" ").includes("sleepy two")); i++) await new Promise((r) => setTimeout(r, 25));
-		await s.forge.steer(ada, threadId, "also add tests", "pi-steer-1");
+		expect(await s.forge.steer(ada, threadId, "also add tests", "pi-steer-1")).toMatchObject({ queued: true, delivery: "mid-turn" });
 		await running;
 		expect(faux.getPendingResponseCount()).toBe(0);
 		const events = (await s.forge.transcript(ada, threadId)).events;
 		expect(events.filter((e) => e.role === "user").map((e) => e.data.text)).toEqual(["Fix the login bug", "also add tests"]);
 		expect((await s.pool.query("select status from pim_forge.forge_inbox where thread_id = $1 and operation_id = 'pi-steer-1'", [threadId])).rows[0]!.status).toBe("done");
+		const delivered = await s.pool.query("select data from pim_forge.forge_events where thread_id = $1 and kind = 'steer.delivered'", [threadId]);
+		expect(delivered.rows.map((r) => r.data)).toEqual([expect.objectContaining({ operationId: "pi-steer-1", via: "mid-turn" })]);
 		// One turn, not two.
 		expect((await s.pool.query("select count(*) c from pim_forge.forge_harness_runs where thread_id = $1", [threadId])).rows[0]!.c).toBe("1");
 	});

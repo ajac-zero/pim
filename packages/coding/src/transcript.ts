@@ -22,11 +22,12 @@ export const OUTPUT_LINE_CHARS = 2_000;
 /** How much of one message `coding_inspect` (view transcript_output) shows at once. */
 export const OUTPUT_CHARS = 30_000;
 
-/** A message as a page shows it: its id, for reading it whole, and text cut to what fits. */
+/** A message as a page shows it: its id, for reading it whole, and text cut to what fits. A steer still waiting for its turn carries `queued`, so a reader can tell it apart from one the agent has read. */
 export type PagedTranscriptMessage = {
 	readonly id: string;
 	readonly role: TranscriptMessage["role"];
 	readonly text: string;
+	readonly queued?: true;
 };
 
 /** A page of a transcript: what it shows, how many messages there are in all, and where the next page starts when there is one. */
@@ -86,7 +87,7 @@ export function pageTranscript(messages: readonly TranscriptMessage[], want: { o
 		return { id: message.id, role: message.role, text: cut(text, want.summary ? SUMMARY_CHARS : MESSAGE_CHARS) };
 	});
 	return {
-		messages: shown,
+		messages: shown.map((message, i) => (page[i]!.steerQueued ? { ...message, queued: true as const } : message)),
 		total: ofRole.length,
 		...(tail ? { offset } : {}),
 		...(offset + page.length < ofRole.length ? { next_offset: offset + page.length } : {}),

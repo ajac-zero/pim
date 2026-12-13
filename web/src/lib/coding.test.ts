@@ -10,7 +10,9 @@ import {
   EMPTY_LIVE,
   inlineSpans,
   type LiveTranscript,
+  mergeMessages,
   ndjson,
+  projectCodingEntries,
   reduceLive,
   splitSuggestedReplies,
   startInput,
@@ -177,6 +179,67 @@ describe("the live transcript", () => {
       kind: "steer",
       text: "Only touch src/date.ts",
     });
+  });
+
+  it("shows a steer the agent has not read yet as queued, and it becomes an ordinary steer once delivered", () => {
+    const base = fold([snapshot([task, call])]).messages;
+    const queued = {
+      id: "steer:op-1",
+      role: "user" as const,
+      timestamp: 2,
+      steerQueued: true as const,
+      parts: [{ type: "text" as const, text: "Only touch src/date.ts" }],
+    };
+    const waiting = transcriptRows([...base, queued]);
+    expect(waiting.at(-1)).toMatchObject({
+      kind: "steer",
+      text: "Only touch src/date.ts",
+      queued: true,
+    });
+    // Delivered: the transcript route gives the real user message instead, an ordinary steer row.
+    const delivered = {
+      id: "4",
+      role: "user" as const,
+      timestamp: 3,
+      parts: [{ type: "text" as const, text: "Only touch src/date.ts" }],
+    };
+    const read = transcriptRows([...base, delivered]);
+    expect(read.at(-1)).toMatchObject({
+      kind: "steer",
+      text: "Only touch src/date.ts",
+    });
+    expect((read.at(-1) as { queued?: boolean }).queued).toBeUndefined();
+    expect(read.filter((row) => row.kind === "task")).toHaveLength(1);
+  });
+
+  it("replaces a queued steer's live entry with its delivered message, under the same id", () => {
+    const queuedEntry = {
+      id: "steer:op-1",
+      conversationId: "c",
+      kind: "steer.queued",
+      model: [
+        { role: "user", content: "Only touch src/date.ts", timestamp: 2 },
+      ],
+    } as unknown as EntryRecord;
+    const deliveredEntry = {
+      id: "steer:op-1",
+      conversationId: "c",
+      kind: "pi.message",
+      model: [
+        { role: "user", content: "Only touch src/date.ts", timestamp: 3 },
+      ],
+    } as unknown as EntryRecord;
+    const queued = projectCodingEntries([queuedEntry]);
+    expect(queued).toMatchObject([
+      { id: "steer:op-1", role: "user", steerQueued: true },
+    ]);
+    const merged = mergeMessages(
+      queued,
+      projectCodingEntries([deliveredEntry]),
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({ id: "steer:op-1", role: "user" });
+    expect(merged[0]?.steerQueued).toBeUndefined();
   });
 
   it("shows a budget stop as a notice", () => {

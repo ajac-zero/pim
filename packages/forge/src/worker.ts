@@ -1245,6 +1245,8 @@ export class ForgeWorker {
 			await store.appendEvent(q, threadId, { kind: "thread.turn_started", data: { operationId: item.operationId, harness: t.harness } });
 			// An input that is tried again (the harness was busy, or the thread failed before its turn and was continued) reaches here once for each try; its message is written once, under a cursor of its own.
 			if (item.payload?.prompt && !item.operationId.startsWith("resume-") && !item.operationId.startsWith("retry-")) await store.appendEvent(q, threadId, { kind: "message", role: "user", sourceCursor: `user:${item.operationId}`, data: { text: item.payload.prompt, operationId: item.operationId } });
+			// The turn has the steer's words now: its queued row in the transcript gives way to the user message above (or, for a retried steer, to this record alone).
+			if (item.kind === "steer" && item.payload?.prompt) await store.appendEvent(q, threadId, { kind: "steer.delivered", sourceCursor: `steer-delivered:${item.operationId}`, data: { operationId: item.operationId, text: item.payload.prompt } });
 			return { thread: t, sessionId: (session?.session_id as string | undefined) ?? null };
 		});
 		if (!prep) return true;
@@ -1313,6 +1315,7 @@ export class ForgeWorker {
 				store.fenced(threadId, epoch, async (q) => {
 					await q.query("update pim_forge.forge_inbox set status = 'done' where thread_id = $1 and operation_id = $2", [threadId, operationId]);
 					await store.appendEvent(q, threadId, { kind: "message", role: "user", data: { text, operationId, steeredMidTurn: true } });
+					await store.appendEvent(q, threadId, { kind: "steer.delivered", sourceCursor: `steer-delivered:${operationId}`, data: { operationId, text, via: "mid-turn" } });
 				}),
 		};
 	}
@@ -1728,6 +1731,7 @@ export class ForgeWorker {
 				// Amp's own copy of the message may have been mirrored already (a steer settled by the remote's transcript): it is the record, and Pim's own would show the message twice.
 				const mirrored = (await q.query<Row>("select 1 from pim_forge.forge_events e where e.thread_id = $1 and e.kind = 'message' and e.role = 'user' and e.source_cursor like 'orb:%' and btrim(e.data ->> 'text') = btrim($2) and e.at >= (select i.created_at from pim_forge.forge_inbox i where i.thread_id = $1 and i.operation_id = $3) limit 1", [thread.threadId, String(item.payload.prompt), item.operation_id])).rows.length > 0;
 				if (!mirrored) await store.appendEvent(q, thread.threadId, { kind: "message", role: "user", data: { text: item.payload.prompt, operationId: item.operation_id, sentByPim: true } });
+				if (item.kind === "steer") await store.appendEvent(q, thread.threadId, { kind: "steer.delivered", sourceCursor: `steer-delivered:${item.operation_id}`, data: { operationId: item.operation_id, text: item.payload.prompt, via: "remote" } });
 				await store.patch(q, thread.threadId, { orb: { ...(thread.orb as object), turn: item.operation_id } as never });
 			});
 		const markUncertain = (item: Row, why: string) =>

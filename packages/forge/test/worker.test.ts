@@ -54,7 +54,7 @@ describe("sandbox harness turns", () => {
 		expect(first[0]?.data).toMatchObject({ text: "First answer", suggestedReplies: ["Ship it", "Add tests"] });
 
 		// A steer resumes the vendor session; the same operation id twice is one turn.
-		await s.forge.steer(ada, threadId, "now add tests", `steer-${harness}`);
+		expect(await s.forge.steer(ada, threadId, "now add tests", `steer-${harness}`)).toEqual({ queued: true, delivery: "immediate-new-turn", pendingBefore: 0 });
 		await s.forge.steer(ada, threadId, "now add tests", `steer-${harness}`);
 		await w.step(threadId);
 		expect(port.calls).toHaveLength(2);
@@ -625,7 +625,8 @@ describe("stopping, keeping and retrying turns", () => {
 		const w = s.worker({ turns: { "claude-code": port } });
 		const running = w.step(threadId);
 		await waitUntil(async () => port.calls.length === 1);
-		await s.forge.steer(ada, threadId, "do this instead", `int-steer-${n}`, { interrupt: true });
+		const steered = await s.forge.steer(ada, threadId, "do this instead", `int-steer-${n}`, { interrupt: true });
+		expect(steered).toEqual({ queued: true, delivery: "interrupting", pendingBefore: 0 });
 		await running;
 		expect(port.calls).toHaveLength(2);
 		expect(port.calls[1]!.prompt).toContain("do this instead");
@@ -634,6 +635,52 @@ describe("stopping, keeping and retrying turns", () => {
 		const wakes = (await s.pool.query("select dedupe_key from pim_forge.forge_outbox where topic = 'wake' and thread_id = $1", [threadId])).rows.map((r) => r.dedupe_key);
 		expect(wakes).toEqual([`coding:${threadId}:int-steer-${n}`]);
 	});
+
+	it("a steer during a running vendor-CLI turn is queued visibly, said to be next-turn, and appears once when its turn reads it", async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		let entered!: () => void;
+		const inTurn = new Promise<void>((r) => (entered = r));
+		const port = new ScriptedPort([
+			async () => ((entered(), await gate), { outcome: "completed", text: "first done" }),
+			{ outcome: "completed", text: "second done" },
+			{ outcome: "completed", text: "third done" },
+		]);
+		const w = s.worker({ turns: { "claude-code": port } });
+		const { threadId } = await s.forge.start(ada, startReq(`vis-${++n}`, { harness: "claude-code" }));
+		const running = w.step(threadId);
+		await inTurn;
+		// The turn is under way and this harness takes no input mid-turn: the steer waits for its own turn.
+		expect(await s.forge.steer(ada, threadId, "also do the docs", `vis-steer-a-${n}`)).toEqual({ queued: true, delivery: "next-turn", pendingBefore: 0 });
+		expect(await s.forge.steer(ada, threadId, "and the tests", `vis-steer-b-${n}`)).toEqual({ queued: true, delivery: "next-turn", pendingBefore: 1 });
+		const queued = await s.pool.query("select data from pim_forge.forge_events where thread_id = $1 and kind = 'steer.queued' order by seq", [threadId]);
+		expect(queued.rows.map((r) => r.data)).toEqual([
+			expect.objectContaining({ text: "also do the docs", operationId: `vis-steer-a-${n}`, delivery: "next-turn" }),
+			expect.objectContaining({ text: "and the tests", operationId: `vis-steer-b-${n}`, delivery: "next-turn" }),
+		]);
+		// Readable now, marked queued, before any turn of its own has started.
+		const before = await s.forge.transcriptPage(ada, threadId, { role: "user", limit: 50 });
+		expect(before.messages.map((m) => [m.text, m.queued ?? null])).toEqual([
+			["Fix the login bug", null],
+			["also do the docs", true],
+			["and the tests", true],
+		]);
+		release();
+		await running;
+		expect(port.calls).toHaveLength(3);
+		expect(port.calls[1]!.prompt).toContain("also do the docs");
+		expect(port.calls[2]!.prompt).toContain("and the tests");
+		const delivered = await s.pool.query("select data ->> 'operationId' as op from pim_forge.forge_events where thread_id = $1 and kind = 'steer.delivered' order by seq", [threadId]);
+		expect(delivered.rows.map((r) => r.op)).toEqual([`vis-steer-a-${n}`, `vis-steer-b-${n}`]);
+		// Delivered: each steer shows once, as the ordinary user message of its turn, never beside its queued row.
+		const after = await s.forge.transcriptPage(ada, threadId, { role: "user", limit: 50 });
+		expect(after.messages.map((m) => [m.text, m.queued ?? null])).toEqual([
+			["Fix the login bug", null],
+			["also do the docs", null],
+			["and the tests", null],
+		]);
+	});
+
 	it("places a thread that names no pool on the first pool with room by priority, and a provider's pin on that provider's first", async () => {
 		await s.scheduler.upsertPool({ poolId: "fast", provider: "local", size: 1, priority: 10 });
 		await s.scheduler.upsertPool({ poolId: "spare", provider: "local", size: 1, priority: 5 });

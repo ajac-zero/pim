@@ -904,11 +904,33 @@ export function mergeMessages(
   return next;
 }
 
-/** pi entries as the transcript route projects them, with the thread's own notices. */
+/** pi entries as the transcript route projects them, with the thread's own notices. A queued steer's entry keeps its mark, so its row says the agent has not read it yet; the user message delivery writes has the same id and replaces it. */
 export function projectCodingEntries(
   entries: readonly EntryRecord[],
 ): TranscriptMessage[] {
   return entries.flatMap((entry): TranscriptMessage[] => {
+    if (entry.kind === "steer.queued") {
+      const model = entry.model?.[0];
+      const text =
+        model?.role === "user"
+          ? typeof model.content === "string"
+            ? model.content
+            : model.content
+                .flatMap((part) => (part.type === "text" ? [part.text] : []))
+                .join("\n")
+          : "";
+      return text
+        ? [
+            {
+              id: String(entry.id),
+              role: "user",
+              parts: [{ type: "text", text }],
+              timestamp: model?.role === "user" ? model.timestamp : 0,
+              steerQueued: true,
+            },
+          ]
+        : [];
+    }
     if (entry.kind === "app.budget_stop") {
       // Tokens only in the entries of older threads, stopped at a token ceiling Pim no longer sets.
       const data = (entry.data ?? {}) as {
@@ -1103,9 +1125,9 @@ export function writingMessage(
 
 type ToolResult = Extract<MessagePart, { type: "tool-result" }>;
 
-/** A row of the transcript on the thread's page. */
+/** A row of the transcript on the thread's page. A steer row carries `queued` while the agent has not read it yet; delivery turns it into an ordinary steer row. */
 export type TranscriptRow =
-  | { key: string; kind: "task" | "steer"; text: string }
+  | { key: string; kind: "task" | "steer"; text: string; queued?: boolean }
   | {
       key: string;
       kind: "text";
@@ -1160,6 +1182,11 @@ export function transcriptRows(
     if (message.role === "user") {
       const text = textOf(message.parts);
       if (!text) continue;
+      if (message.steerQueued) {
+        // Sent while the agent is at work: shown where it was written, marked queued, and never mistaken for the task.
+        rows.push({ key: message.id, kind: "steer", text, queued: true });
+        continue;
+      }
       rows.push({
         key: message.id,
         kind: seenTask ? "steer" : "task",

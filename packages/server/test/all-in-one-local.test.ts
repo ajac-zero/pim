@@ -410,8 +410,12 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 		// notice bridge's — in an `all-in-one` it listens only while a Live socket is open in this process, and
 		// none is.
 		expect(bootListens).toEqual([]);
-		// And the server agrees: with no Live WebSocket connected, zero LISTEN connections of any kind remain.
-		const listening = (await stack.admin.query("SELECT query FROM pg_stat_activity WHERE query ILIKE 'LISTEN %'")).rows.map((r) => r.query as string);
+		// And the server agrees: with no Live WebSocket connected, zero LISTEN connections of any kind remain in this
+		// file's database. Scoped by database, not the whole cluster: test files run side by side on one shared
+		// PostgreSQL, each in its own database, and a neighbour's split Gate/Live/Runner processes legitimately hold
+		// LISTEN connections (pim_notice, pim_runtime_outbox, pim_runtime_wake) in theirs while this process holds
+		// none in its own — an all-in-one holds no LISTEN at all once its last Live socket closes.
+		const listening = (await stack.admin.query("SELECT query FROM pg_stat_activity WHERE datname = current_database() AND query ILIKE 'LISTEN %'")).rows.map((r) => r.query as string);
 		expect(listening).toEqual([]);
 	}, 240_000);
 

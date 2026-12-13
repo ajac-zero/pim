@@ -186,12 +186,11 @@ A Compose deployment can be moved onto a small always-on host (a VPS, a spare ma
 
 **What carries, what is re-created, what is left behind.** Carries: all PostgreSQL rows (accounts and passkeys, chats, agents, memory, notes, approvals, schedules, providers and their sealed credentials, object rows) and every object in the `pim-objects` bucket. Re-created on the target: TLS certificates, the web app's releases, database passwords and the ingress secret (the Quickstart's `init.sh` mints fresh ones; they are deployment-local, not data). Carried unchanged from the source `.env`, because values are bound to them: every `PIM_KEK_<id>` (sealed credentials open only under their wrapping key), the VAPID pair (every browser's push subscription is bound to the public key), and the public host name (passkeys are bound to it as the WebAuthn relying-party id, and OAuth connectors redirect to it). Left behind, and not covered by this move: deployed apps (the `celld-fleet` bucket, the `celld-state` and `deploy-broker-state` volumes), coding workspaces and the OpenShell gateway's host directory (`/var/lib/pim-openshell`) or the coding-box volume, computers' own files (re-pair each computer afterwards), the managed/PimOS computer volumes, and Prometheus/Grafana data. The preflight says which of these it can see in the database (paired computers, published apps, adopted remote threads) and lists the rest as unknowns to check by hand.
 
-Every command in this section runs from the repository root of a checkout on the target host (plus the backup directory), and no command changes directory afterwards. Set these once; `$IMAGE` is the exact image the target will run, read from its `.env`, so the migration tooling below is the packaged build that belongs to this deployment, never a `:stable` guess or the host checkout's `node_modules`:
+Every command in this section runs from the repository root of a checkout on the target host (plus the backup directory), and no command changes directory afterwards. Set these once (`$IMAGE` comes in step 1, after `init.sh` has written the target `.env` it is read from — the exact image the target will run, so the migration tooling below is the packaged build that belongs to this deployment, never a `:stable` guess or the host checkout's `node_modules`):
 
 ```sh
 REPO=$PWD
 BACKUP=/absolute/path/to/backups/<stamp>
-IMAGE=$(sed -n 's/^PIM_IMAGE=//p' "$REPO/deploy/quickstart/.env")
 COMPOSE="docker compose -f $REPO/deploy/quickstart/compose.yaml"
 ```
 
@@ -229,19 +228,26 @@ The server image carries the migration CLI at `/app/scripts/backup/migrate.mjs` 
 
 **Cutover.** With the target host ready (Docker, ports 80/443 or the chosen trial port, DNS not yet moved):
 
-1. On the target, `deploy/quickstart/init.sh https://<the same host name>` — then set the carried values into its `.env` before first start: the source's `PIM_KEK_*` (same ids, same values), the VAPID pair, and any connector OAuth clients or model provider keys the source `.env` held. Leave the minted database passwords and ingress secret as they are.
+1. On the target, `deploy/quickstart/init.sh https://<the same host name>` — then set the carried values into its `.env` before first start: the source's `PIM_KEK_*` (same ids, same values), the VAPID pair, and any connector OAuth clients or model provider keys the source `.env` held. Leave the minted database passwords and ingress secret as they are. Only now does the `.env` exist to read the image from:
+
+   ```sh
+   IMAGE=$(sed -n 's/^PIM_IMAGE=//p' "$REPO/deploy/quickstart/.env")
+   ```
 2. Start only PostgreSQL, prove its database empty, then restore the dump into it. `pim` itself must stay stopped until step 5 — only `postgres` and one-off migrator containers run before then:
 
    ```sh
    set -euo pipefail
+   (cd "$BACKUP" && sha256sum --check SHA256SUMS)
    $COMPOSE up -d postgres
+   for i in $(seq 1 60); do $COMPOSE exec -T postgres pg_isready -U postgres >/dev/null 2>&1 && break; sleep 2; done
+   $COMPOSE exec -T postgres pg_isready -U postgres >/dev/null
    COUNT=$($COMPOSE exec -T postgres psql -U postgres -d pim -tAc "SELECT count(*) FROM pg_tables WHERE schemaname = 'pim_app'")
    [ "$COUNT" = "0" ] || { echo "refusing restore: target database already holds pim_app tables"; exit 1; }
-   $COMPOSE exec -T postgres psql -U postgres -d pim -v ON_ERROR_STOP=1 -c "DO \$\$ DECLARE r text; BEGIN FOREACH r IN ARRAY ARRAY['pim_gate_login','pim_runtime_login','pim_live_login','pim_forge_login','pim_maintenance_login','pgbouncer_auth'] LOOP IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN EXECUTE format('CREATE ROLE %I NOLOGIN', r); END IF; END LOOP; END \$\$;"
+   $COMPOSE exec -T postgres psql -U postgres -d pim -v ON_ERROR_STOP=1 -c "DO \$\$ DECLARE r text; BEGIN FOREACH r IN ARRAY ARRAY['pim_gate_login','pim_runtime_login','pim_live_login','pim_forge_login','pim_maintenance_login','pgbouncer_auth'] LOOP IF EXISTS (SELECT 1 FROM pg_authid a WHERE a.rolname = r AND (a.rolcanlogin OR a.rolpassword IS NOT NULL)) THEN RAISE EXCEPTION 'role % already exists as a login or with a password: refusing restore', r; END IF; IF EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles rr ON rr.oid = m.roleid JOIN pg_roles mr ON mr.oid = m.memberid WHERE rr.rolname = r OR mr.rolname = r) THEN RAISE EXCEPTION 'role % already has memberships: refusing restore', r; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN EXECUTE format('CREATE ROLE %I NOLOGIN', r); END IF; END LOOP; END \$\$;"
    $COMPOSE exec -T postgres pg_restore -U postgres -d pim --exit-on-error --single-transaction < "$BACKUP/pim.pgdump"
    ```
 
-   Every line fails closed: the count guard exits before anything is restored when the target already holds a Pim, and `pg_restore` must exit zero — one transaction, so any error rolls the whole restore back to that verified-empty database instead of leaving a half-landed copy to judge by row counts. The dump arrives on stdin because the container cannot see the host path. There is no `--clean` (against a verified-empty database there is nothing to clean, and `--clean` would happily drop a populated schema on a mistyped command) and no tolerated-error list. The one accommodation is the `DO` block before it: a Compose dump's ACLs grant to its per-process logins, which a fresh Quickstart rightly does not have. Creating exactly those six names as inert `NOLOGIN` roles (no password, no memberships, cannot connect) lets every grant land on the shared roles with ownership intact — `pim_migrator`'s schema, `pim_gate`'s grants, and `pim_all_login`'s CONNECT from its init script — while giving nobody a new way in. This exact shape (dump, fresh Quickstart roles plus those inert grantees, `--exit-on-error --single-transaction`, no `--clean`) is what the rehearsal's logical carrier proves in CI, including a corrupt-dump negative that must fail.
+   Every line fails closed: the checksums are verified against the backup's own `SHA256SUMS` before anything runs, PostgreSQL must answer `pg_isready` (the loop waits out a slow first start, the final probe fails the step if it never does), the count guard exits before anything is restored when the target already holds a Pim, any of the six grantee names already existing as a login, with a password, or in a membership refuses the restore instead of being silently accepted as inert, and `pg_restore` must exit zero — one transaction, so any error rolls the whole restore back to that verified-empty database instead of leaving a half-landed copy to judge by row counts. The dump arrives on stdin because the container cannot see the host path. There is no `--clean` (against a verified-empty database there is nothing to clean, and `--clean` would happily drop a populated schema on a mistyped command) and no tolerated-error list. The one accommodation is the `DO` block before it: a Compose dump's ACLs grant to its per-process logins, which a fresh Quickstart rightly does not have. Creating exactly those six names as inert `NOLOGIN` roles (no password, no memberships, cannot connect) lets every grant land on the shared roles with ownership intact — `pim_migrator`'s schema, `pim_gate`'s grants, and `pim_all_login`'s CONNECT from its init script — while giving nobody a new way in. This exact shape (dump, fresh Quickstart roles plus those inert grantees, `--exit-on-error --single-transaction`, no `--clean`) is what the rehearsal's logical carrier proves in CI, including a corrupt-dump negative that must fail.
 3. Bring the schema to the target image's migrations, if the target is newer (additive migrations only; the migrator refuses edited history):
 
    ```sh

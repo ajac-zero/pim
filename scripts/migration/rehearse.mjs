@@ -305,6 +305,10 @@ async function main() {
 			// A Compose dump's ACLs grant to its per-process logins, which a fresh Quickstart rightly does not have as logins.
 			// Provision exactly those names as inert NOLOGIN roles (no password, no memberships, cannot connect) so every grant
 			// lands on the shared roles with ownership intact, instead of ignoring whichever errors a lenient restore reports.
+			const grantees = `'pim_gate_login','pim_runtime_login','pim_live_login','pim_forge_login','pim_maintenance_login','pgbouncer_auth'`;
+			const nonInert = Number((await targetAdmin.query(`SELECT count(*) n FROM pg_authid a WHERE a.rolname IN (${grantees}) AND (a.rolcanlogin OR a.rolpassword IS NOT NULL)`)).rows[0].n);
+			const memberships = Number((await targetAdmin.query(`SELECT count(*) n FROM pg_auth_members m JOIN pg_roles rr ON rr.oid = m.roleid JOIN pg_roles mr ON mr.oid = m.memberid WHERE rr.rolname IN (${grantees}) OR mr.rolname IN (${grantees})`)).rows[0].n);
+			check("compose_only_grantees_not_preexisting_logins", nonInert === 0 && memberships === 0, `${nonInert} login-capable, ${memberships} memberships`);
 			await targetAdmin.query(`DO $$ DECLARE r text; BEGIN FOREACH r IN ARRAY ARRAY['pim_gate_login','pim_runtime_login','pim_live_login','pim_forge_login','pim_maintenance_login','pgbouncer_auth'] LOOP
 				IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN EXECUTE format('CREATE ROLE %I NOLOGIN', r); END IF; END LOOP; END $$;`);
 			const inert = (await targetAdmin.query("SELECT count(*) n FROM pg_roles WHERE rolname IN ('pim_gate_login','pim_runtime_login','pim_live_login','pim_forge_login','pim_maintenance_login','pgbouncer_auth') AND rolcanlogin")).rows[0].n;

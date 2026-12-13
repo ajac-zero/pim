@@ -35,18 +35,21 @@ jobs:
         env:
           REHEARSE_CORRUPT_DUMP: "1"
         run: |
-          if node --import tsx ../../scripts/migration/rehearse.mjs --carrier logical; then
-            echo "corrupt dump unexpectedly restored cleanly"
-            exit 1
-          fi
+          code=0
+          node --import tsx ../../scripts/migration/rehearse.mjs --carrier logical > /tmp/corrupt-dump.json 2>/tmp/corrupt-dump.err || code=$?
+          test "$code" != "0"
+          grep -q '"failedCheck":"logical_restore_clean"' /tmp/corrupt-dump.json
         working-directory: packages/server
       # The exact commands the runbook gives operators must resolve from the packaged server image: built here from this
       # checkout, run with no repository mounted, against no database (zero-argument preflight is incomplete, exit 2).
       - name: migration CLI resolves inside the packaged server image
         run: |
           docker build -f deploy/Dockerfile.server -t pim-migration-packaged .
-          docker run --rm --entrypoint node pim-migration-packaged --import tsx /app/scripts/backup/migrate.mjs preflight > /tmp/packaged-preflight.json; code=$?
+          code=0
+          docker run --rm --entrypoint node pim-migration-packaged --import tsx /app/scripts/backup/migrate.mjs preflight > /tmp/packaged-preflight.json || code=$?
           test "$code" = "2"
           grep -q '"verdict": "incomplete"' /tmp/packaged-preflight.json
-          docker run --rm --entrypoint node pim-migration-packaged --import tsx /app/scripts/backup/migrate.mjs transfer-objects --from mirror:/tmp/in-a --to file:/tmp/out-b 2> /tmp/packaged-transfer.err && exit 1 || true
-          grep -q 'database_required' /tmp/packaged-transfer.err
+          code=0
+          docker run --rm --entrypoint node pim-migration-packaged --import tsx /app/scripts/backup/migrate.mjs transfer-objects --from mirror:/tmp/in-a --to file:/tmp/out-b 2> /tmp/packaged-transfer.err || code=$?
+          test "$code" = "1"
+          grep -q '"code":"database_required"' /tmp/packaged-transfer.err

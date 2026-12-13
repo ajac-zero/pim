@@ -1771,7 +1771,7 @@ describe("a model that was asked again or replaced", () => {
       ),
     ).toEqual([["2:n0", "model", retry], ["2:n1", "model", fallback], ["2:0"]]);
     expect(projected[1]?.kind === "notice" && projected[1].notice.title).toBe(
-      "gemini-4-neon stalled twice; continuing with gpt-6.1-sol for the rest of this turn",
+      "gemini-4-neon stalled twice; continuing with gpt-6.1-sol for the rest of this chat",
     );
     // An answer that was not asked again has none.
     expect(projectEntry(assistant(2, [search])).map((e) => e.key)).toEqual([

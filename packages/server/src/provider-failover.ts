@@ -8,7 +8,9 @@
  * A stream that goes silent before it has shown anything (the idle limit, `DEFAULT_STREAM_STALL_MS`) is asked again once on the same model, after a short pause, before the request falls
  * to the next one: a stall is often one dropped connection. Quota, a refused credential and a request the provider calls invalid never get that second try. The worst case before a
  * fallback answers is then two idle limits and the pause, a little over four minutes. A fallback that answers is kept for the rest of the turn (`turnOf`), so a turn does not bounce
- * between the agent's model and its fallback; the next message of the person starts on the agent's own model again.
+ * between the agent's model and its fallback, and the host then makes the fallback the chat's selected model for the rest of the chat (`promotionHook` in `agent-host.ts`, which
+ * sees the answer the fallback produced): the next message of the person starts on it too, still on the fallback's context window, instead of bouncing back to the model that
+ * just failed (and breaking the prompt cache). Where no chat stands behind the call (or the promotion cannot be saved), the turn's keeping is all there is, as before.
  *
  * The person is told in the chat, once, when a stalled model is asked again and when a fallback takes over (`ModelNotice`). The notices are put on the answer of the request they
  * happened in (`MODEL_NOTICES`), which stores them with it: they are not a message the model reads, a later request of the turn that finds the fallback kept says nothing, and the
@@ -147,7 +149,7 @@ export type CooldownStore = {
 export function createFailover(options: { now?: (() => number) | undefined; cooldowns?: Partial<Cooldowns> | undefined; stallMs?: number | undefined; /** The pause before a stalled model is asked once more. */ stallRetryMs?: number | undefined; store?: CooldownStore | undefined; syncMs?: number | undefined; subscription?: ((ownerId: string, provider: string) => boolean) | undefined; /** Told what happened to a request that an admin reading diagnostics would want to find: a model that failed over, a cooldown, a request that failed for good or was slow. Never throws into the request. */ event?: ((ownerId: string, kind: string, detail: Record<string, unknown>) => void) | undefined; /** Makes the owner's cache trace of each attempt's request body (`./request-fingerprint.ts`). */ fingerprint?: ((ownerId: string) => Fingerprinter) | undefined } = {}) {
 	const stallMs = options.stallMs ?? DEFAULT_STREAM_STALL_MS;
 	const stallRetryMs = options.stallRetryMs ?? DEFAULT_STALL_RETRY_MS;
-	/** The model that answered in place of the requested one, for the rest of the turn it was found in, by the provider's session of the conversation. */
+	/** The model that answered in place of the requested one, for the rest of the turn it was found in, by the provider's session of the conversation. The host also makes it the chat's model (`promotionHook` in `agent-host.ts`), so the keeping here is what carries a turn whose promotion could not be saved, and what carries the rest of this turn until it lands. */
 	const sticky = new Map<string, { turn: string; model: string }>();
 	const now = options.now ?? Date.now;
 	const cooldowns = { ...DEFAULT_COOLDOWNS, ...options.cooldowns };
@@ -282,7 +284,7 @@ export function createFailover(options: { now?: (() => number) | undefined; cool
 			sticky.delete(stuckKey);
 			if (name === requested) return;
 			if (kept !== name) {
-				tell(ownerId, "failover", { provider: current.provider, model: current.id, from: requested, until: "the next message" });
+				tell(ownerId, "failover", { provider: current.provider, model: current.id, from: requested, until: "this chat" });
 				notices.push({ kind: "fallback", from: model.id, to: current.id, cause });
 			}
 			sticky.set(stuckKey, { turn: turn!, model: name });

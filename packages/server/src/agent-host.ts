@@ -22,8 +22,8 @@ import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { CodemodeSandbox } from "@earendil-works/pi-codemode";
-import { createRegistry, defineExtension, GenerationTask, hook, section, type HarnessOptions } from "@earendil-works/pi-durable";
-import { DEFAULT_THINKING_LEVEL, isThinkingLevel } from "@pim/shared/thinking";
+import { AgentDoc, createRegistry, defineExtension, GenerationTask, hook, section, type HarnessOptions } from "@earendil-works/pi-durable";
+import { DEFAULT_THINKING_LEVEL, isThinkingLevel, type ThinkingLevel } from "@pim/shared/thinking";
 import { CUT_OFF_REMINDER, DIRECT_REPLY, NOT_ANSWERED, noReply, outOfOutputTokens, REPLY_REMINDER, replyOwed } from "@pim/shared/transcript";
 import type { App } from "@pim/app/app";
 import { deploymentLimits, QUOTA_MESSAGE } from "@pim/app/quota";
@@ -100,6 +100,8 @@ export type AgentHostOptions = {
 	now?: (() => number) | undefined;
 	/** Where traces go instead of the collector the environment names; tests. */
 	telemetry?: Pick<TelemetryInput, "exporter" | "immediate"> | undefined;
+	/** Puts a promoted fallback on a resident conversation's agent at once (the Runner's `configureAgentModel`), so the rest of the turn already runs on it. Wired by the roles assembly, which builds the Runner after this host; absent, the saved choice takes hold at the chat's next message. */
+	applyPromotedModel?: ((ownerId: string, conversationId: number, model: { provider: string; modelId: string }, thinkingLevel: ThinkingLevel) => Promise<void> | void) | undefined;
 	/** Server-enforced codemode compute/fanout/output/image budgets; defaults apply when omitted. */
 	codemodeLimits?: PimCodemodeLimits | undefined;
 };
@@ -617,6 +619,49 @@ export function createAgentHost(options: AgentHostOptions) {
 			: { model: env.PIM_IMAGE_MODEL?.trim() || undefined, codex: () => (options.crypto ? new CodexImagesClient(db, options.crypto, ownerId, env, { fetch: options.fetch, now }) : undefined), endpoints: () => imageEndpoints(db, options.crypto, env, ownerId) };
 
 	/**
+	 * A fallback that answered becomes the chat's model. The failover (`./provider-failover.ts`) kept the fallback only for the turn, so the next message bounced back to the
+	 * model that had just failed (breaking the prompt cache), and this run's later rounds still compacted by that model's window. So when an answer comes from a model other
+	 * than the one the conversation's agent names, the answering model is saved as the chat's selected model (`runner_promote_fallback`, migration 0729, clamped like
+	 * `PUT /api/sessions/:id/model` and compare-and-swapped on the agent's model, so a model chosen by hand in the meantime is never overwritten), and the resident
+	 * conversation is reconfigured onto it at once, so the rest of this turn's rounds already read its window. A conversation with no chat row (a task's, an ephemeral
+	 * agent's) or a failed save changes nothing: the failover's keeping for the turn is all there is, as before. Runs first among the reply hooks, before an answer with
+	 * nothing in it is turned into an error there.
+	 */
+	const promotionHook = (ownerId: string) =>
+		hook(GenerationTask, {
+			async beforeRequest(_request: any, api: any, context: any) {
+				const agent = await api.snapshot(AgentDoc, api.conversationId, context).catch(() => undefined);
+				await api.memo("promotedFrom", agent?.model ? { provider: agent.model.provider, modelId: agent.model.modelId } : null, context).catch(() => {});
+			},
+			async afterResponse(message: any, api: any, context: any) {
+				try {
+					if (message?.stopReason !== "stop" && message?.stopReason !== "toolUse" && message?.stopReason !== "length") return;
+					if (typeof message.provider !== "string" || typeof message.model !== "string" || !message.provider || !message.model) return;
+					const from = (await api.memo("promotedFrom", context).catch(() => undefined)) ?? (await api.snapshot(AgentDoc, api.conversationId, context).catch(() => undefined))?.model;
+					const fromRef = from?.modelId !== undefined ? { provider: from.provider as string, id: from.modelId as string } : from?.id !== undefined ? { provider: from.provider as string, id: from.id as string } : undefined;
+					if (!fromRef?.provider || !fromRef?.id || (fromRef.provider === message.provider && fromRef.id === message.model)) return;
+					const chat = await publicChatId(ownerId, api.conversationId).catch(() => null);
+					if (!chat) return;
+					const toModel = api.models?.getModel?.(message.provider, message.model);
+					const levels = toModel ? getSupportedThinkingLevels(toModel).filter((l: string) => isThinkingLevel(l)) : [];
+					const usable = levels.length > 1 ? levels : [];
+					const updated = await db
+						.read<{ ok: boolean }>(ownerId, "SELECT pim_app.runner_promote_fallback($1, $2, $3, $4, $5, $6, $7) AS ok", [ownerId, chat, message.provider, message.model, fromRef.provider, fromRef.id, usable])
+						.then((r) => r.rows[0]?.ok === true, () => false);
+					if (!updated) return;
+					const conversationId = Number(api.conversationId);
+					if (!Number.isSafeInteger(conversationId) || !options.applyPromotedModel) return;
+					const chosen = (await readContext(ownerId, chat).catch(() => undefined))?.chat_thinking_level;
+					const thinkingLevel = chosen && isThinkingLevel(chosen) && usable.includes(chosen) ? chosen : DEFAULT_THINKING_LEVEL;
+					await options.applyPromotedModel(ownerId, conversationId, { provider: message.provider, modelId: message.model }, thinkingLevel);
+				} catch (error) {
+					// A promotion that could not be saved must not break the answer that produced it; the failover keeps the fallback for the turn either way.
+					console.warn("fallback promotion failed", error instanceof Error ? error.message : error);
+				}
+			},
+		} as never);
+
+	/**
 	 * What an agent's answers come to. Each is marked as written in plain text (`DIRECT_REPLY`), which tells it from a chat's older answers, whose text was private. A request that answers a
 	 * person's message (`replyOwed`) must end with a reply: when the agent stops with no text, or is cut off at the output limit, it is asked once to answer, and when that fails too the run ends with an error that holds it for the person's Try again.
 	 */
@@ -891,7 +936,7 @@ export function createAgentHost(options: AgentHostOptions) {
 				return amp ? undefined : NO_CODING_SANDBOX_LINE;
 			}),
 		])) installAgentExtension(registry, extension);
-		installAgentExtension(registry, defineExtension({ name: "replies", hooks: [replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), cacheHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
+		installAgentExtension(registry, defineExtension({ name: "replies", hooks: [promotionHook(ownerId), replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), cacheHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
 		// An admin's agents may ask the host daemon for operations, each after a person approves it (`./hostops/`).
 		const hostops = await hostopsExtension({ ownerId, partitionId: partition.partitionId, app: options.app, chatOf: deps.chatOf });
 		if (hostops) installAgentExtension(registry, hostops);

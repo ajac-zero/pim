@@ -59,6 +59,27 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	#runner: Runner | undefined;
 	#host: ReturnType<typeof createAgentHost> | undefined;
 	#starting: Promise<DrainableRunner> | undefined;
+	#trace: string[] = [];
+
+	/** A timestamped step mark, kept in memory and in storage so `/status` can say where a drain is, or where it stopped. */
+	#mark(step: string): void {
+		this.#trace.push(`${new Date().toISOString()} ${step}`);
+		if (this.#trace.length > 80) this.#trace.splice(0, this.#trace.length - 80);
+		void this.ctx.storage.put("trace", this.#trace).catch(() => undefined);
+	}
+
+	async #timed<T>(name: string, run: () => Promise<T>): Promise<T> {
+		const started = Date.now();
+		this.#mark(`${name} start`);
+		try {
+			const result = await run();
+			this.#mark(`${name} ok ${Date.now() - started}ms`);
+			return result;
+		} catch (error) {
+			this.#mark(`${name} FAILED ${Date.now() - started}ms: ${error instanceof Error ? error.message : String(error)}`);
+			throw error;
+		}
+	}
 
 	/** The runtime Runner over this deployment's agent host, started idle-sleeping: built once for the drain that creates it, and stopped when the object goes quiet (`#shutdownRunner`). */
 	protected createRunner(): Promise<DrainableRunner> {
@@ -150,8 +171,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 
 	/** Runs a claim+pump tick on the runtime Runner and waits, bounded, for its residents to drain. */
 	protected async runRunner(): Promise<boolean> {
-		const runner = await this.createRunner();
-		await runner.tick();
+		const runner = await this.#timed("runner.create+start", () => this.createRunner());
+		await this.#timed("runner.tick", () => runner.tick());
 		runner.wake();
 		const deadline = Date.now() + 25_000;
 		while (runner.residents.length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -175,25 +196,26 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	async drain(): Promise<DrainSummary> {
 		if (this.#draining) return this.#draining;
 		this.#draining = (async (): Promise<DrainSummary> => {
+			this.#mark("drain begin");
 			let projected = 0;
 			let handed = 0;
 			let settledTasks = false;
 			let runnerWorked = false;
 			let moreWork = false;
 			for (let round = 0; round < 10; round++) {
-				const projectedNow = await this.project().catch((error) => {
+				const projectedNow = await this.#timed("project", () => this.project()).catch((error) => {
 					console.error("projector", error);
 					return 0;
 				});
-				const relayed = await this.relayCommands().catch((error) => {
+				const relayed = await this.#timed("relay", () => this.relayCommands()).catch((error) => {
 					console.error("relay", error);
 					return { handed: 0, pending: true };
 				});
-				const worked = await this.runRunner().catch((error) => {
+				const worked = await this.#timed("runner", () => this.runRunner()).catch((error) => {
 					console.error("runner", error);
 					return false;
 				});
-				const settled = await this.settle().catch((error) => {
+				const settled = await this.#timed("settle", () => this.settle()).catch((error) => {
 					console.error("task settler", error);
 					return true;
 				});
@@ -206,6 +228,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 				if (!moreWork) break;
 			}
 			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork };
+			this.#mark(`drain end ${JSON.stringify(summary)}`);
 			await this.ctx.storage.put("lastDrain", { at: Date.now(), ...summary }).catch(() => undefined);
 			if (summary.moreWork) await this.ctx.storage.setAlarm(Date.now() + 5_000).catch(() => undefined);
 			else await this.ctx.storage.deleteAlarm().catch(() => undefined);
@@ -238,7 +261,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			return json({ ok: true, ...summary });
 		}
 		if (url.pathname === "/status") {
-			return json({ draining: this.#draining !== undefined, lastDrain: (await this.ctx.storage.get("lastDrain")) ?? null, nextAlarm: await this.ctx.storage.getAlarm() });
+			return json({ draining: this.#draining !== undefined, lastDrain: (await this.ctx.storage.get("lastDrain")) ?? null, trace: this.#trace.length > 0 ? this.#trace : ((await this.ctx.storage.get("trace")) ?? []), nextAlarm: await this.ctx.storage.getAlarm() });
 		}
 		return json({ error: "not found" }, 404);
 	}

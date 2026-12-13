@@ -54,6 +54,11 @@ export async function workerFetch(request: Request, env: WorkerEnv, ctx?: Worker
 		return stub.fetch(request);
 	}
 
+	if (url.pathname === "/internal/runner-status" && typeof env.PIM_DEBUG_TOKEN === "string" && env.PIM_DEBUG_TOKEN.length >= 16 && request.headers.get("x-pim-debug") === env.PIM_DEBUG_TOKEN) {
+		const stub = env.RUNNER?.getByName("runner");
+		return stub ? stub.fetch("http://pim/status") : json({ error: "no runner" }, 501);
+	}
+
 	let response: Response;
 	if (url.pathname === "/internal/say" && request.method === "POST") {
 		const body = (await request.json().catch(() => ({}))) as { ownerId?: string; said?: never };

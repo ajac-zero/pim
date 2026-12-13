@@ -26,6 +26,8 @@ export interface WorkerEnv {
 	readonly PIM_S3_SECRET_KEY?: string;
 	readonly PIM_APP_SECRET_KEY?: string;
 	readonly PIM_KEK_CURRENT?: string;
+	/** When set, `GET /internal/runner-status` with this value in `x-pim-debug` returns the Runner object's status and step trace. */
+	readonly PIM_DEBUG_TOKEN?: string;
 	[key: string]: unknown;
 }
 

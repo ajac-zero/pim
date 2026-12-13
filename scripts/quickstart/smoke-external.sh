@@ -112,9 +112,10 @@ REVOKE ALL ON FUNCTION pgbouncer.get_auth(TEXT) FROM PUBLIC;
 GRANT USAGE ON SCHEMA pgbouncer TO pgbouncer_auth;
 GRANT EXECUTE ON FUNCTION pgbouncer.get_auth(TEXT) TO pgbouncer_auth;
 SQL
-pooler_hash="$(docker exec "$PG_CONTAINER" psql -U postgres -d pim -tAc "SELECT rolpassword FROM pg_authid WHERE rolname = 'pgbouncer_auth'")"
-[ -n "$pooler_hash" ] || fail "could not read back the pooler auth hash"
-printf '"pgbouncer_auth" "%s"\n' "$pooler_hash" > "$QS_TMP/userlist.txt"
+# The auth user's entry is its PLAINTEXT password, as in deploy/compose: PgBouncer logs into PostgreSQL as
+# `pgbouncer_auth` to run auth_query, and client-side SCRAM-SHA-256 to the server cannot be done with the server-side
+# verifier hash stored in pg_authid.
+printf '"pgbouncer_auth" "%s"\n' "$PGBOUNCER_PASSWORD" > "$QS_TMP/userlist.txt"
 chmod 644 "$QS_TMP/userlist.txt"
 
 # PgBouncer in transaction mode with strict startup parameters — crucially no `statement_timeout` in
@@ -141,10 +142,12 @@ log_connections = 0
 log_disconnections = 0
 EOF
 chmod 644 "$QS_TMP/pgbouncer.ini"
-docker run -d --name "$PGB_CONTAINER" --network "$EXT_NET" \
+# The compose stack's pinned pooler image (deploy/compose/compose.yaml), with the entrypoint overridden to the binary
+# itself: the image's default entrypoint would write /etc/pgbouncer/pgbouncer.ini, which fails on the read-only mount.
+docker run -d --name "$PGB_CONTAINER" --network "$EXT_NET" --entrypoint pgbouncer \
 	-v "$QS_TMP/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro" \
 	-v "$QS_TMP/userlist.txt:/etc/pgbouncer/userlist.txt:ro" \
-	edoburu/pgbouncer:latest >/dev/null
+	edoburu/pgbouncer:v1.23.1-p2 /etc/pgbouncer/pgbouncer.ini >/dev/null
 echo "QS_EXT_SMOKE PgBouncer started in transaction mode (strict startup parameters)"
 
 # The S3-compatible store and its bucket, with synthetic root access keys for this run alone.
@@ -173,9 +176,11 @@ for _ in $(seq 1 30); do
 		psql -h "$PGB_CONTAINER" -p 6432 -U pim_all_login -d pim -tAc "SELECT 1" >/dev/null 2>&1 && break
 	sleep 2
 done
-docker run --rm --network "$EXT_NET" -e PGPASSWORD="$ALL_PASSWORD" "$PG_IMAGE" \
-	psql -h "$PGB_CONTAINER" -p 6432 -U pim_all_login -d pim -tAc "SELECT 1" >/dev/null 2>&1 \
-	|| fail "PgBouncer did not answer as pim_all_login (see: docker logs $PGB_CONTAINER)"
+if ! docker run --rm --network "$EXT_NET" -e PGPASSWORD="$ALL_PASSWORD" "$PG_IMAGE" \
+	psql -h "$PGB_CONTAINER" -p 6432 -U pim_all_login -d pim -tAc "SELECT 1" >/dev/null 2>&1; then
+	docker logs "$PGB_CONTAINER" >&2 || true
+	fail "PgBouncer did not answer as pim_all_login"
+fi
 echo "QS_EXT_SMOKE PgBouncer answers as pim_all_login"
 
 # The real init.sh writes .env (its local database passwords stay unused by the external stack), then the external values

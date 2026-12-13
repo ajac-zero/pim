@@ -98,6 +98,8 @@ export type V2Handlers = {
     sessions: readonly Pick<Session, "id" | "busy">[];
   }>;
   onSidebarSummary(row: SidebarRow): void;
+  /** A chat was deleted: it leaves the sidebar at once. */
+  onSidebarDeleted?(chatId: string): void;
   onCodingSummary(): void;
   onUnauthorized(): void;
   /** Something happened in the person's space that the app should react to now: `kind` is a notification, an approval, a setting, a computer, tasks, visits, a file or a canvas request. */
@@ -332,6 +334,10 @@ export class V2Link {
             chat.stream = applyBusy(chat.stream, row.busy);
             this.#publish();
           }
+        } else if (event.kind === "sidebar.deleted") {
+          const chatId = (event.data as { chatId: string }).chatId;
+          this.#busy.delete(chatId);
+          this.#handlers.onSidebarDeleted?.(chatId);
         } else if (event.kind === "coding.summary") {
           this.#handlers.onCodingSummary();
         }

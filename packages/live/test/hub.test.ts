@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveHub } from "../src/server/hub.ts";
 import { LogStore } from "../src/server/log-store.ts";
 import { MemoryPulse } from "../src/server/pulse.ts";
@@ -305,5 +305,46 @@ live("Live bridge over PostgreSQL", () => {
 		await until(() => connection.acked.get(TOPIC) !== undefined, "ack", 2_000);
 		expect(connection.acked.get(TOPIC)).toBe(`${P1}:1:1`);
 		await small.close();
+	});
+});
+
+describe("LiveHub with polling disabled (a hibernating host)", () => {
+	it("heartbeatMs 0 and revalidateMs 0 create no timers and make no database calls while idle", async () => {
+		vi.useFakeTimers();
+		try {
+			const pulse = new MemoryPulse();
+			const stillValid = vi.fn(async () => true);
+			const heads = vi.fn(async () => new Map());
+			const hub = new LiveHub(
+				{ heads, bounds: vi.fn(async () => ({ head: 0, min: null })), read: vi.fn(async () => []), resolve: vi.fn(async () => ({ seq: 0 })) } as never,
+				pulse,
+				{ stillValid, authenticate: vi.fn(async () => null) } as never,
+				new FixtureAuthorizer(),
+				{ heartbeatMs: 0, revalidateMs: 0 },
+			);
+			const connection = hub.connect(principal(ADA, "s1"), new FakeTransport());
+			expect(vi.getTimerCount()).toBe(0);
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(stillValid).not.toHaveBeenCalled();
+			expect(heads).not.toHaveBeenCalled();
+			connection.close(1000, "bye");
+			await hub.close();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("reports its subscriptions with their newest cursors, for a host to persist", () => {
+		const pulse = new MemoryPulse();
+		const hub = new LiveHub(
+			{ heads: vi.fn(async () => new Map()), bounds: vi.fn(async () => ({ head: 0, min: null })), read: vi.fn(async () => []), resolve: vi.fn(async () => ({ seq: 0 })) } as never,
+			pulse,
+			{ stillValid: vi.fn(async () => true), authenticate: vi.fn(async () => null) } as never,
+			new FixtureAuthorizer(),
+			{ heartbeatMs: 0, revalidateMs: 0 },
+		);
+		const connection = hub.connect(principal(ADA, "s1"), new FakeTransport());
+		expect(connection.subscriptions()).toEqual([]);
+		connection.close(1000, "bye");
 	});
 });

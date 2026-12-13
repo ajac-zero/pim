@@ -60,6 +60,13 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	#host: ReturnType<typeof createAgentHost> | undefined;
 	#starting: Promise<DrainableRunner> | undefined;
 	#trace: string[] = [];
+	/** Mid-turn projection: one coalesced chain at a time, re-run while commits keep arriving. */
+	#projectChain: Promise<void> | undefined;
+	#projectQueued = false;
+	/** Commits projected mid-turn since the drain last took the count, for the drain summary. */
+	#projectedMidTurn = 0;
+	/** When the Runner last committed anything: how runRunner tells an active turn from a parked resident. */
+	#lastCommitAt = 0;
 
 	/** A timestamped step mark, kept in memory and in storage so `/status` can say where a drain is, or where it stopped. */
 	#mark(step: string): void {
@@ -111,6 +118,12 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					listen: false,
 					idleSleep: true,
 					idleUnloadMs: 1_000,
+					// A resident committed (a streaming partial, busy=true, a reply): project it now,
+					// mid-turn, instead of waiting for runRunner to return and the next drain round.
+					onCommit: () => {
+						this.#lastCommitAt = Date.now();
+						void this.projectSoon().catch(() => undefined);
+					},
 					onEvent: (event) => {
 						if (event.type === "stalled") console.error("runner", `stopped a stalled run in chat ${event.conversationId} of ${event.ownerId}`);
 					},
@@ -150,6 +163,36 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		return projector.drainAll();
 	}
 
+	/**
+	 * Projects what just committed, mid-turn: coalesced so a stream of partials runs one drain at a
+	 * time, and again while more commits arrived during it. Never overlaps itself; a failure is the
+	 * caller's to log, and the next commit (or drain round) tries again — projection is idempotent.
+	 */
+	protected projectSoon(): Promise<void> {
+		if (this.#projectChain) {
+			this.#projectQueued = true;
+			return this.#projectChain;
+		}
+		this.#projectChain = (async () => {
+			try {
+				do {
+					this.#projectQueued = false;
+					this.#projectedMidTurn += await this.project();
+				} while (this.#projectQueued);
+			} finally {
+				this.#projectChain = undefined;
+			}
+		})();
+		return this.#projectChain;
+	}
+
+	/** Takes (and zeroes) how many commits mid-turn projection applied since the last take. */
+	#takeMidTurnProjected(): number {
+		const taken = this.#projectedMidTurn;
+		this.#projectedMidTurn = 0;
+		return taken;
+	}
+
 	#relay: CommandRelay | undefined;
 
 	/** Hands admitted commands to the runtime inboxes until none hand over. Returns how many were handed and whether deferred or unconfirmed commands still need another round. */
@@ -169,13 +212,34 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		return { handed, pending: this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0 };
 	}
 
-	/** Runs a claim+pump tick on the runtime Runner and waits, bounded, for its residents to drain. */
-	protected async runRunner(): Promise<boolean> {
+	/**
+	 * Runs a claim+pump tick on the runtime Runner and waits only while a turn is visibly working.
+	 * Commits land through `onCommit` (which projects at once and stamps `#lastCommitAt`): while they
+	 * keep arriving the turn is active and worth waiting beside; a resident that is merely idle or long
+	 * parked releases the drain instead of holding it for the whole bound. How long without a commit
+	 * counts as quiet depends on the relay: while it still has work in hand (`relayBusy`: something
+	 * handed or still pending, e.g. a first message waiting for create_conversation to route), the
+	 * drain should cycle quickly so the next round hands it over — 1s. With the relay idle, a quiet
+	 * resident is most likely an LLM turn still waiting for its first token, which routinely takes
+	 * 2–8s; breaking every second would burn a drain's rounds on project/relay/settle passes against
+	 * Neon for nothing — 10s. Either way the wait ends at once when no resident remains, and 25s caps
+	 * a continuously committing turn; the drain's next round (or its retry alarm, while residents
+	 * remain) picks the work up again. `idleUnloadMs` on the Runner stays short (1s) so finished
+	 * residents release their partition promptly either way.
+	 */
+	protected async runRunner(relayBusy = false): Promise<boolean> {
 		const runner = await this.#timed("runner.create+start", () => this.createRunner());
 		await this.#timed("runner.tick", () => runner.tick());
 		runner.wake();
-		const deadline = Date.now() + 25_000;
-		while (runner.residents.length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+		const quietMs = relayBusy ? 1_000 : 10_000;
+		const started = Date.now();
+		this.#lastCommitAt = started;
+		while (runner.residents.length > 0) {
+			const now = Date.now();
+			if (now - started >= 25_000) break;
+			if (now - this.#lastCommitAt > quietMs) break;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
 		return true;
 	}
 
@@ -211,7 +275,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					console.error("relay", error);
 					return { handed: 0, pending: true };
 				});
-				const worked = await this.#timed("runner", () => this.runRunner()).catch((error) => {
+				const relayBusy = relayed.handed > 0 || relayed.pending;
+				const worked = await this.#timed("runner", () => this.runRunner(relayBusy)).catch((error) => {
 					console.error("runner", error);
 					return false;
 				});
@@ -219,14 +284,22 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					console.error("task settler", error);
 					return true;
 				});
-				projected += projectedNow;
+				// What the Runner committed mid-turn was already projected (and pulsed) from onCommit.
+				const midTurn = this.#takeMidTurnProjected();
+				projected += projectedNow + midTurn;
 				handed += relayed.handed;
 				runnerWorked = runnerWorked || worked;
 				settledTasks = settledTasks || settled;
-				// A resident still running, or a deferred/unconfirmed relay command (e.g. first message waiting for create_conversation), is work remaining.
-				moreWork = settled || projectedNow > 0 || relayed.handed > 0 || relayed.pending || (this.#runner?.residents.length ?? 0) > 0;
+				// The next round re-runs relay at once: a first message deferred behind create_conversation
+				// is handed over in this same drain, the round after the Runner routes its chat — no
+				// alarm, no new wake, no second ceremony. A resident still running, or a deferred/
+				// unconfirmed relay command, is work remaining.
+				moreWork = settled || projectedNow > 0 || midTurn > 0 || relayed.handed > 0 || relayed.pending || (this.#runner?.residents.length ?? 0) > 0;
 				if (!moreWork) break;
 			}
+			// Let the last mid-turn projection finish before the Runner and pools close under it.
+			if (this.#projectChain) await Promise.race([this.#projectChain.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 5_000))]);
+			projected += this.#takeMidTurnProjected();
 			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork };
 			this.#mark(`drain end ${JSON.stringify(summary)}`);
 			await this.ctx.storage.put("lastDrain", { at: Date.now(), ...summary }).catch(() => undefined);

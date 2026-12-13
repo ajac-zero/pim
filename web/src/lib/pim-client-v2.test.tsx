@@ -726,3 +726,44 @@ describe("a chat and the sidebar on Pim v2, with the socket still connecting", (
     });
   });
 });
+
+describe("opening a chat before the server's generation is known", () => {
+  it("awaits the probe and opens no v1 socket against a v2 server", async () => {
+    resetServerGeneration();
+    const { fetchImpl } = server({
+      c1: { messages: [user(1, "hello")], nextBefore: null, liveCursor: at(1) },
+    });
+    // The probe asks for the sidebar's first snapshot, which only v2 serves.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes("/api/snapshot/sidebar")) {
+          return {
+            ok: true,
+            status: 200,
+            type: "basic",
+            json: async () => ({
+              sessions: [],
+              coding: [],
+              nextAfter: null,
+              liveCursor: null,
+            }),
+          } as Response;
+        }
+        void init;
+        return fetchImpl(input);
+      }),
+    );
+    const client = new PimClient();
+    client.open("c1");
+    // While the probe is in flight, no socket of either kind has been opened.
+    expect(LiveSocket.all).toEqual([]);
+    await flush();
+    await flush();
+    // The one socket is the Live service's, never a v1 chat socket.
+    expect(LiveSocket.all.map((socket) => socket.url)).toEqual([
+      "ws://pim.test/api/ws",
+    ]);
+    expect(client.getState()).toMatchObject({ session: "c1", loaded: true });
+  });
+});

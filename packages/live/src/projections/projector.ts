@@ -188,6 +188,14 @@ export class Projector {
 				}
 				return;
 			}
+			case "chat.deleted": {
+				// The chat is gone: no sidebar line, no transcript, and every open client is told so it drops the chat at once instead of offering a ghost.
+				await client.query("DELETE FROM pim_projection.sidebar_session_projection WHERE owner_id = $1 AND chat_id = $2", [ownerId, event.publicChatId]);
+				await client.query("DELETE FROM pim_projection.chat_transcript_projection WHERE owner_id = $1 AND stream_kind = 'chat' AND chat_id = $2", [ownerId, event.publicChatId]);
+				await emit(SIDEBAR_TOPIC, "sidebar.deleted", { chatId: event.publicChatId } as unknown as JsonValue, `chat:${event.publicChatId}`);
+				await emit(chatTopic(event.publicChatId), "chat.deleted", { chatId: event.publicChatId } as unknown as JsonValue, null);
+				return;
+			}
 			case "chat.ui_state": {
 				const payload = event.payload as OutboxPayloads["chat.ui_state"];
 				await client.query("UPDATE pim_projection.chat_transcript_projection SET ui_state = ui_state || $4::jsonb WHERE owner_id = $1 AND stream_kind = 'chat' AND chat_id = $2 AND entry_id = $3", [ownerId, event.publicChatId, payload.entryId, JSON.stringify({ [payload.block]: payload.state })]);

@@ -1,5 +1,5 @@
 import { OwnerId } from "@pim/contracts/identity";
-import { type SqlClient, type SqlPool, withTenantTransaction } from "@pim/contracts/db";
+import { type SqlClient } from "@pim/contracts/db";
 import pg from "pg";
 
 /**
@@ -20,14 +20,21 @@ export class Db {
 		this.#statementTimeoutMs = statementTimeoutMs ?? pool.options.query_timeout ?? 0;
 	}
 
-	#transaction: SqlPool["transaction"] = async (fn) => {
+	/**
+	 * One transaction. `configure` runs right after BEGIN to set the transaction-local settings; the default
+	 * sets only the statement timeout. Callers that also set the tenant fold every setting into that one
+	 * query (see `owner`), so a remote database (Neon through Hyperdrive) costs BEGIN + one SELECT + the
+	 * work + COMMIT, not a round trip per setting.
+	 */
+	#transaction = async <T>(fn: (client: SqlClient) => Promise<T>, configure?: (client: pg.PoolClient) => Promise<void>): Promise<T> => {
 		const client = await this.pool.connect();
 		try {
 			await client.query("BEGIN");
+			if (configure) await configure(client);
 			// The timeout is set transaction-locally rather than as a connection startup parameter: PgBouncer in transaction
 			// mode (Neon's `-pooler` endpoint) rejects `statement_timeout` at startup, while `SET LOCAL` dies with the
 			// transaction and is safe there. Code inside may still narrow it further with its own `SET LOCAL`.
-			if (this.#statementTimeoutMs > 0) await client.query("SELECT set_config('statement_timeout', $1, true)", [`${this.#statementTimeoutMs}ms`]);
+			else if (this.#statementTimeoutMs > 0) await client.query("SELECT set_config('statement_timeout', $1, true)", [`${this.#statementTimeoutMs}ms`]);
 			const result = await fn(client as unknown as SqlClient);
 			await client.query("COMMIT");
 			return result;
@@ -39,11 +46,25 @@ export class Db {
 		}
 	};
 
-	/** Runs `fn` as `ownerId`: row-level security shows it that owner's rows alone. `lookup` also names one secret key, for a row another owner holds that this call must reach (an invite being spent). */
+	/** The one query that sets a transaction's tenant settings, timeout included when this pool has one. */
+	#tenantSettings(ownerId: string, lookup: string): { text: string; values: string[] } {
+		return this.#statementTimeoutMs > 0
+			? { text: "SELECT set_config('pim.owner_id', $1, true), set_config('pim.lookup', $2, true), set_config('statement_timeout', $3, true)", values: [ownerId, lookup, `${this.#statementTimeoutMs}ms`] }
+			: { text: "SELECT set_config('pim.owner_id', $1, true), set_config('pim.lookup', $2, true)", values: [ownerId, lookup] };
+	}
+
+	/**
+	 * Runs `fn` as `ownerId`: row-level security shows it that owner's rows alone. `lookup` also names one
+	 * secret key, for a row another owner holds that this call must reach (an invite being spent). The tenant
+	 * settings are the contracts' `withTenantTransaction` ones — `set_config(..., true)`, transaction-local,
+	 * so a pooled connection never carries one tenant into the next — folded with the lookup and the timeout
+	 * into a single round trip.
+	 */
 	owner<T>(ownerId: string, fn: (tx: Tx) => Promise<T>, lookup = ""): Promise<T> {
-		return withTenantTransaction({ transaction: this.#transaction }, OwnerId.parse(ownerId), async (client) => {
-			await client.query("SELECT set_config('pim.lookup', $1, true)", [lookup]);
-			return fn(client as unknown as Tx);
+		const owner = OwnerId.parse(ownerId);
+		const settings = this.#tenantSettings(owner, lookup);
+		return this.#transaction(async (client) => fn(client as unknown as Tx), async (client) => {
+			await client.query(settings.text, settings.values);
 		});
 	}
 
@@ -59,9 +80,9 @@ export class Db {
 	}
 
 	#run<T>(lookup: string, fn: (tx: Tx) => Promise<T>): Promise<T> {
-		return this.#transaction(async (client) => {
-			await client.query("SELECT set_config('pim.owner_id', '', true), set_config('pim.lookup', $1, true)", [lookup]);
-			return fn(client as unknown as Tx);
+		const settings = this.#tenantSettings("", lookup);
+		return this.#transaction(async (client) => fn(client as unknown as Tx), async (client) => {
+			await client.query(settings.text, settings.values);
 		});
 	}
 

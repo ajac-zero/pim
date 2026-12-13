@@ -48,6 +48,9 @@ export async function workerFetch(request: Request, env: WorkerEnv, ctx?: Worker
 	if (!ingressTrusted(env, request)) return json({ error: "forbidden" }, 403);
 
 	const upgrade = request.headers.get("upgrade")?.toLowerCase();
+	// A v1 socket (`/api/ws?session=...`) is refused before it reaches the Live object, which would
+	// accept it as a Live connection and never send its snapshot: the client fails fast and falls back.
+	if (upgrade === "websocket" && url.pathname === "/api/ws" && url.searchParams.has("session")) return json({ error: "v1 sockets are not served here; use the Live service" }, 400);
 	if (upgrade === "websocket" && ([...LIVE_PATHS, ...OUTPOST_PATHS] as readonly string[]).includes(url.pathname)) {
 		const stub = env.LIVE_RELAY?.getByName("live");
 		if (!stub) return json({ error: "Live sockets are not bound in this deployment" }, 501);

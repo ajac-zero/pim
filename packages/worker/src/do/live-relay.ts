@@ -23,9 +23,24 @@ export const OUTPOST_PATHS = ["/api/computer/connect", "/api/outpost/connect"] a
 interface Attachment {
 	readonly id: string;
 	readonly kind: "live" | "outpost";
+	principal?: Principal;
+	connection?: { receive(frame: string): Promise<void>; subscriptions?: () => { topic: string; cursor?: string }[] };
 	message?: (data: string | Uint8Array) => void;
 	close?: () => void;
 	error?: () => void;
+}
+
+/** One followed topic as persisted across hibernation: where the client resumes from. */
+export interface StoredSubscription {
+	readonly topic: string;
+	readonly cursor?: string;
+}
+
+/** What a hibernated Live socket's sealed record carries: who it is, and what it follows. */
+export interface StoredLiveAttachment {
+	readonly kind: "live";
+	readonly principal: Principal;
+	readonly subscriptions?: readonly StoredSubscription[];
 }
 
 interface RelayRuntime {
@@ -65,7 +80,11 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		const pool = workerPool(this.env, { name: "live-relay" });
 		const pulse = new LocalPulse();
 		const secure = publicUrlOf(this.env).startsWith("https:");
-		const hub = new LiveHub(new LogStore(pool), pulse, new AppLiveIdentity(pool, secure), new LiveAuthorizer());
+		// Push-only: no heartbeat or revalidation polling, so an idle browser tab runs no interval
+		// here, wakes nothing, and makes zero PostgreSQL queries — Neon can scale to zero and this
+		// object can hibernate. Hints still arrive on the pulse; a lost hint is repaired when any
+		// later hint for the topic lands (the bridge re-reads from its last delivered row).
+		const hub = new LiveHub(new LogStore(pool), pulse, new AppLiveIdentity(pool, secure), new LiveAuthorizer(), { heartbeatMs: 0, revalidateMs: 0 });
 		const crypto = keyringOfEnv(this.env);
 		const app = new App(new Db(pool), objectStoreOfEnv(this.env), {
 			env: envRecordOf(this.env),
@@ -200,10 +219,34 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		};
 	}
 
-	async #attachLive(socket: WorkerWebSocket, id: string, principal: Principal): Promise<void> {
-		const record: Attachment = { id, kind: "live" };
+	async #attachLive(socket: WorkerWebSocket, id: string, principal: Principal, options: { restoring?: boolean } = {}): Promise<void> {
+		const record: Attachment = { id, kind: "live", principal };
 		this.#attachments.set(socket, record);
-		attachLiveConnection(this.runtime().hub, principal, this.#adapter(socket, record));
+		const attached = attachLiveConnection(this.runtime().hub, principal, this.#adapter(socket, record));
+		record.connection = attached.connection;
+		if (!options.restoring) this.#wireLivePersistence(record);
+	}
+
+	/**
+	 * Every subscription change re-seals the record, so the topics and cursors a wake must restore are in
+	 * storage before this object sleeps again. Wired only once a socket is live: while stored subscriptions
+	 * are being replayed onto a restored connection, re-sealing on each one would rewrite the record that
+	 * was just read, to no purpose.
+	 */
+	#wireLivePersistence(record: Attachment): void {
+		const connection = record.connection as (typeof record.connection & { onSubscriptionsChanged?: (() => void) | undefined }) | undefined;
+		if (!connection) return;
+		connection.onSubscriptionsChanged = () => {
+			void this.#persistLive(record).catch(() => undefined);
+		};
+	}
+
+	/** Re-seals one Live socket's record with its current subscriptions. */
+	async #persistLive(record: Attachment): Promise<void> {
+		if (!record.principal) return;
+		const subscriptions = record.connection?.subscriptions?.() ?? [];
+		const stored: StoredLiveAttachment = { kind: "live", principal: record.principal, subscriptions };
+		await this.ctx.storage.put(`attach:${record.id}`, await this.#seal(record.id, JSON.stringify(stored)));
 	}
 
 	async #attachOutpost(socket: WorkerWebSocket, id: string, token: string): Promise<void> {
@@ -219,13 +262,25 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 			await this.ctx.storage.delete(`attach:${id}`).catch(() => undefined);
 			return;
 		}
-		const parsed = JSON.parse(plaintext) as { kind: "live"; principal: Principal } | { kind: "outpost"; token: string };
-		if (parsed.kind === "live") await this.#attachLive(socket, id, parsed.principal);
-		else await this.#attachOutpost(socket, id, parsed.token);
+		const parsed = JSON.parse(plaintext) as StoredLiveAttachment | { kind: "outpost"; token: string };
+		if (parsed.kind === "live") {
+			await this.#attachLive(socket, id, parsed.principal, { restoring: true });
+			// Restore what the socket followed before hibernation, from where it left off, so the
+			// next pulse hint reaches it instead of an empty hub connection. Persistence is wired
+			// only after the replay, so restoring does not re-seal the record it just read.
+			const record = this.#attachments.get(socket);
+			for (const sub of parsed.subscriptions ?? []) {
+				await record?.connection?.receive(JSON.stringify({ type: "subscribe", topic: sub.topic, ...(sub.cursor === undefined ? {} : { cursor: sub.cursor }) })).catch(() => undefined);
+			}
+			if (record) this.#wireLivePersistence(record);
+		} else await this.#attachOutpost(socket, id, parsed.token);
 	}
 
 	async #internal(request: Request, pathname: string): Promise<Response> {
 		if (this.env.PIM_INGRESS_SECRET && request.headers.get("x-pim-ingress-secret") !== this.env.PIM_INGRESS_SECRET) return json({ error: "forbidden" }, 403);
+		// A wake from hibernation must reattach every socket (and its subscriptions) before a hint
+		// is published, or the hint lands on an empty hub and the socket hears nothing until it speaks.
+		await this.#restore();
 		const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
 		const { pulse, hub } = this.runtime();
 		if (pathname === "/internal/pulse") await pulse.publish(String(body.topic), body.hint as never);
@@ -255,21 +310,25 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		if (url.pathname.startsWith("/internal/")) return this.#internal(request, url.pathname);
 
 		if ((LIVE_PATHS as readonly string[]).includes(url.pathname)) {
+			// A v1 socket (`/api/ws?session=...`) is not a Live connection: accepting it as one
+			// would leave the client waiting for a snapshot this protocol never sends. Refuse the
+			// upgrade at once so it falls back instead of timing out and reconnecting.
+			if (url.pathname === "/api/ws" && url.searchParams.has("session")) return json({ error: "v1 sockets are not served here; use the Live service" }, 400);
 			const id = crypto.randomUUID();
 			const pair = new WebSocketPair();
 			const server = pair[1];
 			const client = pair[0];
 			this.ctx.acceptWebSocket(server, [`t-${id}`]);
-			const record: Attachment = { id, kind: "live" };
-			this.#attachments.set(server, record);
 			const principal = await this.runtime().hub.identity.authenticate(request).catch(() => null);
 			if (!principal) {
-				this.#attachments.delete(server);
 				server.close(4003, "unauthorized");
 				return new Response(null, { status: 101, webSocket: client } as never);
 			}
 			await this.ctx.storage.put(`attach:${id}`, await this.#seal(id, JSON.stringify({ kind: "live", principal })));
-			attachLiveConnection(this.runtime().hub, principal, this.#adapter(server, record));
+			// Through #attachLive, as a restored socket goes: the record carries the principal, the
+			// hub connection, and the persistence wiring, or this socket's subscriptions would never
+			// reach storage before its first hibernation.
+			await this.#attachLive(server, id, principal);
 			return new Response(null, { status: 101, webSocket: client } as never);
 		}
 

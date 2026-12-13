@@ -41,8 +41,9 @@
 	],
 	"hyperdrive": [
 		{
-			// Replace the id with the Hyperdrive config id (`wrangler hyperdrive create`),
-			// or remove this block and set PIM_DATABASE_URL to the Neon pooler URL instead.
+			// Replace the id with the Hyperdrive config id (`wrangler hyperdrive create --caching-disabled true`),
+			// or remove this block and set PIM_DATABASE_URL to the Neon pooler URL instead. Caching must
+			// stay disabled: tenant transactions set transaction-local config and read their own writes.
 			"binding": "DB",
 			"id": "00000000000000000000000000000000"
 		}

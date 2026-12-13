@@ -4,12 +4,16 @@ import { FakeDOContext, RecordingNamespace, RecordingStub } from "./support/fake
 
 class TestRunnerDO extends RunnerDO {
 	projected = 0;
+	projectCalls = 0;
 	handed = 0;
 	relayQueue: Array<{ handed: number; pending: boolean }> = [];
 	settleQueue: boolean[] = [];
 	runnerSteps = 0;
+	/** Runs inside runRunner, as a Runner commit arriving mid-turn would (via onCommit). */
+	onRunnerStep: (() => Promise<void>) | undefined;
 
 	protected override async project(): Promise<number> {
+		this.projectCalls++;
 		const value = this.projected;
 		this.projected = 0;
 		return value;
@@ -23,7 +27,13 @@ class TestRunnerDO extends RunnerDO {
 	}
 	protected override async runRunner(): Promise<boolean> {
 		this.runnerSteps++;
+		await this.onRunnerStep?.();
 		return true;
+	}
+
+	/** As the Runner's onCommit would: a commit landed, project it now. */
+	commitMidTurn(): Promise<void> {
+		return this.projectSoon();
 	}
 	protected override async settle(): Promise<boolean> {
 		return this.settleQueue.shift() ?? false;
@@ -73,6 +83,51 @@ describe("RunnerDO", () => {
 		const summary = await runner.drain();
 		expect(summary).toEqual({ projected: 0, handed: 1, settledTasks: false, runnerWorked: true, moreWork: false });
 		expect(runner.runnerSteps).toBe(3);
+		expect(ctx.storage.alarm).toBeNull();
+	});
+
+	it("projects commits mid-turn, coalesced, without waiting for runRunner to exit", async () => {
+		const ctx = new FakeDOContext();
+		const runner = new TestRunnerDO(ctx as never, {});
+		// The Runner commits while its step is still running (a streaming partial): onCommit projects it at once.
+		let committed = false;
+		runner.onRunnerStep = async () => {
+			if (committed) return;
+			committed = true;
+			runner.projected = 2;
+			const before = runner.projectCalls;
+			await Promise.all([runner.commitMidTurn(), runner.commitMidTurn(), runner.commitMidTurn()]);
+			// Three commits during one projection coalesce into one extra pass at most; the two rows land now, mid-turn.
+			expect(runner.projectCalls - before).toBeLessThanOrEqual(2);
+			expect(runner.projected).toBe(0);
+		};
+
+		const summary = await runner.drain();
+		expect(summary.projected).toBe(2);
+		expect(summary.moreWork).toBe(false);
+		expect(ctx.storage.alarm).toBeNull();
+	});
+
+	it("delivers a new chat's first message in one drain: deferred behind create, handed next round, projected mid-turn", async () => {
+		const ctx = new FakeDOContext();
+		const runner = new TestRunnerDO(ctx as never, {});
+		runner.relayQueue = [
+			{ handed: 0, pending: true },
+			{ handed: 1, pending: false },
+		];
+		// Round 2's Runner step is the turn starting: its first commits project before the step returns.
+		let steps = 0;
+		runner.onRunnerStep = async () => {
+			if (++steps === 2) {
+				runner.projected = 1;
+				await runner.commitMidTurn();
+			}
+		};
+
+		const summary = await runner.drain();
+		expect(summary).toEqual({ projected: 1, handed: 1, settledTasks: false, runnerWorked: true, moreWork: false });
+		// One drain call, no alarm and no second wake: the passes inside it are immediate, with no resident wait between them.
+		expect(runner.runnerSteps).toBeLessThanOrEqual(3);
 		expect(ctx.storage.alarm).toBeNull();
 	});
 

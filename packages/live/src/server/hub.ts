@@ -34,9 +34,9 @@ export interface Transport {
 }
 
 export type HubOptions = {
-	/** How often each connection compares its topics' heads with what it delivered: the bound on staleness when Pulse is down. */
+	/** How often each connection compares its topics' heads with what it delivered: the bound on staleness when Pulse is down. 0 disables heartbeat polling entirely (push-only delivery; a hibernating Durable Object host sets this so idle sockets make no database queries). */
 	heartbeatMs?: number;
-	/** How often each connection's principal is checked again; revocations announced on Pulse do not wait for it. */
+	/** How often each connection's principal is checked again; revocations announced on Pulse do not wait for it. 0 disables revalidation polling entirely. */
 	revalidateMs?: number;
 	/** The most events a cursor may lag by and still be replayed; beyond it the client takes a snapshot. */
 	maxReplay?: number;
@@ -151,7 +151,10 @@ export class LiveConnection {
 			}
 			this.control({ type: "notice", kind: notice.kind, ...(notice.data === undefined ? {} : { data: notice.data }) });
 		});
-		this.#timers.push(setInterval(() => void this.#heartbeat(), hub.options.heartbeatMs), setInterval(() => void this.#revalidate(), hub.options.revalidateMs));
+		// 0 disables a polling timer completely: push-only hosts (a hibernating Durable Object) set both to 0
+		// so an idle socket runs no interval, wakes no isolate, and queries no database. Node keeps the defaults.
+		if (hub.options.heartbeatMs > 0) this.#timers.push(setInterval(() => void this.#heartbeat(), hub.options.heartbeatMs));
+		if (hub.options.revalidateMs > 0) this.#timers.push(setInterval(() => void this.#revalidate(), hub.options.revalidateMs));
 		for (const timer of this.#timers) timer.unref?.();
 	}
 
@@ -165,6 +168,17 @@ export class LiveConnection {
 
 	get topics(): string[] {
 		return [...this.#bridges.keys()];
+	}
+
+	/** Set by a host that must survive its own sleep (a hibernating Durable Object): called after subscriptions change, so the host can persist them. */
+	onSubscriptionsChanged: (() => void) | undefined;
+
+	/** Each followed topic with the newest cursor delivered on it (or the client's ack), for a host to persist across a sleep. */
+	subscriptions(): { topic: string; cursor?: string }[] {
+		return [...this.#bridges].map(([topic, bridge]) => {
+			const cursor = bridge.latestCursor() ?? this.acked.get(topic);
+			return cursor === undefined ? { topic } : { topic, cursor };
+		});
 	}
 
 	/** One text frame from the client. */
@@ -182,10 +196,12 @@ export class LiveConnection {
 		if (frame.type === "ack") {
 			// Where this client would resume, per topic; the topic of a cursor is whichever bridge delivered it.
 			for (const [topic, bridge] of this.#bridges) if (bridge.delivered(frame.cursor)) this.acked.set(topic, frame.cursor);
+			this.onSubscriptionsChanged?.();
 			return;
 		}
 		if (frame.type === "unsubscribe") {
 			this.#drop(frame.topic);
+			this.onSubscriptionsChanged?.();
 			return;
 		}
 		if (frame.type === "say") {
@@ -226,6 +242,7 @@ export class LiveConnection {
 		const bridge = new Bridge(this.#hub, this, topic);
 		this.#bridges.set(topic, bridge);
 		await bridge.start(cursor);
+		this.onSubscriptionsChanged?.();
 	}
 
 	#drop(topic: string): void {
@@ -359,6 +376,13 @@ class Bridge {
 		private readonly topic: string,
 	) {}
 
+	#latest: string | undefined;
+
+	/** The newest cursor this bridge delivered (or started from), as a client would resume from it. */
+	latestCursor(): string | undefined {
+		return this.#latest;
+	}
+
 	/** Whether `cursor` is one this bridge delivered or started from. */
 	delivered(cursor: string): boolean {
 		try {
@@ -392,6 +416,7 @@ class Bridge {
 				if ("missing" in found) return this.connection.snapshotRequired(this.topic, found.missing);
 				from = found.seq;
 				this.#seen.set(cursor.partitionId, cursor.commitSeq);
+				this.#latest = serializeCursor(cursor as never);
 				this.connection.control({ type: "ack", cursor: serializeCursor(cursor as never) });
 			}
 			const { head, min } = await this.hub.log.bounds(ownerId, this.topic);
@@ -443,6 +468,7 @@ class Bridge {
 					return false;
 				}
 				this.lastSeq = row.seq;
+				this.#latest = serializeCursor(row.cursor);
 				const seen = this.#seen.get(row.cursor.partitionId) ?? -1n;
 				if (row.cursor.commitSeq > seen) this.#seen.set(row.cursor.partitionId, row.cursor.commitSeq);
 				this.connection.deliver(row);

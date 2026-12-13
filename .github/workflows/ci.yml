@@ -317,17 +317,21 @@ jobs:
           POSTGRES_DB: postgres
         ports:
           - 5432:5432
-        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 12
-      minio:
-        image: minio/minio:RELEASE.2025-10-15T17-29-55Z
-        env:
-          MINIO_ROOT_USER: pimroot
-          MINIO_ROOT_PASSWORD: pimrootpassword123
-        ports:
-          - 9000:9000
-        options: --health-cmd "curl -f http://localhost:9000/minio/health/live" --health-interval 5s --health-timeout 5s --health-retries 12
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@v4
+      # MinIO as a step, not a service: upstream minio/minio is a service container without `server /data` (and no longer freely pullable), so run the pinned Chainguard image the external-Postgres smoke uses (scripts/quickstart/smoke-external.sh), which ships both `minio` and `mc`.
+      - name: Start MinIO
+        run: |
+          docker run -d --name pim-minio -p 127.0.0.1:9000:9000 \
+            -e MINIO_ROOT_USER=pimroot -e MINIO_ROOT_PASSWORD=pimrootpassword123 \
+            --entrypoint sh cgr.dev/chainguard/minio@sha256:b9b1cce81a4a6cc9bf250e68d621cc0b9fb8ed15aefe18fcd1840525eab6a81a \
+            -c 'minio server --address ":9000" --console-address ":9001" /data'
+          for _ in $(seq 1 30); do
+            curl -fs http://127.0.0.1:9000/minio/health/live && break
+            sleep 2
+          done
+          curl -fs http://127.0.0.1:9000/minio/health/live
       - uses: ./.github/actions/setup
         with:
           filter: "@pim/worker..."

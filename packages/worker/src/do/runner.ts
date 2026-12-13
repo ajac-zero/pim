@@ -28,6 +28,7 @@ export interface DrainSummary {
 
 /** The least of a runtime Runner a drain needs: wake it, and know when its residents have drained. */
 export interface DrainableRunner {
+	tick(): Promise<void>;
 	wake(): void;
 	readonly residents: readonly unknown[];
 }
@@ -147,9 +148,10 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		return { handed, pending: this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0 };
 	}
 
-	/** Wakes the runtime Runner and waits, bounded, for its residents to drain. */
+	/** Runs a claim+pump tick on the runtime Runner and waits, bounded, for its residents to drain. */
 	protected async runRunner(): Promise<boolean> {
 		const runner = await this.createRunner();
+		await runner.tick();
 		runner.wake();
 		const deadline = Date.now() + 25_000;
 		while (runner.residents.length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -187,7 +189,10 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					console.error("relay", error);
 					return { handed: 0, pending: true };
 				});
-				const worked = await this.runRunner().catch(() => false);
+				const worked = await this.runRunner().catch((error) => {
+					console.error("runner", error);
+					return false;
+				});
 				const settled = await this.settle().catch((error) => {
 					console.error("task settler", error);
 					return true;

@@ -33,18 +33,74 @@ export async function noticeOf(app: App, heard: Heard): Promise<{ kind: string; 
 	}
 }
 
+/**
+ * Whether anyone is listening for notices: in an `all-in-one` process the bridge's `LISTEN` connection is held only
+ * while a Live socket is open in the same process (the hub counts them), so a quiet process holds no database
+ * connection at all and a hosted database beside it can suspend. A Gate process of its own has no local hub and
+ * passes no demand: its bridge listens always, as before, because its notices serve other processes' sockets too.
+ */
+export class NoticeDemand {
+	#wanted = false;
+	readonly #subs = new Set<(wanted: boolean) => void>();
+
+	get wanted(): boolean {
+		return this.#wanted;
+	}
+
+	set(wanted: boolean): void {
+		if (wanted === this.#wanted) return;
+		this.#wanted = wanted;
+		for (const fn of [...this.#subs]) {
+			try {
+				fn(wanted);
+			} catch {
+				// A hearer that throws does not stop the others hearing.
+			}
+		}
+	}
+
+	on(fn: (wanted: boolean) => void): () => void {
+		this.#subs.add(fn);
+		return () => void this.#subs.delete(fn);
+	}
+}
+
 /** Listens for `pim_notice` and tells Pulse. Returns how to stop. */
-export function startNoticeBridge(app: App, pulse: Pick<Pulse, "publishNotice">, databaseUrl: string): () => Promise<void> {
+export function startNoticeBridge(app: App, pulse: Pick<Pulse, "publishNotice">, databaseUrl: string, demand?: NoticeDemand): () => Promise<void> {
 	let stopped = false;
 	let client: pg.Client | undefined;
 	let chain: Promise<void> = Promise.resolve();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	/** The current reconnect delay: doubled on each failure up to a minute, reset by a successful `LISTEN`. */
+	let backoff = 1_000;
+	const wanted = () => !stopped && (demand === undefined || demand.wanted);
+	const scheduleReconnect = () => {
+		if (stopped || timer !== undefined || !wanted()) return;
+		const delay = backoff;
+		backoff = Math.min(backoff * 2, 60_000);
+		timer = setTimeout(() => {
+			timer = undefined;
+			void connect();
+		}, delay);
+		timer.unref?.();
+	};
+	const disconnect = async () => {
+		if (timer !== undefined) clearTimeout(timer);
+		timer = undefined;
+		const current = client;
+		client = undefined;
+		await current?.end().catch(() => undefined);
+	};
 	const connect = async () => {
-		if (stopped) return;
+		if (!wanted() || client !== undefined) return;
 		const next = new pg.Client({ connectionString: databaseUrl });
 		client = next;
 		next.on("error", () => undefined);
 		next.on("end", () => {
-			if (!stopped) setTimeout(() => void connect(), 1_000).unref();
+			// Our own deliberate close (demand ended, or stop) already cleared the way; a server-side end — a
+			// suspended compute, a restarted database — reconnects at the backoff, never in a one-second storm.
+			if (client === next) client = undefined;
+			scheduleReconnect();
 		});
 		next.on("notification", (message) => {
 			let heard: Heard;
@@ -59,12 +115,27 @@ export function startNoticeBridge(app: App, pulse: Pick<Pulse, "publishNotice">,
 				if (notice) await pulse.publishNotice(heard.owner, { ...notice, key: heard.key }).catch(() => undefined);
 			});
 		});
-		await next.connect().then(() => next.query("LISTEN pim_notice")).catch(() => next.end().catch(() => undefined));
+		try {
+			await next.connect();
+			await next.query("LISTEN pim_notice");
+			backoff = 1_000;
+		} catch {
+			if (client === next) client = undefined;
+			await next.end().catch(() => undefined);
+			scheduleReconnect();
+		}
+		// Demand ended (or stop was called) while connecting: the new client is not kept.
+		if (!wanted() && client === next) await disconnect();
 	};
-	void connect();
+	const offDemand = demand?.on((now) => {
+		if (now) void connect();
+		else void disconnect();
+	});
+	if (wanted()) void connect();
 	return async () => {
 		stopped = true;
-		await client?.end().catch(() => undefined);
+		offDemand?.();
+		await disconnect();
 		await chain;
 	};
 }

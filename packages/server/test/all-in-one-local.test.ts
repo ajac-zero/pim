@@ -399,20 +399,20 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 		expect((await results("shell")).at(-1)).toMatch(/(?:Unavailable: (?:shell|outpost).*(?:none is connected|not connected)|is offline)/);
 	}, 180_000);
 
-	it("issues zero PostgreSQL queries while idle, and holds no wake LISTEN connection", async () => {
+	it("issues zero PostgreSQL queries while idle, and holds no LISTEN connection at all", async () => {
 		// Quiet means nobody here: no open app (a Live connection's heartbeat and revalidation are per-connection
 		// work, not idle polling), no computer, no turn in flight.
 		app.ws.terminate();
 		await drainReplyPush();
 		await settledQuiet();
 		await expectQuietFor(4_000);
-		// Boot issued no LISTEN for the runtime's wake, the projector's outbox or Forge's work and cancel channels.
-		expect(bootListens.filter((q) => /pim_runtime_wake|pim_runtime_outbox|pim_forge/.test(q))).toEqual([]);
-		// And the server agrees: the only LISTEN left is the notice bridge's, whose database-trigger payloads have
-		// no in-process sender to ride the wake bus (it issues no query while quiet).
+		// Boot issued no LISTEN at all: no runtime wake, no projector outbox, no Forge channels, and not even the
+		// notice bridge's — in an `all-in-one` it listens only while a Live socket is open in this process, and
+		// none is.
+		expect(bootListens).toEqual([]);
+		// And the server agrees: with no Live WebSocket connected, zero LISTEN connections of any kind remain.
 		const listening = (await stack.admin.query("SELECT query FROM pg_stat_activity WHERE query ILIKE 'LISTEN %'")).rows.map((r) => r.query as string);
-		expect(listening.filter((q) => /pim_runtime|pim_forge/.test(q))).toEqual([]);
-		expect(listening.every((q) => q.includes("pim_notice"))).toBe(true);
+		expect(listening).toEqual([]);
 	}, 240_000);
 
 	it("wakes from idle for a command at once, projects it to Live, and goes quiet again", async () => {

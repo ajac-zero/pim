@@ -15,6 +15,7 @@ import { MemoryPulse } from "@pim/live/server/pulse";
 import { localRelayBus, natsRelayBus, type RelayBus } from "./relay-bus.ts";
 import { type Env, type Hooks, NatsPulse, type Role, startForge, startGate, startLive, startMaintenance, startRunner } from "./roles.ts";
 import { WakeBus } from "./wake-bus.ts";
+import { NoticeDemand } from "./notice-bridge.ts";
 
 export type Process = {
 	host: Host;
@@ -52,13 +53,15 @@ export async function startProcess(command: string, env: Env, hooks: Hooks = {})
 	// they sleep until the wake bus says a write landed (a process running some of the roles keeps its polls and
 	// `LISTEN`s, because the writes that wake it happen elsewhere).
 	const wakeBus = (["gate", "live", "runner", "forge", "maintenance"] as const).every((r) => roles.includes(r)) ? new WakeBus() : undefined;
+	// In an `all-in-one` the Gate's notice bridge listens only while this process's hub has a socket open.
+	const noticeDemand = wakeBus ? new NoticeDemand() : undefined;
 	try {
 		for (const role of roles) {
 			if (role === "gate" || role === "canvas" || role === "relay") {
 				// The relay runs the Gate's sockets; the retired canvas process name remains a Gate alias for existing deployments.
 				if (started.some((s) => s.name === "gate")) continue;
-				started.push(await startGate(config, env, host, pulse, bus, wakeBus));
-			} else if (role === "live") started.push(await startLive(config, env, host, hooks, pulse!, wakeBus));
+				started.push(await startGate(config, env, host, pulse, bus, wakeBus, noticeDemand));
+			} else if (role === "live") started.push(await startLive(config, env, host, hooks, pulse!, wakeBus, noticeDemand));
 			else if (role === "runner") started.push(await startRunner(config, env, host, hooks, local, wakeBus));
 			else if (role === "forge") started.push(await startForge(config, env, host, hooks, bus, wakeBus));
 			else if (role === "maintenance") started.push(await startMaintenance(config, env, host, hooks, wakeBus));

@@ -49,9 +49,11 @@ export type HubOptions = {
 	pumpMs?: number;
 	/** A connection that has had queued events but moved none for this long is closed. */
 	stallCloseMs?: number;
+	/** Called with the count whenever a connection opens or closes: an `all-in-one` process opens its notice bridge only while someone is listening. */
+	onConnectionsChange?: (connections: number) => void;
 };
 
-const DEFAULTS = { heartbeatMs: 1_000, revalidateMs: 5_000, maxReplay: 5_000, replayPage: 500, maxTopics: 8, maxQueueBytes: 1_048_576, highWaterBytes: 65_536, pumpMs: 5, stallCloseMs: 30_000 };
+const DEFAULTS = { heartbeatMs: 1_000, revalidateMs: 5_000, maxReplay: 5_000, replayPage: 500, maxTopics: 8, maxQueueBytes: 1_048_576, highWaterBytes: 65_536, pumpMs: 5, stallCloseMs: 30_000, onConnectionsChange: () => {} };
 
 export class LiveHub {
 	readonly options: Required<HubOptions>;
@@ -86,10 +88,22 @@ export class LiveHub {
 		return bytes;
 	}
 
+	#connectionsChanged(): void {
+		try {
+			this.options.onConnectionsChange(this.#connections.size);
+		} catch {
+			// Whoever counts watchers does not get to break a connection by miscounting.
+		}
+	}
+
 	/** Starts serving an authenticated connection. */
 	connect(principal: Principal, transport: Transport): LiveConnection {
-		const connection = new LiveConnection(this, principal, transport, () => this.#connections.delete(connection));
+		const connection = new LiveConnection(this, principal, transport, () => {
+			this.#connections.delete(connection);
+			this.#connectionsChanged();
+		});
 		this.#connections.add(connection);
+		this.#connectionsChanged();
 		return connection;
 	}
 

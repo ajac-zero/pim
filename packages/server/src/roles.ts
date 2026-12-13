@@ -47,7 +47,7 @@ import { selectDueFiring } from "@pim/triggers/time";
 import type { TriggerSpec } from "@pim/triggers/spec";
 import type { Host } from "./host.ts";
 import { serveSays } from "./live-says.ts";
-import { startNoticeBridge } from "./notice-bridge.ts";
+import { NoticeDemand, startNoticeBridge } from "./notice-bridge.ts";
 import { AppLiveIdentity, deliverApprovalDecisions, deliverForgeDecisions, LiveAuthorizer, mirrorCodingGrants, pageApproval, publishRevocations, surfaceForgeApprovals } from "./identity.ts";
 import { runtimeOutboxSource } from "./runtime-source.ts";
 import { natsRelayBus } from "./relay-bus.ts";
@@ -137,7 +137,7 @@ const pool = (config: ProcessConfig, name: keyof ProcessConfig["pools"]) => {
  * The Gate: the application's HTTP API and sockets, the projections' snapshots, Forge's coding API. It also runs the Relay sockets; `relay` and the legacy `canvas` process alias serve the same code.
  * `pulse` tells Live and the person's open apps what happened, and `bus` reaches a computer another process holds: NATS in a deployment of several processes, in-process ones for an `all-in-one` without NATS.
  */
-export async function startGate(config: ProcessConfig, env: Env, host: Host, pulse?: Pulse, bus?: RelayBus, wakeBus?: WakeBus): Promise<Role> {
+export async function startGate(config: ProcessConfig, env: Env, host: Host, pulse?: Pulse, bus?: RelayBus, wakeBus?: WakeBus, noticeDemand?: NoticeDemand): Promise<Role> {
 	const metrics = metricsOf(host);
 	const db = connectApp(config.databaseUrl, config.pools.foreground.max, config.pools.foreground.statementTimeoutMs);
 	db.pool.on("error", () => {});
@@ -158,8 +158,10 @@ export async function startGate(config: ProcessConfig, env: Env, host: Host, pul
 		app.notices.connect((owner, notice) => void pulse.publishNotice(owner, notice).catch(() => undefined), (heard) => pulse.onSay(heard));
 		// The bridge listens even in an `all-in-one`: the notices it carries are raised by database triggers on rows
 		// (an approval filed, a notification made), whichever process wrote them, and a trigger's payload has no
-		// in-process sender to ride the wake bus. It issues no query while quiet.
-		const stopBridge = startNoticeBridge(app, pulse, config.databaseUrl);
+		// in-process sender to ride the wake bus. There it listens only while a Live socket is open in this process
+		// (the demand the hub counts), so a quiet `all-in-one` holds no database connection at all; a Gate of its own
+		// has no local hub to count and listens always.
+		const stopBridge = startNoticeBridge(app, pulse, config.databaseUrl, wakeBus ? noticeDemand : undefined);
 		stopNotices.push(() => void stopBridge(), serveSays(app, pulse), () => app.notices.close());
 	}
 	deliverApprovalDecisions(app);
@@ -269,11 +271,11 @@ function projectorLoop(projector: Projector, listenerUrl: string, pollMs: number
 }
 
 /** Live: the WebSocket at `/api/ws`, the snapshots, and the projector. Stateless: any replica serves any reconnect from a cursor. */
-export async function startLive(config: ProcessConfig, env: Env, host: Host, hooks: Hooks, pulse: Pulse, wakeBus?: WakeBus): Promise<Role> {
+export async function startLive(config: ProcessConfig, env: Env, host: Host, hooks: Hooks, pulse: Pulse, wakeBus?: WakeBus, noticeDemand?: NoticeDemand): Promise<Role> {
 	const metrics = metricsOf(host);
 	const live = instrumentPool(pool(config, "foreground"), metrics, "live");
 	const secure = config.publicUrl.startsWith("https:");
-	const hub = new LiveHub(new LogStore(live), pulse, new AppLiveIdentity(live, secure), new LiveAuthorizer());
+	const hub = new LiveHub(new LogStore(live), pulse, new AppLiveIdentity(live, secure), new LiveAuthorizer(), noticeDemand ? { onConnectionsChange: (connections) => noticeDemand.set(connections > 0) } : {});
 	const endpoint = liveEndpoint(hub, live, { paths: ["/api/ws", "/live"] });
 	host.handle((req, res) => {
 		if (!(req.url ?? "").startsWith("/snapshot/")) return false;

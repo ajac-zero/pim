@@ -7,7 +7,7 @@ import { MemoryObjectStore } from "@pim/app/objects";
 import type { FileEvent } from "@pim/app/relay";
 import { MemoryPulse, type Notice } from "@pim/live/server/pulse";
 import { serveSays } from "../src/live-says.ts";
-import { startNoticeBridge } from "../src/notice-bridge.ts";
+import { NoticeDemand, startNoticeBridge } from "../src/notice-bridge.ts";
 import { createStack, type Stack } from "./support/stack.ts";
 
 let stack: Stack;
@@ -91,8 +91,51 @@ describe("what changed in a person's space, told to their open apps", () => {
 		expect(notices(bob, "settings")).toHaveLength(1);
 		expect(notices(ada, "settings")).toEqual([]);
 	});
-});
 
+	it("a bridge given a demand listens only while the demand stands, and holds no connection otherwise", async () => {
+		const demand = new NoticeDemand();
+		const pulse2 = new MemoryPulse();
+		const heard2: Notice[] = [];
+		pulse2.subscribeNotices(ada, (notice) => heard2.push(notice));
+		const stopDemandBridge = startNoticeBridge(app, pulse2, stack.url("gate"), demand);
+		const listening = async () => Number(((await app.db.pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE query ILIKE 'LISTEN pim_notice'")).rows[0] as { n: number }).n);
+		const waitUntil = async (what: string, look: () => Promise<boolean>) => {
+			const end = Date.now() + 5_000;
+			while (!(await look())) {
+				if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+		};
+		const project = async (name: string) => app.db.owner(ada, async (tx) => (await tx.query("INSERT INTO pim_app.projects (id, owner_id, name) VALUES (gen_random_uuid(), $1, $2) RETURNING id", [ada, name])).rows[0].id);
+		try {
+			const base = await listening();
+			// No demand: no connection, and a change is not heard through this bridge.
+			await project("Quiet");
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			expect(heard2).toEqual([]);
+			expect(await listening()).toBe(base);
+			// Demand stands: it connects and hears.
+			demand.set(true);
+			await waitUntil("this bridge to listen", async () => (await listening()) > base);
+			await project("Heard");
+			await until("a notice through the demanded bridge", () => heard2.length === 1, 5_000);
+			// Demand ends: the connection closes cleanly and changes go unheard through it.
+			demand.set(false);
+			await waitUntil("this bridge to disconnect", async () => (await listening()) === base);
+			await project("Unheard");
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			expect(heard2).toHaveLength(1);
+			expect(await listening()).toBe(base);
+			// Demand again: it reconnects and hears once more.
+			demand.set(true);
+			await waitUntil("this bridge to listen again", async () => (await listening()) > base);
+			await project("Heard again");
+			await until("a notice after reconnecting", () => heard2.length === 2, 5_000);
+		} finally {
+			await stopDemandBridge();
+		}
+	});
+});
 describe("watching a file over the Live socket", () => {
 	it("holds a file for as long as a socket does, tells of its changes, and lets go with the socket", async () => {
 		const watched: string[] = [];

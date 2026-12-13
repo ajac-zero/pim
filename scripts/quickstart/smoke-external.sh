@@ -27,6 +27,9 @@ PG_CONTAINER="${PROJECT}-postgres"
 PGB_CONTAINER="${PROJECT}-pgbouncer"
 S3_CONTAINER="${PROJECT}-s3"
 PG_IMAGE="postgres:17.2-alpine"
+# The pinned Chainguard MinIO the Langfuse stack uses (deploy/langfuse/compose.yaml): it ships both `minio` and `mc`,
+# and upstream `minio/minio` is no longer pullable without a login.
+MINIO_IMAGE="cgr.dev/chainguard/minio@sha256:b9b1cce81a4a6cc9bf250e68d621cc0b9fb8ed15aefe18fcd1840525eab6a81a"
 # Synthetic, URL-safe credentials for the local containers only.
 SUPER_PASSWORD="qs-ext-super-secret"
 OWNER_PASSWORD="qs-ext-owner-secret"
@@ -145,10 +148,10 @@ docker run -d --name "$PGB_CONTAINER" --network "$EXT_NET" \
 echo "QS_EXT_SMOKE PgBouncer started in transaction mode (strict startup parameters)"
 
 # The S3-compatible store and its bucket, with synthetic root access keys for this run alone.
-docker run -d --name "$S3_CONTAINER" --network "$EXT_NET" \
+docker run -d --name "$S3_CONTAINER" --network "$EXT_NET" -v "${PROJECT}-s3-data:/data" \
 	-e MINIO_ROOT_USER="$S3_ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$S3_SECRET_KEY" \
-	minio/minio:latest server /data --console-address ":9001" >/dev/null
-docker run --rm --network "$EXT_NET" --entrypoint sh minio/mc -c '
+	--entrypoint sh "$MINIO_IMAGE" -c 'minio server --address ":9000" --console-address ":9001" /data' >/dev/null
+docker run --rm --network "$EXT_NET" --entrypoint sh "$MINIO_IMAGE" -c '
 	until mc alias set ext "http://'"$S3_CONTAINER"':9000" "$1" "$2" >/dev/null 2>&1; do sleep 2; done
 	mc mb "ext/'"$S3_BUCKET"'" >/dev/null
 ' sh "$S3_ACCESS_KEY" "$S3_SECRET_KEY" || fail "could not create the S3 bucket"
@@ -336,7 +339,7 @@ SQL
 	}).catch((e) => { console.error(String(e)); process.exit(4); });
 " || fail "could not write the probe object through S3ObjectStore"
 s3_cat() {
-	docker run --rm --network "${PROJECT}_internal" --entrypoint sh minio/mc -c '
+	docker run --rm --network "${PROJECT}_internal" --entrypoint sh "$MINIO_IMAGE" -c '
 		mc alias set ext "http://'"$S3_CONTAINER"':9000" "$1" "$2" >/dev/null 2>&1 && mc cat "ext/'"$S3_BUCKET"'/o_extsmoke/probe.txt"
 	' sh "$S3_ACCESS_KEY" "$S3_SECRET_KEY"
 }

@@ -34,6 +34,8 @@ psql -v ON_ERROR_STOP=1 \
 	"$@" <<'SQL'
 -- The five NOLOGIN process roles, pim_migrator and the one login, as in the local Quickstart's postgres-init.sh and
 -- 0001_foundation.sql (@pim/contracts). Each is created only when absent, with its full privilege ceiling and password.
+-- The two logins are created through \gexec rather than inside the DO block: psql does not substitute :'variable'
+-- inside a $$...$$ dollar-quoted block, so their passwords arrive through format('%L') on an ordinary statement instead.
 DO $$
 BEGIN
 	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pim_gate') THEN CREATE ROLE pim_gate NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB; END IF;
@@ -41,10 +43,10 @@ BEGIN
 	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pim_live') THEN CREATE ROLE pim_live NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB; END IF;
 	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pim_forge') THEN CREATE ROLE pim_forge NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB; END IF;
 	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pim_maintenance') THEN CREATE ROLE pim_maintenance NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB; END IF;
-	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pim_migrator') THEN CREATE ROLE pim_migrator LOGIN PASSWORD :'migrator_password' NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB; END IF;
-	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pim_all_login') THEN CREATE ROLE pim_all_login LOGIN PASSWORD :'all_password' NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB CONNECTION LIMIT 70; END IF;
 END
 $$;
+SELECT format('CREATE ROLE pim_migrator LOGIN PASSWORD %L NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB', :'migrator_password') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pim_migrator') \gexec
+SELECT format('CREATE ROLE pim_all_login LOGIN PASSWORD %L NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB CONNECTION LIMIT 70', :'all_password') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pim_all_login') \gexec
 
 -- The one login is a member of the five process roles and nothing else (a re-grant on a re-run is a harmless warning),
 -- and its idle-transaction timeout matches the local Quickstart's.

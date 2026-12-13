@@ -783,14 +783,15 @@ describe("the quickstart stack", () => {
 	it("bootstraps an external database as a non-superuser owner: the seven roles with their ceilings, idempotent creation, and no superuser statement", () => {
 		const script = read(`${dir}/bootstrap-external-pg.sh`);
 		for (const role of ["pim_gate", "pim_runtime", "pim_live", "pim_forge", "pim_maintenance"]) expect(script, role).toMatch(new RegExp(`CREATE ROLE ${role} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`));
-		expect(script).toMatch(/CREATE ROLE pim_migrator LOGIN PASSWORD :'migrator_password' NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB/);
-		expect(script).toMatch(/CREATE ROLE pim_all_login LOGIN PASSWORD :'all_password' NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB CONNECTION LIMIT 70/);
+		// The logins' passwords arrive through \gexec + format('%L'): psql does not substitute :'variable' inside $$...$$.
+		expect(script).toMatch(/SELECT format\('CREATE ROLE pim_migrator LOGIN PASSWORD %L NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB', :'migrator_password'\) WHERE NOT EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = 'pim_migrator'\) \\gexec/);
+		expect(script).toMatch(/SELECT format\('CREATE ROLE pim_all_login LOGIN PASSWORD %L NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB CONNECTION LIMIT 70', :'all_password'\) WHERE NOT EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = 'pim_all_login'\) \\gexec/);
 		// With every NOSUPERUSER and NOBYPASSRLS taken out, no superuser or bypass is left anywhere in the script.
 		const stripped = script.replaceAll("NOSUPERUSER", "").replaceAll("NOBYPASSRLS", "");
 		expect(stripped).not.toMatch(/SUPERUSER|BYPASSRLS/);
 		// Idempotent: every creation is guarded, membership and grants (which tolerate a re-run) are re-asserted, and the
 		// database grants follow whatever database the bootstrap was pointed at rather than a hard-coded name.
-		expect(script.match(/IF NOT EXISTS \(SELECT 1 FROM pg_roles/g)).toHaveLength(7);
+		expect(script.match(/NOT EXISTS \(SELECT 1 FROM pg_roles/g)).toHaveLength(7);
 		expect(script).toContain("GRANT pim_gate, pim_runtime, pim_live, pim_forge, pim_maintenance TO pim_all_login;");
 		expect(script).toContain("current_database()");
 		expect(script).toContain("ON_ERROR_STOP=1");

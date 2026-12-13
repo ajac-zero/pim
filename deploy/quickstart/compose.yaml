@@ -1,4 +1,4 @@
-# Pim quickstart: the whole product in four small containers, for a laptop or a $4 VPS (about 512 MB of RAM). No VM, no NATS, no SeaweedFS, no PgBouncer.
+# Pim quickstart: the whole product in four small containers, for a laptop or a small VPS. No VM, no NATS, no SeaweedFS, no PgBouncer. (Idle footprint is measured per service by the smoke in .github/workflows/quickstart.yml; no RAM figure is promised here.)
 #
 #   ./init.sh http://localhost:8088          # a trial on this machine, plain HTTP; or `./init.sh https://pim.example.com` on a VPS whose DNS points here (Caddy gets the certificate)
 #   docker compose up -d                     # postgres, pim, web and caddy (and `migrator`, which runs once)
@@ -75,8 +75,10 @@ services:
   pim:
     <<: *pim
     command: ["all-in-one"]
-    # Optional settings (a model, sign-in providers, limits...) are in .env, which env_file passes whole; they are listed in deploy/compose/env.example.
-    env_file: [.env]
+    # Optional settings (a model, sign-in providers, limits...) are in .env, listed in deploy/compose/env.example. This service
+    # reads runtime.env instead — derived by init.sh from .env with the operator database passwords removed — so the app process
+    # never holds the superuser or migrator credentials (PostgreSQL and the migrator get only their own, above).
+    env_file: [runtime.env]
     environment:
       PIM_ROLE: all-in-one
       PIM_PUBLIC_URL: ${PIM_PUBLIC_URL:?set PIM_PUBLIC_URL in .env (run ./init.sh)}

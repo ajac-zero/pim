@@ -1,0 +1,39 @@
+name: Quickstart smoke
+
+# The packaged Quickstart stack end to end (docs/operations.md, "Quickstart"): images built from this checkout, the real
+# init.sh, one-shot migration, edge HTTP through Caddy, least-privilege and credential-scope checks against the resolved
+# config and the actual containers, a synthetic database + object roundtrip across container recreation, idle resource
+# capture, graceful stop and scoped cleanup — on a disposable unique project, loopback only, synthetic secrets only.
+# The faux-provider agent workspace turn is covered by the server package suite (agent-host) in the CI workflow, not
+# through this proxy, by design. No paths filter, as everywhere in this repository: a workflow that does not start
+# leaves its check pending forever.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: quickstart-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: Build the backend and web images from this checkout
+        run: |
+          docker build -f deploy/Dockerfile.server -t "pim-qs-backend:${{ github.run_id }}" .
+          docker build -f deploy/Dockerfile.web -t "pim-qs-web:${{ github.run_id }}" .
+      - name: Smoke the packaged stack
+        env:
+          QS_RUN_ID: ${{ github.run_id }}
+          QS_BACKEND_IMAGE: pim-qs-backend:${{ github.run_id }}
+          QS_WEB_IMAGE: pim-qs-web:${{ github.run_id }}
+        run: bash scripts/quickstart/smoke.sh

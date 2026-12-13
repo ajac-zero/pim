@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -557,7 +557,10 @@ describe("the quickstart stack", () => {
 			} catch (error) {
 				again = (error as { status: number }).status;
 			}
-			return { printed, env, text, again, mode: execFileSync("stat", ["-c", "%a", join(work, ".env")], { encoding: "utf8" }).trim() };
+			const runtimeText = readFileSync(join(work, "runtime.env"), "utf8");
+			const runtime = Object.fromEntries(runtimeText.split("\n").filter((l) => /^[A-Z0-9_a-z]+=/.test(l)).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+			const modeOf = (name: string) => (statSync(join(work, name)).mode & 0o777).toString(8);
+			return { printed, env, text, again, mode: modeOf(".env"), runtime, runtimeMode: modeOf("runtime.env") };
 		} finally {
 			rmSync(work, { recursive: true, force: true });
 		}
@@ -591,6 +594,9 @@ describe("the quickstart stack", () => {
 		expect(compose.services.migrator.depends_on.postgres.condition).toBe("service_healthy");
 		expect(compose.services.pim.depends_on).toEqual({ migrator: { condition: "service_completed_successfully" }, postgres: { condition: "service_healthy" } });
 		expect(Object.keys(compose.services.caddy.depends_on).sort()).toEqual(["pim", "web"]);
+		// Credential scoping: pim reads only the derived runtime.env; no other service reads .env whole.
+		expect(compose.services.pim.env_file).toEqual(["runtime.env"]);
+		for (const name of ["migrator", "web", "caddy"]) expect(compose.services[name].env_file, name).toBeUndefined();
 	});
 
 	it("runs every role in one process on files in a volume, with no NATS and no S3, and a configuration Pim accepts", () => {
@@ -615,6 +621,17 @@ describe("the quickstart stack", () => {
 		// The migrator is the SQL runner, as a login of its own.
 		expect(compose.services.migrator.environment.PIM_ROLE).toBeUndefined();
 		expect(filled(compose.services.migrator.environment.PIM_DATABASE_URL, env)).toMatch(/^postgres:\/\/pim_migrator:[^@]+@postgres:5432\/pim$/);
+		// No service but PostgreSQL itself is handed the operator credentials: pim reads only the derived runtime.env (the
+		// three database passwords removed), the migrator only its own login URL, and web/caddy get no env file at all. In
+		// the resolved configuration, neither the superuser nor the migrator password value appears in pim's environment.
+		expect(pim.env_file).toEqual(["runtime.env"]);
+		for (const name of ["migrator", "web", "caddy"]) expect(compose.services[name].env_file, name).toBeUndefined();
+		const pimEnvValues = Object.values(pim.environment).map((v) => filled(v, env)).join("\n");
+		expect(pimEnvValues).not.toContain(env.POSTGRES_SUPERUSER_PASSWORD!);
+		expect(pimEnvValues).not.toContain(env.PIM_MIGRATOR_DB_PASSWORD!);
+		const migratorEnvValues = Object.values(compose.services.migrator.environment).map((v: unknown) => filled(v, env)).join("\n");
+		expect(migratorEnvValues).not.toContain(env.POSTGRES_SUPERUSER_PASSWORD!);
+		expect(migratorEnvValues).not.toContain(env.PIM_ALL_DB_PASSWORD!);
 	});
 
 	it("writes where the image's non-root user can, on a read-only root: the volume's folder is made in the image and owned by that user", () => {
@@ -671,7 +688,7 @@ describe("the quickstart stack", () => {
 	});
 
 	it("makes a working .env for a trial on this machine: random secrets, a 32-byte key, a VAPID pair, plain HTTP on localhost only", () => {
-		const { env, text, printed, again, mode } = init("http://localhost:8088");
+		const { env, text, printed, again, mode, runtime, runtimeMode } = init("http://localhost:8088");
 		expect(text).not.toMatch(/=CHANGE_ME$/m);
 		expect(env).toMatchObject({ PIM_PUBLIC_URL: "http://localhost:8088", PIM_DOMAIN: ":8088", PIM_HTTP_PORT_MAP: "127.0.0.1:8088:8088", PIM_IMAGE: "ghcr.io/ajac-zero/pim:stable", PIM_WEB_IMAGE: "ghcr.io/ajac-zero/pim-web:stable", PIM_KEK_CURRENT: "k1" });
 		expect(Buffer.from(env.PIM_KEK_K1!, "base64")).toHaveLength(32);
@@ -689,6 +706,12 @@ describe("the quickstart stack", () => {
 		expect(printed).toContain("http://localhost:8088/auth/setup-link");
 		expect(printed).toMatch(/ChatGPT/);
 		expect(printed).toMatch(/ANTHROPIC_API_KEY/);
+		// runtime.env is derived for the pim service alone: the operator database passwords never reach it, its own login's
+		// settings (KEK above all) do, and it is kept to its owner like .env. The second run refreshed it from the same .env.
+		for (const name of ["POSTGRES_SUPERUSER_PASSWORD", "PIM_MIGRATOR_DB_PASSWORD", "PIM_ALL_DB_PASSWORD"]) expect(runtime[name], name).toBeUndefined();
+		expect(runtime.PIM_KEK_K1).toBe(env.PIM_KEK_K1);
+		expect(runtime.PIM_INGRESS_SECRET).toBe(env.PIM_INGRESS_SECRET);
+		expect(runtimeMode).toBe("600");
 		// The same keys are never made twice: a second run refuses and leaves the file.
 		expect(again).toBe(1);
 		// Two runs make different secrets.

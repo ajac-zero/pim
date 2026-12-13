@@ -146,10 +146,44 @@ priv="$(PGPASSWORD="$ALL_PW" "${COMPOSE[@]}" exec -T -e PGPASSWORD postgres psql
 [ "$priv" = "false,false" ] || fail "pim_all_login privileges are $priv (want false,false)"
 visible="$(PGPASSWORD="$ALL_PW" "${COMPOSE[@]}" exec -T -e PGPASSWORD postgres psql -h 127.0.0.1 -U pim_all_login -d pim -tAc "SELECT count(*) FROM pim_app.accounts")"
 [ "$visible" = "0" ] || fail "pim_all_login without an owner sees $visible account rows (want 0 under row-level security)"
-if PGPASSWORD="$ALL_PW" "${COMPOSE[@]}" exec -T -e PGPASSWORD postgres psql -h 127.0.0.1 -U pim_migrator -d pim -tAc "SELECT 1" >/dev/null 2>&1; then
-	fail "pim_all_login password opened the migrator login"
-fi
-echo "QS_SMOKE privilege: pim_all_login is NOSUPERUSER NOBYPASSRLS, RLS-hidden without an owner, and cannot open pim_migrator"
+# Password isolation is tested over the real container network, from inside pim, where postgres:5432 hits the
+# scram-sha-256 host rule. psql on loopback inside postgres would prove nothing: the image's default pg_hba
+# trusts 127.0.0.1, so any password appears to work there. The password is read only from pim's own
+# PIM_DATABASE_URL, inside the container, so it is never on a command line or printed.
+"${COMPOSE[@]}" exec -T pim node --input-type=module -e "
+	import { createRequire } from 'node:module';
+	const pg = createRequire('/app/packages/server/package.json')('pg');
+	const url = new URL(process.env.PIM_DATABASE_URL ?? '');
+	const configFor = (user) => ({ host: url.hostname, port: url.port || 5432, database: url.pathname.replace(/^\//, ''), user, password: decodeURIComponent(url.password), connectionTimeoutMillis: 5000 });
+	(async () => {
+		try {
+			const own = new pg.Client(configFor('pim_all_login'));
+			await own.connect();
+			const me = await own.query('SELECT current_user AS u');
+			await own.end();
+			if (me.rows[0].u !== 'pim_all_login') throw new Error('connected as ' + me.rows[0].u);
+		} catch (e) {
+			console.error('pim_all_login could not connect with its own password from pim (' + (e && e.code ? e.code : 'error') + ')');
+			process.exit(1);
+		}
+		for (const user of ['pim_migrator', 'postgres']) {
+			const client = new pg.Client(configFor(user));
+			try {
+				await client.connect();
+				await client.query('SELECT current_user');
+				await client.end().catch(() => {});
+				console.error('pim_all_login password opened the ' + user + ' login');
+				process.exit(1);
+			} catch (e) {
+				if (!e || e.code !== '28P01') {
+					console.error('want 28P01 for ' + user + ' with the pim_all_login password, got ' + (e && e.code ? e.code : 'error'));
+					process.exit(1);
+				}
+			}
+		}
+	})().catch(() => process.exit(1));
+" || fail "pim_all_login password isolation failed (see above)"
+echo "QS_SMOKE privilege: pim_all_login is NOSUPERUSER NOBYPASSRLS, RLS-hidden without an owner, and its password opens neither pim_migrator nor postgres over the container network"
 
 # Synthetic persistence: one account row and one file-store object survive full container recreation without re-init.
 "${COMPOSE[@]}" exec -T postgres psql -U postgres -d pim -v ON_ERROR_STOP=1 >/dev/null <<'SQL'

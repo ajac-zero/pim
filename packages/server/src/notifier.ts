@@ -23,7 +23,7 @@ export type NotifierOptions = {
 };
 
 /** How far back a pass looks for approvals and replies it has not announced, so a stack started on old data does not announce all of it. */
-const LOOKBACK_MS = 60 * 60 * 1000;
+export const LOOKBACK_MS = 60 * 60 * 1000;
 /** How long a reply waits before its device alert, so a person who is reading it is not alerted, and how long a chat at work is waited for. */
 export const REPLY_DELAY_MS = 10_000;
 const BUSY_RETRY_MS = 30_000;

@@ -20,6 +20,31 @@ import { Client } from "./support/client.ts";
 import { fauxProvider, toolResultsFrom } from "./support/faux.ts";
 import { base } from "./support/processes.ts";
 import { createStack, freePort, replied, type Stack } from "./support/stack.ts";
+import pg from "pg";
+import { WakeBus, WakeWait } from "../src/wake-bus.ts";
+
+/**
+ * Counts the queries this process issues while `on`, across every pool and client, and notes any `LISTEN`: the
+ * idle-quiet proof below boots `all-in-one`, lets it settle, and asserts the count does not move. The test's own
+ * pools go through the same prototypes, so counting is switched on only for the windows being measured.
+ */
+const queryCounter = { count: 0, on: false, listens: [] as string[], texts: [] as string[] };
+const countQuery = (text: unknown) => {
+	if (!queryCounter.on) return;
+	queryCounter.count++;
+	if (typeof text === "string" && queryCounter.texts.length < 60) queryCounter.texts.push(text.replace(/\s+/g, " ").slice(0, 110));
+	if (typeof text === "string" && /^\s*LISTEN\b/i.test(text)) queryCounter.listens.push(text.trim());
+};
+const unpatchedPoolQuery = pg.Pool.prototype.query;
+const unpatchedClientQuery = pg.Client.prototype.query;
+pg.Pool.prototype.query = function (this: unknown, ...args: unknown[]) {
+	countQuery(args[0]);
+	return (unpatchedPoolQuery as unknown as (...a: unknown[]) => unknown).apply(this, args);
+} as typeof pg.Pool.prototype.query;
+pg.Client.prototype.query = function (this: unknown, ...args: unknown[]) {
+	countQuery(args[0]);
+	return (unpatchedClientQuery as unknown as (...a: unknown[]) => unknown).apply(this, args);
+} as typeof pg.Client.prototype.query;
 
 const OWNER = "o_ada";
 const OTHER = "o_bob";
@@ -106,6 +131,47 @@ describe("the in-process Relay bus", () => {
 	});
 });
 
+describe("the wake bus", () => {
+	it("delivers a wake with its payload to that topic's hearers only, and to no one once unsubscribed", () => {
+		const bus = new WakeBus();
+		const seen: string[] = [];
+		const off = bus.on("forge_cancel", ({ threadId }) => seen.push(threadId));
+		bus.on("commands", () => seen.push("commands"));
+		bus.wake("forge_cancel", { threadId: "t1" });
+		bus.wake("commands");
+		off();
+		bus.wake("forge_cancel", { threadId: "t2" });
+		expect(seen).toEqual(["t1", "commands"]);
+	});
+
+	it("a hearer that throws does not stop the others hearing, nor the wake itself", () => {
+		const bus = new WakeBus();
+		const seen: string[] = [];
+		bus.on("projector", () => {
+			throw new Error("bad hearer");
+		});
+		bus.on("projector", () => seen.push("heard"));
+		expect(() => bus.wake("projector")).not.toThrow();
+		expect(seen).toEqual(["heard"]);
+	});
+
+	it("a wait resolves on its wake, on its timeout, at once when woken while busy, and on dispose", async () => {
+		const bus = new WakeBus();
+		const wait = new WakeWait(bus, "tasks");
+		const timed = wait.wait(20);
+		await expect(timed).resolves.toBeUndefined();
+		const woken = wait.wait();
+		bus.wake("tasks");
+		await expect(woken).resolves.toBeUndefined();
+		// Woken while no one waits: the next wait does not sleep.
+		bus.wake("tasks");
+		await wait.wait(60_000);
+		const disposed = wait.wait();
+		wait.dispose();
+		await expect(disposed).resolves.toBeUndefined();
+	});
+});
+
 const COMPUTER = fileURLToPath(new URL("../../../services/computer/pim-computer.ts", import.meta.url));
 
 /** A person's open app: a Live socket that records what it is sent. */
@@ -139,6 +205,57 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 	let daemon: ChildProcess | undefined;
 	let n = 0;
 	let app: OpenApp;
+	/** The `LISTEN`s issued while the process booted: none for the runtime, the projector or Forge may be among them. */
+	let bootListens: string[] = [];
+	/**
+	 * Waits until this process stops issuing queries (every loop asleep), sampling the counter without touching the
+	 * database itself. A resident partition released after its idle unload, a relay confirming handed commands and
+	 * maintenance's startup pass all finish inside this wait.
+	 */
+	const settledQuiet = async (maxMs = 120_000): Promise<void> => {
+		queryCounter.on = true;
+		const deadline = Date.now() + maxMs;
+		let last = -1;
+		let stable = 0;
+		while (Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			if (queryCounter.count === last) {
+				if (++stable >= 6) break;
+			} else {
+				stable = 0;
+				last = queryCounter.count;
+			}
+		}
+		queryCounter.on = false;
+	};
+	/**
+	 * Waits until the latest reply's device alert has been delivered or dropped: it is queued ten seconds after the
+	 * reply, and maintenance wakes at that deadline — a legitimate query a quiet window must not straddle.
+	 */
+	const drainReplyPush = async () => {
+		const conv = (await stack.admin.query("SELECT response_at FROM pim_app.conversations WHERE public_chat_id = $1", [chatId])).rows[0];
+		if (!conv?.response_at) return;
+		const id = `reply-${chatId}-${new Date(conv.response_at).getTime()}`;
+		await waitFor("the reply alert to be delivered or dropped", async () => {
+			const rows = (await stack.admin.query("SELECT state FROM pim_app.push_queue WHERE id = $1", [id])).rows;
+			return rows.length && rows[0].state !== "pending" ? true : undefined;
+		}, 60_000);
+	};
+	/** Asserts no query is issued for `ms` once quiet (the counter-reading itself queries nothing). */
+	const expectQuietFor = async (ms: number) => {
+		queryCounter.count = 0;
+		queryCounter.listens = [];
+		queryCounter.texts = [];
+		queryCounter.on = true;
+		await new Promise((resolve) => setTimeout(resolve, ms));
+		const issued = queryCounter.count;
+		const listens = [...queryCounter.listens];
+		const texts = [...queryCounter.texts];
+		queryCounter.on = false;
+		if (issued > 0) console.log("queries while expecting quiet:", texts);
+		expect(issued).toBe(0);
+		expect(listens).toEqual([]);
+	};
 	const tabs = [{ path: "/workspace/notes/a.md", dirty: true }];
 	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
 	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
@@ -167,6 +284,8 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 		// No proxy stands in front here, so no ingress secret: the computer connects straight to the Gate as it would through Caddy.
 		const ingress = "";
 		admin = new App(connectApp(stack.url("gate"), 4), new MemoryObjectStore());
+		queryCounter.listens = [];
+		queryCounter.on = true;
 		proc = await startProcess(
 			"all-in-one",
 			{
@@ -184,8 +303,10 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 				PIM_MEMORY_NAP: "off",
 				PIM_DEFAULT_MODEL: "faux/m",
 			},
-			{ pollMs: 40, providers: () => [faux.provider] },
+			{ pollMs: 40, idleUnloadMs: 500, providers: () => [faux.provider] },
 		);
+		bootListens = [...queryCounter.listens];
+		queryCounter.on = false;
 		web = new Client(base(proc), ingress);
 		const claim = await admin.identity.issueClaim("bootstrap", null, 3_600_000);
 		const registered = await web.call("POST", "/auth/register", { username: "ada", bootstrap: claim, session: true });
@@ -201,6 +322,8 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 		app.send({ type: "subscribe", topic: `chat:${chatId}` });
 	}, 180_000);
 	afterAll(async () => {
+		pg.Pool.prototype.query = unpatchedPoolQuery;
+		pg.Client.prototype.query = unpatchedClientQuery;
 		app?.ws.terminate();
 		daemon?.kill("SIGKILL");
 		await Promise.allSettled([proc?.close()]);
@@ -276,7 +399,65 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 		expect((await results("shell")).at(-1)).toMatch(/(?:Unavailable: (?:shell|outpost).*(?:none is connected|not connected)|is offline)/);
 	}, 180_000);
 
+	it("issues zero PostgreSQL queries while idle, and holds no LISTEN connection at all", async () => {
+		// Quiet means nobody here: no open app (a Live connection's heartbeat and revalidation are per-connection
+		// work, not idle polling), no computer, no turn in flight.
+		app.ws.terminate();
+		await drainReplyPush();
+		await settledQuiet();
+		await expectQuietFor(4_000);
+		// Boot issued no LISTEN at all: no runtime wake, no projector outbox, no Forge channels, and not even the
+		// notice bridge's — in an `all-in-one` it listens only while a Live socket is open in this process, and
+		// none is.
+		expect(bootListens).toEqual([]);
+		// And the server agrees: with no Live WebSocket connected, zero LISTEN connections of any kind remain.
+		const listening = (await stack.admin.query("SELECT query FROM pg_stat_activity WHERE query ILIKE 'LISTEN %'")).rows.map((r) => r.query as string);
+		expect(listening).toEqual([]);
+	}, 240_000);
+
+	it("wakes from idle for a command at once, projects it to Live, and goes quiet again", async () => {
+		await settledQuiet();
+		app = new OpenApp(proc.host.port, web.cookie, "");
+		await app.opened();
+		app.send({ type: "subscribe", topic: `chat:${chatId}` });
+		await turn("wake me");
+		await waitFor("the woken turn over Live", () => (app.frames.some((f) => f.type === "event" && f.topic === `chat:${chatId}` && JSON.stringify(f.data).includes(`done ${n}`)) ? true : undefined), 15_000);
+		app.ws.terminate();
+		await drainReplyPush();
+		await settledQuiet();
+		await expectQuietFor(3_000);
+	}, 240_000);
+
+	it("maintenance sleeps until a schedule's exact deadline, fires it, and sleeps again", async () => {
+		await settledQuiet();
+		faux.setResponses([fauxAssistantMessage("deadline fired")] as never);
+		const at = Date.now() + 6_000;
+		const created = await web.call("POST", "/api/schedules", { kind: "delay", spec: "6000", prompt: "Deadline check", label: "Deadline", target: "same_chat", chatId });
+		expect(created.status).toBe(201);
+		const scheduleId = created.json.id as string;
+		// The create woke maintenance once; that pass armed one timer for the deadline. From that pass settling
+		// until the deadline passes, nothing queries: the wait between is slept, not polled.
+		await settledQuiet();
+		queryCounter.count = 0;
+		queryCounter.on = true;
+		const until = Math.max(0, at - Date.now() - 400);
+		await new Promise((resolve) => setTimeout(resolve, until));
+		const beforeFire = queryCounter.count;
+		queryCounter.on = false;
+		expect(beforeFire).toBe(0);
+		await waitFor("the scheduled turn", async () => (replied(await transcript(), "deadline fired") ? true : undefined), 30_000);
+		const runs = (await stack.admin.query("SELECT outcome FROM pim_app.schedule_runs WHERE schedule_id = $1", [scheduleId])).rows;
+		expect(runs).toEqual([{ outcome: "fired" }]);
+		// The reply's device alert is queued with its own ten-second delay: maintenance wakes at that deadline too,
+		// sends (here: finds no subscription and drops it), and only then is the process quiet to stay.
+		await drainReplyPush();
+		await settledQuiet();
+		await expectQuietFor(3_000);
+	}, 240_000);
+
 	it("tells Live at once when a session is revoked, which the periodic check would take seconds to find", async () => {
+		app = new OpenApp(proc.host.port, web.cookie, "");
+		await app.opened();
 		const began = Date.now();
 		expect((await web.call("POST", "/auth/sign-out")).status).toBe(200);
 		await waitFor("the open app's socket to be closed", () => (app.closed !== null ? true : undefined), 4_000);

@@ -14,6 +14,7 @@ import type { Db } from "@pim/runtime/db";
 import type { PartitionDirectory } from "@pim/runtime/directory";
 import type { PartitionInbox } from "@pim/runtime/signals";
 import type { Pool } from "pg";
+import { WakeWait, type WakeBus } from "./wake-bus.ts";
 
 type Claimed = { owner_id: string; command_id: string; kind: string; public_chat_id: string; pi_request_id: string; payload: Record<string, unknown>; accepted_at: Date; partition_id: string; provisional_conversation_id: string };
 
@@ -28,14 +29,24 @@ export type RelayDeps = {
 	leaseMs?: number;
 	batch?: number;
 	onError?: (error: unknown) => void;
+	/**
+	 * The process's wake bus (`all-in-one`): while it is given, handing a command to the runtime wakes the Runner at
+	 * once, and the relay itself sleeps without a timer once nothing is handed or deferred, until a wake says a
+	 * command was admitted. Without it the relay polls, as a Runner in a deployment of several processes must.
+	 */
+	wakeBus?: WakeBus;
 };
 
 export class CommandRelay {
 	/** Commands handed to the runtime and not yet taken by pi, to confirm without waiting for their claim to lapse. */
 	readonly #handed = new Map<string, { ownerId: string; partitionId: string; commandId: string }>();
 	readonly #deps: RelayDeps;
-	#timer: ReturnType<typeof setTimeout> | undefined;
 	#running = false;
+	/** Claimed but not handed over last pass (its conversation is not routed yet): the relay looks again shortly. */
+	#deferred = 0;
+	#wait: WakeWait | undefined;
+	#sleepTimer: ReturnType<typeof setTimeout> | undefined;
+	#sleepResolve: (() => void) | undefined;
 
 	constructor(deps: RelayDeps) {
 		this.#deps = deps;
@@ -45,12 +56,16 @@ export class CommandRelay {
 	async tick(): Promise<number> {
 		await this.#confirm();
 		const { rows } = await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3)", [this.#deps.holder, this.#deps.batch ?? 20, this.#deps.leaseMs ?? 15_000]);
+		this.#deferred = 0;
 		let handed = 0;
 		for (const row of rows) {
 			try {
 				if (await this.#hand(row)) handed++;
+				else this.#deferred++;
 			} catch (error) {
 				this.#deps.onError?.(error);
+				// A failed hand is released for a retry: look again shortly rather than sleeping on it.
+				this.#deferred++;
 				await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]).catch(() => undefined);
 			}
 		}
@@ -71,6 +86,8 @@ export class CommandRelay {
 			// The conversation does not exist yet: ask for it, and look again at the next pass.
 			if (row.kind !== "fork") await inbox.enqueueCreateConversation(owner, partition, { commandId: `create:${chat}`, publicChatId: chat, firstInput: null });
 			await pool.query("SELECT pim_app.relay_release($1, $2)", [owner, row.command_id]);
+			// The runtime was given a conversation to make: it should claim the partition now, not at its next poll.
+			this.#deps.wakeBus?.wake("runtime");
 			return false;
 		}
 		const { _fingerprint: _f, _result: _r, ...payload } = row.payload as Record<string, unknown>;
@@ -88,6 +105,8 @@ export class CommandRelay {
 			}),
 		);
 		this.#handed.set(`${owner}\n${row.command_id}`, { ownerId: owner, partitionId: route.partitionId, commandId: row.command_id });
+		// Handed over: the Runner should claim the partition at once.
+		this.#deps.wakeBus?.wake("runtime");
 		return true;
 	}
 
@@ -105,21 +124,63 @@ export class CommandRelay {
 	start(pollMs = 100): void {
 		if (this.#running) return;
 		this.#running = true;
-		const loop = async () => {
-			if (!this.#running) return;
+		if (this.#deps.wakeBus) this.#wait = new WakeWait(this.#deps.wakeBus, "commands");
+		void this.#loop(pollMs);
+	}
+
+	/**
+	 * The relay loop. Without a wake bus it polls as before. With one, it keeps its cadence only while handed work
+	 * is unconfirmed or a claimed command waits for its conversation to be routed; once neither is true it holds no
+	 * timer and claims nothing until a wake says a command was admitted — the first pass runs at once, so commands
+	 * queued before a restart are handed over without waiting.
+	 */
+	async #loop(pollMs: number): Promise<void> {
+		while (this.#running) {
 			let busy = 0;
 			try {
 				busy = await this.tick();
 			} catch (error) {
 				this.#deps.onError?.(error);
+				// A failed pass is retried at the cadence, not slept on: nothing was learned about the queue.
+				this.#deferred++;
 			}
-			if (this.#running) this.#timer = setTimeout(loop, busy > 0 ? 0 : pollMs);
-		};
-		void loop();
+			if (!this.#running) return;
+			if (!this.#wait) {
+				await this.#sleep(busy > 0 ? 0 : pollMs);
+				continue;
+			}
+			if (busy > 0) {
+				await this.#sleep(0);
+				continue;
+			}
+			if (this.#handed.size > 0 || this.#deferred > 0) {
+				await this.#sleep(pollMs);
+				continue;
+			}
+			await this.#wait.wait();
+		}
+	}
+
+	#sleep(ms: number): Promise<void> {
+		return new Promise<void>((resolve) => {
+			this.#sleepResolve = () => {
+				this.#sleepResolve = undefined;
+				resolve();
+			};
+			this.#sleepTimer = setTimeout(() => {
+				this.#sleepTimer = undefined;
+				this.#sleepResolve?.();
+			}, ms);
+			this.#sleepTimer.unref?.();
+		});
 	}
 
 	stop(): void {
 		this.#running = false;
-		if (this.#timer) clearTimeout(this.#timer);
+		if (this.#sleepTimer) clearTimeout(this.#sleepTimer);
+		this.#sleepTimer = undefined;
+		this.#sleepResolve?.();
+		this.#wait?.dispose();
+		this.#wait = undefined;
 	}
 }

@@ -76,5 +76,7 @@ export class Db {
  * PostgreSQL startup parameter `statement_timeout`, which PgBouncer in transaction mode rejects.
  */
 export function connect(connectionString: string, max = 10, statementTimeoutMs = 10_000): Db {
-	return new Db(new pg.Pool({ connectionString, max, query_timeout: statementTimeoutMs }), statementTimeoutMs);
+	// Idle connections close after ten seconds (`idleTimeoutMillis`): a quiet process holds no connection open
+	// against the server, and `pg` sends no keepalive ping of its own.
+	return new Db(new pg.Pool({ connectionString, max, idleTimeoutMillis: 10_000, query_timeout: statementTimeoutMs }), statementTimeoutMs);
 }

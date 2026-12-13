@@ -18,6 +18,7 @@ import type { Db as RuntimeDb } from "@pim/runtime/db";
 import { PgPiStorage } from "@pim/runtime/storage";
 import type { Pool } from "pg";
 import { compressPass } from "./memory-tree.ts";
+import { WakeWait, type WakeBus } from "./wake-bus.ts";
 
 const MAX_TEXT = 20_000;
 const MIN_TEXT = 120;
@@ -124,24 +125,54 @@ export async function napPass(options: NapOptions, failed = new Map<string, numb
 	return written;
 }
 
-/** Starts the nap loop of a Runner, which naps chats and then summarizes the memory they and the agents kept; the returned function stops it, after any pass in flight. */
-export function startMemoryNap(options: NapOptions): () => Promise<void> {
+/**
+ * Starts the nap loop of a Runner, which naps chats and then summarizes the memory they and the agents kept; the returned function stops it, after any pass in flight.
+ * With a wake bus (`all-in-one`) the loop passes until a pass naps and compresses nothing, then holds no timer and
+ * queries nothing until a wake says a chat's turn ended; the first pass runs at once, so chats quiet before a
+ * restart are napped without waiting. Without one it polls, as before.
+ */
+export function startMemoryNap(options: NapOptions, wakeBus?: WakeBus): () => Promise<void> {
 	if (options.env.PIM_MEMORY_NAP === "off") return async () => {};
 	const failed = new Map<string, number>();
 	const failedOwners = new Map<string, number>();
 	let active: Promise<unknown> | undefined;
-	const timer = setInterval(() => {
-		if (!active) {
-			active = napPass(options, failed)
-				.catch((error) => options.onError?.(error))
-				.then(() => compressPass(options, failedOwners))
-				.catch((error) => options.onError?.(error))
-				.finally(() => (active = undefined));
+	const pass = async (): Promise<number> => {
+		const written = await napPass(options, failed).catch((error) => (options.onError?.(error), 0));
+		const kept = await compressPass(options, failedOwners).catch((error) => (options.onError?.(error), 0));
+		return written + kept;
+	};
+	if (!wakeBus) {
+		const timer = setInterval(() => {
+			if (!active) active = pass().finally(() => (active = undefined));
+		}, Number(options.env.PIM_MEMORY_NAP_POLL_MS ?? 60_000));
+		timer.unref();
+		return async () => {
+			clearInterval(timer);
+			await active;
+		};
+	}
+	const wait = new WakeWait(wakeBus, "nap");
+	let stopped = false;
+	active = (async () => {
+		// A long run of passes that kept finding work rests for one poll interval between drains, never hot-loops.
+		let streak = 0;
+		while (!stopped) {
+			const worked = await pass().catch((error) => (options.onError?.(error), 0));
+			if (stopped) return;
+			// A pass that wrote or compressed is followed at once (more may be due); one that found nothing sleeps
+			// completely until a wake says chat activity settled.
+			if (!worked) {
+				streak = 0;
+				await wait.wait();
+			} else if (++streak >= 20) {
+				streak = 0;
+				await wait.wait(Number(options.env.PIM_MEMORY_NAP_POLL_MS ?? 60_000));
+			}
 		}
-	}, Number(options.env.PIM_MEMORY_NAP_POLL_MS ?? 60_000));
-	timer.unref();
+	})().finally(() => (active = undefined));
 	return async () => {
-		clearInterval(timer);
+		stopped = true;
+		wait.dispose();
 		await active;
 	};
 }

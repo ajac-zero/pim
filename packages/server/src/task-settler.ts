@@ -13,6 +13,7 @@ import type pg from "pg";
 import type { App } from "@pim/app/app";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import { replyOfMessage } from "@pim/shared/transcript";
+import { WakeWait, type WakeBus } from "./wake-bus.ts";
 
 export type SettlerOptions = {
 	pool: pg.Pool;
@@ -43,8 +44,11 @@ async function answerOf(db: RuntimeDb, ownerId: string, chat: string): Promise<s
 	return replyOfMessage(message);
 }
 
-/** One pass: the tasks whose run has settled are ended, and the calls waiting for tasks that can no longer be woken are told. */
-export async function settleTasks(o: SettlerOptions): Promise<void> {
+/**
+ * One pass: the tasks whose run has settled are ended, and the calls waiting for tasks that can no longer be woken are told.
+ * Returns whether any open task or wait was found — unsettled ones included — which is whether another pass is due soon.
+ */
+export async function settleTasks(o: SettlerOptions): Promise<boolean> {
 	const open = (await o.pool.query<Open>("SELECT * FROM pim_app.tasks_open($1)", [200])).rows;
 	for (const task of open) {
 		try {
@@ -67,18 +71,47 @@ export async function settleTasks(o: SettlerOptions): Promise<void> {
 			o.onError?.(error);
 		}
 	}
+	return open.length > 0 || waiting.length > 0;
 }
 
-export function startTaskSettler(o: SettlerOptions): { stop(): Promise<void> } {
+export function startTaskSettler(o: SettlerOptions, wakeBus?: WakeBus): { stop(): Promise<void> } {
 	let stopped = false;
 	let active: Promise<void> | undefined;
-	const timer = setInterval(() => {
-		if (!active && !stopped) active = settleTasks(o).catch((error) => o.onError?.(error)).finally(() => (active = undefined)) as Promise<void>;
-	}, o.pollMs ?? 1_000);
+	if (!wakeBus) {
+		const timer = setInterval(() => {
+			if (!active && !stopped) active = settleTasks(o).catch((error) => o.onError?.(error)).finally(() => (active = undefined)) as Promise<void>;
+		}, o.pollMs ?? 1_000);
+		return {
+			async stop() {
+				stopped = true;
+				clearInterval(timer);
+				await active;
+			},
+		};
+	}
+	// With a wake bus (`all-in-one`): pass at the usual cadence only while open tasks or waits exist, then hold no
+	// timer and query nothing until a wake says a run ended or a task was handed out. The first pass runs at once.
+	const wait = new WakeWait(wakeBus, "tasks");
+	active = (async () => {
+		while (!stopped) {
+			let open = false;
+			let failed = false;
+			try {
+				open = await settleTasks(o);
+			} catch (error) {
+				failed = true;
+				o.onError?.(error);
+			}
+			if (stopped) return;
+			// While tasks are open — or the pass failed, so none may have been seen — the cadence holds (a wake
+			// shortens it); once none are open, no timer at all until woken.
+			await wait.wait(open || failed ? (o.pollMs ?? 1_000) : undefined);
+		}
+	})().finally(() => (active = undefined)) as Promise<void>;
 	return {
 		async stop() {
 			stopped = true;
-			clearInterval(timer);
+			wait.dispose();
 			await active;
 		},
 	};

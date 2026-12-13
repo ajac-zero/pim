@@ -6,6 +6,7 @@ import type { EnvelopeCrypto } from "@pim/contracts/platform";
 import { LiveHub } from "@pim/live/server/hub";
 import { LogStore } from "@pim/live/server/log-store";
 import type { Pulse } from "@pim/live/server/pulse";
+import { RelayNobody, type RelayBus, type RelayRequest, type RelayStreamMessage } from "@pim/app/relay";
 import { AppLiveIdentity, LiveAuthorizer, publishRevocations } from "@pim/server/identity";
 import { serveSays } from "@pim/server/live-says";
 import { envRecordOf, objectStoreOfEnv, publicUrlOf, workerPool, type WorkerEnv } from "./env.ts";
@@ -79,6 +80,8 @@ export function runtimeOf(env: WorkerEnv): IsolateRuntime {
 		...(typeof env.PIM_APP_SECRET_KEY === "string" ? { appKey: env.PIM_APP_SECRET_KEY } : {}),
 	}).limitSpaces();
 	const pulse = new LiveRelayPulse(liveRelayPost(env));
+	// The computers' sockets live in the relay object; this isolate reaches them over the bus, as a Runner process reaches a relay process over NATS.
+	app.relay.useBus(liveRelayBusOf(env));
 	publishRevocations(app, pulse);
 	app.relay.changed = (owner) => void pulse.publishNotice(owner, { kind: "computer" }).catch(() => undefined);
 	app.notices.connect(
@@ -100,6 +103,73 @@ export function hubOf(env: WorkerEnv, pool: Pool, pulse: Pulse): LiveHub {
 /** The `LiveRelayDO`'s pulse: subscribers in the object hear publishes made to its internal endpoints and in the object itself. */
 export function localPulseOf(): LocalPulse {
 	return new LocalPulse();
+}
+
+/** A POST to a Durable Object's internal endpoint, with the ingress secret when one is configured; the parsed reply, or undefined when the object is not bound. */
+async function postToObject(env: WorkerEnv, binding: WorkerDONamespace | undefined, name: string, path: string, body: unknown): Promise<Response | undefined> {
+	if (!binding) return undefined;
+	return binding.getByName(name).fetch(`http://pim${path}`, {
+		method: "POST",
+		headers: { "content-type": "application/json", ...(env.PIM_INGRESS_SECRET ? { "x-pim-ingress-secret": env.PIM_INGRESS_SECRET } : {}) },
+		body: JSON.stringify(body),
+	});
+}
+
+/** The relay bus as the Runner isolate uses it: requests go to the `LiveRelayDO` that holds the Outpost sockets, and stream frames the object publishes come back to `hear`. */
+export interface WorkerRelayBus extends RelayBus {
+	/** A stream frame the relay object forwarded here: to this isolate's served handlers and subscribers alike. */
+	hear(ownerId: string, target: string | undefined, message: RelayStreamMessage): void;
+}
+
+const relayBuses = new WeakMap<WorkerEnv, WorkerRelayBus>();
+
+/**
+ * The Outpost relay bus between this isolate (the Runner, the Gate) and the `LiveRelayDO`.
+ * The object holds every Outpost socket and serves their calls (`/internal/relay`); a call
+ * nobody there can answer is `RelayNobody`, as on the NATS and local buses. Frames this
+ * isolate publishes go to the object, which hands them to the computer; frames the computer
+ * sends are forwarded by the object to the Runner object's `/internal/relay-stream`, where
+ * `hear` delivers them to whoever subscribed here.
+ */
+export function liveRelayBusOf(env: WorkerEnv): WorkerRelayBus {
+	let bus = relayBuses.get(env);
+	if (bus) return bus;
+	type Handlers = Parameters<RelayBus["serve"]>[1];
+	const served = new Map<string, Set<Handlers>>();
+	const listening = new Map<string, Set<(message: RelayStreamMessage) => void>>();
+	const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+	const keyOf = (ownerId: string, target?: string) => (target ? `${ownerId}\0${target}` : ownerId);
+	const add = <T>(map: Map<string, Set<T>>, key: string, entry: T): (() => void) => {
+		const entries = map.get(key) ?? new Set<T>();
+		map.set(key, entries);
+		entries.add(entry);
+		return () => {
+			entries.delete(entry);
+			if (entries.size === 0) map.delete(key);
+		};
+	};
+	const hear = (ownerId: string, target: string | undefined, message: RelayStreamMessage): void => {
+		const key = keyOf(ownerId, target);
+		for (const handler of served.get(key) ?? []) queueMicrotask(() => handler.stream(copy(message)));
+		for (const hearer of listening.get(key) ?? []) queueMicrotask(() => hearer(copy(message)));
+	};
+	bus = {
+		hear,
+		serve: (ownerId, handlers, target) => add(served, keyOf(ownerId, target), handlers),
+		async request(ownerId: string, request: RelayRequest, _timeoutMs: number, target?: string) {
+			const response = await postToObject(env, env.LIVE_RELAY, "live", "/internal/relay", { ownerId, target, request, timeoutMs: _timeoutMs }).catch(() => undefined);
+			if (!response || response.status === 404) throw new RelayNobody();
+			const body = (await response.json().catch(() => undefined)) as { reply?: Awaited<ReturnType<RelayBus["request"]>> } | undefined;
+			if (!body?.reply) throw new RelayNobody();
+			return body.reply;
+		},
+		publish(ownerId, message, target) {
+			void postToObject(env, env.LIVE_RELAY, "live", "/internal/relay-stream", { ownerId, target, message }).catch(() => undefined);
+		},
+		subscribe: (ownerId, handler, target) => add(listening, keyOf(ownerId, target), handler),
+	};
+	relayBuses.set(env, bus);
+	return bus;
 }
 
 export { sealString, openString };

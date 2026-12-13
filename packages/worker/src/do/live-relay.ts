@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { App } from "@pim/app/app";
 import { Db } from "@pim/app/db";
 import { openString, sealString } from "@pim/app/crypto";
+import { RelayNobody, type RelayBus, type RelayReply, type RelayRequest, type RelayStreamMessage } from "@pim/app/relay";
 import { attachOutpostConnection, type OutpostSocket } from "@pim/app/sockets";
 import type { Principal } from "@pim/contracts/identity";
 import { LiveHub } from "@pim/live/server/hub";
@@ -31,6 +32,7 @@ interface RelayRuntime {
 	readonly app: App;
 	readonly hub: LiveHub;
 	readonly pulse: LocalPulse;
+	readonly bus: RelayBus;
 }
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -50,6 +52,8 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 	#runtime: RelayRuntime | undefined;
 	#restoring: Promise<void> | undefined;
 	readonly #attachments = new Map<WorkerWebSocket, Attachment>();
+	readonly #relayServed = new Map<string, Set<Parameters<RelayBus["serve"]>[1]>>();
+	readonly #relayListening = new Map<string, Set<(message: RelayStreamMessage) => void>>();
 
 	constructor(ctx: WorkerDOState, env: WorkerEnv) {
 		super(ctx, env);
@@ -81,11 +85,72 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		};
 		app.relay.computerTriggers = new ComputerTriggers(app, wake);
 		servePimOsHooks(app, wake);
-		return { app, hub, pulse };
+		const bus = this.#relayBus();
+		app.relay.useBus(bus);
+		return { app, hub, pulse, bus };
+	}
+
+	/** The relay bus this object serves Outposts on: the Relay registers each held socket here, the Runner isolate's calls arrive at `/internal/relay`, and every frame the object publishes is forwarded to the Runner object, whose subscribers are waiting on it. */
+	#relayBus(): RelayBus {
+		const keyOf = (ownerId: string, target?: string) => (target ? `${ownerId}\0${target}` : ownerId);
+		const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+		const add = <T>(map: Map<string, Set<T>>, key: string, entry: T): (() => void) => {
+			const entries = map.get(key) ?? new Set<T>();
+			map.set(key, entries);
+			entries.add(entry);
+			return () => {
+				entries.delete(entry);
+				if (entries.size === 0) map.delete(key);
+			};
+		};
+		const hearLocal = (ownerId: string, target: string | undefined, message: RelayStreamMessage): void => this.#hearRelayLocal(ownerId, target, message);
+		const rpc = async (ownerId: string, request: RelayRequest, timeoutMs: number, target?: string): Promise<RelayReply> => {
+			const handler = [...(this.#relayServed.get(keyOf(ownerId, target)) ?? [])][0];
+			if (!handler) throw new RelayNobody();
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const answered = Promise.resolve()
+				.then(() => handler.rpc(copy(request)))
+				.then(
+					(reply) => copy(reply),
+					(failed: Error) => ({ ok: false, status: 500, message: failed.message }) satisfies RelayReply,
+				);
+			const late = new Promise<never>((_resolve, reject) => (timer = setTimeout(() => reject(new Error("TIMEOUT")), timeoutMs)));
+			try {
+				return await Promise.race([answered, late]);
+			} finally {
+				clearTimeout(timer);
+			}
+		};
+		return {
+			serve: (ownerId, handlers, target) => add(this.#relayServed, keyOf(ownerId, target), handlers),
+			request: rpc,
+			publish: (ownerId, message, target) => {
+				hearLocal(ownerId, target, message);
+				const runner = this.env.RUNNER?.getByName("runner");
+				if (runner) {
+					void runner
+						.fetch("http://runner/internal/relay-stream", {
+							method: "POST",
+							headers: { "content-type": "application/json", ...(this.env.PIM_INGRESS_SECRET ? { "x-pim-ingress-secret": this.env.PIM_INGRESS_SECRET } : {}) },
+							body: JSON.stringify({ ownerId, target, message }),
+						})
+						.catch(() => undefined);
+				}
+			},
+			subscribe: (ownerId, handler, target) => add(this.#relayListening, keyOf(ownerId, target), handler),
+		};
 	}
 
 	runtime(): RelayRuntime {
 		return (this.#runtime ??= this.createRuntime());
+	}
+
+	/** A stream frame handed to this object's served handlers and local subscribers, without forwarding it on: what the Runner published, for the computer. */
+	#hearRelayLocal(ownerId: string, target: string | undefined, message: RelayStreamMessage): void {
+		const key = target ? `${ownerId}\0${target}` : ownerId;
+		const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+		for (const handler of this.#relayServed.get(key) ?? []) queueMicrotask(() => handler.stream(copy(message)));
+		for (const hearer of this.#relayListening.get(key) ?? []) queueMicrotask(() => hearer(copy(message)));
 	}
 
 	#seal(id: string, plaintext: string): Promise<string> {
@@ -167,6 +232,15 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		else if (pathname === "/internal/notice") await pulse.publishNotice(String(body.ownerId), body.notice as never);
 		else if (pathname === "/internal/revoke") await pulse.publishRevocation(String(body.ownerId), typeof body.sessionId === "string" ? body.sessionId : undefined);
 		else if (pathname === "/internal/say") await pulse.publishSay(String(body.ownerId), body.said as never);
+		else if (pathname === "/internal/relay") {
+			try {
+				const reply = await this.runtime().bus.request(String(body.ownerId), body.request as RelayRequest, typeof body.timeoutMs === "number" ? body.timeoutMs : 30_000, typeof body.target === "string" ? body.target : undefined);
+				return json({ reply });
+			} catch (error) {
+				if (error instanceof RelayNobody) return json({ error: "nobody" }, 404);
+				throw error;
+			}
+		} else if (pathname === "/internal/relay-stream") this.#hearRelayLocal(String(body.ownerId), typeof body.target === "string" ? body.target : undefined, body.message as RelayStreamMessage);
 		else if (pathname === "/internal/status") {
 			let live = 0;
 			let outpost = 0;

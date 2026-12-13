@@ -300,11 +300,51 @@ jobs:
           HELPER_BIN="$(swift build --package-path services/computer/macos --show-bin-path)/pim-outpost-helper"
           PIM_MACOS_HELPER_BIN="$HELPER_BIN" pnpm exec vitest run services/computer/test/computer-files.test.ts services/computer/test/coding-workspace.test.ts services/computer/test/macos-outpost.test.ts services/computer/test/strip-only.test.ts
 
+  # The Worker bundle in real workerd (Miniflare) against a real migrated PostgreSQL 17 and MinIO, with the Compose stand-in model: probes, ingress and auth, an object
+  # round-trip, a chat turn whose codemode tool runs in QuickJS WASM, a Live projection over a WebSocket, an Outpost reconnect, and a maintenance alarm firing on time.
+  workerd:
+    name: Workerd smoke
+    needs: changes
+    if: fromJSON(needs.changes.outputs.scope).jobs.workerd
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 12
+      minio:
+        image: minio/minio:RELEASE.2025-10-15T17-29-55Z
+        env:
+          MINIO_ROOT_USER: pimroot
+          MINIO_ROOT_PASSWORD: pimrootpassword123
+        ports:
+          - 9000:9000
+        options: --health-cmd "curl -f http://localhost:9000/minio/health/live" --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          filter: "@pim/worker..."
+      - run: pnpm --filter @pim/worker exec vitest run test/workerd-e2e.test.ts
+        env:
+          PIM_WORKERD_E2E_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          PIM_S3_ENDPOINT: http://127.0.0.1:9000
+          PIM_S3_ACCESS_KEY: pimroot
+          PIM_S3_SECRET_KEY: pimrootpassword123
+          PIM_S3_BUCKET: pim-objects-e2e
+          PIM_V2_REQUIRE_INFRA: "1"
+
   # The one required check. It always runs, and fails if `changes` failed or if any job fails, is cancelled, or was selected and did not succeed.
   ci:
     name: CI result
     if: always()
-    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, image-backend, image-web, registry, langfuse, image-computer, macos]
+    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, workerd, image-backend, image-web, registry, langfuse, image-computer, macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

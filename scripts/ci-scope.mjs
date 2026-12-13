@@ -207,6 +207,8 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 				desktop: has("services/computer") || has("services/displayd"),
 				packages: checks.packages.rest.length > 0,
 				"server": checks.packages.server,
+				// The workerd conformance test: the wrangler bundle in Miniflare against real PostgreSQL and MinIO. It runs whenever the Worker or anything it imports changed.
+				workerd: has("packages/worker"),
 				"image-backend": images.backend,
 				"image-web": images.web,
 				"image-computer": images.computer,

@@ -2,15 +2,18 @@ import { DurableObject } from "cloudflare:workers";
 import { Projector } from "@pim/live/projections/projector";
 import { PartitionDirectory } from "@pim/runtime/directory";
 import { Db as RuntimeDb } from "@pim/runtime/db";
+import { Runner } from "@pim/runtime/runner";
 import { PartitionInbox } from "@pim/runtime/signals";
+import { createAgentHost } from "@pim/server/agent-host";
 import { CommandRelay } from "@pim/server/command-relay";
 import { settleTasks } from "@pim/server/task-settler";
 import { chatFeedSource } from "@pim/server/chat-feed-source";
 import { combineSources, forgeOutboxSource } from "@pim/server/forge-source";
 import { runtimeOutboxSource } from "@pim/server/runtime-source";
-import { closeWorkerPools, workerPool, type WorkerEnv } from "../env.ts";
+import { createWorkerCodemodeSandbox } from "../codemode.ts";
+import { closeWorkerPools, envRecordOf, workerPool, type WorkerEnv } from "../env.ts";
 import { LiveRelayPulse } from "../pulse.ts";
-import { liveRelayPost, runtimeOf, wakeObject } from "../runtime.ts";
+import { keyringOfEnv, liveRelayBusOf, liveRelayPost, runtimeOf, wakeObject } from "../runtime.ts";
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -34,21 +37,87 @@ export interface DrainableRunner {
  * a maintenance pass that admitted work, or an alarm wakes it; it drains in order —
  * the projector over the runtime, Forge and chat sources (its pulse bridged to the
  * `LiveRelayDO`, so open sockets hear of the commits), the command relay into the
- * runtime's inboxes, the runtime Runner itself when a harness is supplied, and the task
- * settler — repeating while a step still finds work, then closing its database
+ * runtime's inboxes, the runtime Runner itself, and the task settler — repeating while
+ * a step still finds work, then stopping the Runner and closing its database
  * connections so Neon can suspend. An alarm is armed only when work remains for a retry;
  * idle is no alarm, no timer and no connection.
  *
- * The agent harness (the model providers, tools and coding assembly) is not yet wired in
- * workerd: `createRunner` is where it plugs in, and until it does the drain moves every
- * command to the runtime's inbox and reports `runnerWorked: false`.
+ * The Runner it wakes is the real one: `@pim/server`'s agent host (the model catalog from
+ * this deployment's environment and each owner's providers, the prompt sections and the
+ * tool registry) over `@pim/runtime`'s durable Runner, with codemode in the inline
+ * QuickJS sandbox (`../codemode.ts`), the application's services for the tools that
+ * write, and the Outpost relay bus to the `LiveRelayDO` that holds the computers'
+ * sockets. What workerd has not got is left out rather than faked: Forge's coding
+ * assembly (no Docker, no host filesystem — the coding tools answer that they cannot
+ * run) and the host-operations tools (no host daemon to ask). The Runner is built for a
+ * drain and stopped at its end, so a sleeping object holds no lease, timer or
+ * connection; the next wake builds it again over the same databases.
  */
 export class RunnerDO extends DurableObject<WorkerEnv> {
 	#draining: Promise<DrainSummary> | undefined;
+	#runner: Runner | undefined;
+	#host: ReturnType<typeof createAgentHost> | undefined;
+	#starting: Promise<DrainableRunner> | undefined;
 
-	/** The runtime Runner to wake, when this deployment supplies a harness. */
-	protected createRunner(): DrainableRunner | undefined {
-		return undefined;
+	/** The runtime Runner over this deployment's agent host, started idle-sleeping: built once for the drain that creates it, and stopped when the object goes quiet (`#shutdownRunner`). */
+	protected createRunner(): Promise<DrainableRunner> {
+		if (!this.#starting) {
+			this.#starting = (async (): Promise<DrainableRunner> => {
+				const pool = workerPool(this.env);
+				const db = new RuntimeDb(pool);
+				const { app } = runtimeOf(this.env);
+				const bus = liveRelayBusOf(this.env);
+				app.relay.useBus(bus);
+				const runnerRef: { runner?: Runner } = {};
+				const host = createAgentHost({
+					db,
+					env: envRecordOf(this.env),
+					crypto: keyringOfEnv(this.env),
+					app,
+					relay: async () => bus,
+					codemodeSandbox: createWorkerCodemodeSandbox(),
+					hostops: false,
+					applyPromotedModel: (ownerId, conversationId, model, thinkingLevel) => runnerRef.runner?.configureAgentModel(ownerId, conversationId, model, thinkingLevel).then(() => {}, () => {}),
+				});
+				const runner = new Runner({
+					db,
+					harnessOptions: host.harnessOptions,
+					homeRoot: host.homeRoot,
+					chatAgent: host.chatAgent,
+					beforeUserMessage: host.beforeUserMessage,
+					steward: { holderId: "worker-runner" },
+					listen: false,
+					idleSleep: true,
+					idleUnloadMs: 1_000,
+					onEvent: (event) => {
+						if (event.type === "stalled") console.error("runner", `stopped a stalled run in chat ${event.conversationId} of ${event.ownerId}`);
+					},
+					onReport: (error) => console.error("runner", error),
+				});
+				runnerRef.runner = runner;
+				this.#host = host;
+				this.#runner = runner;
+				await runner.start();
+				return runner;
+			})();
+			// A failed start is not cached: the next drain tries again, as a restart would.
+			this.#starting.catch(() => {
+				if (this.#starting) this.#starting = undefined;
+			});
+		}
+		return this.#starting;
+	}
+
+	/** Stops the Runner this drain built and closes its codemode sandbox, so the pools can close behind it. */
+	async #shutdownRunner(): Promise<void> {
+		const runner = this.#runner;
+		const host = this.#host;
+		this.#runner = undefined;
+		this.#host = undefined;
+		this.#starting = undefined;
+		await runner?.stop().catch((error) => console.error("runner stop", error));
+		await host?.closeCodemode().catch(() => undefined);
+		await host?.shutdownTelemetry().catch(() => undefined);
 	}
 
 	/** Projects every committed outbox row, announcing each commit to the relay object. */
@@ -74,10 +143,9 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		return handed;
 	}
 
-	/** Wakes the runtime Runner and waits, bounded, for its residents to drain. False when no harness is supplied. */
+	/** Wakes the runtime Runner and waits, bounded, for its residents to drain. */
 	protected async runRunner(): Promise<boolean> {
-		const runner = this.createRunner();
-		if (!runner) return false;
+		const runner = await this.createRunner();
 		runner.wake();
 		const deadline = Date.now() + 25_000;
 		while (runner.residents.length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -124,7 +192,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 				handed += handedNow;
 				runnerWorked = runnerWorked || worked;
 				settledTasks = settledTasks || settled;
-				moreWork = settled || projectedNow > 0 || handedNow > 0;
+				// A resident still running (its turn outlasted this round's bound) is work remaining: the retry alarm keeps the drain coming, and the Runner stays up for it below.
+				moreWork = settled || projectedNow > 0 || handedNow > 0 || (this.#runner?.residents.length ?? 0) > 0;
 				if (!moreWork) break;
 			}
 			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork };
@@ -132,6 +201,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			if (summary.moreWork) await this.ctx.storage.setAlarm(Date.now() + 5_000).catch(() => undefined);
 			else await this.ctx.storage.deleteAlarm().catch(() => undefined);
 			await wakeObject(this.env, this.env.MAINTENANCE, "maintenance", "/wake");
+			// Only a drained Runner is stopped: one whose residents are still running stays up for the retry alarm, never stopped mid-turn.
+			if ((this.#runner?.residents.length ?? 0) === 0) await this.#shutdownRunner().catch((error) => console.error("runner shutdown", error));
 			await closeWorkerPools().catch(() => undefined);
 			return summary;
 		})().finally(() => {
@@ -147,6 +218,11 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 		if (this.env.PIM_INGRESS_SECRET && request.headers.get("x-pim-ingress-secret") !== this.env.PIM_INGRESS_SECRET) return json({ error: "forbidden" }, 403);
+		if (url.pathname === "/internal/relay-stream" && request.method === "POST") {
+			const body = (await request.json().catch(() => ({}))) as { ownerId?: string; target?: string; message?: never };
+			if (typeof body.ownerId === "string" && body.message) liveRelayBusOf(this.env).hear(body.ownerId, body.target, body.message);
+			return json({ ok: true });
+		}
 		if (url.pathname === "/wake" && request.method === "POST") {
 			const summary = await this.drain();
 			return json({ ok: true, ...summary });

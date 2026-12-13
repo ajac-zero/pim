@@ -1,0 +1,63 @@
+{
+	// Pim on Cloudflare Workers (workerd) — the operator's copy to fill in and use.
+	// Copy this file to packages/worker/wrangler.jsonc (the path Wrangler reads there),
+	// replace every placeholder, then `pnpm --filter @pim/worker exec wrangler deploy`
+	// from packages/worker. The steps around it live in this directory's README.md.
+	// Secrets are never written here: they go in with `wrangler secret put` (README §5).
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "pim",
+	"main": "src/index.ts",
+	"compatibility_date": "2025-04-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"durable_objects": {
+		"bindings": [
+			{ "name": "LIVE_RELAY", "class_name": "LiveRelayDO" },
+			{ "name": "MAINTENANCE", "class_name": "MaintenanceDO" },
+			{ "name": "RUNNER", "class_name": "RunnerDO" }
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["LiveRelayDO", "MaintenanceDO", "RunnerDO"]
+		}
+	],
+	"services": [
+		{
+			// The Worker calling itself: the LiveRelayDO forwards what apps say over
+			// their Live sockets to the Gate isolate that answers them.
+			"binding": "SELF",
+			"service": "pim"
+		}
+	],
+	"r2_buckets": [
+		{
+			"binding": "OBJECTS",
+			"bucket_name": "pim-objects"
+		}
+	],
+	// Either the Hyperdrive block below or PIM_DATABASE_URL (Neon's -pooler URL, set as
+	// a secret) reaches PostgreSQL; the Worker prefers Hyperdrive when it is bound.
+	// Delete this block when using PIM_DATABASE_URL.
+	"hyperdrive": [
+		{
+			"binding": "DB",
+			"id": "<hyperdrive-config-id>"
+		}
+	],
+	// The static web app, built by `pnpm --filter pim-web build` into web/dist.
+	// Uncomment to serve it from this Worker as Cloudflare Assets; requests that match
+	// no asset fall through to the Worker (the Gate). Serve it from a separate Pages
+	// project instead when the web origin must differ from the API origin — then
+	// PIM_PUBLIC_URL below is still the API's public origin for cookies and passkeys.
+	// "assets": {
+	// 	"directory": "../../web/dist",
+	// 	"binding": "ASSETS",
+	// 	"not_found_handling": "single-page-application"
+	// },
+	"vars": {
+		// The public origin of this deployment. Session cookies and passkey relying
+		// parties derive from it, so it must be the exact https origin people open.
+		"PIM_PUBLIC_URL": "https://pim.example.com"
+	}
+}

@@ -21,7 +21,7 @@ import { createProvider } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
-import type { CodemodeSandbox } from "@earendil-works/pi-codemode";
+import type { CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
 import { AgentDoc, createRegistry, defineExtension, GenerationTask, hook, section, type HarnessOptions } from "@earendil-works/pi-durable";
 import { DEFAULT_THINKING_LEVEL, isThinkingLevel, type ThinkingLevel } from "@pim/shared/thinking";
 import { CUT_OFF_REMINDER, DIRECT_REPLY, NOT_ANSWERED, noReply, outOfOutputTokens, REPLY_REMINDER, replyOwed } from "@pim/shared/transcript";
@@ -104,6 +104,10 @@ export type AgentHostOptions = {
 	applyPromotedModel?: ((ownerId: string, conversationId: number, model: { provider: string; modelId: string }, thinkingLevel: ThinkingLevel) => Promise<void> | void) | undefined;
 	/** Server-enforced codemode compute/fanout/output/image budgets; defaults apply when omitted. */
 	codemodeLimits?: PimCodemodeLimits | undefined;
+	/** The sandbox codemode scripts run in, when the deployment supplies its own (workerd's inline QuickJS); absent, the Node worker-thread sandbox. */
+	codemodeSandbox?: CodemodeSandboxBase | undefined;
+	/** The host-operations tools, offered to an admin's agents; a deployment with no host daemon (workerd) turns them off, and the tools are left out entirely. Default on. */
+	hostops?: boolean | undefined;
 };
 
 /** What the catalog calls a provider the deployment shares with everyone. */
@@ -473,8 +477,8 @@ export function createAgentHost(options: AgentHostOptions) {
 	/** The agent a chat runs as, as the Authorizer knows it, for what the host itself does with the person's files: the prompt's skills, the changes told with a message, the environment of the harness. */
 	const agentPrincipal = (ownerId: string, agentId?: string): Principal => ({ kind: "agent", ownerId: OwnerId.parse(ownerId), agentId: agentId ?? "pim" });
 	/** Where `codemode` scripts run, one QuickJS VM in a worker thread for each, concurrency-bounded and heap-capped. */
-	let sandbox: CodemodeSandbox | undefined;
-	const codemodeSandbox = () => (sandbox ??= createPimCodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES, ...(parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES) ? { maxConcurrentSandboxes: parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES) } : {}) }));
+	let sandbox: CodemodeSandboxBase | undefined;
+	const codemodeSandbox = () => (sandbox ??= options.codemodeSandbox ?? createPimCodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES, ...(parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES) ? { maxConcurrentSandboxes: parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES) } : {}) }));
 	const codemodeLimits: PimCodemodeLimits = {
 		...(parseEnvInt(env.PIM_CODEMODE_MAX_ACTIVE_CPU_MS) ? { maxActiveCpuMs: parseEnvInt(env.PIM_CODEMODE_MAX_ACTIVE_CPU_MS) } : {}),
 		...(parseEnvInt(env.PIM_CODEMODE_MAX_TOOL_CALLS) ? { maxToolCalls: parseEnvInt(env.PIM_CODEMODE_MAX_TOOL_CALLS) } : {}),
@@ -938,8 +942,10 @@ export function createAgentHost(options: AgentHostOptions) {
 		])) installAgentExtension(registry, extension);
 		installAgentExtension(registry, defineExtension({ name: "replies", hooks: [promotionHook(ownerId), replyHook(ownerId), ledgerHook(ownerId), progressHook(ownerId), cacheHook(ownerId), compactionModelHook(() => compactionModel(ownerId), now)] }));
 		// An admin's agents may ask the host daemon for operations, each after a person approves it (`./hostops/`).
-		const hostops = await hostopsExtension({ ownerId, partitionId: partition.partitionId, app: options.app, chatOf: deps.chatOf });
-		if (hostops) installAgentExtension(registry, hostops);
+		if (options.hostops !== false) {
+			const hostops = await hostopsExtension({ ownerId, partitionId: partition.partitionId, app: options.app, chatOf: deps.chatOf });
+			if (hostops) installAgentExtension(registry, hostops);
+		}
 		// Codemode is the sole model-facing tool gateway; every other registered tool is `callers: ["tools"]` only, and no standalone `tool_search` is installed.
 		installAgentExtension(
 			registry,

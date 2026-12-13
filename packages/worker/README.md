@@ -28,10 +28,16 @@ are unchanged.
   uses), a pass of the portable sweeps when it fires, and a `/wake` endpoint to
   reschedule when a schedule or trigger changes. Nothing polls.
 - `src/do/runner.ts` — `RunnerDO`: woken on command admission or by maintenance, it
-  drains the projector, the command relay, the runtime Runner (when a harness is
-  supplied) and the task settler to idle, bridges live hints to `LiveRelayDO`, arms an
-  alarm only while work remains, and closes its database connections so Neon can
-  suspend.
+  drains the projector, the command relay, the runtime Runner and the task settler to
+  idle, bridges live hints to `LiveRelayDO`, arms an alarm only while work remains, and
+  closes its database connections so Neon can suspend. The Runner is the real one:
+  `@pim/server`'s agent host (model catalog, prompt sections, the tool registry) over
+  `@pim/runtime`'s durable Runner, codemode in the inline QuickJS sandbox, and the
+  Outpost relay bus to `LiveRelayDO` (`src/runtime.ts`'s `liveRelayBusOf`). It is built
+  for a drain and stopped at idle, so a sleeping object holds no lease, timer or
+  connection. Forge's coding assembly and the host-operations tools are left out (no
+  Docker, no host filesystem, no host daemon in workerd): the coding tools answer that
+  they cannot run, and no turn depends on them.
 - `src/r2-objects.ts` — `R2ObjectStore`, `ObjectStore` over the `OBJECTS` R2 binding.
   Without the binding, `PIM_S3_*` selects `S3ObjectStore`, so a self-hosted `workerd`
   against MinIO or SeaweedFS behaves identically.
@@ -41,8 +47,12 @@ are unchanged.
   option; on Node it keeps its worker-thread default.
 - `src/env.ts` — bindings and variables: `DB` (Hyperdrive) or `PIM_DATABASE_URL`,
   `OBJECTS` (R2) or `PIM_S3_*`, `PIM_PUBLIC_URL`, `PIM_INGRESS_SECRET`, and the
-  `PIM_KEK_*` keys. Pools are small (`max: 4`, idle connections close after five
-  seconds) and a drained object closes them before it sleeps.
+  `PIM_KEK_*` keys. There is no connection reuse: every checkout is a fresh `pg`
+  client, ended on release, and a drained object closes any still open before it
+  sleeps. In workerd a client reused after its first transaction never answers its
+  next `BEGIN`, and checkouts queue behind a pool pulse that never comes (both proven
+  against a real PostgreSQL by the conformance test below), so the Neon pooler or
+  Hyperdrive absorbs a connection per checkout instead.
 
 ## Running
 
@@ -52,17 +62,25 @@ pnpm --filter @pim/worker deploy:dry-run # the bundle proof: wrangler deploy --d
 pnpm --filter @pim/worker test           # unit tests, the bundle build, and Miniflare
 ```
 
-Before a real deploy, replace the placeholder Hyperdrive id in `wrangler.jsonc` (or
-remove the block and set `PIM_DATABASE_URL` to the Neon pooler URL as a secret), set
-`PIM_PUBLIC_URL`, and create the R2 bucket. The database must already be migrated;
-the Worker does not run migrations.
+The full conformance proof is `test/workerd-e2e.test.ts`: the wrangler-built bundle in
+real workerd (Miniflare) against a real migrated PostgreSQL and a real S3/MinIO bucket
+(or Miniflare R2 when no `PIM_S3_ENDPOINT` is set), with the Compose stand-in model
+making a codemode tool call — probes, ingress and auth, an object round-trip, a chat
+turn persisted and projected over a real Live WebSocket, an Outpost reconnect, and a
+maintenance alarm firing. It runs when `PIM_WORKERD_E2E_DATABASE_URL` is set, and in
+CI as the `Workerd smoke` job against PostgreSQL 17 and MinIO services.
+
+Before a real deploy, follow `deploy/cloudflare/README.md`: it has the operator steps
+for Neon, R2, secrets and the web app. The database must already be migrated; the
+Worker does not run migrations.
 
 ## Not yet in workerd
 
-- The agent harness (model providers, tools, coding sandboxes) and Forge's assembly:
-  Forge's wakes and costs, the update check, and the watch renewals stay with the Node
-  maintenance role, and `RunnerDO` moves commands to the runtime's inbox without
-  supplying a harness (`createRunner` is where it plugs in).
+- Forge's assembly (coding sandboxes on Docker, the pool scheduler, Amp threads) and
+  the host-operations tools: they need a host filesystem, a Docker daemon or a host
+  daemon workerd has not got, so the coding tools answer that they cannot run and the
+  host-operations tools are not offered. Forge's wakes and costs, the update check,
+  and the watch renewals stay with the Node maintenance role.
 - Compat routes that need them: the model and boot screens, connector screens and the
   app bridge, the admin screens, computer files and host operations, and diagnostics
   (`src/compat.ts` lists what is served). Their paths answer 404 here.

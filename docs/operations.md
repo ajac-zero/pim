@@ -123,7 +123,7 @@ CI, the image builds and the smoke test do the work a change can reach and nothi
 | --- | --- | --- | --- |
 | the interface (`web/src/…`) | lint, typecheck, web, web-build, node (scripts only), image-web | `pim-web` | yes |
 | `services/web-host/` | the above, daemons, server (it spawns the host), packages (ops) | `pim-web` | yes |
-| one backend package (`app`, `runtime`, …) | lint, typecheck, node, its package tests and its dependents', server, image-backend | `pim` | yes |
+| one backend package (`app`, `runtime`, …) | lint, typecheck, node, its package tests and its dependents', server, Workerd smoke (the Worker bundle in workerd against real PostgreSQL and MinIO), image-backend | `pim` | yes |
 | `@pim/shared` | 10 of 12 (everything that imports it: the web app, the backend, the computer) | `pim`, `pim-web` | yes |
 | `services/computer/` | lint, typecheck, node (the computer's tests), desktop, server, image-backend, image-computer | `pim`, `pim-computer` | yes |
 | `deploy/compose/` only | lint, typecheck, node, packages (ops: the deployment checks) | none | yes |

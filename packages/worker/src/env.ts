@@ -43,19 +43,61 @@ export const databaseUrlOf = (env: WorkerEnv): string => {
 };
 
 /**
- * Isolate-wide pools, by connection string. A Worker isolate is short-lived and its
- * connections must not outlive it — Neon suspends a compute that sees no connections — so
- * the pools are small (`max: 4`), idle connections close after five seconds, and a Durable
- * Object that has drained its work closes them (`closeWorkerPools`) before it sleeps.
+ * A pool that pools nothing: every checkout is a fresh `pg` client, ended on release.
+ * A client reused after its first transaction never answers again in workerd (its
+ * second `BEGIN` reads no reply and times out, and under churn its checkouts queue
+ * behind a pool pulse that never comes — both proven against a real PostgreSQL by
+ * `test/workerd-e2e.test.ts`), so the Worker never reuses a connection. The Neon
+ * pooler or Hyperdrive in front of PostgreSQL absorbs a connection per checkout, and
+ * a quiet isolate holds none at all.
  */
-const pools = new Map<string, pg.Pool>();
+class FreshClientPool extends pg.Pool {
+	readonly #live = new Set<pg.Client>();
+
+	override connect(): Promise<pg.PoolClient>;
+	override connect(callback: (error: Error | undefined, client?: pg.PoolClient, release?: (error?: Error | boolean) => void) => void): void;
+	override connect(callback?: (error: Error | undefined, client?: pg.PoolClient, release?: (error?: Error | boolean) => void) => void): Promise<pg.PoolClient> | void {
+		const promise = (async (): Promise<pg.PoolClient> => {
+			const client = new pg.Client(this.options);
+			client.on("error", () => {});
+			await client.connect();
+			this.#live.add(client);
+			let released = false;
+			const pooled = client as unknown as pg.PoolClient;
+			pooled.release = () => {
+				if (released) return;
+				released = true;
+				this.#live.delete(client);
+				void client.end().catch(() => undefined);
+			};
+			return pooled;
+		})();
+		// `pg`'s own query() checks a client out with a callback, not the returned promise; serve both forms.
+		if (typeof callback === "function") void promise.then((client) => callback(undefined, client, client.release), (error: Error) => callback(error, undefined, undefined));
+		else return promise;
+	}
+
+	override async end(): Promise<void> {
+		const live = [...this.#live];
+		this.#live.clear();
+		await Promise.allSettled(live.map((client) => client.end()));
+	}
+}
+
+/**
+ * Isolate-wide pools, by connection string. A Worker isolate is short-lived and its
+ * connections must not outlive it — Neon suspends a compute that sees no connections —
+ * so a Durable Object that has drained its work closes them (`closeWorkerPools`)
+ * before it sleeps.
+ */
+const pools = new Map<string, FreshClientPool>();
 
 export function workerPool(env: WorkerEnv, options: { max?: number; statementTimeoutMs?: number } = {}): pg.Pool {
 	const connectionString = databaseUrlOf(env);
 	const key = `${connectionString}\0${options.max ?? 4}\0${options.statementTimeoutMs ?? 10_000}`;
 	let pool = pools.get(key);
 	if (!pool) {
-		pool = new pg.Pool({ connectionString, max: options.max ?? 4, idleTimeoutMillis: 5_000, query_timeout: options.statementTimeoutMs ?? 10_000 });
+		pool = new FreshClientPool({ connectionString, max: options.max ?? 4, idleTimeoutMillis: 5_000, query_timeout: options.statementTimeoutMs ?? 10_000 });
 		pool.on("error", () => {});
 		pools.set(key, pool);
 	}

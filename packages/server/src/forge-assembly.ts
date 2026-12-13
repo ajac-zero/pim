@@ -59,6 +59,7 @@ import { ForgeVault } from "@pim/forge/vault";
 import { WorkspaceAgentComputeProvider } from "@pim/forge/workspace-agent";
 import { ForgeWorker } from "@pim/forge/worker";
 import type { Harness } from "@pim/forge/harnesses";
+import type { WakeBus } from "./wake-bus.ts";
 import { codingIdleGraceMs, codingWorkspaceProvider } from "./coding-provider.ts";
 import { harnessEgress, workspaceEgress } from "./openshell.ts";
 import pg from "pg";
@@ -135,7 +136,7 @@ export function ownerChosenModel(db: ForgeDb): NonNullable<PiPortDeps["preferred
 	};
 }
 
-export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypto?: EnvelopeCrypto, opts: { scoped?: boolean; /** Whether this deployment can run Amp, for a process that holds no vault of its own (the Runner, which only starts threads). Default: this process has a vault. */ ampConfigured?: boolean; /** True for a process that is not given the compute backend's credentials (the Runner): its archives leave the sandbox to the forge role's sweep. */ deferTeardown?: boolean; /** True for the Runner of a split-role deployment, which has no route to the sandbox: it builds no compute client (`workspaces` is null) and reads diffs and runs tests through Forge. A test's `overrides.workspaces` still wins. */ noCompute?: boolean; /** Where a person answers what Forge asks them to approve. */ onApprovalFiled?: (filed: ApprovalFiled) => Promise<void>; /** How this process reaches a paired outpost's coding transport, by its owner and computer id; absent where it has no route (the Runner of a split deployment). */ outpostTransport?: (ownerId: string, computerId: string) => OutpostTransport; /** The actor's paired outposts for the destinations picker, live from the process that holds their sockets (the Gate). */ outposts?: (actor: { ownerId: string; role: string }) => Promise<import("@pim/forge/http/rest").OutpostDestinationInfo[]> } = {}): ForgeParts {
+export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypto?: EnvelopeCrypto, opts: { scoped?: boolean; /** Whether this deployment can run Amp, for a process that holds no vault of its own (the Runner, which only starts threads). Default: this process has a vault. */ ampConfigured?: boolean; /** True for a process that is not given the compute backend's credentials (the Runner): its archives leave the sandbox to the forge role's sweep. */ deferTeardown?: boolean; /** True for the Runner of a split-role deployment, which has no route to the sandbox: it builds no compute client (`workspaces` is null) and reads diffs and runs tests through Forge. A test's `overrides.workspaces` still wins. */ noCompute?: boolean; /** Where a person answers what Forge asks them to approve. */ onApprovalFiled?: (filed: ApprovalFiled) => Promise<void>; /** How this process reaches a paired outpost's coding transport, by its owner and computer id; absent where it has no route (the Runner of a split deployment). */ outpostTransport?: (ownerId: string, computerId: string) => OutpostTransport; /** The actor's paired outposts for the destinations picker, live from the process that holds their sockets (the Gate). */ outposts?: (actor: { ownerId: string; role: string }) => Promise<import("@pim/forge/http/rest").OutpostDestinationInfo[]>; /** The process's wake bus (`all-in-one`): a cancel, archive or interrupting steer made through this Forge wakes the worker running the thread at once, as the `pim_forge_cancel` notification does across processes. */ wakeBus?: WakeBus } = {}): ForgeParts {
 	const store = new ForgeStore(db);
 	const authz = new Authz(db, opts.onApprovalFiled);
 	const clock = overrides.clock ?? Date.now;
@@ -227,7 +228,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 			: undefined,
 	});
 	const ampConfigured = opts.ampConfigured ?? vault !== null;
-	const forge = new Forge({ db, store, authz, scheduler, credentials, git, objects: objects as never, orbs: wiring ? ampOrbClients(wiring) : () => null, compute, ampConfigured, promoteOnRelease: !opts.scoped, ...(opts.deferTeardown ? { deferTeardown: true } : {}), ...(opts.outposts ? { outposts: opts.outposts } : {}) });
+	const forge = new Forge({ db, store, authz, scheduler, credentials, git, objects: objects as never, orbs: wiring ? ampOrbClients(wiring) : () => null, compute, ampConfigured, promoteOnRelease: !opts.scoped, ...(opts.deferTeardown ? { deferTeardown: true } : {}), ...(opts.outposts ? { outposts: opts.outposts } : {}), ...(opts.wakeBus ? { onCancel: (threadId: string) => opts.wakeBus!.wake("forge_cancel", { threadId }) } : {}) });
 	return { forge, store, authz, scheduler, credentials, db, worker, stalls: new StallSupervisor(db, store, clock), compute, defaultProvider: defaultCompute?.id ?? null, outpostWorkspaceFor, outposts: opts.outposts ?? null, models, workspaces, git, gitUpstream, gitea, vault, ampConfigured, env };
 }
 
@@ -276,7 +277,18 @@ export function forgeHttp(parts: ForgeParts, o: { authenticate: Authenticate; cr
 	return webCodingShapes({ forge: parts.forge, authenticate: o.authenticate, inner, pageApproval: o.pageApproval });
 }
 
-export type ForgeLoopOptions = { databaseUrl: string; pollMs?: number; stallMs?: number; onError?: (what: string, error: unknown) => void };
+export type ForgeLoopOptions = {
+	databaseUrl: string;
+	pollMs?: number;
+	stallMs?: number;
+	onError?: (what: string, error: unknown) => void;
+	/**
+	 * The process's wake bus (`all-in-one`): while it is given, no `LISTEN` connection is held — wakes on the bus
+	 * replace the notifications — and the poll and stall timers run only while threads are active, queued, running
+	 * or unreaped; once none are, both stop until a wake. Without it the loops poll and listen as before.
+	 */
+	wakeBus?: WakeBus;
+};
 
 /**
  * What keeps coding threads moving: the worker's sweep (a poll, and a wake the moment `pg_notify('pim_forge_work')` says there is input), the scheduler's queue deadlines and promotions,
@@ -289,37 +301,101 @@ export async function startForgeLoops(parts: ForgeParts, o: ForgeLoopOptions): P
 	let stopped = false;
 	let pending = false;
 	let active: Promise<void> | undefined;
+	// With a wake bus, whether any thread still needs a step, a reap or a stall check: active, queued and running
+	// threads, threads with input waiting (due now or held for a retry), orb threads still being polled, workspaces
+	// retained or slots idle past their grace that the reap has not finished, and archived threads awaiting teardown.
+	// A failure to ask counts as busy, so the loops fall back to their cadence rather than sleeping on a lost read.
+	const forgeBusy = async (): Promise<boolean> =>
+		o.wakeBus === undefined ||
+		(await parts.db
+			.query<{ busy: boolean }>(
+				`select exists (
+					select 1 from pim_forge.forge_threads t where
+						t.state in ('provisioning', 'queued', 'running', 'waiting_input')
+						or (t.state in ('idle', 'queued', 'waiting_input', 'failed') and exists (select 1 from pim_forge.forge_inbox i where i.thread_id = t.thread_id and i.status in ('pending', 'sending', 'uncertain')))
+						or (t.state = 'archived' and t.workspace_ref is not null and t.compute_torn_down_at is null and (t.provisioning ->> 'discardUnsaved' = 'true' or (t.teardown_state = 'destroying' and t.destroy_intent is not null)))
+						or t.teardown_state in ('destroying', 'quiescing')
+						or (t.workspace_ref is not null and t.compute_torn_down_at is null and (t.provisioning ->> 'retainedSince') is not null and t.state in ('idle', 'failed', 'waiting_input'))
+						or (t.harness = 'amp' and t.orb is not null and t.state in ('running', 'waiting_input', 'idle'))
+				) or exists (select 1 from pim_forge.forge_slots where idle_since is not null)
+				or exists (select 1 from pim_forge.forge_compute_usage u join pim_forge.forge_slots s on s.thread_id = u.thread_id where u.ended_at is null and u.cap_at is not null and u.cap_at <= now()) as busy`,
+			)
+			.then((r) => r.rows[0]?.busy ?? true)
+			.catch((e) => (fail("busy", e), true)));
+	let poll: ReturnType<typeof setInterval> | undefined;
+	let stalls: ReturnType<typeof setInterval> | undefined;
+	const clearTimers = () => {
+		if (poll) clearInterval(poll);
+		if (stalls) clearInterval(stalls);
+		poll = undefined;
+		stalls = undefined;
+	};
+	const armTimers = () => {
+		if (poll || stalls || stopped) return;
+		poll = setInterval(tick, o.pollMs ?? 1000);
+		stalls = setInterval(async () => {
+			const ids = (await parts.db.query<{ thread_id: string }>("select thread_id from pim_forge.forge_threads where state = 'running'").catch(() => ({ rows: [] }))).rows;
+			for (const { thread_id } of ids) await parts.stalls.check(thread_id).catch((e) => fail("stall", e));
+		}, o.stallMs ?? 15_000);
+	};
 	const tick = () => {
 		if (stopped) return;
 		if (active) return void (pending = true);
 		active = (async () => {
+			let worked = 0;
 			do {
 				pending = false;
-				await parts.scheduler.sweep().catch((e) => fail("scheduler", e));
-				await parts.worker.reap((id) => parts.forge.autosave(id)).catch((e) => fail("reap", e));
-				await parts.worker.reapArchived().catch((e) => fail("reap_archived", e));
-				await parts.worker.dispatch().catch((e) => fail("worker", e));
+				worked += (await parts.scheduler.sweep().catch((e) => (fail("scheduler", e), []))).length;
+				worked += (await parts.worker.reap((id) => parts.forge.autosave(id)).catch((e) => (fail("reap", e), []))).length;
+				worked += (await parts.worker.reapArchived().catch((e) => (fail("reap_archived", e), []))).length;
+				worked += await parts.worker.dispatch().catch((e) => (fail("worker", e), 0));
 			} while (pending && !stopped);
+			if (stopped) return;
+			if (o.wakeBus) {
+				// What the tick stepped is projected, and its wakes and costs are maintenance's to deliver.
+				if (worked > 0) {
+					o.wakeBus.wake("projector");
+					o.wakeBus.wake("maintenance");
+				}
+				// Idle-quiet: with nothing the loops still owe a step, both timers stop and only a wake restarts them.
+				if (await forgeBusy()) armTimers();
+				else clearTimers();
+			}
 		})().finally(() => (active = undefined));
 	};
-	const listener = new pg.Client({ connectionString: o.databaseUrl });
-	listener.on("error", (e) => fail("listen", e));
-	// An abort, an archive or an interrupting steer is made in another process: a worker running that thread's turn looks at it at once.
-	listener.on("notification", (m) => (m.channel === "pim_forge_cancel" ? parts.worker.cancel(m.payload ?? "") : tick()));
-	await listener.connect();
-	await listener.query("LISTEN pim_forge_work");
-	await listener.query("LISTEN pim_forge_cancel");
-	const poll = setInterval(tick, o.pollMs ?? 1000);
-	const stalls = setInterval(async () => {
-		const ids = (await parts.db.query<{ thread_id: string }>("select thread_id from pim_forge.forge_threads where state = 'running'").catch(() => ({ rows: [] }))).rows;
-		for (const { thread_id } of ids) await parts.stalls.check(thread_id).catch((e) => fail("stall", e));
-	}, o.stallMs ?? 15_000);
+	if (!o.wakeBus) {
+		const listener = new pg.Client({ connectionString: o.databaseUrl });
+		listener.on("error", (e) => fail("listen", e));
+		// An abort, an archive or an interrupting steer is made in another process: a worker running that thread's turn looks at it at once.
+		listener.on("notification", (m) => (m.channel === "pim_forge_cancel" ? parts.worker.cancel(m.payload ?? "") : tick()));
+		await listener.connect();
+		await listener.query("LISTEN pim_forge_work");
+		await listener.query("LISTEN pim_forge_cancel");
+		poll = setInterval(tick, o.pollMs ?? 1000);
+		stalls = setInterval(async () => {
+			const ids = (await parts.db.query<{ thread_id: string }>("select thread_id from pim_forge.forge_threads where state = 'running'").catch(() => ({ rows: [] }))).rows;
+			for (const { thread_id } of ids) await parts.stalls.check(thread_id).catch((e) => fail("stall", e));
+		}, o.stallMs ?? 15_000);
+		tick();
+		return async () => {
+			stopped = true;
+			clearTimers();
+			await listener.end().catch(() => {});
+			await active;
+			await parts.worker.drain();
+		};
+	}
+	const offForge = o.wakeBus.on("forge", () => tick());
+	const offCancel = o.wakeBus.on("forge_cancel", ({ threadId }) => {
+		parts.worker.cancel(threadId);
+		tick();
+	});
 	tick();
 	return async () => {
 		stopped = true;
-		clearInterval(poll);
-		clearInterval(stalls);
-		await listener.end().catch(() => {});
+		offForge();
+		offCancel();
+		clearTimers();
 		await active;
 		await parts.worker.drain();
 	};

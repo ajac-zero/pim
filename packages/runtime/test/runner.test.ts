@@ -5,6 +5,7 @@ import { ModelAdmission, admitModels } from "../src/admission.ts";
 import { PartitionDirectory } from "../src/directory.ts";
 import { assertDurability } from "../src/durability.ts";
 import { assessInspection } from "../src/quiescence.ts";
+import pg from "pg";
 import { createTestDatabase, type TestDatabase } from "./support/pg.ts";
 import { uniqueOwner } from "./support/partition.ts";
 import { command } from "./support/commands.ts";
@@ -541,5 +542,51 @@ describe("compacting on demand", () => {
 		expect(seen[0]).toContain("three w0");
 		expect(seen[0]).not.toContain("two w0");
 		await runner.stop();
+	}, 60_000);
+});
+
+describe("idle sleep", () => {
+	it("claims nothing and queries nothing while asleep, and a wake runs the waiting command at once", async () => {
+		const ownerId = uniqueOwner();
+		const rig = createRig(database.db, ownerId);
+		const directory = new PartitionDirectory(database.db);
+		const home = await directory.createPartition(ownerId, { kind: "home" });
+		const runner = rig.runner({ idleSleep: true });
+		await runner.start();
+		await waitFor("the runner to fall asleep", () => (runner.sleeping ? true : undefined), 10_000);
+		// While asleep no claim is made: the shared pool, the only way this Runner reaches PostgreSQL, stays silent.
+		const pool = database.db.pool;
+		const query = pool.query;
+		const clientQuery = pg.Client.prototype.query;
+		let issued = 0;
+		const count = function (this: unknown, original: unknown, ...args: unknown[]) {
+			issued++;
+			return (original as (...a: unknown[]) => unknown).apply(this, args);
+		};
+		pool.query = function (this: unknown, ...args: unknown[]) {
+			return count.call(this, query, ...args);
+		} as typeof pool.query;
+		pg.Client.prototype.query = function (this: unknown, ...args: unknown[]) {
+			return count.call(this, clientQuery, ...args);
+		} as typeof pg.Client.prototype.query;
+		const uncount = () => {
+			pool.query = query;
+			pg.Client.prototype.query = clientQuery;
+		};
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 1_500));
+			expect(issued).toBe(0);
+			expect(runner.sleeping).toBe(true);
+			uncount();
+			rig.faux.setResponses([fauxAssistantMessage("awake")]);
+			await hello(runner, ownerId, home, "wake-up");
+			runner.wake();
+			await waitFor("the woken command to answer", async () => ((await readTranscript(database.db, ownerId, home, 1)).some((e) => textOf(e) === "awake") ? true : undefined), 15_000);
+			// And it falls asleep again once the partition is released.
+			await waitFor("the runner to sleep again", () => (runner.sleeping ? true : undefined), 15_000);
+		} finally {
+			uncount();
+			await runner.stop();
+		}
 	}, 60_000);
 });

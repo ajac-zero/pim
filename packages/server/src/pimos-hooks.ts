@@ -5,6 +5,12 @@
 import type { App } from "@pim/app/app";
 import { handlePimOsHook } from "@pim/app/pimos-hooks";
 
-export function servePimOsHooks(app: App): void {
-	app.relay.pimosHook = (ownerId, hook, signal) => handlePimOsHook(app, ownerId, hook, { signal });
+/** `onAdmitted`, when given, runs after a hook that puts words in a chat or fires a trigger: in an `all-in-one` it wakes the loops that work now has. */
+export function servePimOsHooks(app: App, onAdmitted?: () => void): void {
+	app.relay.pimosHook = async (ownerId, hook, signal) => {
+		const answered = await handlePimOsHook(app, ownerId, hook, { signal });
+		const action = (hook as { action?: unknown })?.action;
+		if (action === "send" || action === "attach" || action === "ask" || action === "event") onAdmitted?.();
+		return answered;
+	};
 }

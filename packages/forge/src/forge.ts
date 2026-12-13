@@ -53,6 +53,12 @@ export type ForgeConfig = {
 	 * certificate): `archive` then only records the archive, and the forge role's sweep (`ForgeWorker.reapArchived`) deletes the sandbox.
 	 */
 	deferTeardown?: boolean;
+	/**
+	 * Called with the thread id wherever a `pim_forge_cancel` notification is sent (a steer that interrupts, a
+	 * cancel, an archive): in a process that also runs the forge worker (`all-in-one`), it stops the running turn
+	 * at once without a `LISTEN` connection. Absent where the notification alone carries it.
+	 */
+	onCancel?: (threadId: string) => void;
 };
 
 /** One paired outpost as destinations read it: live state and why it cannot run a thread yet, when it cannot. */
@@ -429,7 +435,10 @@ export class Forge {
 			await this.markWorkspaceActive(q, t.threadId);
 			return { queued };
 		});
-		if (interrupt) await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
+		if (interrupt) {
+			await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
+			this.c.onCancel?.(t.threadId);
+		}
 		return out;
 	}
 
@@ -493,6 +502,7 @@ export class Forge {
 		});
 		// A worker stepping the thread stops its turn at once; one that isn't told finds out on its next look at the thread.
 		await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
+		this.c.onCancel?.(t.threadId);
 		let state: ThreadRow["cancelState"] = "requested";
 		if (capabilitiesOf(t.harness).family === "remote-orb" && t.orb) {
 			const client = await this.c.orbs(t);
@@ -1050,6 +1060,7 @@ export class Forge {
 			await this.c.store.emit(q, "projection", `archived:${t.threadId}`, t.threadId, { type: "coding.archived", threadId: t.threadId });
 		});
 		await this.c.db.query("select pg_notify('pim_forge_cancel', $1)", [t.threadId]);
+		this.c.onCancel?.(t.threadId);
 		await this.drainBoundedOps(t.threadId);
 		await this.c.scheduler.release(t.threadId, "archived", { promote: this.c.promoteOnRelease !== false });
 		// Retain the workspace: no teardown, no backup-as-substitute. Only an explicit discard deletes files.

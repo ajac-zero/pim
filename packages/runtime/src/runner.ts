@@ -106,6 +106,15 @@ export type RunnerOptions = {
 	readonly pollMs?: number;
 	/** Listen for wake notifications besides polling. Polling alone is always enough; default true. */
 	readonly listen?: boolean;
+	/**
+	 * Sleep completely when idle: once a round claims no partition and no partition is resident, no timer is
+	 * scheduled and no claim is made until `wake()` is called. For a Runner that shares its process with whatever
+	 * writes work (an `all-in-one`), where the writer calls `wake()` — with `listen: false`, no `LISTEN` connection
+	 * is held either. Default false: the claim poll always runs.
+	 */
+	readonly idleSleep?: boolean;
+	/** Called whenever a resident partition commits, so what committed can be projected without waiting for a poll. */
+	readonly onCommit?: () => void;
 	readonly onEvent?: (event: RunnerEvent) => void;
 	readonly onReport?: (error: unknown) => void;
 	readonly now?: () => number;
@@ -191,6 +200,7 @@ export class ResidentPartition {
 		this.#unsubscribe.push(
 			raw.observeCommits({ advance: (publication) => {
 				this.#dirty = true;
+				runner.onCommit?.();
 				for (const change of publication.changes) {
 					if (change.type === "task") this.#observeTask(change.value.id, change.value.state.status, change.value.state.status === "waiting" ? change.value.state.on.length : -1);
 				}
@@ -751,6 +761,7 @@ export class Runner {
 	readonly idleUnloadMs: number;
 	readonly assessEveryMs: number;
 	readonly maxResident: number;
+	readonly onCommit: RunnerOptions["onCommit"];
 	readonly harnessOptions: RunnerOptions["harnessOptions"];
 	readonly homeRoot: RunnerOptions["homeRoot"];
 	readonly chatAgent: RunnerOptions["chatAgent"];
@@ -761,6 +772,11 @@ export class Runner {
 	#listener: pg.Client | undefined;
 	#running = false;
 	#ticking: Promise<void> | undefined;
+	/** Whether the last round claimed a partition, and whether `wake()` arrived while a round was in flight. */
+	#claimed = false;
+	#wakeRequested = false;
+	/** Idle-sleeping (`idleSleep`): no timer is pending; only `wake()` starts another round. */
+	#sleeping = false;
 
 	constructor(options: RunnerOptions) {
 		this.#options = options;
@@ -779,6 +795,7 @@ export class Runner {
 		this.idleUnloadMs = options.idleUnloadMs ?? 30_000;
 		this.assessEveryMs = Math.max(50, Math.floor((options.pollMs ?? 500) * 2));
 		this.maxResident = options.maxResident ?? 64;
+		this.onCommit = options.onCommit;
 		this.harnessOptions = options.harnessOptions;
 		this.homeRoot = options.homeRoot;
 	}
@@ -858,7 +875,29 @@ export class Runner {
 		await assertDurability(this.db, this.#options.durability ?? "strict");
 		this.#running = true;
 		if (this.#options.listen !== false) await this.#listen();
+		// The first round runs at once even when idle-sleeping, so work persisted before a restart is claimed without waiting for a wake.
+		this.#wakeRequested = true;
 		this.#schedule();
+	}
+
+	/**
+	 * Work may be waiting: run a round now. With `idleSleep`, this is what ends the sleep — a sleeping Runner holds
+	 * no timer and makes no claim until it is woken. A wake during a round is remembered, so the next round follows
+	 * at once instead of sleeping on work that arrived mid-round.
+	 */
+	wake(): void {
+		if (!this.#running) return;
+		this.#wakeRequested = true;
+		if (this.#ticking) return;
+		if (this.#timer) clearTimeout(this.#timer);
+		this.#timer = undefined;
+		this.#sleeping = false;
+		this.#timer = setTimeout(() => void this.tick().finally(() => this.#schedule()), 0);
+	}
+
+	/** Whether the Runner is idle-sleeping: no round is in flight and no timer is pending (`idleSleep` only). */
+	get sleeping(): boolean {
+		return this.#sleeping;
 	}
 
 	async #listen(): Promise<void> {
@@ -879,7 +918,18 @@ export class Runner {
 
 	#schedule(): void {
 		if (!this.#running) return;
-		this.#timer = setTimeout(() => void this.tick().finally(() => this.#schedule()), this.#options.pollMs ?? 500);
+		const woken = this.#wakeRequested;
+		this.#wakeRequested = false;
+		// Idle-sleeping: with nobody resident and nothing claimed, the next round waits for `wake()` — no timer, so
+		// no claim query runs while the Runner is quiet. A wake that arrived during the round just finished keeps it
+		// going at once, so work written mid-round is not slept on.
+		if (this.#options.idleSleep && this.#resident.size === 0 && !this.#claimed && !woken) {
+			this.#sleeping = true;
+			return;
+		}
+		this.#claimed = false;
+		this.#sleeping = false;
+		this.#timer = setTimeout(() => void this.tick().finally(() => this.#schedule()), woken ? 0 : (this.#options.pollMs ?? 500));
 	}
 
 	/** One round: claim partitions while there is room, then pump every resident. Rounds never overlap. */
@@ -895,6 +945,7 @@ export class Runner {
 			while (this.#running && !this.steward.draining && this.#resident.size < this.maxResident) {
 				const lease = await this.steward.claimNext(this.#options.ownerFilter === undefined ? {} : { ownerId: this.#options.ownerFilter });
 				if (lease === undefined) break;
+				this.#claimed = true;
 				try {
 					await this.#load(lease);
 				} catch (error) {
@@ -938,6 +989,7 @@ export class Runner {
 	/** Stop the loops and close every resident Harness without releasing leases (they expire, or a drain already released them). */
 	async stop(): Promise<void> {
 		this.#running = false;
+		this.#sleeping = false;
 		if (this.#timer !== undefined) clearTimeout(this.#timer);
 		await this.#ticking;
 		const listener = this.#listener;

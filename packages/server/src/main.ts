@@ -14,8 +14,16 @@ import { markRestored, postRestoreSafetyPass, runnerMayStart } from "@pim/ops/ba
 import { MemoryPulse } from "@pim/live/server/pulse";
 import { localRelayBus, natsRelayBus, type RelayBus } from "./relay-bus.ts";
 import { type Env, type Hooks, NatsPulse, type Role, startForge, startGate, startLive, startMaintenance, startRunner } from "./roles.ts";
+import { WakeBus } from "./wake-bus.ts";
 
-export type Process = { host: Host; roles: Role[]; close(): Promise<void>; drain(): Promise<void> };
+export type Process = {
+	host: Host;
+	roles: Role[];
+	close(): Promise<void>;
+	drain(): Promise<void>;
+	/** The in-process wake bus, when every role runs in this process (`all-in-one`); undefined for a process running one role. */
+	wakeBus?: WakeBus;
+};
 
 export async function migrateCommand(env: Env): Promise<number[]> {
 	if (!env.PIM_DATABASE_URL) throw new Error("PIM_DATABASE_URL is required to migrate");
@@ -40,16 +48,20 @@ export async function startProcess(command: string, env: Env, hooks: Hooks = {})
 	const pulse = usesPulse ? (config.natsUrl ? await NatsPulse.connect(config.natsUrl) : new MemoryPulse()) : undefined;
 	const bus: RelayBus | undefined = pulse instanceof NatsPulse ? natsRelayBus(pulse) : pulse ? localRelayBus() : undefined;
 	const local = pulse && !(pulse instanceof NatsPulse) && bus ? { pulse, bus } : undefined;
+	// Every role in one process, every write that moves work between them is made here, so the loops poll nothing:
+	// they sleep until the wake bus says a write landed (a process running some of the roles keeps its polls and
+	// `LISTEN`s, because the writes that wake it happen elsewhere).
+	const wakeBus = (["gate", "live", "runner", "forge", "maintenance"] as const).every((r) => roles.includes(r)) ? new WakeBus() : undefined;
 	try {
 		for (const role of roles) {
 			if (role === "gate" || role === "canvas" || role === "relay") {
 				// The relay runs the Gate's sockets; the retired canvas process name remains a Gate alias for existing deployments.
 				if (started.some((s) => s.name === "gate")) continue;
-				started.push(await startGate(config, env, host, pulse, bus));
-			} else if (role === "live") started.push(await startLive(config, env, host, hooks, pulse!));
-			else if (role === "runner") started.push(await startRunner(config, env, host, hooks, local));
-			else if (role === "forge") started.push(await startForge(config, env, host, hooks, bus));
-			else if (role === "maintenance") started.push(await startMaintenance(config, env, host, hooks));
+				started.push(await startGate(config, env, host, pulse, bus, wakeBus));
+			} else if (role === "live") started.push(await startLive(config, env, host, hooks, pulse!, wakeBus));
+			else if (role === "runner") started.push(await startRunner(config, env, host, hooks, local, wakeBus));
+			else if (role === "forge") started.push(await startForge(config, env, host, hooks, bus, wakeBus));
+			else if (role === "maintenance") started.push(await startMaintenance(config, env, host, hooks, wakeBus));
 		}
 	} catch (error) {
 		await Promise.allSettled(started.map((r) => r.close()));
@@ -61,6 +73,7 @@ export async function startProcess(command: string, env: Env, hooks: Hooks = {})
 	const proc: Process = {
 		host,
 		roles: started,
+		wakeBus,
 		async drain() {
 			await fetch(`http://127.0.0.1:${host.port}/drain`, { method: "POST" });
 		},

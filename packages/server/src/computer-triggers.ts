@@ -55,11 +55,15 @@ type Frame = Record<string, unknown> & { type: string };
 export type TriggersConnection = { readonly ownerId: string; readonly computerId: string; sendRaw(text: string): void };
 
 export class ComputerTriggers implements ComputerTriggersHost {
-	constructor(private readonly app: App) {}
+	/** `onActivity`, when given, runs after an observation or health frame is handled: in an `all-in-one` it wakes the loops a firing may have given work (the command may now be admitted). */
+	constructor(
+		private readonly app: App,
+		private readonly onActivity?: () => void,
+	) {}
 
 	/** Starts speaking `triggers.v1` on a computer's connection; it sends nothing until the runtime says hello. */
 	open(connection: TriggersConnection, token: string): { receive(raw: string): void; close(): void } {
-		return new Link(this.app, connection, runtimeIdOfToken(token));
+		return new Link(this.app, connection, runtimeIdOfToken(token), this.onActivity);
 	}
 }
 
@@ -72,7 +76,12 @@ class Link {
 	#serial: Promise<unknown> = Promise.resolve();
 	#closed = false;
 
-	constructor(private readonly app: App, private readonly connection: TriggersConnection, private readonly runtimeId: string) {}
+	constructor(
+		private readonly app: App,
+		private readonly connection: TriggersConnection,
+		private readonly runtimeId: string,
+		private readonly onActivity?: () => void,
+	) {}
 
 	get #db() {
 		return this.app.db;
@@ -104,8 +113,16 @@ class Link {
 		if (f.type === "hello") return this.#hello(f);
 		// Everything else is read only on the connection the runtime said hello on, in the epoch the space reconciled it in.
 		if (this.#connectionId === null || this.#epoch === 0 || f.serverEpoch !== this.#epoch) return;
-		if (f.type === "observation") return this.#observation(f);
-		if (f.type === "reconciled" || f.type === "installed" || f.type === "health" || f.type === "stopped") return this.#health(f);
+		if (f.type === "observation") {
+			await this.#observation(f);
+			this.onActivity?.();
+			return;
+		}
+		if (f.type === "reconciled" || f.type === "installed" || f.type === "health" || f.type === "stopped") {
+			await this.#health(f);
+			this.onActivity?.();
+			return;
+		}
 		if (f.type === "gap") return this.#ack([{ sequence: f.sequence, eventId: f.eventId, result: "accepted", reason: null, retryAfterMs: null }]);
 	}
 

@@ -128,19 +128,23 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		return projector.drainAll();
 	}
 
-	/** Hands admitted commands to the runtime inboxes until none hand over. Returns how many were handed. */
-	protected async relayCommands(): Promise<number> {
-		const pool = workerPool(this.env, { name: "runner" });
-		const db = new RuntimeDb(pool);
-		const inbox = new PartitionInbox(db);
-		const relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: "worker-runner", onError: (e) => console.error("relay", e) });
+	#relay: CommandRelay | undefined;
+
+	/** Hands admitted commands to the runtime inboxes until none hand over. Returns how many were handed and whether deferred or unconfirmed commands still need another round. */
+	protected async relayCommands(): Promise<{ handed: number; pending: boolean }> {
+		if (!this.#relay) {
+			const pool = workerPool(this.env, { name: "runner" });
+			const db = new RuntimeDb(pool);
+			const inbox = new PartitionInbox(db);
+			this.#relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: "worker-runner", onError: (e) => console.error("relay", e) });
+		}
 		let handed = 0;
 		for (let pass = 0; pass < 100; pass++) {
-			const moved = await relay.tick();
+			const moved = await this.#relay.tick();
 			handed += moved;
 			if (moved === 0) break;
 		}
-		return handed;
+		return { handed, pending: this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0 };
 	}
 
 	/** Wakes the runtime Runner and waits, bounded, for its residents to drain. */
@@ -179,9 +183,9 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					console.error("projector", error);
 					return 0;
 				});
-				const handedNow = await this.relayCommands().catch((error) => {
+				const relayed = await this.relayCommands().catch((error) => {
 					console.error("relay", error);
-					return 0;
+					return { handed: 0, pending: true };
 				});
 				const worked = await this.runRunner().catch(() => false);
 				const settled = await this.settle().catch((error) => {
@@ -189,11 +193,11 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					return true;
 				});
 				projected += projectedNow;
-				handed += handedNow;
+				handed += relayed.handed;
 				runnerWorked = runnerWorked || worked;
 				settledTasks = settledTasks || settled;
-				// A resident still running (its turn outlasted this round's bound) is work remaining: the retry alarm keeps the drain coming, and the Runner stays up for it below.
-				moreWork = settled || projectedNow > 0 || handedNow > 0 || (this.#runner?.residents.length ?? 0) > 0;
+				// A resident still running, or a deferred/unconfirmed relay command (e.g. first message waiting for create_conversation), is work remaining.
+				moreWork = settled || projectedNow > 0 || relayed.handed > 0 || relayed.pending || (this.#runner?.residents.length ?? 0) > 0;
 				if (!moreWork) break;
 			}
 			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork };
@@ -203,6 +207,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			await wakeObject(this.env, this.env.MAINTENANCE, "maintenance", "/wake");
 			// Only a drained Runner is stopped: one whose residents are still running stays up for the retry alarm, never stopped mid-turn.
 			if ((this.#runner?.residents.length ?? 0) === 0) await this.#shutdownRunner().catch((error) => console.error("runner shutdown", error));
+			this.#relay = undefined;
 			await closeWorkerPools("runner").catch(() => undefined);
 			return summary;
 		})().finally(() => {

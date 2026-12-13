@@ -328,8 +328,10 @@ function ChatPage() {
     return () => document.removeEventListener("visibilitychange", read);
   }, [ready, loaded, view.running, unread, responseAt, sessionId, markRead]);
 
-  // Switching chats reconnects in a moment, which would flash the label and
-  // squeeze the tabs; only a connection that stays down is worth showing.
+  // `connection` is the WebSocket's own state: switching chats over an open socket
+  // never leaves "open", so this is only a socket actually down or reconnecting.
+  // Keeping it for a moment would flash the label and squeeze the tabs; only a
+  // connection that stays down is worth showing.
   const [reconnecting, setReconnecting] = useState(false);
   useEffect(() => {
     setReconnecting(false);

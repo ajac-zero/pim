@@ -57,7 +57,7 @@ import {
   serverGeneration,
 } from "~/lib/server-capabilities";
 import { cn } from "~/lib/utils";
-import { fetchSidebar } from "~/lib/v2-link";
+import { fetchSidebarFirst, mergeSidebarRest } from "~/lib/v2-link";
 import { sessionOf, upsertSession } from "~/lib/v2-view";
 
 export interface RouterContext {
@@ -258,6 +258,8 @@ function usePimEvents() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { sessionId } = useParams({ strict: false }) as { sessionId?: string };
+  /** Chats deleted since the sidebar snapshot began, so its older pages still loading don't bring them back. */
+  const deletedSinceSnapshot = useRef(new Set<string>());
 
   // Which Pim this is decides whether chats come from the socket of each chat or from snapshots and the Live service; v2's sidebar follows it for as long as the app is open.
   useEffect(() => {
@@ -319,11 +321,31 @@ function usePimEvents() {
       },
       // Pim v2: the sidebar is a snapshot kept current by the Live service's summaries, one chat's line at a time.
       loadSidebar: async () => {
-        const { sessions, liveCursor } = await fetchSidebar();
-        queryClient.setQueryData(["sessions"], sessions);
-        return { liveCursor, sessions };
+        // The first page is subscribed from at once; the older pages join the list when they land,
+        // merged so they bring back neither a chat deleted meanwhile nor a row the live service
+        // has since said newer.
+        deletedSinceSnapshot.current.clear();
+        const first = await fetchSidebarFirst();
+        queryClient.setQueryData(["sessions"], first.sessions);
+        void first.rest
+          .then((sessions) => {
+            queryClient.setQueryData<Session[]>(["sessions"], (list) =>
+              mergeSidebarRest(
+                list ?? [],
+                sessions,
+                deletedSinceSnapshot.current,
+              ),
+            );
+          })
+          .catch(() => undefined);
+        return {
+          liveCursor: first.liveCursor,
+          sessions: first.sessions,
+          rest: first.rest,
+        };
       },
       onSidebarDeleted: (chatId) => {
+        deletedSinceSnapshot.current.add(chatId);
         queryClient.setQueryData<Session[]>(["sessions"], (list) =>
           (list ?? []).filter((session) => session.id !== chatId),
         );

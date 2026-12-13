@@ -16,7 +16,9 @@
  * - 4003, or a snapshot refused with 401, 403 or 410, ends the session's access: nothing reconnects and
  *   `onUnauthorized` wipes what this device kept.
  * - A socket that drops reconnects with backoff, resuming from each topic's last cursor; the state is
- *   "syncing", which the app shows as a small indicator without blocking navigation or reads.
+ *   "syncing" while it does, and also while a newly followed topic loads over a socket that never
+ *   dropped. `onConnection` (and the `connected` getter) say whether the socket itself is up, apart
+ *   from that syncing, so showing connectivity never waits on a topic's snapshot.
  */
 
 export type LiveStatus = "live" | "syncing" | "offline";
@@ -82,6 +84,8 @@ export type LiveClientOptions = {
 	/** Something happened that the page should react to now (a notification, an approval, a setting, a file): told once, never replayed, so a page that was offline reloads what it shows. */
 	onNotice?: (notice: { kind: string; data: unknown }) => void;
 	onStatus?: (status: LiveStatus) => void;
+	/** The WebSocket itself opened (true) or closed (false), apart from whether followed topics have synced: switching chats over an open socket never fires this. */
+	onConnection?: (connected: boolean) => void;
 	/** Access ended: wipe this device's kept views and show the sign-in screen. */
 	onUnauthorized: () => void;
 	schedule?: (fn: () => void, ms: number) => unknown;
@@ -229,7 +233,7 @@ export class LiveClient {
 		this.#socket = socket;
 		socket.onopen = () => {
 			if (this.#socket !== socket) return;
-			this.#open = true;
+			this.#setOpen(true);
 			this.#attempt = 0;
 			for (const name of this.#topics.keys()) this.#subscribe(name);
 			this.#refresh();
@@ -247,7 +251,7 @@ export class LiveClient {
 		socket.onclose = (event) => {
 			if (this.#socket !== socket) return;
 			this.#socket = null;
-			this.#open = false;
+			this.#setOpen(false);
 			for (const topic of this.#topics.values()) topic.subscribed = false;
 			if (event.code === 4003) return this.#unauthorized();
 			this.#refresh();
@@ -334,7 +338,7 @@ export class LiveClient {
 		this.#retry = null;
 		const socket = this.#socket;
 		this.#socket = null;
-		this.#open = false;
+		this.#setOpen(false);
 		for (const topic of this.#topics.values()) topic.subscribed = false;
 		if (socket) {
 			socket.onclose = null;
@@ -366,6 +370,13 @@ export class LiveClient {
 			this.#open &&
 			[...this.#topics.values()].every((topic) => topic.subscribed);
 		this.#setStatus(synced ? "live" : "syncing");
+	}
+
+	/** The socket's own up or down, told apart from `status`, which also waits on each topic's snapshot. */
+	#setOpen(open: boolean): void {
+		if (open === this.#open) return;
+		this.#open = open;
+		this.#options.onConnection?.(open);
 	}
 
 	#setStatus(status: LiveStatus): void {

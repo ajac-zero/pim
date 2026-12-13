@@ -48,6 +48,7 @@ function setup(
 	const sockets: FakeSocket[] = [];
 	const updates: LiveUpdate[] = [];
 	const statuses: LiveStatus[] = [];
+	const connections: boolean[] = [];
 	const timers: { fn: () => void; ms: number }[] = [];
 	const unauthorized = vi.fn();
 	const loads: string[] = [];
@@ -63,6 +64,7 @@ function setup(
 		},
 		onUpdate: (update) => updates.push(update),
 		onStatus: (status) => statuses.push(status),
+		onConnection: (connected) => connections.push(connected),
 		onUnauthorized: unauthorized,
 		schedule: (fn, ms) => timers.push({ fn, ms }),
 		cancel: () => {},
@@ -82,6 +84,7 @@ function setup(
 		sockets,
 		updates,
 		statuses,
+		connections,
 		timers,
 		unauthorized,
 		loads,
@@ -197,6 +200,48 @@ describe("LiveClient", () => {
 		socket.say(t.ev("chat:a", at(11)));
 		expect(t.updates).toHaveLength(0);
 		expect(t.loads).toEqual(["sidebar", "chat:a", "chat:b"]);
+	});
+
+	it("tells the socket's own connectivity apart from syncing: following another topic over an open socket does not fire it", async () => {
+		let release: (value: { liveCursor: string | null }) => void = () => {};
+		const t = setup((topic) =>
+			topic === "chat:b"
+				? new Promise((resolve) => {
+						release = resolve;
+					})
+				: Promise.resolve({ liveCursor: at(10) }),
+		);
+		t.client.follow(["chat:a"]);
+		await t.flush();
+		const s = t.sockets[0]!;
+		// Still connecting: neither open nor closed has been told yet.
+		expect(t.connections).toEqual([]);
+		expect(t.client.connected).toBe(false);
+		s.open();
+		expect(t.connections).toEqual([true]);
+		expect(t.client.connected).toBe(true);
+		expect(t.client.status).toBe("live");
+		// Switching topics syncs over the same open socket: status says syncing, connectivity is untouched.
+		t.client.follow(["chat:b"]);
+		expect(t.client.status).toBe("syncing");
+		expect(t.client.connected).toBe(true);
+		expect(t.connections).toEqual([true]);
+		release({ liveCursor: at(20) });
+		await t.flush();
+		expect(t.client.status).toBe("live");
+		expect(t.connections).toEqual([true]);
+		// A genuine drop closes it, and the reconnect opens it again.
+		s.drop();
+		expect(t.connections).toEqual([true, false]);
+		expect(t.client.connected).toBe(false);
+		t.timers[0]!.fn();
+		t.sockets[1]!.open();
+		expect(t.connections).toEqual([true, false, true]);
+		expect(t.client.connected).toBe(true);
+		// Stopping closes it once, and not again.
+		t.client.stop();
+		t.client.stop();
+		expect(t.connections).toEqual([true, false, true, false]);
 	});
 
 	it("shows syncing, not offline, while the socket is down, and resumes from each topic's last cursor", async () => {

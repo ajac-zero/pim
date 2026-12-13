@@ -53,6 +53,8 @@ it("sets the chosen model on the new chat before its first message goes", async 
     provider: "own:home",
     id: "vision",
   });
+  // Just made, so known empty: the client opens it at once rather than waiting on its snapshot.
+  expect(pimClient.open).toHaveBeenCalledWith("chat", { knownEmpty: true });
   expect(calls).toEqual(["create", "model:vision", "send"]);
 });
 

@@ -54,33 +54,85 @@ type SidebarPage = {
   liveCursor: string | null;
 };
 
-/** The sidebar's snapshot, a few bounded pages of it, and the cursor to follow it from (that of its first page: later pages are older). */
-export async function fetchSidebar(
-  fetchImpl: Fetch = fetch,
-): Promise<{ sessions: Session[]; liveCursor: string | null }> {
+const dedupeRows = (rows: SidebarRow[]): Session[] => [
+  ...new Map(rows.map((row) => [row.chatId, sessionOf(row)])).values(),
+];
+
+/**
+ * The sidebar's first page and cursor at once, with the older pages still loading behind it (`rest`, the
+ * whole list once they arrive). Following the sidebar from the first page's cursor must not wait for every
+ * older page: the cursor is that of the first page either way, and subscribing from it replays everything
+ * after it, so pages fetched later can only be merged into what is on screen (see `mergeSidebarRest`),
+ * never move where the subscription starts. `rest` is started here, tries once more after a pause if a page
+ * fails, and settles with the full list; a caller that ignores it must still handle its rejection.
+ */
+export async function fetchSidebarFirst(fetchImpl: Fetch = fetch): Promise<{
+  sessions: Session[];
+  liveCursor: string | null;
+  rest: Promise<Session[]>;
+}> {
   const first = await getJson<SidebarPage>(
     `/api/snapshot/sidebar?limit=${SIDEBAR_PAGE}`,
     fetchImpl,
   );
-  const rows = [...first.sessions];
-  let after = first.nextAfter;
-  while (
-    after &&
-    rows.filter((row) => !row.summary?.projectId).length < SIDEBAR_MAX
-  ) {
-    const page = await getJson<SidebarPage>(
-      `/api/snapshot/sidebar?limit=${SIDEBAR_PAGE}&after=${encodeURIComponent(after)}`,
-      fetchImpl,
-    );
-    rows.push(...page.sessions);
-    after = page.nextAfter;
-  }
-  return {
-    sessions: [
-      ...new Map(rows.map((row) => [row.chatId, sessionOf(row)])).values(),
-    ],
-    liveCursor: first.liveCursor,
+  const collectRest = async (): Promise<Session[]> => {
+    const rows = [...first.sessions];
+    let after = first.nextAfter;
+    while (
+      after &&
+      rows.filter((row) => !row.summary?.projectId).length < SIDEBAR_MAX
+    ) {
+      const page = await getJson<SidebarPage>(
+        `/api/snapshot/sidebar?limit=${SIDEBAR_PAGE}&after=${encodeURIComponent(after)}`,
+        fetchImpl,
+      );
+      rows.push(...page.sessions);
+      after = page.nextAfter;
+    }
+    return dedupeRows(rows);
   };
+  const rest = (async () => {
+    try {
+      return await collectRest();
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      return collectRest();
+    }
+  })();
+  return {
+    sessions: dedupeRows(first.sessions),
+    liveCursor: first.liveCursor,
+    rest,
+  };
+}
+
+/** The sidebar's snapshot, a few bounded pages of it, and the cursor to follow it from (that of its first page: later pages are older). */
+export async function fetchSidebar(
+  fetchImpl: Fetch = fetch,
+): Promise<{ sessions: Session[]; liveCursor: string | null }> {
+  const first = await fetchSidebarFirst(fetchImpl);
+  return { sessions: await first.rest, liveCursor: first.liveCursor };
+}
+
+/**
+ * Older sidebar pages arriving after the first page was subscribed: they join the list on screen without
+ * undoing what the live service said meanwhile. A chat already listed keeps the newer of the two rows, and
+ * a chat deleted since the snapshot (`deleted`) is not brought back by a page fetched before it was deleted.
+ */
+export function mergeSidebarRest(
+  current: readonly Session[],
+  rest: readonly Session[],
+  deleted: ReadonlySet<string>,
+): Session[] {
+  const byId = new Map(current.map((session) => [session.id, session]));
+  for (const session of rest) {
+    if (deleted.has(session.id)) continue;
+    const known = byId.get(session.id);
+    if (!known || (session.updatedAt ?? -1) > (known.updatedAt ?? -1)) {
+      byId.set(session.id, session);
+    }
+  }
+  return [...byId.values()];
 }
 
 type ChatPage = {
@@ -92,10 +144,11 @@ type ChatPage = {
 };
 
 export type V2Handlers = {
-  /** Reads the sidebar's snapshot into the app's lists; resolves with the cursor to follow it from and the chats it holds, which say which are at work. */
+  /** Reads the sidebar's snapshot into the app's lists; resolves with the cursor to follow it from and the chats it holds, which say which are at work. `rest`, when given, is the snapshot's older pages still loading: they seed which chats are at work when they arrive, without holding the subscription up. */
   loadSidebar(): Promise<{
     liveCursor: string | null;
     sessions: readonly Pick<Session, "id" | "busy">[];
+    rest?: Promise<readonly Pick<Session, "id" | "busy">[]>;
   }>;
   onSidebarSummary(row: SidebarRow): void;
   /** A chat was deleted: it leaves the sidebar at once. */
@@ -131,6 +184,8 @@ export class V2Link {
   #sidebar = false;
   /** Which chats the sidebar last said are at work. A chat's own messages can't say so while a long tool call writes nothing, so every view of a chat is settled by this. */
   readonly #busy = new Map<string, boolean>();
+  /** Chats whose busy state a live summary said since this snapshot began: older pages still loading must not overwrite them. */
+  readonly #busyFromLive = new Set<string>();
   readonly #onChat: (chat: V2Chat) => void;
   #everLive = false;
   #dropped = false;
@@ -139,6 +194,8 @@ export class V2Link {
     handlers: V2Handlers;
     onChat: (chat: V2Chat) => void;
     onStatus: (status: LiveStatus) => void;
+    /** The WebSocket itself opened or closed, apart from whether followed topics have synced. */
+    onConnection?: (connected: boolean) => void;
     openSocket?: () => LiveSocket;
     fetch?: Fetch;
   }) {
@@ -174,12 +231,18 @@ export class V2Link {
         if (status === "live") this.#everLive = true;
         options.onStatus(status);
       },
+      onConnection: (connected) => options.onConnection?.(connected),
       onUnauthorized: () => this.#handlers.onUnauthorized(),
     });
   }
 
   get status(): LiveStatus {
     return this.#live.status;
+  }
+
+  /** Whether the WebSocket itself is open, as opposed to `status`, which is also "syncing" while a newly followed topic loads over a socket that never dropped. */
+  get connected(): boolean {
+    return this.#live.connected;
   }
 
   /** Follows this chat (null: none) and, while the app is open, the sidebar. */
@@ -222,13 +285,16 @@ export class V2Link {
 
   async #snapshot(topic: string): Promise<{ liveCursor: string | null }> {
     if (topic === "sidebar") {
-      const { liveCursor, sessions } = await this.#handlers.loadSidebar();
-      for (const row of sessions) this.#busy.set(row.id, row.busy);
-      const open = this.#chat;
-      const busy = open ? this.#busy.get(open.id) : undefined;
-      if (open && busy !== undefined) {
-        open.stream = applyBusy(open.stream, busy);
-        this.#publish();
+      const { liveCursor, sessions, rest } = await this.#handlers.loadSidebar();
+      this.#busyFromLive.clear();
+      this.#seedBusy(sessions);
+      if (rest) {
+        // The older pages seed which chats are at work when they land; a failure leaves the live
+        // summaries to say so, and the next snapshot read tries the pages again.
+        void rest.then(
+          (more) => this.#seedBusy(more, true),
+          () => {},
+        );
       }
       return { liveCursor };
     }
@@ -248,6 +314,23 @@ export class V2Link {
     chat.stream = this.#drawn(chat);
     this.#publish();
     return { liveCursor: page.liveCursor };
+  }
+
+  /** Which chats are at work, as a sidebar snapshot (or its older pages, when they land) last said, settled onto the chat on screen. */
+  #seedBusy(
+    sessions: readonly Pick<Session, "id" | "busy">[],
+    respectLive = false,
+  ): void {
+    for (const row of sessions) {
+      if (respectLive && this.#busyFromLive.has(row.id)) continue;
+      this.#busy.set(row.id, row.busy);
+    }
+    const open = this.#chat;
+    const busy = open ? this.#busy.get(open.id) : undefined;
+    if (open && busy !== undefined) {
+      open.stream = applyBusy(open.stream, busy);
+      this.#publish();
+    }
   }
 
   /** Older messages of the chat on screen, a page at a time. */
@@ -327,6 +410,7 @@ export class V2Link {
         if (event.kind === "sidebar.summary") {
           const row = event.data as SidebarRow;
           this.#busy.set(row.chatId, row.busy);
+          this.#busyFromLive.add(row.chatId);
           this.#handlers.onSidebarSummary(row);
           const chat = this.#chat;
           // The sidebar says whether the chat on screen is at work.
@@ -337,6 +421,7 @@ export class V2Link {
         } else if (event.kind === "sidebar.deleted") {
           const chatId = (event.data as { chatId: string }).chatId;
           this.#busy.delete(chatId);
+          this.#busyFromLive.add(chatId);
           this.#handlers.onSidebarDeleted?.(chatId);
         } else if (event.kind === "coding.summary") {
           this.#handlers.onCodingSummary();

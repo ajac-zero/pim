@@ -48,7 +48,8 @@ export function useStartChat(
         (sessions) => sessions && [session, ...sessions],
       );
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      pimClient.open(session.id);
+      // Just made, so known empty: it opens at once rather than waiting on its snapshot.
+      pimClient.open(session.id, { knownEmpty: true });
       await Promise.all([
         pimClient.send(content),
         navigate({

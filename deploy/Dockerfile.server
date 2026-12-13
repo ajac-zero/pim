@@ -32,6 +32,10 @@ COPY packages/server/package.json ./packages/server/
 # Only the server and what it imports are installed, production dependencies only.
 RUN pnpm install --frozen-lockfile --prod --filter "@pim/server..."
 COPY packages ./packages
+# The migration CLI (scripts/backup/migrate.mjs) travels with the server image, at the same relative path it has in the
+# checkout, so an operator runs the exact build the target runs — from inside its network, with its own dependencies —
+# instead of a host checkout's node_modules against a possibly different image. The rehearsal stays repo/CI-only.
+COPY scripts/backup/migrate.mjs ./scripts/backup/migrate.mjs
 
 FROM node:26-bookworm-slim
 ARG PIM_VERSION=dev

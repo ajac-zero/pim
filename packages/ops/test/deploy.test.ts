@@ -629,6 +629,13 @@ describe("the quickstart stack", () => {
 		expect(compose.services.pim.tmpfs).toEqual(["/tmp"]);
 	});
 
+	it("packages the migration CLI into the server image at the path the VM-exit runbook runs", () => {
+		const dockerfile = read("deploy/Dockerfile.server");
+		expect(dockerfile).toContain("COPY scripts/backup/migrate.mjs ./scripts/backup/migrate.mjs");
+		expect(read("docs/operations.md")).toContain("/app/scripts/backup/migrate.mjs");
+		expect(read(".github/workflows/migration.yml")).toContain("/app/scripts/backup/migrate.mjs");
+	});
+
 	it("keeps row-level security: logins that are not superusers and cannot bypass it, the five process roles, and durability left on", () => {
 		const roles = read(`${dir}/postgres-init.sh`);
 		for (const login of ["pim_migrator", "pim_all_login"]) expect(roles).toMatch(new RegExp(`CREATE ROLE ${login} LOGIN PASSWORD '[^']+'[^;]* NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB`));

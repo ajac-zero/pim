@@ -20,7 +20,8 @@
 // Two carriers prove the two halves of the operator's path. The default (`--carrier physical`) uses the ops physical backup into
 // an embedded cluster — always available, but it carries the source cluster's roles with it. `--carrier logical` is the real
 // operator path: `pg_dump` (custom format) from the source into a FRESH cluster holding only the Quickstart init script's roles
-// (`deploy/quickstart/postgres-init.sh`, run as written), restored with `pg_restore` and no `--clean`, then migrated and verified
+// (`deploy/quickstart/postgres-init.sh`, run as written), restored with `pg_restore --exit-on-error --single-transaction` and
+// no `--clean` after provisioning the exact inert NOLOGIN roles the Compose-only ACL grantees name, then migrated and verified
 // as `pim_all_login`. It needs real PostgreSQL client+server binaries of one major version (PIM_PG_BIN_DIR, or
 // /usr/lib/postgresql/*/bin, as `packages/runtime/scripts/ensure-postgres.sh` installs on Linux) and fails with
 // `logical_carrier_unavailable` where they are absent — the CI job in .github/workflows/migration.yml runs it. The rehearsal
@@ -295,15 +296,26 @@ async function main() {
 			const dumpPath = join(work, "pim.pgdump");
 			const dump = await execFileP(join(pgBin, "pg_dump"), ["-h", "127.0.0.1", "-p", String(source.port), "-U", "postgres", "-d", "pim", "-Fc", "-f", dumpPath]);
 			check("logical_dump_taken", dump.code === 0, sanitize(dump.stderr).slice(0, 200));
-			// No --clean and no --exit-on-error, as an operator's restore into a verified-empty database: grants naming the
-			// Compose-only logins (pim_gate_login and friends, absent here by design) error and are tolerated; everything the
-			// shared roles own (pim_migrator's schema, pim_gate's grants) must land. The assertions below, not the exit code,
-			// decide whether the restore worked.
-			const restore = await execFileP(join(pgBin, "pg_restore"), ["-h", "127.0.0.1", "-p", String(target.port), "-U", "postgres", "-d", "pim", dumpPath]);
-			const restoreErrors = restore.stderr.split("\n").filter((line) => line.includes("pg_restore: error")).length;
+			if (process.env.REHEARSE_CORRUPT_DUMP === "1") {
+				// The negative case: one flipped byte near the end of the archive must fail the restore below, never land.
+				const bytes = Buffer.from(await readFile(dumpPath));
+				bytes[Math.max(0, bytes.length - 50)] ^= 0xff;
+				await writeFile(dumpPath, bytes);
+			}
+			// A Compose dump's ACLs grant to its per-process logins, which a fresh Quickstart rightly does not have as logins.
+			// Provision exactly those names as inert NOLOGIN roles (no password, no memberships, cannot connect) so every grant
+			// lands on the shared roles with ownership intact, instead of ignoring whichever errors a lenient restore reports.
+			await targetAdmin.query(`DO $$ DECLARE r text; BEGIN FOREACH r IN ARRAY ARRAY['pim_gate_login','pim_runtime_login','pim_live_login','pim_forge_login','pim_maintenance_login','pgbouncer_auth'] LOOP
+				IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN EXECUTE format('CREATE ROLE %I NOLOGIN', r); END IF; END LOOP; END $$;`);
+			const inert = (await targetAdmin.query("SELECT count(*) n FROM pg_roles WHERE rolname IN ('pim_gate_login','pim_runtime_login','pim_live_login','pim_forge_login','pim_maintenance_login','pgbouncer_auth') AND rolcanlogin")).rows[0].n;
+			check("compose_only_grantees_inert", Number(inert) === 0, `${inert} of them can log in`);
+			// Verified-fresh database, no --clean, one transaction, zero exit required: any error rolls the whole restore back
+			// and fails here, rather than leaving whichever half landed to be judged by a row count.
+			const restore = await execFileP(join(pgBin, "pg_restore"), ["-h", "127.0.0.1", "-p", String(target.port), "-U", "postgres", "-d", "pim", "--exit-on-error", "--single-transaction", dumpPath]);
+			check("logical_restore_clean", restore.code === 0, sanitize(restore.stderr).split("\n").filter((l) => l.includes("pg_restore")).slice(0, 3).join(" | "));
 			const accounts = Number((await targetAdmin.query("SELECT count(*) n FROM pim_app.accounts").catch(() => ({ rows: [{ n: -1 }] }))).rows[0].n);
 			const owner = (await targetAdmin.query("SELECT tableowner FROM pg_tables WHERE schemaname = 'pim_app' AND tablename = 'accounts'").catch(() => ({ rows: [] }))).rows[0]?.tableowner;
-			check("logical_restore_landed_on_fresh_roles", accounts === 2 && owner === "pim_migrator", `accounts=${accounts} owner=${owner} pg_restore_errors=${restoreErrors}`);
+			check("logical_restore_landed_on_fresh_roles", accounts === 2 && owner === "pim_migrator", `accounts=${accounts} owner=${owner}`);
 		} else {
 			const backup = await backupPhysical({ backupId: "rehearsal", adminUrl: source.url("pim"), dataDir: join(source.dataDir, "data"), archiveDir: walDir, outDir: join(work, "backups"), objects: mirrorAsBackupStore(mirrorDir), buckets: ["pim-objects"] });
 			check("backup_taken", backup.objects.length === OBJECTS.length, `${backup.objects.length} objects`);
@@ -330,11 +342,12 @@ async function main() {
 		const transfer = await transferObjects({ from: new MirrorObjectStore(transferSourceDir), to: new FileObjectStore(fileDir), expected });
 		check("objects_transferred", transfer.copied.length === OBJECTS.length, `${transfer.copied.length} copied`);
 
-		await markRestored(targetAdmin, "rehearsal-restore", "rehearsal");
-		check("runner_fenced_before_pass", !(await runnerMayStart(targetAdmin)));
-		const summary = await postRestoreSafetyPass(targetAdmin, { restoreId: "rehearsal-restore", backupId: "rehearsal", now: Date.now() });
+		// Through the migrator login, as the real `post-restore` command runs (main.ts): the schema owner, never the superuser.
+		await markRestored(targetMigrator, "rehearsal-restore", "rehearsal");
+		check("runner_fenced_before_pass", !(await runnerMayStart(targetMigrator)));
+		const summary = await postRestoreSafetyPass(targetMigrator, { restoreId: "rehearsal-restore", backupId: "rehearsal", now: Date.now() });
 		check("safety_pass_quarantines", summary.inFlightQuarantined === 1 && summary.pendingQuarantined === 1, JSON.stringify(summary));
-		check("runner_may_start_after_pass", await runnerMayStart(targetAdmin));
+		check("runner_may_start_after_pass", await runnerMayStart(targetMigrator));
 
 		// ---- Verify the target as the Quickstart's login would see it.
 		const all = new Db(track(new pg.Pool({ connectionString: target.url("pim", "pim_all_login"), max: 4 })));

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { openString, sealString, KeyringCrypto } from "@pim/app/crypto";
 import { LiveRelayDO } from "../src/do/live-relay.ts";
 import type { WorkerEnv } from "../src/env.ts";
@@ -15,6 +15,9 @@ interface Fakes {
 	readonly disconnected: unknown[];
 	readonly connectedTokens: string[];
 	readonly pulse: LocalPulse;
+	/** Hints a hub connection heard on a topic it subscribed to, by connection number: which connection heard what matters across a simulated hibernation. */
+	readonly liveHints: { conn: number; topic: string; hint: unknown }[];
+	nextConn: number;
 }
 
 /** A relay object over fakes: no database, the hub and relay recording what the sockets do. */
@@ -52,13 +55,36 @@ class TestLiveRelayDO extends LiveRelayDO {
 				authenticate: async (request: Request) => (request.headers.get("x-test-user") ? principal : null),
 				stillValid: async () => true,
 			},
-			connect: (_principal: unknown, transport: { send(data: string): void; close(code: number, reason: string): void }) => ({
-				receive: async (data: string) => void fakes.liveFrames.push(data),
-				close: (code: number, reason: string) => {
-					fakes.liveCloses.push([code, reason]);
-					transport.close(code, reason);
-				},
-			}),
+			connect: (_principal: unknown, transport: { send(data: string): void; close(code: number, reason: string): void }) => {
+				const conn = ++fakes.nextConn;
+				const subs: { topic: string; cursor?: string }[] = [];
+				const connection = {
+					onSubscriptionsChanged: undefined as (() => void) | undefined,
+					receive: async (data: string) => {
+						fakes.liveFrames.push(data);
+						try {
+							const frame = JSON.parse(data) as { type?: string; topic?: string; cursor?: string };
+							if (frame.type === "subscribe" && frame.topic) {
+								subs.push({ topic: frame.topic, ...(frame.cursor === undefined ? {} : { cursor: frame.cursor }) });
+								fakes.pulse.subscribe("owner-1", frame.topic, (hint) => void fakes.liveHints.push({ conn, topic: frame.topic!, hint }));
+								connection.onSubscriptionsChanged?.();
+							} else if (frame.type === "unsubscribe" && frame.topic) {
+								const at = subs.findIndex((s) => s.topic === frame.topic);
+								if (at >= 0) subs.splice(at, 1);
+								connection.onSubscriptionsChanged?.();
+							}
+						} catch {
+							// Not a JSON frame: recorded above, nothing to track.
+						}
+					},
+					subscriptions: () => [...subs],
+					close: (code: number, reason: string) => {
+						fakes.liveCloses.push([code, reason]);
+						transport.close(code, reason);
+					},
+				};
+				return connection;
+			},
 			queuedBytes: 0,
 		};
 		return { app, hub, pulse: fakes.pulse } as never;
@@ -72,6 +98,8 @@ const fakesOf = (): Fakes => ({
 	disconnected: [],
 	connectedTokens: [],
 	pulse: new LocalPulse(),
+	liveHints: [],
+	nextConn: 0,
 });
 
 describe("LiveRelayDO", () => {
@@ -179,6 +207,48 @@ describe("LiveRelayDO", () => {
 			JSON.stringify({ type: "subscribe", topic: "chat:c1" }),
 		]);
 		expect(hints).toEqual([{ ownerId: "owner-1", cursor: "p:1:5" }]);
+	});
+
+	it("persists a fresh socket's subscriptions at connect, so they survive its first hibernation", async () => {
+		const ctx = new FakeDOContext();
+		const fakes = fakesOf();
+		const pair = { 0: new FakeWebSocket(), 1: new FakeWebSocket() };
+		vi.stubGlobal("WebSocketPair", class {
+			0 = pair[0];
+			1 = pair[1];
+		});
+		try {
+			const relay = new TestLiveRelayDO(ctx, {}, fakes);
+			// Node's Response refuses the 101 workerd accepts; the attach has happened by the time it is built.
+			try {
+				await relay.fetch(new Request("http://relay/live", { headers: { upgrade: "websocket", "x-test-user": "ada" } }));
+			} catch (error) {
+				if (!(error instanceof RangeError)) throw error;
+			}
+			const server = pair[1];
+
+			// The browser subscribes on its fresh socket, as a client would right after connecting.
+			await relay.webSocketMessage(server, JSON.stringify({ type: "subscribe", topic: "sidebar", cursor: "p:1:4" }));
+			// The subscription has been re-sealed into storage by the time the socket could sleep.
+			await vi.waitFor(async () => {
+				const stored = await ctx.storage.list({ prefix: "attach:" });
+				const [sealed] = [...stored.values()] as string[];
+				const opened = sealed ? JSON.parse(await openString(cryptoKey, sealed, `live-relay:${[...stored.keys()][0]!.slice("attach:".length)}`)) : null;
+				expect(opened?.subscriptions).toEqual([{ topic: "sidebar", cursor: "p:1:4" }]);
+			});
+
+			// Hibernation: a fresh object over the same storage and socket, woken by a pulse post.
+			const woken = new TestLiveRelayDO(ctx, {}, fakes);
+			const accepted = await woken.fetch(
+				new Request("http://relay/internal/pulse", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ topic: "sidebar", hint: { ownerId: "owner-1", cursor: "p:1:5" } }) }),
+			);
+			expect(accepted.status).toBe(200);
+			// The restored (second) connection heard the hint on its restored subscription; the first connection's hearing would not prove restore.
+			expect(fakes.liveHints.filter((h) => h.conn === 2)).toEqual([{ conn: 2, topic: "sidebar", hint: { ownerId: "owner-1", cursor: "p:1:5" } }]);
+			expect(fakes.liveFrames).toContain(JSON.stringify({ type: "subscribe", topic: "sidebar", cursor: "p:1:4" }));
+		} finally {
+			vi.unstubAllGlobals();
+		}
 	});
 
 	it("refuses a v1 socket upgrade instead of accepting it as a Live connection", async () => {

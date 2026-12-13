@@ -215,22 +215,29 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	/**
 	 * Runs a claim+pump tick on the runtime Runner and waits only while a turn is visibly working.
 	 * Commits land through `onCommit` (which projects at once and stamps `#lastCommitAt`): while they
-	 * keep arriving the turn is active and worth waiting beside; a resident that is merely idle, long
-	 * parked, or yet to commit anything releases the drain at once instead of holding it for the whole
-	 * bound. 25s remains the hard cap for a continuously committing turn; the drain's next round (or
-	 * its retry alarm, while residents remain) picks the work up again. `idleUnloadMs` on the Runner
-	 * stays short (1s) so finished residents release their partition promptly either way.
+	 * keep arriving the turn is active and worth waiting beside; a resident that is merely idle or long
+	 * parked releases the drain instead of holding it for the whole bound. How long without a commit
+	 * counts as quiet depends on the relay: while it still has work in hand (`relayBusy`: something
+	 * handed or still pending, e.g. a first message waiting for create_conversation to route), the
+	 * drain should cycle quickly so the next round hands it over — 1s. With the relay idle, a quiet
+	 * resident is most likely an LLM turn still waiting for its first token, which routinely takes
+	 * 2–8s; breaking every second would burn a drain's rounds on project/relay/settle passes against
+	 * Neon for nothing — 10s. Either way the wait ends at once when no resident remains, and 25s caps
+	 * a continuously committing turn; the drain's next round (or its retry alarm, while residents
+	 * remain) picks the work up again. `idleUnloadMs` on the Runner stays short (1s) so finished
+	 * residents release their partition promptly either way.
 	 */
-	protected async runRunner(): Promise<boolean> {
+	protected async runRunner(relayBusy = false): Promise<boolean> {
 		const runner = await this.#timed("runner.create+start", () => this.createRunner());
 		await this.#timed("runner.tick", () => runner.tick());
 		runner.wake();
+		const quietMs = relayBusy ? 1_000 : 10_000;
 		const started = Date.now();
 		this.#lastCommitAt = started;
 		while (runner.residents.length > 0) {
 			const now = Date.now();
 			if (now - started >= 25_000) break;
-			if (now - this.#lastCommitAt > 1_000) break;
+			if (now - this.#lastCommitAt > quietMs) break;
 			await new Promise((resolve) => setTimeout(resolve, 50));
 		}
 		return true;
@@ -268,7 +275,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					console.error("relay", error);
 					return { handed: 0, pending: true };
 				});
-				const worked = await this.#timed("runner", () => this.runRunner()).catch((error) => {
+				const relayBusy = relayed.handed > 0 || relayed.pending;
+				const worked = await this.#timed("runner", () => this.runRunner(relayBusy)).catch((error) => {
 					console.error("runner", error);
 					return false;
 				});

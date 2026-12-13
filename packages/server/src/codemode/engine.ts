@@ -8,7 +8,8 @@ import type { Context } from "@earendil-works/chord/context";
 import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
-import type { CodemodeHostCall, CodemodeOutcome, CodemodeResult, CodemodeRun, CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
+import { InlineCodemodeSandbox } from "@earendil-works/pi-codemode/portable";
+import type { CodemodeHostCall, CodemodeOutcome, CodemodeResult, CodemodeRun, CodemodeSandboxBase, CodemodeWasmModule } from "@earendil-works/pi-codemode/portable";
 import { CODEMODE_SOURCE_GRAMMAR, parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import { defineDoc, defineExtension, defineTool, type Extension, type JsonObject, NestedCallDoc, section, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME, CodemodeStoreDoc } from "@earendil-works/pi-durable/codemode";
@@ -69,24 +70,43 @@ function resolveLimits(limits?: PimCodemodeLimits): ResolvedLimits {
 	};
 }
 
-/** Creates a concurrency-bounded QuickJS worker sandbox for Pim codemode scripts. */
-export function createPimCodemodeSandbox(options: { memoryLimitBytes?: number; maxConcurrentSandboxes?: number } = {}): CodemodeSandbox {
+/**
+ * Creates a concurrency-bounded QuickJS sandbox for Pim codemode scripts. Without a
+ * `wasm` module it runs each script in a worker thread, loading QuickJS from the
+ * installed package as Node always has. With one — a compiled `WebAssembly.Module`
+ * built ahead of time, as `@earendil-works/pi-codemode/cloudflare` bundles under
+ * Wrangler — it runs inline on the calling thread instead: workerd cannot compile
+ * WebAssembly from bytes at runtime and has no worker threads to lend the Node sandbox.
+ */
+export function createPimCodemodeSandbox(
+	options: { memoryLimitBytes?: number; maxConcurrentSandboxes?: number; wasm?: CodemodeWasmModule | Promise<CodemodeWasmModule>; interruptBudget?: number } = {},
+): CodemodeSandboxBase {
 	const limit = options.maxConcurrentSandboxes ?? DEFAULT_MAX_CONCURRENT_SANDBOXES;
 	let active = 0;
+	const acquireWorker = () => {
+		if (active >= limit) {
+			throw new Error(`Codemode concurrency limit reached (${limit} scripts already running on this Runner). Try again shortly.`);
+		}
+		active++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			active = Math.max(0, active - 1);
+		};
+	};
+	if (options.wasm !== undefined) {
+		// Inline there is no worker pool to bound: an isolate runs scripts one at a time on
+		// its thread, so `maxConcurrentSandboxes` is accepted for symmetry and not used.
+		return new InlineCodemodeSandbox({
+			wasm: options.wasm,
+			...(options.interruptBudget !== undefined ? { interruptBudget: options.interruptBudget } : {}),
+			memoryLimitBytes: options.memoryLimitBytes ?? DEFAULT_CODEMODE_MEMORY_BYTES,
+		});
+	}
 	return new CodemodeSandbox({
 		memoryLimitBytes: options.memoryLimitBytes ?? DEFAULT_CODEMODE_MEMORY_BYTES,
-		acquireWorker() {
-			if (active >= limit) {
-				throw new Error(`Codemode concurrency limit reached (${limit} scripts already running on this Runner). Try again shortly.`);
-			}
-			active++;
-			let released = false;
-			return () => {
-				if (released) return;
-				released = true;
-				active = Math.max(0, active - 1);
-			};
-		},
+		acquireWorker,
 	});
 }
 

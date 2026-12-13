@@ -43,8 +43,7 @@ import { publicUrl } from "./agent-tools.ts";
 import { ConnectorService } from "./connector-service.ts";
 import { reconcileWatches, renewDue, RENEW_MARGIN_MS } from "./watches.ts";
 import type { WakeBus } from "./wake-bus.ts";
-import { selectDueFiring } from "@pim/triggers/time";
-import type { TriggerSpec } from "@pim/triggers/spec";
+import { nextMaintenanceDueAt } from "@pim/app/maintenance-due";
 import type { Host } from "./host.ts";
 import { serveSays } from "./live-says.ts";
 import { NoticeDemand, startNoticeBridge } from "./notice-bridge.ts";
@@ -621,61 +620,17 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 	 */
 	const nextDueAt = async (): Promise<number | null> => {
 		const now = Date.now();
-		const due: number[] = [];
+		let updateCheck: number | null = null;
 		if (checkEnabled(env)) {
 			const release = runningRelease(env);
 			if (release.revision !== "unknown" || /^v?\d+\.\d+\.\d+$/.test(release.version)) {
 				const record = await readRecord(app).catch(() => null);
-				due.push(record ? record.checkedAt + (record.error ? RETRY_AFTER_MS : CHECK_EVERY_MS) : now);
+				updateCheck = record ? record.checkedAt + (record.error ? RETRY_AFTER_MS : CHECK_EVERY_MS) : now;
 			}
 		}
-		const client = await maint.connect();
-		try {
-			await client.query("BEGIN");
-			await client.query("SELECT set_config('pim.scope', 'all', true)");
-			const scalars = (
-				await client.query(
-					`SELECT
-						(SELECT min(next_at) FROM pim_app.schedule_wakeups) AS schedule_at,
-						(SELECT min(resume_at) FROM pim_app.held_retries WHERE done_at IS NULL) AS retry_at,
-						(SELECT min(expires_at) FROM pim_app.approvals WHERE state = 'waiting' AND expires_at IS NOT NULL) AS approval_at,
-						(SELECT min(renew_before) FROM pim_app.watch_subscriptions WHERE status = 'active' AND renew_before IS NOT NULL) AS renew_at,
-						(SELECT min((spec->'source'->>'expiresAt')::bigint) FROM pim_app.triggers WHERE lifecycle = 'enabled' AND source = 'process' AND spec->'source'->>'expiresAt' IS NOT NULL) AS process_at,
-						(SELECT min(status_changed_at) + interval '60 seconds' FROM pim_app.accounts WHERE status = 'deleting') AS erasure_at,
-						(SELECT min(send_after) FROM pim_app.push_queue WHERE state = 'pending') AS push_at,
-						(SELECT min(response_at) + interval '2 minutes' FROM pim_app.conversations WHERE response_at > now() - ($1 || ' milliseconds')::interval AND (notified_response_at IS NULL OR notified_response_at < response_at) AND deleted_at IS NULL AND kind NOT IN ('task', 'review') AND archived_at IS NULL) AS reply_at`,
-					[String(LOOKBACK_MS)],
-				)
-			).rows[0] as Record<string, unknown>;
-			const at = (v: unknown) => {
-				const ms = v instanceof Date ? v.getTime() : typeof v === "string" || typeof v === "number" ? Number(v) : NaN;
-				if (Number.isFinite(ms)) due.push(ms);
-			};
-			at(scalars.schedule_at);
-			at(scalars.retry_at);
-			at(scalars.approval_at);
-			if (scalars.renew_at instanceof Date) due.push(scalars.renew_at.getTime() - RENEW_MARGIN_MS);
-			at(scalars.process_at);
-			at(scalars.erasure_at);
-			// A queued device alert is due at its `send_after` (a reply's delay, a retry's backoff); a reply whose
-			// committed text the pass has not seen yet is looked for again two minutes after it responded.
-			at(scalars.push_at);
-			at(scalars.reply_at);
-			const timed = (await client.query("SELECT spec, watermark, enabled_at FROM pim_app.triggers WHERE lifecycle = 'enabled' AND source = 'time'")).rows as { spec: TriggerSpec; watermark: number | null; enabled_at: Date | null }[];
-			for (const t of timed) {
-				try {
-					if (t.spec.source.kind !== "time") continue;
-					const pick = selectDueFiring(t.spec.source, { now, after: Number(t.watermark ?? t.enabled_at?.getTime() ?? now) });
-					if (pick.next !== null) due.push(pick.next);
-				} catch {
-					// A spec the scheduler cannot read is the tick's problem at its next pass, not a deadline's.
-				}
-			}
-			await client.query("COMMIT");
-		} finally {
-			client.release();
-		}
-		return due.length ? Math.min(...due) : null;
+		// The database deadlines are `@pim/app`'s computation, shared with the Worker's
+		// MaintenanceDO alarm; this role adds only its multi-hour update check.
+		return nextMaintenanceDueAt(maint, { now, lookbackMs: LOOKBACK_MS, renewMarginMs: RENEW_MARGIN_MS, extra: [updateCheck] });
 	};
 	let running = true;
 	let active: Promise<void> | undefined;

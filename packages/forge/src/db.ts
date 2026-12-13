@@ -36,8 +36,10 @@ export async function tx<T>(db: Db, fn: (q: Queryable) => Promise<T>): Promise<T
 	}
 }
 
-const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
-const FOUNDATION = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "contracts", "migrations");
+// Resolved on use, not at import: a bundle that imports this module for its types and
+// queries but never migrates (the Worker) has no `import.meta.url` to resolve from.
+const migrationsDir = () => join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
+const foundationDir = () => join(dirname(fileURLToPath(import.meta.url)), "..", "..", "contracts", "migrations");
 
 /** Applies one directory's migrations once each, recording them in the shared `public.pim_schema_migrations` ledger. */
 async function applyDir(client: Queryable, dir: string, only: (number: number) => boolean, applied: string[]) {
@@ -64,15 +66,15 @@ async function applyDir(client: Queryable, dir: string, only: (number: number) =
  * The foundation migration is canonical's and is applied first only when the ledger lacks it, so a bare database works too.
  */
 export async function migrate(db: Db): Promise<string[]> {
-	const problems = validateMigrationFiles("forge", readdirSync(MIGRATIONS));
+	const problems = validateMigrationFiles("forge", readdirSync(migrationsDir()));
 	if (problems.length) throw new Error(`Forge migrations are malformed: ${problems.join("; ")}`);
 	const client = await db.connect();
 	const applied: string[] = [];
 	try {
 		await client.query("select pg_advisory_lock(hashtext('pim_forge.migrate'))");
 		await client.query("create table if not exists public.pim_schema_migrations (number integer primary key, name text not null, checksum text not null, applied_at timestamptz not null default now())");
-		await applyDir(client, FOUNDATION, (n) => n === 1, applied);
-		await applyDir(client, MIGRATIONS, (n) => n >= 400 && n <= 499, applied);
+		await applyDir(client, foundationDir(), (n) => n === 1, applied);
+		await applyDir(client, migrationsDir(), (n) => n >= 400 && n <= 499, applied);
 	} finally {
 		await client.query("select pg_advisory_unlock(hashtext('pim_forge.migrate'))").catch(() => {});
 		client.release();

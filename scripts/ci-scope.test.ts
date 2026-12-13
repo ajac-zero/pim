@@ -37,15 +37,15 @@ describe("what a change reaches", () => {
 	it("runs the affected backend packages and their dependents, and builds only the backend image, for a change to a package", () => {
 		const s = scope("packages/app/src/apps.ts");
 		expect(s.full).toBe(false);
-		expect(s.packages).toEqual({ rest: ["app"], server: true });
-		expect(s.typecheck.packages).toEqual(["app", "server"]);
+		expect(s.packages).toEqual({ rest: ["app", "worker"], server: true });
+		expect(s.typecheck.packages).toEqual(["app", "server", "worker"]);
 		expect(jobs(s)).toEqual(["image-backend", "lint", "node", "packages", "server", "typecheck"]);
 		// The web app, its jobs and its image are untouched.
 		expect(s.jobs.web).toBe(false);
 		expect(s.jobs["web-build"]).toBe(false);
 		expect(s.images).toEqual({ backend: true, web: false, computer: false });
-		// A leaf package of the backend has no dependents but the server.
-		expect(scope("packages/runtime/src/storage.ts").packages).toEqual({ rest: ["runtime"], server: true });
+		// A leaf package of the backend has no dependents but the server and the Worker.
+		expect(scope("packages/runtime/src/storage.ts").packages).toEqual({ rest: ["runtime", "worker"], server: true });
 		expect(scope("packages/runtime/src/storage.ts").components).not.toContain("packages/live");
 	});
 
@@ -135,7 +135,7 @@ describe("what a change reaches", () => {
 		expect(moved.components).toEqual(expect.arrayContaining(["web", "packages/app", "packages/server"]));
 		expect(moved.images).toEqual({ backend: true, web: true, computer: false });
 		const deleted = scope("packages/forge/src/removed.ts");
-		expect(deleted.packages.rest).toEqual(["forge"]);
+		expect(deleted.packages.rest).toEqual(["forge", "worker"]);
 	});
 
 	it("keeps the web app and the backend apart in the graph and in what each image copies", () => {

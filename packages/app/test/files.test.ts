@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -311,6 +311,40 @@ describe("FileObjectStore", () => {
 			{ key: "o_listtest/a.txt", size: 3 },
 			{ key: "o_listtest/nested/b.txt", size: 1 },
 		]);
+	});
+
+	it("refuses a header that declares more than a well-formed object can carry, instead of allocating it", async () => {
+		const { parent, dir, store } = fresh();
+		await store.put("o_ada/a", new Uint8Array([1]), { contentType: "text/plain" });
+		const path = join(dir, "o_ada", "a.o");
+		const bytes = readFileSync(path);
+		bytes.writeUInt32BE(0xffffffff, 0);
+		writeFileSync(path, bytes);
+		await expect(store.get("o_ada/a")).rejects.toThrow(/refusing to allocate/);
+		await expect(store.list()).rejects.toThrow(/refusing to allocate/);
+		rmSync(parent, { recursive: true });
+	});
+
+	it("remembers an exclusive put: the first writer wins and the second changes nothing", async () => {
+		const { parent, store } = fresh();
+		expect(await store.putExclusive("o_ada/a", new Uint8Array([1]), { contentType: "text/plain" })).toBe(true);
+		expect(await store.putExclusive("o_ada/a", new Uint8Array([2]), { contentType: "text/plain" })).toBe(false);
+		expect([...(await store.get("o_ada/a"))!.body]).toEqual([1]);
+		const memory = new MemoryObjectStore();
+		expect(await memory.putExclusive("o/a", new Uint8Array([1]), { contentType: "text/plain" })).toBe(true);
+		expect(await memory.putExclusive("o/a", new Uint8Array([2]), { contentType: "text/plain" })).toBe(false);
+		rmSync(parent, { recursive: true });
+	});
+
+	it("refuses a write whose directory escapes the store through a symlink", async () => {
+		const { parent, dir, store } = fresh();
+		const outside = mkdtempSync(join(tmpdir(), "pim-file-outside-"));
+		mkdirSync(join(dir, "o_ada"), { recursive: true });
+		symlinkSync(outside, join(dir, "o_ada", "link"), "dir");
+		await expect(store.put("o_ada/link/evil.txt", new Uint8Array([1]), { contentType: "text/plain" })).rejects.toBeInstanceOf(InvalidObjectKey);
+		expect(readdirSync(outside)).toEqual([]);
+		rmSync(outside, { recursive: true, force: true });
+		rmSync(parent, { recursive: true });
 	});
 
 	it("cannot presign, since objects are handed out by the Gate", async () => {

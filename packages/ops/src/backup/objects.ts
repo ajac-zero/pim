@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, readdir, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 import type { ObjectMetadata, ObjectRange, ObjectStore as ContractsObjectStore } from "@pim/contracts/platform";
@@ -84,15 +84,43 @@ export class MirrorObjectStore implements ContractsObjectStore {
 	}
 
 	async put(key: string, body: Uint8Array, _options: { contentType: string }): Promise<ObjectMetadata> {
+		await this.#write(key, body, false);
+		return { key, size: body.length, contentType: "application/octet-stream", etag: "" };
+	}
+
+	/**
+	 * Stores the object only where none is held, atomically (a hard link from the synced temporary file either creates it or fails
+	 * EEXIST). Returns whether this call stored it; an existing file is left untouched, so a migration racing another writer cannot
+	 * clobber it between a check and a write.
+	 */
+	async putExclusive(key: string, body: Uint8Array, _options: { contentType: string }): Promise<boolean> {
+		return this.#write(key, body, true);
+	}
+
+	async #write(key: string, body: Uint8Array, exclusive: boolean): Promise<boolean> {
 		const path = mirrorPath(this.#root, key);
 		await mkdir(dirname(path), { recursive: true });
+		// A planted symlink in the key's directory that resolves outside the mirror refuses the write, even though the lexical path is inside.
+		const [realDir, realRoot] = await Promise.all([realpath(dirname(path)), realpath(this.#root)]);
+		if (realDir !== realRoot && !realDir.startsWith(realRoot + sep)) throw new Error(`Object key ${JSON.stringify(key)} resolves outside the mirror directory (a symlink leaves it): refusing to write`);
 		const temporary = join(dirname(path), `${randomBytes(8).toString("hex")}.tmp`);
 		await writeFile(temporary, body);
+		if (exclusive) {
+			try {
+				await link(temporary, path);
+			} catch (error) {
+				await rm(temporary, { force: true }).catch(() => undefined);
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+				throw error;
+			}
+			await rm(temporary, { force: true });
+			return true;
+		}
 		await rename(temporary, path).catch(async (error) => {
 			await rm(temporary, { force: true }).catch(() => undefined);
 			throw error;
 		});
-		return { key, size: body.length, contentType: "application/octet-stream", etag: "" };
+		return true;
 	}
 
 	async get(key: string, range?: ObjectRange): Promise<{ body: Uint8Array; metadata: ObjectMetadata } | null> {

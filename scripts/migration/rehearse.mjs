@@ -2,7 +2,7 @@
 // Isolated local recovery rehearsal for leaving a Compose deployment for the Quickstart (docs/operations.md, "Leaving the Compose
 // stack for the Quickstart"). It proves the move on synthetic data only, on one machine, with nothing live connected:
 //
-//   pnpm --filter @pim/server exec node --import tsx ../../scripts/migration/rehearse.mjs [--work-dir DIR] [--keep]
+//   pnpm --filter @pim/server exec node --import tsx ../../scripts/migration/rehearse.mjs [--carrier physical|logical] [--work-dir DIR] [--keep]
 //     (the tsx loader is the server package's, as the preview's: plain node cannot load the app package's TypeScript)
 //
 // It starts two throwaway PostgreSQL clusters from the embedded binaries the ops tests use (loopback only), builds the source the
@@ -17,17 +17,24 @@
 //   5. verification: counts, object hashes, the credential under the right and the wrong dummy key, owner isolation under row-level
 //      security, the approval still waiting, the schedule retained but recomputed, and no operation left runnable.
 //
-// The database carrier is the physical path because the embedded binaries ship no `pg_dump`/`pg_restore`; an operator's logical
-// path (compose-backup.sh's dump into the Quickstart's PostgreSQL) carries the same schema, roles and rows, and `pg_restore`
-// there is PostgreSQL's own tested tool. The rehearsal prints one JSON report and exits non-zero on any failed check. It refuses
+// Two carriers prove the two halves of the operator's path. The default (`--carrier physical`) uses the ops physical backup into
+// an embedded cluster — always available, but it carries the source cluster's roles with it. `--carrier logical` is the real
+// operator path: `pg_dump` (custom format) from the source into a FRESH cluster holding only the Quickstart init script's roles
+// (`deploy/quickstart/postgres-init.sh`, run as written), restored with `pg_restore` and no `--clean`, then migrated and verified
+// as `pim_all_login`. It needs real PostgreSQL client+server binaries of one major version (PIM_PG_BIN_DIR, or
+// /usr/lib/postgresql/*/bin, as `packages/runtime/scripts/ensure-postgres.sh` installs on Linux) and fails with
+// `logical_carrier_unavailable` where they are absent — the CI job in .github/workflows/migration.yml runs it. The rehearsal
+// prints one JSON report and exits non-zero on any failed check. It refuses
 // a work directory that already holds anything, and removes its work directory afterwards unless --keep is given (a failed run
 // keeps it, and says where). Set REHEARSE_CORRUPT_OBJECT=1 to flip one byte in a seeded object first: the run must then fail.
 //
 // What it does not prove is listed in its report (`notCovered`) and in docs/operations.md: no live stack, no S3 server, no HTTP
 // or authorization layer, no celld/apps, no coding workspaces, no computers' files, and no consistency claim about a running
 // source — the seed is written, then the source goes quiet, exactly the quiescence an operator must create by stopping writers.
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -42,12 +49,14 @@ import { buildPreflightReport, inventoryDatabase } from "../../packages/ops/src/
 import { markRestored, postRestoreSafetyPass, runnerMayStart } from "../../packages/ops/src/backup/reconcile.ts";
 import { transferObjects } from "../../packages/ops/src/backup/transfer.ts";
 import { startEmbeddedPostgres } from "../../packages/ops/src/pg/embedded.ts";
-import { migrateAll } from "../../packages/server/src/migrate.ts";
+import { loadAllMigrations } from "../../packages/ops/src/pg/migrate.ts";
+import { bands, migrateAll } from "../../packages/server/src/migrate.ts";
 
 const pg = createRequire(new URL("../../packages/app/package.json", import.meta.url))("pg");
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-const { values } = parseArgs({ options: { "work-dir": { type: "string" }, keep: { type: "boolean", default: false } } });
+const { values } = parseArgs({ options: { carrier: { type: "string", default: "physical" }, "work-dir": { type: "string" }, keep: { type: "boolean", default: false } } });
+if (values.carrier !== "physical" && values.carrier !== "logical") fail(`--carrier names physical or logical, got ${values.carrier}`);
 const ADA = "o_rehearsal_ada";
 const BOB = "o_rehearsal_bob";
 const DUMMY_KEK = randomBytes(32);
@@ -92,6 +101,86 @@ function mirrorAsBackupStore(dir) {
 	};
 }
 
+const execFileP = (file, args) => new Promise((resolveExec) => {
+	execFile(file, args, { maxBuffer: 16 << 20 }, (error, stdout, stderr) => resolveExec({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) }));
+});
+
+function freePort() {
+	return new Promise((resolvePort, rejectPort) => {
+		const probe = createServer();
+		probe.listen(0, "127.0.0.1", () => {
+			const { port } = probe.address();
+			probe.close(() => resolvePort(port));
+		});
+		probe.on("error", rejectPort);
+	});
+}
+
+/** The SQL body of a postgres docker-entrypoint init script, with its shell substitutions filled with loopback dummy values. */
+async function initSqlOf(scriptPath) {
+	const text = await readFile(scriptPath, "utf8");
+	const body = text.split("<<SQL\n")[1]?.split("\nSQL\n")[0];
+	if (!body) fail(`cannot find the SQL heredoc in ${scriptPath}`);
+	const valuesMap = { POSTGRES_USER: "postgres", POSTGRES_DB: "pim" };
+	return body.replaceAll("\\$", "$").replace(/\$\{(\w+)\}/g, (_m, name) => valuesMap[name] ?? (name.endsWith("_PASSWORD") ? "postgres" : name));
+}
+
+/** A directory holding one major version's server and client tools together, or null where there is none on this machine. */
+async function findPgBinDir() {
+	const needed = ["initdb", "pg_ctl", "postgres", "pg_dump", "pg_restore"];
+	const hasAll = async (dir) => {
+		for (const name of needed) {
+			try {
+				await access(join(dir, name));
+			} catch {
+				return false;
+			}
+		}
+		return true;
+	};
+	// An explicit PIM_PG_BIN_DIR is authoritative: a wrong value must fail named, not fall through to some other major version.
+	if (process.env.PIM_PG_BIN_DIR) return (await hasAll(process.env.PIM_PG_BIN_DIR)) ? process.env.PIM_PG_BIN_DIR : null;
+	const candidates = [];
+	const systemRoot = "/usr/lib/postgresql";
+	for (const version of (await readdir(systemRoot).catch(() => [])).sort((a, b) => Number(b) - Number(a))) candidates.push(join(systemRoot, version, "bin"));
+	for (const dir of (process.env.PATH ?? "").split(":")) if (dir) candidates.push(dir);
+	for (const dir of candidates) if (await hasAll(dir)) return dir;
+	return null;
+}
+
+/** A throwaway system PostgreSQL (initdb/pg_ctl), shaped like the embedded adapter: url(db, user) and stop(). Trust auth, loopback only. */
+async function startSystemCluster(binDir, rootDir) {
+	const port = await freePort();
+	const dataDir = join(rootDir, "data");
+	await mkdir(rootDir, { recursive: true });
+	await execFileP(join(binDir, "initdb"), ["-D", dataDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"]).then((r) => {
+		if (r.code !== 0) fail(`initdb failed (${r.code}): ${r.stderr.slice(0, 300)}`);
+	});
+	const started = await execFileP(join(binDir, "pg_ctl"), ["-D", dataDir, "-w", "-l", join(rootDir, "server.log"), "-o", `-p ${port} -k ${rootDir} -c listen_addresses=127.0.0.1 -c unix_socket_directories=${rootDir} -c fsync=on -c full_page_writes=on -c synchronous_commit=on -c max_connections=80`, "start"]);
+	if (started.code !== 0) fail(`pg_ctl start failed (${started.code}): ${started.stderr.slice(0, 300)}`);
+	const url = (database = "postgres", user = "postgres") => `postgres://${user}@127.0.0.1:${port}/${database}`;
+	return {
+		port,
+		dataDir: rootDir,
+		url,
+		async createDatabase(name) {
+			const admin = new pg.Client({ connectionString: url() });
+			await admin.connect();
+			try {
+				await admin.query(`CREATE DATABASE "${name.replace(/[^a-z0-9_]/gi, "")}"`);
+			} finally {
+				await admin.end();
+			}
+		},
+		async stop() {
+			await execFileP(join(binDir, "pg_ctl"), ["-D", dataDir, "-m", "fast", "-w", "stop"]).catch(() => undefined);
+		},
+	};
+}
+
+/** Failure text safe to print: no connection strings, no object keys (which name their owner). */
+const sanitize = (text) => String(text).replace(/postgres:\/\/[^\s"']+/g, "postgres://[redacted]").replace(/o_[A-Za-z0-9_-]+\/[^\s"']*/g, "[object-key]");
+
 async function main() {
 	const startedAt = Date.now();
 	const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -117,23 +206,16 @@ async function main() {
 	try {
 		// ---- Source: a Compose-shaped cluster (its logins), migrated as pim_migrator, seeded through the gate login under RLS.
 		const walDir = join(work, "wal");
-		source = await startEmbeddedPostgres({ dataDir: join(work, "source"), archiveDir: walDir });
+		const pgBin = values.carrier === "logical" ? await findPgBinDir() : null;
+		if (values.carrier === "logical" && !pgBin) fail("logical_carrier_unavailable: no directory holds initdb+pg_dump+pg_restore of one PostgreSQL major (set PIM_PG_BIN_DIR, or install them as packages/runtime/scripts/ensure-postgres.sh does on Linux; .github/workflows/migration.yml runs this carrier)");
+		source = values.carrier === "logical" ? await startSystemCluster(pgBin, join(work, "source")) : await startEmbeddedPostgres({ dataDir: join(work, "source"), archiveDir: walDir });
 		await source.createDatabase("pim");
 		const admin = track(new pg.Pool({ connectionString: source.url("pim"), max: 2 }));
 		admin.on("error", () => undefined);
-		// The embedded server gives every login the password `postgres` (see startEmbeddedPostgres), so the rehearsal logins use it;
-		// they exist only on loopback inside this run. The role shapes mirror deploy/compose/postgres/init/00-roles.sh.
-		await admin.query(`
-			DO $$ DECLARE r text; BEGIN FOREACH r IN ARRAY ARRAY['pim_gate','pim_runtime','pim_live','pim_forge','pim_maintenance'] LOOP
-				IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN EXECUTE format('CREATE ROLE %I NOLOGIN', r); END IF; END LOOP; END $$;
-			CREATE ROLE pim_migrator LOGIN PASSWORD 'postgres' NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB;
-			CREATE ROLE pim_gate_login LOGIN PASSWORD 'postgres' IN ROLE pim_gate NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB;
-			CREATE ROLE pim_maintenance_login LOGIN PASSWORD 'postgres' IN ROLE pim_maintenance NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB;
-			REVOKE ALL ON DATABASE pim FROM PUBLIC;
-			GRANT CONNECT ON DATABASE pim TO pim_migrator, pim_gate_login, pim_maintenance_login;
-			GRANT CREATE ON DATABASE pim TO pim_migrator;
-			GRANT USAGE, CREATE ON SCHEMA public TO pim_migrator;
-			GRANT USAGE ON SCHEMA public TO pim_gate, pim_runtime, pim_live, pim_forge, pim_maintenance;`);
+		// The Compose init script as written (deploy/compose/postgres/init/00-roles.sh), dummy loopback passwords filled in: the
+		// embedded server gives every login the password `postgres`, and the logical carrier uses trust auth. Either way the role
+		// shapes are the deployment's own, not a paraphrase.
+		await admin.query(await initSqlOf(join(repoRoot, "deploy", "compose", "postgres", "init", "00-roles.sh")));
 		const migratorPool = track(new pg.Pool({ connectionString: source.url("pim", "pim_migrator"), max: 2 }));
 		migratorPool.on("error", () => undefined);
 		const applied = await migrateAll(migratorPool);
@@ -186,27 +268,57 @@ async function main() {
 		const preflight = await buildPreflightReport({
 			inventory: await inventoryDatabase(admin),
 			listings: [{ name: "mirror:source", databaseObjects: true, entries: await mirror.list() }],
+			hashOf: async (_name, key) => {
+				const got = await mirror.get(key);
+				return got ? sha256(got.body) : null;
+			},
+			expectedMigrations: await loadAllMigrations(bands),
 			targetKeyIds: ["k1"],
 			sourcePublicUrl: "https://pim.example.invalid",
 			targetPublicUrl: "https://pim.example.invalid",
 			quiesced: true,
 		});
-		check("preflight_no_blockers", preflight.verdict === "ready", preflight.issues.filter((i) => i.severity === "blocker").map((i) => i.code).join(","));
+		check("preflight_ready", preflight.verdict === "ready", `${preflight.verdict}: ${[...preflight.issues.filter((i) => i.severity === "blocker").map((i) => i.code), ...preflight.incomplete].join(",")}`);
 
-		// ---- Move: physical backup, immediate restore, layout transfer, migrate, safety pass.
-		const backup = await backupPhysical({ backupId: "rehearsal", adminUrl: source.url("pim"), dataDir: join(source.dataDir, "data"), archiveDir: walDir, outDir: join(work, "backups"), objects: mirrorAsBackupStore(mirrorDir), buckets: ["pim-objects"] });
-		check("backup_taken", backup.objects.length === OBJECTS.length, `${backup.objects.length} objects`);
-
-		const targetMirror = join(work, "target-objects-mirror");
-		await restorePhysical({ backupDir: join(work, "backups", "rehearsal"), archiveDir: walDir, targetDataDir: join(work, "target", "data"), targetImmediate: true, objects: mirrorAsBackupStore(targetMirror) });
-		target = await startEmbeddedPostgres({ dataDir: join(work, "target"), existing: true });
-		const targetAdmin = track(new pg.Pool({ connectionString: target.url("pim"), max: 2 }));
-		targetAdmin.on("error", () => undefined);
-		await waitReady(targetAdmin);
-		// The Quickstart's single login (deploy/quickstart/postgres-init.sh), created on the restored cluster as its init script
-		// would on a fresh one; the cluster roles themselves arrived with the physical restore.
-		await targetAdmin.query(`CREATE ROLE pim_all_login LOGIN PASSWORD 'postgres' IN ROLE pim_gate, pim_runtime, pim_live, pim_forge, pim_maintenance NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB CONNECTION LIMIT 70`);
-		await targetAdmin.query("GRANT CONNECT ON DATABASE pim TO pim_all_login").catch(() => undefined);
+		// ---- Move. Physical: base backup + immediate restore (roles arrive with the cluster). Logical: pg_dump into a fresh
+		// cluster that holds only the Quickstart init script's roles, restored with pg_restore and no --clean.
+		let targetAdmin;
+		let transferSourceDir = mirrorDir;
+		if (values.carrier === "logical") {
+			target = await startSystemCluster(pgBin, join(work, "target"));
+			await target.createDatabase("pim");
+			targetAdmin = track(new pg.Pool({ connectionString: target.url("pim"), max: 2 }));
+			targetAdmin.on("error", () => undefined);
+			await targetAdmin.query(await initSqlOf(join(repoRoot, "deploy", "quickstart", "postgres-init.sh")));
+			const emptyCount = Number((await targetAdmin.query("SELECT count(*) n FROM pg_tables WHERE schemaname = 'pim_app'")).rows[0].n);
+			check("target_empty_before_restore", emptyCount === 0, `${emptyCount} pim_app tables`);
+			const dumpPath = join(work, "pim.pgdump");
+			const dump = await execFileP(join(pgBin, "pg_dump"), ["-h", "127.0.0.1", "-p", String(source.port), "-U", "postgres", "-d", "pim", "-Fc", "-f", dumpPath]);
+			check("logical_dump_taken", dump.code === 0, sanitize(dump.stderr).slice(0, 200));
+			// No --clean and no --exit-on-error, as an operator's restore into a verified-empty database: grants naming the
+			// Compose-only logins (pim_gate_login and friends, absent here by design) error and are tolerated; everything the
+			// shared roles own (pim_migrator's schema, pim_gate's grants) must land. The assertions below, not the exit code,
+			// decide whether the restore worked.
+			const restore = await execFileP(join(pgBin, "pg_restore"), ["-h", "127.0.0.1", "-p", String(target.port), "-U", "postgres", "-d", "pim", dumpPath]);
+			const restoreErrors = restore.stderr.split("\n").filter((line) => line.includes("pg_restore: error")).length;
+			const accounts = Number((await targetAdmin.query("SELECT count(*) n FROM pim_app.accounts").catch(() => ({ rows: [{ n: -1 }] }))).rows[0].n);
+			const owner = (await targetAdmin.query("SELECT tableowner FROM pg_tables WHERE schemaname = 'pim_app' AND tablename = 'accounts'").catch(() => ({ rows: [] }))).rows[0]?.tableowner;
+			check("logical_restore_landed_on_fresh_roles", accounts === 2 && owner === "pim_migrator", `accounts=${accounts} owner=${owner} pg_restore_errors=${restoreErrors}`);
+		} else {
+			const backup = await backupPhysical({ backupId: "rehearsal", adminUrl: source.url("pim"), dataDir: join(source.dataDir, "data"), archiveDir: walDir, outDir: join(work, "backups"), objects: mirrorAsBackupStore(mirrorDir), buckets: ["pim-objects"] });
+			check("backup_taken", backup.objects.length === OBJECTS.length, `${backup.objects.length} objects`);
+			const targetMirror = join(work, "target-objects-mirror");
+			await restorePhysical({ backupDir: join(work, "backups", "rehearsal"), archiveDir: walDir, targetDataDir: join(work, "target", "data"), targetImmediate: true, objects: mirrorAsBackupStore(targetMirror) });
+			target = await startEmbeddedPostgres({ dataDir: join(work, "target"), existing: true });
+			targetAdmin = track(new pg.Pool({ connectionString: target.url("pim"), max: 2 }));
+			targetAdmin.on("error", () => undefined);
+			await waitReady(targetAdmin);
+			// The Quickstart's single login (deploy/quickstart/postgres-init.sh), created on the restored cluster as its init script
+			// would on a fresh one; the cluster roles themselves arrived with the physical restore.
+			await targetAdmin.query(`CREATE ROLE pim_all_login LOGIN PASSWORD 'postgres' IN ROLE pim_gate, pim_runtime, pim_live, pim_forge, pim_maintenance NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB CONNECTION LIMIT 70`);
+			await targetAdmin.query("GRANT CONNECT ON DATABASE pim TO pim_all_login").catch(() => undefined);
+			transferSourceDir = targetMirror;
+		}
 
 		const targetMigrator = track(new pg.Pool({ connectionString: target.url("pim", "pim_migrator"), max: 2 }));
 		targetMigrator.on("error", () => undefined);
@@ -215,7 +327,7 @@ async function main() {
 
 		const expected = (await targetAdmin.query("SELECT key, owner_id, size, sha256, content_type FROM pim_app.objects WHERE deleted_at IS NULL ORDER BY key")).rows.map((r) => ({ key: r.key, ownerId: r.owner_id, size: Number(r.size), sha256: r.sha256, contentType: r.content_type }));
 		const fileDir = join(work, "target-objects-files");
-		const transfer = await transferObjects({ from: new MirrorObjectStore(targetMirror), to: new FileObjectStore(fileDir), expected });
+		const transfer = await transferObjects({ from: new MirrorObjectStore(transferSourceDir), to: new FileObjectStore(fileDir), expected });
 		check("objects_transferred", transfer.copied.length === OBJECTS.length, `${transfer.copied.length} copied`);
 
 		await markRestored(targetAdmin, "rehearsal-restore", "rehearsal");
@@ -259,20 +371,21 @@ async function main() {
 		pool = undefined;
 		const report = {
 			result: "pass",
+			carrier: values.carrier,
 			checks: checks.map((c) => c.name),
 			counts: { migrations: applied.length, objects: OBJECTS.length, objectBytes: OBJECTS.reduce((s, o) => s + o.bytes.length, 0) },
 			preflight: { verdict: preflight.verdict, blockers: preflight.issues.filter((i) => i.severity === "blocker").length, warnings: preflight.issues.filter((i) => i.severity === "warning").length },
 			seconds: Math.round((Date.now() - startedAt) / 1000),
 			notCovered: [
 				"live deployment consistency (the seed went quiet before its backup; an operator must stop writers for the same guarantee)",
-				"pg_dump/pg_restore itself (the embedded binaries ship none; the carrier here is the physical backup path)",
+				...(values.carrier === "logical" ? [] : ["pg_dump/pg_restore itself (the embedded binaries ship none; run --carrier logical where real PostgreSQL tools exist, as CI does)"]),
 				"a real S3 server, celld/apps, coding workspaces, computers' files, NATS, Caddy/TLS and the web host",
 				"the HTTP and authorization layers (verified instead at the PostgreSQL row-security and object-store layers)",
 			],
 		};
 		console.log(JSON.stringify(report));
 	} catch (error) {
-		console.log(JSON.stringify({ result: "failed", failedCheck: checks.find((c) => !c.pass)?.name ?? null, error: String(error?.message ?? error), keptWorkDir: work }));
+		console.log(JSON.stringify({ result: "failed", failedCheck: checks.find((c) => !c.pass)?.name ?? null, error: sanitize(error?.message ?? error), keptWorkDir: work }));
 		await Promise.allSettled(pools.splice(0).map((p) => p.end().catch(() => undefined)));
 		await source?.stop().catch(() => undefined);
 		await target?.stop().catch(() => undefined);
@@ -289,6 +402,6 @@ async function main() {
 try {
 	await main();
 } catch (error) {
-	console.log(JSON.stringify({ result: "failed", error: String(error?.message ?? error) }));
+	console.log(JSON.stringify({ result: "failed", error: sanitize(error?.message ?? error) }));
 	process.exitCode = 1;
 }

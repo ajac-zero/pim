@@ -1,9 +1,9 @@
 // The migration CLI (scripts/backup/migrate.mjs) through its public command line, on a synthetic Compose-shaped backup
-// directory. No database is needed for the backup-dir and transfer paths: the object rows are checked in the rehearsal and
-// the ops tests instead.
+// directory. Credentials travel only in the environment, failures print only a code, and a transfer without the database
+// inventory refuses. The database-backed paths are covered by the rehearsal and the ops tests.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,9 +13,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const serverDir = join(root, "packages", "server");
 const cli = join(root, "scripts", "backup", "migrate.mjs");
 
-function run(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+function run(args: string[], env: Record<string, string> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
 	return new Promise((resolveRun) => {
-		execFile(process.execPath, ["--import", "tsx", cli, ...args], { cwd: serverDir, timeout: 120_000, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
+		execFile(process.execPath, ["--import", "tsx", cli, ...args], { cwd: serverDir, env: { ...process.env, ...env }, timeout: 120_000, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
 			resolveRun({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) });
 		});
 	});
@@ -23,40 +23,74 @@ function run(args: string[]): Promise<{ code: number; stdout: string; stderr: st
 
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
+function backupFixture(work: string) {
+	const backup = join(work, "backup");
+	const mirror = join(backup, "objects", "pim-objects");
+	mkdirSync(join(mirror, "o_ada"), { recursive: true });
+	writeFileSync(join(backup, "pim.pgdump"), "dump");
+	writeFileSync(join(mirror, "o_ada", "a.txt"), "alpha");
+	writeFileSync(join(backup, "SHA256SUMS"), `${sha256(Buffer.from("dump"))}  pim.pgdump\n${sha256(Buffer.from("alpha"))}  objects/pim-objects/o_ada/a.txt\n`);
+	return { backup, mirror };
+}
+
 describe("the migration CLI", () => {
-	it("transfers a bucket mirror into a file store idempotently, and preflights a checksummed backup", async () => {
+	it("reports a zero-argument preflight as incomplete (exit 2), never ready", async () => {
+		const run1 = await run(["preflight"]);
+		expect(run1.code).toBe(2);
+		const report = JSON.parse(run1.stdout);
+		expect(report.verdict).toBe("incomplete");
+		expect(report.incomplete).toEqual(expect.arrayContaining(["missing_database_inventory", "not_quiesced"]));
+	}, 120_000);
+
+	it("preflights a checksummed backup as incomplete without a database, and blocked when a file is tampered", async () => {
 		const work = mkdtempSync(join(tmpdir(), "pim-migrate-cli-"));
 		try {
-			const backup = join(work, "backup");
-			const mirror = join(backup, "objects", "pim-objects");
-			const fileDir = join(work, "file-objects");
-			mkdirSync(join(mirror, "o_ada"), { recursive: true });
-			writeFileSync(join(backup, "pim.pgdump"), "dump");
-			writeFileSync(join(mirror, "o_ada", "a.txt"), "alpha");
-			writeFileSync(join(backup, "SHA256SUMS"), `${sha256(Buffer.from("dump"))}  pim.pgdump\n${sha256(Buffer.from("alpha"))}  objects/pim-objects/o_ada/a.txt\n`);
+			const { backup } = backupFixture(work);
+			const good = await run(["preflight", "--backup-dir", backup]);
+			expect(good.code).toBe(2);
+			const goodReport = JSON.parse(good.stdout);
+			expect(goodReport.verdict).toBe("incomplete");
+			expect(goodReport.incomplete).toContain("missing_database_inventory");
+			expect(JSON.stringify(goodReport)).not.toContain("o_ada");
 
-			const first = await run(["transfer-objects", "--from", `mirror:${mirror}`, "--to", `file:${fileDir}`]);
-			expect(first.code, first.stderr).toBe(0);
-			expect(JSON.parse(first.stdout)).toEqual({ copied: 1, skippedIdentical: 0, bytes: 5 });
-			expect(existsSync(join(fileDir, "o_ada", "a%2Etxt.o"))).toBe(true);
-
-			const second = await run(["transfer-objects", "--from", `mirror:${mirror}`, "--to", `file:${fileDir}`]);
-			expect(JSON.parse(second.stdout)).toEqual({ copied: 0, skippedIdentical: 1, bytes: 0 });
-
-			const ready = await run(["preflight", "--backup-dir", backup, "--objects-mirror", mirror]);
-			expect(ready.code, ready.stderr).toBe(0);
-			const report = JSON.parse(ready.stdout);
-			expect(report.verdict).toBe("ready");
-			expect(report.objectListings).toMatchObject([{ objects: 1, bytes: 5 }]);
-			expect(JSON.stringify(report)).not.toContain("o_ada");
-
-			writeFileSync(join(mirror, "o_ada", "a.txt"), "tampered");
+			writeFileSync(join(backup, "objects", "pim-objects", "o_ada", "a.txt"), "tampered");
 			const blocked = await run(["preflight", "--backup-dir", backup]);
 			expect(blocked.code).toBe(1);
 			const blockedReport = JSON.parse(blocked.stdout);
 			expect(blockedReport.verdict).toBe("blocked");
 			expect(blockedReport.issues.map((i: any) => i.code)).toContain("backup_checksum");
-			expect(readFileSync(join(backup, "SHA256SUMS"), "utf8")).toContain("pim.pgdump");
+		} finally {
+			rmSync(work, { recursive: true, force: true });
+		}
+	}, 180_000);
+
+	it("refuses a transfer without the database inventory, and overlapping source and destination", async () => {
+		const work = mkdtempSync(join(tmpdir(), "pim-migrate-cli-"));
+		try {
+			const { mirror } = backupFixture(work);
+			const fileDir = join(work, "file-objects");
+			const noDb = await run(["transfer-objects", "--from", `mirror:${mirror}`, "--to", `file:${fileDir}`]);
+			expect(noDb.code).not.toBe(0);
+			expect(JSON.parse(noDb.stderr)).toEqual({ event: "pim.migrate_failed", code: "database_required" });
+
+			const overlap = await run(["transfer-objects", "--database-from-env", "--from", `mirror:${mirror}`, "--to", `mirror:${join(mirror, "nested")}`], { PIM_MIGRATION_DB_PASSWORD: "dummy", PIM_MIGRATION_DB_HOST: "127.0.0.1", PIM_MIGRATION_DB_PORT: "1" });
+			expect(JSON.parse(overlap.stderr)).toEqual({ event: "pim.migrate_failed", code: "overlapping_paths" });
+		} finally {
+			rmSync(work, { recursive: true, force: true });
+		}
+	}, 180_000);
+
+	it("prints only a stable code on failure: no object key and no connection string", async () => {
+		const work = mkdtempSync(join(tmpdir(), "pim-migrate-cli-"));
+		try {
+			const { mirror } = backupFixture(work);
+			const failed = await run(["transfer-objects", "--database-from-env", "--from", `mirror:${mirror}`, "--to", `file:${join(work, "out")}`], { PIM_MIGRATION_DB_PASSWORD: "dummy-secret", PIM_MIGRATION_DB_HOST: "127.0.0.1", PIM_MIGRATION_DB_PORT: "1" });
+			expect(failed.code).not.toBe(0);
+			expect(JSON.parse(failed.stderr).code).toBe("connection_failed");
+			const everything = failed.stdout + failed.stderr;
+			expect(everything).not.toContain("o_ada");
+			expect(everything).not.toContain("dummy-secret");
+			expect(everything).not.toContain("postgres://");
 		} finally {
 			rmSync(work, { recursive: true, force: true });
 		}

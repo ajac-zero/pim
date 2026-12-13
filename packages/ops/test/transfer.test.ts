@@ -27,6 +27,11 @@ class FakeStore implements ListableObjectStore {
 	async delete(key: string) {
 		this.blobs.delete(key);
 	}
+	async putExclusive(key: string, body: Uint8Array, options: { contentType: string }): Promise<boolean> {
+		if (this.blobs.has(key)) return false;
+		this.blobs.set(key, { body: Uint8Array.from(body), contentType: options.contentType });
+		return true;
+	}
 	async presign(): Promise<string> {
 		throw new Error("no presign in the fake");
 	}
@@ -64,7 +69,7 @@ describe("transferObjects between layouts", () => {
 		expect(second.skippedIdentical).toEqual(["o_ada/a.txt", "o_bob/b.bin"]);
 	});
 
-	it("refuses corrupt source bytes before writing anything", async () => {
+	it("refuses corrupt source bytes when it reaches them, leaving earlier objects copied and the rest resumable", async () => {
 		const from = new FakeStore();
 		const to = new FakeStore();
 		await from.put("o_ada/a.txt", Buffer.from("alpha"), { contentType: "text/plain" });
@@ -75,7 +80,52 @@ describe("transferObjects between layouts", () => {
 			{ key: "o_ada/b.txt", size: 5, sha256: sha256(Buffer.from("bravX")), ownerId: "o_ada" },
 		];
 		await expect(transferObjects({ from, to, expected })).rejects.toThrow(/does not match the database/);
+		// Memory stays at one object, so the valid object ahead of the corrupt one is already copied; rerunning after the
+		// source is fixed copies only what is missing (skippedIdentical covers the rest), and nothing corrupt ever lands.
+		expect((await to.list()).map((o) => o.key)).toEqual(["o_ada/a.txt"]);
+		const fixed = new FakeStore();
+		await fixed.put("o_ada/a.txt", Buffer.from("alpha"), { contentType: "text/plain" });
+		await fixed.put("o_ada/b.txt", Buffer.from("bravX"), { contentType: "text/plain" });
+		const resumed = await transferObjects({ from: fixed, to, expected });
+		expect(resumed.copied).toEqual(["o_ada/b.txt"]);
+		expect(resumed.skippedIdentical).toEqual(["o_ada/a.txt"]);
+	});
+
+	it("treats an empty expected set as authoritative: every source object is unaccounted for", async () => {
+		const from = new FakeStore();
+		await from.put("o_ada/orphan.txt", Buffer.from("x"), { contentType: "text/plain" });
+		await expect(transferObjects({ from, to: new FakeStore(), expected: [] })).rejects.toThrow(/does not name as an object/);
+		await expect(transferObjects({ from, to: from })).rejects.toThrow(/same store/);
+	});
+
+	it("revalidates each object against its listing: a source that changed size mid-transfer refuses", async () => {
+		const from = new FakeStore();
+		const to = new FakeStore();
+		await from.put("o_ada/a.txt", Buffer.from("alpha"), { contentType: "text/plain" });
+		const originalGet = from.get.bind(from);
+		from.get = async (key: string) => {
+			const got = await originalGet(key);
+			return got ? { body: Buffer.concat([Buffer.from(got.body), Buffer.from("!")]), metadata: got.metadata } : got;
+		};
+		await expect(transferObjects({ from, to })).rejects.toThrow(/changed size while it was listed/);
 		expect(await to.list()).toEqual([]);
+	});
+
+	it("uses the destination's atomic no-clobber when offered: a racing different write refuses, an identical one skips", async () => {
+		const from = new FakeStore();
+		await from.put("o_ada/a.txt", Buffer.from("alpha"), { contentType: "text/plain" });
+		const raced = new FakeStore();
+		raced.putExclusive = async (key, body) => {
+			raced.blobs.set(key, { body: Buffer.from("other"), contentType: "text/plain" });
+			void body;
+			return false;
+		};
+		await expect(transferObjects({ from, to: raced })).rejects.toThrow(/refusing to overwrite/);
+		const identical = new FakeStore();
+		await identical.put("o_ada/a.txt", Buffer.from("alpha"), { contentType: "text/plain" });
+		identical.putExclusive = async () => false;
+		const summary = await transferObjects({ from, to: identical });
+		expect(summary.skippedIdentical).toEqual(["o_ada/a.txt"]);
 	});
 
 	it("refuses to overwrite different bytes already at the destination", async () => {
@@ -120,6 +170,19 @@ describe("MirrorObjectStore (a bucket as files, the compose-backup layout)", () 
 		await store.delete("o_ada/files/a.txt");
 		expect(existsSync(join(dir, "o_ada", "files"))).toBe(false);
 		expect((await store.list()).map((o) => o.key)).toEqual(["o_ada/top.txt"]);
+	});
+
+	it("refuses a write whose path escapes the mirror through a symlink", async () => {
+		const { symlinkSync } = await import("node:fs");
+		const dir = freshDir();
+		const outside = freshDir();
+		writeFileSync(join(outside, "keep.txt"), "untouched");
+		mkdirSync(join(dir, "o_ada"), { recursive: true });
+		symlinkSync(outside, join(dir, "o_ada", "link"), "dir");
+		const store = new MirrorObjectStore(dir);
+		await expect(store.put("o_ada/link/evil.txt", Buffer.from("evil"), { contentType: "text/plain" })).rejects.toThrow(/resolves outside/);
+		expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("untouched");
+		expect(existsSync(join(outside, "evil.txt"))).toBe(false);
 	});
 
 	it("transfers mirror to mirror identical bytes, and a second run copies nothing", async () => {

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
+import { link, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import type { ObjectMetadata, ObjectRange, ObjectStore, ProcessConfig } from "@pim/contracts/platform";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -44,6 +44,12 @@ export class MemoryObjectStore implements ObjectStore {
 	}
 	async presign(key: string, options: { method: "GET" | "PUT"; expiresInSeconds: number }) {
 		return `memory://${key}?method=${options.method}&expires=${options.expiresInSeconds}`;
+	}
+	/** Stores the object only where none is held: true when stored, false when the key was already taken (and left untouched). */
+	async putExclusive(key: string, body: Uint8Array, options: { contentType: string }): Promise<boolean> {
+		if (this.blobs.has(key)) return false;
+		this.blobs.set(key, { body: Uint8Array.from(body), contentType: options.contentType });
+		return true;
 	}
 	async list(): Promise<ListedObject[]> {
 		return [...this.blobs.entries()].map(([key, b]) => ({ key, size: b.body.length, contentType: b.contentType, etag: this.#meta(key, b.body.length, b.contentType, b.body).etag })).sort((a, b) => (a.key < b.key ? -1 : 1));
@@ -111,6 +117,15 @@ export class InvalidObjectKey extends Error {
 }
 
 const FILE_SUFFIX = ".o";
+/** The largest header a well-formed object can carry: a key is at most 1024 bytes and the rest is two short strings, so anything larger is corruption, not a big allocation. */
+const MAX_HEADER_BYTES = 64 * 1024;
+
+/** The header length a file declares, bounded before anything is allocated from it. */
+function headerLengthOf(lengthBytes: Uint8Array): number {
+	const declared = Buffer.from(lengthBytes).readUInt32BE(0);
+	if (declared > MAX_HEADER_BYTES) throw new Error(`Object header declares ${declared} bytes, more than the ${MAX_HEADER_BYTES} a well-formed object carries: refusing to allocate it`);
+	return declared;
+}
 /** The longest a path segment may be on disk (most filesystems allow 255 bytes; the temporary name and suffix need room). */
 const MAX_SEGMENT = 200;
 
@@ -148,6 +163,27 @@ export class FileObjectStore implements ObjectStore {
 	}
 
 	async put(key: string, body: Uint8Array, options: { contentType: string }): Promise<ObjectMetadata> {
+		const written = await this.#write(key, body, options, false);
+		if (!written) throw new Error(`Writing object ${key} was refused`);
+		return written;
+	}
+
+	/**
+	 * Stores the object only where none is held, atomically: a hard link from the synced temporary file either creates the object or
+	 * fails with EEXIST, so two writers racing one key cannot clobber each other between a check and a write. Returns whether this
+	 * call stored it; an existing object is left byte-for-byte untouched.
+	 */
+	async putExclusive(key: string, body: Uint8Array, options: { contentType: string }): Promise<boolean> {
+		return (await this.#write(key, body, options, true)) !== null;
+	}
+
+	/** The directory a key's file lives in must really be inside the store's directory, symlinks resolved: a planted link that points outside refuses the write. */
+	async #assertInside(key: string, dir: string): Promise<void> {
+		const [realDir, realRoot] = await Promise.all([realpath(dir), realpath(this.#root)]);
+		if (realDir !== realRoot && !realDir.startsWith(realRoot + sep)) throw new InvalidObjectKey(key, "its directory resolves outside the object store (a symlink leaves the store)");
+	}
+
+	async #write(key: string, body: Uint8Array, options: { contentType: string }, exclusive: boolean): Promise<ObjectMetadata | null> {
 		const path = pathOf(this.#root, key);
 		const metadata = { key, size: body.length, contentType: options.contentType, etag: `"${createHash("sha256").update(body).digest("hex")}"` };
 		const header = Buffer.from(JSON.stringify({ contentType: metadata.contentType, size: metadata.size, etag: metadata.etag, key }));
@@ -158,6 +194,7 @@ export class FileObjectStore implements ObjectStore {
 			const temporary = join(dirname(path), `${randomBytes(8).toString("hex")}.tmp`);
 			try {
 				await mkdir(dirname(path), { recursive: true });
+				await this.#assertInside(key, dirname(path));
 				const file = await open(temporary, "wx", 0o600);
 				try {
 					await file.writeFile(length);
@@ -170,11 +207,22 @@ export class FileObjectStore implements ObjectStore {
 					throw error;
 				}
 				await file.close();
-				try {
-					await rename(temporary, path);
-				} catch (error) {
-					await unlink(temporary).catch(() => undefined);
-					throw error;
+				if (exclusive) {
+					try {
+						await link(temporary, path);
+					} catch (error) {
+						await unlink(temporary).catch(() => undefined);
+						if ((error as NodeJS.ErrnoException).code === "EEXIST") return null;
+						throw error;
+					}
+					await unlink(temporary);
+				} else {
+					try {
+						await rename(temporary, path);
+					} catch (error) {
+						await unlink(temporary).catch(() => undefined);
+						throw error;
+					}
 				}
 				break;
 			} catch (error) {
@@ -201,7 +249,7 @@ export class FileObjectStore implements ObjectStore {
 		try {
 			const length = Buffer.alloc(4);
 			await file.read(length, 0, 4, 0);
-			const header = Buffer.alloc(length.readUInt32BE());
+			const header = Buffer.alloc(headerLengthOf(length));
 			await file.read(header, 0, header.length, 4);
 			const parsed = JSON.parse(header.toString("utf8")) as { contentType: string; size: number; etag: string };
 			const metadata = { key, size: parsed.size, contentType: parsed.contentType, etag: parsed.etag };
@@ -281,7 +329,7 @@ export class FileObjectStore implements ObjectStore {
 		try {
 			const length = Buffer.alloc(4);
 			if ((await file.read(length, 0, 4, 0)).bytesRead !== 4) throw new Error(`Object file ${path} is too short to hold a header`);
-			const header = Buffer.alloc(length.readUInt32BE());
+			const header = Buffer.alloc(headerLengthOf(length));
 			if ((await file.read(header, 0, header.length, 4)).bytesRead !== header.length) throw new Error(`Object file ${path} has a truncated header`);
 			const parsed = JSON.parse(header.toString("utf8")) as { contentType: string; size: number; etag: string; key?: string };
 			const key = parsed.key ?? this.#keyOfPath(path);

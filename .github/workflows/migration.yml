@@ -1,0 +1,31 @@
+name: Migration rehearsal
+
+# The logical half of the Compose-to-Quickstart move (docs/operations.md, "Leaving the Compose stack for the Quickstart"):
+# a pg_dump from a Compose-shaped source restored with pg_restore into a fresh cluster holding only the Quickstart init
+# script's roles, then migrated and verified as pim_all_login. It needs real PostgreSQL server+client binaries of one
+# major version, which the embedded test packages do not ship (they carry a server only), so this job installs the
+# distro PostgreSQL the server jobs already use and runs the rehearsal's logical carrier against it. The physical
+# carrier runs in the root tests of the CI workflow. No paths filter, as everywhere in this repository: a workflow
+# that does not start leaves its check pending forever.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: migration-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  logical:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: packages/runtime/scripts/ensure-postgres.sh
+      - run: node --import tsx ../../scripts/migration/rehearse.mjs --carrier logical
+        working-directory: packages/server

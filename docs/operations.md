@@ -182,7 +182,7 @@ The path to a bigger Pim is in "Compose (homelab)" and "Kubernetes" below.
 
 ## Leaving the Compose stack for the Quickstart
 
-A Compose deployment can be moved onto a small always-on host (a VPS, a spare machine, a homelab box) as a Quickstart, with no employer infrastructure and no Outpost: the Quickstart is the same server image in one `all-in-one` process, the same PostgreSQL schema and roles, and the same object bytes in a file store instead of SeaweedFS. NATS is not needed there (core NATS held no durable state; the in-process bus replaces it), and PgBouncer is not needed either (one process, capped pools). What moves is exactly what a Compose backup holds — the database dump, the `pim-objects` bucket and the key material in `.env` — plus the judgement calls below. Nothing on the source is touched by the tooling until you stop it yourself.
+A Compose deployment can be moved onto a small always-on host (a VPS, a spare machine, a homelab box) as a Quickstart, with no employer infrastructure and no Outpost: the Quickstart is the same server image in one `all-in-one` process, the same PostgreSQL schema and roles, and the same object bytes in a file store instead of SeaweedFS. NATS is not needed there (core NATS held no durable state; the in-process bus replaces it), and PgBouncer is not needed either (one process, capped pools). What moves is exactly what a Compose backup holds — the database dump, the `pim-objects` bucket and the key material in `.env` — plus the judgement calls below. Nothing on the source is touched by the tooling until you stop it yourself. No database port is ever published for this move: every database connection below runs inside the stack's own container network.
 
 **What carries, what is re-created, what is left behind.** Carries: all PostgreSQL rows (accounts and passkeys, chats, agents, memory, notes, approvals, schedules, providers and their sealed credentials, object rows) and every object in the `pim-objects` bucket. Re-created on the target: TLS certificates, the web app's releases, database passwords and the ingress secret (the Quickstart's `init.sh` mints fresh ones; they are deployment-local, not data). Carried unchanged from the source `.env`, because values are bound to them: every `PIM_KEK_<id>` (sealed credentials open only under their wrapping key), the VAPID pair (every browser's push subscription is bound to the public key), and the public host name (passkeys are bound to it as the WebAuthn relying-party id, and OAuth connectors redirect to it). Left behind, and not covered by this move: deployed apps (the `celld-fleet` bucket, the `celld-state` and `deploy-broker-state` volumes), coding workspaces and the OpenShell gateway's host directory (`/var/lib/pim-openshell`) or the coding-box volume, computers' own files (re-pair each computer afterwards), the managed/PimOS computer volumes, and Prometheus/Grafana data. The preflight says which of these it can see in the database (paired computers, published apps, adopted remote threads) and lists the rest as unknowns to check by hand.
 
@@ -193,49 +193,63 @@ deploy/compose/pim.sh stop gate live runner forge maintenance relay   # and cell
 scripts/backup/compose-backup.sh /path/to/backups                       # pg_dump + both buckets + broker state, checksummed
 ```
 
-Say `--quiesced` to the preflight only when you did stop them (or took the copy from a restored database that nothing writes to). Without it, the report's `consistency.quiesced` is `false` and a `ready` verdict means only that nothing visible blocks the move.
+Say `--quiesced` to the preflight only when you did stop them (or took the copy from a restored database that nothing writes to). A report without quiescence is `incomplete`, never `ready`, whatever else it found.
 
-**Preflight (read-only).** One JSON report: database and object sizes and counts, the persistence a move requires, key-material dependencies by key id, approvals and schedules standing, external dependence (providers and connectors by kind), local-only state, explicit unknowns, and a verdict. It prints no secret, name, key or object key. Run it against a backup directory (checksums included), a live or restored database, or both:
+**Preflight (read-only).** One JSON report: database and object sizes and counts, the persistence a move requires, key-material dependencies by key id, approvals and schedules standing, external dependence (providers and connectors by kind), local-only state, explicit unknowns, and a verdict (`ready`, `blocked`, `incomplete`; exit 0, 1, 2). `ready` is actionable — every check was performed (quiesced copy, a database login that can actually see tenant rows, a listing of the objects the database names with hashes verified, the target key ring named, the migration ledger compared) and none blocked. Anything less is `incomplete` with the missing checks named, or `blocked` with the findings: unaccounted object bytes block exactly as missing ones do. The report prints no secret, name, key or object key.
+
+The authoritative inventory is a database, live or restored, connected as the PostgreSQL superuser (as `pg_dump` does — tenant tables are sealed by row-level security, so a process login would count other people's rows as zero, and the preflight now says so instead of reporting them). Credentials travel only in the environment, never argv: `--database-env-file <path>` reads the superuser password from an env file (the runbook mounts the deployment's `.env` read-only into a one-off container), or `--database-from-env` builds the connection from `PIM_MIGRATION_DB_*` variables. The cutover below runs the decisive preflight once, against the restored target database, from inside its network:
 
 ```sh
-pnpm --filter @pim/server exec node --import tsx ../../scripts/backup/migrate.mjs preflight \
-  --backup-dir /path/to/backups/<stamp> \
-  --database-url postgres://postgres:<pw>@<host>:5432/pim \
-  --migration-dir runtime=packages/runtime/migrations --migration-dir application=packages/app/migrations \
-  --migration-dir live=packages/live/migrations --migration-dir forge=packages/forge/migrations \
-  --migration-dir integration=packages/server/migrations \
+docker run --rm --network pim-quickstart_internal \
+  -v "$PWD:/repo:ro" -v "$PWD/deploy/quickstart/.env:/run/pim-env:ro" \
+  -v pim-quickstart_pim-objects:/data/objects \
+  --entrypoint node ghcr.io/ajac-zero/pim:stable \
+  --import tsx /repo/scripts/backup/migrate.mjs preflight \
+  --database-env-file /run/pim-env \
+  --file-objects /data/objects \
+  --migration-dir runtime=/repo/packages/runtime/migrations --migration-dir application=/repo/packages/app/migrations \
+  --migration-dir live=/repo/packages/live/migrations --migration-dir forge=/repo/packages/forge/migrations \
+  --migration-dir integration=/repo/packages/server/migrations \
   --target-key-ids k1 --source-public-url https://pim.example.com --target-public-url https://pim.example.com \
   --quiesced --verify-hashes
 ```
 
-Connect as the PostgreSQL superuser (as `pg_dump` does): tenant tables are sealed by row-level security, so a process login would count other people's rows as zero. Exit status is 1 exactly when the verdict is `blocked` (missing or corrupt objects, size or ownership mismatches, a missing wrapping key, a changing host name, durability settings off, a schema this code cannot read). Warnings and unknowns do not block, but read them: a paired computer, a published app and host-local volumes are real things to plan for, not noise.
+(On the source host the same shape runs on its network with its `.env`; `--backup-dir <stamp>` inventories the checksummed copy without a database — as an inventory only, which by itself is `incomplete`, never `ready`.)
 
 **Cutover.** With the target host ready (Docker, ports 80/443 or the chosen trial port, DNS not yet moved):
 
 1. On the target, `deploy/quickstart/init.sh https://<the same host name>` — then set the carried values into its `.env` before first start: the source's `PIM_KEK_*` (same ids, same values), the VAPID pair, and any connector OAuth clients or model provider keys the source `.env` held. Leave the minted database passwords and ingress secret as they are.
-2. Restore the dump into the target's PostgreSQL (start only `postgres` first). The role names in the dump (`pim_migrator`, the five process roles) are the ones `postgres-init.sh` created, so ownership lines up:
+2. Start only PostgreSQL, prove its database empty, then restore the dump into it. `pim` itself must stay stopped until step 5 — only `postgres` and one-off migrator containers run before then:
 
    ```sh
    cd deploy/quickstart && docker compose up -d postgres
-   docker compose exec -T postgres pg_restore -U postgres -d pim --clean --if-exists --exit-on-error < /path/to/backups/<stamp>/pim.pgdump
+   docker compose exec -T postgres psql -U postgres -d pim -tAc "SELECT count(*) FROM pg_tables WHERE schemaname = 'pim_app'"
+   # Must print 0. Anything else means this database already holds a Pim (or a previous restore): stop, and either use a
+   # fresh postgres-data volume or make the destructive choice yourself — the commands below never clean anything.
+   docker compose exec -T postgres pg_restore -U postgres -d pim /path/to/backups/<stamp>/pim.pgdump
    ```
 
+   No `--clean`: against the verified-empty database there is nothing to clean, and `--clean` would happily drop a populated schema on a mistyped command. `pg_restore` exits non-zero for its expected errors only — grants naming the Compose-only logins (`pim_gate_login` and friends) that a fresh Quickstart rightly does not have. Everything the shared roles own (`pim_migrator`'s schema, `pim_gate`'s grants) lands, and `pim_all_login` keeps the CONNECT its init script gave it. Judge the restore by the guard count, the preflight in step 4, and a seeded-row count (`SELECT count(*) FROM pim_app.accounts`), not by the exit code alone. This exact shape (dump, fresh Quickstart roles, no `--clean`) is what the rehearsal's logical carrier proves in CI.
 3. Bring the schema to the target image's migrations, if the target is newer (additive migrations only; the migrator refuses edited history):
 
    ```sh
-   docker compose run --rm migrator migrate   # or just start the stack: pim depends on migrator succeeding
+   docker compose run --rm migrator migrate
    ```
 
-4. Transfer the objects from the backup's bucket mirror into the Quickstart's file store. The transfer verifies every object against its database row (size, SHA-256, owner) before writing, refuses to overwrite different bytes, and is safe to re-run. Run it from a checkout on the target host, against the volume's host path (`docker volume inspect pim-quickstart_pim-objects` names it; `pim` must be stopped while it writes there):
+4. Transfer the objects from the backup's bucket mirror into the Quickstart's file store, from inside the target network so the volume is written as the container's `node` user (host-side writes would strand 0600 files owned by the wrong uid), and the database is reached at its service name with the password read from the mounted env file. The volume is created first — it does not exist until `pim` is first created, and `docker volume create` is a no-op when it already does. The transfer verifies every object against its database row (size, SHA-256, owner) before writing it, refuses unaccounted bytes and overwrites of different bytes, holds one object in memory at a time, and is safe to re-run:
 
    ```sh
-   pnpm --filter @pim/server exec node --import tsx ../../scripts/backup/migrate.mjs transfer-objects \
-     --from mirror:/path/to/backups/<stamp>/objects/pim-objects \
-     --to file:<pim-objects volume path> \
-     --database-url postgres://postgres:<pw>@<host>:5432/pim
+   docker volume create pim-quickstart_pim-objects
+   docker run --rm --network pim-quickstart_internal \
+     -v "$PWD:/repo:ro" -v /path/to/backups/<stamp>/objects/pim-objects:/backup-objects:ro \
+     -v pim-quickstart_pim-objects:/data/objects \
+     -v "$PWD/deploy/quickstart/.env:/run/pim-env:ro" \
+     --entrypoint node ghcr.io/ajac-zero/pim:stable \
+     --import tsx /repo/scripts/backup/migrate.mjs transfer-objects \
+     --database-env-file /run/pim-env --from mirror:/backup-objects --to file:/data/objects
    ```
 
-   The reverse (`--from file:` to `--to mirror:`, then sync the mirror into SeaweedFS) moves a Quickstart's objects back to the full stack.
+   Then run the preflight shown above (add the same volume mount): it must print `ready` and exit 0. The reverse transfer (`--from file:` to `--to mirror:`, then sync the mirror into SeaweedFS) moves a Quickstart's objects back to the full stack.
 5. Run the post-restore safety pass before `pim` starts, as the schema owner. It fences the Runner until done, quarantines pending and in-flight external operations to `needs_reconciliation` (never re-sent), holds unfinished tool tasks, and recomputes overdue schedules recording them as missed, so nothing fires as a catch-up:
 
    ```sh
@@ -246,14 +260,15 @@ Connect as the PostgreSQL superuser (as `pg_dump` does): tenant tables are seale
 
 **Rollback.** Until step 6 is verified, the source deployment is stopped but untouched: rollback is starting it again and leaving DNS where it is; the target is simply abandoned (its volumes can be deleted once the source is confirmed answering). After the target has taken writes (a new chat, a decided approval), rolling back by restarting the source loses those writes, because the two databases have diverged: that is the cutover decision point, and the safety pass in step 5 is what makes the target safe to write to. Keep the source stopped, not deleted, until the target has settled.
 
-**Rehearsal.** `scripts/migration/rehearse.mjs` proves the whole path on synthetic data with two disposable loopback PostgreSQL clusters (the embedded binaries; no Docker, no live system, no real data): it seeds a Compose-shaped source through every migration band, preflights it, takes the physical backup, restores it, transfers the objects into a file store, migrates (a no-op), runs the safety pass, and verifies counts, object hashes, the sealed credential under the right and a wrong dummy key, owner isolation, the waiting approval, the recomputed schedule and the absence of runnable operations. It refuses a work directory that already holds anything and removes its own afterwards:
+**Rehearsal.** `scripts/migration/rehearse.mjs` proves the move on synthetic data with disposable loopback PostgreSQL clusters (no Docker, no live system, no real data). Two carriers: `--carrier physical` (the default here) takes the ops physical backup into an embedded cluster; `--carrier logical` is the operator's own path — `pg_dump` from a Compose-shaped source (its init script's roles, every migration band applied as `pim_migrator`) into a fresh cluster holding only the Quickstart init script's roles (`deploy/quickstart/postgres-init.sh` run as written), restored with `pg_restore` and no `--clean`, then migrated and verified as `pim_all_login`. The logical carrier needs real PostgreSQL tools of one major (`PIM_PG_BIN_DIR`, or `/usr/lib/postgresql/*/bin` as `packages/runtime/scripts/ensure-postgres.sh` installs on Linux) and fails with `logical_carrier_unavailable` where they are absent; the `migration` workflow (`.github/workflows/migration.yml`) runs it in CI. Both carriers then transfer the objects into a file store and verify counts, object hashes, the sealed credential under the right and a wrong dummy key, owner isolation, the waiting approval, the recomputed schedule and the absence of runnable operations. The rehearsal refuses a work directory that already holds anything and removes its own afterwards:
 
 ```sh
-pnpm --filter @pim/server exec node --import tsx ../../scripts/migration/rehearse.mjs            # add --work-dir DIR --keep to inspect a run
+pnpm --filter @pim/server exec node --import tsx ../../scripts/migration/rehearse.mjs            # physical, anywhere
+pnpm --filter @pim/server exec node --import tsx ../../scripts/migration/rehearse.mjs --carrier logical   # needs real pg_dump/pg_restore (CI does this)
 REHEARSE_CORRUPT_OBJECT=1 pnpm --filter @pim/server exec node --import tsx ../../scripts/migration/rehearse.mjs   # must fail: one flipped byte
 ```
 
-Its limits are stated in its report: the database carrier is the physical backup because the embedded binaries ship no `pg_dump`/`pg_restore` (the logical path in the cutover uses PostgreSQL's own restore, against the same schema and roles); verification is at the PostgreSQL and object-store layers, not through HTTP or the authorization layer (the server tests cover those); and the seed goes quiet before its backup, which is the quiescence an operator must create by stopping writers — the rehearsal makes no claim about a copy taken from a running deployment.
+Its limits are stated in its report: verification is at the PostgreSQL and object-store layers, not through HTTP or the authorization layer (the server tests cover those); and the seed goes quiet before its backup, which is the quiescence an operator must create by stopping writers — the rehearsal makes no claim about a copy taken from a running deployment.
 
 **Not covered.** Deployed apps and celld (redeploying an app to the target waits for the later Workers/Neon/R2-style step; today the target has no celld), coding sandboxes and threads (OpenShell gateway state on the Docker host, coding-box workspaces), computers' files and browser profiles (re-pair; a same-host `pim-computer` keeps its `pim-files` volume only if you copy the volume yourself), PimOS and managed-computer volumes, observability data, Caddy data beyond reissuing certificates, and any state in a profile you enabled that the preflight cannot see from the database (check the volume list in `deploy/compose/compose.yaml` against what ran). Email, push and connector provider-side state (subscriptions, OAuth grants) live with those providers; carry the same VAPID pair and OAuth clients so they keep working.
 

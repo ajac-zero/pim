@@ -39,7 +39,15 @@ export type PreflightReport = {
 	 * instant) can disagree with itself, and that disagreement is reported, not hidden.
 	 */
 	readonly consistency: { readonly mode: "read_only_snapshot"; readonly quiesced: boolean; readonly otherBackends: number | null };
-	readonly verdict: "ready" | "blocked";
+	/**
+	 * `ready` is actionable: every check below was actually performed (a quiesced copy, a visible database, a listing for its
+	 * object rows with hashes verified, the target key ring checked, the migration ledger compared) and none of them blocked.
+	 * `incomplete` means the inventory ran but a check was not performed, so "no blockers found" would be a claim nobody made:
+	 * the codes name each missing check. `blocked` means a performed check found a blocker. Only `ready` may be acted on.
+	 */
+	readonly verdict: "ready" | "blocked" | "incomplete";
+	/** Codes of the checks that were not performed, empty exactly when the verdict is not `incomplete` for a missing check. */
+	readonly incomplete: readonly string[];
 	readonly database?: {
 		readonly sizeBytes: number;
 		readonly serverVersion: string;
@@ -62,6 +70,8 @@ export type PreflightReport = {
 			readonly unknownFormat: number;
 		};
 		readonly migrations: { readonly applied: readonly number[]; readonly highest: number | null };
+		/** Who the inventory connected as, and whether that login can actually see tenant rows (row-level security hides them from any other login). */
+		readonly visibility: { readonly currentUser: string; readonly superuser: boolean; readonly bypassRls: boolean };
 		/** How many live object rows the database names. The rows themselves stay out of the report: a key names its owner. */
 		readonly objectRows: number;
 	};
@@ -127,6 +137,8 @@ export type DatabaseInventory = {
 	readonly database: NonNullable<PreflightReport["database"]>;
 	/** The live object rows, for joining against a listing: callers aggregate them, never print them whole. */
 	readonly objectRows: readonly { readonly key: string; readonly ownerId: string; readonly size: number; readonly sha256: string; readonly contentType: string }[];
+	/** Applied migration checksums by number, for comparison with the shipped files without putting them in the report. */
+	readonly appliedChecksums: Readonly<Record<number, string>>;
 	readonly otherBackends: number;
 	readonly issues: PreflightIssue[];
 };
@@ -150,6 +162,8 @@ export async function inventoryDatabase(pool: Pool): Promise<DatabaseInventory> 
 			if (value !== "on") issues.push({ severity: "blocker", code: "durability_off", message: `${label} is ${value} on the source: a backup from it cannot be trusted to survive a crash, and the target must not copy the setting` });
 		}
 		const otherBackends = Number((await client.query("SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'")).rows[0].n);
+		const visibilityRow = (await client.query("SELECT current_user AS u, (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS superuser, (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass")).rows[0];
+		const visibility = { currentUser: String(visibilityRow.u), superuser: visibilityRow.superuser === true, bypassRls: visibilityRow.bypass === true };
 
 		const tables: TableInventory[] = (await client.query(
 			`SELECT n.nspname AS schema, c.relname AS table, pg_total_relation_size(c.oid) AS bytes, GREATEST(c.reltuples, 0)::bigint AS estimated_rows
@@ -162,6 +176,13 @@ export async function inventoryDatabase(pool: Pool): Promise<DatabaseInventory> 
 		for (const table of EXACT_COUNT_TABLES) {
 			if (await exists(client, table)) counts[table] = Number((await client.query(`SELECT count(*) AS n FROM ${table}`)).rows[0].n);
 			else issues.push({ severity: table === "pim_app.accounts" || table === "pim_app.objects" ? "blocker" : "warning", code: "table_missing", message: `${table} is not in this database, so its rows cannot be counted or migrated` });
+		}
+
+		// Row-level security can make a login count zero rows in a populated table. The catalog estimate cannot be hidden the
+		// same way, so a table the planner believes is populated while the count sees none is a visibility failure, not an empty table.
+		for (const table of ["pim_app.accounts", "pim_app.objects"] as const) {
+			const estimated = tables.find((row) => `${row.schema}.${row.table}` === table)?.estimatedRows ?? 0;
+			if (estimated > 0 && counts[table] === 0) issues.push({ severity: "blocker", code: "db_visibility_counts_disagree", message: `${table} appears populated in the catalog (about ${estimated} rows) but counts as empty through this login: row-level security is hiding tenant rows from the inventory, so its counts cannot be trusted. Connect as the superuser, as pg_dump does`, count: estimated });
 		}
 
 		const accountsByStatus: Record<string, number> = {};
@@ -214,7 +235,9 @@ export async function inventoryDatabase(pool: Pool): Promise<DatabaseInventory> 
 		if (legacyAppCredentials > 0) issues.push({ severity: "warning", code: "sealed_legacy", message: `${legacyAppCredentials} sealed values use the legacy Cloudflare-era key (APP_CREDENTIALS_KEY): the target needs that key as well, or they stay unreadable`, count: legacyAppCredentials });
 		if (counts["pim_ops.secret_envelopes"]) issues.push({ severity: "warning", code: "legacy_envelopes_present", message: `${counts["pim_ops.secret_envelopes"]} rows sit in the import-landing secret_envelopes table, which no current release reads: confirm nothing still needs them before leaving them behind`, count: counts["pim_ops.secret_envelopes"] });
 
-		const applied = (await exists(client, "public.pim_schema_migrations")) ? ((await client.query("SELECT number FROM public.pim_schema_migrations ORDER BY number")).rows.map((r) => Number(r.number)) as number[]) : [];
+		const appliedRows = (await exists(client, "public.pim_schema_migrations")) ? (await client.query("SELECT number, checksum FROM public.pim_schema_migrations ORDER BY number")).rows : [];
+		const applied = appliedRows.map((r) => Number(r.number)) as number[];
+		const appliedChecksums: Record<number, string> = Object.fromEntries(appliedRows.map((r) => [Number(r.number), String(r.checksum)]));
 		if (applied.length === 0) issues.push({ severity: "blocker", code: "no_migrations", message: "The migration ledger is empty or absent: this is not a migrated Pim database, and there is nothing to move" });
 
 		return {
@@ -235,9 +258,11 @@ export async function inventoryDatabase(pool: Pool): Promise<DatabaseInventory> 
 				connectorsByKind,
 				sealed: { byKeyId, legacyAppCredentials, unknownFormat },
 				migrations: { applied, highest: applied.length ? applied.at(-1)! : null },
+				visibility,
 				objectRows: objects.length,
 			},
 			objectRows: objects,
+			appliedChecksums,
 			otherBackends,
 		};
 	} finally {
@@ -288,10 +313,20 @@ export type PreflightInput = {
 	readonly hashOf?: (listingName: string, key: string) => Promise<string | null>;
 };
 
+const INCOMPLETE_MESSAGES: Readonly<Record<string, string>> = {
+	missing_database_inventory: "No database was inventoried: an object listing or a backup directory alone cannot judge a move, because the rows that name the objects, accounts and sealed credentials are the authoritative inventory. Pass a database connection (live or restored)",
+	not_quiesced: "The copy was not taken from a quiet source (writers stopped, or a restored database nothing writes to): its database and object halves may disagree in ways no check can prove away. Retake it quiesced before acting on a ready verdict",
+	insufficient_db_visibility: "The inventory login is neither a superuser nor BYPASSRLS, so row-level security may be hiding tenant rows from every count: the numbers are a lower bound, not an inventory. Connect as the superuser, as pg_dump does",
+	listing_missing: "No listing of the objects the database names was supplied, so missing, extra or corrupt bytes cannot be told apart. List the bucket (or file store) the rows describe",
+	hashes_not_verified: "Object sizes were compared but bytes were not hashed, so corruption that keeps the size is invisible. Verify hashes for the listing the database names",
+	keyring_not_checked: "The target key ring was not named, so whether its PIM_KEK_<id> values can open the sealed credentials is unchecked. Name the target key ids",
+	ledger_not_checked: "The migration ledger was not compared with this code's migrations, so an unknown or edited history would pass unnoticed. Supply the expected migrations",
+};
+
 /**
- * Joins a database inventory and any object listings into one report with a verdict. `ready` means nothing the tool can see blocks
- * the move; it is not a promise that the copy was consistent (see `consistency`), that the target's environment is complete, or that
- * anything outside the database and the listed buckets was accounted for — those stay listed as warnings and unknowns.
+ * Joins a database inventory and any object listings into one report with a verdict. `ready` means every check was performed and
+ * none blocked (see the verdict field); it is still not a promise that the target's environment is complete, or that anything
+ * outside the database and the listed buckets was accounted for — those stay listed as warnings and unknowns.
  */
 export async function buildPreflightReport(input: PreflightInput): Promise<PreflightReport> {
 	const issues: PreflightIssue[] = [];
@@ -333,7 +368,7 @@ export async function buildPreflightReport(input: PreflightInput): Promise<Prefl
 			if (missing.length > 0) issues.push({ severity: "blocker", code: "objects_missing_bytes", message: `${missing.length} object(s) the database names have no bytes in ${listing.name}: the move would strand their rows. The copy is torn or incomplete; stop the writers and take it again`, count: missing.length });
 			if (wrongSize.length > 0) issues.push({ severity: "blocker", code: "objects_size_mismatch", message: `${wrongSize.length} object(s) in ${listing.name} differ in size from their database row: the copy mixes moments or a file is corrupt`, count: wrongSize.length });
 			if (wrongOwner.length > 0) issues.push({ severity: "blocker", code: "objects_mixed_ownership", message: `${wrongOwner.length} object key(s) sit under a different owner than their database row records: refusing to treat the copy as one space's objects`, count: wrongOwner.length });
-			if (orphans.length > 0) issues.push({ severity: "warning", code: "objects_orphaned_bytes", message: `${orphans.length} object(s) in ${listing.name} have no database row (a torn copy taken while writes were in flight, or another bucket's files): they will not be transferred, and anything that needed them is already broken on the source`, count: orphans.length });
+			if (orphans.length > 0) issues.push({ severity: "blocker", code: "objects_orphaned_bytes", message: `${orphans.length} unaccounted object(s) in ${listing.name} have no database row (a torn copy taken while writes were in flight, or another bucket's files): the transfer refuses them too, so the copy and the database disagree about what a space owns and the move stops until the copy is retaken from a quiet source`, count: orphans.length });
 			if (input.hashOf) {
 				let corrupt = 0;
 				for (const row of inventory.objectRows) {
@@ -350,7 +385,9 @@ export async function buildPreflightReport(input: PreflightInput): Promise<Prefl
 			const notApplied = [...expected.keys()].filter((n) => !applied.has(n));
 			const unknown = db.migrations.applied.filter((n) => !expected.has(n));
 			if (notApplied.length > 0) issues.push({ severity: "blocker", code: "migrations_ahead_of_code", message: `The database is missing ${notApplied.length} migration(s) this code expects (highest missing ${Math.max(...notApplied)}): restore into a database at least this new, or migrate the target before use`, count: notApplied.length });
-			if (unknown.length > 0) issues.push({ severity: "warning", code: "migrations_newer_than_code", message: `${unknown.length} applied migration(s) are newer than this code knows (highest ${Math.max(...unknown)}): the target code must be at least as new as the source, or the restore will be refused by checksum`, count: unknown.length });
+			if (unknown.length > 0) issues.push({ severity: "blocker", code: "migration_history_unrecognized", message: `${unknown.length} applied migration(s) are not in this code's history (highest ${Math.max(...unknown)}): the database was migrated by something else or something newer, and a move to this code cannot be judged safe from its ledger. Use target code at least as new as the source`, count: unknown.length });
+			const mismatched = input.expectedMigrations.filter((m) => applied.has(m.number) && inventory.appliedChecksums[m.number] !== undefined && inventory.appliedChecksums[m.number] !== m.checksum);
+			if (mismatched.length > 0) issues.push({ severity: "blocker", code: "migration_checksum_mismatch", message: `${mismatched.length} applied migration(s) have different checksums in this database than in this code's files (first ${mismatched[0]!.number}): history was edited after applying, which the migrator also refuses. Restore from a backup taken by unedited code`, count: mismatched.length });
 		}
 		issues.push(...staticCatalogIssues({ counts: db.counts, computers: db.counts["pim_app.computers"] ?? 0, publishedArtifacts: db.counts["pim_app.published_artifacts"] ?? 0 }));
 		if (schedulesOverdue(db)) issues.push({ severity: "info", code: "schedules_overdue", message: `${db.schedules.overdue + db.schedules.dueWorkArmedOverdue} schedule(s) are due or overdue: the post-restore safety pass records them as missed and recomputes the next time, so nothing fires as a catch-up on the target` });
@@ -364,9 +401,8 @@ export async function buildPreflightReport(input: PreflightInput): Promise<Prefl
 			const held = new Set(input.targetKeyIds);
 			const missing = requiredKeyIds.filter((id) => !held.has(id));
 			if (missing.length > 0) issues.push({ severity: "blocker", code: "key_material_missing", message: `Sealed secrets need key id(s) ${missing.join(", ")} that the target key ring does not hold: carry PIM_KEK_${missing[0]} (names only) from the source environment, or those credentials stay unreadable`, count: missing.length });
-		} else {
-			issues.push({ severity: "warning", code: "key_material_unchecked", message: `Sealed secrets are wrapped by key id(s) ${requiredKeyIds.join(", ")}: the target must hold the same PIM_KEK_<id> values (the fingerprints in a physical backup's manifest name them without revealing them)`, count: requiredKeyIds.length });
 		}
+		// Without target key ids the check is incomplete (below), not passed: requiredKeyIds still names what the target must hold.
 	}
 
 	if (input.targetPublicUrl) {
@@ -391,11 +427,29 @@ export async function buildPreflightReport(input: PreflightInput): Promise<Prefl
 		}
 	}
 
+	// Actionable readiness: every check that could block was actually performed. A check that was not performed is an
+	// incomplete code, never a pass — an empty or partial report must not read as ready.
+	const incomplete: string[] = [];
+	if (!inventory) incomplete.push("missing_database_inventory");
+	else {
+		if (!input.quiesced) incomplete.push("not_quiesced");
+		if (!db!.visibility.superuser && !db!.visibility.bypassRls) incomplete.push("insufficient_db_visibility");
+		if (!(input.listings ?? []).some((l) => l.databaseObjects)) incomplete.push("listing_missing");
+		if (inventory.objectRows.length > 0 && !input.hashOf) incomplete.push("hashes_not_verified");
+		if (requiredKeyIds.length > 0 && !input.targetKeyIds) incomplete.push("keyring_not_checked");
+		if (!input.expectedMigrations) incomplete.push("ledger_not_checked");
+	}
+	if (!inventory && !input.quiesced) incomplete.push("not_quiesced");
+	for (const code of incomplete) {
+		if (!issues.some((i) => i.code === code)) issues.push({ severity: "warning", code, message: INCOMPLETE_MESSAGES[code] ?? code });
+	}
+
 	return {
 		format: 1,
 		generatedAt: new Date().toISOString(),
 		consistency: { mode: "read_only_snapshot", quiesced: input.quiesced ?? false, otherBackends: inventory?.otherBackends ?? null },
-		verdict: issues.some((i) => i.severity === "blocker") ? "blocked" : "ready",
+		verdict: issues.some((i) => i.severity === "blocker") ? "blocked" : incomplete.length > 0 ? "incomplete" : "ready",
+		incomplete,
 		...(db ? { database: db } : {}),
 		objectListings,
 		requiredKeyIds,

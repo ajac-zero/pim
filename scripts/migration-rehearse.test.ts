@@ -37,10 +37,18 @@ describe("the migration rehearsal", () => {
 		expect(run1.code).not.toBe(0);
 		const report = reportOf(run1.stdout);
 		expect(report.result).toBe("failed");
-		expect(report.error).toMatch(/does not match the database/);
+		// The corrupt byte is now caught at the rehearsal's own preflight hash check, before any transfer.
+		expect(report.failedCheck).toBe("preflight_ready");
+		expect(report.error).toMatch(/objects_corrupt/);
 		expect(report.keptWorkDir).toBeTruthy();
 		rmSync(report.keptWorkDir, { recursive: true, force: true });
 	}, 300_000);
+
+	it("fails with a named code where no logical PostgreSQL tools exist, instead of pretending to prove the logical path", async () => {
+		const run1 = await run(["--carrier", "logical"], { PIM_PG_BIN_DIR: "/nonexistent-pim-pg-bin" });
+		expect(run1.code).not.toBe(0);
+		expect(run1.stdout).toMatch(/logical_carrier_unavailable/);
+	}, 60_000);
 
 	it("refuses a work directory that already holds anything, and leaves it untouched", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pim-rehearse-used-"));

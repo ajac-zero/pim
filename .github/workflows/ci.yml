@@ -300,11 +300,56 @@ jobs:
           HELPER_BIN="$(swift build --package-path services/computer/macos --show-bin-path)/pim-outpost-helper"
           PIM_MACOS_HELPER_BIN="$HELPER_BIN" pnpm exec vitest run services/computer/test/computer-files.test.ts services/computer/test/coding-workspace.test.ts services/computer/test/macos-outpost.test.ts services/computer/test/strip-only.test.ts
 
+  # The Worker bundle in real workerd (Miniflare) against a real migrated PostgreSQL 17 and MinIO, with the Compose stand-in model: probes, ingress and auth, an object
+  # round-trip, a chat turn whose codemode tool runs in QuickJS WASM, a Live projection over a WebSocket, an Outpost reconnect, and a maintenance alarm firing on time.
+  workerd:
+    name: Workerd smoke
+    needs: changes
+    if: fromJSON(needs.changes.outputs.scope).jobs.workerd
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      # MinIO as a step, not a service: upstream minio/minio is a service container without `server /data` (and no longer freely pullable), so run the pinned Chainguard image the external-Postgres smoke uses (scripts/quickstart/smoke-external.sh), which ships both `minio` and `mc`.
+      - name: Start MinIO
+        run: |
+          docker run -d --name pim-minio -p 127.0.0.1:9000:9000 \
+            -e MINIO_ROOT_USER=pimroot -e MINIO_ROOT_PASSWORD=pimrootpassword123 \
+            --entrypoint sh cgr.dev/chainguard/minio@sha256:b9b1cce81a4a6cc9bf250e68d621cc0b9fb8ed15aefe18fcd1840525eab6a81a \
+            -c 'minio server --address ":9000" --console-address ":9001" /data'
+          for _ in $(seq 1 30); do
+            curl -fs http://127.0.0.1:9000/minio/health/live && break
+            sleep 2
+          done
+          curl -fs http://127.0.0.1:9000/minio/health/live
+      - uses: ./.github/actions/setup
+        with:
+          filter: "@pim/worker..."
+      - run: pnpm --filter @pim/worker exec vitest run test/workerd-e2e.test.ts
+        env:
+          PIM_WORKERD_E2E_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          PIM_S3_ENDPOINT: http://127.0.0.1:9000
+          PIM_S3_ACCESS_KEY: pimroot
+          PIM_S3_SECRET_KEY: pimrootpassword123
+          PIM_S3_BUCKET: pim-objects-e2e
+          PIM_V2_REQUIRE_INFRA: "1"
+          PIM_WORKERD_E2E_REQUIRED: "1"
+
   # The one required check. It always runs, and fails if `changes` failed or if any job fails, is cancelled, or was selected and did not succeed.
   ci:
     name: CI result
     if: always()
-    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, image-backend, image-web, registry, langfuse, image-computer, macos]
+    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, image-backend, image-web, registry, langfuse, image-computer, macos, workerd]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

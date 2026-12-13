@@ -17,7 +17,7 @@ const root = path.resolve(__dirname, "..");
 const graph = buildGraph(root);
 const scope = (...files: string[]) => selectScope(files, graph, { root });
 const jobs = (s: ReturnType<typeof scope>) => Object.entries(s.jobs as Record<string, boolean>).filter(([, on]) => on).map(([name]) => name).sort();
-const ALL_JOBS = ["daemons", "desktop", "image-backend", "image-computer", "image-web", "lint", "lint-web", "node", "packages", "registry", "server", "typecheck", "web", "web-build"];
+const ALL_JOBS = ["daemons", "desktop", "image-backend", "image-computer", "image-web", "lint", "lint-web", "node", "packages", "registry", "server", "typecheck", "web", "web-build", "workerd"];
 
 describe("what a change reaches", () => {
 	it("runs only the web app's jobs, and publishes only its image, for a change to the interface", () => {
@@ -39,7 +39,7 @@ describe("what a change reaches", () => {
 		expect(s.full).toBe(false);
 		expect(s.packages).toEqual({ rest: ["app", "worker"], server: true });
 		expect(s.typecheck.packages).toEqual(["app", "server", "worker"]);
-		expect(jobs(s)).toEqual(["image-backend", "lint", "node", "packages", "server", "typecheck"]);
+		expect(jobs(s)).toEqual(["image-backend", "lint", "node", "packages", "server", "typecheck", "workerd"]);
 		// The web app, its jobs and its image are untouched.
 		expect(s.jobs.web).toBe(false);
 		expect(s.jobs["web-build"]).toBe(false);

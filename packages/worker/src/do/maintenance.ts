@@ -31,7 +31,7 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 	/** One pass over what maintenance owes, each sweep failing apart from the others. Returns what it admitted. */
 	protected async pass(): Promise<MaintenancePassResult> {
 		const { app } = runtimeOf(this.env);
-		const pool = workerPool(this.env);
+		const pool = workerPool(this.env, { name: "maintenance" });
 		const record = envRecordOf(this.env);
 		let admitted = 0;
 		let didWork = false;
@@ -59,7 +59,7 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 
 	/** The next moment time-based work is due, or null when nothing is scheduled. */
 	protected nextDueAt(): Promise<number | null> {
-		return nextMaintenanceDueAt(workerPool(this.env), { lookbackMs: LOOKBACK_MS, renewMarginMs: RENEW_MARGIN_MS });
+		return nextMaintenanceDueAt(workerPool(this.env, { name: "maintenance" }), { lookbackMs: LOOKBACK_MS, renewMarginMs: RENEW_MARGIN_MS });
 	}
 
 	/** Wakes the Runner object when a pass admitted work for it. */
@@ -90,7 +90,7 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 		await this.ctx.storage.put("lastPass", { at: Date.now(), ...result }).catch(() => undefined);
 		if (result.admitted > 0) await this.wakeRunner().catch(() => undefined);
 		await this.reschedule();
-		await closeWorkerPools().catch(() => undefined);
+		await closeWorkerPools("maintenance").catch(() => undefined);
 	}
 
 	async fetch(request: Request): Promise<Response> {

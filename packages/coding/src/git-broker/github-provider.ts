@@ -139,7 +139,7 @@ export class GitHubProvider implements GitProvider {
 	}
 
 	async createPullRequest({ repo, head, base, title, body }: PullRequestInput): Promise<{ url: string; number: number }> {
-		// Opening a pull request needs `pull_requests: write`, which the push token doesn't have.
+		// Opening a pull request needs `pull_requests: write` with `contents: read` (to read the refs on a private repository), which the push token doesn't have.
 		// Minting keeps its own sanitized error: it is never folded into the host-refusal contract below.
 		if (!this.#app) throw new GitBrokerNotConfiguredError();
 		const credential = { token: (await this.#app.installationToken(repo, "pull_request")).token };

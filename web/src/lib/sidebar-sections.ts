@@ -2,17 +2,12 @@ import { type DragEvent, useSyncExternalStore } from "react";
 import { useDropTarget } from "~/lib/drag-drop";
 
 /** The sidebar's sections the person can collapse and reorder. */
-export type SidebarSection = "folders" | "chats" | "connectors" | "terminal";
+export type SidebarSection = "chats" | "connectors" | "terminal";
 
 /** The sections that are in the sidebar only when the person docks them from its footer. */
 export type DockableSection = "connectors" | "terminal";
 
-const SECTIONS: readonly SidebarSection[] = [
-  "folders",
-  "chats",
-  "connectors",
-  "terminal",
-];
+const SECTIONS: readonly SidebarSection[] = ["chats", "connectors", "terminal"];
 const isSection = (value: unknown): value is SidebarSection =>
   SECTIONS.includes(value as SidebarSection);
 export const isDockable = (value: unknown): value is DockableSection =>
@@ -21,8 +16,8 @@ export const isDockable = (value: unknown): value is DockableSection =>
 const STORAGE_KEY = "pim-sidebar-sections-collapsed";
 const ORDER_KEY = "pim-sidebar-sections-order";
 type SectionOrder = readonly SidebarSection[];
-/** Folders and Chats are always docked; Connectors and Terminal join them when the person docks them. */
-const DEFAULT_ORDER: SectionOrder = ["folders", "chats"];
+/** Chats is always docked; Connectors and Terminal join it when the person docks them. */
+const DEFAULT_ORDER: SectionOrder = ["chats"];
 /** What a dragged section header carries; it is not a chat's drag type, so a chat never drops as a section. */
 export const SECTION_DRAG_TYPE = "application/x-pim-sidebar-section";
 /** What a dragged footer icon carries: the section it docks into the sidebar. */
@@ -100,14 +95,16 @@ function readOrder(): SectionOrder {
     rawOrder = stored;
     order = DEFAULT_ORDER;
     try {
-      const names: unknown = JSON.parse(stored ?? "null");
-      if (
-        Array.isArray(names) &&
-        names.every(isSection) &&
-        new Set(names).size === names.length &&
-        DEFAULT_ORDER.every((section) => names.includes(section))
-      ) {
-        order = names;
+      const parsed: unknown = JSON.parse(stored ?? "null");
+      if (Array.isArray(parsed)) {
+        const names = parsed.filter((item) => item !== "folders");
+        if (
+          names.every(isSection) &&
+          new Set(names).size === names.length &&
+          DEFAULT_ORDER.every((section) => names.includes(section))
+        ) {
+          order = names;
+        }
       }
     } catch {
       // The default order stands.

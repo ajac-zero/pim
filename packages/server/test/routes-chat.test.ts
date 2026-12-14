@@ -1132,122 +1132,39 @@ describe("where the turns put a request that failed over", () => {
 	});
 });
 
-describe("persistent projects", () => {
-	it("isolates projects and membership by owner and leaves existing chats unassigned", async () => {
-		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Project chat" })).body.id;
-		const project = (await call(ada, "POST", "/api/projects", { name: "  My project  " })).body;
-		expect(project.name).toBe("My project");
-		expect((await call(ada, "POST", "/api/projects", { name: " " })).status).toBe(400);
-		expect((await call(ada, "POST", "/api/projects", { name: "x".repeat(101) })).status).toBe(400);
-		expect((await call(bob, "GET", "/api/projects")).body.projects).not.toContainEqual(project);
-		expect((await call(bob, "PUT", `/api/projects/${project.id}`, { name: "Stolen" })).status).toBe(404);
-		expect((await call(bob, "DELETE", `/api/projects/${project.id}`)).status).toBe(404);
-		expect((await call(bob, "PUT", `/api/sessions/${chat}/project`, { projectId: project.id })).status).toBe(404);
-		const foreign = (await call(bob, "POST", "/api/projects", { name: "Bob's" })).body;
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: foreign.id })).status).toBe(404);
-		expect((await call(bob, "POST", "/api/sessions", { projectId: project.id })).status).toBe(404);
+describe("chat tags", () => {
+	it("normalizes multi-tags, isolates by owner, and announces changes over the chat feed", async () => {
+		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Tagged chat", tags: ["  MS / AI ", "Pim", "ms/ai"] })).body.id;
 		const owner = (await app.identity.authenticate(ada))!.ownerId;
-		expect(await app.db.owner(owner, async (tx) => (await tx.query("SELECT project_id FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0])).toMatchObject({ project_id: null });
-		expect((await call(ada, "PUT", `/api/projects/${project.id}`, { name: "Renamed" })).body.name).toBe("Renamed");
+		expect((await call(ada, "GET", `/api/sessions/${chat}`)).body.tags).toEqual(["MS/AI", "Pim"]);
+		expect((await call(ada, "GET", "/api/tags")).body.tags).toContainEqual({ tag: "MS/AI", count: 1 });
+		expect((await call(bob, "GET", "/api/tags")).body.tags).not.toContainEqual({ tag: "MS/AI", count: 1 });
+		expect((await call(bob, "PUT", `/api/sessions/${chat}/tags`, { tags: ["Stolen"] })).status).toBe(404);
+		expect((await call(ada, "PUT", `/api/sessions/${chat}/tags`, { tags: ["   "] })).status).toBe(400);
+		expect((await call(ada, "PUT", `/api/sessions/${chat}/tags`, { tags: ["x".repeat(101)] })).status).toBe(400);
+		expect((await call(ada, "PUT", `/api/sessions/${chat}/tags`, { tags: ["a/b/c/d/e/f/g/h/i"] })).status).toBe(400);
 		const before = Number((await stack.admin.query("SELECT last_seq FROM pim_app.chat_feed_counters WHERE owner_id = $1", [owner])).rows[0].last_seq);
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: project.id })).status).toBe(200);
-		const feed = (await stack.admin.query("SELECT chat_id, project_id FROM pim_app.live_chat_feed($1, $2, 10)", [owner, before])).rows;
-		expect(feed).toEqual([{ chat_id: chat, project_id: project.id }]);
-		await expect(app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1", [chat, foreign.id]))).rejects.toThrow();
-		expect((await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: null })).status).toBe(200);
-		expect((await call(ada, "DELETE", `/api/projects/${project.id}`)).status).toBe(200);
+		const updated = await call(ada, "PUT", `/api/sessions/${chat}/tags`, { tags: ["Studio Peach/AHOF", "Amber"] });
+		expect(updated.status).toBe(200);
+		expect(updated.body.tags).toEqual(["Amber", "Studio Peach/AHOF"]);
+		const feed = (await stack.admin.query("SELECT chat_id, tags FROM pim_app.live_chat_feed($1, $2, 10)", [owner, before])).rows;
+		expect(feed).toEqual([{ chat_id: chat, tags: ["Amber", "Studio Peach/AHOF"] }]);
 	});
 
-	it("nests folders, refuses cycles and over-deep trees, and moves what a deleted folder held up to its parent", async () => {
-		const make = async (token: string, name: string, parentId?: string | null) => (await call(token, "POST", "/api/projects", { name, parentId })).body;
-		const top = await make(ada, "Top");
-		const middle = await make(ada, "Middle", top.id);
-		const leaf = await make(ada, "Leaf", middle.id);
-		expect(top.parentId).toBeNull();
-		expect(middle.parentId).toBe(top.id);
-		expect((await call(ada, "GET", "/api/projects")).body.projects.filter((f: any) => [top.id, middle.id, leaf.id].includes(f.id))).toEqual([top, middle, leaf]);
-		// A parent must be one of the person's own folders.
-		const foreign = await make(bob, "Bob's");
-		expect((await call(ada, "POST", "/api/projects", { name: "X", parentId: foreign.id })).status).toBe(404);
-		expect((await call(ada, "POST", "/api/projects", { name: "X", parentId: randomUUID() })).status).toBe(404);
-		expect((await call(ada, "PUT", `/api/projects/${leaf.id}/parent`, { parentId: foreign.id })).status).toBe(404);
-		expect((await call(bob, "PUT", `/api/projects/${leaf.id}/parent`, { parentId: foreign.id })).status).toBe(404);
-		// No folder goes into itself or into one of its own descendants.
-		const move = (id: string, parentId: string | null) => call(ada, "PUT", `/api/projects/${id}/parent`, { parentId });
-		for (const [id, parent] of [[top.id, top.id], [top.id, middle.id], [top.id, leaf.id], [middle.id, leaf.id]]) expect((await move(id, parent)).status).toBe(400);
-		expect((await call(ada, "GET", "/api/projects")).body.projects.find((f: any) => f.id === top.id).parentId).toBeNull();
-		// Moving a folder takes its whole subtree along, and null returns it to the top level.
-		expect((await move(middle.id, null)).body).toMatchObject({ id: middle.id, parentId: null });
-		expect((await move(top.id, leaf.id)).body).toMatchObject({ id: top.id, parentId: leaf.id });
-		expect((await move(middle.id, top.id)).status).toBe(400);
-		expect((await move(top.id, null)).status).toBe(200);
-		expect((await move(middle.id, top.id)).status).toBe(200);
-		// Folders go eight levels deep: a ninth is refused, and so is a move that would push a subtree past it.
-		let chain = await make(ada, "Level 1");
-		const first = chain;
-		for (let level = 2; level <= 8; level++) chain = await make(ada, `Level ${level}`, chain.id);
-		expect((await call(ada, "POST", "/api/projects", { name: "Level 9", parentId: chain.id })).status).toBe(400);
-		const pair = await make(ada, "Pair");
-		await make(ada, "Pair child", pair.id);
-		expect((await move(pair.id, chain.id)).status).toBe(400);
-		expect((await move(pair.id, (await make(ada, "Level 2'", first.id)).id)).status).toBe(200);
-		// Deleting a folder deletes no chat and no folder: they go up to its parent, or out to the Chats list from the top.
+	it("keeps tagged chats out of age-based Done and refreshes updated_at when all tags are removed", async () => {
+		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Old tagged chat", tags: ["Pim"] })).body.id;
 		const owner = (await app.identity.authenticate(ada))!.ownerId;
-		const placed = async (chat: string) => (await app.db.owner(owner, async (tx) => (await tx.query("SELECT project_id, archived_at, deleted_at, updated_at FROM pim_app.conversations WHERE public_chat_id = $1", [chat])).rows[0]));
-		const held = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Held", projectId: middle.id })).body.id;
-		const marked = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Done", projectId: middle.id })).body.id;
-		await call(ada, "POST", `/api/sessions/${marked}/done`);
-		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = ANY($1::uuid[])", [[held, marked]]));
-		expect((await call(ada, "DELETE", `/api/projects/${middle.id}`)).status).toBe(200);
-		const folders = (await call(ada, "GET", "/api/projects")).body.projects;
-		expect(folders.find((f: any) => f.id === middle.id)).toBeUndefined();
-		expect(folders.find((f: any) => f.id === leaf.id)).toMatchObject({ parentId: top.id });
-		expect(await placed(held)).toMatchObject({ project_id: top.id, deleted_at: null });
-		expect((await placed(held)).updated_at.getTime()).toBeLessThan(Date.now() - 30 * 86_400_000);
-		expect(await placed(marked)).toMatchObject({ project_id: top.id, deleted_at: null });
-		expect((await placed(marked)).archived_at).not.toBeNull();
-		expect((await call(ada, "DELETE", `/api/projects/${top.id}`)).status).toBe(200);
-		expect((await call(ada, "GET", "/api/projects")).body.projects.find((f: any) => f.id === leaf.id)).toMatchObject({ parentId: null });
-		expect(await placed(held)).toMatchObject({ project_id: null, archived_at: null });
-		expect((await placed(held)).updated_at.getTime()).toBeGreaterThan(Date.now() - 60_000);
-		expect(await placed(marked)).toMatchObject({ project_id: null });
-		expect((await placed(marked)).archived_at).not.toBeNull();
-	});
-
-	it("loads old project chats beyond pagination, preserves Done membership and returns chats safely on deletion", async () => {
-		const project = (await call(ada, "POST", "/api/projects", { name: "Long-lived" })).body;
-		const chat = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Old project chat", projectId: project.id })).body.id;
-		const other = (await call(ada, "POST", "/api/sessions", { agentId: agent, title: "Mark me Done", projectId: project.id })).body.id;
-		const owner = (await app.identity.authenticate(ada))!.ownerId;
-		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET created_at = now() - interval '60 days', updated_at = now() - interval '60 days' WHERE public_chat_id = ANY($1::uuid[])", [[chat, other]]));
-		await stack.admin.query(`INSERT INTO pim_projection.chat_transcript_projection (owner_id, stream_kind, chat_id, entry_id, position, message, partition_id, commit_seq, projection_version)
-			SELECT owner_id, 'chat', public_chat_id::text, '1', 1, $2::jsonb, partition_id, 1, 1 FROM pim_app.conversations WHERE public_chat_id = $1`,
-			[chat, JSON.stringify({ id: "1", role: "user", parts: [{ type: "text", text: "Keep this history" }], timestamp: 1 })]);
+		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET created_at = now() - interval '60 days', updated_at = now() - interval '60 days' WHERE public_chat_id = $1", [chat]));
 		const snapshot = async () => (await call(ada, "GET", "/api/snapshot/sidebar?limit=1")).body.sessions;
-		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, done: false } });
+		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { tags: ["Pim"], done: false } });
 		expect((await call(ada, "GET", "/api/sessions?limit=1")).body.sessions.some((s: any) => s.id === chat && !s.done)).toBe(true);
 		expect((await call(ada, "POST", `/api/sessions/${chat}/done`)).status).toBe(200);
-		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, done: true } });
+		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { tags: ["Pim"], done: true } });
 		expect((await call(ada, "POST", `/api/sessions/${chat}/reopen`)).status).toBe(200);
-		expect((await snapshot()).find((s: any) => s.chatId === chat)).toMatchObject({ summary: { projectId: project.id, done: false } });
-		// Returning a sixty-day-old active chat starts its normal inactivity clock again.
 		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = $1", [chat]));
-		await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: null });
-		expect((await call(ada, "GET", "/api/sessions")).body.sessions.find((s: any) => s.id === chat)).toMatchObject({ projectId: null, done: false });
+		expect((await call(ada, "PUT", `/api/sessions/${chat}/tags`, { tags: [] })).status).toBe(200);
 		const returned = (await snapshot()).find((s: any) => s.chatId === chat);
-		expect(returned).toMatchObject({ summary: { projectId: null, done: false } });
+		expect(returned).toMatchObject({ summary: { tags: [], done: false } });
 		expect(returned.updatedAt).toBeGreaterThan(Date.now() - 60_000);
-		await call(ada, "PUT", `/api/sessions/${chat}/project`, { projectId: project.id });
-		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = now() - interval '60 days' WHERE public_chat_id = $1", [chat]));
-		await call(ada, "POST", `/api/sessions/${other}/done`);
-		await call(ada, "DELETE", `/api/projects/${project.id}`);
-		const remaining = await app.db.owner(owner, async (tx) => (await tx.query("SELECT public_chat_id, project_id, archived_at, deleted_at FROM pim_app.conversations WHERE public_chat_id = ANY($1::uuid[])", [[chat, other]])).rows);
-		expect(remaining).toHaveLength(2);
-		expect(remaining.every((r) => r.project_id === null && r.deleted_at === null)).toBe(true);
-		expect(remaining.find((r) => r.public_chat_id === other)!.archived_at).not.toBeNull();
-		expect((await call(ada, "GET", "/api/sessions")).body.sessions.find((s: any) => s.id === chat)).toMatchObject({ projectId: null, done: false });
-		expect((await snapshot()).find((s: any) => s.chatId === chat).updatedAt).toBeGreaterThan(Date.now() - 60_000);
-		expect((await call(ada, "GET", `/api/sessions/${chat}`)).status).toBe(200);
-		expect((await call(ada, "GET", `/api/snapshot/chat/${chat}`)).body.messages[0].parts).toEqual([{ type: "text", text: "Keep this history" }]);
 	});
 });

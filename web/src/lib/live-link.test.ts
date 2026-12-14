@@ -6,30 +6,30 @@ import {
 } from "~/lib/live-link";
 import type { Session } from "~/lib/pim-api";
 
-it("loads project chats beyond the recent limit without consuming Conversations pages or duplicating rows", async () => {
-  const row = (chatId: string, projectId: string | null = null) => ({
+it("loads tagged chats beyond the recent limit without consuming Chats pages or duplicating rows", async () => {
+  const row = (chatId: string, tags: string[] = []) => ({
     chatId,
     title: chatId,
     busy: false,
     unread: false,
     stalled: false,
     updatedAt: 1,
-    summary: { projectId },
+    summary: { tags },
   });
-  const projects = Array.from({ length: 305 }, (_, index) =>
-    row(`project-${index}`, "p"),
+  const tagged = Array.from({ length: 305 }, (_, index) =>
+    row(`tagged-${index}`, ["Pim"]),
   );
   const get = vi.fn<typeof fetch>();
   get.mockResolvedValueOnce(
     Response.json({
-      sessions: [...projects, row("recent")],
+      sessions: [...tagged, row("recent")],
       liveCursor: "cursor",
       nextAfter: "older",
     }),
   );
   get.mockResolvedValueOnce(
     Response.json({
-      sessions: [row("older"), projects[0]],
+      sessions: [row("older"), tagged[0]],
       liveCursor: "later-cursor",
       nextAfter: null,
     }),
@@ -39,14 +39,14 @@ it("loads project chats beyond the recent limit without consuming Conversations 
   expect(loaded.liveCursor).toBe("cursor");
   expect(loaded.sessions).toHaveLength(307);
   expect(
-    loaded.sessions.filter((session) => session.id === "project-0"),
+    loaded.sessions.filter((session) => session.id === "tagged-0"),
   ).toHaveLength(1);
   expect(
     loaded.sessions.find((session) => session.id === "older"),
   ).toBeTruthy();
   expect(
-    loaded.sessions.find((session) => session.id === "project-304")?.projectId,
-  ).toBe("p");
+    loaded.sessions.find((session) => session.id === "tagged-304")?.tags,
+  ).toEqual(["Pim"]);
 });
 
 it("gives the first page and its cursor while older pages are still loading, then the whole list", async () => {

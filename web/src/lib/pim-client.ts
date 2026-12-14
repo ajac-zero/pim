@@ -87,7 +87,6 @@ export type ClientHandlers = {
   /** Your computer was connected or removed, came online or went offline. */
   onComputer?: () => void;
   onSettings?: () => void;
-  onProjects?: () => void;
   /** PimOS asks to show something: an app in a browser tab, the computer's terminal or desktop, or a file of a chat other than the one on screen. */
   onPimOsOpen?: (open: PimOsOpen) => void;
   /** Pim v2: reads the sidebar's snapshot into the lists, and says where to follow it from. */
@@ -232,7 +231,6 @@ export class PimClient {
           // Notices said while the socket was down were missed: what they stand for is read again.
           this.handlers.onSessions?.();
           this.handlers.onSettings?.();
-          this.handlers.onProjects?.();
           this.handlers.onComputer?.();
           this.handlers.onVisits?.();
         },
@@ -745,9 +743,6 @@ export class PimClient {
         return;
       case "computer":
         this.handlers.onComputer?.();
-        return;
-      case "projects":
-        this.handlers.onProjects?.();
         return;
       case "settings":
         this.handlers.onSettings?.();

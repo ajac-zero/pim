@@ -1,7 +1,6 @@
 import type { AgentEvent } from "@earendil-works/pi-durable";
 import type { ThinkingLevel } from "@pim/shared/thinking";
 import type { UiState } from "@pim/ui-lang";
-import type { Project } from "~/lib/folders";
 import { fetchSidebar } from "~/lib/live-link";
 import { probeServer } from "~/lib/server-capabilities";
 
@@ -13,7 +12,7 @@ import { probeServer } from "~/lib/server-capabilities";
 
 export type Session = {
   id: string;
-  projectId?: string | null;
+  tags?: string[];
   title: string | null;
   busy: boolean;
   /** Its run waits for you to try again after a model error: not at work. */
@@ -1677,7 +1676,6 @@ export type ServerMessage =
   | { type: "tasks"; session: string }
   | { type: "computer" }
   | { type: "settings" }
-  | { type: "projects" }
   | {
       type: "file_changed";
       path: string;
@@ -1922,26 +1920,10 @@ export const pim = {
     call<unknown>(`/memory/scopes/${encodeURIComponent(key)}`, {
       method: "DELETE",
     }),
-  projects: () =>
-    call<{ projects: Project[] }>("/projects").then((body) => body.projects),
-  createProject: (name: string, parentId?: string) =>
-    call("/projects", {
-      method: "POST",
-      body: JSON.stringify({ name, parentId }),
-    }),
-  /** Moves a folder into another, or to the top level with a null `parentId`. */
-  moveProject: (id: string, parentId: string | null) =>
-    call(`/projects/${id}/parent`, {
+  setSessionTags: (id: string, tags: readonly string[]) =>
+    call<{ id: string; tags: string[] }>(`/sessions/${id}/tags`, {
       method: "PUT",
-      body: JSON.stringify({ parentId }),
-    }),
-  renameProject: (id: string, name: string) =>
-    call(`/projects/${id}`, { method: "PUT", body: JSON.stringify({ name }) }),
-  deleteProject: (id: string) => call(`/projects/${id}`, { method: "DELETE" }),
-  moveSession: (id: string, projectId: string | null) =>
-    call(`/sessions/${id}/project`, {
-      method: "PUT",
-      body: JSON.stringify({ projectId }),
+      body: JSON.stringify({ tags }),
     }),
   sessions: async () => {
     // Pim v2 lists chats from the sidebar's bounded snapshot; which Pim this is is learned before the first list is asked for.
@@ -1957,7 +1939,7 @@ export const pim = {
       id?: string;
       title?: string;
       agent?: string;
-      projectId?: string;
+      tags?: string[];
     } = {},
   ) =>
     call<Session>("/sessions", {

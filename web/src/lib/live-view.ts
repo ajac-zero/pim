@@ -275,7 +275,13 @@ export function sessionOf(row: SidebarRow): Session {
     unread: row.unread,
     // `archived` is what a row projected before Done says.
     done: (summary.done ?? summary.archived) === true,
-    projectId: typeof summary.projectId === "string" ? summary.projectId : null,
+    ...(Array.isArray(summary.tags)
+      ? {
+          tags: summary.tags.filter(
+            (tag): tag is string => typeof tag === "string",
+          ),
+        }
+      : {}),
     ...(typeof summary.contextTokens === "number"
       ? { contextTokens: summary.contextTokens }
       : {}),
@@ -320,6 +326,7 @@ export function upsertSession(
   const agent = next.agent ?? before?.agent;
   const thinkingLevel =
     next.thinkingLevel === undefined ? before?.thinkingLevel : undefined;
+  const tags = next.tags === undefined ? before?.tags : next.tags;
   const updatedAt = next.updatedAt || before?.updatedAt || next.updatedAt;
   const createdAt = next.createdAt || before?.createdAt || updatedAt;
   return [
@@ -330,6 +337,7 @@ export function upsertSession(
       createdAt,
       ...(model ? { model } : {}),
       ...(agent ? { agent } : {}),
+      ...(tags !== undefined ? { tags } : {}),
       ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
     },
   ].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));

@@ -37,14 +37,14 @@ export const temporaryAgent = (name: string) => ({ id: "temporary", name, tempor
 export async function sessionView(app: App, p: Principal, id: string) {
 	return app.db.owner(p.ownerId, async (tx) => {
 		const r = (await tx.query(
-			`SELECT c.public_chat_id, c.title, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.agent_id, a.name AS agent_name, c.ephemeral_agent->>'name' AS temporary_name,
+			`SELECT c.public_chat_id, c.tags, c.title, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.agent_id, a.name AS agent_name, c.ephemeral_agent->>'name' AS temporary_name,
 			        coalesce((SELECT s.busy FROM pim_projection.sidebar_session_projection s WHERE s.chat_id = c.public_chat_id::text), false) AS busy
 			 FROM pim_app.conversations c LEFT JOIN pim_app.agents a ON a.id = c.agent_id WHERE c.public_chat_id = $1 AND c.deleted_at IS NULL`,
 			[id],
 		)).rows[0];
 		if (!r) throw new NotFoundError("No such chat");
 		return {
-			id: r.public_chat_id as string, title: r.title as string | null, busy: r.busy as boolean, createdAt: ms(r.created_at), updatedAt: ms(r.updated_at), responseAt: ms(r.response_at),
+			id: r.public_chat_id as string, tags: (r.tags as string[] | null) ?? [], title: r.title as string | null, busy: r.busy as boolean, createdAt: ms(r.created_at), updatedAt: ms(r.updated_at), responseAt: ms(r.response_at),
 			unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), done: r.archived_at !== null, archived: r.archived_at !== null,
 			agent: r.temporary_name !== null ? temporaryAgent(r.temporary_name as string) : r.agent_id ? { id: r.agent_id as string, name: (r.agent_name as string | null) ?? r.agent_id } : null,
 		};

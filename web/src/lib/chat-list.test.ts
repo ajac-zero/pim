@@ -194,10 +194,18 @@ describe("nestChats", () => {
   });
 });
 
-describe("isInactive", () => {
-  it("keeps old project chats accessible until explicitly marked Done", () => {
-    expect(isInactive(chat("project", 1, { projectId: "p" }))).toBe(false);
+describe("flatChats tag search", () => {
+  it("matches chats by their tags as well as their titles", () => {
+    const found = flatChats(
+      [chat("notes", 1, { tags: ["MS/AI"] }), chat("other", 2)],
+      "ms/ai",
+      "New chat",
+    );
+    expect(found.map((c) => c.id)).toEqual(["notes"]);
   });
+});
+
+describe("isInactive", () => {
   const now = 1_000_000_000_000;
   const hours = (n: number) => now - n * 60 * 60 * 1000;
 

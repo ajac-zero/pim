@@ -319,7 +319,6 @@ describe("a chat and the sidebar on Pim v2, with the socket still connecting", (
       const reread = {
         onSessions: vi.fn(),
         onSettings: vi.fn(),
-        onProjects: vi.fn(),
         onComputer: vi.fn(),
         onVisits: vi.fn(),
       };
@@ -790,7 +789,6 @@ describe("a chat and the sidebar on Pim v2, with the socket still connecting", (
       onNotification: vi.fn(),
       onApproval: vi.fn(),
       onSettings: vi.fn(),
-      onProjects: vi.fn(),
       onComputer: vi.fn(),
       onTasks: vi.fn(),
       onVisits: vi.fn(),
@@ -811,14 +809,12 @@ describe("a chat and the sidebar on Pim v2, with the socket still connecting", (
     socket.say({ type: "notice", kind: "notification", data: notification });
     socket.say({ type: "notice", kind: "approval", data: approval });
     socket.say({ type: "notice", kind: "settings" });
-    socket.say({ type: "notice", kind: "projects" });
     socket.say({ type: "notice", kind: "computer" });
     socket.say({ type: "notice", kind: "tasks", data: { session: "c1" } });
     socket.say({ type: "notice", kind: "visits" });
     expect(handlers.onNotification).toHaveBeenCalledWith(notification);
     expect(handlers.onApproval).toHaveBeenCalledWith(approval);
     expect(handlers.onSettings).toHaveBeenCalledTimes(1);
-    expect(handlers.onProjects).toHaveBeenCalledTimes(1);
     expect(handlers.onComputer).toHaveBeenCalledTimes(1);
     expect(handlers.onTasks).toHaveBeenCalledWith("c1");
     expect(handlers.onVisits).toHaveBeenCalledTimes(1);

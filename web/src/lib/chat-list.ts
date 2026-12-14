@@ -8,8 +8,10 @@ export function flatChats(
 ) {
   const query = search.toLowerCase();
   return sessions
-    .filter((session) =>
-      (session.title ?? untitled).toLowerCase().includes(query),
+    .filter(
+      (session) =>
+        (session.title ?? untitled).toLowerCase().includes(query) ||
+        (session.tags ?? []).some((tag) => tag.toLowerCase().includes(query)),
     )
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }
@@ -43,7 +45,6 @@ const INACTIVE_AFTER_MS = 72 * 60 * 60 * 1000;
  */
 export function isInactive(session: Session, now = Date.now()) {
   return (
-    !session.projectId &&
     !session.done &&
     !session.busy &&
     !session.unread &&

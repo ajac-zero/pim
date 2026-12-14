@@ -92,7 +92,7 @@ type AppDialog = (typeof DIALOGS)[number];
  * (`?panel=notifications`), and stays as you move between chats.
  */
 type AppSearch = {
-  project?: string;
+  tag?: string;
   dialog?: AppDialog;
   tab?: SettingsTab;
   agent?: string;
@@ -153,7 +153,7 @@ export const Route = createRootRouteWithContext<RouterContext>()({
     }),
     ...(typeof search.agent === "string" && { agent: search.agent }),
     ...(typeof search.prompt === "string" && { prompt: search.prompt }),
-    ...(typeof search.project === "string" && { project: search.project }),
+    ...(typeof search.tag === "string" && { tag: search.tag }),
     ...(SIDEBAR_PANELS.includes(search.panel as SidebarPanel) && {
       panel: search.panel as SidebarPanel,
     }),
@@ -415,10 +415,6 @@ function usePimEvents() {
         queryClient.invalidateQueries({ queryKey: ["computer"] });
         queryClient.invalidateQueries({ queryKey: ["files"] });
       },
-      onProjects: () => {
-        queryClient.invalidateQueries({ queryKey: ["projects"] });
-        queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      },
       onSettings: () => {
         queryClient.invalidateQueries({ queryKey: ["settings"] });
       },
@@ -649,7 +645,7 @@ function AppLayout() {
 }
 
 function AppDialogs() {
-  const { dialog, tab, agent, prompt, project, terminal } = Route.useSearch();
+  const { dialog, tab, agent, prompt, tag, terminal } = Route.useSearch();
   const { sessionId } = useParams({ strict: false }) as { sessionId?: string };
   const navigate = useNavigate();
   const close = (open: boolean) => {
@@ -661,7 +657,7 @@ function AppDialogs() {
         tab: __,
         agent: ___,
         prompt: ____,
-        project: _____,
+        tag: _____,
         terminal: ______,
         session: _______,
         pane: ________,
@@ -685,7 +681,7 @@ function AppDialogs() {
           open={dialog === "new-chat"}
           agent={agent}
           prompt={prompt}
-          project={project}
+          tag={tag}
           onOpenChange={close}
         />
         <ComputerDialog

@@ -83,6 +83,7 @@ import {
   approvalView,
   type CodeLanguage,
 } from "~/lib/approval-view";
+import { usePersistedFlag } from "~/lib/open-state";
 import {
   type InputImagePart,
   type MessageItem,
@@ -483,7 +484,13 @@ function ModelBadge({ provenance }: { provenance: Provenance }) {
 }
 
 /** Who wrote a message another agent handed over: its icon and name, above the message. */
-export function Speaker({ name, agent }: { name: string; agent?: Agent }) {
+export const Speaker = memo(function Speaker({
+  name,
+  agent,
+}: {
+  name: string;
+  agent?: Agent;
+}) {
   return (
     <div className="mb-1.5 flex min-w-0 items-center gap-2 text-muted-foreground text-[13px]">
       {agent && (
@@ -492,31 +499,39 @@ export function Speaker({ name, agent }: { name: string; agent?: Agent }) {
       <span className="truncate">{name}</span>
     </div>
   );
-}
+});
+
+export const EMPTY_IMAGES: Readonly<Record<string, string>> = Object.freeze({});
 
 export const AssistantMessage = memo(function AssistantMessage({
   item,
+  text: textProp,
   at,
   streaming,
   attachments,
   untrusted,
   ownImages,
-  images = {},
+  images = EMPTY_IMAGES,
   speaker,
   mention,
   pinned,
   onFork,
+  onForkMessage,
   uiSend,
   submitted,
   messageId,
   chat,
   provenance,
 }: {
-  item: MessageItem;
+  item?: MessageItem;
+  /** Direct message text, avoiding fresh MessageItem wrappers so React.memo hits across thread updates. */
+  text?: string;
   /** The models behind it, when it is the agent's reply; none for a task another agent handed over, or in a public link's copy. */
   provenance?: Provenance;
   /** Opens a new chat with what was said through this message; without it, it can't be forked. */
   onFork?: () => Promise<void>;
+  /** Stable fork callback keyed by messageId, avoiding per-row closures. */
+  onForkMessage?: (messageId: string) => Promise<void>;
   /** Keeps its time and copy button showing, rather than only on hover: for the latest message of a chat. */
   pinned?: boolean;
   /** Who wrote it, when another agent handed it over. */
@@ -545,7 +560,8 @@ export const AssistantMessage = memo(function AssistantMessage({
 }) {
   const { t } = useI18n();
   const [forking, setForking] = useState(false);
-  const text = messageText(item);
+  const text = textProp ?? (item ? messageText(item) : "");
+  const canFork = Boolean(onFork || (onForkMessage && messageId));
 
   // No bubble: an agent's message has the transcript's whole width for its
   // text, tables and code. Its footer keeps its height while it streams, so
@@ -591,13 +607,18 @@ export const AssistantMessage = memo(function AssistantMessage({
                 pinned && "opacity-100",
               )}
             >
-              {onFork && (
+              {canFork && (
                 <MessageAction
                   label={t("forkChat")}
                   disabled={forking}
                   onClick={() => {
+                    const run = onFork
+                      ? onFork()
+                      : onForkMessage && messageId
+                        ? onForkMessage(messageId)
+                        : Promise.resolve();
                     setForking(true);
-                    onFork().finally(() => setForking(false));
+                    run.finally(() => setForking(false));
                   }}
                 >
                   {forking ? (
@@ -626,8 +647,15 @@ export const EmailedMessage = memo(function EmailedMessage({
   text: string;
 }) {
   const { t } = useI18n();
+  const [open, setOpen] = usePersistedFlag(
+    `email:${subject}:${text.slice(0, 120)}`,
+  );
   return (
-    <Collapsible className="w-full rounded-2xl bg-muted px-4 py-3">
+    <Collapsible
+      open={open}
+      onOpenChange={setOpen}
+      className="w-full rounded-2xl bg-muted px-4 py-3"
+    >
       <CollapsibleTrigger className="group flex w-full min-w-0 items-center gap-2 text-left text-sm">
         <Mail className="size-4 shrink-0 text-muted-foreground" />
         <span className="shrink-0 text-muted-foreground">
@@ -705,7 +733,9 @@ export const EventNotice = memo(function EventNotice({
   children?: ReactNode;
 }) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = usePersistedFlag(
+    id ?? `notice:${notice.kind}:${notice.title}:${notice.text.slice(0, 120)}`,
+  );
   const Icon = NOTICE_ICONS[notice.kind];
   if (notice.coding) {
     return (
@@ -784,7 +814,10 @@ function CodingNoticeCard({
   Icon: typeof Code;
 }) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = usePersistedFlag(
+    id ??
+      `coding-notice:${title}:${coding.state ?? ""}:${coding.commit ?? ""}:${(coding.said ?? "").slice(0, 80)}`,
+  );
   const facts = [coding.state, coding.commit].filter(Boolean);
   return (
     <div
@@ -1502,6 +1535,7 @@ export const WorkedSteps = memo(function WorkedSteps({
   time = null,
   live,
   apps,
+  stateKey,
 }: {
   steps: WorkStep[];
   ms: number | null;
@@ -1509,9 +1543,13 @@ export const WorkedSteps = memo(function WorkedSteps({
   time?: WorkTime | null;
   live: boolean;
   apps: ToolApps;
+  /** Stable row key, under which expanded state survives virtual unmounting. */
+  stateKey?: string;
 }) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = usePersistedFlag(
+    stateKey ?? `work:${steps[0]?.at ?? ""}:${steps[0]?.text ?? ""}`,
+  );
   // A tool used again and again is one step, with how many times and how long in all.
   const views: (ReturnType<typeof stepView> & {
     approval?: WorkStep["approval"];

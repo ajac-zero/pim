@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearch } from "@tanstack/react-router";
-import { type ReactNode, useState } from "react";
-import { useStickToBottomContext } from "use-stick-to-bottom";
+import type { ReactNode } from "react";
 import { Markdown } from "~/components/chat/markdown-lazy";
+import { useThreadScroll } from "~/components/chat/thread-scroll";
 import { useI18n } from "~/components/i18n";
 import {
   ArrowDownIcon,
@@ -16,9 +16,9 @@ import {
   X,
 } from "~/components/icons";
 import { Button } from "~/components/ui/button";
+import { usePersistedFlag } from "~/lib/open-state";
 import { type AgentTask, pim, type StartedBy } from "~/lib/pim-api";
 import { sessionsQuery } from "~/lib/queries";
-import { revealWholeTranscript } from "~/lib/transcript-window";
 import { cn } from "~/lib/utils";
 
 /** How often a chat with tasks at work looks again, besides the server's `tasks` message. */
@@ -74,7 +74,7 @@ export function TaskCard({
   completions: ReadonlyMap<string, string>;
 }) {
   const { t, locale, formatDate } = useI18n();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = usePersistedFlag(id);
   const agents = [...new Set(tasks.map((task) => task.agent.name))];
   const done = tasks.filter((task) => !OPEN_STATES.has(task.state)).length;
   // The line's mark says how the work as a whole is going.
@@ -242,30 +242,17 @@ export function TaskJump({
   target: string;
   children: ReactNode;
 }) {
-  const { stopScroll, contentRef } = useStickToBottomContext();
+  const { stopScroll, scrollToAnchor } = useThreadScroll();
   return (
     <a
       href={`#${target}`}
       className="inline-flex items-center gap-1 rounded-full text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
       onClick={(event) => {
-        const find = () =>
-          contentRef.current?.querySelector<HTMLElement>(
-            `#${CSS.escape(target)}`,
-          );
-        const element = find();
-        if (!element) {
-          // A row held back by the transcript's window: draw them all, then go there.
-          event.preventDefault();
-          revealWholeTranscript();
-          requestAnimationFrame(() =>
-            requestAnimationFrame(() =>
-              find()?.scrollIntoView({ block: "center" }),
-            ),
-          );
-          return;
-        }
         event.preventDefault();
         stopScroll();
+        if (scrollToAnchor(target)) return;
+        const element = document.getElementById(target);
+        if (!element) return;
         const reduced = window.matchMedia(
           "(prefers-reduced-motion: reduce)",
         ).matches;

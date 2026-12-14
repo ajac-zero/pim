@@ -1953,7 +1953,12 @@ export const pim = {
     );
   },
   createSession: (
-    options: { title?: string; agent?: string; projectId?: string } = {},
+    options: {
+      id?: string;
+      title?: string;
+      agent?: string;
+      projectId?: string;
+    } = {},
   ) =>
     call<Session>("/sessions", {
       method: "POST",

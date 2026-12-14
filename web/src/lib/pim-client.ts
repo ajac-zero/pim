@@ -838,8 +838,8 @@ export class PimClient {
     );
   }
 
-  /** Sends a message to the session on screen; it shows at once, until Pim places it. */
-  async send(content: UserContent) {
+  /** Sends a message to the session on screen; it shows at once, until Pim places it. When `waitFor` is given (optimistic new chat), the message renders immediately while HTTP delivery waits for session creation to finish. */
+  async send(content: UserContent, options?: { waitFor?: Promise<unknown> }) {
     const session = this.#state.session ?? this.#openIntent;
     if (!session) return;
     const send: PendingSend = {
@@ -849,7 +849,7 @@ export class PimClient {
       ...this.#position(),
     };
     this.#setPending(session, [...(this.#pending.get(session) ?? []), send]);
-    await this.#deliver(session, send);
+    await this.#deliver(session, send, options?.waitFor);
   }
 
   /** Sends a message that didn't go again, as the person asked, wherever the chat is now. */
@@ -888,8 +888,23 @@ export class PimClient {
    * again after the chat moved on without it: the person decides then, as it
    * would land after what came since.
    */
-  async #deliver(session: string, send: PendingSend) {
+  async #deliver(
+    session: string,
+    send: PendingSend,
+    waitFor?: Promise<unknown>,
+  ) {
     const { operationId } = send;
+    if (waitFor) {
+      try {
+        await waitFor;
+      } catch (error) {
+        if (this.#findPending(session, operationId)) {
+          this.#updatePending(session, operationId, { status: "failed" });
+        }
+        throw error;
+      }
+      if (!this.#findPending(session, operationId)) return;
+    }
     // The reply comes over the socket, so a socket not known to be well is checked.
     this.#wake();
     let failure: unknown;

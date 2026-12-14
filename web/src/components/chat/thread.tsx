@@ -514,9 +514,9 @@ export const Thread = memo(function Thread({
 
   const earlierOnServer = usePimClient((state) => state.earlier);
 
-  // Once Pim has accepted a sent message, show the thinking indicator right away so there is
-  // no dead gap while a brand-new chat's partition boots and emits its first busy event.
-  const awaitingReply = pending.some((send) => send.status === "sent");
+  // While a newly submitted message is in flight or accepted, show the thinking indicator right
+  // away so there is no blank gap while a brand-new chat is created and its partition boots.
+  const awaitingReply = pending.some((send) => send.status !== "failed");
   const empty =
     !view.running &&
     !awaitingReply &&

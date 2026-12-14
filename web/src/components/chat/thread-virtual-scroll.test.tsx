@@ -312,6 +312,20 @@ function renderThread(
 
 vi.setConfig({ testTimeout: 30_000 });
 
+/**
+ * Waits until `text` is in the rendered page, however it is split into
+ * nodes: loaded Markdown splits streaming words across spans, so exact-text
+ * queries miss text that is plainly on screen.
+ */
+async function expectBodyText(text: string) {
+  await vi.waitFor(
+    () => {
+      expect(document.body.textContent).toContain(text);
+    },
+    { timeout: 8000 },
+  );
+}
+
 /** Waits until the virtualizer has rendered the row carrying `text`. */
 async function expectVisible(text: string) {
   await vi.waitFor(
@@ -566,13 +580,13 @@ describe("Thread virtual scrolling", () => {
   });
 
   it("keeps a pinned view at the end while the streaming last row grows", async () => {
-    setRowCount(20);
+    setRowCount(21);
     const base = userRange(1, 20);
     const { rerenderView, settleScroll } = renderThread(
       makeView(base, [agentEntry(21, "part one")]),
       "s-stream",
     );
-    await expectVisible("part one");
+    await expectBodyText("part one");
 
     // The live row grows from 80px to 240px and its text lengthens.
     rowSizes.set(20, 240);
@@ -603,13 +617,13 @@ describe("Thread virtual scrolling", () => {
   });
 
   it("does not move a reader while the last row streams below them", async () => {
-    setRowCount(60);
+    setRowCount(61);
     const base = userRange(1, 60);
     const { rerenderView, settleScroll } = renderThread(
       makeView(base, [agentEntry(61, "growing")]),
       "s-stream-read",
     );
-    await expectVisible("growing");
+    await expectBodyText("growing");
 
     scrollTo(5 * ROW_PX);
     settleScroll();
@@ -785,6 +799,41 @@ describe("Thread virtual scrolling", () => {
     });
     expect(Math.abs(mockScrollTop - topBefore)).toBeLessThan(250);
     expect(screen.queryByText("Message 100")).toBeNull();
+  });
+
+  it("puts 12px above an assistant-to-assistant border and 16px below it", async () => {
+    setRowCount(2);
+    const { container } = renderThread(
+      makeView([
+        agentEntry(1, "First reply"),
+        {
+          kind: "handoff",
+          key: "h-1",
+          from: "Helper",
+          text: "Handed over reply",
+          at: 2000,
+        },
+      ]),
+      "s-divider",
+    );
+    await expectBodyText("Handed over reply");
+
+    const assistants = container.querySelectorAll('[data-speaker="assistant"]');
+    expect(assistants).toHaveLength(2);
+    const second = assistants[1] as HTMLElement;
+    const inner = second.parentElement as HTMLElement;
+    const outer = inner.parentElement as HTMLElement;
+    // The gap sits on the measured wrapper, above the border…
+    expect(outer.style.paddingTop).toBe("12px");
+    // …and the border row carries its own 16px of padding under the border.
+    expect(inner.className).toContain("border-t");
+    expect(inner.className).toContain("pt-4");
+    expect(inner.style.paddingTop).toBe("");
+    // The first reply has neither gap nor border.
+    const firstOuter = (
+      (assistants[0] as HTMLElement).parentElement as HTMLElement
+    ).parentElement as HTMLElement;
+    expect(firstOuter.style.paddingTop).toBe("0px");
   });
 
   it("keeps a shell call's expanded state across virtual unmount", async () => {

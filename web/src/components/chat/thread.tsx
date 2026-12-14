@@ -184,10 +184,10 @@ function spacingAbove(
   if (prev === null || prev === "none" || kind === "none") {
     return { paddingTop: 0, borderTop: false };
   }
-  // An assistant row after an assistant row carries its top border and the
-  // padding under it, over a 12px gap.
+  // An assistant row after an assistant row: 12px above its top border, and
+  // the padding under the border is the border row's own (see the render).
   if (prev === "assistant" && kind === "assistant") {
-    return { paddingTop: 12 + 16, borderTop: true };
+    return { paddingTop: 12, borderTop: true };
   }
   if (prev === "assistant" && kind === "task")
     return { paddingTop: 0, borderTop: false };
@@ -1127,8 +1127,10 @@ export const Thread = memo(function Thread({
   );
   const releasedRef = useRef(released);
   releasedRef.current = released;
-  const [atBottom, setAtBottom] = useState(true);
-  const atBottomRef = useRef(true);
+  const [atBottom, setAtBottom] = useState(
+    () => !scrollPositions.has(sessionId),
+  );
+  const atBottomRef = useRef(atBottom);
   const userNearTopRef = useRef(false);
   const autoPrefetchRef = useRef(0);
   const earlierOnServerRef = useRef(earlierOnServer);
@@ -1370,15 +1372,18 @@ export const Thread = memo(function Thread({
                   data-index={item.index}
                   ref={virtualizer.measureElement}
                   className="absolute left-0 top-0 w-full px-4 md:px-8"
-                  style={{ transform: `translateY(${item.start}px)` }}
+                  style={{
+                    transform: `translateY(${item.start}px)`,
+                    // The gap above the row (and above its border, when it has one).
+                    paddingTop: spacing.paddingTop,
+                  }}
                 >
                   <div
                     className={
                       spacing.borderTop
-                        ? "border-border/60 border-t"
+                        ? "border-border/60 border-t pt-4"
                         : undefined
                     }
-                    style={{ paddingTop: spacing.paddingTop }}
                   >
                     {renderDisplayRow(display)}
                   </div>

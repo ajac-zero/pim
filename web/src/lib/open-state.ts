@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 
 /**
  * Expanded-or-not flags that survive a row unmounting: the thread virtualizes
@@ -16,22 +16,25 @@ export function usePersistedFlag(
   const [value, setValue] = useState(() =>
     key ? (flags.get(key) ?? false) : false,
   );
-  const set = (next: boolean | ((prev: boolean) => boolean)) => {
-    setValue((prev) => {
-      const resolved = typeof next === "function" ? next(prev) : next;
-      if (key) {
-        if (resolved) {
-          if (flags.size >= MAX_FLAGS) {
-            const oldest = flags.keys().next().value;
-            if (oldest !== undefined) flags.delete(oldest);
+  const set = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setValue((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next;
+        if (key) {
+          if (resolved) {
+            if (flags.size >= MAX_FLAGS) {
+              const oldest = flags.keys().next().value;
+              if (oldest !== undefined) flags.delete(oldest);
+            }
+            flags.set(key, true);
+          } else {
+            flags.delete(key);
           }
-          flags.set(key, true);
-        } else {
-          flags.delete(key);
         }
-      }
-      return resolved;
-    });
-  };
+        return resolved;
+      });
+    },
+    [key],
+  );
   return [value, set];
 }

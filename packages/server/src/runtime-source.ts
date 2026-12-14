@@ -95,17 +95,17 @@ export function runtimeOutboxSource(pool: Pool): OutboxSource {
 				return { receipts: receipts.rows, outbox: outbox.rows };
 			});
 			const byCommit = new Map<string, OutboxRow[]>();
-			// `storage.document(..., "current")` always reads the document's latest state. If a later
-			// commit in this batch also modifies the same document (such as `pi.live` clearing `run` on
-			// turn completion), translating the earlier commit against "current" would emit `busy: false`
-			// before the later commit's final assistant entry. Only read each document on its last touch
-			// in the batch.
-			const lastDocCommit = new Map<number, string>();
+			// `storage.document(..., "current")` always reads `pi.live`'s latest state. If a later commit
+			// in this batch writes a transcript entry for the same conversation, an earlier commit must
+			// not leak the later commit's `busy: false` before that entry is projected.
+			const lastEntryCommit = new Map<number, bigint>();
 			for (const row of outbox) {
 				byCommit.set(row.commit_seq, [...(byCommit.get(row.commit_seq) ?? []), row]);
 				const changes = (JSON.parse(row.payload) as { changes: Change[] }).changes;
-				for (const change of changes) {
-					if (change.type === "document.change") lastDocCommit.set(change.id, row.commit_seq);
+				const seq = BigInt(row.commit_seq);
+				const conv = Number(row.conversation_id);
+				if (changes.some((c) => c.type === "entry") && seq > (lastEntryCommit.get(conv) ?? 0n)) {
+					lastEntryCommit.set(conv, seq);
 				}
 			}
 			const storage = PgPiStorage.forReading(db, owner, partitionId);
@@ -113,7 +113,7 @@ export function runtimeOutboxSource(pool: Pool): OutboxSource {
 			for (const receipt of receipts) {
 				const events: RuntimeOutboxEvent[] = [];
 				for (const row of byCommit.get(receipt.commit_seq) ?? []) {
-					events.push(...(await translate(pool, storage, owner, partitionId as PartitionId, version, BigInt(receipt.commit_seq), receipt.committed_at, row, lastDocCommit)));
+					events.push(...(await translate(pool, storage, owner, partitionId as PartitionId, version, BigInt(receipt.commit_seq), receipt.committed_at, row, lastEntryCommit)));
 				}
 				commits.push({ commitSeq: BigInt(receipt.commit_seq), committedAt: receipt.committed_at, events });
 			}
@@ -123,7 +123,7 @@ export function runtimeOutboxSource(pool: Pool): OutboxSource {
 }
 
 /** The events of one outbox row: the conversation one commit changed. */
-async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, partitionId: PartitionId, version: number, commitSeq: bigint, committedAt: Date, row: OutboxRow, lastDocCommit: ReadonlyMap<number, string>): Promise<RuntimeOutboxEvent[]> {
+async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, partitionId: PartitionId, version: number, commitSeq: bigint, committedAt: Date, row: OutboxRow, lastEntryCommit: ReadonlyMap<number, bigint>): Promise<RuntimeOutboxEvent[]> {
 	const conversationId = Number(row.conversation_id);
 	const changes = (JSON.parse(row.payload) as { changes: Change[] }).changes;
 	const event = (eventKind: string, payload: Record<string, unknown>): RuntimeOutboxEvent => ({
@@ -177,7 +177,6 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 	let compaction: { compacting: boolean; compactionFailure: { task: number; error: string } | null } | undefined;
 	let queue: unknown[] | undefined;
 	for (const change of changes.filter((c) => c.type === "document.change")) {
-		if (lastDocCommit.get(change.id) !== row.commit_seq) continue;
 		const kind = await documentKind(pool, ownerId, partitionId, change.id);
 		// The messages queued behind a run are the conversation's inbox document; the person sees theirs and can change them.
 		if (kind === "pi.inbox") {
@@ -187,7 +186,12 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 		if (kind !== "pi.live") continue;
 		const live = (await storage.document(change.id as never, "current", BACKGROUND_CONTEXT))?.value as LiveState | undefined;
 		if (live === undefined) continue;
-		busy = live.run !== undefined;
+		const entryPending = commitSeq < (lastEntryCommit.get(conversationId) ?? 0n);
+		// Never emit `busy: false` before a later entry in the same batch has been projected:
+		// `storage.document(..., "current")` already reflects the post-turn idle state.
+		if (live.run !== undefined) busy = true;
+		else if (entryPending) busy = written.length > 0 ? true : undefined;
+		else busy = false;
 		compaction = { compacting: (live.compactions?.length ?? 0) > 0, compactionFailure: live.compactionFailure === undefined ? null : { task: Number(live.compactionFailure.taskId), error: live.compactionFailure.error } };
 		const message = live.generation?.message;
 		if (message !== undefined) {

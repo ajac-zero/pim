@@ -231,17 +231,20 @@ export class PimClient {
         },
       },
       onChat: (chat) => this.#chatArrived(chat),
+      // The connection shown is the WebSocket's own, not whether every followed topic has synced:
+      // switching chats syncs the new one over a socket that never dropped, and must not read as
+      // connecting. A new connection holds none of the files this app asked to hear of, so they are
+      // watched again when the socket itself opens, and only then.
+      onConnection: (connected) => {
+        if (connected) {
+          this.#rewatch();
+          this.#set({ connection: "open" });
+        } else if (this.#v2?.status !== "offline") {
+          this.#set({ connection: "connecting" });
+        }
+      },
       onStatus: (status) => {
-        // A new connection holds none of the files this app asked to hear of.
-        if (status === "live") this.#rewatch();
-        this.#set({
-          connection:
-            status === "live"
-              ? "open"
-              : status === "offline"
-                ? "closed"
-                : "connecting",
-        });
+        if (status === "offline") this.#set({ connection: "closed" });
       },
     });
     return this.#v2;
@@ -322,7 +325,7 @@ export class PimClient {
     await this.#v2?.loadEarlier();
   }
 
-  #openV2(session: string) {
+  #openV2(session: string, knownEmpty = false) {
     if (this.#state.session === session && this.#v2Following) return;
     if (this.#state.session) this.#warmed.delete(this.#state.session);
     // Whatever chat socket there was is let go: this one is not a socket of its own.
@@ -336,11 +339,16 @@ export class PimClient {
     this.#set({
       session,
       view: this.#stream.view,
-      loaded: remembered !== undefined,
+      // A chat just made here is known empty, so it shows at once instead of waiting on its snapshot.
+      loaded: remembered !== undefined || knownEmpty,
       synced: false,
       earlier: false,
       pending: this.#pending.get(session) ?? [],
-      connection: link.status === "live" ? "open" : "connecting",
+      connection: link.connected
+        ? "open"
+        : link.status === "offline"
+          ? "closed"
+          : "connecting",
     });
     link.followSidebar(this.#sidebarLive);
     link.followChat(session);
@@ -416,18 +424,24 @@ export class PimClient {
     for (const listener of this.#listeners) listener();
   }
 
-  /** Follows `session`, dropping whatever was followed before. */
-  open(session: string) {
+  /**
+   * Follows `session`, dropping whatever was followed before. `knownEmpty`: the chat was just made
+   * (by `useStartChat`), so on Pim v2 it shows as loaded and empty at once rather than waiting for
+   * its snapshot; the snapshot still arrives and is drawn over it.
+   */
+  open(session: string, options?: { knownEmpty?: boolean }) {
     this.#listen();
     this.#openIntent = session;
-    if (serverGeneration() === "v2") return this.#openV2(session);
+    if (serverGeneration() === "v2")
+      return this.#openV2(session, options?.knownEmpty ?? false);
     if (serverGeneration() === "unknown") {
       // Not yet known whether this Pim speaks v1 or v2: opening the v1 socket now would hand a v2
       // server a chat socket it cannot serve (it waits, times out, and reconnects). Ask first; the
       // generation listener (or this continuation, if the probe decided nothing) opens the right way.
       void probeServer().then(() => {
         if (this.#openIntent !== session) return;
-        if (serverGeneration() === "v2") this.#openV2(session);
+        if (serverGeneration() === "v2")
+          this.#openV2(session, options?.knownEmpty ?? false);
         else if (serverGeneration() === "v1") this.#openV1(session);
         else if (!this.#v2Following) this.#openV1(session);
       });

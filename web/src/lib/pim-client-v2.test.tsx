@@ -354,6 +354,133 @@ describe("a chat and the sidebar on Pim v2, with the socket still connecting", (
     }
   });
 
+  it("keeps connection open while switching chats over an open socket, watches files again only when the socket itself reconnects, and reads connecting while it is down", async () => {
+    let releaseC2: (value: Response) => void = () => {};
+    const c2Snapshot = new Promise<Response>((resolve) => {
+      releaseC2 = resolve;
+    });
+    const page = (messages: V2Message[], commit: number) =>
+      ({
+        ok: true,
+        status: 200,
+        type: "basic",
+        json: async () => ({
+          messages,
+          nextBefore: null,
+          liveCursor: at(commit),
+        }),
+      }) as Response;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith("/api/snapshot/chat/c2")) return c2Snapshot;
+        if (url.startsWith("/api/snapshot/chat/c1"))
+          return page([user(1, "first chat")], 1);
+        return {
+          ok: false,
+          status: 404,
+          type: "basic",
+          json: async () => ({}),
+        } as Response;
+      }),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const client = new PimClient();
+      client.open("c1");
+      await vi.advanceTimersByTimeAsync(0);
+      const socket = LiveSocket.at(0);
+      socket.open();
+      expect(client.getState().connection).toBe("open");
+      const stopWatching = client.watchFile("/workspace/a.md", () => {});
+      const watches = (s: LiveSocket) =>
+        s.sent.filter(
+          (frame) => frame.type === "say" && frame.kind === "watch_file",
+        );
+      expect(watches(socket)).toHaveLength(1);
+      // Every connection state shown from here: switching chats must never read as connecting.
+      const seen: string[] = [];
+      client.subscribe(() => {
+        const connection = client.getState().connection;
+        if (seen.at(-1) !== connection) seen.push(connection);
+      });
+      client.open("c2");
+      // The new chat's snapshot is still in flight, over a socket that never dropped.
+      expect(client.getState()).toMatchObject({
+        session: "c2",
+        loaded: false,
+        connection: "open",
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.getState().connection).toBe("open");
+      expect(watches(socket)).toHaveLength(1);
+      releaseC2(page([user(1, "second chat")], 7));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.getState()).toMatchObject({
+        loaded: true,
+        connection: "open",
+      });
+      expect(JSON.stringify(textOf(client))).toContain("second chat");
+      expect(watches(socket)).toHaveLength(1);
+      expect(seen).not.toContain("connecting");
+      expect(LiveSocket.all).toHaveLength(1);
+      // The socket itself drops: now connecting is honest, until it opens again.
+      socket.drop();
+      expect(client.getState().connection).toBe("connecting");
+      await vi.advanceTimersByTimeAsync(20_000);
+      const again = LiveSocket.at(1);
+      expect(client.getState().connection).toBe("connecting");
+      again.open();
+      expect(client.getState().connection).toBe("open");
+      expect(watches(again)).toEqual([
+        { type: "say", kind: "watch_file", data: { path: "/workspace/a.md" } },
+      ]);
+      expect(watches(socket)).toHaveLength(1);
+      stopWatching();
+      client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a chat just made here as loaded and empty at once, before its snapshot arrives", async () => {
+    let release: (value: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        void input;
+        return pending;
+      }),
+    );
+    const client = new PimClient();
+    client.open("fresh", { knownEmpty: true });
+    // Nothing has arrived, yet the chat is made known empty and the socket is the only wait.
+    expect(client.getState()).toMatchObject({
+      session: "fresh",
+      loaded: true,
+      connection: "connecting",
+      view: { entries: [] },
+    });
+    release({
+      ok: true,
+      status: 200,
+      type: "basic",
+      json: async () => ({
+        messages: [user(1, "first message")],
+        nextBefore: null,
+        liveCursor: at(1),
+      }),
+    } as Response);
+    await flush();
+    expect(client.getState().loaded).toBe(true);
+    expect(JSON.stringify(textOf(client))).toContain("first message");
+    client.close();
+  });
+
   it("forgets the chats it held when access ends, and shows nothing of a snapshot that arrives after", async () => {
     const { fetchImpl } = server({
       c1: {
@@ -536,6 +663,46 @@ describe("a chat and the sidebar on Pim v2, with the socket still connecting", (
       },
     });
     expect(client.getState().view.running).toBe(false);
+  });
+
+  it("subscribes to the sidebar from its first page while older pages are still loading, and settles the open chat's busy state when they land", async () => {
+    const { fetchImpl } = server({
+      c1: {
+        messages: [user(3, "export"), assistant(4, "on it")],
+        nextBefore: null,
+        liveCursor: at(4),
+      },
+    });
+    vi.stubGlobal("fetch", fetchImpl);
+    let landRest: (sessions: { id: string; busy: boolean }[]) => void =
+      () => {};
+    const rest = new Promise<{ id: string; busy: boolean }[]>((resolve) => {
+      landRest = resolve;
+    });
+    const client = new PimClient();
+    client.handlers = {
+      loadSidebar: async () => ({
+        liveCursor: at(5),
+        sessions: [],
+        rest,
+      }),
+    };
+    client.followSidebar(true);
+    client.open("c1");
+    await flush();
+    // The open chat is not in the sidebar's first page, so nothing says it is at work yet.
+    expect(client.getState().view.running).toBe(false);
+    const socket = LiveSocket.at(0);
+    socket.open();
+    // Subscribed from the first page's cursor without waiting for the rest.
+    expect(socket.subs).toEqual([
+      { type: "subscribe", topic: "sidebar", cursor: at(5) },
+      { type: "subscribe", topic: "chat:c1", cursor: at(4) },
+    ]);
+    landRest([{ id: "c1", busy: true }]);
+    await flush();
+    expect(client.getState().view.running).toBe(true);
+    client.close();
   });
 
   it("shows the messages queued behind the running turn, from the snapshot and as the live queue changes, and the line said of a step's tool calls", async () => {

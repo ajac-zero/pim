@@ -57,6 +57,12 @@ import {
   serverGeneration,
 } from "~/lib/server-capabilities";
 import { cn } from "~/lib/utils";
+import {
+  adoptV2CacheOwner,
+  loadCachedSidebar,
+  saveCachedSidebar,
+  wipeV2Cache,
+} from "~/lib/v2-cache";
 import { fetchSidebarFirst, mergeSidebarRest } from "~/lib/v2-link";
 import { sessionOf, upsertSession } from "~/lib/v2-view";
 
@@ -224,6 +230,7 @@ function SignedIn({
     pimClient.stopLive();
     closeScreen();
     void wipeSavedQueries(queryClient);
+    void wipeV2Cache();
   }, [signedOut, queryClient]);
   // Lists this device kept belong to one account: a different one signing in is never shown them.
   const owner = data?.signedIn ? data.account?.username : undefined;
@@ -239,6 +246,7 @@ function SignedIn({
     }
     lastOwner.current = owner;
     void adoptOwner(queryClient, import.meta.env.PIM_BUILD, owner);
+    void adoptV2CacheOwner(owner);
   }, [owner, queryClient]);
   if (error) {
     return (
@@ -263,9 +271,13 @@ function usePimEvents() {
 
   // Which Pim this is decides whether chats come from the socket of each chat or from snapshots and the Live service; v2's sidebar follows it for as long as the app is open.
   useEffect(() => {
-    void probeServer().then((generation) => {
-      if (generation === "v2") pimClient.followSidebar(true);
-    });
+    if (serverGeneration() === "v2") {
+      pimClient.followSidebar(true);
+    } else {
+      void probeServer().then((generation) => {
+        if (generation === "v2") pimClient.followSidebar(true);
+      });
+    }
     return onServerGeneration(() => {
       if (serverGeneration() === "v2") pimClient.followSidebar(true);
     });
@@ -320,22 +332,48 @@ function usePimEvents() {
         queryClient.invalidateQueries({ queryKey: ["tasks", session] });
       },
       // Pim v2: the sidebar is a snapshot kept current by the Live service's summaries, one chat's line at a time.
-      loadSidebar: async () => {
+      loadSidebar: async (reason) => {
+        deletedSinceSnapshot.current.clear();
+        // On initial boot/reload, hydrate the sidebar immediately from IndexedDB + liveCursor
+        // so the frame paints in 0ms and catches up over WS (if expired, Live requests "required").
+        if (reason !== "required") {
+          const cached = await loadCachedSidebar();
+          if (cached && cached.sessions.length > 0 && cached.liveCursor) {
+            queryClient.setQueryData(["sessions"], cached.sessions);
+            pimClient.warmRecent(cached.sessions.slice(0, 5).map((s) => s.id));
+            return {
+              liveCursor: cached.liveCursor,
+              sessions: cached.sessions,
+            };
+          }
+        }
         // The first page is subscribed from at once; the older pages join the list when they land,
         // merged so they bring back neither a chat deleted meanwhile nor a row the live service
         // has since said newer.
-        deletedSinceSnapshot.current.clear();
         const first = await fetchSidebarFirst();
         queryClient.setQueryData(["sessions"], first.sessions);
+        void saveCachedSidebar({
+          sessions: first.sessions,
+          liveCursor: first.liveCursor,
+        });
+        pimClient.warmRecent(first.sessions.slice(0, 5).map((s) => s.id));
         void first.rest
           .then((sessions) => {
-            queryClient.setQueryData<Session[]>(["sessions"], (list) =>
-              mergeSidebarRest(
+            let merged: Session[] = [];
+            queryClient.setQueryData<Session[]>(["sessions"], (list) => {
+              merged = mergeSidebarRest(
                 list ?? [],
                 sessions,
                 deletedSinceSnapshot.current,
-              ),
-            );
+              );
+              return merged;
+            });
+            if (merged.length > 0) {
+              void saveCachedSidebar({
+                sessions: merged,
+                liveCursor: pimClient.sidebarCursor ?? first.liveCursor,
+              });
+            }
           })
           .catch(() => undefined);
         return {
@@ -346,14 +384,26 @@ function usePimEvents() {
       },
       onSidebarDeleted: (chatId) => {
         deletedSinceSnapshot.current.add(chatId);
-        queryClient.setQueryData<Session[]>(["sessions"], (list) =>
-          (list ?? []).filter((session) => session.id !== chatId),
-        );
+        let next: Session[] = [];
+        queryClient.setQueryData<Session[]>(["sessions"], (list) => {
+          next = (list ?? []).filter((session) => session.id !== chatId);
+          return next;
+        });
+        void saveCachedSidebar({
+          sessions: next,
+          liveCursor: pimClient.sidebarCursor,
+        });
       },
       onSidebarSummary: (row) => {
-        queryClient.setQueryData<Session[]>(["sessions"], (list) =>
-          upsertSession(list, sessionOf(row)),
-        );
+        let next: Session[] = [];
+        queryClient.setQueryData<Session[]>(["sessions"], (list) => {
+          next = upsertSession(list, sessionOf(row));
+          return next;
+        });
+        void saveCachedSidebar({
+          sessions: next,
+          liveCursor: pimClient.sidebarCursor,
+        });
         // v2 sends no approval events: a chat's line changes when its run parks for an approval or goes on after one, so the approvals are read again then.
         queryClient.invalidateQueries({ queryKey: ["approvals"] });
       },

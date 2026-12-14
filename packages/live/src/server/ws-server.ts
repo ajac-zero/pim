@@ -113,8 +113,9 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 /** The snapshot reads, answered in the transport's own terms: a status and a body, which Node writes out and `liveFetchSnapshot` wraps in a `Response`. */
 async function snapshotPage(hub: LiveHub, pool: Pool, request: LiveRequest): Promise<{ status: number; body: unknown }> {
 	const url = liveUrlOf(request);
+	// authenticate() already verifies the credential is active, unrevoked, and unexpired; calling stillValid() immediately after adds a redundant DB checkout and RTT on every HTTP snapshot.
 	const principal = await hub.identity.authenticate(request);
-	if (!principal || !(await hub.identity.stillValid(principal))) return { status: 401, body: { error: "Sign in" } };
+	if (!principal) return { status: 401, body: { error: "Sign in" } };
 	const ownerId = principal.ownerId;
 	const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined;
 	const parts = url.pathname.split("/").filter(Boolean);

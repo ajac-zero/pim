@@ -67,6 +67,32 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	#projectedMidTurn = 0;
 	/** When the Runner last committed anything: how runRunner tells an active turn from a parked resident. */
 	#lastCommitAt = 0;
+	/** Set when /wake arrives mid-drain so runRunner breaks its quiet wait immediately and relays newly admitted commands. */
+	#wakeRequested = false;
+	#wakeInterrupt: (() => void) | undefined;
+
+	/** Signals an in-progress drain that new work was just admitted, interrupting runRunner's wait immediately. */
+	protected signalWake(): void {
+		this.#wakeRequested = true;
+		const interrupt = this.#wakeInterrupt;
+		this.#wakeInterrupt = undefined;
+		interrupt?.();
+	}
+
+	#waitInterruptible(ms: number): Promise<void> {
+		if (this.#wakeRequested) return Promise.resolve();
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => {
+				if (this.#wakeInterrupt === done) this.#wakeInterrupt = undefined;
+				resolve();
+			}, ms);
+			const done = () => {
+				clearTimeout(timer);
+				resolve();
+			};
+			this.#wakeInterrupt = done;
+		});
+	}
 
 	/** A timestamped step mark, kept in memory and in storage so `/status` can say where a drain is, or where it stopped. */
 	#mark(step: string): void {
@@ -196,7 +222,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	#relay: CommandRelay | undefined;
 
 	/** Hands admitted commands to the runtime inboxes until none hand over. Returns how many were handed and whether deferred or unconfirmed commands still need another round. */
-	protected async relayCommands(): Promise<{ handed: number; pending: boolean }> {
+	protected async relayCommands(): Promise<{ handed: number; pending: boolean; deferred?: boolean }> {
 		if (!this.#relay) {
 			const pool = workerPool(this.env, { name: "runner" });
 			const db = new RuntimeDb(pool);
@@ -209,7 +235,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			handed += moved;
 			if (moved === 0) break;
 		}
-		return { handed, pending: this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0 };
+		return { handed, pending: this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0, deferred: this.#relay.deferred > 0 };
 	}
 
 	/**
@@ -227,18 +253,21 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	 * remain) picks the work up again. `idleUnloadMs` on the Runner stays short (1s) so finished
 	 * residents release their partition promptly either way.
 	 */
-	protected async runRunner(relayBusy = false): Promise<boolean> {
+	protected async runRunner(relayBusy = false, relayDeferred = false): Promise<boolean> {
 		const runner = await this.#timed("runner.create+start", () => this.createRunner());
 		await this.#timed("runner.tick", () => runner.tick());
 		runner.wake();
-		const quietMs = relayBusy ? 1_000 : 10_000;
+		// When a first message is deferred behind create_conversation, runner.tick() has already started
+		// creating the conversation: don't burn a full 1s quiet wait before Round 2 hands the message over.
+		const quietMs = relayDeferred ? 150 : relayBusy ? 1_000 : 10_000;
 		const started = Date.now();
 		this.#lastCommitAt = started;
 		while (runner.residents.length > 0) {
+			if (this.#wakeRequested) break;
 			const now = Date.now();
 			if (now - started >= 25_000) break;
 			if (now - this.#lastCommitAt > quietMs) break;
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			await this.#waitInterruptible(50);
 		}
 		return true;
 	}
@@ -267,16 +296,18 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			let runnerWorked = false;
 			let moreWork = false;
 			for (let round = 0; round < 10; round++) {
+				// Clear before relaying so any /wake arriving during relay or runRunner triggers an immediate next round.
+				this.#wakeRequested = false;
 				const projectedNow = await this.#timed("project", () => this.project()).catch((error) => {
 					console.error("projector", error);
 					return 0;
 				});
 				const relayed = await this.#timed("relay", () => this.relayCommands()).catch((error) => {
 					console.error("relay", error);
-					return { handed: 0, pending: true };
+					return { handed: 0, pending: true, deferred: false };
 				});
 				const relayBusy = relayed.handed > 0 || relayed.pending;
-				const worked = await this.#timed("runner", () => this.runRunner(relayBusy)).catch((error) => {
+				const worked = await this.#timed("runner", () => this.runRunner(relayBusy, Boolean(relayed.deferred))).catch((error) => {
 					console.error("runner", error);
 					return false;
 				});
@@ -292,24 +323,24 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 				settledTasks = settledTasks || settled;
 				// The next round re-runs relay at once: a first message deferred behind create_conversation
 				// is handed over in this same drain, the round after the Runner routes its chat — no
-				// alarm, no new wake, no second ceremony. A resident still running, or a deferred/
-				// unconfirmed relay command, is work remaining.
-				moreWork = settled || projectedNow > 0 || midTurn > 0 || relayed.handed > 0 || relayed.pending || (this.#runner?.residents.length ?? 0) > 0;
+				// alarm, no new wake, no second ceremony. A resident still running, a deferred/unconfirmed
+				// relay command, or a fresh /wake that arrived mid-round is work remaining.
+				moreWork = this.#wakeRequested || settled || projectedNow > 0 || midTurn > 0 || relayed.handed > 0 || relayed.pending || (this.#runner?.residents.length ?? 0) > 0;
 				if (!moreWork) break;
 			}
 			// Let the last mid-turn projection finish before the Runner and pools close under it.
 			if (this.#projectChain) await Promise.race([this.#projectChain.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 5_000))]);
 			projected += this.#takeMidTurnProjected();
-			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork };
+			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork: moreWork || this.#wakeRequested };
 			this.#mark(`drain end ${JSON.stringify(summary)}`);
 			await this.ctx.storage.put("lastDrain", { at: Date.now(), ...summary }).catch(() => undefined);
 			if (summary.moreWork) await this.ctx.storage.setAlarm(Date.now() + 5_000).catch(() => undefined);
 			else await this.ctx.storage.deleteAlarm().catch(() => undefined);
 			await wakeObject(this.env, this.env.MAINTENANCE, "maintenance", "/wake");
-			// Only a drained Runner is stopped: one whose residents are still running stays up for the retry alarm, never stopped mid-turn.
-			if ((this.#runner?.residents.length ?? 0) === 0) await this.#shutdownRunner().catch((error) => console.error("runner shutdown", error));
+			// Only a drained Runner is stopped: one whose residents are still running (or a fresh /wake arrived during teardown) stays up.
+			if ((this.#runner?.residents.length ?? 0) === 0 && !this.#wakeRequested) await this.#shutdownRunner().catch((error) => console.error("runner shutdown", error));
 			this.#relay = undefined;
-			await closeWorkerPools("runner").catch(() => undefined);
+			if (!this.#wakeRequested) await closeWorkerPools("runner").catch(() => undefined);
 			return summary;
 		})().finally(() => {
 			this.#draining = undefined;
@@ -330,7 +361,11 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			return json({ ok: true });
 		}
 		if (url.pathname === "/wake" && request.method === "POST") {
-			const summary = await this.drain();
+			this.signalWake();
+			let summary = await this.drain();
+			// If /wake arrived during the previous drain's teardown (after its last relay pass),
+			// #wakeRequested is still true: run a fresh drain immediately so no command is ever stranded.
+			while (this.#wakeRequested) summary = await this.drain();
 			return json({ ok: true, ...summary });
 		}
 		if (url.pathname === "/status") {

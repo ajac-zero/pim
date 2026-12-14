@@ -1,13 +1,14 @@
 /**
  * The bounded, paginated HTTP reads every page loads from, with or without a WebSocket. Each page is read in
- * one repeatable-read transaction, as the owner, together with its topic's newest log row, so `liveCursor` is
- * exactly the position the page reflects: subscribing with it replays nothing twice and misses nothing. It is
- * null when the topic has no events yet; subscribing without a cursor then replays from the start.
+ * one SQL query inside a repeatable-read transaction, as the owner, together with its topic's newest log row,
+ * so `liveCursor` is exactly the position the page reflects: subscribing with it replays nothing twice and
+ * misses nothing. It is null when the topic has no events yet; subscribing without a cursor then replays from
+ * the start.
  */
 import type { TranscriptMessage } from "@pim/shared/transcript";
 import { serializeCursor } from "@pim/contracts/live-seam";
 import type { PartitionId } from "@pim/contracts/identity";
-import type { Pool, PoolClient } from "pg";
+import type { Pool } from "pg";
 import { SIDEBAR_TOPIC, chatTopic, codingTopic } from "../contracts.ts";
 import { withOwner } from "../owner-tx.ts";
 
@@ -30,40 +31,62 @@ export type SidebarPage = {
 	liveCursor: string | null;
 };
 
+type CursorRow = { partition_id: string; projection_version: number; commit_seq: string } | null;
+
 const clamp = (limit: number | undefined) => Math.max(1, Math.min(MAX_PAGE, Math.floor(limit ?? 50)));
 
-/** The cursor of a topic's newest row, as a client subscribes from it. */
-async function liveCursor(client: PoolClient, ownerId: string, topic: string): Promise<string | null> {
-	const { rows } = await client.query<{ partition_id: string; projection_version: number; commit_seq: string }>(
-		"SELECT partition_id, projection_version, commit_seq FROM pim_projection.live_event_log WHERE owner_id = $1 AND topic = $2 ORDER BY stream_seq DESC LIMIT 1",
-		[ownerId, topic],
-	);
-	const row = rows[0];
-	return row ? serializeCursor({ partitionId: row.partition_id as PartitionId, projectionVersion: row.projection_version, commitSeq: BigInt(row.commit_seq) }) : null;
-}
+const formatCursor = (row: CursorRow): string | null =>
+	row ? serializeCursor({ partitionId: row.partition_id as PartitionId, projectionVersion: row.projection_version, commitSeq: BigInt(row.commit_seq) }) : null;
 
 /** The newest `limit` messages of a chat or coding thread (older than `before`, a position), oldest first. */
 export function transcriptPage(pool: Pool, ownerId: string, id: string, options: { kind?: "chat" | "coding"; before?: string | null; limit?: number } = {}): Promise<TranscriptPage> {
 	const kind = options.kind ?? "chat";
 	const limit = clamp(options.limit);
+	const topic = kind === "chat" ? chatTopic(id) : codingTopic(id);
 	return withOwner(
 		pool,
 		ownerId,
 		async (client) => {
-			const { rows } = await client.query(
-				`SELECT message, partial, ui_state, position FROM pim_projection.chat_transcript_projection
-				 WHERE owner_id = $1 AND stream_kind = $2 AND chat_id = $3 AND ($4::bigint IS NULL OR position < $4::bigint)
-				 ORDER BY position DESC LIMIT $5`,
-				[ownerId, kind, id, options.before ?? null, limit + 1],
+			type Row = { message: TranscriptMessage; partial: boolean; ui_state: Record<string, unknown>; position: string };
+			const { rows } = await client.query<{ rows: Row[]; queue: unknown[] | null; cursor: CursorRow }>(
+				`WITH page_rows AS (
+					SELECT message, partial, ui_state, position
+					FROM pim_projection.chat_transcript_projection
+					WHERE owner_id = $1 AND stream_kind = $2 AND chat_id = $3 AND ($4::bigint IS NULL OR position < $4::bigint)
+					ORDER BY position DESC
+					LIMIT $5
+				),
+				queue_row AS (
+					SELECT queue
+					FROM pim_projection.sidebar_session_projection
+					WHERE $2 = 'chat' AND owner_id = $1 AND chat_id = $3
+					LIMIT 1
+				),
+				cursor_row AS (
+					SELECT partition_id, projection_version, commit_seq
+					FROM pim_projection.live_event_log
+					WHERE owner_id = $1 AND topic = $6
+					ORDER BY stream_seq DESC
+					LIMIT 1
+				)
+				SELECT
+					coalesce(
+						(SELECT json_agg(json_build_object('message', message, 'partial', partial, 'ui_state', ui_state, 'position', position::text) ORDER BY position DESC) FROM page_rows),
+						'[]'::json
+					) AS rows,
+					(SELECT queue FROM queue_row) AS queue,
+					(SELECT json_build_object('partition_id', partition_id, 'projection_version', projection_version, 'commit_seq', commit_seq::text) FROM cursor_row) AS cursor`,
+				[ownerId, kind, id, options.before ?? null, limit + 1, topic],
 			);
-			const more = rows.length > limit;
-			const page = rows.slice(0, limit).reverse();
-			const queued = kind === "chat" ? (await client.query("SELECT queue FROM pim_projection.sidebar_session_projection WHERE owner_id = $1 AND chat_id = $2", [ownerId, id])).rows[0]?.queue : undefined;
+			const result = rows[0];
+			const fetched = result?.rows ?? [];
+			const more = fetched.length > limit;
+			const page = fetched.slice(0, limit).reverse();
 			return {
-				messages: page.map((row) => ({ ...(row.message as TranscriptMessage), partial: row.partial as boolean, uiState: row.ui_state as Record<string, unknown> })),
+				messages: page.map((row) => ({ ...row.message, partial: row.partial, uiState: row.ui_state })),
 				nextBefore: more ? String(page[0]!.position) : null,
-				queue: (queued as unknown[] | undefined) ?? [],
-				liveCursor: await liveCursor(client, ownerId, kind === "chat" ? chatTopic(id) : codingTopic(id)),
+				queue: result?.queue ?? [],
+				liveCursor: formatCursor(result?.cursor ?? null),
 			};
 		},
 		{ snapshot: true },
@@ -73,28 +96,58 @@ export function transcriptPage(pool: Pool, ownerId: string, id: string, options:
 /** The most recently active chats and coding threads, with the sidebar topic's cursor. */
 export function sidebarPage(pool: Pool, ownerId: string, options: { after?: string | null; limit?: number } = {}): Promise<SidebarPage> {
 	const limit = clamp(options.limit);
+	const includeCoding = !options.after;
 	const [afterAt, afterId] = options.after ? [Number(options.after.slice(0, options.after.indexOf(":"))), options.after.slice(options.after.indexOf(":") + 1)] : [null, null];
 	return withOwner(
 		pool,
 		ownerId,
 		async (client) => {
-			const sessions = await client.query(
-				`SELECT chat_id, title, busy, unread, stalled, updated_at, summary FROM pim_projection.sidebar_session_projection
-				 WHERE owner_id = $1 AND ($2::bigint IS NULL OR (updated_at, chat_id) < ($2::bigint, $3::text))
-				 ORDER BY updated_at DESC, chat_id DESC LIMIT $4`,
-				[ownerId, afterAt, afterId, limit + 1],
+			type SessionRow = { chat_id: string; title: string | null; busy: boolean; unread: boolean; stalled: boolean; updated_at: string; summary: unknown };
+			type CodingRow = { thread_id: string; title: string | null; harness: string | null; state: string; running: boolean; unread: boolean; updated_at: string; summary: unknown };
+			const { rows } = await client.query<{ sessions: SessionRow[]; coding: CodingRow[]; cursor: CursorRow }>(
+				`WITH session_rows AS (
+					SELECT chat_id, title, busy, unread, stalled, updated_at, summary
+					FROM pim_projection.sidebar_session_projection
+					WHERE owner_id = $1 AND ($2::bigint IS NULL OR (updated_at, chat_id) < ($2::bigint, $3::text))
+					ORDER BY updated_at DESC, chat_id DESC
+					LIMIT $4
+				),
+				coding_rows AS (
+					SELECT thread_id, title, harness, state, running, unread, updated_at, summary
+					FROM pim_projection.coding_thread_projection
+					WHERE $5::boolean AND owner_id = $1
+					ORDER BY updated_at DESC, thread_id DESC
+					LIMIT $6
+				),
+				cursor_row AS (
+					SELECT partition_id, projection_version, commit_seq
+					FROM pim_projection.live_event_log
+					WHERE owner_id = $1 AND topic = $7
+					ORDER BY stream_seq DESC
+					LIMIT 1
+				)
+				SELECT
+					coalesce(
+						(SELECT json_agg(json_build_object('chat_id', chat_id, 'title', title, 'busy', busy, 'unread', unread, 'stalled', stalled, 'updated_at', updated_at::text, 'summary', summary) ORDER BY updated_at DESC, chat_id DESC) FROM session_rows),
+						'[]'::json
+					) AS sessions,
+					coalesce(
+						(SELECT json_agg(json_build_object('thread_id', thread_id, 'title', title, 'harness', harness, 'state', state, 'running', running, 'unread', unread, 'updated_at', updated_at::text, 'summary', summary) ORDER BY updated_at DESC, thread_id DESC) FROM coding_rows),
+						'[]'::json
+					) AS coding,
+					(SELECT json_build_object('partition_id', partition_id, 'projection_version', projection_version, 'commit_seq', commit_seq::text) FROM cursor_row) AS cursor`,
+				[ownerId, afterAt, afterId, limit + 1, includeCoding, limit, SIDEBAR_TOPIC],
 			);
-			const more = sessions.rows.length > limit;
-			const shown = sessions.rows.slice(0, limit);
-			const coding = options.after
-				? { rows: [] }
-				: await client.query("SELECT thread_id, title, harness, state, running, unread, updated_at, summary FROM pim_projection.coding_thread_projection WHERE owner_id = $1 ORDER BY updated_at DESC, thread_id DESC LIMIT $2", [ownerId, limit]);
+			const result = rows[0];
+			const allSessions = result?.sessions ?? [];
+			const more = allSessions.length > limit;
+			const shown = allSessions.slice(0, limit);
 			const last = shown.at(-1);
 			return {
 				sessions: shown.map((row) => ({ chatId: row.chat_id, title: row.title, busy: row.busy, unread: row.unread, stalled: row.stalled, updatedAt: Number(row.updated_at), summary: row.summary })),
-				coding: coding.rows.map((row) => ({ threadId: row.thread_id, title: row.title, harness: row.harness, state: row.state, running: row.running, unread: row.unread, updatedAt: Number(row.updated_at), summary: row.summary })),
+				coding: (result?.coding ?? []).map((row) => ({ threadId: row.thread_id, title: row.title, harness: row.harness, state: row.state, running: row.running, unread: row.unread, updatedAt: Number(row.updated_at), summary: row.summary })),
 				nextAfter: more && last ? `${last.updated_at}:${last.chat_id}` : null,
-				liveCursor: await liveCursor(client, ownerId, SIDEBAR_TOPIC),
+				liveCursor: formatCursor(result?.cursor ?? null),
 			};
 		},
 		{ snapshot: true },

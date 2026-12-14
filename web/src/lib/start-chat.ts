@@ -3,9 +3,15 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { type ModelInfo, pim, type UserContent } from "~/lib/pim-api";
+import {
+  type ModelInfo,
+  pim,
+  type Session,
+  type UserContent,
+} from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
-import { sessionsQuery } from "~/lib/queries";
+import { agentsQuery, sessionsQuery } from "~/lib/queries";
+import { serverGeneration } from "~/lib/server-capabilities";
 
 /**
  * Starts a chat with an agent (your default agent when `agent` is undefined)
@@ -29,6 +35,74 @@ export function useStartChat(
   const start = async (content: UserContent) => {
     setStarting(true);
     try {
+      // On Pim v2, generate the chat UUID client-side so we navigate into the new chat in 0ms
+      // (showing the message and Thinking indicator immediately) while POST /api/sessions,
+      // model/thinking selection, and POST /messages run in order behind it.
+      if (
+        serverGeneration() === "v2" &&
+        typeof crypto !== "undefined" &&
+        typeof crypto.randomUUID === "function"
+      ) {
+        const id = crypto.randomUUID();
+        const now = Date.now();
+        const agentRow = queryClient
+          .getQueryData(agentsQuery().queryKey)
+          ?.find((a) => a.id === agent);
+        const optimistic: Session = {
+          id,
+          title: null,
+          createdAt: now,
+          updatedAt: now,
+          responseAt: null,
+          busy: true,
+          unread: false,
+          ...(project ? { projectId: project } : {}),
+          ...(agentRow
+            ? {
+                agent: {
+                  id: agentRow.id,
+                  name: agentRow.name,
+                },
+              }
+            : {}),
+        };
+        queryClient.setQueryData(sessionsQuery().queryKey, (sessions) =>
+          sessions ? [optimistic, ...sessions] : [optimistic],
+        );
+        pimClient.open(id, { knownEmpty: true });
+        const ready = (async () => {
+          const session = await pim.createSession({
+            id,
+            ...(agent && { agent }),
+            ...(project && { projectId: project }),
+          });
+          if (project) session.projectId = project;
+          if (model || thinkingLevel) {
+            await Promise.all([
+              model ? pim.chooseSessionModel(session.id, model) : undefined,
+              thinkingLevel
+                ? pim.chooseSessionThinking(session.id, thinkingLevel)
+                : undefined,
+            ]);
+          }
+          queryClient.setQueryData(sessionsQuery().queryKey, (sessions) =>
+            sessions
+              ? sessions.map((s) => (s.id === id ? { ...s, ...session } : s))
+              : [session],
+          );
+          void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        })();
+        await Promise.all([
+          navigate({
+            to: "/chat/$sessionId",
+            params: { sessionId: id },
+            replace: true,
+          }),
+          pimClient.send(content, { waitFor: ready }),
+        ]);
+        return;
+      }
+
       const session = await pim.createSession({
         ...(agent && { agent }),
         ...(project && { projectId: project }),
@@ -36,10 +110,14 @@ export function useStartChat(
       if (project) {
         session.projectId = project;
       }
-      // Chosen before the first message goes, so its first turn already runs on it.
-      if (model) await pim.chooseSessionModel(session.id, model);
-      if (thinkingLevel) {
-        await pim.chooseSessionThinking(session.id, thinkingLevel);
+      // Chosen before the first message goes, so its first turn already runs on it (in parallel when both are set).
+      if (model || thinkingLevel) {
+        await Promise.all([
+          model ? pim.chooseSessionModel(session.id, model) : undefined,
+          thinkingLevel
+            ? pim.chooseSessionThinking(session.id, thinkingLevel)
+            : undefined,
+        ]);
       }
       // The chat's page finds the chat in the list at once, rather than
       // fetching the list, which sending's own refresh of it would cancel.

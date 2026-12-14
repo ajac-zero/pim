@@ -8,6 +8,8 @@ import {
 import type { Session } from "~/lib/pim-api";
 import type { StreamState } from "~/lib/pim-view";
 import { EMPTY_STREAM } from "~/lib/pim-view";
+import { consumeProbedSidebarPage } from "~/lib/server-capabilities";
+import { loadCachedChat, saveCachedChat } from "~/lib/v2-cache";
 import {
   applyBusy,
   applyMessage,
@@ -29,6 +31,9 @@ import {
 const CHAT_PAGE = 100;
 const SIDEBAR_PAGE = 50;
 const SIDEBAR_MAX = 300;
+const WARM_INTERVAL_MS = 30_000;
+const CHAT_CACHE_MAX = 25;
+const PREFETCH_CONCURRENCY = 2;
 
 type Fetch = typeof fetch;
 
@@ -71,10 +76,14 @@ export async function fetchSidebarFirst(fetchImpl: Fetch = fetch): Promise<{
   liveCursor: string | null;
   rest: Promise<Session[]>;
 }> {
-  const first = await getJson<SidebarPage>(
-    `/api/snapshot/sidebar?limit=${SIDEBAR_PAGE}`,
-    fetchImpl,
-  );
+  const probed =
+    fetchImpl === fetch ? consumeProbedSidebarPage<SidebarPage>() : null;
+  const first =
+    probed ??
+    (await getJson<SidebarPage>(
+      `/api/snapshot/sidebar?limit=${SIDEBAR_PAGE}`,
+      fetchImpl,
+    ));
   const collectRest = async (): Promise<Session[]> => {
     const rows = [...first.sessions];
     let after = first.nextAfter;
@@ -145,7 +154,7 @@ type ChatPage = {
 
 export type V2Handlers = {
   /** Reads the sidebar's snapshot into the app's lists; resolves with the cursor to follow it from and the chats it holds, which say which are at work. `rest`, when given, is the snapshot's older pages still loading: they seed which chats are at work when they arrive, without holding the subscription up. */
-  loadSidebar(): Promise<{
+  loadSidebar(reason?: "initial" | "required"): Promise<{
     liveCursor: string | null;
     sessions: readonly Pick<Session, "id" | "busy">[];
     rest?: Promise<readonly Pick<Session, "id" | "busy">[]>;
@@ -179,9 +188,24 @@ export class V2Link {
     /** The lines said of the work, by tool call: they are not in any message, so a stream drawn again from the messages is given them again. */
     lines: Record<string, string>;
     nextBefore: string | null;
+    liveCursor: string | null;
     stream: StreamState;
   } | null = null;
   #sidebar = false;
+  #sidebarCursor: string | null = null;
+  readonly #persistCache: boolean;
+  /** Recent chat snapshots + cursors held in memory for 0ms switching and hover prewarming. */
+  readonly #chatCache = new Map<
+    string,
+    {
+      messages: V2Message[];
+      queue: V2Queued[];
+      nextBefore: string | null;
+      liveCursor: string | null;
+    }
+  >();
+  readonly #warming = new Map<string, Promise<ChatPage | null>>();
+  readonly #warmedAt = new Map<string, number>();
   /** Which chats the sidebar last said are at work. A chat's own messages can't say so while a long tool call writes nothing, so every view of a chat is settled by this. */
   readonly #busy = new Map<string, boolean>();
   /** Chats whose busy state a live summary said since this snapshot began: older pages still loading must not overwrite them. */
@@ -198,10 +222,13 @@ export class V2Link {
     onConnection?: (connected: boolean) => void;
     openSocket?: () => LiveSocket;
     fetch?: Fetch;
+    /** When true, persist recent chat snapshots + cursors to IndexedDB across reloads. */
+    persistCache?: boolean;
   }) {
     this.#handlers = options.handlers;
     this.#onChat = options.onChat;
     this.#fetch = options.fetch ?? ((...args) => fetch(...args));
+    this.#persistCache = options.persistCache ?? false;
     this.#live = new LiveClient({
       openSocket:
         options.openSocket ??
@@ -209,7 +236,7 @@ export class V2Link {
           new WebSocket(
             `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`,
           ) as unknown as LiveSocket),
-      loadSnapshot: (topic) => this.#snapshot(topic),
+      loadSnapshot: (topic, reason) => this.#snapshot(topic, reason),
       onUpdate: (update) => this.#update(update),
       onNotice: ({ kind, data }) => {
         // What the agent is doing now, in a few words, for the tool calls of its latest step: only the chat on screen shows it.
@@ -245,6 +272,11 @@ export class V2Link {
     return this.#live.connected;
   }
 
+  /** The newest cursor applied to the sidebar topic, for persisting beside cached sidebar rows. */
+  get sidebarCursor(): string | null {
+    return this.#sidebarCursor;
+  }
+
   /** Follows this chat (null: none) and, while the app is open, the sidebar. */
   followChat(id: string | null): void {
     this.#chat = id
@@ -254,10 +286,87 @@ export class V2Link {
           queue: [],
           lines: {},
           nextBefore: null,
+          liveCursor: null,
           stream: EMPTY_STREAM,
         }
       : null;
     this.#follow();
+  }
+
+  /** Prefetches a chat's snapshot ahead of opening it (hover/preload), coalesced and bounded. */
+  warmChat(id: string): void {
+    if (this.#chat?.id === id) return;
+    const now = Date.now();
+    if (now - (this.#warmedAt.get(id) ?? 0) < WARM_INTERVAL_MS) return;
+    if (this.#warming.has(id)) return;
+    this.#warmedAt.set(id, now);
+    const pending = getJson<ChatPage>(
+      `/api/snapshot/chat/${encodeURIComponent(id)}?limit=${CHAT_PAGE}`,
+      this.#fetch,
+    )
+      .then((page) => {
+        this.#rememberChat(id, {
+          messages: page.messages,
+          queue: page.queue ?? [],
+          nextBefore: page.nextBefore,
+          liveCursor: page.liveCursor,
+        });
+        return page;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this.#warming.get(id) === pending) this.#warming.delete(id);
+      });
+    this.#warming.set(id, pending);
+  }
+
+  /** Gently prefetches a short list of recent chats in the background with bounded concurrency. */
+  warmChats(ids: readonly string[]): void {
+    const queue = ids.filter(
+      (id) =>
+        id !== this.#chat?.id &&
+        !this.#chatCache.has(id) &&
+        !this.#warming.has(id),
+    );
+    let index = 0;
+    const worker = async () => {
+      while (index < queue.length) {
+        const id = queue[index++];
+        if (!id) break;
+        this.warmChat(id);
+        await this.#warming.get(id);
+      }
+    };
+    for (let i = 0; i < Math.min(PREFETCH_CONCURRENCY, queue.length); i++) {
+      void worker();
+    }
+  }
+
+  /** Drops all cached chat snapshots and cursors held in memory. */
+  clearCache(): void {
+    this.#chatCache.clear();
+    this.#warming.clear();
+    this.#warmedAt.clear();
+  }
+
+  #rememberChat(
+    id: string,
+    entry: {
+      messages: V2Message[];
+      queue: V2Queued[];
+      nextBefore: string | null;
+      liveCursor: string | null;
+    },
+  ): void {
+    this.#chatCache.delete(id);
+    this.#chatCache.set(id, entry);
+    if (this.#chatCache.size > CHAT_CACHE_MAX) {
+      const [oldest] = this.#chatCache.keys();
+      if (oldest !== undefined) this.#chatCache.delete(oldest);
+    }
+    if (this.#persistCache) {
+      void saveCachedChat(id, entry);
+    }
   }
 
   followSidebar(on: boolean): void {
@@ -283,9 +392,14 @@ export class V2Link {
     return this.#live.say(kind, data);
   }
 
-  async #snapshot(topic: string): Promise<{ liveCursor: string | null }> {
+  async #snapshot(
+    topic: string,
+    reason: "initial" | "required" = "initial",
+  ): Promise<{ liveCursor: string | null }> {
     if (topic === "sidebar") {
-      const { liveCursor, sessions, rest } = await this.#handlers.loadSidebar();
+      const { liveCursor, sessions, rest } =
+        await this.#handlers.loadSidebar(reason);
+      this.#sidebarCursor = liveCursor;
       this.#busyFromLive.clear();
       this.#seedBusy(sessions);
       if (rest) {
@@ -300,10 +414,40 @@ export class V2Link {
     }
     const chat = this.#chat;
     const id = topic.slice("chat:".length);
-    const page = await getJson<ChatPage>(
-      `/api/snapshot/chat/${encodeURIComponent(id)}?limit=${CHAT_PAGE}`,
-      this.#fetch,
-    );
+    // Cursor-first hydration: when we already have a snapshot + liveCursor in memory (from hover
+    // warming or a recent visit) or IndexedDB, paint immediately in 0ms and let the WebSocket
+    // replay only missed deltas. If the server says snapshot_required, reason === "required"
+    // bypasses the cache and fetches a fresh snapshot.
+    if (reason !== "required") {
+      const cached =
+        this.#chatCache.get(id) ??
+        (this.#persistCache ? await loadCachedChat(id) : null);
+      if (cached?.liveCursor) {
+        if (!chat || this.#chat !== chat || chat.id !== id) {
+          return { liveCursor: cached.liveCursor };
+        }
+        chat.messages = cached.messages;
+        chat.queue = cached.queue;
+        chat.nextBefore = cached.nextBefore;
+        chat.liveCursor = cached.liveCursor;
+        chat.stream = this.#drawn(chat);
+        this.#publish();
+        return { liveCursor: cached.liveCursor };
+      }
+    }
+    const inflight = reason !== "required" ? this.#warming.get(id) : undefined;
+    const page =
+      (inflight ? await inflight : null) ??
+      (await getJson<ChatPage>(
+        `/api/snapshot/chat/${encodeURIComponent(id)}?limit=${CHAT_PAGE}`,
+        this.#fetch,
+      ));
+    this.#rememberChat(id, {
+      messages: page.messages,
+      queue: page.queue ?? [],
+      nextBefore: page.nextBefore,
+      liveCursor: page.liveCursor,
+    });
     // Opened another chat while this one loaded: it is not on screen.
     if (!chat || this.#chat !== chat || chat.id !== id) {
       return { liveCursor: page.liveCursor };
@@ -311,6 +455,7 @@ export class V2Link {
     chat.messages = page.messages;
     chat.queue = page.queue ?? [];
     chat.nextBefore = page.nextBefore;
+    chat.liveCursor = page.liveCursor;
     chat.stream = this.#drawn(chat);
     this.#publish();
     return { liveCursor: page.liveCursor };
@@ -411,6 +556,7 @@ export class V2Link {
           const row = event.data as SidebarRow;
           this.#busy.set(row.chatId, row.busy);
           this.#busyFromLive.add(row.chatId);
+          this.#sidebarCursor = update.cursor;
           this.#handlers.onSidebarSummary(row);
           const chat = this.#chat;
           // The sidebar says whether the chat on screen is at work.
@@ -422,6 +568,8 @@ export class V2Link {
           const chatId = (event.data as { chatId: string }).chatId;
           this.#busy.delete(chatId);
           this.#busyFromLive.add(chatId);
+          this.#sidebarCursor = update.cursor;
+          this.#chatCache.delete(chatId);
           this.#handlers.onSidebarDeleted?.(chatId);
         } else if (event.kind === "coding.summary") {
           this.#handlers.onCodingSummary();
@@ -456,6 +604,16 @@ export class V2Link {
         }
         chat.stream = applyMessage(chat.stream, m);
       }
+    }
+    const open = this.#chat;
+    if (open && update.topic === `chat:${open.id}`) {
+      open.liveCursor = update.cursor;
+      this.#rememberChat(open.id, {
+        messages: open.messages,
+        queue: open.queue,
+        nextBefore: open.nextBefore,
+        liveCursor: open.liveCursor,
+      });
     }
     this.#publish();
   }

@@ -933,4 +933,84 @@ describe("opening a chat before the server's generation is known", () => {
     ]);
     expect(client.getState()).toMatchObject({ session: "c1", loaded: true });
   });
+
+  it("prewarms a chat on v2, opens it in 0ms from liveCursor without a duplicate HTTP fetch, and bypasses cache on snapshot_required", async () => {
+    setServerGeneration("v2");
+    const { fetchImpl, requests } = server({
+      c1: { messages: [user(1, "one")], nextBefore: null, liveCursor: at(1) },
+      c2: { messages: [user(2, "two")], nextBefore: null, liveCursor: at(2) },
+    });
+    vi.stubGlobal("fetch", fetchImpl);
+    const client = new PimClient();
+    client.open("c1");
+    await flush();
+    const socket = LiveSocket.at(0);
+    socket.open();
+    expect(requests).toEqual(["/api/snapshot/chat/c1?limit=100"]);
+
+    // Hover-warming c2 prefetches it ahead of clicking.
+    client.warm("c2");
+    await flush();
+    expect(requests).toEqual([
+      "/api/snapshot/chat/c1?limit=100",
+      "/api/snapshot/chat/c2?limit=100",
+    ]);
+
+    // Opening c2 uses the warmed snapshot + liveCursor immediately with zero extra HTTP fetch.
+    client.open("c2");
+    await flush();
+    expect(requests).toHaveLength(2);
+    expect(client.getState()).toMatchObject({ session: "c2", loaded: true });
+    expect(client.getState().view.entries).toHaveLength(1);
+    expect(socket.subs.at(-1)).toEqual({
+      type: "subscribe",
+      topic: "chat:c2",
+      cursor: at(2),
+    });
+
+    // If Live reports snapshot_required (e.g. cursor expired), the cache is bypassed for a fresh snapshot.
+    socket.say({
+      type: "snapshot_required",
+      topic: "chat:c2",
+      reason: "expired",
+    });
+    await flush();
+    expect(requests).toEqual([
+      "/api/snapshot/chat/c1?limit=100",
+      "/api/snapshot/chat/c2?limit=100",
+      "/api/snapshot/chat/c2?limit=100",
+    ]);
+  });
+
+  it("does not open a v1 socket or flip to Connecting when sending a message on a newly started v2 chat", async () => {
+    setServerGeneration("v2");
+    const { fetchImpl } = server({
+      "new-1": { messages: [], nextBefore: null, liveCursor: null },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/messages") && init?.method === "POST") {
+          return {
+            ok: true,
+            status: 202,
+            json: async () => ({ ok: true }),
+          } as Response;
+        }
+        return fetchImpl(input);
+      }),
+    );
+    const client = new PimClient();
+    client.open("new-1", { knownEmpty: true });
+    await flush();
+    const socket = LiveSocket.at(0);
+    socket.open();
+    expect(client.getState().connection).toBe("open");
+
+    await client.send("hello");
+    // Only the single v2 /api/ws socket was ever opened — never a v1 /api/ws?session=... socket.
+    expect(LiveSocket.all.map((s) => s.url)).toEqual(["ws://pim.test/api/ws"]);
+    expect(client.getState().connection).toBe("open");
+  });
 });

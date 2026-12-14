@@ -34,7 +34,8 @@ export const coreRoutes: Route[] = [
 	// ---- chats ("sessions" in the API) ----
 	route("POST", "/api/sessions", async ({ app, principal, json }) => {
 		const b = await json();
-		return ok({ id: await app.conversations.create(await principal(), { agentId: b.agentId ?? b.agent, title: b.title, projectId: b.projectId }) }, 201);
+		const id = typeof b.id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b.id) ? b.id : undefined;
+		return ok({ id: await app.conversations.create(await principal(), { ...(id ? { id } : {}), agentId: b.agentId ?? b.agent, title: b.title, projectId: b.projectId }) }, 201);
 	}),
 	route("GET", "/api/sessions/:id", async ({ app, principal, params }) => ok(await app.conversations.get((await principal()).ownerId, params[0]!))),
 	route("GET", "/api/sessions/:id/pending", async ({ app, principal, params }) => ok({ commands: await app.conversations.pending((await principal()).ownerId, params[0]!) })),

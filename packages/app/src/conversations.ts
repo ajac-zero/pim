@@ -282,7 +282,7 @@ export class Conversations {
 			const { rows } = await tx.query("SELECT * FROM pim_app.conversations WHERE public_chat_id = $1 AND deleted_at IS NULL", [chatId]);
 			if (!rows[0]) throw new NotFoundError("No such chat");
 			const r = rows[0];
-			return { id: r.public_chat_id as string, partitionId: r.partition_id as string, conversationId: Number(r.conversation_id), kind: r.kind as string, forkedFrom: r.forked_from as string | null, continuedFrom: r.continued_from as string | null, continuedTo: r.continued_to as string | null, done: r.archived_at !== null, archived: r.archived_at !== null };
+			return { id: r.public_chat_id as string, partitionId: r.partition_id as string, conversationId: Number(r.conversation_id), kind: r.kind as string, tags: (r.tags as string[] | null) ?? [], forkedFrom: r.forked_from as string | null, continuedFrom: r.continued_from as string | null, continuedTo: r.continued_to as string | null, done: r.archived_at !== null, archived: r.archived_at !== null };
 		});
 	}
 
@@ -296,7 +296,7 @@ export class Conversations {
 			const from = await requireChat(tx, chatId);
 			if (from.continued_to) return from.continued_to as string;
 			const id = await createChat(tx, p.ownerId, { agentId: from.agent_id, ...(from.ephemeral_agent ? { ephemeralAgent: from.ephemeral_agent, kind: "task" } : {}), title: from.title, summary, summaryOf: chatId, continuedFrom: chatId });
-			await tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1", [id, from.project_id]);
+			await tx.query("UPDATE pim_app.conversations SET tags = $2::text[] WHERE public_chat_id = $1", [id, from.tags ?? []]);
 			await tx.query("UPDATE pim_app.conversations SET continued_to = $2, archived_at = coalesce(archived_at, now()) WHERE public_chat_id = $1", [chatId, id]);
 			// The Runner carries the summary into the new chat's first turn.
 			const commandId = `handoff:${chatId}`;

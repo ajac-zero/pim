@@ -450,6 +450,11 @@ const translations = {
     noChatsYet: "No chats yet.",
     noRecentChats: "No recent chats.",
     noChatsNeedYou: "No chats are waiting for you.",
+    tags: "Tags",
+    noTaggedChats:
+      "No tagged chats yet. Add tags from a chat's menu (use / to nest).",
+    addTagPlaceholder: "Add tag (e.g. Work/Q4)…",
+    newChatWithTag: "New chat tagged {tag}",
     closeSearch: "Close search",
     today: "Today",
     yesterday: "Yesterday",
@@ -2657,6 +2662,11 @@ const translations = {
     noChatsYet: "Aún no hay chats.",
     noRecentChats: "No hay chats recientes.",
     noChatsNeedYou: "Ningún chat espera tu respuesta.",
+    tags: "Etiquetas",
+    noTaggedChats:
+      "Aún no hay chats etiquetados. Agrega etiquetas desde el menú de un chat (usa / para anidar).",
+    addTagPlaceholder: "Agregar etiqueta (ej. Trabajo/Q4)…",
+    newChatWithTag: "Nuevo chat con etiqueta {tag}",
     closeSearch: "Cerrar la búsqueda",
     today: "Hoy",
     yesterday: "Ayer",

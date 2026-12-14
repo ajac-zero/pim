@@ -7,7 +7,7 @@ import { type Reply, type Route, route } from "@pim/app/http";
 import { accountRoutes } from "./chat-account.ts";
 import { fileRoutes } from "./chat-files.ts";
 import { memoryRoutes } from "./chat-memory.ts";
-import { projectRoutes } from "./projects.ts";
+import { tagRoutes } from "./tags.ts";
 import { sessionRoutes } from "./chat-sessions.ts";
 import { triggerRoutes } from "./chat-triggers.ts";
 
@@ -34,7 +34,7 @@ function diagramPage(origin: string): Reply {
 export const chatRoutes: Route[] = [
 	...accountRoutes(),
 	...sessionRoutes(),
-	...projectRoutes(),
+	...tagRoutes(),
 	...memoryRoutes(),
 	...fileRoutes(),
 	...triggerRoutes(),

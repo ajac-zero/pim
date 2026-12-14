@@ -25,9 +25,10 @@ import { serverGeneration } from "~/lib/server-capabilities";
 export function useStartChat(
   agent: string | undefined,
   model?: Pick<ModelInfo, "provider" | "id"> | null,
-  project?: string,
+  tag?: string,
   thinkingLevel?: ThinkingLevel | null,
 ) {
+  const initialTags = tag ? [tag] : undefined;
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [starting, setStarting] = useState(false);
@@ -56,7 +57,7 @@ export function useStartChat(
           responseAt: null,
           busy: true,
           unread: false,
-          ...(project ? { projectId: project } : {}),
+          ...(initialTags ? { tags: initialTags } : {}),
           ...(agentRow
             ? {
                 agent: {
@@ -74,9 +75,9 @@ export function useStartChat(
           const session = await pim.createSession({
             id,
             ...(agent && { agent }),
-            ...(project && { projectId: project }),
+            ...(initialTags && { tags: initialTags }),
           });
-          if (project) session.projectId = project;
+          if (initialTags) session.tags = initialTags;
           if (model || thinkingLevel) {
             await Promise.all([
               model ? pim.chooseSessionModel(session.id, model) : undefined,
@@ -105,10 +106,10 @@ export function useStartChat(
 
       const session = await pim.createSession({
         ...(agent && { agent }),
-        ...(project && { projectId: project }),
+        ...(initialTags && { tags: initialTags }),
       });
-      if (project) {
-        session.projectId = project;
+      if (initialTags) {
+        session.tags = initialTags;
       }
       // Chosen before the first message goes, so its first turn already runs on it (in parallel when both are set).
       if (model || thinkingLevel) {
@@ -200,7 +201,7 @@ export const newChatSearch =
   <T extends object>(prev: T) => ({
     ...prev,
     dialog: "new-chat" as const,
-    project: undefined,
+    tag: undefined,
     ...(agent && { agent }),
     ...(prompt && { prompt }),
   });

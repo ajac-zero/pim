@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Authorizer } from "./authz.ts";
 import type { Db, Tx } from "./db.ts";
+import { normalizeTags } from "@pim/shared/tags";
 import { BadRequestError, ConflictError, NotFoundError } from "./errors.ts";
 import { CommandSubmission, type CommandKind } from "@pim/contracts/runtime-seam";
 import type { Quota } from "./quota.ts";
@@ -47,17 +48,45 @@ export class Conversations {
 	}
 
 	/** A new chat starts a new family (partition) with the next id of the tenant-wide sequence. */
-	async create(p: Principal, input: { projectId?: string; agentId?: string; title?: string; kind?: "normal" | "task" | "trigger" | "review" | "visit"; id?: string }): Promise<string> {
+	async create(p: Principal, input: { tags?: unknown; agentId?: string; title?: string; kind?: "normal" | "task" | "trigger" | "review" | "visit"; id?: string }): Promise<string> {
 		await this.authz.enforce(p, "api:write");
+		let tags: string[] | undefined;
+		if (input.tags !== undefined) {
+			try {
+				tags = normalizeTags(input.tags);
+			} catch (err) {
+				throw new BadRequestError((err as Error).message);
+			}
+		}
 		return this.db.owner(p.ownerId, async (tx) => {
 			if (!input.kind || input.kind === "normal") await this.quota?.admitNew(tx, p.ownerId, "sessions");
-			if (input.projectId) {
-				if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.projectId) || !(await tx.query("SELECT id FROM pim_app.projects WHERE id = $1 FOR KEY SHARE", [input.projectId])).rows[0]) throw new NotFoundError("No such folder");
-			}
 			const id = await createChat(tx, p.ownerId, input);
-			if (input.projectId) await tx.query("UPDATE pim_app.conversations SET project_id = $2 WHERE public_chat_id = $1", [id, input.projectId]);
+			if (tags && tags.length > 0) await tx.query("UPDATE pim_app.conversations SET tags = $2::text[] WHERE public_chat_id = $1", [id, tags]);
 			return id;
 		});
+	}
+
+	/** Sets the full list of normalized tags on a chat. */
+	async setTags(p: Principal, chatId: string, rawTags: unknown): Promise<string[]> {
+		await this.authz.enforce(p, "api:write");
+		let tags: string[];
+		try {
+			tags = normalizeTags(rawTags);
+		} catch (err) {
+			throw new BadRequestError((err as Error).message);
+		}
+		await this.db.owner(p.ownerId, async (tx) => {
+			const updated = await tx.query(
+				`UPDATE pim_app.conversations
+				 SET tags = $2::text[],
+				     updated_at = CASE WHEN cardinality($2::text[]) = 0 AND cardinality(tags) > 0 AND archived_at IS NULL THEN now() ELSE updated_at END
+				 WHERE public_chat_id = $1 AND deleted_at IS NULL
+				 RETURNING public_chat_id`,
+				[chatId, tags],
+			);
+			if (!updated.rows[0]) throw new NotFoundError("No such chat");
+		});
+		return tags;
 	}
 
 	/**
@@ -172,20 +201,21 @@ export class Conversations {
 		return this.db.owner(ownerId, async (tx) => {
 			// A chat that has been idle for two weeks is listed as Done, as it was archived in v1, unless it is at work or has a reply not yet read; its next activity lists it again.
 			const { rows } = await tx.query(
-				`SELECT * FROM (SELECT l.*, row_number() OVER (PARTITION BY (l.project_id IS NULL) ORDER BY l.updated_at DESC) AS recent_rank FROM (
-				   SELECT c.public_chat_id, c.project_id, c.title, c.kind, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.continued_from, c.agent_id, c.ephemeral_agent->>'name' AS temporary_agent,
+				`SELECT * FROM (SELECT l.*, row_number() OVER (PARTITION BY (cardinality(l.tags) = 0) ORDER BY l.updated_at DESC) AS recent_rank FROM (
+				   SELECT c.public_chat_id, c.tags, c.title, c.kind, c.created_at, c.updated_at, c.response_at, c.read_at, c.archived_at, c.continued_from, c.agent_id, c.ephemeral_agent->>'name' AS temporary_agent,
 				          t.task_id, t.status AS task_status, t.started_by,
 				          (SELECT count(*)::int FROM pim_app.command_inbox i JOIN pim_app.accepted_commands a ON a.command_id = i.command_id AND a.owner_id = i.owner_id WHERE a.public_chat_id = c.public_chat_id) AS queued
 				   FROM pim_app.conversations c LEFT JOIN pim_app.tasks t ON t.task_chat = c.public_chat_id
 				   WHERE c.deleted_at IS NULL) l
-				 WHERE (l.archived_at IS NOT NULL OR (l.project_id IS NULL AND l.queued = 0 AND l.updated_at < now() - interval '14 days' AND NOT (l.response_at IS NOT NULL AND (l.read_at IS NULL OR l.read_at < l.response_at)))) = $1
-				  ) ranked WHERE ranked.project_id IS NOT NULL OR ranked.recent_rank <= $2 ORDER BY ranked.updated_at DESC`,
+				 WHERE (l.archived_at IS NOT NULL OR (cardinality(l.tags) = 0 AND l.queued = 0 AND l.updated_at < now() - interval '14 days' AND NOT (l.response_at IS NOT NULL AND (l.read_at IS NULL OR l.read_at < l.response_at)))) = $1
+				  ) ranked WHERE cardinality(ranked.tags) > 0 OR ranked.recent_rank <= $2 ORDER BY ranked.updated_at DESC`,
 				[opts.done ?? false, Math.min(opts.limit ?? 100, 200)],
 			);
 			return rows.map((r) => {
-				const done = r.archived_at !== null || (r.project_id === null && r.queued === 0 && r.updated_at < new Date(Date.now() - DONE_AFTER_MS) && !(r.response_at !== null && (r.read_at === null || r.read_at < r.response_at)));
+				const tags = (r.tags as string[] | null) ?? [];
+				const done = r.archived_at !== null || (tags.length === 0 && r.queued === 0 && r.updated_at < new Date(Date.now() - DONE_AFTER_MS) && !(r.response_at !== null && (r.read_at === null || r.read_at < r.response_at)));
 				return {
-					id: r.public_chat_id as string, projectId: r.project_id as string | null, title: r.title as string | null, kind: r.kind as string, createdAt: r.created_at as Date, updatedAt: r.updated_at as Date, responseAt: r.response_at as Date | null,
+					id: r.public_chat_id as string, tags, title: r.title as string | null, kind: r.kind as string, createdAt: r.created_at as Date, updatedAt: r.updated_at as Date, responseAt: r.response_at as Date | null,
 					unread: r.response_at !== null && (r.read_at === null || r.read_at < r.response_at), done, archived: done, busy: r.queued > 0,
 					agent: r.agent_id as string | null, temporaryAgent: r.temporary_agent as string | null, continuedFrom: r.continued_from as string | null,
 					startedBy: r.task_id ? { session: r.started_by as string, task: r.task_id as string, state: r.task_status as string } : null,

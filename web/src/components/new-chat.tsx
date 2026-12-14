@@ -28,13 +28,13 @@ export function NewChatDialog({
   open,
   agent: asked,
   prompt,
-  project,
+  tag,
   onOpenChange,
 }: {
   open: boolean;
   agent?: string;
   prompt?: string;
-  project?: string;
+  tag?: string;
   onOpenChange: (open: boolean) => void;
 }) {
   const { t } = useI18n();
@@ -52,7 +52,7 @@ export function NewChatDialog({
   const { start, starting } = useStartChat(
     agent?.id,
     draftModel.model,
-    project,
+    tag,
     draftModel.thinkingLevel,
   );
   // The model is for this chat alone: the next New chat starts from the default again.

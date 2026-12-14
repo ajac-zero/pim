@@ -93,7 +93,10 @@ export async function fetchSidebarFirst(fetchImpl: Fetch = fetch): Promise<{
     let after = first.nextAfter;
     while (
       after &&
-      rows.filter((row) => !row.summary?.projectId).length < SIDEBAR_MAX
+      rows.filter(
+        (row) =>
+          !(Array.isArray(row.summary?.tags) && row.summary.tags.length > 0),
+      ).length < SIDEBAR_MAX
     ) {
       const page = await getJson<SidebarPage>(
         `/api/snapshot/sidebar?limit=${SIDEBAR_PAGE}&after=${encodeURIComponent(after)}`,

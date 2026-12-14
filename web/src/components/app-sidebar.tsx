@@ -6,7 +6,7 @@ import {
   useSearch,
 } from "@tanstack/react-router";
 import type { ReactNode } from "react";
-import { useId, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AgentIcon, TemporaryAgentIcon } from "~/components/agent-icon";
 import { ChatTags } from "~/components/chat-tags";
@@ -16,10 +16,6 @@ import {
   subthreadTitle,
   useCodingByChat,
 } from "~/components/coding-subthread-row";
-import {
-  ConnectorsSection,
-  TerminalSection,
-} from "~/components/docked-sections";
 import { useI18n } from "~/components/i18n";
 import {
   AlertCircle,
@@ -52,13 +48,7 @@ import {
 } from "~/components/icons";
 import { ProfileMenu } from "~/components/profile-popover";
 import { Shortcut } from "~/components/shortcut";
-import {
-  BotRequests,
-  iconButtonClass,
-  SectionToggle,
-  Tip,
-} from "~/components/sidebar-panels";
-import { SidebarSplit, type SplitSection } from "~/components/sidebar-split";
+import { BotRequests, iconButtonClass, Tip } from "~/components/sidebar-panels";
 import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
@@ -80,7 +70,6 @@ import {
   nestChats,
 } from "~/lib/chat-list";
 import { type CodingThreadSummary, codingThreadsQuery } from "~/lib/coding";
-import { DROP_HIGHLIGHT } from "~/lib/drag-drop";
 import { saveCachedSidebar } from "~/lib/live-cache";
 import { pim, type Session } from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
@@ -94,15 +83,6 @@ import {
   sessionsQuery,
 } from "~/lib/queries";
 import { serverGeneration } from "~/lib/server-capabilities";
-import {
-  dockDragHandle,
-  type SidebarSection,
-  sectionDragHandle,
-  useDockDrop,
-  useSectionDrop,
-  useSectionOpen,
-  useSectionOrder,
-} from "~/lib/sidebar-sections";
 import { newChatSearch } from "~/lib/start-chat";
 import {
   CHAT_DRAG_TYPE,
@@ -210,11 +190,10 @@ export function useNavigationState() {
 }
 
 /**
- * The sidebar on wider screens, the one column of navigation: Pim's mark and
- * the control that hides the sidebar at the top, then your folders and chats
- * (and the Connectors and Terminal you docked), and at the bottom your profile
- * menu beside what opens over the page: Agents, Connectors, the Terminal, the
- * Computer and Settings.
+ * The sidebar on wider screens, focused purely on chats: Pim's mark and the
+ * view filters at the top, a fixed chats list filling the middle, and at the
+ * bottom your profile menu beside icons that open Agents, Connectors, the
+ * Terminal, the Computer and Settings over the page.
  */
 export function AppSidebar({
   onToggleCollapse,
@@ -252,11 +231,7 @@ export function AppSidebar({
             )}
           </div>
         </div>
-        <ChatsPanel
-          awaitingApproval={awaitingApproval}
-          filter={filter}
-          dockable
-        />
+        <ChatsPanel awaitingApproval={awaitingApproval} filter={filter} />
         <SidebarFooter />
       </div>
     </TooltipProvider>
@@ -265,9 +240,8 @@ export function AppSidebar({
 
 /**
  * The sidebar's bottom: your profile menu, then an icon for each of Agents,
- * Connectors, the Terminal, the Computer and Settings, which open over the
- * page. The Connectors and Terminal icons are dragged into the sidebar to
- * dock them there, and a docked one's title is dragged back here to undock it.
+ * Connectors, the Terminal, the Computer and Settings, which open as dialogs
+ * over the page.
  */
 function SidebarFooter() {
   const { t } = useI18n();
@@ -279,7 +253,6 @@ function SidebarFooter() {
     withOthers,
     guestRequests,
   } = useNavigationState();
-  const undock = useDockDrop();
   const link = (
     target: "agents" | "apps" | "terminal" | "computer" | "settings",
     icon: ReactNode,
@@ -299,24 +272,13 @@ function SidebarFooter() {
           "data-[status=active]:bg-sidebar-accent data-[status=active]:text-foreground",
         )}
         aria-label={label}
-        {...(target === "apps"
-          ? dockDragHandle("connectors")
-          : target === "terminal"
-            ? dockDragHandle("terminal")
-            : {})}
       >
         {icon}
       </Link>
     </Tip>
   );
   return (
-    <div
-      className={cn(
-        "mt-auto flex shrink-0 items-center gap-0.5 border-sidebar-border border-t px-3 py-2",
-        undock.over && DROP_HIGHLIGHT,
-      )}
-      {...undock.props}
-    >
+    <div className="mt-auto flex shrink-0 items-center gap-0.5 border-sidebar-border border-t px-3 py-2">
       {account && (
         <ProfileMenu
           account={account}
@@ -470,24 +432,19 @@ function ChatsFilterButtons({
 }
 
 /**
- * Your chats, most recently active first, under dividers by age, below your
- * folders, which keep to a section of their own. Beside the title are
- * Search, which opens a field over the list; Notifications, which lists only
- * the chats that need you (an approval waiting first, then an unread
- * response); and New chat.
+ * Your chats, most recently active first under dividers by age, or switched to
+ * the nested Tags tree or Notifications view. Fixed in the sidebar: always
+ * visible and focused strictly on chats.
  */
 export function ChatsPanel({
   awaitingApproval,
   onNavigate,
   filter,
-  dockable = false,
 }: {
   awaitingApproval: ReadonlySet<string>;
   onNavigate?: () => void;
   /** The filter's state when its buttons are elsewhere, as in the sidebar's top row. */
   filter?: ChatsFilter;
-  /** Whether Connectors and Terminal can be docked here, as they are in the sidebar and not in a drawer's list. */
-  dockable?: boolean;
 }) {
   const { t } = useI18n();
   const { panel } = useSearch({ strict: false });
@@ -522,11 +479,6 @@ export function ChatsPanel({
   const open = current.filter(
     (session) => !session.done && !inactive.includes(session),
   );
-  const listId = useId();
-  // Typing a search, Tags, or Notifications lists chats the person came to see, so they open the list.
-  const expanded = useSectionOpen("chats", !!search || needsYou || byTags);
-  const connectorsOpen = useSectionOpen("connectors");
-  const terminalOpen = useSectionOpen("terminal");
   const flatRow = (session: Session) => (
     <ChatTree
       key={session.id}
@@ -537,155 +489,6 @@ export function ChatsPanel({
       onNavigate={onNavigate}
     />
   );
-
-  const order = useSectionOrder();
-  const sectionDrop = useSectionDrop("chats");
-
-  const chats = (
-    <div
-      className={cn(
-        "flex min-h-0 flex-1 flex-col",
-        sectionDrop.over && DROP_HIGHLIGHT,
-      )}
-      {...sectionDrop.props}
-    >
-      <div
-        className="flex shrink-0 items-center justify-between py-1 pr-3 pl-5"
-        {...sectionDragHandle("chats")}
-      >
-        <SectionToggle
-          section="chats"
-          title={t("chats")}
-          expanded={expanded}
-          controls={listId}
-          attention={
-            attention.some((session) => awaitingApproval.has(session.id))
-              ? "approval"
-              : attention.length > 0
-                ? "unread"
-                : null
-          }
-        />
-        <div className="flex items-center gap-0.5">
-          {!external && (
-            <ChatsFilterButtons
-              state={state}
-              awaitingApproval={awaitingApproval}
-            />
-          )}
-          <SidebarButton
-            label={
-              <>
-                {t("newChat")}
-                <Shortcut keys="⇧O" />
-              </>
-            }
-            ariaLabel={t("newChat")}
-            onClick={newChat}
-            className="size-7"
-          >
-            <ChatNew className="size-4" />
-          </SidebarButton>
-        </div>
-      </div>
-
-      <nav
-        id={listId}
-        hidden={!expanded}
-        aria-label={t("chats")}
-        className="min-h-0 flex-1 overflow-y-auto px-3 py-1 scrollbar-thin [mask-image:linear-gradient(to_bottom,transparent,black_4px,black_calc(100%-12px),transparent)]"
-      >
-        {needsYou ? (
-          <>
-            <BotRequests />
-            {attention.length === 0 ? (
-              <p className="px-2 py-6 text-center text-muted-foreground text-sm">
-                {t("noChatsNeedYou")}
-              </p>
-            ) : (
-              <ul className="space-y-px">{attention.map(flatRow)}</ul>
-            )}
-          </>
-        ) : byTags ? (
-          <ChatTags
-            sessions={current}
-            allSessions={sessions ?? []}
-            searching={!!search}
-            activeId={activeId}
-            awaitingApproval={awaitingApproval}
-            renderChat={flatRow}
-            onNavigate={onNavigate}
-          />
-        ) : (
-          <>
-            {open.length === 0 ? (
-              (doneChats.length + archivedCoding.length + inactive.length ===
-                0 ||
-                !search) && (
-                <p className="px-2 py-6 text-center text-muted-foreground text-sm">
-                  {t(
-                    doneChats.length + archivedCoding.length + inactive.length >
-                      0
-                      ? "noRecentChats"
-                      : search
-                        ? "noChatsMatch"
-                        : "noChatsYet",
-                  )}
-                </p>
-              )
-            ) : (
-              <DatedChats
-                list={open}
-                all={current}
-                activeId={activeId}
-                awaitingApproval={awaitingApproval}
-                onNavigate={onNavigate}
-              />
-            )}
-            {inactive.length > 0 && (
-              <FoldedChats
-                label={t("inactive")}
-                list={inactive}
-                all={current}
-                activeId={activeId}
-                searching={!!search}
-                awaitingApproval={awaitingApproval}
-                onNavigate={onNavigate}
-              />
-            )}
-            {doneChats.length + archivedCoding.length > 0 && (
-              <FoldedChats
-                label={t("doneChats")}
-                list={doneChats}
-                coding={archivedCoding}
-                all={current}
-                activeId={activeId}
-                searching={!!search}
-                awaitingApproval={awaitingApproval}
-                onNavigate={onNavigate}
-              />
-            )}
-          </>
-        )}
-      </nav>
-    </div>
-  );
-  const sections: Record<SidebarSection, Omit<SplitSection, "id">> = {
-    chats: { title: t("chats"), open: expanded, node: chats },
-    connectors: {
-      title: t("connectedApps"),
-      open: connectorsOpen,
-      node: <ConnectorsSection />,
-    },
-    terminal: {
-      title: t("terminal"),
-      open: terminalOpen,
-      node: <TerminalSection />,
-    },
-  };
-  const stack: SplitSection[] = order
-    .filter((id) => dockable || id === "chats")
-    .map((id) => ({ id, ...sections[id] }));
 
   return (
     <TooltipProvider delayDuration={0}>
@@ -716,7 +519,114 @@ export function ChatsPanel({
         </div>
       )}
 
-      <SidebarSplit sections={stack} />
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex shrink-0 items-center justify-between py-1 pr-3 pl-5">
+          <h2 className="min-w-0 font-medium text-muted-foreground text-xs">
+            {needsYou ? t("notifications") : byTags ? t("tags") : t("chats")}
+          </h2>
+          <div className="flex items-center gap-0.5">
+            {!external && (
+              <ChatsFilterButtons
+                state={state}
+                awaitingApproval={awaitingApproval}
+              />
+            )}
+            <SidebarButton
+              label={
+                <>
+                  {t("newChat")}
+                  <Shortcut keys="⇧O" />
+                </>
+              }
+              ariaLabel={t("newChat")}
+              onClick={newChat}
+              className="size-7"
+            >
+              <ChatNew className="size-4" />
+            </SidebarButton>
+          </div>
+        </div>
+
+        <nav
+          aria-label={t("chats")}
+          className="min-h-0 flex-1 overflow-y-auto px-3 py-1 scrollbar-thin [mask-image:linear-gradient(to_bottom,transparent,black_4px,black_calc(100%-12px),transparent)]"
+        >
+          {needsYou ? (
+            <>
+              <BotRequests />
+              {attention.length === 0 ? (
+                <p className="px-2 py-6 text-center text-muted-foreground text-sm">
+                  {t("noChatsNeedYou")}
+                </p>
+              ) : (
+                <ul className="space-y-px">{attention.map(flatRow)}</ul>
+              )}
+            </>
+          ) : byTags ? (
+            <ChatTags
+              sessions={current}
+              allSessions={sessions ?? []}
+              searching={!!search}
+              activeId={activeId}
+              awaitingApproval={awaitingApproval}
+              renderChat={flatRow}
+              onNavigate={onNavigate}
+            />
+          ) : (
+            <>
+              {open.length === 0 ? (
+                (doneChats.length + archivedCoding.length + inactive.length ===
+                  0 ||
+                  !search) && (
+                  <p className="px-2 py-6 text-center text-muted-foreground text-sm">
+                    {t(
+                      doneChats.length +
+                        archivedCoding.length +
+                        inactive.length >
+                        0
+                        ? "noRecentChats"
+                        : search
+                          ? "noChatsMatch"
+                          : "noChatsYet",
+                    )}
+                  </p>
+                )
+              ) : (
+                <DatedChats
+                  list={open}
+                  all={current}
+                  activeId={activeId}
+                  awaitingApproval={awaitingApproval}
+                  onNavigate={onNavigate}
+                />
+              )}
+              {inactive.length > 0 && (
+                <FoldedChats
+                  label={t("inactive")}
+                  list={inactive}
+                  all={current}
+                  activeId={activeId}
+                  searching={!!search}
+                  awaitingApproval={awaitingApproval}
+                  onNavigate={onNavigate}
+                />
+              )}
+              {doneChats.length + archivedCoding.length > 0 && (
+                <FoldedChats
+                  label={t("doneChats")}
+                  list={doneChats}
+                  coding={archivedCoding}
+                  all={current}
+                  activeId={activeId}
+                  searching={!!search}
+                  awaitingApproval={awaitingApproval}
+                  onNavigate={onNavigate}
+                />
+              )}
+            </>
+          )}
+        </nav>
+      </div>
     </TooltipProvider>
   );
 }

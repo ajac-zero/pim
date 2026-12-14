@@ -158,16 +158,10 @@ function TagBranch({
       >
         <button
           type="button"
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-sm transition-colors hover:bg-sidebar-accent group-focus-within/tag:pr-8 group-hover/tag:pr-8"
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-sm transition-colors hover:bg-sidebar-accent"
           aria-expanded={open}
           onClick={() => setTagOpen(node.path, !open)}
         >
-          <ChevronDown
-            className={cn(
-              "size-3.5 shrink-0 text-muted-foreground transition-transform",
-              !open && "-rotate-90",
-            )}
-          />
           <Tag className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="truncate font-medium">{node.name}</span>
           <span className="shrink-0 text-muted-foreground text-xs tabular-nums">
@@ -182,12 +176,22 @@ function TagBranch({
               aria-hidden="true"
             />
           )}
+          <span
+            className="ml-auto shrink-0 transition-[width] group-focus-within/tag:w-6 group-hover/tag:w-6 pointer-coarse:w-6"
+            aria-hidden="true"
+          />
+          <ChevronDown
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground transition-transform",
+              !open && "-rotate-90",
+            )}
+          />
         </button>
         <button
           type="button"
           aria-label={t("newChatWithTag", { tag: node.path })}
           title={t("newChatWithTag", { tag: node.path })}
-          className="-translate-y-1/2 absolute top-1/2 right-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus:opacity-100 group-focus-within/tag:opacity-100 group-hover/tag:opacity-100 pointer-coarse:opacity-100"
+          className="-translate-y-1/2 absolute top-1/2 right-7 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus:opacity-100 group-focus-within/tag:opacity-100 group-hover/tag:opacity-100 pointer-coarse:opacity-100"
           onClick={() => {
             void navigate({
               to: ".",

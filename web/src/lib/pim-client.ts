@@ -514,6 +514,14 @@ export class PimClient {
     if (serverGeneration() === "v2") this.#v2Link().warmChats(sessions);
   }
 
+  /** Drops one deleted chat from local memory and v2 caches immediately. */
+  forgetChat(session: string) {
+    this.#remembered.delete(session);
+    this.#warmed.delete(session);
+    this.#pending.delete(session);
+    this.#v2?.forgetChat(session);
+  }
+
   /** Pim v2: newest cursor applied to the sidebar topic. */
   get sidebarCursor(): string | null {
     return this.#v2?.sidebarCursor ?? null;

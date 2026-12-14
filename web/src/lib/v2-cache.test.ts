@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Session } from "~/lib/pim-api";
 import {
   adoptV2CacheOwner,
+  deleteCachedChat,
   loadCachedChat,
   loadCachedSidebar,
   saveCachedChat,
@@ -78,5 +79,24 @@ describe("v2-cache", () => {
     await wipeV2Cache(store);
     expect(await loadCachedSidebar(store)).toBeNull();
     expect(await store.keys()).toEqual([]);
+  });
+
+  it("deletes a single cached chat and removes it from the index without touching others", async () => {
+    const store = memoryStorage();
+    await adoptV2CacheOwner("alice", store);
+    await saveCachedChat(
+      "c1",
+      { messages: [], queue: [], nextBefore: null, liveCursor: "p:1:1" },
+      store,
+    );
+    await saveCachedChat(
+      "c2",
+      { messages: [], queue: [], nextBefore: null, liveCursor: "p:1:2" },
+      store,
+    );
+
+    await deleteCachedChat("c1", store);
+    expect(await loadCachedChat("c1", store)).toBeNull();
+    expect((await loadCachedChat("c2", store))?.liveCursor).toBe("p:1:2");
   });
 });

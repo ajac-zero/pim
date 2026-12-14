@@ -93,6 +93,7 @@ import {
   projectsQuery,
   sessionsQuery,
 } from "~/lib/queries";
+import { serverGeneration } from "~/lib/server-capabilities";
 import {
   dockDragHandle,
   type SidebarSection,
@@ -103,8 +104,17 @@ import {
   useSectionOrder,
 } from "~/lib/sidebar-sections";
 import { newChatSearch } from "~/lib/start-chat";
-import { CHAT_DRAG_TYPE, pinTab, unpinTab, useTabs } from "~/lib/tabs";
+import {
+  CHAT_DRAG_TYPE,
+  getTabs,
+  pinTab,
+  restoreTabs,
+  type Tab,
+  unpinTab,
+  useTabs,
+} from "~/lib/tabs";
 import { cn } from "~/lib/utils";
+import { saveCachedSidebar } from "~/lib/v2-cache";
 
 type T = ReturnType<typeof useI18n>["t"];
 
@@ -1117,22 +1127,85 @@ function SessionRow({
   const pinned = useTabs().some((tab) => tab.session === session.id);
   // Delete asks twice: the first click turns the item into a confirmation.
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const deleteMutation = useMutation({
+  const deleteMutation = useMutation<
+    { deleted: boolean },
+    Error,
+    void,
+    {
+      previousSessions: Session[] | undefined;
+      previousTabs: Tab[];
+      wasActive: boolean;
+    }
+  >({
     mutationFn: () => pim.deleteSession(session.id),
-    onSuccess: async () => {
+    onMutate: () => {
+      void queryClient.cancelQueries({ queryKey: ["sessions"] });
+      const previousSessions = queryClient.getQueryData<Session[]>([
+        "sessions",
+      ]);
+      const previousTabs = getTabs();
+      const removed = removedIdsForDelete(previousSessions ?? [], session.id);
+      const nextSessions = (previousSessions ?? []).filter(
+        (item) => !removed.has(item.id),
+      );
+      queryClient.setQueryData<Session[]>(["sessions"], nextSessions);
+      const isV2 = serverGeneration() === "v2";
+      for (const id of removed) {
+        pimClient.forgetChat(id);
+        if (isV2) pimClient.handlers.onSidebarDeleted?.(id);
+      }
+      if (isV2 && !pimClient.handlers.onSidebarDeleted) {
+        void saveCachedSidebar({
+          sessions: nextSessions,
+          liveCursor: pimClient.sidebarCursor,
+        });
+      }
       if (pimClient.getState().session === session.id) pimClient.close();
-      // A deleted chat is unpinned; the pinned chat next to it takes its place.
-      const next = unpinTab(session.id);
-      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      // A deleted chat is unpinned; the pinned chat next to it takes its place,
+      // otherwise jump straight to the next most recently active chat at 0ms.
+      const nextTab = unpinTab(session.id);
       if (active) {
-        await navigate(
-          next
-            ? { to: "/chat/$sessionId", params: { sessionId: next } }
-            : { to: "/" },
+        const target = nextSessionAfterDelete(nextSessions, nextTab);
+        void navigate(
+          target
+            ? {
+                to: "/chat/$sessionId",
+                params: { sessionId: target },
+                replace: true,
+              }
+            : { to: "/", replace: true },
         );
       }
+      return { previousSessions, previousTabs, wasActive: active };
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error, _variables, context) => {
+      if (context?.previousSessions !== undefined) {
+        queryClient.setQueryData(["sessions"], context.previousSessions);
+        if (serverGeneration() === "v2") {
+          void saveCachedSidebar({
+            sessions: context.previousSessions,
+            liveCursor: pimClient.sidebarCursor,
+          });
+        }
+      }
+      if (context?.previousTabs) {
+        restoreTabs(context.previousTabs);
+      }
+      if (context?.wasActive) {
+        void navigate({
+          to: "/chat/$sessionId",
+          params: { sessionId: session.id },
+          replace: true,
+        });
+      }
+      toast.error(error.message);
+    },
+    onSettled: () => {
+      // On v2, Live pushes sidebar.deleted over the socket; only v1 needs a list refetch.
+      if (serverGeneration() !== "v2") {
+        void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      }
+    },
   });
 
   if (renaming) {
@@ -1417,7 +1490,7 @@ function SessionRow({
             <span aria-hidden={confirmingDelete}>{t("deleteChat")}</span>
             {/* Slides in over Delete; the second click lands on it. */}
             {confirmingDelete && (
-              <span className="absolute inset-0 flex animate-in items-center gap-2 bg-destructive px-2 text-destructive-foreground duration-300 ease-out slide-in-from-right">
+              <span className="absolute inset-0 flex animate-in items-center gap-2 bg-destructive px-2 text-destructive-foreground duration-150 ease-out slide-in-from-right">
                 <Check className="size-4 text-destructive-foreground" />
                 {t("confirmDeleteChat")}
               </span>
@@ -1427,6 +1500,53 @@ function SessionRow({
       </DropdownMenu>
     </li>
   );
+}
+
+/**
+ * The chat being deleted plus any temporary-agent task chats spawned beneath it
+ * (matching the server's `retireTemporaryChats` cascade).
+ */
+function removedIdsForDelete(
+  sessions: readonly Session[],
+  rootId: string,
+): Set<string> {
+  const removed = new Set<string>([rootId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const s of sessions) {
+      if (
+        !removed.has(s.id) &&
+        s.agent?.temporary &&
+        s.startedBy?.session &&
+        removed.has(s.startedBy.session)
+      ) {
+        removed.add(s.id);
+        grew = true;
+      }
+    }
+  }
+  return removed;
+}
+
+/**
+ * Where to land at 0ms when the open chat is deleted: the adjacent pinned tab if
+ * one remains, otherwise the most recently active remaining chat (preferring
+ * non-Done chats over Done ones), or `undefined` when no chats remain (`/`).
+ */
+function nextSessionAfterDelete(
+  remaining: readonly Session[],
+  nextTab: string | undefined,
+): string | undefined {
+  if (nextTab && remaining.some((s) => s.id === nextTab)) return nextTab;
+  const pickLatest = (list: readonly Session[]) =>
+    list.reduce<Session | undefined>(
+      (latest, s) =>
+        (s.updatedAt ?? 0) > (latest?.updatedAt ?? -1) ? s : latest,
+      undefined,
+    );
+  const activeRemaining = remaining.filter((s) => !s.done);
+  return (pickLatest(activeRemaining) ?? pickLatest(remaining))?.id;
 }
 
 // The Pim logo: an 8×4 pixel wordmark. Size it at whole multiples of 8×4 px

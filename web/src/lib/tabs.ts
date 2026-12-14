@@ -68,6 +68,11 @@ export function unpinTab(session: string): string | undefined {
   return (tabs[index] ?? tabs[index - 1])?.session;
 }
 
+/** Restores a previous tab strip snapshot (for example if an optimistic delete fails). */
+export function restoreTabs(snapshot: readonly Tab[]) {
+  update([...snapshot]);
+}
+
 /** Unpins chats that no longer exist, such as deleted ones. */
 export function pruneTabs(sessions: ReadonlySet<string>) {
   if (tabs.every((tab) => sessions.has(tab.session))) return;

@@ -1077,3 +1077,76 @@ it("says so when no connector is connected, and a docked Terminal opens its dial
     expect(router.state.location.search).toMatchObject({ dialog: "terminal" }),
   );
 });
+
+it("deletes a chat optimistically at 0ms before DELETE resolves, navigates immediately, and rolls back if the request fails", async () => {
+  vi.spyOn(pim, "sessions").mockResolvedValue([chat("second")]);
+  let resolveFirst!: (value: { deleted: boolean }) => void;
+  let rejectSecond!: (error: Error) => void;
+  const del = vi
+    .spyOn(pim, "deleteSession")
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSecond = reject;
+        }),
+    );
+
+  const { router } = setup({
+    sessions: [
+      chat("first", { updatedAt: now }),
+      chat("second", { updatedAt: now - 1_000 }),
+      chat("temp-child", {
+        updatedAt: now - 500,
+        agent: { id: "temporary", name: "Scout", temporary: true },
+        startedBy: {
+          session: "first",
+          agent: { id: "majordomo", name: "Pim" },
+          task: "Look it up",
+          state: "completed",
+        },
+      }),
+    ],
+    at: "/chat/first",
+  });
+  await screen.findByText("first");
+
+  const confirmDelete = async (title: string) => {
+    const row = screen.getByText(title).closest("li") as HTMLElement;
+    fireEvent.pointerDown(
+      within(row).getByRole("button", { name: "Chat options" }),
+      { button: 0, ctrlKey: false },
+    );
+    const item = await screen.findByRole("menuitem", { name: "Delete" });
+    fireEvent.click(item);
+    const confirm = await screen.findByRole("menuitem", { name: /Confirm/ });
+    fireEvent.click(confirm);
+  };
+
+  // 1. Delete active chat "first" while DELETE is still in flight.
+  await confirmDelete("first");
+  expect(del).toHaveBeenCalledWith("first");
+  // Removed immediately from sidebar (along with its temporary child) before the promise resolves.
+  await waitFor(() => expect(chatLinks()).toEqual(["second"]));
+  // Active route switched immediately to the next most recently active chat.
+  await waitFor(() =>
+    expect(router.state.location.pathname).toBe("/chat/second"),
+  );
+  resolveFirst({ deleted: true });
+
+  // 2. Delete "second" and reject AFTER the row has unmounted: it must roll back cleanly.
+  await confirmDelete("second");
+  expect(del).toHaveBeenCalledWith("second");
+  await screen.findByText("No chats yet.");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+  rejectSecond(new Error("boom"));
+  await waitFor(() => expect(chatLinks()).toEqual(["second"]));
+  await waitFor(() =>
+    expect(router.state.location.pathname).toBe("/chat/second"),
+  );
+});

@@ -293,9 +293,9 @@ export class Conversations {
 	 * denied; the tasks it handed out, and the tasks those handed out, are canceled and their chats stopped; if it is a task's chat, that task is canceled
 	 * and its requester hears so; messages not yet read are dropped; and the scheduled tasks, triggers and watches that deliver to it end with it, while those that start new chats go on.
 	 */
-	async remove(p: Principal, chatId: string): Promise<void> {
+	async remove(p: Principal, chatId: string): Promise<{ deletedTriggers: string[] }> {
 		await this.authz.enforce(p, "api:write");
-		await this.db.owner(p.ownerId, async (tx) => {
+		return this.db.owner(p.ownerId, async (tx) => {
 			await requireChat(tx, chatId);
 			await tx.query("DELETE FROM pim_app.command_inbox i USING pim_app.accepted_commands c WHERE c.owner_id = i.owner_id AND c.command_id = i.command_id AND c.public_chat_id = $1 AND c.state = 'inbox_accepted' AND c.kind <> 'abort'", [chatId]);
 			await tx.query("UPDATE pim_app.accepted_commands SET state = 'rejected' WHERE public_chat_id = $1 AND state = 'inbox_accepted' AND kind <> 'abort' AND command_id NOT IN (SELECT command_id FROM pim_app.command_inbox)", [chatId]);
@@ -313,7 +313,7 @@ export class Conversations {
 				if (t.status === "working" || t.status === "auth-required") await tx.query("UPDATE pim_app.tasks SET status = 'canceled', result = 'Its chat was deleted.', updated_at = now() WHERE task_id = $1", [t.task_id]);
 				if (t.task_chat && (t.status === "working" || t.status === "auth-required")) await stopChat(tx, p.ownerId, t.task_chat, `abort:task:${t.task_id}`, "Its chat was deleted.");
 			}
-			await retireTemporaryChats(tx, p.ownerId, chatId, "Its chat was deleted.");
+			if (handed.rows.length > 0) await retireTemporaryChats(tx, p.ownerId, chatId, "Its chat was deleted.");
 			await denyWaiting(tx, p.ownerId, chatId, "Its chat was deleted.");
 			await enqueue(tx, p.ownerId, `abort:delete:${chatId}`, "abort", chatId, {});
 			await tx.query("DELETE FROM pim_app.schedules WHERE chat_id = $1", [chatId]);
@@ -324,6 +324,7 @@ export class Conversations {
 				await tx.query("UPDATE pim_app.triggers SET lifecycle = 'deleted', enabled = false, updated_at = now() WHERE id = ANY($1::text[])", [gone]);
 			}
 			await tx.query("UPDATE pim_app.conversations SET deleted_at = now() WHERE public_chat_id = $1 AND deleted_at IS NULL", [chatId]);
+			return { deletedTriggers: gone };
 		});
 	}
 

@@ -182,7 +182,10 @@ export function StartedFrom({ startedBy }: { startedBy: StartedBy }) {
   const { data: sessions } = useQuery(sessionsQuery());
   const from = sessions?.find((session) => session.id === startedBy.session);
   return (
-    <p className="flex max-w-full items-center justify-center gap-1.5 px-3 text-[13px] text-muted-foreground">
+    <p
+      data-thread-chrome="top"
+      className="flex max-w-full items-center justify-center gap-1.5 px-3 text-[13px] text-muted-foreground"
+    >
       <CornerDownRight className="size-3.5 shrink-0" />
       {from ? (
         <>
@@ -214,7 +217,10 @@ export function ContinuedFrom({ session }: { session: string }) {
   const from = sessions?.find((candidate) => candidate.id === session);
   if (!from) return null;
   return (
-    <p className="flex max-w-full items-center justify-center gap-1.5 px-3 text-[13px] text-muted-foreground">
+    <p
+      data-thread-chrome="top"
+      className="flex max-w-full items-center justify-center gap-1.5 px-3 text-[13px] text-muted-foreground"
+    >
       <CornerDownRight className="size-3.5 shrink-0" />
       <span className="shrink-0">{t("continuedFrom")}</span>
       <Link

@@ -218,6 +218,7 @@ export class V2Link {
   /** Chats whose busy state a live summary said since this snapshot began: older pages still loading must not overwrite them. */
   readonly #busyFromLive = new Set<string>();
   readonly #onChat: (chat: V2Chat) => void;
+  #loadingEarlier: { chat: unknown; promise: Promise<void> } | null = null;
   #everLive = false;
   #dropped = false;
 
@@ -497,23 +498,37 @@ export class V2Link {
     }
   }
 
-  /** Older messages of the chat on screen, a page at a time. */
+  /** Older messages of the chat on screen, a page at a time. Concurrent calls coalesce into one in-flight request. */
   async loadEarlier(): Promise<void> {
     const chat = this.#chat;
     if (!chat?.nextBefore) return;
-    const page = await getJson<ChatPage>(
-      `/api/snapshot/chat/${encodeURIComponent(chat.id)}?limit=${CHAT_PAGE}&before=${encodeURIComponent(chat.nextBefore)}`,
-      this.#fetch,
-    );
-    if (this.#chat !== chat) return;
-    const known = new Set(chat.messages.map((m) => m.id));
-    chat.messages = [
-      ...page.messages.filter((m) => !known.has(m.id)),
-      ...chat.messages,
-    ];
-    chat.nextBefore = page.nextBefore;
-    chat.stream = this.#drawn(chat);
-    this.#publish();
+    if (this.#loadingEarlier?.chat === chat) {
+      return this.#loadingEarlier.promise;
+    }
+    const before = chat.nextBefore;
+    const promise = (async () => {
+      const page = await getJson<ChatPage>(
+        `/api/snapshot/chat/${encodeURIComponent(chat.id)}?limit=${CHAT_PAGE}&before=${encodeURIComponent(before)}`,
+        this.#fetch,
+      );
+      if (this.#chat !== chat) return;
+      const known = new Set(chat.messages.map((m) => m.id));
+      chat.messages = [
+        ...page.messages.filter((m) => !known.has(m.id)),
+        ...chat.messages,
+      ];
+      chat.nextBefore = page.nextBefore === before ? null : page.nextBefore;
+      chat.stream = this.#drawn(chat);
+      this.#publish();
+    })();
+    this.#loadingEarlier = { chat, promise };
+    try {
+      await promise;
+    } finally {
+      if (this.#loadingEarlier?.promise === promise) {
+        this.#loadingEarlier = null;
+      }
+    }
   }
 
   #progress(data: unknown): void {

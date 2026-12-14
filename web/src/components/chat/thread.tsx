@@ -10,6 +10,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
 } from "react";
 import { toast } from "sonner";
 import { useStickToBottomContext } from "use-stick-to-bottom";
@@ -40,7 +41,13 @@ import { useTerminal } from "~/components/chat/terminal-dialog";
 import { mentionsUser, useUserNames } from "~/components/chat/user-names";
 import { CHATGPT_USAGE_URL } from "~/components/chatgpt-logo";
 import { type TranslationKey, useI18n } from "~/components/i18n";
-import { AlertCircle, ArrowUp, ChevronRight, Clock } from "~/components/icons";
+import {
+  AlertCircle,
+  ArrowUp,
+  ChevronRight,
+  Clock,
+  Loader2,
+} from "~/components/icons";
 import { Button } from "~/components/ui/button";
 import {
   Conversation,
@@ -513,6 +520,41 @@ export const Thread = memo(function Thread({
   const earlierRows = windowStart;
 
   const earlierOnServer = usePimClient((state) => state.earlier);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [earlierError, setEarlierError] = useState(false);
+  const loadingEarlierRef = useRef(false);
+
+  const loadServerEarlier = useCallback(() => {
+    if (loadingEarlierRef.current) return;
+    loadingEarlierRef.current = true;
+    setLoadingEarlier(true);
+    setEarlierError(false);
+    pimClient
+      .loadEarlier()
+      .catch(() => {
+        setEarlierError(true);
+      })
+      .finally(() => {
+        loadingEarlierRef.current = false;
+        setLoadingEarlier(false);
+      });
+  }, []);
+
+  const clearEarlierError = useCallback(() => {
+    setEarlierError(false);
+  }, []);
+
+  const visibleRows = useMemo(
+    () => rows.slice(windowStart),
+    [rows, windowStart],
+  );
+  const visibleKeys = useMemo(
+    () =>
+      visibleRows.map((row) =>
+        row.kind === "reply" || row.kind === "work" ? row.key : row.entry.key,
+      ),
+    [visibleRows],
+  );
 
   // While a newly submitted message is in flight or accepted, show the thinking indicator right
   // away so there is no blank gap while a brand-new chat is created and its partition boots.
@@ -539,8 +581,8 @@ export const Thread = memo(function Thread({
       initial={scrollPositions.has(sessionId) ? false : "instant"}
     >
       <ConversationContent
-        scrollClassName="overflow-auto"
-        className="mx-auto min-h-full w-full max-w-4xl px-4 md:px-8 [&>[data-speaker=assistant]+[data-notice=task]]:-mt-5 [&>[data-speaker=assistant]+[data-speaker=assistant]]:-mt-2 [&>[data-speaker=assistant]+[data-speaker=assistant]]:border-border/60 [&>[data-speaker=assistant]+[data-speaker=assistant]]:border-t [&>[data-speaker=assistant]+[data-speaker=assistant]]:pt-4 [&>[data-speaker=user]+[data-speaker=assistant]]:-mt-5 [&>[data-speaker=user]+[data-speaker=user]]:-mt-3 [&>[data-speaker=user]+[data-work]]:-mt-5 [&>[data-work]+[data-speaker=assistant]]:-mt-2 [&>[data-work]+[data-thinking]]:-mt-3"
+        scrollClassName="overflow-auto [overflow-anchor:none]"
+        className="relative mx-auto min-h-full w-full max-w-4xl px-4 md:px-8 [&>[data-speaker=assistant]+[data-notice=task]]:-mt-5 [&>[data-speaker=assistant]+[data-speaker=assistant]]:-mt-2 [&>[data-speaker=assistant]+[data-speaker=assistant]]:border-border/60 [&>[data-speaker=assistant]+[data-speaker=assistant]]:border-t [&>[data-speaker=assistant]+[data-speaker=assistant]]:pt-4 [&>[data-speaker=user]+[data-speaker=assistant]]:-mt-5 [&>[data-speaker=user]+[data-speaker=user]]:-mt-3 [&>[data-speaker=user]+[data-work]]:-mt-5 [&>[data-work]+[data-speaker=assistant]]:-mt-2 [&>[data-work]+[data-thinking]]:-mt-3"
         style={{
           paddingTop: HEADER_INSET,
           paddingBottom:
@@ -549,15 +591,28 @@ export const Thread = memo(function Thread({
       >
         {startedBy && <StartedFrom startedBy={startedBy} />}
         {continuedFrom && <ContinuedFrom session={continuedFrom} />}
-        {earlierRows > 0 ? (
-          <EarlierRows hidden={earlierRows} onShow={showEarlier} />
-        ) : (
-          // Pim v2 holds older messages than the snapshot had: they come a page at a time.
-          earlierOnServer && (
-            <EarlierRows hidden={null} onShow={() => pimClient.loadEarlier()} />
-          )
+        {loadingEarlier && (
+          <div
+            data-thread-chrome="top"
+            className="pointer-events-none absolute inset-x-0 top-1.5 flex items-center justify-center text-muted-foreground"
+            role="status"
+            aria-label={t("loadingEarlierMessages")}
+          >
+            <Loader2 className="size-3.5 animate-spin" />
+          </div>
         )}
-        {rows.slice(windowStart).map((row) => {
+        {earlierError && (
+          <div
+            data-thread-chrome="top"
+            className="flex items-center justify-center gap-2 py-2 text-muted-foreground text-xs"
+          >
+            <span>{t("earlierMessagesFailed")}</span>
+            <Button variant="ghost" size="xs" onClick={loadServerEarlier}>
+              {t("retry")}
+            </Button>
+          </div>
+        )}
+        {visibleRows.map((row) => {
           // In a chat from before agents answered in plain text, an email is a `send_to_user` call with the inbox as its channel.
           if (row.kind === "reply" && row.sent?.sent.channel === "email") {
             return (
@@ -838,6 +893,18 @@ export const Thread = memo(function Thread({
       </ConversationContent>
       {/* After the content, whose scroller its effects need. */}
       <ScrollMemory sessionId={sessionId} loaded={rows.length > 0} />
+      <InfiniteHistory
+        sessionId={sessionId}
+        loaded={rows.length > 0}
+        visibleKeys={visibleKeys}
+        hasLocalEarlier={earlierRows > 0}
+        hasServerEarlier={earlierOnServer}
+        loading={loadingEarlier}
+        error={earlierError}
+        onShowLocalEarlier={showEarlier}
+        onLoadServerEarlier={loadServerEarlier}
+        onClearError={clearEarlierError}
+      />
       <FollowOwnMessage sent={pending.length > 0} />
 
       <ConversationScrollButton
@@ -901,45 +968,229 @@ function SendStatus({
   );
 }
 
+/** Distance from the top of the scroll container at which older messages start loading seamlessly above the viewport. */
+const PREFETCH_MARGIN_PX = 800;
+/** If the initial page barely fills the viewport, pull one older page so upward scrolling works immediately. */
+const FILL_VIEWPORT_MARGIN_PX = 200;
+/** Cap consecutive automatic prefetches without user scrolling (e.g. if several server pages collapse to hidden tool rows). */
+const MAX_AUTO_PREFETCH = 3;
+
+type PrependAnchor = {
+  anchor: HTMLElement | null;
+  docTopBefore: number;
+  scrollHeightBefore: number;
+  wasAtBottom: boolean;
+};
+
+function findAnchorElement(
+  content: HTMLElement,
+  scrollerTop: number,
+): HTMLElement | null {
+  let firstRow: HTMLElement | null = null;
+  for (const child of Array.from(content.children)) {
+    if (!(child instanceof HTMLElement)) continue;
+    if (child.dataset.threadChrome === "top") continue;
+    firstRow ??= child;
+    const rect = child.getBoundingClientRect();
+    if (rect.bottom > scrollerTop && rect.height > 0) {
+      return child;
+    }
+  }
+  return firstRow;
+}
+
 /**
- * Where the transcript's drawn rows begin, when older ones are held back
- * (see `transcript-window.ts`): scrolling up to it draws the next ones, and
- * so does the button, for those who can't scroll.
+ * Keeps upward history scrolling continuous and jump-free:
+ * 1. Anchors the visible message in place before paint whenever older rows prepend
+ *    (from either the local transcript window or a server snapshot page), so the
+ *    viewport never snaps to the top and never cascades into an infinite loop.
+ * 2. Prefetches the next slice/page quietly when the user scrolls within
+ *    PREFETCH_MARGIN_PX of the top, with bounded auto-fill for tiny/empty pages.
  */
-function EarlierRows({
-  hidden,
-  onShow,
+function InfiniteHistory({
+  sessionId,
+  loaded,
+  visibleKeys,
+  hasLocalEarlier,
+  hasServerEarlier,
+  loading,
+  error,
+  onShowLocalEarlier,
+  onLoadServerEarlier,
+  onClearError,
 }: {
-  hidden: number | null;
-  onShow: () => void;
+  sessionId: string;
+  loaded: boolean;
+  visibleKeys: readonly string[];
+  hasLocalEarlier: boolean;
+  hasServerEarlier: boolean;
+  loading: boolean;
+  error: boolean;
+  onShowLocalEarlier: () => void;
+  onLoadServerEarlier: () => void;
+  onClearError: () => void;
 }) {
-  const { t } = useI18n();
-  const ref = useRef<HTMLButtonElement>(null);
+  const {
+    scrollRef,
+    contentRef,
+    stopScroll,
+    state: stickState,
+  } = useStickToBottomContext();
+  const sessionRef = useRef(sessionId);
+  const committedFirstKeyRef = useRef<string | null>(null);
+  const pendingAnchorRef = useRef<PrependAnchor | null>(null);
+  const userScrolledNearTopRef = useRef(false);
+  const autoPrefetchCountRef = useRef(0);
+
+  if (sessionRef.current !== sessionId) {
+    sessionRef.current = sessionId;
+    committedFirstKeyRef.current = null;
+    pendingAnchorRef.current = null;
+    userScrolledNearTopRef.current = false;
+    autoPrefetchCountRef.current = 0;
+  }
+
+  // Capture the exact pre-commit layout of the top visible row whenever older
+  // rows are about to be prepended ahead of the previously committed first row.
+  const firstKey = visibleKeys[0] ?? null;
+  const prevFirstKey = committedFirstKeyRef.current;
+  const isPrepend =
+    prevFirstKey !== null &&
+    firstKey !== null &&
+    firstKey !== prevFirstKey &&
+    visibleKeys.includes(prevFirstKey);
+
+  if (isPrepend && !pendingAnchorRef.current) {
+    const scroller = scrollRef.current;
+    const content = contentRef.current;
+    if (scroller && content) {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const anchor = findAnchorElement(content, scrollerRect.top);
+      const fromBottom =
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      pendingAnchorRef.current = {
+        anchor,
+        docTopBefore: anchor
+          ? scroller.scrollTop +
+            (anchor.getBoundingClientRect().top - scrollerRect.top)
+          : 0,
+        scrollHeightBefore: scroller.scrollHeight,
+        wasAtBottom: fromBottom <= NEAR_BOTTOM,
+      };
+    }
+  }
+
+  // Compensate scrollTop synchronously before paint so the message the user
+  // was reading stays at the exact same pixel after older rows prepend above it.
+  useLayoutEffect(() => {
+    committedFirstKeyRef.current = visibleKeys[0] ?? null;
+
+    const pending = pendingAnchorRef.current;
+    pendingAnchorRef.current = null;
+    if (!pending) return;
+
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+
+    if (pending.wasAtBottom) {
+      stickState.scrollTop = scroller.scrollHeight;
+      stickState.lastScrollTop = scroller.scrollTop;
+      return;
+    }
+
+    let delta = 0;
+    if (pending.anchor?.isConnected) {
+      const rect = pending.anchor.getBoundingClientRect();
+      if (rect.height > 0) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const docTopAfter = scroller.scrollTop + (rect.top - scrollerRect.top);
+        delta = docTopAfter - pending.docTopBefore;
+      } else {
+        delta = scroller.scrollHeight - pending.scrollHeightBefore;
+      }
+    } else {
+      delta = scroller.scrollHeight - pending.scrollHeightBefore;
+    }
+
+    if (delta !== 0) {
+      stickState.scrollTop = scroller.scrollTop + delta;
+      stickState.lastScrollTop = scroller.scrollTop;
+    }
+  }, [visibleKeys, scrollRef, stickState]);
+
+  const loadNextRef = useRef<() => void>(() => {});
+  loadNextRef.current = () => {
+    if (loading || error) return;
+    if (hasLocalEarlier) {
+      onShowLocalEarlier();
+    } else if (hasServerEarlier) {
+      onLoadServerEarlier();
+    }
+  };
+
+  // Load earlier history as the user scrolls within PREFETCH_MARGIN_PX of the top.
   useEffect(() => {
-    const button = ref.current;
-    if (!button || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(
-      (seen) => {
-        if (seen.some((one) => one.isIntersecting)) onShow();
-      },
-      { rootMargin: "400px 0px 0px 0px" },
-    );
-    observer.observe(button);
-    return () => observer.disconnect();
-  }, [onShow]);
-  return (
-    <Button
-      ref={ref}
-      variant="ghost"
-      size="sm"
-      className="mx-auto text-muted-foreground"
-      onClick={onShow}
-    >
-      {hidden === null
-        ? t("earlierMessagesMore")
-        : t("earlierMessages", { count: String(hidden) })}
-    </Button>
-  );
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const onScroll = () => {
+      if (scroller.scrollTop >= PREFETCH_MARGIN_PX) {
+        userScrolledNearTopRef.current = false;
+        autoPrefetchCountRef.current = 0;
+        if (error) onClearError();
+        return;
+      }
+      const fromBottom =
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      if (fromBottom > NEAR_BOTTOM) stopScroll();
+      userScrolledNearTopRef.current = true;
+      autoPrefetchCountRef.current = 0;
+      loadNextRef.current();
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", onScroll);
+  }, [scrollRef, stopScroll, error, onClearError]);
+
+  // Bounded auto-fill: if the initial page doesn't fill the viewport yet, or if
+  // the last page loaded after scrolling near the top was too short to build
+  // runway above the viewport, load the next slice/page up to MAX_AUTO_PREFETCH.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: visibleKeys triggers re-checking runway after rows prepend.
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (
+      !scroller ||
+      !loaded ||
+      loading ||
+      error ||
+      (!hasLocalEarlier && !hasServerEarlier)
+    ) {
+      return;
+    }
+    if (scroller.clientHeight === 0) return;
+
+    if (scroller.scrollTop >= PREFETCH_MARGIN_PX) {
+      userScrolledNearTopRef.current = false;
+      autoPrefetchCountRef.current = 0;
+      return;
+    }
+
+    const shortViewport =
+      scroller.scrollHeight <= scroller.clientHeight + FILL_VIEWPORT_MARGIN_PX;
+    if (!shortViewport && !userScrolledNearTopRef.current) return;
+    if (autoPrefetchCountRef.current >= MAX_AUTO_PREFETCH) return;
+
+    autoPrefetchCountRef.current += 1;
+    loadNextRef.current();
+  }, [
+    scrollRef,
+    loaded,
+    loading,
+    error,
+    hasLocalEarlier,
+    hasServerEarlier,
+    visibleKeys,
+  ]);
+
+  return null;
 }
 
 /** Sending a message goes to the bottom and follows the reply, even from further up the chat. */

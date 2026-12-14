@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 /**
  * How much of a long transcript is drawn. A chat draws its newest rows and keeps older ones out of the page
@@ -39,6 +39,8 @@ export function useTranscriptWindow(sessionId: string, total: number) {
       start: null,
     },
   );
+  const totalRef = useRef(total);
+  totalRef.current = total;
   // The first rows of a chat decide where it opens; the window follows the chat on screen.
   const start =
     state.session === sessionId && state.start !== null
@@ -55,9 +57,9 @@ export function useTranscriptWindow(sessionId: string, total: number) {
     () =>
       setState((prev) => ({
         session: sessionId,
-        start: earlierStart(prev.start ?? openingStart(total)),
+        start: earlierStart(prev.start ?? openingStart(totalRef.current)),
       })),
-    [sessionId, total],
+    [sessionId],
   );
   useEffect(() => {
     const all = () => setState({ session: sessionId, start: 0 });

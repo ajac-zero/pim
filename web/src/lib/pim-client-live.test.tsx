@@ -562,6 +562,48 @@ describe("a chat and the sidebar on Pim v2, with the socket still connecting", (
     expect(client.getState().earlier).toBe(false);
   });
 
+  it("coalesces concurrent loadEarlier calls into a single request and stops if a server returns the same cursor", async () => {
+    let resolveOlder!: (response: Response) => void;
+    let olderCalls = 0;
+    const { fetchImpl: baseFetch } = server({
+      c1: {
+        messages: [user(3, "newer"), assistant(4, "newest")],
+        nextBefore: "3",
+        liveCursor: at(4),
+      },
+    });
+    const fetchImpl: typeof fetch = (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/snapshot/chat/c1") && url.includes("before=3")) {
+        olderCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveOlder = resolve;
+        });
+      }
+      return baseFetch(typeof input === "string" ? input : input.toString());
+    };
+    vi.stubGlobal("fetch", fetchImpl);
+    const client = new PimClient();
+    client.open("c1");
+    await flush();
+    const p1 = client.loadEarlier();
+    const p2 = client.loadEarlier();
+    expect(olderCalls).toBe(1);
+    resolveOlder(
+      new Response(
+        JSON.stringify({
+          messages: [user(1, "oldest"), assistant(2, "older")],
+          nextBefore: "3",
+          liveCursor: at(4),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await Promise.all([p1, p2]);
+    expect(olderCalls).toBe(1);
+    expect(client.getState().earlier).toBe(false);
+  });
+
   it("keeps the sidebar current with the live service's summaries, one chat's line at a time", async () => {
     const { fetchImpl } = server({});
     vi.stubGlobal("fetch", fetchImpl);

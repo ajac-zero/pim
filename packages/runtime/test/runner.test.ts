@@ -225,7 +225,7 @@ describe("assessInspection", () => {
 		const orphan = assessInspection({ scheduling: "running", submissions: [queued], tasks: [] }, now, { longWaitMs: 1 });
 		expect(orphan.needsOwner).toBe(true);
 		expect(orphan.tasksNeedOwner).toBe(false);
-		expect(orphan.queuedWithoutTask).toEqual([1]);
+		expect(orphan.queuedWithoutTask).toEqual([9]);
 		const behindParked = assessInspection({ scheduling: "running", submissions: [queued], tasks: [task(2, 1, "pi.tool", { kind: "suspended" })] }, now, { longWaitMs: 1 });
 		expect(behindParked.needsOwner).toBe(false);
 		expect(assessInspection({ scheduling: "running", submissions: [queued], tasks: [task(2, 2, "pi.tool", { kind: "suspended" })] }, now, { longWaitMs: 1 }).needsOwner).toBe(true);

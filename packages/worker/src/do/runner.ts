@@ -222,7 +222,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	#relay: CommandRelay | undefined;
 
 	/** Hands admitted commands to the runtime inboxes until none hand over. Returns how many were handed and whether deferred or unconfirmed commands still need another round. */
-	protected async relayCommands(): Promise<{ handed: number; pending: boolean }> {
+	protected async relayCommands(): Promise<{ handed: number; pending: boolean; deferred?: boolean }> {
 		if (!this.#relay) {
 			const pool = workerPool(this.env, { name: "runner" });
 			const db = new RuntimeDb(pool);
@@ -235,7 +235,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			handed += moved;
 			if (moved === 0) break;
 		}
-		return { handed, pending: this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0 };
+		return { handed, pending: this.#relay.deferred > 0 || this.#relay.pendingConfirmations > 0, deferred: this.#relay.deferred > 0 };
 	}
 
 	/**
@@ -253,11 +253,13 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	 * remain) picks the work up again. `idleUnloadMs` on the Runner stays short (1s) so finished
 	 * residents release their partition promptly either way.
 	 */
-	protected async runRunner(relayBusy = false): Promise<boolean> {
+	protected async runRunner(relayBusy = false, relayDeferred = false): Promise<boolean> {
 		const runner = await this.#timed("runner.create+start", () => this.createRunner());
 		await this.#timed("runner.tick", () => runner.tick());
 		runner.wake();
-		const quietMs = relayBusy ? 1_000 : 10_000;
+		// When a first message is deferred behind create_conversation, runner.tick() has already started
+		// creating the conversation: don't burn a full 1s quiet wait before Round 2 hands the message over.
+		const quietMs = relayDeferred ? 150 : relayBusy ? 1_000 : 10_000;
 		const started = Date.now();
 		this.#lastCommitAt = started;
 		while (runner.residents.length > 0) {
@@ -305,7 +307,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					return { handed: 0, pending: true };
 				});
 				const relayBusy = relayed.handed > 0 || relayed.pending;
-				const worked = await this.#timed("runner", () => this.runRunner(relayBusy)).catch((error) => {
+				const worked = await this.#timed("runner", () => this.runRunner(relayBusy, Boolean(relayed.deferred))).catch((error) => {
 					console.error("runner", error);
 					return false;
 				});

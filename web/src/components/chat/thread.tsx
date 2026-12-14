@@ -514,8 +514,13 @@ export const Thread = memo(function Thread({
 
   const earlierOnServer = usePimClient((state) => state.earlier);
 
+  // Once Pim has accepted a sent message, show the thinking indicator right away so there is
+  // no dead gap while a brand-new chat's partition boots and emits its first busy event.
+  const awaitingReply = pending.some((send) => send.status === "sent");
   const empty =
-    !view.running && entries.every((entry) => entry.kind === "notice");
+    !view.running &&
+    !awaitingReply &&
+    entries.every((entry) => entry.kind === "notice");
 
   // With suggestions under it, the last message keeps its actions in view.
   const lastRow = rows.at(-1);
@@ -809,7 +814,9 @@ export const Thread = memo(function Thread({
           </div>
         )}
 
-        {view.running && !replying && !held && <ThinkingDot since={thinking} />}
+        {(view.running || awaitingReply) && !replying && !held && (
+          <ThinkingDot since={thinking} />
+        )}
 
         {view.retry && !held && (
           <div className="flex items-center justify-center gap-2 text-muted-foreground text-[13px]">

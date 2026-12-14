@@ -36,10 +36,14 @@ export function useStartChat(
       if (project) {
         session.projectId = project;
       }
-      // Chosen before the first message goes, so its first turn already runs on it.
-      if (model) await pim.chooseSessionModel(session.id, model);
-      if (thinkingLevel) {
-        await pim.chooseSessionThinking(session.id, thinkingLevel);
+      // Chosen before the first message goes, so its first turn already runs on it (in parallel when both are set).
+      if (model || thinkingLevel) {
+        await Promise.all([
+          model ? pim.chooseSessionModel(session.id, model) : undefined,
+          thinkingLevel
+            ? pim.chooseSessionThinking(session.id, thinkingLevel)
+            : undefined,
+        ]);
       }
       // The chat's page finds the chat in the list at once, rather than
       // fetching the list, which sending's own refresh of it would cancel.

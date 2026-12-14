@@ -102,7 +102,6 @@ export class Conversations {
 				await tx.query("UPDATE pim_app.conversations SET updated_at = now() WHERE public_chat_id = $1", [chatId]);
 			} else if ((input.kind === "user_message" || input.kind === "retry_from") && chatId) {
 				await resume(tx, chatId);
-				await tx.query("UPDATE pim_app.conversations SET updated_at = now() WHERE public_chat_id = $1", [chatId]);
 			} else if (input.kind === "trigger_fire" && chatId) {
 				// A schedule or an event waking the chat of a finished task puts the task back to work, so that its answer reaches the agent that asked, as v1's did.
 				await tx.query(

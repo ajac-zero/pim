@@ -61,7 +61,7 @@ export function snapshotRoutes(pool: Pool): Route[] {
 				const sessions = page.sessions.filter((s) => !kept.get(s.chatId)?.deleted_at).map((s) => {
 					const row = kept.get(s.chatId);
 					const summary = row ? summaryOf(row, s.summary) : s.summary;
-					return { ...s, updatedAt: Math.max(s.updatedAt, row ? new Date(row.updated_at).getTime() : 0), title: row?.title ?? s.title, unread: row?.unread ?? s.unread, ...(row ? { summary } : {}) };
+					return { ...s, updatedAt: row ? new Date(row.updated_at).getTime() : s.updatedAt, title: row?.title ?? s.title, unread: row?.unread ?? s.unread, ...(row ? { summary } : {}) };
 				});
 				// The projection learns of a chat only when the Runner first commits to it, a moment after the chat is made. Until then a new chat
 				// (a chat that was just made) is listed from the application's own table, so the page opening it finds it.
@@ -71,7 +71,7 @@ export function snapshotRoutes(pool: Pool): Route[] {
 					const fresh = await chats("c.deleted_at IS NULL AND (c.project_id IS NOT NULL OR c.public_chat_id IN (SELECT public_chat_id FROM pim_app.conversations WHERE deleted_at IS NULL AND archived_at IS NULL AND kind = 'normal' AND updated_at > now() - interval '10 minutes' ORDER BY updated_at DESC LIMIT 20)) ORDER BY c.updated_at DESC", []);
 					for (const r of fresh) if (!known.has(r.id) && !kept.has(r.id)) sessions.unshift({
 						chatId: r.id, title: r.title, busy: r.busy, unread: r.unread ?? false, stalled: r.stalled ?? false,
-						updatedAt: Math.max(new Date(r.updated_at).getTime(), Number(r.projected_updated_at ?? 0)),
+						updatedAt: new Date(r.updated_at).getTime(),
 						summary: summaryOf(r, r.projected_summary),
 					} as (typeof sessions)[number]);
 				}

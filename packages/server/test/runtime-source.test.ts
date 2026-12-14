@@ -68,10 +68,11 @@ describe("Live's projector over the runtime's own tables", () => {
 		expect(events.filter((e) => e.kind === "message" && e.data.replaces !== undefined)).toHaveLength(3);
 		expect(rig.echoRuns).toEqual(["ping"]);
 
-		// The sidebar row says how large the context is and who answered, as the last answer counted it.
-		const summary = (await stack.admin.query("SELECT summary FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0].summary;
-		expect(summary.contextTokens).toBeGreaterThan(0);
-		expect(summary.contextModel).toEqual({ provider: "faux", id: "m" });
+		// The sidebar row says how large the context is and who answered, without bumping updated_at from intermediate runtime commits.
+		const sidebarRow = (await stack.admin.query("SELECT summary, updated_at FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0];
+		expect(sidebarRow.summary.contextTokens).toBeGreaterThan(0);
+		expect(sidebarRow.summary.contextModel).toEqual({ provider: "faux", id: "m" });
+		expect(Number(sidebarRow.updated_at)).toBe(0);
 
 		// The projection is the runtime's committed transcript, with no partial left, and the sidebar is idle.
 		const committed = projectEntries(await readTranscript(stack.runtime, ADA, rig.home, 1)).map((m) => m.id);

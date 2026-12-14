@@ -416,6 +416,19 @@ describe("a chat that is Done", () => {
 		expect(await state(chat)).toMatchObject({ done: true });
 	});
 
+	it("does not bump updated_at when sending or retrying in an already-open chat until a final reply is delivered", async () => {
+		const chat = await f.app.conversations.create(u.principal, { title: "steady" });
+		const earlier = new Date(Date.now() - 600_000);
+		await f.db.owner(owner(), (tx) => tx.query("UPDATE pim_app.conversations SET updated_at = $2 WHERE public_chat_id = $1", [chat, earlier]));
+		await f.app.conversations.admit(u.principal, { commandId: "steady-msg", kind: "user_message", chatId: chat, payload: { text: "keep working" } });
+		const afterMsg = (await rowsOf("SELECT updated_at FROM pim_app.conversations WHERE public_chat_id = $1", chat))[0]!.updated_at as Date;
+		expect(afterMsg.getTime()).toBe(earlier.getTime());
+		const replied = new Date();
+		await f.app.conversations.markResponse(owner(), chat, replied);
+		const afterReply = (await rowsOf("SELECT updated_at FROM pim_app.conversations WHERE public_chat_id = $1", chat))[0]!.updated_at as Date;
+		expect(afterReply.getTime()).toBeGreaterThanOrEqual(replied.getTime() - 1);
+	});
+
 	it("is reopened when a task it handed out answers", async () => {
 		const requester = await done("requester");
 		await f.app.conversations.admit(u.principal, { commandId: "d-done", kind: "delegate", chatId: requester, payload: { tasks: [{ text: "look" }], fromName: "Pim" } });

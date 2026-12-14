@@ -320,10 +320,14 @@ export function upsertSession(
   const agent = next.agent ?? before?.agent;
   const thinkingLevel =
     next.thinkingLevel === undefined ? before?.thinkingLevel : undefined;
+  const updatedAt = next.updatedAt || before?.updatedAt || next.updatedAt;
+  const createdAt = next.createdAt || before?.createdAt || updatedAt;
   return [
     ...others,
     {
       ...next,
+      updatedAt,
+      createdAt,
       ...(model ? { model } : {}),
       ...(agent ? { agent } : {}),
       ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),

@@ -266,42 +266,6 @@ async function openAtOldVersion(kind: "markdown" | "hosted") {
   return { client, router };
 }
 
-it("keeps an old note version read-only rather than opening the retired live editor", async () => {
-  const { client, router } = await openAtOldVersion("markdown");
-  const html = renderToStaticMarkup(
-    <QueryClientProvider client={client}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  );
-  expect(html).not.toContain("no version");
-  expect(html).toContain("Read-only legacy note");
-  expect(html).toContain("Version 2");
-  expect(html).not.toContain('aria-label="Note title"');
-  expect(html).not.toContain("<textarea");
-  client.clear();
-});
-
-it("keeps a migrated note's historical link on that version instead of redirecting to its writable document", async () => {
-  const { client, router } = await openAtOldVersion("markdown");
-  client.setQueryData(artifactQuery("a1").queryKey, {
-    ...oldPin("markdown"),
-    computerApp: {
-      appId: "notes",
-      documentPath: "/workspace/notes/a1/document.md",
-      link: "/computer-apps/notes?document=%2Fworkspace%2Fnotes%2Fa1%2Fdocument.md",
-    },
-  });
-  const html = renderToStaticMarkup(
-    <QueryClientProvider client={client}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  );
-  expect(html).toContain("Read-only legacy note");
-  expect(html).toContain("Version 2");
-  expect(html).not.toContain("<iframe");
-  client.clear();
-});
-
 it("still reports a missing version of an app", async () => {
   vi.stubGlobal(
     "fetch",

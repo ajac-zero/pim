@@ -430,14 +430,6 @@ describe("the desktop and the browser, relayed", () => {
 	});
 });
 
-describe("retired live Notes endpoint", () => {
-	it("refuses upgrades explicitly instead of creating a live writer", async () => {
-		const u = await mk("retired-notes");
-		await expect(wsOpen("/api/notes/live?note=retained", { cookie: u.cookie })).rejects.toMatchObject({ status: 410 });
-		await expect(wsOpen("/api/notes/live?note=retained")).rejects.toMatchObject({ status: 410 });
-	});
-});
-
 const call = (host: string, path: string, headers: Record<string, string> = {}, method = "GET", body?: string) =>
 	new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
 		const port = (server.address() as { port: number }).port;

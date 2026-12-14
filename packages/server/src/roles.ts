@@ -16,7 +16,7 @@ import { acquireRemote, type RelayBus } from "@pim/app/relay";
 import { outpostDestinationInfo, relayOutpostTransport, type OutpostComputerResolver } from "./outpost-coding.ts";
 import { ComputerTriggers } from "./computer-triggers.ts";
 import { servePimOsHooks } from "./pimos-hooks.ts";
-import { attachSockets, BROWSER_LIVE, COMPUTER_CONNECT, COMPUTER_SCREEN, NOTES_LIVE } from "@pim/app/sockets";
+import { attachSockets, BROWSER_LIVE, COMPUTER_CONNECT, COMPUTER_SCREEN } from "@pim/app/sockets";
 import { runnerMayStart } from "@pim/ops/backup/reconcile";
 import { createPimMetrics, instrumentPool, monitorEventLoop } from "@pim/ops/observability/signals";
 import { Projector } from "@pim/live/projections/projector";
@@ -202,7 +202,7 @@ export async function startGate(config: ProcessConfig, env: Env, host: Host, pul
 	const appsHost = env.PIM_APPS_ORIGIN ? new URL(env.PIM_APPS_ORIGIN).hostname : null;
 	const gatePath = (req: { url?: string; headers: { host?: string } }) => {
 		const path = (req.url ?? "/").split("?")[0] ?? "/";
-		return [COMPUTER_CONNECT, COMPUTER_SCREEN, BROWSER_LIVE, NOTES_LIVE].includes(path) || path.startsWith("/hosted/") || (appsHost !== null && (req.headers.host ?? "").split(":")[0]!.endsWith(`.${appsHost}`));
+		return [COMPUTER_CONNECT, COMPUTER_SCREEN, BROWSER_LIVE].includes(path) || path.startsWith("/hosted/") || (appsHost !== null && (req.headers.host ?? "").split(":")[0]!.endsWith(`.${appsHost}`));
 	};
 	const gateServer = { on: (_event: "upgrade", listener: (...args: never[]) => void) => host.upgrade((req, socket, head) => (gatePath(req) ? (listener(req as never, socket as never, head as never), true) : false)) };
 	const sockets = attachSockets(gateServer as never, app, options);

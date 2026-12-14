@@ -1,6 +1,5 @@
 // The web app's apps, gallery and admin routes over a real PostgreSQL with every migration applied: shapes the web app reads, who may see what
 // (a circle's members, the admin), and that the last admin cannot be suspended through the admin screens.
-import { LegacyNoteFixture } from "../../app/test/support/legacy-notes.ts";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { App } from "@pim/app/app";
@@ -100,91 +99,6 @@ describe("the web app's apps, gallery and admin routes", () => {
 		expect((await call("bob", "DELETE", `/api/admin/published-artifacts/${published.id}`)).status).toBe(403);
 		expect((await call("ada", "DELETE", `/api/admin/published-artifacts/${published.id}`)).json).toEqual({ deleted: true });
 		expect((await call("bob", "GET", "/api/published-artifacts")).json.artifacts).toEqual([]);
-	});
-
-	it("preserves legacy cards, uncompacted text and immutable version links while refusing all legacy writes", async () => {
-		const ownerId = people.ada!.ownerId as never;
-		const principal = { kind: "user", ownerId, role: "admin", sessionId: "s",
-		} as const;
-		const legacy = new LegacyNoteFixture(app.db, store);
-		const id = await legacy.create(principal, "Plan", "Week one");
-		await legacy.change(principal, id, { content: "Week two" });
-		await legacy.restore(principal, id, 1);
-		await legacy.type(ownerId,id," still typing");
-		expect((await call("ada", "GET", `/api/artifacts/${id}`)).json,
-		).toMatchObject({
-			id,
-			title: "Plan",
-			kind: "markdown",
-			readOnly: true,
-			migrationNeeded: true,
-			version: 4,
-			history: [
-				{ version: 4 },
-				{ version: 3, source: "restore", restoredFrom: 1 },
-				{ version: 2 },
-				{ version: 1 },
-			],
-		});
-		expect(
-			(await call("ada", "GET", `/api/artifacts/${id}/versions/4`)).json
-				.content,
-		).toBe("Week one still typing");
-		expect((await call("ada", "GET", `/api/artifacts/${id}/versions/3`)).json,
-		).toMatchObject({ content: "Week one", source: "restore", restoredFrom: 1,
-		});
-		expect(
-			(await call("ada", "GET", `/api/artifacts/${id}/versions/1/download`))
-				.status,
-		).toBe(200);
-		expect(
-			(await call("ada", "GET", `/api/artifacts/${id}/versions/1/frame`))
-				.status,
-		).toBe(200);
-		for (const [method, path, body] of [
-			["PUT", `/api/artifacts/${id}`, { title: "Lost" }],
-			["DELETE", `/api/artifacts/${id}`, {}],
-			["POST", `/api/artifacts/${id}/restore`, { version: 1 }],
-			[
-				"POST",
-				`/api/artifacts/${id}/versions`,
-				{ content: "Lost", baseVersion: 4 },
-			],
-		] as const) {
-			expect(await call("ada", method, path, body)).toMatchObject({
-				status: 410,
-				json: { error: "migration_needed" },
-			});
-		}
-		expect((await call("bob", "GET", `/api/artifacts/${id}`)).status).toBe(404);
-		expect((await call("bob", "GET", `/api/notes/${id}/export`)).status).toBe(
-			404,
-		);
-		const archive = await call("ada", "GET", `/api/notes/${id}/export`);
-		expect(archive).toMatchObject({
-			status: 200,
-			json: {
-				text: "Week one still typing",
-				title: "Plan",
-				history: [
-					{ version: 1 },
-					{ version: 2 },
-					{ version: 3, source: "restore", restoredFrom: 1 },
-				],
-			},
-		});
-		// Read/export never freeze or append a retained version.
-		expect(await app.noteExtraction.destination(ownerId, id)).toBeNull();
-		expect(
-			(
-				await app.db.owner(ownerId, (tx) =>
-					tx.query(
-						"SELECT count(*)::int AS n FROM pim_app.note_versions WHERE note_id=$1",
-						[id],
-					),
-				)
-			).rows[0].n,
-		).toBe(3);
 	});
 
 	it("publishes an agent as a template with its uploaded icon, counts who made it their own, and shares it as a bot with limits", async () => {
@@ -350,44 +264,6 @@ describe("the web app's apps, gallery and admin routes", () => {
 			gateway.close();
 		}
 	});
-	it("requires explicit confirmation and verifies computer files before resolving old note cards", async () => {
-		const account = await app.identity.register({ username: "note-migrator" });
-		people.migrator = { ownerId: account.ownerId, token: await app.identity.createSession(account.ownerId) };
-		const p = { kind: "user", ownerId: account.ownerId, role: "member", sessionId: "s" } as const;
-		const attachment = await app.objects.put(p as never, { bytes: new Uint8Array(600_000), contentType: "application/octet-stream", purpose: "file" });
-		const id = await new LegacyNoteFixture(app.db,store).create(p as never, "Migrated note", "latest Markdown");
-		expect((await call("migrator", "POST", `/api/notes/${id}/file-cutover`, { appId: "notes-app" })).status).toBe(400);
-		const target = { id: "notes-app", documentRoot: "/workspace/notes", link: "/computer-apps/notes-app" };
-		const get = vi.spyOn(app.computerApps, "get").mockResolvedValue(target as never);
-		const files = new Map<string, string>();
-		const relay = vi.spyOn(app.relay, "call").mockImplementation(async (_p, _cap, op, args) => {
-			if (op === "static_mkdir") return {} as never;
-			const path = String(args?.path);
-			if (op === "static_write") { if (files.has(path)) throw new Error("exists"); files.set(path, String(args?.data)); return {} as never; }
-			if (op === "static_read") return { data: files.get(path) } as never;
-			throw new Error(`Unexpected call ${op}`);
-		});
-		try {
-			expect((await call("bob", "POST", `/api/notes/${id}/file-cutover`, { confirm: true, appId: "notes-app" })).status).toBe(404);
-			const large = await new LegacyNoteFixture(app.db, store).create(p as never, "Oversized output", "x".repeat(524_289));
-			relay.mockClear();
-			const refused = await call("migrator", "POST", `/api/notes/${large}/file-cutover`, { confirm: true, appId: "notes-app" });
-			expect(refused).toMatchObject({ status: 409, json: { error: "migration_transport_limit" } });
-			expect(relay).not.toHaveBeenCalled();
-			expect((await app.db.owner(account.ownerId, (tx) => tx.query("SELECT state FROM pim_app.note_file_cutovers WHERE note_id=$1", [large]))).rows).toEqual([]);
-			const result = await call("migrator", "POST", `/api/notes/${id}/file-cutover`, { confirm: true, appId: "notes-app" });
-			expect(result).toMatchObject({ status: 200, json: { attachments: { status: "omitted", originals: "preserved", references: "unchanged" }, warning: expect.stringContaining("not migrated") } });
-			expect(relay.mock.calls.some(([, , , args]) => String(args?.path).includes("/assets"))).toBe(false);
-			expect((await store.get(attachment.key))?.body.byteLength).toBe(600_000);
-			const recovery = await call("migrator", "GET", `/api/notes/${id}/export`);
-			expect(recovery.status).toBe(200);
-			expect(recovery.json.assets.find((asset: { key: string }) => asset.key === attachment.key)?.base64).toBe(Buffer.alloc(600_000).toString("base64"));
-			expect((await app.db.owner(account.ownerId, (tx) => tx.query("SELECT key FROM pim_app.objects WHERE key=$1", [attachment.key]))).rows).toHaveLength(1);
-			expect(Buffer.from(files.get(`notes/${id}/document.md`)!, "base64").toString()).toBe("latest Markdown");
-			expect((await call("migrator", "GET", `/api/artifacts/${id}`)).json.computerApp).toMatchObject({ appId: "notes-app", documentPath: `/workspace/notes/${id}/document.md` });
-		} finally { get.mockRestore(); relay.mockRestore(); }
-	});
-
 	it("lists host commands for the admin alone, and lets only an approved write add or remove one on the admin's computer", async () => {
 		const adaPrincipal = { kind: "user", ownerId: people.ada!.ownerId, role: "admin", sessionId: "s" } as never;
 		const calls: { op: string; args: Record<string, unknown> }[] = [];

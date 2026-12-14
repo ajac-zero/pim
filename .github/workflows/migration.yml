@@ -8,7 +8,6 @@ name: Migration rehearsal
 # carrier runs in the root tests of the CI workflow. No paths filter, as everywhere in this repository: a workflow
 # that does not start leaves its check pending forever.
 on:
-  pull_request:
   push:
     branches: [main]
   workflow_dispatch:

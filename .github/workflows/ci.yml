@@ -176,13 +176,17 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.scope).jobs.server
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
       - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends tini
       - run: packages/runtime/scripts/ensure-postgres.sh
       - run: packages/server/scripts/ensure-nats.sh
-      - run: scripts/with-pid-ns.sh pnpm test:packages:server
+      - run: scripts/with-pid-ns.sh pnpm --filter @pim/server exec vitest run --shard=${{ matrix.shard }}/4
         env:
           PIM_V2_REQUIRE_INFRA: "1"
           PIM_NATS_BIN: /usr/local/bin/nats-server

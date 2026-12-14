@@ -981,4 +981,36 @@ describe("opening a chat before the server's generation is known", () => {
       "/api/snapshot/chat/c2?limit=100",
     ]);
   });
+
+  it("does not open a v1 socket or flip to Connecting when sending a message on a newly started v2 chat", async () => {
+    setServerGeneration("v2");
+    const { fetchImpl } = server({
+      "new-1": { messages: [], nextBefore: null, liveCursor: null },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/messages") && init?.method === "POST") {
+          return {
+            ok: true,
+            status: 202,
+            json: async () => ({ ok: true }),
+          } as Response;
+        }
+        return fetchImpl(input);
+      }),
+    );
+    const client = new PimClient();
+    client.open("new-1", { knownEmpty: true });
+    await flush();
+    const socket = LiveSocket.at(0);
+    socket.open();
+    expect(client.getState().connection).toBe("open");
+
+    await client.send("hello");
+    // Only the single v2 /api/ws socket was ever opened — never a v1 /api/ws?session=... socket.
+    expect(LiveSocket.all.map((s) => s.url)).toEqual(["ws://pim.test/api/ws"]);
+    expect(client.getState().connection).toBe("open");
+  });
 });

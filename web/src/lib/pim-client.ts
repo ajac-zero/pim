@@ -541,6 +541,8 @@ export class PimClient {
   }
 
   #connect() {
+    // Pim v2 speaks through V2Link's single /api/ws socket; never open a v1 per-session socket.
+    if (this.#v2Following || serverGeneration() === "v2") return;
     const session = this.#state.session;
     if (!session) return;
     const scheme = location.protocol === "https:" ? "wss" : "ws";
@@ -635,6 +637,8 @@ export class PimClient {
    * the next waits for no backoff.
    */
   #wake() {
+    // Pim v2 manages its own /api/ws socket in LiveClient; v1 wake/connect must never run.
+    if (this.#v2Following || serverGeneration() === "v2") return;
     if (!this.#state.session) return;
     const socket = this.#socket;
     if (socket?.readyState === WebSocket.OPEN) {

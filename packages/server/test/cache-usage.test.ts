@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cacheHitRatio, MAX_TURN_HISTORY, turnHistory } from "../src/compat/cache-usage.ts";
+import { cacheHitRatio, MAX_TURN_HISTORY, turnHistory } from "../src/routes/cache-usage.ts";
 
 describe("cacheHitRatio", () => {
 	it("is the cache-read share of all input: uncached, read and written", () => {

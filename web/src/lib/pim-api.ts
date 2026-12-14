@@ -2,8 +2,8 @@ import type { AgentEvent } from "@earendil-works/pi-durable";
 import type { ThinkingLevel } from "@pim/shared/thinking";
 import type { UiState } from "@pim/ui-lang";
 import type { Project } from "~/lib/folders";
+import { fetchSidebar } from "~/lib/live-link";
 import { probeServer } from "~/lib/server-capabilities";
-import { fetchSidebar } from "~/lib/v2-link";
 
 /**
  * Pim's REST API, reached through this app's own `/api` path: the app's

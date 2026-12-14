@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import type { Session } from "~/lib/pim-api";
 import {
   adoptV2CacheOwner,
   deleteCachedChat,
@@ -9,7 +8,8 @@ import {
   saveCachedSidebar,
   type V2CacheStorage,
   wipeV2Cache,
-} from "~/lib/v2-cache";
+} from "~/lib/live-cache";
+import type { Session } from "~/lib/pim-api";
 
 function memoryStorage(): V2CacheStorage {
   const map = new Map<string, unknown>();
@@ -25,7 +25,7 @@ function memoryStorage(): V2CacheStorage {
   };
 }
 
-describe("v2-cache", () => {
+describe("live-cache", () => {
   it("persists sidebar and recent chats with liveCursor, evicting beyond 20 chats", async () => {
     const store = memoryStorage();
     await adoptV2CacheOwner("alice", store);

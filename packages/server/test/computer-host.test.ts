@@ -7,7 +7,7 @@ import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { createGate } from "@pim/app/gate";
 import { MemoryObjectStore } from "@pim/app/objects";
-import { computerRoutes } from "../src/compat/computer.ts";
+import { computerRoutes } from "../src/routes/computer.ts";
 import { hostRoutes, managedComputerRoutes } from "../src/hostops/routes.ts";
 import { createStack, type Stack } from "./support/stack.ts";
 

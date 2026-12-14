@@ -6,8 +6,8 @@
 import type { App } from "@pim/app/app";
 import type { Pulse } from "@pim/live/server/pulse";
 import pg from "pg";
-import { webApproval } from "./compat/boot.ts";
-import { notificationOf } from "./compat/notifications.ts";
+import { webApproval } from "./routes/boot.ts";
+import { notificationOf } from "./routes/notifications.ts";
 
 type Heard = { owner: string; kind: string; id: string | null; key: string };
 

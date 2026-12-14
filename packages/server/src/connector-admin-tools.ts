@@ -11,7 +11,7 @@ import type { App } from "@pim/app/app";
 import { OwnerId, type Principal } from "@pim/contracts/identity";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import { rosterOf } from "./agent-team-tools.ts";
-import { type CustomApp, CUSTOM_APPS_KEY, customApps } from "./compat/admin-gallery.ts";
+import { type CustomApp, CUSTOM_APPS_KEY, customApps } from "./routes/admin-gallery.ts";
 import { chatApps, type Transport } from "./connector-tools.ts";
 import { ConnectorService, type DirectoryApp } from "./connector-service.ts";
 import type { Env } from "./native/native.ts";

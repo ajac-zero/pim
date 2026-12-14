@@ -7,7 +7,7 @@
  * - a committed entry becomes `chat.entry`, and an assistant entry replaces the partial that showed it streaming;
  * - a change of the conversation's live document becomes the in-flight answer as a partial `chat.entry`, and `chat.meta` with `busy`, and whether a compaction is under way (`compacting`) or the last one failed (`compactionFailure`, with its task, which tells one failure from the next);
  * - a forked conversation's first commit adds the entries it inherits from its parent as `chat.entry` too;
- * - every conversation a commit touched gets `chat.meta` with when it last changed;
+ * - every conversation a commit touched gets `chat.meta` with its live state (`busy`, `queue`, `summary`), leaving `updatedAt` to the chat feed so active chats stay in place while working and only bump to the top on a delivered reply;
  * - a commit that answers, compacts or resets a conversation says in `chat.meta` how many tokens its context holds now (`contextTokens`), and which model answered (`contextModel`).
  *
  * A commit is a row of `pim_runtime.commit_receipts`, which every commit writes, so commits are gapless even when one
@@ -202,7 +202,7 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 	const context = await contextOf(storage, conversationId, written);
 	const summary = { ...(queue === undefined ? {} : { queued: queue.length }), ...compaction, ...context };
 	if (events.length > 0 || busy !== undefined || queue !== undefined) {
-		events.push(event("chat.meta", { updatedAt: committedAt.getTime(), ...(busy === undefined ? {} : { busy }), ...(queue === undefined ? {} : { queue }), ...(Object.keys(summary).length === 0 ? {} : { summary }) }));
+		events.push(event("chat.meta", { ...(busy === undefined ? {} : { busy }), ...(queue === undefined ? {} : { queue }), ...(Object.keys(summary).length === 0 ? {} : { summary }) }));
 	}
 	return events;
 }

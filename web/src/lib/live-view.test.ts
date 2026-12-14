@@ -719,3 +719,42 @@ describe("codemode nested calls and Outpost labels", () => {
     }
   });
 });
+
+describe("upsertSession order stability", () => {
+  it("preserves existing updatedAt when a runtime busy update arrives with updatedAt 0", () => {
+    const newer = sessionOf({
+      chatId: "c_new",
+      title: "Newer",
+      busy: false,
+      unread: false,
+      updatedAt: 2000,
+    });
+    const older = sessionOf({
+      chatId: "c_old",
+      title: "Older",
+      busy: false,
+      unread: false,
+      updatedAt: 1000,
+    });
+    const busyRuntime = sessionOf({
+      chatId: "c_old",
+      title: "Older",
+      busy: true,
+      unread: false,
+      updatedAt: 0,
+    });
+    const afterBusy = upsertSession([newer, older], busyRuntime);
+    expect(afterBusy.map((s) => s.id)).toEqual(["c_new", "c_old"]);
+    expect(afterBusy[1]?.busy).toBe(true);
+    expect(afterBusy[1]?.updatedAt).toBe(1000);
+    const answered = sessionOf({
+      chatId: "c_old",
+      title: "Older",
+      busy: false,
+      unread: true,
+      updatedAt: 3000,
+    });
+    const afterAnswer = upsertSession(afterBusy, answered);
+    expect(afterAnswer.map((s) => s.id)).toEqual(["c_old", "c_new"]);
+  });
+});

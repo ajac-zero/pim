@@ -7,7 +7,6 @@ import S3rver from "s3rver";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Authorizer } from "../src/authz.ts";
 import { createGate } from "../src/gate.ts";
-import { LegacyNoteFixture } from "./support/legacy-notes.ts";
 import { FileObjectStore, InvalidObjectKey, MemoryObjectStore, objectStoreOf, Objects, parseRange, S3ObjectStore } from "../src/objects.ts";
 import type { ObjectStore } from "@pim/contracts/platform";
 import { fixture, member } from "./support/fixture.ts";
@@ -437,21 +436,8 @@ describe("Gate over HTTP", () => {
 		expect((await call("/api/account", asCookie)).status).toBe(401); // the copied cookie is dead
 	});
 
-	it("keeps retained notes readable and memories working without enabling legacy writes or needing a computer", async () => {
+	it("keeps memories working without needing a computer", async () => {
 		const token = await f.app.identity.createSession(u.account.ownerId);
-		const note = await new LegacyNoteFixture(f.db, f.store).create(u.principal, "Retained note", "hi");
-		const read = await call(`/api/notes/${note}`, { token });
-		expect(read.status).toBe(200);
-		expect(await read.json()).toMatchObject({ text: "hi" });
-		for (const path of ["/api/notes", `/api/notes/${note}/edit`]) {
-			const refused = await call(path, { method: "POST", token, body: JSON.stringify({ title: "n", find: "hi", replace: "lost" }) });
-			expect(refused.status).toBe(410);
-			expect(await refused.json()).toMatchObject({ error: "migration_needed" });
-		}
-		const live = await call("/api/notes/live", { token });
-		expect(live.status).toBe(410);
-		expect(await live.json()).toMatchObject({ error: "migration_needed" });
-		expect((await f.app.noteExtraction.readLegacy(u.account.ownerId, note)).text).toBe("hi");
 		expect((await call("/api/memory/log", { method: "POST", token, body: JSON.stringify({ title: "m", body: "b" }) })).status).toBe(201);
 		// Dependent tools say what is missing; nothing else is affected.
 		expect(() => f.app.relay.require(u.account.ownerId, "desktop_screenshot")).toThrowError(expect.objectContaining({ name: "CapabilityUnavailableError" }));

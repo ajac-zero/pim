@@ -49,9 +49,9 @@ async function show(showTitles = false, onOpen?: () => void) {
   render(<RouterProvider router={router} />);
 }
 
-it("opens Notes and every other installed app directly in separate windows", async () => {
+it("opens installed apps directly in separate windows", async () => {
   state.data = [
-    { id: "notes-v2", title: "Notes" },
+    { id: "scratchpad", title: "Scratchpad" },
     { id: "planner", title: "Trip planner" },
   ];
   await show();
@@ -80,11 +80,11 @@ it("shows no launcher or gallery when no apps are installed", async () => {
 });
 
 it("shows app titles in the mobile menu and closes it when opening an app", async () => {
-  state.data = [{ id: "notes-v2", title: "Notes" }];
+  state.data = [{ id: "scratchpad", title: "Scratchpad" }];
   const close = vi.fn();
   await show(true, close);
-  const link = screen.getByRole("link", { name: "Notes" });
-  expect(link.textContent).toContain("Notes");
+  const link = screen.getByRole("link", { name: "Scratchpad" });
+  expect(link.textContent).toContain("Scratchpad");
   fireEvent.click(link);
   expect(close).toHaveBeenCalledOnce();
 });

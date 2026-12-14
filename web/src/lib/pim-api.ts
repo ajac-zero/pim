@@ -2786,22 +2786,6 @@ export const pim = {
       method: "PUT",
       body: JSON.stringify({ title }),
     }),
-  /** Explicit person action: verified file import before editing in the computer app. */
-  migrateLegacyNote: (id: string, appId: string) =>
-    call<{
-      appId: string;
-      documentPath: string;
-      link: string;
-      attachments: {
-        status: "omitted";
-        originals: "preserved";
-        references: "unchanged";
-      };
-      warning: string;
-    }>(`/notes/${encodeURIComponent(id)}/file-cutover`, {
-      method: "POST",
-      body: JSON.stringify({ confirm: true, appId }),
-    }),
   deleteArtifact: (id: string) =>
     call<{ deleted: boolean }>(`/artifacts/${encodeURIComponent(id)}`, {
       method: "DELETE",

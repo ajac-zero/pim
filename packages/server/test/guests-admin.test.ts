@@ -375,11 +375,6 @@ real("guests, circles and the admin's agents", () => {
 		expect((await host.web.call("PUT", "/api/admin/builtin-apps/notes", { enabled: true })).status).toBe(404);
 		expect((await host.web.call("GET", "/api/builtin-apps")).json.apps).toEqual([]);
 
-		// Old switch state must not hide the retained recovery routes.
-		await d.stack.admin.query("INSERT INTO pim_app.instance_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", ["disabled_builtin_apps", JSON.stringify(["notes"])]);
-		expect((await host.web.call("GET", "/api/notes/live")).status).toBe(410);
-		expect((await host.web.call("GET", "/api/notes/missing/export")).status).toBe(404);
-
 		// A credential or a delete asks the admin each time, and runs only on a yes.
 		const entry = (await host.web.call("POST", "/api/admin/apps", { name: "Temp", url: "https://example.com/mcp" })).json.app.id as string;
 		await send(host, "remove the temp connector", true, toolUse(fauxToolCall("admin_write_approved", { method: "DELETE", path: `/api/admin/apps/${entry}` })));

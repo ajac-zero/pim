@@ -1,4 +1,4 @@
-import { NotFoundError, PimError } from "../errors.ts";
+import { NotFoundError } from "../errors.ts";
 import { ok, type Route, route } from "../http.ts";
 
 /** Health, account, tokens, admin, chats, approvals, memories, schedules, notes and images. */
@@ -50,24 +50,6 @@ export const coreRoutes: Route[] = [
 	route("POST", "/api/approvals/:id/decision", async ({ app, principal, json, params }) => {
 		await app.approvals.decide(await principal(), params[0]!, (await json()).approve === true);
 		return ok({ ok: true });
-	}),
-	// Legacy notes remain readable for migration, but never accept new writes or live editors.
-	route("POST", "/api/notes", async ({ app, principal }) => {
-		await app.identity.authz.enforce(await principal(), "api:write");
-		throw new PimError(410, "migration_needed", "Create Markdown documents on the computer with the shared-documents skill. Built-in Notes is read-only.");
-	}),
-	route("GET", "/api/notes/live", async ({ app, principal }) => {
-		await app.identity.authz.enforce(await principal(), "api:read");
-		throw new PimError(410, "migration_needed", "Live Notes editing has retired. Open the retained note read-only and migrate it to computer files.");
-	}),
-	route("GET", "/api/notes/:id", async ({ app, principal, params }) => {
-		const p = await principal();
-		await app.identity.authz.enforce(p, "api:read");
-		return ok(await app.noteExtraction.readLegacy(p.ownerId, params[0]!));
-	}),
-	route("POST", "/api/notes/:id/edit", async ({ app, principal }) => {
-		await app.identity.authz.enforce(await principal(), "api:write");
-		throw new PimError(410, "migration_needed", "This retained note is read-only. Migrate it to computer files before editing.");
 	}),
 	// ---- objects ----
 	route("POST", "/api/images", async ({ app, principal, bytes, header }) => ok(await app.objects.put(await principal(), { bytes: await bytes(), contentType: String(header("content-type") ?? ""), purpose: "image" }), 201)),

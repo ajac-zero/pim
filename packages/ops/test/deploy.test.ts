@@ -942,7 +942,6 @@ describe("the Kubernetes manifests (Kustomize)", () => {
 		for (const path of BACKEND_PATHS) expect(to(main, path), path).toBe("pim-gate");
 		expect(to(main, "/")).toBe("pim-web");
 		expect(to(main, "/api/ws")).toBe("pim-live");
-		expect(to(main, "/api/notes/live")).toBe("pim-gate");
 		expect(kind("Deployment").some((d) => d.metadata.name === "pim-canvas")).toBe(false);
 		const content = rules.get("content.pim.example.test")!;
 		expect(content.map((p) => [p.path, p.backend.service.name])).toEqual([["/p", "pim-gate"], ["/artifact-runtime", "pim-web"]]);

@@ -13,8 +13,6 @@ import type { ComputerConnection } from "./relay.ts";
 export const COMPUTER_CONNECT = "/api/computer/connect";
 export const COMPUTER_SCREEN = "/api/computer/screen";
 export const BROWSER_LIVE = "/api/browser/live";
-/** Retired compatibility endpoint: old clients receive a migration-needed refusal, never a live document. */
-export const NOTES_LIVE = "/api/notes/live";
 
 /** How a message from an app showing the desktop begins when it times its round trips, which the Relay answers itself. */
 const SCREEN_PING = '{"type":"pim_ping"';
@@ -61,7 +59,6 @@ export function attachSockets(server: Server, app: App, options: GateOptions = {
 					wss.handleUpgrade(req, socket, head, (ws) => void proxyAppSocket(app, pinned, ws));
 					return;
 				}
-				if (url.pathname === NOTES_LIVE) return refuse(socket, 410, "migration_needed: Open the retained note read-only and migrate it to computer files");
 				if (![COMPUTER_SCREEN, BROWSER_LIVE].includes(url.pathname)) return refuse(socket, 404, "Not found");
 				if (fromAnotherSite(req)) return refuse(socket, 403, "Requests must come from this app");
 				const { bearer } = bearerOf(req, url, secure);

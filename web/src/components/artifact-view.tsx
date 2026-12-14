@@ -29,7 +29,6 @@ import {
   Users,
   X,
 } from "~/components/icons";
-import { LegacyNoteView } from "~/components/legacy-note";
 import { Button } from "~/components/ui/button";
 import { CodeBlock } from "~/components/ui/code-block";
 import {
@@ -220,16 +219,6 @@ export function ArtifactView({
         document={artifact.computerApp.documentPath}
         tabs={tabs}
         {...(onClose && { onClose })}
-      />
-    );
-  if (artifact.kind === "markdown")
-    return (
-      <LegacyNoteView
-        artifact={artifact}
-        version={version}
-        onVersion={onVersion}
-        onClose={onClose}
-        tabs={tabs}
       />
     );
   const current = artifact.history.find((entry) => entry.version === version);

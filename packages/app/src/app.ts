@@ -1,7 +1,6 @@
 import { ChatGPT, type ChatGPTOptions } from "./chatgpt.ts";
 import { Agents } from "./agents.ts";
 import { ComputerApps } from "./computer-apps.ts";
-import { NoteExtraction } from "./migration/legacy-notes.ts";
 import { Apps } from "./apps.ts";
 import { Bundles } from "./bundles.ts";
 import { Conversations } from "./conversations.ts";
@@ -53,7 +52,6 @@ export class App {
 	readonly triggers: Triggers;
 	readonly apps: Apps;
 	readonly computerApps: ComputerApps;
-	readonly noteExtraction: NoteExtraction;
 	readonly sharing: Sharing;
 	readonly guests: Guests;
 	readonly limits: RateLimits;
@@ -79,7 +77,6 @@ export class App {
 		this.operations = new Operations(db);
 		this.approvals = new Approvals(db);
 		this.objects = new Objects(db, store, opts);
-		this.noteExtraction = new NoteExtraction(db, store);
 		this.relay = new Relay(db, this.identity, undefined, opts.appKey);
 		this.signin = new SignIn(db, this.identity);
 		this.external = new ExternalSignIn(db, this.signin, this.identity, opts.providers ?? {});

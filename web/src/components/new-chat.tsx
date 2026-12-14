@@ -67,8 +67,9 @@ export function NewChatDialog({
       replace: true,
     });
 
+  // Dismiss immediately on submit so the empty floating prompt never lingers while createSession finishes; reopens on failure.
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open && !starting} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
         <Dialog.Content

@@ -329,16 +329,16 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			// Let the last mid-turn projection finish before the Runner and pools close under it.
 			if (this.#projectChain) await Promise.race([this.#projectChain.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 5_000))]);
 			projected += this.#takeMidTurnProjected();
-			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork };
+			const summary: DrainSummary = { projected, handed, settledTasks, runnerWorked, moreWork: moreWork || this.#wakeRequested };
 			this.#mark(`drain end ${JSON.stringify(summary)}`);
 			await this.ctx.storage.put("lastDrain", { at: Date.now(), ...summary }).catch(() => undefined);
 			if (summary.moreWork) await this.ctx.storage.setAlarm(Date.now() + 5_000).catch(() => undefined);
 			else await this.ctx.storage.deleteAlarm().catch(() => undefined);
 			await wakeObject(this.env, this.env.MAINTENANCE, "maintenance", "/wake");
-			// Only a drained Runner is stopped: one whose residents are still running stays up for the retry alarm, never stopped mid-turn.
-			if ((this.#runner?.residents.length ?? 0) === 0) await this.#shutdownRunner().catch((error) => console.error("runner shutdown", error));
+			// Only a drained Runner is stopped: one whose residents are still running (or a fresh /wake arrived during teardown) stays up.
+			if ((this.#runner?.residents.length ?? 0) === 0 && !this.#wakeRequested) await this.#shutdownRunner().catch((error) => console.error("runner shutdown", error));
 			this.#relay = undefined;
-			await closeWorkerPools("runner").catch(() => undefined);
+			if (!this.#wakeRequested) await closeWorkerPools("runner").catch(() => undefined);
 			return summary;
 		})().finally(() => {
 			this.#draining = undefined;
@@ -359,8 +359,11 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			return json({ ok: true });
 		}
 		if (url.pathname === "/wake" && request.method === "POST") {
-			if (this.#draining) this.signalWake();
-			const summary = await this.drain();
+			this.signalWake();
+			let summary = await this.drain();
+			// If /wake arrived during the previous drain's teardown (after its last relay pass),
+			// #wakeRequested is still true: run a fresh drain immediately so no command is ever stranded.
+			while (this.#wakeRequested) summary = await this.drain();
 			return json({ ok: true, ...summary });
 		}
 		if (url.pathname === "/status") {

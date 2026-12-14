@@ -840,7 +840,7 @@ export class PimClient {
 
   /** Sends a message to the session on screen; it shows at once, until Pim places it. */
   async send(content: UserContent) {
-    const session = this.#state.session;
+    const session = this.#state.session ?? this.#openIntent;
     if (!session) return;
     const send: PendingSend = {
       content,

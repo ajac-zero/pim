@@ -176,4 +176,34 @@ describe("RunnerDO", () => {
 		// Must break out of the 10s quiet wait almost immediately, not after 10 seconds.
 		expect(elapsed).toBeLessThan(2_000);
 	});
+
+	it("re-drains immediately when /wake arrives during the previous drain's teardown", async () => {
+		const ctx = new FakeDOContext();
+		let releaseMaintenance: (() => void) | undefined;
+		let maintenanceCalls = 0;
+		const maintenance = {
+			fetch: async () => {
+				maintenanceCalls++;
+				if (maintenanceCalls === 1) {
+					await new Promise<void>((resolve) => { releaseMaintenance = resolve; });
+				}
+				return new Response("ok");
+			},
+		};
+		const runner = new TestRunnerDO(ctx as never, { MAINTENANCE: new RecordingNamespace(maintenance as never) });
+		// Start drain #1; it finds 0 work and enters teardown (awaiting MAINTENANCE /wake).
+		const firstDrain = runner.drain();
+		await new Promise((r) => setTimeout(r, 20));
+		expect(releaseMaintenance).toBeDefined();
+
+		// A new message commits and posts /wake while drain #1 is mid-teardown.
+		runner.handed = 1;
+		const wakePromise = runner.fetch(new Request("http://runner/wake", { method: "POST" }));
+		releaseMaintenance!();
+		await firstDrain;
+		const wakeRes = await wakePromise;
+		expect(wakeRes.status).toBe(200);
+		expect(await wakeRes.json()).toMatchObject({ ok: true, handed: 1, moreWork: false });
+		expect(runner.handed).toBe(0);
+	});
 });

@@ -1,6 +1,6 @@
 import { createFetchGate } from "@pim/app/gate";
 import { liveFetchSnapshot } from "@pim/live/server/ws-server";
-import { workerCompatRoutes } from "./compat.ts";
+import { workerCompatRoutes } from "./routes.ts";
 import { gateBefore } from "@pim/server/limits";
 import { databaseUrlOf, envRecordOf, ingressTrusted, publicUrlOf, workerPool, type WorkerEnv } from "./env.ts";
 import { LIVE_PATHS, OUTPOST_PATHS } from "./do/live-relay.ts";

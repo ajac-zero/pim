@@ -8,7 +8,7 @@ import type { Pool } from "pg";
 import type { App } from "@pim/app/app";
 import { replyOfMessage } from "@pim/shared/transcript";
 import { publicUrl } from "./agent-tools.ts";
-import { webApproval } from "./compat/boot.ts";
+import { webApproval } from "./routes/boot.ts";
 import { type PushSubscription, type VapidKeys, sendPush } from "./push.ts";
 
 export type NotifierOptions = {

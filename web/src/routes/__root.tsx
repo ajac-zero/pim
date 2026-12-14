@@ -46,6 +46,14 @@ import { Toaster } from "~/components/ui/sonner";
 import { authSessionQuery } from "~/lib/auth";
 import { openCanvasTab } from "~/lib/canvas";
 import { closeScreen } from "~/lib/computer-screen";
+import {
+  adoptV2CacheOwner,
+  loadCachedSidebar,
+  saveCachedSidebar,
+  wipeV2Cache,
+} from "~/lib/live-cache";
+import { fetchSidebarFirst, mergeSidebarRest } from "~/lib/live-link";
+import { sessionOf, upsertSession } from "~/lib/live-view";
 import type { Session } from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
 import { parseTerminalSearch, pimOsAction } from "~/lib/pimos-links";
@@ -57,14 +65,6 @@ import {
   serverGeneration,
 } from "~/lib/server-capabilities";
 import { cn } from "~/lib/utils";
-import {
-  adoptV2CacheOwner,
-  loadCachedSidebar,
-  saveCachedSidebar,
-  wipeV2Cache,
-} from "~/lib/v2-cache";
-import { fetchSidebarFirst, mergeSidebarRest } from "~/lib/v2-link";
-import { sessionOf, upsertSession } from "~/lib/v2-view";
 
 export interface RouterContext {
   queryClient: QueryClient;

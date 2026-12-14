@@ -1,5 +1,7 @@
 import type { AgentEvent } from "@earendil-works/pi-durable";
 import { useSyncExternalStore } from "react";
+import { wipeV2Cache } from "~/lib/live-cache";
+import { type V2Chat, type V2Handlers, V2Link } from "~/lib/live-link";
 import { type MessageItem, messageText } from "~/lib/openresponses";
 import {
   ApiError,
@@ -23,8 +25,6 @@ import {
   resetServerGeneration,
   serverGeneration,
 } from "~/lib/server-capabilities";
-import { wipeV2Cache } from "~/lib/v2-cache";
-import { type V2Chat, type V2Handlers, V2Link } from "~/lib/v2-link";
 
 /**
  * The live connection to the session on screen. It lives outside React so

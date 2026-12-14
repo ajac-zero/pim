@@ -6,7 +6,7 @@ import type { ToolRegistration } from "@earendil-works/pi-durable";
 import type { App } from "@pim/app/app";
 import type { Principal } from "@pim/contracts/identity";
 import { transcriptPage } from "@pim/live/projections/snapshots";
-import { conversationText } from "./compat/utility.ts";
+import { conversationText } from "./routes/utility.ts";
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
 type Call = { chat: string | null; p: Principal; api: any; agentId: string | null; context: any };

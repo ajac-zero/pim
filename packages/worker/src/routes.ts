@@ -1,18 +1,18 @@
 import type { Route } from "@pim/app/http";
-import { computerAppRoutes } from "@pim/server/compat/computer-apps";
-import { guestRoutes } from "@pim/server/compat/guests";
-import { notificationRoutes } from "@pim/server/compat/notifications";
-import { connectorScreens } from "@pim/server/compat/connectors";
+import { computerAppRoutes } from "@pim/server/routes/computer-apps";
+import { guestRoutes } from "@pim/server/routes/guests";
+import { notificationRoutes } from "@pim/server/routes/notifications";
+import { connectorScreens } from "@pim/server/routes/connectors";
 import { connectorRoutes } from "@pim/server/connector-routes";
-import { bootRoutes } from "@pim/server/compat/boot";
-import { modelRoutes } from "@pim/server/compat/model";
-import { chatgptImagesRoutes } from "@pim/server/compat/chatgpt-images";
-import { fileRoutes } from "@pim/server/compat/chat-files";
-import { bridgeRoutes } from "@pim/server/compat/app-bridge";
-import { adminCompatRoutesFor } from "@pim/server/compat/admin";
-import { chatRoutes } from "@pim/server/compat/chat";
-import { usageRoutes } from "@pim/server/compat/usage";
-import { apiClientRoutes } from "@pim/server/compat/api-clients";
+import { bootRoutes } from "@pim/server/routes/boot";
+import { modelRoutes } from "@pim/server/routes/model";
+import { chatgptImagesRoutes } from "@pim/server/routes/chatgpt-images";
+import { fileRoutes } from "@pim/server/routes/chat-files";
+import { bridgeRoutes } from "@pim/server/routes/app-bridge";
+import { adminCompatRoutesFor } from "@pim/server/routes/admin";
+import { chatRoutes } from "@pim/server/routes/chat";
+import { usageRoutes } from "@pim/server/routes/usage";
+import { apiClientRoutes } from "@pim/server/routes/api-clients";
 
 /**
  * The web app's v1-shaped compat routes as the Worker serves them, in the same priority

@@ -1,6 +1,6 @@
 import { del, get, keys, set } from "idb-keyval";
+import type { V2Message, V2Queued } from "~/lib/live-view";
 import type { Session } from "~/lib/pim-api";
-import type { V2Message, V2Queued } from "~/lib/v2-view";
 
 /**
  * Per-owner IndexedDB cache of v2 sidebar + recent chat snapshots and their `liveCursor`s.

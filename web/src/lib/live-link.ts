@@ -5,15 +5,11 @@ import {
   type LiveUpdate,
   SnapshotRefused,
 } from "@pim/shared/live-client";
-import type { Session } from "~/lib/pim-api";
-import type { StreamState } from "~/lib/pim-view";
-import { EMPTY_STREAM } from "~/lib/pim-view";
-import { consumeProbedSidebarPage } from "~/lib/server-capabilities";
 import {
   deleteCachedChat,
   loadCachedChat,
   saveCachedChat,
-} from "~/lib/v2-cache";
+} from "~/lib/live-cache";
 import {
   applyBusy,
   applyMessage,
@@ -24,7 +20,11 @@ import {
   streamOf,
   type V2Message,
   type V2Queued,
-} from "~/lib/v2-view";
+} from "~/lib/live-view";
+import type { Session } from "~/lib/pim-api";
+import type { StreamState } from "~/lib/pim-view";
+import { EMPTY_STREAM } from "~/lib/pim-view";
+import { consumeProbedSidebarPage } from "~/lib/server-capabilities";
 
 /**
  * What a page of Pim v2 reads and listens to: HTTP snapshots first, the Live socket after. The chat on screen and the sidebar are the only topics

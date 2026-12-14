@@ -9,7 +9,7 @@
  *   GET /api/admin/release, POST /api/admin/release/check, POST /api/hostops/update   the admin's view of the version and the update check, the button that checks now, and the button that updates the stack
  *   POST /api/hostops/agent/{enroll,poll,result}    the daemon, with its `pimhostops_` credential
  *
- * and what a person's `/api/computer` answers where a host keeps their computer (`managedComputerRoutes`, which wraps `compat/computer.ts`'s routes and leaves them as they are
+ * and what a person's `/api/computer` answers where a host keeps their computer (`managedComputerRoutes`, which wraps `routes/computer.ts`'s routes and leaves them as they are
  * where no host is paired).
  */
 import { readFile } from "node:fs/promises";
@@ -208,13 +208,13 @@ export function hostRoutes(options: { hostSource?: string; env?: Readonly<Record
 }
 
 /**
- * `compat/computer.ts`'s routes, with a person's computer where the host keeps one: asked for the first time `/api/computer` is looked at, made by the host, permanent for as long as
+ * `routes/computer.ts`'s routes, with a person's computer where the host keeps one: asked for the first time `/api/computer` is looked at, made by the host, permanent for as long as
  * the person is here (it cannot be removed or replaced by one of their own), and set up again on `{ managed: true }`. Where no host is paired every route is the original.
  */
 export function managedComputerRoutes(inner: Route[]): Route[] {
 	const find = (method: string, path: string) => {
 		const r = inner.find((x) => x.method === method && x.pattern.test(path));
-		if (!r) throw new Error(`compat/computer.ts has no ${method} ${path}`);
+		if (!r) throw new Error(`routes/computer.ts has no ${method} ${path}`);
 		return r;
 	};
 	const [get, post, del] = [find("GET", "/api/computer"), find("POST", "/api/computer"), find("DELETE", "/api/computer")];

@@ -1,11 +1,11 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { V2Message } from "~/lib/live-view";
 import { PimClient } from "~/lib/pim-client";
 import {
   resetServerGeneration,
   setServerGeneration,
 } from "~/lib/server-capabilities";
-import type { V2Message } from "~/lib/v2-view";
 
 const P = "11111111-1111-4111-8111-111111111111";
 const at = (commit: number) => `${P}:1:${commit}`;

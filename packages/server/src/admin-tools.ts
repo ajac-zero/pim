@@ -16,7 +16,7 @@ import type { Ctx, Route } from "@pim/app/http";
 import type { Principal } from "@pim/contracts/identity";
 import { OwnerId } from "@pim/contracts/identity";
 import type { ForgeParts } from "./forge-assembly.ts";
-import { diagnosticsRoutes } from "./compat/diagnostics.ts";
+import { diagnosticsRoutes } from "./routes/diagnostics.ts";
 
 type Result = { output: { type: "text"; text: string }[]; isError?: boolean };
 const text = (s: string, isError = false): Result => ({ output: [{ type: "text", text: s }], ...(isError ? { isError } : {}) });
@@ -59,7 +59,7 @@ function normaliseUi(raw: string): URL {
 
 /** The routes of the web app, as `ui_*` reaches them: Pim's own and the compatibility routes the web app reads. */
 async function appRoutes(env: Record<string, string | undefined>): Promise<Route[]> {
-	const [{ webCompatRoutesFor }, { builtInRoutes }] = await Promise.all([import("./compat/index.ts"), import("@pim/app/gate")]);
+	const [{ webCompatRoutesFor }, { builtInRoutes }] = await Promise.all([import("./routes/index.ts"), import("@pim/app/gate")]);
 	return [...webCompatRoutesFor(env), ...builtInRoutes];
 }
 const readable = (r: Route) => r.pattern.source.replace(/^\^|\$$/g, "").replace(/\(\[\^\/\]\+\)/g, ":id").replace(/\(\.\+\)/g, "*").replace(/\\\//g, "/").replace(/\\\./g, ".");
@@ -151,7 +151,7 @@ export function adminTools(deps: AdminToolsDeps): ToolRegistration[] {
 	const routes = async (): Promise<Route[]> => {
 		const base = await appRoutes(deps.env);
 		if (!deps.forge) return base;
-		const [{ codingRest }, { poolRoutes }, { codingAdminRoutes }] = await Promise.all([import("@pim/forge/http/rest"), import("./compat/admin.ts"), import("./gate-extras.ts")]);
+		const [{ codingRest }, { poolRoutes }, { codingAdminRoutes }] = await Promise.all([import("@pim/forge/http/rest"), import("./routes/admin.ts"), import("./gate-extras.ts")]);
 		const forge = deps.forge;
 		// The tool has already checked the operator and the per-call approval; Forge receives the same admin authority as the Gate.
 		const coding = codingRest({ forge: forge.forge, scheduler: forge.scheduler, store: forge.store, db: forge.db, scoped: true,

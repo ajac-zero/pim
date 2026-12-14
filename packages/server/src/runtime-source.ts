@@ -189,9 +189,7 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 		const entryPending = commitSeq < (lastEntryCommit.get(conversationId) ?? 0n);
 		// Never emit `busy: false` before a later entry in the same batch has been projected:
 		// `storage.document(..., "current")` already reflects the post-turn idle state.
-		if (live.run !== undefined) busy = true;
-		else if (entryPending) busy = written.length > 0 ? true : undefined;
-		else busy = false;
+		busy = live.run !== undefined || entryPending;
 		compaction = { compacting: (live.compactions?.length ?? 0) > 0, compactionFailure: live.compactionFailure === undefined ? null : { task: Number(live.compactionFailure.taskId), error: live.compactionFailure.error } };
 		const message = live.generation?.message;
 		if (message !== undefined) {

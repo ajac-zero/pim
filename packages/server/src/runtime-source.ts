@@ -95,13 +95,25 @@ export function runtimeOutboxSource(pool: Pool): OutboxSource {
 				return { receipts: receipts.rows, outbox: outbox.rows };
 			});
 			const byCommit = new Map<string, OutboxRow[]>();
-			for (const row of outbox) byCommit.set(row.commit_seq, [...(byCommit.get(row.commit_seq) ?? []), row]);
+			// `storage.document(..., "current")` always reads `pi.live`'s latest state. If a later commit
+			// in this batch writes a transcript entry for the same conversation, an earlier commit must
+			// not leak the later commit's `busy: false` before that entry is projected.
+			const lastEntryCommit = new Map<number, bigint>();
+			for (const row of outbox) {
+				byCommit.set(row.commit_seq, [...(byCommit.get(row.commit_seq) ?? []), row]);
+				const changes = (JSON.parse(row.payload) as { changes: Change[] }).changes;
+				const seq = BigInt(row.commit_seq);
+				const conv = Number(row.conversation_id);
+				if (changes.some((c) => c.type === "entry") && seq > (lastEntryCommit.get(conv) ?? 0n)) {
+					lastEntryCommit.set(conv, seq);
+				}
+			}
 			const storage = PgPiStorage.forReading(db, owner, partitionId);
 			const commits: CommitUnit[] = [];
 			for (const receipt of receipts) {
 				const events: RuntimeOutboxEvent[] = [];
 				for (const row of byCommit.get(receipt.commit_seq) ?? []) {
-					events.push(...(await translate(pool, storage, owner, partitionId as PartitionId, version, BigInt(receipt.commit_seq), receipt.committed_at, row)));
+					events.push(...(await translate(pool, storage, owner, partitionId as PartitionId, version, BigInt(receipt.commit_seq), receipt.committed_at, row, lastEntryCommit)));
 				}
 				commits.push({ commitSeq: BigInt(receipt.commit_seq), committedAt: receipt.committed_at, events });
 			}
@@ -111,7 +123,7 @@ export function runtimeOutboxSource(pool: Pool): OutboxSource {
 }
 
 /** The events of one outbox row: the conversation one commit changed. */
-async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, partitionId: PartitionId, version: number, commitSeq: bigint, committedAt: Date, row: OutboxRow): Promise<RuntimeOutboxEvent[]> {
+async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, partitionId: PartitionId, version: number, commitSeq: bigint, committedAt: Date, row: OutboxRow, lastEntryCommit: ReadonlyMap<number, bigint>): Promise<RuntimeOutboxEvent[]> {
 	const conversationId = Number(row.conversation_id);
 	const changes = (JSON.parse(row.payload) as { changes: Change[] }).changes;
 	const event = (eventKind: string, payload: Record<string, unknown>): RuntimeOutboxEvent => ({
@@ -174,7 +186,10 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 		if (kind !== "pi.live") continue;
 		const live = (await storage.document(change.id as never, "current", BACKGROUND_CONTEXT))?.value as LiveState | undefined;
 		if (live === undefined) continue;
-		busy = live.run !== undefined;
+		const entryPending = commitSeq < (lastEntryCommit.get(conversationId) ?? 0n);
+		// Never emit `busy: false` before a later entry in the same batch has been projected:
+		// `storage.document(..., "current")` already reflects the post-turn idle state.
+		busy = live.run !== undefined || entryPending;
 		compaction = { compacting: (live.compactions?.length ?? 0) > 0, compactionFailure: live.compactionFailure === undefined ? null : { task: Number(live.compactionFailure.taskId), error: live.compactionFailure.error } };
 		const message = live.generation?.message;
 		if (message !== undefined) {

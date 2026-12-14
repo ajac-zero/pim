@@ -223,9 +223,28 @@ export function applyQueue(
   return reduce(state, asEvent({ type: "inbox_update", items: queue }));
 }
 
-/** Whether the chat is at work, as the sidebar's summary says: it ends the answer being written when it is not. */
+/**
+ * Whether the chat is at work, as the sidebar's summary says.
+ *
+ * In v2, `sidebar.summary` (`busy: false`) and `chat:<id>` (`message`, `partial: false`) travel on
+ * separate topics. If `busy: false` arrives before the committed assistant entry, keep the streamed
+ * `live` entries on screen until `message_end` atomically replaces them — otherwise the finished
+ * response blinks out and reappears. Starting a new run clears any stale `live` left from an abort.
+ */
 export function applyBusy(state: StreamState, busy: boolean): StreamState {
   if (state.view.running === busy) return state;
+  if (!busy && state.view.live.length > 0) {
+    return {
+      ...state,
+      view: { ...state.view, running: false, tools: [], retry: null },
+    };
+  }
+  if (busy && state.view.live.length > 0) {
+    return reduce(
+      { ...state, message: null, view: { ...state.view, live: [] } },
+      asEvent({ type: "run_start" }),
+    );
+  }
   return reduce(state, asEvent({ type: busy ? "run_start" : "run_end" }));
 }
 

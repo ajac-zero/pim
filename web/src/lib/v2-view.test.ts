@@ -229,6 +229,34 @@ describe("a v2 chat drawn by the same reducer as v1's", () => {
     expect(applyBusy(mid, false).view.running).toBe(false);
   });
 
+  it("keeps the streamed reply visible when sidebar busy:false arrives before the committed message", () => {
+    let stream = streamOf([user(1, "hi")]);
+    stream = applyMessage(stream, assistant(-1, "Hi Anibal!", [], true));
+    expect(stream.view.running).toBe(true);
+    expect(stream.view.live).toHaveLength(1);
+
+    // sidebar.summary (busy: false) lands ahead of the chat:<id> final message commit.
+    stream = applyBusy(stream, false);
+    expect(stream.view.running).toBe(false);
+    expect(stream.view.live).toHaveLength(1);
+
+    // Final committed message replaces live atomically with no blank gap and no duplicate.
+    stream = applyMessage(stream, assistant(2, "Hi Anibal!"));
+    expect(stream.view.live).toEqual([]);
+    expect(stream.view.entries).toHaveLength(2);
+
+    // If a turn ended without ever committing (e.g. abort), starting the next run clears stale live.
+    let aborted = applyMessage(
+      streamOf([user(1, "go")]),
+      assistant(-1, "halfway", [], true),
+    );
+    aborted = applyBusy(aborted, false);
+    expect(aborted.view.live).toHaveLength(1);
+    aborted = applyBusy(aborted, true);
+    expect(aborted.view.running).toBe(true);
+    expect(aborted.view.live).toEqual([]);
+  });
+
   it("keeps working through a progress note and a long tool call, until the sidebar says the turn is over", () => {
     const call = (
       id: number,

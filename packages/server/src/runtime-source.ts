@@ -95,13 +95,25 @@ export function runtimeOutboxSource(pool: Pool): OutboxSource {
 				return { receipts: receipts.rows, outbox: outbox.rows };
 			});
 			const byCommit = new Map<string, OutboxRow[]>();
-			for (const row of outbox) byCommit.set(row.commit_seq, [...(byCommit.get(row.commit_seq) ?? []), row]);
+			// `storage.document(..., "current")` always reads the document's latest state. If a later
+			// commit in this batch also modifies the same document (such as `pi.live` clearing `run` on
+			// turn completion), translating the earlier commit against "current" would emit `busy: false`
+			// before the later commit's final assistant entry. Only read each document on its last touch
+			// in the batch.
+			const lastDocCommit = new Map<number, string>();
+			for (const row of outbox) {
+				byCommit.set(row.commit_seq, [...(byCommit.get(row.commit_seq) ?? []), row]);
+				const changes = (JSON.parse(row.payload) as { changes: Change[] }).changes;
+				for (const change of changes) {
+					if (change.type === "document.change") lastDocCommit.set(change.id, row.commit_seq);
+				}
+			}
 			const storage = PgPiStorage.forReading(db, owner, partitionId);
 			const commits: CommitUnit[] = [];
 			for (const receipt of receipts) {
 				const events: RuntimeOutboxEvent[] = [];
 				for (const row of byCommit.get(receipt.commit_seq) ?? []) {
-					events.push(...(await translate(pool, storage, owner, partitionId as PartitionId, version, BigInt(receipt.commit_seq), receipt.committed_at, row)));
+					events.push(...(await translate(pool, storage, owner, partitionId as PartitionId, version, BigInt(receipt.commit_seq), receipt.committed_at, row, lastDocCommit)));
 				}
 				commits.push({ commitSeq: BigInt(receipt.commit_seq), committedAt: receipt.committed_at, events });
 			}
@@ -111,7 +123,7 @@ export function runtimeOutboxSource(pool: Pool): OutboxSource {
 }
 
 /** The events of one outbox row: the conversation one commit changed. */
-async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, partitionId: PartitionId, version: number, commitSeq: bigint, committedAt: Date, row: OutboxRow): Promise<RuntimeOutboxEvent[]> {
+async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, partitionId: PartitionId, version: number, commitSeq: bigint, committedAt: Date, row: OutboxRow, lastDocCommit: ReadonlyMap<number, string>): Promise<RuntimeOutboxEvent[]> {
 	const conversationId = Number(row.conversation_id);
 	const changes = (JSON.parse(row.payload) as { changes: Change[] }).changes;
 	const event = (eventKind: string, payload: Record<string, unknown>): RuntimeOutboxEvent => ({
@@ -165,6 +177,7 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 	let compaction: { compacting: boolean; compactionFailure: { task: number; error: string } | null } | undefined;
 	let queue: unknown[] | undefined;
 	for (const change of changes.filter((c) => c.type === "document.change")) {
+		if (lastDocCommit.get(change.id) !== row.commit_seq) continue;
 		const kind = await documentKind(pool, ownerId, partitionId, change.id);
 		// The messages queued behind a run are the conversation's inbox document; the person sees theirs and can change them.
 		if (kind === "pi.inbox") {

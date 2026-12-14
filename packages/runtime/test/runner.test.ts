@@ -222,7 +222,10 @@ describe("assessInspection", () => {
 	});
 	it("needs an owner for a queued input unless a parked run holds it", () => {
 		const queued = { id: 9, conversationId: 1, type: "input", status: "queued" } as never;
-		expect(assessInspection({ scheduling: "running", submissions: [queued], tasks: [] }, now, { longWaitMs: 1 }).needsOwner).toBe(true);
+		const orphan = assessInspection({ scheduling: "running", submissions: [queued], tasks: [] }, now, { longWaitMs: 1 });
+		expect(orphan.needsOwner).toBe(true);
+		expect(orphan.tasksNeedOwner).toBe(false);
+		expect(orphan.queuedWithoutTask).toEqual([1]);
 		const behindParked = assessInspection({ scheduling: "running", submissions: [queued], tasks: [task(2, 1, "pi.tool", { kind: "suspended" })] }, now, { longWaitMs: 1 });
 		expect(behindParked.needsOwner).toBe(false);
 		expect(assessInspection({ scheduling: "running", submissions: [queued], tasks: [task(2, 2, "pi.tool", { kind: "suspended" })] }, now, { longWaitMs: 1 }).needsOwner).toBe(true);

@@ -78,8 +78,8 @@ export class SnapshotRefused extends Error {
 
 export type LiveClientOptions = {
 	openSocket: () => LiveSocket;
-	/** Fetches and shows a topic's bounded page over HTTP; resolves with its cursor. */
-	loadSnapshot: (topic: string) => Promise<Snapshot>;
+	/** Fetches and shows a topic's bounded page (or hydrates a cached page with its liveCursor when reason is "initial"); resolves with its cursor. */
+	loadSnapshot: (topic: string, reason?: "initial" | "required") => Promise<Snapshot>;
 	onUpdate: (update: LiveUpdate) => void;
 	/** Something happened that the page should react to now (a notification, an approval, a setting, a file): told once, never replayed, so a page that was offline reloads what it shows. */
 	onNotice?: (notice: { kind: string; data: unknown }) => void;
@@ -163,7 +163,7 @@ export class LiveClient {
 				ask: 0,
 				subscribed: false,
 			});
-			void this.#snapshot(name);
+			void this.#snapshot(name, "initial");
 		}
 		if (wanted.size > 0 && !this.#socket && this.#retry === null) {
 			this.#connect();
@@ -187,7 +187,7 @@ export class LiveClient {
 		this.#setStatus("offline");
 	}
 
-	async #snapshot(name: string): Promise<void> {
+	async #snapshot(name: string, reason: "initial" | "required" = "initial"): Promise<void> {
 		const topic = this.#topics.get(name);
 		if (!topic) return;
 		const ask = ++topic.ask;
@@ -196,14 +196,14 @@ export class LiveClient {
 		topic.seen.clear();
 		let snapshot: Snapshot;
 		try {
-			snapshot = await this.#options.loadSnapshot(name);
+			snapshot = await this.#options.loadSnapshot(name, reason);
 		} catch (error) {
 			if (error instanceof SnapshotRefused && WIPE_STATUSES.has(error.status)) {
 				return this.#unauthorized();
 			}
 			// Not loaded: try again soon. The page keeps what it showed.
 			this.#later(() => {
-				if (this.#topics.get(name)?.ask === ask) void this.#snapshot(name);
+				if (this.#topics.get(name)?.ask === ask) void this.#snapshot(name, reason);
 			}, this.#backoff());
 			return;
 		}
@@ -295,7 +295,7 @@ export class LiveClient {
 				this.#options.onNotice?.({ kind: frame.kind, data: frame.data });
 				return;
 			case "snapshot_required":
-				if (this.#topics.has(frame.topic)) void this.#snapshot(frame.topic);
+				if (this.#topics.has(frame.topic)) void this.#snapshot(frame.topic, "required");
 				this.#refresh();
 				return;
 			default:

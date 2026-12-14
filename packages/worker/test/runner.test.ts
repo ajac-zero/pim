@@ -138,4 +138,42 @@ describe("RunnerDO", () => {
 		expect(res.status).toBe(200);
 		expect(await res.json()).toMatchObject({ ok: true, projected: 0, handed: 0, moreWork: false });
 	});
+
+	it("interrupts an active quiet wait immediately when /wake arrives mid-drain", async () => {
+		const ctx = new FakeDOContext();
+		let residents: unknown[] = [{}];
+		let ticks = 0;
+		class WaitingRunnerDO extends RunnerDO {
+			relays = 0;
+			protected override async project() { return 0; }
+			protected override async relayCommands() {
+				this.relays++;
+				// Second relay picks up the message that triggered /wake and clears the resident.
+				if (this.relays >= 2) residents = [];
+				return { handed: this.relays === 2 ? 1 : 0, pending: false };
+			}
+			protected override async createRunner() {
+				return {
+					get residents() { return residents; },
+					tick: async () => { ticks++; },
+					wake: () => {},
+				};
+			}
+			protected override async settle() { return false; }
+		}
+		const runner = new WaitingRunnerDO(ctx as never, {});
+		const started = Date.now();
+		const draining = runner.drain();
+		// Let round 1 enter runRunner's 10s quiet wait, then send /wake.
+		await new Promise((r) => setTimeout(r, 30));
+		const wakeRes = await runner.fetch(new Request("http://runner/wake", { method: "POST" }));
+		const summary = await draining;
+		const elapsed = Date.now() - started;
+		expect(wakeRes.status).toBe(200);
+		expect(summary.handed).toBe(1);
+		expect(runner.relays).toBeGreaterThanOrEqual(2);
+		expect(ticks).toBeGreaterThanOrEqual(2);
+		// Must break out of the 10s quiet wait almost immediately, not after 10 seconds.
+		expect(elapsed).toBeLessThan(2_000);
+	});
 });

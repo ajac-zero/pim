@@ -20,8 +20,10 @@ import { type PimOsOpen, parsePimOsOpen, pimOsAction } from "~/lib/pimos-links";
 import {
   onServerGeneration,
   probeServer,
+  resetServerGeneration,
   serverGeneration,
 } from "~/lib/server-capabilities";
+import { wipeV2Cache } from "~/lib/v2-cache";
 import { type V2Chat, type V2Handlers, V2Link } from "~/lib/v2-link";
 
 /**
@@ -211,15 +213,20 @@ export class PimClient {
   #v2Link(): V2Link {
     this.#v2 ??= new V2Link({
       handlers: {
-        loadSidebar: async () =>
-          (await this.handlers.loadSidebar?.()) ?? {
+        loadSidebar: async (reason) =>
+          (await this.handlers.loadSidebar?.(reason)) ?? {
             liveCursor: null,
             sessions: [],
           },
         onSidebarSummary: (row) => this.handlers.onSidebarSummary?.(row),
         onSidebarDeleted: (chatId) => this.handlers.onSidebarDeleted?.(chatId),
         onCodingSummary: () => this.handlers.onCodingSummary?.(),
-        onUnauthorized: () => this.handlers.onUnauthorized?.(),
+        onUnauthorized: () => {
+          this.#v2?.clearCache();
+          void wipeV2Cache();
+          resetServerGeneration();
+          this.handlers.onUnauthorized?.();
+        },
         onNotice: (kind, data) => this.#notice(kind, data),
         onReconnected: () => {
           // Notices said while the socket was down were missed: what they stand for is read again.
@@ -246,6 +253,7 @@ export class PimClient {
       onStatus: (status) => {
         if (status === "offline") this.#set({ connection: "closed" });
       },
+      persistCache: true,
     });
     return this.#v2;
   }
@@ -294,9 +302,11 @@ export class PimClient {
   /** Signing out: the Live connection and what it followed go, and so does everything this tab kept of chats. */
   stopLive() {
     this.#sidebarLive = false;
+    this.#v2?.clearCache();
     this.#v2?.stop();
     this.#v2 = null;
     this.#v2Following = false;
+    void wipeV2Cache();
     this.forget();
   }
 
@@ -310,6 +320,8 @@ export class PimClient {
     this.#remembered.clear();
     this.#warmed.clear();
     this.#pending.clear();
+    this.#v2?.clearCache();
+    void wipeV2Cache();
     this.#stream = EMPTY_STREAM;
     this.#set({
       view: EMPTY_STREAM.view,
@@ -481,8 +493,12 @@ export class PimClient {
    * a link to it, over the socket that's already open.
    */
   warm(session: string) {
-    const socket = this.#socket;
     if (session === this.#state.session) return;
+    if (serverGeneration() === "v2") {
+      this.#v2Link().warmChat(session);
+      return;
+    }
+    const socket = this.#socket;
     if (socket?.readyState !== WebSocket.OPEN) return;
     if (Date.now() - (this.#warmed.get(session) ?? 0) < WARM_INTERVAL_MS) {
       return;
@@ -491,6 +507,16 @@ export class PimClient {
     socket.send(
       JSON.stringify({ type: "snapshot", id: `${WARM_ID}${session}`, session }),
     );
+  }
+
+  /** Pim v2: gently prefetches a short list of recent chats in the background. */
+  warmRecent(sessions: readonly string[]) {
+    if (serverGeneration() === "v2") this.#v2Link().warmChats(sessions);
+  }
+
+  /** Pim v2: newest cursor applied to the sidebar topic. */
+  get sidebarCursor(): string | null {
+    return this.#v2?.sidebarCursor ?? null;
   }
 
   #remember(session: string, stream: StreamState) {

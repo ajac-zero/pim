@@ -102,6 +102,22 @@ describe("liveFetchSnapshot (Web Request/Response)", () => {
 		expect(res.status).toBe(500);
 		expect(await res.json()).toEqual({ error: "Unavailable" });
 	});
+
+	it("does not call stillValid redundantly after authenticate succeeds on HTTP snapshots", async () => {
+		let stillValidCalls = 0;
+		const hub = {
+			identity: {
+				authenticate: async () => principal,
+				stillValid: async () => {
+					stillValidCalls++;
+					return true;
+				},
+			},
+		} as never;
+		const res = await liveFetchSnapshot(hub, emptyPool, new Request("http://live/snapshot/nope"));
+		expect(res.status).toBe(404);
+		expect(stillValidCalls).toBe(0);
+	});
 });
 
 describe("attachLiveConnection (mock transports, no ws, no node:http)", () => {

@@ -6,6 +6,10 @@ export type Assessment = {
 	/** The earliest time (ms since epoch) a parked partition must be reactivated for a retry, poll or sleep; undefined when only an outside signal can wake it. */
 	readonly nextDueAt: number | undefined;
 	readonly reasons: readonly string[];
+	/** True when at least one non-parked task needs an owner. */
+	readonly tasksNeedOwner?: boolean;
+	/** Queued submission IDs whose conversation currently has no open tasks at all. */
+	readonly queuedWithoutTask?: readonly number[];
 };
 
 /** The time a task's checkpoint says it sleeps until: a generation retry (`until`), a deferred poll (`pollAt`), a compaction retry. */
@@ -63,18 +67,27 @@ export function assessInspection(inspection: HarnessInspection, now: number, opt
 		memo.set(task.record.id, result);
 		return result;
 	};
-	let needsOwner = false;
-	for (const task of inspection.tasks) if (!parked(task)) needsOwner = true;
+	let tasksNeedOwner = false;
+	for (const task of inspection.tasks) if (!parked(task)) tasksNeedOwner = true;
+	let needsOwner = tasksNeedOwner;
 	const live = new Map<number, boolean>();
 	for (const task of inspection.tasks) live.set(task.record.conversationId, (live.get(task.record.conversationId) ?? true) && (memo.get(task.record.id) ?? false));
+	const queuedWithoutTask: number[] = [];
 	for (const submission of inspection.submissions) {
 		if (submission.status !== "queued") continue;
 		// A queued input waits behind a run; only a parked run lets the partition sleep.
 		if (live.get(submission.conversationId) !== true) {
 			needsOwner = true;
 			reasons.push(`submission ${submission.id} is queued`);
+			if (!live.has(submission.conversationId)) queuedWithoutTask.push(submission.id);
 		}
 	}
 	const future = due.filter((at) => at > 0);
-	return { needsOwner, nextDueAt: needsOwner || future.length === 0 ? undefined : Math.min(...future), reasons };
+	return {
+		needsOwner,
+		nextDueAt: needsOwner || future.length === 0 ? undefined : Math.min(...future),
+		reasons,
+		tasksNeedOwner,
+		queuedWithoutTask,
+	};
 }

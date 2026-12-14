@@ -146,6 +146,8 @@ export class ResidentPartition {
 	#seq = 0;
 	#watch: { fingerprint: string; since: number } | undefined;
 	#watchedAt = 0;
+	/** Tracks queued submissions with no open tasks across quiet assessments so orphaned historical rows cannot pin a partition awake forever. */
+	#orphanQueued: { key: string; since: number } | undefined;
 	/** Whether the partition may hold notes a previous owner left for its conversations (`pending_notes`); looked at when it opens, and until each is written. */
 	#notes = true;
 
@@ -200,6 +202,7 @@ export class ResidentPartition {
 		this.#unsubscribe.push(
 			raw.observeCommits({ advance: (publication) => {
 				this.#dirty = true;
+				this.#orphanQueued = undefined;
 				runner.onCommit?.();
 				for (const change of publication.changes) {
 					if (change.type === "task") this.#observeTask(change.value.id, change.value.state.status, change.value.state.status === "waiting" ? change.value.state.on.length : -1);
@@ -415,9 +418,27 @@ export class ResidentPartition {
 		const seen = await this.runner.inbox.activationSeq(this.ownerId, this.partitionId);
 		const assessment = await this.assess();
 		if (assessment.needsOwner) {
+			const orphanedIds = !assessment.tasksNeedOwner ? (assessment.queuedWithoutTask ?? []) : [];
+			if (orphanedIds.length > 0) {
+				const key = orphanedIds.join(",");
+				if (this.#orphanQueued?.key !== key) {
+					this.#orphanQueued = { key, since: now };
+					this.#quietSince = undefined;
+					return;
+				}
+				if (now - this.#orphanQueued.since < this.runner.idleUnloadMs && !this.runner.steward.draining) {
+					this.#quietSince = undefined;
+					return;
+				}
+				// Same queued submission(s), zero open tasks, and zero commits for idleUnloadMs: orphaned row.
+				await this.release(seen, assessment.nextDueAt, "idle");
+				return;
+			}
+			this.#orphanQueued = undefined;
 			this.#quietSince = undefined;
 			return;
 		}
+		this.#orphanQueued = undefined;
 		this.#quietSince ??= now;
 		const idle = now - this.#quietSince >= this.runner.idleUnloadMs;
 		const overCapacity = this.runner.overCapacity();

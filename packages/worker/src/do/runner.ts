@@ -304,7 +304,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 				});
 				const relayed = await this.#timed("relay", () => this.relayCommands()).catch((error) => {
 					console.error("relay", error);
-					return { handed: 0, pending: true };
+					return { handed: 0, pending: true, deferred: false };
 				});
 				const relayBusy = relayed.handed > 0 || relayed.pending;
 				const worked = await this.#timed("runner", () => this.runRunner(relayBusy, Boolean(relayed.deferred))).catch((error) => {

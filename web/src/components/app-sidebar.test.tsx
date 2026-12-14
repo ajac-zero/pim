@@ -15,39 +15,20 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { useEffect } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppSidebar, ChatsPanel } from "~/components/app-sidebar";
 import { pim, type Session } from "~/lib/pim-api";
 import {
   accountQuery,
   agentsQuery,
-  appDirectoryQuery,
   approvalsQuery,
-  appsQuery,
   computerQuery,
   extensionsQuery,
   profileQuery,
   sessionsQuery,
 } from "~/lib/queries";
 
-// The terminal's own tests cover the PTY; here only whether it stays mounted matters.
-const terminal = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }));
-vi.mock("~/components/computer-terminal", () => ({
-  ComputerTerminal: () => {
-    useEffect(() => {
-      terminal.mounts++;
-      return () => {
-        terminal.unmounts++;
-      };
-    }, []);
-    return <div>Interactive guest PTY</div>;
-  },
-}));
-
 beforeEach(() => {
-  terminal.mounts = 0;
-  terminal.unmounts = 0;
   const stored = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => stored.get(key) ?? null,
@@ -88,7 +69,6 @@ function setup({
   approvals = [] as unknown[],
   computer = { state: "offline", managed: false, computer: null } as unknown,
   at = "/",
-  apps = [] as unknown[],
 } = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
@@ -109,8 +89,6 @@ function setup({
     bio: null,
   });
   client.setQueryData(["coding", "threads"], []);
-  client.setQueryData(appsQuery().queryKey, apps as never);
-  client.setQueryData(appDirectoryQuery().queryKey, []);
   const toggle = vi.fn();
   const root = createRootRoute({
     component: () => <AppSidebar onToggleCollapse={toggle} />,
@@ -145,15 +123,27 @@ it("is the only navigation column, with no icon rail and no Skills, Triggers or 
   }
 });
 
-it("has Agents and Settings in the footer's icons, which open their dialogs", async () => {
-  const { router } = setup();
+it("has Agents and Settings in the footer's icons, which open their dialogs and are not draggable", async () => {
+  const { router } = setup({
+    computer: {
+      state: "online",
+      managed: true,
+      computer: { screen: false, hostname: "box" },
+    },
+  });
   const footer = (await screen.findByRole("button", { name: "Profile" }))
     .parentElement as HTMLElement;
-  expect(
-    within(footer)
-      .getAllByRole("link")
-      .map((link) => link.getAttribute("aria-label")),
-  ).toEqual(["Agents", "Connectors", "Settings"]);
+  const links = within(footer).getAllByRole("link");
+  expect(links.map((link) => link.getAttribute("aria-label"))).toEqual([
+    "Agents",
+    "Connectors",
+    "Terminal",
+    "Computer",
+    "Settings",
+  ]);
+  for (const link of links) {
+    expect(link.getAttribute("draggable")).toBeNull();
+  }
   fireEvent.click(within(footer).getByRole("link", { name: "Agents" }));
   await waitFor(() =>
     expect(router.state.location.search).toMatchObject({ dialog: "agents" }),
@@ -164,18 +154,36 @@ it("has Agents and Settings in the footer's icons, which open their dialogs", as
   );
 });
 
-it("has no search field or New chat row, only icons beside a Chats title", async () => {
-  setup({ sessions: [chat("a")] });
+it("keeps the sidebar fixed as a chats list with a static title and no docked mini-views", async () => {
+  // Legacy section collapse / dock keys in localStorage are ignored.
+  localStorage.setItem("pim-sidebar-sections-collapsed", '["chats"]');
+  localStorage.setItem(
+    "pim-sidebar-sections-order",
+    '["connectors","chats","terminal"]',
+  );
+  setup({
+    sessions: [chat("a")],
+    computer: {
+      state: "online",
+      managed: true,
+      computer: { screen: false, hostname: "box" },
+    },
+  });
   const title = await screen.findByRole("heading", { name: "Chats" });
+  expect(screen.queryByRole("button", { name: "Chats" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Connectors" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Terminal" })).toBeNull();
+  expect(screen.queryByRole("separator")).toBeNull();
   expect(screen.queryByRole("textbox", { name: "Search chats" })).toBeNull();
   expect(screen.queryByText("Conversations")).toBeNull();
+  expect(chatLinks()).toEqual(["a"]);
   const header = title.parentElement as HTMLElement;
   expect(
     within(header)
       .getAllByRole("button")
       .map((button) => button.getAttribute("aria-label") ?? button.textContent),
-  ).toEqual(["Chats", "New chat"]);
-  // Search and Notifications sit in the top row, before the collapse control.
+  ).toEqual(["New chat"]);
+  // Search, Tags and Notifications sit in the top row, before the hide-sidebar control.
   const top = screen.getByRole("button", { name: "Search chats" })
     .parentElement as HTMLElement;
   expect(
@@ -190,95 +198,6 @@ it("has no search field or New chat row, only icons beside a Chats title", async
   ]);
   // New chat is an icon: no button shows its name as text.
   expect(screen.queryByText("New chat")).toBeNull();
-});
-
-it("collapses the Chats list to its title, remembers it, and opens it again for a search", async () => {
-  setup({ sessions: [chat("apples")] });
-  const toggle = await screen.findByRole("button", { name: "Chats" });
-  const nav = screen.getByRole("navigation", { name: "Chats", hidden: true });
-  expect(toggle.getAttribute("aria-controls")).toBe(nav.id);
-  expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  fireEvent.click(toggle);
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  expect(nav.hidden).toBe(true);
-  expect(screen.queryByRole("link", { name: "apples" })).toBeNull();
-  expect(screen.getByRole("button", { name: "New chat" })).toBeTruthy();
-  expect(localStorage.getItem("pim-sidebar-sections-collapsed")).toBe(
-    '["chats"]',
-  );
-  // An empty search field leaves the list as it was; typing shows the matches without forgetting the choice.
-  fireEvent.click(screen.getByRole("button", { name: "Search chats" }));
-  const input = await screen.findByRole("textbox");
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.change(input, { target: { value: "app" } });
-  expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  expect(nav.hidden).toBe(false);
-  fireEvent.keyDown(input, { key: "Escape" });
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-});
-
-it("starts with Chats collapsed when it was left that way, and shows what waits on its title", async () => {
-  localStorage.setItem("pim-sidebar-sections-collapsed", '["chats"]');
-  setup({
-    sessions: [
-      chat("quiet"),
-      chat("unread", { unread: true }),
-      chat("tagged", { tags: ["Research"], unread: true }),
-    ],
-  });
-  const toggle = await screen.findByRole("button", { name: /^Chats/ });
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  expect(
-    within(toggle).getByRole("img", { name: "Unread response" }),
-  ).toBeTruthy();
-  cleanup();
-  setup({
-    sessions: [chat("unread", { unread: true }), chat("ask")],
-    approvals: [approval("1", "ask")],
-  });
-  expect(
-    within(await screen.findByRole("button", { name: /^Chats/ })).getByRole(
-      "img",
-      { name: "Waiting for your approval" },
-    ),
-  ).toBeTruthy();
-});
-
-/** The sections' heights as the DOM would report them: 300px each, so two of them share 600px. */
-function sectionsAre600Together() {
-  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: Element) {
-      return {
-        height: this.hasAttribute("data-section") ? 300 : 600,
-        top: 0,
-      } as DOMRect;
-    },
-  );
-}
-const weights = () =>
-  JSON.parse(localStorage.getItem("pim-sidebar-weights") ?? "null");
-
-it("splits the height between Chats and a docked section, and drops the handle when collapsed", async () => {
-  sectionsAre600Together();
-  localStorage.setItem("pim-sidebar-sections-order", '["connectors","chats"]');
-  localStorage.setItem("pim-sidebar-weights", '{"connectors":0.4,"chats":0.6}');
-  setup({ sessions: [chat("apples")] });
-  const handle = await screen.findByRole("separator", {
-    name: "Resize Connectors and Chats",
-  });
-  expect(handle.getAttribute("aria-orientation")).toBe("horizontal");
-  expect(handle.getAttribute("aria-valuenow")).toBe("60");
-  expect(handle.tabIndex).toBe(0);
-  fireEvent.keyDown(handle, { key: "ArrowUp" });
-  expect(weights()).toEqual({ connectors: 0.36, chats: 0.64 });
-  fireEvent.doubleClick(handle);
-  expect(localStorage.getItem("pim-sidebar-weights")).toBeNull();
-
-  const toggle = screen.getByRole("button", { name: "Chats" });
-  fireEvent.click(toggle);
-  expect(screen.queryByRole("separator")).toBeNull();
-  fireEvent.click(toggle);
-  expect(screen.getByRole("separator")).toBeTruthy();
 });
 
 it("puts the search field above the chats list, in the sidebar and in a drawer's list", async () => {
@@ -333,11 +252,7 @@ const drag = (data: Record<string, string> = {}) => ({
     },
   },
 });
-const NONE = "0 0 auto";
 const CHAT = "application/x-pim-chat";
-const SECTION = "application/x-pim-sidebar-section";
-const lit = (element: HTMLElement) =>
-  element.className.includes("ring-primary");
 
 it("adds a tag when a chat is dropped onto a tag branch in Tags view", async () => {
   const setTags = vi
@@ -352,6 +267,26 @@ it("adds a tag when a chat is dropped onto a tag branch in Tags view", async () 
   fireEvent.dragOver(branch, drag({ [CHAT]: "loose" }));
   fireEvent.drop(branch, drag({ [CHAT]: "loose" }));
   await waitFor(() => expect(setTags).toHaveBeenCalledWith("loose", ["MS/AI"]));
+});
+
+it("places the collapsible arrow at the end of each tag header in Tags view", async () => {
+  setup({
+    sessions: [chat("paper", { tags: ["MS/AI"] })],
+    at: "/?panel=tags",
+  });
+  const msButton = await screen.findByRole("button", { name: /^MS/ });
+  const children = Array.from(msButton.children);
+  const last = children[children.length - 1];
+  expect(last?.tagName.toLowerCase()).toBe("svg");
+  expect(last?.getAttribute("class")).toContain("transition-transform");
+  // The first child is the Tag icon, not the collapsible chevron.
+  expect(children[0]?.getAttribute("class")).not.toContain(
+    "transition-transform",
+  );
+  expect(msButton.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(msButton);
+  expect(msButton.getAttribute("aria-expanded")).toBe("false");
+  expect(last?.getAttribute("class")).toContain("-rotate-90");
 });
 
 it("New chat opens the New chat dialog", async () => {
@@ -434,6 +369,7 @@ it("filters chats to those needing you, approvals first and then unread, newest 
 
   fireEvent.click(bell);
   await waitFor(() => expect(bell.getAttribute("aria-pressed")).toBe("true"));
+  expect(screen.getByRole("heading", { name: "Notifications" })).toBeTruthy();
   expect(chatLinks()).toEqual([
     "approval new",
     "approval old",
@@ -528,6 +464,7 @@ it("shows all chats by recency in Chats view, and toggles a simulated nested tag
   expect(tagBtn.getAttribute("aria-pressed")).toBe("false");
   fireEvent.click(tagBtn);
   const tagsList = await screen.findByRole("list", { name: "Tags" });
+  expect(screen.getByRole("heading", { name: "Tags" })).toBeTruthy();
   expect(tagBtn.getAttribute("aria-pressed")).toBe("true");
   expect(within(tagsList).getByText("MS")).toBeTruthy();
   expect(within(tagsList).getByText("AI")).toBeTruthy();
@@ -610,283 +547,6 @@ it("hides the sidebar from a control at its top beside Pim's mark", async () => 
     await screen.findByRole("button", { name: "Hide or show the sidebar" }),
   );
   expect(toggle).toHaveBeenCalledOnce();
-});
-
-const DOCK = "application/x-pim-sidebar-dock";
-const ONLINE = {
-  state: "online",
-  managed: true,
-  computer: { screen: false, hostname: "box" },
-};
-const order = () =>
-  Array.from(document.querySelectorAll("[data-section]")).map((section) =>
-    section.getAttribute("data-section"),
-  );
-const storedOrder = () => localStorage.getItem("pim-sidebar-sections-order");
-const footerIcon = (name: string) =>
-  screen.getByRole("link", { name }) as HTMLElement;
-/** A section's header row, the handle it is dragged by. */
-const headerOf = (name: string) =>
-  screen.getByRole("button", { name }).closest("div[draggable]") as HTMLElement;
-
-/** Drags a footer icon and drops it on `target`, the way a browser sends the events. */
-function dropIcon(name: string, target: HTMLElement) {
-  const data: Record<string, string> = {};
-  fireEvent.dragStart(footerIcon(name), drag(data));
-  fireEvent.dragOver(target, drag(data));
-  fireEvent.drop(target, drag(data));
-  fireEvent.dragEnd(footerIcon(name));
-}
-
-it("docks Connectors and Terminal where their footer icons are dropped, once, and remembers them", async () => {
-  setup({ computer: ONLINE });
-  const chats = await screen.findByRole("navigation", { name: "Chats" });
-  expect(order()).toEqual(["chats"]);
-  expect(footerIcon("Connectors").getAttribute("draggable")).toBe("true");
-  expect(footerIcon("Terminal").getAttribute("draggable")).toBe("true");
-  // Agents and Settings are plain links.
-  expect(footerIcon("Agents").getAttribute("draggable")).toBeNull();
-
-  // Over a section the drop is highlighted, and the icon's own address is not what is carried.
-  const data: Record<string, string> = {};
-  fireEvent.dragStart(footerIcon("Connectors"), drag(data));
-  expect(data).toEqual({ [DOCK]: "connectors" });
-  fireEvent.dragOver(chats, drag(data));
-  expect(lit(chats.parentElement as HTMLElement)).toBe(true);
-  fireEvent.drop(chats, drag(data));
-  fireEvent.dragEnd(footerIcon("Connectors"));
-  expect(order()).toEqual(["connectors", "chats"]);
-  expect(storedOrder()).toBe('["connectors","chats"]');
-  expect(screen.getByRole("region", { name: "Connectors" })).toBeTruthy();
-
-  dropIcon("Terminal", screen.getByRole("region", { name: "Connectors" }));
-  expect(order()).toEqual(["terminal", "connectors", "chats"]);
-
-  // Dropped again, an icon moves its section instead of docking a second one.
-  dropIcon("Connectors", screen.getByRole("region", { name: "Terminal" }));
-  expect(order()).toEqual(["connectors", "terminal", "chats"]);
-  dropIcon("Terminal", headerOf("Terminal"));
-  expect(order()).toEqual(["connectors", "terminal", "chats"]);
-  expect(screen.getAllByRole("region", { name: "Terminal" })).toHaveLength(1);
-  // The icons still open the dialogs.
-  expect(footerIcon("Terminal").getAttribute("href")).toContain(
-    "dialog=terminal",
-  );
-  cleanup();
-
-  // The next visit has them where they were left.
-  setup({ computer: ONLINE });
-  await screen.findByRole("region", { name: "Connectors" });
-  expect(order()).toEqual(["connectors", "terminal", "chats"]);
-});
-
-it("reorders three sections by their titles, collapses each on its own, and sizes only open neighbours", async () => {
-  sectionsAre600Together();
-  localStorage.setItem(
-    "pim-sidebar-sections-order",
-    '["chats","connectors","terminal"]',
-  );
-  setup({ computer: ONLINE, sessions: [chat("apples")] });
-  await screen.findByRole("region", { name: "Terminal" });
-  expect(order()).toEqual(["chats", "connectors", "terminal"]);
-  expect(screen.getAllByRole("separator")).toHaveLength(2);
-
-  // A title dropped on another's takes its place, and the others make room.
-  fireEvent.dragStart(headerOf("Terminal"), drag({}));
-  fireEvent.drop(
-    screen.getByRole("navigation", { name: "Chats" }),
-    drag({ [SECTION]: "terminal" }),
-  );
-  fireEvent.dragEnd(headerOf("Terminal"));
-  expect(order()).toEqual(["terminal", "chats", "connectors"]);
-  fireEvent.dragStart(headerOf("Terminal"), drag({}));
-  fireEvent.drop(
-    screen.getByRole("region", { name: "Connectors" }),
-    drag({ [SECTION]: "terminal" }),
-  );
-  fireEvent.dragEnd(headerOf("Terminal"));
-  expect(order()).toEqual(["chats", "connectors", "terminal"]);
-  expect(storedOrder()).toBe('["chats","connectors","terminal"]');
-
-  // Collapsing one leaves the handle between the remaining open sections.
-  fireEvent.click(screen.getByRole("button", { name: "Connectors" }));
-  expect(localStorage.getItem("pim-sidebar-sections-collapsed")).toBe(
-    '["connectors"]',
-  );
-  expect(
-    screen
-      .getAllByRole("separator")
-      .map((handle) => handle.getAttribute("aria-label")),
-  ).toEqual(["Resize Chats and Terminal"]);
-  const [first] = screen.getAllByRole("separator");
-  fireEvent.keyDown(first as HTMLElement, { key: "ArrowUp" });
-  const sized = weights();
-  expect(Object.keys(sized).sort()).toEqual(["chats", "terminal"]);
-  expect(sized.chats + sized.terminal).toBeCloseTo(1, 3);
-  expect(sized.terminal).toBeGreaterThan(sized.chats);
-
-  // Collapsed sections stack at the top, with no gap, whatever their order.
-  for (const name of ["Chats", "Terminal"]) {
-    fireEvent.click(screen.getByRole("button", { name }));
-  }
-  expect(screen.queryByRole("separator")).toBeNull();
-  for (const section of document.querySelectorAll<HTMLElement>(
-    "[data-section]",
-  )) {
-    expect(section.style.flex).toBe(NONE);
-    expect(section.className).not.toContain("mt-auto");
-  }
-});
-
-it("undocks Connectors and Terminal from their headers' × buttons, and gives Chats none", async () => {
-  localStorage.setItem(
-    "pim-sidebar-sections-order",
-    '["connectors","chats","terminal"]',
-  );
-  setup({ computer: ONLINE });
-  await screen.findByRole("region", { name: "Terminal" });
-  expect(
-    screen.queryByRole("button", { name: "Remove Chats from the sidebar" }),
-  ).toBeNull();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Remove Connectors from the sidebar" }),
-  );
-  expect(order()).toEqual(["chats", "terminal"]);
-  fireEvent.click(
-    screen.getByRole("button", { name: "Remove Terminal from the sidebar" }),
-  );
-  expect(order()).toEqual(["chats"]);
-  expect(storedOrder()).toBe('["chats"]');
-  // Their icons are where they come back from.
-  expect(footerIcon("Connectors")).toBeTruthy();
-  expect(footerIcon("Terminal")).toBeTruthy();
-});
-
-it("undocks a section dragged from its title onto the footer, and lights the footer only for one that can be undocked", async () => {
-  localStorage.setItem("pim-sidebar-sections-order", '["connectors","chats"]');
-  setup();
-  await screen.findByRole("region", { name: "Connectors" });
-  const footer = screen.getByRole("button", { name: "Profile" })
-    .parentElement as HTMLElement;
-
-  // Chats can't leave the sidebar, so the footer takes no part in its drag.
-  fireEvent.dragStart(headerOf("Chats"), drag({}));
-  fireEvent.dragOver(footer, drag({ [SECTION]: "chats" }));
-  expect(lit(footer)).toBe(false);
-  fireEvent.drop(footer, drag({ [SECTION]: "chats" }));
-  expect(order()).toEqual(["connectors", "chats"]);
-  fireEvent.dragEnd(headerOf("Chats"));
-
-  fireEvent.dragStart(headerOf("Connectors"), drag({}));
-  fireEvent.dragOver(footer, drag({ [SECTION]: "connectors" }));
-  expect(lit(footer)).toBe(true);
-  fireEvent.drop(footer, drag({ [SECTION]: "connectors" }));
-  expect(lit(footer)).toBe(false);
-  expect(order()).toEqual(["chats"]);
-  expect(storedOrder()).toBe('["chats"]');
-});
-
-it("keeps a docked Terminal's shell mounted through collapsing and reordering, and says so while the computer is offline", async () => {
-  localStorage.setItem("pim-sidebar-sections-order", '["chats","terminal"]');
-  setup({ computer: ONLINE });
-  const shell = await screen.findByText("Interactive guest PTY");
-  expect(terminal.mounts).toBe(1);
-  const toggle = screen.getByRole("button", { name: "Terminal" });
-  const body = document.getElementById(
-    toggle.getAttribute("aria-controls") as string,
-  ) as HTMLElement;
-  expect(body.contains(shell)).toBe(true);
-
-  fireEvent.click(toggle);
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  expect(body.hidden).toBe(true);
-  expect(shell.isConnected).toBe(true);
-
-  // Moved above Chats, the same terminal is carried along, not started again.
-  fireEvent.dragStart(headerOf("Terminal"), drag({}));
-  fireEvent.drop(
-    screen.getByRole("navigation", { name: "Chats" }),
-    drag({ [SECTION]: "terminal" }),
-  );
-  expect(order()).toEqual(["terminal", "chats"]);
-  fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
-  expect(body.hidden).toBe(false);
-  expect(screen.getByText("Interactive guest PTY")).toBe(shell);
-  expect(terminal.mounts).toBe(1);
-  expect(terminal.unmounts).toBe(0);
-  cleanup();
-
-  // No computer online, no terminal to connect: a short message in its place.
-  setup();
-  expect(
-    await screen.findByText(/available while your computer is online/),
-  ).toBeTruthy();
-  expect(screen.queryByText("Interactive guest PTY")).toBeNull();
-  expect(screen.getByRole("region", { name: "Terminal" })).toBeTruthy();
-});
-
-it("lists the connected connectors with their state, each opening the Connectors dialog, and the section opens it too", async () => {
-  localStorage.setItem(
-    "pim-sidebar-sections-order",
-    '["folders","chats","connectors"]',
-  );
-  const connection = (id: string, name: string, state: string) => ({
-    id,
-    app: null,
-    name,
-    url: "https://example.com",
-    state,
-    error: null,
-    authUrl: null,
-    agents: [],
-    tools: [],
-  });
-  const { router } = setup({
-    apps: [
-      connection("1", "Gmail", "ready"),
-      connection("2", "Notion", "authenticating"),
-      connection("3", "Slack", "failed"),
-    ],
-  });
-  const section = await screen.findByRole("region", { name: "Connectors" });
-  expect(
-    Array.from(section.querySelectorAll("li .truncate")).map(
-      (name) => name.textContent,
-    ),
-  ).toEqual(["Gmail", "Notion", "Slack"]);
-  expect(
-    within(section)
-      .getAllByRole("img")
-      .map((dot) => dot.getAttribute("aria-label")),
-  ).toEqual(["Connected", "Waiting for you to sign in", "Couldn't connect"]);
-
-  fireEvent.click(within(section).getByRole("link", { name: /Notion/ }));
-  await waitFor(() =>
-    expect(router.state.location.search).toMatchObject({ dialog: "apps" }),
-  );
-  await router.navigate({ to: ".", search: {} as never });
-  fireEvent.click(
-    within(section).getByRole("link", { name: "Open Connectors in full" }),
-  );
-  await waitFor(() =>
-    expect(router.state.location.search).toMatchObject({ dialog: "apps" }),
-  );
-});
-
-it("says so when no connector is connected, and a docked Terminal opens its dialog", async () => {
-  localStorage.setItem(
-    "pim-sidebar-sections-order",
-    '["folders","chats","connectors","terminal"]',
-  );
-  const { router } = setup({ computer: ONLINE });
-  const connectors = await screen.findByRole("region", { name: "Connectors" });
-  expect(
-    within(connectors).getByText("No connectors connected yet."),
-  ).toBeTruthy();
-  fireEvent.click(screen.getByRole("link", { name: "Open Terminal in full" }));
-  await waitFor(() =>
-    expect(router.state.location.search).toMatchObject({ dialog: "terminal" }),
-  );
 });
 
 it("deletes a chat optimistically at 0ms before DELETE resolves, navigates immediately, and rolls back if the request fails", async () => {

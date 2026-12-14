@@ -24,6 +24,12 @@ describe("what a change reaches", () => {
 		const s = scope("web/src/components/chat/thread.tsx");
 		expect(s.full).toBe(false);
 		expect(jobs(s)).toEqual(["image-web", "lint", "lint-web", "node", "typecheck", "web", "web-build"]);
+		// Pull requests skip Docker image builds (Cloudflare Workers deploy does not use them; pushes to main keep them for publish.yml).
+		const pr = selectScope(["web/src/components/chat/thread.tsx"], graph, { root, event: "pull_request" });
+		expect(pr.jobs["image-web"]).toBe(false);
+		expect(pr.jobs["image-backend"]).toBe(false);
+		expect(pr.jobs["image-computer"]).toBe(false);
+		expect(pr.images.web).toBe(true);
 		expect(s.typecheck).toEqual({ root: false, packages: [], web: true });
 		// Nothing of the backend: not its packages, not its integration tests, not its image, and nothing of the computer or the daemons.
 		expect(s.packages).toEqual({ rest: [], server: false });

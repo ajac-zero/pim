@@ -178,6 +178,7 @@ export function copySources(dockerfile, root = ROOT) {
  */
 export function selectScope(files, graph = buildGraph(), options = {}) {
 	const root = options.root ?? ROOT;
+	const buildImages = options.event !== "pull_request";
 	const scopeOf = ({ full, reason, changed, reached }) => {
 		const packages = [...reached].filter((c) => c.startsWith("packages/")).map((c) => c.slice("packages/".length)).sort();
 		const has = (c) => full || reached.has(c);
@@ -209,9 +210,9 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 				"server": checks.packages.server,
 				// The workerd conformance test: the wrangler bundle in Miniflare against real PostgreSQL and MinIO. It runs whenever the Worker or anything it imports changed.
 				workerd: has("packages/worker"),
-				"image-backend": images.backend,
-				"image-web": images.web,
-				"image-computer": images.computer,
+				"image-backend": buildImages && images.backend,
+				"image-web": buildImages && images.web,
+				"image-computer": buildImages && images.computer,
 				// The registry adapter and the promotions against a real buildx and registry.
 				// The self-hosted Langfuse recipe against real Docker: what it renders, pins and starts, and the exporter that feeds it. Not on every full run: the images are heavy.
 				langfuse: changed.some((f) => inside(f, "deploy/langfuse") || inside(f, "deploy/compose") || inside(f, "packages/ops/src/observability") || f === "packages/server/src/telemetry.ts" || f === "scripts/langfuse-smoke.mjs" || f === "scripts/langfuse-qualify.sh"),
@@ -271,7 +272,7 @@ function main() {
 	const args = Object.fromEntries(process.argv.slice(2).reduce((pairs, arg, i, all) => (arg.startsWith("--") ? [...pairs, [arg.slice(2), all[i + 1]]] : pairs), []));
 	const event = args.event ?? process.env.GITHUB_EVENT_NAME;
 	const files = changedFiles({ event, base: args.base, head: args.head });
-	const scope = selectScope(files);
+	const scope = selectScope(files, buildGraph(), { event });
 	const json = JSON.stringify(scope);
 	console.log(JSON.stringify(scope, null, 2));
 	if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `scope=${json}\n`);

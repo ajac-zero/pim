@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { toast } from "sonner";
-import { useStickToBottomContext } from "use-stick-to-bottom";
 import { terminalRuns } from "~/components/chat/terminal-dialog";
+import { useThreadScroll } from "~/components/chat/thread-scroll";
 import { useI18n } from "~/components/i18n";
 import {
   Check,
@@ -12,6 +12,7 @@ import {
   X,
 } from "~/components/icons";
 import { Button } from "~/components/ui/button";
+import { usePersistedFlag } from "~/lib/open-state";
 import type {
   FunctionCallItem,
   FunctionCallOutputItem,
@@ -35,10 +36,11 @@ export function ShellCall({
   approval?: ApprovalStatus;
 }) {
   const { t } = useI18n();
-  const { stopScroll } = useStickToBottomContext();
+  const { stopScroll } = useThreadScroll();
   const id = useId();
-  const [open, setOpen] = useState(false);
-  const [full, setFull] = useState(false);
+  // Expanded state survives the row unmounting off-screen in the virtual thread.
+  const [open, setOpen] = usePersistedFlag(`shell:${call.call_id}`);
+  const [full, setFull] = usePersistedFlag(`shell-full:${call.call_id}`);
   const [now, setNow] = useState(Date.now);
   const waiting = approval === "pending";
   const running =

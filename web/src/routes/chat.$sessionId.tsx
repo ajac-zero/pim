@@ -7,6 +7,7 @@ import {
 } from "@tanstack/react-router";
 import {
   type CSSProperties,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -92,6 +93,8 @@ function writeLeftCanvas(sessionId: string, search?: ChatSearch) {
     // Without storage nothing is remembered.
   }
 }
+
+const sendUiTurn = (text: string) => pimClient.send(text);
 
 export const Route = createFileRoute("/chat/$sessionId")({
   beforeLoad: ({ params, search, preload }) => {
@@ -346,6 +349,9 @@ function ChatPage() {
     useElementHeight<HTMLDivElement>();
   // Text a suggestion puts in the message box to edit, not sent.
   const [fill, setFill] = useState<{ text: string; id: number }>();
+  const handleDiscard = useCallback((content: Parameters<typeof textOf>[0]) => {
+    setFill({ text: textOf(content), id: Date.now() });
+  }, []);
   // Half the width of the thread's scrollbar. Overlay scrollbars take none, but
   // they still draw over the thread's right edge, so the composer leaves a strip
   // there either way, or it would cover the scrollbar as it reaches the bottom.
@@ -443,11 +449,9 @@ function ChatPage() {
                 view={view}
                 pending={pending}
                 // A message given up on goes back in the message box, to send again or change.
-                onDiscard={(content) =>
-                  setFill({ text: textOf(content), id: Date.now() })
-                }
+                onDiscard={handleDiscard}
                 // A ui block's form sends its turn the same way the composer does.
-                sendTurn={(text) => pimClient.send(text)}
+                sendTurn={sendUiTurn}
                 composerHeight={composerHeight}
                 composerCardHeight={composerCardHeight}
                 footer={

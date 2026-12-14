@@ -1,8 +1,8 @@
 import { type UiResponse, uiResponseOf } from "@pim/ui-lang";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  Fragment,
   memo,
   type ReactNode,
   useCallback,
@@ -13,10 +13,10 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
-import { useStickToBottomContext } from "use-stick-to-bottom";
 import { ArtifactCard, artifactReference } from "~/components/artifact";
 import {
   AssistantMessage,
+  EMPTY_IMAGES,
   EmailedMessage,
   EventNotice,
   GeneratedImage,
@@ -38,23 +38,24 @@ import {
   TaskJump,
 } from "~/components/chat/tasks";
 import { useTerminal } from "~/components/chat/terminal-dialog";
+import {
+  ThreadScrollContext,
+  type ThreadScrollController,
+} from "~/components/chat/thread-scroll";
 import { mentionsUser, useUserNames } from "~/components/chat/user-names";
 import { CHATGPT_USAGE_URL } from "~/components/chatgpt-logo";
 import { type TranslationKey, useI18n } from "~/components/i18n";
 import {
   AlertCircle,
+  ArrowDownIcon,
   ArrowUp,
+  AtSign,
   ChevronRight,
   Clock,
   Loader2,
 } from "~/components/icons";
 import { Button } from "~/components/ui/button";
-import {
-  Conversation,
-  ConversationContent,
-  ConversationMentionButton,
-  ConversationScrollButton,
-} from "~/components/ui/conversation";
+import { floatingButtonClass } from "~/components/ui/conversation";
 import { SentWidgets, shownWidgets } from "~/components/widgets";
 import type {
   FunctionCallItem,
@@ -70,6 +71,7 @@ import {
   type ModelProblem,
   type SessionView,
   type ThreadEntry,
+  type ThreadRow,
   taskHistory,
   thinkingSince,
   userItem,
@@ -82,7 +84,6 @@ import {
   appsQuery,
 } from "~/lib/queries";
 import { useForkChat } from "~/lib/start-chat";
-import { useTranscriptWindow } from "~/lib/transcript-window";
 
 /**
  * Tools whose answer names an app's or a note's version, shown as the app itself: one made, changed or shown again.
@@ -133,13 +134,125 @@ const SCROLL_BUTTON_GAP = 16;
 const HEADER_INSET = 24;
 
 /**
- * Where each chat was scrolled to, by session, for this page's lifetime. A
- * chat read to the bottom has no entry: it opens at the bottom and follows
- * new messages.
+ * Where each chat was scrolled to, by session, for this page's lifetime: the
+ * keyed row at the top of the view and the offset into it, so restoring a
+ * chat lands on the same message even before every row above it has been
+ * measured. A chat read to the bottom has no entry: it opens at the bottom
+ * and follows new messages.
  */
-const scrollPositions = new Map<string, number>();
-/** How close to the bottom counts as there, as `use-stick-to-bottom` counts it. */
+const scrollPositions = new Map<string, { key: string; offset: number }>();
+/** How close to the bottom counts as there, for following and for opening at the bottom. */
 const NEAR_BOTTOM = 70;
+/** Rows kept mounted beyond each edge of the viewport. */
+const OVERSCAN = 5;
+/** Scroll offset from the top at which older server pages start loading. */
+const PREFETCH_MARGIN_PX = 800;
+/** If what is loaded barely fills the viewport, pull older pages (bounded) so scrolling up works at once. */
+const FILL_VIEWPORT_MARGIN_PX = 200;
+const MAX_AUTO_PREFETCH = 3;
+
+/** The mentions the person has had in view on this page, by the key their messages carry. */
+const seenMentions = new Set<string>();
+
+/**
+ * What a rendered row is, for the spacing between rows: the old stylesheet
+ * spaced siblings by their neighbours' kinds, which a virtualized row's
+ * wrapper cannot see, so the gap is worked out from the previous row instead.
+ */
+type RowKind =
+  | "user"
+  | "assistant"
+  | "work"
+  | "thinking"
+  | "task"
+  | "other"
+  | "none";
+
+/** One row of the virtual list: a thread row, or the chrome before and after them. */
+type DisplayRow =
+  | { type: "earlier-error"; key: string }
+  | { type: "header"; key: string; node: ReactNode }
+  | { type: "row"; key: string; row: ThreadRow }
+  | { type: "thinking"; key: string }
+  | { type: "trailing"; key: string; node: ReactNode };
+
+/** The gap above a row of `kind` after a row of `prev`, as the old sibling stylesheet spaced them. */
+function spacingAbove(
+  prev: RowKind | null,
+  kind: RowKind,
+): { paddingTop: number; borderTop: boolean } {
+  if (prev === null || prev === "none" || kind === "none") {
+    return { paddingTop: 0, borderTop: false };
+  }
+  // An assistant row after an assistant row: 12px above its top border, and
+  // the padding under the border is the border row's own (see the render).
+  if (prev === "assistant" && kind === "assistant") {
+    return { paddingTop: 12, borderTop: true };
+  }
+  if (prev === "assistant" && kind === "task")
+    return { paddingTop: 0, borderTop: false };
+  if (prev === "user" && kind === "assistant")
+    return { paddingTop: 0, borderTop: false };
+  if (prev === "user" && kind === "user")
+    return { paddingTop: 8, borderTop: false };
+  if (prev === "user" && kind === "work")
+    return { paddingTop: 0, borderTop: false };
+  if (prev === "work" && kind === "assistant")
+    return { paddingTop: 12, borderTop: false };
+  if (prev === "work" && kind === "thinking")
+    return { paddingTop: 8, borderTop: false };
+  return { paddingTop: 20, borderTop: false };
+}
+
+/** A rough height for a row not yet measured, by what it holds; measuring replaces it on sight. */
+function estimateDisplayRow(row: DisplayRow | undefined): number {
+  if (!row) return 80;
+  switch (row.type) {
+    case "earlier-error":
+      return 36;
+    case "header":
+      return 32;
+    case "thinking":
+      return 24;
+    case "trailing":
+      return 90;
+    case "row": {
+      const threadRow = row.row;
+      if (threadRow.kind === "work") {
+        return Math.min(420, 44 + threadRow.steps.length * 30);
+      }
+      if (threadRow.kind === "reply") {
+        return estimateText(threadRow.text, 130);
+      }
+      const { entry } = threadRow;
+      if (entry.kind === "handoff") return estimateText(entry.text, 130);
+      if (entry.kind === "notice") return 40;
+      const { item } = entry;
+      if (item.type === "message") {
+        return estimateText(messageText(item as MessageItem), 90);
+      }
+      return 56;
+    }
+  }
+}
+
+function estimateText(text: string, base: number): number {
+  const lines = Math.min(text.length / 55, 40);
+  return Math.min(900, base + lines * 22);
+}
+
+/** A sent reply's widgets, drawn by a memo of their own so the reply carrying them keeps its memo too. */
+const ReplyAttachments = memo(function ReplyAttachments({
+  requested,
+  output,
+}: {
+  requested: number;
+  output: unknown;
+}) {
+  const widgets = useMemo(() => shownWidgets(output), [output]);
+  if (!widgets || widgets.length === 0) return null;
+  return <SentWidgets requested={requested} widgets={widgets} />;
+});
 
 /** Pim's copies of images a handed-over task shows, which it names by their own addresses. */
 function handedImages(text: string): Record<string, string> {
@@ -513,20 +626,26 @@ export const Thread = memo(function Thread({
       liveKeys.has(row.key),
   );
 
-  const { start: windowStart, earlier: showEarlier } = useTranscriptWindow(
-    sessionId,
-    rows.length,
+  // One stable fork callback for every reply row, keyed by message id, so a
+  // row's memo holds across the thread's other changes.
+  const forkMessage = useCallback(
+    (messageId: string) => fork(messageId),
+    [fork],
   );
-  const earlierRows = windowStart;
 
   const earlierOnServer = usePimClient((state) => state.earlier);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [earlierError, setEarlierError] = useState(false);
   const loadingEarlierRef = useRef(false);
+  // No automatic page load again until the reader scrolls away from the top:
+  // anchoring writes scrollTop itself (a prepend, the error row appearing),
+  // and those writes must not read as "scrolled to the top" and cascade.
+  const autoLoadLatchRef = useRef(false);
 
   const loadServerEarlier = useCallback(() => {
     if (loadingEarlierRef.current) return;
     loadingEarlierRef.current = true;
+    autoLoadLatchRef.current = true;
     setLoadingEarlier(true);
     setEarlierError(false);
     pimClient
@@ -544,17 +663,31 @@ export const Thread = memo(function Thread({
     setEarlierError(false);
   }, []);
 
-  const visibleRows = useMemo(
-    () => rows.slice(windowStart),
-    [rows, windowStart],
+  // Image maps are parsed from a tool result's text; kept by that text, so a
+  // row's memo holds while the result stands.
+  const imagesCache = useRef(
+    new Map<string, Readonly<Record<string, string>>>(),
   );
-  const visibleKeys = useMemo(
-    () =>
-      visibleRows.map((row) =>
-        row.kind === "reply" || row.kind === "work" ? row.key : row.entry.key,
-      ),
-    [visibleRows],
+  const imagesFor = (output: unknown): Readonly<Record<string, string>> => {
+    const cacheKey = typeof output === "string" ? output : "";
+    const cached = imagesCache.current.get(cacheKey);
+    if (cached) return cached;
+    const parsed = sentImages(output);
+    const stable = Object.keys(parsed).length === 0 ? EMPTY_IMAGES : parsed;
+    imagesCache.current.set(cacheKey, stable);
+    return stable;
+  };
+  const handedCache = useRef(
+    new Map<string, Readonly<Record<string, string>>>(),
   );
+  const handedFor = (text: string): Readonly<Record<string, string>> => {
+    const cached = handedCache.current.get(text);
+    if (cached) return cached;
+    const parsed = handedImages(text);
+    const stable = Object.keys(parsed).length === 0 ? EMPTY_IMAGES : parsed;
+    handedCache.current.set(text, stable);
+    return stable;
+  };
 
   // While a newly submitted message is in flight or accepted, show the thinking indicator right
   // away so there is no blank gap while a brand-new chat is created and its partition boots.
@@ -573,293 +706,74 @@ export const Thread = memo(function Thread({
         : lastRow.entry.key
       : null;
 
-  return (
-    <Conversation
-      className="scrollbar-thin"
-      // A chat opens where it was left, already there: gliding down through
-      // the whole transcript reads as loading.
-      initial={scrollPositions.has(sessionId) ? false : "instant"}
-    >
-      <ConversationContent
-        scrollClassName="overflow-auto [overflow-anchor:none]"
-        className="relative mx-auto min-h-full w-full max-w-4xl px-4 md:px-8 [&>[data-speaker=assistant]+[data-notice=task]]:-mt-5 [&>[data-speaker=assistant]+[data-speaker=assistant]]:-mt-2 [&>[data-speaker=assistant]+[data-speaker=assistant]]:border-border/60 [&>[data-speaker=assistant]+[data-speaker=assistant]]:border-t [&>[data-speaker=assistant]+[data-speaker=assistant]]:pt-4 [&>[data-speaker=user]+[data-speaker=assistant]]:-mt-5 [&>[data-speaker=user]+[data-speaker=user]]:-mt-3 [&>[data-speaker=user]+[data-work]]:-mt-5 [&>[data-work]+[data-speaker=assistant]]:-mt-2 [&>[data-work]+[data-thinking]]:-mt-3"
-        style={{
-          paddingTop: HEADER_INSET,
-          paddingBottom:
-            (composerHeight ?? DEFAULT_COMPOSER_INSET) + COMPOSER_INSET_GAP,
-        }}
-      >
-        {startedBy && <StartedFrom startedBy={startedBy} />}
-        {continuedFrom && <ContinuedFrom session={continuedFrom} />}
-        {loadingEarlier && (
-          <div
-            data-thread-chrome="top"
-            className="pointer-events-none absolute inset-x-0 top-1.5 flex items-center justify-center text-muted-foreground"
-            role="status"
-            aria-label={t("loadingEarlierMessages")}
-          >
-            <Loader2 className="size-3.5 animate-spin" />
-          </div>
-        )}
-        {earlierError && (
-          <div
-            data-thread-chrome="top"
-            className="flex items-center justify-center gap-2 py-2 text-muted-foreground text-xs"
-          >
-            <span>{t("earlierMessagesFailed")}</span>
-            <Button variant="ghost" size="xs" onClick={loadServerEarlier}>
-              {t("retry")}
-            </Button>
-          </div>
-        )}
-        {visibleRows.map((row) => {
-          // In a chat from before agents answered in plain text, an email is a `send_to_user` call with the inbox as its channel.
-          if (row.kind === "reply" && row.sent?.sent.channel === "email") {
-            return (
-              <EmailedMessage
-                key={row.key}
-                subject={
-                  row.sent.sent.title ??
-                  row.sent.sent.message.split("\n")[0] ??
-                  ""
-                }
-                text={row.sent.sent.message}
-              />
-            );
-          }
-          if (row.kind === "reply") {
-            const { sent } = row;
-            return (
-              <AssistantMessage
-                key={row.key}
-                item={{
-                  type: "message",
-                  role: "assistant",
-                  content: [{ type: "output_text", text: row.text }],
-                }}
-                at={row.at}
-                provenance={row.provenance}
-                mention={mention(row.key, row.text)}
-                streaming={liveKeys.has(row.key)}
-                pinned={row.key === latestKey}
-                // Its key is its block's: the transcript entry's id, then the block's place in it.
-                onFork={
-                  forkable
-                    ? () => fork(row.key.split(":")[0] as string)
-                    : undefined
-                }
-                // The copies Pim keeps are in the text itself; a chat from before that has them in the call's result, which comes once the call has run.
-                images={
-                  sent
-                    ? outputs.has(sent.call.call_id)
-                      ? sentImages(outputs.get(sent.call.call_id)?.output)
-                      : null
-                    : liveKeys.has(row.key)
-                      ? null
-                      : {}
-                }
-                submitted={submittedAfter.get(row.key)}
-                messageId={row.key.split(":")[0]}
-                uiSend={sendTurn}
-                chat={visit ? undefined : sessionId}
-                attachments={
-                  sent && sent.sent.widgets.length > 0 ? (
-                    <SentWidgets
-                      requested={sent.sent.widgets.length}
-                      widgets={shownWidgets(
-                        outputs.get(sent.call.call_id)?.output,
-                      )}
-                    />
-                  ) : null
-                }
-              />
-            );
-          }
-          if (row.kind === "work") {
-            return (
-              <WorkedSteps
-                key={row.key}
-                steps={row.steps}
-                ms={row.ms}
-                time={row.time}
-                live={row.live}
-                apps={toolApps}
-              />
-            );
-          }
-          const { entry } = row;
-          // The task another agent handed over, said by that agent.
-          if (entry.kind === "handoff") {
-            const from = agents?.find(
-              (candidate) => candidate.name === entry.from,
-            );
-            return (
-              <AssistantMessage
-                key={entry.key}
-                speaker={<Speaker name={entry.from} agent={from} />}
-                item={{
-                  type: "message",
-                  role: "assistant",
-                  content: [{ type: "output_text", text: entry.text }],
-                }}
-                at={entry.at}
-                pinned={entry.key === latestKey}
-                images={handedImages(entry.text)}
-                submitted={submittedAfter.get(entry.key)}
-                messageId={entry.key}
-                uiSend={sendTurn}
-              />
-            );
-          }
-          // Told between an agent's messages and its next.
-          if (entry.kind === "notice" && entry.notice.model) {
-            return (
-              <ModelSwitchNotice key={entry.key} notice={entry.notice.model} />
-            );
-          }
-          if (entry.kind === "notice") {
-            // A decision whose approval is a step in the work is told there.
-            if (entry.notice.approval && placed.has(entry.notice.approval)) {
-              return <Fragment key={entry.key} />;
-            }
-            return (
-              <EventNotice
-                key={entry.key}
-                notice={entry.notice}
-                id={
-                  entry.notice.kind === "task"
-                    ? `task-update-${entry.key}`
-                    : undefined
-                }
-                at={entry.at}
-              >
-                {(history.notices.get(entry.key)?.length ?? 0) > 0 && (
-                  <div className="flex flex-col items-center gap-2 text-xs">
-                    {history.notices.get(entry.key)?.map((task) => (
-                      <TaskJump
-                        key={task.id}
-                        target={`task-call-${cardOf.get(task.id)}`}
-                      >
-                        <ArrowUp className="size-3" />
-                        {t("backToTask", { agent: task.agent.name })}
-                      </TaskJump>
-                    ))}
-                  </div>
-                )}
-              </EventNotice>
-            );
-          }
-          const { item } = entry;
-          if (item.type === "message") {
-            const send = pending.find(
-              (send) => `pending:${send.operationId}` === entry.key,
-            );
-            // An agent's message kept in the transcript draws its own blocks;
-            // what a person said is theirs.
-            if (entry.source === "user") {
-              return (
-                <UserMessage
-                  key={entry.key}
-                  item={item as MessageItem}
-                  at={entry.at}
-                  via={entry.via}
-                  onEdit={
-                    forkable && !liveKeys.has(entry.key) ? edit : undefined
-                  }
-                  onRetry={
-                    forkable && !liveKeys.has(entry.key)
-                      ? retryFromMessage
-                      : undefined
-                  }
-                  busy={view.running && !held}
-                  status={
-                    send && send.status !== "sent" ? (
-                      <SendStatus send={send} onDiscard={onDiscard} />
-                    ) : undefined
-                  }
-                />
-              );
-            }
-            return (
-              <AssistantMessage
-                key={entry.key}
-                item={item as MessageItem}
-                at={entry.at}
-                submitted={submittedAfter.get(entry.key)}
-                messageId={item.id}
-                uiSend={sendTurn}
-              />
-            );
-          }
-          if (item.type === "function_call") {
-            const call = item as FunctionCallItem;
-            if (call.name === "shell") {
-              return (
-                <ShellCall
-                  key={entry.key}
-                  call={call}
-                  at={entry.at}
-                  result={outputs.get(call.call_id)}
-                  approval={approvalsByCall.get(call.call_id)?.status}
-                  command={terminal.commands.find(
-                    (command) => command.callId === call.call_id,
-                  )}
-                />
-              );
-            }
-            const emailed = emailOf(call);
-            if (emailed) {
-              return (
-                <EmailedMessage
-                  key={entry.key}
-                  subject={emailed.subject}
-                  text={emailed.text}
-                />
-              );
-            }
-            const delegated = history.delegations.get(call.call_id);
-            if (delegated) {
-              return (
-                <TaskCard
-                  key={entry.key}
-                  id={`task-call-${call.call_id}`}
-                  sessionId={sessionId}
-                  tasks={delegated}
-                  completions={history.completions}
-                />
-              );
-            }
-            const artifact = artifactReference(
-              outputs.get(call.call_id)?.output,
-            );
-            if (artifact) {
-              return (
-                <ArtifactCard
-                  key={entry.key}
-                  reference={artifact}
-                  sessionId={sessionId}
-                  live={synced && !shownWith.current?.keys.has(entry.key)}
-                />
-              );
-            }
-            const image =
-              call.name === IMAGE_TOOL &&
-              generatedImagePath(outputs.get(call.call_id)?.output);
-            if (image && !visit) {
-              return (
-                <GeneratedImage
-                  key={entry.key}
-                  path={image}
-                  prompt={promptOf(call)}
-                />
-              );
-            }
-          }
-          return null;
-        })}
+  /** What a thread row draws as, for spacing; `none` draws nothing (see `renderThreadRow`). */
+  const rowKindOf = (row: ThreadRow): RowKind => {
+    if (row.kind === "reply") {
+      return row.sent?.sent.channel === "email" ? "other" : "assistant";
+    }
+    if (row.kind === "work") return "work";
+    const { entry } = row;
+    if (entry.kind === "handoff") return "assistant";
+    if (entry.kind === "notice") {
+      if (entry.notice.model) return "other";
+      if (entry.notice.approval && placed.has(entry.notice.approval)) {
+        return "none";
+      }
+      return entry.notice.kind === "task" ? "task" : "other";
+    }
+    const { item } = entry;
+    if (item.type === "message") {
+      return entry.source === "user" ? "user" : "assistant";
+    }
+    if (item.type === "function_call") {
+      const call = item as FunctionCallItem;
+      if (call.name === "shell") return "other";
+      if (emailOf(call)) return "other";
+      if (history.delegations.has(call.call_id)) return "other";
+      if (artifactReference(outputs.get(call.call_id)?.output)) return "other";
+      if (
+        call.name === IMAGE_TOOL &&
+        !visit &&
+        generatedImagePath(outputs.get(call.call_id)?.output)
+      ) {
+        return "other";
+      }
+    }
+    return "none";
+  };
 
-        {empty && visit && (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 py-16 text-center">
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `retry.mutate` is stable, and the thinking row reads `thinking` when drawn.
+  const displayRows = useMemo<DisplayRow[]>(() => {
+    const list: DisplayRow[] = [];
+    if (earlierError)
+      list.push({ type: "earlier-error", key: "earlier-error" });
+    if (startedBy) {
+      list.push({
+        type: "header",
+        key: "header-started",
+        node: <StartedFrom startedBy={startedBy} />,
+      });
+    }
+    if (continuedFrom) {
+      list.push({
+        type: "header",
+        key: "header-continued",
+        node: <ContinuedFrom session={continuedFrom} />,
+      });
+    }
+    for (const row of rows) {
+      list.push({
+        type: "row",
+        key: row.kind === "entry" ? row.entry.key : row.key,
+        row,
+      });
+    }
+    if (empty && visit) {
+      list.push({
+        type: "trailing",
+        key: "empty-visit",
+        node: (
+          <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
             <p className="font-medium text-xl">
               {t("visitEmptyTitle", { username: visit })}
             </p>
@@ -867,59 +781,671 @@ export const Thread = memo(function Thread({
               {t("visitEmptyHint", { username: visit })}
             </p>
           </div>
-        )}
-
-        {(view.running || awaitingReply) && !replying && !held && (
-          <ThinkingDot since={thinking} />
-        )}
-
-        {view.retry && !held && (
+        ),
+      });
+    }
+    if ((view.running || awaitingReply) && !replying && !held) {
+      list.push({ type: "thinking", key: "thinking" });
+    }
+    if (view.retry && !held) {
+      list.push({
+        type: "trailing",
+        key: "retrying",
+        node: (
           <div className="flex items-center justify-center gap-2 text-muted-foreground text-[13px]">
             <Clock className="size-4 shrink-0" />
             {t("retryingAfterError")}
           </div>
-        )}
-
-        {shownError && (
+        ),
+      });
+    }
+    if (shownError) {
+      list.push({
+        type: "trailing",
+        key: "model-error",
+        node: (
           <ModelErrorNotice
             error={shownError}
             held={held}
             retrying={retry.isPending}
             onRetry={() => retry.mutate()}
           />
-        )}
+        ),
+      });
+    }
+    if (footer) list.push({ type: "trailing", key: "footer", node: footer });
+    return list;
+  }, [
+    earlierError,
+    startedBy,
+    continuedFrom,
+    rows,
+    empty,
+    visit,
+    view.running,
+    view.retry,
+    awaitingReply,
+    replying,
+    held,
+    shownError,
+    retry.isPending,
+    footer,
+    t,
+  ]);
 
-        {footer}
-      </ConversationContent>
-      {/* After the content, whose scroller its effects need. */}
-      <ScrollMemory sessionId={sessionId} loaded={rows.length > 0} />
-      <InfiniteHistory
-        sessionId={sessionId}
-        loaded={rows.length > 0}
-        visibleKeys={visibleKeys}
-        hasLocalEarlier={earlierRows > 0}
-        hasServerEarlier={earlierOnServer}
-        loading={loadingEarlier}
-        error={earlierError}
-        onShowLocalEarlier={showEarlier}
-        onLoadServerEarlier={loadServerEarlier}
-        onClearError={clearEarlierError}
-      />
-      <FollowOwnMessage sent={pending.length > 0} />
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `rowKindOf` reads this render's placements and outputs.
+  const spacings = useMemo(() => {
+    const result: Array<{ paddingTop: number; borderTop: boolean }> = [];
+    let prev: RowKind | null = null;
+    for (const display of displayRows) {
+      const kind: RowKind =
+        display.type === "thinking"
+          ? "thinking"
+          : display.type === "row"
+            ? rowKindOf(display.row)
+            : "other";
+      result.push(spacingAbove(prev, kind));
+      if (kind !== "none") prev = kind;
+    }
+    return result;
+  }, [displayRows, placed, outputs, history.delegations, visit]);
 
-      <ConversationScrollButton
-        bottomOffset={
-          (composerCardHeight ?? DEFAULT_COMPOSER_CARD_HEIGHT) +
-          SCROLL_BUTTON_GAP
-        }
-        mention={
-          <ConversationMentionButton
-            label={t("scrollToMention")}
-            changes={rows.length}
+  /** Where a persistent anchor id (`task-call-…`, `task-update-…`) sits in the virtual list, mounted or not. */
+  const anchorIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    displayRows.forEach((display, index) => {
+      if (display.type !== "row" || display.row.kind !== "entry") return;
+      const { entry } = display.row;
+      if (
+        entry.kind === "item" &&
+        entry.item.type === "function_call" &&
+        history.delegations.has((entry.item as FunctionCallItem).call_id)
+      ) {
+        map.set(`task-call-${(entry.item as FunctionCallItem).call_id}`, index);
+      }
+      if (entry.kind === "notice" && entry.notice.kind === "task") {
+        map.set(`task-update-${entry.key}`, index);
+      }
+    });
+    return map;
+  }, [displayRows, history.delegations]);
+
+  /** Reply rows that mention the person, by virtual index and mention key. */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `mention` reads this render's names and visit.
+  const mentionRows = useMemo(() => {
+    const result: Array<{ index: number; key: string }> = [];
+    displayRows.forEach((display, index) => {
+      if (display.type !== "row" || display.row.kind !== "reply") return;
+      if (display.row.sent?.sent.channel === "email") return;
+      const key = mention(display.row.key, display.row.text);
+      if (key) result.push({ index, key });
+    });
+    return result;
+  }, [displayRows, userNames, visit]);
+
+  const renderThreadRow = (row: ThreadRow): ReactNode => {
+    // In a chat from before agents answered in plain text, an email is a `send_to_user` call with the inbox as its channel.
+    if (row.kind === "reply" && row.sent?.sent.channel === "email") {
+      return (
+        <EmailedMessage
+          key={row.key}
+          subject={
+            row.sent.sent.title ?? row.sent.sent.message.split("\n")[0] ?? ""
+          }
+          text={row.sent.sent.message}
+        />
+      );
+    }
+    if (row.kind === "reply") {
+      const { sent } = row;
+      return (
+        <AssistantMessage
+          key={row.key}
+          text={row.text}
+          at={row.at}
+          provenance={row.provenance}
+          mention={mention(row.key, row.text)}
+          streaming={liveKeys.has(row.key)}
+          pinned={row.key === latestKey}
+          // Its key is its block's: the transcript entry's id, then the block's place in it.
+          onForkMessage={forkable ? forkMessage : undefined}
+          // The copies Pim keeps are in the text itself; a chat from before that has them in the call's result, which comes once the call has run.
+          images={
+            sent
+              ? outputs.has(sent.call.call_id)
+                ? imagesFor(outputs.get(sent.call.call_id)?.output)
+                : null
+              : liveKeys.has(row.key)
+                ? null
+                : EMPTY_IMAGES
+          }
+          submitted={submittedAfter.get(row.key)}
+          messageId={row.key.split(":")[0]}
+          uiSend={sendTurn}
+          chat={visit ? undefined : sessionId}
+          attachments={
+            sent && sent.sent.widgets.length > 0 ? (
+              <ReplyAttachments
+                requested={sent.sent.widgets.length}
+                output={outputs.get(sent.call.call_id)?.output}
+              />
+            ) : null
+          }
+        />
+      );
+    }
+    if (row.kind === "work") {
+      return (
+        <WorkedSteps
+          key={row.key}
+          steps={row.steps}
+          ms={row.ms}
+          time={row.time}
+          live={row.live}
+          apps={toolApps}
+          stateKey={row.key}
+        />
+      );
+    }
+    const { entry } = row;
+    // The task another agent handed over, said by that agent.
+    if (entry.kind === "handoff") {
+      const from = agents?.find((candidate) => candidate.name === entry.from);
+      return (
+        <AssistantMessage
+          key={entry.key}
+          speaker={<Speaker name={entry.from} agent={from} />}
+          text={entry.text}
+          at={entry.at}
+          pinned={entry.key === latestKey}
+          images={handedFor(entry.text)}
+          submitted={submittedAfter.get(entry.key)}
+          messageId={entry.key}
+          uiSend={sendTurn}
+        />
+      );
+    }
+    // Told between an agent's messages and its next.
+    if (entry.kind === "notice" && entry.notice.model) {
+      return <ModelSwitchNotice key={entry.key} notice={entry.notice.model} />;
+    }
+    if (entry.kind === "notice") {
+      // A decision whose approval is a step in the work is told there.
+      if (entry.notice.approval && placed.has(entry.notice.approval)) {
+        return null;
+      }
+      return (
+        <EventNotice
+          key={entry.key}
+          notice={entry.notice}
+          id={
+            entry.notice.kind === "task"
+              ? `task-update-${entry.key}`
+              : undefined
+          }
+          at={entry.at}
+        >
+          {(history.notices.get(entry.key)?.length ?? 0) > 0 && (
+            <div className="flex flex-col items-center gap-2 text-xs">
+              {history.notices.get(entry.key)?.map((task) => (
+                <TaskJump
+                  key={task.id}
+                  target={`task-call-${cardOf.get(task.id)}`}
+                >
+                  <ArrowUp className="size-3" />
+                  {t("backToTask", { agent: task.agent.name })}
+                </TaskJump>
+              ))}
+            </div>
+          )}
+        </EventNotice>
+      );
+    }
+    const { item } = entry;
+    if (item.type === "message") {
+      const send = pending.find(
+        (send) => `pending:${send.operationId}` === entry.key,
+      );
+      // An agent's message kept in the transcript draws its own blocks;
+      // what a person said is theirs.
+      if (entry.source === "user") {
+        return (
+          <UserMessage
+            key={entry.key}
+            item={item as MessageItem}
+            at={entry.at}
+            via={entry.via}
+            onEdit={forkable && !liveKeys.has(entry.key) ? edit : undefined}
+            onRetry={
+              forkable && !liveKeys.has(entry.key)
+                ? retryFromMessage
+                : undefined
+            }
+            busy={view.running && !held}
+            status={
+              send && send.status !== "sent" ? (
+                <SendStatus send={send} onDiscard={onDiscard} />
+              ) : undefined
+            }
           />
+        );
+      }
+      return (
+        <AssistantMessage
+          key={entry.key}
+          text={messageText(item as MessageItem)}
+          at={entry.at}
+          submitted={submittedAfter.get(entry.key)}
+          messageId={item.id}
+          uiSend={sendTurn}
+        />
+      );
+    }
+    if (item.type === "function_call") {
+      const call = item as FunctionCallItem;
+      if (call.name === "shell") {
+        return (
+          <ShellCall
+            key={entry.key}
+            call={call}
+            at={entry.at}
+            result={outputs.get(call.call_id)}
+            approval={approvalsByCall.get(call.call_id)?.status}
+            command={terminal.commands.find(
+              (command) => command.callId === call.call_id,
+            )}
+          />
+        );
+      }
+      const emailed = emailOf(call);
+      if (emailed) {
+        return (
+          <EmailedMessage
+            key={entry.key}
+            subject={emailed.subject}
+            text={emailed.text}
+          />
+        );
+      }
+      const delegated = history.delegations.get(call.call_id);
+      if (delegated) {
+        return (
+          <TaskCard
+            key={entry.key}
+            id={`task-call-${call.call_id}`}
+            sessionId={sessionId}
+            tasks={delegated}
+            completions={history.completions}
+          />
+        );
+      }
+      const artifact = artifactReference(outputs.get(call.call_id)?.output);
+      if (artifact) {
+        return (
+          <ArtifactCard
+            key={entry.key}
+            reference={artifact}
+            sessionId={sessionId}
+            live={synced && !shownWith.current?.keys.has(entry.key)}
+          />
+        );
+      }
+      const image =
+        call.name === IMAGE_TOOL &&
+        generatedImagePath(outputs.get(call.call_id)?.output);
+      if (image && !visit) {
+        return (
+          <GeneratedImage
+            key={entry.key}
+            path={image}
+            prompt={promptOf(call)}
+          />
+        );
+      }
+    }
+    return null;
+  };
+
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+  const scrollElRef = useRef<HTMLDivElement | null>(null);
+  scrollElRef.current = scrollEl;
+  const displayRowsRef = useRef(displayRows);
+  displayRowsRef.current = displayRows;
+  const anchorIndexRef = useRef(anchorIndexById);
+  anchorIndexRef.current = anchorIndexById;
+  const indexByKey = useMemo(
+    () => new Map(displayRows.map((display, index) => [display.key, index])),
+    [displayRows],
+  );
+  const indexByKeyRef = useRef(indexByKey);
+  indexByKeyRef.current = indexByKey;
+  // Follow is released when the person stops it (expanding a tool, jumping to
+  // a task) or reads history away from the bottom; sending a message, reaching
+  // the bottom, or the scroll-to-bottom button takes it back.
+  const [released, setReleased] = useState(() =>
+    scrollPositions.has(sessionId),
+  );
+  const releasedRef = useRef(released);
+  releasedRef.current = released;
+  const [atBottom, setAtBottom] = useState(
+    () => !scrollPositions.has(sessionId),
+  );
+  const atBottomRef = useRef(atBottom);
+  const userNearTopRef = useRef(false);
+  const autoPrefetchRef = useRef(0);
+  const earlierOnServerRef = useRef(earlierOnServer);
+  earlierOnServerRef.current = earlierOnServer;
+  const earlierErrorRef = useRef(earlierError);
+  earlierErrorRef.current = earlierError;
+
+  const paddingBottom =
+    (composerHeight ?? DEFAULT_COMPOSER_INSET) + COMPOSER_INSET_GAP;
+
+  const virtualizer = useVirtualizer({
+    count: displayRows.length,
+    getScrollElement: () => scrollElRef.current,
+    estimateSize: (index) => estimateDisplayRow(displayRowsRef.current[index]),
+    getItemKey: (index) => displayRowsRef.current[index]?.key ?? index,
+    overscan: OVERSCAN,
+    paddingStart: HEADER_INSET,
+    paddingEnd: paddingBottom,
+    // Anchored to the end, the list keeps the read row in place when older
+    // pages prepend and when a streamed row grows above the fold, and it
+    // follows appends only within the threshold of the bottom.
+    anchorTo: released ? "start" : "end",
+    followOnAppend: released ? false : "auto",
+    scrollEndThreshold: NEAR_BOTTOM,
+  });
+
+  // A chat opens where it was left: at its bottom, or at the row and offset
+  // it was left at, before paint.
+  const restoredRef = useRef(false);
+  useLayoutEffect(() => {
+    if (restoredRef.current || !scrollEl || displayRows.length === 0) return;
+    restoredRef.current = true;
+    const cached = scrollPositions.get(sessionId);
+    const index = cached ? indexByKeyRef.current.get(cached.key) : undefined;
+    if (cached && index !== undefined) {
+      const target = virtualizer.getOffsetForIndex(index, "start");
+      if (target) {
+        virtualizer.scrollToOffset(target[0] + cached.offset, {
+          behavior: "instant",
+        });
+        return;
+      }
+    }
+    virtualizer.scrollToEnd({ behavior: "instant" });
+  }, [scrollEl, displayRows.length, sessionId, virtualizer]);
+
+  // Sending a message goes to the bottom and follows the reply, even from further up the chat.
+  const pendingCountRef = useRef(pending.length);
+  useEffect(() => {
+    const grew = pending.length > pendingCountRef.current;
+    pendingCountRef.current = pending.length;
+    if (!grew) return;
+    setReleased(false);
+    virtualizer.scrollToEnd({ behavior: "auto" });
+  }, [pending.length, virtualizer]);
+
+  // Remembers where reading stopped, follows again at the bottom, and loads
+  // older server pages as the top of the loaded rows nears the view.
+  useEffect(() => {
+    if (!scrollEl) return;
+    const onScroll = () => {
+      const distance = virtualizer.getDistanceFromEnd();
+      const nearBottom = distance <= NEAR_BOTTOM;
+      if (nearBottom !== atBottomRef.current) {
+        atBottomRef.current = nearBottom;
+        setAtBottom(nearBottom);
+      }
+      if (nearBottom) {
+        scrollPositions.delete(sessionId);
+        if (releasedRef.current) setReleased(false);
+      } else {
+        // Reading away from the bottom: follow stays released only until the
+        // reader moves, so end-anchoring (which also holds the read row in
+        // place when older pages prepend) is back in charge.
+        if (releasedRef.current) setReleased(false);
+        const offset = virtualizer.scrollOffset ?? scrollEl.scrollTop;
+        const item = virtualizer.getVirtualItemForOffset(offset);
+        if (item) {
+          scrollPositions.set(sessionId, {
+            key: String(item.key),
+            offset: offset - item.start,
+          });
         }
-      />
-    </Conversation>
+      }
+      // The element's own offset, not the virtualizer's last rendered one:
+      // anchoring writes land here first.
+      const offset = scrollEl.scrollTop;
+      if (offset >= PREFETCH_MARGIN_PX) {
+        userNearTopRef.current = false;
+        autoPrefetchRef.current = 0;
+        autoLoadLatchRef.current = false;
+        if (earlierErrorRef.current) clearEarlierError();
+        return;
+      }
+      userNearTopRef.current = true;
+      if (autoLoadLatchRef.current) return;
+      const firstIndex =
+        virtualizer.getVirtualItemForOffset(offset)?.index ??
+        virtualizer.range?.startIndex ??
+        0;
+      if (firstIndex <= 2 && earlierOnServerRef.current) {
+        loadServerEarlier();
+      }
+    };
+    scrollEl.addEventListener("scroll", onScroll, { passive: true });
+    return () => scrollEl.removeEventListener("scroll", onScroll);
+  }, [scrollEl, virtualizer, sessionId, loadServerEarlier, clearEarlierError]);
+
+  // Bounded fill: a page that barely fills the viewport pulls the next one,
+  // so scrolling up works at once; never a cascade past the bound.
+  useEffect(() => {
+    if (
+      !scrollEl ||
+      loadingEarlier ||
+      earlierError ||
+      !earlierOnServer ||
+      displayRows.length === 0
+    ) {
+      return;
+    }
+    if (autoLoadLatchRef.current) return;
+    const shortViewport =
+      virtualizer.getTotalSize() <=
+      scrollEl.clientHeight + FILL_VIEWPORT_MARGIN_PX;
+    if (!shortViewport && !userNearTopRef.current) return;
+    if (autoPrefetchRef.current >= MAX_AUTO_PREFETCH) return;
+    autoPrefetchRef.current += 1;
+    loadServerEarlier();
+  }, [
+    scrollEl,
+    displayRows.length,
+    loadingEarlier,
+    earlierError,
+    earlierOnServer,
+    loadServerEarlier,
+    virtualizer,
+  ]);
+
+  const controller = useMemo<ThreadScrollController>(
+    () => ({
+      stopScroll: () => setReleased(true),
+      scrollToBottom: (behavior) => {
+        setReleased(false);
+        virtualizer.scrollToEnd({ behavior: behavior ?? "smooth" });
+      },
+      scrollToAnchor: (id) => {
+        const index = anchorIndexRef.current.get(id);
+        if (index === undefined) return false;
+        setReleased(true);
+        const reduced = window.matchMedia(
+          "(prefers-reduced-motion: reduce)",
+        ).matches;
+        virtualizer.scrollToIndex(index, {
+          align: "center",
+          behavior: reduced ? "instant" : "smooth",
+          onSettled: () => {
+            const element = document.getElementById(id);
+            if (!element) return;
+            element.focus({ preventScroll: true });
+            if (!reduced && typeof element.animate === "function") {
+              element.animate(
+                [
+                  { outline: "2px solid var(--ring)", outlineOffset: "4px" },
+                  { outline: "2px solid transparent", outlineOffset: "4px" },
+                ],
+                { duration: 1200, easing: "ease-out" },
+              );
+            }
+          },
+        });
+        return true;
+      },
+    }),
+    [virtualizer],
+  );
+
+  // A mention seen in the actual visible range (not overscan) is read.
+  const rangeStart = virtualizer.range?.startIndex ?? null;
+  const rangeEnd = virtualizer.range?.endIndex ?? null;
+  useEffect(() => {
+    if (rangeStart === null || rangeEnd === null) return;
+    for (const seen of mentionRows) {
+      if (seen.index >= rangeStart && seen.index <= rangeEnd) {
+        seenMentions.add(seen.key);
+      }
+    }
+  }, [mentionRows, rangeStart, rangeEnd]);
+  const nextMention =
+    rangeEnd === null
+      ? undefined
+      : mentionRows.find(
+          (candidate) =>
+            candidate.index > rangeEnd && !seenMentions.has(candidate.key),
+        );
+
+  const renderDisplayRow = (display: DisplayRow): ReactNode => {
+    switch (display.type) {
+      case "earlier-error":
+        return (
+          <div className="flex items-center justify-center gap-2 py-2 text-muted-foreground text-xs">
+            <span>{t("earlierMessagesFailed")}</span>
+            <Button variant="ghost" size="xs" onClick={loadServerEarlier}>
+              {t("retry")}
+            </Button>
+          </div>
+        );
+      case "header":
+      case "trailing":
+        return display.node;
+      case "thinking":
+        return <ThinkingDot since={thinking} />;
+      case "row":
+        return renderThreadRow(display.row);
+    }
+  };
+
+  return (
+    <ThreadScrollContext.Provider value={controller}>
+      <div className="relative flex min-h-0 flex-1 flex-col" role="log">
+        <div
+          ref={setScrollEl}
+          data-thread-scroller
+          className="scrollbar-thin min-h-0 flex-1 overflow-auto [overflow-anchor:none]"
+        >
+          <div
+            className="relative mx-auto w-full max-w-4xl"
+            style={{ height: virtualizer.getTotalSize() }}
+          >
+            {virtualizer.getVirtualItems().map((item) => {
+              const display = displayRows[item.index];
+              if (!display) return null;
+              const spacing = spacings[item.index] ?? {
+                paddingTop: 0,
+                borderTop: false,
+              };
+              return (
+                <div
+                  key={item.key}
+                  data-index={item.index}
+                  ref={virtualizer.measureElement}
+                  className="absolute left-0 top-0 w-full px-4 md:px-8"
+                  style={{
+                    transform: `translateY(${item.start}px)`,
+                    // The gap above the row (and above its border, when it has one).
+                    paddingTop: spacing.paddingTop,
+                  }}
+                >
+                  <div
+                    className={
+                      spacing.borderTop
+                        ? "border-border/60 border-t pt-4"
+                        : undefined
+                    }
+                  >
+                    {renderDisplayRow(display)}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        {loadingEarlier && (
+          <div
+            data-thread-chrome="top"
+            className="pointer-events-none absolute inset-x-0 top-1.5 z-10 flex items-center justify-center text-muted-foreground"
+            role="status"
+            aria-label={t("loadingEarlierMessages")}
+          >
+            <Loader2 className="size-3.5 animate-spin" />
+          </div>
+        )}
+        <div
+          className="pointer-events-none absolute left-[50%] z-20 flex translate-x-[-50%]"
+          style={{
+            bottom:
+              (composerCardHeight ?? DEFAULT_COMPOSER_CARD_HEIGHT) +
+              SCROLL_BUTTON_GAP,
+          }}
+        >
+          {nextMention && (
+            <Button
+              className="pointer-events-auto mx-1 size-8 rounded-full shadow-md"
+              onClick={() => {
+                setReleased(true);
+                virtualizer.scrollToIndex(nextMention.index, {
+                  align: "center",
+                  behavior: "smooth",
+                });
+              }}
+              size="icon"
+              type="button"
+              variant="outline"
+              aria-label={t("scrollToMention")}
+              title={t("scrollToMention")}
+            >
+              <AtSign className="size-4" />
+            </Button>
+          )}
+          <Button
+            className={floatingButtonClass(!atBottom)}
+            onClick={() => {
+              setReleased(false);
+              virtualizer.scrollToEnd({ behavior: "smooth" });
+            }}
+            size="icon"
+            type="button"
+            variant="outline"
+            aria-hidden={atBottom}
+            tabIndex={atBottom ? -1 : 0}
+          >
+            <ArrowDownIcon className="size-4" />
+          </Button>
+        </div>
+      </div>
+    </ThreadScrollContext.Provider>
   );
 });
 
@@ -966,275 +1492,4 @@ function SendStatus({
       </Button>
     </span>
   );
-}
-
-/** Distance from the top of the scroll container at which older messages start loading seamlessly above the viewport. */
-const PREFETCH_MARGIN_PX = 800;
-/** If the initial page barely fills the viewport, pull one older page so upward scrolling works immediately. */
-const FILL_VIEWPORT_MARGIN_PX = 200;
-/** Cap consecutive automatic prefetches without user scrolling (e.g. if several server pages collapse to hidden tool rows). */
-const MAX_AUTO_PREFETCH = 3;
-
-type PrependAnchor = {
-  anchor: HTMLElement | null;
-  docTopBefore: number;
-  scrollHeightBefore: number;
-  wasAtBottom: boolean;
-};
-
-function findAnchorElement(
-  content: HTMLElement,
-  scrollerTop: number,
-): HTMLElement | null {
-  let firstRow: HTMLElement | null = null;
-  for (const child of Array.from(content.children)) {
-    if (!(child instanceof HTMLElement)) continue;
-    if (child.dataset.threadChrome === "top") continue;
-    firstRow ??= child;
-    const rect = child.getBoundingClientRect();
-    if (rect.bottom > scrollerTop && rect.height > 0) {
-      return child;
-    }
-  }
-  return firstRow;
-}
-
-/**
- * Keeps upward history scrolling continuous and jump-free:
- * 1. Anchors the visible message in place before paint whenever older rows prepend
- *    (from either the local transcript window or a server snapshot page), so the
- *    viewport never snaps to the top and never cascades into an infinite loop.
- * 2. Prefetches the next slice/page quietly when the user scrolls within
- *    PREFETCH_MARGIN_PX of the top, with bounded auto-fill for tiny/empty pages.
- */
-function InfiniteHistory({
-  sessionId,
-  loaded,
-  visibleKeys,
-  hasLocalEarlier,
-  hasServerEarlier,
-  loading,
-  error,
-  onShowLocalEarlier,
-  onLoadServerEarlier,
-  onClearError,
-}: {
-  sessionId: string;
-  loaded: boolean;
-  visibleKeys: readonly string[];
-  hasLocalEarlier: boolean;
-  hasServerEarlier: boolean;
-  loading: boolean;
-  error: boolean;
-  onShowLocalEarlier: () => void;
-  onLoadServerEarlier: () => void;
-  onClearError: () => void;
-}) {
-  const {
-    scrollRef,
-    contentRef,
-    stopScroll,
-    state: stickState,
-  } = useStickToBottomContext();
-  const sessionRef = useRef(sessionId);
-  const committedFirstKeyRef = useRef<string | null>(null);
-  const pendingAnchorRef = useRef<PrependAnchor | null>(null);
-  const userScrolledNearTopRef = useRef(false);
-  const autoPrefetchCountRef = useRef(0);
-
-  if (sessionRef.current !== sessionId) {
-    sessionRef.current = sessionId;
-    committedFirstKeyRef.current = null;
-    pendingAnchorRef.current = null;
-    userScrolledNearTopRef.current = false;
-    autoPrefetchCountRef.current = 0;
-  }
-
-  // Capture the exact pre-commit layout of the top visible row whenever older
-  // rows are about to be prepended ahead of the previously committed first row.
-  const firstKey = visibleKeys[0] ?? null;
-  const prevFirstKey = committedFirstKeyRef.current;
-  const isPrepend =
-    prevFirstKey !== null &&
-    firstKey !== null &&
-    firstKey !== prevFirstKey &&
-    visibleKeys.includes(prevFirstKey);
-
-  if (isPrepend && !pendingAnchorRef.current) {
-    const scroller = scrollRef.current;
-    const content = contentRef.current;
-    if (scroller && content) {
-      const scrollerRect = scroller.getBoundingClientRect();
-      const anchor = findAnchorElement(content, scrollerRect.top);
-      const fromBottom =
-        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      pendingAnchorRef.current = {
-        anchor,
-        docTopBefore: anchor
-          ? scroller.scrollTop +
-            (anchor.getBoundingClientRect().top - scrollerRect.top)
-          : 0,
-        scrollHeightBefore: scroller.scrollHeight,
-        wasAtBottom: fromBottom <= NEAR_BOTTOM,
-      };
-    }
-  }
-
-  // Compensate scrollTop synchronously before paint so the message the user
-  // was reading stays at the exact same pixel after older rows prepend above it.
-  useLayoutEffect(() => {
-    committedFirstKeyRef.current = visibleKeys[0] ?? null;
-
-    const pending = pendingAnchorRef.current;
-    pendingAnchorRef.current = null;
-    if (!pending) return;
-
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-
-    if (pending.wasAtBottom) {
-      stickState.scrollTop = scroller.scrollHeight;
-      stickState.lastScrollTop = scroller.scrollTop;
-      return;
-    }
-
-    let delta = 0;
-    if (pending.anchor?.isConnected) {
-      const rect = pending.anchor.getBoundingClientRect();
-      if (rect.height > 0) {
-        const scrollerRect = scroller.getBoundingClientRect();
-        const docTopAfter = scroller.scrollTop + (rect.top - scrollerRect.top);
-        delta = docTopAfter - pending.docTopBefore;
-      } else {
-        delta = scroller.scrollHeight - pending.scrollHeightBefore;
-      }
-    } else {
-      delta = scroller.scrollHeight - pending.scrollHeightBefore;
-    }
-
-    if (delta !== 0) {
-      stickState.scrollTop = scroller.scrollTop + delta;
-      stickState.lastScrollTop = scroller.scrollTop;
-    }
-  }, [visibleKeys, scrollRef, stickState]);
-
-  const loadNextRef = useRef<() => void>(() => {});
-  loadNextRef.current = () => {
-    if (loading || error) return;
-    if (hasLocalEarlier) {
-      onShowLocalEarlier();
-    } else if (hasServerEarlier) {
-      onLoadServerEarlier();
-    }
-  };
-
-  // Load earlier history as the user scrolls within PREFETCH_MARGIN_PX of the top.
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    const onScroll = () => {
-      if (scroller.scrollTop >= PREFETCH_MARGIN_PX) {
-        userScrolledNearTopRef.current = false;
-        autoPrefetchCountRef.current = 0;
-        if (error) onClearError();
-        return;
-      }
-      const fromBottom =
-        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      if (fromBottom > NEAR_BOTTOM) stopScroll();
-      userScrolledNearTopRef.current = true;
-      autoPrefetchCountRef.current = 0;
-      loadNextRef.current();
-    };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => scroller.removeEventListener("scroll", onScroll);
-  }, [scrollRef, stopScroll, error, onClearError]);
-
-  // Bounded auto-fill: if the initial page doesn't fill the viewport yet, or if
-  // the last page loaded after scrolling near the top was too short to build
-  // runway above the viewport, load the next slice/page up to MAX_AUTO_PREFETCH.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: visibleKeys triggers re-checking runway after rows prepend.
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (
-      !scroller ||
-      !loaded ||
-      loading ||
-      error ||
-      (!hasLocalEarlier && !hasServerEarlier)
-    ) {
-      return;
-    }
-    if (scroller.clientHeight === 0) return;
-
-    if (scroller.scrollTop >= PREFETCH_MARGIN_PX) {
-      userScrolledNearTopRef.current = false;
-      autoPrefetchCountRef.current = 0;
-      return;
-    }
-
-    const shortViewport =
-      scroller.scrollHeight <= scroller.clientHeight + FILL_VIEWPORT_MARGIN_PX;
-    if (!shortViewport && !userScrolledNearTopRef.current) return;
-    if (autoPrefetchCountRef.current >= MAX_AUTO_PREFETCH) return;
-
-    autoPrefetchCountRef.current += 1;
-    loadNextRef.current();
-  }, [
-    scrollRef,
-    loaded,
-    loading,
-    error,
-    hasLocalEarlier,
-    hasServerEarlier,
-    visibleKeys,
-  ]);
-
-  return null;
-}
-
-/** Sending a message goes to the bottom and follows the reply, even from further up the chat. */
-function FollowOwnMessage({ sent }: { sent: boolean }) {
-  const { scrollToBottom } = useStickToBottomContext();
-  useEffect(() => {
-    if (sent) scrollToBottom();
-  }, [sent, scrollToBottom]);
-  return null;
-}
-
-/** Remembers where a chat is scrolled to, and goes back there when the chat opens again. */
-function ScrollMemory({
-  sessionId,
-  loaded,
-}: {
-  sessionId: string;
-  /** The transcript has rendered, so there is somewhere to go back to. */
-  loaded: boolean;
-}) {
-  const { scrollRef } = useStickToBottomContext();
-
-  // Only the first render with the transcript restores; `loaded` doesn't turn false again.
-  // A chat read to the bottom goes there before it paints, not a frame later.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the session is fixed for this thread.
-  useLayoutEffect(() => {
-    const scroller = scrollRef.current;
-    if (!loaded || !scroller) return;
-    scroller.scrollTop =
-      scrollPositions.get(sessionId) ?? scroller.scrollHeight;
-  }, [loaded]);
-
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    const remember = () => {
-      const fromBottom =
-        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      if (fromBottom < NEAR_BOTTOM) scrollPositions.delete(sessionId);
-      else scrollPositions.set(sessionId, scroller.scrollTop);
-    };
-    scroller.addEventListener("scroll", remember, { passive: true });
-    return () => scroller.removeEventListener("scroll", remember);
-  }, [scrollRef, sessionId]);
-
-  return null;
 }

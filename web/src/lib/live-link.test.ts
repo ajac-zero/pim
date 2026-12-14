@@ -1,10 +1,10 @@
 import { expect, it, vi } from "vitest";
-import type { Session } from "~/lib/pim-api";
 import {
   fetchSidebar,
   fetchSidebarFirst,
   mergeSidebarRest,
-} from "~/lib/v2-link";
+} from "~/lib/live-link";
+import type { Session } from "~/lib/pim-api";
 
 it("loads project chats beyond the recent limit without consuming Conversations pages or duplicating rows", async () => {
   const row = (chatId: string, projectId: string | null = null) => ({

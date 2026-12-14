@@ -1,7 +1,6 @@
 import { codingWakeText } from "@pim/shared/coding-wake";
 import { NOT_ANSWERED, REPLY_REMINDER } from "@pim/shared/transcript";
 import { describe, expect, it } from "vitest";
-import { codingNoticeOf, EMPTY_STREAM, layoutThread } from "~/lib/pim-view";
 import {
   applyBusy,
   applyMessage,
@@ -11,7 +10,8 @@ import {
   streamOf,
   upsertSession,
   type V2Message,
-} from "~/lib/v2-view";
+} from "~/lib/live-view";
+import { codingNoticeOf, EMPTY_STREAM, layoutThread } from "~/lib/pim-view";
 
 /** What chats from before agents answered in plain text hold: the harness's reminder, and the error of an agent that would not send its reply. */
 const DELIVERY_REMINDER =

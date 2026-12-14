@@ -51,7 +51,7 @@ import { withoutSendToUser } from "./legacy-replies.ts";
 import { compactionModelHook } from "./compaction-model.ts";
 import { createFingerprinter } from "./request-fingerprint.ts";
 import { createFailover, failureKind, failureMessage } from "./provider-failover.ts";
-import { cacheWriteSplit, DESCRIBE_WORK, parseBackgroundTasks, runUtility, type BackgroundTaskId } from "./compat/utility.ts";
+import { cacheWriteSplit, DESCRIBE_WORK, parseBackgroundTasks, runUtility, type BackgroundTaskId } from "./routes/utility.ts";
 import { Progress } from "./progress.ts";
 import { priceOf } from "./model-prices.ts";
 import { withTypedTools } from "./typed-schemas.ts";

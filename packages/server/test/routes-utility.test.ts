@@ -1,7 +1,7 @@
 // The utility model's suggestions, its request shapes and caps, what its responses report used, and the background-task switches: turning a job off
 // makes no call at all, and a call that runs is metered under the job's own name from the provider's own usage.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildUtilityRequest, cacheWriteSplit, NAME_CHAT, parseBackgroundTasks, runUtility, suggestionsIn, utilityCostMicroUsd, utilityUsageOf } from "../src/compat/utility.ts";
+import { buildUtilityRequest, cacheWriteSplit, NAME_CHAT, parseBackgroundTasks, runUtility, suggestionsIn, utilityCostMicroUsd, utilityUsageOf } from "../src/routes/utility.ts";
 
 describe("suggestionsIn", () => {
 	it("keeps the usable suggestions of an answer that follows the schema but holds nonsense", () => {

@@ -11,7 +11,7 @@
 import { type CatalogDb, ownerCatalog } from "./agent-host.ts";
 import type { ChatGPTRunnerOptions } from "./chatgpt-auth.ts";
 import type { KeyringCrypto } from "@pim/app/crypto";
-import { type PageApproval, webCodingShapes } from "./compat/coding.ts";
+import { type PageApproval, webCodingShapes } from "./routes/coding.ts";
 import { randomBytes } from "node:crypto";
 import { GiteaNotConnectedError } from "@pim/coding/git-broker/gitea-connection";
 import { githubAppConfig, githubAppStatus, giteaConfig, GITEA_INSTANCE_ID } from "@pim/coding/git-broker/config";

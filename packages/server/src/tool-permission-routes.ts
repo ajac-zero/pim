@@ -12,7 +12,7 @@ import { BadRequestError, NotFoundError } from "@pim/app/errors";
 import { ok, route, type Route } from "@pim/app/http";
 import { choiceDenies } from "@pim/app/operations";
 import { canonicalOwnToolName, choiceChanged, OWN_TOOLS, ownToolLookupNames, ownToolOf, type OwnTool } from "@pim/app/tool-permissions";
-import { approvalsOf } from "./compat/boot.ts";
+import { approvalsOf } from "./routes/boot.ts";
 import { type ConnectorRow, type McpTool, type Permission, type PermissionRow, resolvePermission } from "./connector-tools.ts";
 
 const CHOICES: Permission[] = ["off", "ask", "on"];

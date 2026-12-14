@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { builtInRoutes } from "@pim/app/gate";
 import { Relay, type RelayBus, type RelayRequest } from "@pim/app/relay";
 import { adminTools, needsApproval, type AdminToolsDeps } from "../src/admin-tools.ts";
-import * as compat from "../src/compat/index.ts";
+import * as compat from "../src/routes/index.ts";
 
 // Route selection needs no services: the selected handler reports its index.
 describe("admin tool route selection", () => {

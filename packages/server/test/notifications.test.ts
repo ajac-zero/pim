@@ -9,7 +9,7 @@ import { App } from "@pim/app/app";
 import { connect } from "@pim/app/db";
 import { createGate } from "@pim/app/gate";
 import { MemoryObjectStore } from "@pim/app/objects";
-import { notificationRoutes } from "../src/compat/notifications.ts";
+import { notificationRoutes } from "../src/routes/notifications.ts";
 import { lastSaid, mentionsPerson, notifyPass, REPLY_DELAY_MS, type NotifierOptions } from "../src/notifier.ts";
 import { fromBase64Url, toBase64Url, vapidFromEnv } from "../src/push.ts";
 import { createStack, type Stack } from "./support/stack.ts";

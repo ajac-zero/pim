@@ -54,11 +54,11 @@ import { LOOKBACK_MS, notifyPass } from "./notifier.ts";
 import { vapidFromEnv } from "./push.ts";
 import { startTaskSettler } from "./task-settler.ts";
 import { sweepApprovals, sweepErasures, sweepHeldRetries, tickSchedules, tickTriggers, trimForgeOutbox } from "./sweeps.ts";
-import { poolRoutes } from "./compat/admin.ts";
-import { probeSandbox } from "./compat/diagnostics.ts";
-import { webCompatRoutes } from "./compat/index.ts";
+import { poolRoutes } from "./routes/admin.ts";
+import { probeSandbox } from "./routes/diagnostics.ts";
+import { webCompatRoutes } from "./routes/index.ts";
 import { gateBefore, limitGuestMessages } from "./limits.ts";
-import { nameChatsFromFirstMessage } from "./compat/utility.ts";
+import { nameChatsFromFirstMessage } from "./routes/utility.ts";
 import { checkEnabled, CHECK_EVERY_MS, checkForUpdate, readRecord, RETRY_AFTER_MS, runningRelease } from "./update-check.ts";
 import { mailerFrom } from "./smtp.ts";
 

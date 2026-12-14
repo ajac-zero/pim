@@ -16,7 +16,7 @@ import { openString } from "@pim/app/crypto";
 import { appStore, CredentialRenewals, SignInLost } from "./connector-credential.ts";
 import { type ConnectorSkill, listSkills } from "./connector-skills.ts";
 import { mcpFetchTools, parseCredential, type Transport } from "./connector-tools.ts";
-import { type CustomApp } from "./compat/admin-gallery.ts";
+import { type CustomApp } from "./routes/admin-gallery.ts";
 import { ApiError, AuthRefused } from "./native/http.ts";
 import { endpointsOf, type Env, missingSettings, nativeApp, type NativeApp, offeredNativeApps, RETIRED_NATIVE_APPS } from "./native/native.ts";
 import { authorizeUrl, type Bundle, bundleOf, discover, GrantGone, newVerifier, type Probe, probe, registerClient, tokenRequest } from "./native/oauth-client.ts";

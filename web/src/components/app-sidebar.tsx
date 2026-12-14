@@ -81,6 +81,7 @@ import {
 import { type CodingThreadSummary, codingThreadsQuery } from "~/lib/coding";
 import { DROP_HIGHLIGHT, useDropTarget } from "~/lib/drag-drop";
 import { flattenFolders, folderTree } from "~/lib/folders";
+import { saveCachedSidebar } from "~/lib/live-cache";
 import { pim, type Session } from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
 import {
@@ -114,7 +115,6 @@ import {
   useTabs,
 } from "~/lib/tabs";
 import { cn } from "~/lib/utils";
-import { saveCachedSidebar } from "~/lib/v2-cache";
 
 type T = ReturnType<typeof useI18n>["t"];
 

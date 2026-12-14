@@ -5,7 +5,7 @@ import {
 	injectComputerBridge,
 	staticCsp,
 	computerAppRoutes,
-} from "../src/compat/computer-apps.ts";
+} from "../src/routes/computer-apps.ts";
 describe("Computer app iframe boundary", () => {
 	it("keeps the doctype and restricts scripts and assets to the scoped computer route", () => {
 		const html =

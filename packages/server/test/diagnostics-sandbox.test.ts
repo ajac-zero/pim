@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { App } from "@pim/app/app";
-import { diagnose, probeSandbox } from "../src/compat/diagnostics.ts";
+import { diagnose, probeSandbox } from "../src/routes/diagnostics.ts";
 import { createHost, type Host } from "../src/host.ts";
 import { sandboxDiagnosticsHandler } from "../src/roles.ts";
 

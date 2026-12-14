@@ -12,7 +12,7 @@ import { chatSummary } from "./chat-summary.ts";
 import { MAX_PAGE, sidebarPage, transcriptPage } from "@pim/live/projections/snapshots";
 import { sharedMessages } from "./shared-chat.ts";
 import { replyOfProjected, type TranscriptMessage } from "@pim/shared/transcript";
-import { nameOneUntitled } from "./compat/utility.ts";
+import { nameOneUntitled } from "./routes/utility.ts";
 import { HARNESSES } from "@pim/forge/harnesses";
 import type { ForgeParts } from "./forge-assembly.ts";
 import type { Authenticate, Caller, Handler } from "@pim/forge/http/common";

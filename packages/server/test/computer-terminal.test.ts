@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Ctx } from "@pim/app/http";
-import { computerRoutes } from "../src/compat/computer.ts";
+import { computerRoutes } from "../src/routes/computer.ts";
 
 describe("interactive terminal authorization", () => {
 	const routes = computerRoutes().filter((r) => r.pattern.test("/api/computer/terminal") || r.pattern.test("/api/computer/terminal/sessions"));

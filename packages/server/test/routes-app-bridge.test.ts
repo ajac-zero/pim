@@ -7,8 +7,8 @@ import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { createGate } from "@pim/app/gate";
 import { MemoryObjectStore } from "@pim/app/objects";
-import { adminCompatRoutes } from "../src/compat/admin.ts";
-import { bridgeRoutes } from "../src/compat/app-bridge.ts";
+import { adminCompatRoutes } from "../src/routes/admin.ts";
+import { bridgeRoutes } from "../src/routes/app-bridge.ts";
 import { createStack, type Stack } from "./support/stack.ts";
 
 const listen = (server: Server) => new Promise<string>((r) => server.listen(0, "127.0.0.1", () => r(`http://127.0.0.1:${(server.address() as { port: number }).port}`)));

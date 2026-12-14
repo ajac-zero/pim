@@ -15,7 +15,7 @@ import { BadRequestError, PimError } from "@pim/app/errors";
 import type { Principal } from "@pim/contracts/identity";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import { rosterOf } from "./agent-team-tools.ts";
-import { contextOf, instants, load, sourcesOf, viewOf } from "./compat/chat-triggers.ts";
+import { contextOf, instants, load, sourcesOf, viewOf } from "./routes/chat-triggers.ts";
 import { askFirst, recordResult } from "./tool-approval.ts";
 import type { WatchOps } from "./watch-tools.ts";
 import { recordComputerGrant, resolveTriggerComputer, sourceConfigHash } from "./computer-triggers.ts";

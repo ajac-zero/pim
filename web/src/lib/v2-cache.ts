@@ -159,3 +159,22 @@ export async function saveCachedChat(
     // Ignore storage quota/availability errors.
   }
 }
+
+/** Removes one deleted chat from IndexedDB and the LRU index. */
+export async function deleteCachedChat(
+  chatId: string,
+  storage: V2CacheStorage = idbStorage,
+): Promise<void> {
+  try {
+    await storage.del(`${CHAT_PREFIX}${chatId}`);
+    const prev = ((await storage.get(INDEX_KEY)) as string[] | undefined) ?? [];
+    if (prev.includes(chatId)) {
+      await storage.set(
+        INDEX_KEY,
+        prev.filter((id) => id !== chatId),
+      );
+    }
+  } catch {
+    // Ignore storage errors on cleanup.
+  }
+}

@@ -9,7 +9,11 @@ import type { Session } from "~/lib/pim-api";
 import type { StreamState } from "~/lib/pim-view";
 import { EMPTY_STREAM } from "~/lib/pim-view";
 import { consumeProbedSidebarPage } from "~/lib/server-capabilities";
-import { loadCachedChat, saveCachedChat } from "~/lib/v2-cache";
+import {
+  deleteCachedChat,
+  loadCachedChat,
+  saveCachedChat,
+} from "~/lib/v2-cache";
 import {
   applyBusy,
   applyMessage,
@@ -342,6 +346,18 @@ export class V2Link {
     }
   }
 
+  /** Drops one deleted chat from memory and IndexedDB caches immediately. */
+  forgetChat(id: string): void {
+    this.#chatCache.delete(id);
+    this.#warming.delete(id);
+    this.#warmedAt.delete(id);
+    this.#busy.delete(id);
+    this.#busyFromLive.add(id);
+    if (this.#persistCache) {
+      void deleteCachedChat(id);
+    }
+  }
+
   /** Drops all cached chat snapshots and cursors held in memory. */
   clearCache(): void {
     this.#chatCache.clear();
@@ -566,10 +582,8 @@ export class V2Link {
           }
         } else if (event.kind === "sidebar.deleted") {
           const chatId = (event.data as { chatId: string }).chatId;
-          this.#busy.delete(chatId);
-          this.#busyFromLive.add(chatId);
           this.#sidebarCursor = update.cursor;
-          this.#chatCache.delete(chatId);
+          this.forgetChat(chatId);
           this.#handlers.onSidebarDeleted?.(chatId);
         } else if (event.kind === "coding.summary") {
           this.#handlers.onCodingSummary();

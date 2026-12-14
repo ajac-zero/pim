@@ -154,12 +154,12 @@ export function sessionRoutes(env: Record<string, string | undefined> = process.
 		}),
 		route("DELETE", "/api/sessions/:id", async ({ app, principal, params }) => {
 			const p = await principal();
-			await app.identity.authz.enforce(p, "api:write");
 			const id = chatId(params[0]!);
-			await sessionView(app, p, id);
+			const { deletedTriggers } = await app.conversations.remove(p, id);
 			// A watch of the chat is forgotten here too, so it is not renewed; its connector stops sending when the grant runs out, and what it sends meanwhile is refused.
-			await app.db.owner(p.ownerId, (tx) => tx.query("DELETE FROM pim_app.watch_subscriptions WHERE trigger_id IN (SELECT id FROM pim_app.triggers WHERE spec->'destination'->>'type' = 'existing_chat' AND spec->'destination'->>'chatId' = $1)", [id]));
-			await app.conversations.remove(p, id);
+			if (deletedTriggers.length > 0) {
+				await app.db.owner(p.ownerId, (tx) => tx.query("DELETE FROM pim_app.watch_subscriptions WHERE trigger_id = ANY($1::text[])", [deletedTriggers]));
+			}
 			return ok({ deleted: true });
 		}),
 

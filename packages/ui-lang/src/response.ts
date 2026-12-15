@@ -9,7 +9,8 @@
 import { MAX_RESPONSE_STATE_BYTES, MAX_TURN_BYTES } from "./limits";
 import { fieldsOf, type UiProgram } from "./program";
 import { isStorable } from "./state";
-import { stringOf, type UiState, type Value } from "./value";
+import type { UiState, Value } from "./program";
+import { stringOf } from "./value";
 
 /** How a form was answered, as its trailer says. */
 export type UiResponse = {
@@ -23,6 +24,8 @@ export type UiResponse = {
 	graded: Record<string, boolean>;
 	/** What the rest of the block held when the form was sent, by key: its sliders, checkboxes and declared state. Old trailers have none. */
 	state?: Record<string, Value>;
+	/** The hidden context a @ToAssistant step carried, when there was one. */
+	context?: unknown;
 };
 
 /**
@@ -91,7 +94,7 @@ function trailerOf(text: string): { response: UiResponse; at: number } | null {
 	try {
 		const parsed: unknown = JSON.parse(body);
 		if (typeof parsed !== "object" || parsed === null) return null;
-		const { block, messageId, values, graded, state } = parsed as Record<string, unknown>;
+		const { block, messageId, values, graded, state, context } = parsed as Record<string, unknown>;
 		if (typeof block !== "string" || !strings(values) || !marks(graded)) return null;
 		return {
 			at: match.index,
@@ -102,6 +105,7 @@ function trailerOf(text: string): { response: UiResponse; at: number } | null {
 				...(messageId !== undefined && typeof messageId === "string" ? { messageId } : {}),
 				// A trailer without state, or with state that isn't a record of storable values, is read as one without.
 				...(isStateRecord(state) ? { state } : {}),
+				...(context !== undefined ? { context } : {}),
 			},
 		};
 	} catch {

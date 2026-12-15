@@ -1,605 +1,321 @@
 /**
- * Compiles a ```ui block: parses it, repairs what was cut off, checks it
- * against the catalog and lays it out as a program — JSON with its text in a
- * table and a key for everything stateful — plus the Markdown that stands in
- * for it where it can't be drawn. A mistake the model made doesn't stop the
- * block: what can't be used is dropped and said, and what is left still
- * draws. An answer a form checks against stays out of the fallback, which
- * shows where the answers go, not what they are.
+ * Compiling a ```ui block: OpenUI Lang parses it against the catalog, and
+ * what is left to Pim is checking the sizes, naming its forms, fields,
+ * controls and $state for grading and keeping, and making its fallback as
+ * plain Markdown. The web app parses again on its side to draw the same
+ * tree; a block it cannot draw shows this fallback, or its source as code.
  */
 
-import { CATALOG, CATALOG_VERSION, type PropSpec } from "./catalog";
-import { MAX_SOURCE_BYTES } from "./limits";
-import { httpUrlOf } from "./url";
-import { ACTION_NAMES, parse, BUILTIN_NAMES, type Diagnostic, type Expr, type RawNode } from "./parse";
-import type { ActionName, ActionSpec, Node, NodePart, PropValue, UiProgram } from "./program";
-import { evaluate, type RenderNode } from "./evaluate";
-import { initialState } from "./evaluate";
-import { arityOk, evalExpr, stringOf, Steps, type ControlSpec, type Field, type FormSpec, type Value } from "./value";
+import type { ElementNode } from "@openuidev/lang-core";
+import { CATALOG_VERSION } from "./catalog";
+import { uiParser } from "./library";
+import { MAX_DEPTH, MAX_NODES, MAX_SOURCE_BYTES } from "./limits";
+import type { ControlSpec, Diagnostic, Field, FormSpec, UiProgram, Value } from "./program";
+import { isStorable } from "./state";
+import { stringOf } from "./value";
 
-/** One action's arguments, as an expression each. */
-const ACTION_ARITY: Record<ActionName, number> = { reveal: 0, issueNewTurn: 1, copy: 1, openUrl: 1 };
+/** The component names that are fields: inside a Form they answer it, outside they are state. */
+const FIELD_TAGS: Record<string, Field["tag"]> = {
+	TextInput: "input",
+	NumberInput: "number",
+	Select: "select",
+	Checkbox: "checkbox",
+	Slider: "slider",
+};
 
-/** The tags that hold a person's answers when in a form. */
-const FIELD_TAGS = ["number", "input", "select", "checkbox", "slider"] as const;
-
-/** Names every object has of its own accord, which nothing of a block's may be called. */
-const RESERVED = new Set(["__proto__", "constructor", "prototype"]);
-
-/** A name that state outside a form may have, which an expression reads. */
-const STATE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-/**
- * Compiles a block's source to its program. Whatever is wrong with it comes
- * back as diagnostics on the program, not as an exception; nothing throws.
- * With `partial`, the source is a block still streaming in (see `parse`).
- */
-export function compile(source: string, options: { partial?: boolean } = {}): UiProgram {
-	const compiler = new Compiler();
-	const program = compiler.compile(source, options.partial === true);
-	return program;
+/** Whether a value in a parsed tree is one of its component nodes. */
+function isElement(value: unknown): value is ElementNode {
+	return typeof value === "object" && value !== null && !Array.isArray(value) && (value as { type?: unknown }).type === "element";
 }
 
-class Compiler {
-	private readonly diagnostics: Diagnostic[] = [];
-	private readonly texts: string[] = [];
-	private readonly interned = new Map<string, number>();
-	private readonly forms: Record<string, FormSpec> = {};
-	private readonly stateKeys: string[] = [];
-	private readonly initial: Record<string, Value> = {};
-	private readonly constants = new Map<string, Value>();
-	private readonly controls: Record<string, ControlSpec> = {};
-	/** Nodes an element needs just before it, such as the state a slider outside a form declares. */
-	private before: Node[] = [];
-	private buttons = 0;
-
-	private say(severity: "error" | "warning", code: string, message: string) {
-		this.diagnostics.push({ code, message, line: 0, severity });
+/** Every component node in a parsed value, itself first, depth first. */
+function* elementsIn(value: unknown): Generator<ElementNode> {
+	if (isElement(value)) {
+		yield value;
+		for (const prop of Object.values(value.props)) yield* elementsIn(prop);
+	} else if (Array.isArray(value)) {
+		for (const item of value) yield* elementsIn(item);
+	} else if (typeof value === "object" && value !== null) {
+		for (const prop of Object.values(value)) yield* elementsIn(prop);
 	}
+}
 
-	compile(source: string, partial: boolean): UiProgram {
-		// A character is at most three bytes, so a source under a third of the limit can't be over it.
-		const bytes = source.length > MAX_SOURCE_BYTES / 3 ? new TextEncoder().encode(source).length : source.length;
-		if (bytes > MAX_SOURCE_BYTES) {
-			this.say("error", "too_long_source", `A ui block may be at most ${MAX_SOURCE_BYTES} bytes; this one is ${bytes}.`);
-			return this.finish([]);
+/** A prop as text, or null when it isn't one. */
+function textProp(props: Record<string, unknown>, name: string): string | null {
+	const value = props[name];
+	return typeof value === "string" ? value : null;
+}
+
+/** A prop as a kept value (a field's answer), or undefined when it carries none. */
+function answerOf(value: unknown): Value | undefined {
+	return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? value : undefined;
+}
+
+/** The control a checkbox or slider element holds, from its props. */
+function controlOf(tag: Field["tag"], props: Record<string, unknown>): ControlSpec | null {
+	if (tag === "checkbox") return { kind: "checkbox" };
+	if (tag !== "slider") return null;
+	const min = typeof props.min === "number" ? props.min : 0;
+	const max = typeof props.max === "number" ? props.max : min;
+	const step = typeof props.step === "number" && props.step > 0 ? props.step : 1;
+	return { kind: "slider", min, max, step };
+}
+
+/** A field as its element declares it, under its form's id. */
+function fieldOf(form: string, element: ElementNode): Field | null {
+	const tag = FIELD_TAGS[element.typeName];
+	const name = textProp(element.props, "name");
+	if (tag === undefined || name === null || name === "") return null;
+	const answer = answerOf(element.props.answer);
+	return {
+		key: `${form}.${name}`,
+		form,
+		name,
+		label: textProp(element.props, "label"),
+		tag,
+		required: tag === "checkbox" ? element.props.required === true : element.props.required !== false,
+		graded: answer !== undefined,
+		...(answer !== undefined ? { answer } : {}),
+		...(typeof element.props.tol === "number" ? { tol: element.props.tol } : {}),
+		...(textProp(element.props, "explain") !== null ? { explain: textProp(element.props, "explain") as string } : {}),
+	};
+}
+
+/** A block's fallback as plain Markdown, of what the parser left: text, tables, forms and charts as lists. Answers never appear in it. */
+function markdownOf(root: ElementNode | null): string {
+	if (root === null) return "";
+	const lines: string[] = [];
+	const inline = (value: unknown): string => {
+		if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return stringOf(value);
+		if (isElement(value)) {
+			if (FIELD_TAGS[value.typeName] !== undefined) return textProp(value.props, "label") ?? textProp(value.props, "name") ?? "";
+			if (value.typeName === "Text") return textProp(value.props, "value") ?? "";
+			if (value.typeName === "Title") return textProp(value.props, "text") ?? "";
+			if (value.typeName === "Badge") return textProp(value.props, "label") ?? "";
+			return (Array.isArray(value.props.children) ? value.props.children : []).map(inline).filter((part) => part !== "").join(" ");
 		}
-		const parsed = parse(source, { partial });
-		this.diagnostics.push(...parsed.diagnostics);
-		const nodes = this.nodes(parsed.nodes, "any", null);
-		return this.finish(nodes);
-	}
-
-	private finish(nodes: Node[]): UiProgram {
-		const program: UiProgram = {
-			version: CATALOG_VERSION,
-			nodes,
-			texts: this.texts,
-			initial: this.initial,
-			stateKeys: this.stateKeys,
-			controls: this.controls,
-			forms: this.forms,
-			diagnostics: this.diagnostics,
-			fallbackMarkdown: "",
-			valid: this.diagnostics.every((diagnostic) => diagnostic.severity !== "error"),
-		};
-		// The fallback is the block as it first draws, which needs nothing from
-		// the person. It is made even where something was wrong, of what was
-		// left; when even that can't be worked out, there is nothing to stand in.
-		try {
-			const drawn = evaluate(program, initialState(program), null);
-			if (drawn.error !== null) {
-				this.say("error", "runtime_error", drawn.error);
-				return { ...program, valid: false };
+		if (Array.isArray(value)) return value.map(inline).filter((part) => part !== "").join(" ");
+		return "";
+	};
+	/** A value's own component nodes, not their descendants': a container's direct children. */
+	const direct = (value: unknown): ElementNode[] =>
+		Array.isArray(value) ? value.filter(isElement) : isElement(value) ? [value] : [];
+	const block = (element: ElementNode): void => {
+		switch (element.typeName) {
+			case "Text":
+				if (textProp(element.props, "value")) lines.push(textProp(element.props, "value") as string);
+				return;
+			case "Title":
+				if (textProp(element.props, "text")) lines.push(`**${textProp(element.props, "text")}**`);
+				return;
+			case "Badge":
+				if (textProp(element.props, "label")) lines.push(textProp(element.props, "label") as string);
+				return;
+			case "Callout":
+				if (textProp(element.props, "text")) lines.push(textProp(element.props, "text") as string);
+				return;
+			case "Card": {
+				const title = textProp(element.props, "title");
+				if (title !== null) lines.push(`**${title}**`);
+				for (const child of direct(element.props.children)) block(child);
+				return;
 			}
-			return { ...program, fallbackMarkdown: markdownOf(drawn.tree) };
-		} catch {
-			this.say("error", "runtime_error", "The block didn't work out.");
-			return { ...program, valid: false };
-		}
-	}
-
-	/** The block's text, each stretch once. */
-	private text(value: string): number {
-		const known = this.interned.get(value);
-		if (known !== undefined) return known;
-		this.texts.push(value);
-		const index = this.texts.length - 1;
-		this.interned.set(value, index);
-		return index;
-	}
-
-	/** The nodes of a body, checked against what its parent may hold. */
-	private nodes(raw: RawNode[], allowed: "any" | "text" | "rows" | "cells", form: FormSpec | null): Node[] {
-		const nodes: Node[] = [];
-		for (const node of raw) {
-			switch (node.t) {
-				case "md":
-				case "text": {
-					const run = node.parts.map((part) => ("c" in part ? part.c : "")).join("");
-					if (allowed === "rows" || allowed === "cells") {
-						// What lies between a table's rows is layout, not text.
-						if (run.trim() === "") continue;
-						this.say("warning", "invalid_children", `${allowed === "rows" ? "A table" : "A row"} holds only ${allowed}, not text.`);
-						continue;
-					}
-					nodes.push({ t: node.t, parts: node.parts.map((part) => this.part(part)) });
-					break;
+			case "Table": {
+				const headers = Array.isArray(element.props.headers) ? element.props.headers.map((header) => inline(header)) : [];
+				const rows = direct(element.props.rows)
+					.filter((node) => node.typeName === "TableRow")
+					.map((row) => (Array.isArray(row.props.cells) ? row.props.cells : []).map((cell) => inline(cell).replace(/\|/g, "\\|").replace(/\r?\n/g, " ")));
+				if (headers.length > 0 && rows.length > 0) {
+					lines.push(`| ${headers.join(" | ")} |`, `| ${headers.map(() => "---").join(" | ")} |`, ...rows.map((row) => `| ${row.join(" | ")} |`));
+				} else {
+					for (const row of rows) lines.push(row.join(" · "));
 				}
-				case "decl":
-					if (allowed !== "any") {
-						this.say("warning", "invalid_children", "A statement goes in the block's own body, not inside text.");
-						continue;
+				return;
+			}
+			case "BarChart":
+			case "LineChart":
+			case "PieChart": {
+				const title = textProp(element.props, "title");
+				if (title !== null) lines.push(`**${title}**`);
+				const data = Array.isArray(element.props.data) ? element.props.data : [];
+				const xKey = textProp(element.props, "x") ?? "label";
+				const yKey = textProp(element.props, "y") ?? "value";
+				for (const point of data) {
+					if (typeof point === "number") lines.push(`- ${stringOf(point)}`);
+					else if (typeof point === "object" && point !== null) {
+						const row = point as Record<string, unknown>;
+						const label = row[xKey] ?? row.label ?? row.name ?? "";
+						const shown = typeof label === "string" || typeof label === "number" ? stringOf(label) : "";
+						const value = row[yKey] ?? row.value;
+						if (typeof value === "number") lines.push(shown === "" ? `- ${stringOf(value)}` : `- ${shown}: ${stringOf(value)}`);
 					}
-					nodes.push(this.decl(node, form));
-					break;
-				case "if":
-					if (allowed !== "any") {
-						this.say("warning", "invalid_children", "An {#if} goes in the block's own body, not inside text.");
-						continue;
-					}
-					this.check(node.cond);
-					nodes.push({
-						t: "if",
-						cond: node.cond,
-						then: this.nodes(node.then, allowed, form),
-						other: this.nodes(node.other, allowed, form),
-					});
-					break;
-				case "each":
-					if (allowed !== "any") {
-						this.say("warning", "invalid_children", "An {#each} goes in the block's own body, not inside text.");
-						continue;
-					}
-					this.check(node.list);
-					nodes.push({
-						t: "each",
-						list: node.list,
-						item: node.item,
-						index: node.index,
-						body: this.nodes(node.body, allowed, form),
-					});
-					break;
-				case "el":
-					if (allowed === "text") {
-						this.say("warning", "invalid_children", `Only text goes inside here, not a <${node.tag}>.`);
-						continue;
-					}
-					if (allowed === "rows" && node.tag !== "row") {
-						this.say("warning", "invalid_children", "A table holds only rows.");
-						continue;
-					}
-					if (allowed === "cells" && node.tag !== "cell") {
-						this.say("warning", "invalid_children", "A row holds only cells.");
-						continue;
-					}
-					const el = this.el(node, form);
-					nodes.push(...this.before.splice(0));
-					if (el) nodes.push(el);
-					break;
-			}
-		}
-		return nodes;
-	}
-
-	private part(part: { c: string } | { e: Expr }): NodePart {
-		if ("c" in part) return { c: this.text(part.c) };
-		this.check(part.e);
-		return { e: part.e };
-	}
-
-	private decl(node: Extract<RawNode, { t: "decl" }>, _form: FormSpec | null): Node {
-		const name = node.name;
-		const known = this.constants.has(name);
-		const folded = this.fold(node.value);
-		if (node.state) {
-			if (!this.stateKeys.includes(name)) this.stateKeys.push(name);
-			if (folded !== null && !known) this.initial[name] = folded;
-		}
-		// State changes as the person does, so no prop may fold it into a constant.
-		if (folded !== null && !node.state) this.constants.set(name, folded);
-		else this.constants.delete(name);
-		return { t: "decl", key: name, e: node.value, state: node.state };
-	}
-
-	/** Works an expression out with what is known at compile time, or null when it needs the block to run. */
-	private fold(expr: Expr): Value | null {
-		try {
-			return evalExpr(expr, this.constants, null, null, new Steps(2000));
-		} catch {
-			return null;
-		}
-	}
-
-	private el(node: Extract<RawNode, { t: "el" }>, form: FormSpec | null): Node | null {
-		// Own tags only: `constructor` and the like are what every object inherits, not components.
-		const spec = Object.hasOwn(CATALOG, node.tag) ? CATALOG[node.tag] : undefined;
-		if (spec === undefined) {
-			this.say("error", "unknown_tag", `<${node.tag}> is not one of the components a ui block may draw.`);
-			return null;
-		}
-		const props: Record<string, PropValue> = {};
-		for (const [name, expr] of Object.entries(node.props)) {
-			const prop = Object.hasOwn(spec.props, name) ? spec.props[name] : undefined;
-			if (prop === undefined) {
-				this.say("warning", "unknown_prop", `<${node.tag}> has no ${name}.`);
-				continue;
-			}
-			const value = this.prop(node.tag, name, prop, expr);
-			if (value !== null) props[name] = value;
-		}
-		for (const [name, prop] of Object.entries(spec.props)) {
-			if (prop.required && props[name] === undefined) {
-				this.say("error", "missing_prop", `A <${node.tag}> needs its ${name}.`);
-				return null;
-			}
-		}
-		// What a form is called, what a field is called and what a choice offers must be written plainly.
-		for (const name of ["id", "name", "options", "required", "kind", "min", "max", "step", "value"] as const) {
-			const value = props[name];
-			if (value !== undefined && value.k !== "const") {
-				this.say("error", "invalid_literal", `A <${node.tag}>'s ${name} must be plain, not worked out.`);
-				return null;
-			}
-		}
-		if (node.tag === "form") return this.form(node, props, form);
-		if ((node.tag === "checkbox" || node.tag === "slider") && form === null) return this.standalone(node, props);
-		if ((FIELD_TAGS as readonly string[]).includes(node.tag)) return this.field(node, props, form);
-		const key = node.tag === "button" && props.onClick !== undefined ? `b${this.buttons++}` : undefined;
-		if (spec.children === "none" && node.children.length > 0) {
-			this.say("warning", "invalid_children", `<${node.tag}> takes no children.`);
-		}
-		const children = spec.children === "none" ? [] : this.nodes(node.children, spec.children, form);
-		if (spec.children === "text") {
-			// Only text was kept of what it was given.
-			return { t: "el", tag: node.tag, props, children: children.filter((child) => child.t === "md" || child.t === "text"), key };
-		}
-		return { t: "el", tag: node.tag, props, children, key };
-	}
-
-	/** One prop, checked against its kind; null drops it. */
-	private prop(tag: string, name: string, spec: PropSpec, expr: Expr): PropValue | null {
-		if (spec.kind === "actions") return this.actions(tag, name, expr);
-		const folded = this.fold(expr);
-		if (folded === null) {
-			this.check(expr);
-			return { k: "expr", e: expr };
-		}
-		const wrong = (what: string) => {
-			this.say("warning", "invalid_literal", `${tag}'s ${name} is not ${what}: ${whatOf(folded)}.`);
-			return null;
-		};
-		switch (spec.kind) {
-			case "string":
-				return typeof folded === "string" ? { k: "const", v: folded } : wrong("text");
-			case "number":
-				return typeof folded === "number" ? { k: "const", v: folded } : wrong("a number");
-			case "boolean":
-				return typeof folded === "boolean" ? { k: "const", v: folded } : wrong("true or false");
-			case "strings":
-				return Array.isArray(folded) && folded.every((item) => typeof item === "string") ? { k: "const", v: folded } : wrong("a list of texts");
-			case "list":
-				return Array.isArray(folded) && (folded.every((item) => typeof item === "number") || folded.every((item) => item !== null && typeof item === "object" && !Array.isArray(item)))
-					? { k: "const", v: folded }
-					: wrong("a list of numbers or of tables");
-			case "enum":
-				return typeof folded === "string" && spec.values?.includes(folded) === true
-					? { k: "const", v: folded }
-					: wrong(spec.values ? `one of ${spec.values.map((value) => `"${value}"`).join(", ")}` : "one of its values");
-		}
-	}
-
-	/** A handler's action list: calls to the actions, with their arguments. */
-	private actions(tag: string, name: string, expr: Expr): PropValue | null {
-		if (expr.t !== "arr") {
-			this.say("warning", "invalid_actions", `${tag}'s ${name} is a list of actions, in braces.`);
-			return null;
-		}
-		const actions: ActionSpec[] = [];
-		for (const item of expr.items) {
-			if (item.t !== "call" || !ACTION_NAMES.has(item.name) || item.args.length !== ACTION_ARITY[item.name as ActionName]) {
-				this.say("warning", "invalid_actions", `${tag}'s ${name} may call reveal(), issueNewTurn(text), copy(text) and openUrl(url), nothing else.`);
-				return null;
-			}
-			for (const arg of item.args) this.check(arg);
-			if (item.name === "openUrl" && !this.urlOk(item.args[0] as Expr)) {
-				this.say("warning", "invalid_url", `${tag}'s ${name} calls openUrl with something that is not an http or https address.`);
-				return null;
-			}
-			actions.push({ name: item.name as ActionName, args: item.args });
-		}
-		return { k: "actions", a: actions };
-	}
-
-	/** Whether an address given to openUrl can be one: when it is known now it must be an http or https address, and when it depends on state it is checked as the button is clicked. */
-	private urlOk(arg: Expr): boolean {
-		const folded = this.fold(arg);
-		// Nothing, which `fold` also says of what it can't work out yet, is only an address when it is the latter.
-		if (arg.t === "null") return false;
-		return folded === null || (typeof folded === "string" && httpUrlOf(folded) !== null);
-	}
-
-	private form(node: Extract<RawNode, { t: "el" }>, props: Record<string, PropValue>, enclosing: FormSpec | null): Node | null {
-		const id = props.id?.k === "const" ? String(props.id.v) : "";
-		if (id === "") return null;
-		if (RESERVED.has(id)) {
-			this.say("error", "invalid_literal", `${id} can't be a form's id.`);
-			return null;
-		}
-		if (enclosing !== null) {
-			this.say("error", "nested_form", `The form ${id} goes inside no other form.`);
-			return null;
-		}
-		if (Object.hasOwn(this.forms, id)) {
-			this.say("error", "duplicate_form", `Two forms are called ${id}; a form's id is its own.`);
-			return null;
-		}
-		const title = props.title?.k === "const" && typeof props.title.v === "string" ? props.title.v : null;
-		const spec: FormSpec = { id, title, fields: [] };
-		this.forms[id] = spec;
-		const children = this.nodes(node.children, "any", spec);
-		return { t: "el", tag: "form", props, children, key: id };
-	}
-
-	private field(node: Extract<RawNode, { t: "el" }>, props: Record<string, PropValue>, form: FormSpec | null): Node | null {
-		if (form === null) {
-			this.say("error", "orphan_field", `A <${node.tag}> goes inside a <form>.`);
-			return null;
-		}
-		const name = props.name?.k === "const" ? String(props.name.v) : "";
-		if (name === "") return null;
-		const key = `${form.id}.${name}`;
-		if (form.fields.some((field) => field.key === key)) {
-			this.say("error", "duplicate_field", `Two fields in ${form.id} are called ${name}.`);
-			return null;
-		}
-		const answer = props.answer;
-		const graded = answer?.k === "const";
-		if (answer !== undefined && !graded) {
-			this.say("warning", "invalid_literal", `A <${node.tag}>'s answer must be plain, or it can't be checked.`);
-		}
-		const tol = props.tol?.k === "const" && typeof props.tol.v === "number" ? props.tol.v : undefined;
-		const explain = props.explain?.k === "const" && typeof props.explain.v === "string" ? props.explain.v : undefined;
-		const label = props.label?.k === "const" && typeof props.label.v === "string" ? props.label.v : null;
-		const control = this.control(node, props);
-		if (control === null) return null;
-		const field: Field = {
-			key,
-			form: form.id,
-			name,
-			label,
-			tag: node.tag as Field["tag"],
-			required: props.required?.k === "const" ? props.required.v !== false : node.tag !== "checkbox" && node.tag !== "slider",
-			graded,
-			...(graded ? { answer: (answer as { v: Value }).v } : {}),
-			...(tol !== undefined ? { tol } : {}),
-			...(explain !== undefined ? { explain } : {}),
-		};
-		form.fields.push(field);
-		this.stateKeys.push(key);
-		if (control !== undefined) {
-			this.controls[key] = control.spec;
-			this.initial[key] = control.initial;
-		}
-		return { t: "el", tag: node.tag, props, children: [], key };
-	}
-
-	/** A checkbox or slider's range and starting value; undefined for any other field, null when it can't be used. */
-	private control(node: Extract<RawNode, { t: "el" }>, props: Record<string, PropValue>): { spec: ControlSpec; initial: Value } | null | undefined {
-		if (node.tag === "checkbox") return { spec: { kind: "checkbox" }, initial: false };
-		if (node.tag !== "slider") return undefined;
-		const number = (name: string) => (props[name]?.k === "const" && typeof props[name].v === "number" ? props[name].v : undefined);
-		const min = number("min");
-		const max = number("max");
-		const step = number("step");
-		if (min === undefined || max === undefined || !(min < max)) {
-			this.say("error", "invalid_literal", "A <slider> needs a min below its max.");
-			return null;
-		}
-		if (step !== undefined && !(step > 0)) {
-			this.say("error", "invalid_literal", "A <slider>'s step must be above 0.");
-			return null;
-		}
-		const start = number("value");
-		return { spec: { kind: "slider", min, max, step: step ?? 1 }, initial: Math.min(max, Math.max(min, start ?? min)) };
-	}
-
-	/** A checkbox or slider outside a form: state named by its name, declared here when nothing declared it. */
-	private standalone(node: Extract<RawNode, { t: "el" }>, props: Record<string, PropValue>): Node | null {
-		const name = String((props.name as { v: Value }).v);
-		if (!STATE_NAME.test(name) || RESERVED.has(name)) {
-			this.say("error", "invalid_literal", `A <${node.tag}> outside a form is state, so its name is a word of letters, digits and _, such as seats.`);
-			return null;
-		}
-		for (const given of ["answer", "tol", "explain"]) {
-			if (props[given] !== undefined) {
-				this.say("warning", "unknown_prop", `A <${node.tag}> outside a form isn't checked, so its ${given} is dropped.`);
-				delete props[given];
-			}
-		}
-		const control = this.control(node, props);
-		if (control === undefined || control === null) return null;
-		const known = Object.hasOwn(this.controls, name) ? this.controls[name] : undefined;
-		if (known !== undefined && known.kind !== control.spec.kind) {
-			this.say("error", "duplicate_field", `${name} is a ${known.kind}, and can't be a ${control.spec.kind} too.`);
-			return null;
-		}
-		if (known === undefined) this.controls[name] = control.spec;
-		if (!this.stateKeys.includes(name)) {
-			this.stateKeys.push(name);
-			this.initial[name] = control.initial;
-			const literal: Expr = typeof control.initial === "boolean" ? { t: "bool", v: control.initial } : { t: "num", v: control.initial as number };
-			this.before.push({ t: "decl", key: name, e: literal, state: true });
-		}
-		return { t: "el", tag: node.tag, props, children: [], key: name };
-	}
-
-	/** Looks over an expression: only builtins may be called, each with the arguments it takes. */
-	private check(expr: Expr): void {
-		switch (expr.t) {
-			case "call":
-				if (ACTION_NAMES.has(expr.name)) {
-					this.say("warning", "invalid_builtin", `${expr.name}() is a handler's action, not something an expression calls.`);
 				}
-				if (BUILTIN_NAMES.has(expr.name) && !arityOk(expr.name, expr.args.length)) {
-					this.say("warning", "invalid_builtin", `${expr.name} takes a different number of arguments.`);
+				return;
+			}
+			case "Form": {
+				const id = textProp(element.props, "id") ?? "";
+				const title = textProp(element.props, "title");
+				lines.push(title !== null ? `**${title} (form ${id})**` : `Form ${id}`);
+				// The form's own pieces in order: a table whole, a field by its label, neither descended into twice.
+				const parts = (value: unknown): void => {
+					if (isElement(value)) {
+						if (value.typeName === "Table") block(value);
+						else if (FIELD_TAGS[value.typeName] !== undefined) {
+							const label = textProp(value.props, "label") ?? textProp(value.props, "name") ?? "";
+							if (label !== "") lines.push(`- ${label}`);
+						} else {
+							for (const prop of Object.values(value.props)) parts(prop);
+						}
+					} else if (Array.isArray(value)) {
+						for (const item of value) parts(item);
+					} else if (typeof value === "object" && value !== null) {
+						for (const prop of Object.values(value)) parts(prop);
+					}
+				};
+				parts(element.props.children);
+				return;
+			}
+			case "Button":
+				if (textProp(element.props, "label")) lines.push(textProp(element.props, "label") as string);
+				return;
+			case "AudioClip": {
+				const label = textProp(element.props, "label") ?? "Audio";
+				const src = textProp(element.props, "src") ?? "";
+				lines.push(src === "" ? label : `[${label}](${src})`);
+				return;
+			}
+			case "Tabs":
+				for (const tab of direct(element.props.tabs)) block(tab);
+				return;
+			case "TabItem":
+				if (textProp(element.props, "label")) lines.push(`**${textProp(element.props, "label")}**`);
+				for (const child of direct(element.props.children)) block(child);
+				return;
+			default:
+				for (const child of direct(element.props.children)) block(child);
+				if (FIELD_TAGS[element.typeName] !== undefined) {
+					const label = textProp(element.props, "label") ?? textProp(element.props, "name");
+					if (label !== null && label !== "") lines.push(`- ${label}`);
 				}
-				for (const arg of expr.args) this.check(arg);
-				break;
-			case "arr":
-				for (const item of expr.items) this.check(item);
-				break;
-			case "obj":
-				for (const [, value] of expr.entries) this.check(value);
-				break;
-			case "un":
-				this.check(expr.of);
-				break;
-			case "bin":
-				this.check(expr.a);
-				this.check(expr.b);
-				break;
-			case "cond":
-				this.check(expr.if);
-				this.check(expr.then);
-				this.check(expr.else);
-				break;
-			case "member":
-				this.check(expr.of);
-				break;
-			case "index":
-				this.check(expr.of);
-				this.check(expr.at);
-				break;
 		}
-	}
-}
-
-/** What a value is, for a diagnostic that says why it didn't fit. */
-function whatOf(value: Value): string {
-	if (value === null) return "nothing";
-	if (Array.isArray(value)) return "a list";
-	return typeof value === "object" ? "a table" : JSON.stringify(value);
-}
-
-/** The Markdown that stands in for a drawn block: what it says, and where the answers go. */
-function markdownOf(tree: RenderNode[]): string {
-	const blocks: string[] = [];
-	for (const node of tree) {
-		const text = blockOf(node);
-		if (text.trim() !== "") blocks.push(text.trim());
-	}
-	return blocks.join("\n\n");
-}
-
-function blockOf(node: RenderNode): string {
-	switch (node.t) {
-		case "md":
-		case "text":
-			return node.text;
-		case "el":
-			switch (node.tag) {
-				case "title":
-					return `## ${inline(node.children)}`;
-				case "text":
-					return inline(node.children);
-				case "table":
-					return tableOf(node);
-				case "form":
-					return formOf(node);
-				case "box":
-					return markdownOf(node.children);
-				case "button":
-					return "";
-				case "badge":
-				case "checkbox":
-				case "slider":
-					return inlineEl(node, true);
-				case "chart":
-					return chartOf(node);
-				default:
-					// A field on its own, or a row or cell outside its table, shows as its blank.
-					return node.children.length > 0 ? inline(node.children) : "___";
-			}
-	}
-}
-
-/** The text of children, with every field as the blank it is until filled in. */
-function inline(children: RenderNode[]): string {
-	return children
-		.map((child) => {
-			if (child.t === "md" || child.t === "text") return child.text;
-			if (child.tag === "button") return "";
-			if (child.tag === "badge" || child.tag === "checkbox" || child.tag === "slider" || child.tag === "chart") return inlineEl(child);
-			if (child.children.length > 0 && (child.tag === "row" || child.tag === "cell" || child.tag === "box" || child.tag === "title" || child.tag === "text")) {
-				return inline(child.children);
-			}
-			return "___";
-		})
-		.join("");
-}
-
-type El = Extract<RenderNode, { t: "el" }>;
-
-/** A badge, checkbox or slider as a line of Markdown: **text**, [x] label, label: value unit. */
-function inlineEl(node: El, bullet = false): string {
-	const label = String(node.props.label ?? node.props.name ?? "");
-	switch (node.tag) {
-		case "badge":
-			return `**${inline(node.children).trim()}**`;
-		case "checkbox":
-			return `${bullet ? "- " : ""}[${node.props.value === true ? "x" : " "}] ${label}`;
-		case "slider": {
-			const unit = node.props.unit === undefined ? "" : ` ${String(node.props.unit)}`;
-			return `${label}: ${stringOf(node.props.value ?? null)}${unit}`;
-		}
-		default:
-			return chartOf(node).replace(/\n+/g, " ");
-	}
-}
-
-/** A chart as the table of its data, under its title. */
-function chartOf(node: El): string {
-	const data = Array.isArray(node.props.data) ? node.props.data : [];
-	const cell = (value: Value) => stringOf(value).replace(/\|/g, "\\|");
-	const rows = data.map((point) => {
-		const { x = null, y = null } = point !== null && typeof point === "object" && !Array.isArray(point) ? point : {};
-		return `| ${cell(x)} | ${cell(y)} |`;
-	});
-	const table = [`| ${cell(node.props.x ?? "")} | ${cell(node.props.y ?? "")} |`, "| --- | --- |", ...rows].join("\n");
-	return node.props.title === undefined ? table : `**${stringOf(node.props.title)}**\n\n${table}`;
-}
-
-function tableOf(node: Extract<RenderNode, { t: "el" }>): string {
-	const head = Array.isArray(node.props.head) ? node.props.head.map(String) : null;
-	const rows = node.children
-		.filter((child): child is Extract<RenderNode, { t: "el" }> => child.t === "el" && child.tag === "row")
-		.map((row) => row.children.filter((cell): cell is Extract<RenderNode, { t: "el" }> => cell.t === "el" && cell.tag === "cell").map((cell) => inline(cell.children)));
-	const width = Math.max(head?.length ?? 0, ...rows.map((row) => row.length));
-	const line = (cells: string[]) => `| ${[...cells, ...Array(width - cells.length).fill("")].join(" | ")} |`;
-	const separator = `| ${Array(width).fill("---").join(" | ")} |`;
-	const lines = head ? [line(head), separator, ...rows.map(line)] : [separator, ...rows.map(line)];
+	};
+	block(root);
 	return lines.join("\n");
 }
 
-function formOf(node: Extract<RenderNode, { t: "el" }>): string {
-	const id = String(node.props.id ?? "");
-	const title = node.props.title === undefined ? `Form ${id}` : `${String(node.props.title)} (form ${id})`;
-	const blocks: string[] = [title];
-	for (const child of node.children) {
-		if (child.t !== "el") {
-			const text = blockOf(child);
-			if (text.trim() !== "") blocks.push(text.trim());
-			continue;
+/** How many nodes a tree holds, and how deep it nests, for the size limits. */
+function sizeOf(root: ElementNode | null): { nodes: number; depth: number } {
+	let nodes = 0;
+	let depth = 0;
+	const visit = (value: unknown, at: number): void => {
+		if (isElement(value)) {
+			nodes += 1;
+			depth = Math.max(depth, at);
+			for (const prop of Object.values(value.props)) visit(prop, at + 1);
+		} else if (Array.isArray(value)) {
+			for (const item of value) visit(item, at);
+		} else if (typeof value === "object" && value !== null) {
+			for (const prop of Object.values(value)) visit(prop, at);
 		}
-		if (child.tag === "checkbox" || child.tag === "slider") {
-			blocks.push(inlineEl(child, true));
-		} else if ((FIELD_TAGS as readonly string[]).includes(child.tag)) {
-			blocks.push(`- ${child.props.label === undefined ? String(child.props.name ?? "") : String(child.props.label)}: ___`);
-		} else if (child.tag !== "button") {
-			// A table or box keeps its own markdown, with its fields as blanks.
-			blocks.push(blockOf(child));
+	};
+	visit(root, 1);
+	return { nodes: nodes - (root === null ? 0 : 0), depth };
+}
+
+/**
+ * Compiles a ```ui block source: parses it with OpenUI Lang against the
+ * catalog, and reads its forms, fields, controls and $state out of the
+ * parser's tree. A block with no root (a legacy v2 block, or one still
+ * arriving) comes back not valid, with whatever fallback could be made.
+ */
+export function compile(source: string): UiProgram {
+	const diagnostics: Diagnostic[] = [];
+	// A character is at most three bytes, so a source under a third of the limit can't be over it.
+	const bytes = source.length > MAX_SOURCE_BYTES / 3 ? new TextEncoder().encode(source).length : source.length;
+	if (bytes > MAX_SOURCE_BYTES) {
+		return {
+			version: CATALOG_VERSION,
+			hasRoot: false,
+			initial: {},
+			stateKeys: [],
+			controls: {},
+			forms: {},
+			diagnostics: [
+				{ severity: "error", code: "too_long_source", message: `A ui block may be at most ${MAX_SOURCE_BYTES} bytes; this one is ${bytes}.` },
+			],
+			fallbackMarkdown: "",
+			valid: false,
+		};
+	}
+	const result = uiParser.parse(source);
+	for (const error of result.meta.errors) {
+		diagnostics.push({ severity: error.severity ?? "error", code: error.code, message: error.message });
+	}
+	const forms: Record<string, FormSpec> = {};
+	const controls: Record<string, ControlSpec> = {};
+	const stateKeys: string[] = [];
+	const seen = new Set<string>();
+	const name = (key: string): void => {
+		if (!seen.has(key)) {
+			seen.add(key);
+			stateKeys.push(key);
+		}
+	};
+	for (const key of Object.keys(result.stateDeclarations)) name(key);
+	const inForm = new Set<ElementNode>();
+	if (result.root !== null) {
+		for (const element of elementsIn(result.root)) {
+			if (element.typeName !== "Form") continue;
+			const id = textProp(element.props, "id");
+			if (id === null || id === "") continue;
+			if (id === "__proto__" || id === "constructor" || id === "prototype") {
+				diagnostics.push({ severity: "error", code: "reserved_name", message: `A form may not be called ${id}.` });
+				continue;
+			}
+			if (Object.hasOwn(forms, id)) continue;
+			const fields: Field[] = [];
+			for (const node of elementsIn(element.props)) {
+				if (node === element || node.typeName === "Form") continue;
+				const field = fieldOf(id, node);
+				if (field === null) continue;
+				if (fields.some((known) => known.key === field.key)) continue;
+				fields.push(field);
+				inForm.add(node);
+				name(field.key);
+				const control = controlOf(field.tag, node.props);
+				if (control !== null) controls[field.key] = control;
+			}
+			forms[id] = { id, title: textProp(element.props, "title"), fields };
+		}
+		for (const element of elementsIn(result.root)) {
+			if (inForm.has(element) || FIELD_TAGS[element.typeName] === undefined) continue;
+			const control = controlOf(FIELD_TAGS[element.typeName] as Field["tag"], element.props);
+			const fieldName = textProp(element.props, "name");
+			if (control === null || fieldName === null || fieldName === "") continue;
+			controls[fieldName] = control;
+			name(fieldName);
 		}
 	}
-	return blocks.join("\n\n");
+	const { nodes, depth } = sizeOf(result.root);
+	if (result.root !== null && nodes > MAX_NODES) {
+		diagnostics.push({ severity: "error", code: "too_many_nodes", message: `A ui block may have at most ${MAX_NODES} components; this one has ${nodes}.` });
+	}
+	if (result.root !== null && depth > MAX_DEPTH) {
+		diagnostics.push({ severity: "error", code: "too_deep", message: `A ui block may nest at most ${MAX_DEPTH} deep; this one nests ${depth}.` });
+	}
+	const initial: Record<string, Value> = {};
+	for (const [key, value] of Object.entries(result.stateDeclarations)) {
+		if (isStorable(value)) initial[key] = value as Value;
+	}
+	return {
+		version: CATALOG_VERSION,
+		hasRoot: result.root !== null,
+		initial,
+		stateKeys,
+		controls,
+		forms,
+		diagnostics,
+		fallbackMarkdown: markdownOf(result.root),
+		valid: result.root !== null && diagnostics.every((diagnostic) => diagnostic.severity !== "error"),
+	};
 }

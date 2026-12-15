@@ -3,15 +3,14 @@
 import {
   checkUiState,
   compile,
-  evaluate,
-  initialState,
   MAX_TURN_BYTES,
+  UI_EXAMPLE,
   type UiResponse,
+  type UiState,
   uiBlockId,
   uiResponseOf,
   uiTurn,
 } from "@pim/ui-lang";
-import { UI_EXAMPLE } from "@pim/ui-lang/catalog";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -37,19 +36,6 @@ import { ReplyImages } from "~/components/chat/reply-blocks";
 import { CARRY_FOR_MS } from "~/components/chat/ui-block";
 import type { MessageItem } from "~/lib/openresponses";
 import { ApiError, pim, type StoredUiState } from "~/lib/pim-api";
-
-/** What the block was compiled from, each time, so a test can count compiles. */
-const compiled = vi.hoisted(() => [] as { source: string; partial: boolean }[]);
-vi.mock("@pim/ui-lang", async (importOriginal) => {
-  const real = await importOriginal<typeof import("@pim/ui-lang")>();
-  return {
-    ...real,
-    compile: (source: string, options?: { partial?: boolean }) => {
-      compiled.push({ source, partial: options?.partial === true });
-      return real.compile(source, options);
-    },
-  };
-});
 
 /** What Pim keeps of the blocks of message m1, as the API would hold it. */
 let kept: Record<string, StoredUiState>;
@@ -77,6 +63,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 /** A block, in a message that can send turns the way the chat does. */
@@ -131,6 +118,20 @@ const submitButton = () =>
     name: "Check and send",
   }) as HTMLButtonElement;
 
+/** A submitted state for the example form, as keeping it would hold it. */
+function answeredState(values: Record<string, string>): UiState {
+  return {
+    values,
+    revealed: { knn: true },
+    submitted: {
+      knn: {
+        values,
+        graded: { "knn.d1": true, "knn.d2": true, "knn.pred": true },
+      },
+    },
+  };
+}
+
 describe("a ui block in a reply", () => {
   it("draws its table and form, keeping its answers off the page", () => {
     const { container } = shown(UI_EXAMPLE);
@@ -138,49 +139,39 @@ describe("a ui block in a reply", () => {
     expect(container.textContent).toContain("Predicted label");
     expect(screen.getByRole("button", { name: "Check and send" })).toBeTruthy();
     // Neither the answers nor their explanations are anywhere in the markup.
-    expect(
-      document.querySelector('[data-field="knn.d2"]')?.innerHTML,
-    ).not.toContain("13");
+    expect(field("knn.d2").value).toBe("");
     expect(container.innerHTML).not.toContain("0.01");
     expect(container.innerHTML).not.toContain("(2-1)²+(3-1)²");
   });
 
-  it("falls back to readable Markdown, with a note, when it can't be drawn", () => {
+  it("shows a legacy v2 block as code with a note, and never crashes", () => {
     const { container } = shown('<form id="x"><gauge/></form>');
-    expect(container.textContent).toContain("Form x");
     expect(container.textContent).toContain("couldn't be shown");
-    expect(container.textContent).toContain(
-      "<gauge> is not one of the components",
-    );
+    expect(container.textContent).toContain("<gauge/>");
   });
 
   it("grades what was filled in, locks the form and sends exactly one turn", async () => {
     const send = vi.fn().mockResolvedValue(undefined);
     shown(UI_EXAMPLE, { send });
-    fireEvent.change(field("knn.d1"), { target: { value: "5" } });
-    fireEvent.change(field("knn.d2"), { target: { value: "7" } });
+    fireEvent.change(field("knn.d1"), { target: { value: "4" } });
+    fireEvent.change(field("knn.d2"), { target: { value: "13" } });
     fireEvent.change(field("knn.pred"), { target: { value: "B" } });
     submit();
-    // The marks show, with what was expected where it was wrong.
+    // The marks show, with what was expected and why where it was wrong.
     expect(screen.getAllByLabelText("Wrong")).toHaveLength(2);
     expect(screen.getAllByLabelText("Correct")).toHaveLength(1);
-    await waitFor(() => expect(screen.getByText(/Expected 13/)).toBeTruthy());
-    expect(screen.getByText(/Score: 1 \/ 3/)).toBeTruthy();
+    await waitFor(() => expect(screen.getByText(/Expected 5/)).toBeTruthy());
+    expect(screen.getByText(/\(2-1\)²\+\(3-1\)²/)).toBeTruthy();
     // The form is locked: nothing can be changed or sent again.
     expect(field("knn.d1").disabled).toBe(true);
-    expect(
-      (
-        screen.getByRole("button", {
-          name: "Check and send",
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
+    expect(submitButton().disabled).toBe(true);
     submit();
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     const turn = send.mock.calls[0]?.[0] ?? "";
     // The turn reads as Markdown, and its answers ride in a hidden trailer.
-    expect(turn).toContain("Form knn");
-    expect(turn).toContain("| d1 | 5 ✓ |");
+    expect(turn).toContain("Quiz submitted");
+    expect(turn).toContain("Quiz (form knn)");
+    expect(turn).toContain("| d to (1, 1) | 4 ✗ |");
     expect(turn).toContain("Score: 1 / 3");
     expect(turn).toContain("```ui-response");
     const response: UiResponse = JSON.parse(
@@ -189,8 +180,8 @@ describe("a ui block in a reply", () => {
     expect(response).toEqual({
       block: "knn",
       messageId: "m1",
-      values: { "knn.d1": "5", "knn.d2": "7", "knn.pred": "B" },
-      graded: { "knn.d1": true, "knn.d2": false, "knn.pred": false },
+      values: { "knn.d1": "4", "knn.d2": "13", "knn.pred": "B" },
+      graded: { "knn.d1": false, "knn.d2": true, "knn.pred": false },
     });
   });
 
@@ -223,13 +214,14 @@ describe("a ui block in a reply", () => {
     expect(screen.queryByText("Fill in every field to submit")).toBeNull();
   });
 
-  it("lets a field marked required={false} stay blank", async () => {
+  it("lets a field marked required false stay blank", async () => {
     const send = vi.fn().mockResolvedValue(undefined);
     shown(
       [
-        '<form id="f" submitLabel="Check and send" onSubmit={[issueNewTurn(formSummary("f"))]}>',
-        '  <input name="a" label="A"/><input name="note" label="Note" required={false}/>',
-        "</form>",
+        'a = TextInput("a", "A")',
+        'note = TextInput("note", "Note", null, null, null, false)',
+        'form = Form("f", null, "Check and send", @ToAssistant("Done"), [a, note])',
+        "root = Stack([form])",
       ].join("\n"),
       { send },
     );
@@ -244,27 +236,26 @@ describe("a ui block in a reply", () => {
     const send = vi.fn().mockResolvedValue(undefined);
     shown(
       [
-        "{@state seats = 8}",
-        '<slider name="seats" min={1} max={50}/>',
-        '<checkbox name="annual"/>',
-        '<form id="f" submitLabel="Check and send" onSubmit={[issueNewTurn(formSummary("f"))]}>',
-        '  <input name="a" label="A"/>',
-        "</form>",
+        "$seats = 8",
+        'sld = Slider("seats", "Seats", 1, 50, $seats)',
+        'annual = Checkbox("annual", "Annual")',
+        'a = TextInput("a", "A")',
+        'form = Form("f", null, "Check and send", @ToAssistant("Done"), [a])',
+        "root = Stack([sld, annual, form])",
       ].join("\n"),
       { send },
     );
     fireEvent.change(screen.getByRole("slider"), { target: { value: "12" } });
-    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByLabelText("Annual"));
     fireEvent.change(field("f.a"), { target: { value: "x" } });
     submit();
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     const turn = send.mock.calls[0]?.[0] ?? "";
-    expect(turn).toContain("- seats: 12");
-    expect(turn).toContain("- annual: true");
+    expect(turn).toContain("seats: 12");
     expect(uiResponseOf(turn)).toMatchObject({
       block: "f",
       values: { "f.a": "x" },
-      state: { seats: 12, annual: true },
+      state: expect.objectContaining({ $seats: 12 }),
     });
   });
 
@@ -273,17 +264,22 @@ describe("a ui block in a reply", () => {
       cleanup();
       const send = vi.fn().mockResolvedValue(undefined);
       shown(
-        `<form id="f" submitLabel="Send" onSubmit={[issueNewTurn("${"a".repeat(padding)}")]}><input name="a"/></form>`,
+        [
+          'a = TextInput("a")',
+          `form = Form("f", null, "Send", @ToAssistant("${"a".repeat(padding)}"), [a])`,
+          "root = Stack([form])",
+        ].join("\n"),
         { send },
       );
       fireEvent.change(field("f.a"), { target: { value: "x" } });
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
       return send;
     };
-    // What a turn is besides its padding, measured from one with none.
-    const bare = await turnOf(0);
+    // What a turn is besides its padding, measured from one with some padding.
+    const bare = await turnOf(100);
     await waitFor(() => expect(bare).toHaveBeenCalledTimes(1));
-    const overhead = new TextEncoder().encode(bare.mock.calls[0]?.[0]).length;
+    const overhead =
+      new TextEncoder().encode(bare.mock.calls[0]?.[0]).length - 100;
     const at = await turnOf(MAX_TURN_BYTES - overhead);
     await waitFor(() => expect(at).toHaveBeenCalledTimes(1));
     expect(new TextEncoder().encode(at.mock.calls[0]?.[0]).length).toBe(
@@ -321,7 +317,7 @@ describe("a ui block in a reply", () => {
     });
     expect(field("knn.d1").disabled).toBe(true);
     expect((field("knn.d1") as HTMLInputElement).value).toBe("5");
-    expect(screen.getByText(/Score: 3 \/ 3/)).toBeTruthy();
+    expect(screen.getAllByLabelText("Correct")).toHaveLength(3);
     expect(send).not.toHaveBeenCalled();
     expect(container.innerHTML).not.toContain("```ui-response");
   });
@@ -338,7 +334,7 @@ describe("a ui block in a reply", () => {
 });
 
 describe("the turn a form sends", () => {
-  it("renders compactly: a chip, its table, and no trailer", () => {
+  it("renders compactly: a chip, its table, and no trailer", async () => {
     const client = new QueryClient();
     const turn = uiTurn(
       "Form knn\n\n| Field | Answer |\n| --- | --- |\n| d1 | 5 ✓ |\n\nScore: 1 / 1",
@@ -359,7 +355,9 @@ describe("the turn a form sends", () => {
       </QueryClientProvider>,
     );
     expect(getByText("Answered a form (knn)")).toBeTruthy();
-    expect(container.querySelector("table")?.textContent).toContain("d1");
+    await waitFor(() =>
+      expect(container.querySelector("table")?.textContent).toContain("d1"),
+    );
     expect(container.querySelector("table")?.textContent).toContain("5");
     // The trailer the answers rode in is nowhere on the page.
     expect(container.innerHTML).not.toContain("ui-response");
@@ -502,29 +500,27 @@ describe("what a ui block holds, kept by Pim", () => {
   });
 
   it("locks a form from what Pim kept as submitted, with no trailer in the chat", async () => {
-    const program = compile(UI_EXAMPLE);
-    let state = initialState(program);
-    for (const [key, value] of [
-      ["knn.d1", "5"],
-      ["knn.d2", "13"],
-      ["knn.pred", "A"],
-    ] as const)
-      state = evaluate(program, state, { type: "change", key, value }).state;
-    state = evaluate(program, state, { type: "submit", form: "knn" }).state;
-    kept[BLOCK] = { version: 4, state, submitted: true, updatedAt: 0 };
+    kept[BLOCK] = {
+      version: 4,
+      state: answeredState({ "knn.d1": "5", "knn.d2": "13", "knn.pred": "A" }),
+      submitted: true,
+      updatedAt: 0,
+    };
     const send = vi.fn();
     shown(UI_EXAMPLE, { send });
     await waitFor(() => expect(field("knn.d1").disabled).toBe(true));
     expect(field("knn.d1").value).toBe("5");
-    expect(screen.getByText(/Score: 3 \/ 3/)).toBeTruthy();
+    expect(screen.getAllByLabelText("Correct")).toHaveLength(3);
     expect(send).not.toHaveBeenCalled();
     expect(saveUiState).not.toHaveBeenCalled();
   });
 
   it("takes only a form's own fields from the answers its chat holds, so Pim isn't sent keys it would refuse", async () => {
     const source = [
-      '<slider name="seats" min={1} max={50}/>',
-      '<form id="f" onSubmit={[issueNewTurn(formSummary("f"))]}><input name="a"/></form>',
+      'sld = Slider("seats", null, 1, 50)',
+      'a = TextInput("a")',
+      'form = Form("f", null, null, @ToAssistant("Done"), [a])',
+      "root = Stack([sld, form])",
     ].join("\n");
     const response: UiResponse = {
       block: "f",
@@ -552,7 +548,12 @@ describe("what a ui block holds, kept by Pim", () => {
       });
     });
     const saved = saveUiState.mock.calls[0]?.[2].state.values ?? {};
-    expect(Object.keys(saved).sort()).toEqual(["f.a", "seats"]);
+    for (const key of Object.keys(saved)) {
+      expect(
+        key === "__proto__" || key === "bogus" || key === "constructor",
+      ).toBe(false);
+    }
+    expect(saved["f.a"]).toBe("typed");
     expect(checkUiState(compile(source), { values: saved }).ok).toBe(true);
   });
 
@@ -565,9 +566,7 @@ describe("what a ui block holds, kept by Pim", () => {
         }),
     );
     shown(UI_EXAMPLE, { send });
-    fireEvent.change(field("knn.d1"), { target: { value: "5" } });
-    fireEvent.change(field("knn.d2"), { target: { value: "7" } });
-    fireEvent.change(field("knn.pred"), { target: { value: "B" } });
+    fillAll();
     submit();
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     // Locked here, but the turn isn't placed: Pim holds it as an answer still open.
@@ -588,9 +587,7 @@ describe("what a ui block holds, kept by Pim", () => {
     shown(UI_EXAMPLE, {
       send: vi.fn().mockRejectedValue(new Error("offline")),
     });
-    fireEvent.change(field("knn.d1"), { target: { value: "5" } });
-    fireEvent.change(field("knn.d2"), { target: { value: "7" } });
-    fireEvent.change(field("knn.pred"), { target: { value: "B" } });
+    fillAll();
     submit();
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
     await waitFor(() => expect(kept[BLOCK]?.state.submitted).toEqual({}));
@@ -598,16 +595,18 @@ describe("what a ui block holds, kept by Pim", () => {
   });
 
   it("stops writing and locks what a stale write finds submitted elsewhere", async () => {
-    const program = compile(UI_EXAMPLE);
-    const filled = initialState(program);
-    Object.assign(filled.values, { "knn.d1": 5, "knn.d2": 7, "knn.pred": "B" });
-    const answered = evaluate(program, filled, {
-      type: "submit",
-      form: "knn",
-    }).state;
     saveUiState.mockRejectedValueOnce(
       new ApiError(409, "submitted", {
-        current: { version: 7, state: answered, submitted: true, updatedAt: 0 },
+        current: {
+          version: 7,
+          state: answeredState({
+            "knn.d1": "5",
+            "knn.d2": "7",
+            "knn.pred": "B",
+          }),
+          submitted: true,
+          updatedAt: 0,
+        },
       }),
     );
     shown(UI_EXAMPLE, { send: vi.fn() });
@@ -651,12 +650,12 @@ describe("what a ui block holds, kept by Pim", () => {
   });
 });
 
-/** A slider-driven price calculator, which the docs show. */
+/** A slider-driven price calculator over $state. */
 const CALCULATOR = [
-  "{@state seats = 8}",
-  '<slider name="seats" label="Seats" min={1} max={50} unit="seats"/>',
-  "{@let price = seats * 29}",
-  "<text>{seats} seats cost \u0024{price} a month</text>",
+  "$seats = 8",
+  'sld = Slider("seats", "Seats", 1, 50, $seats, 1, "seats")',
+  'lab = Text($seats + " seats cost $" + $seats * 29 + " a month")',
+  "root = Stack([sld, lab])",
 ].join("\n");
 
 const slider = (name: string) =>
@@ -664,85 +663,7 @@ const slider = (name: string) =>
     `[data-field="${name}"] input`,
   ) as HTMLInputElement;
 
-describe("a button that opens an address", () => {
-  const source = [
-    '{@state dest = "https://example.com/docs?a=1&b=2#top"}',
-    "<button onClick={[openUrl(dest)]}>Open the docs</button>",
-  ].join("\n");
-  const open = () =>
-    fireEvent.click(screen.getByRole("button", { name: "Open the docs" }));
-  /** The browser's confirm and open, which the test environment lacks, as the person answers the first. */
-  const browser = (answer: boolean) => {
-    const confirm = vi.fn((_message?: string) => answer);
-    const opened = vi.fn(
-      (_url?: string | URL, _target?: string, _features?: string) => null,
-    );
-    vi.stubGlobal("confirm", confirm);
-    vi.stubGlobal("open", opened);
-    return { confirm, opened };
-  };
-  afterEach(() => vi.unstubAllGlobals());
-
-  it("asks first, with the whole address, and opens it in a new tab that is cut off from the chat", () => {
-    const { confirm, opened } = browser(true);
-    shown(source);
-    // Nothing happens until it is clicked.
-    expect(confirm).not.toHaveBeenCalled();
-    open();
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(confirm.mock.calls[0]?.[0]).toContain(
-      "https://example.com/docs?a=1&b=2#top",
-    );
-    expect(opened).toHaveBeenCalledTimes(1);
-    expect(opened).toHaveBeenCalledWith(
-      "https://example.com/docs?a=1&b=2#top",
-      "_blank",
-      "noopener,noreferrer",
-    );
-  });
-
-  it("opens nothing when the person says no", () => {
-    const { opened } = browser(false);
-    shown(source);
-    open();
-    expect(opened).not.toHaveBeenCalled();
-  });
-
-  it("says why, and neither asks nor opens, for an address that isn't http or https when it is clicked", async () => {
-    const { confirm, opened } = browser(true);
-    // What Pim kept is no more trusted than the block's own text.
-    kept[uiBlockId(source)] = {
-      version: 1,
-      state: {
-        values: { dest: "javascript:alert(1)" },
-        revealed: {},
-        submitted: {},
-      },
-      submitted: false,
-      updatedAt: 0,
-    };
-    shown(source, { send: vi.fn() });
-    await act(async () => {
-      await Promise.resolve();
-    });
-    open();
-    expect(screen.getByRole("alert").textContent).toContain("http or https");
-    expect(confirm).not.toHaveBeenCalled();
-    expect(opened).not.toHaveBeenCalled();
-  });
-
-  it("is refused when the block is compiled if its address is plain and wrong, and then draws without the click", () => {
-    const { confirm, opened } = browser(true);
-    shown(
-      '<button onClick={[openUrl("javascript:alert(1)")]}>Open the docs</button>',
-    );
-    open();
-    expect(confirm).not.toHaveBeenCalled();
-    expect(opened).not.toHaveBeenCalled();
-  });
-});
-
-describe("a checkbox, slider and chart in a reply", () => {
+describe("reactive $state in a reply", () => {
   it("recalculates a derived value as the slider moves", () => {
     const { container } = shown(CALCULATOR, { send: vi.fn() });
     expect(container.textContent).toContain("8 seats cost $232 a month");
@@ -757,9 +678,10 @@ describe("a checkbox, slider and chart in a reply", () => {
   it("recalculates from a checkbox as it is ticked", () => {
     const { container } = shown(
       [
-        '<checkbox name="vat" label="Add VAT"/>',
-        "{@let total = vat ? 120 : 100}",
-        "<text>Total {total}</text>",
+        "$vat = false",
+        'vat = Checkbox("vat", "Add VAT", null, null, null, null, $vat)',
+        'lab = Text($vat ? "Total 120" : "Total 100")',
+        "root = Stack([vat, lab])",
       ].join("\n"),
       { send: vi.fn() },
     );
@@ -776,11 +698,12 @@ describe("a checkbox, slider and chart in a reply", () => {
   it("draws a chart from state and draws it again when the slider moves", () => {
     const { container } = shown(
       [
-        "{@state seats = 2}",
-        '<slider name="seats" label="Seats" min={1} max={10}/>',
-        "{@let rows = [{plan: 'Solo', cost: seats * 10}, {plan: 'Team', cost: seats * 25}]}",
-        '<chart kind="bar" title="Monthly cost" data={rows} x="plan" y="cost"/>',
-        '<badge tone="warn">Estimate</badge>',
+        "$seats = 2",
+        'sld = Slider("seats", "Seats", 1, 10, $seats)',
+        'pts = [{label: "Solo", value: $seats * 10}, {label: "Team", value: $seats * 25}]',
+        'chart = BarChart(pts, "label", "value", "Monthly cost")',
+        'badge = Badge("Estimate", "warn")',
+        "root = Stack([sld, chart, badge])",
       ].join("\n"),
       { send: vi.fn() },
     );
@@ -799,7 +722,7 @@ describe("a checkbox, slider and chart in a reply", () => {
       [...container.querySelectorAll("figure th")].map(
         (cell) => cell.textContent,
       ),
-    ).toEqual(["plan", "cost"]);
+    ).toEqual(["label", "value"]);
     fireEvent.change(slider("seats"), { target: { value: "4" } });
     expect(cells()).toEqual(["Solo", "40", "Team", "100"]);
     expect(container.querySelector('[data-tone="warn"]')?.textContent).toBe(
@@ -809,17 +732,22 @@ describe("a checkbox, slider and chart in a reply", () => {
 
   it("keeps a slider's and a checkbox's state outside a form through Pim's writer, in a shape Pim accepts", async () => {
     vi.useFakeTimers();
-    const source = `${CALCULATOR}\n<checkbox name="vat" label="Add VAT"/>`;
+    const source = [
+      "$seats = 8",
+      'sld = Slider("seats", "Seats", 1, 50, $seats, 1, "seats")',
+      'lab = Text($seats + " seats cost $" + $seats * 29 + " a month")',
+      'vat = Checkbox("vat", "Add VAT")',
+      "root = Stack([sld, lab, vat])",
+    ].join("\n");
     shown(source, { send: vi.fn() });
     fireEvent.change(slider("seats"), { target: { value: "30" } });
     fireEvent.click(screen.getByLabelText("Add VAT"));
     await vi.advanceTimersByTimeAsync(500);
-    const id = uiBlockId(source);
     expect(saveUiState).toHaveBeenCalledTimes(1);
-    expect(saveUiState).toHaveBeenCalledWith("m1", id, {
+    expect(saveUiState).toHaveBeenCalledWith("m1", uiBlockId(source), {
       version: 0,
       state: expect.objectContaining({
-        values: expect.objectContaining({ seats: 30, vat: true }),
+        values: expect.objectContaining({ $seats: 30 }),
       }),
       submitted: false,
     });
@@ -828,24 +756,190 @@ describe("a checkbox, slider and chart in a reply", () => {
   });
 
   it("draws a block again as Pim kept it", async () => {
-    const source = CALCULATOR;
-    kept[uiBlockId(source)] = {
+    kept[uiBlockId(CALCULATOR)] = {
       version: 3,
-      state: { values: { seats: 40 }, revealed: {}, submitted: {} },
+      state: { values: { $seats: 40 }, revealed: {}, submitted: {} },
       submitted: false,
       updatedAt: 0,
     };
-    const { container } = shown(source, { send: vi.fn() });
+    const { container } = shown(CALCULATOR, { send: vi.fn() });
     await waitFor(() =>
       expect(container.textContent).toContain("40 seats cost $1160 a month"),
     );
     expect(slider("seats").value).toBe("40");
   });
 
+  it("switches tabs bound to $state", () => {
+    const { container } = shown(
+      [
+        "$tab = 0",
+        't1 = TabItem("One", [Text("First page")])',
+        't2 = TabItem("Two", [Text("Second page")])',
+        "tabs = Tabs([t1, t2], $tab)",
+        "root = Stack([tabs])",
+      ].join("\n"),
+      { send: vi.fn() },
+    );
+    expect(container.textContent).toContain("First page");
+    fireEvent.click(screen.getByRole("tab", { name: "Two" }));
+    expect(container.textContent).toContain("Second page");
+    expect(
+      screen.getByRole("tab", { name: "Two" }).getAttribute("aria-selected"),
+    ).toBe("true");
+  });
+});
+
+describe("actions a button runs", () => {
+  const browser = (answer: boolean) => {
+    const confirm = vi.fn((_message?: string) => answer);
+    const opened = vi.fn(
+      (_url?: string | URL, _target?: string, _features?: string) => null,
+    );
+    vi.stubGlobal("confirm", confirm);
+    vi.stubGlobal("open", opened);
+    return { confirm, opened };
+  };
+
+  it("opens an http address only after asking, with the whole address shown", () => {
+    const { confirm, opened } = browser(true);
+    shown(
+      [
+        'btn = Button("Open the docs", @OpenUrl("https://example.com/docs?a=1&b=2#top"))',
+        "root = Stack([btn])",
+      ].join("\n"),
+    );
+    expect(confirm).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Open the docs" }));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0]?.[0]).toContain(
+      "https://example.com/docs?a=1&b=2#top",
+    );
+    expect(opened).toHaveBeenCalledWith(
+      "https://example.com/docs?a=1&b=2#top",
+      "_blank",
+      "noopener,noreferrer",
+    );
+  });
+
+  it("opens nothing when the person says no", () => {
+    const { opened } = browser(false);
+    shown(
+      'btn = Button("Go", @OpenUrl("https://example.com"))\nroot = Stack([btn])',
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Go" }));
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  it("refuses a non-http address, plain or kept, without asking", async () => {
+    const { confirm, opened } = browser(true);
+    shown(
+      'btn = Button("Go", @OpenUrl("javascript:alert(1)"))\nroot = Stack([btn])',
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Go" }));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(opened).not.toHaveBeenCalled();
+    cleanup();
+    const source = [
+      '$dest = "https://example.com"',
+      'btn = Button("Go", @OpenUrl($dest))',
+      "root = Stack([btn])",
+    ].join("\n");
+    // What Pim kept is no more trusted than the block's own text.
+    kept[uiBlockId(source)] = {
+      version: 1,
+      state: {
+        values: { $dest: "javascript:alert(1)" },
+        revealed: {},
+        submitted: {},
+      },
+      submitted: false,
+      updatedAt: 0,
+    };
+    shown(source, { send: vi.fn() });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Go" }));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  it("copies text to the clipboard", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    shown('btn = Button("Copy it", @Copy("hello there"))\nroot = Stack([btn])');
+    fireEvent.click(screen.getByRole("button", { name: "Copy it" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("hello there"));
+  });
+
+  it("sends a @ToAssistant message with its context, once per click", async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    shown(
+      'btn = Button("Ask", @ToAssistant("Tell me more", {n: 1}))\nroot = Stack([btn])',
+      { send },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[0]).toContain("Tell me more");
+    expect(send.mock.calls[0]?.[0]).toContain('"n":1');
+  });
+
+  it("sends a plain button's label when it has no action", async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    shown('btn = Button("Plain ask")\nroot = Stack([btn])', { send });
+    fireEvent.click(screen.getByRole("button", { name: "Plain ask" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[0]).toBe("Plain ask");
+  });
+});
+
+describe("more quiz grading", () => {
+  it("grades text regardless of case and surrounding space", async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    shown(
+      [
+        'a = TextInput("capital", "Capital", "Paris")',
+        'form = Form("geo", "Geography", "Check", @ToAssistant("Done"), [a])',
+        "root = Stack([form])",
+      ].join("\n"),
+      { send },
+    );
+    fireEvent.change(field("geo.capital"), { target: { value: "  paris " } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(screen.getAllByLabelText("Correct")).toHaveLength(1);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[0]).toContain("Score: 1 / 1");
+  });
+
+  it("grades a choice exactly, case included", async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    shown(
+      [
+        'a = Select("pred", "Predicted", ["A", "a"], "A")',
+        'form = Form("f", null, "Check", @ToAssistant("Done"), [a])',
+        "root = Stack([form])",
+      ].join("\n"),
+      { send },
+    );
+    fireEvent.change(field("f.pred"), { target: { value: "a" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(screen.getAllByLabelText("Wrong")).toHaveLength(1);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[0]).toContain("Score: 0 / 1");
+  });
+
   it("checks a form's checkbox and slider when it is submitted", () => {
     const send = vi.fn().mockResolvedValue(undefined);
     shown(
-      '<form id="f" onSubmit={[reveal(), issueNewTurn(formSummary("f"))]}><checkbox name="ok" label="Sure" answer={true} required={true}/><slider name="n" label="Pick" min={0} max={10} answer={4}/></form>',
+      [
+        'ok = Checkbox("ok", "Sure", true, null, null, true)',
+        'n = Slider("n", "Pick", 0, 10, null, 1, null, 4)',
+        'form = Form("f", null, null, @ToAssistant("Done"), [ok, n])',
+        "root = Stack([form])",
+      ].join("\n"),
       { send },
     );
     const submitButton = () =>
@@ -861,22 +955,33 @@ describe("a checkbox, slider and chart in a reply", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to Markdown with the new components in it", () => {
-    const { container } = shown("<badge>Hi</badge><gauge/>");
-    expect(container.textContent).toContain("couldn't be shown");
+  it("plays an audio clip in the chat and refuses an unsafe address", () => {
+    const play = vi.fn().mockResolvedValue(undefined);
+    const pause = vi.fn();
+    vi.spyOn(window.HTMLMediaElement.prototype, "play").mockImplementation(
+      play,
+    );
+    vi.spyOn(window.HTMLMediaElement.prototype, "pause").mockImplementation(
+      pause,
+    );
+    const { container } = shown(
+      'clip = AudioClip("/workspace/clip.mp3", "Listen")\nroot = Stack([clip])',
+    );
+    const button = screen.getByRole("button", { name: /Listen/ });
+    expect(container.querySelector("audio")?.getAttribute("src")).toBe(
+      "/workspace/clip.mp3",
+    );
+    fireEvent.click(button);
+    expect(play).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /Listen/ }));
+    expect(pause).toHaveBeenCalledTimes(1);
     cleanup();
-    const source = [
-      '<badge tone="good">Paid</badge>',
-      '<checkbox name="a" label="Receipt"/>',
-      '<slider name="s" label="Seats" min={0} max={9} value={3} unit="seats"/>',
-      '<chart kind="line" data={[1, 2]}/>',
-      "<gauge/>",
-    ].join("\n");
-    const view = shown(source);
-    expect(view.container.textContent).toContain("Paid");
-    expect(view.container.textContent).toContain("Receipt");
-    expect(view.container.textContent).toContain("Seats: 3 seats");
-    expect(view.container.querySelectorAll("table")).toHaveLength(1);
+    shown(
+      'clip = AudioClip("javascript:alert(1)", "Bad clip")\nroot = Stack([clip])',
+    );
+    expect(document.querySelector("audio")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Bad clip/ })).toBeNull();
+    expect(screen.getByText("Bad clip")).toBeTruthy();
   });
 });
 
@@ -895,67 +1000,51 @@ describe("a ui block while its message streams", () => {
   const submitButton = () =>
     document.querySelector<HTMLButtonElement>('[data-part="submit"]');
 
-  /** Tokens of a few characters, arriving every 20 ms, as `render` shows them. */
-  async function stream(
-    source: string,
-    from: number,
-    to: number,
-    each: (end: number) => void,
-    rerender: (ui: ReactElement) => void,
-  ) {
-    for (let end = from; end <= to; end += 3) {
-      rerender(view(fence(source.slice(0, end)), true));
-      await act(async () => {
-        vi.advanceTimersByTime(20);
-      });
-      each(end);
-    }
-  }
-
   beforeEach(() => {
     vi.useFakeTimers();
-    compiled.length = 0;
     send.mockClear();
   });
 
-  it("shows each component once its tag is complete, never throws, and compiles far less often than tokens arrive", async () => {
-    const debug = vi.spyOn(console, "debug").mockImplementation(() => {});
+  /** The source arriving in thirds, as `render` shows it. */
+  async function arrive(
+    rerender: (ui: ReactElement) => void,
+    each: () => void,
+  ) {
+    for (const end of [0.3, 0.6, 0.85, 1]) {
+      rerender(
+        view(
+          fence(UI_EXAMPLE.slice(0, Math.floor(UI_EXAMPLE.length * end))),
+          true,
+        ),
+      );
+      await act(async () => {
+        vi.advanceTimersByTime(20);
+      });
+      each();
+    }
+  }
+
+  it("shows each component as its statement completes, and never throws", async () => {
     const { rerender, container } = render(view(fence(""), true));
     const seen: number[] = [];
-    await stream(
-      UI_EXAMPLE,
-      0,
-      UI_EXAMPLE.length,
-      () => {
-        seen.push(fields());
-        // What the repair cut is for whoever debugs, not for the person.
-        expect(container.textContent).not.toMatch(/unterminated|<number|<row/);
-      },
-      rerender,
-    );
+    await arrive(rerender, () => {
+      seen.push(fields());
+      expect(container.textContent).not.toMatch(/unterminated|<number|<row/);
+    });
     // Components arrive one after another, never leaving once there.
     expect(seen).toEqual([...seen].sort((a, b) => a - b));
-    expect(new Set(seen)).toEqual(new Set([0, 1, 2, 3]));
-    const tokens = Math.ceil(UI_EXAMPLE.length / 3);
-    const partials = compiled.filter((entry) => entry.partial).length;
-    expect(partials).toBeGreaterThan(5);
-    expect(partials).toBeLessThan(tokens / 4);
-    expect(debug).toHaveBeenCalledWith(
-      expect.stringContaining("repaired"),
-      expect.anything(),
-    );
-    // The stream ends: one more compile, of the whole block.
+    expect(new Set(seen).size).toBeGreaterThan(1);
     rerender(view(`${fence(UI_EXAMPLE)}\n\`\`\``, false));
-    expect(compiled.at(-1)).toEqual({ source: UI_EXAMPLE, partial: false });
     expect(fields()).toBe(3);
   });
 
   it("draws an open fence that briefly equals an earlier whole one as the open one, and leaves the earlier whole", async () => {
-    const source =
-      '<form id="f" submitLabel="Go"><input name="a" required={false}/></form>';
-    // The second fence has been written exactly as far as the first, and not yet closed.
+    const source = [
+      'a = TextInput("a", "A", null, null, null, false)',
+      'form = Form("f", null, "Go", null, [a])',
+      "root = Stack([form])",
+    ].join("\n");
     const text = `\`\`\`ui\n${source}\n\`\`\`\n\nAgain:\n\n\`\`\`ui\n${source}`;
-    compiled.length = 0;
     render(view(text, true));
     await act(async () => {
       vi.advanceTimersByTime(300);
@@ -966,12 +1055,14 @@ describe("a ui block while its message streams", () => {
     expect(buttons).toHaveLength(2);
     // The first is whole: it can be submitted. The second is still arriving: it can't.
     expect(buttons.map((button) => button.disabled)).toEqual([false, true]);
-    expect(compiled.filter((entry) => entry.partial)).toHaveLength(1);
-    expect(compiled.filter((entry) => !entry.partial)).toHaveLength(1);
   });
 
   it("carries what is typed in each of two identical blocks to the block that replaces it", async () => {
-    const source = '<form id="f"><input name="a" label="A"/></form>';
+    const source = [
+      'a = TextInput("a", "A")',
+      'form = Form("f", null, null, null, [a])',
+      "root = Stack([form])",
+    ].join("\n");
     const both = (second: string, streaming: boolean) =>
       `\`\`\`ui\n${source}\n\`\`\`\n\nAgain:\n\n\`\`\`ui\n${second}${streaming ? "" : "\n```"}`;
     const { rerender } = render(view(both(source, true), true));
@@ -995,8 +1086,74 @@ describe("a ui block while its message streams", () => {
     expect(inputs().map((input) => input.value)).toEqual(["", "second"]);
   });
 
+  it("keeps a value typed mid-stream through the end, and saves it under the final id", async () => {
+    const { rerender } = render(view(fence(""), true));
+    let typed = false;
+    await arrive(rerender, () => {
+      if (!typed && fields() >= 1) {
+        typed = true;
+        fireEvent.change(field("knn.d1"), { target: { value: "5" } });
+      }
+      if (typed) expect(field("knn.d1").value).toBe("5");
+    });
+    expect(typed).toBe(true);
+    // Nothing is written under the ids of cuts of the block.
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(saveUiState).not.toHaveBeenCalled();
+    rerender(view(`${fence(UI_EXAMPLE)}\n\`\`\``, false));
+    expect(field("knn.d1").value).toBe("5");
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(saveUiState).toHaveBeenCalledTimes(1);
+    expect(saveUiState.mock.calls[0]?.[1]).toBe(BLOCK);
+    expect(kept[BLOCK]?.state?.values?.["knn.d1"]).toBe("5");
+  });
+
+  it("keeps fields editable but submit disabled until the stream completes", async () => {
+    const { rerender } = render(view(fence(""), true));
+    await arrive(rerender, () => {});
+    // Every field is there and can be filled in; nothing can be sent.
+    fillAll();
+    expect(field("knn.d1").value).toBe("5");
+    expect(submitButton()?.disabled).toBe(true);
+    fireEvent.submit(document.querySelector("form") as HTMLFormElement);
+    submitButton()?.click();
+    expect(send).not.toHaveBeenCalled();
+    rerender(view(`${fence(UI_EXAMPLE)}\n\`\`\``, false));
+    expect(submitButton()?.disabled).toBe(false);
+    submit();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the last good render when a newer cut is broken", async () => {
+    const { rerender, container } = render(view(fence(""), true));
+    const good = 't = Text("Hello there")\nroot = Stack([t])\n';
+    rerender(view(fence(good), true));
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(container.textContent).toContain("Hello there");
+    rerender(view(fence(`${good}x = Bogus(`), true));
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    // The broken cut is held back: what stood, stands.
+    expect(container.textContent).toContain("Hello there");
+    expect(container.textContent).not.toContain("couldn't be shown");
+  });
+
   it("carries nothing on when a block goes mid-stream, but to the block that replaces it in the same commit", async () => {
-    const source = '<form id="f"><input name="a" label="A"/></form>';
+    const source = [
+      'a = TextInput("a", "A")',
+      'form = Form("f", null, null, null, [a])',
+      "root = Stack([form])",
+    ].join("\n");
     const text = fence(source);
     const input = () =>
       document.querySelector<HTMLInputElement>(
@@ -1037,74 +1194,5 @@ describe("a ui block while its message streams", () => {
     const later = await mounted(view(text, true));
     expect(input().value).toBe("");
     later.unmount();
-  });
-
-  it("keeps a value typed mid-stream through later compiles and the end, and saves it under the final id", async () => {
-    const { rerender } = render(view(fence(""), true));
-    let typed = false;
-    await stream(
-      UI_EXAMPLE,
-      0,
-      UI_EXAMPLE.length,
-      () => {
-        if (!typed && fields() >= 1) {
-          typed = true;
-          fireEvent.change(field("knn.d1"), { target: { value: "5" } });
-        }
-        if (typed) expect(field("knn.d1").value).toBe("5");
-      },
-      rerender,
-    );
-    expect(typed).toBe(true);
-    // Nothing is written under the ids of cuts of the block.
-    await act(async () => {
-      vi.advanceTimersByTime(2000);
-    });
-    expect(saveUiState).not.toHaveBeenCalled();
-    rerender(view(`${fence(UI_EXAMPLE)}\n\`\`\``, false));
-    expect(field("knn.d1").value).toBe("5");
-    await act(async () => {
-      vi.advanceTimersByTime(600);
-    });
-    expect(saveUiState).toHaveBeenCalledTimes(1);
-    expect(saveUiState.mock.calls[0]?.[1]).toBe(BLOCK);
-    expect(kept[BLOCK]?.state?.values?.["knn.d1"]).toBe("5");
-  });
-
-  it("keeps submit disabled until the stream completes", async () => {
-    const { rerender } = render(view(fence(""), true));
-    const upTo = UI_EXAMPLE.indexOf("</form>");
-    await stream(UI_EXAMPLE, 0, upTo, () => {}, rerender);
-    // Every field is there and can be filled in; nothing can be sent.
-    fillAll();
-    expect(field("knn.d1").value).toBe("5");
-    expect(submitButton()?.disabled).toBe(true);
-    fireEvent.submit(document.querySelector("form") as HTMLFormElement);
-    submitButton()?.click();
-    expect(send).not.toHaveBeenCalled();
-    rerender(view(`${fence(UI_EXAMPLE)}\n\`\`\``, false));
-    expect(submitButton()?.disabled).toBe(false);
-    submit();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(send).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the last good render when a newer compile fails", async () => {
-    const { rerender, container } = render(view(fence(""), true));
-    const good = "<text>Hello there</text>\n";
-    const steps = [good, `${good}<bogus/>\n<text>More</text>\n`];
-    for (const source of steps) {
-      rerender(view(fence(source), true));
-      await act(async () => {
-        vi.advanceTimersByTime(300);
-      });
-    }
-    // The second compile failed (an unknown tag); the first stands, with no fallback or placeholder.
-    expect(container.textContent).toContain("Hello there");
-    expect(container.textContent).not.toContain("More");
-    expect(container.querySelector(".animate-pulse")).toBeNull();
-    expect(container.textContent).not.toContain("couldn't be shown");
   });
 });

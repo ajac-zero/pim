@@ -1,7 +1,7 @@
 {
   "name": "@pim/ui-lang",
   "version": "0.1.0",
-  "description": "The ui block language: parse, compile, evaluate and the response trailer, with no dependencies.",
+  "description": "The ui block language (OpenUI Lang): parse and check blocks, grade forms, and the response trailer.",
   "private": true,
   "type": "module",
   "license": "FSL-1.1-ALv2",
@@ -17,5 +17,9 @@
     "@types/node": "^24.19.1",
     "typescript": "^7.0.2",
     "vitest": "^4.1.11"
+  },
+  "dependencies": {
+    "@openuidev/lang-core": "1.3.0",
+    "zod": "^4.6.6"
   }
 }

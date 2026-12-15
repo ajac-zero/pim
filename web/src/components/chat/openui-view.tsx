@@ -217,7 +217,11 @@ export function OpenUiCanvas({
           key={tick}
           response={source}
           library={library}
-          toolProvider={provider}
+          toolProvider={{
+            workspace_read: provider.workspace_read,
+            workspace_write: provider.workspace_write,
+            workspace_list: provider.workspace_list,
+          }}
           initialState={keptState.current}
           onAction={onAction}
           onStateUpdate={(state) => {

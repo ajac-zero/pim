@@ -58,7 +58,9 @@ describe("a .openui canvas beside a chat", () => {
   });
 
   it("draws a Query's live workspace data", async () => {
-    const files: Record<string, string> = { "/workspace/data.json": '{"value": "from a file"}' };
+    const files: Record<string, string> = {
+      "/workspace/data.json": '{"value": "from a file"}',
+    };
     const ops: OpenUiFileOps = {
       readText: async (path) => files[path] ?? "",
       writeText: async () => {},
@@ -82,7 +84,9 @@ describe("a .openui canvas beside a chat", () => {
   });
 
   it("redraws when a queried file changes, without a refresh", async () => {
-    const files: Record<string, string> = { "/workspace/data.json": '{"value": "before"}' };
+    const files: Record<string, string> = {
+      "/workspace/data.json": '{"value": "before"}',
+    };
     const ops: OpenUiFileOps = {
       readText: async (path) => files[path] ?? "",
       writeText: async () => {},

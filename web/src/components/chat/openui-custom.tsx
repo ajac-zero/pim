@@ -129,8 +129,13 @@ export function eventActionPlan(
   };
   // A bound action is a plan of steps (`Action([...])` or one bare step); a legacy plan is flat.
   if (Array.isArray(action.steps))
-    return { ...action, steps: action.steps.map(fold) } as unknown as ActionPlan;
-  return fold(action as unknown as Record<string, unknown>) as unknown as ActionPlan;
+    return {
+      ...action,
+      steps: action.steps.map(fold),
+    } as unknown as ActionPlan;
+  return fold(
+    action as unknown as Record<string, unknown>,
+  ) as unknown as ActionPlan;
 }
 
 /** One reactive prop, reported up as its `$state` binding changes it. */

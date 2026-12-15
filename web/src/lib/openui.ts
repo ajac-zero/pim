@@ -77,10 +77,13 @@ export function fileValueOf(path: string, text: string): unknown {
   }
 }
 
-export type WorkspaceToolProvider = Record<
-  string,
-  (args: Record<string, unknown>) => Promise<unknown>
-> & { queriedPaths: () => string[] };
+/** The tools a `.openui` canvas offers, plus the paths its reads touched. */
+export type WorkspaceToolProvider = {
+  workspace_read: (args: Record<string, unknown>) => Promise<unknown>;
+  workspace_write: (args: Record<string, unknown>) => Promise<unknown>;
+  workspace_list: (args: Record<string, unknown>) => Promise<unknown>;
+  queriedPaths: () => string[];
+};
 
 /**
  * The `Query`/`Mutation` tools a `.openui` canvas offers the OpenUI runtime:
@@ -139,7 +142,7 @@ export function workspaceToolProvider(
     },
     queriedPaths: () => [...readPaths],
   };
-  return provider as unknown as WorkspaceToolProvider;
+  return provider;
 }
 
 /**

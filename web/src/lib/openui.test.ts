@@ -62,7 +62,9 @@ describe("workspace paths in a .openui canvas", () => {
 
 describe("the Query/Mutation tool provider", () => {
   it("reads, writes and lists workspace files, remembering what it read", async () => {
-    const files: Record<string, string> = { "/workspace/data.json": '{"value": 3}' };
+    const files: Record<string, string> = {
+      "/workspace/data.json": '{"value": 3}',
+    };
     const seen: string[] = [];
     const provider = workspaceToolProvider(
       { kind: "owner" },
@@ -70,24 +72,27 @@ describe("the Query/Mutation tool provider", () => {
       (path) => seen.push(path),
     );
     await expect(
-      provider.workspace_read!({ path: "/workspace/data.json" }),
+      provider.workspace_read({ path: "/workspace/data.json" }),
     ).resolves.toEqual({
       value: 3,
     });
     expect(provider.queriedPaths()).toEqual(["/workspace/data.json"]);
     expect(seen).toEqual(["/workspace/data.json"]);
     await expect(
-      provider.workspace_write!({ path: "/workspace/out.txt", content: "done" }),
+      provider.workspace_write({
+        path: "/workspace/out.txt",
+        content: "done",
+      }),
     ).resolves.toEqual({ path: "/workspace/out.txt", written: true });
     expect(files["/workspace/out.txt"]).toBe("done");
     await expect(
-      provider.workspace_list!({ path: "/workspace" }),
+      provider.workspace_list({ path: "/workspace" }),
     ).resolves.toHaveLength(2);
     await expect(
-      provider.workspace_read!({ path: "/etc/passwd" }),
+      provider.workspace_read({ path: "/etc/passwd" }),
     ).rejects.toThrow(/not a file/);
     await expect(
-      provider.workspace_write!({ path: "/workspace/../x", content: "no" }),
+      provider.workspace_write({ path: "/workspace/../x", content: "no" }),
     ).rejects.toThrow(/not a file/);
   });
 
@@ -102,13 +107,13 @@ describe("the Query/Mutation tool provider", () => {
         mode,
       });
       await expect(
-        provider.workspace_write!({
+        provider.workspace_write({
           path: "/workspace/board.openui",
           content: "x",
         }),
       ).rejects.toThrow(/may not write/);
       await expect(
-        provider.workspace_read!({ path: "/etc/passwd" }),
+        provider.workspace_read({ path: "/etc/passwd" }),
       ).rejects.toThrow(/not a file/);
     }
     const scoped = workspaceToolProvider({
@@ -120,7 +125,7 @@ describe("the Query/Mutation tool provider", () => {
       mode: "interactive",
     });
     await expect(
-      scoped.workspace_read!({ path: "/workspace/private/notes.md" }),
+      scoped.workspace_read({ path: "/workspace/private/notes.md" }),
     ).rejects.toThrow(/outside what this link shares/);
   });
 });

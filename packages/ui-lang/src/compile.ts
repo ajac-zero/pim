@@ -247,7 +247,7 @@ export function compile(source: string): UiProgram {
 			valid: false,
 		};
 	}
-	const result = uiParser.parse(source);
+	const result = uiParser().parse(source);
 	for (const error of result.meta.errors) {
 		diagnostics.push({ severity: error.severity ?? "error", code: error.code, message: error.message });
 	}

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
 	CATALOG,
@@ -89,7 +90,7 @@ describe("compiling a ui block", () => {
 	});
 
 	it("has a parser library rooted at Stack with every catalog component", () => {
-		const result = uiParser.parse(UI_EXAMPLE);
+		const result = uiParser().parse(UI_EXAMPLE);
 		expect(result.root?.typeName).toBe("Stack");
 		expect(Object.keys(CATALOG).length).toBeGreaterThanOrEqual(20);
 	});
@@ -247,5 +248,19 @@ describe("values as text and numbers", () => {
 		expect(numberOf("1e999")).toBeNull();
 		expect(numberOf(true)).toBe(1);
 		expect(numberOf(null)).toBeNull();
+	});
+});
+
+describe("the ui examples in the docs", () => {
+	it("compiles every ```ui block in docs/reference.md cleanly", () => {
+		// The path as the scope graph reads it: docs/reference.md is data this package's tests read.
+		const docs = readFileSync(new URL("../../../docs/reference.md", import.meta.url), "utf8");
+		const examples = [...docs.matchAll(/```ui\n([\s\S]*?)\n```/g)].map((match) => match[1] as string);
+		expect(examples.length).toBeGreaterThanOrEqual(2);
+		for (const example of examples) {
+			const program = compile(example);
+			expect(program.diagnostics).toEqual([]);
+			expect(program.valid).toBe(true);
+		}
 	});
 });

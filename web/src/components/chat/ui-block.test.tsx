@@ -35,7 +35,12 @@ import { Markdown } from "~/components/chat/markdown";
 import { ReplyImages } from "~/components/chat/reply-blocks";
 import { CARRY_FOR_MS } from "~/components/chat/ui-block";
 import type { MessageItem } from "~/lib/openresponses";
-import { ApiError, pim, type StoredUiState } from "~/lib/pim-api";
+import {
+  ApiError,
+  fileContentUrl,
+  pim,
+  type StoredUiState,
+} from "~/lib/pim-api";
 
 /** What Pim keeps of the blocks of message m1, as the API would hold it. */
 let kept: Record<string, StoredUiState>;
@@ -969,7 +974,7 @@ describe("more quiz grading", () => {
     );
     const button = screen.getByRole("button", { name: /Listen/ });
     expect(container.querySelector("audio")?.getAttribute("src")).toBe(
-      "/workspace/clip.mp3",
+      fileContentUrl("/workspace/clip.mp3"),
     );
     fireEvent.click(button);
     expect(play).toHaveBeenCalledTimes(1);
@@ -982,6 +987,16 @@ describe("more quiz grading", () => {
     expect(document.querySelector("audio")).toBeNull();
     expect(screen.queryByRole("button", { name: /Bad clip/ })).toBeNull();
     expect(screen.getByText("Bad clip")).toBeTruthy();
+  });
+
+  it("loads a workspace clip through Pim's file address", () => {
+    const { container } = shown(
+      'clip = AudioClip("/workspace/sfx/shot.wav", "SSG")\nroot = Stack([clip])',
+    );
+    expect(container.querySelector("audio")?.getAttribute("src")).toBe(
+      fileContentUrl("/workspace/sfx/shot.wav"),
+    );
+    expect(screen.getByRole("button", { name: /SSG/ })).toBeTruthy();
   });
 });
 

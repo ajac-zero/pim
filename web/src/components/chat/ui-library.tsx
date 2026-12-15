@@ -42,6 +42,7 @@ import {
 import { z } from "zod/v4";
 import { useI18n } from "~/components/i18n";
 import { Button } from "~/components/ui/button";
+import { FILES_ROOT, fileContentUrl } from "~/lib/pim-api";
 import { cn } from "~/lib/utils";
 
 /**
@@ -480,11 +481,20 @@ function ChartView({
 }
 
 /**
- * An audio address a block may play: Pim's own (a workspace or API path,
- * starting with one slash) or an http(s) one. Anything else plays nothing.
+ * An audio address a block may play: a file in the person's workspace (named
+ * by its path, loaded through Pim's file address), Pim's own API path, or an
+ * http(s) one. Anything else plays nothing.
  */
 function audioSrcOf(address: unknown): string | null {
   if (typeof address !== "string") return null;
+  // A file in the person's workspace is named by its path, as a video is; the browser loads it through Pim's file address, where the bare path would 404.
+  if (address.startsWith(`${FILES_ROOT}/`)) {
+    try {
+      return fileContentUrl(decodeURIComponent(address));
+    } catch {
+      return null;
+    }
+  }
   // biome-ignore lint/suspicious/noControlCharactersInRegex: an address holding a control character is refused, tabs included
   const refused = /[\u0000-\u0020\u007f-\u009f\\]/;
   if (

@@ -224,7 +224,7 @@ describe("a ui block in a reply", () => {
     shown(
       [
         'a = TextInput("a", "A")',
-        'note = TextInput("note", "Note", null, null, null, false)',
+        'note = TextInput("note", "Note", null, null, false)',
         'form = Form("f", null, "Check and send", @ToAssistant("Done"), [a, note])',
         "root = Stack([form])",
       ].join("\n"),
@@ -684,7 +684,7 @@ describe("reactive $state in a reply", () => {
     const { container } = shown(
       [
         "$vat = false",
-        'vat = Checkbox("vat", "Add VAT", null, null, null, null, $vat)',
+        'vat = Checkbox("vat", "Add VAT", null, null, null, $vat)',
         'lab = Text($vat ? "Total 120" : "Total 100")',
         "root = Stack([vat, lab])",
       ].join("\n"),
@@ -940,7 +940,7 @@ describe("more quiz grading", () => {
     const send = vi.fn().mockResolvedValue(undefined);
     shown(
       [
-        'ok = Checkbox("ok", "Sure", true, null, null, true)',
+        'ok = Checkbox("ok", "Sure", true, null, true)',
         'n = Slider("n", "Pick", 0, 10, null, 1, null, 4)',
         'form = Form("f", null, null, @ToAssistant("Done"), [ok, n])',
         "root = Stack([form])",
@@ -1055,7 +1055,7 @@ describe("a ui block while its message streams", () => {
 
   it("draws an open fence that briefly equals an earlier whole one as the open one, and leaves the earlier whole", async () => {
     const source = [
-      'a = TextInput("a", "A", null, null, null, false)',
+      'a = TextInput("a", "A", null, null, false)',
       'form = Form("f", null, "Go", null, [a])',
       "root = Stack([form])",
     ].join("\n");

@@ -264,3 +264,17 @@ describe("the ui examples in the docs", () => {
 		}
 	});
 });
+
+describe("catalog positional signatures", () => {
+	it("matches every component signature parameter list to its schema keys in exact order", () => {
+		for (const spec of Object.values(CATALOG)) {
+			const inner = spec.signature.match(/\(([^)]*)\)/)?.[1] ?? "";
+			const sigArgs = inner
+				.split(",")
+				.map((part) => (part.trim().split(":")[0] ?? "").replace(/\?$/, ""))
+				.filter(Boolean);
+			const shape = (spec.props as unknown as { shape: Record<string, unknown> }).shape;
+			expect(sigArgs, spec.name).toEqual(Object.keys(shape));
+		}
+	});
+});

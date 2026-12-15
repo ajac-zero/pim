@@ -2,9 +2,23 @@ import { describe, expect, it } from "vitest";
 import {
   closeCanvasTab,
   computerAppTab,
+  isOpenUiFileTab,
   openCanvasTab,
   parseComputerAppTab,
 } from "~/lib/canvas";
+import { previewOf } from "~/lib/files";
+
+describe("a .openui file in the canvas", () => {
+  it("is a file tab with the openui preview, reusing the same tabs as any file", () => {
+    expect(isOpenUiFileTab("/workspace/board.openui")).toBe(true);
+    expect(isOpenUiFileTab("/workspace/board.md")).toBe(false);
+    expect(isOpenUiFileTab("/computer-apps/a1")).toBe(false);
+    expect(previewOf("board.openui")).toEqual({ kind: "openui" });
+    expect(openCanvasTab({}, "/workspace/board.openui")).toEqual({
+      file: "/workspace/board.openui",
+    });
+  });
+});
 
 describe("a static computer app in the canvas", () => {
   it("names a tab by the app's address, with its document when it has one, and reads it back", () => {

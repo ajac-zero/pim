@@ -13,7 +13,36 @@ export type { ComponentSpec } from "./catalog";
 export { compile } from "./compile";
 export { closedUiSources, uiFences } from "./fences";
 export type { UiFence } from "./fences";
-export { createUiStreamParser, uiLibrary, uiParser } from "./library";
+export { createOpenUiParser, createUiStreamParser, uiLibrary, uiParser } from "./library";
+export {
+	actionPropOf,
+	actionPropsOf,
+	componentDirOf,
+	componentManifestPathOf,
+	componentPropsZod,
+	isComponentName,
+	jsonSchemaToZod,
+	MAX_COMPONENT_HEIGHT,
+	MIN_COMPONENT_HEIGHT,
+	parseComponentManifest,
+	validateComponentManifest,
+	zodObjectOf,
+} from "./components";
+export type { OpenUiComponentEvent, OpenUiComponentManifest } from "./components";
+export {
+	isInShareScope,
+	isOpenUiPath,
+	isUnderRoot,
+	normalizeWorkspacePath,
+	OPENUI_COMPONENTS_ROOT,
+	OPENUI_FILES_ROOT,
+	openUiShouldReload,
+	parentDirOf,
+	shareModeAllows,
+	shareModeOf,
+	shareRootsOf,
+} from "./openui-file";
+export type { OpenUiShareAction, OpenUiShareMode } from "./openui-file";
 export type { UiStreamParser } from "./library";
 export {
 	MAX_CHART_POINTS,

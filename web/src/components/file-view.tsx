@@ -3,6 +3,8 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { lazy, type ReactNode, Suspense, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Markdown } from "~/components/chat/markdown-lazy";
+import { OpenUiLinkMenu } from "~/components/chat/openui-link";
+import { OpenUiCanvas } from "~/components/chat/openui-view";
 import { useI18n } from "~/components/i18n";
 import { Download, Trash2, X } from "~/components/icons";
 import {
@@ -26,6 +28,7 @@ import {
 } from "~/lib/file-text";
 import { baseName, parentOf, previewOf } from "~/lib/files";
 import { ApiError, FILES_ROOT, fileContentUrl, pim } from "~/lib/pim-api";
+import { pimClient } from "~/lib/pim-client";
 import { computerQuery, filesQuery } from "~/lib/queries";
 import { useFileSession } from "~/lib/use-file-session";
 import { cn } from "~/lib/utils";
@@ -223,11 +226,14 @@ export function FileView({
   path,
   tabs,
   onClose,
+  chat,
 }: {
   path: string;
   /** The canvas's tabs, which take the place of this file's title. */
   tabs?: ReactNode;
   onClose?: () => void;
+  /** The chat this canvas sits beside, for a `.openui` file's `@ToAssistant` turns; absent, they go nowhere. */
+  chat?: string;
 }) {
   const { t } = useI18n();
   const navigate = useNavigate();
@@ -243,7 +249,9 @@ export function FileView({
     savePdfPage(path, next);
   };
   const preview = previewOf(baseName(path));
-  const textual = ["markdown", "code", "text", "none"].includes(preview.kind);
+  const textual = ["markdown", "openui", "code", "text", "none"].includes(
+    preview.kind,
+  );
   // The folder's listing says whether the file is there, and its size.
   const listing = useQuery(filesQuery(parentOf(path) ?? FILES_ROOT));
   const entry = listing.data?.entries.find(
@@ -278,7 +286,9 @@ export function FileView({
   if (error || (listing.data && !entry && !keep.current))
     return <FileMissing onClose={onClose} />;
   const name = baseName(path);
-  const showEditor = preview.kind !== "markdown" || editing === path;
+  const showEditor =
+    (preview.kind !== "markdown" && preview.kind !== "openui") ||
+    editing === path;
   const url = fileContentUrl(path);
 
   return (
@@ -292,30 +302,38 @@ export function FileView({
         {load.phase === "ready" && (
           <SaveStatus status={state.status} error={state.error} />
         )}
-        {load.phase === "ready" && preview.kind === "markdown" && (
-          <div
-            role="group"
-            aria-label={name}
-            className="flex shrink-0 rounded-md border p-0.5 text-xs"
-          >
-            {[false, true].map((edit) => (
-              <button
-                key={String(edit)}
-                type="button"
-                aria-pressed={showEditor === edit}
-                className={cn(
-                  "rounded px-2 py-0.5",
-                  showEditor === edit
-                    ? "bg-muted font-medium"
-                    : "text-muted-foreground",
-                )}
-                onClick={() => setEditing(edit ? path : null)}
-              >
-                {t(edit ? "fileEdit" : "filePreview")}
-              </button>
-            ))}
-          </div>
-        )}
+        {load.phase === "ready" &&
+          (preview.kind === "markdown" || preview.kind === "openui") && (
+            <div
+              role="group"
+              aria-label={name}
+              className="flex shrink-0 rounded-md border p-0.5 text-xs"
+            >
+              {[false, true].map((edit) => (
+                <button
+                  key={String(edit)}
+                  type="button"
+                  aria-pressed={showEditor === edit}
+                  className={cn(
+                    "rounded px-2 py-0.5",
+                    showEditor === edit
+                      ? "bg-muted font-medium"
+                      : "text-muted-foreground",
+                  )}
+                  onClick={() => setEditing(edit ? path : null)}
+                >
+                  {t(
+                    edit
+                      ? preview.kind === "openui"
+                        ? "artifactSource"
+                        : "fileEdit"
+                      : "filePreview",
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+        {preview.kind === "openui" && <OpenUiLinkMenu path={path} />}
         {preview.kind === "pdf" && (
           <>
             <PdfPageControls
@@ -413,6 +431,21 @@ export function FileView({
           </p>
         ) : load.phase !== "ready" ? (
           <p className="text-muted-foreground text-sm">{t("loading")}</p>
+        ) : !showEditor && preview.kind === "openui" ? (
+          <div className="mx-auto w-full max-w-3xl px-2 py-1">
+            <OpenUiCanvas
+              path={path}
+              source={load.session.text}
+              access={{ kind: "owner" }}
+              {...(chat
+                ? {
+                    onAssistant: async (text: string) => {
+                      await pimClient.send(text);
+                    },
+                  }
+                : {})}
+            />
+          </div>
         ) : !showEditor ? (
           <div className="mx-auto w-full max-w-3xl px-2 py-1">
             <Markdown text={load.session.text} untrusted />

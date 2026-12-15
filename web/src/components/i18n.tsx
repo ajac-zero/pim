@@ -367,6 +367,14 @@ const translations = {
     chatLinkUpdated: "The link now shows the chat as it is.",
     chatLinkTurnOff: "Turn off link",
     chatLinkTurnedOff: "The link no longer works.",
+    openuiShare: "Share this file",
+    openuiLinkOn: "Share this file: on",
+    openuiShareHint:
+      "Anyone with the link can view this file and the data beside it, without signing in. A view-only link can't be interacted with; an interactive link allows answers on the page, but never sends a message or writes a file.",
+    openuiLinkShared:
+      "Anyone with the link can view this file as it is now. Interactive viewers can answer on the page, but never send a message or write a file.",
+    openuiShareView: "View-only link",
+    openuiShareInteractive: "Interactive link",
     sharedChatAt: "Shared {date}",
     sharedChatGone:
       "This link doesn't work anymore. Whoever shared it may have turned it off.",
@@ -2572,6 +2580,14 @@ const translations = {
     chatLinkUpdated: "El enlace ahora muestra el chat tal como está.",
     chatLinkTurnOff: "Desactivar enlace",
     chatLinkTurnedOff: "El enlace ya no funciona.",
+    openuiShare: "Compartir este archivo",
+    openuiLinkOn: "Compartir este archivo: activado",
+    openuiShareHint:
+      "Cualquiera con el enlace puede ver este archivo y los datos junto a él, sin iniciar sesión. Un enlace de solo lectura no permite interactuar; uno interactivo permite responder en la página, pero nunca enviar un mensaje ni escribir un archivo.",
+    openuiLinkShared:
+      "Cualquiera con el enlace puede ver este archivo tal como está ahora. Quien tenga un enlace interactivo puede responder en la página, pero nunca enviar un mensaje ni escribir un archivo.",
+    openuiShareView: "Enlace de solo lectura",
+    openuiShareInteractive: "Enlace interactivo",
     sharedChatAt: "Compartido el {date}",
     sharedChatGone:
       "Este enlace ya no funciona. Quien lo compartió puede haberlo desactivado.",

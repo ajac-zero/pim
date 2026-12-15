@@ -4,6 +4,7 @@
  * configured, so the app shows it as off rather than failing.
  */
 import { computerAppRoutes } from "./computer-apps.ts";
+import { openUiRoutes } from "./openui.ts";
 import { NotFoundError } from "@pim/app/errors";
 import type { Reply, Route } from "@pim/app/http";
 import { CapabilityUnavailableError } from "@pim/contracts/authz";
@@ -57,6 +58,7 @@ function filesOverBoth(computer: Route[], objects: Route[]): Route[] {
 export const webCompatRoutesFor = (env: Record<string, string | undefined>): Route[] => [
 	// Circles, visits and a guest's bot first: they replace the application's own answers to the same paths, which the web app does not read.
 	...computerAppRoutes,
+	...openUiRoutes,
 	...guestRoutes(),
 	...notificationRoutes(env),
 	// Connectors come first: their approve and deny add "always approve" to the plain decision the boot routes make.

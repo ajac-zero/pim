@@ -580,6 +580,7 @@ function ChatPage() {
             >
               <FileView
                 path={path}
+                chat={sessionId}
                 tabs={strip}
                 onClose={() => showCanvas(closeCanvasTab(tabs, path))}
               />

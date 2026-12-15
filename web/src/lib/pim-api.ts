@@ -314,6 +314,28 @@ export type ChatLink = {
   messages: number;
 };
 
+/** How a shared `.openui` link treats its viewers: `view` is read-only; `interactive` allows local state only. */
+export type OpenUiShareMode = "view" | "interactive";
+
+/** A `.openui` file's public link, as its owner sees it. */
+export type OpenUiLink = {
+  id: string;
+  url: string;
+  sharedAt: number;
+  path: string;
+  mode: OpenUiShareMode;
+  roots: string[];
+};
+
+/** What a `.openui` file's public link shows, with the file's live source. */
+export type SharedOpenUi = {
+  path: string;
+  mode: OpenUiShareMode;
+  roots: string[];
+  sharedAt: number;
+  source: string;
+};
+
 /** What a chat's public link shows: a copy of the chat as it was when the link was made or last updated (src/chat-links.ts). */
 export type SharedChat = {
   title: string | null;
@@ -2263,6 +2285,36 @@ export const pim = {
   sharedChat: (owner: string, link: string) =>
     call<SharedChat>(
       `/shared/${encodeURIComponent(owner)}/${encodeURIComponent(link)}`,
+    ),
+  /** The `.openui` file's public link, or null without one. */
+  openUiLink: (path: string) =>
+    call<{ link: OpenUiLink | null }>(
+      `/openui/link?path=${encodeURIComponent(path)}`,
+    ).then((body) => body.link),
+  /** Makes the `.openui` file's public link, or updates the one it has, in the mode given. */
+  shareOpenUi: (
+    path: string,
+    mode: OpenUiShareMode = "view",
+    roots?: string[],
+  ) =>
+    call<{ link: OpenUiLink }>("/openui/link", {
+      method: "POST",
+      body: JSON.stringify({ path, mode, ...(roots ? { roots } : {}) }),
+    }).then((body) => body.link),
+  unshareOpenUi: (path: string) =>
+    call<{ deleted: boolean }>(
+      `/openui/link?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" },
+    ),
+  /** What a `.openui` file's public link shows, with its source; anyone can read it, signed in or not. */
+  sharedOpenUi: (owner: string, link: string) =>
+    call<SharedOpenUi>(
+      `/shared-openui/${encodeURIComponent(owner)}/${encodeURIComponent(link)}`,
+    ),
+  /** One file a shared canvas may read under its link's scope, as text. */
+  sharedOpenUiFile: (owner: string, link: string, path: string) =>
+    call<{ path: string; text: string }>(
+      `/shared-openui/${encodeURIComponent(owner)}/${encodeURIComponent(link)}/file?path=${encodeURIComponent(path)}`,
     ),
   // Side jobs on the utility model.
   regenerateTitle: (id: string) =>

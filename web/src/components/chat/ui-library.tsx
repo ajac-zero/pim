@@ -13,7 +13,9 @@ import {
   useTriggerAction,
 } from "@openuidev/react-lang";
 import {
+  actionPropsOf,
   CATALOG,
+  componentPropsZod,
   copyAction,
   type Field,
   formReady,
@@ -21,6 +23,7 @@ import {
   httpUrlOf,
   MAX_CHART_POINTS,
   numberOf,
+  type OpenUiComponentManifest,
   stringOf,
   type UiProgram,
   type Value,
@@ -40,6 +43,7 @@ import {
   useState,
 } from "react";
 import { z } from "zod/v4";
+import { CustomComponentView } from "~/components/chat/openui-custom";
 import { useI18n } from "~/components/i18n";
 import { Button } from "~/components/ui/button";
 import { FILES_ROOT, fileContentUrl } from "~/lib/pim-api";
@@ -1062,33 +1066,86 @@ const RENDERERS: Record<string, (props: AnyProps) => ReactNode> = {
   AudioClip: AudioClipView,
 };
 
-/** Pim's OpenUI library: the catalog's schemas with Pim's renderers, rooted at Stack. */
-export const pimLibrary = createLibrary({
-  components: Object.values(CATALOG).map((spec) => {
-    // The catalog's schemas are marked reactive in the server's runtime instance; this
-    // app's runtime keeps its own marks, so mark the same schema objects here too.
-    let props = spec.props;
-    if (spec.reactiveProps !== undefined && spec.reactiveProps.length > 0) {
-      const source = spec.props as unknown as {
-        shape: Record<string, z.core.$ZodType>;
-      };
-      const shape: Record<string, z.core.$ZodType> = { ...source.shape };
-      for (const key of spec.reactiveProps) {
-        const inner = shape[key];
-        if (inner !== undefined)
-          shape[key] = (reactive as (schema: unknown) => z.core.$ZodType)(
-            inner,
-          );
+/** A registered custom component as the canvas library draws it: its manifest and where its page is served from. */
+export type CustomComponentRegistration = {
+  manifest: OpenUiComponentManifest;
+  assetBase: string;
+};
+
+/**
+ * Pim's OpenUI library extended with registered custom components, for a
+ * `.openui` file's canvas: the catalog's schemas with Pim's renderers, plus
+ * each custom component as a thin sandboxed-iframe host. Chat blocks never
+ * use this, so custom components stay out of every chat's prompt and parser.
+ * Made when a canvas opens, not at module load.
+ */
+export function buildOpenUiLibrary(
+  custom: readonly CustomComponentRegistration[] = [],
+) {
+  const base = createLibrary({
+    components: Object.values(CATALOG).map((spec) => {
+      // The catalog's schemas are marked reactive in the server's runtime instance; this
+      // app's runtime keeps its own marks, so mark the same schema objects here too.
+      let props = spec.props;
+      if (spec.reactiveProps !== undefined && spec.reactiveProps.length > 0) {
+        const source = spec.props as unknown as {
+          shape: Record<string, z.core.$ZodType>;
+        };
+        const shape: Record<string, z.core.$ZodType> = { ...source.shape };
+        for (const key of spec.reactiveProps) {
+          const inner = shape[key];
+          if (inner !== undefined)
+            shape[key] = (reactive as (schema: unknown) => z.core.$ZodType)(
+              inner,
+            );
+        }
+        props = z.object(shape);
       }
-      props = z.object(shape);
-    }
-    return defineComponent({
-      name: spec.name,
-      description: spec.description,
-      props,
-      component: RENDERERS[spec.name] as never,
-    });
-  }),
-  actions: [copyAction],
-  root: "Stack",
-});
+      return defineComponent({
+        name: spec.name,
+        description: spec.description,
+        props,
+        component: RENDERERS[spec.name] as never,
+      });
+    }),
+    actions: [copyAction],
+    root: "Stack",
+  });
+  if (custom.length === 0) return base;
+  return createLibrary({
+    components: [
+      ...Object.values(base.components),
+      ...custom.map((registration) => {
+        const { manifest } = registration;
+        const converted = componentPropsZod(manifest) as unknown as {
+          shape: Record<string, z.core.$ZodType>;
+        };
+        const shape: Record<string, z.core.$ZodType> = { ...converted.shape };
+        const actions = actionPropsOf(manifest);
+        for (const key of Object.keys(shape)) {
+          if (!actions.includes(key) && key !== "height")
+            shape[key] = (reactive as (schema: unknown) => z.core.$ZodType)(
+              shape[key] as never,
+            );
+        }
+        return defineComponent({
+          name: manifest.name,
+          description: manifest.description,
+          props: z.object(shape),
+          component: ((renderProps: AnyProps) => (
+            <CustomComponentView
+              manifest={manifest}
+              assetBase={registration.assetBase}
+              props={renderProps.props}
+            />
+          )) as never,
+        });
+      }),
+    ],
+    actions: [copyAction],
+    root: "Stack",
+  });
+}
+
+/** Pim's OpenUI library: the catalog's schemas with Pim's renderers, rooted at Stack. */
+export const pimLibrary = buildOpenUiLibrary();

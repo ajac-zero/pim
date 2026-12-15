@@ -60,8 +60,26 @@ function rig(options: { computer?: Record<string, "file" | "dir"> | null; answer
 }
 
 describe("the canvas tools", () => {
-	it("offers opening a file, a static app, and asking what is open and selected, none of them needing a computer", () => {
-		expect(rig().names).toEqual(["canvas_open_file", "canvas_list_open", "canvas_get_selection", "canvas_open_app"]);
+	it("offers opening a file, a static app, asking what is open and selected, and listing custom components, none of them needing a computer", () => {
+		expect(rig().names).toEqual(["canvas_open_file", "canvas_list_open", "canvas_get_selection", "openui_components", "canvas_open_app"]);
+	});
+
+	it("lists the registered custom components on demand, and says so when there are none", async () => {
+		const { use } = rig();
+		expect((await use("openui_components", {})).text).toMatch(/No custom components are registered/);
+		await save("/workspace/components/Gauge/component.json", JSON.stringify({
+			name: "Gauge",
+			description: "Shows a value as a gauge.",
+			props: { type: "object", properties: { label: { type: "string" }, value: { type: "number" } }, required: ["label", "value"] },
+			events: [{ name: "select" }],
+			defaultHeight: 180,
+		}));
+		await save("/workspace/components/Gauge/index.html", "<p>gauge</p>");
+		await save("/workspace/components/Broken/component.json", "{not json");
+		const listed = await use("openui_components", {});
+		expect(listed.isError).toBe(false);
+		expect(listed.text).toContain("Gauge: Shows a value as a gauge. Props: label, value. Events: select. Default height 180px.");
+		expect(listed.text).toContain("Broken: invalid component.json");
 	});
 
 	it("tells the app that has the chat open to open a file of Pim's, at a line, and refuses what is not a file of the person's", async () => {

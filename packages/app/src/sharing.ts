@@ -29,6 +29,32 @@ export type SharedChat = { title: string | null; agent: { name: string; symbol: 
 /** A chat's link as its owner sees it: `messages` counts what the copy holds, as of `sharedAt`. The address is the route's to add. */
 export type ChatLink = { id: string; sharedAt: number; messages: number };
 
+/** How a shared `.openui` link treats its viewers: `view` (the default) is read-only; `interactive` allows local state but never a turn or a write. */
+export type OpenUiShareMode = "view" | "interactive";
+
+/** What a `.openui` file's public link holds: the file, its mode, and the only roots its viewers may read under. */
+export type SharedOpenUi = { path: string; mode: OpenUiShareMode; roots: string[]; sharedAt: number };
+
+/** A `.openui` file's link as its owner sees it. The address is the route's to add. */
+export type OpenUiLink = { id: string; sharedAt: number; path: string; mode: OpenUiShareMode; roots: string[] };
+
+/** A canonical workspace `.openui` path under `/workspace`, or null when `value` is not one: absolute, with no way out of the root. */
+function openUiPath(value: unknown): string | null {
+	if (typeof value !== "string" || !value.startsWith("/workspace/") || value.includes("\\") || value.includes("\0") || !value.endsWith(".openui")) return null;
+	const segments = value.slice("/workspace/".length).split("/");
+	if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return null;
+	return value;
+}
+
+/** A canonical workspace folder under `/workspace` (or the root itself), or null when `value` is not one. */
+function workspaceFolder(value: unknown): string | null {
+	if (value === "/workspace") return value;
+	if (typeof value !== "string" || !value.startsWith("/workspace/") || value.includes("\\") || value.includes("\0")) return null;
+	const segments = value.slice("/workspace/".length).split("/");
+	if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return null;
+	return value;
+}
+
 /** What a person may publish of each: templates, published apps and bots. */
 export const MAX_PUBLISHED = 20;
 
@@ -173,6 +199,87 @@ export class Sharing {
 		if (!author || author.status === "deleting" || author.status === "deleted") throw new GoneError("The author has deleted their account");
 		await this.conversations.get(ownerId, share.resource_id);
 		return share.copy as SharedChat;
+	}
+
+	// ---- shared .openui files ----
+
+	/**
+	 * Makes a `.openui` file's public link, or updates the one it has, keeping its address. The link reads the file
+	 * live and, through its `Query`s, only what sits under the scoped roots: the file's folder, plus any roots the
+	 * owner names here. The mode is the owner's choice: `view` (default) is read-only, `interactive` allows local
+	 * state and forms but never a turn to the assistant or a workspace write.
+	 */
+	async shareOpenUi(p: Principal, path: string, input: { mode?: unknown; roots?: unknown } = {}): Promise<OpenUiLink> {
+		await this.authz.enforce(p, "api:write");
+		const file = openUiPath(path);
+		if (file === null) throw new BadRequestError("A share link is for a .openui file under /workspace");
+		const mode: OpenUiShareMode = input.mode === "interactive" ? "interactive" : "view";
+		const folder = file.slice(0, file.lastIndexOf("/")) || "/workspace";
+		const roots = [folder];
+		if (Array.isArray(input.roots)) {
+			for (const root of input.roots) {
+				const named = workspaceFolder(root);
+				if (named === null) throw new BadRequestError("Share roots must be folders under /workspace");
+				if (!roots.includes(named)) roots.push(named);
+			}
+		}
+		const copy: SharedOpenUi = { path: file, mode, roots, sharedAt: Date.now() };
+		const id = await this.db.owner(p.ownerId, async (tx) => {
+			const cur = (await tx.query("SELECT link FROM pim_app.shares WHERE kind = 'openui' AND resource_id = $1", [file])).rows[0];
+			if (cur) {
+				await tx.query("UPDATE pim_app.shares SET copy = $2, shared_at = to_timestamp($3 / 1000.0) WHERE kind = 'openui' AND resource_id = $1", [file, JSON.stringify(copy), copy.sharedAt]);
+				return cur.link as string;
+			}
+			const link = secret(12);
+			await tx.query("INSERT INTO pim_app.shares (id, owner_id, kind, resource_id, audience, link, copy, shared_at) VALUES ($1,$2,'openui',$3,'link',$4,$5,to_timestamp($6 / 1000.0))", [newId("sh"), p.ownerId, file, link, JSON.stringify(copy), copy.sharedAt]);
+			return link;
+		});
+		return { id, sharedAt: copy.sharedAt, path: file, mode, roots };
+	}
+
+	async unshareOpenUi(p: Principal, path: string): Promise<void> {
+		await this.authz.enforce(p, "api:write");
+		const file = openUiPath(path);
+		if (file === null) throw new BadRequestError("A share link is for a .openui file under /workspace");
+		await this.db.owner(p.ownerId, (tx) => tx.query("DELETE FROM pim_app.shares WHERE kind = 'openui' AND resource_id = $1", [file]));
+	}
+
+	/** The `.openui` file's link, or null without one. */
+	async openUiLink(p: Principal, path: string): Promise<{ link: OpenUiLink | null }> {
+		await this.authz.enforce(p, "api:read");
+		const file = openUiPath(path);
+		if (file === null) throw new BadRequestError("A share link is for a .openui file under /workspace");
+		return this.db.owner(p.ownerId, async (tx) => {
+			const r = (await tx.query("SELECT link, copy, (extract(epoch FROM shared_at) * 1000)::float8 AS shared_at FROM pim_app.shares WHERE kind = 'openui' AND resource_id = $1 AND copy IS NOT NULL", [file])).rows[0];
+			if (!r) return { link: null };
+			const copy = r.copy as SharedOpenUi;
+			return { link: { id: r.link as string, sharedAt: Math.round(r.shared_at as number), path: copy.path, mode: copy.mode, roots: copy.roots } };
+		});
+	}
+
+	/** `/api/shared-openui/:owner/:link`: public, what the link holds. The file's bytes are the caller's to scope and read. */
+	async readSharedOpenUi(ownerId: string, link: string): Promise<SharedOpenUi> {
+		const share = await this.db.lookup(link, async (tx) => (await tx.query("SELECT copy FROM pim_app.shares WHERE link = $1 AND owner_id = $2 AND kind = 'openui' AND copy IS NOT NULL", [link, ownerId])).rows[0]);
+		if (!share) throw new NotFoundError();
+		const author = await this.authz.account(ownerId);
+		if (!author || author.status === "deleting" || author.status === "deleted") throw new GoneError("The author has deleted their account");
+		return share.copy as SharedOpenUi;
+	}
+
+	/**
+	 * Whether a link may read `requested`: the shared `.openui` file itself, or a file under its scoped roots, and
+	 * nothing else — a viewer naming any other workspace file is answered as if it were not there.
+	 */
+	async sharedOpenUiScope(ownerId: string, link: string, requested: unknown): Promise<{ shared: SharedOpenUi; path: string }> {
+		const shared = await this.readSharedOpenUi(ownerId, link);
+		const path = typeof requested === "string" && (requested === "/workspace" || (requested.startsWith("/workspace/") && !requested.includes("\\") && !requested.includes("\0")))
+			? requested
+			: null;
+		if (path === null) throw new NotFoundError();
+		const segments = path.slice("/workspace/".length).split("/");
+		if (path !== shared.path && !shared.roots.some((root) => path === root || path.startsWith(`${root}/`))) throw new NotFoundError();
+		if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) throw new NotFoundError();
+		return { shared, path };
 	}
 
 	// ---- profiles and people ----

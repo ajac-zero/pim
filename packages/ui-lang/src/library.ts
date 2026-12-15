@@ -13,6 +13,7 @@
 import { createLibrary, createParser, createStreamingParser, defineComponent } from "@openuidev/lang-core";
 import type { ParseResult } from "@openuidev/lang-core";
 import { COMPONENT_SPECS, copyAction } from "./catalog";
+import { componentPropsZod, type OpenUiComponentManifest } from "./components";
 
 /** A component with no drawing of its own: the parser's library never renders. */
 const undrawn = () => null;
@@ -45,6 +46,25 @@ function uiSchema() {
 export function uiParser() {
 	if (parserCache === null) parserCache = createParser(uiSchema(), uiLibrary().root);
 	return parserCache;
+}
+
+/**
+ * A parser for a whole `.openui` file: the catalog plus the given custom
+ * components, undrawn. Made on each call, when a file is checked or opened,
+ * never at module load (see the module note). A chat block never uses this:
+ * it is parsed against the catalog alone, so custom components stay out of
+ * every chat's prompt and parser.
+ */
+export function createOpenUiParser(manifests: readonly OpenUiComponentManifest[] = []) {
+	const library = createLibrary({
+		components: [
+			...COMPONENT_SPECS.map((spec) => defineComponent({ name: spec.name, description: spec.description, props: spec.props, component: undrawn })),
+			...manifests.map((manifest) => defineComponent({ name: manifest.name, description: manifest.description, props: componentPropsZod(manifest), component: undrawn })),
+		],
+		actions: [copyAction],
+		root: "Stack",
+	});
+	return createParser(library.toJSONSchema(), library.root);
 }
 
 /** A streaming parser of one block: feed it the source as it arrives, read its latest result. */

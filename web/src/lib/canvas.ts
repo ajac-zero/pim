@@ -12,6 +12,10 @@ export type CanvasSearch = {
 export const isFilePath = (value: unknown): value is string =>
   typeof value === "string" && value.startsWith(`${FILES_ROOT}/`);
 
+/** Whether a canvas tab is a `.openui` file, which opens as a live canvas rather than the code editor. */
+export const isOpenUiFileTab = (tab: unknown): tab is string =>
+  isFilePath(tab) && tab.endsWith(".openui");
+
 const COMPUTER_APP_TAB = "/computer-apps/";
 
 /** The tab of a static computer app, with the document it opens when it has one: the address its link has (`pim app open`), so one tab is one app on one document. */

@@ -56,7 +56,17 @@ const CODE: Record<string, BundledLanguage> = {
 const PLAIN = new Set(["txt", "csv", "tsv", "log", "ics", "vcf"]);
 
 export type FilePreview =
-  | { kind: "image" | "audio" | "video" | "pdf" | "markdown" | "text" | "none" }
+  | {
+      kind:
+        | "image"
+        | "audio"
+        | "video"
+        | "pdf"
+        | "markdown"
+        | "openui"
+        | "text"
+        | "none";
+    }
   | { kind: "code"; language: BundledLanguage };
 
 /** How the app shows a file, by its name; the bytes are served as inert data whatever it is. */
@@ -69,6 +79,7 @@ export function previewOf(name: string): FilePreview {
   if (extension === "pdf") return { kind: "pdf" };
   if (extension === "md" || extension === "markdown")
     return { kind: "markdown" };
+  if (extension === "openui") return { kind: "openui" };
   const language = CODE[extension];
   if (language) return { kind: "code", language };
   if (PLAIN.has(extension) || extension === "") return { kind: "text" };

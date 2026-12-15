@@ -18,6 +18,13 @@ export const chatLinkQuery = (session: string) =>
     queryFn: () => pim.chatLink(session),
   });
 
+/** A `.openui` file's public link, as its owner sees it. */
+export const openUiLinkQuery = (path: string) =>
+  queryOptions({
+    queryKey: ["openui-link", path],
+    queryFn: () => pim.openUiLink(path),
+  });
+
 export const sessionCostQuery = (session: string) =>
   queryOptions({
     queryKey: ["session-cost", session],

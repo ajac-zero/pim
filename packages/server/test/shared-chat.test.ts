@@ -41,7 +41,7 @@ describe("a chat's public copy", () => {
 
 	it("starts after the newest context reset, and turns a ui block into its readable text", () => {
 		const reset: TranscriptMessage = { id: "r", role: "notice", parts: [{ type: "text", text: "Context reset" }], timestamp: 0 };
-		const copy = sharedMessages([user("1", { type: "text", text: "before" }), reset, user("2", { type: "text", text: "after" }), sends("3", "c", { message: "Hi.\n```ui\nText \"Hello there\"\n```\n" }), result("4", "c", "Sent.")]);
+		const copy = sharedMessages([user("1", { type: "text", text: "before" }), reset, user("2", { type: "text", text: "after" }), sends("3", "c", { message: "Hi.\n```ui\nt = Text(\"Hello there\")\nroot = Stack([t])\n```\n" }), result("4", "c", "Sent.")]);
 		expect(copy.map((m) => m.role)).toEqual(["user", "agent"]);
 		expect(copy[0]).toMatchObject({ text: "after" });
 		expect((copy[1] as { text: string }).text).not.toContain("```ui");
@@ -54,7 +54,7 @@ describe("a chat's public copy", () => {
 			user("1", text("Plan a trip to Lisbon")),
 			said("2", [{ type: "thinking", text: "They want Lisbon." }, text("Let me look it up."), { type: "tool-call", id: "s", name: "web_search", arguments: { query: "secret query" } }], { stopReason: "toolUse" }),
 			{ id: "3", role: "tool", timestamp: 3, parts: [{ type: "tool-result", id: "s", name: "web_search", content: [{ type: "text", text: "secret result" }], error: false }] },
-			said("4", [text("Lisbon it is.\n\n```widget\npim.memory/recent\n```\n\n```ui\nText \"Hello there\"\n```")]),
+			said("4", [text("Lisbon it is.\n\n```widget\npim.memory/recent\n```\n\n```ui\nt = Text(\"Hello there\")\nroot = Stack([t])\n```")]),
 			user("5", text("[Scheduled task] check")),
 			user("7", text("thanks")),
 			// An older chat's private text is not a reply.

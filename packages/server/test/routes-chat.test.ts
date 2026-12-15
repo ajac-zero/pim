@@ -191,7 +191,7 @@ describe("ui-block state", () => {
 	it("is saved over the version last read and only as its block allows, and a submitted block stays as submitted", async () => {
 		const { rows } = await stack.admin.query("SELECT owner_id FROM pim_app.accounts WHERE username = 'ada'");
 		// The message holds one block, a slider; a block's state is kept only as its program allows.
-		const source = '<slider name="v" min={0} max={9}/>\n<form id="f"><checkbox name="c"/></form>';
+		const source = 's = Slider("v", null, 0, 9)\nc = Checkbox("c")\nform = Form("f", null, null, null, [c])\nroot = Stack([s, form])';
 		const message = { id: "m1", role: "assistant", timestamp: 1, parts: [{ type: "tool-call", id: "c1", name: "send_to_user", arguments: { message: `Try:\n\`\`\`ui\n${source}\n\`\`\`` } }] };
 		await stack.admin.query("INSERT INTO pim_projection.chat_transcript_projection (owner_id, stream_kind, chat_id, entry_id, position, message, partition_id, commit_seq, projection_version) VALUES ($1,'chat','c','m1',1,$2,'00000000-0000-0000-0000-000000000001',1,1)", [rows[0].owner_id, JSON.stringify(message)]);
 		const block = uiBlockIds([source])[0]!;
@@ -217,7 +217,7 @@ describe("ui-block state", () => {
 describe("ui-block state of a reply in plain text", () => {
 	it("is kept for a block in the text of an agent's reply, and not for one in the private text of a message of the old delivery protocol", async () => {
 		const { rows } = await stack.admin.query("SELECT owner_id FROM pim_app.accounts WHERE username = 'ada'");
-		const source = '<slider name="v" min={0} max={9}/>';
+		const source = 's = Slider("v", null, 0, 9)\nroot = Stack([s])';
 		const fence = `Try:\n\`\`\`ui\n${source}\n\`\`\``;
 		const project = (id: string, position: number, message: object) =>
 			stack.admin.query("INSERT INTO pim_projection.chat_transcript_projection (owner_id, stream_kind, chat_id, entry_id, position, message, partition_id, commit_seq, projection_version) VALUES ($1,'chat','c',$2,$3,$4,'00000000-0000-0000-0000-000000000001',1,1)", [rows[0].owner_id, id, position, JSON.stringify({ id, role: "assistant", timestamp: 1, ...message })]);

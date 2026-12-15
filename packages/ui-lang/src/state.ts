@@ -1,14 +1,14 @@
 /**
  * What a block's state may be when it is kept: the app saves it as the person
  * changes it, so a draft, a toggled setting or a locked form is still there
- * after a reload. The Worker checks what the web sends against the compiled
+ * after a reload. The server checks what the web sends against the compiled
  * block, with the limits below; the web uses the same code to send only what
  * will be accepted.
  */
 
 import { MAX_STATE_BYTES, MAX_TEXT_CHARS } from "./limits";
-import type { UiProgram } from "./program";
-import { controlValueOk, type UiState, type Value } from "./value";
+import type { UiProgram, UiState, Value } from "./program";
+import { controlValueOk } from "./value";
 
 /** How many items a list kept in a block's state may have. */
 export const MAX_STORED_LIST = 64;
@@ -35,7 +35,7 @@ export function uiBlockId(given: string): string {
  * two blocks of one source are two blocks. The first of a source is its hash
  * alone, as every block was called before blocks of one source were told
  * apart, so what Pim kept under that id still reads; the n-th after it is the
- * hash and `-n`. The Worker and the web app both name blocks with this.
+ * hash and `-n`. The server and the web app both name blocks with this.
  */
 export function uiBlockIds(sources: readonly string[]): string[] {
 	const seen = new Map<string, number>();
@@ -70,7 +70,13 @@ export function storableState(state: UiState): UiState {
 
 /** Why a value can't be what a checkbox or slider holds, or null when the key isn't one or the value fits. */
 function controlProblem(program: UiProgram, key: string, value: Value): string | null {
-	const control = Object.hasOwn(program.controls, key) ? program.controls[key] : undefined;
+	// A $variable bound to a slider or checkbox is kept under its $name; the control is named by the bare name.
+	const named = key.startsWith("$") ? key.slice(1) : key;
+	const control = Object.hasOwn(program.controls, named)
+		? program.controls[named]
+		: Object.hasOwn(program.controls, key)
+			? program.controls[key]
+			: undefined;
 	if (control === undefined || controlValueOk(control, value)) return null;
 	return control.kind === "checkbox" ? `${key} must be true or false` : `${key} must be a number from ${control.min} to ${control.max}`;
 }

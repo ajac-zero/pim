@@ -12,6 +12,7 @@ allowBuilds:
   '@embedded-postgres/windows-x64': false
   '@google/genai': false
   '@mongodb-js/zstd': false
+  '@openuidev/lang-core': false
   core-js-pure: false
   esbuild: true
   node-liblzma: false

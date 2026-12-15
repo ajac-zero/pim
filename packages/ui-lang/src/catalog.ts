@@ -1,263 +1,301 @@
 /**
- * The catalog of native components a ```ui block may draw, version 2: the
- * tags, their props and what each is for. The web app has a React component
- * for each tag and nothing else renders, so a block can only draw what is
- * here. The same table checks a block at compile time, describes the
- * language to the model (`uiBlockReference`) and says what each prop is.
+ * The catalog of native components a ```ui block may draw, written in OpenUI
+ * Lang (@openuidev/lang-core): each component's props as a Zod schema, whose
+ * key order is the positional order the model writes. The same schemas build
+ * the parser's library here and the React library in the web app (which adds
+ * the renderers), so a block can only draw what is here, and the model's
+ * reference (`uiBlockReference`) is generated from this table.
  */
 
-/** What a prop's value is, as written in a tag. */
-export type PropKind = "string" | "number" | "boolean" | "strings" | "enum" | "list" | "actions";
+import { action, defineAction } from "@openuidev/lang-core";
+import { reactive } from "@openuidev/lang-core/runtime";
+import type { $ZodObject } from "zod/v4/core";
+import { z } from "zod/v4";
 
-export type PropSpec = {
-	kind: PropKind;
-	/** For `enum` props, the words the value must be one of. */
-	values?: readonly string[];
-	/** The block is not valid without it. */
-	required?: boolean;
+/** The catalog version a ```ui block is checked against. */
+export const CATALOG_VERSION = 3;
+
+const gap = z.enum(["none", "sm", "md", "lg"]).optional().describe("Space between things: none, sm, md or lg.");
+const tone = z.enum(["default", "muted", "good", "bad", "warn"]).optional().describe("What it means: neutral, quiet, good, bad or a warning.");
+const children = z.array(z.any()).optional().describe("The components inside, as a list of references.");
+const required = z.boolean().optional().describe("Whether the form can be submitted while empty; default true (false for Checkbox).");
+const chartData = z.array(z.any()).describe("Points: numbers, or tables such as [{label: \"Jan\", value: 4}]; x and y name the keys.");
+
+/** One component of the catalog: its schema, what it is for, and its line in the model's reference. */
+export type ComponentSpec = {
+	name: string;
 	description: string;
+	/** Its line in `uiBlockReference`, arguments in positional order. */
+	signature: string;
+	props: $ZodObject;
+	/** Props a $variable may bind to: the web library marks these reactive in its own runtime instance. */
+	reactiveProps?: readonly string[];
 };
 
-/** What may go between a tag and its end. */
-export type Children = "text" | "any" | "rows" | "cells" | "none";
-
-export type TagSpec = {
-	description: string;
-	props: Record<string, PropSpec>;
-	children: Children;
+/** The answer-checking props a field inside a Form may carry. */
+const graded = {
+	answerText: z.string().optional().describe("The text it is checked against on submit."),
+	answerNumber: z.number().optional().describe("The number it is checked against on submit."),
+	tol: z.number().optional().describe("How far a number may be off; default 0, exact."),
+	explain: z.string().optional().describe("Shown with the mark when the answer is wrong."),
 };
 
-export const CATALOG_VERSION = 2;
-
-/** The tags a ```ui block may use, with their props. */
-export const CATALOG: Record<string, TagSpec> = {
-	box: {
-		description: "Things stacked, or in a row with row={true}.",
-		props: {
-			row: { kind: "boolean", description: "Lay the things out side by side instead of stacked." },
-			gap: { kind: "number", description: "Space between the things, in units of the app's spacing." },
-			padding: { kind: "number", description: "Space inside the box." },
-			border: { kind: "boolean", description: "Draw the box's hairline border." },
-			tone: { kind: "enum", values: ["default", "muted"], description: "The surface: the page's own, or one step off it." },
-		},
-		children: "any",
+/** The components a ```ui block may use, with their props in positional order. */
+export const COMPONENT_SPECS: ComponentSpec[] = [
+	{
+		name: "Stack",
+		description: "Things stacked one under another. The usual root.",
+		signature: 'Stack(children?, gap?: "none"|"sm"|"md"|"lg") — things stacked; usually the root',
+		props: z.object({ children, gap }),
 	},
-	text: {
-		description: "A line of text.",
-		props: {
-			tone: { kind: "enum", values: ["default", "muted"], description: "Body text, or muted text." },
-		},
-		children: "text",
+	{
+		name: "Row",
+		description: "Things side by side, wrapping as needed.",
+		signature: 'Row(children?, gap?: "none"|"sm"|"md"|"lg") — things side by side',
+		props: z.object({ children, gap }),
 	},
-	title: {
-		description: "A short heading for a piece of the block.",
-		props: {},
-		children: "text",
+	{
+		name: "Card",
+		description: "A bordered box.",
+		signature: 'Card(children?, title?) — a bordered box with an optional title',
+		props: z.object({ children, title: z.string().optional().describe("Shown at the top of the box.") }),
 	},
-	table: {
-		description: "A table of rows; give its head the column titles. Its cells may hold input fields.",
-		props: {
-			head: { kind: "strings", description: "The column titles." },
-		},
-		children: "rows",
+	{
+		name: "TabItem",
+		description: "One tab of a Tabs: its label and what it holds.",
+		signature: "TabItem(label, children?) — one tab: its label and its contents",
+		props: z.object({ label: z.string().describe("The tab's label."), children }),
 	},
-	row: {
-		description: "One row of a table.",
-		props: {},
-		children: "cells",
+	{
+		name: "Tabs",
+		description: "Tabbed pages; bind value to a $variable to keep the page in state.",
+		signature: "Tabs(tabs, value?, onChange?)— tabbed pages; value is the active index",
+		reactiveProps: ["value"],
+		props: z.object({
+			tabs: z.array(z.any()).describe("The TabItems, in order."),
+			value: reactive(z.number().optional()).describe("The active tab's index, bound to a $variable."),
+			onChange: action().optional().describe("What choosing a tab does, such as @Set($tab, 1)."),
+		}),
 	},
-	cell: {
-		description: "One cell of a row: text, or an input field.",
-		props: {},
-		children: "any",
+	{
+		name: "Title",
+		description: "A short heading.",
+		signature: "Title(text) — a short heading",
+		props: z.object({ text: z.string().describe("The heading's text.") }),
 	},
-	form: {
-		description: "A form its fields answer: it can be submitted once every required field is filled in, then checks each field that has an answer, shows the marks and locks itself.",
-		props: {
-			id: { kind: "string", required: true, description: "The form's own id, which names its answers in later turns." },
-			title: { kind: "string", description: "What the form is called, in its summary and its fallback text." },
-			submitLabel: { kind: "string", description: "The submit button's label; default \"Submit\"." },
-			onSubmit: { kind: "actions", description: "What submitting does, such as [reveal(), issueNewTurn(formSummary(\"id\"))]." },
-		},
-		children: "any",
+	{
+		name: "Text",
+		description: "A line of text; its value may be a $variable or an expression.",
+		signature: "Text(value)— a line of text, may read $state",
+		reactiveProps: ["value"],
+		props: z.object({ value: reactive(z.string()).describe("The text to show.") }),
 	},
-	number: {
-		description: "A number the person types. With answer (and tol, the absolute error allowed) it is checked on submit.",
-		props: {
-			name: { kind: "string", required: true, description: "The field's name within its form." },
-			label: { kind: "string", description: "What the field is called, shown above it and in the form's summary." },
-			answer: { kind: "number", description: "The number it is checked against." },
-			tol: { kind: "number", description: "How far off it may be; default 0, exact." },
-			explain: { kind: "string", description: "Shown with the mark when the answer is wrong." },
-			required: { kind: "boolean", description: "Whether the form can be submitted with this field empty; default true, so every field must be filled in. Write required={false} for an optional one." },
-		},
-		children: "none",
-	},
-	input: {
-		description: "A line of text the person types. With answer it is checked on submit, trimmed and regardless of case.",
-		props: {
-			name: { kind: "string", required: true, description: "The field's name within its form." },
-			label: { kind: "string", description: "What the field is called, shown above it and in the form's summary." },
-			placeholder: { kind: "string", description: "A hint shown in the empty field." },
-			answer: { kind: "string", description: "The text it is checked against." },
-			explain: { kind: "string", description: "Shown with the mark when the answer is wrong." },
-			required: { kind: "boolean", description: "Whether the form can be submitted with this field empty; default true, so every field must be filled in. Write required={false} for an optional one." },
-		},
-		children: "none",
-	},
-	select: {
-		description: "A choice of options. With answer it is checked on submit, exactly.",
-		props: {
-			name: { kind: "string", required: true, description: "The field's name within its form." },
-			label: { kind: "string", description: "What the field is called, shown above it and in the form's summary." },
-			options: { kind: "strings", required: true, description: "The choices, in order." },
-			answer: { kind: "string", description: "The option it is checked against." },
-			explain: { kind: "string", description: "Shown with the mark when the answer is wrong." },
-			required: { kind: "boolean", description: "Whether the form can be submitted with this field empty; default true, so every field must be filled in. Write required={false} for an optional one." },
-		},
-		children: "none",
-	},
-	checkbox: {
-		description: "A box the person ticks. Outside a form it is state named name, a true or false that {@let} values can read; in a form it is a field. With answer it is checked on submit.",
-		props: {
-			name: { kind: "string", required: true, description: "The state's name, or the field's name within its form." },
-			label: { kind: "string", description: "What the box is called, shown beside it and in the form's summary." },
-			answer: { kind: "boolean", description: "Whether it should be ticked, checked on submit." },
-			explain: { kind: "string", description: "Shown with the mark when the answer is wrong." },
-			required: { kind: "boolean", description: "Whether the form can be submitted with this box unticked; default false. Write required={true} for a box that must be ticked." },
-		},
-		children: "none",
-	},
-	slider: {
-		description: "A number the person picks along a range, shown beside the slider. Outside a form it is state named name, a number that {@let} values can read; in a form it is a field. Not checked unless it has an answer.",
-		props: {
-			name: { kind: "string", required: true, description: "The state's name, or the field's name within its form." },
-			label: { kind: "string", description: "What the slider is called, shown above it and in the form's summary." },
-			min: { kind: "number", required: true, description: "The lowest value." },
-			max: { kind: "number", required: true, description: "The highest value; above min." },
-			step: { kind: "number", description: "The distance between values; default 1." },
-			value: { kind: "number", description: "What it starts at; default min." },
-			unit: { kind: "string", description: "Shown after the value, such as \"seats\"." },
-			answer: { kind: "number", description: "The number it is checked against on submit." },
-			tol: { kind: "number", description: "How far off it may be; default 0, exact." },
-			explain: { kind: "string", description: "Shown with the mark when the answer is wrong." },
-		},
-		children: "none",
-	},
-	badge: {
+	{
+		name: "Badge",
 		description: "A small label, such as a status.",
-		props: {
-			tone: { kind: "enum", values: ["default", "muted", "good", "bad", "warn"], description: "What the label means: neutral, quiet, good, bad or a warning." },
-		},
-		children: "text",
+		signature: 'Badge(label, tone?: "default"|"muted"|"good"|"bad"|"warn") — a small label',
+		props: z.object({ label: z.string().describe("The label's text."), tone }),
 	},
-	chart: {
-		description: "A chart of a list, drawn again as the state it reads changes, with its data as a table for those who can't see it.",
-		props: {
-			kind: { kind: "enum", values: ["bar", "line", "pie"], required: true, description: "The kind of chart." },
-			data: { kind: "list", required: true, description: "A list of numbers, or of tables with the x and y names as keys, such as [{month: \"Jan\", sales: 4}]." },
-			x: { kind: "string", description: "The key of each table that labels it; not needed for a list of numbers." },
-			y: { kind: "string", description: "The key of each table that holds its number; not needed for a list of numbers." },
-			title: { kind: "string", description: "What the chart shows." },
-		},
-		children: "none",
+	{
+		name: "Callout",
+		description: "A short note set apart from the rest.",
+		signature: 'Callout(text, tone?: "default"|"muted"|"good"|"bad"|"warn") — a note set apart',
+		props: z.object({ text: z.string().describe("The note's text."), tone }),
 	},
-	button: {
-		description: "A button that acts without the model: copy something, open a web address, show a form's answers, or send a turn.",
-		props: {
-			onClick: { kind: "actions", description: "What clicking does, such as [copy(\"x\")], [openUrl(\"https://example.com\")] or [issueNewTurn(\"…\")]." },
-		},
-		children: "text",
+	{
+		name: "TableRow",
+		description: "One row of a Table: its cells, text or input fields.",
+		signature: "TableRow(cells) — one row: text or fields, in order",
+		props: z.object({ cells: z.array(z.any()).optional().describe("Each cell: text, a number, or a field component.") }),
 	},
-};
+	{
+		name: "Table",
+		description: "A table; cells may hold fields.",
+		signature: "Table(headers?, rows?) — a table; rows are TableRows, cells may be fields",
+		props: z.object({
+			headers: z.array(z.string()).optional().describe("The column titles."),
+			rows: z.array(z.any()).optional().describe("The TableRows, in order."),
+		}),
+	},
+	{
+		name: "BarChart",
+		description: "A bar chart; redraws as $state changes.",
+		signature: "BarChart(data, x?, y?, title?) — a bar chart of numbers or tables",
+		props: z.object({ data: chartData, x: z.string().optional().describe("The key naming each point."), y: z.string().optional().describe("The key holding each point's number."), title: z.string().optional().describe("What the chart shows.") }),
+	},
+	{
+		name: "LineChart",
+		description: "A line chart; redraws as $state changes.",
+		signature: "LineChart(data, x?, y?, title?) — a line chart of numbers or tables",
+		props: z.object({ data: chartData, x: z.string().optional().describe("The key naming each point."), y: z.string().optional().describe("The key holding each point's number."), title: z.string().optional().describe("What the chart shows.") }),
+	},
+	{
+		name: "PieChart",
+		description: "A pie chart; redraws as $state changes.",
+		signature: "PieChart(data, x?, y?, title?) — a pie chart of numbers or tables",
+		props: z.object({ data: chartData, x: z.string().optional().describe("The key naming each point."), y: z.string().optional().describe("The key holding each point's number."), title: z.string().optional().describe("What the chart shows.") }),
+	},
+	{
+		name: "Form",
+		description: "A form: checks each answered field on submit, shows marks, locks, runs onSubmit (a @ToAssistant gets the score and answers appended).",
+		signature: 'Form(id, title?, submitLabel?, onSubmit?, children?) — a form; onSubmit is an action such as @ToAssistant("…")',
+		props: z.object({
+			id: z.string().describe("The form's own id, which names its answers in later turns."),
+			title: z.string().optional().describe("What the form is called, in its summary."),
+			submitLabel: z.string().optional().describe("The submit button's label; default \"Submit\"."),
+			onSubmit: action().optional().describe("What submitting does, such as @ToAssistant(\"Done\")."),
+			children,
+		}),
+	},
+	{
+		name: "TextInput",
+		description: "Text typed in; in a Form with answer, checked trimmed, regardless of case.",
+		signature: 'TextInput(name, label?, answer?, explain?, required?, placeholder?, value?)— a text field; answer checks it on submit',
+		reactiveProps: ["value"],
+		props: z.object({
+			name: z.string().describe("The field's (or state's) name."),
+			label: z.string().optional().describe("What the field is called."),
+			answer: graded.answerText,
+			tol: graded.tol,
+			explain: graded.explain,
+			required,
+			placeholder: z.string().optional().describe("A hint shown in the empty field."),
+			value: reactive(z.string().optional()).describe("Bound to a $variable outside a form."),
+		}),
+	},
+	{
+		name: "NumberInput",
+		description: "A number typed in; in a Form with answer/tol, checked on submit.",
+		signature: "NumberInput(name, label?, answer?, tol?, explain?, required?, value?)— a number field; answer and tol check it",
+		reactiveProps: ["value"],
+		props: z.object({
+			name: z.string().describe("The field's (or state's) name."),
+			label: z.string().optional().describe("What the field is called."),
+			answer: graded.answerNumber,
+			tol: graded.tol,
+			explain: graded.explain,
+			required,
+			value: reactive(z.union([z.number(), z.string()]).optional()).describe("Bound to a $variable outside a form."),
+		}),
+	},
+	{
+		name: "Select",
+		description: "A choice; in a Form with answer, checked exactly.",
+		signature: "Select(name, label?, options, answer?, explain?, required?, value?)— a choice; answer checks it",
+		reactiveProps: ["value"],
+		props: z.object({
+			name: z.string().describe("The field's (or state's) name."),
+			label: z.string().optional().describe("What the field is called."),
+			options: z.array(z.string()).describe("The choices, in order."),
+			answer: graded.answerText,
+			tol: graded.tol,
+			explain: graded.explain,
+			required,
+			value: reactive(z.string().optional()).describe("Bound to a $variable outside a form."),
+		}),
+	},
+	{
+		name: "Checkbox",
+		description: "A tick box; checked binds $state outside a Form, answer checks it inside.",
+		signature: "Checkbox(name, label?, answer?, explain?, required?, checked?)— a tick box; checked binds a $variable",
+		reactiveProps: ["checked"],
+		props: z.object({
+			name: z.string().describe("The field's (or state's) name."),
+			label: z.string().optional().describe("What the box is called."),
+			answer: z.boolean().optional().describe("Whether it should be ticked, checked on submit."),
+			tol: graded.tol,
+			explain: graded.explain,
+			required: z.boolean().optional().describe("Whether the form can be submitted unticked; default false."),
+			checked: reactive(z.boolean().optional()).describe("Bound to a $variable outside a form."),
+		}),
+	},
+	{
+		name: "Slider",
+		description: "A picked number; value binds $state outside a Form, answer checks it inside.",
+		signature: 'Slider(name, label?, min, max, value?, step?, unit?, answer?, tol?, explain?)— picks a number in [min, max]; value binds a $variable',
+		reactiveProps: ["value"],
+		props: z.object({
+			name: z.string().describe("The field's (or state's) name."),
+			label: z.string().optional().describe("What the slider is called."),
+			min: z.number().describe("The lowest value."),
+			max: z.number().describe("The highest value; above min."),
+			value: reactive(z.number().optional()).describe("Bound to a $variable, or where it starts."),
+			step: z.number().optional().describe("The distance between values; default 1."),
+			unit: z.string().optional().describe("Shown after the value, such as \"seats\"."),
+			answer: graded.answerNumber,
+			tol: graded.tol,
+			explain: graded.explain,
+		}),
+	},
+	{
+		name: "Button",
+		description: "Acts on click: one @step, or Action([...]). Without one, sends its label.",
+		signature: 'Button(label, onClick?, variant?) — a button; onClick is @ToAssistant("…"), @OpenUrl("https://…") or @Copy("…")',
+		props: z.object({
+			label: z.string().describe("The button's text."),
+			onClick: action().optional().describe("What clicking does."),
+			variant: z.enum(["default", "secondary", "ghost", "destructive"]).optional().describe("How the button looks."),
+		}),
+	},
+	{
+		name: "AudioClip",
+		description: "An audio clip played in the chat, by label.",
+		signature: "AudioClip(src, label?) — plays an audio address, such as a workspace file's",
+		props: z.object({
+			src: z.string().describe("The audio address: a file in the person's workspace or Pim's own, or an http(s) address."),
+			label: z.string().optional().describe("What the clip is called, shown beside its play button."),
+		}),
+	},
+];
 
-/** How a prop's kind is written in the model's reference. */
-function propSyntax(spec: PropSpec): string {
-	switch (spec.kind) {
-		case "string":
-			return '"text"';
-		case "number":
-			return "{5}";
-		case "boolean":
-			return "{true}";
-		case "strings":
-			return '["a", "b"]';
-		case "enum":
-			return spec.values ? spec.values.map((value) => `"${value}"`).join(" | ") : "enum";
-		case "list":
-			return "{list}";
-		case "actions":
-			return "[action(), …]";
-	}
-}
+/** The catalog by component name. */
+export const CATALOG: Record<string, ComponentSpec> = Object.fromEntries(COMPONENT_SPECS.map((spec) => [spec.name, spec]));
 
-/** The builtins an expression may call, for the model's reference. */
-export const BUILTINS: Record<string, string> = {
-	abs: "abs(x)",
-	round: "round(x)",
-	floor: "floor(x)",
-	ceil: "ceil(x)",
-	min: "min(a, b, …)",
-	max: "max(a, b, …)",
-	sum: "sum(list)",
-	len: "len(list or text)",
-	map: "map(list, \"prop\")",
-	filter: "filter(list, \"prop\")",
-	join: "join(list, \"sep\")",
-	str: "str(x)",
-	num: "num(x)",
-	close: "close(a, b, tol)",
-	eq: "eq(a, b)",
-	submitted: 'submitted("formId")',
-	score: 'score("formId")',
-	count: 'count("formId")',
-	formSummary: 'formSummary("formId")',
-};
+/** The custom action a button may run besides the built-in @ToAssistant, @OpenUrl, @Set and @Reset: @Copy(text). */
+export const copyAction = defineAction({
+	name: "Copy",
+	description: "Put text on the clipboard when the person clicks.",
+	params: z.object({ text: z.string().describe("The text to copy.") }),
+});
 
-/** The actions a handler may run. */
+/** The actions a block's handlers may run, for the model's reference. */
 export const ACTIONS: Record<string, string> = {
-	reveal: "reveal(): show this form's answers and marks.",
-	issueNewTurn: 'issueNewTurn(text): send the person\'s turn, such as issueNewTurn(formSummary("formId")).',
-	copy: "copy(text): put text on the clipboard.",
-	openUrl: "openUrl(url): open an http or https address in a new tab, after the person confirms it, shown in full. Any other address is refused.",
+	ToAssistant: "@ToAssistant(message, context?): send a turn; a form's score and answers are appended, context rides hidden.",
+	OpenUrl: "@OpenUrl(url): open an http or https address in a new tab, after the person confirms it, shown in full. Any other address is refused.",
+	Copy: "@Copy(text): put text on the clipboard.",
+	Set: "@Set($var, value): set a $variable when the action runs.",
+	Reset: "@Reset($var, …): restore $variables to their declared values.",
 };
 
 /** A ```ui block the model can copy the shape of, checked by Pim's own tests. */
 export const UI_EXAMPLE = [
-	'<form id="knn" submitLabel="Check and send" onSubmit={[reveal(), issueNewTurn(formSummary("knn"))]}>',
-	'  <table head={["Point", "Label", "d²"]}>',
-	'    <row><cell>(1, 1)</cell><cell>A</cell><cell><number name="d1" answer={5} tol={0.01} explain="(2-1)²+(3-1)²"/></cell></row>',
-	'    <row><cell>(4, 5)</cell><cell>B</cell><cell><number name="d2" answer={13} tol={0.01}/></cell></row>',
-	"  </table>",
-	'  <select name="pred" label="Predicted label" options={["A", "B"]} answer="A"/>',
-	'  {#if submitted("knn")}<text>Score: {score("knn")} / {count("knn")}</text>{/if}',
-	"</form>",
+	'title1 = Title("Nearest point")',
+	'd1 = NumberInput("d1", "d to (1, 1)", 5, 0.01, "(2-1)²+(3-1)²")',
+	'd2 = NumberInput("d2", "d to (4, 5)", 13, 0.01)',
+	'row1 = TableRow(["(1, 1)", "A", d1])',
+	'row2 = TableRow(["(4, 5)", "B", d2])',
+	'tbl = Table(["Point", "Label", "d²"], [row1, row2])',
+	'pred = Select("pred", "Predicted label", ["A", "B"], "A")',
+	'form = Form("knn", "Quiz", "Check and send", @ToAssistant("Quiz submitted"), [tbl, pred])',
+	"root = Stack([title1, form])",
 ].join("\n");
 
 /**
- * The model's compact reference to the ```ui language, generated from the
- * catalog so it can't drift: the tags with their props, the expression
- * builtins, the actions, and one whole example.
+ * The model's compact reference to the ```ui language (OpenUI Lang), generated
+ * from the catalog so it can't drift: the components with their arguments in
+ * order, the actions, and one whole example. Submitting a form grades it,
+ * locks it, and sends the @ToAssistant message with the score and answers
+ * appended; answers with answer are never shown before that.
  */
 export function uiBlockReference(): string {
-	const tags = Object.entries(CATALOG).map(([tag, spec]) => {
-		const props = Object.entries(spec.props).map(([name, prop]) =>
-			`${name}${prop.required ? "" : "?"}=${propSyntax(prop)}`,
-		);
-		const head = `<${tag}${props.length > 0 ? ` ${props.join(" ")}` : ""}>`;
-		const body = spec.children === "none" ? " (self-closing)" : "…</" + tag + ">";
-		return `- ${head}${body}: ${spec.description}`;
-	});
-	const builtins = Object.values(BUILTINS).join(", ");
-	const actions = Object.entries(ACTIONS).map(([name, what]) => `${name}: ${what}`).join(" ");
+	const components = COMPONENT_SPECS.map((spec) => `- ${spec.signature}: ${spec.description}`);
+	const actions = Object.values(ACTIONS).join(" ");
 	return [
-		"To draw a small interactive piece in the chat, such as a quiz, a checklist or a form, put a ```ui block alone on its lines: Markdown text plus the native components below. It is compiled and checked when you send, and what is wrong comes back to you to fix; it renders as drawn components, never as code, and its fallback (email, API clients) reads as plain Markdown.",
+		"To draw a small interactive piece in the chat, such as a quiz, checklist or form, put a ```ui block alone on its lines: OpenUI Lang, one statement per line, `name = Component(args)`, arguments positional (? optional, null skips), every name used by `root = Stack([...])`. Strings use double quotes. A $variable (`$seats = 8`) is state the person changes; expressions (+ - * / % == != < > <= >= && || ! ?:, member access, @Count/@Sum/@First) read it and re-work out as it changes, so text and charts follow live. Checked when you send; errors come back to fix. Renders as components, never code; its fallback reads as plain Markdown.",
 		`The components (v${CATALOG_VERSION}):`,
-		...tags,
-		`Plain text inside the block is Markdown. {expr} interpolates an expression: literals, + - * / % == != < <= > >= && || ! ?:, member and index access, and the builtins ${builtins}. An expression that reads a form is checked again as the person fills it in.`,
-		'A statement sits alone on its line: {@state name = expr} declares state the person can change (input values are state too), {@let name = expr} a value derived each time. A <checkbox> or <slider> outside a form is state of its own name (a true or false, a number) that expressions read and that charts and text follow live, such as {@state seats = 8} <slider name="seats" min={1} max={50}/> {@let price = seats * 29}; <chart kind="bar" data={rows} x="k" y="v"/> draws a list of tables, and sum(map(rows, "v")) adds up one of their keys. Blocks: {#if expr}…{:else}…{/if} and {#each list as item, i}…{/each}.',
-		`A handler is an action list, such as onSubmit={[reveal(), issueNewTurn(formSummary("id"))]}. Actions: ${actions}. Pim runs them in the app without asking you, so keep them to what the person is doing.`,
-		"Example:",
+		...components,
+		`An action prop takes one @step bare, or Action([@steps]) for several, run in order on click or submit. Actions: ${actions} Pim runs them in the app without asking you, so keep them to what the person is doing.`,
+		"Example (submitting grades within tol, shows marks, locks, and sends the message with score and answers):",
 		UI_EXAMPLE,
 	].join("\n");
 }

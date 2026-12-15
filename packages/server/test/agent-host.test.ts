@@ -1143,7 +1143,7 @@ real("the default agent host", () => {
 
 	it("reads back what the person set in a ui block of the agent's latest reply that has one, and keeps a block's state only as its program allows", async () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Forms" })).json.id as string;
-		const form = '```ui\n<slider name="a" min={0} max={10}/>\n```';
+		const form = '```ui\n$a = 5\ns = Slider("a", null, 0, 10, $a)\nroot = Stack([s])\n```';
 		faux.setResponses([fauxAssistantMessage(form)] as never);
 		expect((await message(chat, "a form")).status).toBe(202);
 		await sentIn(chat, 1);

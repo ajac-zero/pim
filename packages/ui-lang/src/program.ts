@@ -1,48 +1,70 @@
 /**
- * The shapes a block is compiled to: a program its interpreter walks, made of
- * JSON with its text in a table beside it, so the program is small to keep
- * and check, and every stateful thing in it has a key that stays put.
+ * The shapes a ```ui block is compiled to: what the OpenUI Lang parser found
+ * in it — its forms and their fields, the $state and controls the person can
+ * change, and its fallback as plain Markdown — with no tree of our own, so
+ * the web app draws the parser's tree and this only checks and describes it.
  */
 
-import type { Expr } from "./parse";
-import type { Diagnostic } from "./parse";
-import type { ControlSpec, Field, FormSpec, Value } from "./value";
+/** What a value in a block is: text, a number, true, false, nothing, a list or a table of them. */
+export type Value = string | number | boolean | null | Value[] | { [name: string]: Value };
 
-/** What a handler may run. */
-export type ActionName = "reveal" | "issueNewTurn" | "copy" | "openUrl";
+/** A field a person fills in: which form it belongs to, and what its answer is checked against. */
+export type Field = {
+	/** The field's stable key, its form's id and its own name: "quiz.q1". */
+	key: string;
+	/** The form it belongs to. */
+	form: string;
+	/** Its name in the form. */
+	name: string;
+	/** What it is called, when it says. */
+	label: string | null;
+	/** The kind of input it is. */
+	tag: "number" | "input" | "select" | "checkbox" | "slider";
+	/** Whether the form can't be submitted while it is empty. */
+	required: boolean;
+	/** Whether submitting checks it: it has an answer. */
+	graded: boolean;
+	/** What it is checked against. */
+	answer?: Value;
+	/** How far a number may be off. */
+	tol?: number;
+	/** Shown when its answer is wrong. */
+	explain?: string;
+};
 
-/** One action in a handler's list, with the expressions that give its arguments. */
-export type ActionSpec = { name: ActionName; args: Expr[] };
+/** A checkbox or slider, which holds a true or false or a number, not text: what its value may be. */
+export type ControlSpec = { kind: "checkbox" } | { kind: "slider"; min: number; max: number; step: number };
 
-/** A prop's value: worked out when the block was compiled, when it is filled in, or a list of actions. */
-export type PropValue =
-	| { k: "const"; v: Value }
-	| { k: "expr"; e: Expr }
-	| { k: "actions"; a: ActionSpec[] };
+/** A form as the language sees it: its id, its title and its fields. */
+export type FormSpec = { id: string; title: string | null; fields: Field[] };
 
-/** One stretch of the block's text by its place in the table, or the expression it interpolates. */
-export type NodePart = { c: number } | { e: Expr };
+/** The state a block keeps between visits: what each named thing holds, what was shown, and what was submitted. */
+export type UiState = {
+	/** What each named thing holds: $variables, controls outside forms, and what each form field was filled with. */
+	values: Record<string, Value>;
+	/** The forms whose answers have been shown. */
+	revealed: Record<string, true>;
+	/** The forms that were submitted: what they held, and how each field did. */
+	submitted: Record<string, { values: Record<string, Value>; graded: Record<string, boolean> }>;
+};
 
-/** A node of the compiled block. */
-export type Node =
-	| { t: "md"; parts: NodePart[] }
-	| { t: "text"; parts: NodePart[] }
-	| { t: "el"; tag: string; props: Record<string, PropValue>; children: Node[]; key?: string }
-	| { t: "if"; cond: Expr; then: Node[]; other: Node[] }
-	| { t: "each"; list: Expr; item: string | null; index: string | null; body: Node[] }
-	| { t: "decl"; key: string; e: Expr; state: boolean };
+/** What is wrong with a block, or worth a note: warnings still draw. */
+export type Diagnostic = {
+	severity: "error" | "warning";
+	/** A short machine name for what is wrong. */
+	code: string;
+	message: string;
+};
 
-/** A ```ui block, compiled: checked against the catalog, normalised, with its fallback in hand. */
+/** A ```ui block, compiled: checked against the catalog, with its fallback in hand. */
 export type UiProgram = {
 	/** The catalog it was checked against. */
 	version: number;
-	/** The block itself, as JSON. */
-	nodes: Node[];
-	/** The block's text, each stretch once, by its place here. */
-	texts: string[];
-	/** What each piece of state starts as, by its key. */
+	/** Whether it has a root the app can draw. */
+	hasRoot: boolean;
+	/** What each $variable starts as, by its name (with its $). */
 	initial: Record<string, Value>;
-	/** The keys of its stateful things: declared state and each field of each form. */
+	/** The keys of its stateful things: $variables, controls outside forms, and each field of each form. */
 	stateKeys: string[];
 	/** Its checkboxes and sliders, by the key of the state each holds. */
 	controls: Record<string, ControlSpec>;
@@ -50,7 +72,7 @@ export type UiProgram = {
 	forms: Record<string, FormSpec>;
 	/** What was wrong with it, warnings and errors. */
 	diagnostics: Diagnostic[];
-	/** It as readable Markdown, for where it can't be drawn. */
+	/** It as readable Markdown, for where it can't be drawn. Answers a form checks against never appear in it. */
 	fallbackMarkdown: string;
 	/** Whether it can be drawn at all. */
 	valid: boolean;

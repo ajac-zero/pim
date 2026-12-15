@@ -54,10 +54,12 @@ describe("the ui language's own code, and the app's that draws it", () => {
     expect(files.length).toBeGreaterThan(10);
     expect(files.map((entry) => entry.file)).toEqual(
       expect.arrayContaining([
-        "src/evaluate.ts",
-        "src/parse.ts",
+        "src/catalog.ts",
+        "src/compile.ts",
+        "src/library.ts",
         "chat/ui-block.tsx",
         "chat/ui-chart.tsx",
+        "chat/ui-library.tsx",
       ]),
     );
     for (const { file, code } of files) {

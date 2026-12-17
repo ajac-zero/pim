@@ -10,10 +10,12 @@
 # probed at GET /healthz; GET /status reports active sessions, executions, heap, uptime,
 # and the psychoscript build hash snapshots are pinned to.
 FROM rust:1.99.1-slim-bookworm AS builder
+# Cargo fetches the pinned psychoscript git dependency during the build.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
+	&& rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY services/sandboxd/Cargo.toml services/sandboxd/Cargo.lock services/sandboxd/rust-toolchain.toml ./
 COPY services/sandboxd/src ./src
-COPY services/sandboxd/vendor ./vendor
 RUN cargo build --locked --release \
 	&& cp target/release/sandboxd /sandboxd
 

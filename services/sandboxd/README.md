@@ -1,10 +1,11 @@
 # sandboxd
 
 A standalone Rust sidecar that embeds [psychoscript](https://github.com/anomalyco/psychoscript)
-(pinned to rev `48cdcf4`, vendored under `vendor/psychoscript` — see
-`vendor/psychoscript/UPSTREAM.md`) and serves it over WebSocket: stateless execution with
-bidirectional host-tool callbacks, persistent REPL sessions whose top-level state survives
-across turns, and snapshot save/restore for sessions that outlive this process's memory.
+(pinned by git rev `48cdcf4` in `Cargo.toml`; the crate lives in `rust/crates/psychoscript`
+in that repo and Cargo resolves it from the rev directly) and serves it over WebSocket:
+stateless execution with bidirectional host-tool callbacks, persistent REPL sessions whose
+top-level state survives across turns, and snapshot save/restore for sessions that outlive
+this process's memory.
 
 It exists because psychoscript in Rust (128 MiB heap cap) measured on an M1 Mac at 0.03 ms
 p50 startup/simple tool calls against QuickJS-WASM's 10.42 ms, 4× faster on 5k-row JSON

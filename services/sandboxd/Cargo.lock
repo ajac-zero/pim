@@ -1210,6 +1210,7 @@ dependencies = [
 [[package]]
 name = "psychoscript"
 version = "0.10.1"
+source = "git+https://github.com/anomalyco/psychoscript.git?rev=48cdcf4#48cdcf4a0485442827001707c82d0e8d607039e5"
 dependencies = [
  "fixed_decimal",
  "hashbrown",

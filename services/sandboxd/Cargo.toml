@@ -15,11 +15,9 @@ name = "sandboxd"
 path = "src/lib.rs"
 
 [dependencies]
-# psychoscript is pinned to anomalyco/psychoscript rev 48cdcf4. Cargo cannot express a git
-# dependency that selects a package in a subdirectory ("Only one of `git` or `path` is
-# allowed"), and 0.10.1 at that rev is not on crates.io, so the exact rev sources are
-# vendored under vendor/psychoscript (see vendor/psychoscript/UPSTREAM.md).
-psychoscript = { path = "vendor/psychoscript" }
+# Pinned to anomalyco/psychoscript rev 48cdcf4 (crate in rust/crates/psychoscript there;
+# Cargo resolves the subdirectory package from the git rev directly).
+psychoscript = { git = "https://github.com/anomalyco/psychoscript.git", rev = "48cdcf4" }
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["ws"] }
 serde = { version = "1", features = ["derive"] }

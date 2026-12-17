@@ -88,6 +88,39 @@ describe("Live's projector over the runtime's own tables", () => {
 		expect(rig.echoRuns).toEqual(["ping"]);
 	});
 
+	it("clears sidebar busy when an entry-only write follows a turn-ending pi.live commit in the same batch (e.g. watchdog stalled note or passive write)", async () => {
+		rig.faux.setResponses([fauxAssistantMessage("Done before note.")]);
+		await rig.submit("c_before_note", "hello");
+		const chat = await waitFor("the home conversation's public id", () => rig.chatId());
+		await waitFor(
+			"the answer before passive write",
+			async () => (await transcriptPage(stack.live, ADA, chat)).messages.some((m) => !m.partial && m.parts.some((p) => "text" in p && p.text?.includes("Done before note."))),
+			30_000,
+		);
+		// A passive write commits an entry without changing pi.live, matching what the run watchdog does when it writes its stalled note right after aborting a run.
+		await rig.runner.inbox.enqueueCommand({
+			commandId: "c_passive_note",
+			ownerId: ADA,
+			partitionId: rig.home,
+			conversationId: 1,
+			publicChatId: chat,
+			piRequestId: "pimreq_passive_note",
+			kind: "user_message",
+			payload: { text: "Pim stopped this turn: passive note.", write: true },
+			submittedAt: new Date().toISOString(),
+		});
+		await waitFor(
+			"the passive write to project",
+			async () => (await transcriptPage(stack.live, ADA, chat)).messages.some((m) => !m.partial && m.parts.some((p) => "text" in p && p.text?.includes("Pim stopped this turn: passive note."))),
+			30_000,
+		);
+		await waitFor("the projector to catch up", async () => ((await projector.lag()).every((l) => l.lagCommits === 0) ? true : undefined));
+		// Rebuilding reads the turn-ending pi.live commit and the trailing entry-only commit in the same batch.
+		await projector.rebuild(ADA);
+		const row = (await stack.admin.query("SELECT busy FROM pim_projection.sidebar_session_projection WHERE chat_id = $1", [chat])).rows[0];
+		expect(row?.busy).toBe(false);
+	});
+
 	it("keeps with each reply the models behind it, worked out from the conversation's own entries: the answer that wrote it and the requests of the turn before it; a rebuild gives the same", async () => {
 		rig.faux.setResponses([
 			fauxAssistantMessage([{ type: "text", text: "Looking." }, fauxToolCall("echo", { text: "pong" })], { stopReason: "toolUse" }),

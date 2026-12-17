@@ -109,11 +109,15 @@ export function runtimeOutboxSource(pool: Pool): OutboxSource {
 				}
 			}
 			const storage = PgPiStorage.forReading(db, owner, partitionId);
+			// Conversations whose `busy: false` was deferred by an earlier `pi.live` commit in this batch
+			// because a later entry commit was still ahead; if that final entry commit does not itself
+			// touch `pi.live` (e.g. watchdog stalled note or passive write), it must emit `busy: false`.
+			const deferredIdle = new Set<number>();
 			const commits: CommitUnit[] = [];
 			for (const receipt of receipts) {
 				const events: RuntimeOutboxEvent[] = [];
 				for (const row of byCommit.get(receipt.commit_seq) ?? []) {
-					events.push(...(await translate(pool, storage, owner, partitionId as PartitionId, version, BigInt(receipt.commit_seq), receipt.committed_at, row, lastEntryCommit)));
+					events.push(...(await translate(pool, storage, owner, partitionId as PartitionId, version, BigInt(receipt.commit_seq), receipt.committed_at, row, lastEntryCommit, deferredIdle)));
 				}
 				commits.push({ commitSeq: BigInt(receipt.commit_seq), committedAt: receipt.committed_at, events });
 			}
@@ -123,7 +127,7 @@ export function runtimeOutboxSource(pool: Pool): OutboxSource {
 }
 
 /** The events of one outbox row: the conversation one commit changed. */
-async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, partitionId: PartitionId, version: number, commitSeq: bigint, committedAt: Date, row: OutboxRow, lastEntryCommit: ReadonlyMap<number, bigint>): Promise<RuntimeOutboxEvent[]> {
+async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, partitionId: PartitionId, version: number, commitSeq: bigint, committedAt: Date, row: OutboxRow, lastEntryCommit: ReadonlyMap<number, bigint>, deferredIdle: Set<number>): Promise<RuntimeOutboxEvent[]> {
 	const conversationId = Number(row.conversation_id);
 	const changes = (JSON.parse(row.payload) as { changes: Change[] }).changes;
 	const event = (eventKind: string, payload: Record<string, unknown>): RuntimeOutboxEvent => ({
@@ -189,7 +193,13 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 		const entryPending = commitSeq < (lastEntryCommit.get(conversationId) ?? 0n);
 		// Never emit `busy: false` before a later entry in the same batch has been projected:
 		// `storage.document(..., "current")` already reflects the post-turn idle state.
-		busy = live.run !== undefined || entryPending;
+		if (live.run === undefined && entryPending) {
+			deferredIdle.add(conversationId);
+			busy = true;
+		} else {
+			deferredIdle.delete(conversationId);
+			busy = live.run !== undefined;
+		}
 		compaction = { compacting: (live.compactions?.length ?? 0) > 0, compactionFailure: live.compactionFailure === undefined ? null : { task: Number(live.compactionFailure.taskId), error: live.compactionFailure.error } };
 		const message = live.generation?.message;
 		if (message !== undefined) {
@@ -198,6 +208,10 @@ async function translate(pool: Pool, storage: PgPiStorage, ownerId: OwnerId, par
 			const partial = { id: partialId(conversationId), kind: "pi.assistant", model: [message] } as unknown as EntryRecord;
 			events.push(event("chat.entry", { entry: partial, partial: true, position: Number(top.rows[0]?.top ?? 0) + 1, ...(await provenanceOf(partial, conversationId, true)) }));
 		}
+	}
+	if (busy === undefined && deferredIdle.has(conversationId) && commitSeq === lastEntryCommit.get(conversationId)) {
+		busy = false;
+		deferredIdle.delete(conversationId);
 	}
 	const context = await contextOf(storage, conversationId, written);
 	const summary = { ...(queue === undefined ? {} : { queued: queue.length }), ...compaction, ...context };

@@ -5,6 +5,8 @@
  */
 import type { App } from "@pim/app/app";
 import type { Principal } from "@pim/contracts/identity";
+import type { TriggerSpec } from "@pim/triggers/spec";
+import { previewFirings } from "@pim/triggers/time";
 
 type Text = string | { en: string; [locale: string]: string };
 type Item = { title: string; detail?: string; time?: string; value?: number; max?: number };
@@ -14,10 +16,27 @@ export const WIDGETS: Record<string, { title: Text; empty: Text; description: st
 	"pim.schedule/upcoming": {
 		title: { en: "Coming up", es: "Próximamente" },
 		empty: { en: "Nothing scheduled. Ask for a reminder or a recurring check-in.", es: "Nada programado. Pide un recordatorio o un seguimiento periódico." },
-		description: "The next scheduled tasks in this space, soonest first, with when each runs.",
+		description: "The next timed and codemode triggers in this space, soonest first, with when each runs.",
 		async load(app, p) {
-			const next = (await app.schedules.list(p)).filter((s) => s.enabled && s.nextRunAt).sort((a, b) => a.nextRunAt!.getTime() - b.nextRunAt!.getTime()).slice(0, 5);
-			return { kind: "list", items: next.map((s) => ({ title: s.prompt.length > 120 ? `${s.prompt.slice(0, 119)}…` : s.prompt, time: s.nextRunAt!.toISOString() })) };
+			const rows = await app.db.owner(p.ownerId, async (tx) => (await tx.query("SELECT t.spec, c.wake_at FROM pim_app.triggers t LEFT JOIN pim_app.trigger_codemode_state c ON c.owner_id = t.owner_id AND c.trigger_id = t.id WHERE t.lifecycle = 'enabled' AND t.source IN ('time', 'codemode')")).rows);
+			const now = Date.now();
+			const upcoming: { title: string; at: number }[] = [];
+			for (const row of rows) {
+				const spec = row.spec as TriggerSpec;
+				let at: number | null = null;
+				if (spec.source.kind === "time") {
+					try {
+						at = previewFirings(spec.source, { now, count: 1 }).firings[0]?.at ?? null;
+					} catch {
+						at = null;
+					}
+				} else if (spec.source.kind === "codemode") {
+					at = row.wake_at ? new Date(row.wake_at as Date).getTime() : null;
+				}
+				if (at !== null && Number.isFinite(at)) upcoming.push({ title: spec.label, at });
+			}
+			upcoming.sort((a, b) => a.at - b.at);
+			return { kind: "list", items: upcoming.slice(0, 5).map((u) => ({ title: u.title.length > 120 ? `${u.title.slice(0, 119)}…` : u.title, time: new Date(u.at).toISOString() })) };
 		},
 	},
 	"pim.memory/recent": {

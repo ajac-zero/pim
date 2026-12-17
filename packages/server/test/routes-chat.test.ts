@@ -282,7 +282,7 @@ describe("chats and the account", () => {
 describe("usage and per-space limits", () => {
 	it("meters runs, refuses past the admin's limit for one person, and shows the day in the shape the usage screens read", async () => {
 		const set = (limits: unknown) => call(ada, "PUT", "/api/admin/accounts/bob/limits", { limits });
-		expect((await set({ dailyRuns: 1, sessions: 2 })).body.limits).toMatchObject({ dailyRuns: 1, sessions: 2, schedules: null });
+		expect((await set({ dailyRuns: 1, sessions: 2 })).body.limits).toMatchObject({ dailyRuns: 1, sessions: 2 });
 		expect((await set({ dailyRuns: -1 })).status).toBe(400);
 		expect((await call(bob, "PUT", "/api/admin/accounts/bob/limits", { limits: null })).status).toBe(403);
 		const chat = (await call(bob, "POST", "/api/sessions", { title: "one" })).body.id as string;
@@ -451,7 +451,7 @@ describe("the API's clients", () => {
 	});
 
 	it("shows a delivered run's chat and how it ended, a waiting one as pending, and the trigger's health", async () => {
-		const made = (await call(ada, "POST", "/api/triggers", { label: "Stream", instruction: "go", agentId: agent, source: { kind: "stream", command: "tail -f x" }, condition: { when: { op: "exists", path: ["n"] } }, destination: { type: "new_chat" } })).body;
+		const made = (await call(ada, "POST", "/api/triggers", { label: "Stream", instruction: "go", agentId: agent, source: { kind: "stream", command: "tail -f x" }, destination: { type: "new_chat" } })).body;
 		const owner = await ownerOf(ada);
 		await app.db.owner(owner, (tx) => tx.query("UPDATE pim_app.triggers SET lifecycle = 'enabled', health = 'gap', health_detail = 'lost_lines', last_observed_at = now(), failures = 2 WHERE id = $1", [made.id]));
 		const first = await app.triggers.fireOccurrence(owner, made.id, "computer:a", { source: "stream" });

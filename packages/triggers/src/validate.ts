@@ -5,7 +5,7 @@
  * so a field that would do nothing is never stored as if it did.
  */
 
-/** A trigger's definition, condition or observation that can't be taken as given. `path` names the field, such as `source.intervalMs`. */
+/** A trigger's definition or observation that can't be taken as given. `path` names the field, such as `source.intervalMs`. */
 export class TriggerValidationError extends Error {
 	readonly path: string;
 	constructor(path: string, message: string) {

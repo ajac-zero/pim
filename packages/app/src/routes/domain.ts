@@ -6,7 +6,7 @@ const int = (v: string | null, fallback: number) => (v === null ? fallback : Num
 const none = (): Reply => ({ status: 200, body: { ok: true } });
 
 /**
- * The `/api/*` surface over the domain services: agents, memory, schedules, triggers, providers, connectors, usage, apps,
+ * The `/api/*` surface over the domain services: agents, memory, triggers, providers, connectors, usage, apps,
  * circles and sharing, people, templates, and account export and deletion. Every handler is one bounded service call.
  */
 export const domainRoutes: Route[] = [
@@ -55,7 +55,7 @@ export const domainRoutes: Route[] = [
 	route("DELETE", "/api/agents/:id/publish", async ({ app, principal, params }) => (await app.sharing.unpublishTemplate(await principal(), params[0]!), none())),
 	route("PUT", "/api/admin/default-agent", async ({ app, principal, json }) => (await app.agents.setDefaultTemplate(await principal(), (await json()).templateId ?? null), none())),
 
-	// ---- memory, schedules ----
+	// ---- memory ----
 	route("GET", "/api/memory/log", async ({ app, principal, url }) => {
 		const p = await principal();
 		const scopes = url.searchParams.get("scope")?.split(",");
@@ -69,9 +69,6 @@ export const domainRoutes: Route[] = [
 	route("PUT", "/api/memory/log/:id", async ({ app, principal, params, json }) => (await app.memories.move(await principal(), params[0]!, String((await json()).scope ?? "")), none())),
 	route("DELETE", "/api/memory/log/:id", async ({ app, principal, params }) => (await app.memories.forget(await principal(), params[0]!), none())),
 	route("GET", "/api/memory/tree/:scope/:block", async ({ app, principal, params, url }) => ok(await app.memories.zoom(await principal(), params[1]!, int(url.searchParams.get("start"), 1), int(url.searchParams.get("count"), 40)))),
-	route("GET", "/api/schedules", async ({ app, principal }) => ok({ schedules: await app.schedules.list(await principal()) })),
-	route("POST", "/api/schedules", async ({ app, principal, json }) => ok({ id: await app.schedules.create(await principal(), (await json()) as never) }, 201)),
-	route("DELETE", "/api/schedules/:id", async ({ app, principal, params }) => (await app.schedules.remove(await principal(), params[0]!), none())),
 
 	// ---- triggers ----
 	route("GET", "/api/triggers", async ({ app, principal, url }) => ok({ triggers: await app.triggers.list(await principal(), { ...(url.searchParams.get("lifecycle") ? { lifecycle: url.searchParams.get("lifecycle")! } : {}), limit: int(url.searchParams.get("limit"), 20) }) })),

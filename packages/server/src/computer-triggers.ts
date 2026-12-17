@@ -10,7 +10,6 @@ import type { App } from "@pim/app/app";
 import { type ComputerTriggersHost, TRIGGERS_ENVELOPE } from "@pim/app/relay";
 import { runsOnComputer, type TriggerHealth, type TriggerSpec } from "@pim/triggers/spec";
 import { RETRY_AFTER_MS } from "@pim/app/triggers";
-import { evaluate } from "@pim/triggers/condition";
 import { type FiringEvidence, firingText } from "@pim/triggers/firing-text";
 import type { JsonValue } from "@pim/triggers/validate";
 import type { Principal } from "@pim/contracts/identity";
@@ -267,8 +266,7 @@ export async function resolveTriggerComputer(app: App, ownerId: string, target =
 
 /**
  * Lets one trigger use an Outpost, for exactly the source it has now: the grant keeps the digest of that source's configuration, so any change of what
- * runs or how often needs a grant again. It is the person's own act (`trigger:computer`); an agent can't make it. A `file` source can be granted, but nothing on a
- * computer observes files yet, so it is never sent to one.
+ * runs or how often needs a grant again. It is the person's own act (`trigger:computer`); an agent can't make it.
  */
 export async function grantComputerTrigger(app: App, p: Principal, triggerId: string, computerId = ""): Promise<void> {
 	await app.identity.authz.enforce(p, "trigger:computer");
@@ -308,12 +306,11 @@ const checkpointOf = (value: unknown): { position: number; cursor: string | null
 
 /**
  * What a computer observed reaches the trigger's chat, once per event: its grant, its generation and its source are checked again here, so a revoked or changed
- * trigger takes nothing at once, before the next reconcile stops its observer. The trigger's condition reads what was observed (a poll fires on an edge, a stream on
- * each line that matches) and what it remembers is kept with the trigger. The occurrence says why it fired and when, never what was observed.
+ * trigger takes nothing at once, before the next reconcile stops its observer. Every observation fires the trigger. The occurrence says why it fired and when, never what was observed.
  */
 
 async function fireComputerEvent(app: App, ownerId: string, computerId: string, event: { triggerId: string; generation: number; eventId: string; observedAt: number; data: JsonValue; gap: boolean; checkpoint: { position: number; cursor: string | null } | null }): Promise<{ result: "accepted" | "duplicate" | "rejected" | "deferred"; reason?: string; retryAfterMs?: number }> {
-	const row = await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT t.lifecycle, t.spec, t.updated_at, t.condition_state, t.last_observed_at, t.retry_after, g.config_hash FROM pim_app.triggers t LEFT JOIN pim_app.trigger_computer_grants g ON g.trigger_id = t.id AND g.computer_id = $2 AND g.revoked_at IS NULL WHERE t.id = $1 AND t.lifecycle <> 'deleted'", [event.triggerId, computerId])).rows[0]);
+	const row = await app.db.owner(ownerId, async (tx) => (await tx.query("SELECT t.lifecycle, t.spec, t.updated_at, t.last_observed_at, t.retry_after, g.config_hash FROM pim_app.triggers t LEFT JOIN pim_app.trigger_computer_grants g ON g.trigger_id = t.id AND g.computer_id = $2 AND g.revoked_at IS NULL WHERE t.id = $1 AND t.lifecycle <> 'deleted'", [event.triggerId, computerId])).rows[0]);
 	if (!row) return { result: "rejected", reason: "not_found" };
 	const spec = row.spec as TriggerSpec;
 	const source = spec.source;
@@ -330,17 +327,6 @@ async function fireComputerEvent(app: App, ownerId: string, computerId: string, 
 	// A source that reports a state (a poll) refuses an observation no newer than the last one it gave.
 	const last = row.last_observed_at ? (row.last_observed_at as Date).getTime() : null;
 	if (source.kind === "poll" && last !== null && event.observedAt <= last) return { result: "rejected", reason: "out_of_order" };
-	let advanced: string | undefined;
-	if (spec.condition) {
-		const evaluation = evaluate(spec.condition, source.kind === "poll" ? "edge" : "filter", (row.condition_state ?? null) as never, { value: event.data, observedAt: event.observedAt, gap: event.gap }, now);
-		if (!evaluation.fire) {
-			await app.db.owner(ownerId, (tx) => tx.query("UPDATE pim_app.triggers SET condition_state = $2 WHERE id = $1", [event.triggerId, JSON.stringify(evaluation.state)]));
-			await app.triggers.noteObservation(ownerId, event.triggerId, "observed", new Date(event.observedAt));
-			return (await keep(), { result: "accepted", reason: "condition_not_met" });
-		}
-		// The condition's state moves only with an observation the trigger has room for: one that is deferred is offered again and read again.
-		advanced = JSON.stringify(evaluation.state);
-	}
 	let taken: Awaited<ReturnType<App["triggers"]["fireOccurrence"]>>;
 	try {
 		const evidence: FiringEvidence = { kind: "computer_event", triggerId: event.triggerId, label: spec.label, source: source.kind, eventId: event.eventId, observedAt: event.observedAt };
@@ -353,7 +339,6 @@ async function fireComputerEvent(app: App, ownerId: string, computerId: string, 
 	if (taken === "full") return { result: "deferred", reason: "backpressure", retryAfterMs: RETRY_AFTER_MS };
 	// Its agent or chat is gone: the run is recorded as failed and the trigger's health says why, so the source is told it is not wanted.
 	if (taken === "failed") return { result: "rejected", reason: "configuration_error" };
-	if (advanced !== undefined) await app.db.owner(ownerId, (tx) => tx.query("UPDATE pim_app.triggers SET condition_state = $2 WHERE id = $1", [event.triggerId, advanced]));
 	await app.triggers.noteObservation(ownerId, event.triggerId, "observed", new Date(event.observedAt));
 	await keep();
 	// A process's exit is its only event: the trigger ends with it.

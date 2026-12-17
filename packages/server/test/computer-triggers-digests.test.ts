@@ -14,7 +14,6 @@ describe("the digests of a computer trigger", () => {
 			{ kind: "stream", command: "tail -F log | jq -c .", cwd: null },
 			{ kind: "poll", command: "./price.sh", cwd: "/srv", intervalMs: 300_000, deadlineMs: 30_000 },
 			{ kind: "process", handle: "proc-1", expiresAt: Date.UTC(2026, 10, 7) + 3_600_000 },
-			{ kind: "file", path: "/home/ada/inbox", events: ["created", "deleted"], recursive: true },
 		];
 		for (const source of sources) expect(sourceConfigHash(source)).toBe(hostConfigHash(source));
 		const binding = triggersBinding(TOKEN)!;

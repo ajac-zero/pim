@@ -6,7 +6,7 @@ export { LiveRelayDO } from "./do/live-relay.ts";
 export { MaintenanceDO } from "./do/maintenance.ts";
 export { RunnerDO } from "./do/runner.ts";
 export { R2ObjectStore } from "./r2-objects.ts";
-export { createWorkerCodemodeSandbox, PimCodemodeSandboxDO } from "./codemode.ts";
+export { createWorkerCodemodeSandbox } from "./codemode.ts";
 export { workerFetch } from "./fetch.ts";
 export type { WorkerEnv } from "./env.ts";
 

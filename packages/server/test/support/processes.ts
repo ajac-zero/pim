@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import S3rver from "s3rver";
+import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { startProcess, type Process } from "../../src/main.ts";
 import type { Hooks } from "../../src/roles.ts";
 import { freePort, type Nats, type Stack } from "./stack.ts";
@@ -44,6 +45,8 @@ export function envFor(d: Deployment, role: "gate" | "live" | "runner" | "forge"
 	};
 }
 
-export const start = (d: Deployment, role: Parameters<typeof envFor>[1], hooks: Hooks = {}, extra: Record<string, string> = {}): Promise<Process> => startProcess(role, envFor(d, role, extra), hooks);
+export const start = (d: Deployment, role: Parameters<typeof envFor>[1], hooks: Hooks = {}, extra: Record<string, string> = {}): Promise<Process> =>
+	// Production runs codemode on sandboxd (`PIM_SANDBOXD_URL`); tests inject pi-codemode's own QuickJS sandbox through the host's injection hook, unless the caller supplied one.
+	startProcess(role, envFor(d, role, extra), { codemodeSandbox: new CodemodeSandbox({ memoryLimitBytes: 128 * 1024 * 1024 }), ...hooks });
 
 export const base = (p: Process) => `http://127.0.0.1:${p.host.port}`;

@@ -260,7 +260,7 @@ describe("usage", () => {
 });
 
 describe("connectors", () => {
-	const spec = (agentId: string, connectorId: string, event: string) => ({ version: 1, owningAgentId: agentId, originChatId: "api", label: "On event", instruction: "handle it", source: { kind: "connector_event", connectorId, event, arguments: {} }, condition: null, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null });
+	const spec = (agentId: string, connectorId: string, event: string) => ({ version: 1, owningAgentId: agentId, originChatId: "api", label: "On event", instruction: "handle it", source: { kind: "connector_event", connectorId, event, arguments: {} }, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null });
 
 	it("keeps discovered tools off until enabled, and fires triggers from signed webhooks once per delivery", async () => {
 		const u = await mk("conn");
@@ -302,18 +302,18 @@ describe("connectors", () => {
 		expect(fire).toHaveLength(1);
 		expect(fire[0].payload).toMatchObject({ text: expect.stringContaining("[Connector event] issue.created\nhandle it"), trigger: trigger.id });
 
-		// A watch's delivery fires only the trigger of its own subscription, and a trigger's condition decides whether an event fires it.
+		// A watch's delivery fires only the trigger of its own subscription: another watch of the same event takes nothing from it.
 		const second = await app.triggers.create(u.principal, { spec: { ...spec(agent.id, connector.id, "issue.created"), label: "Other repo" } });
 		await app.triggers.setLifecycle(u.principal, second.id, "enabled");
 		expect(await app.triggers.fireConnectorEvent(o, connector.id, "issue.created", { id: 8 }, "w-1", trigger.id)).toBe(1);
 		expect((await app.triggers.runs(u.principal, second.id)).length).toBe(0);
-		const filtered = await app.triggers.create(u.principal, { spec: { ...spec(agent.id, connector.id, "issue.filtered"), condition: { when: { op: "compare", path: ["priority"], cmp: "gt", value: 2 } } } });
-		await app.triggers.setLifecycle(u.principal, filtered.id, "enabled");
-		expect(await app.triggers.fireConnectorEvent(o, connector.id, "issue.filtered", { priority: 1 }, "f-1")).toBe(0);
+		const other = await app.triggers.create(u.principal, { spec: spec(agent.id, connector.id, "issue.filtered") });
+		await app.triggers.setLifecycle(u.principal, other.id, "enabled");
+		expect(await app.triggers.fireConnectorEvent(o, connector.id, "issue.filtered", { priority: 1 }, "f-1")).toBe(1);
 		expect(await app.triggers.fireConnectorEvent(o, connector.id, "issue.filtered", { priority: 3 }, "f-2")).toBe(1);
-		expect((await app.triggers.runs(u.principal, filtered.id)).length).toBe(1);
+		expect((await app.triggers.runs(u.principal, other.id)).length).toBe(2);
 		await app.triggers.setLifecycle(u.principal, second.id, "paused");
-		await app.triggers.setLifecycle(u.principal, filtered.id, "paused");
+		await app.triggers.setLifecycle(u.principal, other.id, "paused");
 
 		// A paused trigger and a suspended owner receive nothing.
 		await app.triggers.setLifecycle(u.principal, trigger.id, "paused");
@@ -354,17 +354,17 @@ describe("API clients on another site", () => {
 });
 
 describe("triggers", () => {
-	const cron = (agentId: string, expression = "0 * * * *") => ({ version: 1, owningAgentId: agentId, originChatId: "api", label: "Hourly", instruction: "check in", source: { kind: "time", schedule: "cron", expression, timeZone: "UTC" }, condition: null, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null });
+	const cron = (agentId: string, expression = "0 * * * *") => ({ version: 1, owningAgentId: agentId, originChatId: "api", label: "Hourly", instruction: "check in", source: { kind: "time", schedule: "cron", expression, timeZone: "UTC" }, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null });
 
-	it("dry-runs a trigger before it exists: what blocks it, and what its condition says of each sample", async () => {
+	it("dry-runs a trigger before it exists: what blocks it, and whether each sample would fire it", async () => {
 		const u = await mk("dry");
 		const agent = await app.agents.create(u.principal, { name: "Watcher" });
-		const poll = { ...cron(agent.id), source: { kind: "poll", command: "price-check", intervalMs: 300_000 }, condition: { when: { op: "compare", path: ["price"], cmp: "lt", value: 500 } } };
+		const poll = { ...cron(agent.id), source: { kind: "poll", command: "price-check", intervalMs: 300_000 } };
 		const run = (await app.triggers.test(u.principal, null, { spec: poll, samples: [{ value: { price: 600 } }, { value: { price: 400 } }, { value: { price: 300 } }, { value: { other: 1 } }] })) as any;
 		expect(run).toMatchObject({ dryRun: true, valid: true, sourceKind: "poll", blockers: ["grant_required"], grant: { required: true, state: "missing" } });
-		// It fires when the price falls below 500, not again while it stays there, and a sample without the field reads as such.
-		expect(run.evaluations.map((e: any) => [e.truth, e.fires])).toEqual([["false", false], ["true", true], ["true", false], ["unknown", false]]);
-		expect(run.evaluations[3].fields).toEqual([{ path: ["price"], present: false }]);
+		// Every observation fires the trigger: there is no condition to filter by, and a sample's values are never in the answer.
+		expect(run.evaluations.map((e: any) => [e.truth, e.fires])).toEqual([["true", true], ["true", true], ["true", true], ["true", true]]);
+		expect(run.evaluations[3].fields).toEqual([]);
 		expect(JSON.stringify(run)).not.toContain("600");
 		await expect(app.triggers.test(u.principal, null, { spec: { ...poll, version: 9 } })).rejects.toMatchObject({ status: 400 });
 		await expect(app.triggers.test(u.principal, null, {})).rejects.toMatchObject({ status: 400 });
@@ -409,7 +409,7 @@ describe("triggers", () => {
 	it("runs a trigger one turn at a time, holds at most maxPendingEvents firings behind it, drops the rest, and makes a trigger once for one Idempotency key", async () => {
 		const u = await mk("trigq");
 		const agent = await app.agents.create(u.principal, { name: "Queue" });
-		const spec = { version: 1, owningAgentId: agent.id, originChatId: "api", label: "Events", instruction: "look", source: { kind: "connector_event", connectorId: "c1", event: "ticket", arguments: {} }, condition: null, destination: { type: "new_chat" }, delivery: { maxPendingEvents: 1 }, authorizationRef: null };
+		const spec = { version: 1, owningAgentId: agent.id, originChatId: "api", label: "Events", instruction: "look", source: { kind: "connector_event", connectorId: "c1", event: "ticket", arguments: {} }, destination: { type: "new_chat" }, delivery: { maxPendingEvents: 1 }, authorizationRef: null };
 		const t = await app.triggers.create(u.principal, { spec, key: "k1" });
 		expect((await app.triggers.create(u.principal, { spec, key: "k1" })).id).toBe(t.id); // the same key and request: the trigger made the first time
 		await expect(app.triggers.create(u.principal, { spec: { ...spec, label: "Other" }, key: "k1" })).rejects.toMatchObject({ code: "idempotency_conflict" });
@@ -443,13 +443,13 @@ describe("triggers", () => {
 		const u = await mk("trigreset");
 		const o = u.account.ownerId;
 		const agent = await app.agents.create(u.principal, { name: "Resetter" });
-		const poll = { ...cron(agent.id), source: { kind: "poll", command: "price-check", intervalMs: 300_000 }, condition: { when: { op: "compare", path: ["price"], cmp: "lt", value: 500 } } };
+		const poll = { ...cron(agent.id), source: { kind: "poll", command: "price-check", intervalMs: 300_000 } };
 		const t = await app.triggers.create(u.principal, { spec: poll });
 		const state = async () => (await app.db.owner(o, async (tx) => (await tx.query("SELECT checkpoint, last_observed_at FROM pim_app.triggers WHERE id = $1", [t.id])).rows[0])) as { checkpoint: unknown; last_observed_at: Date | null };
 		const remember = () => app.db.owner(o, (tx) => tx.query("UPDATE pim_app.triggers SET checkpoint = '{\"position\":4,\"cursor\":null}', last_observed_at = now() WHERE id = $1", [t.id]));
 		await remember();
-		// A changed threshold keeps the source's place; a changed command loses it.
-		await app.triggers.update(u.principal, t.id, { spec: { ...poll, condition: { when: { op: "compare", path: ["price"], cmp: "lt", value: 400 } } } });
+		// A changed instruction keeps the source's place; a changed command loses it.
+		await app.triggers.update(u.principal, t.id, { spec: { ...poll, instruction: "check again" } });
 		expect(await state()).toMatchObject({ checkpoint: { position: 4 } });
 		await remember();
 		await app.triggers.update(u.principal, t.id, { spec: { ...poll, source: { ...poll.source, command: "other-check" } } });
@@ -468,10 +468,7 @@ describe("triggers", () => {
 	it("needs a computer grant for a computer trigger, and a paired computer for the grant", async () => {
 		const u = await mk("trigc");
 		const agent = await app.agents.create(u.principal, { name: "Watcher" });
-		const file = { version: 1, owningAgentId: agent.id, originChatId: "api", label: "Watch", instruction: "look", source: { kind: "file", path: "/home/me/notes.md", events: ["modified"], recursive: false }, condition: null, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null };
-		// Nothing observes files yet: it is a draft until something does, however it is granted.
-		await expect(app.triggers.setLifecycle(u.principal, (await app.triggers.create(u.principal, { spec: file })).id, "enabled")).rejects.toMatchObject({ code: "source_not_wired" });
-		const watch = { ...file, source: { kind: "stream", command: "tail -f /home/me/notes.md" } };
+		const watch = { version: 1, owningAgentId: agent.id, originChatId: "api", label: "Watch", instruction: "look", source: { kind: "stream", command: "tail -f /home/me/notes.md" }, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null };
 		const t = await app.triggers.create(u.principal, { spec: watch });
 		await expect(app.triggers.setLifecycle(u.principal, t.id, "enabled")).rejects.toMatchObject({ name: "CapabilityUnavailableError" }); // no grant
 		await expect(app.triggers.grantComputer(u.principal, t.id, "pc_none")).rejects.toMatchObject({ name: "CapabilityUnavailableError" }); // nothing paired
@@ -482,7 +479,7 @@ describe("triggers", () => {
 		expect((await app.triggers.get(u.principal, t.id)).lifecycle).toBe("paused");
 		// A guest may not make computer triggers at all.
 		await app.identity.setRole(admin.principal, u.account.ownerId, "guest");
-		await expect(app.triggers.create(u.principal, { spec: file })).rejects.toMatchObject({ reason: "guest" });
+		await expect(app.triggers.create(u.principal, { spec: watch })).rejects.toMatchObject({ reason: "guest" });
 	});
 });
 

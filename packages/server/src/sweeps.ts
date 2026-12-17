@@ -150,22 +150,6 @@ export async function sweepErasures(app: App, pool: Pool, objects: ObjectStore, 
 }
 
 /**
- * Fires the schedules that are due, owner by owner. `schedule_wakeups` holds each owner's next moment, so an owner with nothing due costs nothing.
- * A failing owner does not hold up the others. Returns how many schedules fired.
- */
-export async function tickSchedules(app: App, now = new Date()): Promise<number> {
-	let fired = 0;
-	for (const owner of await app.schedules.dueOwners(now)) {
-		try {
-			fired += (await app.schedules.tick(owner, now)).fired;
-		} catch (error) {
-			console.error("schedule tick", owner, error);
-		}
-	}
-	return fired;
-}
-
-/**
  * Fires the time triggers that are due, for each owner who has one switched on, and hands on what waited behind a trigger's running turn. Which owners those are is read across owners (`pim.scope = 'all'`,
  * migration 0623); what fires, and when, is the owner's own. Returns how many triggers fired.
  */

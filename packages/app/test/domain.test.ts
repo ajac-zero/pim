@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CommandSubmission } from "@pim/contracts/runtime-seam";
 import { OwnerId, type Principal } from "@pim/contracts/identity";
-import { FIRE_GRACE_MS, nextCron } from "../src/schedules.ts";
 import { fixture, member } from "./support/fixture.ts";
 
 let f: Awaited<ReturnType<typeof fixture>>;
@@ -158,15 +157,13 @@ describe("withdrawing what hangs on a chat", () => {
 		expect((await f.app.conversations.claim(owner(), "r", 500)).filter((c) => c.publicChatId === chat).map((c) => [c.commandId, c.kind, c.payload.approved])).toEqual([[`approval:${approval}`, "approval_decision", false], ["stop-1", "abort", undefined]]);
 	});
 
-	it("ends with a deleted chat its run, approvals, tasks, schedules and watches that deliver to it, and keeps the ones that start new chats", async () => {
+	it("ends with a deleted chat its run, approvals, tasks and watches that deliver to it, and keeps the ones that start new chats", async () => {
 		const chat = await f.app.conversations.create(u.principal, {});
 		await f.app.conversations.admit(u.principal, { commandId: "unread", kind: "user_message", chatId: chat, payload: { text: "hello" } });
 		const approval = await waitOn(chat, 9);
 		const task = await f.app.conversations.admit(u.principal, { commandId: "del-task", kind: "delegate", chatId: chat, payload: { title: "research" } });
 		const taskApproval = await waitOn(task.chatId!, 3);
-		const here = await f.app.schedules.create(u.principal, { kind: "cron", spec: "0 * * * *", prompt: "here", target: "same_chat", chatId: chat });
-		const elsewhere = await f.app.schedules.create(u.principal, { kind: "cron", spec: "0 * * * *", prompt: "new", target: "new_chat" });
-		const spec = (destination: unknown) => ({ version: 1, owningAgentId: "dev", originChatId: chat, label: "On event", instruction: "handle it", source: { kind: "time", schedule: "cron", expression: "0 * * * *", timeZone: "UTC" }, condition: null, destination, delivery: {}, authorizationRef: null });
+		const spec = (destination: unknown) => ({ version: 1, owningAgentId: "dev", originChatId: chat, label: "On event", instruction: "handle it", source: { kind: "time", schedule: "cron", expression: "0 * * * *", timeZone: "UTC" }, destination, delivery: {}, authorizationRef: null });
 		const bound = await f.app.triggers.create(u.principal, { spec: spec({ type: "existing_chat", chatId: chat }) });
 		const free = await f.app.triggers.create(u.principal, { spec: spec({ type: "new_chat" }) });
 
@@ -176,8 +173,6 @@ describe("withdrawing what hangs on a chat", () => {
 		expect(await f.app.approvals.state(owner(), approval)).toBe("denied");
 		expect(await f.app.approvals.state(owner(), taskApproval)).toBe("denied");
 		expect((await f.app.conversations.task(owner(), task.result!.taskId as string)).status).toBe("canceled");
-		expect((await rows("SELECT id FROM pim_app.schedules")).map((r) => r.id)).toEqual(expect.arrayContaining([elsewhere]));
-		expect((await rows("SELECT id FROM pim_app.schedules")).map((r) => r.id)).not.toContain(here);
 		expect((await rows("SELECT id, lifecycle FROM pim_app.triggers WHERE id = ANY($1)", [bound.id, free.id])).map((r) => [r.id === bound.id, r.lifecycle]).sort()).toEqual([[false, "draft"], [true, "deleted"]]);
 		// Messages not read yet are dropped, and the run in the chat and in its task's chat is aborted.
 		const sent = (await f.app.conversations.claim(owner(), "r2", 500)).filter((c) => [chat, task.chatId].includes(c.publicChatId));
@@ -186,7 +181,7 @@ describe("withdrawing what hangs on a chat", () => {
 		expect((await f.app.conversations.pending(owner(), chat)).find((c) => c.commandId === "unread")?.state).toBe("rejected");
 	});
 
-	it("puts a finished task back to work when a schedule or an event wakes its chat, so its next answer reaches the agent that asked", async () => {
+	it("puts a finished task back to work when a trigger wakes its chat, so its next answer reaches the agent that asked", async () => {
 		const chat = await f.app.conversations.create(u.principal, {});
 		const task = await f.app.conversations.admit(u.principal, { commandId: "wake-task", kind: "delegate", chatId: chat, payload: { title: "watch" } });
 		const taskId = task.result!.taskId as string;
@@ -226,55 +221,6 @@ describe("memories", () => {
 		expect((await f.app.memories.recall(u.principal, ["everyone"], "oat")).map((m) => m.id)).toEqual([a]);
 		await f.app.memories.forget(u.principal, a);
 		expect(await f.app.memories.recall(u.principal, ["everyone"], "oat")).toEqual([]);
-	});
-});
-
-describe("schedules", () => {
-	it("computes cron occurrences in UTC", () => {
-		expect(nextCron("*/15 9 * * 1-5", new Date("2026-11-16T09:50:00Z"))?.toISOString()).toBe("2026-11-17T09:00:00.000Z");
-		expect(nextCron("30 2 29 2 *", new Date("2026-03-01T00:00:00Z"))?.toISOString()).toBe("2028-02-29T02:30:00.000Z");
-	});
-
-	it("fires only the latest in-grace occurrence after downtime and records the rest as missed, once", async () => {
-		const t0 = new Date("2026-11-16T00:00:00Z");
-		const id = await f.app.schedules.create(u.principal, { kind: "cron", spec: "0 * * * *", prompt: "hourly check", now: t0, target: "new_chat" });
-		// The system was down for ten hours; it comes back two minutes after the 10:00 occurrence.
-		const back = new Date("2026-11-16T10:02:00Z");
-		expect(await f.app.schedules.dueOwners(back)).toContain(owner());
-		const [a, b] = await Promise.all([f.app.schedules.tick(owner(), back), f.app.schedules.tick(owner(), back)]);
-		expect(a.fired + b.fired).toBe(1);
-		const runs = await f.app.schedules.runs(owner(), id);
-		expect(runs.filter((r) => r.outcome === "fired").map((r) => r.occurrence.toISOString())).toEqual(["2026-11-16T10:00:00.000Z"]);
-		expect(runs.filter((r) => r.outcome === "missed")).toHaveLength(9); // 01:00 .. 09:00
-		const commands = await f.db.owner(owner(), (tx) => tx.query("SELECT command_id FROM pim_app.accepted_commands WHERE command_id LIKE $1", [`sched:${id}:%`]));
-		expect(commands.rowCount).toBe(1);
-		expect((await f.app.schedules.tick(owner(), back))).toEqual({ fired: 0, missed: 0 });
-		// Past the grace window nothing fires at all, and the schedule moves on.
-		const late = new Date(new Date("2026-11-16T12:00:00Z").getTime() + FIRE_GRACE_MS + 60_000);
-		expect(await f.app.schedules.tick(owner(), late)).toEqual({ fired: 0, missed: 2 });
-	});
-
-	it("wakes its agent with the schedule's label and id, makes one schedule for one call, and lists the label", async () => {
-		const t0 = new Date("2026-11-16T00:00:00Z");
-		const made = { kind: "cron" as const, spec: "0 9 * * *", prompt: "Brief me", label: "Morning brief", now: t0, target: "new_chat" as const, key: "call-1" };
-		const id = await f.app.schedules.create(u.principal, made);
-		expect(await f.app.schedules.create(u.principal, made)).toBe(id);
-		expect((await f.app.schedules.list(u.principal)).filter((s) => s.id === id)).toMatchObject([{ label: "Morning brief", prompt: "Brief me" }]);
-		await f.app.schedules.tick(owner(), new Date("2026-11-16T09:01:00Z"));
-		const fired = await f.db.owner(owner(), (tx) => tx.query("SELECT payload->>'text' AS text, public_chat_id FROM pim_app.accepted_commands WHERE command_id LIKE $1", [`sched:${id}:%`]));
-		expect(fired.rows[0].text).toBe(`[Scheduled task "Morning brief" ${id}] Brief me`);
-		// Its chat is titled with the label.
-		expect((await f.db.owner(owner(), (tx) => tx.query("SELECT title FROM pim_app.conversations WHERE public_chat_id = $1", [fired.rows[0].public_chat_id]))).rows[0].title).toBe("Morning brief");
-	});
-
-	it("records a one-shot that was missed, and stops a suspended owner's schedules", async () => {
-		const id = await f.app.schedules.create(u.principal, { kind: "at", spec: "2026-11-01T08:00:00Z", prompt: "once", now: new Date("2026-10-30T00:00:00Z") });
-		expect(await f.app.schedules.tick(owner(), new Date("2026-11-16T00:00:00Z"))).toEqual({ fired: 0, missed: 1 });
-		expect((await f.app.schedules.runs(owner(), id)).map((r) => r.outcome)).toEqual(["missed"]);
-		const v = await member(f.app, f.admin.principal, "vic");
-		await f.app.schedules.create(v.principal, { kind: "delay", spec: "1000", prompt: "soon", now: new Date("2026-11-16T00:00:00Z") });
-		await f.app.identity.setStatus(f.admin.principal, v.account.ownerId, "suspended");
-		expect(await f.app.schedules.tick(v.account.ownerId, new Date("2026-11-16T00:00:02Z"))).toEqual({ fired: 0, missed: 0 });
 	});
 });
 

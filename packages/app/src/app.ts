@@ -25,7 +25,6 @@ import type { EnvelopeCrypto, ObjectStore } from "@pim/contracts/platform";
 import { randomBytes } from "node:crypto";
 import { Objects } from "./objects.ts";
 import { Relay } from "./relay.ts";
-import { Schedules } from "./schedules.ts";
 import { SignIn } from "./signin.ts";
 
 /** The application's services, built once over one database and one object store. Optional parts (a computer, a coding pool) are simply absent. */
@@ -33,7 +32,6 @@ export class App {
 	readonly identity: Identity;
 	readonly conversations: Conversations;
 	readonly memories: Memories;
-	readonly schedules: Schedules;
 	readonly operations: Operations;
 	readonly approvals: Approvals;
 	readonly objects: Objects;
@@ -57,12 +55,11 @@ export class App {
 	readonly limits: RateLimits;
 	readonly crypto: EnvelopeCrypto;
 	/**
-	 * Makes chats, schedules and runs count against per-space limits. It needs `pim_app.usage_days` (migration 0621 of the server's band), so it is
+	 * Makes chats and runs count against per-space limits. It needs `pim_app.usage_days` (migration 0621 of the server's band), so it is
 	 * the deployed processes' wiring, not the constructor's: the services alone work on the application's own migrations.
 	 */
 	limitSpaces(): this {
 		this.conversations.quota = this.quota;
-		this.schedules.quota = this.quota;
 		return this;
 	}
 
@@ -73,7 +70,6 @@ export class App {
 		this.identity = new Identity(db, opts.env ? () => opts.env! : undefined);
 		this.conversations = new Conversations(db);
 		this.memories = new Memories(db);
-		this.schedules = new Schedules(db, this.conversations);
 		this.operations = new Operations(db);
 		this.approvals = new Approvals(db);
 		this.objects = new Objects(db, store, opts);

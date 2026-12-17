@@ -4,8 +4,7 @@ import { selectDueFiring } from "@pim/triggers/time";
 
 /**
  * The earliest moment pending time-based work is due, as an epoch ms, or null when nothing
- * is scheduled: the next schedule per owner, each enabled time trigger's next firing
- * (computed from its spec and watermark), a codemode trigger's next wake, a process trigger's expiry, the next held retry,
+ * is scheduled: each enabled time trigger's next firing (computed from its spec and watermark), a codemode trigger's next wake, a process trigger's expiry, the next held retry,
  * the next pending approval's expiry, the next watch grant's renewal deadline, an erasure
  * to retry, the next queued device alert to send, and a reply still to be seen committed.
  *
@@ -28,7 +27,6 @@ export async function nextMaintenanceDueAt(
 		const scalars = (
 			await client.query(
 				`SELECT
-					(SELECT min(next_at) FROM pim_app.schedule_wakeups) AS schedule_at,
 					(SELECT min(resume_at) FROM pim_app.held_retries WHERE done_at IS NULL) AS retry_at,
 					(SELECT min(expires_at) FROM pim_app.approvals WHERE state = 'waiting' AND expires_at IS NOT NULL) AS approval_at,
 					(SELECT min(renew_before) FROM pim_app.watch_subscriptions WHERE status = 'active' AND renew_before IS NOT NULL) AS renew_at,
@@ -44,7 +42,6 @@ export async function nextMaintenanceDueAt(
 			const ms = v instanceof Date ? v.getTime() : typeof v === "string" || typeof v === "number" ? Number(v) : NaN;
 			if (Number.isFinite(ms)) due.push(ms);
 		};
-		at(scalars.schedule_at);
 		at(scalars.retry_at);
 		at(scalars.approval_at);
 		if (scalars.renew_at instanceof Date) due.push(scalars.renew_at.getTime() - (options.renewMarginMs ?? 10 * 60_000));

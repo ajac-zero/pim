@@ -463,7 +463,10 @@ suite("workerd end-to-end conformance", () => {
 
 		const chatsBefore = Number((await admin!.query<{ n: string }>("SELECT count(*) AS n FROM pim_app.conversations WHERE owner_id = $1", [ownerId])).rows[0]!.n);
 		const principal = { kind: "user", ownerId: ownerId as never, role: "admin", sessionId: "e2e" } as never;
-		const scheduleId = await harnessApp!.schedules.create(principal, { kind: "delay", spec: "2000", prompt: "E2E maintenance ping" });
+		const agent = await harnessApp!.agents.create(principal, { name: "E2E maintenance" });
+		const trigger = await harnessApp!.triggers.create(principal, { spec: { version: 1, owningAgentId: agent.id, originChatId: "api", label: "E2E maintenance ping", instruction: "E2E maintenance ping", source: { kind: "time", schedule: "once", at: Date.now() + 2_000 }, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null } });
+		await harnessApp!.triggers.setLifecycle(principal, trigger.id, "enabled");
+		const scheduleId = trigger.id;
 		const before = Date.now();
 		const armed = await wake("/wake");
 		expect(armed.nextDueAt).not.toBeNull();
@@ -476,12 +479,12 @@ suite("workerd end-to-end conformance", () => {
 		}, 60_000);
 		expect(fired.lastPass!.admitted).toBeGreaterThan(0);
 
-		// The schedule fired into a new chat (the maintenance pass wakes the Runner), and the one-shot schedule is spent.
-		await poll("the fired schedule's chat", async () => {
+		// The trigger fired into a new chat (the maintenance pass wakes the Runner), and the one-shot trigger is spent.
+		await poll("the fired trigger's chat", async () => {
 			const count = Number((await admin!.query<{ n: string }>("SELECT count(*) AS n FROM pim_app.conversations WHERE owner_id = $1", [ownerId])).rows[0]!.n);
 			return count > chatsBefore ? count : undefined;
 		}, 30_000);
-		const spent = (await admin!.query<{ next_run_at: string | null }>("SELECT next_run_at FROM pim_app.schedules WHERE owner_id = $1 AND id = $2", [ownerId, scheduleId])).rows[0];
-		expect(spent?.next_run_at).toBeNull();
+		const spent = (await admin!.query<{ lifecycle: string }>("SELECT lifecycle FROM pim_app.triggers WHERE owner_id = $1 AND id = $2", [ownerId, scheduleId])).rows[0];
+		expect(spent?.lifecycle).toBe("ended");
 	}, 180_000);
 });

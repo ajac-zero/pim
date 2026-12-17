@@ -12,14 +12,16 @@ export interface WorkerEnv {
 	readonly LIVE_RELAY?: WorkerDONamespace;
 	readonly MAINTENANCE?: WorkerDONamespace;
 	readonly RUNNER?: WorkerDONamespace;
-	/** The codemode sandbox Durable Objects, bound to a separately deployed Worker (`script_name` in `wrangler.jsonc`) so scripts run off the Runner's thread. Unbound, codemode runs inline in the Runner. */
-	readonly CODEMODE_SANDBOX?: WorkerDONamespace;
 	readonly OBJECTS?: R2BucketLike;
 	readonly DB?: HyperdriveLike;
 	/** This Worker itself, as a service binding: how a Durable Object reaches the Gate isolate's sayings endpoint. */
 	readonly SELF?: { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
 	readonly PIM_PUBLIC_URL?: string;
 	readonly PIM_DATABASE_URL?: string;
+	/** The sandboxd sidecar codemode scripts run on (`services/sandboxd`); unset, codemode cannot run. */
+	readonly PIM_SANDBOXD_URL?: string;
+	/** The shared secret for that sidecar, when it requires one. */
+	readonly PIM_SANDBOXD_SECRET?: string;
 	readonly PIM_INGRESS_SECRET?: string;
 	readonly PIM_S3_ENDPOINT?: string;
 	readonly PIM_S3_BUCKET?: string;

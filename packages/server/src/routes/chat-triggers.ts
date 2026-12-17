@@ -1,5 +1,5 @@
 /**
- * `/api/triggers` as the triggers screen reads it: a trigger's own fields (agent, label, instruction, source, condition, destination), the
+ * `/api/triggers` as the triggers screen reads it: a trigger's own fields (agent, label, instruction, source, destination), the
  * revision it is changed at, what it can do on this Pim, and its runs. V2 keeps a trigger as a validated spec with a lifecycle; this puts the
  * app's flat shape over it, and `If-Match` over the time it last changed, so a change made on a stale screen is refused, not applied.
  */
@@ -29,17 +29,16 @@ export async function contextOf(tx: Tx): Promise<Context> {
 	return { computerPaired, granted, sandboxdConfigured };
 }
 
-/** What a source can do here: a timetable and a connector's events run; a codemode script runs on the sandboxd sidecar when one is configured; a poll, stream or process runs on the paired computer; watching files is kept as a draft, as nothing observes files yet. */
+/** What a source can do here: a timetable and a connector's events run; a codemode script runs on the sandboxd sidecar when one is configured; a poll, stream or process runs on the paired computer. */
 export function capabilityOf(kind: string, ctx: Context) {
 	if (kind === "time" || kind === "connector_event") return { status: "available", delivers: true, reason: null };
 	if (kind === "codemode") return ctx.sandboxdConfigured ? { status: "available", delivers: true, reason: null } : { status: "draft_only", delivers: false, reason: "sandboxd_not_configured" };
-	if (kind === "file") return { status: "unavailable", delivers: false, reason: "not_wired" };
 	return ctx.computerPaired ? { status: "available", delivers: true, reason: null } : { status: "draft_only", delivers: false, reason: "computer_not_paired" };
 }
 
 /** Every kind of source, and what it can do here now: the same answer for the triggers screen and for an agent's `list_trigger_sources`. */
 export function sourcesOf(ctx: Context) {
-	return ["time", "connector_event", "poll", "stream", "process", "file", "codemode"].map((kind) => ({ kind, ...capabilityOf(kind, ctx), ...(kind === "time" ? { schedules: ["once", "cron", "interval"] } : {}), ...(kind === "poll" || kind === "stream" || kind === "process" ? { requiresGrant: true, computerPaired: ctx.computerPaired } : {}) }));
+	return ["time", "connector_event", "poll", "stream", "process", "codemode"].map((kind) => ({ kind, ...capabilityOf(kind, ctx), ...(kind === "time" ? { schedules: ["once", "cron", "interval"] } : {}), ...(kind === "poll" || kind === "stream" || kind === "process" ? { requiresGrant: true, computerPaired: ctx.computerPaired } : {}) }));
 }
 
 function policiesOf(spec: TriggerSpec) {
@@ -52,7 +51,6 @@ function policiesOf(spec: TriggerSpec) {
 		runsAtOnce: 1,
 		deliveryTtlMs: DELIVERY_TTL_MS,
 		replayHorizonMs: source.kind === "time" ? null : 7 * DAY,
-		staleAfterMs: spec.condition?.staleAfterMs ?? null,
 	};
 }
 
@@ -83,7 +81,6 @@ export async function viewOf(app: App, row: Row, ctx: Context) {
 		label: spec.label,
 		instruction: spec.instruction,
 		source: spec.source,
-		condition: spec.condition,
 		destination: spec.destination,
 		origin: spec.originChatId === "api" ? { type: "api" } : { type: "chat", chatId: spec.originChatId },
 		policies: policiesOf(spec),
@@ -215,7 +212,7 @@ export function triggerRoutes(): Route[] {
 			if (b.spec !== undefined) return ok(await app.triggers.create(p, { spec: b.spec, key }), 201);
 			const spec = {
 				version: 1, owningAgentId: typeof b.agentId === "string" ? b.agentId : await defaultAgent(app, p), originChatId: "api",
-				label: b.label, instruction: b.instruction, source: instants(b.source), condition: b.condition ?? null, destination: b.destination, delivery: b.delivery, authorizationRef: null,
+				label: b.label, instruction: b.instruction, source: instants(b.source), destination: b.destination, delivery: b.delivery, authorizationRef: null,
 			};
 			const made = await app.triggers.create(p, { spec, key });
 			if (made.replayed) return answer(app, p, made.id, 200);
@@ -228,8 +225,8 @@ export function triggerRoutes(): Route[] {
 			const stale = staleRevision(header("if-match"), row);
 			if (stale) return stale;
 			const b = await json();
-			for (const key of Object.keys(b)) if (!["label", "instruction", "source", "condition", "destination", "delivery"].includes(key)) throw new BadRequestError(`${key} cannot be changed`);
-			const spec = { ...row.spec, ...(b.source === undefined ? {} : { source: instants(b.source) }), ...Object.fromEntries(["label", "instruction", "condition", "destination", "delivery"].filter((k) => b[k] !== undefined).map((k) => [k, b[k]])) };
+			for (const key of Object.keys(b)) if (!["label", "instruction", "source", "destination", "delivery"].includes(key)) throw new BadRequestError(`${key} cannot be changed`);
+			const spec = { ...row.spec, ...(b.source === undefined ? {} : { source: instants(b.source) }), ...Object.fromEntries(["label", "instruction", "destination", "delivery"].filter((k) => b[k] !== undefined).map((k) => [k, b[k]])) };
 			// Delivery follows the source's kind: a source of another kind starts from its own defaults, not the old one's.
 			if (b.source !== undefined && b.delivery === undefined && (b.source as { kind?: string }).kind !== row.spec.source.kind) delete (spec as { delivery?: unknown }).delivery;
 			await app.triggers.update(p, params[0]!, { spec });

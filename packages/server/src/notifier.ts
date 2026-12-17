@@ -112,7 +112,7 @@ export function lastSaid(entries: readonly Entry[]): { message: string; asked: b
 /** One pass: announce what is new, then send what is due. How many notifications and device alerts it made or sent. */
 export async function notifyPass(app: App, pool: Pool, options: NotifierOptions): Promise<number> {
 	const now = (options.now ?? (() => new Date()))();
-	const made = (await announceApprovals(app, pool, now)) + (await announceLostSignIns(app, pool, now)) + (await announceSchedules(app, pool, now)) + (await announceReplies(app, pool, now)) + (await deliver(app, pool, options, now));
+	const made = (await announceApprovals(app, pool, now)) + (await announceLostSignIns(app, pool, now)) + (await announceReplies(app, pool, now)) + (await deliver(app, pool, options, now));
 	await readDoneChats(app, pool, now);
 	return made;
 }
@@ -169,30 +169,6 @@ async function announceLostSignIns(app: App, pool: Pool, now: Date): Promise<num
 }
 
 /**
- * A scheduled task that fired is a notification of its own kind, once per firing, as in v1: it names the task (its label, else what it asks) and links to the chat it runs in. It is for the
- * bell and the open apps only: the chat's own reply alerts the devices when it is ready.
- */
-async function announceSchedules(app: App, pool: Pool, now: Date): Promise<number> {
-	const rows = await acrossOwners(
-		pool,
-		`SELECT r.owner_id, r.schedule_id, r.command_id FROM pim_app.schedule_runs r
-		  WHERE r.outcome = 'fired' AND r.command_id IS NOT NULL AND r.recorded_at > $1
-		    AND NOT EXISTS (SELECT 1 FROM pim_app.notifications n WHERE n.owner_id = r.owner_id AND n.id = 'scheduled-' || r.command_id) ORDER BY r.recorded_at LIMIT 100`,
-		[new Date(now.getTime() - LOOKBACK_MS)],
-	);
-	let made = 0;
-	for (const row of rows) {
-		const found = await app.db.owner(row.owner_id, async (tx) => ({
-			task: (await tx.query("SELECT label, prompt FROM pim_app.schedules WHERE id = $1", [row.schedule_id])).rows[0],
-			chat: (await tx.query("SELECT public_chat_id FROM pim_app.accepted_commands WHERE command_id = $1", [row.command_id])).rows[0]?.public_chat_id as string | undefined,
-		}));
-		const title = String(found.task?.label ?? found.task?.prompt ?? "Scheduled task").replace(/\s+/g, " ").trim();
-		if (await announce(app, row.owner_id, { id: `scheduled-${row.command_id}`, kind: "scheduled", chat: found.chat ?? null, title: title.length > 80 ? `${title.slice(0, 79)}…` : title, body: "", quiet: true }, now)) made++;
-	}
-	return made;
-}
-
-/**
  * An agent's reply is announced from the committed conversation entries, not from the moment the run reported it: the text read is the text the runtime committed.
  * A reply that mentions the person is a notification of its own kind; any other reply is queued as a device alert that is judged when it is due.
  */
@@ -243,7 +219,7 @@ async function announceReplies(app: App, pool: Pool, now: Date): Promise<number>
 }
 
 /**
- * A chat that is Done has nothing on the bell: a mention or a scheduled run announced before it was marked Done (a scheduled run is announced as it fires, before its agent has decided) is read.
+ * A chat that is Done has nothing on the bell: a mention announced before it was marked Done is read (as is a scheduled-run notification left over from before schedules were removed).
  * A chat that was carried on by compaction is Done too, and keeps what it announced.
  */
 async function readDoneChats(app: App, pool: Pool, now: Date): Promise<void> {

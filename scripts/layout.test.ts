@@ -126,6 +126,8 @@ describe("the repository's layout", () => {
 		const script: string = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).scripts["test:daemons"];
 		for (const dir of directories("services")) {
 			if (dir === "computer") expect(fs.readFileSync(path.join(root, "vitest.config.ts"), "utf8")).toContain("services/computer/test/");
+			// sandboxd's tests are Rust (`cargo test` in services/sandboxd), not node --test.
+			else if (dir === "sandboxd") expect(fs.existsSync(path.join(root, "services/sandboxd/Cargo.toml"))).toBe(true);
 			else expect(script, dir).toContain(`services/${dir}/test/`);
 		}
 	});

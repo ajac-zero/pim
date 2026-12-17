@@ -1,0 +1,40 @@
+[package]
+name = "pim-sandboxd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99.1"
+license = "FSL-1.1-ALv2"
+description = "Standalone psychoscript sandbox sidecar: stateless execution, persistent REPL sessions and snapshot persistence over WebSocket"
+
+[[bin]]
+name = "sandboxd"
+path = "src/main.rs"
+
+[lib]
+name = "sandboxd"
+path = "src/lib.rs"
+
+[dependencies]
+# psychoscript is pinned to anomalyco/psychoscript rev 48cdcf4. Cargo cannot express a git
+# dependency that selects a package in a subdirectory ("Only one of `git` or `path` is
+# allowed"), and 0.10.1 at that rev is not on crates.io, so the exact rev sources are
+# vendored under vendor/psychoscript (see vendor/psychoscript/UPSTREAM.md).
+psychoscript = { path = "vendor/psychoscript" }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+base64 = "0.22"
+# Same oxc version psychoscript 48cdcf4 builds against, for the REPL source transform.
+oxc_allocator = "0.159"
+oxc_ast = "0.159"
+oxc_parser = "0.159"
+oxc_span = "0.159"
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+
+[profile.release]
+opt-level = 2

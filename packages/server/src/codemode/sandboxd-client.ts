@@ -1,0 +1,1073 @@
+/**
+ * TypeScript client for the sandboxd sidecar (`services/sandboxd`), the codemode sandbox
+ * adapter that routes Pim's existing codemode engine to it, and the persistent-REPL manager
+ * that keeps per-conversation REPL sessions alive across sandboxd evictions by persisting
+ * snapshot bytes (plus the turn history needed to rebuild around them) in the ObjectStore.
+ *
+ * The wire protocol is JSON frames over one multiplexed WebSocket: requests carry an `id`,
+ * host-tool calls made by the script arrive as `tool_call` frames correlated by that id, and
+ * the client answers them with `tool_result` / `tool_error` frames so the VM can resume.
+ */
+import { createHash } from "node:crypto";
+import type {
+	CodemodeOutputItem,
+	CodemodeSandboxBaseOptions,
+} from "@earendil-works/pi-codemode/portable";
+import { CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
+import type {
+	CodemodeError,
+	HostToWorkerMessage,
+	VmStartData,
+	WorkerToHostMessage,
+} from "@earendil-works/pi-codemode/portable";
+import type { ObjectStore } from "@pim/contracts/platform";
+
+/** Resource limits a client may ask sandboxd for; unset fields take the server defaults. */
+export type SandboxdLimits = {
+	readonly maxHeapBytes?: number;
+	readonly sliceMs?: number;
+	readonly timeoutMs?: number;
+	readonly maxOutputBytes?: number;
+	readonly maxSourceBytes?: number;
+};
+
+/** A tool the script reaches as `tools.<jsName>(args)`; `jsName` defaults to `name`. */
+export type SandboxdToolDecl = {
+	readonly name: string;
+	readonly jsName?: string;
+	readonly description?: string;
+};
+
+/** A host global the script calls by bare name; `spread` passes every argument as an array. */
+export type SandboxdGlobalDecl = {
+	readonly name: string;
+	readonly spread?: boolean;
+};
+
+/** One piece of script output, in the order the script produced it. */
+export type SandboxdOutputItem =
+	| { readonly kind: "text"; readonly text: string }
+	| { readonly kind: "console"; readonly text: string }
+	| { readonly kind: "image"; readonly data: string; readonly mimeType: string };
+
+export type SandboxdDiag = {
+	readonly kind: string;
+	readonly message: string;
+	readonly location?: readonly [number, number];
+};
+
+/** The outcome of one execution or REPL turn, as sandboxd reports it. */
+export type SandboxdExecResult = {
+	readonly ok: boolean;
+	readonly value?: unknown;
+	readonly output: SandboxdOutputItem[];
+	readonly logs: string[];
+	readonly warnings: SandboxdDiag[];
+	readonly error?: SandboxdDiag;
+	readonly stats: { readonly durationMs: number; readonly heapBytes?: number };
+	readonly storeWrites: { readonly set: Record<string, unknown>; readonly delete: string[] };
+	readonly limits: Required<SandboxdLimits>;
+};
+
+/** A host call the script made, handed to the client's dispatcher while it runs. */
+export type SandboxdHostCall = {
+	readonly requestId: string;
+	readonly toolCallId: string;
+	readonly target: "tool" | "global";
+	readonly name: string;
+	readonly args: unknown;
+};
+
+/**
+ * Answers one host call. Returning a value completes the call in the script; throwing an
+ * `Error` fails it with that message (extra own properties on the error, and a non-`Error`
+ * name, cross to the script's error object).
+ */
+export type SandboxdToolHandler = (call: SandboxdHostCall) => Promise<unknown> | unknown;
+
+/** The subset of the WebSocket API the client needs, so tests can inject a fake transport. */
+export interface SandboxdWebSocketLike {
+	send(data: string): void;
+	close(): void;
+	addEventListener(type: "open" | "close" | "error", listener: () => void): void;
+	addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+}
+
+export type SandboxdSocketFactory = (url: string) => SandboxdWebSocketLike;
+
+function defaultSocketFactory(url: string): SandboxdWebSocketLike {
+	const ctor = (globalThis as { WebSocket?: new (url: string) => SandboxdWebSocketLike }).WebSocket;
+	if (!ctor) throw new Error("No global WebSocket available; pass a socketFactory to SandboxdClient.");
+	return new ctor(url);
+}
+
+/** A protocol-level failure reported by sandboxd (`ok: false`), or a transport failure. */
+export class SandboxdError extends Error {
+	readonly kind: string;
+	readonly code?: string;
+
+	constructor(kind: string, message: string, code?: string) {
+		super(message);
+		this.name = "SandboxdError";
+		this.kind = kind;
+		if (code !== undefined) this.code = code;
+	}
+}
+
+export type SandboxdClientOptions = {
+	/** Base URL or full `/v1/ws` URL, e.g. `ws://sandboxd:8080`. */
+	readonly url: string;
+	/** Shared secret (`PIM_SANDBOXD_SECRET`); sent as a query parameter on upgrade. */
+	readonly secret?: string;
+	readonly socketFactory?: SandboxdSocketFactory;
+	readonly connectTimeoutMs?: number;
+};
+
+type PendingRequest = {
+	readonly resolve: (value: unknown) => void;
+	readonly reject: (error: unknown) => void;
+	readonly onToolCall?: SandboxdToolHandler;
+	cancelled: boolean;
+};
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+
+/**
+ * A multiplexed sandboxd client: one WebSocket carries any number of concurrent requests,
+ * each answering the script's host calls through its own handler. A dropped socket fails
+ * the in-flight requests and the next request reconnects.
+ */
+export class SandboxdClient {
+	readonly #url: string;
+	readonly #secret: string | undefined;
+	readonly #factory: SandboxdSocketFactory;
+	readonly #connectTimeoutMs: number;
+	#socket: SandboxdWebSocketLike | undefined;
+	#connecting: Promise<void> | undefined;
+	#nextId = 0;
+	readonly #pending = new Map<string, PendingRequest>();
+	#closed = false;
+
+	/** Called when sandboxd evicts an idle session, with the snapshot it saved for it. */
+	onSessionEvicted: ((event: { sessionId: string; snapshotBase64: string; buildHash: string }) => void) | undefined;
+
+	constructor(options: SandboxdClientOptions) {
+		this.#url = options.url;
+		this.#secret = options.secret;
+		this.#factory = options.socketFactory ?? defaultSocketFactory;
+		this.#connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+	}
+
+	get #wsUrl(): string {
+		const base = this.#url.endsWith("/v1/ws") ? this.#url : `${this.#url.replace(/\/$/, "")}/v1/ws`;
+		if (!this.#secret) return base;
+		const separator = base.includes("?") ? "&" : "?";
+		return `${base}${separator}secret=${encodeURIComponent(this.#secret)}`;
+	}
+
+	get #httpBase(): string {
+		return this.#wsUrl.replace(/^ws:/, "http:").replace(/^wss:/, "https:").replace(/\/v1\/ws(\?.*)?$/, "");
+	}
+
+	async connect(): Promise<void> {
+		if (this.#socket) return;
+		if (this.#connecting) return this.#connecting;
+		this.#closed = false;
+		const socket = this.#factory(this.#wsUrl);
+		this.#socket = socket;
+		this.#connecting = new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				reject(new SandboxdError("transport", `Timed out connecting to sandboxd at ${this.#url}.`));
+				try {
+					socket.close();
+				} catch {
+					// Closing an already-dead socket must not mask the timeout.
+				}
+			}, this.#connectTimeoutMs);
+			socket.addEventListener("open", () => {
+				clearTimeout(timer);
+				this.#connecting = undefined;
+				resolve();
+			});
+			socket.addEventListener("error", () => {
+				clearTimeout(timer);
+				this.#connecting = undefined;
+				if (this.#socket === socket) this.#socket = undefined;
+				reject(new SandboxdError("transport", `Failed to connect to sandboxd at ${this.#url}.`));
+			});
+		});
+		socket.addEventListener("message", (event) => this.#onMessage(event.data));
+		socket.addEventListener("close", () => {
+			if (this.#socket === socket) this.#socket = undefined;
+			this.#failPending(new SandboxdError("transport", "sandboxd connection closed."));
+		});
+		await this.#connecting;
+	}
+
+	async close(): Promise<void> {
+		this.#closed = true;
+		const socket = this.#socket;
+		this.#socket = undefined;
+		this.#connecting = undefined;
+		this.#failPending(new SandboxdError("transport", "sandboxd client closed."));
+		try {
+			socket?.close();
+		} catch {
+			// The socket is already gone; closing must not throw.
+		}
+	}
+
+	#failPending(error: SandboxdError): void {
+		for (const pending of this.#pending.values()) pending.reject(error);
+		this.#pending.clear();
+	}
+
+	#send(frame: Record<string, unknown>): void {
+		this.#socket?.send(JSON.stringify(frame));
+	}
+
+	async request<T>(
+		op: string,
+		payload: Record<string, unknown> = {},
+		options: { signal?: AbortSignal; onToolCall?: SandboxdToolHandler } = {},
+	): Promise<T> {
+		if (options.signal?.aborted) throw abortError(options.signal);
+		await this.connect();
+		if (options.signal?.aborted) throw abortError(options.signal);
+		const id = `req-${++this.#nextId}`;
+		return new Promise<T>((resolvePromise, rejectPromise) => {
+			const cleanup = () => options.signal?.removeEventListener("abort", onAbort);
+			const pending: PendingRequest = {
+				resolve: (value) => {
+					cleanup();
+					resolvePromise(value as T);
+				},
+				reject: (error) => {
+					cleanup();
+					rejectPromise(error);
+				},
+				...(options.onToolCall ? { onToolCall: options.onToolCall } : {}),
+				cancelled: false,
+			};
+			this.#pending.set(id, pending);
+			const onAbort = () => {
+				pending.cancelled = true;
+				this.#send({ type: "cancel", requestId: id });
+				rejectPromise(abortError(options.signal));
+			};
+			options.signal?.addEventListener("abort", onAbort, { once: true });
+			this.#send({ type: "request", id, op, ...payload });
+		});
+	}
+
+	#onMessage(data: unknown): void {
+		if (typeof data !== "string") return;
+		let frame: Record<string, unknown>;
+		try {
+			frame = JSON.parse(data) as Record<string, unknown>;
+		} catch {
+			return;
+		}
+		switch (frame.type) {
+			case "response": {
+				const id = String(frame.id ?? "");
+				const pending = this.#pending.get(id);
+				if (!pending) return;
+				this.#pending.delete(id);
+				if (frame.ok === true) pending.resolve(frame.result);
+				else {
+					const error = (frame.error ?? {}) as { kind?: unknown; message?: unknown; code?: unknown };
+					pending.reject(
+						new SandboxdError(
+							typeof error.kind === "string" ? error.kind : "sandboxd",
+							typeof error.message === "string" ? error.message : "sandboxd request failed",
+							typeof error.code === "string" ? error.code : undefined,
+						),
+					);
+				}
+				return;
+			}
+			case "tool_call": {
+				const requestId = String(frame.requestId ?? "");
+				const pending = this.#pending.get(requestId);
+				const toolCallId = String(frame.toolCallId ?? "");
+				const call: SandboxdHostCall = {
+					requestId,
+					toolCallId,
+					target: frame.target === "global" ? "global" : "tool",
+					name: String(frame.name ?? ""),
+					args: frame.args,
+				};
+				if (!pending || pending.cancelled || !pending.onToolCall) {
+					this.#send({
+						type: "tool_error",
+						requestId,
+						toolCallId,
+						message: pending?.cancelled ? "execution cancelled" : "no host tool handler for this request",
+					});
+					return;
+				}
+				void Promise.resolve()
+					.then(() => pending.onToolCall!(call))
+					.then(
+						(value) => this.#send({ type: "tool_result", requestId, toolCallId, value: value ?? null }),
+						(error: unknown) => {
+							const failure = toolFailureFrame(error);
+							this.#send({ type: "tool_error", requestId, toolCallId, ...failure });
+						},
+					);
+				return;
+			}
+			case "session_evicted": {
+				this.onSessionEvicted?.({
+					sessionId: String(frame.sessionId ?? ""),
+					snapshotBase64: String(frame.snapshotBase64 ?? ""),
+					buildHash: String(frame.buildHash ?? ""),
+				});
+				return;
+			}
+			default:
+		}
+	}
+
+	/** Runs one stateless program; `onToolCall` answers every host call it makes. */
+	async execute(
+		options: {
+			code: string;
+			typescript?: boolean;
+			tools?: SandboxdToolDecl[];
+			globals?: SandboxdGlobalDecl[];
+			prelude?: boolean;
+			store?: Record<string, unknown>;
+			startedAt?: number;
+			seed?: number;
+			limits?: SandboxdLimits;
+			signal?: AbortSignal;
+		},
+		onToolCall?: SandboxdToolHandler,
+	): Promise<SandboxdExecResult> {
+		return this.request<SandboxdExecResult>(
+			"execute",
+			{
+				code: options.code,
+				...(options.typescript !== undefined ? { typescript: options.typescript } : {}),
+				...(options.tools !== undefined ? { tools: options.tools } : {}),
+				...(options.globals !== undefined ? { globals: options.globals } : {}),
+				...(options.prelude !== undefined ? { prelude: options.prelude } : {}),
+				...(options.store !== undefined ? { store: options.store } : {}),
+				...(options.startedAt !== undefined ? { startedAt: options.startedAt } : {}),
+				...(options.seed !== undefined ? { seed: options.seed } : {}),
+				...(options.limits !== undefined ? { limits: options.limits } : {}),
+			},
+			{
+				...(options.signal ? { signal: options.signal } : {}),
+				...(onToolCall ? { onToolCall } : {}),
+			},
+		);
+	}
+
+	async sessionCreate(options: {
+		sessionId?: string;
+		tools?: SandboxdToolDecl[];
+		globals?: SandboxdGlobalDecl[];
+		typescript?: boolean;
+		prelude?: boolean;
+		store?: Record<string, unknown>;
+		startedAt?: number;
+		seed?: number;
+		limits?: SandboxdLimits;
+	}): Promise<{ sessionId: string; created: boolean; buildHash: string; limits: Required<SandboxdLimits> }> {
+		return this.request("session_create", { ...options });
+	}
+
+	async sessionEval(
+		sessionId: string,
+		code: string,
+		options: { typescript?: boolean; limits?: SandboxdLimits; signal?: AbortSignal } = {},
+		onToolCall?: SandboxdToolHandler,
+	): Promise<SandboxdExecResult & { sessionId: string; turns: number; live: boolean }> {
+		return this.request(
+			"session_eval",
+			{
+				sessionId,
+				code,
+				...(options.typescript !== undefined ? { typescript: options.typescript } : {}),
+				...(options.limits !== undefined ? { limits: options.limits } : {}),
+			},
+			{
+				...(options.signal ? { signal: options.signal } : {}),
+				...(onToolCall ? { onToolCall } : {}),
+			},
+		);
+	}
+
+	async sessionSave(sessionId: string): Promise<{ sessionId: string; snapshotBase64: string; buildHash: string; bytes: number }> {
+		return this.request("session_save", { sessionId });
+	}
+
+	async sessionRestore(options: {
+		sessionId?: string;
+		snapshotBase64: string;
+		turns?: string[];
+		tools?: SandboxdToolDecl[];
+		globals?: SandboxdGlobalDecl[];
+		typescript?: boolean;
+		prelude?: boolean;
+		store?: Record<string, unknown>;
+		startedAt?: number;
+		seed?: number;
+		limits?: SandboxdLimits;
+	}): Promise<{ sessionId: string; restored: boolean; turns: number; buildHash: string }> {
+		return this.request("session_restore", { ...options });
+	}
+
+	async sessionClose(sessionId: string): Promise<{ sessionId: string; closed: boolean }> {
+		return this.request("session_close", { sessionId });
+	}
+
+	async sessionInfo(
+		sessionId: string,
+	): Promise<{ sessionId: string; heapBytes: number; turns: number; live: boolean; idleMs: number; buildHash: string }> {
+		return this.request("session_info", { sessionId });
+	}
+
+	/** True when sandboxd answers `/healthz` with 200. */
+	async healthz(): Promise<boolean> {
+		try {
+			const response = await fetch(`${this.#httpBase}/healthz`);
+			return response.ok;
+		} catch {
+			return false;
+		}
+	}
+
+	/** sandboxd's `/status` document, including its psychoscript build hash. */
+	async status(): Promise<{
+		activeSessions: number;
+		liveSessions: number;
+		activeExecutions: number;
+		totalHeapBytes: number;
+		uptimeSecs: number;
+		buildHash: string;
+		psychoscriptRev: string;
+	}> {
+		const response = await fetch(`${this.#httpBase}/status`, {
+			headers: this.#secret ? { Authorization: `Bearer ${this.#secret}` } : {},
+		});
+		if (!response.ok) throw new SandboxdError("transport", `sandboxd /status answered ${response.status}.`);
+		return (await response.json()) as {
+			activeSessions: number;
+			liveSessions: number;
+			activeExecutions: number;
+			totalHeapBytes: number;
+			uptimeSecs: number;
+			buildHash: string;
+			psychoscriptRev: string;
+		};
+	}
+
+	/** Whether the client has been closed (used by the codemode adapter's stop path). */
+	get closed(): boolean {
+		return this.#closed;
+	}
+}
+
+function abortError(signal?: AbortSignal): Error {
+	const reason = signal?.reason;
+	if (reason instanceof Error) return reason;
+	const error = new Error("The operation was aborted.");
+	error.name = "AbortError";
+	return error;
+}
+
+/** The wire shape of a failed host call: message, plus name/properties when the error carries them. */
+function toolFailureFrame(error: unknown): Record<string, unknown> {
+	if (error instanceof Error) {
+		const frame: Record<string, unknown> = { message: error.message };
+		if (error.name && error.name !== "Error") frame.name = error.name;
+		const properties: Record<string, unknown> = {};
+		for (const key of Object.keys(error)) {
+			if (key !== "message" && key !== "name" && key !== "stack") properties[key] = (error as unknown as Record<string, unknown>)[key];
+		}
+		if (Object.keys(properties).length > 0) frame.properties = properties;
+		return frame;
+	}
+	return { message: String(error) };
+}
+
+export type SandboxdCodemodeSandboxOptions = CodemodeSandboxBaseOptions & {
+	/** sandboxd base URL (or full `/v1/ws` URL); falls back to `PIM_SANDBOXD_URL`. */
+	readonly url?: string;
+	readonly secret?: string;
+	/** A shared client, for hosts that manage one connection themselves. */
+	readonly client?: SandboxdClient;
+	readonly socketFactory?: SandboxdSocketFactory;
+	/** Extra sandboxd limits for every execution (the heap cap comes from `memoryLimitBytes`). */
+	readonly limits?: SandboxdLimits;
+};
+
+const FALLBACK_BUILD_HASH = "psychoscript@48cdcf4";
+
+/**
+ * A `CodemodeSandboxBase` whose VM is a sandboxd execution: the base class keeps its
+ * deterministic start/deliver/journal semantics, and this launcher translates its worker
+ * channel onto sandboxd host-call frames. `close()` also closes a client the sandbox owns.
+ */
+export class SandboxdCodemodeSandbox extends CodemodeSandboxBase {
+	readonly #client: SandboxdClient;
+	readonly #ownsClient: boolean;
+
+	constructor(options: SandboxdCodemodeSandboxOptions = {}) {
+		const client =
+			options.client ??
+			new SandboxdClient({
+				url: options.url ?? process.env.PIM_SANDBOXD_URL ?? "",
+				...(options.secret ?? process.env.PIM_SANDBOXD_SECRET
+					? { secret: options.secret ?? process.env.PIM_SANDBOXD_SECRET }
+					: {}),
+				...(options.socketFactory ? { socketFactory: options.socketFactory } : {}),
+			});
+		if (!options.client && !options.url && !process.env.PIM_SANDBOXD_URL) {
+			throw new Error("createSandboxdCodemodeSandbox needs a sandboxd url (option `url` or PIM_SANDBOXD_URL).");
+		}
+		super(
+			{
+				...(options.tools ? { tools: options.tools } : {}),
+				...(options.globals ? { globals: options.globals } : {}),
+				...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+				...(options.memoryLimitBytes !== undefined ? { memoryLimitBytes: options.memoryLimitBytes } : {}),
+			},
+			createSandboxdLauncher(client, options.limits),
+		);
+		this.#client = client;
+		this.#ownsClient = options.client === undefined;
+	}
+
+	/** The client this sandbox runs on (shared when one was passed in). */
+	get client(): SandboxdClient {
+		return this.#client;
+	}
+
+	override async close(): Promise<void> {
+		await super.close();
+		if (this.#ownsClient) await this.#client.close();
+	}
+}
+
+/** Creates a codemode sandbox backed by sandboxd; see {@link SandboxdCodemodeSandbox}. */
+export function createSandboxdCodemodeSandbox(options: SandboxdCodemodeSandboxOptions = {}): CodemodeSandboxBase {
+	return new SandboxdCodemodeSandbox(options);
+}
+
+/** The launcher channel the base sandbox drives, spelled out structurally. */
+type VmEventsShape = {
+	message(message: WorkerToHostMessage): void;
+	failure(error: CodemodeError): void;
+};
+
+type VmChannelShape = {
+	post(message: HostToWorkerMessage): void;
+	stop(): Promise<void>;
+};
+
+type VmLauncherShape = (data: VmStartData, events: VmEventsShape) => VmChannelShape;
+
+function createSandboxdLauncher(client: SandboxdClient, extraLimits?: SandboxdLimits): VmLauncherShape {
+	let buildHashPromise: Promise<string> | undefined;
+	const buildHash = () => {
+		buildHashPromise ??= client
+			.status()
+			.then((status) => status.buildHash)
+			.catch(() => FALLBACK_BUILD_HASH);
+		return buildHashPromise;
+	};
+
+	return (data: VmStartData, events: VmEventsShape) => {
+		const deterministic = data.deterministic !== undefined;
+		let stopped = false;
+		let nextCallId = 0;
+		let issued = 0;
+		let lastSeq = 0;
+		let idleSeqSent = -1;
+		let idle0Sent = false;
+		const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void }>();
+		const abort = new AbortController();
+		const realNameByJsName = new Map(data.tools.map((tool) => [tool.jsName, tool.name] as const));
+
+		const sendIdle = (seq: number) => {
+			if (!deterministic || seq <= idleSeqSent) return;
+			idleSeqSent = seq;
+			events.message({ type: "idle", seq, issued });
+		};
+
+		const handler: SandboxdToolHandler = (call) => {
+			if (stopped) return Promise.reject(new Error("sandbox stopped"));
+			const id = ++nextCallId;
+			issued++;
+			// The VM made a new call, so it has processed every result delivered so far.
+			if (lastSeq > 0) sendIdle(lastSeq);
+			const name = call.target === "tool" ? (realNameByJsName.get(call.name) ?? call.name) : call.name;
+			const message: WorkerToHostMessage = {
+				type: "call",
+				id,
+				target: call.target,
+				name,
+				args: JSON.stringify(call.args ?? null),
+			};
+			// Register the pending promise before forwarding the call: a host that
+			// answers synchronously from its onCall (deliver inside the callback)
+			// must already find this call waiting.
+			const reply = new Promise<unknown>((resolve, reject) => {
+				pending.set(id, { resolve, reject });
+			});
+			events.message(message);
+			return reply;
+		};
+
+		const channel: VmChannelShape = {
+			post(message) {
+				if (message.type !== "result") return;
+				const entry = pending.get(message.id);
+				if (!entry) return;
+				pending.delete(message.id);
+				if (message.seq !== undefined) lastSeq = Math.max(lastSeq, message.seq);
+				// The VM is about to block on this first result: that is its first idle point.
+				if (deterministic && !idle0Sent) {
+					idle0Sent = true;
+					events.message({ type: "idle", seq: 0, issued });
+				}
+				if (message.ok) {
+					entry.resolve(message.payload === undefined ? undefined : (JSON.parse(message.payload) as unknown));
+				} else {
+					const error = new Error(message.payload ?? "host call failed");
+					if (message.properties !== undefined) {
+						try {
+							Object.assign(error, JSON.parse(message.properties) as Record<string, unknown>);
+						} catch {
+							// Properties that do not parse are dropped; the message still crosses.
+						}
+					}
+					entry.reject(error);
+				}
+			},
+			async stop() {
+				stopped = true;
+				abort.abort(new Error("sandbox stopped"));
+				for (const entry of pending.values()) entry.reject(new Error("sandbox stopped"));
+				pending.clear();
+			},
+		};
+
+		void run();
+		return channel;
+
+		async function run(): Promise<void> {
+			try {
+				if (deterministic) {
+					const fingerprint = `${await buildHash()}:${createHash("sha256")
+						.update(JSON.stringify({ tools: data.tools, globals: data.globals, version: 1 }))
+						.digest("hex")
+						.slice(0, 16)}`;
+					if (stopped) return;
+					events.message({ type: "started", fingerprint });
+				}
+				const result = await client.execute(
+					{
+						code: data.code,
+						tools: data.tools.map((tool) => ({
+							name: tool.name,
+							jsName: tool.jsName,
+							...(tool.description ? { description: tool.description } : {}),
+						})),
+						globals: data.globals,
+						prelude: true,
+						store: parseStoreData(data.store),
+						...(data.deterministic
+							? { startedAt: data.deterministic.startedAt, seed: data.deterministic.seed }
+							: {}),
+						limits: {
+							...extraLimits,
+							...(data.memoryLimitBytes !== undefined ? { maxHeapBytes: data.memoryLimitBytes } : {}),
+						},
+						signal: abort.signal,
+					},
+					handler,
+				);
+				if (stopped) return;
+				if (deterministic) {
+					if (!idle0Sent) {
+						idle0Sent = true;
+						events.message({ type: "idle", seq: 0, issued });
+					} else {
+						sendIdle(lastSeq);
+					}
+				}
+				for (const item of toOutputItems(result)) events.message({ type: "output", item });
+				const during = deterministic ? { during: { seq: lastSeq, issued } } : {};
+				if (result.ok) {
+					const writes: (string | string[])[] = [
+						...Object.entries(result.storeWrites.set).map(([key, value]) => [key, JSON.stringify(value)] as string[]),
+						...result.storeWrites.delete.map((key) => [key] as string[]),
+					];
+					events.message({
+						type: "done",
+						ok: true,
+						value: result.value === undefined ? undefined : JSON.stringify(result.value),
+						writes: JSON.stringify(writes),
+						...during,
+					});
+					return;
+				}
+				const failure = result.error ?? { kind: "ExecutionFailure", message: "sandboxd execution failed" };
+				if (failure.kind === "TimeoutExceeded" || failure.kind === "SliceExceeded") {
+					events.failure({ kind: "timeout", message: failure.message });
+				} else if (
+					failure.kind === "MemoryLimitExceeded" ||
+					failure.kind === "ObjectLimitExceeded" ||
+					failure.kind === "StringLimitExceeded" ||
+					failure.kind === "ResultLimitExceeded"
+				) {
+					events.failure({ kind: "sandbox", message: failure.message });
+				} else {
+					events.message({ type: "done", ok: false, error: JSON.stringify(scriptError(failure)), ...during });
+				}
+			} catch (error) {
+				if (stopped) return;
+				if (abort.signal.aborted) {
+					events.failure({ kind: "aborted", message: error instanceof Error ? error.message : "Execution aborted" });
+				} else {
+					events.message({ type: "crash", message: error instanceof Error ? error.message : String(error) });
+				}
+			}
+		}
+	};
+}
+
+function parseStoreData(store: Record<string, string>): Record<string, unknown> {
+	const parsed: Record<string, unknown> = {};
+	for (const [key, json] of Object.entries(store)) {
+		try {
+			parsed[key] = JSON.parse(json) as unknown;
+		} catch {
+			parsed[key] = json;
+		}
+	}
+	return parsed;
+}
+
+function toOutputItems(result: SandboxdExecResult): CodemodeOutputItem[] {
+	const items: CodemodeOutputItem[] = [];
+	let sawConsole = false;
+	for (const item of result.output) {
+		if (item.kind === "console") {
+			sawConsole = true;
+			items.push({ type: "text", text: item.text, console: true });
+		} else if (item.kind === "image") {
+			items.push({ type: "image", data: item.data, mimeType: item.mimeType });
+		} else {
+			items.push({ type: "text", text: item.text });
+		}
+	}
+	if (!sawConsole) {
+		for (const line of result.logs) items.push({ type: "text", text: line, console: true });
+	}
+	return items;
+}
+
+function scriptError(failure: SandboxdDiag): { name?: string; message: string; stack?: string } {
+	const match = /^([A-Za-z][A-Za-z0-9_]*Error|[A-Za-z][A-Za-z0-9_]*Exceeded): ([\s\S]*)$/.exec(failure.message);
+	if (match) return { name: match[1], message: match[2]!, stack: failure.message };
+	return { message: failure.message, stack: failure.message };
+}
+
+export type ReplEvalOptions = {
+	readonly tools?: SandboxdToolDecl[];
+	readonly globals?: SandboxdGlobalDecl[];
+	readonly typescript?: boolean;
+	readonly prelude?: boolean;
+	readonly store?: Record<string, unknown>;
+	readonly startedAt?: number;
+	readonly seed?: number;
+	readonly limits?: SandboxdLimits;
+	readonly signal?: AbortSignal;
+	/** Set false to run without persisting the snapshot after this turn. */
+	readonly persist?: boolean;
+};
+
+export type ReplEvalResult = SandboxdExecResult & {
+	readonly sessionId: string;
+	readonly turns: number;
+	/** True when this eval transparently restored a persisted snapshot. */
+	readonly restored: boolean;
+	/** Set when a persisted session was reset instead of restored (see `resetReason`). */
+	readonly notice?: string;
+	readonly resetReason?: "snapshot_mismatch" | "decls_changed" | "corrupt_snapshot";
+};
+
+/** The persisted form of one REPL session: snapshot bytes plus the turns to rebuild around. */
+export type ReplSnapshotEnvelope = {
+	readonly version: 1;
+	readonly buildHash: string;
+	readonly snapshotBase64: string;
+	readonly turns: string[];
+	readonly decls: {
+		readonly tools?: SandboxdToolDecl[];
+		readonly globals?: SandboxdGlobalDecl[];
+		readonly typescript?: boolean;
+		readonly prelude?: boolean;
+		readonly store?: Record<string, unknown>;
+		readonly startedAt?: number;
+		readonly seed?: number;
+	};
+	readonly limits?: SandboxdLimits;
+	readonly savedAt: number;
+};
+
+/** The ObjectStore key one owner's REPL snapshot for one conversation lives under. */
+export function replStoreKey(ownerId: string, conversationId: string): string {
+	return `sandboxd-repl/${encodeURIComponent(ownerId)}/${encodeURIComponent(conversationId)}.json`;
+}
+
+function replSessionId(ownerId: string, conversationId: string): string {
+	return `repl-${createHash("sha256").update(`${ownerId}\0${conversationId}`).digest("hex").slice(0, 32)}`;
+}
+
+type LiveRepl = {
+	readonly sessionId: string;
+	readonly key: string;
+	readonly ownerId: string;
+	readonly conversationId: string;
+	readonly declsKey: string;
+	readonly decls: ReplSnapshotEnvelope["decls"];
+	readonly limits?: SandboxdLimits;
+	turns: string[];
+};
+
+/**
+ * Keeps one persistent REPL session per (owner, conversation) on sandboxd, persisting a
+ * snapshot after every turn so an idle session can be evicted from sandboxd's memory and
+ * transparently restored on the next turn. A snapshot saved by an incompatible sandboxd
+ * build (or a changed tool set) resets the session with a notice instead of failing.
+ */
+export class PersistentReplManager {
+	readonly #store: ObjectStore;
+	readonly #clientFactory: () => SandboxdClient;
+	readonly #now: () => number;
+	readonly #live = new Map<string, LiveRepl>();
+	readonly #bySessionId = new Map<string, LiveRepl>();
+
+	constructor(deps: { store: ObjectStore; client: SandboxdClient | (() => SandboxdClient); now?: () => number }) {
+		this.#store = deps.store;
+		this.#clientFactory = () =>
+			deps.client instanceof SandboxdClient ? deps.client : (deps.client as () => SandboxdClient)();
+		this.#now = deps.now ?? Date.now;
+		const client = this.#clientFactory();
+		const previous = client.onSessionEvicted;
+		client.onSessionEvicted = (event) => {
+			previous?.(event);
+			void this.#persistEvicted(event).catch(() => undefined);
+		};
+	}
+
+	/** Evaluates one REPL turn, restoring the persisted session first when it is not live. */
+	async eval(
+		ownerId: string,
+		conversationId: string,
+		code: string,
+		options: ReplEvalOptions = {},
+		onToolCall?: SandboxdToolHandler,
+	): Promise<ReplEvalResult> {
+		const client = this.#clientFactory();
+		const key = `${ownerId}\0${conversationId}`;
+		const decls: ReplSnapshotEnvelope["decls"] = {
+			...(options.tools ? { tools: options.tools } : {}),
+			...(options.globals ? { globals: options.globals } : {}),
+			...(options.typescript !== undefined ? { typescript: options.typescript } : {}),
+			...(options.prelude !== undefined ? { prelude: options.prelude } : {}),
+			...(options.store ? { store: options.store } : {}),
+			...(options.startedAt !== undefined ? { startedAt: options.startedAt } : {}),
+			...(options.seed !== undefined ? { seed: options.seed } : {}),
+		};
+		const declsKey = declsFingerprint(decls);
+		const ensured = await this.#ensure(client, key, ownerId, conversationId, decls, declsKey, options.limits);
+		const result = await client.sessionEval(ensured.entry.sessionId, code, {
+			...(options.typescript !== undefined ? { typescript: options.typescript } : {}),
+			...(options.limits ? { limits: options.limits } : {}),
+			...(options.signal ? { signal: options.signal } : {}),
+		}, onToolCall);
+		if (result.ok) {
+			ensured.entry.turns.push(code);
+			if (options.persist !== false) await this.#persist(ensured.entry).catch(() => undefined);
+		}
+		return {
+			...result,
+			sessionId: ensured.entry.sessionId,
+			restored: ensured.restored,
+			...(ensured.notice ? { notice: ensured.notice, resetReason: ensured.resetReason } : {}),
+		};
+	}
+
+	/** Closes the live session (if any) and deletes its persisted snapshot. */
+	async reset(ownerId: string, conversationId: string): Promise<void> {
+		const key = `${ownerId}\0${conversationId}`;
+		const entry = this.#live.get(key);
+		this.#live.delete(key);
+		if (entry) this.#bySessionId.delete(entry.sessionId);
+		if (entry) await this.#clientFactory().sessionClose(entry.sessionId).catch(() => undefined);
+		await this.#store.delete(replStoreKey(ownerId, conversationId)).catch(() => undefined);
+	}
+
+	/** sandboxd's view of one conversation's session, when the manager tracks one. */
+	async info(ownerId: string, conversationId: string): Promise<Awaited<ReturnType<SandboxdClient["sessionInfo"]>> | undefined> {
+		const entry = this.#live.get(`${ownerId}\0${conversationId}`);
+		if (!entry) return undefined;
+		return this.#clientFactory().sessionInfo(entry.sessionId);
+	}
+
+	async #ensure(
+		client: SandboxdClient,
+		key: string,
+		ownerId: string,
+		conversationId: string,
+		decls: ReplSnapshotEnvelope["decls"],
+		declsKey: string,
+		limits?: SandboxdLimits,
+	): Promise<{ entry: LiveRepl; restored: boolean; notice?: string; resetReason?: ReplEvalResult["resetReason"] }> {
+		const sessionId = replSessionId(ownerId, conversationId);
+		const existing = this.#live.get(key);
+		if (existing && existing.declsKey === declsKey) {
+			const stillLive = await client.sessionInfo(sessionId).then(
+				(info) => info.live,
+				() => false,
+			);
+			if (stillLive) return { entry: existing, restored: false };
+			// Evicted (or closed): fall through to the persisted snapshot restore below.
+		}
+
+		const storeKey = replStoreKey(ownerId, conversationId);
+		const envelope = await this.#loadEnvelope(storeKey);
+		let notice: string | undefined;
+		let resetReason: ReplEvalResult["resetReason"];
+		if (envelope && envelope.state === "ok" && declsFingerprint(envelope.decls) === declsKey) {
+			try {
+				await client.sessionRestore({
+					sessionId,
+					snapshotBase64: envelope.snapshotBase64,
+					turns: envelope.turns,
+					...decls,
+					...(limits ?? envelope.limits ? { limits: limits ?? envelope.limits } : {}),
+				});
+				const entry: LiveRepl = {
+					sessionId,
+					key,
+					ownerId,
+					conversationId,
+					declsKey,
+					decls,
+					...(limits ? { limits } : {}),
+					turns: [...envelope.turns],
+				};
+				this.#register(entry);
+				return { entry, restored: true };
+			} catch (error) {
+				if (error instanceof SandboxdError && error.kind === "SnapshotError") {
+					notice = `Your previous REPL session was reset because its saved snapshot came from an incompatible sandboxd build (${envelope.buildHash}). Variables and functions it defined are gone; redefine what you need.`;
+					resetReason = "snapshot_mismatch";
+					await this.#store.delete(storeKey).catch(() => undefined);
+				} else {
+					throw error;
+				}
+			}
+		} else if (envelope && envelope.state === "ok") {
+			notice = "Your previous REPL session was reset because the available tools changed. Variables and functions it defined are gone; redefine what you need.";
+			resetReason = "decls_changed";
+			await this.#store.delete(storeKey).catch(() => undefined);
+		} else if (envelope && envelope.state === "corrupt") {
+			notice = "Your previous REPL session was reset because its saved snapshot could not be read. Variables and functions it defined are gone; redefine what you need.";
+			resetReason = "corrupt_snapshot";
+			await this.#store.delete(storeKey).catch(() => undefined);
+		}
+
+		await client.sessionCreate({ sessionId, ...decls, ...(limits ? { limits } : {}) });
+		const entry: LiveRepl = {
+			sessionId,
+			key,
+			ownerId,
+			conversationId,
+			declsKey,
+			decls,
+			...(limits ? { limits } : {}),
+			turns: [],
+		};
+		this.#register(entry);
+		return {
+			entry,
+			restored: false,
+			...(notice ? { notice, resetReason } : {}),
+		};
+	}
+
+	#register(entry: LiveRepl): void {
+		this.#live.set(entry.key, entry);
+		this.#bySessionId.set(entry.sessionId, entry);
+	}
+
+	async #loadEnvelope(
+		storeKey: string,
+	): Promise<{ state: "ok"; buildHash: string; snapshotBase64: string; turns: string[]; decls: ReplSnapshotEnvelope["decls"]; limits?: SandboxdLimits } | { state: "corrupt" } | undefined> {
+		const got = await this.#store.get(storeKey).catch(() => null);
+		if (!got) return undefined;
+		try {
+			const parsed = JSON.parse(new TextDecoder().decode(got.body)) as ReplSnapshotEnvelope;
+			if (
+				parsed.version !== 1 ||
+				typeof parsed.snapshotBase64 !== "string" ||
+				!Array.isArray(parsed.turns) ||
+				typeof parsed.decls !== "object" ||
+				parsed.decls === null
+			) {
+				return { state: "corrupt" };
+			}
+			return {
+				state: "ok",
+				buildHash: parsed.buildHash,
+				snapshotBase64: parsed.snapshotBase64,
+				turns: parsed.turns,
+				decls: parsed.decls,
+				...(parsed.limits ? { limits: parsed.limits } : {}),
+			};
+		} catch {
+			return { state: "corrupt" };
+		}
+	}
+
+	async #persist(entry: LiveRepl): Promise<void> {
+		const saved = await this.#clientFactory().sessionSave(entry.sessionId);
+		await this.#putEnvelope(entry, saved.snapshotBase64, saved.buildHash);
+	}
+
+	async #persistEvicted(event: { sessionId: string; snapshotBase64: string; buildHash: string }): Promise<void> {
+		const entry = this.#bySessionId.get(event.sessionId);
+		if (!entry) return;
+		await this.#putEnvelope(entry, event.snapshotBase64, event.buildHash);
+	}
+
+	async #putEnvelope(entry: LiveRepl, snapshotBase64: string, buildHash: string): Promise<void> {
+		const envelope: ReplSnapshotEnvelope = {
+			version: 1,
+			buildHash,
+			snapshotBase64,
+			turns: [...entry.turns],
+			decls: entry.decls,
+			...(entry.limits ? { limits: entry.limits } : {}),
+			savedAt: this.#now(),
+		};
+		await this.#store.put(replStoreKey(entry.ownerId, entry.conversationId), new TextEncoder().encode(JSON.stringify(envelope)), {
+			contentType: "application/json",
+		});
+	}
+}
+
+function declsFingerprint(decls: ReplSnapshotEnvelope["decls"]): string {
+	return createHash("sha256").update(JSON.stringify(decls)).digest("hex");
+}

@@ -7,7 +7,13 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { NewChatDialog } from "~/components/new-chat";
 import type { Agent, Session } from "~/lib/pim-api";
@@ -101,4 +107,89 @@ it("falls back to your default agent when the open chat is a temporary agent's, 
     "/chat/c1",
   );
   expect(await screen.findByText("New chat with Rowan")).toBeTruthy();
+});
+
+it("clears the saved draft when a message is submitted", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/sessions") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "s_new",
+            title: null,
+            createdAt: 1,
+            updatedAt: 1,
+            responseAt: null,
+            busy: false,
+            unread: false,
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (
+        url.includes("/api/sessions/s_new/messages") &&
+        init?.method === "POST"
+      ) {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    }),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(agentsQuery().queryKey, withAgents);
+  client.setQueryData(sessionsQuery().queryKey, []);
+  const root = createRootRoute({
+    component: () => <NewChatDialog open onOpenChange={() => {}} />,
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([
+      createRoute({ getParentRoute: () => root, path: "/" }),
+      createRoute({ getParentRoute: () => root, path: "/chat/$sessionId" }),
+    ]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  const { unmount } = render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+
+  const box = (await screen.findByPlaceholderText(
+    "Message Rowan…",
+  )) as HTMLTextAreaElement;
+  fireEvent.change(box, { target: { value: "Hello from modal" } });
+  expect(box.value).toBe("Hello from modal");
+
+  const form = box.closest("form");
+  expect(form).toBeTruthy();
+  if (form) fireEvent.submit(form);
+
+  await waitFor(() => {
+    expect(router.state.location.pathname).toBe("/chat/s_new");
+  });
+  unmount();
+
+  // Reopen the New chat modal: the submitted message must not linger as a draft.
+  const router2 = createRouter({
+    routeTree: root.addChildren([
+      createRoute({ getParentRoute: () => root, path: "/" }),
+    ]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router2} />
+    </QueryClientProvider>,
+  );
+  const reopened = (await screen.findByPlaceholderText(
+    "Message Rowan…",
+  )) as HTMLTextAreaElement;
+  expect(reopened.value).toBe("");
 });

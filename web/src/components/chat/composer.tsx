@@ -538,6 +538,10 @@ function ComposerInner({
       : file.filename;
 
   const send = (content: UserContent) => {
+    // Clear any saved draft before onSend, which may unmount this composer
+    // immediately (for example, NewChatDialog dismissing on submit) before
+    // PromptInput's post-submit clear() effect can run.
+    if (draftKey) drafts.delete(draftKey);
     // Dismiss the phone's keyboard, including when sending opens a new chat.
     if (touchInput) textareaRef.current?.blur();
     onSend(content);

@@ -1,0 +1,27 @@
+# The sandboxd sidecar image: a standalone psychoscript sandbox (services/sandboxd) for
+# stateless codemode execution and persistent REPL sessions over WebSocket. Pim reaches it
+# when PIM_SANDBOXD_URL is set on the server; it is horizontally scalable and stateless
+# across replicas except for the snapshot bytes its clients persist.
+#
+#   docker build -f deploy/Dockerfile.sandboxd -t pim-sandboxd:0.1.0 .
+#
+# Configuration is by environment (PIM_SANDBOXD_BIND, PIM_SANDBOXD_SECRET, and the
+# PIM_SANDBOXD_* limit variables documented in services/sandboxd/README.md). Liveness is
+# probed at GET /healthz; GET /status reports active sessions, executions, heap, uptime,
+# and the psychoscript build hash snapshots are pinned to.
+FROM rust:1.99.1-slim-bookworm AS builder
+# Cargo fetches the pinned psychoscript git dependency during the build.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
+	&& rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY services/sandboxd/Cargo.toml services/sandboxd/Cargo.lock services/sandboxd/rust-toolchain.toml ./
+COPY services/sandboxd/src ./src
+RUN cargo build --locked --release \
+	&& cp target/release/sandboxd /sandboxd
+
+FROM debian:bookworm-slim AS runtime
+RUN groupadd --system sandboxd && useradd --system --gid sandboxd --home-dir /nonexistent sandboxd
+COPY --from=builder /sandboxd /usr/local/bin/sandboxd
+USER sandboxd
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/sandboxd"]

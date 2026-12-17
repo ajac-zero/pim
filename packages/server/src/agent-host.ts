@@ -40,6 +40,7 @@ import { CodexImagesClient } from "./codex-images.ts";
 import { imageEndpoints } from "./image-tools.ts";
 import { hostopsExtension } from "./hostops/tools.ts";
 import { createPimCodemodeExtension, createPimCodemodeSandbox, DEFAULT_CODEMODE_MEMORY_BYTES, type PimCodemodeLimits } from "./codemode/engine.ts";
+import { createSandboxdCodemodeSandbox } from "./codemode/sandboxd-client.ts";
 import { assertCodemodeGateway, installAgentExtension } from "./codemode/policy.ts";
 import { fileChangesBlock } from "./file-changes.ts";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
@@ -478,7 +479,20 @@ export function createAgentHost(options: AgentHostOptions) {
 	const agentPrincipal = (ownerId: string, agentId?: string): Principal => ({ kind: "agent", ownerId: OwnerId.parse(ownerId), agentId: agentId ?? "pim" });
 	/** Where `codemode` scripts run, one QuickJS VM in a worker thread for each, concurrency-bounded and heap-capped. */
 	let sandbox: CodemodeSandboxBase | undefined;
-	const codemodeSandbox = () => (sandbox ??= options.codemodeSandbox ?? createPimCodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES, ...(parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES) ? { maxConcurrentSandboxes: parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES) } : {}) }));
+	const codemodeSandbox = () =>
+		(sandbox ??= options.codemodeSandbox ??
+			(env.PIM_SANDBOXD_URL
+				? createSandboxdCodemodeSandbox({
+						url: env.PIM_SANDBOXD_URL,
+						...(env.PIM_SANDBOXD_SECRET ? { secret: env.PIM_SANDBOXD_SECRET } : {}),
+						memoryLimitBytes: CODEMODE_MEMORY_BYTES,
+					})
+				: createPimCodemodeSandbox({
+						memoryLimitBytes: CODEMODE_MEMORY_BYTES,
+						...(parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES)
+							? { maxConcurrentSandboxes: parseEnvInt(env.PIM_CODEMODE_MAX_CONCURRENT_SANDBOXES) }
+							: {}),
+					})));
 	const codemodeLimits: PimCodemodeLimits = {
 		...(parseEnvInt(env.PIM_CODEMODE_MAX_ACTIVE_CPU_MS) ? { maxActiveCpuMs: parseEnvInt(env.PIM_CODEMODE_MAX_ACTIVE_CPU_MS) } : {}),
 		...(parseEnvInt(env.PIM_CODEMODE_MAX_TOOL_CALLS) ? { maxToolCalls: parseEnvInt(env.PIM_CODEMODE_MAX_TOOL_CALLS) } : {}),

@@ -5,7 +5,7 @@ import { notifyPass, LOOKBACK_MS } from "@pim/server/notifier";
 import { vapidFromEnv } from "@pim/server/push";
 import { RENEW_MARGIN_MS } from "@pim/server/watches";
 import { closeWorkerPools, envRecordOf, objectStoreOfEnv, publicUrlOf, workerPool, type WorkerEnv } from "../env.ts";
-import { runtimeOf, wakeObject } from "../runtime.ts";
+import { runtimeOf, wakeRunner } from "../runtime.ts";
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -62,9 +62,47 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 		return nextMaintenanceDueAt(workerPool(this.env, { name: "maintenance" }), { lookbackMs: LOOKBACK_MS, renewMarginMs: RENEW_MARGIN_MS });
 	}
 
-	/** Wakes the Runner object when a pass admitted work for it. */
+	/**
+	 * The owners with work a Runner shard should drain now: partitions due or needing an owner, commands in
+	 * either inbox still pending. Read across owners in one transaction under the `pim.scope = 'all'` admission
+	 * the relay and claim policies grant (migrations 0602, 0105); bounded so a wake never fans out without limit.
+	 */
+	protected async pendingOwnerIds(): Promise<string[]> {
+		const pool = workerPool(this.env, { name: "maintenance" });
+		const client = await pool.connect();
+		try {
+			await client.query("BEGIN");
+			await client.query("SELECT set_config('pim.scope', 'all', true)");
+			const { rows } = await client.query<{ owner_id: string }>(
+				`SELECT DISTINCT owner_id FROM (
+					SELECT owner_id FROM pim_runtime.due_work WHERE state = 'needs_owner' OR next_due_at <= clock_timestamp()
+					UNION SELECT owner_id FROM pim_runtime.command_inbox WHERE done_at IS NULL
+					UNION SELECT owner_id FROM pim_app.command_inbox WHERE available_at <= now() AND (claimed_until IS NULL OR claimed_until < now())
+				) pending ORDER BY owner_id LIMIT 500`,
+			);
+			await client.query("COMMIT");
+			return rows.map((row) => row.owner_id);
+		} catch (error) {
+			await client.query("ROLLBACK").catch(() => undefined);
+			throw error;
+		} finally {
+			client.release();
+		}
+	}
+
+	/** Wakes each owner shard that has pending work, in bounded concurrency; when the owners cannot be read, wakes the legacy unscoped Runner once so admitted work is never stranded. */
 	protected async wakeRunner(): Promise<void> {
-		await wakeObject(this.env, this.env.RUNNER, "runner", "/wake");
+		let owners: string[] | undefined;
+		try {
+			owners = await this.pendingOwnerIds();
+		} catch (error) {
+			console.error("maintenance pending owners", error);
+		}
+		if (owners === undefined) {
+			await wakeRunner(this.env);
+			return;
+		}
+		for (let at = 0; at < owners.length; at += 8) await Promise.all(owners.slice(at, at + 8).map((ownerId) => wakeRunner(this.env, ownerId)));
 	}
 
 	/** Arms the alarm for the next deadline, or clears it when nothing is scheduled. Returns the deadline it armed. */

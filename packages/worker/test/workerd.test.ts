@@ -75,23 +75,18 @@ describe("the bundle in workerd", () => {
 
 		const runner = await (await stubOf("RUNNER", "runner")).fetch("http://runner/status");
 		expect(await runner.json()).toMatchObject({ draining: false, lastDrain: null, nextAlarm: null });
+
+		// Sharded names address per-owner objects, which report their owner.
+		const shard = await (await stubOf("RUNNER", "runner:o_probe")).fetch("http://runner/status");
+		expect(await shard.json()).toMatchObject({ ownerId: "o_probe" });
+		const liveShard = await (await stubOf("LIVE_RELAY", "live:o_probe")).fetch("http://relay/internal/status");
+		expect(await liveShard.json()).toMatchObject({ ownerId: "o_probe" });
 	});
 
-	it("upgrades a WebSocket to /live through the Worker and closes it unauthorized in the relay object", async () => {
-		const url = await mf.ready;
-		const wsUrl = `ws://127.0.0.1:${url.port}/live`;
-		const code = await new Promise<number>((resolve, reject) => {
-			const socket = new WebSocket(wsUrl);
-			const timer = setTimeout(() => reject(new Error("timed out waiting for the socket to close")), 30_000);
-			socket.addEventListener("close", (event) => {
-				clearTimeout(timer);
-				resolve((event as CloseEvent).code);
-			});
-			socket.addEventListener("error", () => {
-				clearTimeout(timer);
-				reject(new Error("websocket error before close"));
-			});
-		});
-		expect(code).toBe(4003);
+	it("refuses an unauthenticated WebSocket upgrade to /live at the Worker with 401, before any relay object", async () => {
+		// No credentials: the Worker's Live identity answer is undefined without touching the unreachable database, so the upgrade fails fast.
+		const res = await mf.dispatchFetch("http://localhost/live", { headers: { upgrade: "websocket" } });
+		expect(res.status).toBe(401);
+		expect(await res.json()).toEqual({ error: "unauthorized" });
 	});
 });

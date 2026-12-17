@@ -102,6 +102,8 @@ export type RunnerOptions = {
 	readonly durability?: DurabilityProfile;
 	/** Claim only this owner's partitions; unset claims any (a shared Runner pool). */
 	readonly ownerFilter?: string;
+	/** Claim only this owner's partitions, as `ownerFilter` does; the name a per-owner shard (such as a Worker `RunnerDO`) passes. When both are set, `ownerId` wins. Unset claims any owner, as a shared Runner pool does. */
+	readonly ownerId?: string;
 	/** The claim and pump interval; default 500 ms. */
 	readonly pollMs?: number;
 	/** Listen for wake notifications besides polling. Polling alone is always enough; default true. */
@@ -782,6 +784,8 @@ export class Runner {
 	readonly idleUnloadMs: number;
 	readonly assessEveryMs: number;
 	readonly maxResident: number;
+	/** The one owner this Runner claims partitions for, when it is a per-owner shard; undefined claims any owner. */
+	readonly ownerId: string | undefined;
 	readonly onCommit: RunnerOptions["onCommit"];
 	readonly harnessOptions: RunnerOptions["harnessOptions"];
 	readonly homeRoot: RunnerOptions["homeRoot"];
@@ -816,6 +820,7 @@ export class Runner {
 		this.idleUnloadMs = options.idleUnloadMs ?? 30_000;
 		this.assessEveryMs = Math.max(50, Math.floor((options.pollMs ?? 500) * 2));
 		this.maxResident = options.maxResident ?? 64;
+		this.ownerId = options.ownerId ?? options.ownerFilter;
 		this.onCommit = options.onCommit;
 		this.harnessOptions = options.harnessOptions;
 		this.homeRoot = options.homeRoot;
@@ -870,8 +875,9 @@ export class Runner {
 		if (this.#resident.get(keyOf(resident.ownerId, resident.partitionId)) === resident) this.#resident.delete(keyOf(resident.ownerId, resident.partitionId));
 	}
 
-	/** Take a specific partition now (when it is free) and load it. */
+	/** Take a specific partition now (when it is free) and load it. A per-owner Runner never takes another owner's partition. */
 	async activate(ownerId: string, partitionId: string): Promise<ResidentPartition | undefined> {
+		if (this.ownerId !== undefined && this.ownerId !== ownerId) return undefined;
 		const lease = await this.steward.acquire(ownerId, partitionId);
 		return lease === undefined ? undefined : this.#load(lease);
 	}
@@ -987,7 +993,7 @@ export class Runner {
 	async #tick(): Promise<void> {
 		try {
 			while (this.#running && !this.steward.draining && this.#resident.size < this.maxResident) {
-				const lease = await this.steward.claimNext(this.#options.ownerFilter === undefined ? {} : { ownerId: this.#options.ownerFilter });
+				const lease = await this.steward.claimNext(this.ownerId === undefined ? {} : { ownerId: this.ownerId });
 				if (lease === undefined) break;
 				this.#claimed = true;
 				try {

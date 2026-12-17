@@ -12,14 +12,47 @@ import { serveSays } from "@pim/server/live-says";
 import { envRecordOf, objectStoreOfEnv, publicUrlOf, workerPool, type WorkerEnv } from "./env.ts";
 import { LiveRelayPulse, LocalPulse } from "./pulse.ts";
 
+/** The RunnerDO shard's name for one owner (`runner:<ownerId>`); the legacy unscoped object is `runner`. */
+export const runnerNameFor = (ownerId?: string): string => (ownerId ? `runner:${ownerId}` : "runner");
+
+/** The LiveRelayDO shard's name for one owner (`live:<ownerId>`); the legacy unscoped object is `live`. */
+export const liveRelayNameFor = (ownerId?: string): string => (ownerId ? `live:${ownerId}` : "live");
+
+/** The owner a shard name (`runner:<ownerId>`, `live:<ownerId>`) belongs to, or undefined for the legacy unscoped name. */
+export const ownerIdOfShardName = (name: string | undefined, prefix: "runner" | "live"): string | undefined => {
+	if (!name?.startsWith(`${prefix}:`)) return undefined;
+	const ownerId = name.slice(prefix.length + 1);
+	return ownerId.length > 0 ? ownerId : undefined;
+};
+
+/** The owner a pulse or relay body is for: its `ownerId`, or a hint's. */
+const ownerIdOfBody = (body: unknown): string | undefined => {
+	if (typeof body !== "object" || body === null) return undefined;
+	const record = body as { ownerId?: unknown; hint?: { ownerId?: unknown } };
+	if (typeof record.ownerId === "string" && record.ownerId) return record.ownerId;
+	return typeof record.hint?.ownerId === "string" && record.hint.ownerId ? record.hint.ownerId : undefined;
+};
+
+/** Wakes one owner's RunnerDO shard (the legacy `runner` when no owner is named), telling it its owner so a first wake binds the shard. */
+export async function wakeRunner(env: WorkerEnv, ownerId?: string): Promise<void> {
+	if (!env.RUNNER) return;
+	await env.RUNNER.getByName(runnerNameFor(ownerId)).fetch("http://pim/wake", {
+		method: "POST",
+		headers: { "content-type": "application/json", ...(env.PIM_INGRESS_SECRET ? { "x-pim-ingress-secret": env.PIM_INGRESS_SECRET } : {}) },
+		body: JSON.stringify(ownerId ? { ownerId } : {}),
+	}).catch(() => undefined);
+}
+
 /**
  * How one isolate's parts reach the `LiveRelayDO`: a POST to its internal endpoints, with
- * the ingress secret when one is configured. A missing binding means the sockets are not
- * held anywhere, and publishing is a no-op the hub's heartbeat later repairs.
+ * the ingress secret when one is configured. Every pulse body names its owner (a hint
+ * carries it), so the post goes to that owner's `live:<ownerId>` shard. A missing binding
+ * means the sockets are not held anywhere, and publishing is a no-op the hub's heartbeat
+ * later repairs.
  */
 export function liveRelayPost(env: WorkerEnv): (path: string, body: unknown) => Promise<void> {
 	return async (path, body) => {
-		const stub = env.LIVE_RELAY?.getByName("live");
+		const stub = env.LIVE_RELAY?.getByName(liveRelayNameFor(ownerIdOfBody(body)));
 		if (!stub) return;
 		await stub.fetch(`http://live-relay${path}`, {
 			method: "POST",
@@ -157,14 +190,14 @@ export function liveRelayBusOf(env: WorkerEnv): WorkerRelayBus {
 		hear,
 		serve: (ownerId, handlers, target) => add(served, keyOf(ownerId, target), handlers),
 		async request(ownerId: string, request: RelayRequest, _timeoutMs: number, target?: string) {
-			const response = await postToObject(env, env.LIVE_RELAY, "live", "/internal/relay", { ownerId, target, request, timeoutMs: _timeoutMs }).catch(() => undefined);
+			const response = await postToObject(env, env.LIVE_RELAY, liveRelayNameFor(ownerId), "/internal/relay", { ownerId, target, request, timeoutMs: _timeoutMs }).catch(() => undefined);
 			if (!response || response.status === 404) throw new RelayNobody();
 			const body = (await response.json().catch(() => undefined)) as { reply?: Awaited<ReturnType<RelayBus["request"]>> } | undefined;
 			if (!body?.reply) throw new RelayNobody();
 			return body.reply;
 		},
 		publish(ownerId, message, target) {
-			void postToObject(env, env.LIVE_RELAY, "live", "/internal/relay-stream", { ownerId, target, message }).catch(() => undefined);
+			void postToObject(env, env.LIVE_RELAY, liveRelayNameFor(ownerId), "/internal/relay-stream", { ownerId, target, message }).catch(() => undefined);
 		},
 		subscribe: (ownerId, handler, target) => add(listening, keyOf(ownerId, target), handler),
 	};

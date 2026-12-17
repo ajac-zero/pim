@@ -22,6 +22,8 @@ const TABLES = ["projection_watermarks", "projection_applied", "chat_transcript_
 export type ProjectorOptions = {
 	/** Announces new events after they commit. Optional: a Live service finds them in PostgreSQL either way. */
 	pulse?: Pulse;
+	/** Project only this owner's commits; unset projects any owner's, as a shared projector does. A per-owner shard (a Worker `RunnerDO` for one owner) sets it so its drains never project another owner's commits. */
+	ownerId?: string;
 	/** The projection's version: the outbox events it projects are those stamped with it. Bumped when a projection's logic changes. */
 	projectionVersion?: number;
 	/** Where committed runtime truth is read from. Default: the rows of `pim_runtime.runtime_outbox` taken as Live's events. */
@@ -52,6 +54,7 @@ export class Projector {
 	readonly #pulse: Pulse | undefined;
 	readonly #source: OutboxSource;
 	readonly #now: () => number;
+	readonly #ownerId: string | undefined;
 
 	constructor(pool: Pool, options: ProjectorOptions = {}) {
 		this.#pool = pool;
@@ -59,10 +62,17 @@ export class Projector {
 		this.version = options.projectionVersion ?? 1;
 		this.#source = options.source ?? tableOutboxSource(pool);
 		this.#now = options.now ?? Date.now;
+		this.#ownerId = options.ownerId;
+	}
+
+	/** Whether this projector may project `ownerId`'s commits: always when unscoped, only its own owner when scoped. */
+	#inScope(ownerId: string): boolean {
+		return this.#ownerId === undefined || this.#ownerId === ownerId;
 	}
 
 	/** Projects the commits of one partition after its watermark, in order, until the source has none next; how many were applied. */
 	async drain(ownerId: string, partitionId: string, batch = 200): Promise<number> {
+		if (!this.#inScope(ownerId)) return 0;
 		let applied = 0;
 		for (;;) {
 			const mark = await withOwner(this.#pool, ownerId, async (client) => {
@@ -89,7 +99,7 @@ export class Projector {
 	 * A partition with no watermark (never projected, or reset by a rebuild) counts as due at sequence zero.
 	 */
 	async #partitionsDue(): Promise<{ ownerId: string; partitionId: string }[]> {
-		const heads = await this.#source.heads(this.version);
+		const heads = (await this.#source.heads(this.version)).filter((head) => this.#inScope(head.ownerId));
 		const marks = new Map<string, number>();
 		for (const ownerId of new Set(heads.map((head) => head.ownerId))) {
 			await withOwner(this.#pool, ownerId, async (client) => {
@@ -118,6 +128,7 @@ export class Projector {
 
 	/** Applies one event as a commit of its own; false when it was applied before or is not one Live projects. */
 	async apply(event: RuntimeOutboxEvent): Promise<boolean> {
+		if (!this.#inScope(event.ownerId)) return false;
 		return (await this.#applyCommit(event.ownerId, event.partitionId, { commitSeq: event.commitSeq, committedAt: new Date(event.committedAt), events: [event] }, null)) === "applied";
 	}
 
@@ -273,6 +284,7 @@ export class Projector {
 	 * cursors into the old rows are served from the new ones where their row exists, and told to take a snapshot where it doesn't.
 	 */
 	async rebuild(ownerId: string): Promise<number> {
+		if (!this.#inScope(ownerId)) return 0;
 		await withOwner(this.#pool, ownerId, async (client) => {
 			await client.query("SELECT pg_advisory_xact_lock(hashtext('pim_projection'), hashtext($1))", [ownerId]);
 			for (const table of TABLES) await client.query(`DELETE FROM pim_projection.${table}`);
@@ -285,7 +297,7 @@ export class Projector {
 	/** How far behind the outbox each partition's projection is, in commits and in the age of its oldest unprojected commit. */
 	async lag(): Promise<Lag[]> {
 		const lags: Lag[] = [];
-		for (const group of await this.#source.heads(this.version)) {
+		for (const group of (await this.#source.heads(this.version)).filter((head) => this.#inScope(head.ownerId))) {
 			const projected = await withOwner(this.#pool, group.ownerId, async (client) => {
 				const mark = await client.query<{ projected_seq: string }>("SELECT projected_seq FROM pim_projection.projection_watermarks WHERE partition_id = $1 AND projection_version = $2", [group.partitionId, this.version]);
 				return num(mark.rows[0]?.projected_seq);

@@ -3,7 +3,7 @@ import { openString, sealString, KeyringCrypto } from "@pim/app/crypto";
 import { LiveRelayDO } from "../src/do/live-relay.ts";
 import type { WorkerEnv } from "../src/env.ts";
 import { LocalPulse } from "../src/pulse.ts";
-import { FakeDOContext, FakeWebSocket } from "./support/fakes.ts";
+import { FakeDOContext, FakeWebSocket, RecordingNamespace, RecordingStub } from "./support/fakes.ts";
 
 const cryptoKey = new KeyringCrypto("test", { test: new Uint8Array(32).fill(7) });
 const principal = { kind: "user", ownerId: "owner-1", role: "member", sessionId: "s1" } as never;
@@ -28,6 +28,16 @@ class TestLiveRelayDO extends LiveRelayDO {
 		readonly fakes: Fakes,
 	) {
 		super(ctx as never, env);
+	}
+
+	/** The owner this shard serves, from its name. */
+	shardOwner(): string | undefined {
+		return this.ownerId();
+	}
+
+	/** Publishes one frame on this object's relay bus, as a held Outpost socket's frame would. */
+	publishRelay(ownerId: string, message: never): void {
+		this.relayBus().publish(ownerId, message);
 	}
 
 	protected override createRuntime(): never {
@@ -258,6 +268,29 @@ describe("LiveRelayDO", () => {
 		const refused = await relay.fetch(new Request("http://relay/api/ws?session=s1", { headers: { upgrade: "websocket" } }));
 		expect(refused.status).toBe(400);
 		expect(fakes.liveFrames).toEqual([]);
+	});
+
+	it("is bound to the owner in its shard name, reports it in /internal/status, and forwards published frames to that owner's Runner shard", async () => {
+		const ctx = new FakeDOContext();
+		ctx.id = { name: "live:owner-1" };
+		const fakes = fakesOf();
+		const runnerStub = new RecordingStub();
+		const runnerNs = new RecordingNamespace(runnerStub);
+		const relay = new TestLiveRelayDO(ctx, { RUNNER: runnerNs }, fakes);
+		expect(relay.shardOwner()).toBe("owner-1");
+
+		const status = await relay.fetch(new Request("http://relay/internal/status"));
+		expect(await status.json()).toMatchObject({ live: 0, outpost: 0, ownerId: "owner-1" });
+
+		// A frame published for owner-1 goes to runner:owner-1, never the legacy singleton; another owner's frame goes to its own shard.
+		relay.publishRelay("owner-1", { type: "reply", id: "r1" } as never);
+		relay.publishRelay("owner-2", { type: "reply", id: "r2" } as never);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(runnerNs.names).toEqual(["runner:owner-1", "runner:owner-2"]);
+		expect(runnerStub.calls.map((call) => JSON.parse(String(call.init?.body ?? "{}")))).toEqual([
+			{ ownerId: "owner-1", message: { type: "reply", id: "r1" } },
+			{ ownerId: "owner-2", message: { type: "reply", id: "r2" } },
+		]);
 	});
 
 	it("seals what it stores so a stored record opens only with the same key and context", async () => {

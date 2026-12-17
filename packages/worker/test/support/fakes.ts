@@ -118,6 +118,8 @@ export class FakeWebSocket implements WorkerWebSocket {
 export class FakeDOContext implements WorkerDOState {
 	readonly storage = new FakeDOStorage();
 	readonly accepted = new Map<WorkerWebSocket, string[]>();
+	/** The name this object is addressed by, as workerd reports it for `getByName` (`runner:<ownerId>`, `live:<ownerId>`); set before constructing the object. */
+	id?: { readonly name?: string };
 
 	async blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
 		return callback();
@@ -142,10 +144,12 @@ export class RecordingStub {
 	}
 }
 
-/** A namespace whose every name resolves to one recording stub. */
+/** A namespace whose every name resolves to one recording stub, recording the names it was addressed by (the shard keys). */
 export class RecordingNamespace implements WorkerDONamespace {
+	readonly names: string[] = [];
 	constructor(readonly stub: RecordingStub) {}
-	getByName(): WorkerDOStub {
+	getByName(name: string): WorkerDOStub {
+		this.names.push(name);
 		return this.stub as unknown as WorkerDOStub;
 	}
 	get(): WorkerDOStub {

@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { closeWorkerPools, type WorkerEnv } from "../src/env.ts";
 import { workerFetch } from "../src/fetch.ts";
+import { liveRelayBusOf, liveRelayPost, runnerNameFor, liveRelayNameFor, ownerIdOfShardName } from "../src/runtime.ts";
 import { FakeExecutionContext, MemoryR2Bucket, RecordingNamespace, RecordingStub } from "./support/fakes.ts";
 
 const DB = "postgres://pim:pim@127.0.0.1:1/pim-worker-test";
@@ -37,14 +38,60 @@ describe("workerFetch routing", () => {
 		expect(allowed.status).toBe(404);
 	});
 
-	it("forwards WebSocket upgrades for Live and Outpost paths to the LiveRelayDO", async () => {
+	it("forwards authenticated WebSocket upgrades for Live and Outpost paths to the owner's LiveRelayDO shard", async () => {
 		const stub = new RecordingStub(() => new Response(null, { status: 200, headers: { "x-relay": "yes" } }));
-		const env = envWith({ LIVE_RELAY: new RecordingNamespace(stub) });
+		const relay = new RecordingNamespace(stub);
+		const env = envWith({ LIVE_RELAY: relay });
+		const deps = { ownerOfUpgrade: async () => "o_owner1" };
 		for (const path of ["/live", "/api/ws", "/api/computer/connect", "/api/outpost/connect"]) {
-			const res = await workerFetch(new Request(`http://localhost${path}`, { headers: { upgrade: "websocket" } }), env);
+			const res = await workerFetch(new Request(`http://localhost${path}`, { headers: { upgrade: "websocket" } }), env, undefined, deps);
 			expect(res.headers.get("x-relay")).toBe("yes");
 		}
 		expect(stub.calls.map((call) => new URL(call.url).pathname)).toEqual(["/live", "/api/ws", "/api/computer/connect", "/api/outpost/connect"]);
+		expect(relay.names).toEqual(["live:o_owner1", "live:o_owner1", "live:o_owner1", "live:o_owner1"]);
+	});
+
+	it("fails unauthenticated WebSocket upgrades fast with 401 instead of hitting a LiveRelayDO", async () => {
+		const stub = new RecordingStub();
+		const relay = new RecordingNamespace(stub);
+		const env = envWith({ LIVE_RELAY: relay });
+		// No credentials at all: the default Live identity answer is undefined without touching the database.
+		for (const path of ["/live", "/api/computer/connect"]) {
+			const res = await workerFetch(new Request(`http://localhost${path}`, { headers: { upgrade: "websocket" } }), env);
+			expect(res.status).toBe(401);
+		}
+		// An identity that refuses also fails fast, for every path.
+		const refused = await workerFetch(new Request("http://localhost/live", { headers: { upgrade: "websocket" } }), env, undefined, { ownerOfUpgrade: async () => undefined });
+		expect(refused.status).toBe(401);
+		expect(stub.calls).toEqual([]);
+		expect(relay.names).toEqual([]);
+	});
+
+	it("names shards per owner and reads the owner back out of a shard name", () => {
+		expect(runnerNameFor("o_a")).toBe("runner:o_a");
+		expect(runnerNameFor()).toBe("runner");
+		expect(liveRelayNameFor("o_a")).toBe("live:o_a");
+		expect(liveRelayNameFor()).toBe("live");
+		expect(ownerIdOfShardName("runner:o_a", "runner")).toBe("o_a");
+		expect(ownerIdOfShardName("live:o_a", "live")).toBe("o_a");
+		expect(ownerIdOfShardName("runner", "runner")).toBeUndefined();
+		expect(ownerIdOfShardName("live:", "live")).toBeUndefined();
+		expect(ownerIdOfShardName(undefined, "live")).toBeUndefined();
+	});
+
+	it("routes liveRelayPost and the relay bus to the owner's LiveRelayDO shard by the owner each body carries", async () => {
+		const stub = new RecordingStub(() => new Response(JSON.stringify({ reply: { ok: true, status: 200 } }), { headers: { "content-type": "application/json" } }));
+		const relay = new RecordingNamespace(stub);
+		const env = envWith({ LIVE_RELAY: relay });
+		const post = liveRelayPost(env);
+		await post("/internal/pulse", { topic: "sidebar", hint: { ownerId: "o_a", cursor: "p:1" } });
+		await post("/internal/notice", { ownerId: "o_b", notice: { kind: "computer" } });
+		const bus = liveRelayBusOf(env);
+		await bus.request("o_a", { id: "r1" } as never, 1_000);
+		bus.publish("o_b", { type: "stream" } as never);
+		// The publish posts without awaiting; let it land.
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(relay.names).toEqual(["live:o_a", "live:o_b", "live:o_a", "live:o_b"]);
 	});
 
 	it("refuses a WebSocket upgrade when no relay object is bound", async () => {
@@ -82,11 +129,12 @@ describe("workerFetch routing", () => {
 		}
 	});
 
-	it("wakes the Runner and Maintenance objects after a successful mutating request, through waitUntil", async () => {
+	it("wakes the owner's Runner shard and Maintenance after a successful mutating request, through waitUntil", async () => {
 		const runner = new RecordingStub();
 		const maintenance = new RecordingStub();
+		const runnerNs = new RecordingNamespace(runner);
 		const ctx = new FakeExecutionContext();
-		const env = envWith({ RUNNER: new RecordingNamespace(runner), MAINTENANCE: new RecordingNamespace(maintenance) });
+		const env = envWith({ RUNNER: runnerNs, MAINTENANCE: new RecordingNamespace(maintenance) });
 		const res = await workerFetch(
 			new Request("http://localhost/internal/say", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ownerId: "o1", said: { kind: "watch_file", connection: "c1" } }) }),
 			env,
@@ -96,7 +144,41 @@ describe("workerFetch routing", () => {
 		expect(ctx.waited.length).toBe(1);
 		await Promise.all(ctx.waited);
 		expect(runner.calls.map((call) => new URL(call.url).pathname)).toEqual(["/wake"]);
+		expect(runnerNs.names).toEqual(["runner:o1"]);
+		// The wake names its owner, binding the shard on first wake.
+		expect(JSON.parse(String((runner.calls[0]!.init?.body as string) ?? "{}"))).toEqual({ ownerId: "o1" });
 		expect(maintenance.calls.map((call) => new URL(call.url).pathname)).toEqual(["/wake"]);
+	});
+
+	it("wakes the legacy unscoped Runner when a successful mutating route authenticated nobody, and the resolved owner's shard when it did", async () => {
+		const runner = new RecordingStub();
+		const runnerNs = new RecordingNamespace(runner);
+		const ctx = new FakeExecutionContext();
+		const env = envWith({ RUNNER: runnerNs });
+		// A saying with no ownerId: nothing authenticated the request, so the legacy shard drains it (public routes enqueue work with no owner).
+		const anon = await workerFetch(
+			new Request("http://localhost/internal/say", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ said: { kind: "watch_file", connection: "c1" } }) }),
+			env,
+			ctx,
+			{ ownerOfMutating: async () => undefined },
+		);
+		expect(anon.status).toBe(200);
+		// A Gate mutating route whose authentication resolves an owner wakes only that owner's shard.
+		const owned = await workerFetch(new Request("http://localhost/internal/say", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ said: { kind: "watch_file", connection: "c2" } }) }), env, ctx, { ownerOfMutating: async () => "o_gate" });
+		expect(owned.status).toBe(200);
+		await Promise.all(ctx.waited);
+		expect(runnerNs.names).toEqual(["runner", "runner:o_gate"]);
+	});
+
+	it("answers /internal/runner-status from the named owner's shard when one is given, else the legacy Runner", async () => {
+		const runner = new RecordingStub(() => new Response(JSON.stringify({ draining: false }), { headers: { "content-type": "application/json" } }));
+		const runnerNs = new RecordingNamespace(runner);
+		const env = envWith({ RUNNER: runnerNs, PIM_DEBUG_TOKEN: "debug-token-123456" });
+		const sharded = await workerFetch(new Request("http://localhost/internal/runner-status?ownerId=o_shard", { headers: { "x-pim-debug": "debug-token-123456" } }), env);
+		expect(sharded.status).toBe(200);
+		const legacy = await workerFetch(new Request("http://localhost/internal/runner-status", { headers: { "x-pim-debug": "debug-token-123456" } }), env);
+		expect(legacy.status).toBe(200);
+		expect(runnerNs.names).toEqual(["runner:o_shard", "runner"]);
 	});
 
 	it("does not wake anything after a failed mutating request", async () => {

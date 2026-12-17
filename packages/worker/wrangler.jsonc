@@ -7,6 +7,9 @@
 	// Postgres is reached with `pg` over the Neon `-pooler` endpoint (PIM_DATABASE_URL)
 	// or a Hyperdrive connection string (the DB binding below). Objects live in R2
 	// (the OBJECTS binding) or, with PIM_S3_* set, in any S3-compatible store.
+	// Codemode scripts run inline in the RunnerDO unless CODEMODE_SANDBOX is bound:
+	// deploy PimCodemodeSandboxDO as its own Worker and bind it here with `script_name`
+	// (commented below), so scripts run in a separate isolate off the Runner's thread.
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "pim",
 	"main": "src/index.ts",
@@ -17,6 +20,8 @@
 			{ "name": "LIVE_RELAY", "class_name": "LiveRelayDO" },
 			{ "name": "MAINTENANCE", "class_name": "MaintenanceDO" },
 			{ "name": "RUNNER", "class_name": "RunnerDO" }
+			// Optional remote codemode, for a separately deployed Worker exporting PimCodemodeSandboxDO:
+			// { "name": "CODEMODE_SANDBOX", "class_name": "PimCodemodeSandboxDO", "script_name": "pim-codemode" }
 		]
 	},
 	"migrations": [

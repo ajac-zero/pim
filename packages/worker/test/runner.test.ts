@@ -35,6 +35,10 @@ class TestRunnerDO extends RunnerDO {
 	commitMidTurn(): Promise<void> {
 		return this.projectSoon();
 	}
+	/** The owner this shard is bound to, as its scoped Runner, relay, projector and settler would read it. */
+	shardOwner(): string | undefined {
+		return this.ownerId();
+	}
 	protected override async settle(): Promise<boolean> {
 		return this.settleQueue.shift() ?? false;
 	}
@@ -129,6 +133,41 @@ describe("RunnerDO", () => {
 		// One drain call, no alarm and no second wake: the passes inside it are immediate, with no resident wait between them.
 		expect(runner.runnerSteps).toBeLessThanOrEqual(3);
 		expect(ctx.storage.alarm).toBeNull();
+	});
+
+	it("is bound to the owner in its shard name, reports it in /status, and a wake naming another owner does not rebind it", async () => {
+		const ctx = new FakeDOContext();
+		ctx.id = { name: "runner:o_shard" };
+		const runner = new TestRunnerDO(ctx as never, {});
+		// The name binds synchronously; the stored binding lands with the constructor's load.
+		expect(runner.shardOwner()).toBe("o_shard");
+
+		const wake = await runner.fetch(new Request("http://runner/wake", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ownerId: "o_other" }) }));
+		expect(wake.status).toBe(200);
+		expect(runner.shardOwner()).toBe("o_shard");
+
+		const status = await (runner.fetch(new Request("http://runner/status")) as Promise<Response>);
+		expect(await status.json()).toMatchObject({ ownerId: "o_shard" });
+		// A fresh object over the same storage (hibernation) is still this owner's shard, from its name and storage.
+		const woken = new TestRunnerDO(ctx as never, {});
+		const wokenStatus = await (woken.fetch(new Request("http://runner/status")) as Promise<Response>);
+		expect(await wokenStatus.json()).toMatchObject({ ownerId: "o_shard" });
+	});
+
+	it("binds a legacy-named object to the owner its first wake names, and keeps that binding across hibernation", async () => {
+		const ctx = new FakeDOContext();
+		const runner = new TestRunnerDO(ctx as never, {});
+		expect(runner.shardOwner()).toBeUndefined();
+
+		const wake = await runner.fetch(new Request("http://runner/wake", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ownerId: "o_first" }) }));
+		expect(wake.status).toBe(200);
+		expect(runner.shardOwner()).toBe("o_first");
+		expect(await ctx.storage.get("ownerId")).toBe("o_first");
+
+		const woken = new TestRunnerDO(ctx as never, {});
+		const status = await (woken.fetch(new Request("http://runner/status")) as Promise<Response>);
+		expect(await status.json()).toMatchObject({ ownerId: "o_first" });
+		expect(woken.shardOwner()).toBe("o_first");
 	});
 
 	it("answers /wake with the drain summary", async () => {

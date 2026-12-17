@@ -14,7 +14,7 @@ import { servePimOsHooks } from "@pim/server/pimos-hooks";
 import { LogStore } from "@pim/live/server/log-store";
 import { envRecordOf, objectStoreOfEnv, publicUrlOf, workerPool, type WorkerEnv } from "../env.ts";
 import { LocalPulse } from "../pulse.ts";
-import { keyringOfEnv, wakeObject } from "../runtime.ts";
+import { keyringOfEnv, ownerIdOfShardName, runnerNameFor, wakeObject, wakeRunner } from "../runtime.ts";
 
 /** The paths whose WebSocket upgrades this object holds: Live for browsers, the computer connect for Outposts. */
 export const LIVE_PATHS = ["/live", "/api/ws"] as const;
@@ -53,7 +53,8 @@ interface RelayRuntime {
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 /**
- * Every Live and Outpost socket in one hibernating Durable Object. Browsers and computers
+ * Every Live and Outpost socket of one owner in one hibernating Durable Object shard
+ * (`live:<ownerId>`; the legacy `live` name is unscoped). Browsers and computers
  * connect to the Worker, which forwards the upgrade here; the sockets are accepted with
  * `ctx.acceptWebSocket`, so the object sleeps at no compute cost while they stay open and
  * workerd wakes it only for a frame. What a wake must rebuild — the Live principal, the
@@ -73,6 +74,11 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 	constructor(ctx: WorkerDOState, env: WorkerEnv) {
 		super(ctx, env);
 		ctx.blockConcurrencyWhile(() => this.#restore()).catch(() => undefined);
+	}
+
+	/** The owner this shard serves, from its name (`live:<ownerId>`); undefined on the legacy unscoped `live` object, which holds any owner's sockets. */
+	protected ownerId(): string | undefined {
+		return ownerIdOfShardName(this.ctx.id?.name, "live");
 	}
 
 	/** The services this object holds its sockets over. Tests substitute their own. */
@@ -99,18 +105,18 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 		);
 		serveSays(app, pulse);
 		const wake = () => {
-			void wakeObject(this.env, this.env.RUNNER, "runner", "/wake");
+			void wakeRunner(this.env, this.ownerId());
 			void wakeObject(this.env, this.env.MAINTENANCE, "maintenance", "/wake");
 		};
 		app.relay.computerTriggers = new ComputerTriggers(app, wake);
 		servePimOsHooks(app, wake);
-		const bus = this.#relayBus();
+		const bus = this.relayBus();
 		app.relay.useBus(bus);
 		return { app, hub, pulse, bus };
 	}
 
-	/** The relay bus this object serves Outposts on: the Relay registers each held socket here, the Runner isolate's calls arrive at `/internal/relay`, and every frame the object publishes is forwarded to the Runner object, whose subscribers are waiting on it. */
-	#relayBus(): RelayBus {
+	/** The relay bus this object serves Outposts on: the Relay registers each held socket here, the Runner isolate's calls arrive at `/internal/relay`, and every frame the object publishes is forwarded to the owner's Runner shard, whose subscribers are waiting on it. */
+	protected relayBus(): RelayBus {
 		const keyOf = (ownerId: string, target?: string) => (target ? `${ownerId}\0${target}` : ownerId);
 		const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 		const add = <T>(map: Map<string, Set<T>>, key: string, entry: T): (() => void) => {
@@ -145,7 +151,7 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 			request: rpc,
 			publish: (ownerId, message, target) => {
 				hearLocal(ownerId, target, message);
-				const runner = this.env.RUNNER?.getByName("runner");
+				const runner = this.env.RUNNER?.getByName(runnerNameFor(ownerId));
 				if (runner) {
 					void runner
 						.fetch("http://runner/internal/relay-stream", {
@@ -300,7 +306,7 @@ export class LiveRelayDO extends DurableObject<WorkerEnv> {
 			let live = 0;
 			let outpost = 0;
 			for (const record of this.#attachments.values()) (record.kind === "live" ? (live += 1) : (outpost += 1));
-			return json({ live, outpost, queuedBytes: hub.queuedBytes });
+			return json({ live, outpost, queuedBytes: hub.queuedBytes, ...(this.ownerId() ? { ownerId: this.ownerId() } : {}) });
 		} else return json({ error: "not found" }, 404);
 		return json({ ok: true });
 	}

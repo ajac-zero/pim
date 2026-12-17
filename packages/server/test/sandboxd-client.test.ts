@@ -373,6 +373,21 @@ describe("SandboxdClient", () => {
 });
 
 describe("createSandboxdCodemodeSandbox", () => {
+	it("builds without a sandboxd url and fails only when a script actually runs", async () => {
+		const saved = process.env.PIM_SANDBOXD_URL;
+		delete process.env.PIM_SANDBOXD_URL;
+		try {
+			// Hosts build this handle at turn startup, often for turns that never run codemode: building must not throw or connect.
+			const sandbox = createSandboxdCodemodeSandbox({});
+			await expect(sandbox.execute("return 1")).rejects.toThrow(/PIM_SANDBOXD_URL/);
+			expect(() => sandbox.start("return 1", { startedAt: 1_700_000_000_000, seed: 1, onCall: () => undefined })).toThrow(/PIM_SANDBOXD_URL/);
+			await sandbox.close();
+		} finally {
+			if (saved === undefined) delete process.env.PIM_SANDBOXD_URL;
+			else process.env.PIM_SANDBOXD_URL = saved;
+		}
+	});
+
 	it("execute() dispatches registered tools and returns the script value", async () => {
 		const { client } = await mockClient();
 		const sandbox = createSandboxdCodemodeSandbox({

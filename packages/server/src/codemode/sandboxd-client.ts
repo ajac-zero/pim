@@ -10,7 +10,11 @@
  */
 import { createHash } from "node:crypto";
 import type {
+	CodemodeExecuteOptions,
 	CodemodeOutputItem,
+	CodemodeResult,
+	CodemodeRun,
+	CodemodeRunOptions,
 	CodemodeSandboxBaseOptions,
 } from "@earendil-works/pi-codemode/portable";
 import { CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
@@ -512,10 +516,15 @@ const FALLBACK_BUILD_HASH = "psychoscript@48cdcf4";
  * A `CodemodeSandboxBase` whose VM is a sandboxd execution: the base class keeps its
  * deterministic start/deliver/journal semantics, and this launcher translates its worker
  * channel onto sandboxd host-call frames. `close()` also closes a client the sandbox owns.
+ *
+ * Constructing the sandbox never connects and never fails for a missing sidecar: hosts build
+ * a handle at turn/Runner startup, often for turns that never run a script. Only actually
+ * executing one (`start`/`execute`) surfaces the configuration error when no url was given.
  */
 export class SandboxdCodemodeSandbox extends CodemodeSandboxBase {
 	readonly #client: SandboxdClient;
 	readonly #ownsClient: boolean;
+	readonly #configurationError: string | undefined;
 
 	constructor(options: SandboxdCodemodeSandboxOptions = {}) {
 		const client =
@@ -527,9 +536,6 @@ export class SandboxdCodemodeSandbox extends CodemodeSandboxBase {
 					: {}),
 				...(options.socketFactory ? { socketFactory: options.socketFactory } : {}),
 			});
-		if (!options.client && !options.url && !process.env.PIM_SANDBOXD_URL) {
-			throw new Error("createSandboxdCodemodeSandbox needs a sandboxd url (option `url` or PIM_SANDBOXD_URL).");
-		}
 		super(
 			{
 				...(options.tools ? { tools: options.tools } : {}),
@@ -541,6 +547,20 @@ export class SandboxdCodemodeSandbox extends CodemodeSandboxBase {
 		);
 		this.#client = client;
 		this.#ownsClient = options.client === undefined;
+		this.#configurationError =
+			options.client === undefined && !options.url && !process.env.PIM_SANDBOXD_URL
+				? "Codemode is not configured: no sandboxd url (option `url` or PIM_SANDBOXD_URL). Set PIM_SANDBOXD_URL (and PIM_SANDBOXD_SECRET) to the sandboxd sidecar."
+				: undefined;
+	}
+
+	override start(code: string, options: CodemodeRunOptions): CodemodeRun {
+		if (this.#configurationError) throw new Error(this.#configurationError);
+		return super.start(code, options);
+	}
+
+	override async execute(code: string, options?: CodemodeExecuteOptions): Promise<CodemodeResult> {
+		if (this.#configurationError) throw new Error(this.#configurationError);
+		return super.execute(code, options);
 	}
 
 	/** The client this sandbox runs on (shared when one was passed in). */

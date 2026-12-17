@@ -297,7 +297,7 @@ jobs:
           PIM_MACOS_HELPER_BIN="$HELPER_BIN" pnpm exec vitest run services/computer/test/computer-files.test.ts services/computer/test/coding-workspace.test.ts services/computer/test/macos-outpost.test.ts services/computer/test/strip-only.test.ts
 
   # The Worker bundle in real workerd (Miniflare) against a real migrated PostgreSQL 17 and MinIO, with the Compose stand-in model: probes, ingress and auth, an object
-  # round-trip, a chat turn whose codemode tool runs in QuickJS WASM, a Live projection over a WebSocket, an Outpost reconnect, and a maintenance alarm firing on time.
+  # round-trip, a chat turn whose codemode tool runs on sandboxd (built below; the harness spawns it and names it with PIM_SANDBOXD_URL), a Live projection over a WebSocket, an Outpost reconnect, and a maintenance alarm firing on time.
   workerd:
     name: Workerd smoke
     needs: changes
@@ -331,6 +331,9 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           filter: "@pim/worker..."
+      - name: Build sandboxd for the codemode sub-test
+        working-directory: services/sandboxd
+        run: cargo build
       - run: pnpm --filter @pim/worker exec vitest run test/workerd-e2e.test.ts
         env:
           PIM_WORKERD_E2E_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres

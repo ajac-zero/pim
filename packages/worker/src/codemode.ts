@@ -7,8 +7,9 @@ import type { WorkerEnv } from "./env.ts";
  * (`services/sandboxd`, the Rust psychoscript sandbox) this Worker points at with
  * `PIM_SANDBOXD_URL` (and `PIM_SANDBOXD_SECRET`), while tools keep running here. There is no
  * in-Worker fallback: workerd cannot compile WebAssembly from bytes at runtime, and sandboxd
- * is the one codemode sandbox everywhere. Without a configured sidecar, constructing the
- * sandbox fails with that configuration error.
+ * is the one codemode sandbox everywhere. Building the handle never fails for a missing
+ * sidecar (the Runner builds one at startup, for turns that may never run a script); only
+ * executing a script surfaces that configuration error.
  */
 export function createWorkerCodemodeSandbox(
 	options: { memoryLimitBytes?: number; env?: WorkerEnv } = {},

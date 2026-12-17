@@ -105,7 +105,7 @@ export type AgentHostOptions = {
 	applyPromotedModel?: ((ownerId: string, conversationId: number, model: { provider: string; modelId: string }, thinkingLevel: ThinkingLevel) => Promise<void> | void) | undefined;
 	/** Server-enforced codemode compute/fanout/output/image budgets; defaults apply when omitted. */
 	codemodeLimits?: PimCodemodeLimits | undefined;
-	/** The sandbox codemode scripts run in, when the caller supplies its own (tests do); absent, the sandboxd sidecar `PIM_SANDBOXD_URL` names, and codemode fails with a configuration error when neither is set. */
+	/** The sandbox codemode scripts run in, when the caller supplies its own (tests do); absent, the sandboxd sidecar `PIM_SANDBOXD_URL` names — with neither, only actually executing a script fails, with that configuration error. */
 	codemodeSandbox?: CodemodeSandboxBase | undefined;
 	/** The host-operations tools, offered to an admin's agents; a deployment with no host daemon (workerd) turns them off, and the tools are left out entirely. Default on. */
 	hostops?: boolean | undefined;
@@ -477,19 +477,15 @@ export function createAgentHost(options: AgentHostOptions) {
 	const now = options.now ?? Date.now;
 	/** The agent a chat runs as, as the Authorizer knows it, for what the host itself does with the person's files: the prompt's skills, the changes told with a message, the environment of the harness. */
 	const agentPrincipal = (ownerId: string, agentId?: string): Principal => ({ kind: "agent", ownerId: OwnerId.parse(ownerId), agentId: agentId ?? "pim" });
-	/** Where `codemode` scripts run: the caller's sandbox when supplied (tests), else the sandboxd sidecar this deployment names. Built on first use, so a host that never runs a script never needs one; with neither, using codemode is a configuration error. */
+	/** Where `codemode` scripts run: the caller's sandbox when supplied (tests), else the sandboxd sidecar this deployment names. Built on first use (turn setup) without connecting or failing: with no sidecar configured, only actually executing a script surfaces the configuration error. */
 	let sandbox: CodemodeSandboxBase | undefined;
 	const codemodeSandbox = () =>
 		(sandbox ??= options.codemodeSandbox ??
-			(env.PIM_SANDBOXD_URL
-				? createSandboxdCodemodeSandbox({
-						url: env.PIM_SANDBOXD_URL,
-						...(env.PIM_SANDBOXD_SECRET ? { secret: env.PIM_SANDBOXD_SECRET } : {}),
-						memoryLimitBytes: CODEMODE_MEMORY_BYTES,
-					})
-				: (() => {
-						throw new Error("Codemode is not configured: set PIM_SANDBOXD_URL (and PIM_SANDBOXD_SECRET) to the sandboxd sidecar, or inject a codemode sandbox.");
-					})()));
+			createSandboxdCodemodeSandbox({
+				url: env.PIM_SANDBOXD_URL ?? "",
+				...(env.PIM_SANDBOXD_SECRET ? { secret: env.PIM_SANDBOXD_SECRET } : {}),
+				memoryLimitBytes: CODEMODE_MEMORY_BYTES,
+			}));
 	const codemodeLimits: PimCodemodeLimits = {
 		...(parseEnvInt(env.PIM_CODEMODE_MAX_ACTIVE_CPU_MS) ? { maxActiveCpuMs: parseEnvInt(env.PIM_CODEMODE_MAX_ACTIVE_CPU_MS) } : {}),
 		...(parseEnvInt(env.PIM_CODEMODE_MAX_TOOL_CALLS) ? { maxToolCalls: parseEnvInt(env.PIM_CODEMODE_MAX_TOOL_CALLS) } : {}),

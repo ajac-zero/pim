@@ -27,10 +27,18 @@ describe("worker codemode sandbox", () => {
 		await bounded.close();
 	});
 
-	it("fails with a clear configuration error when no sidecar is configured", () => {
+	it("builds without a configured sidecar, and fails only when a script actually runs", async () => {
 		delete process.env.PIM_SANDBOXD_URL;
-		expect(() => createWorkerCodemodeSandbox({ env: {} })).toThrow(/sandboxd url.*PIM_SANDBOXD_URL/);
-		expect(() => createWorkerCodemodeSandbox()).toThrow(/PIM_SANDBOXD_URL/);
+		// The Runner builds this handle at startup, for turns that may never run codemode: building must not fail.
+		const sandbox = createWorkerCodemodeSandbox({ env: {} });
+		expect(sandbox).toBeInstanceOf(SandboxdCodemodeSandbox);
+		await expect(sandbox.execute("return 1")).rejects.toThrow(/PIM_SANDBOXD_URL/);
+		expect(() => sandbox.start("return 1", { startedAt: 1_700_000_000_000, seed: 1, onCall: () => undefined })).toThrow(/PIM_SANDBOXD_URL/);
+		await sandbox.close();
+		const bare = createWorkerCodemodeSandbox();
+		expect(bare).toBeInstanceOf(SandboxdCodemodeSandbox);
+		await expect(bare.execute("return 1")).rejects.toThrow(/PIM_SANDBOXD_URL/);
+		await bare.close();
 	});
 
 	it("exports no Durable Object sandbox: there is no in-Worker codemode path", async () => {

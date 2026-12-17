@@ -399,7 +399,7 @@ suite("workerd end-to-end conformance", () => {
 		// The reply the stand-in model answers with a tool result can only exist if codemode ran a tool in QuickJS.
 		const reply = await poll("the assistant reply in PostgreSQL, projected", async () => {
 			// The Gate wakes the Runner itself; a direct wake keeps the wait bounded and observable if it did not.
-			await (await stubOf("RUNNER", "runner")).fetch("http://runner/wake", { method: "POST", headers: { "x-pim-ingress-secret": ingress } }).catch(() => undefined);
+			await (await stubOf("RUNNER", `runner:${ownerId}`)).fetch("http://runner/wake", { method: "POST", headers: { "x-pim-ingress-secret": ingress } }).catch(() => undefined);
 			const entries = await admin!.query<{ text: string }>("SELECT record::text AS text FROM pim_runtime.entries WHERE owner_id = $1", [ownerId]);
 			const texts = entries.rows.map((row) => row.text);
 			const answered = texts.find((text) => text.includes("Tool result:"));
@@ -410,7 +410,7 @@ suite("workerd end-to-end conformance", () => {
 
 		// The snapshot reads the projection, which the drain writes after the turn commits: poll it as a client would.
 		await poll("the projected reply in the snapshot", async () => {
-			await (await stubOf("RUNNER", "runner")).fetch("http://runner/wake", { method: "POST", headers: { "x-pim-ingress-secret": ingress } }).catch(() => undefined);
+			await (await stubOf("RUNNER", `runner:${ownerId}`)).fetch("http://runner/wake", { method: "POST", headers: { "x-pim-ingress-secret": ingress } }).catch(() => undefined);
 			const snapshot = await call(`/snapshot/chat/${chatId}`);
 			if (snapshot.status !== 200) return undefined;
 			const body = await snapshot.text();
@@ -424,7 +424,7 @@ suite("workerd end-to-end conformance", () => {
 	it("connects an Outpost to the relay object, drops it, and reconnects it", async () => {
 		const hello = JSON.stringify({ type: "hello", agent: "pim-computer", hostname: "e2e-mac", platform: "darwin", arch: "arm64", user: "e2e", root: "/tmp", version: 2, screen: false, desktop: false, browser: null });
 		const status = async () => {
-			const res = await (await stubOf("LIVE_RELAY", "live")).fetch("http://relay/internal/status", { headers: { "x-pim-ingress-secret": ingress } });
+			const res = await (await stubOf("LIVE_RELAY", `live:${ownerId}`)).fetch("http://relay/internal/status", { headers: { "x-pim-ingress-secret": ingress } });
 			return (await res.json()) as { live: number; outpost: number };
 		};
 

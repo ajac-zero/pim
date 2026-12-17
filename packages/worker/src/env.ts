@@ -12,6 +12,8 @@ export interface WorkerEnv {
 	readonly LIVE_RELAY?: WorkerDONamespace;
 	readonly MAINTENANCE?: WorkerDONamespace;
 	readonly RUNNER?: WorkerDONamespace;
+	/** The codemode sandbox Durable Objects, bound to a separately deployed Worker (`script_name` in `wrangler.jsonc`) so scripts run off the Runner's thread. Unbound, codemode runs inline in the Runner. */
+	readonly CODEMODE_SANDBOX?: WorkerDONamespace;
 	readonly OBJECTS?: R2BucketLike;
 	readonly DB?: HyperdriveLike;
 	/** This Worker itself, as a service binding: how a Durable Object reaches the Gate isolate's sayings endpoint. */

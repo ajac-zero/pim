@@ -19,6 +19,8 @@ export type SettlerOptions = {
 	pool: pg.Pool;
 	db: RuntimeDb;
 	app: App;
+	/** Settle only this owner's tasks; unset settles any owner's, as a shared Runner does. A per-owner shard sets it so it never ends another owner's tasks. */
+	ownerId?: string;
 	pollMs?: number;
 	onError?: (error: unknown) => void;
 };
@@ -49,7 +51,9 @@ async function answerOf(db: RuntimeDb, ownerId: string, chat: string): Promise<s
  * Returns whether any open task or wait was found — unsettled ones included — which is whether another pass is due soon.
  */
 export async function settleTasks(o: SettlerOptions): Promise<boolean> {
-	const open = (await o.pool.query<Open>("SELECT * FROM pim_app.tasks_open($1)", [200])).rows;
+	// A scoped settler reads through the two-argument overloads (migration 0731), which never return another owner's rows; the filter below keeps that true whatever the query returned.
+	const inScope = (ownerId: string) => o.ownerId === undefined || o.ownerId === ownerId;
+	const open = (o.ownerId === undefined ? (await o.pool.query<Open>("SELECT * FROM pim_app.tasks_open($1)", [200])).rows : (await o.pool.query<Open>("SELECT * FROM pim_app.tasks_open($1, $2)", [200, o.ownerId])).rows).filter((task) => inScope(task.owner_id));
 	for (const task of open) {
 		try {
 			const submission = (await o.db.read<{ status: string; record: string }>(task.owner_id, "SELECT s.status, s.record FROM pim_runtime.conversation_partitions c JOIN pim_runtime.submissions s ON s.owner_id = c.owner_id AND s.conversation_id = c.conversation_id WHERE c.owner_id = $1 AND c.public_chat_id = $2 AND s.request_id = $3", [task.owner_id, task.task_chat, `w:${task.wake_request}`])).rows[0];
@@ -62,7 +66,7 @@ export async function settleTasks(o: SettlerOptions): Promise<boolean> {
 			o.onError?.(error);
 		}
 	}
-	const waiting = (await o.pool.query<{ owner_id: string; batch: string; waiter_task: string }>("SELECT * FROM pim_app.task_waits_open($1)", [100])).rows;
+	const waiting = (o.ownerId === undefined ? (await o.pool.query<{ owner_id: string; batch: string; waiter_task: string }>("SELECT * FROM pim_app.task_waits_open($1)", [100])).rows : (await o.pool.query<{ owner_id: string; batch: string; waiter_task: string }>("SELECT * FROM pim_app.task_waits_open($1, $2)", [100, o.ownerId])).rows).filter((call) => inScope(call.owner_id));
 	for (const call of waiting) {
 		try {
 			const over = (await o.db.read<{ status: string }>(call.owner_id, "SELECT status FROM pim_runtime.tasks WHERE owner_id = $1 AND id = $2", [call.owner_id, call.waiter_task])).rows[0];

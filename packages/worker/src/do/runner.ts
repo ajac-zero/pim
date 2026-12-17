@@ -13,7 +13,7 @@ import { runtimeOutboxSource } from "@pim/server/runtime-source";
 import { createWorkerCodemodeSandbox } from "../codemode.ts";
 import { closeWorkerPools, envRecordOf, workerPool, type WorkerEnv } from "../env.ts";
 import { LiveRelayPulse } from "../pulse.ts";
-import { keyringOfEnv, liveRelayBusOf, liveRelayPost, runtimeOf, wakeObject } from "../runtime.ts";
+import { keyringOfEnv, liveRelayBusOf, liveRelayPost, ownerIdOfShardName, runtimeOf, wakeObject } from "../runtime.ts";
 
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -34,8 +34,11 @@ export interface DrainableRunner {
 }
 
 /**
- * The Runner role as a woken object. A command admission (the Worker's mutating routes),
- * a maintenance pass that admitted work, or an alarm wakes it; it drains in order —
+ * The Runner role as a woken object, one shard per owner (`runner:<ownerId>`; the legacy
+ * `runner` name is unscoped and drains any owner's work): the Runner, relay, projector and
+ * task settler it builds are scoped to its owner, with a per-owner steward holder. A command
+ * admission (the Worker's mutating routes), a maintenance pass that admitted work, or an
+ * alarm wakes it; it drains in order —
  * the projector over the runtime, Forge and chat sources (its pulse bridged to the
  * `LiveRelayDO`, so open sockets hear of the commits), the command relay into the
  * runtime's inboxes, the runtime Runner itself, and the task settler — repeating while
@@ -55,6 +58,9 @@ export interface DrainableRunner {
  * connection; the next wake builds it again over the same databases.
  */
 export class RunnerDO extends DurableObject<WorkerEnv> {
+	/** The owner this shard serves, from its name (`runner:<ownerId>`), storage, or its first wake naming one; undefined is the legacy unscoped object, which drains any owner's work. */
+	#ownerId: string | undefined;
+	#ownerLoaded: Promise<void> | undefined;
 	#draining: Promise<DrainSummary> | undefined;
 	#runner: Runner | undefined;
 	#host: ReturnType<typeof createAgentHost> | undefined;
@@ -70,6 +76,33 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	/** Set when /wake arrives mid-drain so runRunner breaks its quiet wait immediately and relays newly admitted commands. */
 	#wakeRequested = false;
 	#wakeInterrupt: (() => void) | undefined;
+
+	constructor(ctx: WorkerDOState, env: WorkerEnv) {
+		super(ctx, env);
+		// The shard's owner is its name when addressed as `runner:<ownerId>`; a stored owner (a first wake that
+		// named one) binds a legacy-named object to that owner from then on. Loaded before serving, as hibernation requires.
+		this.#ownerId = ownerIdOfShardName(ctx.id?.name, "runner");
+		this.#ownerLoaded = ctx
+			.blockConcurrencyWhile(async () => {
+				if (this.#ownerId === undefined) this.#ownerId = (await ctx.storage.get<string>("ownerId").catch(() => undefined)) ?? undefined;
+				if (this.#ownerId !== undefined) await ctx.storage.put("ownerId", this.#ownerId).catch(() => undefined);
+			})
+			.catch(() => undefined);
+	}
+
+	/** The owner this shard serves (see `#ownerId`), once a stored binding has loaded. Tests read it to prove the shard's binding. */
+	protected ownerId(): string | undefined {
+		return this.#ownerId;
+	}
+
+	/** Waits for the stored owner binding, then binds the shard to `ownerId` when a wake names one and the shard has none yet. */
+	async #bindOwner(ownerId: string | undefined): Promise<void> {
+		await this.#ownerLoaded;
+		if (this.#ownerId === undefined && ownerId) {
+			this.#ownerId = ownerId;
+			await this.ctx.storage.put("ownerId", ownerId).catch(() => undefined);
+		}
+	}
 
 	/** Signals an in-progress drain that new work was just admitted, interrupting runRunner's wait immediately. */
 	protected signalWake(): void {
@@ -123,6 +156,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 				const { app } = runtimeOf(this.env);
 				const bus = liveRelayBusOf(this.env);
 				app.relay.useBus(bus);
+				const ownerId = this.#ownerId;
 				const runnerRef: { runner?: Runner } = {};
 				const host = createAgentHost({
 					db,
@@ -130,17 +164,18 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					crypto: keyringOfEnv(this.env),
 					app,
 					relay: async () => bus,
-					codemodeSandbox: createWorkerCodemodeSandbox(),
+					codemodeSandbox: createWorkerCodemodeSandbox({ env: this.env, ...(ownerId ? { ownerId } : {}) }),
 					hostops: false,
-					applyPromotedModel: (ownerId, conversationId, model, thinkingLevel) => runnerRef.runner?.configureAgentModel(ownerId, conversationId, model, thinkingLevel).then(() => {}, () => {}),
+					applyPromotedModel: (ownerId2, conversationId, model, thinkingLevel) => runnerRef.runner?.configureAgentModel(ownerId2, conversationId, model, thinkingLevel).then(() => {}, () => {}),
 				});
 				const runner = new Runner({
 					db,
+					...(ownerId ? { ownerId } : {}),
 					harnessOptions: host.harnessOptions,
 					homeRoot: host.homeRoot,
 					chatAgent: host.chatAgent,
 					beforeUserMessage: host.beforeUserMessage,
-					steward: { holderId: "worker-runner" },
+					steward: { holderId: ownerId ? `worker-runner:${ownerId}` : "worker-runner" },
 					listen: false,
 					idleSleep: true,
 					idleUnloadMs: 1_000,
@@ -185,7 +220,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	protected async project(): Promise<number> {
 		const pool = workerPool(this.env, { name: "runner" });
 		const pulse = new LiveRelayPulse(liveRelayPost(this.env));
-		const projector = new Projector(pool, { pulse, source: combineSources(runtimeOutboxSource(pool), forgeOutboxSource(pool), chatFeedSource(pool)) });
+		const projector = new Projector(pool, { pulse, ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), source: combineSources(runtimeOutboxSource(pool), forgeOutboxSource(pool), chatFeedSource(pool)) });
 		return projector.drainAll();
 	}
 
@@ -227,7 +262,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			const pool = workerPool(this.env, { name: "runner" });
 			const db = new RuntimeDb(pool);
 			const inbox = new PartitionInbox(db);
-			this.#relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: "worker-runner", onError: (e) => console.error("relay", e) });
+			this.#relay = new CommandRelay({ pool, db, inbox, directory: new PartitionDirectory(db), holder: this.#ownerId ? `worker-runner:${this.#ownerId}` : "worker-runner", ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), onError: (e) => console.error("relay", e) });
 		}
 		let handed = 0;
 		for (let pass = 0; pass < 100; pass++) {
@@ -276,7 +311,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	protected async settle(): Promise<boolean> {
 		const pool = workerPool(this.env, { name: "runner" });
 		const { app } = runtimeOf(this.env);
-		const options = { pool, db: new RuntimeDb(pool), app, onError: (e: unknown) => console.error("task settler", e) };
+		const options = { pool, db: new RuntimeDb(pool), app, ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), onError: (e: unknown) => console.error("task settler", e) };
 		let more = false;
 		for (let pass = 0; pass < 100; pass++) {
 			more = await settleTasks(options);
@@ -289,6 +324,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	async drain(): Promise<DrainSummary> {
 		if (this.#draining) return this.#draining;
 		this.#draining = (async (): Promise<DrainSummary> => {
+			await this.#ownerLoaded;
 			this.#mark("drain begin");
 			let projected = 0;
 			let handed = 0;
@@ -361,6 +397,9 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			return json({ ok: true });
 		}
 		if (url.pathname === "/wake" && request.method === "POST") {
+			// A first wake may name the shard's owner (a legacy-named object bound by its first caller); a named shard keeps its own owner.
+			const body = (await request.json().catch(() => ({}))) as { ownerId?: unknown };
+			if (typeof body.ownerId === "string" && body.ownerId) await this.#bindOwner(body.ownerId);
 			this.signalWake();
 			let summary = await this.drain();
 			// If /wake arrived during the previous drain's teardown (after its last relay pass),
@@ -369,7 +408,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			return json({ ok: true, ...summary });
 		}
 		if (url.pathname === "/status") {
-			return json({ draining: this.#draining !== undefined, lastDrain: (await this.ctx.storage.get("lastDrain")) ?? null, trace: this.#trace.length > 0 ? this.#trace : ((await this.ctx.storage.get("trace")) ?? []), nextAlarm: await this.ctx.storage.getAlarm() });
+			await this.#ownerLoaded;
+			return json({ draining: this.#draining !== undefined, ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), lastDrain: (await this.ctx.storage.get("lastDrain")) ?? null, trace: this.#trace.length > 0 ? this.#trace : ((await this.ctx.storage.get("trace")) ?? []), nextAlarm: await this.ctx.storage.getAlarm() });
 		}
 		return json({ error: "not found" }, 404);
 	}

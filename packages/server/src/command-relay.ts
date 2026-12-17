@@ -25,6 +25,8 @@ export type RelayDeps = {
 	inbox: PartitionInbox;
 	directory: PartitionDirectory;
 	holder: string;
+	/** Hand off only this owner's commands; unset hands off any owner's, as a shared Runner does. A per-owner shard sets it so it never claims another owner's rows. */
+	ownerId?: string;
 	/** How long a claim holds a row before another relay may take it: the time to hand off and confirm one batch. */
 	leaseMs?: number;
 	batch?: number;
@@ -65,10 +67,18 @@ export class CommandRelay {
 	/** One pass: confirm what pi has taken, then claim and hand over what is queued. Returns how many commands it handed over. */
 	async tick(): Promise<number> {
 		await this.#confirm();
-		const { rows } = await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3)", [this.#deps.holder, this.#deps.batch ?? 20, this.#deps.leaseMs ?? 15_000]);
+		// A scoped relay claims through the four-argument overload (migration 0731), which never picks another owner's rows; an unscoped one keeps the original three-argument claim.
+		const { rows } = this.#deps.ownerId === undefined
+			? await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3)", [this.#deps.holder, this.#deps.batch ?? 20, this.#deps.leaseMs ?? 15_000])
+			: await this.#deps.pool.query<Claimed>("SELECT * FROM pim_app.relay_claim($1, $2, $3, $4)", [this.#deps.holder, this.#deps.batch ?? 20, this.#deps.leaseMs ?? 15_000, this.#deps.ownerId]);
 		this.#deferred = 0;
 		let handed = 0;
 		for (const row of rows) {
+			// Defence in depth: a scoped relay hands over none of another owner's commands, whatever the claim returned.
+			if (this.#deps.ownerId !== undefined && row.owner_id !== this.#deps.ownerId) {
+				await this.#deps.pool.query("SELECT pim_app.relay_release($1, $2)", [row.owner_id, row.command_id]).catch(() => undefined);
+				continue;
+			}
 			try {
 				if (await this.#hand(row)) handed++;
 				else this.#deferred++;

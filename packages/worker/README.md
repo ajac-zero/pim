@@ -13,26 +13,34 @@ are unchanged.
 - `src/fetch.ts` — routing: `/healthz` and `/readyz` before anything else, then the
   ingress secret (`PIM_INGRESS_SECRET`, the header the proxy sets) when one is
   configured. Live (`/live`, `/api/ws`) and Outpost (`/api/computer/connect`,
-  `/api/outpost/connect`) WebSocket upgrades go straight to `LiveRelayDO`;
+  `/api/outpost/connect`) WebSocket upgrades are authenticated here and go straight to
+  the owner's `LiveRelayDO` shard (`live:<ownerId>`; unauthenticated upgrades fail
+  fast with 401 instead of reaching an object);
   `/snapshot/...` reads answer from the Live hub; everything else is the Gate
-  (`createFetchGate`). A successful mutating request wakes the Runner and Maintenance
-  objects through `waitUntil`, after its writes have committed.
-- `src/do/live-relay.ts` — `LiveRelayDO`: one hibernating object holding every Live
-  browser socket and Outpost socket (`ctx.acceptWebSocket`, so idle sockets cost no
-  compute). What a wake must rebuild — the Live principal, an Outpost's token — is
+  (`createFetchGate`). A successful mutating request wakes the owner's `RunnerDO`
+  shard (`runner:<ownerId>`; the legacy unscoped Runner when the route authenticated
+  nobody, as public auth and webhook routes do) and the Maintenance object through
+  `waitUntil`, after its writes have committed.
+- `src/do/live-relay.ts` — `LiveRelayDO`: one hibernating object per owner
+  (`live:<ownerId>`) holding that owner's Live browser sockets and Outpost sockets
+  (`ctx.acceptWebSocket`, so idle sockets cost no compute). What a wake must rebuild — the Live principal, an Outpost's token — is
   sealed in its storage under the socket's tag. Internal endpoints (`/internal/pulse`,
   `/internal/notice`, `/internal/revoke`, `/internal/say`, `/internal/status`) are how
   the other isolates publish into its hub.
 - `src/do/maintenance.ts` — `MaintenanceDO`: an exact-deadline alarm computed by
   `@pim/app`'s `nextMaintenanceDueAt` (the same computation the Node role's timer
-  uses), a pass of the portable sweeps when it fires, and a `/wake` endpoint to
+  uses), a pass of the portable sweeps when it fires — waking only the Runner shards
+  of owners with pending work — and a `/wake` endpoint to
   reschedule when a schedule or trigger changes. Nothing polls.
-- `src/do/runner.ts` — `RunnerDO`: woken on command admission or by maintenance, it
-  drains the projector, the command relay, the runtime Runner and the task settler to
+- `src/do/runner.ts` — `RunnerDO`: one shard per owner (`runner:<ownerId>`; the legacy
+  `runner` name is unscoped), woken on command admission or by maintenance, it
+  drains the projector, the command relay, the runtime Runner and the task settler —
+  each scoped to the shard's owner — to
   idle, bridges live hints to `LiveRelayDO`, arms an alarm only while work remains, and
   closes its database connections so Neon can suspend. The Runner is the real one:
   `@pim/server`'s agent host (model catalog, prompt sections, the tool registry) over
-  `@pim/runtime`'s durable Runner, codemode in the inline QuickJS sandbox, and the
+  `@pim/runtime`'s durable Runner, codemode in the inline QuickJS sandbox (or remotely,
+  next), and the
   Outpost relay bus to `LiveRelayDO` (`src/runtime.ts`'s `liveRelayBusOf`). It is built
   for a drain and stopped at idle, so a sleeping object holds no lease, timer or
   connection. Forge's coding assembly and the host-operations tools are left out (no
@@ -43,7 +51,10 @@ are unchanged.
   against MinIO or SeaweedFS behaves identically.
 - `src/codemode.ts` — QuickJS for workerd: Wrangler compiles `quickjs.wasm` ahead of
   time (Workers cannot compile WebAssembly from bytes at runtime) and the sandbox runs
-  inline. `@pim/server`'s engine accepts the same compiled module through its `wasm`
+  inline. With the optional `CODEMODE_SANDBOX` binding (a separately deployed Worker
+  exporting `PimCodemodeSandboxDO`, bound with `script_name` as in `wrangler.jsonc`),
+  scripts instead run remotely in that Worker's isolate, off the Runner's thread.
+  `@pim/server`'s engine accepts the same compiled module through its `wasm`
   option; on Node it keeps its worker-thread default.
 - `src/env.ts` — bindings and variables: `DB` (Hyperdrive) or `PIM_DATABASE_URL`,
   `OBJECTS` (R2) or `PIM_S3_*`, `PIM_PUBLIC_URL`, `PIM_INGRESS_SECRET`, and the

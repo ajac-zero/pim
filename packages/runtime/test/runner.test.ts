@@ -63,6 +63,34 @@ describe("memory boundedness", () => {
 	});
 });
 
+describe("per-owner claiming", () => {
+	it("claims only its owner's partitions: ownerId wins over ownerFilter, another owner's work is untouched, and activate refuses it", async () => {
+		const ownerA = uniqueOwner();
+		const ownerB = uniqueOwner();
+		const rig = createRig(database.db, ownerA);
+		const directory = new PartitionDirectory(database.db);
+		const homeA = await directory.createPartition(ownerA, { kind: "home" });
+		const homeB = await directory.createPartition(ownerB, { kind: "home" });
+		// Exactly one scripted answer: claiming B's partition would need a second response and fail loudly.
+		rig.faux.setResponses([fauxAssistantMessage("answer for A")]);
+		const runner = rig.runner({ ownerId: ownerA, ownerFilter: ownerB, idleUnloadMs: 60_000 });
+		expect(runner.ownerId).toBe(ownerA);
+		await runner.start();
+		// A per-owner Runner never takes another owner's partition directly either.
+		expect(await runner.activate(ownerB, homeB)).toBeUndefined();
+		await hello(runner, ownerA, homeA, "for-a");
+		await hello(runner, ownerB, homeB, "for-b");
+		await waitFor("A's answer", async () => (await readTranscript(database.db, ownerA, homeA, 1)).some((e) => textOf(e) === "answer for A"));
+		// Give B's due work every chance to be (wrongly) claimed, then prove it was never touched.
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(rig.events.filter((e) => e.type === "activated").map((e) => e.ownerId)).toEqual([ownerA]);
+		expect((await database.db.read(ownerB, "SELECT 1 FROM pim_runtime.command_inbox WHERE owner_id = $1 AND done_at IS NULL", [ownerB])).rowCount).toBe(1);
+		expect(await readTranscript(database.db, ownerB, homeB, 1)).toEqual([]);
+		expect(rig.reports).toEqual([]);
+		await runner.stop();
+	});
+});
+
 describe("drain", () => {
 	it("stops claiming, releases quiet partitions, and hands a still-busy one to the next Runner with its wake intent", async () => {
 		const ownerId = uniqueOwner();

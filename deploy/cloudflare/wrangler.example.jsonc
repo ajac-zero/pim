@@ -14,6 +14,8 @@
 			{ "name": "LIVE_RELAY", "class_name": "LiveRelayDO" },
 			{ "name": "MAINTENANCE", "class_name": "MaintenanceDO" },
 			{ "name": "RUNNER", "class_name": "RunnerDO" }
+			// Optional remote codemode, for a separately deployed Worker exporting PimCodemodeSandboxDO:
+			// { "name": "CODEMODE_SANDBOX", "class_name": "PimCodemodeSandboxDO", "script_name": "pim-codemode" }
 		]
 	},
 	"migrations": [

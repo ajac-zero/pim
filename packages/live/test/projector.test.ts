@@ -287,6 +287,26 @@ live("projections over PostgreSQL", () => {
 		expect((await views()).sidebar[0]!.title).toBe("c");
 	});
 
+	it("a projector scoped to one owner projects only that owner's commits, in drainAll, drain, apply, lag and rebuild", async () => {
+		await outbox.entry(P1, ADA, C1, user(10, "ada's message"));
+		await outbox.entry(P3, GRACE, C1, user(10, "grace's message"));
+		const scoped = new Projector(db.pool, { ownerId: ADA });
+		expect(await scoped.drainAll()).toBe(1);
+		// Grace's commit is untouched: no projection, no watermark, and lag does not report it.
+		expect(JSON.stringify((await transcriptPage(db.pool, ADA, C1)).messages)).toContain("ada's message");
+		expect((await transcriptPage(db.pool, GRACE, C1)).messages).toEqual([]);
+		expect((await scoped.lag()).map((row) => row.ownerId)).toEqual([ADA]);
+		// Direct drains and applies for the other owner are no-ops.
+		expect(await scoped.drain(GRACE, P3)).toBe(0);
+		const [graceRow] = (await db.admin.query("SELECT * FROM pim_runtime.runtime_outbox WHERE owner_id = $1", [GRACE])).rows;
+		expect(await scoped.apply({ partitionId: graceRow.partition_id, commitSeq: BigInt(graceRow.commit_seq), projectionVersion: 1, ownerId: graceRow.owner_id, publicChatId: graceRow.public_chat_id, conversationId: 1, eventKind: graceRow.event_kind, payload: graceRow.payload, committedAt: graceRow.committed_at.toISOString() })).toBe(false);
+		expect(await scoped.rebuild(GRACE)).toBe(0);
+		expect((await transcriptPage(db.pool, GRACE, C1)).messages).toEqual([]);
+		// An unscoped projector still projects Grace's commit afterwards.
+		expect(await new Projector(db.pool).drainAll()).toBe(1);
+		expect(JSON.stringify((await transcriptPage(db.pool, GRACE, C1)).messages)).toContain("grace's message");
+	});
+
 	it("projects text with a NUL, which jsonb refuses, and a partition that fails does not hold back the others", async () => {
 		// The runtime keeps records as text, which holds a NUL; this fixture's outbox is jsonb, so the source puts the NULs back in.
 		await outbox.entry(P1, ADA, C1, entry(10, "pi.message", { role: "toolResult", toolCallId: "call-1", toolName: "shell", content: [{ type: "text", text: "page<NUL>1" }], isError: false, timestamp: 1010 }));

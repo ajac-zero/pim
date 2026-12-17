@@ -18,24 +18,28 @@ const DELIVERY_TTL_MS = DAY;
 
 export type Row = { id: string; lifecycle: TriggerLifecycle; spec: TriggerSpec; created_at: Date; updated_at: Date; health: TriggerHealth; health_detail: string | null; last_observed_at: Date | null; failures: number; retry_after: Date | null };
 const COLUMNS = "id, lifecycle, spec, created_at, updated_at, health, health_detail, last_observed_at, failures, retry_after";
-export type Context = { computerPaired: boolean; granted: Map<string, string | null> };
+export type Context = { computerPaired: boolean; granted: Map<string, string | null>; sandboxdConfigured?: boolean };
 
 export async function contextOf(tx: Tx): Promise<Context> {
 	const computerPaired = !!(await tx.query("SELECT 1 FROM pim_app.computers WHERE revoked_at IS NULL LIMIT 1")).rowCount;
 	const granted = new Map((await tx.query("SELECT trigger_id, config_hash FROM pim_app.trigger_computer_grants WHERE revoked_at IS NULL")).rows.map((r) => [r.trigger_id as string, r.config_hash as string | null] as const));
-	return { computerPaired, granted };
+	// Codemode scripts run on the sandboxd sidecar this process points at (`PIM_SANDBOXD_URL`); where the
+	// runtime has no process environment (the Worker), the deployment's own wiring decides and this reads false.
+	const sandboxdConfigured = !!(globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.PIM_SANDBOXD_URL;
+	return { computerPaired, granted, sandboxdConfigured };
 }
 
-/** What a source can do here: a timetable and a connector's events run; a poll, stream or process runs on the paired computer; watching files is kept as a draft, as nothing observes files yet. */
+/** What a source can do here: a timetable and a connector's events run; a codemode script runs on the sandboxd sidecar when one is configured; a poll, stream or process runs on the paired computer; watching files is kept as a draft, as nothing observes files yet. */
 export function capabilityOf(kind: string, ctx: Context) {
 	if (kind === "time" || kind === "connector_event") return { status: "available", delivers: true, reason: null };
+	if (kind === "codemode") return ctx.sandboxdConfigured ? { status: "available", delivers: true, reason: null } : { status: "draft_only", delivers: false, reason: "sandboxd_not_configured" };
 	if (kind === "file") return { status: "unavailable", delivers: false, reason: "not_wired" };
 	return ctx.computerPaired ? { status: "available", delivers: true, reason: null } : { status: "draft_only", delivers: false, reason: "computer_not_paired" };
 }
 
 /** Every kind of source, and what it can do here now: the same answer for the triggers screen and for an agent's `list_trigger_sources`. */
 export function sourcesOf(ctx: Context) {
-	return ["time", "connector_event", "poll", "stream", "process", "file"].map((kind) => ({ kind, ...capabilityOf(kind, ctx), ...(kind === "time" ? { schedules: ["once", "cron", "interval"] } : {}), ...(kind === "poll" || kind === "stream" || kind === "process" ? { requiresGrant: true, computerPaired: ctx.computerPaired } : {}) }));
+	return ["time", "connector_event", "poll", "stream", "process", "file", "codemode"].map((kind) => ({ kind, ...capabilityOf(kind, ctx), ...(kind === "time" ? { schedules: ["once", "cron", "interval"] } : {}), ...(kind === "poll" || kind === "stream" || kind === "process" ? { requiresGrant: true, computerPaired: ctx.computerPaired } : {}) }));
 }
 
 function policiesOf(spec: TriggerSpec) {

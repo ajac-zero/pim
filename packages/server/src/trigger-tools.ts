@@ -61,6 +61,15 @@ const Source = Type.Union(
 		Type.Object({ kind: literal("stream"), command: Type.String(), cwd: Type.Optional(Type.Union([Type.String(), Type.Null()])) }),
 		Type.Object({ kind: literal("process"), handle: Type.String(), expiresAt: Instant }),
 		Type.Object({ kind: literal("file"), path: Type.String(), events: Type.Array(Type.Union(FILE_EVENTS.map(literal))), recursive: Type.Optional(Type.Boolean()) }),
+		Type.Object({
+			kind: literal("codemode"),
+			script: Type.String({
+				description:
+					"JavaScript the server runs durably and replays from a journal, so it can sleep and loop for ever. Helpers: arg (the last continueAsNew seed, or null); await sleep(ms) and await sleepUntil(epochMs or ISO time), durable sleeps; await nextCron(expression, timeZone?) for the next firing of a cron expression; await wakeAgent(payload) to wake the agent in this trigger's chat with JSON data; await continueAsNew(nextArg?) to end this run and start the next generation with arg = nextArg and an empty journal; await tools.connector_call({connector, tool, arguments}) for an allow-listed connector; await tools.current_time({}); await tools.fetch_url({url}).",
+			}),
+			connectors: Type.Optional(Type.Array(Type.String(), { maxItems: 16, description: "Connector ids tools.connector_call may call; anything else is refused." })),
+			timeoutMs: Type.Optional(Type.Integer({ minimum: 1_000, maximum: 60_000, description: "How long one run of the script may take; 30 seconds by default." })),
+		}),
 	],
 	{ description: "What it watches. Ask with action sources which kinds this space can run." },
 );
@@ -240,7 +249,7 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 	return [
 		read(
 			"trigger",
-			`Work you do when something happens, such as at a time or when a connector reports an event. action: create (kept as a draft unless enabled; a scheduled task or a watch is on at once), update, pause, resume, delete, get, list, runs (a trigger's runs), test (a dry run, changing nothing and running nothing), sources (which kinds of source this space can run; with kind connector_event, the events your connectors can notify you about). Work runs in this chat, or with newChat in a new chat each time. A time source given as delay_seconds, at or cron is a scheduled task that wakes you with a message starting "[Scheduled task"; other times use schedule once, cron or interval. A connector_event source is a watch: each event arrives as a message starting "[Connector event]", and subscribing needs no approval. Calling create again after a restart gives the same trigger. ${COMPUTER_GRANT_NOTE}`,
+			`Work you do when something happens, such as at a time or when a connector reports an event. action: create (kept as a draft unless enabled; a scheduled task or a watch is on at once), update, pause, resume, delete, get, list, runs (a trigger's runs), test (a dry run, changing nothing and running nothing), sources (which kinds of source this space can run; with kind connector_event, the events your connectors can notify you about). Work runs in this chat, or with newChat in a new chat each time. A time source given as delay_seconds, at or cron is a scheduled task that wakes you with a message starting "[Scheduled task"; other times use schedule once, cron or interval. A connector_event source is a watch: each event arrives as a message starting "[Connector event]", and subscribing needs no approval. A codemode source is a durable script the server runs and replays from a journal: it decides itself when to wake you with wakeAgent(payload), and loops with continueAsNew. Calling create again after a restart gives the same trigger. ${COMPUTER_GRANT_NOTE}`,
 			Type.Object({
 				action: Type.Union(ACTIONS.map(literal)),
 				id: O(S({ description: "The trigger's id, or a scheduled task's: for every action but create, list, test (without one) and sources." })),

@@ -5,7 +5,7 @@ import { selectDueFiring } from "@pim/triggers/time";
 /**
  * The earliest moment pending time-based work is due, as an epoch ms, or null when nothing
  * is scheduled: the next schedule per owner, each enabled time trigger's next firing
- * (computed from its spec and watermark), a process trigger's expiry, the next held retry,
+ * (computed from its spec and watermark), a codemode trigger's next wake, a process trigger's expiry, the next held retry,
  * the next pending approval's expiry, the next watch grant's renewal deadline, an erasure
  * to retry, the next queued device alert to send, and a reply still to be seen committed.
  *
@@ -35,6 +35,7 @@ export async function nextMaintenanceDueAt(
 					(SELECT min((spec->'source'->>'expiresAt')::bigint) FROM pim_app.triggers WHERE lifecycle = 'enabled' AND source = 'process' AND spec->'source'->>'expiresAt' IS NOT NULL) AS process_at,
 					(SELECT min(status_changed_at) + interval '60 seconds' FROM pim_app.accounts WHERE status = 'deleting') AS erasure_at,
 					(SELECT min(send_after) FROM pim_app.push_queue WHERE state = 'pending') AS push_at,
+					(SELECT min(wake_at) FROM pim_app.trigger_codemode_state WHERE status IN ('ready', 'sleeping')) AS codemode_at,
 					(SELECT min(response_at) + interval '2 minutes' FROM pim_app.conversations WHERE response_at > now() - ($1 || ' milliseconds')::interval AND (notified_response_at IS NULL OR notified_response_at < response_at) AND deleted_at IS NULL AND kind NOT IN ('task', 'review') AND archived_at IS NULL) AS reply_at`,
 				[String(options.lookbackMs ?? 60 * 60 * 1000)],
 			)
@@ -52,6 +53,7 @@ export async function nextMaintenanceDueAt(
 		// A queued device alert is due at its `send_after` (a reply's delay, a retry's backoff); a reply whose
 		// committed text the pass has not seen yet is looked for again two minutes after it responded.
 		at(scalars.push_at);
+		at(scalars.codemode_at);
 		at(scalars.reply_at);
 		const timed = (await client.query("SELECT spec, watermark, enabled_at FROM pim_app.triggers WHERE lifecycle = 'enabled' AND source = 'time'")).rows as { spec: TriggerSpec; watermark: number | null; enabled_at: Date | null }[];
 		for (const t of timed) {

@@ -44,6 +44,8 @@ export const TRIGGER_DEFAULTS = {
 	/** Undelivered occurrences a trigger on events holds before it refuses more (the source retries). */
 	maxPendingEvents: 20,
 	maxPendingEventsLimit: 100,
+	/** How long one tick of a codemode script may run; also the most it may be set to. */
+	codemodeTimeoutMs: 30_000,
 } as const;
 
 export const TRIGGER_LIMITS = {
@@ -57,6 +59,11 @@ export const TRIGGER_LIMITS = {
 	timeZoneLength: 64,
 	authorizationRefLength: 256,
 	connectorArguments: { maxBytes: 4_096, maxDepth: 6 },
+	/** A codemode script's source and the connectors it may call are bounded so a spec stays a record a person can read. */
+	codemodeScriptLength: 32_000,
+	codemodeMaxConnectors: 16,
+	codemodeMinTimeoutMs: 1_000,
+	codemodeMaxTimeoutMs: 60_000,
 	/** 2000-01-01 and 2100-01-01: a one-time trigger's time is within these. */
 	earliestAt: 946_684_800_000,
 	latestAt: 4_102_444_800_000,
@@ -94,9 +101,17 @@ export type ProcessSource = { readonly kind: "process"; readonly handle: string;
 export const FILE_EVENTS = ["created", "modified", "deleted"] as const;
 /** Changes to a file, or a folder's files, on the person's computer. */
 export type FileSource = { readonly kind: "file"; readonly path: string; readonly events: readonly (typeof FILE_EVENTS)[number][]; readonly recursive: boolean };
+/**
+ * A script the server runs durably in the sandboxd sidecar, replayed from a journal so it can
+ * sleep, wake its agent, call connectors and loop with `continueAsNew`. The script itself decides
+ * when to call `wakeAgent`, so it takes no condition; `connectors` is the allow-list its
+ * `connector_call`s are checked against. As read by `parseTriggerSpec`, `connectors` and
+ * `timeoutMs` are always written in (an empty list and 30 seconds by default).
+ */
+export type CodemodeSource = { readonly kind: "codemode"; readonly script: string; readonly connectors?: readonly string[]; readonly timeoutMs?: number };
 
-export type TriggerSource = TimeSource | ConnectorEventSource | PollSource | StreamSource | ProcessSource | FileSource;
-export const SOURCE_KINDS = ["time", "connector_event", "poll", "stream", "process", "file"] as const;
+export type TriggerSource = TimeSource | ConnectorEventSource | PollSource | StreamSource | ProcessSource | FileSource | CodemodeSource;
+export const SOURCE_KINDS = ["time", "connector_event", "poll", "stream", "process", "file", "codemode"] as const;
 export type SourceKind = TriggerSource["kind"];
 
 /** Where each occurrence goes: on in a chat that exists (the trigger's own, by default), or a new chat with the owning agent each time. */
@@ -139,9 +154,9 @@ export function runsOnComputer(source: TriggerSource): boolean {
 	return source.kind === "poll" || source.kind === "stream" || source.kind === "process" || source.kind === "file";
 }
 
-/** How the source's observations become occurrences; null for time, which takes no condition. */
+/** How the source's observations become occurrences; null for time and codemode, which take no condition. */
 export function conditionMode(source: TriggerSource): ConditionMode | null {
-	if (source.kind === "time") return null;
+	if (source.kind === "time" || source.kind === "codemode") return null;
 	return source.kind === "poll" ? "edge" : "filter";
 }
 
@@ -153,7 +168,7 @@ export function parseTriggerSpec(value: unknown): TriggerSpec {
 	const mode = conditionMode(source);
 	let condition: Condition | null = null;
 	if (given.condition !== undefined && given.condition !== null) {
-		if (mode === null) throw new TriggerValidationError("spec.condition", "a time source takes no condition");
+		if (mode === null) throw new TriggerValidationError("spec.condition", `a ${source.kind} source takes no condition`);
 		condition = parseCondition(given.condition, mode, "spec.condition");
 		// A state checked every interval goes stale after two of them unless the spec says otherwise.
 		if (mode === "edge" && condition.staleAfterMs === null && source.kind === "poll") {
@@ -179,7 +194,7 @@ export function parseTriggerSpec(value: unknown): TriggerSpec {
 
 function parseSource(value: unknown): TriggerSource {
 	const path = "spec.source";
-	const kind = oneOf((record(value, path, ["kind", "schedule", "at", "maxLatenessMs", "expression", "timeZone", "catchUpMs", "everyMs", "anchorAt", "connectorId", "event", "arguments", "command", "cwd", "intervalMs", "deadlineMs", "handle", "expiresAt", "path", "events", "recursive"]) as { kind?: unknown }).kind, `${path}.kind`, SOURCE_KINDS);
+	const kind = oneOf((record(value, path, ["kind", "schedule", "at", "maxLatenessMs", "expression", "timeZone", "catchUpMs", "everyMs", "anchorAt", "connectorId", "event", "arguments", "command", "cwd", "intervalMs", "deadlineMs", "handle", "expiresAt", "path", "events", "recursive", "script", "connectors", "timeoutMs"]) as { kind?: unknown }).kind, `${path}.kind`, SOURCE_KINDS);
 	const at = (field: string) => `${path}.${field}`;
 	switch (kind) {
 		case "time": {
@@ -244,7 +259,25 @@ function parseSource(value: unknown): TriggerSource {
 			if (new Set(events).size !== events.length) throw new TriggerValidationError(at("events"), "must not repeat an event");
 			return { kind, path: absolutePath(given.path, at("path")), events, recursive: given.recursive === undefined ? false : flag(given.recursive, at("recursive")) };
 		}
+		case "codemode": {
+			const given = record(value, path, ["kind", "script", "connectors", "timeoutMs"]);
+			return {
+				kind,
+				script: text(given.script, at("script"), TRIGGER_LIMITS.codemodeScriptLength, { multiline: true }),
+				connectors: codemodeConnectors(given.connectors, at("connectors")),
+				timeoutMs: given.timeoutMs === undefined ? TRIGGER_DEFAULTS.codemodeTimeoutMs : integer(given.timeoutMs, at("timeoutMs"), TRIGGER_LIMITS.codemodeMinTimeoutMs, TRIGGER_LIMITS.codemodeMaxTimeoutMs),
+			};
+		}
 	}
+}
+
+/** The connectors a codemode script may call: at most sixteen distinct opaque ids, none by default. */
+function codemodeConnectors(value: unknown, path: string): readonly string[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value) || value.length > TRIGGER_LIMITS.codemodeMaxConnectors) throw new TriggerValidationError(path, `must list at most ${TRIGGER_LIMITS.codemodeMaxConnectors} connectors`);
+	const connectors = value.map((connector, index) => opaqueId(connector, `${path}[${index}]`));
+	if (new Set(connectors).size !== connectors.length) throw new TriggerValidationError(path, "must not repeat a connector");
+	return connectors;
 }
 
 function optionalPath(value: unknown, path: string): string | null {

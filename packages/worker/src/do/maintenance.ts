@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { nextMaintenanceDueAt } from "@pim/app/maintenance-due";
-import { sweepApprovals, sweepErasures, sweepHeldRetries, tickSchedules, tickTriggers, trimForgeOutbox } from "@pim/server/sweeps";
+import { codemodeRunnerFromEnv } from "@pim/server/codemode-triggers";
+import { sweepApprovals, sweepErasures, sweepHeldRetries, tickCodemodeTriggers, tickSchedules, tickTriggers, trimForgeOutbox } from "@pim/server/sweeps";
 import { notifyPass, LOOKBACK_MS } from "@pim/server/notifier";
 import { vapidFromEnv } from "@pim/server/push";
 import { RENEW_MARGIN_MS } from "@pim/server/watches";
@@ -49,6 +50,16 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 		admitted += await step(() => sweepHeldRetries(app, pool));
 		admitted += await step(() => tickSchedules(app));
 		admitted += await step(() => tickTriggers(app, pool));
+		// Durable codemode triggers due on sandboxd (`PIM_SANDBOXD_URL` in this Worker's env); unset, the tick claims nothing.
+		admitted += await step(async () => {
+			const codemode = codemodeRunnerFromEnv(record);
+			if (!codemode) return 0;
+			try {
+				return await tickCodemodeTriggers(app, pool, { runner: codemode.runner });
+			} finally {
+				await codemode.client.close().catch(() => undefined);
+			}
+		});
 		if ((await step(async () => (await sweepErasures(app, pool, objectStoreOfEnv(this.env), 5)).length)) > 0) didWork = true;
 		await step(() => trimForgeOutbox(pool));
 		const notified = await step(() =>

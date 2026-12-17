@@ -53,7 +53,8 @@ import { natsRelayBus } from "./relay-bus.ts";
 import { LOOKBACK_MS, notifyPass } from "./notifier.ts";
 import { vapidFromEnv } from "./push.ts";
 import { startTaskSettler } from "./task-settler.ts";
-import { sweepApprovals, sweepErasures, sweepHeldRetries, tickSchedules, tickTriggers, trimForgeOutbox } from "./sweeps.ts";
+import { codemodeRunnerFromEnv } from "./codemode-triggers.ts";
+import { sweepApprovals, sweepErasures, sweepHeldRetries, tickCodemodeTriggers, tickSchedules, tickTriggers, trimForgeOutbox } from "./sweeps.ts";
 import { poolRoutes } from "./routes/admin.ts";
 import { probeSandbox } from "./routes/diagnostics.ts";
 import { webCompatRoutes } from "./routes/index.ts";
@@ -561,6 +562,21 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 	const keys = keyringFromProcessEnv(env);
 	// An erased account's native connectors' grants are revoked at their providers first, which needs the keys that opened them.
 	const grants = keys ? new ConnectorService(new App(app, objects, { crypto: keys, env }), env, { fetch, allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }) : undefined;
+	// Durable codemode triggers run only with a sandboxd configured (`PIM_SANDBOXD_URL`); unset, the tick below is a no-op and nothing is claimed.
+	const codemode = codemodeRunnerFromEnv(env);
+	// A codemode script's `tools.connector_call`, after its trigger's allow-list has passed: a native
+	// connector's tool through the same service the bridge uses, its text answer read back as JSON when it is JSON.
+	const connectorCall = grants
+		? async (ownerId: string, connector: string, tool: string, args: unknown) => {
+				const input = args !== null && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : { value: args ?? null };
+				const text = await grants.callTool(ownerId, connector, tool, input);
+				try {
+					return JSON.parse(text) as unknown;
+				} catch {
+					return text;
+				}
+			}
+		: undefined;
 	let lastRenewal = 0;
 	let lastUpdateCheck = 0;
 	// With a wake bus every pass is an event (a wake, or the deadline it armed), so the throttles that spread work
@@ -591,6 +607,8 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 		if (everyPass || Date.now() - lastTriggers > 5_000) {
 			lastTriggers = Date.now();
 			admitted += await tickTriggers(sweeper, maint).catch((e) => (console.error("trigger sweep", e), 0));
+			// Durable codemode triggers due on sandboxd (`PIM_SANDBOXD_URL`); a no-op when none is configured.
+			admitted += await tickCodemodeTriggers(sweeper, maint, { ...(codemode ? { runner: codemode.runner } : {}), ...(connectorCall ? { callConnector: connectorCall } : {}) }).catch((e) => (console.error("codemode trigger sweep", e), 0));
 		}
 		if (everyPass || Date.now() - lastTrim > 60_000) {
 			lastTrim = Date.now();
@@ -645,6 +663,7 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 				running = false;
 				clearInterval(timer);
 				await active;
+				await codemode?.client.close().catch(() => undefined);
 				await app.end();
 				await maint.end();
 			},
@@ -699,6 +718,7 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 			offWake();
 			if (deadline) clearTimeout(deadline);
 			await active;
+			await codemode?.client.close().catch(() => undefined);
 			await app.end();
 			await maint.end();
 		},

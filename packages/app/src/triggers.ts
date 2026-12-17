@@ -50,7 +50,22 @@ function samplesOf(input: unknown, now: number) {
 	});
 }
 
-const SOURCE_COLUMN: Record<string, string> = { time: "time", connector_event: "connector_event", poll: "poll", stream: "stream", process: "process", file: "file" };
+const SOURCE_COLUMN: Record<string, string> = { time: "time", connector_event: "connector_event", poll: "poll", stream: "stream", process: "process", file: "file", codemode: "codemode" };
+
+/**
+ * Whether a codemode script reads as a program at all, without running it: the script is compiled
+ * the way the server's durable runner wraps it (an async function, so its top-level `await` and
+ * `return` read as they will when it runs), and a compile refusal is named. Nothing executes.
+ */
+function codemodeSyntaxError(script: string): string | null {
+	try {
+		const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => unknown;
+		new AsyncFunction("tools", "arg", `try {\n${script}\n} catch {}`);
+		return null;
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+}
 
 function validated(input: unknown): TriggerSpec {
 	try {
@@ -113,6 +128,17 @@ export class Triggers {
 			if (r.lifecycle === "enabled" && runsOnComputer(spec.source) && !(await tx.query("SELECT 1 FROM pim_app.trigger_computer_grants WHERE trigger_id = $1 AND revoked_at IS NULL", [id])).rowCount) throw new CapabilityUnavailableError("computer trigger", "grant it a paired computer first");
 			// A changed trigger starts over, as v1's new generation did: its condition begins again (the database clears what it remembered), its health is unknown until its source says, and a changed source loses its place (position, cursor, last observation).
 			const row = (await tx.query("UPDATE pim_app.triggers SET spec = $2, source = $3, title = $4, agent_id = $5, updated_at = now(), watermark = CASE WHEN $3 = 'time' AND lifecycle = 'enabled' THEN $6 ELSE watermark END, health = 'unknown', health_detail = NULL, failures = 0, retry_after = NULL, checkpoint = CASE WHEN spec->'source' IS DISTINCT FROM ($2::jsonb)->'source' THEN NULL ELSE checkpoint END, last_observed_at = CASE WHEN spec->'source' IS DISTINCT FROM ($2::jsonb)->'source' THEN NULL ELSE last_observed_at END WHERE id = $1 RETURNING *", [id, JSON.stringify(spec), SOURCE_COLUMN[spec.source.kind], String(spec.label ?? id).slice(0, 120), spec.owningAgentId, Date.now()])).rows[0];
+			// A codemode script that changed starts its generation over: the journal its old script was
+			// replayed from is gone, and an enabled trigger is due again at once (a draft or paused one
+			// gets its row when it is enabled).
+			const before = (r.spec as TriggerSpec).source;
+			if (spec.source.kind === "codemode" && (before.kind !== "codemode" || before.script !== spec.source.script)) {
+				if (r.lifecycle === "enabled") {
+					await tx.query("INSERT INTO pim_app.trigger_codemode_state (owner_id, trigger_id, generation, status, wake_at) VALUES ($1, $2, 1, 'ready', now()) ON CONFLICT (owner_id, trigger_id) DO UPDATE SET generation = pim_app.trigger_codemode_state.generation + 1, status = 'ready', wake_at = now(), lease_until = NULL, seed_arg = NULL, journal = '[]'::jsonb, journal_bytes = 0, last_error = NULL, updated_at = now()", [p.ownerId, id]);
+				} else {
+					await tx.query("UPDATE pim_app.trigger_codemode_state SET generation = generation + 1, seed_arg = NULL, journal = '[]'::jsonb, journal_bytes = 0, last_error = NULL, updated_at = now() WHERE owner_id = $1 AND trigger_id = $2", [p.ownerId, id]);
+				}
+			}
 			return this.#row(row);
 		});
 	}
@@ -143,6 +169,15 @@ export class Triggers {
 			if (to === "deleted") {
 				await tx.query("DELETE FROM pim_app.trigger_runs WHERE trigger_id = $1", [id]);
 				await tx.query("DELETE FROM pim_app.trigger_computer_grants WHERE trigger_id = $1", [id]);
+			}
+			// A codemode trigger's durable state follows its lifecycle: enabling puts its script due at
+			// once, and pausing, ending or deleting it drops the state (the foreign key would take a
+			// deleted trigger's row with it; a paused one starts over when it is enabled again).
+			const codemode = (r.spec as TriggerSpec).source.kind === "codemode";
+			if (codemode && to === "enabled") {
+				await tx.query("INSERT INTO pim_app.trigger_codemode_state (owner_id, trigger_id, generation, status, wake_at) VALUES ($1, $2, 1, 'ready', $3) ON CONFLICT (owner_id, trigger_id) DO UPDATE SET status = 'ready', wake_at = $3, lease_until = NULL, updated_at = now()", [p.ownerId, id, now]);
+			} else if (codemode && (to === "paused" || to === "ended" || to === "deleted")) {
+				await tx.query("DELETE FROM pim_app.trigger_codemode_state WHERE owner_id = $1 AND trigger_id = $2", [p.ownerId, id]);
 			}
 			// A time trigger counts firings from the moment it was last enabled, never from before: enabling one, the first time or after a pause, never replays the past (v1's `activeSince`).
 			// Pausing or resuming is also a break for a condition: it starts over, and the trigger's health is unknown until its source says.
@@ -197,6 +232,18 @@ export class Triggers {
 			} catch (error) {
 				if (error instanceof TriggerValidationError) throw new BadRequestError(error.message);
 				throw error;
+			}
+		} else if (source.kind === "codemode") {
+			if (samples.length > 0) throw new BadRequestError("samples: a codemode source observes nothing");
+			// A dry run never executes the script: it only reads it, so a syntax error is reported
+			// here rather than as a failed first tick.
+			const syntaxError = codemodeSyntaxError(source.script);
+			result.wouldRun = false;
+			result.reason = "a codemode trigger runs its script on the server; the script decides when to wake the agent with wakeAgent(payload)";
+			result.script = { syntaxOk: syntaxError === null, ...(syntaxError === null ? {} : { syntaxError }) };
+			if (syntaxError !== null) {
+				result.valid = false;
+				blockers.push("script_syntax_error");
 			}
 		} else {
 			result.wouldRun = false;
@@ -286,6 +333,19 @@ export class Triggers {
 	async fireOccurrence(ownerId: string, triggerId: string, occurrence: string, detail: object, text?: string): Promise<Fired> {
 		const row = await this.db.owner(ownerId, async (tx) => load(tx, triggerId));
 		return this.#fire(ownerId, row, occurrence, detail, { ...(text === undefined ? {} : { text }), record: false });
+	}
+
+	/**
+	 * One wake from a codemode script: the agent is handed the trigger's instruction with the
+	 * script's payload framed as data (`firingText`), once per `occurrence`. The durable runner
+	 * derives `occurrence` from the trigger, its generation and the wake's place in its journal
+	 * (`codemode:<trigger>:<generation>:<seq>`), so a replayed script wakes nothing twice.
+	 */
+	async fireCodemodeOccurrence(ownerId: string, triggerId: string, occurrence: string, payload: unknown): Promise<Fired> {
+		const row = await this.db.owner(ownerId, async (tx) => load(tx, triggerId));
+		const spec = row.spec as TriggerSpec;
+		const evidence: FiringEvidence = { kind: "codemode", triggerId, label: spec.label, payload, observedAt: Date.now() };
+		return this.#fire(ownerId, row, occurrence, { codemode: true, payload: payload ?? null }, { text: firingText(spec.instruction, evidence), record: true });
 	}
 
 	/**

@@ -5,6 +5,8 @@ import { forgePartitionId } from "./forge-source.ts";
 import type { ObjectStore } from "@pim/contracts/platform";
 import type { Pool } from "pg";
 
+export { tickCodemodeTriggers, type TickCodemodeTriggersOptions } from "./codemode-triggers.ts";
+
 /**
  * Applies approval timeouts and carries each one to the runtime like a person's decision. An approval that times out is denied (or, by its own policy, approved), and
  * the parked task it names is woken with that outcome, so a timeout never leaves a task parked forever. The command id is the approval's, as an explicit decision's is: a

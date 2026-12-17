@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { nextMaintenanceDueAt } from "@pim/app/maintenance-due";
 import { codemodeRunnerFromEnv } from "@pim/server/codemode-triggers";
-import { sweepApprovals, sweepErasures, sweepHeldRetries, tickCodemodeTriggers, tickSchedules, tickTriggers, trimForgeOutbox } from "@pim/server/sweeps";
+import { sweepApprovals, sweepErasures, sweepHeldRetries, tickCodemodeTriggers, tickTriggers, trimForgeOutbox } from "@pim/server/sweeps";
 import { notifyPass, LOOKBACK_MS } from "@pim/server/notifier";
 import { vapidFromEnv } from "@pim/server/push";
 import { RENEW_MARGIN_MS } from "@pim/server/watches";
@@ -20,9 +20,9 @@ export interface MaintenancePassResult {
  * The maintenance role as one exact-deadline alarm. The object sleeps until the earliest
  * moment pending time-based work is due — `@pim/app`'s `nextMaintenanceDueAt`, the same
  * computation the Node role's timer uses — then runs one pass (approval timeouts, held
- * retries, schedules, time triggers, erasures, outbox trim, notifications), wakes the
+ * retries, time triggers, erasures, outbox trim, notifications), wakes the
  * Runner when the pass admitted work, and arms the next alarm. A write that changes a
- * schedule or trigger posts `/wake`, which recomputes the deadline at once. Nothing polls:
+ * trigger posts `/wake`, which recomputes the deadline at once. Nothing polls:
  * a quiet deployment holds no alarm and no database connection.
  *
  * Forge's wakes and costs and the update check stay with the Node maintenance role; they
@@ -48,7 +48,6 @@ export class MaintenanceDO extends DurableObject<WorkerEnv> {
 		};
 		admitted += await step(() => sweepApprovals(app, pool));
 		admitted += await step(() => sweepHeldRetries(app, pool));
-		admitted += await step(() => tickSchedules(app));
 		admitted += await step(() => tickTriggers(app, pool));
 		// Durable codemode triggers due on sandboxd (`PIM_SANDBOXD_URL` in this Worker's env); unset, the tick claims nothing.
 		admitted += await step(async () => {

@@ -329,7 +329,6 @@ real("the Relay across processes, over NATS", () => {
 				label: "Poll check",
 				instruction: "Report",
 				source: { kind: "poll", command: "echo ok", intervalMs: 60_000 },
-				condition: { when: { op: "exists", path: ["ok"] } },
 				destination: { type: "new_chat" },
 			},
 		});

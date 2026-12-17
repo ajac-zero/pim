@@ -1,9 +1,8 @@
 /**
  * What a trigger is: work an agent does when something happens, such as at
  * a time, on a connector's event, or when something it watches on the
- * person's computer changes. Triggers will replace schedules
- * (../extensions/schedule.ts) and connector watches (../extensions/app-events.ts);
- * for now only Pim's gated engine for time triggers uses this module (./engine.ts). See docs/triggers.md.
+ * person's computer changes. Triggers are Pim's one mechanism for timed and
+ * event-driven work. See docs/triggers.md.
  *
  * A trigger's spec is what the person or agent configured, kept as
  * immutable revisions (./store.ts). Its lifecycle, health and generation
@@ -12,7 +11,6 @@
  * an event carries can move a trigger to another space.
  */
 
-import { type Condition, type ConditionMode, parseCondition } from "./condition";
 import { type JsonObject, TriggerValidationError, absolutePath, flag, integer, jsonObject, opaqueId, oneOf, record, text } from "./validate";
 
 /** The version of the spec's shape; a stored spec says which it was written in. */
@@ -98,20 +96,17 @@ export type StreamSource = { readonly kind: "stream"; readonly command: string; 
  * one run from the next, is not supported.
  */
 export type ProcessSource = { readonly kind: "process"; readonly handle: string; readonly expiresAt: number };
-export const FILE_EVENTS = ["created", "modified", "deleted"] as const;
-/** Changes to a file, or a folder's files, on the person's computer. */
-export type FileSource = { readonly kind: "file"; readonly path: string; readonly events: readonly (typeof FILE_EVENTS)[number][]; readonly recursive: boolean };
 /**
  * A script the server runs durably in the sandboxd sidecar, replayed from a journal so it can
  * sleep, wake its agent, call connectors and loop with `continueAsNew`. The script itself decides
- * when to call `wakeAgent`, so it takes no condition; `connectors` is the allow-list its
- * `connector_call`s are checked against. As read by `parseTriggerSpec`, `connectors` and
- * `timeoutMs` are always written in (an empty list and 30 seconds by default).
+ * when to call `wakeAgent`; `connectors` is the allow-list its `connector_call`s are checked
+ * against. As read by `parseTriggerSpec`, `connectors` and `timeoutMs` are always written in
+ * (an empty list and 30 seconds by default).
  */
 export type CodemodeSource = { readonly kind: "codemode"; readonly script: string; readonly connectors?: readonly string[]; readonly timeoutMs?: number };
 
-export type TriggerSource = TimeSource | ConnectorEventSource | PollSource | StreamSource | ProcessSource | FileSource | CodemodeSource;
-export const SOURCE_KINDS = ["time", "connector_event", "poll", "stream", "process", "file", "codemode"] as const;
+export type TriggerSource = TimeSource | ConnectorEventSource | PollSource | StreamSource | ProcessSource | CodemodeSource;
+export const SOURCE_KINDS = ["time", "connector_event", "poll", "stream", "process", "codemode"] as const;
 export type SourceKind = TriggerSource["kind"];
 
 /** Where each occurrence goes: on in a chat that exists (the trigger's own, by default), or a new chat with the owning agent each time. */
@@ -120,8 +115,8 @@ export type TriggerDestination = { readonly type: "existing_chat"; readonly chat
 export type DeliveryPolicy = {
 	/**
 	 * Keeping what was observed with an occurrence. Not supported yet, so
-	 * always false: an occurrence keeps why it fired, when, and which fields
-	 * the condition found, never their values or an event's body.
+	 * always false: an occurrence keeps why it fired and when, never what a
+	 * source observed or an event's body.
 	 */
 	readonly rawSamples: false;
 	/** For sources of events: how many undelivered occurrences it holds. Null for the rest, which hold one pending snapshot. */
@@ -137,7 +132,6 @@ export type TriggerSpec = {
 	readonly label: string;
 	readonly instruction: string;
 	readonly source: TriggerSource;
-	readonly condition: Condition | null;
 	readonly destination: TriggerDestination;
 	readonly delivery: DeliveryPolicy;
 	/**
@@ -149,35 +143,21 @@ export type TriggerSpec = {
 	readonly authorizationRef: string | null;
 };
 
-/** Sources that run commands or read files on the person's computer, as the user who runs pim-computer. */
+/** Sources that run commands on the person's computer, as the user who runs pim-computer. */
 export function runsOnComputer(source: TriggerSource): boolean {
-	return source.kind === "poll" || source.kind === "stream" || source.kind === "process" || source.kind === "file";
+	return source.kind === "poll" || source.kind === "stream" || source.kind === "process";
 }
 
-/** How the source's observations become occurrences; null for time and codemode, which take no condition. */
-export function conditionMode(source: TriggerSource): ConditionMode | null {
-	if (source.kind === "time" || source.kind === "codemode") return null;
-	return source.kind === "poll" ? "edge" : "filter";
+/** Whether the source reports events, each of which is an occurrence, rather than a timetable: a connector's events, a stream's lines, a process's exit. */
+function isEventSource(source: TriggerSource): boolean {
+	return source.kind === "connector_event" || source.kind === "stream" || source.kind === "process";
 }
 
 /** Reads a spec, filling in the defaults; throws a `TriggerValidationError` naming the first field that is wrong. */
 export function parseTriggerSpec(value: unknown): TriggerSpec {
-	const given = record(value, "spec", ["version", "owningAgentId", "originChatId", "label", "instruction", "source", "condition", "destination", "delivery", "authorizationRef"]);
+	const given = record(value, "spec", ["version", "owningAgentId", "originChatId", "label", "instruction", "source", "destination", "delivery", "authorizationRef"]);
 	if (given.version !== TRIGGER_SPEC_VERSION) throw new TriggerValidationError("spec.version", `must be ${TRIGGER_SPEC_VERSION}`);
 	const source = parseSource(given.source);
-	const mode = conditionMode(source);
-	let condition: Condition | null = null;
-	if (given.condition !== undefined && given.condition !== null) {
-		if (mode === null) throw new TriggerValidationError("spec.condition", `a ${source.kind} source takes no condition`);
-		condition = parseCondition(given.condition, mode, "spec.condition");
-		// A state checked every interval goes stale after two of them unless the spec says otherwise.
-		if (mode === "edge" && condition.staleAfterMs === null && source.kind === "poll") {
-			condition = { ...condition, staleAfterMs: 2 * source.intervalMs };
-		}
-	}
-	if (mode === "edge" && condition === null) {
-		throw new TriggerValidationError("spec.condition", `a ${source.kind} source needs a condition; for work on a timetable, use a time source`);
-	}
 	return {
 		version: TRIGGER_SPEC_VERSION,
 		owningAgentId: opaqueId(given.owningAgentId, "spec.owningAgentId"),
@@ -185,16 +165,15 @@ export function parseTriggerSpec(value: unknown): TriggerSpec {
 		label: text(given.label, "spec.label", TRIGGER_LIMITS.labelLength),
 		instruction: text(given.instruction, "spec.instruction", TRIGGER_LIMITS.instructionLength, { multiline: true }),
 		source,
-		condition,
 		destination: parseDestination(given.destination),
-		delivery: parseDelivery(given.delivery, mode),
+		delivery: parseDelivery(given.delivery, isEventSource(source)),
 		authorizationRef: given.authorizationRef === undefined || given.authorizationRef === null ? null : text(given.authorizationRef, "spec.authorizationRef", TRIGGER_LIMITS.authorizationRefLength),
 	};
 }
 
 function parseSource(value: unknown): TriggerSource {
 	const path = "spec.source";
-	const kind = oneOf((record(value, path, ["kind", "schedule", "at", "maxLatenessMs", "expression", "timeZone", "catchUpMs", "everyMs", "anchorAt", "connectorId", "event", "arguments", "command", "cwd", "intervalMs", "deadlineMs", "handle", "expiresAt", "path", "events", "recursive", "script", "connectors", "timeoutMs"]) as { kind?: unknown }).kind, `${path}.kind`, SOURCE_KINDS);
+	const kind = oneOf((record(value, path, ["kind", "schedule", "at", "maxLatenessMs", "expression", "timeZone", "catchUpMs", "everyMs", "anchorAt", "connectorId", "event", "arguments", "command", "cwd", "intervalMs", "deadlineMs", "handle", "expiresAt", "script", "connectors", "timeoutMs"]) as { kind?: unknown }).kind, `${path}.kind`, SOURCE_KINDS);
 	const at = (field: string) => `${path}.${field}`;
 	switch (kind) {
 		case "time": {
@@ -250,15 +229,6 @@ function parseSource(value: unknown): TriggerSource {
 				expiresAt: integer(given.expiresAt, at("expiresAt"), TRIGGER_LIMITS.earliestAt, TRIGGER_LIMITS.latestAt),
 			};
 		}
-		case "file": {
-			const given = record(value, path, ["kind", "path", "events", "recursive"]);
-			if (!Array.isArray(given.events) || given.events.length === 0 || given.events.length > FILE_EVENTS.length) {
-				throw new TriggerValidationError(at("events"), `must list some of ${FILE_EVENTS.join(", ")}`);
-			}
-			const events = given.events.map((event, index) => oneOf(event, `${at("events")}[${index}]`, FILE_EVENTS));
-			if (new Set(events).size !== events.length) throw new TriggerValidationError(at("events"), "must not repeat an event");
-			return { kind, path: absolutePath(given.path, at("path")), events, recursive: given.recursive === undefined ? false : flag(given.recursive, at("recursive")) };
-		}
 		case "codemode": {
 			const given = record(value, path, ["kind", "script", "connectors", "timeoutMs"]);
 			return {
@@ -294,14 +264,14 @@ function parseDestination(value: unknown): TriggerDestination {
 	return { type, chatId: opaqueId((value as { chatId?: unknown }).chatId, `${path}.chatId`) };
 }
 
-function parseDelivery(value: unknown, mode: ConditionMode | null): DeliveryPolicy {
+function parseDelivery(value: unknown, events: boolean): DeliveryPolicy {
 	const path = "spec.delivery";
 	const given = value === undefined ? {} : record(value, path, ["rawSamples", "maxPendingEvents"]);
 	if (given.rawSamples !== undefined && flag(given.rawSamples, `${path}.rawSamples`)) {
 		throw new TriggerValidationError(`${path}.rawSamples`, "keeping what was observed is not supported yet");
 	}
 	const rawSamples = false;
-	if (mode !== "filter") {
+	if (!events) {
 		// Null is what a stored spec says for these sources, so it reads back as it was written.
 		if (given.maxPendingEvents !== undefined && given.maxPendingEvents !== null) {
 			throw new TriggerValidationError(`${path}.maxPendingEvents`, "applies only to sources of events; the rest hold one pending snapshot");

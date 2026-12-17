@@ -2,14 +2,14 @@
  * The agent's tools for triggers, ported from v1's `src/triggers/tools.ts` and `grant-action.ts`: one tool, `trigger`, whose `action` is create, update, pause, resume, delete, get, list,
  * runs, test or sources, and `trigger_computer_grant`, which asks the person to let a computer source run and stays apart because its approval parks the call until the person decides.
  * A trigger is typed (what `create`, `update` and `test` take is what a trigger is, as a record the model can read, not a spec it must learn from refusals), with `expectedRevision` so a
- * stale edit is refused. Two kinds of source that were tools of their own are sources here: a time source given as `delay_seconds`, `at` or `cron` is a scheduled task (v1's
- * `schedule_task`, kept by the schedule engine, which wakes the chat with a message starting "[Scheduled task"), and a connector event is a watch (v1's `watch_connector_event`,
+ * stale edit is refused. Two kinds of source that were tools of their own are sources here: a time source given as `delay_seconds`, `at` or `cron` (v1's
+ * `schedule_task`) is a time trigger, on at once, and a connector event is a watch (v1's `watch_connector_event`,
  * `./watch-tools.ts`). Any agent works with the triggers of the person's agents, its own and the others'. What Pim fills in (the spec's version, its owner, its origin chat, its destination)
  * is not the agent's to say, so it cannot make a trigger that reads as another's.
  */
 import { Type } from "typebox";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
-import { FILE_EVENTS, runsOnComputer, type TriggerSpec, TRIGGER_LIFECYCLES } from "@pim/triggers/spec";
+import { runsOnComputer, type TriggerSpec, TRIGGER_LIFECYCLES } from "@pim/triggers/spec";
 import type { App } from "@pim/app/app";
 import { BadRequestError, PimError } from "@pim/app/errors";
 import type { Principal } from "@pim/contracts/identity";
@@ -52,7 +52,7 @@ const Source = Type.Union(
 			anchorAt: Instant,
 			catchUpMs: optionalInteger("How late the latest missed firing may still run; 1 hour by default."),
 		}),
-		// A scheduled task: exactly one of these, in place of `schedule`. It wakes this chat, or with newChat a new one each time, with a message starting "[Scheduled task".
+		// Shorthand for a time source, mapped onto one at once: exactly one of these, in place of `schedule`.
 		Type.Object({ kind: literal("time"), delay_seconds: Type.Integer({ minimum: 1, description: "Once, this many seconds from now." }) }),
 		Type.Object({ kind: literal("time"), at: Type.String({ description: "Once, at this time: ISO 8601 with an offset." }) }),
 		Type.Object({ kind: literal("time"), cron: Type.String({ description: "Repeatedly: five cron fields, in UTC." }) }),
@@ -60,7 +60,6 @@ const Source = Type.Union(
 		Type.Object({ kind: literal("poll"), command: Type.String(), cwd: Type.Optional(Type.Union([Type.String(), Type.Null()])), intervalMs: optionalInteger("1 minute to 1 day; 5 minutes by default."), deadlineMs: optionalInteger("1 to 30 seconds.") }),
 		Type.Object({ kind: literal("stream"), command: Type.String(), cwd: Type.Optional(Type.Union([Type.String(), Type.Null()])) }),
 		Type.Object({ kind: literal("process"), handle: Type.String(), expiresAt: Instant }),
-		Type.Object({ kind: literal("file"), path: Type.String(), events: Type.Array(Type.Union(FILE_EVENTS.map(literal))), recursive: Type.Optional(Type.Boolean()) }),
 		Type.Object({
 			kind: literal("codemode"),
 			script: Type.String({
@@ -74,11 +73,6 @@ const Source = Type.Union(
 	{ description: "What it watches. Ask with action sources which kinds this space can run." },
 );
 
-/** A condition is a JSON object, never code; it may also be written out as JSON text. */
-const conditionKinds = [Type.Object({}, { additionalProperties: true }), Type.String({ description: "The same object written out as JSON text." })];
-const conditionNote = 'Optional; a JSON object, never code: {"when": <test>}, where a test is such as {"op": "compare", "path": ["price"], "cmp": "lt", "value": 500}. A time source takes none; a poll needs one.';
-const Condition = Type.Union(conditionKinds, { description: conditionNote });
-
 /** Any JSON value, which a sample's value may be. */
 const JsonValue = Type.Union([Type.String(), Type.Number(), Type.Boolean(), Type.Null(), Type.Array(Type.Any()), Type.Object({}, { additionalProperties: true })], { description: "What the source reported: any JSON value, usually an object." });
 
@@ -86,7 +80,6 @@ const draftFields = {
 	label: Type.String({ description: "A short name the person sees, up to 120 characters." }),
 	instruction: Type.String({ description: "What to do each time it fires, written to your future self." }),
 	source: Source,
-	condition: Type.Optional(Condition),
 	newChat: Type.Optional(Type.Boolean({ description: "Start a new chat each time it fires, instead of continuing this one. Always so for another agent's trigger." })),
 	agentId: Type.Optional(Type.String({ description: "Another of the person's agents, from your_agents, whose work it is, in place of your own." })),
 	maxPendingEvents: optionalInteger("For sources of events: how many may wait to be handed on, 1 to 100; 20 by default."),
@@ -94,18 +87,7 @@ const draftFields = {
 };
 const Draft = Type.Object(draftFields);
 
-/** A condition written out as JSON text means the object it parses to; anything else is left for the spec's check to refuse. */
-function conditionOf(value: unknown): unknown {
-	if (typeof value !== "string") return value;
-	try {
-		const parsed: unknown = JSON.parse(value);
-		return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed : value;
-	} catch {
-		return value;
-	}
-}
-
-type DraftArgs = { label?: string; instruction?: string; source?: unknown; condition?: unknown; newChat?: boolean; agentId?: string; maxPendingEvents?: number; enabled?: boolean };
+type DraftArgs = { label?: string; instruction?: string; source?: unknown; newChat?: boolean; agentId?: string; maxPendingEvents?: number; enabled?: boolean };
 type Actor = { self: string; agents: Set<string> };
 
 const COMPUTER_GRANT_NOTE = "A poll, stream or process source runs on the person's computer, as their own user: it needs their grant (trigger_computer_grant) before it is enabled, and a changed source needs it again.";
@@ -167,12 +149,20 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 		return { type: "existing_chat", chatId: call.chat };
 	};
 
-	/** A time source given as a scheduled task: `delay_seconds`, `at` or `cron`, with no `schedule`. */
+	/** A time source given in shorthand: `delay_seconds`, `at` or `cron`, with no `schedule`. */
 	const scheduledTask = (source: unknown): boolean => (source as { kind?: string; schedule?: unknown } | undefined)?.kind === "time" && (source as { schedule?: unknown }).schedule === undefined;
 
-	/** A draft as the spec it is: what the model says, and what Pim fills in. */
+	/** The shorthand source as the standard time source it means: a delay or a moment once, a cron expression in UTC. Anything else is left as it is for the spec's check to refuse. */
+	const shorthandSource = (source: unknown): unknown => {
+		if (!scheduledTask(source)) return source;
+		const given = source as { delay_seconds?: number; at?: string; cron?: string };
+		if (given.delay_seconds !== undefined) return { kind: "time", schedule: "once", at: deps.now() + given.delay_seconds * 1000 };
+		if (given.at !== undefined) return { kind: "time", schedule: "once", at: given.at };
+		return { kind: "time", schedule: "cron", expression: given.cron, timeZone: "UTC" };
+	};
+
+	/** A draft as the spec it is: what the model says, and what Pim fills in. The shorthand time source is mapped onto its standard form here, so one engine runs every trigger. */
 	const specOf = (actor: Actor, call: Call, d: DraftArgs): TriggerSpec => {
-		if (scheduledTask(d.source)) throw new BadRequestError("A scheduled task (delay_seconds, at or cron) can't be tested or changed: use schedule once, cron or interval for a trigger that can");
 		const owner = d.agentId ?? actor.self;
 		if (!actor.agents.has(owner)) throw new PimError(422, "unknown_agent", "No such agent");
 		return {
@@ -181,26 +171,12 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 			originChatId: call.chat ?? "api",
 			label: d.label,
 			instruction: d.instruction,
-			source: instants(d.source),
-			condition: d.condition === undefined ? null : conditionOf(d.condition),
+			source: instants(shorthandSource(d.source)),
 			destination: destinationOf(actor, call, owner, d.newChat),
 			delivery: d.maxPendingEvents === undefined ? undefined : { maxPendingEvents: d.maxPendingEvents },
 			authorizationRef: null,
 		} as unknown as TriggerSpec;
 	};
-
-	/** A scheduled task as the model sees it, in v1's shape: its kind, when it is next due, its chat and what it is to do. */
-	const taskOf = (s: { id: string; kind: string; spec: string; nextRunAt: Date | null; chatId: string | null; label: string | null; prompt: string; target: string; agentId: string | null }) => ({
-		id: s.id,
-		type: s.kind === "cron" ? "cron" : s.kind === "at" ? "scheduled" : "delayed",
-		next: s.nextRunAt?.toISOString() ?? null,
-		...(s.kind === "cron" ? { cron: s.spec } : {}),
-		session: s.chatId,
-		label: s.label,
-		instruction: s.prompt,
-		newChat: s.target === "new_chat",
-		...(s.target === "new_chat" && s.agentId ? { agent: s.agentId } : {}),
-	});
 
 	/** Runs `work`, answering a trigger's refusals as the structured errors v1's API gave. */
 	const guarded = async (work: () => Promise<Result>): Promise<Result> => {
@@ -219,45 +195,46 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 		return Number.isInteger(offset) && offset >= 0 ? offset : null;
 	};
 	const needsId = (a: { id?: string }) => (a.id === undefined ? failure(400, "invalid_request", "id is required") : null);
-	const notATrigger = (id: string) => failure(400, "not_a_trigger", `${id} is a scheduled task (made with delay_seconds, at or cron): it can be read, listed and deleted, not paused, resumed or changed. Delete it and make it again to change it.`);
 
-	/** A scheduled task, v1's `schedule_task`: the schedule engine wakes this chat (or a new chat each time, with another agent's work) with the instruction. */
+	/**
+	 * A shorthand time source made at once, as v1's `schedule_task` was: validated as it was, then created as the enabled time trigger it maps onto
+	 * (no label needed: the instruction names it). The call's own id is its creation key, so a rerun after an eviction finds the trigger it made.
+	 */
 	const scheduleTask = async (app: App, call: Call, actor: Actor, a: TriggerArgs): Promise<Result> => {
 		const given = a.source as { delay_seconds?: number; at?: string; cron?: string };
 		if ([given.delay_seconds, given.at, given.cron].filter((v) => v !== undefined).length !== 1) return text("Give exactly one of delay_seconds, at, or cron.", true);
 		if (!a.instruction) return text("instruction is required: what to do when it fires, written to your future self.", true);
 		const other = a.agentId === undefined || a.agentId === actor.self ? undefined : a.agentId;
 		if (other !== undefined && !actor.agents.has(other)) return text(`No agent has the id ${other}. Use an id from your_agents.`, true);
-		let kind: "cron" | "at" | "delay" = "cron";
-		let spec: string = given.cron ?? "";
 		if (given.at !== undefined) {
 			const date = new Date(given.at);
 			if (Number.isNaN(date.getTime())) return text(`Cannot read ${JSON.stringify(given.at)} as a date.`, true);
 			if (date.getTime() <= deps.now()) return text(`${given.at} is in the past.`, true);
-			[kind, spec] = ["at", date.toISOString()];
-		} else if (given.delay_seconds !== undefined) [kind, spec] = ["delay", String(given.delay_seconds * 1000)];
+		}
 		const here = !a.newChat && other === undefined;
 		if (here && !call.chat) return text("Scheduled work can't come back to this conversation. Use newChat, so each run starts a new chat.", true);
-		// The call's own id makes the schedule's: a rerun after an eviction finds the schedule it made.
-		const id = await app.schedules.create(call.p, { kind, spec, prompt: a.instruction, ...(a.label ? { label: a.label } : {}), target: here ? "same_chat" : "new_chat", ...(here && call.chat ? { chatId: call.chat } : {}), ...((other ?? call.agentId) ? { agentId: (other ?? call.agentId)! } : {}), now: new Date(deps.now()), key: `schedule_task:${call.api.taskId}:${call.api.callId}` });
-		const made = (await app.schedules.list(call.p)).find((s) => s.id === id);
-		return json({ id, type: kind === "cron" ? "cron" : kind === "at" ? "scheduled" : "delayed", next: made?.nextRunAt?.toISOString() ?? null, ...(kind === "cron" ? { cron: spec } : {}), label: a.label ?? null, instruction: a.instruction, newChat: !here, ...(other ? { agent: other } : {}) });
+		const draft = a as DraftArgs;
+		const named = { ...draft, label: draft.label ?? a.instruction!.slice(0, 120) };
+		const spec = specOf(actor, call, named);
+		const key = `tool:${call.api.taskId}:${call.api.callId}`;
+		const made = await app.triggers.create(call.p, { spec, key });
+		if (!made.replayed) await app.triggers.setLifecycle(call.p, made.id, "enabled");
+		return json({ trigger: await view(app, call, made.id), replayed: made.replayed === true });
 	};
 
-	// What the model calls: replay-safe as a whole, because each action is idempotent or fails closed when run twice: a creation has its call's own key (a scheduled task, a watch and a
+	// What the model calls: replay-safe as a whole, because each action is idempotent or fails closed when run twice: a creation has its call's own key (a shorthand time source, a watch and a
 	// trigger each find what the replayed call made), a change is guarded by its revision, and pause, resume and delete reach the same end however often they run.
 	return [
 		read(
 			"trigger",
-			`Work you do when something happens, such as at a time or when a connector reports an event. action: create (kept as a draft unless enabled; a scheduled task or a watch is on at once), update, pause, resume, delete, get, list, runs (a trigger's runs), test (a dry run, changing nothing and running nothing), sources (which kinds of source this space can run; with kind connector_event, the events your connectors can notify you about). Work runs in this chat, or with newChat in a new chat each time. A time source given as delay_seconds, at or cron is a scheduled task that wakes you with a message starting "[Scheduled task"; other times use schedule once, cron or interval. A connector_event source is a watch: each event arrives as a message starting "[Connector event]", and subscribing needs no approval. A codemode source is a durable script the server runs and replays from a journal: it decides itself when to wake you with wakeAgent(payload), and loops with continueAsNew. Calling create again after a restart gives the same trigger. ${COMPUTER_GRANT_NOTE}`,
+			`Work you do when something happens, such as at a time or when a connector reports an event. action: create (kept as a draft unless enabled; a shorthand time source or a watch is on at once), update, pause, resume, delete, get, list, runs (a trigger's runs), test (a dry run, changing nothing and running nothing), sources (which kinds of source this space can run; with kind connector_event, the events your connectors can notify you about). Work runs in this chat, or with newChat in a new chat each time. A time source given as delay_seconds, at or cron is a time trigger that is on at once (a delay or a moment once, a cron expression in UTC); other times use schedule once, cron or interval. A connector_event source is a watch: each event arrives as a message starting "[Connector event]", and subscribing needs no approval. A codemode source is a durable script the server runs and replays from a journal: it decides itself when to wake you with wakeAgent(payload), and loops with continueAsNew. Calling create again after a restart gives the same trigger. ${COMPUTER_GRANT_NOTE}`,
 			Type.Object({
 				action: Type.Union(ACTIONS.map(literal)),
-				id: O(S({ description: "The trigger's id, or a scheduled task's: for every action but create, list, test (without one) and sources." })),
+				id: O(S({ description: "The trigger's id: for every action but create, list, test (without one) and sources." })),
 				expectedRevision: optionalInteger("update and resume: the revision get gave; a trigger changed since is refused. delete may give it too."),
 				label: O(draftFields.label),
 				instruction: O(draftFields.instruction),
 				source: O(Source),
-				condition: O(Type.Union([...conditionKinds, Type.Null()], { description: `${conditionNote} update: null takes it off.` })),
 				newChat: draftFields.newChat,
 				agentId: O(S({ description: "create: another of the person's agents, from your_agents, whose work it is. list: only that agent's triggers." })),
 				maxPendingEvents: draftFields.maxPendingEvents,
@@ -276,7 +253,6 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 					const actor = await actorOf(call.chat);
 					const missing = ["update", "pause", "resume", "delete", "get", "runs"].includes(a.action) ? needsId(a) : null;
 					if (missing) return missing;
-					const tg = a.id?.startsWith("tg_") === true;
 					switch (a.action) {
 						case "create": {
 							if (scheduledTask(a.source)) return scheduleTask(app, call, actor, a);
@@ -291,19 +267,16 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 							return json({ trigger: await view(app, call, made.id), replayed: made.replayed === true });
 						}
 						case "update": {
-							if (!tg) return notATrigger(a.id!);
 							const { row } = await load(app, call.p, a.id!);
 							const stale = revisionConflict(row, a.expectedRevision);
 							if (stale) return stale;
 							const before = row.spec;
 							const changed = a.source !== undefined && (a.source as { kind?: string }).kind !== before.source.kind;
-							if (scheduledTask(a.source)) return failure(400, "invalid_request", "A trigger's time source is schedule once, cron or interval: delay_seconds, at and cron make a scheduled task of their own");
 							const spec: Record<string, unknown> = {
 								...before,
 								...(a.label === undefined ? {} : { label: a.label }),
 								...(a.instruction === undefined ? {} : { instruction: a.instruction }),
-								...(a.source === undefined ? {} : { source: instants(a.source) }),
-								...(a.condition === undefined ? {} : { condition: a.condition === null ? null : conditionOf(a.condition) }),
+								...(a.source === undefined ? {} : { source: instants(shorthandSource(a.source)) }),
 								...(a.newChat === undefined ? {} : { destination: destinationOf(actor, call, before.owningAgentId, a.newChat) }),
 								...(a.maxPendingEvents === undefined ? {} : { delivery: { maxPendingEvents: a.maxPendingEvents } }),
 							};
@@ -313,12 +286,10 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 							return json({ trigger: await view(app, call, a.id!) });
 						}
 						case "pause":
-							if (!tg) return notATrigger(a.id!);
 							await load(app, call.p, a.id!);
 							await app.triggers.setLifecycle(call.p, a.id!, "paused");
 							return json({ trigger: await view(app, call, a.id!) });
 						case "resume": {
-							if (!tg) return notATrigger(a.id!);
 							const { row } = await load(app, call.p, a.id!);
 							const stale = revisionConflict(row, a.expectedRevision);
 							if (stale) return stale;
@@ -326,14 +297,6 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 							return json({ trigger: await view(app, call, a.id!) });
 						}
 						case "delete": {
-							if (!tg) {
-								// A scheduled task: the schedule engine's own.
-								await app.schedules.remove(call.p, a.id!).catch((error) => {
-									if (error instanceof PimError && error.status === 404) throw new PimError(404, "not_found", `No scheduled task with id ${a.id}.`);
-									throw error;
-								});
-								return json({ deleted: true, id: a.id });
-							}
 							const { row } = await load(app, call.p, a.id!);
 							if (a.expectedRevision !== undefined) {
 								const stale = revisionConflict(row, a.expectedRevision);
@@ -345,10 +308,6 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 							return json({ deleted: true, id: a.id });
 						}
 						case "get": {
-							if (!tg) {
-								const task = (await app.schedules.list(call.p)).find((s) => s.id === a.id);
-								return task ? json({ scheduled: taskOf(task) }) : failure(404, "not_found", `No trigger or scheduled task with id ${a.id}`);
-							}
 							const { row, ctx } = await load(app, call.p, a.id!);
 							return json({ trigger: (await viewsOf(app, call, [row], ctx))[0], runs: (await app.triggers.runs(call.p, a.id!, 5)).map((r) => ({ id: r.id, phase: r.phase, at: r.at, detail: r.detail })) });
 						}
@@ -361,13 +320,9 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 							const ctx = await app.db.owner(call.p.ownerId, (tx) => contextOf(tx));
 							const shown = rows.slice(0, limit);
 							const triggers = await viewsOf(app, call, await Promise.all(shown.map(async (t) => (await load(app, call.p, t.id)).row)), ctx);
-							// What was made with delay_seconds, at or cron is pending beside them, on the first page of a list that could hold it.
-							const holds = offset === 0 && (a.sourceKind === undefined || a.sourceKind === "time") && (a.lifecycle === undefined || a.lifecycle === "enabled") && (agentId === undefined || agentId === actor.self);
-							const scheduled = holds ? (await app.schedules.list(call.p)).filter((s) => s.enabled && s.nextRunAt && (agentId === undefined || s.agentId === null || s.agentId === agentId)).map(taskOf) : [];
-							return json({ triggers, ...(scheduled.length > 0 ? { scheduled } : {}), nextCursor: rows.length > limit ? String(offset + limit) : null });
+							return json({ triggers, nextCursor: rows.length > limit ? String(offset + limit) : null });
 						}
 						case "runs": {
-							if (!tg) return notATrigger(a.id!);
 							await load(app, call.p, a.id!);
 							const limit = a.limit ?? 20;
 							const offset = page(a.cursor);
@@ -401,7 +356,6 @@ export function triggerTools(deps: { ownerId: string; runtime: RuntimeDb; read: 
 					const { row } = await load(app, call.p, a.triggerId);
 					const spec = row.spec;
 					if (!runsOnComputer(spec.source)) return text(`The trigger "${spec.label}" doesn't run on the computer, so it needs no grant.`, true);
-					if (spec.source.kind === "file") return text("Nothing on the computer watches files yet, so a file source can't be granted.", true);
 					if (row.lifecycle === "ended") return text(`The trigger "${spec.label}" has ended.`, true);
 					const target = await resolveTriggerComputer(app, call.p.ownerId, String(a.computerId ?? a.outpost ?? ""));
 					const hash = sourceConfigHash(spec.source);

@@ -446,7 +446,7 @@ real("an agent on a paired computer", () => {
 		await connected(true);
 		const computerId = "";
 		const agentId = (await web.call("POST", "/api/agents", { name: "Watcher" })).json.id as string;
-		const made = (await web.call("POST", "/api/triggers", { label: "Watch", instruction: "Tell me what the stream saw.", agentId, source: { kind: "stream", command: "echo '{\"m\":0}'; echo '{\"n\":1}'; sleep 300" }, condition: { when: { op: "exists", path: ["n"] } }, destination: { type: "existing_chat", chatId } })).json;
+		const made = (await web.call("POST", "/api/triggers", { label: "Watch", instruction: "Tell me what the stream saw.", agentId, source: { kind: "stream", command: "echo '{\"n\":1}'; sleep 300" }, destination: { type: "existing_chat", chatId } })).json;
 		expect(made).toMatchObject({ lifecycle: "draft", capability: { status: "available", delivers: true }, grant: { required: true, state: "missing" } });
 		const resume = (revision: number) => web.call("POST", `/api/triggers/${made.id}/resume`, {}, { "if-match": `"${revision}"` });
 		// Without a grant nothing is enabled, and nothing runs on the computer.
@@ -458,11 +458,11 @@ real("an agent on a paired computer", () => {
 		faux.setResponses([fauxAssistantMessage("It saw n=1.")] as never);
 		expect((await resume(granted.revision)).json.lifecycle).toBe("enabled");
 		const fired = () => d.stack.admin.query("SELECT detail FROM pim_app.trigger_runs WHERE trigger_id = $1 AND phase = 'fired'", [made.id]);
-		const run = await waitFor("the stream's matching line to reach the chat", async () => (await fired()).rows[0], 90_000);
+		const run = await waitFor("the stream's line to reach the chat", async () => (await fired()).rows[0], 90_000);
 		// What it says is why it fired, never what was observed.
 		expect(run.detail).toMatchObject({ source: "stream" });
 		expect(JSON.stringify(run.detail)).not.toContain('"n"');
-		// The line that doesn't match the condition fired nothing: one run in all.
+		// One line on the stream, one run in all.
 		expect((await fired()).rowCount).toBe(1);
 		// The chat is told it is a trigger firing, which source saw something and that what it saw is not passed on.
 		const told = (await d.stack.admin.query("SELECT payload->>'text' AS text FROM pim_app.accepted_commands WHERE kind = 'trigger_fire' AND payload->>'trigger' = $1", [made.id])).rows[0].text as string;

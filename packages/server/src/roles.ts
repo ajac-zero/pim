@@ -54,7 +54,7 @@ import { LOOKBACK_MS, notifyPass } from "./notifier.ts";
 import { vapidFromEnv } from "./push.ts";
 import { startTaskSettler } from "./task-settler.ts";
 import { codemodeRunnerFromEnv } from "./codemode-triggers.ts";
-import { sweepApprovals, sweepErasures, sweepHeldRetries, tickCodemodeTriggers, tickSchedules, tickTriggers, trimForgeOutbox } from "./sweeps.ts";
+import { sweepApprovals, sweepErasures, sweepHeldRetries, tickCodemodeTriggers, tickTriggers, trimForgeOutbox } from "./sweeps.ts";
 import { poolRoutes } from "./routes/admin.ts";
 import { probeSandbox } from "./routes/diagnostics.ts";
 import { webCompatRoutes } from "./routes/index.ts";
@@ -78,6 +78,8 @@ export type Hooks = {
 	fetch?: AgentHostOptions["fetch"];
 	/** Server-enforced codemode limits; defaults apply when omitted. */
 	codemodeLimits?: AgentHostOptions["codemodeLimits"];
+	/** The codemode sandbox the default agent host runs scripts in; absent, sandboxd via `PIM_SANDBOXD_URL`. Tests inject their own. */
+	codemodeSandbox?: AgentHostOptions["codemodeSandbox"];
 	/** How often the loops that move work between processes look for it, in ms. */
 	pollMs?: number;
 	/** How long a quiet partition stays resident in a Runner, in ms (tests shorten it to reach idle at once). */
@@ -112,7 +114,7 @@ const metricsOf = (host: Host) => {
 const objectsOf = (config: ProcessConfig, env: Env) => objectStoreOf(config, env.PIM_S3_ACCESS_KEY && env.PIM_S3_SECRET_KEY ? { accessKeyId: env.PIM_S3_ACCESS_KEY, secretAccessKey: env.PIM_S3_SECRET_KEY } : undefined);
 
 /**
- * A mutating request finished in an `all-in-one` process: whatever it wrote — a command admitted, a schedule or
+ * A mutating request finished in an `all-in-one` process: whatever it wrote — a command admitted, a
  * trigger saved, an approval decided, a coding thread started or steered, a connector delivery fired — the loops
  * that move it are in this process, so wake them all. Each re-reads PostgreSQL idempotently; a wake with nothing
  * behind it costs one empty pass. Waking at response `finish` (not at request start) is what keeps a pass from
@@ -346,7 +348,7 @@ export async function startRunner(config: ProcessConfig, env: Env, host: Host, h
 	}
 	// The Runner is built after the host, but a promoted fallback is applied to a resident conversation only while a run is under way, by which time the Runner exists.
 	const runnerRef: { runner?: Runner } = {};
-	const host_ = hooks.harnessOptions ? undefined : createAgentHost({ db, env, crypto, app, forge, relay: relayBus, providers: hooks.providers, fetch: hooks.fetch, ...(hooks.codemodeLimits ? { codemodeLimits: hooks.codemodeLimits } : {}), ...(chatgptFromEnv(env) ? { chatgpt: { ...chatgptFromEnv(env), ...(env.PIM_CHATGPT_BASE_URL ? { baseUrl: env.PIM_CHATGPT_BASE_URL } : {}) } } : {}), ...(env.PIM_PROVIDER_COOLDOWN_MS ? { cooldowns: { transientMs: Number(env.PIM_PROVIDER_COOLDOWN_MS) } } : {}), stallMs: { ...(env.PIM_MODEL_STALL_MS ? { stream: Number(env.PIM_MODEL_STALL_MS) } : {}), ...(env.PIM_TOOL_TIMEOUT_MS ? { tool: Number(env.PIM_TOOL_TIMEOUT_MS) } : {}) }, applyPromotedModel: (ownerId, conversationId, model, thinkingLevel) => runnerRef.runner?.configureAgentModel(ownerId, conversationId, model, thinkingLevel).then(() => {}, () => {}) });
+	const host_ = hooks.harnessOptions ? undefined : createAgentHost({ db, env, crypto, app, forge, relay: relayBus, providers: hooks.providers, fetch: hooks.fetch, ...(hooks.codemodeLimits ? { codemodeLimits: hooks.codemodeLimits } : {}), ...(hooks.codemodeSandbox ? { codemodeSandbox: hooks.codemodeSandbox } : {}), ...(chatgptFromEnv(env) ? { chatgpt: { ...chatgptFromEnv(env), ...(env.PIM_CHATGPT_BASE_URL ? { baseUrl: env.PIM_CHATGPT_BASE_URL } : {}) } } : {}), ...(env.PIM_PROVIDER_COOLDOWN_MS ? { cooldowns: { transientMs: Number(env.PIM_PROVIDER_COOLDOWN_MS) } } : {}), stallMs: { ...(env.PIM_MODEL_STALL_MS ? { stream: Number(env.PIM_MODEL_STALL_MS) } : {}), ...(env.PIM_TOOL_TIMEOUT_MS ? { tool: Number(env.PIM_TOOL_TIMEOUT_MS) } : {}) }, applyPromotedModel: (ownerId, conversationId, model, thinkingLevel) => runnerRef.runner?.configureAgentModel(ownerId, conversationId, model, thinkingLevel).then(() => {}, () => {}) });
 	// While nobody is in a chat, what was said in it is kept as a memory (`./memory-nap.ts`); it needs the host's model catalog and the application's services.
 	const stopNap = host_ && app ? startMemoryNap({ pool: runtimePool, db, app, complete: host_.complete, env, onError: (error) => console.error("memory nap", error) }, wakeBus) : undefined;
 	// Commits during a turn also wake the other loops an agent's tool may have given work mid-turn (a delegated
@@ -602,8 +604,7 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 		admitted += await sweepApprovals(sweeper, maint).catch((e) => (console.error("approval sweep", e), 0));
 		// A chat held on a subscription's usage limit tries again when the limit resets.
 		admitted += await sweepHeldRetries(sweeper, maint).catch((e) => (console.error("held retry sweep", e), 0));
-		// Schedules and time triggers fire from here: a schedule's due time is looked up every pass, the triggers' every few seconds.
-		admitted += await tickSchedules(sweeper).catch((e) => (console.error("schedule sweep", e), 0));
+		// Time triggers fire from here, every few seconds.
 		if (everyPass || Date.now() - lastTriggers > 5_000) {
 			lastTriggers = Date.now();
 			admitted += await tickTriggers(sweeper, maint).catch((e) => (console.error("trigger sweep", e), 0));
@@ -629,8 +630,7 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 		return did;
 	};
 	/**
-	 * The earliest moment pending time-based work is due, as an epoch ms, or null when nothing is scheduled: the next
-	 * schedule per owner, each enabled time trigger's next firing (computed from its spec and watermark), a process
+	 * The earliest moment pending time-based work is due, as an epoch ms, or null when nothing is scheduled: each enabled time trigger's next firing (computed from its spec and watermark), a process
 	 * trigger's expiry, the next held retry, the next pending approval's expiry, the next watch grant's renewal
 	 * deadline, an erasure to retry, the next queued device alert to send, a reply still to be seen committed, and
 	 * the next update check at its own multi-hour due time — never a ten-minute ask, which would keep a quiet

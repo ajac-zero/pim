@@ -2,7 +2,7 @@ import type { Tx } from "./db.ts";
 import { BadRequestError, PimError } from "./errors.ts";
 
 /** What one space may use: a limit is a whole number, or null for none. The names are v1's (`src/usage.ts`), and the web app's `Limits`. */
-export const LIMIT_NAMES = ["dailyTokens", "dailyModelRequests", "dailyRuns", "dailyToolCalls", "sessions", "schedules", "storageBytes", "artifacts", "artifactVersions", "artifactBytes", "artifactStorageBytes"] as const;
+export const LIMIT_NAMES = ["dailyTokens", "dailyModelRequests", "dailyRuns", "dailyToolCalls", "sessions", "storageBytes", "artifacts", "artifactVersions", "artifactBytes", "artifactStorageBytes"] as const;
 export type LimitName = (typeof LIMIT_NAMES)[number];
 export type Limits = Record<LimitName, number | null>;
 export const UNLIMITED = Object.fromEntries(LIMIT_NAMES.map((name) => [name, null])) as Limits;
@@ -99,12 +99,10 @@ export class Quota {
 	}
 
 	/** Something countable is about to be made: refused when the person already has as many as they may. */
-	async admitNew(tx: Tx, ownerId: string, what: "sessions" | "schedules"): Promise<void> {
+	async admitNew(tx: Tx, ownerId: string, what: "sessions"): Promise<void> {
 		const limit = (await this.limits(tx, ownerId))[what];
 		if (limit === null) return;
-		const have = what === "sessions"
-			? (await tx.query("SELECT count(*)::int AS n FROM pim_app.conversations WHERE deleted_at IS NULL AND kind = 'normal'")).rows[0].n
-			: (await tx.query("SELECT count(*)::int AS n FROM pim_app.schedules WHERE enabled")).rows[0].n;
+		const have = (await tx.query("SELECT count(*)::int AS n FROM pim_app.conversations WHERE deleted_at IS NULL AND kind = 'normal'")).rows[0].n;
 		if (have >= limit) throw new QuotaError(`${limit} ${what}.`);
 	}
 }

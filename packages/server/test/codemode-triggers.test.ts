@@ -427,7 +427,6 @@ describe("codemode trigger lifecycle and tick against PostgreSQL", () => {
 		label: "Morning",
 		instruction: "Report the morning.",
 		source: { kind: "codemode", script },
-		condition: null,
 		destination: { type: "new_chat" },
 		delivery: {},
 		authorizationRef: null,

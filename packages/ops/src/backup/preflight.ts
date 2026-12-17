@@ -60,7 +60,6 @@ export type PreflightReport = {
 		readonly objectsByPurpose: Readonly<Record<string, { readonly objects: number; readonly bytes: number }>>;
 		readonly approvalsByState: Readonly<Record<string, number>>;
 		readonly operationsByStatus: Readonly<Record<string, number>>;
-		readonly schedules: { readonly enabled: number; readonly overdue: number; readonly dueWorkArmedOverdue: number };
 		readonly providersByKind: Readonly<Record<string, number>>;
 		readonly connectorsByKind: Readonly<Record<string, number>>;
 		/** Sealed secrets by the key that wrapped them: counts and key ids only, never a value or a ciphertext. */
@@ -120,7 +119,6 @@ const EXACT_COUNT_TABLES = [
 	"pim_app.notes",
 	"pim_app.objects",
 	"pim_app.approvals",
-	"pim_app.schedules",
 	"pim_app.providers",
 	"pim_app.connectors",
 	"pim_app.computers",
@@ -200,11 +198,6 @@ export async function inventoryDatabase(pool: Pool): Promise<DatabaseInventory> 
 		if (counts["pim_ops.external_operations"] !== undefined) for (const [k, n] of Object.entries(await countBy(client, "SELECT status AS k, count(*) AS n FROM pim_ops.external_operations GROUP BY status"))) operationsByStatus[`ops:${k}`] = n;
 		if (counts["pim_app.external_operations"] !== undefined) for (const [k, n] of Object.entries(await countBy(client, "SELECT state AS k, count(*) AS n FROM pim_app.external_operations GROUP BY state"))) operationsByStatus[`app:${k}`] = n;
 
-		const schedules = {
-			enabled: counts["pim_app.schedules"] !== undefined ? Number((await client.query("SELECT count(*) AS n FROM pim_app.schedules WHERE enabled")).rows[0].n) : 0,
-			overdue: counts["pim_app.schedules"] !== undefined ? Number((await client.query("SELECT count(*) AS n FROM pim_app.schedules WHERE enabled AND next_run_at IS NOT NULL AND next_run_at <= now()")).rows[0].n) : 0,
-			dueWorkArmedOverdue: counts["pim_ops.due_work"] !== undefined ? Number((await client.query("SELECT count(*) AS n FROM pim_ops.due_work WHERE state = 'armed' AND next_due_at_ms <= $1", [Date.now()])).rows[0].n) : 0,
-		};
 		const providersByKind = counts["pim_app.providers"] !== undefined ? await countBy(client, "SELECT kind AS k, count(*) AS n FROM pim_app.providers GROUP BY kind") : {};
 		const connectorsByKind = counts["pim_app.connectors"] !== undefined ? await countBy(client, "SELECT kind AS k, count(*) AS n FROM pim_app.connectors GROUP BY kind") : {};
 
@@ -253,7 +246,6 @@ export async function inventoryDatabase(pool: Pool): Promise<DatabaseInventory> 
 				objectsByPurpose,
 				approvalsByState,
 				operationsByStatus,
-				schedules,
 				providersByKind,
 				connectorsByKind,
 				sealed: { byKeyId, legacyAppCredentials, unknownFormat },
@@ -283,7 +275,7 @@ function staticCatalogIssues(input: {
 	readonly publishedArtifacts: number;
 }): PreflightIssue[] {
 	const issues: PreflightIssue[] = [
-		{ severity: "info", code: "carries_postgres", message: "Carries: the PostgreSQL database (accounts, chats, agents, memory, approvals, schedules, object rows and sealed credentials), as one logical dump or one physical backup" },
+		{ severity: "info", code: "carries_postgres", message: "Carries: the PostgreSQL database (accounts, chats, agents, memory, approvals, triggers, object rows and sealed credentials), as one logical dump or one physical backup" },
 		{ severity: "info", code: "carries_objects", message: "Carries: every object in the pim-objects bucket (images, files, app files and note snapshots), re-laid-out into the Quickstart's file object store by the transfer command" },
 		{ severity: "info", code: "recreated_tls", message: "Re-created, not carried: TLS certificates and Caddy's data (the Quickstart's Caddy obtains its own for the target name); point DNS at the target only when it is verified" },
 		{ severity: "info", code: "recreated_web_releases", message: "Re-created, not carried: the web app's releases in the pim-web volume (the target's web image publishes its own; an open page on the old release needs one reload)" },
@@ -390,7 +382,6 @@ export async function buildPreflightReport(input: PreflightInput): Promise<Prefl
 			if (mismatched.length > 0) issues.push({ severity: "blocker", code: "migration_checksum_mismatch", message: `${mismatched.length} applied migration(s) have different checksums in this database than in this code's files (first ${mismatched[0]!.number}): history was edited after applying, which the migrator also refuses. Restore from a backup taken by unedited code`, count: mismatched.length });
 		}
 		issues.push(...staticCatalogIssues({ counts: db.counts, computers: db.counts["pim_app.computers"] ?? 0, publishedArtifacts: db.counts["pim_app.published_artifacts"] ?? 0 }));
-		if (schedulesOverdue(db)) issues.push({ severity: "info", code: "schedules_overdue", message: `${db.schedules.overdue + db.schedules.dueWorkArmedOverdue} schedule(s) are due or overdue: the post-restore safety pass records them as missed and recomputes the next time, so nothing fires as a catch-up on the target` });
 	} else {
 		issues.push(...staticCatalogIssues({ counts: {}, computers: 0, publishedArtifacts: 0 }));
 	}
@@ -494,5 +485,5 @@ export async function verifySha256Sums(dir: string): Promise<{ readonly file: st
 	return problems;
 }
 
-const schedulesOverdue = (db: NonNullable<PreflightReport["database"]>) => db.schedules.overdue + db.schedules.dueWorkArmedOverdue > 0;
+
 

@@ -171,7 +171,7 @@ describe("approve", () => {
 });
 
 describe("event", () => {
-	const spec = (agentId: string, event: string) => ({ version: 1, owningAgentId: agentId, originChatId: "api", label: `On ${event}`, instruction: "see what happened", source: { kind: "connector_event", connectorId: "pimos", event, arguments: {} }, condition: null, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null });
+	const spec = (agentId: string, event: string) => ({ version: 1, owningAgentId: agentId, originChatId: "api", label: `On ${event}`, instruction: "see what happened", source: { kind: "connector_event", connectorId: "pimos", event, arguments: {} }, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null });
 
 	it("fires the triggers watching that event of PimOS, and only those of the space it came from", async () => {
 		const done = await f.app.triggers.create(ada.principal, { spec: spec(adaAgent.id, "pimos.cmd.done") });

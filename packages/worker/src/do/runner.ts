@@ -48,8 +48,8 @@ export interface DrainableRunner {
  *
  * The Runner it wakes is the real one: `@pim/server`'s agent host (the model catalog from
  * this deployment's environment and each owner's providers, the prompt sections and the
- * tool registry) over `@pim/runtime`'s durable Runner, with codemode in the inline
- * QuickJS sandbox (`../codemode.ts`), the application's services for the tools that
+ * tool registry) over `@pim/runtime`'s durable Runner, with codemode on the sandboxd
+ * sidecar (`../codemode.ts`), the application's services for the tools that
  * write, and the Outpost relay bus to the `LiveRelayDO` that holds the computers'
  * sockets. What workerd has not got is left out rather than faked: Forge's coding
  * assembly (no Docker, no host filesystem — the coding tools answer that they cannot
@@ -164,7 +164,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					crypto: keyringOfEnv(this.env),
 					app,
 					relay: async () => bus,
-					codemodeSandbox: createWorkerCodemodeSandbox({ env: this.env, ...(ownerId ? { ownerId } : {}) }),
+					codemodeSandbox: createWorkerCodemodeSandbox({ env: this.env }),
 					hostops: false,
 					applyPromotedModel: (ownerId2, conversationId, model, thinkingLevel) => runnerRef.runner?.configureAgentModel(ownerId2, conversationId, model, thinkingLevel).then(() => {}, () => {}),
 				});

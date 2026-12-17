@@ -24,7 +24,6 @@ async function seeded() {
 		CREATE TABLE pim_app.providers (id text PRIMARY KEY, owner_id text NOT NULL, kind text NOT NULL, secret text);
 		CREATE TABLE pim_app.connectors (id text PRIMARY KEY, owner_id text NOT NULL, kind text NOT NULL, credential text, event_secret text);
 		CREATE TABLE pim_app.approvals (id text PRIMARY KEY, owner_id text NOT NULL, state text NOT NULL);
-		CREATE TABLE pim_app.schedules (id text PRIMARY KEY, owner_id text NOT NULL, enabled boolean NOT NULL, next_run_at timestamptz);
 		CREATE TABLE pim_app.computers (id text PRIMARY KEY, owner_id text NOT NULL, revoked_at timestamptz);
 		CREATE TABLE pim_app.published_artifacts (public_id text PRIMARY KEY, owner_id text NOT NULL);
 		INSERT INTO pim_app.accounts VALUES ('o_ada','active'),('o_bob','active'),('o_old','deleted');
@@ -34,11 +33,10 @@ async function seeded() {
 			('o_ada/gone.txt','o_ada','file','text/plain',3,'${sha256(Buffer.from("old"))}','2024-01-01');
 		INSERT INTO pim_app.providers VALUES ('p1','o_ada','gateway','${sealedAs("k1")}'),('p2','o_bob','gateway','${sealedAs("k2")}'),('p3','o_ada','gateway','sealed:v1:abc.def');
 		INSERT INTO pim_app.approvals VALUES ('a1','o_ada','waiting');
-		INSERT INTO pim_app.schedules VALUES ('s1','o_ada',true,now() - interval '1 hour');
 		INSERT INTO pim_app.computers VALUES ('c1','o_ada',NULL);
 		INSERT INTO pim_app.published_artifacts VALUES ('pa_1','o_ada');
 		INSERT INTO pim_ops.external_operations (id, owner_id, kind, idempotency_key, status, origin) VALUES ('op1','o_ada','http_request','k:1','pending','runner');
-		INSERT INTO pim_ops.due_work (owner_id, kind, key, state, next_due_at_ms, skip_before_ms) VALUES ('o_ada','schedule','s1','armed',1,0);`);
+		INSERT INTO pim_ops.due_work (owner_id, kind, key, state, next_due_at_ms, skip_before_ms) VALUES ('o_ada','trigger','t1','armed',1,0);`);
 	return pool;
 }
 
@@ -101,7 +99,7 @@ describe("migration preflight", () => {
 		expect(text).not.toContain("pimenc1");
 	});
 
-	it("counts accounts, objects, sealed key ids, approvals and schedules, and joins a listing against the object rows", async () => {
+	it("counts accounts, objects, sealed key ids and approvals, and joins a listing against the object rows", async () => {
 		const pool = await seeded();
 		const inventory = await inventoryDatabase(pool);
 		// The bravo row's bytes are present but corrupt, and bob's file is missing from the listing entirely.
@@ -120,7 +118,6 @@ describe("migration preflight", () => {
 		expect(report.database?.sealed.byKeyId).toEqual({ k1: 1, k2: 1 });
 		expect(report.database?.sealed.legacyAppCredentials).toBe(1);
 		expect(report.database?.approvalsByState).toEqual({ waiting: 1 });
-		expect(report.database?.schedules.overdue).toBe(1);
 		expect(report.database?.operationsByStatus["ops:pending"]).toBe(1);
 		expect(report.requiredKeyIds).toEqual(["k1", "k2", "legacy-app-credentials"]);
 		const codes = report.issues.map((i) => i.code);

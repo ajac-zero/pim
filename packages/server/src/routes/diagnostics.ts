@@ -164,7 +164,6 @@ export async function diagnose(app: App, ownerId: string, query: DiagnosticQuery
 				(SELECT count(*) FROM pim_app.approvals WHERE state = 'waiting')::int AS waiting_approvals,
 				(SELECT count(*) FROM pim_app.accepted_commands WHERE state = 'inbox_accepted')::int AS commands_not_taken,
 				(SELECT count(*) FROM pim_app.triggers WHERE lifecycle = 'enabled')::int AS triggers_on,
-				(SELECT count(*) FROM pim_app.schedules WHERE enabled)::int AS schedules_on,
 				(SELECT count(*) FROM pim_app.model_calls WHERE at >= $1)::int AS model_calls`, [since]);
 			return scrubValue({ ...base, counts: c, working: await atWork(limit) });
 		}

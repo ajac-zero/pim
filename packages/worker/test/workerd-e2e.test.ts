@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect as netConnect, type Socket } from "node:net";
 import { readFile, readdir } from "node:fs/promises";
@@ -17,10 +18,13 @@ import { buildWorker } from "./support/build.ts";
  * (Miniflare) against a real migrated PostgreSQL, a real S3/MinIO bucket (or Miniflare
  * R2 when no `PIM_S3_ENDPOINT` is given), and the Compose stand-in model
  * (`scripts/compose/fake-model.mjs`), which answers a `/tool` message with a codemode
- * call — so the reply below could only be produced by QuickJS WASM executing in
- * workerd. Gated on `PIM_WORKERD_E2E_DATABASE_URL` (or `PIM_V2_PG_URL`): without a
- * database the suite skips, and the `Workerd smoke` CI job (.github/workflows/ci.yml)
- * runs it against PostgreSQL 17 and MinIO services.
+ * call — so the reply below could only be produced by a script executing on sandboxd
+ * (`services/sandboxd`), which the harness spawns when its binary is built
+ * (`SANDBOXD_BIN`, else `services/sandboxd/target/{debug,release}/sandboxd`) and names
+ * with `PIM_SANDBOXD_URL`; without a binary that one sub-test skips. Gated on
+ * `PIM_WORKERD_E2E_DATABASE_URL` (or `PIM_V2_PG_URL`): without a database the suite
+ * skips, and the `Workerd smoke` CI job (.github/workflows/ci.yml) runs it against
+ * PostgreSQL 17 and MinIO services.
  */
 const adminUrl = process.env.PIM_WORKERD_E2E_DATABASE_URL ?? process.env.PIM_V2_PG_URL;
 // The Workerd smoke job sets PIM_WORKERD_E2E_REQUIRED so a missing database fails loudly there instead of skipping; the packages job (which sets PIM_V2_REQUIRE_INFRA for other packages) simply skips this suite.
@@ -214,9 +218,15 @@ const freePort = () =>
 	});
 
 const suite = adminUrl ? describe : describe.skip;
+/** The sandboxd binary to spawn for the codemode sub-test, when one has been built. */
+const sandboxdBin =
+	process.env.SANDBOXD_BIN ??
+	["debug", "release"].map((profile) => new URL(`../../../services/sandboxd/target/${profile}/sandboxd`, import.meta.url).pathname).find((path) => existsSync(path));
 let mf: Miniflare;
 let base = "";
 let model: ChildProcess | undefined;
+let sandboxd: ChildProcess | undefined;
+let sandboxdUrl = "";
 let admin: pg.Pool | undefined;
 let harnessApp: App | undefined;
 let sessionToken = "";
@@ -275,6 +285,21 @@ suite("workerd end-to-end conformance", () => {
 			return res?.ok ? true : undefined;
 		}, 30_000);
 
+		// Codemode runs on sandboxd and nowhere else now: spawn the sidecar when its binary is built, and name it to the Worker below.
+		if (sandboxdBin) {
+			const sandboxdPort = await freePort();
+			sandboxd = spawn(sandboxdBin, [], { env: { ...process.env, PIM_SANDBOXD_BIND: `127.0.0.1:${sandboxdPort}` }, stdio: "ignore" });
+			await poll("sandboxd", async () => {
+				const up = await new Promise<boolean>((resolve) => {
+					const socket = netConnect(sandboxdPort, "127.0.0.1");
+					socket.once("connect", () => (socket.destroy(), resolve(true)));
+					socket.once("error", () => resolve(false));
+				});
+				return up ? true : undefined;
+			}, 30_000);
+			sandboxdUrl = `ws://127.0.0.1:${sandboxdPort}`;
+		}
+
 		// One owner, signed in: seeded through the application's own services, as the dev sign-in does.
 		harnessApp = new App(
 			new Db(pool),
@@ -316,6 +341,7 @@ suite("workerd end-to-end conformance", () => {
 				PIM_AI_GATEWAY_URL: `http://127.0.0.1:${modelPort}`,
 				PIM_AI_GATEWAY_MODELS: "fake-1",
 				PIM_DEFAULT_MODEL: "gateway/fake-1",
+				...(sandboxdUrl ? { PIM_SANDBOXD_URL: sandboxdUrl } : {}),
 				...(s3Endpoint ? { PIM_S3_ENDPOINT: s3Endpoint, PIM_S3_BUCKET: s3Bucket, PIM_S3_REGION: process.env.PIM_S3_REGION ?? "us-east-1", PIM_S3_ACCESS_KEY: process.env.PIM_S3_ACCESS_KEY, PIM_S3_SECRET_KEY: process.env.PIM_S3_SECRET_KEY } : {}),
 			},
 		});
@@ -324,6 +350,7 @@ suite("workerd end-to-end conformance", () => {
 	}, 600_000);
 
 	afterAll(async () => {
+		sandboxd?.kill("SIGKILL");
 		model?.kill("SIGKILL");
 		await mf?.dispose().catch(() => undefined);
 		await admin?.end().catch(() => undefined);
@@ -383,7 +410,7 @@ suite("workerd end-to-end conformance", () => {
 		}
 	});
 
-	it("runs a real chat turn in workerd: codemode in QuickJS WASM, persisted, and projected over Live", async () => {
+	it.skipIf(!sandboxdBin)("runs a real chat turn in workerd: codemode on sandboxd, persisted, and projected over Live", async () => {
 		const created = await jsonCall("/api/sessions", { title: "E2E" });
 		expect(created.status, await created.clone().text()).toBe(201);
 		const chatId = ((await created.json()) as { id: string }).id;
@@ -396,7 +423,7 @@ suite("workerd end-to-end conformance", () => {
 		const admitted = await jsonCall(`/api/sessions/${chatId}/messages`, { commandId: `e2e-${randomUUID()}`, text: "/tool current_time {}" });
 		expect(admitted.status, await admitted.clone().text()).toBe(202);
 
-		// The reply the stand-in model answers with a tool result can only exist if codemode ran a tool in QuickJS.
+		// The reply the stand-in model answers with a tool result can only exist if codemode ran the tool on sandboxd.
 		const reply = await poll("the assistant reply in PostgreSQL, projected", async () => {
 			// The Gate wakes the Runner itself; a direct wake keeps the wait bounded and observable if it did not.
 			await (await stubOf("RUNNER", `runner:${ownerId}`)).fetch("http://runner/wake", { method: "POST", headers: { "x-pim-ingress-secret": ingress } }).catch(() => undefined);
@@ -463,7 +490,10 @@ suite("workerd end-to-end conformance", () => {
 
 		const chatsBefore = Number((await admin!.query<{ n: string }>("SELECT count(*) AS n FROM pim_app.conversations WHERE owner_id = $1", [ownerId])).rows[0]!.n);
 		const principal = { kind: "user", ownerId: ownerId as never, role: "admin", sessionId: "e2e" } as never;
-		const scheduleId = await harnessApp!.schedules.create(principal, { kind: "delay", spec: "2000", prompt: "E2E maintenance ping" });
+		const agent = await harnessApp!.agents.create(principal, { name: "E2E maintenance" });
+		const trigger = await harnessApp!.triggers.create(principal, { spec: { version: 1, owningAgentId: agent.id, originChatId: "api", label: "E2E maintenance ping", instruction: "E2E maintenance ping", source: { kind: "time", schedule: "once", at: Date.now() + 2_000 }, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null } });
+		await harnessApp!.triggers.setLifecycle(principal, trigger.id, "enabled");
+		const scheduleId = trigger.id;
 		const before = Date.now();
 		const armed = await wake("/wake");
 		expect(armed.nextDueAt).not.toBeNull();
@@ -476,12 +506,12 @@ suite("workerd end-to-end conformance", () => {
 		}, 60_000);
 		expect(fired.lastPass!.admitted).toBeGreaterThan(0);
 
-		// The schedule fired into a new chat (the maintenance pass wakes the Runner), and the one-shot schedule is spent.
-		await poll("the fired schedule's chat", async () => {
+		// The trigger fired into a new chat (the maintenance pass wakes the Runner), and the one-shot trigger is spent.
+		await poll("the fired trigger's chat", async () => {
 			const count = Number((await admin!.query<{ n: string }>("SELECT count(*) AS n FROM pim_app.conversations WHERE owner_id = $1", [ownerId])).rows[0]!.n);
 			return count > chatsBefore ? count : undefined;
 		}, 30_000);
-		const spent = (await admin!.query<{ next_run_at: string | null }>("SELECT next_run_at FROM pim_app.schedules WHERE owner_id = $1 AND id = $2", [ownerId, scheduleId])).rows[0];
-		expect(spent?.next_run_at).toBeNull();
+		const spent = (await admin!.query<{ lifecycle: string }>("SELECT lifecycle FROM pim_app.triggers WHERE owner_id = $1 AND id = $2", [ownerId, scheduleId])).rows[0];
+		expect(spent?.lifecycle).toBe("ended");
 	}, 180_000);
 });

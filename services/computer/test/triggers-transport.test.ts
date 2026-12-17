@@ -158,7 +158,6 @@ class FakePollLauncher {
 
 const STREAM: ComputerSource = { kind: "stream", command: "watch-the-thing", cwd: null };
 const POLL: ComputerSource = { kind: "poll", command: "check-the-thing", cwd: null, intervalMs: 60_000, deadlineMs: 5_000 };
-const FILE: ComputerSource = { kind: "file", path: "/srv/inbox", events: ["created"], recursive: false };
 
 /** A source the space wants, with the grant the space would give it: one that names exactly it, unless the test says otherwise. */
 function desired(triggerId: string, source: ComputerSource, options: { revision?: number; generation?: number; grantRef?: string; scopeHash?: string; binding?: Binding } = {}): DesiredSource {
@@ -380,12 +379,10 @@ describe("triggers in pim-computer", () => {
 			desired("elsewhere", STREAM, { binding: other }),
 			// Another trigger's grant, for the very same source.
 			desired("borrowed", STREAM, { grantRef: "approval-allowed-1", scopeHash: desired("allowed", STREAM).grant.scopeHash }),
-			// A grant that names it, for a kind no observer here runs.
-			desired("file", FILE),
 			desired("watch", watch),
 		]);
 		expect(h.stream.children.map((child) => child.request.command)).toEqual(["watch-the-thing"]);
-		for (const triggerId of ["forged", "elsewhere", "borrowed", "file"]) expect(healthOf(socket, triggerId)).toEqual(["auth_denied"]);
+		for (const triggerId of ["forged", "elsewhere", "borrowed"]) expect(healthOf(socket, triggerId)).toEqual(["auth_denied"]);
 		// A process watch's grant lets its observer be made; it fails to start only because no managed launcher has given that handle.
 		expect(healthOf(socket, "watch")).toEqual(["start_failed"]);
 		expect(healthOf(socket, "allowed")).toEqual(["listening"]);

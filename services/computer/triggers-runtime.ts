@@ -24,7 +24,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { FileSource, PollSource, ProcessSource, StreamSource } from "@pim/triggers/spec";
+import type { PollSource, ProcessSource, StreamSource } from "@pim/triggers/spec";
 
 export const PROTOCOL = "triggers.v1";
 
@@ -50,7 +50,7 @@ export const HARD_LIMITS = {
 // ---------------------------------------------------------------------------
 // The protocol.
 
-export type ComputerSource = PollSource | StreamSource | ProcessSource | FileSource;
+export type ComputerSource = PollSource | StreamSource | ProcessSource;
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
 /** Where a source can resume from, as the store keeps it (`pim_trigger_sources`). */
@@ -264,16 +264,6 @@ function readSource(value: unknown): ComputerSource {
 		case "process": {
 			const given = fields(value, ["kind", "handle", "expiresAt"]);
 			return { kind, handle: ident(given.handle), expiresAt: int(given.expiresAt, 0, Number.MAX_SAFE_INTEGER) };
-		}
-		case "file": {
-			const given = fields(value, ["kind", "path", "events", "recursive"]);
-			if (!Array.isArray(given.events) || given.events.length < 1 || given.events.length > 3) throw new ProtocolError("invalid");
-			const events = given.events.map((event) => {
-				if (event !== "created" && event !== "modified" && event !== "deleted") throw new ProtocolError("invalid");
-				return event;
-			});
-			if (typeof given.recursive !== "boolean") throw new ProtocolError("invalid");
-			return { kind, path: str(given.path, 4_096), events, recursive: given.recursive };
 		}
 		default:
 			throw new ProtocolError("invalid");

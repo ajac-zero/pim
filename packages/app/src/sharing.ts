@@ -455,7 +455,6 @@ export class Sharing {
 			agents: await take("SELECT id, name, instructions, emoji, color, config, created_at FROM pim_app.agents WHERE deleted_at IS NULL"),
 			memories: await take("SELECT id, scope, title, body, created_at FROM pim_app.memories WHERE deleted_at IS NULL"),
 			goals: await take("SELECT g.id, g.title, g.status, (SELECT coalesce(jsonb_agg(jsonb_build_object('title', s.title, 'done', s.done) ORDER BY s.position), '[]') FROM pim_app.goal_steps s WHERE s.goal_id = g.id) AS steps FROM pim_app.goals g"),
-			schedules: await take("SELECT id, kind, spec, target, prompt, enabled FROM pim_app.schedules"),
 			triggers: await take("SELECT id, lifecycle, spec FROM pim_app.triggers WHERE lifecycle <> 'deleted'"),
 			chats: await Promise.all((await take("SELECT public_chat_id AS id, title, kind, created_at, archived_at FROM pim_app.conversations WHERE deleted_at IS NULL")).map(async (chat) => ({ ...chat, messages: await this.transcripts?.readAll?.(p.ownerId, chat.id as string) ?? [] }))),
 			settings: Object.fromEntries((await take("SELECT key, value FROM pim_app.owner_settings WHERE key LIKE 'settings.%' OR key IN ('model', 'your_name')")).map((r) => [(r.key as string).replace(/^settings\./, ""), r.value])),

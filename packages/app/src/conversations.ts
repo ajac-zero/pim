@@ -132,7 +132,7 @@ export class Conversations {
 			} else if ((input.kind === "user_message" || input.kind === "retry_from") && chatId) {
 				await resume(tx, chatId);
 			} else if (input.kind === "trigger_fire" && chatId) {
-				// A schedule or an event waking the chat of a finished task puts the task back to work, so that its answer reaches the agent that asked, as v1's did.
+				// A trigger waking the chat of a finished task puts the task back to work, so that its answer reaches the agent that asked, as v1's did.
 				await tx.query(
 					`UPDATE pim_app.tasks SET status = 'working', result = NULL, wake_request = $2, said = '[]', delivered = 0, waits = false, updated_at = now()
 					 WHERE task_id = (SELECT task_id FROM pim_app.tasks WHERE task_chat = $1 AND status IN ('completed', 'failed', 'canceled') ORDER BY created_at DESC LIMIT 1)
@@ -320,7 +320,7 @@ export class Conversations {
 	/**
 	 * Deletes a chat and withdraws what hangs on it, so nothing keeps working in a chat the person can no longer see: its turn is aborted and what it waits on from the person is
 	 * denied; the tasks it handed out, and the tasks those handed out, are canceled and their chats stopped; if it is a task's chat, that task is canceled
-	 * and its requester hears so; messages not yet read are dropped; and the scheduled tasks, triggers and watches that deliver to it end with it, while those that start new chats go on.
+	 * and its requester hears so; messages not yet read are dropped; and the triggers and watches that deliver to it end with it, while those that start new chats go on.
 	 */
 	async remove(p: Principal, chatId: string): Promise<{ deletedTriggers: string[] }> {
 		await this.authz.enforce(p, "api:write");
@@ -345,7 +345,6 @@ export class Conversations {
 			if (handed.rows.length > 0) await retireTemporaryChats(tx, p.ownerId, chatId, "Its chat was deleted.");
 			await denyWaiting(tx, p.ownerId, chatId, "Its chat was deleted.");
 			await enqueue(tx, p.ownerId, `abort:delete:${chatId}`, "abort", chatId, {});
-			await tx.query("DELETE FROM pim_app.schedules WHERE chat_id = $1", [chatId]);
 			const gone = (await tx.query("SELECT id FROM pim_app.triggers WHERE lifecycle <> 'deleted' AND spec->'destination'->>'type' = 'existing_chat' AND spec->'destination'->>'chatId' = $1::text", [chatId])).rows.map((r) => r.id as string);
 			if (gone.length) {
 				await tx.query("DELETE FROM pim_app.trigger_runs WHERE trigger_id = ANY($1::text[])", [gone]);

@@ -723,7 +723,7 @@ real("the default agent host", () => {
 		expect((await results("coding_start")).at(-1)).toContain(selected[0].thread_id);
 		void forgeDb;
 	}, 120_000);
-	it("manages agents, schedules and triggers", async () => {
+	it("manages agents and triggers", async () => {
 		await say("set things up", toolUse(fauxToolCall("create_agent", { name: "Poet", description: "Writes verse", instructions: "Answer in verse." })));
 		const agentId = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Poet'")).rows[0].id as string;
 		const trigger = { action: "create", label: "Hourly", instruction: "check in", source: { kind: "time", schedule: "cron", expression: "0 * * * *", timeZone: "UTC" }, agentId, newChat: true };
@@ -733,29 +733,38 @@ real("the default agent host", () => {
 			toolUse(fauxToolCall("trigger", { action: "list" }), fauxToolCall("update_agent", { id: agentId, name: "Bard" })),
 		);
 		expect((await d.stack.admin.query("SELECT name FROM pim_app.agents WHERE id = $1", [agentId])).rows[0].name).toBe("Bard");
-		expect((await d.stack.admin.query("SELECT lifecycle FROM pim_app.triggers")).rows).toEqual([{ lifecycle: "draft" }]);
-		expect((await d.stack.admin.query("SELECT kind, prompt, label, target FROM pim_app.schedules")).rows).toEqual([{ kind: "delay", prompt: "Stretch", label: "Stretching", target: "same_chat" }]);
+		// The shorthand delay is a time trigger, on at once, beside the hourly draft.
+		expect((await d.stack.admin.query("SELECT lifecycle FROM pim_app.triggers")).rows).toEqual(expect.arrayContaining([{ lifecycle: "draft" }, { lifecycle: "enabled" }]));
+		const stretching = (await d.stack.admin.query("SELECT id, spec FROM pim_app.triggers WHERE title = 'Stretching'")).rows[0];
+		expect(stretching.spec.source).toMatchObject({ kind: "time", schedule: "once" });
+		expect(stretching.spec.source.at).toBeGreaterThan(Date.now() + 3_500_000);
+		expect(stretching.spec.destination).toMatchObject({ type: "existing_chat" });
 		const results2 = (await results("trigger")).map((r) => JSON.parse(r));
-		expect(results2.find((r) => r.type === "delayed")).toMatchObject({ type: "delayed", label: "Stretching", instruction: "Stretch", newChat: false });
-		// A listing holds the triggers, and beside them what was scheduled with delay_seconds, at or cron.
-		expect(results2.find((r) => r.triggers)).toMatchObject({ triggers: [{ label: "Hourly", lifecycle: "draft" }], scheduled: [{ type: "delayed", label: "Stretching", instruction: "Stretch" }], nextCursor: null });
-		// A time trigger that is on is listed with its next firing, and deleted by its id like a scheduled task is by its own.
+		expect(results2.find((r) => r.trigger?.label === "Stretching")).toMatchObject({ trigger: { label: "Stretching", instruction: "Stretch", lifecycle: "enabled" } });
+		// A listing holds both triggers, the shorthand one among them.
+		const listed2 = results2.find((r) => r.triggers);
+		expect(listed2.triggers).toHaveLength(2);
+		expect(listed2.triggers).toEqual(expect.arrayContaining([expect.objectContaining({ label: "Hourly", lifecycle: "draft" }), expect.objectContaining({ label: "Stretching", lifecycle: "enabled" })]));
+		expect(listed2.nextCursor).toBeNull();
+		// A time trigger that is on is listed with its next firing, and deleted by its id like any other.
 		await say("a daily one", toolUse(fauxToolCall("trigger", { ...trigger, label: "Daily", source: { kind: "time", schedule: "cron", expression: "30 7 * * *", timeZone: "Europe/Lisbon" }, enabled: true })));
 		const daily = (await d.stack.admin.query("SELECT id FROM pim_app.triggers WHERE title = 'Daily' AND lifecycle = 'enabled'")).rows[0].id as string;
 		await say("what is scheduled", toolUse(fauxToolCall("trigger", { action: "list", sourceKind: "time", lifecycle: "enabled" })));
-		expect(JSON.parse((await results("trigger")).at(-1)!)).toMatchObject({ triggers: [{ id: daily, label: "Daily", instruction: "check in", agentId, schedule: { nextFiringAt: expect.any(Number) } }], scheduled: [{ label: "Stretching" }] });
-		const task = (await d.stack.admin.query("SELECT id FROM pim_app.schedules")).rows[0].id as string;
+		const listed = JSON.parse((await results("trigger")).at(-1)!);
+		expect(listed.triggers).toEqual(expect.arrayContaining([expect.objectContaining({ id: daily, label: "Daily", instruction: "check in", agentId, schedule: expect.objectContaining({ nextFiringAt: expect.any(Number) }) }), expect.objectContaining({ label: "Stretching" })]));
+		expect(listed).not.toHaveProperty("scheduled");
+		const task = stretching.id as string;
 		await say("look at it", toolUse(fauxToolCall("trigger", { action: "get", id: task })));
 		await say("pause it", toolUse(fauxToolCall("trigger", { action: "pause", id: task })));
 		const [got, paused] = (await results("trigger")).slice(-2).map((r) => JSON.parse(r));
-		expect(got).toMatchObject({ scheduled: { id: task, type: "delayed" } });
-		expect(paused).toMatchObject({ error: { code: "not_a_trigger" } });
+		expect(got).toMatchObject({ trigger: { id: task, label: "Stretching" } });
+		expect(paused).toMatchObject({ trigger: { id: task, lifecycle: "paused" } });
 		for (const id of [daily, task, task]) await say("drop it", toolUse(fauxToolCall("trigger", { action: "delete", id })));
 		const [gone, goneTask, again] = (await results("trigger")).slice(-3).map((r) => JSON.parse(r));
 		expect([gone, goneTask]).toEqual([{ deleted: true, id: daily }, { deleted: true, id: task }]);
 		expect(again).toMatchObject({ error: { code: "not_found" } });
 		expect((await d.stack.admin.query("SELECT lifecycle FROM pim_app.triggers WHERE id = $1", [daily])).rows).toEqual([{ lifecycle: "deleted" }]);
-		expect((await d.stack.admin.query("SELECT 1 FROM pim_app.schedules")).rowCount).toBe(0);
+		expect((await d.stack.admin.query("SELECT lifecycle FROM pim_app.triggers WHERE id = $1", [task])).rows).toEqual([{ lifecycle: "deleted" }]);
 	}, 120_000);
 
 	/** A turn in a chat of its own that ends with a reply. */
@@ -1164,7 +1173,7 @@ real("the default agent host", () => {
 		expect(read[2]).toBe("No ui block nope in this chat.");
 	}, 120_000);
 
-	it("schedules work as v1 did: a label, a delay in seconds, never a time in the past, another agent's work for any agent", async () => {
+	it("schedules as v1 did: a label, a delay in seconds, never a time in the past, another agent's work for any agent", async () => {
 		const writer = (await d.stack.admin.query("SELECT id FROM pim_app.agents WHERE name = 'Writer'")).rows[0].id as string;
 		await say(
 			"schedule things",
@@ -1179,19 +1188,21 @@ real("the default agent host", () => {
 		const [past, both, report, missing] = ["is in the past", "Give exactly one", '"label": "Report"', "No agent has the id"].map((needle) => made.find((r) => r.includes(needle)));
 		expect(past).toBe("2020-01-01T00:00:00Z is in the past.");
 		expect(both).toBe("Give exactly one of delay_seconds, at, or cron.");
-		expect(JSON.parse(report!)).toMatchObject({ type: "cron", cron: "0 9 * * 1", label: "Report", newChat: true, agent: writer });
+		// The cron shorthand is an enabled time trigger for the other agent, starting new chats.
+		expect(JSON.parse(report!)).toMatchObject({ trigger: { label: "Report", lifecycle: "enabled", agentId: writer, source: { kind: "time", schedule: "cron", expression: "0 9 * * 1", timeZone: "UTC" }, destination: { type: "new_chat" } } });
 		expect(missing).toContain("No agent has the id a_missing");
-		const row = (await d.stack.admin.query("SELECT label, target, agent_id FROM pim_app.schedules WHERE prompt = 'Weekly report'")).rows[0];
-		expect(row).toEqual({ label: "Report", target: "new_chat", agent_id: writer });
-		// What fires reads as a scheduled task, by its label and id.
-		const id = JSON.parse(report!).id as string;
-		const due = new Date(Date.parse(JSON.parse(report!).next) + 60_000);
+		const row = (await d.stack.admin.query("SELECT title, spec->'destination' AS destination, agent_id FROM pim_app.triggers WHERE id = $1", [JSON.parse(report!).trigger.id])).rows[0];
+		expect(row).toEqual({ title: "Report", destination: { type: "new_chat" }, agent_id: writer });
+		// What fires reads as the trigger, by its label and id.
+		const id = JSON.parse(report!).trigger.id as string;
+		const next = JSON.parse(report!).trigger.schedule.nextFiringAt as number;
+		const due = new Date(next + 60_000);
 		faux.setResponses([fauxAssistantMessage("On it")] as never);
-		await app.schedules.tick(ownerId, due);
-		const fired = (await d.stack.admin.query("SELECT payload->>'text' AS text, public_chat_id FROM pim_app.accepted_commands WHERE command_id LIKE $1", [`sched:${id}:%`])).rows[0];
+		await app.triggers.tickTime(ownerId, due);
+		const fired = (await d.stack.admin.query("SELECT payload->>'text' AS text, public_chat_id FROM pim_app.accepted_commands WHERE command_id LIKE $1", [`trigger:${id}:%`])).rows[0];
 		// Its run is the agent's own, in a chat of its own; let it end before the next test scripts the model.
 		await sentIn(fired.public_chat_id, 1);
-		expect(fired.text).toBe(`[Scheduled task "Report" ${id}] Weekly report`);
+		expect(fired.text).toBe(`[Trigger "Report" ${id}] Weekly report\n\n(Due at ${new Date(next).toISOString()} (UTC).)`);
 	}, 180_000);
 
 	it("lets any agent read another of the person's chats by its id", async () => {

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
@@ -303,7 +304,8 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 				PIM_MEMORY_NAP: "off",
 				PIM_DEFAULT_MODEL: "faux/m",
 			},
-			{ pollMs: 40, idleUnloadMs: 500, providers: () => [faux.provider] },
+			// Production runs codemode on sandboxd (`PIM_SANDBOXD_URL`, unset here); inject pi-codemode's own sandbox as the shared test support does.
+			{ pollMs: 40, idleUnloadMs: 500, providers: () => [faux.provider], codemodeSandbox: new CodemodeSandbox({ memoryLimitBytes: 128 * 1024 * 1024 }) },
 		);
 		bootListens = [...queryCounter.listens];
 		queryCounter.on = false;
@@ -432,13 +434,17 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 		await expectQuietFor(3_000);
 	}, 240_000);
 
-	it("maintenance sleeps until a schedule's exact deadline, fires it, and sleeps again", async () => {
+	it("maintenance sleeps until a trigger's exact deadline, fires it, and sleeps again", async () => {
 		await settledQuiet();
 		faux.setResponses([fauxAssistantMessage("deadline fired")] as never);
 		const at = Date.now() + 6_000;
-		const created = await web.call("POST", "/api/schedules", { kind: "delay", spec: "6000", prompt: "Deadline check", label: "Deadline", target: "same_chat", chatId });
-		expect(created.status).toBe(201);
-		const scheduleId = created.json.id as string;
+		const agents = (await web.call("GET", "/api/agents")).json.agents as { id: string; default?: boolean }[];
+		const agent = agents.find((a) => a.default) ?? agents[0];
+		if (!agent) throw new Error("the chat's turns made no agent");
+		const agentId = agent.id;
+		const created = await web.call("POST", "/api/triggers", { label: "Deadline", instruction: "Deadline check", agentId, source: { kind: "time", schedule: "once", at }, destination: { type: "existing_chat", chatId }, enabled: true });
+		expect(created.status, JSON.stringify(created.json)).toBe(201);
+		const triggerId = created.json.id as string;
 		// The create woke maintenance once; that pass armed one timer for the deadline. From that pass settling
 		// until the deadline passes, nothing queries: the wait between is slept, not polled.
 		await settledQuiet();
@@ -449,9 +455,10 @@ describe("Pim in one process with no NATS and objects in a directory", () => {
 		const beforeFire = queryCounter.count;
 		queryCounter.on = false;
 		expect(beforeFire).toBe(0);
-		await waitFor("the scheduled turn", async () => (replied(await transcript(), "deadline fired") ? true : undefined), 30_000);
-		const runs = (await stack.admin.query("SELECT outcome FROM pim_app.schedule_runs WHERE schedule_id = $1", [scheduleId])).rows;
-		expect(runs).toEqual([{ outcome: "fired" }]);
+		await waitFor("the trigger's turn", async () => (replied(await transcript(), "deadline fired") ? true : undefined), 30_000);
+		const runs = (await stack.admin.query("SELECT phase FROM pim_app.trigger_runs WHERE trigger_id = $1", [triggerId])).rows;
+		expect(runs).toHaveLength(1);
+		expect(["fired", "completed"]).toContain(runs[0].phase);
 		// The reply's device alert is queued with its own ten-second delay: maintenance wakes at that deadline too,
 		// sends (here: finds no subscription and drops it), and only then is the process quiet to stay.
 		await drainReplyPush();

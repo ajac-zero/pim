@@ -6,7 +6,7 @@ import { MemoryObjectStore } from "@pim/app/objects";
 import { appStore, runtimeStore } from "../src/connector-credential.ts";
 import { ConnectorService } from "../src/connector-service.ts";
 import { notifyPass } from "../src/notifier.ts";
-import { sweepApprovals, sweepErasures, tickSchedules, tickTriggers, trimForgeOutbox } from "../src/sweeps.ts";
+import { sweepApprovals, sweepErasures, tickTriggers, trimForgeOutbox } from "../src/sweeps.ts";
 import { createStack, type Stack } from "./support/stack.ts";
 
 describe("maintenance sweeps", () => {
@@ -158,29 +158,25 @@ describe("maintenance sweeps", () => {
 		expect((await stack.admin.query("SELECT count(*)::int AS n FROM pim_app.notifications WHERE owner_id = $1 AND id LIKE $2", [owner, `connector-${connector.id}-%`])).rows[0].n).toBe(1);
 	});
 
-	it("fires a due schedule and a due time trigger once each, from the owners that have them, into chats of their own", async () => {
+	it("fires a due time trigger once, from the owners that have one, into a chat of its own", async () => {
 		const ada = { kind: "user", ownerId: owner, role: "admin", sessionId: "s" } as never;
 		const agent = await gate.agents.create(ada, { name: "Clock" });
-		await gate.schedules.create(ada, { kind: "delay", spec: "1000", prompt: "stretch", target: "new_chat", agentId: agent.id });
 		const at = Date.now() + 2_000;
-		const trigger = await gate.triggers.create(ada, { spec: { version: 1, owningAgentId: agent.id, originChatId: "api", label: "Once", instruction: "say hi", source: { kind: "time", schedule: "once", at }, condition: null, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null } });
+		const trigger = await gate.triggers.create(ada, { spec: { version: 1, owningAgentId: agent.id, originChatId: "api", label: "Once", instruction: "say hi", source: { kind: "time", schedule: "once", at }, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null } });
 		await gate.triggers.setLifecycle(ada, trigger.id, "enabled");
-		// Before either is due nothing fires; the owner is found from the schedule's wakeup and from the trigger's own row.
-		expect(await tickSchedules(maintenance)).toBe(0);
+		// Before it is due nothing fires; the owner is found from the trigger's own row.
 		expect(await tickTriggers(maintenance, maintPool)).toBe(0);
 		const later = new Date(Date.now() + 10_000);
-		expect(await tickSchedules(maintenance, later)).toBe(1);
 		expect(await tickTriggers(maintenance, maintPool, later)).toBe(1);
-		// A second pass fires nothing more, and each made a chat of kind trigger that waits in the command inbox for a Runner.
-		expect(await tickSchedules(maintenance, later)).toBe(0);
+		// A second pass fires nothing more, and it made a chat of kind trigger that waits in the command inbox for a Runner.
 		expect(await tickTriggers(maintenance, maintPool, later)).toBe(0);
 		const made = (await stack.admin.query("SELECT c.kind, a.kind AS command FROM pim_app.conversations c JOIN pim_app.accepted_commands a ON a.public_chat_id = c.public_chat_id WHERE c.owner_id = $1 AND c.kind = 'trigger' ORDER BY a.accepted_at", [owner])).rows;
-		expect(made).toEqual([{ kind: "trigger", command: "trigger_fire" }, { kind: "trigger", command: "trigger_fire" }]);
+		expect(made).toEqual([{ kind: "trigger", command: "trigger_fire" }]);
 		expect((await gate.triggers.runs(ada, trigger.id)).map((r) => r.phase)).toEqual(["fired"]);
 		expect((await gate.triggers.get(ada, trigger.id)).lifecycle).toBe("ended");
 	});
 
-	it("keeps a firing the space cannot run yet, says so in the trigger's health and hands it on later, ends one whose agent is gone without stopping the others, and starts a condition over when the trigger changes", async () => {
+	it("keeps a firing the space cannot run yet, says so in the trigger's health and hands it on later, and ends one whose agent is gone without stopping the others", async () => {
 		const ada = { kind: "user", ownerId: owner, role: "admin", sessionId: "s" } as never;
 		await gate.identity.setRegistrationOpen(ada, true);
 		const bob = await gate.identity.register({ username: "budgeted" });
@@ -188,7 +184,7 @@ describe("maintenance sweeps", () => {
 		const u = { kind: "user", ownerId: o, role: "member", sessionId: "budgeted-session" } as never;
 		// A member's runs count against the day's limit, which the deployed processes switch on.
 		const limited = new App(connectApp(stack.url("gate"), 4), new MemoryObjectStore()).limitSpaces();
-		const cron = (agentId: string, source: unknown, extra: object = {}) => ({ version: 1, owningAgentId: agentId, originChatId: "api", label: "Hourly", instruction: "check in", source, condition: null, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null, ...extra });
+		const cron = (agentId: string, source: unknown, extra: object = {}) => ({ version: 1, owningAgentId: agentId, originChatId: "api", label: "Hourly", instruction: "check in", source, destination: { type: "new_chat" }, delivery: {}, authorizationRef: null, ...extra });
 		const hourly = { kind: "time", schedule: "cron", expression: "0 * * * *", timeZone: "UTC" };
 		const agent = await limited.agents.create(u, { name: "Blocked" });
 		const gone = await limited.agents.create(u, { name: "Gone" });
@@ -220,28 +216,14 @@ describe("maintenance sweeps", () => {
 		expect(await limited.triggers.deliverPending(o, new Date(Date.now() + 25 * 3_600_000))).toBe(0);
 		expect((await limited.triggers.runs(u, t.id)).map((r) => r.phase).sort()).toEqual(["failed", "fired"]);
 
-		// A condition's memory goes with a change of the trigger, or a pause: an edited threshold never inherits an old edge.
-		const poll = cron(agent.id, { kind: "poll", command: "price-check", intervalMs: 300_000 }, { condition: { when: { op: "compare", path: ["price"], cmp: "lt", value: 500 } } });
-		const p = await limited.triggers.create(u, { spec: poll });
-		const remembered = async () => (await stack.admin.query("SELECT condition_state FROM pim_app.triggers WHERE id = $1", [p.id])).rows[0].condition_state;
-		const remember = () => stack.admin.query("UPDATE pim_app.triggers SET condition_state = '{\"version\":1}' WHERE id = $1", [p.id]);
-		await remember();
-		await limited.triggers.update(u, p.id, { spec: { ...poll, condition: { when: { op: "compare", path: ["price"], cmp: "lt", value: 400 } } } });
-		expect(await remembered()).toBeNull();
-		await remember();
-		await limited.triggers.update(u, p.id, { spec: { ...poll, condition: { when: { op: "compare", path: ["price"], cmp: "lt", value: 400 } } } });
-		expect(await remembered()).not.toBeNull(); // nothing changed
-		await stack.admin.query("UPDATE pim_app.triggers SET lifecycle = 'enabled' WHERE id = $1", [p.id]);
-		await limited.triggers.setLifecycle(u, p.id, "paused");
-		expect(await remembered()).toBeNull();
 		await limited.db.end();
 	});
 
 	it("runs a trigger one turn at a time: an occurrence waits behind the running turn, a full trigger turns the source away, and a state keeps only its newest", async () => {
 		const ada = { kind: "user", ownerId: owner, role: "admin", sessionId: "s" } as never;
 		const agent = await gate.agents.create(ada, { name: "Serial" });
-		const spec = (source: object, condition: object | null, delivery: object) => ({ version: 1, owningAgentId: agent.id, originChatId: "api", label: "Serial", instruction: "go", source, condition, destination: { type: "new_chat" }, delivery, authorizationRef: null });
-		const stream = await gate.triggers.create(ada, { spec: spec({ kind: "stream", command: "tail -f log", cwd: null }, { when: { op: "exists", path: ["n"] } }, { maxPendingEvents: 2 }) });
+		const spec = (source: object, delivery: object) => ({ version: 1, owningAgentId: agent.id, originChatId: "api", label: "Serial", instruction: "go", source, destination: { type: "new_chat" }, delivery, authorizationRef: null });
+		const stream = await gate.triggers.create(ada, { spec: spec({ kind: "stream", command: "tail -f log", cwd: null }, { maxPendingEvents: 2 }) });
 		const phases = async (id: string) => Object.fromEntries((await gate.triggers.runs(ada, id)).map((r) => [r.id.split(":").slice(3).join(":"), r.phase]));
 		const commit = (id: string, eventId: string, secondsAgo = 60) => stack.admin.query("UPDATE pim_app.accepted_commands SET state = 'runtime_committed', committed_at = now() - make_interval(secs => $3) WHERE command_id = $1 AND owner_id = $2", [`trigger:${id}:computer:${eventId}`, owner, secondsAgo]);
 		const fire = (id: string, eventId: string) => gate.triggers.fireOccurrence(owner, id, `computer:${eventId}`, { source: "stream", eventId });
@@ -278,7 +260,7 @@ describe("maintenance sweeps", () => {
 		expect((await phases(stream.id)).e3).toBe("failed");
 
 		// A state keeps one waiting snapshot: the newer replaces the older, which is recorded as superseded.
-		const poll = await gate.triggers.create(ada, { spec: spec({ kind: "poll", command: "date", cwd: null, intervalMs: 60_000, deadlineMs: 10_000 }, { when: { op: "exists", path: ["n"] } }, {}) });
+		const poll = await gate.triggers.create(ada, { spec: spec({ kind: "poll", command: "date", cwd: null, intervalMs: 60_000, deadlineMs: 10_000 }, {}) });
 		const poked = (eventId: string) => gate.triggers.fireOccurrence(owner, poll.id, `computer:${eventId}`, { source: "poll", eventId });
 		expect([await poked("p1"), await poked("p2"), await poked("p3")]).toEqual(["fired", "queued", "queued"]);
 		expect(await phases(poll.id)).toEqual({ p1: "fired", p2: "skipped", p3: "pending" });

@@ -1,7 +1,7 @@
 {
   "name": "@pim/triggers",
   "version": "0.1.0",
-  "description": "Pim's triggers: the spec, conditions, validation and the time scheduler that pim-computer's triggers runtime and the application share. Depends on @pim/shared.",
+  "description": "Pim's triggers: the spec, validation and the time scheduler that pim-computer's triggers runtime and the application share. Depends on @pim/shared.",
   "private": true,
   "type": "module",
   "license": "FSL-1.1-ALv2",

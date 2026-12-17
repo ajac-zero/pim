@@ -1228,8 +1228,8 @@ describe("adapters in the runtime", () => {
 		await fs.rm(path.join(dir, "spool"), { recursive: true });
 		const allowed = await runtime(true);
 		const other = await allowed.open("c1");
-		await allowed.reconcile(other, "c1", [desired("t3", { kind: "stream", command: "tail -F log", cwd: null }), desired("t4", { kind: "file", path: "/tmp/x", events: ["created"], recursive: false })]);
-		expect(allowed.frames.filter((frame) => frame.type === "health").map((frame) => frame.code)).toEqual(["unsupported", "unsupported"]);
+		await allowed.reconcile(other, "c1", [desired("t3", { kind: "stream", command: "tail -F log", cwd: null })]);
+		expect(allowed.frames.filter((frame) => frame.type === "health").map((frame) => frame.code)).toEqual(["unsupported"]);
 		expect(allowed.frames.filter((frame) => frame.type === "installed")).toEqual([]);
 		await other.close();
 	});
@@ -1286,7 +1286,6 @@ describe("observerAdapters registration of stream", () => {
 
 	it("still refuses other kinds, and builds nothing until the factory is called", () => {
 		const factory = observerAdapters({ stream: { launcher } });
-		expect(() => factory({ kind: "file", path: "/tmp/x", events: ["created"], recursive: false })).toThrow("unsupported");
 		expect(() => factory({ kind: "poll", command: "true", cwd: null, intervalMs: 60_000, deadlineMs: 1_000 })).toThrow("unsupported");
 		expect(() => factory({ kind: "process", handle: HANDLE, expiresAt: T0 + 1000 })).toThrow("unsupported");
 	});

@@ -5,7 +5,8 @@ and Outpost WebSockets as hibernating Durable Objects, and the idle-quiet mainte
 and runner loops as Durable Object alarms — over PostgreSQL (a Neon `-pooler` URL or
 Hyperdrive) and R2 (or any S3-compatible store). It reuses the Web-standard seams of
 `@pim/app`, `@pim/live` and `@pim/server`; the Node Compose and Quickstart deployments
-are unchanged.
+are unchanged. Codemode scripts run on the sandboxd sidecar (`services/sandboxd`) wherever
+Pim runs; set `PIM_SANDBOXD_URL` (and `PIM_SANDBOXD_SECRET`) to reach it.
 
 ## Pieces
 
@@ -31,7 +32,7 @@ are unchanged.
   `@pim/app`'s `nextMaintenanceDueAt` (the same computation the Node role's timer
   uses), a pass of the portable sweeps when it fires — waking only the Runner shards
   of owners with pending work — and a `/wake` endpoint to
-  reschedule when a schedule or trigger changes. Nothing polls.
+  reschedule when a trigger changes. Nothing polls.
 - `src/do/runner.ts` — `RunnerDO`: one shard per owner (`runner:<ownerId>`; the legacy
   `runner` name is unscoped), woken on command admission or by maintenance, it
   drains the projector, the command relay, the runtime Runner and the task settler —
@@ -39,8 +40,8 @@ are unchanged.
   idle, bridges live hints to `LiveRelayDO`, arms an alarm only while work remains, and
   closes its database connections so Neon can suspend. The Runner is the real one:
   `@pim/server`'s agent host (model catalog, prompt sections, the tool registry) over
-  `@pim/runtime`'s durable Runner, codemode in the inline QuickJS sandbox (or remotely,
-  next), and the
+  `@pim/runtime`'s durable Runner, codemode on the sandboxd sidecar (`src/codemode.ts`),
+  and the
   Outpost relay bus to `LiveRelayDO` (`src/runtime.ts`'s `liveRelayBusOf`). It is built
   for a drain and stopped at idle, so a sleeping object holds no lease, timer or
   connection. Forge's coding assembly and the host-operations tools are left out (no
@@ -49,13 +50,11 @@ are unchanged.
 - `src/r2-objects.ts` — `R2ObjectStore`, `ObjectStore` over the `OBJECTS` R2 binding.
   Without the binding, `PIM_S3_*` selects `S3ObjectStore`, so a self-hosted `workerd`
   against MinIO or SeaweedFS behaves identically.
-- `src/codemode.ts` — QuickJS for workerd: Wrangler compiles `quickjs.wasm` ahead of
-  time (Workers cannot compile WebAssembly from bytes at runtime) and the sandbox runs
-  inline. With the optional `CODEMODE_SANDBOX` binding (a separately deployed Worker
-  exporting `PimCodemodeSandboxDO`, bound with `script_name` as in `wrangler.jsonc`),
-  scripts instead run remotely in that Worker's isolate, off the Runner's thread.
-  `@pim/server`'s engine accepts the same compiled module through its `wasm`
-  option; on Node it keeps its worker-thread default.
+- `src/codemode.ts` — codemode on sandboxd: `createWorkerCodemodeSandbox` builds
+  `@pim/server`'s sandboxd client from this Worker's `PIM_SANDBOXD_URL` and
+  `PIM_SANDBOXD_SECRET`, so scripts run in the Rust psychoscript sidecar
+  (`services/sandboxd`), off the Runner's thread. There is no in-Worker QuickJS
+  sandbox; without a configured sidecar, codemode cannot run.
 - `src/env.ts` — bindings and variables: `DB` (Hyperdrive) or `PIM_DATABASE_URL`,
   `OBJECTS` (R2) or `PIM_S3_*`, `PIM_PUBLIC_URL`, `PIM_INGRESS_SECRET`, and the
   `PIM_KEK_*` keys. The pool is our own (`WorkerPgPool` in `env.ts`), not `pg`'s,

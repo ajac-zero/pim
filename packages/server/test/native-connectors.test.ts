@@ -16,6 +16,7 @@ import type { Process } from "../src/main.ts";
 import { ConnectorService } from "../src/connector-service.ts";
 import { keyringFromProcessEnv } from "../src/roles.ts";
 import { reconcileWatches, renewDue } from "../src/watches.ts";
+import { tickTriggers } from "../src/sweeps.ts";
 import { readTranscript, waitFor } from "../../runtime/test/support/rig.ts";
 import { Client } from "./support/client.ts";
 import { type Deployment, base, start, startS3 } from "./support/processes.ts";
@@ -482,7 +483,7 @@ real("native and OAuth connectors", () => {
 		expect(stand.unsubscribed).toHaveLength(unsubscribedBefore + 2);
 		expect(await rows()).toEqual([]);
 	}, 120_000);
-	it("fires only the trigger of the watch that delivered an event and applies its condition, and shows a subscription's trouble on the trigger, backing off when the server is down", async () => {
+	it("fires only the trigger of the watch that delivered an event, and shows a subscription's trouble on the trigger, backing off when the server is down", async () => {
 		const mcpId = (await web.call("GET", "/api/mcp")).json.servers.find((x: { url: string }) => x.url === `${standOrigin}/mcp`).id as string;
 		const agent = (await web.call("POST", "/api/agents", { name: "Repos", description: "Watches repos", instructions: "Watch.", apps: [] })).json.id as string;
 		const crypto = keyringFromProcessEnv({ PIM_KEK_T1: process.env.PIM_KEK_T1_TEST!, PIM_KEK_CURRENT: "t1" })!;
@@ -494,7 +495,7 @@ real("native and OAuth connectors", () => {
 			expect(made.status, JSON.stringify(made.json)).toBe(201);
 			return made.json.id as string;
 		};
-		const [repoA, repoB] = [await make("A"), await make("B", { condition: { when: { op: "compare", path: ["priority"], cmp: "gt", value: 2 } } })];
+		const [repoA, repoB] = [await make("A"), await make("B")];
 		const before = stand.subscribed.length;
 		expect(await reconcileWatches(deps, d.stack.admin as never)).toBe(2);
 		const secrets = Object.fromEntries(stand.subscribed.slice(before).map((s) => [(s.arguments as { project: string }).project, s.delivery.secret]));
@@ -504,17 +505,23 @@ real("native and OAuth connectors", () => {
 			return fetch(`${base(gate)}/mcp/events/${ownerId}/${key}`, { method: "POST", headers: { "content-type": "application/json", "x-pim-ingress-secret": d.ingressSecret, "webhook-id": eventId, "webhook-timestamp": ts, "webhook-signature": await signWebhook(secrets[project]!, eventId, ts, raw), "x-mcp-subscription-id": "sub-1" }, body: raw });
 		};
 		const runs = async (id: string) => (await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.trigger_runs WHERE trigger_id = $1 AND phase IN ('fired', 'pending')", [id])).rows[0].n as number;
-		// Each firing starts a turn of its own, which answers with what is scripted here (two firings are expected).
-		faux.setResponses([fauxAssistantMessage("noted A"), fauxAssistantMessage("noted B")] as never);
+		// Each firing starts a turn of its own, which answers with what is scripted here (three firings are expected).
+		faux.setResponses([fauxAssistantMessage("noted A"), fauxAssistantMessage("noted B"), fauxAssistantMessage("noted B again")] as never);
 		// Repo A's server delivers: repo B's trigger, watching the same event with other arguments, takes nothing of it.
 		expect((await deliver("A", "x-1", { title: "A's ticket", priority: 1 })).status).toBe(204);
 		expect([await runs(repoA), await runs(repoB)]).toEqual([1, 0]);
-		// The same event id from the other watch is its own delivery; its condition holds back a low priority and lets a high one through.
+		// The same event id from the other watch is its own delivery, and fires its trigger like any other.
 		expect((await deliver("B", "x-1", { title: "B's ticket", priority: 1 })).status).toBe(204);
-		expect([await runs(repoA), await runs(repoB)]).toEqual([1, 0]);
-		expect((await deliver("B", "x-2", { title: "B's urgent ticket", priority: 3 })).status).toBe(204);
 		expect([await runs(repoA), await runs(repoB)]).toEqual([1, 1]);
-		await waitFor("the two firings' turns", async () => (faux.getPendingResponseCount() === 0 ? true : undefined), 60_000);
+		expect((await deliver("B", "x-2", { title: "B's urgent ticket", priority: 3 })).status).toBe(204);
+		expect([await runs(repoA), await runs(repoB)]).toEqual([1, 2]);
+		// This stack has no maintenance process to hand on what waited behind a trigger's turn, so drive its tick here (as this file drives reconcileWatches and renewDue): the second B firing goes on once the first settles.
+		let polls = 0;
+		await waitFor("the three firings' turns", async () => {
+			if (faux.getPendingResponseCount() === 0) return true;
+			if (++polls % 40 === 0) await tickTriggers(app, d.stack.admin as never).catch(() => 0);
+			return undefined;
+		}, 90_000);
 		const health = async (id: string) => (await d.stack.admin.query("SELECT health, health_detail, failures, retry_after FROM pim_app.triggers WHERE id = $1", [id])).rows[0];
 		expect(await health(repoA)).toMatchObject({ health: "healthy" });
 

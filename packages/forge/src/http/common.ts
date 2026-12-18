@@ -37,7 +37,9 @@ export function errorResponse(error: unknown, ctx: ErrorContext = {}): Response 
 	// and the caller is told that reference so the failure can be found in the logs.
 	const diagnostic = diagnosticFromError(error, { stage: ctx.stage, repo: ctx.repo, correlationId });
 	console.warn(JSON.stringify({ event: "pim.forge.http_error", correlationId, stage: diagnostic.stage, code: diagnostic.code, repo: diagnostic.repo ?? null, errorName: error instanceof Error && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(error.name) ? error.name : null }));
-	return json(500, { error: "Something went wrong", code: "internal", ...extra });
+	// A classified diagnostic (a credential mint that was refused, an unconfigured App) keeps
+	// its code and true stage in the body; a genuinely unknown error stays the generic internal.
+	return json(500, { error: "Something went wrong", code: diagnostic.code, ...extra, stage: diagnostic.stage });
 }
 
 /** The JSON body of a request, refused when it is too big or not an object. */

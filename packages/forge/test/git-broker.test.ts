@@ -15,6 +15,8 @@ import { ProviderRegistry, providerGitError } from "@pim/coding/git-broker/provi
 import { workspaceCredentialHelper } from "@pim/coding/git-broker/workspace-credential";
 import { gitBroker, pushCommands } from "../src/http/git-broker";
 import { codingRest } from "../src/http/rest";
+import { GitHubAppError } from "@pim/coding/git-broker/github-app";
+import { GitBrokerNotConfiguredError } from "@pim/coding/git-broker/config";
 import { ProviderGitHost, providerUpstream } from "../src/provider-git";
 import { FORGE_INSTRUCTIONS } from "../src/cli-port";
 import { PI_CODING_PROMPT, PiTurnPort } from "../src/pi-port";
@@ -680,6 +682,42 @@ describe("git broker over smart HTTP", () => {
 			const other = await thread();
 			const theirs = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${s.credentials.gitToken(other, { repo: "acme/app", scope: "push" })}` } });
 			expect(((await theirs.json()) as { diagnostic: unknown }).diagnostic).toBeNull();
+		} finally {
+			await failing.stop();
+		}
+	});
+
+	it("names a failed GitHub App token mint as credential acquisition, not a bare 502, for a private repository", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		let mode: "refused" | "unconfigured" = "refused";
+		const failing = await serve(gitBroker({
+			credentials: s.credentials,
+			store: s.store,
+			git: s.git,
+			upstream: async () => {
+				if (mode === "refused") throw new GitHubAppError("GitHub answered HTTP 401 when asked for a token for acme/app", 401);
+				throw new GitBrokerNotConfiguredError("Set PIM_GITHUB_APP_PRIVATE_KEY too.");
+			},
+		}));
+		try {
+			const base = `${failing.url}/api/coding/git/acme/app.git`;
+			const refused = await fetch(`${base}/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${push}` } });
+			expect(refused.status).toBe(502);
+			expect(await refused.json()).toMatchObject({ error: "Something went wrong", code: "credential_mint_failed", stage: "credentials", repo: "acme/app" });
+			// The recorded diagnostic (which the workspace probe recovers) carries the mint's
+			// own safe refusal wording and status; the response body stays generic for git.
+			const probe = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}` } });
+			const { diagnostic } = (await probe.json()) as { diagnostic: Record<string, unknown> | null };
+			expect(diagnostic).toMatchObject({ stage: "credentials", code: "credential_mint_failed", upstreamStatus: 401, retryable: false, repo: "acme/app" });
+			expect(String(diagnostic!.message)).toContain("HTTP 401");
+
+			mode = "unconfigured";
+			const unconfigured = await fetch(`${base}/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${push}` } });
+			expect(unconfigured.status).toBe(502);
+			await unconfigured.text();
+			const again = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}` } });
+			expect(((await again.json()) as { diagnostic: Record<string, unknown> | null }).diagnostic).toMatchObject({ stage: "credentials", code: "git_app_not_configured", retryable: false });
 		} finally {
 			await failing.stop();
 		}

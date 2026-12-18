@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { GitHubApp, GitHubAppError, TOKEN_MARGIN_MS, type Fetch } from "../src/git-broker/github-app";
+import { githubAppStatus } from "../src/git-broker/config";
 import { GitHubProvider } from "../src/git-broker/github-provider";
 import { ProviderGitError } from "../src/git-broker/provider";
 import { GiteaProvider, giteaInstance } from "../src/git-broker/gitea-provider";
@@ -341,6 +342,21 @@ it("keeps a token mint failure its own sanitized error, never a provider refusal
 	expect(error).toBeInstanceOf(GitHubAppError);
 	expect(error).not.toBeInstanceOf(ProviderGitError);
 	expect(String(error)).not.toContain("ghs_secret");
+});
+
+it("refuses a truncated or mismatched PEM at configuration time, naming the variable, and takes a whole one", async () => {
+	const key = await privateKey();
+	const env = (privateKeyValue: string) => ({ PIM_GITHUB_APP_ID: "123", PIM_GITHUB_APP_PRIVATE_KEY: privateKeyValue });
+	expect(githubAppStatus(env(key))).toMatchObject({ configured: true, appId: "123" });
+	// The shapes an env file actually arrives in when a key is mangled on its way in: the header
+	// alone, a literal-\n key whose body was cut, and an RSA begin with a plain end.
+	const header = key.split("\n")[0]!;
+	const truncated = `${header}\\n${key.split("\n")[1]!.slice(0, 40)}\\n${key.split("\n")[2]}`;
+	for (const bad of [header, truncated, key.replace("END PRIVATE KEY", "END RSA PRIVATE KEY"), key.replace(/BEGIN PRIVATE KEY/, "BEGIN RSA PRIVATE KEY")]) {
+		const status = githubAppStatus(env(bad));
+		expect(status.configured, bad.slice(0, 40)).toBe(false);
+		if (!status.configured) expect(status.problem).toContain("PIM_GITHUB_APP_PRIVATE_KEY");
+	}
 });
 
 describe("Gitea pull-request duplicate recovery", () => {

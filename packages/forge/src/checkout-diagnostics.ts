@@ -171,6 +171,24 @@ export function diagnosticFromError(error: unknown, ctx: DiagnosticContext = {})
 	if (errno === "ENOSPC") return { ...common, stage: "local_write", code: "disk_full", message: "No space left on device", retryable: false };
 	if (errno === "EDQUOT") return { ...common, stage: "local_write", code: "disk_quota", message: "Disk quota exceeded", retryable: false };
 	if (errno === "EACCES" || errno === "EPERM") return { ...common, stage: ctx.stage ?? "local_write", code: "permission_denied", message: "Permission denied", retryable: false };
+	// The deployment's GitHub App credential mint, named by its errors: a private repository
+	// needs a minted token, so a key the App can't sign with, a refused JWT or an installation
+	// that doesn't cover the repository is a credential-acquisition failure at this stage,
+	// whatever route surfaced it. Their messages carry no secret or upstream body (the mint
+	// never puts either in one), so they are shown after the usual sanitizing; the
+	// not-configured problem names variables only.
+	const errorName = error instanceof Error ? error.name : "";
+	if (errorName === "GitBrokerNotConfiguredError") {
+		const problem = sanitizeDiagnosticText((error as { problem?: unknown }).problem, 160);
+		return { ...common, stage: "credentials", code: "git_app_not_configured", message: problem ? `GitHub App not configured: ${problem}` : "GitHub App not configured", retryable: false };
+	}
+	if (errorName === "GitHubAppError" || errorName === "RepoNotInstalledError") {
+		const rawStatus = (error as { status?: unknown }).status;
+		const status = typeof rawStatus === "number" && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : null;
+		const message = sanitizeDiagnosticText((error as Error).message) || "The GitHub App credential couldn't be minted";
+		const badKey = /isn't an RSA private key/i.test(message);
+		return { ...common, stage: "credentials", code: errorName === "RepoNotInstalledError" ? "app_not_installed" : "credential_mint_failed", message, retryable: badKey ? false : (retryableForStatus(status) ?? (status === null ? true : null)), upstreamStatus: status ?? undefined };
+	}
 	if (error instanceof ProviderGitError) {
 		const p = error.providerError;
 		const retryable = p.category === "rate_limit" || p.category === "transient" ? true : p.category === "validation" || p.category === "permission" ? false : retryableForStatus(p.upstreamStatus ?? error.status);

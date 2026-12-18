@@ -43,7 +43,11 @@ One WebSocket at `/v1/ws` carries multiplexed JSON frames. Requests are
 (or `ok:false` with `error:{kind,message,code?}`). While a request runs, the script's host
 calls arrive as `{"type":"tool_call","requestId":…,"toolCallId":…,"target":"tool"|"global","name":…,"args":…}`;
 the client answers `tool_result` (with `value`) or `tool_error` (with `message`, and optional
-`name`/`properties` that become the error's name and own properties in the script). A client
+`name`/`properties` that become the error's name and own properties in the script). Whenever the
+VM stalls — every host call it has made is awaiting a reply — it also sends
+`{"type":"idle","requestId":…,"issued":…,"settled":…}` with the total calls made and replies
+consumed so far, which lets a deterministic host journal a batch of calls before answering any
+of them. A client
 may send `{"type":"cancel","requestId":…}` to abandon an execution. Idle sessions evicted by
 the TTL sweep arrive unsolicited as `session_evicted` frames carrying their snapshot bytes.
 

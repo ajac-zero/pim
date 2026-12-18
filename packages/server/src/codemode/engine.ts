@@ -499,6 +499,7 @@ class PimCodemodeCall {
 	// paused completely while waiting on nested tool calls or human approvals!
 	private remainingCpuMs: number;
 	private inFlightDeliveries = 1; // 1 for the initial script turn (seq 0)
+	private lastIdleSeq = -1; // The highest seq an idle has accounted for; sandboxd may report several consumed results in one idle.
 	private activeSliceStart: number | undefined;
 	private activeCpuTimer: ReturnType<typeof setTimeout> | undefined;
 	private startupTimer: ReturnType<typeof setTimeout> | undefined;
@@ -714,8 +715,12 @@ class PimCodemodeCall {
 
 			const during = result.during;
 			if (this.rerun && during !== undefined && during.seq <= this.replayed.length) {
+				// "Went on before" means the first run had issued more calls by the time it stalled
+				// after this result (or in its journal after it) than this run had when it ended:
+				// an issuedAfter merely equalling `during.issued` is this run's own ending retold.
+				const issuedAfter = during.seq === 0 ? this.firstIssued : this.replayed[during.seq - 1]?.issuedAfter;
 				const continued =
-					(during.seq === 0 ? this.replayed.length > 0 || this.firstIssued !== undefined : this.replayed[during.seq - 1]?.issuedAfter !== undefined) ||
+					(during.seq === 0 ? this.replayed.length > 0 || this.firstIssued !== undefined : issuedAfter !== undefined && issuedAfter > during.issued) ||
 					this.replayed.slice(during.seq).some((entry) => entry.id > during.issued);
 				if (continued) {
 					return this.decide(errorResult(`The script took a different path when resumed after a restart: it ended after result ${during.seq}, where it went on before.`));
@@ -971,7 +976,13 @@ class PimCodemodeCall {
 	}
 
 	private onIdle(seq: number, issued: number): void {
-		this.inFlightDeliveries = Math.max(0, this.inFlightDeliveries - 1);
+		// One idle can account for several deliveries at once (sandboxd reports every reply the
+		// VM consumed in the stretch that stalled, not one idle per result like the QuickJS VM).
+		const accounted = seq - this.lastIdleSeq;
+		if (accounted > 0) {
+			this.lastIdleSeq = seq;
+			this.inFlightDeliveries = Math.max(0, this.inFlightDeliveries - accounted);
+		}
 		if (this.inFlightDeliveries === 0) this.pauseCpuSlice();
 		if (this.stopped) return;
 		if (this.rerun && seq <= this.replayed.length) {
@@ -983,7 +994,9 @@ class PimCodemodeCall {
 		}
 		this.acks.set(seq, issued);
 		if (!this.replaying) {
-			if (seq === 0 && this.rerun) void this.release();
+			// The first idle of a rerun may jump straight past seq 0 (several results consumed
+			// in one VM stretch), so release on any idle, not only seq 0; release() is idempotent.
+			if (this.rerun && !this.released) void this.release();
 			if (seq === this.journalLength) void this.pump();
 			return;
 		}

@@ -24,6 +24,10 @@ struct TestClient {
     next_id: usize,
     tool_calls: Arc<AtomicUsize>,
     handler: ToolHandler,
+    /// `(issued, settled)` from every idle frame, in arrival order.
+    idles: Vec<(u64, u64)>,
+    /// When true, tool replies are withheld until the first idle frame arrives.
+    hold_replies_until_idle: bool,
 }
 
 impl TestClient {
@@ -43,6 +47,8 @@ impl TestClient {
             next_id: 0,
             tool_calls: Arc::new(AtomicUsize::new(0)),
             handler,
+            idles: Vec::new(),
+            hold_replies_until_idle: false,
         }
     }
 
@@ -61,6 +67,7 @@ impl TestClient {
             .await
             .unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut held_replies: Vec<String> = Vec::new();
         loop {
             let frame = tokio::time::timeout_at(deadline, self.ws.next())
                 .await
@@ -88,12 +95,27 @@ impl TestClient {
                             "toolCallId": tool_call_id, "message": message,
                         }),
                     };
-                    self.ws
-                        .send(tokio_tungstenite::tungstenite::Message::Text(
-                            reply.to_string().into(),
-                        ))
-                        .await
-                        .unwrap();
+                    if self.hold_replies_until_idle {
+                        held_replies.push(reply.to_string());
+                    } else {
+                        self.ws
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                reply.to_string().into(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                }
+                Some("idle") => {
+                    let issued = msg["issued"].as_u64().unwrap_or(0);
+                    let settled = msg["settled"].as_u64().unwrap_or(0);
+                    self.idles.push((issued, settled));
+                    for held in held_replies.drain(..) {
+                        self.ws
+                            .send(tokio_tungstenite::tungstenite::Message::Text(held.into()))
+                            .await
+                            .unwrap();
+                    }
                 }
                 Some("response") if msg["id"].as_str() == Some(id.as_str()) => return msg,
                 _ => {}
@@ -197,6 +219,44 @@ async fn stateless_tool_roundtrip_and_error_propagation() {
             .unwrap()
             .contains("tool exploded"),
         "{result}"
+    );
+}
+
+#[tokio::test]
+async fn idle_frames_report_vm_stalls_before_any_reply() {
+    let mut client = connect().await;
+    client.hold_replies_until_idle = true;
+    let tools = json!([{ "name": "add" }]);
+    // With replies withheld until the first idle, a parallel script can only finish if the VM
+    // reports its stall (settled=0) before any reply is sent.
+    let response = client
+        .request(
+            "execute",
+            json!({
+                "code": "const [a, b] = await Promise.all([tools.add({ a: 1, b: 1 }), tools.add({ a: 2, b: 2 })]); return a + b;",
+                "tools": tools,
+            }),
+        )
+        .await;
+    assert_eq!(result_of(&response)["value"], json!(6));
+    assert!(!client.idles.is_empty(), "expected idle frames");
+    assert_eq!(
+        client.idles[0].1, 0,
+        "first idle is before any reply is consumed"
+    );
+    assert!(
+        client.idles[0].0 >= 1,
+        "first idle reports at least the first call"
+    );
+    assert!(
+        client.idles.iter().any(|(issued, _)| *issued == 2),
+        "some idle reports both parallel calls: {:?}",
+        client.idles
+    );
+    assert!(
+        client.idles.iter().all(|(issued, _)| *issued <= 2),
+        "idle never over-reports issued calls: {:?}",
+        client.idles
     );
 }
 

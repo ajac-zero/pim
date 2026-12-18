@@ -167,6 +167,39 @@ describe("createSandboxdCodemodeSandbox", () => {
 		expect(fingerprint).toContain("psychoscript@48cdcf4");
 		expect(idle?.[1]).toBeGreaterThanOrEqual(1);
 	});
+
+	it("start() reports idle(seq 0) before any result when parallel calls are outstanding", async () => {
+		const { client } = await mockClient();
+		const sandbox = createSandboxdCodemodeSandbox({ client });
+		cleanups.push(async () => {
+			await sandbox.close().catch(() => undefined);
+		});
+		const calls: { id: number; args: { a: number; b: number } }[] = [];
+		const idles: [number, number][] = [];
+		const run = sandbox.start("const [a, b] = await Promise.all([tools.add({ a: 1, b: 1 }), tools.add({ a: 2, b: 2 })]); return a + b;", {
+			startedAt: 1_700_000_000_000,
+			seed: 42,
+			tools: [{ name: "add" }],
+			onCall: (call) => {
+				calls.push({ id: call.id, args: call.args as { a: number; b: number } });
+			},
+			onIdle: (seq, issued) => {
+				idles.push([seq, issued]);
+				// Answer only once the VM reports it is waiting: this is the engine's contract,
+				// and the regression this guards deadlocked exactly here (no idle, no answer).
+				if (seq === 0) {
+					expect(issued).toBe(2);
+					for (const [index, call] of calls.entries()) {
+						run.deliver(index + 1, 1_700_000_000_001 + index, call.id, { ok: true, value: call.args.a + call.args.b });
+					}
+				}
+			},
+		});
+		const result = await run.result;
+		expect(result.ok).toBe(true);
+		if (result.ok) expect(result.value).toBe(6);
+		expect(idles[0]).toEqual([0, 2]);
+	});
 });
 
 describe("PersistentReplManager", () => {

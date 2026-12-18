@@ -89,6 +89,16 @@ export type SandboxdHostCall = {
  */
 export type SandboxdToolHandler = (call: SandboxdHostCall) => Promise<unknown> | unknown;
 
+/**
+ * A VM-quiescence report from sandboxd: the script has made `issued` host calls in total and
+ * consumed `settled` of the replies sent to it, and it can make no more progress until another
+ * reply arrives. Emitted whenever the VM stalls on its outstanding calls.
+ */
+export type SandboxdIdle = {
+	readonly issued: number;
+	readonly settled: number;
+};
+
 /** The subset of the WebSocket API the client needs, so tests can inject a fake transport. */
 export interface SandboxdWebSocketLike {
 	send(data: string): void;
@@ -135,6 +145,7 @@ type PendingRequest = {
 	readonly resolve: (value: unknown) => void;
 	readonly reject: (error: unknown) => void;
 	readonly onToolCall?: SandboxdToolHandler;
+	readonly onIdle?: (idle: SandboxdIdle) => void;
 	cancelled: boolean;
 };
 
@@ -239,7 +250,7 @@ export class SandboxdClient {
 	async request<T>(
 		op: string,
 		payload: Record<string, unknown> = {},
-		options: { signal?: AbortSignal; onToolCall?: SandboxdToolHandler } = {},
+		options: { signal?: AbortSignal; onToolCall?: SandboxdToolHandler; onIdle?: (idle: SandboxdIdle) => void } = {},
 	): Promise<T> {
 		if (options.signal?.aborted) throw abortError(options.signal);
 		await this.connect();
@@ -257,6 +268,7 @@ export class SandboxdClient {
 					rejectPromise(error);
 				},
 				...(options.onToolCall ? { onToolCall: options.onToolCall } : {}),
+				...(options.onIdle ? { onIdle: options.onIdle } : {}),
 				cancelled: false,
 			};
 			this.#pending.set(id, pending);
@@ -328,6 +340,15 @@ export class SandboxdClient {
 					);
 				return;
 			}
+			case "idle": {
+				const pending = this.#pending.get(String(frame.requestId ?? ""));
+				const issued = frame.issued;
+				const settled = frame.settled;
+				if (pending && !pending.cancelled && pending.onIdle && Number.isInteger(issued) && Number.isInteger(settled)) {
+					pending.onIdle({ issued: issued as number, settled: settled as number });
+				}
+				return;
+			}
 			case "session_evicted": {
 				this.onSessionEvicted?.({
 					sessionId: String(frame.sessionId ?? ""),
@@ -353,6 +374,7 @@ export class SandboxdClient {
 			seed?: number;
 			limits?: SandboxdLimits;
 			signal?: AbortSignal;
+			onIdle?: (idle: SandboxdIdle) => void;
 		},
 		onToolCall?: SandboxdToolHandler,
 	): Promise<SandboxdExecResult> {
@@ -372,6 +394,7 @@ export class SandboxdClient {
 			{
 				...(options.signal ? { signal: options.signal } : {}),
 				...(onToolCall ? { onToolCall } : {}),
+				...(options.onIdle ? { onIdle: options.onIdle } : {}),
 			},
 		);
 	}
@@ -393,7 +416,7 @@ export class SandboxdClient {
 	async sessionEval(
 		sessionId: string,
 		code: string,
-		options: { typescript?: boolean; limits?: SandboxdLimits; signal?: AbortSignal } = {},
+		options: { typescript?: boolean; limits?: SandboxdLimits; signal?: AbortSignal; onIdle?: (idle: SandboxdIdle) => void } = {},
 		onToolCall?: SandboxdToolHandler,
 	): Promise<SandboxdExecResult & { sessionId: string; turns: number; live: boolean }> {
 		return this.request(
@@ -407,6 +430,7 @@ export class SandboxdClient {
 			{
 				...(options.signal ? { signal: options.signal } : {}),
 				...(onToolCall ? { onToolCall } : {}),
+				...(options.onIdle ? { onIdle: options.onIdle } : {}),
 			},
 		);
 	}
@@ -798,23 +822,24 @@ function createSandboxdLauncher(client: SandboxdClient, extraLimits?: SandboxdLi
 		let issued = 0;
 		let lastSeq = 0;
 		let idleSeqSent = -1;
-		let idle0Sent = false;
 		const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void }>();
 		const abort = new AbortController();
 		const realNameByJsName = new Map(data.tools.map((tool) => [tool.jsName, tool.name] as const));
 
-		const sendIdle = (seq: number) => {
+		// Engine idle is driven by sandboxd's own quiescence reports: `settled` replies consumed
+		// is the result number the VM has processed up to, and `issued` the calls it had made by
+		// then. The settled count can jump by more than one when several replies were consumed
+		// in one VM stretch; the engine accounts for the jump.
+		const sendIdle = (seq: number, issuedCount: number) => {
 			if (!deterministic || seq <= idleSeqSent) return;
 			idleSeqSent = seq;
-			events.message({ type: "idle", seq, issued });
+			events.message({ type: "idle", seq, issued: issuedCount });
 		};
 
 		const handler: SandboxdToolHandler = (call) => {
 			if (stopped) return Promise.reject(new Error("sandbox stopped"));
 			const id = ++nextCallId;
 			issued++;
-			// The VM made a new call, so it has processed every result delivered so far.
-			if (lastSeq > 0) sendIdle(lastSeq);
 			const name = call.target === "tool" ? (realNameByJsName.get(call.name) ?? call.name) : call.name;
 			const message: WorkerToHostMessage = {
 				type: "call",
@@ -840,11 +865,6 @@ function createSandboxdLauncher(client: SandboxdClient, extraLimits?: SandboxdLi
 				if (!entry) return;
 				pending.delete(message.id);
 				if (message.seq !== undefined) lastSeq = Math.max(lastSeq, message.seq);
-				// The VM is about to block on this first result: that is its first idle point.
-				if (deterministic && !idle0Sent) {
-					idle0Sent = true;
-					events.message({ type: "idle", seq: 0, issued });
-				}
 				if (message.ok) {
 					entry.resolve(message.payload === undefined ? undefined : (JSON.parse(message.payload) as unknown));
 				} else {
@@ -899,17 +919,19 @@ function createSandboxdLauncher(client: SandboxdClient, extraLimits?: SandboxdLi
 							...(data.memoryLimitBytes !== undefined ? { maxHeapBytes: data.memoryLimitBytes } : {}),
 						},
 						signal: abort.signal,
+						onIdle: (idle) => {
+							if (!stopped) sendIdle(idle.settled, idle.issued);
+						},
 					},
 					handler,
 				);
 				if (stopped) return;
-				if (deterministic) {
-					if (!idle0Sent) {
-						idle0Sent = true;
-						events.message({ type: "idle", seq: 0, issued });
-					} else {
-						sendIdle(lastSeq);
-					}
+				if (deterministic && idleSeqSent < 0) {
+					// No stall ever reported: a script that made no host call never stalls the VM,
+					// so report its end after seq 0. (When stalls were reported, the script ended
+					// in the stretch after the last one; like the reference VM, that final stretch
+					// gets no idle — `done` below carries the position instead.)
+					sendIdle(lastSeq, issued);
 				}
 				for (const item of toOutputItems(result)) events.message({ type: "output", item });
 				const during = deterministic ? { during: { seq: lastSeq, issued } } : {};

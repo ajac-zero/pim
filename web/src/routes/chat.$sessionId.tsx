@@ -24,7 +24,11 @@ import {
   writeSummaryOpen,
 } from "~/components/chat/activity-toggle";
 import { CanvasTabs } from "~/components/chat/canvas-tabs";
-import { CodemodeInspector } from "~/components/chat/codemode-dialog";
+import {
+  CodemodeInspector,
+  type CodemodeReplRequest,
+} from "~/components/chat/codemode-dialog";
+import { CodemodeRepl } from "~/components/chat/codemode-repl";
 import { Composer } from "~/components/chat/composer";
 import { ChatHeader } from "~/components/chat/header";
 import { LiveButtons } from "~/components/chat/live-buttons";
@@ -36,14 +40,16 @@ import { ComputerAppView } from "~/components/computer-app";
 import { ComputerDisplayChip } from "~/components/computer-display-chip";
 import { FileView } from "~/components/file-view";
 import { useI18n } from "~/components/i18n";
-import { Loader2, Pin, Users } from "~/components/icons";
+import { Loader2, Pin, Terminal, Users } from "~/components/icons";
 import { Button } from "~/components/ui/button";
 import { ResizeHandle, useStoredSize } from "~/components/ui/resize-handle";
 import { useElementHeight } from "~/hooks/use-element-size";
 import {
   type CanvasSearch,
   closeCanvasTab,
+  codemodeReplTab,
   codemodeTab,
+  isCodemodeReplTab,
   isCodemodeTab,
   isComputerAppTab,
   isFilePath,
@@ -125,9 +131,10 @@ export const Route = createFileRoute("/chat/$sessionId")({
     const app = parseComputerAppTab(search.app)
       ? (search.app as string)
       : undefined;
-    const codemode = parseCodemodeTab(search.codemode)
-      ? (search.codemode as string)
-      : undefined;
+    const codemode =
+      parseCodemodeTab(search.codemode) || isCodemodeReplTab(search.codemode)
+        ? (search.codemode as string)
+        : undefined;
     // The canvas shows an app before a file, as it always has.
     const shown =
       artifact ??
@@ -231,6 +238,17 @@ function ChatPage() {
   // A `codemode` step clicked in the thread opens beside these tabs, as one of them.
   const openCodemodeInCanvas = (callId: string) =>
     showCanvas(openCanvasTab({ tabs }, codemodeTab(callId)));
+  // A script handed to the REPL from an inspector runs there once its nonce lands.
+  const [replRun, setReplRun] = useState<{ code: string; nonce: number }>();
+  const openRepl = (request?: CodemodeReplRequest) => {
+    setReplRun(
+      request?.run && request.code
+        ? { code: request.code, nonce: Date.now() }
+        : undefined,
+    );
+    showCanvas(openCanvasTab({ tabs }, codemodeReplTab()));
+  };
+  const replOpen = isCodemodeReplTab(shown ?? "");
   const strip =
     shown && tabs.length > 1 ? (
       <CanvasTabs
@@ -433,6 +451,20 @@ function ChatPage() {
                 sessionId={sessionId}
                 className="hidden shrink-0 items-center gap-0.5 sm:flex"
               />
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label={t("codemodeRepl")}
+                title={t("codemodeRepl")}
+                aria-pressed={replOpen}
+                onClick={() => openRepl()}
+                className={cn(
+                  "shrink-0 self-center rounded-full",
+                  replOpen && "bg-accent text-foreground",
+                )}
+              >
+                <Terminal className="size-4.5" />
+              </Button>
               <ActivityToggle
                 sessionId={sessionId}
                 className="shrink-0 self-center"
@@ -473,6 +505,7 @@ function ChatPage() {
                 // A message given up on goes back in the message box, to send again or change.
                 onDiscard={handleDiscard}
                 onOpenCodemode={openCodemodeInCanvas}
+                onOpenCodemodeRepl={openRepl}
                 // A ui block's form sends its turn the same way the composer does.
                 sendTurn={sendUiTurn}
                 composerHeight={composerHeight}
@@ -650,16 +683,36 @@ function ChatPage() {
                   )}
                   tabs={strip}
                   onClose={() => showCanvas(closeCanvasTab(tabs, tab))}
+                  onOpenRepl={() => openRepl()}
+                  onRunInRepl={(code) => openRepl({ code, run: true })}
                 />
               </div>
             );
           })}
+          {tabs.filter(isCodemodeReplTab).map((tab) => (
+            <div
+              key={tab}
+              className={cn(
+                "flex min-h-0 flex-1 flex-col",
+                tab !== shown && "hidden",
+              )}
+            >
+              <CodemodeRepl
+                sessionId={sessionId}
+                tabs={strip}
+                onClose={() => showCanvas(closeCanvasTab(tabs, tab))}
+                initialCode={replRun?.code}
+                runNonce={replRun?.nonce}
+              />
+            </div>
+          ))}
           {tabs
             .filter(
               (tab) =>
                 !isFilePath(tab) &&
                 !isComputerAppTab(tab) &&
-                !isCodemodeTab(tab),
+                !isCodemodeTab(tab) &&
+                !isCodemodeReplTab(tab),
             )
             .map((id) => (
               <div

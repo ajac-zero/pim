@@ -848,7 +848,8 @@ export function replStoreKey(ownerId: string, conversationId: string): string {
 	return `sandboxd-repl/${encodeURIComponent(ownerId)}/${encodeURIComponent(conversationId)}.json`;
 }
 
-function replSessionId(ownerId: string, conversationId: string): string {
+/** The deterministic sandboxd session id for one owner's conversation's REPL, so any process can find its live session or close it without tracking it in memory. */
+export function replSessionId(ownerId: string, conversationId: string): string {
 	return `repl-${createHash("sha256").update(`${ownerId}\0${conversationId}`).digest("hex").slice(0, 32)}`;
 }
 
@@ -927,13 +928,20 @@ export class PersistentReplManager {
 		};
 	}
 
-	/** Closes the live session (if any) and deletes its persisted snapshot. */
+	/**
+	 * Closes the session on sandboxd and deletes its persisted snapshot. The session is closed
+	 * by its deterministic id even when this manager tracks nothing live, so a manager built for
+	 * one request (as on a Worker, where no WebSocket outlives the request) still ends the
+	 * session an earlier request left running.
+	 */
 	async reset(ownerId: string, conversationId: string): Promise<void> {
 		const key = `${ownerId}\0${conversationId}`;
 		const entry = this.#live.get(key);
 		this.#live.delete(key);
 		if (entry) this.#bySessionId.delete(entry.sessionId);
-		if (entry) await this.#clientFactory().sessionClose(entry.sessionId).catch(() => undefined);
+		await this.#clientFactory()
+			.sessionClose(replSessionId(ownerId, conversationId))
+			.catch(() => undefined);
 		await this.#store.delete(replStoreKey(ownerId, conversationId)).catch(() => undefined);
 	}
 
@@ -969,6 +977,25 @@ export class PersistentReplManager {
 		let notice: string | undefined;
 		let resetReason: ReplEvalResult["resetReason"];
 		if (envelope && envelope.state === "ok" && declsFingerprint(envelope.decls) === declsKey) {
+			// A manager built for this request tracks nothing live, but sandboxd may still hold
+			// the session from an earlier request: attach to it rather than restoring over it.
+			const live = await client
+				.sessionInfo(sessionId)
+				.then((info) => info.live, () => false);
+			if (live) {
+				const entry: LiveRepl = {
+					sessionId,
+					key,
+					ownerId,
+					conversationId,
+					declsKey,
+					decls,
+					...(limits ? { limits } : {}),
+					turns: [...envelope.turns],
+				};
+				this.#register(entry);
+				return { entry, restored: false };
+			}
 			try {
 				await client.sessionRestore({
 					sessionId,

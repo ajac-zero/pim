@@ -426,6 +426,11 @@ export function parseRange(header: string, size: number): { start: number; end: 
 export class Objects {
 	constructor(private readonly db: Db, private readonly store: ObjectStore, private readonly opts: { hideSuspended?: boolean } = {}, private readonly authz = new Authorizer(db)) {}
 
+	/** The object store behind this service, for the process wiring that keeps its own objects in it (such as a chat's REPL snapshots). */
+	get objectStore(): ObjectStore {
+		return this.store;
+	}
+
 	/**
 	 * Stores an object. With `expect`, only over the object that has that hash (`"absent"`: only where there is none), checked under a lock on the key in the same transaction as the write,
 	 * so two writers holding the same hash cannot both win; the loser gets an `ObjectConflict` saying what is there.

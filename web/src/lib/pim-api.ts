@@ -1904,6 +1904,57 @@ export async function call<T>(
   return body as T;
 }
 
+/** What a chat's codemode REPL is on this Pim: unavailable without a sandboxd, else whether a session is saved for the chat and how many turns it holds. */
+export type ChatReplInfo = {
+  available: boolean;
+  reason?: string;
+  session?: { live: boolean; turns: number; savedAt?: number };
+};
+
+/** One piece of a REPL turn's output, in the order the script produced it. */
+export type ChatReplOutputItem =
+  | { kind: "text"; text: string }
+  | { kind: "console"; text: string }
+  | { kind: "image"; data: string; mimeType: string };
+
+/** The outcome of one REPL turn. */
+export type ChatReplEvalResult = {
+  ok: boolean;
+  value?: unknown;
+  logs: string[];
+  outputs: ChatReplOutputItem[];
+  error?: { kind: string; message: string; location?: [number, number] };
+  durationMs: number;
+  sessionId: string;
+  turns: number;
+  restored: boolean;
+  notice?: string;
+  resetReason?: "snapshot_mismatch" | "decls_changed" | "corrupt_snapshot";
+};
+
+/** The chat's REPL state: whether one is available here, and its saved session when it has one. */
+export function getChatRepl(sessionId: string): Promise<ChatReplInfo> {
+  return call<ChatReplInfo>(`/sessions/${sessionId}/repl`);
+}
+
+/** Runs one turn in the chat's persistent REPL, keeping what earlier turns defined. */
+export function evalChatRepl(
+  sessionId: string,
+  input: { code: string; typescript?: boolean },
+): Promise<ChatReplEvalResult> {
+  return call<ChatReplEvalResult>(`/sessions/${sessionId}/repl/eval`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+/** Forgets the chat's REPL session: its live state and its saved snapshot. */
+export function resetChatRepl(sessionId: string): Promise<{ ok: boolean }> {
+  return call<{ ok: boolean }>(`/sessions/${sessionId}/repl/reset`, {
+    method: "POST",
+  });
+}
+
 export const pim = {
   memory: () =>
     call<{
@@ -2150,6 +2201,9 @@ export const pim = {
     call<TerminalStatus>(
       `/terminal?session=${encodeURIComponent(sessionId)}${version ? `&version=${version}` : ""}`,
     ),
+  chatRepl: getChatRepl,
+  evalChatRepl,
+  resetChatRepl,
   closeBrowser: (sessionId: string) =>
     call<{ closed: boolean }>(
       `/browser?session=${encodeURIComponent(sessionId)}`,

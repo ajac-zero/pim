@@ -10,7 +10,7 @@ import { chatgptImagesRoutes } from "@pim/server/routes/chatgpt-images";
 import { fileRoutes } from "@pim/server/routes/chat-files";
 import { bridgeRoutes } from "@pim/server/routes/app-bridge";
 import { adminCompatRoutesFor } from "@pim/server/routes/admin";
-import { chatRoutes } from "@pim/server/routes/chat";
+import { chatRoutesFor } from "@pim/server/routes/chat";
 import { usageRoutes } from "@pim/server/routes/usage";
 import { apiClientRoutes } from "@pim/server/routes/api-clients";
 
@@ -35,7 +35,7 @@ export function workerCompatRoutes(env: Record<string, string | undefined>): Rou
 		...fileRoutes(),
 		...bridgeRoutes(env),
 		...adminCompatRoutesFor(env),
-		...chatRoutes,
+		...chatRoutesFor(env),
 		...usageRoutes(),
 		...apiClientRoutes(),
 	];

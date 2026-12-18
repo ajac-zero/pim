@@ -1,11 +1,12 @@
 import { FILES_ROOT } from "~/lib/pim-api";
 
-/** What a chat's search names of its canvas: the open tabs, each a file's path, an app's id or a static computer app's address. */
+/** What a chat's search names of its canvas: the open tabs, each a file's path, an app's id, a static computer app's address or a `codemode` call's id. */
 export type CanvasSearch = {
   artifact?: string;
   v?: number;
   file?: string;
   app?: string;
+  codemode?: string;
   tabs?: string[];
 };
 
@@ -43,6 +44,28 @@ export function parseComputerAppTab(
 export const isComputerAppTab = (tab: unknown): tab is string =>
   parseComputerAppTab(tab) !== null;
 
+const CODEMODE_TAB = "/codemode/";
+
+/** The tab of a `codemode` call's inspector, by the call's id. */
+export function codemodeTab(callId: string): string {
+  return `${CODEMODE_TAB}${encodeURIComponent(callId)}`;
+}
+
+/** The call a tab names, or null when it is not the tab of a `codemode` call. */
+export function parseCodemodeTab(tab: unknown): { callId: string } | null {
+  if (typeof tab !== "string" || !tab.startsWith(CODEMODE_TAB)) return null;
+  const match = /^\/codemode\/([^/?#]+)$/.exec(tab);
+  if (!match?.[1]) return null;
+  try {
+    return { callId: decodeURIComponent(match[1]) };
+  } catch {
+    return null;
+  }
+}
+
+export const isCodemodeTab = (tab: unknown): tab is string =>
+  parseCodemodeTab(tab) !== null;
+
 /** The canvas showing `tab`, with the tabs already open and `tab` among them. */
 export function openCanvasTab(
   previous: CanvasSearch,
@@ -56,7 +79,9 @@ export function openCanvasTab(
     ? { file: tab, ...rest }
     : isComputerAppTab(tab)
       ? { app: tab, ...rest }
-      : { artifact: tab, ...(v && { v }), ...rest };
+      : isCodemodeTab(tab)
+        ? { codemode: tab, ...rest }
+        : { artifact: tab, ...(v && { v }), ...rest };
 }
 
 /** The canvas after closing `tab`: its neighbor is shown, and the last tab closes the canvas. */

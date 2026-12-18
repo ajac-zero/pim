@@ -1029,6 +1029,14 @@ export type WorkStep = {
   nested?: NestedWorkStep[];
   /** Human-readable Outpost label when this step (or its nested calls) targeted a single Outpost. */
   outpost?: string;
+  /** A `codemode` call's id, so its step can open the inspector and the call can be kept open in the canvas while it runs. */
+  callId?: string;
+  /** A `codemode` call's script, from its arguments: known as soon as the call starts, before its result arrives. */
+  code?: string;
+  /** A `codemode` call's output text, from its result once it finishes. */
+  output?: string;
+  /** Whether a `codemode` call's result was an error. */
+  isError?: boolean;
 };
 
 /** An approval as the work reads it: how it stands, and when it was asked and decided. */
@@ -1105,6 +1113,28 @@ function approvalsForCall(
   return direct ? [direct, ...nested] : nested;
 }
 
+/** The script a `codemode` call carries in its arguments, while they may still be streaming in. */
+function codemodeCodeOf(call: FunctionCallItem): string | undefined {
+  try {
+    const args = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
+    return typeof args.code === "string" && args.code ? args.code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A tool result's text: its output as the string it was projected to, or its text parts joined. */
+function outputTextOf(output: FunctionCallOutputItem): string {
+  if (typeof output.output === "string") return output.output;
+  return output.output
+    .flatMap((part) =>
+      part.type === "output_text" || part.type === "input_text"
+        ? [(part as { text: string }).text]
+        : [],
+    )
+    .join("");
+}
+
 /** Extracts inspectable nested calls from a `codemode` tool result's `details.calls`. */
 function nestedStepsOf(
   details: Record<string, unknown> | undefined,
@@ -1169,11 +1199,16 @@ function stepsOf(
         : matched.length > 0
           ? ("approved" as const)
           : undefined;
+    // A `codemode` call keeps its id and script on its step from the start, so the step can be opened while it runs.
+    const code = call.name === "codemode" ? codemodeCodeOf(call) : undefined;
     return [
       {
         tool: call.name,
         text: lines[call.call_id] ?? null,
         ...(status && { approval: status }),
+        ...(call.name === "codemode"
+          ? { callId: call.call_id, ...(code ? { code } : {}) }
+          : {}),
       },
     ];
   }
@@ -1403,6 +1438,11 @@ export function layoutThread(
         const output = item as FunctionCallOutputItem;
         const step = calls.get(output.call_id);
         if (step) {
+          // A `codemode` step ends with its script's output and whether it errored.
+          if (step.tool === "codemode") {
+            step.output = outputTextOf(output);
+            step.isError = output.status === "incomplete";
+          }
           const nested = nestedStepsOf(output.details);
           if (nested.length > 0) {
             step.nested = nested;
@@ -1441,6 +1481,22 @@ export function layoutThread(
   }
   fold(until, options.work?.running);
   return rows;
+}
+
+/** The `codemode` step with `callId` among `entries`' work, committed or still live: how the inspector (modal or canvas) finds its call as the run goes on. */
+export function findCodemodeStep(
+  entries: readonly ThreadEntry[],
+  callId: string,
+): WorkStep | undefined {
+  for (const row of layoutThread(entries, {
+    shown: () => false,
+    work: { running: true },
+  })) {
+    if (row.kind !== "work") continue;
+    const step = row.steps.find((candidate) => candidate.callId === callId);
+    if (step) return step;
+  }
+  return undefined;
 }
 
 /** The readable conversation as Markdown, never the agent's private working transcript. */

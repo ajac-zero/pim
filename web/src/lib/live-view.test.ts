@@ -703,6 +703,11 @@ describe("codemode nested calls and Outpost labels", () => {
       expect(work.steps).toHaveLength(1);
       expect(work.steps[0]).toMatchObject({
         tool: "codemode",
+        callId: "cm_1",
+        code: 'await withOutpostContext("MacBook", async (o) => text(await o.shell({ command: "uptime" })))',
+        output: "Script completed\nOutput:\nup 2d",
+        isError: false,
+        ms: 2_500,
         outpost: "MacBook",
         approval: "approved",
         waitedMs: 1_500,
@@ -717,6 +722,79 @@ describe("codemode nested calls and Outpost labels", () => {
         ],
       });
     }
+  });
+
+  const code =
+    'await withOutpostContext("MacBook", async (o) => text(await o.shell({ command: "uptime" })))';
+  const callMsg: V2Message = {
+    id: "2",
+    role: "assistant",
+    parts: [
+      { type: "tool-call", id: "cm_1", name: "codemode", arguments: { code } },
+    ],
+    timestamp: 2_000,
+    stopReason: "toolUse",
+    directReply: true,
+  };
+  const resultMsg = (error: boolean): V2Message => ({
+    id: "3",
+    role: "tool",
+    parts: [
+      {
+        type: "tool-result",
+        id: "cm_1",
+        name: "codemode",
+        content: [
+          {
+            type: "text",
+            text: error
+              ? "Script error:\nboom"
+              : "Script completed\nOutput:\nup 2d",
+          },
+        ],
+        error,
+      },
+    ],
+    timestamp: 4_500,
+  });
+  const onlyStep = (stream: ReturnType<typeof streamOf>) => {
+    const rows = layoutThread([...stream.view.entries, ...stream.view.live], {
+      shown: () => false,
+      work: { running: stream.view.running },
+    });
+    const work = rows.find((row) => row.kind === "work");
+    if (work?.kind !== "work") throw new Error("No work row");
+    return work.steps[0];
+  };
+
+  it("keeps a still-running codemode call's id and script from its partial message", () => {
+    const stream = streamOf([
+      user(1, "check uptime"),
+      { ...callMsg, partial: true },
+    ]);
+    expect(onlyStep(stream)).toMatchObject({
+      tool: "codemode",
+      callId: "cm_1",
+      code,
+      ms: null,
+    });
+    expect(onlyStep(stream)?.output).toBeUndefined();
+  });
+
+  it("marks a failed codemode call's step with its error output", () => {
+    const stream = streamOf([
+      user(1, "check uptime"),
+      callMsg,
+      resultMsg(true),
+    ]);
+    expect(onlyStep(stream)).toMatchObject({
+      tool: "codemode",
+      callId: "cm_1",
+      code,
+      output: "Script error:\nboom",
+      isError: true,
+      ms: 2_500,
+    });
   });
 });
 

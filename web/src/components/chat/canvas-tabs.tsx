@@ -1,19 +1,25 @@
 import { useQuery } from "@tanstack/react-query";
-import { isFilePath, parseComputerAppTab } from "~/lib/canvas";
+import {
+  isFilePath,
+  parseCodemodeTab,
+  parseComputerAppTab,
+} from "~/lib/canvas";
 import { baseName } from "~/lib/files";
 import { artifactQuery, computerAppsQuery } from "~/lib/queries";
 import { cn } from "~/lib/utils";
 
 function TabName({ tab }: { tab: string }) {
   const computerApp = parseComputerAppTab(tab);
+  const codemode = parseCodemodeTab(tab);
   const { data } = useQuery({
     ...artifactQuery(tab),
-    enabled: !isFilePath(tab) && !computerApp,
+    enabled: !isFilePath(tab) && !computerApp && !codemode,
   });
   const { data: apps } = useQuery({
     ...computerAppsQuery(),
     enabled: !!computerApp,
   });
+  if (codemode) return "Codemode";
   if (computerApp) {
     const title = apps?.find((app) => app.id === computerApp.appId)?.title;
     return `${title ?? "…"}${computerApp.document ? ` · ${baseName(computerApp.document)}` : ""}`;

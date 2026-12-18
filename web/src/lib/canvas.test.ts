@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   closeCanvasTab,
+  codemodeTab,
   computerAppTab,
+  isCodemodeTab,
   isOpenUiFileTab,
   openCanvasTab,
+  parseCodemodeTab,
   parseComputerAppTab,
 } from "~/lib/canvas";
 import { previewOf } from "~/lib/files";
@@ -51,6 +54,48 @@ describe("a static computer app in the canvas", () => {
     expect(openCanvasTab({}, tab)).toEqual({ app: tab });
     const search = openCanvasTab({ tabs: ["/workspace/b.ts"] }, tab);
     expect(search).toEqual({ app: tab, tabs: ["/workspace/b.ts", tab] });
+    // The same tab twice is one tab.
+    expect(openCanvasTab(search, tab)).toEqual(search);
+    expect(openCanvasTab(search, "/workspace/b.ts")).toEqual({
+      file: "/workspace/b.ts",
+      tabs: ["/workspace/b.ts", tab],
+    });
+    expect(closeCanvasTab(["/workspace/b.ts", tab], tab)).toEqual({
+      file: "/workspace/b.ts",
+    });
+    expect(closeCanvasTab([tab], tab)).toEqual({});
+  });
+});
+
+describe("a codemode call in the canvas", () => {
+  it("names a tab by the call's id, encoded, and reads it back", () => {
+    const tab = codemodeTab("cm 1/x");
+    expect(tab).toBe("/codemode/cm%201%2Fx");
+    expect(parseCodemodeTab(tab)).toEqual({ callId: "cm 1/x" });
+    expect(parseCodemodeTab(codemodeTab("cm_1"))).toEqual({ callId: "cm_1" });
+    expect(isCodemodeTab(tab)).toBe(true);
+  });
+
+  it("takes no other tab for a codemode call's", () => {
+    for (const other of [
+      "/workspace/a.md",
+      "/computer-apps/a1",
+      "9f1c2d3e-0000-4000-8000-000000000000",
+      "/codemode/",
+      "/codemode/a/b",
+      "/codemode/%E0%A4%A",
+      undefined,
+    ]) {
+      expect(parseCodemodeTab(other), String(other)).toBeNull();
+      expect(isCodemodeTab(other), String(other)).toBe(false);
+    }
+  });
+
+  it("opens beside the files and apps already open, and closes to a neighbor", () => {
+    const tab = codemodeTab("cm_1");
+    expect(openCanvasTab({}, tab)).toEqual({ codemode: tab });
+    const search = openCanvasTab({ tabs: ["/workspace/b.ts"] }, tab);
+    expect(search).toEqual({ codemode: tab, tabs: ["/workspace/b.ts", tab] });
     // The same tab twice is one tab.
     expect(openCanvasTab(search, tab)).toEqual(search);
     expect(openCanvasTab(search, "/workspace/b.ts")).toEqual({

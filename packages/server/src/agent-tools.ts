@@ -102,13 +102,25 @@ function privateAddress(address: string): boolean {
 	return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
 }
 
+/** Whether a host name is reserved for loopback or local/internal networks. */
+function isPrivateHostname(host: string): boolean {
+	const h = host.toLowerCase().replace(/\.+$/, "");
+	return h === "" || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".localdomain") || h.endsWith(".internal") || h.endsWith(".home.arpa");
+}
+
+/** Whether we are running on Cloudflare Workers (workerd), where node:dns is unavailable and the edge fetch runtime enforces public egress. */
+function isCloudflareWorkers(): boolean {
+	return typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
+}
+
 /**
  * The URL, if it is one an agent may fetch: http(s), no credentials, and every address it names on the
- * public internet. An IP literal is checked where it stands, with no DNS at all, so private-range blocking
- * holds on a runtime with no DNS (workerd) too; a name there fails closed rather than unchecked. A caller
- * with its own resolver (a Worker's `fetch` guard) injects it as `lookupHost`.
+ * public internet. IP literals and reserved local hostnames are checked directly on every runtime. On
+ * Node.js, hostnames are also resolved through DNS and checked against private ranges. On Cloudflare
+ * Workers (workerd), userland DNS is unavailable and outbound fetch cannot reach loopback, link-local,
+ * or private networks, so public hostnames pass directly unless a custom `lookupHost` is provided.
  */
-export async function publicUrl(raw: string, lookupHost: HostLookup = nodeLookup): Promise<URL> {
+export async function publicUrl(raw: string, lookupHost?: HostLookup): Promise<URL> {
 	let url: URL;
 	try {
 		url = new URL(raw);
@@ -118,7 +130,13 @@ export async function publicUrl(raw: string, lookupHost: HostLookup = nodeLookup
 	if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Only http and https addresses can be fetched");
 	if (url.username || url.password) throw new Error("An address with credentials in it is refused");
 	const host = url.hostname.replace(/^\[|\]$/g, "");
-	const addresses = isIpLiteral(host) ? [host] : await lookupHost(host);
+	if (isIpLiteral(host)) {
+		if (privateAddress(host)) throw new Error("That address is not on the public internet");
+		return url;
+	}
+	if (isPrivateHostname(host)) throw new Error("That address is not on the public internet");
+	if (!lookupHost && isCloudflareWorkers()) return url;
+	const addresses = await (lookupHost ?? nodeLookup)(host);
 	if (addresses.length === 0 || addresses.some(privateAddress)) throw new Error("That address is not on the public internet");
 	return url;
 }

@@ -154,7 +154,7 @@ describe("legacy static-app provenance backfill (migration 0733)", () => {
 			await admin.query("INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry) VALUES($1,$2,$3,'Legacy','index.html')", [id, ownerId, root]);
 			return id;
 		};
-		const receipt = async (ownerId: string, computerId: string, appId: string, root: string, at: string, variant: "exact" | "echo" | "wrongId" | "error" = "exact") => {
+		const receipt = async (ownerId: string, computerId: string, appId: string, root: string, at: string, variant: "exact" | "echo" | "wrongId" | "error" | "trailing" = "exact") => {
 			const partition = randomUUID();
 			await admin.query("INSERT INTO pim_runtime.partitions(owner_id,partition_id) VALUES($1,$2)", [ownerId, partition]);
 			const result = { id: appId, root, title: "Legacy", entry: "index.html", documentRoot: null, computerId: computerId, link: `/computer-apps/${appId}` };
@@ -163,7 +163,7 @@ describe("legacy static-app provenance backfill (migration 0733)", () => {
 					? `Exit code 0\nstdout:\nhere is a link someone printed: /computer-apps/${appId}`
 					: variant === "wrongId"
 						? `stdout:\n${JSON.stringify({ ok: true, exitCode: 0, result: { ...result, id: randomUUID() } })}`
-						: `Exit code 0\nDirectory: /workspace\nstdout:\n${JSON.stringify({ ok: true, exitCode: 0, result })}`;
+						: `Exit code 0\nDirectory: /workspace\nstdout:\n${JSON.stringify({ ok: true, exitCode: 0, result })}${variant === "trailing" ? "\ntrailing shell chatter after the JSON" : ""}`;
 			await admin.query(
 				"INSERT INTO pim_runtime.external_operations(owner_id,operation_id,partition_id,task_id,tool_name,capability,idempotency_key,state,receipt,created_at) VALUES($1,$2,$3,$4,'outpost_shell',$5,$6,'completed',$7,$8)",
 				[ownerId, `outpost:${computerId}:${partition}:${randomUUID()}`, partition, "t", `outpost:${computerId}`, `k-${randomUUID()}`, JSON.stringify({ summary, isError: variant === "error" }), at],
@@ -186,7 +186,14 @@ describe("legacy static-app provenance backfill (migration 0733)", () => {
 		const onlyDeviceApp = await legacyApp(bobOwner, "/workspace/only-device-app");
 		const pimApp = await legacyApp(bobOwner, "/workspace/pim-app");
 		await admin.query("INSERT INTO pim_app.objects(key,owner_id,purpose,content_type,size,sha256) VALUES($1,$2,'file','text/html',3,$3)", [`${bobOwner}/files/workspace/pim-app/index.html`, bobOwner, "0".repeat(64)]);
-		expect(terminalApp && onlyDeviceApp && pimApp && echoApp && wrongIdApp && errorApp).toBeTruthy();
+		const trailingApp = await legacyApp(adaOwner, "/workspace/trailing-app");
+		await receipt(adaOwner, "dev-1", trailingApp, "/workspace/trailing-app", "2026-02-01T00:00:00Z", "trailing");
+		// A legacy device app with a stray/conflicting file now sitting in Pim at the same root: the receipt, not
+		// file presence, decides — and it binds to the device the receipt proves.
+		const conflictingApp = await legacyApp(adaOwner, "/workspace/conflicting-app");
+		await receipt(adaOwner, "dev-2", conflictingApp, "/workspace/conflicting-app", "2026-02-01T00:00:00Z");
+		await admin.query("INSERT INTO pim_app.objects(key,owner_id,purpose,content_type,size,sha256) VALUES($1,$2,'file','text/html',3,$3)", [`${adaOwner}/files/workspace/conflicting-app/index.html`, adaOwner, "1".repeat(64)]);
+		expect(terminalApp && onlyDeviceApp && pimApp && echoApp && wrongIdApp && errorApp && trailingApp && conflictingApp).toBeTruthy();
 
 		const sql = readFileSync(new URL("../migrations/0733_computer_app_provenance.sql", import.meta.url), "utf8");
 		await admin.query(sql);
@@ -201,8 +208,13 @@ describe("legacy static-app provenance backfill (migration 0733)", () => {
 		expect(bound["/workspace/terminal-app"]).toBeNull();
 		// One current computer row is not proof it is the only device ever: still unbound without a validating receipt.
 		expect(bound["/workspace/only-device-app"]).toBeNull();
-		// Files durably in Pim's objects: proven Pim, bound to Pim ('').
-		expect(bound["/workspace/pim-app"]).toBe("");
+		// A broker-shaped JSON that is not the whole tail of the receipt proves nothing.
+		expect(bound["/workspace/trailing-app"]).toBeNull();
+		// Files in Pim's objects prove files, not origin: a root can exist in several stores, so presence there
+		// never binds a legacy row to Pim. It stays unbound until reopened from a store.
+		expect(bound["/workspace/pim-app"]).toBeNull();
+		// The validated receipt wins over a conflicting Pim file at the same root.
+		expect(bound["/workspace/conflicting-app"]).toBe("dev-2");
 	});
 });
 

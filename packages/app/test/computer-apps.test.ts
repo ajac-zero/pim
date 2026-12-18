@@ -436,6 +436,28 @@ describe("Computer apps in Pim, and bound to an Outpost", () => {
 		expect(await app.computerApps.identity(p, bound)).toBe("legacy-device-code");
 	});
 
+	it("a failed open rolls back its manifest move and legacy bind together: no partial binding", async () => {
+		const { randomUUID: uuid } = await import("node:crypto");
+		// The device answers inspection, but its id is not a computer row of the owner, so the binding trigger refuses mid-transaction.
+		vi.spyOn(app.relay, "acquireTarget").mockImplementation(async () => ({
+			call: async (op: string, args: Record<string, unknown> = {}) => {
+				if (op === "static_list") return { entries: ["index.html", "pim-app.json"].map((name) => ({ name, path: name, type: "file" })) };
+				if (op === "static_read") return { data: Buffer.from(String(args.path) === "pim-app.json" ? JSON.stringify({ id: "mv1", title: "Moved" }) : "<html></html>").toString("base64"), revision: "r" };
+				if (op === "static_identity") return { identity: "x", files: {} };
+				throw new Error("Unexpected " + op);
+			},
+		}) as never);
+		const legacyId = uuid();
+		await app.db.owner(p.ownerId, async (tx) => {
+			await tx.query("INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry,manifest_id,computer_id) VALUES($1,$2,'/workspace/before-move','Legacy','index.html','mv1',NULL)", [legacyId, p.ownerId]);
+		});
+		await expect(app.computerApps.open(p, { root: "/workspace/after-move" }, { computerId: "ghost" })).rejects.toThrow(/not a computer/);
+		// Neither the manifest move nor the bind survived the failed transaction, and the row is still provably unbound.
+		const row = (await app.computerApps.get(p, legacyId))!;
+		expect(row.root).toBe("/workspace/before-move");
+		expect(row.computerId).toBeNull();
+	});
+
 	it("needs only the files' permissions, not a computer's: reading lists, writing opens", async () => {
 		unavailable();
 		await files().write("/workspace/offline/scoped/index.html", Buffer.from("x"));

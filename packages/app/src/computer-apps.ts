@@ -201,51 +201,39 @@ export class ComputerApps {
 				"App assets and documents must use separate directories",
 			);
 		// The store this open names: '' for Pim, the bound Outpost's id for its. Registration is scoped by it below.
+		// Manifest move, legacy bind and the upsert are one transaction: a failure later in the open leaves no
+		// partial move or binding behind, and a resolved row's store is never changed by another store's open.
 		const storeId = bound?.computerId ?? "";
-		if (info.manifestId)
-			await this.db.owner(p.ownerId, async (tx) => {
+		const row = await this.db.owner(p.ownerId, async (tx) => {
+			if (info.manifestId)
 				await tx.query(
 					"UPDATE pim_app.computer_apps SET root=$2 WHERE manifest_id=$1 AND COALESCE(computer_id,'')=$3 AND root<>$2",
 					[info.manifestId, info.root, storeId],
 				);
-			});
-		// An unbound legacy registration at this root takes the store a bound open proves it lives in, keeping its id and
-		// link; a Pim open binds the same row itself, through the store key below. Bound rows of other stores are untouched.
-		if (bound)
-			await this.db.owner(p.ownerId, async (tx) => {
+			// An unbound legacy registration at this root takes the store a bound open proves it lives in, keeping its id and
+			// link; a Pim open binds the same row itself, through the store key on the upsert. Bound rows of other stores
+			// are untouched, and a resolved row's store is never rewritten here.
+			if (bound)
 				await tx.query(
 					"UPDATE pim_app.computer_apps SET computer_id=$2 WHERE root=$1 AND computer_id IS NULL AND NOT EXISTS (SELECT 1 FROM pim_app.computer_apps x WHERE x.root=$1 AND x.computer_id=$2)",
 					[info.root, bound.computerId],
 				);
-			});
-		// An unbound legacy registration at this root takes the store a bound open proves it lives in, keeping its id and
-		// link; a Pim open binds the same row itself, through the store key below. Bound rows of other stores are untouched.
-		if (bound)
-			await this.db.owner(p.ownerId, async (tx) => {
+			return (
 				await tx.query(
-					"UPDATE pim_app.computer_apps SET computer_id=$2 WHERE root=$1 AND computer_id IS NULL AND NOT EXISTS (SELECT 1 FROM pim_app.computer_apps x WHERE x.root=$1 AND x.computer_id=$2)",
-					[info.root, bound.computerId],
-				);
-			});
-		const row = await this.db.owner(
-			p.ownerId,
-			async (tx) =>
-				(
-					await tx.query(
-						`INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry,document_root,manifest_id,computer_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(owner_id,(COALESCE(computer_id,'')),root) DO UPDATE SET manifest_id=excluded.manifest_id, title=excluded.title, entry=excluded.entry, document_root=COALESCE(excluded.document_root,computer_apps.document_root), computer_id=excluded.computer_id RETURNING ${columns}`,
-						[
-							randomUUID(),
-							p.ownerId,
-							info.root,
-							info.title,
-							info.entry,
-							documentRoot,
-							info.manifestId ?? null,
-							storeId,
-						],
-					)
-				).rows[0],
-		);
+					`INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry,document_root,manifest_id,computer_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(owner_id,(COALESCE(computer_id,'')),root) DO UPDATE SET manifest_id=excluded.manifest_id, title=excluded.title, entry=excluded.entry, document_root=COALESCE(excluded.document_root,computer_apps.document_root), computer_id=excluded.computer_id RETURNING ${columns}`,
+					[
+						randomUUID(),
+						p.ownerId,
+						info.root,
+						info.title,
+						info.entry,
+						documentRoot,
+						info.manifestId ?? null,
+						storeId,
+					],
+				)
+			).rows[0];
+		});
 		const app = this.view(row);
 		if (args.document) {
 			this.documentPath(app, args.document);

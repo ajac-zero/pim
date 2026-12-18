@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   closeCanvasTab,
+  codemodeReplTab,
   codemodeTab,
   computerAppTab,
+  isCodemodeReplTab,
   isCodemodeTab,
   isOpenUiFileTab,
   openCanvasTab,
@@ -84,6 +86,7 @@ describe("a codemode call in the canvas", () => {
       "/codemode/",
       "/codemode/a/b",
       "/codemode/%E0%A4%A",
+      "/codemode/repl",
       undefined,
     ]) {
       expect(parseCodemodeTab(other), String(other)).toBeNull();
@@ -102,6 +105,36 @@ describe("a codemode call in the canvas", () => {
       file: "/workspace/b.ts",
       tabs: ["/workspace/b.ts", tab],
     });
+    expect(closeCanvasTab(["/workspace/b.ts", tab], tab)).toEqual({
+      file: "/workspace/b.ts",
+    });
+    expect(closeCanvasTab([tab], tab)).toEqual({});
+  });
+});
+
+describe("the codemode REPL in the canvas", () => {
+  it("is one tab per chat, and no codemode call's tab", () => {
+    const tab = codemodeReplTab();
+    expect(tab).toBe("/codemode/repl");
+    expect(isCodemodeReplTab(tab)).toBe(true);
+    expect(isCodemodeReplTab(codemodeTab("cm_1"))).toBe(false);
+    expect(isCodemodeReplTab("/codemode/repl/extra")).toBe(false);
+    expect(parseCodemodeTab(tab)).toBeNull();
+    expect(isCodemodeTab(tab)).toBe(false);
+  });
+
+  it("opens and closes beside the files and calls already open, under the codemode search", () => {
+    const tab = codemodeReplTab();
+    expect(openCanvasTab({}, tab)).toEqual({ codemode: tab });
+    const search = openCanvasTab(
+      { tabs: ["/workspace/b.ts", codemodeTab("cm_1")] },
+      tab,
+    );
+    expect(search).toEqual({
+      codemode: tab,
+      tabs: ["/workspace/b.ts", codemodeTab("cm_1"), tab],
+    });
+    expect(openCanvasTab(search, tab)).toEqual(search);
     expect(closeCanvasTab(["/workspace/b.ts", tab], tab)).toEqual({
       file: "/workspace/b.ts",
     });

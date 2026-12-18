@@ -51,13 +51,14 @@ export function codemodeTab(callId: string): string {
   return `${CODEMODE_TAB}${encodeURIComponent(callId)}`;
 }
 
-/** The call a tab names, or null when it is not the tab of a `codemode` call. */
+/** The call a tab names, or null when it is not the tab of a `codemode` call. The REPL's tab is not a call's, though it shares the prefix. */
 export function parseCodemodeTab(tab: unknown): { callId: string } | null {
   if (typeof tab !== "string" || !tab.startsWith(CODEMODE_TAB)) return null;
   const match = /^\/codemode\/([^/?#]+)$/.exec(tab);
   if (!match?.[1]) return null;
   try {
-    return { callId: decodeURIComponent(match[1]) };
+    const callId = decodeURIComponent(match[1]);
+    return callId === "repl" ? null : { callId };
   } catch {
     return null;
   }
@@ -65,6 +66,14 @@ export function parseCodemodeTab(tab: unknown): { callId: string } | null {
 
 export const isCodemodeTab = (tab: unknown): tab is string =>
   parseCodemodeTab(tab) !== null;
+
+/** The tab of a chat's interactive codemode REPL: one per chat, not per call. */
+export function codemodeReplTab(): string {
+  return `${CODEMODE_TAB}repl`;
+}
+
+export const isCodemodeReplTab = (tab: unknown): tab is string =>
+  tab === codemodeReplTab();
 
 /** The canvas showing `tab`, with the tabs already open and `tab` among them. */
 export function openCanvasTab(
@@ -79,7 +88,7 @@ export function openCanvasTab(
     ? { file: tab, ...rest }
     : isComputerAppTab(tab)
       ? { app: tab, ...rest }
-      : isCodemodeTab(tab)
+      : isCodemodeTab(tab) || isCodemodeReplTab(tab)
         ? { codemode: tab, ...rest }
         : { artifact: tab, ...(v && { v }), ...rest };
 }

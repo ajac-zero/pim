@@ -14,6 +14,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { ArtifactCard, artifactReference } from "~/components/artifact";
+import type { CodemodeReplRequest } from "~/components/chat/codemode-dialog";
 import {
   AssistantMessage,
   EMPTY_IMAGES,
@@ -363,6 +364,7 @@ export const Thread = memo(function Thread({
   composerCardHeight,
   footer,
   onOpenCodemode,
+  onOpenCodemodeRepl,
 }: {
   sessionId: string;
   /** Whether `view` is current, rather than the chat as it was last left. */
@@ -385,6 +387,8 @@ export const Thread = memo(function Thread({
   footer?: ReactNode;
   /** Opens a `codemode` call in the canvas beside the chat, by call id. */
   onOpenCodemode?: (callId: string) => void;
+  /** Opens the chat's REPL from a codemode inspector, optionally running its script there. */
+  onOpenCodemodeRepl?: (request: CodemodeReplRequest) => void;
 }) {
   const { t } = useI18n();
   const terminal = useTerminal(sessionId, view.running, !visit);
@@ -948,6 +952,7 @@ export const Thread = memo(function Thread({
           apps={toolApps}
           stateKey={row.key}
           onOpenCodemode={onOpenCodemode}
+          onOpenCodemodeRepl={onOpenCodemodeRepl}
         />
       );
     }

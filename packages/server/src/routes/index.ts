@@ -14,7 +14,7 @@ import { bootRoutes } from "./boot.ts";
 import { modelRoutes } from "./model.ts";
 import { computerRoutes } from "./computer.ts";
 import { connectorRoutes } from "../connector-routes.ts";
-import { chatRoutes } from "./chat.ts";
+import { chatRoutesFor } from "./chat.ts";
 import { apiClientRoutes } from "./api-clients.ts";
 import { diagnosticsRoutes } from "./diagnostics.ts";
 import { usageRoutes } from "./usage.ts";
@@ -73,7 +73,7 @@ export const webCompatRoutesFor = (env: Record<string, string | undefined>): Rou
 	...filesOverBoth(managedComputerRoutes(computerRoutes()), fileRoutes()),
 	...bridgeRoutes(env),
 	...adminCompatRoutesFor(env),
-	...chatRoutes,
+	...chatRoutesFor(env),
 	...usageRoutes(),
 	...apiClientRoutes(),
 	...diagnosticsRoutes(env),

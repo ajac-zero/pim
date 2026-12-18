@@ -1,5 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
+import { Terminal } from "~/components/icons";
 import {
+  isCodemodeReplTab,
   isFilePath,
   parseCodemodeTab,
   parseComputerAppTab,
@@ -9,16 +11,18 @@ import { artifactQuery, computerAppsQuery } from "~/lib/queries";
 import { cn } from "~/lib/utils";
 
 function TabName({ tab }: { tab: string }) {
+  const repl = isCodemodeReplTab(tab);
   const computerApp = parseComputerAppTab(tab);
   const codemode = parseCodemodeTab(tab);
   const { data } = useQuery({
     ...artifactQuery(tab),
-    enabled: !isFilePath(tab) && !computerApp && !codemode,
+    enabled: !repl && !isFilePath(tab) && !computerApp && !codemode,
   });
   const { data: apps } = useQuery({
     ...computerAppsQuery(),
     enabled: !!computerApp,
   });
+  if (repl) return "REPL";
   if (codemode) return "Codemode";
   if (computerApp) {
     const title = apps?.find((app) => app.id === computerApp.appId)?.title;
@@ -55,13 +59,18 @@ export function CanvasTabs({
           }
           onClick={() => onSelect(tab)}
           className={cn(
-            "h-12 max-w-48 shrink-0 truncate border-b-2 px-3 pt-0.5 text-sm",
+            "inline-flex h-12 max-w-48 shrink-0 items-center gap-1.5 truncate border-b-2 px-3 pt-0.5 text-sm",
             tab === active
               ? "border-foreground font-medium"
               : "border-transparent text-muted-foreground hover:text-foreground",
           )}
         >
-          <TabName tab={tab} />
+          {isCodemodeReplTab(tab) && (
+            <Terminal className="size-3.5 shrink-0" aria-hidden />
+          )}
+          <span className="truncate">
+            <TabName tab={tab} />
+          </span>
         </button>
       ))}
     </div>

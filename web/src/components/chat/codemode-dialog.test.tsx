@@ -154,6 +154,44 @@ describe("the inspector in the canvas", () => {
     expect(screen.getByText(/no longer in this chat/)).toBeTruthy();
   });
 
+  it("opens the chat's REPL and runs its script there", () => {
+    const onOpenRepl = vi.fn();
+    const onRunInRepl = vi.fn();
+    render(
+      <CodemodeInspector
+        variant="canvas"
+        step={completed}
+        onOpenRepl={onOpenRepl}
+        onRunInRepl={onRunInRepl}
+      />,
+      { wrapper: Wrapper },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open REPL" }));
+    expect(onOpenRepl).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Run in REPL" }));
+    expect(onRunInRepl).toHaveBeenCalledWith(code);
+  });
+
+  it("hands a REPL request from the dialog to the canvas, closing the dialog", async () => {
+    const onOpenRepl = vi.fn();
+    const onOpenChange = vi.fn();
+    render(
+      <CodemodeDialog
+        step={completed}
+        open
+        onOpenChange={onOpenChange}
+        onOpenRepl={onOpenRepl}
+      />,
+      { wrapper: Wrapper },
+    );
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getByRole("button", { name: "Run in REPL" }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onOpenRepl).toHaveBeenCalledWith({ code, run: true });
+    fireEvent.click(screen.getByRole("button", { name: "Open REPL" }));
+    expect(onOpenRepl).toHaveBeenCalledWith({});
+  });
+
   it("opens the dialog on a step alone, without a canvas to promote into", async () => {
     render(<CodemodeDialog step={completed} open onOpenChange={() => {}} />, {
       wrapper: Wrapper,

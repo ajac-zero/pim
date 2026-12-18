@@ -16,7 +16,10 @@ import {
 import { toast } from "sonner";
 import { AgentIcon } from "~/components/agent-icon";
 import { AppIcon } from "~/components/app-icon";
-import { CodemodeDialog } from "~/components/chat/codemode-dialog";
+import {
+  CodemodeDialog,
+  type CodemodeReplRequest,
+} from "~/components/chat/codemode-dialog";
 import { imageContent } from "~/components/chat/composer";
 import { Markdown } from "~/components/chat/markdown-lazy";
 import { ReplyImages } from "~/components/chat/reply-blocks";
@@ -1538,6 +1541,7 @@ export const WorkedSteps = memo(function WorkedSteps({
   apps,
   stateKey,
   onOpenCodemode,
+  onOpenCodemodeRepl,
 }: {
   steps: WorkStep[];
   ms: number | null;
@@ -1549,6 +1553,8 @@ export const WorkedSteps = memo(function WorkedSteps({
   stateKey?: string;
   /** Opens a `codemode` call's inspector in the chat's canvas; absent, its step opens only the dialog. */
   onOpenCodemode?: (callId: string) => void;
+  /** Opens the chat's REPL from the inspector dialog, optionally running the call's script there. */
+  onOpenCodemodeRepl?: (request: CodemodeReplRequest) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = usePersistedFlag(
@@ -1676,6 +1682,7 @@ export const WorkedSteps = memo(function WorkedSteps({
         if (!next) setInspectCallId(null);
       }}
       {...(onOpenCodemode && { onOpenInCanvas: onOpenCodemode })}
+      {...(onOpenCodemodeRepl && { onOpenRepl: onOpenCodemodeRepl })}
     />
   );
   if (live) {

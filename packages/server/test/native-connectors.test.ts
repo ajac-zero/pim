@@ -212,7 +212,8 @@ real("native and OAuth connectors", () => {
 
 	it("offers the popular servers always, a native connector once the deployment's OAuth client is set, and Google Workspace's once the admin's client is", async () => {
 		const refs = async () => (await directory()).map((a) => a.ref);
-		expect(await refs()).toEqual(expect.arrayContaining(["pim.apps/linear", "spotify/spotify"]));
+		expect(await refs()).toEqual(expect.arrayContaining(["pim.apps/linear", "pim.apps/monid", "spotify/spotify"]));
+		expect((await directory()).find((a) => a.ref === "pim.apps/monid")).toMatchObject({ name: "Monid", url: "https://mcp.monid.ai/v1" });
 		// GitHub's server and Google's take no registration, so they are offered only with the admin's OAuth app. Gmail and Drive are no longer Pim's own.
 		const google = ["gmail", "google-calendar", "google-chat", "google-contacts", "google-docs", "google-drive", "google-sheets", "google-slides", "google-tasks"].map((id) => `pim.apps/${id}`);
 		for (const ref of ["pim.apps/github", "google/gmail", "google/drive", ...google]) expect(await refs()).not.toContain(ref);

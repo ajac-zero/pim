@@ -306,6 +306,7 @@ export async function prepareCheckout(
 	handle: ComputeHandle,
 	restore?: AutosaveRestorePlan | (() => Promise<AutosaveRestorePlan | null>) | null,
 ): Promise<void> {
+	const attemptStartedAt = Date.now();
 	const url = await refreshGitCredentials(d, thread, handle);
 	const ws = await resolveComputeForHandle(d.compute, handle)!.workspace!(handle);
 	const root = workspaceRoot(ws);
@@ -317,7 +318,7 @@ export async function prepareCheckout(
 	// that itself fails changes nothing, and no successful clone pays for one.
 	const probeBroker = async (): Promise<CheckoutDiagnostic | null> => {
 		try {
-			const r = await d.compute.exec(handle, ["node", `${workspaceGitAuthDir(root)}/helper.mjs`, "diagnostic"], { cwd: root, timeoutMs: 30_000 });
+			const r = await d.compute.exec(handle, ["node", `${workspaceGitAuthDir(root)}/helper.mjs`, "diagnostic", String(attemptStartedAt)], { cwd: root, timeoutMs: 30_000 });
 			if (r.code !== 0) return null;
 			return validateDiagnostic(JSON.parse(r.stdout.trim()));
 		} catch {

@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { ProviderGitError } from "@pim/coding/git-broker/provider";
 import { type Actor } from "../authz";
-import { type CheckoutStage, diagnosticFromError } from "../checkout-diagnostics";
+import { type CheckoutStage, diagnosticFromError, errorFingerprint } from "../checkout-diagnostics";
 import { ForgeError, httpStatus } from "../errors";
 
 /** Who is calling. The host (Gate) owns sessions and tokens; Forge only asks. `via` tells a browser session from an API token: admin routes refuse tokens. */
@@ -33,10 +33,12 @@ export function errorResponse(error: unknown, ctx: ErrorContext = {}): Response 
 	if (code === "forbidden") return json(403, { error: (error as Error).message, code: "forbidden", ...extra });
 	if (code === "capability_unavailable") return json(503, { error: (error as Error).message, code: "unavailable", ...extra });
 	// An unknown error is never described from its own text, which may carry a credential or a
-	// body: the log keeps only the diagnostic's safe facts (stage, code, correlation reference),
-	// and the caller is told that reference so the failure can be found in the logs.
+	// body: the log keeps the diagnostic's safe facts (stage, code, correlation reference) plus
+	// an allowlisted fingerprint (exception and cause types, errno codes, stack locations), so
+	// one failure can be told from another in the logs, and the caller is told that reference.
 	const diagnostic = diagnosticFromError(error, { stage: ctx.stage, repo: ctx.repo, correlationId });
-	console.warn(JSON.stringify({ event: "pim.forge.http_error", correlationId, stage: diagnostic.stage, code: diagnostic.code, repo: diagnostic.repo ?? null, errorName: error instanceof Error && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(error.name) ? error.name : null }));
+	const fingerprint = errorFingerprint(error);
+	console.warn(JSON.stringify({ event: "pim.forge.http_error", correlationId, stage: diagnostic.stage, code: diagnostic.code, repo: diagnostic.repo ?? null, errorName: fingerprint.name, errorCode: fingerprint.code, causes: fingerprint.causes, frames: fingerprint.frames }));
 	// A classified diagnostic (a credential mint that was refused, an unconfigured App) keeps
 	// its code and true stage in the body; a genuinely unknown error stays the generic internal.
 	return json(500, { error: "Something went wrong", code: diagnostic.code, ...extra, stage: diagnostic.stage });

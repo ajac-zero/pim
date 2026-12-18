@@ -42,6 +42,8 @@ export type CheckoutDiagnostic = {
 	/** Correlates this failure with the broker's and Forge's logs; safe to quote when reporting it. */
 	readonly correlationId?: string;
 	readonly requestId?: string;
+	/** When the broker recorded this failure (epoch ms); a probe only accepts one from its own attempt. */
+	readonly at?: number;
 };
 
 const MAX_MESSAGE = 240;
@@ -104,10 +106,17 @@ const httpStatusOf = (text: string): number | undefined => {
 
 /** What git's own words say failed, classified once: a full disk or a refused login is never dressed up as a network failure, and neither is retried blindly. */
 export function classifyGitFailure(text: string, stageHint?: CheckoutStage): GitFailureClass {
-	const said = sanitizeDiagnosticText(text, 600);
+	// Classified from the tail: a clone's progress output can run to thousands of lines before
+	// the fatal line, and only the end says what failed. The first (partial) line of the tail is
+	// dropped so a token cut by the slice cannot leak a fragment the redactor cannot recognize.
+	let tail = text.slice(-4000);
+	const firstBreak = tail.indexOf("\n");
+	if (firstBreak >= 0) tail = tail.slice(firstBreak + 1);
+	const said = sanitizeDiagnosticText(tail, 8000).slice(-2000);
 	if (/\bENOSPC\b|no space left on device/i.test(said)) return { code: "disk_full", stage: "local_write", retryable: false };
 	if (/\bEDQUOT\b|disk quota exceeded/i.test(said)) return { code: "disk_quota", stage: "local_write", retryable: false };
 	if (/\bEACCES\b|\bEPERM\b/i.test(said)) return { code: "permission_denied", stage: stageHint ?? "local_write", retryable: false };
+	if (/\bEIO\b|input\/output error/i.test(said)) return { code: "local_io_error", stage: stageHint ?? "local_write", retryable: null };
 	const status = httpStatusOf(said);
 	if (status !== undefined) return { code: codeForStatus(status), stage: stageHint ?? "broker", retryable: retryableForStatus(status), upstreamStatus: status };
 	if (/permission denied/i.test(said)) return { code: "permission_denied", stage: stageHint ?? "local_write", retryable: false };
@@ -207,8 +216,17 @@ export function diagnosticFromError(error: unknown, ctx: DiagnosticContext = {})
 		const message = error instanceof Error ? sanitizeDiagnosticText(error.message) : "";
 		return { ...common, stage: ctx.stage ?? "broker", code: codeForStatus(status), message: message || `HTTP ${status}`, retryable: retryableForStatus(status), upstreamStatus: status };
 	}
+	// A local I/O errno is never a network failure, whatever stage asked: it keeps the caller's
+	// stage (a restore's, a local write's) instead of being dressed up as an unreachable host.
+	if (errno === "EIO" || errno === "ENOENT") {
+		return { ...common, stage: ctx.stage && ctx.stage !== "unknown" ? ctx.stage : "local_write", code: "local_io_error", message: `Local I/O error (${errno})`, retryable: errno === "ENOENT" ? false : null };
+	}
 	if (errno !== undefined) return { ...common, stage: ctx.stage ?? "unknown", code: "network_unreachable", message: `The git host couldn't be reached (${errno})`, retryable: true };
 	if (error instanceof TypeError && /fetch failed/i.test(error.message)) return { ...common, stage: ctx.stage ?? "advertisement", code: "network_unreachable", message: "The git host couldn't be reached", retryable: true };
+	// `fetch` called with the wrong receiver (as a method on some other object) throws this in
+	// runtimes that brand-check it: a code defect, named canonically so it can be told apart
+	// from a mint or signing failure without copying the exception's text.
+	if (error instanceof TypeError && /illegal invocation/i.test(error.message)) return { ...common, stage: ctx.stage ?? "unknown", code: "fetch_receiver_error", message: "fetch was called with the wrong receiver", retryable: false };
 	// A plain error carrying its own code as a `code: message` prefix (the shape preparation
 	// failures have always used) keeps both, sanitized; anything else stays generic, its text
 	// never copied.
@@ -217,6 +235,32 @@ export function diagnosticFromError(error: unknown, ctx: DiagnosticContext = {})
 		if (prefixed) return { ...common, stage: ctx.stage ?? "unknown", code: prefixed[1]!, message: sanitizeDiagnosticText(prefixed[2]), retryable: retryableForStatus((error as { status?: unknown }).status as number | undefined) };
 	}
 	return { ...common, stage: ctx.stage ?? "unknown", code: "internal", message: "Something went wrong", retryable: null };
+}
+
+/** The operator-side fingerprint of an unknown error: exception and cause types, allowlisted errno codes and the first stack frame locations. No messages, arguments or bodies, at any depth. */
+export type ErrorFingerprint = { readonly name: string | null; readonly code: string | null; readonly causes: readonly { readonly name: string | null; readonly code: string | null }[]; readonly frames: readonly string[] };
+
+const cleanName = (value: unknown): string | null => (typeof value === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(value) ? value : null);
+
+/** `error`'s safe fingerprint for a log line: enough to tell a receiver defect from a signing failure from a network one, nothing that could carry a secret. */
+export function errorFingerprint(error: unknown): ErrorFingerprint {
+	const causes: { name: string | null; code: string | null }[] = [];
+	let cursor = (error as { cause?: unknown } | null)?.cause;
+	while (cursor && causes.length < 3) {
+		causes.push({ name: cursor instanceof Error ? cleanName(cursor.name) : null, code: errnoOf(cursor) ?? null });
+		cursor = (cursor as { cause?: unknown }).cause;
+	}
+	const frames: string[] = [];
+	const stack = error instanceof Error && typeof error.stack === "string" ? error.stack : "";
+	for (const line of stack.split("\n")) {
+		const m = /^\s*at\s+(?:async\s+)?(?:(.+?)\s+\()?(\S+:\d+:\d+)\)?\s*$/.exec(line);
+		if (!m) continue;
+		const fn = m[1] && /^[A-Za-z0-9_.$<>[\]-]{1,64}$/.test(m[1]) ? m[1] : "?";
+		const loc = m[2]!.length <= 200 && !m[2]!.includes(" ") ? m[2]! : null;
+		if (loc) frames.push(`${fn}@${loc}`);
+		if (frames.length >= 3) break;
+	}
+	return { name: error instanceof Error ? cleanName(error.name) : null, code: errnoOf(error) ?? null, causes, frames };
 }
 
 const STAGES = new Set<string>(["credentials", "advertisement", "pack", "broker", "local_write", "local_checkout", "restore", "unknown"]);
@@ -243,6 +287,7 @@ export function validateDiagnostic(value: unknown): CheckoutDiagnostic | null {
 		category: typeof v.category === "string" && /^[a-z_]{1,32}$/.test(v.category) ? v.category : undefined,
 		correlationId: cleanId(v.correlationId),
 		requestId: cleanId(v.requestId),
+		at: typeof v.at === "number" && Number.isFinite(v.at) && v.at >= 0 ? v.at : undefined,
 	};
 }
 

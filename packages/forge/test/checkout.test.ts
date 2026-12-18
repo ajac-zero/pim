@@ -5,7 +5,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { CheckoutError, classifyGitFailure } from "../src/checkout-diagnostics";
+import { GitHubAppError } from "@pim/coding/git-broker/github-app";
+import { CheckoutError, classifyGitFailure, diagnosticFromError } from "../src/checkout-diagnostics";
 import { ForgeError } from "../src/errors";
 import { gitRateLimited, prepareCheckout, refreshGitCredentials } from "../src/git-checkout";
 import type { ComputeHandle, ComputeProvider } from "../src/compute";
@@ -102,6 +103,20 @@ describe("the sandbox's checkout through the broker", () => {
 		// The classification itself: ENOSPC wins over any HTTP status in the same breath.
 		expect(classifyGitFailure("error: RPC failed; HTTP 502\nfatal: No space left on device")).toMatchObject({ code: "disk_full", stage: "local_write", retryable: false });
 		expect(classifyGitFailure("fatal: Disk quota exceeded")).toMatchObject({ code: "disk_quota", stage: "local_write", retryable: false });
+		// The fatal line is classified from the tail, however much progress preceded it.
+		const progress = Array.from({ length: 400 }, (_, i) => `Receiving objects: ${i}% (attempting) remote: counting objects`).join("\n");
+		expect(classifyGitFailure(`${progress}\nfatal: No space left on device`)).toMatchObject({ code: "disk_full", stage: "local_write", retryable: false });
+		expect(classifyGitFailure(`${progress}\nerror: RPC failed; HTTP 503`)).toMatchObject({ code: "upstream_unavailable", retryable: true });
+		// Local I/O errnos keep their stage and are never relabeled a network failure.
+		const eio = Object.assign(new Error("read failed"), { code: "EIO" });
+		expect(diagnosticFromError(eio, { stage: "local_write" })).toMatchObject({ stage: "local_write", code: "local_io_error" });
+		const enoent = Object.assign(new Error("missing bundle"), { code: "ENOENT" });
+		expect(diagnosticFromError(enoent, { stage: "restore" })).toMatchObject({ stage: "restore", code: "local_io_error", retryable: false });
+		const refused = Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" });
+		expect(diagnosticFromError(refused, { stage: "advertisement" })).toMatchObject({ stage: "advertisement", code: "network_unreachable", retryable: true });
+		// A fetch receiver defect and a signing failure are told apart, both without copying text.
+		expect(diagnosticFromError(new TypeError("Illegal invocation"))).toMatchObject({ code: "fetch_receiver_error", retryable: false });
+		expect(diagnosticFromError(new GitHubAppError("PIM_GITHUB_APP_PRIVATE_KEY isn't an RSA private key in PEM", null))).toMatchObject({ stage: "credentials", code: "credential_mint_failed", retryable: false });
 		expect(gitRateLimited("fatal: No space left on device (ENOSPC)")).toBe(false);
 		expect(gitRateLimited("error: RPC failed; HTTP 503")).toBe(true);
 		expect(gitRateLimited("fatal: unable to access: The requested URL returned error: 403")).toBe(false);

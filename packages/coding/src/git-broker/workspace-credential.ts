@@ -113,7 +113,8 @@ if (mode === "get") {
  // After a failed clone, prints the broker's bounded diagnostic for this workspace's own last
  // failure and nothing else. Any failure here prints nothing: the clone's own error stands.
  try {
-  const answer = JSON.parse(await post(state.url, "/diagnostic", await renew(state)));
+  const since = Number(process.argv[4]) || 0;
+  const answer = JSON.parse(await post(state.url, "/diagnostic", await renew(state), since > 0 ? { since } : undefined));
   if (answer && typeof answer.diagnostic === "object" && answer.diagnostic !== null) process.stdout.write(JSON.stringify(answer.diagnostic).slice(0, 4096));
  } catch {}
 } else {

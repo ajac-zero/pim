@@ -654,7 +654,7 @@ describe("git broker over smart HTTP", () => {
 		const t = await thread();
 		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
 		const canary = "CANARY" + "upstreambody";
-		const failing = await serve(gitBroker({
+		const deps = {
 			credentials: s.credentials,
 			store: s.store,
 			git: s.git,
@@ -662,7 +662,8 @@ describe("git broker over smart HTTP", () => {
 			fetch: async () => new Response(`${canary} Authorization: Basic ${canary}`, { status: 502, headers: { "content-type": "text/html" } }),
 			sleep: async () => {},
 			random: () => 0,
-		}));
+		};
+		const failing = await serve(gitBroker(deps));
 		try {
 			const base = `${failing.url}/api/coding/git/acme/app.git`;
 			// The real git client fails, as it did before; what it can no longer do is lose why.
@@ -682,21 +683,35 @@ describe("git broker over smart HTTP", () => {
 			const other = await thread();
 			const theirs = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${s.credentials.gitToken(other, { repo: "acme/app", scope: "push" })}` } });
 			expect(((await theirs.json()) as { diagnostic: unknown }).diagnostic).toBeNull();
-		} finally {
+			// The diagnostic lives in the thread's store, not the handler: a rebuilt handler
+			// over the same store answers the same probe with the same reference.
 			await failing.stop();
+			const rebuilt = await serve(gitBroker(deps));
+			try {
+				const again = await fetch(`${rebuilt.url}/api/coding/git/acme/app.git/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}`, "content-type": "application/json" }, body: JSON.stringify({ since: 0 }) });
+				expect(((await again.json()) as { diagnostic: Record<string, unknown> | null }).diagnostic).toMatchObject({ correlationId: body.correlationId, code: "upstream_unavailable" });
+				// A probe from a later attempt does not inherit the earlier attempt's failure.
+				const later = await fetch(`${rebuilt.url}/api/coding/git/acme/app.git/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}`, "content-type": "application/json" }, body: JSON.stringify({ since: Date.now() + 60_000 }) });
+				expect(((await later.json()) as { diagnostic: unknown }).diagnostic).toBeNull();
+			} finally {
+				await rebuilt.stop();
+			}
+		} finally {
+			await failing.stop().catch(() => {});
 		}
 	});
 
 	it("names a failed GitHub App token mint as credential acquisition, not a bare 502, for a private repository", async () => {
 		const t = await thread();
 		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
-		let mode: "refused" | "unconfigured" = "refused";
+		let mode: "refused" | "unconfigured" | "unreachable" = "refused";
 		const failing = await serve(gitBroker({
 			credentials: s.credentials,
 			store: s.store,
 			git: s.git,
 			upstream: async () => {
 				if (mode === "refused") throw new GitHubAppError("GitHub answered HTTP 401 when asked for a token for acme/app", 401);
+				if (mode === "unreachable") throw new TypeError("fetch failed");
 				throw new GitBrokerNotConfiguredError("Set PIM_GITHUB_APP_PRIVATE_KEY too.");
 			},
 		}));
@@ -718,6 +733,14 @@ describe("git broker over smart HTTP", () => {
 			await unconfigured.text();
 			const again = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}` } });
 			expect(((await again.json()) as { diagnostic: Record<string, unknown> | null }).diagnostic).toMatchObject({ stage: "credentials", code: "git_app_not_configured", retryable: false });
+			// A credential failure that is no classified mint error still lands on the
+			// credential stage, because resolving the remote is resolving its credential.
+			mode = "unreachable";
+			const unreachable = await fetch(`${base}/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${push}` } });
+			expect(unreachable.status).toBe(502);
+			await unreachable.text();
+			const third = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}` } });
+			expect(((await third.json()) as { diagnostic: Record<string, unknown> | null }).diagnostic).toMatchObject({ stage: "credentials", code: "network_unreachable", retryable: true });
 		} finally {
 			await failing.stop();
 		}

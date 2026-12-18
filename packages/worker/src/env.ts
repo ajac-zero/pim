@@ -12,6 +12,8 @@ export interface WorkerEnv {
 	readonly LIVE_RELAY?: WorkerDONamespace;
 	readonly MAINTENANCE?: WorkerDONamespace;
 	readonly RUNNER?: WorkerDONamespace;
+	/** The per-owner sandboxd containers (`sandboxd:<ownerId>` shards of `SandboxdContainerDO`); the self-contained codemode path when `PIM_SANDBOXD_URL` is unset. */
+	readonly SANDBOXD?: WorkerDONamespace;
 	readonly OBJECTS?: R2BucketLike;
 	readonly DB?: HyperdriveLike;
 	/** This Worker itself, as a service binding: how a Durable Object reaches the Gate isolate's sayings endpoint. */

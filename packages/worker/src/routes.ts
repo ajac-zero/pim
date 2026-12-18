@@ -11,6 +11,7 @@ import { fileRoutes } from "@pim/server/routes/chat-files";
 import { bridgeRoutes } from "@pim/server/routes/app-bridge";
 import { adminCompatRoutesFor } from "@pim/server/routes/admin";
 import { chatRoutesFor } from "@pim/server/routes/chat";
+import type { SandboxdDONamespaceLike } from "@pim/server/codemode/sandboxd-client";
 import { usageRoutes } from "@pim/server/routes/usage";
 import { apiClientRoutes } from "@pim/server/routes/api-clients";
 
@@ -22,7 +23,7 @@ import { apiClientRoutes } from "@pim/server/routes/api-clients";
  * models, connectors, workspace files, admin, circles/guests, notifications, chat,
  * usage, API clients, computer apps) runs directly in workerd.
  */
-export function workerCompatRoutes(env: Record<string, string | undefined>): Route[] {
+export function workerCompatRoutes(env: Record<string, string | undefined>, sandboxd?: SandboxdDONamespaceLike): Route[] {
 	return [
 		...computerAppRoutes,
 		...guestRoutes(),
@@ -35,7 +36,7 @@ export function workerCompatRoutes(env: Record<string, string | undefined>): Rou
 		...fileRoutes(),
 		...bridgeRoutes(env),
 		...adminCompatRoutesFor(env),
-		...chatRoutesFor(env),
+		...chatRoutesFor(sandboxd ? { ...env, SANDBOXD: sandboxd } : env),
 		...usageRoutes(),
 		...apiClientRoutes(),
 	];

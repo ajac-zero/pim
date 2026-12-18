@@ -17,7 +17,7 @@ function gateOf(env: WorkerEnv): ReturnType<typeof createFetchGate> {
 		const { app } = runtimeOf(env);
 		gate = createFetchGate(app, {
 			publicUrl: publicUrlOf(env),
-			first: workerCompatRoutes(envRecordOf(env)),
+			first: workerCompatRoutes(envRecordOf(env), env.SANDBOXD),
 			before: gateBefore(app, envRecordOf(env)),
 		});
 		gates.set(env, gate);

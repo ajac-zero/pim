@@ -164,7 +164,7 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					crypto: keyringOfEnv(this.env),
 					app,
 					relay: async () => bus,
-					codemodeSandbox: createWorkerCodemodeSandbox({ env: this.env }),
+					codemodeSandbox: createWorkerCodemodeSandbox({ env: this.env, ...(ownerId ? { ownerId } : {}) }),
 					hostops: false,
 					applyPromotedModel: (ownerId2, conversationId, model, thinkingLevel) => runnerRef.runner?.configureAgentModel(ownerId2, conversationId, model, thinkingLevel).then(() => {}, () => {}),
 				});

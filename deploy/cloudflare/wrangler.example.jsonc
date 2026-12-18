@@ -13,15 +13,35 @@
 		"bindings": [
 			{ "name": "LIVE_RELAY", "class_name": "LiveRelayDO" },
 			{ "name": "MAINTENANCE", "class_name": "MaintenanceDO" },
-			{ "name": "RUNNER", "class_name": "RunnerDO" }
-			// Optional remote codemode, for a separately deployed Worker exporting PimCodemodeSandboxDO:
-			// { "name": "CODEMODE_SANDBOX", "class_name": "PimCodemodeSandboxDO", "script_name": "pim-codemode" }
+			{ "name": "RUNNER", "class_name": "RunnerDO" },
+			// Codemode's sandboxd sidecar, per owner, on Cloudflare Containers (below).
+			// Delete this binding and the containers block, and set PIM_SANDBOXD_URL
+			// instead, to run codemode on an externally deployed sidecar.
+			{ "name": "SANDBOXD", "class_name": "SandboxdContainerDO" }
 		]
 	},
 	"migrations": [
 		{
 			"tag": "v1",
 			"new_sqlite_classes": ["LiveRelayDO", "MaintenanceDO", "RunnerDO"]
+		},
+		{
+			"tag": "v2",
+			"new_sqlite_classes": ["SandboxdContainerDO"]
+		}
+	],
+	"containers": [
+		{
+			// Each owner's sandboxd sidecar as a container behind SandboxdContainerDO
+			// (the SANDBOXD binding): Wrangler builds and pushes this image on deploy,
+			// which needs a Docker daemon. Paths are relative to packages/worker,
+			// where this file is copied to; the build context is the repository root
+			// because deploy/Dockerfile.sandboxd copies services/sandboxd from it.
+			"class_name": "SandboxdContainerDO",
+			"scheduling_policy": "durable_object",
+			"images": {
+				"base": { "dockerfile": "../../deploy/Dockerfile.sandboxd", "build_context": "../.." }
+			}
 		}
 	],
 	"services": [

@@ -99,6 +99,9 @@ export interface SandboxdWebSocketLike {
 
 export type SandboxdSocketFactory = (url: string) => SandboxdWebSocketLike;
 
+/** The HTTP fetch `healthz()`/`status()` use, so a Durable Object binding can serve them too. */
+export type SandboxdHttpFetch = (input: string, init?: RequestInit) => Promise<Response>;
+
 function defaultSocketFactory(url: string): SandboxdWebSocketLike {
 	const ctor = (globalThis as { WebSocket?: new (url: string) => SandboxdWebSocketLike }).WebSocket;
 	if (!ctor) throw new Error("No global WebSocket available; pass a socketFactory to SandboxdClient.");
@@ -124,6 +127,7 @@ export type SandboxdClientOptions = {
 	/** Shared secret (`PIM_SANDBOXD_SECRET`); sent as a query parameter on upgrade. */
 	readonly secret?: string;
 	readonly socketFactory?: SandboxdSocketFactory;
+	readonly httpFetch?: SandboxdHttpFetch;
 	readonly connectTimeoutMs?: number;
 };
 
@@ -145,6 +149,7 @@ export class SandboxdClient {
 	readonly #url: string;
 	readonly #secret: string | undefined;
 	readonly #factory: SandboxdSocketFactory;
+	readonly #httpFetch: SandboxdHttpFetch | undefined;
 	readonly #connectTimeoutMs: number;
 	#socket: SandboxdWebSocketLike | undefined;
 	#connecting: Promise<void> | undefined;
@@ -159,6 +164,7 @@ export class SandboxdClient {
 		this.#url = options.url;
 		this.#secret = options.secret;
 		this.#factory = options.socketFactory ?? defaultSocketFactory;
+		this.#httpFetch = options.httpFetch;
 		this.#connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
 	}
 
@@ -438,11 +444,15 @@ export class SandboxdClient {
 	/** True when sandboxd answers `/healthz` with 200. */
 	async healthz(): Promise<boolean> {
 		try {
-			const response = await fetch(`${this.#httpBase}/healthz`);
+			const response = await this.#fetchHttp(`${this.#httpBase}/healthz`);
 			return response.ok;
 		} catch {
 			return false;
 		}
+	}
+
+	#fetchHttp(input: string, init?: RequestInit): Promise<Response> {
+		return this.#httpFetch ? this.#httpFetch(input, init) : fetch(input, init);
 	}
 
 	/** sandboxd's `/status` document, including its psychoscript build hash. */
@@ -455,7 +465,7 @@ export class SandboxdClient {
 		buildHash: string;
 		psychoscriptRev: string;
 	}> {
-		const response = await fetch(`${this.#httpBase}/status`, {
+		const response = await this.#fetchHttp(`${this.#httpBase}/status`, {
 			headers: this.#secret ? { Authorization: `Bearer ${this.#secret}` } : {},
 		});
 		if (!response.ok) throw new SandboxdError("transport", `sandboxd /status answered ${response.status}.`);
@@ -474,6 +484,182 @@ export class SandboxdClient {
 	get closed(): boolean {
 		return this.#closed;
 	}
+}
+
+/** One Durable Object stub as the sandboxd transport calls it: a fetch to the object. */
+export interface SandboxdDOStubLike {
+	fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+/** A Durable Object namespace binding (`SANDBOXD`), addressed by shard name. */
+export interface SandboxdDONamespaceLike {
+	getByName(name: string): SandboxdDOStubLike;
+}
+
+/** The slice of a WebSocket server end a Durable Object fetch hands back (`response.webSocket`). */
+type SandboxdDoSocketLike = {
+	accept(): void;
+	send(data: string | ArrayBuffer | Uint8Array): void;
+	close(code?: number, reason?: string): void;
+	addEventListener(type: string, listener: (event: { data?: unknown }) => void): void;
+};
+
+/**
+ * A `SandboxdWebSocketLike` over a Durable Object's container WebSocket: the upgrade fetch
+ * runs at construction, the accepted socket's events are re-emitted to the client's
+ * listeners, and sends queue until the socket opens. A non-101 answer (or a failed fetch)
+ * emits `error`, exactly as a refused TCP connection would, so `SandboxdClient.connect`
+ * rejects the same way in both modes.
+ */
+class SandboxdDoSocket implements SandboxdWebSocketLike {
+	readonly #open: (() => void)[] = [];
+	readonly #close: (() => void)[] = [];
+	readonly #error: (() => void)[] = [];
+	readonly #message: ((event: { data: unknown }) => void)[] = [];
+	#socket: SandboxdDoSocketLike | undefined;
+	#state: "connecting" | "open" | "failed" | "closed" = "connecting";
+	#closeEmitted = false;
+	readonly #queue: string[] = [];
+
+	constructor(connect: () => Promise<Response>) {
+		void (async () => {
+			try {
+				const response = await connect();
+				const socket = (response as Response & { webSocket?: SandboxdDoSocketLike }).webSocket;
+				if (response.status !== 101 || !socket) return this.#fail();
+				if (this.#state === "closed") {
+					try {
+						socket.close();
+					} catch {
+						// Already gone; closing must not throw.
+					}
+					return;
+				}
+				socket.accept();
+				this.#socket = socket;
+				socket.addEventListener("message", (event) => {
+					for (const listener of this.#message) listener({ data: event.data });
+				});
+				socket.addEventListener("close", () => this.#emitClose());
+				socket.addEventListener("error", () => this.#fail());
+				this.#state = "open";
+				for (const data of this.#queue.splice(0)) socket.send(data);
+				queueMicrotask(() => {
+					for (const listener of this.#open) listener();
+				});
+			} catch {
+				this.#fail();
+			}
+		})();
+	}
+
+	send(data: string): void {
+		if (this.#socket) this.#socket.send(data);
+		else if (this.#state === "connecting") this.#queue.push(data);
+	}
+
+	close(): void {
+		if (this.#state === "closed") return;
+		this.#state = "closed";
+		const socket = this.#socket;
+		this.#socket = undefined;
+		try {
+			socket?.close();
+		} catch {
+			// The socket is already gone; closing must not throw.
+		}
+		this.#emitClose();
+	}
+
+	addEventListener(type: "open" | "close" | "error", listener: () => void): void;
+	addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+	addEventListener(type: string, listener: (() => void) | ((event: { data: unknown }) => void)): void {
+		if (type === "message") {
+			this.#message.push(listener as (event: { data: unknown }) => void);
+		} else if (type === "open") {
+			if (this.#state === "open") queueMicrotask(() => (listener as () => void)());
+			else this.#open.push(listener as () => void);
+		} else if (type === "error") {
+			if (this.#state === "failed") queueMicrotask(() => (listener as () => void)());
+			else this.#error.push(listener as () => void);
+		} else if (type === "close") {
+			if (this.#closeEmitted) queueMicrotask(() => (listener as () => void)());
+			else this.#close.push(listener as () => void);
+		}
+	}
+
+	#fail(): void {
+		if (this.#state === "failed" || this.#state === "closed") return;
+		this.#state = "failed";
+		for (const listener of this.#error) listener();
+	}
+
+	#emitClose(): void {
+		if (this.#closeEmitted) return;
+		this.#closeEmitted = true;
+		for (const listener of this.#close) listener();
+	}
+}
+
+/** The Durable Object shard name for one owner's sandboxd container (`sandboxd:<ownerId>`; `sandboxd` unscoped). */
+export function sandboxdShardName(ownerId?: string): string {
+	return ownerId ? `sandboxd:${ownerId}` : "sandboxd";
+}
+
+function sandboxdDoUrl(url: string): string {
+	try {
+		const parsed = new URL(url);
+		return `http://sandboxd${parsed.pathname}${parsed.search}`;
+	} catch {
+		return "http://sandboxd/v1/ws";
+	}
+}
+
+/**
+ * A socket factory that upgrades a WebSocket against one owner's `SandboxdContainerDO`
+ * shard instead of dialing a URL: the client's `/v1/ws` path (and secret, when configured)
+ * ride along on the stub fetch, and the accepted socket is adapted to `SandboxdWebSocketLike`.
+ */
+export function sandboxdDoSocketFactory(namespace: SandboxdDONamespaceLike, shardName: string): SandboxdSocketFactory {
+	return (url) => new SandboxdDoSocket(() => namespace.getByName(shardName).fetch(sandboxdDoUrl(url), { headers: { Upgrade: "websocket" } }));
+}
+
+/** The `httpFetch` that serves `healthz()`/`status()` through the same shard's stub fetch. */
+export function sandboxdDoHttpFetch(namespace: SandboxdDONamespaceLike, shardName: string): SandboxdHttpFetch {
+	return (input, init) => namespace.getByName(shardName).fetch(sandboxdDoUrl(input), init);
+}
+
+/** The environment a sandboxd client is built from: an external URL, a `SANDBOXD` binding, or neither. */
+export type SandboxdEnvLike = {
+	readonly PIM_SANDBOXD_URL?: string;
+	readonly PIM_SANDBOXD_SECRET?: string;
+	readonly SANDBOXD?: SandboxdDONamespaceLike;
+};
+
+/** Whether either sandboxd path is configured: the external `PIM_SANDBOXD_URL`, or the `SANDBOXD` Durable Object binding. */
+export function sandboxdConfigured(env: SandboxdEnvLike): boolean {
+	return !!env.PIM_SANDBOXD_URL || !!env.SANDBOXD;
+}
+
+/**
+ * A client for this environment, sharded per owner: `PIM_SANDBOXD_URL` wins (the external
+ * sidecar over the global WebSocket, as on Node and in self-hosted workerd), else the
+ * `SANDBOXD` binding routes through that owner's container shard. Throws when neither is
+ * configured; callers that must answer "not configured" check `sandboxdConfigured` first.
+ */
+export function sandboxdClientOfEnv(env: SandboxdEnvLike, ownerId?: string): SandboxdClient {
+	const secret = env.PIM_SANDBOXD_SECRET ? { secret: env.PIM_SANDBOXD_SECRET } : {};
+	if (env.PIM_SANDBOXD_URL) return new SandboxdClient({ url: env.PIM_SANDBOXD_URL, ...secret });
+	if (env.SANDBOXD) {
+		const shardName = sandboxdShardName(ownerId);
+		return new SandboxdClient({
+			url: "http://sandboxd",
+			...secret,
+			socketFactory: sandboxdDoSocketFactory(env.SANDBOXD, shardName),
+			httpFetch: sandboxdDoHttpFetch(env.SANDBOXD, shardName),
+		});
+	}
+	throw new Error("sandboxd is not configured: set PIM_SANDBOXD_URL (and PIM_SANDBOXD_SECRET), or bind the SANDBOXD Durable Object namespace.");
 }
 
 function abortError(signal?: AbortSignal): Error {
@@ -506,6 +692,8 @@ export type SandboxdCodemodeSandboxOptions = CodemodeSandboxBaseOptions & {
 	/** A shared client, for hosts that manage one connection themselves. */
 	readonly client?: SandboxdClient;
 	readonly socketFactory?: SandboxdSocketFactory;
+	/** The HTTP fetch for `healthz()`/`status()` (the Durable Object transport). */
+	readonly httpFetch?: SandboxdHttpFetch;
 	/** Extra sandboxd limits for every execution (the heap cap comes from `memoryLimitBytes`). */
 	readonly limits?: SandboxdLimits;
 };
@@ -530,11 +718,12 @@ export class SandboxdCodemodeSandbox extends CodemodeSandboxBase {
 		const client =
 			options.client ??
 			new SandboxdClient({
-				url: options.url ?? process.env.PIM_SANDBOXD_URL ?? "",
+				url: options.url ?? process.env.PIM_SANDBOXD_URL ?? (options.socketFactory ? "http://sandboxd" : ""),
 				...(options.secret ?? process.env.PIM_SANDBOXD_SECRET
 					? { secret: options.secret ?? process.env.PIM_SANDBOXD_SECRET }
 					: {}),
 				...(options.socketFactory ? { socketFactory: options.socketFactory } : {}),
+				...(options.httpFetch ? { httpFetch: options.httpFetch } : {}),
 			});
 		super(
 			{
@@ -548,8 +737,8 @@ export class SandboxdCodemodeSandbox extends CodemodeSandboxBase {
 		this.#client = client;
 		this.#ownsClient = options.client === undefined;
 		this.#configurationError =
-			options.client === undefined && !options.url && !process.env.PIM_SANDBOXD_URL
-				? "Codemode is not configured: no sandboxd url (option `url` or PIM_SANDBOXD_URL). Set PIM_SANDBOXD_URL (and PIM_SANDBOXD_SECRET) to the sandboxd sidecar."
+			options.client === undefined && !options.url && !process.env.PIM_SANDBOXD_URL && !options.socketFactory
+				? "Codemode is not configured: no sandboxd url (option `url` or PIM_SANDBOXD_URL) and no Durable Object socket factory (the SANDBOXD binding). Set PIM_SANDBOXD_URL (and PIM_SANDBOXD_SECRET) to the sandboxd sidecar, or bind SANDBOXD for the container-backed sidecar."
 				: undefined;
 	}
 

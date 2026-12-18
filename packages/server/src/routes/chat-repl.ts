@@ -13,7 +13,9 @@ import { BadRequestError, CapabilityUnavailableError, NotFoundError } from "@pim
 import { ok, type Route, route } from "@pim/app/http";
 import {
 	PersistentReplManager,
-	SandboxdClient,
+	sandboxdClientOfEnv,
+	sandboxdConfigured,
+	type SandboxdDONamespaceLike,
 	replSessionId,
 	replStoreKey,
 	type ReplSnapshotEnvelope,
@@ -46,20 +48,29 @@ async function persistedSession(
 	}
 }
 
-/** One request's sandboxd client, from the deployment's `PIM_SANDBOXD_*` variables. */
-function sandboxdClientOf(env: Record<string, string | undefined>): SandboxdClient {
-	return new SandboxdClient({
-		url: env.PIM_SANDBOXD_URL!,
-		...(env.PIM_SANDBOXD_SECRET ? { secret: env.PIM_SANDBOXD_SECRET } : {}),
-	});
+/**
+ * The environment the REPL routes read: `PIM_SANDBOXD_*` on Node, plus the Worker's
+ * `SANDBOXD` Durable Object binding when the container-backed sidecar serves codemode
+ * (the binding is not a string, so it cannot ride in `process.env` or the string record).
+ */
+export interface ChatReplEnv {
+	readonly PIM_SANDBOXD_URL?: string;
+	readonly PIM_SANDBOXD_SECRET?: string;
+	readonly SANDBOXD?: SandboxdDONamespaceLike;
+	[key: string]: unknown;
+}
+
+/** One request's sandboxd client for its owner: the external URL when set, else that owner's container shard. */
+function sandboxdClientOf(env: ChatReplEnv, ownerId: string) {
+	return sandboxdClientOfEnv(env, ownerId);
 }
 
 const unavailable = (): never => {
 	throw new CapabilityUnavailableError("sandboxd", "sandboxd_not_configured");
 };
 
-export function chatReplRoutes(env: Record<string, string | undefined> = process.env): Route[] {
-	const configured = () => !!env.PIM_SANDBOXD_URL;
+export function chatReplRoutes(env: ChatReplEnv = process.env): Route[] {
+	const configured = () => sandboxdConfigured(env);
 	return [
 		route("GET", "/api/sessions/:id/repl", async ({ app, principal, params }) => {
 			const p = await principal();
@@ -69,7 +80,7 @@ export function chatReplRoutes(env: Record<string, string | undefined> = process
 			if (!configured()) return ok({ available: false, reason: "sandboxd_not_configured" });
 			const saved = await persistedSession(app.objects.objectStore, p.ownerId, id);
 			if (!saved) return ok({ available: true });
-			const client = sandboxdClientOf(env);
+			const client = sandboxdClientOf(env, p.ownerId);
 			try {
 				const live = await client
 					.sessionInfo(replSessionId(p.ownerId, id))
@@ -88,7 +99,7 @@ export function chatReplRoutes(env: Record<string, string | undefined> = process
 			const code = body.code;
 			if (typeof code !== "string" || code.trim() === "") throw new BadRequestError("code is required");
 			if (!configured()) unavailable();
-			const client = sandboxdClientOf(env);
+			const client = sandboxdClientOf(env, p.ownerId);
 			try {
 				const manager = new PersistentReplManager({ store: app.objects.objectStore, client });
 				const result = await manager.eval(p.ownerId, id, code, {
@@ -117,7 +128,7 @@ export function chatReplRoutes(env: Record<string, string | undefined> = process
 			const id = chatId(params[0]!);
 			await sessionView(app, p, id);
 			if (configured()) {
-				const client = sandboxdClientOf(env);
+				const client = sandboxdClientOf(env, p.ownerId);
 				try {
 					await new PersistentReplManager({ store: app.objects.objectStore, client }).reset(p.ownerId, id);
 				} finally {

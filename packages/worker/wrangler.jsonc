@@ -1,15 +1,17 @@
 {
-	// Pim on Cloudflare Workers (workerd). One Worker: the Gate's fetch API, plus three
-	// Durable Objects that replace the Node processes' loops and sockets:
+	// Pim on Cloudflare Workers (workerd). One Worker: the Gate's fetch API, plus Durable
+	// Objects that replace the Node processes' loops and sockets:
 	// - LiveRelayDO holds the hibernating Live and Outpost WebSockets.
 	// - MaintenanceDO wakes on an exact-deadline alarm for triggers and retries.
 	// - RunnerDO drains commands, projections and task settlements when woken, then sleeps.
+	// - SandboxdContainerDO runs each owner's sandboxd sidecar as a container (below).
 	// Postgres is reached with `pg` over the Neon `-pooler` endpoint (PIM_DATABASE_URL)
 	// or a Hyperdrive connection string (the DB binding below). Objects live in R2
 	// (the OBJECTS binding) or, with PIM_S3_* set, in any S3-compatible store.
-	// Codemode scripts run on the sandboxd sidecar (`services/sandboxd`) this Worker
-	// points at with PIM_SANDBOXD_URL (and PIM_SANDBOXD_SECRET); there is no in-Worker
-	// sandbox fallback.
+	// Codemode scripts run on the sandboxd sidecar (`services/sandboxd`): by default on
+	// Cloudflare Containers behind the SANDBOXD binding (`SandboxdContainerDO`, below),
+	// or on an external sidecar this Worker points at with PIM_SANDBOXD_URL (and
+	// PIM_SANDBOXD_SECRET) when that variable is set; there is no in-Worker sandbox.
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "pim",
 	"main": "src/index.ts",
@@ -19,13 +21,29 @@
 		"bindings": [
 			{ "name": "LIVE_RELAY", "class_name": "LiveRelayDO" },
 			{ "name": "MAINTENANCE", "class_name": "MaintenanceDO" },
-			{ "name": "RUNNER", "class_name": "RunnerDO" }
+			{ "name": "RUNNER", "class_name": "RunnerDO" },
+			{ "name": "SANDBOXD", "class_name": "SandboxdContainerDO" }
 		]
 	},
 	"migrations": [
 		{
 			"tag": "v1",
 			"new_sqlite_classes": ["LiveRelayDO", "MaintenanceDO", "RunnerDO"]
+		},
+		{
+			"tag": "v2",
+			"new_sqlite_classes": ["SandboxdContainerDO"]
+		}
+	],
+	"containers": [
+		{
+			// Each owner's sandboxd sidecar as a container behind SandboxdContainerDO
+			// (the SANDBOXD binding): Wrangler builds and pushes this image on deploy.
+			"class_name": "SandboxdContainerDO",
+			"scheduling_policy": "durable_object",
+			"images": {
+				"base": { "dockerfile": "../../deploy/Dockerfile.sandboxd", "build_context": "../.." }
+			}
 		}
 	],
 	"services": [

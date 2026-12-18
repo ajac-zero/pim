@@ -5,12 +5,13 @@
  *   GET /api/computer/displays             the per-thread desktops on it, and POST .../displays/control to take one over
  *   GET / DELETE /api/browser?session=     whether its browser exists, and closing a chat's window
  *   GET /api/terminal?session=             the commands a chat's agents ran in the shell, with their output as it comes
- *   GET / HEAD / PUT /api/files(/content)  the person's files on it, and DELETE /api/files
+ *   GET / HEAD / PUT /api/files(/content)  an explicitly named Outpost's files (`?outpost=`), and DELETE /api/files: the Outpost half of the files API
  *   GET /api/skills/builtins               the skills that come with Pim, public like the next
  *   GET /install.sh, GET /pim-computer.ts  what installs and updates `pim-computer` on a machine, public like the Worker's, and the triggers runtime's modules it loads beside it
  *
- * The files are the computer's: nothing here keeps a copy. Every call goes to the paired `pim-computer` through the Relay (in this process, or over the bus to the one
- * that holds its socket); with none connected they answer 503 `capability_unavailable`, and nothing else in Pim is affected. A guest has no computer.
+ * `/api/files` without `?outpost=` is Pim's own files and is answered by `chat-files.ts` alone (see `filesByStore` in `./index.ts`); the file routes here answer
+ * only a request that explicitly names an Outpost, and then fail closed: with none connected they answer 501 `capability_unavailable`, never falling back to
+ * Pim's objects or another computer, and nothing else in Pim is affected. A guest has no computer.
  */
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";

@@ -153,10 +153,16 @@ real("an agent on a paired computer", () => {
 		expect(readFileSync(join(root, "hello.txt"), "utf8")).toBe("line one\nline 2\n");
 		expect((await results("outpost_file_read")).at(-1)).toMatch(/is not under \/workspace/);
 		expect((await results("outpost_file_find")).at(-1)).toContain("/workspace/notes/a.md");
-		// The person sees the same files through the Gate.
-		const listing = await web.call("GET", "/api/files?path=/workspace");
+		// Through the Gate, the default files paths are Pim's own: the computer's files are not listed or read there,
+		// even at paths Pim does not hold; naming the Outpost explicitly is how its files are reached.
+		const pimListing = await web.call("GET", "/api/files?path=/workspace");
+		expect(pimListing.json.entries.map((e: { name: string }) => e.name)).toEqual(expect.arrayContaining(["offline"]));
+		expect(pimListing.json.entries.map((e: { name: string }) => e.name)).not.toEqual(expect.arrayContaining(["hello.txt", "notes", "made.txt"]));
+		expect((await web.call("GET", "/api/files/content?path=/workspace/hello.txt")).status).toBe(404);
+		const outposts = (await web.call("GET", "/api/outposts")).json.outposts as { id: string }[];
+		const listing = await web.call("GET", `/api/files?path=/workspace&outpost=${encodeURIComponent(outposts[0]!.id)}`);
 		expect(listing.json.entries.map((e: { name: string }) => e.name)).toEqual(expect.arrayContaining(["hello.txt", "notes", "made.txt"]));
-		const content = await fetch(`${base(gate)}/api/files/content?path=/workspace/hello.txt`, { headers: { cookie: web.cookie ?? "" } });
+		const content = await fetch(`${base(gate)}/api/files/content?path=/workspace/hello.txt&outpost=${encodeURIComponent(outposts[0]!.id)}`, { headers: { cookie: web.cookie ?? "" } });
 		expect(content.status === 200 ? await content.text() : "").toBe("line one\nline 2\n");
 	}, 180_000);
 

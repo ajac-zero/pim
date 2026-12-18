@@ -1,4 +1,4 @@
-// The person's files as pi-durable's `ExecutionEnv`: the file operations on the objects behind /workspace, then with a computer connected, and the shell, which only a computer has.
+// The person's files as pi-durable's `ExecutionEnv`: the file operations on the objects behind /workspace in Pim's own store, then on one bound computer's, and the shell, which only a computer has.
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
@@ -7,7 +7,7 @@ import { App } from "@pim/app/app";
 import { connect as connectApp } from "@pim/app/db";
 import { MemoryObjectStore } from "@pim/app/objects";
 import { ComputerError, type Computer } from "@pim/app/relay";
-import { ObjectWorkspace, workspaceOf } from "@pim/app/workspace";
+import { ComputerWorkspace, ObjectWorkspace } from "@pim/app/workspace";
 import type { Principal } from "@pim/contracts/identity";
 import { createSpaceExecutionEnv } from "../src/space-env.ts";
 import { createStack, type Stack } from "./support/stack.ts";
@@ -29,7 +29,9 @@ afterAll(async () => {
 });
 
 const objects = () => new ObjectWorkspace({ db: app.db, objects: app.objects, authz: app.identity.authz }, p);
-const envOver = (computer: Computer | null = null, cwd?: string): ExecutionEnv => createSpaceExecutionEnv({ id: "space:ada", ...(cwd ? { cwd } : {}), workspace: async () => workspaceOf(objects(), computer) });
+const envOver = (cwd?: string): ExecutionEnv => createSpaceExecutionEnv({ id: "space:ada", ...(cwd ? { cwd } : {}), workspace: async () => objects() });
+/** An env bound to one computer: its files are that computer's alone, and its shell is the computer's. */
+const envOn = (computer: Computer, cwd?: string): ExecutionEnv => createSpaceExecutionEnv({ id: "space:ada", ...(cwd ? { cwd } : {}), workspace: async () => new ComputerWorkspace(computer) });
 const dir = () => `/workspace/e${++n}`;
 const value = <T>(result: Result<T, FileError>): T => {
 	if (!result.ok) throw result.error;
@@ -45,7 +47,7 @@ const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("he
 describe("the person's files as an execution environment", () => {
 	it("reads and writes text and bytes, with folders made as files are written, relative to its working folder", async () => {
 		const base = dir();
-		const env = envOver(null, base);
+		const env = envOver(base);
 		expect(env.cwd).toBe(base);
 		expect(env.id).toBe("space:ada");
 		expect(value(await env.absolutePath("notes/a.md", ctx))).toBe(`${base}/notes/a.md`);
@@ -177,7 +179,7 @@ describe("the person's files as an execution environment", () => {
 		const calls: { op: string; args: Record<string, unknown> }[] = [];
 		let answer: object = { exitCode: 0, signal: null, stdout: "out\n", stderr: "warn\n" };
 		const computer = { info: null, protocol: 2, call: async (op: string, args: Record<string, unknown>) => (calls.push({ op, args }), answer) } as unknown as Computer;
-		const env = envOver(computer, "/workspace/proj");
+		const env = envOn(computer, "/workspace/proj");
 		const heard: string[] = [];
 		const ran = await env.exec("echo out; echo warn >&2", { timeout: 5, onOutput: (chunk, _context, info) => void heard.push(`${info.stream}:${chunk}`), env: { A: "1" } }, ctx);
 		expect(ran).toEqual({ ok: true, value: { exitCode: 0 } });
@@ -191,13 +193,13 @@ describe("the person's files as an execution environment", () => {
 		const late = await env.exec("sleep 99", { timeout: 1 }, ctx);
 		expect(late.ok === false && late.error.code).toBe("timeout");
 		expect((await env.exec("ls", { cwd: "/etc" }, ctx)).ok).toBe(false);
-		// A computer that fails is an error of the command, and one that has gone leaves the files to the objects.
+		// A computer that fails is an error of the command.
 		const broken = { info: null, protocol: 2, call: async () => { throw new ComputerError(502, "no shell here"); } } as unknown as Computer;
-		const failed = await envOver(broken).exec("ls", undefined, ctx);
+		const failed = await envOn(broken).exec("ls", undefined, ctx);
 		expect(failed.ok === false && failed.error).toMatchObject({ code: "spawn_error", message: "no shell here" });
 	});
 
-	it("reads and writes the computer's files, and what only the objects have, when one is connected", async () => {
+	it("a Pim env reads only Pim's files and a bound computer's env only that computer's, at the same path", async () => {
 		const base = dir();
 		const held = new Map<string, Buffer>();
 		const computer = {
@@ -220,12 +222,18 @@ describe("the person's files as an execution environment", () => {
 				throw new Error(`unexpected ${op}`);
 			},
 		} as unknown as Computer;
-		const env = envOver(computer);
-		value(await env.writeFile(`${base}/on-computer.txt`, "on the computer", ctx));
-		expect(held.get(`${base}/on-computer.txt`)?.toString()).toBe("on the computer");
+		held.set(`${base}/same.txt`, Buffer.from("on the computer"));
+		await objects().write(`${base}/same.txt`, Buffer.from("in Pim"));
 		await objects().write(`${base}/only-in-pim.txt`, Buffer.from("saved in Pim"));
-		expect(value(await env.readTextFile(`${base}/on-computer.txt`, ctx))).toBe("on the computer");
-		expect(value(await env.readTextFile(`${base}/only-in-pim.txt`, ctx))).toBe("saved in Pim");
-		expect(value(await env.fileInfo(`${base}/only-in-pim.txt`, ctx))).toMatchObject({ kind: "file", size: 12 });
+		const pim = envOver();
+		expect(value(await pim.readTextFile(`${base}/same.txt`, ctx))).toBe("in Pim");
+		expect(value(await pim.readTextFile(`${base}/only-in-pim.txt`, ctx))).toBe("saved in Pim");
+		value(await pim.writeFile(`${base}/written.txt`, "written in Pim", ctx));
+		expect(held.has(`${base}/written.txt`)).toBe(false);
+		expect(held.get(`${base}/same.txt`)?.toString()).toBe("on the computer");
+		const device = envOn(computer);
+		expect(value(await device.readTextFile(`${base}/same.txt`, ctx))).toBe("on the computer");
+		expect(failure(await device.readTextFile(`${base}/only-in-pim.txt`, ctx)).code).toBe("not_found");
+		expect(failure(await device.readTextFile(`${base}/written.txt`, ctx)).code).toBe("not_found");
 	});
 });

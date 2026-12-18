@@ -394,13 +394,16 @@ return { err, pimStillWorks, betaStillWorks };`,
 	}, 180_000);
 
 	it("keeps images opt-in via image(), preserves artifact provenance, and blocks cross-owner / tampered handles", async () => {
-		// Verify untargeted PUT /api/files/content returns 409 when multiple Outposts exist (pic.png was already uploaded into Pim-managed S3 storage in Test 1).
+		// An untargeted PUT /api/files/content is a Pim write: multiple paired Outposts do not make it ambiguous or refuse it.
 		const ambigPut = await fetch(`${base(gate)}/api/files/content?path=${encodeURIComponent("/workspace/other.png")}`, {
 			method: "PUT",
 			headers: { "x-pim-ingress-secret": INGRESS, cookie: ada.web.cookie, origin: base(gate), "content-type": "image/png" },
 			body: PNG,
 		});
-		expect(ambigPut.status).toBe(409);
+		expect(ambigPut.status).toBe(200);
+		const pimPng = await fetch(`${base(gate)}/api/files/content?path=${encodeURIComponent("/workspace/other.png")}`, { headers: { "x-pim-ingress-secret": INGRESS, cookie: ada.web.cookie } });
+		expect(pimPng.status).toBe(200);
+		expect(Buffer.from(await pimPng.arrayBuffer()).equals(PNG)).toBe(true);
 
 		// 1. Capture desktop + read Pim PNG WITHOUT calling image(): NO image blocks in model context!
 		await say(

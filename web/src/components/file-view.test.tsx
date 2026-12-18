@@ -248,14 +248,15 @@ it("shows why a save failed when the status is hovered", async () => {
   expect(status.getAttribute("title")).toContain("If-Match");
 });
 
-it("shows how to connect a computer, and no error, where there is none", () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => Response.json({ error: "No computer" }, { status: 404 })),
-  );
+it("opens a Pim file where no computer is connected, and asks for no computer", async () => {
+  read.mockResolvedValue({
+    bytes: new TextEncoder().encode("# Title\n"),
+    sha256: "h",
+  });
   const client = new QueryClient({
     defaultOptions: { queries: { staleTime: Infinity } },
   });
+  // No computer at all: the file view does not look at one, so there is nothing to gate on.
   client.setQueryData(computerQuery().queryKey, {
     state: "none",
     managed: false,
@@ -263,19 +264,68 @@ it("shows how to connect a computer, and no error, where there is none", () => {
     computer: null,
     error: null,
   });
+  client.setQueryData(filesQuery("/workspace/demos").queryKey, {
+    path: "/workspace/demos",
+    entries: [
+      {
+        name: "openui-demo.openui",
+        path: "/workspace/demos/openui-demo.openui",
+        type: "file",
+        size: 8,
+        updatedAt: "",
+      },
+    ],
+  });
   render(
+    <QueryClientProvider client={client}>
+      <FileView path="/workspace/demos/openui-demo.openui" />
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByRole("button", { name: "Preview" })).toBeTruthy();
+  expect(screen.queryByText("This file isn't there anymore.")).toBeNull();
+  expect(screen.queryByRole("link", { name: "Connect a computer" })).toBeNull();
+});
+
+it("a file Pim does not have is missing, and a listing that fails says why instead of calling it missing", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: Infinity } },
+  });
+  client.setQueryData(filesQuery("/workspace").queryKey, {
+    path: "/workspace",
+    entries: [],
+  });
+  const { unmount } = render(
     <QueryClientProvider client={client}>
       <FileView path="/workspace/n.md" />
     </QueryClientProvider>,
   );
   expect(
-    screen.getByText(
-      "Your files are on your computer, and you haven't connected one yet.",
-    ),
+    await screen.findByText("This file isn't there anymore."),
   ).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Connect a computer" })).toBeTruthy();
-  expect(screen.queryByText("This file isn't there anymore.")).toBeNull();
   expect(read).not.toHaveBeenCalled();
+  unmount();
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json(
+        { error: "scandir exploded somewhere else" },
+        { status: 500 },
+      ),
+    ),
+  );
+  const failing = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={failing}>
+      <FileView path="/workspace/n.md" />
+    </QueryClientProvider>,
+  );
+  expect(
+    await screen.findByText("scandir exploded somewhere else"),
+  ).toBeTruthy();
+  expect(screen.queryByText("This file isn't there anymore.")).toBeNull();
 });
 
 it("zooms the code editor from the header, remembers it, and shows the controls for markdown only while editing", async () => {

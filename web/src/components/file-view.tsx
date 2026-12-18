@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import { lazy, type ReactNode, Suspense, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Markdown } from "~/components/chat/markdown-lazy";
@@ -29,7 +29,7 @@ import {
 import { baseName, parentOf, previewOf } from "~/lib/files";
 import { ApiError, FILES_ROOT, fileContentUrl, pim } from "~/lib/pim-api";
 import { pimClient } from "~/lib/pim-client";
-import { computerQuery, filesQuery } from "~/lib/queries";
+import { filesQuery } from "~/lib/queries";
 import { useFileSession } from "~/lib/use-file-session";
 import { cn } from "~/lib/utils";
 
@@ -147,29 +147,6 @@ function SaveStatus({
   );
 }
 
-/** Files live on the person's computer: without one there is nothing to open, and the way to get one is shown instead of an error. */
-function NoComputer({ onClose }: { onClose?: () => void }) {
-  const { t } = useI18n();
-  return (
-    <main className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-4 text-center">
-      <p className="text-muted-foreground">{t("fileNoComputer")}</p>
-      <Button asChild>
-        <Link
-          to="."
-          search={(prev) => ({ ...prev, dialog: "settings", tab: "computer" })}
-        >
-          {t("connectComputer")}
-        </Link>
-      </Button>
-      {onClose && (
-        <Button variant="outline" onClick={onClose}>
-          {t("close")}
-        </Button>
-      )}
-    </main>
-  );
-}
-
 /** The file changed on disk where it was being edited: the buffer is kept, and the person picks what happens. */
 export function ConflictBanner({ session }: { session: FileSession }) {
   const { t } = useI18n();
@@ -275,8 +252,6 @@ export function FileView({
     onError: (failure) => toast.error(failure.message),
   });
 
-  const computer = useQuery(computerQuery());
-  if (computer.data?.state === "none") return <NoComputer onClose={onClose} />;
   const error =
     listing.error ?? (load.phase === "failed" ? new Error(load.message) : null);
   if (load.phase === "missing") return <FileMissing onClose={onClose} />;

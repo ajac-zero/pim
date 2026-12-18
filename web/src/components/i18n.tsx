@@ -827,8 +827,6 @@ const translations = {
     fileConflictDeleted:
       "This file was deleted while you were editing it. Your edits are kept here, unsaved.",
     fileMarkConflicts: "Show both in the file",
-    fileNoComputer:
-      "Your files are on your computer, and you haven't connected one yet.",
     computer: "Computer",
     settingsComputer: "Computer",
     computerDescription:
@@ -3069,8 +3067,6 @@ const translations = {
     fileConflictDeleted:
       "Este archivo se eliminó mientras lo editabas. Tus cambios siguen aquí, sin guardar.",
     fileMarkConflicts: "Mostrar ambos en el archivo",
-    fileNoComputer:
-      "Tus archivos están en tu computadora, y aún no has conectado una.",
     computer: "Computadora",
     settingsComputer: "Computadora",
     computerDescription:

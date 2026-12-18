@@ -167,7 +167,10 @@ real("an app with a backend, deployed by an agent", () => {
 		const big = Buffer.alloc(26_000_000);
 		for (let at = 0; at < big.length; at += 1000) big.writeUInt32BE(at / 1000, at);
 		writeFileSync(join(root, "movie.bin"), big);
-		const get = (range?: string) => fetch(`${base(gate)}/api/files/content?path=/workspace/movie.bin`, { headers: { "x-pim-ingress-secret": d.ingressSecret, cookie: web.cookie, ...(range ? { range } : {}) } });
+		// The computer's file is reached by naming its Outpost; the default path is Pim's, and Pim does not hold it.
+		expect((await fetch(`${base(gate)}/api/files/content?path=/workspace/movie.bin`, { headers: { "x-pim-ingress-secret": d.ingressSecret, cookie: web.cookie } })).status).toBe(404);
+		const outposts = (await web.call("GET", "/api/outposts")).json.outposts as { id: string }[];
+		const get = (range?: string) => fetch(`${base(gate)}/api/files/content?path=/workspace/movie.bin&outpost=${encodeURIComponent(outposts[0]!.id)}`, { headers: { "x-pim-ingress-secret": d.ingressSecret, cookie: web.cookie, ...(range ? { range } : {}) } });
 		const whole = await get();
 		expect(whole.status).toBe(200);
 		expect(whole.headers.get("accept-ranges")).toBe("bytes");

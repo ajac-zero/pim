@@ -1,8 +1,8 @@
 /**
  * The canvas as tools, ported from v1 (`src/extensions/canvas.ts`): the pane beside a chat where the person has files open in the code editor. An agent opens a file there, at a line,
  * and looks at what is open and what the person has selected, so "this function" or "fix this" can be answered. The canvas is in the person's browser: these reach the app that has the
- * chat open through the notices of `app.notices` (the app answers a question with `canvas_answer`), and without one they say so. The canvas shows the person's files, which are in Pim and, with a
- * computer paired, on it too (`./space-workspace.ts`): no tool here needs a computer. `canvas_open_app` opens a static app, with the folder of documents it edits, in the canvas too.
+ * chat open through the notices of `app.notices` (the app answers a question with `canvas_answer`), and without one they say so. The canvas shows the person's Pim files
+ * (`./space-workspace.ts`): no tool here needs a computer, and none is consulted. `canvas_open_app` opens a Pim static app, with the folder of documents it edits, in the canvas too.
  */
 import { Type } from "typebox";
 import type { ToolRegistration } from "@earendil-works/pi-durable";

@@ -1,9 +1,10 @@
 /**
- * The person's files under /workspace as one filesystem, whether or not a computer is paired. `ObjectWorkspace` keeps them as the objects `<owner>/files/workspace/...` (purpose `file`)
- * in PostgreSQL and the object store, so the files screen, `generate_image`, uploads, the agent's file tools, skills and static apps all see the same files with no computer. `ComputerWorkspace`
- * is a paired `pim-computer` seen through the same operations, with the same answers (`ENOENT` is a `NotFoundError`, a refused conditional write a `WorkspaceConflict`). `workspaceOf` joins
- * them: with a computer connected its folder is the one that is written, and what only the objects have (an image drawn while it was offline) is still read, listed and searched, so a file is
- * never in a place the tools cannot see.
+ * The person's files under /workspace, in one of two stores that are never joined. `ObjectWorkspace` is Pim's own: the objects
+ * `<owner>/files/workspace/...` (purpose `file`) in PostgreSQL and the object store, so the files screen, `generate_image`, uploads, the agent's
+ * file tools, skills and Pim static apps all see the same durable files with no computer paired or online. Every default `/workspace` path means
+ * this store. `ComputerWorkspace` is one explicitly bound paired `pim-computer` seen through the same operations, with the same answers
+ * (`ENOENT` is a `NotFoundError`, a refused conditional write a `WorkspaceConflict`): an Outpost's files are reached only by naming that Outpost,
+ * and fail closed when it is gone, never falling back to the objects or to another computer.
  *
  * A folder is only what the keys under it say, so it is made by writing a file in it and goes when its last file does. The mtime of an object is when it was first stored.
  */
@@ -12,7 +13,7 @@ import { posix } from "node:path";
 import type { Principal } from "@pim/contracts/identity";
 import type { Authorizer } from "./authz.ts";
 import type { Db } from "./db.ts";
-import { BadRequestError, CapabilityUnavailableError, ConflictError, NotFoundError, PimError } from "./errors.ts";
+import { BadRequestError, ConflictError, NotFoundError, PimError } from "./errors.ts";
 import { ObjectConflict, type Objects } from "./objects.ts";
 import { type Computer, ComputerError } from "./relay.ts";
 
@@ -57,9 +58,9 @@ export class WorkspaceConflict extends ConflictError {
 	}
 }
 
-/** The files as every caller sees them, wherever they are kept. */
+/** The files as every caller sees them, in the one store the caller bound. */
 export interface SpaceWorkspace {
-	/** The paired computer in use, or null when the files are the objects alone. */
+	/** The explicitly bound computer, or null when the files are Pim's objects alone. */
 	readonly computer: Computer | null;
 	/** `NotFoundError` (ENOENT) where there is no such file or folder. */
 	stat(path: string): Promise<FileStat>;
@@ -523,124 +524,4 @@ export class ComputerWorkspace implements SpaceWorkspace {
 	async skillsList(): Promise<SkillEntry[]> {
 		return (await this.#call<{ skills: SkillEntry[] }>("skills_list", {}, 5_000)).skills;
 	}
-}
-
-/** The computer has gone, or never was: what the objects can answer instead. */
-const unavailable = (error: unknown): boolean => error instanceof CapabilityUnavailableError || (error instanceof ComputerError && error.status === 503);
-/** The computer has no such file, or is not there: what the objects may have. */
-const lacks = (error: unknown): boolean => error instanceof NotFoundError || unavailable(error);
-/** Runs `work`, giving a failure that `lacks` as a value, so what the objects have can be added to what the computer has. */
-const orLacks = <T>(work: Promise<T>): Promise<T | Error> => work.catch((error) => (lacks(error) ? (error as Error) : Promise.reject(error)));
-
-/**
- * A paired computer's files with the objects behind them. The computer is the one that is written; what it lacks, the objects answer: a read, a stat, a listing and a search all
- * include what only the objects have (`generate_image` and uploads while it was offline), and a conditional write to a file only they have goes to them, so the hash it was read
- * at is still the one that is held. A delete takes the file from both, so it does not come back from the one that is left.
- */
-class HybridWorkspace implements SpaceWorkspace {
-	readonly #computer: ComputerWorkspace;
-	constructor(private readonly objects: ObjectWorkspace, readonly computer: Computer) {
-		this.#computer = new ComputerWorkspace(computer);
-	}
-
-	async #either<T>(onComputer: () => Promise<T>, onObjects: () => Promise<T>): Promise<T> {
-		try {
-			return await onComputer();
-		} catch (error) {
-			if (!lacks(error)) throw error;
-			return onObjects();
-		}
-	}
-
-	stat(path: string) {
-		return this.#either(() => this.#computer.stat(path), () => this.objects.stat(path));
-	}
-
-	read(path: string, offset?: number, length?: number) {
-		return this.#either(() => this.#computer.read(path, offset, length), () => this.objects.read(path, offset, length));
-	}
-
-	async write(path: string, data: Uint8Array, expectedHash?: string): Promise<FileWritten> {
-		const held = await this.objects.stat(path).catch(() => null);
-		if (expectedHash === "absent" && held && !held.isDirectory) throw new WorkspaceConflict({ error: "conflict", code: "exists", path: workspacePath(path), expectedHash, currentHash: held.sha256, currentSize: held.size, currentMtime: held.mtimeMs });
-		try {
-			return await this.#computer.write(path, data, expectedHash);
-		} catch (error) {
-			// A file that only the objects hold is edited there; so is every file when the computer has gone.
-			if (unavailable(error) || (error instanceof WorkspaceConflict && error.conflict.code === "missing" && held && !held.isDirectory)) return this.objects.write(path, data, expectedHash);
-			throw error;
-		}
-	}
-
-	async delete(path: string, recursive = false): Promise<void> {
-		const done = await Promise.all([orLacks(this.#computer.delete(path, recursive)), orLacks(this.objects.delete(path, recursive))]);
-		if (done.every((result) => result instanceof Error)) throw done[0] instanceof NotFoundError ? done[0] : (done[1] as Error);
-	}
-
-	async readdir(path: string, limit?: number): Promise<DirEntry[]> {
-		const [computer, objects] = await Promise.all([orLacks(this.#computer.readdir(path)), orLacks(this.objects.readdir(path))]);
-		if (computer instanceof Error) {
-			if (objects instanceof Error) throw computer;
-			return objects.slice(0, limit);
-		}
-		const names = new Set(computer.map((e) => e.name));
-		const added = objects instanceof Error ? [] : objects.filter((e) => !names.has(e.name));
-		return (added.length === 0 ? computer : orderEntries([...computer, ...added])).slice(0, limit);
-	}
-
-	async find(pattern: string, basePath?: string, limit?: number): Promise<FoundPath[]> {
-		const [computer, objects] = await Promise.all([orLacks(this.#computer.find(pattern, basePath, limit)), orLacks(this.objects.find(pattern, basePath, limit))]);
-		if (computer instanceof Error && objects instanceof Error) throw computer;
-		const merged = new Map<string, FoundPath>();
-		for (const list of [computer, objects]) if (!(list instanceof Error)) for (const f of list) if (!merged.has(f.path)) merged.set(f.path, f);
-		return [...merged.values()].sort((a, b) => byWalk(a.path, b.path)).slice(0, limit);
-	}
-
-	async grep(query: string, options: GrepOptions = {}): Promise<GrepMatch[]> {
-		const [computer, objects] = await Promise.all([orLacks(this.#computer.grep(query, options)), orLacks(this.objects.grep(query, options))]);
-		if (computer instanceof Error && objects instanceof Error) throw computer;
-		// What only the objects hold: a file the computer has is searched there, whatever the objects keep of it.
-		const onComputer = new Map<string, boolean>();
-		const only: GrepMatch[] = [];
-		for (const m of objects instanceof Error ? [] : objects) {
-			if (!onComputer.has(m.path)) onComputer.set(m.path, !(computer instanceof Error) && (await this.#computer.stat(m.path).then(() => true, () => false)));
-			if (!onComputer.get(m.path)) only.push(m);
-		}
-		return [...(computer instanceof Error ? [] : computer), ...only].sort((a, b) => byWalk(a.path, b.path) || a.line - b.line).slice(0, options.limit);
-	}
-
-	staticList(root: string, path: string) {
-		return this.#either(() => this.#computer.staticList(root, path), () => this.objects.staticList(root, path));
-	}
-
-	staticRead(root: string, path: string) {
-		return this.#either(() => this.#computer.staticRead(root, path), () => this.objects.staticRead(root, path));
-	}
-
-	staticIdentity(root: string) {
-		return this.#either(() => this.#computer.staticIdentity(root), () => this.objects.staticIdentity(root));
-	}
-
-	async staticWrite(root: string, path: string, text: string, expectedRevision: string): Promise<StaticWritten> {
-		try {
-			return await this.#computer.staticWrite(root, path, text, expectedRevision);
-		} catch (error) {
-			const missing = lacks(error) || (error instanceof WorkspaceConflict && error.conflict.code === "missing");
-			if (missing && (await this.objects.stat(root).then((s) => s.isDirectory, () => false))) return this.objects.staticWrite(root, path, text, expectedRevision);
-			throw error;
-		}
-	}
-
-	/** The skills on the computer, and the ones written here that it does not have. The computer keeps the built-in skills itself; one too old to list its skills leaves them to the objects. */
-	async skillsList(): Promise<SkillEntry[]> {
-		const computer = await this.#computer.skillsList().catch(() => null);
-		if (!computer) return this.objects.skillsList();
-		const have = new Set(computer.map((s) => s.path));
-		return [...computer, ...(await this.objects.skillsList([])).filter((s) => !have.has(s.path))].sort(bySkill);
-	}
-}
-
-/** The files of the person `objects` is for: the paired computer's with the objects behind it, or the objects alone when there is no computer. */
-export function workspaceOf(objects: ObjectWorkspace, computer: Computer | null): SpaceWorkspace {
-	return computer ? new HybridWorkspace(objects, computer) : objects;
 }

@@ -3,21 +3,29 @@
 # through its claim link, a chat is answered by a Runner through a stand-in OpenAI-compatible model, an http_request is parked for approval and runs
 # after it is approved, an image round-trips through object storage, and a backup and restore bring the database and objects back.
 # Usage: scripts/compose/smoke.sh [--keep]    (needs Docker with compose; uses deploy/compose/.env, creating a local one if there is none)
-# PIM_SMOKE_PREBUILT=1 uses the images already tagged as .env's PIM_IMAGE and PIM_WEB_IMAGE instead of building them (CI builds them with its layer cache).
+# PIM_SMOKE_PREBUILT=1 uses the images already tagged as .env's PIM_IMAGE, PIM_WEB_IMAGE and PIM_SANDBOXD_IMAGE instead of building them (CI builds them with its layer cache).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 C="$ROOT/deploy/compose/pim.sh"
 URL=http://localhost:8088
 step() { printf '\n== %s\n' "$*"; }
-[ -e "$ROOT/deploy/compose/.env" ] || "$ROOT/deploy/compose/init-env.sh" "$URL" --image pim:v2-smoke --web-image pim-web:v2-smoke
+[ -e "$ROOT/deploy/compose/.env" ] || "$ROOT/deploy/compose/init-env.sh" "$URL" --image pim:v2-smoke --web-image pim-web:v2-smoke --sandboxd-image pim-sandboxd:v2-smoke
 grep -q '^PIM_AI_GATEWAY_URL=' "$ROOT/deploy/compose/.env" || printf 'PIM_AI_GATEWAY_URL=http://fakemodel:9000/v1\nPIM_AI_GATEWAY_KEY=none\nPIM_AI_GATEWAY_MODELS=fake-1\nPIM_DEFAULT_MODEL=gateway/fake-1\n' >> "$ROOT/deploy/compose/.env"
 IMAGE="$(grep '^PIM_IMAGE=' "$ROOT/deploy/compose/.env" | cut -d= -f2)"
 WEB_IMAGE="$(grep '^PIM_WEB_IMAGE=' "$ROOT/deploy/compose/.env" | cut -d= -f2)"
-step "build $IMAGE and $WEB_IMAGE"
+SANDBOXD_IMAGE="$(grep '^PIM_SANDBOXD_IMAGE=' "$ROOT/deploy/compose/.env" | cut -d= -f2)"; SANDBOXD_IMAGE="${SANDBOXD_IMAGE:-pim-sandboxd:v2-smoke}"
+step "build $IMAGE, $WEB_IMAGE and $SANDBOXD_IMAGE"
 [ -n "${PIM_SMOKE_PREBUILT:-}" ] || docker build -q -f "$ROOT/deploy/Dockerfile.server" -t "$IMAGE" "$ROOT"
 [ -n "${PIM_SMOKE_PREBUILT:-}" ] || docker build -q -f "$ROOT/deploy/Dockerfile.web" -t "$WEB_IMAGE" "$ROOT"
+[ -n "${PIM_SMOKE_PREBUILT:-}" ] || docker build -q -f "$ROOT/deploy/Dockerfile.sandboxd" -t "$SANDBOXD_IMAGE" "$ROOT"
 step "up"
 "$C" up -d --wait
+step "sandboxd"
+SBID="$("$C" ps -q sandboxd)"
+[ -n "$SBID" ] && [ "$(docker inspect -f '{{.State.Health.Status}}' "$SBID")" = healthy ] && echo "sandboxd is healthy"
+docker exec "$SBID" sandboxd --healthcheck && echo "sandboxd --healthcheck answers"
+# The roles reach it at PIM_SANDBOXD_URL with the secret, as codemode does: /status answers only with it.
+"$C" exec -T gate node -e 'fetch(process.env.PIM_SANDBOXD_URL + "/status", { headers: { authorization: "Bearer " + process.env.PIM_SANDBOXD_SECRET } }).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))' && echo "the gate reaches sandboxd with the secret"
 docker rm -f pim-fakemodel >/dev/null 2>&1 || true
 docker run -d --name pim-fakemodel --network pim_internal --network-alias fakemodel -v "$ROOT/scripts/compose/fake-model.mjs:/fake.mjs:ro" node:26-bookworm-slim node /fake.mjs >/dev/null
 JAR="$(mktemp)"

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Isolated smoke of the packaged Quickstart stack (docs/operations.md, "Quickstart"): disposable project, synthetic secrets
-# only, loopback only. It builds nothing itself — QS_BACKEND_IMAGE / QS_WEB_IMAGE name the locally built images under test —
+# only, loopback only. It builds nothing itself — QS_BACKEND_IMAGE / QS_WEB_IMAGE / QS_SANDBOXD_IMAGE name the locally built images under test —
 # then runs the real init.sh, migrates, checks edge HTTP (web and backend readiness through Caddy), least-privilege logins
 # and credential scoping in the resolved and actual container environments, a database + object roundtrip across container
 # recreation (no re-init), captures idle per-service resources, stops gracefully, and cleans up everything it created.
 #
-#   QS_BACKEND_IMAGE=pim-qs-backend:ci QS_WEB_IMAGE=pim-qs-web:ci bash scripts/quickstart/smoke.sh
+#   QS_BACKEND_IMAGE=pim-qs-backend:ci QS_WEB_IMAGE=pim-qs-web:ci QS_SANDBOXD_IMAGE=pim-qs-sandboxd:ci bash scripts/quickstart/smoke.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -18,6 +18,7 @@ fi
 PROJECT="pim-qs-${QS_RUN_ID:-$$}"
 BACKEND="${QS_BACKEND_IMAGE:?set QS_BACKEND_IMAGE to the locally built backend image}"
 WEB="${QS_WEB_IMAGE:?set QS_WEB_IMAGE to the locally built web image}"
+SANDBOXD="${QS_SANDBOXD_IMAGE:?set QS_SANDBOXD_IMAGE to the locally built sandboxd image}"
 COMPOSE=(docker compose --project-name "$PROJECT" -f "$ROOT/deploy/quickstart/compose.yaml")
 QS_TMP="$(mktemp -d)"
 CREATED_ENV=0
@@ -43,7 +44,7 @@ fail() { echo "QS_SMOKE FAILED: $*" >&2; exit 1; }
 wait_healthy() {
 	for _ in $(seq 1 90); do
 		all=1
-		for svc in postgres pim web; do
+		for svc in postgres pim web sandboxd; do
 			cid="$("${COMPOSE[@]}" ps -q "$svc" 2>/dev/null || true)"
 			[ -n "$cid" ] || { all=0; break; }
 			health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid")"
@@ -53,15 +54,15 @@ wait_healthy() {
 		sleep 5
 	done
 	"${COMPOSE[@]}" ps || true
-	"${COMPOSE[@]}" logs --tail=120 pim postgres web || true
+	"${COMPOSE[@]}" logs --tail=120 pim postgres web sandboxd || true
 	fail "services did not become healthy in time"
 }
 
 from_env() { sed -n "s/^$1=//p" .env | head -n 1; }
 
-echo "QS_SMOKE project=$PROJECT backend=$BACKEND web=$WEB"
+echo "QS_SMOKE project=$PROJECT backend=$BACKEND web=$WEB sandboxd=$SANDBOXD"
 CREATED_ENV=1
-./init.sh http://localhost:8088 --image "$BACKEND" --web-image "$WEB" >/dev/null
+./init.sh http://localhost:8088 --image "$BACKEND" --web-image "$WEB" --sandboxd-image "$SANDBOXD" >/dev/null
 [ -f runtime.env ] || fail "init.sh did not write runtime.env"
 for forbidden in POSTGRES_SUPERUSER_PASSWORD PIM_MIGRATOR_DB_PASSWORD PIM_ALL_DB_PASSWORD; do
 	grep -q "^${forbidden}=" runtime.env && fail "runtime.env carries $forbidden"
@@ -70,7 +71,12 @@ done
 
 "${COMPOSE[@]}" up -d
 wait_healthy
-echo "QS_SMOKE healthy: postgres pim web (caddy depends on pim+web health)"
+echo "QS_SMOKE healthy: postgres pim web sandboxd (caddy depends on pim+web health; pim depends on sandboxd health)"
+
+# The sandbox sidecar: healthy by its own --healthcheck, and reachable from pim with the secret, as codemode reaches it.
+"${COMPOSE[@]}" exec -T sandboxd sandboxd --healthcheck || fail "sandboxd --healthcheck failed"
+"${COMPOSE[@]}" exec -T pim node -e 'fetch(process.env.PIM_SANDBOXD_URL + "/status", { headers: { authorization: "Bearer " + process.env.PIM_SANDBOXD_SECRET } }).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))' || fail "pim cannot reach sandboxd /status with PIM_SANDBOXD_SECRET"
+echo "QS_SMOKE sandboxd: --healthcheck passes and pim reaches /status with the secret (codemode's path)"
 
 # Edge HTTP, loopback only: the web app at the root, backend readiness through Caddy.
 web_code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/)"
@@ -122,22 +128,29 @@ for svc in ("web", "caddy"):
     assert_neither(svc, ("POSTGRES_SUPERUSER_PASSWORD", "PIM_MIGRATOR_DB_PASSWORD", "PIM_ALL_DB_PASSWORD"))
 # migrator holds only its own pim_migrator login URL: no superuser or pim_all_login credential.
 assert_neither("migrator", ("POSTGRES_SUPERUSER_PASSWORD", "PIM_ALL_DB_PASSWORD"))
-print("QS_SMOKE resolved config: pim carries no superuser/migrator credential and no standalone PIM_ALL_DB_PASSWORD key; web/caddy carry no operator DB passwords; migrator carries only its own login URL")
+# sandboxd holds only its own secret (and its bind): no operator database password by name or value, and no env file.
+sb = env_of("sandboxd")
+assert set(sb) <= {"PIM_SANDBOXD_BIND", "PIM_SANDBOXD_SECRET"}, f"sandboxd resolved environment names { sorted(sb) }"
+assert sb.get("PIM_SANDBOXD_SECRET") == env.get("PIM_SANDBOXD_SECRET"), "sandboxd resolved secret is not .env's PIM_SANDBOXD_SECRET"
+assert_neither("sandboxd", ("POSTGRES_SUPERUSER_PASSWORD", "PIM_MIGRATOR_DB_PASSWORD", "PIM_ALL_DB_PASSWORD"))
+assert not services["sandboxd"].get("env_file"), "sandboxd unexpectedly reads an env file"
+assert env_of("pim").get("PIM_SANDBOXD_URL") == "http://sandboxd:8080", "pim resolved environment does not name sandboxd's address"
+print("QS_SMOKE resolved config: pim carries no superuser/migrator credential and no standalone PIM_ALL_DB_PASSWORD key; web/caddy carry no operator DB passwords; migrator carries only its own login URL; sandboxd carries only its secret")
 PY
 
 env_names() { # service, how to list its environment variable names
 	case "$1" in
-		caddy) "${COMPOSE[@]}" exec -T "$1" env | cut -d= -f1 ;;
+		caddy|sandboxd) "${COMPOSE[@]}" exec -T "$1" env | cut -d= -f1 ;;
 		*) "${COMPOSE[@]}" exec -T "$1" node -e 'console.log(Object.keys(process.env).join("\n"))' ;;
 	esac
 }
-for svc in pim web caddy; do
+for svc in pim web caddy sandboxd; do
 	names="$(env_names "$svc")"
 	for forbidden in POSTGRES_SUPERUSER_PASSWORD PIM_MIGRATOR_DB_PASSWORD PIM_ALL_DB_PASSWORD; do
 		case "$names" in *"$forbidden"*) fail "actual $svc container environment carries $forbidden";; esac
 	done
 done
-echo "QS_SMOKE actual containers: pim/web/caddy environments carry none of the operator DB password names"
+echo "QS_SMOKE actual containers: pim/web/caddy/sandboxd environments carry none of the operator DB password names"
 
 # Least-privilege login: pim_all_login is neither superuser nor BYPASSRLS, sees no tenant rows without an owner, and its
 # password does not open the migrator login.

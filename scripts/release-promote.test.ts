@@ -39,7 +39,7 @@ describe("the registry adapter", () => {
 });
 
 describe("stable and X.Y", () => {
-	it("end on the highest versions whatever order the releases finish in, for all three images", () => {
+	it("end on the highest versions whatever order the releases finish in, for every image", () => {
 		const d = new FakeDocker();
 		const reg = registry(d.run);
 		const tags: string[] = [];
@@ -76,7 +76,7 @@ describe("stable and X.Y", () => {
 		// 1.0.1 is qualified; 2.0.0 is not, and both reuse 1.0.0's web and computer images.
 		const publish = (d: FakeDocker, v: string) => {
 			d.publish(`${BASE}/pim:${v}`, `sha256:pim-${v}`);
-			for (const n of ["pim-web", "pim-computer"]) d.publish(`${BASE}/${n}:${v}`, `sha256:${n}-shared`);
+			for (const n of IMAGE_NAMES.filter((n) => n !== "pim")) d.publish(`${BASE}/${n}:${v}`, `sha256:${n}-shared`);
 		};
 		const tags = ["v1.0.0", "v1.0.1", "v2.0.0"];
 		const qualified = (v: string) => v !== "2.0.0";
@@ -120,6 +120,21 @@ describe("stable and X.Y", () => {
 		d.tags.set(`${BASE}/pim:stable`, "sha256:something-else");
 		expect(promoteStable({ owner: "o", tags: ["v1.0.0", "v1.1.0"], qualified: all, reg }).action).toBe("refuse");
 		expect(at(d, "stable")).toBe("sha256:something-else");
+	});
+
+	it("moves stable off a release that predates an image joining the set", () => {
+		// 1.0.0 was published before pim-sandboxd existed: it has no such image, so it is never complete again,
+		// but its backend still names the release stable stands on, and the next complete release moves it.
+		const d = new FakeDocker();
+		const reg = registry(d.run);
+		for (const n of IMAGE_NAMES.filter((n) => n !== "pim-sandboxd")) d.publish(`${BASE}/${n}:1.0.0`, `sha256:${n}-1.0.0`);
+		d.tags.set(`${BASE}/pim:stable`, "sha256:pim-1.0.0");
+		publishVersion(d, "1.1.0");
+		const result = promoteStable({ owner: "o", tags: ["v1.0.0", "v1.1.0"], qualified: all, reg });
+		expect(result).toMatchObject({ action: "set", stable: "1.1.0" });
+		for (const n of IMAGE_NAMES) expect(at(d, "stable", n)).toBe(`sha256:${n}-1.1.0`);
+		// The old release itself is not eligible again, sandboxd image or no.
+		expect(() => rollbackStable({ owner: "o", version: "1.0.0", tags: ["v1.0.0", "v1.1.0"], qualified: all, reg })).toThrow(/not an eligible release/);
 	});
 
 	it("does not take a registry outage for a registry with no releases", () => {
@@ -248,7 +263,7 @@ describe("edge", () => {
 		const before = probe.writes;
 		promote(probe, C);
 		const writes = probe.writes - before;
-		expect(writes).toBe(1 + IMAGE_NAMES.length + 1); // intent, three aliases, the finished record
+		expect(writes).toBe(1 + IMAGE_NAMES.length + 1); // intent, one alias per image, the finished record
 		for (let n = 1; n <= writes; n++) {
 			const d = setup();
 			d.failWrite = d.writes + n;

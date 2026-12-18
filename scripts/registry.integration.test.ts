@@ -46,7 +46,7 @@ describe.skipIf(!host)("the registry adapter against a real registry", () => {
 		expect(() => reg.exists("localhost:1/x/y:z")).toThrow(RegistryError);
 	});
 
-	it("moves stable and edge across all three images", () => {
+	it("moves stable and edge across every image", () => {
 		for (const name of IMAGE_NAMES) {
 			build(name, "1.0.0", { "org.opencontainers.image.version": "1.0.0" });
 			build(name, "1.1.0", { "org.opencontainers.image.version": "1.1.0" });

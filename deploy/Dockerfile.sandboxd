@@ -7,8 +7,9 @@
 #
 # Configuration is by environment (PIM_SANDBOXD_BIND, PIM_SANDBOXD_SECRET, and the
 # PIM_SANDBOXD_* limit variables documented in services/sandboxd/README.md). Liveness is
-# probed at GET /healthz; GET /status reports active sessions, executions, heap, uptime,
-# and the psychoscript build hash snapshots are pinned to.
+# probed at GET /healthz (`sandboxd --healthcheck`, the probe the slim runtime's healthcheck
+# runs); GET /status reports active sessions, executions, heap, uptime, and the
+# psychoscript build hash snapshots are pinned to.
 FROM rust:1.99.1-slim-bookworm AS builder
 # Cargo fetches the pinned psychoscript git dependency during the build.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \

@@ -8,7 +8,7 @@
 #      and celld is restarted and serves again.
 # Usage: scripts/compose/celld-verify.sh [--keep]    (needs Docker with compose, curl and about 3 GiB of free memory)
 # It runs as its own Compose project (pim-celld-verify) on 127.0.0.1:8088, and refuses to start when deploy/compose/.env exists, because that file may be a deployment's: it makes a throwaway .env
-# and removes it, the project and its volumes afterwards. PIM_SMOKE_PREBUILT=1 uses the images already tagged pim:v2-celld-verify and pim-web:v2-celld-verify instead of building them.
+# and removes it, the project and its volumes afterwards. PIM_SMOKE_PREBUILT=1 uses the images already tagged pim:v2-celld-verify, pim-web:v2-celld-verify and pim-sandboxd:v2-celld-verify instead of building them.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 COMPOSE_DIR="$ROOT/deploy/compose"
@@ -49,7 +49,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$COMPOSE_DIR/init-env.sh" http://localhost:8088 --image pim:v2-celld-verify --web-image pim-web:v2-celld-verify >/dev/null
+"$COMPOSE_DIR/init-env.sh" http://localhost:8088 --image pim:v2-celld-verify --web-image pim-web:v2-celld-verify --sandboxd-image pim-sandboxd:v2-celld-verify >/dev/null
 printf 'PIM_DEPLOY_DOMAIN=http://deploy.localhost:8088\nPIM_DEPLOY_SITE=http://*.deploy.localhost:8088\n' >> "$COMPOSE_DIR/.env"
 env_get() { sed -n "s/^$1=//p" "$COMPOSE_DIR/.env" | tail -1; }
 CELLD_KEY="$(env_get CELLD_S3_ACCESS_KEY)"; CELLD_SECRET="$(env_get CELLD_S3_SECRET_KEY)"
@@ -60,6 +60,7 @@ if [ -z "${PIM_SMOKE_PREBUILT:-}" ]; then
 	step "build the images"
 	docker build -q -f "$ROOT/deploy/Dockerfile.server" -t pim:v2-celld-verify "$ROOT"
 	docker build -q -f "$ROOT/deploy/Dockerfile.web" -t pim-web:v2-celld-verify "$ROOT"
+	docker build -q -f "$ROOT/deploy/Dockerfile.sandboxd" -t pim-sandboxd:v2-celld-verify "$ROOT"
 fi
 
 step "up: the whole stack, as a deployment starts it, with celld before any app is deployed"

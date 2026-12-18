@@ -22,6 +22,10 @@ PIM_SANDBOXD_SECRET=... PIM_SANDBOXD_BIND=0.0.0.0:8080 sandboxd
 docker build -f deploy/Dockerfile.sandboxd -t pim-sandboxd:0.1.0 .
 ```
 
+`sandboxd --healthcheck` probes its own `GET /healthz` on loopback at the configured
+bind's port and exits 0 only on a 200 answer; it is the container healthcheck (the slim
+runtime image has no curl or wget).
+
 Environment: `PIM_SANDBOXD_BIND` (or `PORT`), `PIM_SANDBOXD_SECRET`,
 `PIM_SANDBOXD_MAX_HEAP_BYTES` (default 64 MiB, hard ceiling 128 MiB),
 `PIM_SANDBOXD_SLICE_MS` (500), `PIM_SANDBOXD_TIMEOUT_MS` (30000),

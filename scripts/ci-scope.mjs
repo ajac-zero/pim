@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Which parts of Pim a change reaches, so CI, the image builds and the smoke test run only what it can affect (docs/operations.md, "What CI runs").
 //
-// The unit is a component: each workspace package under packages/, each daemon under services/ (computer, displayd, hostopsd, workspace-agentd, deploy-broker, web-host), and each top-level
+// The unit is a component: each workspace package under packages/, each daemon under services/ (computer, displayd, hostopsd, workspace-agentd, deploy-broker, web-host, sandboxd), and each top-level
 // directory that holds code or data (web, deploy, scripts, docs, config). The graph between them is read from the code, not written down: `workspace:` dependencies in package.json, and every
 // import, `new URL(...)` and path literal in a source file that is written relative to it and leads into another component; `DECLARED_INPUTS` adds the few reads that are not
 // written that way (a test that reads a manifest). A change reaches its component and everything that depends on it, transitively, so a shared package fans out to its dependents
@@ -155,7 +155,7 @@ export function reach(graph, files) {
 }
 
 /** The Dockerfiles, and the images each builds. */
-export const IMAGES = { backend: "deploy/Dockerfile.server", web: "deploy/Dockerfile.web", computer: "deploy/Dockerfile.computer" };
+export const IMAGES = { backend: "deploy/Dockerfile.server", web: "deploy/Dockerfile.web", computer: "deploy/Dockerfile.computer", sandboxd: "deploy/Dockerfile.sandboxd" };
 
 /** The paths a Dockerfile copies into its image (not from another stage), relative to the repository: what its build can read. */
 export function copySources(dockerfile, root = ROOT) {
@@ -213,6 +213,7 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 				"image-backend": buildImages && images.backend,
 				"image-web": buildImages && images.web,
 				"image-computer": buildImages && images.computer,
+				"image-sandboxd": buildImages && images.sandboxd,
 				// The registry adapter and the promotions against a real buildx and registry.
 				// The self-hosted Langfuse recipe against real Docker: what it renders, pins and starts, and the exporter that feeds it. Not on every full run: the images are heavy.
 				langfuse: changed.some((f) => inside(f, "deploy/langfuse") || inside(f, "deploy/compose") || inside(f, "packages/ops/src/observability") || f === "packages/server/src/telemetry.ts" || f === "scripts/langfuse-smoke.mjs" || f === "scripts/langfuse-qualify.sh"),
@@ -228,8 +229,8 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 			node: { computer: has("services/computer"), scripts: !proseOnly || reached.has("scripts") },
 			desktop: has("services/computer") || has("services/displayd"),
 			images,
-			// The smoke test boots the whole stack from the two images and the Compose files.
-			smoke: full || images.backend || images.web || changed.some((f) => inside(f, "deploy/compose") || inside(f, "scripts/compose") || inside(f, "scripts/backup")),
+			// The smoke test boots the whole stack from its images and the Compose files.
+			smoke: full || images.backend || images.web || images.sandboxd || changed.some((f) => inside(f, "deploy/compose") || inside(f, "scripts/compose") || inside(f, "scripts/backup")),
 		};
 	};
 	const everything = (reason) => {

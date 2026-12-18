@@ -33,7 +33,7 @@ describe('the stack on Docker Compose', () => {
 		assert.match(validateOp({ id: 'a', name: 'restart', args: { service: 'gate; id' } }, COMPOSE_SERVICES).error, /must be one of/)
 	})
 
-	test('deploys a commit by building the backend and the web images under their names and bringing the stack up healthy', async () => {
+	test('deploys a commit by building the backend, web and sandbox images under their names and bringing the stack up healthy', async () => {
 		const d = await start()
 		const r = await op(d, 'deploy', { ref: h.repo.c3 })
 		assert.equal(r.state, 'succeeded', r.summary)
@@ -41,9 +41,10 @@ describe('the stack on Docker Compose', () => {
 		const builds = ran('docker', (a) => a[0] === 'build')
 		const build = builds[0]
 		assert.deepEqual(build.args, ['build', '-f', 'deploy/Dockerfile.server', '--build-arg', `PIM_REVISION=${h.repo.c3}`, '-t', 'pim:test', '.'])
-		// The interface is built from the same commit, so a deploy never leaves the backend running without its web app or with another commit's.
-		assert.deepEqual(builds.map((b) => b.args.slice(0, 3)), [['build', '-f', 'deploy/Dockerfile.server'], ['build', '-f', 'deploy/Dockerfile.web']])
+		// The interface and the sandbox are built from the same commit, so a deploy never leaves the backend running without its web app or with another commit's.
+		assert.deepEqual(builds.map((b) => b.args.slice(0, 3)), [['build', '-f', 'deploy/Dockerfile.server'], ['build', '-f', 'deploy/Dockerfile.web'], ['build', '-f', 'deploy/Dockerfile.sandboxd']])
 		assert.deepEqual(builds[1].args, ['build', '-f', 'deploy/Dockerfile.web', '--build-arg', `PIM_REVISION=${h.repo.c3}`, '-t', 'pim-web:test', '.'])
+		assert.deepEqual(builds[2].args, ['build', '-f', 'deploy/Dockerfile.sandboxd', '-t', 'pim-sandboxd:test', '.'])
 		assert.equal(build.cwd, await import('node:fs').then((fs) => fs.realpathSync(h.repo.checkout)))
 		const up = ran('pimsh', (a) => a[0] === 'up')[0]
 		assert.deepEqual(up.args.slice(0, 3), ['up', '-d', '--wait'])
@@ -116,6 +117,19 @@ describe('the stack on Docker Compose', () => {
 			assert.match(r.summary, /PIM_WEB_IMAGE/)
 			assert.equal(ran('docker', (a) => a[0] === 'build').length, 0)
 			assert.equal(ran('pimsh', (a) => a[0] === 'up').length, 0)
+			h.close()
+		}
+	})
+
+	test('refuses a deploy that could not build the sandbox with the backend: PIM_SANDBOXD_IMAGE missing, or a pulled digest', async () => {
+		for (const env of ['PIM_IMAGE=pim:test\nPIM_WEB_IMAGE=pim-web:test\n', 'PIM_IMAGE=pim:test\nPIM_WEB_IMAGE=pim-web:test\nPIM_SANDBOXD_IMAGE=ghcr.io/ajac-zero/pim-sandboxd:stable@sha256:abc\n']) {
+			const d = await start(undefined, env)
+			const r = await op(d, 'deploy', { ref: h.repo.c3 })
+			assert.notEqual(r.state, 'succeeded')
+			assert.match(r.summary, /PIM_SANDBOXD_IMAGE/)
+			assert.equal(ran('docker', (a) => a[0] === 'build').length, 0)
+			assert.equal(ran('pimsh', (a) => a[0] === 'up').length, 0)
+			assert.equal(h.head(), h.repo.c2)
 			h.close()
 		}
 	})

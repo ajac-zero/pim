@@ -1,7 +1,7 @@
 # Pim, portable: one Docker Compose stack with no Kubernetes, no Temporal and nothing from Cloudflare or AWS.
 #
 #   cp env.example .env     # then replace every CHANGE_ME
-#   docker compose up -d                        # core: caddy, postgres, pgbouncer, nats, seaweedfs, migrator, gate, live, runner, forge, maintenance, and web (the interface, its own image)
+#   docker compose up -d                        # core: caddy, postgres, pgbouncer, nats, seaweedfs, migrator, gate, live, runner, forge, maintenance, web (the interface, its own image), and sandboxd (codemode's sandbox, its own image)
 #   docker compose up -d --scale runner=3       # more Runners; partitions are leased between them
 #   docker compose --profile computer up -d     # personal-computer relay and TURN (relay, coturn)
 #   docker compose --profile local-computer up -d  # pim-computer on this machine, paired like any other computer (docs/operations.md "A computer on the same machine")
@@ -52,11 +52,16 @@ x-pim: &pim
     PIM_METRICS_PORT: "9464"
     # The proxy sets the client address and this secret on every request; roles answer only requests that carry it.
     PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+    # Codemode runs only in the sandboxd sidecar (services/sandboxd), never in a role: every role is given where it
+    # is and the secret it authenticates with, and waits for it below. The migrator ignores both.
+    PIM_SANDBOXD_URL: http://sandboxd:8080
+    PIM_SANDBOXD_SECRET: ${PIM_SANDBOXD_SECRET:?set PIM_SANDBOXD_SECRET in .env}
   depends_on: &pim-deps
     migrator: { condition: service_completed_successfully }
     pgbouncer: { condition: service_healthy }
     nats: { condition: service_healthy }
     objects-init: { condition: service_completed_successfully }
+    sandboxd: { condition: service_healthy }
 
 # What the gate and forge roles, the two that reach coding sandboxes, are given to authenticate to the OpenShell gateway (the coding profile fills the volume; PIM_OPENSHELL_GATEWAY in .env turns it on).
 x-openshell-env: &openshell-env
@@ -363,6 +368,32 @@ services:
     volumes: [pim-web:/web-releases]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+
+  # The codemode sandbox (services/sandboxd, deploy/Dockerfile.sandboxd): the standalone Rust psychoscript sandbox
+  # every codemode script runs in, reached by the roles at PIM_SANDBOXD_URL with PIM_SANDBOXD_SECRET. It is stateless
+  # — a session's snapshot bytes live with the client, not here — holds no credential but that secret, and is on
+  # `internal` only, publishing no port: the roles are its only callers. Pulled from the published image; `up --build`
+  # makes it from this checkout instead (set PIM_SANDBOXD_IMAGE=pim-sandboxd:local to keep it). `pim.sh update` pulls
+  # it with the backend and web images and pins PIM_SANDBOXD_IMAGE to the digest, as it does them.
+  sandboxd:
+    build: { context: ../.., dockerfile: deploy/Dockerfile.sandboxd }
+    image: ${PIM_SANDBOXD_IMAGE:-ghcr.io/ajac-zero/pim-sandboxd:stable}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+    environment:
+      PIM_SANDBOXD_BIND: "0.0.0.0:8080"
+      PIM_SANDBOXD_SECRET: ${PIM_SANDBOXD_SECRET:?set PIM_SANDBOXD_SECRET in .env}
+    healthcheck:
+      # The image is debian:bookworm-slim, which has no wget or curl; the binary probes its own /healthz.
+      test: ["CMD", "/usr/local/bin/sandboxd", "--healthcheck"]
       interval: 10s
       timeout: 3s
       retries: 6

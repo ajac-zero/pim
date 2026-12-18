@@ -16,7 +16,7 @@ export const dockerRun = (args, input) => {
 };
 
 /** The images of a release, by repository name; each is published under `<host>/<owner>/<name>`. */
-export const IMAGE_NAMES = ["pim", "pim-web", "pim-computer"];
+export const IMAGE_NAMES = ["pim", "pim-web", "pim-computer", "pim-sandboxd"];
 
 /** A registry that could not be read or written (an outage, a refused login, an answer that is not understood): never to be taken for "there is no such image". */
 export class RegistryError extends Error {}

@@ -2,8 +2,8 @@
  * Distinct Pim-managed filesystem tools (`file_*`) and scoped Outpost tools (`outpost_*`).
  *
  * - Pim-managed files (`file_read`, `file_list`, `file_find`, `file_search`, `file_write`, `file_edit`, `file_delete`)
- *   operate exclusively on Pim's `ObjectWorkspace` under `/workspace`. They never silently divert to a paired Outpost or
- *   use `HybridWorkspace`, and they keep working identically when no Outpost is paired or online.
+ *   operate exclusively on Pim's `ObjectWorkspace` under `/workspace`. They never silently divert to a paired Outpost,
+ *   and they keep working identically when no Outpost is paired or online.
  * - Outpost tools (`outpost_file_*`, `outpost_shell`, `outpost_desktop_*`, `outpost_browser_*`, `outpost_app_*`) are
  *   explicitly bound to a resolved `{ outpostId, incarnation, label }` captured by `withOutpostContext(name, fn)` before
  *   durable nested call admission. Every call authorization-checks `computer:use` and the owner's active (non-revoked)
@@ -733,15 +733,16 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 								} else if (request.operation === "skills-reset") {
 									result = await app.relay.call(p, "files", "skills_reset", { name: request.name }, SKILLS_CALL_MS, pinned);
 								} else if (request.operation === "list") result = { apps: await app.computerApps.list(p) };
-								else if (request.operation === "inspect") result = await app.computerApps.inspect(p, request.root);
+								// The shell that asked is on this exact Outpost: opening or inspecting through it binds the app to that Outpost, whose files are then its only store.
+								else if (request.operation === "inspect") result = await app.computerApps.inspect(p, request.root, pinned);
 								else {
-									const existing = request.document ? (await app.computerApps.list(p)).find((item) => item.root === request.root) : undefined;
+									const existing = request.document ? (await app.computerApps.list(p)).find((item) => item.root === request.root && item.computerId === pinned.computerId) : undefined;
 									if (request.document && !existing?.documentRoot) throw new Error("Configure the app's document root first: pim app open PATH --data-root DOCUMENT_DIRECTORY");
 									const opened = await app.computerApps.open(p, {
 										root: request.root,
 										...(request.documentRoot ? { documentRoot: request.documentRoot } : existing?.documentRoot ? { documentRoot: existing.documentRoot } : {}),
 										...(request.document ? { document: request.document } : {}),
-									});
+									}, pinned);
 									result = opened;
 									app.notices.publish(p.ownerId, PIMOS_OPEN, { ...(chat ? { chatId: chat } : {}), target: { kind: "computer-app", appId: opened.id, ...(request.document ? { document: request.document } : {}) } });
 								}

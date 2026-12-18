@@ -1,6 +1,6 @@
 /**
  * The person's files as pi-durable's `ExecutionEnv` (a `FileSystem` and a `Shell`), for the tools that ask the harness for the call's environment (`runtime.env()`) instead of Pim's own `file_*`
- * tools. The files are the space's (`SpaceWorkspace`): the paired computer's folder with the objects behind it, or the objects alone with no computer. The shell is the computer's alone: with
+ * tools. The files are the space's (`SpaceWorkspace`) in the one store the caller bound: Pim's objects for the space env the agent host makes, or one bound Outpost's folder where a caller binds it. The shell is the computer's alone: with
  * none connected, `exec` answers `shell_unavailable` at once. It runs a command as asked and does not ask a person first, as the `shell` tool does, so only tools that do their own approval may use it.
  *
  * A folder exists while it has a file in it (the objects keep no empty folders), so `createDir` of a new folder is made when a file is written into it, and a temporary folder is only a name.

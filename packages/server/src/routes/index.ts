@@ -5,9 +5,7 @@
  */
 import { computerAppRoutes } from "./computer-apps.ts";
 import { openUiRoutes } from "./openui.ts";
-import { NotFoundError } from "@pim/app/errors";
-import type { Reply, Route } from "@pim/app/http";
-import { CapabilityUnavailableError } from "@pim/contracts/authz";
+import type { Route } from "@pim/app/http";
 import { fileRoutes } from "./chat-files.ts";
 import { adminCompatRoutesFor } from "./admin.ts";
 import { bootRoutes } from "./boot.ts";
@@ -26,31 +24,18 @@ import { guestRoutes } from "./guests.ts";
 import { hostRoutes, managedComputerRoutes } from "../hostops/routes.ts";
 
 /**
- * The files screen has two stores: the paired computer's folder (`computer.ts`) and the objects an agent saves under /workspace without one, such as the images it draws
- * (`chat-files.ts`). A listing shows both; a file is read from the objects first, then the computer; a write or delete goes to the computer, or to the objects when none
- * is connected (or, for a delete, when the computer has no such file).
+ * `/api/files` names one store per request, never a merge of two. Without `?outpost=` the path is Pim's own files (`chat-files.ts`):
+ * listed, read, written and deleted in the objects whether zero, one or many Outposts are paired, connected, offline or missing the
+ * folder — a paired computer is not consulted, discovered or fallen back to. With an explicit `?outpost=<idOrName>` the path is that
+ * Outpost's files (`computer.ts`, as `managedComputerRoutes` leaves it): bound strictly to the named computer, failing closed when it is
+ * offline (501 `capability_unavailable`), with no fallback to Pim or to any other computer, even where Pim holds a file at the same path.
  */
-function filesOverBoth(computer: Route[], objects: Route[]): Route[] {
+export function filesByStore(computer: Route[], objects: Route[]): Route[] {
 	const mine = (r: Route, other: Route[]) => other.find((o) => o.method === r.method && o.pattern.source === r.pattern.source);
-	const none = (error: unknown) => error instanceof CapabilityUnavailableError;
 	return computer.map((c) => {
 		const o = mine(c, objects);
 		if (!o) return c;
-		const key = `${c.method} ${c.pattern.source}`;
-		const run: Route["run"] = async (ctx) => {
-			// When `?outpost=<idOrName>` is explicitly specified, stay strictly on that Outpost with zero cloud fallback.
-			if (ctx.url.searchParams.get("outpost")) return c.run(ctx);
-			if (key.startsWith("GET") || key.startsWith("HEAD")) {
-				if (c.pattern.source.includes("content")) return o.run(ctx).catch((error) => (error instanceof NotFoundError ? c.run(ctx).catch((inner) => Promise.reject(none(inner) ? error : inner)) : Promise.reject(error)));
-				const [fromObjects, fromComputer] = [await o.run(ctx), await c.run(ctx).catch((error) => (none(error) ? undefined : Promise.reject(error)))];
-				if (!fromComputer) return fromObjects;
-				const entries = new Map<string, { path: string; name: string; type: string }>();
-				for (const r of [fromObjects, fromComputer] as Reply[]) for (const e of (r.body as { entries: { path: string; name: string; type: string }[] }).entries) entries.set(e.path, e);
-				const sorted = [...entries.values()].sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1));
-				return { ...fromComputer, body: { ...(fromComputer.body as object), entries: sorted } };
-			}
-			return c.run(ctx).catch((error) => (none(error) || (key.startsWith("DELETE") && error instanceof NotFoundError) ? o.run(ctx) : Promise.reject(error)));
-		};
+		const run: Route["run"] = async (ctx) => (ctx.url.searchParams.get("outpost") ? c.run(ctx) : o.run(ctx));
 		return { ...c, run };
 	});
 }
@@ -70,7 +55,7 @@ export const webCompatRoutesFor = (env: Record<string, string | undefined>): Rou
 	...chatgptImagesRoutes(env),
 	// The computer host and host operations, and a person's computer where the host keeps it (`../hostops/`): before the computer routes, which answer none paired.
 	...hostRoutes({ env }),
-	...filesOverBoth(managedComputerRoutes(computerRoutes()), fileRoutes()),
+	...filesByStore(managedComputerRoutes(computerRoutes()), fileRoutes()),
 	...bridgeRoutes(env),
 	...adminCompatRoutesFor(env),
 	...chatRoutesFor(env),

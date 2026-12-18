@@ -1,5 +1,5 @@
 // The person's files under /workspace as the objects `<owner>/files/workspace/...`, with no computer; and the same operations on the real pim-computer file handlers, so what the two
-// answer is compared, not assumed. The hybrid of the two is tried with a computer that has some files and the objects others.
+// answer is compared, not assumed. The two stores are separate: the last describe tries each with the other holding a conflicting file at the same path.
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -12,7 +12,7 @@ import { App } from "../src/app.ts";
 import { connect } from "../src/db.ts";
 import { FileObjectStore, MemoryObjectStore } from "../src/objects.ts";
 import { ComputerError, type Computer } from "../src/relay.ts";
-import { ComputerWorkspace, globPattern, ObjectWorkspace, type SpaceWorkspace, WorkspaceConflict, workspaceOf, workspacePath } from "../src/workspace.ts";
+import { ComputerWorkspace, globPattern, ObjectWorkspace, type SpaceWorkspace, WorkspaceConflict, workspacePath } from "../src/workspace.ts";
 import { bootstrap, freshDatabase, member } from "./support/fixture.ts";
 
 const sha = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
@@ -422,105 +422,86 @@ describe("the objects answer as the computer does", () => {
 	});
 });
 
-describe("a computer with the objects behind it", () => {
-	const hybrid = () => workspaceOf(objectsFor(), computer);
-	/** A file that only the computer has, and one that only the objects have (a picture drawn while it was offline). */
+describe("the two stores are separate, and neither falls back to the other", () => {
+	/** A file that only the computer has, written through its own handlers. */
 	const onComputer = (file: string, text: string) => new ComputerWorkspace(computer).write(file, Buffer.from(text));
+	const onDisk = (file: string) => path.join(root, file.slice("/workspace".length));
 
-	it("reads, stats, lists, finds and searches what only the objects have, and prefers the computer's own", async () => {
+	it("Pim reads, stats, lists, finds and searches only its own, whatever the computer holds at the same path", async () => {
 		const base = dir();
-		const ws = hybrid();
+		const ws = objectsFor();
 		await onComputer(`${base}/both.txt`, "computer tea");
 		await onComputer(`${base}/only-computer.txt`, "tea");
-		await put(objectsFor(), `${base}/both.txt`, "stale tea");
-		await put(objectsFor(), `${base}/images/drawn.png`, PNG);
-		await put(objectsFor(), `${base}/notes/only-objects.txt`, "tea too");
-		expect(utf8((await ws.read(`${base}/both.txt`)).bytes)).toBe("computer tea");
+		await put(ws, `${base}/both.txt`, "pim tea");
+		await put(ws, `${base}/demos/openui-demo.openui`, "canvas");
+		await put(ws, `${base}/images/drawn.png`, PNG);
+		// The computer has no `demos` or `images` folder at all: the listing, the read and the canvas's folder check are Pim's alone.
+		expect(utf8((await ws.read(`${base}/both.txt`)).bytes)).toBe("pim tea");
+		expect(utf8((await ws.read(`${base}/demos/openui-demo.openui`)).bytes)).toBe("canvas");
 		expect(Buffer.from((await ws.read(`${base}/images/drawn.png`)).bytes).equals(PNG)).toBe(true);
-		expect((await ws.stat(`${base}/images/drawn.png`)).size).toBe(PNG.length);
 		expect((await ws.stat(`${base}/images`)).isDirectory).toBe(true);
-		expect(await failure(ws.read(`${base}/nothing.txt`))).toMatchObject({ status: 404 });
-		expect((await ws.readdir(base)).map((e) => `${e.isDirectory ? "dir" : "file"} ${e.name}`)).toEqual(["dir images", "dir notes", "file both.txt", "file only-computer.txt"]);
-		expect((await ws.find("**", base)).map((f) => f.path.slice(base.length))).toEqual(["/both.txt", "/images", "/images/drawn.png", "/notes", "/notes/only-objects.txt", "/only-computer.txt"]);
-		// The copy the computer holds is the one that is searched.
-		expect((await ws.grep("tea", { path: base })).map((m) => `${m.path.slice(base.length)}:${m.text}`)).toEqual(["/both.txt:computer tea", "/notes/only-objects.txt:tea too", "/only-computer.txt:tea"]);
+		expect(await failure(ws.read(`${base}/only-computer.txt`))).toMatchObject({ status: 404 });
+		expect((await ws.readdir(base)).map((e) => `${e.isDirectory ? "dir" : "file"} ${e.name}`)).toEqual(["dir demos", "dir images", "file both.txt"]);
+		expect((await ws.find("**", base)).map((f) => f.path.slice(base.length))).toEqual(["/both.txt", "/demos", "/demos/openui-demo.openui", "/images", "/images/drawn.png"]);
+		expect((await ws.grep("tea", { path: base })).map((m) => `${m.path.slice(base.length)}:${m.text}`)).toEqual(["/both.txt:pim tea"]);
 		expect(await failure(ws.readdir(`${base}/none`))).toMatchObject({ status: 404 });
 	});
 
-	it("edits a file that only the objects have there, with the hash it was read at, and creates new files on the computer", async () => {
+	it("Pim writes and deletes only its own: a conditional write to a Pim file is held at its Pim hash, and the computer's copy is untouched", async () => {
 		const base = dir();
-		const ws = hybrid();
-		await put(objectsFor(), `${base}/drawn.txt`, "v1");
-		expect(await failure(ws.write(`${base}/drawn.txt`, Buffer.from("x"), "absent"))).toMatchObject({ conflict: { code: "exists", currentHash: sha("v1") } });
-		expect(await failure(ws.write(`${base}/drawn.txt`, Buffer.from("x"), sha("stale")))).toMatchObject({ conflict: { code: "hash_mismatch" } });
-		await ws.write(`${base}/drawn.txt`, Buffer.from("v2"), sha("v1"));
-		expect(utf8((await objectsFor().read(`${base}/drawn.txt`)).bytes)).toBe("v2");
-		await expect(fs.stat(path.join(root, base.slice("/workspace".length), "drawn.txt"))).rejects.toThrow();
+		const ws = objectsFor();
+		await onComputer(`${base}/drawn.txt`, "computer v1");
+		await put(ws, `${base}/drawn.txt`, "pim v1");
+		expect(await failure(ws.write(`${base}/drawn.txt`, Buffer.from("x"), "absent"))).toMatchObject({ conflict: { code: "exists", currentHash: sha("pim v1") } });
+		expect(await failure(ws.write(`${base}/drawn.txt`, Buffer.from("x"), sha("computer v1")))).toMatchObject({ conflict: { code: "hash_mismatch" } });
+		await ws.write(`${base}/drawn.txt`, Buffer.from("pim v2"), sha("pim v1"));
+		expect(utf8((await ws.read(`${base}/drawn.txt`)).bytes)).toBe("pim v2");
+		expect(await fs.readFile(onDisk(`${base}/drawn.txt`), "utf8")).toBe("computer v1");
 		await ws.write(`${base}/fresh/new.txt`, Buffer.from("new"), "absent");
-		expect(await fs.readFile(path.join(root, base.slice("/workspace".length), "fresh/new.txt"), "utf8")).toBe("new");
-		await expect(objectsFor().stat(`${base}/fresh/new.txt`)).rejects.toThrow();
+		expect(utf8((await ws.read(`${base}/fresh/new.txt`)).bytes)).toBe("new");
+		await expect(fs.stat(onDisk(`${base}/fresh/new.txt`))).rejects.toThrow();
+		await ws.delete(`${base}/drawn.txt`);
+		expect(await failure(ws.stat(`${base}/drawn.txt`))).toMatchObject({ status: 404 });
+		// The computer's file at the same path is still there, and still the computer's.
+		expect(await fs.readFile(onDisk(`${base}/drawn.txt`), "utf8")).toBe("computer v1");
+		expect(await failure(ws.delete(`${base}/drawn.txt`))).toMatchObject({ status: 404 });
 	});
 
-	it("deletes from both, so a file does not come back from the one that is left", async () => {
+	it("a bound computer's workspace reads only that computer's, and a missing file there is missing even where Pim has it", async () => {
 		const base = dir();
-		const ws = hybrid();
-		await onComputer(`${base}/both.txt`, "c");
-		await put(objectsFor(), `${base}/both.txt`, "o");
-		await put(objectsFor(), `${base}/only/o.txt`, "o");
-		await onComputer(`${base}/dir/c.txt`, "c");
-		await ws.delete(`${base}/both.txt`);
-		await ws.delete(`${base}/only`, true);
-		await ws.delete(`${base}/dir`, true);
-		for (const gone of ["both.txt", "only/o.txt", "dir/c.txt"]) expect(await failure(ws.stat(`${base}/${gone}`)), gone).toMatchObject({ status: 404 });
-		expect(await failure(ws.delete(`${base}/both.txt`))).toMatchObject({ status: 404 });
-		expect(await failure(ws.delete("/workspace", true))).not.toBeNull();
+		const ws = new ComputerWorkspace(computer);
+		await onComputer(`${base}/both.txt`, "computer tea");
+		await put(objectsFor(), `${base}/both.txt`, "pim tea");
+		await put(objectsFor(), `${base}/only-pim.txt`, "pim only");
+		expect(utf8((await ws.read(`${base}/both.txt`)).bytes)).toBe("computer tea");
+		expect(await failure(ws.read(`${base}/only-pim.txt`))).toMatchObject({ status: 404 });
+		expect((await ws.readdir(base)).map((e) => e.name)).toEqual(["both.txt"]);
+		// A computer that answers with an error is the answer: nothing is read from Pim instead.
+		const broken = { ...computer, call: async () => { throw new ComputerError(502, "disk full", { code: "ENOSPC" }); } } as unknown as Computer;
+		expect(await failure(new ComputerWorkspace(broken).read(`${base}/both.txt`))).toMatchObject({ message: "disk full" });
+		expect(await failure(new ComputerWorkspace(broken).write(`${base}/b.txt`, Buffer.from("x")))).toMatchObject({ message: "disk full" });
 	});
 
-	it("opens a static app that is in the objects, and one on the computer, and writes each where it is", async () => {
+	it("static apps: each store serves its own root, and the other's root is missing there", async () => {
 		const base = dir();
-		const ws = hybrid();
 		await put(objectsFor(), `${base}/offline/index.html`, "offline");
 		await onComputer(`${base}/online/index.html`, "online");
-		expect(utf8(Buffer.from((await ws.staticRead(`${base}/offline`, "index.html")).data, "base64"))).toBe("offline");
-		expect(utf8(Buffer.from((await ws.staticRead(`${base}/online`, "index.html")).data, "base64"))).toBe("online");
-		expect((await ws.staticIdentity(`${base}/offline`)).files).toEqual({ "index.html": sha("offline") });
-		expect((await ws.staticList(`${base}/offline`, "")).entries.map((e) => e.name)).toEqual(["index.html"]);
-		await ws.staticWrite(`${base}/offline`, "index.html", "offline 2", sha("offline"));
-		await ws.staticWrite(`${base}/online`, "index.html", "online 2", sha("online"));
-		expect(utf8((await objectsFor().read(`${base}/offline/index.html`)).bytes)).toBe("offline 2");
-		expect(await fs.readFile(path.join(root, base.slice("/workspace".length), "online/index.html"), "utf8")).toBe("online 2");
-		expect(await failure(ws.staticRead(`${base}/nowhere`, "index.html"))).toMatchObject({ status: 404 });
-		expect(await failure(ws.staticWrite(`${base}/nowhere`, "a.html", "x", "absent"))).toMatchObject({ status: 404 });
-	});
-
-	it("lists the computer's skills with the ones written here that it lacks, and the objects alone when the computer cannot list them", async () => {
-		const ws = hybrid();
-		await new ComputerWorkspace(computer).write("/workspace/skills/on-computer/SKILL.md", Buffer.from("---\nname: on-computer\ndescription: Here\n---\n"));
-		await put(objectsFor(), "/workspace/skills/in-objects/SKILL.md", "---\nname: in-objects\ndescription: There\n---\n");
-		await put(objectsFor(), "/workspace/skills/on-computer/SKILL.md", "---\nname: on-computer\ndescription: Stale\n---\n");
-		const machineWithSkills = { ...machine, skills: { list: async () => [{ name: "on-computer", description: "Here", path: "/workspace/skills/on-computer/SKILL.md" }] } };
-		const before = machine;
-		machine = machineWithSkills as unknown as Machine;
-		try {
-			expect((await ws.skillsList()).map((s) => `${s.name}: ${s.description}`)).toEqual(["in-objects: There", "on-computer: Here"]);
-		} finally {
-			machine = before;
-		}
-		// A computer too old to keep skills: the objects' own list, with the built-in skills.
-		expect((await ws.skillsList()).map((s) => s.name)).toEqual(expect.arrayContaining(["computer-apps", "in-objects", "shared-documents"]));
-	});
-
-	it("falls back to the objects when the computer goes away between the check and the call", async () => {
-		const base = dir();
-		const gone = { ...computer, call: async () => { throw new ComputerError(503, "The computer is offline."); } } as unknown as Computer;
-		const ws = workspaceOf(objectsFor(), gone);
-		await ws.write(`${base}/a.txt`, Buffer.from("kept"));
-		expect(utf8((await ws.read(`${base}/a.txt`)).bytes)).toBe("kept");
-		expect((await ws.readdir(base)).map((e) => e.name)).toEqual(["a.txt"]);
-		await ws.delete(`${base}/a.txt`);
-		expect(await failure(ws.stat(`${base}/a.txt`))).toMatchObject({ status: 404 });
-		// A computer that answers with an error is not gone: its error is the answer.
-		const broken = { ...computer, call: async () => { throw new ComputerError(502, "disk full", { code: "ENOSPC" }); } } as unknown as Computer;
-		expect(await failure(workspaceOf(objectsFor(), broken).write(`${base}/b.txt`, Buffer.from("x")))).toMatchObject({ message: "disk full" });
+		const pim = objectsFor();
+		const device = new ComputerWorkspace(computer);
+		expect(utf8(Buffer.from((await pim.staticRead(`${base}/offline`, "index.html")).data, "base64"))).toBe("offline");
+		// Pim's static read of the computer's root is a plain missing file there, never the computer's bytes.
+		expect(await failure(pim.staticRead(`${base}/online`, "index.html"))).toMatchObject({ status: 404 });
+		// The bound computer's static read of Pim's root never answers Pim's bytes either: on this host the
+		// computer's own scoped handler refuses (it needs the native helper on macOS), and that refusal — not
+		// a fallback — is the answer. On a host where it runs, the same call is an ENOENT from the computer.
+		const refused = await failure(device.staticRead(`${base}/offline`, "index.html"));
+		expect(refused).not.toBeNull();
+		expect((refused as Error).message).not.toContain("offline");
+		expect((await pim.staticIdentity(`${base}/offline`)).files).toEqual({ "index.html": sha("offline") });
+		expect((await pim.staticList(`${base}/offline`, "")).entries.map((e) => e.name)).toEqual(["index.html"]);
+		await pim.staticWrite(`${base}/offline`, "index.html", "offline 2", sha("offline"));
+		expect(utf8((await pim.read(`${base}/offline/index.html`)).bytes)).toBe("offline 2");
+		// Pim's static write left the computer's file at the same-shaped path untouched.
+		expect(await fs.readFile(onDisk(`${base}/online/index.html`), "utf8")).toBe("online");
 	});
 });

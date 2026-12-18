@@ -2,19 +2,17 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { posix } from "node:path";
 import type { Principal } from "@pim/contracts/identity";
 import type { Db } from "./db.ts";
-import type { Computer, Relay } from "./relay.ts";
+import type { Relay } from "./relay.ts";
 import type { Authorizer } from "./authz.ts";
 import {
 	BadRequestError,
-	CapabilityUnavailableError,
 	ConflictError,
-	ForbiddenError,
 	NotFoundError,
 	PimError,
 	RefusedError,
 } from "./errors.ts";
 import { type Objects, sniffImage } from "./objects.ts";
-import { ObjectWorkspace, type SpaceWorkspace, WorkspaceConflict, workspaceOf } from "./workspace.ts";
+import { ComputerWorkspace, ObjectWorkspace, type SpaceWorkspace, WorkspaceConflict } from "./workspace.ts";
 
 /** What one `pim.chat.compose` call may carry: a text, and a few attachments each as large as a file the computer moves, in all at most a mebibyte. */
 export const CHAT_LIMITS = { text: 100_000, attachments: 4, attachmentBytes: 512 * 1024, totalBytes: 1024 * 1024 };
@@ -33,9 +31,14 @@ export type ComputerApp = {
 	title: string;
 	entry: string;
 	documentRoot: string | null;
+	/** The store the app was opened in: '' for Pim's own files, an Outpost id for that Outpost's, or null for a registration that predates
+	 *  the column and has not been bound yet (migration 0733 binds the rows durable evidence proves; the rest bind when reopened). */
+	computerId: string | null;
 	link: string;
 };
-const columns = `id, root, title, entry, document_root AS "documentRoot"`;
+/** An explicitly bound Outpost, as the pinned shell broker on that Outpost hands it over: its id, and the session incarnation it was bound at. */
+export type BoundOutpost = { computerId: string; incarnation?: string };
+const columns = `id, root, title, entry, document_root AS "documentRoot", computer_id AS "computerId"`;
 export function computerPath(value: unknown): string {
 	if (
 		typeof value !== "string" ||
@@ -66,8 +69,15 @@ export function relativePath(value: unknown, empty = false): string {
 	return value;
 }
 /**
- * Static apps and the documents they edit, in the person's files under /workspace: on their paired computer when one is connected, and in the objects behind /workspace
- * (`./workspace.ts`) when none is, so a person with no computer opens and edits them all the same. Listing and getting what was opened is only the application's own record.
+ * Static apps and the documents they edit, under /workspace in exactly one store, the one the app was opened in. Registration is
+ * store-scoped: the same root opened in Pim and from two Outposts is three apps, three ids and three links, and opening it in one
+ * store never retargets another store's link. An app opened in Pim (from the canvas or the apps API) keeps its files in Pim's objects
+ * (`./workspace.ts`) — with no computer paired, connected or passed over, and never read from or written to a computer at the same path.
+ * An app opened from an Outpost's shell, bound to that Outpost by the pinned broker (`BoundOutpost`), keeps its files on that one
+ * computer: served while it is connected, refused when it is not, and never from the objects. The binding is the row's `computer_id`
+ * ('' for Pim, an Outpost id for its, null while a legacy registration is unbound), recorded at open; reopening in the same store keeps
+ * the row and its link, and only an unbound legacy row takes the store it is reopened from. Listing and getting what was opened is only
+ * the application's own record.
  */
 export class ComputerApps {
 	constructor(
@@ -76,16 +86,29 @@ export class ComputerApps {
 		private authz: Authorizer,
 		private objects: Objects,
 	) {}
-	/** The person's files for `p`: the computer's when one is connected and `p` may use it, with the objects behind it; the objects alone otherwise. */
-	private async space(p: Principal, capability: string): Promise<SpaceWorkspace> {
-		let computer: Computer | null = null;
-		try {
-			await this.authz.enforce(p, "computer:use");
-			computer = await this.relay.acquire(p.ownerId, capability);
-		} catch (error) {
-			if (!(error instanceof CapabilityUnavailableError || error instanceof ForbiddenError)) throw error;
-		}
-		return workspaceOf(new ObjectWorkspace({ db: this.db, objects: this.objects, authz: this.authz }, p), computer);
+	/** Pim's own files for `p`: the objects under /workspace, with no computer consulted at all. */
+	private pimSpace(p: Principal): SpaceWorkspace {
+		return new ObjectWorkspace({ db: this.db, objects: this.objects, authz: this.authz }, p);
+	}
+	/** The bound Outpost's files for `p`: acquired by its recorded id and incarnation, failing closed when it has gone. */
+	private async deviceSpace(p: Principal, bound: BoundOutpost, capability: string): Promise<SpaceWorkspace> {
+		const computer = await this.relay.acquireTarget(p, bound, capability);
+		return new ComputerWorkspace(computer);
+	}
+	/** The store an opened app lives in, by the binding its record carries. An unbound legacy registration (computer_id null) has no
+	 *  proven store: it is refused rather than guessed, until reopened from a store, which binds it. No fallback, ever. */
+	private async spaceForApp(p: Principal, app: ComputerApp, capability: string): Promise<SpaceWorkspace> {
+		if (app.computerId === null)
+			throw new RefusedError(
+				`This app (${app.root}) was registered before apps recorded their store, and none has been proven for it since. Reopen it to bind it: from the Outpost that holds it (pim app open ${app.root}) or, if its files are Pim's, from Pim (canvas_open_app). Its link works again once bound.`,
+				"unbound_app",
+			);
+		return app.computerId === "" ? this.pimSpace(p) : this.deviceSpace(p, { computerId: app.computerId }, capability);
+	}
+	/** The store an inspect or open reads: the explicitly bound Outpost's where one is named, else Pim's. Never another store's
+	 *  existing registration at the same root: the entry point names the store, and each store's registration stands on its own. */
+	private async spaceForRoot(p: Principal, bound: BoundOutpost | undefined, capability: string): Promise<SpaceWorkspace> {
+		return bound ? this.deviceSpace(p, bound, capability) : this.pimSpace(p);
 	}
 	private view(row: Omit<ComputerApp, "link">): ComputerApp {
 		return { ...row, link: `/computer-apps/${row.id}` };
@@ -115,9 +138,9 @@ export class ComputerApps {
 		if (!row) throw new NotFoundError("Computer app not found");
 		return this.view(row);
 	}
-	async inspect(p: Principal, root: string) {
+	async inspect(p: Principal, root: string, bound?: BoundOutpost) {
 		root = computerPath(root);
-		const space = await this.space(p, "static app files");
+		const space = await this.spaceForRoot(p, bound, "static app files");
 		return this.inspectIn(space, root);
 	}
 	private async inspectIn(space: SpaceWorkspace, root: string) {
@@ -160,9 +183,11 @@ export class ComputerApps {
 	async open(
 		p: Principal,
 		args: { root: string; documentRoot?: string; document?: string },
+		/** The Outpost this open is explicitly bound to, where the pinned shell broker on it names it; absent, the app is Pim's. */
+		bound?: BoundOutpost,
 	) {
 		await this.authz.enforce(p, "api:write");
-		const info = await this.inspect(p, args.root);
+		const info = await this.inspect(p, args.root, bound);
 		const documentRoot = args.documentRoot
 			? computerPath(args.documentRoot)
 			: null;
@@ -175,31 +200,40 @@ export class ComputerApps {
 			throw new BadRequestError(
 				"App assets and documents must use separate directories",
 			);
-		if (info.manifestId)
-			await this.db.owner(p.ownerId, async (tx) => {
+		// The store this open names: '' for Pim, the bound Outpost's id for its. Registration is scoped by it below.
+		// Manifest move, legacy bind and the upsert are one transaction: a failure later in the open leaves no
+		// partial move or binding behind, and a resolved row's store is never changed by another store's open.
+		const storeId = bound?.computerId ?? "";
+		const row = await this.db.owner(p.ownerId, async (tx) => {
+			if (info.manifestId)
 				await tx.query(
-					"UPDATE pim_app.computer_apps SET root=$2 WHERE manifest_id=$1 AND root<>$2",
-					[info.manifestId, info.root],
+					"UPDATE pim_app.computer_apps SET root=$2 WHERE manifest_id=$1 AND COALESCE(computer_id,'')=$3 AND root<>$2",
+					[info.manifestId, info.root, storeId],
 				);
-			});
-		const row = await this.db.owner(
-			p.ownerId,
-			async (tx) =>
-				(
-					await tx.query(
-						`INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry,document_root,manifest_id) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(owner_id,root) DO UPDATE SET manifest_id=excluded.manifest_id, title=excluded.title, entry=excluded.entry, document_root=COALESCE(excluded.document_root,computer_apps.document_root) RETURNING ${columns}`,
-						[
-							randomUUID(),
-							p.ownerId,
-							info.root,
-							info.title,
-							info.entry,
-							documentRoot,
-							info.manifestId ?? null,
-						],
-					)
-				).rows[0],
-		);
+			// An unbound legacy registration at this root takes the store a bound open proves it lives in, keeping its id and
+			// link; a Pim open binds the same row itself, through the store key on the upsert. Bound rows of other stores
+			// are untouched, and a resolved row's store is never rewritten here.
+			if (bound)
+				await tx.query(
+					"UPDATE pim_app.computer_apps SET computer_id=$2 WHERE root=$1 AND computer_id IS NULL AND NOT EXISTS (SELECT 1 FROM pim_app.computer_apps x WHERE x.root=$1 AND x.computer_id=$2)",
+					[info.root, bound.computerId],
+				);
+			return (
+				await tx.query(
+					`INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry,document_root,manifest_id,computer_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(owner_id,(COALESCE(computer_id,'')),root) DO UPDATE SET manifest_id=excluded.manifest_id, title=excluded.title, entry=excluded.entry, document_root=COALESCE(excluded.document_root,computer_apps.document_root), computer_id=excluded.computer_id RETURNING ${columns}`,
+					[
+						randomUUID(),
+						p.ownerId,
+						info.root,
+						info.title,
+						info.entry,
+						documentRoot,
+						info.manifestId ?? null,
+						storeId,
+					],
+				)
+			).rows[0];
+		});
 		const app = this.view(row);
 		if (args.document) {
 			this.documentPath(app, args.document);
@@ -224,7 +258,7 @@ export class ComputerApps {
 		return relativePath(full.slice(app.documentRoot.length + 1));
 	}
 	async identity(p: Principal, app: ComputerApp): Promise<string> {
-		return (await (await this.space(p, "files")).staticIdentity(app.root)).identity;
+		return (await (await this.spaceForApp(p, app, "files")).staticIdentity(app.root)).identity;
 	}
 	private recent = new Map<string, number[]>();
 	/** Counts one use of `what` by this app, refusing it past its rate. */
@@ -298,7 +332,7 @@ export class ComputerApps {
 		if (!["list", "read", "write"].includes(op))
 			throw new BadRequestError("Unsupported file operation");
 		const path = this.documentPath(app, args.path);
-		const space = await this.space(p, "files");
+		const space = await this.spaceForApp(p, app, "files");
 		if (op === "list") {
 			const result = await space.staticList(app.documentRoot!, path);
 			return {
@@ -365,9 +399,8 @@ export class ComputerApps {
 				).rows[0],
 		);
 		if (!app) throw new NotFoundError();
-		const computer = await this.relay.acquire(owner, "files").catch((error) => (error instanceof CapabilityUnavailableError ? null : Promise.reject(error)));
-		// The owner has been checked above, and the token is the app's own: the files are read as the owner's.
-		const space = workspaceOf(new ObjectWorkspace({ db: this.db, objects: this.objects, authz: this.authz }, { kind: "user", ownerId: account.ownerId, role: account.role, sessionId: "static-assets" }), computer);
+		// The owner has been checked above, and the token is the app's own: the files are read as the owner's, from the one store the app was opened in.
+		const space = await this.spaceForApp({ kind: "user", ownerId: account.ownerId, role: account.role, sessionId: "static-assets" }, app, "files");
 		const current = await space.staticIdentity(app.root);
 		if (current.identity !== identity)
 			throw new RefusedError(

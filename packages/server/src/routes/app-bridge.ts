@@ -13,7 +13,7 @@ import { openString } from "@pim/app/crypto";
 import { BadRequestError, NotFoundError, PimError } from "@pim/app/errors";
 import { type Route, route } from "@pim/app/http";
 import type { Principal } from "@pim/contracts/identity";
-import { publicUrl } from "../agent-tools.ts";
+import { bindFetch, publicUrl } from "../agent-tools.ts";
 import { type ConnectorRow, McpAuthError, type McpTool, parseCredential, resultText, type Transport, withSession } from "../connector-tools.ts";
 import { digestOf, ok } from "./admin-util.ts";
 import { askModel } from "./app-model.ts";
@@ -101,7 +101,7 @@ const granted = (app: App, ownerId: string, s: Subject, capability: string) =>
 export type Bridge = { call(p: Principal, s: Subject, op: unknown, args: Record<string, unknown>): Promise<{ value: unknown } | { needs: { capability: string; label: string } }>; grant(p: Principal, s: Subject, capability: unknown): Promise<string> };
 
 export function createBridge(app: App, env: Env, fetcher: typeof fetch = fetch): Bridge {
-	const transport: Transport = { fetch: fetcher, allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl };
+	const transport: Transport = { fetch: bindFetch(fetcher), allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl };
 	return {
 		async call(p, s, op, args) {
 			if (typeof op !== "string") throw new BadRequestError("op is required");

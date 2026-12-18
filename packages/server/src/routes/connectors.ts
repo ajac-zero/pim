@@ -5,7 +5,7 @@
  */
 import { BadRequestError } from "@pim/app/errors";
 import { ok, route, type Route } from "@pim/app/http";
-import { publicUrl } from "../agent-tools.ts";
+import { bindFetch, publicUrl } from "../agent-tools.ts";
 import { ConnectorService } from "../connector-service.ts";
 import { type Env } from "../native/native.ts";
 import { receiveWatchEvent } from "../watches.ts";
@@ -18,7 +18,7 @@ const escape = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)}
 const resultPage = (result: { name: string } | { error: string }) =>
 	html(200, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Pim</title><body style="font:15px/1.5 system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1.5rem;color:#222"><h1 style="font-size:1.25rem">${"name" in result ? `${escape(result.name)} is connected` : "It didn't connect"}</h1><p>${"name" in result ? "You can close this tab and go back to Pim: its tools are ready." : escape(result.error)}</p><p><a href="/">Back to Pim</a></p></body></html>`, { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'", "referrer-policy": "no-referrer" });
 
-const transportOf = (env: Env) => ({ fetch, allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl });
+const transportOf = (env: Env) => ({ fetch: bindFetch(), allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl });
 
 export function connectorScreens(env: Env = process.env): Route[] {
 	const service = (app: Parameters<Route["run"]>[0]["app"]) => new ConnectorService(app, env, transportOf(env));

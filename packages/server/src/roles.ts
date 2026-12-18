@@ -39,7 +39,7 @@ import { deliverForgeWakes } from "./forge-wakes.ts";
 import { deployRoutes } from "./deploy-routes.ts";
 import { codingAdminRoutes, forgeAuthenticator, forgeRoutes, projectedTranscripts, snapshotRoutes } from "./gate-extras.ts";
 import { mcpFetchTools } from "./connector-tools.ts";
-import { publicUrl } from "./agent-tools.ts";
+import { bindFetch, publicUrl } from "./agent-tools.ts";
 import { ConnectorService } from "./connector-service.ts";
 import { reconcileWatches, renewDue, RENEW_MARGIN_MS } from "./watches.ts";
 import type { WakeBus } from "./wake-bus.ts";
@@ -146,7 +146,7 @@ export async function startGate(config: ProcessConfig, env: Env, host: Host, pul
 	instrumentPool(db.pool, metrics, "gate");
 	const objects = objectsOf(config, env);
 	const crypto = keyringFromProcessEnv(env);
-	const app = new App(db, objects, { fetchTools: mcpFetchTools({ fetch, allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }), ...(crypto ? { crypto } : {}), ...(env.PIM_APP_SECRET_KEY ? { appKey: env.PIM_APP_SECRET_KEY } : {}), transcripts: projectedTranscripts(db.pool), ...(chatgptFromEnv(env) ? { chatgpt: chatgptFromEnv(env)! } : {}), allowHttpConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", env, ...(mailerFrom(env) ? { mailer: mailerFrom(env)! } : {}) }).limitSpaces();
+	const app = new App(db, objects, { fetchTools: mcpFetchTools({ fetch: bindFetch(), allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }), ...(crypto ? { crypto } : {}), ...(env.PIM_APP_SECRET_KEY ? { appKey: env.PIM_APP_SECRET_KEY } : {}), transcripts: projectedTranscripts(db.pool), ...(chatgptFromEnv(env) ? { chatgpt: chatgptFromEnv(env)! } : {}), allowHttpConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", env, ...(mailerFrom(env) ? { mailer: mailerFrom(env)! } : {}) }).limitSpaces();
 	// Whether a chat is working a turn is what Live's projection of the sidebar says: it is how a trigger knows its last run is over before it hands on the next.
 	app.triggers.chatBusy = chatBusyOf(app);
 	if (pulse) publishRevocations(app, pulse);
@@ -563,7 +563,7 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 	const notifier = { vapid: vapidFromEnv(env), subject: env.PIM_VAPID_SUBJECT || config.publicUrl, allowPrivate: env.PIM_PUSH_ALLOW_PRIVATE === "1" };
 	const keys = keyringFromProcessEnv(env);
 	// An erased account's native connectors' grants are revoked at their providers first, which needs the keys that opened them.
-	const grants = keys ? new ConnectorService(new App(app, objects, { crypto: keys, env }), env, { fetch, allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }) : undefined;
+	const grants = keys ? new ConnectorService(new App(app, objects, { crypto: keys, env }), env, { fetch: bindFetch(), allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }) : undefined;
 	// Durable codemode triggers run only with a sandboxd configured (`PIM_SANDBOXD_URL`); unset, the tick below is a no-op and nothing is claimed.
 	const codemode = codemodeRunnerFromEnv(env);
 	// A codemode script's `tools.connector_call`, after its trigger's allow-list has passed: a native
@@ -596,7 +596,7 @@ export async function startMaintenance(config: ProcessConfig, env: Env, host: Ho
 		// Watches' subscriptions are matched to the triggers and grants that are running out are asked for again (`watches.ts`), every fifteen seconds.
 		if (keys && (everyPass || Date.now() - lastRenewal > 15_000)) {
 			lastRenewal = Date.now();
-			const watching = { app: new App(app, objects, { crypto: keys }), crypto: keys, transport: { fetch, allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }, publicUrl: env.PIM_PUBLIC_URL, now: Date.now };
+			const watching = { app: new App(app, objects, { crypto: keys }), crypto: keys, transport: { fetch: bindFetch(), allowPrivate: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", check: publicUrl }, publicUrl: env.PIM_PUBLIC_URL, now: Date.now };
 			// The subscriptions match the triggers first (a deleted or paused watch is unsubscribed, a new one subscribed), then the grants that are running out are renewed.
 			if ((await reconcileWatches(watching, maint).catch((e) => (console.error("watch reconcile", e), 0))) > 0) did = true;
 			if ((await renewDue(watching, maint).catch((e) => (console.error("watch renewal", e), 0))) > 0) did = true;

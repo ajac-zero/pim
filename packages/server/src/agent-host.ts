@@ -32,7 +32,7 @@ import { OwnerId, type Principal } from "@pim/contracts/identity";
 import { openString, type KeyringCrypto } from "@pim/app/crypto";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { PartitionContext, RunnerOptions } from "@pim/runtime/runner";
-import { chatPrincipal, chatToolLimits, pimExtensions, timeZoneOf, type ToolDeps } from "./agent-tools.ts";
+import { bindFetch, chatPrincipal, chatToolLimits, pimExtensions, timeZoneOf, type ToolDeps } from "./agent-tools.ts";
 import { BUILTIN_SKILLS } from "./builtin-skills.ts";
 import { connectedTo, pimWorkspace, skillsIndex } from "./space-workspace.ts";
 import { createSpaceExecutionEnv } from "./space-env.ts";
@@ -858,7 +858,7 @@ export function createAgentHost(options: AgentHostOptions) {
 		const models = await refreshCatalog(ownerId);
 		const metered = meter(limited(failover.wrap(models, ownerId), ownerId), (message, model, task) => void recordCall(ownerId, "background", null, null, `mc_${randomUUID()}`, message, model, undefined, task));
 		const registry = createRegistry();
-		const deps: ToolDeps = { ownerId, partitionId: partition.partitionId, runtime: db, app: options.app, forge: options.forge, relay: options.relay, fetch: options.fetch ?? fetch, now, toolTimeoutMs: options.stallMs?.tool, crypto: options.crypto, allowPrivateConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", images: imageSources(ownerId), imagesOf: imageSources, chatOf: (conversationId) => publicChatId(ownerId, conversationId) };
+		const deps: ToolDeps = { ownerId, partitionId: partition.partitionId, runtime: db, app: options.app, forge: options.forge, relay: options.relay, fetch: bindFetch(options.fetch), now, toolTimeoutMs: options.stallMs?.tool, crypto: options.crypto, allowPrivateConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", images: imageSources(ownerId), imagesOf: imageSources, chatOf: (conversationId) => publicChatId(ownerId, conversationId) };
 		const ctx = (conversationId: number | string) => publicChatId(ownerId, conversationId).then((chat) => readContext(ownerId, chat));
 		/** Whether a computer is connected, asked once for the sections of one request. */
 		const computers = new Map<string, Promise<boolean>>();

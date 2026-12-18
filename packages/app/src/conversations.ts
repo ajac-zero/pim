@@ -497,7 +497,7 @@ async function reopen(tx: Tx, chatId: string): Promise<void> {
  */
 async function resume(tx: Tx, chatId: string): Promise<void> {
 	await tx.query("UPDATE pim_app.conversations SET continued_from = NULL WHERE continued_from = $1", [chatId]);
-	await tx.query("UPDATE pim_app.conversations SET continued_to = NULL, archived_at = NULL WHERE public_chat_id = $1", [chatId]);
+	await tx.query("UPDATE pim_app.conversations SET continued_to = NULL, archived_at = NULL, updated_at = CASE WHEN archived_at IS NOT NULL THEN now() ELSE updated_at END WHERE public_chat_id = $1", [chatId]);
 }
 
 /** What a temporary agent is: made by a permanent agent for one task and kept on the task's chat (`conversations.ephemeral_agent`), not among the person's agents; it has no memory. */

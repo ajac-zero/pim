@@ -16,6 +16,7 @@ import {
 import { toast } from "sonner";
 import { AgentIcon } from "~/components/agent-icon";
 import { AppIcon } from "~/components/app-icon";
+import { CodemodeDialog } from "~/components/chat/codemode-dialog";
 import { imageContent } from "~/components/chat/composer";
 import { Markdown } from "~/components/chat/markdown-lazy";
 import { ReplyImages } from "~/components/chat/reply-blocks";
@@ -1536,6 +1537,7 @@ export const WorkedSteps = memo(function WorkedSteps({
   live,
   apps,
   stateKey,
+  onOpenCodemode,
 }: {
   steps: WorkStep[];
   ms: number | null;
@@ -1545,16 +1547,26 @@ export const WorkedSteps = memo(function WorkedSteps({
   apps: ToolApps;
   /** Stable row key, under which expanded state survives virtual unmounting. */
   stateKey?: string;
+  /** Opens a `codemode` call's inspector in the chat's canvas; absent, its step opens only the dialog. */
+  onOpenCodemode?: (callId: string) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = usePersistedFlag(
     stateKey ?? `work:${steps[0]?.at ?? ""}:${steps[0]?.text ?? ""}`,
   );
+  // The `codemode` call being inspected, by id: looked up in the steps as
+  // they grow, so the dialog (and the run) updates while it is open.
+  const [inspectCallId, setInspectCallId] = useState<string | null>(null);
+  const inspecting = inspectCallId
+    ? steps.find((step) => step.callId === inspectCallId)
+    : undefined;
   // A tool used again and again is one step, with how many times and how long in all.
   const views: (ReturnType<typeof stepView> & {
     approval?: WorkStep["approval"];
     outpost?: string;
     nested?: WorkStep["nested"];
+    callId?: string;
+    tool: string | null;
     count: number;
     at?: number;
     ms?: number | null;
@@ -1563,8 +1575,11 @@ export const WorkedSteps = memo(function WorkedSteps({
   for (const step of steps) {
     const view = stepView(step, apps, t);
     const last = views.at(-1);
+    // A `codemode` call is its own step, never merged with another: each carries its own script.
     if (
       last &&
+      step.tool !== "codemode" &&
+      last.tool !== "codemode" &&
       !step.nested?.length &&
       !last.nested?.length &&
       last.text === view.text &&
@@ -1589,6 +1604,8 @@ export const WorkedSteps = memo(function WorkedSteps({
       approval: step.approval,
       outpost: step.outpost,
       nested: step.nested,
+      callId: step.callId,
+      tool: step.tool,
       count: 1,
       at: step.at,
       ms: step.ms,
@@ -1599,12 +1616,8 @@ export const WorkedSteps = memo(function WorkedSteps({
   const waiting = steps.some((step) => step.approval === "pending");
   const list = (
     <StepList live={live}>
-      {views.map((view, index) => (
-        <StepRow
-          // biome-ignore lint/suspicious/noArrayIndexKey: the steps only grow, in order.
-          key={index}
-          icon={view.icon}
-        >
+      {views.map((view, index) => {
+        const label = (
           <span
             className={cn(
               "min-w-0 [overflow-wrap:anywhere]",
@@ -1627,15 +1640,49 @@ export const WorkedSteps = memo(function WorkedSteps({
               waitedMs={view.waitedMs}
             />
           </span>
-          {view.approval && <ApprovalMark status={view.approval} />}
-        </StepRow>
-      ))}
+        );
+        // A `codemode` step opens its inspector: the script it ran is the agent's work, worth reading.
+        const inspectable =
+          view.tool === "codemode" && view.callId !== undefined;
+        return (
+          <StepRow
+            // biome-ignore lint/suspicious/noArrayIndexKey: the steps only grow, in order.
+            key={index}
+            icon={view.icon}
+          >
+            {inspectable ? (
+              <button
+                type="button"
+                onClick={() => setInspectCallId(view.callId ?? null)}
+                title={view.text}
+                className="min-w-0 cursor-pointer rounded-sm text-left transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {label}
+              </button>
+            ) : (
+              label
+            )}
+            {view.approval && <ApprovalMark status={view.approval} />}
+          </StepRow>
+        );
+      })}
     </StepList>
+  );
+  const dialog = (
+    <CodemodeDialog
+      step={inspecting}
+      open={inspectCallId !== null}
+      onOpenChange={(next) => {
+        if (!next) setInspectCallId(null);
+      }}
+      {...(onOpenCodemode && { onOpenInCanvas: onOpenCodemode })}
+    />
   );
   if (live) {
     return (
       <div data-work className="w-full">
         {list}
+        {dialog}
       </div>
     );
   }
@@ -1657,6 +1704,7 @@ export const WorkedSteps = memo(function WorkedSteps({
         />
       </button>
       {(open || waiting) && list}
+      {dialog}
     </div>
   );
 });

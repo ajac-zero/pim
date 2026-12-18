@@ -24,6 +24,7 @@ import {
   writeSummaryOpen,
 } from "~/components/chat/activity-toggle";
 import { CanvasTabs } from "~/components/chat/canvas-tabs";
+import { CodemodeInspector } from "~/components/chat/codemode-dialog";
 import { Composer } from "~/components/chat/composer";
 import { ChatHeader } from "~/components/chat/header";
 import { LiveButtons } from "~/components/chat/live-buttons";
@@ -42,15 +43,18 @@ import { useElementHeight } from "~/hooks/use-element-size";
 import {
   type CanvasSearch,
   closeCanvasTab,
+  codemodeTab,
+  isCodemodeTab,
   isComputerAppTab,
   isFilePath,
   openCanvasTab,
+  parseCodemodeTab,
   parseComputerAppTab,
 } from "~/lib/canvas";
 import { canvasSessions, requestReveal } from "~/lib/canvas-live";
 import { pim, type UserContent } from "~/lib/pim-api";
 import { pimClient, textOf, usePimClient } from "~/lib/pim-client";
-import { modelError } from "~/lib/pim-view";
+import { findCodemodeStep, modelError } from "~/lib/pim-view";
 import { sessionsQuery, suggestionsQuery } from "~/lib/queries";
 import { useTabs } from "~/lib/tabs";
 import { cn } from "~/lib/utils";
@@ -58,7 +62,7 @@ import { cn } from "~/lib/utils";
 /** The canvas's width, as a percentage of the page beside the sidebar, which the person can drag. */
 const CANVAS_WIDTH = { default: 56, min: 30, max: 75 };
 
-/** What the canvas beside the chat shows: an app version, a file, a static computer app, or one of the chat's tasks. */
+/** What the canvas beside the chat shows: an app version, a file, a static computer app, a `codemode` call, or one of the chat's tasks. */
 type ChatSearch = CanvasSearch & { task?: string };
 
 /** The strip, in pixels, an overlay scrollbar draws in at the thread's edge. */
@@ -121,13 +125,20 @@ export const Route = createFileRoute("/chat/$sessionId")({
     const app = parseComputerAppTab(search.app)
       ? (search.app as string)
       : undefined;
+    const codemode = parseCodemodeTab(search.codemode)
+      ? (search.codemode as string)
+      : undefined;
     // The canvas shows an app before a file, as it always has.
     const shown =
-      artifact ?? app ?? (isFilePath(search.file) ? search.file : undefined);
+      artifact ??
+      app ??
+      codemode ??
+      (isFilePath(search.file) ? search.file : undefined);
     return {
       ...(artifact && { artifact }),
       ...(Number.isSafeInteger(v) && v > 0 && { v }),
       ...(app && { app }),
+      ...(codemode && { codemode }),
       ...(isFilePath(search.file) && { file: search.file }),
       ...(shown && {
         tabs: [
@@ -175,7 +186,15 @@ function SessionNotFound() {
 function ChatPage() {
   const { t, locale } = useI18n();
   const { sessionId } = Route.useParams();
-  const { artifact, v, file, app, tabs = [], task } = Route.useSearch();
+  const {
+    artifact,
+    v,
+    file,
+    app,
+    codemode,
+    tabs = [],
+    task,
+  } = Route.useSearch();
   const navigate = useNavigate();
   const page = useRef<HTMLElement>(null);
   const [canvasWidth, setCanvasWidth] = useStoredSize(
@@ -186,7 +205,7 @@ function ChatPage() {
   // Leaving the chat remembers what its canvas showed. The ref is set in an
   // effect so that, on a switch, it still holds the chat being left.
   useEffect(() => {
-    canvas.current = { artifact, v, file, app, tabs, task };
+    canvas.current = { artifact, v, file, app, codemode, tabs, task };
   });
   useEffect(
     () => () => {
@@ -208,7 +227,10 @@ function ChatPage() {
       replace: true,
     });
   // Files and apps open together share one strip of tabs, in place of a lone title.
-  const shown = artifact ?? app ?? file;
+  const shown = artifact ?? app ?? codemode ?? file;
+  // A `codemode` step clicked in the thread opens beside these tabs, as one of them.
+  const openCodemodeInCanvas = (callId: string) =>
+    showCanvas(openCanvasTab({ tabs }, codemodeTab(callId)));
   const strip =
     shown && tabs.length > 1 ? (
       <CanvasTabs
@@ -450,6 +472,7 @@ function ChatPage() {
                 pending={pending}
                 // A message given up on goes back in the message box, to send again or change.
                 onDiscard={handleDiscard}
+                onOpenCodemode={openCodemodeInCanvas}
                 // A ui block's form sends its turn the same way the composer does.
                 sendTurn={sendUiTurn}
                 composerHeight={composerHeight}
@@ -609,8 +632,35 @@ function ChatPage() {
               </div>
             );
           })}
+          {tabs.filter(isCodemodeTab).map((tab) => {
+            const { callId } = parseCodemodeTab(tab) as { callId: string };
+            return (
+              <div
+                key={tab}
+                className={cn(
+                  "flex min-h-0 flex-1 flex-col",
+                  tab !== shown && "hidden",
+                )}
+              >
+                <CodemodeInspector
+                  variant="canvas"
+                  step={findCodemodeStep(
+                    ready ? [...view.entries, ...view.live] : view.entries,
+                    callId,
+                  )}
+                  tabs={strip}
+                  onClose={() => showCanvas(closeCanvasTab(tabs, tab))}
+                />
+              </div>
+            );
+          })}
           {tabs
-            .filter((tab) => !isFilePath(tab) && !isComputerAppTab(tab))
+            .filter(
+              (tab) =>
+                !isFilePath(tab) &&
+                !isComputerAppTab(tab) &&
+                !isCodemodeTab(tab),
+            )
             .map((id) => (
               <div
                 key={id}

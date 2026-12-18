@@ -12,6 +12,7 @@ import {
   conversationMarkdown,
   EMPTY_STREAM,
   emailOf,
+  findCodemodeStep,
   layoutThread,
   noticeOf,
   projectEntry,
@@ -955,6 +956,75 @@ describe("work rows", () => {
         { tool: "web_search", text: "Looking for flights in May" },
       ],
     });
+  });
+});
+
+describe("codemode steps", () => {
+  const code = 'await text(await o.shell({ command: "uptime" }))';
+  const call = {
+    type: "toolCall",
+    id: "cm1",
+    name: "codemode",
+    arguments: { code },
+  };
+  const entries = (isError: boolean) => [
+    user(1, "Check uptime", 1_000),
+    assistant(2, [call], { timestamp: 2_000, durationMs: 1_000 }),
+    toolResult(
+      3,
+      "cm1",
+      isError ? "Script error:\nboom" : "Script completed\nOutput:\nup 2d",
+      isError,
+      5_000,
+    ),
+  ];
+  const stepOf = (list: EntryRecord[], running: boolean) => {
+    const rows = layoutThread(run([snapshot({ entries: list })]).view.entries, {
+      shown: () => false,
+      work: { running },
+    });
+    const work = rows.find((row) => row.kind === "work");
+    if (work?.kind !== "work") throw new Error("No work row");
+    return work.steps[0];
+  };
+
+  it("keeps a running codemode call's id and script, with no output yet", () => {
+    const step = stepOf(entries(false).slice(0, 2), true);
+    expect(step).toMatchObject({
+      tool: "codemode",
+      callId: "cm1",
+      code,
+      ms: null,
+    });
+    expect(step?.output).toBeUndefined();
+    expect(step?.isError).toBeUndefined();
+  });
+
+  it("keeps a finished codemode call's output and whether it errored", () => {
+    expect(stepOf(entries(false), false)).toMatchObject({
+      tool: "codemode",
+      callId: "cm1",
+      code,
+      output: "Script completed\nOutput:\nup 2d",
+      isError: false,
+      ms: 2_000,
+    });
+    expect(stepOf(entries(true), false)).toMatchObject({
+      tool: "codemode",
+      callId: "cm1",
+      code,
+      output: "Script error:\nboom",
+      isError: true,
+    });
+  });
+
+  it("finds a codemode step by call id among committed and live work", () => {
+    const committed = run([snapshot({ entries: entries(false) })]).view.entries;
+    expect(findCodemodeStep(committed, "cm1")).toMatchObject({
+      callId: "cm1",
+      output: expect.stringContaining("up 2d"),
+    });
+    expect(findCodemodeStep(committed, "other")).toBeUndefined();
   });
 });
 

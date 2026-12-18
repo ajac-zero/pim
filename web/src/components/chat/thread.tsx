@@ -362,6 +362,7 @@ export const Thread = memo(function Thread({
   composerHeight,
   composerCardHeight,
   footer,
+  onOpenCodemode,
 }: {
   sessionId: string;
   /** Whether `view` is current, rather than the chat as it was last left. */
@@ -382,6 +383,8 @@ export const Thread = memo(function Thread({
   composerCardHeight?: number;
   /** Shown under the last message, such as suggested replies. */
   footer?: ReactNode;
+  /** Opens a `codemode` call in the canvas beside the chat, by call id. */
+  onOpenCodemode?: (callId: string) => void;
 }) {
   const { t } = useI18n();
   const terminal = useTerminal(sessionId, view.running, !visit);
@@ -944,6 +947,7 @@ export const Thread = memo(function Thread({
           live={row.live}
           apps={toolApps}
           stateKey={row.key}
+          onOpenCodemode={onOpenCodemode}
         />
       );
     }

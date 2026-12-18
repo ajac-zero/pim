@@ -102,6 +102,9 @@ function privateAddress(address: string): boolean {
 	return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
 }
 
+/** Wrap `fetch` so calling it as a property on a `deps`/`transport` object never passes that object as `this` (Cloudflare Workers throws `Illegal invocation` on unbound `globalThis.fetch`). */
+export const bindFetch = (fn: typeof fetch = globalThis.fetch): typeof fetch => ((input, init) => fn(input, init)) as typeof fetch;
+
 /** Whether a host name is reserved for loopback or local/internal networks. */
 function isPrivateHostname(host: string): boolean {
 	const h = host.toLowerCase().replace(/\.+$/, "");
@@ -301,6 +304,7 @@ async function noteOn(app: App, ownerId: string, payload: object): Promise<strin
 export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	const { ownerId, partitionId, runtime } = deps;
 	const owner = OwnerId.parse(ownerId);
+	const fetcher = bindFetch(deps.fetch);
 	const ops = new ExternalOperations(runtime);
 	const principals = new Map<string, Promise<Principal>>();
 	const noApp = () => text("This Runner has no application database (PIM_APP_DATABASE_URL), so it cannot do that.", true);
@@ -455,7 +459,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 					await ops.transition(ownerId, operationId, "running");
 					const idempotent = args.method === "GET" || args.method === "HEAD";
 					try {
-						const response = await deps.fetch(url, { method: args.method, headers: { ...(args.headers ?? {}), ...(idempotent ? {} : { "idempotency-key": op.idempotencyKey }) }, ...(args.body !== undefined && !idempotent ? { body: args.body } : {}), signal: AbortSignal.timeout(MAX_REQUEST_MS), redirect: "manual" });
+						const response = await fetcher(url, { method: args.method, headers: { ...(args.headers ?? {}), ...(idempotent ? {} : { "idempotency-key": op.idempotencyKey }) }, ...(args.body !== undefined && !idempotent ? { body: args.body } : {}), signal: AbortSignal.timeout(MAX_REQUEST_MS), redirect: "manual" });
 						const body = clipText(await readBody(response), MAX_RESPONSE_CHARS);
 						const summary = `${response.status} ${response.headers.get("content-type") ?? ""}\n${body}`;
 						await ops.transition(ownerId, operationId, "completed", { status: response.status, summary });
@@ -485,13 +489,13 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 		}),
 	];
 	// Delegation and agents (`./agent-team-tools.ts`).
-	tools.push(...teamTools({ ownerId, runtime, fetch: deps.fetch, publicUrl, read, write }));
+	tools.push(...teamTools({ ownerId, runtime, fetch: fetcher, publicUrl, read, write }));
 	// Reading another chat (`./chat-tools.ts`).
 	tools.push(...chatTools({ ownerId, read }));
 	// Triggers, typed, with the person's grant for a computer source (`./trigger-tools.ts`).
 	tools.push(...triggerTools({ ownerId, runtime, read, write, now: deps.now, watch: watchOps({ ownerId, runtime, watch: () => (deps.app && deps.crypto ? { app: deps.app, crypto: deps.crypto, transport, publicUrl: process.env.PIM_PUBLIC_URL, now: deps.now } : undefined) }) }));
 	// Memory. Documents, static apps and skills use the computer shell and file tools.
-	tools.push(...webTools({ tool, fetch: deps.fetch, publicUrl }));
+	tools.push(...webTools({ tool, fetch: fetcher, publicUrl }));
 	tools.push(...memoryTools({ ownerId, runtime, read, write }));
 
 	// Coding: Forge, with the Authorizer deciding first whether this agent may.
@@ -706,10 +710,10 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	tools.push(...computerTools({ ownerId, partitionId, runtime, app: deps.app, relay: deps.relay, chatOf: deps.chatOf }, { ops, principalOf }));
 
 	// Images: `generate_image`, saved to the person's files.
-	if (deps.images) tools.push(...imageTools({ ownerId, partitionId, runtime, app: deps.app, images: deps.images, relay: deps.relay, fetch: deps.fetch, now: deps.now, chatOf: deps.chatOf }, { ops, principalOf }));
+	if (deps.images) tools.push(...imageTools({ ownerId, partitionId, runtime, app: deps.app, images: deps.images, relay: deps.relay, fetch: fetcher, now: deps.now, chatOf: deps.chatOf }, { ops, principalOf }));
 
 	// The owner's connected MCP servers: their tools, with each one's Off, Ask or On.
-	const transport: Transport = { fetch: deps.fetch, allowPrivate: deps.allowPrivateConnectors === true, check: publicUrl };
+	const transport: Transport = { fetch: fetcher, allowPrivate: deps.allowPrivateConnectors === true, check: publicUrl };
 	const connectors = connectorToolset({ ownerId, partitionId, runtime, app: deps.app, crypto: deps.crypto, transport, ops, owner, now: deps.now, chatOf: deps.chatOf, principalOf });
 	tools.push(...connectors.tools);
 	// The canvas beside the chat (`./canvas-tools.ts`).
@@ -739,7 +743,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	const registered = guarded.map((t) => stoppable(t, deps.toolTimeoutMs));
 	// One extension for each group of tools, so `codemode` lists them by namespace; the first holds the tools of no group, the prompt's sections and the reply hook.
 	return [
-		defineExtension({ name: "pim", tools: registered.filter((t) => !groupOf(nameOf(t))), sections: [...sections, ...connectors.sections], hooks: [replyHook({ ownerId, runtime, app: deps.app, fetch: deps.fetch, publicUrl, chatOf: deps.chatOf, principalOf })] }),
+		defineExtension({ name: "pim", tools: registered.filter((t) => !groupOf(nameOf(t))), sections: [...sections, ...connectors.sections], hooks: [replyHook({ ownerId, runtime, app: deps.app, fetch: fetcher, publicUrl, chatOf: deps.chatOf, principalOf })] }),
 		...TOOL_GROUPS.map((group) => defineExtension({ name: `pim-${group.name}`, namespace: { name: group.name, description: group.description }, tools: registered.filter((t) => groupOf(nameOf(t)) === group) })),
 	];
 }

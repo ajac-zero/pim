@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "vitest";
-import { publicUrl } from "../src/agent-tools.ts";
+import { bindFetch, publicUrl } from "../src/agent-tools.ts";
 
 const origDescriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
 
@@ -56,5 +56,21 @@ describe("publicUrl", () => {
 		mockUserAgent("Cloudflare-Workers");
 		await expect(publicUrl("file:///etc/passwd")).rejects.toThrow("Only http and https");
 		await expect(publicUrl("https://user:pass@example.com/")).rejects.toThrow("credentials");
+	});
+});
+
+describe("bindFetch", () => {
+	test("does not pass receiver object as this when called as a property method", async () => {
+		let seenThis: unknown = "unset";
+		const strictFetch = function (this: unknown) {
+			seenThis = this;
+			if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
+			return Promise.resolve(new Response("ok"));
+		} as unknown as typeof fetch;
+
+		const holder = { fetch: bindFetch(strictFetch) };
+		const res = await holder.fetch("https://example.com");
+		expect(await res.text()).toBe("ok");
+		expect(seenThis).toBeUndefined();
 	});
 });

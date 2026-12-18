@@ -4,7 +4,7 @@
 #     so it is never presented as built by the newer one; the run's summary says which images were built and which reused.
 #   - a push to main: new images are built and pushed as sha-<12 characters> while CI runs, and `edge` is moved to each image's sha tag only once CI and the Compose smoke test
 #     have succeeded on the commit
-#   - a tag vX.Y.Z: X.Y.Z only; the backend is always built (its version is baked in), the web app and the computer image are reused when unchanged. `stable` and `X.Y` are then moved by the
+#   - a tag vX.Y.Z: X.Y.Z only; the backend is always built (its version is baked in), the web, computer and sandboxd images are reused when unchanged. `stable` and `X.Y` are then moved by the
 #     `release` job, by version precedence and not by the order releases finish in (scripts/release-order.mjs)
 #   - run by hand with `force`: every image is built again (for a security update of a base image; bumping deploy/IMAGE_EPOCH does the same on the next push)
 #   - run by hand with `bootstrap_edge_commit`: writes the first record of which commit promoted `edge`, for an `edge` that predates the record; builds and moves nothing else

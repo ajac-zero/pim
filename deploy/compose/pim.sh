@@ -5,7 +5,7 @@
 #   deploy/compose/pim.sh update [TAG]      pull the published image (TAG: a channel, a version or sha-…; default PIM_CHANNEL from .env, else stable), back up, switch, roll back on failure
 #   deploy/compose/pim.sh update --check    say whether a newer image exists for the channel, changing nothing
 #   deploy/compose/pim.sh update-web [TAG]  release only the web app: pull the pim-web image of the channel and replace the `web` container, leaving every other service running
-# `update` (which moves the web image to the same tag as the backend's) and `update-web` print one JSON line last: {"event":"pim.update","from":…,"to":…,"result":"updated|unchanged|rolled_back|failed"}; it exits non-zero for rolled_back and failed.
+# `update` (which moves the web and sandboxd images to the same tag as the backend's) and `update-web` print one JSON line last: {"event":"pim.update","from":…,"to":…,"result":"updated|unchanged|rolled_back|failed"}; it exits non-zero for rolled_back and failed.
 set -eu
 cd "$(dirname "$0")"
 files="-f compose.yaml"
@@ -17,10 +17,10 @@ if [ "${PIM_DEV:-}" = 1 ]; then
 	files="$files -f compose.dev.yaml"
 fi
 case "${1:-}" in update | update-web) ;; *)
-	# An .env from before celld has no S3 identity for it, and one from before pim-coding-box has no token for it (agentd refuses to start without one); Compose refuses to start without the S3 identity: make them once (a name that is already set is never changed). `update` does this when it calls
+	# An .env from before celld has no S3 identity for it, one from before pim-coding-box has no token for it (agentd refuses to start without one), and one from before the sandboxd sidecar has no secret for it (Compose refuses to start without it); make them once (a name that is already set is never changed). `update` does this when it calls
 	# this script for the backup and the new stack, so a failed update still leaves .env as it was.
 	if [ -f .env ]; then
-		for key in CELLD_S3_ACCESS_KEY CELLD_S3_SECRET_KEY PIM_CODING_BOX_TOKEN; do
+		for key in CELLD_S3_ACCESS_KEY CELLD_S3_SECRET_KEY PIM_CODING_BOX_TOKEN PIM_SANDBOXD_SECRET; do
 			grep -q "^$key=" .env || printf '\n%s=%s\n' "$key" "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> .env
 		done
 	fi
@@ -42,6 +42,8 @@ if [ "$command" = update ] && [ "${1:-}" = --check ]; then check=1; shift; fi
 tag="${1:-$(env_get PIM_CHANNEL)}"; tag="${tag:-stable}"
 webrepo="${repo}-web"
 web_from="$(env_get PIM_WEB_IMAGE)"; web_from="${web_from:-$webrepo:stable}"
+srepo="${repo}-sandboxd"
+sandboxd_from="$(env_get PIM_SANDBOXD_IMAGE)"; sandboxd_from="${sandboxd_from:-$srepo:stable}"
 say_web() { printf '{"event":"pim.update.web","from":"%s","to":"%s","result":"%s"}\n' "$web_from" "$web_to" "$1"; }
 web_to="$web_from"
 [ -n "$from" ] || { echo "PIM_IMAGE is not set in .env" >&2; exit 1; }
@@ -101,6 +103,10 @@ if [ "$(local_digest "$from")" = "$digest" ]; then to="$from"; say unchanged; ex
 docker pull -q "$webrepo:$tag" >/dev/null || { echo "cannot pull $webrepo:$tag" >&2; say failed; exit 1; }
 web_to="$webrepo:$tag@$(local_digest "$webrepo:$tag")"
 
+# The sandboxd image follows the same tag too: codemode runs there, so a release's backend, interface and sandbox move together.
+docker pull -q "$srepo:$tag" >/dev/null || { echo "cannot pull $srepo:$tag" >&2; say failed; exit 1; }
+sandboxd_to="$srepo:$tag@$(local_digest "$srepo:$tag")"
+
 # The pim-computer image follows the same tag when the local-computer profile is in use.
 computer="$(env_get PIM_COMPUTER_URL)"
 if [ -n "$computer" ]; then
@@ -126,10 +132,13 @@ fi
 previous="$(env_get PIM_IMAGE_PREVIOUS)"
 previous_computer="$(env_get PIM_COMPUTER_IMAGE)"
 web_previous="$(env_get PIM_WEB_IMAGE_PREVIOUS)"
+previous_sandboxd="$(env_get PIM_SANDBOXD_IMAGE_PREVIOUS)"
 env_set PIM_IMAGE_PREVIOUS "$from"
 env_set PIM_IMAGE "$to"
 env_set PIM_WEB_IMAGE_PREVIOUS "$web_from"
 env_set PIM_WEB_IMAGE "$web_to"
+env_set PIM_SANDBOXD_IMAGE_PREVIOUS "$sandboxd_from"
+env_set PIM_SANDBOXD_IMAGE "$sandboxd_to"
 if [ -n "$computer" ]; then env_set PIM_COMPUTER_IMAGE "$crepo:$tag@$(local_digest "$crepo:$tag")"; fi
 echo "Starting $to" >&2
 if "$0" up -d --wait >&2; then say updated; exit 0; fi
@@ -139,6 +148,8 @@ env_set PIM_IMAGE "$from"
 env_set PIM_IMAGE_PREVIOUS "$previous"
 env_set PIM_WEB_IMAGE "$web_from"
 env_set PIM_WEB_IMAGE_PREVIOUS "$web_previous"
+env_set PIM_SANDBOXD_IMAGE "$sandboxd_from"
+env_set PIM_SANDBOXD_IMAGE_PREVIOUS "$previous_sandboxd"
 env_set PIM_COMPUTER_IMAGE "$previous_computer"
 "$0" up -d --wait >&2 || echo "the previous image did not come up either; check pim.sh ps and logs" >&2
 say rolled_back

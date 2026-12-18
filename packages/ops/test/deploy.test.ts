@@ -107,7 +107,7 @@ describe("the Compose homelab profile", () => {
 	});
 
 	it("has the core services, and the optional ones only behind profiles, so Pim starts with computer and coding off", () => {
-		const core = ["caddy", "postgres", "pgbouncer", "nats", "seaweedfs", "objects-init", "migrator", "gate", "live", "runner", "forge", "maintenance", "web"];
+		const core = ["caddy", "postgres", "pgbouncer", "nats", "seaweedfs", "objects-init", "migrator", "gate", "live", "runner", "forge", "maintenance", "web", "sandboxd"];
 		for (const name of core) expect(compose.services[name], name).toBeDefined();
 		for (const name of core) expect(compose.services[name].profiles, `${name} is core`).toBeUndefined();
 		const profiled: Record<string, string[]> = { relay: ["computer"], coturn: ["computer"], "workspace-image": ["coding"], "openshell-pki": ["coding"], "openshell-client": ["coding"], "openshell-gateway": ["coding"], prometheus: ["observability"], grafana: ["observability"] };
@@ -173,6 +173,42 @@ describe("the Compose homelab profile", () => {
 		expect(frontend).toMatch(/ENTRYPOINT \["node", "src\/main\.js"\]/);
 		expect(frontend).not.toMatch(/packages\/server\/src|COPY services\/(computer|displayd)/);
 		expect(env).toMatch(/^PIM_WEB_IMAGE=ghcr\.io\/ajac-zero\/pim-web:stable$/m);
+	});
+
+	it("runs codemode on the sandboxd sidecar: its own image and container, reached by the roles with the shared secret, and nothing else anywhere", () => {
+		const sb = compose.services.sandboxd;
+		expect(sb.image).toBe("${PIM_SANDBOXD_IMAGE:-ghcr.io/ajac-zero/pim-sandboxd:stable}");
+		expect(sb.build).toMatchObject({ context: "../..", dockerfile: "deploy/Dockerfile.sandboxd" });
+		expect(sb.profiles).toBeUndefined();
+		expect(sb.restart).toBe("unless-stopped");
+		expect(sb.read_only).toBe(true);
+		expect(sb.tmpfs).toEqual(["/tmp"]);
+		expect(sb.cap_drop).toEqual(["ALL"]);
+		expect(sb.security_opt).toContain("no-new-privileges:true");
+		// Internal only, publishing nothing: the roles are its only callers, and it holds no credential but the secret.
+		expect(sb.networks).toEqual(["internal"]);
+		expect(sb.ports).toBeUndefined();
+		expect(sb.env_file).toBeUndefined();
+		expect(Object.keys(sb.environment).sort()).toEqual(["PIM_SANDBOXD_BIND", "PIM_SANDBOXD_SECRET"]);
+		expect(sb.environment.PIM_SANDBOXD_BIND).toBe("0.0.0.0:8080");
+		expect(sb.environment.PIM_SANDBOXD_SECRET).toMatch(/^\$\{PIM_SANDBOXD_SECRET:\?set PIM_SANDBOXD_SECRET in \.env\}$/);
+		// The slim runtime has no curl or wget: the binary probes its own /healthz.
+		expect(sb.healthcheck.test).toEqual(["CMD", "/usr/local/bin/sandboxd", "--healthcheck"]);
+		expect(read("deploy/Dockerfile.sandboxd")).toMatch(/ENTRYPOINT \["\/usr\/local\/bin\/sandboxd"\]/);
+		expect(read("deploy/Dockerfile.sandboxd")).toMatch(/^USER sandboxd$/m);
+		// Every role is given the sidecar's address and secret and waits for it healthy; the migrator (which runs no
+		// codemode) is given them through the shared environment but does not wait for it.
+		for (const name of ["gate", "live", "runner", "forge", "maintenance", "relay", "migrator"]) {
+			expect(compose.services[name].environment.PIM_SANDBOXD_URL, name).toBe("http://sandboxd:8080");
+			expect(compose.services[name].environment.PIM_SANDBOXD_SECRET, name).toBe(sb.environment.PIM_SANDBOXD_SECRET);
+		}
+		for (const name of ["gate", "live", "runner", "forge", "maintenance"]) expect(compose.services[name].depends_on.sandboxd, name).toEqual({ condition: "service_healthy" });
+		expect(compose.services.migrator.depends_on.sandboxd).toBeUndefined();
+		// The secret's name appears in no other service's environment: web, caddy, the broker and celld never hold it.
+		const holders = Object.entries<any>(compose.services).filter(([, s]) => s.environment && "PIM_SANDBOXD_SECRET" in s.environment).map(([name]) => name).sort();
+		expect(holders).toEqual(["forge", "gate", "live", "maintenance", "migrator", "relay", "runner", "sandboxd"]);
+		expect(env).toMatch(/^PIM_SANDBOXD_IMAGE=ghcr\.io\/ajac-zero\/pim-sandboxd:stable$/m);
+		expect(env).toMatch(/^PIM_SANDBOXD_SECRET=CHANGE_ME$/m);
 	});
 
 	it("sends the backend's paths to the Gate and every other path to the web app, from one list that Caddy, Kubernetes and the preview share", () => {
@@ -382,7 +418,7 @@ describe("the Compose homelab profile", () => {
 		}
 	});
 
-	it("updates the backend and the web app together, and a web image that cannot be pulled, or a stack that does not come up, leaves or puts back both pins", () => {
+	it("updates the backend, the web app and the sandbox together, and a web image that cannot be pulled, or a stack that does not come up, leaves or puts back all three pins", () => {
 		const directory = mkdtempSync(join(tmpdir(), "pim-sh-update-"));
 		try {
 			const compose_ = join(directory, "deploy", "compose");
@@ -392,9 +428,9 @@ describe("the Compose homelab profile", () => {
 			writeFileSync(join(directory, "scripts", "backup", "compose-backup.sh"), "#!/bin/sh\nmkdir -p \"$1\"\necho backup >> \"$DOCKER_LOG\"\n");
 			chmodSync(join(directory, "scripts", "backup", "compose-backup.sh"), 0o755);
 			const docker = join(directory, "bin", "docker");
-			writeFileSync(docker, `#!/bin/sh\necho "$@" >> "$DOCKER_LOG"\ncase "$1" in\n  pull) case "$*" in *pim-web*) [ -z "\${PULL_FAIL_WEB:-}" ] ;; esac ;;\n  image) echo "ghcr.io/ajac-zero/pim@sha256:newbackend"; echo "ghcr.io/ajac-zero/pim-web@sha256:newweb" ;;\n  compose) case "$*" in *" up "*) [ -z "\${FAIL_UP:-}" ] ;; esac ;;\nesac\n`);
+			writeFileSync(docker, `#!/bin/sh\necho "$@" >> "$DOCKER_LOG"\ncase "$1" in\n  pull) case "$*" in *pim-web*) [ -z "\${PULL_FAIL_WEB:-}" ] ;; esac ;;\n  image) echo "ghcr.io/ajac-zero/pim@sha256:newbackend"; echo "ghcr.io/ajac-zero/pim-web@sha256:newweb"; echo "ghcr.io/ajac-zero/pim-sandboxd@sha256:newsandboxd" ;;\n  compose) case "$*" in *" up "*) [ -z "\${FAIL_UP:-}" ] ;; esac ;;\nesac\n`);
 			chmodSync(docker, 0o755);
-			const before = "PIM_IMAGE=ghcr.io/ajac-zero/pim:stable@sha256:oldbackend\nPIM_WEB_IMAGE=ghcr.io/ajac-zero/pim-web:stable@sha256:oldweb\nPIM_PUBLIC_URL=https://pim.example.test\n";
+			const before = "PIM_IMAGE=ghcr.io/ajac-zero/pim:stable@sha256:oldbackend\nPIM_WEB_IMAGE=ghcr.io/ajac-zero/pim-web:stable@sha256:oldweb\nPIM_SANDBOXD_IMAGE=ghcr.io/ajac-zero/pim-sandboxd:stable@sha256:oldsandboxd\nPIM_PUBLIC_URL=https://pim.example.test\n";
 			const envFile = () => readFileSync(join(compose_, ".env"), "utf8");
 			const run = (extra: Record<string, string>) => {
 				writeFileSync(join(compose_, ".env"), before);
@@ -407,26 +443,31 @@ describe("the Compose homelab profile", () => {
 			};
 			const last = (out: string) => JSON.parse(out.trim().split("\n").at(-1)!);
 			const log = () => readFileSync(join(directory, "log"), "utf8");
-			// Both images are pulled, backed up first, and both pins move in the one `up` that recreates the stack.
+			// All three images are pulled, backed up first, and all three pins move in the one `up` that recreates the stack.
 			const updated = run({});
 			expect(updated.code).toBe(0);
 			expect(last(updated.out)).toMatchObject({ result: "updated" });
 			expect(envFile()).toContain("PIM_IMAGE=ghcr.io/ajac-zero/pim:stable@sha256:newbackend");
 			expect(envFile()).toContain("PIM_WEB_IMAGE=ghcr.io/ajac-zero/pim-web:stable@sha256:newweb");
 			expect(envFile()).toContain("PIM_WEB_IMAGE_PREVIOUS=ghcr.io/ajac-zero/pim-web:stable@sha256:oldweb");
-			expect(log().split("\n").filter((l) => /^pull|backup|compose .* up/.test(l))).toEqual(["pull -q ghcr.io/ajac-zero/pim:stable", "pull -q ghcr.io/ajac-zero/pim-web:stable", "backup", "compose -f compose.yaml up -d --wait"]);
+			expect(envFile()).toContain("PIM_SANDBOXD_IMAGE=ghcr.io/ajac-zero/pim-sandboxd:stable@sha256:newsandboxd");
+			expect(envFile()).toContain("PIM_SANDBOXD_IMAGE_PREVIOUS=ghcr.io/ajac-zero/pim-sandboxd:stable@sha256:oldsandboxd");
+			// An .env from before the sidecar gains its secret when the new stack is brought up, never before.
+			expect(envFile()).toMatch(/^PIM_SANDBOXD_SECRET=.+$/m);
+			expect(log().split("\n").filter((l) => /^pull|backup|compose .* up/.test(l))).toEqual(["pull -q ghcr.io/ajac-zero/pim:stable", "pull -q ghcr.io/ajac-zero/pim-web:stable", "pull -q ghcr.io/ajac-zero/pim-sandboxd:stable", "backup", "compose -f compose.yaml up -d --wait"]);
 			// A web image that cannot be pulled (not published yet) stops the update before anything is backed up, pinned or recreated: the running stack is as it was.
 			const unpublished = run({ PULL_FAIL_WEB: "1" });
 			expect(unpublished.code).toBe(1);
 			expect(last(unpublished.out)).toMatchObject({ result: "failed" });
 			expect(envFile()).toBe(before);
 			expect(log()).not.toMatch(/backup|compose/);
-			// A stack that does not come up with the new pair goes back to the old backend and the old web app together.
+			// A stack that does not come up with the new three goes back to the old backend, web app and sandbox together.
 			const broken = run({ FAIL_UP: "1" });
 			expect(broken.code).toBe(1);
 			expect(last(broken.out)).toMatchObject({ result: "rolled_back" });
 			expect(envFile()).toContain("PIM_IMAGE=ghcr.io/ajac-zero/pim:stable@sha256:oldbackend");
 			expect(envFile()).toContain("PIM_WEB_IMAGE=ghcr.io/ajac-zero/pim-web:stable@sha256:oldweb");
+			expect(envFile()).toContain("PIM_SANDBOXD_IMAGE=ghcr.io/ajac-zero/pim-sandboxd:stable@sha256:oldsandboxd");
 		} finally {
 			rmSync(directory, { recursive: true, force: true });
 		}
@@ -438,6 +479,8 @@ describe("the Compose homelab profile", () => {
 		for (const role of ["gate", "live", "runner", "forge", "maintenance"]) {
 			const deps = compose.services[role].depends_on;
 			expect(deps.migrator.condition, role).toBe("service_completed_successfully");
+			// Codemode runs only in the sidecar, so no role starts before it is healthy.
+			expect(deps.sandboxd.condition, role).toBe("service_healthy");
 			expect(compose.services[role].healthcheck, role).toBeDefined();
 		}
 		expect(compose.services.caddy.depends_on.gate.condition).toBe("service_healthy");
@@ -574,29 +617,36 @@ describe("the quickstart stack", () => {
 			return op === "-" ? rest! : "";
 		});
 
-	it("is four small services and a one-shot migrator, with no NATS, no S3 service and no PgBouncer, and every one hardened", () => {
-		expect(Object.keys(compose.services).sort()).toEqual(["caddy", "migrator", "pim", "postgres", "web"]);
+	it("is five small services and a one-shot migrator, with no NATS, no S3 service and no PgBouncer, and every one hardened", () => {
+		expect(Object.keys(compose.services).sort()).toEqual(["caddy", "migrator", "pim", "postgres", "sandboxd", "web"]);
 		for (const [name, service] of Object.entries<any>(compose.services)) {
 			expect(service.profiles, name).toBeUndefined();
 			if (service.image) expect(service.image, name).not.toMatch(/:latest$|^[^:]+$/);
 		}
-		for (const name of ["pim", "migrator", "web"]) {
+		for (const name of ["pim", "migrator", "web", "sandboxd"]) {
 			const s = compose.services[name];
 			expect([s.read_only, s.cap_drop, s.security_opt], name).toEqual([true, ["ALL"], ["no-new-privileges:true"]]);
 		}
 		expect(compose.services.postgres.ports).toBeUndefined();
 		expect(compose.services.pim.ports).toBeUndefined();
+		expect(compose.services.sandboxd.ports).toBeUndefined();
 		expect(compose.services.web.image).toBe("${PIM_WEB_IMAGE:-ghcr.io/ajac-zero/pim-web:stable}");
+		expect(compose.services.sandboxd.image).toBe("${PIM_SANDBOXD_IMAGE:-ghcr.io/ajac-zero/pim-sandboxd:stable}");
+		// The sandbox holds only its own secret and bind, on `internal` only, healthy by its own --healthcheck.
+		expect(Object.keys(compose.services.sandboxd.environment).sort()).toEqual(["PIM_SANDBOXD_BIND", "PIM_SANDBOXD_SECRET"]);
+		expect(compose.services.sandboxd.networks).toEqual(["internal"]);
+		expect(compose.services.sandboxd.healthcheck.test).toEqual(["CMD", "/usr/local/bin/sandboxd", "--healthcheck"]);
+		expect(compose.services.pim.environment.PIM_SANDBOXD_URL).toBe("http://sandboxd:8080");
 		expect(JSON.stringify(compose)).not.toMatch(/nats|seaweed|pgbouncer|temporal|kubernetes|cloudflare/i);
-		// Postgres comes first, then the migration, then Pim, and Caddy waits for the two it sends requests to.
+		// Postgres comes first, then the migration, then Pim (which also waits for its sandbox), and Caddy waits for the two it sends requests to.
 		expect(compose.services.migrator.command).toEqual(["migrate"]);
 		expect(compose.services.migrator.restart).toBe("no");
 		expect(compose.services.migrator.depends_on.postgres.condition).toBe("service_healthy");
-		expect(compose.services.pim.depends_on).toEqual({ migrator: { condition: "service_completed_successfully" }, postgres: { condition: "service_healthy" } });
+		expect(compose.services.pim.depends_on).toEqual({ migrator: { condition: "service_completed_successfully" }, postgres: { condition: "service_healthy" }, sandboxd: { condition: "service_healthy" } });
 		expect(Object.keys(compose.services.caddy.depends_on).sort()).toEqual(["pim", "web"]);
 		// Credential scoping: pim reads only the derived runtime.env; no other service reads .env whole.
 		expect(compose.services.pim.env_file).toEqual(["runtime.env"]);
-		for (const name of ["migrator", "web", "caddy"]) expect(compose.services[name].env_file, name).toBeUndefined();
+		for (const name of ["migrator", "web", "caddy", "sandboxd"]) expect(compose.services[name].env_file, name).toBeUndefined();
 	});
 
 	it("runs every role in one process on files in a volume, with no NATS and no S3, and a configuration Pim accepts", () => {
@@ -625,7 +675,7 @@ describe("the quickstart stack", () => {
 		// three database passwords removed), the migrator only its own login URL, and web/caddy get no env file at all. In
 		// the resolved configuration, neither the superuser nor the migrator password value appears in pim's environment.
 		expect(pim.env_file).toEqual(["runtime.env"]);
-		for (const name of ["migrator", "web", "caddy"]) expect(compose.services[name].env_file, name).toBeUndefined();
+		for (const name of ["migrator", "web", "caddy", "sandboxd"]) expect(compose.services[name].env_file, name).toBeUndefined();
 		const pimEnvValues = Object.values(pim.environment).map((v) => filled(v, env)).join("\n");
 		expect(pimEnvValues).not.toContain(env.POSTGRES_SUPERUSER_PASSWORD!);
 		expect(pimEnvValues).not.toContain(env.PIM_MIGRATOR_DB_PASSWORD!);
@@ -690,11 +740,11 @@ describe("the quickstart stack", () => {
 	it("makes a working .env for a trial on this machine: random secrets, a 32-byte key, a VAPID pair, plain HTTP on localhost only", () => {
 		const { env, text, printed, again, mode, runtime, runtimeMode } = init("http://localhost:8088");
 		expect(text).not.toMatch(/=CHANGE_ME$/m);
-		expect(env).toMatchObject({ PIM_PUBLIC_URL: "http://localhost:8088", PIM_DOMAIN: ":8088", PIM_HTTP_PORT_MAP: "127.0.0.1:8088:8088", PIM_IMAGE: "ghcr.io/ajac-zero/pim:stable", PIM_WEB_IMAGE: "ghcr.io/ajac-zero/pim-web:stable", PIM_KEK_CURRENT: "k1" });
+		expect(env).toMatchObject({ PIM_PUBLIC_URL: "http://localhost:8088", PIM_DOMAIN: ":8088", PIM_HTTP_PORT_MAP: "127.0.0.1:8088:8088", PIM_IMAGE: "ghcr.io/ajac-zero/pim:stable", PIM_WEB_IMAGE: "ghcr.io/ajac-zero/pim-web:stable", PIM_SANDBOXD_IMAGE: "ghcr.io/ajac-zero/pim-sandboxd:stable", PIM_KEK_CURRENT: "k1" });
 		expect(Buffer.from(env.PIM_KEK_K1!, "base64")).toHaveLength(32);
 		expect(Buffer.from(env.PIM_VAPID_PUBLIC_KEY!, "base64url")).toHaveLength(65);
 		expect(Buffer.from(env.PIM_VAPID_PRIVATE_KEY!, "base64url")).toHaveLength(32);
-		const secrets = ["POSTGRES_SUPERUSER_PASSWORD", "PIM_MIGRATOR_DB_PASSWORD", "PIM_ALL_DB_PASSWORD", "PIM_INGRESS_SECRET", "PIM_KEK_K1"].map((k) => env[k]!);
+		const secrets = ["POSTGRES_SUPERUSER_PASSWORD", "PIM_MIGRATOR_DB_PASSWORD", "PIM_ALL_DB_PASSWORD", "PIM_INGRESS_SECRET", "PIM_SANDBOXD_SECRET", "PIM_KEK_K1"].map((k) => env[k]!);
 		expect(new Set(secrets).size).toBe(secrets.length);
 		for (const secret of secrets) expect(secret.length, secret).toBeGreaterThanOrEqual(32);
 		expect(env.PIM_INGRESS_SECRET).toMatch(/^[A-Za-z0-9_-]{32,}$/);
@@ -719,8 +769,8 @@ describe("the quickstart stack", () => {
 	});
 
 	it("makes a working .env for a public host name: Caddy answers as the name on ports 80 and 443, and Pim is configured at its https address", () => {
-		const { env, printed } = init("https://pim.example.com", "--image", "pim:local", "--web-image", "pim-web:local");
-		expect(env).toMatchObject({ PIM_PUBLIC_URL: "https://pim.example.com", PIM_DOMAIN: "pim.example.com", PIM_HTTP_PORT_MAP: "80:80", PIM_HTTPS_PORT_MAP: "443:443", PIM_IMAGE: "pim:local", PIM_WEB_IMAGE: "pim-web:local" });
+		const { env, printed } = init("https://pim.example.com", "--image", "pim:local", "--web-image", "pim-web:local", "--sandboxd-image", "pim-sandboxd:local");
+		expect(env).toMatchObject({ PIM_PUBLIC_URL: "https://pim.example.com", PIM_DOMAIN: "pim.example.com", PIM_HTTP_PORT_MAP: "80:80", PIM_HTTPS_PORT_MAP: "443:443", PIM_IMAGE: "pim:local", PIM_WEB_IMAGE: "pim-web:local", PIM_SANDBOXD_IMAGE: "pim-sandboxd:local" });
 		const pim = compose.services.pim.environment;
 		expect(loadProcessConfig(Object.fromEntries(Object.entries<unknown>(pim).map(([k, v]) => [k, filled(v, env)])))).toMatchObject({ publicUrl: "https://pim.example.com", role: "all-in-one" });
 		expect(filled(compose.services.caddy.ports.join(" "), env)).toBe("80:80 443:443 443:443/udp");
@@ -740,14 +790,15 @@ describe("the quickstart stack", () => {
 
 	it("runs on external persistence with no local database or object volume: the migrator on the direct endpoint, pim on the pooled endpoint and the bucket through runtime.env", () => {
 		const external = parse(read(`${dir}/compose.external.yaml`), { merge: true }) as any;
-		expect(Object.keys(external.services).sort()).toEqual(["caddy", "migrator", "pim", "web"]);
+		expect(Object.keys(external.services).sort()).toEqual(["caddy", "migrator", "pim", "sandboxd", "web"]);
 		expect(external.services.postgres).toBeUndefined();
 		expect(external.volumes).toBeDefined();
 		for (const name of ["pim-objects", "postgres-data"]) expect(external.volumes[name], name).toBeUndefined();
-		// web and caddy are the local stack's, unchanged, and read no env file.
+		// web, caddy and sandboxd are the local stack's, unchanged, and read no env file.
 		expect(external.services.web).toEqual(compose.services.web);
 		expect(external.services.caddy).toEqual(compose.services.caddy);
-		for (const name of ["web", "caddy"]) expect(external.services[name].env_file, name).toBeUndefined();
+		expect(external.services.sandboxd).toEqual(compose.services.sandboxd);
+		for (const name of ["web", "caddy", "sandboxd"]) expect(external.services[name].env_file, name).toBeUndefined();
 		// The migrator alone holds the direct (unpooled) URL, under the name the SQL runner reads.
 		expect(external.services.migrator.command).toEqual(["migrate"]);
 		expect(external.services.migrator.restart).toBe("no");
@@ -761,7 +812,8 @@ describe("the quickstart stack", () => {
 		expect(pim.environment.PIM_OBJECT_STORE_DIR).toBeUndefined();
 		expect(pim.environment.PIM_DATABASE_URL).toBeUndefined();
 		expect(pim.environment.PIM_MIGRATOR_DATABASE_URL).toBeUndefined();
-		expect(pim.depends_on).toEqual({ migrator: { condition: "service_completed_successfully" } });
+		expect(pim.depends_on).toEqual({ migrator: { condition: "service_completed_successfully" }, sandboxd: { condition: "service_healthy" } });
+		expect(pim.environment.PIM_SANDBOXD_URL).toBe("http://sandboxd:8080");
 		// With the external values in .env, the configuration Pim accepts is the pooled login and S3 (region auto), and
 		// no file store: the two are refused together, so the external stack must name only the bucket.
 		const { env } = init("http://localhost:8088");
@@ -839,6 +891,12 @@ PIM_S3_SECRET_KEY=secret
 		const job = workflow.jobs["external-smoke"];
 		expect(job, "external-smoke job").toBeDefined();
 		expect(job.steps.some((s: any) => String(s.run ?? "").includes("smoke-external.sh"))).toBe(true);
+		// Both jobs build the sandboxd image from this checkout and name it for their smoke.
+		for (const name of ["smoke", "external-smoke"]) {
+			const steps = workflow.jobs[name].steps;
+			expect(steps.some((s: any) => String(s.run ?? "").includes("deploy/Dockerfile.sandboxd")), name).toBe(true);
+			expect(steps.some((s: any) => s.env && "QS_SANDBOXD_IMAGE" in s.env), name).toBe(true);
+		}
 		const smoke = read("scripts/quickstart/smoke-external.sh");
 		expect(smoke).toContain("compose.external.yaml");
 		expect(smoke).toContain("pool_mode = transaction");

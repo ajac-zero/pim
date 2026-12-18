@@ -11,7 +11,7 @@
 #   e. the machine never holds or sees the bucket credentials, celld cannot reach the broker, and the broker's audit log records all of it.
 # Usage: scripts/compose/deploy-verify.sh [--keep]    (needs Docker with compose, curl and jq, and about 3 GiB of free memory)
 # It runs as its own Compose project (pim-deploy-verify) on 127.0.0.1:8088, and refuses to start when deploy/compose/.env exists, because that file may be a deployment's: it makes a throwaway .env
-# and removes it, the project and its volumes afterwards. PIM_SMOKE_PREBUILT=1 uses the images already tagged pim:v2-deploy-verify and pim-web:v2-deploy-verify instead of building them.
+# and removes it, the project and its volumes afterwards. PIM_SMOKE_PREBUILT=1 uses the images already tagged pim:v2-deploy-verify, pim-web:v2-deploy-verify and pim-sandboxd:v2-deploy-verify instead of building them.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 COMPOSE_DIR="$ROOT/deploy/compose"
@@ -53,7 +53,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$COMPOSE_DIR/init-env.sh" "$URL" --image pim:v2-deploy-verify --web-image pim-web:v2-deploy-verify >/dev/null
+"$COMPOSE_DIR/init-env.sh" "$URL" --image pim:v2-deploy-verify --web-image pim-web:v2-deploy-verify --sandboxd-image pim-sandboxd:v2-deploy-verify >/dev/null
 {
 	echo 'PIM_DEPLOY_DOMAIN=http://deploy.localhost:8088'
 	echo 'PIM_DEPLOY_SITE=http://*.deploy.localhost:8088'
@@ -74,6 +74,7 @@ if [ -z "${PIM_SMOKE_PREBUILT:-}" ]; then
 	step "build the images"
 	docker build -q -f "$ROOT/deploy/Dockerfile.server" -t pim:v2-deploy-verify "$ROOT"
 	docker build -q -f "$ROOT/deploy/Dockerfile.web" -t pim-web:v2-deploy-verify "$ROOT"
+	docker build -q -f "$ROOT/deploy/Dockerfile.sandboxd" -t pim-sandboxd:v2-deploy-verify "$ROOT"
 fi
 
 step "up: the whole stack, the deploy broker and celld included, with no application deployed"

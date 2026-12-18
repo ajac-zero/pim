@@ -101,7 +101,7 @@ function main() {
 		if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `plan=${JSON.stringify(result)}\nbuild=${JSON.stringify(result.filter((i) => i.build))}\n`);
 		return;
 	}
-	if (!IMAGES[command]) throw new Error("usage: image-identity.mjs <backend|web|computer|plan>");
+	if (!IMAGES[command]) throw new Error("usage: image-identity.mjs <backend|web|computer|sandboxd|plan>");
 	console.log(identity({ dockerfile: IMAGES[command] }));
 }
 

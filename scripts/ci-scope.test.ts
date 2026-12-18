@@ -17,7 +17,7 @@ const root = path.resolve(__dirname, "..");
 const graph = buildGraph(root);
 const scope = (...files: string[]) => selectScope(files, graph, { root });
 const jobs = (s: ReturnType<typeof scope>) => Object.entries(s.jobs as Record<string, boolean>).filter(([, on]) => on).map(([name]) => name).sort();
-const ALL_JOBS = ["daemons", "desktop", "image-backend", "image-computer", "image-web", "lint", "lint-web", "node", "packages", "registry", "server", "typecheck", "web", "web-build", "workerd"];
+const ALL_JOBS = ["daemons", "desktop", "image-backend", "image-computer", "image-sandboxd", "image-web", "lint", "lint-web", "node", "packages", "registry", "server", "typecheck", "web", "web-build", "workerd"];
 
 describe("what a change reaches", () => {
 	it("runs only the web app's jobs, and publishes only its image, for a change to the interface", () => {
@@ -29,11 +29,12 @@ describe("what a change reaches", () => {
 		expect(pr.jobs["image-web"]).toBe(false);
 		expect(pr.jobs["image-backend"]).toBe(false);
 		expect(pr.jobs["image-computer"]).toBe(false);
+		expect(pr.jobs["image-sandboxd"]).toBe(false);
 		expect(pr.images.web).toBe(true);
 		expect(s.typecheck).toEqual({ root: false, packages: [], web: true });
 		// Nothing of the backend: not its packages, not its integration tests, not its image, and nothing of the computer or the daemons.
 		expect(s.packages).toEqual({ rest: [], server: false });
-		expect(s.images).toEqual({ backend: false, web: true, computer: false });
+		expect(s.images).toEqual({ backend: false, web: true, computer: false, sandboxd: false });
 		expect(s.daemons).toEqual([]);
 		expect(s.components).toEqual(["web"]);
 		// The stack's smoke test still needs the new image.
@@ -49,7 +50,7 @@ describe("what a change reaches", () => {
 		// The web app, its jobs and its image are untouched.
 		expect(s.jobs.web).toBe(false);
 		expect(s.jobs["web-build"]).toBe(false);
-		expect(s.images).toEqual({ backend: true, web: false, computer: false });
+		expect(s.images).toEqual({ backend: true, web: false, computer: false, sandboxd: false });
 		// A leaf package of the backend has no dependents but the server and the Worker.
 		expect(scope("packages/runtime/src/storage.ts").packages).toEqual({ rest: ["runtime", "worker"], server: true });
 		expect(scope("packages/runtime/src/storage.ts").components).not.toContain("packages/live");
@@ -63,7 +64,7 @@ describe("what a change reaches", () => {
 		expect(s.components).not.toContain("services/web-host");
 		expect(s.jobs.web).toBe(true);
 		expect(s.jobs["server"]).toBe(true);
-		expect(s.images).toEqual({ backend: true, web: true, computer: false });
+		expect(s.images).toEqual({ backend: true, web: true, computer: false, sandboxd: false });
 		// A package only the backend uses does not reach the web app, and one only the web app uses (the block language) reaches the server that renders it.
 		expect(scope("packages/live/src/server/hub.ts").jobs.web).toBe(false);
 		const ui = scope("packages/ui-lang/src/index.ts");
@@ -79,7 +80,7 @@ describe("what a change reaches", () => {
 		// The server serves the computer's files and bundles displayd, so its integration tests run; the web app does not.
 		expect(s.packages.server).toBe(true);
 		expect(s.jobs.web).toBe(false);
-		expect(s.images).toEqual({ backend: true, web: false, computer: true });
+		expect(s.images).toEqual({ backend: true, web: false, computer: true, sandboxd: false });
 		expect(scope("services/hostopsd/ops.js").daemons).toEqual(["hostopsd"]);
 		expect(scope("services/deploy-broker/src/broker.js").daemons).toEqual(["deploy-broker"]);
 		expect(scope("services/deploy-broker/src/broker.js").packages.server).toBe(true);
@@ -87,7 +88,7 @@ describe("what a change reaches", () => {
 		expect(scope("sandbox-manager/hostopsd/hostopsd.js").daemons).toEqual(["hostopsd"]); // transitional
 		expect(scope("displayd/src/main.js").daemons).toEqual(["displayd"]); // transitional
 		expect(scope("services/web-host/src/assets.js").daemons).toEqual(["web-host"]);
-		expect(scope("services/web-host/src/assets.js").images).toEqual({ backend: false, web: true, computer: false });
+		expect(scope("services/web-host/src/assets.js").images).toEqual({ backend: false, web: true, computer: false, sandboxd: false });
 		expect(scope("services/displayd/src/main.js").packages.server).toBe(true);
 		// Native macOS Outpost sources trigger the macOS CI job; unrelated changes do not.
 		expect(scope("services/computer/macos/Package.swift").jobs.macos).toBe(true);
@@ -105,13 +106,13 @@ describe("what a change reaches", () => {
 		// Prose nothing reads selects nothing but the aggregate.
 		const docs = scope("docs/apps.md", "README.md");
 		expect(jobs(docs)).toEqual(["lint"]);
-		expect(docs.images).toEqual({ backend: false, web: false, computer: false });
+		expect(docs.images).toEqual({ backend: false, web: false, computer: false, sandboxd: false });
 		expect(docs.smoke).toBe(false);
 		// The deployment files reach the deployment checks, and the smoke test, and no image.
 		const deploy = scope("deploy/compose/compose.yaml");
 		expect(deploy.packages).toEqual({ rest: ["ops"], server: false });
 		expect(deploy.smoke).toBe(true);
-		expect(deploy.images).toEqual({ backend: false, web: false, computer: false });
+		expect(deploy.images).toEqual({ backend: false, web: false, computer: false, sandboxd: false });
 	});
 
 	it("takes everything for a change to the toolchain, the workflows, a file nothing owns, or a diff that was not made", () => {
@@ -120,7 +121,7 @@ describe("what a change reaches", () => {
 			expect(s.full, file).toBe(true);
 			expect(s.reason, file).toMatch(why);
 			expect(jobs(s), file).toEqual(ALL_JOBS);
-			expect(s.images, file).toEqual({ backend: true, web: true, computer: true });
+			expect(s.images, file).toEqual({ backend: true, web: true, computer: true, sandboxd: true });
 			expect(s.smoke, file).toBe(true);
 		}
 		const none = selectScope(null, graph, { root });
@@ -139,7 +140,7 @@ describe("what a change reaches", () => {
 		// The diff lists the old path of a rename and of a deletion; the old path is in the old component.
 		const moved = scope("web/src/old-name.tsx", "packages/app/src/new-name.ts");
 		expect(moved.components).toEqual(expect.arrayContaining(["web", "packages/app", "packages/server"]));
-		expect(moved.images).toEqual({ backend: true, web: true, computer: false });
+		expect(moved.images).toEqual({ backend: true, web: true, computer: false, sandboxd: false });
 		const deleted = scope("packages/forge/src/removed.ts");
 		expect(deleted.packages.rest).toEqual(["forge", "worker"]);
 	});
@@ -155,6 +156,22 @@ describe("what a change reaches", () => {
 		expect(backend).toEqual(expect.arrayContaining(["packages", "services/computer", "services/displayd/src"]));
 		for (const ui of ["web", "services/web-host", "services/web-host/src"]) expect(backend).not.toContain(ui);
 		expect(copySources(IMAGES.computer, root)).not.toContain("web");
+		// The sandboxd image copies only the Rust sidecar: no package, no web code.
+		const sandboxd = copySources(IMAGES.sandboxd, root);
+		expect(sandboxd).toEqual(expect.arrayContaining(["services/sandboxd/src", "services/sandboxd/Cargo.lock"]));
+		for (const other of ["packages", "web", "services/computer"]) expect(sandboxd).not.toContain(other);
+	});
+
+	it("builds only the sandboxd image, and booting it is the smoke test's business, for a change to the sidecar", () => {
+		const s = scope("services/sandboxd/src/server.rs");
+		expect(s.full).toBe(false);
+		expect(s.components).toEqual(["services/sandboxd"]);
+		expect(s.images).toEqual({ backend: false, web: false, computer: false, sandboxd: true });
+		expect(jobs(s)).toEqual(["image-sandboxd", "lint", "node"]);
+		// The Compose stack runs the sidecar, so its image reaching a stack that boots it selects the smoke test.
+		expect(s.smoke).toBe(true);
+		expect(scope("deploy/Dockerfile.sandboxd").images.sandboxd).toBe(true);
+		expect(scope("deploy/Dockerfile.sandboxd").smoke).toBe(true);
 	});
 
 	it("knows every path a package's tests read: a read the graph does not show is declared", () => {
@@ -349,6 +366,11 @@ describe("an image's identity", () => {
 		const backend = identity({ root, dockerfile: IMAGES.backend, ref: "HEAD" });
 		expect(web).not.toBe(backend);
 		expect(identity({ root, dockerfile: IMAGES.web, ref: "HEAD" })).toBe(web);
+		// The sandboxd image copies only the Rust sidecar, so its identity is its own.
+		const sandboxd = identity({ root, dockerfile: IMAGES.sandboxd, ref: "HEAD" });
+		expect(sandboxd).not.toBe(web);
+		expect(sandboxd).not.toBe(backend);
+		expect(identity({ root, dockerfile: IMAGES.sandboxd, ref: "HEAD" })).toBe(sandboxd);
 	});
 
 	it("plans a build only for an image the registry does not have, and always the backend for a release, and everything when forced", () => {
@@ -357,7 +379,7 @@ describe("an image's identity", () => {
 			const real = (opts: { release?: boolean; force?: boolean; has: (repo: string, id: string) => boolean }) => plan({ owner: "owner", release: opts.release ?? false, force: opts.force ?? false, exists: opts.has, root });
 			const have = new Set<string>();
 			const names = (p: { name: string; build: boolean }[]) => p.filter((i) => i.build).map((i) => i.name);
-			expect(names(real({ has: () => false }))).toEqual(["backend", "web", "computer"]);
+			expect(names(real({ has: () => false }))).toEqual(["backend", "web", "computer", "sandboxd"]);
 			const first = real({ has: () => false });
 			for (const i of first) have.add(`${i.repository}:${i.identity}`);
 			const exists = (repository: string, id: string) => have.has(`${repository}:${id}`);
@@ -365,11 +387,11 @@ describe("an image's identity", () => {
 			expect(names(real({ has: exists }))).toEqual([]);
 			// A release builds the backend again (its version is baked in) and reuses the rest.
 			expect(names(real({ has: exists, release: true }))).toEqual(["backend"]);
-			expect(names(real({ has: exists, force: true }))).toEqual(["backend", "web", "computer"]);
+			expect(names(real({ has: exists, force: true }))).toEqual(["backend", "web", "computer", "sandboxd"]);
 			// One image's inputs not in the registry: only that one.
 			have.delete(`${first[1]!.repository}:${first[1]!.identity}`);
 			expect(names(real({ has: exists }))).toEqual(["web"]);
-			expect(first.map((i: { image: string }) => i.image)).toEqual(["pim", "pim-web", "pim-computer"]);
+			expect(first.map((i: { image: string }) => i.image)).toEqual(["pim", "pim-web", "pim-computer", "pim-sandboxd"]);
 		} finally {
 			r.cleanup();
 		}

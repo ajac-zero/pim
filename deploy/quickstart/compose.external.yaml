@@ -1,4 +1,4 @@
-# Pim quickstart on external persistence: the same four pieces as compose.yaml (caddy, pim, web, and the one-shot
+# Pim quickstart on external persistence: the same pieces as compose.yaml (caddy, pim, web, sandboxd, and the one-shot
 # migrator), but PostgreSQL and the object store are managed services the operator provides — no local `postgres`
 # container and no local object volume. For a managed PostgreSQL such as Neon (through its PgBouncer transaction-pooling
 # `-pooler` endpoint for `pim`, and its direct endpoint for the migrator) and S3-compatible storage such as Cloudflare R2.
@@ -73,6 +73,9 @@ services:
       PIM_KEK_k1: ${PIM_KEK_K1:?}
       # The proxy sets the client address and this secret on every request; the process answers only requests that carry it.
       PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+      # Codemode runs only in the sandboxd sidecar, never in this process: where it is and the secret it authenticates with.
+      PIM_SANDBOXD_URL: http://sandboxd:8080
+      PIM_SANDBOXD_SECRET: ${PIM_SANDBOXD_SECRET:?set PIM_SANDBOXD_SECRET in .env (run ./init.sh)}
       # One process holds every pool, so each is kept small, as in compose.yaml. Behind a transaction pooler these are
       # client-side connections to PgBouncer, not server connections.
       PIM_POOL_FOREGROUND_MAX: "10"
@@ -84,6 +87,7 @@ services:
     stop_grace_period: 120s
     depends_on:
       migrator: { condition: service_completed_successfully }
+      sandboxd: { condition: service_healthy }
     healthcheck:
       # The image is node:*-slim, which has no wget or curl.
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
@@ -91,6 +95,25 @@ services:
       timeout: 3s
       retries: 6
       start_period: 30s
+
+  # The codemode sandbox — identical to compose.yaml.
+  sandboxd:
+    image: ${PIM_SANDBOXD_IMAGE:-ghcr.io/ajac-zero/pim-sandboxd:stable}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+    environment:
+      PIM_SANDBOXD_BIND: "0.0.0.0:8080"
+      PIM_SANDBOXD_SECRET: ${PIM_SANDBOXD_SECRET:?set PIM_SANDBOXD_SECRET in .env (run ./init.sh)}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sandboxd", "--healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
 
   # The web app, on its own image — identical to compose.yaml.
   web:

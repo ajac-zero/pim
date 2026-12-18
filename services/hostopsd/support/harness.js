@@ -42,6 +42,7 @@ function makeRepo(tmp, fakeDir) {
 		return git(author, 'rev-parse', 'HEAD')
 	}
 	write('services/hostopsd/hostopsd.js', '// v1\n')
+	write('deploy/Dockerfile.sandboxd', 'FROM scratch\n')
 	write('README.md', 'one\n')
 	const c1 = commit('c1')
 	write('README.md', 'two\n')
@@ -60,7 +61,7 @@ function makeRepo(tmp, fakeDir) {
 	return { checkout, c1, c2, c3, c4, s1 }
 }
 
-export async function setup({ fake = {}, pim = {}, composeEnv = 'PIM_IMAGE=pim:test\nPIM_WEB_IMAGE=pim-web:test\n' } = {}) {
+export async function setup({ fake = {}, pim = {}, composeEnv = 'PIM_IMAGE=pim:test\nPIM_WEB_IMAGE=pim-web:test\nPIM_SANDBOXD_IMAGE=pim-sandboxd:test\n' } = {}) {
 	const tmp = mkdtempSync(path.join(os.tmpdir(), 'hostopsd-'))
 	const fakeDir = path.join(tmp, 'fake')
 	const bin = path.join(tmp, 'bin')

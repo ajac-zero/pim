@@ -1,7 +1,7 @@
-# Pim quickstart: the whole product in four small containers, for a laptop or a small VPS. No VM, no NATS, no SeaweedFS, no PgBouncer. (Idle footprint is measured per service by the smoke in .github/workflows/quickstart.yml; no RAM figure is promised here.)
+# Pim quickstart: the whole product in five small containers, for a laptop or a small VPS. No VM, no NATS, no SeaweedFS, no PgBouncer. (Idle footprint is measured per service by the smoke in .github/workflows/quickstart.yml; no RAM figure is promised here.)
 #
 #   ./init.sh http://localhost:8088          # a trial on this machine, plain HTTP; or `./init.sh https://pim.example.com` on a VPS whose DNS points here (Caddy gets the certificate)
-#   docker compose up -d                     # postgres, pim, web and caddy (and `migrator`, which runs once)
+#   docker compose up -d                     # postgres, pim, web, sandboxd and caddy (and `migrator`, which runs once)
 #
 # `pim` is one process that runs every role (`all-in-one`): the Gate, Live, the Runner, Forge and maintenance. Because the roles share a process, their message bus (Pulse) and the Relay's
 # bus are in memory, so NATS is not needed, and objects (images, files, apps' files) are files on the `pim-objects` volume instead of S3. Row-level security is as in the full stack:
@@ -93,6 +93,9 @@ services:
       PIM_KEK_k1: ${PIM_KEK_K1:?}
       # The proxy sets the client address and this secret on every request; the process answers only requests that carry it.
       PIM_INGRESS_SECRET: ${PIM_INGRESS_SECRET:?}
+      # Codemode runs only in the sandboxd sidecar, never in this process: where it is and the secret it authenticates with.
+      PIM_SANDBOXD_URL: http://sandboxd:8080
+      PIM_SANDBOXD_SECRET: ${PIM_SANDBOXD_SECRET:?set PIM_SANDBOXD_SECRET in .env (run ./init.sh)}
       # One process holds every pool, so each is kept small: together they stay well inside the login's 70 connections.
       PIM_POOL_FOREGROUND_MAX: "10"
       PIM_POOL_RUNTIME_MAX: "10"
@@ -106,6 +109,7 @@ services:
     depends_on:
       migrator: { condition: service_completed_successfully }
       postgres: { condition: service_healthy }
+      sandboxd: { condition: service_healthy }
     healthcheck:
       # The image is node:*-slim, which has no wget or curl.
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
@@ -113,6 +117,28 @@ services:
       timeout: 3s
       retries: 6
       start_period: 30s
+
+  # The codemode sandbox (services/sandboxd, deploy/Dockerfile.sandboxd): every codemode script runs there, reached
+  # by pim at PIM_SANDBOXD_URL with PIM_SANDBOXD_SECRET. Stateless — a session's snapshot bytes live with pim, not
+  # here — holding no credential but that secret, on `internal` only and publishing no port.
+  sandboxd:
+    image: ${PIM_SANDBOXD_IMAGE:-ghcr.io/ajac-zero/pim-sandboxd:stable}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+    environment:
+      PIM_SANDBOXD_BIND: "0.0.0.0:8080"
+      PIM_SANDBOXD_SECRET: ${PIM_SANDBOXD_SECRET:?set PIM_SANDBOXD_SECRET in .env (run ./init.sh)}
+    healthcheck:
+      # The image is debian:bookworm-slim, which has no wget or curl; the binary probes its own /healthz.
+      test: ["CMD", "/usr/local/bin/sandboxd", "--healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
 
   # The web app, on its own image (deploy/Dockerfile.web, services/web-host/): it serves the interface and nothing else, and is released separately from the backend.
   web:

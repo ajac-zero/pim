@@ -2,13 +2,13 @@
 # Isolated proof of the Quickstart on external persistence (deploy/quickstart/compose.external.yaml): a managed-style
 # PostgreSQL + transaction PgBouncer + S3-compatible store, every one of them a local CI container — no live Neon, R2 or
 # Azure account is ever contacted, and every credential is synthetic. It builds nothing itself — QS_BACKEND_IMAGE /
-# QS_WEB_IMAGE name the locally built images under test — then bootstraps PostgreSQL twice as a non-superuser CREATEROLE
+# QS_WEB_IMAGE / QS_SANDBOXD_IMAGE name the locally built images under test — then bootstraps PostgreSQL twice as a non-superuser CREATEROLE
 # database owner (`neondb_owner`, as Neon provides), boots the external stack (migrator on the direct endpoint, `pim` on
 # the pooled endpoint and the bucket), checks edge HTTP, least-privilege and credential scoping in the resolved config
 # and the live containers, row security through the pooler, and an account + object (verified in the bucket itself)
 # surviving a `pim` recreation with no local database or object volume. Everything it creates is removed on exit.
 #
-#   QS_BACKEND_IMAGE=pim-qs-backend:ci QS_WEB_IMAGE=pim-qs-web:ci bash scripts/quickstart/smoke-external.sh
+#   QS_BACKEND_IMAGE=pim-qs-backend:ci QS_WEB_IMAGE=pim-qs-web:ci QS_SANDBOXD_IMAGE=pim-qs-sandboxd:ci bash scripts/quickstart/smoke-external.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -21,6 +21,7 @@ fi
 PROJECT="pim-qs-ext-${QS_RUN_ID:-$$}"
 BACKEND="${QS_BACKEND_IMAGE:?set QS_BACKEND_IMAGE to the locally built backend image}"
 WEB="${QS_WEB_IMAGE:?set QS_WEB_IMAGE to the locally built web image}"
+SANDBOXD="${QS_SANDBOXD_IMAGE:?set QS_SANDBOXD_IMAGE to the locally built sandboxd image}"
 COMPOSE=(docker compose --project-name "$PROJECT" -f "$ROOT/deploy/quickstart/compose.external.yaml")
 EXT_NET="${PROJECT}-extnet"
 PG_CONTAINER="${PROJECT}-postgres"
@@ -65,7 +66,7 @@ fail() { echo "QS_EXT_SMOKE FAILED: $*" >&2; exit 1; }
 wait_healthy() {
 	for _ in $(seq 1 90); do
 		all=1
-		for svc in pim web; do
+		for svc in pim web sandboxd; do
 			cid="$("${COMPOSE[@]}" ps -q "$svc" 2>/dev/null || true)"
 			[ -n "$cid" ] || { all=0; break; }
 			health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid")"
@@ -75,13 +76,13 @@ wait_healthy() {
 		sleep 5
 	done
 	"${COMPOSE[@]}" ps || true
-	"${COMPOSE[@]}" logs --tail=120 pim web || true
+	"${COMPOSE[@]}" logs --tail=120 pim web sandboxd || true
 	fail "services did not become healthy in time"
 }
 
 from_env() { sed -n "s/^$1=//p" .env | head -n 1; }
 
-echo "QS_EXT_SMOKE project=$PROJECT backend=$BACKEND web=$WEB (local containers only; no live accounts)"
+echo "QS_EXT_SMOKE project=$PROJECT backend=$BACKEND web=$WEB sandboxd=$SANDBOXD (local containers only; no live accounts)"
 
 # The managed-style PostgreSQL: PostgreSQL 17 whose databases' owner is a non-superuser with CREATEROLE, as Neon's
 # `neondb_owner` is. The superuser exists only to set that owner up (and to read rows back for the checks that must see
@@ -185,9 +186,9 @@ echo "QS_EXT_SMOKE PgBouncer answers as pim_all_login"
 
 # The real init.sh writes .env (its local database passwords stay unused by the external stack), then the external values
 # join it; re-running init.sh refreshes runtime.env from the edited .env, as an operator would.
-echo "QS_EXT_SMOKE project=$PROJECT backend=$BACKEND web=$WEB"
+echo "QS_EXT_SMOKE project=$PROJECT backend=$BACKEND web=$WEB sandboxd=$SANDBOXD"
 CREATED_ENV=1
-./init.sh http://localhost:8088 --image "$BACKEND" --web-image "$WEB" >/dev/null
+./init.sh http://localhost:8088 --image "$BACKEND" --web-image "$WEB" --sandboxd-image "$SANDBOXD" >/dev/null
 cat >> .env <<EOF
 PIM_DATABASE_URL=postgres://pim_all_login:${ALL_PASSWORD}@${PGB_CONTAINER}:6432/pim
 PIM_MIGRATOR_DATABASE_URL=postgres://pim_migrator:${MIGRATOR_PASSWORD}@${PG_CONTAINER}:5432/pim
@@ -217,7 +218,12 @@ for container in "$PG_CONTAINER" "$PGB_CONTAINER" "$S3_CONTAINER"; do
 done
 "${COMPOSE[@]}" up -d
 wait_healthy
-echo "QS_EXT_SMOKE healthy: pim web (migrator completed on the direct endpoint; pim booted through the pooler + S3)"
+echo "QS_EXT_SMOKE healthy: pim web sandboxd (migrator completed on the direct endpoint; pim booted through the pooler + S3)"
+
+# The sandbox sidecar: healthy by its own --healthcheck, and reachable from pim with the secret, as codemode reaches it.
+"${COMPOSE[@]}" exec -T sandboxd sandboxd --healthcheck || fail "sandboxd --healthcheck failed"
+"${COMPOSE[@]}" exec -T pim node -e 'fetch(process.env.PIM_SANDBOXD_URL + "/status", { headers: { authorization: "Bearer " + process.env.PIM_SANDBOXD_SECRET } }).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))' || fail "pim cannot reach sandboxd /status with PIM_SANDBOXD_SECRET"
+echo "QS_EXT_SMOKE sandboxd: --healthcheck passes and pim reaches /status with the secret (codemode's path)"
 
 # Edge HTTP, loopback only: the web app at the root, backend readiness through Caddy.
 web_code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/)"
@@ -280,7 +286,15 @@ for svc in ("web", "caddy"):
     blob = json.dumps(env_of(svc))
     for value in forbidden_values + [os.environ["ALL_PASSWORD"], os.environ["S3_SECRET_KEY"]]:
         assert value not in blob, f"{svc} resolved environment carries a credential value"
-print("QS_EXT_SMOKE resolved config: no local postgres/volume; pim carries pooled DB + S3 only; migrator carries only its direct URL; web/caddy carry no credentials")
+# sandboxd holds only its own secret (and its bind), and pim names its address: codemode's wiring.
+sb = env_of("sandboxd")
+assert set(sb) <= {"PIM_SANDBOXD_BIND", "PIM_SANDBOXD_SECRET"}, f"sandboxd resolved environment names {sorted(sb)}"
+assert sb.get("PIM_SANDBOXD_SECRET") == env.get("PIM_SANDBOXD_SECRET"), "sandboxd resolved secret is not .env's PIM_SANDBOXD_SECRET"
+assert not services["sandboxd"].get("env_file"), "sandboxd unexpectedly reads an env file"
+for value in forbidden_values + [os.environ["ALL_PASSWORD"], os.environ["S3_SECRET_KEY"]]:
+    assert value not in json.dumps(sb), "sandboxd resolved environment carries a credential value"
+assert pim.get("PIM_SANDBOXD_URL") == "http://sandboxd:8080", "pim resolved environment does not name sandboxd's address"
+print("QS_EXT_SMOKE resolved config: no local postgres/volume; pim carries pooled DB + S3 only; migrator carries only its direct URL; web/caddy carry no credentials; sandboxd carries only its secret")
 PY
 
 "${COMPOSE[@]}" exec -T pim node -e '
@@ -292,6 +306,13 @@ PY
 	if (process.env.PIM_S3_REGION !== "auto" || !(process.env.PIM_S3_ENDPOINT ?? "").includes(":9000")) { console.error("live pim S3 configuration is missing"); process.exit(1); }
 ' || fail "live pim container environment check failed (see above)"
 echo "QS_EXT_SMOKE actual containers: live pim carries the pooled URL + S3 config and none of the migrator/admin names"
+
+# sandboxd's live environment by name (the slim image has `env`, no node): only its secret, no operator credential.
+SB_NAMES="$("${COMPOSE[@]}" exec -T sandboxd env | cut -d= -f1)"
+for forbidden in POSTGRES_SUPERUSER_PASSWORD PIM_MIGRATOR_DB_PASSWORD PIM_ALL_DB_PASSWORD PIM_MIGRATOR_DATABASE_URL PIM_S3_SECRET_KEY PIM_S3_ACCESS_KEY; do
+	case "$SB_NAMES" in *"$forbidden"*) fail "actual sandboxd container environment carries $forbidden";; esac
+done
+echo "QS_EXT_SMOKE actual containers: sandboxd carries none of the operator/migrator/S3 credential names"
 
 # Least privilege: pim_all_login is neither superuser nor BYPASSRLS, row security hides every account through the
 # transaction pooler, and its password does not open the migrator login on the direct endpoint.

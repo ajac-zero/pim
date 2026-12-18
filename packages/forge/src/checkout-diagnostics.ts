@@ -209,6 +209,13 @@ export function diagnosticFromError(error: unknown, ctx: DiagnosticContext = {})
 	}
 	if (errno !== undefined) return { ...common, stage: ctx.stage ?? "unknown", code: "network_unreachable", message: `The git host couldn't be reached (${errno})`, retryable: true };
 	if (error instanceof TypeError && /fetch failed/i.test(error.message)) return { ...common, stage: ctx.stage ?? "advertisement", code: "network_unreachable", message: "The git host couldn't be reached", retryable: true };
+	// A plain error carrying its own code as a `code: message` prefix (the shape preparation
+	// failures have always used) keeps both, sanitized; anything else stays generic, its text
+	// never copied.
+	if (error instanceof Error) {
+		const prefixed = /^([a-z][a-z0-9_]{1,63}):\s+(.+)$/.exec(sanitizeDiagnosticText(error.message));
+		if (prefixed) return { ...common, stage: ctx.stage ?? "unknown", code: prefixed[1]!, message: sanitizeDiagnosticText(prefixed[2]), retryable: retryableForStatus((error as { status?: unknown }).status as number | undefined) };
+	}
 	return { ...common, stage: ctx.stage ?? "unknown", code: "internal", message: "Something went wrong", retryable: null };
 }
 

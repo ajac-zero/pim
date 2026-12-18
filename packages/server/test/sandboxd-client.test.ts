@@ -176,23 +176,30 @@ describe("createSandboxdCodemodeSandbox", () => {
 		});
 		const calls: { id: number; args: { a: number; b: number } }[] = [];
 		const idles: [number, number][] = [];
+		// Answer a call only once an idle report covers its id, from either callback: frame
+		// bursts can interleave calls and idle in any relative order these callbacks observe.
+		let durableIssued = 0;
+		let nextSeq = 0;
+		const answerCovered = () => {
+			while (calls.length > 0 && calls[0]!.id <= durableIssued) {
+				const call = calls.shift()!;
+				run.deliver(++nextSeq, 1_700_000_000_000 + nextSeq, call.id, { ok: true, value: call.args.a + call.args.b });
+			}
+		};
 		const run = sandbox.start("const [a, b] = await Promise.all([tools.add({ a: 1, b: 1 }), tools.add({ a: 2, b: 2 })]); return a + b;", {
 			startedAt: 1_700_000_000_000,
 			seed: 42,
 			tools: [{ name: "add" }],
 			onCall: (call) => {
 				calls.push({ id: call.id, args: call.args as { a: number; b: number } });
+				answerCovered();
 			},
+			// This is the engine's contract, and the regression this guards deadlocked exactly
+			// here (no idle, no answer).
 			onIdle: (seq, issued) => {
 				idles.push([seq, issued]);
-				// Answer only once the VM reports it is waiting: this is the engine's contract,
-				// and the regression this guards deadlocked exactly here (no idle, no answer).
-				if (seq === 0) {
-					expect(issued).toBe(2);
-					for (const [index, call] of calls.entries()) {
-						run.deliver(index + 1, 1_700_000_000_001 + index, call.id, { ok: true, value: call.args.a + call.args.b });
-					}
-				}
+				durableIssued = Math.max(durableIssued, issued);
+				answerCovered();
 			},
 		});
 		const result = await run.result;

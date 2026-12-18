@@ -329,15 +329,22 @@ export class SandboxdClient {
 					});
 					return;
 				}
-				void Promise.resolve()
-					.then(() => pending.onToolCall!(call))
-					.then(
-						(value) => this.#send({ type: "tool_result", requestId, toolCallId, value: value ?? null }),
-						(error: unknown) => {
-							const failure = toolFailureFrame(error);
-							this.#send({ type: "tool_error", requestId, toolCallId, ...failure });
-						},
-					);
+				// Invoke the handler synchronously in frame order: deferring it behind a microtask
+				// lets a following idle frame (arriving in the same burst) overtake the calls it
+				// describes, so the host would ack calls it has not been handed yet.
+				let reply: Promise<unknown>;
+				try {
+					reply = Promise.resolve(pending.onToolCall!(call));
+				} catch (error) {
+					reply = Promise.reject(error);
+				}
+				void reply.then(
+					(value) => this.#send({ type: "tool_result", requestId, toolCallId, value: value ?? null }),
+					(error: unknown) => {
+						const failure = toolFailureFrame(error);
+						this.#send({ type: "tool_error", requestId, toolCallId, ...failure });
+					},
+				);
 				return;
 			}
 			case "idle": {

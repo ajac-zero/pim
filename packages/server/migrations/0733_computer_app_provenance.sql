@@ -1,32 +1,40 @@
 -- Provenance backfill for static apps registered before computer_apps.computer_id existed (0280 in the application band).
--- Rows those app opens created carry no record of which store served them, and the hybrid they were opened under read
--- the paired computer first. Treating every such row as a Pim app would silently repoint device-bound apps at Pim (and
--- 404 them there); binding them to a guessed device would be no better. So this backfill binds a row only where durable
--- records prove the device, in this order:
+-- Such a row's store is not recorded anywhere in its own record, and the hybrid it was opened under read the paired
+-- computer first. Guessing in either direction is wrong: calling every legacy row a Pim app silently repoints
+-- device-bound links at Pim's files (404, or worse, different bytes at the same path), and calling one a device app
+-- on a heuristic (the owner's only current computer row) proves nothing — computer rows are not guaranteed to survive
+-- (replaced devices, restores, manual cleanup), and a registration can exist that no device ever served. So this
+-- backfill binds a row only where durable records prove its store, and leaves the rest explicitly unbound
+-- (computer_id NULL): an unbound app refuses with an actionable error until it is reopened from the store that
+-- holds it, which binds that same row and link (see ComputerApps in @pim/app). No runtime fallback is involved,
+-- and no probing of any current or default computer: everything below reads durable rows only.
 --
--- 1. The shell broker's own receipt. `pim app open` from an Outpost's shell runs as a gated Outpost operation whose
---    durable record (pim_runtime.external_operations) is named `outpost:<computer_id>:...` and whose receipt summary is
---    the broker's JSON result, carrying the opened app's `/computer-apps/<id>` link. The latest such receipt for the app
---    names the device it was last opened from, matching the binding an explicit open records today.
--- 2. The only device there ever was. Where Pim's objects hold no file under the app's root, the app was never servable
---    from Pim; if the owner has exactly one computer row, that computer is the only device its link could ever have
---    been served from while it worked.
+-- 1. Proven Outpost: the latest gated shell operation whose durable receipt is the broker's own success result for
+--    this exact app. Validated as a whole, not by an incidental mention: the operation completed for outpost_shell
+--    on capability outpost:<id> matching its operation id, its receipt is not an error, and its summary carries the
+--    broker's success JSON (`{"ok":true,"exitCode":0,"result":{...}}`) whose result names this app's exact id, this
+--    row's exact root, and this app's exact link. The device must still be a computer row of the same owner.
+-- 2. Proven Pim: Pim's objects hold a file under the app's root (and rule 1 did not bind it to a device). The files
+--    are durably Pim's; the row is bound to Pim ('').
 --
--- Rows still NULL after both are left alone and keep today's meaning (Pim's files): each either has its files in Pim's
--- objects, or has no device evidence durable records can prove (opened from an Outpost terminal with several devices
--- paired, or receipts that predate the operation ledger). Reopening such an app from its Outpost's shell binds it then.
--- Count the unproven remainder with:
---   SELECT count(*) FROM pim_app.computer_apps a WHERE a.computer_id IS NULL
---     AND NOT EXISTS (SELECT 1 FROM pim_app.objects o WHERE o.purpose = 'file' AND o.deleted_at IS NULL
---       AND o.key LIKE a.owner_id || '/files' || a.root || '/%');
+-- Remaining NULL rows are unproven either way (opened from an Outpost terminal rather than a gated shell, receipts
+-- predating the operation ledger, files in neither store). Count them with:
+--   SELECT count(*) FROM pim_app.computer_apps WHERE computer_id IS NULL;
 
 UPDATE pim_app.computer_apps a
 SET computer_id = (
 	SELECT split_part(op.operation_id, ':', 2)
 	FROM pim_runtime.external_operations op
 	WHERE op.owner_id = a.owner_id
-		AND op.operation_id LIKE 'outpost:%'
-		AND op.receipt ->> 'summary' LIKE '%/computer-apps/' || a.id::text || '%'
+		AND op.state = 'completed'
+		AND op.tool_name = 'outpost_shell'
+		AND op.operation_id LIKE 'outpost:%:%:%'
+		AND op.capability = 'outpost:' || split_part(op.operation_id, ':', 2)
+		AND op.receipt ->> 'isError' = 'false'
+		AND op.receipt ->> 'summary' LIKE '%{"ok":true,"exitCode":0,"result":{%'
+		AND op.receipt ->> 'summary' LIKE '%"id":"' || a.id::text || '"%'
+		AND op.receipt ->> 'summary' LIKE '%"root":"' || a.root || '"%'
+		AND op.receipt ->> 'summary' LIKE '%"link":"/computer-apps/' || a.id::text || '"%'
 		AND EXISTS (
 			SELECT 1 FROM pim_app.computers c
 			WHERE c.owner_id = a.owner_id AND c.id = split_part(op.operation_id, ':', 2)
@@ -38,8 +46,15 @@ WHERE a.computer_id IS NULL
 	AND EXISTS (
 		SELECT 1 FROM pim_runtime.external_operations op
 		WHERE op.owner_id = a.owner_id
-			AND op.operation_id LIKE 'outpost:%'
-			AND op.receipt ->> 'summary' LIKE '%/computer-apps/' || a.id::text || '%'
+			AND op.state = 'completed'
+			AND op.tool_name = 'outpost_shell'
+			AND op.operation_id LIKE 'outpost:%:%:%'
+			AND op.capability = 'outpost:' || split_part(op.operation_id, ':', 2)
+			AND op.receipt ->> 'isError' = 'false'
+			AND op.receipt ->> 'summary' LIKE '%{"ok":true,"exitCode":0,"result":{%'
+			AND op.receipt ->> 'summary' LIKE '%"id":"' || a.id::text || '"%'
+			AND op.receipt ->> 'summary' LIKE '%"root":"' || a.root || '"%'
+			AND op.receipt ->> 'summary' LIKE '%"link":"/computer-apps/' || a.id::text || '"%'
 			AND EXISTS (
 				SELECT 1 FROM pim_app.computers c
 				WHERE c.owner_id = a.owner_id AND c.id = split_part(op.operation_id, ':', 2)
@@ -47,12 +62,9 @@ WHERE a.computer_id IS NULL
 	);
 
 UPDATE pim_app.computer_apps a
-SET computer_id = c.id
-FROM pim_app.computers c
+SET computer_id = ''
 WHERE a.computer_id IS NULL
-	AND c.owner_id = a.owner_id
-	AND (SELECT count(*) FROM pim_app.computers c2 WHERE c2.owner_id = a.owner_id) = 1
-	AND NOT EXISTS (
+	AND EXISTS (
 		SELECT 1 FROM pim_app.objects o
 		WHERE o.purpose = 'file' AND o.deleted_at IS NULL
 			AND o.key LIKE a.owner_id || '/files' || a.root || '/%'

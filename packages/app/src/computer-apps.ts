@@ -31,7 +31,8 @@ export type ComputerApp = {
 	title: string;
 	entry: string;
 	documentRoot: string | null;
-	/** The Outpost the app was opened from, or null when the app's files are Pim's own. Recorded at open, never stripped by reopening. */
+	/** The store the app was opened in: '' for Pim's own files, an Outpost id for that Outpost's, or null for a registration that predates
+	 *  the column and has not been bound yet (migration 0733 binds the rows durable evidence proves; the rest bind when reopened). */
 	computerId: string | null;
 	link: string;
 };
@@ -68,12 +69,15 @@ export function relativePath(value: unknown, empty = false): string {
 	return value;
 }
 /**
- * Static apps and the documents they edit, under /workspace in exactly one store, the one the app was opened in. An app opened in Pim
- * (from the canvas or the apps API) keeps its files in Pim's objects (`./workspace.ts`) — with no computer paired, connected or passed over,
- * and never read from or written to a computer at the same path. An app opened from an Outpost's shell, bound to that Outpost by the pinned
- * broker (`BoundOutpost`), keeps its files on that one computer: served while it is connected, refused when it is not, and never from the
- * objects. The binding is the row's `computer_id`, recorded at open and never stripped by reopening the app in Pim. Listing and getting what
- * was opened is only the application's own record.
+ * Static apps and the documents they edit, under /workspace in exactly one store, the one the app was opened in. Registration is
+ * store-scoped: the same root opened in Pim and from two Outposts is three apps, three ids and three links, and opening it in one
+ * store never retargets another store's link. An app opened in Pim (from the canvas or the apps API) keeps its files in Pim's objects
+ * (`./workspace.ts`) — with no computer paired, connected or passed over, and never read from or written to a computer at the same path.
+ * An app opened from an Outpost's shell, bound to that Outpost by the pinned broker (`BoundOutpost`), keeps its files on that one
+ * computer: served while it is connected, refused when it is not, and never from the objects. The binding is the row's `computer_id`
+ * ('' for Pim, an Outpost id for its, null while a legacy registration is unbound), recorded at open; reopening in the same store keeps
+ * the row and its link, and only an unbound legacy row takes the store it is reopened from. Listing and getting what was opened is only
+ * the application's own record.
  */
 export class ComputerApps {
 	constructor(
@@ -91,20 +95,20 @@ export class ComputerApps {
 		const computer = await this.relay.acquireTarget(p, bound, capability);
 		return new ComputerWorkspace(computer);
 	}
-	/** The store an opened app lives in, by the binding its record carries: its Outpost's, or Pim's when it has none. */
+	/** The store an opened app lives in, by the binding its record carries. An unbound legacy registration (computer_id null) has no
+	 *  proven store: it is refused rather than guessed, until reopened from a store, which binds it. No fallback, ever. */
 	private async spaceForApp(p: Principal, app: ComputerApp, capability: string): Promise<SpaceWorkspace> {
-		return app.computerId ? this.deviceSpace(p, { computerId: app.computerId }, capability) : this.pimSpace(p);
+		if (app.computerId === null)
+			throw new RefusedError(
+				`This app (${app.root}) was registered before apps recorded their store, and none has been proven for it since. Reopen it to bind it: from the Outpost that holds it (pim app open ${app.root}) or, if its files are Pim's, from Pim (canvas_open_app). Its link works again once bound.`,
+				"unbound_app",
+			);
+		return app.computerId === "" ? this.pimSpace(p) : this.deviceSpace(p, { computerId: app.computerId }, capability);
 	}
-	/** The computer an app root was opened bound to, where its record already says so. */
-	private async boundAt(ownerId: string, root: string): Promise<string | null> {
-		const row = await this.db.owner(ownerId, async (tx) => (await tx.query("SELECT computer_id FROM pim_app.computer_apps WHERE root = $1", [root])).rows[0] as { computer_id: string | null } | undefined);
-		return row?.computer_id ?? null;
-	}
-	/** The store an inspect or open reads: the explicitly bound Outpost's where one is named, else the root's recorded Outpost's, else Pim's. */
-	private async spaceForRoot(p: Principal, root: string, bound: BoundOutpost | undefined, capability: string): Promise<SpaceWorkspace> {
-		if (bound) return this.deviceSpace(p, bound, capability);
-		const computerId = await this.boundAt(p.ownerId, root);
-		return computerId ? this.deviceSpace(p, { computerId }, capability) : this.pimSpace(p);
+	/** The store an inspect or open reads: the explicitly bound Outpost's where one is named, else Pim's. Never another store's
+	 *  existing registration at the same root: the entry point names the store, and each store's registration stands on its own. */
+	private async spaceForRoot(p: Principal, bound: BoundOutpost | undefined, capability: string): Promise<SpaceWorkspace> {
+		return bound ? this.deviceSpace(p, bound, capability) : this.pimSpace(p);
 	}
 	private view(row: Omit<ComputerApp, "link">): ComputerApp {
 		return { ...row, link: `/computer-apps/${row.id}` };
@@ -136,7 +140,7 @@ export class ComputerApps {
 	}
 	async inspect(p: Principal, root: string, bound?: BoundOutpost) {
 		root = computerPath(root);
-		const space = await this.spaceForRoot(p, root, bound, "static app files");
+		const space = await this.spaceForRoot(p, bound, "static app files");
 		return this.inspectIn(space, root);
 	}
 	private async inspectIn(space: SpaceWorkspace, root: string) {
@@ -179,7 +183,7 @@ export class ComputerApps {
 	async open(
 		p: Principal,
 		args: { root: string; documentRoot?: string; document?: string },
-		/** The Outpost this open is explicitly bound to, where the pinned shell broker on it names it; absent, the app is (or stays) in Pim. */
+		/** The Outpost this open is explicitly bound to, where the pinned shell broker on it names it; absent, the app is Pim's. */
 		bound?: BoundOutpost,
 	) {
 		await this.authz.enforce(p, "api:write");
@@ -196,11 +200,31 @@ export class ComputerApps {
 			throw new BadRequestError(
 				"App assets and documents must use separate directories",
 			);
+		// The store this open names: '' for Pim, the bound Outpost's id for its. Registration is scoped by it below.
+		const storeId = bound?.computerId ?? "";
 		if (info.manifestId)
 			await this.db.owner(p.ownerId, async (tx) => {
 				await tx.query(
-					"UPDATE pim_app.computer_apps SET root=$2 WHERE manifest_id=$1 AND root<>$2",
-					[info.manifestId, info.root],
+					"UPDATE pim_app.computer_apps SET root=$2 WHERE manifest_id=$1 AND COALESCE(computer_id,'')=$3 AND root<>$2",
+					[info.manifestId, info.root, storeId],
+				);
+			});
+		// An unbound legacy registration at this root takes the store a bound open proves it lives in, keeping its id and
+		// link; a Pim open binds the same row itself, through the store key below. Bound rows of other stores are untouched.
+		if (bound)
+			await this.db.owner(p.ownerId, async (tx) => {
+				await tx.query(
+					"UPDATE pim_app.computer_apps SET computer_id=$2 WHERE root=$1 AND computer_id IS NULL AND NOT EXISTS (SELECT 1 FROM pim_app.computer_apps x WHERE x.root=$1 AND x.computer_id=$2)",
+					[info.root, bound.computerId],
+				);
+			});
+		// An unbound legacy registration at this root takes the store a bound open proves it lives in, keeping its id and
+		// link; a Pim open binds the same row itself, through the store key below. Bound rows of other stores are untouched.
+		if (bound)
+			await this.db.owner(p.ownerId, async (tx) => {
+				await tx.query(
+					"UPDATE pim_app.computer_apps SET computer_id=$2 WHERE root=$1 AND computer_id IS NULL AND NOT EXISTS (SELECT 1 FROM pim_app.computer_apps x WHERE x.root=$1 AND x.computer_id=$2)",
+					[info.root, bound.computerId],
 				);
 			});
 		const row = await this.db.owner(
@@ -208,7 +232,7 @@ export class ComputerApps {
 			async (tx) =>
 				(
 					await tx.query(
-						`INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry,document_root,manifest_id,computer_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(owner_id,root) DO UPDATE SET manifest_id=excluded.manifest_id, title=excluded.title, entry=excluded.entry, document_root=COALESCE(excluded.document_root,computer_apps.document_root), computer_id=COALESCE(excluded.computer_id,computer_apps.computer_id) RETURNING ${columns}`,
+						`INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry,document_root,manifest_id,computer_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(owner_id,(COALESCE(computer_id,'')),root) DO UPDATE SET manifest_id=excluded.manifest_id, title=excluded.title, entry=excluded.entry, document_root=COALESCE(excluded.document_root,computer_apps.document_root), computer_id=excluded.computer_id RETURNING ${columns}`,
 						[
 							randomUUID(),
 							p.ownerId,
@@ -217,7 +241,7 @@ export class ComputerApps {
 							info.entry,
 							documentRoot,
 							info.manifestId ?? null,
-							bound?.computerId ?? null,
+							storeId,
 						],
 					)
 				).rows[0],

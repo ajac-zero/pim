@@ -736,7 +736,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 								// The shell that asked is on this exact Outpost: opening or inspecting through it binds the app to that Outpost, whose files are then its only store.
 								else if (request.operation === "inspect") result = await app.computerApps.inspect(p, request.root, pinned);
 								else {
-									const existing = request.document ? (await app.computerApps.list(p)).find((item) => item.root === request.root) : undefined;
+									const existing = request.document ? (await app.computerApps.list(p)).find((item) => item.root === request.root && item.computerId === pinned.computerId) : undefined;
 									if (request.document && !existing?.documentRoot) throw new Error("Configure the app's document root first: pim app open PATH --data-root DOCUMENT_DIRECTORY");
 									const opened = await app.computerApps.open(p, {
 										root: request.root,

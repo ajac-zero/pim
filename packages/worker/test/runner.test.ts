@@ -245,4 +245,41 @@ describe("RunnerDO", () => {
 		expect(await wakeRes.json()).toMatchObject({ ok: true, handed: 1, moreWork: false });
 		expect(runner.handed).toBe(0);
 	});
+
+	it("coalesces targeted mid-turn projectSoon calls per partition", async () => {
+		const ctx = new FakeDOContext();
+		const seenTargets: Array<{ ownerId: string; partitionId: string } | undefined> = [];
+		let releaseFirst: (() => void) | undefined;
+
+		class TargetedRunnerDO extends TestRunnerDO {
+			protected override async project(target?: { ownerId: string; partitionId: string }): Promise<number> {
+				seenTargets.push(target);
+				if (seenTargets.length === 1) {
+					await new Promise<void>((resolve) => { releaseFirst = resolve; });
+				}
+				return 1;
+			}
+			commitTarget(ownerId: string, partitionId: string): Promise<void> {
+				return this.projectSoon({ ownerId, partitionId });
+			}
+		}
+
+		const runner = new TargetedRunnerDO(ctx as never, {});
+		const p1 = runner.commitTarget("u_1", "p_a");
+		// While p_a is projecting, two more commits land on p_a and one on p_b.
+		await new Promise((r) => setTimeout(r, 10));
+		void runner.commitTarget("u_1", "p_a");
+		void runner.commitTarget("u_1", "p_a");
+		void runner.commitTarget("u_1", "p_b");
+		releaseFirst!();
+		await p1;
+
+		// First call for p_a, then one coalesced pass for p_a and one for p_b.
+		expect(seenTargets).toEqual([
+			{ ownerId: "u_1", partitionId: "p_a" },
+			{ ownerId: "u_1", partitionId: "p_a" },
+			{ ownerId: "u_1", partitionId: "p_b" },
+		]);
+	});
 });
+

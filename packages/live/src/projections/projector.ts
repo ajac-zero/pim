@@ -10,13 +10,15 @@
  */
 import type { JsonValue } from "@earendil-works/pi-ai";
 import { projectEntries, withProvenance } from "@pim/shared/transcript";
-import { serializeCursor } from "@pim/contracts/live-seam";
+import { type PulseHintRow, serializeCursor } from "@pim/contracts/live-seam";
 import type { PoolClient, Pool } from "pg";
 import { type OutboxPayloads, type OwnerId, type RuntimeOutboxEvent, SIDEBAR_TOPIC, PROJECTED_KINDS, chatTopic, codingTopic } from "../contracts.ts";
 import { withOwner } from "../owner-tx.ts";
 import { type CommitUnit, type OutboxSource, tableOutboxSource } from "./outbox-source.ts";
 import type { Pulse } from "../server/pulse.ts";
 
+/** Inline row payload cap on Pulse hints: larger rows fall back to a PostgreSQL read in LiveHub. */
+const MAX_INLINE_PULSE_BYTES = 65_536;
 const TABLES = ["projection_watermarks", "projection_applied", "chat_transcript_projection", "sidebar_session_projection", "coding_thread_projection", "live_event_log", "live_stream_heads"];
 
 export type ProjectorOptions = {
@@ -71,14 +73,19 @@ export class Projector {
 	}
 
 	/** Projects the commits of one partition after its watermark, in order, until the source has none next; how many were applied. */
-	async drain(ownerId: string, partitionId: string, batch = 200): Promise<number> {
+	async drain(ownerId: string, partitionId: string, batch = 200, knownMark?: number): Promise<number> {
 		if (!this.#inScope(ownerId)) return 0;
 		let applied = 0;
+		let nextKnownMark = knownMark;
 		for (;;) {
-			const mark = await withOwner(this.#pool, ownerId, async (client) => {
-				const marked = await client.query<{ projected_seq: string }>("SELECT projected_seq FROM pim_projection.projection_watermarks WHERE partition_id = $1 AND projection_version = $2", [partitionId, this.version]);
-				return num(marked.rows[0]?.projected_seq);
-			});
+			const mark =
+				nextKnownMark !== undefined
+					? nextKnownMark
+					: await withOwner(this.#pool, ownerId, async (client) => {
+						const marked = await client.query<{ projected_seq: string }>("SELECT projected_seq FROM pim_projection.projection_watermarks WHERE partition_id = $1 AND projection_version = $2", [partitionId, this.version]);
+						return num(marked.rows[0]?.projected_seq);
+					});
+			nextKnownMark = undefined;
 			const commits = await this.#source.commitsAfter(ownerId, partitionId, this.version, mark, batch);
 			let expected = mark;
 			for (const commit of commits) {
@@ -98,7 +105,7 @@ export class Projector {
 	 * so a pass over a database a round trip away costs a few queries when nothing is new, not several transactions for each partition ever made.
 	 * A partition with no watermark (never projected, or reset by a rebuild) counts as due at sequence zero.
 	 */
-	async #partitionsDue(): Promise<{ ownerId: string; partitionId: string }[]> {
+	async #partitionsDue(): Promise<{ ownerId: string; partitionId: string; mark: number }[]> {
 		const heads = (await this.#source.heads(this.version)).filter((head) => this.#inScope(head.ownerId));
 		const marks = new Map<string, number>();
 		for (const ownerId of new Set(heads.map((head) => head.ownerId))) {
@@ -107,16 +114,19 @@ export class Projector {
 				for (const row of rows.rows) marks.set(row.partition_id, num(row.projected_seq));
 			});
 		}
-		return heads.filter((head) => head.maxSeq > (marks.get(head.partitionId) ?? 0)).map(({ ownerId, partitionId }) => ({ ownerId, partitionId }));
+		return heads
+			.map(({ ownerId, partitionId, maxSeq }) => ({ ownerId, partitionId, maxSeq, mark: marks.get(partitionId) ?? 0 }))
+			.filter((head) => head.maxSeq > head.mark)
+			.map(({ ownerId, partitionId, mark }) => ({ ownerId, partitionId, mark }));
 	}
 
 	/** Projects every partition the source has commits for. A partition that fails waits for the next pass without holding back the others, whose failures are thrown together after them. */
 	async drainAll(): Promise<number> {
 		let applied = 0;
 		const failures: unknown[] = [];
-		for (const { ownerId, partitionId } of await this.#partitionsDue()) {
+		for (const { ownerId, partitionId, mark } of await this.#partitionsDue()) {
 			try {
-				applied += await this.drain(ownerId, partitionId);
+				applied += await this.drain(ownerId, partitionId, 200, mark);
 			} catch (error) {
 				failures.push(error);
 			}
@@ -136,7 +146,7 @@ export class Projector {
 	async #applyCommit(ownerId: string, partitionId: string, commit: CommitUnit, expectedPredecessor: number | null): Promise<"applied" | "skipped" | "reset"> {
 		const events = commit.events.filter((event) => event.projectionVersion === this.version);
 		if (events.length === 0 && commit.events.length > 0) return "skipped";
-		const hints: { topic: string; cursor: string }[] = [];
+		const hints: { topic: string; cursor: string; row?: PulseHintRow }[] = [];
 		const status = await withOwner(this.#pool, ownerId, async (client) => {
 			// Serialize against an owner-wide rebuild (exclusive) while letting partitions of the same owner project concurrently (shared).
 			await client.query("SELECT pg_advisory_xact_lock_shared(hashtext('pim_projection'), hashtext($1))", [ownerId]);
@@ -158,7 +168,9 @@ export class Projector {
 			return "applied" as const;
 		});
 		// After the commit, and only a hint: if this is lost, Live finds the rows in PostgreSQL.
-		if (status === "applied" && this.#pulse) for (const { topic, cursor } of hints) await this.#pulse.publish(topic, { ownerId: ownerId as OwnerId, cursor }).catch(() => {});
+		if (status === "applied" && this.#pulse && hints.length > 0) {
+			await Promise.all(hints.map(({ topic, cursor, row }) => this.#pulse!.publish(topic, { ownerId: ownerId as OwnerId, cursor, ...(row ? { row } : {}) }).catch(() => {})));
+		}
 		return status;
 	}
 
@@ -263,20 +275,23 @@ export class Projector {
 	 * Writes what a commit emitted to one topic as the topic's single row for that commit (a cursor names one row per
 	 * topic). Several events fold into one `batch`, in the order they were emitted; one goes out as it is.
 	 */
-	async #log(client: PoolClient, ownerId: string, partitionId: string, commitSeq: bigint, topic: string, list: Emitted[]): Promise<{ topic: string; cursor: string }> {
+	async #log(client: PoolClient, ownerId: string, partitionId: string, commitSeq: bigint, topic: string, list: Emitted[]): Promise<{ topic: string; cursor: string; row?: PulseHintRow }> {
 		const only = list.length === 1 ? list[0]! : undefined;
 		const kind = only ? only.kind : "batch";
 		const data = only ? only.data : ({ events: list.map((e) => ({ kind: e.kind, data: e.data })) } as JsonValue);
 		const key = only ? only.replaceableKey : null;
+		const serialized = JSON.stringify(data);
 		const { rows } = await client.query<{ head_seq: string }>(
 			"INSERT INTO pim_projection.live_stream_heads (owner_id, topic, head_seq) VALUES ($1, $2, 1) ON CONFLICT (owner_id, topic) DO UPDATE SET head_seq = live_stream_heads.head_seq + 1 RETURNING head_seq",
 			[ownerId, topic],
 		);
+		const seq = num(rows[0]!.head_seq);
 		await client.query(
 			"INSERT INTO pim_projection.live_event_log (owner_id, topic, stream_seq, partition_id, commit_seq, projection_version, replaceable_key, event_kind, payload) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-			[ownerId, topic, rows[0]!.head_seq, partitionId, commitSeq.toString(), this.version, key, kind, JSON.stringify(data)],
+			[ownerId, topic, rows[0]!.head_seq, partitionId, commitSeq.toString(), this.version, key, kind, serialized],
 		);
-		return { topic, cursor: serializeCursor({ partitionId: partitionId as never, projectionVersion: this.version, commitSeq }) };
+		const row: PulseHintRow | undefined = serialized.length <= MAX_INLINE_PULSE_BYTES ? { seq, kind, data, replaceableKey: key } : undefined;
+		return { topic, cursor: serializeCursor({ partitionId: partitionId as never, projectionVersion: this.version, commitSeq }), ...(row ? { row } : {}) };
 	}
 
 	/**

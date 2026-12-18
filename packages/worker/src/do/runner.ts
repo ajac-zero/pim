@@ -68,7 +68,8 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	#trace: string[] = [];
 	/** Mid-turn projection: one coalesced chain at a time, re-run while commits keep arriving. */
 	#projectChain: Promise<void> | undefined;
-	#projectQueued = false;
+	#projectAllQueued = false;
+	readonly #pendingProjectTargets = new Map<string, { ownerId: string; partitionId: string }>();
 	/** Commits projected mid-turn since the drain last took the count, for the drain summary. */
 	#projectedMidTurn = 0;
 	/** When the Runner last committed anything: how runRunner tells an active turn from a parked resident. */
@@ -181,9 +182,9 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 					idleUnloadMs: 1_000,
 					// A resident committed (a streaming partial, busy=true, a reply): project it now,
 					// mid-turn, instead of waiting for runRunner to return and the next drain round.
-					onCommit: () => {
+					onCommit: (commit) => {
 						this.#lastCommitAt = Date.now();
-						void this.projectSoon().catch(() => undefined);
+						void this.projectSoon(commit).catch(() => undefined);
 					},
 					onEvent: (event) => {
 						if (event.type === "stalled") console.error("runner", `stopped a stalled run in chat ${event.conversationId} of ${event.ownerId}`);
@@ -216,10 +217,14 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 		await host?.shutdownTelemetry().catch(() => undefined);
 	}
 
-	/** Projects every committed outbox row, announcing each commit to the relay object. */
-	protected async project(): Promise<number> {
+	/** Projects committed outbox rows, announcing each commit to the relay object. When `target` is given, drains only that runtime partition without scanning all sources. */
+	protected async project(target?: { ownerId: string; partitionId: string }): Promise<number> {
 		const pool = workerPool(this.env, { name: "runner" });
 		const pulse = new LiveRelayPulse(liveRelayPost(this.env));
+		if (target) {
+			const projector = new Projector(pool, { pulse, ownerId: target.ownerId, source: runtimeOutboxSource(pool) });
+			return projector.drain(target.ownerId, target.partitionId);
+		}
 		const projector = new Projector(pool, { pulse, ...(this.#ownerId ? { ownerId: this.#ownerId } : {}), source: combineSources(runtimeOutboxSource(pool), forgeOutboxSource(pool), chatFeedSource(pool)) });
 		return projector.drainAll();
 	}
@@ -229,17 +234,23 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 	 * time, and again while more commits arrived during it. Never overlaps itself; a failure is the
 	 * caller's to log, and the next commit (or drain round) tries again — projection is idempotent.
 	 */
-	protected projectSoon(): Promise<void> {
-		if (this.#projectChain) {
-			this.#projectQueued = true;
-			return this.#projectChain;
-		}
+	protected projectSoon(target?: { ownerId: string; partitionId: string }): Promise<void> {
+		if (target) this.#pendingProjectTargets.set(`${target.ownerId}\0${target.partitionId}`, target);
+		else this.#projectAllQueued = true;
+		if (this.#projectChain) return this.#projectChain;
 		this.#projectChain = (async () => {
 			try {
-				do {
-					this.#projectQueued = false;
-					this.#projectedMidTurn += await this.project();
-				} while (this.#projectQueued);
+				while (this.#projectAllQueued || this.#pendingProjectTargets.size > 0) {
+					if (this.#projectAllQueued) {
+						this.#projectAllQueued = false;
+						this.#pendingProjectTargets.clear();
+						this.#projectedMidTurn += await this.project();
+						continue;
+					}
+					const batch = [...this.#pendingProjectTargets.values()];
+					this.#pendingProjectTargets.clear();
+					for (const next of batch) this.#projectedMidTurn += await this.project(next);
+				}
 			} finally {
 				this.#projectChain = undefined;
 			}
@@ -334,14 +345,16 @@ export class RunnerDO extends DurableObject<WorkerEnv> {
 			for (let round = 0; round < 10; round++) {
 				// Clear before relaying so any /wake arriving during relay or runRunner triggers an immediate next round.
 				this.#wakeRequested = false;
-				const projectedNow = await this.#timed("project", () => this.project()).catch((error) => {
-					console.error("projector", error);
-					return 0;
-				});
-				const relayed = await this.#timed("relay", () => this.relayCommands()).catch((error) => {
-					console.error("relay", error);
-					return { handed: 0, pending: true, deferred: false };
-				});
+				const [projectedNow, relayed] = await Promise.all([
+					this.#timed("project", () => this.project()).catch((error) => {
+						console.error("projector", error);
+						return 0;
+					}),
+					this.#timed("relay", () => this.relayCommands()).catch((error) => {
+						console.error("relay", error);
+						return { handed: 0, pending: true, deferred: false };
+					}),
+				]);
 				const relayBusy = relayed.handed > 0 || relayed.pending;
 				const worked = await this.#timed("runner", () => this.runRunner(relayBusy, Boolean(relayed.deferred))).catch((error) => {
 					console.error("runner", error);

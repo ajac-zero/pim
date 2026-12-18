@@ -344,6 +344,15 @@ it("keeps a token mint failure its own sanitized error, never a provider refusal
 	expect(String(error)).not.toContain("ghs_secret");
 });
 
+it("reads a bare owner/name repository on the default host, and still refuses other shapes", async () => {
+	const { provider } = await setup(() => new Response("nope", { status: 404 }));
+	expect(provider.parseRepoUrl("acme/demo")).toEqual(provider.parseRepoUrl("https://github.com/acme/demo"));
+	expect(provider.parseRepoUrl("acme/demo.git")).toEqual(provider.parseRepoUrl("https://github.com/acme/demo"));
+	expect(() => provider.parseRepoUrl("acme")).toThrow();
+	expect(() => provider.parseRepoUrl("acme/demo/extra")).toThrow();
+	expect(() => provider.parseRepoUrl("https://example.test/acme/demo")).toThrow();
+});
+
 it("refuses a truncated or mismatched PEM at configuration time, naming the variable, and takes a whole one", async () => {
 	const key = await privateKey();
 	const env = (privateKeyValue: string) => ({ PIM_GITHUB_APP_ID: "123", PIM_GITHUB_APP_PRIVATE_KEY: privateKeyValue });

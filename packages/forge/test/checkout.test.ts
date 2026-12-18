@@ -12,6 +12,10 @@ import type { ComputeHandle, ComputeProvider } from "../src/compute";
 import { ada, startReq, stack } from "./stack";
 
 describe("the sandbox's checkout through the broker", () => {
+	it("stores a bare owner/name repository in its canonical URL spelling at thread creation", async () => {
+		const { threadId } = await s.forge.start(ada, startReq("co-bare-repo", { harness: "claude-code", repo: "acme/app" }));
+		expect((await s.store.get(threadId))!.repo).toBe("https://github.com/acme/app");
+	});
 	let s: Awaited<ReturnType<typeof stack>>;
 	beforeAll(async () => {
 		s = await stack();

@@ -285,7 +285,10 @@ export class Forge {
 		const onOutpost = !!destination?.enabled && destination.provider === "outpost" && destination.computerId !== null && destination.ownerId === actor.ownerId;
 		await tx(this.c.db, (q) => this.c.scheduler.checkQuota(q, actor.ownerId, actor.tenantId ?? null, { startingWorkspaceThread: false, compute: !onOutpost }));
 		const parent = req.parent ? (await this.own(actor, req.parent)).threadId : null;
-		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: req.repo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile, limits: parent ? { parent } : null });
+		// A bare `owner/name` is stored in its canonical URL spelling (on the default git host),
+		// so every later reader, the broker's included, sees one form; a URL keeps its own host.
+		const storedRepo = req.repo.trim().includes("://") ? req.repo.trim() : `https://github.com/${repoName(req.repo)}`;
+		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: storedRepo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile, limits: parent ? { parent } : null });
 		if (created) {
 			await this.c.store.locked(thread.threadId, async (q) => {
 				// The destination (pool, provider and, on an outpost, which paired computer) is persisted before the start input is queued, so every later step runs where the thread was placed.

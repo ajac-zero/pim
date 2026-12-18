@@ -942,7 +942,7 @@ export class Forge {
 		});
 		const until = Date.now() + (this.c.reviveWaitMs ?? 3 * 60_000);
 		for (;;) {
-			const r = (await this.c.db.query<Row>("select t.workspace_ref, t.state, t.state_reason, i.status from pim_forge.forge_threads t join pim_forge.forge_inbox i on i.thread_id = t.thread_id and i.operation_id = $2 where t.thread_id = $1", [t.threadId, operationId])).rows[0];
+			const r = (await this.c.db.query<Row>("select t.workspace_ref, t.state, t.state_reason, t.state_detail, i.status from pim_forge.forge_threads t join pim_forge.forge_inbox i on i.thread_id = t.thread_id and i.operation_id = $2 where t.thread_id = $1", [t.threadId, operationId])).rows[0];
 			if (r?.status === "done" && r.workspace_ref) {
 				const pinned = await this.c.store.acquireWorkspacePin(t.threadId, purpose, `${purpose}:${t.ownerId}`, 30_000, String(r.workspace_ref.id));
 				try {
@@ -952,7 +952,7 @@ export class Forge {
 					throw error;
 				}
 			}
-			if (r?.state === "failed" && r.state_reason && ["provision_failed", "checkout_failed", "restore_failed", "compute_quota", "queue_timeout", "no_backend"].includes(r.state_reason) && r.status !== "done") throw new ForgeError("workspace_not_running", `This thread's workspace couldn't be made again: ${r.state_reason}`);
+			if (r?.state === "failed" && r.state_reason && ["provision_failed", "checkout_failed", "restore_failed", "compute_quota", "queue_timeout", "no_backend"].includes(r.state_reason) && r.status !== "done") throw new ForgeError("workspace_not_running", `This thread's workspace couldn't be made again: ${r.state_reason}${r.state_detail ? ` (${String(r.state_detail).slice(0, 300)})` : ""}`);
 			if (Date.now() > until) throw new ForgeError("workspace_not_running", "This thread's workspace is being made again; try again in a moment");
 			await new Promise((resolve) => setTimeout(resolve, 200));
 		}

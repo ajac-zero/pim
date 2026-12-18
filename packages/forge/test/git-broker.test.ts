@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { BUILD_EGRESS } from "@pim/coding/workspace/egress";
@@ -648,6 +648,43 @@ describe("git broker over smart HTTP", () => {
 		}
 	});
 
+	it("answers a host's HTTP 502 with a bounded diagnostic the workspace can probe back, without its body", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		const canary = "CANARY" + "upstreambody";
+		const failing = await serve(gitBroker({
+			credentials: s.credentials,
+			store: s.store,
+			git: s.git,
+			upstream: async () => ({ url: "https://github.com/acme/app.git", authorization: "Basic dXBzdHJlYW06c2VjcmV0" }),
+			fetch: async () => new Response(`${canary} Authorization: Basic ${canary}`, { status: 502, headers: { "content-type": "text/html" } }),
+			sleep: async () => {},
+			random: () => 0,
+		}));
+		try {
+			const base = `${failing.url}/api/coding/git/acme/app.git`;
+			// The real git client fails, as it did before; what it can no longer do is lose why.
+			expect((await git(sandbox(), push, "clone", base, "w")).status).not.toBe(0);
+			const direct = await fetch(`${base}/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${push}` } });
+			expect(direct.status).toBe(502);
+			const body = (await direct.json()) as { error: string; code: string; stage: string; upstreamStatus: number; retryable: boolean; correlationId: string };
+			expect(body).toMatchObject({ code: "upstream_unavailable", stage: "advertisement", upstreamStatus: 502, retryable: true, repo: "acme/app" });
+			expect(JSON.stringify(body)).not.toContain(canary);
+			// The authenticated probe returns the last diagnostic recorded for this thread.
+			const probe = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}` } });
+			expect(probe.status).toBe(200);
+			const { diagnostic } = (await probe.json()) as { diagnostic: Record<string, unknown> | null };
+			expect(diagnostic).toMatchObject({ stage: "advertisement", code: "upstream_unavailable", upstreamStatus: 502, retryable: true, correlationId: body.correlationId });
+			expect(JSON.stringify(diagnostic)).not.toContain(canary);
+			// Another thread's token sees no diagnostic of this thread's.
+			const other = await thread();
+			const theirs = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${s.credentials.gitToken(other, { repo: "acme/app", scope: "push" })}` } });
+			expect(((await theirs.json()) as { diagnostic: unknown }).diagnostic).toBeNull();
+		} finally {
+			await failing.stop();
+		}
+	});
+
 	it("shows a git host's validation refusal through the pull-request endpoint, safely and classified", async () => {
 		const t = await thread();
 		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
@@ -671,13 +708,20 @@ describe("git broker over smart HTTP", () => {
 		}
 		// An unknown error stays generic.
 		s.git.openPullRequest = (async () => { throw new Error("ghs_hiddensecret boom"); }) as typeof s.git.openPullRequest;
+		const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
 		try {
 			const res = await openPr(push, { title: "T" });
 			expect(res.status).toBe(502);
-			const body = (await res.json()) as { error: string; code: string };
+			const body = (await res.json()) as { error: string; code: string; correlationId?: string; stage?: string };
 			expect(body).toMatchObject({ error: "Something went wrong", code: "internal" });
+			expect(body.correlationId).toEqual(expect.stringMatching(/^[A-Za-z0-9-]{36}$/));
+			expect(body.stage).toBe("broker");
 			expect(JSON.stringify(body)).not.toContain("hiddensecret");
+			const logged = warned.mock.calls.map((c) => String(c[0])).join("\n");
+			expect(logged).toContain(body.correlationId!);
+			expect(logged).not.toContain("hiddensecret");
 		} finally {
+			warned.mockRestore();
 			s.git.openPullRequest = original;
 		}
 	});

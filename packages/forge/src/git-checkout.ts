@@ -13,10 +13,10 @@ import {
 	normalizeRepoPath,
 	verifyGitBundleBytes,
 } from "./autosave-policy";
+import { CheckoutError, classifyGitFailure, diagnosticFromError, preferDiagnostic, sanitizeDiagnosticText, validateDiagnostic, type CheckoutDiagnostic } from "./checkout-diagnostics";
 import { resolveComputeForHandle, type ComputeProvider, type ComputeHandle } from "./compute";
 import { repoName } from "./authz";
-import { ForgeError } from "./errors";
-import { type ThreadRow } from "./store";
+import { destinationOf, type ThreadRow } from "./store";
 import { type Credentials } from "./tokens";
 
 /** Where the checkout is in a sandbox whose root is `/workspace`. */
@@ -98,22 +98,32 @@ export type CheckoutDeps = {
 /** The pauses before the retries of a clone or fetch the host rate limited or briefly refused, as v1 paced them. */
 export const GIT_RETRY_DELAYS_MS: readonly number[] = [5_000, 15_000, 45_000];
 
-/** Whether what git printed says the host rate limited the request or was briefly down: worth trying again. A missing repository or a refused login is not. */
-export const gitRateLimited = (message: string): boolean => /error: (429|502|503|504)\b|HTTP (429|502|503|504)\b|RPC failed|rate limit|Too Many Requests|\b(502|503|504)\b.*(Bad Gateway|Unavailable|Timeout)/i.test(message);
+/** Whether what git printed says the attempt is worth repeating as-is: a rate limit or a briefly down host is; a full disk, a refused login and a missing repository are not, whatever status rode along with them. */
+export const gitRateLimited = (message: string): boolean => classifyGitFailure(message).retryable === true;
+
+/** Where a thread's workspace runs, for a diagnostic: its placement, else the handle's provider. */
+const deviceOf = (thread: ThreadRow, handle?: ComputeHandle): string | undefined => destinationOf(thread) || handle?.provider || undefined;
+
+/** The diagnostic for one failed sandbox command: git's sanitized tail, classified, for this repository on this device. */
+const commandDiagnostic = (thread: ThreadRow, handle: ComputeHandle, said: string, stageHint?: CheckoutDiagnostic["stage"]): CheckoutDiagnostic => {
+	const classified = classifyGitFailure(said, stageHint);
+	const full = sanitizeDiagnosticText(said, 2000);
+	return { stage: classified.stage, code: classified.code, message: full.slice(-240) || "git failed", repo: repoName(thread.repo) ?? undefined, threadId: thread.threadId, device: deviceOf(thread, handle), retryable: classified.retryable, upstreamStatus: classified.upstreamStatus };
+};
 
 const SHA40 = /^[0-9a-f]{40}$/i;
 
 /**
  * Points this workspace's gitconfig at the session's own credential helper for the broker URL, and only there. Helpers accumulate across config scopes, so a helper set in a lower-priority file (the system gitconfig's osxkeychain on macOS, reached under the workspace's isolated HOME) would be tried for the broker URL too and offered the session's grant. The empty value resets the list for this URL only, then ours is added; --replace-all keeps repeated preparations and refreshes from accumulating either. Other remotes keep whatever helpers the host configuration gives them, and nothing outside this workspace's own gitconfig is touched.
  */
-async function writeCredentialConfig(d: CheckoutDeps, handle: ComputeHandle, root: string, url: string): Promise<void> {
+async function writeCredentialConfig(d: CheckoutDeps, handle: ComputeHandle, root: string, url: string, thread: ThreadRow): Promise<void> {
 	for (const cmd of [
 		["git", "config", "--global", "--replace-all", `credential.${url}.helper`, ""],
 		["git", "config", "--global", "--add", `credential.${url}.helper`, `!node ${workspaceGitAuthDir(root)}/helper.mjs`],
 		["git", "config", "--global", `credential.${url}.useHttpPath`, "true"],
 	]) {
 		const r = await d.compute.exec(handle, cmd, { cwd: root, timeoutMs: 10 * 60_000 });
-		if (r.code !== 0) throw new ForgeError("conflict", `git config failed: ${(r.stderr || r.stdout).replace(/pimgit_[\w.-]+/g, "[redacted]").slice(-300)}`);
+		if (r.code !== 0) throw new CheckoutError({ ...commandDiagnostic(thread, handle, r.stderr || r.stdout, "local_write"), message: `git config failed: ${sanitizeDiagnosticText(r.stderr || r.stdout, 2000).slice(-200)}` });
 	}
 }
 
@@ -124,19 +134,29 @@ async function writeCredentialConfig(d: CheckoutDeps, handle: ComputeHandle, roo
 export async function refreshGitCredentials(d: CheckoutDeps, thread: ThreadRow, handle: ComputeHandle): Promise<string> {
 	const name = repoName(thread.repo);
 	const exact = resolveComputeForHandle(d.compute, handle);
-	if (!name || !exact?.workspace) throw new ForgeError("invalid", `Not a repository: ${thread.repo}`);
+	if (!name || !exact?.workspace) throw new CheckoutError({ stage: "broker", code: "invalid_repository", message: `Not a repository: ${sanitizeDiagnosticText(thread.repo, 120)}`, threadId: thread.threadId, device: deviceOf(thread, handle), retryable: false });
 	const ws = await exact.workspace(handle);
 	const url = `${d.publicUrl.replace(/\/$/, "")}/api/coding/git/${name}.git`;
-	const token =
-		typeof d.credentials.mintLiveGitToken === "function"
-			? await d.credentials.mintLiveGitToken(thread.threadId, { repo: name, scope: "push", ttlMs: d.ttlMs, ownerId: thread.ownerId })
-			: d.credentials.gitToken(thread, { repo: name, scope: "push", ttlMs: d.ttlMs });
+	const ctx = { repo: name, threadId: thread.threadId, device: deviceOf(thread, handle) };
+	let token: string;
+	try {
+		token =
+			typeof d.credentials.mintLiveGitToken === "function"
+				? await d.credentials.mintLiveGitToken(thread.threadId, { repo: name, scope: "push", ttlMs: d.ttlMs, ownerId: thread.ownerId })
+				: d.credentials.gitToken(thread, { repo: name, scope: "push", ttlMs: d.ttlMs });
+	} catch (e) {
+		throw e instanceof CheckoutError ? e : new CheckoutError(diagnosticFromError(e, { ...ctx, stage: "credentials" }));
+	}
 	const enc = (s: string) => new TextEncoder().encode(s);
 	const authDir = workspaceGitAuthDir(workspaceRoot(ws));
-	await ws.writeFile(`${authDir}/helper.mjs`, enc(workspaceCredentialHelper), 0o700);
-	await ws.writeFile(`${authDir}/credential.json`, enc(JSON.stringify({ url, token })), 0o600);
+	try {
+		await ws.writeFile(`${authDir}/helper.mjs`, enc(workspaceCredentialHelper), 0o700);
+		await ws.writeFile(`${authDir}/credential.json`, enc(JSON.stringify({ url, token })), 0o600);
+	} catch (e) {
+		throw new CheckoutError(diagnosticFromError(e, { ...ctx, stage: "local_write" }));
+	}
 	// Refresh heals the config too: a workspace stamped ready before the reset existed skips preparation on resume, but every turn after a revive refreshes first.
-	await writeCredentialConfig(d, handle, workspaceRoot(ws), url);
+	await writeCredentialConfig(d, handle, workspaceRoot(ws), url, thread);
 	return url;
 }
 
@@ -291,13 +311,31 @@ export async function prepareCheckout(
 	const root = workspaceRoot(ws);
 	const repoDir = `${root}/repo`;
 	const delays = d.retryDelaysMs ?? GIT_RETRY_DELAYS_MS;
+	// Only after a clone or fetch has failed for good: asking the broker, through the workspace's
+	// own helper and grant, what it last recorded for this thread. Git prints only the HTTP
+	// status, so this recovers the broker's bounded stage and correlation reference; a probe
+	// that itself fails changes nothing, and no successful clone pays for one.
+	const probeBroker = async (): Promise<CheckoutDiagnostic | null> => {
+		try {
+			const r = await d.compute.exec(handle, ["node", `${workspaceGitAuthDir(root)}/helper.mjs`, "diagnostic"], { cwd: root, timeoutMs: 30_000 });
+			if (r.code !== 0) return null;
+			return validateDiagnostic(JSON.parse(r.stdout.trim()));
+		} catch {
+			return null;
+		}
+	};
 	const run = async (cmd: string[], opts: { env?: Record<string, string>; stdin?: string } = {}) => {
 		const talks = cmd.includes("clone") || cmd.includes("fetch");
+		const isCheckout = cmd.includes("checkout");
 		for (let attempt = 0; ; attempt++) {
 			const r = await d.compute.exec(handle, cmd, { cwd: root, timeoutMs: 10 * 60_000, ...(opts.env ? { env: opts.env } : {}), ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}) });
 			if (r.code === 0) return r;
-			const said = (r.stderr || r.stdout).replace(/pimgit_[\w.-]+/g, "[redacted]");
-			if (!talks || attempt >= delays.length || !gitRateLimited(said)) throw new ForgeError("conflict", `${cmd.slice(0, 2).join(" ")} failed: ${said.slice(-300)}`);
+			const said = r.stderr || r.stdout;
+			const local = commandDiagnostic(thread, handle, said, isCheckout ? "local_checkout" : undefined);
+			if (!talks || attempt >= delays.length || local.retryable !== true) {
+				const diagnostic = talks ? preferDiagnostic(local, await probeBroker()) : local;
+				throw new CheckoutError({ ...diagnostic, repo: diagnostic.repo ?? repoName(thread.repo) ?? undefined, threadId: thread.threadId, device: diagnostic.device ?? deviceOf(thread, handle) });
+			}
 			await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
 		}
 	};
@@ -341,7 +379,7 @@ export async function prepareCheckout(
 	};
 
 	// The credential config is rewritten on every preparation, not only before a fresh clone: a resumed workspace may carry a global config written before its backend could resolve the helper path, and refreshGitCredentials has just written a fresh grant beside the helper. Without useHttpPath git doesn't tell the helper which repository it is asked for, and the helper then hands out nothing.
-	await writeCredentialConfig(d, handle, root, url);
+	await writeCredentialConfig(d, handle, root, url, thread);
 
 	const present = (await d.compute.exec(handle, ["test", "-d", `${repoDir}/.git`], { cwd: root })).code === 0;
 	if (present) {

@@ -139,3 +139,53 @@ describe("/api/files with ?outpost= is that Outpost's, fail-closed", () => {
 		expect((await call("GET", "/api/files/content?path=/workspace/demos/openui-demo.openui")).body).toBe("pim version");
 	});
 });
+
+describe("legacy static-app provenance backfill (migration 0733)", () => {
+	it("binds an app only where durable records prove its device, and leaves the rest to be reopened into a store", async () => {
+		const { readFileSync } = await import("node:fs");
+		const { randomUUID } = await import("node:crypto");
+		const adaOwner = (await app.identity.authenticate(ada)).ownerId;
+		await app.identity.setRegistrationOpen((await app.identity.authenticate(ada)) as never, true);
+		const bobOwner = (await app.identity.register({ username: "bob" })).ownerId;
+		const admin = stack.admin;
+		const computer = (ownerId: string, id: string, legacy = true) => admin.query("INSERT INTO pim_app.computers(owner_id,id,name,protocol,is_legacy_default) VALUES($1,$2,$3,2,$4) ON CONFLICT DO NOTHING", [ownerId, id, id, legacy]);
+		const legacyApp = async (ownerId: string, root: string) => {
+			const id = randomUUID();
+			await admin.query("INSERT INTO pim_app.computer_apps(id,owner_id,root,title,entry) VALUES($1,$2,$3,'Legacy','index.html')", [id, ownerId, root]);
+			return id;
+		};
+		const receipt = async (ownerId: string, computerId: string, appId: string, at: string) => {
+			const partition = randomUUID();
+			await admin.query("INSERT INTO pim_runtime.partitions(owner_id,partition_id) VALUES($1,$2)", [ownerId, partition]);
+			const summary = JSON.stringify({ ok: true, exitCode: 0, result: { id: appId, link: `/computer-apps/${appId}` } });
+			await admin.query(
+				"INSERT INTO pim_runtime.external_operations(owner_id,operation_id,partition_id,task_id,tool_name,capability,idempotency_key,state,receipt,created_at) VALUES($1,$2,$3,$4,'outpost_shell',$5,$6,'completed',$7,$8)",
+				[ownerId, `outpost:${computerId}:${partition}:${randomUUID()}`, partition, "t", `outpost:${computerId}`, `k-${randomUUID()}`, JSON.stringify({ summary }), at],
+			);
+		};
+		// Ada: two devices ever. Bob: exactly one.
+		await computer(adaOwner, "dev-1");
+		await computer(adaOwner, "dev-2", false);
+		await computer(bobOwner, "dev-bob");
+		const receiptApp = await legacyApp(adaOwner, "/workspace/receipt-app");
+		await receipt(adaOwner, "dev-2", receiptApp, "2026-01-01T00:00:00Z");
+		await receipt(adaOwner, "dev-1", receiptApp, "2026-02-01T00:00:00Z");
+		const terminalApp = await legacyApp(adaOwner, "/workspace/terminal-app");
+		const onlyDeviceApp = await legacyApp(bobOwner, "/workspace/only-device-app");
+		const pimApp = await legacyApp(bobOwner, "/workspace/pim-app");
+		await admin.query("INSERT INTO pim_app.objects(key,owner_id,purpose,content_type,size,sha256) VALUES($1,$2,'file','text/html',3,$3)", [`${bobOwner}/files/workspace/pim-app/index.html`, bobOwner, "0".repeat(64)]);
+		expect(terminalApp && onlyDeviceApp && pimApp).toBeTruthy();
+
+		const sql = readFileSync(new URL("../migrations/0733_computer_app_provenance.sql", import.meta.url), "utf8");
+		await admin.query(sql);
+		const bound = Object.fromEntries(((await admin.query("SELECT root, computer_id FROM pim_app.computer_apps ORDER BY root")).rows as { root: string; computer_id: string | null }[]).map((r) => [r.root, r.computer_id]));
+		// The latest shell-broker receipt names the device, even with a second device paired and an earlier receipt.
+		expect(bound["/workspace/receipt-app"]).toBe("dev-1");
+		// No receipt and a choice of devices: unproven, left for reopening from its Outpost rather than guessed.
+		expect(bound["/workspace/terminal-app"]).toBeNull();
+		// No receipt, no Pim files, exactly one device ever: that device is the only source the link could have had.
+		expect(bound["/workspace/only-device-app"]).toBe("dev-bob");
+		// Files in Pim's objects: a Pim app, never bound to the device by the single-device rule.
+		expect(bound["/workspace/pim-app"]).toBeNull();
+	});
+});

@@ -114,10 +114,57 @@ export class FakeWebSocket implements WorkerWebSocket {
 	}
 }
 
+/** A container's TCP port as a fake: every fetch recorded; `/healthz` can fail a set number of times before answering 200. */
+export class FakeContainerPort {
+	readonly fetches: { url: string; init?: RequestInit; request?: Request }[] = [];
+	healthzFailures = 0;
+	responder: ((request: Request) => Response | Promise<Response>) | undefined;
+
+	async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+		const request = input instanceof Request ? input : new Request(input, init);
+		this.fetches.push({ url: request.url, request });
+		if (new URL(request.url).pathname === "/healthz") {
+			if (this.healthzFailures > 0) {
+				this.healthzFailures--;
+				return new Response("not ready", { status: 503 });
+			}
+			return new Response("ok");
+		}
+		return (await this.responder?.(request)) ?? new Response("ok");
+	}
+}
+
+/** workerd's `ctx.container` as a fake: starts, inactivity timeouts and port requests recorded. */
+export class FakeContainer implements WorkerContainerLike {
+	running = false;
+	readonly images = { base: "sandboxd-base-image" };
+	readonly starts: WorkerContainerStartOptions[] = [];
+	readonly timeouts: number[] = [];
+	readonly ports: number[] = [];
+	readonly port = new FakeContainerPort();
+	/** How long `start` takes to complete, so concurrent-request deduplication has a window to race in. */
+	startDelayMs = 0;
+
+	async start(options?: WorkerContainerStartOptions): Promise<void> {
+		this.starts.push(options ?? {});
+		if (this.startDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.startDelayMs));
+		this.running = true;
+	}
+	async setInactivityTimeout(timeoutMs: number): Promise<void> {
+		this.timeouts.push(timeoutMs);
+	}
+	getTcpPort(port: number): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> } {
+		this.ports.push(port);
+		return this.port;
+	}
+}
+
 /** A Durable Object context recording accepted sockets and their tags, as hibernation keeps them. */
 export class FakeDOContext implements WorkerDOState {
 	readonly storage = new FakeDOStorage();
 	readonly accepted = new Map<WorkerWebSocket, string[]>();
+	/** The container this object runs, when the test gives it one (assigned before constructing the object). */
+	container?: WorkerContainerLike;
 	/** The name this object is addressed by, as workerd reports it for `getByName` (`runner:<ownerId>`, `live:<ownerId>`); set before constructing the object. */
 	id?: { readonly name?: string };
 
@@ -154,6 +201,77 @@ export class RecordingNamespace implements WorkerDONamespace {
 	}
 	get(): WorkerDOStub {
 		return this.stub as unknown as WorkerDOStub;
+	}
+}
+
+/** The server end of a Durable Object WebSocket upgrade, as the sandboxd transport adapts it: accepts, records sends, and emits what the test hands it. */
+export class FakeSandboxdSocket {
+	accepted = false;
+	closed = false;
+	readonly sent: string[] = [];
+	/** Called with every frame the client sends, so a test can answer as sandboxd would. */
+	onSend: ((data: string) => void) | undefined;
+	#listeners = new Map<string, ((event: { data?: unknown }) => void)[]>();
+
+	accept(): void {
+		this.accepted = true;
+	}
+	send(data: string | ArrayBuffer | Uint8Array): void {
+		const text = String(data);
+		this.sent.push(text);
+		this.onSend?.(text);
+	}
+	close(): void {
+		this.closed = true;
+		this.emit("close", {});
+	}
+	addEventListener(type: string, callback: (event: { data?: unknown }) => void): void {
+		const list = this.#listeners.get(type) ?? [];
+		list.push(callback);
+		this.#listeners.set(type, list);
+	}
+	emit(type: string, event: { data?: unknown }): void {
+		for (const callback of this.#listeners.get(type) ?? []) callback(event);
+	}
+	/** Sends one JSON frame to the client, as sandboxd would. */
+	reply(frame: Record<string, unknown>): void {
+		this.emit("message", { data: JSON.stringify(frame) });
+	}
+}
+
+/** The `SANDBOXD` binding as a fake namespace: shard names and fetches recorded, upgrades answered with a fresh fake socket. */
+export class FakeSandboxdNamespace {
+	readonly names: string[] = [];
+	readonly calls: { name: string; url: string; init?: RequestInit }[] = [];
+	readonly sockets: FakeSandboxdSocket[] = [];
+	/** The status upgrade fetches answer with; anything but 101 carries no socket. */
+	upgradeStatus = 101;
+	/** When set, upgrade fetches reject instead of answering. */
+	failUpgrade = false;
+	/** Called with each new socket, so a test can script sandboxd's replies. */
+	onSocket: ((socket: FakeSandboxdSocket) => void) | undefined;
+	/** Answers non-upgrade fetches (`/healthz`, `/status` through `httpFetch`); defaults to 200 ok. */
+	httpResponder: ((url: string, init?: RequestInit) => Response) | undefined;
+
+	getByName(name: string): WorkerDOStub {
+		this.names.push(name);
+		return {
+			fetch: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				this.calls.push({ name, url, init });
+				const headers = init?.headers as Record<string, string> | undefined;
+				if (headers?.["Upgrade"] !== "websocket") return this.httpResponder?.(url, init) ?? new Response("ok");
+				if (this.failUpgrade) throw new Error("the Durable Object is unreachable");
+				if (this.upgradeStatus !== 101) return { status: this.upgradeStatus } as unknown as Response;
+				const socket = new FakeSandboxdSocket();
+				this.sockets.push(socket);
+				this.onSocket?.(socket);
+				return { status: 101, webSocket: socket } as unknown as Response;
+			},
+		};
+	}
+	get(): WorkerDOStub {
+		return this.getByName("sandboxd");
 	}
 }
 

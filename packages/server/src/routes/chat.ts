@@ -10,7 +10,7 @@ import { memoryRoutes } from "./chat-memory.ts";
 import { tagRoutes } from "./tags.ts";
 import { sessionRoutes } from "./chat-sessions.ts";
 import { triggerRoutes } from "./chat-triggers.ts";
-import { chatReplRoutes } from "./chat-repl.ts";
+import { chatReplRoutes, type ChatReplEnv } from "./chat-repl.ts";
 
 /** The page a ```mermaid block is drawn in, inside a sandboxed frame: the same for everyone, and it loads only the Mermaid runtime the web build ships. */
 function diagramPage(origin: string): Reply {
@@ -32,8 +32,8 @@ function diagramPage(origin: string): Reply {
 	};
 }
 
-/** The chat routes for one deployment's environment: passed through so the REPL routes read the same `PIM_SANDBOXD_*` variables on Node and in the Worker, which has no `process.env` of its own to read. */
-export function chatRoutesFor(env: Record<string, string | undefined> = process.env): Route[] {
+/** The chat routes for one deployment's environment: passed through so the REPL routes read the same `PIM_SANDBOXD_*` variables (and the Worker's `SANDBOXD` binding) on Node and in the Worker, which has no `process.env` of its own to read. */
+export function chatRoutesFor(env: ChatReplEnv = process.env): Route[] {
 	return [
 		...accountRoutes(),
 		...sessionRoutes(),

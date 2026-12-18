@@ -5,6 +5,7 @@ import type { WorkerEnv } from "./env.ts";
 export { LiveRelayDO } from "./do/live-relay.ts";
 export { MaintenanceDO } from "./do/maintenance.ts";
 export { RunnerDO } from "./do/runner.ts";
+export { SandboxdContainerDO } from "./do/sandboxd-container.ts";
 export { R2ObjectStore } from "./r2-objects.ts";
 export { createWorkerCodemodeSandbox } from "./codemode.ts";
 export { workerFetch } from "./fetch.ts";

@@ -1,8 +1,8 @@
 # Deploying Pim on Cloudflare Workers, Neon and R2
 
 This is the operator's path from a checkout to a live deployment on Cloudflare Workers:
-one Worker (`packages/worker`) holding the Gate's fetch API and three Durable Objects
-(`LiveRelayDO`, `MaintenanceDO`, `RunnerDO`), PostgreSQL on Neon reached over its pooled
+one Worker (`packages/worker`) holding the Gate's fetch API and four Durable Objects
+(`LiveRelayDO`, `MaintenanceDO`, `RunnerDO`, `SandboxdContainerDO`), PostgreSQL on Neon reached over its pooled
 endpoint, objects in an R2 bucket, and the static web app (`web/`) served as Cloudflare
 Assets or from a Pages project. It is a playbook, not automation: every step is run by
 hand, nothing here touches a live deployment, and the Node Compose and Quickstart
@@ -11,7 +11,7 @@ deployments remain fully supported alternatives (`docs/operations.md`).
 The Worker bundle is proven before it reaches anyone's account: the `Workerd smoke` CI
 job builds it exactly as a deploy would and runs it in real workerd (Miniflare) against
 a real migrated PostgreSQL 17 and MinIO, through probes, ingress and auth, an object
-round-trip, a chat turn whose codemode tool runs in QuickJS WASM, a Live projection over
+round-trip, a chat turn whose codemode tool runs on the sandboxd sidecar, a Live projection over
 a real WebSocket, an Outpost reconnect, and a maintenance alarm firing on its deadline
 (`packages/worker/test/workerd-e2e.test.ts`). A clean local rehearsal of the same suite
 needs only a PostgreSQL catalogue and, optionally, an S3 endpoint:
@@ -21,6 +21,17 @@ PIM_WORKERD_E2E_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres \
 PIM_S3_ENDPOINT=http://127.0.0.1:9000 PIM_S3_ACCESS_KEY=... PIM_S3_SECRET_KEY=... \
 pnpm --filter @pim/worker exec vitest run test/workerd-e2e.test.ts
 ```
+
+Codemode scripts and a chat's interactive REPL run on the sandboxd sidecar
+(`services/sandboxd`). By default this deployment is self-contained on Cloudflare: the
+`SANDBOXD` binding routes each owner's traffic to their `SandboxdContainerDO` shard
+(`sandboxd:<ownerId>`), a Cloudflare Container running the sidecar image built from
+`deploy/Dockerfile.sandboxd` — airgapped (`enableInternet: false`), `basic` sized
+(1/4 vCPU, 1 GiB RAM, 4 GB disk), and asleep after five idle minutes, so an unused
+deployment runs no container. No external container host is required. To run sandboxd
+elsewhere instead, delete the `SANDBOXD` binding and the `containers` block and set
+`PIM_SANDBOXD_URL` (and `PIM_SANDBOXD_SECRET`) as in step 5; the Worker then dials that
+sidecar directly, as the Node deployment does.
 
 ## Before you start
 
@@ -39,7 +50,8 @@ Two facts about the Worker shape everything below:
   after its transaction in workerd (a reused client's next `BEGIN` never answers), so
   the Worker opens a fresh connection per checkout and the pooler absorbs that; pools
   still close entirely when a Durable Object goes quiet, so Neon can suspend.
-- There is no filesystem, Docker or host daemon in workerd. What needs them stays out:
+- There is no filesystem or host daemon in workerd (codemode's sidecar runs beside it
+  as a Cloudflare Container, as above). What needs them stays out:
   Forge's coding sandboxes (the coding tools answer that they cannot run here),
   host-operations tools, and the desktop-screen and browser-takeover sockets. The
   compat routes that need them answer 404 (`packages/worker/README.md` lists what is
@@ -125,7 +137,11 @@ pnpm --filter @pim/worker exec wrangler deploy
 ```
 
 `wrangler deploy` creates the Durable Object classes on first deploy (the `v1`
-migration in the configuration) and binds the R2 bucket. Point the deployment's custom
+migration in the configuration; `v2` adds `SandboxdContainerDO`), binds the R2 bucket,
+and builds and pushes the sandboxd container image — that build needs a Docker daemon
+on the machine running Wrangler (or a Docker-compatible CLI via `WRANGLER_DOCKER_BIN`).
+The `deploy:dry-run` proof above passes `--containers-rollout none` so it needs no
+Docker: Wrangler 4.173.1 otherwise builds the image even for a dry run. Point the deployment's custom
 domain (for example `pim.example.com`) at the Worker in the Cloudflare dashboard, and
 confirm `PIM_PUBLIC_URL` is that same origin.
 
@@ -137,6 +153,7 @@ Secrets go in with `wrangler secret put <name>` from `packages/worker`, never in
 | Secret | Value |
 | --- | --- |
 | `PIM_DATABASE_URL` | Neon's **pooled** endpoint as `pim_all_login`, with `?sslmode=require`. Omit it only when Hyperdrive is bound as `DB`. |
+| `PIM_SANDBOXD_URL`, `PIM_SANDBOXD_SECRET` | Only when codemode runs on an external sidecar (the `SANDBOXD` binding and `containers` block deleted). With the self-contained Cloudflare Containers path, leave both unset. |
 | `PIM_KEK_k1` | The deployment's sealed-key material: 32 random bytes, base64 (`openssl rand -base64 32`). **When replacing an existing deployment, this must be the same key as the old deployment's** — sealed provider keys and connector credentials open only under it. |
 | `PIM_KEK_CURRENT` | `k1` (a plain var is fine; it is not secret). |
 | `PIM_INGRESS_SECRET` | Only when a proxy that injects the `x-pim-ingress-secret` header fronts the Worker (next section); otherwise leave it unset. |

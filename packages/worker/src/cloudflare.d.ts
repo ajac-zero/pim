@@ -10,7 +10,7 @@ interface WorkerDOStub {
 	[key: string]: unknown;
 }
 
-/** A Durable Object namespace binding (`LIVE_RELAY`, `MAINTENANCE`, `RUNNER`). */
+/** A Durable Object namespace binding (`LIVE_RELAY`, `MAINTENANCE`, `RUNNER`, `SANDBOXD`). */
 interface WorkerDONamespace {
 	getByName(name: string): WorkerDOStub;
 	get(id: unknown): WorkerDOStub;
@@ -72,9 +72,27 @@ interface WorkerDOStorage {
 	list(options?: { prefix?: string }): Promise<Map<string, unknown>>;
 }
 
+/** How a container is started: its image, size class and whether it may reach the internet. */
+interface WorkerContainerStartOptions {
+	readonly image?: string;
+	readonly instance?: string;
+	readonly enableInternet?: boolean;
+}
+
+/** The slice of workerd's native `ctx.container` (Cloudflare Containers) `SandboxdContainerDO` uses. */
+interface WorkerContainerLike {
+	readonly running: boolean;
+	readonly images: { readonly base: string };
+	start(options?: WorkerContainerStartOptions): Promise<void>;
+	setInactivityTimeout(timeoutMs: number): Promise<void>;
+	getTcpPort(port: number): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
+}
+
 /** A Durable Object's runtime context: its storage, and hibernating WebSocket acceptance. */
 interface WorkerDOState {
 	readonly storage: WorkerDOStorage;
+	/** The container this object runs, when the class is deployed with one (Cloudflare Containers); absent in tests and for plain objects. */
+	readonly container?: WorkerContainerLike;
 	/** The object's id: `name` is the name it was addressed by (`getByName`), the per-owner shard key (`runner:<ownerId>`, `live:<ownerId>`); absent or nameless for objects addressed otherwise. */
 	readonly id?: { readonly name?: string };
 	/** Holds the object until the promise settles; how the object loads its state before serving. */

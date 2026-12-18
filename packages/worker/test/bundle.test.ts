@@ -16,7 +16,7 @@ describe("wrangler deploy --dry-run", () => {
 		const files = await readdir(dir);
 		expect(files).toContain("index.js");
 		const bundle = await readFile(join(dir, "index.js"), "utf8");
-		for (const name of ["LiveRelayDO", "MaintenanceDO", "RunnerDO"]) expect(bundle).toContain(name);
+		for (const name of ["LiveRelayDO", "MaintenanceDO", "RunnerDO", "SandboxdContainerDO"]) expect(bundle).toContain(name);
 		expect(bundle).not.toContain("PimCodemodeSandboxDO");
 	});
 

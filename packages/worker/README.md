@@ -6,7 +6,9 @@ and runner loops as Durable Object alarms — over PostgreSQL (a Neon `-pooler` 
 Hyperdrive) and R2 (or any S3-compatible store). It reuses the Web-standard seams of
 `@pim/app`, `@pim/live` and `@pim/server`; the Node Compose and Quickstart deployments
 are unchanged. Codemode scripts run on the sandboxd sidecar (`services/sandboxd`) wherever
-Pim runs; set `PIM_SANDBOXD_URL` (and `PIM_SANDBOXD_SECRET`) to reach it.
+Pim runs: on Cloudflare, by default, in a per-owner container behind the `SANDBOXD` binding
+(`SandboxdContainerDO`); set `PIM_SANDBOXD_URL` (and `PIM_SANDBOXD_SECRET`) instead to reach
+an external sidecar.
 
 ## Pieces
 
@@ -50,9 +52,15 @@ Pim runs; set `PIM_SANDBOXD_URL` (and `PIM_SANDBOXD_SECRET`) to reach it.
 - `src/r2-objects.ts` — `R2ObjectStore`, `ObjectStore` over the `OBJECTS` R2 binding.
   Without the binding, `PIM_S3_*` selects `S3ObjectStore`, so a self-hosted `workerd`
   against MinIO or SeaweedFS behaves identically.
+- `src/do/sandboxd-container.ts` — `SandboxdContainerDO`: one owner's sandboxd sidecar
+  as a Cloudflare Container (`sandboxd:<ownerId>`), started airgapped (`basic`,
+  `enableInternet: false`) on first use, asleep after five idle minutes, every fetch
+  (WebSocket upgrades included) forwarded to the sidecar on port 8080 once it answers
+  `/healthz`. A running container keeps its image until it sleeps and restarts.
 - `src/codemode.ts` — codemode on sandboxd: `createWorkerCodemodeSandbox` builds
   `@pim/server`'s sandboxd client from this Worker's `PIM_SANDBOXD_URL` and
-  `PIM_SANDBOXD_SECRET`, so scripts run in the Rust psychoscript sidecar
+  `PIM_SANDBOXD_SECRET` when set, else through the `SANDBOXD` binding to the owner's
+  container shard, so scripts run in the Rust psychoscript sidecar
   (`services/sandboxd`), off the Runner's thread. There is no in-Worker QuickJS
   sandbox; without a configured sidecar, codemode cannot run.
 - `src/env.ts` — bindings and variables: `DB` (Hyperdrive) or `PIM_DATABASE_URL`,

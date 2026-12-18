@@ -11,8 +11,11 @@
 //! and `Runtime::restore_session` validates snapshot bytes on the way back in.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use psychoscript::{
@@ -266,6 +269,110 @@ pub struct ToolError {
 /// In-flight host calls awaiting a client reply, keyed by tool call id.
 pub type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Json, ToolError>>>>>;
 
+/// Quiescence tracking for one execution's live host calls.
+///
+/// Psychoscript spawns every host call queued at a VM stop before it polls any of them, and it
+/// polls its host tasks only once the VM itself can make no more progress without their replies:
+/// every live call polled pending in the current epoch therefore means the VM is stalled — it has
+/// consumed every reply received so far and its next step needs a reply that has not arrived.
+/// `issued` counts the live calls registered, `settled` the replies the VM has consumed. A new
+/// registration or a consumed reply starts a new epoch, so a stale poll can never report idle.
+#[derive(Default)]
+struct IdleTracker {
+    epoch: u64,
+    emitted_epoch: u64,
+    issued: u64,
+    settled: u64,
+    live: HashMap<u64, u64>,
+}
+
+impl IdleTracker {
+    fn created(&mut self) -> u64 {
+        self.issued += 1;
+        let id = self.issued;
+        self.epoch += 1;
+        self.live.insert(id, 0);
+        id
+    }
+
+    /// Records that call `id` polled pending; returns `(epoch, issued, settled)` when that makes
+    /// every live call polled pending in this epoch and idle was not yet reported for it.
+    fn polled_pending(&mut self, id: u64) -> Option<(u64, u64, u64)> {
+        if let Some(seen) = self.live.get_mut(&id) {
+            *seen = self.epoch;
+        }
+        if !self.live.is_empty()
+            && self.emitted_epoch != self.epoch
+            && self.live.values().all(|seen| *seen == self.epoch)
+        {
+            self.emitted_epoch = self.epoch;
+            Some((self.epoch, self.issued, self.settled))
+        } else {
+            None
+        }
+    }
+
+    /// The idle frame could not be queued; let a later poll report this epoch again.
+    fn emission_failed(&mut self, epoch: u64) {
+        if self.emitted_epoch == epoch {
+            self.emitted_epoch = epoch.saturating_sub(1);
+        }
+    }
+
+    fn finished(&mut self, id: u64, replied: bool) {
+        self.live.remove(&id);
+        self.epoch += 1;
+        if replied {
+            self.settled += 1;
+        }
+    }
+}
+
+/// Whether one planned host call is answered from the replay memo or goes live (with the tracker
+/// id it was registered under when the call was spawned, before any host future is polled).
+enum CallPlan {
+    Hit(Result<Json, ToolError>),
+    Live(u64),
+}
+
+/// A live host call that reports VM quiescence to the tracker on every poll.
+struct TrackedLive {
+    inner: Pin<Box<dyn Future<Output = Result<Json, ToolError>> + Send>>,
+    bridge: HostBridge,
+    id: u64,
+    replied: Arc<AtomicBool>,
+}
+
+impl Future for TrackedLive {
+    type Output = Result<Json, ToolError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.inner.as_mut().poll(cx) {
+            Poll::Pending => {
+                let emission = self.bridge.idle.lock().unwrap().polled_pending(self.id);
+                if let Some((epoch, issued, settled)) = emission {
+                    let frame = json!({
+                        "type": "idle",
+                        "requestId": self.bridge.request_id,
+                        "issued": issued,
+                        "settled": settled,
+                    })
+                    .to_string();
+                    if self.bridge.out.try_send(frame).is_err() {
+                        self.bridge.idle.lock().unwrap().emission_failed(epoch);
+                    }
+                }
+                Poll::Pending
+            }
+            Poll::Ready(reply) => {
+                let replied = self.replied.load(Ordering::SeqCst);
+                self.bridge.idle.lock().unwrap().finished(self.id, replied);
+                Poll::Ready(reply)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HostBridge {
     out: mpsc::Sender<String>,
@@ -274,6 +381,7 @@ pub struct HostBridge {
     counter: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     memo: Option<Arc<Mutex<Memo>>>,
+    idle: Arc<Mutex<IdleTracker>>,
 }
 
 impl HostBridge {
@@ -285,6 +393,7 @@ impl HostBridge {
             counter: Arc::new(AtomicU64::new(0)),
             cancelled: Arc::new(AtomicBool::new(false)),
             memo: None,
+            idle: Arc::new(Mutex::new(IdleTracker::default())),
         }
     }
 
@@ -301,7 +410,13 @@ impl HostBridge {
         self.memo.clone()
     }
 
-    async fn call_live(&self, target: &str, name: &str, args: Json) -> Result<Json, ToolError> {
+    async fn call_live(
+        &self,
+        target: &str,
+        name: &str,
+        args: Json,
+        replied: Arc<AtomicBool>,
+    ) -> Result<Json, ToolError> {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(ToolError {
                 message: "execution cancelled".into(),
@@ -331,7 +446,10 @@ impl HostBridge {
         }
         loop {
             match tokio::time::timeout(std::time::Duration::from_millis(100), &mut rx).await {
-                Ok(Ok(reply)) => return reply,
+                Ok(Ok(reply)) => {
+                    replied.store(true, Ordering::SeqCst);
+                    return reply;
+                }
                 Ok(Err(_)) => {
                     return Err(ToolError {
                         message: "host call dropped".into(),
@@ -353,59 +471,70 @@ impl HostBridge {
         }
     }
 
-    pub async fn call(&self, target: &str, name: &str, args: Json) -> Result<Json, ToolError> {
+    /// Decides, synchronously at spawn time, whether this call answers from the replay memo or
+    /// goes live. A live call is registered with the idle tracker here — psychoscript spawns
+    /// every queued call before polling any of them, so registration must not wait for a poll.
+    fn plan_call(&self, target: &str, name: &str, args: &Json) -> CallPlan {
         if let Some(memo) = &self.memo {
             let args_key = args.to_string();
-            enum Step {
-                Hit(Result<Json, ToolError>),
-                Live,
-            }
-            let step = {
-                let mut guard = memo.lock().unwrap();
-                if guard.live {
-                    Step::Live
-                } else {
-                    let hit = guard.entries.get(guard.index).and_then(|entry| {
-                        if entry.target == target && entry.name == name && entry.args == args_key {
-                            Some(entry.reply.clone())
-                        } else {
-                            None
-                        }
-                    });
-                    match hit {
-                        Some(reply) => {
-                            guard.index += 1;
-                            Step::Hit(reply)
-                        }
-                        None => {
-                            // Replay diverged from the recorded history: drop the stale
-                            // tail and go live from here on.
-                            let at = guard.index;
-                            guard.entries.truncate(at);
-                            guard.live = true;
-                            Step::Live
-                        }
+            let mut guard = memo.lock().unwrap();
+            if !guard.live {
+                let hit = guard.entries.get(guard.index).and_then(|entry| {
+                    if entry.target == target && entry.name == name && entry.args == args_key {
+                        Some(entry.reply.clone())
+                    } else {
+                        None
                     }
-                }
-            };
-            match step {
-                Step::Hit(reply) => reply,
-                Step::Live => {
-                    let reply = self.call_live(target, name, args).await;
-                    let mut guard = memo.lock().unwrap();
-                    guard.entries.push(MemoEntry {
-                        target: target.to_string(),
-                        name: name.to_string(),
-                        args: args_key,
-                        reply: reply.clone(),
-                    });
+                });
+                if let Some(reply) = hit {
                     guard.index += 1;
-                    reply
+                    return CallPlan::Hit(reply);
                 }
+                // Replay diverged from the recorded history: drop the stale
+                // tail and go live from here on.
+                let at = guard.index;
+                guard.entries.truncate(at);
+                guard.live = true;
             }
-        } else {
-            self.call_live(target, name, args).await
         }
+        CallPlan::Live(self.idle.lock().unwrap().created())
+    }
+
+    /// Runs one live call under the idle tracker and records its reply in the replay memo.
+    async fn call_tracked(
+        self,
+        id: u64,
+        target: &'static str,
+        name: String,
+        args: Json,
+        args_key: String,
+    ) -> Result<Json, ToolError> {
+        let replied = Arc::new(AtomicBool::new(false));
+        let inner_bridge = self.clone();
+        let inner_name = name.clone();
+        let inner_replied = replied.clone();
+        let tracked = TrackedLive {
+            inner: Box::pin(async move {
+                inner_bridge
+                    .call_live(target, &inner_name, args, inner_replied)
+                    .await
+            }),
+            bridge: self.clone(),
+            id,
+            replied,
+        };
+        let reply = tracked.await;
+        if let Some(memo) = &self.memo {
+            let mut guard = memo.lock().unwrap();
+            guard.entries.push(MemoEntry {
+                target: target.to_string(),
+                name: name.to_string(),
+                args: args_key,
+                reply: reply.clone(),
+            });
+            guard.index += 1;
+        }
+        reply
     }
 }
 
@@ -500,9 +629,21 @@ fn tool_host_function(
     HostFunction::new_async(move |args: Vec<HostValue>, _call| {
         let bridge = bridge.clone();
         let name = name.clone();
+        let args_json = args_to_json(&args, spread);
+        // Planned synchronously at spawn: a live call registers with the idle tracker before
+        // psychoscript polls any host future of this batch.
+        let plan = bridge.plan_call(target, &name, &args_json);
+        let args_key = args_json.to_string();
+        let reply: Pin<Box<dyn Future<Output = Result<Json, ToolError>> + Send>> = match plan {
+            CallPlan::Hit(reply) => Box::pin(async move { reply }),
+            CallPlan::Live(id) => Box::pin(async move {
+                bridge
+                    .call_tracked(id, target, name, args_json, args_key)
+                    .await
+            }),
+        };
         async move {
-            let args_json = args_to_json(&args, spread);
-            match bridge.call(target, &name, args_json).await {
+            match reply.await {
                 Ok(value) => Ok(HostValue::from_json(&value)),
                 Err(failure) => {
                     let mut error = match &failure.name {
@@ -1086,5 +1227,71 @@ impl ReplSession {
     pub fn validate_snapshot(runtime: &Runtime, bytes: &[u8]) -> Result<(), SnapshotError> {
         let snapshot = psychoscript::from_bytes(bytes)?;
         runtime.restore_session(&snapshot).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod idle_tracker_tests {
+    use super::IdleTracker;
+
+    #[test]
+    fn reports_idle_once_every_live_call_has_polled() {
+        let mut tracker = IdleTracker::default();
+        let a = tracker.created();
+        let b = tracker.created();
+        assert_eq!(tracker.polled_pending(a), None);
+        let (epoch, issued, settled) = tracker.polled_pending(b).expect("both polled: quiescent");
+        assert_eq!((issued, settled), (2, 0));
+        // A later poll in the same epoch does not report twice.
+        assert_eq!(tracker.polled_pending(a), None);
+        assert_eq!(tracker.polled_pending(b), None);
+        let _ = epoch;
+    }
+
+    #[test]
+    fn a_consumed_reply_starts_a_new_epoch() {
+        let mut tracker = IdleTracker::default();
+        let a = tracker.created();
+        let b = tracker.created();
+        assert!(tracker.polled_pending(a).is_none());
+        assert!(tracker.polled_pending(b).is_some());
+        tracker.finished(a, true);
+        // b still owes a poll in the new epoch; stale polls from before the reply do not count.
+        let (_, issued, settled) = tracker
+            .polled_pending(b)
+            .expect("consumed one, still waiting on one");
+        assert_eq!((issued, settled), (2, 1));
+    }
+
+    #[test]
+    fn a_new_call_invalidates_polls_from_before_it() {
+        let mut tracker = IdleTracker::default();
+        let a = tracker.created();
+        assert!(tracker.polled_pending(a).is_some());
+        tracker.finished(a, true);
+        let b = tracker.created();
+        let c = tracker.created();
+        assert_eq!(tracker.polled_pending(b), None);
+        let (_, issued, settled) = tracker.polled_pending(c).expect("whole batch polled");
+        assert_eq!((issued, settled), (3, 1));
+    }
+
+    #[test]
+    fn failed_emission_can_be_reported_again() {
+        let mut tracker = IdleTracker::default();
+        let a = tracker.created();
+        let (epoch, _, _) = tracker.polled_pending(a).expect("quiescent");
+        tracker.emission_failed(epoch);
+        assert!(tracker.polled_pending(a).is_some());
+    }
+
+    #[test]
+    fn an_unreplied_finish_does_not_count_as_settled() {
+        let mut tracker = IdleTracker::default();
+        let a = tracker.created();
+        tracker.finished(a, false);
+        let b = tracker.created();
+        let (_, issued, settled) = tracker.polled_pending(b).expect("quiescent");
+        assert_eq!((issued, settled), (2, 0));
     }
 }

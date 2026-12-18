@@ -48,6 +48,7 @@ export class MockSandboxd {
 
 	#onConnection(socket: WebSocket): void {
 		const pendingTools = new Map<string, { resolve: (value: unknown) => void; reject: (error: unknown) => void; requestId: string }>();
+		const settledByRequest = new Map<string, number>();
 		socket.on("message", (raw: Buffer) => {
 			let frame: MockFrame;
 			try {
@@ -60,6 +61,7 @@ export class MockSandboxd {
 				const pending = pendingTools.get(toolCallId);
 				if (!pending) return;
 				pendingTools.delete(toolCallId);
+				settledByRequest.set(pending.requestId, (settledByRequest.get(pending.requestId) ?? 0) + 1);
 				if (frame.type === "tool_result") {
 					pending.resolve(frame.value ?? null);
 				} else {
@@ -81,7 +83,7 @@ export class MockSandboxd {
 				}
 				return;
 			}
-			if (frame.type === "request") void this.#handleRequest(socket, frame, pendingTools);
+			if (frame.type === "request") void this.#handleRequest(socket, frame, pendingTools, settledByRequest);
 		});
 	}
 
@@ -89,13 +91,14 @@ export class MockSandboxd {
 		socket: WebSocket,
 		frame: MockFrame,
 		pendingTools: Map<string, { resolve: (value: unknown) => void; reject: (error: unknown) => void; requestId: string }>,
+		settledByRequest: Map<string, number>,
 	): Promise<void> {
 		const id = String(frame.id ?? "");
 		const send = (payload: MockFrame) => socket.send(JSON.stringify({ type: "response", id, ...payload }));
 		try {
 			switch (frame.op) {
 				case "execute": {
-					const result = await this.#runScript(String(frame.code ?? ""), frame, socket, pendingTools);
+					const result = await this.#runScript(String(frame.code ?? ""), frame, socket, pendingTools, settledByRequest);
 					send({ ok: true, result });
 					return;
 				}
@@ -122,7 +125,7 @@ export class MockSandboxd {
 						!/^(let|const|var|function|class|return|throw|if|for|while)\b/.test(last) &&
 						!last.includes("return");
 					const source = [...session.turns, needsReturn ? `return (${last});` : code].join("\n");
-					const result = await this.#runScript(source, { ...frame, tools: frame.tools ?? session.tools, globals: frame.globals ?? session.globals }, socket, pendingTools);
+					const result = await this.#runScript(source, { ...frame, tools: frame.tools ?? session.tools, globals: frame.globals ?? session.globals }, socket, pendingTools, settledByRequest);
 					if (result.ok) session.turns.push(code);
 					send({ ok: true, result: { ...result, sessionId, turns: session.turns.length, live: true } });
 					return;
@@ -199,14 +202,34 @@ export class MockSandboxd {
 		frame: MockFrame,
 		socket: WebSocket,
 		pendingTools: Map<string, { resolve: (value: unknown) => void; reject: (error: unknown) => void; requestId: string }>,
+		settledByRequest: Map<string, number>,
 	): Promise<Record<string, unknown>> {
 		const requestId = String(frame.id ?? "");
 		let counter = 0;
-		const callHost = (target: "tool" | "global", name: string) => async (args: unknown) => {
+		// Mirror sandboxd's idle frames: when the script's microtasks have drained and it is
+		// blocked only on outstanding host calls, report how many it has made and consumed.
+		let idleScheduled = false;
+		const scheduleIdle = () => {
+			if (idleScheduled) return;
+			idleScheduled = true;
+			setImmediate(() => {
+				idleScheduled = false;
+				let outstanding = 0;
+				for (const pending of pendingTools.values()) if (pending.requestId === requestId) outstanding++;
+				if (outstanding === 0) return;
+				socket.send(
+					JSON.stringify({ type: "idle", requestId, issued: counter, settled: settledByRequest.get(requestId) ?? 0 }),
+				);
+			});
+		};
+		const callHost = (target: "tool" | "global", name: string, spread = false) => async (...all: unknown[]) => {
+			const args = spread ? all : all[0];
 			const toolCallId = `c${++counter}`;
 			this.toolCalls.push({ target, name, args: args ?? null });
 			socket.send(JSON.stringify({ type: "tool_call", requestId, toolCallId, target, name, args: args ?? null }));
-			return new Promise<unknown>((resolve, reject) => pendingTools.set(toolCallId, { resolve, reject, requestId }));
+			const reply = new Promise<unknown>((resolve, reject) => pendingTools.set(toolCallId, { resolve, reject, requestId }));
+			scheduleIdle();
+			return reply;
 		};
 		const toolsDecl = (Array.isArray(frame.tools) ? frame.tools : []) as { name: string; jsName?: string }[];
 		const tools: Record<string, unknown> = {};
@@ -244,7 +267,7 @@ export class MockSandboxd {
 			output.push({ kind: "console", text: line });
 		};
 		const consoleShim = { log: writeLine, error: writeLine, warn: writeLine, info: writeLine };
-		const globalFns = globalsDecl.map((global) => callHost("global", global.name));
+		const globalFns = globalsDecl.map((global) => callHost("global", global.name, global.spread === true));
 		try {
 			const fn = new Function(
 				"tools",

@@ -1,0 +1,332 @@
+/**
+ * Regression tests for the deterministic deadlock between `PimCodemodeCall`
+ * (`src/codemode/engine.ts`, which only launches a host call once the VM's idle report has been
+ * journaled) and `SandboxdCodemodeSandbox` (which used to send that idle report only after a
+ * result it was waiting for): every script making a host call stalled until the active-CPU
+ * limit killed it. These run the real engine and the real sandboxd launcher end-to-end over
+ * the mock sandboxd (which mirrors sandboxd's idle frames), with a fake durable
+ * `ToolExecutionApi` keeping the run/journal docs in memory.
+ */
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { Type } from "typebox";
+import { defineTool } from "@earendil-works/pi-durable";
+import { MockSandboxd } from "./support/mock-sandboxd.ts";
+import { createPimCodemodeTool, type PimCodemodeToolDetails } from "../src/codemode/engine.ts";
+import { SandboxdClient, SandboxdCodemodeSandbox } from "../src/codemode/sandboxd-client.ts";
+
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0)) await cleanup().catch(() => undefined);
+});
+
+type ToolResult = { output: { type: "text"; text: string }[]; structuredOutput?: unknown; isError?: boolean };
+type ToolImpl = (args: Record<string, unknown>) => Promise<ToolResult>;
+
+const textResult = (text: string): ToolResult => ({
+	output: [{ type: "text", text }],
+	structuredOutput: [{ type: "text", text }],
+});
+const numberResult = (value: number): ToolResult => ({ output: [{ type: "text", text: String(value) }], structuredOutput: value });
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function declaredTool(name: string, props: Record<string, unknown>, structured = false) {
+	const registration = defineTool({
+		name,
+		description: `${name} test tool`,
+		parameters: Type.Object(props as never),
+		replay: "safe",
+		execute: (async () => textResult("unused")) as never,
+	});
+	return structured ? { ...registration, structuredOutputSchema: { type: "number" } } : registration;
+}
+
+/** The durable surface `PimCodemodeCall` needs, keeping run/journal docs and nested-call dedup in memory. */
+class FakeRuntime {
+	readonly docs = new Map<string, Record<string, unknown>>();
+	readonly dedup = new Map<string, ToolResult>();
+	readonly runs: string[] = [];
+	#startedAt = Date.now();
+
+	constructor(
+		readonly impls: Record<string, ToolImpl>,
+		shared?: { docs: Map<string, Record<string, unknown>>; dedup: Map<string, ToolResult>; runs: string[] },
+	) {
+		if (shared) {
+			// A resumed execution shares the previous one's docs and nested-call outcomes.
+			for (const [key, value] of shared.docs) this.docs.set(key, value);
+			for (const [key, value] of shared.dedup) this.dedup.set(key, value);
+			this.runs.push(...shared.runs);
+		}
+	}
+
+	share() {
+		return { docs: this.docs, dedup: this.dedup, runs: this.runs };
+	}
+
+	doc(token: unknown, id: unknown) {
+		const definition = ((token as { definition?: Record<string, unknown> }).definition ?? token) as {
+			kind: string;
+			initial: () => Record<string, unknown>;
+		};
+		const key = `${definition.kind}:${String(id)}`;
+		if (!this.docs.has(key)) this.docs.set(key, definition.initial());
+		return this.docs.get(key)!;
+	}
+
+	/** Simulates a restart before the run's result was decided: the journal stays, the result goes. */
+	forgetResult(): void {
+		for (const [key, doc] of this.docs) {
+			if (key.startsWith("pi.codemode.run:")) delete doc.result;
+		}
+	}
+
+	api() {
+		const tx = { doc: async (token: unknown, id: unknown) => this.doc(token, id) };
+		const callable = [
+			declaredTool("echo", { text: Type.String() }),
+			declaredTool("add", { a: Type.Number(), b: Type.Number() }, true),
+			declaredTool("slow", { ms: Type.Number() }),
+			declaredTool("connector_tools", { limit: Type.Number() }),
+		];
+		return {
+			taskId: "task-1",
+			conversationId: 1,
+			callId: "call-1",
+			now: () => this.#startedAt + (Date.now() - this.#startedAt),
+			agent: async () => ({ callable, extensions: [] }),
+			commit: async (change: (tx: { doc: (token: unknown, id: unknown) => Promise<unknown> }) => unknown) => change(tx),
+			snapshot: async () => undefined,
+			getTask: async () => undefined,
+			env: undefined,
+			executeTool: async (name: string, args: Record<string, unknown>, _context: unknown, options?: { key?: string }) => {
+				const key = options?.key;
+				if (key !== undefined && this.dedup.has(key)) return structuredClone(this.dedup.get(key)!);
+				this.runs.push(name);
+				const impl = this.impls[name];
+				if (!impl) throw new Error(`no fake tool ${name}`);
+				const result = await impl(args);
+				if (key !== undefined) this.dedup.set(key, structuredClone(result));
+				return result;
+			},
+		};
+	}
+}
+
+async function runCodemode(
+	runtime: FakeRuntime,
+	code: string,
+	limits?: { maxActiveCpuMs?: number },
+	sharedClient?: SandboxdClient,
+): Promise<{ text: string; details: PimCodemodeToolDetails | undefined; isError: boolean }> {
+	const mock = sharedClient ? undefined : new MockSandboxd();
+	const client = sharedClient ?? new SandboxdClient({ url: await mock!.start() });
+	const sandbox = new SandboxdCodemodeSandbox({ client });
+	cleanups.push(async () => {
+		await sandbox.close().catch(() => undefined);
+		if (!sharedClient) await client.close().catch(() => undefined);
+		await mock?.stop();
+	});
+	const tool = createPimCodemodeTool({
+		sandbox,
+		ownerId: "o_ada",
+		chatOf: async () => null,
+		principalOf: async () => {
+			throw new Error("principal not needed in these tests");
+		},
+		...(limits ? { limits } : {}),
+	});
+	const result = (await (tool.execute as (...args: unknown[]) => Promise<never>)({ code }, runtime.api(), { abortSignal: undefined })) as {
+		output: { type: string; text?: string }[];
+		isError?: boolean;
+		details?: PimCodemodeToolDetails;
+	};
+	return {
+		text: result.output.filter((item) => item.type === "text").map((item) => item.text ?? "").join("\n"),
+		details: result.details,
+		isError: result.isError === true,
+	};
+}
+
+function defaultImpls(overrides: Partial<Record<string, ToolImpl>> = {}): Record<string, ToolImpl> {
+	return {
+		echo: async (args) => textResult(`echo:${String(args.text)}`),
+		add: async (args) => numberResult(Number(args.a) + Number(args.b)),
+		slow: async (args) => {
+			await sleep(Number(args.ms));
+			return textResult("slow-done");
+		},
+		connector_tools: async () => textResult("connectors"),
+		...overrides,
+	};
+}
+
+describe("codemode over sandboxd: engine + SandboxdCodemodeSandbox", () => {
+	it("runs sequential calls including searchTools followed by tools.*", async () => {
+		const runtime = new FakeRuntime(defaultImpls());
+		const result = await runCodemode(
+			runtime,
+			`await searchTools("search web", { limit: 15 });
+			await tools.connector_tools({ limit: 50 });
+			return await tools.echo({ text: "done" });`,
+			{ maxActiveCpuMs: 2_000 },
+		);
+		expect(result.isError).toBe(false);
+		expect(result.text).toContain("echo:done");
+		expect(result.details?.calls.map((call) => [call.name, call.status])).toEqual([
+			["connector_tools", "ok"],
+			["echo", "ok"],
+		]);
+	});
+
+	it("runs Promise.all parallel calls whose results complete out of order", async () => {
+		const runtime = new FakeRuntime(
+			defaultImpls({
+				add: async (args) => {
+					if (args.a === 1) await sleep(60);
+					return numberResult(Number(args.a) + Number(args.b));
+				},
+			}),
+		);
+		const result = await runCodemode(
+			runtime,
+			`const [a, b] = await Promise.all([tools.add({ a: 1, b: 1 }), tools.add({ a: 2, b: 2 })]);
+			return a + b;`,
+			{ maxActiveCpuMs: 2_000 },
+		);
+		expect(result.isError).toBe(false);
+		expect(result.text).toContain("6");
+		expect(result.details?.calls).toHaveLength(2);
+		expect(result.details?.calls.every((call) => call.status === "ok")).toBe(true);
+	});
+
+	it("runs staggered parallel calls awaited one at a time", async () => {
+		const runtime = new FakeRuntime(defaultImpls());
+		const result = await runCodemode(
+			runtime,
+			`const p1 = tools.add({ a: 1, b: 1 });
+			const p2 = tools.add({ a: 2, b: 2 });
+			const x = await p1;
+			const y = await p2;
+			return x + y;`,
+			{ maxActiveCpuMs: 2_000 },
+		);
+		expect(result.isError).toBe(false);
+		expect(result.text).toContain("6");
+		expect(result.details?.calls).toHaveLength(2);
+	});
+
+	it("runs a zero-call script", async () => {
+		const runtime = new FakeRuntime(defaultImpls());
+		const result = await runCodemode(runtime, "return 1 + 1;", { maxActiveCpuMs: 2_000 });
+		expect(result.isError).toBe(false);
+		expect(result.text).toContain("2");
+		expect(result.details?.calls).toEqual([]);
+	});
+
+	it("pauses the active CPU budget while a slow tool call runs", async () => {
+		const runtime = new FakeRuntime(defaultImpls());
+		const started = Date.now();
+		const result = await runCodemode(runtime, "return await tools.slow({ ms: 800 });", { maxActiveCpuMs: 400 });
+		expect(Date.now() - started).toBeGreaterThanOrEqual(800);
+		expect(result.isError).toBe(false);
+		expect(result.text).toContain("slow-done");
+	});
+
+	it("replays a sequential script after a restart without repeating tool calls or diverging", async () => {
+		const first = new FakeRuntime(defaultImpls());
+		const code = 'const a = await tools.add({ a: 1, b: 1 }); return await tools.echo({ text: "sum=" + a });';
+		const completed = await runCodemode(first, code, { maxActiveCpuMs: 2_000 });
+		expect(completed.isError).toBe(false);
+		expect(completed.text).toContain("echo:sum=2");
+		expect(first.runs).toEqual(["add", "echo"]);
+
+		await sleep(50);
+		first.forgetResult();
+		const resumed = new FakeRuntime(defaultImpls(), first.share());
+		const replayed = await runCodemode(resumed, code, { maxActiveCpuMs: 2_000 });
+		expect(replayed.isError, replayed.text).toBe(false);
+		expect(replayed.text).not.toContain("different path");
+		expect(replayed.text).toContain("echo:sum=2");
+		expect(resumed.runs).toEqual(["add", "echo"]);
+	});
+
+	it("replays a parallel script after a restart without repeating tool calls or diverging", async () => {
+		const first = new FakeRuntime(
+			defaultImpls({
+				add: async (args) => {
+					if (args.a === 1) await sleep(40);
+					return numberResult(Number(args.a) + Number(args.b));
+				},
+			}),
+		);
+		const code = `const [a, b] = await Promise.all([tools.add({ a: 1, b: 1 }), tools.add({ a: 2, b: 2 })]); return a + b;`;
+		const completed = await runCodemode(first, code, { maxActiveCpuMs: 2_000 });
+		expect(completed.isError).toBe(false);
+		expect(completed.text).toContain("6");
+
+		await sleep(50);
+		first.forgetResult();
+		const resumed = new FakeRuntime(defaultImpls(), first.share());
+		const replayed = await runCodemode(resumed, code, { maxActiveCpuMs: 2_000 });
+		expect(replayed.isError, replayed.text).toBe(false);
+		expect(replayed.text).not.toContain("different path");
+		expect(replayed.text).toContain("6");
+		expect(resumed.runs.filter((name) => name === "add")).toHaveLength(2);
+	});
+});
+
+const LIVE_BIN =
+	process.env.SANDBOXD_BIN ??
+	join(process.cwd(), "..", "..", "services", "sandboxd", "target", "debug", "sandboxd");
+
+describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
+	it("runs sequential, parallel and replayed scripts through the real VM", async () => {
+		const server = createServer();
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const address = server.address();
+		const port = address && typeof address === "object" ? address.port : 0;
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		const child = spawn(LIVE_BIN, [], { env: { ...process.env, PIM_SANDBOXD_BIND: `127.0.0.1:${port}` }, stdio: "ignore" });
+		const client = new SandboxdClient({ url: `ws://127.0.0.1:${port}` });
+		cleanups.push(async () => {
+			await client.close().catch(() => undefined);
+			child.kill("SIGTERM");
+		});
+		for (let attempt = 0; attempt < 50 && !(await client.healthz()); attempt++) await sleep(100);
+		expect(await client.healthz()).toBe(true);
+
+		const sequential = await runCodemode(
+			new FakeRuntime(defaultImpls()),
+			`await searchTools("echo", { limit: 15 }); const a = await tools.add({ a: 1, b: 1 }); return await tools.echo({ text: "sum=" + a });`,
+			{ maxActiveCpuMs: 5_000 },
+			client,
+		);
+		expect(sequential.isError, sequential.text).toBe(false);
+		expect(sequential.text).toContain("echo:sum=2");
+
+		const first = new FakeRuntime(
+			defaultImpls({
+				add: async (args) => {
+					if (args.a === 1) await sleep(40);
+					return numberResult(Number(args.a) + Number(args.b));
+				},
+			}),
+		);
+		const code = `const [a, b] = await Promise.all([tools.add({ a: 1, b: 1 }), tools.add({ a: 2, b: 2 })]); return a + b;`;
+		const parallel = await runCodemode(first, code, { maxActiveCpuMs: 5_000 }, client);
+		expect(parallel.isError, parallel.text).toBe(false);
+		expect(parallel.text).toContain("6");
+
+		await sleep(50);
+		first.forgetResult();
+		const resumed = new FakeRuntime(defaultImpls(), first.share());
+		const replayed = await runCodemode(resumed, code, { maxActiveCpuMs: 5_000 }, client);
+		expect(replayed.isError, replayed.text).toBe(false);
+		expect(replayed.text).toContain("6");
+		expect(resumed.runs.filter((name) => name === "add")).toHaveLength(2);
+	});
+});

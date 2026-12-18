@@ -116,7 +116,7 @@ export type RunnerOptions = {
 	 */
 	readonly idleSleep?: boolean;
 	/** Called whenever a resident partition commits, so what committed can be projected without waiting for a poll. */
-	readonly onCommit?: () => void;
+	readonly onCommit?: (commit: { readonly ownerId: string; readonly partitionId: string }) => void;
 	readonly onEvent?: (event: RunnerEvent) => void;
 	readonly onReport?: (error: unknown) => void;
 	readonly now?: () => number;
@@ -205,7 +205,7 @@ export class ResidentPartition {
 			raw.observeCommits({ advance: (publication) => {
 				this.#dirty = true;
 				this.#orphanQueued = undefined;
-				runner.onCommit?.();
+				runner.onCommit?.({ ownerId: lease.ownerId, partitionId: lease.partitionId });
 				for (const change of publication.changes) {
 					if (change.type === "task") this.#observeTask(change.value.id, change.value.state.status, change.value.state.status === "waiting" ? change.value.state.on.length : -1);
 				}

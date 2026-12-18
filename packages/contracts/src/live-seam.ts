@@ -42,10 +42,19 @@ export const pulseSubjects = {
 	say: (ownerId: OwnerId) => `${NATS_SUBJECT_ROOT}.${ownerId}.say`,
 } as const;
 
-/** The only thing a Pulse message holds: where to catch up from. */
+/** Optional inline log row carried on a PulseHint so Live can deliver contiguous events without a round-trip to PostgreSQL. */
+export interface PulseHintRow {
+	readonly seq: number;
+	readonly kind: string;
+	readonly data: unknown;
+	readonly replaceableKey?: string | null;
+}
+
+/** What a Pulse message holds: where to catch up from, plus an optional inline row for zero-read push delivery. */
 export interface PulseHint {
 	readonly ownerId: OwnerId;
 	readonly cursor: string;
+	readonly row?: PulseHintRow;
 }
 
 /** Frames a client sends and receives on the Live WebSocket. */

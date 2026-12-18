@@ -439,8 +439,9 @@ class Bridge {
 
 	#hint(hint: PulseHint): void {
 		if (this.#disposed) return;
+		let cursor: ReturnType<typeof parseCursor>;
 		try {
-			const cursor = parseCursor(hint.cursor);
+			cursor = parseCursor(hint.cursor);
 			// Already delivered, from a replay or an earlier repair: a duplicate.
 			if (this.#live && (this.#seen.get(cursor.partitionId) ?? -1n) >= cursor.commitSeq) return;
 		} catch {
@@ -448,6 +449,30 @@ class Bridge {
 		}
 		if (!this.#live) {
 			this.#wanted = true;
+			return;
+		}
+		const inline = hint.row;
+		if (inline && Number.isInteger(inline.seq) && inline.seq > 0 && typeof inline.kind === "string") {
+			void this.#run(async () => {
+				if (this.#disposed || !this.#live) return;
+				if (inline.seq <= this.lastSeq) return;
+				if (inline.seq === this.lastSeq + 1) {
+					this.lastSeq = inline.seq;
+					this.#latest = serializeCursor(cursor as never);
+					const seen = this.#seen.get(cursor.partitionId) ?? -1n;
+					if (cursor.commitSeq > seen) this.#seen.set(cursor.partitionId, cursor.commitSeq);
+					this.connection.deliver({
+						topic: this.topic,
+						seq: inline.seq,
+						cursor: cursor as never,
+						kind: inline.kind,
+						replaceableKey: inline.replaceableKey ?? null,
+						data: inline.data as never,
+					});
+					return;
+				}
+				await this.#catchUp();
+			});
 			return;
 		}
 		void this.#run(async () => void (await this.#catchUp()));

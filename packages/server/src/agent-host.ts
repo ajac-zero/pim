@@ -32,7 +32,7 @@ import { OwnerId, type Principal } from "@pim/contracts/identity";
 import { openString, type KeyringCrypto } from "@pim/app/crypto";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
 import type { PartitionContext, RunnerOptions } from "@pim/runtime/runner";
-import { chatPrincipal, chatToolLimits, pimExtensions, timeZoneOf, type ToolDeps } from "./agent-tools.ts";
+import { bindFetch, chatPrincipal, chatToolLimits, pimExtensions, timeZoneOf, type ToolDeps } from "./agent-tools.ts";
 import { BUILTIN_SKILLS } from "./builtin-skills.ts";
 import { connectedTo, pimWorkspace, skillsIndex } from "./space-workspace.ts";
 import { createSpaceExecutionEnv } from "./space-env.ts";

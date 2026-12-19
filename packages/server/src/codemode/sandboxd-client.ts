@@ -138,7 +138,12 @@ export type SandboxdClientOptions = {
 	readonly secret?: string;
 	readonly socketFactory?: SandboxdSocketFactory;
 	readonly httpFetch?: SandboxdHttpFetch;
+	/** Total budget for one `connect()`, spent retrying transient pre-open failures (default 10s). */
 	readonly connectTimeoutMs?: number;
+	/** First delay between connect attempts; doubles each retry (default 100ms). */
+	readonly connectRetryBaseMs?: number;
+	/** Cap on the delay between connect attempts (default 2s). */
+	readonly connectRetryMaxMs?: number;
 };
 
 type PendingRequest = {
@@ -150,6 +155,8 @@ type PendingRequest = {
 };
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+const DEFAULT_CONNECT_RETRY_BASE_MS = 100;
+const DEFAULT_CONNECT_RETRY_MAX_MS = 2_000;
 
 /**
  * A multiplexed sandboxd client: one WebSocket carries any number of concurrent requests,
@@ -162,8 +169,12 @@ export class SandboxdClient {
 	readonly #factory: SandboxdSocketFactory;
 	readonly #httpFetch: SandboxdHttpFetch | undefined;
 	readonly #connectTimeoutMs: number;
+	readonly #connectRetryBaseMs: number;
+	readonly #connectRetryMaxMs: number;
 	#socket: SandboxdWebSocketLike | undefined;
 	#connecting: Promise<void> | undefined;
+	/** Aborts the shared connect loop (and its backoff sleep) when `close()` is called. */
+	#connectAbort: AbortController | undefined;
 	#nextId = 0;
 	readonly #pending = new Map<string, PendingRequest>();
 	#closed = false;
@@ -177,6 +188,8 @@ export class SandboxdClient {
 		this.#factory = options.socketFactory ?? defaultSocketFactory;
 		this.#httpFetch = options.httpFetch;
 		this.#connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+		this.#connectRetryBaseMs = options.connectRetryBaseMs ?? DEFAULT_CONNECT_RETRY_BASE_MS;
+		this.#connectRetryMaxMs = options.connectRetryMaxMs ?? DEFAULT_CONNECT_RETRY_MAX_MS;
 	}
 
 	get #wsUrl(): string {
@@ -190,46 +203,166 @@ export class SandboxdClient {
 		return this.#wsUrl.replace(/^ws:/, "http:").replace(/^wss:/, "https:").replace(/\/v1\/ws(\?.*)?$/, "");
 	}
 
-	async connect(): Promise<void> {
+	/**
+	 * Connects if needed, retrying transient pre-open failures (a refused or timed-out socket,
+	 * as when sandboxd is briefly restarting) with bounded exponential backoff until the
+	 * `connectTimeoutMs` budget is spent. Failures after the socket opens are never retried
+	 * here: in-flight requests keep their existing dropped-connection semantics and the next
+	 * request reconnects. A caller's `signal` abandons only its own wait: other callers
+	 * sharing the same underlying connect are unaffected.
+	 */
+	async connect(options: { signal?: AbortSignal } = {}): Promise<void> {
+		const signal = options.signal;
+		if (signal?.aborted) throw abortError(signal);
 		if (this.#socket) return;
-		if (this.#connecting) return this.#connecting;
-		this.#closed = false;
-		const socket = this.#factory(this.#wsUrl);
-		this.#socket = socket;
-		this.#connecting = new Promise<void>((resolve, reject) => {
-			const timer = setTimeout(() => {
-				reject(new SandboxdError("transport", `Timed out connecting to sandboxd at ${this.#url}.`));
+		if (!this.#connecting) {
+			this.#closed = false;
+			const abort = new AbortController();
+			this.#connectAbort = abort;
+			const connecting = this.#connectLoop(abort.signal);
+			this.#connecting = connecting;
+			void connecting.then(
+				() => {
+					if (this.#connecting === connecting) this.#connecting = undefined;
+				},
+				() => {
+					if (this.#connecting === connecting) this.#connecting = undefined;
+				},
+			);
+		}
+		const connecting = this.#connecting;
+		if (!signal) return connecting;
+		// Race this caller against its own signal only: abandoning the wait must not cancel
+		// the shared loop the other callers are still waiting on.
+		return new Promise<void>((resolve, reject) => {
+			const onAbort = () => reject(abortError(signal));
+			signal.addEventListener("abort", onAbort, { once: true });
+			connecting.then(
+				() => {
+					signal.removeEventListener("abort", onAbort);
+					resolve();
+				},
+				(error: unknown) => {
+					signal.removeEventListener("abort", onAbort);
+					reject(error);
+				},
+			);
+		});
+	}
+
+	/** The shared connect loop: attempts until one opens, the budget is spent, or `close()` aborts it. */
+	async #connectLoop(signal: AbortSignal): Promise<void> {
+		const deadline = Date.now() + this.#connectTimeoutMs;
+		let delay = this.#connectRetryBaseMs;
+		try {
+			for (;;) {
+				if (signal.aborted) throw new SandboxdError("transport", "sandboxd client closed.");
+				let socket: SandboxdWebSocketLike;
 				try {
-					socket.close();
+					socket = this.#factory(this.#wsUrl);
 				} catch {
-					// Closing an already-dead socket must not mask the timeout.
+					// A factory that throws before any socket exists is one more failed attempt.
+					await this.#connectBackoff(
+						deadline,
+						delay,
+						signal,
+						new SandboxdError("transport", `Failed to connect to sandboxd at ${this.#url}.`),
+					);
+					delay = Math.min(delay * 2, this.#connectRetryMaxMs);
+					continue;
 				}
-			}, this.#connectTimeoutMs);
-			socket.addEventListener("open", () => {
-				clearTimeout(timer);
-				this.#connecting = undefined;
+				socket.addEventListener("message", (event) => this.#onMessage(event.data));
+				socket.addEventListener("close", () => {
+					if (this.#socket === socket) {
+						this.#socket = undefined;
+						this.#failPending(new SandboxdError("transport", "sandboxd connection closed."));
+					}
+				});
+				try {
+					await this.#awaitOpen(socket, Math.max(0, deadline - Date.now()), signal);
+				} catch (error) {
+					if (signal.aborted) throw new SandboxdError("transport", "sandboxd client closed.");
+					await this.#connectBackoff(deadline, delay, signal, error);
+					delay = Math.min(delay * 2, this.#connectRetryMaxMs);
+					continue;
+				}
+				this.#socket = socket;
+				return;
+			}
+		} finally {
+			if (this.#connectAbort?.signal === signal) this.#connectAbort = undefined;
+		}
+	}
+
+	/** Waits out one backoff delay, or throws `failure` once the connect budget is spent. */
+	async #connectBackoff(deadline: number, delay: number, signal: AbortSignal, failure: unknown): Promise<void> {
+		if (signal.aborted) throw new SandboxdError("transport", "sandboxd client closed.");
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) throw failure;
+		await new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				signal.removeEventListener("abort", onAbort);
 				resolve();
-			});
-			socket.addEventListener("error", () => {
+			}, Math.min(delay, remaining));
+			const onAbort = () => {
 				clearTimeout(timer);
-				this.#connecting = undefined;
-				if (this.#socket === socket) this.#socket = undefined;
-				reject(new SandboxdError("transport", `Failed to connect to sandboxd at ${this.#url}.`));
-			});
+				reject(new SandboxdError("transport", "sandboxd client closed."));
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
 		});
-		socket.addEventListener("message", (event) => this.#onMessage(event.data));
-		socket.addEventListener("close", () => {
-			if (this.#socket === socket) this.#socket = undefined;
-			this.#failPending(new SandboxdError("transport", "sandboxd connection closed."));
+		if (signal.aborted) throw new SandboxdError("transport", "sandboxd client closed.");
+		if (Date.now() >= deadline) throw failure;
+	}
+
+	/** Resolves when `socket` opens; rejects on a pre-open error/close, its attempt timeout, or `close()`. */
+	#awaitOpen(socket: SandboxdWebSocketLike, timeoutMs: number, signal: AbortSignal): Promise<void> {
+		return new Promise<void>((resolve, reject) => {
+			let settled = false;
+			const finish = (complete: () => void) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				signal.removeEventListener("abort", onAbort);
+				complete();
+			};
+			const timer = setTimeout(() => {
+				finish(() => {
+					try {
+						socket.close();
+					} catch {
+						// Closing an already-dead socket must not mask the timeout.
+					}
+					reject(new SandboxdError("transport", `Timed out connecting to sandboxd at ${this.#url}.`));
+				});
+			}, timeoutMs);
+			const onAbort = () => {
+				finish(() => {
+					try {
+						socket.close();
+					} catch {
+						// The socket is already gone; closing must not throw.
+					}
+					reject(new SandboxdError("transport", "sandboxd client closed."));
+				});
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			socket.addEventListener("open", () => finish(resolve));
+			socket.addEventListener("error", () =>
+				finish(() => reject(new SandboxdError("transport", `Failed to connect to sandboxd at ${this.#url}.`))),
+			);
+			socket.addEventListener("close", () =>
+				finish(() => reject(new SandboxdError("transport", `Failed to connect to sandboxd at ${this.#url}.`))),
+			);
 		});
-		await this.#connecting;
 	}
 
 	async close(): Promise<void> {
 		this.#closed = true;
+		// Stop a connecting loop (including its backoff sleep) at once; its waiters reject with
+		// the closed error above, and the loop clears `#connecting` itself when it settles.
+		this.#connectAbort?.abort();
 		const socket = this.#socket;
 		this.#socket = undefined;
-		this.#connecting = undefined;
 		this.#failPending(new SandboxdError("transport", "sandboxd client closed."));
 		try {
 			socket?.close();
@@ -253,7 +386,7 @@ export class SandboxdClient {
 		options: { signal?: AbortSignal; onToolCall?: SandboxdToolHandler; onIdle?: (idle: SandboxdIdle) => void } = {},
 	): Promise<T> {
 		if (options.signal?.aborted) throw abortError(options.signal);
-		await this.connect();
+		await this.connect({ ...(options.signal ? { signal: options.signal } : {}) });
 		if (options.signal?.aborted) throw abortError(options.signal);
 		const id = `req-${++this.#nextId}`;
 		return new Promise<T>((resolvePromise, rejectPromise) => {

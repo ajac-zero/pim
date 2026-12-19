@@ -140,6 +140,13 @@ env_set PIM_WEB_IMAGE "$web_to"
 env_set PIM_SANDBOXD_IMAGE_PREVIOUS "$sandboxd_from"
 env_set PIM_SANDBOXD_IMAGE "$sandboxd_to"
 if [ -n "$computer" ]; then env_set PIM_COMPUTER_IMAGE "$crepo:$tag@$(local_digest "$crepo:$tag")"; fi
+# Stop the runner while sandboxd is still up and healthy, so its in-flight turns drain against
+# the old sidecar (its stop grace period covers the drain window) instead of meeting a
+# recreating sandboxd mid-turn. A runner that is not running is not a failure here: the switch
+# below starts the new one either way, and the rollback's `up` brings a stopped runner back
+# alongside sandboxd on the previous images.
+echo "Stopping runner so its turns drain before sandboxd is replaced" >&2
+"$0" stop runner >&2 || true
 echo "Starting $to" >&2
 if "$0" up -d --wait >&2; then say updated; exit 0; fi
 
@@ -151,6 +158,7 @@ env_set PIM_WEB_IMAGE_PREVIOUS "$web_previous"
 env_set PIM_SANDBOXD_IMAGE "$sandboxd_from"
 env_set PIM_SANDBOXD_IMAGE_PREVIOUS "$previous_sandboxd"
 env_set PIM_COMPUTER_IMAGE "$previous_computer"
+# The whole stack comes back on the previous images, sandboxd and the runner stopped above included.
 "$0" up -d --wait >&2 || echo "the previous image did not come up either; check pim.sh ps and logs" >&2
 say rolled_back
 exit 1

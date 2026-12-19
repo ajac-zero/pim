@@ -17,9 +17,11 @@ import {
 	createSandboxdCodemodeSandbox,
 	replStoreKey,
 	type SandboxdToolHandler,
+	type SandboxdWebSocketLike,
 } from "../src/codemode/sandboxd-client.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0)) await cleanup().catch(() => undefined);
 });
@@ -265,6 +267,156 @@ describe("PersistentReplManager", () => {
 		);
 		expect(result.ok).toBe(true);
 		expect(result.value).toBe(3);
+	});
+});
+
+/** One scripted socket for the connect-retry tests: fails, hangs, or opens, and answers requests once open. */
+class FakeSocket implements SandboxdWebSocketLike {
+	readonly #listeners = new Map<string, ((event: { data?: unknown }) => void)[]>();
+	#closed = false;
+
+	constructor(behavior: "error" | "hang" | "open") {
+		if (behavior === "open") queueMicrotask(() => this.#emit("open"));
+		else if (behavior === "error")
+			queueMicrotask(() => {
+				this.#emit("error");
+				this.#emit("close");
+			});
+	}
+
+	addEventListener(type: "open" | "close" | "error", listener: () => void): void;
+	addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+	addEventListener(type: string, listener: ((event: { data?: unknown }) => void) | (() => void)): void {
+		const listeners = this.#listeners.get(type) ?? [];
+		listeners.push(listener as (event: { data?: unknown }) => void);
+		this.#listeners.set(type, listeners);
+	}
+
+	send(data: string): void {
+		const frame = JSON.parse(data) as { type?: string; id?: string };
+		if (frame.type !== "request") return;
+		queueMicrotask(() =>
+			this.#emit("message", { data: JSON.stringify({ type: "response", id: frame.id, ok: true, result: { answer: 42 } }) }),
+		);
+	}
+
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#emit("close");
+	}
+
+	#emit(type: string, event: { data?: unknown } = {}): void {
+		for (const listener of this.#listeners.get(type) ?? []) listener(event);
+	}
+}
+
+describe("SandboxdClient connect retry", () => {
+	/** A client whose attempts follow `behaviors` (the last one repeats), with fast deterministic backoff. */
+	function fakeClient(behaviors: ("error" | "hang" | "open")[], options: { connectTimeoutMs?: number } = {}) {
+		const sockets: FakeSocket[] = [];
+		const client = new SandboxdClient({
+			url: "ws://sandboxd:8080",
+			connectTimeoutMs: options.connectTimeoutMs ?? 5_000,
+			connectRetryBaseMs: 5,
+			connectRetryMaxMs: 10,
+			socketFactory: () => {
+				const socket = new FakeSocket(behaviors[Math.min(sockets.length, behaviors.length - 1)]!);
+				sockets.push(socket);
+				return socket;
+			},
+		});
+		cleanups.push(async () => {
+			await client.close().catch(() => undefined);
+		});
+		return { client, sockets };
+	}
+
+	async function until(condition: () => boolean): Promise<void> {
+		for (let attempt = 0; attempt < 250 && !condition(); attempt++) await sleep(2);
+		expect(condition()).toBe(true);
+	}
+
+	it("retries transient pre-open failures and answers the request once a later attempt opens", async () => {
+		const { client, sockets } = fakeClient(["error", "error", "error", "open"]);
+		await expect(client.request<{ answer: number }>("execute")).resolves.toEqual({ answer: 42 });
+		expect(sockets).toHaveLength(4);
+	});
+
+	it("rejects with the transport error when the connect budget is exhausted, then can connect again", async () => {
+		const behaviors: ("error" | "hang" | "open")[] = ["error"];
+		const { client, sockets } = fakeClient(behaviors, { connectTimeoutMs: 120 });
+		const started = Date.now();
+		const failure = await client.request("execute").then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(Date.now() - started).toBeGreaterThanOrEqual(100);
+		expect(Date.now() - started).toBeLessThan(2_000);
+		expect(failure).toBeInstanceOf(SandboxdError);
+		expect(failure).toMatchObject({ kind: "transport", message: "Failed to connect to sandboxd at ws://sandboxd:8080." });
+		expect(sockets.length).toBeGreaterThanOrEqual(3);
+		// The exhausted loop leaves no poisoned state: the next attempt connects afresh.
+		behaviors.push("open");
+		await expect(client.request<{ answer: number }>("execute")).resolves.toEqual({ answer: 42 });
+	});
+
+	it("times out a hanging attempt with the transport error when the budget is spent", async () => {
+		const { client } = fakeClient(["hang"], { connectTimeoutMs: 80 });
+		await expect(client.request("execute")).rejects.toMatchObject({
+			kind: "transport",
+			message: "Timed out connecting to sandboxd at ws://sandboxd:8080.",
+		});
+	});
+
+	it("aborts one caller promptly during backoff without poisoning a concurrent caller", async () => {
+		const { client, sockets } = fakeClient(["error", "error", "open"]);
+		const abort = new AbortController();
+		let secondSettled = false;
+		const aborted = client.request("execute", {}, { signal: abort.signal }).then(
+			() => "resolved",
+			(error: unknown) => error,
+		);
+		const second = client.request<{ answer: number }>("execute").then((value) => {
+			secondSettled = true;
+			return value;
+		});
+		await until(() => sockets.length >= 2);
+		const abortedAt = Date.now();
+		abort.abort();
+		const failure = await aborted;
+		expect(Date.now() - abortedAt).toBeLessThan(500);
+		expect(failure).toMatchObject({ name: "AbortError" });
+		expect(secondSettled).toBe(false);
+		await expect(second).resolves.toEqual({ answer: 42 });
+		expect(sockets).toHaveLength(3);
+	});
+
+	it("stops retrying at once when close() is called during backoff", async () => {
+		const sockets: FakeSocket[] = [];
+		const client = new SandboxdClient({
+			url: "ws://sandboxd:8080",
+			connectTimeoutMs: 60_000,
+			connectRetryBaseMs: 300,
+			connectRetryMaxMs: 300,
+			socketFactory: () => {
+				const socket = new FakeSocket("error");
+				sockets.push(socket);
+				return socket;
+			},
+		});
+		cleanups.push(async () => {
+			await client.close().catch(() => undefined);
+		});
+		const pending = client.request("execute");
+		await until(() => sockets.length >= 1);
+		await sleep(20); // The first attempt has failed; the client is in its 300ms backoff.
+		const closedAt = Date.now();
+		await client.close();
+		await expect(pending).rejects.toMatchObject({ kind: "transport", message: "sandboxd client closed." });
+		expect(Date.now() - closedAt).toBeLessThan(250);
+		await sleep(380); // Past the backoff the loop would have waited out, had close() not stopped it.
+		expect(sockets).toHaveLength(1);
 	});
 });
 

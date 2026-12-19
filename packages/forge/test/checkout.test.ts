@@ -5,11 +5,18 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { prepareCheckout, refreshGitCredentials } from "../src/git-checkout";
+import { GitHubAppError } from "@pim/coding/git-broker/github-app";
+import { CheckoutError, classifyGitFailure, diagnosticFromError } from "../src/checkout-diagnostics";
+import { ForgeError } from "../src/errors";
+import { gitRateLimited, prepareCheckout, refreshGitCredentials } from "../src/git-checkout";
 import type { ComputeHandle, ComputeProvider } from "../src/compute";
 import { ada, startReq, stack } from "./stack";
 
 describe("the sandbox's checkout through the broker", () => {
+	it("stores a bare owner/name repository in its canonical URL spelling at thread creation", async () => {
+		const { threadId } = await s.forge.start(ada, startReq("co-bare-repo", { harness: "claude-code", repo: "acme/app" }));
+		expect((await s.store.get(threadId))!.repo).toBe("https://github.com/acme/app");
+	});
 	let s: Awaited<ReturnType<typeof stack>>;
 	beforeAll(async () => {
 		s = await stack();
@@ -90,6 +97,121 @@ describe("the sandbox's checkout through the broker", () => {
 		expect(gave.outcome).toContain("RPC failed; HTTP 503");
 		// A repository that isn't there is not retried.
 		expect(await run(["fatal: repository 'x' not found"], [0, 0, 0])).toMatchObject({ clones: 1, outcome: expect.stringContaining("not found") });
+	});
+
+	it("reports a full disk as a local write failure at once, never as a network failure to retry", async () => {
+		// The classification itself: ENOSPC wins over any HTTP status in the same breath.
+		expect(classifyGitFailure("error: RPC failed; HTTP 502\nfatal: No space left on device")).toMatchObject({ code: "disk_full", stage: "local_write", retryable: false });
+		expect(classifyGitFailure("fatal: Disk quota exceeded")).toMatchObject({ code: "disk_quota", stage: "local_write", retryable: false });
+		// The fatal line is classified from the tail, however much progress preceded it.
+		const progress = Array.from({ length: 400 }, (_, i) => `Receiving objects: ${i}% (attempting) remote: counting objects`).join("\n");
+		expect(classifyGitFailure(`${progress}\nfatal: No space left on device`)).toMatchObject({ code: "disk_full", stage: "local_write", retryable: false });
+		expect(classifyGitFailure(`${progress}\nerror: RPC failed; HTTP 503`)).toMatchObject({ code: "upstream_unavailable", retryable: true });
+		// Local I/O errnos keep their stage and are never relabeled a network failure.
+		const eio = Object.assign(new Error("read failed"), { code: "EIO" });
+		expect(diagnosticFromError(eio, { stage: "local_write" })).toMatchObject({ stage: "local_write", code: "local_io_error" });
+		const enoent = Object.assign(new Error("missing bundle"), { code: "ENOENT" });
+		expect(diagnosticFromError(enoent, { stage: "restore" })).toMatchObject({ stage: "restore", code: "local_io_error", retryable: false });
+		const refused = Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" });
+		expect(diagnosticFromError(refused, { stage: "advertisement" })).toMatchObject({ stage: "advertisement", code: "network_unreachable", retryable: true });
+		// A fetch receiver defect and a signing failure are told apart, both without copying text.
+		expect(diagnosticFromError(new TypeError("Illegal invocation"))).toMatchObject({ code: "fetch_receiver_error", retryable: false });
+		expect(diagnosticFromError(new GitHubAppError("PIM_GITHUB_APP_PRIVATE_KEY isn't an RSA private key in PEM", null))).toMatchObject({ stage: "credentials", code: "credential_mint_failed", retryable: false });
+		expect(gitRateLimited("fatal: No space left on device (ENOSPC)")).toBe(false);
+		expect(gitRateLimited("error: RPC failed; HTTP 503")).toBe(true);
+		expect(gitRateLimited("fatal: unable to access: The requested URL returned error: 403")).toBe(false);
+
+		let clones = 0;
+		const compute = {
+			id: "x",
+			workspace: async () => ({ writeFile: async () => {} }),
+			exec: async (_h: unknown, cmd: readonly string[]) => {
+				if (cmd[0] === "test") return { code: 1, stdout: "", stderr: "" };
+				if (cmd[1] === "clone") {
+					clones++;
+					return { code: 128, stdout: "", stderr: "error: unable to write file repo/a.txt\nerror: RPC failed; HTTP 502 curl 22\nfatal: No space left on device" };
+				}
+				return { code: 0, stdout: "", stderr: "" };
+			},
+		} as unknown as ComputeProvider;
+		const { threadId } = await s.forge.start(ada, startReq("co-disk", { harness: "claude-code" }));
+		const t = (await s.store.get(threadId))!;
+		const error = await prepareCheckout({ compute, credentials: s.credentials, publicUrl: "https://pim.example.test", retryDelaysMs: [0, 0, 0] }, t, { id: "x", provider: "x", tag: "x" }).then(() => null, (e: unknown) => e);
+		expect(error).toBeInstanceOf(CheckoutError);
+		expect((error as CheckoutError).diagnostic).toMatchObject({ code: "disk_full", stage: "local_write", retryable: false, repo: "acme/app", threadId });
+		expect((error as Error).message).toContain("No space left on device");
+		expect((error as Error).message).toContain("writing the checkout to disk");
+		expect(clones, "a deterministic local failure is not retried").toBe(1);
+	});
+
+	it("recovers the broker's bounded diagnostic after a failed clone, and only then", async () => {
+		const brokerDiagnostic = { stage: "pack", code: "upstream_unavailable", message: "The git host (github.com) answered HTTP 502 during upstream pack transfer", repo: "acme/app", upstreamStatus: 502, retryable: true, correlationId: "corr-probe-1" };
+		const run = async (cloneFails: boolean) => {
+			let probes = 0;
+			const compute = {
+				id: "x",
+				workspace: async () => ({ writeFile: async () => {} }),
+				exec: async (_h: unknown, cmd: readonly string[]) => {
+					if (cmd[0] === "test") return { code: 1, stdout: "", stderr: "" };
+					if (cmd[0] === "node" && cmd[2] === "diagnostic") {
+						probes++;
+						return { code: 0, stdout: JSON.stringify({ ...brokerDiagnostic, message: `Bearer CANARYprobeSECRET ${brokerDiagnostic.message} pimgit_CANARYprobeSECRET.x` }), stderr: "" };
+					}
+					if (cmd[1] === "clone" && cloneFails) return { code: 128, stdout: "", stderr: "error: RPC failed; HTTP 502 curl 22" };
+					return { code: 0, stdout: cmd[1] === "rev-parse" ? "a".repeat(40) : "", stderr: "" };
+				},
+			} as unknown as ComputeProvider;
+			const { threadId } = await s.forge.start(ada, startReq(`co-probe-${Math.random()}`, { harness: "claude-code" }));
+			const t = (await s.store.get(threadId))!;
+			const outcome = await prepareCheckout({ compute, credentials: s.credentials, publicUrl: "https://pim.example.test", retryDelaysMs: [0, 0, 0] }, t, { id: "x", provider: "x", tag: "x" }).then(() => null, (e: unknown) => e);
+			return { outcome, probes };
+		};
+		const failed = await run(true);
+		expect(failed.outcome).toBeInstanceOf(CheckoutError);
+		const diagnostic = (failed.outcome as CheckoutError).diagnostic;
+		expect(diagnostic).toMatchObject({ stage: "pack", code: "upstream_unavailable", upstreamStatus: 502, correlationId: "corr-probe-1" });
+		expect(JSON.stringify(diagnostic)).not.toContain("CANARYprobeSECRET");
+		expect((failed.outcome as Error).message).toContain("reference corr-probe-1");
+		expect(failed.probes).toBe(1);
+		// A clone that works is never probed.
+		expect(await run(false)).toEqual({ outcome: null, probes: 0 });
+	});
+
+	it("names credential acquisition when the grant cannot be minted, and keeps secrets out of a refused clone's diagnostic", async () => {
+		const neverClone = {
+			id: "x",
+			workspace: async () => ({ writeFile: async () => {} }),
+			exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+		} as unknown as ComputeProvider;
+		const { threadId } = await s.forge.start(ada, startReq("co-cred", { harness: "claude-code" }));
+		const t = (await s.store.get(threadId))!;
+		const noGrant = { ...s.credentials, mintLiveGitToken: undefined, gitToken: () => { throw new ForgeError("forbidden", "no access to acme/app"); } } as unknown as typeof s.credentials;
+		const credError = await prepareCheckout({ compute: neverClone, credentials: noGrant, publicUrl: "https://pim.example.test" }, t, { id: "x", provider: "x", tag: "x" }).then(() => null, (e: unknown) => e);
+		expect(credError).toBeInstanceOf(CheckoutError);
+		expect((credError as CheckoutError).diagnostic).toMatchObject({ stage: "credentials", code: "forbidden", retryable: false, repo: "acme/app" });
+
+		// Credentials in every shape git might print them come out of the diagnostic entirely.
+		const canaries = ["CANARYbear", "CANARYpim", "CANARYurl", "CANARYbasic"];
+		let clones = 0;
+		const compute = {
+			id: "x",
+			workspace: async () => ({ writeFile: async () => {} }),
+			exec: async (_h: unknown, cmd: readonly string[]) => {
+				if (cmd[0] === "test") return { code: 1, stdout: "", stderr: "" };
+				if (cmd[1] === "clone") {
+					clones++;
+					return { code: 128, stdout: "", stderr: `fatal: Authentication failed for 'https://user:${canaries[2]}@pim.example.test/api/coding/git/acme/app.git/' Bearer ${canaries[0]} pimgit_${canaries[1]}.sig Authorization: Basic ${canaries[3]}: HTTP 401` };
+				}
+				return { code: 0, stdout: "", stderr: "" };
+			},
+		} as unknown as ComputeProvider;
+		const { threadId: second } = await s.forge.start(ada, startReq("co-redact", { harness: "claude-code" }));
+		const error = await prepareCheckout({ compute, credentials: s.credentials, publicUrl: "https://pim.example.test", retryDelaysMs: [0, 0, 0] }, (await s.store.get(second))!, { id: "x", provider: "x", tag: "x" }).then(() => null, (e: unknown) => e);
+		expect(error).toBeInstanceOf(CheckoutError);
+		const shown = `${(error as Error).message} ${JSON.stringify((error as CheckoutError).diagnostic)}`;
+		for (const canary of canaries) expect(shown, canary).not.toContain(canary);
+		expect((error as CheckoutError).diagnostic).toMatchObject({ code: "authentication_failed", retryable: false });
+		expect(clones).toBe(1);
 	});
 
 	// A machine that runs commands for real, with each session's files under a root of its own and the box's mirrors directory in its environment, as pim-coding-box is. The broker's URL is rewritten to a repository on disk.

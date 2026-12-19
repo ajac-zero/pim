@@ -12,7 +12,8 @@ import { WorkspaceBusyError } from "@pim/coding/workspace/types";
 import { computeTag, Provisioner, resolveComputeForHandle, type ComputeHandle, type ComputeProvider, type ComputeSpec, type QuiesceHandle } from "./compute";
 import { EnvironmentStopped, prepareEnvironment } from "./environment";
 import { WAITING_SLOT_GRACE_MS, type ForgeScheduler } from "./scheduler";
-import { DUE, rootOperation, type DestroyIntent, type ForgeStore, type ThreadRow } from "./store";
+import { diagnosticFromError, formatDiagnostic } from "./checkout-diagnostics";
+import { DUE, destinationOf, rootOperation, type DestroyIntent, type ForgeStore, type ThreadRow } from "./store";
 import { type CheckpointDeps, AutosaveError, RestoreError, autosaveWorkspace, checkpointWorkspace, ensureBase, gitIn, inspectWorkspaceState } from "./checkpoint";
 import { repoDirOf } from "./git-checkout";
 import { retryPlan } from "./retry";
@@ -1021,14 +1022,22 @@ export class ForgeWorker {
 				}
 			}
 			const reason = restoreFailed ? "restore_failed" : "checkout_failed";
-			const detail = redactError(error).slice(0, 500);
+			// The detail is the diagnostic's one sentence (stage, repository, device, cause and
+			// correlation reference), and the same facts are kept as a thread event below, so
+			// they survive the workspace being torn down and can be read after the fact.
+			const diagnostic = diagnosticFromError(error, { repo: fresh.repo, threadId, device: destinationOf(fresh) || fresh.workspaceRef?.provider });
+			const detail = formatDiagnostic(diagnostic);
 			if (restoreFailed) {
 				console.error(JSON.stringify({ event: "pim.forge.restore_failed", thread: threadId, reason: error.reason, forensic: error.forensic, error: detail }));
+			} else {
+				console.error(JSON.stringify({ event: "pim.forge.checkout_failed", thread: threadId, diagnostic }));
 			}
 			await store.fenced(threadId, epoch, async (q) => {
 				await store.patch(q, threadId, gone ? { workspace_ref: null, provisioning: null } : { provisioning: null });
 				if (restoreFailed) {
 					await store.appendEvent(q, threadId, { kind: "workspace.restore_failed", data: { ...error.forensic, error: detail } });
+				} else {
+					await store.appendEvent(q, threadId, { kind: "workspace.checkout_failed", data: { ...diagnostic, error: detail } });
 				}
 				await store.failEarly(q, threadId, reason, detail);
 			});

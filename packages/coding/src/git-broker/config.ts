@@ -60,6 +60,19 @@ function value(env: object, name: string): string | null {
 	return text === "" ? null : text;
 }
 
+/**
+ * Whether `pem` is a whole PEM private key, not merely a header: a key pasted into an env file
+ * with its line breaks lost or its body truncated keeps a plausible first line, and only fails
+ * later, per clone, when the broker tries to sign with it. Structural only (markers and a
+ * base64 body of plausible length); whether the key fits the App only GitHub can say.
+ */
+function wellFormedPrivateKey(pem: string): boolean {
+	const match = /-----BEGIN (RSA )?PRIVATE KEY-----([\s\S]*?)-----END (RSA )?PRIVATE KEY-----/.exec(pem);
+	if (!match || (match[1] ?? "") !== (match[3] ?? "")) return false;
+	const body = match[2]!.replace(/\s+/g, "");
+	return body.length >= 100 && /^[A-Za-z0-9+/]+={0,2}$/.test(body);
+}
+
 /** The App's settings, or what's wrong with them (null when none is set). Problems name variables, never values. */
 function readGitHubApp(env: object): { config: GitHubAppConfig } | { problem: string | null } {
 	const appId = value(env, GITHUB_APP_SECRETS.appId);
@@ -70,7 +83,7 @@ function readGitHubApp(env: object): { config: GitHubAppConfig } | { problem: st
 	if (appId === null && privateKey === null) return { problem: null };
 	if (appId === null || privateKey === null) return { problem: `Set ${appId === null ? GITHUB_APP_SECRETS.appId : GITHUB_APP_SECRETS.privateKey} too.` };
 	if (!/^\d{1,20}$/.test(appId)) return { problem: `${GITHUB_APP_SECRETS.appId} must be the App's numeric ID.` };
-	if (!/-----BEGIN (RSA )?PRIVATE KEY-----/.test(privateKey)) return { problem: `${GITHUB_APP_SECRETS.privateKey} must be one of the App's private keys, in PEM.` };
+	if (!wellFormedPrivateKey(privateKey)) return { problem: `${GITHUB_APP_SECRETS.privateKey} must be one of the App's private keys, in PEM.` };
 	if (installationId !== null && !/^\d{1,20}$/.test(installationId)) return { problem: `${GITHUB_APP_SECRETS.installationId} must be a numeric installation ID.` };
 	return { config: { appId, privateKey, installationId, webhookSecret } };
 }

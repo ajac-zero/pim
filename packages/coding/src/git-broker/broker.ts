@@ -253,11 +253,19 @@ export function repoRef(owner: string, name: string): RepoRef {
 /**
  * A repository's URL, which must be `https://github.com/<owner>/<name>`,
  * with `.git` and a trailing slash optional, and nothing else: no other
- * host or address, no port, no credentials, no query, no escapes.
+ * host or address, no port, no credentials, no query, no escapes. A bare
+ * `<owner>/<name>` is read on github.com, the default host: threads stored
+ * before repositories were canonicalized at creation carry that spelling,
+ * and refusing it would fail their clones at the broker.
  */
 export function parseRepoUrl(input: string): RepoRef {
 	const refuse = () => new GitBrokerError(400, "A repository must be https://github.com/<owner>/<name>");
 	if (typeof input !== "string" || input.length > 300 || !/^[A-Za-z0-9:/._-]+$/.test(input)) throw refuse();
+	if (!input.includes("://")) {
+		const parts = input.replace(/\/$/, "").split("/");
+		if (parts.length === 2) return repoRef(parts[0]!, parts[1]!);
+		throw refuse();
+	}
 	const url = URL.parse(input);
 	if (!url || url.protocol !== "https:" || url.hostname !== "github.com" || url.port !== "" || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
 		throw refuse();

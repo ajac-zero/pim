@@ -567,6 +567,14 @@ describe("the Compose homelab profile", () => {
 		const required = new Set([...text.matchAll(/\$\{([A-Z0-9_]+):\?/g)].map((m) => m[1]!));
 		const defined = new Set([...env.matchAll(/^([A-Z0-9_]+)=/gm)].map((m) => m[1]!));
 		for (const name of required) expect(defined.has(name), `${name} is in env.example`).toBe(true);
+		// init-env.sh copies each line through `echo`, which expands a literal `\n` into a real
+		// newline: a comment holding one sheds an uncommented continuation line that Compose
+		// then refuses to parse the generated .env at all. Neither example may contain one.
+		for (const file of ["deploy/compose/env.example", "deploy/quickstart/env.example"]) {
+			const example = read(file);
+			expect(example, file).not.toContain("\\n");
+			for (const line of example.split("\n")) expect(line, `${file}: ${line}`).toMatch(/^($|#|[A-Za-z_][A-Za-z0-9_]*=)/);
+		}
 		for (const line of env.split("\n").filter((l) => /(PASSWORD|SECRET|KEY|TOKEN)[A-Z_0-9]*=/.test(l))) expect(line, line).toMatch(/=(CHANGE_ME|)$|=k1$|=pim-objects$/);
 		for (const role of ["gate", "live", "runner", "forge", "maintenance", "migrator"]) {
 			const s = compose.services[role];

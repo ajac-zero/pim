@@ -285,7 +285,10 @@ export class Forge {
 		const onOutpost = !!destination?.enabled && destination.provider === "outpost" && destination.computerId !== null && destination.ownerId === actor.ownerId;
 		await tx(this.c.db, (q) => this.c.scheduler.checkQuota(q, actor.ownerId, actor.tenantId ?? null, { startingWorkspaceThread: false, compute: !onOutpost }));
 		const parent = req.parent ? (await this.own(actor, req.parent)).threadId : null;
-		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: req.repo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile, limits: parent ? { parent } : null });
+		// A bare `owner/name` is stored in its canonical URL spelling (on the default git host),
+		// so every later reader, the broker's included, sees one form; a URL keeps its own host.
+		const storedRepo = req.repo.trim().includes("://") ? req.repo.trim() : `https://github.com/${repoName(req.repo)}`;
+		const { thread, created } = await this.c.store.start({ ownerId: actor.ownerId, operationId: req.operationId, harness, task: req.task, repo: storedRepo, ref: req.ref, chatId: req.chatId, createdBy: actor.agent ? `agent:${actor.agent}` : actor.ownerId, budgetUsd: req.budgetUsd, profile, limits: parent ? { parent } : null });
 		if (created) {
 			await this.c.store.locked(thread.threadId, async (q) => {
 				// The destination (pool, provider and, on an outpost, which paired computer) is persisted before the start input is queued, so every later step runs where the thread was placed.
@@ -942,7 +945,7 @@ export class Forge {
 		});
 		const until = Date.now() + (this.c.reviveWaitMs ?? 3 * 60_000);
 		for (;;) {
-			const r = (await this.c.db.query<Row>("select t.workspace_ref, t.state, t.state_reason, i.status from pim_forge.forge_threads t join pim_forge.forge_inbox i on i.thread_id = t.thread_id and i.operation_id = $2 where t.thread_id = $1", [t.threadId, operationId])).rows[0];
+			const r = (await this.c.db.query<Row>("select t.workspace_ref, t.state, t.state_reason, t.state_detail, i.status from pim_forge.forge_threads t join pim_forge.forge_inbox i on i.thread_id = t.thread_id and i.operation_id = $2 where t.thread_id = $1", [t.threadId, operationId])).rows[0];
 			if (r?.status === "done" && r.workspace_ref) {
 				const pinned = await this.c.store.acquireWorkspacePin(t.threadId, purpose, `${purpose}:${t.ownerId}`, 30_000, String(r.workspace_ref.id));
 				try {
@@ -952,7 +955,7 @@ export class Forge {
 					throw error;
 				}
 			}
-			if (r?.state === "failed" && r.state_reason && ["provision_failed", "checkout_failed", "restore_failed", "compute_quota", "queue_timeout", "no_backend"].includes(r.state_reason) && r.status !== "done") throw new ForgeError("workspace_not_running", `This thread's workspace couldn't be made again: ${r.state_reason}`);
+			if (r?.state === "failed" && r.state_reason && ["provision_failed", "checkout_failed", "restore_failed", "compute_quota", "queue_timeout", "no_backend"].includes(r.state_reason) && r.status !== "done") throw new ForgeError("workspace_not_running", `This thread's workspace couldn't be made again: ${r.state_reason}${r.state_detail ? ` (${String(r.state_detail).slice(0, 300)})` : ""}`);
 			if (Date.now() > until) throw new ForgeError("workspace_not_running", "This thread's workspace is being made again; try again in a moment");
 			await new Promise((resolve) => setTimeout(resolve, 200));
 		}

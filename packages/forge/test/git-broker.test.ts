@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { BUILD_EGRESS } from "@pim/coding/workspace/egress";
@@ -15,6 +15,8 @@ import { ProviderRegistry, providerGitError } from "@pim/coding/git-broker/provi
 import { workspaceCredentialHelper } from "@pim/coding/git-broker/workspace-credential";
 import { gitBroker, pushCommands } from "../src/http/git-broker";
 import { codingRest } from "../src/http/rest";
+import { GitHubAppError } from "@pim/coding/git-broker/github-app";
+import { GitBrokerNotConfiguredError } from "@pim/coding/git-broker/config";
 import { ProviderGitHost, providerUpstream } from "../src/provider-git";
 import { FORGE_INSTRUCTIONS } from "../src/cli-port";
 import { PI_CODING_PROMPT, PiTurnPort } from "../src/pi-port";
@@ -648,6 +650,102 @@ describe("git broker over smart HTTP", () => {
 		}
 	});
 
+	it("answers a host's HTTP 502 with a bounded diagnostic the workspace can probe back, without its body", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		const canary = "CANARY" + "upstreambody";
+		const deps = {
+			credentials: s.credentials,
+			store: s.store,
+			git: s.git,
+			upstream: async () => ({ url: "https://github.com/acme/app.git", authorization: "Basic dXBzdHJlYW06c2VjcmV0" }),
+			fetch: async () => new Response(`${canary} Authorization: Basic ${canary}`, { status: 502, headers: { "content-type": "text/html" } }),
+			sleep: async () => {},
+			random: () => 0,
+		};
+		const failing = await serve(gitBroker(deps));
+		try {
+			const base = `${failing.url}/api/coding/git/acme/app.git`;
+			// The real git client fails, as it did before; what it can no longer do is lose why.
+			expect((await git(sandbox(), push, "clone", base, "w")).status).not.toBe(0);
+			const direct = await fetch(`${base}/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${push}` } });
+			expect(direct.status).toBe(502);
+			const body = (await direct.json()) as { error: string; code: string; stage: string; upstreamStatus: number; retryable: boolean; correlationId: string };
+			expect(body).toMatchObject({ code: "upstream_unavailable", stage: "advertisement", upstreamStatus: 502, retryable: true, repo: "acme/app" });
+			expect(JSON.stringify(body)).not.toContain(canary);
+			// The authenticated probe returns the last diagnostic recorded for this thread.
+			const probe = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}` } });
+			expect(probe.status).toBe(200);
+			const { diagnostic } = (await probe.json()) as { diagnostic: Record<string, unknown> | null };
+			expect(diagnostic).toMatchObject({ stage: "advertisement", code: "upstream_unavailable", upstreamStatus: 502, retryable: true, correlationId: body.correlationId });
+			expect(JSON.stringify(diagnostic)).not.toContain(canary);
+			// Another thread's token sees no diagnostic of this thread's.
+			const other = await thread();
+			const theirs = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${s.credentials.gitToken(other, { repo: "acme/app", scope: "push" })}` } });
+			expect(((await theirs.json()) as { diagnostic: unknown }).diagnostic).toBeNull();
+			// The diagnostic lives in the thread's store, not the handler: a rebuilt handler
+			// over the same store answers the same probe with the same reference.
+			await failing.stop();
+			const rebuilt = await serve(gitBroker(deps));
+			try {
+				const again = await fetch(`${rebuilt.url}/api/coding/git/acme/app.git/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}`, "content-type": "application/json" }, body: JSON.stringify({ since: 0 }) });
+				expect(((await again.json()) as { diagnostic: Record<string, unknown> | null }).diagnostic).toMatchObject({ correlationId: body.correlationId, code: "upstream_unavailable" });
+				// A probe from a later attempt does not inherit the earlier attempt's failure.
+				const later = await fetch(`${rebuilt.url}/api/coding/git/acme/app.git/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}`, "content-type": "application/json" }, body: JSON.stringify({ since: Date.now() + 60_000 }) });
+				expect(((await later.json()) as { diagnostic: unknown }).diagnostic).toBeNull();
+			} finally {
+				await rebuilt.stop();
+			}
+		} finally {
+			await failing.stop().catch(() => {});
+		}
+	});
+
+	it("names a failed GitHub App token mint as credential acquisition, not a bare 502, for a private repository", async () => {
+		const t = await thread();
+		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
+		let mode: "refused" | "unconfigured" | "unreachable" = "refused";
+		const failing = await serve(gitBroker({
+			credentials: s.credentials,
+			store: s.store,
+			git: s.git,
+			upstream: async () => {
+				if (mode === "refused") throw new GitHubAppError("GitHub answered HTTP 401 when asked for a token for acme/app", 401);
+				if (mode === "unreachable") throw new TypeError("fetch failed");
+				throw new GitBrokerNotConfiguredError("Set PIM_GITHUB_APP_PRIVATE_KEY too.");
+			},
+		}));
+		try {
+			const base = `${failing.url}/api/coding/git/acme/app.git`;
+			const refused = await fetch(`${base}/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${push}` } });
+			expect(refused.status).toBe(502);
+			expect(await refused.json()).toMatchObject({ error: "Something went wrong", code: "credential_mint_failed", stage: "credentials", repo: "acme/app" });
+			// The recorded diagnostic (which the workspace probe recovers) carries the mint's
+			// own safe refusal wording and status; the response body stays generic for git.
+			const probe = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}` } });
+			const { diagnostic } = (await probe.json()) as { diagnostic: Record<string, unknown> | null };
+			expect(diagnostic).toMatchObject({ stage: "credentials", code: "credential_mint_failed", upstreamStatus: 401, retryable: false, repo: "acme/app" });
+			expect(String(diagnostic!.message)).toContain("HTTP 401");
+
+			mode = "unconfigured";
+			const unconfigured = await fetch(`${base}/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${push}` } });
+			expect(unconfigured.status).toBe(502);
+			await unconfigured.text();
+			const again = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}` } });
+			expect(((await again.json()) as { diagnostic: Record<string, unknown> | null }).diagnostic).toMatchObject({ stage: "credentials", code: "git_app_not_configured", retryable: false });
+			// A credential failure that is no classified mint error still lands on the
+			// credential stage, because resolving the remote is resolving its credential.
+			mode = "unreachable";
+			const unreachable = await fetch(`${base}/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${push}` } });
+			expect(unreachable.status).toBe(502);
+			await unreachable.text();
+			const third = await fetch(`${base}/diagnostic`, { method: "POST", headers: { authorization: `Bearer ${push}` } });
+			expect(((await third.json()) as { diagnostic: Record<string, unknown> | null }).diagnostic).toMatchObject({ stage: "credentials", code: "network_unreachable", retryable: true });
+		} finally {
+			await failing.stop();
+		}
+	});
+
 	it("shows a git host's validation refusal through the pull-request endpoint, safely and classified", async () => {
 		const t = await thread();
 		const push = s.credentials.gitToken(t, { repo: "acme/app", scope: "push" });
@@ -671,13 +769,20 @@ describe("git broker over smart HTTP", () => {
 		}
 		// An unknown error stays generic.
 		s.git.openPullRequest = (async () => { throw new Error("ghs_hiddensecret boom"); }) as typeof s.git.openPullRequest;
+		const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
 		try {
 			const res = await openPr(push, { title: "T" });
 			expect(res.status).toBe(502);
-			const body = (await res.json()) as { error: string; code: string };
+			const body = (await res.json()) as { error: string; code: string; correlationId?: string; stage?: string };
 			expect(body).toMatchObject({ error: "Something went wrong", code: "internal" });
+			expect(body.correlationId).toEqual(expect.stringMatching(/^[A-Za-z0-9-]{36}$/));
+			expect(body.stage).toBe("broker");
 			expect(JSON.stringify(body)).not.toContain("hiddensecret");
+			const logged = warned.mock.calls.map((c) => String(c[0])).join("\n");
+			expect(logged).toContain(body.correlationId!);
+			expect(logged).not.toContain("hiddensecret");
 		} finally {
+			warned.mockRestore();
 			s.git.openPullRequest = original;
 		}
 	});

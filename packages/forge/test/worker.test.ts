@@ -6,6 +6,7 @@ import { SETTLE_MS } from "../src/compute";
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach } from "vitest";
 import type { TurnRequest, TurnResult } from "../src/ports";
+import { CheckoutError } from "../src/checkout-diagnostics";
 import { ada, ScriptedPort, startReq, stack } from "./stack";
 
 const waitUntil = async (check: () => Promise<boolean>) => {
@@ -804,11 +805,25 @@ describe("a thread that has stopped gives its sandbox back, and a lost one is ma
 		expect(await wakesOf(none.threadId)).toEqual([expect.objectContaining({ dedupe_key: `coding:${none.threadId}:early-${n}`, payload: expect.objectContaining({ outcome: "failed", summary: expect.stringContaining("no_backend") }) })]);
 
 		const bad = await s.forge.start(ada, startReq(`early-${++n}`, { harness: "codex" }));
-		const wc = s.worker({ turns: { codex: new ScriptedPort([]) }, prepareWorkspace: async () => void (() => { throw new Error("git clone failed: 128"); })() });
+		const wc = s.worker({
+			turns: { codex: new ScriptedPort([]) },
+			prepareWorkspace: async (t) => {
+				throw new CheckoutError({ stage: "local_write", code: "disk_full", message: "No space left on device", repo: "acme/app", threadId: t.threadId, device: "local/default", retryable: false, correlationId: "corr-disk-1" });
+			},
+		});
 		await wc.step(bad.threadId);
 		const failed = (await s.store.get(bad.threadId))!;
 		expect(failed).toMatchObject({ state: "failed", stateReason: "checkout_failed", workspaceRef: null });
-		expect(await wakesOf(bad.threadId)).toHaveLength(1);
+		// The persisted detail says what failed, where and why, and the structured event keeps
+		// the same facts after the workspace itself is gone.
+		expect(failed.stateDetail).toContain("disk_full");
+		expect(failed.stateDetail).toContain("No space left on device");
+		expect(failed.stateDetail).toContain("writing the checkout to disk");
+		expect(failed.stateDetail).toContain("reference corr-disk-1");
+		const checkoutEvents = (await s.pool.query("select data from pim_forge.forge_events where thread_id = $1 and kind = 'workspace.checkout_failed'", [bad.threadId])).rows;
+		expect(checkoutEvents).toHaveLength(1);
+		expect(checkoutEvents[0].data).toMatchObject({ stage: "local_write", code: "disk_full", retryable: false, repo: "acme/app", correlationId: "corr-disk-1" });
+		expect(await wakesOf(bad.threadId)).toEqual([expect.objectContaining({ payload: expect.objectContaining({ summary: expect.stringContaining("disk_full") }) })]);
 		// Nothing of it is left to pin: the slot is free and the sandbox is gone.
 		expect(await s.scheduler.slots("default")).not.toContain(bad.threadId);
 		expect(s.sandboxes.list().filter((tag) => tag === bad.threadId)).toEqual([]);

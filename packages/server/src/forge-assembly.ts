@@ -169,7 +169,12 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 
 	// The git host: the GitHub App (public repositories are read without it) and Gitea once its OAuth application is set up.
 	const aliased = { ...env, PIM_GITHUB_APP_PRIVATE_KEY: env.PIM_GITHUB_APP_PRIVATE_KEY ?? env.PIM_GITHUB_PRIVATE_KEY };
-	const providers: GitProvider[] = [new GitHubProvider(githubAppStatus(aliased).configured ? new GitHubApp(githubAppConfig(aliased)) : null)];
+	const appStatus = githubAppStatus(aliased);
+	// A half-set App (an ID without a usable key, or the reverse) must not fail silently into
+	// anonymous-only reads, where every private clone fails at the host instead: say which
+	// variable is wrong (never its value) once, at startup.
+	if (!appStatus.configured && appStatus.problem) console.warn(JSON.stringify({ event: "pim.forge.github_app_not_configured", problem: appStatus.problem }));
+	const providers: GitProvider[] = [new GitHubProvider(appStatus.configured ? new GitHubApp(githubAppConfig(aliased)) : null)];
 	const giteaOauth = giteaConfig(env);
 	const gitea = crypto && giteaOauth && publicUrl ? new GiteaConnection(db, crypto, { ...giteaOauth, redirectUri: `${publicUrl.replace(/\/$/, "")}/api/coding/gitea/callback` }) : null;
 	if (gitea && giteaOauth) {
@@ -177,7 +182,7 @@ export function assembleForge(db: ForgeDb, objects: ObjectStore, env: Env, crypt
 		providers.push(new GiteaProvider({ id: GITEA_INSTANCE_ID, kind: "gitea", baseUrl: giteaOauth.baseUrl, label: "Gitea" }, viaForge as never));
 	}
 	const registry = new ProviderRegistry(providers);
-	const hostConfigured = githubAppStatus(aliased).configured || gitea !== null;
+	const hostConfigured = appStatus.configured || gitea !== null;
 	const providerDeps = { registry, ...(compute ? { compute } : {}) };
 	const git: GitHost = overrides.git ?? (hostConfigured ? new ProviderGitHost(providerDeps) : unavailable("configure the GitHub App or Gitea"));
 	const gitUpstream: GitUpstream = overrides.gitUpstream ?? providerUpstream(providerDeps);

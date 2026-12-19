@@ -1,5 +1,5 @@
-// The helper holds only a bounded broker grant: it reads the repository, pushes the thread's own branch and asks for its pull request. It never prints diagnostics
-// from the broker or puts a credential in an argument or environment variable.
+// The helper holds only a bounded broker grant: it reads the repository, pushes the thread's own branch and asks for its pull request. In diagnostic mode it
+// prints only the broker's bounded, credential-free diagnostic for this workspace's last failure, on request after a failed clone. It never puts a credential in an argument or environment variable.
 export const WORKSPACE_GIT_AUTH_DIR = "/workspace/.config/pim/git";
 
 /** Where the helper and its grant are in a workspace whose files are under `root`. */
@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 // A real filesystem path, not a URL pathname: a workspace root with a space or quote is percent-encoded in the latter, and the renewed grant must land beside this helper.
 const statePath = fileURLToPath(new URL("./credential.json", import.meta.url));
 const mode = process.argv[2];
-if (mode !== "get" && mode !== "pull-request") process.exit(0);
+if (mode !== "get" && mode !== "pull-request" && mode !== "diagnostic") process.exit(0);
 // POST to the broker, through the workspace's HTTP proxy when there is one. Node 22 fetch ignores proxy
 // variables, so HTTPS is tunneled explicitly and the broker header stays inside TLS.
 // Resolves with the body of a 200 answer; rejects with the status and, from a JSON answer, the broker's own error text.
@@ -109,6 +109,14 @@ if (mode === "get") {
   // Git reports authentication failure. Never echo a response, token, or exception.
   process.exitCode = 0;
  }
+} else if (mode === "diagnostic") {
+ // After a failed clone, prints the broker's bounded diagnostic for this workspace's own last
+ // failure and nothing else. Any failure here prints nothing: the clone's own error stands.
+ try {
+  const since = Number(process.argv[4]) || 0;
+  const answer = JSON.parse(await post(state.url, "/diagnostic", await renew(state), since > 0 ? { since } : undefined));
+  if (answer && typeof answer.diagnostic === "object" && answer.diagnostic !== null) process.stdout.write(JSON.stringify(answer.diagnostic).slice(0, 4096));
+ } catch {}
 } else {
  // Opens the pull request for this thread's own pushed branch. The broker decides the branch and base; only a title and a description are sent.
  try {

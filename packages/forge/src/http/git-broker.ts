@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { MAX_FETCH_RESPONSE_BYTES, MAX_UPLOAD_REQUEST_BYTES, askWithRetries } from "@pim/coding/git-broker/routes";
 import { GitBrokerError, isReceivePackAuthProbe, parseReceivePackRequest, readRequestBytesCapped } from "@pim/coding/git-broker/broker";
+import { codeForStatus, type CheckoutDiagnostic, type CheckoutStage, diagnosticFromError, retryableForStatus, sanitizeDiagnosticText, stageLabel, validateDiagnostic } from "../checkout-diagnostics";
 import { type Row } from "../db";
 import { type ForgeStore, ownBranch } from "../store";
 import { ForgeError } from "../errors";
@@ -45,28 +46,77 @@ export function pushCommands(body: Uint8Array): { old: string; next: string; ref
 const FORWARD_REQ = ["content-type", "content-encoding", "accept", "accept-encoding", "git-protocol"];
 const FORWARD_RES = ["content-type", "cache-control", "content-encoding", "retry-after"];
 
+/** The stage a broker route belongs to, so a failure says whether credentials, the host's advertisement or its pack transfer failed. */
+const stageOf = (rest: string): CheckoutStage => (rest === "credential" ? "credentials" : rest === "info/refs" ? "advertisement" : rest === "git-upload-pack" || rest === "git-receive-pack" ? "pack" : "broker");
+
 export function gitBroker(d: GitBrokerDeps): Handler {
 	const doFetch = d.fetch ?? fetch;
+	// The last failure per thread, so a workspace that has just failed a clone can ask what the
+	// broker actually saw: git's own client prints only the HTTP status, so without this the
+	// informative answer the broker gave a failing clone would be thrown away unread. It is
+	// kept as a thread event in the store, keyed by when it happened, so a rebuilt handler or
+	// a restarted process answers the same probe, and a probe only ever accepts a diagnostic
+	// recorded during its own attempt. Without a store it falls back to bounded memory.
+	const recentErrors = new Map<string, CheckoutDiagnostic>();
+	const recordDiagnostic = async (diagnostic: CheckoutDiagnostic): Promise<void> => {
+		if (!diagnostic.threadId) return;
+		const stamped = { ...diagnostic, at: diagnostic.at ?? Date.now() };
+		if (d.store) {
+			try {
+				await d.store.locked(diagnostic.threadId, async (q) => void (await d.store!.appendEvent(q, diagnostic.threadId!, { kind: "git.broker_diagnostic", data: { ...stamped } })));
+				return;
+			} catch {}
+		}
+		recentErrors.delete(diagnostic.threadId);
+		recentErrors.set(diagnostic.threadId, stamped);
+		while (recentErrors.size > 512) recentErrors.delete(recentErrors.keys().next().value as string);
+	};
+	const readDiagnostic = async (threadId: string, since: number): Promise<CheckoutDiagnostic | null> => {
+		if (d.store) {
+			try {
+				const rows = await d.store.events(threadId, { kind: "git.broker_diagnostic", tail: 20 });
+				for (let i = rows.length - 1; i >= 0; i--) {
+					const diagnostic = validateDiagnostic(rows[i]!.data);
+					if (diagnostic && (diagnostic.at ?? 0) >= since) return diagnostic;
+				}
+				return null;
+			} catch {}
+		}
+		const diagnostic = recentErrors.get(threadId);
+		return diagnostic && (diagnostic.at ?? 0) >= since ? diagnostic : null;
+	};
+	const noteError = recordDiagnostic;
 	return async (req) => {
 		const url = new URL(req.url);
 		const m = match("/api/coding/git/:owner/:repo/*", url.pathname);
 		if (!m || !String(m.repo).endsWith(".git")) return null;
 		const repo = `${m.owner}/${String(m.repo).slice(0, -4)}`;
 		const rest = m["*"] as string;
+		let who: { threadId: string; ownerId: string } | undefined;
 		try {
 			const token = tokenOf(req);
 			if (!token) return new Response("Authentication required", { status: 401, headers: { "www-authenticate": 'Basic realm="Pim"' } });
 			// The workspace's credential helper trades its grant for a fresh one.
 			if (rest === "credential" && req.method === "POST") {
-				await d.credentials.verifyGit(token, { repo, op: "fetch" });
+				who = await d.credentials.verifyGit(token, { repo, op: "fetch" });
 				return json(200, { token: await d.credentials.refreshGit(token) });
+			}
+			// After a failed clone the workspace's helper asks what the broker last recorded for
+			// this very thread; nothing is probed on the way to a successful clone.
+			if (rest === "diagnostic" && req.method === "POST") {
+				who = await d.credentials.verifyGit(token, { repo, op: "fetch" });
+				let since = 0;
+				try {
+					const body = JSON.parse(await req.text()) as { since?: unknown };
+					if (typeof body?.since === "number" && Number.isFinite(body.since)) since = body.since;
+				} catch {}
+				return json(200, { diagnostic: await readDiagnostic(who.threadId, since) });
 			}
 			// The workspace asks for the pull request of its own thread's branch; nothing here merges.
 			if (rest === "pull-request" && req.method === "POST") return await pullRequest(d, req, repo, token);
 			const service = url.searchParams.get("service");
 			let target: string;
 			let op: "read" | "write";
-			let who: { threadId: string; ownerId: string };
 			if (rest === "info/refs" && req.method === "GET" && (service === "git-upload-pack" || service === "git-receive-pack")) {
 				op = service === "git-receive-pack" ? "write" : "read";
 				who = await d.credentials.verifyGit(token, { repo, op: op === "write" ? "advertise-push" : "fetch" });
@@ -79,7 +129,7 @@ export function gitBroker(d: GitBrokerDeps): Handler {
 				if (Number(req.headers.get("content-length") ?? 0) > (d.maxRequestBytes ?? MAX_UPLOAD_REQUEST_BYTES)) return json(413, { error: "The request is too big", code: "push_refused" });
 			} else if (rest === "git-receive-pack" && req.method === "POST") {
 				op = "write";
-				return await receive(d, doFetch, req, repo, token);
+				return await receive(d, doFetch, req, repo, token, (w) => (who = w), noteError);
 			} else return json(404, { error: "No such git route", code: "not_found" });
 			// A fetch's negotiation body is read capped while it arrives, never whole first.
 			let sent: Uint8Array | undefined;
@@ -91,17 +141,39 @@ export function gitBroker(d: GitBrokerDeps): Handler {
 					throw e;
 				}
 			}
-			return await proxy(d, doFetch, req, (await storeOf(d, who.ownerId).get(who.threadId))!.repo, op, target, sent);
+			return await proxy(d, doFetch, req, (await storeOf(d, who!.ownerId).get(who!.threadId))!.repo, op, target, sent, { repo, threadId: who!.threadId, note: noteError });
 		} catch (e) {
 			// A refusal from git's side reads best as a plain status: the sandbox's git prints it.
-			const r = errorResponse(e);
-			return new Response(await r.text(), { status: r.status === 500 ? 502 : r.status, headers: { "content-type": "application/json" } });
+			// The body still carries the bounded diagnostic (stage, repository, correlation
+			// reference) for the workspace's probe and for the logs, never the error's own text
+			// when it was not ours to show.
+			const carriedId = (e as { diagnostic?: { correlationId?: unknown } } | null)?.diagnostic?.correlationId;
+			const correlationId = typeof carriedId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(carriedId) ? carriedId : randomUUID();
+			const stage = stageOf(rest);
+			const diagnostic = diagnosticFromError(e, { stage, repo, threadId: who?.threadId, correlationId });
+			await noteError(diagnostic);
+			const r = errorResponse(e, { stage, repo, correlationId });
+			const status = r.status === 500 ? 502 : r.status;
+			// Routine refusals (a push to main, a dead grant) are answered and recorded above
+			// without a log line; a server-side failure is logged in structured form, and an
+			// unknown one has just been logged by errorResponse under the same reference.
+			if (status >= 500 && diagnostic.code !== "internal") console.warn(JSON.stringify({ event: "pim.forge.git_broker_error", correlationId, stage: diagnostic.stage, code: diagnostic.code, repo, threadId: who?.threadId ?? null, upstreamStatus: diagnostic.upstreamStatus ?? null, retryable: diagnostic.retryable }));
+			return new Response(await r.text(), { status, headers: { "content-type": "application/json" } });
 		}
 	};
 }
 
-async function proxy(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, repoUrl: string, op: "read" | "write", target: string, body: Uint8Array | undefined): Promise<Response> {
-	const up = await d.upstream(repoUrl, op);
+async function proxy(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, repoUrl: string, op: "read" | "write", target: string, body: Uint8Array | undefined, note?: { repo: string; threadId: string; note: (diagnostic: CheckoutDiagnostic) => void | Promise<void> }): Promise<Response> {
+	// Resolving the upstream remote resolves its credential first, so a failure there is a
+	// credential-acquisition failure whatever route it surfaced on: stamp its diagnostic with
+	// that stage (and its own correlation reference) before it reaches the handler's catch.
+	let up: Awaited<ReturnType<NonNullable<GitBrokerDeps["upstream"]>>>;
+	try {
+		up = await d.upstream(repoUrl, op);
+	} catch (e) {
+		if (e && typeof e === "object") (e as { diagnostic?: CheckoutDiagnostic }).diagnostic = diagnosticFromError(e, { stage: "credentials", repo: note?.repo, threadId: note?.threadId, correlationId: randomUUID() });
+		throw e;
+	}
 	const headers = new Headers();
 	for (const h of FORWARD_REQ) if (req.headers.get(h)) headers.set(h, req.headers.get(h)!);
 	if (up.authorization) headers.set("authorization", up.authorization);
@@ -110,6 +182,33 @@ async function proxy(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, repo
 	const res = op === "read" ? (await askWithRetries(d, ask)).answer : await ask();
 	const out = new Headers();
 	for (const h of FORWARD_RES) if (res.headers.get(h)) out.set(h, res.headers.get(h)!);
+	// A host refusal is answered here, in a bounded diagnostic body, rather than passed on
+	// unread: git prints only the status either way, and the workspace's probe (and the logs)
+	// keep the stage, the status and a correlation reference instead of an upstream body that
+	// was never ours to show. A 200 in the wrong shape is the same failure wearing success.
+	const stage: CheckoutStage = target.startsWith("info/refs") ? "advertisement" : "pack";
+	const expected = target.startsWith("info/refs") ? "advertisement" : target.startsWith("git-upload-pack") ? "git-upload-pack-result" : "git-receive-pack-result";
+	const wrongShape = res.status === 200 && !(res.headers.get("content-type") ?? "").toLowerCase().includes(expected);
+	if (res.status !== 200 || wrongShape) {
+		const status = wrongShape ? 502 : res.status;
+		const correlationId = randomUUID();
+		const host = sanitizeDiagnosticText(URL.parse(up.url)?.hostname ?? "the git host", 64);
+		const diagnostic: CheckoutDiagnostic = {
+			stage,
+			code: wrongShape ? "upstream_unexpected_response" : codeForStatus(status),
+			message: wrongShape ? `The git host (${host}) answered HTTP 200 in an unexpected shape during ${stageLabel(stage)}` : `The git host (${host}) answered HTTP ${status} during ${stageLabel(stage)}`,
+			repo: note?.repo,
+			threadId: note?.threadId,
+			retryable: wrongShape ? true : retryableForStatus(status),
+			upstreamStatus: wrongShape ? undefined : status,
+			correlationId,
+		};
+		await note?.note(diagnostic);
+		console.warn(JSON.stringify({ event: "pim.forge.git_broker_error", correlationId, stage, code: diagnostic.code, repo: note?.repo ?? null, threadId: note?.threadId ?? null, upstreamStatus: diagnostic.upstreamStatus ?? null, retryable: diagnostic.retryable }));
+		await res.body?.cancel().catch(() => {});
+		const retryAfter = res.headers.get("retry-after");
+		return json(status, { error: diagnostic.message, code: diagnostic.code, stage, repo: note?.repo, correlationId, upstreamStatus: diagnostic.upstreamStatus, retryable: diagnostic.retryable }, retryAfter ? { "Retry-After": retryAfter } : {});
+	}
 	if (op !== "read" || !res.body) return new Response(res.body, { status: res.status, headers: out });
 	// What the host answers is passed on up to a limit: a repository larger than that is cut off, which git reports.
 	const max = d.maxResponseBytes ?? MAX_FETCH_RESPONSE_BYTES;
@@ -146,13 +245,13 @@ async function pullRequest(d: GitBrokerDeps, req: Request, repo: string, token: 
 	return json(200, { url: pr.url, number: pr.number, title: pr.title, base: pr.base, head: pr.head });
 }
 
-async function receive(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, repo: string, token: string): Promise<Response> {
+async function receive(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, repo: string, token: string, onWho?: (who: { threadId: string; ownerId: string }) => void, note?: (diagnostic: CheckoutDiagnostic) => void | Promise<void>): Promise<Response> {
 	if (req.headers.get("content-type") !== "application/x-git-receive-pack-request" || req.headers.has("content-encoding")) throw new ForgeError("invalid", "The broker takes uncompressed git receive-pack requests only");
 	const max = d.maxPushBytes ?? MAX_PUSH_BYTES;
 	if (Number(req.headers.get("content-length") ?? 0) > max) return json(413, { error: "The push is too big", code: "push_refused" });
 	// Authenticate against the live thread before any costly body is consumed: this checks the
 	// credential is a push credential for this repository (live, unrevoked, unsuspended).
-	await d.credentials.verifyGit(token, { repo, op: "advertise-push" });
+	onWho?.(await d.credentials.verifyGit(token, { repo, op: "advertise-push" }));
 	// The body is read capped while it arrives, so a chunked push past the limit is refused
 	// without ever being held whole.
 	let body: Uint8Array;
@@ -186,7 +285,7 @@ async function receive(d: GitBrokerDeps, doFetch: typeof fetch, req: Request, re
 		return { thread, who };
 	};
 	const { thread, who } = await authorize();
-	const send = (b: Uint8Array) => proxy(d, doFetch, new Request(req.url, { method: "POST", headers: req.headers }), thread.repo, "write", "git-receive-pack", b);
+	const send = (b: Uint8Array) => proxy(d, doFetch, new Request(req.url, { method: "POST", headers: req.headers }), thread.repo, "write", "git-receive-pack", b, note ? { repo, threadId: thread.threadId, note } : undefined);
 	let answer: Uint8Array;
 	let status = 200;
 	let contentType = "application/x-git-receive-pack-result";

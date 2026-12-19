@@ -2,6 +2,7 @@
 
 mod app;
 mod keys;
+mod outpost;
 mod prefs;
 mod scenes;
 mod state;
@@ -32,6 +33,8 @@ fn main() {
     app.init(move || {
         let mut pim = Pim::new(dir, store);
         pim.handle = Some(handle);
+        // A headless run never starts an Outpost: it must not connect, touch the Keychain or run anything.
+        pim.outpost.enabled = !headless;
         pim.start();
         pim
     })

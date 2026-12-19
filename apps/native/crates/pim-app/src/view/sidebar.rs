@@ -22,6 +22,7 @@ pub fn sidebar(s: &Pim, t: &Tokens) -> El {
         .fill(t.sidebar)
         .child(top(s, t))
         .child(nav(s, t))
+        .child(col().w_full().px(8.0).pt(2.0).child(crate::view::outpost::badge_row(s, t, s.nav == Nav::Outpost)))
         .child(el().h(8.0))
         .child(lists(s, t))
         .child(footer(s, t))

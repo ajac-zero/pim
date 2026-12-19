@@ -15,6 +15,7 @@ use pim_client::view::{ChatView, SidebarState};
 use pim_client::{Client, Engine, Error, Event};
 use rune::{AppHandle, TextEdit, Tx};
 
+use crate::outpost::OutpostPanel;
 use crate::prefs::Prefs;
 use crate::theme::{Appearance, Tokens};
 use crate::ui_host::{UiAction, UiHost};
@@ -172,6 +173,8 @@ pub struct Pim {
     pub canvas_open: bool,
     pub canvas: Canvas,
     pub outposts: Loadable<Vec<Outpost>>,
+    /// This computer as an Outpost: its engine and the last picture of it.
+    pub outpost: OutpostPanel,
     pub coding: Loadable<Vec<CodingThread>>,
     pub ui: UiHost,
     /// A line shown over the window for a moment: what failed, or what was copied.
@@ -233,6 +236,7 @@ impl Pim {
             ui_seen: Default::default(),
             canvas: Canvas { dir: FILES_ROOT.to_string(), entries: Loadable::default(), file: None },
             outposts: Loadable::default(),
+            outpost: OutpostPanel::new(),
             coding: Loadable::default(),
             ui: UiHost::new(),
             notice: None,
@@ -271,6 +275,8 @@ impl Pim {
             Some(creds) => self.connect(creds),
             None => self.phase = Phase::SignedOut,
         }
+        // This computer's Outpost has a credential of its own: it connects at launch whether or not the person is signed in.
+        self.init_outpost();
     }
 
     /// Opens the live connection for these credentials and loads what the window needs.

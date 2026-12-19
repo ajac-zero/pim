@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 pim-client = { path = "../pim-client" }
+pim-outpost = { path = "../pim-outpost" }
 rune = { workspace = true }
 rune-kit = { workspace = true }
 openui-rune = { workspace = true }
@@ -23,3 +24,4 @@ url = "2"
 
 [dev-dependencies]
 tempfile = "3"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

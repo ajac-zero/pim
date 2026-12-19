@@ -50,7 +50,7 @@ import {
   openCanvasTab,
   parseComputerAppTab,
 } from "~/lib/canvas";
-import { previewOf } from "~/lib/files";
+import { ownedImageUrl, previewOf } from "~/lib/files";
 import { type Agent, FILES_ROOT, fileContentUrl } from "~/lib/pim-api";
 import { terminalOfHref, terminalSearch } from "~/lib/pimos-links";
 import { agentsQuery, sessionsQuery } from "~/lib/queries";
@@ -640,18 +640,12 @@ const untrustedComponents = {
 
 /**
  * Where the app loads an image of an agent's message from, or null when it
- * isn't Pim's own: a kept copy, or an image file in the person's workspace,
- * which the agent names by its path.
+ * isn't Pim's own: a kept copy, or a canonical image file in the person's
+ * workspace, which the agent names by its path (`ownedImageUrl`, shared with
+ * the gallery and cards a reply draws).
  */
 function ownImage(src: string): string | null {
-  if (OWN_IMAGE.test(src)) return src;
-  if (!src.startsWith(`${FILES_ROOT}/`)) return null;
-  try {
-    const path = decodeURIComponent(src);
-    return previewOf(path).kind === "image" ? fileContentUrl(path) : null;
-  } catch {
-    return null;
-  }
+  return ownedImageUrl(src);
 }
 
 /** Where the app loads a video file in the person's workspace from, which the agent names by its path; null for anything else. */

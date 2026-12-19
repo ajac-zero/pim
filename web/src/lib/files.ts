@@ -1,5 +1,5 @@
 import type { BundledLanguage } from "shiki";
-import { FILES_ROOT } from "~/lib/pim-api";
+import { FILES_ROOT, fileContentUrl } from "~/lib/pim-api";
 
 /** The folder a file or folder is in; the root has none. */
 export function parentOf(path: string): string | null {
@@ -84,4 +84,36 @@ export function previewOf(name: string): FilePreview {
   if (language) return { kind: "code", language };
   if (PLAIN.has(extension) || extension === "") return { kind: "text" };
   return { kind: "none" };
+}
+
+/** Where Pim serves the copies it keeps of an image: a person's sent image, and the copy Pim kept of an image a reply showed by a web address. */
+const KEPT_IMAGE = /^\/api\/images\/[\w-]+$/;
+
+/**
+ * Where the app loads an image an agent named from, or null when it isn't Pim's own: a kept copy, or a
+ * canonical image file in the person's workspace (`/workspace/...`), loaded through Pim's file address,
+ * which serves only the signed-in person's files and guesses no other store. Written any other way — an
+ * address from elsewhere, a query, a path that leaves its folder or names no image file — it loads nothing.
+ */
+export function ownedImageUrl(address: string): string | null {
+  if (KEPT_IMAGE.test(address)) return address;
+  if (!address.startsWith(`${FILES_ROOT}/`)) return null;
+  let path: string;
+  try {
+    path = decodeURIComponent(address);
+  } catch {
+    return null;
+  }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: a path holding a control character, a query or an escape is not one Pim serves.
+  if (/[?#\\\u0000-\u001f\u007f-\u009f]/.test(path)) return null;
+  const parts = path.split("/");
+  if (
+    parts.length < 3 ||
+    parts.some(
+      (part, index) =>
+        index >= 2 && (part === "" || part === "." || part === ".."),
+    )
+  )
+    return null;
+  return previewOf(path).kind === "image" ? fileContentUrl(path) : null;
 }

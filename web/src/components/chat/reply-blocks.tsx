@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { useTheme } from "~/components/theme";
+import { ownedImageUrl } from "~/lib/files";
 import { cn } from "~/lib/utils";
 import { FileVideo, Video, videoFileAddress, youtubeId } from "./video-block";
 
@@ -20,9 +21,12 @@ import { FileVideo, Video, videoFileAddress, youtubeId } from "./video-block";
  * diagram, drawn in a sandboxed frame. Pim keeps copies of the images a reply
  * shows when the answer is complete and writes their own addresses
  * (`/api/images/<id>`) into it; a chat from before that has each image's
- * address on the web mapped to its copy by the send's result. Only those
- * copies are ever loaded: an address from the web in a reply that is still
- * arriving, or that Pim didn't keep, is a placeholder, or unavailable.
+ * address on the web mapped to its copy by the send's result. An image file
+ * in the person's files, named by its `/workspace/...` path, loads from
+ * there, as a Markdown image does, whether the reply is still arriving or
+ * kept. Only Pim's own copies and files are ever loaded: an address from
+ * the web in a reply that is still arriving, or that Pim didn't keep, is a
+ * placeholder, or unavailable.
  */
 
 /** Something a block shows, as the agent wrote it. */
@@ -86,16 +90,13 @@ export function ReplyImages({
   );
 }
 
-/** Where Pim serves the copies it keeps of a reply's images. */
-const OWN_IMAGE = /^\/api\/images\/[\w-]+$/;
-
-/** An image's copy: the one the send's result maps it to (a chat from before replies were plain text), or itself when it is one Pim keeps. Never an address from elsewhere. */
+/** An image's own address: the copy the send's result maps it to (a chat from before replies were plain text), or Pim's own address for it itself — a kept copy, or a canonical image file in the person's workspace (`ownedImageUrl`, as a Markdown image resolves). Never an address from elsewhere. */
 function copyOf(
   images: ReplyContext["images"],
   address: string | undefined,
 ): string | undefined {
   if (address === undefined) return undefined;
-  return images?.[address] ?? (OWN_IMAGE.test(address) ? address : undefined);
+  return images?.[address] ?? ownedImageUrl(address) ?? undefined;
 }
 
 /** Where each image's copy is, from a `send_to_user` result of a chat from before replies were plain text. */

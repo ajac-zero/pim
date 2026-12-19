@@ -334,6 +334,18 @@ describe("an agent's Markdown", () => {
     expect(url.searchParams.has("outpost")).toBe(false);
     expect(shown).toContain("[notes]");
     expect(shown).toContain("[etc]");
+    // A workspace address that isn't canonical (it leaves its folder, however
+    // it's spelled) loads nothing, as the alt text it falls back to says.
+    const escaped = renderToStaticMarkup(
+      <Markdown text="![one](/workspace/%2e%2e/secret.png) ![two](/workspace/../secret.png) ![three](/workspace/a.png?x=1)" />,
+    );
+    expect(elements(escaped).some((element) => element.tag === "img")).toBe(
+      false,
+    );
+    expect(escaped).toContain("[one]");
+    expect(escaped).toContain("[two]");
+    expect(escaped).toContain("[three]");
+    expect(escaped).not.toContain("secret.png");
   });
 
   it("plays video files in the workspace, with controls and never by themselves", () => {
@@ -420,6 +432,92 @@ describe("an agent's Markdown", () => {
       </ReplyImages>,
     );
     expect(pending).not.toContain("Image unavailable");
+  });
+
+  it("draws workspace image files in a gallery and in cards, from the empty copies map of a kept reply", () => {
+    const compare = "/workspace/Websrc/_raptor6_latest/v6_tex_compare.png";
+    const closeups = "/workspace/Websrc/_raptor6_latest/v6_tex_closeups.png";
+    const text = `\`\`\`gallery\n${JSON.stringify([
+      { image: compare, caption: "Compare" },
+      { image: closeups, caption: "Closeups" },
+    ])}\n\`\`\`\n\n\`\`\`cards\n${JSON.stringify([
+      { title: "Compare card", image: compare },
+    ])}\n\`\`\``;
+    const html = renderToStaticMarkup(
+      <ReplyImages images={{}} streaming={false}>
+        <Markdown text={text} />
+      </ReplyImages>,
+    );
+    const sources = elements(html).flatMap((element) =>
+      element.tag === "img"
+        ? element.attributes.filter((a) => a.name === "src").map((a) => a.value)
+        : [],
+    );
+    const paths = sources.map((src) =>
+      new URL(src, "https://pim.example").searchParams.get("path"),
+    );
+    expect(paths).toEqual([compare, closeups, compare]);
+    expect(
+      sources.every((src) => src.startsWith("/api/files/content?path=")),
+    ).toBe(true);
+    expect(html).toContain("Compare");
+    expect(html).toContain("Closeups");
+    expect(html).not.toContain("Image unavailable");
+  });
+
+  it("draws a workspace gallery image while the reply is still arriving, without waiting for copies that never come for it", () => {
+    const image = "/workspace/Websrc/_raptor6_latest/v6_tex_compare.png";
+    const text = `\`\`\`gallery\n${JSON.stringify([
+      { image, caption: "Compare" },
+      { image: "https://x.example/a.gif", caption: "Theirs" },
+    ])}\n\`\`\`\n\n\`\`\`cards\n${JSON.stringify([
+      { title: "Compare card", image },
+    ])}\n\`\`\``;
+    const html = renderToStaticMarkup(
+      <ReplyImages images={null} streaming>
+        <Markdown text={text} streaming />
+      </ReplyImages>,
+    );
+    const sources = elements(html).flatMap((element) =>
+      element.tag === "img"
+        ? element.attributes.filter((a) => a.name === "src").map((a) => a.value)
+        : [],
+    );
+    expect(
+      sources.map((src) =>
+        new URL(src, "https://pim.example").searchParams.get("path"),
+      ),
+    ).toEqual([image, image]);
+    expect(html).not.toContain("Image unavailable");
+    expect(html).not.toContain("x.example");
+  });
+
+  it("draws no workspace file that isn't a canonical image path in a gallery or cards, and no address from elsewhere", () => {
+    const bad = [
+      "/workspace/notes.md",
+      "/workspace/drawing.svg",
+      "/workspace/%2e%2e/secret.png",
+      "/workspace/../secret.png",
+      "/workspace/a.png?x=1",
+      "/workspace//a.png",
+      "/api/images/abc?x=1",
+      "https://x.example/a.gif",
+    ];
+    const text = `\`\`\`gallery\n${JSON.stringify(
+      bad.map((image, index) => ({ image, caption: `Bad ${index}` })),
+    )}\n\`\`\`\n\n\`\`\`cards\n${JSON.stringify(
+      bad.map((image, index) => ({ title: `Bad ${index}`, image })),
+    )}\n\`\`\``;
+    const html = renderToStaticMarkup(
+      <ReplyImages images={{}} streaming={false}>
+        <Markdown text={text} />
+      </ReplyImages>,
+    );
+    expect(elements(html).some((element) => element.tag === "img")).toBe(false);
+    expect(html).toContain("Image unavailable");
+    expect(html).not.toContain("secret.png");
+    expect(html).not.toContain("x.example/a.gif");
+    expect(html).toContain("Bad 0");
   });
 
   it("draws the copies Pim wrote into a reply's cards and gallery, and never an address from elsewhere, whether the reply is still arriving or kept", () => {

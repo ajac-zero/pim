@@ -1,7 +1,8 @@
 /**
  * What Pim knows of a reply's Markdown besides its ```ui blocks, ported from v1 (`src/extensions/messaging.ts`): the fenced blocks the web app draws itself, `cards` (things the agent found, as rows
  * with their images), `gallery` (images in a grid) and `videos` (YouTube videos and video files that play in the chat once the person chooses), each a JSON array of items; the images a reply
- * shows, which must have come from a tool's result in the chat, and the addresses of the copies Pim keeps of them (`rewriteImages`), so a reply never loads from a third party.
+ * shows by a web address, which must have come from a tool's result in the chat, and the addresses of the copies Pim keeps of them (`rewriteImages`), so a reply never loads from a third party; an
+ * image in the person's files stays by its `/workspace/...` path, which Pim serves only to that person.
  * It also reads which ```ui blocks a message holds, for `ui_state` and the route that keeps a block's state.
  */
 import { createHash } from "node:crypto";
@@ -61,6 +62,30 @@ export type ReplyBlock = { kind: ReplyKind; items: ReplyItem[] };
 /** A block's fence, alone on its lines. */
 const BLOCK = /^```(cards|gallery|videos)[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm;
 const WEB_ADDRESS = /^https?:\/\/\S+$/i;
+/** Where Pim serves the copies it keeps of a reply's images. */
+const KEPT_IMAGE = /^\/api\/images\/[\w-]+$/;
+/** The image files the web app draws from a person's files, by extension, as its file previews decide. */
+const WORKSPACE_IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "avif"]);
+
+/**
+ * Whether an address is a canonical image file in the person's files: `/workspace/...` with no query or
+ * escape, no empty or dot segments however they are spelled, and an image extension. Serving it is scoped
+ * to the person, so no tool need have given it; anything else is not Pim's own to keep.
+ */
+export function isWorkspaceImage(address: string): boolean {
+	if (!address.startsWith("/workspace/")) return false;
+	let path: string;
+	try {
+		path = decodeURIComponent(address);
+	} catch {
+		return false;
+	}
+	if (/[?#\\\u0000-\u001f\u007f-\u009f]/.test(path)) return false;
+	const parts = path.split("/");
+	if (parts.length < 3 || parts[1] !== "workspace" || parts.some((part, index) => index >= 2 && (part === "" || part === "." || part === ".."))) return false;
+	const dot = path.lastIndexOf(".");
+	return dot > 0 && WORKSPACE_IMAGE_EXTENSIONS.has(path.slice(dot + 1).toLowerCase());
+}
 /** How long each text field may be; the addresses are any length. */
 const TEXT_LIMITS: Record<string, number> = { title: 200, meta: 200, caption: 200, text: 1000 };
 
@@ -73,9 +98,10 @@ function readItem(kind: ReplyKind, value: unknown): ReplyItem | string {
 	if (item[required] === undefined) return `each item needs its ${required}`;
 	for (const [key, field] of Object.entries(item)) {
 		if (typeof field !== "string" || field.trim() === "") return `an item's ${key} must be text`;
+		if (key === "url" && !WEB_ADDRESS.test(field)) return "an item's url must be an http(s) address";
+		if (key === "image" && !WEB_ADDRESS.test(field) && !KEPT_IMAGE.test(field) && !isWorkspaceImage(field)) return "an item's image must be an http(s) address or a path in the person's files, such as /workspace/picture.png";
 		if (key === "url" || key === "image") {
-			if (!WEB_ADDRESS.test(field)) return `an item's ${key} must be an http(s) address`;
-			if (kind === "videos" && youtubeId(field) === null && !isVideoFile(field)) return "an item's url must be a YouTube watch, youtu.be or shorts address with a valid video id, or an https address of an .mp4, .webm, .m4v or .mov file";
+			if (kind === "videos" && key === "url" && youtubeId(field) === null && !isVideoFile(field)) return "an item's url must be a YouTube watch, youtu.be or shorts address with a valid video id, or an https address of an .mp4, .webm, .m4v or .mov file";
 		} else if (field.length > TEXT_LIMITS[key]!) return `an item's ${key} must be at most ${TEXT_LIMITS[key]} characters`;
 	}
 	return item as ReplyItem;
@@ -130,7 +156,7 @@ export const REPLY_BLOCKS_GUIDANCE =
 	"To show a video, such as an exercise demonstration, put a ```videos block: a JSON array of { url, title? } of YouTube watch, youtu.be or shorts addresses, or https addresses of .mp4, .webm, .m4v or .mov files, of real videos a tool's result gave you, never made up; it plays in the chat only when the person chooses, and other links stay ordinary Markdown links. " +
 	"To show a video file in the person's files, such as one you made or downloaded on their computer, write it as an image by its path, such as ![Demo](/workspace/demo.mp4); it plays in the chat. " +
 	"To draw a diagram, such as a flowchart, a sequence or a timeline, put a ```mermaid block of Mermaid source in it; the person sees it drawn. " +
-	"An image, in one of these blocks or written as Markdown, must be an address a tool's result in this chat gave you, such as a page's image from fetch_url, never one you made up: Pim shows a copy of it, and leaves out any other.";
+	"An image, in one of these blocks or written as Markdown, must be an address a tool's result in this chat gave you, such as a page's image from fetch_url, never one you made up, or a path in the person's files, such as /workspace/compare.png, for a file you made or found there: Pim shows a copy of the first and the file itself for the second, and leaves out any other.";
 
 /** The web addresses of the images a reply's Markdown shows outside code, and its ```cards and ```gallery blocks' items show, each once, in order. */
 export function imagesIn(message: string): string[] {
@@ -144,8 +170,9 @@ const IMAGE_BLOCK = /^```(cards|gallery)[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm;
 
 /**
  * A reply with each image it shows by a web address put at `resolve(address)`: Markdown images outside code, and the `image` of the items of its ```cards and ```gallery blocks. An image
- * `resolve` gives null for is left out: a Markdown image becomes its alt text, a card loses its picture, a gallery its item (and the block, with none left). Blocks that are not a JSON array of
- * objects are left as the agent wrote them, since the web app draws them as code.
+ * `resolve` gives null for is left out: a Markdown image becomes its alt text, a card loses its picture, a gallery its item (and the block, with none left). An image that is already Pim's own — a
+ * copy it keeps, or a canonical image file in the person's files — stays as written and is never put to `resolve`, since serving it needs no copy and is scoped to that person. Blocks that are not a
+ * JSON array of objects are left as the agent wrote them, since the web app draws them as code.
  */
 export function rewriteImages(message: string, resolve: (address: string) => string | null): string {
 	const blocks = message.replace(IMAGE_BLOCK, (fence, kind: string, body: string) => {
@@ -157,7 +184,13 @@ export function rewriteImages(message: string, resolve: (address: string) => str
 		}
 		if (!Array.isArray(items) || items.some((item) => typeof item !== "object" || item === null || Array.isArray(item))) return fence;
 		const kept = (items as Record<string, unknown>[]).flatMap((item) => {
-			if (typeof item.image !== "string" || !/^https?:\/\//i.test(item.image)) return [item];
+			if (typeof item.image !== "string") return [item];
+			// Already Pim's own: kept as written, and never copied, since a web address is the only kind a copy is made of.
+			if (KEPT_IMAGE.test(item.image) || isWorkspaceImage(item.image)) return [item];
+			if (!/^https?:\/\//i.test(item.image)) {
+				const { image: _, ...rest } = item;
+				return kind === "gallery" ? [] : [rest];
+			}
 			const copy = resolve(item.image);
 			if (copy !== null) return [{ ...item, image: copy }];
 			const { image: _, ...rest } = item;

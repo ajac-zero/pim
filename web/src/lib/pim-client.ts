@@ -1,5 +1,6 @@
 import type { AgentEvent } from "@earendil-works/pi-durable";
 import { useSyncExternalStore } from "react";
+import { rememberCanvasTab } from "~/lib/canvas";
 import { wipeV2Cache } from "~/lib/live-cache";
 import { type V2Chat, type V2Handlers, V2Link } from "~/lib/live-link";
 import { type MessageItem, messageText } from "~/lib/openresponses";
@@ -87,7 +88,7 @@ export type ClientHandlers = {
   /** Your computer was connected or removed, came online or went offline. */
   onComputer?: () => void;
   onSettings?: () => void;
-  /** PimOS asks to show something: an app in a browser tab, the computer's terminal or desktop, or a file of a chat other than the one on screen. */
+  /** PimOS asks to show something outside a chat's canvas: an app in a browser tab, the computer's terminal or desktop. Canvas opens never reach it: they go to the canvas of the chat they name, or are kept for that chat. */
   onPimOsOpen?: (open: PimOsOpen) => void;
   /** Pim v2: reads the sidebar's snapshot into the lists, and says where to follow it from. */
   loadSidebar?: V2Handlers["loadSidebar"];
@@ -192,6 +193,8 @@ export class PimClient {
   /** Who hears of each watched file, by its canonical path; Pim is asked to watch a file while someone does. */
   #files = new Map<string, Set<(change: FileChange) => void>>();
   #canvas = new Set<(request: CanvasRequest) => void>();
+  /** Canvas asks for the chat on screen that arrived before its canvas was listening, by session: delivered at once when one listens. */
+  #canvasWaiting = new Map<string, CanvasRequest[]>();
   handlers: ClientHandlers = {};
 
   constructor() {
@@ -318,6 +321,7 @@ export class PimClient {
     this.#remembered.clear();
     this.#warmed.clear();
     this.#pending.clear();
+    this.#canvasWaiting.clear();
     this.#v2?.clearCache();
     void wipeV2Cache();
     this.#stream = EMPTY_STREAM;
@@ -404,9 +408,38 @@ export class PimClient {
   /** Hears of what agents ask of the canvas of the chat on screen. Returns how to stop. */
   listenCanvas(listener: (request: CanvasRequest) => void) {
     this.#canvas.add(listener);
+    const session = this.#state.session;
+    const waiting = session ? this.#canvasWaiting.get(session) : undefined;
+    if (session && waiting?.length) {
+      this.#canvasWaiting.delete(session);
+      for (const request of waiting)
+        for (const current of [...this.#canvas]) current(request);
+    }
     return () => {
       this.#canvas.delete(listener);
     };
+  }
+
+  /**
+   * Gives an agent's canvas ask to the chat it names: live to its canvas when
+   * that chat is on screen and listening, kept for that chat when no canvas is
+   * listening for it yet (delivered when one listens, line included), and
+   * remembered under that chat when another chat is on screen. A background
+   * ask never switches the person's chat or touches the canvas on screen.
+   */
+  #deliverCanvas(session: string, request: CanvasRequest) {
+    if (session !== this.#state.session) {
+      // The remembered canvas names no line, so a kept file opens at its start.
+      if (request.type === "open") rememberCanvasTab(session, request.path);
+      return;
+    }
+    if (this.#canvas.size > 0) {
+      for (const listener of [...this.#canvas]) listener(request);
+      return;
+    }
+    const waiting = this.#canvasWaiting.get(session) ?? [];
+    waiting.push(request);
+    this.#canvasWaiting.set(session, waiting);
   }
 
   answerCanvas(request: string, answer: CanvasAnswer) {
@@ -760,32 +793,35 @@ export class PimClient {
       case "pimos_open": {
         const open = parsePimOsOpen(message);
         if (!open) return;
-        // A file or a computer app opens in the canvas of the chat on screen when it is the chat named, or none is; anywhere else it is the app's to take there.
         const action = pimOsAction(open);
-        if (
-          action.kind === "canvas" &&
-          this.#canvas.size > 0 &&
-          (!open.chatId || open.chatId === this.#state.session)
-        ) {
-          const request: CanvasRequest = { type: "open", path: action.tab };
-          for (const listener of [...this.#canvas]) listener(request);
+        if (action.kind !== "canvas") {
+          // An app in a browser tab, or the computer's terminal or desktop: the app's to show, over whatever is on screen.
+          this.handlers.onPimOsOpen?.(open);
           return;
         }
-        this.handlers.onPimOsOpen?.(open);
+        // A file or a computer app opens in the canvas of the chat it names, or of the chat on
+        // screen when it names none (see `#deliverCanvas`).
+        const target = open.chatId ?? this.#state.session;
+        if (!target) return;
+        this.#deliverCanvas(target, { type: "open", path: action.tab });
         return;
       }
-      case "canvas_open":
+      case "canvas_open": {
+        this.#deliverCanvas(message.session, {
+          type: "open",
+          path: message.path,
+          ...(message.line !== undefined && { line: message.line }),
+        });
+        return;
+      }
       case "canvas_query": {
+        // Only the canvas on screen can answer; another chat's tabs are not this one's.
         if (message.session !== this.#state.session) return;
-        const request: CanvasRequest =
-          message.type === "canvas_open"
-            ? {
-                type: "open",
-                path: message.path,
-                ...(message.line !== undefined && { line: message.line }),
-              }
-            : { type: "query", request: message.request, what: message.what };
-        for (const listener of [...this.#canvas]) listener(request);
+        this.#deliverCanvas(message.session, {
+          type: "query",
+          request: message.request,
+          what: message.what,
+        });
         return;
       }
       default:

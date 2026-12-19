@@ -1,5 +1,6 @@
 import type { AgentEvent, EntryRecord } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readLeftCanvas } from "~/lib/canvas";
 import { pim } from "~/lib/pim-api";
 import { PimClient } from "~/lib/pim-client";
 import {
@@ -105,6 +106,17 @@ beforeEach(() => {
   vi.stubGlobal("window", new EventTarget());
   vi.stubGlobal("document", page);
   vi.stubGlobal("location", { protocol: "https:", host: "pim.test" });
+  // The canvas a chat is left with, kept per chat in this browser.
+  const stored = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      stored.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      stored.delete(key);
+    },
+  });
 });
 
 afterEach(() => {
@@ -260,6 +272,37 @@ describe("watching files", () => {
     expect(sent(second)).toHaveLength(2);
   });
 
+  it("opens the chat on screen for an ask that arrived before its canvas was listening, once one listens", () => {
+    const client = new PimClient();
+    client.open("s1");
+    const socket = latest();
+    socket.serve();
+    // The chat is on screen but its canvas page has not mounted its listener yet:
+    // the ask must not wait until the person next navigates to this chat.
+    socket.say({
+      type: "canvas_open",
+      session: "s1",
+      path: "/workspace/a.ts",
+      line: 4,
+    });
+    socket.say({
+      type: "pimos_open",
+      chatId: "s1",
+      target: { kind: "file", path: "/workspace/b.ts" },
+    });
+    const asked = vi.fn();
+    client.listenCanvas(asked);
+    expect(asked.mock.calls).toEqual([
+      [{ type: "open", path: "/workspace/a.ts", line: 4 }],
+      [{ type: "open", path: "/workspace/b.ts" }],
+    ]);
+    // Once delivered, a later listener isn't told again.
+    const again = vi.fn();
+    client.listenCanvas(again);
+    expect(again).not.toHaveBeenCalled();
+    expect(readLeftCanvas()).toEqual({});
+  });
+
   it("passes on what agents ask of the canvas of the chat on screen, and answers", () => {
     const client = new PimClient();
     client.open("s1");
@@ -279,12 +322,21 @@ describe("watching files", () => {
       request: "r1",
       what: "tabs",
     });
-    // Another chat's asks aren't this canvas's.
+    // Another chat's asks aren't this canvas's: its open is kept for that chat,
+    // and its query isn't answered from this canvas.
     socket.say({ type: "canvas_open", session: "s2", path: "/workspace/b.ts" });
+    socket.say({
+      type: "canvas_query",
+      session: "s2",
+      request: "r2",
+      what: "tabs",
+    });
     expect(asked.mock.calls).toEqual([
       [{ type: "open", path: "/workspace/a.ts", line: 4 }],
       [{ type: "query", request: "r1", what: "tabs" }],
     ]);
+    expect(client.getState().session).toBe("s1");
+    expect(readLeftCanvas()).toEqual({ s2: { file: "/workspace/b.ts" } });
     client.answerCanvas("r1", { tabs: [], active: null });
     expect(sent(socket).at(-1)).toEqual({
       type: "canvas_answer",
@@ -296,7 +348,7 @@ describe("watching files", () => {
 });
 
 describe("what PimOS asks to be shown", () => {
-  it("opens a file in the canvas of the chat on screen, and gives the app everything else", () => {
+  it("opens a file in the canvas of the chat on screen, keeps another chat's for that chat, and gives the app everything else", () => {
     const client = new PimClient();
     const handler = vi.fn();
     client.handlers = { onPimOsOpen: handler };
@@ -314,8 +366,14 @@ describe("what PimOS asks to be shown", () => {
       [{ type: "open", path: "/workspace/a.ts" }],
     ]);
     expect(handler).not.toHaveBeenCalled();
-    // For another chat, a terminal, an app or the desktop: the app decides where it goes.
+    // For another chat: kept under that chat, never switching away from the chat on
+    // screen, handing nothing to the app, and leaving this chat's canvas alone.
     socket.say({ type: "pimos_open", chatId: "s2", target: file });
+    expect(handler).not.toHaveBeenCalled();
+    expect(asked).toHaveBeenCalledTimes(2);
+    expect(client.getState().session).toBe("s1");
+    expect(readLeftCanvas()).toEqual({ s2: { file: "/workspace/a.ts" } });
+    // A terminal, an app or the desktop: the app decides where it goes.
     socket.say({
       type: "pimos_open",
       target: { kind: "terminal", session: "work" },
@@ -325,7 +383,6 @@ describe("what PimOS asks to be shown", () => {
       target: { kind: "app", url: "http://127.0.0.1:3000/" },
     });
     expect(handler.mock.calls.map(([open]) => open)).toEqual([
-      { chatId: "s2", target: file },
       { target: { kind: "terminal", session: "work" } },
       { target: { kind: "app", url: "http://127.0.0.1:3000/" } },
     ]);
@@ -338,11 +395,11 @@ describe("what PimOS asks to be shown", () => {
       type: "pimos_open",
       target: { kind: "file", path: "/etc/passwd" },
     });
-    expect(handler).toHaveBeenCalledTimes(3);
+    expect(handler).toHaveBeenCalledTimes(2);
     expect(asked).toHaveBeenCalledTimes(2);
   });
 
-  it("opens a computer app in the canvas of the chat it names when that chat is on screen, and gives the app any other", () => {
+  it("opens a computer app in the canvas of the chat it names when that chat is on screen, and keeps any other chat's for that chat", () => {
     const client = new PimClient();
     const handler = vi.fn();
     client.handlers = { onPimOsOpen: handler };
@@ -366,10 +423,65 @@ describe("what PimOS asks to be shown", () => {
       ],
     ]);
     socket.say({ type: "pimos_open", chatId: "s2", target });
-    expect(handler.mock.calls.map(([open]) => open)).toEqual([
-      { chatId: "s2", target },
-    ]);
+    expect(handler).not.toHaveBeenCalled();
     expect(asked).toHaveBeenCalledTimes(1);
+    expect(client.getState().session).toBe("s1");
+    expect(readLeftCanvas()).toEqual({
+      s2: {
+        app: "/computer-apps/a1?document=%2Fworkspace%2Fdocs%2Fa%20b.md",
+      },
+    });
+  });
+
+  it("keeps a background chat's canvas open in a client viewing another chat, and opens it in a client viewing that chat", () => {
+    // Two clients, each viewing its own chat; the same notices reach both.
+    const viewingA = new PimClient();
+    const handlerA = vi.fn();
+    viewingA.handlers = { onPimOsOpen: handlerA };
+    viewingA.open("s1");
+    const socketA = latest();
+    socketA.serve();
+    const askedA = vi.fn();
+    viewingA.listenCanvas(askedA);
+
+    const viewingB = new PimClient();
+    const handlerB = vi.fn();
+    viewingB.handlers = { onPimOsOpen: handlerB };
+    viewingB.open("s2");
+    const socketB = latest();
+    socketB.serve();
+    const askedB = vi.fn();
+    viewingB.listenCanvas(askedB);
+
+    const file = { kind: "file", path: "/workspace/b.ts" };
+    for (const socket of [socketA, socketB]) {
+      socket.say({ type: "pimos_open", chatId: "s2", target: file });
+      socket.say({
+        type: "canvas_open",
+        session: "s2",
+        path: "/workspace/c.ts",
+        line: 7,
+      });
+    }
+
+    // Viewing A: nothing opens, nothing is handed to the app, A stays put, and
+    // B's opens are kept under B.
+    expect(askedA).not.toHaveBeenCalled();
+    expect(handlerA).not.toHaveBeenCalled();
+    expect(viewingA.getState().session).toBe("s1");
+    expect(readLeftCanvas()).toEqual({
+      s2: {
+        file: "/workspace/c.ts",
+        tabs: ["/workspace/b.ts", "/workspace/c.ts"],
+      },
+    });
+    // Viewing B: both open in B's canvas as before, line included.
+    expect(askedB.mock.calls).toEqual([
+      [{ type: "open", path: "/workspace/b.ts" }],
+      [{ type: "open", path: "/workspace/c.ts", line: 7 }],
+    ]);
+    expect(handlerB).not.toHaveBeenCalled();
+    expect(viewingB.getState().session).toBe("s2");
   });
 });
 

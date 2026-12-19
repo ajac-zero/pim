@@ -93,6 +93,54 @@ export function openCanvasTab(
         : { artifact: tab, ...(v && { v }), ...rest };
 }
 
+/**
+ * The canvas each chat had open when the person left it, so coming back to a
+ * chat shows the same files and apps, even after a reload. A chat's entry is
+ * used once, on return. A canvas an agent opens for a chat the person isn't
+ * viewing is remembered the same way, under its own chat, and shows when the
+ * person chooses that chat.
+ */
+const LEFT_CANVAS_KEY = "pim-chat-canvas";
+
+export type LeftCanvasSearch = CanvasSearch & { task?: string };
+
+export function readLeftCanvas(): Record<string, LeftCanvasSearch> {
+  try {
+    const stored = JSON.parse(localStorage.getItem(LEFT_CANVAS_KEY) ?? "{}");
+    return stored && typeof stored === "object" && !Array.isArray(stored)
+      ? stored
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeLeftCanvas(sessionId: string, search?: LeftCanvasSearch) {
+  const { [sessionId]: _, ...rest } = readLeftCanvas();
+  try {
+    localStorage.setItem(
+      LEFT_CANVAS_KEY,
+      JSON.stringify(search ? { ...rest, [sessionId]: search } : rest),
+    );
+  } catch {
+    // Without storage nothing is remembered.
+  }
+}
+
+/** Keeps `tab` for `sessionId`'s canvas, beside the tabs it already had remembered. */
+export function rememberCanvasTab(sessionId: string, tab: string) {
+  const previous = readLeftCanvas()[sessionId];
+  const shown =
+    previous?.artifact ?? previous?.app ?? previous?.codemode ?? previous?.file;
+  const tabs = [
+    ...new Set([...(previous?.tabs ?? []), ...(shown ? [shown] : [])]),
+  ];
+  writeLeftCanvas(sessionId, {
+    ...(previous?.task ? { task: previous.task } : {}),
+    ...openCanvasTab({ tabs }, tab),
+  });
+}
+
 /** The canvas after closing `tab`: its neighbor is shown, and the last tab closes the canvas. */
 export function closeCanvasTab(tabs: string[], tab: string): CanvasSearch {
   const rest = tabs.filter((other) => other !== tab);

@@ -46,6 +46,21 @@ public struct MacOSAXElement: Codable, Equatable, Sendable {
 	public let y: Int
 	public let w: Int
 	public let h: Int
+
+	public init(index: Int, path: [Int], role: String, name: String, value: String?, enabled: Bool, focused: Bool, actions: [String], x: Int, y: Int, w: Int, h: Int) {
+		self.index = index
+		self.path = path
+		self.role = role
+		self.name = name
+		self.value = value
+		self.enabled = enabled
+		self.focused = focused
+		self.actions = actions
+		self.x = x
+		self.y = y
+		self.w = w
+		self.h = h
+	}
 }
 
 public enum DesktopBridgeError: Error, Equatable, Sendable {
@@ -210,8 +225,22 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 
 	// MARK: - Windows & Accessibility (`AXUIElement`)
 
+	/// Windows on the current Space (what a screenshot can show, and what pointer
+	/// hit-testing may aim at).
 	public func listWindows() -> [MacOSWindowInfo] {
-		let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+		windowsList(option: [.optionOnScreenOnly, .excludeDesktopElements])
+	}
+
+	/// Every normal-layer window that exists, on any Space — including a fullscreen
+	/// window on another Space, which `.optionOnScreenOnly` omits entirely. This is
+	/// the identity lookup for targeted calls: a window on another Space exists and
+	/// can be activated/raised exactly; one absent from *this* list is truly stale.
+	/// Never used for pointer hit-testing (a point can only be on the current Space).
+	public func listAllWindows() -> [MacOSWindowInfo] {
+		windowsList(option: [.optionAll, .excludeDesktopElements])
+	}
+
+	private func windowsList(option options: CGWindowListOption) -> [MacOSWindowInfo] {
 		guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
 			return []
 		}
@@ -270,7 +299,7 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 		var requestedFrame: CGRect?
 		var requestedTitle = windowTitle
 		if let windowId {
-			guard let reported = listWindows().first(where: { $0.id == windowId }) else {
+			guard let reported = listAllWindows().first(where: { $0.id == windowId }) else {
 				throw DesktopBridgeError.elementNotFound(
 					"window_id \(windowId) no longer exists: desktop_look lists the current windows; look or read again. Nothing was read."
 				)
@@ -408,6 +437,18 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 			return (collected, truncated)
 		}
 
+		// Nudge Chromium's renderer tree: reading the focused element is what makes
+		// some builds refresh the tree they then hand out. Bounded and read-only
+		// (the accessibility handshake above is the exposure-changing step, and it
+		// is named as such where it happens).
+		var focusedUIRef: CFTypeRef?
+		if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedUIRef) == .success,
+			let focusedUI = axElement(focusedUIRef)
+		{
+			_ = axString(focusedUI, kAXValueAttribute)
+			_ = axString(focusedUI, kAXTitleAttribute)
+		}
+
 		var (collected, truncated) = collectElements()
 		// `AXWindows` can already be populated while Chromium's renderer exposure is
 		// still off, leaving only the native shell (a handful of buttons, no web
@@ -419,6 +460,21 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 				Thread.sleep(forTimeInterval: 0.15)
 				(collected, truncated) = collectElements()
 			}
+		}
+		// Freshness: a renderer tree can lag the navigation/edit it describes (the
+		// omnibox showing typed text under the previous page's title is the observed
+		// shape). Re-walk boundedly until two consecutive walks agree, and return
+		// the agreeing walk — a single walk's success is not presented as proof its
+		// contents are current.
+		var previousSignature = AXTreeStability.signature(collected)
+		for _ in 0..<4 {
+			Thread.sleep(forTimeInterval: 0.12)
+			let again = collectElements()
+			let signature = AXTreeStability.signature(again.elements)
+			collected = again.elements
+			truncated = again.truncated
+			if signature == previousSignature { break }
+			previousSignature = signature
 		}
 
 		snapshotLock.lock()

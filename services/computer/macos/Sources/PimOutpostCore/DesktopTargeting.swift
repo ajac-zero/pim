@@ -314,6 +314,18 @@ public enum AXWindowFocusDecision {
 	}
 }
 
+/// A comparable fingerprint of one accessibility-tree walk, for the read path's
+/// bounded freshness check: Chromium's renderer tree can lag a navigation or text
+/// edit, so consecutive walks are compared (roles, names, values, focus and frames)
+/// and the read returns the first walk that repeats — never a single possibly-stale
+/// snapshot presented as current. (A tree Chromium itself keeps stale is returned
+/// as-is after the bounded tries; this does not claim freshness it cannot observe.)
+public enum AXTreeStability {
+	public static func signature(_ elements: [MacOSAXElement]) -> [String] {
+		elements.map { "\($0.role)|\($0.name)|\($0.value ?? "")|\($0.focused)|\($0.x),\($0.y),\($0.w)x\($0.h)" }
+	}
+}
+
 /// A tree that is only an app's native shell: too few elements to contain any web
 /// content, and no `AXWebArea`. Chromium produces exactly this while its renderer
 /// accessibility exposure is off, even though `AXWindows` is already non-empty.

@@ -694,7 +694,7 @@ final class DesktopLogicTests: XCTestCase {
 		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
 		// The first frontmost read after activation still sees the target (the bounded
 		// wait passes); the read immediately before dispatch sees the user back in Pim.
-		focus.frontmostScript = [665, 49782]
+		focus.frontmostScript = [665, 665, 49782]
 		let input = FakeDesktopInput()
 		let driver = targetedDriver(focus: focus, input: input)
 
@@ -970,10 +970,10 @@ final class DesktopLogicTests: XCTestCase {
 		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
 		// The window is still there while it is brought forward, then vanishes before
 		// the dispatch-time re-read.
-		var flipped = false
+		var frontmostChecks = 0
 		focus.windowFrontmostHandler = { _ in
-			if !flipped {
-				flipped = true
+			frontmostChecks += 1
+			if frontmostChecks >= 2 {
 				box.remove(id: 1691)
 			}
 			return true
@@ -1114,6 +1114,99 @@ final class DesktopLogicTests: XCTestCase {
 			requestedTitle: "Main", requestedFrame: requestedFrame, requestedPid: 665,
 			mainIsRequested: true
 		))
+	}
+
+	// MARK: - GUI child environment and cross-Space windows
+
+	func testChildEnvironmentAugmentsLaunchServicesPathAndScrubsCredentials() {
+		// What a Finder/Dock-launched app inherits: LaunchServices' short PATH, none
+		// of the user's bin or Homebrew, plus credential-adjacent variables that must
+		// never reach the engine child.
+		let env: [String: String] = [
+			"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+			"HOME": "/Users/anibal",
+			"USER": "anibal",
+			"PIM_COMPUTER_TOKEN": "pimc_secret",
+			"PIM_COMPUTER_TOKEN_FILE": "/tmp/token",
+			"PIM_MACOS_HELPER_BIN": "/Applications/PimOutpost.app/Contents/MacOS/pim-outpost-helper",
+			"PIM_OUTPOST_IPC_SOCKET": "/tmp/outpost.sock",
+			"PIM_KEYCHAIN_ACCOUNT": "pc_mac1",
+		]
+		let child = OutpostChildEnvironment.childEnvironment(from: env, homeDirectory: "/Users/anibal")
+		let entries = (child["PATH"] ?? "").split(separator: ":").map(String.init)
+		// Explicit entries first, in order; additions appended without duplicates.
+		XCTAssertEqual(Array(entries.prefix(5)), ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+		XCTAssertTrue(entries.contains("/Users/anibal/.local/bin"))
+		XCTAssertTrue(entries.contains("/opt/homebrew/bin"))
+		XCTAssertEqual(Set(entries).count, entries.count)
+		// Credential scrubbing preserved; unrelated variables kept.
+		for key in OutpostChildEnvironment.scrubbedKeys {
+			XCTAssertNil(child[key], key)
+		}
+		XCTAssertEqual(child["HOME"], "/Users/anibal")
+		XCTAssertEqual(child["USER"], "anibal")
+	}
+
+	func testChildEnvironmentPathAugmentationIsIdempotentAndPreservesExplicitOrder() {
+		let once = OutpostChildEnvironment.augmentedPath(existing: "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", homeDirectory: "/Users/anibal")
+		let twice = OutpostChildEnvironment.augmentedPath(existing: once, homeDirectory: "/Users/anibal")
+		XCTAssertEqual(twice, once)
+
+		let custom = OutpostChildEnvironment.augmentedPath(existing: "/custom/a:/custom/b", homeDirectory: "/Users/anibal")
+		XCTAssertTrue(custom.hasPrefix("/custom/a:/custom/b:"))
+		XCTAssertTrue(custom.split(separator: ":").contains("/Users/anibal/.local/bin"))
+
+		// No PATH at all (and a trailing-slash home) still yields the standard set.
+		let bare = OutpostChildEnvironment.augmentedPath(existing: nil, homeDirectory: "/Users/anibal/")
+		XCTAssertTrue(bare.hasPrefix("/Users/anibal/.local/bin:/opt/homebrew/bin:"))
+		XCTAssertTrue(bare.split(separator: ":").contains("/opt/homebrew/bin"))
+	}
+
+	func testOffSpaceWindowResolvesAndActivatesExactlyButTrulyStaleFails() async {
+		// The identity list (all Spaces) contains Chrome's fullscreen window even
+		// though the on-screen list (current Space only) does not: it resolves and
+		// activates exactly. The real bridge's all-windows list is a superset of the
+		// on-screen list on any machine with windows.
+		let realBridge = MacOSDesktopBridge()
+		XCTAssertGreaterThanOrEqual(realBridge.listAllWindows().count, realBridge.listWindows().count)
+
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		let reply = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertFalse(reply.isError, reply.content.first?.text ?? "")
+		XCTAssertEqual(focus.activatedPids, [665])
+		XCTAssertEqual(input.texts[0].deliverToPid, 665)
+
+		// A window that does not exist on any Space is still refused as stale.
+		let stale = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "window_id": .int(999999), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(stale.isError)
+		XCTAssertTrue(stale.content.first?.text?.contains("no longer exists") == true, stale.content.first?.text ?? "")
+		XCTAssertEqual(input.texts.count, 1)
+	}
+
+	func testAXTreeStabilitySignatureDetectsChange() {
+		let element = MacOSAXElement(
+			index: 1, path: [0], role: "AXTextField", name: "Address and search bar",
+			value: "example.com/#before", enabled: true, focused: true, actions: [],
+			x: 0, y: 0, w: 100, h: 20
+		)
+		let changed = MacOSAXElement(
+			index: 1, path: [0], role: "AXTextField", name: "Address and search bar",
+			value: "example.com/#after", enabled: true, focused: true, actions: [],
+			x: 0, y: 0, w: 100, h: 20
+		)
+		XCTAssertEqual(AXTreeStability.signature([element]), AXTreeStability.signature([element]))
+		XCTAssertNotEqual(AXTreeStability.signature([element]), AXTreeStability.signature([changed]))
 	}
 
 }

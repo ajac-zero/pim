@@ -509,17 +509,11 @@ final class OutpostAppController: ObservableObject {
 		}
 		process.arguments = args
 
-		var env = ProcessInfo.processInfo.environment
-		for key in [
-			"PIM_COMPUTER_TOKEN",
-			"PIM_COMPUTER_TOKEN_FILE",
-			"PIM_MACOS_HELPER_BIN",
-			"PIM_OUTPOST_IPC_SOCKET",
-			"PIM_KEYCHAIN_ACCOUNT",
-		] {
-			env.removeValue(forKey: key)
-		}
-		process.environment = env
+		// Deterministic child environment for a GUI-launched app: scrubbed credentials
+		// and a PATH that includes the user's own bin and Homebrew even when
+		// LaunchServices handed us only its short system PATH. The engine and, through
+		// it, coding/shell children inherit this PATH.
+		process.environment = OutpostChildEnvironment.childEnvironment(from: ProcessInfo.processInfo.environment)
 
 		let credPipe = Pipe()
 		process.standardInput = credPipe

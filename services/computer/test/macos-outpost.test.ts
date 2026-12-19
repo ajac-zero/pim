@@ -511,7 +511,7 @@ describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 			PIM_COMPUTER_TOKEN: "pimc_blocked_extra",
 		});
 		expect(darwinEnv.HOME).toBe("/Users/anibal");
-		expect(darwinEnv.PATH).toBe("/usr/bin:/bin");
+		expect(darwinEnv.PATH).toBe("/usr/bin:/bin:/Users/anibal/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/sbin:/sbin");
 		expect(darwinEnv.LANG).toBe("en_US.UTF-8");
 		expect(darwinEnv.PIM_WORKSPACE).toBe("/Users/anibal/Projects");
 		expect(darwinEnv.PIM_COMPUTER_TOKEN).toBeUndefined();
@@ -531,6 +531,25 @@ describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 		expect(spawnEnv.PIM_OUTPOST_IPC_SOCKET).toBeUndefined();
 		expect(spawnEnv.PIM_COMPUTER_TOKEN).toBeUndefined();
 		expect(spawnEnv.PIM_KEYCHAIN_ACCOUNT).toBeUndefined();
+	});
+
+	it("augments a minimal LaunchServices PATH with the user's bin and Homebrew, idempotently", () => {
+		// What a Finder/Dock-launched app inherits: no ~/.local/bin, no Homebrew.
+		const minimal: NodeJS.ProcessEnv = { HOME: "/Users/anibal", PATH: "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" };
+		const once = buildDarwinChildEnv(minimal);
+		const entries = once.PATH!.split(":");
+		// Explicit entries keep their order and come first; additions follow, no duplicates.
+		expect(entries.slice(0, 5)).toEqual(["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+		expect(entries).toContain("/Users/anibal/.local/bin");
+		expect(entries).toContain("/opt/homebrew/bin");
+		expect(new Set(entries).size).toBe(entries.length);
+		// Idempotent: feeding the augmented PATH back changes nothing.
+		expect(buildDarwinChildEnv({ ...minimal, PATH: once.PATH }).PATH).toBe(once.PATH);
+		expect(buildSpawnEnv({ ...minimal, PATH: once.PATH }, { platform: "darwin" }).PATH).toBe(once.PATH);
+		// An explicit custom PATH keeps its entries, in order, ahead of the additions.
+		const custom = buildDarwinChildEnv({ HOME: "/Users/anibal", PATH: "/custom/a:/custom/b" });
+		expect(custom.PATH!.startsWith("/custom/a:/custom/b:")).toBe(true);
+		expect(custom.PATH!.split(":")).toContain("/Users/anibal/.local/bin");
 	});
 
 	it("ensures a real spawned shell on the darwin path cannot see helper path, IPC socket, or credential variables", async () => {

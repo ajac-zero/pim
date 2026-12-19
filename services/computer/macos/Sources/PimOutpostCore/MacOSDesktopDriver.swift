@@ -311,7 +311,11 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 		self.input = input ?? bridge
 		self.focus = focus ?? NSWorkspaceFocusController(bridge: bridge)
 		self.appOpener = appOpener ?? NSWorkspaceAppOpener()
-		self.windowsProvider = windowsProvider ?? { bridge.listWindows() }
+		// Identity lookups (resolve/currentTargetWindow) use every existing window on
+		// any Space, so a fullscreen window on another Space resolves and can be
+		// activated exactly. On-screen-only listing stays where it belongs:
+		// desktop_look's screenshot listing and pointer hit-testing.
+		self.windowsProvider = windowsProvider ?? { bridge.listAllWindows() }
 		self.focusTimeout = focusTimeout
 		self.focusPollInterval = focusPollInterval
 	}
@@ -564,11 +568,19 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 			}
 			try focus.activate(pid: pid, window: window)
 			var attempts = max(1, Int((focusTimeout / focusPollInterval).rounded()))
+			// A window arriving from another Space (or being un-minimised) can still be
+			// animating into place: require the same frame on two consecutive polls
+			// before dispatch, so input is aimed at settled geometry, not a transition.
+			var lastFrame: CGRect?
+			var stableFrameSeen = false
 			while true {
 				if let windowId {
 					window = try currentTargetWindow(pid: pid, windowId: windowId, phase: "while it was being brought forward")
+					let frame = window.map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
+					stableFrameSeen = frame != nil && frame == lastFrame
+					lastFrame = frame
 				}
-				if focus.frontmostPid() == pid, window.map({ focus.isWindowFrontmost($0) }) ?? true { break }
+				if focus.frontmostPid() == pid, window.map({ focus.isWindowFrontmost($0) }) ?? true, windowId == nil || stableFrameSeen { break }
 				attempts -= 1
 				guard attempts > 0 else {
 					throw DesktopBridgeError.targetMismatch(

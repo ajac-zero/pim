@@ -124,7 +124,7 @@ async function runCodemode(
 	code: string,
 	limits?: { maxActiveCpuMs?: number },
 	sharedClient?: SandboxdClient,
-	engineOptions?: { app?: unknown },
+	engineOptions?: { app?: unknown; abortSignal?: AbortSignal },
 ): Promise<{ text: string; details: PimCodemodeToolDetails | undefined; isError: boolean }> {
 	const mock = sharedClient ? undefined : new MockSandboxd();
 	const client = sharedClient ?? new SandboxdClient({ url: await mock!.start() });
@@ -150,7 +150,7 @@ async function runCodemode(
 				}
 			: {}),
 	});
-	const result = (await (tool.execute as (...args: unknown[]) => Promise<never>)({ code }, runtime.api(), { abortSignal: undefined })) as {
+	const result = (await (tool.execute as (...args: unknown[]) => Promise<never>)({ code }, runtime.api(), { abortSignal: engineOptions?.abortSignal })) as {
 		output: { type: string; text?: string }[];
 		isError?: boolean;
 		details?: PimCodemodeToolDetails;
@@ -416,5 +416,69 @@ describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
 		expect(out.b).toBe("shell:b@Beta");
 		expect(String(out.unknownErr)).toMatch(/not a function|undefined|does not exist/i);
 		expect(runtime.runs).toEqual(["outpost_shell", "outpost_file_transfer", "coding_inspect", "outpost_shell"]);
+	});
+
+	// The sandboxd execution timeout budgets active execution (thread CPU), not time spent waiting
+	// on host calls: with a 1s configured timeout, a host reply landing after 2.5s of waiting (the
+	// human-approval shape) still resumes the run, concurrent waits included — while runaway
+	// synchronous code still stops at the budget and explicit cancellation during a wait cleans up.
+	it("does not let host waits consume the execution timeout, but still stops runaway code", async () => {
+		const server = createServer();
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const address = server.address();
+		const port = address && typeof address === "object" ? address.port : 0;
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		const child = spawn(LIVE_BIN, [], {
+			env: { ...process.env, PIM_SANDBOXD_BIND: `127.0.0.1:${port}`, PIM_SANDBOXD_TIMEOUT_MS: "1000", PIM_SANDBOXD_SLICE_MS: "60000" },
+			stdio: "ignore",
+		});
+		const client = new SandboxdClient({ url: `ws://127.0.0.1:${port}` });
+		cleanups.push(async () => {
+			await client.close().catch(() => undefined);
+			child.kill("SIGTERM");
+		});
+		for (let attempt = 0; attempt < 50 && !(await client.healthz()); attempt++) await sleep(100);
+		expect(await client.healthz()).toBe(true);
+
+		// Host waits longer than the 1s execution timeout (sequential and concurrent) still deliver.
+		const slow = await runCodemode(
+			new FakeRuntime(defaultImpls()),
+			`const [a, b] = await Promise.all([tools.slow({ ms: 2000 }), tools.slow({ ms: 2500 })]);
+			return a + "|" + b;`,
+			{ maxActiveCpuMs: 5_000 },
+			client,
+		);
+		expect(slow.isError, slow.text).toBe(false);
+		expect(slow.text).toContain("slow-done|slow-done");
+
+		// Runaway synchronous code still stops at the active-execution budget.
+		const startedAt = Date.now();
+		const runaway = await runCodemode(new FakeRuntime(defaultImpls()), "while (true) {}", { maxActiveCpuMs: 5_000 }, client);
+		expect(runaway.isError, runaway.text).toBe(true);
+		expect(runaway.text).toMatch(/timed out|exceeded/i);
+		expect(Date.now() - startedAt).toBeLessThan(15_000);
+
+		// Explicit cancellation during a host wait aborts the run, and the sandbox stays usable.
+		const controller = new AbortController();
+		const cancelling = runCodemode(new FakeRuntime(defaultImpls()), "return await tools.slow({ ms: 5000 });", { maxActiveCpuMs: 5_000 }, client, {
+			abortSignal: controller.signal,
+		});
+		await sleep(400);
+		controller.abort();
+		// Cancellation may surface as an error result or as the execution promise rejecting with
+		// the abort reason; either way it names the cancellation and stops the wait promptly.
+		let cancelledText = "";
+		try {
+			const cancelled = await cancelling;
+			expect(cancelled.isError, cancelled.text).toBe(true);
+			cancelledText = cancelled.text;
+		} catch (error) {
+			cancelledText = String((error as Error)?.message ?? error);
+		}
+		expect(cancelledText).toMatch(/abort|cancel/i);
+
+		const after = await runCodemode(new FakeRuntime(defaultImpls()), "return 1 + 1;", { maxActiveCpuMs: 5_000 }, client);
+		expect(after.isError, after.text).toBe(false);
+		expect(after.text).toContain("2");
 	});
 });

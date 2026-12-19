@@ -485,6 +485,54 @@ async fn limits_reject_oversized_heap_and_infinite_loops() {
     assert_eq!(result["error"]["kind"], "SliceExceeded", "{result}");
 }
 
+/// `timeoutMs` budgets active execution, not time spent waiting on the host: a host call that
+/// answers long after the timeout — a human approval is the standing example — resumes the run
+/// instead of killing it, while synchronous runaway code still stops at the budget (above).
+#[tokio::test]
+async fn host_waits_do_not_consume_the_execution_timeout() {
+    let handler: ToolHandler = Arc::new(|name: &str, args: &Json| match name {
+        "slow" => {
+            let ms = args["ms"].as_u64().unwrap_or(0);
+            std::thread::sleep(Duration::from_millis(ms));
+            Ok(json!(ms))
+        }
+        other => Err(format!("unknown tool {other}")),
+    });
+    let url = start_server(None).await;
+    let mut client = TestClient::connect(&url, None, handler).await;
+    let tools = json!([{ "name": "slow" }]);
+
+    // 300ms of active budget; the host reply lands after ~1200ms of waiting.
+    let r = client
+        .request(
+            "execute",
+            json!({
+                "code": "return await tools.slow({ ms: 1200 });",
+                "tools": tools,
+                "limits": { "timeoutMs": 300, "sliceMs": 60000 },
+            }),
+        )
+        .await;
+    let result = result_of(&r);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["value"], json!(1200));
+
+    // Concurrent outstanding calls: both waits outlast the budget, both still deliver.
+    let r = client
+        .request(
+            "execute",
+            json!({
+                "code": "const [a, b] = await Promise.all([tools.slow({ ms: 800 }), tools.slow({ ms: 800 })]); return a + b;",
+                "tools": tools,
+                "limits": { "timeoutMs": 300, "sliceMs": 60000 },
+            }),
+        )
+        .await;
+    let result = result_of(&r);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["value"], json!(1600));
+}
+
 #[tokio::test]
 async fn auth_secret_is_required_when_configured() {
     let url = start_server(Some("s3cret")).await;

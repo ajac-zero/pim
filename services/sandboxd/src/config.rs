@@ -4,7 +4,7 @@
 //! server ceilings, never more. `max_heap_bytes` defaults to 64 MiB and is hard-clamped to
 //! 128 MiB, matching the heap caps the benchmarks were run under.
 
-use psychoscript::{Limits, DEFAULT_MAX_SOURCE_BYTES};
+use psychoscript::{Clock, Limits, DEFAULT_MAX_SOURCE_BYTES};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_HEAP_BYTES: u64 = 64 * 1024 * 1024;
@@ -158,6 +158,13 @@ impl ServerConfig {
             max_heap_bytes: Some(resolved.max_heap_bytes),
             max_output_bytes: Some(resolved.max_output_bytes),
             max_source_bytes: Some(resolved.max_source_bytes),
+            // The timeout budgets active execution, not time spent waiting on the host: under
+            // `Clock::ThreadCpu` a run is charged the CPU time of the threads running it, and
+            // waiting on a host call (a tool reply, a human approval) uses none. Psychoscript
+            // still bounds a never-ending wait and time spent inside synchronous host calls at
+            // ten times the timeout (`WAIT_BACKSTOP` there), so runaway code and stalled waits
+            // both still stop; `slice_ms` bounds each compute stretch in between.
+            clock: Clock::ThreadCpu,
             ..Default::default()
         }
     }

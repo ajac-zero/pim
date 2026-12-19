@@ -11,7 +11,7 @@ import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import { toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
 import type { CodemodeHostCall, CodemodeOutcome, CodemodeResult, CodemodeRun, CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
 import { CODEMODE_SOURCE_GRAMMAR, parseCodemodeSource } from "@earendil-works/pi-codemode/source";
-import { defineDoc, defineExtension, defineTool, type Extension, type JsonObject, NestedCallDoc, section, type TaskId, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineDoc, defineExtension, defineTool, type Extension, type JsonObject, LiveDoc, NestedCallDoc, section, type TaskId, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME, CodemodeStoreDoc } from "@earendil-works/pi-durable/codemode";
 import { Type } from "typebox";
 import type { App } from "@pim/app/app";
@@ -23,6 +23,9 @@ import { type ImageArtifactRef, isImageArtifactRef, resolveAuthorizedImageArtifa
 import { fitImage } from "../message-images.ts";
 import { declaredNamespaces, DEFAULT_PIM_CODEMODE_INLINE_BUDGET, namespacesOf, pimCodemodeDescription, pimCodemodeSection, pimToolSample } from "./describe.ts";
 import { INTERNAL_EMIT_IMAGE, INTERNAL_OUTPOST_CALL, INTERNAL_RESOLVE_OUTPOST, PUBLIC_LIST_OUTPOSTS, wrapCodemodeScript, WRAPPER_HASH } from "./wrapper.ts";
+import { type CodemodeDeclaredTool as DeclaredTool, PimCodemodeRunDoc, type CodemodeStart as Start } from "./run-doc.ts";
+
+export { PimCodemodeRunDoc } from "./run-doc.ts";
 
 /** Bumped whenever start data, wrapper, or result mapping changes so pre-upgrade in-flight runs never diverge silently. */
 export const PIM_CODEMODE_VERSION = 4;
@@ -69,36 +72,6 @@ function resolveLimits(limits?: PimCodemodeLimits): ResolvedLimits {
 	};
 }
 
-type DeclaredTool = {
-	name: string;
-	jsName: string;
-	description: string;
-	structured?: true;
-	scopedOnly?: true;
-};
-
-type Start = {
-	version: number;
-	wrapperHash: string;
-	startedAt: number;
-	seed: number;
-	fingerprint?: string;
-	deadline?: number;
-	tools: DeclaredTool[];
-	namespaces: { name: string; description?: string; instructions?: string; tools: string[] }[];
-	globals: { name: string; spread: boolean }[];
-	maxOutputTokens: number;
-	store: Record<string, JsonValue>;
-};
-
-type RunState = {
-	start?: Start;
-	outputDir?: string;
-	result?: JsonObject;
-	/** Set by the tool's `cancel()` hook when a parked run is aborted: a late wake must not resurrect it. */
-	cancelled?: boolean;
-};
-
 type JournalEntry = {
 	id: number;
 	at: number;
@@ -110,14 +83,6 @@ type JournalState = {
 	entries: JournalEntry[];
 	firstIssued?: number;
 };
-
-export const PimCodemodeRunDoc = defineDoc<RunState>({
-	kind: "pi.codemode.run",
-	version: 1,
-	scope: "task",
-	initial: () => ({}),
-	checkpointWhen: () => false,
-});
 
 export const PimCodemodeJournalDoc = defineDoc<JournalState>({
 	kind: "pi.codemode.journal",
@@ -503,6 +468,8 @@ class PimCodemodeCall {
 	private inflight = new Map<number, CodemodeHostCall>();
 	private parkedNested = new Set<number>();
 	private parkTimer: ReturnType<typeof setTimeout> | undefined;
+	private parkAttempts = 0;
+	private liveWatch: { stop(): Promise<unknown> } | undefined;
 	private parking = false;
 	private parkTaskIds: TaskId[] = [];
 
@@ -539,6 +506,11 @@ class PimCodemodeCall {
 		if (this.parkTimer !== undefined) {
 			clearTimeout(this.parkTimer);
 			this.parkTimer = undefined;
+		}
+		if (this.liveWatch !== undefined) {
+			const watch = this.liveWatch;
+			this.liveWatch = undefined;
+			void watch.stop().catch(() => undefined);
 		}
 	}
 
@@ -662,6 +634,7 @@ class PimCodemodeCall {
 				journal: copyJson(journal.entries),
 				firstIssued: journal.firstIssued,
 				rerun,
+				remainingCpuMs: run.remainingCpuMs,
 			};
 		}, context);
 
@@ -683,6 +656,10 @@ class PimCodemodeCall {
 		const remaining = this.start.deadline === undefined ? undefined : this.start.deadline - this.api.now();
 		if (remaining !== undefined && remaining <= 0) {
 			return this.decide(errorResult("Script timed out: its deadline passed while it was interrupted."));
+		}
+		// A park retained the active-CPU budget left when it slept; resume with it, not a fresh one.
+		if (found.remainingCpuMs !== undefined) {
+			this.remainingCpuMs = Math.min(this.limits.maxActiveCpuMs, Math.max(0, found.remainingCpuMs));
 		}
 
 		const onAbort = () => {
@@ -762,7 +739,43 @@ class PimCodemodeCall {
 		}
 	}
 
+	/**
+	 * End-of-run cleanup for nested calls still outstanding: abort the owned nested tasks so a
+	 * late approval (or any late wake) cannot resurrect their actions after this run has ended —
+	 * by deadline, timeout, divergence, or success with floating calls. Aborting marks them durably
+	 * before their next execution; an action already dispatched externally is not recalled (the
+	 * same limit any cancellation has).
+	 */
+	private async abortPendingNested(): Promise<void> {
+		// `abortOwned`/`ownedTasks` ride the runtime reader the attempt api is built from, though
+		// `ToolExecutionApi`'s declared surface does not list them.
+		const owned = this.api as unknown as {
+			abortOwned?: (id: TaskId, context: Context) => Promise<void>;
+			ownedTasks?: (context: Context) => Promise<{ id: TaskId; input?: unknown }[]>;
+		};
+		if (typeof owned.abortOwned !== "function") return;
+		const ids = new Set<TaskId>();
+		for (const call of this.inflight.values()) {
+			if (call.target !== "tool") continue;
+			const taskId = (await this.api.snapshot(NestedCallDoc, this.api.taskId, `c${call.id}`, this.context).catch(() => undefined))?.taskId;
+			if (taskId !== undefined) ids.add(taskId);
+		}
+		if (typeof owned.ownedTasks === "function") {
+			for (const record of await owned.ownedTasks(this.context).catch(() => [])) {
+				if ((record.input as { kind?: string } | undefined)?.kind === "nested") ids.add(record.id);
+			}
+		}
+		for (const id of ids) {
+			try {
+				await owned.abortOwned(id, this.context);
+			} catch (error) {
+				this.api.diagnostic({ severity: "warn", code: "nested_abort_failed", message: `Could not abort pending nested call task ${String(id)}: ${errorMessage(error)}` });
+			}
+		}
+	}
+
 	private async decide(decided: ToolExecutionResult): Promise<ToolExecutionResult> {
+		await this.abortPendingNested();
 		const result: ToolExecutionResult = { ...decided, details: this.details() };
 		await this.api.commit(async (tx) => {
 			const run = await tx.doc(PimCodemodeRunDoc, this.api.taskId);
@@ -788,6 +801,7 @@ class PimCodemodeCall {
 		this.clearTimers();
 		this.failure = error;
 		this.controller.abort(error);
+		void this.abortPendingNested().catch(() => undefined);
 	}
 
 	private async complete(result: CodemodeResult): Promise<ToolExecutionResult> {
@@ -1030,6 +1044,7 @@ class PimCodemodeCall {
 			if (this.rerun && !this.released) void this.release();
 			if (seq === this.journalLength) {
 				void this.pump();
+				this.parkAttempts = 0;
 				this.scheduleParkCheck();
 			}
 			return;
@@ -1056,48 +1071,86 @@ class PimCodemodeCall {
 	 * in the meantime (approval racing the park) simply continues live instead.
 	 */
 	private scheduleParkCheck(): void {
-		if (this.parking || this.parkTimer !== undefined || this.stopped || this.replaying || !this.released) return;
+		if (this.parking || this.stopped || this.replaying || !this.released) return;
+		void this.ensureLiveWatch();
+		if (this.parkTimer !== undefined) return;
 		if (this.inflight.size === 0 || this.inFlightDeliveries > 0) return;
+		const delay = Math.min(5_000, 200 * 2 ** this.parkAttempts);
 		this.parkTimer = setTimeout(() => {
 			this.parkTimer = undefined;
+			this.parkAttempts++;
 			void this.maybePark().then(() => {
 				if (!this.parking && !this.stopped && this.inflight.size > 0 && this.inFlightDeliveries === 0) this.scheduleParkCheck();
 			});
-		}, 200);
+		}, delay);
+	}
+
+	/**
+	 * The nested slots in `LiveDoc` flip to `waiting` in the commit that parks a nested call, so
+	 * watching it triggers the park check on the event itself. The timer above is only a fallback
+	 * for takes where the watch could not be acquired (its document did not exist yet); its delay
+	 * backs off to 5s, so a multi-hour approval costs a handful of reads, not a 200ms poll.
+	 */
+	private async ensureLiveWatch(): Promise<void> {
+		if (this.liveWatch !== undefined || typeof this.api.watchDoc !== "function") return;
+		try {
+			const watch = await this.api.watchDoc(LiveDoc, this.api.conversationId, this.context);
+			if (watch === undefined || this.stopped || this.parking) return;
+			this.liveWatch = watch;
+			watch.start(async (call) => {
+				if (call.kind !== "value") return;
+				this.parkAttempts = 0;
+				await this.maybePark();
+			});
+		} catch (error) {
+			if (!this.stopped && !this.parking) this.fail(error);
+		}
 	}
 
 	private async maybePark(): Promise<void> {
-		if (this.parking || this.stopped || this.replaying || !this.released) return;
-		if (this.committing || this.queue.length > 0 || this.acks.size > 0 || this.inFlightDeliveries > 0) return;
-		const pending = [...this.inflight.values()];
-		if (pending.length === 0 || pending.some((call) => call.target !== "tool")) return;
-		const taskIds: TaskId[] = [];
-		for (const call of pending) {
-			const taskId = (await this.api.snapshot(NestedCallDoc, this.api.taskId, `c${call.id}`, this.context))?.taskId;
-			if (taskId === undefined) return;
-			if (!this.parkedNested.has(call.id)) {
-				const state = ((await this.api.getTask(taskId, this.context))?.state as { status?: string } | undefined)?.status;
-				if (state !== "waiting" && state !== "sleeping") return;
+		try {
+			if (this.parking || this.stopped || this.replaying || !this.released) return;
+			if (this.committing || this.queue.length > 0 || this.acks.size > 0 || this.inFlightDeliveries > 0) return;
+			const pending = [...this.inflight.values()];
+			if (pending.length === 0 || pending.some((call) => call.target !== "tool")) return;
+			const taskIds: TaskId[] = [];
+			for (const call of pending) {
+				const taskId = (await this.api.snapshot(NestedCallDoc, this.api.taskId, `c${call.id}`, this.context))?.taskId;
+				if (taskId === undefined) return;
+				if (!this.parkedNested.has(call.id)) {
+					const state = ((await this.api.getTask(taskId, this.context))?.state as { status?: string } | undefined)?.status;
+					if (state !== "waiting" && state !== "sleeping") return;
+				}
+				taskIds.push(taskId);
 			}
-			taskIds.push(taskId);
+			// Re-verify synchronously: nothing settled, queued, or was cancelled across the reads above.
+			if (
+				this.parking ||
+				this.stopped ||
+				this.committing ||
+				this.queue.length > 0 ||
+				this.inFlightDeliveries > 0 ||
+				this.context.abortSignal?.aborted ||
+				this.inflight.size !== pending.length ||
+				pending.some((call) => !this.inflight.has(call.id))
+			) {
+				return;
+			}
+			this.parking = true;
+			this.parkTaskIds = taskIds;
+			for (const call of pending) this.parkedNested.add(call.id);
+			// Retain the active-CPU budget across the park: the wake resumes with what is left,
+			// it does not mint a fresh budget per wake.
+			await this.api.commit(async (tx) => {
+				const run = await tx.doc(PimCodemodeRunDoc, this.api.taskId);
+				run.remainingCpuMs = this.remainingCpuMs;
+			}, this.context);
+			this.controller.abort(new Error("Codemode script parked while waiting for host calls."));
+		} catch (error) {
+			// Read/commit failures here are execution failures, never unhandled rejections —
+			// unless the run already ended or failed on its own.
+			if (this.ended === undefined) this.fail(error);
 		}
-		// Re-verify synchronously: nothing settled, queued, or was cancelled across the reads above.
-		if (
-			this.parking ||
-			this.stopped ||
-			this.committing ||
-			this.queue.length > 0 ||
-			this.inFlightDeliveries > 0 ||
-			this.context.abortSignal?.aborted ||
-			this.inflight.size !== pending.length ||
-			pending.some((call) => !this.inflight.has(call.id))
-		) {
-			return;
-		}
-		this.parking = true;
-		this.parkTaskIds = taskIds;
-		for (const call of pending) this.parkedNested.add(call.id);
-		this.controller.abort(new Error("Codemode script parked while waiting for host calls."));
 	}
 
 	private async release(): Promise<void> {
@@ -1147,6 +1200,9 @@ class PimCodemodeCall {
 	private launch(call: CodemodeHostCall): void {
 		if (this.stopped) return;
 		this.inflight.set(call.id, call);
+		// Launching happens after the ack that made the frontier durable, when no further idle
+		// may fire until this call settles — re-arm the park check from here as well as from idle.
+		this.scheduleParkCheck();
 		const running =
 			call.target === "tool"
 				? this.callTool(call, false).then((outcome) => ({ outcome }))

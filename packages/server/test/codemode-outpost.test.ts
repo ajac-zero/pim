@@ -794,4 +794,87 @@ return { emitted: shot.image.path, outpost: shot.outpost.label };`,
 		expect(await lastOutputText(ada)).toMatch(/25,?000,?000|transfer limit/i);
 		expect(await pimRow("/workspace/xfer/overbound.bin")).toBeUndefined();
 	}, 300_000);
+
+	// Durable sleep at the approval frontier, through the real runner: the nested executeTool
+	// stays pending on its approval while the outer codemode task parks (its task record waits on
+	// the nested task), the VM is gone, and the approval wakes the same outer execution — same
+	// nested identity, one approval, one action. Cancelling the parent while parked disables the
+	// pending nested action even if the approval is granted late. A script-set wall deadline
+	// still bounds the whole run across the park.
+	it("parks through the real runner at the approval frontier, wakes once, and never acts after cancel or deadline", async () => {
+		expect((await ada.web.call("PUT", "/api/permissions", { app: "", tool: "outpost_shell", permission: "ask" })).status).toBe(200);
+		const pair = await ada.web.call("POST", "/api/outposts", { name: "Parkbox" });
+		expect(pair.status).toBe(201);
+		const parkbox = await new FakeOutpost(d.gatePort, pair.json.token, "park-box").connect();
+		outposts.push(parkbox);
+		const execs = (command: string) => parkbox.calls.filter((c) => c.op === "exec" && String(c.args.command ?? "").includes(command)).length;
+		const approvalsFor = async (taskId: unknown) =>
+			(await d.stack.admin.query("SELECT count(*)::int AS n FROM pim_app.approvals WHERE tool = 'computer:shell' AND (args->>'taskId')::bigint = $1", [Number(taskId)])).rows[0].n as number;
+		/** The outer task parked on `nestedId`: waiting with the nested task in its `on`. */
+		const parkedOuter = async (nestedId: number) => {
+			const c = (await d.stack.admin.query("SELECT conversation_id FROM pim_app.conversations WHERE public_chat_id = $1", [ada.chat])).rows[0];
+			const rows = (await d.stack.admin.query("SELECT id, status, record FROM pim_runtime.tasks WHERE owner_id = $1 AND conversation_id = $2", [ada.ownerId, c.conversation_id])).rows;
+			return rows.some((r) => {
+				const record = typeof r.record === "string" ? JSON.parse(r.record) : r.record;
+				return r.status === "waiting" && Array.isArray(record?.state?.on) && record.state.on.map(Number).includes(nestedId);
+			});
+		};
+
+		// 1. Park, prove the outer task record waits on the nested approval task, then approve.
+		const endPark = await ask(
+			ada,
+			"run park proof",
+			toolUse(fauxToolCall("codemode", { code: `return await withOutpostContext("Parkbox", async (o) => o.shell({ command: "echo park-proof" }));` })),
+		);
+		const ap = await waitApproval("computer:shell");
+		const nestedId = Number(ap.args.taskId);
+		await waitFor("outer task parked on the nested approval task", async () => ((await parkedOuter(nestedId)) ? true : undefined), 30_000);
+		await new Promise((r) => setTimeout(r, 1_000));
+		expect(await approvalsFor(nestedId)).toBe(1);
+		expect(execs("park-proof")).toBe(0);
+		expect((await ada.web.call("POST", `/api/approvals/${ap.id}/approve`, {})).status).toBe(200);
+		await endPark();
+		expect(await lastOutputText(ada)).toContain("[park-box] echo park-proof");
+		expect(execs("park-proof")).toBe(1);
+		expect(await approvalsFor(nestedId)).toBe(1);
+
+		// 2. Cancel the parent while parked, then approve late: the nested action must never run.
+		const endCancel = await ask(
+			ada,
+			"run must-not-run",
+			toolUse(fauxToolCall("codemode", { code: `return await withOutpostContext("Parkbox", async (o) => o.shell({ command: "echo must-not-run" }));` })),
+		);
+		const ap2 = await waitApproval("computer:shell");
+		const nested2 = Number(ap2.args.taskId);
+		await waitFor("outer parked before cancel", async () => ((await parkedOuter(nested2)) ? true : undefined), 30_000);
+		expect((await ada.web.call("POST", `/api/sessions/${ada.chat}/abort`, { commandId: "abort-park-proof" })).status).toBe(202);
+		await new Promise((r) => setTimeout(r, 1_500));
+		// The abort may already have resolved the pending approval (409 on a late approve);
+		// either way it must not be grantable into an action.
+		expect([200, 409]).toContain((await ada.web.call("POST", `/api/approvals/${ap2.id}/approve`, {})).status);
+		await new Promise((r) => setTimeout(r, 2_500));
+		expect(execs("must-not-run")).toBe(0);
+		expect(await approvalsFor(nested2)).toBe(1);
+		void endCancel;
+
+		// 3. A script-set wall deadline still bounds the run across the park.
+		const endDeadline = await ask(
+			ada,
+			"run past deadline",
+			toolUse(
+				fauxToolCall("codemode", {
+					code: `// @options: {"timeout_ms": 1500}
+try { return { ok: true, out: await withOutpostContext("Parkbox", async (o) => o.shell({ command: "echo past-deadline" })) }; } catch (e) { return { ok: false, err: String(e.message) }; }`,
+				}),
+			),
+		);
+		const ap3 = await waitApproval("computer:shell");
+		await new Promise((r) => setTimeout(r, 2_200));
+		expect((await ada.web.call("POST", `/api/approvals/${ap3.id}/approve`, {})).status).toBe(200);
+		await endDeadline();
+		expect(await lastOutputText(ada)).toMatch(/deadline|timed out/i);
+		expect(execs("past-deadline")).toBe(0);
+
+		expect((await ada.web.call("PUT", "/api/permissions", { app: "", tool: "outpost_shell", permission: "on" })).status).toBe(200);
+	}, 300_000);
 });

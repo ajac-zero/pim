@@ -29,6 +29,7 @@ import { ComputerWorkspace, MAX_FILE_BYTES, MAX_READ, type SpaceWorkspace, Works
 import { OwnerId, PartitionId, type Principal } from "@pim/contracts/identity";
 import type { ExternalOperations } from "@pim/runtime/external";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
+import { PimCodemodeRunDoc } from "./codemode/run-doc.ts";
 import { hostedTools } from "./hosted-tools.ts";
 import { recordResult } from "./tool-approval.ts";
 import { sawFile } from "./file-changes.ts";
@@ -297,7 +298,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 
 	type Prepared = { result: Result } | { summary: string };
 	type GatedPim = { action: string; tool: string; resource?: Record<string, string>; args: Record<string, unknown>; run: () => Promise<{ text: string; isError?: boolean; structuredOutput?: unknown }> };
-	type GatedOutpost = { action: string; tool: string; resource?: Record<string, string>; args: Record<string, unknown>; prepare?: () => Promise<Prepared>; run: (computer: Computer, outpost: ImageArtifactOutpost) => Promise<{ text: string; isError?: boolean; structuredOutput?: unknown }> };
+	type GatedOutpost = { context?: any; action: string; tool: string; resource?: Record<string, string>; args: Record<string, unknown>; prepare?: () => Promise<Prepared>; run: (computer: Computer, outpost: ImageArtifactOutpost) => Promise<{ text: string; isError?: boolean; structuredOutput?: unknown }> };
 	const waiting = { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
 
 	const gatedPim = async (api: any, g: GatedPim): Promise<Result> => {
@@ -333,6 +334,26 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			await recordResult(app, ownerId, g.action, taskId, message);
 			return text(`It failed: ${message}`, true);
 		}
+	};
+
+	/**
+	 * Whether the codemode run that owns this nested call has already ended (decided result,
+	 * parked-cancel marker, terminal owner task) or its wall deadline has passed. An approval
+	 * granted after that point must not resurrect the action: the nested task resumes on its own
+	 * schedule, independent of the outer run's wake, so this is checked at dispatch, last moment.
+	 */
+	const ownerRunEnded = async (api: any, context: any): Promise<boolean> => {
+		if (context === undefined || typeof api?.getTask !== "function" || typeof api?.snapshot !== "function") return false;
+		const self = await api.getTask(api.taskId, context).catch(() => undefined);
+		const input = self?.input as { kind?: string; parent?: unknown } | undefined;
+		if (input?.kind !== "nested" || input.parent === undefined) return false;
+		const owner = input.parent;
+		const ownerTask = await api.getTask(owner, context).catch(() => undefined);
+		if ((ownerTask?.state as { status?: string } | undefined)?.status === "terminal") return true;
+		const run = await api.snapshot(PimCodemodeRunDoc, owner, context).catch(() => undefined);
+		if (run === undefined) return false;
+		if (run.result !== undefined || run.cancelled === true) return true;
+		return run.start?.deadline !== undefined && typeof api.now === "function" && api.now() > run.start.deadline;
 	};
 
 	const gatedOutpost = async (api: any, rawTarget: unknown, g: GatedOutpost): Promise<Result> => {
@@ -372,6 +393,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			});
 			if (gate.outcome === "waiting") return waiting;
 		}
+		if (await ownerRunEnded(api, g.context)) return text("The script that asked for this already ended, so it was not done.", true);
 		// Once-only external operation pinned to this task and immutable Outpost target.
 		const operationId = `outpost:${target.outpostId}:${partitionId}:${taskId}`;
 		const op = await ops.begin({
@@ -787,12 +809,13 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			}
 			return text(`Edited ${a.path} on ${outpost.label}.`);
 		}, "unsafe"),
-		tool("outpost_file_delete", `Delete a file or folder on the bound Outpost. ${OUTPOST_WHERE}`, Type.Object({ __outpost: OutpostTargetSchema, path: Type.String(), recursive: Type.Optional(Type.Boolean()) }), async (a, api) => {
+		tool("outpost_file_delete", `Delete a file or folder on the bound Outpost. ${OUTPOST_WHERE}`, Type.Object({ __outpost: OutpostTargetSchema, path: Type.String(), recursive: Type.Optional(Type.Boolean()) }), async (a, api, context) => {
 			const bad = confined(a.path);
 			if (bad) return bad;
 			if (a.path === FILES_ROOT) return text(`${FILES_ROOT} itself can't be deleted.`, true);
 			const target = parseOutpostTarget(a.__outpost);
 			return gatedOutpost(api, target, {
+				context,
 				action: "computer:file_delete",
 				tool: "outpost_file_delete",
 				resource: { path: a.path },
@@ -818,7 +841,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 				destinationPath: Type.String({ pattern: "^/workspace/", description: "Where the copy goes: with to_outpost, a path on the bound Outpost under /workspace; with from_outpost, a Pim-managed path under /workspace." }),
 				expectedHash: Type.Optional(Type.String({ description: `The destination precondition: "absent" (the default) writes only where no file exists; or the sha256 of the destination file as last read, to replace exactly that version. Anything else there refuses the copy.` })),
 			}),
-			async (a, api) => {
+			async (a, api, context) => {
 				const bad = confined(a.sourcePath) ?? confined(a.destinationPath);
 				if (bad) return bad;
 				if (a.sourcePath === FILES_ROOT || a.destinationPath === FILES_ROOT) return text(`${FILES_ROOT} is a folder. Transfer one file, not the folder.`, true);
@@ -831,6 +854,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 					return a.direction === "to_outpost" ? { pim, srcSpace: pim.space, dstSpace: outSpace } : { pim, srcSpace: outSpace, dstSpace: pim.space };
 				};
 				return gatedOutpost(api, target, {
+					context,
 					action: "computer:file_transfer",
 					tool: "outpost_file_transfer",
 					resource: { path: a.destinationPath },
@@ -898,13 +922,14 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			"outpost_shell",
 			`Run a command on the bound Outpost, in a bash login shell, as the user pim-computer runs as there. ${FILES_ROOT} exists only for the file tools: in the shell it is a real folder elsewhere, $PIM_WORKSPACE, where the shell starts. The pim command opens static computer apps and documents; run pim --help.`,
 			Type.Object({ __outpost: OutpostTargetSchema, command: Type.String({ minLength: 1 }), cwd: Type.Optional(Type.String({ description: `A folder under ${FILES_ROOT}.` })), timeout_seconds: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_COMMAND_MS / 1000 })) }),
-			async (a, api) => {
+			async (a, api, context) => {
 				const bad = confined(a.cwd);
 				if (bad) return bad;
 				const target = parseOutpostTarget(a.__outpost);
 				const timeoutMs = Math.min((a.timeout_seconds ?? DEFAULT_COMMAND_MS / 1000) * 1000, MAX_COMMAND_MS);
 				const thread = (await deps.chatOf(api.conversationId)) ?? String(api.conversationId);
 				return gatedOutpost(api, target, {
+					context,
 					action: "computer:shell",
 					tool: "outpost_shell",
 					args: { command: String(a.command).slice(0, 4000), ...(a.cwd ? { cwd: a.cwd } : {}), summary: `Run a command on ${target.label}` },
@@ -1029,11 +1054,12 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			"outpost_desktop_act",
 			`Act in an app on the bound Outpost's desktop: open apps, click, type, press keys, scroll. ${DESKTOP_ABOUT}`,
 			DesktopAct,
-			async (a, api) => {
+			async (a, api, context) => {
 				const target = parseOutpostTarget(a.__outpost);
 				const { __outpost: _o, action, foreground, ...rest } = a;
 				const { app, p, thread } = await caller(api);
 				return gatedOutpost(api, target, {
+					context,
 					action: "computer:desktop",
 					tool: "outpost_desktop_act",
 					args: { action, summary: summarizeDesktop(a, target.label) },
@@ -1166,8 +1192,10 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 		args: Record<string, unknown>,
 		prepare: (ctx: { chat: string; session: BrowserSession; outpost: ImageArtifactOutpost }) => Promise<Prepared>,
 		run: (ctx: { chat: string; session: BrowserSession; outpost: ImageArtifactOutpost }) => Promise<string>,
+		context?: any,
 	) =>
 		gatedOutpost(api, rawTarget, {
+			context,
 			action: "computer:browser_submit",
 			tool: action,
 			resource: { tool: action },
@@ -1226,7 +1254,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			BrowserScreenshotOutputSchema,
 		),
 		tool("outpost_browser_close", "Close your browser window on the bound Outpost.", Type.Object({ __outpost: OutpostTargetSchema }), async (a, api) => (await browse(api, a.__outpost, ({ chat, session }) => session.browser.close(chat)), text("Your window is closed."))),
-		tool("outpost_browser_click", "Click a link, button or other element on the bound Outpost browser page by its number, and read the page.", ClickArgs, (a, api) =>
+		tool("outpost_browser_click", "Click a link, button or other element on the bound Outpost browser page by its number, and read the page.", ClickArgs, (a, api, context) =>
 			submitting(
 				api,
 				a.__outpost,
@@ -1239,9 +1267,10 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 					return { summary: `On ${element.host} (${outpost.label}), click ${element.label}` };
 				},
 				async ({ chat, session }) => describePage(await session.browser.click(chat, a.ref)),
+				context,
 			),
 		),
-		tool("outpost_browser_type", "Type into a field on the bound Outpost browser page by its number, and press Enter if `submit`.", TypeArgs, (a, api) =>
+		tool("outpost_browser_type", "Type into a field on the bound Outpost browser page by its number, and press Enter if `submit`.", TypeArgs, (a, api, context) =>
 			submitting(
 				api,
 				a.__outpost,
@@ -1254,9 +1283,10 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 					return { summary: element.role === "list" ? `On ${element.host} (${outpost.label}), choose “${a.text}” in ${element.label} and press Enter` : `On ${element.host} (${outpost.label}), type “${a.text}” into ${element.label} and press Enter` };
 				},
 				async ({ chat, session }) => describePage(await session.browser.type(chat, a.ref, a.text, a.submit === true)),
+				context,
 			),
 		),
-		tool("outpost_browser_upload", "Upload files from the bound Outpost under /workspace to a file field on the page by its number.", UploadArgs, async (a, api) => {
+		tool("outpost_browser_upload", "Upload files from the bound Outpost under /workspace to a file field on the page by its number.", UploadArgs, async (a, api, context) => {
 			const bad = confined(...a.paths);
 			if (bad) return bad;
 			return submitting(
@@ -1273,6 +1303,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 					const files = await Promise.all((a.paths as string[]).map((item) => session.asBrowser.localPath(item)));
 					return describePage(await session.browser.upload(chat, a.ref, files));
 				},
+				context,
 			);
 		}),
 	);

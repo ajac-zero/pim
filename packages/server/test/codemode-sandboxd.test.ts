@@ -653,4 +653,32 @@ describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
 			expect(gate.actions, `flipDelay ${flipDelayMs}`).toBe(1);
 		}
 	});
+
+	// The active-CPU budget is retained across a park, not reset on wake: leg 1 burns ~800ms of
+	// a 1200ms budget before parking at the first gate; the wake replays that loop (800ms of the
+	// retained 400ms) and stops at the limit before the gated call is ever re-executed — so its
+	// action count stays 0. With a fresh budget per wake it would act once before stopping.
+	it("retains the active CPU budget across a park instead of resetting it on wake", async () => {
+		const client = await spawnSandboxd({ PIM_SANDBOXD_SLICE_MS: "60000" });
+		const gate = { approved: false, actions: 0 };
+		const gated = [declaredTool("gated", {})];
+		const impls = () => defaultImpls({ gated: gatedImpl(gate) });
+		const code = `const t = Date.now(); while (Date.now() - t < 800) {}
+			const a = await tools.gated({});
+			const u = Date.now(); while (Date.now() - u < 500) {}
+			return a;`;
+
+		const runtime1 = new FakeRuntime(impls(), undefined, gated);
+		const parked = await runCodemode(runtime1, code, { maxActiveCpuMs: 1_200 }, client);
+		expect(parked.parked, parked.text).toBe(true);
+		expect(gate.actions).toBe(0);
+
+		gate.approved = true;
+		const runtime2 = new FakeRuntime(impls(), runtime1.share(), gated);
+		const resumed = await runCodemode(runtime2, code, { maxActiveCpuMs: 1_200 }, client);
+		expect(resumed.parked).toBe(false);
+		expect(resumed.isError, resumed.text).toBe(true);
+		expect(resumed.text).toMatch(/active compute limit/i);
+		expect(gate.actions).toBe(0);
+	});
 });

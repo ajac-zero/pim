@@ -1,5 +1,6 @@
 //! Pim's Outpost engine in pure Rust.
 
+pub mod browser;
 pub mod coding;
 pub mod control;
 pub mod credentials;
@@ -9,6 +10,7 @@ pub mod files;
 pub mod journal;
 pub mod pairing;
 pub mod protocol;
+pub mod triggers;
 
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {

@@ -319,9 +319,12 @@ describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
 	}
 
 	/** A tool gated on a human approval: parks (suspend result) until `gate.approved`, then acts once. */
-	function gatedImpl(gate: { approved: boolean; actions: number }): ToolImpl {
+	function gatedImpl(gate: { approved: boolean; denied?: boolean; actions: number }): ToolImpl {
 		return async () => {
-			if (!gate.approved) return { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
+			if (!gate.approved) {
+				if (gate.denied) return { output: [{ type: "text", text: "Approval denied by the user." }], isError: true };
+				return { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
+			}
 			gate.actions++;
 			return textResult("gated-done");
 		};
@@ -596,5 +599,58 @@ describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
 		expect(after.isError, after.text).toBe(true);
 		expect(after.text).toMatch(/cancelled/i);
 		expect(gate.actions).toBe(0);
+	});
+
+	// Denial while parked: the wake resumes the same await with the denial as a tool error,
+	// and the gated action never executes.
+	it("resumes a parked run with the denial outcome and no gated action", async () => {
+		const client = await spawnSandboxd();
+		const gate = { approved: false, denied: false, actions: 0 };
+		const gated = [declaredTool("gated", {})];
+		const impls = () => defaultImpls({ gated: gatedImpl(gate) });
+		const code = `try { return await tools.gated({}); } catch (e) { return "caught-denial:" + String(e.message ?? e); }`;
+
+		const runtime1 = new FakeRuntime(impls(), undefined, gated);
+		const parked = await runCodemode(runtime1, code, { maxActiveCpuMs: 5_000 }, client);
+		expect(parked.parked, parked.text).toBe(true);
+		expect(gate.actions).toBe(0);
+
+		gate.denied = true;
+		const runtime2 = new FakeRuntime(impls(), runtime1.share(), gated);
+		const resumed = await runCodemode(runtime2, code, { maxActiveCpuMs: 5_000 }, client);
+		expect(resumed.parked).toBe(false);
+		expect(resumed.isError, resumed.text).toBe(false);
+		// The await resumed on the script's catch branch with the tool error, not a success value.
+		expect(resumed.text).toMatch(/caught-denial:/);
+		expect(resumed.text).not.toContain("gated-done");
+		expect(gate.actions).toBe(0);
+	});
+
+	// Approval racing the park check: flip the approval while the first leg is between filing
+	// and the park poll. Either branch — continued live, or parked then woken — must converge
+	// on the correct result with exactly one gated action.
+	it("converges to exactly one action when approval races the park check", async () => {
+		const client = await spawnSandboxd();
+		for (const flipDelayMs of [0, 50, 150]) {
+			const gate = { approved: false, actions: 0 };
+			const gated = [declaredTool("gated", {})];
+			const impls = () => defaultImpls({ gated: gatedImpl(gate) });
+			const code = "return await tools.gated({});";
+			let runtime = new FakeRuntime(impls(), undefined, gated);
+			const first = runCodemode(runtime, code, { maxActiveCpuMs: 5_000 }, client);
+			await sleep(flipDelayMs);
+			gate.approved = true;
+			let result = await first;
+			// If the race parked the run, wake it with the approval in place and finish the leg.
+			for (let leg = 0; leg < 3 && result.parked; leg++) {
+				const next = new FakeRuntime(impls(), runtime.share(), gated);
+				runtime = next;
+				result = await runCodemode(runtime, code, { maxActiveCpuMs: 5_000 }, client);
+			}
+			expect(result.parked, `flipDelay ${flipDelayMs}`).toBe(false);
+			expect(result.isError, result.text).toBe(false);
+			expect(result.text).toContain("gated-done");
+			expect(gate.actions, `flipDelay ${flipDelayMs}`).toBe(1);
+		}
 	});
 });

@@ -2066,6 +2066,7 @@ name = "pim-outpost"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "core-foundation",
  "libc",
  "pim-client",
  "png",

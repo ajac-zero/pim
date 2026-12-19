@@ -9,6 +9,7 @@ pub mod exec;
 pub mod files;
 pub mod journal;
 pub mod pairing;
+pub mod platform;
 pub mod protocol;
 pub mod triggers;
 
@@ -27,7 +28,8 @@ pub(crate) mod testutil {
         loop {
             // SAFETY: signal 0 only asks whether the process exists.
             let exists = unsafe { libc::kill(pid, 0) } == 0;
-            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.rsplit(')').next().map(|rest| rest.trim_start().starts_with('Z'))).unwrap_or(false);
+            // A zombie only waits to be reaped: `ps` says `Z` for its state (macOS has no /proc).
+            let zombie = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim_start().starts_with('Z')).unwrap_or(false);
             if !exists || zombie {
                 return true;
             }

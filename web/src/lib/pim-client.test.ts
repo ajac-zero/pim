@@ -272,6 +272,37 @@ describe("watching files", () => {
     expect(sent(second)).toHaveLength(2);
   });
 
+  it("opens the chat on screen for an ask that arrived before its canvas was listening, once one listens", () => {
+    const client = new PimClient();
+    client.open("s1");
+    const socket = latest();
+    socket.serve();
+    // The chat is on screen but its canvas page has not mounted its listener yet:
+    // the ask must not wait until the person next navigates to this chat.
+    socket.say({
+      type: "canvas_open",
+      session: "s1",
+      path: "/workspace/a.ts",
+      line: 4,
+    });
+    socket.say({
+      type: "pimos_open",
+      chatId: "s1",
+      target: { kind: "file", path: "/workspace/b.ts" },
+    });
+    const asked = vi.fn();
+    client.listenCanvas(asked);
+    expect(asked.mock.calls).toEqual([
+      [{ type: "open", path: "/workspace/a.ts", line: 4 }],
+      [{ type: "open", path: "/workspace/b.ts" }],
+    ]);
+    // Once delivered, a later listener isn't told again.
+    const again = vi.fn();
+    client.listenCanvas(again);
+    expect(again).not.toHaveBeenCalled();
+    expect(readLeftCanvas()).toEqual({});
+  });
+
   it("passes on what agents ask of the canvas of the chat on screen, and answers", () => {
     const client = new PimClient();
     client.open("s1");

@@ -193,6 +193,8 @@ export class PimClient {
   /** Who hears of each watched file, by its canonical path; Pim is asked to watch a file while someone does. */
   #files = new Map<string, Set<(change: FileChange) => void>>();
   #canvas = new Set<(request: CanvasRequest) => void>();
+  /** Canvas asks for the chat on screen that arrived before its canvas was listening, by session: delivered at once when one listens. */
+  #canvasWaiting = new Map<string, CanvasRequest[]>();
   handlers: ClientHandlers = {};
 
   constructor() {
@@ -319,6 +321,7 @@ export class PimClient {
     this.#remembered.clear();
     this.#warmed.clear();
     this.#pending.clear();
+    this.#canvasWaiting.clear();
     this.#v2?.clearCache();
     void wipeV2Cache();
     this.#stream = EMPTY_STREAM;
@@ -405,9 +408,38 @@ export class PimClient {
   /** Hears of what agents ask of the canvas of the chat on screen. Returns how to stop. */
   listenCanvas(listener: (request: CanvasRequest) => void) {
     this.#canvas.add(listener);
+    const session = this.#state.session;
+    const waiting = session ? this.#canvasWaiting.get(session) : undefined;
+    if (session && waiting?.length) {
+      this.#canvasWaiting.delete(session);
+      for (const request of waiting)
+        for (const current of [...this.#canvas]) current(request);
+    }
     return () => {
       this.#canvas.delete(listener);
     };
+  }
+
+  /**
+   * Gives an agent's canvas ask to the chat it names: live to its canvas when
+   * that chat is on screen and listening, kept for that chat when no canvas is
+   * listening for it yet (delivered when one listens, line included), and
+   * remembered under that chat when another chat is on screen. A background
+   * ask never switches the person's chat or touches the canvas on screen.
+   */
+  #deliverCanvas(session: string, request: CanvasRequest) {
+    if (session !== this.#state.session) {
+      // The remembered canvas names no line, so a kept file opens at its start.
+      if (request.type === "open") rememberCanvasTab(session, request.path);
+      return;
+    }
+    if (this.#canvas.size > 0) {
+      for (const listener of [...this.#canvas]) listener(request);
+      return;
+    }
+    const waiting = this.#canvasWaiting.get(session) ?? [];
+    waiting.push(request);
+    this.#canvasWaiting.set(session, waiting);
   }
 
   answerCanvas(request: string, answer: CanvasAnswer) {
@@ -768,44 +800,28 @@ export class PimClient {
           return;
         }
         // A file or a computer app opens in the canvas of the chat it names, or of the chat on
-        // screen when it names none. For any other chat it is kept under that chat and opens
-        // when the person chooses it: a background agent never switches the person's chat,
-        // and never replaces the canvas of the chat on screen.
+        // screen when it names none (see `#deliverCanvas`).
         const target = open.chatId ?? this.#state.session;
         if (!target) return;
-        if (target === this.#state.session && this.#canvas.size > 0) {
-          const request: CanvasRequest = { type: "open", path: action.tab };
-          for (const listener of [...this.#canvas]) listener(request);
-          return;
-        }
-        rememberCanvasTab(target, action.tab);
+        this.#deliverCanvas(target, { type: "open", path: action.tab });
         return;
       }
       case "canvas_open": {
-        if (message.session === this.#state.session && this.#canvas.size > 0) {
-          const request: CanvasRequest = {
-            type: "open",
-            path: message.path,
-            ...(message.line !== undefined && { line: message.line }),
-          };
-          for (const listener of [...this.#canvas]) listener(request);
-          return;
-        }
-        // Another chat's canvas, or this chat's is not mounted: kept for the chat it names,
-        // without switching to it. The remembered canvas names no line, so a kept file
-        // opens at its start; a file opened live in its own chat keeps its line.
-        rememberCanvasTab(message.session, message.path);
+        this.#deliverCanvas(message.session, {
+          type: "open",
+          path: message.path,
+          ...(message.line !== undefined && { line: message.line }),
+        });
         return;
       }
       case "canvas_query": {
         // Only the canvas on screen can answer; another chat's tabs are not this one's.
         if (message.session !== this.#state.session) return;
-        const request: CanvasRequest = {
+        this.#deliverCanvas(message.session, {
           type: "query",
           request: message.request,
           what: message.what,
-        };
-        for (const listener of [...this.#canvas]) listener(request);
+        });
         return;
       }
       default:

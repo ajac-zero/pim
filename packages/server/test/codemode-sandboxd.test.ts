@@ -102,7 +102,8 @@ class FakeRuntime {
 			now: () => this.#startedAt + (Date.now() - this.#startedAt),
 			agent: async () => ({ callable, extensions: [] }),
 			commit: async (change: (tx: { doc: (token: unknown, id: unknown) => Promise<unknown> }) => unknown) => change(tx),
-			snapshot: async () => undefined,
+			// Nested-call docs carry the nested task id the engine reads for park/divergence checks.
+			snapshot: async (_token: unknown, _id: unknown, key?: unknown) => (typeof key === "string" && /^c\d+$/.test(key) ? { taskId: 1 } : undefined),
 			getTask: async () => undefined,
 			env: undefined,
 			executeTool: async (name: string, args: Record<string, unknown>, _context: unknown, options?: { key?: string }) => {
@@ -112,7 +113,8 @@ class FakeRuntime {
 				const impl = this.impls[name];
 				if (!impl) throw new Error(`no fake tool ${name}`);
 				const result = await impl(args);
-				if (key !== undefined) this.dedup.set(key, structuredClone(result));
+				// A result parked on an approval stores nothing: the wake re-executes the nested call.
+				if (key !== undefined && (result as { control?: { suspend?: unknown } }).control?.suspend !== true) this.dedup.set(key, structuredClone(result));
 				return result;
 			},
 		};
@@ -125,7 +127,7 @@ async function runCodemode(
 	limits?: { maxActiveCpuMs?: number },
 	sharedClient?: SandboxdClient,
 	engineOptions?: { app?: unknown; abortSignal?: AbortSignal },
-): Promise<{ text: string; details: PimCodemodeToolDetails | undefined; isError: boolean }> {
+): Promise<{ text: string; details: PimCodemodeToolDetails | undefined; isError: boolean; parked: boolean }> {
 	const mock = sharedClient ? undefined : new MockSandboxd();
 	const client = sharedClient ?? new SandboxdClient({ url: await mock!.start() });
 	const sandbox = new SandboxdCodemodeSandbox({ client });
@@ -151,14 +153,17 @@ async function runCodemode(
 			: {}),
 	});
 	const result = (await (tool.execute as (...args: unknown[]) => Promise<never>)({ code }, runtime.api(), { abortSignal: engineOptions?.abortSignal })) as {
+		kind?: string;
 		output: { type: string; text?: string }[];
 		isError?: boolean;
 		details?: PimCodemodeToolDetails;
 	};
+	if (result.kind === "wait" || result.kind === "sleep") return { text: "", details: undefined, isError: false, parked: true };
 	return {
 		text: result.output.filter((item) => item.type === "text").map((item) => item.text ?? "").join("\n"),
 		details: result.details,
 		isError: result.isError === true,
+		parked: false,
 	};
 }
 
@@ -295,6 +300,33 @@ const LIVE_BIN =
 	join(process.cwd(), "..", "..", "services", "sandboxd", "target", "debug", "sandboxd");
 
 describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
+	/** Spawns a real sandboxd on a free port and registers cleanup; each call is a fresh VM host. */
+	async function spawnSandboxd(env: Record<string, string> = {}): Promise<SandboxdClient> {
+		const server = createServer();
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const address = server.address();
+		const port = address && typeof address === "object" ? address.port : 0;
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		const child = spawn(LIVE_BIN, [], { env: { ...process.env, PIM_SANDBOXD_BIND: `127.0.0.1:${port}`, ...env }, stdio: "ignore" });
+		const client = new SandboxdClient({ url: `ws://127.0.0.1:${port}` });
+		cleanups.push(async () => {
+			await client.close().catch(() => undefined);
+			child.kill("SIGTERM");
+		});
+		for (let attempt = 0; attempt < 50 && !(await client.healthz()); attempt++) await sleep(100);
+		expect(await client.healthz()).toBe(true);
+		return client;
+	}
+
+	/** A tool gated on a human approval: parks (suspend result) until `gate.approved`, then acts once. */
+	function gatedImpl(gate: { approved: boolean; actions: number }): ToolImpl {
+		return async () => {
+			if (!gate.approved) return { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
+			gate.actions++;
+			return textResult("gated-done");
+		};
+	}
+
 	it("runs sequential, parallel and replayed scripts through the real VM", async () => {
 		const server = createServer();
 		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -483,5 +515,86 @@ describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
 		const after = await runCodemode(new FakeRuntime(defaultImpls()), "return 1 + 1;", { maxActiveCpuMs: 5_000 }, client);
 		expect(after.isError, after.text).toBe(false);
 		expect(after.text).toContain("2");
+	});
+
+	// Durable sleep at the approval frontier: once every issued call is journaled and the VM is
+	// quiescent on calls parked on approvals, the VM is terminated (its sandboxd permit released)
+	// and the outer call parks on the nested tasks. The approval wakes the same outer execution,
+	// which replays deterministically and reattaches the same nested call — no second approval,
+	// no second action. A fresh sandboxd on the resume leg proves no VM state survives the park.
+	it("parks at the approval frontier, releases the VM, and resumes on approval after a restart", async () => {
+		const clientA = await spawnSandboxd();
+		const gate = { approved: false, actions: 0 };
+		const gated = [declaredTool("gated", {})];
+		const impls = () => defaultImpls({ gated: gatedImpl(gate) });
+		const code = `const [a, b] = await Promise.all([tools.echo({ text: "x" }), tools.gated({})]); return a + "|" + b;`;
+
+		const runtime1 = new FakeRuntime(impls(), undefined, gated);
+		const parked = await runCodemode(runtime1, code, { maxActiveCpuMs: 5_000 }, clientA);
+		expect(parked.parked, parked.text).toBe(true);
+		expect(gate.actions).toBe(0);
+		// The VM is gone: sandboxd holds no execution (or permit) for the parked run. Its abort
+		// cleanup lands asynchronously, so poll briefly — still with the approval outstanding.
+		for (let attempt = 0; attempt < 30 && (await clientA.status()).activeExecutions > 0; attempt++) await sleep(100);
+		expect((await clientA.status()).activeExecutions).toBe(0);
+
+		// Approval lands; the wake runs on a brand-new sandboxd host (restart while parked).
+		gate.approved = true;
+		const clientB = await spawnSandboxd();
+		const runtime2 = new FakeRuntime(impls(), runtime1.share(), gated);
+		const resumed = await runCodemode(runtime2, code, { maxActiveCpuMs: 5_000 }, clientB);
+		expect(resumed.isError, resumed.text).toBe(false);
+		expect(resumed.text).toContain("echo:x|gated-done");
+		expect(gate.actions).toBe(1);
+		// Attempts across both legs (runs are shared): the settled concurrent echo ran once in
+		// leg 1 and was journaled, not re-executed on replay; the gated call was attempted in
+		// leg 1 (parked, no action) and once more on the wake, where it acted exactly once.
+		expect(runtime2.runs.filter((name) => name === "echo")).toHaveLength(1);
+		expect(runtime2.runs.filter((name) => name === "gated")).toHaveLength(2);
+	});
+
+	it("does not park or duplicate the action when approval is already granted", async () => {
+		const client = await spawnSandboxd();
+		const gate = { approved: true, actions: 0 };
+		const runtime = new FakeRuntime(defaultImpls({ gated: gatedImpl(gate) }), undefined, [declaredTool("gated", {})]);
+		const result = await runCodemode(runtime, "return await tools.gated({});", { maxActiveCpuMs: 5_000 }, client);
+		expect(result.parked).toBe(false);
+		expect(result.isError, result.text).toBe(false);
+		expect(result.text).toContain("gated-done");
+		expect(gate.actions).toBe(1);
+	});
+
+	it("does not resurrect a parked run cancelled while it waited", async () => {
+		const client = await spawnSandboxd();
+		const gate = { approved: false, actions: 0 };
+		const runtime = new FakeRuntime(defaultImpls({ gated: gatedImpl(gate) }), undefined, [declaredTool("gated", {})]);
+		const sandbox = new SandboxdCodemodeSandbox({ client });
+		cleanups.push(async () => sandbox.close().catch(() => undefined));
+		const tool = createPimCodemodeTool({
+			sandbox,
+			ownerId: "o_ada",
+			chatOf: async () => null,
+			principalOf: async () => {
+				throw new Error("principal not needed in these tests");
+			},
+			limits: { maxActiveCpuMs: 5_000 },
+		});
+		const code = "return await tools.gated({});";
+		const first = (await (tool.execute as (...args: unknown[]) => Promise<never>)({ code }, runtime.api(), {})) as { kind?: string };
+		expect(first.kind).toBe("wait");
+
+		const cancel = (tool as unknown as { cancel?: (args: unknown, api: unknown, ctx: unknown) => Promise<void> }).cancel;
+		expect(cancel).toBeDefined();
+		const controller = new AbortController();
+		controller.abort(new Error("cancelled by user"));
+		await cancel!({ code }, runtime.api(), { abortSignal: controller.signal });
+
+		// A late approval must not resurrect the cancelled run or perform its action.
+		gate.approved = true;
+		const after = await runCodemode(runtime, code, { maxActiveCpuMs: 5_000 }, client);
+		expect(after.parked).toBe(false);
+		expect(after.isError, after.text).toBe(true);
+		expect(after.text).toMatch(/cancelled/i);
+		expect(gate.actions).toBe(0);
 	});
 });

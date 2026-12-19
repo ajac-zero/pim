@@ -11,7 +11,7 @@ import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import { toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
 import type { CodemodeHostCall, CodemodeOutcome, CodemodeResult, CodemodeRun, CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
 import { CODEMODE_SOURCE_GRAMMAR, parseCodemodeSource } from "@earendil-works/pi-codemode/source";
-import { defineDoc, defineExtension, defineTool, type Extension, type JsonObject, NestedCallDoc, section, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import { defineDoc, defineExtension, defineTool, type Extension, type JsonObject, NestedCallDoc, section, type TaskId, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME, CodemodeStoreDoc } from "@earendil-works/pi-durable/codemode";
 import { Type } from "typebox";
 import type { App } from "@pim/app/app";
@@ -95,6 +95,8 @@ type RunState = {
 	start?: Start;
 	outputDir?: string;
 	result?: JsonObject;
+	/** Set by the tool's `cancel()` hook when a parked run is aborted: a late wake must not resurrect it. */
+	cancelled?: boolean;
 };
 
 type JournalEntry = {
@@ -494,6 +496,15 @@ class PimCodemodeCall {
 	private emittedArtifacts: ImageArtifactRef[] = [];
 	private gate: Promise<void>;
 	private openGate!: () => void;
+	// Durable sleep at the approval frontier: launched calls not yet settled in this incarnation,
+	// those a nested tool parked on a human approval, and the park itself once decided. Parking
+	// aborts the VM (releasing its sandboxd execution permit) and parks this call on the nested
+	// tasks; the wake replays deterministically from the journal and reattaches the same calls.
+	private inflight = new Map<number, CodemodeHostCall>();
+	private parkedNested = new Set<number>();
+	private parkTimer: ReturnType<typeof setTimeout> | undefined;
+	private parking = false;
+	private parkTaskIds: TaskId[] = [];
 
 	// Active QuickJS compute budget: ticks ONLY while the VM is actively running JS (`inFlightDeliveries > 0`),
 	// paused completely while waiting on nested tool calls or human approvals!
@@ -524,6 +535,10 @@ class PimCodemodeCall {
 		if (this.activeCpuTimer !== undefined) {
 			clearTimeout(this.activeCpuTimer);
 			this.activeCpuTimer = undefined;
+		}
+		if (this.parkTimer !== undefined) {
+			clearTimeout(this.parkTimer);
+			this.parkTimer = undefined;
 		}
 	}
 
@@ -574,7 +589,7 @@ class PimCodemodeCall {
 		return { app, chat, p };
 	}
 
-	async execute(source: string): Promise<ToolExecutionResult> {
+	async execute(source: string): Promise<ToolExecutionResult | ToolPark> {
 		const { code, options: sourceOptions } = parseCodemodeSource(source);
 		const { api, context } = this;
 		const agent = await api.agent(context);
@@ -617,6 +632,13 @@ class PimCodemodeCall {
 		const found = await api.commit(async (tx) => {
 			const run = await tx.doc(PimCodemodeRunDoc, api.taskId);
 			if (run.result !== undefined) return { kind: "done" as const, done: copyJson(run.result) as unknown as ToolExecutionResult };
+			if (run.cancelled === true) {
+				// Aborted while parked (the tool's `cancel()` hook): a late wake must not resurrect the run.
+				run.result = copyJson(errorResult("Script cancelled while it was waiting for a host call.") as unknown as JsonObject, {
+					omitUndefinedProperties: true,
+				}) as JsonObject;
+				return { kind: "done" as const, done: copyJson(run.result) as unknown as ToolExecutionResult };
+			}
 			const rerun = run.start !== undefined;
 			if (run.start === undefined) {
 				const store = await tx.doc(CodemodeStoreDoc, api.conversationId);
@@ -700,6 +722,12 @@ class PimCodemodeCall {
 			const result = await this.run.result;
 			this.clearTimers();
 
+			if (this.parking) {
+				// The VM was aborted at the durable approval frontier; the nested tasks keep their
+				// pending approvals independently. Park on them (cancellation wins over parking).
+				context.abortSignal?.throwIfAborted();
+				return { kind: "wait", on: this.parkTaskIds, policy: "allSettled", checkpoint: { calls: [...this.parkedNested].sort((a, b) => a - b) } };
+			}
 			if (this.failure !== undefined) throw this.failure;
 			if (this.ended !== undefined) return this.ended;
 			context.abortSignal?.throwIfAborted();
@@ -752,7 +780,7 @@ class PimCodemodeCall {
 	}
 
 	private get stopped(): boolean {
-		return this.ended !== undefined || this.failure !== undefined || this.run?.finished === true;
+		return this.ended !== undefined || this.failure !== undefined || this.parking || this.run?.finished === true;
 	}
 
 	private fail(error: unknown): void {
@@ -942,14 +970,17 @@ class PimCodemodeCall {
 			this.diverge(`call ${call.id} is ${describeCall(call)}, but was a tool call`);
 			return;
 		}
+		this.inflight.set(call.id, call);
 		void this.gate
 			.then(() => this.callTool(call, true))
 			.then(
 				(outcome) => {
+					this.inflight.delete(call.id);
 					this.ready.set(call.id, outcome);
 					this.deliverReplayed();
 				},
 				(error) => {
+					this.inflight.delete(call.id);
 					if (this.stopped) return;
 					if (this.context.abortSignal?.aborted) this.fail(error);
 					else this.diverge(`call ${call.id} is ${describeCall(call)}: ${errorMessage(error)}`);
@@ -997,7 +1028,10 @@ class PimCodemodeCall {
 			// The first idle of a rerun may jump straight past seq 0 (several results consumed
 			// in one VM stretch), so release on any idle, not only seq 0; release() is idempotent.
 			if (this.rerun && !this.released) void this.release();
-			if (seq === this.journalLength) void this.pump();
+			if (seq === this.journalLength) {
+				void this.pump();
+				this.scheduleParkCheck();
+			}
 			return;
 		}
 		if (seq !== this.nextReplayed) return;
@@ -1009,6 +1043,61 @@ class PimCodemodeCall {
 		this.replaying = false;
 		void this.pump();
 		void this.release();
+	}
+
+	/**
+	 * Sleep at the approval frontier: when the VM is quiescent, every issued call is durable in
+	 * the journal, and every still-outstanding call is a nested task parked on a human approval,
+	 * abort the VM instead of holding its sandboxd execution (and permit) open across the wait.
+	 * The nested tasks keep their approvals; `execute()` returns a `wait` park on them, and the
+	 * wake replays deterministically to the same frontier and reattaches the same calls by key.
+	 * Checked by polling only while idle at a durable frontier with calls outstanding — the rare
+	 * state this exists for — and re-verified synchronously before the abort, so a call settling
+	 * in the meantime (approval racing the park) simply continues live instead.
+	 */
+	private scheduleParkCheck(): void {
+		if (this.parking || this.parkTimer !== undefined || this.stopped || this.replaying || !this.released) return;
+		if (this.inflight.size === 0 || this.inFlightDeliveries > 0) return;
+		this.parkTimer = setTimeout(() => {
+			this.parkTimer = undefined;
+			void this.maybePark().then(() => {
+				if (!this.parking && !this.stopped && this.inflight.size > 0 && this.inFlightDeliveries === 0) this.scheduleParkCheck();
+			});
+		}, 200);
+	}
+
+	private async maybePark(): Promise<void> {
+		if (this.parking || this.stopped || this.replaying || !this.released) return;
+		if (this.committing || this.queue.length > 0 || this.acks.size > 0 || this.inFlightDeliveries > 0) return;
+		const pending = [...this.inflight.values()];
+		if (pending.length === 0 || pending.some((call) => call.target !== "tool")) return;
+		const taskIds: TaskId[] = [];
+		for (const call of pending) {
+			const taskId = (await this.api.snapshot(NestedCallDoc, this.api.taskId, `c${call.id}`, this.context))?.taskId;
+			if (taskId === undefined) return;
+			if (!this.parkedNested.has(call.id)) {
+				const state = ((await this.api.getTask(taskId, this.context))?.state as { status?: string } | undefined)?.status;
+				if (state !== "waiting" && state !== "sleeping") return;
+			}
+			taskIds.push(taskId);
+		}
+		// Re-verify synchronously: nothing settled, queued, or was cancelled across the reads above.
+		if (
+			this.parking ||
+			this.stopped ||
+			this.committing ||
+			this.queue.length > 0 ||
+			this.inFlightDeliveries > 0 ||
+			this.context.abortSignal?.aborted ||
+			this.inflight.size !== pending.length ||
+			pending.some((call) => !this.inflight.has(call.id))
+		) {
+			return;
+		}
+		this.parking = true;
+		this.parkTaskIds = taskIds;
+		for (const call of pending) this.parkedNested.add(call.id);
+		this.controller.abort(new Error("Codemode script parked while waiting for host calls."));
 	}
 
 	private async release(): Promise<void> {
@@ -1057,6 +1146,7 @@ class PimCodemodeCall {
 
 	private launch(call: CodemodeHostCall): void {
 		if (this.stopped) return;
+		this.inflight.set(call.id, call);
 		const running =
 			call.target === "tool"
 				? this.callTool(call, false).then((outcome) => ({ outcome }))
@@ -1070,11 +1160,19 @@ class PimCodemodeCall {
 					}));
 		running.then(
 			(done) => {
+				// A nested tool that parked on an approval stays outstanding for the park frontier;
+				// its outcome is reconstructed by replay reattaching the same nested call.
+				if (this.parkedNested.has(call.id)) {
+					this.scheduleParkCheck();
+					return;
+				}
+				this.inflight.delete(call.id);
 				if (this.stopped) return;
 				this.queue.push({ id: call.id, at: this.api.now(), ...done });
 				void this.pump();
 			},
 			(error) => {
+				this.inflight.delete(call.id);
 				if (this.stopped) return;
 				if (this.context.abortSignal?.aborted) this.fail(error);
 				else this.diverge(`call ${call.id} is ${describeCall(call)}: ${errorMessage(error)}`);
@@ -1116,6 +1214,13 @@ class PimCodemodeCall {
 			result = await this.api.executeTool(call.name, args, this.context, { key: `c${call.id}` });
 		} finally {
 			this.releaseToolSlot();
+		}
+		// Defensive: the durable runner normally parks the nested call itself and never returns a
+		// suspend result here (this await stays pending until the nested task settles). If one does
+		// surface (direct tool harnesses), treat the call as parked on its approval, not settled.
+		if ((result as { control?: { suspend?: unknown } }).control?.suspend === true) {
+			this.parkedNested.add(call.id);
+			return { ok: false, message: "Waiting for a person's approval." };
 		}
 		const structured = this.start.tools.find((tool) => tool.name === call.name)?.structured === true;
 		const diagnostics = result.diagnostics ?? [];
@@ -1366,6 +1471,18 @@ export function createPimCodemodeTool(options: PimCodemodeExtensionOptions): Too
 		callers: ["model"],
 		replay: "safe",
 		execute: (args, api, context) => new PimCodemodeCall(options, api, context).execute(args.code),
+		// Aborted while parked at the approval frontier: record the cancellation durably so a
+		// late approval wake cannot resurrect the run. The nested approvals keep their own
+		// lifecycle; nothing here completes or reissues them.
+		cancel: async (_args, api, context) => {
+			await api.commit(async (tx) => {
+				const run = await tx.doc(PimCodemodeRunDoc, api.taskId);
+				run.cancelled = true;
+				run.result ??= copyJson(errorResult("Script cancelled while it was waiting for a host call.") as unknown as JsonObject, {
+					omitUndefinedProperties: true,
+				}) as JsonObject;
+			}, context);
+		},
 	});
 }
 

@@ -8,7 +8,9 @@
  * - Scoped `withOutpostContext(name, async (outpost) => ...)` resolving the outpost name once through the journaled
  *   `__pim_resolve_outpost` global and binding an immutable lexical `outpost` object whose methods invoke
  *   `__pim_outpost_call` (translated by the host into durable nested `outpost_*` tool calls with the captured
- *   `{ outpostId, incarnation, label }` before admission).
+ *   `{ outpostId, incarnation, label }` before admission). The handle is the plain frozen object itself: the
+ *   psychoscript sandbox exposes neither `Proxy` nor `Reflect`, so the wrapper must not use them (an unknown
+ *   method is then simply `undefined`, and calling it fails as ordinary JavaScript does).
  * - `listOutposts()` via the journaled global of the same name.
  *
  * The wrapper is hashed (`WRAPPER_HASH`) and persisted in `CodemodeRunDoc.start` so in-flight scripts from an
@@ -82,13 +84,7 @@ function buildHeader(): string {
 		`  }`,
 		`  handle.coding = Object.freeze(codingHandle);`,
 		`  Object.freeze(handle);`,
-		`  const proxy = new Proxy(handle, {`,
-		`    get(obj, prop, receiver) {`,
-		`      if (typeof prop !== "string" || prop in obj || prop in Object.prototype || prop === "then" || prop === "toJSON") return Reflect.get(obj, prop, receiver);`,
-		`      throw new TypeError("outpost." + prop + " does not exist. Available methods: " + __pimMethods.join(", ") + ", coding.start, coding.steer, coding.interrupt, coding.runCheck, coding.commands, coding.status, coding.stop, coding.discardWorkspace.");`,
-		`    }`,
-		`  });`,
-		`  return await fn(proxy);`,
+		`  return await fn(handle);`,
 		`}`,
 		`let __pimResult;`,
 		`try {`,

@@ -552,6 +552,19 @@ describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 		expect(custom.PATH!.split(":")).toContain("/Users/anibal/.local/bin");
 	});
 
+	it("builds the engine child's environment through the augmenting helper on the normal app startup path", async () => {
+		// The Swift helper alone is not enough: OutpostAppController's normal startup
+		// (startEngineIfConfigured) must route the engine Process environment through
+		// its engineEnvironment seam into OutpostChildEnvironment, never copy
+		// ProcessInfo env unchanged — that copy is what left a GUI-launched app with
+		// LaunchServices' short PATH and no ~/.local/bin.
+		const controller = await fs.readFile(new URL("../macos/Sources/PimOutpostApp/OutpostAppController.swift", import.meta.url), "utf8");
+		expect(controller).toContain("process.environment = Self.engineEnvironment(from: ProcessInfo.processInfo.environment)");
+		const seam = /static func engineEnvironment\(from source: \[String: String\]\) -> \[String: String\] \{\s*OutpostChildEnvironment\.childEnvironment\(from: source\)\s*\}/;
+		expect(controller).toMatch(seam);
+		expect(controller).not.toContain("var env = ProcessInfo.processInfo.environment");
+	});
+
 	it("ensures a real spawned shell on the darwin path cannot see helper path, IPC socket, or credential variables", async () => {
 		const saved: Record<string, string | undefined> = {};
 		const injected: Record<string, string> = {

@@ -461,6 +461,14 @@ final class OutpostAppController: ObservableObject {
 		})
 	}
 
+	/// The environment the engine child is launched with. Kept as this type's own
+	/// seam so normal app startup provably builds its environment through
+	/// `OutpostChildEnvironment` (scrubbed credentials, augmented PATH) rather
+	/// than copying `ProcessInfo` env unchanged.
+	static func engineEnvironment(from source: [String: String]) -> [String: String] {
+		OutpostChildEnvironment.childEnvironment(from: source)
+	}
+
 	private func startEngineIfConfigured() {
 		guard let cfg = config else { return }
 		stopEngine()
@@ -513,7 +521,7 @@ final class OutpostAppController: ObservableObject {
 		// and a PATH that includes the user's own bin and Homebrew even when
 		// LaunchServices handed us only its short system PATH. The engine and, through
 		// it, coding/shell children inherit this PATH.
-		process.environment = OutpostChildEnvironment.childEnvironment(from: ProcessInfo.processInfo.environment)
+		process.environment = Self.engineEnvironment(from: ProcessInfo.processInfo.environment)
 
 		let credPipe = Pipe()
 		process.standardInput = credPipe

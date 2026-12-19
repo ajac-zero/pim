@@ -464,9 +464,11 @@ describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
 			abortSignal: controller.signal,
 		});
 		await sleep(400);
+		const abortAt = Date.now();
 		controller.abort();
 		// Cancellation may surface as an error result or as the execution promise rejecting with
-		// the abort reason; either way it names the cancellation and stops the wait promptly.
+		// the abort reason; either way it must name the cancellation and stop the wait promptly —
+		// long before the slow tool's own 5s would have completed it.
 		let cancelledText = "";
 		try {
 			const cancelled = await cancelling;
@@ -476,6 +478,7 @@ describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
 			cancelledText = String((error as Error)?.message ?? error);
 		}
 		expect(cancelledText).toMatch(/abort|cancel/i);
+		expect(Date.now() - abortAt).toBeLessThan(2_000);
 
 		const after = await runCodemode(new FakeRuntime(defaultImpls()), "return 1 + 1;", { maxActiveCpuMs: 5_000 }, client);
 		expect(after.isError, after.text).toBe(false);

@@ -17,7 +17,7 @@ const root = path.resolve(__dirname, "..");
 const graph = buildGraph(root);
 const scope = (...files: string[]) => selectScope(files, graph, { root });
 const jobs = (s: ReturnType<typeof scope>) => Object.entries(s.jobs as Record<string, boolean>).filter(([, on]) => on).map(([name]) => name).sort();
-const ALL_JOBS = ["daemons", "desktop", "image-backend", "image-computer", "image-sandboxd", "image-web", "lint", "lint-web", "node", "packages", "registry", "server", "typecheck", "web", "web-build", "workerd"];
+const ALL_JOBS = ["daemons", "desktop", "image-backend", "image-computer", "image-sandboxd", "image-web", "lint", "lint-web", "node", "packages", "registry", "sandboxd", "server", "typecheck", "web", "web-build", "workerd"];
 
 describe("what a change reaches", () => {
 	it("runs only the web app's jobs, and publishes only its image, for a change to the interface", () => {
@@ -162,12 +162,12 @@ describe("what a change reaches", () => {
 		for (const other of ["packages", "web", "services/computer"]) expect(sandboxd).not.toContain(other);
 	});
 
-	it("builds only the sandboxd image, and booting it is the smoke test's business, for a change to the sidecar", () => {
+	it("builds only the sandboxd image, tests the sidecar, and booting it is the smoke test's business, for a change to the sidecar", () => {
 		const s = scope("services/sandboxd/src/server.rs");
 		expect(s.full).toBe(false);
 		expect(s.components).toEqual(["services/sandboxd"]);
 		expect(s.images).toEqual({ backend: false, web: false, computer: false, sandboxd: true });
-		expect(jobs(s)).toEqual(["image-sandboxd", "lint", "node"]);
+		expect(jobs(s)).toEqual(["image-sandboxd", "lint", "node", "sandboxd"]);
 		// The Compose stack runs the sidecar, so its image reaching a stack that boots it selects the smoke test.
 		expect(s.smoke).toBe(true);
 		expect(scope("deploy/Dockerfile.sandboxd").images.sandboxd).toBe(true);

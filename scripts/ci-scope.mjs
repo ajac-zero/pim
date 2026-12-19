@@ -210,6 +210,8 @@ export function selectScope(files, graph = buildGraph(), options = {}) {
 				"server": checks.packages.server,
 				// The workerd conformance test: the wrangler bundle in Miniflare against real PostgreSQL and MinIO. It runs whenever the Worker or anything it imports changed.
 				workerd: has("packages/worker"),
+				// The sandboxd sidecar's Rust tests (`cargo test` in services/sandboxd): image builds never run on pull requests, so without this job its tests would run in no CI job at all.
+				sandboxd: has("services/sandboxd"),
 				"image-backend": buildImages && images.backend,
 				"image-web": buildImages && images.web,
 				"image-computer": buildImages && images.computer,

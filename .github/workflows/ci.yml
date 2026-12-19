@@ -120,6 +120,18 @@ jobs:
         env:
           SCOPE: ${{ needs.changes.outputs.scope }}
 
+  # The sandboxd sidecar's Rust tests, against the real Psychoscript VM over its WebSocket protocol. Image builds never run on pull requests, so this is the job that covers the crate there.
+  sandboxd:
+    needs: changes
+    if: fromJSON(needs.changes.outputs.scope).jobs.sandboxd
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test sandboxd
+        working-directory: services/sandboxd
+        run: cargo test
+
   # The root's Node project: the computer's tests when the computer is reached (they start real processes: the supervisor of apps), and the repository's own scripts' tests (the import
   # rules, the coverage matrix, this selection) for anything but prose.
   node:
@@ -363,7 +375,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [changes, lint, typecheck, web, web-build, daemons, node, desktop, packages, server, image-backend, image-web, registry, langfuse, image-computer, image-sandboxd, macos, workerd]
+    needs: [changes, lint, typecheck, web, web-build, daemons, sandboxd, node, desktop, packages, server, image-backend, image-web, registry, langfuse, image-computer, image-sandboxd, macos, workerd]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

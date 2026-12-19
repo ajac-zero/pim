@@ -50,6 +50,8 @@ class FakeRuntime {
 	readonly docs = new Map<string, Record<string, unknown>>();
 	readonly dedup = new Map<string, ToolResult>();
 	readonly runs: string[] = [];
+	/** When set, the park budget-retention commit (the one writing `remainingCpuMs`) rejects atomically. */
+	failParkCommits = false;
 	#startedAt = Date.now();
 
 	constructor(
@@ -101,7 +103,19 @@ class FakeRuntime {
 			callId: "call-1",
 			now: () => this.#startedAt + (Date.now() - this.#startedAt),
 			agent: async () => ({ callable, extensions: [] }),
-			commit: async (change: (tx: { doc: (token: unknown, id: unknown) => Promise<unknown> }) => unknown) => change(tx),
+			commit: async (change: (tx: { doc: (token: unknown, id: unknown) => Promise<unknown> }) => unknown) => {
+				if (!this.failParkCommits) return change(tx);
+				// Run the change; if it is the park budget write, roll it back and reject like a lost commit.
+				const runKey = [...this.docs.keys()].find((key) => key.startsWith("pi.codemode.run:"));
+				const before = runKey === undefined ? undefined : (this.docs.get(runKey) as { remainingCpuMs?: number }).remainingCpuMs;
+				const result = await change(tx);
+				const after = runKey === undefined ? undefined : (this.docs.get(runKey) as { remainingCpuMs?: number }).remainingCpuMs;
+				if (runKey !== undefined && after !== before) {
+					(this.docs.get(runKey) as { remainingCpuMs?: number }).remainingCpuMs = before;
+					throw new Error("injected park commit failure");
+				}
+				return result;
+			},
 			// Nested-call docs carry the nested task id the engine reads for park/divergence checks.
 			snapshot: async (_token: unknown, _id: unknown, key?: unknown) => (typeof key === "string" && /^c\d+$/.test(key) ? { taskId: 1 } : undefined),
 			getTask: async () => undefined,
@@ -554,6 +568,18 @@ describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
 		// leg 1 (parked, no action) and once more on the wake, where it acted exactly once.
 		expect(runtime2.runs.filter((name) => name === "echo")).toHaveLength(1);
 		expect(runtime2.runs.filter((name) => name === "gated")).toHaveLength(2);
+	});
+
+	// A failed park commit must fail the run, never report a wait park for a park that was
+	// never persisted: `parking` is declared only after the budget commit lands, and
+	// execute() checks failure before parking.
+	it("fails the run instead of parking when the park budget commit fails", async () => {
+		const client = await spawnSandboxd();
+		const gate = { approved: false, actions: 0 };
+		const runtime = new FakeRuntime(defaultImpls({ gated: gatedImpl(gate) }), undefined, [declaredTool("gated", {})]);
+		runtime.failParkCommits = true;
+		await expect(runCodemode(runtime, "return await tools.gated({});", { maxActiveCpuMs: 5_000 }, client)).rejects.toThrow("injected park commit failure");
+		expect(gate.actions).toBe(0);
 	});
 
 	it("does not park or duplicate the action when approval is already granted", async () => {

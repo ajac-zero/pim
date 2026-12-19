@@ -297,7 +297,7 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 	// ---- approvals and once-only effects ----
 
 	type Prepared = { result: Result } | { summary: string };
-	type GatedPim = { action: string; tool: string; resource?: Record<string, string>; args: Record<string, unknown>; run: () => Promise<{ text: string; isError?: boolean; structuredOutput?: unknown }> };
+	type GatedPim = { context?: any; action: string; tool: string; resource?: Record<string, string>; args: Record<string, unknown>; run: () => Promise<{ text: string; isError?: boolean; structuredOutput?: unknown }> };
 	type GatedOutpost = { context?: any; action: string; tool: string; resource?: Record<string, string>; args: Record<string, unknown>; prepare?: () => Promise<Prepared>; run: (computer: Computer, outpost: ImageArtifactOutpost) => Promise<{ text: string; isError?: boolean; structuredOutput?: unknown }> };
 	const waiting = { output: [{ type: "text", text: "Waiting for a person's approval." }], control: { suspend: true } } as never;
 
@@ -313,6 +313,9 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			const gate = await app.approvals.gate(p, { action: g.action, tool: g.tool, resource: g.resource ?? {}, ...(chat ? { chatId: chat } : {}), args: { taskId, callId: api.callId, tool: g.tool, ...g.args, summary }, timeoutMs: 24 * 3600_000, onTimeout: "deny" });
 			if (gate.outcome === "waiting") return waiting;
 		}
+		// Same fail-closed owner guard as gatedOutpost: a codemode-owned nested call whose run
+		// ended (or whose state cannot be established) must not act on a late approval.
+		if (await ownerRunEnded(api, g.context)) return text("The script that asked for this already ended, so it was not done.", true);
 		const operationId = `pimfile:${partitionId}:${taskId}`;
 		const op = await ops.begin({ operationId, ownerId: owner, partitionId: PartitionId.parse(partitionId), taskId, toolName: g.tool, capability: "files", idempotencyKey: `pim-${ownerId}-${partitionId}-${taskId}` });
 		if (op.state === "completed") {
@@ -341,17 +344,33 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 	 * parked-cancel marker, terminal owner task) or its wall deadline has passed. An approval
 	 * granted after that point must not resurrect the action: the nested task resumes on its own
 	 * schedule, independent of the outer run's wake, so this is checked at dispatch, last moment.
+	 *
+	 * Fail-closed for known nested calls: once this call is established as nested with a parent,
+	 * any failure to establish the owner's state — a read error, a missing owner task, or a
+	 * missing run doc — refuses dispatch (throws, which the tool wrapper surfaces as an error
+	 * result before any external operation begins). It never fails open. Genuine standalone
+	 * invocations (no durable reader on the api, or no context) have no owner to establish and
+	 * proceed; a self read that resolves but is not a nested call likewise proceeds.
 	 */
 	const ownerRunEnded = async (api: any, context: any): Promise<boolean> => {
 		if (context === undefined || typeof api?.getTask !== "function" || typeof api?.snapshot !== "function") return false;
-		const self = await api.getTask(api.taskId, context).catch(() => undefined);
+		const read = async (what: string, fn: () => Promise<any>): Promise<any> => {
+			try {
+				return await fn();
+			} catch (error) {
+				throw new Error(`Could not verify whether the script that asked for this has ended, so it was not done (${what}: ${reason(error)}).`, { cause: error });
+			}
+		};
+		const self = await read("owning task lookup", () => api.getTask(api.taskId, context));
 		const input = self?.input as { kind?: string; parent?: unknown } | undefined;
 		if (input?.kind !== "nested" || input.parent === undefined) return false;
 		const owner = input.parent;
-		const ownerTask = await api.getTask(owner, context).catch(() => undefined);
+		const ownerTask = await read("owner task lookup", () => api.getTask(owner, context));
 		if ((ownerTask?.state as { status?: string } | undefined)?.status === "terminal") return true;
-		const run = await api.snapshot(PimCodemodeRunDoc, owner, context).catch(() => undefined);
-		if (run === undefined) return false;
+		const run = await read("owner run lookup", () => api.snapshot(PimCodemodeRunDoc, owner, context));
+		// A known nested owner with no codemode run doc: its cancellation/deadline state cannot
+		// be established, so dispatch is refused rather than allowed on assumption.
+		if (run === undefined) return true;
 		if (run.result !== undefined || run.cancelled === true) return true;
 		return run.start?.deadline !== undefined && typeof api.now === "function" && api.now() > run.start.deadline;
 	};
@@ -709,11 +728,12 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 			await remember(used, a.path);
 			return text(`Edited ${a.path}.`);
 		}, "unsafe"),
-		tool("file_delete", `Delete a Pim-managed file or folder. ${PIM_WHERE}`, Type.Object({ path: Type.String(), recursive: Type.Optional(Type.Boolean()) }), async (a, api) => {
+		tool("file_delete", `Delete a Pim-managed file or folder. ${PIM_WHERE}`, Type.Object({ path: Type.String(), recursive: Type.Optional(Type.Boolean()) }), async (a, api, context) => {
 			const bad = confined(a.path);
 			if (bad) return bad;
 			if (a.path === FILES_ROOT) return text(`${FILES_ROOT} itself can't be deleted.`, true);
 			return gatedPim(api, {
+				context,
 				action: "computer:file_delete",
 				tool: "file_delete",
 				resource: { path: a.path },

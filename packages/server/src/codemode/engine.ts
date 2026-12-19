@@ -471,6 +471,8 @@ class PimCodemodeCall {
 	private parkAttempts = 0;
 	private liveWatch: { stop(): Promise<unknown> } | undefined;
 	private parking = false;
+	/** True only across the awaited park commit, before `parking` is declared; closes re-entry without declaring a park that has not landed. */
+	private parkCommitting = false;
 	private parkTaskIds: TaskId[] = [];
 
 	// Active QuickJS compute budget: ticks ONLY while the VM is actively running JS (`inFlightDeliveries > 0`),
@@ -699,13 +701,15 @@ class PimCodemodeCall {
 			const result = await this.run.result;
 			this.clearTimers();
 
+			// Failure and cancellation take precedence over parking: a run that failed (including
+			// a failed park commit) must never report a wait park as if the park had landed.
+			if (this.failure !== undefined) throw this.failure;
+			context.abortSignal?.throwIfAborted();
 			if (this.parking) {
 				// The VM was aborted at the durable approval frontier; the nested tasks keep their
 				// pending approvals independently. Park on them (cancellation wins over parking).
-				context.abortSignal?.throwIfAborted();
 				return { kind: "wait", on: this.parkTaskIds, policy: "allSettled", checkpoint: { calls: [...this.parkedNested].sort((a, b) => a - b) } };
 			}
-			if (this.failure !== undefined) throw this.failure;
 			if (this.ended !== undefined) return this.ended;
 			context.abortSignal?.throwIfAborted();
 
@@ -740,15 +744,18 @@ class PimCodemodeCall {
 	}
 
 	/**
-	 * End-of-run cleanup for nested calls still outstanding: abort the owned nested tasks so a
-	 * late approval (or any late wake) cannot resurrect their actions after this run has ended —
-	 * by deadline, timeout, divergence, or success with floating calls. Aborting marks them durably
-	 * before their next execution; an action already dispatched externally is not recalled (the
-	 * same limit any cancellation has).
+	 * BEST-EFFORT end-of-run cleanup for nested calls still outstanding. This is an acceleration,
+	 * not a correctness dependency: correctness rests on (a) the runtime's documented behavior of
+	 * aborting nested calls left running when this call settles, (b) the approval gate refusing
+	 * decisions on a cancelled/decided owner run, and (c) the fail-closed dispatch guard in
+	 * computer-tools (`ownerRunEnded`) checked at the moment of external dispatch. If the abort
+	 * hooks are absent or fail, those guards still prevent resurrection; an action already
+	 * dispatched externally is not recalled (the same limit any cancellation has).
 	 */
 	private async abortPendingNested(): Promise<void> {
-		// `abortOwned`/`ownedTasks` ride the runtime reader the attempt api is built from, though
-		// `ToolExecutionApi`'s declared surface does not list them.
+		// `abortOwned`/`ownedTasks` are declared on pi-durable's `TaskRuntime` but not on
+		// `ToolExecutionApi`, the surface this call receives; they exist on the runtime reader
+		// the attempt api is built from. Accessed defensively: absence is a no-op here.
 		const owned = this.api as unknown as {
 			abortOwned?: (id: TaskId, context: Context) => Promise<void>;
 			ownedTasks?: (context: Context) => Promise<{ id: TaskId; input?: unknown }[]>;
@@ -775,7 +782,10 @@ class PimCodemodeCall {
 	}
 
 	private async decide(decided: ToolExecutionResult): Promise<ToolExecutionResult> {
-		await this.abortPendingNested();
+		// Best-effort only (see abortPendingNested): never let it block the decision commit.
+		await this.abortPendingNested().catch((error) =>
+			this.api.diagnostic({ severity: "warn", code: "nested_abort_failed", message: `Could not abort pending nested calls before deciding: ${errorMessage(error)}` }),
+		);
 		const result: ToolExecutionResult = { ...decided, details: this.details() };
 		await this.api.commit(async (tx) => {
 			const run = await tx.doc(PimCodemodeRunDoc, this.api.taskId);
@@ -1071,7 +1081,7 @@ class PimCodemodeCall {
 	 * in the meantime (approval racing the park) simply continues live instead.
 	 */
 	private scheduleParkCheck(): void {
-		if (this.parking || this.stopped || this.replaying || !this.released) return;
+		if (this.parking || this.parkCommitting || this.stopped || this.replaying || !this.released) return;
 		void this.ensureLiveWatch();
 		if (this.parkTimer !== undefined) return;
 		if (this.inflight.size === 0 || this.inFlightDeliveries > 0) return;
@@ -1103,13 +1113,15 @@ class PimCodemodeCall {
 				await this.maybePark();
 			});
 		} catch (error) {
-			if (!this.stopped && !this.parking) this.fail(error);
+			// A failure while a park is committing (or just committed) still takes precedence:
+			// execute() checks failure before parking, so the run errors instead of waiting.
+			if (this.ended === undefined && this.failure === undefined) this.fail(error);
 		}
 	}
 
 	private async maybePark(): Promise<void> {
 		try {
-			if (this.parking || this.stopped || this.replaying || !this.released) return;
+			if (this.parking || this.parkCommitting || this.stopped || this.replaying || !this.released) return;
 			if (this.committing || this.queue.length > 0 || this.acks.size > 0 || this.inFlightDeliveries > 0) return;
 			const pending = [...this.inflight.values()];
 			if (pending.length === 0 || pending.some((call) => call.target !== "tool")) return;
@@ -1126,6 +1138,7 @@ class PimCodemodeCall {
 			// Re-verify synchronously: nothing settled, queued, or was cancelled across the reads above.
 			if (
 				this.parking ||
+				this.parkCommitting ||
 				this.stopped ||
 				this.committing ||
 				this.queue.length > 0 ||
@@ -1136,15 +1149,25 @@ class PimCodemodeCall {
 			) {
 				return;
 			}
+			// Commit the retained budget BEFORE declaring the park. `parking` is set only once
+			// the commit has landed, so a failed commit cannot leave execute() returning a wait
+			// park for a park that was never persisted; the catch below fails the run instead.
+			// `parkCommitting` closes the re-entry gap across the await and clears either way.
+			// Retaining the budget: the wake resumes with what is left, not a fresh budget per wake.
+			this.parkCommitting = true;
+			try {
+				await this.api.commit(async (tx) => {
+					const run = await tx.doc(PimCodemodeRunDoc, this.api.taskId);
+					run.remainingCpuMs = this.remainingCpuMs;
+				}, this.context);
+			} finally {
+				this.parkCommitting = false;
+			}
+			// A failure or cancellation that landed while the commit was in flight wins over parking.
+			if (this.stopped || this.context.abortSignal?.aborted) return;
 			this.parking = true;
 			this.parkTaskIds = taskIds;
 			for (const call of pending) this.parkedNested.add(call.id);
-			// Retain the active-CPU budget across the park: the wake resumes with what is left,
-			// it does not mint a fresh budget per wake.
-			await this.api.commit(async (tx) => {
-				const run = await tx.doc(PimCodemodeRunDoc, this.api.taskId);
-				run.remainingCpuMs = this.remainingCpuMs;
-			}, this.context);
 			this.controller.abort(new Error("Codemode script parked while waiting for host calls."));
 		} catch (error) {
 			// Read/commit failures here are execution failures, never unhandled rejections —

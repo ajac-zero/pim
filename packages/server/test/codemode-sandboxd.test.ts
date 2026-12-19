@@ -17,6 +17,7 @@ import { defineTool } from "@earendil-works/pi-durable";
 import { MockSandboxd } from "./support/mock-sandboxd.ts";
 import { createPimCodemodeTool, type PimCodemodeToolDetails } from "../src/codemode/engine.ts";
 import { SandboxdClient, SandboxdCodemodeSandbox } from "../src/codemode/sandboxd-client.ts";
+import { OUTPOST_TARGET_KEY } from "../src/computer-tools.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -54,6 +55,7 @@ class FakeRuntime {
 	constructor(
 		readonly impls: Record<string, ToolImpl>,
 		shared?: { docs: Map<string, Record<string, unknown>>; dedup: Map<string, ToolResult>; runs: string[] },
+		readonly extraCallables: ReturnType<typeof declaredTool>[] = [],
 	) {
 		if (shared) {
 			// A resumed execution shares the previous one's docs and nested-call outcomes.
@@ -91,6 +93,7 @@ class FakeRuntime {
 			declaredTool("add", { a: Type.Number(), b: Type.Number() }, true),
 			declaredTool("slow", { ms: Type.Number() }),
 			declaredTool("connector_tools", { limit: Type.Number() }),
+			...this.extraCallables,
 		];
 		return {
 			taskId: "task-1",
@@ -121,6 +124,7 @@ async function runCodemode(
 	code: string,
 	limits?: { maxActiveCpuMs?: number },
 	sharedClient?: SandboxdClient,
+	engineOptions?: { app?: unknown },
 ): Promise<{ text: string; details: PimCodemodeToolDetails | undefined; isError: boolean }> {
 	const mock = sharedClient ? undefined : new MockSandboxd();
 	const client = sharedClient ?? new SandboxdClient({ url: await mock!.start() });
@@ -138,6 +142,13 @@ async function runCodemode(
 			throw new Error("principal not needed in these tests");
 		},
 		...(limits ? { limits } : {}),
+		// The outpost-scope live test supplies a stub app (its relay resolves devices) and principal.
+		...(engineOptions?.app !== undefined
+			? {
+					app: engineOptions.app as never,
+					principalOf: async () => ({}) as never,
+				}
+			: {}),
 	});
 	const result = (await (tool.execute as (...args: unknown[]) => Promise<never>)({ code }, runtime.api(), { abortSignal: undefined })) as {
 		output: { type: string; text?: string }[];
@@ -328,5 +339,82 @@ describe.skipIf(!existsSync(LIVE_BIN))("live sandboxd binary", () => {
 		expect(replayed.isError, replayed.text).toBe(false);
 		expect(replayed.text).toContain("6");
 		expect(resumed.runs.filter((name) => name === "add")).toHaveLength(2);
+	});
+
+	// The psychoscript VM has no `Proxy`/`Reflect`; `withOutpostContext` must work there end to end:
+	// resolution by name and by id, device and coding dispatch with the captured target attached,
+	// the fileTransfer alias, a frozen handle, and an honest failure for an unknown method.
+	it("runs withOutpostContext in the real psychoscript VM", async () => {
+		const server = createServer();
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const address = server.address();
+		const port = address && typeof address === "object" ? address.port : 0;
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		const child = spawn(LIVE_BIN, [], { env: { ...process.env, PIM_SANDBOXD_BIND: `127.0.0.1:${port}` }, stdio: "ignore" });
+		const client = new SandboxdClient({ url: `ws://127.0.0.1:${port}` });
+		cleanups.push(async () => {
+			await client.close().catch(() => undefined);
+			child.kill("SIGTERM");
+		});
+		for (let attempt = 0; attempt < 50 && !(await client.healthz()); attempt++) await sleep(100);
+		expect(await client.healthz()).toBe(true);
+
+		const devices = [
+			{ label: "Alpha", outpostId: "id-Alpha" },
+			{ label: "Beta", outpostId: "id-Beta" },
+		];
+		const fakeApp = {
+			relay: {
+				resolveOutpost: async (_p: unknown, nameOrId: string) => {
+					const device = devices.find((d) => d.label === nameOrId || d.outpostId === nameOrId);
+					if (!device) throw new Error(`no outpost ${nameOrId}`);
+					return {
+						outpostId: device.outpostId,
+						incarnation: `inc-${device.label}`,
+						name: device.label,
+						computer: { info: { hostname: "h", platform: "linux", arch: "x64", browser: null, desktop: true } },
+					};
+				},
+			},
+		};
+		const labelOf = (args: Record<string, unknown>) => (args[OUTPOST_TARGET_KEY] as { label: string }).label;
+		const runtime = new FakeRuntime(
+			defaultImpls({
+				outpost_shell: async (args) => textResult(`shell:${String(args.command)}@${labelOf(args)}`),
+				outpost_file_transfer: async (args) => textResult(`transfer:${String(args.direction)}@${labelOf(args)}`),
+				coding_inspect: async (args) => textResult(JSON.stringify({ status: "ok", label: labelOf(args) })),
+			}),
+			undefined,
+			[
+				declaredTool("outpost_shell", { command: Type.String() }),
+				declaredTool("outpost_file_transfer", { direction: Type.String() }),
+				declaredTool("coding_inspect", { thread: Type.String() }),
+			],
+		);
+		const code = `
+			const a = await withOutpostContext("Alpha", async (o) => {
+				const sh = await o.shell({ command: "hostname" });
+				const ft = await o.fileTransfer({ direction: "pull", path: "/workspace/a.bin" });
+				const st = await o.coding.status({ thread: "t1" });
+				return { sh, ft, st, id: o.id, frozen: Object.isFrozen(o), codingFrozen: Object.isFrozen(o.coding) };
+			});
+			const b = await withOutpostContext("id-Beta", async (o) => o.shell({ command: "b" }));
+			let unknownErr = "";
+			try { await withOutpostContext("Alpha", async (o) => o.nope({})); } catch (e) { unknownErr = String(e.message ?? e); }
+			return { a, b, unknownErr };`;
+		const result = await runCodemode(runtime, code, { maxActiveCpuMs: 5_000 }, client, { app: fakeApp });
+		expect(result.isError, result.text).toBe(false);
+		const out = JSON.parse(result.text.slice(result.text.indexOf("{"))) as Record<string, unknown>;
+		expect(out.a).toMatchObject({
+			sh: "shell:hostname@Alpha",
+			ft: "transfer:pull@Alpha",
+			st: { status: "ok", label: "Alpha" },
+			id: "id-Alpha",
+			frozen: true,
+			codingFrozen: true,
+		});
+		expect(out.b).toBe("shell:b@Beta");
+		expect(String(out.unknownErr)).toMatch(/not a function|undefined|does not exist/i);
+		expect(runtime.runs).toEqual(["outpost_shell", "outpost_file_transfer", "coding_inspect", "outpost_shell"]);
 	});
 });

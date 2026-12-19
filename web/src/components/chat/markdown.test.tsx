@@ -330,6 +330,8 @@ describe("an agent's Markdown", () => {
       "/api/files/content",
       "/workspace/birds/sheet one.png",
     ]);
+    // Untargeted: a workspace image resolves Pim's files, never a guessed Outpost.
+    expect(url.searchParams.has("outpost")).toBe(false);
     expect(shown).toContain("[notes]");
     expect(shown).toContain("[etc]");
   });

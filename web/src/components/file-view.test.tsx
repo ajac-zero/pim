@@ -248,7 +248,7 @@ it("shows why a save failed when the status is hovered", async () => {
   expect(status.getAttribute("title")).toContain("If-Match");
 });
 
-it("shows how to connect a computer, and no error, where there is none", () => {
+it("shows how to connect a computer, and no error, where there is none", async () => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => Response.json({ error: "No computer" }, { status: 404 })),
@@ -269,13 +269,59 @@ it("shows how to connect a computer, and no error, where there is none", () => {
     </QueryClientProvider>,
   );
   expect(
-    screen.getByText(
+    await screen.findByText(
       "Your files are on your computer, and you haven't connected one yet.",
     ),
   ).toBeTruthy();
   expect(screen.getByRole("link", { name: "Connect a computer" })).toBeTruthy();
   expect(screen.queryByText("This file isn't there anymore.")).toBeNull();
   expect(read).not.toHaveBeenCalled();
+});
+
+it("opens a Pim-managed image in the canvas with no computer connected", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: Infinity } },
+  });
+  client.setQueryData(computerQuery().queryKey, {
+    state: "none",
+    managed: false,
+    pairedAt: null,
+    computer: null,
+    error: null,
+  });
+  const path = "/workspace/Websrc/_raptor6_latest/v6_tex_compare.png";
+  client.setQueryData(
+    filesQuery("/workspace/Websrc/_raptor6_latest").queryKey,
+    {
+      path: "/workspace/Websrc/_raptor6_latest",
+      entries: [
+        {
+          name: "v6_tex_compare.png",
+          path,
+          type: "file",
+          size: 1620336,
+          updatedAt: "",
+        },
+      ],
+    },
+  );
+  render(
+    <QueryClientProvider client={client}>
+      <FileView path={path} />
+    </QueryClientProvider>,
+  );
+  const img = await screen.findByRole("img", { name: "v6_tex_compare.png" });
+  const url = new URL(img.getAttribute("src") ?? "", "https://pim.example");
+  expect([url.pathname, url.searchParams.get("path")]).toEqual([
+    "/api/files/content",
+    path,
+  ]);
+  expect(url.searchParams.has("outpost")).toBe(false);
+  expect(
+    screen.queryByText(
+      "Your files are on your computer, and you haven't connected one yet.",
+    ),
+  ).toBeNull();
 });
 
 it("zooms the code editor from the header, remembers it, and shows the controls for markdown only while editing", async () => {

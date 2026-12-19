@@ -5,7 +5,7 @@
  */
 import { computerAppRoutes } from "./computer-apps.ts";
 import { openUiRoutes } from "./openui.ts";
-import { NotFoundError } from "@pim/app/errors";
+import { ConflictError, NotFoundError } from "@pim/app/errors";
 import type { Reply, Route } from "@pim/app/http";
 import { CapabilityUnavailableError } from "@pim/contracts/authz";
 import { fileRoutes } from "./chat-files.ts";
@@ -28,11 +28,13 @@ import { hostRoutes, managedComputerRoutes } from "../hostops/routes.ts";
 /**
  * The files screen has two stores: the paired computer's folder (`computer.ts`) and the objects an agent saves under /workspace without one, such as the images it draws
  * (`chat-files.ts`). A listing shows both; a file is read from the objects first, then the computer; a write or delete goes to the computer, or to the objects when none
- * is connected (or, for a delete, when the computer has no such file).
+ * is connected (or, for a delete, when the computer has no such file). The computer's answer never shadows a managed file: when it has no such folder (or an untargeted
+ * request cannot pick one computer) a listing that has managed entries still answers, exactly as a content read already did.
  */
-function filesOverBoth(computer: Route[], objects: Route[]): Route[] {
+export function filesOverBoth(computer: Route[], objects: Route[]): Route[] {
 	const mine = (r: Route, other: Route[]) => other.find((o) => o.method === r.method && o.pattern.source === r.pattern.source);
 	const none = (error: unknown) => error instanceof CapabilityUnavailableError;
+	const ambiguous = (error: unknown) => error instanceof ConflictError && error.code === "ambiguous_outpost";
 	return computer.map((c) => {
 		const o = mine(c, objects);
 		if (!o) return c;
@@ -42,7 +44,14 @@ function filesOverBoth(computer: Route[], objects: Route[]): Route[] {
 			if (ctx.url.searchParams.get("outpost")) return c.run(ctx);
 			if (key.startsWith("GET") || key.startsWith("HEAD")) {
 				if (c.pattern.source.includes("content")) return o.run(ctx).catch((error) => (error instanceof NotFoundError ? c.run(ctx).catch((inner) => Promise.reject(none(inner) ? error : inner)) : Promise.reject(error)));
-				const [fromObjects, fromComputer] = [await o.run(ctx), await c.run(ctx).catch((error) => (none(error) ? undefined : Promise.reject(error)))];
+				const fromObjects = await o.run(ctx);
+				const managed = (fromObjects.body as { entries: unknown[] }).entries;
+				const fromComputer = await c.run(ctx).catch((error) => {
+					if (none(error)) return undefined;
+					// A folder the computer has not got, or an untargeted request with several computers, must not also hide the folder Pim holds.
+					if ((error instanceof NotFoundError || ambiguous(error)) && managed.length > 0) return undefined;
+					return Promise.reject(error);
+				});
 				if (!fromComputer) return fromObjects;
 				const entries = new Map<string, { path: string; name: string; type: string }>();
 				for (const r of [fromObjects, fromComputer] as Reply[]) for (const e of (r.body as { entries: { path: string; name: string; type: string }[] }).entries) entries.set(e.path, e);

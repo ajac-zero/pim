@@ -555,22 +555,55 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 		return nil
 	}
 
-	/// Whether `window` is its app's main or focused accessibility window right now.
+	/// Whether `window` is the window that has keyboard focus right now. The app's
+	/// `AXFocusedWindow` is authoritative when readable (see `AXWindowFocusDecision`):
+	/// being the main window is not enough, because another window of the same app can
+	/// hold focus while this one stays main. The focused element's pid must verify as
+	/// the requested app's; an element that will not say its pid is refused.
 	public func isWindowMainOrFocused(_ window: MacOSWindowInfo) -> Bool {
 		guard PermissionInspector.hasAccessibilityAccess(prompt: false) else { return false }
 		let appElement = AXUIElementCreateApplication(window.pid)
 		AXUIElementSetMessagingTimeout(appElement, 2.0)
-		var windowsRef: CFTypeRef?
-		guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-			let axWindows = windowsRef as? [AXUIElement], !axWindows.isEmpty
-		else { return false }
 		let frame = CGRect(x: window.x, y: window.y, width: window.w, height: window.h)
-		let candidates = axWindows.map { axCandidate($0, pid: window.pid) }
-		guard let chosen = try? AXWindowSelector.select(candidates: candidates, requestedTitle: window.title, requestedFrame: frame),
-			let index = candidates.firstIndex(of: chosen)
-		else { return false }
-		let element = axWindows[index]
-		return (axBool(element, kAXMainAttribute) ?? false) || (axBool(element, kAXFocusedAttribute) ?? false)
+
+		var focusedRef: CFTypeRef?
+		let focusedStatus = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef)
+		var focused: AXWindowCandidate?
+		if focusedStatus == .success, let focusedElement = axElement(focusedRef) {
+			focused = AXWindowCandidate(
+				title: axString(focusedElement, kAXTitleAttribute) ?? "",
+				frame: axFrame(focusedElement),
+				// -1 when the element will not say its pid: ownership unverified, refused.
+				pid: axPid(focusedElement) ?? -1,
+				isMain: axBool(focusedElement, kAXMainAttribute) ?? false,
+				isFocused: true
+			)
+		}
+
+		/// Only consulted when focus is unavailable (see the decision's fallback rules).
+		var mainIsRequested = false
+		if focused == nil {
+			var windowsRef: CFTypeRef?
+			if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+				let axWindows = windowsRef as? [AXUIElement], !axWindows.isEmpty
+			{
+				let candidates = axWindows.map { axCandidate($0, pid: window.pid) }
+				mainIsRequested = (try? AXWindowSelector.select(
+					candidates: candidates,
+					requestedTitle: window.title,
+					requestedFrame: frame
+				))?.isMain ?? false
+			}
+		}
+
+		return AXWindowFocusDecision.decide(
+			focused: focused,
+			focusedStatusRaw: focusedStatus.rawValue,
+			requestedTitle: window.title,
+			requestedFrame: frame,
+			requestedPid: window.pid,
+			mainIsRequested: mainIsRequested
+		)
 	}
 
 	// MARK: - Input Injection (`CGEvent`, guarded by exclusive lease + epoch)

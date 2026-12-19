@@ -272,13 +272,46 @@ public protocol DesktopFocusControlling: Sendable {
 	/// Brings the app (and the named window, when there is one) forward. Activation is not
 	/// proof of focus: the driver still waits for the frontmost pid to become the target.
 	func activate(pid: Int32, window: MacOSWindowInfo?) throws
-	/// Whether `window` is currently its app's main or focused window — the difference
-	/// between "Chrome is frontmost" and "this Chrome window is the one in front".
+	/// Whether `window` currently holds keyboard focus — the difference between
+	/// "Chrome is frontmost", "this Chrome window is main" and "this Chrome window is
+	/// the one receiving keys". Focused-window identity is authoritative when readable.
 	func isWindowFrontmost(_ window: MacOSWindowInfo) -> Bool
 	/// The on-screen window at a Quartz point, frontmost first, when there is one.
 	func windowAtPoint(_ point: CGPoint) -> MacOSWindowInfo?
 	/// Where the pointer is, for hit-testing scroll input (which acts at the pointer).
 	func cursorLocation() -> CGPoint
+}
+
+/// Whether the requested window is the one that has keyboard focus. The app's focused
+/// window is authoritative when it can be read: a window can stay *main* while a
+/// different window (or a modal in another window) holds focus, so "main OR focused"
+/// on the requested window would pass key/text aimed at this window while another
+/// window of the same app receives it. The main-window fallback applies only when
+/// focus is genuinely unavailable (no focused window reported, or the attribute is
+/// unsupported/has no value) — never when a different window is focused, and never on
+/// a transient read error.
+public enum AXWindowFocusDecision {
+	public static func decide(
+		focused: AXWindowCandidate?,
+		focusedStatusRaw: Int32,
+		requestedTitle: String,
+		requestedFrame: CGRect,
+		requestedPid: Int32,
+		mainIsRequested: Bool
+	) -> Bool {
+		if let focused {
+			guard focused.pid == requestedPid else { return false }
+			return (try? AXWindowSelector.select(
+				candidates: [focused],
+				requestedTitle: requestedTitle,
+				requestedFrame: requestedFrame
+			)) != nil
+		}
+		guard focusedStatusRaw == 0 || focusedStatusRaw == -25205 || focusedStatusRaw == -25212 else {
+			return false
+		}
+		return mainIsRequested
+	}
 }
 
 /// A tree that is only an app's native shell: too few elements to contain any web

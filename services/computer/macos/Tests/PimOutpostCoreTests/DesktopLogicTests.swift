@@ -1059,6 +1059,63 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertEqual(input.scrolls[0].expectedHitWindowId, 1691)
 	}
 
+	func testFocusedWindowIdentityIsAuthoritativeOverMainWindow() {
+		// The requested window is its app's main window, but another window of the
+		// same app holds keyboard focus: window-targeted input must be refused, even
+		// though the old main-or-focused check would have passed it.
+		let requestedFrame = CGRect(x: 0, y: 0, width: 800, height: 600)
+		let otherFocused = AXWindowCandidate(
+			title: "Modal", frame: CGRect(x: 900, y: 0, width: 400, height: 300),
+			pid: 665, isMain: false, isFocused: true
+		)
+		XCTAssertFalse(AXWindowFocusDecision.decide(
+			focused: otherFocused, focusedStatusRaw: 0,
+			requestedTitle: "Main", requestedFrame: requestedFrame, requestedPid: 665,
+			mainIsRequested: true
+		))
+
+		// The focused window is the requested one: passes, main or not.
+		let requestedFocused = AXWindowCandidate(
+			title: "Main", frame: requestedFrame, pid: 665, isMain: false, isFocused: true
+		)
+		XCTAssertTrue(AXWindowFocusDecision.decide(
+			focused: requestedFocused, focusedStatusRaw: 0,
+			requestedTitle: "Main", requestedFrame: requestedFrame, requestedPid: 665,
+			mainIsRequested: false
+		))
+
+		// A focused window belonging to another app never passes for this pid.
+		let foreignFocused = AXWindowCandidate(
+			title: "Main", frame: requestedFrame, pid: 49782, isMain: true, isFocused: true
+		)
+		XCTAssertFalse(AXWindowFocusDecision.decide(
+			focused: foreignFocused, focusedStatusRaw: 0,
+			requestedTitle: "Main", requestedFrame: requestedFrame, requestedPid: 665,
+			mainIsRequested: true
+		))
+
+		// No focused window reported / attribute unsupported: the main fallback applies.
+		for status: Int32 in [0, -25205, -25212] {
+			XCTAssertTrue(AXWindowFocusDecision.decide(
+				focused: nil, focusedStatusRaw: status,
+				requestedTitle: "Main", requestedFrame: requestedFrame, requestedPid: 665,
+				mainIsRequested: true
+			))
+			XCTAssertFalse(AXWindowFocusDecision.decide(
+				focused: nil, focusedStatusRaw: status,
+				requestedTitle: "Main", requestedFrame: requestedFrame, requestedPid: 665,
+				mainIsRequested: false
+			))
+		}
+
+		// A transient read error is not "genuinely unavailable": refuse.
+		XCTAssertFalse(AXWindowFocusDecision.decide(
+			focused: nil, focusedStatusRaw: -25204,
+			requestedTitle: "Main", requestedFrame: requestedFrame, requestedPid: 665,
+			mainIsRequested: true
+		))
+	}
+
 }
 
 /// Scripted focus: activation brings `pid` forward unless told not to, and

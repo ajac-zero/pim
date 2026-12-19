@@ -544,9 +544,10 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 		}
 	}
 
-	/// Brings the target forward (foreground) and waits, boundedly, until it really is
-	/// frontmost — the named window itself when one was named, not just its app. Key/text
-	/// then posts to the pid only; mouse/scroll additionally hit-test their point.
+	/// Brings the target forward (foreground) and waits, boundedly, until it really has
+	/// focus — the named window itself when one was named, not just its app being
+	/// frontmost or the window being main. Key/text then posts to the pid only;
+	/// mouse/scroll additionally hit-test their point.
 	/// Background delivery to a *specific window* is unsupported and refused: a pid has
 	/// no single keyboard-focused window we can aim at without stealing focus, and
 	/// key/text to a background pid lands in whichever of its windows has focus.
@@ -613,10 +614,14 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 	}
 
 	/// The dispatch-time re-check, immediately before posting: the named window is
-	/// re-read (vanished or owner-changed fails), frontmost/window-focus is re-read,
-	/// and mouse/scroll points are hit-tested again. Pid-directed key/text would be
-	/// safe without the focus re-checks, but they are kept so a window-targeted call
-	/// still fails rather than typing into the app's other window.
+	/// re-read (vanished or owner-changed fails), frontmost/focused-window identity is
+	/// re-read, and mouse/scroll points are hit-tested again. Pid-directed key/text
+	/// would be safe without the focus re-checks, but they are kept so a
+	/// window-targeted call still fails rather than typing into the app's other window.
+	/// Limitation, stated plainly: PID-directed posting guarantees the *app*, not the
+	/// window. The focused-window check narrows intra-app misdelivery to a focus change
+	/// landing between this check and the post; it cannot make same-window delivery
+	/// atomic, and no such claim is made.
 	private func verifyBeforeDispatch(_ prepared: PreparedInput, target: ResolvedDesktopTarget, point: CGPoint?) throws {
 		if let windowId = target.windowId, let pid = target.pid {
 			_ = try currentTargetWindow(pid: pid, windowId: windowId, phase: "between authorisation and dispatch")

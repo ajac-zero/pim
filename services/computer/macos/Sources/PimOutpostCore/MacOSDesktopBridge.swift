@@ -19,6 +19,18 @@ public struct MacOSWindowInfo: Codable, Equatable, Sendable {
 	public let w: Int
 	public let h: Int
 	public let active: Bool
+
+	public init(id: Int, pid: Int32, appName: String, title: String, x: Int, y: Int, w: Int, h: Int, active: Bool) {
+		self.id = id
+		self.pid = pid
+		self.appName = appName
+		self.title = title
+		self.x = x
+		self.y = y
+		self.w = w
+		self.h = h
+		self.active = active
+	}
 }
 
 public struct MacOSAXElement: Codable, Equatable, Sendable {
@@ -341,10 +353,11 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 		let captureW = mainDisplay.backingPixelWidth
 		let captureH = mainDisplay.backingPixelHeight
 
-		var collected: [MacOSAXElement] = []
-		var truncated = false
+		func collectElements() -> (elements: [MacOSAXElement], truncated: Bool) {
+			var collected: [MacOSAXElement] = []
+			var truncated = false
 
-		func walk(_ el: AXUIElement, path: [Int]) {
+			func walk(_ el: AXUIElement, path: [Int]) {
 			if collected.count >= limit {
 				truncated = true
 				return
@@ -391,7 +404,22 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 			}
 		}
 
-		walk(chosenWindow, path: [0])
+			walk(chosenWindow, path: [0])
+			return (collected, truncated)
+		}
+
+		var (collected, truncated) = collectElements()
+		// `AXWindows` can already be populated while Chromium's renderer exposure is
+		// still off, leaving only the native shell (a handful of buttons, no web
+		// content). That is the same handshake as the empty-windows case: ask once,
+		// then re-walk boundedly until the real tree appears or the tries run out.
+		if AXTreeHeuristic.isShellOnly(roles: collected.map(\.role)) {
+			enableChromiumAccessibility(appElement: appElement)
+			for _ in 0..<6 where AXTreeHeuristic.isShellOnly(roles: collected.map(\.role)) {
+				Thread.sleep(forTimeInterval: 0.15)
+				(collected, truncated) = collectElements()
+			}
+		}
 
 		snapshotLock.lock()
 		snapshotCounter += 1
@@ -421,13 +449,16 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 		)
 	}
 
-	/// Chromium (and Electron) keep their accessibility tree off, and `AXWindows` empty,
-	/// until an assistive client asks for it with the `AXEnhancedUserInterface` attribute
-	/// — the handshake VoiceOver itself uses. Chrome refuses it on the app and window
-	/// elements (`kAXErrorNotImplemented`/`kAXErrorAttributeUnsupported`, ignored here)
-	/// and accepts it on the window's children, after which its windows and renderer
-	/// tree appear. No relaunch, flag or settings change is involved; apps that do not
-	/// support the attribute simply refuse it and nothing changes.
+	/// Chromium (and Electron) keep their accessibility tree off until an assistive
+	/// client asks for it with the `AXEnhancedUserInterface` attribute — the handshake
+	/// VoiceOver itself uses. This is not a read-only query: setting the attribute
+	/// changes the app's accessibility exposure for as long as it stays set, which is
+	/// the point of the handshake (the app builds and exposes its tree). Chrome refuses
+	/// it on the app and window elements (`kAXErrorNotImplemented`/
+	/// `kAXErrorAttributeUnsupported`, ignored here) and accepts it on the window's
+	/// children, after which its windows and renderer tree appear. No relaunch, flag or
+	/// settings change is involved; apps that do not support the attribute simply refuse
+	/// it and nothing changes.
 	private func enableChromiumAccessibility(appElement: AXUIElement) {
 		var targets: [AXUIElement] = [appElement]
 		for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
@@ -492,6 +523,56 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 		NSWorkspace.shared.frontmostApplication?.processIdentifier
 	}
 
+	/// The frontmost on-screen window at a Quartz point, as `desktop_look` would list
+	/// it, when a normal-layer window is there.
+	public func windowInfoAtPoint(_ point: CGPoint) -> MacOSWindowInfo? {
+		let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+		guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+			return nil
+		}
+		let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+		for item in rawList {
+			let layer = item[kCGWindowLayer as String] as? Int ?? -1
+			if layer != 0 { continue }
+			guard let id = item[kCGWindowNumber as String] as? Int,
+				let pid = item[kCGWindowOwnerPID as String] as? Int32,
+				let boundsDict = item[kCGWindowBounds as String] as? NSDictionary,
+				let bounds = CGRect(dictionaryRepresentation: boundsDict),
+				bounds.contains(point)
+			else { continue }
+			return MacOSWindowInfo(
+				id: id,
+				pid: pid,
+				appName: item[kCGWindowOwnerName as String] as? String ?? "",
+				title: item[kCGWindowName as String] as? String ?? "",
+				x: Int(bounds.origin.x.rounded()),
+				y: Int(bounds.origin.y.rounded()),
+				w: Int(bounds.width.rounded()),
+				h: Int(bounds.height.rounded()),
+				active: pid == frontPid
+			)
+		}
+		return nil
+	}
+
+	/// Whether `window` is its app's main or focused accessibility window right now.
+	public func isWindowMainOrFocused(_ window: MacOSWindowInfo) -> Bool {
+		guard PermissionInspector.hasAccessibilityAccess(prompt: false) else { return false }
+		let appElement = AXUIElementCreateApplication(window.pid)
+		AXUIElementSetMessagingTimeout(appElement, 2.0)
+		var windowsRef: CFTypeRef?
+		guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+			let axWindows = windowsRef as? [AXUIElement], !axWindows.isEmpty
+		else { return false }
+		let frame = CGRect(x: window.x, y: window.y, width: window.w, height: window.h)
+		let candidates = axWindows.map { axCandidate($0, pid: window.pid) }
+		guard let chosen = try? AXWindowSelector.select(candidates: candidates, requestedTitle: window.title, requestedFrame: frame),
+			let index = candidates.firstIndex(of: chosen)
+		else { return false }
+		let element = axWindows[index]
+		return (axBool(element, kAXMainAttribute) ?? false) || (axBool(element, kAXFocusedAttribute) ?? false)
+	}
+
 	// MARK: - Input Injection (`CGEvent`, guarded by exclusive lease + epoch)
 
 	public func postMouseClick(
@@ -500,10 +581,13 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 		quartzPoint: CGPoint,
 		button: MouseButtonKind = .left,
 		clickCount: Int = 1,
-		requireFrontmostPid: Int32? = nil
+		requireFrontmostPid: Int32? = nil,
+		expectedHitWindowId: Int? = nil,
+		expectedHitPid: Int32? = nil
 	) throws {
 		try verifyInputAccess(leaseToken: leaseToken, epoch: epoch)
 		try verifyFrontmost(requireFrontmostPid)
+		try verifyHit(point: quartzPoint, expectedWindowId: expectedHitWindowId, expectedPid: expectedHitPid)
 		let (downType, upType, cgButton): (CGEventType, CGEventType, CGMouseButton) = {
 			switch button {
 			case .left: return (.leftMouseDown, .leftMouseUp, .left)
@@ -574,10 +658,15 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 		epoch: UInt64,
 		deltaX: Int32,
 		deltaY: Int32,
-		requireFrontmostPid: Int32? = nil
+		requireFrontmostPid: Int32? = nil,
+		expectedHitWindowId: Int? = nil,
+		expectedHitPid: Int32? = nil
 	) throws {
 		try verifyInputAccess(leaseToken: leaseToken, epoch: epoch)
 		try verifyFrontmost(requireFrontmostPid)
+		// Scroll acts at the pointer, so the hit test is at the pointer's position now.
+		let cursor = CGEvent(source: nil)?.location ?? .zero
+		try verifyHit(point: cursor, expectedWindowId: expectedHitWindowId, expectedPid: expectedHitPid)
 		guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) else {
 			throw DesktopBridgeError.captureFailed("Could not create scroll CGEvent")
 		}
@@ -689,6 +778,28 @@ public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting 
 			throw DesktopBridgeError.targetMismatch(
 				"Input was aimed at pid \(requiredPid), but pid \(frontmost.map(String.init) ?? "none") is in front now: nothing was sent. "
 					+ "Bring the target forward (foreground) or aim the call at the app in front."
+			)
+		}
+	}
+
+	/// The window actually at `point` must be the expected one. A frontmost-pid check
+	/// alone is not enough for mouse/scroll: the target app can be frontmost while
+	/// another app's window covers the point (or a second window of the same app does).
+	private func verifyHit(point: CGPoint, expectedWindowId: Int?, expectedPid: Int32?) throws {
+		guard expectedWindowId != nil || expectedPid != nil else { return }
+		guard let hit = windowInfoAtPoint(point) else {
+			throw DesktopBridgeError.targetMismatch(
+				"No normal window is at (\(Int(point.x)), \(Int(point.y))) now: nothing was sent."
+			)
+		}
+		if let expectedWindowId, hit.id != expectedWindowId {
+			throw DesktopBridgeError.targetMismatch(
+				"Window_id \(hit.id) (\"\(hit.title)\", pid \(hit.pid)) is at the point now, not window_id \(expectedWindowId): nothing was sent."
+			)
+		}
+		if let expectedPid, hit.pid != expectedPid {
+			throw DesktopBridgeError.targetMismatch(
+				"Pid \(hit.pid) (\"\(hit.title)\") is at the point now, not pid \(expectedPid): nothing was sent."
 			)
 		}
 	}

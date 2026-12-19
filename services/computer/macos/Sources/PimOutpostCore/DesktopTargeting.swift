@@ -231,10 +231,14 @@ public enum AXErrorNames {
 	}
 }
 
-/// Key/text input posted to one pid, or to the frontmost app. `deliverToPid` and
-/// `requireFrontmostPid` are mutually exclusive ways of aiming at a resolved target: the
-/// first needs no focus at all, the second is checked again inside the bridge immediately
-/// before posting, so a focus change between authorisation and dispatch fails closed.
+/// Key/text input posted to one pid, or to the frontmost app; mouse/scroll input aimed
+/// at a point on screen. Targeted key/text is PID-directed (`deliverToPid`) even when
+/// foreground delivery was verified, so a focus change after the check cannot redirect
+/// it to another app. Mouse/scroll cannot be PID-directed: they carry
+/// `requireFrontmostPid` plus a hit expectation, both re-verified inside the bridge
+/// immediately before posting — the window actually at the point must be the target
+/// window (or belong to the target pid), because a frontmost app's window need not be
+/// the one under the point.
 public protocol DesktopInputPosting: Sendable {
 	func postMouseClick(
 		leaseToken: String,
@@ -242,11 +246,21 @@ public protocol DesktopInputPosting: Sendable {
 		quartzPoint: CGPoint,
 		button: MouseButtonKind,
 		clickCount: Int,
-		requireFrontmostPid: Int32?
+		requireFrontmostPid: Int32?,
+		expectedHitWindowId: Int?,
+		expectedHitPid: Int32?
 	) throws
 	func postUnicodeText(leaseToken: String, epoch: UInt64, text: String, deliverToPid: Int32?, requireFrontmostPid: Int32?) throws
 	func postKey(leaseToken: String, epoch: UInt64, keyCode: UInt16, flags: CGEventFlags, deliverToPid: Int32?, requireFrontmostPid: Int32?) throws
-	func postScroll(leaseToken: String, epoch: UInt64, deltaX: Int32, deltaY: Int32, requireFrontmostPid: Int32?) throws
+	func postScroll(
+		leaseToken: String,
+		epoch: UInt64,
+		deltaX: Int32,
+		deltaY: Int32,
+		requireFrontmostPid: Int32?,
+		expectedHitWindowId: Int?,
+		expectedHitPid: Int32?
+	) throws
 }
 
 /// Focus and running-app facts the driver needs to aim input, behind a seam so tests can
@@ -258,6 +272,22 @@ public protocol DesktopFocusControlling: Sendable {
 	/// Brings the app (and the named window, when there is one) forward. Activation is not
 	/// proof of focus: the driver still waits for the frontmost pid to become the target.
 	func activate(pid: Int32, window: MacOSWindowInfo?) throws
+	/// Whether `window` is currently its app's main or focused window — the difference
+	/// between "Chrome is frontmost" and "this Chrome window is the one in front".
+	func isWindowFrontmost(_ window: MacOSWindowInfo) -> Bool
+	/// The on-screen window at a Quartz point, frontmost first, when there is one.
+	func windowAtPoint(_ point: CGPoint) -> MacOSWindowInfo?
+	/// Where the pointer is, for hit-testing scroll input (which acts at the pointer).
+	func cursorLocation() -> CGPoint
+}
+
+/// A tree that is only an app's native shell: too few elements to contain any web
+/// content, and no `AXWebArea`. Chromium produces exactly this while its renderer
+/// accessibility exposure is off, even though `AXWindows` is already non-empty.
+public enum AXTreeHeuristic {
+	public static func isShellOnly(roles: [String]) -> Bool {
+		roles.count < 20 && !roles.contains("AXWebArea")
+	}
 }
 
 /// Opens an app, and the URLs it was given, in that app — never in whichever app happens to

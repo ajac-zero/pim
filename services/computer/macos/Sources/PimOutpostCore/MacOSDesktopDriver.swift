@@ -237,6 +237,18 @@ public struct NSWorkspaceFocusController: DesktopFocusControlling {
 			try bridge.raiseWindow(window)
 		}
 	}
+
+	public func isWindowFrontmost(_ window: MacOSWindowInfo) -> Bool {
+		bridge.isWindowMainOrFocused(window)
+	}
+
+	public func windowAtPoint(_ point: CGPoint) -> MacOSWindowInfo? {
+		bridge.windowInfoAtPoint(point)
+	}
+
+	public func cursorLocation() -> CGPoint {
+		CGEvent(source: nil)?.location ?? .zero
+	}
 }
 
 /// The real app opener: urls given with an app open in that app
@@ -390,26 +402,26 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				}
 				return DriverToolResponse(content: [.text(lines.isEmpty ? "No GUI apps are open." : "Apps:\n\(lines.joined(separator: "\n"))")])
 			case "get_window_state":
-				guard let pidValue = args["pid"]?.intValue, let pid = Int32(exactly: pidValue) else {
+				guard args["pid"] != nil else {
+					return DriverToolResponse(content: [.text("pid names the app: list_apps or desktop_look shows it.")], isError: true)
+				}
+				// A read never steals focus, but a stale or conflicting target must fail
+				// before any window is read, and a named window must be the one read.
+				// Malformed explicit pid/window values are rejected by targetRequest,
+				// never read as "no target".
+				let request = try targetRequest(from: args)
+				guard let pid = request.pid else {
 					return DriverToolResponse(content: [.text("pid names the app: list_apps or desktop_look shows it.")], isError: true)
 				}
 				let title = args["title"]?.stringValue
-				let windowIdValue = args["window_id"]?.intValue
-				// A read never steals focus, but a stale or conflicting target must fail
-				// before any window is read, and a named window must be the one read.
 				_ = try DesktopTargetResolver.resolve(
-					request: DesktopTargetRequest(
-						pid: pid,
-						windowId: windowIdValue,
-						foreground: args["foreground"]?.boolValue,
-						deliveryMode: args["delivery_mode"]?.stringValue
-					),
+					request: request,
 					windows: windowsProvider(),
 					runningRegularPids: focus.runningRegularPids(),
 					defaultForegroundWhenTargeted: false
 				)
 				let query = args["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-				let tree = try bridge.readWindowAccessibilityTree(pid: pid, windowId: windowIdValue, windowTitle: title)
+				let tree = try bridge.readWindowAccessibilityTree(pid: pid, windowId: request.windowId, windowTitle: title)
 				let lines = tree.elements.compactMap { el -> String? in
 					if let q = query, !q.isEmpty {
 						let hay = [el.role, el.name, el.value ?? ""].joined(separator: " ").lowercased()
@@ -433,49 +445,156 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 		}
 	}
 
-	/// How one prepared post is aimed: to a pid only, or to the frontmost app with an
-	/// expectation of which pid that must be.
+	/// How one prepared post is aimed. Targeted keyboard/text always carries
+	/// `deliverToPid` (foreground delivery verifies focus first, then still posts to
+	/// the pid only, so no check-to-post race can redirect it). Mouse/scroll carry the
+	/// hit expectation for the window at the point.
 	private struct PreparedInput {
 		var deliverToPid: Int32?
 		var requireFrontmostPid: Int32?
+		var expectedHitWindowId: Int?
+		var expectedHitPid: Int32?
 	}
 
-	private func targetRequest(from args: [String: IPCJSONValue]) -> DesktopTargetRequest {
-		DesktopTargetRequest(
-			pid: args["pid"]?.intValue.flatMap(Int32.init(exactly:)),
-			windowId: args["window_id"]?.intValue,
-			foreground: args["foreground"]?.boolValue,
-			deliveryMode: args["delivery_mode"]?.stringValue
-		)
+	/// Parses the call's explicit target. A value that is present but malformed —
+	/// a string pid, a fractional window_id, a pid outside Int32, a non-boolean
+	/// foreground — is rejected here; it is never silently read as "no target",
+	/// which would downgrade an explicit target to untargeted frontmost input.
+	private func targetRequest(from args: [String: IPCJSONValue]) throws -> DesktopTargetRequest {
+		func integerValue(_ key: String) throws -> Int64? {
+			guard let value = args[key] else { return nil }
+			switch value {
+			case .int(let i):
+				return i
+			case .double(let d):
+				guard let i = Int64(exactly: d) else {
+					throw DesktopBridgeError.invalidArgument("\(key) \(d) is not an integer: give the exact \(key) desktop_look or list_apps shows. Nothing was sent.")
+				}
+				return i
+			default:
+				throw DesktopBridgeError.invalidArgument("\(key) must be an integer: give the exact \(key) desktop_look or list_apps shows. Nothing was sent.")
+			}
+		}
+		var pid: Int32?
+		if let raw = try integerValue("pid") {
+			guard let exact = Int32(exactly: raw) else {
+				throw DesktopBridgeError.invalidArgument("pid \(raw) is out of range for a process id: list_apps shows the running apps. Nothing was sent.")
+			}
+			pid = exact
+		}
+		var windowId: Int?
+		if let raw = try integerValue("window_id") {
+			guard let exact = Int(exactly: raw) else {
+				throw DesktopBridgeError.invalidArgument("window_id \(raw) is out of range: desktop_look lists the current windows. Nothing was sent.")
+			}
+			windowId = exact
+		}
+		var foreground: Bool?
+		if let value = args["foreground"] {
+			guard let bool = value.boolValue else {
+				throw DesktopBridgeError.invalidArgument("foreground must be true or false. Nothing was sent.")
+			}
+			foreground = bool
+		}
+		var deliveryMode: String?
+		if let value = args["delivery_mode"] {
+			guard let mode = value.stringValue else {
+				throw DesktopBridgeError.invalidArgument("delivery_mode must be \"foreground\" or \"background\". Nothing was sent.")
+			}
+			deliveryMode = mode
+		}
+		return DesktopTargetRequest(pid: pid, windowId: windowId, foreground: foreground, deliveryMode: deliveryMode)
 	}
 
-	/// Resolves the call's target and, for foreground delivery, brings it to the front and
-	/// waits (boundedly) until it really is frontmost — including a Space switch. For
-	/// background keyboard input there is nothing to wait for: the events are posted to
-	/// the pid only. Background mouse/scroll input cannot be aimed without focus, so it
-	/// fails closed unless the target already is frontmost.
-	private func prepareInput(target: ResolvedDesktopTarget, kind: DesktopInputKind) async throws -> PreparedInput {
+	/// The named window as it is right now, or a refusal: after resolution the window
+	/// can vanish or change owner, and either must fail closed rather than aim the
+	/// input at whatever remains.
+	private func currentTargetWindow(pid: Int32, windowId: Int, phase: String) throws -> MacOSWindowInfo {
+		guard let window = windowsProvider().first(where: { $0.id == windowId }) else {
+			throw DesktopBridgeError.targetMismatch(
+				"window_id \(windowId) vanished \(phase): desktop_look lists the current windows; look or read again. Nothing was sent."
+			)
+		}
+		guard window.pid == pid else {
+			throw DesktopBridgeError.targetMismatch(
+				"window_id \(windowId) changed owner to pid \(window.pid) (\(window.appName)) \(phase), not pid \(pid): refusing to aim at a different app's window. Nothing was sent."
+			)
+		}
+		return window
+	}
+
+	/// The window at `point` must be the target's. Checked here, again at dispatch,
+	/// and again inside the bridge immediately before posting.
+	private func verifyHit(windowId: Int?, pid: Int32?, point: CGPoint) throws {
+		guard windowId != nil || pid != nil else { return }
+		guard let hit = focus.windowAtPoint(point) else {
+			throw DesktopBridgeError.targetMismatch(
+				"No normal window is at (\(Int(point.x)), \(Int(point.y))) now: nothing was sent."
+			)
+		}
+		if let windowId, hit.id != windowId {
+			throw DesktopBridgeError.targetMismatch(
+				"Window_id \(hit.id) (\"\(hit.title)\", pid \(hit.pid)) is at the point, not window_id \(windowId): nothing was sent. Look again and aim at the window that is there."
+			)
+		}
+		if let pid, hit.pid != pid {
+			throw DesktopBridgeError.targetMismatch(
+				"Pid \(hit.pid) (\"\(hit.title)\") is at the point, not pid \(pid): nothing was sent. Look again and aim at the window that is there."
+			)
+		}
+	}
+
+	/// Brings the target forward (foreground) and waits, boundedly, until it really is
+	/// frontmost — the named window itself when one was named, not just its app. Key/text
+	/// then posts to the pid only; mouse/scroll additionally hit-test their point.
+	/// Background delivery to a *specific window* is unsupported and refused: a pid has
+	/// no single keyboard-focused window we can aim at without stealing focus, and
+	/// key/text to a background pid lands in whichever of its windows has focus.
+	/// Background pid-only key/text posts to the pid; background mouse/scroll fail
+	/// closed unless the target app already is frontmost and owns the point.
+	private func prepareInput(target: ResolvedDesktopTarget, kind: DesktopInputKind, point: CGPoint?) async throws -> PreparedInput {
 		switch target {
 		case .untargeted:
 			return PreparedInput()
 		case .foreground(let pid, let windowId):
-			let window = windowId.flatMap { id in windowsProvider().first(where: { $0.id == id }) }
+			var window: MacOSWindowInfo?
+			if let windowId {
+				window = try currentTargetWindow(pid: pid, windowId: windowId, phase: "before it could be brought forward")
+			}
 			try focus.activate(pid: pid, window: window)
 			var attempts = max(1, Int((focusTimeout / focusPollInterval).rounded()))
 			while true {
-				if focus.frontmostPid() == pid { break }
+				if let windowId {
+					window = try currentTargetWindow(pid: pid, windowId: windowId, phase: "while it was being brought forward")
+				}
+				if focus.frontmostPid() == pid, window.map({ focus.isWindowFrontmost($0) }) ?? true { break }
 				attempts -= 1
 				guard attempts > 0 else {
 					throw DesktopBridgeError.targetMismatch(
-						"Pid \(pid) did not become the frontmost app within \(focusTimeout): pid \(focus.frontmostPid().map(String.init) ?? "none") is in front. Nothing was sent."
+						"Pid \(pid)\(windowId.map { " window_id \($0)" } ?? "") did not become the frontmost window within \(focusTimeout): pid \(focus.frontmostPid().map(String.init) ?? "none") is in front. Nothing was sent."
 					)
 				}
 				try await Task.sleep(for: focusPollInterval)
 			}
-			return PreparedInput(deliverToPid: nil, requireFrontmostPid: pid)
-		case .background(let pid, _):
 			if kind == .keyboard {
-				return PreparedInput(deliverToPid: pid, requireFrontmostPid: nil)
+				return PreparedInput(deliverToPid: pid, requireFrontmostPid: pid, expectedHitWindowId: nil, expectedHitPid: nil)
+			}
+			if let point {
+				try verifyHit(windowId: windowId, pid: pid, point: point)
+			}
+			return PreparedInput(
+				deliverToPid: nil, requireFrontmostPid: pid,
+				expectedHitWindowId: windowId, expectedHitPid: pid
+			)
+		case .background(let pid, let windowId):
+			if let windowId {
+				throw DesktopBridgeError.invalidArgument(
+					"Background delivery to window_id \(windowId) is not supported: without bringing it forward there is no way to aim at that specific window rather than whichever of pid \(pid)'s windows has focus. "
+						+ "Ask for foreground delivery, or drop window_id to address the app as a whole. Nothing was sent."
+				)
+			}
+			if kind == .keyboard {
+				return PreparedInput(deliverToPid: pid, requireFrontmostPid: nil, expectedHitWindowId: nil, expectedHitPid: nil)
 			}
 			guard focus.frontmostPid() == pid else {
 				throw DesktopBridgeError.targetMismatch(
@@ -483,21 +602,43 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 						+ "mouse and scroll events act where the pointer is, so they cannot be aimed at a background app without stealing focus. Nothing was sent; ask for foreground delivery instead."
 				)
 			}
-			return PreparedInput(deliverToPid: nil, requireFrontmostPid: pid)
+			if let point {
+				try verifyHit(windowId: nil, pid: pid, point: point)
+			}
+			return PreparedInput(
+				deliverToPid: nil, requireFrontmostPid: pid,
+				expectedHitWindowId: nil, expectedHitPid: pid
+			)
 		}
 	}
 
-	/// The dispatch-time re-check. `prepareInput` ran earlier in the same call; focus can
-	/// have changed since (the user switching back to approve a tool is the usual way), so
-	/// frontmost-aimed input is verified again immediately before posting. Pid-directed
-	/// keyboard input needs no focus and is not re-checked.
-	private func verifyBeforeDispatch(_ prepared: PreparedInput) throws {
-		guard let required = prepared.requireFrontmostPid else { return }
-		guard focus.frontmostPid() == required else {
-			throw DesktopBridgeError.targetMismatch(
-				"Focus left pid \(required) before dispatch (pid \(focus.frontmostPid().map(String.init) ?? "none") is in front now): nothing was sent. "
-					+ "Ask again once the target app is in front."
-			)
+	/// The dispatch-time re-check, immediately before posting: the named window is
+	/// re-read (vanished or owner-changed fails), frontmost/window-focus is re-read,
+	/// and mouse/scroll points are hit-tested again. Pid-directed key/text would be
+	/// safe without the focus re-checks, but they are kept so a window-targeted call
+	/// still fails rather than typing into the app's other window.
+	private func verifyBeforeDispatch(_ prepared: PreparedInput, target: ResolvedDesktopTarget, point: CGPoint?) throws {
+		if let windowId = target.windowId, let pid = target.pid {
+			_ = try currentTargetWindow(pid: pid, windowId: windowId, phase: "between authorisation and dispatch")
+		}
+		if let required = prepared.requireFrontmostPid {
+			guard focus.frontmostPid() == required else {
+				throw DesktopBridgeError.targetMismatch(
+					"Focus left pid \(required) before dispatch (pid \(focus.frontmostPid().map(String.init) ?? "none") is in front now): nothing was sent. "
+						+ "Ask again once the target app is in front."
+				)
+			}
+			if let windowId = target.windowId, let pid = target.pid {
+				let window = try currentTargetWindow(pid: pid, windowId: windowId, phase: "between authorisation and dispatch")
+				guard focus.isWindowFrontmost(window) else {
+					throw DesktopBridgeError.targetMismatch(
+						"window_id \(windowId) is no longer the frontmost window of pid \(pid) before dispatch: nothing was sent. Ask again once it is in front."
+					)
+				}
+			}
+		}
+		if let point, prepared.expectedHitWindowId != nil || prepared.expectedHitPid != nil {
+			try verifyHit(windowId: prepared.expectedHitWindowId, pid: prepared.expectedHitPid, point: point)
 		}
 	}
 
@@ -547,11 +688,12 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				)
 				let button: MouseButtonKind = tool == "right_click" ? .right : .left
 				let count = tool == "double_click" ? 2 : 1
-				let prepared = try await prepareInput(target: target, kind: .mouse)
-				try verifyBeforeDispatch(prepared)
+				let prepared = try await prepareInput(target: target, kind: .mouse, point: pt)
+				try verifyBeforeDispatch(prepared, target: target, point: pt)
 				try input.postMouseClick(
 					leaseToken: lease.token, epoch: lease.epoch, quartzPoint: pt, button: button, clickCount: count,
-					requireFrontmostPid: prepared.requireFrontmostPid
+					requireFrontmostPid: prepared.requireFrontmostPid,
+					expectedHitWindowId: prepared.expectedHitWindowId, expectedHitPid: prepared.expectedHitPid
 				)
 				return DriverToolResponse(content: [.text("\(tool) at (\(Int(px)), \(Int(py))).")])
 
@@ -559,8 +701,8 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				guard let text = args["text"]?.stringValue, !text.isEmpty else {
 					return DriverToolResponse(content: [.text("type_text requires non-empty text.")], isError: true)
 				}
-				let prepared = try await prepareInput(target: target, kind: .keyboard)
-				try verifyBeforeDispatch(prepared)
+				let prepared = try await prepareInput(target: target, kind: .keyboard, point: nil)
+				try verifyBeforeDispatch(prepared, target: target, point: nil)
 				try input.postUnicodeText(
 					leaseToken: lease.token, epoch: lease.epoch, text: text,
 					deliverToPid: prepared.deliverToPid, requireFrontmostPid: prepared.requireFrontmostPid
@@ -571,8 +713,8 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				guard let key = args["key"]?.stringValue, let chord = MacOSKeyMap.parseKeyString(key) else {
 					return DriverToolResponse(content: [.text("Unsupported or missing key name.")], isError: true)
 				}
-				let prepared = try await prepareInput(target: target, kind: .keyboard)
-				try verifyBeforeDispatch(prepared)
+				let prepared = try await prepareInput(target: target, kind: .keyboard, point: nil)
+				try verifyBeforeDispatch(prepared, target: target, point: nil)
 				try input.postKey(
 					leaseToken: lease.token, epoch: lease.epoch, keyCode: chord.keyCode, flags: chord.flags,
 					deliverToPid: prepared.deliverToPid, requireFrontmostPid: prepared.requireFrontmostPid
@@ -584,8 +726,8 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				guard let chord = MacOSKeyMap.parseChord(rawKeys) else {
 					return DriverToolResponse(content: [.text("Invalid hotkey combination.")], isError: true)
 				}
-				let prepared = try await prepareInput(target: target, kind: .keyboard)
-				try verifyBeforeDispatch(prepared)
+				let prepared = try await prepareInput(target: target, kind: .keyboard, point: nil)
+				try verifyBeforeDispatch(prepared, target: target, point: nil)
 				try input.postKey(
 					leaseToken: lease.token, epoch: lease.epoch, keyCode: chord.keyCode, flags: chord.flags,
 					deliverToPid: prepared.deliverToPid, requireFrontmostPid: prepared.requireFrontmostPid
@@ -597,11 +739,13 @@ public final class MacOSDesktopDriver: @unchecked Sendable {
 				let amount = Int32(min(50, max(1, args["amount"]?.intValue ?? 3)) * 40)
 				let dx: Int32 = dir == "left" ? amount : dir == "right" ? -amount : 0
 				let dy: Int32 = dir == "up" ? amount : dir == "down" ? -amount : 0
-				let prepared = try await prepareInput(target: target, kind: .scroll)
-				try verifyBeforeDispatch(prepared)
+				let cursor = focus.cursorLocation()
+				let prepared = try await prepareInput(target: target, kind: .scroll, point: cursor)
+				try verifyBeforeDispatch(prepared, target: target, point: cursor)
 				try input.postScroll(
 					leaseToken: lease.token, epoch: lease.epoch, deltaX: dx, deltaY: dy,
-					requireFrontmostPid: prepared.requireFrontmostPid
+					requireFrontmostPid: prepared.requireFrontmostPid,
+					expectedHitWindowId: prepared.expectedHitWindowId, expectedHitPid: prepared.expectedHitPid
 				)
 				return DriverToolResponse(content: [.text("Scrolled \(dir).")])
 

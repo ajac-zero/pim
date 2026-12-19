@@ -278,14 +278,28 @@ describe("Pim's desktop driver on a Wayland display, with its programs stood in 
 		expect((await driver.call("click", { x: 1, y: 1, window_id: 999 })).isError).toBe(true);
 	});
 
-	it("brings nothing to the front for background delivery, and still refuses a stale window", async () => {
+	it("refuses targeted background delivery instead of sending input to the focused window, and still refuses a stale window", async () => {
 		const { driver, asked } = await rig();
-		await driver.call("click", { x: 120, y: 340, window_id: 13, delivery_mode: "background" });
-		expect(asked().filter((r) => r.op === "activate")).toEqual([]);
+		// Input on this display goes to the focused window (window 12 is activated in the
+		// rig): a background call naming another window/app must send nothing at all.
+		const click = await driver.call("click", { x: 120, y: 340, window_id: 13, delivery_mode: "background" });
+		expect(click.isError).toBe(true);
+		expect(text(click)).toMatch(/Background delivery.*window 13/);
+		expect(text(click)).toMatch(/nothing was sent/);
+		const type = await driver.call("type_text", { text: "hi", pid: 200, foreground: false });
+		expect(type.isError).toBe(true);
+		expect(text(type)).toMatch(/Background delivery.*pid 200/);
+		const key = await driver.call("press_key", { key: "enter", window_id: 13, delivery_mode: "background" });
+		expect(key.isError).toBe(true);
+		const scroll = await driver.call("scroll", { direction: "down", window_id: 13, delivery_mode: "background" });
+		expect(scroll.isError).toBe(true);
+		expect(asked()).toEqual([]);
+		// An untargeted background call keeps its old meaning: the focused window, with
+		// nothing brought forward.
+		await driver.call("click", { x: 5, y: 6, delivery_mode: "background" });
 		expect(asked().map((r) => r.op)).toEqual(["pointer", "pointer"]);
 		asked().length = 0;
-		await driver.call("type_text", { text: "hi", pid: 200, delivery_mode: "background" });
-		expect(asked().filter((r) => r.op === "activate")).toEqual([]);
+		await driver.call("type_text", { text: "hi", delivery_mode: "background" });
 		expect(asked()).toEqual([{ op: "text", text: "hi" }]);
 		asked().length = 0;
 		// Foreground (the default) still activates, and a stale window_id still fails.

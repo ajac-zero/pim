@@ -218,10 +218,23 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 		return target;
 	};
 
-	/** Brings the window the call names, or the first of its app's, to the front, so keys and clicks reach it. Background delivery asks for no focus change, so it brings nothing forward. */
+	/**
+	 * Brings the window the call names, or the first of its app's, to the front, so keys and clicks reach it.
+	 * Background delivery cannot be aimed on this display: xdotool and the virtual pointer/keyboard act on the
+	 * focused window, and there is no per-process delivery to fall back on. A background call that names an app,
+	 * a window or an element therefore fails closed rather than typing or clicking into whatever has focus;
+	 * an untargeted background call keeps its old meaning (the focused window, nothing brought forward).
+	 */
 	const focus = async (args: Args) => {
 		const target = targetOf(await windows(), args);
-		if (args.delivery_mode === "background" || args.foreground === false) return;
+		if (args.delivery_mode === "background" || args.foreground === false) {
+			if (target || typeof args.pid === "number" || args.element_token !== undefined) {
+				throw new ToolError(
+					`Background delivery to ${args.element_token !== undefined ? `element ${String(args.element_token)}` : target ? `window ${target.id} (pid ${target.pid})` : `pid ${String(args.pid)}`} is not supported on this display: input here goes to the focused window, so nothing was sent. Ask for foreground delivery instead.`,
+				);
+			}
+			return;
+		}
 		if (target && wayland) await ask("activate", target.id).catch(() => undefined);
 		else if (target) await xdotool("windowactivate", "--sync", String(target.id)).catch(() => xdotool("windowfocus", "--sync", String(target.id)).catch(() => ""));
 	};

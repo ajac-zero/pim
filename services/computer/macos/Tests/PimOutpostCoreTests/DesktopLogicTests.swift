@@ -575,8 +575,11 @@ final class DesktopLogicTests: XCTestCase {
 		focus: FakeDesktopFocus,
 		input: FakeDesktopInput,
 		opener: FakeDesktopAppOpener = FakeDesktopAppOpener(),
-		paused: Bool = false
+		paused: Bool = false,
+		windowsBox: WindowBox? = nil
 	) -> MacOSDesktopDriver {
+		if focus.hitWindow == nil { focus.hitWindow = Self.chromeWindow }
+		let box = windowsBox ?? WindowBox(Self.targetedWindows)
 		let cfg = OutpostConfiguration(outpostId: "pc_mac", name: "Mac", pimOrigin: "https://pim.example.test", grantedRoots: ["/tmp"])
 		let sm = OutpostStateMachine(
 			config: cfg,
@@ -590,7 +593,7 @@ final class DesktopLogicTests: XCTestCase {
 			input: input,
 			focus: focus,
 			appOpener: opener,
-			windowsProvider: { Self.targetedWindows },
+			windowsProvider: { box.windows },
 			focusTimeout: .milliseconds(120),
 			focusPollInterval: .milliseconds(10)
 		)
@@ -608,10 +611,10 @@ final class DesktopLogicTests: XCTestCase {
 		)
 		XCTAssertFalse(reply.isError, reply.content.first?.text ?? "")
 		XCTAssertEqual(focus.activatedPids, [665])
-		// Foreground delivery posts to the frontmost app, with the target required in
-		// front again inside the bridge at post time.
+		// Foreground delivery verifies focus, then still posts to the pid only, so no
+		// check-to-post race can redirect the text to another app.
 		XCTAssertEqual(input.texts.count, 1)
-		XCTAssertNil(input.texts[0].deliverToPid)
+		XCTAssertEqual(input.texts[0].deliverToPid, 665)
 		XCTAssertEqual(input.texts[0].requireFrontmostPid, 665)
 	}
 
@@ -623,6 +626,7 @@ final class DesktopLogicTests: XCTestCase {
 		let reply = await driver.call(tool: "press_key", args: ["key": .string("return"), "pid": .int(665)], outpostId: "pc_mac")
 		XCTAssertFalse(reply.isError, reply.content.first?.text ?? "")
 		XCTAssertEqual(focus.activatedPids, [665])
+		XCTAssertEqual(input.keys[0].deliverToPid, 665)
 		XCTAssertEqual(input.keys[0].requireFrontmostPid, 665)
 	}
 
@@ -666,6 +670,8 @@ final class DesktopLogicTests: XCTestCase {
 		)
 		XCTAssertFalse(ok.isError, ok.content.first?.text ?? "")
 		XCTAssertEqual(input.clicks[0].requireFrontmostPid, 665)
+		XCTAssertEqual(input.clicks[0].expectedHitPid, 665)
+		XCTAssertNil(input.clicks[0].expectedHitWindowId)
 	}
 
 	func testForegroundActivationThatNeverArrivesSendsNothing() async {
@@ -838,6 +844,221 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertFalse(urlOnly.isError, urlOnly.content.first?.text ?? "")
 		XCTAssertEqual(opener.openedDefaultUrls.map(\.absoluteString), ["https://example.com/"])
 	}
+	// MARK: - Malformed targets, vanishing windows and hit-testing
+
+	func testAXTreeHeuristicRecognisesShellOnlyTrees() {
+		XCTAssertTrue(AXTreeHeuristic.isShellOnly(roles: ["AXWindow", "AXGroup", "AXButton", "AXButton"]))
+		XCTAssertFalse(AXTreeHeuristic.isShellOnly(roles: ["AXWindow", "AXWebArea"]))
+		XCTAssertFalse(AXTreeHeuristic.isShellOnly(roles: Array(repeating: "AXStaticText", count: 25)))
+	}
+
+	func testMalformedExplicitTargetsAreRejectedNotDowngradedToUntargeted() async {
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		// A pid past Int32.max must be refused, not silently read as "no pid".
+		let outOfRange = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(2_147_483_648)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(outOfRange.isError)
+		XCTAssertTrue(outOfRange.content.first?.text?.contains("out of range") == true, outOfRange.content.first?.text ?? "")
+
+		let stringPid = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .string("665")],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(stringPid.isError)
+		XCTAssertTrue(stringPid.content.first?.text?.contains("must be an integer") == true, stringPid.content.first?.text ?? "")
+
+		let fractionalWindow = await driver.call(
+			tool: "press_key",
+			args: ["key": .string("return"), "window_id": .double(1691.5)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(fractionalWindow.isError)
+		XCTAssertTrue(fractionalWindow.content.first?.text?.contains("not an integer") == true, fractionalWindow.content.first?.text ?? "")
+
+		let stringForeground = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "foreground": .string("yes")],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(stringForeground.isError)
+		XCTAssertTrue(stringForeground.content.first?.text?.contains("foreground must be true or false") == true, stringForeground.content.first?.text ?? "")
+
+		// Reads reject malformed targets at the same boundary.
+		let read = await driver.call(
+			tool: "get_window_state",
+			args: ["pid": .string("665")],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(read.isError)
+		XCTAssertTrue(read.content.first?.text?.contains("must be an integer") == true, read.content.first?.text ?? "")
+
+		XCTAssertTrue(input.texts.isEmpty && input.keys.isEmpty)
+		XCTAssertTrue(focus.activatedPids.isEmpty)
+	}
+
+	func testBackgroundDeliveryToASpecificWindowIsRejected() async {
+		let focus = FakeDesktopFocus(frontmost: 665, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		// Even with Chrome frontmost, background key/text addressed to one window would
+		// land in whichever of its windows has focus: refused, explicitly.
+		let typing = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(false)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(typing.isError)
+		XCTAssertTrue(typing.content.first?.text?.contains("Background delivery to window_id 1691 is not supported") == true, typing.content.first?.text ?? "")
+
+		let clicking = await driver.call(
+			tool: "click",
+			args: ["x": .int(10), "y": .int(10), "pid": .int(665), "window_id": .int(1691), "delivery_mode": .string("background")],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(clicking.isError)
+		XCTAssertTrue(input.texts.isEmpty && input.clicks.isEmpty)
+		XCTAssertTrue(focus.activatedPids.isEmpty)
+	}
+
+	func testWindowVanishingOrChangingOwnerDuringActivationSendsNothing() async {
+		// Vanishing: the window is gone between resolution and the focus wait.
+		let vanishBox = WindowBox(Self.targetedWindows)
+		let vanishFocus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		vanishFocus.onActivate = { vanishBox.remove(id: 1691) }
+		let vanishInput = FakeDesktopInput()
+		let vanishDriver = targetedDriver(focus: vanishFocus, input: vanishInput, windowsBox: vanishBox)
+		let vanished = await vanishDriver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(vanished.isError)
+		XCTAssertTrue(vanished.content.first?.text?.contains("vanished") == true, vanished.content.first?.text ?? "")
+		XCTAssertTrue(vanishInput.texts.isEmpty)
+
+		// Owner change: the same window_id now belongs to the Pim app.
+		let ownerBox = WindowBox(Self.targetedWindows)
+		let ownerFocus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		ownerFocus.onActivate = {
+			ownerBox.set([
+				MacOSWindowInfo(id: 1691, pid: 49782, appName: "Pim", title: "Pim", x: 0, y: 0, w: 1440, h: 900, active: true),
+				Self.pimWindow,
+			])
+		}
+		let ownerInput = FakeDesktopInput()
+		let ownerDriver = targetedDriver(focus: ownerFocus, input: ownerInput, windowsBox: ownerBox)
+		let changed = await ownerDriver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(changed.isError)
+		XCTAssertTrue(changed.content.first?.text?.contains("changed owner") == true, changed.content.first?.text ?? "")
+		XCTAssertTrue(ownerInput.texts.isEmpty)
+	}
+
+	func testWindowVanishingBeforeDispatchSendsNothing() async {
+		let box = WindowBox(Self.targetedWindows)
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		// The window is still there while it is brought forward, then vanishes before
+		// the dispatch-time re-read.
+		var flipped = false
+		focus.windowFrontmostHandler = { _ in
+			if !flipped {
+				flipped = true
+				box.remove(id: 1691)
+			}
+			return true
+		}
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input, windowsBox: box)
+
+		let reply = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(reply.isError)
+		XCTAssertTrue(reply.content.first?.text?.contains("vanished between authorisation and dispatch") == true, reply.content.first?.text ?? "")
+		XCTAssertTrue(input.texts.isEmpty)
+	}
+
+	func testClickHitTestingRejectsTheWrongWindowAtThePoint() async {
+		let otherChromeWindow = MacOSWindowInfo(
+			id: 1692, pid: 665, appName: "Google Chrome", title: "Other", x: 0, y: 0, w: 1440, h: 900, active: false
+		)
+		let box = WindowBox(Self.targetedWindows + [otherChromeWindow])
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input, windowsBox: box)
+
+		// Chrome becomes frontmost, but the point is on its other window: a pid check
+		// alone would have clicked the wrong window.
+		focus.hitWindow = otherChromeWindow
+		let wrongWindow = await driver.call(
+			tool: "click",
+			args: ["x": .int(10), "y": .int(10), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(wrongWindow.isError)
+		XCTAssertTrue(wrongWindow.content.first?.text?.contains("not window_id 1691") == true, wrongWindow.content.first?.text ?? "")
+		XCTAssertTrue(input.clicks.isEmpty)
+
+		// Pid-only: the point is on the Pim window while Chrome is frontmost.
+		focus.hitWindow = Self.pimWindow
+		let wrongApp = await driver.call(
+			tool: "click",
+			args: ["x": .int(10), "y": .int(10), "pid": .int(665), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(wrongApp.isError)
+		XCTAssertTrue(wrongApp.content.first?.text?.contains("not pid 665") == true, wrongApp.content.first?.text ?? "")
+		XCTAssertTrue(input.clicks.isEmpty)
+
+		// The right window at the point: the click goes ahead, aimed at that window.
+		focus.hitWindow = Self.chromeWindow
+		let ok = await driver.call(
+			tool: "click",
+			args: ["x": .int(10), "y": .int(10), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertFalse(ok.isError, ok.content.first?.text ?? "")
+		XCTAssertEqual(input.clicks[0].expectedHitWindowId, 1691)
+		XCTAssertEqual(input.clicks[0].expectedHitPid, 665)
+	}
+
+	func testScrollHitTestingUsesThePointerPoint() async {
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		focus.hitWindow = Self.pimWindow
+		let wrong = await driver.call(
+			tool: "scroll",
+			args: ["direction": .string("down"), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(wrong.isError)
+		XCTAssertTrue(input.scrolls.isEmpty)
+
+		focus.hitWindow = Self.chromeWindow
+		let ok = await driver.call(
+			tool: "scroll",
+			args: ["direction": .string("down"), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertFalse(ok.isError, ok.content.first?.text ?? "")
+		XCTAssertEqual(input.scrolls[0].expectedHitWindowId, 1691)
+	}
+
 }
 
 /// Scripted focus: activation brings `pid` forward unless told not to, and
@@ -849,6 +1070,11 @@ private final class FakeDesktopFocus: DesktopFocusControlling, @unchecked Sendab
 	private let running: Set<Int32>
 	var activateSetsFrontmost = true
 	var frontmostScript: [Int32?] = []
+	var onActivate: (() -> Void)?
+	var hitWindow: MacOSWindowInfo?
+	var windowFrontmostValue = true
+	var windowFrontmostHandler: ((MacOSWindowInfo) -> Bool)?
+	var cursorPoint = CGPoint(x: 100, y: 100)
 	private(set) var activatedPids: [Int32] = []
 
 	init(frontmost: Int32?, running: Set<Int32>) {
@@ -874,18 +1100,59 @@ private final class FakeDesktopFocus: DesktopFocusControlling, @unchecked Sendab
 
 	func activate(pid: Int32, window: MacOSWindowInfo?) throws {
 		lock.lock()
-		defer { lock.unlock() }
 		activatedPids.append(pid)
 		if activateSetsFrontmost { frontmost = pid }
+		let hook = onActivate
+		lock.unlock()
+		hook?()
+	}
+
+	func isWindowFrontmost(_ window: MacOSWindowInfo) -> Bool {
+		windowFrontmostHandler?(window) ?? windowFrontmostValue
+	}
+
+	func windowAtPoint(_ point: CGPoint) -> MacOSWindowInfo? {
+		hitWindow
+	}
+
+	func cursorLocation() -> CGPoint {
+		cursorPoint
+	}
+}
+
+/// The windows a test's driver sees, mutable so a window can vanish or change owner
+/// between resolution, preparation and dispatch.
+private final class WindowBox: @unchecked Sendable {
+	private let lock = NSLock()
+	private var value: [MacOSWindowInfo]
+
+	init(_ windows: [MacOSWindowInfo]) {
+		value = windows
+	}
+
+	var windows: [MacOSWindowInfo] {
+		lock.lock()
+		defer { lock.unlock() }
+		return value
+	}
+
+	func set(_ windows: [MacOSWindowInfo]) {
+		lock.lock()
+		defer { lock.unlock() }
+		value = windows
+	}
+
+	func remove(id: Int) {
+		set(windows.filter { $0.id != id })
 	}
 }
 
 /// Records posted input instead of sending any; each record carries how the post was aimed.
 private final class FakeDesktopInput: DesktopInputPosting, @unchecked Sendable {
-	struct MouseCall { let requireFrontmostPid: Int32? }
+	struct MouseCall { let requireFrontmostPid: Int32?; let expectedHitWindowId: Int?; let expectedHitPid: Int32? }
 	struct TextCall { let text: String; let deliverToPid: Int32?; let requireFrontmostPid: Int32? }
 	struct KeyCall { let keyCode: UInt16; let deliverToPid: Int32?; let requireFrontmostPid: Int32? }
-	struct ScrollCall { let requireFrontmostPid: Int32? }
+	struct ScrollCall { let requireFrontmostPid: Int32?; let expectedHitWindowId: Int?; let expectedHitPid: Int32? }
 
 	private let lock = NSLock()
 	private(set) var clicks: [MouseCall] = []
@@ -893,10 +1160,10 @@ private final class FakeDesktopInput: DesktopInputPosting, @unchecked Sendable {
 	private(set) var keys: [KeyCall] = []
 	private(set) var scrolls: [ScrollCall] = []
 
-	func postMouseClick(leaseToken: String, epoch: UInt64, quartzPoint: CGPoint, button: MouseButtonKind, clickCount: Int, requireFrontmostPid: Int32?) throws {
+	func postMouseClick(leaseToken: String, epoch: UInt64, quartzPoint: CGPoint, button: MouseButtonKind, clickCount: Int, requireFrontmostPid: Int32?, expectedHitWindowId: Int?, expectedHitPid: Int32?) throws {
 		lock.lock()
 		defer { lock.unlock() }
-		clicks.append(MouseCall(requireFrontmostPid: requireFrontmostPid))
+		clicks.append(MouseCall(requireFrontmostPid: requireFrontmostPid, expectedHitWindowId: expectedHitWindowId, expectedHitPid: expectedHitPid))
 	}
 
 	func postUnicodeText(leaseToken: String, epoch: UInt64, text: String, deliverToPid: Int32?, requireFrontmostPid: Int32?) throws {
@@ -911,10 +1178,10 @@ private final class FakeDesktopInput: DesktopInputPosting, @unchecked Sendable {
 		keys.append(KeyCall(keyCode: keyCode, deliverToPid: deliverToPid, requireFrontmostPid: requireFrontmostPid))
 	}
 
-	func postScroll(leaseToken: String, epoch: UInt64, deltaX: Int32, deltaY: Int32, requireFrontmostPid: Int32?) throws {
+	func postScroll(leaseToken: String, epoch: UInt64, deltaX: Int32, deltaY: Int32, requireFrontmostPid: Int32?, expectedHitWindowId: Int?, expectedHitPid: Int32?) throws {
 		lock.lock()
 		defer { lock.unlock() }
-		scrolls.append(ScrollCall(requireFrontmostPid: requireFrontmostPid))
+		scrolls.append(ScrollCall(requireFrontmostPid: requireFrontmostPid, expectedHitWindowId: expectedHitWindowId, expectedHitPid: expectedHitPid))
 	}
 }
 

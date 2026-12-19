@@ -147,7 +147,7 @@ function SaveStatus({
   );
 }
 
-/** Files live on the person's computer: without one there is nothing to open, and the way to get one is shown instead of an error. */
+/** A file that is in neither Pim's files nor on a connected computer: the way to get a computer is shown instead of an error. */
 function NoComputer({ onClose }: { onClose?: () => void }) {
   const { t } = useI18n();
   return (
@@ -276,9 +276,16 @@ export function FileView({
   });
 
   const computer = useQuery(computerQuery());
-  if (computer.data?.state === "none") return <NoComputer onClose={onClose} />;
   const error =
     listing.error ?? (load.phase === "failed" ? new Error(load.message) : null);
+  // A file Pim holds (`file_*` tools, drawn images) opens with no computer at all; only once the listing has settled
+  // without it is "connect a computer" the answer, ahead of a bare missing-file error.
+  if (
+    computer.data?.state === "none" &&
+    !entry &&
+    (listing.data || listing.error)
+  )
+    return <NoComputer onClose={onClose} />;
   if (load.phase === "missing") return <FileMissing onClose={onClose} />;
   if (error && !(error instanceof ApiError && error.status === 404)) {
     return <FileMissing message={error.message} onClose={onClose} />;

@@ -550,6 +550,18 @@ describe("Credential isolation across Linux host vs macOS/PimOS", () => {
 		const custom = buildDarwinChildEnv({ HOME: "/Users/anibal", PATH: "/custom/a:/custom/b" });
 		expect(custom.PATH!.startsWith("/custom/a:/custom/b:")).toBe(true);
 		expect(custom.PATH!.split(":")).toContain("/Users/anibal/.local/bin");
+		// Relative and absolute entries are distinct (only trailing slashes are
+		// normalised for duplicate comparison, never leading ones), entries are
+		// preserved verbatim including whitespace, and a trailing-slash spelling
+		// of a standard addition is kept once without re-adding the plain form.
+		const relative = buildDarwinChildEnv({ HOME: "/Users/anibal", PATH: "foo/bin:/foo/bin:/usr/bin" });
+		expect(relative.PATH!.split(":").slice(0, 3)).toEqual(["foo/bin", "/foo/bin", "/usr/bin"]);
+		const slashed = buildDarwinChildEnv({ HOME: "/Users/anibal", PATH: "/opt/homebrew/bin/:/usr/bin" });
+		expect(slashed.PATH!.split(":")).toContain("/opt/homebrew/bin/");
+		expect(slashed.PATH!.split(":")).not.toContain("/opt/homebrew/bin");
+		const spaced = buildDarwinChildEnv({ HOME: "/Users/anibal", PATH: " spaced/bin:/usr/bin" });
+		expect(spaced.PATH!.startsWith(" spaced/bin:")).toBe(true);
+		expect(buildSpawnEnv({ HOME: "/Users/anibal", PATH: "foo/bin:/foo/bin" }, { platform: "darwin" }).PATH!.split(":").slice(0, 2)).toEqual(["foo/bin", "/foo/bin"]);
 	});
 
 	it("builds the engine child's environment through the augmenting helper on the normal app startup path", async () => {

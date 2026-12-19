@@ -1156,6 +1156,22 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertTrue(custom.hasPrefix("/custom/a:/custom/b:"))
 		XCTAssertTrue(custom.split(separator: ":").contains("/Users/anibal/.local/bin"))
 
+		// Relative and absolute entries are distinct: only trailing slashes are
+		// normalised for duplicate comparison, never leading ones.
+		let relative = OutpostChildEnvironment.augmentedPath(existing: "foo/bin:/foo/bin:/usr/bin", homeDirectory: "/Users/anibal")
+		XCTAssertEqual(Array(relative.split(separator: ":").prefix(3).map(String.init)), ["foo/bin", "/foo/bin", "/usr/bin"])
+
+		// A trailing-slash spelling of a standard addition is kept once, verbatim,
+		// and the plain addition is not appended again.
+		let slashed = OutpostChildEnvironment.augmentedPath(existing: "/opt/homebrew/bin/:/usr/bin", homeDirectory: "/Users/anibal")
+		let slashedEntries = slashed.split(separator: ":").map(String.init)
+		XCTAssertTrue(slashedEntries.contains("/opt/homebrew/bin/"))
+		XCTAssertFalse(slashedEntries.contains("/opt/homebrew/bin"))
+
+		// Whitespace is part of an entry's name and is never trimmed away.
+		let spaced = OutpostChildEnvironment.augmentedPath(existing: " spaced/bin:/usr/bin", homeDirectory: "/Users/anibal")
+		XCTAssertTrue(spaced.hasPrefix(" spaced/bin:"))
+
 		// No PATH at all (and a trailing-slash home) still yields the standard set.
 		let bare = OutpostChildEnvironment.augmentedPath(existing: nil, homeDirectory: "/Users/anibal/")
 		XCTAssertTrue(bare.hasPrefix("/Users/anibal/.local/bin:/opt/homebrew/bin:"))

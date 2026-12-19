@@ -45,11 +45,15 @@ public enum OutpostChildEnvironment {
 		var seen = Set<String>()
 		var entries: [String] = []
 		func add(_ raw: String) {
-			let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-			guard !entry.isEmpty else { return }
-			let key = entry.count > 1 ? entry.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : entry
+			// Entries are preserved verbatim: no trimming (a leading space can be part
+			// of a real directory name). Only trailing slashes are normalised, and
+			// only for the duplicate comparison — never leading ones, so a relative
+			// `foo/bin` and an absolute `/foo/bin` stay distinct entries.
+			guard !raw.isEmpty else { return }
+			var key = raw
+			while key.count > 1 && key.hasSuffix("/") { key.removeLast() }
 			guard seen.insert(key).inserted else { return }
-			entries.append(entry)
+			entries.append(raw)
 		}
 		if let existing {
 			for part in existing.split(separator: ":", omittingEmptySubsequences: false) {

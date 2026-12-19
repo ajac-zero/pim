@@ -231,7 +231,7 @@ export function augmentDarwinPath(pathValue: string | undefined, home: string | 
 	const seen = new Set<string>();
 	const out: string[] = [];
 	for (const raw of [...(pathValue ?? "").split(":"), ...additions]) {
-		const entry = raw.trim();
+		const entry = raw; // preserved verbatim (no trim): only the dup key drops trailing slashes
 		if (!entry) continue;
 		const key = entry.length > 1 ? entry.replace(/\/+$/, "") : entry;
 		if (seen.has(key)) continue;

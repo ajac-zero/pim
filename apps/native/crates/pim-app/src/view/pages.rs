@@ -6,6 +6,7 @@ use rune::{El, ScrollSpec, col, el, row, spacer, text};
 
 use crate::state::{Loadable, Pim};
 use crate::theme::{Appearance, Tokens};
+use crate::view::outpost;
 use crate::view::sidebar::shortcut;
 use crate::widgets::*;
 
@@ -43,16 +44,27 @@ fn note(loadable_error: &Option<String>, t: &Tokens) -> El {
 
 pub fn outposts(s: &Pim, t: &Tokens) -> El {
     let refresh = ghost("outposts-refresh", "Refresh", t, |s| s.load_outposts());
-    let mut body = col().w_full().gap(10.0).child(
-        meta("Computers you have paired with Pim, where your agents can run commands. Milestone 2 runs the Outpost inside this app.", t.muted_foreground)
+    let mine = s.outpost.snap.as_ref().and_then(|snap| snap.paired.as_ref()).map(|p| p.outpost_id.clone());
+    let mut body = col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            meta(
+                "A computer you enable here can be used by your agents to run commands, work with files and browse. Nothing runs unless it is on.",
+                t.muted_foreground,
+            )
             .wrap(),
-    );
+        )
+        .child(outpost::this_computer(s, t))
+        .child(el().h(4.0))
+        .child(meta("Your other computers", t.muted_foreground));
     body = body.child(note(&s.outposts.error, t));
+    let others: Vec<&Outpost> = s.outposts.data.iter().flatten().filter(|o| Some(&o.id) != mine.as_ref()).collect();
     match &s.outposts {
         Loadable { data: None, loading: true, .. } => body = body.child(meta("Loading…", t.muted_foreground)),
-        Loadable { data: Some(list), .. } if list.is_empty() => body = body.child(meta("No computers paired yet", t.muted_foreground)),
-        Loadable { data: Some(list), .. } => {
-            for o in list {
+        Loadable { data: Some(_), .. } if others.is_empty() => body = body.child(meta("No other computers paired", t.muted_foreground)),
+        Loadable { data: Some(_), .. } => {
+            for o in others {
                 body = body.child(outpost_row(o, s.now(), t));
             }
         }

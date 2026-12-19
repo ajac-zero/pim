@@ -14,6 +14,8 @@ use crate::scenes;
 use crate::state::{Nav, Phase, Pim, Target};
 use crate::theme::Appearance;
 
+mod outpost;
+
 const TOKEN: &str = "pim_good";
 const SERVER: &str = "https://pim.test";
 
@@ -773,7 +775,12 @@ fn against_a_real_pim() {
     let mut pim = Pim::new(dir.path().to_path_buf(), Arc::new(MemoryStore::new()));
     pim.handle = Some(handle);
     pim.phase = Phase::SignedOut;
-    let mut h = Harness { rt: app.with_state(pim).headless_runtime((1180.0, 1000.0), Env::new(true, 1.0)), fake: Fake::new(), store: Arc::new(MemoryStore::new()), dir };
+    let mut h = Harness {
+        rt: app.with_state(pim).headless_runtime((1180.0, 1000.0), Env::new(true, 1.0)),
+        fake: Fake::new(),
+        store: Arc::new(MemoryStore::new()),
+        dir,
+    };
     h.rt.frame(0.0);
 
     h.click("auth-server");
@@ -789,7 +796,9 @@ fn against_a_real_pim() {
     h.type_text("hello from the native app");
     h.press(Key::Enter);
     h.until("the chat", |s| matches!(s.target, Target::Chat(_)));
-    h.until("the reply", |s| s.chat.as_ref().is_some_and(|c| c.messages.iter().any(|m| m.role == Role::Assistant && m.text().contains("hello from the native app"))));
+    h.until("the reply", |s| {
+        s.chat.as_ref().is_some_and(|c| c.messages.iter().any(|m| m.role == Role::Assistant && m.text().contains("hello from the native app")))
+    });
     let Target::Chat(id) = h.rt.state.target.clone() else { unreachable!() };
     h.until("the chat in the sidebar", |s| s.session(&id).is_some());
     h.frames(3);

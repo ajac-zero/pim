@@ -187,6 +187,91 @@ pub fn outposts() -> Vec<Outpost> {
     .unwrap()
 }
 
+/// What the Outpost page shows of this computer, as the scenes start from it.
+pub fn outpost_snapshot(link: pim_outpost::LinkState, paused: bool, tasks: bool, gated: bool, screen_recording: bool) -> pim_outpost::Snapshot {
+    use pim_outpost::control::{Availability, Entry, Status, TaskInfo};
+    use pim_outpost::journal::{Receipt, ReceiptState};
+    use pim_outpost::logs::LogLine;
+    use pim_outpost::outpost::{CapabilityRow, PairedInfo};
+    let entry = |status, reason: Option<&str>| Entry { status, reason: reason.map(str::to_string) };
+    let on = if matches!(link, pim_outpost::LinkState::Online) { Status::Enabled } else { Status::Supported };
+    let row = |name, label, entry| CapabilityRow { name, label, entry };
+    pim_outpost::Snapshot {
+        generation: 1,
+        platform: if gated { "macos" } else { "linux" },
+        paired: Some(PairedInfo { outpost_id: "op_me".into(), name: "Ada's MacBook".into(), server: "https://pim.example.com".into() }),
+        credential_error: None,
+        link,
+        paused,
+        availability: if paused { Availability::Paused } else { Availability::Online },
+        epoch: 3,
+        capabilities: vec![
+            row("files", "Files", if paused { entry(Status::TemporarilyUnavailable, Some("Outpost access is paused locally")) } else { entry(on, None) }),
+            row(
+                "exec",
+                "Shell commands",
+                if paused { entry(Status::TemporarilyUnavailable, Some("Outpost access is paused locally")) } else { entry(on, None) },
+            ),
+            row("browser", "Browser", entry(on, Some("Agent-owned Chrome profile (Safari is desktop-control only)"))),
+            row(
+                "desktop",
+                "Desktop",
+                if gated && !screen_recording {
+                    entry(Status::PermissionBlocked, Some("Screen Recording permission required in System Settings"))
+                } else if gated {
+                    entry(on, None)
+                } else {
+                    entry(Status::Unsupported, Some("This operating system has no desktop this Outpost can see or drive"))
+                },
+            ),
+            row("coding", "Coding workspaces", entry(on, None)),
+            row("triggers", "Triggers", entry(on, None)),
+        ],
+        tasks: if tasks {
+            vec![TaskInfo {
+                id: "task-1".into(),
+                capability: pim_outpost::Capability::Exec,
+                description: "shell: cargo test --workspace".into(),
+                agent: Some("claude".into()),
+                pgid: Some(4242),
+                started_at_ms: NOW as u64 - 30_000,
+            }]
+        } else {
+            vec![]
+        },
+        receipts: vec![
+            Receipt {
+                operation_id: "call:1".into(),
+                outpost_id: "op_me".into(),
+                capability: "exec".into(),
+                summary: "shell: git status".into(),
+                state: ReceiptState::Completed,
+                timestamp_ms: NOW as u64 - 120_000,
+                outcome: Some("Completed".into()),
+            },
+            Receipt {
+                operation_id: "call:2".into(),
+                outpost_id: "op_me".into(),
+                capability: "exec".into(),
+                summary: "shell: sleep 600".into(),
+                state: ReceiptState::Interrupted,
+                timestamp_ms: NOW as u64 - 900_000,
+                outcome: Some("Stopped by user".into()),
+            },
+        ],
+        logs: vec![
+            LogLine { seq: 1, at_ms: NOW as u64 - 300_000, text: "Connecting to https://pim.example.com.".into() },
+            LogLine { seq: 2, at_ms: NOW as u64 - 299_000, text: "Connected to Pim.".into() },
+            LogLine { seq: 3, at_ms: NOW as u64 - 30_000, text: "Running: shell: cargo test --workspace".into() },
+        ],
+        permissions: pim_outpost::PermissionState { screen_recording, accessibility: false, automation: true },
+        gated,
+        root: "/Users/ada/pim".into(),
+        browser: Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()),
+        last_error: None,
+    }
+}
+
 pub fn threads() -> Vec<CodingThread> {
     serde_json::from_value(json!([
         { "id": "t1", "repo": "https://github.com/ajac-zero/pim.git", "branch": "pim/fix-login", "task": "Fix the login redirect loop", "state": "running", "harness": "amp", "unread": true, "spentUsd": 0.42, "createdAt": 1, "updatedAt": 2 },
@@ -240,6 +325,28 @@ pub const SCENES: &[Scene] = &[
         signed_in(s);
         s.nav = Nav::Outpost;
         s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
+        let mut snap = outpost_snapshot(pim_outpost::LinkState::NotPaired, false, false, false, true);
+        snap.paired = None;
+        s.outpost.snap = Some(snap);
+    }),
+    ("outpost-online", |s| {
+        signed_in(s);
+        s.nav = Nav::Outpost;
+        s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
+        s.outpost.snap = Some(outpost_snapshot(pim_outpost::LinkState::Online, false, true, true, true));
+    }),
+    ("outpost-paused", |s| {
+        signed_in(s);
+        s.nav = Nav::Outpost;
+        s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
+        s.outpost.snap = Some(outpost_snapshot(pim_outpost::LinkState::Online, true, false, true, false));
+    }),
+    ("outpost-light", |s| {
+        signed_in(s);
+        s.nav = Nav::Outpost;
+        light(s);
+        s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
+        s.outpost.snap = Some(outpost_snapshot(pim_outpost::LinkState::Online, false, true, true, false));
     }),
     ("coding", |s| {
         signed_in(s);

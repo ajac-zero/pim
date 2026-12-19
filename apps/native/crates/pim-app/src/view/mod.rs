@@ -4,6 +4,7 @@ mod auth;
 mod canvas;
 mod chat;
 mod composer;
+pub mod outpost;
 mod pages;
 pub mod sidebar;
 

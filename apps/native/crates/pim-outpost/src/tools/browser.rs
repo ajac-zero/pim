@@ -37,6 +37,11 @@ pub const IDLE_QUIT: Duration = Duration::from_secs(30 * 60);
 
 /// Where Chrome or Chromium is, as the person's own copy: on macOS in the Applications folders, elsewhere on the PATH.
 pub fn find_chrome(env: &BTreeMap<String, String>, home: &Path, macos: bool) -> Option<PathBuf> {
+    find_chrome_in(env, home, macos, Path::new("/Applications"))
+}
+
+/// [`find_chrome`] with the system's Applications folder named, so a test does not depend on what the host has installed.
+pub fn find_chrome_in(env: &BTreeMap<String, String>, home: &Path, macos: bool, system_apps: &Path) -> Option<PathBuf> {
     if let Some(named) = env.get("PIM_CHROME").filter(|p| !p.is_empty()) {
         let path = PathBuf::from(named);
         if is_executable(&path) {
@@ -50,7 +55,7 @@ pub fn find_chrome(env: &BTreeMap<String, String>, home: &Path, macos: bool) -> 
             "Chromium.app/Contents/MacOS/Chromium",
             "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
         ] {
-            candidates.push(Path::new("/Applications").join(app));
+            candidates.push(system_apps.join(app));
             candidates.push(home.join("Applications").join(app));
         }
         // Chrome first in each folder, Canary last: keep the order above, but a home copy never beats /Applications.
@@ -794,19 +799,25 @@ mod tests {
     #[test]
     fn chrome_is_found_in_the_applications_folders_on_macos_and_on_the_path_elsewhere() {
         let dir = tempfile::tempdir().unwrap();
+        // the system's Applications folder is the test's own, so a Chrome installed on this machine changes nothing
+        let system = dir.path().join("system-apps");
         let bin = dir.path().join("bin");
         touch_exec(&bin.join("chromium"));
-        assert_eq!(find_chrome(&env(bin.to_str().unwrap()), dir.path(), false), Some(bin.join("chromium")));
-        assert_eq!(find_chrome(&env("/nonexistent"), dir.path(), false), None);
+        assert_eq!(find_chrome_in(&env(bin.to_str().unwrap()), dir.path(), false, &system), Some(bin.join("chromium")));
+        assert_eq!(find_chrome_in(&env("/nonexistent"), dir.path(), false, &system), None);
         let named = dir.path().join("my-chrome");
         touch_exec(&named);
         let mut by_name = env("/nonexistent");
         by_name.insert("PIM_CHROME".into(), named.display().to_string());
-        assert_eq!(find_chrome(&by_name, dir.path(), true), Some(named));
+        assert_eq!(find_chrome_in(&by_name, dir.path(), true, &system), Some(named));
         // a copy in the home folder is found on macOS, and Safari-like absence is a clean None
         let home_app = dir.path().join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
         touch_exec(&home_app);
-        assert_eq!(find_chrome(&env(""), dir.path(), true), Some(home_app));
+        assert_eq!(find_chrome_in(&env(""), dir.path(), true, &system), Some(home_app.clone()));
+        // and the system folder's copy is preferred to the home one
+        let system_app = system.join("Google Chrome.app/Contents/MacOS/Google Chrome");
+        touch_exec(&system_app);
+        assert_eq!(find_chrome_in(&env(""), dir.path(), true, &system), Some(system_app));
     }
 
     #[test]

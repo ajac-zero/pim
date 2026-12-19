@@ -428,16 +428,8 @@ impl CodingEngine {
         let mut alive = meta.executions.iter().filter(|e| e.pgid.is_some_and(group_alive) || e.pid.is_some_and(pid_alive)).count();
         let work = self.work(id).ok().and_then(|w| std::fs::canonicalize(&w).ok());
         let Some(work) = work else { return (alive, false) };
-        let Ok(proc) = std::fs::read_dir("/proc") else { return (alive, false) };
-        for entry in proc.filter_map(|e| e.ok()) {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-            if pid == std::process::id() {
-                continue;
-            }
-            if std::fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&work)) {
-                alive += 1;
-            }
-        }
+        let Some(cwds) = process_cwds() else { return (alive, false) };
+        alive += cwds.iter().filter(|(pid, cwd)| *pid != std::process::id() && cwd.starts_with(&work)).count();
         (alive, true)
     }
 
@@ -791,6 +783,47 @@ impl CodingEngine {
     }
 }
 
+/// The working folder of every process this user can see, or `None` when this platform cannot say: `/proc` where there is
+/// one (Linux), else `lsof` (macOS has no `/proc`).
+fn process_cwds() -> Option<Vec<(u32, PathBuf)>> {
+    if let Ok(proc) = std::fs::read_dir("/proc") {
+        return Some(
+            proc.filter_map(|e| e.ok())
+                .filter_map(|entry| {
+                    let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                    Some((pid, std::fs::read_link(entry.path().join("cwd")).ok()?))
+                })
+                .collect(),
+        );
+    }
+    cwds_from_lsof()
+}
+
+fn cwds_from_lsof() -> Option<Vec<(u32, PathBuf)>> {
+    // a GUI app's PATH may not have /usr/sbin, where macOS keeps lsof
+    let program = ["/usr/sbin/lsof", "/usr/bin/lsof"].into_iter().find(|p| Path::new(p).is_file()).unwrap_or("lsof");
+    let output = Command::new(program).args(["-w", "-a", "-d", "cwd", "-Fpn"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    // lsof exits 1 when it could not look at some process (another user's), which is not a failure of what it did see
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    Some(parse_lsof_cwds(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// `-Fpn` output: a `p<pid>` line, then the `n<path>` line of that process's working folder.
+fn parse_lsof_cwds(text: &str) -> Vec<(u32, PathBuf)> {
+    let mut pid = None;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            pid = rest.parse::<u32>().ok();
+        } else if let (Some(path), Some(pid)) = (line.strip_prefix('n'), pid) {
+            out.push((pid, PathBuf::from(path)));
+        }
+    }
+    out
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -841,6 +874,31 @@ mod tests {
 
     fn output(events: &[Value], kind: &str) -> String {
         events.iter().filter(|e| e["type"] == kind).map(|e| e["data"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn lsofs_output_is_read_as_each_processs_working_folder() {
+        let text = "p101\nn/Users/ada/pim\np202\nn/private/var/folders/x/coding/s1/work/sub dir\nxjunk\npjunk\nn/ignored\n";
+        assert_eq!(parse_lsof_cwds(text), [(101, PathBuf::from("/Users/ada/pim")), (202, PathBuf::from("/private/var/folders/x/coding/s1/work/sub dir"))]);
+        assert!(parse_lsof_cwds("").is_empty());
+    }
+
+    /// The path macOS takes, which has no /proc, run here where lsof is installed: it sees a command in a session.
+    #[test]
+    fn lsof_sees_a_process_working_in_a_folder_and_a_quiet_folder_has_none() {
+        if !Path::new("/usr/bin/lsof").is_file() && !Path::new("/usr/sbin/lsof").is_file() {
+            eprintln!("no lsof on this machine: skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(dir.path()).unwrap();
+        let mut child = Command::new("sleep").arg("30").current_dir(&folder).spawn().unwrap();
+        let seen = cwds_from_lsof().expect("lsof answered");
+        assert!(seen.iter().any(|(pid, cwd)| *pid == child.id() && cwd.starts_with(&folder)), "lsof did not report the process in {folder:?}");
+        let _ = child.kill();
+        let _ = child.wait();
+        let quiet = tempfile::tempdir().unwrap();
+        assert!(!cwds_from_lsof().unwrap().iter().any(|(_, cwd)| cwd.starts_with(std::fs::canonicalize(quiet.path()).unwrap())));
     }
 
     #[test]

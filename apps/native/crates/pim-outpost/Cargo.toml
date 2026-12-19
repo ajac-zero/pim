@@ -1,0 +1,26 @@
+[package]
+name = "pim-outpost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pim's Outpost engine in pure Rust: pairs a computer with a Pim and answers its calls (files, commands, browser, coding, triggers)"
+
+[dependencies]
+pim-client = { path = "../pim-client" }
+base64 = "0.22"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+png = "0.18"
+regex = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[dev-dependencies]
+tempfile = "3"

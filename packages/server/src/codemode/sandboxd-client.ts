@@ -286,6 +286,16 @@ export class SandboxdClient {
 					delay = Math.min(delay * 2, this.#connectRetryMaxMs);
 					continue;
 				}
+				// `close()` in the same tick after `open` fired must win over this assignment:
+				// the socket is closed and never installed, so no later request uses it.
+				if (signal.aborted) {
+					try {
+						socket.close();
+					} catch {
+						// The socket is already gone; closing must not throw.
+					}
+					throw new SandboxdError("transport", "sandboxd client closed.");
+				}
 				this.#socket = socket;
 				return;
 			}

@@ -278,6 +278,22 @@ describe("Pim's desktop driver on a Wayland display, with its programs stood in 
 		expect((await driver.call("click", { x: 1, y: 1, window_id: 999 })).isError).toBe(true);
 	});
 
+	it("brings nothing to the front for background delivery, and still refuses a stale window", async () => {
+		const { driver, asked } = await rig();
+		await driver.call("click", { x: 120, y: 340, window_id: 13, delivery_mode: "background" });
+		expect(asked().filter((r) => r.op === "activate")).toEqual([]);
+		expect(asked().map((r) => r.op)).toEqual(["pointer", "pointer"]);
+		asked().length = 0;
+		await driver.call("type_text", { text: "hi", pid: 200, delivery_mode: "background" });
+		expect(asked().filter((r) => r.op === "activate")).toEqual([]);
+		expect(asked()).toEqual([{ op: "text", text: "hi" }]);
+		asked().length = 0;
+		// Foreground (the default) still activates, and a stale window_id still fails.
+		await driver.call("click", { x: 1, y: 2, window_id: 13 });
+		expect(asked()[0]).toEqual({ op: "activate", id: 13 });
+		expect((await driver.call("click", { x: 1, y: 1, window_id: 999, delivery_mode: "background" })).isError).toBe(true);
+	});
+
 	it("types and presses keys through the input helper, names as an agent writes them", async () => {
 		const { driver, asked, ran } = await rig();
 		await driver.call("type_text", { text: "héllo" });

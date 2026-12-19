@@ -452,4 +452,498 @@ final class DesktopLogicTests: XCTestCase {
 		XCTAssertEqual(Darwin.lstat(journalPath, &st), 0)
 		XCTAssertEqual(st.st_mode & 0o777, 0o600)
 	}
+
+	// MARK: - Targeted input: resolution, focus and dispatch-time verification
+
+	private static let chromeWindow = MacOSWindowInfo(
+		id: 1691, pid: 665, appName: "Google Chrome", title: "Example", x: 0, y: 0, w: 1440, h: 900, active: false
+	)
+	private static let pimWindow = MacOSWindowInfo(
+		id: 2000, pid: 49782, appName: "Pim", title: "Pim", x: 0, y: 0, w: 1440, h: 900, active: true
+	)
+	private static let targetedWindows = [chromeWindow, pimWindow]
+	private static let targetedRunning: Set<Int32> = [665, 49782]
+
+	func testTargetResolverRejectsInvalidStaleAndConflictingTargets() throws {
+		let windows = Self.targetedWindows
+		let running = Self.targetedRunning
+
+		// Untargeted stays untargeted, whatever foreground says.
+		XCTAssertEqual(try DesktopTargetResolver.resolve(request: DesktopTargetRequest(), windows: windows, runningRegularPids: running), .untargeted)
+		XCTAssertEqual(
+			try DesktopTargetResolver.resolve(request: DesktopTargetRequest(foreground: true), windows: windows, runningRegularPids: running),
+			.untargeted
+		)
+
+		// A pid+window pair that agrees resolves, foreground by default for a mutation
+		// and in the background for a read.
+		XCTAssertEqual(
+			try DesktopTargetResolver.resolve(request: DesktopTargetRequest(pid: 665, windowId: 1691), windows: windows, runningRegularPids: running),
+			.foreground(pid: 665, windowId: 1691)
+		)
+		XCTAssertEqual(
+			try DesktopTargetResolver.resolve(
+				request: DesktopTargetRequest(pid: 665, windowId: 1691),
+				windows: windows, runningRegularPids: running, defaultForegroundWhenTargeted: false
+			),
+			.background(pid: 665, windowId: 1691)
+		)
+
+		// Explicit answers win, in either spelling.
+		for request in [
+			DesktopTargetRequest(pid: 665, foreground: false),
+			DesktopTargetRequest(pid: 665, deliveryMode: "background"),
+		] {
+			XCTAssertEqual(
+				try DesktopTargetResolver.resolve(request: request, windows: windows, runningRegularPids: running),
+				.background(pid: 665, windowId: nil)
+			)
+		}
+		XCTAssertEqual(
+			try DesktopTargetResolver.resolve(
+				request: DesktopTargetRequest(windowId: 1691, foreground: true),
+				windows: windows, runningRegularPids: running
+			),
+			.foreground(pid: 665, windowId: 1691)
+		)
+
+		// Invalid, stale and conflicting targets are refused with the reason named.
+		XCTAssertThrowsError(try DesktopTargetResolver.resolve(request: DesktopTargetRequest(pid: 0), windows: windows, runningRegularPids: running)) {
+			XCTAssertTrue($0.localizedDescription.contains("not a process"), $0.localizedDescription)
+		}
+		XCTAssertThrowsError(try DesktopTargetResolver.resolve(request: DesktopTargetRequest(pid: 999999), windows: windows, runningRegularPids: running)) {
+			XCTAssertTrue($0.localizedDescription.contains("not a running regular GUI app"), $0.localizedDescription)
+		}
+		XCTAssertThrowsError(try DesktopTargetResolver.resolve(request: DesktopTargetRequest(pid: 665, windowId: 424242), windows: windows, runningRegularPids: running)) {
+			XCTAssertTrue($0.localizedDescription.contains("no longer exists"), $0.localizedDescription)
+		}
+		XCTAssertThrowsError(try DesktopTargetResolver.resolve(request: DesktopTargetRequest(pid: 665, windowId: 2000), windows: windows, runningRegularPids: running)) {
+			XCTAssertTrue($0.localizedDescription.contains("Conflicting targets"), $0.localizedDescription)
+			XCTAssertTrue($0.localizedDescription.contains("49782"), $0.localizedDescription)
+		}
+		XCTAssertThrowsError(try DesktopTargetResolver.resolve(
+			request: DesktopTargetRequest(pid: 665, foreground: true, deliveryMode: "background"),
+			windows: windows, runningRegularPids: running
+		)) {
+			XCTAssertTrue($0.localizedDescription.contains("Conflicting foreground"), $0.localizedDescription)
+		}
+		XCTAssertThrowsError(try DesktopTargetResolver.resolve(
+			request: DesktopTargetRequest(pid: 665, deliveryMode: "sideways"),
+			windows: windows, runningRegularPids: running
+		)) {
+			XCTAssertTrue($0.localizedDescription.contains("Unknown delivery_mode"), $0.localizedDescription)
+		}
+	}
+
+	func testAXWindowSelectorNeverFallsBackToTheWrongWindow() throws {
+		let a = AXWindowCandidate(title: "Alpha", frame: CGRect(x: 0, y: 0, width: 800, height: 600), pid: 10, isMain: true, isFocused: false)
+		let b = AXWindowCandidate(title: "Beta", frame: CGRect(x: 900, y: 0, width: 800, height: 600), pid: 10, isMain: false, isFocused: true)
+
+		// Unnamed: the main window, as before.
+		XCTAssertEqual(try AXWindowSelector.select(candidates: [a, b], requestedTitle: nil, requestedFrame: nil), a)
+		// Named by title, or by the frame desktop_look reported for the window_id.
+		XCTAssertEqual(try AXWindowSelector.select(candidates: [a, b], requestedTitle: "Beta", requestedFrame: nil), b)
+		XCTAssertEqual(try AXWindowSelector.select(candidates: [a, b], requestedTitle: nil, requestedFrame: b.frame), b)
+
+		// A title the app does not expose fails and lists what it does expose; it must
+		// not read the main/first window instead.
+		XCTAssertThrowsError(try AXWindowSelector.select(candidates: [a, b], requestedTitle: "Gamma", requestedFrame: nil)) {
+			XCTAssertTrue($0.localizedDescription.contains("Gamma"), $0.localizedDescription)
+			XCTAssertTrue($0.localizedDescription.contains("Alpha"), $0.localizedDescription)
+		}
+		// Two windows with the requested title are ambiguous without a frame.
+		let bTwin = AXWindowCandidate(title: "Beta", frame: CGRect(x: 0, y: 700, width: 800, height: 600), pid: 10, isMain: false, isFocused: false)
+		XCTAssertThrowsError(try AXWindowSelector.select(candidates: [b, bTwin], requestedTitle: "Beta", requestedFrame: nil)) {
+			XCTAssertTrue($0.localizedDescription.contains("ambiguous") || $0.localizedDescription.contains("give the window_id"), $0.localizedDescription)
+		}
+		XCTAssertEqual(try AXWindowSelector.select(candidates: [b, bTwin], requestedTitle: "Beta", requestedFrame: bTwin.frame), bTwin)
+	}
+
+	func testAXErrorsAreNamedInsteadOfOpaqueCodes() {
+		XCTAssertEqual(AXErrorNames.describe(rawValue: -25205), "AXError -25205 (kAXErrorAttributeUnsupported)")
+		XCTAssertEqual(AXErrorNames.describe(rawValue: -25208), "AXError -25208 (kAXErrorNotImplemented)")
+		// The bridge error's description is its message, never `… error 3`.
+		XCTAssertEqual(
+			DesktopBridgeError.elementNotFound("no windows (AXError -25205)").localizedDescription,
+			"no windows (AXError -25205)"
+		)
+	}
+
+	/// Builds a driver whose focus, input and app opening are scripted fakes, so aimed
+	/// input can be observed without touching the real desktop.
+	private func targetedDriver(
+		focus: FakeDesktopFocus,
+		input: FakeDesktopInput,
+		opener: FakeDesktopAppOpener = FakeDesktopAppOpener(),
+		paused: Bool = false
+	) -> MacOSDesktopDriver {
+		let cfg = OutpostConfiguration(outpostId: "pc_mac", name: "Mac", pimOrigin: "https://pim.example.test", grantedRoots: ["/tmp"])
+		let sm = OutpostStateMachine(
+			config: cfg,
+			permissions: PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: nil)
+		)
+		sm.setConnected(true)
+		if paused { sm.setPaused(true) }
+		return MacOSDesktopDriver(
+			bridge: MacOSDesktopBridge(),
+			stateMachine: sm,
+			input: input,
+			focus: focus,
+			appOpener: opener,
+			windowsProvider: { Self.targetedWindows },
+			focusTimeout: .milliseconds(120),
+			focusPollInterval: .milliseconds(10)
+		)
+	}
+
+	func testForegroundTypeTextWaitsForTheTargetAndPostsToIt() async {
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		let reply = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertFalse(reply.isError, reply.content.first?.text ?? "")
+		XCTAssertEqual(focus.activatedPids, [665])
+		// Foreground delivery posts to the frontmost app, with the target required in
+		// front again inside the bridge at post time.
+		XCTAssertEqual(input.texts.count, 1)
+		XCTAssertNil(input.texts[0].deliverToPid)
+		XCTAssertEqual(input.texts[0].requireFrontmostPid, 665)
+	}
+
+	func testTargetedTypeTextDefaultsToForegroundDelivery() async {
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		let reply = await driver.call(tool: "press_key", args: ["key": .string("return"), "pid": .int(665)], outpostId: "pc_mac")
+		XCTAssertFalse(reply.isError, reply.content.first?.text ?? "")
+		XCTAssertEqual(focus.activatedPids, [665])
+		XCTAssertEqual(input.keys[0].requireFrontmostPid, 665)
+	}
+
+	func testBackgroundTypeTextIsPidDirectedAndStealsNoFocus() async {
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		let reply = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "foreground": .bool(false)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertFalse(reply.isError, reply.content.first?.text ?? "")
+		XCTAssertTrue(focus.activatedPids.isEmpty)
+		XCTAssertEqual(input.texts[0].deliverToPid, 665)
+		XCTAssertNil(input.texts[0].requireFrontmostPid)
+	}
+
+	func testBackgroundClickFailsClosedWhenTargetIsNotInFront() async {
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		let reply = await driver.call(
+			tool: "click",
+			args: ["x": .int(10), "y": .int(10), "pid": .int(665), "delivery_mode": .string("background")],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(reply.isError)
+		XCTAssertTrue(reply.content.first?.text?.contains("background") == true, reply.content.first?.text ?? "")
+		XCTAssertTrue(input.clicks.isEmpty)
+		XCTAssertTrue(focus.activatedPids.isEmpty)
+
+		// The same click with the target already in front goes ahead, aimed.
+		focus.setFrontmost(665)
+		let ok = await driver.call(
+			tool: "click",
+			args: ["x": .int(10), "y": .int(10), "pid": .int(665), "foreground": .bool(false)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertFalse(ok.isError, ok.content.first?.text ?? "")
+		XCTAssertEqual(input.clicks[0].requireFrontmostPid, 665)
+	}
+
+	func testForegroundActivationThatNeverArrivesSendsNothing() async {
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		focus.activateSetsFrontmost = false
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		let reply = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(reply.isError)
+		XCTAssertTrue(reply.content.first?.text?.contains("did not become the frontmost") == true, reply.content.first?.text ?? "")
+		XCTAssertTrue(input.texts.isEmpty)
+	}
+
+	func testFocusLeavingBetweenAuthorisationAndDispatchSendsNothing() async {
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		// The first frontmost read after activation still sees the target (the bounded
+		// wait passes); the read immediately before dispatch sees the user back in Pim.
+		focus.frontmostScript = [665, 49782]
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		let reply = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "window_id": .int(1691), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(reply.isError)
+		XCTAssertTrue(reply.content.first?.text?.contains("before dispatch") == true, reply.content.first?.text ?? "")
+		XCTAssertTrue(input.texts.isEmpty)
+	}
+
+	func testStaleAndConflictingTargetsSendNothing() async {
+		let focus = FakeDesktopFocus(frontmost: 665, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		let stalePid = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(999999)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(stalePid.isError)
+		XCTAssertTrue(stalePid.content.first?.text?.contains("not a running regular GUI app") == true, stalePid.content.first?.text ?? "")
+
+		let staleWindow = await driver.call(
+			tool: "press_key",
+			args: ["key": .string("return"), "window_id": .int(424242)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(staleWindow.isError)
+		XCTAssertTrue(staleWindow.content.first?.text?.contains("no longer exists") == true, staleWindow.content.first?.text ?? "")
+
+		let conflicting = await driver.call(
+			tool: "hotkey",
+			args: ["keys": .array([.string("cmd"), .string("t")]), "pid": .int(665), "window_id": .int(2000)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(conflicting.isError)
+		XCTAssertTrue(conflicting.content.first?.text?.contains("Conflicting targets") == true, conflicting.content.first?.text ?? "")
+
+		let conflictingModes = await driver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "foreground": .bool(true), "delivery_mode": .string("background")],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(conflictingModes.isError)
+		XCTAssertTrue(conflictingModes.content.first?.text?.contains("Conflicting foreground") == true, conflictingModes.content.first?.text ?? "")
+
+		XCTAssertTrue(input.texts.isEmpty && input.keys.isEmpty && input.clicks.isEmpty)
+		XCTAssertTrue(focus.activatedPids.isEmpty)
+	}
+
+	func testUntargetedInputKeepsFrontmostBehaviour() async {
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let driver = targetedDriver(focus: focus, input: input)
+
+		let reply = await driver.call(tool: "type_text", args: ["text": .string("hello")], outpostId: "pc_mac")
+		XCTAssertFalse(reply.isError, reply.content.first?.text ?? "")
+		XCTAssertTrue(focus.activatedPids.isEmpty)
+		XCTAssertNil(input.texts[0].deliverToPid)
+		XCTAssertNil(input.texts[0].requireFrontmostPid)
+	}
+
+	func testPausedAndLeasedOutDesktopSendsNoTargetedInput() async {
+		let focus = FakeDesktopFocus(frontmost: 665, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+
+		let pausedDriver = targetedDriver(focus: focus, input: input, paused: true)
+		let paused = await pausedDriver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(paused.isError)
+		XCTAssertTrue(input.texts.isEmpty)
+
+		// Another holder's lease fences the call before any target work.
+		let bridge = MacOSDesktopBridge()
+		_ = try? bridge.leaseManager.acquireMutationLease(holderId: "someone-else")
+		let cfg = OutpostConfiguration(outpostId: "pc_mac", name: "Mac", pimOrigin: "https://pim.example.test", grantedRoots: ["/tmp"])
+		let sm = OutpostStateMachine(
+			config: cfg,
+			permissions: PermissionSnapshot(screenRecording: true, accessibility: true, appManagement: true, chromePath: nil)
+		)
+		sm.setConnected(true)
+		let leasedDriver = MacOSDesktopDriver(
+			bridge: bridge, stateMachine: sm, input: input, focus: focus,
+			windowsProvider: { Self.targetedWindows }
+		)
+		let leased = await leasedDriver.call(
+			tool: "type_text",
+			args: ["text": .string("hello"), "pid": .int(665), "foreground": .bool(true)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(leased.isError)
+		XCTAssertTrue(leased.content.first?.text?.contains("lease") == true, leased.content.first?.text ?? "")
+		XCTAssertTrue(input.texts.isEmpty)
+	}
+
+	func testLaunchAppOpensUrlsInTheNamedAppNotTheDefaultBrowser() async throws {
+		guard MacOSAppResolver.resolve(name: "TextEdit") != nil else { throw XCTSkip("TextEdit is not installed here") }
+		let focus = FakeDesktopFocus(frontmost: 49782, running: Self.targetedRunning)
+		let input = FakeDesktopInput()
+		let opener = FakeDesktopAppOpener()
+		let driver = targetedDriver(focus: focus, input: input, opener: opener)
+
+		let urls: [IPCJSONValue] = [.string("https://example.com/")]
+		let reply = await driver.call(
+			tool: "launch_app",
+			args: ["name": .string("TextEdit"), "urls": .array(urls)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertFalse(reply.isError, reply.content.first?.text ?? "")
+		XCTAssertEqual(opener.openedApps.count, 1)
+		XCTAssertEqual(opener.openedApps[0].appURL.lastPathComponent, "TextEdit.app")
+		XCTAssertEqual(opener.openedApps[0].urls.map(\.absoluteString), ["https://example.com/"])
+		XCTAssertTrue(opener.openedApps[0].activates)
+		XCTAssertTrue(opener.openedDefaultUrls.isEmpty)
+
+		// foreground:false is handed to the opener, not dropped.
+		let background = await driver.call(
+			tool: "launch_app",
+			args: ["name": .string("TextEdit"), "foreground": .bool(false)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertFalse(background.isError, background.content.first?.text ?? "")
+		XCTAssertEqual(opener.openedApps.count, 2)
+		XCTAssertFalse(opener.openedApps[1].activates)
+
+		// An unresolvable app name opens nothing — least of all the urls, in the
+		// default browser.
+		let missing = await driver.call(
+			tool: "launch_app",
+			args: ["name": .string("DefinitelyNotInstalledApp"), "urls": .array(urls)],
+			outpostId: "pc_mac"
+		)
+		XCTAssertTrue(missing.isError)
+		XCTAssertTrue(missing.content.first?.text?.contains("Nothing was opened") == true, missing.content.first?.text ?? "")
+		XCTAssertEqual(opener.openedApps.count, 2)
+		XCTAssertTrue(opener.openedDefaultUrls.isEmpty)
+
+		// No app named: urls alone keep the old default-handler behaviour.
+		let urlOnly = await driver.call(tool: "launch_app", args: ["urls": .array(urls)], outpostId: "pc_mac")
+		XCTAssertFalse(urlOnly.isError, urlOnly.content.first?.text ?? "")
+		XCTAssertEqual(opener.openedDefaultUrls.map(\.absoluteString), ["https://example.com/"])
+	}
+}
+
+/// Scripted focus: activation brings `pid` forward unless told not to, and
+/// `frontmostScript` answers the next frontmost reads in order (a focus change landing
+/// between authorisation and dispatch).
+private final class FakeDesktopFocus: DesktopFocusControlling, @unchecked Sendable {
+	private let lock = NSLock()
+	private var frontmost: Int32?
+	private let running: Set<Int32>
+	var activateSetsFrontmost = true
+	var frontmostScript: [Int32?] = []
+	private(set) var activatedPids: [Int32] = []
+
+	init(frontmost: Int32?, running: Set<Int32>) {
+		self.frontmost = frontmost
+		self.running = running
+	}
+
+	func setFrontmost(_ pid: Int32?) {
+		lock.lock()
+		defer { lock.unlock() }
+		frontmost = pid
+		frontmostScript = []
+	}
+
+	func frontmostPid() -> Int32? {
+		lock.lock()
+		defer { lock.unlock() }
+		if !frontmostScript.isEmpty { return frontmostScript.removeFirst() }
+		return frontmost
+	}
+
+	func runningRegularPids() -> Set<Int32> { running }
+
+	func activate(pid: Int32, window: MacOSWindowInfo?) throws {
+		lock.lock()
+		defer { lock.unlock() }
+		activatedPids.append(pid)
+		if activateSetsFrontmost { frontmost = pid }
+	}
+}
+
+/// Records posted input instead of sending any; each record carries how the post was aimed.
+private final class FakeDesktopInput: DesktopInputPosting, @unchecked Sendable {
+	struct MouseCall { let requireFrontmostPid: Int32? }
+	struct TextCall { let text: String; let deliverToPid: Int32?; let requireFrontmostPid: Int32? }
+	struct KeyCall { let keyCode: UInt16; let deliverToPid: Int32?; let requireFrontmostPid: Int32? }
+	struct ScrollCall { let requireFrontmostPid: Int32? }
+
+	private let lock = NSLock()
+	private(set) var clicks: [MouseCall] = []
+	private(set) var texts: [TextCall] = []
+	private(set) var keys: [KeyCall] = []
+	private(set) var scrolls: [ScrollCall] = []
+
+	func postMouseClick(leaseToken: String, epoch: UInt64, quartzPoint: CGPoint, button: MouseButtonKind, clickCount: Int, requireFrontmostPid: Int32?) throws {
+		lock.lock()
+		defer { lock.unlock() }
+		clicks.append(MouseCall(requireFrontmostPid: requireFrontmostPid))
+	}
+
+	func postUnicodeText(leaseToken: String, epoch: UInt64, text: String, deliverToPid: Int32?, requireFrontmostPid: Int32?) throws {
+		lock.lock()
+		defer { lock.unlock() }
+		texts.append(TextCall(text: text, deliverToPid: deliverToPid, requireFrontmostPid: requireFrontmostPid))
+	}
+
+	func postKey(leaseToken: String, epoch: UInt64, keyCode: UInt16, flags: CGEventFlags, deliverToPid: Int32?, requireFrontmostPid: Int32?) throws {
+		lock.lock()
+		defer { lock.unlock() }
+		keys.append(KeyCall(keyCode: keyCode, deliverToPid: deliverToPid, requireFrontmostPid: requireFrontmostPid))
+	}
+
+	func postScroll(leaseToken: String, epoch: UInt64, deltaX: Int32, deltaY: Int32, requireFrontmostPid: Int32?) throws {
+		lock.lock()
+		defer { lock.unlock() }
+		scrolls.append(ScrollCall(requireFrontmostPid: requireFrontmostPid))
+	}
+}
+
+/// Records app/URL opens instead of launching anything.
+private final class FakeDesktopAppOpener: DesktopAppOpening, @unchecked Sendable {
+	struct AppCall { let appURL: URL; let urls: [URL]; let activates: Bool }
+
+	private let lock = NSLock()
+	private(set) var openedApps: [AppCall] = []
+	private(set) var openedDefaultUrls: [URL] = []
+
+	func open(appURL: URL, urls: [URL], activates: Bool) async throws -> (name: String?, pid: Int32) {
+		recordApp(appURL: appURL, urls: urls, activates: activates)
+		return (appURL.deletingPathExtension().lastPathComponent, 4242)
+	}
+
+	func open(urls: [URL]) async throws {
+		recordDefault(urls: urls)
+	}
+
+	private func recordApp(appURL: URL, urls: [URL], activates: Bool) {
+		lock.lock()
+		defer { lock.unlock() }
+		openedApps.append(AppCall(appURL: appURL, urls: urls, activates: activates))
+	}
+
+	private func recordDefault(urls: [URL]) {
+		lock.lock()
+		defer { lock.unlock() }
+		openedDefaultUrls.append(contentsOf: urls)
+	}
 }

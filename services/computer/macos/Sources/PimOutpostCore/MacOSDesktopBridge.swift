@@ -43,6 +43,23 @@ public enum DesktopBridgeError: Error, Equatable, Sendable {
 	case elementNotFound(String)
 	case leaseDenied(DesktopLeaseError)
 	case captureFailed(String)
+	/// The app or window input was aimed at is not the one in front, or does not exist any
+	/// more: the input was not sent anywhere.
+	case targetMismatch(String)
+}
+
+extension DesktopBridgeError: LocalizedError {
+	/// The case's own message. Without this, `localizedDescription` renders an enum as
+	/// `PimOutpostCore.DesktopBridgeError error 3`, which hides why anything failed.
+	public var errorDescription: String? {
+		switch self {
+		case .permissionBlocked(let message), .displayUnavailable(let message), .invalidArgument(let message),
+			.elementNotFound(let message), .captureFailed(let message), .targetMismatch(let message):
+			return message
+		case .leaseDenied(let leaseError):
+			return "Desktop control lease denied: \(leaseError)"
+		}
+	}
 }
 
 /// Real macOS desktop implementation using ScreenCaptureKit, Accessibility (`AXUIElement`),
@@ -50,7 +67,7 @@ public enum DesktopBridgeError: Error, Equatable, Sendable {
 ///
 /// Compile-checked on macOS CI; interactive permission prompts, real screen frames, and live
 /// `CGEvent` injection require manual verification on a real logged-in Mac session.
-public final class MacOSDesktopBridge: @unchecked Sendable {
+public final class MacOSDesktopBridge: @unchecked Sendable, DesktopInputPosting {
 	public let leaseManager: DesktopLeaseManager
 	private let snapshotLock = NSLock()
 	private var snapshots: [String: (pid: Int32, elements: [MacOSAXElement])] = [:]
@@ -220,23 +237,104 @@ public final class MacOSDesktopBridge: @unchecked Sendable {
 		windowTitle: String? = nil,
 		limit: Int = 400
 	) throws -> (snapshotId: String, windowTitle: String, elements: [MacOSAXElement], truncated: Bool) {
+		try readWindowAccessibilityTree(pid: pid, windowId: nil, windowTitle: windowTitle, limit: limit)
+	}
+
+	/// Reads one window's accessibility tree: the window `windowId` (as `desktop_look`
+	/// listed it) or `windowTitle` names, or the app's main window when neither is given.
+	/// A named window that cannot be matched fails instead of reading a different one.
+	public func readWindowAccessibilityTree(
+		pid: Int32,
+		windowId: Int?,
+		windowTitle: String? = nil,
+		limit: Int = 400
+	) throws -> (snapshotId: String, windowTitle: String, elements: [MacOSAXElement], truncated: Bool) {
 		guard PermissionInspector.hasAccessibilityAccess(prompt: false) else {
 			throw DesktopBridgeError.permissionBlocked("Accessibility permission required in System Settings")
 		}
 		let appElement = AXUIElementCreateApplication(pid)
-		var windowsRef: CFTypeRef?
-		let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
-		guard status == .success, let axWindows = windowsRef as? [AXUIElement], !axWindows.isEmpty else {
-			throw DesktopBridgeError.elementNotFound("No accessible windows for pid \(pid)")
+		AXUIElementSetMessagingTimeout(appElement, 2.0)
+
+		var requestedFrame: CGRect?
+		var requestedTitle = windowTitle
+		if let windowId {
+			guard let reported = listWindows().first(where: { $0.id == windowId }) else {
+				throw DesktopBridgeError.elementNotFound(
+					"window_id \(windowId) no longer exists: desktop_look lists the current windows; look or read again. Nothing was read."
+				)
+			}
+			guard reported.pid == pid else {
+				throw DesktopBridgeError.targetMismatch(
+					"Conflicting targets: window_id \(windowId) (\"\(reported.title)\") belongs to pid \(reported.pid) (\(reported.appName)), not pid \(pid). Nothing was read."
+				)
+			}
+			requestedFrame = CGRect(x: reported.x, y: reported.y, width: reported.w, height: reported.h)
+			if requestedTitle == nil { requestedTitle = reported.title }
 		}
 
-		let chosenWindow: AXUIElement
-		if let wanted = windowTitle, !wanted.isEmpty {
-			chosenWindow = axWindows.first { axString($0, kAXTitleAttribute) == wanted } ?? axWindows[0]
-		} else {
-			chosenWindow = axWindows[0]
+		// Chromium exposes `AXWindows` as an empty list (a successful read) until its
+		// accessibility tree is switched on, and its renderer content stays out of the
+		// tree until then; the focused/main window node exists either way. Ask for the
+		// tree the documented way — the `AXEnhancedUserInterface` handshake assistive
+		// technology uses — then read again, bounded. The actual AXError is kept either
+		// way, so a failure says what macOS answered instead of an opaque code.
+		var windowsRef: CFTypeRef?
+		var status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+		guard status == .success else {
+			throw DesktopBridgeError.elementNotFound(
+				"Could not read the windows of pid \(pid): \(AXErrorNames.describe(rawValue: status.rawValue)). "
+					+ "The app may not be running, may have no windows, or may not expose accessibility."
+			)
 		}
-		let resolvedTitle = axString(chosenWindow, kAXTitleAttribute) ?? ""
+		var axWindows = windowsRef as? [AXUIElement] ?? []
+		if axWindows.isEmpty {
+			enableChromiumAccessibility(appElement: appElement)
+			for _ in 0..<10 where axWindows.isEmpty {
+				Thread.sleep(forTimeInterval: 0.15)
+				windowsRef = nil
+				status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+				axWindows = windowsRef as? [AXUIElement] ?? []
+			}
+		}
+
+		/// Each candidate beside the element it came from, so selection never has to
+		/// re-find its window.
+		var pairs: [(candidate: AXWindowCandidate, element: AXUIElement)] = axWindows.map {
+			(candidate: axCandidate($0, pid: pid), element: $0)
+		}
+		if pairs.isEmpty {
+			// Keep the actual AXError from the windows read in the message, and fall back
+			// only to the app's own focused/main window node — verified to belong to pid.
+			var focusedRef: CFTypeRef?
+			if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+				let focused = axElement(focusedRef), axPid(focused) == pid
+			{
+				pairs = [(candidate: axCandidate(focused, pid: pid), element: focused)]
+			} else if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &focusedRef) == .success,
+				let main = axElement(focusedRef), axPid(main) == pid
+			{
+				pairs = [(candidate: axCandidate(main, pid: pid), element: main)]
+			}
+		}
+		guard !pairs.isEmpty else {
+			throw DesktopBridgeError.elementNotFound(
+				"Pid \(pid) exposes no accessible windows (AXWindows read \(AXErrorNames.describe(rawValue: status.rawValue)) with no windows, and no focused/main window). "
+					+ "For Chrome, its accessibility tree is off until an assistive client asks for it; if it stays off, act by x and y from desktop_look instead."
+			)
+		}
+		let chosen = try AXWindowSelector.select(
+			candidates: pairs.map(\.candidate),
+			requestedTitle: requestedTitle,
+			requestedFrame: requestedFrame
+		)
+		guard chosen.pid == pid, let index = pairs.firstIndex(where: { $0.candidate == chosen }) else {
+			throw DesktopBridgeError.targetMismatch(
+				"The accessible window \"\(chosen.title)\" belongs to pid \(chosen.pid), not pid \(pid): refusing to read a different app's window."
+			)
+		}
+		let chosenWindow = pairs[index].element
+		let resolvedTitle = chosen.title
+		AXUIElementSetMessagingTimeout(chosenWindow, 2.0)
 
 		let geometry = currentGeometry()
 		let mainDisplay = geometry.mainDisplay ?? DisplayDescriptor(id: 0, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900), backingScaleFactor: 1.0, isMain: true)
@@ -307,6 +405,93 @@ public final class MacOSDesktopBridge: @unchecked Sendable {
 		return (snapshotId, resolvedTitle, collected, truncated)
 	}
 
+	/// The pid an accessibility element belongs to, when it will say.
+	private func axPid(_ element: AXUIElement) -> Int32? {
+		var pid: pid_t = 0
+		return AXUIElementGetPid(element, &pid) == .success ? pid : nil
+	}
+
+	private func axCandidate(_ element: AXUIElement, pid: Int32) -> AXWindowCandidate {
+		AXWindowCandidate(
+			title: axString(element, kAXTitleAttribute) ?? "",
+			frame: axFrame(element),
+			pid: axPid(element) ?? pid,
+			isMain: axBool(element, kAXMainAttribute) ?? false,
+			isFocused: axBool(element, kAXFocusedAttribute) ?? false
+		)
+	}
+
+	/// Chromium (and Electron) keep their accessibility tree off, and `AXWindows` empty,
+	/// until an assistive client asks for it with the `AXEnhancedUserInterface` attribute
+	/// — the handshake VoiceOver itself uses. Chrome refuses it on the app and window
+	/// elements (`kAXErrorNotImplemented`/`kAXErrorAttributeUnsupported`, ignored here)
+	/// and accepts it on the window's children, after which its windows and renderer
+	/// tree appear. No relaunch, flag or settings change is involved; apps that do not
+	/// support the attribute simply refuse it and nothing changes.
+	private func enableChromiumAccessibility(appElement: AXUIElement) {
+		var targets: [AXUIElement] = [appElement]
+		for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+			var ref: CFTypeRef?
+			guard AXUIElementCopyAttributeValue(appElement, attribute as CFString, &ref) == .success,
+				let window = axElement(ref)
+			else { continue }
+			targets.append(window)
+			var childrenRef: CFTypeRef?
+			if AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+				let children = childrenRef as? [AXUIElement]
+			{
+				targets.append(contentsOf: children)
+			}
+		}
+		for target in targets {
+			_ = AXUIElementSetAttributeValue(target, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+		}
+	}
+
+	/// Raises the one window `window` (as `desktop_look` listed it) names, for a foreground
+	/// activation. Fails rather than raising a different window of the app.
+	public func raiseWindow(_ window: MacOSWindowInfo) throws {
+		guard PermissionInspector.hasAccessibilityAccess(prompt: false) else {
+			throw DesktopBridgeError.permissionBlocked("Accessibility permission required in System Settings")
+		}
+		let appElement = AXUIElementCreateApplication(window.pid)
+		AXUIElementSetMessagingTimeout(appElement, 2.0)
+		var windowsRef: CFTypeRef?
+		var status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+		var axWindows = windowsRef as? [AXUIElement] ?? []
+		if status == .success, axWindows.isEmpty {
+			enableChromiumAccessibility(appElement: appElement)
+			for _ in 0..<10 where axWindows.isEmpty {
+				Thread.sleep(forTimeInterval: 0.15)
+				windowsRef = nil
+				status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+				axWindows = windowsRef as? [AXUIElement] ?? []
+			}
+		}
+		guard status == .success, !axWindows.isEmpty else {
+			throw DesktopBridgeError.elementNotFound(
+				"Could not read the windows of pid \(window.pid) to raise window_id \(window.id): \(AXErrorNames.describe(rawValue: status.rawValue))."
+			)
+		}
+		let frame = CGRect(x: window.x, y: window.y, width: window.w, height: window.h)
+		let candidates = axWindows.map { axCandidate($0, pid: window.pid) }
+		let chosen = try AXWindowSelector.select(candidates: candidates, requestedTitle: window.title, requestedFrame: frame)
+		guard let index = candidates.firstIndex(of: chosen) else {
+			throw DesktopBridgeError.targetMismatch("window_id \(window.id) could not be matched to an accessible window. Nothing was raised.")
+		}
+		let raiseStatus = AXUIElementPerformAction(axWindows[index], kAXRaiseAction as CFString)
+		guard raiseStatus == .success else {
+			throw DesktopBridgeError.targetMismatch(
+				"Raising window_id \(window.id) (\"\(window.title)\") failed: \(AXErrorNames.describe(rawValue: raiseStatus.rawValue)). Nothing was sent."
+			)
+		}
+	}
+
+	/// The pid of the app currently in front, when there is one.
+	public func frontmostPid() -> Int32? {
+		NSWorkspace.shared.frontmostApplication?.processIdentifier
+	}
+
 	// MARK: - Input Injection (`CGEvent`, guarded by exclusive lease + epoch)
 
 	public func postMouseClick(
@@ -314,9 +499,11 @@ public final class MacOSDesktopBridge: @unchecked Sendable {
 		epoch: UInt64,
 		quartzPoint: CGPoint,
 		button: MouseButtonKind = .left,
-		clickCount: Int = 1
+		clickCount: Int = 1,
+		requireFrontmostPid: Int32? = nil
 	) throws {
 		try verifyInputAccess(leaseToken: leaseToken, epoch: epoch)
+		try verifyFrontmost(requireFrontmostPid)
 		let (downType, upType, cgButton): (CGEventType, CGEventType, CGMouseButton) = {
 			switch button {
 			case .left: return (.leftMouseDown, .leftMouseUp, .left)
@@ -340,8 +527,15 @@ public final class MacOSDesktopBridge: @unchecked Sendable {
 		}
 	}
 
-	public func postUnicodeText(leaseToken: String, epoch: UInt64, text: String) throws {
+	public func postUnicodeText(
+		leaseToken: String,
+		epoch: UInt64,
+		text: String,
+		deliverToPid: Int32? = nil,
+		requireFrontmostPid: Int32? = nil
+	) throws {
 		try verifyInputAccess(leaseToken: leaseToken, epoch: epoch)
+		try verifyFrontmost(requireFrontmostPid)
 		let utf16 = Array(text.utf16)
 		guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
 			let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
@@ -350,12 +544,19 @@ public final class MacOSDesktopBridge: @unchecked Sendable {
 		}
 		down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
 		up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-		down.post(tap: .cghidEventTap)
-		up.post(tap: .cghidEventTap)
+		postKeyEvents(down: down, up: up, deliverToPid: deliverToPid)
 	}
 
-	public func postKey(leaseToken: String, epoch: UInt64, keyCode: UInt16, flags: CGEventFlags = []) throws {
+	public func postKey(
+		leaseToken: String,
+		epoch: UInt64,
+		keyCode: UInt16,
+		flags: CGEventFlags = [],
+		deliverToPid: Int32? = nil,
+		requireFrontmostPid: Int32? = nil
+	) throws {
 		try verifyInputAccess(leaseToken: leaseToken, epoch: epoch)
+		try verifyFrontmost(requireFrontmostPid)
 		guard let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
 			let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false)
 		else {
@@ -364,13 +565,19 @@ public final class MacOSDesktopBridge: @unchecked Sendable {
 		down.flags = flags
 		up.flags = flags
 		leaseManager.recordKeyDown(keyCode)
-		down.post(tap: .cghidEventTap)
-		up.post(tap: .cghidEventTap)
+		postKeyEvents(down: down, up: up, deliverToPid: deliverToPid)
 		leaseManager.recordKeyUp(keyCode)
 	}
 
-	public func postScroll(leaseToken: String, epoch: UInt64, deltaX: Int32, deltaY: Int32) throws {
+	public func postScroll(
+		leaseToken: String,
+		epoch: UInt64,
+		deltaX: Int32,
+		deltaY: Int32,
+		requireFrontmostPid: Int32? = nil
+	) throws {
 		try verifyInputAccess(leaseToken: leaseToken, epoch: epoch)
+		try verifyFrontmost(requireFrontmostPid)
 		guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) else {
 			throw DesktopBridgeError.captureFailed("Could not create scroll CGEvent")
 		}
@@ -472,6 +679,32 @@ public final class MacOSDesktopBridge: @unchecked Sendable {
 		}
 	}
 
+	/// The last check before posting: aimed input goes only to the app that is actually in
+	/// front now, so a focus change after authorisation fails closed instead of typing
+	/// into whatever the user happened to switch to.
+	private func verifyFrontmost(_ requiredPid: Int32?) throws {
+		guard let requiredPid else { return }
+		let frontmost = frontmostPid()
+		guard frontmost == requiredPid else {
+			throw DesktopBridgeError.targetMismatch(
+				"Input was aimed at pid \(requiredPid), but pid \(frontmost.map(String.init) ?? "none") is in front now: nothing was sent. "
+					+ "Bring the target forward (foreground) or aim the call at the app in front."
+			)
+		}
+	}
+
+	/// Posts a key down/up pair either to the frontmost app (the HID tap) or only to
+	/// `deliverToPid` (`postToPid`, which needs no focus change). Never both.
+	private func postKeyEvents(down: CGEvent, up: CGEvent, deliverToPid: Int32?) {
+		if let deliverToPid {
+			down.postToPid(deliverToPid)
+			up.postToPid(deliverToPid)
+		} else {
+			down.post(tap: .cghidEventTap)
+			up.post(tap: .cghidEventTap)
+		}
+	}
+
 	private func verifyInputAccess(leaseToken: String, epoch: UInt64) throws {
 		guard PermissionInspector.hasAccessibilityAccess(prompt: false) else {
 			throw DesktopBridgeError.permissionBlocked("Accessibility permission required in System Settings")
@@ -481,6 +714,13 @@ public final class MacOSDesktopBridge: @unchecked Sendable {
 		} catch let leaseError as DesktopLeaseError {
 			throw DesktopBridgeError.leaseDenied(leaseError)
 		}
+	}
+
+	/// The element a copied attribute value holds, when it holds one (a conditional
+	/// downcast to `AXUIElement` is rejected by the compiler, so check the type id).
+	private func axElement(_ ref: CFTypeRef?) -> AXUIElement? {
+		guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+		return (ref as! AXUIElement)
 	}
 
 	// MARK: - AX helpers

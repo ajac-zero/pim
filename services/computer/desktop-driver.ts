@@ -218,9 +218,10 @@ export function desktopDriver(host: DesktopHost = realHost()) {
 		return target;
 	};
 
-	/** Brings the window the call names, or the first of its app's, to the front, so keys and clicks reach it. */
+	/** Brings the window the call names, or the first of its app's, to the front, so keys and clicks reach it. Background delivery asks for no focus change, so it brings nothing forward. */
 	const focus = async (args: Args) => {
 		const target = targetOf(await windows(), args);
+		if (args.delivery_mode === "background" || args.foreground === false) return;
 		if (target && wayland) await ask("activate", target.id).catch(() => undefined);
 		else if (target) await xdotool("windowactivate", "--sync", String(target.id)).catch(() => xdotool("windowfocus", "--sync", String(target.id)).catch(() => ""));
 	};

@@ -96,7 +96,7 @@ impl Workspace {
         format!("{WORKSPACE}/{}", comps.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/"))
     }
 
-    fn real(&self, comps: &[OsString]) -> PathBuf {
+    pub(crate) fn real(&self, comps: &[OsString]) -> PathBuf {
         comps.iter().fold(self.root.clone(), |p, c| p.join(c))
     }
 
@@ -152,7 +152,7 @@ impl Workspace {
     }
 
     /// The directory that holds `comps`' last component, opened by walking from the root without following a link.
-    fn open_parent(&self, comps: &[OsString]) -> std::io::Result<(OwnedFd, OsString)> {
+    pub(crate) fn open_parent(&self, comps: &[OsString]) -> std::io::Result<(OwnedFd, OsString)> {
         let Some((last, dirs)) = comps.split_last() else { return Err(std::io::Error::from_raw_os_error(libc::EISDIR)) };
         let mut dir = self.open_root()?;
         for part in dirs {
@@ -169,7 +169,7 @@ impl Workspace {
         Ok(dir)
     }
 
-    fn open_file(&self, comps: &[OsString], flags: i32, mode: u32) -> std::io::Result<File> {
+    pub(crate) fn open_file(&self, comps: &[OsString], flags: i32, mode: u32) -> std::io::Result<File> {
         let (parent, name) = self.open_parent(comps)?;
         open_at(&parent, &name, flags, mode)
     }

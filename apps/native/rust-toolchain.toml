@@ -1,0 +1,9 @@
+# Pinned tested Rust toolchain (see README "Prerequisites").
+# parlance 0.1.2 (via parley) requires rustc 1.96; this workspace is
+# developed and gate-tested on 1.100.x. rustup selects this toolchain
+# automatically for cargo/rustc invocations inside the repo and
+# installs it (minimal profile + rustfmt/clippy) on first use if missing.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

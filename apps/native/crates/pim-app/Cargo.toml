@@ -1,0 +1,25 @@
+[package]
+name = "pim-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pim's native desktop app, drawn by Rune"
+
+[[bin]]
+name = "pim"
+path = "src/main.rs"
+
+[dependencies]
+pim-client = { path = "../pim-client" }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+openui-rune = { workspace = true }
+openui-lang = { workspace = true }
+# Form fields keep the order the document declares them in.
+serde_json = { version = "1", features = ["preserve_order"] }
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"

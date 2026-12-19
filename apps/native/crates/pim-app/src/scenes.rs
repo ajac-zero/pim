@@ -1,0 +1,267 @@
+//! Named states for headless snapshots (`pim --snap out.png --scene chat`) and for the tests that drive the real view.
+//! They hold made-up chats, so nothing here touches a server.
+
+use std::sync::Arc;
+
+use pim_client::live::LiveStatus;
+use pim_client::model::*;
+use pim_client::view::{ChatView, SidebarState};
+use serde_json::json;
+
+use crate::state::{FileKind2, Loadable, Nav, OpenFile, Phase, Pim, Target};
+use crate::theme::Appearance;
+
+pub const NOW: i64 = 1_797_700_000_000;
+
+fn minutes(n: i64) -> i64 {
+    NOW - n * 60_000
+}
+
+pub fn sidebar() -> SidebarState {
+    SidebarState::from_page(&serde_json::from_value(sidebar_json()).unwrap())
+}
+
+/// The sidebar snapshot as Pim sends it.
+pub fn sidebar_json() -> serde_json::Value {
+    let agent = |id: &str, name: &str| json!({ "id": id, "name": name });
+    json!({
+        "sessions": [
+            { "chatId": "c1", "title": "Plan the Lisbon trip", "busy": true, "unread": false, "updatedAt": minutes(1),
+              "summary": { "agent": agent("ag1", "Ada"), "done": false, "createdAt": minutes(60), "thinkingLevel": "high" } },
+            { "chatId": "c2", "title": "Quarterly numbers", "busy": false, "unread": true, "updatedAt": minutes(14),
+              "summary": { "agent": agent("ag2", "Bo"), "done": false, "createdAt": minutes(300) } },
+            { "chatId": "c3", "title": "Fix the login redirect loop", "busy": false, "unread": false, "updatedAt": minutes(180),
+              "summary": { "agent": agent("ag1", "Ada"), "done": false, "createdAt": minutes(400) } },
+            { "chatId": "c4", "title": null, "busy": false, "unread": false, "updatedAt": minutes(2880),
+              "summary": { "agent": agent("ag3", "Cy"), "done": false, "createdAt": minutes(3000) } },
+            { "chatId": "c5", "title": "Wedding playlist", "busy": false, "unread": false, "updatedAt": minutes(10080),
+              "summary": { "agent": agent("ag2", "Bo"), "done": true, "createdAt": minutes(11000) } }
+        ],
+        "coding": [], "nextAfter": null, "liveCursor": "p:1:1"
+    })
+}
+
+pub fn agents() -> Vec<Agent> {
+    serde_json::from_value(json!([
+        { "id": "ag1", "name": "Ada", "role": "Researcher", "default": true, "color": "teal", "model": null },
+        { "id": "ag2", "name": "Bo", "role": "Analyst", "default": false, "color": "orange", "model": null },
+        { "id": "ag3", "name": "Cy", "role": "Writer", "default": false, "color": "violet", "model": null }
+    ]))
+    .unwrap()
+}
+
+pub fn models() -> Vec<ModelInfo> {
+    serde_json::from_value(json!([
+        { "provider": "own:gateway", "id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "images": true, "thinkingLevels": ["off", "low", "medium", "high"] },
+        { "provider": "own:gateway", "id": "small", "name": "Small", "images": false }
+    ]))
+    .unwrap()
+}
+
+fn message(id: &str, role: &str, parts: serde_json::Value, at: i64) -> serde_json::Value {
+    json!({ "id": id, "role": role, "parts": parts, "timestamp": at })
+}
+
+pub const FORM: &str = r#"root = Stack([header, name, plan, go])
+header = TextContent("Where should I start?", "large-heavy")
+name = FormControl("Traveller", Input("name", "Your name"))
+plan = FormControl("Style", Select("style", [SelectItem("relaxed", "Relaxed"), SelectItem("packed", "Packed")]))
+go = Buttons([Button("Plan it", Action([@ToAssistant("Plan my trip")]))])"#;
+
+/// A chat with reasoning steps, a Markdown reply, a ```ui block and an answer still being written.
+pub fn chat(streaming: bool) -> ChatView {
+    ChatView::from_page("c1", &serde_json::from_value(chat_json(streaming)).unwrap(), streaming)
+}
+
+/// The chat's snapshot page as Pim sends it.
+pub fn chat_json(streaming: bool) -> serde_json::Value {
+    let reply = format!(
+        "Here is a **three day** plan for Lisbon:\n\n1. Alfama and the castle\n2. Belém and the pastéis\n3. A day trip to Sintra\n\nTell me how you like to travel:\n\n```ui\n{FORM}\n```\n\nI can also `book` things later."
+    );
+    let mut messages = vec![
+        message("1", "user", json!([{ "type": "text", "text": "Can you plan three days in Lisbon for me?" }]), minutes(5)),
+        message(
+            "2",
+            "assistant",
+            json!([{ "type": "thinking", "text": "**Checking what is open in March**\nlooking" }, { "type": "tool-call", "id": "t1", "name": "web_search", "arguments": { "query": "Lisbon attractions March" } }]),
+            minutes(5) + 2_000,
+        ),
+        message(
+            "3",
+            "tool",
+            json!([{ "type": "tool-result", "id": "t1", "name": "web_search", "content": [{ "type": "text", "text": "ok" }], "error": false }]),
+            minutes(5) + 9_000,
+        ),
+        message("4", "assistant", json!([{ "type": "text", "text": reply }]), minutes(4)),
+        message("5", "user", json!([{ "type": "text", "text": "Great, keep it relaxed." }]), minutes(2)),
+    ];
+    if streaming {
+        messages.push(message("6", "assistant", json!([{ "type": "tool-call", "id": "t2", "name": "shell", "arguments": { "command": "date" } }]), minutes(1)));
+    }
+    if streaming {
+        let mut writing =
+            message("7", "assistant", json!([{ "type": "text", "text": "Relaxed it is. Day one starts slowly with coffee in Alfama" }]), minutes(1));
+        writing["partial"] = json!(true);
+        messages.push(writing);
+    }
+    json!({ "messages": messages, "queue": [], "nextBefore": null, "liveCursor": "c:1:9" })
+}
+
+/// A signed-in window with some chats, as the scenes start from.
+pub fn signed_in(s: &mut Pim) {
+    s.phase = Phase::Ready;
+    s.status = LiveStatus::Live;
+    s.socket_up = true;
+    s.sidebar = Arc::new(sidebar());
+    s.agents = agents();
+    s.models = models();
+    s.default_model = s.models.first().cloned();
+    s.new_chat_agent = Some("ag1".into());
+    s.account = Some(Account { username: Some("ada".into()), owner_id: Some("o_1".into()), role: Some("admin".into()) });
+    s.prefs.server = Some("https://pim.example.com".into());
+    s.now_ms = Some(NOW);
+}
+
+pub fn open_chat(s: &mut Pim, streaming: bool) {
+    signed_in(s);
+    s.target = Target::Chat("c1".into());
+    s.chat = Some(Arc::new(chat(streaming)));
+    s.sync_ui_blocks();
+}
+
+pub fn files() -> Vec<FileEntry> {
+    serde_json::from_value(json!([
+        { "name": "docs", "path": "/workspace/docs", "type": "directory", "size": 0, "updatedAt": "2026-12-18T10:00:00Z" },
+        { "name": "trip.openui", "path": "/workspace/trip.openui", "type": "file", "size": 412, "updatedAt": "2026-12-18T10:00:00Z" },
+        { "name": "notes.md", "path": "/workspace/notes.md", "type": "file", "size": 1830, "updatedAt": "2026-12-18T09:00:00Z" },
+        { "name": "budget.csv", "path": "/workspace/budget.csv", "type": "file", "size": 20480, "updatedAt": "2026-12-17T09:00:00Z" }
+    ]))
+    .unwrap()
+}
+
+pub const NOTES: &str = "# Lisbon notes\n\nThings to **book** before the trip:\n\n- [ ] Flights\n- Hotel in Alfama\n- Tickets for the castle\n\n> Pastéis de Belém open at 8.\n\nSee [the guide](https://example.com/lisbon) for more.";
+
+pub fn canvas_notes(s: &mut Pim) {
+    open_chat(s, false);
+    s.canvas_open = true;
+    s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
+    s.canvas.file = Some(OpenFile {
+        path: "/workspace/notes.md".into(),
+        kind: FileKind2::Markdown,
+        edit: rune::TextEdit::new(NOTES),
+        saved: NOTES.into(),
+        sha256: None,
+        loading: false,
+        saving: false,
+        editing: false,
+        error: None,
+    });
+}
+
+pub fn canvas_openui(s: &mut Pim) {
+    open_chat(s, false);
+    s.canvas_open = true;
+    s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
+    let file = OpenFile {
+        path: "/workspace/trip.openui".into(),
+        kind: FileKind2::OpenUi,
+        edit: rune::TextEdit::new(FORM),
+        saved: FORM.into(),
+        sha256: None,
+        loading: false,
+        saving: false,
+        editing: false,
+        error: None,
+    };
+    let key = file.key();
+    s.canvas.file = Some(file);
+    s.ui.feed(&key, FORM, true);
+    s.ui.focus(&key);
+}
+
+pub fn outposts() -> Vec<Outpost> {
+    serde_json::from_value(json!([
+        { "id": "op1", "name": "Mac mini", "protocol": 2, "machine": "mini.local", "lastSeenAt": minutes(0), "createdAt": minutes(5000), "online": true, "incarnation": "i1", "info": null },
+        { "id": "op2", "name": "Old laptop", "protocol": 1, "machine": null, "lastSeenAt": minutes(2000), "createdAt": minutes(9000), "online": false, "incarnation": null, "info": null }
+    ]))
+    .unwrap()
+}
+
+pub fn threads() -> Vec<CodingThread> {
+    serde_json::from_value(json!([
+        { "id": "t1", "repo": "https://github.com/ajac-zero/pim.git", "branch": "pim/fix-login", "task": "Fix the login redirect loop", "state": "running", "harness": "amp", "unread": true, "spentUsd": 0.42, "createdAt": 1, "updatedAt": 2 },
+        { "id": "t2", "repo": "https://github.com/ajac-zero/site.git", "branch": "", "task": "Update the pricing page", "state": "done", "harness": "claude", "unread": false, "createdAt": 1, "updatedAt": 2 }
+    ]))
+    .unwrap()
+}
+
+pub fn light(s: &mut Pim) {
+    s.prefs.appearance = Appearance::Light;
+}
+
+/// A named starting state.
+type Scene = (&'static str, fn(&mut Pim));
+
+pub const SCENES: &[Scene] = &[
+    ("auth", |s| s.phase = Phase::SignedOut),
+    ("auth-error", |s| {
+        s.phase = Phase::SignedOut;
+        s.auth.error = Some("Pim did not accept this token. Make a new one in Settings → Account and connect again.".into());
+        s.auth.server.replace_text("https://pim.example.com");
+    }),
+    ("auth-light", |s| {
+        s.phase = Phase::SignedOut;
+        light(s);
+    }),
+    ("empty", signed_in),
+    ("chat", |s| open_chat(s, false)),
+    ("chat-light", |s| {
+        open_chat(s, false);
+        light(s);
+    }),
+    ("streaming", |s| open_chat(s, true)),
+    ("new-chat", |s| {
+        signed_in(s);
+        s.new_chat(None);
+    }),
+    ("canvas-notes", canvas_notes),
+    ("canvas-openui", canvas_openui),
+    ("canvas-files", |s| {
+        open_chat(s, false);
+        s.canvas_open = true;
+        s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
+    }),
+    ("files", |s| {
+        signed_in(s);
+        s.nav = Nav::Files;
+        s.canvas.entries = Loadable { data: Some(files()), loading: false, error: None };
+    }),
+    ("outposts", |s| {
+        signed_in(s);
+        s.nav = Nav::Outpost;
+        s.outposts = Loadable { data: Some(outposts()), loading: false, error: None };
+    }),
+    ("coding", |s| {
+        signed_in(s);
+        s.nav = Nav::Coding;
+        s.coding = Loadable { data: Some(threads()), loading: false, error: None };
+    }),
+    ("settings", |s| {
+        signed_in(s);
+        s.nav = Nav::Settings;
+    }),
+    ("settings-light", |s| {
+        signed_in(s);
+        s.nav = Nav::Settings;
+        light(s);
+    }),
+    ("sidebar-collapsed", |s| {
+        open_chat(s, false);
+        s.sidebar_open = false;
+    }),
+    ("offline", |s| {
+        open_chat(s, false);
+        s.status = LiveStatus::Offline;
+        s.socket_up = false;
+    }),
+];

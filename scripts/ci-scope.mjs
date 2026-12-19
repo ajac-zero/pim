@@ -23,8 +23,8 @@ const TRANSITIONAL = { "sandbox-manager": "services/hostopsd", displayd: "servic
 /** Top-level directories that are components, by what they hold. Anything else at the top level is unknown. */
 const TOP_LEVEL = ["web", "deploy", "scripts", "docs", "config"];
 
-/** Directories no job reads: tooling for the orb, not Pim. */
-const IGNORED_TOP_LEVEL = [".agents", ".amp", ".pim"];
+/** Directories no job reads: tooling for the orb, not Pim, and the native apps (apps/native is its own Cargo workspace, which no workflow builds yet). */
+const IGNORED_TOP_LEVEL = [".agents", ".amp", ".pim", "apps"];
 
 /** Files at the root that change what everything is built, installed or checked with. */
 const TOOLCHAIN = [/^package\.json$/, /^pnpm-lock\.yaml$/, /^pnpm-workspace\.yaml$/, /^\.nvmrc$/, /^tsconfig[^/]*\.json$/, /^vitest[^/]*\.config\.[^/]+$/, /^\.dockerignore$/, /^\.gitignore$/, /^patches\//, /^\.github\//, /^scripts\/(ci-|image-|edge-|release-)[^/]+$/, /^deploy\/IMAGE_EPOCH$/];

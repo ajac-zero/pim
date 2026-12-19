@@ -1,0 +1,277 @@
+//! The full-pane pages: Outpost, Coding, Files and Settings.
+
+use pim_client::live::LiveStatus;
+use pim_client::model::{CodingThread, FileKind, Outpost};
+use rune::{El, ScrollSpec, col, el, row, spacer, text};
+
+use crate::state::{Loadable, Pim};
+use crate::theme::{Appearance, Tokens};
+use crate::view::sidebar::shortcut;
+use crate::widgets::*;
+
+/// A page's frame: a thin header, then content in a readable column.
+fn page(s: &Pim, t: &Tokens, title: &str, trailing: Option<El>, body: El) -> El {
+    let mut bar = row().w_full().h(52.0).px(20.0).gap(10.0).center_y();
+    if !s.sidebar_open {
+        bar = bar.child(icon_button("show-sidebar", &SIDEBAR, "Show sidebar", t, |s| s.toggle_sidebar()));
+    }
+    bar = bar.child(text(title.to_string()).font(font(BODY, 500.0)).color(t.foreground)).child(spacer());
+    if let Some(trailing) = trailing {
+        bar = bar.child(trailing);
+    }
+    bar = bar.child(icon_button("canvas-toggle", &CANVAS, if s.canvas_open { "Hide canvas" } else { "Show canvas" }, t, |s| s.toggle_canvas()));
+    col().w_full().h_full().min_h(0.0).child(bar).child(hairline_h(t)).child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(row().w_full().justify_center().child(col().w_full().max_w(640.0).px(24.0).py(24.0).gap(12.0).child(body))),
+    )
+}
+
+fn row_card(t: &Tokens) -> El {
+    row().w_full().px(16.0).py(12.0).radius(12.0).gap(12.0).center_y().fill(t.muted)
+}
+
+fn note(loadable_error: &Option<String>, t: &Tokens) -> El {
+    match loadable_error {
+        Some(e) => text(e.clone()).font(font(META, 400.0)).color(t.destructive).wrap(),
+        None => el().size(0.0, 0.0),
+    }
+}
+
+pub fn outposts(s: &Pim, t: &Tokens) -> El {
+    let refresh = ghost("outposts-refresh", "Refresh", t, |s| s.load_outposts());
+    let mut body = col().w_full().gap(10.0).child(
+        meta("Computers you have paired with Pim, where your agents can run commands. Milestone 2 runs the Outpost inside this app.", t.muted_foreground)
+            .wrap(),
+    );
+    body = body.child(note(&s.outposts.error, t));
+    match &s.outposts {
+        Loadable { data: None, loading: true, .. } => body = body.child(meta("Loading…", t.muted_foreground)),
+        Loadable { data: Some(list), .. } if list.is_empty() => body = body.child(meta("No computers paired yet", t.muted_foreground)),
+        Loadable { data: Some(list), .. } => {
+            for o in list {
+                body = body.child(outpost_row(o, s.now(), t));
+            }
+        }
+        _ => {}
+    }
+    page(s, t, "Outpost", Some(refresh), body)
+}
+
+fn outpost_row(o: &Outpost, now: i64, t: &Tokens) -> El {
+    let seen = match (o.online, o.last_seen_at) {
+        (true, _) => "Online".to_string(),
+        (false, Some(at)) => format!("Seen {} ago", ago(now, at)),
+        (false, None) => "Never connected".to_string(),
+    };
+    row_card(t).key(format!("outpost-{}", o.id)).child(dot(8.0, if o.online { t.success } else { t.muted_foreground })).child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(o.name.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink())
+            .child(meta(&format!("{} · {seen}", o.machine.clone().unwrap_or_else(|| "unknown machine".into())), t.muted_foreground)),
+    )
+}
+
+pub fn coding(s: &Pim, t: &Tokens) -> El {
+    let refresh = ghost("coding-refresh", "Refresh", t, |s| s.load_coding());
+    let mut body = col().w_full().gap(10.0).child(note(&s.coding.error, t));
+    match &s.coding {
+        Loadable { data: None, loading: true, .. } => body = body.child(meta("Loading…", t.muted_foreground)),
+        Loadable { data: Some(list), .. } if list.is_empty() => body = body.child(meta("No coding threads yet", t.muted_foreground)),
+        Loadable { data: Some(list), .. } => {
+            for thread in list {
+                body = body.child(thread_row(thread, t));
+            }
+        }
+        _ => {}
+    }
+    page(s, t, "Coding", Some(refresh), body)
+}
+
+fn thread_row(c: &CodingThread, t: &Tokens) -> El {
+    let working = matches!(c.state.as_str(), "running" | "starting" | "queued");
+    row_card(t)
+        .key(format!("thread-{}", c.id))
+        .child(dot(
+            8.0,
+            if c.unread {
+                t.link
+            } else if working {
+                t.success
+            } else {
+                t.muted_foreground
+            },
+        ))
+        .child(
+            col().grow(1.0).min_w(0.0).gap(2.0).child(text(c.task.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink()).child(
+                meta(&format!("{} · {} · {}", c.repo_name(), if c.branch.is_empty() { "no branch" } else { &c.branch }, c.state), t.muted_foreground)
+                    .truncate()
+                    .shrink(),
+            ),
+        )
+        .child(match &c.harness {
+            Some(h) => tag(h, t),
+            None => el().size(0.0, 0.0),
+        })
+}
+
+/// The folder being browsed: its path, its entries, and what to do on a press.
+pub fn file_list(s: &Pim, t: &Tokens) -> El {
+    let dir = &s.canvas.dir;
+    let mut list = col().w_full().gap(2.0);
+    let mut crumbs = row().w_full().h(30.0).gap(4.0).center_y().child(text(dir.clone()).font(font(META, 400.0)).color(t.muted_foreground).truncate().shrink());
+    if dir != pim_client::model::FILES_ROOT {
+        let parent =
+            dir.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/workspace".to_string() } else { p.to_string() }).unwrap_or_else(|| "/workspace".into());
+        crumbs = crumbs.child(spacer()).child(ghost("files-up", "Up", t, move |s| s.open_dir(&parent)));
+    }
+    list = list.child(crumbs).child(note(&s.canvas.entries.error, t));
+    match &s.canvas.entries {
+        Loadable { data: None, loading: true, .. } => list = list.child(meta("Loading…", t.muted_foreground)),
+        Loadable { data: Some(entries), .. } if entries.is_empty() => list = list.child(meta("No files here", t.muted_foreground)),
+        Loadable { data: Some(entries), .. } => {
+            let mut sorted: Vec<_> = entries.iter().collect();
+            sorted.sort_by(|a, b| (a.kind == FileKind::File).cmp(&(b.kind == FileKind::File)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            for entry in sorted {
+                let path = entry.path.clone();
+                let is_dir = entry.kind == FileKind::Directory;
+                list = list.child(
+                    row()
+                        .key(format!("file-{}", entry.path))
+                        .w_full()
+                        .h(36.0)
+                        .px(10.0)
+                        .radius(12.0)
+                        .gap(10.0)
+                        .center_y()
+                        .role("button")
+                        .label(entry.name.clone())
+                        .focusable(true)
+                        .hover_fill(t.muted)
+                        .child(icon_el(if is_dir { &FOLDER } else { &FILE }, 16.0, t.muted_foreground))
+                        .child(text(entry.name.clone()).font(font(BODY, 400.0)).color(t.foreground).truncate().shrink())
+                        .child(spacer())
+                        .child(if is_dir { el().size(0.0, 0.0) } else { meta(&human_size(entry.size), t.muted_foreground) })
+                        .on_press(move |s: &mut Pim| if is_dir { s.open_dir(&path) } else { s.open_file(&path) }),
+                );
+            }
+        }
+        _ => {}
+    }
+    list
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        0..=999 => format!("{bytes} B"),
+        1000..=999_999 => format!("{:.1} KB", bytes as f64 / 1000.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_000_000.0),
+    }
+}
+
+pub fn files(s: &Pim, t: &Tokens) -> El {
+    let refresh = ghost("files-refresh", "Refresh", t, |s| s.load_files());
+    page(
+        s,
+        t,
+        "Files",
+        Some(refresh),
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(meta("Your Pim files, which you and your agents share. Open one to see it in the canvas.", t.muted_foreground).wrap())
+            .child(file_list(s, t)),
+    )
+}
+
+fn card(title: &str, t: &Tokens, rows: Vec<El>) -> El {
+    let mut card = col().w_full().radius(12.0).border(1.0, t.border).child(row().w_full().px(16.0).h(36.0).center_y().child(meta(title, t.muted_foreground)));
+    for r in rows {
+        card = card.child(hairline_h(t)).child(r);
+    }
+    card
+}
+
+fn setting_row(label: &str, value: El, t: &Tokens) -> El {
+    row()
+        .w_full()
+        .min_h(48.0)
+        .px(16.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .child(text(label.to_string()).font(font(BODY, 400.0)).color(t.foreground))
+        .child(spacer())
+        .child(value)
+}
+
+pub fn settings(s: &Pim, t: &Tokens) -> El {
+    let choice = |key: &str, label: &str, appearance: Appearance| {
+        let selected = s.prefs.appearance == appearance;
+        row()
+            .key(key.to_string())
+            .h(32.0)
+            .px(14.0)
+            .radius(16.0)
+            .center()
+            .role("radio")
+            .label(label.to_string())
+            .checked(selected)
+            .focusable(true)
+            .fill(if selected { t.secondary } else { rune::Color::TRANSPARENT })
+            .border(1.0, if selected { t.input } else { t.border })
+            .hover_fill(t.muted)
+            .child(text(label.to_string()).font(font(META, 500.0)).color(if selected { t.foreground } else { t.muted_foreground }))
+            .on_press(move |s: &mut Pim| s.set_appearance(appearance))
+    };
+    let appearance = card(
+        "Appearance",
+        t,
+        vec![setting_row(
+            "Theme",
+            row().gap(8.0).child(choice("theme-dark", Appearance::Dark.label(), Appearance::Dark)).child(choice(
+                "theme-light",
+                Appearance::Light.label(),
+                Appearance::Light,
+            )),
+            t,
+        )],
+    );
+    let status = match s.status {
+        LiveStatus::Live => "Connected",
+        LiveStatus::Syncing => "Syncing",
+        LiveStatus::Offline => "Offline",
+    };
+    let signout: El = if s.confirm_sign_out {
+        row().gap(8.0).child(pill("signout-cancel", "Cancel", t, |s| s.confirm_sign_out = false)).child(pill("signout-confirm", "Disconnect", t, |s| {
+            s.confirm_sign_out = false;
+            s.sign_out(None);
+        }))
+    } else {
+        pill("signout", "Disconnect", t, |s| s.confirm_sign_out = true)
+    };
+    let account = card(
+        "Account",
+        t,
+        vec![
+            setting_row("Signed in as", meta(&s.account.as_ref().map(|a| a.display_name()).unwrap_or_else(|| "…".into()), t.muted_foreground), t),
+            setting_row("Server", meta(s.prefs.server.as_deref().unwrap_or(""), t.muted_foreground), t),
+            setting_row("Connection", meta(status, t.muted_foreground), t),
+            setting_row("Disconnect this Mac", signout, t),
+        ],
+    );
+    let keys = card(
+        "Keyboard shortcuts",
+        t,
+        [("New chat", "N"), ("Search chats", "K"), ("Settings", ","), ("Hide or show the sidebar", "B")]
+            .iter()
+            .map(|(what, key)| setting_row(what, meta(&shortcut(key), t.muted_foreground), t))
+            .collect(),
+    );
+    page(s, t, "Settings", None, col().w_full().gap(16.0).child(appearance).child(account).child(keys))
+}

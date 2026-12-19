@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   closeCanvasTab,
   codemodeReplTab,
@@ -10,6 +10,9 @@ import {
   openCanvasTab,
   parseCodemodeTab,
   parseComputerAppTab,
+  readLeftCanvas,
+  rememberCanvasTab,
+  writeLeftCanvas,
 } from "~/lib/canvas";
 import { previewOf } from "~/lib/files";
 
@@ -139,5 +142,64 @@ describe("the codemode REPL in the canvas", () => {
       file: "/workspace/b.ts",
     });
     expect(closeCanvasTab([tab], tab)).toEqual({});
+  });
+});
+
+describe("a canvas kept for a chat the person isn't viewing", () => {
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("is remembered under its own chat alone, beside the tabs that chat already had", () => {
+    // Chat A is on screen with its own canvas; chat B's agent asks for a file.
+    writeLeftCanvas("a", { file: "/workspace/a.ts" });
+    rememberCanvasTab("b", "/workspace/b.ts");
+
+    expect(readLeftCanvas()).toEqual({
+      a: { file: "/workspace/a.ts" },
+      b: { file: "/workspace/b.ts" },
+    });
+
+    // A second background open for B joins B's tabs and shows; A's is untouched.
+    const app = computerAppTab("planner");
+    rememberCanvasTab("b", app);
+    expect(readLeftCanvas()).toEqual({
+      a: { file: "/workspace/a.ts" },
+      b: { app, tabs: ["/workspace/b.ts", app] },
+    });
+
+    // The same tab again is still one tab, and a task B had open stays.
+    writeLeftCanvas("b", {
+      ...readLeftCanvas().b,
+      task: "t1",
+    });
+    rememberCanvasTab("b", app);
+    expect(readLeftCanvas().b).toEqual({
+      app,
+      tabs: ["/workspace/b.ts", app],
+      task: "t1",
+    });
+  });
+
+  it("keeps a chat's shown tab when its remembered canvas named no tab list", () => {
+    writeLeftCanvas("b", { file: "/workspace/only.ts" });
+    rememberCanvasTab("b", "/workspace/new.ts");
+    expect(readLeftCanvas().b).toEqual({
+      file: "/workspace/new.ts",
+      tabs: ["/workspace/only.ts", "/workspace/new.ts"],
+    });
   });
 });

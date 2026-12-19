@@ -441,12 +441,18 @@ function usePimEvents() {
             to: ".",
             search: (prev) => ({ ...prev, ...action.search }) as never,
           });
-        } else if (action.chatId ?? sessionId) {
-          void navigate({
-            to: "/chat/$sessionId",
-            params: { sessionId: (action.chatId ?? sessionId) as string },
-            search: openCanvasTab({}, action.tab) as never,
-          });
+        } else if (action.kind === "canvas") {
+          // PimClient already opens a canvas in the chat it names when that chat is on
+          // screen, and keeps any other chat's under that chat. What reaches here for a
+          // different chat must not navigate to it: choosing a chat is the person's.
+          const target = action.chatId ?? sessionId;
+          if (target && target === sessionId) {
+            void navigate({
+              to: "/chat/$sessionId",
+              params: { sessionId: target },
+              search: openCanvasTab({}, action.tab) as never,
+            });
+          }
         }
       },
       onApproval: (approval) => {

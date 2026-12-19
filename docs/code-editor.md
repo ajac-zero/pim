@@ -29,7 +29,7 @@ A tab that hears of a hash it already has ignores it: its own save, which the se
 
 The `pim.canvas` extension (`src/extensions/canvas.ts`) has four tools, which work with or without a computer: the files they open are the person's files wherever those are kept (Pim's own, and the paired computer's when one is connected).
 
-- `canvas_open_file(path, line?)` opens a tab on a file, scrolled to a line, in the apps that have the chat open (`canvas_open`). The file must exist. With no app showing the chat it says so, and the agent links the file instead.
+- `canvas_open_file(path, line?)` opens a tab on a file, scrolled to a line, in the apps that have the chat open (`canvas_open`). The file must exist. With no app showing the chat it says so, and the agent links the file instead. An app showing another chat keeps the tab for this chat and opens it when the person comes to it; a background agent never switches the chat on screen or replaces its canvas.
 - `canvas_open_app(root, documentRoot?, document?)` opens a static app, and optionally a document in the folder it edits, in the canvas, and returns its reusable `/computer-apps/<id>` link, so an agent with no computer needs no `shell` and `pim app open` (see [Apps](apps.md#static-computer-apps)).
 - `canvas_list_open` lists the file tabs, which one is shown, and which have unsaved changes.
 - `canvas_get_selection` reads where the person's cursor is or what they selected (up to 8000 characters) in the shown file. The server asks the app (`canvas_query`) and waits up to five seconds for its `canvas_answer`; selections are never sent along with messages.

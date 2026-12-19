@@ -56,6 +56,8 @@ import {
   openCanvasTab,
   parseCodemodeTab,
   parseComputerAppTab,
+  readLeftCanvas,
+  writeLeftCanvas,
 } from "~/lib/canvas";
 import { canvasSessions, requestReveal } from "~/lib/canvas-live";
 import { pim, type UserContent } from "~/lib/pim-api";
@@ -73,36 +75,6 @@ type ChatSearch = CanvasSearch & { task?: string };
 
 /** The strip, in pixels, an overlay scrollbar draws in at the thread's edge. */
 const OVERLAY_SCROLLBAR_ROOM = 12;
-
-/**
- * The canvas each chat had open when the person left it, so coming back to a
- * chat shows the same files and apps, even after a reload. A chat's entry is
- * used once, on return.
- */
-const LEFT_CANVAS_KEY = "pim-chat-canvas";
-
-function readLeftCanvas(): Record<string, ChatSearch> {
-  try {
-    const stored = JSON.parse(localStorage.getItem(LEFT_CANVAS_KEY) ?? "{}");
-    return stored && typeof stored === "object" && !Array.isArray(stored)
-      ? stored
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeLeftCanvas(sessionId: string, search?: ChatSearch) {
-  const { [sessionId]: _, ...rest } = readLeftCanvas();
-  try {
-    localStorage.setItem(
-      LEFT_CANVAS_KEY,
-      JSON.stringify(search ? { ...rest, [sessionId]: search } : rest),
-    );
-  } catch {
-    // Without storage nothing is remembered.
-  }
-}
 
 const sendUiTurn = (text: string) => pimClient.send(text);
 

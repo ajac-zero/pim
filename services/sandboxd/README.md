@@ -28,7 +28,9 @@ runtime image has no curl or wget).
 
 Environment: `PIM_SANDBOXD_BIND` (or `PORT`), `PIM_SANDBOXD_SECRET`,
 `PIM_SANDBOXD_MAX_HEAP_BYTES` (default 64 MiB, hard ceiling 128 MiB),
-`PIM_SANDBOXD_SLICE_MS` (500), `PIM_SANDBOXD_TIMEOUT_MS` (30000),
+`PIM_SANDBOXD_SLICE_MS` (500), `PIM_SANDBOXD_TIMEOUT_MS` (30000; an active-execution budget —
+thread CPU time, so time waiting on host calls such as a human approval is not charged to it,
+up to Psychoscript's ten-times backstop on waits),
 `PIM_SANDBOXD_MAX_OUTPUT_BYTES`, `PIM_SANDBOXD_MAX_SOURCE_BYTES`,
 `PIM_SANDBOXD_MAX_CONCURRENT_EXECUTIONS` (32), `PIM_SANDBOXD_MAX_SESSIONS` (256),
 `PIM_SANDBOXD_SESSION_IDLE_TTL_SECS` (600). Requests authenticate with

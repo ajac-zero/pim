@@ -3,7 +3,8 @@
  * are done here, on every answer a chat's model gives, without refusing anything:
  *
  * - the images it shows by a web address (`imagesIn`) are kept: only those a tool's result in this chat gave, at most `MAX_REPLY_IMAGES`, each copied into Pim's own object storage under
- *   `imageCopyId` and written into the answer as `/api/images/<id>`, so a reply never loads from a third party and a replayed turn keeps the same copies. Any other image is left out;
+ *   `imageCopyId` and written into the answer as `/api/images/<id>`, so a reply never loads from a third party and a replayed turn keeps the same copies. Any other web image is left out; an image
+ *   in the person's files stays by its `/workspace/...` path, which is served only to that person;
  * - when a run ends with a reply, the chat is marked as answered (`Conversations.markResponse`), which is what the unread mark and the notifier go by.
  *
  * A ```ui block that cannot be drawn and a widget the chat cannot show stay in the text, and the web app draws them as code with a note.

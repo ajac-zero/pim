@@ -1132,17 +1132,22 @@ real("the default agent host", () => {
 		const chat = (await web.call("POST", "/api/sessions", { title: "Images" })).json.id as string;
 		const cat = "http://93.184.216.34/cat.png";
 		const made = "http://93.184.216.34/made-up.png";
+		const sheet = "/workspace/Websrc/_raptor6_latest/v6_tex_compare.png";
 		const page = toolUse(fauxToolCall("fetch_url", { url: "http://93.184.216.34/page" }));
-		faux.setResponses([page, fauxAssistantMessage(`Here:\n\n\`\`\`gallery\n${JSON.stringify([{ image: cat, caption: "A cat" }, { image: made, caption: "Made up" }])}\n\`\`\`\n\n\`\`\`cards\n${JSON.stringify([{ title: "Cat", image: cat }, { title: "Ghost", image: made }])}\n\`\`\`\n\n![inline](${cat}) ![bad](${made})`)] as never);
+		faux.setResponses([page, fauxAssistantMessage(`Here:\n\n\`\`\`gallery\n${JSON.stringify([{ image: cat, caption: "A cat" }, { image: made, caption: "Made up" }, { image: sheet, caption: "Compare" }, { image: "/workspace/../secret.png", caption: "Escaped" }])}\n\`\`\`\n\n\`\`\`cards\n${JSON.stringify([{ title: "Cat", image: cat }, { title: "Ghost", image: made }, { title: "Compare", image: sheet }, { title: "Notes", image: "/workspace/notes.md" }])}\n\`\`\`\n\n![inline](${cat}) ![bad](${made}) ![sheet](${sheet})`)] as never);
 		expect((await message(chat, "show me a cat")).status).toBe(202);
 		await sentIn(chat, 1);
 		const [reply] = await repliesOf(chat);
 		// What the person's app loads is Pim's own copy of each image, which is the same object for the same image of the same chat; a replayed turn keeps it.
 		const copy = `/api/images/${imageCopyId(chat, cat)}`;
 		expect(copy).toMatch(/^\/api\/images\/img-[0-9a-f]{32}$/);
-		expect(reply).toContain(`\`\`\`gallery\n${JSON.stringify([{ image: copy, caption: "A cat" }])}\n\`\`\``);
-		expect(reply).toContain(`\`\`\`cards\n${JSON.stringify([{ title: "Cat", image: copy }, { title: "Ghost" }])}\n\`\`\``);
-		expect(reply).toContain(`![inline](${copy}) bad`);
+		expect(reply).toContain(`\`\`\`gallery\n${JSON.stringify([{ image: copy, caption: "A cat" }, { image: sheet, caption: "Compare" }])}\n\`\`\``);
+		expect(reply).toContain(`\`\`\`cards\n${JSON.stringify([{ title: "Cat", image: copy }, { title: "Ghost" }, { title: "Compare", image: sheet }, { title: "Notes" }])}\n\`\`\``);
+		expect(reply).toContain(`![inline](${copy}) bad ![sheet](${sheet})`);
+		// An image in the person's files stays by its path — no copy is made of it and no tool need have given it — while one that isn't
+		// a canonical image path leaves the reply out, as a made-up web address does.
+		expect(reply).not.toContain("secret.png");
+		expect(reply).not.toContain("notes.md");
 		// No third party's address is left in what was stored: the answer is the one the person's app and every client reads.
 		expect(reply).not.toContain("93.184.216.34");
 		const served = await fetch(base(gate) + copy, { headers: { "x-pim-ingress-secret": d.ingressSecret, cookie: web.cookie } });

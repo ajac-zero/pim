@@ -13,7 +13,7 @@
  *   authorized `ImageArtifactRef` handle; pixels enter the model context only when the script explicitly passes the handle
  *   to `image()`.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { computerCliRequest, PIM_CLI_SHELL } from "@pim/shared/computer-cli";
 import { normalizeImagePart } from "@pim/shared/image";
 import { posix } from "node:path";
@@ -25,7 +25,7 @@ import { sniffImage } from "@pim/app/objects";
 import { PimError } from "@pim/app/errors";
 import { type Computer, ComputerError, type RelayBus } from "@pim/app/relay";
 import { CapabilityUnavailableError } from "@pim/contracts/authz";
-import { ComputerWorkspace, type SpaceWorkspace, WorkspaceConflict } from "@pim/app/workspace";
+import { ComputerWorkspace, MAX_FILE_BYTES, MAX_READ, type SpaceWorkspace, WorkspaceConflict } from "@pim/app/workspace";
 import { OwnerId, PartitionId, type Principal } from "@pim/contracts/identity";
 import type { ExternalOperations } from "@pim/runtime/external";
 import type { Db as RuntimeDb } from "@pim/runtime/db";
@@ -48,9 +48,10 @@ const MAX_COMMAND_MS = 600_000;
 const COMMAND_OUTPUT_BYTES = 64_000;
 const DRIVER_CALL_MS = 120_000;
 const SKILLS_CALL_MS = 60_000;
-const MAX_READ = 1_048_576;
 const MAX_TEXT_READ = 524_288;
-const MAX_IMAGE_FILE = 25_000_000;
+const MAX_IMAGE_FILE = MAX_FILE_BYTES;
+/** The largest file a transfer copies: the workspace's own file bound, for every file type. */
+const MAX_TRANSFER_BYTES = MAX_FILE_BYTES;
 const MAX_WRITE = 1_000_000;
 const MAX_RESULT_CHARS = 60_000;
 
@@ -77,6 +78,7 @@ export const OUTPOST_METHOD_TO_TOOL: Readonly<Record<string, string>> = {
 	fileFind: "outpost_file_find",
 	fileSearch: "outpost_file_search",
 	fileWrite: "outpost_file_write",
+	fileTransfer: "outpost_file_transfer",
 	fileEdit: "outpost_file_edit",
 	fileDelete: "outpost_file_delete",
 	desktopLook: "outpost_desktop_look",
@@ -194,6 +196,15 @@ const BrowserScreenshotOutputSchema = Type.Object({
 	image: ImageArtifactRefSchema,
 	outpost: ImageArtifactOutpostSchema,
 	note: Type.String(),
+});
+
+const FileTransferOutputSchema = Type.Object({
+	direction: Type.Union([Type.Literal("to_outpost"), Type.Literal("from_outpost")]),
+	sourcePath: Type.String(),
+	destinationPath: Type.String(),
+	outpost: ImageArtifactOutpostSchema,
+	bytes: Type.Integer({ minimum: 0 }),
+	sha256: Type.String(),
 });
 
 /** What a desktop action does, as the person reads it to decide. */
@@ -488,6 +499,111 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 		return textStructured(`${clip(shown.join("\n"))}${more}${cut}${stat.sha256 ? `\nsha256 of the whole file: ${stat.sha256}` : ""}`);
 	}
 
+	// ---- bidirectional binary transfer helpers (outpost_file_transfer) ----
+	//
+	// The whole source (at most MAX_TRANSFER_BYTES) is buffered in the Runner and read in bounded
+	// chunks through the existing workspace APIs; that buffering is the v1 transport limit. Chunks are
+	// MAX_TEXT_READ, as the image read above: a chunk's base64 reply then fits the message bus's
+	// default 1 MiB payload as well as a deployment's raised one.
+	// No bytes ever enter model-visible args, results or transcripts: the receipt carries only the
+	// size and sha256. The source is read as one coherent snapshot — a size change reported by any
+	// chunk, a short read, or a before/after stat mismatch (its sha256 where the store reports one,
+	// else size and mtime) refuses the transfer before the destination is touched.
+
+	/** A transfer refusal found before anything was written on the destination: the gated call fails without claiming the copy may have run. */
+	const refused = (message: string) => new PimError(400, "transfer_refused", message);
+	const isAbsent = (error: unknown): boolean => error instanceof Error && /ENOENT|no such file/i.test(error.message);
+
+	/** The file at `path` in `space`, or a refusal: missing, a folder, or over the transfer bound. */
+	const statTransferSource = async (space: SpaceWorkspace, path: string) => {
+		const stat = await space.stat(path).catch((error: unknown) => {
+			if (isAbsent(error)) throw refused(`${path} does not exist there, so nothing was transferred.`);
+			throw error;
+		});
+		if (stat.isDirectory) throw refused(`${path} is a folder, not a file, so nothing was transferred.`);
+		if (stat.size > MAX_TRANSFER_BYTES) throw refused(`${path} is ${stat.size} bytes, more than the ${MAX_TRANSFER_BYTES}-byte transfer limit, so nothing was transferred.`);
+		return stat;
+	};
+
+	/** The whole file at `path` as one coherent snapshot, with its sha256. Anything changing under it refuses the read. */
+	const readTransferSource = async (space: SpaceWorkspace, path: string): Promise<{ bytes: Buffer; sha256: string }> => {
+		const before = await statTransferSource(space, path);
+		const pieces: Buffer[] = [];
+		const hash = createHash("sha256");
+		for (let offset = 0; offset < before.size;) {
+			const chunk = await space.read(path, offset, MAX_TEXT_READ);
+			if (chunk.size !== before.size) throw refused(`${path} changed size while it was being read, so nothing was transferred. Read it again.`);
+			if (chunk.bytes.length === 0) throw refused(`${path} ended early while it was being read, so nothing was transferred.`);
+			pieces.push(Buffer.from(chunk.bytes));
+			hash.update(chunk.bytes);
+			offset += chunk.bytes.length;
+		}
+		const bytes = Buffer.concat(pieces);
+		const digest = hash.digest("hex");
+		const after = await space.stat(path).catch(() => null);
+		if (!after || after.isDirectory || after.size !== before.size) throw refused(`${path} changed while it was being read, so nothing was transferred.`);
+		if (before.sha256 && digest !== before.sha256) throw refused(`${path} changed while it was being read, so nothing was transferred.`);
+		if (after.sha256 && digest !== after.sha256) throw refused(`${path} changed while it was being read, so nothing was transferred.`);
+		if (!before.sha256 && !after.sha256 && after.mtimeMs !== before.mtimeMs) throw refused(`${path} changed while it was being read, so nothing was transferred.`);
+		return { bytes, sha256: digest };
+	};
+
+	type DestState = { exists: boolean; sha256: string | null };
+	const statTransferDest = async (space: SpaceWorkspace, path: string): Promise<DestState> => {
+		const stat = await space.stat(path).catch((error: unknown) => {
+			if (isAbsent(error)) return null;
+			throw error;
+		});
+		if (stat?.isDirectory) throw refused(`${path} is a folder, so nothing was transferred there.`);
+		return { exists: stat !== null, sha256: stat?.sha256 ?? null };
+	};
+
+	/** Why `expected` will not write at `path` as it now stands, or null when it may. The conditional write itself rechecks under its lock. */
+	const destPrecondition = (dest: DestState, path: string, expected: string): string | null => {
+		if (expected === "absent") return dest.exists ? `${path} already exists there. Nothing was transferred; pass that file's sha256 as expectedHash to replace exactly that version.` : null;
+		if (!dest.exists) return `${path} does not exist there, so there is no version matching expectedHash to replace. Nothing was transferred.`;
+		if (dest.sha256 && dest.sha256 !== expected) return `${path} is no longer the version expectedHash names. Nothing was transferred; read it again for its current sha256.`;
+		return null;
+	};
+
+	/**
+	 * Writes `bytes` to the Outpost at `destPath` whole or not at all: chunks are appended to a staging
+	 * file beside the destination (each call a bounded frame), then the device's conditional rename
+	 * puts it in place only over the version `expected` names. The staging file is removed on refusal.
+	 */
+	const writeTransferToOutpost = async (computer: Computer, destPath: string, bytes: Buffer, expected: string): Promise<void> => {
+		await computer.call("mkdir", { path: posix.dirname(destPath), recursive: true });
+		const temp = posix.join(posix.dirname(destPath), `.${posix.basename(destPath)}.pim-transfer-${randomBytes(8).toString("hex")}.tmp`);
+		try {
+			if (bytes.length === 0) await computer.call("write", { path: temp, data: "", append: true }, DRIVER_CALL_MS);
+			for (let offset = 0; offset < bytes.length; offset += MAX_TEXT_READ) await computer.call("write", { path: temp, data: bytes.subarray(offset, offset + MAX_TEXT_READ).toString("base64"), append: true }, DRIVER_CALL_MS);
+			await computer.call("write", { path: destPath, from: temp, expectedHash: expected }, DRIVER_CALL_MS);
+		} catch (error) {
+			await computer.call("rm", { path: temp, force: true }).catch(() => undefined);
+			const conflict = (error as { remote?: { conflict?: unknown } })?.remote?.conflict;
+			if (conflict) throw new WorkspaceConflict(conflict as never);
+			throw error;
+		}
+	};
+
+	/** After a committed write, the destination must read back as exactly what was sent. A failure here is a plain error: the copy may be in place, unverified. */
+	const verifyTransferDest = async (space: SpaceWorkspace, path: string, sha256Expected: string, size: number): Promise<void> => {
+		const check = async (): Promise<void> => {
+			const stat = await space.stat(path);
+			if (stat.isDirectory || stat.size !== size) throw new Error(`it is ${stat.size} bytes, not ${size}`);
+			if (stat.sha256) {
+				if (stat.sha256 !== sha256Expected) throw new Error("its sha256 does not match the source");
+				return;
+			}
+			// The Outpost reports no hash for a file over 5 MiB: read the copy back and hash it here.
+			const back = await readTransferSource(space, path);
+			if (back.sha256 !== sha256Expected) throw new Error("its sha256 does not match the source");
+		};
+		await check().catch((error: unknown) => {
+			throw new Error(`The copy reached ${path}, but verifying it failed (${error instanceof Error ? error.message : String(error)}). Check ${path} before relying on it.` );
+		});
+	};
+
 	// ---- Pim-managed filesystem tools (strictly ObjectWorkspace, zero Outpost fallback) ----
 
 	const tools: ToolRegistration[] = [
@@ -687,6 +803,92 @@ export function computerTools(deps: ComputerToolDeps, kit: ComputerToolKit): Too
 				},
 			});
 		}),
+	);
+
+	// ---- Outpost file transfer (binary copy between the two workspaces, either direction) ----
+
+	tools.push(
+		tool(
+			"outpost_file_transfer",
+			`Copy one file, byte for byte, between Pim-managed files and the bound Outpost. direction "to_outpost": sourcePath is the Pim-managed file under ${FILES_ROOT} to copy from, and destinationPath is where the copy goes on the bound Outpost under ${FILES_ROOT}. direction "from_outpost": sourcePath is the file on the bound Outpost to copy from, and destinationPath is where the copy goes in Pim-managed files under ${FILES_ROOT}. Any file type works, including images and other binary files; the bytes themselves never enter the conversation. Files up to ${MAX_TRANSFER_BYTES} bytes. The destination is written only where no file exists (the default), or over exactly the version whose sha256 is given as expectedHash; there is no blind overwrite. ${OUTPOST_WHERE} Asks for approval before copying.`,
+			Type.Object({
+				__outpost: OutpostTargetSchema,
+				direction: Type.Union([Type.Literal("to_outpost"), Type.Literal("from_outpost")], { description: "to_outpost copies from Pim-managed files to the bound Outpost. from_outpost copies from the bound Outpost to Pim-managed files." }),
+				sourcePath: Type.String({ pattern: "^/workspace/", description: "Where the copy comes from: with to_outpost, a Pim-managed file under /workspace; with from_outpost, a file on the bound Outpost under /workspace." }),
+				destinationPath: Type.String({ pattern: "^/workspace/", description: "Where the copy goes: with to_outpost, a path on the bound Outpost under /workspace; with from_outpost, a Pim-managed path under /workspace." }),
+				expectedHash: Type.Optional(Type.String({ description: `The destination precondition: "absent" (the default) writes only where no file exists; or the sha256 of the destination file as last read, to replace exactly that version. Anything else there refuses the copy.` })),
+			}),
+			async (a, api) => {
+				const bad = confined(a.sourcePath) ?? confined(a.destinationPath);
+				if (bad) return bad;
+				if (a.sourcePath === FILES_ROOT || a.destinationPath === FILES_ROOT) return text(`${FILES_ROOT} is a folder. Transfer one file, not the folder.`, true);
+				const expected = a.expectedHash ?? "absent";
+				if (expected !== "absent" && !/^[a-f0-9]{64}$/.test(expected)) return text(`expectedHash must be "absent" or a sha256 hex digest.`, true);
+				const target = parseOutpostTarget(a.__outpost);
+				const spaces = async (computer: Computer) => {
+					const pim = await pimFiles(api);
+					const outSpace = new ComputerWorkspace(computer);
+					return a.direction === "to_outpost" ? { pim, srcSpace: pim.space, dstSpace: outSpace } : { pim, srcSpace: outSpace, dstSpace: pim.space };
+				};
+				return gatedOutpost(api, target, {
+					action: "computer:file_transfer",
+					tool: "outpost_file_transfer",
+					resource: { path: a.destinationPath },
+					args: {
+						direction: a.direction,
+						sourcePath: a.sourcePath,
+						destinationPath: a.destinationPath,
+						expectedHash: expected,
+						summary: a.direction === "to_outpost" ? `Copy ${a.sourcePath} from Pim files to ${target.label} at ${a.destinationPath}` : `Copy ${a.sourcePath} from ${target.label} to Pim files at ${a.destinationPath}`,
+					},
+					prepare: async () => {
+						try {
+							const used = await useOutpost(api, target, "outpost_file_transfer");
+							const { srcSpace, dstSpace } = await spaces(used.computer);
+							const source = await statTransferSource(srcSpace, a.sourcePath);
+							const dest = await statTransferDest(dstSpace, a.destinationPath);
+							const blocked = destPrecondition(dest, a.destinationPath, expected);
+							if (blocked) return { result: text(blocked, true) };
+							const from = a.direction === "to_outpost" ? "Pim files" : target.label;
+							const to = a.direction === "to_outpost" ? target.label : "Pim files";
+							return { summary: `Copy ${a.sourcePath} (${source.size} bytes) from ${from} to ${to} at ${a.destinationPath}${expected === "absent" ? ", where no file exists yet" : ", replacing the version with the expected sha256"}` };
+						} catch (error) {
+							return { result: text(reason(error), true) };
+						}
+					},
+					run: async (computer, outpost) => {
+						const { pim, srcSpace, dstSpace } = await spaces(computer);
+						const { bytes, sha256: digest } = await readTransferSource(srcSpace, a.sourcePath);
+						const dest = await statTransferDest(dstSpace, a.destinationPath);
+						const blocked = destPrecondition(dest, a.destinationPath, expected);
+						if (blocked) return { text: blocked, isError: true };
+						try {
+							if (a.direction === "to_outpost") await writeTransferToOutpost(computer, a.destinationPath, bytes, expected);
+							else await dstSpace.write(a.destinationPath, bytes, expected);
+						} catch (error) {
+							const conflict = conflictOf(error as Error);
+							if (conflict) return { text: String((conflict.output[0] as { text?: string })?.text ?? "conflict"), isError: true };
+							throw error;
+						}
+						await verifyTransferDest(dstSpace, a.destinationPath, digest, bytes.length);
+						if (a.direction === "from_outpost") await remember(pim, a.destinationPath, digest);
+						const receipt = {
+							direction: a.direction,
+							sourcePath: a.sourcePath,
+							destinationPath: a.destinationPath,
+							outpost,
+							bytes: bytes.length,
+							sha256: digest,
+						};
+						const from = a.direction === "to_outpost" ? "Pim files" : outpost.label;
+						const to = a.direction === "to_outpost" ? outpost.label : "Pim files";
+						return { text: `Copied ${a.sourcePath} from ${from} to ${to} at ${a.destinationPath} (${bytes.length} bytes, sha256 ${digest}).`, structuredOutput: receipt };
+					},
+				});
+			},
+			"safe",
+			FileTransferOutputSchema,
+		),
 	);
 
 	// ---- Outpost shell ----

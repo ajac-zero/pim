@@ -1590,7 +1590,8 @@ async function replace(virtual: string, file: string, source: { data: Buffer } |
 			if (before?.isDirectory()) throw new CallError(`EISDIR: is a directory, open '${virtual}'`, "EISDIR");
 			if (expected !== undefined) {
 				const now = before;
-				const hash = now && now.size <= HASH_MAX_BYTES ? sha256(scoped ? Buffer.from((await staticReadFromPath(target)).data, "base64") : await fs.readFile(target)) : null;
+				// A conditional write naming a version hashes the file it would replace whatever its size; only the reported hash stays bounded.
+				const hash = now && (now.size <= HASH_MAX_BYTES || (!scoped && expected !== "absent")) ? sha256(scoped ? Buffer.from((await staticReadFromPath(target)).data, "base64") : await fs.readFile(target)) : null;
 				const code = now === null ? (expected === "absent" ? undefined : "missing") : expected === "absent" ? "exists" : hash === expected ? undefined : "hash_mismatch";
 				if (code) {
 					const conflict: FileConflict = { error: "conflict", code, path: virtual, expectedHash: expected, currentHash: hash, currentSize: now?.size ?? null, currentMtime: now?.mtimeMs ?? null };

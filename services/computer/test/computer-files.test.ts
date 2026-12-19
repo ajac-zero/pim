@@ -1,4 +1,5 @@
 // These run against the real file system, which keeps modes and inodes.
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -36,6 +37,44 @@ it("leaves no temporary file when a conditional write is refused or fails", asyn
 	await expect(write("/workspace/dir", "x")).rejects.toMatchObject({ code: "EISDIR" });
 	expect((await fs.readdir(root)).sort()).toEqual(["a.txt", "dir"]);
 	expect(await fs.readFile(path.join(root, "a.txt"), "utf8")).toBe("one");
+});
+
+it("checks a conditional write against the hash of a file too large to report one", async () => {
+	const big = Buffer.alloc(5 * 1024 * 1024 + 123, 0x61);
+	const bigHash = createHash("sha256").update(big).digest("hex");
+	await fs.writeFile(path.join(root, "big.bin"), big);
+	// The right version is replaced whole, though no hash was ever reported for it.
+	const replaced = await handle(machine, "write", { path: "/workspace/big.bin", data: Buffer.from("new").toString("base64"), expectedHash: bigHash });
+	expect(replaced).toMatchObject({ size: 3 });
+	expect(await fs.readFile(path.join(root, "big.bin"), "utf8")).toBe("new");
+	// A version that is not the file's is refused and leaves it untouched.
+	await fs.writeFile(path.join(root, "big.bin"), big);
+	await expect(handle(machine, "write", { path: "/workspace/big.bin", data: Buffer.from("new").toString("base64"), expectedHash: "0".repeat(64) })).rejects.toMatchObject({ code: "conflict" });
+	expect(await fs.readFile(path.join(root, "big.bin"))).toEqual(big);
+	const stat = await handle(machine, "stat", { path: "/workspace/big.bin" }) as { sha256: string | null };
+	expect(stat.sha256).toBeNull();
+});
+
+it("puts a staged file in place under the same condition, and refuses through a link out of the folder", async () => {
+	await handle(machine, "write", { path: "/workspace/.dest.bin.pim-transfer-1.tmp", data: Buffer.from("part-").toString("base64") });
+	await handle(machine, "write", { path: "/workspace/.dest.bin.pim-transfer-1.tmp", data: Buffer.from("two").toString("base64"), append: true });
+	await handle(machine, "write", { path: "/workspace/dest.bin", from: "/workspace/.dest.bin.pim-transfer-1.tmp", expectedHash: "absent" });
+	expect(await fs.readFile(path.join(root, "dest.bin"), "utf8")).toBe("part-two");
+	// The same staging under a stale condition is refused.
+	await handle(machine, "write", { path: "/workspace/.dest.bin.pim-transfer-2.tmp", data: Buffer.from("x").toString("base64") });
+	await expect(handle(machine, "write", { path: "/workspace/dest.bin", from: "/workspace/.dest.bin.pim-transfer-2.tmp", expectedHash: "absent" })).rejects.toMatchObject({ code: "conflict" });
+	expect(await fs.readFile(path.join(root, "dest.bin"), "utf8")).toBe("part-two");
+	// A link out of the files folder is not followed for a read or a write.
+	const outside = await fs.mkdtemp(path.join(os.tmpdir(), "pim-outside-"));
+	try {
+		await fs.writeFile(path.join(outside, "secret.txt"), "outside");
+		await fs.symlink(path.join(outside, "secret.txt"), path.join(root, "escape.txt"));
+		await expect(handle(machine, "read", { path: "/workspace/escape.txt" })).rejects.toMatchObject({ code: "EACCES" });
+		await expect(handle(machine, "write", { path: "/workspace/escape.txt", data: Buffer.from("x").toString("base64") })).rejects.toMatchObject({ code: "EACCES" });
+		expect(await fs.readFile(path.join(outside, "secret.txt"), "utf8")).toBe("outside");
+	} finally {
+		await fs.rm(outside, { recursive: true, force: true });
+	}
 });
 
 it("restarts to update only for a program that is not the one running", async () => {

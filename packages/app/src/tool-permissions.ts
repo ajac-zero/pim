@@ -24,6 +24,7 @@ export type OwnTool = {
 export const OWN_TOOLS: readonly OwnTool[] = [
 	{ tool: "outpost_shell", action: "computer:shell", default: "on", description: "Run a command on a paired Outpost" },
 	{ tool: "outpost_file_delete", action: "computer:file_delete", default: "on", description: "Delete a file or folder on a paired Outpost" },
+	{ tool: "outpost_file_transfer", action: "computer:file_transfer", default: "ask", description: "Copy a binary file between Pim files and a paired Outpost, in either direction" },
 	{ tool: "file_delete", action: "computer:file_delete", default: "on", description: "Delete a file or folder in Pim files" },
 	{ tool: "outpost_desktop_act", action: "computer:desktop", default: "on", description: "Act in the apps on a paired Outpost's desktop: open, click, type, press keys, scroll" },
 	{ tool: "outpost_browser_click", action: "computer:browser_submit", default: "on", description: "Click a button that sends a form in an Outpost's browser window" },

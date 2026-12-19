@@ -115,6 +115,14 @@ describe("what a change reaches", () => {
 		expect(deploy.images).toEqual({ backend: false, web: false, computer: false, sandboxd: false });
 	});
 
+	it("selects no job for a change to the native apps, which are a Cargo workspace of their own", () => {
+		const native = scope("apps/native/crates/pim-app/src/main.rs", "apps/native/Cargo.lock", "apps/native/scripts/build-macos-app.sh");
+		expect(native.full).toBe(false);
+		expect(jobs(native)).toEqual(["lint"]);
+		expect(native.images).toEqual({ backend: false, web: false, computer: false, sandboxd: false });
+		expect(native.smoke).toBe(false);
+	});
+
 	it("takes everything for a change to the toolchain, the workflows, a file nothing owns, or a diff that was not made", () => {
 		for (const [file, why] of [["pnpm-lock.yaml", /pnpm-lock/], [".github/workflows/ci.yml", /workflows/], [".github/actions/setup/action.yml", /actions/], ["package.json", /package\.json/], [".nvmrc", /nvmrc/], ["patches/agents@0.27.0.patch", /patches/], ["tsconfig.json", /tsconfig/], ["scripts/ci-scope.mjs", /ci-scope/], ["deploy/IMAGE_EPOCH", /IMAGE_EPOCH/], ["somewhere/new/file.ts", /no known component/], ["packages/new-thing", /no known component/]] as const) {
 			const s = scope(file);

@@ -12,7 +12,7 @@ use crate::widgets::*;
 /// Width of the centered column the hero, prompt bar and chat list share.
 pub const COLUMN_WIDTH: f32 = 680.0;
 /// How many previous chats the list shows.
-const PREVIOUS_CHATS: usize = 12;
+const PREVIOUS_CHATS: usize = 60;
 
 pub fn new_tab(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
     let wp = &s.prefs.wallpaper;
@@ -22,8 +22,13 @@ pub fn new_tab(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
     let muted = if dark_backdrop { rune::hex("#c7ccdb").unwrap() } else { t.muted_foreground };
 
     // A porcelain (or obsidian) canvas, or the wallpaper chosen in Customize.
-    let mut root =
-        col().key("new-tab").w_full().grow(1.0).min_h(0.0).fill(mid_c).linear_gradient(std::f32::consts::PI, [(0.0, top_c), (0.52, mid_c), (1.0, bot_c)]);
+    let bg_alpha = if *wp == Wallpaper::default() { 0.0 } else { 0.92 };
+    let mut root = col().key("new-tab").w_full().grow(1.0).min_h(0.0);
+    if bg_alpha > 0.0 {
+        root = root
+            .fill(mid_c.alpha(bg_alpha))
+            .linear_gradient(std::f32::consts::PI, [(0.0, top_c.alpha(bg_alpha)), (0.52, mid_c.alpha(bg_alpha)), (1.0, bot_c.alpha(bg_alpha))]);
+    }
     if let Wallpaper::CustomImage(path) = wp
         && let Some(Slot::Ready { pixels, .. }) = s.images.get(&wallpaper_key(path))
     {
@@ -34,28 +39,22 @@ pub fn new_tab(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
 
     let hero = row().key("new-tab-hero").center().child(crate::icons::pim_logo_el(44.0));
 
-    let top_pad = (viewport.1 * 0.14).clamp(28.0, 132.0);
+    let top_pad = (viewport.1 * 0.09).clamp(24.0, 84.0);
     let column = col()
         .w_full()
         .max_w(COLUMN_WIDTH)
+        .h_full()
+        .min_h(0.0)
         .px(20.0)
         .pt(top_pad)
-        .pb(48.0)
-        .gap(30.0)
+        .pb(20.0)
+        .gap(22.0)
         .items_center()
         .child(hero)
         .child(prompt_bar(s, t))
         .child(previous_chats(s, t, ink, muted));
 
-    root.child(
-        col()
-            .key("new-tab-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(rune::ScrollSpec { stick_bottom: false })
-            .child(row().w_full().justify_center().child(column)),
-    )
+    root.child(row().w_full().grow(1.0).min_h(0.0).justify_center().child(column))
 }
 
 /// The floating Liquid Glass prompt bar.
@@ -70,7 +69,7 @@ fn prompt_bar(s: &Pim, t: &Tokens) -> El {
         .placeholder(format!("Start a new chat with {agent_name}…"), t.muted_foreground)
         .color(t.foreground)
         .w_full()
-        .min_h(26.0)
+        .min_h(44.0)
         .max_h(140.0)
         .on_edit(|s: &mut Pim| &mut s.new_tab.input)
         .on_submit(|s: &mut Pim, tx| s.send_new_tab(tx));
@@ -82,8 +81,7 @@ fn prompt_bar(s: &Pim, t: &Tokens) -> El {
         .pl(5.0)
         .pr(10.0)
         .gap(7.0)
-        .radius(16.0)
-        .continuous_corners()
+        .radius(0.0)
         .center_y()
         .fill(if picker_open { t.primary.alpha(if t.dark { 0.22 } else { 0.12 }) } else { t.secondary.alpha(0.8) })
         .hover_fill(t.secondary)
@@ -99,8 +97,8 @@ fn prompt_bar(s: &Pim, t: &Tokens) -> El {
 
     let mut send = row()
         .key("new-tab-send")
-        .size(34.0, 34.0)
-        .radius(17.0)
+        .size(32.0, 32.0)
+        .radius(0.0)
         .center()
         .role("button")
         .label("Start chat")
@@ -120,7 +118,7 @@ fn prompt_bar(s: &Pim, t: &Tokens) -> El {
         .child(spacer())
         .child(send);
 
-    let mut bar = glass(col().key("new-tab-prompt").w_full().px(18.0).py(14.0).gap(10.0), t, 28.0, Glass::Pill);
+    let mut bar = col().key("new-tab-prompt").w_full().px(14.0).py(12.0).gap(10.0).fill(t.surface).border(1.0, t.border);
     if !s.new_tab.attachments.is_empty() {
         let mut chips = row().w_full().gap(6.0).center_y();
         for (idx, path) in s.new_tab.attachments.iter().enumerate() {
@@ -192,17 +190,26 @@ fn prompt_bar(s: &Pim, t: &Tokens) -> El {
 fn previous_chats(s: &Pim, t: &Tokens, ink: Color, muted: Color) -> El {
     let mut chats: Vec<&pim_client::model::Session> = s.sidebar.active().collect();
     chats.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
-    let mut section = col().key("previous-chats").w_full().gap(8.0);
-    section = section.child(text("Previous chats".to_string()).font(font(12.5, 600.0)).color(muted).ml(6.0));
+    let mut section = col().key("previous-chats").w_full().grow(1.0).min_h(0.0).gap(8.0);
+    section = section.child(text("Previous chats".to_string()).font(font(12.5, 600.0)).color(muted));
     if chats.is_empty() {
-        return section.child(row().w_full().h(52.0).px(6.0).center_y().child(meta("No chats yet — say hello above.", muted)));
+        return section
+            .child(row().w_full().h(52.0).px(10.0).center_y().fill(t.surface).border(1.0, t.border).child(meta("No chats yet — say hello above.", muted)));
     }
-    let mut list =
-        col().w_full().gap(2.0).px(6.0).py(6.0).radius(20.0).continuous_corners().fill(t.surface.alpha(if t.dark { 0.55 } else { 0.7 })).border(1.0, t.border);
+    let mut list = col().w_full().gap(1.0).px(4.0).py(4.0);
     for chat in chats.into_iter().take(PREVIOUS_CHATS) {
         list = list.child(chat_row(s, chat, t, ink, muted));
     }
-    section.child(list)
+    let scroll_box = col()
+        .key("previous-chats-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .child(list);
+    section.child(scroll_box)
 }
 
 fn chat_row(s: &Pim, chat: &pim_client::model::Session, t: &Tokens, ink: Color, muted: Color) -> El {
@@ -216,15 +223,14 @@ fn chat_row(s: &Pim, chat: &pim_client::model::Session, t: &Tokens, ink: Color, 
         .h(52.0)
         .px(10.0)
         .gap(12.0)
-        .radius(14.0)
-        .continuous_corners()
+        .radius(0.0)
         .center_y()
         .hover_fill(t.secondary.alpha(0.7))
         .role("button")
         .label(title.clone())
         .help(format!("Open {title}"))
         .focusable(true)
-        .child(agent_avatar(s, agent, agent_name, 30.0, t))
+        .child(agent_avatar_with_status(s, agent, agent_name, 30.0, chat.busy, t))
         .child(
             col()
                 .grow(1.0)
@@ -234,9 +240,6 @@ fn chat_row(s: &Pim, chat: &pim_client::model::Session, t: &Tokens, ink: Color, 
                 .child(meta(agent_name, muted)),
         )
         .child(text(ago(s.now(), chat.updated_at)).font(t.meta_font(400.0)).color(muted));
-    if chat.busy {
-        row_el = row_el.child(icon_el(LucideIcon::Loader2, 14.0, t.primary));
-    }
     if chat.unread {
         row_el = row_el.child(dot(9.0, t.primary).key(format!("recent-unread-{}", chat.id)));
     }

@@ -27,11 +27,12 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
     let viewport = cx.window_size();
     let mut layer: Vec<El> = Vec::new();
     let body = match s.phase {
-        Phase::Starting => col().w_full().h_full().fill(t.background).center().child(meta("Connecting to Pim…", t.muted_foreground)),
+        Phase::Starting => col().w_full().h_full().center().child(meta("Connecting to Pim…", t.muted_foreground)),
         Phase::SignedOut => auth::auth(s, &t),
         Phase::Ready => shell(s, &t, &k, viewport, cx, &mut layer),
     };
-    let mut root = col().w_full().h_full().fill(t.background).child(body);
+    let win_bg = t.background.alpha(if t.dark { 0.86 } else { 0.88 });
+    let mut root = col().w_full().h_full().fill(win_bg).child(body);
     if s.phase == Phase::Ready && s.canvas_open() && s.active_chat_id().is_some() {
         root = root.child(pip::pip_chat(s, &t, viewport));
     }

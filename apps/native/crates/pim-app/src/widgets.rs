@@ -348,6 +348,20 @@ pub fn account_initial(s: &Pim) -> String {
         .unwrap_or_else(|| "A".into())
 }
 
+/// Agent avatar with an optional top-right corner loading badge (matching Pim web).
+pub fn agent_avatar_with_status(s: &Pim, agent: Option<&pim_client::model::Agent>, name: &str, size: f32, busy: bool, t: &Tokens) -> El {
+    let base = agent_avatar(s, agent, name, size, t);
+    if !busy {
+        return base;
+    }
+    let badge = row().absolute(size - 10.0, -3.0).size(14.0, 14.0).radius(7.0).center().fill(t.surface).border(1.5, t.background).child(icon_el(
+        LucideIcon::Loader2,
+        9.5,
+        t.primary,
+    ));
+    row().size(size, size).shrink().child(base).child(badge)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

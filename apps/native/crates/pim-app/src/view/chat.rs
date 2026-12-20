@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use pim_client::model::Approval;
 use pim_client::transcript::{Block, FenceKind, ImageSource, Step, StepStatus, markdown_image_urls, reply_items, ui_block_ids};
 use rune::{Color, El, Image as RuneImage, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
-use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage, Spinner};
+use rune_kit::{Kit, Markdown, MarkdownStyle, MissingImage};
 
 use crate::images::{Slot, fit, inline_key};
 use crate::state::{Pim, Popover, ui_key};
@@ -439,21 +439,18 @@ fn render_node_body(
                 content = content.child(text(err.clone()).font(t.meta_font(400.0)).color(t.destructive).wrap());
             }
 
-            // Per-message action row directly under each assistant response: Reply, Retry, Compact, Copy, and subtle cost badge.
+            // Per-message icon-only action row under each assistant response (fades in on response hover).
             if !*streaming {
-                let id_reply = node.id.clone();
+                let _ = is_reply_target;
                 let id_retry = node.id.clone();
                 let id_compact = node.id.clone();
-                let turn = node.turn_index;
                 let mut actions = row()
                     .key(format!("actions-{}", node.id))
                     .w_full()
-                    .pt(2.0)
-                    .gap(6.0)
+                    .pt(4.0)
+                    .gap(4.0)
                     .center_y()
-                    .child(action_chip(&format!("reply-msg-{}", node.id), LucideIcon::Reply, "Reply", is_reply_target, t, move |s| {
-                        s.enter_reply_mode(Some(id_reply.clone()), Some(turn));
-                    }))
+                    .group_opacity(0.0, 1.0)
                     .child(action_chip(&format!("retry-msg-{}", node.id), LucideIcon::RotateCcw, "Retry", false, t, move |s| {
                         s.retry_message(&id_retry);
                     }))
@@ -482,7 +479,7 @@ fn render_node_body(
             }
 
             // Full-width unbubbled editorial assistant layout with circular agent badge on the left.
-            row().w_full().items_start().gap(12.0).child(col().pt(2.0).child(agent_avatar(s, agent, agent_name, 28.0, t))).child(content)
+            row().w_full().items_start().gap(12.0).hover_group().child(col().pt(2.0).child(agent_avatar(s, agent, agent_name, 28.0, t))).child(content)
         }
     }
 }
@@ -494,19 +491,17 @@ fn action_chip(key: &str, ic: LucideIcon, label: &str, active: bool, t: &Tokens,
     let hover = if active { t.primary } else { t.secondary };
     row()
         .key(key.to_string())
-        .h(26.0)
-        .px(9.0)
-        .radius(13.0)
-        .gap(5.0)
-        .center_y()
+        .size(26.0, 26.0)
+        .radius(0.0)
+        .center()
         .role("button")
         .label(label.to_string())
+        .help(label.to_string())
         .checked(active)
         .focusable(true)
         .fill(bg)
         .hover_fill(hover)
-        .child(icon_el(ic, 13.0, fg))
-        .child(text(label.to_string()).font(font(12.0, 500.0)).color(fg))
+        .child(icon_el(ic, 14.0, fg))
         .on_press(move |s: &mut Pim| on_press(s))
 }
 
@@ -515,7 +510,10 @@ fn working(t: &Tokens, k: &Kit) -> El {
         .h(24.0)
         .gap(8.0)
         .center_y()
-        .child(Spinner::new().size(14.0).color(t.muted_foreground).essential(true).build(k))
+        .child({
+            let _ = k;
+            crate::icons::thinking_brain_el(Some("high"), 15.0, t.primary)
+        })
         .child(meta("Working…", t.muted_foreground))
 }
 
@@ -569,7 +567,8 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
     let toggle_id = act.id.clone();
     let mut head = row().key(format!("activity-{}", act.id)).h(24.0).gap(6.0).center_y().role("button").label(label.clone()).expanded(open).focusable(true);
     if act.running {
-        head = head.child(Spinner::new().size(14.0).color(t.muted_foreground).essential(true).build(k));
+        let _ = k;
+        head = head.child(crate::icons::thinking_brain_el(Some("high"), 15.0, t.primary));
     } else {
         head = head.child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 13.0, t.muted_foreground));
     }
@@ -581,19 +580,19 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
             }
         });
     }
-    let mut column = col().w_full().gap(4.0).child(head);
+    let mut column = col().w_full().gap(8.0).child(head);
     if open {
-        let mut list = col().w_full().pl(18.0).gap(3.0).border_sides([1.0, 0.0, 0.0, 0.0], t.border);
+        let mut list = col().w_full().pl(16.0).py(6.0).gap(10.0).border_sides([1.0, 0.0, 0.0, 0.0], t.border);
         for step in &act.steps {
-            let (mark, ink) = match step {
-                Step::Thinking { .. } => (LucideIcon::Sparkles, t.muted_foreground),
-                Step::Tool { status: StepStatus::Failed, .. } => (LucideIcon::Wrench, t.destructive),
-                Step::Tool { .. } => (LucideIcon::Wrench, t.muted_foreground),
-            };
             let running_step = matches!(step, Step::Tool { status: StepStatus::Running, .. });
+            let (mark_el, ink) = match step {
+                Step::Thinking { .. } => (crate::icons::thinking_brain_el(Some("medium"), 14.0, t.primary), t.muted_foreground),
+                Step::Tool { status: StepStatus::Failed, .. } => (icon_el(LucideIcon::Wrench, 13.0, t.destructive), t.destructive),
+                Step::Tool { .. } => (icon_el(LucideIcon::Wrench, 13.0, t.muted_foreground), t.muted_foreground),
+            };
             list =
                 list.child(
-                    row().gap(8.0).center_y().child(icon_el(mark, 13.0, ink)).child(
+                    row().gap(10.0).center_y().child(mark_el).child(
                         text(step.label().to_string()).font(t.meta_font(400.0)).color(if running_step { t.foreground } else { ink }).truncate().shrink(),
                     ),
                 );
@@ -607,14 +606,14 @@ pub(super) fn image_el(s: &Pim, key: &str, element_key: String, max_w: f32, max_
     match s.images.get(key.trim()) {
         Some(Slot::Ready { pixels, size, .. }) => {
             let (w, h) = fit(*size, max_w, max_h);
-            let mut pic = el().key(element_key).w(w).h(h).radius(12.0).continuous_corners().border(1.0, t.border).pixels_fit(pixels, SurfaceFit::Fit);
+            let mut pic = el().key(element_key).w(w).h(h).radius(0.0).border(1.0, t.border).pixels_fit(pixels, SurfaceFit::Fit);
             if let Some(ws_path) = crate::images::canonical_workspace_path(key) {
                 pic = pic.role("image").focusable(true).on_press(move |s: &mut Pim| s.open_file(&ws_path));
             }
             pic
         }
         Some(Slot::Failed) => row().key(element_key).h(28.0).center_y().child(meta("Could not load this image", t.muted_foreground)),
-        _ => row().key(element_key).w(160.0).h(96.0).radius(12.0).fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
+        _ => row().key(element_key).w(160.0).h(96.0).radius(0.0).fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
     }
 }
 

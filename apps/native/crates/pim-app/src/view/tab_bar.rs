@@ -6,29 +6,32 @@
 use rune::{Drag, El, Phase as DragPhase, col, el, row, text};
 
 use crate::state::{Pim, Popover};
-use crate::tabs::{PageKind, TAB_GAP, Tab, TabKind, compute_tab_layout_with_inset};
+use crate::tabs::{PageKind, Tab, TabKind, compute_tab_layout_with_inset};
 use crate::theme::Tokens;
 use crate::widgets::*;
 
 pub const TAB_BAR_HEIGHT: f32 = 48.0;
 /// Height of a tab capsule inside the header.
-const TAB_HEIGHT: f32 = 32.0;
+const TAB_HEIGHT: f32 = 36.0;
 
 pub fn tab_bar(s: &Pim, t: &Tokens, window_width: f32, leading_inset: f32) -> El {
     let layout = compute_tab_layout_with_inset(window_width, s.tabs.len(), leading_inset);
 
-    let mut tabs_row = row().key("tab-bar-tabs").h(TAB_HEIGHT).gap(TAB_GAP).center_y();
+    let mut tabs_row = row().key("tab-bar-tabs").h_full().gap(1.0).items_end();
     for (idx, tab) in s.tabs.tabs.iter().enumerate() {
         let is_active = idx == s.tabs.active;
         tabs_row = tabs_row.child(tab_el(s, tab, idx, is_active, layout.tab_width, layout.icon_only, layout.show_close_on_inactive, t));
     }
 
-    let new_tab = glass(row().key("tab-new").size(30.0, 30.0).center(), t, 15.0, Glass::Tab)
+    let new_tab = row()
+        .key("tab-new")
+        .size(30.0, TAB_HEIGHT)
+        .center()
         .role("button")
         .label("New tab")
         .help(format!("New tab ({})", shortcut("T")))
         .focusable(true)
-        .hover_fill(t.tab_active)
+        .hover_fill(t.secondary)
         .child(icon_el(LucideIcon::Plus, 15.0, t.muted_foreground))
         .on_press(|s: &mut Pim| s.open_new_tab());
 
@@ -37,17 +40,17 @@ pub fn tab_bar(s: &Pim, t: &Tokens, window_width: f32, leading_inset: f32) -> El
         .w_full()
         .h(TAB_BAR_HEIGHT)
         .pr(12.0)
-        .center_y()
-        .backdrop_blur(rune::BackdropBlur::new(28.0).saturate(1.6))
-        .fill(t.glass)
+        .items_end()
+        .fill(t.background.alpha(if t.dark { 0.72 } else { 0.76 }))
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .window_drag()
         .child(el().key("tab-bar-leading-spacer").w(leading_inset).h_full().window_drag())
         .child(tabs_row)
-        .child(row().ml(6.0).child(new_tab))
+        .child(row().h_full().items_end().ml(2.0).child(new_tab))
         .child(el().key("tab-bar-drag-spacer").grow(1.0).min_w(8.0).h_full().window_drag())
-        .child(actions(s, t));
+        .child(row().h_full().center_y().child(actions(s, t)));
 
-    col().key("header").w_full().child(strip).child(el().w_full().h(1.0).fill(t.border))
+    col().key("header").w_full().child(strip)
 }
 
 /// The right-hand icon cluster.
@@ -150,14 +153,17 @@ fn tab_el(s: &Pim, tab: &Tab, idx: usize, active: bool, width: f32, icon_only: b
     let title = tab_title(s, tab);
 
     let base = row().key(format!("tab-{id}")).w(width).h(TAB_HEIGHT).px(if icon_only { 6.0 } else { 10.0 }).gap(if icon_only { 4.0 } else { 8.0 }).center_y();
-    let mut inner = glass(base, t, TAB_HEIGHT / 2.0, if active { Glass::TabActive } else { Glass::Tab })
-        .hover_fill(if active { t.tab_active } else { t.glass_tab.alpha((t.glass_tab.a + 0.25).min(1.0)) })
-        .role("tab")
-        .label(title.clone())
-        .help(title.clone())
-        .checked(active)
-        .focusable(true)
-        .child(tab_icon(s, tab, active, t));
+    let mut inner = if active {
+        base.fill(t.surface).border_sides([1.0, 1.0, 0.0, 1.0], t.border)
+    } else {
+        base.fill(t.secondary.alpha(0.55)).border_sides([1.0, 1.0, 0.0, 1.0], t.border.alpha(0.5)).hover_fill(t.secondary)
+    }
+    .role("tab")
+    .label(title.clone())
+    .help(title.clone())
+    .checked(active)
+    .focusable(true)
+    .child(tab_icon(s, tab, active, t));
 
     if !icon_only {
         inner = inner.child(
@@ -176,7 +182,7 @@ fn tab_el(s: &Pim, tab: &Tab, idx: usize, active: bool, width: f32, icon_only: b
             row()
                 .key(format!("tab-close-{id}"))
                 .size(18.0, 18.0)
-                .radius(9.0)
+                .radius(0.0)
                 .center()
                 .role("button")
                 .label("Close tab")

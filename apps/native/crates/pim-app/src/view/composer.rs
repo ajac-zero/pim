@@ -14,7 +14,7 @@ use crate::widgets::*;
 /// Widest the pill grows: the reading column.
 pub const PILL_MAX_WIDTH: f32 = 760.0;
 /// Room the transcript keeps clear at its end so the last message is never under the floating pill.
-pub const CLEARANCE: f32 = 150.0;
+pub const CLEARANCE: f32 = 104.0;
 
 /// The floating composer, drawn in an overlay that lets the transcript beneath keep scrolling.
 pub fn composer_overlay(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -26,7 +26,7 @@ pub fn composer_overlay(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El
         .justify_end()
         .items_center()
         .px(20.0)
-        .pb(18.0)
+        .pb(10.0)
         .hover_passes_below()
         .wheel_passes_below()
         .child(composer_pill(s, t, k, layer))
@@ -46,12 +46,12 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         .placeholder(placeholder, t.muted_foreground)
         .color(t.foreground)
         .w_full()
-        .min_h(28.0)
-        .max_h(160.0)
+        .min_h(40.0)
+        .max_h(150.0)
         .on_edit(|s: &mut Pim| &mut s.composer)
         .on_submit(|s: &mut Pim, tx| s.send(tx));
 
-    let mut pill_el = col().key("composer").w_full().max_w(PILL_MAX_WIDTH).px(18.0).py(14.0).gap(10.0);
+    let mut pill_el = col().key("composer").w_full().max_w(PILL_MAX_WIDTH).px(14.0).py(12.0).gap(8.0).fill(t.surface).border(1.0, t.border);
 
     if let Some(target) = s.reply_mode.as_ref().filter(|r| r.target_node_id.is_some()) {
         pill_el = pill_el.child(
@@ -141,7 +141,10 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(6.0)
         .center_y()
         .child(icon_button("composer-attach", LucideIcon::Paperclip, "Attach a workspace file", t, |s| s.toggle_chat_attach()));
-    controls = controls.child(pickers(s, k, layer, is_new_chat)).child(spacer());
+    if is_new_chat && s.agents.len() > 1 {
+        controls = controls.child(agent_picker(s, k, layer));
+    }
+    controls = controls.child(spacer()).child(right_icon_pickers(s, t, k, layer));
 
     let stop = running && !has_text;
     let (icon, fill, ink, label) = if stop {
@@ -153,8 +156,8 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let mut send = row()
         .key("composer-send")
-        .size(34.0, 34.0)
-        .radius(17.0)
+        .size(32.0, 32.0)
+        .radius(0.0)
         .center()
         .role("button")
         .label(label.to_string())
@@ -168,61 +171,53 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     controls = controls.child(send);
 
-    glass(pill_el, t, 28.0, Glass::Pill).child(controls)
+    pill_el.child(controls)
 }
 
-/// The agent (new chats only), thinking-level and model pickers, compact and inline in the pill's control row.
-fn pickers(s: &Pim, k: &Kit, layer: &mut Vec<El>, is_new_chat: bool) -> El {
+/// The agent picker (new chats only).
+fn agent_picker(s: &Pim, k: &Kit, layer: &mut Vec<El>) -> El {
+    let options: Vec<SelectOption> = s.agents.iter().map(|a| SelectOption::new(a.id.clone(), a.name.clone())).collect();
+    let current = s.current_agent().map(|a| a.id.clone());
+    Select::options("agent", options)
+        .current(current.as_deref())
+        .open(s.menu == Some(Menu::Agent))
+        .control_size(ControlSize::Small)
+        .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Agent))
+        .on_close(|s: &mut Pim| s.menu = None)
+        .on_choose(|s: &mut Pim, id: &str, _| {
+            s.set_new_chat_agent(id.to_string());
+            s.menu = None;
+        })
+        .build(k, layer)
+        .label("Agent")
+}
+
+/// Model maker icon and Slab Brain thinking-level icon, right-aligned beside Send (matching Pim web).
+fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut group = row().gap(4.0).center_y();
-
-    if is_new_chat && s.agents.len() > 1 {
-        let options: Vec<SelectOption> = s.agents.iter().map(|a| SelectOption::new(a.id.clone(), a.name.clone())).collect();
-        let current = s.current_agent().map(|a| a.id.clone());
-        group = group.child(
-            Select::options("agent", options)
-                .current(current.as_deref())
-                .open(s.menu == Some(Menu::Agent))
-                .control_size(ControlSize::Small)
-                .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Agent))
-                .on_close(|s: &mut Pim| s.menu = None)
-                .on_choose(|s: &mut Pim, id: &str, _| {
-                    s.set_new_chat_agent(id.to_string());
-                    s.menu = None;
-                })
-                .build(k, layer)
-                .label("Agent"),
-        );
-    }
-
     let model = s.effective_model();
-    if let Some(model) = &model
-        && !model.thinking_levels.is_empty()
-    {
-        let options: Vec<SelectOption> = model.thinking_levels.iter().map(|l| SelectOption::new(l.clone(), format!("Thinking: {l}"))).collect();
-        let level = s.effective_thinking();
-        group = group.child(
-            Select::options("thinking", options)
-                .current(level.as_deref())
-                .open(s.menu == Some(Menu::Thinking))
-                .control_size(ControlSize::Small)
-                .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Thinking))
-                .on_close(|s: &mut Pim| s.menu = None)
-                .on_choose(|s: &mut Pim, level: &str, _| {
-                    s.pending_thinking = Some(level.to_string());
-                    s.menu = None;
-                })
-                .build(k, layer)
-                .label("Thinking level"),
-        );
-    }
 
     if !s.models.is_empty() {
         let options: Vec<SelectOption> = s.models.iter().map(|m| SelectOption::new(format!("{}|{}", m.provider, m.id), m.display_name().to_string())).collect();
         let current = model.as_ref().map(|m| format!("{}|{}", m.provider, m.id));
-        group = group.child(
-            Select::options("model", options)
+        let (prov, mid, title) =
+            model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str(), m.display_name().to_string())).unwrap_or(("", "", "Model".to_string()));
+        let trigger = row()
+            .key("model-trigger")
+            .size(30.0, 30.0)
+            .center()
+            .role("button")
+            .label(format!("Model: {title}"))
+            .help(title)
+            .focusable(true)
+            .hover_fill(t.secondary)
+            .child(crate::icons::model_logo_el(prov, mid, 16.0, t.foreground))
+            .on_press(|s: &mut Pim| s.toggle_menu(Menu::Model));
+        // Keep the kit Select popup wired for choosing options when Menu::Model is open.
+        if s.menu == Some(Menu::Model) {
+            let popup = Select::options("model", options)
                 .current(current.as_deref())
-                .open(s.menu == Some(Menu::Model))
+                .open(true)
                 .control_size(ControlSize::Small)
                 .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Model))
                 .on_close(|s: &mut Pim| s.menu = None)
@@ -234,8 +229,48 @@ fn pickers(s: &Pim, k: &Kit, layer: &mut Vec<El>, is_new_chat: bool) -> El {
                     s.menu = None;
                 })
                 .build(k, layer)
-                .label("Model"),
-        );
+                .label("Model");
+            group = group.child(popup);
+        } else {
+            group = group.child(trigger);
+        }
     }
+
+    if let Some(model) = &model
+        && !model.thinking_levels.is_empty()
+    {
+        let options: Vec<SelectOption> = model.thinking_levels.iter().map(|l| SelectOption::new(l.clone(), format!("Thinking: {l}"))).collect();
+        let level = s.effective_thinking();
+        let lvl_str = level.as_deref().unwrap_or("off");
+        let trigger = row()
+            .key("thinking-trigger")
+            .size(30.0, 30.0)
+            .center()
+            .role("button")
+            .label(format!("Thinking level: {lvl_str}"))
+            .help(format!("Thinking: {lvl_str}"))
+            .focusable(true)
+            .hover_fill(t.secondary)
+            .child(crate::icons::thinking_brain_el(level.as_deref(), 16.0, t.foreground))
+            .on_press(|s: &mut Pim| s.toggle_menu(Menu::Thinking));
+        if s.menu == Some(Menu::Thinking) {
+            let popup = Select::options("thinking", options)
+                .current(level.as_deref())
+                .open(true)
+                .control_size(ControlSize::Small)
+                .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Thinking))
+                .on_close(|s: &mut Pim| s.menu = None)
+                .on_choose(|s: &mut Pim, level: &str, _| {
+                    s.pending_thinking = Some(level.to_string());
+                    s.menu = None;
+                })
+                .build(k, layer)
+                .label("Thinking level");
+            group = group.child(popup);
+        } else {
+            group = group.child(trigger);
+        }
+    }
+
     group
 }

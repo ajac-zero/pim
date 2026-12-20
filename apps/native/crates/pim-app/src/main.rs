@@ -59,6 +59,7 @@ fn main() {
     rune::set_app_id("dev.pim.native");
     let mut app = App::new_with(app::spec(), || unreachable!("replaced below"))
         .color_scheme(scheme)
+        .transparent(true)
         // Where a Mac's Outpost lives: closing the window hides it, and `window_closed` quits unless it keeps this computer connected.
         .on_close(|s, tx| s.window_closed(tx))
         .on_focus(|s, focused, _| s.focused = focused)

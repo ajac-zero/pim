@@ -339,7 +339,7 @@ fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_with_sidebar
     h.until("the transcript", |s| s.chat.as_ref().is_some_and(|c| c.id == "c1" && c.messages.len() == 5));
     h.frames(3);
     assert!(h.has("user-1") && h.has("assistant-4") && h.has("activity-activity:4"));
-    assert!(h.has("reply-msg-4") && h.has("retry-msg-4") && h.has("compact-msg-4") && h.has("cost-msg-4"));
+    assert!(!h.has("reply-msg-4") && h.has("retry-msg-4") && h.has("compact-msg-4") && h.has("cost-msg-4"));
     assert!(h.has("composer"), "persistent bottom composer is always visible in chat");
     assert!(h.has("tab-bar"), "horizontal Liquid Glass tab bar is present");
 }

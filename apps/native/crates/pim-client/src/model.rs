@@ -5,6 +5,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::pages::*;
+
 // ---- account ----
 
 /// Who the token belongs to, from `GET /api/account` (either of the shapes the server has answered with).
@@ -206,6 +208,12 @@ pub enum MessagePart {
     Image {
         #[serde(default, rename = "mimeType")]
         mime_type: Option<String>,
+        /// Where Pim keeps a sent picture (`/api/images/…`).
+        #[serde(default)]
+        url: Option<String>,
+        /// A picture not yet sent is inline, in base64.
+        #[serde(default)]
+        data: Option<String>,
     },
     #[serde(other)]
     Other,
@@ -318,6 +326,8 @@ pub struct Agent {
     pub role: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub instructions: String,
     #[serde(default)]
     pub model: Option<ModelRef>,
     #[serde(default)]

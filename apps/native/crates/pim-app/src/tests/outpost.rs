@@ -554,3 +554,57 @@ fn a_computer_another_one_took_the_token_from_stops_and_says_so_and_a_removed_on
     c.h.frames(2);
     assert!(c.h.rt.accessibility_json().to_string().contains("no longer accepts"));
 }
+
+#[test]
+fn the_command_palette_pauses_resumes_reconnects_and_stops_the_outpost_and_opens_its_page() {
+    let mut c = boot(Start { paired: true, ..Start::default() });
+    let conn = c.ws.accept();
+    conn.until("hello", |f| f["type"] == "hello");
+    c.h.until("online", |s| s.outpost.badge().0 == "Online");
+
+    c.h.chord('k');
+    c.h.type_text("pause out");
+    assert_eq!(c.h.rt.state.palette_results()[0].label, "Pause Outpost");
+    assert!(!c.h.rt.state.palette_results().iter().any(|e| e.label == "Resume Outpost"), "only what makes sense now is offered");
+    c.h.press(Key::Enter);
+    conn.until("the pause", |f| f["type"] == "capabilities_update" && f["availability"] == "paused");
+    c.h.until("paused", |s| s.outpost.badge().0 == "Paused");
+
+    c.h.chord('k');
+    c.h.type_text("resume");
+    assert_eq!(c.h.rt.state.palette_results()[0].label, "Resume Outpost");
+    c.h.press(Key::Enter);
+    conn.until("the resume", |f| f["type"] == "capabilities_update" && f["availability"] == "online");
+    c.h.until("online again", |s| s.outpost.badge().0 == "Online");
+
+    // A task running, stopped from the palette.
+    conn.send(json!({ "type": "call", "id": "long", "op": "exec", "args": { "command": "sleep 60", "agent": "claude" } }));
+    c.h.until("the task", |s| s.outpost.snap.as_ref().is_some_and(|snap| !snap.tasks.is_empty()));
+    c.h.chord('k');
+    c.h.type_text("stop active");
+    c.h.press(Key::Enter);
+    assert_eq!(conn.until("the stopped call", |f| f["type"] == "reply" && f["id"] == "long")["error"]["code"], "ECANCELED");
+
+    // Reconnect opens a new connection; Open Outpost goes to the page.
+    c.h.chord('k');
+    c.h.type_text("reconnect");
+    c.h.press(Key::Enter);
+    let again = c.ws.accept();
+    again.until("hello", |f| f["type"] == "hello");
+    c.h.chord('k');
+    c.h.type_text("open outpost");
+    c.h.press(Key::Enter);
+    assert_eq!(c.h.rt.state.nav, Nav::Outpost);
+}
+
+#[test]
+fn an_unpaired_computer_has_no_outpost_commands_but_still_a_way_to_its_page() {
+    let mut c = boot(Start::default());
+    let labels: Vec<String> = c.h.rt.state.palette_entries().into_iter().map(|e| e.label).collect();
+    assert!(labels.contains(&"Open Outpost".to_string()));
+    assert!(!labels.iter().any(|l| l.contains("Pause") || l.contains("Reconnect") || l.contains("Stop Active")), "{labels:?}");
+    c.h.chord('k');
+    c.h.type_text("open outpost");
+    c.h.press(Key::Enter);
+    assert_eq!(c.h.rt.state.nav, Nav::Outpost);
+}

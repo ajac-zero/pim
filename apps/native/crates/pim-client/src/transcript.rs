@@ -251,6 +251,13 @@ impl Step {
     }
 }
 
+/// A picture in a message: kept by Pim at an address, or still inline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    Url(String),
+    Inline { mime: String, data: String },
+}
+
 /// A line of the transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -258,32 +265,25 @@ pub enum Item {
         id: String,
         text: String,
         images: usize,
+        /// The pictures sent with it, to draw.
+        sources: Vec<ImageSource>,
         timestamp: i64,
     },
     /// What Pim or another agent told the agent, shown as a muted line.
-    System {
-        id: String,
-        text: String,
-    },
+    System { id: String, text: String },
     /// The agent's work before a message: shown as "Worked for 42s" once done, a growing list while it works.
-    Activity {
-        id: String,
-        steps: Vec<Step>,
-        running: bool,
-        seconds: Option<i64>,
-    },
+    Activity { id: String, steps: Vec<Step>, running: bool, seconds: Option<i64> },
     Assistant {
         id: String,
+        /// The message's text as written, for Copy.
+        text: String,
         blocks: Vec<Block>,
         error: Option<String>,
         streaming: bool,
         timestamp: i64,
     },
     /// A message waiting behind the run.
-    Queued {
-        id: i64,
-        text: String,
-    },
+    Queued { id: i64, text: String },
 }
 
 const REPLY_REMINDER: &str = "[Reply required]";
@@ -415,12 +415,23 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
+                let sources: Vec<ImageSource> = message
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        MessagePart::Image { url: Some(url), .. } => Some(ImageSource::Url(url.clone())),
+                        MessagePart::Image { data: Some(data), mime_type, .. } => {
+                            Some(ImageSource::Inline { mime: mime_type.clone().unwrap_or_default(), data: data.clone() })
+                        }
+                        _ => None,
+                    })
+                    .collect();
                 let images = message.parts.iter().filter(|p| matches!(p, MessagePart::Image { .. })).count();
                 if message.steer_queued {
                     continue;
                 }
                 match classify_user_text(&text) {
-                    UserText::Person(text) => items.push(Item::User { id: message.id.clone(), text, images, timestamp: message.timestamp }),
+                    UserText::Person(text) => items.push(Item::User { id: message.id.clone(), text, images, sources, timestamp: message.timestamp }),
                     UserText::Notice(text) => items.push(Item::System { id: message.id.clone(), text }),
                     UserText::Hidden => {}
                 }
@@ -451,6 +462,7 @@ pub fn build_transcript(messages: &[Message], writing: Option<&Message>, queue: 
                     flush(&mut items, &mut steps, &mut first_at, last_at, false, &message.id);
                     items.push(Item::Assistant {
                         id: message.id.clone(),
+                        text: text.clone(),
                         blocks: split_blocks(&text),
                         error: message.error.clone(),
                         streaming,

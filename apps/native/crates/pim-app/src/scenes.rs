@@ -27,11 +27,11 @@ pub fn sidebar_json() -> serde_json::Value {
     json!({
         "sessions": [
             { "chatId": "c1", "title": "Plan the Lisbon trip", "busy": true, "unread": false, "updatedAt": minutes(1),
-              "summary": { "agent": agent("ag1", "Ada"), "done": false, "createdAt": minutes(60), "thinkingLevel": "high" } },
+              "summary": { "agent": agent("ag1", "Ada"), "done": false, "createdAt": minutes(60), "thinkingLevel": "high", "tags": ["work"] } },
             { "chatId": "c2", "title": "Quarterly numbers", "busy": false, "unread": true, "updatedAt": minutes(14),
-              "summary": { "agent": agent("ag2", "Bo"), "done": false, "createdAt": minutes(300) } },
+              "summary": { "agent": agent("ag2", "Bo"), "done": false, "createdAt": minutes(300), "tags": ["ideas"] } },
             { "chatId": "c3", "title": "Fix the login redirect loop", "busy": false, "unread": false, "updatedAt": minutes(180),
-              "summary": { "agent": agent("ag1", "Ada"), "done": false, "createdAt": minutes(400) } },
+              "summary": { "agent": agent("ag1", "Ada"), "done": false, "createdAt": minutes(400), "tags": ["work", "ideas"] } },
             { "chatId": "c4", "title": null, "busy": false, "unread": false, "updatedAt": minutes(2880),
               "summary": { "agent": agent("ag3", "Cy"), "done": false, "createdAt": minutes(3000) } },
             { "chatId": "c5", "title": "Wedding playlist", "busy": false, "unread": false, "updatedAt": minutes(10080),
@@ -280,6 +280,67 @@ pub fn threads() -> Vec<CodingThread> {
     .unwrap()
 }
 
+pub fn approvals() -> Vec<Approval> {
+    serde_json::from_value(json!([
+        { "id": "a1", "session": "c1", "action": "http_request", "tool": "http_request", "summary": "http_request — method: GET, url: https://flights.example.com/search?to=LIS", "status": "pending", "createdAt": minutes(1) },
+        { "id": "a2", "session": "c2", "action": "send_email", "tool": null, "summary": "send_email — to: bo@example.com", "status": "pending", "createdAt": minutes(2) }
+    ]))
+    .unwrap()
+}
+
+pub fn notifications() -> Vec<Notification> {
+    serde_json::from_value(json!([
+        { "id": "n1", "kind": "mention", "session": "c2", "title": "Bo mentioned you", "body": "The quarterly numbers are ready for review.", "createdAt": minutes(14), "readAt": null },
+        { "id": "n2", "kind": "scheduled", "session": null, "title": "Morning brief", "body": "Three things need your attention today.", "createdAt": minutes(300), "readAt": null },
+        { "id": "n3", "kind": "general", "session": null, "title": "Welcome to Pim", "body": "Ask an agent anything.", "createdAt": minutes(9000), "readAt": minutes(8000) }
+    ]))
+    .unwrap()
+}
+
+pub fn triggers() -> Vec<Trigger> {
+    serde_json::from_value(json!([
+        { "id": "t1", "revision": 7, "lifecycle": "enabled", "health": "healthy", "label": "Morning brief", "instruction": "Summarise my day", "source": { "kind": "time", "schedule": "cron", "expression": "0 9 * * *" },
+          "schedule": { "nextFiringAt": NOW + 3 * 3_600_000, "nextCheckAt": null } },
+        { "id": "t2", "revision": 2, "lifecycle": "paused", "health": "unknown", "label": "Inbox watch", "instruction": "Tell me about new mail", "source": { "kind": "connector_event", "connectorId": "gmail", "event": "new mail" }, "schedule": null },
+        { "id": "t3", "revision": 1, "lifecycle": "enabled", "health": "waiting_computer", "label": "Watch the downloads folder", "instruction": "File what arrives", "source": { "kind": "file", "path": "/workspace/in" }, "schedule": null }
+    ]))
+    .unwrap()
+}
+
+pub fn memories() -> Vec<MemoryEntry> {
+    serde_json::from_value(json!([
+        { "id": 4, "date": "2026-12-01", "text": "Drinks black tea, no sugar.", "scope": "private" },
+        { "id": 5, "date": "2026-12-02", "text": "Prefers window seats on flights and travels light.", "scope": "trips" }
+    ]))
+    .unwrap()
+}
+
+/// A coding thread open: what it is, what it changed, how its checks went, and what it said.
+pub fn coding_thread(s: &mut Pim) {
+    use crate::hub::loaded;
+    signed_in(s);
+    s.nav = Nav::Coding;
+    s.coding = loaded(threads());
+    s.coding_ui.selected = Some("t1".into());
+    s.coding_ui.detail = loaded(
+        serde_json::from_value(json!({ "id": "t1", "task": "Fix the login redirect loop", "state": "running", "repo": { "url": "https://github.com/ajac-zero/pim.git", "ref": "main", "branch": "pim/fix-login" },
+            "harness": "amp", "spentUsd": 0.42, "budgetUsd": 5.0, "pullRequest": { "url": "https://github.com/ajac-zero/pim/pull/12", "number": 12 } }))
+        .unwrap(),
+    );
+    s.coding_ui.diff = loaded(CodingDiff {
+        diff: "diff --git a/src/auth.ts b/src/auth.ts\n@@ -1,2 +1,3 @@\n-old\n+new\n+newer\ndiff --git a/README.md b/README.md\n@@ -1 +1 @@\n-a\n+b\n".into(),
+        truncated: false,
+    });
+    s.coding_ui.checks = loaded(serde_json::from_value(json!([{ "command": "pnpm test", "exitCode": 0 }, { "command": "pnpm lint", "exitCode": 1 }])).unwrap());
+    s.coding_ui.transcript = loaded(
+        serde_json::from_value(json!([
+            { "id": "1", "role": "user", "parts": [{ "type": "text", "text": "Fix the redirect loop after sign-in." }], "timestamp": 1 },
+            { "id": "2", "role": "assistant", "parts": [{ "type": "text", "text": "The loop comes from the **session middleware**: it redirects before the cookie is set." }], "timestamp": 2 }
+        ]))
+        .unwrap(),
+    );
+}
+
 pub fn light(s: &mut Pim) {
     s.prefs.appearance = Appearance::Light;
 }
@@ -288,6 +349,53 @@ pub fn light(s: &mut Pim) {
 type Scene = (&'static str, fn(&mut Pim));
 
 pub const SCENES: &[Scene] = &[
+    ("approvals", |s| {
+        open_chat(s, false);
+        s.approvals = crate::hub::loaded(approvals());
+    }),
+    ("palette", |s| {
+        open_chat(s, false);
+        s.open_palette();
+        s.palette.as_mut().unwrap().input.replace_text("p");
+    }),
+    ("palette-light", |s| {
+        open_chat(s, false);
+        light(s);
+        s.open_palette();
+    }),
+    ("coding-thread", coding_thread),
+    ("agents", |s| {
+        signed_in(s);
+        s.nav = Nav::Agents;
+        s.edit_agent(Some("ag1"));
+    }),
+    ("triggers", |s| {
+        signed_in(s);
+        s.nav = Nav::Triggers;
+        s.triggers.list = crate::hub::loaded(triggers());
+        s.triggers.selected = Some("t1".into());
+        s.triggers.runs.insert(
+            "t1".into(),
+            crate::hub::loaded(serde_json::from_value(json!([{ "id": "r1", "state": "completed", "dueAt": minutes(1000), "chatId": "c3" }, { "id": "r2", "state": "failed", "dueAt": minutes(2440) }])).unwrap()),
+        );
+    }),
+    ("memory", |s| {
+        signed_in(s);
+        s.nav = Nav::Memory;
+        s.memory.summary = crate::hub::loaded(MemorySummary {
+            count: 2,
+            scopes: vec![
+                MemoryScope { key: "private".into(), kind: "private".into(), name: None, count: 1 },
+                MemoryScope { key: "trips".into(), kind: "named".into(), name: Some("Trips".into()), count: 1 },
+            ],
+        });
+        s.memory.entries = crate::hub::loaded(memories());
+    }),
+    ("notifications", |s| {
+        signed_in(s);
+        s.nav = Nav::Notifications;
+        s.notifications = crate::hub::loaded(notifications());
+    }),
     ("auth", |s| s.phase = Phase::SignedOut),
     ("auth-error", |s| {
         s.phase = Phase::SignedOut;

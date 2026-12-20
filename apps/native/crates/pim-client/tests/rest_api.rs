@@ -313,3 +313,196 @@ fn an_answer_that_is_not_json_is_a_decode_error_naming_the_route() {
     let Err(Error::Decode(message)) = c.agents() else { panic!() };
     assert!(message.starts_with("/api/agents:"), "{message}");
 }
+
+// ---- the pages beyond chats ----
+
+#[test]
+fn approvals_are_listed_by_status_and_decided_with_the_verb_in_the_path() {
+    let (c, t) = client(vec![ok(json!({ "approvals": [
+        { "id": "a1", "session": "c1", "action": "http_request", "tool": "http_request", "summary": "http_request — url: https://x.test", "status": "pending", "createdAt": 5 },
+        { "id": "a2", "session": null, "action": "note", "summary": "note", "status": "denied", "createdAt": 4 }
+    ] }))]);
+    let list = c.approvals(Some("pending")).unwrap();
+    assert_eq!(only(&t).url, "https://pim.example.com/api/approvals?status=pending");
+    assert_eq!((list.len(), list[0].is_pending(), list[1].is_pending(), list[1].session.clone()), (2, true, false, None));
+
+    let decided = json!({ "id": "a1", "status": "approved", "action": "http_request", "summary": "x" });
+    let (c, t) = client(vec![ok(decided.clone()), ok(decided)]);
+    assert!(!c.decide_approval("a1", true, false, None).unwrap().is_pending());
+    c.decide_approval("a/1", false, true, Some("Allow once")).unwrap();
+    let requests = t.requests.lock().unwrap();
+    assert_eq!((requests[0].method, requests[0].url.as_str()), (Method::Post, "https://pim.example.com/api/approvals/a1/approve"));
+    assert_eq!(body(&requests[0]), json!({}), "a plain decision remembers nothing");
+    assert_eq!(requests[1].url, "https://pim.example.com/api/approvals/a%2F1/deny");
+    assert_eq!(body(&requests[1]), json!({ "always": true, "choice": "Allow once" }));
+}
+
+#[test]
+fn notifications_are_listed_and_marked_read() {
+    let (c, t) = client(vec![
+        ok(json!({ "notifications": [
+        { "id": "n1", "kind": "mention", "session": "c1", "title": "Ada", "body": "Look", "createdAt": 9, "readAt": null },
+        { "id": "n2", "kind": "general", "session": null, "title": "Hi", "body": "", "createdAt": 8, "readAt": 10 }
+    ] })),
+        HttpResponse { status: 204, headers: vec![], body: vec![] },
+    ]);
+    let list = c.notifications().unwrap();
+    assert_eq!((list[0].unread(), list[1].unread()), (true, false));
+    c.mark_notification_read("n1").unwrap();
+    let requests = t.requests.lock().unwrap();
+    assert_eq!((requests[1].method, requests[1].url.as_str()), (Method::Post, "https://pim.example.com/api/notifications/n1/read"));
+}
+
+#[test]
+fn triggers_change_only_the_revision_the_person_saw() {
+    let page = json!({ "triggers": [{ "id": "t1", "revision": 7, "lifecycle": "enabled", "label": "Morning", "source": { "kind": "time", "schedule": "cron", "expression": "0 9 * * *" },
+        "schedule": { "nextFiringAt": 1_800_000_000_000i64, "nextCheckAt": null } }], "nextCursor": null });
+    let none = || HttpResponse { status: 204, headers: vec![], body: vec![] };
+    let (c, t) = client(vec![
+        ok(page),
+        none(),
+        none(),
+        none(),
+        ok(json!({ "runs": [{ "id": "r1", "state": "completed", "dueAt": 5, "chatId": "c9" }], "nextCursor": null })),
+    ]);
+    let triggers = c.triggers(None).unwrap().triggers;
+    assert_eq!((triggers[0].revision, triggers[0].next_run_at()), (7, Some(1_800_000_000_000)));
+    c.pause_trigger("t1", 7).unwrap();
+    c.resume_trigger("t1", 8).unwrap();
+    c.delete_trigger("t1", 9).unwrap();
+    let runs = c.trigger_runs("t1").unwrap();
+    assert_eq!(runs[0].chat_id.as_deref(), Some("c9"));
+    let requests = t.requests.lock().unwrap();
+    assert_eq!(requests[0].url, "https://pim.example.com/api/triggers?limit=50");
+    let sent: Vec<(Method, &str, Option<&str>)> = requests[1..4].iter().map(|r| (r.method, r.url.rsplit('/').next().unwrap(), r.header("if-match"))).collect();
+    assert_eq!(sent, vec![(Method::Post, "pause", Some("\"7\"")), (Method::Post, "resume", Some("\"8\"")), (Method::Delete, "t1", Some("\"9\""))]);
+}
+
+#[test]
+fn a_memory_search_is_sent_as_the_text_typed_not_as_a_pattern() {
+    let (c, t) = client(vec![ok(json!({ "entries": [{ "id": 4, "date": "2026-12-01", "text": "Tea (black)", "scope": "private" }] }))]);
+    let entries = c.memory_log(Some("private"), Some(" a.b(c) ")).unwrap();
+    assert_eq!(only(&t).url, "https://pim.example.com/api/memory/log?limit=100&scope=private&q=a%5C.b%5C%28c%5C%29");
+    assert_eq!(entries[0].id_text(), "4");
+}
+
+#[test]
+fn queued_messages_retry_and_tags_use_the_web_apps_routes() {
+    let none = || HttpResponse { status: 204, headers: vec![], body: vec![] };
+    let (c, t) = client(vec![none(), none(), none(), none()]);
+    c.retry("c1").unwrap();
+    c.steer_queued("c1", 4).unwrap();
+    c.cancel_queued("c1", 4).unwrap();
+    c.set_tags("c1", &["work".to_string(), "ideas".to_string()]).unwrap();
+    let requests = t.requests.lock().unwrap();
+    let seen: Vec<(Method, String)> = requests.iter().map(|r| (r.method, r.url.replace("https://pim.example.com", ""))).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (Method::Post, "/api/sessions/c1/retry".to_string()),
+            (Method::Post, "/api/sessions/c1/queue/4/steer".to_string()),
+            (Method::Delete, "/api/sessions/c1/queue/4".to_string()),
+            (Method::Put, "/api/sessions/c1/tags".to_string()),
+        ]
+    );
+    assert_eq!(body(&requests[3]), json!({ "tags": ["work", "ideas"] }));
+}
+
+#[test]
+fn agents_are_made_edited_and_given_a_model() {
+    let agent = json!({ "id": "ag9", "name": "Eve", "role": "Editor", "instructions": "Be brief" });
+    let none = HttpResponse { status: 204, headers: vec![], body: vec![] };
+    let (c, t) = client(vec![HttpResponse::json(201, &agent), ok(agent.clone()), none]);
+    assert_eq!(c.create_agent("Eve", "", "", "Be brief").unwrap().instructions, "Be brief");
+    c.update_agent("ag9", "Eve", "Editor", "Be brief").unwrap();
+    c.set_agent_model("ag9", Some(&ModelRef { provider: "own:gw".into(), id: "small".into() })).unwrap();
+    let requests = t.requests.lock().unwrap();
+    assert_eq!(body(&requests[0]), json!({ "name": "Eve", "description": "", "instructions": "Be brief", "apps": [] }), "no role is sent when none was given");
+    assert_eq!(body(&requests[1]), json!({ "name": "Eve", "instructions": "Be brief", "role": "Editor" }));
+    assert_eq!((requests[2].method, requests[2].url.as_str()), (Method::Put, "https://pim.example.com/api/agents/ag9/model"));
+    assert_eq!(body(&requests[2]), json!({ "provider": "own:gw", "id": "small" }));
+}
+
+#[test]
+fn coding_threads_are_read_steered_stopped_and_started() {
+    let detail = json!({ "id": "t1", "task": "Fix it", "state": "running", "repo": { "url": "https://github.com/a/b.git", "ref": "main", "branch": "pim/fix" }, "harness": "amp",
+        "pullRequest": { "url": "https://github.com/a/b/pull/3", "number": 3 }, "checkpoint": { "sha": "abc", "message": "wip" }, "spentUsd": 0.5, "unread": true });
+    let diff = "diff --git a/x.rs b/x.rs\n@@ -1 +1 @@\n-a\n+b\n";
+    let none = || HttpResponse { status: 204, headers: vec![], body: vec![] };
+    let (c, t) = client(vec![
+        ok(detail),
+        ok(json!({ "messages": [{ "id": "1", "role": "assistant", "parts": [{ "type": "text", "text": "hi" }], "timestamp": 1 }] })),
+        ok(json!({ "diff": diff, "truncated": false })),
+        ok(json!({ "runs": [{ "command": "cargo test", "exitCode": 0, "timedOut": false }, { "command": "cargo clippy", "exitCode": 1 }] })),
+        none(),
+        none(),
+        HttpResponse::json(201, &json!({ "id": "t2" })),
+    ]);
+    let thread = c.coding_thread("t1").unwrap();
+    assert_eq!(
+        (thread.is_active(), thread.repo_name(), thread.pull_request.as_ref().map(|p| p.number), thread.repo.branch.as_str()),
+        (true, "b".to_string(), Some(3), "pim/fix")
+    );
+    assert_eq!(c.coding_transcript("t1").unwrap()[0].text(), "hi");
+    assert_eq!(c.coding_diff("t1").unwrap().files()[0].path, "x.rs");
+    let checks = c.coding_checks("t1").unwrap();
+    assert_eq!((checks[0].passed(), checks[1].passed()), (true, false));
+    c.steer_coding("t1", "use tabs", true).unwrap();
+    c.abort_coding("t1").unwrap();
+    let form =
+        StartCoding { repo: "https://github.com/a/b".into(), task: "Fix".into(), harness: "pi".into(), provider: "own:gw".into(), model: "small".into() };
+    assert_eq!(c.start_coding(&form).unwrap().id, "t2");
+    let requests = t.requests.lock().unwrap();
+    assert_eq!(body(&requests[4])["text"], "use tabs");
+    assert_eq!(body(&requests[4])["interrupt"], true);
+    assert_eq!(requests[5].url, "https://pim.example.com/api/coding/threads/t1/abort");
+    let started = body(&requests[6]);
+    assert_eq!(
+        (started["profile"].clone(), started.get("harness")),
+        (json!({ "providerId": "own:gw", "model": "small" }), None),
+        "a Pi thread names no harness"
+    );
+}
+
+#[test]
+fn a_coding_form_that_cannot_be_sent_is_never_sent() {
+    let (c, t) = client(vec![]);
+    let form = StartCoding { repo: "nope".into(), task: "x".into(), harness: "pi".into(), provider: String::new(), model: String::new() };
+    assert!(matches!(c.start_coding(&form), Err(Error::Config(_))));
+    assert!(t.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn files_are_deleted_made_into_folders_and_searched_nearest_first() {
+    let listing = |entries: Value| ok(json!({ "path": "x", "entries": entries }));
+    let none = HttpResponse { status: 204, headers: vec![], body: vec![] };
+    let (c, t) = client(vec![none, ok(json!({ "path": "/workspace/new/.keep", "sha256": "a".repeat(64), "size": 0 }))]);
+    c.delete_file("/workspace/old dir").unwrap();
+    c.create_folder("/workspace/new/").unwrap();
+    {
+        let requests = t.requests.lock().unwrap();
+        assert_eq!((requests[0].method, requests[0].url.as_str()), (Method::Delete, "https://pim.example.com/api/files?path=%2Fworkspace%2Fold%20dir"));
+        assert_eq!(requests[1].url, "https://pim.example.com/api/files/content?path=%2Fworkspace%2Fnew%2F.keep");
+        assert_eq!(requests[1].header("if-none-match"), Some("*"), "making a folder never overwrites a file");
+    }
+    let (c, t) = client(vec![
+        listing(json!([
+            { "name": "Budget.csv", "path": "/workspace/Budget.csv", "type": "file", "size": 1, "updatedAt": "" },
+            { "name": "docs", "path": "/workspace/docs", "type": "directory", "size": 0, "updatedAt": "" },
+            { "name": ".keep", "path": "/workspace/.keep", "type": "file", "size": 0, "updatedAt": "" }
+        ])),
+        listing(json!([{ "name": "budget-2026.md", "path": "/workspace/docs/budget-2026.md", "type": "file", "size": 1, "updatedAt": "" }])),
+    ]);
+    let found: Vec<String> = c.search_files("/workspace", "BUDGET").unwrap().into_iter().map(|e| e.path).collect();
+    assert_eq!(found, vec!["/workspace/Budget.csv", "/workspace/docs/budget-2026.md"]);
+    assert_eq!(t.requests.lock().unwrap().len(), 2, "one listing a folder");
+}
+
+#[test]
+fn file_names_are_checked_before_they_are_made() {
+    use pim_client::api::valid_file_name;
+    assert!(valid_file_name("notes.md") && valid_file_name(" a b "));
+    for bad in ["", "  ", ".", "..", "a/b", ".keep", "x\ny"] {
+        assert!(!valid_file_name(bad), "{bad:?}");
+    }
+}

@@ -31,6 +31,10 @@ icons! {
     CHEVRON_LEFT = r#"<path d="M9.6 4.5L6.1 8L9.6 11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#;
     CLOSE = r#"<path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#;
     WRENCH = r#"<path d="M9.8 3.4C8.5 3.4 7.5 4.4 7.5 5.7C7.5 6.1 7.6 6.4 7.7 6.7L3.4 11C3 11.4 3 12.1 3.4 12.5C3.8 12.9 4.5 12.9 4.9 12.5L9.3 8.2C9.6 8.3 9.9 8.3 10.2 8.3C11.5 8.3 12.5 7.3 12.5 6C12.5 5.7 12.4 5.4 12.3 5.1L10.9 6.5L9.5 5.1L10.9 3.7C10.5 3.5 10.2 3.4 9.8 3.4Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#;
+    BELL = r#"<path d="M4.2 11V7.4C4.2 5.5 5.8 3.9 8 3.9C10.2 3.9 11.8 5.5 11.8 7.4V11L12.8 12H3.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M6.8 13.6H9.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#;
+    CLOCK = r#"<circle cx="8" cy="8" r="5.2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 5V8.2L10 9.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#;
+    BOOK = r#"<path d="M3.2 3.6C3.2 3.2 3.5 2.9 3.9 2.9H12.8V11.6H4.6C3.8 11.6 3.2 12.2 3.2 13V3.6Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M3.2 13C3.2 13.4 3.5 13.7 3.9 13.7H12.8V11.6" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#;
+    PERSON = r#"<circle cx="8" cy="5.6" r="2.4" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M3.4 13C3.7 10.8 5.6 9.4 8 9.4C10.4 9.4 12.3 10.8 12.6 13" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#;
     SPARK = r#"<path d="M8 2.8L9.2 6.8L13.2 8L9.2 9.2L8 13.2L6.8 9.2L2.8 8L6.8 6.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#;
 }
 
@@ -166,9 +170,30 @@ pub fn ago(now_ms: i64, at_ms: i64) -> String {
     }
 }
 
+/// How far ahead, in the few characters a row has: `now`, `in 5m`, `in 3h`, `in 2d`; a time already past is `due`.
+pub fn ahead(now_ms: i64, at_ms: i64) -> String {
+    let seconds = (at_ms - now_ms) / 1000;
+    match seconds {
+        i64::MIN..=0 => "due".into(),
+        1..=59 => "in <1m".into(),
+        60..=3599 => format!("in {}m", seconds / 60),
+        3600..=86_399 => format!("in {}h", seconds / 3600),
+        _ => format!("in {}d", seconds / 86_400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_ahead_is_as_short_as_a_row_needs() {
+        assert_eq!(ahead(1_000_000, 1_000_000 - 5), "due");
+        assert_eq!(ahead(1_000_000, 1_000_000 + 30_000), "in <1m");
+        assert_eq!(ahead(1_000_000, 1_000_000 + 5 * 60_000), "in 5m");
+        assert_eq!(ahead(0, 3 * 3_600_000 + 1), "in 3h");
+        assert_eq!(ahead(0, 2 * 86_400_000), "in 2d");
+    }
 
     #[test]
     fn times_are_as_short_as_a_row_needs() {

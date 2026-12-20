@@ -1,4 +1,4 @@
-//! Window-wide keyboard shortcuts: Cmd (Ctrl elsewhere) with N new chat, K search, `,` settings, B the sidebar.
+//! Window-wide keyboard shortcuts: Cmd (Ctrl elsewhere) with N new chat, K the command palette, F chat search, `,` settings, B the sidebar.
 
 use rune::{KeyEvent, Tx};
 
@@ -12,6 +12,14 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
         s.new_chat(None);
         true
     } else if key.is_command('k') {
+        if s.palette.is_some() {
+            s.close_palette();
+        } else {
+            s.open_palette();
+            tx.focus("palette-input", true);
+        }
+        true
+    } else if key.is_command('f') {
         if !s.sidebar_open {
             s.toggle_sidebar();
         }

@@ -28,7 +28,9 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, _cx: &mut Cx<Pi
     }
     bar = bar.child(spacer());
     if let Some(file) = &s.canvas.file {
-        if file.kind != FileKind2::OpenUi || file.editing {
+        if file.kind == FileKind2::Image {
+            // A picture is only looked at.
+        } else if file.kind != FileKind2::OpenUi || file.editing {
             bar = bar.child(ghost("canvas-mode", if file.editing { "Preview" } else { "Edit" }, t, |s| {
                 if let Some(f) = s.canvas.file.as_mut() {
                     f.editing = !f.editing;
@@ -75,6 +77,7 @@ fn file_view(s: &Pim, file: &OpenFile, t: &Tokens, k: &Kit, layer: &mut Vec<El>)
                 .on_link(|s: &mut Pim, url: &str| s.pending_open = Some(url.to_string()))
                 .render(&chat::markdown_style(t, k)),
             FileKind2::OpenUi => openui(s, file, t, k, layer),
+            FileKind2::Image => chat::image_el(s, &file.path, "canvas-image".to_string(), WIDTH - 32.0, 600.0, t),
             FileKind2::Text => text(file.edit.text.clone()).font(font(14.0, 400.0).mono()).color(t.foreground).wrap().selectable(true),
         }
     });

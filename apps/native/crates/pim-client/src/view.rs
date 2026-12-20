@@ -153,6 +153,11 @@ impl ChatView {
         self.busy || self.writing.is_some()
     }
 
+    /// Whether the last request failed and the chat waits for the person to ask the model again (`POST …/retry`).
+    pub fn can_retry(&self) -> bool {
+        !self.running() && self.messages.last().is_some_and(|m| m.role == Role::Assistant && m.stop_reason.as_deref() == Some("error"))
+    }
+
     /// Older messages, a page at a time.
     pub fn prepend(&mut self, page: &ChatPage) {
         let known: HashSet<String> = self.messages.iter().map(|m| m.id.clone()).collect();

@@ -24,6 +24,13 @@ pub fn poll(s: &mut Pim, now: f64, tx: &mut Tx) -> bool {
         s.open_link(&url, tx);
         changed = true;
     }
+    if let Some(text) = s.pending_copy.take() {
+        tx.copy(text);
+        s.say("Copied");
+        changed = true;
+    }
+    changed |= s.tick_pages(now, tx);
+    s.request_images();
     let before = s.notice.clone();
     s.act_on_ui(tx);
     changed |= before != s.notice;

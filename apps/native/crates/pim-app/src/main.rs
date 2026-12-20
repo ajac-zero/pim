@@ -11,6 +11,7 @@ mod notify;
 mod webview;
 mod outpost;
 mod palette;
+mod pim_openui;
 mod pip;
 mod prefs;
 mod scenes;

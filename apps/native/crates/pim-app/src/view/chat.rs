@@ -824,16 +824,8 @@ pub fn approval_card(s: &Pim, a: &Approval, t: &Tokens) -> El {
 fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     let owned_canvas = key.to_string();
     if s.ui.is_live(key) && s.ui.has(key) {
-        let mut pal = openui_rune::render::Palette::new(t.dark);
-        pal.t.bg = t.background;
-        pal.t.card = t.surface;
-        pal.t.card_border = t.border;
-        pal.t.text = t.foreground;
-        pal.t.text_secondary = t.muted_foreground;
-        pal.t.separator = t.border;
-        pal.kit = k.clone();
-        let (view, modals) = openui_rune::render::render_with::<Pim>(s, 640.0, &pal, &|_, _| None);
-        layer.extend(modals);
+        let _ = layer;
+        let view = crate::pim_openui::render(s, 640.0, t, k);
         return col()
             .key(format!("ui-{key}"))
             .w_full()

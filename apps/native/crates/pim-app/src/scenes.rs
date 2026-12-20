@@ -65,10 +65,10 @@ fn message(id: &str, role: &str, parts: serde_json::Value, at: i64) -> serde_jso
 }
 
 pub const FORM: &str = r#"root = Stack([header, name, plan, go])
-header = TextContent("Where should I start?", "large-heavy")
-name = FormControl("Traveller", Input("name", "Your name"))
-plan = FormControl("Style", Select("style", [SelectItem("relaxed", "Relaxed"), SelectItem("packed", "Packed")]))
-go = Buttons([Button("Plan it", Action([@ToAssistant("Plan my trip")]))])"#;
+header = Title("Where should I start?")
+name = TextInput("name", "Traveller", null, null, false, "Your name")
+plan = Select("style", "Style", ["Relaxed", "Packed"])
+go = Button("Plan it", Action([@ToAssistant("Plan my trip")]))"#;
 
 /// A chat with reasoning steps, a Markdown reply, a ```ui block, per-message cost, and optional streaming answer.
 pub fn chat(streaming: bool) -> ChatView {

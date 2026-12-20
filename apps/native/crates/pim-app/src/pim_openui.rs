@@ -1,0 +1,866 @@
+//! Native Rune renderer for Pim OpenUI v3 catalog (packages/ui-lang/src/catalog.ts).
+//!
+//! Uses openui-lang schema-driven parser/evaluator (openui_rune::Controller loaded with
+//! pim_v3_library.json) for $state, reactive expressions, Query/Mutation, and @ actions,
+//! and draws all 22 Pim v3 components directly in Rune matching Pim Web layout and styling.
+
+use std::collections::HashMap;
+
+use openui_lang::{Element, Plan, Value};
+use openui_rune::{HostState, OpenUiState};
+use rune::{Color, El, col, el as rune_el, row, text, text_input};
+use rune_kit::{Kit, Slider as KitSlider};
+
+use crate::state::Pim;
+use crate::theme::Tokens;
+use crate::widgets::{BODY, font};
+
+/// Render the live Pim v3 OpenUI document tree into a Rune El.
+pub fn render(s: &Pim, max_w: f32, t: &Tokens, k: &Kit) -> El {
+    let ui = s.openui_ref();
+    let Some(root) = ui.controller.tree() else {
+        return rune_el().size(1.0, 1.0);
+    };
+    let mut ctx = Ctx { max_w, t, k, form: None };
+    render_node(root, ui, "root", &mut ctx)
+}
+
+struct Ctx<'a> {
+    max_w: f32,
+    t: &'a Tokens,
+    k: &'a Kit,
+    form: Option<String>,
+}
+
+fn gap_px(el: &Element, default: f32) -> f32 {
+    match prop_str(el, "gap").as_str() {
+        "none" => 0.0,
+        "sm" => 8.0,
+        "md" => 14.0,
+        "lg" => 22.0,
+        _ => default,
+    }
+}
+
+fn eval_value(ui: &OpenUiState, v: &Value) -> Value {
+    match v {
+        Value::Bind(b) => ui.controller.state_value(b),
+        other => other.clone(),
+    }
+}
+
+fn val_to_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => if *b { "true".into() } else { "false".into() },
+        Value::Num(n) => format_num(*n),
+        Value::Str(s) => s.clone(),
+        Value::List(xs) => xs.iter().map(val_to_string).collect::<Vec<_>>().join(", "),
+        _ => String::new(),
+    }
+}
+
+fn format_num(n: f64) -> String {
+    if !n.is_finite() {
+        return "0".into();
+    }
+    if (n - n.round()).abs() < 1e-6 {
+        format!("{}", n.round() as i64)
+    } else {
+        let s = format!("{n:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn prop_str(el: &Element, key: &str) -> String {
+    el.props.get(key).map(val_to_string).unwrap_or_default()
+}
+
+fn prop_eval_str(ui: &OpenUiState, el: &Element, key: &str) -> String {
+    el.props.get(key).map(|v| val_to_string(&eval_value(ui, v))).unwrap_or_default()
+}
+
+fn prop_num(ui: &OpenUiState, el: &Element, key: &str) -> Option<f64> {
+    let v = el.props.get(key)?;
+    match eval_value(ui, v) {
+        Value::Num(n) if n.is_finite() => Some(n),
+        Value::Str(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
+    }
+}
+
+fn prop_bool(ui: &OpenUiState, el: &Element, key: &str) -> Option<bool> {
+    let v = el.props.get(key)?;
+    match eval_value(ui, v) {
+        Value::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn prop_bind(el: &Element, key: &str) -> Option<String> {
+    match el.props.get(key) {
+        Some(Value::Bind(b)) => Some(b.clone()),
+        _ => None,
+    }
+}
+
+fn prop_plan(el: &Element, key: &str) -> Option<Plan> {
+    match el.props.get(key) {
+        Some(Value::Plan(p)) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+fn prop_children<'a>(el: &'a Element, key: &str) -> Vec<&'a Element> {
+    match el.props.get(key) {
+        Some(Value::List(xs)) => xs
+            .iter()
+            .filter_map(|v| match v {
+                Value::Element(e) => Some(e.as_ref()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn prop_str_list(el: &Element, key: &str) -> Vec<String> {
+    match el.props.get(key) {
+        Some(Value::List(xs)) => xs.iter().map(val_to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn sibling_keys(prefix: &str, kids: &[&Element]) -> Vec<String> {
+    let mut occs: HashMap<&str, usize> = HashMap::new();
+    kids.iter()
+        .enumerate()
+        .map(|(i, el)| match el.statement.as_deref() {
+            Some(st) => {
+                let n = occs.entry(st).or_insert(0);
+                let k = format!("{prefix}/{}@{st}#{}", el.name, *n);
+                *n += 1;
+                k
+            }
+            None => format!("{prefix}/{}#{i}", el.name),
+        })
+        .collect()
+}
+
+fn tone_colors(tone: &str, t: &Tokens) -> (Color, Color, Color) {
+    match tone {
+        "good" => (t.success.alpha(0.14), t.success.alpha(0.45), t.success),
+        "bad" => (t.destructive.alpha(0.14), t.destructive.alpha(0.45), t.destructive),
+        "warn" => (t.warning.alpha(0.14), t.warning.alpha(0.45), t.warning),
+        "muted" => (t.surface, t.border, t.muted_foreground),
+        _ => (t.primary.alpha(0.14), t.primary.alpha(0.40), t.foreground),
+    }
+}
+
+fn render_node(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
+    match el.name.as_str() {
+        "Stack" => render_stack(el, ui, key, ctx),
+        "Row" => render_row(el, ui, key, ctx),
+        "Card" => render_card(el, ui, key, ctx),
+        "Tabs" => render_tabs(el, ui, key, ctx),
+        "TabItem" => render_tab_item(el, ui, key, ctx),
+        "Title" => render_title(el, ctx),
+        "Text" => render_text(el, ui, ctx),
+        "Badge" => render_badge(el, ctx),
+        "Callout" => render_callout(el, ctx),
+        "Table" => render_table(el, ui, key, ctx),
+        "TableRow" => render_standalone_row(el, ui, key, ctx),
+        "BarChart" => render_bar_chart(el, ui, key, ctx),
+        "LineChart" => render_line_chart(el, ui, key, ctx),
+        "PieChart" => render_pie_chart(el, ui, key, ctx),
+        "Form" => render_form(el, ui, key, ctx),
+        "TextInput" => render_text_input(el, ui, key, ctx, false),
+        "NumberInput" => render_text_input(el, ui, key, ctx, true),
+        "Select" => render_select(el, ui, key, ctx),
+        "Checkbox" => render_checkbox(el, ui, key, ctx),
+        "Slider" => render_slider(el, ui, key, ctx),
+        "Button" => render_button(el, key, ctx),
+        "AudioClip" => render_audio_clip(el, ctx),
+        other => col()
+            .key(key.to_string())
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(ctx.t.surface)
+            .border(1.0, ctx.t.border)
+            .child(text(format!("Unsupported component: {other}")).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground)),
+    }
+}
+
+fn render_stack(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
+    let kids = prop_children(el, "children");
+    let keys = sibling_keys(key, &kids);
+    let mut c = col().key(key.to_string()).w_full().gap(gap_px(el, 16.0));
+    for (child, ck) in kids.into_iter().zip(keys) {
+        c = c.child(render_node(child, ui, &ck, ctx));
+    }
+    c
+}
+
+fn render_row(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
+    let kids = prop_children(el, "children");
+    let keys = sibling_keys(key, &kids);
+    let mut r = row().key(key.to_string()).w_full().wrap().center_y().gap(gap_px(el, 10.0));
+    for (child, ck) in kids.into_iter().zip(keys) {
+        r = r.child(render_node(child, ui, &ck, ctx));
+    }
+    r
+}
+
+fn render_card(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
+    let title = prop_str(el, "title");
+    let kids = prop_children(el, "children");
+    let keys = sibling_keys(key, &kids);
+    let mut c = col()
+        .key(key.to_string())
+        .w_full()
+        .px(20.0)
+        .py(18.0)
+        .radius(16.0)
+        .gap(14.0)
+        .fill(ctx.t.surface)
+        .border(1.0, ctx.t.border);
+    if !title.is_empty() {
+        c = c.child(text(title).font(font(15.5, 600.0)).color(ctx.t.foreground).wrap());
+    }
+    for (child, ck) in kids.into_iter().zip(keys) {
+        c = c.child(render_node(child, ui, &ck, ctx));
+    }
+    c
+}
+
+fn render_title(el: &Element, ctx: &Ctx) -> El {
+    text(prop_str(el, "text")).font(font(20.0, 600.0)).color(ctx.t.foreground).wrap()
+}
+
+fn render_text(el: &Element, ui: &OpenUiState, ctx: &Ctx) -> El {
+    let s = prop_eval_str(ui, el, "value");
+    text(s).font(ctx.t.body_font(400.0)).color(ctx.t.foreground).wrap()
+}
+
+fn render_badge(el: &Element, ctx: &Ctx) -> El {
+    let label = prop_str(el, "label");
+    let tone = prop_str(el, "tone");
+    let (bg, border, fg) = tone_colors(&tone, ctx.t);
+    row()
+        .px(10.0)
+        .py(4.0)
+        .radius(999.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(text(label).font(ctx.t.meta_font(600.0)).color(fg))
+}
+
+fn render_callout(el: &Element, ctx: &Ctx) -> El {
+    let body = prop_str(el, "text");
+    let tone = prop_str(el, "tone");
+    let (bg, border, fg) = tone_colors(&tone, ctx.t);
+    col()
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .radius(12.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(text(body).font(ctx.t.body_font(400.0)).color(fg).wrap())
+}
+
+fn render_tabs(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
+    let items = prop_children(el, "tabs");
+    if items.is_empty() {
+        return rune_el();
+    }
+    let bind = prop_bind(el, "value");
+    let on_change = prop_plan(el, "onChange");
+    let active = prop_num(ui, el, "value")
+        .or_else(|| ui.tabs.get(key).and_then(|s| s.parse::<f64>().ok()))
+        .unwrap_or(0.0)
+        .round()
+        .clamp(0.0, (items.len() - 1) as f64) as usize;
+
+    let mut bar = row().w_full().gap(6.0).wrap();
+    for (idx, item) in items.iter().enumerate() {
+        let lbl = prop_str(item, "label");
+        let is_active = idx == active;
+        let k_tab = key.to_string();
+        let bd = bind.clone();
+        let plan = on_change.clone();
+        let form = ctx.form.clone();
+        let lbl_act = lbl.clone();
+        let btn = row()
+            .key(format!("{key}/tab-{idx}"))
+            .px(12.0)
+            .py(6.0)
+            .radius(999.0)
+            .fill(if is_active { ctx.t.primary } else { ctx.t.surface })
+            .border(1.0, if is_active { ctx.t.primary } else { ctx.t.border })
+            .role("button")
+            .on_press(move |st: &mut Pim| {
+                st.openui().tabs.insert(k_tab.clone(), idx.to_string());
+                if let Some(b) = &bd {
+                    st.openui().controller.write(b, Value::Num(idx as f64));
+                }
+                if let Some(p) = &plan {
+                    st.openui().controller.act(&lbl_act, form.as_deref(), Some(p));
+                }
+            })
+            .child(
+                text(lbl)
+                    .font(ctx.t.meta_font(600.0))
+                    .color(if is_active { ctx.t.primary_foreground } else { ctx.t.foreground }),
+            );
+        bar = bar.child(btn);
+    }
+
+    let active_item = items[active];
+    let body = render_tab_item(active_item, ui, &format!("{key}/panel-{active}"), ctx);
+    col().key(key.to_string()).w_full().gap(12.0).child(bar).child(body)
+}
+
+fn render_tab_item(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
+    let kids = prop_children(el, "children");
+    let keys = sibling_keys(key, &kids);
+    let mut c = col().key(key.to_string()).w_full().gap(12.0);
+    for (child, ck) in kids.into_iter().zip(keys) {
+        c = c.child(render_node(child, ui, &ck, ctx));
+    }
+    c
+}
+
+fn render_table(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
+    let headers = prop_str_list(el, "headers");
+    let rows = prop_children(el, "rows");
+    let mut box_el = col()
+        .key(key.to_string())
+        .w_full()
+        .radius(16.0)
+        .fill(ctx.t.surface)
+        .border(1.0, ctx.t.border);
+
+    if !headers.is_empty() {
+        let mut hrow = row().w_full().px(18.0).py(12.0).gap(12.0).center_y();
+        for h in &headers {
+            hrow = hrow.child(
+                col().grow(1.0).min_w(0.0).child(text(h.clone()).font(ctx.t.body_font(600.0)).color(ctx.t.foreground).wrap()),
+            );
+        }
+        box_el = box_el.child(hrow);
+    }
+
+    if rows.is_empty() {
+        box_el = box_el.child(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(14.0)
+                .child(text("No rows").font(ctx.t.meta_font(400.0)).color(ctx.t.muted_foreground)),
+        );
+        return box_el;
+    }
+
+    for (r_idx, r_el) in rows.iter().enumerate() {
+        let sep = col().w_full().h(1.0).fill(ctx.t.border);
+        if !headers.is_empty() || r_idx > 0 {
+            box_el = box_el.child(sep);
+        }
+        let cells = match r_el.props.get("cells") {
+            Some(Value::List(xs)) => xs.as_slice(),
+            _ => &[],
+        };
+        let mut r_view = row().key(format!("{key}/row-{r_idx}")).w_full().px(18.0).py(12.0).gap(12.0).center_y();
+        let col_count = headers.len().max(cells.len()).max(1);
+        for c_idx in 0..col_count {
+            let cell_el = match cells.get(c_idx) {
+                Some(Value::Element(child)) => render_node(child, ui, &format!("{key}/r{r_idx}c{c_idx}"), ctx),
+                Some(val) => {
+                    let s = val_to_string(&eval_value(ui, val));
+                    text(s).font(ctx.t.body_font(400.0)).color(ctx.t.foreground).wrap()
+                }
+                None => rune_el(),
+            };
+            r_view = r_view.child(col().grow(1.0).min_w(0.0).child(cell_el));
+        }
+        box_el = box_el.child(r_view);
+    }
+
+    box_el
+}
+
+fn render_standalone_row(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
+    let cells = match el.props.get("cells") {
+        Some(Value::List(xs)) => xs.as_slice(),
+        _ => &[],
+    };
+    let mut r = row().key(key.to_string()).w_full().gap(12.0).center_y();
+    for (i, v) in cells.iter().enumerate() {
+        let cell = match v {
+            Value::Element(child) => render_node(child, ui, &format!("{key}/c{i}"), ctx),
+            other => text(val_to_string(&eval_value(ui, other))).font(ctx.t.body_font(400.0)).color(ctx.t.foreground).wrap(),
+        };
+        r = r.child(col().grow(1.0).min_w(0.0).child(cell));
+    }
+    r
+}
+
+fn render_slider(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
+    let name = prop_str(el, "name");
+    let label_raw = prop_str(el, "label");
+    let label = if label_raw.is_empty() { name.clone() } else { label_raw };
+    let min = prop_num(ui, el, "min").unwrap_or(0.0);
+    let max = prop_num(ui, el, "max").unwrap_or(min + 10.0).max(min + 1e-6);
+    let step = prop_num(ui, el, "step").filter(|s| *s > 0.0).unwrap_or(1.0);
+    let unit = prop_str(el, "unit");
+    let bind = prop_bind(el, "value");
+    let form = ctx.form.clone();
+
+    let cur = if let Some(b) = &bind {
+        match ui.controller.state_value(b) {
+            Value::Num(n) if n.is_finite() => n,
+            _ => prop_num(ui, el, "value").unwrap_or(min),
+        }
+    } else {
+        match ui.controller.field_value(form.as_deref(), &name) {
+            Value::Num(n) if n.is_finite() => n,
+            _ => prop_num(ui, el, "value").unwrap_or(min),
+        }
+    }
+    .clamp(min, max);
+
+    let val_label = if unit.is_empty() {
+        format_num(cur)
+    } else {
+        format!("{} {}", format_num(cur), unit)
+    };
+
+    let nm = name.clone();
+    let bd = bind.clone();
+    let fm = form.clone();
+    let slider = KitSlider::new(format!("{key}/slider"), cur as f32)
+        .range(min as f32..=max as f32)
+        .step(step as f32)
+        .label(label)
+        .fill()
+        .value_text(val_label)
+        .on_change(move |st: &mut Pim, v: f32, _done: bool| {
+            let snapped = if step > 0.0 {
+                let steps = ((v as f64 - min) / step).round();
+                (min + steps * step).clamp(min, max)
+            } else {
+                (v as f64).clamp(min, max)
+            };
+            if let Some(b) = &bd {
+                st.openui().controller.write(b, Value::Num(snapped));
+            }
+            st.openui().controller.set_field(fm.as_deref(), "Slider", &nm, Value::Num(snapped));
+        })
+        .build(ctx.k);
+
+    col().key(key.to_string()).w_full().child(slider)
+}
+
+fn render_text_input(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx, numeric: bool) -> El {
+    let name = prop_str(el, "name");
+    let label = prop_str(el, "label");
+    let placeholder = prop_str(el, "placeholder");
+    let bind = prop_bind(el, "value");
+    let form = ctx.form.clone();
+    let fkey = format!("{}:{}:{}:{}", form.as_deref().unwrap_or(""), if numeric { "NumberInput" } else { "TextInput" }, name, bind.as_deref().unwrap_or(""));
+
+    let seed = if let Some(b) = &bind {
+        val_to_string(&ui.controller.state_value(b))
+    } else {
+        let fv = ui.controller.field_value(form.as_deref(), &name);
+        if !fv.is_null() {
+            val_to_string(&fv)
+        } else {
+            prop_eval_str(ui, el, "value")
+        }
+    };
+
+    let fallback_edit = rune::TextEdit::new(&seed);
+    let edit_ref = ui.edits.get(&fkey).unwrap_or(&fallback_edit);
+    let fk = fkey.clone();
+    let nm = name.clone();
+    let bd = bind.clone();
+    let fm = form.clone();
+    let comp = if numeric { "NumberInput" } else { "TextInput" };
+
+    let ph = if placeholder.is_empty() {
+        if numeric { "0".to_string() } else { String::new() }
+    } else {
+        placeholder
+    };
+    let seed_edit = seed.clone();
+    let fk_sub = fk.clone();
+    let input = text_input(edit_ref, font(BODY, 400.0))
+        .key(key.to_string())
+        .label(if label.is_empty() { name.clone() } else { label.clone() })
+        .placeholder(ph, ctx.t.muted_foreground)
+        .color(ctx.t.foreground)
+        .w_full()
+        .on_edit(move |st: &mut Pim| {
+            st.openui().edits.entry(fk.clone()).or_insert_with(|| rune::TextEdit::new(&seed_edit))
+        })
+        .on_submit(move |st: &mut Pim, _| {
+            let txt = st.openui().edits.get(&fk_sub).map(|e| e.text.clone()).unwrap_or_default();
+            let val = if numeric {
+                txt.trim().parse::<f64>().map(Value::Num).unwrap_or_else(|_| Value::Str(txt.clone()))
+            } else {
+                Value::Str(txt.clone())
+            };
+            if let Some(b) = &bd {
+                st.openui().controller.write(b, val.clone());
+            }
+            st.openui().controller.set_field(fm.as_deref(), comp, &nm, val);
+        });
+
+    let mut c = col().key(format!("{key}/wrap")).w_full().gap(6.0);
+    if !label.is_empty() {
+        c = c.child(text(label).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground));
+    }
+    c.child(
+        row()
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .radius(10.0)
+            .fill(ctx.t.background)
+            .border(1.0, ctx.t.border)
+            .child(input.grow(1.0)),
+    )
+}
+
+fn render_select(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
+    let name = prop_str(el, "name");
+    let label = prop_str(el, "label");
+    let options = prop_str_list(el, "options");
+    let bind = prop_bind(el, "value");
+    let form = ctx.form.clone();
+
+    let cur = if let Some(b) = &bind {
+        val_to_string(&ui.controller.state_value(b))
+    } else {
+        let fv = ui.controller.field_value(form.as_deref(), &name);
+        if !fv.is_null() {
+            val_to_string(&fv)
+        } else {
+            prop_eval_str(ui, el, "value")
+        }
+    };
+
+    let mut pills = row().w_full().wrap().gap(8.0);
+    for (idx, opt) in options.iter().enumerate() {
+        let selected = opt == &cur;
+        let opt_val = opt.clone();
+        let nm = name.clone();
+        let bd = bind.clone();
+        let fm = form.clone();
+        pills = pills.child(
+            row()
+                .key(format!("{key}/opt-{idx}"))
+                .px(12.0)
+                .py(7.0)
+                .radius(10.0)
+                .fill(if selected { ctx.t.primary } else { ctx.t.background })
+                .border(1.0, if selected { ctx.t.primary } else { ctx.t.border })
+                .role("button")
+                .on_press(move |st: &mut Pim| {
+                    let v = Value::Str(opt_val.clone());
+                    if let Some(b) = &bd {
+                        st.openui().controller.write(b, v.clone());
+                    }
+                    st.openui().controller.set_field(fm.as_deref(), "Select", &nm, v);
+                })
+                .child(
+                    text(opt.clone())
+                        .font(ctx.t.meta_font(500.0))
+                        .color(if selected { ctx.t.primary_foreground } else { ctx.t.foreground }),
+                ),
+        );
+    }
+
+    let mut c = col().key(format!("{key}/wrap")).w_full().gap(6.0);
+    if !label.is_empty() {
+        c = c.child(text(label).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground));
+    }
+    c.child(pills)
+}
+
+fn render_checkbox(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
+    let name = prop_str(el, "name");
+    let label_raw = prop_str(el, "label");
+    let label = if label_raw.is_empty() { name.clone() } else { label_raw };
+    let bind = prop_bind(el, "checked");
+    let form = ctx.form.clone();
+
+    let checked = if let Some(b) = &bind {
+        matches!(ui.controller.state_value(b), Value::Bool(true))
+    } else {
+        match ui.controller.field_value(form.as_deref(), &name) {
+            Value::Bool(b) => b,
+            _ => prop_bool(ui, el, "checked").unwrap_or(false),
+        }
+    };
+
+    let nm = name.clone();
+    let bd = bind.clone();
+    let fm = form.clone();
+    let box_ui = row()
+        .size(18.0, 18.0)
+        .radius(5.0)
+        .center()
+        .fill(if checked { ctx.t.primary } else { ctx.t.background })
+        .border(1.5, if checked { ctx.t.primary } else { ctx.t.border })
+        .child(if checked {
+            text("\u{2713}").font(font(12.0, 700.0)).color(ctx.t.primary_foreground)
+        } else {
+            rune_el()
+        });
+
+    row()
+        .key(key.to_string())
+        .gap(10.0)
+        .center_y()
+        .role("checkbox")
+        .on_press(move |st: &mut Pim| {
+            let next = Value::Bool(!checked);
+            if let Some(b) = &bd {
+                st.openui().controller.write(b, next.clone());
+            }
+            st.openui().controller.set_field(fm.as_deref(), "Checkbox", &nm, next);
+        })
+        .child(box_ui)
+        .child(text(label).font(ctx.t.body_font(400.0)).color(ctx.t.foreground).wrap())
+}
+
+fn render_form(el: &Element, ui: &OpenUiState, key: &str, ctx: &mut Ctx) -> El {
+    let id = prop_str(el, "id");
+    let title = prop_str(el, "title");
+    let submit_raw = prop_str(el, "submitLabel");
+    let submit_label = if submit_raw.is_empty() { "Submit".into() } else { submit_raw };
+    let on_submit = prop_plan(el, "onSubmit");
+    let kids = prop_children(el, "children");
+    let keys = sibling_keys(key, &kids);
+
+    let prev_form = ctx.form.replace(id.clone());
+    let mut c = col()
+        .key(key.to_string())
+        .w_full()
+        .px(20.0)
+        .py(18.0)
+        .radius(16.0)
+        .gap(14.0)
+        .fill(ctx.t.surface)
+        .border(1.0, ctx.t.border);
+    if !title.is_empty() {
+        c = c.child(text(title).font(font(16.0, 600.0)).color(ctx.t.foreground).wrap());
+    }
+    for (child, ck) in kids.into_iter().zip(keys) {
+        c = c.child(render_node(child, ui, &ck, ctx));
+    }
+    ctx.form = prev_form;
+
+    let lbl_act = submit_label.clone();
+    let form_id = id.clone();
+    let submit_btn = row()
+        .key(format!("{key}/submit"))
+        .w_full()
+        .py(10.0)
+        .px(16.0)
+        .radius(999.0)
+        .center()
+        .fill(ctx.t.primary)
+        .role("button")
+        .label(submit_label.clone())
+        .on_press(move |st: &mut Pim| {
+            sync_drafts(st.openui());
+            st.openui().controller.act(&lbl_act, Some(&form_id), on_submit.as_ref());
+        })
+        .child(text(submit_label).font(ctx.t.body_font(600.0)).color(ctx.t.primary_foreground));
+
+    c.child(submit_btn)
+}
+
+
+fn sync_drafts(ui: &mut OpenUiState) {
+    let entries: Vec<(String, String)> = ui.edits.iter().map(|(k, e)| (k.clone(), e.text.clone())).collect();
+    for (k, txt) in entries {
+        let mut parts = k.splitn(4, ':');
+        let form = parts.next().unwrap_or("");
+        let comp = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("");
+        let bind = parts.next().unwrap_or("");
+        if name.is_empty() || comp.is_empty() {
+            continue;
+        }
+        let val = if comp == "NumberInput" {
+            txt.trim().parse::<f64>().map(Value::Num).unwrap_or_else(|_| Value::Str(txt.clone()))
+        } else {
+            Value::Str(txt.clone())
+        };
+        if !bind.is_empty() {
+            ui.controller.write(bind, val.clone());
+        }
+        let form_opt = if form.is_empty() { None } else { Some(form) };
+        ui.controller.set_field(form_opt, comp, name, val);
+    }
+}
+
+fn render_button(el: &Element, key: &str, ctx: &Ctx) -> El {
+    let label = prop_str(el, "label");
+    let variant = prop_str(el, "variant");
+    let on_click = prop_plan(el, "onClick");
+    let form = ctx.form.clone();
+
+    let (fill, border, fg) = match variant.as_str() {
+        "secondary" => (ctx.t.surface, ctx.t.border, ctx.t.foreground),
+        "ghost" => (Color::TRANSPARENT, Color::TRANSPARENT, ctx.t.foreground),
+        "destructive" => (ctx.t.destructive, ctx.t.destructive, Color::WHITE),
+        _ => (ctx.t.primary, ctx.t.primary, ctx.t.primary_foreground),
+    };
+
+    let lbl_act = label.clone();
+    let lbl_a11y = label.clone();
+    row()
+        .key(key.to_string())
+        .w_full()
+        .py(10.0)
+        .px(18.0)
+        .radius(999.0)
+        .center()
+        .fill(fill)
+        .border(1.0, border)
+        .role("button")
+        .label(lbl_a11y)
+        .on_press(move |st: &mut Pim| {
+            sync_drafts(st.openui());
+            st.openui().controller.act(&lbl_act, form.as_deref(), on_click.as_ref());
+        })
+        .child(text(label).font(ctx.t.body_font(600.0)).color(fg))
+}
+
+fn extract_chart_points(el: &Element, ui: &OpenUiState) -> Vec<(String, f64)> {
+    let x_key = prop_str(el, "x");
+    let y_key = prop_str(el, "y");
+    let Some(Value::List(items)) = el.props.get("data") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| match eval_value(ui, v) {
+            Value::Num(n) if n.is_finite() => Some((format!("{}", i + 1), n)),
+            Value::Map(m) => {
+                let lbl = if !x_key.is_empty() {
+                    m.get(&x_key).map(val_to_string).unwrap_or_else(|| format!("{}", i + 1))
+                } else {
+                    m.get("label")
+                        .or_else(|| m.get("name"))
+                        .or_else(|| m.get("x"))
+                        .map(val_to_string)
+                        .unwrap_or_else(|| format!("{}", i + 1))
+                };
+                let val = if !y_key.is_empty() {
+                    m.get(&y_key)
+                } else {
+                    m.get("value").or_else(|| m.get("y"))
+                };
+                let num = match val {
+                    Some(Value::Num(n)) if n.is_finite() => *n,
+                    _ => 0.0,
+                };
+                Some((lbl, num))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn render_bar_chart(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
+    let title = prop_str(el, "title");
+    let pts = extract_chart_points(el, ui);
+    let max_v = pts.iter().map(|(_, v)| v.abs()).fold(0.0_f64, f64::max).max(1e-6);
+    let bar_max_w = (ctx.max_w - 180.0).clamp(120.0, 520.0);
+
+    let mut c = col()
+        .key(key.to_string())
+        .w_full()
+        .px(18.0)
+        .py(16.0)
+        .radius(14.0)
+        .gap(10.0)
+        .fill(ctx.t.surface)
+        .border(1.0, ctx.t.border);
+    if !title.is_empty() {
+        c = c.child(text(title).font(font(14.5, 600.0)).color(ctx.t.foreground));
+    }
+    for (lbl, val) in pts {
+        let w = ((val.abs() / max_v) as f32 * bar_max_w).max(4.0);
+        c = c.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(col().w(90.0).child(text(lbl).font(ctx.t.meta_font(500.0)).color(ctx.t.muted_foreground)))
+                .child(row().grow(1.0).child(col().h(16.0).w(w).radius(6.0).fill(ctx.t.primary)))
+                .child(text(format_num(val)).font(ctx.t.meta_font(600.0)).color(ctx.t.foreground)),
+        );
+    }
+    c
+}
+
+fn render_line_chart(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
+    render_bar_chart(el, ui, key, ctx)
+}
+
+fn render_pie_chart(el: &Element, ui: &OpenUiState, key: &str, ctx: &Ctx) -> El {
+    let title = prop_str(el, "title");
+    let pts = extract_chart_points(el, ui);
+    let total: f64 = pts.iter().map(|(_, v)| v.max(0.0)).sum::<f64>().max(1e-6);
+    let mut c = col()
+        .key(key.to_string())
+        .w_full()
+        .px(18.0)
+        .py(16.0)
+        .radius(14.0)
+        .gap(8.0)
+        .fill(ctx.t.surface)
+        .border(1.0, ctx.t.border);
+    if !title.is_empty() {
+        c = c.child(text(title).font(font(14.5, 600.0)).color(ctx.t.foreground));
+    }
+    for (lbl, val) in pts {
+        let pct = (val.max(0.0) / total) * 100.0;
+        c = c.child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(text(lbl).font(ctx.t.body_font(400.0)).color(ctx.t.foreground))
+                .child(text(format!("{} ({:.0}%)", format_num(val), pct)).font(ctx.t.meta_font(600.0)).color(ctx.t.muted_foreground)),
+        );
+    }
+    c
+}
+
+fn render_audio_clip(el: &Element, ctx: &Ctx) -> El {
+    let src = prop_str(el, "src");
+    let label = prop_str(el, "label");
+    row()
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .radius(12.0)
+        .gap(10.0)
+        .center_y()
+        .fill(ctx.t.surface)
+        .border(1.0, ctx.t.border)
+        .child(text("\u{25B6}").font(ctx.t.meta_font(600.0)).color(ctx.t.primary))
+        .child(text(if label.is_empty() { src } else { label }).font(ctx.t.body_font(500.0)).color(ctx.t.foreground).wrap())
+}
+

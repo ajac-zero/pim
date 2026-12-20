@@ -226,16 +226,8 @@ fn inline_openui(s: &Pim, key: &str, max_w: f32, t: &Tokens, k: &Kit, layer: &mu
         if controller.tree().is_none() {
             return col().key("canvas-openui").w_full().grow(1.0).center().child(meta("Loading…", t.muted_foreground));
         }
-        let mut pal = openui_rune::render::Palette::new(t.dark);
-        pal.t.bg = t.background;
-        pal.t.card = t.surface;
-        pal.t.card_border = t.border;
-        pal.t.text = t.foreground;
-        pal.t.text_secondary = t.muted_foreground;
-        pal.t.separator = t.border;
-        pal.kit = k.clone();
-        let (view, modals) = openui_rune::render::render_with::<Pim>(s, max_w, &pal, &|_, _| None);
-        layer.extend(modals);
+        let _ = layer;
+        let view = crate::pim_openui::render(s, max_w, t, k);
         return col()
             .key("canvas-openui")
             .w_full()
@@ -258,16 +250,8 @@ fn openui(s: &Pim, file: &OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &mut
             let detail = controller.problems().first().map(|p| p.message.clone()).unwrap_or_else(|| "No root".into());
             return col().key("canvas-openui").w_full().gap(8.0).child(text(detail).font(t.meta_font(400.0)).color(t.muted_foreground).wrap());
         }
-        let mut pal = openui_rune::render::Palette::new(t.dark);
-        pal.t.bg = t.background;
-        pal.t.card = t.surface;
-        pal.t.card_border = t.border;
-        pal.t.text = t.foreground;
-        pal.t.text_secondary = t.muted_foreground;
-        pal.t.separator = t.border;
-        pal.kit = k.clone();
-        let (view, modals) = openui_rune::render::render_with::<Pim>(s, max_w, &pal, &|_, _| None);
-        layer.extend(modals);
+        let _ = layer;
+        let view = crate::pim_openui::render(s, max_w, t, k);
         return col().key("canvas-openui").w_full().child(view);
     }
     let owned = key.clone();

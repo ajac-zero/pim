@@ -20,7 +20,7 @@ use crate::state::{Pim, ui_key};
 use crate::tabs::TabKind;
 use crate::theme::Tokens;
 use crate::tree::{ActivitySummary, ConversationTree, NodeKind, TreeNode, format_cost};
-use crate::view::composer;
+
 use crate::widgets::*;
 
 /// Readable width for centered full-width reading view.
@@ -119,8 +119,8 @@ fn persistent_composer(s: &Pim, t: &Tokens, _k: &Kit) -> El {
     let has_text = !s.composer.text.trim().is_empty();
     let input = rune::text_input(&s.composer, t.body_font(400.0))
         .key("composer-input")
-        .label("Message".into())
-        .placeholder("Send a message…".into(), t.muted_foreground)
+        .label("Message")
+        .placeholder("Send a message…", t.muted_foreground)
         .color(t.foreground)
         .w_full()
         .min_h(44.0)

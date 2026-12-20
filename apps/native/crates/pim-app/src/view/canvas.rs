@@ -38,7 +38,7 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, _cx: &mut Cx<Pi
                             .radius(8.0)
                             .center()
                             .role("button")
-                            .label("Close".into())
+                            .label("Close")
                             .child(icon_el(LucideIcon::X, 10.0, t.muted_foreground))
                             .on_press(move |s: &mut Pim| s.close_canvas_tab(&close_path)),
                     )
@@ -130,7 +130,7 @@ fn file_view(s: &Pim, file: &crate::state::OpenFile, max_w: f32, t: &Tokens, k: 
     body = body.child(if editing {
         text_input(&file.edit, font(14.0, 400.0).mono())
             .key("canvas-editor")
-            .label("File contents".into())
+            .label("File contents")
             .color(t.foreground)
             .w_full()
             .min_h(360.0)
@@ -190,7 +190,7 @@ fn openui(s: &Pim, file: &crate::state::OpenFile, max_w: f32, t: &Tokens, k: &Ki
         .fill(t.surface)
         .border(1.0, t.border)
         .role("button")
-        .label("Make this view live".into())
+        .label("Make this view live")
         .focusable(true)
         .child(icon_el(LucideIcon::Sparkles, 16.0, t.primary))
         .child(

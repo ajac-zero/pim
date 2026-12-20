@@ -13,7 +13,7 @@ pub fn sidebar(s: &Pim, t: &Tokens) -> El {
                 text_input(&s.sidebar_search, t.meta_font(400.0))
                     .key("sidebar-search-input")
                     .label("Search chats")
-                    .placeholder("Search chats…".into(), t.muted_foreground)
+                    .placeholder("Search chats…", t.muted_foreground)
                     .color(t.foreground)
                     .grow(1.0)
                     .on_edit(|s: &mut Pim| &mut s.sidebar_search),
@@ -65,7 +65,7 @@ fn sidebar_header(s: &Pim, t: &Tokens) -> El {
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|ap| ap.session.as_deref() == Some(&c.id) && ap.status == pim_client::pages::ApprovalStatus::Pending))
     });
-    let search_active = s.sidebar_search_open;
+    let _search_active = s.sidebar_search_open;
     let tags_active = s.sidebar_panel.is_tags();
     let notif_active = s.sidebar_panel.is_notifications();
     row()
@@ -83,7 +83,7 @@ fn sidebar_header(s: &Pim, t: &Tokens) -> El {
             }
         }))
         .child({
-            let mut btn = toolbar_icon_button("sidebar-tags", LucideIcon::Tag, "Tags", tags_active, t, |s| {
+            let btn = toolbar_icon_button("sidebar-tags", LucideIcon::Tag, "Tags", tags_active, t, |s| {
                 s.sidebar_panel = if s.sidebar_panel.is_tags() { SidebarPanel::All } else { SidebarPanel::Tags };
             });
             btn
@@ -130,7 +130,7 @@ fn chats_panel(s: &Pim, t: &Tokens) -> El {
     }
     sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
-    let waiting: usize = 0; // placeholder badge count
+    let _waiting: usize = 0; // placeholder badge count
 
     let mut list = col().w_full().gap(16.0).px(8.0).py(8.0);
 

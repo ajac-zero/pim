@@ -14,7 +14,7 @@ pub const COLUMN_WIDTH: f32 = 680.0;
 /// How many previous chats the list shows.
 const PREVIOUS_CHATS: usize = 60;
 
-pub fn new_tab(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
+pub fn new_tab(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), layer: &mut Vec<El>) -> El {
     let wp = &s.prefs.wallpaper;
     let (top_c, mid_c, bot_c) = wp.gradient_stops(t.dark);
     let dark_backdrop = wp.is_dark_backdrop(t.dark);
@@ -51,17 +51,17 @@ pub fn new_tab(s: &Pim, t: &Tokens, viewport: (f32, f32)) -> El {
         .gap(22.0)
         .items_center()
         .child(hero)
-        .child(prompt_bar(s, t))
+        .child(prompt_bar(s, t, k, layer))
         .child(previous_chats(s, t, ink, muted));
 
     root.child(row().w_full().grow(1.0).min_h(0.0).justify_center().child(column))
 }
 
 /// The floating Liquid Glass prompt bar.
-fn prompt_bar(s: &Pim, t: &Tokens) -> El {
+fn prompt_bar(s: &Pim, t: &Tokens, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let agent = s.new_tab_agent();
     let agent_name = agent.map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
-    let can_send = (!s.new_tab.input.text.trim().is_empty() || !s.new_tab.attachments.is_empty()) && s.conn.is_some();
+    let can_send = (!s.new_tab.input.text.trim().is_empty() || !s.new_tab.attachments.is_empty() || !s.new_tab.pasted_images.is_empty()) && s.conn.is_some();
 
     let input = text_input(&s.new_tab.input, t.body_font(400.0))
         .key("new-tab-input")
@@ -116,6 +116,7 @@ fn prompt_bar(s: &Pim, t: &Tokens) -> El {
         .child(icon_button("new-tab-attach", LucideIcon::Paperclip, "Attach a workspace file", t, |s| s.new_tab.attaching = !s.new_tab.attaching))
         .child(picker)
         .child(spacer())
+        .child(crate::view::composer::right_icon_pickers(s, t, k, layer))
         .child(send);
 
     let mut bar = col().key("new-tab-prompt").w_full().px(14.0).py(12.0).gap(10.0).fill(t.surface).border(1.0, t.border);
@@ -153,6 +154,15 @@ fn prompt_bar(s: &Pim, t: &Tokens) -> El {
             );
         }
         bar = bar.child(chips);
+    }
+    if !s.new_tab.pasted_images.is_empty() {
+        let mut previews = row().w_full().gap(8.0).center_y();
+        for (idx, img) in s.new_tab.pasted_images.iter().enumerate() {
+            previews = previews.child(crate::view::composer::pasted_image_thumb(idx, &img.pixels, "new-tab-pasted", t, move |s| {
+                s.remove_new_tab_pasted_image(idx);
+            }));
+        }
+        bar = bar.child(previews);
     }
     bar = bar.child(input);
     if s.new_tab.attaching {

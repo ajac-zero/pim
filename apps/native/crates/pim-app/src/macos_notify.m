@@ -106,3 +106,41 @@ void pim_macos_hide_app(void) {
         [NSApp hide:nil];
     });
 }
+
+int pim_macos_clipboard_image_png(uint8_t **out_ptr, size_t *out_len) {
+    if (!out_ptr || !out_len) {
+        return 0;
+    }
+    *out_ptr = NULL;
+    *out_len = 0;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSData *png = [pb dataForType:NSPasteboardTypePNG];
+        if (!png) {
+            NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiff) {
+                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+                if (rep) {
+                    png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                }
+            }
+        }
+        if (!png || png.length == 0) {
+            return 0;
+        }
+        uint8_t *buf = (uint8_t *)malloc(png.length);
+        if (!buf) {
+            return 0;
+        }
+        memcpy(buf, png.bytes, png.length);
+        *out_ptr = buf;
+        *out_len = (size_t)png.length;
+        return 1;
+    }
+}
+
+void pim_macos_clipboard_free(uint8_t *ptr) {
+    if (ptr) {
+        free(ptr);
+    }
+}

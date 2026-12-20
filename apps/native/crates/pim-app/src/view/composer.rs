@@ -2,7 +2,7 @@
 //! specular rim and soft shadow. It holds the reply field (`Reply to <Agent>…`), attachment chips and path field, the
 //! agent / thinking / model pickers and the attach and send controls.
 
-use rune::{El, col, row, spacer, text, text_input};
+use rune::{Color, El, SurfaceFit, col, el, row, spacer, text, text_input};
 use rune_kit::{ControlSize, Kit, Select, SelectOption};
 
 use crate::images::is_image_path;
@@ -36,7 +36,7 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     let agent_name = s.current_agent().map(|a| a.name.clone()).unwrap_or_else(|| "Pim".into());
     let running = s.active_chat_id().is_some() && s.chat.as_ref().is_some_and(|c| c.running());
     let (attachments, attaching) = s.reply_mode.as_ref().map(|r| (r.attachments.clone(), r.attaching)).unwrap_or_default();
-    let has_text = !s.composer.text.trim().is_empty() || !attachments.is_empty();
+    let has_text = !s.composer.text.trim().is_empty() || !attachments.is_empty() || !s.pasted_images.is_empty();
     let is_new_chat = matches!(s.tabs.active_tab().kind, TabKind::NewChat { .. });
 
     let placeholder = if is_new_chat { format!("Message {agent_name}…") } else { format!("Reply to {agent_name}…") };
@@ -103,6 +103,13 @@ fn composer_pill(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
         pill_el = pill_el.child(chips);
     }
 
+    if !s.pasted_images.is_empty() {
+        let mut previews = row().w_full().gap(8.0).center_y();
+        for (idx, img) in s.pasted_images.iter().enumerate() {
+            previews = previews.child(pasted_image_thumb(idx, &img.pixels, "composer-pasted", t, move |s| s.remove_pasted_image(idx)));
+        }
+        pill_el = pill_el.child(previews);
+    }
     pill_el = pill_el.child(input);
 
     if let Some(rm) = &s.reply_mode
@@ -192,9 +199,26 @@ fn agent_picker(s: &Pim, k: &Kit, layer: &mut Vec<El>) -> El {
         .label("Agent")
 }
 
-/// Model maker icon and Slab Brain thinking-level icon, right-aligned beside Send (matching Pim web).
-fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut group = row().gap(4.0).center_y();
+/// Square thumbnail preview of a pasted clipboard image with a top-right remove button.
+pub(crate) fn pasted_image_thumb(idx: usize, pixels: &rune::Pixels, prefix: &str, t: &Tokens, on_remove: impl Fn(&mut Pim) + 'static) -> El {
+    let thumb = el().size(56.0, 56.0).pixels_fit(pixels, SurfaceFit::Fill).border(1.0, t.border);
+    let rm = row()
+        .key(format!("{prefix}-rm-{idx}"))
+        .absolute(38.0, 2.0)
+        .size(16.0, 16.0)
+        .center()
+        .fill(Color::BLACK.alpha(0.72))
+        .role("button")
+        .label("Remove pasted image")
+        .focusable(true)
+        .child(icon_el(LucideIcon::X, 10.0, Color::WHITE))
+        .on_press(on_remove);
+    col().key(format!("{prefix}-{idx}")).size(56.0, 56.0).child(thumb).child(rm)
+}
+
+/// Model maker icon and Slab Brain thinking-level stepped slider bar, right-aligned beside Send (matching Pim web).
+pub(crate) fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut group = row().gap(6.0).center_y();
     let model = s.effective_model();
 
     if !s.models.is_empty() {
@@ -213,7 +237,6 @@ fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
             .hover_fill(t.secondary)
             .child(crate::icons::model_logo_el(prov, mid, 16.0, t.foreground))
             .on_press(|s: &mut Pim| s.toggle_menu(Menu::Model));
-        // Keep the kit Select popup wired for choosing options when Menu::Model is open.
         if s.menu == Some(Menu::Model) {
             let popup = Select::options("model", options)
                 .current(current.as_deref())
@@ -239,9 +262,11 @@ fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(model) = &model
         && !model.thinking_levels.is_empty()
     {
-        let options: Vec<SelectOption> = model.thinking_levels.iter().map(|l| SelectOption::new(l.clone(), format!("Thinking: {l}"))).collect();
         let level = s.effective_thinking();
         let lvl_str = level.as_deref().unwrap_or("off");
+        if s.menu == Some(Menu::Thinking) {
+            group = group.child(thinking_slider_bar(&model.thinking_levels, level.as_deref(), t));
+        }
         let trigger = row()
             .key("thinking-trigger")
             .size(30.0, 30.0)
@@ -250,27 +275,65 @@ fn right_icon_pickers(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
             .label(format!("Thinking level: {lvl_str}"))
             .help(format!("Thinking: {lvl_str}"))
             .focusable(true)
+            .fill(if s.menu == Some(Menu::Thinking) { t.secondary } else { Color::TRANSPARENT })
             .hover_fill(t.secondary)
             .child(crate::icons::thinking_brain_el(level.as_deref(), 16.0, t.foreground))
             .on_press(|s: &mut Pim| s.toggle_menu(Menu::Thinking));
-        if s.menu == Some(Menu::Thinking) {
-            let popup = Select::options("thinking", options)
-                .current(level.as_deref())
-                .open(true)
-                .control_size(ControlSize::Small)
-                .on_toggle(|s: &mut Pim| s.toggle_menu(Menu::Thinking))
-                .on_close(|s: &mut Pim| s.menu = None)
-                .on_choose(|s: &mut Pim, level: &str, _| {
-                    s.pending_thinking = Some(level.to_string());
-                    s.menu = None;
-                })
-                .build(k, layer)
-                .label("Thinking level");
-            group = group.child(popup);
-        } else {
-            group = group.child(trigger);
-        }
+        group = group.child(trigger);
     }
 
     group
+}
+
+/// Discrete stepped pill slider bar for thinking level (blue active track, dot ticks, white circular thumb).
+fn thinking_slider_bar(levels: &[String], current: Option<&str>, t: &Tokens) -> El {
+    let count = levels.len().max(1);
+    let active_idx = current.and_then(|c| levels.iter().position(|l| l.eq_ignore_ascii_case(c))).unwrap_or(0);
+    let seg_w: f32 = 28.0;
+    let bar_w = (count as f32 * seg_w).max(84.0);
+    let bar_h: f32 = 22.0;
+    let thumb_d: f32 = 20.0;
+    let fill_w = ((active_idx as f32 + 0.5) * seg_w + thumb_d * 0.45).clamp(bar_h, bar_w);
+    let thumb_x = ((active_idx as f32 + 0.5) * seg_w - thumb_d * 0.5).clamp(1.0, bar_w - thumb_d - 1.0);
+
+    let mut ticks = row().absolute(0.0, 0.0).w(bar_w).h(bar_h).center_y();
+    for (i, lvl) in levels.iter().enumerate() {
+        let chosen = lvl.clone();
+        let dot_color = if i < active_idx {
+            Color::WHITE.alpha(0.55)
+        } else if i == active_idx {
+            Color::TRANSPARENT
+        } else {
+            t.muted_foreground.alpha(0.55)
+        };
+        ticks = ticks.child(
+            row()
+                .key(format!("thinking-step-{lvl}"))
+                .w(seg_w)
+                .h(bar_h)
+                .center()
+                .role("button")
+                .label(format!("Thinking: {lvl}"))
+                .help(lvl.clone())
+                .focusable(true)
+                .child(el().size(4.0, 4.0).radius(2.0).fill(dot_color))
+                .on_press(move |s: &mut Pim| {
+                    s.pending_thinking = Some(chosen.clone());
+                    s.menu = None;
+                }),
+        );
+    }
+
+    let track = el()
+        .key("thinking-slider-bar")
+        .w(bar_w)
+        .h(bar_h)
+        .radius(bar_h * 0.5)
+        .fill(t.secondary)
+        .border(1.0, t.border)
+        .child(el().absolute(0.0, 0.0).w(fill_w).h(bar_h).radius(bar_h * 0.5).fill(t.primary))
+        .child(ticks)
+        .child(el().absolute(thumb_x, (bar_h - thumb_d) * 0.5).size(thumb_d, thumb_d).radius(thumb_d * 0.5).fill(Color::WHITE));
+
+    row().center_y().gap(6.0).child(track)
 }

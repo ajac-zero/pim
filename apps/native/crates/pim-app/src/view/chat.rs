@@ -82,9 +82,6 @@ fn chat_header(s: &Pim, t: &Tokens) -> El {
             ))
             .child(toolbar_icon_button("tb-info", LucideIcon::Info, "Session info", s.popover == Some(Popover::SessionInfo), t, |s| {
                 s.toggle_popover(Popover::SessionInfo)
-            }))
-            .child(toolbar_icon_button("tb-minimap", LucideIcon::GitBranch, "Session minimap", s.popover == Some(Popover::Minimap), t, |s| {
-                s.toggle_popover(Popover::Minimap)
             }));
         if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
             let (icon, label) = if sess.done { (LucideIcon::RotateCcw, "Reopen chat") } else { (LucideIcon::Check, "Mark done") };
@@ -246,83 +243,23 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
 #[allow(clippy::too_many_arguments)]
 fn tree_node_el(
     s: &Pim,
-    tree: &ConversationTree,
+    _tree: &ConversationTree,
     node: &TreeNode,
     is_reply_target: bool,
     dimmed_by_reply: bool,
     center_w: f32,
     pad_x: f32,
     content_max_w: f32,
-    peek_w: Option<f32>,
+    _peek_w: Option<f32>,
     t: &Tokens,
     k: &Kit,
     style: &MarkdownStyle,
     layer: &mut Vec<El>,
 ) -> El {
-    let (siblings, sib_idx) = tree.siblings_of(&node.id);
-    let has_forks = siblings.len() > 1;
-
     let main_el = render_node_body(s, node, is_reply_target, content_max_w, t, k, style, layer);
     let main_el = if dimmed_by_reply { main_el.opacity(0.52) } else { main_el };
     let body_box = col().key(format!("turn-active-{}", node.id)).w_full().child(main_el);
-
-    if !has_forks {
-        return centered_row(center_w, pad_x, None, body_box, None);
-    }
-
-    // Single-Focus Inline Forking: subtle `< 2/3 >` indicator + curved connector centered above the active turn,
-    // and dimmed (~28% opacity) left/right sibling peeks sitting purely in the outer margin gutters.
-    let (left_sib_id, right_sib_id) = tree.adjacent_siblings(&node.id);
-    let prev_id = node.id.clone();
-    let next_id = node.id.clone();
-
-    let connector_bar = row()
-        .key(format!("fork-bar-{}", node.id))
-        .w_full()
-        .justify_center()
-        .center_y()
-        .gap(8.0)
-        .child(icon_button(&format!("fork-prev-{}", node.id), LucideIcon::ChevronLeft, "Previous fork", t, move |s| {
-            s.switch_fork_sibling(&prev_id, -1);
-        }))
-        .child(branch_connector_el(left_sib_id.is_some(), right_sib_id.is_some(), t.muted_foreground.alpha(0.55)))
-        .child(meta(&format!("{}/{}", sib_idx + 1, siblings.len()), t.muted_foreground))
-        .child(icon_button(&format!("fork-next-{}", node.id), LucideIcon::ChevronRight, "Next fork", t, move |s| {
-            s.switch_fork_sibling(&next_id, 1);
-        }));
-
-    let left_peek = peek_w.and_then(|pw| left_sib_id.as_deref().and_then(|id| tree.nodes.get(id)).map(|sib| dimmed_sibling_peek(sib, pw, t)));
-    let right_peek = peek_w.and_then(|pw| right_sib_id.as_deref().and_then(|id| tree.nodes.get(id)).map(|sib| dimmed_sibling_peek(sib, pw, t)));
-
-    col()
-        .key(format!("fork-group-{}", node.id))
-        .w_full()
-        .gap(4.0)
-        .child(centered_row(center_w, pad_x, None, connector_bar, None))
-        .child(centered_row(center_w, pad_x, left_peek, body_box, right_peek))
-}
-
-/// Dimmed (~28% opacity) unboxed sibling fork peeking in the outer left/right margin gutter; clicking switches it into center focus.
-fn dimmed_sibling_peek(sib: &TreeNode, width: f32, t: &Tokens) -> El {
-    let preview = match &sib.kind {
-        NodeKind::User { text, .. } => pim_client::transcript::truncate(text, 90),
-        NodeKind::Assistant { text, .. } => pim_client::transcript::truncate(text, 110),
-        NodeKind::Compaction { summary, .. } => format!("Compacted: {}", pim_client::transcript::truncate(summary, 70)),
-        NodeKind::System { text } => pim_client::transcript::truncate(text, 80),
-    };
-    let sib_id = sib.id.clone();
-    col()
-        .key(format!("fork-peek-{}", sib.id))
-        .w(width)
-        .pt(4.0)
-        .gap(4.0)
-        .opacity(0.28)
-        .role("button")
-        .label("Switch to sibling fork")
-        .help("Click to focus this fork")
-        .focusable(true)
-        .child(text(preview).font(t.meta_font(400.0)).color(t.foreground).wrap())
-        .on_press(move |s: &mut Pim| s.focus_tree_node(&sib_id))
+    centered_row(center_w, pad_x, None, body_box, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -338,49 +275,48 @@ fn render_node_body(
 ) -> El {
     match &node.kind {
         NodeKind::User { text: body, images, sources } => {
-            let mut bubble = col().key(format!("user-{}", node.id)).max_w(520.0).px(16.0).py(11.0).radius(20.0).continuous_corners().gap(6.0).fill(t.bubble);
-            if !body.trim().is_empty() {
-                bubble = bubble.child(text(body.clone()).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
-            }
-            for (n, source) in sources.iter().enumerate() {
-                let key = match source {
-                    ImageSource::Url(url) => url.clone(),
-                    ImageSource::Inline { .. } => inline_key(&node.id, n),
-                };
-                bubble = bubble.child(image_el(s, &key, format!("user-image-{}-{n}", node.id), 340.0, 260.0, t));
+            let clean_body = strip_upload_links(body);
+            let mut stack = col().items_end().gap(6.0).max_w(520.0);
+            if !sources.is_empty() {
+                let mut imgs = row().justify_end().gap(6.0);
+                for (n, source) in sources.iter().enumerate() {
+                    let key = match source {
+                        ImageSource::Url(url) => url.clone(),
+                        ImageSource::Inline { .. } => inline_key(&node.id, n),
+                    };
+                    imgs = imgs.child(image_el(s, &key, format!("user-image-{}-{n}", node.id), 340.0, 260.0, t));
+                }
+                stack = stack.child(imgs);
             }
             if *images > sources.len() {
                 let hidden = *images - sources.len();
-                bubble = bubble.child(meta(&format!("{hidden} image{}", if hidden == 1 { "" } else { "s" }), t.bubble_foreground.alpha(0.75)));
+                stack = stack.child(meta(&format!("{hidden} image{}", if hidden == 1 { "" } else { "s" }), t.muted_foreground));
             }
-            row().w_full().justify_end().items_end().gap(10.0).child(bubble).child(user_avatar(&account_initial(s), 28.0, t))
+            if !clean_body.is_empty() {
+                let bubble = col()
+                    .key(format!("user-{}", node.id))
+                    .max_w(520.0)
+                    .px(16.0)
+                    .py(11.0)
+                    .radius(0.0)
+                    .gap(6.0)
+                    .fill(t.bubble)
+                    .child(text(clean_body).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
+                stack = stack.child(bubble);
+            }
+            row().w_full().justify_end().items_end().gap(10.0).child(stack).child(user_avatar(&account_initial(s), 28.0, t))
         }
         NodeKind::System { text: line } => row().key(format!("system-{}", node.id)).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
-        NodeKind::Compaction { summary, compacted_turns, server_synced } => {
-            let reply_id = node.id.clone();
-            let turn = node.turn_index;
-            let status_note = if *server_synced { "Synced" } else { "Branch" };
-            let reply_btn = action_chip(&format!("reply-msg-{}", node.id), LucideIcon::Reply, "Reply", is_reply_target, t, move |s| {
-                s.enter_reply_mode(Some(reply_id.clone()), Some(turn))
-            });
+        NodeKind::Compaction { summary, .. } => {
+            let _ = is_reply_target;
+            let label = if summary.trim().is_empty() { "Chat compacted".to_string() } else { summary.trim().to_string() };
             row()
                 .key(format!("compaction-{}", node.id))
                 .w_full()
                 .gap(10.0)
                 .center_y()
                 .child(el().grow(1.0).h(1.0).fill(t.border))
-                .child(
-                    row()
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(14.0)
-                        .gap(8.0)
-                        .center_y()
-                        .fill(t.warning.alpha(if t.dark { 0.16 } else { 0.12 }))
-                        .child(icon_el(LucideIcon::FoldVertical, 13.5, t.warning))
-                        .child(text(format!("{summary} · {compacted_turns}t · {status_note}")).font(font(12.0, 500.0)).color(t.foreground))
-                        .child(reply_btn),
-                )
+                .child(meta(&label, t.muted_foreground))
                 .child(el().grow(1.0).h(1.0).fill(t.border))
         }
         NodeKind::Assistant { text: whole, blocks, sources: attached_images, error, streaming, cost_usd, activity: act } => {
@@ -838,4 +774,24 @@ fn ui_block(s: &Pim, key: &str, source: &str, open: bool, t: &Tokens, k: &Kit, l
         )
         .child(text("Open".to_string()).font(t.meta_font(500.0)).color(t.link))
         .on_press(move |s: &mut Pim| s.ui.focus(&owned))
+}
+
+/// Strips Pim inline upload Markdown links (e.g. [image (152).png](</workspace/uploads/image (152).png>))
+/// from a user message body so attached images render cleanly above the bubble without raw file paths.
+fn strip_upload_links(body: &str) -> String {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let is_upload_md =
+            trimmed.starts_with('[') && (trimmed.contains("](</workspace/uploads/") || trimmed.contains("](/workspace/uploads/")) && trimmed.ends_with(')');
+        if !is_upload_md {
+            out.push(line);
+        }
+    }
+    out.join(
+        "
+",
+    )
+    .trim()
+    .to_string()
 }

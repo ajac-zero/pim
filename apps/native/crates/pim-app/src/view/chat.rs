@@ -278,15 +278,19 @@ fn render_node_body(
             let clean_body = strip_upload_links(body);
             let mut stack = col().items_end().gap(6.0).max_w(520.0);
             if !sources.is_empty() {
-                let mut imgs = row().justify_end().gap(6.0);
-                for (n, source) in sources.iter().enumerate() {
-                    let key = match source {
-                        ImageSource::Url(url) => url.clone(),
-                        ImageSource::Inline { .. } => inline_key(&node.id, n),
-                    };
-                    imgs = imgs.child(image_el(s, &key, format!("user-image-{}-{n}", node.id), 340.0, 260.0, t));
+                let (img_w, img_h) = if sources.len() == 1 { (340.0, 260.0) } else { (254.0, 190.0) };
+                for (chunk_idx, chunk) in sources.chunks(2).enumerate() {
+                    let mut imgs = row().justify_end().gap(6.0);
+                    for (offset, source) in chunk.iter().enumerate() {
+                        let n = chunk_idx * 2 + offset;
+                        let key = match source {
+                            ImageSource::Url(url) => url.clone(),
+                            ImageSource::Inline { .. } => inline_key(&node.id, n),
+                        };
+                        imgs = imgs.child(image_el(s, &key, format!("user-image-{}-{n}", node.id), img_w, img_h, t));
+                    }
+                    stack = stack.child(imgs);
                 }
-                stack = stack.child(imgs);
             }
             if *images > sources.len() {
                 let hidden = *images - sources.len();

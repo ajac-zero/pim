@@ -2,7 +2,7 @@
  * Authorized image artifact handles for Pim's codemode-first agent runtime.
  *
  * Image-producing tools (`file_read`, `outpost_file_read`, `outpost_desktop_look`, `outpost_desktop_act`,
- * `outpost_browser_screenshot`, `generate_image`, and image-bearing `connector_call` results) store or reference
+ * `outpost_browser_screenshot`, and image-bearing `connector_call` results) store or reference
  * image bytes in Pim-managed object storage and return compact metadata plus an `ImageArtifactRef` handle.
  *
  * Pixels enter the model context ONLY when a script explicitly passes an authorized handle to `image()`.

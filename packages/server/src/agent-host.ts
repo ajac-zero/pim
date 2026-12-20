@@ -36,8 +36,6 @@ import { bindFetch, chatPrincipal, chatToolLimits, pimExtensions, timeZoneOf, ty
 import { BUILTIN_SKILLS } from "./builtin-skills.ts";
 import { connectedTo, pimWorkspace, skillsIndex } from "./space-workspace.ts";
 import { createSpaceExecutionEnv } from "./space-env.ts";
-import { CodexImagesClient } from "./codex-images.ts";
-import { imageEndpoints } from "./image-tools.ts";
 import { hostopsExtension } from "./hostops/tools.ts";
 import { createPimCodemodeExtension, DEFAULT_CODEMODE_MEMORY_BYTES, type PimCodemodeLimits } from "./codemode/engine.ts";
 import { createSandboxdCodemodeSandbox } from "./codemode/sandboxd-client.ts";
@@ -623,12 +621,6 @@ export function createAgentHost(options: AgentHostOptions) {
 		return { provider: pick.provider, modelId: pick.id, explicit };
 	}
 
-	/** Where an owner's images are drawn: their ChatGPT images sign-in, and the endpoints `PIM_IMAGE_MODEL` can name. `PIM_IMAGE_MODEL=off` has no `generate_image`. */
-	const imageSources = (ownerId: string): ToolDeps["images"] =>
-		env.PIM_IMAGE_MODEL?.trim() === "off"
-			? undefined
-			: { model: env.PIM_IMAGE_MODEL?.trim() || undefined, codex: () => (options.crypto ? new CodexImagesClient(db, options.crypto, ownerId, env, { fetch: options.fetch, now }) : undefined), endpoints: () => imageEndpoints(db, options.crypto, env, ownerId) };
-
 	/**
 	 * A fallback that answered becomes the chat's model. The failover (`./provider-failover.ts`) kept the fallback only for the turn, so the next message bounced back to the
 	 * model that had just failed (breaking the prompt cache), and this run's later rounds still compacted by that model's window. So when an answer comes from a model other
@@ -858,7 +850,7 @@ export function createAgentHost(options: AgentHostOptions) {
 		const models = await refreshCatalog(ownerId);
 		const metered = meter(limited(failover.wrap(models, ownerId), ownerId), (message, model, task) => void recordCall(ownerId, "background", null, null, `mc_${randomUUID()}`, message, model, undefined, task));
 		const registry = createRegistry();
-		const deps: ToolDeps = { ownerId, partitionId: partition.partitionId, runtime: db, app: options.app, forge: options.forge, relay: options.relay, fetch: bindFetch(options.fetch), now, toolTimeoutMs: options.stallMs?.tool, crypto: options.crypto, allowPrivateConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", images: imageSources(ownerId), imagesOf: imageSources, chatOf: (conversationId) => publicChatId(ownerId, conversationId) };
+		const deps: ToolDeps = { ownerId, partitionId: partition.partitionId, runtime: db, app: options.app, forge: options.forge, relay: options.relay, fetch: bindFetch(options.fetch), now, toolTimeoutMs: options.stallMs?.tool, crypto: options.crypto, allowPrivateConnectors: env.PIM_CONNECTOR_ALLOW_PRIVATE === "1", chatOf: (conversationId) => publicChatId(ownerId, conversationId) };
 		const ctx = (conversationId: number | string) => publicChatId(ownerId, conversationId).then((chat) => readContext(ownerId, chat));
 		/** Whether a computer is connected, asked once for the sections of one request. */
 		const computers = new Map<string, Promise<boolean>>();

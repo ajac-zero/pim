@@ -125,12 +125,6 @@ export function DeploymentSection() {
           "deploymentMemoryModel",
           off(settings.memoryModel, "deploymentSameAsDefault"),
         )}
-        {row(
-          "PIM_IMAGE_MODEL",
-          "deploymentImageModel",
-          off(settings.imageModel),
-          "deploymentImageModelHint",
-        )}
       </Group>
       <Group
         title={t("deploymentEveryone")}

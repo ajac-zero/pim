@@ -1,8 +1,8 @@
 /**
  * The person's files under /workspace as one filesystem, whether or not a computer is paired. `ObjectWorkspace` keeps them as the objects `<owner>/files/workspace/...` (purpose `file`)
- * in PostgreSQL and the object store, so the files screen, `generate_image`, uploads, the agent's file tools, skills and static apps all see the same files with no computer. `ComputerWorkspace`
+ * in PostgreSQL and the object store, so the files screen, uploads, the agent's file tools, skills and static apps all see the same files with no computer. `ComputerWorkspace`
  * is a paired `pim-computer` seen through the same operations, with the same answers (`ENOENT` is a `NotFoundError`, a refused conditional write a `WorkspaceConflict`). `workspaceOf` joins
- * them: with a computer connected its folder is the one that is written, and what only the objects have (an image drawn while it was offline) is still read, listed and searched, so a file is
+ * them: with a computer connected its folder is the one that is written, and what only the objects have (an upload while it was offline) is still read, listed and searched, so a file is
  * never in a place the tools cannot see.
  *
  * A folder is only what the keys under it say, so it is made by writing a file in it and goes when its last file does. The mtime of an object is when it was first stored.
@@ -534,7 +534,7 @@ const orLacks = <T>(work: Promise<T>): Promise<T | Error> => work.catch((error) 
 
 /**
  * A paired computer's files with the objects behind them. The computer is the one that is written; what it lacks, the objects answer: a read, a stat, a listing and a search all
- * include what only the objects have (`generate_image` and uploads while it was offline), and a conditional write to a file only they have goes to them, so the hash it was read
+ * include what only the objects have (an upload while it was offline), and a conditional write to a file only they have goes to them, so the hash it was read
  * at is still the one that is held. A delete takes the file from both, so it does not come back from the one that is left.
  */
 class HybridWorkspace implements SpaceWorkspace {

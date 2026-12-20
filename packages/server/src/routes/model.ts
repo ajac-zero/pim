@@ -1,6 +1,6 @@
 /**
  * The web app's model settings over the Gate: `GET /api/model` (the model agents run on when they have none of their own, the choices, the ChatGPT plan and the person's providers),
- * `PUT /api/model`, `PUT /api/model/utility`, `PUT /api/model/compaction`, the built-in services. The ChatGPT images sign-in is `chatgpt-images.ts`; this only reports whether it is connected.
+ * `PUT /api/model`, `PUT /api/model/utility`, `PUT /api/model/compaction`, the built-in services.
  * The choices are what the Gate can know: the plan's catalog when ChatGPT is signed in, the services whose key a person added, their own OpenAI-compatible endpoints,
  * the deployment's gateway and its default model. The Runner is what runs them, from its own catalog (`agent-host.ts`); a person's providers are `own:<id>` here and `<id>` there.
  */
@@ -11,7 +11,6 @@ import { BadRequestError, NotFoundError, PimError } from "@pim/app/errors";
 import { ok, type Route, route } from "@pim/app/http";
 import { providerCatalog, toWebProvider } from "@pim/app/web-providers";
 import { isThinkingLevel, THINKING_LEVELS } from "@pim/shared/thinking";
-import { CodexImagesSignIn } from "../codex-images.ts";
 import { compatibleProvider } from "../agent-host.ts";
 import { offeredModels } from "../deployment.ts";
 import { priceOf } from "../model-prices.ts";
@@ -139,7 +138,6 @@ export async function modelSettings(env: Env, app: any, p: any) {
 		compaction: { model: info(compaction), default: null, choices },
 		backgroundTasks: await backgroundTasksOf(app, p.ownerId),
 		chatgpt: { ...chatgpt, error: null },
-		chatgptImages: await new CodexImagesSignIn(app, env).status(p),
 		providers: [...providers.map((row: any) => ({ ...toWebProvider(row), provider: `${OWN}${row.id}` })), ...shared.map((row: any) => ({ ...toWebProvider(row), shared: true, provider: `${SHARED}${row.id}` }))],
 	};
 }

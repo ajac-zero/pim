@@ -56,17 +56,6 @@ real("guests, circles and the admin's agents", () => {
 	let runner: Process;
 	let app: App;
 	const mcp = fakeMcp();
-	// The host's image model: an OpenAI-compatible endpoint that answers every request with one tiny picture.
-	const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
-	const drawn: unknown[] = [];
-	const images: Server = createServer((req, res) => {
-		let raw = "";
-		req.on("data", (c) => (raw += c));
-		req.on("end", () => {
-			drawn.push(JSON.parse(raw));
-			res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ b64_json: PNG }] }));
-		});
-	});
 	const faux = fauxProvider({ provider: "faux", models: [{ id: "m" }] });
 	const toolUse = (...calls: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(calls, { stopReason: "toolUse" });
 	let n = 0;
@@ -98,7 +87,6 @@ real("guests, circles and the admin's agents", () => {
 
 	beforeAll(async () => {
 		await new Promise<void>((r) => mcp.server.listen(0, "127.0.0.1", r));
-		await new Promise<void>((r) => images.listen(0, "127.0.0.1", r));
 		const url = `http://127.0.0.1:${(mcp.server.address() as { port: number }).port}/mcp`;
 		const stack = await createStack();
 		d = { stack, nats: await startNats(), s3: await startS3(), gatePort: await freePort(), ingressSecret: "ingress" };
@@ -107,7 +95,7 @@ real("guests, circles and the admin's agents", () => {
 		// The compat routes read the process environment: the deployment's default model is one it offers everyone.
 		process.env.PIM_DEFAULT_MODEL = "faux/m";
 		gate = await start(d, "gate", {}, { ...keys, PIM_REGISTRATIONS_PER_ADDRESS: "1000" });
-		runner = await start(d, "runner", { pollMs: 40, providers: () => [faux.provider] }, { PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: stack.url("gate"), PIM_AI_GATEWAY_URL: `http://127.0.0.1:${(images.address() as { port: number }).port}`, PIM_IMAGE_MODEL: "gateway/draw-1", ...keys });
+		runner = await start(d, "runner", { pollMs: 40, providers: () => [faux.provider] }, { PIM_DEFAULT_MODEL: "faux/m", PIM_APP_DATABASE_URL: stack.url("gate"), ...keys });
 		host.web = new Client(base(gate), d.ingressSecret);
 		const claim = await app.identity.issueClaim("bootstrap", null, 3_600_000);
 		const registered = await host.web.call("POST", "/auth/register", { username: "anibal", bootstrap: claim, session: true });
@@ -126,7 +114,6 @@ real("guests, circles and the admin's agents", () => {
 	afterAll(async () => {
 		await Promise.allSettled([runner?.close(), gate?.close()]);
 		await new Promise((r) => mcp.server.close(r));
-		await new Promise((r) => images.close(r));
 		delete process.env.PIM_DEFAULT_MODEL;
 		await app?.db.end();
 		d?.nats.stop();
@@ -193,40 +180,42 @@ real("guests, circles and the admin's agents", () => {
 		expect((await new Client(base(gate), d.ingressSecret).call("GET", `/api/bots/${botId}`)).json).toMatchObject({ name: "Helper", description: "Helps with tickets." });
 		expect((await guest.web.call("GET", "/api/bot")).json.bot).toMatchObject({ description: "Helps with tickets." });
 
-		// Shared again after the agent changed, with settings left out: the tools, the ask list, the limits and the model stay, and the guest's copy follows at its next request. generate_image is shareable too.
+		// Shared again after the agent changed, with settings left out: the tools, the ask list, the limits and the model stay, and the guest's copy follows at its next request.
 		await host.web.call("PUT", `/api/agents/${agentId}`, { instructions: "Help with tickets, politely.", description: "Helps politely." });
 		const before = (await guest.web.call("GET", "/api/agents")).json.agents.find((a: any) => a.id === guestAgent);
 		expect(before.instructions).toBe("Help with tickets."); // the bot is what was last shared, not the agent as it is now
-		const again = await host.web.call("PUT", `/api/agents/${agentId}/bot`, { tools: ["search", "create_ticket", "delete_all", "generate_image"] });
-		expect(again.json).toMatchObject({ id: botId, dailyMessages: 5, dailyToolCalls: 4, tools: ["search", "create_ticket", "delete_all", "generate_image"], ask: ["create_ticket"], model: { provider: "faux", id: "m" } });
+		const again = await host.web.call("PUT", `/api/agents/${agentId}/bot`, { tools: ["search", "create_ticket", "delete_all"] });
+		expect(again.json).toMatchObject({ id: botId, dailyMessages: 5, dailyToolCalls: 4, tools: ["search", "create_ticket", "delete_all"], ask: ["create_ticket"], model: { provider: "faux", id: "m" } });
 		const after = (await guest.web.call("GET", "/api/agents")).json.agents.find((a: any) => a.id === guestAgent);
 		expect(after).toMatchObject({ instructions: "Help with tickets, politely.", description: "Helps politely.", model: { provider: "faux", id: "m" } });
 		expect((await guest.web.call("GET", "/api/bot")).json.bot).toMatchObject({ description: "Helps politely." });
-		expect((await host.web.call("PUT", `/api/agents/${agentId}/bot`, {})).json).toMatchObject({ tools: ["search", "create_ticket", "delete_all", "generate_image"], ask: ["create_ticket"] });
+		expect((await host.web.call("PUT", `/api/agents/${agentId}/bot`, {})).json).toMatchObject({ tools: ["search", "create_ticket", "delete_all"], ask: ["create_ticket"] });
 	});
 
-	it("lets a bot share generate_image: the host's image model draws it, the host keeps it under bots/, and the guest's chat has its own copy", async () => {
-		const painter = {} as Person;
-		painter.web = new Client(base(gate), d.ingressSecret);
-		const joined = await painter.web.call("POST", "/auth/register", { username: "painter", bot: botId, session: true });
+	it("ignores a generate_image a bot shared before the tool was removed", async () => {
+		// A bot shared by an earlier release keeps that tool in its saved settings: it is no longer anything Pim can do, so
+		// nothing offers it to the guest and nothing fails. Its own guest and chat, so the guests of the other tests are untouched.
+		const reader = {} as Person;
+		reader.web = new Client(base(gate), d.ingressSecret);
+		const joined = await reader.web.call("POST", "/auth/register", { username: "reader", bot: botId, session: true });
 		expect(joined.status).toBe(201);
-		painter.ownerId = joined.json.account.ownerId;
-		const mine = (await painter.web.call("GET", "/api/bot")).json.agent as string;
-		painter.chat = (await painter.web.call("POST", "/api/sessions", { title: "Art", agentId: mine })).json.id;
-		await send(painter, "what can I use?", false, toolUse(fauxToolCall("guest_tools", {})), toolUse(fauxToolCall("guest_call", { connector: "pim", tool: "generate_image", arguments: { prompt: "a cat in a hat", shape: "landscape" } })));
-		expect((await results(painter, "guest_tools"))[0]).toContain('"tool": "generate_image"');
-		const made = JSON.parse((await results(painter, "guest_call"))[0]!);
-		expect(made.image).toMatchObject({ type: "image/png", path: expect.stringMatching(/^\/workspace\/images\/.+\.png$/) });
-		expect(drawn).toEqual([expect.objectContaining({ prompt: "a cat in a hat", size: "1536x1024" })]);
-		const keys = (await d.stack.admin.query("SELECT key FROM pim_app.objects WHERE key LIKE $1 OR key LIKE $2 ORDER BY key", [`${host.ownerId}/files/workspace/bots/${botId}/${painter.ownerId}/%`, `${painter.ownerId}/files/workspace/images/%`])).rows.map((r) => r.key as string);
-		expect(keys).toHaveLength(2);
-		expect(keys.some((k) => k.startsWith(`${host.ownerId}/files/workspace/bots/${botId}/${painter.ownerId}/`))).toBe(true);
-		expect(keys.some((k) => k === `${painter.ownerId}${made.image.path.replace(/^/, "/files")}`)).toBe(true);
-	}, 180_000);
+		reader.ownerId = joined.json.account.ownerId;
+		const mine = (await reader.web.call("GET", "/api/bot")).json.agent as string;
+		reader.chat = (await reader.web.call("POST", "/api/sessions", { title: "Reading", agentId: mine })).json.id;
+		await d.stack.admin.query("UPDATE pim_app.bots SET settings = jsonb_set(settings, '{tools}', (settings->'tools') || '\"generate_image\"'::jsonb) WHERE id = $1", [botId]);
+		try {
+			await send(reader, "what can I use?", false, toolUse(fauxToolCall("guest_tools", {})));
+			const listed = (await results(reader, "guest_tools")).at(-1)!;
+			expect(listed).toContain("search");
+			expect(listed).not.toContain("generate_image");
+		} finally {
+			await d.stack.admin.query("UPDATE pim_app.bots SET settings = jsonb_set(settings, '{tools}', (settings->'tools') - 'generate_image') WHERE id = $1", [botId]);
+		}
+	}, 60_000);
 
 	it("gives a guest's agent only the host's shared tools: a read runs, a call that asks waits for the host, a tool it was not given does not exist", async () => {
 		await send(guest, "what can I use?", false, toolUse(fauxToolCall("guest_tools", {})), toolUse(fauxToolCall("fetch_url", { url: "https://example.com" })), toolUse(fauxToolCall("connector_tools", {})), toolUse(fauxToolCall("mark_done", {})), toolUse(fauxToolCall("codemode", { code: `try { await tools.fetch_url({ url: "https://example.com" }); return "ran"; } catch (error) { return error.message; }` })), toolUse(fauxToolCall("guest_call", { connector, tool: "search", arguments: { q: "printer" } })), toolUse(fauxToolCall("guest_call", { connector, tool: "internal", arguments: {} })));
-		const listed = (await results(guest, "guest_tools"))[0]!;
+		const listed = (await results(guest, "guest_tools")).at(-1)!;
 		expect(listed).toContain("create_ticket");
 		expect(listed).toContain('"asksFirst": true');
 		expect(listed).not.toContain("internal");

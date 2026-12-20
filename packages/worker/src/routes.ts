@@ -6,7 +6,6 @@ import { connectorScreens } from "@pim/server/routes/connectors";
 import { connectorRoutes } from "@pim/server/connector-routes";
 import { bootRoutes } from "@pim/server/routes/boot";
 import { modelRoutes } from "@pim/server/routes/model";
-import { chatgptImagesRoutes } from "@pim/server/routes/chatgpt-images";
 import { fileRoutes } from "@pim/server/routes/chat-files";
 import { bridgeRoutes } from "@pim/server/routes/app-bridge";
 import { adminCompatRoutesFor } from "@pim/server/routes/admin";
@@ -32,7 +31,6 @@ export function workerCompatRoutes(env: Record<string, string | undefined>, sand
 		...connectorRoutes(),
 		...bootRoutes,
 		...modelRoutes(env),
-		...chatgptImagesRoutes(env),
 		...fileRoutes(),
 		...bridgeRoutes(env),
 		...adminCompatRoutesFor(env),

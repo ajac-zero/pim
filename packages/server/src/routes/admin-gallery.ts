@@ -22,8 +22,6 @@ export const customApps = async (app: App): Promise<CustomApp[]> => ((await app.
 
 /** The models the deployment's AI gateway offers, narrowed by `PIM_MODELS` when it sets an allow-list. */
 export const gatewayModels = offeredModels;
-/** The tool a bot shares to let its guests make images, which the host's own image model draws. */
-export const SHARED_IMAGE_TOOL = "generate_image";
 
 type TemplateRow = { id: string; owner_id: string; agent_id: string; title: string; bundle: Bundle; published_at: Date; uses: number; username: string; display_name: string | null };
 
@@ -76,12 +74,11 @@ export function galleryRoutes(env: Env): Route[] {
 		return { id: r.bot.id as string, url: `${origin}/b/${r.bot.id}`, dailyMessages: s.dailyMessages ?? null, dailyToolCalls: s.dailyToolCalls ?? null, model: s.model ?? null, tools: s.tools ?? [], ask: s.ask ?? [], sharedAt: ms(r.bot.shared_at), guests: r.guests };
 	};
 
-	/** What of an agent's a bot can share: the tools of the connectors it uses that their owner has switched on, and `generate_image` unless this Pim makes no images. */
+	/** What of an agent's a bot can share: the tools of the connectors it uses that their owner has switched on. */
 	const shareableTools = async (app: App, p: Principal, agentId: string) => {
 		const agent = await app.agents.get(p, agentId);
 		const used = (await app.connectors.list(p)).filter((c) => agent.apps.includes(c.id) || agent.apps.includes(c.name));
 		const tools = used.flatMap((c) => c.enabledTools.map((name) => ({ name, appName: c.name as string | null, description: c.discoveredTools.find((t) => t.name === name)?.description ?? "", destructive: false })));
-		if (env.PIM_IMAGE_MODEL?.trim() !== "off") tools.push({ name: SHARED_IMAGE_TOOL, appName: null, description: "Make an image from a description; the chat shows it to the person.", destructive: false });
 		return { agent, tools };
 	};
 

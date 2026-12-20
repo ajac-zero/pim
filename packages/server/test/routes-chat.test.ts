@@ -1007,7 +1007,7 @@ describe("a chat an agent started for a task", () => {
 describe("joining, API tokens and the deployment screen", () => {
 	let people: Server;
 	let origin: string;
-	const env = { PIM_REGISTRATIONS_PER_ADDRESS: "7", PIM_MAX_ACCOUNTS: "lots", PIM_MODELS: "u1", PIM_MEMORY_LINES: "4", PIM_IMAGE_MODEL: "off", PIM_APPROVAL_POLICY: "sometimes" };
+	const env = { PIM_REGISTRATIONS_PER_ADDRESS: "7", PIM_MAX_ACCOUNTS: "lots", PIM_MODELS: "u1", PIM_MEMORY_LINES: "4", PIM_APPROVAL_POLICY: "sometimes" };
 	const ask = async (token: string | null, method: string, path: string, body?: unknown) => {
 		const res = await fetch(origin + path, { method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 		const text = await res.text();
@@ -1053,10 +1053,9 @@ describe("joining, API tokens and the deployment screen", () => {
 
 	it("shows what the deployment's variables say, and what could not be read, never a made-up value", async () => {
 		const shown = (await ask(ada, "GET", "/api/admin/deployment")).body;
-		expect(shown.settings).toMatchObject({ registration: "open", registrationsPerAddress: 7, maxAccounts: 0, models: ["u1"], memoryLines: 96, imageModel: null, utilityModel: null, approvalPolicy: "explicit" });
+		expect(shown.settings).toMatchObject({ registration: "open", registrationsPerAddress: 7, maxAccounts: 0, models: ["u1"], memoryLines: 96, utilityModel: null, approvalPolicy: "explicit" });
 		const problems = Object.fromEntries((shown.variables as { name: string; problem: string | null }[]).filter((v) => v.problem).map((v) => [v.name, v.problem]));
 		expect(Object.keys(problems).sort()).toEqual(["PIM_APPROVAL_POLICY", "PIM_MAX_ACCOUNTS", "PIM_MEMORY_LINES"]);
-		expect((shown.variables as { name: string; value: string | null }[]).find((v) => v.name === "PIM_IMAGE_MODEL")?.value).toBe("off");
 	});
 });
 

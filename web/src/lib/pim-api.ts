@@ -581,8 +581,6 @@ export type DeploymentSettings = {
   /** Null: the default model. */
   memoryModel: string | null;
   memoryLines: number;
-  /** Null: agents can't make images. */
-  imageModel: string | null;
   /** Members' limits; null for none. */
   limits: Limits;
   /** Null: learned from requests. */
@@ -1234,7 +1232,7 @@ export type GuestBot = {
 /** A tool of an agent's that a bot can share with its guests. */
 export type ShareableTool = {
   name: string;
-  /** Its connector; null for Pim's own, such as generate_image. */
+  /** Its connector; null for a tool of Pim's own. */
   appName: string | null;
   description: string;
   /** The connector says it changes or deletes things. */
@@ -1586,8 +1584,6 @@ export type ModelSettings = {
   /** Which background and utility jobs are on; missing on settings from before the switches. */
   backgroundTasks?: BackgroundTasks;
   chatgpt: ChatGPTStatus & { error: string | null };
-  /** Whether the plan is connected for images, which is a sign-in of its own. */
-  chatgptImages: ChatGPTStatus;
   /** Providers besides Workers AI and the ChatGPT plan: the admin's for everyone, then the person's own. */
   providers: ModelProvider[];
 };
@@ -2244,7 +2240,7 @@ export const pim = {
       method: "PUT",
       body: JSON.stringify(settings),
     }),
-  /** What of the agent's you can share with a bot's guests: its connected apps' tools, and generate_image while you make images. */
+  /** What of the agent's you can share with a bot's guests: its connected apps' tools. */
   agentBotTools: (id: string) =>
     call<{ tools: ShareableTool[] }>(`/agents/${id}/bot-tools`).then(
       (body) => body.tools,
@@ -2722,15 +2718,6 @@ export const pim = {
       body: JSON.stringify({ url }),
     }),
   chatgptLogout: () => call<ChatGPTStatus>("/chatgpt", { method: "DELETE" }),
-  chatgptImagesLogin: () =>
-    call<{ url: string }>("/chatgpt/images/login", { method: "POST" }),
-  chatgptImagesCallback: (url: string) =>
-    call<ChatGPTStatus>("/chatgpt/images/callback", {
-      method: "POST",
-      body: JSON.stringify({ url }),
-    }),
-  chatgptImagesLogout: () =>
-    call<ChatGPTStatus>("/chatgpt/images", { method: "DELETE" }),
   email: () => call<EmailState>("/email"),
   startEmail: (address: string) =>
     call<EmailState>("/email", {

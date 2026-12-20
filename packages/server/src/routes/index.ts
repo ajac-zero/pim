@@ -21,7 +21,6 @@ import { usageRoutes } from "./usage.ts";
 import { bridgeRoutes } from "./app-bridge.ts";
 import { notificationRoutes } from "./notifications.ts";
 import { connectorScreens } from "./connectors.ts";
-import { chatgptImagesRoutes } from "./chatgpt-images.ts";
 import { guestRoutes } from "./guests.ts";
 import { hostRoutes, managedComputerRoutes } from "../hostops/routes.ts";
 
@@ -76,7 +75,6 @@ export const webCompatRoutesFor = (env: Record<string, string | undefined>): Rou
 	...bootRoutes,
 	// Model settings first: /api/providers/built-in is answered by both, and the model work's answer is the one the provider forms use.
 	...modelRoutes(env),
-	...chatgptImagesRoutes(env),
 	// The computer host and host operations, and a person's computer where the host keeps it (`../hostops/`): before the computer routes, which answer none paired.
 	...hostRoutes({ env }),
 	...filesOverBoth(managedComputerRoutes(computerRoutes()), fileRoutes()),

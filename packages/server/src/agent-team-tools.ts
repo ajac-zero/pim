@@ -260,7 +260,7 @@ export function teamTools(deps: TeamDeps): ToolRegistration[] {
 
 	const updateAgent = deps.read(
 		"update_agent",
-		"Change yourself, the agent this chat is with, or another of the person's agents: its name, role, description, instructions, or how it looks in the sidebar: its emoji and color, or an image as its icon, such as one made with generate_image or found on the web. Do it when the person asks. Only the fields you give change, at once.",
+		"Change yourself, the agent this chat is with, or another of the person's agents: its name, role, description, instructions, or how it looks in the sidebar: its emoji and color, or an image as its icon, such as one found on the web. Do it when the person asks. Only the fields you give change, at once.",
 		Type.Object({
 			id: O(S({ description: "The id of another of the person's agents to change instead of yourself, from your_agents." })),
 			name: O(S({ minLength: 1, maxLength: 60 })),

@@ -20,8 +20,6 @@ import {
   EMPTY_IMAGES,
   EmailedMessage,
   EventNotice,
-  GeneratedImage,
-  generatedImagePath,
   ModelSwitchNotice,
   Speaker,
   ThinkingDot,
@@ -101,19 +99,6 @@ const ARTIFACT_TOOLS = new Set([
   "artifact_update",
   "artifact_show",
 ]);
-
-/** The tool whose answer names an image it saved to your files, shown as the image. */
-const IMAGE_TOOL = "generate_image";
-
-/** The description a `generate_image` call drew from, for the image's alt text. */
-function promptOf(call: FunctionCallItem): string | undefined {
-  try {
-    const { prompt } = JSON.parse(call.arguments) as { prompt?: unknown };
-    return typeof prompt === "string" ? prompt : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 /** What each model problem tells the person; never the provider's own text. */
 const PROBLEM_TEXT: Record<ModelProblem, TranslationKey> = {
@@ -565,9 +550,8 @@ export const Thread = memo(function Thread({
   const forkable = !visit;
 
   /*
-   * Only user-facing approvals, tasks, apps and images are drawn from tool
-   * calls. An image a visit's agent made is in that space's files, which
-   * this app can't open.
+   * Only user-facing approvals, tasks and apps are drawn from tool calls; the
+   * rest of a turn's steps stay in the work list, whichever tools they name.
    */
   const rows = useMemo(
     () =>
@@ -579,10 +563,7 @@ export const Thread = memo(function Thread({
             outputs.get(call.call_id)?.status !== "incomplete") ||
           history.delegations.has(call.call_id) ||
           (ARTIFACT_TOOLS.has(call.name) &&
-            artifactReference(outputs.get(call.call_id)?.output) !== null) ||
-          (!visit &&
-            call.name === IMAGE_TOOL &&
-            generatedImagePath(outputs.get(call.call_id)?.output) !== null),
+            artifactReference(outputs.get(call.call_id)?.output) !== null),
         refused: (call) => outputs.get(call.call_id)?.status === "incomplete",
         work: {
           running: view.running,
@@ -613,7 +594,6 @@ export const Thread = memo(function Thread({
       approvalsByCall,
       history.delegations,
       outputs,
-      visit,
       view.running,
       view.lines,
     ],
@@ -738,13 +718,6 @@ export const Thread = memo(function Thread({
       if (emailOf(call)) return "other";
       if (history.delegations.has(call.call_id)) return "other";
       if (artifactReference(outputs.get(call.call_id)?.output)) return "other";
-      if (
-        call.name === IMAGE_TOOL &&
-        !visit &&
-        generatedImagePath(outputs.get(call.call_id)?.output)
-      ) {
-        return "other";
-      }
     }
     return "none";
   };
@@ -1096,18 +1069,6 @@ export const Thread = memo(function Thread({
             reference={artifact}
             sessionId={sessionId}
             live={synced && !shownWith.current?.keys.has(entry.key)}
-          />
-        );
-      }
-      const image =
-        call.name === IMAGE_TOOL &&
-        generatedImagePath(outputs.get(call.call_id)?.output);
-      if (image && !visit) {
-        return (
-          <GeneratedImage
-            key={entry.key}
-            path={image}
-            prompt={promptOf(call)}
           />
         );
       }

@@ -15,7 +15,6 @@ import type { Actor } from "@pim/forge/authz";
 import { BRANCH_OR_COMMIT, COMMIT, MAX_DIFF_CHARS, MAX_TEST_RUNS, brief, diffText, latestTests, listing, testRun, threadArg } from "./coding-tools.ts";
 import type { RelayBus } from "@pim/app/relay";
 import { computerTools, isOutpostToolName, OUTPOST_TARGET_KEY, OutpostTargetSchema, parseOutpostTarget, type OutpostTargetArg } from "./computer-tools.ts";
-import { type ImageSources, imageTools } from "./image-tools.ts";
 import { diffViaForge, runTestsViaForge, viaForge } from "./runner-forge-proxy.ts";
 import type { ForgeParts } from "./forge-assembly.ts";
 import type { EnvelopeCrypto } from "@pim/contracts/platform";
@@ -52,10 +51,6 @@ export type ToolDeps = {
 	allowPrivateConnectors?: boolean | undefined;
 	/** The longest a tool may run before its call ends with an error instead of holding the chat; default 10 minutes. */
 	toolTimeoutMs?: number | undefined;
-	/** Where images can be drawn (`./image-tools.ts`); absent leaves `generate_image` out, as `PIM_IMAGE_MODEL=off` does. */
-	images?: ImageSources | undefined;
-	/** Where any owner's images are drawn: a bot's guests draw on their host's image model (`./guest-tools.ts`). */
-	imagesOf?: ((ownerId: string) => ImageSources | undefined) | undefined;
 	/** The public id of the chat that a pi conversation is. */
 	chatOf(conversationId: number | string): Promise<string | null>;
 };
@@ -215,7 +210,7 @@ export const ADMIN_EXTENSION = "pim-admin";
  * All Pim agent tools now run behind the `codemode` gateway (`callers: ["tools"]`) rather than direct model schemas.
  */
 const DEFERRED_PREFIXES = ["hostops_", "admin_", "ui_", "coding_", "desktop_", "browser_", "outpost_", "canvas_", "app_"];
-const DEFERRED_TOOLS = new Set(["pim_diagnostics", "pim_health", "trigger", "trigger_computer_grant", "generate_image", "create_agent", "update_agent", "read_chat", "move_memory", "create_memory_scope", "share_memory_scope", "find_connector", "list_connectors", "connect_connector", "manage_connectors", "add_custom_connector", "http_request"]);
+const DEFERRED_TOOLS = new Set(["pim_diagnostics", "pim_health", "trigger", "trigger_computer_grant", "create_agent", "update_agent", "read_chat", "move_memory", "create_memory_scope", "share_memory_scope", "find_connector", "list_connectors", "connect_connector", "manage_connectors", "add_custom_connector", "http_request"]);
 export const isDeferred = (tool: string): boolean => DEFERRED_TOOLS.has(tool) || DEFERRED_PREFIXES.some((prefix) => tool.startsWith(prefix));
 
 /** A namespace of `codemode` (the tools an extension brings), and which tools are in it. The description is what the model reads of it in the prompt. */
@@ -233,7 +228,7 @@ export const TOOL_GROUPS: readonly ToolGroup[] = [
 	{ name: "apps", description: "Apps the person uses and the canvas beside the chat: list backend apps; open Pim files and static apps in the canvas and read what is selected.", owns: (tool) => tool === "app_backends" || tool.startsWith("canvas_") },
 	{ name: "triggers", description: "Triggers: run an agent on a schedule, when a connector reports something, or when something happens on an Outpost.", owns: exactly("trigger", "trigger_computer_grant") },
 	{ name: "agents", description: "The person's other agents: hand one a task, make an agent, change an agent.", owns: exactly("delegate", "create_agent", "update_agent") },
-	{ name: "chat", description: "This chat and others: read another chat, mark this one Done, draw an image, read what the person set in a ui block of your reply, email the person.", owns: exactly("read_chat", "mark_done", "mark_task_chats_done", "generate_image", "ui_state", "email_me") },
+	{ name: "chat", description: "This chat and others: read another chat, mark this one Done, read what the person set in a ui block of your reply, email the person.", owns: exactly("read_chat", "mark_done", "mark_task_chats_done", "ui_state", "email_me") },
 	{ name: "admin", description: "Running this Pim (the admin's agents only): its admin API, its app's own routes, diagnostics and health.", owns: (tool) => (ADMIN_TOOL_NAMES as readonly string[]).includes(tool) },
 ];
 const groupOf = (tool: string) => TOOL_GROUPS.find((group) => group.owns(tool));
@@ -709,9 +704,6 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	// The person's computer: files, shell, browser, desktop (`./computer-tools.ts`).
 	tools.push(...computerTools({ ownerId, partitionId, runtime, app: deps.app, relay: deps.relay, chatOf: deps.chatOf }, { ops, principalOf }));
 
-	// Images: `generate_image`, saved to the person's files.
-	if (deps.images) tools.push(...imageTools({ ownerId, partitionId, runtime, app: deps.app, images: deps.images, relay: deps.relay, fetch: fetcher, now: deps.now, chatOf: deps.chatOf }, { ops, principalOf }));
-
 	// The owner's connected MCP servers: their tools, with each one's Off, Ask or On.
 	const transport: Transport = { fetch: fetcher, allowPrivate: deps.allowPrivateConnectors === true, check: publicUrl };
 	const connectors = connectorToolset({ ownerId, partitionId, runtime, app: deps.app, crypto: deps.crypto, transport, ops, owner, now: deps.now, chatOf: deps.chatOf, principalOf });
@@ -723,7 +715,7 @@ export function pimExtensions(deps: ToolDeps, sections: PromptSection[]) {
 	// An admin's agents run the deployment (`./admin-tools.ts`); everyone else is refused there.
 	tools.push(...adminTools({ ownerId, app: deps.app, forge: deps.forge, env: process.env, principalOf, chatOf: deps.chatOf, relay: deps.relay, runtime: runtime as never }));
 	// A guest's agent, and a chat that is someone's visit to a bot, work with a short list of tools: nothing of the owner's computer, files, coding or other connectors.
-	tools.push(...guestToolset({ ownerId, partitionId, runtime, app: deps.app, crypto: deps.crypto, transport, ops, owner, now: deps.now, chatOf: deps.chatOf, imagesOf: deps.imagesOf, fetch: deps.fetch }));
+	tools.push(...guestToolset({ ownerId, partitionId, runtime, app: deps.app, crypto: deps.crypto, transport, ops, owner, now: deps.now, chatOf: deps.chatOf }));
 	// Every tool call that gets this far counts against the owner's day (migration 0621); once the day's allowance is used the call is refused with the space's usual message.
 	const defaultToolCalls = /^\d+$/.test(process.env.PIM_LIMIT_DAILY_TOOL_CALLS?.trim() ?? "") ? Number(process.env.PIM_LIMIT_DAILY_TOOL_CALLS) : null;
 	const withinToolCalls = () => runtime.read<{ ok: boolean }>(ownerId, "SELECT pim_app.runner_count_tool_call($1, $2) AS ok", [ownerId, defaultToolCalls]).then((r) => r.rows[0]?.ok !== false, () => true);

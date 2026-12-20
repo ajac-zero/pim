@@ -10,6 +10,7 @@ mod pages;
 mod palette;
 pub mod pip;
 mod popovers;
+pub mod sidebar;
 pub mod tab_bar;
 
 use rune::{Cx, El, col, row, text};
@@ -31,11 +32,7 @@ pub fn view(s: &Pim, cx: &mut Cx<Pim>) -> El {
         Phase::SignedOut => auth::auth(s, &t),
         Phase::Ready => shell(s, &t, &k, viewport, cx, &mut layer),
     };
-    let win_bg = t.background.alpha(if t.dark { 0.86 } else { 0.88 });
-    let mut root = col().w_full().h_full().fill(win_bg).child(body);
-    if s.phase == Phase::Ready && s.canvas_open() && s.active_chat_id().is_some() {
-        root = root.child(pip::pip_chat(s, &t, viewport));
-    }
+    let mut root = col().w_full().h_full().fill(t.frame).child(body);
     if s.phase == Phase::Ready
         && let Some(pop) = popovers::active_popover(s, &t)
     {
@@ -57,22 +54,73 @@ fn notice(line: &str, t: &Tokens) -> El {
         row()
             .px(16.0)
             .py(10.0)
-            .radius(18.0)
+            .radius(14.0)
             .continuous_corners()
             .fill(t.popover)
-            .border(1.0, t.border)
-            .shadow(6.0, 20.0, t.shadow_color)
+            .border(1.0, t.card_border)
+            .shadow(4.0, 18.0, t.shadow_color)
             .child(text(line.to_string()).font(t.meta_font(500.0)).color(t.foreground)),
     )
 }
 
-/// The shell: the Liquid Glass header over one full-width body. A chat tab with Canvas open gives the whole body to the
-/// Canvas, and the conversation floats over it as the popup chat (see [`pip::pip_chat`]).
+/// Arc-style framed shell: tinted outer frame + 248px collapsible left sidebar wrapping
+/// an 8px bezel around rounded 12px inset card(s). Chat + Canvas renders as two side-by-side
+/// rounded inset cards separated by a 6px gutter.
 fn shell(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), cx: &mut Cx<Pim>, layer: &mut Vec<El>) -> El {
     let leading = effective_tab_bar_leading_inset(cfg!(target_os = "macos"), cx.titlebar_inset(), cx.is_full_screen());
-    let header = tab_bar::tab_bar(s, t, viewport.0, leading);
-    let body = if s.canvas_open() { canvas::canvas(s, t, k, layer, cx) } else { main_pane(s, t, k, viewport, layer) };
-    col().w_full().h_full().min_h(0.0).fill(t.background).child(header).child(col().key("body").w_full().grow(1.0).min_h(0.0).child(body))
+    let sidebar_w = if s.sidebar_open { sidebar::SIDEBAR_WIDTH } else { 0.0 };
+    let bezel_l = if s.sidebar_open { 0.0 } else { 8.0 };
+    let stage_w = (viewport.0 - sidebar_w - bezel_l - 8.0).max(320.0);
+
+    let stage_content = if s.canvas_open() {
+        if s.canvas_expanded || s.active_chat_id().is_none() {
+            inset_card(t, canvas::canvas(s, t, k, stage_w, layer, cx))
+        } else {
+            let gutter = 6.0;
+            let chat_w = ((stage_w - gutter) * 0.50).max(280.0);
+            let canvas_w = ((stage_w - gutter) - chat_w).max(280.0);
+            row()
+                .key("split-stage")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .gap(gutter)
+                .child(inset_card(t, main_pane(s, t, k, (chat_w, viewport.1), layer)).w(0.0).grow(1.0).min_w(0.0))
+                .child(inset_card(t, canvas::canvas(s, t, k, canvas_w, layer, cx)).w(0.0).grow(1.0).min_w(0.0))
+        }
+    } else {
+        inset_card(t, main_pane(s, t, k, (stage_w, viewport.1), layer))
+    };
+
+    let stage = col()
+        .key("body")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .pt(8.0)
+        .pb(8.0)
+        .pr(8.0)
+        .pl(bezel_l)
+        .child(stage_content);
+
+    let mut frame = row().key("arc-shell").w_full().h_full().min_h(0.0).fill(t.frame);
+    if s.sidebar_open {
+        frame = frame.child(sidebar::sidebar(s, t, leading));
+    }
+    frame.child(stage)
+}
+
+fn inset_card(t: &Tokens, child: El) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(t.background)
+        .border(1.0, t.card_border)
+        .child(child)
 }
 
 fn main_pane(s: &Pim, t: &Tokens, k: &rune_kit::Kit, viewport: (f32, f32), layer: &mut Vec<El>) -> El {

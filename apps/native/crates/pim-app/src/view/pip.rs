@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! The floating Liquid Glass popup chat (PiP) in the bottom-right corner over the full-screen Canvas: a compact agent
 //! header (drag it to move the card), minimize-to-pill and expand-to-chat buttons, the conversation's recent messages
 //! in a scrollable list, and an inline reply bar.

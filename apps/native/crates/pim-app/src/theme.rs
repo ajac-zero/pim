@@ -317,6 +317,16 @@ fn color(hex: &str) -> Color {
 #[derive(Debug, Clone, Copy)]
 pub struct Tokens {
     pub dark: bool,
+    /// Outer Arc window frame & sidebar tint.
+    pub frame: Color,
+    /// Sidebar favorite tile & search pill fill.
+    pub frame_tile: Color,
+    /// Hover fill for sidebar rows and tiles.
+    pub frame_tile_hover: Color,
+    /// Active chat pill fill in the sidebar.
+    pub frame_active: Color,
+    /// Crisp 1px inset card hairline border.
+    pub card_border: Color,
     pub background: Color,
     pub surface: Color,
     pub chrome: Color,
@@ -383,33 +393,38 @@ impl Tokens {
         if dark {
             Tokens {
                 dark: true,
-                background: color("#0e1015"),
-                surface: color("#171a22"),
-                chrome: color("#0a0c10"),
-                tab_inactive: color("#171a22"),
-                foreground: color("#f5f5f7"),
-                popover: color("#171a22"),
+                frame: color("#1c1a24"),
+                frame_tile: color("#272432"),
+                frame_tile_hover: color("#322e40"),
+                frame_active: color("#343043"),
+                card_border: Color::WHITE.alpha(0.09),
+                background: color("#141418"),
+                surface: color("#1c1c22"),
+                chrome: color("#1c1a24"),
+                tab_inactive: color("#22202c"),
+                foreground: color("#f2f1f5"),
+                popover: color("#1e1d26"),
                 primary,
                 primary_foreground: color("#ffffff"),
-                secondary: color("#232733"),
-                muted: color("#1b1f29"),
-                muted_foreground: color("#9aa1b3"),
+                secondary: color("#282632"),
+                muted: color("#201f29"),
+                muted_foreground: color("#9794a3"),
                 destructive: color("#ff5147"),
                 link,
                 success: color("#36c96c"),
                 warning: color("#f0a030"),
-                border: Color::WHITE.alpha(0.10),
-                input: color("#323849"),
+                border: Color::WHITE.alpha(0.08),
+                input: color("#353344"),
                 ring: primary,
-                bubble: color("#26324a"),
-                bubble_foreground: color("#f2f4f8"),
-                glass: color("#171a22").alpha(0.72),
-                glass_strong: color("#1b1f29").alpha(0.78),
+                bubble: color("#2b2838"),
+                bubble_foreground: color("#f2f1f5"),
+                glass: color("#1e1d26").alpha(0.94),
+                glass_strong: color("#1c1c22").alpha(0.96),
                 glass_tab: Color::WHITE.alpha(0.06),
-                tab_active: color("#2a2f3d").alpha(0.86),
-                rim_top: Color::WHITE.alpha(0.24),
+                tab_active: color("#2d2a3a"),
+                rim_top: Color::WHITE.alpha(0.16),
                 rim_bottom: Color::WHITE.alpha(0.05),
-                shadow_color: Color::BLACK.alpha(0.5),
+                shadow_color: Color::BLACK.alpha(0.45),
                 font_family,
                 body_size,
                 meta_size,
@@ -430,33 +445,38 @@ impl Tokens {
         } else {
             Tokens {
                 dark: false,
-                background: color("#fafbfd"),
+                frame: color("#e7e3ec"),
+                frame_tile: color("#f2f0f6"),
+                frame_tile_hover: color("#dfd9e8"),
+                frame_active: color("#dbd4e5"),
+                card_border: Color::BLACK.alpha(0.09),
+                background: color("#fbfaf7"),
                 surface: color("#ffffff"),
-                chrome: color("#f1f3f8"),
-                tab_inactive: color("#e8ebf2"),
-                foreground: color("#1d1d1f"),
+                chrome: color("#e7e3ec"),
+                tab_inactive: color("#e2dde9"),
+                foreground: color("#1c1b1f"),
                 popover: color("#ffffff"),
                 primary,
                 primary_foreground: color("#ffffff"),
-                secondary: color("#ebebf0"),
-                muted: color("#f2f2f7"),
-                muted_foreground: color("#6e6e73"),
+                secondary: color("#edeaf2"),
+                muted: color("#f3f1f6"),
+                muted_foreground: color("#686573"),
                 destructive: color("#d70015"),
                 link,
                 success: color("#1f8f54"),
                 warning: color("#b86b00"),
                 border: Color::BLACK.alpha(0.08),
-                input: color("#d2d2d7"),
+                input: color("#d2ceda"),
                 ring: primary,
-                bubble: color("#e4eaf6"),
-                bubble_foreground: color("#1d1d1f"),
-                glass: color("#ffffff").alpha(0.72),
-                glass_strong: color("#ffffff").alpha(0.78),
-                glass_tab: Color::WHITE.alpha(0.5),
+                bubble: color("#e6e1ee"),
+                bubble_foreground: color("#1c1b1f"),
+                glass: color("#ffffff").alpha(0.96),
+                glass_strong: color("#ffffff").alpha(0.98),
+                glass_tab: Color::WHITE.alpha(0.65),
                 tab_active: color("#ffffff"),
                 rim_top: Color::WHITE.alpha(0.95),
                 rim_bottom: Color::BLACK.alpha(0.06),
-                shadow_color: color("#1b2540").alpha(0.14),
+                shadow_color: color("#241b35").alpha(0.12),
                 font_family,
                 body_size,
                 meta_size,
@@ -549,20 +569,20 @@ mod tests {
     fn liquid_glass_tokens_match_spec_in_daylight_and_obsidian() {
         let day = Tokens::daylight();
         assert!(!day.dark);
-        assert_eq!(hex(day.background), "#fafbfd");
+        assert_eq!(hex(day.background), "#fbfaf7");
         assert_eq!(hex(day.tab_active), "#ffffff");
         assert!(day.glass.a < 1.0 && day.glass_strong.a < 1.0 && day.glass_tab.a < 1.0, "Liquid Glass surfaces are translucent");
         assert!(day.rim_top.a > day.rim_bottom.a, "the specular rim is brightest along the top edge");
-        assert_eq!(hex(day.foreground), "#1d1d1f");
-        assert_eq!(hex(day.muted_foreground), "#6e6e73");
+        assert_eq!(hex(day.foreground), "#1c1b1f");
+        assert_eq!(hex(day.muted_foreground), "#686573");
         assert_eq!(hex(day.primary), "#007aff");
 
         let dark = Tokens::obsidian();
         assert!(dark.dark);
-        assert_eq!(hex(dark.background), "#0e1015");
-        assert_eq!(hex(dark.surface), "#171a22");
+        assert_eq!(hex(dark.background), "#141418");
+        assert_eq!(hex(dark.surface), "#1c1c22");
         assert!(dark.glass.a < 1.0 && dark.glass_strong.a < 1.0, "smoked glass is translucent");
-        assert_eq!(hex(dark.foreground), "#f5f5f7");
+        assert_eq!(hex(dark.foreground), "#f2f1f5");
         assert_eq!(hex(dark.primary), "#0a84ff");
     }
 

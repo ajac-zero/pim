@@ -58,6 +58,10 @@ pub fn on_key(s: &mut Pim, key: &KeyEvent, tx: &mut Tx) -> bool {
                 s.open_page(PageKind::Settings);
                 true
             }
+            Key::Command('\\') => {
+                s.toggle_sidebar();
+                true
+            }
             Key::Command('v') => s.paste_image_if_available(),
             Key::Command(d @ '1'..='9') => {
                 let digit = (*d as u8) - b'0';

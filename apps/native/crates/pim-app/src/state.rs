@@ -314,7 +314,11 @@ pub struct Pim {
     pub detach_spawner: DetachSpawner,
     /// The New Tab screen's prompt bar.
     pub new_tab: NewTabPrompt,
-    /// Files open in the full-screen Canvas, and the one showing.
+    /// Whether the left Arc sidebar is expanded.
+    pub sidebar_open: bool,
+    /// Whether the Canvas card is expanded to full width (hiding the chat split).
+    pub canvas_expanded: bool,
+    /// Files open in the Canvas, and the one showing.
     pub canvas_tabs: Vec<String>,
     pub canvas_active: Option<String>,
 }
@@ -411,6 +415,8 @@ impl Pim {
             pending_copy: None,
             detach_spawner: default_detach_spawner(),
             new_tab: NewTabPrompt::new(),
+            sidebar_open: true,
+            canvas_expanded: false,
             canvas_tabs: Vec::new(),
             canvas_active: None,
         }
@@ -1604,11 +1610,20 @@ impl Pim {
     }
 
     pub fn close_canvas(&mut self) {
+        self.canvas_expanded = false;
         self.tabs.active_tab_mut().canvas_open = false;
         self.canvas.inline_ui_key = None;
         self.canvas.inline_ui_title = None;
         self.canvas_tabs.clear();
         self.canvas_active = None;
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+    }
+
+    pub fn toggle_canvas_expanded(&mut self) {
+        self.canvas_expanded = !self.canvas_expanded;
     }
 
     pub fn toggle_canvas(&mut self) {

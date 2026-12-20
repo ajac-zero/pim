@@ -1,0 +1,439 @@
+//! Arc-inspired left sidebar: traffic-light bar with collapse & unread bell, ⌘K search pill,
+//! 2x2 Favorites grid (Files, Coding, Schedule, Computers), Pinned agents, + New Chat,
+//! age-grouped chat list, and bottom Space/Account/Settings footer.
+
+use pim_client::model::Session;
+use rune::{Color, El, ScrollSpec, col, el, row, text};
+
+use crate::state::{Pim, Popover};
+use crate::tabs::PageKind;
+use crate::theme::Tokens;
+use crate::widgets::*;
+
+pub const SIDEBAR_WIDTH: f32 = 248.0;
+pub const TOP_BAR_HEIGHT: f32 = 44.0;
+
+pub fn sidebar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
+    let top = top_bar(s, t, leading_inset);
+    let search = search_pill(s, t);
+    let favs = favorites_grid(s, t);
+    let pinned = pinned_agents(s, t);
+    let new_chat = new_chat_row(t);
+    let chats = chat_list(s, t);
+    let footer = sidebar_footer(s, t);
+
+    col()
+        .key("sidebar")
+        .w(SIDEBAR_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.frame)
+        .child(top)
+        .child(col().w_full().px(10.0).gap(10.0).pb(8.0).child(search).child(favs))
+        .child(pinned)
+        .child(col().w_full().px(10.0).py(4.0).child(hairline_h(t)))
+        .child(col().w_full().px(10.0).py(2.0).child(new_chat))
+        .child(chats)
+        .child(footer)
+}
+
+fn top_bar(s: &Pim, t: &Tokens, leading_inset: f32) -> El {
+    let unread = s.unread_chats().len();
+    let collapse = row()
+        .key("sidebar-toggle")
+        .size(28.0, 28.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label("Hide sidebar")
+        .help(format!("Hide sidebar ({})", shortcut("\\")))
+        .focusable(true)
+        .hover_fill(t.frame_tile_hover)
+        .child(icon_el(LucideIcon::PanelLeft, 15.5, t.muted_foreground))
+        .on_press(|s: &mut Pim| s.toggle_sidebar());
+
+    let bell_active = s.popover == Some(Popover::Unread);
+    let mut bell = row()
+        .key("hd-bell")
+        .size(28.0, 28.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label(if unread == 0 { "Unread chats".to_string() } else { format!("Unread chats ({unread})") })
+        .help(if unread == 0 { "Unread chats".to_string() } else { format!("Unread chats ({unread})") })
+        .checked(bell_active)
+        .focusable(true)
+        .fill(if bell_active { t.frame_active } else { Color::TRANSPARENT })
+        .hover_fill(t.frame_tile_hover)
+        .child(icon_el(LucideIcon::Bell, 15.5, if bell_active { t.foreground } else { t.muted_foreground }))
+        .on_press(|s: &mut Pim| s.toggle_popover(Popover::Unread));
+
+    if unread > 0 {
+        bell = bell.child(
+            row()
+                .key("hd-bell-badge")
+                .absolute(14.0, -2.0)
+                .h(15.0)
+                .min_w(15.0)
+                .px(3.5)
+                .radius(7.5)
+                .center()
+                .fill(t.foreground)
+                .border(1.5, t.frame)
+                .child(text(if unread > 9 { "9+".to_string() } else { unread.to_string() }).font(font(9.5, 700.0)).color(t.background)),
+        );
+    }
+
+    row()
+        .key("sidebar-top")
+        .w_full()
+        .h(TOP_BAR_HEIGHT)
+        .pr(10.0)
+        .center_y()
+        .window_drag()
+        .child(el().w(leading_inset).h_full().window_drag())
+        .child(el().grow(1.0).h_full().window_drag())
+        .child(row().gap(4.0).center_y().child(collapse).child(bell))
+}
+
+fn search_pill(s: &Pim, t: &Tokens) -> El {
+    let open = s.palette.is_some();
+    row()
+        .key("hd-search")
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(8.0)
+        .radius(10.0)
+        .continuous_corners()
+        .center_y()
+        .role("button")
+        .label(format!("Search ({})", shortcut("K")))
+        .help(format!("Search or jump ({})", shortcut("K")))
+        .focusable(true)
+        .fill(if open { t.frame_active } else { t.frame_tile })
+        .border(1.0, t.border)
+        .hover_fill(t.frame_tile_hover)
+        .child(icon_el(LucideIcon::Search, 14.0, t.muted_foreground))
+        .child(text("Search or jump…".to_string()).font(font(12.5, 400.0)).color(t.muted_foreground).truncate().grow(1.0))
+        .child(text(shortcut("K")).font(font(11.0, 500.0)).color(t.muted_foreground.alpha(0.8)))
+        .on_press(|s: &mut Pim| {
+            s.close_popover();
+            s.open_palette();
+        })
+}
+
+fn favorites_grid(s: &Pim, t: &Tokens) -> El {
+    let page = s.active_page();
+    let (_, tone) = s.outpost.badge();
+    let outpost_dot = match tone {
+        crate::outpost::Tone::Good => Some(t.success),
+        crate::outpost::Tone::Warn => Some(t.warning),
+        crate::outpost::Tone::Bad => Some(t.destructive),
+        crate::outpost::Tone::Quiet => None,
+    };
+
+    let r1 = row()
+        .w_full()
+        .gap(6.0)
+        .child(fav_tile("hd-files", LucideIcon::Folder, "Files", page == Some(PageKind::Files), None, t, |s| s.open_page(PageKind::Files)))
+        .child(fav_tile("hd-coding", LucideIcon::Code2, "Coding", page == Some(PageKind::Coding), None, t, |s| s.open_page(PageKind::Coding)));
+    let r2 = row()
+        .w_full()
+        .gap(6.0)
+        .child(fav_tile("hd-schedule", LucideIcon::Clock, "Schedule", page == Some(PageKind::Triggers), None, t, |s| s.open_page(PageKind::Triggers)))
+        .child(fav_tile(
+            "hd-computers",
+            LucideIcon::Monitor,
+            "Computers",
+            s.popover == Some(Popover::Outposts) || page == Some(PageKind::Outpost),
+            outpost_dot,
+            t,
+            |s| s.toggle_popover(Popover::Outposts),
+        ));
+
+    col().key("sidebar-favorites").w_full().gap(6.0).child(r1).child(r2)
+}
+
+fn fav_tile(
+    key: &str,
+    icon: LucideIcon,
+    label: &str,
+    active: bool,
+    status_dot: Option<Color>,
+    t: &Tokens,
+    on_press: impl Fn(&mut Pim) + 'static,
+) -> El {
+    let mut tile = row()
+        .key(key.to_string())
+        .w(0.0)
+        .grow(1.0)
+        .h(40.0)
+        .px(10.0)
+        .gap(7.0)
+        .radius(10.0)
+        .continuous_corners()
+        .center_y()
+        .role("button")
+        .label(label.to_string())
+        .help(label.to_string())
+        .checked(active)
+        .focusable(true)
+        .fill(if active { t.frame_active } else { t.frame_tile })
+        .border(1.0, if active { t.primary.alpha(0.35) } else { t.border })
+        .hover_fill(t.frame_tile_hover)
+        .child(icon_el(icon, 14.5, if active { t.foreground } else { t.muted_foreground }))
+        .child(text(label.to_string()).font(font(12.5, if active { 600.0 } else { 500.0 })).color(t.foreground).truncate().shrink());
+
+    if let Some(c) = status_dot {
+        tile = tile.child(el().absolute(92.0, 6.0).size(6.0, 6.0).radius(3.0).fill(c));
+    }
+
+    tile.on_press(on_press)
+}
+
+fn pinned_agents(s: &Pim, t: &Tokens) -> El {
+    if s.agents.is_empty() {
+        return col().w_full();
+    }
+    let mut section = col()
+        .key("sidebar-pinned")
+        .w_full()
+        .px(10.0)
+        .pt(6.0)
+        .pb(4.0)
+        .gap(2.0)
+        .child(row().px(8.0).pb(3.0).child(text("PINNED".to_string()).font(font(10.5, 600.0)).color(t.muted_foreground)));
+
+    for ag in s.agents.iter().take(5) {
+        let id = ag.id.clone();
+        let name = ag.name.clone();
+        let active = matches!(
+            &s.tabs.active_tab().kind,
+            crate::tabs::TabKind::NewChat { agent_id: Some(aid) } if aid == &ag.id
+        );
+        section = section.child(
+            row()
+                .key(format!("pinned-agent-{}", ag.id))
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(9.0)
+                .radius(8.0)
+                .continuous_corners()
+                .center_y()
+                .role("button")
+                .label(format!("New chat with {name}"))
+                .focusable(true)
+                .fill(if active { t.frame_active } else { Color::TRANSPARENT })
+                .hover_fill(t.frame_tile_hover)
+                .child(agent_avatar(s, Some(ag), &name, 20.0, t))
+                .child(text(name).font(font(13.0, if active { 600.0 } else { 500.0 })).color(t.foreground).truncate().grow(1.0))
+                .on_press(move |s: &mut Pim| s.new_chat(Some(id.clone()))),
+        );
+    }
+    section
+}
+
+fn new_chat_row(t: &Tokens) -> El {
+    row()
+        .key("new-chat")
+        .w_full()
+        .h(32.0)
+        .px(8.0)
+        .gap(8.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center_y()
+        .role("button")
+        .label("New Chat")
+        .help(format!("New Chat ({})", shortcut("N")))
+        .focusable(true)
+        .hover_fill(t.frame_tile_hover)
+        .child(icon_el(LucideIcon::Plus, 14.5, t.muted_foreground))
+        .child(text("New Chat".to_string()).font(font(13.0, 500.0)).color(t.foreground))
+        .on_press(|s: &mut Pim| s.new_chat(None))
+}
+
+fn chat_list(s: &Pim, t: &Tokens) -> El {
+    let active_chat = s.active_chat_id().map(str::to_string);
+    let mut sessions: Vec<&Session> = s
+        .sidebar
+        .sessions
+        .iter()
+        .filter(|c| !c.done || active_chat.as_deref() == Some(c.id.as_str()))
+        .collect();
+    sessions.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+
+    let now = s.now();
+    let mut today = Vec::new();
+    let mut yesterday = Vec::new();
+    let mut week = Vec::new();
+    let mut older = Vec::new();
+
+    const DAY_MS: i64 = 86_400_000;
+    for sess in sessions {
+        let age = (now - sess.updated_at).max(0);
+        if age < DAY_MS {
+            today.push(sess);
+        } else if age < 2 * DAY_MS {
+            yesterday.push(sess);
+        } else if age < 7 * DAY_MS {
+            week.push(sess);
+        } else {
+            older.push(sess);
+        }
+    }
+
+    let mut list = col().w_full().px(10.0).py(6.0).gap(10.0);
+    for (label, group) in [("TODAY", today), ("YESTERDAY", yesterday), ("THIS WEEK", week), ("OLDER", older)] {
+        if group.is_empty() {
+            continue;
+        }
+        let mut sec = col()
+            .w_full()
+            .gap(2.0)
+            .child(row().px(8.0).pb(2.0).child(text(label.to_string()).font(font(10.5, 600.0)).color(t.muted_foreground)));
+        for sess in group {
+            let is_active = active_chat.as_deref() == Some(sess.id.as_str());
+            sec = sec.child(chat_row(s, sess, is_active, t));
+        }
+        list = list.child(sec);
+    }
+
+    col()
+        .key("sidebar-chats")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(list)
+}
+
+fn chat_row(s: &Pim, sess: &Session, active: bool, t: &Tokens) -> El {
+    let id = sess.id.clone();
+    let title = sess.display_title().to_string();
+    let waiting = s.approvals_for(&sess.id).count() > 0;
+    let running = sess.busy;
+    let unread = !active && sess.unread;
+
+    let indicator = if waiting {
+        Some(t.warning)
+    } else if running {
+        Some(t.primary)
+    } else if unread {
+        Some(t.primary.alpha(0.75))
+    } else {
+        None
+    };
+
+    let mut r = row()
+        .key(format!("sb-chat-{}", sess.id))
+        .w_full()
+        .h(32.0)
+        .px(9.0)
+        .gap(8.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center_y()
+        .role("button")
+        .label(title.clone())
+        .help(title.clone())
+        .checked(active)
+        .focusable(true)
+        .fill(if active { t.frame_active } else { Color::TRANSPARENT })
+        .hover_fill(if active { t.frame_active } else { t.frame_tile_hover })
+        .child(
+            text(title)
+                .font(font(13.0, if active { 600.0 } else { 400.0 }))
+                .color(if active { t.foreground } else { t.foreground.alpha(0.86) })
+                .truncate()
+                .shrink()
+                .grow(1.0),
+        );
+
+    if let Some(c) = indicator {
+        r = r.child(dot(6.0, c));
+    }
+
+    r.on_press(move |s: &mut Pim| s.open_chat(&id))
+}
+
+fn sidebar_footer(s: &Pim, t: &Tokens) -> El {
+    let pending = s.pending_approvals().count() + s.unread_notifications();
+    let menu_active = s.popover == Some(Popover::UserMenu);
+    let page = s.active_page();
+
+    let username = s
+        .account
+        .as_ref()
+        .and_then(|a| a.username.as_deref())
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or("Anibal")
+        .to_string();
+
+    let mut space_row = row()
+        .key("hd-menu")
+        .w_full()
+        .h(32.0)
+        .px(8.0)
+        .gap(8.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center_y()
+        .role("button")
+        .label("Account and pages")
+        .help("Spaces, approvals, memory and agents")
+        .checked(menu_active)
+        .focusable(true)
+        .fill(if menu_active { t.frame_active } else { Color::TRANSPARENT })
+        .hover_fill(t.frame_tile_hover)
+        .child(icon_el(LucideIcon::Package, 14.5, t.muted_foreground))
+        .child(text("Personal".to_string()).font(font(12.5, 500.0)).color(t.foreground).grow(1.0));
+    if pending > 0 {
+        space_row = space_row.child(dot(6.5, t.warning));
+    }
+    space_row = space_row
+        .child(icon_el(LucideIcon::MoreHorizontal, 15.0, t.muted_foreground))
+        .on_press(|s: &mut Pim| s.toggle_popover(Popover::UserMenu));
+
+    let settings_active = page == Some(PageKind::Settings);
+    let settings_btn = row()
+        .key("hd-settings")
+        .size(28.0, 28.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center()
+        .role("button")
+        .label(format!("Settings ({})", shortcut(",")))
+        .help(format!("Settings ({})", shortcut(",")))
+        .checked(settings_active)
+        .focusable(true)
+        .fill(if settings_active { t.frame_active } else { Color::TRANSPARENT })
+        .hover_fill(t.frame_tile_hover)
+        .child(icon_el(LucideIcon::Settings, 15.5, if settings_active { t.foreground } else { t.muted_foreground }))
+        .on_press(|s: &mut Pim| s.open_page(PageKind::Settings));
+
+    let account_row = row()
+        .w_full()
+        .h(36.0)
+        .px(8.0)
+        .gap(9.0)
+        .center_y()
+        .child(user_avatar(&account_initial(s), 24.0, t))
+        .child(text(username).font(font(13.0, 500.0)).color(t.foreground).truncate().grow(1.0))
+        .child(settings_btn);
+
+    col()
+        .key("sidebar-footer")
+        .w_full()
+        .px(10.0)
+        .pb(10.0)
+        .pt(4.0)
+        .gap(4.0)
+        .child(hairline_h(t))
+        .child(space_row)
+        .child(account_row)
+}

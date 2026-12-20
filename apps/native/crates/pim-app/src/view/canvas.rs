@@ -8,7 +8,7 @@ use crate::widgets::*;
 
 /// The full-screen Canvas: every pixel of the window under the header, edge to edge. The chat floats over it as the popup
 /// chat, so the Canvas only draws its own file tabs and the open file.
-pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, cx: &mut Cx<Pim>) -> El {
+pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>, _cx: &mut Cx<Pim>) -> El {
     let tabs = s.canvas_tabs.clone();
     let active = s.canvas_active.clone().unwrap_or_else(|| tabs.first().cloned().unwrap_or_default());
     let bar_inner = if tabs.len() > 1 {
@@ -43,7 +43,7 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, cx: &mut Cx<Pim
             inner = inner.child(
                 col()
                     .key(format!("canvas-tab-{}", tab))
-                    .h(44.0)
+                    .h(48.0)
                     .child(tab_row)
                     .child(indicator)
                     .role("button")
@@ -52,7 +52,7 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, cx: &mut Cx<Pim
                     .on_press(move |s: &mut Pim| s.select_canvas_tab(&select_path)),
             );
         }
-        row().key("canvas-tab-bar").w_full().h(44.0).px(8.0).gap(8.0).center_y().child(inner).child(spacer()).child(icon_button(
+        row().key("canvas-tab-bar").w_full().h(48.0).px(8.0).gap(8.0).center_y().child(inner).child(spacer()).child(icon_button(
             "canvas-close",
             LucideIcon::X,
             "Close canvas",
@@ -64,40 +64,42 @@ pub fn canvas(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, cx: &mut Cx<Pim
         row()
             .key("canvas-tab-single")
             .w_full()
-            .h(44.0)
+            .h(48.0)
             .px(12.0)
             .gap(8.0)
             .center_y()
             .child(text(name.to_string()).font(t.meta_font(600.0)).color(t.foreground))
             .child(spacer())
-            .child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
+            .child(icon_button("canvas-expand", if s.canvas_expanded { LucideIcon::Minimize2 } else { LucideIcon::Maximize2 }, if s.canvas_expanded { "Split view" } else { "Expand canvas" }, t, |s| s.toggle_canvas_expanded())).child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
     } else {
+        let single_name = s.canvas.file.as_ref().and_then(|f| f.path.rsplit('/').next()).unwrap_or("Canvas");
         row()
             .key("canvas-tab-single")
             .w_full()
-            .h(44.0)
-            .px(12.0)
+            .h(48.0)
+            .px(16.0)
             .center_y()
-            .child(text("Canvas".to_string()).font(t.meta_font(600.0)).color(t.foreground))
+            .window_drag()
+            .child(text(single_name.to_string()).font(font(14.5, 600.0)).color(t.foreground))
             .child(spacer())
-            .child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
+            .child(icon_button("canvas-expand", if s.canvas_expanded { LucideIcon::Minimize2 } else { LucideIcon::Maximize2 }, if s.canvas_expanded { "Split view" } else { "Expand canvas" }, t, |s| s.toggle_canvas_expanded())).child(icon_button("canvas-close", LucideIcon::X, "Close canvas", t, |s| s.close_canvas()))
     };
-    let tab_bar = col().w_full().fill(t.background).child(bar_inner).child(hairline_h(t));
+    let tab_bar = col().w_full().child(bar_inner).child(hairline_h(t));
 
     let body = if let Some(file) = &s.canvas.file {
-        file_view(s, file, (cx.window_size().0 - 64.0).clamp(320.0, 1040.0), t, k, layer)
+        file_view(s, file, (pane_w - 48.0).clamp(260.0, 960.0), t, k, layer)
     } else {
         col().w_full().grow(1.0).center().child(meta("No file open", t.muted_foreground))
     };
 
-    col().key("canvas").w_full().grow(1.0).min_h(0.0).fill(t.background).child(tab_bar).child(body)
+    col().key("canvas").w_full().grow(1.0).min_h(0.0).child(tab_bar).child(body)
 }
 
 fn file_view(s: &Pim, file: &crate::state::OpenFile, max_w: f32, t: &Tokens, k: &Kit, layer: &mut Vec<El>) -> El {
     if file.loading {
         return col().w_full().grow(1.0).center().child(meta("Loading…", t.muted_foreground));
     }
-    let mut header = row().w_full().h(36.0).px(12.0).gap(8.0).center_y().fill(t.surface);
+    let mut header = row().w_full().h(34.0).px(16.0).gap(8.0).center_y();
     let name = file.path.rsplit('/').next().unwrap_or("File");
     header = header.child(text(name.to_string()).font(t.meta_font(500.0)).color(t.foreground));
     if file.dirty() {

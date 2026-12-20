@@ -1,18 +1,24 @@
 use super::*;
 
 #[test]
-fn horizontal_tab_bar_replaces_sidebar_and_supports_new_tab_and_close() {
+fn arc_shell_sidebar_and_new_tab_work_together() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
-    assert!(h.has("tab-bar") && h.has("tab-bar-tabs") && h.has("tab-new") && h.has("header-actions"));
-    assert!(!h.has("sidebar"), "permanent left sidebar is removed");
+    assert!(h.has("arc-shell") && h.has("sidebar") && h.has("sidebar-favorites") && h.has("sidebar-chats"));
+    assert!(h.has("hd-search") && h.has("hd-files") && h.has("hd-coding") && h.has("hd-schedule") && h.has("hd-computers"));
 
-    // Cmd+T opens a Chrome-style New Tab with the official Pim hero, prompt bar, and Previous Chats list.
+    // Collapsing and re-expanding the sidebar via toggle button works cleanly.
+    h.click("sidebar-toggle");
+    assert!(!h.has("sidebar"));
+    h.click("sidebar-toggle");
+    assert!(h.has("sidebar"));
+
+    // Cmd+T opens a New Tab with the official Pim hero, prompt bar, and Previous Chats list inside the inset card.
     h.chord('t');
     assert!(h.has("new-tab") && h.has("new-tab-hero") && h.has("new-tab-prompt") && h.has("previous-chats"));
     let tree = h.rt.accessibility_json().to_string();
     assert!(tree.contains("Plan the Lisbon trip"), "New Tab lists previous chats");
 
-    // Clicking a previous chat opens it in the active tab.
+    // Clicking a previous chat opens it in the active card.
     h.click("recent-chat-c1");
     assert!(h.has("chat-pane"));
 }
@@ -34,20 +40,20 @@ fn unread_bell_popover_lists_unread_chats_and_reopens_closed_threads() {
     h.frames(2);
     assert!(h.has("popover-unread") && h.has("unread-row-c2"));
 
-    // Clicking the unread chat opens it in a tab and clears the popover.
+    // Clicking the unread chat opens it and clears the popover.
     h.click("unread-row-c2");
     assert!(!h.has("popover-unread"));
     assert_eq!(h.rt.state.active_chat_id(), Some("c2"));
 }
 
 #[test]
-fn full_screen_canvas_shows_floating_pip_popup_chat_and_live_openui() {
+fn split_canvas_shows_chat_and_live_openui_side_by_side() {
     let mut h = Harness::boot(|s| {
         scenes::canvas_openui(s);
         s.canvas_tabs = vec!["/workspace/trip.openui".into(), "/workspace/notes.md".into()];
         s.canvas_active = Some("/workspace/trip.openui".into());
     });
-    assert!(h.has("tab-bar") && h.has("canvas") && h.has("pip-chat"));
+    assert!(h.has("arc-shell") && h.has("split-stage") && h.has("chat-pane") && h.has("canvas"));
     assert!(h.has("canvas-tab-bar") && h.has("canvas-tab-/workspace/trip.openui") && h.has("canvas-tab-/workspace/notes.md"));
     assert!(h.has("canvas-openui") && h.rt.accessibility_json().to_string().contains("Where should I start?"));
 
@@ -56,13 +62,13 @@ fn full_screen_canvas_shows_floating_pip_popup_chat_and_live_openui() {
     assert_eq!(h.rt.state.canvas_tabs, vec!["/workspace/trip.openui".to_string()]);
     assert!(h.rt.state.tabs.active_tab().canvas_open);
 
-    // Closing the canvas returns to full-width linear chat without PiP.
+    // Closing the canvas returns to focused single-card chat.
     h.click("canvas-close");
-    assert!(!h.rt.state.tabs.active_tab().canvas_open && !h.has("canvas") && !h.has("pip-chat"));
+    assert!(!h.rt.state.tabs.active_tab().canvas_open && !h.has("canvas") && !h.has("split-stage") && h.has("chat-pane"));
 }
 
 #[test]
-fn a_live_canvas_open_notice_opens_full_screen_openui_with_pip_chat() {
+fn a_live_canvas_open_notice_opens_split_openui_beside_chat() {
     let mut h = Harness::boot(|s| scenes::open_chat(s, false));
     h.fake.answer(
         "GET",
@@ -79,6 +85,6 @@ fn a_live_canvas_open_notice_opens_full_screen_openui_with_pip_chat() {
     });
     h.until("the live openui file", |s| s.canvas.file.as_ref().is_some_and(|f| !f.loading && f.path == "/workspace/trip.openui"));
     h.frames(3);
-    assert!(h.rt.state.tabs.active_tab().canvas_open && h.has("canvas") && h.has("canvas-openui") && h.has("pip-chat"));
+    assert!(h.rt.state.tabs.active_tab().canvas_open && h.has("split-stage") && h.has("canvas") && h.has("canvas-openui") && h.has("chat-pane"));
     assert!(h.rt.accessibility_json().to_string().contains("Where should I start?"));
 }

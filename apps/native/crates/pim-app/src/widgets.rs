@@ -78,9 +78,14 @@ pub fn glass(el: El, t: &Tokens, radius: f32, kind: Glass) -> El {
     out
 }
 
-/// An elevated Liquid Glass popover / floating card surface (a column).
+/// An elevated popover / floating card surface (crisp layered surface, no muddy blur).
 pub fn frosted_surface(t: &Tokens, radius: f32) -> El {
-    glass(col(), t, radius, Glass::Float)
+    col()
+        .radius(radius)
+        .continuous_corners()
+        .fill(t.popover)
+        .border(1.0, t.card_border)
+        .shadow(4.0, 20.0, t.shadow_color)
 }
 
 /// A circular ghost icon button (28x28 pt). Pure icon, accessible label & tooltip.

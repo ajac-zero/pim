@@ -341,7 +341,7 @@ fn opening_a_chat_follows_it_marks_it_read_and_draws_its_transcript_with_sidebar
     assert!(h.has("user-1") && h.has("assistant-4") && h.has("activity-activity:4"));
     assert!(!h.has("reply-msg-4") && h.has("retry-msg-4") && h.has("compact-msg-4") && h.has("cost-msg-4"));
     assert!(h.has("composer"), "persistent bottom composer is always visible in chat");
-    assert!(h.has("tab-bar"), "horizontal Liquid Glass tab bar is present");
+    assert!(h.has("sidebar") && h.has("arc-shell"), "Arc framed shell and sidebar are present");
 }
 
 #[test]
@@ -457,10 +457,10 @@ fn shortcuts_do_nothing_on_the_sign_in_screen() {
 fn the_theme_switches_between_apple_daylight_and_warm_dark_and_is_remembered() {
     let mut h = Harness::boot(|s| scenes::open_page(s, PageKind::Settings));
     assert_eq!(h.rt.state.prefs.appearance, Appearance::Light, "Apple Daylight is default");
-    assert_eq!(hex(h.rt.state.tokens().background), "#fafbfd");
+    assert_eq!(hex(h.rt.state.tokens().background), "#fbfaf7");
     h.click("theme-dark");
     assert_eq!(h.rt.state.prefs.appearance, Appearance::Dark);
-    assert_eq!(hex(h.rt.state.tokens().background), "#0e1015");
+    assert_eq!(hex(h.rt.state.tokens().background), "#141418");
     assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Dark);
     h.click("theme-light");
     assert_eq!(crate::prefs::Prefs::load(h.dir.path()).appearance, Appearance::Light);

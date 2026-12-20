@@ -26,14 +26,14 @@ use crate::widgets::*;
 pub fn active_popover(s: &Pim, t: &Tokens) -> Option<El> {
     let pop = s.popover?;
     let (anchor_key, side, align, card) = match pop {
-        Popover::Outposts => ("hd-computers", Side::Bottom, Align::End, outposts_popover(s, t)),
-        Popover::Unread => ("hd-bell", Side::Bottom, Align::End, unread_popover(s, t)),
+        Popover::Outposts => ("hd-computers", Side::Right, Align::Start, outposts_popover(s, t)),
+        Popover::Unread => ("hd-bell", Side::Right, Align::Start, unread_popover(s, t)),
         Popover::NewTabAgent => ("nt-agent-pill", Side::Bottom, Align::Start, agent_picker_popover(s, t)),
         Popover::Context => ("tb-context", Side::Bottom, Align::End, context_popover(s, t)),
         Popover::SessionInfo => ("tb-info", Side::Bottom, Align::End, session_info_popover(s, t)),
         Popover::Minimap => ("tb-minimap", Side::Bottom, Align::End, minimap_popover(s, t)),
-        Popover::Customize => ("hd-settings", Side::Bottom, Align::End, customize_popover(s, t)),
-        Popover::UserMenu => ("hd-menu", Side::Bottom, Align::End, user_menu_popover(s, t)),
+        Popover::Customize => ("hd-settings", Side::Top, Align::Start, customize_popover(s, t)),
+        Popover::UserMenu => ("hd-menu", Side::Top, Align::Start, user_menu_popover(s, t)),
     };
 
     let anchored = card
@@ -42,9 +42,10 @@ pub fn active_popover(s: &Pim, t: &Tokens) -> Option<El> {
         // Swallow presses inside the popover so the scrim does not dismiss it.
         .on_press(|_: &mut Pim| {});
 
+    let scrim_x = if s.sidebar_open { crate::view::sidebar::SIDEBAR_WIDTH } else { 0.0 };
     Some(
         el().key("popover-scrim")
-            .absolute(0.0, crate::view::tab_bar::TAB_BAR_HEIGHT)
+            .absolute(scrim_x, 0.0)
             .w_full()
             .h_full()
             .fill(Color::TRANSPARENT)

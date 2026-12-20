@@ -36,7 +36,7 @@ const PEEK_MIN_W: f32 = 112.0;
 const PEEK_MAX_W: f32 = 180.0;
 
 pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
-    let header = chat_header(s, t);
+    let header = chat_header(s, t, pane_w);
     let body = match &s.tabs.active_tab().kind {
         TabKind::NewChat { .. } => new_chat_body(s, t),
         TabKind::Chat { .. } => transcript_linear(s, t, k, pane_w, layer),
@@ -44,32 +44,106 @@ pub fn chat_pane(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>)
     };
     // The transcript fills the pane edge to edge; the Liquid Glass composer pill floats over its bottom.
     let stage = col().key("chat-stage").w_full().grow(1.0).min_h(0.0).child(body).child(composer::composer_overlay(s, t, k, layer));
-    col().key("chat-pane").w_full().h_full().min_h(0.0).fill(t.background).child(header).child(stage)
+    col().key("chat-pane").w_full().h_full().min_h(0.0).child(header).child(stage)
 }
 
-/// The slim title row under the header: the agent and chat title on the left; tags, context, info, minimap and Done on
-/// the right. (Tabs, search, the Bell and Canvas live in the header.)
-fn chat_header(s: &Pim, t: &Tokens) -> El {
+/// Arc-style inset card header: chat title and compact agent pill on the left; Canvas, Done and subtle info controls on the right.
+fn chat_header(s: &Pim, t: &Tokens, pane_w: f32) -> El {
     let is_chat = s.tabs.active_tab().kind.is_chat();
     let title = s.active_chat_id().and_then(|id| s.session(id)).map(|sess| sess.display_title().to_string()).unwrap_or_else(|| "New chat".into());
     let agent = s.current_agent();
     let agent_name = agent.map(|a| a.name.as_str()).unwrap_or("Pim");
-    let left = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(10.0)
+    let agent_pill = row()
+        .h(24.0)
+        .pl(4.0)
+        .pr(9.0)
+        .gap(6.0)
+        .radius(12.0)
+        .continuous_corners()
         .center_y()
-        .child(agent_avatar(s, agent, agent_name, 26.0, t))
-        .child(text(title).key("chat-title").font(t.body_font(600.0)).color(t.foreground).truncate().shrink())
-        .child(meta(agent_name, t.muted_foreground));
-    let mut right = row().gap(2.0).center_y();
+        .fill(t.muted)
+        .child(agent_avatar(s, agent, agent_name, 16.0, t))
+        .child(text(agent_name.to_string()).font(font(12.0, 500.0)).color(t.muted_foreground));
+
+    let mut left = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
+    if !s.sidebar_open {
+        left = left.child(
+            row()
+                .key("sidebar-toggle")
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .continuous_corners()
+                .center()
+                .role("button")
+                .label("Show sidebar")
+                .help(format!("Show sidebar ({})", shortcut("\\")))
+                .focusable(true)
+                .hover_fill(t.secondary)
+                .child(icon_el(LucideIcon::PanelLeft, 15.5, t.muted_foreground))
+                .on_press(|s: &mut Pim| s.toggle_sidebar()),
+        );
+    }
+    left = left
+        .child(text(title).key("chat-title").font(font(14.5, 600.0)).color(t.foreground).truncate().shrink())
+        .child(agent_pill);
+
+    let mut right = row().gap(6.0).center_y();
+    let narrow = pane_w < 640.0;
     if is_chat {
-        if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
+        if !narrow && let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
             for tag in sess.tags.iter().take(3) {
-                right = right
-                    .child(row().px(7.0).py(2.0).radius(7.0).fill(t.muted).child(text(format!("#{tag}")).font(t.meta_font(500.0)).color(t.muted_foreground)));
+                right = right.child(
+                    row()
+                        .px(7.0)
+                        .py(2.0)
+                        .radius(7.0)
+                        .fill(t.muted)
+                        .child(text(format!("#{tag}")).font(t.meta_font(500.0)).color(t.muted_foreground)),
+                );
             }
         }
+        let canvas_open = s.canvas_open();
+        let canvas_btn = row()
+            .key("hd-canvas")
+            .h(30.0)
+            .px(if narrow { 8.0 } else { 11.0 })
+            .gap(if narrow { 0.0 } else { 6.0 })
+            .radius(8.0)
+            .continuous_corners()
+            .center_y()
+            .role("button")
+            .label(if canvas_open { "Close Canvas" } else { "Open Canvas" })
+            .checked(canvas_open)
+            .focusable(true)
+            .fill(if canvas_open { t.secondary } else { Color::TRANSPARENT })
+            .border(1.0, t.border)
+            .hover_fill(t.secondary)
+            .child(icon_el(LucideIcon::PanelRight, 14.0, if canvas_open { t.foreground } else { t.muted_foreground }))
+            .children(if narrow { vec![] } else { vec![text("Canvas".to_string()).font(font(12.5, 500.0)).color(t.foreground)] })
+            .on_press(|s: &mut Pim| s.toggle_canvas());
+        right = right.child(canvas_btn);
+
+        if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
+            let (icon, label, text_lbl) = if sess.done { (LucideIcon::RotateCcw, "Reopen chat", "Reopen") } else { (LucideIcon::Check, "Mark done", "Done") };
+            let done_btn = row()
+                .key("done-toggle")
+                .h(30.0)
+                .px(if narrow { 8.0 } else { 11.0 })
+                .gap(if narrow { 0.0 } else { 5.0 })
+                .radius(8.0)
+                .continuous_corners()
+                .center_y()
+                .role("button")
+                .label(label.to_string())
+                .focusable(true)
+                .border(1.0, t.border)
+                .hover_fill(t.secondary)
+                .child(icon_el(icon, 13.5, t.muted_foreground))
+                .children(if narrow { vec![] } else { vec![text(text_lbl.to_string()).font(font(12.5, 500.0)).color(t.foreground)] })
+                .on_press(|s: &mut Pim| s.toggle_done());
+            right = right.child(done_btn);
+        }
+
         let gauge = context_usage_fraction(s);
         right = right
             .child(toolbar_icon_button(
@@ -83,12 +157,18 @@ fn chat_header(s: &Pim, t: &Tokens) -> El {
             .child(toolbar_icon_button("tb-info", LucideIcon::Info, "Session info", s.popover == Some(Popover::SessionInfo), t, |s| {
                 s.toggle_popover(Popover::SessionInfo)
             }));
-        if let Some(sess) = s.active_chat_id().and_then(|id| s.session(id)) {
-            let (icon, label) = if sess.done { (LucideIcon::RotateCcw, "Reopen chat") } else { (LucideIcon::Check, "Mark done") };
-            right = right.child(icon_button("done-toggle", icon, label, t, |s| s.toggle_done()));
-        }
     }
-    row().key("chat-header").w_full().h(46.0).px(20.0).gap(8.0).center_y().child(left).child(right)
+    row()
+        .key("chat-header")
+        .w_full()
+        .h(48.0)
+        .px(20.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        .window_drag()
+        .child(left)
+        .child(right)
 }
 
 fn transcript_linear(s: &Pim, t: &Tokens, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
@@ -147,7 +227,7 @@ fn transcript(s: &Pim, t: &Tokens, k: &Kit, layer: &mut Vec<El>, compact_width: 
     let peek_w = (!compact_width && peek_avail >= PEEK_MIN_W).then(|| peek_avail.min(PEEK_MAX_W));
     let target_id = s.reply_mode.as_ref().and_then(|r| r.target_node_id.as_deref());
 
-    let mut column = col().w_full().py(22.0).gap(20.0);
+    let mut column = col().w_full().pt(16.0).pb(20.0).gap(18.0);
 
     if chat.next_before.is_some() {
         column = column.child(centered_row(
@@ -300,15 +380,16 @@ fn render_node_body(
                 let bubble = col()
                     .key(format!("user-{}", node.id))
                     .max_w(520.0)
-                    .px(16.0)
-                    .py(11.0)
-                    .radius(0.0)
+                    .px(15.0)
+                    .py(10.0)
+                    .radius(14.0)
+                    .continuous_corners()
                     .gap(6.0)
                     .fill(t.bubble)
                     .child(text(clean_body).font(t.body_font(400.0)).color(t.bubble_foreground).wrap().selectable(true));
                 stack = stack.child(bubble);
             }
-            row().w_full().justify_end().items_end().gap(10.0).child(stack).child(user_avatar(&account_initial(s), 28.0, t))
+            row().w_full().justify_end().items_end().child(stack)
         }
         NodeKind::System { text: line } => row().key(format!("system-{}", node.id)).w_full().justify_center().child(meta(line, t.muted_foreground).wrap()),
         NodeKind::Compaction { summary, .. } => {
@@ -337,7 +418,9 @@ fn render_node_body(
                 .collect();
             let mut ids = ui_block_ids(&sources).into_iter();
 
-            let mut content = col().key(format!("assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(10.0);
+            let mut content = col().key(format!("assistant-{}", node.id)).grow(1.0).min_w(0.0).gap(8.0).child(
+                row().h(26.0).gap(8.0).center_y().child(text(agent_name.to_string()).font(font(13.5, 600.0)).color(t.foreground)),
+            );
             if let Some(act_summary) = act {
                 content = content.child(activity(s, act_summary, t, k));
             }
@@ -432,7 +515,8 @@ fn action_chip(key: &str, ic: LucideIcon, label: &str, active: bool, t: &Tokens,
     row()
         .key(key.to_string())
         .size(26.0, 26.0)
-        .radius(0.0)
+        .radius(7.0)
+        .continuous_corners()
         .center()
         .role("button")
         .label(label.to_string())
@@ -496,23 +580,43 @@ pub(super) fn markdown_el(s: &Pim, src: &str, key: String, streaming: bool, max_
 
 fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
     let open = act.running || s.expanded.contains(&act.id);
+    let n_steps = act.steps.len();
+    let steps_str = format!("{n_steps} step{}", if n_steps == 1 { "" } else { "s" });
     let label = if act.running {
-        "Working…".to_string()
+        if n_steps > 0 { format!("Working… · {steps_str}") } else { "Working…".to_string() }
     } else {
         match act.seconds {
+            Some(n) if n > 0 && n_steps > 0 => format!("Worked for {n}s · {steps_str}"),
             Some(n) if n > 0 => format!("Worked for {n}s"),
-            _ => format!("Used {} step{}", act.steps.len(), if act.steps.len() == 1 { "" } else { "s" }),
+            _ => format!("Used {steps_str}"),
         }
     };
     let toggle_id = act.id.clone();
-    let mut head = row().key(format!("activity-{}", act.id)).h(24.0).gap(6.0).center_y().role("button").label(label.clone()).expanded(open).focusable(true);
+    let mut head = row()
+        .key(format!("activity-{}", act.id))
+        .h(26.0)
+        .px(10.0)
+        .gap(6.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center_y()
+        .fill(t.muted)
+        .border(1.0, t.border)
+        .hover_fill(t.secondary)
+        .role("button")
+        .label(label.clone())
+        .expanded(open)
+        .focusable(true);
     if act.running {
         let _ = k;
-        head = head.child(crate::icons::thinking_brain_el(Some("high"), 15.0, t.primary));
+        head = head.child(crate::icons::thinking_brain_el(Some("high"), 14.0, t.primary));
     } else {
-        head = head.child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 13.0, t.muted_foreground));
+        head = head.child(dot(6.0, t.muted_foreground.alpha(0.5)));
     }
-    head = head.child(meta(&label, t.muted_foreground));
+    head = head.child(text(label.clone()).font(font(12.0, 500.0)).color(t.muted_foreground));
+    if !act.running {
+        head = head.child(icon_el(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }, 12.5, t.muted_foreground));
+    }
     if !act.running {
         head = head.on_press(move |s: &mut Pim| {
             if !s.expanded.remove(&toggle_id) {
@@ -520,7 +624,7 @@ fn activity(s: &Pim, act: &ActivitySummary, t: &Tokens, k: &Kit) -> El {
             }
         });
     }
-    let mut column = col().w_full().gap(8.0).child(head);
+    let mut column = col().w_full().gap(8.0).child(row().child(head));
     if open {
         let mut list = col().w_full().pl(16.0).py(6.0).gap(10.0).border_sides([1.0, 0.0, 0.0, 0.0], t.border);
         for step in &act.steps {
@@ -546,14 +650,14 @@ pub(super) fn image_el(s: &Pim, key: &str, element_key: String, max_w: f32, max_
     match s.images.get(key.trim()) {
         Some(Slot::Ready { pixels, size, .. }) => {
             let (w, h) = fit(*size, max_w, max_h);
-            let mut pic = el().key(element_key).w(w).h(h).radius(0.0).border(1.0, t.border).pixels_fit(pixels, SurfaceFit::Fit);
+            let mut pic = el().key(element_key).w(w).h(h).radius(10.0).continuous_corners().border(1.0, t.border).pixels_fit(pixels, SurfaceFit::Fit);
             if let Some(ws_path) = crate::images::canonical_workspace_path(key) {
                 pic = pic.role("image").focusable(true).on_press(move |s: &mut Pim| s.open_file(&ws_path));
             }
             pic
         }
         Some(Slot::Failed) => row().key(element_key).h(28.0).center_y().child(meta("Could not load this image", t.muted_foreground)),
-        _ => row().key(element_key).w(160.0).h(96.0).radius(0.0).fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
+        _ => row().key(element_key).w(160.0).h(96.0).radius(10.0).continuous_corners().fill(t.muted).center().child(meta("Loading image…", t.muted_foreground)),
     }
 }
 
